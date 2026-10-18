@@ -14,7 +14,7 @@ pytestmark = pytest.mark.L0
 
 
 def facts(graph):
-    from cudnn.conv.frost.family_analyzer import analyze
+    from cudnn.conv.frost.heuristics import analyze_facts as analyze
 
     return graph._facts_for(analyze)
 
@@ -120,16 +120,18 @@ def test_legacy_description_survives_2d_decline():
 
     graph = make_graph(image=(1, 64, 2, 7, 9), weight=(64, 64, 1, 3, 3), padding=(0, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1), suffix=("tanh",))
     old, result = legacy(graph), facts(graph)
-    assert result.conv2d is None and "rank-4" in result.reason
-    assert result.require_legacy() == old
-    assert result.legacy_reason is None
+    assert result == old
+    assert not hasattr(result, "conv2d")
 
 
 def test_legacy_decline_does_not_hide_new_fusion():
-    result = facts(make_graph(suffix=("bias", "relu")))
+    from cudnn.conv.frost.graph_analyzer import analyze as dense
+
+    graph = make_graph(suffix=("bias", "relu"))
+    result = facts(graph)
     assert result.require_2d().bias is not None
     with pytest.raises(NotImplementedError, match="unsupported unary epilogue"):
-        result.require_legacy()
+        dense(graph)
 
 
 def test_facts_recompute_while_mutable_and_share_once_frozen(monkeypatch):
@@ -146,12 +148,13 @@ def test_facts_recompute_while_mutable_and_share_once_frozen(monkeypatch):
     assert facts(graph) is first
 
 
-def test_dense_analyze_uses_the_same_cached_legacy_payload():
+def test_dense_analysis_is_independent_of_the_family_cache():
     from cudnn.conv.frost.engine import analyze as dense
 
     graph = make_graph(image=(1, 64, 2, 7, 9), weight=(64, 64, 1, 3, 3), padding=(0, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1))
     graph._freeze()
-    assert dense(graph) is facts(graph).require_legacy()
+    assert dense(graph) == facts(graph)
+    assert dense(graph) is not facts(graph)
 
 
 def test_family_facts_resolve_target_without_a_graph_handle(monkeypatch):

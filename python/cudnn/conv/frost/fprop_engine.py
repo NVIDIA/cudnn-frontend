@@ -21,7 +21,7 @@ from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace
 from cudnn.frost.device import current_device
 from cudnn.conv.frost.graph_analyzer import FpropGraph
-from cudnn.conv.frost.family_analyzer import legacy_analysis as analyze_fprop
+from cudnn.conv.frost.graph_analyzer import analyze_fprop
 from cudnn._pygraph import pygraph
 
 from .checks import (

@@ -23,7 +23,8 @@ from cudnn.frost.device import compute_capability, current_device
 from cudnn.frost.workspace import Workspace, WorkspaceLayout
 
 from .configs import Config
-from .family_analyzer import analyze
+from .heuristics import analyze_facts as analyze
+from .family_analyzer import Conv2dAnalysis
 
 
 def _require_runtime(name, cc=None):
@@ -67,7 +68,10 @@ class ConvFamilyEngine(BaseEngine):
             raise NotImplementedError(f"{self.name}: unsupported SM{cc[0] * 10 + cc[1]}")
         if graph._cpp_graph_kwargs.get("is_override_shape_enabled", False):
             raise NotImplementedError(f"{self.name}: fixed-declaration engine does not serve shape override workloads")
-        facts = graph._facts_for(analyze).require_2d()
+        analysis = graph._facts_for(analyze)
+        if not isinstance(analysis, Conv2dAnalysis):
+            raise NotImplementedError(f"{self.name}: requires a rank-4 convolution")
+        facts = analysis.require_2d()
         if facts.device_cc != cc:
             # An execute-supplied handle can select a different build target.
             # Reuse the declaration facts, resolving only this target field.

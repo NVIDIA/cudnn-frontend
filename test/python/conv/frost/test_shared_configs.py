@@ -84,7 +84,7 @@ def test_schema_rejects_duplicate_names_ids_and_knob_meanings():
 
 
 def test_selector_preserves_mocked_rank_deduplicates_and_checks_legality():
-    from cudnn.conv.frost.family_analyzer import analyze
+    from cudnn.conv.frost.heuristics import analyze_facts as analyze
     from cudnn.conv.frost.selector import FamilySelector
 
     s = schema()

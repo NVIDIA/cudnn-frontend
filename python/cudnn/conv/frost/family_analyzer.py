@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared convolution facts without changing the legacy dense graph grammar.
+"""Private 2D convolution facts, separate from upstream dense analysis.
 
-Planning caches one FamilyFacts via graph._facts_for(analyze). Unsupported
-envelopes carry diagnostic strings: fact attachment must not prevent cuDNN
-fallback, or hide a supported legacy graph when the 2D reader declines it.
+The family hook caches this record for 2D graphs. Dense analysis retains
+upstream's independent cache and exception behavior.
 """
 
 from __future__ import annotations
@@ -17,7 +16,6 @@ from typing import Any
 
 import cudnn
 
-from .graph_analyzer import ConvGraph, analyze as _legacy_analyze
 
 
 @dataclass(frozen=True)
@@ -54,16 +52,9 @@ class Conv2dFacts:
 
 
 @dataclass(frozen=True)
-class FamilyFacts:
-    legacy: ConvGraph | None
-    legacy_reason: str | None
+class Conv2dAnalysis:
     conv2d: Conv2dFacts | None
     reason: str | None
-
-    def require_legacy(self) -> ConvGraph:
-        if self.legacy is None:
-            raise NotImplementedError(self.legacy_reason)
-        return self.legacy
 
     def require_2d(self) -> Conv2dFacts:
         if self.conv2d is None:
@@ -246,20 +237,8 @@ def _analyze_2d(graph):
     )
 
 
-def analyze(graph) -> FamilyFacts:
-    legacy = conv2d = None
-    legacy_reason = reason = None
+def analyze(graph) -> Conv2dAnalysis:
     try:
-        legacy = _legacy_analyze(graph)
+        return Conv2dAnalysis(_analyze_2d(graph), None)
     except NotImplementedError as exc:
-        legacy_reason = str(exc)
-    try:
-        conv2d = _analyze_2d(graph)
-    except NotImplementedError as exc:
-        reason = str(exc)
-    return FamilyFacts(legacy, legacy_reason, conv2d, reason)
-
-
-def legacy_analysis(graph) -> ConvGraph:
-    """Dense engine's existing analyze(graph) seam, sharing the family cache."""
-    return graph._facts_for(analyze).require_legacy()
+        return Conv2dAnalysis(None, str(exc))
