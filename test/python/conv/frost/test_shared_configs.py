@@ -130,3 +130,48 @@ def test_configuration_records_detach_mutable_construction_inputs():
     pairs[0][1] = 64
     assert s.to_knobs(c) == {cudnn.knob_type.KERNEL_CFG: 0, cudnn.knob_type.TILE_M: 32}
     assert s.variants[0].axes[0].values == (32, 64)
+
+
+def test_target_illegal_pin_is_a_decline_before_compilation(monkeypatch):
+    from contextlib import nullcontext
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from cudnn.conv.frost import engine_base
+    from cudnn.conv.frost.configs import Config, ConfigSchema, KnobAxis, Variant
+    from cudnn.conv.frost.family_analyzer import analyze
+    from cudnn.conv.frost.selector import FamilySelector
+    from cudnn.engines.base import ExecutionContext, PlanConfig
+
+    facts = analyze(make_graph())
+    facts = replace(facts, conv2d=replace(facts.require_2d(), device_cc=(10, 0)))
+    handle = lambda ordinal: SimpleNamespace(device=SimpleNamespace(ordinal=ordinal))
+    graph = SimpleNamespace(
+        _handle=handle(0),
+        _cpp_graph_kwargs={},
+        _cpp_bog_done=True,
+        _facts={analyze: facts},
+        _facts_for=lambda reader: facts,
+        build_operation_graph=lambda: None,
+    )
+    monkeypatch.setattr(engine_base, "_require_runtime", lambda *args: None)
+    monkeypatch.setattr(engine_base, "compute_capability", lambda device: (10, 0) if device == 0 else (10, 7))
+    monkeypatch.setattr(engine_base, "device_context", lambda device: nullcontext())
+    engine = engine_base.ConvFamilyEngine()
+    engine.engine_id, engine.supported_sms = 999, (100, 107)
+    schema = ConfigSchema((Variant(0, (KnobAxis("stages", cudnn.knob_type.STAGES, (1, 2, 3), 1),)),))
+    configs = [Config(0, (("stages", stages),)) for stages in (1, 2, 3)]
+    engine.selector = FamilySelector(schema, lambda facts: configs[:2], lambda facts, config: facts.device_cc == (10, 0) or config != configs[2])
+    compiled = []
+    engine.compile = lambda facts, config, layout: compiled.append((facts.device_cc, config)) or (lambda *args: None)
+    engine.check_support(graph)
+    plan = PlanConfig(engine.engine_id, configs[2])
+    assert engine.build_plan(graph, plan).config == configs[2]
+    assert compiled == [((10, 0), configs[2])]
+    compiled.clear()
+    with pytest.raises(NotImplementedError, match="configuration.*illegal"):
+        engine.build_plan(graph, plan, ExecutionContext(handle=handle(1)))
+    assert compiled == [], "a target-illegal configuration reached compilation"
+    with pytest.raises(ValueError, match="stages=99.*outside"):
+        engine.build_plan(graph, PlanConfig(engine.engine_id, Config(0, (("stages", 99),))), ExecutionContext(handle=handle(1)))
+    assert compiled == [], "a schema-invalid configuration reached compilation"

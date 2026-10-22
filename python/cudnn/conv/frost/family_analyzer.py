@@ -37,6 +37,7 @@ class Conv2dFacts:
     relu: bool
     groups: int
     depthwise: bool
+    channel_multiplier: int | None
     pre_padding: tuple[int, int]
     post_padding: tuple[int, int]
     stride: tuple[int, int]
@@ -82,18 +83,22 @@ def _channels_last(dim):
 
 
 def _dtype(graph, tensor):
-    return tensor.data_type or (graph.context.intermediate_data_type if tensor.is_virtual else graph.context.io_data_type)
+    return tensor.get_data_type() or (graph.context.intermediate_data_type if tensor.is_virtual else graph.context.io_data_type)
 
 
-def _tensor(graph, tensor, role, *, dim=None, dtype=None):
+def _tensor(graph, tensor, role, *, dim=None, dtype=None, storage=True):
     shape = _integers(tensor.dim, f"{role} shape")
     if len(shape) != 4:
         _decline(f"{role} requires rank-4; got {shape}")
     if dim is not None and shape != dim:
         _decline(f"{role} shape must be {dim}; got {shape}")
-    strides = _integers(tensor.stride, f"{role} strides")
-    if strides != _channels_last(shape):
-        _decline(f"{role} requires compact channels-last strides; got {strides} for {shape}")
+    strides = tuple(tensor.stride)
+    if storage:
+        strides = _integers(strides, f"{role} strides", positive=False)
+        # Singleton axes address no additional elements. Their strides may be
+        # arbitrary, including zero, without changing the compact layout.
+        if len(strides) != 4 or any(size > 1 and actual != expected for size, actual, expected in zip(shape, strides, _channels_last(shape))):
+            _decline(f"{role} requires compact channels-last strides; got {strides} for {shape}")
     if prod(shape) >= 2**31:
         _decline(f"{role} exceeds safe 32-bit indexing")
     if getattr(tensor.reordering_type, "name", None) not in (None, "NONE"):
@@ -157,6 +162,7 @@ def _analyze_2d(graph):
     matched, produced, precisions = [node], [current], []
     bias = residual = None
     relu = False
+    ambiguous_residual = False
     stage = 0
     while True:
         consumers = [n for n in graph.nodes if any(t is current for t in n.inputs.values())]
@@ -170,22 +176,37 @@ def _analyze_2d(graph):
         if next_node.node_type != cudnn.NodeType.POINTWISE or set(next_node.outputs) != {"OUT_0"}:
             _decline("unrecognized suffix node")
         params = next_node.params
-        if params.get("mode") == "add" and set(next_node.inputs) == {"IN_0", "IN_1"} and set(params) == {"mode"}:
+        if params.get("mode") in ("add", "bias") and set(next_node.inputs) == {"IN_0", "IN_1"} and set(params) == {"mode"}:
             other = [t for t in next_node.inputs.values() if t is not current]
             if len(other) != 1:
                 _decline("add requires an independent bias or residual input")
             operand = other[0]
-            # A malformed channel-broadcast operand still names the bias
-            # diagnostic rather than being misclassified as a residual.
-            is_bias = len(operand.dim) == 4 and operand.dim[0] == 1 and operand.dim[2] == 1
+            operand_shape = tuple(operand.dim)
+            broadcast_shape = (1, shape[1], 1, 1)
+            exact_output = operand_shape == shape
+            explicit_bias = params["mode"] == "bias"
+            if explicit_bias and next_node.inputs["IN_0"] is not current:
+                _decline("bias requires the convolution suffix as its input")
+            # Full output geometry takes precedence over the broad channel
+            # broadcast pattern, including N=H=1 convolutions with W>1.
+            # Keep malformed broadcast operands on the bias diagnostic path.
+            is_bias = explicit_bias or not exact_output and len(operand_shape) == 4 and operand_shape[0] == 1 and operand_shape[2] == 1
             if is_bias:
                 if stage >= 1:
                     _decline("bias/residual/ReLU operation order is unsupported")
-                if tuple(operand.dim) != (1, shape[1], 1, 1):
+                if operand_shape != broadcast_shape:
                     _decline("bias requires channel-broadcast geometry (1, K, 1, 1)")
                 bias = _tensor(graph, operand, "bias", dtype=image.data_type)
                 stage = 1
             else:
+                # For (1,K,1,1) output, add operands cannot distinguish bias
+                # from residual. One add is a residual; two are canonically
+                # first bias, then residual. Relabel only: retain graph order
+                # and every intermediate precision/rounding boundary.
+                if stage == 2 and ambiguous_residual and operand_shape == shape == broadcast_shape:
+                    bias, residual = residual, None
+                    stage = 1
+                ambiguous_residual = stage == 0 and exact_output and shape == broadcast_shape
                 if stage >= 2:
                     _decline("bias/residual/ReLU operation order is unsupported")
                 residual = _tensor(graph, operand, "residual", dim=shape, dtype=image.data_type)
@@ -201,7 +222,7 @@ def _analyze_2d(graph):
             _decline("unrecognized suffix; expected bias, residual, ReLU in order")
         if not current.is_virtual:
             _decline("intermediate tensors must remain virtual")
-        desc = _tensor(graph, current, "intermediate", dim=shape)
+        desc = _tensor(graph, current, "intermediate", dim=shape, storage=False)
         if desc.data_type not in (cudnn.data_type.FLOAT, image.data_type):
             _decline(f"unsupported intermediate precision {desc.data_type}")
         precisions.append(desc.data_type)
@@ -224,16 +245,29 @@ def _analyze_2d(graph):
             _decline(f"input {t.name!r} must not be virtual")
         if any(t is p for p in produced):
             _decline("convolution operands must be external inputs")
-    handle = graph._handle
-    if hasattr(handle, "device"):
-        device_cc = handle.device.compute_capability
-    else:
-        from cudnn.frost import buffers, device
+    from cudnn.frost import device
 
-        ordinal = buffers.current_device_id()
-        device_cc = None if ordinal is None else device.compute_capability(ordinal)
+    handle = graph._handle
+    ordinal = handle.device.ordinal if hasattr(handle, "device") else device.current_device()
+    device_cc = device.compute_capability(ordinal)
+    depthwise = groups > 1 and groups == image.dim[1]
     return Conv2dFacts(
-        image, weight, output, bias, residual, relu, groups, groups == image.dim[1], pre, post, stride, dilation, mode, tuple(precisions), device_cc
+        image,
+        weight,
+        output,
+        bias,
+        residual,
+        relu,
+        groups,
+        depthwise,
+        weight.dim[0] // groups if depthwise else None,
+        pre,
+        post,
+        stride,
+        dilation,
+        mode,
+        tuple(precisions),
+        device_cc,
     )
 
 
@@ -242,3 +276,5 @@ def analyze(graph) -> Conv2dAnalysis:
         return Conv2dAnalysis(_analyze_2d(graph), None)
     except NotImplementedError as exc:
         return Conv2dAnalysis(None, str(exc))
+    except Exception as exc:  # noqa: BLE001 — retain diagnostics, not traceback/graph cycles
+        return Conv2dAnalysis(None, f"_analyze_2d failed: {type(exc).__name__}: {exc}")

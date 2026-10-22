@@ -23,8 +23,8 @@ address natively or compute with the declared rounding steps.
 To add a family, supply a `FamilySelector` with a `ConfigSchema`, a short rule
 over graph sizes and a native legality predicate. A rule normally returns two
 to four distinct legal candidates. Candidate validation and
-rank-preserving deduplication live in `selector.py`. Add that selector to
-`SELECTORS`; add the engine's append-only manifest slot separately when a real
+rank-preserving deduplication live in `selector.py`. Expose that selector on
+the engine's `selector` attribute; add its append-only manifest slot when a real
 kernel is ready. `heuristics.propose` transports offered configurations and
 one cuDNN marker. `placement.RULES` is empty: unmeasured new candidates follow
 cuDNN, while dense placement uses upstream's hook from #2089, including BF16 C96
@@ -41,7 +41,7 @@ than tuning knobs.
 
 Subclass `ConvFamilyEngine`, declare supported SMs and implement
 `compile(facts, config, layout)`. Support gates run before kernel imports: DSL
-4.7.0 is the common floor and SM107 also requires the real `sm_107a` target.
+4.8.0 is the common floor and SM107 also requires the real `sm_107a` target.
 Compilation runs on the selected device using storage-free declarations. Use
 `frost.compiled_cache`, with a key covering the declaration, configuration and
 kernel source, to reuse artifacts across plans and contexts safely. Reserve

@@ -41,8 +41,3 @@ class FamilySelector:
 
     def default(self, facts):
         return self.candidates(facts)[0]
-
-
-# Populated by later, measured family slices, without importing engine/kernel
-# modules. No family engine or production selection rule is shipped yet.
-SELECTORS: dict[str, FamilySelector] = {}

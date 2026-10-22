@@ -29,14 +29,15 @@ def test_mocked_candidates_are_transported_and_placed_with_one_marker(monkeypatc
     from cudnn.conv.frost import heuristics, placement
     from cudnn.conv.frost.configs import Config
     from cudnn.conv.frost.heuristics import analyze_facts as analyze
-    from cudnn.conv.frost.selector import SELECTORS
+    from cudnn.engines import manifest
 
     f = analyze(make_graph())
     candidates = [Config(7), Config(2)]
     seen = []
     selector = SimpleNamespace(candidates=lambda facts: seen.append(facts) or candidates)
-    monkeypatch.setitem(SELECTORS, "fixture_family", selector)
     offered = {"fixture_family": FROST_CONV_ID_BASE + 99}
+    engine = SimpleNamespace(name="fixture_family", engine_id=offered["fixture_family"], selector=selector)
+    monkeypatch.setattr(manifest, "engine_for_id", lambda engine_id: engine if engine_id == engine.engine_id else None)
     expected = [PlanConfig(offered["fixture_family"], c) for c in candidates]
     assert heuristics.propose("A", f, offered) == [BACKEND, *expected]
     assert seen == [f.conv2d]
@@ -44,6 +45,59 @@ def test_mocked_candidates_are_transported_and_placed_with_one_marker(monkeypatc
     result = heuristics.propose("A", f, offered)
     assert result == [*expected, BACKEND]
     assert sum(is_backend_block(p) for p in result) == 1
+
+
+def test_selector_rejection_keeps_backend_and_other_family_candidates(monkeypatch):
+    from cudnn.conv.frost import heuristics
+    from cudnn.conv.frost.configs import Config
+    from cudnn.conv.frost.heuristics import analyze_facts as analyze
+    from cudnn.engines import manifest
+
+    def refuse(facts):
+        raise ValueError("no legal configurations for this declaration")
+
+    engines = {
+        FROST_CONV_ID_BASE + 98: SimpleNamespace(name="refusing", selector=SimpleNamespace(candidates=refuse)),
+        FROST_CONV_ID_BASE + 99: SimpleNamespace(name="accepting", selector=SimpleNamespace(candidates=lambda facts: [Config(0), Config(1)])),
+    }
+    monkeypatch.setattr(manifest, "engine_for_id", engines.get)
+    offered = {engine.name: engine_id for engine_id, engine in engines.items()}
+    assert heuristics.propose("A", analyze(make_graph()), offered) == [
+        BACKEND,
+        PlanConfig(FROST_CONV_ID_BASE + 99, Config(0)),
+        PlanConfig(FROST_CONV_ID_BASE + 99, Config(1)),
+    ]
+
+
+def test_support_ranking_and_build_select_for_the_same_graph_target(monkeypatch):
+    from contextlib import nullcontext
+
+    from cudnn.conv.frost import engine_base, heuristics
+    from cudnn.conv.frost.configs import Config
+    from cudnn.conv.frost.heuristics import analyze_facts as analyze
+    from cudnn.conv.frost.selector import FamilySelector
+    from cudnn.engines import manifest
+    from shared_engine_utils import fixture_engine
+
+    graph = make_graph()
+    engine = fixture_engine()
+    engine.supported_sms = (90, 100, 103, 107)
+    monkeypatch.setattr(engine_base, "_require_runtime", lambda *args: None)
+    monkeypatch.setattr(engine_base, "device_context", lambda device: nullcontext())
+    monkeypatch.setattr(manifest, "engine_for_id", lambda engine_id: engine if engine_id == engine.engine_id else None)
+    schema = engine.selector.schema
+    configs = [Config(0, (("block_size", block_size),)) for block_size in (64, 128)]
+    targets = []
+    engine.selector = FamilySelector(schema, lambda facts: targets.append(facts.device_cc) or configs, lambda facts, config: True)
+    compiled = []
+    engine.compile = lambda facts, config, layout: compiled.append((facts.device_cc, config)) or (lambda *args: None)
+
+    engine.check_support(graph)
+    offered = {engine.name: engine.engine_id}
+    assert heuristics.propose("A", analyze(graph), offered) == [BACKEND, *(PlanConfig(engine.engine_id, config) for config in configs)]
+    plan = engine.build_plan(graph, PlanConfig(engine.engine_id))
+    assert targets == [plan.facts.device_cc] * 3
+    assert compiled == [(plan.facts.device_cc, configs[0])]
 
 
 def test_unrecognized_graph_keeps_backend_fallback():

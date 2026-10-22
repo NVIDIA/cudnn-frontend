@@ -51,6 +51,17 @@ def _pointer_device(ptr, expected, owner):
         raise ValueError(f"{owner}: buffer must be CUDA device storage on cuda:{expected}")
 
 
+def _prepare_graph(graph):
+    """Finish layout inference before memoizing any family declaration facts."""
+    layout_was_final = graph._cpp_bog_done
+    graph.build_operation_graph()
+    if not layout_was_final and graph._cpp_bog_done:
+        # An explicit pin can freeze the graph before backend layout inference.
+        # Facts probed in that interval describe provisional strides; discard
+        # only this reader's old snapshot after inference changes those strides.
+        graph._facts.pop(analyze, None)
+
+
 class ConvFamilyEngine(BaseEngine):
     """Base for later convolution families; has no production variants or id."""
 
@@ -68,6 +79,7 @@ class ConvFamilyEngine(BaseEngine):
             raise NotImplementedError(f"{self.name}: unsupported SM{cc[0] * 10 + cc[1]}")
         if graph._cpp_graph_kwargs.get("is_override_shape_enabled", False):
             raise NotImplementedError(f"{self.name}: fixed-declaration engine does not serve shape override workloads")
+        _prepare_graph(graph)
         analysis = graph._facts_for(analyze)
         if not isinstance(analysis, Conv2dAnalysis):
             raise NotImplementedError(f"{self.name}: requires a rank-4 convolution")
@@ -100,17 +112,20 @@ class ConvFamilyEngine(BaseEngine):
         if plan.engine_id != self.engine_id:
             raise ValueError(f"{self.name}: plan belongs to a different engine")
         device = current_device()
-        # Explicit create_execution_plan() may follow validate() directly.
-        # Complete FE's usual operation-graph preparation so its shared
-        # normalizer has the backend's operand layout even on that path.
-        graph.build_operation_graph()
         facts = self._support(graph, device)
         config = plan.knobs
         if config is None or isinstance(config, dict) and not config:
-            config = self.selector.default(facts)
+            config = None
         elif not isinstance(config, Config):
             config = self.selector.schema.from_knobs(config)
-        config = self.selector.validate(facts, config)
+        if config is not None:
+            # Malformed assignments remain caller errors. A well-formed
+            # pin that is illegal on this build target is a routing decline.
+            config = self.selector.schema.validate(config)
+        try:
+            config = self.selector.default(facts) if config is None else self.selector.validate(facts, config)
+        except ValueError as exc:
+            raise NotImplementedError(f"{self.name}: {exc}") from None
         layout = WorkspaceLayout()
         launch = self.compile(facts, config, layout)
         if not callable(launch):
@@ -157,11 +172,22 @@ class ConvFamilyPlan(CompiledPlan):
                 _pointer_device(ptr, self._device, self._owner)
             elif kind != 2 or device != self._device:
                 raise ValueError(f"{self._owner}: {tensor.name} must be CUDA storage on cuda:{self._device}")
+            if self._workspace_bytes and variant_pack.workspace:
+                # Compare the scratch actually carved by this plan, not whole
+                # allocation identities: disjoint slices may share an owner.
+                span = 2 * (1 + sum((extent - 1) * stride for extent, stride in zip(tensor.dim, tensor.stride)))
+                scratch = variant_pack.workspace
+                if ptr < scratch + self._workspace_bytes and scratch < ptr + span:
+                    raise ValueError(f"{self._owner}: workspace overlaps {tensor.name}")
             indices.append(slot)
         operands = variant_pack.operands(indices)
         for tensor, operand in zip(self.facts.bindings, operands):
             expected_dtype = "float16" if tensor.data_type == cudnn.data_type.HALF else "bfloat16"
-            if tuple(operand.shape) != tensor.dim or tuple(operand.stride()) != tensor.stride or operand.dtype != expected_dtype:
+            strides = tuple(operand.stride())
+            strides_match = len(strides) == len(tensor.stride) and all(
+                extent == 1 or actual == declared for extent, actual, declared in zip(tensor.dim, strides, tensor.stride)
+            )
+            if tuple(operand.shape) != tensor.dim or not strides_match or operand.dtype != expected_dtype:
                 raise ValueError(f"{self._owner}: {tensor.name} must match the declared shape, strides and dtype")
         workspace = None
         if self._workspace_bytes:

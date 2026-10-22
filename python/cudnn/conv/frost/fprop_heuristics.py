@@ -3,14 +3,18 @@
 
 """Rank the FROST forward-convolution family, keeping C96 behind backend plans."""
 
+import logging
+
 from cudnn import NodeType, data_type
+from cudnn.engines import manifest
 from cudnn.engines.base import PlanConfig
 from cudnn.engines.heuristics import BACKEND
 
 from .graph_analyzer import FpropGraph, analyze_fprop
 from .family_analyzer import Conv2dAnalysis, analyze as analyze_2d
 from . import placement
-from .selector import SELECTORS
+
+_LOG = logging.getLogger("cudnn.conv.frost.heuristics")
 
 
 def analyze_facts(graph):
@@ -31,10 +35,16 @@ def propose(kind: str, facts: FpropGraph | Conv2dAnalysis, offered: dict[str, in
         leading, trailing = [], []
         if facts.conv2d is not None:
             for name, engine_id in offered.items():
-                selector = SELECTORS.get(name)
+                engine = manifest.engine_for_id(engine_id)
+                selector = getattr(engine, "selector", None)
                 if selector is None:
                     continue
-                for config in selector.candidates(facts.conv2d):
+                try:
+                    candidates = selector.candidates(facts.conv2d)
+                except ValueError as exc:
+                    _LOG.debug("engine %s selector declined the graph: %s", name, exc)
+                    continue
+                for config in candidates:
                     target = leading if placement.position(name, facts.conv2d, config) == placement.LEAD else trailing
                     target.append(PlanConfig(engine_id, config))
         return [*leading, BACKEND, *trailing]

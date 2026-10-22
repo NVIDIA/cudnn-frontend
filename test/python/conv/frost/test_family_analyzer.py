@@ -37,8 +37,138 @@ def test_accepts_grouped_fusion_and_records_precision(dtype, suffix):
 
 
 def test_depthwise_multiplier_and_ordinary_dense():
-    assert facts(make_graph(image=(1, 6, 7, 9), weight=(12, 1, 3, 3))).require_2d().depthwise
-    assert facts(make_graph(weight=(12, 6, 3, 3))).require_2d().groups == 1
+    depthwise = facts(make_graph(image=(1, 6, 7, 9), weight=(12, 1, 3, 3))).require_2d()
+    assert depthwise.depthwise and depthwise.channel_multiplier == 2
+    dense = facts(make_graph(weight=(12, 6, 3, 3))).require_2d()
+    assert dense.groups == 1 and not dense.depthwise and dense.channel_multiplier is None
+
+
+@pytest.mark.parametrize("channels_out", [1, 8])
+def test_single_input_channel_is_dense(channels_out):
+    f = facts(make_graph(image=(2, 1, 7, 9), weight=(channels_out, 1, 3, 3))).require_2d()
+    assert f.groups == 1
+    assert not f.depthwise
+    assert f.channel_multiplier is None
+
+
+@pytest.mark.parametrize("stride", [(12, 1, 1, 1), (0, 1, 0, 0), (123, 1, 55, 9)])
+def test_singleton_strides_do_not_change_channels_last_layout(stride):
+    graph = make_graph(suffix=("bias", "residual", "relu"))
+    bias = graph.nodes[1].inputs["IN_1"]
+    # The ordinary contiguous spelling of (1, K, 1, 1).
+    bias.set_stride(stride)
+    f = facts(graph).require_2d()
+    assert f.bias.uid == bias.uid and f.bias.stride == stride
+
+
+def test_virtual_intermediates_need_geometry_and_precision_without_storage_layout():
+    graph = make_graph(suffix=("bias", "residual", "relu"))
+    for node in graph.nodes[:-1]:
+        current = next(iter(node.outputs.values()))
+        current.set_stride((756, 63, 9, 1))
+    f = facts(graph).require_2d()
+    assert f.intermediate_dtypes == (cudnn.data_type.FLOAT,) * 3
+    assert f.output.stride == channels_last(f.output.dim)
+
+
+@pytest.mark.parametrize("suffix", [("residual",), ("bias", "residual", "relu")])
+def test_exact_output_geometry_is_residual_when_batch_and_height_are_one(suffix):
+    graph = make_graph(image=(1, 6, 1, 9), weight=(12, 3, 1, 3), padding=(0, 1), suffix=suffix)
+    f = facts(graph).require_2d()
+    assert f.residual is not None and f.residual.dim == f.output.dim == (1, 12, 1, 9)
+    assert bool(f.bias) == ("bias" in suffix)
+
+
+@pytest.mark.parametrize("suffix", [("residual",), ("bias", "residual"), ("residual", "bias")])
+def test_full_output_channel_broadcast_ambiguity_preserves_add_order(suffix):
+    graph = make_graph(image=(1, 6, 3, 3), weight=(12, 3, 3, 3), padding=(0, 0), suffix=suffix)
+    f = facts(graph).require_2d()
+    adds = [node for node in graph.nodes if node.node_type == cudnn.NodeType.POINTWISE]
+    assert f.output.dim == (1, 12, 1, 1)
+    assert f.residual.uid == adds[-1].inputs["IN_1"].uid
+    if len(adds) == 2:
+        # Both operands have identical geometry: retain first-add/second-add
+        # order as canonical bias/residual, regardless of tensor names.
+        assert f.bias.uid == adds[0].inputs["IN_1"].uid
+    else:
+        assert f.bias is None
+    assert f.intermediate_dtypes == (cudnn.data_type.FLOAT,) * len(adds)
+
+
+@pytest.mark.parametrize("relu", [False, True])
+def test_accepts_public_fe_bias_builder(relu):
+    graph = make_graph()
+    current = graph.nodes[0].outputs["Y"]
+    current.set_is_virtual(True).set_data_type(cudnn.data_type.FLOAT)
+    bias = graph.tensor(dim=(1, 12, 1, 1), stride=(12, 1, 1, 1), data_type=cudnn.data_type.HALF, name="bias")
+    current = graph.bias(input=current, bias=bias, name="bias_op")
+    current.set_dim((2, 12, 7, 9)).set_stride(channels_last((2, 12, 7, 9)))
+    if relu:
+        current = graph.relu(input=current)
+        current.set_dim((2, 12, 7, 9)).set_stride(channels_last((2, 12, 7, 9)))
+    current.set_output(True).set_data_type(cudnn.data_type.HALF)
+    f = facts(graph).require_2d()
+    assert f.bias.uid == bias.uid and f.residual is None and f.relu == relu
+
+
+@pytest.mark.parametrize("dtype_name,expected", [("float16", cudnn.data_type.HALF), ("bfloat16", cudnn.data_type.BFLOAT16)])
+def test_normalizes_torch_tensor_dtype_through_fe_accessor(dtype_name, expected):
+    import torch
+
+    graph = make_graph(dtype=expected, suffix=("bias", "residual", "relu"))
+    for tensor in graph.tensors.values():
+        if not tensor.is_virtual:
+            tensor.set_data_type(getattr(torch, dtype_name))
+    f = facts(graph).require_2d()
+    assert all(t.data_type == expected for t in f.bindings)
+
+
+@pytest.mark.parametrize("error", [RuntimeError, ValueError])
+def test_2d_reader_failure_records_diagnostic(monkeypatch, error):
+    from cudnn.conv.frost import family_analyzer as module
+
+    def fail(graph):
+        raise error("injected reader failure")
+
+    monkeypatch.setattr(module, "_analyze_2d", fail)
+    result = facts(make_graph())
+    assert result.conv2d is None
+    assert error.__name__ in result.reason and "injected reader failure" in result.reason
+
+
+@pytest.mark.parametrize("error", [RuntimeError, ValueError])
+def test_dense_reader_retains_upstream_exception_behavior(monkeypatch, error):
+    from cudnn.conv.frost import heuristics
+
+    def fail(graph):
+        raise error("injected dense reader failure")
+
+    monkeypatch.setattr(heuristics, "analyze", fail)
+    graph = make_graph(image=(1, 64, 2, 7, 9), weight=(64, 64, 1, 3, 3), padding=(0, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1))
+    with pytest.raises(error, match="injected dense reader failure"):
+        facts(graph)
+    # A 2D graph never calls the dense reader, even for shared fused grammar.
+    assert facts(make_graph(suffix=("bias", "relu"))).require_2d().bias is not None
+
+
+def test_2d_reader_exception_preserves_optout_backend_planning(monkeypatch, cudnn_handle):
+    from cudnn.conv.frost import family_analyzer as module
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "0")
+
+    def fail(graph):
+        raise RuntimeError("injected reader failure")
+
+    monkeypatch.setattr(module, "_analyze_2d", fail)
+    graph = make_graph()
+    graph._handle = cudnn_handle
+    graph.validate()
+    graph.build_operation_graph()
+    graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    graph.check_support()
+    assert graph.get_execution_plan_count() > 0
+    graph.build_plans()
+    assert graph.selected_engine is None
 
 
 @pytest.mark.parametrize(
@@ -158,8 +288,20 @@ def test_dense_analysis_is_independent_of_the_family_cache():
 
 
 def test_family_facts_resolve_target_without_a_graph_handle(monkeypatch):
-    from cudnn.frost import buffers, device
+    from cudnn.frost import device
 
-    monkeypatch.setattr(buffers, "current_device_id", lambda: 7)
+    monkeypatch.setattr(device, "current_device", lambda: 7)
     monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 7) if ordinal == 7 else pytest.fail("wrong target device"))
     assert facts(make_graph()).require_2d().device_cc == (10, 7)
+
+
+def test_target_query_failure_declines_new_reader_only(monkeypatch):
+    from cudnn.frost import device
+
+    def fail():
+        raise RuntimeError("injected device query failure")
+
+    monkeypatch.setattr(device, "current_device", fail)
+    result = facts(make_graph())
+    assert result.conv2d is None
+    assert "injected device query failure" in result.reason
