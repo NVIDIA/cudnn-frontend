@@ -10,12 +10,15 @@ upstream's independent cache and exception behavior.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from math import prod
 from operator import index
 from typing import Any
 
 import cudnn
 
+
+_LOG = logging.getLogger("cudnn.conv.frost.family_analyzer")
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,7 @@ class Conv2dFacts:
 class Conv2dAnalysis:
     conv2d: Conv2dFacts | None
     reason: str | None
+    backend_layout_finalized: bool = False
 
     def require_2d(self) -> Conv2dFacts:
         if self.conv2d is None:
@@ -273,8 +277,9 @@ def _analyze_2d(graph):
 
 def analyze(graph) -> Conv2dAnalysis:
     try:
-        return Conv2dAnalysis(_analyze_2d(graph), None)
+        return Conv2dAnalysis(_analyze_2d(graph), None, graph._cpp_bog_done)
     except NotImplementedError as exc:
-        return Conv2dAnalysis(None, str(exc))
+        return Conv2dAnalysis(None, str(exc), graph._cpp_bog_done)
     except Exception as exc:  # noqa: BLE001 — retain diagnostics, not traceback/graph cycles
-        return Conv2dAnalysis(None, f"_analyze_2d failed: {type(exc).__name__}: {exc}")
+        _LOG.warning("convolution reader %s failed: %s", _analyze_2d.__name__, exc, exc_info=True)
+        return Conv2dAnalysis(None, f"{_analyze_2d.__name__} failed: {type(exc).__name__}: {exc}", graph._cpp_bog_done)

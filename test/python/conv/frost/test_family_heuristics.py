@@ -77,11 +77,13 @@ def test_support_ranking_and_build_select_for_the_same_graph_target(monkeypatch)
     from cudnn.conv.frost.heuristics import analyze_facts as analyze
     from cudnn.conv.frost.selector import FamilySelector
     from cudnn.engines import manifest
+    from cudnn.frost import device
     from shared_engine_utils import fixture_engine
 
     graph = make_graph()
     engine = fixture_engine()
-    engine.supported_sms = (90, 100, 103, 107)
+    monkeypatch.setattr(engine_base, "compute_capability", lambda ordinal: (10, 0))
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 0))
     monkeypatch.setattr(engine_base, "_require_runtime", lambda *args: None)
     monkeypatch.setattr(engine_base, "device_context", lambda device: nullcontext())
     monkeypatch.setattr(manifest, "engine_for_id", lambda engine_id: engine if engine_id == engine.engine_id else None)
@@ -100,6 +102,31 @@ def test_support_ranking_and_build_select_for_the_same_graph_target(monkeypatch)
     assert compiled == [(plan.facts.device_cc, configs[0])]
 
 
+def test_optin_off_planning_does_no_family_reader_or_assembly_work(monkeypatch):
+    from cudnn.conv.frost import family_analyzer, heuristics as conv_heuristics
+    from cudnn.engines import heuristics, manifest
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "0")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("opt-in-off planning performed convolution family work")
+
+    monkeypatch.setattr(conv_heuristics, "analyze", forbidden)
+    monkeypatch.setattr(family_analyzer, "_analyze_2d", forbidden)
+    monkeypatch.setattr(heuristics, "_assemble", forbidden)
+    graph = make_graph()
+    graph.validate()
+    graph.build_operation_graph()
+    graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    assert graph.get_execution_plan_count() > 0
+    assert conv_heuristics.analyze_facts not in graph._facts
+    family = manifest.family_for(graph)
+    analyzer = manifest.resolve_analyzer(family)
+    assert callable(analyzer), "declared analyzers remain callable even when disabled"
+    assert analyzer(object()) is None, "disabled analysis must not inspect graph declarations"
+    assert manifest.resolve_heuristics(family) is None
+
+
 def test_unrecognized_graph_keeps_backend_fallback():
     from cudnn.conv.frost.heuristics import propose
 
@@ -114,6 +141,7 @@ def test_manifest_keeps_slot_zero_and_the_live_optin_gate(monkeypatch):
     family = next(f for f in manifest.MANIFEST if f.name == "frost_conv")
     assert list(family.slots) == ["frost_conv"] and family.slots["frost_conv"].slot == 0
     assert family.slots["frost_conv"].opt_in
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     assert manifest.resolve_analyzer(family) is analyze
     assert manifest.resolve_heuristics(family) is propose
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "0")
@@ -124,6 +152,8 @@ def test_manifest_keeps_slot_zero_and_the_live_optin_gate(monkeypatch):
 
 def test_mode_assembly_and_dedup_remain_with_fe(monkeypatch):
     from cudnn.engines.heuristics import rank
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
 
     # A supported legacy engine default is historically before every native
     # mode. Pin that compatibility contract, without asserting a tuned winner.

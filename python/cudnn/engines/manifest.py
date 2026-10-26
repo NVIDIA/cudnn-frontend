@@ -554,7 +554,14 @@ def resolve_heuristics(family: EngineFamily):
     block goes (ours first when absent). Mode blocks, the delegating entry and
     dedup happen once for every family in ``engines/heuristics._assemble``.
     """
+    if family.name == "frost_conv" and not family.offered_ids():
+        return None
     return _resolve(family, family.heuristics, "heuristics")
+
+
+def _no_facts(graph):
+    """Keep declared analyzers callable without reading a disabled family's graph."""
+    return None
 
 
 def resolve_analyzer(family: EngineFamily):
@@ -563,6 +570,8 @@ def resolve_analyzer(family: EngineFamily):
     Planning resolves it and attaches the record to the frozen graph; the
     family's heuristics and engines then read that same record back.
     """
+    if family.name == "frost_conv" and not family.offered_ids():
+        return _no_facts
     return _resolve(family, family.analyzer, "analyzer")
 
 

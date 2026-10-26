@@ -43,6 +43,38 @@ def test_depthwise_multiplier_and_ordinary_dense():
     assert dense.groups == 1 and not dense.depthwise and dense.channel_multiplier is None
 
 
+@pytest.mark.parametrize("stride,dilation,spatial", [((2, 3), (1, 1), (4, 3)), ((1, 1), (2, 3), (5, 5)), ((2, 2), (2, 1), (3, 5))])
+@pytest.mark.parametrize("intermediate", [cudnn.data_type.FLOAT, cudnn.data_type.HALF])
+def test_strided_dilated_depthwise_fusion_preserves_geometry_and_rounding(stride, dilation, spatial, intermediate):
+    graph = make_graph(image=(2, 6, 7, 9), weight=(12, 1, 3, 3), stride=stride, dilation=dilation, suffix=("bias", "residual", "relu"))
+    for node in graph.nodes[:-1]:
+        next(iter(node.outputs.values())).set_data_type(intermediate)
+    f = facts(graph).require_2d()
+    # Explicit expected extents are independent of the builder/reader formula.
+    assert f.output.dim == (2, 12, *spatial)
+    assert f.residual.dim == f.output.dim
+    assert f.stride == stride and f.dilation == dilation
+    assert f.groups == 6 and f.depthwise and f.channel_multiplier == 2
+    assert f.intermediate_dtypes == (intermediate,) * 3
+
+
+def test_unexpected_2d_reader_failure_warns_with_traceback(monkeypatch, caplog):
+    import logging
+    from cudnn.conv.frost import family_analyzer
+
+    def broken_reader(graph):
+        raise RuntimeError("injected reader defect")
+
+    monkeypatch.setattr(family_analyzer, "_analyze_2d", broken_reader)
+    with caplog.at_level(logging.WARNING, logger="cudnn.conv.frost.family_analyzer"):
+        result = facts(make_graph())
+    records = [r for r in caplog.records if r.name == "cudnn.conv.frost.family_analyzer"]
+    assert len(records) == 1, "unexpected reader exceptions must emit one WARNING"
+    assert records[0].levelno == logging.WARNING and records[0].exc_info[0] is RuntimeError
+    assert "broken_reader" in records[0].getMessage() and "injected reader defect" in records[0].getMessage()
+    assert result.conv2d is None and "injected reader defect" in result.reason
+
+
 @pytest.mark.parametrize("channels_out", [1, 8])
 def test_single_input_channel_is_dense(channels_out):
     f = facts(make_graph(image=(2, 1, 7, 9), weight=(channels_out, 1, 3, 3))).require_2d()

@@ -53,12 +53,18 @@ def _pointer_device(ptr, expected, owner):
 
 def _prepare_graph(graph):
     """Finish layout inference before memoizing any family declaration facts."""
-    layout_was_final = graph._cpp_bog_done
-    graph.build_operation_graph()
-    if not layout_was_final and graph._cpp_bog_done:
-        # An explicit pin can freeze the graph before backend layout inference.
-        # Facts probed in that interval describe provisional strides; discard
-        # only this reader's old snapshot after inference changes those strides.
+    if not graph._cpp_bog_done:
+        if not graph._is_validated:
+            graph.validate()
+        if graph._backend_declined is None:
+            # Use the same guarded preparation as automatic planning: a backend
+            # lowering failure is its decline, not the family's support verdict.
+            graph._finalize_backend_layout()
+    cached = graph._facts.get(analyze)
+    if isinstance(cached, Conv2dAnalysis) and cached.backend_layout_finalized != graph._cpp_bog_done:
+        # Public BOG building or a backend pin may have inferred the layout
+        # after the 2D reader cached provisional declarations. Compare the
+        # snapshot's state, regardless of who performed the inference.
         graph._facts.pop(analyze, None)
 
 

@@ -3,60 +3,105 @@
 
 """Gate before importing a family kernel, including with real installed wheels."""
 
-from contextlib import nullcontext
+from pathlib import Path
+import subprocess
 import sys
 
 import pytest
 
-from cudnn.frost import buffers
-from shared_engine_utils import make_graph
-
 pytestmark = pytest.mark.L0
 
 
-@pytest.mark.parametrize("entry", ["check_support", "build_plan"])
-@pytest.mark.parametrize("installed,version,reason", [(True, "4.6.2", r"4\.8\.0.*4\.6\.2"), (False, None, "not installed")])
-def test_old_or_missing_dsl_declines_before_device_or_kernel_import(monkeypatch, entry, installed, version, reason):
-    from shared_engine_utils import fixture_engine
+def _gate_child(scenario, entry, bypass=False):
+    """Executed only in a fresh interpreter; no fixture kernel may be imported."""
+    import importlib.abc
+    import importlib.metadata
+    import re
+
+    import cudnn
     from cudnn.conv.frost import engine_base
+    from cudnn.engines.base import PlanConfig
+    from cudnn.frost import buffers, device
+    from shared_engine_utils import fixture_engine, make_graph
 
+    assert Path(cudnn.__file__).resolve() == Path(__file__).resolve().parents[4] / "python/cudnn/__init__.py"
+    assert "shared_test_kernel" not in sys.modules
+
+    class NoKernel(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "shared_test_kernel" or fullname.startswith("cudnn.conv.cutedsl"):
+                raise AssertionError("gate allowed kernel import: " + fullname)
+
+    sys.meta_path.insert(0, NoKernel())
     engine = fixture_engine()
-    monkeypatch.setattr(buffers, "_DSL_STATE", (installed, ("nvidia-cutlass-dsl", version) if version else None))
-    monkeypatch.setattr(engine_base, "current_device", lambda *a: pytest.fail("version gate queried a device"))
-    monkeypatch.setattr(engine, "compile", lambda *a: pytest.fail("old DSL reached compiler"))
-    with pytest.raises(NotImplementedError, match=reason):
-        getattr(engine, entry)(make_graph(), None) if entry == "build_plan" else engine.check_support(make_graph())
-
-
-def test_sm107_missing_target_declines_with_version_before_compiler(monkeypatch):
-    from shared_engine_utils import fixture_engine
-    from cudnn.conv.frost import engine_base
-
-    engine = fixture_engine()
-    monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.8.0")))
-    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: False)
-    monkeypatch.setattr(engine_base, "current_device", lambda: 0)
-    monkeypatch.setattr(engine_base, "compute_capability", lambda d: (10, 7))
-    monkeypatch.setattr(engine, "compile", lambda *a: pytest.fail("missing target reached compiler"))
-    with pytest.raises(NotImplementedError, match=r"SM107.*sm_107a.*4\.8\.0"):
-        engine.check_support(make_graph())
-
-
-def test_real_installed_wheel_sm107_boundary(monkeypatch):
-    """Run on every wheel: supported wheels admit or explicitly decline the target."""
-    from shared_engine_utils import fixture_engine
-    from cudnn.conv.frost import engine_base
-
-    if not buffers.cutedsl_state()[0]:
-        pytest.skip("real DSL wheel is not installed")
-    if buffers.cutedsl_too_old(buffers.cutedsl_state()[1]):
-        pytest.skip("real installed DSL is below the shared runtime floor")
-    engine = fixture_engine()
-    monkeypatch.setattr(engine_base, "current_device", lambda: 0)
-    monkeypatch.setattr(engine_base, "compute_capability", lambda d: (10, 7))
     graph = make_graph(image=(1, 1, 7, 9), weight=(1, 1, 1, 1), padding=(0, 0))
-    if buffers.cutedsl_arch_requirement_error((10, 7)):
-        with pytest.raises(NotImplementedError, match="sm_107a"):
-            engine.check_support(graph)
+    reason = None
+    cc = (10, 0)
+    if scenario == "old":
+        buffers._DSL_STATE = (True, ("nvidia-cutlass-dsl", "4.6.2"))
+        reason = r"4\.8\.0.*4\.6\.2"
+    elif scenario == "missing":
+        buffers._DSL_STATE = (False, None)
+        reason = "not installed"
+    elif scenario == "missing_target":
+        buffers._DSL_STATE = (True, ("nvidia-cutlass-dsl", "4.8.0"))
+        buffers._cutedsl_has_sm107 = lambda: False
+        cc = (10, 7)
+        reason = r"SM107.*sm_107a.*4\.8\.0"
     else:
-        engine.check_support(graph)
+        assert scenario == "real_sm107"
+        # Independent oracle: never ask the helper under test for its verdict.
+        version = importlib.metadata.version("nvidia-cutlass-dsl")
+        release = tuple(int(v) for v in re.match(r"(\d+)\.(\d+)\.(\d+)", version).groups())
+        cc = (10, 7)
+        if release < (4, 8, 0):
+            reason = r"4\.8\.0"
+    engine_base.current_device = lambda: 0
+    engine_base.compute_capability = device.compute_capability = lambda ordinal: cc
+    if bypass:
+        engine_base._require_runtime = lambda *args: None
+    if entry == "build_plan" and reason is None:
+        # Gate admission only; a mocked SM107 cannot launch on every test GPU.
+        engine.compile = lambda *args: lambda *args: None
+
+    def invoke():
+        if entry == "check_support":
+            engine.check_support(graph)
+        else:
+            engine.build_plan(graph, PlanConfig(engine.engine_id))
+
+    if reason is None:
+        invoke()
+    else:
+        with pytest.raises(NotImplementedError, match=reason):
+            invoke()
+    assert "shared_test_kernel" not in sys.modules
+    print("GATE_PROBE_OK", scenario, entry)
+
+
+def _run_probe(scenario, entry, *, bypass=False):
+    script = (
+        "import runpy, sys; "
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); "
+        f"probe = runpy.run_path({str(Path(__file__).resolve())!r}); "
+        f"probe['_gate_child']({scenario!r}, {entry!r}, {bypass!r})"
+    )
+    return subprocess.run([sys.executable, "-c", script], text=True, capture_output=True, timeout=90)
+
+
+@pytest.mark.parametrize("entry", ["check_support", "build_plan"])
+@pytest.mark.parametrize("scenario", ["old", "missing", "missing_target", "real_sm107"])
+def test_fresh_process_declines_before_kernel_import_and_checks_real_wheel_boundary(scenario, entry):
+    result = _run_probe(scenario, entry)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "GATE_PROBE_OK" in result.stdout
+
+
+@pytest.mark.parametrize("scenario", ["old", "missing_target"])
+@pytest.mark.parametrize("entry", ["check_support", "build_plan"])
+def test_fresh_process_gate_detector_rejects_bypassed_runtime_gate(scenario, entry):
+    result = _run_probe(scenario, entry, bypass=True)
+    assert result.returncode != 0, "gate detector accepted a bypassed runtime gate"
+    diagnostic = result.stdout + result.stderr
+    expected = "DID NOT RAISE" if entry == "check_support" else "gate allowed kernel import: shared_test_kernel"
+    assert expected in diagnostic, diagnostic

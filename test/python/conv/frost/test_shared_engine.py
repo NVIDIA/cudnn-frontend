@@ -19,14 +19,14 @@ pytestmark = pytest.mark.L0
 @pytest.fixture(autouse=True)
 def shared_engine_lane():
     """Only live shared-engine tests need this lane; gate/host tests stay separate."""
-    from cudnn.conv.frost.engine_base import _require_runtime, _target, compute_capability
+    from cudnn.conv.frost.engine_base import _require_runtime, current_device, compute_capability
 
     engine = fixture_engine()
     # Gate deployment requirements only. A broken analyzer or selector on a
     # supported lane must fail the tests rather than turn them all into skips.
     try:
         _require_runtime(engine.name)
-        cc = compute_capability(_target(None))
+        cc = compute_capability(current_device())
         _require_runtime(engine.name, cc)
     except NotImplementedError as exc:
         pytest.skip(str(exc))
@@ -233,7 +233,7 @@ def test_explicit_replay_infers_layout_through_same_public_calls(monkeypatch, ca
         if prepare_bog:
             graph.build_operation_graph()
         # A direct fact lookup must not poison support with provisional layouts.
-        from cudnn.conv.frost.family_analyzer import analyze
+        from cudnn.conv.frost.heuristics import analyze_facts as analyze
 
         graph._facts_for(analyze)
         pin = (fixture.engine_id, {cudnn.knob_type.KERNEL_CFG: 0, cudnn.knob_type.BLOCK_SIZE: 128}) if provider == "shared" else backend_pin
@@ -249,6 +249,97 @@ def test_explicit_replay_infers_layout_through_same_public_calls(monkeypatch, ca
         graph.execute(pack, workspace, handle=caller_handle)
         torch.cuda.synchronize()
         torch.testing.assert_close(list(pack.values())[-1], expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("inference", ["family", "public_bog", "backend_pin"])
+def test_multichannel_support_refreshes_facts_after_any_public_layout_inference(monkeypatch, caller_handle, inference):
+    from cudnn.conv.frost.heuristics import analyze_facts as analyze
+    from cudnn.conv.frost.selector import FamilySelector
+    from cudnn.engines import manifest
+    from shared_engine_utils import channels_last
+
+    engine = fixture_engine()
+    engine.selector = FamilySelector(engine.selector.schema, engine.selector.choose, lambda facts, config: True)
+
+    def user_graph():
+        graph = cudnn.pygraph(
+            handle=caller_handle, io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT
+        )
+        x = graph.tensor(dim=(1, 4, 7, 9), stride=channels_last((1, 4, 7, 9)), name="image")
+        w = graph.tensor(dim=(8, 4, 1, 1), stride=channels_last((8, 4, 1, 1)), name="weight")
+        y = graph.conv_fprop(x, w, padding=(0, 0), stride=(1, 1), dilation=(1, 1))
+        y.set_output(True).set_data_type(cudnn.data_type.HALF)
+        return graph, y
+
+    monkeypatch.setattr(manifest, "engines_for", lambda graph: [])
+    reference, _ = user_graph()
+    reference.validate()
+    reference.build_operation_graph()
+    reference.create_execution_plans([cudnn.heur_mode.A])
+    backend_pin = reference.get_engine_and_knobs_at_index(0)
+    monkeypatch.setattr(manifest, "engines_for", lambda graph: [engine])
+    graph, y = user_graph()
+    graph.validate()
+    graph.create_execution_plan(engine.engine_id, None)
+    # Cache provisional 2D declarations before any shared engine support.
+    stale = graph._facts_for(analyze)
+    assert stale.conv2d is None and "channels-last" in stale.reason
+    if inference == "public_bog":
+        graph.build_operation_graph()
+    elif inference == "backend_pin":
+        graph.create_execution_plan(*backend_pin)
+    graph.select_plan(0)
+    graph.check_support()
+    current = graph._facts_for(analyze).require_2d()
+    assert current.output.dim == (1, 8, 7, 9)
+    assert current.output.stride == tuple(y.stride) == channels_last((1, 8, 7, 9))
+    # Support/build reads share the final snapshot once inference is complete.
+    cached = graph._facts_for(analyze)
+    graph.check_support()
+    assert graph._facts_for(analyze) is cached
+
+
+@pytest.mark.parametrize("planning", ["automatic", "explicit"])
+def test_backend_operation_graph_decline_preserves_shared_public_plan(monkeypatch, caller_handle, planning):
+    from cudnn.engines import manifest
+
+    engine = fixture_engine()
+    original = manifest.engine_for_id
+    monkeypatch.setattr(manifest, "engines_for", lambda graph: [engine])
+    monkeypatch.setattr(manifest, "engine_for_id", lambda engine_id: engine if engine_id == engine.engine_id else original(engine_id))
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    graph = make_graph(image=(1, 1, 7, 9), weight=(1, 1, 1, 1), padding=(0, 0))
+    graph._handle = caller_handle
+    graph.validate()
+    inner = graph._lowered_graph
+    attempted = []
+
+    class DecliningBackend:
+        def build_operation_graph(self):
+            attempted.append(True)
+            raise RuntimeError("injected backend operation graph decline")
+
+        def __getattr__(self, name):
+            return getattr(inner, name)
+
+    graph._lowered_graph = DecliningBackend()
+    if planning == "automatic":
+        graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        index = next(i for i in range(graph.get_execution_plan_count()) if graph.get_engine_and_knobs_at_index(i)[0] == engine.engine_id)
+    else:
+        graph.create_execution_plan(engine.engine_id, None)
+        index = 0
+    graph.select_plan(index)
+    graph.check_support()
+    graph.build_plans()
+    assert attempted, "fault injection must reach backend operation-graph build"
+    assert "injected backend operation graph decline" in str(graph._backend_declined)
+    pack, expected = bindings(graph)
+    workspace = torch.empty(graph.get_workspace_size(), device="cuda", dtype=torch.uint8)
+    cudnn.set_stream(caller_handle, torch.cuda.current_stream().cuda_stream)
+    graph.execute(pack, workspace, handle=caller_handle)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(list(pack.values())[-1], expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("bad", ["stride", "dtype", "short", "override", "null", "unaligned", "cpu"])
