@@ -5,7 +5,6 @@
 import cutlass
 import cutlass.cute as cute
 from cutlass.experimental import primitives as p
-from cutlass.cute.runtime import from_dlpack
 import cuda.bindings.driver as cuda
 
 
@@ -61,7 +60,7 @@ def flat(
         )
 
 
-flat.set_name_prefix("cudnn_depthwise_flat", remove_cutlass_symbol=True)
+flat.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 class Depthwise:
@@ -76,21 +75,3 @@ class Depthwise:
     @cute.jit
     def __call__(self, x: cute.Tensor, w: cute.Tensor, y: cute.Tensor, stream: cuda.CUstream):
         flat(x, w, y, *self.args).launch(grid=self.grid, block=(self.threads, 1, 1), stream=stream)
-
-
-def make_runner(tensors, shape, config=(128, 4)):
-    from .prototype_contract import validate
-
-    validate(tensors, shape)
-    import torch
-
-    def args(t):
-        return [from_dlpack(t[i], assumed_align=16) for i in (0, 1, 4)]
-
-    compiled = cute.compile(Depthwise(shape, *config), *args(tensors), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    def run(t):
-        compiled(*args(t), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    run.compiled = compiled
-    return run

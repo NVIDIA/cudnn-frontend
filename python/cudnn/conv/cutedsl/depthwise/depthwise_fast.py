@@ -2,16 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Depthwise register reuse using FROST-style CUTLASS experimental primitives."""
 
-from importlib.metadata import version
-
-_dsl_version = version("nvidia-cutlass-dsl")
-if tuple(int(p) for p in _dsl_version.split(".")[:2]) < (4, 7):
-    raise RuntimeError(f"Depthwise primitives requires nvidia-cutlass-dsl >=4.7.0; installed {_dsl_version}")
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.runtime import from_dlpack
 from cutlass.experimental import primitives as prims
 
 
@@ -73,15 +66,15 @@ def depthwise_reuse(
             addr = xp + ((n * HI + ih) * WI + iw) * C + c
             if cutlass.const_expr(CV == 4):
                 a, b = prims.inline_ptx(
-                    "mov.b32 {$w0},0; mov.b32 {$w1},0; @{$r1} ld.global.v2.b32 {{$w0}, {$w1}}, [{$r0}];",
-                    read_only_args=[addr, valid],
+                    "{ .reg .pred p; mov.b32 {$w0},0; mov.b32 {$w1},0; setp.ne.u32 p, {$r1}, 0; @p ld.global.v2.b32 {{$w0}, {$w1}}, [{$r0}]; }",
+                    read_only_args=[addr, cutlass.Int32(valid)],
                     write_only_types=[cutlass.Int32, cutlass.Int32],
                 )
                 halves = cutlass.Vector.from_elements((a, b), cutlass.Int32).bitcast(X.element_type)
             else:
                 a, b, c0, d = prims.inline_ptx(
-                    "mov.b32 {$w0},0; mov.b32 {$w1},0; mov.b32 {$w2},0; mov.b32 {$w3},0; @{$r1} ld.global.v4.b32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
-                    read_only_args=[addr, valid],
+                    "{ .reg .pred p; mov.b32 {$w0},0; mov.b32 {$w1},0; mov.b32 {$w2},0; mov.b32 {$w3},0; setp.ne.u32 p, {$r1}, 0; @p ld.global.v4.b32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}]; }",
+                    read_only_args=[addr, cutlass.Int32(valid)],
                     write_only_types=[cutlass.Int32, cutlass.Int32, cutlass.Int32, cutlass.Int32],
                 )
                 halves = cutlass.Vector.from_elements((a, b, c0, d), cutlass.Int32).bitcast(X.element_type)
@@ -121,15 +114,18 @@ def depthwise_reuse(
                 i: cutlass.Constexpr = (oy * TW + ox) * CV + vc * 2
                 outbits[vc] = cutlass.Vector.from_elements((acc[i].to(Y.element_type), acc[i + 1].to(Y.element_type)), Y.element_type).bitcast(cutlass.Int32)[0]
             if cutlass.const_expr(CV == 4):
-                prims.inline_ptx("@{$r3} st.global.v2.b32 [{$r0}], {{$r1}, {$r2}};", read_only_args=[yp + offset, outbits[0], outbits[1], valid])
+                prims.inline_ptx(
+                    "{ .reg .pred p; setp.ne.u32 p, {$r3}, 0; @p st.global.v2.b32 [{$r0}], {{$r1}, {$r2}}; }",
+                    read_only_args=[yp + offset, outbits[0], outbits[1], cutlass.Int32(valid)],
+                )
             else:
                 prims.inline_ptx(
-                    "@{$r5} st.global.v4.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
-                    read_only_args=[yp + offset, outbits[0], outbits[1], outbits[2], outbits[3], valid],
+                    "{ .reg .pred p; setp.ne.u32 p, {$r5}, 0; @p st.global.v4.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}}; }",
+                    read_only_args=[yp + offset, outbits[0], outbits[1], outbits[2], outbits[3], cutlass.Int32(valid)],
                 )
 
 
-depthwise_reuse.set_name_prefix("cudnn_depthwise", remove_cutlass_symbol=True)
+depthwise_reuse.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 class Depthwise:
@@ -147,26 +143,3 @@ class Depthwise:
     @cute.jit
     def __call__(self, x: cute.Tensor, w: cute.Tensor, y: cute.Tensor, stream: cuda.CUstream):
         depthwise_reuse(x, w, y, *self.args).launch(grid=(self.grid, 1, 1), block=(self.threads, 1, 1), stream=stream)
-
-
-def make_runner(tensors, shape, config=(4, 4, 128)):
-    from .prototype_contract import validate
-
-    validate(tensors, shape)
-    import torch
-
-    launch = Depthwise(shape, *config)
-    assert tensors[0].dtype in (torch.float16, torch.bfloat16)
-    assert all(t.dtype == tensors[0].dtype for t in (tensors[1], tensors[-1]))
-    assert all(t.shape[1] == 1 or t.stride(1) == 1 for t in (tensors[0], tensors[-1]))
-
-    def args(t):
-        return [from_dlpack(t[i], assumed_align=16) for i in (0, 1, -1)]
-
-    compiled = cute.compile(launch, *args(tensors), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    def run(t):
-        compiled(*args(t), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    run.compiled = compiled
-    return run

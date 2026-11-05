@@ -2,16 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Depthwise register reuse using FROST-style CUTLASS experimental primitives."""
 
-from importlib.metadata import version
-
-_dsl_version = version("nvidia-cutlass-dsl")
-if tuple(int(p) for p in _dsl_version.split(".")[:2]) < (4, 7):
-    raise RuntimeError(f"Depthwise primitives requires nvidia-cutlass-dsl >=4.7.0; installed {_dsl_version}")
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.runtime import from_dlpack
 from cutlass.experimental import primitives as prims
 
 
@@ -164,7 +157,7 @@ def depthwise_reuse(
                 )
 
 
-depthwise_reuse.set_name_prefix("cudnn_depthwise_half_reuse", remove_cutlass_symbol=True)
+depthwise_reuse.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 class Depthwise:
@@ -182,26 +175,3 @@ class Depthwise:
     @cute.jit
     def __call__(self, x: cute.Tensor, w: cute.Tensor, y: cute.Tensor, stream: cuda.CUstream):
         depthwise_reuse(x, w, y, *self.args).launch(grid=(self.grid, 1, 1), block=(self.threads, 1, 1), stream=stream)
-
-
-def make_runner(tensors, shape, config=(4, 4, 128)):
-    from .prototype_contract import validate
-
-    validate(tensors, shape)
-    import torch
-
-    launch = Depthwise(shape, *config)
-    assert tensors[0].dtype in (torch.float16, torch.bfloat16)
-    assert all(t.dtype == tensors[0].dtype for t in (tensors[1], tensors[-1]))
-    assert all(t.shape[1] == 1 or t.stride(1) == 1 for t in (tensors[0], tensors[-1]))
-
-    def args(t):
-        return [from_dlpack(t[i], assumed_align=16) for i in (0, 1, -1)]
-
-    compiled = cute.compile(launch, *args(tensors), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    def run(t):
-        compiled(*args(t), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    run.compiled = compiled
-    return run
