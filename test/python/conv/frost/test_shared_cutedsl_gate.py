@@ -12,19 +12,24 @@ import pytest
 pytestmark = pytest.mark.L0
 
 
-def _gate_child(scenario, entry, bypass=False):
+def _gate_child(scenario, entry, package_file, package_paths, bypass=False):
     """Executed only in a fresh interpreter; no fixture kernel may be imported."""
     import importlib.abc
     import importlib.metadata
+    import importlib.util
     import re
 
-    import cudnn
+    # Preserve the parent's installed package and any source overlays.
+    spec = importlib.util.spec_from_file_location("cudnn", package_file, submodule_search_locations=package_paths)
+    cudnn = importlib.util.module_from_spec(spec)
+    sys.modules["cudnn"] = cudnn
+    spec.loader.exec_module(cudnn)
     from cudnn.conv.frost import engine_base
     from cudnn.engines.base import PlanConfig
     from cudnn.frost import buffers, device
     from shared_engine_utils import fixture_engine, make_graph
 
-    assert Path(cudnn.__file__).resolve() == Path(__file__).resolve().parents[4] / "python/cudnn/__init__.py"
+    assert Path(cudnn.__file__).resolve() == Path(package_file).resolve()
     assert "shared_test_kernel" not in sys.modules
 
     class NoKernel(importlib.abc.MetaPathFinder):
@@ -80,11 +85,14 @@ def _gate_child(scenario, entry, bypass=False):
 
 
 def _run_probe(scenario, entry, *, bypass=False):
+    import cudnn
+
     script = (
         "import runpy, sys; "
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r}); "
         f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); "
         f"probe = runpy.run_path({str(Path(__file__).resolve())!r}); "
-        f"probe['_gate_child']({scenario!r}, {entry!r}, {bypass!r})"
+        f"probe['_gate_child']({scenario!r}, {entry!r}, {cudnn.__file__!r}, {list(cudnn.__path__)!r}, {bypass!r})"
     )
     return subprocess.run([sys.executable, "-c", script], text=True, capture_output=True, timeout=90)
 
