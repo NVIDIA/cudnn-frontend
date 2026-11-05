@@ -276,7 +276,11 @@ def test_multichannel_support_refreshes_facts_after_any_public_layout_inference(
     reference.validate()
     reference.build_operation_graph()
     reference.create_execution_plans([cudnn.heur_mode.A])
-    backend_pin = reference.get_engine_and_knobs_at_index(0)
+    # A newer backend can expose knobs this FE cannot represent. Choose a
+    # complete replayable config, rather than tying layout coverage to rank 0.
+    backend_pins = [reference.get_engine_and_knobs_at_index(i) for i in range(reference.get_execution_plan_count())]
+    backend_pin = next((pin for pin in backend_pins if cudnn.knob_type.NOT_SET not in pin[1]), None)
+    assert backend_pin is not None, "No backend config has fully representable knobs"
     monkeypatch.setattr(manifest, "engines_for", lambda graph: [engine])
     graph, y = user_graph()
     graph.validate()
