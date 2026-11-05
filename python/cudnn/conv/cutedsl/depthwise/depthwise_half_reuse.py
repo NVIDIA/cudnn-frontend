@@ -59,12 +59,18 @@ def depthwise_reuse(
         for vc in cutlass.range_constexpr(CV):
             # Odd channels begin at an odd halfword: pair positions 1..8; even channels pair 0..7.
             single: cutlass.Constexpr = 0 if vc % 2 else R * S - 1
-            weights[single * CV + vc] = prims.load_ext(wp + (c + vc) * (R * S) + single, dtype=cutlass.Int16).bitcast(W.element_type).bitcast(cutlass.Int16) if cutlass.const_expr(HALF) else prims.load_ext(wp + (c + vc) * (R * S) + single, dtype=cutlass.Int16).bitcast(W.element_type).to(cutlass.Float32)
+            weights[single * CV + vc] = (
+                prims.load_ext(wp + (c + vc) * (R * S) + single, dtype=cutlass.Int16).bitcast(W.element_type).bitcast(cutlass.Int16)
+                if cutlass.const_expr(HALF)
+                else prims.load_ext(wp + (c + vc) * (R * S) + single, dtype=cutlass.Int16).bitcast(W.element_type).to(cutlass.Float32)
+            )
             for pair in cutlass.range_constexpr(R * S // 2):
                 k: cutlass.Constexpr = pair * 2 + vc % 2
                 bits = prims.load_ext(wp + (c + vc) * (R * S) + k, dtype=cutlass.Int32)
                 halves = cutlass.Vector.from_elements((bits,), cutlass.Int32).bitcast(W.element_type)
-                weights[k * CV + vc], weights[(k + 1) * CV + vc] = halves[0].bitcast(cutlass.Int16) if cutlass.const_expr(HALF) else halves[0].to(cutlass.Float32), halves[1].bitcast(cutlass.Int16) if cutlass.const_expr(HALF) else halves[1].to(cutlass.Float32)
+                weights[k * CV + vc], weights[(k + 1) * CV + vc] = (
+                    halves[0].bitcast(cutlass.Int16) if cutlass.const_expr(HALF) else halves[0].to(cutlass.Float32)
+                ), (halves[1].bitcast(cutlass.Int16) if cutlass.const_expr(HALF) else halves[1].to(cutlass.Float32))
     for ir in cutlass.range_constexpr(R + (TH - 1) * SH):
         ih = oh * SH + ir - PH
         for ix in cutlass.range_constexpr(S + (TW - 1) * SW):
@@ -75,8 +81,10 @@ def depthwise_reuse(
             if cutlass.const_expr(CV == 2):
                 a = prims.inline_ptx(
                     "{.reg .pred p;setp.ne.u32 p,{$r1},0;mov.b32 {$w0},0;@p ld.global.b32 {$w0},[{$r0}];}",
-                    read_only_args=[addr,cutlass.Int32(valid)], write_only_types=[cutlass.Int32])
-                halves = cutlass.Vector.from_elements((a,),cutlass.Int32).bitcast(X.element_type)
+                    read_only_args=[addr, cutlass.Int32(valid)],
+                    write_only_types=[cutlass.Int32],
+                )
+                halves = cutlass.Vector.from_elements((a,), cutlass.Int32).bitcast(X.element_type)
             elif cutlass.const_expr(CV == 4):
                 a, b = prims.inline_ptx(
                     "{.reg .pred p;setp.ne.u32 p,{$r1},0;mov.b32 {$w0},0; mov.b32 {$w1},0; @p ld.global.v2.b32 {{$w0}, {$w1}}, [{$r0}];}",
@@ -111,9 +119,17 @@ def depthwise_reuse(
                                 xi: cutlass.Constexpr = (ox * SW + kx) * CV + vc * 2
                                 if cutlass.const_expr(HALF):
                                     if cutlass.const_expr(X.element_type == cutlass.BFloat16):
-                                        acc[i], acc[i+1] = prims.inline_ptx("fma.rn.f32.bf16 {$w0},{$r0},{$r2},{$r4}; fma.rn.f32.bf16 {$w1},{$r1},{$r3},{$r5};", read_only_args=[xs[xi],xs[xi+1],wr[vc*2],wr[vc*2+1],acc[i],acc[i+1]],write_only_types=[cutlass.Float32,cutlass.Float32])
+                                        acc[i], acc[i + 1] = prims.inline_ptx(
+                                            "fma.rn.f32.bf16 {$w0},{$r0},{$r2},{$r4}; fma.rn.f32.bf16 {$w1},{$r1},{$r3},{$r5};",
+                                            read_only_args=[xs[xi], xs[xi + 1], wr[vc * 2], wr[vc * 2 + 1], acc[i], acc[i + 1]],
+                                            write_only_types=[cutlass.Float32, cutlass.Float32],
+                                        )
                                     else:
-                                        acc[i], acc[i+1] = prims.inline_ptx("fma.rn.f32.f16 {$w0},{$r0},{$r2},{$r4}; fma.rn.f32.f16 {$w1},{$r1},{$r3},{$r5};", read_only_args=[xs[xi],xs[xi+1],wr[vc*2],wr[vc*2+1],acc[i],acc[i+1]],write_only_types=[cutlass.Float32,cutlass.Float32])
+                                        acc[i], acc[i + 1] = prims.inline_ptx(
+                                            "fma.rn.f32.f16 {$w0},{$r0},{$r2},{$r4}; fma.rn.f32.f16 {$w1},{$r1},{$r3},{$r5};",
+                                            read_only_args=[xs[xi], xs[xi + 1], wr[vc * 2], wr[vc * 2 + 1], acc[i], acc[i + 1]],
+                                            write_only_types=[cutlass.Float32, cutlass.Float32],
+                                        )
                                 else:
                                     acc[i], acc[i + 1] = prims.fma_packed_f32x2(
                                         (xs[xi], xs[xi + 1]), (wr[vc * 2], wr[vc * 2 + 1]), (acc[i], acc[i + 1]), ftz=False, rnd=prims.FPRoundingMode.RN
@@ -133,9 +149,14 @@ def depthwise_reuse(
                 i: cutlass.Constexpr = (oy * TW + ox) * CV + vc * 2
                 outbits[vc] = cutlass.Vector.from_elements((acc[i].to(Y.element_type), acc[i + 1].to(Y.element_type)), Y.element_type).bitcast(cutlass.Int32)[0]
             if cutlass.const_expr(CV == 2):
-                prims.inline_ptx("{.reg .pred p;setp.ne.u32 p,{$r2},0;@p st.global.b32 [{$r0}],{$r1};}",read_only_args=[yp+offset,outbits[0],cutlass.Int32(valid)])
+                prims.inline_ptx(
+                    "{.reg .pred p;setp.ne.u32 p,{$r2},0;@p st.global.b32 [{$r0}],{$r1};}", read_only_args=[yp + offset, outbits[0], cutlass.Int32(valid)]
+                )
             elif cutlass.const_expr(CV == 4):
-                prims.inline_ptx("{.reg .pred p;setp.ne.u32 p,{$r3},0;@p st.global.v2.b32 [{$r0}], {{$r1}, {$r2}};}", read_only_args=[yp + offset, outbits[0], outbits[1], cutlass.Int32(valid)])
+                prims.inline_ptx(
+                    "{.reg .pred p;setp.ne.u32 p,{$r3},0;@p st.global.v2.b32 [{$r0}], {{$r1}, {$r2}};}",
+                    read_only_args=[yp + offset, outbits[0], outbits[1], cutlass.Int32(valid)],
+                )
             else:
                 prims.inline_ptx(
                     "@{$r5} st.global.v4.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
@@ -149,11 +170,11 @@ depthwise_reuse.set_name_prefix("cudnn_depthwise_half_reuse", remove_cutlass_sym
 class Depthwise:
     def __init__(self, shape, th=4, tw=4, threads=128, cv=1, preload=True, half=True):
         n, hi, wi, c, co, ho, wo, r, s, sh, sw, ph, pw, groups, bias, side, relu = shape
-        assert cv in (2,4) and preload
+        assert cv in (2, 4) and preload
         assert c == co == groups and sh in (1, 2) and sw in (1, 2) and r == s and r in (3, 5)
         assert not (bias or side or relu)
-        assert tw in (1,2,4)
-        assert cv in (2,4) and c % cv == 0
+        assert tw in (1, 2, 4)
+        assert cv in (2, 4) and c % cv == 0
         self.args = (n, hi, wi, c, ho, wo, r, s, sh, sw, ph, pw, th, tw, threads, cv, half, preload)
         self.grid = (n * ((ho + th - 1) // th) * ((wo + tw - 1) // tw) * (c // cv) + threads - 1) // threads
         self.threads = threads
