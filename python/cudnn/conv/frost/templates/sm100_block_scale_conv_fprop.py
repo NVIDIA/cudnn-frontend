@@ -1292,9 +1292,9 @@ class _Sm100BlockScaledPersistentDenseImplicitGemmKernel(_PersistentKernelBase):
             conv_D,
             conv_H,
             conv_W,
-            conv_Z,
-            conv_P,
-            conv_Q,
+            cute.fast_divmod_create_divisor_v2(conv_Z),
+            cute.fast_divmod_create_divisor_v2(conv_P),
+            cute.fast_divmod_create_divisor_v2(conv_Q),
             conv_N,
             conv_C,
             K_gemm_tile,
@@ -1373,9 +1373,9 @@ class _Sm100BlockScaledPersistentDenseImplicitGemmKernel(_PersistentKernelBase):
         input_D: cutlass.Int32,
         input_H: cutlass.Int32,
         input_W: cutlass.Int32,
-        output_Z: cutlass.Int32,
-        output_P: cutlass.Int32,
-        output_Q: cutlass.Int32,
+        output_Z_divisor: cute.FastDivmodDivisorV2,
+        output_P_divisor: cute.FastDivmodDivisorV2,
+        output_Q_divisor: cute.FastDivmodDivisorV2,
         input_N: cutlass.Int32,
         input_C: cutlass.Int32,
         K_gemm_tile: cutlass.Constexpr,
@@ -1437,9 +1437,9 @@ class _Sm100BlockScaledPersistentDenseImplicitGemmKernel(_PersistentKernelBase):
                 input_D,
                 input_H,
                 input_W,
-                output_Z,
-                output_P,
-                output_Q,
+                output_Z_divisor,
+                output_P_divisor,
+                output_Q_divisor,
                 input_N,
                 input_C,
                 K_gemm_tile,
@@ -1492,9 +1492,9 @@ class _Sm100BlockScaledPersistentDenseImplicitGemmKernel(_PersistentKernelBase):
                 input_D,
                 input_H,
                 input_W,
-                output_Z,
-                output_P,
-                output_Q,
+                output_Z_divisor,
+                output_P_divisor,
+                output_Q_divisor,
                 input_N,
                 input_C,
                 K_gemm_tile,
@@ -1561,9 +1561,9 @@ class _Sm100BlockScaledPersistentDenseImplicitGemmKernel(_PersistentKernelBase):
         input_D: cutlass.Int32,
         input_H: cutlass.Int32,
         input_W: cutlass.Int32,
-        output_Z: cutlass.Int32,
-        output_P: cutlass.Int32,
-        output_Q: cutlass.Int32,
+        output_Z_divisor: cute.FastDivmodDivisorV2,
+        output_P_divisor: cute.FastDivmodDivisorV2,
+        output_Q_divisor: cute.FastDivmodDivisorV2,
         input_N: cutlass.Int32,
         input_C: cutlass.Int32,
         K_gemm_tile: cutlass.Constexpr,
@@ -2055,8 +2055,7 @@ class _Sm100BlockScaledPersistentDenseImplicitGemmKernel(_PersistentKernelBase):
 
             # Precompute conv spatial constants
             K_gemm_tile = self.mma_tiler[2][0]
-            ZPQ = output_Z * output_P * output_Q
-            PQ = output_P * output_Q
+            ZPQ = output_Z_divisor.divisor * output_P_divisor.divisor * output_Q_divisor.divisor
             DHW = input_D * input_H * input_W
             HW = input_H * input_W
             CTA_M = self.cta_tile_shape_mnk[0]
@@ -2095,12 +2094,9 @@ class _Sm100BlockScaledPersistentDenseImplicitGemmKernel(_PersistentKernelBase):
                 m_global = cta_m_tile_offset + sfa_m_offset
 
                 # Decompose m_global -> (n, z, p, q) output coordinates
-                n_idx = m_global // ZPQ
-                zpq_rem = m_global % ZPQ
-                z_idx = zpq_rem // PQ
-                pq_rem = zpq_rem % PQ
-                p_idx = pq_rem // output_Q
-                q_idx = pq_rem % output_Q
+                rem, q_idx = divmod(m_global, output_Q_divisor)
+                rem, p_idx = divmod(rem, output_P_divisor)
+                n_idx, z_idx = divmod(rem, output_Z_divisor)
 
                 # Check if m_global is within valid output range
                 m_valid = m_global < (input_N * ZPQ)
