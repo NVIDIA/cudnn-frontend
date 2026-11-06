@@ -3551,10 +3551,6 @@ _SWIZZLE_SIZE = 1
 _RASTER_ALONG = "m"
 
 
-def _ceil_div(value: int, divisor: int) -> int:
-    return (value + divisor - 1) // divisor
-
-
 def _block_scale_k_bytes(c: int) -> int:
     if c == 64:
         return 32
@@ -3613,9 +3609,6 @@ def _is_block_scale_selection_candidate(tile_config: ConvTileConfig, implicit_m:
 
 @lru_cache(maxsize=None)
 def _compile_cached(
-    ncdhw: Tuple[int, int, int, int, int],
-    ktrs: Tuple[int, int, int, int],
-    zpq: Tuple[int, int, int],
     epilogue: str = "identity",
     d_dtype: Type[cutlass.Numeric] = cutlass.BFloat16,
     *,
@@ -3626,10 +3619,10 @@ def _compile_cached(
 ):  # noqa: A001
     """Compile an SM100 NVFP4 convolution from plan-time graph metadata.
 
-    The input/filter/output shapes, the resolved tile configuration and the
-    build device with its target (``cudnn.frost.device.build_target``) form the cache
-    key. Padding, stride, and dilation remain runtime launch arguments;
-    configurations producing the same tensor shapes share one artifact.
+    The resolved tile configuration and build device with its target
+    (``_cutedsl.build_target``) form the cache key. Tensor dimensions, padding,
+    stride, and dilation are runtime values; compatible geometries share one
+    artifact. Each graph still owns its buffer declarations and validation.
     Aligned fake tensors define the TVM-FFI launch ABI, so compilation never
     depends on runtime tensor objects or pointers. A/B are fixed to packed FP4
     E2M1 with E4M3 block-16 scales; output dtype and the elementwise epilogue
@@ -3637,9 +3630,13 @@ def _compile_cached(
     additionally compiles an E4M3 SFD output, while bias and residual remain
     absent from the MVP ABI.
     """
-    n, c, d, h, w = ncdhw
-    k, t, r, s = ktrs
     epilogue_op = get_epilogue_op(epilogue, epilogue_attrs)
+    n = cute.sym_int()
+    c = cute.sym_int(divisibility=tile_config.cta_tile_k(4))
+    k = cute.sym_int(divisibility=64 if d_dtype is cutlass.Float4E2M1FN else 128 // d_dtype.width)
+    d, h, w = (cute.sym_int() for _ in range(3))
+    t, r, s = (cute.sym_int() for _ in range(3))
+    zpq = tuple(cute.sym_int() for _ in range(3))
 
     # NDHWC + KTRSC + NZPQK use logical FP4 element counts. The fake tensor
     # carries a native 4-bit element type, so CuTe derives the packed byte
@@ -3665,11 +3662,12 @@ def _compile_cached(
 
     # SFA is read directly as one unswizzled row per input pixel. Four E4M3
     # scales are grouped into each 4-byte cp.async, so pad the row to four.
-    sfa_k = _ceil_div(c, _SF_VEC_SIZE)
-    sfa_k_padded = _ceil_div(sfa_k, 4) * 4
+    # Independent symbols describe the physical carriers; graph binding checks
+    # their capacity against the current logical problem before every launch.
+    # In particular, no scale extent may reintroduce concrete shape specialization.
     fake_sfa = make_fake_compact_tensor(
         cutlass.Float8E4M3FN,
-        (n * d * h * w, sfa_k_padded, 1),
+        (cute.sym_int(), cute.sym_int(divisibility=4), 1),
         stride_order=(2, 1, 0),
         assumed_align=16,
     )
@@ -3677,11 +3675,9 @@ def _compile_cached(
     # SFB is already F8_128x4-reordered by the caller. The kernel rebuilds its
     # logical layout from B and consumes only this tensor's iterator and dtype;
     # a flat dense fake makes that byte-blob launch contract explicit.
-    sfb_k = _ceil_div(c * t * r * s, _SF_VEC_SIZE)
-    sfb_bytes = 512 * _ceil_div(k, 128) * _ceil_div(sfb_k, 4)
     fake_sfb = make_fake_compact_tensor(
         cutlass.Float8E4M3FN,
-        (sfb_bytes,),
+        (cute.sym_int(divisibility=512),),
         stride_order=(0,),
         assumed_align=16,
     )
@@ -3692,7 +3688,7 @@ def _compile_cached(
         # ceil(K/16) equal to the kernel's four-scale padded row.
         fake_sfd = make_fake_compact_tensor(
             cutlass.Float8E4M3FN,
-            (n * zpq[0] * zpq[1] * zpq[2], k // _SF_VEC_SIZE, 1),
+            (cute.sym_int(), cute.sym_int(divisibility=4), 1),
             stride_order=(2, 1, 0),
             assumed_align=16,
         )
@@ -3750,7 +3746,12 @@ def compile(
     tile_config: ConvTileConfig | None = None,
     epilogue_attrs: tuple[tuple[str, float], ...] = (),
 ):  # noqa: A001
-    """Resolve and compile an SM100 NVFP4 convolution tile at plan time."""
+    """Resolve a tile for plan-validated geometry and look up a shared artifact.
+
+    Explicitly selecting the same compatible tile guarantees artifact reuse.
+    Automatic selection can choose different tiles for different shapes.
+    This does not resize graph bindings or an already captured CUDA graph.
+    """
     n, c, d, h, w = ncdhw
     k, t, r, s = ktrs
     zpq = compute_zpq(
@@ -3775,9 +3776,6 @@ def compile(
 
     device, gpu_arch = build_target()
     return _compile_cached(
-        ncdhw,
-        ktrs,
-        zpq,
         epilogue,
         d_dtype,
         tile_config=tile_config,
