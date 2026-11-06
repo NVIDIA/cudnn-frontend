@@ -139,7 +139,7 @@ def test_target_illegal_pin_is_a_decline_before_compilation(monkeypatch):
 
     from cudnn.conv.frost import engine_base
     from cudnn.conv.frost.configs import Config, ConfigSchema, KnobAxis, Variant
-    from cudnn.conv.frost.family_analyzer import analyze
+    from cudnn.conv.frost.heuristics import analyze_facts as analyze
     from cudnn.conv.frost.selector import FamilySelector
     from cudnn.engines.base import ExecutionContext, PlanConfig
 

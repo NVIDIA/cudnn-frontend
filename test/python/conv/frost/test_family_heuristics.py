@@ -39,6 +39,7 @@ def test_mocked_candidates_are_transported_and_placed_with_one_marker(monkeypatc
     engine = SimpleNamespace(name="fixture_family", engine_id=offered["fixture_family"], selector=selector)
     monkeypatch.setattr(manifest, "engine_for_id", lambda engine_id: engine if engine_id == engine.engine_id else None)
     expected = [PlanConfig(offered["fixture_family"], c) for c in candidates]
+    monkeypatch.setattr(placement, "RULES", ())
     assert heuristics.propose("A", f, offered) == [BACKEND, *expected]
     assert seen == [f.conv2d]
     monkeypatch.setattr(placement, "position", lambda *args: placement.LEAD)
@@ -139,7 +140,9 @@ def test_manifest_keeps_slot_zero_and_the_live_optin_gate(monkeypatch):
     from cudnn.conv.frost.heuristics import propose
 
     family = next(f for f in manifest.MANIFEST if f.name == "frost_conv")
-    assert list(family.slots) == ["frost_conv"] and family.slots["frost_conv"].slot == 0
+    assert family.slots["frost_conv"].slot == 0
+    assert family.slots["conv_depthwise"].slot == 1
+    assert family.slots["conv_depthwise"].opt_in
     assert family.slots["frost_conv"].opt_in
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     assert manifest.resolve_analyzer(family) is analyze
@@ -147,7 +150,22 @@ def test_manifest_keeps_slot_zero_and_the_live_optin_gate(monkeypatch):
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "0")
     assert family.offered_ids() == {}
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
-    assert family.offered_ids() == {"frost_conv": FROST_CONV_ID_BASE}
+    assert family.offered_ids()["frost_conv"] == FROST_CONV_ID_BASE
+    assert family.offered_ids()["conv_depthwise"] == FROST_CONV_ID_BASE + 1
+
+
+def test_depthwise_offered_configs_are_transported_without_a_winner_pin(monkeypatch):
+    from cudnn.conv.frost import heuristics, placement
+    from cudnn.conv.frost.heuristics import analyze_facts as analyze
+    from cudnn.engines import manifest
+    from depthwise_test_utils import graph_for
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    monkeypatch.setattr(placement, "RULES", ())
+    facts = analyze(graph_for())
+    engine = manifest.engine_for_id(FROST_CONV_ID_BASE + 1)
+    candidates = engine.selector.candidates(facts.conv2d)
+    assert heuristics.propose("A", facts, {engine.name: engine.engine_id}) == [BACKEND, *(PlanConfig(engine.engine_id, c) for c in candidates)]
 
 
 def test_mode_assembly_and_dedup_remain_with_fe(monkeypatch):
@@ -162,3 +180,57 @@ def test_mode_assembly_and_dedup_remain_with_fe(monkeypatch):
     native = PlanConfig(0, {}, mode=cudnn.heur_mode.A)
     result = rank(graph, [engine], [native], [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     assert result == [PlanConfig(engine.engine_id), PlanConfig(0, {})]
+
+
+@pytest.mark.parametrize("case", ["c96", "dense", "depthwise"])
+@pytest.mark.parametrize("kind", ["A", "FALLBACK", "OPENSOURCE"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_upstream_and_depthwise_ordering(monkeypatch, case, kind, enabled):
+    from cudnn.conv.frost.configs import Config
+    from cudnn.engines import manifest
+    from cudnn.engines.heuristics import rank
+    from cudnn.frost import device
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", str(int(enabled)))
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 0))
+    if case == "depthwise":
+        graph = make_graph(image=(1, 32, 7, 9), weight=(32, 1, 3, 3))
+        name, engine_id = "conv_depthwise", FROST_CONV_ID_BASE + 1
+        knobs = Config(0)
+    else:
+        channels = 96 if case == "c96" else 64
+        graph = make_graph(
+            image=(1, channels, 2, 7, 9), weight=(channels, channels, 3, 3, 3),
+            dtype=cudnn.data_type.BFLOAT16, padding=(1, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1),
+        )
+        name, engine_id, knobs = "frost_conv", FROST_CONV_ID_BASE, None
+    # Isolate ordering from hardware admission and fitted configuration choice.
+    engine = SimpleNamespace(name=name, engine_id=engine_id, check_support=lambda g: None,
+                             selector=SimpleNamespace(candidates=lambda facts: [knobs]))
+    monkeypatch.setattr(manifest, "engine_for_id", lambda identity: engine if identity == engine_id else None)
+    mode = getattr(cudnn.heur_mode, kind)
+    backend = [] if kind == "OPENSOURCE" else [PlanConfig(0, {}, mode=mode)]
+    native = [] if kind == "OPENSOURCE" else [PlanConfig(0, {})]
+    ours = [PlanConfig(engine_id, knobs)] if enabled else []
+    expected = native + ours if case == "c96" else ours + native
+    assert rank(graph, [engine] if enabled else [], backend, [mode]) == expected
+
+
+@pytest.mark.parametrize("case", ["c96", "dense", "depthwise"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_explicit_plan_availability_is_independent_of_automatic_order(monkeypatch, case, enabled):
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", str(int(enabled)))
+    if case == "depthwise":
+        graph = make_graph(image=(1, 32, 7, 9), weight=(32, 1, 3, 3))
+        engine_id = FROST_CONV_ID_BASE + 1
+    else:
+        channels = 96 if case == "c96" else 64
+        graph = make_graph(
+            image=(1, channels, 2, 7, 9), weight=(channels, channels, 3, 3, 3),
+            dtype=cudnn.data_type.BFLOAT16, padding=(1, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1),
+        )
+        engine_id = FROST_CONV_ID_BASE
+    # Explicit replay uses the canonical owner even with automatic opt-in off.
+    graph.create_execution_plan(engine_id, {})
+    assert graph.get_execution_plan_count() == 1
+    assert graph.get_engine_and_knobs_at_index(0) == (engine_id, {})

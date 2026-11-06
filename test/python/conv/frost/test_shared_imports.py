@@ -23,10 +23,28 @@ class Forbid(importlib.abc.MetaPathFinder):
             raise AssertionError('eager optional import: ' + fullname)
 sys.meta_path.insert(0, Forbid())
 import cudnn
-from cudnn.conv.frost import family_analyzer, configs, selector, engine_base
+from cudnn.conv.frost import family_analyzer, configs, selector, engine_base, depthwise_engine, depthwise_configs
 assert not any(name.split('.')[0] in {'torch', 'cutlass', 'jax'} for name in sys.modules)
 """
     result = subprocess.run([sys.executable, "-c", probe], text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_factory_and_depthwise_registration_do_not_import_kernels():
+    probe = """
+import importlib.abc
+import sys
+class Forbid(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.startswith('cudnn.conv.cutedsl.'):
+            raise AssertionError('eager kernel import: ' + fullname)
+sys.meta_path.insert(0, Forbid())
+from cudnn.conv.frost.engine import FrostConvEngines
+from cudnn.engines.engine_ids import FROST_CONV_ID_BASE
+engines = FrostConvEngines({'conv_depthwise': FROST_CONV_ID_BASE + 1})
+assert len(engines) == 1 and engines[0].name == 'conv_depthwise'
+"""
+    result = subprocess.run([sys.executable, "-c", probe], text=True, capture_output=True, timeout=90)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

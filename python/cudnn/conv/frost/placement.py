@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Convolution placement interface; measured family rules arrive with kernels.
+"""Convolution placement using measured family rules.
 
 Unmeasured new candidates follow cuDNN. The existing dense engine retains
 its historical position independently, in the family ranking hook.
@@ -10,9 +10,18 @@ its historical position independently, in the family ranking hook.
 LEAD = "lead"
 TRAIL = "trail"
 
-# Each later rule accepts (engine_name, Conv2dFacts, Config) and returns a
+
+def _depthwise(engine_name, facts, config):
+    if engine_name != "conv_depthwise":
+        return None
+    from .depthwise_configs import measured_placement
+
+    return LEAD if measured_placement(facts, config) else TRAIL
+
+
+# Each rule accepts (engine_name, Conv2dFacts, Config) and returns a
 # placement or None outside its measured domain. First applicable rule wins.
-RULES = ()
+RULES = (_depthwise,)
 
 
 def position(engine_name, facts, config):
