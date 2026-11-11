@@ -85,12 +85,28 @@ def test_non_channels_last_declines_before_family_compilation(tensor):
 
 
 @pytest.mark.parametrize("field", ["image", "output"])
-@pytest.mark.parametrize("elements", [2**31 - 1, 2**31, 2**31 + 1])
+@pytest.mark.parametrize("elements", [2**31 - 32, 2**31, 2**31 + 32])
 def test_unsafe_address_domain_is_refused_without_allocation(field, elements):
     from cudnn.conv.frost.depthwise_configs import indices_safe, SELECTOR
 
     facts = facts_for()
-    tensor = replace(getattr(facts, field), dim=(1, 32, 1, (elements + 31) // 32))
+    tensor = replace(getattr(facts, field), dim=(1, 32, 1, elements // 32))
     huge = replace(facts, **{field: tensor})
     for knobs in assignments():
         assert not indices_safe(huge, SELECTOR.schema.from_knobs(knobs))
+
+
+def test_single_legal_configuration_near_index_limit_supports_public_pin():
+    from cudnn.conv.frost.depthwise_configs import SELECTOR
+    from cudnn.conv.frost.depthwise_engine import ConvDepthwiseEngine
+    from cudnn.conv.frost.family_analyzer import analyze
+    from depthwise_test_utils import graph_for
+
+    graph = graph_for(n=12, c=1149, h=344, w=452)
+    facts = analyze(graph).require_2d()
+    legal, illegal = [SELECTOR.schema.from_knobs(knobs) for knobs in list(assignments())[-2:]]
+    assert SELECTOR.validate(facts, legal) == legal
+    with pytest.raises(ValueError, match="illegal"):
+        SELECTOR.validate(facts, illegal)
+    assert SELECTOR.default(facts) == legal
+    ConvDepthwiseEngine().check_support(graph)

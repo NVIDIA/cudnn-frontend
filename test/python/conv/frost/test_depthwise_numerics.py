@@ -84,3 +84,62 @@ def test_depthwise_every_selectable_config(monkeypatch, cudnn_handle, knobs, dty
             (191057, 0.2, "unbalanced"),
         ],
     )
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
+def test_single_legal_configuration_public_pin(monkeypatch, cudnn_handle, dtype):
+    # Public synthetic declaration with only scalar repeat=1 inside the safe
+    # address domain. Keep the FP32 oracle batch-local to bound scratch memory.
+    knobs = list(assignments())[-2]
+    graph = build_depthwise(monkeypatch, knobs=knobs, dtype=dtype, n=12, c=1149, h=344, w=452)
+    assert graph.get_engine_and_knobs_at_index(0)[1] == knobs
+    tensors = sorted((t for t in graph.tensors.values() if not t.is_virtual), key=lambda t: t.uid)
+    torch_dtype = torch.float16 if dtype == cudnn.data_type.HALF else torch.bfloat16
+    try:
+        x, weight, y = [torch.empty_strided(t.dim, t.stride, device="cuda", dtype=torch_dtype) for t in tensors]
+    except torch.OutOfMemoryError:
+        pytest.skip("insufficient memory for near-index-limit regression storage")
+    generator = torch.Generator(device="cuda").manual_seed(191003)
+    x.normal_(std=0.2, generator=generator)
+    weight.normal_(std=0.2, generator=generator)
+    y.fill_(float("nan"))
+    previous = cudnn.get_stream(cudnn_handle)
+    try:
+        cudnn.set_stream(cudnn_handle, torch.cuda.current_stream().cuda_stream)
+        graph.execute(dict(zip(tensors, (x, weight, y))), None, handle=cudnn_handle)
+        for batch in range(x.shape[0]):
+            padded = torch.nn.functional.pad(x[batch : batch + 1].float(), (1, 1, 1, 1))
+            expected = torch.zeros((1, *y.shape[1:]), device="cuda", dtype=torch.float32)
+            for kh in range(3):
+                for kw in range(3):
+                    expected += padded[:, :, kh : kh + y.shape[2], kw : kw + y.shape[3]] * weight[:, 0, kh, kw].float()[None, :, None, None]
+            check(y[batch : batch + 1], expected)
+    finally:
+        cudnn.set_stream(cudnn_handle, previous)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("knobs", [list(assignments())[i] for i in (0, 24, 48, 52)])
+@pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
+def test_unequal_spatial_padding(monkeypatch, cudnn_handle, knobs, dtype):
+    from cudnn.engines.engine_ids import FROST_CONV_ID_BASE
+    from shared_engine_utils import make_graph
+
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    graph = make_graph(image=(2, 32, 9, 11), weight=(32, 1, 3, 3), padding=(0, 2), dtype=dtype)
+    graph.create_execution_plan(FROST_CONV_ID_BASE + 1, knobs)
+    graph.select_plan(0)
+    graph.check_support()
+    graph.build_plans()
+    assert graph.selected_engine.name == "conv_depthwise"
+    pack, expected = bindings(graph)
+    previous = cudnn.get_stream(cudnn_handle)
+    try:
+        cudnn.set_stream(cudnn_handle, torch.cuda.current_stream().cuda_stream)
+        graph.execute(pack, None, handle=cudnn_handle)
+        check(list(pack.values())[-1], expected)
+    finally:
+        cudnn.set_stream(cudnn_handle, previous)

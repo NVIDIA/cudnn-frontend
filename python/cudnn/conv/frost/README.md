@@ -63,7 +63,10 @@ address natively or compute with the declared rounding steps.
 
 To add a family, supply a `FamilySelector` with a `ConfigSchema`, a short rule
 over graph sizes and a native legality predicate. A rule normally returns two
-to four distinct legal candidates. Candidate validation and
+to four distinct legal candidates for automatic ranking. Support and default
+selection use the first schema-valid legal choice independently of that count.
+An explicit legal pin can therefore work when automatic ranking declines a
+declaration with only one legal choice. Candidate validation and
 rank-preserving deduplication live in `selector.py`. Expose that selector on
 the engine's `selector` attribute; add its append-only manifest slot when a real
 kernel is ready. `heuristics.propose` transports offered configurations and

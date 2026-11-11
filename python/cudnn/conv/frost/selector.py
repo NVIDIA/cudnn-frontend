@@ -40,4 +40,11 @@ class FamilySelector:
         return ranked
 
     def default(self, facts):
-        return self.candidates(facts)[0]
+        # Support and explicit replay need one legal choice. Automatic ranking
+        # keeps its separate two-to-four candidate contract.
+        for candidate in self.choose(facts):
+            try:
+                return self.validate(facts, candidate)
+            except ValueError:
+                continue
+        raise ValueError("selector has no legal default configuration")

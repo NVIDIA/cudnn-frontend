@@ -115,6 +115,40 @@ def test_selector_rejects_empty_or_overlong_results():
             FamilySelector(s, lambda f: candidates, lambda f, c: True).candidates(None)
 
 
+def test_default_accepts_one_legal_choice_without_changing_automatic_ranking():
+    from cudnn.conv.frost.selector import FamilySelector
+
+    s = schema()
+    selector = FamilySelector(s, lambda facts: [s.default], lambda facts, config: True)
+    assert selector.default(None) == s.default
+    with pytest.raises(ValueError, match="2.*4"):
+        selector.candidates(None)
+
+
+def test_default_selects_first_schema_valid_legal_choice():
+    from cudnn.conv.frost.configs import Config
+    from cudnn.conv.frost.selector import FamilySelector
+
+    s = schema()
+    first = s.from_knobs({cudnn.knob_type.KERNEL_CFG: 1, cudnn.knob_type.STAGES: 3})
+    second = s.from_knobs({cudnn.knob_type.KERNEL_CFG: 1, cudnn.knob_type.STAGES: 2})
+    choices = [Config(99, ()), s.default, first, second]
+    selector = FamilySelector(s, lambda facts: choices, lambda facts, config: config != s.default)
+    assert selector.default(None) == first
+
+
+@pytest.mark.parametrize("choices", ["empty", "malformed", "illegal"])
+def test_default_declines_when_no_schema_valid_legal_choice_exists(choices):
+    from cudnn.conv.frost.configs import Config
+    from cudnn.conv.frost.selector import FamilySelector
+
+    s = schema()
+    candidates = {"empty": [], "malformed": [Config(99, ())], "illegal": [s.default]}[choices]
+    selector = FamilySelector(s, lambda facts: candidates, lambda facts, config: False)
+    with pytest.raises(ValueError, match="no legal default configuration"):
+        selector.default(None)
+
+
 def test_configuration_records_detach_mutable_construction_inputs():
     from cudnn.conv.frost.configs import Config, ConfigSchema, KnobAxis, Variant
 
