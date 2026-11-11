@@ -319,6 +319,13 @@ Training may compact valid active indices only if forward and backward share tha
 
 ## Linear-attention decay factorisation range
 
+SM90 KDA apply kernels round state operands to BF16 for MMA. Do not derive
+the span transition by subtracting seeded apply results: `F(I,V)-F(0,V)`
+amplifies their V-dependent rounding. Use the direct FP32 summary engine.
+Its weak-decay path uses `expm1(g)` with FMA instead of materializing a
+rounded near-one factor; `test/python/linear_attention/hopper/test_kda_summary_sm90.py` pins V independence,
+FP64 state/transition parity, and 64-span composition without relaxing tolerances.
+
 Splitting decay `2^(g[t] - g[s])` into `exp2(+g[t])` and `rcp(exp2(g[s]))` on separate MMA operands breaks inside the documented gate range `alpha = exp(g)` in (0, 1]: at an in-tile log2 prefix of -126 with bf16 operands (NaN) and about -16 with fp16 (overflow). Tests drawing `alpha` from `uniform(0.5, 1)` miss this.
 
 - Route such tiles through `linear_attention/frost/common/steep_decay.py` (keeps `g[t] - g[s] <= 0`; its docstring holds dispatch and sync invariants). Keep the exact path out of the fast kernel.
