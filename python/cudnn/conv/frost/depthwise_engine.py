@@ -17,7 +17,7 @@ def compiler_major():
 
 class ConvDepthwiseEngine(ConvFamilyEngine):
     name = "conv_depthwise"
-    supported_sms = (100, 103, 107)
+    supported_sms = (100, 107)
     selector = SELECTOR
 
     def _support(self, graph, device):

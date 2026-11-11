@@ -99,7 +99,7 @@ def test_unsafe_address_domain_is_refused_without_allocation(field, elements):
 def test_single_legal_configuration_near_index_limit_supports_public_pin():
     from cudnn.conv.frost.depthwise_configs import SELECTOR
     from cudnn.conv.frost.depthwise_engine import ConvDepthwiseEngine
-    from cudnn.conv.frost.family_analyzer import analyze
+    from cudnn.conv.frost.heuristics import analyze_facts as analyze
     from depthwise_test_utils import graph_for
 
     graph = graph_for(n=12, c=1149, h=344, w=452)

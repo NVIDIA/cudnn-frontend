@@ -17,7 +17,8 @@ The initial size envelope is N=1..32, C=32..1152, H=7..384, W=7..640;
 rounded launch and halo arithmetic must also fit signed 32-bit indexing.
 Vector configurations require channels divisible by their vector width.
 
-The supported GPU targets are SM100, SM103 and SM107. The engine checks the
+The supported GPU targets are SM100 and SM107. GB300 (SM103): not yet
+supported; native qualification is planned follow-up work. The engine checks the
 installed DSL before importing any depthwise kernel. It requires DSL 4.8.0
 or later and the CUDA 13 compiler flavor; SM107 additionally requires the
 DSL's `sm_107a` target (present in 4.8). CUDA 12 DSL builds are unqualified
@@ -72,9 +73,9 @@ the engine's `selector` attribute; add its append-only manifest slot when a real
 kernel is ready. `heuristics.propose` transports offered configurations and
 one cuDNN marker. The public-grid depthwise rules lead cuDNN on measured
 SM100/SM107 declarations with channels divisible by 16 and equal spatial
-padding. Unmeasured candidates follow cuDNN; SM103 uses the Blackwell candidate
-order with conservative placement. Dense ranking builds on upstream's hook from #2089, keeping its BF16 C96
-backend-first rule unchanged and its ordinary dense preference.
+padding. Unmeasured candidates follow cuDNN. Dense ranking builds on
+upstream's hook from #2089, keeping its BF16 C96 backend-first rule unchanged
+and its ordinary dense preference.
 FE owns mode assembly, filtering and deduplication across modes.
 
 Configuration records are immutable and use the existing public
@@ -102,6 +103,10 @@ synchronizes or owns a cuDNN handle. A family launchable must obey the same
 contract. Use the ordinary FE graph preparation and execution API for both
 cuDNN and these engines. Shared contract tests under `test/python/conv/frost/`
 use a temporary one-channel 1x1 test engine that is never in the manifest.
+
+## Follow-ups
+
+- Native GB300 (SM103) qualification of conv_depthwise, then admit SM103.
 
 Graphs declared with `is_override_shape_enabled=True` decline at support
 checking, so FE can select a provider that serves those override requests.
