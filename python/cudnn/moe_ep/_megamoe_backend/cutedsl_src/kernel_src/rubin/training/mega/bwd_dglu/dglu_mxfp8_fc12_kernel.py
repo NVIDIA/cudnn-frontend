@@ -99,6 +99,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
         phase_interleave_fuse_ready_probe_and_producer_claim: bool = False,
         use_scaled_cvt: bool = False,
         weight_storage_mode: WeightStorageMode = "contiguous",
+        target_arch: Optional[str] = None,
     ) -> None:
         # Validate (ab_dtype, sf_vec_size) pairing.
         if sf_vec_size in self.VALID_AB_DTYPE_SF_SIZE:
@@ -187,8 +188,9 @@ class Sm107Mxfp8DgluDfc21Kernel:
             # scaled::n1::ue8m0 is accepted by ptxas only for the
             # architecture-specific Rubin target, not sm_107/sm_107f.
             from cutlass.cutlass_dsl import CuTeDSL
+            from cutlass.base_dsl import Arch
 
-            target = CuTeDSL._get_dsl().get_arch_enum()
+            target = CuTeDSL._get_dsl().get_arch_enum() if target_arch is None else Arch.from_string(target_arch)
             target_tuple = (
                 int(target.major),
                 int(target.minor),
@@ -351,7 +353,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
         self.tmem_dealloc_sync_bar_id = 3
         self.epi_subtile_bar_ids = (4, 5, 6, 7)
 
-        self.smem_capacity = utils.get_smem_capacity_in_bytes()
+        self.smem_capacity = utils.get_smem_capacity_in_bytes(None if target_arch is None else target_arch.rstrip("af"))
         self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols(
             self.arch
         )

@@ -294,6 +294,8 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         fc2_tma_stages: Optional[int] = None,
         enable_col_quant: bool = False,
         weight_storage_mode: WeightStorageMode = "contiguous",
+        target_arch: Optional[str] = None,
+        sm_count: Optional[int] = None,
     ) -> "Sm107MegaMoEMxfp8GluKernel":
         """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature."""
         if static_expert_shape is None:
@@ -365,9 +367,16 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 **({"enable_col_quant": True} if enable_col_quant else {}),
             }
         )
-        return cls(problem_desc, impl_desc)
+        return cls(problem_desc, impl_desc, target_arch=target_arch, sm_count=sm_count)
 
-    def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+    def __init__(
+        self,
+        problem_desc: ProblemDesc,
+        impl_desc: ImplDesc,
+        *,
+        target_arch: Optional[str] = None,
+        sm_count: Optional[int] = None,
+    ) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
 
         # -- Extract descriptors into locals matching the legacy param names so the body below
@@ -511,6 +520,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             fc2_use_bulk=fc2_use_bulk,
             fc2_tma_stages=fc2_tma_stages,
             weight_storage_mode=weight_storage_mode,
+            target_arch=target_arch,
         )
 
         # --- Warp topology: append transfer warps after the compute warps. ---
@@ -650,6 +660,8 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 sf_padding_block=self.sf_padding_block,
                 # Local integration ABI consumed by MoeEP WGrad operands.
                 dst_k_major=False,
+                target_arch=target_arch,
+                sm_count=sm_count,
             )
 
     def get_aux_output_shapes(self) -> dict:

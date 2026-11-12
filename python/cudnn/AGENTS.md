@@ -300,6 +300,15 @@ traces each retain their own launch arguments.
 
 JAX: tracers do not reveal buffer placement. A default device may supply tuning properties only if launch and scratch sizes stay valid on every supported execution device. Pin the compiler architecture and query shared-memory limits for the build device; unrelated GPUs must not affect eligibility. Cache launchers by full configuration including device. Tests use `jax.default_device` without hiding other GPUs and reuse jitted functions on non-default devices with changed inputs and gradients (`test/python/norm/jax/test_norm_jax.py`).
 
+Symmetric communication storage must retain its address outside XLA buffer
+assignment. Bind it through an owning native launch context, close explicitly,
+and chain distributed calls through array dependencies in the same order on
+every PE. `has_side_effect=True` prevents elimination but does not order calls.
+The MoeEP JAX EP2 tests cover this lifecycle and saved-state reuse.
+For side-effecting FFI calls, verify reuse with `jax.jit(fn).lower(...).compile()`.
+`jax.no_tracing` on the Python JIT wrapper rejects its required slow dispatch
+before checking the compilation cache, even when no compilation is needed.
+
 ## Adding a new frontend-only API — required checklist
 
 1. Kernel package under the closest existing family (layout above).
