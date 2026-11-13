@@ -947,7 +947,7 @@ Only one CUDA toolkit version of cuDNN 9 can be installed at a time.
 
 ### Verifying the Install on Linux
 
-To verify that cuDNN is installed and is running properly, compile the `mnistCUDNN` sample located in the `/usr/src/cudnn_samples_v9` directory in the Debian file.
+To verify that cuDNN is installed and is running properly, build and run the `mnistCUDNN` sample located in the `/usr/src/cudnn_samples_v9` directory. The cuDNN samples build with CMake 3.27 or newer.
 
 1. Install the cuDNN samples.
 
@@ -961,22 +961,33 @@ To verify that cuDNN is installed and is running properly, compile the `mnistCUD
    sudo dnf -y install libcudnn9-samples
    ```
 
-2. Go to the writable path.
+2. Install FreeImage, which the `mnistCUDNN` sample uses to read its input images. For example, on Ubuntu:
 
    ```
-   cd $HOME/cudnn_samples_v9/mnistCUDNN
+   sudo apt-get -y install libfreeimage-dev
    ```
 
-3. Compile the `mnistCUDNN` sample.
+   If CMake cannot find FreeImage, it prints a warning and skips the `mnistCUDNN` sample.
+
+3. Copy the samples to a writable path and go to that directory.
 
    ```
-   make clean && make
+   cp -r /usr/src/cudnn_samples_v9 $HOME
+   cd $HOME/cudnn_samples_v9
    ```
 
-4. Run the `mnistCUDNN` sample.
+4. Configure the samples and compile the `mnistCUDNN` sample.
 
    ```
-   ./mnistCUDNN
+   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+   cmake --build build --config Release --parallel --target mnistCUDNN
+   ```
+
+5. Run the `mnistCUDNN` sample. The sample loads its data from the `data` directory, so run it from the `mnistCUDNN` directory.
+
+   ```
+   cd mnistCUDNN
+   ../build/mnistCUDNN/mnistCUDNN
    ```
 
 If cuDNN is properly installed and running on your Linux system, you will see a message similar to the following:
@@ -984,6 +995,14 @@ If cuDNN is properly installed and running on your Linux system, you will see a 
 ```
 Test passed!
 ```
+
+You can also run the `mnistCUDNN` tests with CTest from the `cudnn_samples_v9` directory:
+
+```
+ctest --test-dir build -L mnist --output-on-failure
+```
+
+For more information about building and testing all of the cuDNN samples, refer to the `README.md` file in the `cudnn_samples_v9` directory.
 
 ### Upgrading From Older Versions of cuDNN to cuDNN 9.x.y
 
