@@ -31,6 +31,10 @@ for current-runtime checks and retained verification gaps.
 
 ## API support by GPU
 
+JAX expert-parallel MoE is temporarily unavailable pending integration with
+CuTeDSL's JAX bridge. FP8 projection decode requires CuTeDSL 4.9.0 and remains
+unverified through that bridge; earlier measurements used a removed FFI path.
+
 The shared SDPA backward delta preprocess retains per-row arithmetic when
 batch or head counts require a flat launch grid. Direct-helper replay,
 batch-isolation and changed-input capture checks cover FP16/BF16 on SM80 and
@@ -40,13 +44,6 @@ SDPA support on SM89, or qualify the new grid boundary on SM103, SM107 or
 SM120. SM100 also retains the tested D512 THD graph/standalone integration;
 full attention chains at the new boundary remain unverified. See the
 [delta grid qualification record](../../test/python/determinism_goldens/README.md#shared-backward-delta-grid-boundaries-2026-11-16).
-
-`MoeEpJax` has verified EP2 replay on SM107 for BF16 activations, FP32
-upstream gradients and BF16 combine, including every defined saved/operand
-byte. Batch invariance is unmeasured, so its combined status remains
-Unverified. Receiver padding is unspecified and may differ between calls;
-only the expert rows selected by counts/offsets and their used scale bytes
-are meaningful. Full retained-buffer immutability is checked separately.
 
 The four linear-attention APIs are in `cudnn.linear_attention.ops`; bprop uses
 PyTorch autograd through the same API. The two fused GDN step entries
@@ -125,9 +122,9 @@ arbitrary user callbacks.
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
 | `shared_expert_decode_forward_jax` | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | SM100: Unverified; SM103: Supported | Unverified |
-| `fp8_projection_decode_forward_jax` | fprop (inference step) | FP8 E4M3 in; BF16 out; FP32 accumulate | Unsupported | SM100: Unverified; SM103: Supported | Unverified |
-| `MoeEpJax.inference`, `MoeEpJax.training_forward` | fprop | BF16/FP32 activation; native MXFP8 weights; BF16 out | Unsupported | Unsupported | Unverified |
-| `MoeEpJax.training_backward` | explicit bprop | BF16/FP32 upstream; BF16 dactivation; FP32 routing gradient; MXFP8 WGrad operands | Unsupported | Unsupported | Unverified |
+| `fp8_projection_decode_forward_jax` | fprop (inference step) | FP8 E4M3 in; BF16 out; FP32 accumulate | Unsupported | Unverified | Unverified |
+| `MoeEpJax.inference`, `MoeEpJax.training_forward` | fprop | BF16/FP32 activation; native MXFP8 weights; BF16 out | Unsupported | Unsupported | Unsupported |
+| `MoeEpJax.training_backward` | explicit bprop | BF16/FP32 upstream; BF16 dactivation; FP32 routing gradient; MXFP8 WGrad operands | Unsupported | Unsupported | Unsupported |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `SwigluFp4Decode` (block-scaled FP4 gate / up product with SwiGLU for decode rows) | fprop (inference step) | FP4 E2M1 in / out with E4M3 block scales; FP32 accumulate; BF16 intermediate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AttentionPrepareDecode` (attention preparation decode step) | fprop (inference step) | BF16 in and out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
