@@ -28,12 +28,18 @@ Follow the instructions described in the [CUDA Installation Guide for Linux](htt
    cp -r /usr/src/cudnn_samples_v9 $HOME
    ```
 
-2.  For each sample, execute the following commands.
+2. Configure the samples for the aarch64 target and compile them. The cuDNN samples build with CMake 3.27 or newer.
 
-    ```
-    cd $HOME/cudnn_samples_v9/(each sample)
-    sudo make TARGET_ARCH=aarch64 SBSA=1
-    ```
+   ```
+   cd $HOME/cudnn_samples_v9
+   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+       -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+       -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+       -DCMAKE_CUDA_HOST_COMPILER=aarch64-linux-gnu-g++
+   cmake --build build --config Release --parallel
+   ```
+
+   The compiled samples are in `build/<sample>/`. Copy them to the target system to run them. The `mnistCUDNN` sample loads its data from the `data` directory, so also copy the `mnistCUDNN/data` directory and run `mnistCUDNN` from the directory that contains it.
 
 ## Linux aarch64-Jetson
 
@@ -55,9 +61,15 @@ Follow the instructions described in [Installing cuDNN on Linux](https://docs.nv
    cp -r /usr/src/cudnn_samples_v9 $HOME
    ```
 
-2.  For each sample, execute the following commands.
+2. Configure the samples for the aarch64 target and compile them. The cuDNN samples build with CMake 3.27 or newer.
 
-    ```
-    cd $HOME/cudnn_samples_v9/(each sample)
-    sudo make TARGET_ARCH=aarch64
-    ```
+   ```
+   cd $HOME/cudnn_samples_v9
+   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+       -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+       -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+       -DCMAKE_CUDA_HOST_COMPILER=aarch64-linux-gnu-g++
+   cmake --build build --config Release --parallel
+   ```
+
+   The compiled samples are in `build/<sample>/`. Copy them to the target system to run them. The `mnistCUDNN` sample loads its data from the `data` directory, so also copy the `mnistCUDNN/data` directory and run `mnistCUDNN` from the directory that contains it.
