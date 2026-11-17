@@ -196,17 +196,20 @@ def test_upstream_and_depthwise_ordering(monkeypatch, case, kind, enabled):
     if case == "depthwise":
         graph = make_graph(image=(1, 32, 7, 9), weight=(32, 1, 3, 3))
         name, engine_id = "conv_depthwise", FROST_CONV_ID_BASE + 1
-        knobs = Config(0)
+        knobs = Config(0, (("rows", 4), ("cols", 2), ("threads", 128), ("vector", 4)))
     else:
         channels = 96 if case == "c96" else 64
         graph = make_graph(
-            image=(1, channels, 2, 7, 9), weight=(channels, channels, 3, 3, 3),
-            dtype=cudnn.data_type.BFLOAT16, padding=(1, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1),
+            image=(1, channels, 2, 7, 9),
+            weight=(channels, channels, 3, 3, 3),
+            dtype=cudnn.data_type.BFLOAT16,
+            padding=(1, 1, 1),
+            stride=(1, 1, 1),
+            dilation=(1, 1, 1),
         )
         name, engine_id, knobs = "frost_conv", FROST_CONV_ID_BASE, None
     # Isolate ordering from hardware admission and fitted configuration choice.
-    engine = SimpleNamespace(name=name, engine_id=engine_id, check_support=lambda g: None,
-                             selector=SimpleNamespace(candidates=lambda facts: [knobs]))
+    engine = SimpleNamespace(name=name, engine_id=engine_id, check_support=lambda g: None, selector=SimpleNamespace(candidates=lambda facts: [knobs]))
     monkeypatch.setattr(manifest, "engine_for_id", lambda identity: engine if identity == engine_id else None)
     mode = getattr(cudnn.heur_mode, kind)
     backend = [] if kind == "OPENSOURCE" else [PlanConfig(0, {}, mode=mode)]
@@ -226,11 +229,20 @@ def test_explicit_plan_availability_is_independent_of_automatic_order(monkeypatc
     else:
         channels = 96 if case == "c96" else 64
         graph = make_graph(
-            image=(1, channels, 2, 7, 9), weight=(channels, channels, 3, 3, 3),
-            dtype=cudnn.data_type.BFLOAT16, padding=(1, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1),
+            image=(1, channels, 2, 7, 9),
+            weight=(channels, channels, 3, 3, 3),
+            dtype=cudnn.data_type.BFLOAT16,
+            padding=(1, 1, 1),
+            stride=(1, 1, 1),
+            dilation=(1, 1, 1),
         )
         engine_id = FROST_CONV_ID_BASE
-    # Explicit replay uses the canonical owner even with automatic opt-in off.
+    # Explicit replay preserves upstream's slot availability gate.
+    if not enabled:
+        with pytest.raises(ValueError, match=f"no python engine on this graph owns engine_id {engine_id}"):
+            graph.create_execution_plan(engine_id, {})
+        assert graph.get_execution_plan_count() == 0
+        return
     graph.create_execution_plan(engine_id, {})
     assert graph.get_execution_plan_count() == 1
     assert graph.get_engine_and_knobs_at_index(0) == (engine_id, {})

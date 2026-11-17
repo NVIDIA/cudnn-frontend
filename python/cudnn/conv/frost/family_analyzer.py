@@ -17,7 +17,6 @@ from typing import Any
 
 import cudnn
 
-
 _LOG = logging.getLogger("cudnn.conv.frost.family_analyzer")
 
 
