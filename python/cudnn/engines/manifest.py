@@ -138,6 +138,10 @@ class EngineFamily:
     # resolved defaults on explicit replay. The opaque BACKEND_HEURISTIC_ENGINE_ID sentinel may also be declined
     # when its unfiltered fallback cannot be made safe. This is a measured defect, never ranking policy.
     backend_plan_guard: Optional[Tuple[str, str]] = None
+    # Skip analyzer/proposal imports and graph analysis when no slot can be offered.
+    # Declare only when engines do not need cached facts while disabled and backend
+    # guards do not consume those facts. Other families retain their existing hooks.
+    skip_hooks_when_disabled: bool = False
 
     @property
     def id_end(self) -> int:
@@ -462,6 +466,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         slots={"frost_conv_fprop": EngineSlot(0, opt_in=True), "conv_depthwise": EngineSlot(1, opt_in=True)},
         analyzer=("cudnn.conv.frost.fprop_heuristics", "analyze_facts"),
         heuristics=("cudnn.conv.frost.fprop_heuristics", "propose"),
+        skip_hooks_when_disabled=True,
     ),
     EngineFamily(
         FROST_CONV_WGRAD_ID_BASE,
@@ -546,6 +551,11 @@ def _resolve(family: EngineFamily, ref: Optional[Tuple[str, str]], what: str):
         return None
 
 
+def _skip_disabled_hooks(family: EngineFamily) -> bool:
+    # Resolvers have no graph: an unlocked_by attribute could still offer a slot.
+    return family.skip_hooks_when_disabled and not family.offered_ids() and not any(slot.unlocked_by for slot in family.slots.values())
+
+
 def resolve_heuristics(family: EngineFamily):
     """The family's proposal callable, or None when it declares none.
 
@@ -554,7 +564,7 @@ def resolve_heuristics(family: EngineFamily):
     block goes (ours first when absent). Mode blocks, the delegating entry and
     dedup happen once for every family in ``engines/heuristics._assemble``.
     """
-    if family.name == "frost_conv" and not family.offered_ids():
+    if _skip_disabled_hooks(family):
         return None
     return _resolve(family, family.heuristics, "heuristics")
 
@@ -570,7 +580,7 @@ def resolve_analyzer(family: EngineFamily):
     Planning resolves it and attaches the record to the frozen graph; the
     family's heuristics and engines then read that same record back.
     """
-    if family.name == "frost_conv" and not family.offered_ids():
+    if _skip_disabled_hooks(family):
         return _no_facts
     return _resolve(family, family.analyzer, "analyzer")
 
