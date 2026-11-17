@@ -817,6 +817,9 @@ SDPA_backward_attributes& set_deterministic_algorithm(bool const value);
 
 SDPA_backward_attributes& set_compute_data_type(DataType_t const value);
 
+// Sets the underlying SDPA backward implementation to use (default is AUTO).
+SDPA_backward_attributes& set_implementation(AttentionImplementation_t value);
+
 ```
 
 #### Python API
@@ -843,6 +846,7 @@ graph.sdpa_backward(
     diagonal_band_right_bound=None,       # Right bound (must match forward)
     dropout=None,                         # Dropout config (must match forward)
     use_deterministic_algorithm=False,    # Force deterministic gradient computation
+    implementation=AUTO,                  # SDPA backward implementation: AUTO, COMPOSITE, UNIFIED
     compute_data_type=NOT_SET,            # Computation data type
     name=None,                            # Operation name
 )
@@ -871,6 +875,7 @@ graph.sdpa_backward(
 - `dropout` (Optional[tuple]): Dropout configuration. Must match the forward pass to ensure the same dropout mask is applied.
 - `use_deterministic_algorithm` (Optional[bool]): If True, forces deterministic gradient computation. This ensures bitwise-identical results across multiple runs but may be slower. Default is False.
   - **Known issue (backward, f16/bf16, cc 9.0)**: backend engine 6 returns a wrong dQ (and, with fewer KV heads than query heads, a wrong dK) for a deterministic dense graph whose head pair is inside `128 < d_qk <= 192`, `64 < d_v <= 128` other than (192, 128), unless the mask is causal on the top-left diagonal. The frontend keeps the engine off such graphs until a cuDNN release with the fix is recorded in `DETERMINISTIC_DENSE_DQ_FIXED_IN` (`python/cudnn/sdpa/bwd/backend_guard.py`); the remaining backend engines and FROST serve them. Packed graphs and graphs without the deterministic request are not affected.
+- `implementation` (Optional[cudnn.attention_implementation]): SDPA backward implementation to use. `AUTO` (default), `COMPOSITE`, or `UNIFIED`. `UNIFIED` lowers the backward pass to a single cuDNN SDPA backward operation and requires cuDNN 9.27+; it currently covers dense FP16/BF16 graphs without masks, bias, dropout or the deterministic algorithm, and `AUTO` falls back to `COMPOSITE` for everything else.
 - `compute_data_type` (Optional[cudnn.data_type]): Data type for internal computation.
 - `name` (Optional[str]): Name for the operation.
 
