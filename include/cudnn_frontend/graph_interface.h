@@ -3816,7 +3816,13 @@ class Graph : public ICudnn, public INode {
                                     std::make_unique<UnifiedSDPANode>(std::move(sdpa_attributes), context));
                         }
                     } else if (tag == "SDPA_BWD") {
-                        auto sdpa_bwd_attributes = j_sub_node.get<SDPA_backward_attributes>();
+                        // JSON written before the unified backward node existed has no "implementation" key and
+                        // was always lowered through the composite node.
+                        auto j_sdpa_bwd = j_sub_node;
+                        if (!j_sdpa_bwd.contains("implementation")) {
+                            j_sdpa_bwd["implementation"] = AttentionImplementation_t::COMPOSITE;
+                        }
+                        auto sdpa_bwd_attributes = j_sdpa_bwd.get<SDPA_backward_attributes>();
                         CHECK_TENSORS(sdpa_bwd_attributes);
                         FILL_GLOBAL_IO_TENSOR_MAP(sdpa_bwd_attributes);
                         switch (sdpa_bwd_attributes.implementation) {

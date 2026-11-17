@@ -421,6 +421,8 @@ NLOHMANN_JSON_SERIALIZE_ENUM(SDPA_backward_attributes::input_names,
                                  {SDPA_backward_attributes::input_names::Dropout_scale, "Dropout_scale"},
                                  {SDPA_backward_attributes::input_names::Dropout_scale_inv, "Dropout_scale_inv"},
                                  {SDPA_backward_attributes::input_names::SINK_TOKEN, "SINK_TOKEN"},
+                                 {SDPA_backward_attributes::input_names::CU_SEQ_LEN_Q, "CU_SEQ_LEN_Q"},
+                                 {SDPA_backward_attributes::input_names::CU_SEQ_LEN_KV, "CU_SEQ_LEN_KV"},
                              })
 
 NLOHMANN_JSON_SERIALIZE_ENUM(SDPA_backward_attributes::output_names,
