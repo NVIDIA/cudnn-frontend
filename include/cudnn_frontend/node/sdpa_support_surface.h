@@ -1060,6 +1060,31 @@ SDPA_backward_attributes::verify_sdpa_backward_support_surface_for_implementatio
         return true;
     };
 
+    // Whether every present Q/K/V/O/dO/dQ/dK/dV I/O tensor with a resolved dtype uses the same one.
+    auto const io_dtypes_match = [this, &has_input, &has_output]() {
+        DataType_t seen = DataType_t::NOT_SET;
+        auto const ok   = [&seen](DataType_t dt) {
+            if (dt == DataType_t::NOT_SET) {
+                return true;
+            }
+            if (seen == DataType_t::NOT_SET) {
+                seen = dt;
+            }
+            return dt == seen;
+        };
+        for (auto const name : {input_names::Q, input_names::K, input_names::V, input_names::O, input_names::dO}) {
+            if (has_input(name) && !ok(inputs.at(name)->get_data_type())) {
+                return false;
+            }
+        }
+        for (auto const name : {output_names::dQ, output_names::dK, output_names::dV}) {
+            if (has_output(name) && !ok(outputs.at(name)->get_data_type())) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     switch (impl) {
         case AttentionImplementation_t::AUTO:
             // This function should not be called with AUTO.
@@ -1075,6 +1100,21 @@ SDPA_backward_attributes::verify_sdpa_backward_support_surface_for_implementatio
                     return {error_code_t::GRAPH_NOT_SUPPORTED,
                             "Composite SDPA backward node doesn't support cumulative sequence lengths (CU_SEQ_LEN_Q / "
                             "CU_SEQ_LEN_KV)"};
+                }
+            }
+            // The composite engines convert dQ with Q's 16-bit type on their non-deterministic plans, so a dQ of the
+            // other 16-bit type comes out wrong. The deterministic plan on SM10x converts it correctly.
+            if (has_input(input_names::Q) && has_output(output_names::dQ)) {
+                auto const is_16bit = [](DataType_t dt) {
+                    return dt == DataType_t::HALF || dt == DataType_t::BFLOAT16;
+                };
+                DataType_t const q_type        = inputs.at(input_names::Q)->get_data_type();
+                DataType_t const dq_type       = outputs.at(output_names::dQ)->get_data_type();
+                bool const sm10x_deterministic = context.get_sm_version() / 10 == 10 && is_deterministic_algorithm;
+                if (is_16bit(q_type) && is_16bit(dq_type) && q_type != dq_type && !sm10x_deterministic) {
+                    return {error_code_t::GRAPH_NOT_SUPPORTED,
+                            "Composite SDPA backward node doesn't support a dQ of the other 16-bit data type than Q "
+                            "(FP16 vs BF16), except with the deterministic algorithm on SM10x"};
                 }
             }
             break;
@@ -1169,6 +1209,62 @@ SDPA_backward_attributes::verify_sdpa_backward_support_surface_for_implementatio
                 if (!unified_layouts_ok && value != nullptr && value->get_ragged_offset() != nullptr) {
                     return {error_code_t::GRAPH_NOT_SUPPORTED,
                             "Unified SDPA backward node doesn't yet support ragged (packed) layouts on this device"};
+                }
+            }
+
+            // The unified engine carries one 16-bit type, Q's, for the kernels and their helper kernels, so a port of
+            // the other 16-bit type would be read or written as Q's type. AUTO sends such graphs to the composite node.
+            if (!io_dtypes_match()) {
+                return {error_code_t::GRAPH_NOT_SUPPORTED,
+                        "Unified SDPA backward node needs Q, K, V, O, dO, dQ, dK and dV to share one data type (all "
+                        "FP16 or all BF16)"};
+            }
+
+            // Ragged (THD) layouts on the unified engine: every one of Q, K, V, O, dO, dQ, dK and dV is ragged or none
+            // is, Stats is packed like Q, and the kernels that compute dQ outside the main kernel do not serve a
+            // ragged dQ. Those are the deterministic plans on SM10x (and on SM9x when dBias is requested, which keeps
+            // the dS workspace) and the d = 256 plan on SM10x. The composite node serves these graphs where it can.
+            bool any_ragged = false;
+            bool all_ragged = true;
+            for (auto const name : {input_names::Q, input_names::K, input_names::V, input_names::O, input_names::dO}) {
+                if (has_input(name)) {
+                    bool const ragged = inputs.at(name)->get_ragged_offset() != nullptr;
+                    any_ragged        = any_ragged || ragged;
+                    all_ragged        = all_ragged && ragged;
+                }
+            }
+            for (auto const name : {output_names::dQ, output_names::dK, output_names::dV}) {
+                // An output's layout may not be configured yet when AUTO is resolved; validation re-runs this check.
+                if (has_output(name) && !outputs.at(name)->get_dim().empty()) {
+                    bool const ragged = outputs.at(name)->get_ragged_offset() != nullptr;
+                    any_ragged        = any_ragged || ragged;
+                    all_ragged        = all_ragged && ragged;
+                }
+            }
+            if (any_ragged && !all_ragged) {
+                return {error_code_t::GRAPH_NOT_SUPPORTED,
+                        "Unified SDPA backward node needs ragged (packed) layouts on all of Q, K, V, O, dO, dQ, dK and "
+                        "dV, or on none of them"};
+            }
+            bool const q_ragged =
+                has_input(input_names::Q) && inputs.at(input_names::Q)->get_ragged_offset() != nullptr;
+            if (q_ragged && has_input(input_names::Stats) &&
+                inputs.at(input_names::Stats)->get_ragged_offset() == nullptr) {
+                return {error_code_t::GRAPH_NOT_SUPPORTED,
+                        "Unified SDPA backward node needs a ragged (packed) Stats tensor for ragged layouts"};
+            }
+            if (q_ragged) {
+                int64_t const d_qk =
+                    inputs.at(input_names::Q)->get_dim().size() == 4 ? inputs.at(input_names::Q)->get_dim()[3] : 0;
+                if (unified_sm_major == 10 && (is_deterministic_algorithm || d_qk == 256)) {
+                    return {error_code_t::GRAPH_NOT_SUPPORTED,
+                            "Unified SDPA backward node doesn't yet support ragged (packed) layouts with the "
+                            "deterministic algorithm or d = 256 on SM10x"};
+                }
+                if (unified_sm_major == 9 && is_deterministic_algorithm && has_output(output_names::dBias)) {
+                    return {error_code_t::GRAPH_NOT_SUPPORTED,
+                            "Unified SDPA backward node doesn't yet support ragged (packed) layouts with the "
+                            "deterministic algorithm and dBias on SM9x"};
                 }
             }
 
