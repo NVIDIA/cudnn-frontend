@@ -14,9 +14,9 @@ TRAIL = "trail"
 def _depthwise(engine_name, facts, config):
     if engine_name != "conv_depthwise":
         return None
-    from .depthwise_configs import measured_placement
-
-    return LEAD if measured_placement(facts, config) else TRAIL
+    # A fitted kernel configuration is not a full FE execution measurement.
+    # Keep cuDNN first until the public graph benchmark qualifies placement.
+    return TRAIL
 
 
 # Each rule accepts (engine_name, Conv2dFacts, Config) and returns a

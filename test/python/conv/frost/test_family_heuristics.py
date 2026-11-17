@@ -186,6 +186,7 @@ def test_mode_assembly_and_dedup_remain_with_fe(monkeypatch):
 @pytest.mark.parametrize("kind", ["A", "FALLBACK", "OPENSOURCE"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_upstream_and_depthwise_ordering(monkeypatch, case, kind, enabled):
+    from cudnn.conv.frost import placement
     from cudnn.conv.frost.configs import Config
     from cudnn.engines import manifest
     from cudnn.engines.heuristics import rank
@@ -196,7 +197,7 @@ def test_upstream_and_depthwise_ordering(monkeypatch, case, kind, enabled):
     if case == "depthwise":
         graph = make_graph(image=(1, 32, 7, 9), weight=(32, 1, 3, 3))
         name, engine_id = "conv_depthwise", FROST_CONV_ID_BASE + 1
-        knobs = Config(0, (("rows", 4), ("cols", 2), ("threads", 128), ("vector", 4)))
+        knobs = Config(987)  # Opaque to ranking; selector admission is tested separately.
     else:
         channels = 96 if case == "c96" else 64
         graph = make_graph(
@@ -211,6 +212,7 @@ def test_upstream_and_depthwise_ordering(monkeypatch, case, kind, enabled):
     # Isolate ordering from hardware admission and fitted configuration choice.
     engine = SimpleNamespace(name=name, engine_id=engine_id, check_support=lambda g: None, selector=SimpleNamespace(candidates=lambda facts: [knobs]))
     monkeypatch.setattr(manifest, "engine_for_id", lambda identity: engine if identity == engine_id else None)
+    monkeypatch.setattr(placement, "position", lambda *args: placement.LEAD)
     mode = getattr(cudnn.heur_mode, kind)
     backend = [] if kind == "OPENSOURCE" else [PlanConfig(0, {}, mode=mode)]
     native = [] if kind == "OPENSOURCE" else [PlanConfig(0, {})]

@@ -58,3 +58,38 @@ def test_proposals_are_distinct_and_legal(c):
     assert len(set(candidates)) == len(candidates)
     for config in candidates:
         SELECTOR.validate(facts, config)
+
+
+@pytest.mark.parametrize("cc", [(10, 0), (10, 7)])
+@pytest.mark.parametrize("shape", [dict(h=7), dict(c=64), dict(c=240), dict(n=16), dict(h=127), dict(stride=2), dict(n=8, stride=2), dict(n=8, stride=2, r=5)])
+def test_fitted_placement_contract(cc, shape):
+    from dataclasses import replace
+    from cudnn.conv.frost.depthwise_configs import SELECTOR, _fitted_candidates, legal, measured_placement
+
+    facts = replace(facts_for(**shape), device_cc=cc)
+    fitted = _fitted_candidates(facts)
+    assert fitted
+    for config in fitted:
+        assert legal(facts, config)
+        assert measured_placement(facts, config)
+    unfitted = next(config for knobs in assignments() if (config := SELECTOR.schema.from_knobs(knobs)) not in fitted and legal(facts, config))
+    assert not measured_placement(facts, unfitted)
+
+
+@pytest.mark.parametrize("outside", ["architecture", "channel_tail"])
+def test_fitted_placement_refuses_outside_envelope(outside):
+    from dataclasses import replace
+    from cudnn.conv.frost.depthwise_configs import _fitted_candidates, measured_placement
+
+    facts = facts_for(c=34 if outside == "channel_tail" else 32)
+    facts = replace(facts, device_cc=(9, 0) if outside == "architecture" else (10, 0))
+    assert all(not measured_placement(facts, config) for config in _fitted_candidates(facts))
+
+
+def test_depthwise_trails_without_full_graph_measurements():
+    from dataclasses import replace
+    from cudnn.conv.frost import placement
+    from cudnn.conv.frost.depthwise_configs import _fitted_candidates
+
+    facts = replace(facts_for(), device_cc=(10, 0))
+    assert all(placement.position("conv_depthwise", facts, config) == placement.TRAIL for config in _fitted_candidates(facts))

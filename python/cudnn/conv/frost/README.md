@@ -30,9 +30,41 @@ Whether fused bias/residual/ReLU is required is an open design question.
 
 On 45 unseen public shapes, the first-pick setting reaches 85% (B200) / 89%
 (Rubin) of the best setting per shape; the best of the offered candidates
-reaches 90% / 95%, with predicted speedup over cuDNN of about 2.2x / 2.1x.
-These are offline selector estimates, not an FE opt-in off/on measurement;
+reaches 90% / 95%. These are offline selector-quality estimates;
 improving the selector toward the 95% first-pick target is planned follow-up work.
+
+Reproduce full FE execution measurements with:
+
+```bash
+python benchmark/conv/frost/benchmark_depthwise.py --output depthwise_results.json
+```
+
+The benchmark ships the same 45 public hold-out shapes, generated with seed
+2087902. It compares automatic opt-in off/on planning on identical inputs and
+also measures the first offered depthwise candidate by explicit selection.
+The explicit arm is reported separately: it can measure depthwise while the
+automatic placement follows cuDNN. Samples alternate arm order in one process.
+Reported wall time covers the full FE `graph.execute` calls and completion of
+GPU work; CUDA-event times are recorded alongside it. Setup, compilation,
+allocation and independent FP32 reference checks are outside timing. JSON
+records every selected plan, per-shape times and speedups, median/minimum/
+geomean speedups, cuDNN wins, and source/software/hardware identities.
+November 17 measurements used 11 samples of 50 full executions per arm on
+cuDNN 9.29, Torch 2.14.1+cu130 and CuTe DSL 4.9.0.dev1 (CUDA 13 compiler).
+Automatic off/on selected the same cuDNN plan on every shape. Ratios below
+use per-shape median wall time, with speedup defined as off / compared arm:
+
+| GPU | Automatic on geomean | Explicit depthwise median / minimum / geomean | cuDNN wins vs explicit |
+| --- | --- | --- | --- |
+| B200, 148 SMs, driver 615.71.10 | 0.997x | 0.435x / 0.413x / 0.685x | 29 / 45 |
+| SM107, 208 SMs, driver 620.72 | 0.993x | 0.510x / 0.431x / 0.680x | 31 / 45 |
+
+These observations include FE execution overhead and do not support broad
+depthwise-first placement. Results are specific to these devices and software;
+clock locking was refused on both devices, so fixed clocks are not claimed.
+The benchmark JSON retains all per-shape samples and identities. Placement
+remains TRAIL for every shape; isolated winning measurements do not yet define
+a qualified rule over shapes, configurations and architectures.
 
 The engine uses zero workspace and binds the current caller-owned storage on
 the caller's stream, including raw default stream zero. Every pointer must be
@@ -71,9 +103,9 @@ declaration with only one legal choice. Candidate validation and
 rank-preserving deduplication live in `selector.py`. Expose that selector on
 the engine's `selector` attribute; add its append-only manifest slot when a real
 kernel is ready. `heuristics.propose` transports offered configurations and
-one cuDNN marker. The public-grid depthwise rules lead cuDNN on measured
-SM100/SM107 declarations with channels divisible by 16 and equal spatial
-padding. Unmeasured candidates follow cuDNN. Dense ranking builds on
+one cuDNN marker. Depthwise candidates currently follow cuDNN: full FE
+measurements do not qualify broad depthwise-first placement. A fitted configuration alone does not
+qualify a shape to lead cuDNN. Dense ranking builds on
 upstream's hook from #2089, keeping its BF16 C96 backend-first rule unchanged
 and its ordinary dense preference.
 FE owns mode assembly, filtering and deduplication across modes.
