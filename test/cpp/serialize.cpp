@@ -1690,6 +1690,44 @@ TEST_CASE("sdpa backward graph deserialization of JSON without an implementation
     REQUIRE(graph_auto.deserialize(j_auto).get_code() == fe::error_code_t::INVALID_VALUE);
 }
 
+// The composite backward node transposes K and V in place for the backend when it is expanded. A graph serialized
+// after build_operation_graph still describes K and V as declared, so the deserialized graph expands the same way.
+TEST_CASE("composite sdpa backward graph serialization after build", "[graph][serialize]") {
+    namespace fe = cudnn_frontend;
+
+    fe::graph::Graph graph;
+    build_sdpa_backward_with_every_port(graph, fe::AttentionImplementation_t::COMPOSITE, false);
+    json j_before = graph;
+
+    cudnnHandle_t handle;
+    REQUIRE(cudnnCreate(&handle) == CUDNN_STATUS_SUCCESS);
+    REQUIRE(graph.validate().is_good());
+    REQUIRE(graph.build_operation_graph(handle).is_good());
+    json j_after = graph;
+
+    auto const layout_of = [](json const &j, const char *port) {
+        auto const uid = find_sdpa_backward_node(j).at("inputs").at(port);
+        for (auto const &tensor : j.at("tensors")) {
+            if (tensor.at("uid") == uid) {
+                return std::make_pair(tensor.at("dim"), tensor.at("stride"));
+            }
+        }
+        FAIL("tensor of port " << port << " not found");
+        return std::make_pair(json(), json());
+    };
+    for (auto const *port : {"Q", "K", "V", "O", "dO"}) {
+        INFO("input port " << port);
+        REQUIRE(layout_of(j_after, port) == layout_of(j_before, port));
+    }
+
+    fe::graph::Graph graph_deserialized;
+    REQUIRE(graph_deserialized.deserialize(j_after).is_good());
+    REQUIRE(graph_deserialized.validate().is_good());
+    REQUIRE(graph_deserialized.build_operation_graph(handle).is_good());
+
+    cudnnDestroy(handle);
+}
+
 // Round-trips a plan through binary serialize/deserialize and confirms the variant
 // pack template is populated on the deserialized graph. The check verifies that
 // deserialize(handle, ...) eagerly prepares the template (instead of waiting for

@@ -1342,9 +1342,29 @@ class SDPABackwardNodeBase : public NodeCRTP<DerivedT> {
     virtual void
     serialize(json& j) const override final {
         j = attributes;
+        // A derived expansion may have rewritten a caller's tensor in place (the composite node transposes K and V
+        // for the backend). The structural form describes the graph the caller declared, so that expanding the
+        // deserialized graph applies the same rewrite once, not twice.
+        for (auto& input : j["inputs"]) {
+            auto const declared = declared_input_layouts.find(input[0].template get<input_names>());
+            if (declared != declared_input_layouts.end() && !input[1].is_null()) {
+                input[1]["dim"]    = declared->second.first;
+                input[1]["stride"] = declared->second.second;
+            }
+        }
         j.update(R"({"tag": "SDPA_BWD"})"_json);
     }
 #endif
+
+   protected:
+    // The dims and strides the caller declared for an input that a derived expansion rewrites in place.
+    std::unordered_map<input_names, std::pair<std::vector<int64_t>, std::vector<int64_t>>> declared_input_layouts;
+
+    void
+    record_declared_input_layout(input_names name) {
+        auto const& tensor = attributes.inputs.at(name);
+        declared_input_layouts.emplace(name, std::make_pair(tensor->get_dim(), tensor->get_stride()));
+    }
 };
 
 class CompositeSDPABackwardNode : public SDPABackwardNodeBase<CompositeSDPABackwardNode> {
@@ -1524,6 +1544,10 @@ class CompositeSDPABackwardNode : public SDPABackwardNodeBase<CompositeSDPABackw
         // VT = {b, h_v, d_v, s_kv}
         // So the code below maps the K->KT and V->VT
         std::vector<int64_t> temp_vec;
+
+        // Serialization keeps describing K and V as the caller declared them.
+        record_declared_input_layout(input_names::K);
+        record_declared_input_layout(input_names::V);
 
         temp_vec = attributes.inputs[input_names::K]->get_dim();
         std::swap(temp_vec[2], temp_vec[3]);
