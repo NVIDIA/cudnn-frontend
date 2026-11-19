@@ -10,7 +10,7 @@ pytestmark = pytest.mark.L0
 
 
 @pytest.mark.parametrize(
-    "scenario,reason", [("old", "4.6.2"), ("below_floor", "4.7.0"), ("missing", "not installed"), ("h100", "SM90"), ("gb300", "SM103"), ("target", "sm_107a"), ("cu12", "CUDA 13")]
+    "scenario,reason", [("old", "4.6.2"), ("below_floor", "4.7.0"), ("missing", "not installed"), ("h100", "SM90"), ("unsupported", "SM110"), ("target", "sm_107a"), ("cu12", "CUDA 13")]
 )
 @pytest.mark.parametrize("entry", ["check_support", "build_plan"])
 def test_decline_before_import(monkeypatch, scenario, reason, entry):
@@ -36,8 +36,8 @@ def test_decline_before_import(monkeypatch, scenario, reason, entry):
         monkeypatch.setattr(buffers, "_DSL_STATE", (False, None))
     elif scenario == "h100":
         cc = (9, 0)
-    elif scenario == "gb300":
-        cc = (10, 3)
+    elif scenario == "unsupported":
+        cc = (11, 0)
     elif scenario == "target":
         cc = (10, 7)
         monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: False)

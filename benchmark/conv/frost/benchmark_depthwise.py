@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Measure full FE depthwise graph execution on 45 public hold-out shapes.
+"""Measure full FE depthwise graph execution on a public shape grid.
 
 Run from an installed source checkout on one GPU:
     python benchmark/conv/frost/benchmark_depthwise.py --output results.json
@@ -12,10 +12,13 @@ its performance to be measured while the shipping placement policy trails
 cuDNN. This third arm is reported separately from automatic routing.
 
 Graph preparation, JIT, workspace allocation and reference checks are outside
-timing. Wall time includes each full Python graph.execute call and completion
-of its GPU work. CUDA-event time is also recorded; neither metric is a direct
-kernel-launch benchmark. Samples alternate arm order in the same process and
-allocation. No CUDA graph replaces graph.execute in the timed loop.
+timing. Eager wall time includes each Python graph.execute call and completion
+of its GPU work. Eager CUDA-event time can include host enqueue gaps. Captured
+mode measures only GPU execution between external event nodes in a replayed
+graph, with warm caches and with 512 MiB eviction before each replay. Flush,
+host enqueue and synchronization are outside that interval. Samples rotate
+arm order in the same process and allocation. Placement and GO use captured
+GPU time; eager measurements describe the separate Python-call cost.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ import platform
 import statistics
 import subprocess
 import time
+import warnings
 
 
 def positive(value):
@@ -63,6 +67,8 @@ def provenance(cudnn, torch):
         if name.lower().startswith("nvidia-cutlass-dsl"):
             distributions[name] = distribution.version
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    import cutlass
+
     return {
         "host": platform.node(),
         "gpu": props.name,
@@ -73,13 +79,94 @@ def provenance(cudnn, torch):
         "cudnn": cudnn.backend_version(),
         "cudnn_module": str(Path(cudnn.__file__).resolve()),
         "dsl_distributions": distributions,
+        "cutlass_module": str(Path(cutlass.__file__).resolve()),
+        "dsl_cuda_version": str(cutlass.CUDA_VERSION),
+        "nvcc_version": subprocess.check_output(["nvcc", "--version"], text=True).strip(),
+        "loaded_cuda_libraries": sorted(
+            {
+                line.split()[-1]
+                for line in Path("/proc/self/maps").read_text().splitlines()
+                if "/" in line and any(name in line for name in ("libcudnn", "libcuda", "libcudart"))
+            }
+        ),
         "source_revision": subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip(),
         "source_diff_sha256": hashlib.sha256(subprocess.check_output(["git", "-C", str(root), "diff", "HEAD", "--", "python/cudnn"])).hexdigest(),
         "benchmark_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "native_extensions": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in (root / "python/cudnn").glob("*.so")},
         "gpu_driver_and_clocks": subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=uuid,name,driver_version,clocks.sm,clocks.mem", "--format=csv,noheader"], text=True
+            ["nvidia-smi", "--query-gpu=uuid,name,driver_version,clocks.sm,clocks.mem,power.limit,power.draw", "--format=csv,noheader"], text=True
         ).strip(),
     }
+
+
+def measure_captured(arms, execute, handle, x, reference, args, cudnn, torch):
+    """Time graph nodes, following rope_tail's external-event replay convention.
+
+    The optional 512 MiB eviction follows causal_conv1d_se/timing.py. It runs
+    on the replay stream before the graph, outside its event interval.
+    """
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    old_stream = cudnn.get_stream(handle)
+    captures = {}
+    eviction = torch.empty(512 * 1024 * 1024, device="cuda", dtype=torch.uint8)
+    try:
+        cudnn.set_stream(handle, stream.cuda_stream)
+        for label in arms:
+            os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "0" if label == "off" else "1"
+            with torch.cuda.stream(stream):
+                for _ in range(args.warmup):
+                    execute(label)
+            stream.synchronize()
+            begin, end = torch.cuda.Event(enable_timing=True, external=True), torch.cuda.Event(enable_timing=True, external=True)
+            graph = torch.cuda.CUDAGraph()
+            with warnings.catch_warnings():
+                warnings.filterwarnings("error", message="The CUDA Graph is empty.*")
+                with torch.cuda.graph(graph, stream=stream):
+                    begin.record()
+                    execute(label)
+                    end.record()
+            captures[label] = (graph, begin, end)
+        # A captured event-only graph also passes the empty-graph warning;
+        # independent changed-input/NaN checks prove actual execution.
+        for sign in (-1, 1):
+            x.neg_()
+            expected = -reference if sign == -1 else reference
+            for label, (graph, _, _) in captures.items():
+                arms[label]["output"].fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize()
+                if not bool(torch.isfinite(arms[label]["output"]).all()):
+                    raise RuntimeError("captured replay did not overwrite all output")
+                torch.testing.assert_close(arms[label]["output"], expected)
+        records = {}
+        for cache in ("warm", "flushed"):
+            samples = {label: [] for label in arms}
+            for sample in range(args.samples):
+                labels = list(arms)
+                order = labels[sample % len(labels) :] + labels[: sample % len(labels)]
+                if sample % 2:
+                    order.reverse()
+                for label in order:
+                    graph, begin, end = captures[label]
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    values = []
+                    for _ in range(args.iterations):
+                        if cache == "flushed":
+                            eviction.zero_()
+                        graph.replay()
+                        end.synchronize()
+                        values.append(begin.elapsed_time(end) * 1000)
+                    samples[label].append(statistics.median(values))
+            records[cache] = {label: {"event_samples_us": values, "event_us": summary(values)} for label, values in samples.items()}
+            for label in ("on", "depthwise"):
+                records[cache][label + "_speedup"] = records[cache]["off"]["event_us"]["median"] / records[cache][label]["event_us"]["median"]
+        records["control"] = "all arms: NaN overwrite and independent negated-input reference; input restored"
+        records["flush_bytes"] = eviction.numel() * eviction.element_size()
+        return records
+    finally:
+        cudnn.set_stream(handle, old_stream)
 
 
 def measure_case(case, args, cudnn, torch):
@@ -165,7 +252,7 @@ def measure_case(case, args, cudnn, torch):
             for _ in range(args.warmup):
                 execute(label)
         torch.cuda.synchronize()
-        for sample in range(args.samples):
+        for sample in range(args.samples if args.mode in ("eager", "both") else 0):
             order = list(arms) if sample % 2 == 0 else list(reversed(arms))
             for label in order:
                 os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "0" if label == "off" else "1"
@@ -179,22 +266,24 @@ def measure_case(case, args, cudnn, torch):
                 end.synchronize()
                 arms[label]["samples"].append((time.perf_counter_ns() - wall_start) / (1000 * args.iterations))
                 arms[label]["event_samples"].append(start.elapsed_time(end) * 1000 / args.iterations)
+        captured = measure_captured(arms, execute, handle, x, reference, args, cudnn, torch) if args.mode in ("captured", "both") else None
         records = {}
         for label, arm in arms.items():
             validate(label)
             records[label] = {
                 "plan": arm["plan"],
                 "wall_samples_us": arm["samples"],
-                "wall_us": summary(arm["samples"]),
+                "wall_us": summary(arm["samples"]) if arm["samples"] else None,
                 "event_samples_us": arm["event_samples"],
-                "event_us": summary(arm["event_samples"]),
+                "event_us": summary(arm["event_samples"]) if arm["event_samples"] else None,
             }
-        baseline = records["off"]["wall_us"]["median"]
+        baseline = records["off"]["wall_us"]["median"] if records["off"]["wall_us"] else None
         return {
             "case": case,
             "arms": records,
-            "automatic_speedup": baseline / records["on"]["wall_us"]["median"],
-            "depthwise_speedup": baseline / records["depthwise"]["wall_us"]["median"],
+            "automatic_speedup": baseline / records["on"]["wall_us"]["median"] if baseline else None,
+            "depthwise_speedup": baseline / records["depthwise"]["wall_us"]["median"] if baseline else None,
+            "captured": captured,
             "numerics": "passed before and after timing",
         }
     finally:
@@ -213,14 +302,16 @@ def main():
     parser.add_argument("--iterations", type=positive, default=50)
     parser.add_argument("--warmup", type=positive, default=10)
     parser.add_argument("--case", help="single hold-out id for a smoke run")
+    parser.add_argument("--grid", type=Path, default=Path(__file__).with_name("depthwise_holdout.json"), help="public shape grid JSON")
+    parser.add_argument("--mode", choices=("eager", "captured", "both"), default="both")
     args = parser.parse_args()
     import torch
     import cudnn
 
-    grid = Path(__file__).with_name("depthwise_holdout.json")
+    grid = args.grid
     cases = json.loads(grid.read_text())
-    if len(cases) != 45 or len({case["id"] for case in cases}) != 45:
-        raise ValueError("expected exactly 45 unique public hold-out cases")
+    if not cases or len({case["id"] for case in cases}) != len(cases):
+        raise ValueError("expected nonempty public grid with unique case ids")
     if args.case:
         cases = [case for case in cases if case["id"] == args.case]
         if not cases:
@@ -230,7 +321,7 @@ def main():
         complete=False,
         provenance=before,
         grid_sha256=hashlib.sha256(grid.read_bytes()).hexdigest(),
-        settings=dict(samples=args.samples, iterations=args.iterations, warmup=args.warmup),
+        settings=dict(samples=args.samples, iterations=args.iterations, warmup=args.warmup, mode=args.mode),
         cases=[],
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -239,11 +330,18 @@ def main():
         write_json(args.output, result)
         print(case["id"], result["cases"][-1]["automatic_speedup"], result["cases"][-1]["depthwise_speedup"], flush=True)
     after = provenance(cudnn, torch)
-    for key in ("source_revision", "source_diff_sha256", "benchmark_sha256", "cudnn_module", "dsl_distributions"):
+    for key in ("source_revision", "source_diff_sha256", "benchmark_sha256", "cudnn_module", "dsl_distributions", "native_extensions"):
         if before[key] != after[key]:
             raise RuntimeError(f"provenance changed during measurement: {key}")
-    result["summary"] = {key: summary([case[key] for case in result["cases"]]) for key in ("automatic_speedup", "depthwise_speedup")}
-    result["cudnn_wins"] = [case["case"]["id"] for case in result["cases"] if case["depthwise_speedup"] < 1]
+    result["summary"] = {
+        key: summary([case[key] for case in result["cases"]]) for key in ("automatic_speedup", "depthwise_speedup") if result["cases"][0][key] is not None
+    }
+    if args.mode in ("captured", "both"):
+        result["captured_summary"] = {
+            cache: {key: summary([case["captured"][cache][key] for case in result["cases"]]) for key in ("on_speedup", "depthwise_speedup")}
+            for cache in ("warm", "flushed")
+        }
+    result["cudnn_wins"] = [case["case"]["id"] for case in result["cases"] if case["depthwise_speedup"] is not None and case["depthwise_speedup"] < 1]
     result["complete"] = True
     write_json(args.output, result)
     print(json.dumps(result["summary"], indent=2, allow_nan=False))

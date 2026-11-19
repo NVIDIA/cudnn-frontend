@@ -60,7 +60,7 @@ def test_proposals_are_distinct_and_legal(c):
         SELECTOR.validate(facts, config)
 
 
-@pytest.mark.parametrize("cc", [(10, 0), (10, 7)])
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)])
 @pytest.mark.parametrize("shape", [dict(h=7), dict(c=64), dict(c=240), dict(n=16), dict(h=127), dict(stride=2), dict(n=8, stride=2), dict(n=8, stride=2, r=5)])
 def test_fitted_placement_contract(cc, shape):
     from dataclasses import replace
@@ -86,10 +86,53 @@ def test_fitted_placement_refuses_outside_envelope(outside):
     assert all(not measured_placement(facts, config) for config in _fitted_candidates(facts))
 
 
-def test_depthwise_trails_without_full_graph_measurements():
+@pytest.mark.parametrize(
+    "shape",
+    [dict(n=1, c=128, h=64, w=64), dict(n=16, c=96, h=127, w=127, r=5, dtype=cudnn.data_type.BFLOAT16)],
+    ids=["output_floor", "bf16_channel_region"],
+)
+def test_sm103_reuses_sm100_size_policy(shape):
+    from dataclasses import replace
+    from cudnn.conv.frost import placement
+
+    facts = facts_for(**shape)
+    # Architecture reuse is a contract; no measured workload winner is pinned.
+    assert placement._depthwise_size(replace(facts, device_cc=(10, 3))) == placement._depthwise_size(replace(facts, device_cc=(10, 0)))
+
+
+def test_depthwise_trails_without_applicable_placement_rules(monkeypatch):
     from dataclasses import replace
     from cudnn.conv.frost import placement
     from cudnn.conv.frost.depthwise_configs import _fitted_candidates
 
+    # Exercise the default contract without pinning a measured workload winner.
+    monkeypatch.setattr(placement, "RULES", ())
     facts = replace(facts_for(), device_cc=(10, 0))
     assert all(placement.position("conv_depthwise", facts, config) == placement.TRAIL for config in _fitted_candidates(facts))
+
+
+@pytest.mark.parametrize("verdict", ["lead", "trail"])
+def test_depthwise_first_measured_candidate_transports_size_verdict(monkeypatch, verdict):
+    from cudnn.conv.frost import placement
+
+    facts, first, alternate = object(), object(), object()
+    seen = []
+    monkeypatch.setattr(placement, "measured_placement", lambda f, c: f is facts)
+    monkeypatch.setattr(placement, "choose", lambda f: [first, alternate])
+    monkeypatch.setattr(placement, "_depthwise_size", lambda f: seen.append(f) or verdict)
+    assert placement.position("conv_depthwise", facts, first) == verdict
+    assert seen == [facts]
+    assert placement.position("conv_depthwise", facts, alternate) == placement.TRAIL
+    assert seen == [facts]
+
+
+def test_depthwise_unmeasured_candidate_skips_size_policy(monkeypatch):
+    from cudnn.conv.frost import placement
+
+    def forbidden(*args):
+        pytest.fail("unmeasured candidates must not reach size policy or selection")
+
+    monkeypatch.setattr(placement, "measured_placement", lambda *args: False)
+    monkeypatch.setattr(placement, "choose", forbidden)
+    monkeypatch.setattr(placement, "_depthwise_size", forbidden)
+    assert placement.position("conv_depthwise", object(), object()) == placement.TRAIL

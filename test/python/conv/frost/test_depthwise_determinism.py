@@ -35,8 +35,8 @@ def depthwise_runtime(cudnn_handle):
     from cudnn.conv.frost.engine_base import _require_runtime
 
     cc = torch.cuda.get_device_capability()
-    if cc not in ((10, 0), (10, 7)):
-        pytest.skip(f"depthwise requires SM100/107, got {cc}")
+    if cc not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip(f"depthwise requires SM100/103/107, got {cc}")
     try:
         _require_runtime("conv_depthwise", cc)
     except NotImplementedError as exc:

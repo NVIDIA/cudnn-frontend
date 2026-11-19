@@ -16,8 +16,8 @@ def depthwise_lane():
         _require_runtime("conv_depthwise", cc)
     except NotImplementedError as exc:
         pytest.skip(str(exc))
-    if cc not in ((10, 0), (10, 7)):
-        pytest.skip(f"depthwise requires SM100/107, got {cc}")
+    if cc not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip(f"depthwise requires SM100/103/107, got {cc}")
     from cutlass.base_dsl.version_info import CUDA_VERSION
 
     if CUDA_VERSION.major != 13:

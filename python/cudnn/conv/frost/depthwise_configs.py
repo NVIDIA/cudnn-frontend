@@ -104,8 +104,8 @@ def _reuse(variant, rows, cols, threads, vector):
 def _fitted_candidates(facts):
     """Shallow size rules fitted on public synthetic convolutions.
 
-    SM103 uses the Blackwell ordering; only SM100 and SM107 have measured
-    placement. Keep rule thresholds and order separate from native legality.
+    SM103 uses the SM100 ordering and placement thresholds, not re-measured.
+    Keep rule thresholds and order separate from native legality.
     """
     n, c, h, _ = facts.image.dim
     if facts.device_cc == (10, 7):
@@ -145,8 +145,11 @@ def choose(facts):
 
 
 def measured_placement(facts, config):
-    """All fitted leaves lead cuDNN, within the measured public envelope."""
-    if facts.device_cc not in ((10, 0), (10, 7)) or facts.image.dim[1] % 16 or len(set(facts.pre_padding)) != 1:
+    """Whether this fitted candidate is inside the public measurement envelope.
+
+    Membership does not decide LEAD/TRAIL; placement owns that performance policy.
+    """
+    if facts.device_cc not in ((10, 0), (10, 3), (10, 7)) or facts.image.dim[1] % 16 or len(set(facts.pre_padding)) != 1:
         return False
     try:
         return legal(facts, config) and config in _fitted_candidates(facts)
