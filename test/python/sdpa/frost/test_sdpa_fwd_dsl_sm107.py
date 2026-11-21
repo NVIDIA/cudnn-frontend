@@ -8487,3 +8487,95 @@ class TestSplitCombineZeroWeight:
 
     test_partial_and_chain = staticmethod(_checks.test_zero_weight_partial_and_chain_are_excluded)
     test_replay_and_batch_invariance = staticmethod(_checks.test_zero_weight_replay_and_batch_invariance)
+
+
+# Host-only trace-compiles of the gated d256 renderings: the only coverage of these arms on a host without the GPU.
+_GATE_BASE = dict(dtype_qkv=2, dtype_o=2, window_right=0, qh_per_kh=4, cta_mma=2)
+_GATE_PAGED = dict(_GATE_BASE, bottom_right=True, thd_varlen=True, seq_kv_lens_present=True, paged_kv=True, page_size=16)
+_GATE_TOKEN = dict(has_lse=False, lse_kind="token", paged_hnd=True)
+_GATE_RENDERINGS = {
+    # tag -> (TemplateParams fields, compile kwargs)
+    "dense_gated_lse": (dict(_GATE_BASE, epilogue_gate=True), dict(has_lse=True, lse_kind="dense")),
+    "thd": (dict(_GATE_BASE, thd_varlen=True), dict(has_lse=True, lse_kind="head")),
+    "thd_gated": (dict(_GATE_BASE, thd_varlen=True, epilogue_gate=True), dict(has_lse=True, lse_kind="head")),
+    "paged_thd": (_GATE_PAGED, _GATE_TOKEN),
+    "paged_thd_pack": (dict(_GATE_PAGED, pack_gqa=True), _GATE_TOKEN),
+    "gated_paged_thd": (dict(_GATE_PAGED, epilogue_gate=True), _GATE_TOKEN),
+    "gated_paged_thd_pack": (dict(_GATE_PAGED, pack_gqa=True, epilogue_gate=True), _GATE_TOKEN),
+}
+_GATE_TRACE_PROBE = """
+import glob, hashlib, json, os, sys
+dump, arch, loader, params_json, compile_json = sys.argv[1:6]
+os.environ["CUTE_DSL_DUMP_DIR"] = dump
+os.environ["CUTE_DSL_KEEP"] = "cubin"
+os.environ["CUTE_DSL_ARCH"] = arch
+os.environ["CUDNN_FRONTEND_DISABLE_COMPILED_CACHE"] = "1"
+from cudnn.sdpa.fwd import api_dsl
+from cudnn.sdpa.fwd.config_sm100 import TemplateParams
+params = TemplateParams(**json.loads(params_json))
+if loader == "rubin":
+    mod = api_dsl._load_sm100_kernel_module((256, 256), params, rubin=True)
+else:
+    mod = api_dsl._load_kernel_template(api_dsl._SM100_KERNEL_FILES[(256, 256)], params, "sdpa_fwd_gate_trace_probe")
+print("FLAGS", json.dumps({k: int(getattr(mod.CFG, k)) for k in ("THD_VARLEN", "PAGED_KV", "PACK_GQA", "EPILOGUE_GATE")}))
+mod.compile(d_qk=256, d_v=256, **json.loads(compile_json))
+cubins = sorted(glob.glob(os.path.join(dump, "*.cubin")), key=os.path.getmtime)
+if not cubins:
+    print("FAIL no cubin dumped into", dump, os.listdir(dump)); sys.exit(3)
+print("CUBIN_MD5", hashlib.md5(open(cubins[-1], "rb").read()).hexdigest())
+"""
+
+
+def _gate_trace_compiles(tmp_path, cells, loader):
+    """Trace-compile each ``(arch, tag)`` rendering in its own fresh interpreter (the dump dir and the arch are read at the first
+    cutlass import), in parallel; check the rendered flags and that a cubin came out -> {(arch, tag): cubin md5}."""
+    import json
+
+    procs = {}
+    for arch, tag in cells:
+        params, compile_kw = _GATE_RENDERINGS[tag]
+        dump = tmp_path / f"{arch}_{tag}"
+        dump.mkdir()
+        procs[(arch, tag)] = subprocess.Popen(
+            [sys.executable, "-c", _GATE_TRACE_PROBE, str(dump), arch, loader, json.dumps(params), json.dumps(compile_kw)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    out = {}
+    for (arch, tag), proc in procs.items():
+        stdout, stderr = proc.communicate(timeout=1500)
+        assert proc.returncode == 0, f"{arch} trace-compile of {tag} failed:\n{stdout[-4000:]}\n{stderr[-4000:]}"
+        flags = json.loads(next(ln for ln in stdout.splitlines() if ln.startswith("FLAGS "))[6:])
+        params = _GATE_RENDERINGS[tag][0]
+        for field in ("thd_varlen", "paged_kv", "pack_gqa", "epilogue_gate"):
+            assert flags[field.upper()] == int(params.get(field, False)), (arch, tag, flags)
+        out[(arch, tag)] = next(ln.split()[1] for ln in stdout.splitlines() if ln.startswith("CUBIN_MD5 "))
+    return out
+
+
+def test_sm107_thd_gate_renderings_trace_compile(tmp_path):
+    """The dense gated, ungated THD and gated THD renderings of the cc 10.7 d256 body trace-compile for sm_107a, and the gate
+    changes the THD cubin."""
+    from frost_test_utils import arch_known_to_the_dsl
+
+    if not arch_known_to_the_dsl("sm_107a"):
+        pytest.skip("this cutlass-dsl has no sm_107a")
+    got = _gate_trace_compiles(tmp_path, [("sm_107a", t) for t in ("dense_gated_lse", "thd", "thd_gated")], "rubin")
+    assert got[("sm_107a", "thd")] != got[("sm_107a", "thd_gated")]
+
+
+@pytest.mark.L1
+def test_shared_d256_body_paged_gate_renderings_trace_compile_on_both_archs(tmp_path):
+    """The shared SM100 d256 half body traces the ungated paged THD renderings (with and without PackGQA) on sm_100a and
+    sm_107a, and the gated ones on sm_107a; on sm_107a the gate changes each paged cubin."""
+    from frost_test_utils import arch_known_to_the_dsl
+
+    for arch in ("sm_100a", "sm_107a"):
+        if not arch_known_to_the_dsl(arch):
+            pytest.skip(f"this cutlass-dsl has no {arch}")
+    cells = [(arch, tag) for arch in ("sm_100a", "sm_107a") for tag in ("paged_thd", "paged_thd_pack")]
+    cells += [("sm_107a", "gated_paged_thd"), ("sm_107a", "gated_paged_thd_pack")]
+    got = _gate_trace_compiles(tmp_path, cells, "shared")
+    for tag in ("paged_thd", "paged_thd_pack"):
+        assert got[("sm_107a", tag)] != got[("sm_107a", f"gated_{tag}")], tag

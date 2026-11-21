@@ -393,7 +393,7 @@ Backward (d512 stage 2):
   identity** (`bwd/kernels/sm107/d512_f16_2x2/kernel.py` vs `sm100/`; listed deltas include the ring-arm default,
   hard-coded `DESC_VERSION`, `SPIN_RING_WAITS`). Detectors:
   `test_fork_code_diff_is_only_the_listed_deltas`, `test_fork_refuses_the_sm100_arm_and_a_ninth_stage`,
-  `renderings/md5_stage2_2x2_sm107a.txt`, `test_fork_is_bitwise_the_sm100_body_at_rubin_params`. Fork only after the
+  `test_fork_is_bitwise_the_sm100_body_at_rubin_params`. Fork only after the
   parent has run at the new arm.
 - **A directly constructed adapter spells the analyzer's conventions**: `window_size_left =
   diagonal_band_left_bound - 1`. A graph pass with a direct-adapter fail is the convention (`test_sliding_window`).
@@ -515,8 +515,8 @@ Backward (d512 stage 2):
   zeros; keep the host twin. Detectors: `test_thd_trim_covers_every_cell_stage2_writes_per_sequence`
   (`_thd_k_range_twin`), `test_graph_thd_causal_stage3_is_trimmed_per_sequence`,
   `test_graph_thd_causal_trim_is_bitwise_the_untrimmed_rendering`,
-  `test_graph_thd_causal_matches_dense_bits_at_equal_tile_multiple_lengths`. Prove byte-identical renderings with
-  `renderings/md5_stage3_sm100a.txt` (needs a GPU slot), run twice from independent processes before pinning.
+  `test_graph_thd_causal_matches_dense_bits_at_equal_tile_multiple_lengths`. Prove byte-identical renderings by
+  comparing the PTX of both renderings in the same run, twice from independent processes.
 
 ## Heuristic geometry regressions
 
