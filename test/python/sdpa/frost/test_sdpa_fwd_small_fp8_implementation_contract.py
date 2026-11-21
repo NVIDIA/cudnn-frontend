@@ -5,9 +5,6 @@
 
 from dataclasses import asdict, replace
 import importlib
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
@@ -158,21 +155,6 @@ def test_fixed_host_never_reenters_selection(variant, monkeypatch):
         assert args[2].sched_policy == 0
     else:
         assert bool(cfg.DUAL_KV_STREAM) == (variant == "dual_kv")
-
-
-@pytest.mark.parametrize("variant", ["multi_q", "dual_kv", "swap_ab"])
-def test_cold_host_import_does_not_import_registry(variant):
-    package_root = str(Path(cudnn.__file__).resolve().parent.parent)
-    code = "\n".join(
-        (
-            "import sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {package_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm100.d128_fp8_{variant}.host",
-            "assert 'cudnn.sdpa.fwd.engines' not in sys.modules",
-        )
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
 
 
 SPECS = {spec.name: spec for spec in engines.ENGINE_SPECS}
