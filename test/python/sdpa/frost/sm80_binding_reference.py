@@ -39,10 +39,16 @@ def bind(spec, facts, stream_int, *, scale=None, overridden=None, raw_storage=Fa
             if f.numel != math.prod(op.shape) or (op.contiguous and not f.contiguous):
                 raise ValueError("sdpa_fwd_sm80: Stats must match the declared element count and storage layout")
         elif not raw_storage and name == "bias" and f.shape:
-            # The standalone ABI broadcasts the first contiguous [H,SQ,SKV]
-            # bias plane; retain that view semantics without constructing it.
-            if len(f.shape) != 4 or f.shape[0] < 1 or not _same_geometry((f.shape[1:], f.strides[1:]), (op.shape[1:], op.strides[1:])):
-                raise ValueError("sdpa_fwd_sm80: bias must have a contiguous [H,SQ,SKV] first plane")
+            # Each [H,SQ,SKV] plane keeps the declared strides. A declared batch of
+            # one broadcasts the carrier's first plane; a per-batch declaration
+            # also needs its batch extent and pitch.
+            if (
+                len(f.shape) != 4
+                or f.shape[0] < 1
+                or not _same_geometry((f.shape[1:], f.strides[1:]), (op.shape[1:], op.strides[1:]))
+                or (op.shape[0] > 1 and (f.shape[0] != op.shape[0] or f.strides[0] != op.strides[0]))
+            ):
+                raise ValueError("sdpa_fwd_sm80: bias must match the declared [B,H,SQ,SKV] extents and strides")
         elif (not raw_storage or (overridden is not None and name in overridden)) and f.shape:
             if not _same_geometry((f.shape, f.strides), (op.shape, op.strides)):
                 raise ValueError(f"sdpa_fwd_sm80: {name} runtime geometry must match this fixed forward plan")
@@ -51,5 +57,5 @@ def bind(spec, facts, stream_int, *, scale=None, overridden=None, raw_storage=Fa
     if (scale > 0) != (spec.scale > 0) or (scale < 0) != (spec.scale < 0):
         raise ValueError("sdpa_fwd_sm80: attn_scale sign must match the compiled plan's")
     scale = abs(scale) if scale else 1.0
-    frame.extend((scale * math.log2(math.e), 1.0 / scale, stream_int))
+    frame.extend((scale * math.log2(math.e), scale, stream_int))
     return frame

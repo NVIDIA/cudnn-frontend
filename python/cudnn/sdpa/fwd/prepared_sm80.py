@@ -33,7 +33,7 @@ class LaunchSpec:
     device_index: int
     scale: float
     workspace_bytes: int = 0
-    # FP8 K/V: the frame carries o_scale (descale_v) after inv_scale.
+    # FP8 K/V: the frame carries o_scale (descale_v) after the natural scale.
     kv_fp8: bool = False
     # Dense shape overrides: the binder reads each operand's live extent and strides (within the declaration) into the frame.
     bounded: bool = False
@@ -87,8 +87,14 @@ def build_spec(api):
             operands.append(None)
             geometry.append(None)
     if api._bias_present:
-        shape = (1, api.h_q, api.s_q_max, api.s_k_max)
-        strides = (api.h_q * api.s_q_max * api.s_k_max, api.s_q_max * api.s_k_max, api.s_k_max, 1)
+        # The declared (1|B, 1|H_q, 1|S_q, S_kv) storage, or the compact (1, H_q, S_q, S_kv) plane without a sample.
+        # Unit axes carry stride 0: the kernel reads index 0 there, and equal layouts share one artifact.
+        if api.bias_desc is not None:
+            shape, strides = tuple(int(n) for n in api.bias_desc.shape), tuple(int(st) for st in api.bias_desc.stride)
+        else:
+            shape = (1, api.h_q, api.s_q_max, api.s_k_max)
+            strides = (api.h_q * api.s_q_max * api.s_k_max, api.s_q_max * api.s_k_max, api.s_k_max, 1)
+        strides = tuple(st if n > 1 else 0 for n, st in zip(shape, strides))
         add(shape, strides, "float32" if api._bias_fp32 else api.dtype, 4 if api._bias_fp32 else 2)
     else:
         operands.append(None)

@@ -8998,7 +8998,11 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
     SM80-only compile axes that have no home in the shared constructor arrive
     as extra keyword-only arguments (``bias_present`` / ``bias_fp32`` /
     ``rope_max_s``); the engine lowering forwards them only when the graph
-    declares the operands. ALiBi, block_mask and the score-stat side outputs
+    declares the operands. An appended ``sample_bias`` declares the additive
+    bias storage, ``(1|B, 1|H_q, 1|S_q, S_kv)`` at its own strides (dense K/V);
+    ``bias_present`` alone declares the compact ``(1, H_q, S_q, S_kv)`` plane,
+    whose standalone carrier may hold more batches (the first plane is read).
+    ALiBi, block_mask and the score-stat side outputs
     are deliberately NOT served: the capability row declines such graphs and
     the backend takes them.
 
@@ -9023,6 +9027,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         sample_ragged_o=None,
         sample_ragged_lse=None,
         ragged_offset_multipliers=(1, 1, 1, 1, 1),
+        sample_bias=None,
         **kwargs,
     ) -> None:
         # SM80-only plan-time axes (see class docstring). ``scheduler`` is the
@@ -9033,7 +9038,13 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self._bias_present = bool(bias_present)
         self._bias_fp32 = bool(bias_fp32)
         self._rope_max_s = int(rope_max_s)
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, sample_bias=sample_bias, **kwargs)
+        # A declared bias (APPENDED ``sample_bias``) names its storage: (1|B, 1|H_q, 1|S_q, S_kv) at its own strides.
+        # ``bias_present`` alone keeps the compact (1, H_q, S_q, S_kv) declaration.
+        if self.bias_desc is not None:
+            self._value_error_if(bias_fp32 and self.bias_desc.dtype != torch.float32, "bias_fp32 contradicts the sample_bias dtype")
+            self._bias_present = True
+            self._bias_fp32 = self.bias_desc.dtype == torch.float32
         # Element offsets address each port independently; lengths still own
         # the live rows. Device values never enter a compile key.
         self._sm80_origin_multipliers = tuple(ragged_offset_multipliers)
@@ -9494,6 +9505,24 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self.h_kv = int(h_kv)
         self.head_dim_qk = int(d_qk)
         self.head_dim_v = int(d_v)
+        if self.bias_desc is not None:
+            # The kernels read the declared storage element by element at its strides, index 0 on a broadcast axis.
+            self._check_dtype(self.bias_desc, [torch.float32, self.dtype], name="bias")
+            bd, bs = tuple(int(n) for n in self.bias_desc.shape), tuple(int(st) for st in self.bias_desc.stride)
+            self._value_error_if(
+                len(bd) != 4 or bd[3] != int(s_kv) or bd[2] not in (1, int(s_qo)) or bd[0] not in (1, int(b)) or bd[1] not in (1, int(h_qo)),
+                f"bias must have shape (1|{b}, 1|{h_qo}, 1|{s_qo}, {s_kv}); got {bd}",
+            )
+            self._not_implemented_error_if(any(st < 0 for st in bs), f"SM80 bias needs nonnegative strides; got {bs}")
+            compact = (int(h_qo) * int(s_qo) * int(s_kv), int(s_qo) * int(s_kv), int(s_kv), 1)
+            self._not_implemented_error_if(
+                self.paged and (bd[:3] != (1, int(h_qo), int(s_qo)) or any(n > 1 and st != c for n, st, c in zip(bd, bs, compact))),
+                f"SM80 bias over paged KV must be one compact (1, H_q, S_q, S_kv) plane; got shape {bd} strides {bs}",
+            )
+            self._value_error_if(
+                self.bias_desc.device != self.q_desc.device,
+                f"SM80 SDPA: bias must be on Q's device {self.q_desc.device}",
+            )
 
         from cudnn.sdpa.native_sm80 import forward_adapter_mismatch
 
@@ -10165,6 +10194,8 @@ def sdpa_fwd_wrapper_sm80(
             (bias_tensor.dtype if bias_tensor is not None else None),
             rope_max_s,
             q_tensor.device,
+            # A bias plan binds the declared storage: (1|B, 1|H_q, 1|S_q, S_kv) at its strides.
+            (tuple(bias_tensor.shape), bias_tensor.stride()) if bias_tensor is not None else None,
         )
         api = _sm80_wrapper_cache.get(cache_key)
         if api is None:
@@ -10186,6 +10217,7 @@ def sdpa_fwd_wrapper_sm80(
                 bias_present=bias_tensor is not None,
                 bias_fp32=(bias_tensor is not None and bias_tensor.dtype == torch.float32),
                 rope_max_s=rope_max_s,
+                sample_bias=bias_tensor,
             )
             api.check_support()
             api.compile()

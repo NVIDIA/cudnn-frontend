@@ -45,6 +45,16 @@ def _view(ptr: Optional[cute.Pointer], geometry: cutlass.Constexpr):
 
 
 @cute.jit
+def _bias_view(ptr: Optional[cute.Pointer], geometry: cutlass.Constexpr):
+    if cutlass.const_expr(ptr is None):
+        return None
+    shape, strides = geometry
+    # The kernels address the bias with their own Int64 products, so its strides stay compile-time constants (a
+    # dynamic stride is a launch value held in registers through the main loop). Strides past Int32 stay Int64 values.
+    return cute.make_tensor(ptr, cute.make_layout(shape, stride=tuple(st if st < 2**31 else cutlass.Int64(st) for st in strides)))
+
+
+@cute.jit
 def _host(
     q: cute.Pointer,
     k: cute.Pointer,
@@ -56,7 +66,7 @@ def _host(
     sink: Optional[cute.Pointer],
     bias: Optional[cute.Pointer],
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
@@ -100,7 +110,7 @@ def _host(
         _view(seq_kv, geometry[5]),
         _view(seq_q, geometry[6]),
         _view(sink, geometry[7]),
-        _view(bias, geometry[8]),
+        _bias_view(bias, geometry[8]),
         None,
         None,
         None,
@@ -130,7 +140,7 @@ def _host(
         cutlass.Int32(skv),
         cutlass.Int32(d),
         cutlass.Int32(right_bound),
-        inv_scale,
+        scale_natural,
         cutlass.Int32(0),
         cutlass.Int32(1),
         stream,
@@ -181,7 +191,7 @@ def host(
     sink: Optional[cute.Pointer],
     bias: Optional[cute.Pointer],
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
@@ -189,7 +199,7 @@ def host(
     right_bound: cutlass.Constexpr[int],
     stream: driver.CUstream,
 ):
-    _host(q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, inv_scale, module, geometry, dtype, swa_window, right_bound, stream)
+    _host(q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, scale_natural, module, geometry, dtype, swa_window, right_bound, stream)
 
 
 @cute.jit
@@ -204,7 +214,7 @@ def split_host(
     sink: Optional[cute.Pointer],
     bias: Optional[cute.Pointer],
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
@@ -213,7 +223,9 @@ def split_host(
     stream: driver.CUstream,
     workspace: Optional[cute.Pointer] = None,
 ):
-    _host(q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, inv_scale, module, geometry, dtype, swa_window, right_bound, stream, workspace=workspace)
+    _host(
+        q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, scale_natural, module, geometry, dtype, swa_window, right_bound, stream, workspace=workspace
+    )
 
 
 @cute.jit
@@ -230,7 +242,7 @@ def paged_host(
     paged_k: cute.Pointer,
     paged_v: cute.Pointer,
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
@@ -250,7 +262,7 @@ def paged_host(
         sink,
         bias,
         scale_log2,
-        inv_scale,
+        scale_natural,
         module,
         geometry[:9],
         dtype,
@@ -278,7 +290,7 @@ def split_paged_host(
     paged_k: cute.Pointer,
     paged_v: cute.Pointer,
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
@@ -299,7 +311,7 @@ def split_paged_host(
         sink,
         bias,
         scale_log2,
-        inv_scale,
+        scale_natural,
         module,
         geometry[:9],
         dtype,
@@ -326,7 +338,7 @@ def fp8_host(
     sink: Optional[cute.Pointer],
     bias: Optional[cute.Pointer],
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     o_scale: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
@@ -335,7 +347,7 @@ def fp8_host(
     right_bound: cutlass.Constexpr[int],
     stream: driver.CUstream,
 ):
-    _host(q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, inv_scale, module, geometry, dtype, swa_window, right_bound, stream, o_scale=o_scale)
+    _host(q, k, v, o, stats, seq_kv, seq_q, sink, bias, scale_log2, scale_natural, module, geometry, dtype, swa_window, right_bound, stream, o_scale=o_scale)
 
 
 @cute.jit
@@ -350,7 +362,7 @@ def fp8_split_host(
     sink: Optional[cute.Pointer],
     bias: Optional[cute.Pointer],
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     o_scale: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
@@ -371,7 +383,7 @@ def fp8_split_host(
         sink,
         bias,
         scale_log2,
-        inv_scale,
+        scale_natural,
         module,
         geometry,
         dtype,
@@ -397,7 +409,7 @@ def fp8_paged_host(
     paged_k: cute.Pointer,
     paged_v: cute.Pointer,
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     o_scale: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
@@ -418,7 +430,7 @@ def fp8_paged_host(
         sink,
         bias,
         scale_log2,
-        inv_scale,
+        scale_natural,
         module,
         geometry[:9],
         dtype,
@@ -448,7 +460,7 @@ def fp8_split_paged_host(
     paged_k: cute.Pointer,
     paged_v: cute.Pointer,
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     o_scale: cutlass.Float32,
     module: cutlass.Constexpr,
     geometry: cutlass.Constexpr,
@@ -470,7 +482,7 @@ def fp8_split_paged_host(
         sink,
         bias,
         scale_log2,
-        inv_scale,
+        scale_natural,
         module,
         geometry[:9],
         dtype,
@@ -532,7 +544,7 @@ def _compile_pointer_host(entry, module, params, geometry, swa_window, right_bou
 
 
 def compile_host(module, params, geometry, swa_window, right_bound, cache_key, max_skv=None):
-    """FP8 K/V plans take ``o_scale`` (descale_v) after ``inv_scale``; half plans keep the pointer ABI without it."""
+    """FP8 K/V plans take ``o_scale`` (descale_v) after ``scale_natural``; half plans keep the pointer ABI without it."""
     if params.kv_fp8:
         split = params.split_kv > 1
         entry = (fp8_split_paged_host if split else fp8_paged_host) if params.paged_page_size else (fp8_split_host if split else fp8_host)
@@ -567,7 +579,7 @@ def bounded_host(
     lse_h: cutlass.Int64,
     lse_s: cutlass.Int64,
     scale_log2: cutlass.Float32,
-    inv_scale: cutlass.Float32,
+    scale_natural: cutlass.Float32,
     module: cutlass.Constexpr,
     heads: cutlass.Constexpr,
     dimensions: cutlass.Constexpr,
@@ -619,7 +631,7 @@ def bounded_host(
         skv,
         cutlass.Int32(d_qk),
         cutlass.Int32(right_bound),
-        inv_scale,
+        scale_natural,
         cutlass.Int32(0),
         cutlass.Int32(1),
         stream,

@@ -25,7 +25,7 @@ def _fixture(dtype="bfloat16", features=True, wide=0, planned=0.125):
     names = [a.arg for a in host.args.args if a.annotation is None or "Constexpr" not in ast.unparse(a.annotation)]
     roles = prep.ROLES
     assert tuple(names[:-3]) == roles
-    assert names[-3:] == ["scale_log2", "inv_scale", "stream"]
+    assert names[-3:] == ["scale_log2", "scale_natural", "stream"]
     ops, facts, frames = [], {}, []
     for i, role in enumerate(roles):
         if i >= 4 and not features:
@@ -89,7 +89,7 @@ def test_sm80_actual_host_frame_matches_python(dtype, features, wide, scale, pla
         expected = reference_bind(spec, current, stream, scale=scale)
         actual = spec.native.bind(_pack(current), indices, stream, scale, (), False)
         assert list(actual) == expected
-        assert expected[-3:-1] == [resolved * math.log2(math.e), 1.0 / resolved]
+        assert expected[-3:-1] == [resolved * math.log2(math.e), resolved]
         assert prep.bind(spec, current, stream, scale=scale) == expected
         spec.native.execute(_pack(current), indices, stream, scale, (), False)
         assert list(frames[-1]) == expected
@@ -158,6 +158,36 @@ def test_sm80_standalone_carriers_keep_their_contract(role, valid):
             reference_bind(spec, changed, 17)
         with pytest.raises(ValueError):
             spec.native.bind(_pack(changed), _INDICES, 17, None, (), False)
+
+
+@pytest.mark.cpu_only_test
+@pytest.mark.parametrize(
+    "carrier",
+    ["declared", "one-batch", "wider-batch", "batch-pitch", "plane-pitch"],
+)
+def test_sm80_standalone_per_batch_bias_needs_its_extent_and_pitch(carrier):
+    """A per-batch bias declaration binds exactly its batch extent and pitch; each plane keeps its strides."""
+    spec, facts, _ = _fixture()
+    index = prep.ROLES.index("bias")
+    declared = replace(spec.operands[index], shape=(2, 3, 5, 7), strides=(112, 35, 7, 1), span=1 + 112 + 2 * 35 + 4 * 7 + 6)
+    spec = replace(spec, operands=(*spec.operands[:index], declared, *spec.operands[index + 1 :]))
+    shape, strides = {
+        "declared": ((2, 3, 5, 7), (112, 35, 7, 1)),
+        "one-batch": ((1, 3, 5, 7), (112, 35, 7, 1)),
+        "wider-batch": ((3, 3, 5, 7), (112, 35, 7, 1)),
+        "batch-pitch": ((2, 3, 5, 7), (105, 35, 7, 1)),
+        "plane-pitch": ((2, 3, 5, 7), (112, 35, 8, 1)),
+    }[carrier]
+    changed = dict(facts, bias=facts["bias"]._replace(shape=shape, strides=strides, span=4096))
+    if carrier == "declared":
+        assert list(spec.native.bind(_pack(changed), _INDICES, 17, None, (), False)) == reference_bind(spec, changed, 17)
+    else:
+        with pytest.raises(ValueError, match="bias"):
+            reference_bind(spec, changed, 17)
+        with pytest.raises(ValueError, match="bias"):
+            spec.native.bind(_pack(changed), _INDICES, 17, None, (), False)
+    # Graph storage is raw: the declaration, not the carrier, owns the geometry.
+    assert list(spec.native.bind(_pack(changed), _INDICES, 17, None, (), True)) == reference_bind(spec, changed, 17, raw_storage=True)
 
 
 @pytest.mark.cpu_only_test

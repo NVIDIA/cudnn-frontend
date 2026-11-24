@@ -20,7 +20,7 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
     py::object fn_, owner_;
     std::vector<Carrier> carriers_;
     double scale_;
-    // FP8 K/V plans take descale_v (o_scale) after inv_scale.
+    // FP8 K/V plans take descale_v (o_scale) after the natural scale.
     bool o_scale_slot_;
     // Dense shape overrides: Q/K/V/O/Stats bind their live extents and strides, each within the declaration.
     bool bounded_;
@@ -117,12 +117,12 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
     append_scales(py::list &frame, const py::object &scale, const py::object &o_scale) const {
         const double current_scale = scale.is_none() ? scale_ : py::cast<double>(scale);
         // The kernel folds the scale's sign into the scores at compile time (score_sign) and runs at |scale|, or 1 for
-        // 0.
+        // 0: its base-2 scale, then the natural one a bias plan forms scale * Q.K + bias with.
         if ((current_scale > 0) != (scale_ > 0) || (current_scale < 0) != (scale_ < 0))
             throw py::value_error("sdpa_fwd_sm80: attn_scale sign must match the compiled plan's");
         const double kernel_scale = current_scale == 0.0 ? 1.0 : std::fabs(current_scale);
         frame.append(py::float_(kernel_scale * 1.4426950408889634));
-        frame.append(py::float_(1.0 / kernel_scale));
+        frame.append(py::float_(kernel_scale));
         if (o_scale_slot_) frame.append(py::float_(o_scale.is_none() ? 1.0 : py::cast<double>(o_scale)));
     }
 
@@ -232,10 +232,15 @@ class SdpaSm80FwdBinder : private FixedSdpaOperands {
                     if (numel(f.shape) != carrier.numel || (carrier.contiguous && !contiguous(f)))
                         invalid("Stats must match the declared element count and storage layout");
                 } else if (!raw_storage && op.name == "bias") {
+                    // Each [H,SQ,SKV] plane keeps the declared strides. A declared batch of one broadcasts the
+                    // carrier's first plane; a per-batch declaration also needs its batch extent and pitch.
                     if (f.shape.size() != 4 || f.shape[0] < 1 ||
                         geometry(f.shape.subspan(1), f.stride.empty() ? f.stride : f.stride.subspan(1)) !=
-                            carrier.bias_plane)
-                        invalid("bias must have a contiguous [H,SQ,SKV] first plane");
+                            carrier.bias_plane ||
+                        (carrier.shape[0] > 1 &&
+                         (f.shape[0] != carrier.shape[0] ||
+                          (f.stride.empty() ? numel(f.shape.subspan(1)) : f.stride[0]) != carrier.strides[0])))
+                        invalid("bias must match the declared [B,H,SQ,SKV] extents and strides");
                 } else if (!raw_storage && (op.name == "paged_k" || op.name == "paged_v")) {
                     if (f.shape.size() != 2 || f.shape[0] != carrier.shape[0] || f.shape[1] < carrier.shape[1])
                         invalid(op.name + " must cover the declared batch and logical page count");

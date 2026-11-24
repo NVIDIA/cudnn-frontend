@@ -68,15 +68,20 @@ def fold_sinks(
     n_frags: cutlass.Constexpr[int],
     pack_g: cutlass.Constexpr[int],
     natural: cutlass.Constexpr[bool],
+    natural_max: cutlass.Constexpr[bool],
 ):
+    """Fold each row's sink into its softmax state. ``natural`` says the sinks are natural logits; ``natural_max``
+    says ``row_max`` is in natural units (a bias plan, SDPA Rule S17) instead of scaled base-2 units."""
     ptr = Pointer(cutlass.make_array_view(sinks).data_ptr(), dtype=sinks.element_type)
     for block in cutlass.range_constexpr(m_blocks):
         for half in cutlass.range_constexpr(2):
             row = row_base + warp_m_base + block * 16 + lane_row + half * 8
             head = head_base + row % pack_g
             sink = cutlass.Float32(ptr[cutlass.Int64(head) * cutlass.Int64(sinks.stride[0])])
-            if cutlass.const_expr(natural):
+            if cutlass.const_expr(natural and not natural_max):
                 sink = sink * cutlass.Float32(1.4426950408889634)
+            if cutlass.const_expr(natural_max and not natural):
+                sink = sink * cutlass.Float32(0.6931471805599453)
             state = block * 2 + half
             if sink == cutlass.Float32.inf:
                 row_max[state] = cutlass.Float32.inf
@@ -86,8 +91,13 @@ def fold_sinks(
                         accum[block * n_frags * 4 + n * 4 + half * 2 + c] = cutlass.Float32(0.0)
             elif sink != -cutlass.Float32.inf:
                 lifted = cutlass.Float32(cute.math.max(row_max[state], sink, ftz=True))
-                scale = cute.math.exp2(row_max[state] - lifted, fastmath=True)
-                row_sum[state] = row_sum[state] * scale + cute.math.exp2(sink - lifted, fastmath=True)
+                if cutlass.const_expr(natural_max):
+                    log2e = cutlass.Float32(1.4426950408889634)
+                    scale = cute.math.exp2((row_max[state] - lifted) * log2e, fastmath=True)
+                    row_sum[state] = row_sum[state] * scale + cute.math.exp2((sink - lifted) * log2e, fastmath=True)
+                else:
+                    scale = cute.math.exp2(row_max[state] - lifted, fastmath=True)
+                    row_sum[state] = row_sum[state] * scale + cute.math.exp2(sink - lifted, fastmath=True)
                 row_max[state] = lifted
                 for n in cutlass.range_constexpr(n_frags):
                     for c in cutlass.range_constexpr(2):

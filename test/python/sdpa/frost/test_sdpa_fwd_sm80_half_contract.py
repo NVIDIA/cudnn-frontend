@@ -94,26 +94,34 @@ def _assert_one_owner(f, owner):
 
 _H, _SQ, _SKV = 16, 256, 4096
 _PLANE = _SQ * _SKV
+_PITCH = _SKV + 8
+_FORMS = [
+    ((1, _H, _SQ, _SKV), (_H * _PLANE, _PLANE, _SKV, 1)),
+    ((2, _H, _SQ, _SKV), (_H * _PLANE, _PLANE, _SKV, 1)),
+    ((1, 1, _SQ, _SKV), (_PLANE, _PLANE, _SKV, 1)),
+    ((2, 1, _SQ, _SKV), (_PLANE, _PLANE, _SKV, 1)),
+    ((1, _H, _SQ, _SKV), (_H * _SQ * _PITCH, _SQ * _PITCH, _PITCH, 1)),
+]
 
 
-@pytest.mark.parametrize(
-    "dims,strides,legal",
-    [
-        ((1, _H, _SQ, _SKV), (_H * _PLANE, _PLANE, _SKV, 1), True),
-        ((2, _H, _SQ, _SKV), (_H * _PLANE, _PLANE, _SKV, 1), False),
-        ((1, 1, _SQ, _SKV), (_PLANE, _PLANE, _SKV, 1), False),
-        ((2, 1, _SQ, _SKV), (_PLANE, _PLANE, _SKV, 1), False),
-        ((1, _H, _SQ, _SKV), (_H * _SQ * (_SKV + 8), _SQ * (_SKV + 8), _SKV + 8, 1), False),
-    ],
-)
+@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize("dims,strides", _FORMS)
 @pytest.mark.parametrize("owner", [K_PREFETCH, D256, WIDE])
-def test_bias_must_be_the_compact_plane_the_kernel_reads(dims, strides, legal, owner):
-    # The SM80 kernel reads one compact (1, H_q, S_q, S_kv) plane; other admitted forms ran wrong or failed at execute (#2598).
+def test_bias_forms_the_kernels_read(dims, strides, paged, owner):
+    # Dense K/V: the kernels read every declared (1|B, 1|H_q, 1|S_q, S_kv) form at its strides. Paged K/V keeps the
+    # compact (1, H_q, S_q, S_kv) plane.
     d = {K_PREFETCH: (128, 128), D256: (256, 256), WIDE: (512, 512)}[owner]
     bias = SimpleNamespace(get_data_type=lambda: cudnn.data_type.FLOAT)
-    f = facts(d_qk=d[0], d_v=d[1], has_bias=True, bias_t=bias, bias_dim=dims, bias_stride=strides)
+    pages = dict(s_q=4, has_paged_kv=True, padded=True, page_size=16) if paged else {}
+    sq = pages.get("s_q", _SQ)
+    dims = (*dims[:2], sq, dims[3])
+    strides = (strides[0] // _SQ * sq, strides[1] // _SQ * sq, strides[2], strides[3])
+    f = facts(d_qk=d[0], d_v=d[1], has_bias=True, bias_t=bias, bias_dim=dims, bias_stride=strides, **pages)
     reason = engines.mismatch(SPECS[owner].capabilities, f)
-    assert (reason is None) if legal else ("compact (1, H_q, S_q, S_kv)" in reason), reason
+    if not paged or (dims, strides) == ((1, _H, sq, _SKV), (_H * sq * _SKV, sq * _SKV, _SKV, 1)):
+        assert reason is None, reason
+    else:
+        assert "compact (1, H_q, S_q, S_kv)" in reason, reason
 
 
 @pytest.mark.parametrize("dims", [(100, 100), (584, 512), (576, 520)])

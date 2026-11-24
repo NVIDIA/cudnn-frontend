@@ -3825,11 +3825,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             return "SM90 bias above 256 head columns must be in the Q/K/V dtype: an FP32 bias tile does not fit beside the D512 storage"
 
     if facts.has_bias and capabilities.sm_lo == 80:
-        # prepared_sm80.build_spec binds one compact (1, H_q, S_q, S_kv) plane (#2598).
+        # Dense K/V: the kernels read the declared (1|B, 1|H_q, 1|S_q, S_kv) bias at its element strides, index 0 on a
+        # broadcast axis (prepared_sm80.build_spec). Paged K/V keeps the one compact (1, H_q, S_q, S_kv) plane.
         dims, strides = facts.bias_dim, facts.bias_stride
-        compact = (facts.h_q * facts.s_q * facts.s_kv, facts.s_q * facts.s_kv, facts.s_kv, 1)
-        if dims != (1, facts.h_q, facts.s_q, facts.s_kv) or any(n > 1 and st != c for n, st, c in zip(dims, strides, compact)):
-            return f"SM80 bias must be one compact (1, H_q, S_q, S_kv) plane; got dims {dims} strides {strides}"
+        if facts.has_paged_kv:
+            compact = (facts.h_q * facts.s_q * facts.s_kv, facts.s_q * facts.s_kv, facts.s_kv, 1)
+            if dims != (1, facts.h_q, facts.s_q, facts.s_kv) or any(n > 1 and st != c for n, st, c in zip(dims, strides, compact)):
+                return f"SM80 bias over paged KV must be one compact (1, H_q, S_q, S_kv) plane; got dims {dims} strides {strides}"
+        elif len(strides) != 4 or any(st < 0 for st in strides):
+            return f"SM80 bias needs four nonnegative strides; got {strides}"
 
     if facts.has_bias and capabilities.bias and facts.bias_t is not None:
         # uniform_dtype covers K/V/O only; the serving adapters compile the
