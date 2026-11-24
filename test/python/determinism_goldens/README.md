@@ -4,6 +4,72 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+
+### SM80 additive-bias forward, broadcast and strided forms (issue #377) (2026-12-30)
+
+`sdpa/frost/test_sdpa_bias_sm80_determinism.py` adds 16 L0 forward-only cases for
+the additive bias on the three SM80 owners: FP16 and BF16 Q/K/V, a bias in the
+Q/K/V dtype or in FP32, and four cells, each on its own kernel body:
+
+| Cell | Owner (body) | Bias form |
+| --- | --- | --- |
+| D128 unmasked | 20546 (`sm80/f16_k_prefetch`) | `(B, H_q, S_q, S_kv)` |
+| D128 top-left causal | 20546 (`sm80/f16_k_prefetch`) | `(B, 1, S_q, S_kv)` (HF-style) |
+| D256 top-left causal | 20547 (`sm80/d256_kv_prefetch`) | `(B, H_q, S_q, S_kv)` |
+| D512 top-left causal | 20548 (`sm80/wide_cooperative`) | `(1, H_q, S_q, S_kv)` |
+
+Each case builds the standalone `SdpaFwdDslSm80` with `sample_bias` and asserts the
+loaded kernel body and the prepared spec's bias geometry before it compares a byte.
+
+- Shape: B 3, 64 query heads over 16 KV heads (GQA 4), S_q 129 and S_kv 257, so
+  the query and key tails are partial tiles. The bias is a view of a 272-column
+  buffer, so its row pitch is not S_kv. Row 0 of the bias is `-inf` across all
+  keys: an empty row, which returns O = 0 and Stats = `-inf`.
+- Checks: four replays into NaN-filled outputs; an FP64 O and Stats reference;
+  batch 0 alone, reordered (`[2, 0, 1]`) and duplicated with changed neighbors
+  (`[0, 0, 2, 1]`; a per-batch bias is reordered with its batch), each compared
+  byte for byte with batch 0 of the original; CUDA Graph capture and replay of
+  each arrangement; a golden.
+- No warm stress: the bias is loaded from global memory into registers per KV
+  tile, so there is no shared-memory bias slot to refill (Rule 11 has no site).
+
+Runtime: NVIDIA A100-SXM4-40GB (108 SMs), driver 570.86.15 with the CUDA 13 forward
+compatibility libraries, PyTorch 2.15.0+cu132, CUDA 13.2, cuDNN 92801, CuTe DSL
+4.8.1 (compiles with CUDA 13.4). The goldens are in `2f9d18f53e778d52/` (16 files).
+
+```
+cd test/python
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+D=sdpa/frost/test_sdpa_bias_sm80_determinism.py
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest -m L0 -q -rs $D   # 16 passed
+CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens python -m pytest -m L0 -q -rs $D  # 16 passed, 0 skipped
+python -m pytest -q sdpa/frost/test_sdpa_bias_sm80.py                       # 132 passed, 9 skipped
+```
+
+The D512 cells run the 64 x 32 tile that wide heads take from 64 packed query
+rows (#3892). With that rule switched off, the same source on the 32 x 16 tile
+gives other bytes at the same FP64 error, with and without a bias.
+
+The bias-free specializations are unchanged: the normalized `sm_80` PTX of 13
+bias-free specializations across the three kernels (D64 window with sink and
+lengths, D128 with and without Stats, D128 window, D128 zero scale, D192 causal,
+D192x128 negative scale, D256 causal LPT, D256 split3, D128 PackGQA, D128 split3
+PackGQA with sink, D512, D576x512 causal base-2 Stats) is identical between
+develop (`64f94488`) and this branch, with the A100's tile choices and with the
+cc 8.6 budget's, so their existing goldens still apply. A compact
+`(1, H_q, S_q, S_kv)` bias plan renders differently by design (the logits now
+follow SDPA Rule S17). The 38 SM80 forward files under `sdpa/frost` plus
+`sdpa/cutedsl/test_sdpa_fwd_sm80.py` at `-m "L0 or L1"` gave 2398 passed, 104
+skipped, 0 failed on A100-SXM4 40 GB and 80 GB cards with the same software. The
+skips are the later-parts cells, multi-GPU tests, long warm-stress cells and
+determinism cells whose goldens belong to another runtime, so those cells are a
+coverage gap on this runtime, not a pass.
+
+Not covered here: split-KV and PackGQA bias plans have FP64, rebind and capture
+checks in `test_sdpa_bias_sm80.py` but no batch-invariance cells. Bias over paged
+KV is checked only in the compact `(1, H_q, S_q, S_kv)` form. Bottom-right causal
+with a bias is refused by the graph validator. THD declines the bias, and there
+is no bias backward or dBias.
 ### GDP window calls on rows of the long size (2026-12-28 PT)
 
 A window call (`num_accepted_tokens`) of `gated_delta_product(..., call_invariant=True, open_chunk=...)` and of
