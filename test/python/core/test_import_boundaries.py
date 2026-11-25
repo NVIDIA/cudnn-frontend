@@ -197,6 +197,12 @@ def test_importing_cudnn_ops_pulls_no_framework():
     _assert_absent(_imported_by("import cudnn\nimport cudnn.ops"), "import cudnn.ops")
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("family", ["dsa", "mhc", "msa", "nsa"])
+def test_importing_op_family_pulls_no_framework(family):
+    _assert_absent(_imported_by(f"import cudnn\nimport cudnn.ops.{family}"), f"import cudnn.ops.{family}")
+
+
 @pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="QSA operations require torch")
 @pytest.mark.parametrize("implementation_first", [False, True])
 def test_qsa_public_entries_resolve_after_package_move(implementation_first):
