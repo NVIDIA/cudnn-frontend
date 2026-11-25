@@ -1407,7 +1407,7 @@ class _FpropKernel:
         a: cute.Tensor,
         b: cute.Tensor,
         c: cute.Tensor,
-        max_active_clusters: cutlass.Constexpr,
+        max_active_clusters: cutlass.Int32,
         stream,
         upper_padding_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
         lower_padding_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
@@ -1634,14 +1634,20 @@ def _is_dense_selection_candidate(tile_config: ConvTileConfig, implicit_m: int, 
 
 
 @dataclass(frozen=True)
-class _PaddedFrameConv:
-    """Scan and convolution artifact; all mutable flags belong to the caller."""
+class _CompiledFprop:
+    """Bind the execution device's scheduler limit to the JIT launcher."""
 
     launch: object
-    workspace_bytes: int = 96 * 4
+    max_active_clusters: int
 
-    def __call__(self, image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags):
-        self.launch(image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags)
+    def __call__(self, image, weight, output, *launch_args):
+        self.launch(image, weight, output, self.max_active_clusters, *launch_args)
+
+
+class _PaddedFrameConv(_CompiledFprop):
+    """Caller-owned 96-element int32 buffer for the padded-plane scan."""
+
+    workspace_bytes = 96 * 4
 
 
 def compile(
@@ -1746,13 +1752,13 @@ def _compile_cached(
     """Reuse runtime geometry within each device, target, and C96 schedule variant."""
     with device_context(device):
         epilogue_op = get_epilogue_op(epilogue, epilogue_attrs)
+        cluster_size = tile_config.cluster_shape_mn[0] * tile_config.cluster_shape_mn[1]
         fprop_op = _FpropKernel(
             cutlass.Float32,
             tile_config,
             m_tiles_per_work=m_tiles_per_work,
             channel_first=c96_output_channels == 96,
         )
-        cluster_size = tile_config.cluster_shape_mn[0] * tile_config.cluster_shape_mn[1]
         fake_N = cute.sym_int()
         # C96 can have a partial C64 tile; its channels must not inherit the
         # generic full-channel-tile divisibility promise. Spatial axes stay dynamic.
@@ -1768,36 +1774,21 @@ def _compile_cached(
         runtime_tuple = (cutlass.Int32(0),) * 3
 
         max_active_clusters = utils.HardwareInfo().get_max_active_clusters(cluster_size)
-        if use_padded_plane_scan:
-            flags = make_fake_compact_tensor(cutlass.Int32, (96,), assumed_align=16)
-            return _PaddedFrameConv(
-                cute.compile(
-                    fprop_op,
-                    fake_a,
-                    fake_b,
-                    fake_c,
-                    max_active_clusters,
-                    make_fake_stream(),
-                    runtime_tuple,
-                    runtime_tuple,
-                    runtime_tuple,
-                    runtime_tuple,
-                    epilogue_op,
-                    flags,
-                    options=f"--enable-tvm-ffi --gpu-arch {gpu_arch}",
-                )
-            )
-        return cute.compile(
+        flags = make_fake_compact_tensor(cutlass.Int32, (96,), assumed_align=16) if use_padded_plane_scan else None
+        launch = cute.compile(
             fprop_op,
             fake_a,
             fake_b,
             fake_c,
-            max_active_clusters,
+            cutlass.Int32(max_active_clusters),
             make_fake_stream(),
             runtime_tuple,
             runtime_tuple,
             runtime_tuple,
             runtime_tuple,
             epilogue_op,
+            flags,
             options=f"--enable-tvm-ffi --gpu-arch {gpu_arch}",
         )
+        artifact_type = _PaddedFrameConv if use_padded_plane_scan else _CompiledFprop
+        return artifact_type(launch, max_active_clusters)

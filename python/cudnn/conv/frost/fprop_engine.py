@@ -161,8 +161,6 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
         return self._workspace_bytes
 
     def execute(self, graph, variant_pack, ctx: ExecutionContext) -> None:
-        # The compiled artifact bakes in device properties (max active clusters), so it
-        # cannot be launched on a device other than the one it was built for.
         """Validate current storage and launch with zero-copy views and caller-owned scratch."""
         launch_device = current_device()
         if launch_device != self._device:
