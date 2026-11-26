@@ -23,9 +23,9 @@ from gemm.cutedsl.test_grouped_gemm_glu_hadamard_quant import (
 
 
 @pytest.fixture(autouse=True)
-def require_blackwell():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("Canonical RHT quant requires SM100/103")
+def require_canonical_glu_device():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("Canonical RHT quant requires SM100/103/107")
 
 
 def sf_view(sf):

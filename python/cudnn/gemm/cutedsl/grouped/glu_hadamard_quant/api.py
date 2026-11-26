@@ -95,6 +95,7 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
     supports_gate_then_up_launch_configs_by_arch = {
         (10, 0): (((256, 256), (2, 1)), ((128, 256), (1, 1))),
         (10, 3): (((256, 256), (2, 1)), ((128, 256), (1, 1))),
+        (10, 7): (((256, 256), (2, 1)),),
     }
     supports_gate_then_up_archs = tuple(supports_gate_then_up_launch_configs_by_arch)
     preferred_gate_then_up_mma_tiler_by_arch = {arch: configs[0][0] for arch, configs in supports_gate_then_up_launch_configs_by_arch.items()}
@@ -428,7 +429,7 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
         compute_capability = major * 10 + minor
         if self.glu_layout == "gate_then_up":
             supported_configs = self.supports_gate_then_up_launch_configs_by_arch.get((major, minor), ())
-            self._value_error_if(not supported_configs, "gate_then_up RHT quant requires SM100/103")
+            self._value_error_if(not supported_configs, "gate_then_up RHT quant requires SM100/103/107")
             self._value_error_if(
                 (self.mma_tiler_mn, self.cluster_shape_mn) not in supported_configs,
                 f"gate_then_up RHT quant on SM{compute_capability} requires tile/cluster from {supported_configs}, "
@@ -1256,6 +1257,10 @@ def grouped_gemm_glu_hadamard_quant_wrapper_sm100(
 
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_canonical_layouts = True
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_glu_layouts = GLU_LAYOUTS
+grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_archs = GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_archs
+grouped_gemm_glu_hadamard_quant_wrapper_sm100.preferred_gate_then_up_mma_tiler_by_arch = (
+    GroupedGemmGluHadamardQuantSm100.preferred_gate_then_up_mma_tiler_by_arch
+)
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_precisions = ("nvfp4",)
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_archs = GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_archs
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.preferred_gate_then_up_mma_tiler_by_arch = (
