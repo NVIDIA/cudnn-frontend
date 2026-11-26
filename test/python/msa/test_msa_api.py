@@ -12,7 +12,7 @@ from cudnn.ops import msa
 pytestmark = pytest.mark.L0
 
 DEVICE = "cuda"
-TQ, HQ, HKV, TOP_K = 256, 16, 1, 4
+TQ, HQ, HKV, TOP_K = 256, 16, 1, 16
 
 
 def _offsets(*values):
@@ -123,6 +123,17 @@ def test_metadata_rejects(override, error, match):
         pytest.param(lambda a: dict(v=a["v"][: TQ // 2]), ValueError, "k and v must have the same shape", id="kv_shape"),
         pytest.param(lambda a: _heads(12, 1), NotImplementedError, "q heads / k/v heads = 12", id="group_12"),
         pytest.param(lambda a: _heads(16, 3), ValueError, "must be a multiple of k/v heads", id="group_not_integral"),
+        pytest.param(lambda a: _heads(8, 1), NotImplementedError, "q heads / k/v heads = 8", id="group_8"),
+        pytest.param(
+            lambda a: dict(q=torch.zeros(TQ, 2 * HQ, 128, dtype=torch.bfloat16, device=DEVICE)[:, :HQ]), NotImplementedError, "q strides", id="q_head_slice"
+        ),
+        pytest.param(lambda a: dict(block_ids=a["block_ids"][..., :4]), NotImplementedError, "K = 4 slots", id="top_k_4"),
+        pytest.param(
+            lambda a: dict(block_ids=torch.zeros(TQ, HKV + 1, TOP_K, dtype=torch.int32, device=DEVICE)[:, :HKV].permute(1, 0, 2)),
+            NotImplementedError,
+            "must be dense",
+            id="block_ids_token_major",
+        ),
         pytest.param(lambda a: dict(q=_misaligned((TQ, HQ, 128), torch.bfloat16)), NotImplementedError, "q strides", id="q_misaligned"),
         pytest.param(lambda a: dict(block_ids=a["block_ids"][:, : TQ // 2]), ValueError, "block_ids must be", id="block_ids_tokens"),
         pytest.param(lambda a: dict(softmax_scale=torch.tensor(0.1)), TypeError, "softmax_scale", id="scale_tensor"),

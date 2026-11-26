@@ -58,14 +58,13 @@ def sparse_attention_forward(
     blocks listed in ``block_ids[h // G, token]`` at positions ``<= pos``.
 
     Args:
-        q: bf16 ``[Tq, Hq, 128]`` queries of all segments, packed.
-        k: bf16 ``[Tk, Hkv, 128]`` keys of all segments, packed. ``G = Hq / Hkv`` is 1, 2, 4, 8 or 16.
+        q: bf16 ``[Tq, Hq, 128]`` queries of all segments, packed, contiguous.
+        k: bf16 ``[Tk, Hkv, 128]`` keys of all segments, packed, contiguous. ``G = Hq / Hkv`` is 16.
         v: bf16 ``[Tk, Hkv, 128]`` values, laid out like ``k``.
-        block_ids: int32 ``[Hkv, Tq, K]``, ``K <= 16``: the blocks each KV head and query token attends to, numbered
-            from the start of the token's key range. ``-1`` marks an empty slot anywhere in a row; the order within
-            a row is free; an id appears at most once per row; the token's own block ``pos // block_size`` must be
-            present. The last dim is contiguous and the other strides are free, so a ``[Tq, Hkv, K]`` tensor binds
-            as ``block_ids.permute(1, 0, 2)``.
+        block_ids: int32 ``[Hkv, Tq, 16]``: the blocks each KV head and query token attends to, numbered from the
+            start of the token's key range. ``-1`` marks an empty slot anywhere in a row; the order within a row is
+            free; an id appears at most once per row; the token's own block ``pos // block_size`` must be present.
+            Each KV head's ``[Tq, 16]`` rows are dense; the KV-head stride is free.
         cu_seqlens_q: int32 ``[B + 1]`` offsets of each segment's queries in ``q``.
         cu_seqlens_k: int32 ``[B + 1]`` offsets of each segment's keys in ``k`` and ``v``.
         max_seqlen_q: host int, at least every segment's query count.
@@ -108,9 +107,38 @@ def sparse_attention_forward(
         fragment_indices=fragment_indices,
         block_size=block_size,
     )
-    check_sparse_attention_inputs(q, k, v, metadata, softmax_scale)
+    scale = check_sparse_attention_inputs(q, k, v, metadata, softmax_scale)
     _check_runtime("sparse_attention_forward", q.device)
-    raise NotImplementedError("cudnn.ops.msa.sparse_attention_forward: no kernel is registered for this GPU")
+    from cuda.bindings import driver
+
+    from cudnn._device import device_info
+    from cudnn.api_base import _raw_stream
+
+    from .frost.sm100.attention import kernel as attention_kernel
+
+    tokens, num_q_heads, head_dim = q.shape
+    with torch.cuda.device(q.device):
+        stream = driver.CUstream(_raw_stream(torch)(q.device.index))
+        out = torch.empty((tokens, num_q_heads, head_dim), dtype=q.dtype, device=q.device)
+        lse = torch.empty((tokens, num_q_heads), dtype=torch.float32, device=q.device)
+        frag = metadata.fragment_indices
+        if frag is None:
+            frag = torch.arange(metadata.cu_seqlens_q.numel() - 1, dtype=torch.int32, device=q.device)
+        attention_kernel.launch(
+            q,
+            k,
+            v,
+            metadata.block_ids,
+            metadata.cu_seqlens_q,
+            metadata.cu_seqlens_k,
+            frag,
+            scale,
+            out,
+            lse,
+            arch=device_info(q.device.index).sm_version,
+            stream=stream,
+        )
+    return TupleDict(out=out, lse=lse, metadata=metadata)
 
 
 def indexer_forward(

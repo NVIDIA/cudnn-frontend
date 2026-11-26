@@ -1,0 +1,157 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Numerics and execution contract of ``cudnn.ops.msa.sparse_attention_forward`` against the fp32 reference."""
+
+import pytest
+import torch
+
+from cudnn.ops import msa
+from msa.msa_reference import check_sparse_attention_outputs, generate_attention_inputs, generate_indexer_inputs, same_bytes, sparse_attention_forward_reference
+
+SEED = 1234
+
+
+def _inputs(num_q_heads, num_kv_heads, seed=SEED, **layout):
+    return generate_attention_inputs(num_q_heads, num_kv_heads, "cuda", seed, **layout)
+
+
+def _forward(inp, **overrides):
+    args = dict(
+        q=inp["q"],
+        k=inp["k"],
+        v=inp["v"],
+        block_ids=inp["block_ids"],
+        cu_seqlens_q=inp["cu_seqlens_q"],
+        cu_seqlens_k=inp["cu_seqlens_k"],
+        fragment_indices=inp["fragment_indices"],
+        softmax_scale=inp["softmax_scale"],
+    )
+    args.update(overrides)
+    return msa.sparse_attention_forward(**args)
+
+
+def _assert_matches_reference(inp, result):
+    o, lse = sparse_attention_forward_reference(
+        inp["q"], inp["k"], inp["v"], inp["block_ids"], inp["cu_seqlens_q"], inp["cu_seqlens_k"], inp["fragment_indices"], inp["softmax_scale"]
+    )
+    assert result["out"].dtype == inp["q"].dtype and result["out"].shape == inp["q"].shape
+    assert result["lse"].dtype == torch.float32 and result["lse"].shape == inp["q"].shape[:2]
+    verdict = check_sparse_attention_outputs({"o": o, "lse": lse}, {"o": result["out"], "lse": result["lse"]})
+    assert all(v["passed"] for v in verdict.values()), verdict
+
+
+# One case per input property: short documents whose every visible block is selected, padding and dead rows, empty
+# segments, context-parallel fragments sharing keys with unaligned boundaries, and 1, 4 and 8 KV heads.
+L0_CASES = {
+    "single_4k": (64, 4, dict(docs=[4096], pattern="b0_local_hot")),
+    "empty_pack": (64, 4, dict(docs=[0], pattern="b0_local_hot")),
+    "tiny_docs": (64, 4, dict(docs=[1, 17, 127, 128, 129, 255, 300, 2047], pattern="b0_local_hot")),
+    "short_docs_all_blocks": (64, 4, dict(docs=[2048, 1000, 1], pattern="random")),
+    "empty_segments": (64, 4, dict(docs=[0, 3000, 0, 500, 0], pattern="spread")),
+    "pad_anywhere_dead_rows": (64, 4, dict(docs=[5000, 3000], pattern="b0_local_hot", pad_anywhere=True, dead_row_ratio=0.05)),
+    "cp_unaligned_fragments": (64, 4, dict(cp_docs=[[10000, [[1, 130], [3000, 3001], [5000, 7777]]], [600, [[0, 0], [0, 600]]]], pattern="spread")),
+    "hkv_1": (16, 1, dict(docs=[3000, 6000], pattern="spread")),
+    "hkv_8": (128, 8, dict(docs=[3000, 6000], pattern="spread")),
+}
+
+L1_CASES = {
+    **{f"single_{n // 1024}k_{p}": (64, 4, dict(docs=[n], pattern=p)) for n in (8192, 32768) for p in ("b0_local_hot", "spread", "random", "recent")},
+    "single_16k": (64, 4, dict(docs=[16384], pattern="b0_local_hot")),
+    "cp_deep_fragments": (64, 4, dict(cp_docs=[[36864, [[1024, 2048], [24576, 25600], [35840, 36864]]]], pattern="b0_local_hot")),
+    "cp_mixed_pack": (64, 4, dict(cp_docs=[[11772, [[6788, 7812], [10884, 11772]]], [2315, [[1291, 2315]]], [503, [[0, 503]]]], pattern="b0_local_hot")),
+    "many_short_docs": (64, 4, dict(docs=[300] * 40 + [5000], pattern="b0_local_hot")),
+}
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("case", list(L0_CASES))
+def test_forward_matches_reference(case):
+    num_q_heads, num_kv_heads, layout = L0_CASES[case]
+    inp = _inputs(num_q_heads, num_kv_heads, **layout)
+    _assert_matches_reference(inp, _forward(inp))
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("case", list(L1_CASES))
+def test_forward_matches_reference_sweep(case):
+    num_q_heads, num_kv_heads, layout = L1_CASES[case]
+    inp = _inputs(num_q_heads, num_kv_heads, **layout)
+    _assert_matches_reference(inp, _forward(inp))
+
+
+@pytest.mark.L0
+def test_default_fragment_indices_and_scale():
+    """Without fragment_indices every segment reads its own keys; the default scale is 128 ** -0.5."""
+    inp = _inputs(64, 4, docs=[700, 2500], pattern="b0_local_hot")
+    explicit = _forward(inp)
+    default = _forward(inp, fragment_indices=None, softmax_scale=None)
+    assert same_bytes(explicit["out"], default["out"]) and same_bytes(explicit["lse"], default["lse"])
+
+
+@pytest.mark.L0
+def test_per_head_strided_block_ids_bind_natively():
+    """Each KV head's [Tq, 16] rows must be dense; the head stride is free (here: rows of a larger buffer)."""
+    inp = _inputs(64, 4, docs=[3000, 1200], pattern="spread")
+    contiguous = _forward(inp)
+    tokens = inp["block_ids"].shape[1]
+    buffer = torch.full((4, tokens + 5, 16), -1, dtype=torch.int32, device="cuda")
+    buffer[:, :tokens] = inp["block_ids"]
+    strided = _forward(inp, block_ids=buffer[:, :tokens])
+    assert same_bytes(contiguous["out"], strided["out"]) and same_bytes(contiguous["lse"], strided["lse"])
+
+
+@pytest.mark.L0
+def test_metadata_reuse_is_bitwise():
+    inp = _inputs(64, 4, docs=[2500, 900], pattern="b0_local_hot")
+    first = _forward(inp)
+    assert isinstance(first["metadata"], msa.SparseAttentionMetadata)
+    again = _forward(inp, metadata=first["metadata"])
+    assert same_bytes(first["out"], again["out"]) and same_bytes(first["lse"], again["lse"])
+
+
+@pytest.mark.L0
+def test_capture_is_sync_free_and_replays_changed_inputs():
+    inp = _inputs(64, 4, docs=[2600, 700], pattern="b0_local_hot")
+    static = {name: value.clone() if isinstance(value, torch.Tensor) else value for name, value in inp.items()}
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        _forward(static)  # compile and warm up outside the capture
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                captured = _forward(static)
+            finally:
+                torch.cuda.set_sync_debug_mode("default")
+        changed = _inputs(64, 4, seed=SEED + 1, docs=[2600, 700], pattern="b0_local_hot")
+        for name, value in changed.items():
+            if isinstance(value, torch.Tensor):
+                static[name].copy_(value)
+        graph.replay()
+        eager = _forward(changed)
+        assert same_bytes(captured["out"], eager["out"]) and same_bytes(captured["lse"], eager["lse"])
+    finally:
+        graph.reset()
+
+
+@pytest.mark.L0
+def test_indexer_selection_feeds_sparse_attention():
+    """With as many index heads as KV heads the selection is a valid sparse_attention_forward block_ids."""
+    inp = generate_indexer_inputs(4, "cuda", SEED, docs=[3000, 900])
+    block_ids = msa.indexer_forward(inp["qi"], inp["ki"], inp["cu_seqlens_q"], inp["cu_seqlens_k"], max_seqlen_k=inp["max_seqlen_k"])["block_ids"]
+    tokens = inp["qi"].shape[0]
+    q = torch.randn(tokens, 64, 128, dtype=torch.bfloat16, device="cuda")
+    kv = torch.randn(tokens, 4, 128, dtype=torch.bfloat16, device="cuda")
+    result = msa.sparse_attention_forward(
+        q,
+        kv,
+        kv,
+        block_ids,
+        inp["cu_seqlens_q"],
+        inp["cu_seqlens_k"],
+    )
+    assert torch.isfinite(result["out"].float()).all()

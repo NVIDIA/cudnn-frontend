@@ -31,7 +31,8 @@ BLOCK_SIZE = 128
 TOP_K = 16
 MAX_TOP_K = 16
 DTYPES = (torch.bfloat16,)
-GROUP_SIZES = (1, 2, 4, 8, 16)
+# Query heads per KV head that the attention kernel serves; other groups are declined.
+GROUP_SIZES = (16,)
 INDEX_HEADS = (1, 2, 4, 8, 16)
 COMPUTE_CAPABILITIES = ((10, 0), (10, 3))
 CUTEDSL_FLOOR = (4, 8, 0)
@@ -144,7 +145,7 @@ def _check_thd(name, tensor, device, dtype, head_dim):
 
 
 def _check_dense(name, tensor):
-    """The indexer reads ``[tokens * heads, 128]`` rows: every dim must be packed, not only the head dim."""
+    """The kernels read ``[tokens * heads, 128]`` rows: every dim must be packed, not only the head dim."""
     if not tensor.is_contiguous():
         raise NotImplementedError(f"{name} strides {tensor.stride()} are not supported: {name} must be contiguous")
 
@@ -272,6 +273,12 @@ def check_sparse_attention_inputs(q, k, v, metadata, softmax_scale):
     _require_device("block_ids", metadata.block_ids, device)
     if tuple(metadata.block_ids.shape[:2]) != (num_kv_heads, num_q_tokens):
         raise ValueError(f"block_ids must be [Hkv, Tq, K] = [{num_kv_heads}, {num_q_tokens}, K], got {tuple(metadata.block_ids.shape)}")
+    for name, tensor in (("q", q), ("k", k), ("v", v)):
+        _check_dense(name, tensor)
+    if metadata.top_k != TOP_K:
+        raise NotImplementedError(f"block_ids with K = {metadata.top_k} slots is not supported; supported: K = {TOP_K}")
+    if num_q_tokens > 1 and metadata.block_ids.stride(1) != TOP_K:
+        raise NotImplementedError(f"block_ids strides {metadata.block_ids.stride()} are not supported: each KV head's [Tq, {TOP_K}] rows must be dense")
     return _resolve_scale(softmax_scale, HEAD_DIM)
 
 
