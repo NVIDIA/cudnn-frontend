@@ -27,12 +27,10 @@ def _attention_args():
         block_ids=torch.zeros(HKV, TQ, TOP_K, dtype=torch.int32, device=DEVICE),
         cu_seqlens_q=_offsets(0, TQ),
         cu_seqlens_k=_offsets(0, TQ),
-        max_seqlen_q=TQ,
-        max_seqlen_k=TQ,
     )
 
 
-_METADATA_ARGS = ("block_ids", "cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k")
+_METADATA_ARGS = ("block_ids", "cu_seqlens_q", "cu_seqlens_k")
 
 
 def _metadata_args(args=None):
@@ -71,11 +69,11 @@ def test_metadata_keeps_its_arguments():
     assert metadata.fragment_indices is None
 
 
-def test_metadata_binds_token_major_block_ids():
-    """A [Tq, Hkv, K] selection binds through a permuted view: only the last dim must be contiguous."""
+def test_metadata_binds_per_head_strided_block_ids():
+    """Each KV head's [Tq, 16] rows must be dense; the KV-head stride is free."""
     args = _metadata_args()
-    token_major = torch.zeros(TQ, 4, TOP_K, dtype=torch.int32, device=DEVICE)
-    args["block_ids"] = token_major.permute(1, 0, 2)
+    buffer = torch.zeros(4, TQ + 3, TOP_K, dtype=torch.int32, device=DEVICE)
+    args["block_ids"] = buffer[:, :TQ]
     metadata = _metadata(**args)
     assert metadata.block_ids.shape == (4, TQ, TOP_K)
 
@@ -86,8 +84,14 @@ def test_metadata_binds_token_major_block_ids():
         pytest.param(lambda a: dict(block_ids=a["block_ids"].long()), ValueError, "block_ids must be int32", id="block_ids_int64"),
         pytest.param(lambda a: dict(block_ids=a["block_ids"].cpu()), ValueError, "block_ids must be a CUDA tensor", id="block_ids_cpu"),
         pytest.param(lambda a: dict(block_ids=a["block_ids"][0]), ValueError, "block_ids must be 3-D", id="block_ids_2d"),
-        pytest.param(lambda a: dict(block_ids=a["block_ids"][..., :0]), ValueError, "block_ids must have K", id="block_ids_no_slot"),
+        pytest.param(lambda a: dict(block_ids=a["block_ids"][..., :4]), NotImplementedError, "K = 4", id="top_k_4"),
         pytest.param(lambda a: dict(block_ids=torch.zeros(HKV, TQ, 17, dtype=torch.int32, device=DEVICE)), NotImplementedError, "K = 17", id="top_k_17"),
+        pytest.param(
+            lambda a: dict(block_ids=torch.zeros(TQ, 4, TOP_K, dtype=torch.int32, device=DEVICE).permute(1, 0, 2)),
+            NotImplementedError,
+            "must be dense",
+            id="block_ids_token_major",
+        ),
         pytest.param(
             lambda a: dict(block_ids=torch.zeros(HKV, TOP_K, TQ, dtype=torch.int32, device=DEVICE).transpose(1, 2)),
             NotImplementedError,
@@ -100,8 +104,6 @@ def test_metadata_binds_token_major_block_ids():
         pytest.param(lambda a: dict(cu_seqlens_k=_offsets(0, 128, TQ)), ValueError, "cu_seqlens_k has 3", id="cu_seqlens_count"),
         pytest.param(lambda a: dict(cu_seqlens_k=_offsets(0, 0, TQ, 0)[::2]), ValueError, "cu_seqlens_k must be contiguous", id="cu_seqlens_k_strided"),
         pytest.param(lambda a: dict(fragment_indices=_offsets(0, 0)), ValueError, "fragment_indices must have B", id="fragment_count"),
-        pytest.param(lambda a: dict(max_seqlen_k=torch.tensor(TQ)), TypeError, "max_seqlen_k must be a Python int", id="max_seqlen_tensor"),
-        pytest.param(lambda a: dict(max_seqlen_q=-1), ValueError, "max_seqlen_q must be >= 0", id="max_seqlen_negative"),
         pytest.param(lambda a: dict(block_size=64), NotImplementedError, "block_size=64", id="block_size_64"),
     ],
 )
@@ -137,6 +139,13 @@ def test_metadata_rejects(override, error, match):
         pytest.param(lambda a: dict(q=_misaligned((TQ, HQ, 128), torch.bfloat16)), NotImplementedError, "q strides", id="q_misaligned"),
         pytest.param(lambda a: dict(block_ids=a["block_ids"][:, : TQ // 2]), ValueError, "block_ids must be", id="block_ids_tokens"),
         pytest.param(lambda a: dict(softmax_scale=torch.tensor(0.1)), TypeError, "softmax_scale", id="scale_tensor"),
+        pytest.param(lambda a: dict(out=torch.empty_like(a["q"])[: TQ // 2]), ValueError, "out must have shape", id="out_shape"),
+        pytest.param(lambda a: dict(out=torch.empty_like(a["q"]).half()), ValueError, "out must be torch.bfloat16", id="out_dtype"),
+        pytest.param(lambda a: dict(out=_misaligned((TQ, HQ, 128), torch.bfloat16)), NotImplementedError, "out strides", id="out_misaligned"),
+        pytest.param(
+            lambda a: dict(out=torch.empty(TQ, 2 * HQ, 128, dtype=torch.bfloat16, device=DEVICE)[:, :HQ]), NotImplementedError, "out strides", id="out_strided"
+        ),
+        pytest.param(lambda a: dict(lse_out=torch.empty(TQ, HQ, device=DEVICE).bfloat16()), ValueError, "lse_out must be torch.float32", id="lse_out_dtype"),
         pytest.param(lambda a: dict(softmax_scale=float("nan")), ValueError, "softmax_scale must be finite", id="scale_nan"),
         pytest.param(lambda a: dict(metadata=object()), TypeError, "metadata must be a SparseAttentionMetadata", id="metadata_type"),
         pytest.param(
@@ -146,16 +155,10 @@ def test_metadata_rejects(override, error, match):
             id="metadata_other_block_ids",
         ),
         pytest.param(
-            lambda a: dict(metadata=_metadata(**_metadata_args(a) | dict(max_seqlen_k=2 * TQ))),
+            lambda a: dict(metadata=_metadata(**_metadata_args(a)), block_size=256),
             ValueError,
-            "metadata was built from other arguments: max_seqlen_k",
-            id="metadata_other_max_seqlen",
-        ),
-        pytest.param(
-            lambda a: dict(metadata=_metadata(**_metadata_args(a)), max_seqlen_k=torch.tensor(TQ, device=DEVICE)),
-            TypeError,
-            "max_seqlen_k must be a Python int",
-            id="metadata_with_device_max_seqlen",
+            "metadata was built from other arguments: block_size",
+            id="metadata_other_block_size",
         ),
     ],
 )
@@ -172,7 +175,6 @@ def _indexer_args():
         ki=torch.zeros(TQ, 1, 128, dtype=torch.bfloat16, device=DEVICE),
         cu_seqlens_q=_offsets(0, TQ),
         cu_seqlens_k=_offsets(0, TQ),
-        max_seqlen_q=TQ,
         max_seqlen_k=TQ,
     )
 
@@ -187,11 +189,20 @@ def _indexer_args():
         pytest.param(lambda a: dict(top_k=8), NotImplementedError, "top_k=8", id="top_k_8"),
         pytest.param(lambda a: dict(block_size=256), NotImplementedError, "block_size=256", id="block_size_256"),
         pytest.param(lambda a: dict(cu_seqlens_k=_offsets(0, 128, TQ)), ValueError, "cu_seqlens_k has 3", id="cu_seqlens_count"),
-        pytest.param(lambda a: dict(max_seqlen_q=1.5), TypeError, "max_seqlen_q must be a Python int", id="max_seqlen_float"),
+        pytest.param(lambda a: dict(max_seqlen_k=1.5), TypeError, "max_seqlen_k must be a Python int", id="max_seqlen_float"),
+        pytest.param(lambda a: dict(max_seqlen_k=torch.tensor(TQ)), TypeError, "max_seqlen_k must be a Python int", id="max_seqlen_tensor"),
+        pytest.param(lambda a: dict(max_seqlen_k=-1), ValueError, "max_seqlen_k must be >= 0", id="max_seqlen_negative"),
         pytest.param(
             lambda a: dict(qi=torch.zeros(TQ, 8, 128, dtype=torch.bfloat16, device=DEVICE)[:, :4]), NotImplementedError, "qi strides", id="qi_head_slice"
         ),
         pytest.param(lambda a: dict(softmax_scale=-0.1), ValueError, "softmax_scale must be positive", id="scale_negative"),
+        pytest.param(
+            lambda a: dict(block_ids_out=torch.empty(1, 1, 16, dtype=torch.int32, device=DEVICE)),
+            ValueError,
+            "block_ids_out must have shape",
+            id="ids_out_shape",
+        ),
+        pytest.param(lambda a: dict(lse_out=torch.empty(1, device=DEVICE)), ValueError, "lse_out must have shape", id="lse_out_shape"),
     ],
 )
 def test_indexer_forward_rejects(override, error, match):
@@ -206,7 +217,6 @@ def _top_k_args():
         block_scores=torch.zeros(4, TQ, TQ // 128, dtype=torch.float32, device=DEVICE),
         cu_seqlens_q=_offsets(0, TQ),
         cu_seqlens_k=_offsets(0, TQ),
-        max_seqlen_q=TQ,
         max_seqlen_k=TQ,
     )
 
@@ -224,6 +234,12 @@ def _top_k_args():
             id="strided_blocks",
         ),
         pytest.param(lambda a: dict(top_k=32), NotImplementedError, "top_k=32", id="top_k_32"),
+        pytest.param(
+            lambda a: dict(block_ids_out=torch.empty(a["block_scores"].shape[:2] + (16,), dtype=torch.int64, device=DEVICE)),
+            ValueError,
+            "block_ids_out must be torch.int32",
+            id="ids_out_dtype",
+        ),
         pytest.param(lambda a: dict(fragment_indices=_offsets(0).long()), ValueError, "fragment_indices must be int32", id="fragment_int64"),
     ],
 )

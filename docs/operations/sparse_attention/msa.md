@@ -39,10 +39,10 @@ from cudnn.ops import msa
 # q: [Tq, Hq, 128], k/v: [Tk, Hkv, 128] BF16, contiguous; block_ids: int32 [Hkv, Tq, 16].
 result = msa.sparse_attention_forward(
     q, k, v, block_ids, cu_seqlens_q, cu_seqlens_k,
-    max_seqlen_q=max_seqlen_q,      # host int, at least every segment's query count
-    max_seqlen_k=max_seqlen_k,      # host int, at least every segment's key-range length
     fragment_indices=None,          # int32 [B] for context-parallel fragments
     softmax_scale=None,             # default 128 ** -0.5
+    out=None, lse_out=None,         # optional preallocated outputs
+    stream=None,                    # CUstream; default: the current stream of q's device
 )
 out, lse, metadata = result         # also result["out"], result["lse"], result["metadata"]
 ```
@@ -60,9 +60,8 @@ KV head `r` serves query heads `r * G` to `(r + 1) * G - 1`, with
   `out = 0` and `lse = -inf`.
 - `metadata` is a `SparseAttentionMetadata`. Passing it back as `metadata=`
   with the same `block_ids`, `cu_seqlens_q`, `cu_seqlens_k`, and
-  `fragment_indices` tensor objects and the same `max_seqlen_*` reuses it. It
-  can also be built ahead of the call:
-  `msa.SparseAttentionMetadata(block_ids, cu_seqlens_q, cu_seqlens_k, max_seqlen_q=..., max_seqlen_k=...)`.
+  `fragment_indices` tensor objects reuses it. It can also be built ahead of
+  the call: `msa.SparseAttentionMetadata(block_ids, cu_seqlens_q, cu_seqlens_k)`.
   It holds the tensors by reference; do not modify them while it is in use.
 
 ## Indexer forward
@@ -71,16 +70,22 @@ KV head `r` serves query heads `r * G` to `(r + 1) * G - 1`, with
 # qi: [Tq, H, 128], ki: [Tk, 1, 128] BF16.
 block_ids, lse = msa.indexer_forward(
     qi, ki, cu_seqlens_q, cu_seqlens_k,
-    max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k, fragment_indices=None,
+    fragment_indices=None,
+    max_seqlen_k=None,              # optional host int, at least every segment's key-range length
+    block_ids_out=None, lse_out=None, stream=None,
 )
 ```
 
+`max_seqlen_k` bounds the indexer's scratch; without it the bound is the
+packed key count `Tk`, which is always enough.
+
 For query token `i` at position `pos` and index head `r`, key `j` of the
 segment's key range scores `qi[i, r] . ki[j, 0] * softmax_scale` in FP32 for
-`j <= pos` (`softmax_scale` must be positive; inputs must be finite). A block scores the maximum over its visible keys. The own block is
-always selected. The other 15 slots take the highest-scoring earlier blocks;
-among equal scores the lower block id wins. A token with fewer than 16 visible
-blocks selects all of them.
+`j <= pos` (`softmax_scale` must be positive; inputs must be finite). A block
+scores the maximum over its visible keys. The own block is always selected.
+The other 15 slots take the highest-scoring earlier blocks; among equal scores
+the lower block id wins. A token with fewer than 16 visible blocks selects all
+of them.
 
 - `block_ids` is int32 `[H, Tq, 16]`: the selected ids in ascending order, then
   `-1`. With `H == Hkv` it is the `block_ids` argument of
@@ -88,10 +93,12 @@ blocks selects all of them.
 - `lse` is FP32 `[Tq, H]`: the natural log of the summed `exp(score)` over the
   visible keys of the selected blocks, `-inf` for a token without a visible key.
 
-`top_k_forward(block_scores, cu_seqlens_q, cu_seqlens_k, max_seqlen_q=...,
-max_seqlen_k=...)` selects the same way from caller-computed FP32 block scores
-`[H, Tq, N]`, with `N >= ceil(max_seqlen_k / 128)`. Scores of blocks past a
-token's own block are ignored, and a NaN score gives an undefined selection.
+`top_k_forward(block_scores, cu_seqlens_q, cu_seqlens_k, fragment_indices=None,
+max_seqlen_k=None)` selects the same way from caller-computed FP32 block
+scores `[H, Tq, N]`. `N` must cover every segment's key range,
+`N >= ceil(max_seqlen_k / 128)`; it is checked when `max_seqlen_k` is given.
+Scores of blocks past a token's own block are ignored, and a NaN score gives an
+undefined selection.
 
 ## Supported configurations
 
@@ -112,11 +119,17 @@ token's own block are ignored, and a NaN score gives an undefined selection.
 
 ## Execution
 
-The calls run on the current stream of the input device and read no device
-memory on the host. After the first call compiles its kernel, calls can be
-captured in a CUDA graph. Outputs are deterministic, and a document's outputs
-do not depend on the other documents in the pack; see
-[Determinism support](/operations/determinism) for the verified GPUs.
+The calls run on `stream`, by default the current stream of the input device,
+and read no device memory on the host. Outputs and scratch they allocate are
+allocated on that stream. An output can instead be passed in (`out` and
+`lse_out` for attention, `block_ids_out` and `lse_out` for the indexer,
+`block_ids_out` for top-k): a contiguous tensor of the output's shape, dtype
+and device, written in place and returned. After the first call compiles its
+kernel, calls can be captured in a CUDA graph. Outputs are deterministic, and
+a document's outputs do not depend on the other documents in the pack; see
+Determinism support ([docs](/operations/determinism),
+[GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/determinism.md))
+for the verified GPUs.
 
 Host-visible arguments are validated before any launch: a malformed argument
 raises `TypeError` or `ValueError`, a configuration outside the table raises
