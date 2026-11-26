@@ -4,6 +4,42 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### MiniMax Sparse Attention forward (2026-11-26)
+
+New suite `msa/cutedsl/test_msa_determinism.py` for `cudnn.ops.msa.sparse_attention_forward`,
+`indexer_forward` and `top_k_forward` (forward only; MSA has no backward yet). Every case is L0.
+
+| Check | Cases | Coverage |
+| --- | ---: | --- |
+| Replay | 6 | Eight fresh-buffer replays per op of a ragged pack (129, 2,500, 1 and 700 tokens) and of three context-parallel fragments of one document with unaligned boundaries; inputs unchanged; the independent FP32 reference passes |
+| Batch invariance | 3 | Five documents (four plain, the fragmented one) alone, reordered, duplicated and packed together, per-document bytes compared |
+| Neighbour isolation | 3 | Neighbours' data replaced, target document fixed, at two positions |
+| Dead rows and empty segments | 3 | Empty segments between documents; for attention also padded and dead rows (`out = 0`, `lse = -inf`) |
+| Long pack | 3 | 16k + 3 x 4k + 640 tokens against each document's standalone call |
+| Golden | 3 | One per op after replay and the reference |
+| Warm refill stress | 2 | Attention: 4k tokens, 2,052 thread blocks, the two-stage K/V ring refilled about 30 times per CTA. Indexer: 16k tokens, 513 work items, the three-stage key ring refilled up to about 60 times. 3,000 warm and 3,000 poisoned launches each |
+
+Run on a cc 10.0 part with 148 SMs (B200, driver 590.47) and a cc 10.3 part with 72 SMs (B300, driver 595.84.01), both
+reported as `NVIDIA Graphics Device`; CUDA 13.0, PyTorch 2.13.0+cu130, cuDNN 9.20.0, CuTe DSL 4.8.1, TVM FFI 0.1.16;
+kernels at frontend `ef0f3a382`, with this suite:
+
+```bash
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest msa/cutedsl/test_msa_determinism.py -m L0 -q -rs
+```
+
+| Selection | cc 10.0 (B200) | cc 10.3 (B300) |
+| --- | --- | --- |
+| The strict goldens check above (all 23 cases) | **23 passed** | **23 passed** |
+| The MSA tests plus `core/test_import_boundaries.py` and `core/frost/test_frost_kernel_name_prefix.py` (L0 and L1), cu13 DSL | **199 passed** | **199 passed** |
+| The MSA tests (L0 and L1) on the cu12 DSL flavor (CUDA 12.9), cold caches | **155 passed** | **155 passed** |
+| Warm stress (in the suite) | 0 wrong of 3,000 warm and 3,000 poisoned launches for both kernels; the control failed 200 of 200 launches | same |
+
+Each part's goldens (`097b7d119da5bdbc`, `4a1f5c36a7baafe0`) were recorded into a new directory in a separate run
+before the strict check. They hash different inputs: the generators draw from torch's CUDA Philox, whose layout
+follows the SM count.
+
 ### SM100/SM103 D128 MXFP8 backward, runtime attn_scale (2026-12-15 PT)
 
 `sdpa_bwd_sm100_d128_mxfp8` (20637) now takes a pass-by-value FP32 `attn_scale` as a launch argument of its prep, dK/dV

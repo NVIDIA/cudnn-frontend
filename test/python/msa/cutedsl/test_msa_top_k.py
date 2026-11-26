@@ -6,33 +6,18 @@
 import pytest
 import torch
 
-from cudnn.frost.buffers import cutedsl_requirement_error
 from cudnn.ops import msa
-from msa.msa_reference import build_layout, top_k_forward_reference
-
-MSA_COMPUTE_CAPABILITIES = ((10, 0), (10, 3))
+from msa.msa_reference import generate_top_k_inputs, top_k_forward_reference
 
 
-@pytest.fixture(autouse=True)
-def _msa_gpu():
-    if torch.cuda.get_device_capability() not in MSA_COMPUTE_CAPABILITIES:
-        pytest.skip("MSA kernels target compute capability 10.0 and 10.3")
-    if cutedsl_requirement_error("msa", floor=(4, 8, 0)):
-        pytest.skip("MSA kernels need nvidia-cutlass-dsl >= 4.8.0")
+def _case(heads, *, seed, **options):
+    return generate_top_k_inputs(heads, "cuda", seed, **options)
 
 
-def _case(heads, *, seed, levels=None, minus_inf=0.0, extra_blocks=0, **layout):
-    """Scores over the blocks of the longest key range. ``levels`` quantizes them to force ties; ``minus_inf`` is the
-    fraction of scores set to -inf, which stay selectable when a row has fewer finite candidates than slots."""
-    cu_q, cu_k, frag, max_q, max_k = build_layout(**layout)
-    tokens, blocks = int(cu_q[-1]), -(-max_k // 128) + extra_blocks
-    gen = torch.Generator(device="cuda").manual_seed(seed)
-    scores = torch.randn((heads, tokens, blocks), generator=gen, device="cuda")
-    if levels:
-        scores = torch.round(scores * levels) / levels
-    if minus_inf:
-        scores = scores.masked_fill(torch.rand(scores.shape, generator=gen, device="cuda") < minus_inf, float("-inf"))
-    return dict(block_scores=scores, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, fragment_indices=frag, max_seqlen_q=max_q, max_seqlen_k=max_k)
+def _top_k(args, **overrides):
+    """``top_k_forward`` on generated inputs; ``max_seqlen_k`` is passed only when an override names it."""
+    segments = {name: args[name] for name in ("cu_seqlens_q", "cu_seqlens_k", "fragment_indices")}
+    return msa.top_k_forward(args["block_scores"], **segments, **overrides)["block_ids"]
 
 
 CASES = {
@@ -55,10 +40,22 @@ def test_top_k_matches_reference(case):
     heads, options = CASES[case]
     args = _case(heads, seed=list(CASES).index(case), **options)
     expected = top_k_forward_reference(args["block_scores"], args["cu_seqlens_q"], args["cu_seqlens_k"], args["fragment_indices"])
-    block_ids = msa.top_k_forward(**args)["block_ids"]
+    block_ids = _top_k(args, max_seqlen_k=args["max_seqlen_k"])
     assert block_ids.dtype == torch.int32 and block_ids.shape == expected.shape
     mismatched = (block_ids != expected).any(dim=2)
     assert not mismatched.any(), f"{int(mismatched.sum())} rows differ; first at {mismatched.nonzero()[0].tolist()}"
+
+
+@pytest.mark.L0
+def test_top_k_many_survivors():
+    """Scores within one fp16 step that rise with the block id: every block passes the first bound, and each tightening
+    of it drops only the lowest few, so the kernel's late rows (about 780 earlier blocks) tighten it hundreds of times."""
+    args = _case(2, seed=13, cp_docs=[[100000, [[99000, 100000]]]])
+    scores = args["block_scores"]
+    blocks = torch.arange(scores.shape[2], device=scores.device, dtype=torch.float64)
+    scores.copy_((1.0 + blocks * 2.5e-7).float().expand_as(scores))
+    expected = top_k_forward_reference(scores, args["cu_seqlens_q"], args["cu_seqlens_k"], args["fragment_indices"])
+    assert torch.equal(_top_k(args), expected)
 
 
 @pytest.mark.L0
@@ -66,8 +63,8 @@ def test_top_k_strided_heads():
     """Only the block dimension must be contiguous: a [Tq, H, N] score tensor binds through a permuted view."""
     args = _case(4, seed=5, docs=[3000, 700])
     token_major = args["block_scores"].permute(1, 0, 2).contiguous()
-    expected = msa.top_k_forward(**args)["block_ids"]
-    actual = msa.top_k_forward(**{**args, "block_scores": token_major.permute(1, 0, 2)})["block_ids"]
+    expected = _top_k(args)
+    actual = _top_k({**args, "block_scores": token_major.permute(1, 0, 2)})
     assert torch.equal(actual, expected)
 
 
@@ -79,21 +76,21 @@ def test_top_k_capture_and_replay():
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
-        msa.top_k_forward(**static)
+        _top_k(static)
     torch.cuda.current_stream().wait_stream(side)
     graph = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.graph(graph):
             torch.cuda.set_sync_debug_mode("error")
             try:
-                captured = msa.top_k_forward(**static)["block_ids"]
+                captured = _top_k(static)
             finally:
                 torch.cuda.set_sync_debug_mode("default")
         changed = _case(4, seed=12, docs=[3000, 700])
         static["block_scores"].copy_(changed["block_scores"])
         graph.replay()
-        eager = msa.top_k_forward(**changed)["block_ids"]
+        eager = _top_k(changed)
         assert torch.equal(captured, eager)
-        assert torch.equal(msa.top_k_forward(**changed)["block_ids"], eager)
+        assert torch.equal(_top_k(changed), eager)
     finally:
         graph.reset()

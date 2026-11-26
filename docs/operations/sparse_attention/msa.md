@@ -1,0 +1,125 @@
+# MiniMax Sparse Attention (MSA)
+
+Experimental PyTorch forward APIs for MiniMax Sparse Attention. Every query
+token and KV head attends to up to 16 selected blocks of 128 keys. An indexer
+selects them: it scores key blocks with a few index heads and keeps each
+token's own block plus the highest-scoring earlier blocks. The kernels ship in
+the `nvidia-cudnn-frontend` wheel. Install PyTorch separately. CuTe DSL 4.8.0
+or newer is required.
+
+| API | Returns |
+| --- | --- |
+| `cudnn.ops.msa.sparse_attention_forward` | `out`, `lse`, `metadata` |
+| `cudnn.ops.msa.indexer_forward` | `block_ids`, `lse` |
+| `cudnn.ops.msa.top_k_forward` | `block_ids` |
+| `cudnn.ops.msa.SparseAttentionMetadata` | The selection of a forward call, reusable by later calls |
+
+## Packed layout and positions
+
+All tensors are packed (THD) over `B` variable-length segments.
+
+- Segment `b` owns queries `q[cu_seqlens_q[b] : cu_seqlens_q[b + 1]]` and
+  reads keys `k[cu_seqlens_k[fragment_indices[b]] : cu_seqlens_k[b + 1]]`.
+  Without `fragment_indices`, segment `b` reads its own keys
+  `k[cu_seqlens_k[b] : cu_seqlens_k[b + 1]]`.
+- Context-parallel fragments of one document point `fragment_indices` at the
+  document's first segment, so they share one copy of its keys.
+- Queries are bottom-right aligned. Query `l` of a segment with `q_len`
+  queries and `kv_len` keys sits at position `pos = kv_len - q_len + l` of its
+  key range and sees keys `0 .. pos`. A query with `pos < 0` sees no key.
+- Keys form blocks of 128, numbered from the start of the segment's key range.
+  A query's own block is `pos // 128`.
+
+## Sparse attention forward
+
+```python
+import torch
+from cudnn.ops import msa
+
+# q: [Tq, Hq, 128], k/v: [Tk, Hkv, 128] BF16, contiguous; block_ids: int32 [Hkv, Tq, 16].
+result = msa.sparse_attention_forward(
+    q, k, v, block_ids, cu_seqlens_q, cu_seqlens_k,
+    max_seqlen_q=max_seqlen_q,      # host int, at least every segment's query count
+    max_seqlen_k=max_seqlen_k,      # host int, at least every segment's key-range length
+    fragment_indices=None,          # int32 [B] for context-parallel fragments
+    softmax_scale=None,             # default 128 ** -0.5
+)
+out, lse, metadata = result         # also result["out"], result["lse"], result["metadata"]
+```
+
+KV head `r` serves query heads `r * G` to `(r + 1) * G - 1`, with
+`G = Hq / Hkv`. Row `(token, query head h)` attends to the keys of the blocks in
+`block_ids[h // G, token]` at positions `<= pos`.
+
+- `block_ids` lists each KV head's and token's 16 blocks. `-1` marks an empty
+  slot anywhere in a row. The order within a row is free, and an id appears at
+  most once per row. The token's own block must be present. Each KV head's
+  `[Tq, 16]` rows must be dense; the KV-head stride is free.
+- `out` has `q`'s shape and dtype. `lse` is FP32 `[Tq, Hq]`, the natural-log
+  softmax normalizer of the scaled scores. A row without a visible key gets
+  `out = 0` and `lse = -inf`.
+- `metadata` is a `SparseAttentionMetadata`. Passing it back as `metadata=`
+  with the same `block_ids`, `cu_seqlens_q`, `cu_seqlens_k`, and
+  `fragment_indices` tensor objects and the same `max_seqlen_*` reuses it. It
+  can also be built ahead of the call:
+  `msa.SparseAttentionMetadata(block_ids, cu_seqlens_q, cu_seqlens_k, max_seqlen_q=..., max_seqlen_k=...)`.
+  It holds the tensors by reference; do not modify them while it is in use.
+
+## Indexer forward
+
+```python
+# qi: [Tq, H, 128], ki: [Tk, 1, 128] BF16.
+block_ids, lse = msa.indexer_forward(
+    qi, ki, cu_seqlens_q, cu_seqlens_k,
+    max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k, fragment_indices=None,
+)
+```
+
+For query token `i` at position `pos` and index head `r`, key `j` of the
+segment's key range scores `qi[i, r] . ki[j, 0] * softmax_scale` in FP32 for
+`j <= pos` (`softmax_scale` must be positive; inputs must be finite). A block scores the maximum over its visible keys. The own block is
+always selected. The other 15 slots take the highest-scoring earlier blocks;
+among equal scores the lower block id wins. A token with fewer than 16 visible
+blocks selects all of them.
+
+- `block_ids` is int32 `[H, Tq, 16]`: the selected ids in ascending order, then
+  `-1`. With `H == Hkv` it is the `block_ids` argument of
+  `sparse_attention_forward`.
+- `lse` is FP32 `[Tq, H]`: the natural log of the summed `exp(score)` over the
+  visible keys of the selected blocks, `-inf` for a token without a visible key.
+
+`top_k_forward(block_scores, cu_seqlens_q, cu_seqlens_k, max_seqlen_q=...,
+max_seqlen_k=...)` selects the same way from caller-computed FP32 block scores
+`[H, Tq, N]`, with `N >= ceil(max_seqlen_k / 128)`. Scores of blocks past a
+token's own block are ignored, and a NaN score gives an undefined selection.
+
+## Supported configurations
+
+| Property | Supported values |
+| --- | --- |
+| GPU | SM100, SM103 |
+| Input dtype | BF16 (`block_scores`: FP32) |
+| Head dimension | 128 (attention and index heads) |
+| `Hq / Hkv` | 16 |
+| Index heads | 1, 2, 4, 8, 16 |
+| Selected blocks per row | 16 |
+| Block size | 128 |
+| Q/K/V layout | Packed THD, contiguous, 16-byte-aligned base |
+| `qi` / `ki` layout | Contiguous, 16-byte-aligned base |
+| `block_scores` layout | Last dim contiguous; other strides free |
+| `softmax_scale` (indexer) | Positive |
+| Directions | Forward |
+
+## Execution
+
+The calls run on the current stream of the input device and read no device
+memory on the host. After the first call compiles its kernel, calls can be
+captured in a CUDA graph. Outputs are deterministic, and a document's outputs
+do not depend on the other documents in the pack; see
+[Determinism support](/operations/determinism) for the verified GPUs.
+
+Host-visible arguments are validated before any launch: a malformed argument
+raises `TypeError` or `ValueError`, a configuration outside the table raises
+`NotImplementedError` naming it, and a CuTe DSL below 4.8.0 raises
+`ImportError`. Values inside device tensors (offsets, block ids) are not
+validated; out-of-range values give undefined results.

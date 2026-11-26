@@ -3,8 +3,7 @@
 
 """FP32 references and synthetic inputs for MiniMax Sparse Attention (MSA).
 
-This module depends on torch only. The same source serves the cuDNN Frontend tests and the problem
-definitions used to generate the MSA kernels, so it must stay self-contained.
+This module depends on torch only and is self-contained, so it can also be loaded on its own.
 
 Packed layout (THD) shared by every function here:
 
@@ -299,7 +298,6 @@ def check_indexer_outputs(
     *,
     max_mismatch_ratio: float = 1e-3,
     lse_atol: float = 2e-3,
-    require_prefix: bool = True,
 ) -> dict:
     """Compare indexer outputs as sets per row.
 
@@ -322,8 +320,8 @@ def check_indexer_outputs(
     n_diff = ((~differing) & (ref_sorted != big)).sum(dim=2)
     live_rows = int((own_ref >= 0).sum().item())
     mismatch = int((~row_match).sum().item())
-    # With require_prefix, the selected ids of a row come first and -1 fills the rest.
-    gap = ((usr_ids[:, :, 1:] >= 0) & (usr_ids[:, :, :-1] < 0)).any() if require_prefix else torch.tensor(False)
+    # The selected ids of a row come first and -1 fills the rest.
+    gap = ((usr_ids[:, :, 1:] >= 0) & (usr_ids[:, :, :-1] < 0)).any()
     ok_ids = (
         not bool(gap)
         and count_ok
@@ -359,6 +357,21 @@ def check_indexer_outputs(
             "metadata": {"message": f"max_abs_err={worst:.3e} (<= {lse_atol})", "max_absolute_error": worst},
         }
     return result
+
+
+def same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether two tensors have the same shape, dtype and raw bytes."""
+    return a.shape == b.shape and a.dtype == b.dtype and torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
+def check_top_k_outputs(ref_outputs: dict, user_outputs: dict) -> dict:
+    """Compare ``top_k_forward`` outputs: the selection involves no arithmetic, so every row must equal the reference
+    exactly (selected ids ascending, then ``-1``)."""
+    ref_ids = ref_outputs["block_ids"]
+    usr_ids = user_outputs["block_ids"]
+    mismatched = (ref_ids != usr_ids).any(dim=-1)
+    count = int(mismatched.sum().item())
+    return {"block_ids": {"passed": count == 0, "metadata": {"message": f"mismatched_rows={count}/{mismatched.numel()}"}}}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -498,7 +511,8 @@ def generate_block_ids(
 
 
 def generate_attention_inputs(
-    axes_and_scalars: dict,
+    num_q_heads: int,
+    num_kv_heads: int,
     device,
     seed: int,
     *,
@@ -508,10 +522,8 @@ def generate_attention_inputs(
     q_std: float = 1.5,
     **pattern_kwargs,
 ) -> dict:
-    """Inputs of one attention forward call (custom input generator)."""
-    h_q = int(axes_and_scalars["Hq"])
-    h_kv = int(axes_and_scalars["Hkv"])
-    d = int(axes_and_scalars.get("D", HEAD_DIM))
+    """Inputs of one ``sparse_attention_forward`` call over the layout of :func:`build_layout`."""
+    h_q, h_kv, d = int(num_q_heads), int(num_kv_heads), HEAD_DIM
     cu_q, cu_k, frag, max_q, max_k = build_layout(docs=docs, cp_docs=cp_docs, device=device)
     t_q = int(cu_q[-1])
     t_k = int(cu_k[-1])
@@ -535,7 +547,7 @@ def generate_attention_inputs(
 
 
 def generate_indexer_inputs(
-    axes_and_scalars: dict,
+    num_heads: int,
     device,
     seed: int,
     *,
@@ -543,9 +555,8 @@ def generate_indexer_inputs(
     cp_docs=None,
     q_std: float = 1.0,
 ) -> dict:
-    """Inputs of one indexer forward call (custom input generator)."""
-    h_idx = int(axes_and_scalars["Hidx"])
-    d = int(axes_and_scalars.get("Didx", INDEX_HEAD_DIM))
+    """Inputs of one ``indexer_forward`` call with ``num_heads`` index heads over the layout of :func:`build_layout`."""
+    h_idx, d = int(num_heads), INDEX_HEAD_DIM
     cu_q, cu_k, frag, max_q, max_k = build_layout(docs=docs, cp_docs=cp_docs, device=device)
     t_q = int(cu_q[-1])
     t_k = int(cu_k[-1])
@@ -561,6 +572,49 @@ def generate_indexer_inputs(
         "max_seqlen_q": max_q,
         "max_seqlen_k": max_k,
         "softmax_scale": 1.0 / math.sqrt(d),
+    }
+
+
+def generate_top_k_inputs(
+    num_heads: int,
+    device,
+    seed: int,
+    *,
+    docs=None,
+    cp_docs=None,
+    pattern: str = "random",
+    levels: int | None = None,
+    minus_inf: float = 0.0,
+    extra_blocks: int = 0,
+) -> dict:
+    """Inputs of one ``top_k_forward`` call: FP32 ``block_scores [num_heads, T_q, N]`` over the blocks of the longest
+    key range plus ``extra_blocks``.
+
+    ``pattern`` ``"random"`` draws N(0, 1) scores. ``"recent"`` adds a ramp of 0.05 per block id, so later blocks
+    tend to score higher, as with local attention, and most candidates enter a row's running top-k. ``levels``
+    quantizes the scores to force ties; ``minus_inf`` sets that fraction of the scores to ``-inf``.
+    """
+    heads = int(num_heads)
+    cu_q, cu_k, frag, max_q, max_k = build_layout(docs=docs, cp_docs=cp_docs, device=device)
+    tokens = int(cu_q[-1])
+    blocks = -(-max_k // BLOCK_SIZE) + extra_blocks
+    gen = torch.Generator(device=device).manual_seed(int(seed))
+    scores = torch.randn((heads, tokens, blocks), generator=gen, device=device)
+    if pattern == "recent":
+        scores = scores + 0.05 * torch.arange(blocks, device=device, dtype=torch.float32)
+    elif pattern != "random":
+        raise ValueError(f"unknown pattern {pattern!r}")
+    if levels:
+        scores = torch.round(scores * levels) / levels
+    if minus_inf:
+        scores = scores.masked_fill(torch.rand(scores.shape, generator=gen, device=device) < minus_inf, float("-inf"))
+    return {
+        "block_scores": scores,
+        "cu_seqlens_q": cu_q,
+        "cu_seqlens_k": cu_k,
+        "fragment_indices": frag,
+        "max_seqlen_q": max_q,
+        "max_seqlen_k": max_k,
     }
 
 
