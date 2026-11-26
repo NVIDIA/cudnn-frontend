@@ -135,13 +135,13 @@ def indexer_forward(
     than ``top_k`` visible blocks selects all of them.
 
     Args:
-        qi: bf16 ``[Tq, H, 128]`` index queries; ``H`` is 1, 2, 4, 8 or 16.
-        ki: bf16 ``[Tk, 1, 128]`` index keys, shared by the index heads.
+        qi: bf16 ``[Tq, H, 128]`` index queries, contiguous; ``H`` is 1, 2, 4, 8 or 16.
+        ki: bf16 ``[Tk, 1, 128]`` index keys, contiguous, shared by the index heads.
         cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, fragment_indices: the segments, as in
             ``sparse_attention_forward``.
         top_k: selected blocks per token and index head; 16.
         block_size: keys per block; 128.
-        softmax_scale: scale of the index scores; default ``128 ** -0.5``.
+        softmax_scale: scale of the index scores, positive; default ``128 ** -0.5``.
 
     Returns:
         ``TupleDict`` with, in order:
@@ -157,9 +157,9 @@ def indexer_forward(
             GPU).
         ImportError: an installed CuTe DSL below 4.8.0.
 
-    Synchronization, CUDA-graph capture and determinism are as in ``sparse_attention_forward``.
+    Inputs must be finite. Synchronization, CUDA-graph capture and determinism are as in ``sparse_attention_forward``.
     """
-    check_indexer_inputs(
+    scale = check_indexer_inputs(
         qi,
         ki,
         cu_seqlens_q,
@@ -172,7 +172,36 @@ def indexer_forward(
         softmax_scale=softmax_scale,
     )
     _check_runtime("indexer_forward", qi.device)
-    raise NotImplementedError("cudnn.ops.msa.indexer_forward: no kernel is registered for this GPU")
+    from cuda.bindings import driver
+
+    from cudnn._device import device_info
+    from cudnn.api_base import _raw_stream
+
+    from .frost.sm100 import indexer
+
+    tokens, num_heads, _ = qi.shape
+    with torch.cuda.device(qi.device):
+        info = device_info(qi.device.index)
+        stream = driver.CUstream(_raw_stream(torch)(qi.device.index))
+        block_ids = torch.empty((num_heads, tokens, top_k), dtype=torch.int32, device=qi.device)
+        lse = torch.empty((tokens, num_heads), dtype=torch.float32, device=qi.device)
+        if fragment_indices is None:
+            fragment_indices = torch.arange(cu_seqlens_q.numel() - 1, dtype=torch.int32, device=qi.device)
+        indexer.launch(
+            qi,
+            ki,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            fragment_indices,
+            max_seqlen_k,
+            scale,
+            block_ids,
+            lse,
+            arch=info.sm_version,
+            num_sms=info.sm_count,
+            stream=stream,
+        )
+    return TupleDict(block_ids=block_ids, lse=lse)
 
 
 def top_k_forward(
@@ -222,4 +251,20 @@ def top_k_forward(
         block_size=block_size,
     )
     _check_runtime("top_k_forward", block_scores.device)
-    raise NotImplementedError("cudnn.ops.msa.top_k_forward: no kernel is registered for this GPU")
+    from cuda.bindings import driver
+
+    from cudnn._device import device_info
+    from cudnn.api_base import _raw_stream
+
+    from .frost.sm100 import top_k as top_k_kernel
+
+    heads, tokens, _ = block_scores.shape
+    with torch.cuda.device(block_scores.device):
+        stream = driver.CUstream(_raw_stream(torch)(block_scores.device.index))
+        block_ids = torch.empty((heads, tokens, top_k), dtype=torch.int32, device=block_scores.device)
+        if fragment_indices is None:
+            fragment_indices = torch.arange(cu_seqlens_q.numel() - 1, dtype=torch.int32, device=block_scores.device)
+        top_k_kernel.launch(
+            block_scores, cu_seqlens_q, cu_seqlens_k, fragment_indices, block_ids, arch=device_info(block_scores.device.index).sm_version, stream=stream
+        )
+    return TupleDict(block_ids=block_ids)

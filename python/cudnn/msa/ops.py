@@ -143,6 +143,12 @@ def _check_thd(name, tensor, device, dtype, head_dim):
         )
 
 
+def _check_dense(name, tensor):
+    """The indexer reads ``[tokens * heads, 128]`` rows: every dim must be packed, not only the head dim."""
+    if not tensor.is_contiguous():
+        raise NotImplementedError(f"{name} strides {tensor.stride()} are not supported: {name} must be contiguous")
+
+
 def _check_primary(name, value, head_dim):
     """Check the operand that fixes the device and dtype of a call, and return its ``(device, dtype)``."""
     tensor = _require_tensor(name, value)
@@ -269,6 +275,10 @@ def check_sparse_attention_inputs(q, k, v, metadata, softmax_scale):
     return _resolve_scale(softmax_scale, HEAD_DIM)
 
 
+# The indexer indexes per-(token, head) pair statistics, 2 x 16 per row, with Int32.
+_INDEXER_MAX_ROWS = 2**31 // (2 * TOP_K)
+
+
 def check_indexer_inputs(qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, *, max_seqlen_q, max_seqlen_k, top_k, block_size, softmax_scale):
     """Check the arguments of ``indexer_forward``; return the resolved softmax scale."""
     device, dtype = _check_primary("qi", qi, INDEX_HEAD_DIM)
@@ -278,12 +288,19 @@ def check_indexer_inputs(qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, *
     _check_thd("ki", _require_tensor("ki", ki), device, dtype, INDEX_HEAD_DIM)
     if ki.shape[1] != 1:
         raise NotImplementedError(f"ki with {ki.shape[1]} heads is not supported; the index keys have one head")
+    _check_dense("qi", qi)
+    _check_dense("ki", ki)
+    if qi.shape[0] * qi.shape[1] >= _INDEXER_MAX_ROWS:
+        raise NotImplementedError(f"qi with {qi.shape[0]} tokens x {qi.shape[1]} heads is not supported; supported: fewer than {_INDEXER_MAX_ROWS} rows")
     _check_ragged(cu_seqlens_q, cu_seqlens_k, fragment_indices, device)
     _host_int("max_seqlen_q", max_seqlen_q, 0)
     _host_int("max_seqlen_k", max_seqlen_k, 0)
     _check_top_k(top_k)
     _check_block_size(block_size)
-    return _resolve_scale(softmax_scale, INDEX_HEAD_DIM)
+    scale = _resolve_scale(softmax_scale, INDEX_HEAD_DIM)
+    if scale <= 0:
+        raise ValueError(f"softmax_scale must be positive for the indexer, got {scale}")
+    return scale
 
 
 def check_top_k_inputs(block_scores, cu_seqlens_q, cu_seqlens_k, fragment_indices, *, max_seqlen_q, max_seqlen_k, top_k, block_size):

@@ -182,6 +182,36 @@ def check_sparse_attention_outputs(
 # ---------------------------------------------------------------------------------------------------------------
 
 
+def _select_blocks(block_score: torch.Tensor, pos: torch.Tensor, top_k: int, block_size: int):
+    """Own block plus the ``top_k - 1`` highest-scoring strictly earlier blocks of each row.
+
+    ``block_score`` is ``[C, H, N]``; scores of blocks at or past a row's own block ``pos // block_size`` are ignored.
+    Every earlier block is a candidate whatever its score, so a row with fewer than ``top_k`` visible blocks selects
+    all of them; equal scores go to the lower block id. A row with ``pos < 0`` selects nothing. Returns ``sel``
+    ``[C, H, min(top_k - 1, N) + 1]`` (selected ids, ``-1`` for unused slots, unordered) and ``ordered``
+    ``[C, H, top_k]`` (selected ids ascending, then ``-1``), both int64.
+    """
+    rows, heads, n_blocks = block_score.shape
+    device = block_score.device
+    own = torch.div(pos, block_size, rounding_mode="floor")  # [C]
+    blk = torch.arange(n_blocks, device=device)
+    candidate = blk.unsqueeze(0) < own.unsqueeze(1)  # strictly earlier blocks
+    cand_score = block_score.masked_fill(~candidate.unsqueeze(1), float("-inf"))
+    # Stable sort of -score keeps ascending block id among ties; candidates precede the masked blocks among -inf.
+    order = torch.sort(-cand_score, dim=2, stable=True).indices
+    n_pick = min(top_k - 1, n_blocks)
+    picked = order[:, :, :n_pick]
+    picked_ok = torch.gather(candidate.unsqueeze(1).expand_as(cand_score), 2, picked)
+    own_e = own.view(-1, 1, 1).expand(-1, heads, 1)
+    sel = torch.cat([torch.where(picked_ok, picked, torch.full_like(picked, -1)), own_e], dim=2)
+    sel = torch.where((pos >= 0).view(-1, 1, 1), sel, torch.full_like(sel, -1))
+    ordered = torch.sort(torch.where(sel < 0, torch.full_like(sel, 1 << 30), sel), dim=2).values
+    ordered = torch.where(ordered == (1 << 30), torch.full_like(ordered, -1), ordered)
+    out = torch.full((rows, heads, top_k), -1, dtype=torch.long, device=device)
+    out[:, :, : ordered.shape[2]] = ordered
+    return sel, out
+
+
 @torch.no_grad()
 def indexer_forward_reference(
     qi: torch.Tensor,
@@ -235,29 +265,32 @@ def indexer_forward_reference(
             visible = key_pos.unsqueeze(0) <= c_pos.unsqueeze(1)  # [C, nk]
             s = s.masked_fill(~visible.unsqueeze(1), float("-inf"))
             block_score = s.view(end - start, h_idx, n_blocks, block_size).amax(dim=3)  # [C, H, nb]
-            own = torch.div(c_pos, block_size, rounding_mode="floor")  # [C]
-            blk = torch.arange(n_blocks, device=device)
-            candidate = blk.unsqueeze(0) < own.unsqueeze(1)  # strictly earlier blocks
-            cand_score = block_score.masked_fill(~candidate.unsqueeze(1), float("-inf"))
-            # Stable sort of -score keeps ascending block id among ties.
-            order = torch.sort(-cand_score, dim=2, stable=True).indices
-            n_pick = min(top_k - 1, n_blocks)
-            picked = order[:, :, :n_pick]
-            picked_ok = torch.gather(candidate.unsqueeze(1).expand_as(cand_score), 2, picked)
-            own_e = own.view(-1, 1, 1).expand(-1, h_idx, 1)
-            sel = torch.cat([torch.where(picked_ok, picked, torch.full_like(picked, -1)), own_e], dim=2)
-            sel = torch.where((c_pos >= 0).view(-1, 1, 1), sel, torch.full_like(sel, -1))
-            sel_sorted = torch.sort(torch.where(sel < 0, torch.full_like(sel, 1 << 30), sel), dim=2).values
-            sel_sorted = torch.where(sel_sorted == (1 << 30), torch.full_like(sel_sorted, -1), sel_sorted)
-            out = torch.full((end - start, h_idx, top_k), -1, dtype=torch.long, device=device)
-            out[:, :, : sel_sorted.shape[2]] = sel_sorted
+            sel, out = _select_blocks(block_score, c_pos, top_k, block_size)
             block_ids[:, start:end] = out.permute(1, 0, 2).to(torch.int32)
             # Selected-set LSE.
+            blk = torch.arange(n_blocks, device=device)
             in_sel = (sel.unsqueeze(3) == blk.view(1, 1, 1, -1)).any(dim=2)  # [C, H, nb]; -1 matches nothing
             key_sel = in_sel.repeat_interleave(block_size, dim=2)
             s_sel = s.masked_fill(~key_sel, float("-inf"))
             lse[start:end] = torch.logsumexp(s_sel, dim=2)
     return block_ids, lse
+
+
+@torch.no_grad()
+def top_k_forward_reference(
+    block_scores: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    fragment_indices: torch.Tensor,
+    top_k: int = TOP_K,
+    block_size: int = BLOCK_SIZE,
+) -> torch.Tensor:
+    """MSA block selection from caller scores ``block_scores [H, T_q, N]`` (fp32), as in the indexer: the own block
+    plus the ``top_k - 1`` highest-scoring earlier blocks. Returns int32 ``[H, T_q, top_k]``, ascending, then -1."""
+    _check_layout(block_scores.shape[1], cu_seqlens_q, cu_seqlens_k, fragment_indices)
+    _, _, _, pos = token_positions(cu_seqlens_q, cu_seqlens_k, fragment_indices)
+    _, out = _select_blocks(block_scores.permute(1, 0, 2).float(), pos, top_k, block_size)
+    return out.permute(1, 0, 2).to(torch.int32).contiguous()
 
 
 def check_indexer_outputs(

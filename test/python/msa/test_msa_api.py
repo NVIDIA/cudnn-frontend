@@ -177,6 +177,10 @@ def _indexer_args():
         pytest.param(lambda a: dict(block_size=256), NotImplementedError, "block_size=256", id="block_size_256"),
         pytest.param(lambda a: dict(cu_seqlens_k=_offsets(0, 128, TQ)), ValueError, "cu_seqlens_k has 3", id="cu_seqlens_count"),
         pytest.param(lambda a: dict(max_seqlen_q=1.5), TypeError, "max_seqlen_q must be a Python int", id="max_seqlen_float"),
+        pytest.param(
+            lambda a: dict(qi=torch.zeros(TQ, 8, 128, dtype=torch.bfloat16, device=DEVICE)[:, :4]), NotImplementedError, "qi strides", id="qi_head_slice"
+        ),
+        pytest.param(lambda a: dict(softmax_scale=-0.1), ValueError, "softmax_scale must be positive", id="scale_negative"),
     ],
 )
 def test_indexer_forward_rejects(override, error, match):
