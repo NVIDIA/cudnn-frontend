@@ -123,6 +123,19 @@ class _TopK:
 
 OPS = [pytest.param(_Attention, id="attention-fprop"), pytest.param(_Indexer, id="indexer-fprop"), pytest.param(_TopK, id="top_k-fprop")]
 
+# Selections that neighbouring tokens barely share: the attention moves most of these blocks from its query-outer walk
+# to key-outer gather tiles and merges their partial results. Each such case asserts through the routing oracle that it
+# diverts. Document 1 of DIVERTED_DOCS is the long one.
+DIVERTED = dict(pattern="random")
+DIVERTED_DOCS = [700, 9000, 129, 3000]
+REGIMES = [pytest.param(param.values[0], {}, id=param.id) for param in OPS] + [pytest.param(_Attention, DIVERTED, id="attention-fprop-diverted")]
+
+
+def _diverted_pairs(inp):
+    from msa.msa_routing_reference import plan_routing
+
+    return plan_routing(inp["block_ids"], inp["cu_seqlens_q"], inp["cu_seqlens_k"], inp["fragment_indices"], inp["softmax_scale"]).pairs
+
 
 def _documents(op, inp):
     """Per-document inputs of one packed call."""
@@ -153,15 +166,18 @@ def test_replay(op, layout):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("op", OPS)
-def test_batch_invariance(op):
+@pytest.mark.parametrize("op, regime", REGIMES)
+def test_batch_invariance(op, regime):
     """Each document keeps its bytes alone, reordered, duplicated and packed with the CP document."""
-    inp = op.inputs(SEED, docs=DOCS)
-    cp = op.inputs(SEED + 1, cp_docs=CP_DOCS)
+    inp = op.inputs(SEED, docs=DIVERTED_DOCS if regime else DOCS, **regime)
+    cp = op.inputs(SEED + 1, cp_docs=CP_DOCS, **regime)
+    if regime:
+        assert _diverted_pairs(inp) > 0 and _diverted_pairs(cp) > 0
     documents = _documents(op, inp) + _documents(op, cp)
     full = _pack(op, documents, inp)
     expected = _split_outputs(op, full, op.run(full))
-    for order in ((0,), (4,), (1, 0), (4, 3, 2, 1, 0), (2, 4, 2), (0, 0)):
+    # (1, 4) puts the long document's last windows and the CP document's late fragment in one pool chunk.
+    for order in ((0,), (4,), (1, 0), (4, 3, 2, 1, 0), (2, 4, 2), (0, 0), (1, 4)):
         packed = _pack(op, [documents[i] for i in order], inp)
         actual = _split_outputs(op, packed, op.run(packed))
         for position, index in enumerate(order):
@@ -169,12 +185,15 @@ def test_batch_invariance(op):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("op", OPS)
-def test_neighbor_isolation(op):
+@pytest.mark.parametrize("op, regime", REGIMES)
+def test_neighbor_isolation(op, regime):
     """A document's bytes do not depend on its neighbours' data."""
-    documents = _documents(op, op.inputs(SEED, docs=DOCS))
-    neighbors = _documents(op, op.inputs(SEED + 7, docs=DOCS))
-    shared = op.inputs(SEED, docs=DOCS)
+    docs = DIVERTED_DOCS if regime else DOCS
+    shared = op.inputs(SEED, docs=docs, **regime)
+    if regime:
+        assert _diverted_pairs(shared) > 0
+    documents = _documents(op, shared)
+    neighbors = _documents(op, op.inputs(SEED + 7, docs=docs, **regime))
     packed = _pack(op, documents, shared)
     expected = _split_outputs(op, packed, op.run(packed))[1]
     changed = [neighbors[0], documents[1], neighbors[2], neighbors[3]]
@@ -195,10 +214,12 @@ def test_dead_rows_and_empty_segments(op):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("op", OPS)
-def test_long_pack_batch_invariance(op):
+@pytest.mark.parametrize("op, regime", REGIMES)
+def test_long_pack_batch_invariance(op, regime):
     """Enough work to cross scheduling boundaries: every document keeps the bytes of its standalone call."""
-    inp = op.inputs(SEED, docs=[16384, 4096, 4096, 4096, 640])
+    inp = op.inputs(SEED, docs=[16384, 4096, 4096, 4096, 640], **regime)
+    if regime:
+        assert _diverted_pairs(inp) > 0
     expected = _split_outputs(op, inp, assert_replays(lambda: op.run(inp), repeats=4))
     for index, document in enumerate(_documents(op, inp)):
         alone = _pack(op, [document], inp)
@@ -215,6 +236,21 @@ def test_golden(op):
     if "softmax_scale" in inp:
         tensors["softmax_scale"] = torch.tensor(inp["softmax_scale"], dtype=torch.float64)
     assert_golden(f"msa-{op.name}-fprop", tensors, actual)
+
+
+@pytest.mark.L0
+def test_attention_chunk_invariance(monkeypatch):
+    """The partial results of diverted blocks go through one pool that serves the windows in chunks: the chunk size
+    (here patched far below the memory budget's) does not change a byte."""
+    from cudnn.msa.frost.sm100.attention import kernel
+
+    inp = _Attention.inputs(SEED, docs=DIVERTED_DOCS, **DIVERTED)
+    assert _diverted_pairs(inp) > 0
+    expected = assert_replays(lambda: _Attention.run(inp))
+    _Attention.check_reference(inp, expected)
+    for windows in (1, 3, 16):
+        monkeypatch.setattr(kernel, "pool_windows", lambda kv_heads, total, windows=windows: min(windows, total))
+        assert_bitwise(_Attention.run(inp), expected, f"chunks of {windows} windows")
 
 
 @pytest.mark.L0
@@ -242,6 +278,45 @@ def test_attention_warm_stress():
 
     assert_warm_stress(
         StressCase("MSA attention forward, 4k tokens", launch, {"out": out, "lse": lse}, thread_blocks=4 * (4096 // 8 + 1), refills_per_launch=30)
+    )
+
+
+@pytest.mark.L0
+def test_attention_gather_warm_stress():
+    """The gather tiles' ring entries are refilled once the epilogue released them, and a tile buffer's statistics once
+    the epilogue read them (Rule 11): 16k tokens whose neighbours barely share blocks give each gather CTA hundreds of
+    tiles per launch."""
+    from warm_stress import StressCase, assert_warm_stress
+
+    inp = _Attention.inputs(SEED, docs=[16384], **DIVERTED)
+    sms = torch.cuda.get_device_properties(inp["q"].device).multi_processor_count
+    tiles = _diverted_pairs(inp) // 8
+    out = torch.empty_like(inp["q"])
+    lse = torch.empty(inp["q"].shape[:2], dtype=torch.float32, device="cuda")
+
+    def launch():
+        msa.sparse_attention_forward(
+            inp["q"],
+            inp["k"],
+            inp["v"],
+            inp["block_ids"],
+            inp["cu_seqlens_q"],
+            inp["cu_seqlens_k"],
+            fragment_indices=inp["fragment_indices"],
+            softmax_scale=inp["softmax_scale"],
+            out=out,
+            lse_out=lse,
+        )
+
+    # The ring holds 32 entries and restarts with every chunk's gather; each further tile of a CTA refills one.
+    from cudnn.msa.frost.sm100.attention import kernel
+
+    windows = inp["q"].shape[0] // 128 + 1
+    chunks = -(-windows // kernel.pool_windows(inp["k"].shape[1], windows))
+    refills = tiles // sms - 32 * chunks
+    assert refills > 100, refills
+    assert_warm_stress(
+        StressCase("MSA attention forward, gather tiles, 16k tokens", launch, {"out": out, "lse": lse}, thread_blocks=sms, refills_per_launch=refills)
     )
 
 

@@ -103,6 +103,37 @@ def test_forward_matches_reference_sweep(case):
     _assert_matches_reference(inp, _forward(inp))
 
 
+# Selections that neighbouring tokens barely share: the kernel moves most blocks from its query-outer walk to key-outer
+# gather tiles and merges their partial results. The routing oracle confirms that each case diverts (or, for a
+# non-positive scale, that it does not).
+DIVERTED_CASES = {
+    "random_8k": (64, 4, dict(docs=[8192], pattern="random"), True),
+    "b0p99_local_spread_8k": (64, 4, dict(docs=[8192], pattern="b0p99_local_spread"), True),
+    "b0p99_local_hot4_8k": (64, 4, dict(docs=[8192], pattern="b0p99_local_hot4"), True),
+    "dead_rows_random": (64, 4, dict(docs=[6000, 3000], pattern="random", pad_anywhere=True, dead_row_ratio=0.05), True),
+    "cp_late_fragments_random": (64, 4, dict(cp_docs=[[12000, [[0, 300], [6000, 6500], [9000, 12000]]], [700, [[0, 700]]]], pattern="random"), True),
+    "hkv_1_random": (16, 1, dict(docs=[8192], pattern="random"), True),
+    "hkv_8_random": (128, 8, dict(docs=[6000], pattern="random"), True),
+    "negative_scale_random": (64, 4, dict(docs=[8192], pattern="random", scale=-0.05), False),
+}
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("case", list(DIVERTED_CASES))
+def test_diverted_blocks_match_reference(case):
+    from msa.msa_routing_reference import plan_routing
+
+    num_q_heads, num_kv_heads, layout, diverts = DIVERTED_CASES[case]
+    layout = dict(layout)
+    scale = layout.pop("scale", None)
+    inp = _inputs(num_q_heads, num_kv_heads, **layout)
+    if scale is not None:
+        inp["softmax_scale"] = scale
+    tiles = plan_routing(inp["block_ids"], inp["cu_seqlens_q"], inp["cu_seqlens_k"], inp["fragment_indices"], inp["softmax_scale"]).tiles
+    assert (len(tiles) > 0) == diverts, len(tiles)
+    _assert_matches_reference(inp, _forward(inp))
+
+
 @pytest.mark.L0
 def test_default_fragment_indices_and_scale():
     """Without fragment_indices every segment reads its own keys; the default scale is 128 ** -0.5."""

@@ -27,6 +27,13 @@ _GROUP = 16
 _TOKENS = _TILE // _GROUP
 
 
+# Groups of a window: the planner's unit, 16 groups = 128 tokens of one segment, anchored at the segment's first token.
+_WINDOW_GROUPS = 16
+
+
+_WINDOW_TOKENS = _TOKENS * _WINDOW_GROUPS
+
+
 _THREADS = 192
 
 
@@ -48,20 +55,28 @@ _LN_2 = 0.6931471805599453
 
 
 @cute.jit
-def _locate(group_idx, cu_q, cu_k, fragments, segments):
+def _locate(window_idx, cu_q, cu_k, fragments, segments):
+    """(first token, segment end, key base, first position, root segment) of window ``window_idx``; the root is the
+    segment whose keys the window's segment reads (its document's first segment).
+
+    Segment ``b``'s windows are numbered from ``cu_q[b] // 128 + b``, so ``total_q // 128 + segments`` indices cover
+    every window without reading the offsets on the host; an index past its segment's last window gets a first token
+    at or past the segment end.
+    """
     left, right = Int32(0), segments
     while left + 1 < right:
         mid = left + (right - left) // 2
-        if (cu_q + mid).load() // _TOKENS + mid <= group_idx:
+        if (cu_q + mid).load() // _WINDOW_TOKENS + mid <= window_idx:
             left = mid
         else:
             right = mid
     start = (cu_q + left).load()
     end = (cu_q + left + 1).load()
-    base = (cu_k + (fragments + left).load()).load()
-    token = start + (group_idx - start // _TOKENS - left) * _TOKENS
+    root = (fragments + left).load()
+    base = (cu_k + root).load()
+    token = start + (window_idx - start // _WINDOW_TOKENS - left) * _WINDOW_TOKENS
     position = (cu_k + left + 1).load() - base - (end - token)
-    return token, end, base, position
+    return token, end, base, position, root
 
 
 @cute.jit

@@ -64,6 +64,23 @@ KV head `r` serves query heads `r * G` to `(r + 1) * G - 1`, with
   the call: `msa.SparseAttentionMetadata(block_ids, cu_seqlens_q, cu_seqlens_k)`.
   It holds the tensors by reference; do not modify them while it is in use.
 
+### Schedule
+
+Attention walks each group of 8 consecutive tokens over the union of the blocks
+they selected, so a block that several of them share loads once. When
+neighbouring tokens barely share their selections, that union grows to many
+blocks per group; a block that few of a group's tokens selected but many groups
+of a 128-token window did is then computed key-outer instead: one tile per block
+and up to 8 of the (token, block) pairs that selected it, each pair's partial
+result (BF16 output, sum of exponentials) kept in a scratch pool and merged into
+the token's result. The choice reads only the document's own selections, so the
+output stays deterministic and independent of the other documents in the pack; a
+token's bits can depend on the other tokens of its 128-token window.
+
+Attention scratch: about 24 KB per 128 tokens and KV head for the schedule, and
+the partial-result pool, which serves the windows in chunks: at most 1 GiB
+(about 1 GiB from 4k tokens on with 4 KV heads).
+
 ## Indexer forward
 
 ```python

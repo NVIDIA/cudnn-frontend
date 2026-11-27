@@ -156,6 +156,7 @@ def sparse_attention_forward(
         cu_stream = _launch_stream(stream, device)
         out = _output(out, (tokens, num_q_heads, head_dim), q.dtype, device)
         lse = _output(lse_out, (tokens, num_q_heads), torch.float32, device)
+        info = device_info(device.index)
         attention_kernel.launch(
             q,
             k,
@@ -167,7 +168,8 @@ def sparse_attention_forward(
             scale,
             out,
             lse,
-            arch=device_info(device.index).sm_version,
+            arch=info.sm_version,
+            num_sms=info.sm_count,
             stream=cu_stream,
         )
     return TupleDict(out=out, lse=lse, metadata=metadata)
