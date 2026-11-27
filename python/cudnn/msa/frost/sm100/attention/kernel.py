@@ -20,8 +20,9 @@ Kernels on one stream:
    heads streams K/V in 64-key halves; each row masks the blocks its token did not select and the keys past its
    position, so a masked block is an exact no-op for the row and its result depends only on its own blocks in
    ascending order. It writes every row.
-3. Per chunk of windows (``gather.py``): ``index`` lists the chunk's diverted pairs, ``gather`` computes each pair as
-   one row of a key-outer tile into a partial-result pool, ``combine`` merges every row's partials into its result.
+3. ``divert`` (``gather.py``): one cooperative persistent kernel over the chunks of windows that diverted pairs: it lists
+   a chunk's pairs, computes each as one row of a key-outer tile into a partial-result pool, and merges every row's
+   partials into its result.
 
 A row's result depends only on its own document: its group's union and its window's routing read only that
 document's selections and positions, a partial does not depend on the tile that computes it, and the merge order is
@@ -61,7 +62,7 @@ from .common import (
     _locate,
     _wait,
 )
-from .gather import COMBINE_THREADS, GATHER_THREADS, MAX_PAIRS, PAIR_WORDS, POOL_ELEMS, block_map, combine, gather, index, q_token_map
+from .gather import CHUNK_COUNTERS, GATHER_THREADS, PAIR_TOTAL, MAX_PAIRS, PAIR_WORDS, POOL_ELEMS, block_map, divert, q_token_map
 from .route import _BLOCK_CAPACITY, _TABLE, ROUTE_STRIDE, SHARED_WORDS, init_routing, route_window
 from .schedule import _COUNT_WORD, _MASK_BITS, _MEMBERS, _SLOTS, allocate_union_schedule, write_union_schedule
 
@@ -101,9 +102,11 @@ def _plan(
     frag: cute.Pointer,
     scratch: cute.Pointer,
     routes: cute.Pointer,
+    counters: cute.Pointer,
     stride: Int64,
     windows: Int32,
     segments: Int32,
+    chunk_windows: Int32,
     scale: Float32,
 ):
     window, head, _ = cute.arch.block_idx()
@@ -133,7 +136,14 @@ def _plan(
         schedule[_COUNT_WORD] = Uint32(0)
     prims.barrier_cta_sync(0)
     panel = _panel(scratch, window, slot, head, windows)
-    route_window(schedule, panel, token < end, keys, shared, blocks, _route(routes, window, head, windows), position, scale, tid)
+    route = _route(routes, window, head, windows)
+    route_window(schedule, panel, token < end, keys, shared, blocks, route, position, scale, tid)
+    # The window's diverted pairs count toward its chunk's total: a chunk without any skips its gather and combine.
+    prims.barrier_cta_sync(0)
+    if tid == 0:
+        pairs = Int32(route[1])
+        if pairs > 0:
+            cute.arch.atomic_add(counters + CHUNK_COUNTERS * (window // chunk_windows) + PAIR_TOTAL, pairs)
 
 
 _plan.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -249,9 +259,11 @@ def _plan_host(
     cu_k: cute.Tensor,
     frag: cute.Tensor,
     scratch: cute.Tensor,
+    counters: cute.Tensor,
     stride: Int64,
     total_q: Int32,
     segments: Int32,
+    chunk_windows: Int32,
     scale: Float32,
     stream: cuda.CUstream,
     kv_heads: cutlass.Constexpr,
@@ -259,7 +271,7 @@ def _plan_host(
     windows = total_q // _WINDOW_TOKENS + segments
     panels = cute.recast_ptr(scratch.iterator, dtype=Uint32)
     routes = panels + Int64(kv_heads) * windows * _WINDOW_GROUPS * _PANEL_STRIDE
-    _plan(ids.iterator, cu_q.iterator, cu_k.iterator, frag.iterator, panels, routes, stride, windows, segments, scale).launch(
+    _plan(ids.iterator, cu_q.iterator, cu_k.iterator, frag.iterator, panels, routes, counters.iterator, stride, windows, segments, chunk_windows, scale).launch(
         grid=(windows, kv_heads, 1),
         block=(32 * _WINDOW_GROUPS, 1, 1),
         stream=stream,
@@ -303,7 +315,7 @@ def _union_host(
 
 
 @cute.jit
-def _chunk_host(
+def _divert_host(
     q: cute.Tensor,
     k: cute.Tensor,
     v: cute.Tensor,
@@ -318,9 +330,6 @@ def _chunk_host(
     total_q: Int32,
     total_k: Int32,
     segments: Int32,
-    chunk: Int32,
-    first_window: Int32,
-    chunk_windows: Int32,
     width: Int32,
     sms: Int32,
     scale: Float32,
@@ -332,54 +341,30 @@ def _chunk_host(
     buckets = total_k // _TILE + segments
     panels = cute.recast_ptr(scratch.iterator, dtype=Uint32)
     routes = panels + Int64(kv_heads) * windows * _WINDOW_GROUPS * _PANEL_STRIDE
-    index(
-        panels,
-        routes,
-        records,
-        table,
-        counters,
-        windows,
-        first_window,
-        width,
-        buckets,
-        chunk + 1,
-        kv_heads,
-        _WINDOW_GROUPS * _PANEL_STRIDE,
-        _META,
-        ROUTE_STRIDE,
-    ).launch(grid=(chunk_windows, kv_heads, 1), block=(128, 1, 1), stream=stream)
-    gather(
+    divert(
         q_token_map(q.iterator, total_q, q_heads),
         block_map(k.iterator, total_k, kv_heads),
         block_map(v.iterator, total_k, kv_heads),
+        panels,
+        routes,
         records,
         table,
         counters,
-        cute.recast_ptr(pool.iterator, dtype=Int32),
-        pool_lse.iterator,
-        chunk,
-        width,
-        buckets,
-        scale,
-        kv_heads,
-        Int32(0),
-    ).launch(grid=(sms, 1, 1), block=(GATHER_THREADS, 1, 1), stream=stream, min_blocks_per_mp=1)
-    combine(
-        panels,
-        routes,
         pool.iterator,
         pool_lse.iterator,
         out.iterator,
-        cute.recast_ptr(out.iterator, dtype=Int32),
         lse.iterator,
         windows,
-        first_window,
+        width,
+        buckets,
+        scale,
         kv_heads,
         q_heads,
         _WINDOW_GROUPS * _PANEL_STRIDE,
         _META,
         ROUTE_STRIDE,
-    ).launch(grid=(chunk_windows * _WINDOW_GROUPS, kv_heads, 1), block=(COMBINE_THREADS, 1, 1), stream=stream)
+        Int32(0),
+    ).launch(grid=(sms, 1, 1), block=(GATHER_THREADS, 1, 1), stream=stream, min_blocks_per_mp=1, cooperative=True)
 
 
 def _flat(dtype, align):
@@ -398,7 +383,20 @@ def _stream_arg():
 def _plan_args():
     """Storage-free declarations of every runtime ``_plan_host`` argument; extents are symbolic."""
     ints = _flat(Int32, 4)
-    return (ints, _flat(Int32, 4), _flat(Int32, 4), _flat(Int32, 4), _flat(Int32, 16), Int64(16), Int32(1), Int32(1), Float32(1.0), _stream_arg())
+    return (
+        ints,
+        _flat(Int32, 4),
+        _flat(Int32, 4),
+        _flat(Int32, 4),
+        _flat(Int32, 16),
+        _flat(Int32, 4),
+        Int64(16),
+        Int32(1),
+        Int32(1),
+        Int32(1),
+        Float32(1.0),
+        _stream_arg(),
+    )
 
 
 @lru_cache(maxsize=None)
@@ -409,8 +407,8 @@ def _union_args():
 
 
 @lru_cache(maxsize=None)
-def _chunk_args():
-    """Storage-free declarations of every runtime ``_chunk_host`` argument."""
+def _divert_args():
+    """Storage-free declarations of every runtime ``_divert_host`` argument."""
     bf16 = lambda: _flat(BFloat16, 16)  # noqa: E731
     return (
         bf16(),
@@ -423,12 +421,9 @@ def _chunk_args():
         _flat(Float32, 16),  # pool_lse
         _flat(Int32, 16),  # pair records and key starts
         _flat(Int32, 4),  # block table
-        _flat(Int32, 4),  # per chunk: item counter, pair total
+        _flat(Int32, 4),  # per-chunk counters, then the grid-sync counter
         Int32(1),
         Int32(1),
-        Int32(1),
-        Int32(0),
-        Int32(0),
         Int32(1),
         Int32(1),
         Int32(1),
@@ -442,7 +437,7 @@ def _compile_key(q_heads, kv_heads, arch, part):
 
 
 def compile_attention(q_heads, kv_heads, arch):
-    """The (planner, union, chunk) launchers for ``q_heads`` / ``kv_heads`` on ``sm_{arch}a``; cached per device by
+    """The (planner, union, divert) launchers for ``q_heads`` / ``kv_heads`` on ``sm_{arch}a``; cached per device by
     ``compile_cached``."""
     options = f"--enable-tvm-ffi --gpu-arch=sm_{arch}a"
 
@@ -454,7 +449,7 @@ def compile_attention(q_heads, kv_heads, arch):
     return (
         build(_plan_host, _plan_args(), (kv_heads,), "plan"),
         build(_union_host, _union_args(), (q_heads, kv_heads), "union"),
-        build(_chunk_host, _chunk_args(), (q_heads, kv_heads), "chunk"),
+        build(_divert_host, _divert_args(), (q_heads, kv_heads), "divert"),
     )
 
 
@@ -475,8 +470,9 @@ def launch(q, k, v, block_ids, cu_seqlens_q, cu_seqlens_k, fragment_indices, sca
     """Run the forward on ``stream`` into ``out`` and ``lse``; ``fragment_indices`` is int32 ``[B]``.
 
     Scratch is allocated on the current stream of the current device, which must be ``stream``'s. The planner routes
-    every window, the union walk writes every row, then windows run in chunks of ``pool_windows`` (index, gather,
-    combine) so that one pool of at most ``POOL_BUDGET_BYTES`` serves every chunk.
+    every window and counts each chunk's diverted pairs, the union walk writes every row, then ``divert`` takes the
+    chunks of ``pool_windows`` windows that have pairs, so that one pool of at most ``POOL_BUDGET_BYTES`` serves them
+    all.
     """
     import torch
 
@@ -500,10 +496,10 @@ def launch(q, k, v, block_ids, cu_seqlens_q, cu_seqlens_k, fragment_indices, sca
     pool_lse = torch.empty((chunk * kv_heads * MAX_PAIRS * _GROUP,), dtype=torch.float32, device=device)
     # Pair records of the chunk's windows, then the key start of every bucket.
     records = torch.empty((chunk * kv_heads * MAX_PAIRS * PAIR_WORDS + buckets,), dtype=torch.int32, device=device)
-    # The block table (tagged by chunk) and, per chunk, the item counter and the pair total start at zero.
-    zeroed = torch.zeros((kv_heads * buckets * chunk + 2 * chunks,), dtype=torch.int32, device=device)
+    # The block table (tagged by chunk), the per-chunk counters and the grid-sync counter start at zero.
+    zeroed = torch.zeros((kv_heads * buckets * chunk + CHUNK_COUNTERS * chunks + 1,), dtype=torch.int32, device=device)
     table, counters = zeroed[: kv_heads * buckets * chunk], zeroed[kv_heads * buckets * chunk :]
-    plan, union, run_chunk = compile_attention(q_heads, kv_heads, arch)
+    plan, union, divert = compile_attention(q_heads, kv_heads, arch)
     kernel_scale = float(scale) * _LOG2_E
     plan(
         # The kernel reads ids[head * stride + token * 16 + slot]: one flat view over that span.
@@ -512,36 +508,33 @@ def launch(q, k, v, block_ids, cu_seqlens_q, cu_seqlens_k, fragment_indices, sca
         cu_seqlens_k,
         fragment_indices,
         scratch,
+        counters,
         block_ids.stride(0),
         total_q,
         segments,
+        chunk,
         kernel_scale,
         stream,
     )
     flat_q, flat_k, flat_v, flat_out, flat_lse = q.view(-1), k.view(-1), v.view(-1), out.view(-1), lse.view(-1)
     union(flat_q, flat_k, flat_v, flat_out, flat_lse, scratch, total_q, total_k, segments, kernel_scale, stream)
-    for index_chunk in range(chunks):
-        first = index_chunk * chunk
-        run_chunk(
-            flat_q,
-            flat_k,
-            flat_v,
-            flat_out,
-            flat_lse,
-            scratch,
-            pool,
-            pool_lse,
-            records,
-            table,
-            counters,
-            total_q,
-            total_k,
-            segments,
-            index_chunk,
-            first,
-            min(chunk, windows - first),
-            chunk,
-            num_sms,
-            kernel_scale,
-            stream,
-        )
+    divert(
+        flat_q,
+        flat_k,
+        flat_v,
+        flat_out,
+        flat_lse,
+        scratch,
+        pool,
+        pool_lse,
+        records,
+        table,
+        counters,
+        total_q,
+        total_k,
+        segments,
+        chunk,
+        num_sms,
+        kernel_scale,
+        stream,
+    )

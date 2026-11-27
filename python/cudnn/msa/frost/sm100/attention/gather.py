@@ -11,19 +11,24 @@ do not depend on which tile or CTA computed it. After the union walk has written
 blocks into ``out`` / ``lse``, ``combine`` merges a row's union result and its partials, in that order (partials by
 ascending rank), into ``out`` / ``lse``.
 
-Windows run in chunks so that one pool serves them all. Per chunk, three kernels:
+Windows run in chunks so that one pool serves them all: one cooperative kernel, ``divert``, with one persistent CTA
+per SM, takes every chunk that has diverted pairs (the planner counted them; the others cost nothing) through three
+phases, with a grid sync after the first two:
 
-1. ``index``: one CTA per (window, KV head) writes a record per diverted pair (the token, its pool slot) in the window's
-   (block, token) order, and for every block the window diverted a word into a (KV head, bucket, window) table tagged
-   with the chunk: where the block's pairs start and how many there are. It adds the window's pairs to the chunk's
-   pair total, and writes each diverted block's key start.
-2. ``gather``: one persistent CTA per SM takes (KV head, bucket) items in turn: every pair of that block in the chunk's
-   windows, cut into tiles of 8 rows (only an item's last tile is short), so K and V load once per item. Warp roles:
-   0-3 and 4-7 softmax of the even and odd tiles, 8-11 epilogue, 12 MMA issue, 13 TMA loads, 14 scheduler (items, and
-   their tiles into a shared ring). Q, K/V, S/P and O are double-buffered, so a tile's QK overlaps the previous tile's
-   softmax and its PV the previous tile's epilogue; the two softmax warpgroups overlap each other's tiles. A chunk
-   without pairs leaves at once.
-3. ``combine``: one CTA per (group, KV head) merges the rows that have partial results.
+1. index: a warpgroup per (window, KV head) writes a record per diverted pair (the token, its pool slot) in the
+   window's (block, token) order, and for every block the window diverted a word into a (KV head, bucket, window)
+   table tagged with the chunk: where the block's pairs start and how many there are, and writes each diverted block's
+   key start.
+2. gather: each CTA takes (KV head, bucket) items in turn: every pair of that block in the chunk's windows, cut into
+   tiles of 8 rows (only an item's last tile is short), so K and V load once per item. Warp roles: 0-3 and 4-7
+   softmax of the even and odd tiles, 8-11 epilogue, 12 MMA issue, 13 TMA loads, 14 scheduler (items, and their tiles
+   into a shared ring). Q, K/V, S/P and O are double-buffered, so a tile's QK overlaps the previous tile's softmax and
+   its PV the previous tile's epilogue; the two softmax warpgroups overlap each other's tiles.
+3. combine: each half of a CTA merges the rows of a (group, KV head) that have partial results. The next chunk's
+   gather rewrites the pool only after the next index sync.
+
+The table, the records and the pool are rewritten for every chunk by other CTAs of the same kernel, so they are read
+with volatile loads (L2), never through the read-only cache.
 
 A document's blocks are numbered ``bucket = key_base // 128 + root + block`` (``root`` the document's first segment),
 which keeps different documents' blocks apart without reading the offsets on the host.
@@ -36,8 +41,9 @@ Gather shared memory: Q (2 x 32 KB, refilled by TMA after the tile's QK complete
 per item after the previous item's last PV completed), the tile ring (refilled by the scheduler after the epilogue read
 the entry and released it with ``consume_then_arrive``), the softmax statistics (2 x 128 rows, rewritten after the
 epilogue released the buffer). Tensor memory: two (S/P, O) buffers of 128 + 128 columns; ``_O_FREE`` releases a
-buffer's O and statistics after the epilogue read them. Registers: each warpgroup sets its budget in its own branch
-(``setmaxnreg``): 128 for the softmax, 192 for the epilogue (a row's 128 O values), 64 for the issue warps.
+buffer's O and statistics after the epilogue read them. Registers: during the gather each warpgroup sets its budget in
+its own branch (``setmaxnreg``): 128 for the softmax, 192 for the epilogue (a row's 128 O values), 64 for the issue
+warps; every warpgroup is back at 128 for the other phases.
 """
 
 import cutlass
@@ -87,6 +93,15 @@ _BATCH = 8
 _CHUNK_WINDOWS = 64
 
 
+# Counters per chunk (zero at launch): the gather's item counter, the pair total (the planner's), the combine's item
+# counter; after every chunk's, the grid-sync counter.
+_GATHER_ITEMS, PAIR_TOTAL, _COMBINE_ITEMS, CHUNK_COUNTERS = 0, 1, 2, 3
+
+
+# Named barriers of the two combine halves of a CTA (0 is the CTA barrier).
+_HALF_BARRIER = 1
+
+
 _PAIR_BLOCK_SHIFT = 11
 
 
@@ -114,7 +129,7 @@ GATHER_THREADS = 32 * 16
 
 
 # Registers per thread after ``setmaxnreg``: the epilogue holds a row's 128 O values; the issue warps hold little.
-_EPILOGUE_REGISTERS, _ISSUE_REGISTERS = 192, 64
+_EPILOGUE_REGISTERS, _ISSUE_REGISTERS, _UNIFORM_REGISTERS = 192, 64, 128
 
 
 # Tensor memory column of P for keys 64-127, relative to the tile's S/P buffer: P of keys 0-63 overwrites columns 0-31
@@ -183,34 +198,31 @@ def _pair_block(route, tile):
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-@cute.kernel
-def index(
-    metas: cute.Pointer,
-    routes: cute.Pointer,
-    records: cute.Tensor,
-    table: cute.Tensor,
-    counters: cute.Tensor,
-    windows: Int32,
-    first_window: Int32,
-    width: Int32,
-    buckets: Int32,
-    tag: Int32,
+@cute.jit
+def _index_window(
+    metas,
+    routes,
+    records,
+    table,
+    windows,
+    first_window,
+    local,
+    head,
+    tid,
+    width,
+    buckets,
+    tag,
     kv_heads: cutlass.Constexpr,
     meta_stride: cutlass.Constexpr,
     meta_offset: cutlass.Constexpr,
     route_stride: cutlass.Constexpr,
 ):
-    """One CTA (128 threads) per (window of the chunk, KV head): a record per diverted pair, and per diverted block its
-    table word and key start; adds the window's pairs to the chunk's pair total."""
-    local, head, _ = cute.arch.block_idx()
-    tid, _, _ = cute.arch.thread_idx()
+    """128 threads index one (window of the chunk, KV head): a record per diverted pair, and per diverted block its
+    table word and key start."""
     window = first_window + local
     route = _route(routes, window, head, windows, route_stride)
     tiles = Int32(route[0])
     pairs = Int32(route[1])
-    if tid == 0:
-        if pairs > 0:
-            cute.arch.atomic_add(counters.iterator + 2 * (tag - 1) + 1, pairs)
     first_token, _, key_base, root = _meta(metas, window, head, windows, meta_stride, meta_offset)
     bucket_base = key_base // _TILE + root
     slot_base = (local * kv_heads + head) * MAX_PAIRS
@@ -249,9 +261,6 @@ def index(
             records[key_starts + bucket_base + block] = key_base + block * _TILE
 
 
-index.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-
-
 # ---------------------------------------------------------------------------------------------------------------------
 # gather
 # ---------------------------------------------------------------------------------------------------------------------
@@ -270,6 +279,8 @@ def _scheduler(ring, windows, bars, records, table, counter, items, buckets, wid
     ``windows`` (shared): per window of the chunk, the inclusive prefix of the item's pair counts, then the record index
     of the item's pair at position 0 of that window's range, so pair ``g`` of the item is record ``base[w] + g``."""
     key_starts = Int64(width) * kv_heads * MAX_PAIRS * PAIR_WORDS
+    # The table and the records are rewritten for every chunk by other CTAs of this kernel: volatile loads (L2), never a
+    # stale read-only-cache line.
     sequence = Int32(0)
     tile = Int32(0)
     taking = Int32(1)
@@ -289,7 +300,7 @@ def _scheduler(ring, windows, bars, records, table, counter, items, buckets, wid
                 window_local = lane + 32 * part
                 word = Int32(0)
                 if window_local < width:
-                    word = table[row + window_local]
+                    word = (table.iterator.raw_ptr() + row + window_local).load(is_volatile=True)
                 valid = (word >> _TAG_SHIFT) == tag
                 count = Int32(cutlass.select_(valid, word & 255, Int32(0)))
                 first = (word >> _FIRST_SHIFT) & 2047
@@ -304,7 +315,7 @@ def _scheduler(ring, windows, bars, records, table, counter, items, buckets, wid
             cute.arch.sync_warp()
             key_start = Int32(0)
             if total > 0:
-                key_start = records[key_starts + bucket]
+                key_start = (records.iterator.raw_ptr() + key_starts + bucket).load(is_volatile=True)
             tiles = (total + _TOKENS - 1) // _TOKENS
             # Each 8 lanes fill one tile's rows: 4 tiles per batch.
             member = lane // _TOKENS
@@ -324,7 +335,7 @@ def _scheduler(ring, windows, bars, records, table, counter, items, buckets, wid
                         if windows[window_index + reach - 1] <= position:
                             window_index = window_index + reach
                     record = Int64(windows[_CHUNK_WINDOWS + window_index] + position) * PAIR_WORDS
-                    loaded = (records.iterator.raw_ptr() + record).load(count=PAIR_WORDS, alignment=8)
+                    loaded = (records.iterator.raw_ptr() + record).load(count=PAIR_WORDS, alignment=8, is_volatile=True)
                     token = loaded[0]
                     slot = loaded[1]
                 if lane == 0:
@@ -637,77 +648,188 @@ def _epilogue(base, ring, bars, statistics, pool_words, pool_lse, tid, warp, rz)
             tile = tile + 1
 
 
+@cute.jit
+def _grid_sync(counter, target, tid):
+    """Wait until every CTA of the cooperative grid arrived here; ``target`` is the CTA count times the number of
+    grid syncs so far. A CTA's writes before it are visible to every CTA after it."""
+    prims.barrier_cta_sync(0)
+    if tid == 0:
+        cute.arch.fence_acq_rel_gpu()
+        cute.arch.atomic_add(counter, Int32(1), sem="release", scope="gpu")
+        while cute.arch.atomic_add(counter, Int32(0), sem="acquire", scope="gpu") < target:
+            pass
+        cute.arch.fence_acq_rel_gpu()
+    prims.barrier_cta_sync(0)
+
+
 @cute.kernel
-def gather(
+def divert(
     q_map: cutlass.GridConstant[cuda_exp.TensorMap],
     k_map: cutlass.GridConstant[cuda_exp.TensorMap],
     v_map: cutlass.GridConstant[cuda_exp.TensorMap],
+    metas: cute.Pointer,
+    routes: cute.Pointer,
     records: cute.Tensor,
     table: cute.Tensor,
     counters: cute.Tensor,
-    pool_words: cute.Pointer,
+    pool: cute.Pointer,
     pool_lse: cute.Pointer,
-    chunk: Int32,
+    output: cute.Pointer,
+    lse: cute.Pointer,
+    windows: Int32,
     width: Int32,
     buckets: Int32,
     scale: Float32,
     kv_heads: cutlass.Constexpr,
+    q_heads: cutlass.Constexpr,
+    meta_stride: cutlass.Constexpr,
+    meta_offset: cutlass.Constexpr,
+    route_stride: cutlass.Constexpr,
     rz_arg: Int32,
 ):
-    """One persistent CTA per SM over the chunk's (KV head, bucket) items (module docstring)."""
+    """One cooperative persistent CTA per SM over every chunk with diverted pairs (module docstring): index, grid sync,
+    gather, grid sync, combine. A chunk without pairs (the planner's count) is skipped by every CTA alike."""
     rz = release_zero(rz_arg)
     tid, _, _ = cute.arch.thread_idx()
+    cta, _, _ = cute.arch.block_idx()
+    ctas, _, _ = cute.arch.grid_dim()
     warp = cute.arch.warp_idx()
     lane = tid % 32
-    # A chunk without diverted pairs has no tile: every CTA leaves at once.
-    if counters[2 * chunk + 1] > 0:
-        smem = cutlass.AddressSpace.smem
-        sq = cutlass.Array(BFloat16, 4 * _BOX_ELEMS, space=smem, alignment=1024)
-        sk = cutlass.Array(BFloat16, 4 * _BOX_ELEMS, space=smem, alignment=1024)
-        sv = cutlass.Array(BFloat16, 4 * _BOX_ELEMS, space=smem, alignment=1024)
-        ring = cutlass.Array(Int32, _RING * _ENTRY_WORDS, space=smem, alignment=16)
-        windows = cutlass.Array(Int32, 2 * _CHUNK_WINDOWS, space=smem, alignment=16)
-        statistics = cutlass.Array(Float32, 4 * _TILE, space=smem, alignment=16)
-        bars = cutlass.Array(cutlass.Int64, _BARRIERS, space=smem, alignment=8)
-        tmem = cutlass.Array(Int32, 1, space=smem)
-        if warp == 0:
-            if prims.elect_sync():
-                for index_bar in cutlass.range_constexpr(_BARRIERS):
-                    arrivals = 1
-                    if index_bar in (_P_FULL, _P_FULL + 1, _O_FREE, _O_FREE + 1):
-                        arrivals = 4
-                    if index_bar >= _RING_EMPTY:
-                        arrivals = 4
-                    prims.mbarrier_init(bars.subview(index_bar), arrivals)
-                prims.fence_mbarrier_init()
-            prims.tcgen05_alloc(tmem, _TMEM_COLUMNS, group=prims.CTAGroup.CTA_1)
-            prims.tcgen05_relinquish_alloc_permit(group=prims.CTAGroup.CTA_1)
-        prims.barrier_cta_sync(0)
-        base = prims.TmemAddr(tmem[0])
-        items = buckets * kv_heads
-        tag = chunk + 1
-        # Each warpgroup sets its register budget inside its own branch, so ptxas compiles every role for that budget.
-        group = warp // 4
-        if group == _MMA // 4:
-            cute.arch.setmaxregister_decrease(_ISSUE_REGISTERS)
-            if warp == _SCHEDULER:
-                _scheduler(ring, windows, bars, records, table, counters.iterator + 2 * chunk, items, buckets, width, tag, lane, kv_heads)
-            elif warp == _LOADS:
-                _loads(sq, sk, sv, ring, bars, q_map.get_ptr(), k_map.get_ptr(), v_map.get_ptr())
-            elif warp == _MMA:
-                _mma(base, sq, sk, sv, ring, bars)
-        elif group == _EPILOGUE // 4:
-            cute.arch.setmaxregister_increase(_EPILOGUE_REGISTERS)
-            _epilogue(base, ring, bars, statistics, pool_words, pool_lse, tid, warp, rz)
-        else:
-            _softmax(base, ring, bars, statistics, tid, warp, scale)
-        prims.barrier_cta_sync(0)
-        if warp == 0:
-            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-            prims.tcgen05_dealloc(base.as_ptr(Float32), _TMEM_COLUMNS, group=prims.CTAGroup.CTA_1)
+    smem = cutlass.AddressSpace.smem
+    sq = cutlass.Array(BFloat16, 4 * _BOX_ELEMS, space=smem, alignment=1024)
+    sk = cutlass.Array(BFloat16, 4 * _BOX_ELEMS, space=smem, alignment=1024)
+    sv = cutlass.Array(BFloat16, 4 * _BOX_ELEMS, space=smem, alignment=1024)
+    ring = cutlass.Array(Int32, _RING * _ENTRY_WORDS, space=smem, alignment=16)
+    prefix = cutlass.Array(Int32, 2 * _CHUNK_WINDOWS, space=smem, alignment=16)
+    statistics = cutlass.Array(Float32, 4 * _TILE, space=smem, alignment=16)
+    bars = cutlass.Array(cutlass.Int64, _BARRIERS, space=smem, alignment=8)
+    tmem = cutlass.Array(Int32, 1, space=smem)
+    claimed = cutlass.Array(Int32, 2, space=smem, alignment=8)
+    chunks = (windows + width - 1) // width
+    sync_counter = counters.iterator + CHUNK_COUNTERS * chunks
+    pool_words = cute.recast_ptr(pool, dtype=Int32)
+    output_words = cute.recast_ptr(output, dtype=Int32)
+    if warp == 0:
+        prims.tcgen05_alloc(tmem, _TMEM_COLUMNS, group=prims.CTAGroup.CTA_1)
+        prims.tcgen05_relinquish_alloc_permit(group=prims.CTAGroup.CTA_1)
+    prims.barrier_cta_sync(0)
+    base = prims.TmemAddr(tmem[0])
+    syncs = Int32(0)
+    for chunk in cutlass.range(chunks):
+        if counters[CHUNK_COUNTERS * chunk + PAIR_TOTAL] > 0:
+            first_window = chunk * width
+            chunk_windows = cutlass.min(width, windows - first_window)
+            tag = chunk + 1
+            # Index: a warpgroup per (window, KV head) of the chunk.
+            for unit in cutlass.range(cta * 4 + warp // 4, chunk_windows * kv_heads, ctas * 4):
+                _index_window(
+                    metas,
+                    routes,
+                    records,
+                    table,
+                    windows,
+                    first_window,
+                    unit // kv_heads,
+                    unit % kv_heads,
+                    tid % 128,
+                    width,
+                    buckets,
+                    tag,
+                    kv_heads,
+                    meta_stride,
+                    meta_offset,
+                    route_stride,
+                )
+            syncs = syncs + 1
+            _grid_sync(sync_counter, syncs * ctas, tid)
+            # Gather: the chunk's (KV head, bucket) items.
+            if warp == 0:
+                if prims.elect_sync():
+                    for index_bar in cutlass.range_constexpr(_BARRIERS):
+                        arrivals = 1
+                        if index_bar in (_P_FULL, _P_FULL + 1, _O_FREE, _O_FREE + 1):
+                            arrivals = 4
+                        if index_bar >= _RING_EMPTY:
+                            arrivals = 4
+                        prims.mbarrier_init(bars.subview(index_bar), arrivals)
+                    prims.fence_mbarrier_init()
+            prims.barrier_cta_sync(0)
+            items = buckets * kv_heads
+            # Each warpgroup sets its register budget inside its own branch, so ptxas compiles every role for that
+            # budget, and restores the uniform budget before the branches join.
+            group = warp // 4
+            if group == _MMA // 4:
+                cute.arch.setmaxregister_decrease(_ISSUE_REGISTERS)
+                if warp == _SCHEDULER:
+                    _scheduler(
+                        ring,
+                        prefix,
+                        bars,
+                        records,
+                        table,
+                        counters.iterator + CHUNK_COUNTERS * chunk + _GATHER_ITEMS,
+                        items,
+                        buckets,
+                        width,
+                        tag,
+                        lane,
+                        kv_heads,
+                    )
+                elif warp == _LOADS:
+                    _loads(sq, sk, sv, ring, bars, q_map.get_ptr(), k_map.get_ptr(), v_map.get_ptr())
+                elif warp == _MMA:
+                    _mma(base, sq, sk, sv, ring, bars)
+                cute.arch.setmaxregister_increase(_UNIFORM_REGISTERS)
+            elif group == _EPILOGUE // 4:
+                cute.arch.setmaxregister_increase(_EPILOGUE_REGISTERS)
+                _epilogue(base, ring, bars, statistics, pool_words, pool_lse, tid, warp, rz)
+                cute.arch.setmaxregister_decrease(_UNIFORM_REGISTERS)
+            else:
+                _softmax(base, ring, bars, statistics, tid, warp, scale)
+            syncs = syncs + 1
+            _grid_sync(sync_counter, syncs * ctas, tid)
+            # Combine: each half of the CTA takes (group, KV head) items from the chunk's counter. No sync after it: the
+            # next chunk's gather rewrites the pool only after the next index sync.
+            half = tid // 256
+            combine_items = chunk_windows * _WINDOW_GROUPS * kv_heads
+            taking = Int32(1)
+            while taking != 0:
+                if tid % 256 == 0:
+                    claimed[half] = cute.arch.atomic_add(counters.iterator + CHUNK_COUNTERS * chunk + _COMBINE_ITEMS, Int32(1))
+                cute.arch.barrier(barrier_id=_HALF_BARRIER + half, number_of_threads=256)
+                item = claimed[half]
+                # Every thread of the half has the item before its first thread can claim the next one.
+                cute.arch.barrier(barrier_id=_HALF_BARRIER + half, number_of_threads=256)
+                if item >= combine_items:
+                    taking = Int32(0)
+                else:
+                    _combine_group(
+                        metas,
+                        routes,
+                        pool,
+                        pool_lse,
+                        output,
+                        output_words,
+                        lse,
+                        windows,
+                        first_window,
+                        item // (_WINDOW_GROUPS * kv_heads),
+                        (item // kv_heads) % _WINDOW_GROUPS,
+                        item % kv_heads,
+                        tid % 256,
+                        kv_heads,
+                        q_heads,
+                        meta_stride,
+                        meta_offset,
+                        route_stride,
+                    )
+    prims.barrier_cta_sync(0)
+    if warp == 0:
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+        prims.tcgen05_dealloc(base.as_ptr(Float32), _TMEM_COLUMNS, group=prims.CTAGroup.CTA_1)
 
 
-gather.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+divert.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -715,37 +837,33 @@ gather.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-COMBINE_THREADS = 256
-
-
 _MAX_RANKS = 15
 
 
-@cute.kernel
-def combine(
-    metas: cute.Pointer,
-    routes: cute.Pointer,
-    pool: cute.Pointer,
-    pool_lse: cute.Pointer,
-    output: cute.Pointer,
-    output_words: cute.Pointer,
-    lse: cute.Pointer,
-    windows: Int32,
-    first_window: Int32,
+@cute.jit
+def _combine_group(
+    metas,
+    routes,
+    pool,
+    pool_lse,
+    output,
+    output_words,
+    lse,
+    windows,
+    first_window,
+    local,
+    group,
+    kv_head,
+    tid,
     kv_heads: cutlass.Constexpr,
     q_heads: cutlass.Constexpr,
     meta_stride: cutlass.Constexpr,
     meta_offset: cutlass.Constexpr,
     route_stride: cutlass.Constexpr,
 ):
-    """One CTA per (group of a window of the chunk, KV head); a warp per token, a lane per (head, one of two 8-dimension
-    chunks), so each pool load of the warp reads two 256-byte runs. A row with partials becomes its union result and
-    partials weighted by their normalized sum-exps, in that order (partials by rank); all of a chunk's partial loads are
-    in flight together."""
-    cta, kv_head, _ = cute.arch.block_idx()
-    tid, _, _ = cute.arch.thread_idx()
-    local = cta // _WINDOW_GROUPS
-    group = cta % _WINDOW_GROUPS
+    """256 threads merge one (group of a window of the chunk, KV head); thread = (token, head, half of the
+    dimensions). A row with partials becomes the union result and the partials weighted by their sum-exps, in that
+    order (partials by rank). A row's sum-exp is read and rewritten by lanes of one warp."""
     window = first_window + local
     route = _route(routes, window, kv_head, windows, route_stride)
     counts = Uint32(route[_K + group])
@@ -761,11 +879,12 @@ def combine(
             slot = Int64((local * kv_heads + kv_head) * MAX_PAIRS + Int32(route[_BASE + group]) + nibble_sum(counts & below))
             row = Int64(token) * q_heads + kv_head * _GROUP + head
             union_lse = (lse + row).load() * Float32(_LOG2_E)
-            # Every rank's sum-exp at once; ranks past the row's count read its last partial and get weight 0.
+            # Every rank's sum-exp at once; ranks past the row's count read its last partial and get weight 0. The pool
+            # is rewritten for every chunk by other CTAs of this kernel: volatile loads (L2).
             weights = cutlass.Array(Float32, _MAX_RANKS)
             peak = union_lse
             for rank in cutlass.range_constexpr(_MAX_RANKS):
-                weights[rank] = (pool_lse + (slot + cutlass.min(Int32(rank), partials - 1)) * _GROUP + head).load()
+                weights[rank] = (pool_lse.raw_ptr() + (slot + cutlass.min(Int32(rank), partials - 1)) * _GROUP + head).load(is_volatile=True)
                 peak = cute.arch.fmax(peak, weights[rank])
             union_weight = cute.math.exp2(union_lse - peak, fastmath=True)
             total = union_weight
@@ -780,22 +899,19 @@ def combine(
             for chunk_pair in cutlass.range(_TILE // _O_PACK // 2):
                 dim_chunk = chunk_pair * 2 + side
                 union = (union_row + dim_chunk * _O_PACK).load(count=_O_PACK, alignment=16)
-                loaded = []
-                for rank in cutlass.range_constexpr(_MAX_RANKS):
-                    source = pool.raw_ptr() + (slot + cutlass.min(Int32(rank), partials - 1)) * POOL_ELEMS + dim_chunk * _GROUP * _O_PACK + head * _O_PACK
-                    loaded.append(source.load(count=_O_PACK, alignment=16))
                 accumulator = cutlass.Array(Float32, _O_PACK)
                 for item in cutlass.range_constexpr(_O_PACK):
                     accumulator[item] = Float32(union[item]) * union_weight
+                # Only the row's ranks load (each guard is small enough to predicate, so the loads issue together).
                 for rank in cutlass.range_constexpr(_MAX_RANKS):
-                    for item in cutlass.range_constexpr(_O_PACK):
-                        accumulator[item] = Float32(loaded[rank][item]) * weights[rank] + accumulator[item]
+                    if Int32(rank) < partials:
+                        source = pool.raw_ptr() + (slot + rank) * POOL_ELEMS + dim_chunk * _GROUP * _O_PACK + head * _O_PACK
+                        values = source.load(count=_O_PACK, alignment=16, is_volatile=True)
+                        for item in cutlass.range_constexpr(_O_PACK):
+                            accumulator[item] = Float32(values[item]) * weights[rank] + accumulator[item]
                 vec = cutlass.Array(Int32, _O_PACK // 2)
                 for item in cutlass.range_constexpr(_O_PACK // 2):
                     vec[item] = _pack_bf16(accumulator[item * 2], accumulator[item * 2 + 1])
                 (output_words.raw_ptr() + row * (_TILE // 2) + dim_chunk * (_O_PACK // 2)).store(vec.load(vector_size=_O_PACK // 2), alignment=16)
             if side == 0:
                 (lse + row).store((peak + cute.math.log2(total, fastmath=True)) * Float32(_LN_2))
-
-
-combine.set_name_prefix("cudnn", remove_cutlass_symbol=True)
