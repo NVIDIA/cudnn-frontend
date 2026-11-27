@@ -7,7 +7,15 @@ import pytest
 import torch
 
 from cudnn.ops import msa
-from msa.msa_reference import check_sparse_attention_outputs, generate_attention_inputs, generate_indexer_inputs, same_bytes, sparse_attention_forward_reference
+from msa.msa_reference import (
+    MINIMAX_CP16_LAYOUTS,
+    SELECTION_PATTERNS,
+    attention_reference,
+    check_sparse_attention_outputs,
+    generate_attention_inputs,
+    generate_indexer_inputs,
+    same_bytes,
+)
 
 SEED = 1234
 
@@ -32,35 +40,50 @@ def _forward(inp, **overrides):
 
 
 def _assert_matches_reference(inp, result):
-    o, lse = sparse_attention_forward_reference(
-        inp["q"], inp["k"], inp["v"], inp["block_ids"], inp["cu_seqlens_q"], inp["cu_seqlens_k"], inp["fragment_indices"], inp["softmax_scale"]
-    )
     assert result["out"].dtype == inp["q"].dtype and result["out"].shape == inp["q"].shape
     assert result["lse"].dtype == torch.float32 and result["lse"].shape == inp["q"].shape[:2]
-    verdict = check_sparse_attention_outputs({"o": o, "lse": lse}, {"o": result["out"], "lse": result["lse"]})
+    verdict = check_sparse_attention_outputs(attention_reference(inp), {"o": result["out"], "lse": result["lse"]})
     assert all(v["passed"] for v in verdict.values()), verdict
 
 
-# One case per input property: short documents whose every visible block is selected, padding and dead rows, empty
-# segments, context-parallel fragments sharing keys with unaligned boundaries, and 1, 4 and 8 KV heads.
+# One case per selection pattern (N(0, 0.2) operands, as in the MiniMax tests) and per input property: short
+# documents whose every visible block is selected, padding and dead rows, empty segments, context-parallel fragments
+# sharing keys with unaligned boundaries, and 1, 4 and 8 KV heads; two patterns again with N(0, 1) operands, as in the
+# vLLM tests.
 L0_CASES = {
-    "single_4k": (64, 4, dict(docs=[4096], pattern="b0_local_hot")),
-    "empty_pack": (64, 4, dict(docs=[0], pattern="b0_local_hot")),
-    "tiny_docs": (64, 4, dict(docs=[1, 17, 127, 128, 129, 255, 300, 2047], pattern="b0_local_hot")),
-    "short_docs_all_blocks": (64, 4, dict(docs=[2048, 1000, 1], pattern="random")),
-    "empty_segments": (64, 4, dict(docs=[0, 3000, 0, 500, 0], pattern="spread")),
-    "pad_anywhere_dead_rows": (64, 4, dict(docs=[5000, 3000], pattern="b0_local_hot", pad_anywhere=True, dead_row_ratio=0.05)),
-    "cp_unaligned_fragments": (64, 4, dict(cp_docs=[[10000, [[1, 130], [3000, 3001], [5000, 7777]]], [600, [[0, 0], [0, 600]]]], pattern="spread")),
-    "hkv_1": (16, 1, dict(docs=[3000, 6000], pattern="spread")),
-    "hkv_8": (128, 8, dict(docs=[3000, 6000], pattern="spread")),
+    "single_4k_recent": (64, 4, dict(docs=[4096], pattern="recent")),
+    "empty_pack": (64, 4, dict(docs=[0])),
+    "tiny_docs_b0p99_local_hot4": (64, 4, dict(docs=[1, 17, 127, 128, 129, 255, 300, 2047, 2200], pattern="b0p99_local_hot4")),
+    "short_docs_random": (64, 4, dict(docs=[2048, 1000, 1], pattern="random")),
+    "empty_segments_b0p99_local_spread": (64, 4, dict(docs=[0, 3000, 0, 500, 0], pattern="b0p99_local_spread")),
+    "pad_anywhere_dead_rows_b0p99_local_recent": (64, 4, dict(docs=[5000, 3000], pattern="b0p99_local_recent", pad_anywhere=True, dead_row_ratio=0.05)),
+    "cp_unaligned_fragments_evenly_spaced": (
+        64,
+        4,
+        dict(cp_docs=[[10000, [[1, 130], [3000, 3001], [5000, 7777]]], [600, [[0, 0], [0, 600]]]], pattern="evenly_spaced"),
+    ),
+    "hkv_1_first": (16, 1, dict(docs=[3000, 6000], pattern="first")),
+    "hkv_8_b0p99_local_spread": (128, 8, dict(docs=[3000, 6000], pattern="b0p99_local_spread")),
+    "std1_random": (64, 4, dict(docs=[4096, 3000], pattern="random", std=1.0)),
+    "std1_b0p99_local_hot4": (64, 4, dict(docs=[5000], pattern="b0p99_local_hot4", std=1.0)),
 }
 
 L1_CASES = {
-    **{f"single_{n // 1024}k_{p}": (64, 4, dict(docs=[n], pattern=p)) for n in (8192, 32768) for p in ("b0_local_hot", "spread", "random", "recent")},
-    "single_16k": (64, 4, dict(docs=[16384], pattern="b0_local_hot")),
-    "cp_deep_fragments": (64, 4, dict(cp_docs=[[36864, [[1024, 2048], [24576, 25600], [35840, 36864]]]], pattern="b0_local_hot")),
-    "cp_mixed_pack": (64, 4, dict(cp_docs=[[11772, [[6788, 7812], [10884, 11772]]], [2315, [[1291, 2315]]], [503, [[0, 503]]]], pattern="b0_local_hot")),
-    "many_short_docs": (64, 4, dict(docs=[300] * 40 + [5000], pattern="b0_local_hot")),
+    **{
+        f"single_{n // 1024}k_{p}_std{std}": (64, 4, dict(docs=[n], pattern=p, std=std))
+        for n in (8192, 32768)
+        for p in SELECTION_PATTERNS
+        for std in (0.2, 1.0)
+    },
+    "single_16k_b0p99_local_hot4": (64, 4, dict(docs=[16384], pattern="b0p99_local_hot4")),
+    "cp_mixed_pack_b0p99_local_spread": (
+        64,
+        4,
+        dict(cp_docs=[[11772, [[6788, 7812], [10884, 11772]]], [2315, [[1291, 2315]]], [503, [[0, 503]]]], pattern="b0p99_local_spread"),
+    ),
+    "many_short_docs_random": (64, 4, dict(docs=[300] * 40 + [5000], pattern="random")),
+    **{f"minimax_cp16_{name}": (64, 4, dict(cp_docs=cp_docs, pattern="recent")) for name, cp_docs in MINIMAX_CP16_LAYOUTS.items()},
+    "minimax_cp16_case17_rank1_b0p99_local_spread": (64, 4, dict(cp_docs=MINIMAX_CP16_LAYOUTS["case17_rank1"], pattern="b0p99_local_spread")),
 }
 
 
@@ -83,7 +106,7 @@ def test_forward_matches_reference_sweep(case):
 @pytest.mark.L0
 def test_default_fragment_indices_and_scale():
     """Without fragment_indices every segment reads its own keys; the default scale is 128 ** -0.5."""
-    inp = _inputs(64, 4, docs=[700, 2500], pattern="b0_local_hot")
+    inp = _inputs(64, 4, docs=[700, 2500], pattern="b0p99_local_hot4")
     explicit = _forward(inp)
     default = _forward(inp, fragment_indices=None, softmax_scale=None)
     assert same_bytes(explicit["out"], default["out"]) and same_bytes(explicit["lse"], default["lse"])
@@ -92,7 +115,7 @@ def test_default_fragment_indices_and_scale():
 @pytest.mark.L0
 def test_per_head_strided_block_ids_bind_natively():
     """Each KV head's [Tq, 16] rows must be dense; the head stride is free (here: rows of a larger buffer)."""
-    inp = _inputs(64, 4, docs=[3000, 1200], pattern="spread")
+    inp = _inputs(64, 4, docs=[3000, 1200], pattern="b0p99_local_spread")
     contiguous = _forward(inp)
     tokens = inp["block_ids"].shape[1]
     buffer = torch.full((4, tokens + 5, 16), -1, dtype=torch.int32, device="cuda")
@@ -103,7 +126,7 @@ def test_per_head_strided_block_ids_bind_natively():
 
 @pytest.mark.L0
 def test_metadata_reuse_is_bitwise():
-    inp = _inputs(64, 4, docs=[2500, 900], pattern="b0_local_hot")
+    inp = _inputs(64, 4, docs=[2500, 900], pattern="b0p99_local_hot4")
     first = _forward(inp)
     assert isinstance(first["metadata"], msa.SparseAttentionMetadata)
     again = _forward(inp, metadata=first["metadata"])
@@ -112,7 +135,7 @@ def test_metadata_reuse_is_bitwise():
 
 @pytest.mark.L0
 def test_capture_is_sync_free_and_replays_changed_inputs():
-    inp = _inputs(64, 4, docs=[2600, 700], pattern="b0_local_hot")
+    inp = _inputs(64, 4, docs=[2600, 700], pattern="b0p99_local_spread")
     static = {name: value.clone() if isinstance(value, torch.Tensor) else value for name, value in inp.items()}
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
@@ -127,7 +150,7 @@ def test_capture_is_sync_free_and_replays_changed_inputs():
                 captured = _forward(static)
             finally:
                 torch.cuda.set_sync_debug_mode("default")
-        changed = _inputs(64, 4, seed=SEED + 1, docs=[2600, 700], pattern="b0_local_hot")
+        changed = _inputs(64, 4, seed=SEED + 1, docs=[2600, 700], pattern="b0p99_local_spread")
         for name, value in changed.items():
             if isinstance(value, torch.Tensor):
                 static[name].copy_(value)

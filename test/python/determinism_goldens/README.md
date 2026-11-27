@@ -19,6 +19,10 @@ New suite `msa/cutedsl/test_msa_determinism.py` for `cudnn.ops.msa.sparse_attent
 | Golden | 3 | One per op after replay and the reference |
 | Warm refill stress | 2 | Attention: 4k tokens, 2,052 thread blocks, the two-stage K/V ring refilled about 30 times per CTA. Indexer: 16k tokens, 513 work items, the three-stage key ring refilled up to about 60 times. 3,000 warm and 3,000 poisoned launches each |
 
+Inputs follow the MiniMax msa_v1 tests: BF16 operands drawn from N(0, 0.2), and attention selections from MiniMax's
+`b0p99_local_hot4` pattern (`test/python/msa/msa_reference.py`). The reference check is the FlashAttention / vLLM
+bound for attention and MiniMax's criterion for the indexer.
+
 Run on a cc 10.0 part with 148 SMs (B200, driver 590.47) and a cc 10.3 part with 72 SMs (B300, driver 595.84.01), both
 reported as `NVIDIA Graphics Device`; CUDA 13.0, PyTorch 2.13.0+cu130, cuDNN 9.20.0, CuTe DSL 4.8.1, TVM FFI 0.1.16;
 kernels at frontend `ef0f3a382`, with this suite:
@@ -32,8 +36,8 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_gold
 | Selection | cc 10.0 (B200) | cc 10.3 (B300) |
 | --- | --- | --- |
 | The strict goldens check above (all 23 cases) | **23 passed** | **23 passed** |
-| The MSA tests plus `core/test_import_boundaries.py` and `core/frost/test_frost_kernel_name_prefix.py` (L0 and L1), cu13 DSL | **199 passed** | **199 passed** |
-| The MSA tests (L0 and L1) on the cu12 DSL flavor (CUDA 12.9), cold caches | **155 passed** | **155 passed** |
+| The MSA tests plus `core/test_import_boundaries.py` and `core/frost/test_frost_kernel_name_prefix.py` (L0 and L1), cu13 DSL | **232 passed** | **232 passed** |
+| The MSA tests (L0 and L1) on the cu12 DSL flavor (CUDA 12.9), cold caches | **188 passed** | **188 passed** |
 | Warm stress (in the suite) | 0 wrong of 3,000 warm and 3,000 poisoned launches for both kernels; the control failed 200 of 200 launches | same |
 
 Each part's goldens (`097b7d119da5bdbc`, `4a1f5c36a7baafe0`) were recorded into a new directory in a separate run

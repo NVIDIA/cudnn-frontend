@@ -30,7 +30,7 @@ class _Attention:
 
     @staticmethod
     def inputs(seed):
-        return generate_attention_inputs(64, 4, "cuda", seed, docs=[3000, 1200], pattern="spread")
+        return generate_attention_inputs(64, 4, "cuda", seed, docs=[3000, 1200], pattern="b0p99_local_spread")
 
     @staticmethod
     def call(inp, **kwargs):
@@ -117,9 +117,9 @@ def test_capture_on_an_explicit_stream_replays_changed_inputs(op):
     inp = op.inputs(SEED)
     static = {name: value.clone() if isinstance(value, torch.Tensor) else value for name, value in inp.items()}
     side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
     stream = driver.CUstream(side.cuda_stream)
     buffers = _sentinel_buffers(op, op.call(static))  # compiles outside the capture
+    side.wait_stream(torch.cuda.current_stream())  # the sentinel fills run on the current stream
     with torch.cuda.stream(side):
         op.call(static, stream=stream, **buffers)
     side.synchronize()

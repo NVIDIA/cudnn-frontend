@@ -105,16 +105,22 @@ JSON report records the `nvidia-smi` clocks, driver and package versions, the
 
 ## Cases
 
-Built in: single documents of 4K to 32K tokens with the `b0_local_hot`
-selection pattern, 32K documents with the `spread`, `random` and `recent`
-patterns, and a pack of eight 4K documents. For `--op top_k` the scores are
-random, and the `recent` cases add a rising trend over the block id. Heads
-default to 64 query heads, 4 KV heads and 4 index heads (`--heads`).
+Built in: single documents of 4K to 32K tokens with the `recent` selection
+(each token's 15 most recent earlier blocks, the MiniMax training selection),
+32K documents with the other selection patterns of the MSA tests (`first`,
+`evenly_spaced`, MiniMax's `b0p99_local_recent`, `b0p99_local_hot4` and
+`b0p99_local_spread`, and `random`; see `generate_block_ids` in
+`test/python/msa/msa_reference.py`), a pack of eight 4K documents, and four
+rank layouts of MiniMax's 192K-token, 16-way context-parallel training cases
+(`cp16_*`). Operands are N(0, 0.2) BF16, as in the MiniMax tests. For
+`--op top_k` the scores are random, and the `recent` cases add a rising trend
+over the block id. Heads default to 64 query heads, 4 KV heads and 4 index heads
+(`--heads`).
 
 `--layouts` adds cases from a JSON list. Each entry has a `name`, either
 `docs` (document lengths) or `cp_docs` (context-parallel fragments as
 `[doc_len, [[q_begin, q_end], ...]]`), and optionally a `pattern`:
 
 ```json
-[{"name": "cp_rank_example", "cp_docs": [[36864, [[1024, 2048], [24576, 25600], [35840, 36864]]]], "pattern": "b0_local_hot"}]
+[{"name": "cp_rank_example", "cp_docs": [[36864, [[1024, 2048], [24576, 25600], [35840, 36864]]]], "pattern": "b0p99_local_hot4"}]
 ```

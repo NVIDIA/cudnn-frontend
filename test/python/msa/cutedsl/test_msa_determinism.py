@@ -14,15 +14,14 @@ import torch
 from cudnn.ops import msa
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
 from msa.msa_reference import (
+    attention_reference,
     check_indexer_outputs,
     check_sparse_attention_outputs,
     check_top_k_outputs,
     generate_attention_inputs,
     generate_indexer_inputs,
     generate_top_k_inputs,
-    indexer_forward_reference,
     join_documents,
-    sparse_attention_forward_reference,
     split_documents,
     top_k_forward_reference,
 )
@@ -41,7 +40,7 @@ class _Attention:
 
     @staticmethod
     def inputs(seed, **layout):
-        return generate_attention_inputs(64, 4, "cuda", seed, pattern=layout.pop("pattern", "b0_local_hot"), **layout)
+        return generate_attention_inputs(64, 4, "cuda", seed, pattern=layout.pop("pattern", "b0p99_local_hot4"), **layout)
 
     @staticmethod
     def run(inp):
@@ -59,10 +58,7 @@ class _Attention:
 
     @staticmethod
     def check_reference(inp, actual):
-        o, lse = sparse_attention_forward_reference(
-            inp["q"], inp["k"], inp["v"], inp["block_ids"], inp["cu_seqlens_q"], inp["cu_seqlens_k"], inp["fragment_indices"], inp["softmax_scale"]
-        )
-        verdict = check_sparse_attention_outputs({"o": o, "lse": lse}, {"o": actual["out"], "lse": actual["lse"]})
+        verdict = check_sparse_attention_outputs(attention_reference(inp), {"o": actual["out"], "lse": actual["lse"]})
         assert all(v["passed"] for v in verdict.values()), verdict
 
 
@@ -90,10 +86,7 @@ class _Indexer:
 
     @staticmethod
     def check_reference(inp, actual):
-        block_ids, lse = indexer_forward_reference(
-            inp["qi"], inp["ki"], inp["cu_seqlens_q"], inp["cu_seqlens_k"], inp["fragment_indices"], inp["softmax_scale"]
-        )
-        verdict = check_indexer_outputs({"block_ids": block_ids, "indexer_lse": lse}, {"block_ids": actual["block_ids"], "indexer_lse": actual["lse"]})
+        verdict = check_indexer_outputs(inp, actual)
         assert all(v["passed"] for v in verdict.values()), verdict
 
 
@@ -195,7 +188,7 @@ def test_neighbor_isolation(op):
 def test_dead_rows_and_empty_segments(op):
     layout = dict(docs=[0, 3000, 0, 500, 0])
     if op is _Attention:
-        layout.update(pattern="b0_local_hot", pad_anywhere=True, dead_row_ratio=0.05)
+        layout.update(pattern="b0p99_local_hot4", pad_anywhere=True, dead_row_ratio=0.05)
     inp = op.inputs(SEED, **layout)
     actual = assert_replays(lambda: op.run(inp))
     op.check_reference(inp, actual)
@@ -229,7 +222,7 @@ def test_attention_warm_stress():
     """K/V stages of the two-stage ring are refilled about 30 times per CTA (Rule 11)."""
     from warm_stress import StressCase, assert_warm_stress
 
-    inp = _Attention.inputs(SEED, docs=[4096], pattern="b0_local_hot")
+    inp = _Attention.inputs(SEED, docs=[4096], pattern="b0p99_local_hot4")
     out = torch.empty_like(inp["q"])
     lse = torch.empty(inp["q"].shape[:2], dtype=torch.float32, device="cuda")
 

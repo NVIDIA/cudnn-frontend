@@ -25,10 +25,16 @@ IMPLEMENTATIONS = ("cudnn", "msa_v1", "nsa", "flashinfer", "vllm")
 
 
 def builtin_cases():
-    """Single documents of 4K-32K tokens with the synthetic selection patterns of the MSA tests."""
-    cases = {f"single_{n // 1024}k": {"docs": [n], "pattern": "b0_local_hot"} for n in (4096, 8192, 16384, 32768)}
-    cases.update({f"single_32k_{p}": {"docs": [32768], "pattern": p} for p in ("spread", "random", "recent")})
-    cases["pack_8x4k"] = {"docs": [4096] * 8, "pattern": "b0_local_hot"}
+    """The selection patterns of the MSA tests on single documents of 4K-32K tokens, a pack of 4K documents, and the
+    rank layouts of MiniMax's 192K-token, 16-way context-parallel training cases."""
+    if str(REPO / "test" / "python") not in sys.path:
+        sys.path.insert(0, str(REPO / "test" / "python"))
+    from msa.msa_reference import MINIMAX_CP16_LAYOUTS, SELECTION_PATTERNS
+
+    cases = {f"single_{n // 1024}k": {"docs": [n], "pattern": "recent"} for n in (4096, 8192, 16384, 32768)}
+    cases.update({f"single_32k_{p}": {"docs": [32768], "pattern": p} for p in SELECTION_PATTERNS if p != "recent"})
+    cases["pack_8x4k"] = {"docs": [4096] * 8, "pattern": "recent"}
+    cases.update({f"cp16_{name}": {"cp_docs": cp_docs, "pattern": "recent"} for name, cp_docs in MINIMAX_CP16_LAYOUTS.items()})
     return cases
 
 
@@ -55,7 +61,7 @@ def _build(op, impl, case, heads, seed):
 
     layout = {k: v for k, v in case.items() if k != "pattern"}
     if op == "attention":
-        inp = generate_attention_inputs(heads[0], heads[1], "cuda", seed, pattern=case.get("pattern", "b0_local_hot"), **layout)
+        inp = generate_attention_inputs(heads[0], heads[1], "cuda", seed, pattern=case.get("pattern", "recent"), **layout)
         tensors = [inp[n] for n in ("q", "k", "v", "block_ids", "cu_seqlens_q", "cu_seqlens_k", "fragment_indices")]
     elif op == "indexer":
         inp = generate_indexer_inputs(heads[2], "cuda", seed, **layout)

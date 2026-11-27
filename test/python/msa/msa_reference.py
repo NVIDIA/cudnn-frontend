@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FP32 references and synthetic inputs for MiniMax Sparse Attention (MSA).
+"""FP32 references, checks and synthetic inputs for MiniMax Sparse Attention (MSA).
 
-This module depends on torch only and is self-contained, so it can also be loaded on its own.
+This module depends on torch only and is self-contained, so it can also be loaded on its own. Inputs follow the
+MiniMax msa_v1 tests by default (N(0, 0.2) operands, MiniMax's selection patterns); ``std=1.0`` gives the vLLM tests'
+operands. The attention check is the FlashAttention-style bound of the vLLM tests; the indexer check is MiniMax's.
 
 Packed layout (THD) shared by every function here:
 
@@ -79,8 +81,14 @@ def sparse_attention_forward_reference(
     softmax_scale: float,
     block_size: int = BLOCK_SIZE,
     chunk_tokens: int = _REF_CHUNK_TOKENS,
+    upcast: bool = True,
 ):
-    """FP32 MSA attention forward. Returns ``(o [T_q, H_q, D] in q.dtype, lse [T_q, H_q] fp32 natural log)``."""
+    """MSA attention forward. Returns ``(o [T_q, H_q, D], lse [T_q, H_q] fp32 natural log)``.
+
+    ``upcast`` computes in FP32 and returns FP32 ``o``. Without it the operands stay in ``q.dtype`` through the
+    scaled query, the scores, the softmax and the output, as a plain PyTorch implementation in that dtype would; its
+    error from the FP32 result sets the attention tolerance (:func:`check_sparse_attention_outputs`).
+    """
     t_q, h_q, d = q.shape
     h_kv = k.shape[1]
     if h_q % h_kv != 0:
@@ -90,7 +98,7 @@ def sparse_attention_forward_reference(
     _check_layout(t_q, cu_seqlens_q, cu_seqlens_k, fragment_indices)
     _, kv_start, _, pos = token_positions(cu_seqlens_q, cu_seqlens_k, fragment_indices)
 
-    o = torch.zeros((t_q, h_q, d), dtype=torch.float32, device=q.device)
+    o = torch.zeros((t_q, h_q, d), dtype=torch.float32 if upcast else q.dtype, device=q.device)
     lse = torch.full((t_q, h_q), float("-inf"), dtype=torch.float32, device=q.device)
     offs = torch.arange(block_size, device=q.device)
     # Chunks never span segments, so a token's arithmetic does not depend on its neighbours in the pack and the
@@ -109,52 +117,78 @@ def sparse_attention_forward_reference(
             key_rel = key_rel.reshape(end - start, num_slots * block_size)
             key_ok = valid_slot.repeat_interleave(block_size, dim=1) & (key_rel <= c_pos.unsqueeze(1))
             key_abs = (c_kv_start.unsqueeze(1) + key_rel).clamp(max=k.shape[0] - 1)
-            kk = k[key_abs, r].float()  # [C, K*BLK, D]
-            vv = v[key_abs, r].float()
-            qq = q[start:end, r * group : (r + 1) * group].float()  # [C, G, D]
-            s = torch.einsum("cgd,cnd->cgn", qq, kk) * softmax_scale
+            kk = k[key_abs, r]  # [C, K*BLK, D]
+            vv = v[key_abs, r]
+            qq = q[start:end, r * group : (r + 1) * group]  # [C, G, D]
+            if upcast:
+                s = torch.einsum("cgd,cnd->cgn", qq.float(), kk.float()) * softmax_scale
+            else:
+                s = torch.einsum("cgd,cnd->cgn", qq * softmax_scale, kk)
             s = s.masked_fill(~key_ok.unsqueeze(1), float("-inf"))
-            row_lse = torch.logsumexp(s, dim=2)  # [C, G]
-            live = torch.isfinite(row_lse)
-            p = torch.exp(s - torch.where(live, row_lse, torch.zeros_like(row_lse)).unsqueeze(2))
-            p = torch.where(live.unsqueeze(2), p, torch.zeros_like(p))
-            o[start:end, r * group : (r + 1) * group] = torch.einsum("cgn,cnd->cgd", p, vv)
+            row_lse = torch.logsumexp(s.float(), dim=2)  # [C, G]
+            live = torch.isfinite(row_lse).unsqueeze(2)
+            if upcast:
+                p = torch.exp(s - torch.where(live, row_lse.unsqueeze(2), torch.zeros_like(s)))
+                p = torch.where(live, p, torch.zeros_like(p))
+                o[start:end, r * group : (r + 1) * group] = torch.einsum("cgn,cnd->cgd", p, vv.float())
+            else:
+                p = torch.softmax(torch.where(live, s, torch.zeros_like(s)), dim=2)
+                p = torch.where(live, p, torch.zeros_like(p))
+                o[start:end, r * group : (r + 1) * group] = torch.einsum("cgn,cnd->cgd", p, vv)
             lse[start:end, r * group : (r + 1) * group] = row_lse
-    return o.to(q.dtype), lse
+    return o, lse
 
 
-def check_sparse_attention_outputs(
-    ref_outputs: dict,
-    user_outputs: dict,
-    *,
-    o_rel_l2: float = 6e-3,
-    o_row_rel: float = 3e-2,
-    lse_atol: float = 2e-3,
-) -> dict:
-    """Compare attention outputs: global and per-row relative error on ``o``, absolute error on finite ``lse``,
-    exact zeros / ``-inf`` on rows without visible keys."""
+def attention_reference(inputs: dict) -> dict:
+    """The references :func:`check_sparse_attention_outputs` takes, for inputs of :func:`generate_attention_inputs`:
+    FP32 ``o`` and ``lse``, and ``o_lowp``, the same computation in the operands' dtype."""
+    args = [inputs[name] for name in ("q", "k", "v", "block_ids", "cu_seqlens_q", "cu_seqlens_k", "fragment_indices", "softmax_scale")]
+    o, lse = sparse_attention_forward_reference(*args)
+    o_lowp, _ = sparse_attention_forward_reference(*args, upcast=False)
+    return {"o": o, "o_lowp": o_lowp, "lse": lse}
+
+
+def check_sparse_attention_outputs(ref_outputs: dict, user_outputs: dict, *, lse_tol: float = 1e-3) -> dict:
+    """Compare attention outputs with the references of :func:`attention_reference`.
+
+    ``o``: the largest error from the FP32 reference may be at most twice that of the same computation in the
+    operands' dtype, plus an FP32 rounding floor (the FlashAttention / vLLM test bound). The tensor-wide maximum is
+    set by the rows with few keys, whose outputs are largest, so the same bound is also applied to every row's error
+    relative to the row's largest output. Rows without a visible key must be exactly 0. ``lse``:
+    ``|err| <= lse_tol * (1 + |ref|)`` on live rows, and exactly the reference's rows are ``-inf``. The relative L2
+    error of ``o`` is reported, not gated.
+    """
     ref_o = ref_outputs["o"].float()
+    lowp_o = ref_outputs["o_lowp"].float()
     usr_o = user_outputs["o"].float()
     ref_lse = ref_outputs["lse"].float()
     usr_lse = user_outputs["lse"].float()
     result = {}
 
+    def _max(t):
+        return t.abs().max().item() if t.numel() else 0.0
+
     if not torch.isfinite(usr_o).all():
         result["o"] = {"passed": False, "metadata": {"message": "o contains NaN or infinity"}}
     else:
         dead = ~torch.isfinite(ref_lse)  # [T, H]
-        diff = usr_o - ref_o
-        rel_l2 = (diff.norm() / ref_o.norm().clamp(min=1e-12)).item()
-        row_err = diff.norm(dim=2) / ref_o.norm(dim=2).clamp(min=1e-3)
-        row_err = torch.where(dead, torch.zeros_like(row_err), row_err)
-        worst_row = row_err.max().item() if row_err.numel() else 0.0
+        kernel_err = _max(usr_o - ref_o)
+        lowp_err = _max(lowp_o - ref_o)
+        floor = 2 * _max((ref_o + 0.3 - 0.3) - ref_o)
+        bound = 2 * lowp_err + floor
+        row_scale = ref_o.abs().amax(dim=2)
+        scaled = ~dead & (row_scale > 0)
+        row_kernel = _max(((usr_o - ref_o).abs().amax(dim=2) / row_scale)[scaled])
+        row_lowp = _max(((lowp_o - ref_o).abs().amax(dim=2) / row_scale)[scaled])
+        row_bound = 2 * row_lowp + 2 * torch.finfo(torch.float32).eps
+        rel_l2 = ((usr_o - ref_o).norm() / ref_o.norm().clamp(min=1e-12)).item()
         dead_nonzero = int((usr_o.abs().amax(dim=2) > 0)[dead].sum().item()) if dead.any() else 0
-        ok = rel_l2 <= o_rel_l2 and worst_row <= o_row_rel and dead_nonzero == 0
         result["o"] = {
-            "passed": bool(ok),
+            "passed": bool(kernel_err <= bound and row_kernel <= row_bound and dead_nonzero == 0),
             "metadata": {
-                "message": f"rel_l2={rel_l2:.3e} (<= {o_rel_l2}), worst_row_rel={worst_row:.3e} (<= {o_row_rel}), " f"nonzero_dead_rows={dead_nonzero}",
-                "max_absolute_error": diff.abs().max().item() if diff.numel() else 0.0,
+                "message": f"max_abs_err={kernel_err:.3e} (<= {bound:.3e} = 2 x {lowp_err:.3e} + {floor:.1e}), "
+                f"max_row_err={row_kernel:.3e} (<= {row_bound:.3e}), rel_l2={rel_l2:.3e}, nonzero_dead_rows={dead_nonzero}",
+                "max_absolute_error": kernel_err,
             },
         }
 
@@ -167,11 +201,11 @@ def check_sparse_attention_outputs(
         result["lse"] = {"passed": False, "metadata": {"message": f"{mism} rows disagree on -inf (empty rows)"}}
     else:
         live = ~ref_dead
-        err = (usr_lse - ref_lse).abs()[live]
-        worst = err.max().item() if err.numel() else 0.0
+        excess = ((usr_lse - ref_lse).abs() - lse_tol * (1 + ref_lse.abs()))[live]
+        worst = _max((usr_lse - ref_lse)[live])
         result["lse"] = {
-            "passed": bool(worst <= lse_atol),
-            "metadata": {"message": f"max_abs_err={worst:.3e} (<= {lse_atol})", "max_absolute_error": worst},
+            "passed": bool(excess.numel() == 0 or excess.max().item() <= 0),
+            "metadata": {"message": f"max_abs_err={worst:.3e} (atol = rtol = {lse_tol})", "max_absolute_error": worst},
         }
     return result
 
@@ -211,6 +245,42 @@ def _select_blocks(block_score: torch.Tensor, pos: torch.Tensor, top_k: int, blo
     return sel, out
 
 
+def _indexer_scores(qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, softmax_scale, block_size, chunk_tokens):
+    """Yield ``(start, end, pos, s, block_score)`` per chunk of query tokens of one segment: FP32 scaled scores
+    ``s [C, H, nb * block_size]`` with invisible keys at ``-inf`` and ``block_score [C, H, nb]``, their block maxima."""
+    _check_layout(qi.shape[0], cu_seqlens_q, cu_seqlens_k, fragment_indices)
+    _, kv_start, kv_len, pos = token_positions(cu_seqlens_q, cu_seqlens_k, fragment_indices)
+    h_idx = qi.shape[1]
+    ki2 = ki[:, 0].float()
+    cu_q = cu_seqlens_q.long().tolist()
+    for b in range(len(cu_q) - 1):
+        q0, q1 = cu_q[b], cu_q[b + 1]
+        if q1 == q0:
+            continue
+        ks, kl = int(kv_start[q0]), int(kv_len[q0])
+        n_blocks = (kl + block_size - 1) // block_size
+        if n_blocks == 0:
+            continue
+        keys = ki2[ks : ks + kl]
+        key_pos = torch.arange(n_blocks * block_size, device=qi.device)
+        # Bound the [C, H, keys] score tile to about 2**26 elements for long documents.
+        step = max(16, min(chunk_tokens, (1 << 26) // max(1, h_idx * n_blocks * block_size)))
+        for start in range(q0, q1, step):
+            end = min(start + step, q1)
+            c_pos = pos[start:end]
+            s = torch.einsum("chd,nd->chn", qi[start:end].float(), keys) * softmax_scale
+            s = torch.nn.functional.pad(s, (0, n_blocks * block_size - kl), value=float("-inf"))
+            s = s.masked_fill(~(key_pos.unsqueeze(0) <= c_pos.unsqueeze(1)).unsqueeze(1), float("-inf"))
+            yield start, end, c_pos, s, s.view(end - start, h_idx, n_blocks, block_size).amax(dim=3)
+
+
+def _selected_lse(s: torch.Tensor, sel: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Natural-log sum of ``exp(s)`` over the keys of the blocks in ``sel [C, H, K]`` (``-1`` selects nothing)."""
+    blk = torch.arange(s.shape[2] // block_size, device=s.device)
+    in_sel = (sel.unsqueeze(3) == blk.view(1, 1, 1, -1)).any(dim=2)
+    return torch.logsumexp(s.masked_fill(~in_sel.repeat_interleave(block_size, dim=2), float("-inf")), dim=2)
+
+
 @torch.no_grad()
 def indexer_forward_reference(
     qi: torch.Tensor,
@@ -234,44 +304,13 @@ def indexer_forward_reference(
     the visible keys of the selected blocks.
     """
     t_q, h_idx, _ = qi.shape
-    _check_layout(t_q, cu_seqlens_q, cu_seqlens_k, fragment_indices)
-    seg, kv_start, kv_len, pos = token_positions(cu_seqlens_q, cu_seqlens_k, fragment_indices)
-    device = qi.device
-    block_ids = torch.full((h_idx, t_q, top_k), -1, dtype=torch.int32, device=device)
-    lse = torch.full((t_q, h_idx), float("-inf"), dtype=torch.float32, device=device)
-    ki2 = ki[:, 0].float()
-
-    cu_q = cu_seqlens_q.long().tolist()
-    for b in range(len(cu_q) - 1):
-        q0, q1 = cu_q[b], cu_q[b + 1]
-        if q1 == q0:
-            continue
-        ks = int(kv_start[q0])
-        kl = int(kv_len[q0])
-        n_blocks = (kl + block_size - 1) // block_size
-        if n_blocks == 0:
-            continue
-        keys = ki2[ks : ks + kl]  # [kl, D]
-        key_pos = torch.arange(n_blocks * block_size, device=device)
-        # Bound the [C, H, keys] score tile to about 2**26 elements for long documents.
-        step = max(16, min(chunk_tokens, (1 << 26) // max(1, h_idx * n_blocks * block_size)))
-        for start in range(q0, q1, step):
-            end = min(start + step, q1)
-            c_pos = pos[start:end]  # [C]
-            qq = qi[start:end].float()  # [C, H, D]
-            s = torch.einsum("chd,nd->chn", qq, keys) * softmax_scale  # [C, H, kl]
-            s = torch.nn.functional.pad(s, (0, n_blocks * block_size - kl), value=float("-inf"))
-            visible = key_pos.unsqueeze(0) <= c_pos.unsqueeze(1)  # [C, nk]
-            s = s.masked_fill(~visible.unsqueeze(1), float("-inf"))
-            block_score = s.view(end - start, h_idx, n_blocks, block_size).amax(dim=3)  # [C, H, nb]
-            sel, out = _select_blocks(block_score, c_pos, top_k, block_size)
-            block_ids[:, start:end] = out.permute(1, 0, 2).to(torch.int32)
-            # Selected-set LSE.
-            blk = torch.arange(n_blocks, device=device)
-            in_sel = (sel.unsqueeze(3) == blk.view(1, 1, 1, -1)).any(dim=2)  # [C, H, nb]; -1 matches nothing
-            key_sel = in_sel.repeat_interleave(block_size, dim=2)
-            s_sel = s.masked_fill(~key_sel, float("-inf"))
-            lse[start:end] = torch.logsumexp(s_sel, dim=2)
+    block_ids = torch.full((h_idx, t_q, top_k), -1, dtype=torch.int32, device=qi.device)
+    lse = torch.full((t_q, h_idx), float("-inf"), dtype=torch.float32, device=qi.device)
+    args = (qi, ki, cu_seqlens_q, cu_seqlens_k, fragment_indices, softmax_scale, block_size, chunk_tokens)
+    for start, end, c_pos, s, block_score in _indexer_scores(*args):
+        sel, out = _select_blocks(block_score, c_pos, top_k, block_size)
+        block_ids[:, start:end] = out.permute(1, 0, 2).to(torch.int32)
+        lse[start:end] = _selected_lse(s, sel, block_size)
     return block_ids, lse
 
 
@@ -292,71 +331,82 @@ def top_k_forward_reference(
     return out.permute(1, 0, 2).to(torch.int32).contiguous()
 
 
+@torch.no_grad()
 def check_indexer_outputs(
-    ref_outputs: dict,
+    inputs: dict,
     user_outputs: dict,
     *,
-    max_mismatch_ratio: float = 1e-3,
-    lse_atol: float = 2e-3,
+    top_k: int = TOP_K,
+    block_size: int = BLOCK_SIZE,
+    score_slack: float = 5e-3,
+    lse_tol: float = 2e-3,
 ) -> dict:
-    """Compare indexer outputs as sets per row.
+    """Check ``indexer_forward`` outputs (``block_ids``, ``lse``) for :func:`generate_indexer_inputs` inputs, with
+    the criterion of the MiniMax msa_v1 tests.
 
-    A row matches when its sorted ids equal the reference. Near-ties in fp32 block scores may swap one selected
-    block, so up to ``max_mismatch_ratio`` of the live rows may differ, by exactly one id each, provided every row
-    keeps the reference's own block and id count and has no duplicates. ``indexer_lse`` is compared on matching
-    rows only.
+    ``block_ids``: each row lists ``min(visible blocks, top_k)`` distinct ids in ascending order, then ``-1``; the
+    last id is the own block; and where more than ``top_k`` blocks are visible, every selected earlier block scores
+    at least the ``(top_k - 1)``-th best earlier score minus ``score_slack`` (scaled-score units), so near-ties may
+    go either way. ``lse``: within ``lse_tol * (1 + |ref|)`` of the FP32 LSE over the row's own selection, and
+    ``-inf`` exactly on rows without visible keys. Rows whose selection differs from the reference are reported.
     """
-    ref_ids = ref_outputs["block_ids"].long()
-    usr_ids = user_outputs["block_ids"].long()
-    big = 1 << 30
-    ref_sorted = torch.sort(torch.where(ref_ids < 0, torch.full_like(ref_ids, big), ref_ids), dim=2).values
-    usr_sorted = torch.sort(torch.where(usr_ids < 0, torch.full_like(usr_ids, big), usr_ids), dim=2).values
-    count_ok = torch.equal((ref_ids >= 0).sum(dim=2), (usr_ids >= 0).sum(dim=2))
-    dup = (usr_sorted[:, :, 1:] == usr_sorted[:, :, :-1]) & (usr_sorted[:, :, 1:] != big)
-    own_ref = torch.where(ref_ids >= 0, ref_ids, torch.full_like(ref_ids, -1)).amax(dim=2)
-    own_present = ((usr_ids == own_ref.unsqueeze(2)) | (own_ref < 0).unsqueeze(2)).any(dim=2)
-    row_match = (ref_sorted == usr_sorted).all(dim=2)
-    differing = (ref_sorted.unsqueeze(3) == usr_sorted.unsqueeze(2)).any(dim=3)
-    n_diff = ((~differing) & (ref_sorted != big)).sum(dim=2)
-    live_rows = int((own_ref >= 0).sum().item())
-    mismatch = int((~row_match).sum().item())
-    # The selected ids of a row come first and -1 fills the rest.
-    gap = ((usr_ids[:, :, 1:] >= 0) & (usr_ids[:, :, :-1] < 0)).any()
-    ok_ids = (
-        not bool(gap)
-        and count_ok
-        and not bool(dup.any())
-        and bool(own_present.all())
-        and bool((n_diff <= 1).all())
-        and mismatch <= max(2, int(max_mismatch_ratio * live_rows))
-    )
-    result = {
+    usr_ids = user_outputs["block_ids"]
+    usr_lse = user_outputs["lse"].float()
+    structural = below_threshold = differing = lse_bad = 0
+    worst = 0.0
+    slot = torch.arange(top_k, device=usr_ids.device)
+    _, _, _, pos = token_positions(inputs["cu_seqlens_q"], inputs["cu_seqlens_k"], inputs["fragment_indices"])
+    visible = torch.where(pos >= 0, torch.div(pos, block_size, rounding_mode="floor") + 1, 0)
+    count = visible.clamp(max=top_k)
+    # Rows outside every scored chunk (empty key ranges) select nothing.
+    covered = torch.zeros_like(pos, dtype=torch.bool)
+    args = [inputs[n] for n in ("qi", "ki", "cu_seqlens_q", "cu_seqlens_k", "fragment_indices", "softmax_scale")]
+    for start, end, c_pos, s, block_score in _indexer_scores(*args, block_size, _REF_CHUNK_TOKENS):
+        covered[start:end] = True
+        ids = usr_ids[:, start:end].permute(1, 0, 2).long()  # [C, H, K]
+        c_vis = visible[start:end].view(-1, 1, 1)
+        c_cnt = count[start:end].view(-1, 1, 1)
+        valid = slot.view(1, 1, -1) < c_cnt
+        bad = ((ids >= 0) != valid) | (valid & (ids >= c_vis))
+        bad[:, :, 1:] |= valid[:, :, 1:] & (ids[:, :, 1:] <= ids[:, :, :-1])
+        last = torch.gather(ids, 2, (c_cnt - 1).clamp(min=0).expand(-1, ids.shape[1], 1))
+        bad[:, :, :1] |= (c_cnt > 0) & (last != c_vis - 1)
+        bad_row = bad.any(dim=2)
+        structural += int(bad_row.sum().item())
+        safe = ids.clamp(min=0, max=block_score.shape[2] - 1)
+        long_row = (c_vis > top_k).squeeze(2)
+        if bool(long_row.any()):
+            local = (c_vis - 1).expand(-1, ids.shape[1], 1)
+            earlier = block_score.scatter(2, local, float("-inf"))
+            threshold = torch.topk(earlier, top_k - 1, dim=2).values[:, :, -1]
+            chosen = torch.gather(block_score, 2, safe).masked_fill(~valid | (ids == local), float("inf"))
+            low = long_row & (chosen.amin(dim=2) < threshold - score_slack) & ~bad_row
+            below_threshold += int(low.sum().item())
+        _, ref = _select_blocks(block_score, c_pos, top_k, block_size)
+        differing += int((ref != ids).any(dim=2).sum().item())
+        ref_lse = _selected_lse(s, torch.where(valid, ids, -1), block_size)
+        u = usr_lse[start:end]
+        live = torch.isfinite(ref_lse)
+        err = (u - ref_lse).abs().masked_fill(~live, 0.0)
+        lse_bad += int(((live & ~(err <= lse_tol * (1 + ref_lse.abs()))) | (~live & ~torch.isneginf(u))).sum().item())
+        worst = max(worst, err.max().item() if err.numel() else 0.0)
+    rest = ~covered
+    structural += int((usr_ids[:, rest] != -1).any(dim=2).sum().item())
+    lse_bad += int((~torch.isneginf(usr_lse[rest])).sum().item())
+    rows = usr_ids.shape[0] * usr_ids.shape[1]
+    return {
         "block_ids": {
-            "passed": bool(ok_ids),
+            "passed": structural == 0 and below_threshold == 0,
             "metadata": {
-                "message": f"mismatched_rows={mismatch}/{live_rows}, counts_equal={count_ok}, duplicates={int(dup.sum())}, "
-                f"minus_one_before_id={bool(gap)}, "
-                f"own_block_missing={int((~own_present).sum())}, max_ids_differing={int(n_diff.max()) if n_diff.numel() else 0}"
+                "message": f"malformed_rows={structural}, rows_below_threshold={below_threshold} (slack {score_slack}), "
+                f"rows_differing_from_reference={differing}/{rows}"
             },
-        }
+        },
+        "lse": {
+            "passed": lse_bad == 0,
+            "metadata": {"message": f"bad_rows={lse_bad}, max_abs_err={worst:.3e} (atol = rtol = {lse_tol})", "max_absolute_error": worst},
+        },
     }
-    ref_lse = ref_outputs["indexer_lse"].float()
-    usr_lse = user_outputs["indexer_lse"].float()
-    match_rows = row_match.transpose(0, 1)  # [T, H]
-    ref_dead = ~torch.isfinite(ref_lse)
-    if torch.isnan(usr_lse).any() or torch.isposinf(usr_lse).any():
-        result["indexer_lse"] = {"passed": False, "metadata": {"message": "indexer_lse contains NaN or +inf"}}
-    elif not torch.equal(ref_dead & match_rows, torch.isneginf(usr_lse) & match_rows):
-        result["indexer_lse"] = {"passed": False, "metadata": {"message": "rows disagree on -inf"}}
-    else:
-        sel = match_rows & ~ref_dead
-        err = (usr_lse - ref_lse).abs()[sel]
-        worst = err.max().item() if err.numel() else 0.0
-        result["indexer_lse"] = {
-            "passed": bool(worst <= lse_atol),
-            "metadata": {"message": f"max_abs_err={worst:.3e} (<= {lse_atol})", "max_absolute_error": worst},
-        }
-    return result
 
 
 def same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -417,96 +467,204 @@ def build_layout(docs=None, cp_docs=None, device="cuda"):
     return to(cu_q), to(cu_k), to(frag), max(q_lens, default=0), max(kv_lens, default=0)
 
 
+# Four rank layouts (``cp_docs`` of :func:`build_layout`) of MiniMax's 192K-token, 16-way context-parallel training
+# cases, named by case id and rank: two long documents, one 190K document in 12 fragments, a mix of six documents, and
+# 33 short documents.
+MINIMAX_CP16_LAYOUTS = {
+    "case0_rank0": [
+        [169984, [[8192, 9216], [16384, 17408], [38912, 40960], [70656, 72704], [103424, 105472], [136192, 138240], [168960, 169984]]],
+        [8850, [[7826, 8850]]],
+    ],
+    "case17_rank1": [
+        [
+            190186,
+            [
+                [746, 1770],
+                [25322, 26346],
+                [28394, 29418],
+                [58090, 59114],
+                [61162, 62186],
+                [90858, 91882],
+                [93930, 94954],
+                [123626, 124650],
+                [126698, 127722],
+                [156394, 157418],
+                [159466, 160490],
+                [189162, 190186],
+            ],
+        ]
+    ],
+    "case97_rank0": [
+        [18432, [[0, 1024], [5120, 6144], [10240, 12288], [17408, 18432]]],
+        [18458, [[17434, 18458]]],
+        [34434, [[24278, 25302], [33494, 34434]]],
+        [46164, [[0, 84], [20564, 21588], [45140, 46164]]],
+        [28408, [[27384, 28408]]],
+        [6974, [[5950, 6974]]],
+    ],
+    "case16_rank0": [
+        [420, [[292, 420]]],
+        [896, [[0, 896]]],
+        [1544, [[654, 1544]]],
+        [134, [[0, 134]]],
+        [1281, [[257, 1281]]],
+        [741, [[17, 741]]],
+        [300, [[0, 300]]],
+        [1105, [[793, 1105]]],
+        [263, [[0, 263]]],
+        [86, [[0, 86]]],
+        [363, [[0, 363]]],
+        [637, [[622, 637]]],
+        [195, [[0, 195]]],
+        [202, [[0, 202]]],
+        [172, [[0, 172]]],
+        [366, [[0, 366]]],
+        [74, [[0, 74]]],
+        [13287, [[12263, 13287]]],
+        [1682, [[1335, 1682]]],
+        [114, [[0, 114]]],
+        [372, [[0, 372]]],
+        [150, [[0, 150]]],
+        [41, [[0, 41]]],
+        [1897, [[873, 1897]]],
+        [492, [[67, 492]]],
+        [256, [[0, 256]]],
+        [343, [[0, 343]]],
+        [1061, [[561, 1061]]],
+        [524, [[0, 524]]],
+        [570, [[492, 570]]],
+        [374, [[0, 374]]],
+        [104, [[0, 104]]],
+        [468, [[0, 468]]],
+    ],
+}
+
+
+def _coprime_step(n: torch.Tensor) -> torch.Tensor:
+    """Per element of ``n >= 1``: the first of 127, 61, 31, 17, 13, 7, 5, 3, 1 coprime with it."""
+    step = torch.ones_like(n)
+    for candidate in (3, 5, 7, 13, 17, 31, 61, 127):
+        step = torch.where(torch.gcd(n, torch.full_like(n, candidate)) == 1, torch.full_like(n, candidate), step)
+    return step
+
+
+def _block0_local_fill(pattern: str, local: torch.Tensor, token: torch.Tensor, head: int, seed: int, n_fill: int) -> torch.Tensor:
+    """MiniMax's ``b0p99_local_*`` earlier blocks for rows with ``local > n_fill``: ``[C, n_fill]``.
+
+    Block 0 for every token except one in 100 (``(token * 73 + seed) % 100 == 0``), then the first valid blocks of a
+    candidate list: ``b0p99_local_recent`` walks back from ``local - 1``; ``b0p99_local_hot{N}`` lists the hot blocks
+    ``1..N`` and then a per-(token, head) permutation of ``[N + 1, local]`` with a coprime stride, which moves by 16
+    positions from one token to the next (``b0p99_local_spread`` is ``N = 0``). MiniMax draws the permutation over a
+    batch-wide pool; here each row's pool ends at its own block.
+    """
+    device = local.device
+    if pattern == "b0p99_local_recent":
+        cand = local.unsqueeze(1) - 1 - torch.arange(n_fill + 3, device=device)
+        ok = cand > 0
+    else:
+        hot = 0 if pattern == "b0p99_local_spread" else int(pattern.removeprefix("b0p99_local_hot"))
+        if not 0 <= hot <= n_fill - 1:
+            raise ValueError(f"unknown pattern {pattern!r}")
+        hot_ids = torch.arange(1, hot + 1, device=device).expand(local.numel(), -1)
+        size = (local - hot).clamp(min=1)
+        slot = torch.arange(n_fill + 2, device=device)
+        base = (token * 16 + head * 37) % size
+        tail = hot + 1 + (base.unsqueeze(1) + slot * _coprime_step(size).unsqueeze(1)) % size.unsqueeze(1)
+        cand = torch.cat([hot_ids, tail], dim=1)
+        ok = torch.cat([hot_ids < local.unsqueeze(1), slot < size.unsqueeze(1)], dim=1) & (cand > 0)
+    ok &= cand != local.unsqueeze(1)
+    order = torch.arange(cand.shape[1], device=device) + (~ok) * (2 * cand.shape[1])
+    fill = torch.gather(cand, 1, torch.topk(order, n_fill, dim=1, largest=False, sorted=True).indices)
+    with_block0 = torch.cat([torch.zeros_like(fill[:, :1]), fill[:, :-1]], dim=1)
+    return torch.where((((token * 73 + seed) % 100) != 0).unsqueeze(1), with_block0, fill)
+
+
+SELECTION_PATTERNS = (
+    "recent",
+    "first",
+    "evenly_spaced",
+    "b0p99_local_recent",
+    "b0p99_local_spread",
+    "b0p99_local_hot4",
+    "random",
+)
+"""The selection patterns of :func:`generate_block_ids`; ``b0p99_local_hot{N}`` takes any ``N`` in ``0..14``."""
+
+
 def generate_block_ids(
     cu_seqlens_q: torch.Tensor,
     cu_seqlens_k: torch.Tensor,
     fragment_indices: torch.Tensor,
     num_kv_heads: int,
     *,
-    pattern: str = "b0_local_hot",
+    pattern: str = "recent",
     top_k: int = TOP_K,
     block_size: int = BLOCK_SIZE,
-    p_block0: float = 0.99,
-    n_hot: int = 4,
-    coherence: float = 0.9,
     pad_anywhere: bool = False,
     dead_row_ratio: float = 0.0,
     seed: int = 0,
 ) -> torch.Tensor:
-    """Synthetic selections ``[H_kv, T_q, top_k]`` int32 that obey the MSA rule: the own block is always selected,
-    every other id is an earlier block, ids are distinct, and a row with fewer than ``top_k`` visible blocks selects
-    all of them. Slot order is random; ``-1`` fills the tail (anywhere with ``pad_anywhere``).
+    """Selections ``[H_kv, T_q, top_k]`` int32 that obey the MSA rule: each row holds the token's own block
+    ``local = pos // block_size`` and ``top_k - 1`` distinct earlier blocks, or every visible block when there are
+    at most ``top_k``. Slot order is random; ``-1`` fills the tail (anywhere with ``pad_anywhere``).
 
-    Patterns rank the earlier blocks of each row:
+    The patterns follow the MiniMax msa_v1 tests (``token`` is the row's index in the pack):
 
-    * ``recent``: the most recent blocks (neighbouring tokens share almost everything).
-    * ``b0_local_hot``: block 0 with probability ``p_block0``, ``n_hot`` hot blocks per (segment, head), and a
-      random tail shared by runs of consecutive tokens (mean run length ``1 / (1 - coherence)``).
-    * ``spread``: block 0 and hot blocks as above, the tail drawn independently per token.
-    * ``random``: every earlier block equally likely, independently per token.
+    * ``recent``: the ``top_k - 1`` most recent earlier blocks (MiniMax's training selection).
+    * ``first``: blocks ``0 .. top_k - 2`` (MiniMax's ``make_causal_topk``).
+    * ``evenly_spaced``: ``floor(j * local / (top_k - 1))`` for ``j < top_k - 1`` (MiniMax's inference selection).
+    * ``b0p99_local_recent``, ``b0p99_local_spread``, ``b0p99_local_hot{N}``: MiniMax's block-0 patterns, see
+      :func:`_block0_local_fill`. Neighbouring tokens share block 0 and the hot blocks and little else.
+    * ``random``: ``top_k - 1`` earlier blocks drawn uniformly per (token, head), as in the vLLM tests.
 
     ``dead_row_ratio`` empties that fraction of rows (all ``-1``) to exercise rows without visible keys.
     """
     device = cu_seqlens_q.device
     gen = torch.Generator(device=device).manual_seed(int(seed))
-    seg, _, _, pos = token_positions(cu_seqlens_q, cu_seqlens_k, fragment_indices)
+    _, _, _, pos = token_positions(cu_seqlens_q, cu_seqlens_k, fragment_indices)
     t_q = pos.numel()
-    own = torch.div(pos.clamp(min=0), block_size, rounding_mode="floor")
-    n_blk = int(own.max().item()) + 1 if t_q else 1
-    blk = torch.arange(n_blk, device=device)
+    local = torch.div(pos.clamp(min=0), block_size, rounding_mode="floor")
+    n_blk = int(local.max().item()) + 1 if t_q else 1
+    n_fill = top_k - 1
+    slot = torch.arange(n_fill, device=device)
 
     def rand(*shape):
         return torch.rand(shape, generator=gen, device=device)
 
     out = torch.full((num_kv_heads, t_q, top_k), -1, dtype=torch.int32, device=device)
-    n_seg = int(seg.max().item()) + 1 if t_q else 0
-    # Runs of consecutive tokens share a tail (coherence); run boundaries are drawn once for all heads.
-    new_run = rand(t_q) >= coherence
-    if t_q:
-        new_run[0] = True
-        new_run[1:] |= seg[1:] != seg[:-1]
-    run_id = torch.cumsum(new_run.long(), dim=0) - 1
-    n_runs = int(run_id[-1].item()) + 1 if t_q else 0
     chunk = 2048
     for r in range(num_kv_heads):
-        hot_score = rand(max(n_seg, 1), n_blk)
-        hot_rank = torch.argsort(torch.argsort(-hot_score, dim=1), dim=1)  # rank of each block within a segment
-        run_prio = rand(max(n_runs, 1), n_blk)
         for start in range(0, t_q, chunk):
             end = min(start + chunk, t_q)
-            c_own = own[start:end]
-            c_seg = seg[start:end]
-            earlier = blk.unsqueeze(0) < c_own.unsqueeze(1)  # [C, nb]
+            c_local = local[start:end]
+            token = torch.arange(start, end, device=device)
+            long_row = (c_local > n_fill).unsqueeze(1)
             if pattern == "recent":
-                prio = blk.float().unsqueeze(0).expand(end - start, -1).clone()
-            elif pattern in ("b0_local_hot", "spread"):
-                tail = run_prio[run_id[start:end]] if pattern == "b0_local_hot" else rand(end - start, n_blk)
-                prio = tail.clone()
-                prio += (hot_rank[c_seg] < n_hot).float() * 2.0
-                take_b0 = (rand(end - start) < p_block0).float()
-                prio[:, 0] += take_b0 * 4.0
+                fill = c_local.unsqueeze(1) - 1 - slot
+            elif pattern == "first":
+                fill = slot.expand(end - start, -1)
+            elif pattern == "evenly_spaced":
+                fill = torch.div(slot * c_local.unsqueeze(1), n_fill, rounding_mode="floor")
             elif pattern == "random":
-                prio = rand(end - start, n_blk)
+                keys = rand(end - start, n_blk).masked_fill(torch.arange(n_blk, device=device) >= c_local.unsqueeze(1), 2.0)
+                fill = torch.topk(keys, min(n_fill, n_blk), dim=1, largest=False).indices
+                fill = torch.nn.functional.pad(fill, (0, n_fill - fill.shape[1]), value=-1)
+            elif pattern.startswith("b0p99_local_"):
+                fill = _block0_local_fill(pattern, c_local, token, r, int(seed), n_fill)
             else:
                 raise ValueError(f"unknown pattern {pattern!r}")
-            prio = prio.masked_fill(~earlier, float("-inf"))
-            n_pick = min(top_k - 1, n_blk)
-            top = torch.topk(prio, n_pick, dim=1)
-            picked = torch.where(torch.isfinite(top.values), top.indices, torch.full_like(top.indices, -1))
-            row = torch.cat([picked, c_own.unsqueeze(1)], dim=1)  # [C, <=top_k]
+            fill = torch.where(long_row, fill, torch.where(slot < c_local.unsqueeze(1), slot, -1))
+            row = torch.cat([fill, c_local.unsqueeze(1)], dim=1)
             row = torch.where((pos[start:end] >= 0).unsqueeze(1), row, torch.full_like(row, -1))
-            full = torch.full((end - start, top_k), -1, dtype=torch.long, device=device)
-            full[:, : row.shape[1]] = row
             # Valid ids first in random order, -1 after (or shuffled in with pad_anywhere).
             key = rand(end - start, top_k)
             if not pad_anywhere:
-                key = key + (full < 0).float() * 2.0
-            perm = torch.argsort(key, dim=1)
-            full = torch.gather(full, 1, perm)
+                key = key + (row < 0).float() * 2.0
+            row = torch.gather(row, 1, torch.argsort(key, dim=1))
             if dead_row_ratio > 0:
                 dead = rand(end - start) < dead_row_ratio
-                full = torch.where(dead.unsqueeze(1), torch.full_like(full, -1), full)
-            out[r, start:end] = full.to(torch.int32)
+                row = torch.where(dead.unsqueeze(1), torch.full_like(row, -1), row)
+            out[r, start:end] = row.to(torch.int32)
     return out
 
 
@@ -518,19 +676,21 @@ def generate_attention_inputs(
     *,
     docs=None,
     cp_docs=None,
-    pattern: str = "b0_local_hot",
-    q_std: float = 1.5,
+    pattern: str = "recent",
+    std: float = 0.2,
     **pattern_kwargs,
 ) -> dict:
-    """Inputs of one ``sparse_attention_forward`` call over the layout of :func:`build_layout`."""
+    """Inputs of one ``sparse_attention_forward`` call over the layout of :func:`build_layout`: ``q``, ``k``, ``v``
+    drawn from N(0, ``std``) in BF16 (0.2 in the MiniMax tests, 1.0 in the vLLM tests) and ``block_ids`` from
+    :func:`generate_block_ids`."""
     h_q, h_kv, d = int(num_q_heads), int(num_kv_heads), HEAD_DIM
     cu_q, cu_k, frag, max_q, max_k = build_layout(docs=docs, cp_docs=cp_docs, device=device)
     t_q = int(cu_q[-1])
     t_k = int(cu_k[-1])
     gen = torch.Generator(device=device).manual_seed(int(seed))
-    q = (torch.randn((t_q, h_q, d), generator=gen, device=device) * q_std).to(torch.bfloat16)
-    k = torch.randn((t_k, h_kv, d), generator=gen, device=device).to(torch.bfloat16)
-    v = torch.randn((t_k, h_kv, d), generator=gen, device=device).to(torch.bfloat16)
+    q = (torch.randn((t_q, h_q, d), generator=gen, device=device) * std).to(torch.bfloat16)
+    k = (torch.randn((t_k, h_kv, d), generator=gen, device=device) * std).to(torch.bfloat16)
+    v = (torch.randn((t_k, h_kv, d), generator=gen, device=device) * std).to(torch.bfloat16)
     block_ids = generate_block_ids(cu_q, cu_k, frag, h_kv, pattern=pattern, seed=seed + 1, **pattern_kwargs)
     return {
         "q": q,
@@ -553,16 +713,17 @@ def generate_indexer_inputs(
     *,
     docs=None,
     cp_docs=None,
-    q_std: float = 1.0,
+    std: float = 0.2,
 ) -> dict:
-    """Inputs of one ``indexer_forward`` call with ``num_heads`` index heads over the layout of :func:`build_layout`."""
+    """Inputs of one ``indexer_forward`` call with ``num_heads`` index heads over the layout of :func:`build_layout`:
+    ``qi`` and ``ki`` drawn from N(0, ``std``) in BF16."""
     h_idx, d = int(num_heads), INDEX_HEAD_DIM
     cu_q, cu_k, frag, max_q, max_k = build_layout(docs=docs, cp_docs=cp_docs, device=device)
     t_q = int(cu_q[-1])
     t_k = int(cu_k[-1])
     gen = torch.Generator(device=device).manual_seed(int(seed))
-    qi = torch.randn((t_q, h_idx, d), generator=gen, device=device) * q_std
-    ki = torch.randn((t_k, 1, d), generator=gen, device=device)
+    qi = torch.randn((t_q, h_idx, d), generator=gen, device=device) * std
+    ki = torch.randn((t_k, 1, d), generator=gen, device=device) * std
     return {
         "qi": qi.to(torch.bfloat16),
         "ki": ki.to(torch.bfloat16),
