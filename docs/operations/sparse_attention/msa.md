@@ -70,7 +70,8 @@ Attention walks each group of 8 consecutive tokens over the union of the blocks
 they selected, so a block that several of them share loads once. When
 neighbouring tokens barely share their selections, that union grows to many
 blocks per group; a block that few of a group's tokens selected but many groups
-of a 128-token window did is then computed key-outer instead: one tile per block
+of a 128-token window did is then computed key-outer instead (for tokens that
+see at least 48 blocks, positions 6144 and up): one tile per block
 and up to 8 of the (token, block) pairs that selected it, each pair's partial
 result (BF16 output, sum of exponentials) kept in a scratch pool and merged into
 the token's result. The choice reads only the document's own selections, so the

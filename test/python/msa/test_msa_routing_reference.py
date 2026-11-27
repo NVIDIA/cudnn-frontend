@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from msa.msa_reference import BLOCK_SIZE, build_layout, generate_block_ids, token_positions
-from msa.msa_routing_reference import ALPHA, BETA, GROUP_TOKENS, MAX_USERS, MIN_DIVERTED, WINDOW_GROUPS, plan_routing
+from msa.msa_routing_reference import ALPHA, BETA, GROUP_TOKENS, MAX_USERS, MIN_BOUND, MIN_DIVERTED, WINDOW_GROUPS, plan_routing
 
 SCALE = 128**-0.5
 
@@ -37,7 +37,7 @@ def _brute_force(ids, cu_q, cu_k, frag, scale):
                     bound = max(0, int(pos[toks[0]])) // BLOCK_SIZE
                     for blk in set().union(*(sel[t] for t in toks)):
                         users = [t for t in toks if blk in sel[t]]
-                        if len(users) <= MAX_USERS and blk < bound and scale > 0:
+                        if len(users) <= MAX_USERS and blk < bound and bound >= MIN_BOUND and scale > 0:
                             cand[(gi, blk)] = users
                 stats = {}
                 for (gi, blk), users in cand.items():
@@ -66,11 +66,11 @@ def _as_dict(plan):
 
 
 CASES = {
-    "b0p99_local_spread": dict(pattern="b0p99_local_spread", docs=[6000]),
-    "random_pack": dict(pattern="random", docs=[700, 1, 129, 3000]),
-    "b0p99_local_hot4_cp": dict(pattern="b0p99_local_hot4", cp_docs=[[9000, [[1, 130], [3000, 3001], [4500, 9000]]]]),
-    "random_dead_rows": dict(pattern="random", docs=[5000], pad_anywhere=True, dead_row_ratio=0.1),
-    "recent": dict(pattern="recent", docs=[5000]),
+    "b0p99_local_spread": dict(pattern="b0p99_local_spread", docs=[10000]),
+    "random_pack": dict(pattern="random", docs=[700, 1, 129, 9500]),
+    "b0p99_local_hot4_cp": dict(pattern="b0p99_local_hot4", cp_docs=[[12000, [[1, 130], [3000, 3001], [8500, 12000]]]]),
+    "random_dead_rows": dict(pattern="random", docs=[10000], pad_anywhere=True, dead_row_ratio=0.1),
+    "recent": dict(pattern="recent", docs=[10000]),
 }
 
 
@@ -106,8 +106,16 @@ def test_low_sharing_selections_divert_and_high_sharing_ones_do_not():
 
 
 @pytest.mark.L0
+def test_groups_that_see_few_blocks_divert_nothing():
+    """Below position MIN_BOUND * 128 a group's union is a large part of what it can see: it keeps every block."""
+    plan = plan_routing(*_inputs("random", docs=[16384]), SCALE)
+    tokens = (plan.diverted[:, :, 0] >= 0).nonzero()[:, 1]
+    assert tokens.numel() and int(tokens.min()) >= MIN_BOUND * BLOCK_SIZE
+
+
+@pytest.mark.L0
 def test_nonpositive_scale_diverts_nothing():
-    inputs = _inputs("random", docs=[6000])
+    inputs = _inputs("random", docs=[10000])
     for scale in (0.0, -SCALE):
         plan = plan_routing(*inputs, scale)
         assert not plan.tiles and torch.equal(plan.union_before, plan.union_after)
@@ -115,7 +123,7 @@ def test_nonpositive_scale_diverts_nothing():
 
 @pytest.mark.L0
 def test_duplicate_ids_count_once():
-    ids, cu_q, cu_k, frag = _inputs("random", docs=[6000])
+    ids, cu_q, cu_k, frag = _inputs("random", docs=[10000])
     duplicated = ids.clone()
     duplicated[:, :, 15] = torch.where(ids[:, :, 15] >= 0, ids[:, :, 0], ids[:, :, 15])
     reference = ids.clone()
@@ -126,7 +134,7 @@ def test_duplicate_ids_count_once():
 
 @pytest.mark.L0
 def test_routing_of_a_document_does_not_depend_on_the_pack():
-    docs = [3000, 129, 4096]
+    docs = [9000, 129, 10000]
     ids, cu_q, cu_k, frag = _inputs("random", docs=docs)
     packed = plan_routing(ids, cu_q, cu_k, frag, SCALE)
     start = 0

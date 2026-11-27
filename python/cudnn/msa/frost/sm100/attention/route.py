@@ -7,7 +7,9 @@ union walk for key-outer gather tiles.
 One planner CTA per (window, KV head) holds its 16 groups' union schedules in shared memory and applies the rule:
 
 * A union block is a candidate of its group when at most 2 of the group's tokens selected it and it lies before the
-  own block of the group's first token, so all its keys are visible to every token of the group.
+  own block of the group's first token, so all its keys are visible to every token of the group, and that token sees
+  at least 48 blocks (position 6144): below that a group's union is a large part of what it can see, and the union
+  walk is the cheaper schedule.
 * The window counts, per candidate block, the groups where it is a candidate (``users``) and their tokens that
   selected it (``n``), and diverts it when ``20 * users >= 32 * ceil(n / 8) + 5 * n``: one union step per group
   against 1.6 steps per gather tile of up to 8 tokens and 0.25 per partial result.
@@ -40,6 +42,10 @@ from .common import _TILE, _TOKENS, _WINDOW_GROUPS, _WINDOW_TOKENS
 from .schedule import _COUNT_WORD, _MASK_BITS, _MEMBERS, _SLOTS
 
 _MAX_USERS = 2
+
+
+# A group's blocks are candidates only once its first token sees this many blocks (module docstring).
+_MIN_BOUND = 48
 
 
 _MIN_DIVERTED = 2
@@ -176,7 +182,7 @@ def _field_sum(fields):
 
 @cute.jit
 def _candidate(block, members, bound, scale):
-    return (cute.arch.popc(Uint32(members)) <= _MAX_USERS) & (block < bound) & (scale > cutlass.Float32(0.0))
+    return (cute.arch.popc(Uint32(members)) <= _MAX_USERS) & (block < bound) & (bound >= _MIN_BOUND) & (scale > cutlass.Float32(0.0))
 
 
 @cute.jit

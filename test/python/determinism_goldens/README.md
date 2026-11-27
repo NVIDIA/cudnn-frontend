@@ -7,27 +7,28 @@ This report holds test coverage, measured results, and failure diagnostics.
 ### MiniMax Sparse Attention forward, key-outer blocks (2026-11-27)
 
 `sparse_attention_forward` now computes blocks that few tokens of an 8-token group but many groups of a 128-token
-window selected key-outer, merging per-(token, block) partial results into the rows. New cases cover that path; each
-asserts through the routing oracle (`msa/msa_routing_reference.py`) that its inputs divert blocks.
+window selected key-outer (for groups from position 6,144 on), merging per-(token, block) partial results into the
+rows. New cases cover that path; each asserts through the routing oracle (`msa/msa_routing_reference.py`) that its
+inputs divert blocks.
 
 | Check | Cases | Coverage |
 | --- | ---: | --- |
-| Batch invariance, diverted | 1 | MiniMax-style uniform `random` selections in a pack of 700, 9,000, 129 and 3,000 tokens plus the fragmented document, alone, reordered, duplicated, and with the long document's last windows and the fragmented document's late fragment in one pool chunk |
-| Neighbour isolation, diverted | 1 | The 9,000-token document fixed, its neighbours' data replaced, at two positions |
+| Batch invariance, diverted | 1 | Uniform `random` selections in a pack of 700, 11,000, 129 and 3,000 tokens plus a 12,000-token document in three fragments (the last from position 9,000), alone, reordered, duplicated, and with the long document's last windows and the late fragment in one pool chunk |
+| Neighbour isolation, diverted | 1 | The 11,000-token document fixed, its neighbours' data replaced, at two positions |
 | Long pack, diverted | 1 | 16k + 3 x 4k + 640 tokens of `random` selections against each document's standalone call |
 | Chunk invariance | 1 | The partial-result pool's chunk patched to 1, 3 and 16 windows: same bytes |
-| Warm refill stress, gather | 1 | 16k `random` tokens: the gather's tile ring refilled about 200 times per CTA per launch; 3,000 warm and 3,000 poisoned launches |
+| Warm refill stress, gather | 1 | 24k `random` tokens: the gather's tile ring refilled about 450 times per CTA per launch; 3,000 warm and 3,000 poisoned launches |
 
 The diverted batch-invariance case was seen failing on a build whose block table ignores the document (blocks of two
 documents in one chunk share items). Goldens are unchanged: the golden inputs divert nothing.
 
-Run at frontend `9cd4d345a` on the parts and software of the section below:
+Run with these kernels and tests on the parts and software of the section below:
 
 | Selection | cc 10.0 (B200) | cc 10.3 (B300) |
 | --- | --- | --- |
 | The strict goldens check (all 28 cases) | **28 passed** | **28 passed** |
-| The MSA tests plus `core/test_import_boundaries.py` and `core/frost/test_frost_kernel_name_prefix.py` (L0 and L1), cu13 DSL | **254 passed** | **254 passed** |
-| The MSA tests (L0 and L1) on the cu12 DSL flavor (CUDA 12.9), cold caches | **210 passed** | **210 passed** |
+| The MSA tests plus `core/test_import_boundaries.py` and `core/frost/test_frost_kernel_name_prefix.py` (L0 and L1), cu13 DSL | **255 passed** | **255 passed** |
+| The MSA tests (L0 and L1) on the cu12 DSL flavor (CUDA 12.9), cold caches | **211 passed** | **211 passed** |
 
 ### MiniMax Sparse Attention forward (2026-11-26)
 

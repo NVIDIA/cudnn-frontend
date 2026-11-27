@@ -16,7 +16,8 @@ Definitions, per segment and KV head (``block_ids`` and positions as in ``msa_re
 * A token's selection is its ids in ``[0, pos // 128]`` (``pos >= 0``), each id once.
 * A block is a candidate in a group when at most ``MAX_USERS`` of the group's tokens selected it and it lies before
   the own block of the group's first token (``block < pos_first // 128``), so every key of it is visible to every
-  token of the group and no token's own block is ever a candidate.
+  token of the group and no token's own block is ever a candidate, and that token sees at least ``MIN_BOUND`` blocks
+  (``pos_first // 128 >= MIN_BOUND``).
 * A block is diverted in a window when ``20 * users >= 32 * ceil(n / 8) + 5 * n``, with ``users`` the window's groups
   where it is a candidate and ``n`` their tokens that selected it: keeping it costs one union step per group, diverting
   it ``ALPHA = 1.6`` steps per gather tile and ``BETA = 0.25`` steps per partial result written and merged.
@@ -38,6 +39,7 @@ from msa.msa_reference import BLOCK_SIZE, token_positions
 GROUP_TOKENS = 8
 WINDOW_GROUPS = 16
 MAX_USERS = 2
+MIN_BOUND = 48
 MIN_DIVERTED = 2
 ALPHA = 1.6
 BETA = 0.25
@@ -122,7 +124,7 @@ def plan_routing(
                 union_before[r, g_global] = torch.bincount(e_grp, minlength=n_local)
                 first_pos = pos[torch.arange(n_local) * GROUP_TOKENS]
                 bound = torch.div(first_pos.clamp(min=0), BLOCK_SIZE, rounding_mode="floor")
-                cand = (users_in_group <= MAX_USERS) & (e_blk < bound[e_grp]) & (softmax_scale > 0)
+                cand = (users_in_group <= MAX_USERS) & (e_blk < bound[e_grp]) & (bound[e_grp] >= MIN_BOUND) & (softmax_scale > 0)
                 users = torch.bincount(e_blk[cand], minlength=span)
                 n = torch.bincount(e_blk[cand], weights=users_in_group[cand].double(), minlength=span).long()
                 chosen = cand & divert(users, n)[e_blk]

@@ -107,14 +107,14 @@ def test_forward_matches_reference_sweep(case):
 # gather tiles and merges their partial results. The routing oracle confirms that each case diverts (or, for a
 # non-positive scale, that it does not).
 DIVERTED_CASES = {
-    "random_8k": (64, 4, dict(docs=[8192], pattern="random"), True),
-    "b0p99_local_spread_8k": (64, 4, dict(docs=[8192], pattern="b0p99_local_spread"), True),
-    "b0p99_local_hot4_8k": (64, 4, dict(docs=[8192], pattern="b0p99_local_hot4"), True),
-    "dead_rows_random": (64, 4, dict(docs=[6000, 3000], pattern="random", pad_anywhere=True, dead_row_ratio=0.05), True),
-    "cp_late_fragments_random": (64, 4, dict(cp_docs=[[12000, [[0, 300], [6000, 6500], [9000, 12000]]], [700, [[0, 700]]]], pattern="random"), True),
-    "hkv_1_random": (16, 1, dict(docs=[8192], pattern="random"), True),
-    "hkv_8_random": (128, 8, dict(docs=[6000], pattern="random"), True),
-    "negative_scale_random": (64, 4, dict(docs=[8192], pattern="random", scale=-0.05), False),
+    "random_12k": (64, 4, dict(docs=[12288], pattern="random"), True),
+    "b0p99_local_spread_12k": (64, 4, dict(docs=[12288], pattern="b0p99_local_spread"), True),
+    "b0p99_local_hot4_12k": (64, 4, dict(docs=[12288], pattern="b0p99_local_hot4"), True),
+    "dead_rows_random": (64, 4, dict(docs=[11000, 3000], pattern="random", pad_anywhere=True, dead_row_ratio=0.05), True),
+    "cp_late_fragments_random": (64, 4, dict(cp_docs=[[14000, [[0, 300], [6000, 6500], [10000, 14000]]], [700, [[0, 700]]]], pattern="random"), True),
+    "hkv_1_random": (16, 1, dict(docs=[12288], pattern="random"), True),
+    "hkv_8_random": (128, 8, dict(docs=[10000], pattern="random"), True),
+    "negative_scale_random": (64, 4, dict(docs=[12288], pattern="random", scale=-0.05), False),
 }
 
 

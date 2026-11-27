@@ -124,10 +124,12 @@ class _TopK:
 OPS = [pytest.param(_Attention, id="attention-fprop"), pytest.param(_Indexer, id="indexer-fprop"), pytest.param(_TopK, id="top_k-fprop")]
 
 # Selections that neighbouring tokens barely share: the attention moves most of these blocks from its query-outer walk
-# to key-outer gather tiles and merges their partial results. Each such case asserts through the routing oracle that it
-# diverts. Document 1 of DIVERTED_DOCS is the long one.
+# to key-outer gather tiles and merges their partial results (from position 6144 on). Each such case asserts through
+# the routing oracle that it diverts. Document 1 of DIVERTED_DOCS is the long one; the CP document's last fragment
+# starts past position 6144.
 DIVERTED = dict(pattern="random")
-DIVERTED_DOCS = [700, 9000, 129, 3000]
+DIVERTED_DOCS = [700, 11000, 129, 3000]
+DIVERTED_CP_DOCS = [[12000, [[1, 130], [6000, 6001], [9000, 12000]]]]
 REGIMES = [pytest.param(param.values[0], {}, id=param.id) for param in OPS] + [pytest.param(_Attention, DIVERTED, id="attention-fprop-diverted")]
 
 
@@ -170,7 +172,7 @@ def test_replay(op, layout):
 def test_batch_invariance(op, regime):
     """Each document keeps its bytes alone, reordered, duplicated and packed with the CP document."""
     inp = op.inputs(SEED, docs=DIVERTED_DOCS if regime else DOCS, **regime)
-    cp = op.inputs(SEED + 1, cp_docs=CP_DOCS, **regime)
+    cp = op.inputs(SEED + 1, cp_docs=DIVERTED_CP_DOCS if regime else CP_DOCS, **regime)
     if regime:
         assert _diverted_pairs(inp) > 0 and _diverted_pairs(cp) > 0
     documents = _documents(op, inp) + _documents(op, cp)
@@ -284,11 +286,11 @@ def test_attention_warm_stress():
 @pytest.mark.L0
 def test_attention_gather_warm_stress():
     """The gather tiles' ring entries are refilled once the epilogue released them, and a tile buffer's statistics once
-    the epilogue read them (Rule 11): 16k tokens whose neighbours barely share blocks give each gather CTA hundreds of
+    the epilogue read them (Rule 11): 24k tokens whose neighbours barely share blocks give each gather CTA hundreds of
     tiles per launch."""
     from warm_stress import StressCase, assert_warm_stress
 
-    inp = _Attention.inputs(SEED, docs=[16384], **DIVERTED)
+    inp = _Attention.inputs(SEED, docs=[24576], **DIVERTED)
     sms = torch.cuda.get_device_properties(inp["q"].device).multi_processor_count
     tiles = _diverted_pairs(inp) // 8
     out = torch.empty_like(inp["q"])
@@ -316,7 +318,7 @@ def test_attention_gather_warm_stress():
     refills = tiles // sms - 32 * chunks
     assert refills > 100, refills
     assert_warm_stress(
-        StressCase("MSA attention forward, gather tiles, 16k tokens", launch, {"out": out, "lse": lse}, thread_blocks=sms, refills_per_launch=refills)
+        StressCase("MSA attention forward, gather tiles, 24k tokens", launch, {"out": out, "lse": lse}, thread_blocks=sms, refills_per_launch=refills)
     )
 
 
