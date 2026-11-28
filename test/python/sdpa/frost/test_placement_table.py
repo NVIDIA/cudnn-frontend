@@ -1483,8 +1483,9 @@ def test_a100_sxm_dense_prefill_entries_lead_only_their_classes():
 
 @pytest.mark.L0
 def test_sm107_f16_borrows_the_transferred_studies():
-    """Study f16_transfer_rubin_20261127: a Rubin f16 graph answers from its bf16 twin's entry exactly when that entry's study is in the
-    Rubin f16 transfer (the MTP / decode studies); prefill, window and the other studies keep f16 on the hand rules."""
+    """Studies f16_transfer_rubin_20261127 and rubin_f16_prefill_20261127: a Rubin f16 graph answers from its bf16 twin's entry exactly
+    when that entry's study is in the Rubin f16 transfer (the MTP / decode and prefill studies) and its class is not excluded (nonpaged
+    THD at d128 / d192 x 128); the window, sink, wide-head and non-causal dense studies keep f16 on the hand rules."""
     row = "sdpa_fwd_prefill_sm107"
     base, studies = pt.DTYPE_TRANSFERS[(row, "f16")]
     assert base == "bf16" and studies
@@ -1494,18 +1495,21 @@ def test_sm107_f16_borrows_the_transferred_studies():
             continue
         twin = key[:2] + ("f16",) + key[3:]
         assert twin not in pt.TABLE, key  # f16 answers only through the transfer
-        assert (pt._class_entry(twin) is entry) == (entry.study in studies), key
+        excluded = (key[3], key[5]) in pt.DTYPE_TRANSFER_EXCLUDED.get((row, "f16"), frozenset())
+        assert (pt._class_entry(twin) is entry) == (entry.study in studies and not excluded), key
         borrowed |= {entry.study} & studies
     assert borrowed == set(studies)  # every transferred study still has entries
-    assert not {"sm107_thd_prefill_20261111", "sm107_paged_prefill_20261109", "sm107_window_gaps_20261118"} & studies
+    assert {"sm107_thd_prefill_20261111", "sm107_paged_prefill_20261109", "rubin_paged_unpacked_waves_20261128"} <= studies
+    kept = {"sm107_window_gaps_20261118", "sm107_paged_d64_sink_v2_20261117", "sm107_dense_d128_nc_mha_v2_20261117", "sm107_paged_wide_gaps_20261118"}
+    assert not kept & studies
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("heads", [(32, 8), (32, 32)], ids=["gqa", "mha"])
 def test_sm107_paged_prefill_entries_lead_their_classes(heads):
     """Study sm107_paged_prefill_20261109 (Rubin, FlashInfer's paged path): D192/V128 leads on the 128-key tile from 512 KV
-    tokens and always off it; D256 leads everywhere. D128 belongs to the D128 studies; f16, a window, a
-    mask-free D192 graph and another part keep the hand rules."""
+    tokens and always off it; D256 leads everywhere. D128 belongs to the D128 studies; f16 borrows these entries
+    (rubin_f16_prefill_20261127); a window, a mask-free D192 graph and another part keep the hand rules."""
     row = "sdpa_fwd_prefill_sm107"
     h_q, h_kv = heads
 
@@ -1525,7 +1529,8 @@ def test_sm107_paged_prefill_entries_lead_their_classes(heads):
         assert pt.matched_entry(row, paged(d=(256, 256), s_kv=s_kv)).study == "sm107_paged_prefill_20261109"
     d128 = "sm107_thd_prefill_20261111" if h_q != h_kv else "rubin_paged_unpacked_waves_20261128"  # unpacked MHA keys `prefill_one_q_tile`
     assert pt.matched_entry(row, paged(d=(128, 128))).study == d128
-    assert pt.lookup(row, paged(dtype=cudnn.data_type.HALF)) is None
+    assert pt.lookup(row, paged(dtype=cudnn.data_type.HALF)) is True
+    assert pt.lookup(row, paged(dtype=cudnn.data_type.HALF, s_kv=384)) is False  # f16 answers like bf16 on both sides of the threshold
     assert pt.lookup(row, paged(window_left=128)) is None
     assert pt.lookup(row, paged(causal=False, bottom_right=False)) is None
     assert pt.lookup(row, paged(device_cc=(10, 3))) is None  # no transfer names this study
@@ -2106,7 +2111,13 @@ def test_sm107_thd_prefill_bounded_declarations_follow_the_study():
     assert pt.lookup(row, _fi_ragged((128, 128), 32, 8, s_q=65536)) is None
     exact = _fi_ragged((256, 256), 32, 8, b=4, s_q=96, s_kv=4000, total=384, shape_overrides=False)
     assert pt.class_key(row, exact)[5] == "thd" and pt.matched_entry(row, exact).study == "sm107_thd_te_prefill_20261122"
-    assert pt.lookup(row, _fi_ragged((256, 256), 32, 8, dtype=cudnn.data_type.HALF)) is None
+    half = _fi_ragged((256, 256), 32, 8, dtype=cudnn.data_type.HALF)  # f16 borrows the study (rubin_f16_prefill_20261127)
+    assert pt.lookup(row, half) is True and pt.matched_entry(row, half).study == study
+    assert pt.lookup(row, _fi_ragged((128, 128), 32, 8, dtype=cudnn.data_type.HALF)) is None  # d128 / D192 nonpaged THD: hand rules
+    assert pt.lookup(row, _fi_ragged((192, 128), 32, 8, dtype=cudnn.data_type.HALF)) is None
+    te = dict(b=4, s_q=96, s_kv=4000, total=384, shape_overrides=False, dtype=cudnn.data_type.HALF)  # Transformer Engine's exact THD
+    assert pt.matched_entry(row, _fi_ragged((256, 256), 32, 8, **te)).study == "sm107_thd_te_prefill_20261122"
+    assert pt.matched_entry(row, _fi_ragged((128, 128), 32, 8, **te)) is None
 
 
 @pytest.mark.L0

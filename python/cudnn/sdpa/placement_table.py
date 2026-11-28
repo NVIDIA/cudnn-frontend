@@ -619,15 +619,38 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
         ),
     ),
     # study f16_transfer_rubin_20261127: Rubin f16 paged / dense MTP and decode timed against these studies' bf16 verdicts (208 SMs, a
-    # pre-registered 115-cell holdout): the 53 changed f16 cells ran 0.107 of the measured default, worst 1.031. f16 THD prefill is not
-    # transferred: a borrowed bf16 prefill entry lost 1.78x on an unpacked GQA3 cell.
+    # pre-registered 115-cell holdout): the 53 changed f16 cells ran 0.107 of the measured default, worst 1.031.
+    # study rubin_f16_prefill_20261127: Rubin f16 prefill (paged THD, ragged THD, dense chunks) timed against the bf16 verdicts of the
+    # prefill studies below, except the classes in DTYPE_TRANSFER_EXCLUDED.
     ("sdpa_fwd_prefill_sm107", "f16"): (
         "bf16",
-        frozenset({"sm107_paged_mtp_20261110", "sm107_d128_paged_mtp_unpacked_20261118", "sm107_dense_decode_20261031"}),
+        frozenset(
+            {
+                "sm107_paged_mtp_20261110",
+                "sm107_d128_paged_mtp_unpacked_20261118",
+                "sm107_dense_decode_20261031",
+                "sm107_thd_prefill_20261111",
+                "sm107_paged_prefill_20261109",
+                "sm107_thd_te_prefill_20261122",
+                "sm107_thd_ragged_gqa_v2_20261122",
+                "dense_d128_split_key_bw_20261123",
+                "rubin_paged_unpacked_bands_20261128",
+                "rubin_paged_unpacked_waves_20261128",
+            }
+        ),
     ),
 }
 """A dtype with no study of its own may borrow another dtype's entries on a row, study by study, once a transfer check timed
 those studies' classes in it."""
+
+DTYPE_TRANSFER_EXCLUDED: Dict[Tuple[str, str], FrozenSet[Tuple[Tuple[int, int], str]]] = {
+    # study rubin_f16_prefill_20261127: the borrowed bf16 verdicts lost on Rubin f16 nonpaged THD at d128 / d192 x 128 (long caches past
+    # the measured range of sm107_thd_te_prefill_20261122, and FlashInfer's d128 / d192 x 128 declarations); these keep the hand rules.
+    ("sdpa_fwd_prefill_sm107", "f16"): frozenset(
+        (dims, layout) for dims in ((128, 128), (192, 128)) for layout in ("thd", "thd_ragged", "thd_bounded", "thd_ragged_bounded")
+    ),
+}
+"""(dims, layout) classes a transfer leaves to the hand rules although their study is transferred."""
 
 
 def _class_entry(key: Optional[Tuple]) -> Optional[Entry]:
@@ -635,7 +658,8 @@ def _class_entry(key: Optional[Tuple]) -> Optional[Entry]:
     if entry is None and key is not None and (key[0], key[2]) in DTYPE_TRANSFERS:
         base, studies = DTYPE_TRANSFERS[(key[0], key[2])]
         borrowed = _measured_entry(key[:2] + (base,) + key[3:])
-        entry = borrowed if borrowed is not None and borrowed.study in studies else None
+        excluded = (key[3], key[5]) in DTYPE_TRANSFER_EXCLUDED.get((key[0], key[2]), frozenset())
+        entry = borrowed if borrowed is not None and borrowed.study in studies and not excluded else None
     return entry
 
 

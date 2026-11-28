@@ -805,13 +805,13 @@ def _q_tiles(facts) -> int:
 
 
 def _sm107_dense_chunk(facts) -> bool:
-    """Rubin dense bf16 causal bottom-right chunk (S_q < S_kv, no THD, page, sink or window) that leads at any launch size (module
+    """Rubin dense bf16 / f16 causal bottom-right chunk (S_q < S_kv, no THD, page, sink or window) that leads at any launch size (module
     docstring): d64; d128 GQA within one Q tile; d256 over a cache of at least SM107_DENSE_D256_CHUNK_MIN_KV_PER_Q x S_q."""
     if not (
         facts.device_cc == (10, 7)
         and not (facts.thd or facts.has_paged_kv or facts.has_sink or facts.right_band_widening)
         and facts.window_left is None
-        and facts.dtype == cudnn.data_type.BFLOAT16
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and facts.causal
         and facts.bottom_right
         and 1 <= facts.b <= SM107_DENSE_CHUNK_MAX_B
@@ -1150,12 +1150,12 @@ def _sm107_dense_d256_decode_leads(caps: Capabilities, facts) -> Optional[bool]:
 
 
 def _sm107_paged_gqa_prefill(facts) -> bool:
-    """Rubin paged bf16 d128 GQA prefill, page 16, head-major in-page K (module docstring): GQA 4 / 8 / 16 bottom-right
+    """Rubin paged bf16 / f16 d128 GQA prefill, page 16, head-major in-page K (module docstring): GQA 4 / 8 / 16 bottom-right
     chunks on exact or bounded (``shape_overrides``) declarations, and on full causal squares."""
     group = facts.h_q // facts.h_kv if facts.h_kv and facts.h_q % facts.h_kv == 0 else 0
     common = (
         facts.has_paged_kv
-        and facts.dtype == cudnn.data_type.BFLOAT16
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and (facts.d_qk, facts.d_v) == (128, 128)
         and 1 <= facts.b <= SM107_PAGED_GQA_MAX_B
         and facts.page_size == 16
@@ -1245,11 +1245,15 @@ def _place_sm107_f16(caps: Capabilities, facts) -> str:
         elif facts.s_q > DECODE_SHAPED_MAX_S_Q:
             if flavor == (512, 512):
                 return LEAD  # d512 and its d320-d448 envelope: 0.08-0.67
-            d128 = (facts.d_qk, facts.d_v) == (128, 128) and facts.dtype == cudnn.data_type.BFLOAT16 and facts.s_q >= SM107_D128_CHUNKED_MIN_S_Q
+            d128 = (
+                (facts.d_qk, facts.d_v) == (128, 128)
+                and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
+                and facts.s_q >= SM107_D128_CHUNKED_MIN_S_Q
+            )
             max_tiles = SM107_D128_CHUNKED_MAX_Q_TILES if d128 else CHUNKED_MAX_Q_TILES
             long_d256 = (
                 (facts.d_qk, facts.d_v) == (256, 256)
-                and facts.dtype == cudnn.data_type.BFLOAT16
+                and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
                 and facts.causal
                 and facts.h_q != facts.h_kv
                 and facts.s_q >= SM107_D256_LONG_CHUNK_MIN_S_Q
