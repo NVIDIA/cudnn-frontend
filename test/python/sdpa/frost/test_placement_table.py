@@ -589,6 +589,29 @@ def test_sm80_paged_wide_head_verify_follows_its_study(s_kv):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("s_kv", [131072, 131073], ids=["on_tile", "off_tile"])
+def test_sm80_paged_d64_sink_verify_follows_its_study(s_kv):
+    """Study sm80_d64_verify_place_20261128 (A100): d64 paged verify (S_q 5-16) with a sink over the whole cache, which the row splits,
+    leads at every launch size. Verify without a sink keeps its entries, and a windowed sink graph keeps its own class."""
+    row = "sdpa_fwd_prefill_sm80"
+    study = "sm80_d64_verify_place_20261128"
+
+    def verify(**over):
+        base = dict(b=1, h_q=8, h_kv=1, s_q=8, s_kv=s_kv, d_qk=64, d_v=64, causal=True, bottom_right=True, has_sink=True)
+        base.update(device_cc=(8, 0), page_size=16, padded=True)
+        base.update(over)
+        return _facts(**base)
+
+    for b, h_q, h_kv, s_q in ((1, 8, 1, 5), (1, 64, 8, 16), (128, 64, 8, 8), (16, 40, 8, 12)):
+        f = verify(b=b, h_q=h_q, h_kv=h_kv, s_q=s_q)
+        assert pt.class_key(row, f)[4] == "verify"
+        assert pt.lookup(row, f) is True and pt.matched_entry(row, f).study == study, (b, h_q, h_kv, s_q)
+    assert pt.matched_entry(row, verify(has_sink=False)).study != study
+    windowed = pt.matched_entry(row, verify(window_left=128))
+    assert windowed is None or windowed.study != study
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("window_left", [None, 128], ids=["causal", "window"])
 @pytest.mark.parametrize("s_kv", [131072, 131071], ids=["on_tile", "off_tile"])
 def test_sm80_paged_d64_sink_mtp_follows_its_study(window_left, s_kv):
