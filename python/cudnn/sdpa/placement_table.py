@@ -1792,6 +1792,15 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "causal_br", True, "gqa", True): Entry(
         "always", None, "sm80_d64_verify_place_20261128"
     ),
+    # study sm80_d128_decode_place_20261128 v2 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43; the row's paged decode split model; full and
+    # ragged batches): d128 paged MHA MTP had no entry and trailed; FROST leads up to 2^7.45 parallel tiles (train 401 changed cells at
+    # 0.568-0.586, holdout at fresh head pairs 31 at 0.65, worst 1.005). GQA and MHA decode (S_q 1) did not move at fresh head pairs.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "mha", False): Entry(
+        "le", 7.453, "sm80_d128_decode_place_20261128", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "mha", True): Entry(
+        "le", 7.453, "sm80_d128_decode_place_20261128", "tiles"
+    ),
     # study sm80_d192_gqa_r5_20261112's D192/V128 GQA cells at s_q 8-16 now key the verify phase: 96 train cells (s_q 16) and the
     # holdout's s_q <= 16 cells all FROST-first (A100 80GB PCIe, cuDNN 9.29.0.18; the prefill-phase twins of these entries are #2499's)
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "verify", "dense", "causal_br", False, "gqa", False): Entry(

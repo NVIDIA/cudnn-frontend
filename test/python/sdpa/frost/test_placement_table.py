@@ -612,6 +612,32 @@ def test_sm80_paged_d64_sink_verify_follows_its_study(s_kv):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("s_kv", [32768, 32769], ids=["on_tile", "off_tile"])
+def test_sm80_paged_d128_mha_mtp_follows_its_study(s_kv):
+    """Study sm80_d128_decode_place_20261128 (A100): d128 paged MHA MTP (S_q 2-4) leads small launches and keeps the backend for large
+    ones, on and off the tile. MHA and GQA decode (S_q 1) do not take its entries."""
+    row = "sdpa_fwd_prefill_sm80"
+    study = "sm80_d128_decode_place_20261128"
+
+    def gen(**over):
+        base = dict(b=1, h_q=32, h_kv=32, s_q=2, s_kv=s_kv, d_qk=128, d_v=128, causal=True, bottom_right=True)
+        base.update(device_cc=(8, 0), page_size=16, padded=True)
+        base.update(over)
+        return _facts(**base)
+
+    for b, h, s_q in ((1, 32, 2), (2, 40, 4), (4, 16, 3)):
+        f = gen(b=b, h_q=h, h_kv=h, s_q=s_q)
+        assert pt.class_key(row, f)[4] == "mtp" and pt.class_key(row, f)[8] == "mha"
+        assert pt.lookup(row, f) is True and pt.matched_entry(row, f).study == study, (b, h, s_q)
+    for b, h in ((8, 32), (64, 12), (128, 40)):
+        f = gen(b=b, h_q=h, h_kv=h, s_q=4)
+        assert pt.lookup(row, f) is False and pt.matched_entry(row, f).study == study, (b, h)
+    for h_q, h_kv in ((32, 32), (32, 8)):
+        decode = pt.matched_entry(row, gen(h_q=h_q, h_kv=h_kv, s_q=1, causal=False, bottom_right=False))
+        assert decode is None or decode.study != study
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("window_left", [None, 128], ids=["causal", "window"])
 @pytest.mark.parametrize("s_kv", [131072, 131071], ids=["on_tile", "off_tile"])
 def test_sm80_paged_d64_sink_mtp_follows_its_study(window_left, s_kv):
