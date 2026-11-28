@@ -285,6 +285,12 @@ _SM120_SPLIT_KV_COMBINE_FLOOR = 0.1
 # holdout cells, no changed cell past 1.04 / 1.01 of today's choice. The 64-row tile keeps the shared model.
 _SM80_SPLIT_KV_CTA_COST = 3.0
 _SM80_SPLIT_KV_COMBINE_COST = 0.02
+# SM80 (A100, 108 SMs) paged half decode / MTP / verify up to _SM80_PAGED_DECODE_MAX_S_Q, d64 / d128, no window, with or without a sink
+# (_sm80_paged_decode_split): waves count two CTAs per SM, a CTA re-pays about one KV tile, and the combine is free. Fitted on a forced
+# split ladder 1-128 (study sm80_paged_decode_split_fit_20261128): regret 1.312 -> 1.011 on 558 train cells, 1.274 -> 1.022 on 63
+# holdout cells, 1.267 -> 1.005 on the A100 nightly's 114 shapes; no changed cell past 1.030 / 1.008 / 1.017 of the previous choice.
+_SM80_PAGED_DECODE_SPLIT = dict(ctas_per_sm=2, cta_cost=1.0, combine_cost=0.0, combine_floor=0.0, min_tiles=2)
+_SM80_PAGED_DECODE_MAX_S_Q = 8
 # SM90 (H200, 132 SMs) half decode without a window (_sm90_decode_split): the shared model with these constants in place of SM100's.
 # With no per-wave combine term, the floor prices every partial. Fitted on a forced split ladder (study sm90_decode_split_cal_20261123,
 # two timing passes): regret 1.080 -> 1.052 on 157 train cells and 1.099 -> 1.073 on 64 holdout cells, no changed cell past 1.027 /
@@ -388,6 +394,7 @@ def choose_split_kv(
     serial_combine_cost: float = _SPLIT_KV_SERIAL_COMBINE_COST,
     cta_cost: Optional[float] = None,
     combine_cost: Optional[float] = None,
+    ctas_per_sm: int = 1,
 ) -> int:
     """How many KV chunks to cut each Q tile into; 1 = do not split.
 
@@ -462,7 +469,10 @@ def choose_split_kv(
     split. It defaults to the split geometry, preserving the ordinary case.
 
     ``cta_cost`` / ``combine_cost`` replace CTA_COST / COMBINE_COST for a
-    machine fitted on its own (_SM80_SPLIT_KV_CTA_COST).
+    machine fitted on its own (_SM80_SPLIT_KV_CTA_COST). ``ctas_per_sm`` is how
+    many CTAs of the main kernel one SM runs at once in that fit: a wave holds
+    ``sm_count * ctas_per_sm`` of them (_SM80_PAGED_DECODE_SPLIT). The combine's
+    waves still count one block per SM.
 
     Returns 1 when there is nothing to split or nothing beats not splitting.
     ``candidates`` defaults to :func:`split_kv_candidates` for the device.
@@ -498,7 +508,7 @@ def choose_split_kv(
             continue
         launch = unsplit_launch if split == 1 else split_launch
         base_ctas = launch.q_tiles * launch.heads_q * batch * launch.ctas_per_tile
-        waves = _ceil_div(base_ctas * split, sm_count)
+        waves = _ceil_div(base_ctas * split, sm_count * max(1, ctas_per_sm))
         # No combine runs unsplit: the single-pass kernel writes O itself.
         combine = split * per_partial if split > 1 else 0.0
         cost = waves * (_ceil_div(launch.kv_tiles, split) + cta_cost) + combine
@@ -2790,9 +2800,25 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int]) -> 
         return dict(min_tiles=_SM120_SPLIT_KV_MIN_TILES, combine_floor=_SM120_SPLIT_KV_COMBINE_FLOOR)
     if _sm80_chunk_split(caps, facts, tile_m):
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
+    if _sm80_paged_decode_split(caps, facts):
+        return dict(_SM80_PAGED_DECODE_SPLIT)
     if _sm90_decode_split(caps, facts):
         return dict(cta_cost=_SM90_SPLIT_KV_CTA_COST, combine_cost=_SM90_SPLIT_KV_COMBINE_COST, combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR)
     return {}
+
+
+def _sm80_paged_decode_split(caps: Capabilities, facts) -> bool:
+    """The SM80 paged half decode domain whose split model counts two CTAs per SM (_SM80_PAGED_DECODE_SPLIT)."""
+    return (
+        caps.sm_hi == 80
+        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+        and facts.has_paged_kv
+        and not facts.thd
+        and facts.window_left is None
+        and facts.d_qk == facts.d_v
+        and facts.d_qk in (64, 128)
+        and facts.s_q <= _SM80_PAGED_DECODE_MAX_S_Q
+    )
 
 
 def _sm80_chunk_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
