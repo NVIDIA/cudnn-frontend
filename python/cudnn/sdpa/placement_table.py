@@ -583,9 +583,88 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
             }
         ),
     ),
+    # study sm89_part_transfer_20261129 (L40S 350 W, 142 SMs, cuDNN 9.24.0.43): bf16 and f16 graphs of the A100 nightly's rows whose
+    # verdict the transfer changes, timed against these studies' cc 8.0 verdicts (pre-registered holdout, scored once): 176 changed cells
+    # ran 0.322 of the FE default before, every shipped class at geomean <= 1.0 and worst <= 1.10. sm80_paged_d256_q1_v3_pcie_20261118 and
+    # sm80_thd_verify_d64_pcie_20261118 failed there; studies with no changed row to time stay cc 8.0 only. Study
+    # sm89_l4_generalization_20261129 re-timed the transfer on an L4 (58 SMs, 72 W): 170 changed cells at 0.358, worst 1.028;
+    # sm80_dense_d256_q1_v3_pcie_20261121 failed there (1.008) and is not transferred.
+    (8, 9): (
+        (8, 0),
+        frozenset(
+            {
+                "sm80_d192_gqa_r5_20261112",
+                "sm80_d512_decode_v3_pcie_20261121",
+                "sm80_d64_verify_place_20261128",
+                "sm80_decode_20261112",
+                "sm80_decode_gaps_20261117",
+                "sm80_dense_chunk_20261117",
+                "sm80_dense_d128_gqa_v4_split_20261117",
+                "sm80_dense_d128_split_key_v2_20261122",
+                "sm80_dense_prefill_20261031",
+                "sm80_dense_prefill_r4_20261101",
+                "sm80_gen_gaps_20261117",
+                "sm80_paged_d192x128_pcie_20261121",
+                "sm80_paged_d192x192_swa_pcie_20261124",
+                "sm80_paged_d192x192_v2_20261117",
+                "sm80_paged_d256_swa_v4_pcie_20261121",
+                "sm80_paged_d256_v7_pcie_20261118",
+                "sm80_paged_d64_ontile_pcie_20261118",
+                "sm80_paged_d64_swa_pcie_20261118",
+                "sm80_paged_mtp_sink_20261117",
+                "sm80_paged_wide_verify_20261117",
+                "sm80_paged_wide_verify_v2_20261117",
+                "sm80_paged_window_decode_pcie_20261118",
+                "sm80_prefill_gaps_20261117",
+                "sm80_sink_split_20261128",
+            }
+        ),
+    ),
+    # study sm86_part_transfer_20261129 (A10 150 W, 72 SMs, cuDNN 9.24.0.43), the same check: 176 changed cells at 0.270. The two d256 q1
+    # cost thresholds failed there. sm80_decode_20261112 failed on one class (PART_TRANSFER_HELD_BACK); its other 13 passed a fresh A10
+    # holdout (sm86_part_decode_v2_20261129): 36 changed cells at 0.112, worst 0.507.
+    (8, 6): (
+        (8, 0),
+        frozenset(
+            {
+                "sm80_d192_gqa_r5_20261112",
+                "sm80_d512_decode_v3_pcie_20261121",
+                "sm80_d64_verify_place_20261128",
+                "sm80_decode_20261112",
+                "sm80_decode_gaps_20261117",
+                "sm80_dense_chunk_20261117",
+                "sm80_dense_d128_gqa_v4_split_20261117",
+                "sm80_dense_d128_split_key_v2_20261122",
+                "sm80_dense_prefill_20261031",
+                "sm80_dense_prefill_r4_20261101",
+                "sm80_gen_gaps_20261117",
+                "sm80_paged_d192x128_pcie_20261121",
+                "sm80_paged_d192x192_swa_pcie_20261124",
+                "sm80_paged_d192x192_v2_20261117",
+                "sm80_paged_d256_swa_v4_pcie_20261121",
+                "sm80_paged_d256_v7_pcie_20261118",
+                "sm80_paged_d64_ontile_pcie_20261118",
+                "sm80_paged_d64_swa_pcie_20261118",
+                "sm80_paged_mtp_sink_20261117",
+                "sm80_paged_wide_verify_20261117",
+                "sm80_paged_wide_verify_v2_20261117",
+                "sm80_paged_window_decode_pcie_20261118",
+                "sm80_prefill_gaps_20261117",
+                "sm80_sink_split_20261128",
+                "sm80_thd_verify_d64_pcie_20261118",
+            }
+        ),
+    ),
 }
 """A part with no study of its own may borrow a measured part's entries, study by study, once a transfer check timed that
 study's classes on it."""
+
+
+PART_TRANSFER_HELD_BACK: Dict[Tuple[int, int], FrozenSet[Tuple]] = {
+    # sm86_part_transfer_20261129: sm80_decode_20261112's windowed d64 sink MTP class read 1.02 (worst 1.03) on A10.
+    (8, 6): frozenset({("sdpa_fwd_prefill_sm80", (64, 64), "mtp", "dense", "window", True, "gqa")}),
+}
+"""Classes (row, dims, phase, layout, mask, sink, group) a part keeps on the hand rules although their study is in its transfer."""
 
 
 HAND_RULE_SIDES: FrozenSet[Tuple] = frozenset({("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", False)})
@@ -610,7 +689,7 @@ def matched_entry(row: str, facts) -> Optional[Entry]:
     key = class_key(row, facts)
     entry = _class_entry(key)
     if entry is None and key is not None and key[4] == "verify":
-        entry = _class_entry(class_key(row, facts, verify=False))
+        entry = _class_entry(class_key(row, facts, verify=False), phase="verify")
     return entry
 
 
@@ -618,7 +697,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # study f16_transfer_ampere_hopper_20261129 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43): f16 twins of the A100 nightly's rows whose
     # verdict the transfer changes, up to three per class, timed against these studies' bf16 verdicts (pre-registered holdout, scored
     # once): 166 changed cells ran 0.236 of develop's FE default, worst 0.950, every class at geomean <= 1.0. The other SM80 studies had no
-    # changed nightly row to time and stay bf16 only.
+    # changed nightly row to time and stay bf16 only. sm80_dense_chunk_20261117 and sm80_dense_d128_split_key_v2_20261122 answer only in
+    # _OWN_DTYPE_UNTIMED's classes (study f16_untimed_sm80_20261129).
     ("sdpa_fwd_prefill_sm80", "f16"): (
         "bf16",
         frozenset(
@@ -628,6 +708,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm80_d64_verify_place_20261128",
                 "sm80_decode_20261112",
                 "sm80_decode_gaps_20261117",
+                "sm80_dense_chunk_20261117",
+                "sm80_dense_d128_split_key_v2_20261122",
                 "sm80_dense_d256_q1_v3_pcie_20261121",
                 "sm80_dense_prefill_20261031",
                 "sm80_dense_prefill_r4_20261101",
@@ -706,13 +788,23 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
             }
         ),
     ),
+    # study f16_transfer_sm120_20261129 (RTX PRO 6000 Blackwell Server Edition 600 W, 188 SMs, cuDNN 9.24.0.43): f16 twins of the RTX
+    # nightly's rows whose verdict the transfer changes, up to three per class, timed against these studies' bf16 verdicts (pre-registered
+    # holdout, scored once): 26 changed cells at 0.534 of the FE default before. sm120_paged_d64_swa_sink_mtp_20261121 failed (1.013, worst
+    # 1.035); the other SM120 studies had no changed nightly row to time.
+    ("sdpa_fwd_prefill_sm120", "f16"): (
+        "bf16",
+        frozenset({"sm120_decode_20261112", "sm120_paged_d128_body_20261117", "sm120_paged_window_decode_20261117"}),
+    ),
     # study f16_transfer_rubin_20261127: Rubin f16 paged / dense MTP and decode timed against these studies' bf16 verdicts (208 SMs, a
     # pre-registered 115-cell holdout): the 53 changed f16 cells ran 0.107 of the measured default, worst 1.031. f16 THD prefill is not
     # transferred: a borrowed bf16 prefill entry lost 1.78x on an unpacked GQA3 cell.
     # study f16_transfer_rubin_gen_20261129 (208 SMs): f16 twins of the Rubin nightly's decode and verify rows of three more studies
     # (d512 / D576 q1, d192 x 128 sink verify, d128 window verify), timed against their bf16 verdicts in a pre-registered holdout: the 22
     # changed cells ran 0.262 of the FE default before, worst 0.569. Study f16_transfer_rubin_gen2_20261129 adds sm107_window_gaps_20261118's
-    # decode / verify classes (DTYPE_TRANSFER_PHASES): 24 changed cells at 0.195, worst 0.485.
+    # decode / verify classes (DTYPE_TRANSFER_PHASES): 24 changed cells at 0.195, worst 0.485. Study f16_transfer_rubin_gen3_20261129 adds
+    # the three prefill studies for their MTP / verify answers, verify graphs included where they fall back to a prefill class (the
+    # prefill classes themselves stay on the hand rules): 63 changed cells at 0.068, worst 0.966.
     ("sdpa_fwd_prefill_sm107", "f16"): (
         "bf16",
         frozenset(
@@ -723,6 +815,9 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm107_decode_q1_20261112",
                 "sm107_dense_decode_20261031",
                 "sm107_paged_mtp_20261110",
+                "sm107_paged_prefill_20261109",
+                "sm107_paged_wide_gaps_20261118",
+                "sm107_thd_prefill_20261111",
                 "sm107_window_gaps_20261118",
             }
         ),
@@ -735,14 +830,31 @@ those studies' classes in it."""
 _OWN_DTYPE_DENSE_PREFILL: Dict[Tuple[str, Tuple[int, int], str], Tuple[Tuple[int, int], ...]] = {
     # sm80_f16_dense_prefill_20261106 and sm80_dense_prefill_f16_20261107: A100 f16 dense prefill without a sink at these widths.
     ("sdpa_fwd_prefill_sm80", (8, 0), "f16"): ((64, 64), (128, 128), (256, 256)),
+    # cc 8.9 / 8.6 borrow the A100 entries (PART_TRANSFERS); their f16 dense prefill in the A100 f16 studies' scope keeps the hand rules too.
+    ("sdpa_fwd_prefill_sm80", (8, 9), "f16"): ((64, 64), (128, 128), (256, 256)),
+    ("sdpa_fwd_prefill_sm80", (8, 6), "f16"): ((64, 64), (128, 128), (256, 256)),
     # sm103_dense_prefill_bf16_20261107's f16 holdout: B300 f16 dense prefill without a sink at these widths keeps the hand rules.
     ("sdpa_fwd_prefill_sm100", (10, 3), "f16"): ((64, 64), (128, 128), (192, 192)),
 }
 
 
+_SM80_F16_UNTIMED = frozenset({((128, 128), "causal_br", "gqa_split"), ((256, 256), "causal_br", "gqa")})
+_OWN_DTYPE_UNTIMED: Dict[Tuple[str, Tuple[int, int], str], FrozenSet[Tuple]] = {
+    # (dims, mask, group) classes inside a width above that no study of the dtype timed: sm80_f16_dense_prefill_20261106 timed d128
+    # over S_kv <= 35k before the split key existed, and sm80_dense_prefill_f16_20261107 timed d256 mask-free only. Study
+    # f16_untimed_sm80_20261129 (cuDNN 9.24.0.43; f16 nightly rows of these classes, pre-registered, scored once per part): A100 16 changed
+    # cells at 0.561 (worst 0.702), L40S 0.451 (worst 1.028), A10 0.506 (worst 1.007); every class passed on every part.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "f16"): _SM80_F16_UNTIMED,
+    ("sdpa_fwd_prefill_sm80", (8, 9), "f16"): _SM80_F16_UNTIMED,
+    ("sdpa_fwd_prefill_sm80", (8, 6), "f16"): _SM80_F16_UNTIMED,
+}
+
+
 def _timed_in_own_dtype(key: Tuple) -> bool:
     """A class a study of the graph's own dtype timed: its own entries or the hand rules answer there, never a dtype transfer."""
-    return key[4:6] == ("prefill", "dense") and key[3] in _OWN_DTYPE_DENSE_PREFILL.get(key[:3], ()) and not key[7]
+    if key[4:6] != ("prefill", "dense") or key[3] not in _OWN_DTYPE_DENSE_PREFILL.get(key[:3], ()) or key[7]:
+        return False
+    return (key[3], key[6], key[8]) not in _OWN_DTYPE_UNTIMED.get(key[:3], ())
 
 
 DTYPE_TRANSFER_PHASES: Dict[Tuple[str, str], FrozenSet[str]] = {
@@ -752,10 +864,18 @@ DTYPE_TRANSFER_PHASES: Dict[Tuple[str, str], FrozenSet[str]] = {
 """The class phases a dtype transfer answers for, where it does not answer for all of them."""
 
 
-def _class_entry(key: Optional[Tuple]) -> Optional[Entry]:
+def _class_entry(key: Optional[Tuple], phase: Optional[str] = None) -> Optional[Entry]:
+    """``phase`` is the graph's own phase when ``key`` is the prefill class a verify graph falls back to: a dtype transfer's phases
+    gate on it."""
     entry = _measured_entry(key)
     phases = None if key is None else DTYPE_TRANSFER_PHASES.get((key[0], key[2]))
-    if entry is None and key is not None and (key[0], key[2]) in DTYPE_TRANSFERS and not _timed_in_own_dtype(key) and (phases is None or key[4] in phases):
+    if (
+        entry is None
+        and key is not None
+        and (key[0], key[2]) in DTYPE_TRANSFERS
+        and not _timed_in_own_dtype(key)
+        and (phases is None or (phase or key[4]) in phases)
+    ):
         base, studies = DTYPE_TRANSFERS[(key[0], key[2])]
         borrowed = _measured_entry(key[:2] + (base,) + key[3:])
         entry = borrowed if borrowed is not None and borrowed.study in studies else None
@@ -768,14 +888,28 @@ def _measured_entry(key: Optional[Tuple]) -> Optional[Entry]:
     entry = TABLE.get(key)
     if entry is not None:
         return entry
-    if key[1] not in PART_TRANSFERS:
+    if key[1] not in PART_TRANSFERS or key[:1] + key[3:9] in PART_TRANSFER_HELD_BACK.get(key[1], ()):
         return None
     base, studies = PART_TRANSFERS[key[1]]
     entry = TABLE.get(key[:1] + (base,) + key[2:])
     return entry if entry is not None and entry.study in studies else None
 
 
+SMALL_PART_TRAILS: Dict[Tuple[str, Tuple[int, int]], Tuple[int, FrozenSet[Tuple]]] = {
+    # study h20_d256_q1_20261129 (H20 500 W, 78 SMs, cuDNN 9.24.0.43; pre-registered holdout on fresh nightly rows, scored once): dense d256 q1
+    # GQA trailing ran 0.833 of the FE default before over 12 changed cells (worst 0.930); its entry was fit on 132-SM parts, where it leads.
+    # The paged d256 q1 class failed there (worst 1.171) and keeps its entry. H100 PCIe (114 SMs) leads both (same_cc_small_parts_audit).
+    ("sdpa_fwd_prefill_sm90", (9, 0)): (100, frozenset({((256, 256), "q1", "dense", "none", False, "gqa")})),
+}
+"""Classes (dims, phase, layout, mask, sink, group) that trail on a part of the row's cc with fewer SMs than the bound, whatever the cc's
+entries say: those entries were fit on larger parts."""
+
+
 def lookup(row: str, facts) -> Optional[bool]:
+    key = class_key(row, facts)
+    small = None if key is None else SMALL_PART_TRAILS.get(key[:2])
+    if small is not None and 0 < (facts.device_sm_count or 0) < small[0] and key[3:9] in small[1]:
+        return False
     entry = matched_entry(row, facts)
     return None if entry is None else _answer(entry, facts)
 

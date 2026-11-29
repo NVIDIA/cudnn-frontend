@@ -167,8 +167,8 @@ def test_a_trail_only_row_leads_where_a_generated_entry_says_so(monkeypatch, ent
 @pytest.mark.parametrize("s_kv", [131072, 131073], ids=["on_tile", "off_tile"])
 def test_sm80_d128_gqa_long_kv_chunks_lead(s_kv):
     """Studies sm80_dense_d128_gqa_v4_split_20261117 and sm80_dense_d128_split_key_v2_20261122 (A100): bf16 dense d128 GQA causal
-    prefill leads with few query rows / tiles over a long cache; many rows, f16 or another part trail. A short cache that k_prefetch
-    still splits 4 ways is the split class's and leads too."""
+    prefill leads with few query rows / tiles over a long cache, on cc 8.6 through its part transfer too, and in f16 for the split class
+    (f16_untimed_sm80_20261129); many rows trail. A short cache that k_prefetch still splits 4 ways is the split class's and leads too."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -183,8 +183,8 @@ def test_sm80_d128_gqa_long_kv_chunks_lead(s_kv):
     short = f(s_kv=1024 + s_kv % 2)
     assert placement_table.matched_entry("sdpa_fwd_prefill_sm80", short).study == "sm80_dense_d128_split_key_v2_20261122"
     assert placement.place(row, short) == placement.LEAD
-    assert placement.place(row, f(dtype=cudnn.data_type.HALF)) == placement.TRAIL
-    assert placement.place(row, f(device_cc=(8, 6))) == placement.TRAIL
+    assert placement.place(row, f(dtype=cudnn.data_type.HALF)) == placement.LEAD
+    assert placement.place(row, f(device_cc=(8, 6))) == placement.LEAD  # sm86_part_transfer_20261129
 
 
 @pytest.mark.L0
@@ -1213,14 +1213,16 @@ def test_sm107_dense_d128_whole_pack_chunks_lead_to_512_tiles(s_kv):
 
 
 @pytest.mark.L0
-def test_sm107_d128_window_unpacked_groups_lead_at_few_units_over_wide_windows():
-    """Study sm107_d128_window_unpacked_v2_20261118: Rubin bf16 paged d128 windowed MTP / verify whose group the row does not pack whole
-    leads at b x h_kv <= 4 with a window of at least 8 KV tiles (ripple_swa-tp8 10/1 b 1 window 1024 ran the backend at 1.73x)."""
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF], ids=["bf16", "f16"])
+def test_sm107_d128_window_unpacked_groups_lead_at_few_units_over_wide_windows(dtype):
+    """Study sm107_d128_window_unpacked_v2_20261118: Rubin paged d128 windowed MTP / verify whose group the row does not pack whole
+    leads at b x h_kv <= 4 with a window of at least 8 KV tiles (ripple_swa-tp8 10/1 b 1 window 1024 ran the backend at 1.73x). f16
+    follows the bf16 rule (f16_transfer_rubin_gen3_20261129)."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(spec for spec in ENGINE_SPECS if spec.name == "sdpa_fwd_prefill_sm107")
     base = dict(b=1, h_q=10, h_kv=1, s_q=4, s_kv=131072, d_qk=128, d_v=128, causal=True, bottom_right=True, window_left=1024)
-    base.update(device_cc=(10, 7), device_sm_count=224, has_paged_kv=True, padded=True, page_size=16)
+    base.update(device_cc=(10, 7), device_sm_count=224, has_paged_kv=True, padded=True, page_size=16, dtype=dtype)
     place = lambda **over: placement.place(spec, _facts(**{**base, **over}))
     assert (placement.SM107_D128_WINDOW_UNPACKED_MAX_UNITS, placement.SM107_D128_WINDOW_UNPACKED_MIN_TILES) == (4, 8)
     assert place() == placement.LEAD  # ripple_swa-tp8 MTP
@@ -1230,15 +1232,17 @@ def test_sm107_d128_window_unpacked_groups_lead_at_few_units_over_wide_windows()
 
 
 @pytest.mark.L0
-def test_sm107_d128_window_mtp_leads_outside_two_long_cache_bands():
-    """Study sm107_d128_window_mtp_v4_20261118: Rubin bf16 paged d128 windowed MTP on the tile leads, except over caches of 2^16 keys
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF], ids=["bf16", "f16"])
+def test_sm107_d128_window_mtp_leads_outside_two_long_cache_bands(dtype):
+    """Study sm107_d128_window_mtp_v4_20261118: Rubin paged d128 windowed MTP on the tile leads, except over caches of 2^16 keys
     or more with 32-95 units and a window of at most 8 KV tiles, or a window of at most 4 tiles at S_q >= 4 below 96 units.
-    step37_swa b 128 (window 512, 128k keys) ran the backend at 5.8-6.1x FROST's time."""
+    step37_swa b 128 (window 512, 128k keys) ran the backend at 5.8-6.1x FROST's time. f16 follows the bf16 rule
+    (f16_transfer_rubin_gen3_20261129)."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(spec for spec in ENGINE_SPECS if spec.name == "sdpa_fwd_prefill_sm107")
     base = dict(b=128, h_q=64, h_kv=8, s_q=4, s_kv=131072, d_qk=128, d_v=128, causal=True, bottom_right=True, window_left=512)
-    base.update(device_cc=(10, 7), device_sm_count=224, has_paged_kv=True, padded=True, page_size=16)
+    base.update(device_cc=(10, 7), device_sm_count=224, has_paged_kv=True, padded=True, page_size=16, dtype=dtype)
     place = lambda **over: placement.place(spec, _facts(**{**base, **over}))
     assert place() == placement.LEAD  # step37_swa b 128
     assert place(b=8, h_q=32) == placement.TRAIL  # 64 units, 4-tile window, 128k keys
