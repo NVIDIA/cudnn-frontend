@@ -696,7 +696,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # study f16_transfer_ampere_hopper_20261129 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43): f16 twins of the A100 nightly's rows whose
     # verdict the transfer changes, up to three per class, timed against these studies' bf16 verdicts (pre-registered holdout, scored
     # once): 166 changed cells ran 0.236 of develop's FE default, worst 0.950, every class at geomean <= 1.0. The other SM80 studies had no
-    # changed nightly row to time and stay bf16 only.
+    # changed nightly row to time and stay bf16 only. sm80_dense_chunk_20261117 and sm80_dense_d128_split_key_v2_20261122 answer only in
+    # _OWN_DTYPE_UNTIMED's classes (study f16_untimed_sm80_20261129).
     ("sdpa_fwd_prefill_sm80", "f16"): (
         "bf16",
         frozenset(
@@ -706,6 +707,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm80_d64_verify_place_20261128",
                 "sm80_decode_20261112",
                 "sm80_decode_gaps_20261117",
+                "sm80_dense_chunk_20261117",
+                "sm80_dense_d128_split_key_v2_20261122",
                 "sm80_dense_d256_q1_v3_pcie_20261121",
                 "sm80_dense_prefill_20261031",
                 "sm80_dense_prefill_r4_20261101",
@@ -821,9 +824,23 @@ _OWN_DTYPE_DENSE_PREFILL: Dict[Tuple[str, Tuple[int, int], str], Tuple[Tuple[int
 }
 
 
+_SM80_F16_UNTIMED = frozenset({((128, 128), "causal_br", "gqa_split"), ((256, 256), "causal_br", "gqa")})
+_OWN_DTYPE_UNTIMED: Dict[Tuple[str, Tuple[int, int], str], FrozenSet[Tuple]] = {
+    # (dims, mask, group) classes inside a width above that no study of the dtype timed: sm80_f16_dense_prefill_20261106 timed d128
+    # over S_kv <= 35k before the split key existed, and sm80_dense_prefill_f16_20261107 timed d256 mask-free only. Study
+    # f16_untimed_sm80_20261129 (cuDNN 9.24.0.43; f16 nightly rows of these classes, pre-registered, scored once per part): A100 16 changed
+    # cells at 0.561 (worst 0.702), L40S 0.451 (worst 1.028), A10 0.506 (worst 1.007); every class passed on every part.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "f16"): _SM80_F16_UNTIMED,
+    ("sdpa_fwd_prefill_sm80", (8, 9), "f16"): _SM80_F16_UNTIMED,
+    ("sdpa_fwd_prefill_sm80", (8, 6), "f16"): _SM80_F16_UNTIMED,
+}
+
+
 def _timed_in_own_dtype(key: Tuple) -> bool:
     """A class a study of the graph's own dtype timed: its own entries or the hand rules answer there, never a dtype transfer."""
-    return key[4:6] == ("prefill", "dense") and key[3] in _OWN_DTYPE_DENSE_PREFILL.get(key[:3], ()) and not key[7]
+    if key[4:6] != ("prefill", "dense") or key[3] not in _OWN_DTYPE_DENSE_PREFILL.get(key[:3], ()) or key[7]:
+        return False
+    return (key[3], key[6], key[8]) not in _OWN_DTYPE_UNTIMED.get(key[:3], ())
 
 
 DTYPE_TRANSFER_PHASES: Dict[Tuple[str, str], FrozenSet[str]] = {
