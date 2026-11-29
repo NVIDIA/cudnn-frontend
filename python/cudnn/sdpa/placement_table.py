@@ -615,9 +615,73 @@ def matched_entry(row: str, facts) -> Optional[Entry]:
 
 
 DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
+    # study f16_transfer_ampere_hopper_20261129: f16 twins of the A100 nightly's rows, timed against these studies' bf16 verdicts.
+    ("sdpa_fwd_prefill_sm80", "f16"): (
+        "bf16",
+        frozenset(
+            {
+                "sm80_d128_decode_place_20261128",
+                "sm80_d192_gqa_r5_20261112",
+                "sm80_d512_decode_v3_pcie_20261121",
+                "sm80_d576_paged_v3_20261117",
+                "sm80_d576_prefill_20261117",
+                "sm80_d64_verify_place_20261128",
+                "sm80_decode_20261112",
+                "sm80_decode_gaps_20261117",
+                "sm80_dense_chunk_20261117",
+                "sm80_dense_d128_gqa_v4_split_20261117",
+                "sm80_dense_d128_split_key_v2_20261122",
+                "sm80_dense_d256_q1_v3_pcie_20261121",
+                "sm80_dense_prefill_20261031",
+                "sm80_dense_prefill_bf16_20261107",
+                "sm80_dense_prefill_r4_20261101",
+                "sm80_gen_gaps_20261117",
+                "sm80_paged_d192x128_pcie_20261121",
+                "sm80_paged_d192x192_swa_pcie_20261124",
+                "sm80_paged_d192x192_v2_20261117",
+                "sm80_paged_d256_d192_v3_20261117",
+                "sm80_paged_d256_q1_v3_pcie_20261118",
+                "sm80_paged_d256_swa_v4_pcie_20261121",
+                "sm80_paged_d256_v7_pcie_20261118",
+                "sm80_paged_d64_ontile_pcie_20261118",
+                "sm80_paged_d64_swa_pcie_20261118",
+                "sm80_paged_mtp_sink_20261117",
+                "sm80_paged_wide_verify_20261117",
+                "sm80_paged_wide_verify_v2_20261117",
+                "sm80_paged_window_decode_pcie_20261118",
+                "sm80_prefill_gaps_20261117",
+                "sm80_sink_split_20261128",
+                "sm80_thd_d256_v2_20261117",
+                "sm80_thd_verify_d64_pcie_20261118",
+                "sm80_thd_verify_unpacked_20261117",
+                "sm80_train_fwd_gaps_pcie_20261123",
+            }
+        ),
+    ),
     # study sm90_d128_h100_refit_20261114: 24 f16 cells of its classes timed against the bf16 entries, none slower than the measured
-    # default beyond the noise band.
-    ("sdpa_fwd_prefill_sm90", "f16"): ("bf16", frozenset({"sm90_d128_h100_refit_20261114"})),
+    # default beyond the noise band. study f16_transfer_ampere_hopper_20261129: f16 twins of the H200 nightly's rows, timed against
+    # the other studies' bf16 verdicts.
+    ("sdpa_fwd_prefill_sm90", "f16"): (
+        "bf16",
+        frozenset(
+            {
+                "sm90_d128_h100_refit_20261114",
+                "sm90_d192x128_dense_sink_verify_v2_20261118",
+                "sm90_d192x128_verify_20261118",
+                "sm90_d64_sink_mtp_20261118",
+                "sm90_d64_sink_mtp_longkv_20261128",
+                "sm90_decode_20261112",
+                "sm90_decode_gaps_20261117",
+                "sm90_dense_d256_chunk_v2_20261117",
+                "sm90_dense_d256_q1_fullpack_h100_20261118",
+                "sm90_mha_mtp_v2_20261117",
+                "sm90_paged_decode_gaps_20261118",
+                "sm90_paged_window_mtp_gaps_20261121",
+                "sm90_paged_window_q1_v2_20261121",
+                "sm90_q1_decode_resplit_20261124",
+            }
+        ),
+    ),
     # study sm100_paged_f16_transfer_20261112: FlashInfer's exact paged f16 prefill timed against these studies' bf16 verdicts.
     # sm100_d256_decode_v4_924_20261116: 32 of its train cells timed in f16 (B200, cuDNN 9.24.0.43): regret 1.000, worst 1.015.
     # sm100_paged_unpacked_short_q_20261128: study sm100_paged_unpacked_f16_transfer_20261128 timed f16 graphs of its classes against
