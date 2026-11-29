@@ -1617,12 +1617,16 @@ def test_ampere_parts_borrow_the_transferred_studies(part):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("row", ["sdpa_fwd_prefill_sm80", "sdpa_fwd_prefill_sm90", "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm120"])
+@pytest.mark.parametrize(
+    "row",
+    ["sdpa_fwd_prefill_sm80", "sdpa_fwd_prefill_sm90", "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm120"]
+    + ["sdpa_bwd_sm80", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256", "sdpa_bwd_sm107", "sdpa_bwd_sm120"],
+)
 def test_f16_borrows_the_transferred_studies(row):
-    """Studies f16_transfer_ampere_hopper_20261129, f16_transfer_sm100_20261129 and f16_transfer_sm120_20261129: an A100 / H200 / B200 /
-    B300 / RTX PRO 6000 f16 graph answers from its bf16 twin's entry when that entry's study is in the row's f16 transfer, unless f16 has an
-    entry of its own there or a dense prefill study of f16 itself timed the class (A100 d64 / d128 / d256 outside _OWN_DTYPE_UNTIMED, B300
-    d64 / d128 / d192)."""
+    """Studies f16_transfer_ampere_hopper_20261129, f16_transfer_sm100_20261129, f16_transfer_sm120_20261129 and (backward)
+    f16_bwd_transfer_20261129: an f16 graph answers from its bf16 twin's entry when that entry's study is in the row's f16 transfer, unless
+    f16 has an entry of its own there (SM120 / SM80 native f16 backward studies) or a dense prefill study of f16 itself timed the class
+    (A100 d64 / d128 / d256 outside _OWN_DTYPE_UNTIMED, B300 d64 / d128 / d192)."""
     base, studies = pt.DTYPE_TRANSFERS[(row, "f16")]
     assert base == "bf16" and studies
     borrowed = set()
