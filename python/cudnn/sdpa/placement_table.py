@@ -686,7 +686,10 @@ def _holds(direction: str, threshold: float, feature: str, facts) -> bool:
 def matched_entry(row: str, facts) -> Optional[Entry]:
     """The entry :func:`lookup` answers from: the graph's own class, else a part transfer's borrowed class. A ``verify`` class
     no study answers keeps the ``prefill`` class it had before that phase existed."""
-    key = class_key(row, facts)
+    return _matched_entry(row, facts, class_key(row, facts))
+
+
+def _matched_entry(row: str, facts, key: Optional[Tuple]) -> Optional[Entry]:
     entry = _class_entry(key)
     if entry is None and key is not None and key[4] == "verify":
         entry = _class_entry(class_key(row, facts, verify=False), phase="verify")
@@ -822,6 +825,15 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
             }
         ),
     ),
+    # Backward. Study f16_bwd_transfer_20261129 (v2, pre-registered, fresh cells; B200 / B300 / 208-SM Rubin / A100 80GB / RTX PRO 6000):
+    # f16 twins of the classes these bf16 studies lead ran 0.143-0.891 of develop's FE default per board and unit, worst 1.039, every class
+    # at geomean <= 1.0. The other bf16-only backward studies changed no timed cell and stay bf16 only; sm80_bwd_square_*, sm120_bwd_*
+    # and sm121_* have native f16 studies.
+    ("sdpa_bwd_sm80", "f16"): ("bf16", frozenset({"sm80_det_bwd_narrow_window_20261117"})),
+    ("sdpa_bwd_sm100_d128", "f16"): ("bf16", frozenset({"sm100_det_bwd_20261122"})),
+    ("sdpa_bwd_sm100_d256", "f16"): ("bf16", frozenset({"sm100_d256_bwd_dense_20261122"})),
+    ("sdpa_bwd_sm107", "f16"): ("bf16", frozenset({"sm107_d256_bwd_causal_v2_20261122"})),
+    ("sdpa_bwd_sm120", "f16"): ("bf16", frozenset({"sm120_det_bwd_20261117"})),
 }
 """A dtype with no study of its own may borrow another dtype's entries on a row, study by study, once a transfer check timed
 those studies' classes in it."""
@@ -910,7 +922,7 @@ def lookup(row: str, facts) -> Optional[bool]:
     small = None if key is None else SMALL_PART_TRAILS.get(key[:2])
     if small is not None and 0 < (facts.device_sm_count or 0) < small[0] and key[3:9] in small[1]:
         return False
-    entry = matched_entry(row, facts)
+    entry = _matched_entry(row, facts, key)
     return None if entry is None else _answer(entry, facts)
 
 
