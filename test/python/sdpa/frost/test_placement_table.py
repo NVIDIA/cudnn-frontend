@@ -1542,21 +1542,24 @@ def test_a100_sxm_dense_prefill_entries_lead_only_their_classes():
 
 @pytest.mark.L0
 def test_sm107_f16_borrows_the_transferred_studies():
-    """Study f16_transfer_rubin_20261127: a Rubin f16 graph answers from its bf16 twin's entry exactly when that entry's study is in the
-    Rubin f16 transfer (the MTP / decode studies); prefill, window and the other studies keep f16 on the hand rules."""
+    """Studies f16_transfer_rubin_20261127 and f16_transfer_rubin_gen*_20261129: a Rubin f16 graph answers from its bf16 twin's entry
+    exactly when that entry's study is in the Rubin f16 transfer and the class is a decode / verify phase; prefill classes keep f16
+    on the hand rules, including a transferred study's prefill classes."""
     row = "sdpa_fwd_prefill_sm107"
     base, studies = pt.DTYPE_TRANSFERS[(row, "f16")]
-    assert base == "bf16" and studies
+    phases = pt.DTYPE_TRANSFER_PHASES[(row, "f16")]
+    assert base == "bf16" and studies and not any(p.startswith("prefill") for p in phases)
     borrowed = set()
     for key, entry in pt.TABLE.items():
         if key[0] != row or key[2] != "bf16":
             continue
         twin = key[:2] + ("f16",) + key[3:]
         assert twin not in pt.TABLE, key  # f16 answers only through the transfer
-        assert (pt._class_entry(twin) is entry) == (entry.study in studies), key
-        borrowed |= {entry.study} & studies
-    assert borrowed == set(studies)  # every transferred study still has entries
-    assert not {"sm107_thd_prefill_20261111", "sm107_paged_prefill_20261109", "sm107_window_gaps_20261118"} & studies
+        lends = entry.study in studies and key[4] in phases
+        assert (pt._class_entry(twin) is entry) == lends, key
+        borrowed |= {entry.study} if lends else set()
+    assert borrowed == set(studies)  # every transferred study lends at least one class
+    assert not {"sm107_thd_prefill_20261111", "sm107_paged_prefill_20261109"} & studies
 
 
 @pytest.mark.L0
@@ -2000,7 +2003,8 @@ def test_sm107_paged_window_entries_follow_the_study():
     assert pt.lookup(row, windowed(**d128, s_kv=131072)) is None
     assert pt.matched_entry(row, windowed(**d128, s_q=8)).study == "sm107_d128_window_mtp_verify_20261118"  # windowed d128 verify
     assert pt.lookup(row, windowed(**{**d128, "h_q": 80})) is None  # group 10 runs unpacked: no entry
-    assert pt.lookup(row, windowed(dtype=cudnn.data_type.HALF)) is None
+    assert pt.matched_entry(row, windowed(dtype=cudnn.data_type.HALF)).study == "sm107_window_gaps_20261118"  # f16 MTP borrows
+    assert pt.lookup(row, windowed(dtype=cudnn.data_type.HALF, s_q=1024)) is None  # f16 prefill keeps the hand rules
     assert pt.lookup(row, windowed(device_cc=(10, 3))) is None
 
 

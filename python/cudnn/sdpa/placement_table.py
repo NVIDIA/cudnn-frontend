@@ -711,7 +711,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # transferred: a borrowed bf16 prefill entry lost 1.78x on an unpacked GQA3 cell.
     # study f16_transfer_rubin_gen_20261129 (208 SMs): f16 twins of the Rubin nightly's decode and verify rows of three more studies
     # (d512 / D576 q1, d192 x 128 sink verify, d128 window verify), timed against their bf16 verdicts in a pre-registered holdout: the 22
-    # changed cells ran 0.262 of the FE default before, worst 0.569.
+    # changed cells ran 0.262 of the FE default before, worst 0.569. Study f16_transfer_rubin_gen2_20261129 adds sm107_window_gaps_20261118's
+    # decode / verify classes (DTYPE_TRANSFER_PHASES): 24 changed cells at 0.195, worst 0.485.
     ("sdpa_fwd_prefill_sm107", "f16"): (
         "bf16",
         frozenset(
@@ -722,6 +723,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm107_decode_q1_20261112",
                 "sm107_dense_decode_20261031",
                 "sm107_paged_mtp_20261110",
+                "sm107_window_gaps_20261118",
             }
         ),
     ),
@@ -743,9 +745,17 @@ def _timed_in_own_dtype(key: Tuple) -> bool:
     return key[4:6] == ("prefill", "dense") and key[3] in _OWN_DTYPE_DENSE_PREFILL.get(key[:3], ()) and not key[7]
 
 
+DTYPE_TRANSFER_PHASES: Dict[Tuple[str, str], FrozenSet[str]] = {
+    # Rubin f16 prefill keeps the hand rules: f16_transfer_rubin_20261127 v2 lost 1.78x on a borrowed bf16 prefill entry.
+    ("sdpa_fwd_prefill_sm107", "f16"): frozenset({"q1", "mtp", "verify"}),
+}
+"""The class phases a dtype transfer answers for, where it does not answer for all of them."""
+
+
 def _class_entry(key: Optional[Tuple]) -> Optional[Entry]:
     entry = _measured_entry(key)
-    if entry is None and key is not None and (key[0], key[2]) in DTYPE_TRANSFERS and not _timed_in_own_dtype(key):
+    phases = None if key is None else DTYPE_TRANSFER_PHASES.get((key[0], key[2]))
+    if entry is None and key is not None and (key[0], key[2]) in DTYPE_TRANSFERS and not _timed_in_own_dtype(key) and (phases is None or key[4] in phases):
         base, studies = DTYPE_TRANSFERS[(key[0], key[2])]
         borrowed = _measured_entry(key[:2] + (base,) + key[3:])
         entry = borrowed if borrowed is not None and borrowed.study in studies else None
