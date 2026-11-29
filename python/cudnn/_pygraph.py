@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import cudnn
 from cudnn import _pybind_module
 
-from ._device import ensure_current_context, execution_context, execution_context_matches
+from ._device import device_info, ensure_current_context, execution_context, execution_context_matches
 from ._handle import Handle, ThreadHandlePool, to_backend_handle
 from ._torch_stream import caller_stream as _current_stream
 from .datatypes import _buffer_dtype_to_cudnn, _dlpack_code_bits, _dlpack_lanes, _torch_to_cudnn_data_type
@@ -1621,6 +1621,24 @@ class pygraph:
             self._lowered_graph.deselect_workspace_greater_than(workspace_limit)
         return self
 
+    def _workspace_cap(self, handle: Any) -> Optional[int]:
+        """The most workspace a plan may need: deselect_workspace_greater_than()'s limit, else the memory of
+        the GPU the plan builds for. No allocation can exceed that, so without the cap the walk could settle on
+        a plan that never runs ahead of one that does. None on the deviceless (``device_property``) path."""
+        if self._workspace_limit is not None:
+            return self._workspace_limit
+        if self._cpp_graph_kwargs.get("device_property") is not None:
+            return None
+        device = self._python_plan_device(handle)
+        return None if device is None else device_info(device).total_memory
+
+    def _check_python_plan_workspace(self, index: int, ctx: Any = None) -> None:
+        cap = self._workspace_cap(ctx.handle if ctx is not None else self._handle)
+        if cap is not None:
+            need = self._compiled_plans[index].get_workspace_size()
+            if need > cap:
+                raise cudnn_graph_not_supported(f"plan {index} needs {need} workspace bytes, over the {cap} limit")
+
     def deselect_engines(self, engine_names: List[str]) -> "pygraph":
         """Classic: exclude plans whose name contains any of ``engine_names``.
 
@@ -1828,8 +1846,9 @@ class pygraph:
             # at that stage reached only pygraph.
             if self._barred_names:
                 self._lowered_graph.deselect_engines(list(self._barred_names))
-            if self._workspace_limit is not None:
-                self._lowered_graph.deselect_workspace_greater_than(self._workspace_limit)
+            cap = self._workspace_cap(self._handle)
+            if cap is not None:
+                self._lowered_graph.deselect_workspace_greater_than(cap)
 
         if not self._cpp_bog_done:
             self._lowered_graph.build_operation_graph()
@@ -2041,10 +2060,8 @@ class pygraph:
                 continue
             try:
                 self._build_plan_at(index, *args, ctx=ctx, **kwargs)
-                if self._workspace_limit is not None and self._engine_for(self._plans[index]) is not None:
-                    need = self._compiled_plans[index].get_workspace_size()
-                    if need > self._workspace_limit:
-                        raise cudnn_graph_not_supported(f"needs {need} workspace bytes, over the {self._workspace_limit} limit")
+                if self._engine_for(self._plans[index]) is not None:
+                    self._check_python_plan_workspace(index, ctx)
             except decline_types() as exc:
                 if strict and index == previous_index:
                     raise
@@ -2213,10 +2230,8 @@ class pygraph:
         self._check_plan_index(index)
         self._reject_if_barred(index)
         self._build_plan_at(index)
-        if self._workspace_limit is not None and self._engine_for(self._plans[index]) is not None:
-            need = self._compiled_plans[index].get_workspace_size()
-            if need > self._workspace_limit:
-                raise cudnn_graph_not_supported(f"plan {index} needs {need} workspace bytes, over the {self._workspace_limit} limit")
+        if self._engine_for(self._plans[index]) is not None:
+            self._check_python_plan_workspace(index)
         self._plan_index, self._is_built = index, True
         return self
 
