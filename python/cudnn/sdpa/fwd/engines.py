@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, Callable, Optional, Tuple
 
 import cudnn
@@ -4219,11 +4219,13 @@ def _sm100_fp8_spec(*, arch: str = "sm100") -> EngineSpec:
     )
 
 
+@lru_cache(maxsize=None)
 def sm100_legacy_policy_spec(name="sdpa_fwd_prefill_sm100"):
     """Historical policy domain for migrated candidate generation and study keys.
 
     This is never an offered engine. Delegation changes ownership, not the
     pack/split decisions on which the existing placement studies were fitted.
+    The spec is frozen and built only from module constants, so every caller shares one per row.
     """
     legacy = _sm90_spec() if name == "sdpa_fwd_prefill_sm90" else next(s for s in ENGINE_SPECS if s.name == name)
     return replace(legacy, capabilities=replace(legacy.capabilities, delegated_exact=frozenset()))
