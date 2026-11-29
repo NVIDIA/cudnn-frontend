@@ -569,7 +569,8 @@ Rubin bf16 dense d256 GQA single-row decode on the decode tile leads when its pl
 FROST lost (1.04-1.66) only on unsplit launches of fewer than 32 CTAs (8-16 KV tiles, b x h_kv < 32); split launches over long
 caches ran 0.35-0.85 of the backend and unsplit launches of 32 CTAs or more 0.51-0.93; holdout scored once 0.795 / 0.926 on / off
 the tile (worst 1.092). It replaces sm107_decode_q1_20261112's d256 entries, whose cost threshold ran the backend on qwen3.5 b 1
-decode over 8k-32k keys at 1.5-2.1x FROST's time.
+decode over 8k-32k keys at 1.5-2.1x FROST's time. f16 follows the same rule (study f16_transfer_rubin_gen2_20261129: 6 changed f16
+cells at 0.550, worst 0.711).
 SM100 / SM103 nonpaged BF16 d128 MHA causal THD (2026-10-25, ``NONPAGED_D128_MHA_THD_*``): one Q head per KV head cannot
 pack, so the lead is the unpacked FROST plan; it leads the backend when the declaration admits no chunk over a longer
 cache (equal Q and KV extents and, with packed totals declared, equal totals), the declared cache holds at least 4096
@@ -1132,7 +1133,7 @@ def _sm107_paged_d256_decode_tile_leads(caps: Capabilities, facts) -> bool:
 
 
 def _sm107_dense_d256_decode_leads(caps: Capabilities, facts) -> Optional[bool]:
-    """Whether the Rubin row leads a bf16 dense d256 GQA single-row decode on its decode tile (module docstring), None outside that
+    """Whether the Rubin row leads a bf16 / f16 dense d256 GQA single-row decode on its decode tile (module docstring), None outside that
     class: the graphs sm107_decode_q1_20261112's retired d256 entries answered (``placement_table.class_key`` (256, 256) ``q1``
     dense, no mask, no sink, ``gqa``, on and off the tile). The split is the planner's leading one for an eager caller, the plan the
     study timed, so a CUDA-graph replay hint (whose captured split can be larger) does not move the verdict."""
@@ -1140,7 +1141,7 @@ def _sm107_dense_d256_decode_leads(caps: Capabilities, facts) -> Optional[bool]:
     from .heuristics import _split_points
 
     key = placement_table.class_key("sdpa_fwd_prefill_sm107", facts)
-    if key is None or key[2:9] != ("bf16", (256, 256), "q1", "dense", "none", False, "gqa"):
+    if key is None or key[2] not in ("bf16", "f16") or key[3:9] != ((256, 256), "q1", "dense", "none", False, "gqa"):
         return None
     group = facts.h_q // facts.h_kv
     if not d256_decode_tile_selected(caps, facts, group):

@@ -615,40 +615,147 @@ def matched_entry(row: str, facts) -> Optional[Entry]:
 
 
 DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
+    # study f16_transfer_ampere_hopper_20261129 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43): f16 twins of the A100 nightly's rows whose
+    # verdict the transfer changes, up to three per class, timed against these studies' bf16 verdicts (pre-registered holdout, scored
+    # once): 166 changed cells ran 0.236 of develop's FE default, worst 0.950, every class at geomean <= 1.0. The other SM80 studies had no
+    # changed nightly row to time and stay bf16 only.
+    ("sdpa_fwd_prefill_sm80", "f16"): (
+        "bf16",
+        frozenset(
+            {
+                "sm80_d192_gqa_r5_20261112",
+                "sm80_d512_decode_v3_pcie_20261121",
+                "sm80_d64_verify_place_20261128",
+                "sm80_decode_20261112",
+                "sm80_decode_gaps_20261117",
+                "sm80_dense_d256_q1_v3_pcie_20261121",
+                "sm80_dense_prefill_20261031",
+                "sm80_dense_prefill_r4_20261101",
+                "sm80_gen_gaps_20261117",
+                "sm80_paged_d192x128_pcie_20261121",
+                "sm80_paged_d192x192_swa_pcie_20261124",
+                "sm80_paged_d192x192_v2_20261117",
+                "sm80_paged_d256_q1_v3_pcie_20261118",
+                "sm80_paged_d256_swa_v4_pcie_20261121",
+                "sm80_paged_d256_v7_pcie_20261118",
+                "sm80_paged_d64_ontile_pcie_20261118",
+                "sm80_paged_d64_swa_pcie_20261118",
+                "sm80_paged_mtp_sink_20261117",
+                "sm80_paged_wide_verify_20261117",
+                "sm80_paged_wide_verify_v2_20261117",
+                "sm80_paged_window_decode_pcie_20261118",
+                "sm80_prefill_gaps_20261117",
+                "sm80_sink_split_20261128",
+                "sm80_thd_verify_d64_pcie_20261118",
+            }
+        ),
+    ),
     # study sm90_d128_h100_refit_20261114: 24 f16 cells of its classes timed against the bf16 entries, none slower than the measured
-    # default beyond the noise band.
-    ("sdpa_fwd_prefill_sm90", "f16"): ("bf16", frozenset({"sm90_d128_h100_refit_20261114"})),
+    # default beyond the noise band. study f16_transfer_ampere_hopper_20261129 (H100 80GB HBM3 700 W, cuDNN 9.24.0.43): f16 twins of the
+    # H200 nightly's rows whose verdict the transfer changes, timed against the other studies' bf16 verdicts: 87 changed cells ran 0.224
+    # of develop's FE default, worst 1.019, every class at geomean <= 1.0.
+    ("sdpa_fwd_prefill_sm90", "f16"): (
+        "bf16",
+        frozenset(
+            {
+                "sm90_d128_h100_refit_20261114",
+                "sm90_d192x128_dense_sink_verify_v2_20261118",
+                "sm90_d192x128_verify_20261118",
+                "sm90_d64_sink_mtp_20261118",
+                "sm90_d64_sink_mtp_longkv_20261128",
+                "sm90_decode_20261112",
+                "sm90_decode_gaps_20261117",
+                "sm90_dense_d256_chunk_v2_20261117",
+                "sm90_dense_d256_q1_fullpack_h100_20261118",
+                "sm90_mha_mtp_v2_20261117",
+                "sm90_paged_decode_gaps_20261118",
+                "sm90_paged_window_mtp_gaps_20261121",
+                "sm90_paged_window_q1_v2_20261121",
+                "sm90_q1_decode_resplit_20261124",
+            }
+        ),
+    ),
     # study sm100_paged_f16_transfer_20261112: FlashInfer's exact paged f16 prefill timed against these studies' bf16 verdicts.
     # sm100_d256_decode_v4_924_20261116: 32 of its train cells timed in f16 (B200, cuDNN 9.24.0.43): regret 1.000, worst 1.015.
     # sm100_paged_unpacked_short_q_20261128: study sm100_paged_unpacked_f16_transfer_20261128 timed f16 graphs of its classes against
     # its bf16 entries (pre-registered holdouts, cuDNN 9.24.0.43): 60 changed cells per board ran 0.816 (B200, worst 1.038) and 0.661
     # (B300, worst 0.864) of the measured default.
+    # study f16_transfer_sm100_20261129 (B200 1000 W and B300 SXM6 1100 W, cuDNN 9.24.0.43): f16 twins of the GB200 / GB300 nightly rows
+    # whose verdict the transfer changes, up to three per class, timed against the other studies' bf16 verdicts: 49 changed cells ran
+    # 0.615 (B200) and 47 ran 0.557 (B300) of the FE default before, every shipped class at geomean <= 1.0 and worst <= 1.10.
+    # sm100_d128_window_prefill_unpacked_20261118 failed (1.04, worst 1.11; its bf16 twins lose there too) and is not transferred.
     ("sdpa_fwd_prefill_sm100", "f16"): (
         "bf16",
         frozenset(
             {
-                "sm100_paged_d64_d256_prefill_20261111",
-                "sm100_d256_paged_context_20261030",
+                "dense_d128_split_key_bw_20261123",
+                "sm100_d192x128_paged_924_20261123",
+                "sm100_d192x128_swa_sink_v2_20261121",
                 "sm100_d256_decode_v4_924_20261116",
+                "sm100_d256_paged_context_20261030",
+                "sm100_d512_paged_context_20261030",
+                "sm100_d512_paged_decode_b100_20261030",
+                "sm100_d576_decode_v3_924_20261116",
+                "sm100_d576_dense_decode_rt924_20261030",
+                "sm100_paged_d64_d256_prefill_20261111",
                 "sm100_paged_unpacked_short_q_20261128",
+                "sm100_prefill_d192_gaps_20261118",
+                "sm100_swa_prefill_20261031",
+                "sm100_window_decode_v2_20261121",
+                "sm103_swa_prefill_20261031",
             }
         ),
     ),
     # study f16_transfer_rubin_20261127: Rubin f16 paged / dense MTP and decode timed against these studies' bf16 verdicts (208 SMs, a
     # pre-registered 115-cell holdout): the 53 changed f16 cells ran 0.107 of the measured default, worst 1.031. f16 THD prefill is not
     # transferred: a borrowed bf16 prefill entry lost 1.78x on an unpacked GQA3 cell.
+    # study f16_transfer_rubin_gen_20261129 (208 SMs): f16 twins of the Rubin nightly's decode and verify rows of three more studies
+    # (d512 / D576 q1, d192 x 128 sink verify, d128 window verify), timed against their bf16 verdicts in a pre-registered holdout: the 22
+    # changed cells ran 0.262 of the FE default before, worst 0.569. Study f16_transfer_rubin_gen2_20261129 adds sm107_window_gaps_20261118's
+    # decode / verify classes (DTYPE_TRANSFER_PHASES): 24 changed cells at 0.195, worst 0.485.
     ("sdpa_fwd_prefill_sm107", "f16"): (
         "bf16",
-        frozenset({"sm107_paged_mtp_20261110", "sm107_d128_paged_mtp_unpacked_20261118", "sm107_dense_decode_20261031"}),
+        frozenset(
+            {
+                "sm107_d128_paged_mtp_unpacked_20261118",
+                "sm107_d128_window_mtp_verify_20261118",
+                "sm107_d192x128_sink_verify_20261118",
+                "sm107_decode_q1_20261112",
+                "sm107_dense_decode_20261031",
+                "sm107_paged_mtp_20261110",
+                "sm107_window_gaps_20261118",
+            }
+        ),
     ),
 }
 """A dtype with no study of its own may borrow another dtype's entries on a row, study by study, once a transfer check timed
 those studies' classes in it."""
 
 
+_OWN_DTYPE_DENSE_PREFILL: Dict[Tuple[str, Tuple[int, int], str], Tuple[Tuple[int, int], ...]] = {
+    # sm80_f16_dense_prefill_20261106 and sm80_dense_prefill_f16_20261107: A100 f16 dense prefill without a sink at these widths.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "f16"): ((64, 64), (128, 128), (256, 256)),
+    # sm103_dense_prefill_bf16_20261107's f16 holdout: B300 f16 dense prefill without a sink at these widths keeps the hand rules.
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16"): ((64, 64), (128, 128), (192, 192)),
+}
+
+
+def _timed_in_own_dtype(key: Tuple) -> bool:
+    """A class a study of the graph's own dtype timed: its own entries or the hand rules answer there, never a dtype transfer."""
+    return key[4:6] == ("prefill", "dense") and key[3] in _OWN_DTYPE_DENSE_PREFILL.get(key[:3], ()) and not key[7]
+
+
+DTYPE_TRANSFER_PHASES: Dict[Tuple[str, str], FrozenSet[str]] = {
+    # Rubin f16 prefill keeps the hand rules: f16_transfer_rubin_20261127 v2 lost 1.78x on a borrowed bf16 prefill entry.
+    ("sdpa_fwd_prefill_sm107", "f16"): frozenset({"q1", "mtp", "verify"}),
+}
+"""The class phases a dtype transfer answers for, where it does not answer for all of them."""
+
+
 def _class_entry(key: Optional[Tuple]) -> Optional[Entry]:
     entry = _measured_entry(key)
-    if entry is None and key is not None and (key[0], key[2]) in DTYPE_TRANSFERS:
+    phases = None if key is None else DTYPE_TRANSFER_PHASES.get((key[0], key[2]))
+    if entry is None and key is not None and (key[0], key[2]) in DTYPE_TRANSFERS and not _timed_in_own_dtype(key) and (phases is None or key[4] in phases):
         base, studies = DTYPE_TRANSFERS[(key[0], key[2])]
         borrowed = _measured_entry(key[:2] + (base,) + key[3:])
         entry = borrowed if borrowed is not None and borrowed.study in studies else None

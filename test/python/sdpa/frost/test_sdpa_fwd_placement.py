@@ -405,7 +405,8 @@ def test_paged_d512_decode_follows_the_generated_entry_and_trails_without_one():
 @pytest.mark.L0
 def test_paged_d576_mla_decode_leads_past_its_work_floor():
     """Paged bf16 D576x512 MLA decode leads at s_q == 1 once log2(h_q * b * S_kv) passes the generated table's threshold
-    (study sm100_d576_decode_20261027, cc 10.0; log2_work is the table's cost proxy); dense K/V, a window, a sink or f16 keep the backend's decode engine;
+    (study sm100_d576_decode_20261027, cc 10.0; log2_work is the table's cost proxy); dense K/V, a window or a sink keep the backend's decode engine;
+    f16 follows its bf16 twin (f16_transfer_sm100_20261129);
     multi-token decode keeps the decode-shaped LEAD; graphs outside the table (an unmeasured part such as cc 10.1) keep the #1933 hand floor."""
     import math
 
@@ -427,7 +428,7 @@ def test_paged_d576_mla_decode_leads_past_its_work_floor():
     dense = {**mla, "has_paged_kv": False, "page_size": 0}
     assert placement.place(spec, _facts(s_q=1, **lead, **dense)) == placement.LEAD  # study sm100_d576_dense_decode_20261030
     assert placement.place(spec, _facts(s_q=1, device_cc=(10, 1), **lead, **dense)) == placement.TRAIL  # no entry: hand floor (paged only)
-    assert placement.place(spec, _facts(s_q=1, dtype=cudnn.data_type.HALF, **lead, **mla)) == placement.TRAIL
+    assert placement.place(spec, _facts(s_q=1, dtype=cudnn.data_type.HALF, **lead, **mla)) == placement.LEAD
     assert placement.place(spec, _facts(s_q=1, window_left=128, **lead, **mla)) == placement.TRAIL
     assert placement.place(spec, _facts(s_q=1, has_sink=True, **lead, **mla)) == placement.TRAIL
     # 2**19: v2 timed it as a loss (backend 37.4 us, its split-KV reduction uncounted); re-timed 51.0 us vs FROST 41.6 us
@@ -1103,8 +1104,8 @@ def test_sm107_paged_d256_decode_tile_leads_on_its_measured_corner_cells(heads, 
 def test_sm107_paged_d256_mtp_rows_follow_the_generated_table(heads, s_q, b, s_kv, dtype, page, verdict, replay):
     """FlashInfer's paged decode graph at ``q_len_per_req`` 2-4 (the bottom-right causal diagonal with the padding mask) on cc 10.7 is
     placed by study sm107_paged_mtp_20261110 (f16 through its transfer, study f16_transfer_rubin_20261127), the same verdict in both
-    regimes; without the diagonal the graph is another class with no entry and keeps the backend first. With a window (no sink) the bf16
-    graph is study sm107_window_gaps_20261118's class, which f16 does not borrow."""
+    regimes; without the diagonal the graph is another class with no entry and keeps the backend first. With a window (no sink) the
+    graph is study sm107_window_gaps_20261118's class, which f16 borrows too (study f16_transfer_rubin_gen2_20261129)."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -1118,9 +1119,8 @@ def test_sm107_paged_d256_mtp_rows_follow_the_generated_table(heads, s_q, b, s_k
     assert placement.place(spec, _sm107_paged_d256_decode_facts(**shape)) == placement.TRAIL
     windowed = _sm107_paged_d256_decode_facts(causal=True, bottom_right=True, window_left=128, **shape)
     off_tile = s_kv % 128 != 0  # the off-tile class leads from cost 2**29: the 125 / 133-key rows trail
-    assert placement.place(spec, windowed) == (placement.TRAIL if dtype == cudnn.data_type.HALF or off_tile else placement.LEAD)
-    if dtype != cudnn.data_type.HALF:
-        assert placement_table.matched_entry(spec.name, windowed).study == "sm107_window_gaps_20261118"
+    assert placement.place(spec, windowed) == (placement.TRAIL if off_tile else placement.LEAD)
+    assert placement_table.matched_entry(spec.name, windowed).study == "sm107_window_gaps_20261118"
 
 
 @pytest.mark.L0
@@ -1250,7 +1250,7 @@ def test_sm107_d128_window_mtp_leads_outside_two_long_cache_bands():
 
 @pytest.mark.L0
 def test_sm107_dense_d256_decode_leads_from_32_planned_ctas():
-    """Study sm107_dense_d256_q1_cta_v2_20261118: Rubin bf16 dense d256 GQA single-row decode leads when the decode tile's eager plan
+    """Study sm107_dense_d256_q1_cta_v2_20261118: Rubin bf16 / f16 dense d256 GQA single-row decode leads when the decode tile's eager plan
     launches at least 32 CTAs (b x h_q / pack x split). FROST lost only unsplit launches under 32 CTAs; qwen3.5 b 1 over 8k-32k keys,
     split 64-128, ran 0.55-0.75 of the backend that the retired cost entry chose."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
@@ -1269,7 +1269,8 @@ def test_sm107_dense_d256_decode_leads_from_32_planned_ctas():
     assert place(b=16, s_kv=2049) == placement.TRAIL
     assert place(s_kv=8193) == placement.TRAIL  # one CTA
     assert place(b=2, s_kv=2048, cuda_graph_replay=True) == placement.TRAIL  # the captured split (16) was not timed
-    assert place(dtype=cudnn.data_type.HALF) == placement.TRAIL  # f16 is not in the class
+    assert place(dtype=cudnn.data_type.HALF) == placement.LEAD  # f16 follows the same rule (f16_transfer_rubin_gen2_20261129)
+    assert place(dtype=cudnn.data_type.HALF, b=4, s_kv=2048) == placement.TRAIL
 
 
 @pytest.mark.L0
