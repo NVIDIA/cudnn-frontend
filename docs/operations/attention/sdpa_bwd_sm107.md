@@ -44,7 +44,7 @@ the half-precision FROST d > 256 backward on cc 10.7. cuDNN 9.26 builds no
 d > 256 backward plan on cc 10.7, so a pin by
 `startswith("sdpa_bwd_sm107_d512")` is still the honest way to measure it.
 
-The opt-in `sdpa_bwd_d512_fp8` pair serves exact D512 per-tensor E4M3
+The `sdpa_bwd_d512_fp8` pair (default-offered, ranked after the backend) serves exact D512 per-tensor E4M3
 `sdpa_fp8_backward` graphs on SM100, SM103 and SM107. Inputs use compact BSHD
 storage, with FP32 Stats and the standard tensor descales/scales; gradients
 may be E4M3, FP16 or BF16. It supports MHA/GQA/MQA, top-left causal or
@@ -629,7 +629,7 @@ plan creation.
   tile capacity and the per-sequence SF tile prefixes). Use
   `graph.get_workspace_size()`.
 
-The separate opt-in `sdpa_bwd_d512_mxfp8` row supplies D512 block-scale
+The separate `sdpa_bwd_d512_mxfp8` row (default-offered, ranked after the backend) supplies D512 block-scale
 backward on SM100/SM103/SM107 with CuTeDSL4.8.0. It consumes canonical
 F8_128x4 E8M0 scales and separately quantized Q_T/K_T/dO_T payloads directly,
 produces FP16/BF16 gradients, and keeps only FP32 row-delta scratch. Its
