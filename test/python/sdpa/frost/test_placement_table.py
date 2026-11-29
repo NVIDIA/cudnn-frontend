@@ -589,6 +589,59 @@ def test_sm80_paged_wide_head_verify_follows_its_study(s_kv):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("s_kv", [131072, 131073], ids=["on_tile", "off_tile"])
+def test_sm80_paged_d64_sink_verify_follows_its_study(s_kv):
+    """Study sm80_d64_verify_place_20261128 (A100): d64 paged verify (S_q 5-16) with a sink over the whole cache, which the row splits,
+    leads at every launch size. Without a sink it leads on the tile down to b 1 over a short cache (off the tile it keeps its own
+    entry), and a windowed sink graph keeps its own class."""
+    row = "sdpa_fwd_prefill_sm80"
+    study = "sm80_d64_verify_place_20261128"
+
+    def verify(**over):
+        base = dict(b=1, h_q=8, h_kv=1, s_q=8, s_kv=s_kv, d_qk=64, d_v=64, causal=True, bottom_right=True, has_sink=True)
+        base.update(device_cc=(8, 0), page_size=16, padded=True)
+        base.update(over)
+        return _facts(**base)
+
+    for b, h_q, h_kv, s_q in ((1, 8, 1, 5), (1, 64, 8, 16), (128, 64, 8, 8), (16, 40, 8, 12)):
+        f = verify(b=b, h_q=h_q, h_kv=h_kv, s_q=s_q)
+        assert pt.class_key(row, f)[4] == "verify"
+        assert pt.lookup(row, f) is True and pt.matched_entry(row, f).study == study, (b, h_q, h_kv, s_q)
+    on_tile = s_kv % 128 == 0
+    for over in (dict(has_sink=False), dict(has_sink=False, s_kv=4096 + s_kv % 128)):
+        assert pt.lookup(row, verify(**over)) is True, over
+        assert (pt.matched_entry(row, verify(**over)).study == study) == on_tile, over
+    windowed = pt.matched_entry(row, verify(window_left=128))
+    assert windowed is None or windowed.study != study
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("s_kv", [32768, 32769], ids=["on_tile", "off_tile"])
+def test_sm80_paged_d128_mha_mtp_follows_its_study(s_kv):
+    """Study sm80_d128_decode_place_20261128 (A100): d128 paged MHA MTP (S_q 2-4) leads small launches and keeps the backend for large
+    ones, on and off the tile. MHA and GQA decode (S_q 1) do not take its entries."""
+    row = "sdpa_fwd_prefill_sm80"
+    study = "sm80_d128_decode_place_20261128"
+
+    def gen(**over):
+        base = dict(b=1, h_q=32, h_kv=32, s_q=2, s_kv=s_kv, d_qk=128, d_v=128, causal=True, bottom_right=True)
+        base.update(device_cc=(8, 0), page_size=16, padded=True)
+        base.update(over)
+        return _facts(**base)
+
+    for b, h, s_q in ((1, 32, 2), (2, 40, 4), (4, 16, 3)):
+        f = gen(b=b, h_q=h, h_kv=h, s_q=s_q)
+        assert pt.class_key(row, f)[4] == "mtp" and pt.class_key(row, f)[8] == "mha"
+        assert pt.lookup(row, f) is True and pt.matched_entry(row, f).study == study, (b, h, s_q)
+    for b, h in ((8, 32), (64, 12), (128, 40)):
+        f = gen(b=b, h_q=h, h_kv=h, s_q=4)
+        assert pt.lookup(row, f) is False and pt.matched_entry(row, f).study == study, (b, h)
+    for h_q, h_kv in ((32, 32), (32, 8)):
+        decode = pt.matched_entry(row, gen(h_q=h_q, h_kv=h_kv, s_q=1, causal=False, bottom_right=False))
+        assert decode is None or decode.study != study
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("window_left", [None, 128], ids=["causal", "window"])
 @pytest.mark.parametrize("s_kv", [131072, 131071], ids=["on_tile", "off_tile"])
 def test_sm80_paged_d64_sink_mtp_follows_its_study(window_left, s_kv):
@@ -683,7 +736,9 @@ def test_sm80_generation_gaps_follow_their_study(s_kv):
     )
     for over in leads:
         on_tile_d64_sink = over == dict(has_sink=True) and s_kv % 128 == 0
+        on_tile_d64_verify = over == dict(s_q=8) and s_kv % 128 == 0  # refit by sm80_d64_verify_place_20261128
         expected = "sm80_paged_d64_ontile_pcie_20261118" if on_tile_d64_sink else study
+        expected = "sm80_d64_verify_place_20261128" if on_tile_d64_verify else expected
         assert pt.matched_entry(row, f(**over)).study == expected, over
         assert pt.lookup(row, f(**over)) is True, over
     assert pt.matched_entry(row, f(s_q=1, window_left=2047)).study == "sm80_paged_window_decode_pcie_20261118"
