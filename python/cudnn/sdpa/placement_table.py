@@ -615,31 +615,26 @@ def matched_entry(row: str, facts) -> Optional[Entry]:
 
 
 DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
-    # study f16_transfer_ampere_hopper_20261129: f16 twins of the A100 nightly's rows, timed against these studies' bf16 verdicts.
+    # study f16_transfer_ampere_hopper_20261129 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43): f16 twins of the A100 nightly's rows whose
+    # verdict the transfer changes, up to three per class, timed against these studies' bf16 verdicts (pre-registered holdout, scored
+    # once): 166 changed cells ran 0.236 of develop's FE default, worst 0.950, every class at geomean <= 1.0. The other SM80 studies had no
+    # changed nightly row to time and stay bf16 only.
     ("sdpa_fwd_prefill_sm80", "f16"): (
         "bf16",
         frozenset(
             {
-                "sm80_d128_decode_place_20261128",
                 "sm80_d192_gqa_r5_20261112",
                 "sm80_d512_decode_v3_pcie_20261121",
-                "sm80_d576_paged_v3_20261117",
-                "sm80_d576_prefill_20261117",
                 "sm80_d64_verify_place_20261128",
                 "sm80_decode_20261112",
                 "sm80_decode_gaps_20261117",
-                "sm80_dense_chunk_20261117",
-                "sm80_dense_d128_gqa_v4_split_20261117",
-                "sm80_dense_d128_split_key_v2_20261122",
                 "sm80_dense_d256_q1_v3_pcie_20261121",
                 "sm80_dense_prefill_20261031",
-                "sm80_dense_prefill_bf16_20261107",
                 "sm80_dense_prefill_r4_20261101",
                 "sm80_gen_gaps_20261117",
                 "sm80_paged_d192x128_pcie_20261121",
                 "sm80_paged_d192x192_swa_pcie_20261124",
                 "sm80_paged_d192x192_v2_20261117",
-                "sm80_paged_d256_d192_v3_20261117",
                 "sm80_paged_d256_q1_v3_pcie_20261118",
                 "sm80_paged_d256_swa_v4_pcie_20261121",
                 "sm80_paged_d256_v7_pcie_20261118",
@@ -651,16 +646,14 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm80_paged_window_decode_pcie_20261118",
                 "sm80_prefill_gaps_20261117",
                 "sm80_sink_split_20261128",
-                "sm80_thd_d256_v2_20261117",
                 "sm80_thd_verify_d64_pcie_20261118",
-                "sm80_thd_verify_unpacked_20261117",
-                "sm80_train_fwd_gaps_pcie_20261123",
             }
         ),
     ),
     # study sm90_d128_h100_refit_20261114: 24 f16 cells of its classes timed against the bf16 entries, none slower than the measured
-    # default beyond the noise band. study f16_transfer_ampere_hopper_20261129: f16 twins of the H200 nightly's rows, timed against
-    # the other studies' bf16 verdicts.
+    # default beyond the noise band. study f16_transfer_ampere_hopper_20261129 (H100 80GB HBM3 700 W, cuDNN 9.24.0.43): f16 twins of the
+    # H200 nightly's rows whose verdict the transfer changes, timed against the other studies' bf16 verdicts: 87 changed cells ran 0.224
+    # of develop's FE default, worst 1.019, every class at geomean <= 1.0.
     ("sdpa_fwd_prefill_sm90", "f16"): (
         "bf16",
         frozenset(
