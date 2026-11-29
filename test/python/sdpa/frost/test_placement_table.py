@@ -1567,18 +1567,22 @@ def test_sm107_f16_borrows_the_transferred_studies():
 @pytest.mark.parametrize("part", [(8, 6), (8, 9)], ids=["sm86", "sm89"])
 def test_ampere_parts_borrow_the_transferred_studies(part):
     """Studies sm86_part_transfer_20261129 (A10) and sm89_part_transfer_20261129 (L40S): a cc 8.6 / 8.9 bf16 graph answers from the cc 8.0
-    entry of its class exactly when that entry's study is in the part's transfer."""
+    entry of its class exactly when that entry's study is in the part's transfer and the class is not held back."""
     base, studies = pt.PART_TRANSFERS[part]
+    held = pt.PART_TRANSFER_HELD_BACK.get(part, frozenset())
     assert base == (8, 0) and studies
-    borrowed = set()
+    borrowed, held_seen = set(), set()
     for key, entry in pt.TABLE.items():
         if key[0] != "sdpa_fwd_prefill_sm80" or key[1] != base or key[2] != "bf16":
             continue
         twin = key[:1] + (part,) + key[2:]
         assert twin not in pt.TABLE, key  # the part answers only through the transfer
-        assert (pt._class_entry(twin) is entry) == (entry.study in studies), key
+        kept = key[:1] + key[3:9] in held
+        held_seen |= {key[:1] + key[3:9]} if kept else set()
+        assert (pt._class_entry(twin) is entry) == (entry.study in studies and not kept), key
+        assert not kept or pt._class_entry(twin[:2] + ("f16",) + twin[3:]) is None, key  # f16 borrows through the bf16 class
         borrowed |= {entry.study} & studies
-    assert borrowed == set(studies)
+    assert borrowed == set(studies) and held_seen == set(held)
 
 
 @pytest.mark.L0

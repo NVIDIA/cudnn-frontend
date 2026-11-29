@@ -620,7 +620,8 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
         ),
     ),
     # study sm86_part_transfer_20261129 (A10 150 W, 72 SMs, cuDNN 9.24.0.43), the same check: 176 changed cells at 0.270. The two d256 q1
-    # cost thresholds and sm80_decode_20261112 (its windowed d64 sink MTP class, 1.02) failed there.
+    # cost thresholds failed there. sm80_decode_20261112 failed on one class (PART_TRANSFER_HELD_BACK); its other 13 passed a fresh A10
+    # holdout (sm86_part_decode_v2_20261129): 36 changed cells at 0.112, worst 0.507.
     (8, 6): (
         (8, 0),
         frozenset(
@@ -628,6 +629,7 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
                 "sm80_d192_gqa_r5_20261112",
                 "sm80_d512_decode_v3_pcie_20261121",
                 "sm80_d64_verify_place_20261128",
+                "sm80_decode_20261112",
                 "sm80_decode_gaps_20261117",
                 "sm80_dense_chunk_20261117",
                 "sm80_dense_d128_gqa_v4_split_20261117",
@@ -655,6 +657,13 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
 }
 """A part with no study of its own may borrow a measured part's entries, study by study, once a transfer check timed that
 study's classes on it."""
+
+
+PART_TRANSFER_HELD_BACK: Dict[Tuple[int, int], FrozenSet[Tuple]] = {
+    # sm86_part_transfer_20261129: sm80_decode_20261112's windowed d64 sink MTP class read 1.02 (worst 1.03) on A10.
+    (8, 6): frozenset({("sdpa_fwd_prefill_sm80", (64, 64), "mtp", "dense", "window", True, "gqa")}),
+}
+"""Classes (row, dims, phase, layout, mask, sink, group) a part keeps on the hand rules although their study is in its transfer."""
 
 
 HAND_RULE_SIDES: FrozenSet[Tuple] = frozenset({("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", False)})
@@ -840,7 +849,7 @@ def _measured_entry(key: Optional[Tuple]) -> Optional[Entry]:
     entry = TABLE.get(key)
     if entry is not None:
         return entry
-    if key[1] not in PART_TRANSFERS:
+    if key[1] not in PART_TRANSFERS or key[:1] + key[3:9] in PART_TRANSFER_HELD_BACK.get(key[1], ()):
         return None
     base, studies = PART_TRANSFERS[key[1]]
     entry = TABLE.get(key[:1] + (base,) + key[2:])
