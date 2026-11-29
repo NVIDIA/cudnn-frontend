@@ -1545,7 +1545,7 @@ def test_a100_sxm_dense_prefill_entries_lead_only_their_classes():
 def test_sm107_f16_borrows_the_transferred_studies():
     """Studies f16_transfer_rubin_20261127 and f16_transfer_rubin_gen*_20261129: a Rubin f16 graph answers from its bf16 twin's entry
     exactly when that entry's study is in the Rubin f16 transfer and the class is a decode / verify phase; prefill classes keep f16
-    on the hand rules, including a transferred study's prefill classes."""
+    on the hand rules, including a transferred study's prefill classes, unless a verify graph falls back to them."""
     row = "sdpa_fwd_prefill_sm107"
     base, studies = pt.DTYPE_TRANSFERS[(row, "f16")]
     phases = pt.DTYPE_TRANSFER_PHASES[(row, "f16")]
@@ -1558,9 +1558,11 @@ def test_sm107_f16_borrows_the_transferred_studies():
         assert twin not in pt.TABLE, key  # f16 answers only through the transfer
         lends = entry.study in studies and key[4] in phases
         assert (pt._class_entry(twin) is entry) == lends, key
+        if key[4] == "prefill":  # a verify graph that falls back to this class borrows it
+            lends = entry.study in studies
+            assert (pt._class_entry(twin, phase="verify") is entry) == lends, key
         borrowed |= {entry.study} if lends else set()
     assert borrowed == set(studies)  # every transferred study lends at least one class
-    assert not {"sm107_thd_prefill_20261111", "sm107_paged_prefill_20261109"} & studies
 
 
 @pytest.mark.L0
@@ -1709,7 +1711,7 @@ def test_sm107_paged_mtp_entries_lead_their_classes(d, heads, mask, on_tile, off
 def test_sm107_paged_wide_head_verify_entries_lead(d, heads, s_qs):
     """Study sm107_paged_wide_gaps_20261118 (Rubin, the inference benchmark's paged generation graph): paged D576 MLA, d512 and d192x192
     GQA under the bottom-right diagonal lead at every measured S_q on and off the tile. Verify rows (S_q 5-16) key `prefill` on SM107.
-    Without the diagonal, f16, and another part keep the hand rules."""
+    Without the diagonal and on another part they keep the hand rules; f16 verify follows bf16 (f16_transfer_rubin_gen3_20261129)."""
     row = "sdpa_fwd_prefill_sm107"
 
     def paged(**over):
@@ -1723,7 +1725,7 @@ def test_sm107_paged_wide_head_verify_entries_lead(d, heads, s_qs):
             assert pt.lookup(row, paged(s_q=s_q, s_kv=s_kv)) is True, (s_q, s_kv)
             assert pt.matched_entry(row, paged(s_q=s_q, s_kv=s_kv)).study == "sm107_paged_wide_gaps_20261118"
     assert pt.lookup(row, paged(causal=False, bottom_right=False)) is None
-    assert pt.lookup(row, paged(dtype=cudnn.data_type.HALF)) is None
+    assert pt.lookup(row, paged(dtype=cudnn.data_type.HALF)) is True
     assert pt.lookup(row, paged(device_cc=(10, 3))) is None  # no transfer names this study
 
 
@@ -2078,6 +2080,7 @@ def test_sm107_padded_verify_keys_apart_and_d192x128_sink_window_entries_follow_
         assert pt.class_key(row, d128)[4] == "verify" and pt.class_key(row, d128)[8] == group
         fallback = pt._class_entry(pt.class_key(row, d128, verify=False))
         assert fallback is not None and pt.matched_entry(row, d128) is fallback
+        assert pt.matched_entry(row, dataclasses.replace(d128, dtype=cudnn.data_type.HALF)) is fallback  # f16_transfer_rubin_gen3_20261129
 
 
 @pytest.mark.L0

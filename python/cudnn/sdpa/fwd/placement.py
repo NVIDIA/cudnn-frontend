@@ -1186,19 +1186,21 @@ def _place_sm107_f16(caps: Capabilities, facts) -> str:
     if facts.device_cc != (10, 7):
         return TRAIL
     key = placement_table.class_key("sdpa_fwd_prefill_sm107", facts)
-    if key is not None and key[2:10] == ("bf16", (128, 128), "mtp", "paged", "window", False, "gqa", False):
+    if key is not None and key[3:10] == ((128, 128), "mtp", "paged", "window", False, "gqa", False):
         # sm107_d128_window_mtp_v4_20261118: FROST 0.32 of the default across windows 128-4096 (holdout 38 changed at 0.442, worst
-        # 1.037); long caches keep the backend where FROST lost (up to 1.35) or sat within the boards' ~15% gap.
+        # 1.037); long caches keep the backend where FROST lost (up to 1.35) or sat within the boards' ~15% gap. f16 follows
+        # (f16_transfer_rubin_gen3_20261129).
         units, tiles = facts.b * facts.h_kv, -(-facts.window_left // 128)
         lo, hi = SM107_D128_WINDOW_MTP_UNITS_BAND
         band = (lo <= units <= hi and tiles <= 8) or (tiles <= SM107_D128_WINDOW_MTP_NEAR_PARITY_TILES and facts.s_q >= 4 and units <= hi)
         return TRAIL if facts.s_kv >= SM107_D128_WINDOW_MTP_MIN_KV and band else LEAD
-    if key is not None and key[2:10] in (
-        ("bf16", (128, 128), "mtp", "paged", "window", False, "gqa_unpacked", False),
-        ("bf16", (128, 128), "verify", "paged", "window", False, "gqa_partial", False),
+    if key is not None and key[3:10] in (
+        ((128, 128), "mtp", "paged", "window", False, "gqa_unpacked", False),
+        ((128, 128), "verify", "paged", "window", False, "gqa_partial", False),
     ):
         # sm107_d128_window_unpacked_v2_20261118: few units over a wide window ran FROST 0.49-0.65 of the backend (ripple_swa-tp8:
-        # 10/1, b 1, window 1024); holdout 26 changed at 0.461, worst 0.941. Elsewhere the class keeps the hand rule.
+        # 10/1, b 1, window 1024); holdout 26 changed at 0.461, worst 0.941. Elsewhere the class keeps the hand rule. f16 follows
+        # (f16_transfer_rubin_gen3_20261129).
         if facts.b * facts.h_kv <= SM107_D128_WINDOW_UNPACKED_MAX_UNITS and -(-facts.window_left // 128) >= SM107_D128_WINDOW_UNPACKED_MIN_TILES:
             return LEAD
     d256_decode = _sm107_dense_d256_decode_leads(caps, facts)

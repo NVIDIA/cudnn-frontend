@@ -689,7 +689,7 @@ def matched_entry(row: str, facts) -> Optional[Entry]:
     key = class_key(row, facts)
     entry = _class_entry(key)
     if entry is None and key is not None and key[4] == "verify":
-        entry = _class_entry(class_key(row, facts, verify=False))
+        entry = _class_entry(class_key(row, facts, verify=False), phase="verify")
     return entry
 
 
@@ -802,7 +802,9 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # study f16_transfer_rubin_gen_20261129 (208 SMs): f16 twins of the Rubin nightly's decode and verify rows of three more studies
     # (d512 / D576 q1, d192 x 128 sink verify, d128 window verify), timed against their bf16 verdicts in a pre-registered holdout: the 22
     # changed cells ran 0.262 of the FE default before, worst 0.569. Study f16_transfer_rubin_gen2_20261129 adds sm107_window_gaps_20261118's
-    # decode / verify classes (DTYPE_TRANSFER_PHASES): 24 changed cells at 0.195, worst 0.485.
+    # decode / verify classes (DTYPE_TRANSFER_PHASES): 24 changed cells at 0.195, worst 0.485. Study f16_transfer_rubin_gen3_20261129 adds
+    # the three prefill studies for their MTP / verify answers, verify graphs included where they fall back to a prefill class (the
+    # prefill classes themselves stay on the hand rules): 63 changed cells at 0.068, worst 0.966.
     ("sdpa_fwd_prefill_sm107", "f16"): (
         "bf16",
         frozenset(
@@ -813,6 +815,9 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm107_decode_q1_20261112",
                 "sm107_dense_decode_20261031",
                 "sm107_paged_mtp_20261110",
+                "sm107_paged_prefill_20261109",
+                "sm107_paged_wide_gaps_20261118",
+                "sm107_thd_prefill_20261111",
                 "sm107_window_gaps_20261118",
             }
         ),
@@ -859,10 +864,18 @@ DTYPE_TRANSFER_PHASES: Dict[Tuple[str, str], FrozenSet[str]] = {
 """The class phases a dtype transfer answers for, where it does not answer for all of them."""
 
 
-def _class_entry(key: Optional[Tuple]) -> Optional[Entry]:
+def _class_entry(key: Optional[Tuple], phase: Optional[str] = None) -> Optional[Entry]:
+    """``phase`` is the graph's own phase when ``key`` is the prefill class a verify graph falls back to: a dtype transfer's phases
+    gate on it."""
     entry = _measured_entry(key)
     phases = None if key is None else DTYPE_TRANSFER_PHASES.get((key[0], key[2]))
-    if entry is None and key is not None and (key[0], key[2]) in DTYPE_TRANSFERS and not _timed_in_own_dtype(key) and (phases is None or key[4] in phases):
+    if (
+        entry is None
+        and key is not None
+        and (key[0], key[2]) in DTYPE_TRANSFERS
+        and not _timed_in_own_dtype(key)
+        and (phases is None or (phase or key[4]) in phases)
+    ):
         base, studies = DTYPE_TRANSFERS[(key[0], key[2])]
         borrowed = _measured_entry(key[:2] + (base,) + key[3:])
         entry = borrowed if borrowed is not None and borrowed.study in studies else None
