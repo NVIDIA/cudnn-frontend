@@ -680,14 +680,29 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # sm100_paged_unpacked_short_q_20261128: study sm100_paged_unpacked_f16_transfer_20261128 timed f16 graphs of its classes against
     # its bf16 entries (pre-registered holdouts, cuDNN 9.24.0.43): 60 changed cells per board ran 0.816 (B200, worst 1.038) and 0.661
     # (B300, worst 0.864) of the measured default.
+    # study f16_transfer_sm100_20261129 (B200 1000 W and B300 SXM6 1100 W, cuDNN 9.24.0.43): f16 twins of the GB200 / GB300 nightly rows
+    # whose verdict the transfer changes, up to three per class, timed against the other studies' bf16 verdicts: 49 changed cells ran
+    # 0.615 (B200) and 47 ran 0.557 (B300) of the FE default before, every shipped class at geomean <= 1.0 and worst <= 1.10.
+    # sm100_d128_window_prefill_unpacked_20261118 failed (1.04, worst 1.11; its bf16 twins lose there too) and is not transferred.
     ("sdpa_fwd_prefill_sm100", "f16"): (
         "bf16",
         frozenset(
             {
-                "sm100_paged_d64_d256_prefill_20261111",
-                "sm100_d256_paged_context_20261030",
+                "dense_d128_split_key_bw_20261123",
+                "sm100_d192x128_paged_924_20261123",
+                "sm100_d192x128_swa_sink_v2_20261121",
                 "sm100_d256_decode_v4_924_20261116",
+                "sm100_d256_paged_context_20261030",
+                "sm100_d512_paged_context_20261030",
+                "sm100_d512_paged_decode_b100_20261030",
+                "sm100_d576_decode_v3_924_20261116",
+                "sm100_d576_dense_decode_rt924_20261030",
+                "sm100_paged_d64_d256_prefill_20261111",
                 "sm100_paged_unpacked_short_q_20261128",
+                "sm100_prefill_d192_gaps_20261118",
+                "sm100_swa_prefill_20261031",
+                "sm100_window_decode_v2_20261121",
+                "sm103_swa_prefill_20261031",
             }
         ),
     ),
@@ -703,15 +718,17 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
 those studies' classes in it."""
 
 
+_OWN_DTYPE_DENSE_PREFILL: Dict[Tuple[str, Tuple[int, int], str], Tuple[Tuple[int, int], ...]] = {
+    # sm80_f16_dense_prefill_20261106 and sm80_dense_prefill_f16_20261107: A100 f16 dense prefill without a sink at these widths.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "f16"): ((64, 64), (128, 128), (256, 256)),
+    # sm103_dense_prefill_bf16_20261107's f16 holdout: B300 f16 dense prefill without a sink at these widths keeps the hand rules.
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16"): ((64, 64), (128, 128), (192, 192)),
+}
+
+
 def _timed_in_own_dtype(key: Tuple) -> bool:
     """A class a study of the graph's own dtype timed: its own entries or the hand rules answer there, never a dtype transfer."""
-    # sm80_f16_dense_prefill_20261106 and sm80_dense_prefill_f16_20261107: A100 f16 dense prefill without a sink at these widths.
-    return (
-        (key[0], key[2]) == ("sdpa_fwd_prefill_sm80", "f16")
-        and key[4:6] == ("prefill", "dense")
-        and key[3] in ((64, 64), (128, 128), (256, 256))
-        and not key[7]
-    )
+    return key[4:6] == ("prefill", "dense") and key[3] in _OWN_DTYPE_DENSE_PREFILL.get(key[:3], ()) and not key[7]
 
 
 def _class_entry(key: Optional[Tuple]) -> Optional[Entry]:

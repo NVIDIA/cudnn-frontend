@@ -1560,10 +1560,11 @@ def test_sm107_f16_borrows_the_transferred_studies():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("row", ["sdpa_fwd_prefill_sm80", "sdpa_fwd_prefill_sm90"])
-def test_ampere_hopper_f16_borrows_the_transferred_studies(row):
-    """Study f16_transfer_ampere_hopper_20261129: an A100 / H200 f16 graph answers from its bf16 twin's entry when that entry's study is in
-    the row's f16 transfer, unless f16 has an entry of its own there or (A100) its own dense prefill studies timed the class."""
+@pytest.mark.parametrize("row", ["sdpa_fwd_prefill_sm80", "sdpa_fwd_prefill_sm90", "sdpa_fwd_prefill_sm100"])
+def test_f16_borrows_the_transferred_studies(row):
+    """Studies f16_transfer_ampere_hopper_20261129 and f16_transfer_sm100_20261129: an A100 / H200 / B200 / B300 f16 graph answers from its
+    bf16 twin's entry when that entry's study is in the row's f16 transfer, unless f16 has an entry of its own there or a dense prefill
+    study of f16 itself timed the class (A100 d64 / d128 / d256, B300 d64 / d128 / d192)."""
     base, studies = pt.DTYPE_TRANSFERS[(row, "f16")]
     assert base == "bf16" and studies
     borrowed = set()
@@ -1686,7 +1687,7 @@ def test_sm107_paged_wide_head_verify_entries_lead(d, heads, s_qs):
 def test_sm100_paged_d192_prefill_entries_follow_the_study(device_cc):
     """Study sm100_prefill_d192_gaps_20261118 (B200, B300 transfer): paged THD d192 x 192 context (step5) leads with the full cache and
     with a window, on and off the tile, on cc 10.0 and 10.3. The mimo d192 x 128 classes failed their holdout there; paged d192 x 128
-    now has its own study (sm100_d192x128_paged_924_20261123)."""
+    now has its own study (sm100_d192x128_paged_924_20261123). f16 borrows the bf16 entries (f16_transfer_sm100_20261129)."""
     row = "sdpa_fwd_prefill_sm100"
 
     def paged(**over):
@@ -1699,7 +1700,7 @@ def test_sm100_paged_d192_prefill_entries_follow_the_study(device_cc):
         assert pt.lookup(row, paged(**over)) is True, over
         assert pt.matched_entry(row, paged(**over)).study == "sm100_prefill_d192_gaps_20261118"
     assert pt.matched_entry(row, paged(d_v=128)).study == "sm100_d192x128_paged_924_20261123"  # mimo d192 x 128: its own study
-    assert pt.lookup(row, paged(dtype=cudnn.data_type.HALF)) is None
+    assert pt.matched_entry(row, paged(dtype=cudnn.data_type.HALF)).study == "sm100_prefill_d192_gaps_20261118"
 
 
 @pytest.mark.L0
