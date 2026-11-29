@@ -882,7 +882,21 @@ def _measured_entry(key: Optional[Tuple]) -> Optional[Entry]:
     return entry if entry is not None and entry.study in studies else None
 
 
+SMALL_PART_TRAILS: Dict[Tuple[str, Tuple[int, int]], Tuple[int, FrozenSet[Tuple]]] = {
+    # study h20_d256_q1_20261129 (H20 500 W, 78 SMs, cuDNN 9.24.0.43; pre-registered holdout on fresh nightly rows, scored once): dense d256 q1
+    # GQA trailing ran 0.833 of the FE default before over 12 changed cells (worst 0.930); its entry was fit on 132-SM parts, where it leads.
+    # The paged d256 q1 class failed there (worst 1.171) and keeps its entry. H100 PCIe (114 SMs) leads both (same_cc_small_parts_audit).
+    ("sdpa_fwd_prefill_sm90", (9, 0)): (100, frozenset({((256, 256), "q1", "dense", "none", False, "gqa")})),
+}
+"""Classes (dims, phase, layout, mask, sink, group) that trail on a part of the row's cc with fewer SMs than the bound, whatever the cc's
+entries say: those entries were fit on larger parts."""
+
+
 def lookup(row: str, facts) -> Optional[bool]:
+    key = class_key(row, facts)
+    small = None if key is None else SMALL_PART_TRAILS.get(key[:2])
+    if small is not None and 0 < (facts.device_sm_count or 0) < small[0] and key[3:9] in small[1]:
+        return False
     entry = matched_entry(row, facts)
     return None if entry is None else _answer(entry, facts)
 

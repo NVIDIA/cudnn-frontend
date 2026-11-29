@@ -1564,6 +1564,24 @@ def test_sm107_f16_borrows_the_transferred_studies():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF], ids=["bf16", "f16"])
+def test_small_part_trails_only_below_its_sm_bound(dtype):
+    """Study h20_d256_q1_20261129: a class in SMALL_PART_TRAILS trails on a part of its cc with fewer SMs than the bound, and answers from its
+    entry as before on larger parts and on a graph whose SM count is unknown."""
+    for (row, cc), (bound, classes) in pt.SMALL_PART_TRAILS.items():
+        for key, entry in pt.TABLE.items():
+            if key[0] != row or key[1] != cc or key[2] != "bf16" or key[3:9] not in classes:
+                continue
+            (dims, phase, layout, mask, sink, group), kv = key[3:9], 8192 + (1 if key[9] else 0)
+            assert (phase, mask, sink) == ("q1", "none", False) and group == "gqa", key  # the facts below build this class only
+            f = dict(b=8, h_q=32, h_kv=2, s_q=1, s_kv=kv, d_qk=dims[0], d_v=dims[1], dtype=dtype, device_cc=cc, has_paged_kv=layout == "paged")
+            assert pt.class_key(row, _facts(**f))[3:10] == key[3:10], key
+            assert pt.lookup(row, _facts(**f, device_sm_count=bound - 1)) is False, key
+            big = pt.lookup(row, _facts(**f, device_sm_count=bound))
+            assert big is not None and big == pt.lookup(row, _facts(**f)), key
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("part", [(8, 6), (8, 9)], ids=["sm86", "sm89"])
 def test_ampere_parts_borrow_the_transferred_studies(part):
     """Studies sm86_part_transfer_20261129 (A10) and sm89_part_transfer_20261129 (L40S): a cc 8.6 / 8.9 bf16 graph answers from the cc 8.0
