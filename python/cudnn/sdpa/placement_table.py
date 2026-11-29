@@ -586,7 +586,9 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
     # study sm89_part_transfer_20261129 (L40S 350 W, 142 SMs, cuDNN 9.24.0.43): bf16 and f16 graphs of the A100 nightly's rows whose
     # verdict the transfer changes, timed against these studies' cc 8.0 verdicts (pre-registered holdout, scored once): 176 changed cells
     # ran 0.322 of the FE default before, every shipped class at geomean <= 1.0 and worst <= 1.10. sm80_paged_d256_q1_v3_pcie_20261118 and
-    # sm80_thd_verify_d64_pcie_20261118 failed there; studies with no changed row to time stay cc 8.0 only.
+    # sm80_thd_verify_d64_pcie_20261118 failed there; studies with no changed row to time stay cc 8.0 only. Study
+    # sm89_l4_generalization_20261129 re-timed the transfer on an L4 (58 SMs, 72 W): 170 changed cells at 0.358, worst 1.028;
+    # sm80_dense_d256_q1_v3_pcie_20261121 failed there (1.008) and is not transferred.
     (8, 9): (
         (8, 0),
         frozenset(
@@ -599,7 +601,6 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
                 "sm80_dense_chunk_20261117",
                 "sm80_dense_d128_gqa_v4_split_20261117",
                 "sm80_dense_d128_split_key_v2_20261122",
-                "sm80_dense_d256_q1_v3_pcie_20261121",
                 "sm80_dense_prefill_20261031",
                 "sm80_dense_prefill_r4_20261101",
                 "sm80_gen_gaps_20261117",
