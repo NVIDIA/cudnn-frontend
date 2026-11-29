@@ -1584,6 +1584,17 @@ def test_small_part_trails_only_below_its_sm_bound(dtype):
 
 
 @pytest.mark.L0
+def test_lookup_builds_the_class_key_once(monkeypatch):
+    """The SMALL_PART_TRAILS check and the entry match share one class key (it dominates a lookup's host cost)."""
+    calls = []
+    class_key = pt.class_key
+    monkeypatch.setattr(pt, "class_key", lambda row, facts, verify=True: calls.append(verify) or class_key(row, facts, verify))
+    f = dict(b=8, h_q=32, h_kv=2, s_q=1, s_kv=8192, d_qk=256, d_v=256, has_paged_kv=False, device_cc=(9, 0), device_sm_count=132)
+    assert pt.lookup("sdpa_fwd_prefill_sm90", _facts(**f)) is not None
+    assert calls == [True]
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("part", [(8, 6), (8, 9)], ids=["sm86", "sm89"])
 def test_ampere_parts_borrow_the_transferred_studies(part):
     """Studies sm86_part_transfer_20261129 (A10) and sm89_part_transfer_20261129 (L40S): a cc 8.6 / 8.9 bf16 graph answers from the cc 8.0

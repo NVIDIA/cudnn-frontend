@@ -686,7 +686,10 @@ def _holds(direction: str, threshold: float, feature: str, facts) -> bool:
 def matched_entry(row: str, facts) -> Optional[Entry]:
     """The entry :func:`lookup` answers from: the graph's own class, else a part transfer's borrowed class. A ``verify`` class
     no study answers keeps the ``prefill`` class it had before that phase existed."""
-    key = class_key(row, facts)
+    return _matched_entry(row, facts, class_key(row, facts))
+
+
+def _matched_entry(row: str, facts, key: Optional[Tuple]) -> Optional[Entry]:
     entry = _class_entry(key)
     if entry is None and key is not None and key[4] == "verify":
         entry = _class_entry(class_key(row, facts, verify=False), phase="verify")
@@ -910,7 +913,7 @@ def lookup(row: str, facts) -> Optional[bool]:
     small = None if key is None else SMALL_PART_TRAILS.get(key[:2])
     if small is not None and 0 < (facts.device_sm_count or 0) < small[0] and key[3:9] in small[1]:
         return False
-    entry = matched_entry(row, facts)
+    entry = _matched_entry(row, facts, key)
     return None if entry is None else _answer(entry, facts)
 
 
