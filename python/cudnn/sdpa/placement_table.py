@@ -709,9 +709,21 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # study f16_transfer_rubin_20261127: Rubin f16 paged / dense MTP and decode timed against these studies' bf16 verdicts (208 SMs, a
     # pre-registered 115-cell holdout): the 53 changed f16 cells ran 0.107 of the measured default, worst 1.031. f16 THD prefill is not
     # transferred: a borrowed bf16 prefill entry lost 1.78x on an unpacked GQA3 cell.
+    # study f16_transfer_rubin_gen_20261129 (208 SMs): f16 twins of the Rubin nightly's decode and verify rows of three more studies
+    # (d512 / D576 q1, d192 x 128 sink verify, d128 window verify), timed against their bf16 verdicts in a pre-registered holdout: the 22
+    # changed cells ran 0.262 of the FE default before, worst 0.569.
     ("sdpa_fwd_prefill_sm107", "f16"): (
         "bf16",
-        frozenset({"sm107_paged_mtp_20261110", "sm107_d128_paged_mtp_unpacked_20261118", "sm107_dense_decode_20261031"}),
+        frozenset(
+            {
+                "sm107_d128_paged_mtp_unpacked_20261118",
+                "sm107_d128_window_mtp_verify_20261118",
+                "sm107_d192x128_sink_verify_20261118",
+                "sm107_decode_q1_20261112",
+                "sm107_dense_decode_20261031",
+                "sm107_paged_mtp_20261110",
+            }
+        ),
     ),
 }
 """A dtype with no study of its own may borrow another dtype's entries on a row, study by study, once a transfer check timed

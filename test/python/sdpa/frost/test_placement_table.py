@@ -2087,14 +2087,14 @@ def test_sm107_paged_d128_unpacked_mtp_entries_follow_the_study():
 @pytest.mark.parametrize("h_kv", [1, 2])
 def test_sm107_paged_mla_single_row_decode_follows_the_q1_study(d, h_kv):
     """Study sm107_decode_q1_20261112 leads paged d512 / D576 s_q == 1 at every length on and off the tile, h_kv 1 and 2 (FROST
-    0.12-0.83 of the backend). f16 and another part keep the hand rules."""
+    0.12-0.83 of the backend). f16 borrows the bf16 entries (f16_transfer_rubin_gen_20261129); another part keeps the hand rules."""
     row = "sdpa_fwd_prefill_sm107"
     for s_kv in (131072, 131071, 1024, 1023):
         facts = _facts(b=128, h_q=16 * h_kv, h_kv=h_kv, s_q=1, s_kv=s_kv, d_qk=d[0], d_v=d[1], device_cc=(10, 7), page_size=64, padded=True)
         assert pt.lookup(row, facts) is True
         assert pt.matched_entry(row, facts).study == "sm107_decode_q1_20261112"
     facts = dict(b=8, h_q=64, h_kv=1, s_q=1, s_kv=8192, d_qk=d[0], d_v=d[1], page_size=64, padded=True)
-    assert pt.lookup(row, _facts(device_cc=(10, 7), dtype=cudnn.data_type.HALF, **facts)) is None
+    assert pt.matched_entry(row, _facts(device_cc=(10, 7), dtype=cudnn.data_type.HALF, **facts)).study == "sm107_decode_q1_20261112"
     assert pt.lookup(row, _facts(device_cc=(10, 3), **facts)) is None
 
 
