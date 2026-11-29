@@ -710,9 +710,20 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
 those studies' classes in it."""
 
 
+def _timed_in_own_dtype(key: Tuple) -> bool:
+    """A class a study of the graph's own dtype timed: its own entries or the hand rules answer there, never a dtype transfer."""
+    # sm80_f16_dense_prefill_20261106 and sm80_dense_prefill_f16_20261107: A100 f16 dense prefill without a sink at these widths.
+    return (
+        (key[0], key[2]) == ("sdpa_fwd_prefill_sm80", "f16")
+        and key[4:6] == ("prefill", "dense")
+        and key[3] in ((64, 64), (128, 128), (256, 256))
+        and not key[7]
+    )
+
+
 def _class_entry(key: Optional[Tuple]) -> Optional[Entry]:
     entry = _measured_entry(key)
-    if entry is None and key is not None and (key[0], key[2]) in DTYPE_TRANSFERS:
+    if entry is None and key is not None and (key[0], key[2]) in DTYPE_TRANSFERS and not _timed_in_own_dtype(key):
         base, studies = DTYPE_TRANSFERS[(key[0], key[2])]
         borrowed = _measured_entry(key[:2] + (base,) + key[3:])
         entry = borrowed if borrowed is not None and borrowed.study in studies else None
