@@ -583,6 +583,75 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
             }
         ),
     ),
+    # study sm89_part_transfer_20261129 (L40S 350 W, 142 SMs, cuDNN 9.24.0.43): bf16 and f16 graphs of the A100 nightly's rows whose
+    # verdict the transfer changes, timed against these studies' cc 8.0 verdicts (pre-registered holdout, scored once): 176 changed cells
+    # ran 0.322 of the FE default before, every shipped class at geomean <= 1.0 and worst <= 1.10. sm80_paged_d256_q1_v3_pcie_20261118 and
+    # sm80_thd_verify_d64_pcie_20261118 failed there; studies with no changed row to time stay cc 8.0 only.
+    (8, 9): (
+        (8, 0),
+        frozenset(
+            {
+                "sm80_d192_gqa_r5_20261112",
+                "sm80_d512_decode_v3_pcie_20261121",
+                "sm80_d64_verify_place_20261128",
+                "sm80_decode_20261112",
+                "sm80_decode_gaps_20261117",
+                "sm80_dense_chunk_20261117",
+                "sm80_dense_d128_gqa_v4_split_20261117",
+                "sm80_dense_d128_split_key_v2_20261122",
+                "sm80_dense_d256_q1_v3_pcie_20261121",
+                "sm80_dense_prefill_20261031",
+                "sm80_dense_prefill_r4_20261101",
+                "sm80_gen_gaps_20261117",
+                "sm80_paged_d192x128_pcie_20261121",
+                "sm80_paged_d192x192_swa_pcie_20261124",
+                "sm80_paged_d192x192_v2_20261117",
+                "sm80_paged_d256_swa_v4_pcie_20261121",
+                "sm80_paged_d256_v7_pcie_20261118",
+                "sm80_paged_d64_ontile_pcie_20261118",
+                "sm80_paged_d64_swa_pcie_20261118",
+                "sm80_paged_mtp_sink_20261117",
+                "sm80_paged_wide_verify_20261117",
+                "sm80_paged_wide_verify_v2_20261117",
+                "sm80_paged_window_decode_pcie_20261118",
+                "sm80_prefill_gaps_20261117",
+                "sm80_sink_split_20261128",
+            }
+        ),
+    ),
+    # study sm86_part_transfer_20261129 (A10 150 W, 72 SMs, cuDNN 9.24.0.43), the same check: 176 changed cells at 0.270. The two d256 q1
+    # cost thresholds and sm80_decode_20261112 (its windowed d64 sink MTP class, 1.02) failed there.
+    (8, 6): (
+        (8, 0),
+        frozenset(
+            {
+                "sm80_d192_gqa_r5_20261112",
+                "sm80_d512_decode_v3_pcie_20261121",
+                "sm80_d64_verify_place_20261128",
+                "sm80_decode_gaps_20261117",
+                "sm80_dense_chunk_20261117",
+                "sm80_dense_d128_gqa_v4_split_20261117",
+                "sm80_dense_d128_split_key_v2_20261122",
+                "sm80_dense_prefill_20261031",
+                "sm80_dense_prefill_r4_20261101",
+                "sm80_gen_gaps_20261117",
+                "sm80_paged_d192x128_pcie_20261121",
+                "sm80_paged_d192x192_swa_pcie_20261124",
+                "sm80_paged_d192x192_v2_20261117",
+                "sm80_paged_d256_swa_v4_pcie_20261121",
+                "sm80_paged_d256_v7_pcie_20261118",
+                "sm80_paged_d64_ontile_pcie_20261118",
+                "sm80_paged_d64_swa_pcie_20261118",
+                "sm80_paged_mtp_sink_20261117",
+                "sm80_paged_wide_verify_20261117",
+                "sm80_paged_wide_verify_v2_20261117",
+                "sm80_paged_window_decode_pcie_20261118",
+                "sm80_prefill_gaps_20261117",
+                "sm80_sink_split_20261128",
+                "sm80_thd_verify_d64_pcie_20261118",
+            }
+        ),
+    ),
 }
 """A part with no study of its own may borrow a measured part's entries, study by study, once a transfer check timed that
 study's classes on it."""
@@ -735,6 +804,9 @@ those studies' classes in it."""
 _OWN_DTYPE_DENSE_PREFILL: Dict[Tuple[str, Tuple[int, int], str], Tuple[Tuple[int, int], ...]] = {
     # sm80_f16_dense_prefill_20261106 and sm80_dense_prefill_f16_20261107: A100 f16 dense prefill without a sink at these widths.
     ("sdpa_fwd_prefill_sm80", (8, 0), "f16"): ((64, 64), (128, 128), (256, 256)),
+    # cc 8.9 / 8.6 borrow the A100 entries (PART_TRANSFERS); their f16 dense prefill in the A100 f16 studies' scope keeps the hand rules too.
+    ("sdpa_fwd_prefill_sm80", (8, 9), "f16"): ((64, 64), (128, 128), (256, 256)),
+    ("sdpa_fwd_prefill_sm80", (8, 6), "f16"): ((64, 64), (128, 128), (256, 256)),
     # sm103_dense_prefill_bf16_20261107's f16 holdout: B300 f16 dense prefill without a sink at these widths keeps the hand rules.
     ("sdpa_fwd_prefill_sm100", (10, 3), "f16"): ((64, 64), (128, 128), (192, 192)),
 }

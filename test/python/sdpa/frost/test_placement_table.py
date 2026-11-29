@@ -647,8 +647,8 @@ def test_sm80_paged_d128_mha_mtp_follows_its_study(s_kv):
 def test_sm80_paged_d64_sink_mtp_follows_its_study(window_left, s_kv):
     """Study sm80_paged_mtp_sink_20261117 (A100, gpt-oss's paged generation graph): windowed d64 sink MTP rows lead once enough tiles
     are in flight and keep the backend at b 1. Over the whole cache the row splits these graphs and they lead at every launch size
-    (study sm80_sink_split_20261128). f16 borrows the bf16 entries (f16_transfer_ampere_hopper_20261129); another part keeps the hand
-    rules (no sink: sm80_gen_gaps_20261117)."""
+    (study sm80_sink_split_20261128). f16 borrows the bf16 entries (f16_transfer_ampere_hopper_20261129) and cc 8.6 the cc 8.0 ones
+    (sm86_part_transfer_20261129); no sink: sm80_gen_gaps_20261117."""
     row = "sdpa_fwd_prefill_sm80"
 
     def mtp(**over):
@@ -665,7 +665,7 @@ def test_sm80_paged_d64_sink_mtp_follows_its_study(window_left, s_kv):
     assert pt.matched_entry(row, mtp(b=1, h_q=8, h_kv=1)).study == study
     assert pt.matched_entry(row, mtp(has_sink=False)).study == "sm80_gen_gaps_20261117"  # no sink: the generation-gaps study
     assert pt.matched_entry(row, mtp(dtype=cudnn.data_type.HALF)).study == study
-    assert pt.lookup(row, mtp(device_cc=(8, 6))) is None
+    assert pt.matched_entry(row, mtp(device_cc=(8, 6))).study == study
 
 
 @pytest.mark.L0
@@ -1486,7 +1486,8 @@ def test_sm80_f16_dense_prefill_entries_are_their_own_study():
 @pytest.mark.parametrize("s_kv", [2048, 2049], ids=["on_tile", "off_tile"])
 def test_sm80_d192_gqa_prefill_leads_at_every_query_length(causal, s_kv):
     """Study sm80_d192_gqa_r5_20261112 replaces the q >= 271 threshold of the D192/V128 GQA classes: with packed GQA and split-KV
-    FROST leads from 16 query tokens up (the old b1 64/8 q192 loss is gone). MHA and another Ampere part keep their own answers."""
+    FROST leads from 16 query tokens up (the old b1 64/8 q192 loss is gone). MHA keeps its own answer; cc 8.6 borrows the entries
+    (sm86_part_transfer_20261129)."""
     row = "sdpa_fwd_prefill_sm80"
 
     def prefill(s_q, **over):
@@ -1499,7 +1500,7 @@ def test_sm80_d192_gqa_prefill_leads_at_every_query_length(causal, s_kv):
         assert pt.lookup(row, prefill(s_q)) is True, s_q
         assert pt.matched_entry(row, prefill(s_q)).study == "sm80_d192_gqa_r5_20261112"
     assert getattr(pt.matched_entry(row, prefill(192, h_q=8)), "study", None) != "sm80_d192_gqa_r5_20261112"
-    assert pt.lookup(row, prefill(192, device_cc=(8, 6))) is None
+    assert pt.matched_entry(row, prefill(192, device_cc=(8, 6))).study == "sm80_d192_gqa_r5_20261112"
 
 
 @pytest.mark.L0
@@ -1560,6 +1561,24 @@ def test_sm107_f16_borrows_the_transferred_studies():
         borrowed |= {entry.study} if lends else set()
     assert borrowed == set(studies)  # every transferred study lends at least one class
     assert not {"sm107_thd_prefill_20261111", "sm107_paged_prefill_20261109"} & studies
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("part", [(8, 6), (8, 9)], ids=["sm86", "sm89"])
+def test_ampere_parts_borrow_the_transferred_studies(part):
+    """Studies sm86_part_transfer_20261129 (A10) and sm89_part_transfer_20261129 (L40S): a cc 8.6 / 8.9 bf16 graph answers from the cc 8.0
+    entry of its class exactly when that entry's study is in the part's transfer."""
+    base, studies = pt.PART_TRANSFERS[part]
+    assert base == (8, 0) and studies
+    borrowed = set()
+    for key, entry in pt.TABLE.items():
+        if key[0] != "sdpa_fwd_prefill_sm80" or key[1] != base or key[2] != "bf16":
+            continue
+        twin = key[:1] + (part,) + key[2:]
+        assert twin not in pt.TABLE, key  # the part answers only through the transfer
+        assert (pt._class_entry(twin) is entry) == (entry.study in studies), key
+        borrowed |= {entry.study} & studies
+    assert borrowed == set(studies)
 
 
 @pytest.mark.L0

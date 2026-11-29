@@ -167,8 +167,8 @@ def test_a_trail_only_row_leads_where_a_generated_entry_says_so(monkeypatch, ent
 @pytest.mark.parametrize("s_kv", [131072, 131073], ids=["on_tile", "off_tile"])
 def test_sm80_d128_gqa_long_kv_chunks_lead(s_kv):
     """Studies sm80_dense_d128_gqa_v4_split_20261117 and sm80_dense_d128_split_key_v2_20261122 (A100): bf16 dense d128 GQA causal
-    prefill leads with few query rows / tiles over a long cache; many rows, f16 or another part trail. A short cache that k_prefetch
-    still splits 4 ways is the split class's and leads too."""
+    prefill leads with few query rows / tiles over a long cache, on cc 8.6 through its part transfer too; many rows or f16 trail. A
+    short cache that k_prefetch still splits 4 ways is the split class's and leads too."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -184,7 +184,7 @@ def test_sm80_d128_gqa_long_kv_chunks_lead(s_kv):
     assert placement_table.matched_entry("sdpa_fwd_prefill_sm80", short).study == "sm80_dense_d128_split_key_v2_20261122"
     assert placement.place(row, short) == placement.LEAD
     assert placement.place(row, f(dtype=cudnn.data_type.HALF)) == placement.TRAIL
-    assert placement.place(row, f(device_cc=(8, 6))) == placement.TRAIL
+    assert placement.place(row, f(device_cc=(8, 6))) == placement.LEAD  # sm86_part_transfer_20261129
 
 
 @pytest.mark.L0
