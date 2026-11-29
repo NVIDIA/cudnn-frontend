@@ -1621,19 +1621,22 @@ class pygraph:
             self._lowered_graph.deselect_workspace_greater_than(workspace_limit)
         return self
 
-    def _workspace_cap(self, handle: Any) -> Optional[int]:
+    def _workspace_cap(self, handle: Any, device: Optional[int] = None) -> Optional[int]:
         """The most workspace a plan may need: deselect_workspace_greater_than()'s limit, else the memory of
-        the GPU the plan builds for. No allocation can exceed that, so without the cap the walk could settle on
-        a plan that never runs ahead of one that does. None on the deviceless (``device_property``) path."""
+        the GPU the plan builds for (``device`` when given, else the handle's). No allocation can exceed that, so
+        without the cap the walk could settle on a plan that never runs ahead of one that does. None on the
+        deviceless (``device_property``) path."""
         if self._workspace_limit is not None:
             return self._workspace_limit
         if self._cpp_graph_kwargs.get("device_property") is not None:
             return None
-        device = self._python_plan_device(handle)
+        if device is None:
+            device = self._python_plan_device(handle)
         return None if device is None else device_info(device).total_memory
 
     def _check_python_plan_workspace(self, index: int, ctx: Any = None) -> None:
-        cap = self._workspace_cap(ctx.handle if ctx is not None else self._handle)
+        # A compiled plan is checked against the GPU it was built for: a rebuild reuses it there, whatever device is current.
+        cap = self._workspace_cap(ctx.handle if ctx is not None else self._handle, self._plan_devices.get(index))
         if cap is not None:
             need = self._compiled_plans[index].get_workspace_size()
             if need > cap:

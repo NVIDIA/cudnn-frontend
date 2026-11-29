@@ -1842,6 +1842,40 @@ def test_a_plan_needing_more_than_the_device_holds_is_skipped(monkeypatch, limit
     assert g.selected_engine.name == ("stub" if limit is None else "hungry")
 
 
+def test_a_cached_plan_is_capped_by_the_gpu_it_was_built_for(monkeypatch):
+    """A rebuild reuses a compiled plan on the GPU it was built for, so a smaller GPU made current since does not reject it; a
+    caller's limit still applies."""
+    from types import SimpleNamespace
+
+    import cudnn
+    from cudnn import _pygraph
+
+    class Hungry(StubEngine):
+        name = "hungry"
+        engine_id = _FAKE + 72
+
+        def build_plan(self, graph, plan, ctx=None):
+            built = super().build_plan(graph, plan, ctx)
+            built.get_workspace_size = lambda: 4096
+            return built
+
+    current = [0]
+    monkeypatch.setattr(_pygraph.pygraph, "_python_plan_device", staticmethod(lambda handle: current[0]))
+    monkeypatch.setattr(_pygraph, "device_info", lambda ordinal: SimpleNamespace(total_memory={0: 8192, 1: 1024}[ordinal]))
+    g = pygraph()
+    _offer(monkeypatch, Hungry())
+    g.matmul(torch.randn(2, 3), torch.randn(3, 2))
+    g.create_execution_plans()
+    idx = _index_of(g, "hungry")
+    g.build_plan_at_index(idx)
+    current[0] = 1
+    g.build_plan_at_index(idx)
+    assert g._plan_devices[idx] == 0
+    g.deselect_workspace_greater_than(4095)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="over the 4095 limit"):
+        g.build_plan_at_index(idx)
+
+
 def test_the_device_cap_reaches_the_backend_graph(monkeypatch):
     """The lowered C++ graph gets the same cap, so the backend's own plan walk skips a plan the GPU cannot hold."""
 
