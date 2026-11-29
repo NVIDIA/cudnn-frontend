@@ -1584,6 +1584,17 @@ def test_small_part_trails_only_below_its_sm_bound(dtype):
 
 
 @pytest.mark.L0
+def test_lookup_builds_the_class_key_once(monkeypatch):
+    """The SMALL_PART_TRAILS check and the entry match share one class key (it dominates a lookup's host cost)."""
+    calls = []
+    class_key = pt.class_key
+    monkeypatch.setattr(pt, "class_key", lambda row, facts, verify=True: calls.append(verify) or class_key(row, facts, verify))
+    f = dict(b=8, h_q=32, h_kv=2, s_q=1, s_kv=8192, d_qk=256, d_v=256, has_paged_kv=False, device_cc=(9, 0), device_sm_count=132)
+    assert pt.lookup("sdpa_fwd_prefill_sm90", _facts(**f)) is not None
+    assert calls == [True]
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("part", [(8, 6), (8, 9)], ids=["sm86", "sm89"])
 def test_ampere_parts_borrow_the_transferred_studies(part):
     """Studies sm86_part_transfer_20261129 (A10) and sm89_part_transfer_20261129 (L40S): a cc 8.6 / 8.9 bf16 graph answers from the cc 8.0
@@ -1606,12 +1617,16 @@ def test_ampere_parts_borrow_the_transferred_studies(part):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("row", ["sdpa_fwd_prefill_sm80", "sdpa_fwd_prefill_sm90", "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm120"])
+@pytest.mark.parametrize(
+    "row",
+    ["sdpa_fwd_prefill_sm80", "sdpa_fwd_prefill_sm90", "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm120"]
+    + ["sdpa_bwd_sm80", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256", "sdpa_bwd_sm107", "sdpa_bwd_sm120"],
+)
 def test_f16_borrows_the_transferred_studies(row):
-    """Studies f16_transfer_ampere_hopper_20261129, f16_transfer_sm100_20261129 and f16_transfer_sm120_20261129: an A100 / H200 / B200 /
-    B300 / RTX PRO 6000 f16 graph answers from its bf16 twin's entry when that entry's study is in the row's f16 transfer, unless f16 has an
-    entry of its own there or a dense prefill study of f16 itself timed the class (A100 d64 / d128 / d256 outside _OWN_DTYPE_UNTIMED, B300
-    d64 / d128 / d192)."""
+    """Studies f16_transfer_ampere_hopper_20261129, f16_transfer_sm100_20261129, f16_transfer_sm120_20261129 and (backward)
+    f16_bwd_transfer_20261129: an f16 graph answers from its bf16 twin's entry when that entry's study is in the row's f16 transfer, unless
+    f16 has an entry of its own there (SM120 / SM80 native f16 backward studies) or a dense prefill study of f16 itself timed the class
+    (A100 d64 / d128 / d256 outside _OWN_DTYPE_UNTIMED, B300 d64 / d128 / d192)."""
     base, studies = pt.DTYPE_TRANSFERS[(row, "f16")]
     assert base == "bf16" and studies
     borrowed = set()
