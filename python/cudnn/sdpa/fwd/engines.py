@@ -1153,8 +1153,13 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
     ):
         return "prepared FP8 serves SM100, SM107 or SM120 scalar-scaled outputs"
     if capabilities.sm_lo == 120 and facts.has_paged_kv:
-        if facts.thd or facts.is_fp8 or facts.is_mxfp8 or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, decode=True, d512=True, d576=True):
-            return "SM120 paged KV requires FP16/BF16 dense Q with head dims through 256 or D512/D576-V512 wide envelopes, divisible by 8"
+        if (
+            facts.thd
+            or facts.is_mxfp8
+            or (facts.is_fp8 and not capabilities.paged_kv)
+            or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, decode=True, d512=True, d576=True)
+        ):
+            return "SM120 paged KV requires FP16/BF16 or per-tensor FP8 dense Q with head dims through 256 or D512/D576-V512 wide envelopes, divisible by 8"
     if facts.has_bias and capabilities.sm_lo == 120 and facts.shape_overrides:
         return "SM120 additive bias does not support execute-time shape/stride overrides"
     if facts.has_bias and capabilities.bias_d_shapes is None and capabilities.sm_lo not in (90, 120):
@@ -2902,14 +2907,21 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             reason = _prepared_decline_reason(capabilities, facts, knobs.split_kv if knobs is not None else None)
             if reason is not None:
                 return reason
+            # The FP8 general tile pages through TMA boxes at every head tile and split.
             if (
                 knobs is not None
+                and not capabilities.is_fp8
                 and (knobs.split_kv or 1) > 1
                 and knobs.tile_m not in (16, 32)
                 and _selected_d_shape(capabilities, facts, knobs) not in WIDE_F16_FLAVORS
             ):
                 return "SM120 paged KV split requires a decode tile (tile_m=16 or 32) or a D512/D576 tile"
-            if knobs is not None and knobs.tile_m not in (16, 32) and not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, d512=True, d576=True):
+            if (
+                knobs is not None
+                and not capabilities.is_fp8
+                and knobs.tile_m not in (16, 32)
+                and not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, d512=True, d576=True)
+            ):
                 return "SM120 paged KV head dims above 128 require a decode tile (tile_m=16 or 32) or a D512/D576 tile"
         if not capabilities.independent_paged_pool_counts and facts.paged_pool_counts[0] != facts.paged_pool_counts[1]:
             return "this engine requires equal K/V page-pool capacities"
@@ -4092,10 +4104,13 @@ def _sm100_fp8_spec(*, arch: str = "sm100") -> EngineSpec:
             # strides, including the shared D576/V512 MLA record. Dense Q,
             # scalar-scaled O, padding/causal/windows, sink and legal KV splits
             # compose with the loader. Native Rubin serves dense-Q D512 pools
-            # through its role-split pipeline. THD D512 and block-scaled O decline.
+            # through its role-split pipeline and dense-Q D64/D128/D256 pools through the multi-Q / single-Q bodies.
+            # THD D512 and block-scaled O decline.
             paged_kv=True,
             paged_d_shapes=(
-                frozenset({(512, 512)}) if rubin_row else frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512), SM100_NATIVE_D576_SHAPE})
+                frozenset({(64, 64), (128, 128), (256, 256), (512, 512)})
+                if rubin_row
+                else frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512), SM100_NATIVE_D576_SHAPE})
             ),
             # Multi-wave launches are served: the former single_wave_only gate
             # (wrong O past one wave) was removed after the kernel's TMEM stats
@@ -4491,8 +4506,8 @@ def _sm107_small_fp8_specs():
         d_pad_multiple=16,
         d_envelope_floors=(),
         thd_d_shapes=d128,
-        paged_kv=False,
-        paged_d_shapes=frozenset(),
+        paged_kv=True,
+        paged_d_shapes=shapes,
         split_d_shapes=shapes,
         pack_gqa_d_shapes=shapes,
         cgas_by_d_shape=(((64, 64), frozenset({1, 2})),),
@@ -4506,6 +4521,8 @@ def _sm107_small_fp8_specs():
         base,
         implementation=_sm107_swap_fp8_owner.NAME,
         d_shapes=d128,
+        paged_kv=False,
+        paged_d_shapes=frozenset(),
         thd=False,
         thd_padded_stats=False,
         thd_d_shapes=frozenset(),
@@ -4546,8 +4563,8 @@ def _sm107_mid_fp8_specs():
             d_pad_multiple=16,
             d_envelope_floors=(),
             thd_d_shapes=shape,
-            paged_kv=False,
-            paged_d_shapes=frozenset(),
+            paged_kv=dims == (256, 256),
+            paged_d_shapes=shape if dims == (256, 256) else frozenset(),
             split_d_shapes=shape,
             pack_gqa_d_shapes=shape,
             out_dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
@@ -5903,6 +5920,9 @@ def _sm120_fp8_spec() -> EngineSpec:
             bottom_right=True,
             swa=True,
             right_band_widening=True,
+            # Dense-Q page pools on the general tiles (sm120/fp8_general page-box TMA loads); not the D512 tile.
+            paged_kv=True,
+            paged_d_shapes=frozenset(_SM120_QUANT_GENERAL_SHAPES),
             padded=True,
             sink=True,
             stats=True,

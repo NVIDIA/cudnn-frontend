@@ -1595,7 +1595,8 @@ def _run_graph_fp8(
     import cudnn.sdpa  # noqa: F401 — registers the FROST engines
     from cudnn.sdpa.fwd.engines import engine_name
 
-    target_engine = fp8_engine_names(arch="sm107" if torch.cuda.get_device_capability() == (10, 7) else "sm100")
+    cc = torch.cuda.get_device_capability()
+    target_engine = fp8_engine_names(arch="sm107" if cc == (10, 7) else "sm120" if cc[0] == 12 else "sm100")
     dev = "cuda"
     scale = 1.0 / math.sqrt(d)
     d_v = d if d_v is None else d_v
