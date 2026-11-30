@@ -180,8 +180,8 @@ routing.
 
 On SM100 the block-scaled GLU kernel (FC1 forward) and the BF16 and MXFP8 dGLU kernels (backward) take the input
 direction (4a), and the block-scaled quant kernel (FC2 forward) the output direction (4b). On Rubin (SM107) the
-block-scaled GLU and dGLU twins take the input direction with stock SF atoms; the Rubin quant kernel is not wired for the
-output direction yet.
+block-scaled GLU and dGLU twins take the input direction with stock SF atoms or compact SFA rows; the Rubin quant kernel
+is not wired for the output direction yet.
 
 ### 4a. Input direction: GLU and dGLU kernels
 
@@ -202,7 +202,7 @@ M tile t's scale factors:
 #### Compact SFA (`compact_sfa_sf_warp=True`)
 
 An EP dispatch delivers each token's scales as a compact row, not as SF atoms. With `compact_sfa_sf_warp=True` the SM100
-GLU kernel (not the Rubin twin, which takes stock SF atoms only) takes `sfa` as those rows and builds the atoms itself:
+GLU kernel takes `sfa` as those rows and builds the atoms itself:
 
 | Item | Contract |
 |---|---|
@@ -231,17 +231,37 @@ release fence still emits a hardware async-proxy fence, the handoff takes hundre
 stale copy to read, so the PTX proxy rule it enforces is guarded by review, not by tests (racecheck does not model it
 either). Moving the arrive before the stores is caught (the producer and release-order tests fail).
 
+On Rubin (SM107) the same option, `compact_sfa_sf_warp=True`, makes the GLU twin (MXFP8 and NVFP4) and the dGLU twin
+(MXFP8) read the compact rows directly. There is no SF warp and no SF atom: a CTA tile's 128 rows are already SM107's
+128-lane SFA layout in tensor memory, so callers pass the same rows on either architecture:
+
+| Item | Contract |
+|---|---|
+| SFA | Compact rows `[M, K / sf_vec_size]`, row r = A row r's scales in K order: E8M0 (MXFP8, `sf_vec_size` 32) or E4M3 / E5M3 (NVFP4, 16; GLU only). `K % 512 == 0` (checked when K is static); cluster (2, 1) with the 2-CTA MMA; no B-reuse. MXFP8 then runs a 128-deep K tile (two K = 64 MMAs). |
+| M tile t | A rows and compact SFA rows `[256 t, 256 (t + 1))`: the contiguous bytes `[t * 256 * K / sf_vec_size, (t + 1) * 256 * K / sf_vec_size)`. |
+| producer | Writes both, padding rows included, before the release store of `signal[t]`. |
+| GEMM | Each CTA's TMA warp loads its tile's 128 rows as 2-D boxes, after the tile's acquire and the per-tile `fence.proxy.async.global`: NVFP4 2 K tiles per box (128 rows x 32 bytes, 32-byte swizzled, whole L2 sectors), MXFP8 4 K tiles (128 rows x 16 bytes). The leader's MMA copies each 16-byte column of a box with one `tcgen05.cp` 128x128b into 4 tensor memory columns, lane r = row r, and issues the block-scaled `tcgen05.mma` with instruction descriptor bit 26 (the SFA layout) set: one copy per K tile for NVFP4, one per 4 K tiles for MXFP8. |
+
+A box lands on its own barrier, which only the TMA warp waits on. The TMA warp hands the box to the MMA `A/B stages - 3 -
+(K tiles per box) / 2` K tiles after loading it (the A/B stage count is rounded down to whole boxes): it waits for the box's
+barrier, then the elected lane issues `fence.release.sync_restrict::shared::cta.cluster` and
+`mbarrier.arrive.relaxed.cluster` on the leader's full barrier of each of the box's stages. The MMA leader acquires them
+as above, then copies. The lag keeps about 3 stages of the MMA's runway ahead of the handoff; an MMA that takes each
+stage as soon as its box lands is slower at short K. A tile's last boxes are therefore handed off while the TMA warp loads
+the next tile's K tiles, or after its last tile: with the signal scheduler, a tile finishes once the next M tile this CTA
+claims is ready, or once the scheduler has none left.
+
 #### Backward dGLU
 
 The dGLU kernels `MoEGroupedGemmDgluDbiasBf16Kernel` (BF16) and `BlockScaledMoEGroupedGemmDgluDbiasKernel` (MXFP8), both
-in `dglu/` on SM100, and the MXFP8 Rubin twin `BlockScaledMoEGroupedGemmDgluKernel` (SM107, stock SF atoms) compute FC1's backward activation: dY x W2 with the dGLU epilogue over the saved pre-activation C.
+in `dglu/` on SM100, and the MXFP8 Rubin twin `BlockScaledMoEGroupedGemmDgluKernel` (SM107, stock SF atoms or compact rows) compute FC1's backward activation: dY x W2 with the dGLU epilogue over the saved pre-activation C.
 They read the dispatched output gradient dY as A, so the backward dispatch is the producer and `signal[t]` covers dY's
 rows of M tile t (and, for MXFP8, their scales) exactly as A's for the forward GLU. C, prob, alpha, beta and B are
 ordinary inputs that must be complete before the GEMM starts.
 
 | Item | Contract |
 |---|---|
-| options | `streaming_signal_capacity`, `use_pdl` and `launch_pdl_dependents_at_entry`; MXFP8 on SM100 also `compact_sfa_sf_warp` (as above). No `device_layout`: the expert layout is known before the backward dispatch. |
+| options | `streaming_signal_capacity`, `use_pdl` and `launch_pdl_dependents_at_entry`; MXFP8 also `compact_sfa_sf_warp` (SM100 and SM107, as above). No `device_layout`: the expert layout is known before the backward dispatch. |
 | M tile t | dY rows `[256 t, 256 (t + 1))`; MXFP8: their SF atoms or compact scale rows, as for the GLU. |
 | outputs | D, the row and column SFD and dprob are written per tile as without a producer. With `deterministic=True` (SM100) dprob has one slot per N tile, so it is bitwise independent of the release order. The Rubin kernel adds dprob partials with fp32 atomics in tile arrival order: its dprob is not deterministic (not even across replays without a producer); D is. |
 | other | Dense weights, `padded_offsets` in global memory, cluster (2, 1) with the 2-CTA MMA; on Rubin no B-reuse. |
