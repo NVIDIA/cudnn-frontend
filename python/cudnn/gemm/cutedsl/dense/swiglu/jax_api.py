@@ -33,14 +33,31 @@ _validated_configs: set = set()
 
 @cute.jit
 def _swiglu_adapter(stream, a, b, ab12, c, *, kernel, mac, alpha, linear_offset, geglu_alpha, glu_clamp_max, glu_clamp_min):
-    kernel(a, b, ab12, c, alpha, linear_offset, geglu_alpha, glu_clamp_max, glu_clamp_min, mac, stream)
+    kernel(a, b, ab12, c, alpha, mac, stream, linear_offset=linear_offset, geglu_alpha=geglu_alpha, glu_clamp_max=glu_clamp_max, glu_clamp_min=glu_clamp_min)
 
 
 @cute.jit
 def _swiglu_quant_adapter(stream, a, b, sfa, sfb, c, ab12, *, kernel, mac, alpha, linear_offset, geglu_alpha, glu_clamp_max, glu_clamp_min):
     # amax/sfc/norm_const are compile-time Nones: fp8-C and fp4-A/B configurations
     # (which would produce those outputs) are not reachable from JAX.
-    kernel(a, b, sfa, sfb, c, ab12, None, None, None, alpha, linear_offset, geglu_alpha, glu_clamp_max, glu_clamp_min, mac, stream)
+    kernel(
+        a,
+        b,
+        sfa,
+        sfb,
+        c,
+        ab12,
+        None,
+        None,
+        None,
+        alpha,
+        mac,
+        stream,
+        linear_offset=linear_offset,
+        geglu_alpha=geglu_alpha,
+        glu_clamp_max=glu_clamp_max,
+        glu_clamp_min=glu_clamp_min,
+    )
 
 
 def gemm_glu_forward_jax(

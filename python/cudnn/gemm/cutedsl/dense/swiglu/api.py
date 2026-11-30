@@ -507,11 +507,11 @@ class GemmSwigluSm100(APIBase):
                     ab12_tensor,
                     c_tensor,
                     alpha,
+                    stream,
                     linear_offset,
                     geglu_alpha,
                     glu_clamp_max,
                     glu_clamp_min,
-                    stream,
                 )
 
             self._compiled_kernel = tensor_api
@@ -547,11 +547,11 @@ class GemmSwigluSm100(APIBase):
                     sfc_tensor,
                     norm_const_tensor,
                     alpha,
+                    stream,
                     linear_offset,
                     geglu_alpha,
                     glu_clamp_max,
                     glu_clamp_min,
-                    stream,
                 )
 
             self._compiled_kernel = tensor_api

@@ -379,13 +379,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         sfc_tensor: Optional[cute.Tensor],
         norm_const_tensor: Optional[cute.Tensor],
         alpha: cutlass.Float32,
-        linear_offset: cutlass.Float32,
-        geglu_alpha: cutlass.Float32,
-        glu_clamp_max: cutlass.Float32,
-        glu_clamp_min: cutlass.Float32,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
         epilogue_op: cutlass.Constexpr = lambda x: x,
+        linear_offset: cutlass.Float32 = 0.0,
+        geglu_alpha: cutlass.Float32 = 1.702,
+        glu_clamp_max: cutlass.Float32 = 7.0,
+        glu_clamp_min: cutlass.Float32 = -7.0,
     ):
         """Execute the GEMM operation in steps:
         - Setup static attributes before smem/grid/tma computation
