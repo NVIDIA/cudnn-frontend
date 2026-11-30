@@ -2491,6 +2491,49 @@ def test_sm107_paged_prefill_split_budget_spans_two_waves(sm107_metadata_target)
 
 
 @pytest.mark.L0
+def test_sm107_paged_short_cache_split_needs_its_second_wave(sm107_metadata_target):
+    """On a short cache a Rubin paged d128 split that needs a second wave of CTAs keeps the launch unsplit unless it cuts the loop work well
+    below the unsplit launch's: a 2-way split over two waves stays unsplit up to SM107_PAGED_SPLIT_WAVE_MAX_KV keys and splits past it;
+    one-wave splits and two-wave splits that cut most of the loop still split."""
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.fwd.heuristics import SM107_PAGED_SPLIT_WAVE_MAX_KV, paged_thd_split_choice
+
+    spec = engines.sm100_legacy_policy_spec(_RUBIN_F16)
+    caps = spec.capabilities
+    # b 3, Q 512, 16 / 1: 192 packed tiles, so a 2-way split takes two waves to halve the loop.
+    base = dict(
+        b=3,
+        h_q=16,
+        h_kv=1,
+        s_q=512,
+        s_kv=2048,
+        dtype=cudnn.data_type.BFLOAT16,
+        causal=True,
+        bottom_right=True,
+        thd=True,
+        padded=True,
+        has_paged_kv=True,
+        page_size=16,
+        k_t=SimpleNamespace(get_stride=lambda: (2048, 2048, 128, 1)),
+        max_total_seq_len_q=3 * 512,
+        device_cc=(10, 7),
+        device_sm_count=208,
+    )
+    for s_kv in (2048, SM107_PAGED_SPLIT_WAVE_MAX_KV):
+        f = _facts(**dict(base, s_kv=s_kv))
+        assert paged_thd_split_choice(caps, f) == (1, False), s_kv
+        assert _sm107_f16_plans(f)[0].knobs.split_kv in (None, 1), s_kv
+    assert paged_thd_split_choice(caps, _facts(**dict(base, s_kv=SM107_PAGED_SPLIT_WAVE_MAX_KV + 1)))[0] > 1
+    # one wave (b 2, Q 96, 16 / 1: 24 packed tiles); two waves that cut the loop to under half (b 1, Q 320, 32 / 4 over 3072 keys: 80
+    # packed tiles split 5 ways, 2 waves of 5 KV tiles against one of 24)
+    for over in (dict(b=2, s_q=96, max_total_seq_len_q=2 * 96), dict(b=1, h_q=32, h_kv=4, s_q=320, s_kv=3072, max_total_seq_len_q=320)):
+        f = _facts(**dict(base, **over))
+        assert paged_thd_split_choice(caps, f)[0] > 1, over
+        assert all(engines.mismatch(caps, f, p.knobs) is None for p in _sm107_f16_plans(f))
+
+
+@pytest.mark.L0
 def test_sm107_paged_split_ties_go_to_the_packed_grid(sm107_metadata_target):
     """A bounded one-tile Rubin paged chunk (Q bound 128) declares as many packed tiles as unpacked ones; the live tokens sit at or
     below the bound, so the equal-work tie goes to the packed grid at the same split -- on the main arm (G16 at one Q tile: a first-wave tie) and on the
@@ -2703,6 +2746,64 @@ def test_sm107_paged_d64_prefix_splits_on_the_rubin_budget(sm107_metadata_target
     assert placement.place(spec, f) == placement.LEAD
     for over in (dict(h_q=40, h_kv=8), dict(b=17), dict(s_q=2048, s_kv=65536), dict(page_size=32), dict(has_sink=True), dict(window_left=127)):
         assert paged_thd_split_choice(spec.capabilities, _facts(**dict(base, **over)))[0] == 1, over
+
+
+def _sm107_paged_prefix(d, h_q, h_kv, **over):
+    """A paged bf16 prefill chunk on a 208-SM Rubin part (head-major page pool, page 16, exact total-Q)."""
+    from types import SimpleNamespace
+
+    base = dict(
+        b=1,
+        h_q=h_q,
+        h_kv=h_kv,
+        s_q=512,
+        s_kv=131072,
+        d_qk=d,
+        d_v=d,
+        dtype=cudnn.data_type.BFLOAT16,
+        causal=True,
+        bottom_right=True,
+        thd=True,
+        padded=True,
+        has_paged_kv=True,
+        page_size=16,
+        k_t=SimpleNamespace(get_stride=lambda: (16 * d * h_kv, 16 * d, d, 1)),
+        device_cc=(10, 7),
+        device_sm_count=208,
+    )
+    base.update(over)
+    base.setdefault("max_total_seq_len_q", base["b"] * base["s_q"])
+    return _facts(**base)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d, h_q", [(128, 8), (256, 4)], ids=["d128", "d256"])
+def test_sm107_paged_prefix_splits_over_long_caches(sm107_metadata_target, d, h_q):
+    """Study paged_thd_long_kv_split_rubin_v2_20261127: on Rubin one request's paged D128 / D256 prefill chunk over a 128k cache splits
+    and leads, as it does over a 32k cache; past the declared bound it keeps the unsplit plan."""
+    from cudnn.sdpa.fwd import heuristics, placement
+
+    spec = engines.sm100_legacy_policy_spec(_RUBIN_F16)
+    facts = _sm107_paged_prefix(d, h_q, 1)
+    splits, _ = heuristics.paged_thd_split_choice(spec.capabilities, facts)
+    assert splits > 1
+    assert _sm107_f16_plans(facts)[0].knobs.split_kv == splits
+    assert placement.place(spec, facts) == placement.LEAD
+    past = _sm107_paged_prefix(d, h_q, 1, s_kv=heuristics.SM107_PAGED_PREFIX_SPLIT_MAX_KV + 1)
+    assert heuristics.paged_thd_split_choice(spec.capabilities, past)[0] == 1
+
+
+@pytest.mark.L0
+def test_sm107_paged_one_tile_extra_wave_split_stays_at_32k(sm107_metadata_target):
+    """The one-tile extra-wave arm (a packed launch already past one wave, S_q <= 128) keeps its measured 32k caches: over 64k / 128k
+    keys its 2-way split ran 1.09-1.11x the unsplit plan (llama3.1 64/8 b4, study paged_thd_long_kv_split_20261127)."""
+    from cudnn.sdpa.fwd import heuristics
+
+    spec = engines.sm100_legacy_policy_spec(_RUBIN_F16)
+    choose = lambda kv: heuristics.paged_thd_split_choice(spec.capabilities, _sm107_paged_prefix(128, 64, 8, b=4, s_q=128, s_kv=kv))
+    assert choose(32768)[0] > 1
+    assert choose(65536) == (1, False)
+    assert choose(131072) == (1, False)
 
 
 def _sm100_paged_prefix(d, h_q, h_kv, **over):
@@ -2928,12 +3029,12 @@ def test_sm100_paged_d256_mha_prefix_leads_unsplit():
         dict(device_cc=(10, 7), device_sm_count=208),
         dict(max_total_seq_len_q=8 * 64),  # a total-Q declaration was not measured
         dict(b=17),
-        dict(s_kv=65537),
+        dict(s_kv=131073),
         dict(s_q=8),
         dict(dtype=cudnn.data_type.FP8_E4M3),
         dict(window_left=128),
     ],
-    ids=["rubin", "total_q", "b17", "kv_past_64k", "q8", "fp8", "window"],
+    ids=["rubin", "total_q", "b17", "kv_past_128k", "q8", "fp8", "window"],
 )
 def test_sm100_paged_tail_split_stays_inside_its_study(over):
     from cudnn.sdpa.fwd import heuristics, placement
@@ -2943,3 +3044,21 @@ def test_sm100_paged_tail_split_stays_inside_its_study(over):
     values.update(over)
     assert heuristics.sm100_paged_tail_split_choice(spec.capabilities, _sm100_paged_prefix(128, 64, 64, **values)) == (1, False), over
     assert not heuristics.sm100_paged_tail_split_domain(spec.capabilities, _sm100_paged_prefix(256, 16, 16, **values)), over
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc, sms", [((10, 0), 148), ((10, 3), 160)], ids=["b200", "b300"])
+@pytest.mark.parametrize("d, h_q", [(64, 8), (256, 4)], ids=["d64", "d256"])
+def test_sm100_paged_packed_split_reaches_long_caches(d, h_q, cc, sms):
+    """Study paged_thd_long_kv_split_20261127: on cc 10.0 / 10.3 one request's prefill chunk over a 128k paged cache splits like a
+    32k one and leads; past the declared bound it keeps the unsplit plan."""
+    from cudnn.sdpa.fwd import heuristics, placement
+
+    spec = engines.sm100_legacy_policy_spec(LOOKAHEAD if d == 256 else _LEGACY_F16)
+    facts = _sm100_paged_prefix(d, h_q, 1, s_q=512, s_kv=131072, device_cc=cc, device_sm_count=sms)
+    assert heuristics.paged_thd_split_choice(spec.capabilities, facts)[0] > 1
+    first = next(p for p in recommend("A", facts, _OFFERED) if p.engine_id in _HALF_IDS)
+    assert first.knobs.split_kv > 1 and first.knobs.pack_gqa
+    assert placement.place(_spec_for_plan(first), facts, first.knobs) == placement.LEAD
+    past = _sm100_paged_prefix(d, h_q, 1, s_q=512, s_kv=heuristics.SM100_PAGED_PACKED_SPLIT_KV[1] + 1, device_cc=cc, device_sm_count=sms)
+    assert heuristics.paged_thd_split_choice(spec.capabilities, past) == (1, False)
