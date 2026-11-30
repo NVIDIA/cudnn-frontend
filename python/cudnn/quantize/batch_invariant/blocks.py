@@ -45,6 +45,7 @@ __all__ = [
     "LanePeers",
     "st_global_v4_u32",
     "byte_address",
+    "compile_options",
 ]
 
 
@@ -206,6 +207,16 @@ def st_global_v4_u32(
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
+
+
+def compile_options(device: int) -> str:
+    """The ``compile_cached`` options for a kernel built for CUDA ordinal ``device``: tvm-ffi plus that part's own
+    ``--gpu-arch``. Without the explicit target the DSL picks the arch of whichever device it detects, which on a host
+    mixing parts can be another GPU's (an SM89 target has no UE8M0 / e2m1 converts and ptxas rejects the kernel)."""
+    from cudnn.frost.device import compute_capability
+
+    major, minor = compute_capability(device)
+    return f"--enable-tvm-ffi --gpu-arch=sm_{major}{minor}a"
 
 
 def byte_address(tensor: cute.Tensor, offset) -> Int64:

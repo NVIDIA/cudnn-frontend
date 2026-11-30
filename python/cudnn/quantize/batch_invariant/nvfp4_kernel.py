@@ -40,6 +40,7 @@ from cudnn.frost.device import device_context
 from . import canon
 from .blocks import (
     byte_address,
+    compile_options,
     cvt_f32x8_to_e2m1x8,
     sf_offset_8x4_dev,
     sf_offset_128x4_dev,
@@ -416,6 +417,8 @@ class NvFP4QuantKernel:
         if enable_pdl:
             cute.arch.griddepcontrol_launch_dependents()
 
+    kernel_tile.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+
     @cute.kernel
     def kernel(
         self,
@@ -514,6 +517,8 @@ class NvFP4QuantKernel:
                     mS[self._sf_off(srow, Int32(c), pcols)] = Uint8(0)
         if enable_pdl:
             cute.arch.griddepcontrol_launch_dependents()
+
+    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 class _Span:
@@ -630,7 +635,7 @@ def _compile_bucket(
             stream_fake,
             cache_key=f"{NVFP4_QUANT_MODULE}_v1_{name}",
             symbol=NVFP4_QUANT_MODULE,
-            options="--enable-tvm-ffi",
+            options=compile_options(device),
         )
 
     with device_context(device):

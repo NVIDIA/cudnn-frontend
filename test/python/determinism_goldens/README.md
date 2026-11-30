@@ -138,7 +138,7 @@ python -m pytest -n0 -q gemm/batch_invariant/test_quantized_matmul.py::test_quan
 ### Batch-invariant MXFP8, MXFP4 and NVFP4 quantization (2026-11-26)
 
 The [batch-invariant quantization suite](../quantize/batch_invariant/README.md) passed on SM100 (148 SMs) with cuDNN
-backend 9.26.0, CuTe DSL 4.8.1, PyTorch 2.15.0+cu132 and TVM-FFI 0.1.16: 187 passed and 9 skipped. The skips are the
+backend 9.26.0, CuTe DSL 4.8.1, PyTorch 2.15.0+cu132 and TVM-FFI 0.1.16: 201 passed and 9 skipped. The skips are the
 FlashInfer MXFP4 parity cases with FP32 input, which FlashInfer's quantizer does not accept. The forward comparison covers
 MXFP8, MXFP4 and NVFP4 (per tensor and per token) with BF16, FP16 and FP32 inputs and the 128x4, 8x4 and linear scale
 layouts. For each, a row quantized alone, reordered, duplicated, and next to changed neighbours has the same codes, scale

@@ -8,7 +8,9 @@ where rollout and training must produce the same quantized operands, for example
 [batch-invariant block-scaled matmul](/operations/Matmul).
 
 The output contract is FlashInfer's `mxfp8_quantize(..., batch_invariant=True)`, `mxfp4_quantize(..., batch_invariant=True)`
-and `nvfp4_quantize(..., batch_invariant=True)`, and the bytes are the same. The two functions need CuTe DSL >= 4.8.0 and run on compute capability 10.0, 10.3 and 10.7.
+and `nvfp4_quantize(..., batch_invariant=True)`, and the bytes are the same. The functions need CuTe DSL >= 4.8.0 and run on compute capability 10.0, 10.3 and 10.7;
+compute capability 10.7 also needs a DSL that compiles with CUDA 13.4 or newer. A DSL outside these bounds raises
+`ImportError` naming the version before any kernel is compiled.
 
 ## MX recipe
 
@@ -54,6 +56,9 @@ nv, nsf = cudnn.ops.nvfp4_quantize_forward(x, 0.37, "128x4")                    
 nv, nsf, pts = cudnn.ops.nvfp4_quantize_forward(x, 1 / (448 * 6), "128x4", per_token=True)   # pts: fp32 [4096]
 ```
 
+Each function returns a `TupleDict`: it unpacks as a tuple in the order below and its fields are also available by name
+(`out["sf"]`).
+
 | Function | Returns |
 | --- | --- |
 | `mxfp8_quantize_forward(input, sf_layout="128x4", enable_pdl=None, alignment=32)` | `x_q`: `float8_e4m3fn` of shape `(*input.shape[:-1], padded_K)`, with `padded_K = ceil(K / alignment) * alignment` (padding columns are zero bytes under a zero scale). `sf`: flat `uint8` UE8M0 scales. |
@@ -61,14 +66,15 @@ nv, nsf, pts = cudnn.ops.nvfp4_quantize_forward(x, 1 / (448 * 6), "128x4", per_t
 | `nvfp4_quantize_forward(input, global_scale, sf_layout="128x4", enable_pdl=None, per_token=False)` | `fp4`: as for MXFP4. `sf`: `uint8` E4M3 scales, one per 16 elements, as a `(rows, columns)` view. With `per_token=True` also `per_token_scale`, an fp32 vector with one element per row. |
 
 - `input` has shape `(..., K)` with `K` a positive multiple of 32 (16 for NVFP4) and at most 131072 bytes per row. The leading
-  dimensions are flattened to rows. A row stride or a base address that is not a multiple of 16 bytes is copied first;
-  the copy changes placement, not values.
+  dimensions are flattened to rows. An input that cannot be viewed as unit-stride rows, a row stride or a base address
+  that is not a multiple of 16 bytes is copied first; the copy changes placement, not values.
 - `sf_layout` is `"128x4"` (rows padded to 128 and scale columns to 4, the layout block-scaled matmuls read), `"8x4"`
   (rows padded to 8, columns to 4) or `"linear"` (`M x K / 32`, or `M x K / 16` for NVFP4). Padding bytes are zero. FlashInfer's `SfLayout` members
   are accepted as well.
 - `global_scale` is a Python float or a one-element tensor. A tensor on another device is copied to the input's device.
 - `enable_pdl=None` follows the device: programmatic dependent launch on compute capability 9.0 and newer.
-- The kernel runs on the current torch stream of `input.device` and is built for that device.
+- The kernel runs on the current torch stream of `input.device` and is compiled for that device's architecture, whichever
+  device is current.
 - Inputs outside the contract raise: a dtype other than bf16, fp16 or fp32, a `K` that is not a multiple of 32, a
   CPU tensor, an unknown layout, a global scale that is not a scalar or an unsupported architecture. Nothing falls back to another implementation.
 - The functions take two keyword-only arguments for tests, `config` and `sm_count`, that force a member of the

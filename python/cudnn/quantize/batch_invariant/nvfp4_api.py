@@ -23,6 +23,8 @@ from typing import Optional, Tuple, Union
 
 import torch
 
+from cudnn._tupledict import TupleDict
+
 from .api import MAX_ROW_BYTES, _check_device, _device_support_pdl, _require_cutedsl, _rows, _unsupported, device_sm_count, layout_of
 from .layout import padded_sf_cols, padded_sf_rows, sf_numel
 from .nvfp4_schedule import BLOCK, QuantConfig, default_config, num_blocks
@@ -116,13 +118,13 @@ def nvfp4_quantize_forward(
     *,
     config: Optional[QuantConfig] = None,
     sm_count: Optional[int] = None,
-):
+) -> TupleDict:
     """Quantize ``input`` (bf16, f16 or fp32, shape ``(..., K)``, ``K`` a multiple of 16) to NVFP4.
 
     ``per_token=False`` is the class ``nvfp4.quant``: ``global_scale`` is the per-tensor global scale, a host float or a
-    one-element fp32 tensor. It returns ``(fp4, sf)``. ``per_token=True`` is the class ``nvfp4.quant.pertoken``:
+    one-element fp32 tensor. It returns a :class:`TupleDict` ``(fp4, sf)`` (unpacks as a tuple; by name too). ``per_token=True`` is the class ``nvfp4.quant.pertoken``:
     ``global_scale`` is the inverse base scale (Transformer Engine: ``1 / (448 * 6)``), each row derives its own global
-    scale from its amax, and the call returns ``(fp4, sf, per_token_scale)`` with ``per_token_scale`` an fp32 ``(M,)`` vector.
+    scale from its amax, and the call returns the :class:`TupleDict` ``(fp4, sf, per_token_scale)`` with ``per_token_scale`` an fp32 ``(M,)`` vector.
 
     ``fp4`` is a ``uint8`` tensor ``(*input.shape[:-1], K / 2)``; ``sf`` holds the ``uint8`` e4m3 block scales, one per 16
     elements, of ``sf_layout`` as a ``(rows, columns)`` view: ``"128x4"`` (rows padded to 128 and columns to 4), ``"8x4"``
@@ -133,9 +135,9 @@ def nvfp4_quantize_forward(
     position, tile configuration and SM count. ``config`` / ``sm_count`` force a configuration / another part's dispatcher
     pick (members of the enumerated space: the bits never depend on them). Runs on SM100, SM103 and SM107 on the current
     stream of ``input.device``. Raises for any input outside the class; it never falls back."""
-    _require_cutedsl("NVFP4 quantization")
     cls = CLASS_NVFP4 + (".pertoken" if per_token else "")
     _check_device(input.device, cls, NVFP4_QUANT_ARCHS)
+    _require_cutedsl("NVFP4 quantization", input.device)
     if input.dtype not in _DTYPE_STR:
         raise _unsupported(cls, f"input dtype {input.dtype}", "bf16, f16 or fp32 inputs")
     if input.dim() < 1:
@@ -164,7 +166,7 @@ def nvfp4_quantize_forward(
     try:
         x2 = _rows(input, K, "input")
     except ValueError:
-        x2 = input.reshape(-1, K)  # a copy: the input could not be viewed as rows (a placement, not numerics)
+        x2 = input.reshape(-1, K).contiguous()  # a copy: the input could not be viewed as rows (a placement, not numerics)
     if x2.data_ptr() % 16 or (x2.shape[0] > 1 and (x2.stride(0) * x2.element_size()) % 16):
         # An under-aligned storage offset or a row stride that is not a multiple of 16 bytes: the 16-byte vector loads
         # need both. The copy is a placement, not numerics.
@@ -177,10 +179,10 @@ def nvfp4_quantize_forward(
         fp4 = torch.empty((*lead, K // 2), dtype=torch.uint8, device=input.device)
         sf = torch.empty(sf_numel(0, K, BLOCK, layout), dtype=torch.uint8, device=input.device).view(-1, pcols)
         if per_token:
-            return fp4, sf, torch.empty(0, dtype=torch.float32, device=input.device)
-        return fp4, sf
+            return TupleDict(fp4=fp4, sf=sf, per_token_scale=torch.empty(0, dtype=torch.float32, device=input.device))
+        return TupleDict(fp4=fp4, sf=sf)
     res = nvfp4_quantize_rows(x2, global_scale, layout, per_token=per_token, config=config, enable_pdl=bool(enable_pdl), sm_count=sm_count)
     fp4, sf = res[0].view(*lead, K // 2), res[1].view(-1, pcols)
     if per_token:
-        return fp4, sf, res[2]
-    return fp4, sf
+        return TupleDict(fp4=fp4, sf=sf, per_token_scale=res[2])
+    return TupleDict(fp4=fp4, sf=sf)

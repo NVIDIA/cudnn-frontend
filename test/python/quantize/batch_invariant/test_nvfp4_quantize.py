@@ -29,7 +29,8 @@ def global_scale(per_token):
 def quantize(x, layout="128x4", per_token=False, scale=None, **kwargs):
     """Returns the codes and the flat scale bytes, plus the per-token scale vector when there is one."""
     out = cudnn.ops.nvfp4_quantize_forward(x, global_scale(per_token) if scale is None else scale, layout, per_token=per_token, **kwargs)
-    return (out[0], out[1].reshape(-1), *out[2:])
+    fp4, sf, *rest = out
+    return (fp4, sf.reshape(-1), *rest)
 
 
 def logical_scales(sf, m, k, layout):

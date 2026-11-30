@@ -18,3 +18,6 @@ forms, the per-token scale vector and the per-tensor scale input as well). Both 
 - byte equality with FlashInfer's `batch_invariant=True` quantizers;
 - the current stream, strided and misaligned inputs, K padding, empty batches, leading dimensions and rejected inputs;
 - small [goldens](goldens/) grouped by the runtime hash. Each JSON file records its GPU and software versions.
+
+[`test_quantize_contract.py`](test_quantize_contract.py) checks what the three functions share: named (`TupleDict`) results,
+inputs strided along the last dimension, the CuTe DSL gate before any compilation, and the compile target of the input's device.

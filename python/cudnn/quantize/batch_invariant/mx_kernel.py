@@ -39,6 +39,7 @@ from .blocks import (
     LanePeers,
     SfTileStage,
     Span,
+    compile_options,
     cvt_f32_to_ue8m0,
     pack_block_codes,
     predicate,
@@ -321,6 +322,8 @@ class MXQuantKernel:
         if enable_pdl:
             cute.arch.griddepcontrol_launch_dependents()
 
+    kernel_tile.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+
     @cute.kernel
     def kernel(
         self,
@@ -408,6 +411,8 @@ class MXQuantKernel:
                         mS[sf_offset_8x4_dev(row, Int32(c), pcols)] = Uint8(0)
         if enable_pdl:
             cute.arch.griddepcontrol_launch_dependents()
+
+    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 def _quantize_block(k, fp, frag, kk: int, amax, fy_words):
@@ -498,7 +503,7 @@ def _compile_bucket(
             stream_fake,
             cache_key=f"{MX_QUANT_MODULE}_v1_{name}",
             symbol=MX_QUANT_MODULE,
-            options="--enable-tvm-ffi",
+            options=compile_options(device),
         )
 
     with device_context(device):

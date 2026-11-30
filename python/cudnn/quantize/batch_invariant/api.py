@@ -24,7 +24,8 @@ from typing import Optional, Tuple
 
 import torch
 
-from cudnn.frost.buffers import cutedsl_requirement_error
+from cudnn._tupledict import TupleDict
+from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error
 
 from .layout import layout_name, padded_sf_cols, padded_sf_rows, sf_numel
 from .mx_schedule import BLOCK, MXQuantConfig, default_config, num_blocks
@@ -51,8 +52,35 @@ _LAYOUT_NAMES = {
 _sm_count_cache: dict = {}
 
 
-def _require_cutedsl(what: str) -> None:
-    error = cutedsl_requirement_error(what)
+#: The CuTe DSL these kernels are qualified on (AGENTS.md Rule 7: passed explicitly, above the library floor).
+CUTEDSL_FLOOR = (4, 8, 0)
+#: Parts whose target only a DSL bound to a newer compiler has: DSL 4.8 traces sm_107a only with CUDA >= 13.4.
+DSL_COMPILER_FLOORS = {(10, 7): (13, 4)}
+
+
+def _dsl_compiler_version():
+    try:
+        from cutlass.base_dsl.version_info import CUDA_VERSION
+
+        return (int(CUDA_VERSION.major), int(CUDA_VERSION.minor))
+    except Exception:  # noqa: BLE001 - a DSL that does not report its compiler is not declined on a value we failed to read
+        return None
+
+
+def _require_cutedsl(what: str, device) -> None:
+    """Decline, before any kernel module is imported, a DSL below :data:`CUTEDSL_FLOOR`, a DSL without the part's
+    target, or a DSL bound to a compiler without it. The message names the version."""
+    error = cutedsl_requirement_error(what, floor=CUTEDSL_FLOOR)
+    cc = torch.cuda.get_device_capability(torch.device(device))
+    if error is None:
+        error = cutedsl_arch_requirement_error(cc)
+    floor = DSL_COMPILER_FLOORS.get(tuple(cc))
+    compiler = _dsl_compiler_version() if error is None and floor is not None else None
+    if compiler is not None and compiler < floor:
+        error = (
+            f"{what} on SM{cc[0]}{cc[1]} needs a CuTe DSL that compiles with CUDA {floor[0]}.{floor[1]} or newer; the installed "
+            f"DSL compiles with CUDA {compiler[0]}.{compiler[1]} (install 'nvidia-cutlass-dsl[cu13]' and run under a CUDA 13 driver)"
+        )
     if error is not None:
         raise ImportError(error)
 
@@ -178,10 +206,10 @@ def mxfp8_quantize_forward(
     *,
     config: Optional[MXQuantConfig] = None,
     sm_count: Optional[int] = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> TupleDict:
     """Quantize ``input`` (bf16, f16 or fp32, shape ``(..., K)``, ``K`` a multiple of 32) to MXFP8: the class ``mxfp8.quant``.
 
-    Returns ``(x_q, sf)``: ``x_q`` a ``float8_e4m3fn`` tensor of shape ``(*input.shape[:-1], padded_K)`` with
+    Returns a :class:`TupleDict` ``(x_q, sf)`` (unpacks as a tuple; ``out["x_q"]`` by name): ``x_q`` a ``float8_e4m3fn`` tensor of shape ``(*input.shape[:-1], padded_K)`` with
     ``padded_K = ceil(K / alignment) * alignment`` (the padding columns are zero e4m3 bytes under a zero scale byte),
     ``sf`` the flat ``uint8`` UE8M0 scales of ``sf_layout``: ``"128x4"`` (rows padded to 128 and scale columns to 4),
     ``"8x4"`` (rows to 8, columns to 4) or ``"linear"`` (``M x padded_K / 32``). FlashInfer's ``SfLayout`` members are
@@ -191,8 +219,8 @@ def mxfp8_quantize_forward(
     configuration and SM count. ``config`` / ``sm_count`` force a configuration / another part's dispatcher pick
     (members of the enumerated space: the bits never depend on them). Runs on SM100, SM103 and SM107 on the current
     stream of ``input.device``. Raises for any input outside the class; it never falls back."""
-    _require_cutedsl("MXFP8 quantization")
     _check_device(input.device, CLASS_MXFP8, MXFP8_QUANT_ARCHS)
+    _require_cutedsl("MXFP8 quantization", input.device)
     if input.dtype not in _DTYPE_STR:
         raise _unsupported(CLASS_MXFP8, f"input dtype {input.dtype}", "bf16, f16 or fp32 inputs")
     if input.dim() < 1:
@@ -217,7 +245,7 @@ def mxfp8_quantize_forward(
         try:
             x2 = _rows(input, K, "input")
         except ValueError:
-            x2 = input.reshape(-1, K)  # a copy: the input could not be viewed as rows (a placement, not numerics)
+            x2 = input.reshape(-1, K).contiguous()  # a copy: the input could not be viewed as rows (a placement, not numerics)
     else:
         # A zero block quantizes to zero codes under the zero scale byte.
         rows = input.reshape(-1, K)
@@ -232,9 +260,9 @@ def mxfp8_quantize_forward(
     if x2.shape[0] == 0:  # no rows: nothing to launch; the outputs keep their documented shapes
         codes = torch.empty((*input.shape[:-1], padded_k), dtype=torch.float8_e4m3fn, device=input.device)
         sf = torch.empty(sf_numel(0, padded_k, BLOCK, layout), dtype=torch.uint8, device=input.device)
-        return codes, sf
+        return TupleDict(x_q=codes, sf=sf)
     codes, sf = mx_quantize(x2, MXFP8, layout, config=config, enable_pdl=bool(enable_pdl), sm_count=sm_count)
-    return codes.view(torch.float8_e4m3fn).view(*input.shape[:-1], padded_k), sf
+    return TupleDict(x_q=codes.view(torch.float8_e4m3fn).view(*input.shape[:-1], padded_k), sf=sf)
 
 
 def mxfp4_quantize_forward(
@@ -244,18 +272,18 @@ def mxfp4_quantize_forward(
     *,
     config: Optional[MXQuantConfig] = None,
     sm_count: Optional[int] = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> TupleDict:
     """Quantize ``input`` (bf16, f16 or fp32, shape ``(..., K)``, ``K`` a multiple of 32) to MXFP4: the class ``mxfp4.quant``.
 
-    Returns ``(fp4, sf)``: ``fp4`` a ``uint8`` tensor of shape ``(*input.shape[:-1], K / 2)`` (two e2m1 codes per byte,
+    Returns a :class:`TupleDict` ``(fp4, sf)`` (unpacks as a tuple; ``out["fp4"]`` by name): ``fp4`` a ``uint8`` tensor of shape ``(*input.shape[:-1], K / 2)`` (two e2m1 codes per byte,
     element ``2j`` in the low nibble), ``sf`` the ``uint8`` UE8M0 scales of ``sf_layout`` as a ``(rows, columns)`` view:
     ``"128x4"`` (rows padded to 128 and columns to 4), ``"8x4"`` (rows to 8, columns to 4) or ``"linear"``
     (``M x K / 32``). FlashInfer's ``SfLayout`` members are accepted as well. ``enable_pdl=None`` follows the device.
 
     The batch-invariance, ``config`` / ``sm_count`` and stream contract is that of :func:`mxfp8_quantize_forward`.
     Raises for any input outside the class; it never falls back."""
-    _require_cutedsl("MXFP4 quantization")
     _check_device(input.device, CLASS_MXFP4, MXFP8_QUANT_ARCHS)
+    _require_cutedsl("MXFP4 quantization", input.device)
     if input.dtype not in _DTYPE_STR:
         raise _unsupported(CLASS_MXFP4, f"input dtype {input.dtype}", "bf16, f16 or fp32 inputs")
     if input.dim() < 1:
@@ -276,7 +304,7 @@ def mxfp4_quantize_forward(
     try:
         x2 = _rows(input, K, "input")
     except ValueError:
-        x2 = input.reshape(-1, K)  # a copy: the input could not be viewed as rows (a placement, not numerics)
+        x2 = input.reshape(-1, K).contiguous()  # a copy: the input could not be viewed as rows (a placement, not numerics)
     if x2.data_ptr() % 16 or (x2.shape[0] > 1 and (x2.stride(0) * x2.element_size()) % 16):
         x2 = x2.clone(memory_format=torch.contiguous_format)
     if enable_pdl is None:
@@ -284,9 +312,9 @@ def mxfp4_quantize_forward(
     if x2.shape[0] == 0:
         codes = torch.empty((*input.shape[:-1], K // 2), dtype=torch.uint8, device=input.device)
         sf = torch.empty(sf_numel(0, K, BLOCK, layout), dtype=torch.uint8, device=input.device).view(-1, padded_sf_cols(K, BLOCK, layout))
-        return codes, sf
+        return TupleDict(fp4=codes, sf=sf)
     codes, sf = mx_quantize(x2, MXFP4, layout, config=config, enable_pdl=bool(enable_pdl), sm_count=sm_count)
-    return codes.view(*input.shape[:-1], K // 2), sf.view(-1, padded_sf_cols(K, BLOCK, layout))
+    return TupleDict(fp4=codes.view(*input.shape[:-1], K // 2), sf=sf.view(-1, padded_sf_cols(K, BLOCK, layout)))
 
 
 def format_of(name: str) -> MXFormat:
