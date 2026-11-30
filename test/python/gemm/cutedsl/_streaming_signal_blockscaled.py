@@ -210,6 +210,7 @@ def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0, recipe="mxfp
     experts = len(tokens_per_expert)
     if kind == "dglu_bf16":
         problem = bf16.make_problem(tokens_per_expert, n, k, seed=seed)
+        problem["recipe"] = recipe
     else:
         generator = torch.Generator(device="cuda").manual_seed(seed)
         rows = max(sum(padded(tokens) for tokens in tokens_per_expert), ROWS_ALIGNMENT)

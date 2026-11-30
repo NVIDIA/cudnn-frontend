@@ -249,13 +249,14 @@ def test_compact_sfa_long_k_matches_dynamic(kind, variant, k):
 def test_compact_sfa_tmem_layout_bit_reaches_d():
     """SM107 negative control: the compact rows sit in TMEM in the 128-lane SFA layout, which the MMA reads only with the
     instruction descriptor's SFA layout bit (26) set.  The same kernel with that bit cleared reads them as the stock
-    layout, and its D differs from the stock bytes, so the byte comparisons above see a wrong SFA layout."""
+    layout, and its D differs from the stock bytes, so the byte comparisons above see a wrong SFA layout.  NVFP4 only:
+    with the bit cleared the MXFP8 kernel faults (misaligned shared address) instead of returning a D."""
     import cutlass
 
     if not bs.is_rubin():
         pytest.skip("the 128-lane SFA TMEM layout is SM107's")
     tokens = bs.ROUTINGS["uneven"]
-    for recipe in ("mxfp8", "nvfp4"):
+    for recipe in ("nvfp4",):
         problem = bs.make_problem("glu", tokens, seed=5, recipe=recipe)
         expected, _ = bs.Launcher(bs.stock_kernel("glu", len(tokens), recipe=recipe), problem)(problem)
         kernel = bs.make_kernel("glu", len(tokens), recipe=recipe, use_dynamic_sched=True, compact_sfa_sf_warp=True)
