@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import cudnn
 from cudnn import _pybind_module
 
-from ._device import ensure_current_context, execution_context, execution_context_matches
+from ._device import device_info, ensure_current_context, execution_context, execution_context_matches
 from ._handle import Handle, ThreadHandlePool, to_backend_handle
 from ._torch_stream import caller_stream as _current_stream
 from .datatypes import _buffer_dtype_to_cudnn, _dlpack_code_bits, _dlpack_lanes, _torch_to_cudnn_data_type
@@ -423,6 +423,10 @@ class pygraph:
         for kind, note, keep in self._note_filters:
             for i, cfg in enumerate(self._plans):
                 if self._engine_for(cfg) is None:
+                    if keep and kind == "numerical" and note == cudnn.numerical_note.BATCH_INVARIANT:
+                        # Includes the opaque backend delegator, which has no
+                        # native engine config on which C++ could mark a bar.
+                        barred.add(i)
                     continue  # backend entry: the backend already filtered it
                 if (note in self._notes_of(cfg, kind)) != keep:
                     barred.add(i)
@@ -750,10 +754,13 @@ class pygraph:
         compute_data_type: Any = None,
         padding: float = 0.0,
         name: str = "",
+        *,
+        enable_pdl: bool = False,
     ) -> Tensor:
         """Matrix multiplication: C = A @ B.
 
         A and B can be Tensor descriptors or framework tensors (torch, jax, etc.).
+        enable_pdl requests programmatic dependent launch for a batch-invariant mixed MXFP8/MXFP4 GEMM.
         """
         name = self._get_name("matmul", name)
         A = self._ensure_tensor(A, name=f"{name}::A")
@@ -763,6 +770,8 @@ class pygraph:
         node.inputs["A"] = A
         node.inputs["B"] = B
         node.params["padding"] = padding
+        if enable_pdl:
+            node.params["enable_pdl"] = True
 
         C = self._make_output(f"{name}::C")
         node.outputs["C"] = C
@@ -985,6 +994,8 @@ class pygraph:
         usage, and auto-marking it would make its uid required in the variant
         pack.
         """
+        if not self._requires_batch_invariant and any(node.node_type == NodeType.MATMUL and node.params.get("enable_pdl") for node in self._nodes):
+            raise cudnn_graph_not_supported("matmul enable_pdl requires the BATCH_INVARIANT numerical note")
         try:
             for node in self._nodes:
                 node.infer_properties(self._context)
@@ -1060,16 +1071,7 @@ class pygraph:
         if self._backend_lowerable() and self._lowered_graph is None:
             validator = self._python_native_validator()
             if not (validator is not None and validator(self)):
-                self._lowered_graph = self._lower_to_cpp()
-                try:
-                    self._lowered_graph.validate()
-                    self._verify_uid_ownership()
-                except Exception:
-                    # A rejected lowering must not survive: the next validate()
-                    # would find _lowered_graph set, skip the backend check, and mark
-                    # the rejected graph valid.
-                    self._reset_lowered_state()
-                    raise
+                self._ensure_lowered()
         # Only a graph that passed EVERY check above is validated: a rejection
         # (python-native or C++) leaves the flag False so build()/plan() re-run
         # validate() and raise again instead of planning a rejected graph.
@@ -1107,6 +1109,8 @@ class pygraph:
         backend lowering for a classic query (``_lower_backend_plan``).  ``key()``, ``serialize()`` and a
         direct ``build_operation_graph()`` only lower (C++ lowering, validate, build_operation_graph): no
         plan is created there, and that part of the sequence completes on the guarded domain."""
+        if self._requires_batch_invariant:
+            return "the BATCH_INVARIANT numerical note is served by frontend engines only"
         from .engines import manifest
 
         family = manifest.family_for(self) if self._nodes else None
@@ -1161,7 +1165,7 @@ class pygraph:
         sequencing — lowering happens now, so plan-configuration and query
         methods (deselect_engines, get_engine_count, ...) work between
         build_operation_graph() and create_execution_plans(), exactly as on the
-        classic API (they delegate to the lowered C++ graph via __getattr__).
+        classic API.
         """
         if not self._is_validated:
             self.validate()
@@ -1569,6 +1573,12 @@ class pygraph:
 
             public = eng.knobs_to_public(cfg.knobs)
             return f"{eng.name}[{public_knobs_repr(public)}]" if public else eng.name
+        if self._requires_batch_invariant:
+            # A late filter retains the existing indices for diagnostics. Do not
+            # create a native plan solely to obtain the name of a barred entry.
+            if cfg.cpp_index is None:
+                return f"backend engine {cfg.engine_id}"
+            return self._lowered_graph.get_plan_name_at_index(cfg.cpp_index)
         cfg = self._materialize_backend_plan(index)
         if cfg.cpp_index is None:
             # Delegating entry: the backend holds candidates it does not expose
@@ -1592,6 +1602,26 @@ class pygraph:
         self._is_built = False
         return self
 
+    def get_engine_count(self) -> int:
+        """Classic: the number of cuDNN backend engines for this graph. Backend-only:
+        python engines are not counted (``plans`` lists every candidate). Lowers the graph."""
+        return self._lowered_for_backend_query("get_engine_count").get_engine_count()
+
+    def get_knobs_for_engine(self, engine_id: int) -> List[Any]:
+        """Classic: the knob domains of cuDNN backend engine ``engine_id``. Backend-only. Lowers the graph."""
+        return self._lowered_for_backend_query("get_knobs_for_engine").get_knobs_for_engine(engine_id)
+
+    def _lowered_for_backend_query(self, what: str) -> Any:
+        if self._lowered_graph is None:
+            node = self._unlowerable_node()
+            if node is not None:
+                raise cudnn_graph_not_supported(f"{what}() queries the cuDNN backend; {node.node_type.name} has no backend lowering")
+            if not self._is_validated:
+                self.validate()
+        if self._nodes:  # a deserialized container has no IR and is already lowered
+            self._lower_backend_graph()
+        return self._lowered_graph
+
     def deselect_workspace_greater_than(self, workspace_limit: int) -> "pygraph":
         """Classic: exclude plans needing more than ``workspace_limit`` bytes.
 
@@ -1601,6 +1631,27 @@ class pygraph:
         if self._lowered_graph is not None:
             self._lowered_graph.deselect_workspace_greater_than(workspace_limit)
         return self
+
+    def _workspace_cap(self, handle: Any, device: Optional[int] = None) -> Optional[int]:
+        """The most workspace a plan may need: deselect_workspace_greater_than()'s limit, else the memory of
+        the GPU the plan builds for (``device`` when given, else the handle's). No allocation can exceed that, so
+        without the cap the walk could settle on a plan that never runs ahead of one that does. None on the
+        deviceless (``device_property``) path."""
+        if self._workspace_limit is not None:
+            return self._workspace_limit
+        if self._cpp_graph_kwargs.get("device_property") is not None:
+            return None
+        if device is None:
+            device = self._python_plan_device(handle)
+        return None if device is None else device_info(device).total_memory
+
+    def _check_python_plan_workspace(self, index: int, ctx: Any = None) -> None:
+        # A compiled plan is checked against the GPU it was built for: a rebuild reuses it there, whatever device is current.
+        cap = self._workspace_cap(ctx.handle if ctx is not None else self._handle, self._plan_devices.get(index))
+        if cap is not None:
+            need = self._compiled_plans[index].get_workspace_size()
+            if need > cap:
+                raise cudnn_graph_not_supported(f"plan {index} needs {need} workspace bytes, over the {cap} limit")
 
     def deselect_engines(self, engine_names: List[str]) -> "pygraph":
         """Classic: exclude plans whose name contains any of ``engine_names``.
@@ -1628,7 +1679,33 @@ class pygraph:
 
     def select_numeric_notes(self, notes: List[Any]) -> "pygraph":
         """Classic: keep only plans carrying ``notes``."""
+        if cudnn.numerical_note.BATCH_INVARIANT in notes and not self._requires_batch_invariant:
+            if self._is_built and not self._planning_done:
+                raise cudnn_graph_not_supported("a serialized backend plan cannot satisfy the BATCH_INVARIANT numerical note")
+            self._filter_notes("numerical", notes, keep=True)
+            # This note unlocks an engine. A filter is valid both before and
+            # after heuristic discovery; preserve published plan indices when
+            # appending candidates newly eligible under the request.
+            self._candidates = None
+            self._facts.clear()
+            self._backend_entries = None
+            if self._planning_done:
+                from .engines.heuristics import rank
+
+                with self._planning_scope():
+                    engines = [e for e in self._candidate_engines() if cudnn.numerical_note.BATCH_INVARIANT in e.numerical_notes]
+                    if engines:
+                        proposals = rank(self, engines, [], self._backend_heuristics)
+                        self._plans.extend(plan for plan in proposals if plan not in self._plans)
+                barred = self._barred_indices()
+                if self._plan_index in barred and not self._plan_pinned:
+                    self._plan_index = next((i for i in range(len(self._plans)) if i not in barred), self._plan_index)
+            return self
         return self._filter_notes("numerical", notes, keep=True)
+
+    @property
+    def _requires_batch_invariant(self) -> bool:
+        return bool(self._note_filters) and ("numerical", cudnn.numerical_note.BATCH_INVARIANT, True) in self._note_filters
 
     def _filter_notes(self, kind: str, notes: List[Any], *, keep: bool) -> "pygraph":
         """Record a note filter and forward it to the backend.
@@ -1643,7 +1720,7 @@ class pygraph:
         # while that list is empty marks nothing and is silently lost. Anything
         # set earlier is replayed by _create_backend_plans().
         if self._backend_has_plans():
-            getattr(self._lowered_graph, f"{'select' if keep else 'deselect'}_{'behavior' if kind == 'behavior' else 'numeric'}_notes")(list(notes))
+            self._forward_notes(kind, notes, keep)
         if self._is_built and self._planning_done and self._plan_index in self._barred_indices():
             self._is_built = False  # the built plan is no longer allowed to run
         return self
@@ -1657,7 +1734,15 @@ class pygraph:
         """Push every recorded note filter at the backend. Idempotent — the C++
         side ORs into barred_indices — so replaying is safe."""
         for kind, note, keep in self._note_filters:
-            getattr(self._lowered_graph, f"{'select' if keep else 'deselect'}_{'behavior' if kind == 'behavior' else 'numeric'}_notes")([note])
+            self._forward_notes(kind, [note], keep)
+
+    def _forward_notes(self, kind: str, notes: List[Any], keep: bool) -> None:
+        # BATCH_INVARIANT is a frontend-only note. The Python graph filters
+        # backend plans itself, including opaque delegating entries.
+        if kind == "numerical":
+            notes = [note for note in notes if note != cudnn.numerical_note.BATCH_INVARIANT]
+        if notes:
+            getattr(self._lowered_graph, f"{'select' if keep else 'deselect'}_{'behavior' if kind == 'behavior' else 'numeric'}_notes")(list(notes))
 
     def _notes_of(self, cfg: Any, kind: str) -> tuple:
         """The declared notes of a python plan; () for a backend entry, whose
@@ -1759,14 +1844,14 @@ class pygraph:
             if cpp_uid != ir_uid:
                 raise AssertionError(f"uid ownership violated: IR tensor uid {ir_uid} lowered to C++ uid {cpp_uid} — a lowering path failed to push the uid")
 
-    def _lower_backend_graph(self) -> None:
-        """Lower to C++ and build its operation graph (once).
-
-        Kept separate from plan creation because the two failures mean different
-        things: a failure HERE is "the backend cannot represent this graph"
-        (a node it has no lowering for, a dtype/layout its descriptors reject),
-        which is a decline; a failure in plan creation is about engines."""
-        if self._lowered_graph is None:
+    def _ensure_lowered(self) -> None:
+        """Lower the IR to C++ (once): lower, backend validate, uid check, replay
+        the plan filters. The only place a lowering is created from the IR. Any
+        failure drops the partial lowering, so no later call finds a rejected
+        descriptor in ``_lowered_graph`` and operates on it."""
+        if self._lowered_graph is not None:
+            return
+        try:
             self._lowered_graph = self._lower_to_cpp()
             self._lowered_graph.validate()
             self._verify_uid_ownership()
@@ -1775,11 +1860,28 @@ class pygraph:
             # at that stage reached only pygraph.
             if self._barred_names:
                 self._lowered_graph.deselect_engines(list(self._barred_names))
-            if self._workspace_limit is not None:
-                self._lowered_graph.deselect_workspace_greater_than(self._workspace_limit)
+            cap = self._workspace_cap(self._handle)
+            if cap is not None:
+                self._lowered_graph.deselect_workspace_greater_than(cap)
+        except BaseException:
+            self._reset_lowered_state()
+            raise
 
+    def _lower_backend_graph(self) -> None:
+        """Lower to C++ and build its operation graph (once).
+
+        Kept separate from plan creation because the two failures mean different
+        things: a failure HERE is "the backend cannot represent this graph"
+        (a node it has no lowering for, a dtype/layout its descriptors reject),
+        which is a decline; a failure in plan creation is about engines."""
+        self._ensure_lowered()
         if not self._cpp_bog_done:
-            self._lowered_graph.build_operation_graph()
+            try:
+                self._lowered_graph.build_operation_graph()
+            except BaseException:
+                if self._nodes:  # a deserialized container has no IR to lower again
+                    self._reset_lowered_state()
+                raise
             self._cpp_bog_done = True
             self._sync_ir_shapes_from_backend()
 
@@ -1988,10 +2090,8 @@ class pygraph:
                 continue
             try:
                 self._build_plan_at(index, *args, ctx=ctx, **kwargs)
-                if self._workspace_limit is not None and self._engine_for(self._plans[index]) is not None:
-                    need = self._compiled_plans[index].get_workspace_size()
-                    if need > self._workspace_limit:
-                        raise cudnn_graph_not_supported(f"needs {need} workspace bytes, over the {self._workspace_limit} limit")
+                if self._engine_for(self._plans[index]) is not None:
+                    self._check_python_plan_workspace(index, ctx)
             except decline_types() as exc:
                 if strict and index == previous_index:
                     raise
@@ -2153,14 +2253,15 @@ class pygraph:
         get_workspace_size()/execute() refer to i rather than to whatever the
         walk last settled on."""
         if not self._planning_done:
+            if self._requires_batch_invariant:
+                self.create_execution_plans()
+                return self.build_plan_at_index(index)
             return self._lowered_graph.build_plan_at_index(index)
         self._check_plan_index(index)
         self._reject_if_barred(index)
         self._build_plan_at(index)
-        if self._workspace_limit is not None and self._engine_for(self._plans[index]) is not None:
-            need = self._compiled_plans[index].get_workspace_size()
-            if need > self._workspace_limit:
-                raise cudnn_graph_not_supported(f"plan {index} needs {need} workspace bytes, over the {self._workspace_limit} limit")
+        if self._engine_for(self._plans[index]) is not None:
+            self._check_python_plan_workspace(index)
         self._plan_index, self._is_built = index, True
         return self
 
@@ -2240,8 +2341,8 @@ class pygraph:
         return getattr(self._lowered_graph, name)(*args, **kwargs)
 
     def key(self, *args, **kwargs):
-        """Classic cache key. The backend computes it, so the graph must lower —
-        and it does NOT yet distinguish which python engine serves the graph."""
+        """Key for the declared computation. Batch-invariant graphs have a separate key for
+        the same nodes because their arithmetic is part of the request."""
         if self._lowered_graph is None:  # a deserialized graph already has one, and no op tree to rebuild
             node = self._unlowerable_node()
             if node is not None:
@@ -2249,7 +2350,13 @@ class pygraph:
             if not self._is_validated:
                 self.validate()  # lowering freezes the IR; validate() is what infers into it first
             self._lower_backend_graph()
-        return self._lowered_graph.key(*args, **kwargs)
+        key = self._lowered_graph.key(*args, **kwargs)
+        if self._requires_batch_invariant:
+            # Keep the classic uint64 return type and distinguish an otherwise
+            # identical matmul in downstream caches of complete graph objects.
+            pdl = any(node.node_type == NodeType.MATMUL and node.params.get("enable_pdl") for node in self._nodes)
+            return key ^ (1 << 63) ^ (int(pdl) << 62)
+        return key
 
     def create_execution_plan(self, engine_id: int, knobs: Any = None) -> "pygraph":
         """APPEND one plan for an explicit ``(engine_id, knobs)`` to the ranked list.
@@ -2294,6 +2401,9 @@ class pygraph:
     def execute_plan_at_index(self, tensor_dict, workspace=None, index: int = 0, handle=None, *args, tensor_uids=None, **kwargs) -> None:
         """Execute one ranked plan without changing the graph's selected plan."""
         if not self._planning_done:  # e.g. a deserialized graph: C++ owns the list
+            if self._requires_batch_invariant:
+                self.create_execution_plans()
+                return self.execute_plan_at_index(tensor_dict, workspace, index, handle, *args, tensor_uids=tensor_uids, **kwargs)
             h = handle if handle is not None else self._handle
             device = h.device.ordinal if isinstance(h, Handle) else self._default_handle_device if h is None else None
             if device is not None:
@@ -2448,6 +2558,8 @@ class pygraph:
                 if not explicit_index:
                     self._is_built = True
             plan = self._compiled_plans[index]
+            if context is not None and not plan.get_context_size():
+                raise ValueError(f"{eng.name}: this plan takes no context (get_context_size() is 0); pass context= only to a plan that reports one")
             native_ordered = getattr(plan, "_ordered_native", None) if ordered else None
             if native_ordered is not None:
                 schema = self._prepare_ordered_binding_schema()
@@ -2882,19 +2994,6 @@ class pygraph:
             return lowered.get_cuda_graph_retention()
         return _pybind_module._effective_cuda_graph_retention(self._cpp_graph_kwargs.get("cuda_graph_retention"))
 
-    def __getattr__(self, name: str):
-        # Plan-configuration and query methods (deselect_engines,
-        # get_engine_and_knobs_at_index, key, populate_cuda_graph, ...) operate
-        # on the lowered C++ graph — delegate to it. Only reached when normal
-        # attribute lookup fails, i.e. for names this class doesn't define.
-        lowered = self.__dict__.get("_lowered_graph")
-        if lowered is not None and not name.startswith("_") and hasattr(lowered, name):
-            return getattr(lowered, name)
-        raise AttributeError(
-            f"{type(self).__name__!r} object has no attribute {name!r}"
-            + ("" if lowered is not None else " (graph not lowered yet — call build_operation_graph() first)")
-        )
-
     def __repr__(self) -> str:
         if self._lowered_graph is not None:
             return repr(self._lowered_graph)  # classic JSON dump
@@ -2921,6 +3020,8 @@ class pygraph:
                 raise RuntimeError("serialize(): build the selected plan first (build_plans())")
             blob = _plan_serdes.serialize(self, include_kernels=include_kernels)
             return blob if as_bytes else list(blob)
+        if self._requires_batch_invariant:
+            raise cudnn_graph_not_supported("serialize(): build a batch-invariant plan before serializing this graph")
         if self._lowered_graph is None:
             # Backend-selected or unplanned: the cuDNN graph format — lower on demand.
             node = self._unlowerable_node()
@@ -2930,10 +3031,7 @@ class pygraph:
                 # would deserialize as the f32 pipeline).
                 raise cudnn_graph_not_supported(f"serialize() is the cuDNN backend's graph format; the {node.node_type.name} node has no backend lowering")
             self.validate()
-            if self._lowered_graph is None:  # python engines registered
-                self._lowered_graph = self._lower_to_cpp()
-                self._lowered_graph.validate()
-                self._verify_uid_ownership()
+            self._ensure_lowered()  # validate() skips it when a python-native validator accepted the graph
         return self._lowered_graph.serialize(as_bytes=as_bytes)
 
     def deserialize(self, *args, **kwargs) -> None:
@@ -2954,6 +3052,8 @@ class pygraph:
             _plan_serdes.deserialize(self, data, handle=handle, enforce_precompiled=enforce_precompiled)
             self._sorted_uids = None
             return
+        if self._requires_batch_invariant:
+            raise cudnn_graph_not_supported("a serialized backend plan cannot satisfy the BATCH_INVARIANT numerical note")
         if args and isinstance(args[0], Handle):
             args = (args[0].backend_handle,) + args[1:]
         if isinstance(kwargs.get("handle_"), Handle):
@@ -2963,7 +3063,7 @@ class pygraph:
 
             if self._nodes:  # deserializing into a built-up graph: lower it
                 self.validate()
-                self._lowered_graph = self._lower_to_cpp()
+                self._ensure_lowered()
             else:
                 # Fresh container: forward only the fields that should survive
                 # container replacement. Datatypes are deliberately NOT forwarded —

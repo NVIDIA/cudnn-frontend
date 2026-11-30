@@ -139,6 +139,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         glu_clamp_min: float = -7.0,
         round_dgrad_to_input_dtype: bool = False,
         glu_layout: str = "interleaved_32",
+        deterministic: bool = False,
     ):
         # Validate FIX_PAD_SIZE compatibility with tile size
         mma_tile_m = mma_tiler_mn[0]
@@ -220,6 +221,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         self.glu_clamp_max = glu_clamp_max
         self.glu_clamp_min = glu_clamp_min
         self.round_dgrad_to_input_dtype = round_dgrad_to_input_dtype
+        # dprob is (valid_m, n_slots, 1), one slot per N-tile, which the caller reduces in a fixed order.
+        self.deterministic = deterministic
 
     def _setup_attributes(self):
         """Set up input-dependent BF16 GEMM attributes."""
@@ -472,8 +475,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         self.d_dtype: Type[cutlass.Numeric] = d.element_type
         self.generate_activation = activation is not None
         if cutlass.const_expr(self.generate_activation):
-            if cutlass.const_expr(self.act_func != "dgeglu" or self.c_dtype != cutlass.BFloat16 or self.d_dtype != cutlass.BFloat16):
-                raise ValueError("activation output requires BF16 C/D and dgeglu")
+            if cutlass.const_expr(self.c_dtype != cutlass.BFloat16 or self.d_dtype != cutlass.BFloat16):
+                raise ValueError("activation output requires BF16 C/D")
             if cutlass.const_expr(activation.element_type != cutlass.BFloat16):
                 raise ValueError("activation output must be BF16")
         self.a_major_mode = LayoutEnum.from_tensor(a).mma_major_mode()
@@ -811,6 +814,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         beta_val: Float32,
         square_alpha: Float32,
         dprob_swiglu: Optional[cute.Tensor] = None,
+        activation_vec: Optional[cute.Tensor] = None,
     ):
         LOG2_E = cutlass.Float32(1.4426950408889634)
         if cutlass.const_expr(self.vectorized_f32):
@@ -873,6 +877,10 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                     rnd="rn",
                     ftz=False,
                 )
+                if cutlass.const_expr(activation_vec is not None):
+                    # The forward GLU order: (silu(gate) * up) * prob.
+                    primal = cute.arch.mul_packed_f32x2(swish, ab2_vec_acc_type, rnd="rn", ftz=False)
+                    activation_vec[i], activation_vec[i + 1] = cute.arch.mul_packed_f32x2(primal, (mProb, mProb), rnd="rn", ftz=False)
                 # calculate dprob
                 if cutlass.const_expr(self.generate_dprob):
                     (
@@ -954,7 +962,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             d2_vec = d2_vec.load()
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu = dprob_swiglu.load()
-            return d1_vec, d2_vec, dprob_swiglu
+            primal = activation_vec.load() if cutlass.const_expr(activation_vec is not None) else None
+            return d1_vec, d2_vec, dprob_swiglu, primal
         else:
             acc_vec = acc_vec.load()
             ab1_vec_load = ab1_vec_load.load()
@@ -982,7 +991,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             # calculate dswiglu
             d1_vec = acc_vec * mProb * ab2_vec_load * sig * (1 + ab1_vec_load * (1 - sig))
             d2_vec = acc_vec * mProb * swish
-            return d1_vec, d2_vec, dprob_swiglu
+            primal = ab2_vec_load * swish * mProb if cutlass.const_expr(activation_vec is not None) else None
+            return d1_vec, d2_vec, dprob_swiglu, primal
 
     @cute.jit
     def dgeglu(
@@ -1760,7 +1770,10 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                 #
                 real_d, _ = epi_ext.get_gmem_tensor("d", mD_mnl, padded_offsets, epi_work_tile_info)
                 if cutlass.const_expr(self.generate_activation):
-                    real_activation, _ = epi_ext.get_gmem_tensor("d", mActivation, padded_offsets, epi_work_tile_info)
+                    # The activation takes SIMT stores from a memory tensor: offset it to this tile's first row in 64 bits,
+                    # since row x N passes 2^31 elements at large M (a 32-bit expert or tile offset would wrap).
+                    activation_row = cutlass.Int64(epi_ext.token_offset) + cutlass.Int64(epi_work_tile_info.tile_m_idx) * 128
+                    real_activation = cute.domain_offset((activation_row, 0, 0), mActivation)
                     activation_subtile = (cute.make_layout(128), cute.make_layout(self.mma_tiler[1]))
                     g_activation = cute.local_tile(real_activation, activation_subtile, (None, None, None))
                     t_activation = cute.filter_zeros(tiled_copy_t2r.get_slice(epi_tidx).partition_D(g_activation))
@@ -1863,10 +1876,12 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                     # Apply alpha, act, and prob
                     #
                     square_alpha = alpha_val * alpha_val
+                    activation_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32) if cutlass.const_expr(self.generate_activation) else None
                     if cutlass.const_expr(self.act_func == "dswiglu"):
-                        d1_vec, d2_vec, dprob_swiglu = self.dswiglu(acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, dprob_swiglu)
+                        d1_vec, d2_vec, dprob_swiglu, primal = self.dswiglu(
+                            acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, dprob_swiglu, activation_vec
+                        )
                     elif cutlass.const_expr(self.act_func == "dgeglu"):
-                        activation_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32) if cutlass.const_expr(self.generate_activation) else None
                         d1_vec, d2_vec, dprob_swiglu, primal = self.dgeglu(
                             acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, linear_offset, dprob_swiglu, activation_vec
                         )
@@ -1901,7 +1916,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                         r_activation.store(primal.to(cutlass.BFloat16))
                         activation_n = epi_work_tile_info.tile_n_idx * self.mma_tiler[1] + real_subtile_idx * self.epi_tile[1]
                         if activation_n < cute.size(real_activation, mode=[1]):
-                            dst = t_activation[(None, 0, real_subtile_idx, epi_work_tile_info.tile_m_idx, epi_work_tile_info.tile_n_idx, 0)]
+                            dst = t_activation[(None, 0, real_subtile_idx, 0, epi_work_tile_info.tile_n_idx, 0)]
                             self.store_global_memory_256b(dst, r_activation)
 
                     #
@@ -2025,8 +2040,13 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
 
                 if cutlass.const_expr(self.generate_dprob):
                     real_dprob, _ = epi_ext.get_gmem_tensor("dprob", dprob, padded_offsets, epi_work_tile_info)
+                    if cutlass.const_expr(self.deterministic):
+                        # One writer per (token, tile_n) slot; the atomic is uncontended, kept for one store path.
+                        dprob_slot = real_dprob[(mPosition, epi_work_tile_info.tile_n_idx, None)]
+                    else:
+                        dprob_slot = real_dprob[(mPosition, None, None)]
                     _ = atomic_add_float32(
-                        ptr=real_dprob[(mPosition, None, None)].iterator.llvm_ptr,
+                        ptr=dprob_slot.iterator.llvm_ptr,
                         value=dProbVal,
                     )
 
