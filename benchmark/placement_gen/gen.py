@@ -15,7 +15,9 @@ exactly the class a graph looks up.
 Per class, every scalar in ``placement_table.FEATURES`` is fit monotonically: ``always`` (FROST never loses beyond the
 margin), ``never`` (it never wins), or a threshold halfway between the last training loss and the first win past it, in
 the direction that keeps more wins. The feature with the lowest training regret is kept and recorded in the entry; the
-frozen holdout, run once at the frozen head, remains the independent qualification. A class whose
+frozen holdout, run once at the frozen head, remains the independent qualification. ``--emit`` leaves out an entry that placement
+without it already answers the same way on every train cell of its class (the hand rules, a transfer or the verify fallback), so the
+table holds only entries that change a verdict; on / off-tile twins are left out together or kept together. A class whose
 wins and losses interleave so that neither direction keeps a win is reported as NON-MONOTONE and gets no entry: split
 the class (add a key field) rather than fitting around it.
 
@@ -226,7 +228,7 @@ def _cells(paths, s):
         f = to_facts(d["cudnn"]["case"], s)
         key = pt.class_key(s["row"], f)
         if key is not None:
-            x = dict(be=d["cudnn"]["ms"], fr=d["cudnn_oss"]["ms"], au=d["cudnn_auto"]["ms"], dflt=_ran_frost(d["cudnn_auto"].get("plan")))
+            x = dict(be=d["cudnn"]["ms"], fr=d["cudnn_oss"]["ms"], au=d["cudnn_auto"]["ms"], dflt=_ran_frost(d["cudnn_auto"].get("plan")), f=f)
             x.update({k: round(fn(f), 6) for k, fn in pt.FEATURES.items()})
             by[key].append(x)
     return by
@@ -270,6 +272,42 @@ def constrained_fit(xs, two_feature=False):
         if best is None or rank < best[0]:
             best = (rank, rule)
     return None if best is None else best[1]
+
+
+def _restating(row, entries):
+    """The keys among ``entries`` ({key: [(facts, lead)]}) whose entry only restates placement without it: every cell of the class
+    gets the same verdict with the entry removed. Twins (on / off the KV tile) are dropped together or not at all, so the table
+    keeps both sides of a twin."""
+    from cudnn.sdpa.fwd import placement
+    from cudnn.sdpa.fwd.engines import sm100_legacy_policy_spec
+
+    if row.startswith("sdpa_bwd"):
+        from cudnn.sdpa.bwd import heuristics as bwd
+        from cudnn.sdpa.bwd.engines import ENGINE_SPECS
+
+        spec = next(x for x in ENGINE_SPECS if x.name == row)
+        verdict = lambda f: bool(bwd._leads(spec, f))  # noqa: E731
+    else:
+        spec = sm100_legacy_policy_spec(row)
+        verdict = lambda f: placement.place(spec, f) == placement.LEAD  # noqa: E731
+    same = set()
+    for key, cells in entries.items():
+        saved = pt.TABLE.pop(key, None)
+        try:
+            if cells and all(verdict(f) == lead for f, lead in cells):
+                same.add(key)
+        finally:
+            if saved is not None:
+                pt.TABLE[key] = saved
+    twin = lambda k: k[:-1] + (not k[-1],)  # noqa: E731
+    return {k for k in same if twin(k) in same or (twin(k) not in entries and twin(k) not in pt.TABLE)}
+
+
+def _drop_restating(row, entries):
+    drop = _restating(row, entries)
+    for key in sorted(drop, key=str):
+        print(f"  {key[3:]}  restates placement without it on all {len(entries[key])} cells: no entry")
+    return drop
 
 
 def _entry(key, rule, study):
@@ -318,9 +356,12 @@ def constrained_main(args, s):
     if args.rules_out:
         json.dump({json.dumps(list(k[3:])): list(r) for k, r in rules.items()}, open(args.rules_out, "w"), indent=1)
     if args.emit:
+        cells = _cells(s["train"], s)
+        drop = _drop_restating(s["row"], {k: [(x["f"], _leads(x, r)) for x in cells[k]] for k, r in rules.items()})
         print(f"\n    # study {s['id']}")
         for key, rule in rules.items():
-            print(_entry(key, rule, s["id"]))
+            if key not in drop:
+                print(_entry(key, rule, s["id"]))
     return 0
 
 
@@ -412,9 +453,16 @@ def main():
     if bad:
         print("NON-MONOTONE classes (split the key; no entry emitted):", *bad, sep="\n  ")
     if args.emit:
+
+        def rule_leads(k, f):
+            direction, t = table[k]
+            w = None if t is None else pt.FEATURES[feature_of[k]](f)
+            return direction == "always" or (direction == "ge" and w >= t) or (direction == "le" and w <= t)
+
+        drop = _drop_restating(s["row"], {k: [(f, rule_leads(k, f)) for f, *_ in by[k]] for k, (d, _) in table.items() if d != "non-monotone"})
         print(f"\n    # study {s['id']}")
         for k, (direction, t) in sorted(table.items(), key=lambda kv: str(kv[0])):
-            if direction != "non-monotone":
+            if direction != "non-monotone" and k not in drop:
                 feat = "" if t is None or feature_of[k] == "cost" else f", {feature_of[k]!r}"
                 print(f"    {k!r}: Entry({direction!r}, {t!r}, {s['id']!r}{feat}),")
     return 1 if bad else 0
