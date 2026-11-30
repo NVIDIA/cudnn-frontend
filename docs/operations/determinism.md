@@ -88,7 +88,10 @@ arbitrary user callbacks.
 | `grouped_gemm_glu_hadamard_quant_wrapper_sm100`, `glu_layout="gate_then_up"` | fprop | NVFP4 E2M1/E4M3; BF16 saved C; BF16 or NVFP4 rowwise RHT | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Unsupported |
 | `grouped_gemm_glu_hadamard_quant_wrapper_sm100` (Torch); colwise RHT | fprop | NVFP4 E2M1 / E4M3; standard GEMM-blocked column scales; both GLU input layouts | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Unverified for interleaved input; gate/up unsupported |
 | `grouped_gemm_glu_hadamard_quant_jax_forward`, JAX shared wrapper; colwise RHT | fprop | NVFP4 E2M1 / E4M3; standard GEMM-blocked column scales | Unsupported | SM100 replay verified; batch invariance and SM103 unverified; gate/up unsupported | Unverified for interleaved input; gate/up unsupported |
-| `kimi_delta_attention` (KDA) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
+| `kimi_delta_attention` (KDA) | fprop, bprop | FP16 | Unverified | Supported | Supported |
+| `kimi_delta_attention` (KDA) | fprop, bprop | BF16 | Supported for the CUDA K=V=128 path below | Supported | Supported |
+| `kimi_delta_attention_summary` | state / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
+| `kimi_delta_attention_summary_bwd` | state-gradient / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
 | `gated_delta_product` (GDP) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `use_qk_l2norm_in_kernel`, at the default `qk_l2norm_eps` and at a custom one | fprop, bprop | BF16 | Unverified | Supported | Supported |
 | `gated_delta_net` (GDN) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
@@ -379,6 +382,18 @@ for replay, batch-invariance, and stress-test results.
   bitwise equal to a host `tanh`. Other activations and SM107 are not covered
   by this row.
 
+- SM90 KDA summaries: pin `kda_summary_hopper_cuda`; K=V=128, equal head
+  counts, caller-normalized Q/K, FP32 log gates and activated FP32 beta/state.
+  The direct FP32 recurrence has no cross-sequence reduction and supports
+  `batch_invariant=True`, including empty spans and changed THD packing.
+  Its 16-token shared-memory staging preserves recurrence order; measured
+  outputs retain the original FP32 goldens without regeneration. There is
+  no global scratch buffer or data-dependent compilation. Physical wide
+  token strides, near-zero/strong/mixed gates and changed-gate replay are covered.
+  Both H/G and transition are covered. These non-differentiable summary APIs
+  do not provide dQ/dK/dV/dG/dBeta or a backward context; this qualification
+  does not establish determinism of the ordinary SM90 KDA apply kernels.
+
 - Phase 1 dense indexer KL: no deterministic mode. The chunked PyTorch path
   repeats on SM100 but changes loss or saved FP32 gradient bytes when packed
   rows move. The fused CuTe path also changes scalar loss and saved gradient
@@ -484,6 +499,13 @@ for replay, batch-invariance, and stress-test results.
   launches the first candidate and records nothing. The cuTile engine is not on this page's table: per-candidate replay and
   the hooks are verified on cc 10.3 by `test_la.py`'s determinism tests, batch
   invariance is not claimed.
+- SM90 KDA: select `plan_name="kda_hopper_cuda"` with `batch_invariant=True`.
+  The qualified path uses packed THD, K=V=128, BF16 Q/K/V and their gradients,
+  and FP32 activated log gates, beta, states and their gradients. Repeatability
+  and batch invariance include ragged/empty sequences and partial chunks,
+  with initial and final states enabled. Optional input normalization and
+  gate-activation modes, other head dimensions, and other SM90 providers
+  remain unverified. This does not promise equal bytes across architectures.
 - Fused GDN step entries (`GdnDecodeFused`, `GdnVerifyFused`): no determinism
   switch; every form the entry picks or a knob selects writes the one-CTA
   form's bytes, so the status holds under any knob and at every served
