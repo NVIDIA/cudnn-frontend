@@ -2085,6 +2085,10 @@ class TestFp8GeneralPaged:
     test_d256_page_boundaries = staticmethod(_d256_pages)
     test_d256_persistent_batch_lengths = staticmethod(_d256_persistent)
 
-    from test_sdpa_fp8_d512_paged_determinism import test_fp8_paged_replay_and_batch_invariance as _determinism
+    from test_sdpa_fp8_d512_paged_determinism import _PORTABLE_CASES, test_fp8_paged_replay_and_batch_invariance as _determinism
 
-    test_replay_and_batch_invariance = staticmethod(_determinism)
+    # The suite's L0 comes from its module mark, which does not travel with the function.
+    @pytest.mark.L0
+    @pytest.mark.parametrize("d,page,split,hnd,in_key,dtype", _PORTABLE_CASES)
+    def test_replay_and_batch_invariance(self, d, page, split, hnd, in_key, dtype):
+        type(self)._determinism(d, page, split, hnd, in_key, dtype)
