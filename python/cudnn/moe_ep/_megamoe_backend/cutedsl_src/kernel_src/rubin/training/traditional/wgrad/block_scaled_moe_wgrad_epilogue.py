@@ -402,22 +402,20 @@ class BlockScaledMoeWgradEpilogue(KernelComponent):
                         )
         elif cutlass.const_expr(partitioned_tma_residue is not None):
             # Discrete override store: a fully out-of-bounds box writes nothing and its corner
-            # address lies past the expert block, so skip it.
+            # address lies past the expert block, so skip it (the DSL example does the same).
             residue_subtile = partitioned_tma_residue[(None, subtile_idx)]
             if not is_fully_oob_tile(residue_subtile):
                 cute.copy(tma_atom_c, smem_subtile, (output_subtile, residue_subtile))
         else:
             cute.copy(tma_atom_c, smem_subtile, output_subtile)
 
-    @cute.jit
-    def run(
+    def store_setup(
         self,
         *,
         smem_workspace: SmemWorkspace,
         smem_base: cute.Pointer,
         tmem_ptr: cute.Pointer,
         acc_pipeline,
-        sched_consumer: SchedulerConsumer,
         kernel_extension: Any,
         tiled_mma: cute.TiledMma,
         tma_atom_c: cute.CopyAtom,
@@ -426,12 +424,11 @@ class BlockScaledMoeWgradEpilogue(KernelComponent):
         real_output: Optional[cute.Tensor] = None,
         global_scale_a: Optional[cute.Tensor] = None,
         global_scale_b: Optional[cute.Tensor] = None,
-    ) -> None:
-        """Consume scheduler work and store all C epilogue subtiles.
+    ):
+        """Per-launch part of ``run`` for this GEMM's output: C SMEM / TMEM views, thread roles, barriers.
 
-        ``real_output`` is the launch-time GMEM tensor behind the TMA ``output_template`` (discrete
-        C: its iterator is the Int64 per-expert pointer array); None for dense C.
-        """
+        Plain Python, inlined into the jitted caller. Returns (keyword arguments of ``store_tile``, initial accumulator
+        consumer state). A kernel that drives several GEMMs from one warp loop calls it once per GEMM."""
         if cutlass.const_expr(not smem_workspace.finalized):
             raise RuntimeError("BlockScaledMoeWgradEpilogue.run requires finalized SMEM.")
         if cutlass.const_expr(self.global_scale_mode == "none"):
@@ -489,148 +486,179 @@ class BlockScaledMoeWgradEpilogue(KernelComponent):
         else:
             store_barrier = epilogue_barrier
 
+        ctx = dict(
+            kernel_extension=kernel_extension, tiled_mma=tiled_mma, tma_atom_c=tma_atom_c,
+            output_template=output_template, real_output=real_output, global_scale_a=global_scale_a,
+            global_scale_b=global_scale_b, c_smem=c_smem, accumulator=accumulator,
+            epilogue_thread_idx=epilogue_thread_idx, epilogue_warp_idx=epilogue_warp_idx,
+            epilogue_group_idx=epilogue_group_idx, mma_tile_coord_v=mma_tile_coord_v, acc_pipeline=acc_pipeline,
+            epilogue_barrier=epilogue_barrier, store_barrier=store_barrier,
+        )
+        return ctx, acc_consumer_state
+
+    @cute.jit
+    def run(
+        self,
+        *,
+        smem_workspace: SmemWorkspace,
+        smem_base: cute.Pointer,
+        tmem_ptr: cute.Pointer,
+        acc_pipeline,
+        sched_consumer: SchedulerConsumer,
+        kernel_extension: Any,
+        tiled_mma: cute.TiledMma,
+        tma_atom_c: cute.CopyAtom,
+        output_template: cute.Tensor,
+        tidx: Int32,
+        real_output: Optional[cute.Tensor] = None,
+        global_scale_a: Optional[cute.Tensor] = None,
+        global_scale_b: Optional[cute.Tensor] = None,
+    ) -> None:
+        """Consume scheduler work and store all C epilogue subtiles.
+
+        ``real_output`` is the launch-time GMEM tensor behind the TMA ``output_template`` (discrete
+        C: its iterator is the Int64 per-expert pointer array); None for dense C.
+        """
+        ctx, acc_consumer_state = self.store_setup(
+            smem_workspace=smem_workspace, smem_base=smem_base, tmem_ptr=tmem_ptr, acc_pipeline=acc_pipeline,
+            kernel_extension=kernel_extension, tiled_mma=tiled_mma, tma_atom_c=tma_atom_c,
+            output_template=output_template, tidx=tidx, real_output=real_output, global_scale_a=global_scale_a,
+            global_scale_b=global_scale_b,
+        )
         work_tile_info = sched_consumer.consume_work()
         while work_tile_info.is_valid_tile:
-            expert_idx = work_tile_info.expert_idx
-            k_tile_count = work_tile_info.k_tile_count
+            acc_consumer_state = self.store_tile(work_tile_info, acc_consumer_state, **ctx)
+            work_tile_info = sched_consumer.consume_work()
 
-            # Dense C: coordinate view of the launch-time tensor. Discrete C: the expert block as a
-            # real tensor (+ TMA residue for the override store), or the template's coordinates
-            # plus the block's base address for the override reduce-add.
-            expert_output, output_residue = kernel_extension.output_view(
-                tma_atom_c, output_template, real_output, expert_idx
+        cute.arch.cp_async_bulk_wait_group(0, read=True)
+
+    @cute.jit
+    def store_tile(
+        self, work_tile_info, acc_consumer_state, *, kernel_extension, tiled_mma, tma_atom_c, output_template,
+        real_output, global_scale_a, global_scale_b, c_smem, accumulator, epilogue_thread_idx, epilogue_warp_idx,
+        epilogue_group_idx, mma_tile_coord_v, acc_pipeline, epilogue_barrier, store_barrier,
+    ):
+        """Store one output tile (the keyword arguments are ``store_setup``'s loop invariants). Returns the advanced
+        accumulator pipeline state."""
+        expert_idx = work_tile_info.expert_idx
+        k_tile_count = work_tile_info.k_tile_count
+
+        # Dense C: coordinate view of the launch-time tensor. Discrete C: the expert block as a
+        # real tensor (+ TMA residue for the override store), or the template's coordinates
+        # plus the block's base address for the override reduce-add.
+        expert_output, output_residue = kernel_extension.output_view(
+            tma_atom_c, output_template, real_output, expert_idx
+        )
+        reduce_pitch_bytes = None
+        if cutlass.const_expr(kernel_extension.discrete_reduce_output):
+            # Byte stride of the strided (non-contiguous) C dimension of every expert block.
+            pitch_elements = (
+                real_output.stride[0] if cutlass.const_expr(self.output_layout.is_n_major_c()) else real_output.stride[1]
             )
-            reduce_pitch_bytes = None
-            if cutlass.const_expr(kernel_extension.discrete_reduce_output):
-                # Byte stride of the strided (non-contiguous) C dimension of every expert block.
-                pitch_elements = (
-                    real_output.stride[0] if cutlass.const_expr(self.output_layout.is_n_major_c()) else real_output.stride[1]
-                )
-                reduce_pitch_bytes = Int64(pitch_elements) * Int64(self.output_dtype.width // 8)
+            reduce_pitch_bytes = Int64(pitch_elements) * Int64(self.output_dtype.width // 8)
 
-            mma_slice = tiled_mma.get_slice(mma_tile_coord_v)
-            c_tiler = cute.slice_(self.mma_tiler_mnk, (None, None, 0))
-            tiled_output = cute.local_tile(expert_output, c_tiler, (None, None, None))
-            partitioned_output = mma_slice.partition_C(tiled_output)
-            transformed_output = transform_partitioned_tensor_layout(partitioned_output)
-            transformed_residue = None
-            if cutlass.const_expr(output_residue is not None):
-                transformed_residue = transform_partitioned_tensor_layout(
-                    mma_slice.partition_C(cute.local_tile(output_residue, c_tiler, (None, None, None)))
-                )
-            mma_tile_coord_mnl = (work_tile_info.tile_m_idx // self.mma_cta_count, work_tile_info.tile_n_idx, Int32(0))
-
-            tiled_copy_t2r, partitioned_accumulator, accumulator_registers = epilogue_tmem_copy_and_partition(
-                self, epilogue_thread_idx, accumulator, transformed_output, self.epi_tile, self.use_2cta_instrs
+        mma_slice = tiled_mma.get_slice(mma_tile_coord_v)
+        c_tiler = cute.slice_(self.mma_tiler_mnk, (None, None, 0))
+        tiled_output = cute.local_tile(expert_output, c_tiler, (None, None, None))
+        partitioned_output = mma_slice.partition_C(tiled_output)
+        transformed_output = transform_partitioned_tensor_layout(partitioned_output)
+        transformed_residue = None
+        if cutlass.const_expr(output_residue is not None):
+            transformed_residue = transform_partitioned_tensor_layout(
+                mma_slice.partition_C(cute.local_tile(output_residue, c_tiler, (None, None, None)))
             )
-            output_registers = cute.make_rmem_tensor(accumulator_registers.shape, self.output_dtype)
-            tiled_copy_r2s, retiled_output_registers, partitioned_smem = epilogue_smem_copy_and_partition(
-                self, tiled_copy_t2r, output_registers, epilogue_thread_idx, c_smem
+        mma_tile_coord_mnl = (work_tile_info.tile_m_idx // self.mma_cta_count, work_tile_info.tile_n_idx, Int32(0))
+
+        tiled_copy_t2r, partitioned_accumulator, accumulator_registers = epilogue_tmem_copy_and_partition(
+            self, epilogue_thread_idx, accumulator, transformed_output, self.epi_tile, self.use_2cta_instrs
+        )
+        output_registers = cute.make_rmem_tensor(accumulator_registers.shape, self.output_dtype)
+        tiled_copy_r2s, retiled_output_registers, partitioned_smem = epilogue_smem_copy_and_partition(
+            self, tiled_copy_t2r, output_registers, epilogue_thread_idx, c_smem
+        )
+        full_output_registers = None
+        packed_output_registers = None
+        if cutlass.const_expr(self.epilogue_register_staging):
+            # Divide the complete packed BF16 output among epilogue WGs.
+            # Reuse one FP32 subtile temporary for conversion, never hold
+            # a complete FP32 accumulator in registers.
+            packed_output_registers = cute.recast_tensor(retiled_output_registers, cutlass.Uint32)
+            full_output_registers = cute.make_rmem_tensor(
+                (*packed_output_registers.shape, self.epilogue_subtile_count // self.register_staging_wg_count), cutlass.Uint32
             )
-            full_output_registers = None
-            packed_output_registers = None
-            if cutlass.const_expr(self.epilogue_register_staging):
-                # Divide the complete packed BF16 output among epilogue WGs.
-                # Reuse one FP32 subtile temporary for conversion, never hold
-                # a complete FP32 accumulator in registers.
-                packed_output_registers = cute.recast_tensor(retiled_output_registers, cutlass.Uint32)
-                full_output_registers = cute.make_rmem_tensor(
-                    (*packed_output_registers.shape, self.epilogue_subtile_count // self.register_staging_wg_count), cutlass.Uint32
-                )
 
-            output_by_epilogue_tile = cute.flat_divide(transformed_output, self.epi_tile)
-            partitioned_tma_residue = None
-            if cutlass.const_expr(transformed_residue is None):
-                partitioned_tma_smem, partitioned_tma_output = cpasync.tma_partition(
-                    tma_atom_c,
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(c_smem, 0, 2),
-                    cute.group_modes(output_by_epilogue_tile, 0, 2),
-                )
-            else:
-                residue_by_epilogue_tile = cute.flat_divide(transformed_residue, self.epi_tile)
-                partitioned_tma_smem, partitioned_tma_output, partitioned_tma_residue = cpasync.tma_partition(
-                    tma_atom_c,
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(c_smem, 0, 2),
-                    (cute.group_modes(output_by_epilogue_tile, 0, 2), cute.group_modes(residue_by_epilogue_tile, 0, 2)),
-                )
-                partitioned_tma_residue = partitioned_tma_residue[(None, None, None, *mma_tile_coord_mnl)]
-                partitioned_tma_residue = cute.group_modes(partitioned_tma_residue, 1, cute.rank(partitioned_tma_residue))
-            partitioned_tma_output = partitioned_tma_output[(None, None, None, *mma_tile_coord_mnl)]
-            partitioned_tma_output = cute.group_modes(partitioned_tma_output, 1, cute.rank(partitioned_tma_output))
-            subtile_count = self.epilogue_subtile_count
+        output_by_epilogue_tile = cute.flat_divide(transformed_output, self.epi_tile)
+        partitioned_tma_residue = None
+        if cutlass.const_expr(transformed_residue is None):
+            partitioned_tma_smem, partitioned_tma_output = cpasync.tma_partition(
+                tma_atom_c,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(c_smem, 0, 2),
+                cute.group_modes(output_by_epilogue_tile, 0, 2),
+            )
+        else:
+            residue_by_epilogue_tile = cute.flat_divide(transformed_residue, self.epi_tile)
+            partitioned_tma_smem, partitioned_tma_output, partitioned_tma_residue = cpasync.tma_partition(
+                tma_atom_c,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(c_smem, 0, 2),
+                (cute.group_modes(output_by_epilogue_tile, 0, 2), cute.group_modes(residue_by_epilogue_tile, 0, 2)),
+            )
+            partitioned_tma_residue = partitioned_tma_residue[(None, None, None, *mma_tile_coord_mnl)]
+            partitioned_tma_residue = cute.group_modes(partitioned_tma_residue, 1, cute.rank(partitioned_tma_residue))
+        partitioned_tma_output = partitioned_tma_output[(None, None, None, *mma_tile_coord_mnl)]
+        partitioned_tma_output = cute.group_modes(partitioned_tma_output, 1, cute.rank(partitioned_tma_output))
+        subtile_count = self.epilogue_subtile_count
 
-            if cutlass.const_expr(self.epilogue_register_staging):
-                # Interleave subtiles across WGs so each group owns one packed
-                # register image while preserving a common release rendezvous.
-                if k_tile_count > Int32(0):
-                    accumulator_stage_index = acc_consumer_state.index
-                    current_partitioned_accumulator = partitioned_accumulator[
-                        (None, None, None, None, None, accumulator_stage_index)
-                    ]
-                    if cutlass.const_expr(self.global_scale_mode == "per_expert"):
-                        # The scale depends only on the work tile: load it before
-                        # the ACC-full wait so it is off the drain critical path.
-                        alpha = cute.arch.load((global_scale_a.iterator + expert_idx).llvm_ptr, cutlass.Float32) * cute.arch.load(
-                            (global_scale_b.iterator + expert_idx).llvm_ptr, cutlass.Float32
-                        )
-                    acc_pipeline.consumer_wait(acc_consumer_state)
-                    current_partitioned_accumulator = cute.group_modes(
-                        current_partitioned_accumulator, 3, cute.rank(current_partitioned_accumulator)
+        if cutlass.const_expr(self.epilogue_register_staging):
+            # Interleave subtiles across WGs so each group owns one packed
+            # register image while preserving a common release rendezvous.
+            if k_tile_count > Int32(0):
+                accumulator_stage_index = acc_consumer_state.index
+                current_partitioned_accumulator = partitioned_accumulator[
+                    (None, None, None, None, None, accumulator_stage_index)
+                ]
+                if cutlass.const_expr(self.global_scale_mode == "per_expert"):
+                    # The scale depends only on the work tile: load it before
+                    # the ACC-full wait so it is off the drain critical path.
+                    alpha = cute.arch.load((global_scale_a.iterator + expert_idx).llvm_ptr, cutlass.Float32) * cute.arch.load(
+                        (global_scale_b.iterator + expert_idx).llvm_ptr, cutlass.Float32
                     )
-                    for local_subtile in cutlass.range_constexpr(
-                        self.epilogue_subtile_count // self.register_staging_wg_count
-                    ):
-                        subtile_idx = epilogue_group_idx + self.register_staging_wg_count * local_subtile
-                        cute.copy(
-                            tiled_copy_t2r,
-                            current_partitioned_accumulator[(None, None, None, subtile_idx)],
-                            accumulator_registers,
-                        )
-                        accumulator_vector = tiled_copy_r2s.retile(accumulator_registers).load()
-                        if cutlass.const_expr(self.global_scale_mode == "per_expert"):
-                            accumulator_vector = accumulator_vector * alpha
-                        retiled_output_registers.store(accumulator_vector.to(self.output_dtype))
-                        full_output_registers[(None, None, None, local_subtile)].store(
-                            packed_output_registers.load()
-                        )
-                    cute.arch.fence_view_async_tmem_load()
-                    # No named barrier here: every epilogue thread is in the ACC consumer group and
-                    # arrives on the empty barrier itself once its own TMEM loads are fenced.
-                    acc_pipeline.consumer_release(acc_consumer_state)
-                    acc_consumer_state.advance()
-                    for local_subtile in cutlass.range_constexpr(self.epilogue_subtile_count // self.register_staging_wg_count):
-                        subtile_idx = epilogue_group_idx + self.register_staging_wg_count * local_subtile
-                        c_stage_index = epilogue_group_idx  # one C slot per WG
-                        packed_output_registers.store(
-                            full_output_registers[(None, None, None, local_subtile)].load()
-                        )
-                        # The slot is reused every step: STS must not overwrite it while
-                        # the previous TMA store is still reading it.
-                        if epilogue_warp_idx == Int32(0):
-                            cute.arch.cp_async_bulk_wait_group(0, read=True)
-                        store_barrier.arrive_and_wait()
-                        cute.copy(tiled_copy_r2s, retiled_output_registers,
-                                  partitioned_smem[(None, None, None, c_stage_index)])
-                        cute.arch.fence_proxy("async.shared", space="cta")
-                        store_barrier.arrive_and_wait()
-                        if epilogue_warp_idx == Int32(0):
-                            self._issue_output_copy(
-                                kernel_extension, tma_atom_c, reduce_pitch_bytes, partitioned_tma_smem,
-                                partitioned_tma_output, partitioned_tma_residue, c_stage_index, subtile_idx,
-                            )
-                            cute.arch.cp_async_bulk_commit_group()
-                elif cutlass.const_expr(not self.accumulate_on_output):
-                    # Zero-token expert, beta = 0: dW is an empty sum, store zeros. (beta = 1 keeps C
-                    # as is; the branch is compiled out.) Keep zero experts separate: merging a
-                    # zero-filled register-staged epilogue buffer with the nonempty path creates a
-                    # large live phi set.
+                acc_pipeline.consumer_wait(acc_consumer_state)
+                current_partitioned_accumulator = cute.group_modes(
+                    current_partitioned_accumulator, 3, cute.rank(current_partitioned_accumulator)
+                )
+                for local_subtile in cutlass.range_constexpr(
+                    self.epilogue_subtile_count // self.register_staging_wg_count
+                ):
+                    subtile_idx = epilogue_group_idx + self.register_staging_wg_count * local_subtile
+                    cute.copy(
+                        tiled_copy_t2r,
+                        current_partitioned_accumulator[(None, None, None, subtile_idx)],
+                        accumulator_registers,
+                    )
+                    accumulator_vector = tiled_copy_r2s.retile(accumulator_registers).load()
+                    if cutlass.const_expr(self.global_scale_mode == "per_expert"):
+                        accumulator_vector = accumulator_vector * alpha
+                    retiled_output_registers.store(accumulator_vector.to(self.output_dtype))
+                    full_output_registers[(None, None, None, local_subtile)].store(
+                        packed_output_registers.load()
+                    )
+                cute.arch.fence_view_async_tmem_load()
+                # No named barrier here: every epilogue thread is in the ACC consumer group and
+                # arrives on the empty barrier itself once its own TMEM loads are fenced.
+                acc_pipeline.consumer_release(acc_consumer_state)
+                acc_consumer_state.advance()
+                for local_subtile in cutlass.range_constexpr(self.epilogue_subtile_count // self.register_staging_wg_count):
+                    subtile_idx = epilogue_group_idx + self.register_staging_wg_count * local_subtile
                     c_stage_index = epilogue_group_idx  # one C slot per WG
-                    retiled_output_registers.store(cute.zeros_like(retiled_output_registers))
-                    # Empty experts can follow a nonempty persistent tile.
+                    packed_output_registers.store(
+                        full_output_registers[(None, None, None, local_subtile)].load()
+                    )
+                    # The slot is reused every step: STS must not overwrite it while
+                    # the previous TMA store is still reading it.
                     if epilogue_warp_idx == Int32(0):
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
                     store_barrier.arrive_and_wait()
@@ -639,82 +667,101 @@ class BlockScaledMoeWgradEpilogue(KernelComponent):
                     cute.arch.fence_proxy("async.shared", space="cta")
                     store_barrier.arrive_and_wait()
                     if epilogue_warp_idx == Int32(0):
-                        for local_subtile in cutlass.range_constexpr(self.epilogue_subtile_count // self.register_staging_wg_count):
-                            subtile_idx = epilogue_group_idx + self.register_staging_wg_count * local_subtile
-                            self._issue_output_copy(
-                                kernel_extension, tma_atom_c, reduce_pitch_bytes, partitioned_tma_smem,
-                                partitioned_tma_output, partitioned_tma_residue, c_stage_index, subtile_idx,
-                            )
-                        cute.arch.cp_async_bulk_commit_group()
-                        cute.arch.cp_async_bulk_wait_group(0, read=True)
-                    store_barrier.arrive_and_wait()
-            elif k_tile_count > Int32(0):
-                accumulator_stage_index = acc_consumer_state.index
-                current_partitioned_accumulator = partitioned_accumulator[
-                    (None, None, None, None, None, accumulator_stage_index)
-                ]
-                acc_pipeline.consumer_wait(acc_consumer_state)
-                current_partitioned_accumulator = cute.group_modes(
-                    current_partitioned_accumulator, 3, cute.rank(current_partitioned_accumulator)
-                )
-
-                if cutlass.const_expr(self.global_scale_mode == "per_expert"):
-                    scale_a_ptr = global_scale_a.iterator + expert_idx
-                    scale_b_ptr = global_scale_b.iterator + expert_idx
-                    alpha = cute.arch.load(scale_a_ptr.llvm_ptr, cutlass.Float32) * cute.arch.load(
-                        scale_b_ptr.llvm_ptr, cutlass.Float32
-                    )
-                else:
-                    alpha = None
-
-                for subtile_idx in cutlass.range(subtile_count, unroll=self.num_c_stages):
-                    accumulator_subtile = current_partitioned_accumulator[(None, None, None, subtile_idx)]
-                    cute.copy(tiled_copy_t2r, accumulator_subtile, accumulator_registers)
-
-                    accumulator_vector = tiled_copy_r2s.retile(accumulator_registers).load()
-                    if cutlass.const_expr(self.global_scale_mode == "per_expert"):
-                        accumulator_vector = accumulator_vector * alpha
-                    retiled_output_registers.store(accumulator_vector.to(self.output_dtype))
-
-                    c_stage_index = subtile_idx % self.num_c_stages
-                    cute.copy(
-                        tiled_copy_r2s, retiled_output_registers, partitioned_smem[(None, None, None, c_stage_index)]
-                    )
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    epilogue_barrier.arrive_and_wait()
-
-                    if epilogue_warp_idx == Int32(0):
                         self._issue_output_copy(
                             kernel_extension, tma_atom_c, reduce_pitch_bytes, partitioned_tma_smem,
                             partitioned_tma_output, partitioned_tma_residue, c_stage_index, subtile_idx,
                         )
                         cute.arch.cp_async_bulk_commit_group()
-                        cute.arch.cp_async_bulk_wait_group(self.num_c_stages - 1, read=True)
-                    epilogue_barrier.arrive_and_wait()
-
-                acc_pipeline.consumer_release(acc_consumer_state)
-                acc_consumer_state.advance()
             elif cutlass.const_expr(not self.accumulate_on_output):
-                # Zero-token expert, beta = 0: store zeros (beta = 1 leaves C untouched).
-                zero_vector = cute.zeros_like(tiled_copy_r2s.retile(accumulator_registers), dtype=self.output_dtype)
-                retiled_output_registers.store(zero_vector)
-                cute.copy(tiled_copy_r2s, retiled_output_registers, partitioned_smem[(None, None, None, 0)])
+                # Zero-token expert, beta = 0: dW is an empty sum, store zeros. (beta = 1 keeps C
+                # as is; the branch is compiled out.) Keep zero experts separate: merging a
+                # zero-filled register-staged epilogue buffer with the nonempty path creates a
+                # large live phi set.
+                c_stage_index = epilogue_group_idx  # one C slot per WG
+                retiled_output_registers.store(cute.zeros_like(retiled_output_registers))
+                # Empty experts can follow a nonempty persistent tile.
+                if epilogue_warp_idx == Int32(0):
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                store_barrier.arrive_and_wait()
+                cute.copy(tiled_copy_r2s, retiled_output_registers,
+                          partitioned_smem[(None, None, None, c_stage_index)])
+                cute.arch.fence_proxy("async.shared", space="cta")
+                store_barrier.arrive_and_wait()
+                if epilogue_warp_idx == Int32(0):
+                    for local_subtile in cutlass.range_constexpr(self.epilogue_subtile_count // self.register_staging_wg_count):
+                        subtile_idx = epilogue_group_idx + self.register_staging_wg_count * local_subtile
+                        self._issue_output_copy(
+                            kernel_extension, tma_atom_c, reduce_pitch_bytes, partitioned_tma_smem,
+                            partitioned_tma_output, partitioned_tma_residue, c_stage_index, subtile_idx,
+                        )
+                    cute.arch.cp_async_bulk_commit_group()
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                store_barrier.arrive_and_wait()
+        elif k_tile_count > Int32(0):
+            accumulator_stage_index = acc_consumer_state.index
+            current_partitioned_accumulator = partitioned_accumulator[
+                (None, None, None, None, None, accumulator_stage_index)
+            ]
+            acc_pipeline.consumer_wait(acc_consumer_state)
+            current_partitioned_accumulator = cute.group_modes(
+                current_partitioned_accumulator, 3, cute.rank(current_partitioned_accumulator)
+            )
+
+            if cutlass.const_expr(self.global_scale_mode == "per_expert"):
+                scale_a_ptr = global_scale_a.iterator + expert_idx
+                scale_b_ptr = global_scale_b.iterator + expert_idx
+                alpha = cute.arch.load(scale_a_ptr.llvm_ptr, cutlass.Float32) * cute.arch.load(
+                    scale_b_ptr.llvm_ptr, cutlass.Float32
+                )
+            else:
+                alpha = None
+
+            for subtile_idx in cutlass.range(subtile_count, unroll=self.num_c_stages):
+                accumulator_subtile = current_partitioned_accumulator[(None, None, None, subtile_idx)]
+                cute.copy(tiled_copy_t2r, accumulator_subtile, accumulator_registers)
+
+                accumulator_vector = tiled_copy_r2s.retile(accumulator_registers).load()
+                if cutlass.const_expr(self.global_scale_mode == "per_expert"):
+                    accumulator_vector = accumulator_vector * alpha
+                retiled_output_registers.store(accumulator_vector.to(self.output_dtype))
+
+                c_stage_index = subtile_idx % self.num_c_stages
+                cute.copy(
+                    tiled_copy_r2s, retiled_output_registers, partitioned_smem[(None, None, None, c_stage_index)]
+                )
                 cute.arch.fence_proxy("async.shared", space="cta")
                 epilogue_barrier.arrive_and_wait()
 
                 if epilogue_warp_idx == Int32(0):
-                    for subtile_idx in cutlass.range(subtile_count, unroll=1):
-                        self._issue_output_copy(
-                            kernel_extension, tma_atom_c, reduce_pitch_bytes, partitioned_tma_smem,
-                            partitioned_tma_output, partitioned_tma_residue, Int32(0), subtile_idx,
-                        )
+                    self._issue_output_copy(
+                        kernel_extension, tma_atom_c, reduce_pitch_bytes, partitioned_tma_smem,
+                        partitioned_tma_output, partitioned_tma_residue, c_stage_index, subtile_idx,
+                    )
                     cute.arch.cp_async_bulk_commit_group()
-                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                    cute.arch.cp_async_bulk_wait_group(self.num_c_stages - 1, read=True)
                 epilogue_barrier.arrive_and_wait()
 
-            work_tile_info = sched_consumer.consume_work()
+            acc_pipeline.consumer_release(acc_consumer_state)
+            acc_consumer_state.advance()
+        elif cutlass.const_expr(not self.accumulate_on_output):
+            # Zero-token expert, beta = 0: store zeros (beta = 1 leaves C untouched).
+            zero_vector = cute.zeros_like(tiled_copy_r2s.retile(accumulator_registers), dtype=self.output_dtype)
+            retiled_output_registers.store(zero_vector)
+            cute.copy(tiled_copy_r2s, retiled_output_registers, partitioned_smem[(None, None, None, 0)])
+            cute.arch.fence_proxy("async.shared", space="cta")
+            epilogue_barrier.arrive_and_wait()
 
-        cute.arch.cp_async_bulk_wait_group(0, read=True)
+            if epilogue_warp_idx == Int32(0):
+                for subtile_idx in cutlass.range(subtile_count, unroll=1):
+                    self._issue_output_copy(
+                        kernel_extension, tma_atom_c, reduce_pitch_bytes, partitioned_tma_smem,
+                        partitioned_tma_output, partitioned_tma_residue, Int32(0), subtile_idx,
+                    )
+                cute.arch.cp_async_bulk_commit_group()
+                cute.arch.cp_async_bulk_wait_group(0, read=True)
+            epilogue_barrier.arrive_and_wait()
+
+        return acc_consumer_state
 
 
 __all__ = ["BlockScaledMoeWgradEpilogue"]

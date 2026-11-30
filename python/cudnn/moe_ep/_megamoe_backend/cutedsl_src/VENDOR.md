@@ -10,20 +10,19 @@ documented in the parent backend `README.md`.
 - **Source tree**: `sources` at the repository root (formerly
   `next/sources`).
 - **Current synchronized commit**:
-  `1fd8c51fd64640da21c8cc45e95c19d0de35da19`.
+  `b3417a8e8f557e9c6d63a379385afe8dec5de247`.
 - **Discrete-weight implementation ancestor**:
   `7cc8d2eb2fb2fc9643ccd6244d6c810ed9f4341b`.
-- **Last synced**: 2026-11-18; the WGrad closure was added on 2026-11-19 at
-  the same commit.
+- **Last synced**: 2026-11-30.
 - **Vendored subset**: the exact export closure produced for
   `RubinTrainingFwdGluMegaMoE`, `RubinTrainingBwdDgluMegaMoE`, and
   `RubinTrainingWgrad`, including the materialized source copy
   `kernel_src/rubin/custom_mix_cga_helpers.py` (from
   `kernel_src/blackwell/custom_mix_cga_helpers.py`).
-- **Raw exported source files**: 46 (plus 14 generated package markers).
-- **Expected vendored Python files**: 60 after the local overlay.
+- **Raw exported source files**: 52 (plus 15 generated package markers).
+- **Expected vendored Python files**: 67 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `40f0913abd57b3ccccf885e84d0ed450abef6152e6985056e7d905fad3077233`.
+  `25321c9bc0f2b9fc22530015741b969067a839cc748f731d7d2869c2558c85db`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -41,6 +40,19 @@ The WGrad closure adds `helpers/cute_py_helpers.py`,
 `kernel_src/schedulers/wgrad_scheduler.py`, and the four
 `kernel_src/rubin/training/traditional/wgrad/block_scaled_moe_wgrad_*.py`
 modules.
+
+The closure also contains modules that MoeEP never executes; they are
+vendored because the exporter follows their imports:
+
+- `communication/nvlink_domain/adaptive_route.py` and
+  `helpers/expert_operands.py` are imported at module level by
+  `communication/nvlink_domain/token_comm.py`. The deterministic
+  communication component used by MoeEP rejects adaptive routes, and the
+  operand checks run only for narrow-token inference, which MoeEP does not
+  use.
+- `communication/nvlink_domain/combine_push/` is imported lazily by the
+  backward dGLU kernel only when `token_back_mode=None`. MoeEP always runs
+  the backward kernel with `token_back_mode="epi_warps"`.
 
 ## Policy
 
@@ -61,18 +73,36 @@ The synchronized Python sources use BSD-3-Clause SPDX identifiers.
 
 - The root `cutedsl_src/__init__.py` is a package marker rather than the
   exporter's eager kernel re-export. The integration imports concrete kernel
-  implementation modules.
+  implementation modules; an eager re-export would import every kernel
+  whenever any vendored module is imported. Removal: when the exporter emits
+  a plain package marker.
 - The forward MegaMoE column-requantization output keeps MoeEP's established
   row-major WGrad operand ABI: fake stride `(1, 0)`, `dst_k_major=False`, and
   row-major fixed-matrix validation. This preserves `fc1_a` as
-  `(pool_rows, hidden)` with stride `(hidden, 1)`.
+  `(pool_rows, hidden)` with stride `(hidden, 1)`, which both the vendored
+  WGrad kernel and the FE grouped WGrad consume. Upstream's K-major output
+  serves its own consumers, so this stays local. Removal: when MoeEP's WGrad
+  operands move to the upstream layout, or upstream offers a row-major
+  option.
 - MoeEP supplies an optional `data_token_capacity` physical-row count
   independently from the upstream `max_recv_size_per_rank` logical route
   limit. The deterministic communication component defaults the new field to
   upstream's padded logical capacity for non-MoeEP consumers, while MoeEP
   always supplies its exact caller-prescribed pool rows. Upstream topology
   clamps remain intact, and the component rejects physical capacity below the
-  padded requirement for the clamped logical limit.
+  padded requirement for the clamped logical limit. Removal: the upstream
+  physical-capacity mode, once it is synchronized and MoeEP passes only the
+  physical row count.
+- The Rubin forward and Rubin backward MegaMoE kernels call
+  `cp_async_bulk_wait_group(0)` after `token_back`, on the dispatch warps and
+  on the standalone token-back warps, before the CTA tail barrier.
+  `TokenCommDeterministic.token_back` waits only until its bulk copies have
+  read shared memory, and the cross-rank barrier in `reset_tail` does not
+  complete pending bulk writes. Without the wait, a peer can leave that
+  barrier while rows or scales sent to it are still being written. Upstream's
+  Blackwell backward kernel already waits this way; the fix is reported
+  upstream and carried here until it lands. Removal: when upstream's Rubin
+  forward and backward kernels wait after `token_back`.
 - Repository-required copyright and BSD-3-Clause SPDX headers are added to
   generated empty package markers.
 

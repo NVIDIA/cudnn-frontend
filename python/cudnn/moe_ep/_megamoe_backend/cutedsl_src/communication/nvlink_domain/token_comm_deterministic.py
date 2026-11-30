@@ -185,6 +185,8 @@ class _MetadataPushRouter(KernelComponent):
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
+        if impl_desc.get("adaptive_route_experts"):
+            raise NotImplementedError("The adaptive route is implemented in token_comm.py's router only.")
 
         self.world_size = problem_desc["world_size"]
         self.expert_count = problem_desc["expert_count"]
@@ -1449,8 +1451,8 @@ class TokenCommDeterministic(KernelComponent):
             "token_in_async_flags": OptionalRequirement(bool),
             "input_dedup_mode": OptionalRequirement(str),
             "interleave_source_ranks": OptionalRequirement(bool),
-            "token_back_mode": str,
-            "token_back_schedule_mode": str,
+            "token_back_mode": Optional[str],            # None: dispatch only
+            "token_back_schedule_mode": Optional[str],
             "reduce_topk_in_kernel": bool,
             "drop_on_overflow": bool,
             "token_in_stage_split": OptionalRequirement(bool),
@@ -1523,9 +1525,9 @@ class TokenCommDeterministic(KernelComponent):
                 raise ValueError(f"{field_name} must be positive, got {value}.")
         if self.quant_kind not in _quant_spec:
             raise ValueError(f"Unsupported quant_kind {self.quant_kind!r}.")
-        if self.token_back_mode not in ("epi_warps", "standalone_warps", "reuse_dispatch_warps"):
+        if self.token_back_mode not in ("epi_warps", "standalone_warps", "reuse_dispatch_warps", None):
             raise ValueError(f"Unsupported token_back_mode {self.token_back_mode!r}.")
-        if self.token_back_schedule_mode not in ("static", "atomic_counter"):
+        if self.token_back_enabled and self.token_back_schedule_mode not in ("static", "atomic_counter"):
             raise ValueError(
                 f"token_back_schedule_mode must be static or atomic_counter, got {self.token_back_schedule_mode!r}."
             )
@@ -1632,11 +1634,11 @@ class TokenCommDeterministic(KernelComponent):
 
     @property
     def token_back_push_data(self) -> bool:
-        return self.token_back_mode != "epi_warps"
+        return self.token_back_mode not in ("epi_warps", None)
 
     @property
     def token_back_push_sf(self) -> bool:
-        return self.combine_format.is_quantized
+        return self.token_back_mode is not None and self.combine_format.is_quantized
 
     @property
     def token_back_enabled(self) -> bool:
@@ -1839,7 +1841,7 @@ class TokenCommDeterministic(KernelComponent):
             workspace.register(
                 self.token_back_schedule_region, cutlass.Int32, (1,), buffer_space="local", reset="tail_reset"
             )
-        if not self.reduce_topk_in_kernel:
+        if not self.reduce_topk_in_kernel and self.token_back_mode is not None:
             workspace.register(
                 self.pre_reduced_activation_region,
                 self.combine_format.act_dtype,
@@ -1994,14 +1996,15 @@ class TokenCommDeterministic(KernelComponent):
     @cute.jit
     def pre_reduced_activation_tensor(self, device_workspace: DeviceWorkspace) -> Optional[cute.Tensor]:
         """Return the source-domain combine plane when top-k reduction is separate."""
-        if cutlass.const_expr(self.reduce_topk_in_kernel):
+        if cutlass.const_expr(self.reduce_topk_in_kernel or self.token_back_mode is None):
             return None
         return device_workspace.tensor(self.pre_reduced_activation_region)
 
     @cute.jit
     def pre_reduced_activation_sf_tensor(self, device_workspace: DeviceWorkspace) -> Optional[cute.Tensor]:
         """Return the source-domain combine scale plane when one is required."""
-        if cutlass.const_expr(self.reduce_topk_in_kernel or not self.combine_format.is_quantized):
+        if cutlass.const_expr(self.reduce_topk_in_kernel or not self.combine_format.is_quantized
+                              or self.token_back_mode is None):
             return None
         return device_workspace.tensor(self.pre_reduced_activation_sf_region)
 
@@ -2244,6 +2247,9 @@ class TokenCommDeterministic(KernelComponent):
 
         iket.range_push("token_in.wait_metadata_ready")
         self._router.wait_for_metadata_ready(self._device_workspace)
+        # The peers' rows this flag publishes were written with generic stores; token_in pulls them below
+        # with TMA (async proxy), so the acquire is followed by a proxy fence, as the router's size exchange does.
+        cute.arch.fence_proxy("async.global")
         iket.range_pop()
 
         cute.arch.cp_async_wait_group(0)
@@ -2369,7 +2375,8 @@ class TokenCommDeterministic(KernelComponent):
                                 cp_async_bulk_s2g(chunk_destination, warp_activation_stage.iterator, Int32(chunk_bytes))
                             cute.arch.sync_warp()
                             cute.arch.cp_async_bulk_commit_group()
-                            # Drain before the stage is reused by the next chunk (and before the flag).
+                            # The next chunk reuses the stage once this store has read it; the flag below
+                            # waits for the stores themselves.
                             cute.arch.cp_async_bulk_wait_group(0, read=True)
                             cute.arch.sync_warp()
                     else:
@@ -2417,10 +2424,14 @@ class TokenCommDeterministic(KernelComponent):
                                     destination_sf_vectors[None, sf_vector_idx],
                                 )
 
-                    if cutlass.const_expr(self.token_in_flag_batch == 1):
+                    # The FC1 GEMM TMA-loads a row once a flag covering it is visible. .read only means the
+                    # bulk store has read the stage, so a row whose accumulate() publishes waits for the
+                    # stores to complete, which also completes the batch's earlier rows.
+                    if flag_tracker.publishes_on_accumulate(Int32(0), self.token_in_flag_batch):
                         cute.arch.cp_async_bulk_wait_group(0)
-                    elif cutlass.const_expr(not self.token_in_stage_split):
-                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                    else:
+                        if cutlass.const_expr(not self.token_in_stage_split):
+                            cute.arch.cp_async_bulk_wait_group(0, read=True)
                     cute.arch.sync_warp()
                     ready_address = (fc1_ready_counter + ready_slot_idx).toint()
                     flag_tracker = flag_tracker.accumulate(Int32(0), self.token_in_flag_batch, ready_address)
@@ -2440,6 +2451,10 @@ class TokenCommDeterministic(KernelComponent):
                 )
                 local_expert = local_expert + Int32(1)
 
+            # The tail flush publishes a batch that never filled.
+            if cutlass.const_expr(self.token_in_flag_batch > 1):
+                cute.arch.cp_async_bulk_wait_group(0)
+                cute.arch.sync_warp()
             flag_tracker.fire()
             cute.arch.sync_warp()
             iket.range_pop()
@@ -2565,6 +2580,9 @@ class TokenCommDeterministic(KernelComponent):
                 iket.range_push("token_back.wait_fc2")
                 while cute.arch.load(fc2_done + local_expert, Int32, sem="acquire", scope="gpu") < completion_target:
                     nanosleep(500)
+                # The FC2 epilogue writes the rows this counter publishes with ordinary stores
+                # (data rows on the non-bulk path, scale rows on every path); TMA reads them below.
+                cute.arch.fence_proxy("async.global")
                 iket.range_pop()
 
             while next_dense_token < expert_valid_end:
@@ -3106,7 +3124,10 @@ class StagedTokenCommDeterministic(TokenCommDeterministic):
                     destination_sf_vectors[None, sf_vector_idx],
                 )
 
-        if cutlass.const_expr(self.token_in_flag_batch == 1):
+        # The FC1 GEMM TMA-loads a row once a flag covering it is visible. .read only means the bulk store has
+        # read the stage, so a row whose accumulate() publishes waits for the stores to complete, which also
+        # completes the batch's earlier rows.
+        if flag_tracker.publishes_on_accumulate(Int32(0), self.token_in_flag_batch):
             cute.arch.cp_async_bulk_wait_group(0)
         else:
             cute.arch.cp_async_bulk_wait_group(0, read=True)
@@ -3251,6 +3272,10 @@ class StagedTokenCommDeterministic(TokenCommDeterministic):
             )
             local_expert = local_expert + Int32(1)
 
+        # The tail flush publishes a batch that never filled.
+        if cutlass.const_expr(self.token_in_flag_batch > 1):
+            cute.arch.cp_async_bulk_wait_group(0)
+            cute.arch.sync_warp()
         flag_tracker.fire()
         cute.arch.sync_warp()
         iket.range_pop()
@@ -3308,6 +3333,9 @@ class StagedTokenCommDeterministic(TokenCommDeterministic):
 
         iket.range_push("token_in.wait_metadata_ready")
         self._router.wait_for_metadata_ready(self._device_workspace)
+        # The peers' rows this flag publishes were written with generic stores; token_in pulls them below
+        # with TMA (async proxy), so the acquire is followed by a proxy fence, as the router's size exchange does.
+        cute.arch.fence_proxy("async.global")
         iket.range_pop()
 
         cute.arch.cp_async_wait_group(0)
@@ -3456,7 +3484,10 @@ class StagedTokenCommDeterministic(TokenCommDeterministic):
                                     destination_sf_vectors[None, sf_vector_idx],
                                 )
 
-                    if cutlass.const_expr(self.token_in_flag_batch == 1):
+                    # The FC1 GEMM TMA-loads a row once a flag covering it is visible. .read only means the bulk store
+                    # has read the stage, so a row whose accumulate() publishes waits for the stores to complete, which
+                    # also completes the batch's earlier rows.
+                    if flag_tracker.publishes_on_accumulate(Int32(0), self.token_in_flag_batch):
                         cute.arch.cp_async_bulk_wait_group(0)
                     else:
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
@@ -3478,6 +3509,10 @@ class StagedTokenCommDeterministic(TokenCommDeterministic):
                 )
                 local_expert = local_expert + Int32(1)
 
+            # The tail flush publishes a batch that never filled.
+            if cutlass.const_expr(self.token_in_flag_batch > 1):
+                cute.arch.cp_async_bulk_wait_group(0)
+                cute.arch.sync_warp()
             flag_tracker.fire()
             cute.arch.sync_warp()
             iket.range_pop()
@@ -3573,6 +3608,9 @@ class StagedTokenCommDeterministic(TokenCommDeterministic):
                 iket.range_push("token_back.wait_fc2")
                 while cute.arch.load(fc2_done + local_expert, Int32, sem="acquire", scope="gpu") < completion_target:
                     nanosleep(500)
+                # The FC2 epilogue writes the rows this counter publishes with ordinary stores
+                # (data rows on the non-bulk path, scale rows on every path); TMA reads them below.
+                cute.arch.fence_proxy("async.global")
                 iket.range_pop()
 
             while next_dense_token < expert_valid_end:

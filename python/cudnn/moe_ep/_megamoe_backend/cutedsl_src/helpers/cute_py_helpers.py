@@ -124,7 +124,7 @@ def make_tcgen05_tmem_plan(
 
     # Two disjoint accumulator buffers fill the allocation and the scale factors live in the top columns of one of them
     # (256-row token tile on sm_100 / sm_103). Only on the caller's explicit request: the caller's main loop has to
-    # place the scale factors itself.
+    # place the scale factors itself (the Blackwell gen-phase kernel does; see its _run_mma).
     sf_in_accumulator = (
         sf_in_accumulator_requested
         and arch_number in (100, 103)

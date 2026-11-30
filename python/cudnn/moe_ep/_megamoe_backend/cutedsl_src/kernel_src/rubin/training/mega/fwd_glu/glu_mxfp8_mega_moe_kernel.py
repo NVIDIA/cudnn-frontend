@@ -98,6 +98,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             "fc2_tma_stages": OptionalRequirement(int),
             "enable_col_quant": OptionalRequirement(bool),
             "weight_storage_mode": OptionalRequirement(str),
+            "gate_up_interleaved": OptionalRequirement(bool),
         }
 
     def name(self) -> str:
@@ -118,6 +119,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             f"fc2bulk{int(self.fc2_use_bulk)}x{self.fc2_tma_stages}_"
             f"redtopk{int(self.reduce_topk_in_kernel)}_"
             f"weight{self.weight_storage_mode}"
+            + ("" if self.gate_up_interleaved else "_gusplit")
         )
 
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
@@ -294,6 +296,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         fc2_tma_stages: Optional[int] = None,
         enable_col_quant: bool = False,
         weight_storage_mode: WeightStorageMode = "contiguous",
+        gate_up_interleaved: bool = True,
     ) -> "Sm107MegaMoEMxfp8GluKernel":
         """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature."""
         if static_expert_shape is None:
@@ -363,6 +366,8 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 **({"fc2_tma_stages": fc2_tma_stages} if fc2_tma_stages is not None else {}),
                 # Col-quant keys present only when enabled
                 **({"enable_col_quant": True} if enable_col_quant else {}),
+                # Present only for the non-interleaved fc1 weight layout (absent == interleaved).
+                **({"gate_up_interleaved": False} if not gate_up_interleaved else {}),
             }
         )
         return cls(problem_desc, impl_desc)
@@ -511,6 +516,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             fc2_use_bulk=fc2_use_bulk,
             fc2_tma_stages=fc2_tma_stages,
             weight_storage_mode=weight_storage_mode,
+            gate_up_interleaved=impl_desc.get("gate_up_interleaved") is not False,
         )
 
         # --- Warp topology: append transfer warps after the compute warps. ---
@@ -806,11 +812,17 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         self.token_comm.token_in(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
         if cutlass.const_expr(self.token_comm.token_back_enabled and not self.token_back_standalone):
             self.token_comm.token_back(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
+            # token_back only drains SMEM reads; finish peer writes before
+            # the CTA tail barrier and cross-rank workspace reset.
+            cute.arch.cp_async_bulk_wait_group(0)
 
     @cute.jit
     def token_comm_hook_token_back_warp_body(self, token_comm_args, token_comm_storage, *, warp_idx, lane_idx, tidx):
         """Standalone token-back warps (12-15): push FC2 output back to source ranks."""
         self.token_comm.token_back(self.tc_smem_ws, token_comm_storage.buffer.data_ptr())
+        # These warps issue their own bulk groups, so they must drain them
+        # before handing completion to the dispatch warps at the tail barrier.
+        cute.arch.cp_async_bulk_wait_group(0)
 
     @cute.jit
     def token_comm_hook_tail_reset_shared_counters(self, token_comm_args, *, warp_idx, lane_idx, tidx):
