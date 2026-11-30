@@ -43,12 +43,15 @@ def _dtype_name(dtype) -> Optional[str]:
     return None
 
 
-DETERMINISTIC_KEYED_ROWS = frozenset({"sdpa_bwd_sm120", "sdpa_bwd_sm80"})
+DETERMINISTIC_KEYED_ROWS = frozenset({"sdpa_bwd_sm120", "sdpa_bwd_sm80", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256"})
 SM80_DET_NARROW_WINDOW_MAX_LEFT = 383  # window_left at or below keys `window_narrow` on sdpa_bwd_sm80 prefill_det (256 measured, 512 not)
 SM120_PAGED_BODY_MAX_S_Q = 16  # sdpa_fwd_prefill_sm120 paged d128 up to this s_q, off the decode tile, keys `gqa_body`
 SM100_WINDOW_PREFILL_MIN_S_Q = 256  # the smallest S_q the SM100 windowed packing studies timed (sm100_d192x128_swa_sink_pack_20261118)
+SM100_WINDOW_LONG_CACHE_MIN_S_KV = 1 << 16  # dense d192 x 128 windowed packed prefill from this KV length keys `gqa_long_cache`
 """Rows whose deterministic graphs are classes of their own (phase ``<phase>_det``): the row's deterministic body is a different kernel
-(SM120: the two-kernel dS / dQ split), so those graphs neither share the default classes' entries nor count as unmeasured."""
+(SM120: the two-kernel dS / dQ split; SM100 d64 / d128: the dense dK / dV + dQ kernel pair), so those graphs neither share the default
+classes' entries nor count as unmeasured. The SM100 d256 body is deterministic by construction, but its classes are decided against
+the backend's deterministic engine, which a study times separately."""
 
 
 def _unmeasured(facts, row: Optional[str] = None) -> bool:
@@ -183,6 +186,15 @@ def _sm100_unpacked_window_prefill(row: str, facts) -> bool:
     return pack is not None and pack < facts.h_q // facts.h_kv
 
 
+def _sm100_long_cache_window_d192(row: str, facts) -> bool:
+    """SM100 / SM103 dense d192 x 128 windowed prefill on the KV tile over a long cache. The backend's windowed time grows with the
+    KV length and FROST's does not, so the grid size at which FROST leads falls as the cache grows; one threshold cannot place both
+    cache ranges. Off the tile the class leads at every length and keeps its key."""
+    if not _sm100_window_prefill_measured(row, facts) or (facts.d_qk, facts.d_v) != (192, 128):
+        return False
+    return facts.s_kv >= SM100_WINDOW_LONG_CACHE_MIN_S_KV and facts.s_kv % 128 == 0
+
+
 def _sm100_short_window_d192(row: str, facts) -> bool:
     """SM100 / SM103 d192 x 128 GQA graphs below the S_q their studies timed (256): dense with a window
     (sm100_d192x128_swa_sink_pack_20261118) and paged without one (sm100_d192x128_paged_v2_20261118). Their own class with no
@@ -195,11 +207,24 @@ def _sm100_short_window_d192(row: str, facts) -> bool:
 
 
 def _sm90_partial_pack(row: str, facts) -> bool:
-    """SM90 d256 single-row decode whose GQA group the row packs only in part (the packed group must divide the tile): each
-    packed CTA still re-reads K/V G / pack times. On H100 it ran 1.35-1.40x the backend where full packs ran 0.87-0.95 at b >= 8
-    (sm90_dense_d256_q1_h100_20261118), so it keys apart; paged likewise (qwen36_27b 24/4 on the h200 nightly: 2.3-2.4x,
-    sm90_paged_decode_gaps_20261118). Scoped to the measured classes."""
-    if row != "sdpa_fwd_prefill_sm90" or (facts.d_qk, facts.d_v) != (256, 256) or facts.s_q != 1 or facts.thd:
+    """SM90 single-row decode whose GQA group the row packs only in part (the packed group must divide the tile). Each packed CTA
+    still re-reads K/V G / pack times, a different cost regime from a whole pack, so it keys apart. Scoped to the classes whose
+    studies timed the two regimes apart: d256, and paged windowed d192 x 192."""
+    if row != "sdpa_fwd_prefill_sm90" or facts.s_q != 1 or facts.thd:
+        return False
+    d192_window = (facts.d_qk, facts.d_v) == (192, 192) and facts.has_paged_kv and facts.window_left is not None
+    if (facts.d_qk, facts.d_v) != (256, 256) and not d192_window:
+        return False
+    pack = _decode_pack_group(row, facts)
+    return pack is not None and 1 < pack < facts.h_q // facts.h_kv
+
+
+def _sm100_window_decode_partial_pack(row: str, facts) -> bool:
+    """SM100 / SM103 windowed single-row decode whose GQA group the row packs only in part: each packed CTA still re-reads K/V
+    G / pack times, a different regime from whole packs, so it keys apart. Scoped to the measured head dims."""
+    if row != "sdpa_fwd_prefill_sm100" or tuple(facts.device_cc or ()) not in ((10, 0), (10, 3)) or facts.window_left is None or facts.s_q != 1:
+        return False
+    if (facts.d_qk, facts.d_v) not in ((128, 128), (64, 64)):
         return False
     pack = _decode_pack_group(row, facts)
     return pack is not None and 1 < pack < facts.h_q // facts.h_kv
@@ -253,6 +278,128 @@ def _packed_split(row: str, facts) -> bool:
     return heuristics.sm100_paged_packed_split_choice(caps, facts) > 1
 
 
+def _sm107_paged_mha_split(row: str, facts) -> bool:
+    """A paged THD MHA prefix the Rubin row splits (``heuristics.paged_thd_split_choice``): a different kernel regime from the unsplit
+    graphs sm107_thd_prefill_20261111 fit (d128 split: 0.05-0.85 of the backend), so it keys apart, read from the row's own decision
+    as ``_packed_split`` is (study paged_thd_mha_placement_20261127)."""
+    if row != "sdpa_fwd_prefill_sm107" or not (facts.has_paged_kv and facts.thd) or facts.h_q != facts.h_kv:
+        return False
+    from cudnn.sdpa.fwd import heuristics
+
+    return heuristics.paged_thd_split_choice(heuristics.sm100_legacy_policy_spec(row).capabilities, facts)[0] > 1
+
+
+SM80_DENSE_SPLIT_KEY_MIN = 4  # a 2-way split runs like the unsplit tile; from 4 ways it is the split regime
+
+
+def _sm80_dense_split(row: str, facts) -> bool:
+    """A100 dense d128 GQA causal prefill that the k_prefetch engine splits at least SM80_DENSE_SPLIT_KEY_MIN ways over KV: split
+    partials plus a combine, a different regime from the unsplit tile beside it, so it keys apart. Read from the engine's own
+    planned split, as ``_packed_split`` is."""
+    if row != "sdpa_fwd_prefill_sm80" or facts.has_paged_kv or facts.thd or facts.h_q == facts.h_kv or (facts.d_qk, facts.d_v) != (128, 128):
+        return False
+    from cudnn.sdpa.fwd import heuristics
+
+    return heuristics.sm80_dense_split_choice(facts) >= SM80_DENSE_SPLIT_KEY_MIN
+
+
+SM107_DENSE_SPLIT_KEY_MIN_S_Q = 256  # placement.SM107_D128_CHUNKED_MIN_S_Q: shorter Rubin d128 chunks lost to the backend (1.37x)
+
+
+def _sm100_dense_split(row: str, facts) -> bool:
+    """B200 (cc 10.0) and Rubin dense d128 GQA prefill that the row's planner splits over KV: the same split regime as
+    ``_sm80_dense_split``, from a 2-way split. Rubin keys only the groups its row packs whole, from S_q
+    SM107_DENSE_SPLIT_KEY_MIN_S_Q; its split unpacked groups ran 0.63-1.48 of the backend. cc 10.3 keeps one class, which its
+    generated entry already leads."""
+    if row not in ("sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107") or facts.device_cc not in ((10, 0), (10, 7)):
+        return False
+    if facts.has_paged_kv or facts.thd or facts.h_q == facts.h_kv or (facts.d_qk, facts.d_v) != (128, 128):
+        return False
+    if row == "sdpa_fwd_prefill_sm107" and (facts.s_q < SM107_DENSE_SPLIT_KEY_MIN_S_Q or _row_pack_group(row, facts) != facts.h_q // facts.h_kv):
+        return False
+    from cudnn.sdpa.fwd import heuristics
+
+    return heuristics.sm100_dense_split_choice(row, facts) >= 2
+
+
+SM107_PAGED_CGA_TILE_S_Q = (128, 256)  # Rubin paged THD d128 unpacked prefill keyed `prefill_cga_tile` for lo < S_q <= hi
+SM107_PAGED_UNPACKED_SHORT_MAX_S_Q = 64  # ... `prefill_short_q` up to this S_q
+SM107_PAGED_UNPACKED_SHORT_MAX_KV = 8192  # ... over a cache of at most this many keys, `prefill_short_q_long_kv` past it
+SM100_PAGED_UNPACKED_SHORT_MAX_S_Q = 128  # cc 10.0 / 10.3 paged THD d128 unpacked prefill keyed `prefill_short_q` up to this S_q
+SM100_PAGED_UNPACKED_WAVE_MAX_S_Q = 64  # ... and up to this S_q only while its clusters fit one wave
+PAGED_UNPACKED_CLUSTER_CTAS = 2  # the unpacked plan runs each sequence's head in one 2-CTA cluster (TILE_CGA_M)
+
+
+def _paged_unpacked_band(row: str, facts) -> Optional[str]:
+    """Blackwell / Rubin paged THD d128 causal prefill whose plan runs unpacked (MHA and the groups the row does not pack) and unsplit,
+    keyed by query length where FROST's standing against the backend moves unlike the rest of the class. Read from the row's own pack
+    and split decisions.
+
+    Rubin (study rubin_paged_unpacked_waves_20261128): up to SM107_PAGED_UNPACKED_SHORT_MAX_S_Q queries per head over at most
+    SM107_PAGED_UNPACKED_SHORT_MAX_KV keys (`prefill_short_q`) or more (`prefill_short_q_long_kv`, where FROST holds out to more waves),
+    one 128-row Q tile per head (`prefill_one_q_tile`), and inside one 2-CTA Q tile, apart by whether the clusters fit one wave
+    (`prefill_cga_tile`, `prefill_cga_tile_waves`): FROST wins every launch within one wave and loses every launch past it. MHA over a
+    long cache keys apart only while its clusters fit one wave: past it FROST against the backend swings with the wave count, ordered by
+    no single feature.
+
+    cc 10.0 / 10.3: up to SM100_PAGED_UNPACKED_SHORT_MAX_S_Q, the S_q the backend runs its short-row engine to (`prefill_short_q`; study
+    sm100_paged_unpacked_short_q_20261128). At most SM100_PAGED_UNPACKED_WAVE_MAX_S_Q it keys only while the clusters fit one wave:
+    past it FROST loses at nearly every launch size, with nothing for a threshold to order."""
+    sm100 = row == "sdpa_fwd_prefill_sm100" and tuple(facts.device_cc or ()) in ((10, 0), (10, 3))
+    if not (row == "sdpa_fwd_prefill_sm107" or sm100) or not (facts.has_paged_kv and facts.thd) or (facts.d_qk, facts.d_v) != (128, 128):
+        return None
+    if not (facts.causal and facts.bottom_right) or facts.window_left is not None or facts.has_sink or facts.right_band_widening:
+        return None
+    from cudnn.sdpa.fwd import heuristics
+
+    caps = heuristics.sm100_legacy_policy_spec(row).capabilities
+    if heuristics._prefer_thd_pack_gqa(caps, facts) or heuristics.paged_thd_split_choice(caps, facts)[0] != 1:
+        return None
+    one_wave = PAGED_UNPACKED_CLUSTER_CTAS * facts.b * facts.h_q <= (facts.device_sm_count or 0)
+    if sm100:
+        if facts.s_q <= SM100_PAGED_UNPACKED_WAVE_MAX_S_Q:
+            return "prefill_short_q" if one_wave else None
+        return "prefill_short_q" if facts.s_q <= SM100_PAGED_UNPACKED_SHORT_MAX_S_Q else None
+    lo, hi = SM107_PAGED_CGA_TILE_S_Q
+    if facts.s_q <= SM107_PAGED_UNPACKED_SHORT_MAX_S_Q:
+        if facts.s_kv <= SM107_PAGED_UNPACKED_SHORT_MAX_KV:
+            return "prefill_short_q"
+        return "prefill_short_q_long_kv" if facts.h_q != facts.h_kv or one_wave else None
+    if facts.s_q <= lo:
+        return "prefill_one_q_tile"
+    if facts.s_q > hi:
+        return None
+    return "prefill_cga_tile" if one_wave else "prefill_cga_tile_waves"
+
+
+def _sm107_thd_split(row: str, facts) -> bool:
+    """Rubin exact nonpaged THD d128 prefill whose plan splits over KV: FROST runs the shared single-Q body there, not the multi-Q
+    plan the row's other THD prefill classes were measured on, and leads the backend across cache lengths (study
+    rubin_thd_d128_longkv_20261127), so these key apart and the row's split rule places them."""
+    if row != "sdpa_fwd_prefill_sm107" or facts.has_paged_kv or not facts.thd or getattr(facts, "shape_overrides", False):
+        return False
+    if (facts.d_qk, facts.d_v) != (128, 128):
+        return False
+    from cudnn.sdpa.fwd import heuristics
+
+    caps = heuristics.sm100_legacy_policy_spec(row).capabilities
+    return heuristics.nonpaged_thd_split_choice(caps, facts)[0] > 1
+
+
+SM90_D64_SINK_MTP_LONG_KV = 32768  # SM90 d64 paged sink MTP over the full cache keys `mtp_long_kv` from this many keys
+
+
+def _sm90_sink_mtp_long_kv(row: str, facts) -> bool:
+    """SM90 d64 paged MTP with a sink over a long full cache, GQA the row runs unpacked (gpt-oss). Past a few tiles FROST against the
+    backend follows the cache length, not the launch size: it loses some short-cache launches and no long-cache one, so one threshold
+    cannot keep the long caches together with the small launches, which it wins at every length (study sm90_d64_sink_mtp_longkv_20261128)."""
+    if row != "sdpa_fwd_prefill_sm90" or not facts.has_paged_kv or (facts.d_qk, facts.d_v) != (64, 64):
+        return False
+    if not facts.has_sink or facts.window_left is not None or facts.h_q == facts.h_kv:
+        return False
+    return facts.s_kv >= SM90_D64_SINK_MTP_LONG_KV and _unpacked_decode(row, facts)
+
+
 _VERIFY_ROWS = frozenset({"sdpa_fwd_prefill_sm80", "sdpa_fwd_prefill_sm90"})
 _VERIFY_MAX_S_Q = 16  # placement.DECODE_SHAPED_MAX_S_Q: the spec-decode verify depth
 
@@ -284,6 +431,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         phase = "verify"
     else:
         phase = "prefill"
+    if phase == "mtp" and _sm90_sink_mtp_long_kv(row, facts):
+        phase = "mtp_long_kv"
     bounded = bool(getattr(facts, "shape_overrides", False))
     sm100_paged_d64 = row == "sdpa_fwd_prefill_sm100" and facts.has_paged_kv and (facts.d_qk, facts.d_v) == (64, 64)
     if phase == "prefill" and facts.s_q <= 128 and (bounded or sm100_paged_d64):
@@ -291,6 +440,10 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         # per head: FlashInfer's short-row declaration, and SM100 paged D64 (FROST 0.24-0.46 of the backend past a 2k cache,
         # 0.67-1.08 above one Q tile; study sm100_paged_d64_d256_prefill_20261111).
         phase = "prefill_short_q"
+    if phase == "prefill":
+        phase = _paged_unpacked_band(row, facts) or phase
+    if phase == "prefill" and _sm107_thd_split(row, facts):
+        phase = "prefill_split"
     if getattr(facts, "deterministic", False):
         phase += "_det"  # only DETERMINISTIC_KEYED_ROWS get here
     if facts.has_paged_kv:
@@ -313,17 +466,20 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
     else:
         mask = "none"
     if facts.h_q == facts.h_kv:
-        group = "mha"
+        group = "mha_split" if _sm107_paged_mha_split(row, facts) else "mha"
     elif _unpacked_decode(row, facts) or _sm100_unpacked_window_prefill(row, facts):
         group = "gqa_unpacked"
-    elif _sm90_partial_pack(row, facts):
+    elif _sm90_partial_pack(row, facts) or _sm100_window_decode_partial_pack(row, facts):
         group = "gqa_partial"
     else:
-        group = "gqa_split" if _packed_split(row, facts) else "gqa"
+        dense_split = phase == "prefill" and mask == "causal_br" and (_sm80_dense_split(row, facts) or _sm100_dense_split(row, facts))
+        group = "gqa_split" if _packed_split(row, facts) or dense_split else "gqa"
     if group == "gqa" and _sm120_paged_body(row, facts):
         group = "gqa_body"
     if group == "gqa" and _sm100_short_window_d192(row, facts):
         group = "gqa_short"
+    if group == "gqa" and _sm100_long_cache_window_d192(row, facts):
+        group = "gqa_long_cache"
     if group == "gqa" and phase == "verify" and _sm107_verify_partial_pack(row, facts):
         group = "gqa_partial"
     # Off the 128-key tile dense KV cannot split and paged KV measures differently near the boundary: its own class, which
@@ -376,7 +532,15 @@ def log2_q(facts) -> float:
     return math.log2(max(1, facts.s_q))
 
 
-FEATURES = {"cost": log2_work, "tiles": log2_tiles, "rows": log2_q_rows, "kv": log2_kv, "q": log2_q}
+def log2_cluster_waves(facts) -> float:
+    """log2 of the SM waves the unpacked unsplit paged plan fills: one PAGED_UNPACKED_CLUSTER_CTAS-CTA cluster per sequence's head and
+    2-CTA Q tile, over the part's SMs; <= 0 within one wave. ``tiles`` counts packed Q rows per KV head, which undercounts this grid."""
+    sms = facts.device_sm_count or 0
+    clusters = facts.b * facts.h_q * -(-facts.s_q // (128 * PAGED_UNPACKED_CLUSTER_CTAS))
+    return math.log2(max(1, PAGED_UNPACKED_CLUSTER_CTAS * clusters) / sms) if sms else math.inf
+
+
+FEATURES = {"cost": log2_work, "tiles": log2_tiles, "rows": log2_q_rows, "kv": log2_kv, "q": log2_q, "waves": log2_cluster_waves}
 """The scalars a class may be thresholded on; the generator picks, per class, the one its data is monotone in."""
 
 
@@ -419,9 +583,88 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
             }
         ),
     ),
+    # study sm89_part_transfer_20261129 (L40S 350 W, 142 SMs, cuDNN 9.24.0.43): bf16 and f16 graphs of the A100 nightly's rows whose
+    # verdict the transfer changes, timed against these studies' cc 8.0 verdicts (pre-registered holdout, scored once): 176 changed cells
+    # ran 0.322 of the FE default before, every shipped class at geomean <= 1.0 and worst <= 1.10. sm80_paged_d256_q1_v3_pcie_20261118 and
+    # sm80_thd_verify_d64_pcie_20261118 failed there; studies with no changed row to time stay cc 8.0 only. Study
+    # sm89_l4_generalization_20261129 re-timed the transfer on an L4 (58 SMs, 72 W): 170 changed cells at 0.358, worst 1.028;
+    # sm80_dense_d256_q1_v3_pcie_20261121 failed there (1.008) and is not transferred.
+    (8, 9): (
+        (8, 0),
+        frozenset(
+            {
+                "sm80_d192_gqa_r5_20261112",
+                "sm80_d512_decode_v3_pcie_20261121",
+                "sm80_d64_verify_place_20261128",
+                "sm80_decode_20261112",
+                "sm80_decode_gaps_20261117",
+                "sm80_dense_chunk_20261117",
+                "sm80_dense_d128_gqa_v4_split_20261117",
+                "sm80_dense_d128_split_key_v2_20261122",
+                "sm80_dense_prefill_20261031",
+                "sm80_dense_prefill_r4_20261101",
+                "sm80_gen_gaps_20261117",
+                "sm80_paged_d192x128_pcie_20261121",
+                "sm80_paged_d192x192_swa_pcie_20261124",
+                "sm80_paged_d192x192_v2_20261117",
+                "sm80_paged_d256_swa_v4_pcie_20261121",
+                "sm80_paged_d256_v7_pcie_20261118",
+                "sm80_paged_d64_ontile_pcie_20261118",
+                "sm80_paged_d64_swa_pcie_20261118",
+                "sm80_paged_mtp_sink_20261117",
+                "sm80_paged_wide_verify_20261117",
+                "sm80_paged_wide_verify_v2_20261117",
+                "sm80_paged_window_decode_pcie_20261118",
+                "sm80_prefill_gaps_20261117",
+                "sm80_sink_split_20261128",
+            }
+        ),
+    ),
+    # study sm86_part_transfer_20261129 (A10 150 W, 72 SMs, cuDNN 9.24.0.43), the same check: 176 changed cells at 0.270. The two d256 q1
+    # cost thresholds failed there. sm80_decode_20261112 failed on one class (PART_TRANSFER_HELD_BACK); its other 13 passed a fresh A10
+    # holdout (sm86_part_decode_v2_20261129): 36 changed cells at 0.112, worst 0.507.
+    (8, 6): (
+        (8, 0),
+        frozenset(
+            {
+                "sm80_d192_gqa_r5_20261112",
+                "sm80_d512_decode_v3_pcie_20261121",
+                "sm80_d64_verify_place_20261128",
+                "sm80_decode_20261112",
+                "sm80_decode_gaps_20261117",
+                "sm80_dense_chunk_20261117",
+                "sm80_dense_d128_gqa_v4_split_20261117",
+                "sm80_dense_d128_split_key_v2_20261122",
+                "sm80_dense_prefill_20261031",
+                "sm80_dense_prefill_r4_20261101",
+                "sm80_gen_gaps_20261117",
+                "sm80_paged_d192x128_pcie_20261121",
+                "sm80_paged_d192x192_swa_pcie_20261124",
+                "sm80_paged_d192x192_v2_20261117",
+                "sm80_paged_d256_swa_v4_pcie_20261121",
+                "sm80_paged_d256_v7_pcie_20261118",
+                "sm80_paged_d64_ontile_pcie_20261118",
+                "sm80_paged_d64_swa_pcie_20261118",
+                "sm80_paged_mtp_sink_20261117",
+                "sm80_paged_wide_verify_20261117",
+                "sm80_paged_wide_verify_v2_20261117",
+                "sm80_paged_window_decode_pcie_20261118",
+                "sm80_prefill_gaps_20261117",
+                "sm80_sink_split_20261128",
+                "sm80_thd_verify_d64_pcie_20261118",
+            }
+        ),
+    ),
 }
 """A part with no study of its own may borrow a measured part's entries, study by study, once a transfer check timed that
 study's classes on it."""
+
+
+PART_TRANSFER_HELD_BACK: Dict[Tuple[int, int], FrozenSet[Tuple]] = {
+    # sm86_part_transfer_20261129: sm80_decode_20261112's windowed d64 sink MTP class read 1.02 (worst 1.03) on A10.
+    (8, 6): frozenset({("sdpa_fwd_prefill_sm80", (64, 64), "mtp", "dense", "window", True, "gqa")}),
+}
+"""Classes (row, dims, phase, layout, mask, sink, group) a part keeps on the hand rules although their study is in its transfer."""
 
 
 HAND_RULE_SIDES: FrozenSet[Tuple] = frozenset({("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", False)})
@@ -443,31 +686,208 @@ def _holds(direction: str, threshold: float, feature: str, facts) -> bool:
 def matched_entry(row: str, facts) -> Optional[Entry]:
     """The entry :func:`lookup` answers from: the graph's own class, else a part transfer's borrowed class. A ``verify`` class
     no study answers keeps the ``prefill`` class it had before that phase existed."""
-    key = class_key(row, facts)
+    return _matched_entry(row, facts, class_key(row, facts))
+
+
+def _matched_entry(row: str, facts, key: Optional[Tuple]) -> Optional[Entry]:
     entry = _class_entry(key)
     if entry is None and key is not None and key[4] == "verify":
-        entry = _class_entry(class_key(row, facts, verify=False))
+        entry = _class_entry(class_key(row, facts, verify=False), phase="verify")
     return entry
 
 
 DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
+    # study f16_transfer_ampere_hopper_20261129 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43): f16 twins of the A100 nightly's rows whose
+    # verdict the transfer changes, up to three per class, timed against these studies' bf16 verdicts (pre-registered holdout, scored
+    # once): 166 changed cells ran 0.236 of develop's FE default, worst 0.950, every class at geomean <= 1.0. The other SM80 studies had no
+    # changed nightly row to time and stay bf16 only. sm80_dense_chunk_20261117 and sm80_dense_d128_split_key_v2_20261122 answer only in
+    # _OWN_DTYPE_UNTIMED's classes (study f16_untimed_sm80_20261129).
+    ("sdpa_fwd_prefill_sm80", "f16"): (
+        "bf16",
+        frozenset(
+            {
+                "sm80_d192_gqa_r5_20261112",
+                "sm80_d512_decode_v3_pcie_20261121",
+                "sm80_d64_verify_place_20261128",
+                "sm80_decode_20261112",
+                "sm80_decode_gaps_20261117",
+                "sm80_dense_chunk_20261117",
+                "sm80_dense_d128_split_key_v2_20261122",
+                "sm80_dense_d256_q1_v3_pcie_20261121",
+                "sm80_dense_prefill_20261031",
+                "sm80_dense_prefill_r4_20261101",
+                "sm80_gen_gaps_20261117",
+                "sm80_paged_d192x128_pcie_20261121",
+                "sm80_paged_d192x192_swa_pcie_20261124",
+                "sm80_paged_d192x192_v2_20261117",
+                "sm80_paged_d256_q1_v3_pcie_20261118",
+                "sm80_paged_d256_swa_v4_pcie_20261121",
+                "sm80_paged_d256_v7_pcie_20261118",
+                "sm80_paged_d64_ontile_pcie_20261118",
+                "sm80_paged_d64_swa_pcie_20261118",
+                "sm80_paged_mtp_sink_20261117",
+                "sm80_paged_wide_verify_20261117",
+                "sm80_paged_wide_verify_v2_20261117",
+                "sm80_paged_window_decode_pcie_20261118",
+                "sm80_prefill_gaps_20261117",
+                "sm80_sink_split_20261128",
+                "sm80_thd_verify_d64_pcie_20261118",
+            }
+        ),
+    ),
     # study sm90_d128_h100_refit_20261114: 24 f16 cells of its classes timed against the bf16 entries, none slower than the measured
-    # default beyond the noise band.
-    ("sdpa_fwd_prefill_sm90", "f16"): ("bf16", frozenset({"sm90_d128_h100_refit_20261114"})),
+    # default beyond the noise band. study f16_transfer_ampere_hopper_20261129 (H100 80GB HBM3 700 W, cuDNN 9.24.0.43): f16 twins of the
+    # H200 nightly's rows whose verdict the transfer changes, timed against the other studies' bf16 verdicts: 87 changed cells ran 0.224
+    # of develop's FE default, worst 1.019, every class at geomean <= 1.0.
+    ("sdpa_fwd_prefill_sm90", "f16"): (
+        "bf16",
+        frozenset(
+            {
+                "sm90_d128_h100_refit_20261114",
+                "sm90_d192x128_dense_sink_verify_v2_20261118",
+                "sm90_d192x128_verify_20261118",
+                "sm90_d64_sink_mtp_20261118",
+                "sm90_d64_sink_mtp_longkv_20261128",
+                "sm90_decode_20261112",
+                "sm90_decode_gaps_20261117",
+                "sm90_dense_d256_chunk_v2_20261117",
+                "sm90_dense_d256_q1_fullpack_h100_20261118",
+                "sm90_mha_mtp_v2_20261117",
+                "sm90_paged_decode_gaps_20261118",
+                "sm90_paged_window_mtp_gaps_20261121",
+                "sm90_paged_window_q1_v2_20261121",
+                "sm90_q1_decode_resplit_20261124",
+            }
+        ),
+    ),
     # study sm100_paged_f16_transfer_20261112: FlashInfer's exact paged f16 prefill timed against these studies' bf16 verdicts.
     # sm100_d256_decode_v4_924_20261116: 32 of its train cells timed in f16 (B200, cuDNN 9.24.0.43): regret 1.000, worst 1.015.
+    # sm100_paged_unpacked_short_q_20261128: study sm100_paged_unpacked_f16_transfer_20261128 timed f16 graphs of its classes against
+    # its bf16 entries (pre-registered holdouts, cuDNN 9.24.0.43): 60 changed cells per board ran 0.816 (B200, worst 1.038) and 0.661
+    # (B300, worst 0.864) of the measured default.
+    # study f16_transfer_sm100_20261129 (B200 1000 W and B300 SXM6 1100 W, cuDNN 9.24.0.43): f16 twins of the GB200 / GB300 nightly rows
+    # whose verdict the transfer changes, up to three per class, timed against the other studies' bf16 verdicts: 49 changed cells ran
+    # 0.615 (B200) and 47 ran 0.557 (B300) of the FE default before, every shipped class at geomean <= 1.0 and worst <= 1.10.
+    # sm100_d128_window_prefill_unpacked_20261118 failed (1.04, worst 1.11; its bf16 twins lose there too) and is not transferred.
     ("sdpa_fwd_prefill_sm100", "f16"): (
         "bf16",
-        frozenset({"sm100_paged_d64_d256_prefill_20261111", "sm100_d256_paged_context_20261030", "sm100_d256_decode_v4_924_20261116"}),
+        frozenset(
+            {
+                "dense_d128_split_key_bw_20261123",
+                "sm100_d192x128_paged_924_20261123",
+                "sm100_d192x128_swa_sink_v2_20261121",
+                "sm100_d256_decode_v4_924_20261116",
+                "sm100_d256_paged_context_20261030",
+                "sm100_d512_paged_context_20261030",
+                "sm100_d512_paged_decode_b100_20261030",
+                "sm100_d576_decode_v3_924_20261116",
+                "sm100_d576_dense_decode_rt924_20261030",
+                "sm100_paged_d64_d256_prefill_20261111",
+                "sm100_paged_unpacked_short_q_20261128",
+                "sm100_prefill_d192_gaps_20261118",
+                "sm100_swa_prefill_20261031",
+                "sm100_window_decode_v2_20261121",
+                "sm103_swa_prefill_20261031",
+            }
+        ),
     ),
+    # study f16_transfer_sm120_20261129 (RTX PRO 6000 Blackwell Server Edition 600 W, 188 SMs, cuDNN 9.24.0.43): f16 twins of the RTX
+    # nightly's rows whose verdict the transfer changes, up to three per class, timed against these studies' bf16 verdicts (pre-registered
+    # holdout, scored once): 26 changed cells at 0.534 of the FE default before. sm120_paged_d64_swa_sink_mtp_20261121 failed (1.013, worst
+    # 1.035); the other SM120 studies had no changed nightly row to time.
+    ("sdpa_fwd_prefill_sm120", "f16"): (
+        "bf16",
+        frozenset({"sm120_decode_20261112", "sm120_paged_d128_body_20261117", "sm120_paged_window_decode_20261117"}),
+    ),
+    # study f16_transfer_rubin_20261127: Rubin f16 paged / dense MTP and decode timed against these studies' bf16 verdicts (208 SMs, a
+    # pre-registered 115-cell holdout): the 53 changed f16 cells ran 0.107 of the measured default, worst 1.031. f16 THD prefill is not
+    # transferred: a borrowed bf16 prefill entry lost 1.78x on an unpacked GQA3 cell.
+    # study f16_transfer_rubin_gen_20261129 (208 SMs): f16 twins of the Rubin nightly's decode and verify rows of three more studies
+    # (d512 / D576 q1, d192 x 128 sink verify, d128 window verify), timed against their bf16 verdicts in a pre-registered holdout: the 22
+    # changed cells ran 0.262 of the FE default before, worst 0.569. Study f16_transfer_rubin_gen2_20261129 adds sm107_window_gaps_20261118's
+    # decode / verify classes (DTYPE_TRANSFER_PHASES): 24 changed cells at 0.195, worst 0.485. Study f16_transfer_rubin_gen3_20261129 adds
+    # the three prefill studies for their MTP / verify answers, verify graphs included where they fall back to a prefill class (the
+    # prefill classes themselves stay on the hand rules): 63 changed cells at 0.068, worst 0.966.
+    ("sdpa_fwd_prefill_sm107", "f16"): (
+        "bf16",
+        frozenset(
+            {
+                "sm107_d128_paged_mtp_unpacked_20261118",
+                "sm107_d128_window_mtp_verify_20261118",
+                "sm107_d192x128_sink_verify_20261118",
+                "sm107_decode_q1_20261112",
+                "sm107_dense_decode_20261031",
+                "sm107_paged_mtp_20261110",
+                "sm107_paged_prefill_20261109",
+                "sm107_paged_wide_gaps_20261118",
+                "sm107_thd_prefill_20261111",
+                "sm107_window_gaps_20261118",
+            }
+        ),
+    ),
+    # Backward. Study f16_bwd_transfer_20261129 (v2, pre-registered, fresh cells; B200 / B300 / 208-SM Rubin / A100 80GB / RTX PRO 6000):
+    # f16 twins of the classes these bf16 studies lead ran 0.143-0.891 of develop's FE default per board and unit, worst 1.039, every class
+    # at geomean <= 1.0. The other bf16-only backward studies changed no timed cell and stay bf16 only; sm80_bwd_square_*, sm120_bwd_*
+    # and sm121_* have native f16 studies.
+    ("sdpa_bwd_sm80", "f16"): ("bf16", frozenset({"sm80_det_bwd_narrow_window_20261117"})),
+    ("sdpa_bwd_sm100_d128", "f16"): ("bf16", frozenset({"sm100_det_bwd_20261122"})),
+    ("sdpa_bwd_sm100_d256", "f16"): ("bf16", frozenset({"sm100_d256_bwd_dense_20261122"})),
+    ("sdpa_bwd_sm107", "f16"): ("bf16", frozenset({"sm107_d256_bwd_causal_v2_20261122"})),
+    ("sdpa_bwd_sm120", "f16"): ("bf16", frozenset({"sm120_det_bwd_20261117"})),
 }
 """A dtype with no study of its own may borrow another dtype's entries on a row, study by study, once a transfer check timed
 those studies' classes in it."""
 
 
-def _class_entry(key: Optional[Tuple]) -> Optional[Entry]:
+_OWN_DTYPE_DENSE_PREFILL: Dict[Tuple[str, Tuple[int, int], str], Tuple[Tuple[int, int], ...]] = {
+    # sm80_f16_dense_prefill_20261106 and sm80_dense_prefill_f16_20261107: A100 f16 dense prefill without a sink at these widths.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "f16"): ((64, 64), (128, 128), (256, 256)),
+    # cc 8.9 / 8.6 borrow the A100 entries (PART_TRANSFERS); their f16 dense prefill in the A100 f16 studies' scope keeps the hand rules too.
+    ("sdpa_fwd_prefill_sm80", (8, 9), "f16"): ((64, 64), (128, 128), (256, 256)),
+    ("sdpa_fwd_prefill_sm80", (8, 6), "f16"): ((64, 64), (128, 128), (256, 256)),
+    # sm103_dense_prefill_bf16_20261107's f16 holdout: B300 f16 dense prefill without a sink at these widths keeps the hand rules.
+    ("sdpa_fwd_prefill_sm100", (10, 3), "f16"): ((64, 64), (128, 128), (192, 192)),
+}
+
+
+_SM80_F16_UNTIMED = frozenset({((128, 128), "causal_br", "gqa_split"), ((256, 256), "causal_br", "gqa")})
+_OWN_DTYPE_UNTIMED: Dict[Tuple[str, Tuple[int, int], str], FrozenSet[Tuple]] = {
+    # (dims, mask, group) classes inside a width above that no study of the dtype timed: sm80_f16_dense_prefill_20261106 timed d128
+    # over S_kv <= 35k before the split key existed, and sm80_dense_prefill_f16_20261107 timed d256 mask-free only. Study
+    # f16_untimed_sm80_20261129 (cuDNN 9.24.0.43; f16 nightly rows of these classes, pre-registered, scored once per part): A100 16 changed
+    # cells at 0.561 (worst 0.702), L40S 0.451 (worst 1.028), A10 0.506 (worst 1.007); every class passed on every part.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "f16"): _SM80_F16_UNTIMED,
+    ("sdpa_fwd_prefill_sm80", (8, 9), "f16"): _SM80_F16_UNTIMED,
+    ("sdpa_fwd_prefill_sm80", (8, 6), "f16"): _SM80_F16_UNTIMED,
+}
+
+
+def _timed_in_own_dtype(key: Tuple) -> bool:
+    """A class a study of the graph's own dtype timed: its own entries or the hand rules answer there, never a dtype transfer."""
+    if key[4:6] != ("prefill", "dense") or key[3] not in _OWN_DTYPE_DENSE_PREFILL.get(key[:3], ()) or key[7]:
+        return False
+    return (key[3], key[6], key[8]) not in _OWN_DTYPE_UNTIMED.get(key[:3], ())
+
+
+DTYPE_TRANSFER_PHASES: Dict[Tuple[str, str], FrozenSet[str]] = {
+    # Rubin f16 prefill keeps the hand rules: f16_transfer_rubin_20261127 v2 lost 1.78x on a borrowed bf16 prefill entry.
+    ("sdpa_fwd_prefill_sm107", "f16"): frozenset({"q1", "mtp", "verify"}),
+}
+"""The class phases a dtype transfer answers for, where it does not answer for all of them."""
+
+
+def _class_entry(key: Optional[Tuple], phase: Optional[str] = None) -> Optional[Entry]:
+    """``phase`` is the graph's own phase when ``key`` is the prefill class a verify graph falls back to: a dtype transfer's phases
+    gate on it."""
     entry = _measured_entry(key)
-    if entry is None and key is not None and (key[0], key[2]) in DTYPE_TRANSFERS:
+    phases = None if key is None else DTYPE_TRANSFER_PHASES.get((key[0], key[2]))
+    if (
+        entry is None
+        and key is not None
+        and (key[0], key[2]) in DTYPE_TRANSFERS
+        and not _timed_in_own_dtype(key)
+        and (phases is None or (phase or key[4]) in phases)
+    ):
         base, studies = DTYPE_TRANSFERS[(key[0], key[2])]
         borrowed = _measured_entry(key[:2] + (base,) + key[3:])
         entry = borrowed if borrowed is not None and borrowed.study in studies else None
@@ -480,15 +900,29 @@ def _measured_entry(key: Optional[Tuple]) -> Optional[Entry]:
     entry = TABLE.get(key)
     if entry is not None:
         return entry
-    if key[1] not in PART_TRANSFERS:
+    if key[1] not in PART_TRANSFERS or key[:1] + key[3:9] in PART_TRANSFER_HELD_BACK.get(key[1], ()):
         return None
     base, studies = PART_TRANSFERS[key[1]]
     entry = TABLE.get(key[:1] + (base,) + key[2:])
     return entry if entry is not None and entry.study in studies else None
 
 
+SMALL_PART_TRAILS: Dict[Tuple[str, Tuple[int, int]], Tuple[int, FrozenSet[Tuple]]] = {
+    # study h20_d256_q1_20261129 (H20 500 W, 78 SMs, cuDNN 9.24.0.43; pre-registered holdout on fresh nightly rows, scored once): dense d256 q1
+    # GQA trailing ran 0.833 of the FE default before over 12 changed cells (worst 0.930); its entry was fit on 132-SM parts, where it leads.
+    # The paged d256 q1 class failed there (worst 1.171) and keeps its entry. H100 PCIe (114 SMs) leads both (same_cc_small_parts_audit).
+    ("sdpa_fwd_prefill_sm90", (9, 0)): (100, frozenset({((256, 256), "q1", "dense", "none", False, "gqa")})),
+}
+"""Classes (dims, phase, layout, mask, sink, group) that trail on a part of the row's cc with fewer SMs than the bound, whatever the cc's
+entries say: those entries were fit on larger parts."""
+
+
 def lookup(row: str, facts) -> Optional[bool]:
-    entry = matched_entry(row, facts)
+    key = class_key(row, facts)
+    small = None if key is None else SMALL_PART_TRAILS.get(key[:2])
+    if small is not None and 0 < (facts.device_sm_count or 0) < small[0] and key[3:9] in small[1]:
+        return False
+    entry = _matched_entry(row, facts, key)
     return None if entry is None else _answer(entry, facts)
 
 
@@ -508,6 +942,45 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa", True): Entry(
         "always", None, "sm100_d256_decode_v4_924_20261116"
+    ),
+    # study sm100_window_decode_v2_20261121: windowed paged single-row decode, each cc fit on its own board (B200 for cc 10.0, B300
+    # for cc 10.3). FROST leads between a grid floor and a rows / cost ceiling; partial packs key apart (`_sm100_window_decode_partial_pack`),
+    # and unpacked groups keep no entry.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", False): Entry(
+        "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 6.696, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", True): Entry(
+        "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 6.904, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_partial", False): Entry(
+        "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 7.292, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_partial", True): Entry(
+        "le", 27.861, "sm100_window_decode_v2_20261121", "cost", ("ge", 15.704, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "window", False, "gqa", False): Entry(
+        "le", 32.422, "sm100_window_decode_v2_20261121", "cost", ("ge", 6.292, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "q1", "paged", "window", False, "gqa", True): Entry(
+        "le", 11.377, "sm100_window_decode_v2_20261121", "rows", ("ge", 6.292, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", False): Entry(
+        "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 6.696, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", True): Entry(
+        "le", 10.453, "sm100_window_decode_v2_20261121", "rows", ("ge", 6.696, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_partial", False): Entry(
+        "le", 11.246, "sm100_window_decode_v2_20261121", "rows", ("ge", 7.292, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "q1", "paged", "window", False, "gqa_partial", True): Entry(
+        "le", 27.861, "sm100_window_decode_v2_20261121", "cost", ("ge", 16.744, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "q1", "paged", "window", False, "gqa", False): Entry(
+        "le", 32.422, "sm100_window_decode_v2_20261121", "cost", ("ge", 6.292, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (64, 64), "q1", "paged", "window", False, "gqa", True): Entry(
+        "le", 11.377, "sm100_window_decode_v2_20261121", "rows", ("ge", 6.292, "tiles")
     ),
     # study sm100_d576_prefill_20261117 (B200 1000 W, cuDNN 9.24.0.43, FE 8014a2c75; benchmark/attention_inference's context graph:
     # absorbed-MLA (576, 512) MQA prefill chunks, h_q 8-128, b 1-16, S_q 8-2048, KV 4k-128k on and off the tile; dense BSHD and paged
@@ -602,6 +1075,34 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill_short_q", "paged", "causal_br", False, "gqa_split", True): Entry(
         "always", None, "sm100_paged_d64_d256_prefill_20261111"
+    ),
+    # study sm100_paged_unpacked_short_q_20261128 (cuDNN 9.24.0.43; the inference harness's paged context graph, bf16 THD causal d128
+    # that the row runs unpacked and unsplit: MHA and groups 2 / 3 / 5 / 6 / 7, S_q 16-192, b 1-64, 2049-131072 keys, pages 16 / 64).
+    # cc 10.0: B200 1000 W, 360 train cells plus a 200-cell probe, 188 keyed `prefill_short_q`. cc 10.3: B300 1100 W, the same 360
+    # train cells, 158 keyed.
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm100_paged_unpacked_short_q_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm100_paged_unpacked_short_q_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "mha", False): Entry(
+        "always", None, "sm100_paged_unpacked_short_q_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "mha", True): Entry(
+        "always", None, "sm100_paged_unpacked_short_q_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm100_paged_unpacked_short_q_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "gqa", True): Entry(
+        "le", 38.306, "sm100_paged_unpacked_short_q_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "mha", False): Entry(
+        "always", None, "sm100_paged_unpacked_short_q_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "mha", True): Entry(
+        "always", None, "sm100_paged_unpacked_short_q_20261128"
     ),
     # study sm100_d576_dense_decode_rt924_20261030: study sm100_d576_dense_decode_20261030's grid (dense K/V, h_q 8-128, b 1-128,
     # S_kv 4k-128k; off the tile KV cannot split, so the unsplit tile follows b * h_q) with the backend re-timed on a full-power B200
@@ -771,6 +1272,75 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "prefill", "paged", "window", False, "gqa", True): Entry("ge", 29.0, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "q1", "paged", "window", False, "gqa", False): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "q1", "paged", "window", False, "gqa", True): Entry("always", None, "sm107_window_gaps_20261118"),
+    # study rubin_paged_unpacked_bands_20261128 (208-SM Rubin, a newer development cuDNN build; the inference harness's paged context
+    # graph, gen.py adapter inference_context, bf16; gen.py --constrained over the train, an off-tile supplement, two holdouts and a
+    # MHA / long-cache train pooled, 565 cells keyed prefill_short_q or prefill_short_q_long_kv). Its GQA prefill_short_q entries remain;
+    # rubin_paged_unpacked_waves_20261128 refit the rest.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "gqa", False): Entry(
+        "le", 6.377, "rubin_paged_unpacked_bands_20261128", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "gqa", True): Entry(
+        "le", 6.085, "rubin_paged_unpacked_bands_20261128", "tiles"
+    ),
+    # study rubin_paged_unpacked_waves_20261128 (208-SM Rubin, a newer development cuDNN build; the inference harness's paged context
+    # graph, gen.py adapter inference_context, bf16; gen.py --constrained against develop's verdict over the unpacked unsplit plan's cells
+    # pooled from the train and holdouts of rubin_paged_unpacked_prefill_20261127 and rubin_paged_unpacked_bands_20261128, 84 cells at new
+    # head pairs and this study's first holdout. Supersedes rubin_paged_unpacked_prefill_20261127 and the rest of
+    # rubin_paged_unpacked_bands_20261128. Only the unpacked classes ship.)
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile", "paged", "causal_br", False, "gqa", False): Entry(
+        "always", None, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile", "paged", "causal_br", False, "gqa", True): Entry(
+        "le", 14.451, "rubin_paged_unpacked_waves_20261128", "rows"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile", "paged", "causal_br", False, "mha", False): Entry(
+        "always", None, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile", "paged", "causal_br", False, "mha", True): Entry(
+        "always", None, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "gqa", False): Entry(
+        "never", None, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "gqa", True): Entry(
+        "never", None, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "mha", False): Entry(
+        "never", None, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "mha", True): Entry(
+        "never", None, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_one_q_tile", "paged", "causal_br", False, "gqa", False): Entry(
+        "always", None, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_one_q_tile", "paged", "causal_br", False, "gqa", True): Entry(
+        "always", None, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_one_q_tile", "paged", "causal_br", False, "mha", False): Entry(
+        "ge", 30.307, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_one_q_tile", "paged", "causal_br", False, "mha", True): Entry(
+        "always", None, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "mha", False): Entry(
+        "le", 6.696, "rubin_paged_unpacked_waves_20261128", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_short_q", "paged", "causal_br", False, "mha", True): Entry(
+        "le", 6.904, "rubin_paged_unpacked_waves_20261128", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_short_q_long_kv", "paged", "causal_br", False, "gqa", False): Entry(
+        "le", 2.322, "rubin_paged_unpacked_waves_20261128", "waves"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_short_q_long_kv", "paged", "causal_br", False, "gqa", True): Entry(
+        "le", 33.951, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_short_q_long_kv", "paged", "causal_br", False, "mha", False): Entry(
+        "always", None, "rubin_paged_unpacked_waves_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_short_q_long_kv", "paged", "causal_br", False, "mha", True): Entry(
+        "always", None, "rubin_paged_unpacked_waves_20261128"
+    ),
     # study sm107_thd_prefill_20261111 (208-SM Rubin, cuDNN 9.30.0.3; FlashInfer's cudnn path, recorded graph facts; bf16 HND
     # paged page 16/64 and ragged THD, d64/d128 all masks, D192xV128 / d256 ragged all masks and paged mask-free (paged causal
     # D192/D256 is sm107_paged_prefill_20261109's); short-Q, chunks, squares; GQA groups 3-12 incl. 8/1 and 12/1, MHA 16-128.
@@ -876,6 +1446,52 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "prefill_short_q", "thd_bounded", "none", False, "mha", False): Entry(
         "always", None, "sm107_thd_prefill_20261111"
     ),
+    # study sm107_thd_te_prefill_20261122: Transformer Engine's THD form on Rubin (ragged Q / K / V / O, packed totals declared),
+    # causal. FROST leads past a cache or query floor; ragged-length GQA is the next study's (d256) or the hand rule's (d128).
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill", "thd", "causal_br", False, "gqa", False): Entry(
+        "le", 7.5, "sm107_thd_te_prefill_20261122", "tiles", ("ge", 7.5, "q")
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill", "thd", "causal_br", False, "gqa", True): Entry(
+        "le", 12.3, "sm107_thd_te_prefill_20261122", "tiles", ("ge", 8.503, "q")
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill", "thd", "causal_br", False, "mha", False): Entry(
+        "ge", 11.5, "sm107_thd_te_prefill_20261122", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill", "thd", "causal_br", False, "mha", True): Entry(
+        "ge", 8.003, "sm107_thd_te_prefill_20261122", "q"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill", "thd_ragged", "causal_br", False, "mha", False): Entry(
+        "le", 10.5, "sm107_thd_te_prefill_20261122", "tiles", ("ge", 8.5, "q")
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill", "thd_ragged", "causal_br", False, "mha", True): Entry(
+        "ge", 8.5, "sm107_thd_te_prefill_20261122", "q"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "gqa", False): Entry(
+        "ge", 8.5, "sm107_thd_te_prefill_20261122", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "gqa", True): Entry(
+        "ge", 6.5, "sm107_thd_te_prefill_20261122", "q"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "mha", False): Entry(
+        "ge", 8.5, "sm107_thd_te_prefill_20261122", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "mha", True): Entry(
+        "ge", 28.634, "sm107_thd_te_prefill_20261122"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "mha", False): Entry(
+        "ge", 9.5, "sm107_thd_te_prefill_20261122", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "mha", True): Entry(
+        "ge", 8.504, "sm107_thd_te_prefill_20261122", "kv"
+    ),
+    # study sm107_thd_ragged_gqa_v2_20261122: the ragged-length d256 GQA twin the study above dropped, re-fit with small squares at many
+    # sequences in train; few query tokens per sequence keep the backend off the tile.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "gqa", False): Entry(
+        "le", 12.5, "sm107_thd_ragged_gqa_v2_20261122", "q", ("ge", 10.5, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "gqa", True): Entry(
+        "ge", 26.014, "sm107_thd_ragged_gqa_v2_20261122", "cost", ("ge", 6.5, "q")
+    ),
     # study sm107_dense_d128_nc_mha_v2_20261117 (208-SM Rubin, cuDNN 9.30.0.4, FE 50a9943c0; dense d128 MHA non-causal: chunks S_q 5-65536
     # over KV 4k-128k, squares 32-65536 and DiT-style cross-attention S_q 2k-64k over KV 256-1024, b 1-8, heads 8-48; 342 train cells,
     # stratified by S_q x KV). Holdout at fresh heads, scored once: 0.907 (7 changed, worst 1.013) on the tile, 0.589 (10, worst 1.005)
@@ -893,12 +1509,59 @@ TABLE: Dict[Tuple, Entry] = {
     # study sm80_thd_d256_v2_20261117 (A100-SXM4 80GB, cuDNN 9.24.0.43, FE 835bbdb9b; the training harness's THD forward, recorded facts:
     # d256 GQA causal, squares and bottom-right chunks over S_q 17-8192, groups 2-8, b 8-96; 200 train cells). Ragged lengths lead from
     # S_q 2^7.5 on the tile and from 2^9.09 tiles off it (changed train 0.537 / 0.531); holdout at fresh heads, scored once, 0.516 /
-    # 0.566 (worst 0.705). Equal lengths (`thd`) have no entry: their off-tile holdout side reached 1.101.
+    # 0.566 (worst 0.705). Equal lengths (`thd`) are sm80_train_fwd_gaps_pcie_20261123's (below).
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "gqa", False): Entry(
         "ge", 7.5, "sm80_thd_d256_v2_20261117", "q"
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "gqa", True): Entry(
         "ge", 9.085, "sm80_thd_d256_v2_20261117", "tiles"
+    ),
+    # study sm80_train_fwd_gaps_pcie_20261123 (A100 80GB PCIe; the training harness's forward, recorded facts): equal-length THD d256
+    # and ragged THD MHA lead from a floor, and dense d512 sliding-window prefill leads (GQA off the tile from a cost floor). Equal-length
+    # THD d128 keeps the hand rule; ragged THD d128 GQA is sm80_thd_ragged_d128_gqa_v2_20261130's; ragged d256 GQA keeps the entries above.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "thd_ragged", "causal_br", False, "mha", False): Entry(
+        "ge", 28.5, "sm80_train_fwd_gaps_pcie_20261123", "cost", ("ge", 8.5, "q")
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "thd_ragged", "causal_br", False, "mha", True): Entry(
+        "ge", 7.5, "sm80_train_fwd_gaps_pcie_20261123", "tiles", ("ge", 7.006, "q")
+    ),
+    # study sm80_thd_ragged_d128_gqa_v2_20261130 (A100 80GB PCIe; the training harness's forward, recorded facts): ragged THD d128 GQA
+    # leads from a cost floor and a query-token floor on each tile side; the short launches below them keep the backend.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "thd_ragged", "causal_br", False, "gqa", False): Entry(
+        "ge", 30.357, "sm80_thd_ragged_d128_gqa_v2_20261130", "cost", ("ge", 8.5, "q")
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "thd_ragged", "causal_br", False, "gqa", True): Entry(
+        "ge", 27.598, "sm80_thd_ragged_d128_gqa_v2_20261130", "cost", ("ge", 7.006, "q")
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "gqa", False): Entry(
+        "ge", 6.292, "sm80_train_fwd_gaps_pcie_20261123", "tiles", ("ge", 7.5, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "gqa", True): Entry(
+        "ge", 29.0, "sm80_train_fwd_gaps_pcie_20261123"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "mha", False): Entry(
+        "ge", 27.5, "sm80_train_fwd_gaps_pcie_20261123"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "mha", True): Entry(
+        "ge", 28.003, "sm80_train_fwd_gaps_pcie_20261123"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "mha", False): Entry(
+        "ge", 5.5, "sm80_train_fwd_gaps_pcie_20261123", "tiles", ("ge", 6.5, "q")
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "mha", True): Entry(
+        "ge", 5.5, "sm80_train_fwd_gaps_pcie_20261123", "tiles", ("ge", 6.5, "q")
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "prefill", "dense", "window", False, "gqa", False): Entry(
+        "always", None, "sm80_train_fwd_gaps_pcie_20261123"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "prefill", "dense", "window", False, "gqa", True): Entry(
+        "ge", 24.0, "sm80_train_fwd_gaps_pcie_20261123"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "prefill", "dense", "window", False, "mha", False): Entry(
+        "always", None, "sm80_train_fwd_gaps_pcie_20261123"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "prefill", "dense", "window", False, "mha", True): Entry(
+        "always", None, "sm80_train_fwd_gaps_pcie_20261123"
     ),
     # study sm80_dense_prefill_20261031 (cuDNN 9.29.0.18; A100 80GB PCIe; dense bf16 context d64 / d128 / d192x128 / d256, causal,
     # mask-free and d64 sink / window + sink, s_q 8-8192 over S_kv on and off the tile; 2,448 train cells incl. two consumed
@@ -1086,6 +1749,14 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "verify", "paged", "window", True, "gqa", True): Entry("always", None, "sm80_decode_gaps_20261117"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "mtp", "paged", "window", False, "gqa", False): Entry("always", None, "sm80_decode_gaps_20261117"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "mtp", "paged", "window", False, "gqa", True): Entry("always", None, "sm80_decode_gaps_20261117"),
+    # study sm80_dense_d256_q1_v3_pcie_20261121: dense d256 single-row decode under the d256 split rule. Off the tile a small base grid
+    # (b x h_kv) over a short cache keeps the backend, so that floor needs both the work and the grid.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "q1", "dense", "none", False, "gqa", False): Entry(
+        "ge", 23.095, "sm80_dense_d256_q1_v3_pcie_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "q1", "dense", "none", False, "gqa", True): Entry(
+        "ge", 23.756, "sm80_dense_d256_q1_v3_pcie_20261121", "cost", ("ge", 2.161, "tiles")
+    ),
     # study sm80_paged_d256_q1_v3_pcie_20261118 (A100 80GB PCIe, after the 82nd commit's split): paged d256 single-row decode on the tile
     # leads from cost 2^24.511 (was 2^31.5). Fit in v2 (80 cells), confirmed once on 24 fresh cells: 19 changed at 0.802, worst 1.012;
     # the nightly's qwen rows move at 0.874. Off the tile the gaps study's entry stays (v1 / v2 fits failed there at a 1k-key cache).
@@ -1160,6 +1831,29 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
         "le", 13.497, "sm80_dense_d128_gqa_v4_split_20261117", "rows"
     ),
+    # study sm80_dense_d128_split_key_v2_20261122: A100 dense d128 GQA causal prefill that k_prefetch splits >= 4 ways over KV keys
+    # `gqa_split` (`_sm80_dense_split`); FROST leads it below a launch-tile ceiling. Graphs split fewer ways keep v4's entries above.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", False): Entry(
+        "le", 7.292, "sm80_dense_d128_split_key_v2_20261122", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", True): Entry(
+        "le", 7.377, "sm80_dense_d128_split_key_v2_20261122", "tiles"
+    ),
+    # study dense_d128_split_key_bw_20261123: the same split class on B200 and Rubin (`_sm100_dense_split`). B200 is fit on
+    # sm100_d128_dense_prefill_cc100_20261121's cells (cuDNN 9.24.0.43), Rubin on the sm107_dense_d128_longkv cells; FROST leads below a
+    # cost / tile ceiling on B200 and across Rubin's whole-pack split class. Graphs the row does not split keep the hand rules.
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", False): Entry(
+        "le", 39.452, "dense_d128_split_key_bw_20261123"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", True): Entry(
+        "le", 7.065, "dense_d128_split_key_bw_20261123", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", False): Entry(
+        "always", None, "dense_d128_split_key_bw_20261123"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", True): Entry(
+        "always", None, "dense_d128_split_key_bw_20261123"
+    ),
     # study sm80_d576_paged_v3_20261117 (A100-SXM4 80GB, cuDNN 9.24.0.43, FE b085f3499; paged THD-Q D576 x 512 MQA causal prefill over the
     # whole range, stratified by launch tiles and cache; 120 train cells). On the tile it replaces sm80_d576_prefill_20261117's floor of
     # 2^7.5 tiles, set by one short-cache square, with 2^4.79: kimi_k3-tp8 / tp4 long-KV chunks lead (backend 1.56-1.60x). Holdout at fresh
@@ -1227,8 +1921,10 @@ TABLE: Dict[Tuple, Entry] = {
     # refit on every earlier cell of them pooled (sm80_prefill_gaps_20261117, its edge supplement, sm80_paged_d256_d192_v2_20261117; 744
     # cells, default = the backend) with a query-token condition that keeps few-query long-cache chunks on the backend. Fresh holdout at
     # new head pairs incl. that edge, scored once: d192 x 128 0.680 / 0.678 (worst 0.917), d256 0.587 / 0.592 (worst 1.055).
+    # study sm80_paged_d192x128_pcie_20261121: v3's on-tile d192 x 128 floor, same form, re-fit on the nightly's board. The off-tile entry
+    # below stays v3's.
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
-        "ge", 35.366, "sm80_paged_d256_d192_v3_20261117", "cost", ("ge", 6.5, "q")
+        "ge", 29.226, "sm80_paged_d192x128_pcie_20261121", "cost", ("ge", 6.5, "q")
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
         "ge", 6.792, "sm80_paged_d256_d192_v3_20261117", "tiles", ("ge", 7.506, "q")
@@ -1242,6 +1938,14 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
         "ge", 36.454, "sm80_paged_d256_d192_v3_20261117", "cost", ("ge", 6.5, "q")
+    ),
+    # study sm80_paged_d256_swa_v4_pcie_20261121: windowed d256 prefill. `cost` ignores the window, so the floors also need a wide grid:
+    # with few parallel tiles FROST's time stays flat as heads drop while the backend's falls. Off the tile the grid alone decides.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "paged", "window", False, "gqa", False): Entry(
+        "ge", 27.792, "sm80_paged_d256_swa_v4_pcie_20261121", "cost", ("ge", 7.453, "tiles")
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "paged", "window", False, "gqa", True): Entry(
+        "ge", 8.085, "sm80_paged_d256_swa_v4_pcie_20261121", "tiles"
     ),
     # study sm80_gen_gaps_20261117 (A100-SXM4 80GB, cuDNN 9.24.0.43, FE c9d0bcb7d; the generation path's padded-Q paged GQA decode
     # shapes with no entry: d64 MTP / verify, d64 windowed, d128 windowed and d192 x 192 causal / windowed MTP / verify; b 1-128, KV 1k-128k
@@ -1266,6 +1970,14 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "q1", "paged", "window", False, "gqa", True): Entry(
         "le", 10.661, "sm80_paged_window_decode_pcie_20261118", "rows"
     ),
+    # study sm80_paged_d192x192_swa_pcie_20261124 (A100 80GB PCIe 300 W): padded-Q paged d192 x 192 window single-row decode without a
+    # sink leads up to 2^4.792 parallel tiles on the tile and 2^7.161 query rows off it. Windowed d192 x 192 prefill has no entry.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa", False): Entry(
+        "le", 4.792, "sm80_paged_d192x192_swa_pcie_20261124", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa", True): Entry(
+        "le", 7.161, "sm80_paged_d192x192_swa_pcie_20261124", "rows"
+    ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry("ge", 0.5, "sm80_gen_gaps_20261117", "tiles"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", False): Entry("ge", 22.292, "sm80_gen_gaps_20261117"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
@@ -1283,7 +1995,6 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", False, "gqa", True): Entry("always", None, "sm80_gen_gaps_20261117"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa", False): Entry("always", None, "sm80_gen_gaps_20261117"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa", True): Entry("ge", 7.792, "sm80_gen_gaps_20261117", "rows"),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "causal_br", False, "gqa", False): Entry("ge", 24.661, "sm80_gen_gaps_20261117"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "causal_br", False, "gqa", True): Entry("always", None, "sm80_gen_gaps_20261117"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "window", False, "gqa", False): Entry("always", None, "sm80_gen_gaps_20261117"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "window", False, "gqa", True): Entry("always", None, "sm80_gen_gaps_20261117"),
@@ -1324,16 +2035,37 @@ TABLE: Dict[Tuple, Entry] = {
     # study sm80_paged_mtp_sink_20261117 (A100-SXM4 80GB, cuDNN 9.24.0.43, FE 9bdf9a8ab; the same generation graph, paged page 16,
     # d64 with a sink, full and 128-key window, s_q 2-4, b 1-128, KV 4k-128k; 280 train cells, a 60-cell seeded holdout scored once:
     # the four classes moved 47 cells at 0.29-0.41 geomean, worst 1.07). The a100 nightly (run-547) had gpt-oss paged MTP at 3.9-8.4x.
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa", False): Entry(
-        "ge", 3.5, "sm80_paged_mtp_sink_20261117", "tiles"
-    ),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa", True): Entry(
-        "ge", 4.0, "sm80_paged_mtp_sink_20261117", "tiles"
-    ),
+    # Its full-cache entries were refit by study sm80_sink_split_20261128 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43) once the row split
+    # these graphs: FROST leads at every launch size (train 120 changed cells at 0.097-0.103, holdout at fresh head pairs 15 at 0.106).
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa", False): Entry("always", None, "sm80_sink_split_20261128"),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa", True): Entry("always", None, "sm80_sink_split_20261128"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa", False): Entry(
         "ge", 2.5, "sm80_paged_mtp_sink_20261117", "tiles"
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa", True): Entry("ge", 4.0, "sm80_paged_mtp_sink_20261117", "tiles"),
+    # study sm80_d64_verify_place_20261128 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43; the row splitting sink graphs with its paged decode
+    # split model): d64 paged verify with a sink over the whole cache leads at every launch size. Before, the class had no verify entry
+    # and fell back to the d64 prefill floor (train 280 changed cells at 0.136-0.160, holdout at fresh head pairs 9 at 0.161). Without a
+    # sink, on the tile, it also leads below sm80_gen_gaps_20261117's floor (train 36 changed cells at 0.191; a supplementary holdout at
+    # fresh head pairs below that floor, 48 at 0.329, worst 0.717).
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm80_d64_verify_place_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "causal_br", True, "gqa", False): Entry(
+        "always", None, "sm80_d64_verify_place_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (64, 64), "verify", "paged", "causal_br", True, "gqa", True): Entry(
+        "always", None, "sm80_d64_verify_place_20261128"
+    ),
+    # study sm80_d128_decode_place_20261128 v2 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43; the row's paged decode split model; full and
+    # ragged batches): d128 paged MHA MTP had no entry and trailed; FROST leads up to 2^7.45 parallel tiles (train 401 changed cells at
+    # 0.568-0.586, holdout at fresh head pairs 31 at 0.65, worst 1.005). GQA and MHA decode (S_q 1) did not move at fresh head pairs.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "mha", False): Entry(
+        "le", 7.453, "sm80_d128_decode_place_20261128", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "mha", True): Entry(
+        "le", 7.453, "sm80_d128_decode_place_20261128", "tiles"
+    ),
     # study sm80_d192_gqa_r5_20261112's D192/V128 GQA cells at s_q 8-16 now key the verify phase: 96 train cells (s_q 16) and the
     # holdout's s_q <= 16 cells all FROST-first (A100 80GB PCIe, cuDNN 9.29.0.18; the prefill-phase twins of these entries are #2499's)
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "verify", "dense", "causal_br", False, "gqa", False): Entry(
@@ -1344,6 +2076,24 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "verify", "dense", "none", False, "gqa", False): Entry("always", None, "sm80_d192_gqa_r5_20261112"),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "verify", "dense", "none", False, "gqa", True): Entry("always", None, "sm80_d192_gqa_r5_20261112"),
+    # study sm80_d512_decode_v3_pcie_20261121: d512 decode over one or more KV heads, K / V shared or distinct. The floors are on `cost`,
+    # which grows with h_kv, so a cache with more KV heads reaches them at fewer keys.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "mtp", "dense", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm80_d512_decode_v3_pcie_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "mtp", "dense", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm80_d512_decode_v3_pcie_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "mtp", "paged", "causal_br", False, "gqa", False): Entry(
+        "ge", 22.792, "sm80_d512_decode_v3_pcie_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "mtp", "paged", "causal_br", False, "gqa", True): Entry(
+        "ge", 22.86, "sm80_d512_decode_v3_pcie_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "q1", "dense", "none", False, "gqa", False): Entry("ge", 25.002, "sm80_d512_decode_v3_pcie_20261121"),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "q1", "dense", "none", False, "gqa", True): Entry("ge", 25.296, "sm80_d512_decode_v3_pcie_20261121"),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "q1", "paged", "none", False, "gqa", False): Entry("ge", 26.002, "sm80_d512_decode_v3_pcie_20261121"),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "q1", "paged", "none", False, "gqa", True): Entry("ge", 26.305, "sm80_d512_decode_v3_pcie_20261121"),
     # study sm90_decode_gaps_20261117 (H100 80GB HBM3, cuDNN 9.24.0.43, FE dbae6eec5; SM90 decode classes no study answered, found by
     # re-timing the h200 nightly on the branch: paged d512 verify (gemma4 global) and paged d256 sliding-window decode / MTP / verify
     # (gemma4 SWA, window 1024); 763 train cells fitted under the criterion, a 48-cell holdout scored once). FROST runs 0.05 of the
@@ -1388,8 +2138,12 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "mtp", "dense", "causal_br", False, "gqa", True): Entry("always", None, "sm90_decode_20261112"),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "mtp", "paged", "causal_br", False, "gqa", False): Entry("always", None, "sm90_decode_20261112"),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "mtp", "paged", "causal_br", False, "gqa", True): Entry("always", None, "sm90_decode_20261112"),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa", False): Entry("ge", 27.001, "sm90_decode_20261112"),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa", True): Entry("ge", 2.0, "sm90_decode_20261112", "tiles"),
+    # study sm90_q1_decode_resplit_20261124 (H200, under the SM90 decode split constants): paged d256 single-row decode leads from
+    # 2^24.503 cost on the tile, and off it from 2^24.004 cost with at least 2^1.5 parallel tiles.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa", False): Entry("ge", 24.503, "sm90_q1_decode_resplit_20261124"),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa", True): Entry(
+        "ge", 24.004, "sm90_q1_decode_resplit_20261124", "cost", ("ge", 1.5, "tiles")
+    ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "verify", "dense", "causal_br", False, "gqa", False): Entry("always", None, "sm90_decode_20261112"),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "verify", "dense", "causal_br", False, "gqa", True): Entry("always", None, "sm90_decode_20261112"),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "verify", "paged", "causal_br", False, "gqa", False): Entry("always", None, "sm90_decode_20261112"),
@@ -1601,8 +2355,14 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa", True): Entry("never", None, "sm120_decode_20261112"),
     ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (576, 512), "q1", "dense", "none", False, "gqa", False): Entry("always", None, "sm120_decode_20261112"),
     ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (576, 512), "q1", "dense", "none", False, "gqa", True): Entry("always", None, "sm120_decode_20261112"),
-    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa", False): Entry("ge", 5.0, "sm120_decode_20261112", "tiles"),
-    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa", True): Entry("ge", 28.501, "sm120_decode_20261112"),
+    # study sm120_paged_d64_swa_sink_mtp_20261121: windowed sink d64 speculative decode under FROST's current split. Only a one-tile grid
+    # keeps the backend on the tile; off it FROST leads throughout.
+    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa", False): Entry(
+        "ge", 0.5, "sm120_paged_d64_swa_sink_mtp_20261121", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa", True): Entry(
+        "always", None, "sm120_paged_d64_swa_sink_mtp_20261121"
+    ),
     # study sm107_decode_q1_20261112 (208-SM Rubin, cuDNN 9.30.0.4; benchmark/attention_inference's generation graph, s_q == 1:
     # dense d256 GQA 4-16 and paged d512 / D576xV512 absorbed MLA over one KV head, page 64 / 32; b 1-128, S_kv 2k-131k on and off
     # the tile; 309 train cells + a 48-cell seeded holdout scored once per class (new / measured default 0.20-0.48 geomean, worst
@@ -1817,9 +2577,6 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", False): Entry(
         "ge", 9.246, "sm90_paged_decode_gaps_20261118", "rows"
     ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
-        "ge", 9.246, "sm90_paged_decode_gaps_20261118", "rows"
-    ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "mtp", "paged", "causal_br", False, "gqa", False): Entry(
         "always", None, "sm90_paged_decode_gaps_20261118"
     ),
@@ -1850,6 +2607,50 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa_partial", True): Entry(
         "never", None, "sm90_paged_decode_gaps_20261118"
     ),
+    # study sm90_paged_window_mtp_gaps_20261121: paged d128 MTP whose group the decode tile does not divide (gqa_unpacked), windowed d128
+    # single-row decode, windowed d128 verify off the KV tile (its on-tile twin keeps the entry above), windowed d64 MTP and verify.
+    # Windowed d64 single-row decode has no entry and keeps the rules.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
+        "le", 4.0, "sm90_paged_window_mtp_gaps_20261121", "tiles", ("ge", 9.0, "kv")
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa_unpacked", True): Entry(
+        "le", 4.0, "sm90_paged_window_mtp_gaps_20261121", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", False): Entry(
+        "le", 6.161, "sm90_paged_window_mtp_gaps_20261121", "rows"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", True): Entry(
+        "le", 6.161, "sm90_paged_window_mtp_gaps_20261121", "rows"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
+        "ge", 1.5, "sm90_paged_window_mtp_gaps_20261121", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa_unpacked", False): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa_unpacked", True): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", False, "gqa", False): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", False, "gqa", True): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
+    ),
+    # study sm90_paged_window_q1_v2_20261121: windowed paged d192 x 192 single-row decode, keyed by the row's pack group
+    # (`_sm90_partial_pack`): a whole pack keys gqa, a partial pack gqa_partial.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa", False): Entry(
+        "always", None, "sm90_paged_window_q1_v2_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa", True): Entry(
+        "always", None, "sm90_paged_window_q1_v2_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa_partial", False): Entry(
+        "le", 5.5, "sm90_paged_window_q1_v2_20261121", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa_partial", True): Entry(
+        "le", 4.5, "sm90_paged_window_q1_v2_20261121", "tiles"
+    ),
     # study sm90_d64_sink_mtp_20261118 (H100 700 W, cuDNN 9.24.0.43 and 9.30.0.8; 813 + 318 off-tile train cells, 60 holdout cells at
     # fresh head pairs scored once): gpt-oss paged d64 MTP with a sink, which the row runs unpacked. Full cache leads up to 2^4.5 parallel
     # tiles (holdout 0.771 / 0.775 on / off the tile); with a window always (0.768 / 0.664)
@@ -1865,27 +2666,41 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa_unpacked", True): Entry(
         "always", None, "sm90_d64_sink_mtp_20261118"
     ),
-    # study sm100_d192x128_paged_v2_20261118 (B200 1000 W train on cuDNN 9.24.0.43 and 9.30.0.8, the earlier study's cells included;
-    # holdout at fresh head pairs scored once, B200 0.364 / 0.371 and B300 0.297 / 0.313 on / off the tile): mimo full paged d192 x 128
-    # context leads from S_q ~887 at enough work on the tile and from S_q ~362 off it. Graphs below S_q 256 key `gqa_short`
+    # study sm90_d64_sink_mtp_longkv_20261128 (H100 700 W, cuDNN 9.24.0.43; the parent's full-cache cells pooled with 738 cells at
+    # 24k-96k keys, holdout at fresh head pairs scored once: 42 changed at 0.853): the same graphs from SM90_D64_SINK_MTP_LONG_KV keys
+    # lead at every launch size
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp_long_kv", "paged", "causal_br", True, "gqa_unpacked", False): Entry(
+        "always", None, "sm90_d64_sink_mtp_longkv_20261128"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp_long_kv", "paged", "causal_br", True, "gqa_unpacked", True): Entry(
+        "always", None, "sm90_d64_sink_mtp_longkv_20261128"
+    ),
+    # study sm100_d192x128_paged_924_20261123 (B200 1000 W / B300 1100 W, cuDNN 9.24.0.43 only; sm100_d192x128_paged_v2_20261118's 9.24
+    # cells plus a lower-edge supplement as train, holdout at fresh head pairs scored once): mimo full paged d192 x 128 context leads
+    # from S_q 256, on and off the tile; on 9.24 the backend runs eng8 on this class. Graphs below S_q 256 key `gqa_short`
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (192, 128), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
-        "ge", 34.407, "sm100_d192x128_paged_v2_20261118", "cost", ("ge", 9.792, "q")
+        "always", None, "sm100_d192x128_paged_924_20261123"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (192, 128), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
-        "ge", 8.5, "sm100_d192x128_paged_v2_20261118", "q"
+        "always", None, "sm100_d192x128_paged_924_20261123"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (192, 128), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
-        "ge", 34.407, "sm100_d192x128_paged_v2_20261118", "cost", ("ge", 9.792, "q")
+        "always", None, "sm100_d192x128_paged_924_20261123"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (192, 128), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
-        "ge", 8.5, "sm100_d192x128_paged_v2_20261118", "q"
+        "always", None, "sm100_d192x128_paged_924_20261123"
     ),
     # study sm100_d192x128_swa_sink_pack_20261118 (B200 1000 W train on cuDNN 9.24.0.43 and 9.30.0.8, B200 + B300 holdout at fresh head
     # pairs scored once; run-559 gates GB200 11 rows at 0.690, GB300 11 at 0.591): mimo swa dense d192 x 128 with a window and a sink,
     # keyed by whether the row packs the GQA group whole (`_sm100_unpacked_window_prefill`). On the tile both lead past a tiles floor
-    # (the b 1 2048-square 16-head rows stay below it); off the tile both lead
+    # (the b 1 2048-square 16-head rows stay below it); off the tile both lead.
+    # study sm100_d192x128_swa_sink_v2_20261121 re-fit the packed side on the tile, keyed apart from 2^16 keys
+    # (`_sm100_long_cache_window_d192`): over a long cache FROST leads from a smaller grid, which one tiles floor cannot place
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (192, 128), "prefill", "dense", "window", True, "gqa", False): Entry(
-        "ge", 9.5, "sm100_d192x128_swa_sink_pack_20261118", "tiles"
+        "ge", 9.085, "sm100_d192x128_swa_sink_v2_20261121", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (192, 128), "prefill", "dense", "window", True, "gqa_long_cache", False): Entry(
+        "ge", 33.618, "sm100_d192x128_swa_sink_v2_20261121"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (192, 128), "prefill", "dense", "window", True, "gqa", True): Entry(
         "always", None, "sm100_d192x128_swa_sink_pack_20261118"
@@ -1897,7 +2712,10 @@ TABLE: Dict[Tuple, Entry] = {
         "always", None, "sm100_d192x128_swa_sink_pack_20261118"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (192, 128), "prefill", "dense", "window", True, "gqa", False): Entry(
-        "ge", 9.5, "sm100_d192x128_swa_sink_pack_20261118", "tiles"
+        "ge", 9.085, "sm100_d192x128_swa_sink_v2_20261121", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (192, 128), "prefill", "dense", "window", True, "gqa_long_cache", False): Entry(
+        "ge", 33.618, "sm100_d192x128_swa_sink_v2_20261121"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 3), "bf16", (192, 128), "prefill", "dense", "window", True, "gqa", True): Entry(
         "always", None, "sm100_d192x128_swa_sink_pack_20261118"
@@ -1909,8 +2727,8 @@ TABLE: Dict[Tuple, Entry] = {
         "always", None, "sm100_d192x128_swa_sink_pack_20261118"
     ),
     # study sm103_d256_bwd_v2_20261031, THD half (B300 SXM6 1100 W, cuDNN 9.28.0.38; 129 train cases: S 128-32k, b 1-128, GQA 16/2 /
-    # 32/4 / 32/1 / 64/2 and MHA 16/16; 24 off-lattice holdout cases). The dense classes have no entry: they lost on small-work
-    # holdout cases there, and their refit (study sm103_d256_bwd_v3_20261031) lost again on its own holdout.
+    # 32/4 / 32/1 / 64/2 and MHA 16/16; 24 off-lattice holdout cases). Its dense classes lost on small-work holdout cases there, and
+    # their refit (study sm103_d256_bwd_v3_20261031) lost again on its own holdout; the dense causal entries below are a later study's.
     ("sdpa_bwd_sm100_d256", (10, 3), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "gqa", False): Entry(
         "always", None, "sm103_d256_bwd_v2_20261031"
     ),
@@ -1952,6 +2770,62 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_bwd_sm100_d256", (10, 3), "bf16", (256, 256), "prefill", "thd_ragged", "none", False, "mha", True): Entry(
         "ge", 30.374, "sm103_d256_bwd_thd_offtile_20261031"
+    ),
+    # study sm100_d256_bwd_dense_20261122: dense d256 backward on cc 10.0 and cc 10.3, deterministic graphs as classes of their own.
+    # Small work, short queries and short key ranges keep the backend. On cc 10.0 the non-deterministic entries answer before
+    # bwd.heuristics._d256_leads' box. Classes without an entry lost on short-query holdout cells (mask-free on cc 10.3, and
+    # deterministic mask-free on cc 10.0) or had no holdout cell the rule changed (non-deterministic causal GQA on cc 10.0).
+    ("sdpa_bwd_sm100_d256", (10, 0), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "mha", False): Entry(
+        "ge", 26.5, "sm100_d256_bwd_dense_20261122", "cost", ("ge", 8.0, "kv")
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 0), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "mha", True): Entry(
+        "ge", 7.006, "sm100_d256_bwd_dense_20261122", "q"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 0), "bf16", (256, 256), "prefill", "dense", "none", False, "gqa", False): Entry(
+        "always", None, "sm100_d256_bwd_dense_20261122"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 0), "bf16", (256, 256), "prefill", "dense", "none", False, "gqa", True): Entry("ge", 31.002, "sm100_d256_bwd_dense_20261122"),
+    ("sdpa_bwd_sm100_d256", (10, 0), "bf16", (256, 256), "prefill", "dense", "none", False, "mha", False): Entry(
+        "ge", 7.5, "sm100_d256_bwd_dense_20261122", "kv"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 0), "bf16", (256, 256), "prefill", "dense", "none", False, "mha", True): Entry(
+        "ge", 9.501, "sm100_d256_bwd_dense_20261122", "q"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 0), "bf16", (256, 256), "prefill_det", "dense", "causal_br", False, "gqa", False): Entry(
+        "ge", 26.292, "sm100_d256_bwd_dense_20261122"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 0), "bf16", (256, 256), "prefill_det", "dense", "causal_br", False, "gqa", True): Entry(
+        "ge", 8.003, "sm100_d256_bwd_dense_20261122", "q"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 0), "bf16", (256, 256), "prefill_det", "dense", "causal_br", False, "mha", False): Entry(
+        "ge", 26.5, "sm100_d256_bwd_dense_20261122", "cost", ("ge", 8.0, "kv")
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 0), "bf16", (256, 256), "prefill_det", "dense", "causal_br", False, "mha", True): Entry(
+        "ge", 9.001, "sm100_d256_bwd_dense_20261122", "q"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 3), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
+        "ge", 26.292, "sm100_d256_bwd_dense_20261122"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 3), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
+        "ge", 8.003, "sm100_d256_bwd_dense_20261122", "q"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 3), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "mha", False): Entry(
+        "ge", 26.5, "sm100_d256_bwd_dense_20261122", "cost", ("ge", 8.0, "kv")
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 3), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "mha", True): Entry(
+        "ge", 9.001, "sm100_d256_bwd_dense_20261122", "q"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 3), "bf16", (256, 256), "prefill_det", "dense", "causal_br", False, "gqa", False): Entry(
+        "ge", 26.292, "sm100_d256_bwd_dense_20261122"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 3), "bf16", (256, 256), "prefill_det", "dense", "causal_br", False, "gqa", True): Entry(
+        "ge", 8.003, "sm100_d256_bwd_dense_20261122", "q"
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 3), "bf16", (256, 256), "prefill_det", "dense", "causal_br", False, "mha", False): Entry(
+        "ge", 26.5, "sm100_d256_bwd_dense_20261122", "cost", ("ge", 8.0, "kv")
+    ),
+    ("sdpa_bwd_sm100_d256", (10, 3), "bf16", (256, 256), "prefill_det", "dense", "causal_br", False, "mha", True): Entry(
+        "ge", 9.001, "sm100_d256_bwd_dense_20261122", "q"
     ),
     # study sm103_d128_fwd_chunk_20261031, GQA half (B300 SXM6 1100 W, cuDNN 9.28.0.38; dense K/V, bottom-right causal chunks
     # s_q < s_kv: 84 train cases, s_q 128-2048 over S_kv 2048-32768 on the 128-key tile and 3000 / 10000 off it, b 1 / 4, GQA 32/8 /
@@ -2189,6 +3063,84 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm120", (12, 0), "f16", (64, 64), "prefill", "dense", "window", False, "gqa", True): Entry("always", None, "sm120_bwd_f16_20261107"),
     ("sdpa_bwd_sm120", (12, 0), "f16", (64, 64), "prefill", "dense", "window", False, "mha", False): Entry("always", None, "sm120_bwd_f16_20261107"),
     ("sdpa_bwd_sm120", (12, 0), "f16", (64, 64), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm120_bwd_f16_20261107"),
+    # study sm100_det_bwd_20261122: deterministic dense d64 / d128 backward on cc 10.0 and cc 10.3, the row's dK / dV + dQ kernel pair
+    # against the backend's deterministic engine. The row serves no bottom-right causal graph, so the causal classes answer squares and
+    # the windowed ones top-left graphs. Classes without an entry lost on GQA holdout cells with few KV heads (d64 causal GQA on both
+    # parts, d128 mask-free GQA on cc 10.0).
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "gqa", False): Entry(
+        "le", 10.5, "sm100_det_bwd_20261122", "kv", ("ge", 8.5, "tiles")
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "gqa", True): Entry(
+        "ge", 9.303, "sm100_det_bwd_20261122", "tiles"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("le", 39.5, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", True): Entry(
+        "always", None, "sm100_det_bwd_20261122"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill_det", "dense", "none", False, "mha", False): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill_det", "dense", "none", False, "mha", True): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "gqa", False): Entry(
+        "ge", 10.161, "sm100_det_bwd_20261122", "tiles"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "gqa", True): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "mha", False): Entry(
+        "ge", 7.5, "sm100_det_bwd_20261122", "tiles"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (128, 128), "prefill_det", "dense", "window", False, "mha", True): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (64, 64), "prefill_det", "dense", "causal_br", False, "mha", False): Entry(
+        "always", None, "sm100_det_bwd_20261122"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (64, 64), "prefill_det", "dense", "causal_br", False, "mha", True): Entry(
+        "always", None, "sm100_det_bwd_20261122"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", False): Entry("le", 7.5, "sm100_det_bwd_20261122", "q"),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", True): Entry(
+        "ge", 6.85, "sm100_det_bwd_20261122", "tiles"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "mha", False): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "mha", True): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "gqa", False): Entry("ge", 29.161, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "gqa", True): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", False): Entry("ge", 26.0, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 0), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", True): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "gqa", False): Entry(
+        "le", 10.5, "sm100_det_bwd_20261122", "kv", ("ge", 8.5, "tiles")
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "gqa", True): Entry(
+        "ge", 9.303, "sm100_det_bwd_20261122", "tiles"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("ge", 25.5, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", True): Entry(
+        "always", None, "sm100_det_bwd_20261122"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "none", False, "gqa", False): Entry("ge", 30.161, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "none", False, "gqa", True): Entry("ge", 26.167, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "none", False, "mha", False): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "none", False, "mha", True): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "window", False, "gqa", False): Entry(
+        "ge", 10.161, "sm100_det_bwd_20261122", "tiles"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "window", False, "gqa", True): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "window", False, "mha", False): Entry(
+        "ge", 7.5, "sm100_det_bwd_20261122", "tiles"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (128, 128), "prefill_det", "dense", "window", False, "mha", True): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("le", 40.5, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "causal_br", False, "mha", True): Entry(
+        "always", None, "sm100_det_bwd_20261122"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", False): Entry(
+        "le", 17.792, "sm100_det_bwd_20261122", "rows", ("ge", 7.292, "tiles")
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", True): Entry(
+        "ge", 6.85, "sm100_det_bwd_20261122", "tiles"
+    ),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "none", False, "mha", False): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "none", False, "mha", True): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "window", False, "gqa", False): Entry("ge", 29.161, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "window", False, "gqa", True): Entry("always", None, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", False): Entry("ge", 27.5, "sm100_det_bwd_20261122"),
+    ("sdpa_bwd_sm100_d128", (10, 3), "bf16", (64, 64), "prefill_det", "dense", "window", False, "mha", True): Entry("always", None, "sm100_det_bwd_20261122"),
     # GeForce RTX 4090, cuDNN 9.27.0: 20636 against backend engine 7, plain square full-tile MHA.
     # Per dtype: six training cases, two frozen holdout cases, graph-replay medians.
     # The class key restricts the entries to the measured square envelope.
@@ -2216,4 +3168,45 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "window", False, "gqa", True): Entry("always", None, "sm80_bwd_square_f16_20261108"),
     ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "window", False, "mha", False): Entry("always", None, "sm80_bwd_square_f16_20261108"),
     ("sdpa_bwd_sm80", (8, 0), "f16", (64, 64), "prefill", "dense", "window", False, "mha", True): Entry("always", None, "sm80_bwd_square_f16_20261108"),
+    # study sm107_d256_bwd_20261122: the sm107 row's d256 body on Rubin, bf16 non-deterministic backward, BSHD and THD, mask-free and
+    # causal (top-left squares, bottom-right chunks). cuDNN 9.24.0.43 builds no backend plan for these graphs there, so the classes were
+    # decided on a newer development build. Dense causal graphs are the next study's.
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "dense", "none", False, "gqa", False): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "dense", "none", False, "gqa", True): Entry("ge", 6.5, "sm107_d256_bwd_20261122", "q"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "dense", "none", False, "mha", False): Entry("ge", 7.5, "sm107_d256_bwd_20261122", "kv"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "dense", "none", False, "mha", True): Entry("ge", 10.5, "sm107_d256_bwd_20261122", "q"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "gqa", False): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "gqa", True): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "mha", False): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "mha", True): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "none", False, "gqa", False): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "none", False, "gqa", True): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "none", False, "mha", False): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd", "none", False, "mha", True): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm107_d256_bwd_20261122"
+    ),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "gqa", True): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "mha", False): Entry(
+        "always", None, "sm107_d256_bwd_20261122"
+    ),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "causal_br", False, "mha", True): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "none", False, "gqa", False): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "none", False, "gqa", True): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "none", False, "mha", False): Entry("always", None, "sm107_d256_bwd_20261122"),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "thd_ragged", "none", False, "mha", True): Entry("always", None, "sm107_d256_bwd_20261122"),
+    # study sm107_d256_bwd_causal_v2_20261122: the dense causal classes, which failed sm107_d256_bwd_20261122's holdout off the tile, re-fit
+    # with train cells at short-query chunks pooled with that study's. Off the tile, small work and few query tokens keep the backend.
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm107_d256_bwd_causal_v2_20261122"
+    ),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
+        "ge", 33.002, "sm107_d256_bwd_causal_v2_20261122"
+    ),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "mha", False): Entry(
+        "always", None, "sm107_d256_bwd_causal_v2_20261122"
+    ),
+    ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "mha", True): Entry(
+        "ge", 31.503, "sm107_d256_bwd_causal_v2_20261122", "cost", ("ge", 9.001, "q")
+    ),
 }
