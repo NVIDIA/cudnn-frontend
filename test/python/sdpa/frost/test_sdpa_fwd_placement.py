@@ -2086,6 +2086,63 @@ def test_sm100_fp8_d512_mtp_leads_outside_its_small_work_floor():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["fp8", "mxfp8"])
+def test_sm100_quant_windowed_squares_follow_their_study(monkeypatch, mxfp8):
+    """Study sm100_quant_window_square_20261130 (module docstring, "SM100 quantized windowed squares"): cc 10.0 dense causal FP8 /
+    MXFP8 squares with a 128-4096 key window lead in the classes that passed (d64 of every packing, d128 packed GQA), monotone in
+    each class's bound; d128 MHA and unpacked GQA, cc 10.3 and graphs outside the measured box keep the backend. The MXFP8 owners,
+    trail-only elsewhere, rank ahead of the backend's block there."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    specs = {s.name: s for s in ENGINE_SPECS}
+    row = specs["sdpa_fwd_prefill_sm100_mxfp8" if mxfp8 else "sdpa_fwd_prefill_sm100_fp8"]
+    out = cudnn.data_type.BFLOAT16 if mxfp8 else cudnn.data_type.FP8_E4M3
+    quant = dict(dtype=cudnn.data_type.FP8_E4M3, dtype_o=out, is_fp8=not mxfp8, is_mxfp8=mxfp8)
+    gpt_oss = dict(b=2, h_q=128, h_kv=128, s_q=2048, s_kv=2048, d_qk=64, d_v=64, causal=True, bottom_right=True, window_left=127, **quant)
+
+    def facts(**over):
+        return _facts(**{**gpt_oss, **over})
+
+    def place(**over):
+        return placement.place(row, facts(**over))
+
+    # the GB200 nightly's gpt-oss rows lead, through the public proposal too
+    assert place() == placement.LEAD
+    assert not is_backend_block(heuristics.propose("A", facts(), _OFFERED)[0])
+    if mxfp8:
+        owner = specs["sdpa_fwd_sm100_d128_mxfp8_multi_q"]
+        assert placement.place(owner, facts()) == placement.LEAD
+        monkeypatch.setattr(heuristics, "recommend", lambda kind, facts, offered: [PlanConfig(_OFFERED[owner.name], None)])
+        assert not is_backend_block(heuristics.propose("A", facts(), _OFFERED)[0])
+        monkeypatch.undo()
+    # d64 GQA of either packing leads small and large (64/8 packs on the FP8 row; 36/6 packs on neither)
+    for heads in (dict(h_q=64, h_kv=8), dict(h_q=36, h_kv=6)):
+        assert place(**heads, b=1, s_q=1024, s_kv=1024) == placement.LEAD
+    # each class's bound orders it: one flip at most along the bounding scalar
+    sweeps = [
+        [place(s_q=s, s_kv=s) for s in (2048, 4096, 8192, 16384, 32768)],  # d64 MHA: FP8 up to a KV ceiling
+        [place(b=b, h_q=8, h_kv=8, s_q=1024, s_kv=1024) for b in (1, 2, 4, 8, 16)],  # d64 MHA: MXFP8 from a cost floor
+        [place(b=b, h_q=64, h_kv=8, d_qk=128, d_v=128, s_q=4096, s_kv=4096) for b in (1, 2, 4, 8)],  # d128 packed GQA floor
+    ]
+    for verdicts in sweeps:
+        assert sum(a != b for a, b in zip(verdicts, verdicts[1:])) <= 1, verdicts
+    assert place(b=1, h_q=8, h_kv=4, d_qk=128, d_v=128, s_q=1024, s_kv=1024) == placement.TRAIL  # below the d128 packed floor
+    assert place(b=8, h_q=64, h_kv=8, d_qk=128, d_v=128, s_q=8192, s_kv=8192) == placement.LEAD
+    # failed holdouts: d128 MHA and unpacked d128 GQA
+    assert place(d_qk=128, d_v=128, b=8, s_q=8192, s_kv=8192) == placement.TRAIL
+    assert place(d_qk=128, d_v=128, b=8, h_q=36, h_kv=6, s_q=8192, s_kv=8192) == placement.TRAIL
+    # outside the measured box
+    assert place(device_cc=(10, 3)) == placement.TRAIL
+    assert place(window_left=None) == placement.TRAIL
+    assert place(window_left=8191, s_q=32768, s_kv=32768) == placement.TRAIL  # wider than 4096 keys
+    assert place(window_left=1535) == placement.TRAIL  # S below twice the window
+    assert place(s_kv=4096) == placement.TRAIL  # a chunk, not a square
+    assert place(has_sink=True) == placement.TRAIL
+    assert place(dtype_o=cudnn.data_type.FP8_E4M3 if mxfp8 else cudnn.data_type.BFLOAT16) == placement.TRAIL
+    assert place(d_qk=192, d_v=128) == placement.TRAIL
+
+
+@pytest.mark.L0
 def test_sm107_fp8_paged_d512_decode_leads():
     """cc 10.7 per-tensor FP8 paged D512 decode / MTP over E4M3 page pools with a dense Q (#2374) leads: FROST 0.001-0.89 of
     the backend at s_q 2-16 and the only plan for one row (module docstring). Before the arm every paged graph trailed."""
