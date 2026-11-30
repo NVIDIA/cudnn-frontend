@@ -94,13 +94,14 @@ def e2m1_pack(scaled):
 def nvfp4_reference(x, global_scale, per_token=False):
     """TE's NVFP4 recipe with every fp32 operation correctly rounded.
 
-    Returns the packed codes, the logical e4m3 scale bytes ``[M, K / 16]`` and, per token, the fp32 per-row scale."""
+    Returns the packed codes, the logical e4m3 scale bytes ``[M, K / 16]`` and the fp32 per-row scale (``None`` per tensor)."""
     m, k = x.shape
     f = lambda v: torch.tensor(v, dtype=torch.float32, device=x.device)
     one, sixth = f(1.0), f(1.0 / 6.0)
     blocks = x.float().reshape(m, k // 16, 16)
     amax = blocks.abs().amax(-1)
     gs = f(global_scale)
+    pts = None
     if per_token:
         gs0 = one / gs  # the argument is the inverse base scale
         res = torch.clamp(gs0 / blocks.abs().amax((-2, -1)), max=F32_MAX)
@@ -113,4 +114,4 @@ def nvfp4_reference(x, global_scale, per_token=False):
     inv = torch.clamp(one / (sf_d * (one / gs)), max=F32_MAX)
     codes = e2m1_pack(blocks * inv.unsqueeze(-1))
     scales = sf.view(torch.uint8)
-    return (codes, scales, pts) if per_token else (codes, scales)
+    return codes, scales, pts

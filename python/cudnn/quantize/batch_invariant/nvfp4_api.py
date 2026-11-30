@@ -59,9 +59,9 @@ def nvfp4_quantize_rows(
     """Quantize ``a`` (bf16 / f16 / fp32, last dim ``K`` a multiple of 16) to NVFP4 (the fp32 input is the same class:
     the leaf is the fp32 value of the element after the exact widening, so the bf16 / f16 bits are unchanged).
 
-    Returns ``(fp4, sf)``: ``fp4`` uint8 of shape ``(..., K / 2)`` and ``sf`` the flat uint8 e4m3 block scales in the
-    layout ``layout`` names (``"128x4"``, ``"8x4"`` or ``"linear"``; padding bytes zero). With ``per_token=True`` a third
-    tensor, the per-row fp32 scale, is returned and ``a_global_sf`` is the inverse base scale (TE: ``1 / (448 * 6)``);
+    Returns ``(fp4, sf, pts)``: ``fp4`` uint8 of shape ``(..., K / 2)`` and ``sf`` the flat uint8 e4m3 block scales in the
+    layout ``layout`` names (``"128x4"``, ``"8x4"`` or ``"linear"``; padding bytes zero). ``pts`` is ``None`` unless
+    ``per_token=True``: then it is the per-row fp32 scale and ``a_global_sf`` is the inverse base scale (TE: ``1 / (448 * 6)``);
     otherwise ``a_global_sf`` is the per-tensor global scale, an input (a host float or a 1-element fp32 device tensor).
     Bitwise identical for every ``config`` in :func:`nvfp4_schedule.all_valid_configs`, for every batch composition,
     every SM count and the three layouts."""
@@ -104,9 +104,7 @@ def nvfp4_quantize_rows(
     kernel = get_compiled_kernel(_DTYPE_STR[a.dtype], K, config, variant, bool(enable_pdl), layout, a.device.index)
     kernel(x2, fp4, sf, pts, gs, M, K, padded_M)
     fp4 = fp4.view(*a.shape[:-1], K // 2)
-    if per_token:
-        return fp4, sf, pts
-    return fp4, sf
+    return fp4, sf, (pts if per_token else None)
 
 
 def nvfp4_quantize_forward(

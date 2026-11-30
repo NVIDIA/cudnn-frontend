@@ -112,7 +112,7 @@ def div(a: float, b: float, fmt=F32) -> float:
 
 def sqrt(a: float, fmt=F32) -> float:
     if not math.isfinite(a) or a == 0:
-        return math.sqrt(a) if a >= 0 or a == 0 else NAN
+        return math.sqrt(a) if a >= 0 else NAN
     if a < 0:
         return NAN
     fr = Fraction(a)
