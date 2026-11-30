@@ -32,7 +32,7 @@ from ._spec import CTA_LANES, ELEMENT_BYTES, RmsNormClass
 
 @dataclass(frozen=True)
 class Part:
-    """Per-SM limits of a part, its nominal SM count and the largest cluster the device launches."""
+    """Per-SM limits of a part, its nominal SM count and the largest cluster it launches."""
 
     family: str
     sm_count: int
@@ -40,7 +40,7 @@ class Part:
     max_ctas_per_sm: int = 32
     registers_per_sm: int = 65536
     shared_bytes_per_sm: int = 228 * 1024
-    max_cluster: int = 1
+    max_cluster: int = 16
 
 
 PART_TABLE: Dict[str, Part] = {

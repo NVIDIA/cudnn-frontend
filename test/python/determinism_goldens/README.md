@@ -4,14 +4,14 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
-### Batch-invariant RMSNorm forward (2026-11-29)
+### Batch-invariant RMSNorm forward (2026-11-30)
 
 All 90 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
 driver 590.47), goldens compared strictly. The 86 non-golden L0 cases passed on a B200 (SM100, 148 SMs, driver
-615.71.10), a B300 (SM103, 148 SMs, driver 615.71.10) and SM107 (208 SMs, driver 620.62), and the 5 L1 cases (every
-placement of five classes beyond one CTA) passed on the B200. The goldens recorded for each runtime hold the same
-input and output bytes. The runs used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3,
-on `4c263069` with this change.
+615.71.10), a B300 (SM103, 148 SMs, driver 615.71.10) and SM107 (208 and 216 SMs, driver 620.62), and the 5 L1 cases
+(every placement of five classes beyond one CTA) passed on the B200. The goldens recorded for each runtime hold the
+same input and output bytes and match the committed files. The runs used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch
+2.13.0+cu130 and TVM-FFI 0.1.13.post3, on `4c263069` with this change.
 
 Coverage:
 

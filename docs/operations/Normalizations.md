@@ -333,11 +333,12 @@ use the usual `rmsnorm_backward` graph with the saved `INV_VARIANCE` and does no
 spread over a thread-block cluster of up to 16 CTAs, and a wide row of a short launch may be too; the cluster size is
 chosen like the rest of the placement and does not change the bits.
 
-The engine accepts FP32, FP16 or BF16 input, scale and output. Rows of more than 65536 elements need a device that
-launches the cluster they take. The normalized axes must be packed and trailing, and the row axes must collapse to
-one row stride. Rows are accessed in granules of the largest power-of-two number of elements that divides the hidden
-size, up to 16 bytes of the input; the row strides must be multiples of the granule, rows of Y must not overlap, and
-X, Y and the scale must be aligned to their granule accesses. `INV_VARIANCE` must be a packed FP32 tensor and epsilon a pass-by-value FP32 scalar bound at execute.
+The engine accepts FP32, FP16 or BF16 input, scale and output. A row of more than 65536 elements takes at least one
+CTA per 65536 elements, rounded up to a power of two, and a cluster has at most 16 CTAs. The normalized axes must be
+packed and trailing, and the row axes must collapse to one row stride. Rows are accessed in granules of the largest
+power-of-two number of elements that divides the hidden size, up to 16 bytes of the input; the row strides must be
+multiples of the granule, rows of Y must not overlap, and X, Y and the scale must be aligned to their granule
+accesses. `INV_VARIANCE` must be a packed FP32 tensor and epsilon a pass-by-value FP32 scalar bound at execute.
 Bias and adaptive scales are not supported. Requesting the note on an unsupported graph raises
 `cudnnGraphNotSupportedError`. To run varying row counts through one graph, build it with
 `is_override_shape_enabled=True` and override the row axes of X, Y and `INV_VARIANCE` at execute.
