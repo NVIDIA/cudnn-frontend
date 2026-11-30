@@ -10333,3 +10333,67 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 python -m pytest linear_attention/hopper/test_kda_summary_sm90.py \
   linear_attention/hopper/test_kda_sm90_cuda.py -m L0 -q -s
 ```
+
+
+### FROST MoE scheduler mailbox ordering — 2026-11-30
+
+Job 577051080 (pipeline 86301545, source
+`6d623aedbd97e050721b4404bf8e5ac73590ff62`) reports an illegal memory access
+in `test_moe_swap_ab_plain_swiglu[1]` on SM107. The teardown failure and
+worker crash follow that first error. The swap-AB kernel and its elected
+mailbox acknowledgements were introduced by PR #1090. Adjacent nightly
+passes have identical GEMM source; this is intermittent.
+
+On SM100, the ordinary case passes, but racecheck reports two groups of
+write-after-read hazards in its scheduler slots. Each loading lane now
+consumes its loaded words through the shared consume helpers and returns
+its own credit. Initialization counts match those lanes. A cluster exit
+rendezvous retains peer scheduler storage until all CTA roles finish. The
+change covers the plain, block-scale and gather template siblings in both
+architecture trees. No tolerance or golden changes.
+
+Runtime: SM100, 148 SMs, Python 3.12, Torch 2.11.0+cu128, cuDNN 9.30.0.12,
+CuTe DSL 4.8.0 with CUDA 13.4 compiler, Compute Sanitizer 2026.1.1 from
+CUDA 13.2. Import paths were verified against the fix checkout.
+
+- Focused ordinary/swap-AB 1/2-CTA exact cases: 4 passed in 50.60 s under
+  racecheck, 0 hazards. The original swap-AB 1-CTA case reports two hazard
+  groups; its numerical assertion alone passes.
+- `test_moe_scheduler_mailbox_replay`: 4 passed in 10.69 s. It checks eight
+  bytewise replays with concurrent GPU work, an independent numerical
+  reference, and a nine-expert group block alone, reordered, duplicated,
+  with neighbors and with changed neighbors.
+- Each case also reports 0 wrong bytes in 3000 warm and 3000 poisoned
+  launches. The unsafe control fails 200/200 launches on this GPU. The
+  cases use one CTA per SM, below the control's three-CTA geometry; this is
+  limited rate evidence. Racecheck and the per-reader dependency are the
+  ordering checks.
+- The two plain and two block-scale MoE suites plus template parity passed:
+  1287 passed, 720 skipped, 33 warnings in 736.52 s with four workers.
+
+Commands from the repository root, with source imports and cuDNN configured:
+
+```bash
+python -m pytest test/python/gemm/frost/test_moe_grouped_matmul_fwd_swiglu.py::test_moe_scheduler_mailbox_replay -q -rs
+compute-sanitizer --tool racecheck --report-api-errors no --target-processes all --error-exitcode 86 \
+  python -m pytest test/python/gemm/frost/test_moe_grouped_matmul_fwd.py::test_moe_swap_ab_plain_swiglu \
+  test/python/gemm/frost/test_moe_grouped_matmul_fwd_swiglu.py::test_dual_moe_grouped_matmul_fwd_swiglu_exact_case -q
+python -m pytest test/python/gemm/frost/test_moe_grouped_matmul_fwd.py \
+  test/python/gemm/frost/test_moe_grouped_matmul_fwd_swiglu.py \
+  test/python/gemm/frost/test_moe_grouped_block_scale_matmul_fwd.py \
+  test/python/gemm/frost/test_moe_grouped_block_scale_matmul_fwd_swiglu.py \
+  test/python/gemm/frost/test_template_epilogue_parity.py -n 4 --dist loadfile -q
+```
+
+Native SM107 job [579417180](https://gitlab-master.nvidia.com/cudnn/cudnn_frontend/-/jobs/579417180)
+passed all six selected cases in 18.08 s: both original swap-AB cases and
+the four new replay checks. Each replay case completed 3000 warm and 3000
+poisoned launches with zero byte differences; the unsafe control failed
+200/200. This used 16 workers across four SM107 GPUs (212 SMs each),
+CuTe DSL 4.8.0, CUDA 13.4, cuDNN 9.29 and Torch
+2.15.0a0+875d815502.nv26.10. The run reused the ARM64 bindings wheel from
+job 578522896 and overlaid the changed Python sources from the checkout.
+All 13 kernel/test files match the fix PR by AST.
+
+Forward BF16 SwiGLU is the measured determinism scope. This graph path has
+no backward entry. SM103 and SM120 native execution remain unverified.

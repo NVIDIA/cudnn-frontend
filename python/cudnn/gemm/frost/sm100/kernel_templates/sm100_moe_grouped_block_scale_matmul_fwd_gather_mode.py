@@ -20,6 +20,7 @@ from functools import lru_cache
 from typing import Callable
 
 import cutlass.experimental.primitives as nvvm
+from cudnn.frost.tile_dsl.consume import consume_then_arrive as _consume_then_arrive, release_zero as _release_zero
 from cudnn.gemm.frost.kernel_templates.dynamic_scheduler_counter_initialization import (
     dynamic_scheduler_counter_initialization as _dynamic_scheduler_counter_initialization,
 )
@@ -246,7 +247,9 @@ def _kernel(
     # @@TMA_STORE_ONLY:BEGIN@@
     # @@INJECT_KERNEL_TMA_C_PARAMS@@
     # @@TMA_STORE_ONLY:END@@
+    release_zero_arg: cutlass.Int32,
 ) -> None:
+    rz = _release_zero(release_zero_arg)
     """Run persistent block-scaled MoE GEMM with the selected output epilogue."""
     # @@INJECT_AB_DESC_LISTS@@
 
@@ -495,7 +498,8 @@ def _kernel(
             ab_empty_count = cluster_m + cluster_n - 1
         else:
             ab_empty_count = (cluster_m // cta_group) + cluster_n - 1
-    sched_empty_count = 1 + 1 + num_epilogue_warps + 4 + (8 if num_sfa_operands else 0) + (1 if cta_group == 2 else 0)
+    # Each loading lane returns its own scheduler credit.
+    sched_empty_count = (1 + 1 + num_epilogue_warps + 4 + (8 if num_sfa_operands else 0) + (1 if cta_group == 2 else 0)) * 32
     if cutlass.const_expr(cta_group == 2):
         a_local_ready = cutlass.Array(cutlass.Int64, ab_stages, space=cutlass.AddressSpace.smem, alignment=8)
     sf_local_ready = cutlass.Array(cutlass.Int64, ab_stages, space=cutlass.AddressSpace.smem, alignment=8)
@@ -662,7 +666,6 @@ def _kernel(
                 if cutlass.const_expr(_SCHED_BCAST_CLUSTER):
                     nvvm.fence_sync_restrict(nvvm.MemOrder.ACQUIRE)
                 linear_idx = (sched_bcast_slot.subview(bcast_stage)).load()
-                # Finish every lane's slot reads before the elected release.
                 nvvm.bar_warp_sync(0xFFFFFFFF)
                 # Release orders the mailbox reads before the producer may reuse it.
                 if lane == 0:
@@ -905,10 +908,20 @@ def _kernel(
             group_begin = (slot.subview(4)).load()
             group_end = (slot.subview(5)).load()
             start_sf_block_m = (slot.subview(6)).load()
-            # Finish every lane's slot reads before the elected release.
             nvvm.bar_warp_sync(0xFFFFFFFF)
-            if elect_one:
-                nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(sched_stage))
+            _consume_then_arrive(
+                sched_empty_mbar_ptr.subview(sched_stage),
+                (
+                    coord_expert,
+                    tile_m,
+                    tile_n,
+                    is_valid,
+                    group_begin,
+                    group_end,
+                    start_sf_block_m,
+                ),
+                rz,
+            )
             sched_stage += 1
             if sched_stage == SCHED_STAGES:
                 sched_stage = cutlass.Int32(0)
@@ -1183,10 +1196,18 @@ def _kernel(
                 is_valid = (sched_storage.subview(sched_stage * SCHED_SLOT_WORDS).subview(3)).load()
                 if cutlass.const_expr(_sfb_needs_sub_tile):
                     sfb_tile_n = (sched_storage.subview(sched_stage * SCHED_SLOT_WORDS).subview(2)).load()
-                # Finish every lane's slot reads before the elected release.
                 nvvm.bar_warp_sync(0xFFFFFFFF)
-                if elect_one:
-                    nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(sched_stage))
+                if cutlass.const_expr(_sfb_needs_sub_tile):
+                    _consume_then_arrive(
+                        sched_empty_mbar_ptr.subview(sched_stage),
+                        (
+                            is_valid,
+                            sfb_tile_n,
+                        ),
+                        rz,
+                    )
+                else:
+                    _consume_then_arrive(sched_empty_mbar_ptr.subview(sched_stage), (is_valid,), rz)
                 sched_stage += 1
                 if sched_stage == SCHED_STAGES:
                     sched_stage = cutlass.Int32(0)
@@ -1495,10 +1516,8 @@ def _kernel(
                     ):
                         pass
                     is_valid = (sched_storage.subview(sched_stage * SCHED_SLOT_WORDS).subview(3)).load()
-                    # Finish every lane's slot reads before the elected release.
                     nvvm.bar_warp_sync(0xFFFFFFFF)
-                    if elect_one:
-                        nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(sched_stage))
+                    _consume_then_arrive(sched_empty_mbar_ptr.subview(sched_stage), (is_valid,), rz)
                     sched_stage += 1
                     if sched_stage == SCHED_STAGES:
                         sched_stage = cutlass.Int32(0)
@@ -1698,10 +1717,8 @@ def _kernel(
                     ):
                         pass
                     is_valid = (sched_storage.subview(sched_stage * SCHED_SLOT_WORDS).subview(3)).load()
-                    # Finish every lane's slot reads before the elected release.
                     nvvm.bar_warp_sync(0xFFFFFFFF)
-                    if elect_one:
-                        nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(sched_stage))
+                    _consume_then_arrive(sched_empty_mbar_ptr.subview(sched_stage), (is_valid,), rz)
                     sched_stage += 1
                     if sched_stage == SCHED_STAGES:
                         sched_stage = cutlass.Int32(0)
@@ -1810,8 +1827,19 @@ def _kernel(
                 group_idx = (slot.subview(7)).load()
             nvvm.bar_warp_sync(0xFFFFFFFF)
             sched_stage = cute.arch.make_warp_uniform(sched_stage)
-            if elect_one:
-                nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(sched_stage))
+            _consume_then_arrive(
+                sched_empty_mbar_ptr.subview(sched_stage),
+                (
+                    group_begin,
+                    group_end,
+                    start_sf_block_m,
+                    group_idx,
+                    tile_m,
+                    tile_n,
+                    is_valid,
+                ),
+                rz,
+            )
             sched_stage += 1
             if sched_stage == SCHED_STAGES:
                 sched_stage = cutlass.Int32(0)
@@ -1996,8 +2024,7 @@ def _kernel(
                     pass
                 relay_valid = sched_storage.subview(relay_sched_stage * SCHED_SLOT_WORDS + 3).load()
                 nvvm.bar_warp_sync(0xFFFFFFFF)
-                if elect_one:
-                    nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(relay_sched_stage))
+                _consume_then_arrive(sched_empty_mbar_ptr.subview(relay_sched_stage), (relay_valid,), rz)
                 relay_sched_stage += 1
                 if relay_sched_stage == SCHED_STAGES:
                     relay_sched_stage = cutlass.Int32(0)
@@ -2046,8 +2073,16 @@ def _kernel(
                 sf_group_begin = sf_slot.subview(4).load()
                 sf_group_end = sf_slot.subview(5).load()
                 nvvm.bar_warp_sync(0xFFFFFFFF)
-                if elect_one:
-                    nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(sf_sched_stage))
+                _consume_then_arrive(
+                    sched_empty_mbar_ptr.subview(sf_sched_stage),
+                    (
+                        sf_tile_m,
+                        sf_is_valid,
+                        sf_group_begin,
+                        sf_group_end,
+                    ),
+                    rz,
+                )
                 sf_sched_stage += 1
                 if sf_sched_stage == SCHED_STAGES:
                     sf_sched_stage = cutlass.Int32(0)
@@ -2120,8 +2155,16 @@ def _kernel(
             a_group_begin = a_slot.subview(4).load()
             a_group_end = a_slot.subview(5).load()
             nvvm.bar_warp_sync(0xFFFFFFFF)
-            if elect_one:
-                nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(a_sched_stage))
+            _consume_then_arrive(
+                sched_empty_mbar_ptr.subview(a_sched_stage),
+                (
+                    a_tile_m,
+                    a_is_valid,
+                    a_group_begin,
+                    a_group_end,
+                ),
+                rz,
+            )
             a_sched_stage += 1
             if a_sched_stage == SCHED_STAGES:
                 a_sched_stage = cutlass.Int32(0)
@@ -2203,8 +2246,7 @@ def _kernel(
                 tf_slot = sched_storage.subview(tf_sched_stage * SCHED_SLOT_WORDS)
                 tf_valid = tf_slot.subview(3).load()
                 nvvm.bar_warp_sync(0xFFFFFFFF)
-                if elect_one:
-                    nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(tf_sched_stage))
+                _consume_then_arrive(sched_empty_mbar_ptr.subview(tf_sched_stage), (tf_valid,), rz)
                 tf_sched_stage += 1
                 if tf_sched_stage == SCHED_STAGES:
                     tf_sched_stage = cutlass.Int32(0)
@@ -2229,6 +2271,11 @@ def _kernel(
                                 gather_token_rows,
                             )
                         tf_iter += 1
+
+    # Peer warps can still access this CTA's scheduler storage.
+    if cutlass.const_expr(cluster_size > 1):
+        nvvm.barrier_cluster_arrive()
+        nvvm.barrier_cluster_wait()
 
 
 _kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -2398,6 +2445,7 @@ def _host(
         # @@TMA_STORE_ONLY:BEGIN@@
         # @@INJECT_HOST_TMA_C_PASS@@
         # @@TMA_STORE_ONLY:END@@
+        cutlass.Int32(0),
     ).launch(
         grid=grid_shape,
         block=(threads_per_cta, 1, 1),

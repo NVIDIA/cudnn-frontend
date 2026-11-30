@@ -190,6 +190,64 @@ def test_dual_moe_grouped_matmul_fwd_swiglu_exact_case(cfg_name, cta_group) -> N
 
 
 @requires_sm100
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("swap_ab", [False, True])
+@pytest.mark.parametrize("cta_group", [1, 2])
+def test_moe_scheduler_mailbox_replay(swap_ab, cta_group):
+    from determinism_utils import assert_bitwise, assert_replays
+    from warm_stress import StressCase, assert_warm_stress
+
+    lengths = [520, 0, 24, 136, 8, 1032, 16, 56, 40]
+    rows, N, K, E = sum(lengths), 248, 128, len(lengths)
+    capacity, groups = rows * 4, E * 4
+    cfg = by_name(f"CONFIG_sm100_128x32x128_128x32x32_cluster{cta_group}x1_{cta_group}ctamma")
+    plan = _plan(_build_graph(E, capacity, N, K, groups), config=cfg, swap_ab=swap_ab)
+    generator = torch.Generator(device="cuda").manual_seed(83)
+    samples = [torch.randn(1, rows, K, dtype=torch.bfloat16, device="cuda", generator=generator) for _ in range(3)]
+    weights = [torch.randn(E, N, K, dtype=torch.bfloat16, device="cuda", generator=generator) for _ in range(2)]
+    scale = torch.tensor([[[0.5]]], device="cuda")
+    workspace = torch.empty(plan.workspace_bytes, dtype=torch.uint8, device="cuda")
+
+    def operands(layout):
+        token = torch.zeros(1, capacity, K, dtype=torch.bfloat16, device="cuda")
+        token[:, : rows * len(layout)] = torch.cat([samples[i] for i in layout], dim=1)
+        bounds = [0]
+        for length in lengths * len(layout) + [0] * (groups - E * len(layout)):
+            bounds.append(bounds[-1] + length)
+        return token, torch.tensor(bounds, dtype=torch.int32, device="cuda")
+
+    token, offsets = operands((0, 1, 2, 0))
+
+    def invoke():
+        output = torch.zeros(1, capacity, N, dtype=torch.bfloat16, device="cuda")
+        plan(_vp_mg(plan, [(token, weights[0]), (token, weights[1])], output, scale, fto=offsets), workspace=workspace)
+        return {"output": output}
+
+    replay = assert_replays(invoke)
+    expected = _ref(token, *weights, offsets, scale, capacity, N, E, groups)
+    torch.testing.assert_close(replay["output"][0], expected, atol=5e-2, rtol=5e-2)
+    target = {"output": replay["output"][:, :rows].clone()}
+    for layout in ((0,), (0, 1), (1, 0), (0, 0), (2, 0)):
+        token, offsets = operands(layout)
+        actual = invoke()["output"]
+        start = layout.index(0) * rows
+        assert_bitwise({"output": actual[:, start : start + rows]}, target, str(layout))
+
+    token, offsets = operands((0, 1, 2, 0))
+    output = invoke()["output"]
+    variant_pack = _vp_mg(plan, [(token, weights[0]), (token, weights[1])], output, scale, fto=offsets)
+    assert_warm_stress(
+        StressCase(
+            name=f"moe-mailbox-swap{swap_ab}-cta{cta_group}",
+            launch=lambda: plan(variant_pack, workspace=workspace),
+            outputs={"output": output},
+            thread_blocks=plan._compiled._grid_ctas,
+            refills_per_launch=1,
+        )
+    )
+
+
+@requires_sm100
 @pytest.mark.parametrize("cfg_name,cta_group", _GEOMETRIES)
 @pytest.mark.parametrize(
     "group_sizes",

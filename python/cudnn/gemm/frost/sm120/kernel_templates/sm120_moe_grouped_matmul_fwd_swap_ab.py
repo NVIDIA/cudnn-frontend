@@ -9,6 +9,7 @@ from functools import lru_cache
 from typing import Callable
 
 import cutlass.experimental.primitives as nvvm
+from cudnn.frost.tile_dsl.consume import consume_then_arrive as _consume_then_arrive, release_zero as _release_zero
 from cudnn.gemm.frost.tile_helpers import (
     moe_scatter_row,
     moe_combine_add,
@@ -163,7 +164,9 @@ def _kernel(
     # @@INJECT_KERNEL_TAP_PARAMS@@
     # @@INJECT_KERNEL_REDUCTION_STRIDE_PARAMS@@
     # @@INJECT_KERNEL_AUX_PARAMS@@
+    release_zero_arg: cutlass.Int32,
 ) -> None:
+    rz = _release_zero(release_zero_arg)
     # @@INJECT_AB_DESC_LISTS@@
     # @@INJECT_MOE_MA_LIST@@
 
@@ -235,7 +238,7 @@ def _kernel(
             if elect_one:
                 nvvm.mbarrier_init(sched_full_mbar_ptr.subview(i), 1)
             if elect_one:
-                nvvm.mbarrier_init(sched_empty_mbar_ptr.subview(i), NUM_SCHED_CONSUMER_WARPS)
+                nvvm.mbarrier_init(sched_empty_mbar_ptr.subview(i), NUM_SCHED_CONSUMER_WARPS * 32)
     nvvm.fence_mbarrier_init()
     nvvm.barrier_cta_sync(0)
 
@@ -405,8 +408,18 @@ def _kernel(
             group_begin = (slot.subview(4)).load()
             group_end = (slot.subview(5)).load()
             nvvm.bar_warp_sync(0xFFFFFFFF)
-            if elect_one:
-                nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(sched_stage))
+            _consume_then_arrive(
+                sched_empty_mbar_ptr.subview(sched_stage),
+                (
+                    coord_expert,
+                    tile_m,
+                    tile_n,
+                    is_valid,
+                    group_begin,
+                    group_end,
+                ),
+                rz,
+            )
             sched_stage += 1
             if sched_stage == SCHED_STAGES:
                 sched_stage = cutlass.Int32(0)
@@ -520,8 +533,18 @@ def _kernel(
         group_end = (_slot.subview(5)).load()
         group_idx = (_slot.subview(7)).load()
         nvvm.bar_warp_sync(0xFFFFFFFF)
-        if elect_one:
-            nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(sched_stage))
+        _consume_then_arrive(
+            sched_empty_mbar_ptr.subview(sched_stage),
+            (
+                tile_m,
+                tile_n,
+                is_valid,
+                group_begin,
+                group_end,
+                group_idx,
+            ),
+            rz,
+        )
         sched_stage += 1
         if sched_stage == SCHED_STAGES:
             sched_stage = cutlass.Int32(0)
@@ -767,8 +790,18 @@ def _kernel(
             group_end = (_slot.subview(5)).load()
             group_idx = (_slot.subview(7)).load()
             nvvm.bar_warp_sync(0xFFFFFFFF)
-            if elect_one:
-                nvvm.mbarrier_arrive(sched_empty_mbar_ptr.subview(sched_stage))
+            _consume_then_arrive(
+                sched_empty_mbar_ptr.subview(sched_stage),
+                (
+                    tile_m,
+                    tile_n,
+                    is_valid,
+                    group_begin,
+                    group_end,
+                    group_idx,
+                ),
+                rz,
+            )
             sched_stage += 1
             if sched_stage == SCHED_STAGES:
                 sched_stage = cutlass.Int32(0)
@@ -902,6 +935,7 @@ def _host(
         # @@INJECT_HOST_TAP_PASS@@
         # @@INJECT_HOST_REDUCTION_STRIDE_PASS@@
         # @@INJECT_HOST_AUX_PASS@@
+        cutlass.Int32(0),
     ).launch(
         grid=grid_shape,
         block=(threads_per_cta, 1, 1),
