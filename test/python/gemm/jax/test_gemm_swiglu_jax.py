@@ -258,6 +258,7 @@ def test_gemm_glu_jax_geglu():
 @pytest.mark.L0
 def test_gemm_swiglu_jax_legacy_name_lowers_to_glu():
     skip_unless_sm100()
-    import cudnn
+    from cudnn import gemm_swiglu_jax_sm100
+    from cudnn.ops import gemm_glu_forward_jax
 
-    assert cudnn.gemm_swiglu_jax_sm100 is cudnn.ops.gemm_glu_forward_jax
+    assert gemm_swiglu_jax_sm100 is gemm_glu_forward_jax

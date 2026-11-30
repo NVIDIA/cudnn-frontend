@@ -796,6 +796,7 @@ def test_gemm_glu_forward_rejects_unsupported_activation():
 @pytest.mark.L0
 def test_dense_swiglu_legacy_api_lowers_to_glu():
     pytest.importorskip("cudnn.gemm.cutedsl.dense.swiglu.api")
-    import cudnn
+    from cudnn import gemm_swiglu_wrapper_sm100
+    from cudnn.ops import gemm_glu_forward
 
-    assert cudnn.gemm_swiglu_wrapper_sm100 is cudnn.ops.gemm_glu_forward
+    assert gemm_swiglu_wrapper_sm100 is gemm_glu_forward
