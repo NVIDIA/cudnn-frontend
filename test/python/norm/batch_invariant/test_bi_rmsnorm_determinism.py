@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from bi_rmsnorm_utils import EPS, adversarial, build, exact, weight
+from bi_rmsnorm_utils import CLUSTER_CLASSES, EPS, adversarial, assert_placements, build, cluster_placements, exact, weight
 from determinism_utils import assert_bitwise, assert_golden, assert_replays
 
 pytestmark = pytest.mark.L0
@@ -28,6 +28,7 @@ CASES = [
     pytest.param(torch.bfloat16, torch.float32, 1002, id="bf16-fp32w-h1002-4byte-granules"),
     pytest.param(torch.float16, torch.float16, 4097, id="fp16-h4097-2byte-granules"),
     pytest.param(torch.float32, torch.float32, 2049, id="fp32-h2049-4byte-granules"),
+    pytest.param(torch.bfloat16, torch.bfloat16, 131072, id="bf16-h131072-cluster"),
 ]
 ROWS = 135
 GOLDENS = Path(__file__).with_name("goldens")
@@ -83,25 +84,54 @@ def test_training_matches_inference(bi_device, in_dtype, w_dtype, hidden):
 
 @pytest.mark.parametrize("hidden", [128, 4096, 4800, 7168, 100, 1002, 4100, 4097])
 def test_every_placement_computes_the_class(bi_device, hidden):
-    """Every placement, at granules of 16, 8, 4 and 2 bytes (H = 4096, 100, 1002 and 4097)."""
+    """Every placement, clusters included, at granules of 16, 8, 4 and 2 bytes (H = 4096, 100, 1002 and 4097)."""
     from cudnn.norm.batch_invariant._knobs import knob_space
-    from cudnn.norm.batch_invariant.kernel import build as build_kernel
 
-    x = adversarial(ROWS, hidden, torch.bfloat16, 41, bi_device)
-    w = weight(hidden, torch.bfloat16, 42, bi_device)
+    assert_placements(bi_device, ROWS, hidden, torch.bfloat16, knob_space)
+
+
+@pytest.mark.parametrize("hidden, dtype", CLUSTER_CLASSES)
+def test_cluster_placements_compute_the_class(bi_device, hidden, dtype):
+    """Placements of every cluster size the device launches, for classes beyond one CTA and the widest one-CTA class."""
+    assert_placements(bi_device, ROWS, hidden, dtype, cluster_placements)
+
+
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_cluster_group_sum_refill(bi_device):
+    """A cluster refills each of its two group-sum buffers every second row group, from its peers' pushes: warm and
+    poisoned launches with two CTAs per SM keep the model's bytes."""
+    from cudnn.norm.batch_invariant._knobs import Knobs
+    from cudnn.norm.batch_invariant._schedule import part_for
+    from cudnn.norm.batch_invariant.kernel import build as build_kernel
+    from warm_stress import StressCase, assert_warm_stress, stress_validation
+
+    hidden, rows, cluster = 16384, 4096, 4
+    knobs = Knobs(128, 1, 0, True, True, cluster)  # 128-thread CTAs, so that several share an SM
+    _, sm_count = part_for(bi_device.index)
+    grid = 2 * sm_count // cluster  # two CTAs per SM, each cluster walking many row groups
+    x = adversarial(rows, hidden, torch.bfloat16, 91, bi_device)
+    w = weight(hidden, torch.bfloat16, 92, bi_device)
     y_ref, rstd_ref = exact(x, w)
-    schedule, _ = build_kernel(ROWS, hidden, "bf16", "bf16", "bf16", True, bi_device.index)
-    placements = knob_space(schedule.cls)
-    assert len(placements) > 1
+    _, compiled = build_kernel(rows, hidden, "bf16", "bf16", "bf16", True, bi_device.index, knobs)
+    y = torch.empty_like(x)
+    rstd = torch.empty((rows, 1), dtype=torch.float32, device=bi_device)
     stream = torch.cuda.current_stream()
-    for knobs in placements:
-        sched, compiled = build_kernel(ROWS, hidden, "bf16", "bf16", "bf16", True, bi_device.index, knobs)
-        # The scheduled grid, and small grids that make each CTA walk many row groups (the staged prefetch path).
-        for grid in (sched.grid, 1, 7):
-            y = torch.full_like(x, float("nan"))
-            rstd = torch.full((ROWS, 1), float("nan"), dtype=torch.float32, device=bi_device)
-            compiled.execute(x.data_ptr(), w.data_ptr(), y.data_ptr(), rstd.data_ptr(), ROWS, hidden, hidden, EPS, grid, stream.cuda_stream)
-            assert_bitwise({"y": y, "rstd": rstd}, {"y": y_ref, "rstd": rstd_ref}, f"placement {knobs}, grid {grid}")
+
+    def launch():
+        compiled.execute(x.data_ptr(), w.data_ptr(), y.data_ptr(), rstd.data_ptr(), rows, hidden, hidden, EPS, grid, stream.cuda_stream)
+
+    assert_warm_stress(
+        StressCase(
+            "batch_invariant_rmsnorm_cluster_exchange",
+            launch,
+            {"y": y, "rstd": rstd},
+            thread_blocks=grid * cluster,
+            refills_per_launch=-(-rows // grid) // 2,
+            reference={"y": y_ref, "rstd": rstd_ref},
+        ),
+        validation=stress_validation(bi_device, cluster=cluster),
+    )
 
 
 def test_rows_across_waves(bi_device):
@@ -122,12 +152,12 @@ def test_rows_across_waves(bi_device):
 
 
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-def test_row_count_overrides(bi_device, training):
+@pytest.mark.parametrize("hidden, most", [(4096, 24576), (65536, 2048)], ids=["h4096", "h65536-clusters"])
+def test_row_count_overrides(bi_device, hidden, most, training):
     """One graph runs every row count through shape overrides, with the bytes of a graph built for that count."""
     from cudnn.norm.batch_invariant._heuristic import reachable
     from cudnn.norm.batch_invariant._schedule import part_for, select_schedule
 
-    hidden, most = 4096, 24576
     x = adversarial(most, hidden, torch.bfloat16, 71, bi_device)
     w = weight(hidden, torch.bfloat16, 72, bi_device)
     graph, run = build(x, w, training=training, override=True)
@@ -236,12 +266,12 @@ def test_kernel_row_strides(bi_device):
 
 
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-def test_known_bytes(bi_device, training):
-    hidden = 4096
+@pytest.mark.parametrize("hidden", [4096, 131072])
+def test_known_bytes(bi_device, hidden, training):
     x = adversarial(37, hidden, torch.bfloat16, 71, bi_device)
     w = weight(hidden, torch.bfloat16, 72, bi_device)
     out = assert_replays(build(x, w, training=training)[1])
     y, rstd = exact(x, w)
     assert_bitwise(out, {"y": y, "rstd": rstd} if training else {"y": y}, "exact model")
-    name = f"batch_invariant_rmsnorm_bf16_h4096_{'training' if training else 'inference'}"
+    name = f"batch_invariant_rmsnorm_bf16_h{hidden}_{'training' if training else 'inference'}"
     assert_golden(name, {"x": x, "w": w}, out, baseline_dir=GOLDENS)

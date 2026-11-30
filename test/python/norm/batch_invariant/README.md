@@ -7,13 +7,19 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
     python -m pytest -n0 -q -rs norm/batch_invariant/
 ```
 
-- [Plan selection](test_bi_rmsnorm_dispatch.py) checks that the BATCH_INVARIANT note selects the engine and that unsupported graphs raise.
+- [Plan selection](test_bi_rmsnorm_dispatch.py) checks that the BATCH_INVARIANT note selects the engine, that unsupported graphs raise,
+  and that every class of at most 65536 elements keeps its granules and lanes.
 - [Determinism](test_bi_rmsnorm_determinism.py) covers:
-  - Byte comparisons against the exact CPU model of the class, for FP32, FP16 and BF16 inputs, mixed-dtype weights, uneven lane loads, sub-warp rows, and hidden sizes whose granules are 8, 4 and 2 bytes. The model is `reference` in [bi_rmsnorm_utils.py](bi_rmsnorm_utils.py).
+  - Byte comparisons against the exact CPU model of the class, for FP32, FP16 and BF16 inputs, mixed-dtype weights, uneven lane loads, sub-warp rows, hidden sizes whose granules are 8, 4 and 2 bytes, and a row of 131072 elements held by a cluster. The model is `reference` in [bi_rmsnorm_utils.py](bi_rmsnorm_utils.py).
   - Replays, batch invariance under reordering, duplication, truncation and changed neighbours, and training-versus-inference equality.
-  - Every placement of the class, including staged prefetch, at its scheduled grid and at grids small enough that each CTA walks many row groups.
+  - Every placement of the class, including staged prefetch and clusters, at its scheduled grid and at grids small
+    enough that each CTA or cluster walks many row groups; for classes up to 131072 elements (two blocks of the fold,
+    ragged and 2-byte granules, FP32), the first and last placement of each cluster size
+    ([every placement](test_bi_rmsnorm_cluster_placements.py) at L1).
+  - The cluster's exchange of group sums under warm and poisoned launches with two CTAs per SM.
   - Row groups across waves, row counts run through execute-time shape overrides (one per placement the plan can
-    pick, for inference and training graphs), rejected overrides, mismatched bindings (short or wrong-dtype
-    buffers), misaligned operand pointers, rank-3 inputs, kernel row strides, and known output bytes.
+    pick, for inference and training graphs, at 4096 elements and at 65536, where the plan includes clusters),
+    rejected overrides, mismatched bindings (short or wrong-dtype buffers), misaligned operand pointers, rank-3
+    inputs, kernel row strides, and known output bytes at 4096 and 131072 elements.
 
 The [goldens](goldens/) are grouped by the test runtime hash. Each JSON file records its GPU and software versions.

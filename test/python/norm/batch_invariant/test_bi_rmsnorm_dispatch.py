@@ -35,12 +35,31 @@ def _graph(x, w, *, bias=None, constant_eps=False, compute=cudnn.data_type.FLOAT
     return graph
 
 
-@pytest.mark.parametrize("case", ["bias", "hidden-beyond-65536", "constant-epsilon", "fp64-compute"])
+@pytest.mark.parametrize("case", ["bias", "hidden-beyond-the-largest-class", "constant-epsilon", "fp64-compute"])
 def test_unsupported_graph_raises_instead_of_falling_back(bi_device, case):
-    hidden = 65544 if case == "hidden-beyond-65536" else 1024
+    from cudnn.norm.batch_invariant._spec import MAX_ELEMENTS_PER_THREAD, MAX_LANES
+
+    hidden = MAX_LANES * MAX_ELEMENTS_PER_THREAD + 8 if case == "hidden-beyond-the-largest-class" else 1024
     x = adversarial(8, hidden, torch.bfloat16, 3, bi_device)
     w = weight(hidden, torch.bfloat16, 4, bi_device)
     compute = cudnn.data_type.DOUBLE if case == "fp64-compute" else cudnn.data_type.FLOAT
     graph = _graph(x, w, bias=w.clone() if case == "bias" else None, constant_eps=case == "constant-epsilon", compute=compute)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         graph.build([cudnn.heur_mode.A])
+
+
+def test_classes_of_one_cta_keep_their_lanes():
+    """Every class of at most 65536 elements keeps the granule and lane count it had before rows could span a cluster,
+    so its bits are unchanged."""
+    from cudnn.norm.batch_invariant import class_for
+
+    for in_dtype, element_bytes in (("bf16", 2), ("fp16", 2), ("fp32", 4)):
+        per_lane = 4 * 16 // element_bytes
+        for hidden in range(1, 65537):
+            vector = min(hidden & -hidden, 16 // element_bytes)
+            granules = hidden // vector
+            lanes = min(1 << (granules.bit_length() - 1), max(32, min(1024, 1 << (max(1, hidden // per_lane).bit_length() - 1))))
+            if -(-granules // lanes) * vector > 64:
+                continue  # not a class before: a single CTA could not hold the row
+            cls = class_for(hidden, in_dtype)
+            assert (cls.vector, cls.lanes) == (vector, lanes), f"{in_dtype} H={hidden}"
