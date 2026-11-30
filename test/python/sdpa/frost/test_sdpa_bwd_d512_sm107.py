@@ -34,7 +34,7 @@ import torch
 
 import cudnn
 from frost_test_utils import _SM, arch_known_to_the_dsl, assert_no_new_spills, process_watchdog, requires_dsl, requires_rubin, select_engine
-from test_sdpa_bwd_dsl_sm100 import _STAGE2_2X2_SASS_COUNTS, _STAGE2_PTX_PROBE, _stage2_sass_probe
+from test_sdpa_bwd_dsl_sm100 import _STAGE2_PTX_PROBE, _stage2_sass_probe
 from test_sdpa_bwd_dsl_sm107 import (
     _TOL,
     _Run,

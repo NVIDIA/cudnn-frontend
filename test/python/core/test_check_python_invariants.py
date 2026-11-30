@@ -155,6 +155,16 @@ def test_mailbox_acknowledgement_must_release():
     assert lint.mailbox_release_errors("t.py", "nvvm.mbarrier_arrive(other_ptr, relaxed=True)\n") == []
 
 
+def test_mailbox_acknowledgements_keep_their_declared_count():
+    ack = "nvvm.mbarrier_arrive({}.subview(s))\n"
+    two = ack.format("sched_empty_mbar_ptr") * 2 + ack.format("sched_bcast_empty_mbar_ptr")
+    required = {"sched_empty_mbar_ptr": 2, "sched_bcast_empty_mbar_ptr": 1}
+    assert lint.mailbox_release_errors("t.py", two, required) == []
+    assert lint.mailbox_release_errors("t.py", ack.format("sched_empty_mbar_ptr") + ack.format("sched_bcast_empty_mbar_ptr"), required) != []
+    assert lint.mailbox_release_errors("t.py", "x = 1\n", required) != []
+    assert lint.mailbox_release_errors("t.py", two + ack.format("sched_empty_mbar_ptr"), required) != []
+
+
 _HOISTED = """
 def _kernel():
     desc_a_roots = [Tcgen05SmemDesc.build(start_address=a[i]) for i in range(2)]

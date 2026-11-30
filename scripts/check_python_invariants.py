@@ -40,7 +40,8 @@ python files). Exit status 1 when any file violates a rule:
   - moe-swap-ab-sync: each ``*_swap_ab`` MoE template has the same warp-role
     regions and producer barriers as its unswapped twin.
   - mailbox-release: scheduler-mailbox acknowledgements in the MoE block-scale
-    templates are not ``relaxed``.
+    templates are not ``relaxed``, and each template keeps the number of them per
+    mailbox that ``MAILBOX_ACKS`` declares (a deleted acknowledgement is a lost release).
   - descriptor-hoist: every tcgen05 template builds its SMEM descriptors
     (``Tcgen05SmemDesc.build``) outside every runtime loop, into ``*root*`` names,
     and advances each root's start address inside a runtime loop.
@@ -427,17 +428,33 @@ def moe_swap_ab_errors(texts: dict) -> list:
     return errors
 
 
-def mailbox_release_errors(name: str, text: str) -> list:
+_MAILBOXES = ("sched_empty_mbar_ptr", "sched_bcast_empty_mbar_ptr")
+# Acknowledgements per mailbox in each MoE block-scale template; a template not listed here is an error.
+MAILBOX_ACKS = {
+    "sm100_moe_grouped_block_scale_matmul_fwd.py": {"sched_empty_mbar_ptr": 5, "sched_bcast_empty_mbar_ptr": 1},
+    "sm100_moe_grouped_block_scale_matmul_fwd_swap_ab.py": {"sched_empty_mbar_ptr": 5, "sched_bcast_empty_mbar_ptr": 1},
+    "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode.py": {"sched_empty_mbar_ptr": 9},
+    "sm100_moe_grouped_block_scale_matmul_fwd_gather_mode_swap_ab.py": {"sched_empty_mbar_ptr": 9},
+}
+
+
+def mailbox_release_errors(name: str, text: str, required=None) -> list:
     errors = []
+    found = {}
     for call in ast.walk(ast.parse(text)):
         if not isinstance(call, ast.Call) or ast.unparse(call.func) != "nvvm.mbarrier_arrive" or not call.args:
             continue
-        if {n.id for n in ast.walk(call.args[0]) if isinstance(n, ast.Name)} & {"sched_empty_mbar_ptr", "sched_bcast_empty_mbar_ptr"}:
+        mailboxes = {n.id for n in ast.walk(call.args[0]) if isinstance(n, ast.Name)} & set(_MAILBOXES)
+        for mailbox in mailboxes:
+            found[mailbox] = found.get(mailbox, 0) + 1
+        if mailboxes:
             relaxed = next((kw.value for kw in call.keywords if kw.arg == "relaxed"), ast.Constant(False))
             if not (isinstance(relaxed, ast.Constant) and relaxed.value is False):
                 errors.append(
                     f"{name}:{call.lineno}: a scheduler-mailbox acknowledgement must release (relaxed=False): empty slots still carry a write-after-read hazard"
                 )
+    if required is not None and found != required:
+        errors.append(f"{name}: scheduler-mailbox acknowledgements per mailbox are {found}, MAILBOX_ACKS declares {required}")
     return errors
 
 
@@ -571,7 +588,9 @@ def gemm_template_errors(root: Path) -> list:
         if "fallback_cluster_shape_mnk" in text:
             errors.extend(mixed_cga_errors(name, text))
         if name.startswith("sm100_moe_grouped_block_scale_matmul_fwd"):
-            errors.extend(mailbox_release_errors(name, text))
+            if name not in MAILBOX_ACKS:
+                errors.append(f"{name}: an MoE block-scale template missing from MAILBOX_ACKS")
+            errors.extend(mailbox_release_errors(name, text, MAILBOX_ACKS.get(name, {})))
     return errors + moe_swap_ab_errors(texts)
 
 
