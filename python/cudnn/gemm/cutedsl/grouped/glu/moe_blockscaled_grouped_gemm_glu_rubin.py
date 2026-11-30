@@ -539,14 +539,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         self.epi_tile_c = (128, 64)
 
         # Setup A/B/D/Scale stage count in shared memory and ACC stage count in tensor memory
-        (
-            self.num_acc_stage,
-            self.num_ab_stage,
-            self.num_c_stage,
-            self.num_d_stage,
-            self.num_tile_stage,
-            self.num_bias_stage,
-        ) = compute_stages(
+        stage_args = (
             tiled_mma,
             self.mma_tiler,
             self.a_dtype,
@@ -562,9 +555,26 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             self.num_smem_capacity,
             self.occupancy,
             self.generate_sfd,
-            bias_dtype=self.bias_dtype if self.enable_bias else None,
         )
+        stage_bias_dtype = self.bias_dtype if self.enable_bias else None
+        (
+            self.num_acc_stage,
+            self.num_ab_stage,
+            self.num_c_stage,
+            self.num_d_stage,
+            self.num_tile_stage,
+            self.num_bias_stage,
+        ) = compute_stages(*stage_args, bias_dtype=stage_bias_dtype)
         self.compact_sfa_setup_stages()
+        # Compact SFA without a C store: the C stages are unused.  Their shared memory goes to the A/B stages when that
+        # adds a whole box of them (NVFP4 with BF16 D: 6 -> 8 stages); otherwise the layout stays as is.
+        self.c_smem = True
+        if self.compact_sfa_sf_warp and not self.generate_c:
+            ab_stages = compute_stages(*stage_args, bias_dtype=stage_bias_dtype, c_smem=False)[1]
+            if ab_stages - ab_stages % self.sfa_rows_box_k > self.num_ab_stage:
+                self.c_smem = False
+                self.num_ab_stage = ab_stages
+                self.compact_sfa_setup_stages()
 
         # Compute A/B/D/Scale shared memory layout
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
@@ -1112,7 +1122,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             sC: cute.struct.Align[
                 cute.struct.MemRange[
                     self.c_dtype,
-                    cute.cosize(self.c_smem_layout_staged.outer),
+                    cute.cosize(self.c_smem_layout_staged.outer) if self.c_smem else 0,
                 ],
                 self.buffer_align_bytes,
             ]
@@ -1850,7 +1860,11 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         # Setup smem tensor A/B/D/Scale
         #
         # (EPI_TILE_M, EPI_TILE_N, STAGE)
-        sC = storage.sC.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner)
+        if cutlass.const_expr(self.c_smem):
+            sC = storage.sC.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner)
+        else:
+            # No C stages: sC only shapes the C partitions, which are never read or written without a C store.
+            sC = storage.sA.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner, dtype=self.c_dtype)
         sD = storage.sD.get_tensor(d_smem_layout_staged.outer, swizzle=d_smem_layout_staged.inner)
         # (EPI_TILE_M, EPI_TILE_N, STAGE)
         sD_col = sD

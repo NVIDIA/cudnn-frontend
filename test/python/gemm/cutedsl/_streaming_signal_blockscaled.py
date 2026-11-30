@@ -104,7 +104,7 @@ def make_kernel(kind, experts, one_cta=False, recipe="mxfp8", **options):
     if kind == "glu":
         common["act_func"] = "swiglu"
         if rubin:
-            options["generate_c"] = True
+            options.setdefault("generate_c", True)
     if kind.startswith("dglu"):
         common["act_func"] = "dswiglu"
         if not rubin:

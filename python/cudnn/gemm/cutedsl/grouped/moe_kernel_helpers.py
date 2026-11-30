@@ -936,11 +936,13 @@ def compute_stages(
     generate_sfd: bool,
     num_epilog_warps: int = 4,
     bias_dtype=None,
+    c_smem: bool = True,
 ) -> Tuple[int, int, int, int, int, int]:
     """Compute the number of pipeline stages for A/B/D operands based on heuristics.
 
     :param num_epilog_warps: Number of epilogue warps (default 4, may differ for DGLU).
     :param bias_dtype: Bias element type (e.g. cutlass.BFloat16) when bias enabled, None otherwise.
+    :param c_smem: False when the kernel keeps no C stages in shared memory (C is not stored).
     :return: (num_acc_stage, num_ab_stage, num_c_stage, num_d_stage, num_tile_stage, num_bias_stage)
     """
     num_acc_stage = 1 if mma_tiler_mnk[1] == 256 else 2
@@ -1000,7 +1002,7 @@ def compute_stages(
     mbar_helpers_bytes = 1024
     sinfo_bytes = 4 * 4 * num_tile_stage
     c_bytes_per_stage = cute.size_in_bytes(c_dtype, c_smem_layout_staged_one)
-    c_bytes = c_bytes_per_stage * num_c_stage
+    c_bytes = c_bytes_per_stage * num_c_stage if c_smem else 0
     d_bytes_per_stage = cute.size_in_bytes(d_dtype, d_smem_layout_staged_one)
     d_bytes = d_bytes_per_stage * num_d_stage * (2 if generate_sfd else 1)
     amax_bytes = get_amax_smem_size(num_epilog_warps) if d_dtype == cutlass.BFloat16 else 0
