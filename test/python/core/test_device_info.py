@@ -29,6 +29,13 @@ def test_device_info_one_per_ordinal_and_caches_on_the_instance():
     assert d0.sm_version == cc[0] * 10 + cc[1]  # derived, cannot drift from the tuple
 
 
+def test_total_memory_is_the_device_memory():
+    if not is_available():
+        pytest.skip("no CUDA device")
+    torch = pytest.importorskip("torch")
+    assert device_info(0).total_memory == torch.cuda.get_device_properties(0).total_memory > 0
+
+
 def test_handle_device_is_the_shared_device_info():
     if not is_available():
         pytest.skip("no CUDA device")

@@ -322,13 +322,15 @@ def test_sm100_d128_deterministic_entries_key_apart(monkeypatch):
                 led.add(key)
     assert led == set(entries)
     # the GB nightlies' deterministic rows: wan 2.2 / ltx 2 (d128 MHA mask-free) and gpt-oss (d64 MHA, 128-key window) lead; llama's
-    # d128 GQA 64/8 causal keeps the backend; classes without an entry (d64 causal GQA, cc 10.0 d128 mask-free GQA) and f16 trail
+    # d128 GQA 64/8 causal keeps the backend; classes without an entry (d64 causal GQA, cc 10.0 d128 mask-free GQA) trail; f16 follows
+    # its bf16 twin (DTYPE_TRANSFERS)
     for cc in ((10, 0), (10, 3)):
         assert first(facts(device_cc=cc, b=1, h_q=40, h_kv=40, s_q=7800, s_kv=7800, causal=False)) == "frost"
         assert first(facts(device_cc=cc, d_qk=64, d_v=64, b=2, h_q=128, h_kv=128, s_q=4096, s_kv=4096, window_left=127)) == "frost"
         assert first(facts(device_cc=cc, b=2, h_q=64, h_kv=8, s_q=4096, s_kv=4096)) == "backend"
         assert pt.matched_entry(row, facts(device_cc=cc, d_qk=64, d_v=64, b=2, h_q=64, h_kv=8, s_q=4096, s_kv=4096)) is None
-        assert first(facts(device_cc=cc, b=1, h_q=40, h_kv=40, s_q=7800, s_kv=7800, causal=False, dtype=cudnn.data_type.HALF)) == "backend"
+        assert first(facts(device_cc=cc, b=1, h_q=40, h_kv=40, s_q=7800, s_kv=7800, causal=False, dtype=cudnn.data_type.HALF)) == "frost"
+        assert first(facts(device_cc=cc, b=2, h_q=64, h_kv=8, s_q=4096, s_kv=4096, dtype=cudnn.data_type.HALF)) == "backend"
     assert pt.matched_entry(row, facts(device_cc=(10, 0), b=2, h_q=64, h_kv=8, s_q=4096, s_kv=4096, causal=False)) is None
 
 
@@ -427,7 +429,9 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
     assert pt.matched_entry(row, facts(device_cc=(10, 3), causal=False)) is None
     assert first(facts(device_cc=(10, 3), causal=False)) == "backend"
     assert first(facts(device_cc=(10, 3), causal=True, thd=True, max_total_seq_len_q=4 * 8192, deterministic=True)) == "backend"
-    assert first(facts(device_cc=(10, 3), causal=True, dtype=cudnn.data_type.HALF)) == "backend"
+    # f16 follows the study's bf16 classes (DTYPE_TRANSFERS) and nothing else
+    assert first(facts(device_cc=(10, 3), causal=True, dtype=cudnn.data_type.HALF)) == "frost"
+    assert first(facts(device_cc=(10, 3), causal=False, dtype=cudnn.data_type.HALF)) == "backend"
 
 
 def test_trail_only_rows_rank_behind_the_backend(monkeypatch):
@@ -553,9 +557,9 @@ def test_rtx5090_backward_entries_lift_the_sm120_row_on_cc_12_0(monkeypatch):
             for s_q, s_kv in ((512, 1024), (1024, 512)):  # the key does not see squareness, the guard does
                 assert pt.lookup("sdpa_bwd_sm120", facts(dtype=dtype, d_qk=d, d_v=d, causal=False, s_q=s_q, s_kv=s_kv)) is True
                 assert order(dtype=dtype, d_qk=d, d_v=d, causal=False, s_q=s_q, s_kv=s_kv) == trails
-            # Deterministic graphs are classes of their own (sm120_det_bwd_20261117, bf16 only; no holdout cell exercised d128 causal MHA).
+            # Deterministic graphs are classes of their own (sm120_det_bwd_20261117, lent to f16; no holdout cell exercised d128 causal MHA).
             det = order(dtype=dtype, d_qk=d, d_v=d, deterministic=True)
-            if (dtype, d) == (cudnn.data_type.BFLOAT16, 64):
+            if d == 64:
                 assert det[0] == "frost", det
             else:
                 assert det == trails, (dtype, d, det)
@@ -630,7 +634,11 @@ def test_rubin_d256_backward_entries_lead_thd_and_full_length_bshd(monkeypatch):
         if layout == "dense":  # the key does not see per-batch lengths; the guard does
             assert order(**shape, padded=True) == trails, key
             assert order(**shape, seq_q_trim=True) == trails, key
-        assert order(**shape, dtype=cudnn.data_type.HALF) == trails, key
+        f16 = order(**shape, dtype=cudnn.data_type.HALF)
+        if pt.TABLE[key].study in pt.DTYPE_TRANSFERS[("sdpa_bwd_sm107", "f16")][1]:  # f16 follows the classes lent to it
+            assert f16[0] == "frost", key
+        else:
+            assert f16 == trails, key
         assert order(**shape, window_left=1024, bottom_right=True) == trails, key
         assert order(**shape, deterministic=True) == trails, key
 

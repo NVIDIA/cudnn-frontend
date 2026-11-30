@@ -167,6 +167,8 @@ cudnn_frontend::graph::Graph& cudnn_frontend::graph::Plans::deselect_behavior_no
 cudnn_frontend::graph::Graph& cudnn_frontend::graph::Plans::deselect_workspace_greater_than(int64_t const workspace);
 ```
 
+A Python graph with no `deselect_workspace_greater_than` limit skips any plan that needs more workspace than the GPU's memory, since that workspace can never be allocated. Set a limit to replace this default.
+
 ### Autotuning
 
 Autotuning provides a way to execute different execution plans for a given graph and measure your relative performance under runtime conditions. This generally helps validate and improve upon the results provided by the heuristics.

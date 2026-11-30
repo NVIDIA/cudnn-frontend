@@ -258,6 +258,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "kda_hopper": EngineSlot(4),
             "kda_hopper_cuda": EngineSlot(5),
             "kda_cake_det": EngineSlot(6, opt_in=True),
+            "kda_summary_hopper_cuda": EngineSlot(7),
+            "kda_summary_hopper_scan": EngineSlot(8),
         },
         analyzer=("cudnn.linear_attention.graph_analyzer", "analyze"),
         # Ordering only, and only on Hopper: slot order is identity, not
@@ -454,7 +456,11 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "cudnn.norm.fprop.engine",
         "FrostNormFwdEngines",
         # Slots are FIXED FOREVER; append the next free one, never reorder.
-        slots={"norm_fprop_sm100": EngineSlot(0), "norm_fprop_sm90": EngineSlot(1, opt_in=True)},
+        slots={
+            "norm_fprop_sm100": EngineSlot(0),
+            "norm_fprop_sm90": EngineSlot(1, opt_in=True),
+            "batch_invariant_rmsnorm": EngineSlot(2, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+        },
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn.norm.affine", "validate_graph"),
     ),
