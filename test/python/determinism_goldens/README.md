@@ -1149,8 +1149,8 @@ and reduction order. No BF16/TF32 state operands, prefix inverse, global
 scratch, host length read, additional launch or execute-time compile is added.
 This is shared preprocessing, not the experimental block triangular solve.
 
-Rebased on `develop@5887e729f`. The complete summary suite passed **62 tests,
-0 failures, 0 skips** on H20-3e with Torch 2.9.1+cu128, CUDA 12.8 and cuDNN
+Rebased on `develop@5887e729f`. The complete summary suite passed all 62 tests
+with no skips on H20-3e with Torch 2.9.1+cu128, CUDA 12.8 and cuDNN
 91002 (3.57 s). The previously committed FP32 goldens passed unchanged, with
 recording disabled. The two physical wide-stride cases used an actual BF16
 token pitch of `2**32 + 128` elements and poisoned wrapped addresses. These
@@ -1194,9 +1194,10 @@ python -m pytest linear_attention/hopper/test_kda_summary_sm90.py -m L0 -q -s \
 Use `--tool memcheck --error-exitcode 77` for the corresponding memory check.
 
 Self-review found a nonnull zero-length `DeviceView` was incorrectly rejected
-as aliasing a live output. The new regression failed in both directions before
-the guard fix, then passed. A Torch empty view alone did not expose this because
-its exported address was normalized; the detector uses a real `DeviceView`.
+as aliasing a live output. The new regression reproduced the rejection in both
+directions before the guard fix, then passed. A Torch empty view alone did not
+expose this because its exported address was normalized; the detector uses a
+real `DeviceView`.
 
 The committed harness `benchmark/linear_attention/benchmark_sm90_summary.py`
 times the public graph plan and optionally a frozen direct FP32 kernel from
@@ -1298,7 +1299,7 @@ python -m pytest linear_attention/hopper/test_kda_sm90_cuda.py -m L0 -q -s \
 
 The new V-independence regression was observed RED on the unmodified base:
 no SM90 summary plan was available. During development, direct FP32 `exp(g)`
-factors still failed the unchanged 64-span FP64 tolerance under weak decay;
+factors still exceeded the unchanged 64-span FP64 tolerance under weak decay;
 using `expm1(g)` with FMA in that regime made both directions pass.
 
 For context, the following measurements use `make_case((T,), heads=8)`
@@ -10053,3 +10054,83 @@ the workspace (`Operation not permitted`), and `scontrol` cannot read
 `/etc/slurm/slurm.conf`. The 4.9.0a0 attempt fails at the same mount step.
 Native SM103 execution remains unverified. The version overrides differ
 from the default job names.
+
+### SM90 KDA state-only reverse scan — 2026-11-18
+
+`linear_attention/hopper/test_kda_summary_scan_sm90.py` qualifies the public
+G-only request (`output_transition=False`) and its internal
+`kda_summary_hopper_scan` lowering. The served SM90 envelope is packed BF16
+K=V=128 inputs, equal heads, FP32 log gate/beta/output, int32 offsets,
+`batch_invariant=True`, and no seed, transition, context, or token gradients.
+The public request automatically prefers this lowering and falls through to a
+different summary provider when an SM90 restriction, such as cu64 offsets, is
+not met. The numerical oracle is independent FP64 with an ordinary-backward
+accuracy bound; the stronger implementation contract compares every G byte
+with the complete Hopper KDA backward's `d_initial_state` before its
+token-gradient kernel runs.
+
+Determinism covers four fixed-input executions under concurrent GPU work,
+moving and duplicating a 33-token sequence among empty and changed neighbors,
+and a 23-sequence packed batch. CUDA Graph coverage poisons the full caller
+workspace with `0xff`, changes Q/dO/g and packed boundaries, replays, then
+rebinds fresh operand/output/workspace addresses. A short observed workspace
+is rejected before the output sentinel changes. Host launch tests pin all
+three scheduler variants: only the reverse half-grid is launched and `k_bwd`
+is absent. The new H20 runtime golden is
+`32cb2f58db95235f/kda_summary_scan_sm90_bwd_bf16.json`; no existing golden was
+replaced.
+
+On H20-3e (SM90, 78 SMs), Torch 2.9.1+cu128, CUDA toolkit/runtime 12.8,
+driver API 12080, cuDNN 91002, CuTe DSL 4.8.1 and TVM FFI 0.1.15.post2, imports
+resolved to the candidate checkout based on
+`e89ebcfaaf54b118257ae109a5afaa7dcff22565`. The recording run passed **1 test,
+no skips**; the strict full suite passed **14 tests, no skips** in 1.20 s. The
+existing Hopper KDA and FP32-summary suites passed **78 tests with 2 resource
+skips** in 3.30 s. SM100/103/107 are unsupported by this plan. CUDA 13
+execution is unverified; the kernel has no new CuTeDSL dependency.
+
+The direct benchmark at T=65,536/H=32 measured the complete ordinary backward
+host at 21.9227 ms and the prep plus reverse-only scan at 9.6383 ms, a 2.2745x
+speedup with bitwise-equal G. In the H20 CP16 1M-token KDA run, packed-apply
+backward fell 44.9961→32.7748 ms and KDA E2E 79.4098→67.4154 ms (1.178x).
+A contemporaneous full KDA+CSA run fell 2866.8384→2857.3909 ms; CSA remained
+dominant at about 2.79 s. Peak allocated memory fell by 2.5117 GiB in that
+same-environment A/B because the state-only plan avoids the five token-gradient
+outputs even though its caller workspace is large. These timings are benchmark
+evidence, not CI thresholds.
+
+A same-day follow-up based on `5999e502a8061280edb8595a835b22ced74f24de`
+compiled the unseeded reverse-only seed to register zero and removed the
+caller-workspace final-state row. The controlled RED ran the new exact-workspace
+assertion against the unchanged source and reported 786,432 instead of 393,216
+bytes; the candidate passed that test. On the same H20-3e software stack with
+driver API 13000, the new runtime golden is
+`27cb37748161a3d5/kda_summary_scan_sm90_bwd_bf16.json`. Its input and output
+hashes are identical to the driver-12080 golden. The recording run passed **1
+test, no skips**, and the strict suite passed **14 tests, no skips** in 1.33 s.
+
+At T=65,536/H=32, alternating unchanged/candidate public-plan runs used ten
+groups of twenty CUDA-event-timed executions per arm. The two unchanged-source
+medians were 8.6492 and 8.6499 ms; the candidate medians were 8.5704 and 8.5694
+ms. The mean of the per-arm medians fell 8.6495→8.5699 ms (0.92%), while exact
+caller workspace fell 2,703,237,632→2,701,140,480 bytes (2 MiB). A two-node,
+eight-rank-per-node CP16 weak-decay distributed comparison then passed the
+monolithic output and q/k/v/g/beta gradient envelopes on every rank. These
+latencies are benchmark evidence, not CI thresholds; SM100/103/107 support is
+unchanged. The adjacent ordinary Hopper KDA and FP32-summary L0 suites passed
+**77 tests with 3 skips** in 4.15 s: two skips are missing driver-13000 goldens
+for the unchanged direct FP32 forward/backward summary paths, and one requires
+the optional `cuda.tile` runtime. Their driver-12080 goldens remain unchanged.
+
+From `test/python`, with a complete CUDA toolkit selected because the pip
+runtime headers omit `crt/mma.h`:
+
+```bash
+CUDA_HOME=/usr/local/cuda-12.8 CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+python -m pytest linear_attention/hopper/test_kda_summary_scan_sm90.py -m L0 -q -s
+CUDA_HOME=/usr/local/cuda-12.8 CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+python -m pytest linear_attention/hopper/test_kda_summary_sm90.py \
+  linear_attention/hopper/test_kda_sm90_cuda.py -m L0 -q -s
+```
