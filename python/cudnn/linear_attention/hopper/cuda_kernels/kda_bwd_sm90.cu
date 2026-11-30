@@ -21,14 +21,12 @@
 // The host launcher (kda_bwd_launch / kda_bwd_workspace_bytes) is NOT vendored
 // -- NVRTC compiles device code only -- and is reproduced in cuda_bwd_host.py.
 // k_prep and k_bwd take the query scale as an argument (#1892) where the vendored
-// code baked in 1/sqrt(128). With KDA_BWD_SCALAR_GATE unset (the default) the
-// device code is otherwise equivalent to that, but not textually identical:
-// shared lines read the gate through aliases and constant-folded selects.
+// code baked in 1/sqrt(128). Per-channel KDA uses the direct solve derivative
+// and retains the BF16 coefficient residuals in its intra-chunk gradient.
 //
-// Added since, outside the campaign and written with an AI coding assistant,
-// all under #if KDA_BWD_SCALAR_GATE: the scalar-gate build
-// that hopper/gdn_cuda_engine.py runs for Gated DeltaNet. It is NOT covered by
-// the campaign verification above; test_gdn_sm90_cuda.py is what covers it.
+// The scalar-gate specialization was added outside the campaign with an AI
+// coding assistant. hopper/gdn_cuda_engine.py uses it for Gated DeltaNet;
+// test_gdn_sm90_cuda.py covers that path.
 
 // NVRTC ships no host C++ headers, so the fixed-width types the bodies use --
 // and which nvcc supplied through the <cstdint>/<cuda_runtime.h> chain -- are
@@ -63,8 +61,8 @@ static constexpr int GST = 136;  // padded fp32 SMEM row stride (bank spread)
 // column (GST - DH = 8 spare words per row) and broadcast them while building
 // the cumulative plane, so everything downstream of the plane is untouched;
 // k_bwd reduces the per-channel gate gradient over the 128 channels before the
-// one store it makes. k_scan_t never reads the gate. A -D rather than a runtime
-// flag so the per-channel build compiles to the same machine code as before.
+// one store it makes. k_scan_t never reads the gate. The host selects the
+// specialization at compile time.
 #ifndef KDA_BWD_SCALAR_GATE
 #define KDA_BWD_SCALAR_GATE 0
 #endif
@@ -302,6 +300,15 @@ mma16816p(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+
+// A per-channel coefficient is stored as two BF16 parts. Accumulate the residual
+// first; scalar-gate coefficients already contain the decay and use only the high part.
+DEV void
+mma_local_coefficient(float (&d)[4], const uint32_t (&lo)[4], const uint32_t (&hi)[4], uint32_t b0, uint32_t b1) {
+    if constexpr (!KDA_BWD_SCALAR_GATE) mma16816p(d, lo, b0, b1);
+    mma16816p(d, hi, b0, b1);
+}
+
 // An n-tile pair is contiguous and starts even whenever TPW is even and either
 // the warp owns a contiguous column range (TPW < NTN) or NTN is itself even.
 template <class T>
@@ -587,8 +594,8 @@ st4zero(bf16* p) {
 
 // ---------------------------------------------------------------------------
 // K1 "prep": one CTA per (chunk-slot, head).  Fully parallel.
-// Produces  Amat = (I+M)^-1, wneg = -A*kb, u = A*(v*beta), kg, qg, gn2,
-//           dv_local = tril(Aqk)^T * dO.
+// Produces Amat = (I+M)^-1, wneg = -A*kb, u = A*(v*beta), kg, qg, gn2,
+// dv_local = tril(Aqk)^T * dO. REVERSE_ONLY omits the forward-only Amat/u.
 // 512 threads: the Aqk and M products run on two disjoint halves of the CTA.
 // ---------------------------------------------------------------------------
 static constexpr int PNT = 512;
@@ -598,7 +605,7 @@ static constexpr int MST = 67;  // spread FP32 triangular rows across SMEM banks
 // single barrier between its four products, and they overlap freely.
 static constexpr int SMEM_PREP = 16384 * 4 + 65536 + 8192 * 2 + 64 * GST * 4 + (64 * MST + 64 * 64) * 4 + 256 + 4096;
 
-template <bool FULL>
+template <bool FULL, bool REVERSE_ONLY = false>
 __global__
 __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
                                       const bf16* __restrict__ kk,
@@ -834,8 +841,8 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
         }
     }
     __syncthreads();
-    pt.run(SMB + 49152, vv + base, L);          // sB2  <- v
-    pt.run(SMB + 65536 + 16384, dO + base, L);  // sDOt <- dO
+    if constexpr (!REVERSE_ONLY) pt.run(SMB + 49152, vv + base, L);  // sB2  <- v
+    pt.run(SMB + 65536 + 16384, dO + base, L);                       // sDOt <- dO
     cpasync_commit();
 
     // ---- A = (I+M)^-1 : 16x16 forward substitution then block combine
@@ -951,7 +958,7 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
     __syncthreads();
 
     // ---- store A (swizzled bytes), gn2, kg, qg, and the W operand
-    {
+    if constexpr (!REVERSE_ONLY) {
         bf16* dst                          = Amat + ((size_t)cs * H + h) * 64 * 64;
         reinterpret_cast<uint4*>(dst)[tid] = reinterpret_cast<const uint4*>(sAb)[tid];  // 64*64/8 == PNT
     }
@@ -1004,18 +1011,19 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
     }
     cpasync_wait<0>();
     __syncthreads();
-    // ---- u = A * (v*beta)
+    // ---- u = A * (v*beta).  The state-only reverse summary neither reads v
+    // nor consumes u, so its specialization removes this load, MMA and store.
+    if constexpr (!REVERSE_ONLY) {
 #pragma unroll
-    for (int m = 0; m < 2; ++m) {
-        const int o   = e8o + m * (32 * 128);
-        F8 vv8        = ld8bf(sB2 + o);
-        const float b = sBeta[e8r + m * 32];
+        for (int m = 0; m < 2; ++m) {
+            const int o   = e8o + m * (32 * 128);
+            F8 vv8        = ld8bf(sB2 + o);
+            const float b = sBeta[e8r + m * 32];
 #pragma unroll
-        for (int t = 0; t < 8; ++t) vv8.v[t] *= b;
-        st8bf(sB1 + o, vv8);
-    }
-    __syncthreads();
-    {
+            for (int t = 0; t < 8; ++t) vv8.v[t] *= b;
+            st8bf(sB1 + o, vv8);
+        }
+        __syncthreads();
         float acc[TL::TPW][4];
         zero_acc<TL::TPW>(acc);
         gemm_acc<64, 128, 64, 16, 0, 1, 64, 128>(acc, sAb, sB1, warp, lane);
@@ -1149,7 +1157,7 @@ static constexpr uint32_t O_GN = O_A + 64 * PCV * 2;
 // accumulator is staged through shared memory as bf16x2 pairs, halving the
 // conversion and store counts.
 // ---------------------------------------------------------------------------
-template <int BV, int NT, bool SINGLE, bool FULL>
+template <int BV, int NT, bool SINGLE, bool FULL, bool REVERSE_ONLY = false>
 __global__
 __launch_bounds__(NT, 1) void k_scan_t(const bf16* __restrict__ wneg,
                                        const bf16* SCAN_ALIASED uu,
@@ -1175,7 +1183,7 @@ __launch_bounds__(NT, 1) void k_scan_t(const bf16* __restrict__ wneg,
     constexpr int NW  = NT / 32;
     constexpr int C8V = BV / 8;
 
-    const int dir = blockIdx.x / NVB, vb = blockIdx.x % NVB;
+    const int dir = REVERSE_ONLY ? 1 : blockIdx.x / NVB, vb = blockIdx.x % NVB;
     const int nh = blockIdx.y, n = nh / H, h = nh % H;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const size_t gs = (size_t)H * DH;
@@ -1222,20 +1230,27 @@ __launch_bounds__(NT, 1) void k_scan_t(const bf16* __restrict__ wneg,
     const int hso    = swz(hr, hc, PCV);
     const size_t vgo = (size_t)rV * gs + vb * BV + cV;
 
-    const float* srcst = (dir == 0) ? ist : dfs;
     float acc[TS::TPW][4];
-    {  // seed state, transposed:  S[d][x] = src[n][h][x][d]
-        const float* p = srcst + ((size_t)nh * DH + vb * BV) * DH;
-        for (int u = tid; u < BV * DH; u += NT) {
-            const int x = u >> 7, d = u & 127;
-            sF[d * 65 + x] = p[(size_t)x * DH + d];
+    if constexpr (REVERSE_ONLY) {
+        // The state-only summary contract is unseeded. Keep its exact zero
+        // seed in registers so this specialization neither owns nor reads a
+        // caller-workspace final-state row.
+        zero_acc<TS::TPW>(acc);
+    } else {
+        const float* srcst = (dir == 0) ? ist : dfs;
+        {  // seed state, transposed:  S[d][x] = src[n][h][x][d]
+            const float* p = srcst + ((size_t)nh * DH + vb * BV) * DH;
+            for (int u = tid; u < BV * DH; u += NT) {
+                const int x = u >> 7, d = u & 127;
+                sF[d * 65 + x] = p[(size_t)x * DH + d];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < TS::TPW; ++j)
+#pragma unroll
+                for (int r = 0; r < 4; ++r) acc[j][r] = sF[TS::row(warp, lane, j, r) * 65 + TS::col(warp, lane, j, r)];
+            __syncthreads();
         }
-        __syncthreads();
-#pragma unroll
-        for (int j = 0; j < TS::TPW; ++j)
-#pragma unroll
-            for (int r = 0; r < 4; ++r) acc[j][r] = sF[TS::row(warp, lane, j, r) * 65 + TS::col(warp, lane, j, r)];
-        __syncthreads();
     }
 
     // ---- prefetch one chunk's operands into stage `st` --------------------
@@ -1321,7 +1336,7 @@ __launch_bounds__(NT, 1) void k_scan_t(const bf16* __restrict__ wneg,
         // split K so the two halves form independent MMA chains
         gemm_acc<64, BV, 64, NW, 0, 1, 128, PCV>(vacc, (dir == 0) ? pW : pKG, sS, warp, lane);
         gemm_acc<64, BV, 64, NW, 0, 1, 128, PCV>(vac2, ((dir == 0) ? pW : pKG) + 64, sS + 64 * PCV, warp, lane);
-        {
+        if constexpr (!REVERSE_ONLY) {
             bf16* out = ((dir == 0) ? hst : dhst) + ((size_t)cs * H + h) * DH * DH;
 #pragma unroll
             for (int i = 0; i < HIT; ++i)
@@ -1338,7 +1353,7 @@ __launch_bounds__(NT, 1) void k_scan_t(const bf16* __restrict__ wneg,
             *reinterpret_cast<uint32_t*>(sB + oB[j] + 8 * PCV) = bf2(vacc[j][2] + av[j][1].x, vacc[j][3] + av[j][1].y);
         }
         __syncthreads();
-        {
+        if constexpr (!REVERSE_ONLY) {
             bf16* dst = (dir == 0) ? vnew : dv2o;
             if (actV && rV < L) *reinterpret_cast<uint4*>(dst + base + vgo) = *reinterpret_cast<const uint4*>(sB + sVo);
         }
@@ -1470,17 +1485,11 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
     const size_t gs   = (size_t)H * DH;
     const size_t base = (size_t)t0 * gs + (size_t)h * DH;
 
-    // Per-thread walks over a 64x128 tile.  The row step (32 for 16B units, 16
-    // for 8B units) is a multiple of 8, so the xor swizzle term is invariant and
-    // both shared and global offsets advance by a constant.
+    // Per-thread 16B walks over a 64x128 tile. The row step of 32 is a
+    // multiple of 8, so both shared and global offsets advance by a constant.
     const int e8r = tid >> 4, e8c = (tid & 15) << 3;
     const int e8o    = swz(e8r, e8c, 128);
     const size_t e8g = (size_t)e8r * gs + e8c;
-    const int e4r = tid >> 5, e4c = (tid & 31) << 2;
-    const int e4o    = swz(e4r, e4c, 128);
-    const int e4G    = e4r * GST + e4c;
-    const size_t e4g = (size_t)e4r * gs + e4c;
-
     extern __shared__ char smem[];
     bf16* sQ     = reinterpret_cast<bf16*>(smem + OFF_Q);
     bf16* sK     = reinterpret_cast<bf16*>(smem + OFF_K);
@@ -1505,7 +1514,11 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
     bf16* sV    = sScr + 64 * 128;                        // 16 K (-> sScr2)
     bf16* sDqS  = sV + 64 * 128;                          // 16 K
     // region Y / Z
-    bf16* sDW   = reinterpret_cast<bf16*>(smem + OFF_Y);
+    bf16* sDW = reinterpret_cast<bf16*>(smem + OFF_Y);
+    // The upper half of region Y is free after the phase-A state products.
+    // Reuse it for the BF16 rounding residuals of dM and dC (8 KiB each).
+    bf16* sMlo  = sDW + 8192;
+    bf16* sClo  = sMlo + 4096;
     float* sDG2 = reinterpret_cast<float*>(smem + OFF_Z);
     float* sQ4  = sDG2;  // [4][128] scratch
     // Region Y is idle until dW is produced, so prefetch the second half of
@@ -1595,6 +1608,9 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
     cpasync_wait<1>();
     __syncthreads();
 
+    // Retain dC's packed residual until region Y's state operands are released.
+    // hi + lo approximates the FP32 coefficient without widening MMA operands.
+    uint32_t clo[TA::TPW][2];
     // =================== phase A : dAqk ===================
     {
         float dAq[TA::TPW][4];
@@ -1621,6 +1637,8 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
 #else
                 *reinterpret_cast<uint32_t*>(sdAqk + o0 + rp * (8 * 64)) =
                     bf2((c0 < i) ? v0 : 0.f, (c0 + 1 < i) ? v1 : 0.f);
+                const float2 hi = un2(*reinterpret_cast<const uint32_t*>(sdAqk + o0 + rp * (8 * 64)));
+                clo[j][rp]      = bf2(c0 < i ? v0 - hi.x : 0.f, c0 + 1 < i ? v1 - hi.y : 0.f);
 #endif
                 if (c0 == i) sDiag[i] = v0;
                 if (c0 + 1 == i) sDiag[i] = v1;
@@ -1769,19 +1787,22 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
     cpasync_wait<0>();
     __syncthreads();
 
-    float dAacc[TA::TPW][4];
-    zero_acc<TA::TPW>(dAacc);
     const bool lower_tile = TA::ni(warp, 0) < 2 * (TA::mi(warp, 0) + 1);
     const int row64       = T64::mi(warp, 0) * 16 + (lane >> 2);
 
+#if KDA_BWD_SCALAR_GATE
     // ---- B5.  beta_j scales the whole column j of BOTH dA products, so it is
     // applied once on the accumulator instead of being baked into each B
     // operand: the v*beta staging pass (a 16 KB read plus a 16 KB write of the
     // whole tile) and the barrier that published it both disappear, and v feeds
     // the product straight from its own tile.
+    float dAacc[TA::TPW][4];
+    zero_acc<TA::TPW>(dAacc);
     if (lower_tile) gemm_acc<64, 64, 128, BNW, 0, 0, 128, 128>(dAacc, sDV2, sV, warp, lane);
     // The second operand no longer carries beta either; building it here (nobody
     // reads sScr until the barrier below) overlaps it with the dv product.
+    const int e4r = tid >> 5, e4c = (tid & 31) << 2;
+    const int e4o = swz(e4r, e4c, 128), e4G = e4r * GST + e4c;
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
         const int o = e4o + m * (16 * 128);
@@ -1791,6 +1812,21 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
         for (int t = 0; t < 4; ++t) x.v[t] *= ex2(g.v[t]);
         st4bf(sScr + o, x);
     }
+#else
+    // The phase-A state readers have released the upper half of region Y.
+    // Publish the dC residual here; B5's following barriers fence its consumers.
+#pragma unroll
+    for (int j = 0; j < TA::TPW; ++j) {
+        const int o = swz(TA::mi(warp, j) * 16 + (lane >> 2), TA::ni(warp, j) * 8 + ((lane & 3) << 1), 64);
+#pragma unroll
+        for (int rp = 0; rp < 2; ++rp) *reinterpret_cast<uint32_t*>(sClo + o + rp * (8 * 64)) = clo[j][rp];
+    }
+    // Direct solve derivative: dM = -strict_lower(Y Z^T), Y = A^T dU.
+    // This reuses the dV solve and avoids differentiating the stored inverse
+    // through two extra matrix products and their BF16 intermediate roundings.
+    // Y=A^T dV2 is shared by dV, dBeta and dM=-Y Z^T. Preserve the existing
+    // FP32 dV/dBeta accumulators; materialize BF16 Y only for the dM MMA.
+#endif
     {
         float acc[T64::TPW][4];
         zero_acc<T64::TPW>(acc);
@@ -1810,15 +1846,16 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
             }
         }
         red_flush(sPart, row64, r0, r1, lane);
-        // dv is staged in the dq tile, which is idle until B6 needs it as an
-        // operand buffer.  Not recycling sScr here lets the dv store and the
-        // next operand build share one barrier region instead of three.
+        // Stage dV separately from Y: B6 will reuse the dV tile, while
+        // sScr must retain Y for the direct dM product below.
 #pragma unroll
         for (int j = 0; j < T64::TPW; ++j) {
             const int i0 = T64::mi(warp, j) * 16 + (lane >> 2);
             const int o0 = swz(i0, T64::ni(warp, j) * 8 + ((lane & 3) << 1), 128);
 #pragma unroll
             for (int rp = 0; rp < 2; ++rp) {
+                if constexpr (!KDA_BWD_SCALAR_GATE)
+                    *reinterpret_cast<uint32_t*>(sScr + o0 + rp * (8 * 128)) = bf2(acc[j][rp * 2], acc[j][rp * 2 + 1]);
                 const float b = sBeta[i0 + rp * 8];
                 *reinterpret_cast<uint32_t*>(sDqS + o0 + rp * (8 * 128)) =
                     bf2(acc[j][rp * 2] * b, acc[j][rp * 2 + 1] * b);
@@ -1832,6 +1869,7 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
             *reinterpret_cast<uint4*>(dvo + base + e8g + (size_t)(m * 32) * gs) =
                 *reinterpret_cast<const uint4*>(sDqS + e8o + m * (32 * 128));
     }
+#if KDA_BWD_SCALAR_GATE
     if (lower_tile) gemm_acc<64, 64, 128, BNW, 0, 0, 128, 128>(dAacc, sDW, sScr, warp, lane);
     __syncthreads();
     {  // dAkk = -strict( A^T * strict(dA) * A^T )
@@ -1872,19 +1910,41 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
             const int o0 = swz(i0, c0, 64);
 #pragma unroll
             for (int rp = 0; rp < 2; ++rp) {
-                const int i = i0 + rp * 8;
-#if KDA_BWD_SCALAR_GATE
+                const int i     = i0 + rp * 8;
                 const float gi_ = GLG(i);  // same folding as dAqk
                 *reinterpret_cast<uint32_t*>(sdAkk + o0 + rp * (8 * 64)) =
                     bf2((c0 < i) ? -xacc[j][rp * 2] * ex2((c0 < i) ? gi_ - GLG(c0) : 0.f) : 0.f,
                         (c0 + 1 < i) ? -xacc[j][rp * 2 + 1] * ex2((c0 + 1 < i) ? gi_ - GLG(c0 + 1) : 0.f) : 0.f);
-#else
-                *reinterpret_cast<uint32_t*>(sdAkk + o0 + rp * (8 * 64)) =
-                    bf2((c0 < i) ? -xacc[j][rp * 2] : 0.f, (c0 + 1 < i) ? -xacc[j][rp * 2 + 1] : 0.f);
-#endif
             }
         }
     }
+#else
+    // The dBeta reduction stores consume the original V; the preceding
+    // barrier releases its tile for the saved value-update operand.
+    load_tile<64, 128>(sV, vnewg + base, gs, L, tid, BNT);
+    cpasync_commit();
+    cpasync_wait<0>();
+    __syncthreads();
+    {
+        float dm[TA::TPW][4];
+        zero_acc<TA::TPW>(dm);
+        if (lower_tile) gemm_acc<64, 64, 128, BNW, 0, 0, 128, 128>(dm, sScr, sV, warp, lane);
+#pragma unroll
+        for (int j = 0; j < TA::TPW; ++j) {
+            const int i0 = TA::mi(warp, j) * 16 + (lane >> 2), c0 = TA::ni(warp, j) * 8 + ((lane & 3) << 1);
+            const int o0 = swz(i0, c0, 64);
+#pragma unroll
+            for (int rp = 0; rp < 2; ++rp) {
+                const int i = i0 + rp * 8;
+                *reinterpret_cast<uint32_t*>(sdAkk + o0 + rp * (8 * 64)) =
+                    bf2(c0 < i ? -dm[j][rp * 2] : 0.f, c0 + 1 < i ? -dm[j][rp * 2 + 1] : 0.f);
+                const float2 hi = un2(*reinterpret_cast<const uint32_t*>(sdAkk + o0 + rp * (8 * 64)));
+                *reinterpret_cast<uint32_t*>(sMlo + o0 + rp * (8 * 64)) =
+                    bf2(c0 < i ? -dm[j][rp * 2] - hi.x : 0.f, c0 + 1 < i ? -dm[j][rp * 2 + 1] - hi.y : 0.f);
+            }
+        }
+    }
+#endif
     __syncthreads();
     {  // dkb = A^T * dw, folded straight into the phase-A dk_inter registers.
         // B6's merge owns exactly the same (row, channel) elements as this
@@ -2005,7 +2065,9 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
     {  // row sweep: t ascending, anchor moves 16t -> 16(t+1)
         const LdA A1      = a0_addr<64>(sdAqk, lane);
         const uint32_t dA = sad(sdAkk) - sad(sdAqk);
-        const LdA B       = b1_addr_p<128>(KDA_BWD_SCALAR_GATE ? sK : sScr, lane);
+        // Accumulate each coefficient's rounding residual before its high part.
+        const uint32_t dClo = sad(sClo) - sad(sdAqk), dMlo = sad(sMlo) - sad(sdAqk);
+        const LdA B = b1_addr_p<128>(KDA_BWD_SCALAR_GATE ? sK : sScr, lane);
         float2 gp[TB::TPW];
 #pragma unroll
         for (int j = 0; j < TB::TPW; ++j) gp[j] = *reinterpret_cast<const float2*>(sG + bd0[j]);
@@ -2026,17 +2088,21 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
                     a2[j][3] *= f1;
                 }
             }
-            uint32_t af1[4], af2[4], bf_[4];
+            uint32_t al1[4], al2[4], af1[4], af2[4], bf_[4];
             const uint32_t ao = A1.base + bmi * (32u * 64) + ((t << 5) ^ A1.x);
             ldm_x4(af1, ao);
             ldm_x4(af2, ao + dA);
+            if constexpr (!KDA_BWD_SCALAR_GATE) {
+                ldm_x4(al1, ao + dClo);
+                ldm_x4(al2, ao + dMlo);
+            }
 #pragma unroll
             for (int j = 0; j < TB::TPW; j += 2) {
                 ldm_x4t(bf_, B.base + t * (32u * 128) + ((bni[j] ^ B.x) << 4));
-                mma16816p(a1[j], af1, bf_[0], bf_[1]);
-                mma16816p(a2[j], af2, bf_[0], bf_[1]);
-                mma16816p(a1[j + 1], af1, bf_[2], bf_[3]);
-                mma16816p(a2[j + 1], af2, bf_[2], bf_[3]);
+                mma_local_coefficient(a1[j], al1, af1, bf_[0], bf_[1]);
+                mma_local_coefficient(a2[j], al2, af2, bf_[0], bf_[1]);
+                mma_local_coefficient(a1[j + 1], al1, af1, bf_[2], bf_[3]);
+                mma_local_coefficient(a2[j + 1], al2, af2, bf_[2], bf_[3]);
             }
         }
     }
@@ -2044,6 +2110,8 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
         // Both products land in one accumulator; only their sum is ever used.
         const LdA A1      = a1_addr<64>(sdAqk, lane);
         const uint32_t dA = sad(sdAkk) - sad(sdAqk);
+        // Accumulate each coefficient's rounding residual before its high part.
+        const uint32_t dClo = sad(sClo) - sad(sdAqk), dMlo = sad(sMlo) - sad(sdAqk);
         const bf16* sQop  = KDA_BWD_SCALAR_GATE ? sQ : sQcb;
         const LdA B1      = b1_addr_p<128>(sQop, lane);
         const uint32_t dB = sad(sScr2) - sad(sQop);
@@ -2063,19 +2131,23 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
                     bb[j][3] *= f1;
                 }
             }
-            uint32_t af1[4], af2[4], bf_[4], bg_[4];
+            uint32_t al1[4], al2[4], af1[4], af2[4], bf_[4], bg_[4];
             const uint32_t ao = A1.base + u * (32u * 64) + a1x<0>(A1.x, bmi);
             ldm_x4t(af1, ao);
             ldm_x4t(af2, ao + dA);
+            if constexpr (!KDA_BWD_SCALAR_GATE) {
+                ldm_x4t(al1, ao + dClo);
+                ldm_x4t(al2, ao + dMlo);
+            }
 #pragma unroll
             for (int j = 0; j < TB::TPW; j += 2) {
                 const uint32_t bo = B1.base + u * (32u * 128) + ((bni[j] ^ B1.x) << 4);
                 ldm_x4t(bf_, bo);
                 ldm_x4t(bg_, bo + dB);
-                mma16816p(bb[j], af1, bf_[0], bf_[1]);
-                mma16816p(bb[j], af2, bg_[0], bg_[1]);
-                mma16816p(bb[j + 1], af1, bf_[2], bf_[3]);
-                mma16816p(bb[j + 1], af2, bg_[2], bg_[3]);
+                mma_local_coefficient(bb[j], al1, af1, bf_[0], bf_[1]);
+                mma_local_coefficient(bb[j], al2, af2, bg_[0], bg_[1]);
+                mma_local_coefficient(bb[j + 1], al1, af1, bf_[2], bf_[3]);
+                mma_local_coefficient(bb[j + 1], al2, af2, bg_[2], bg_[3]);
             }
         }
     }
