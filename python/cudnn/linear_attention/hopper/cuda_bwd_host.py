@@ -326,8 +326,11 @@ def _chunk_slots(total_tokens: int, n_seqs: int) -> int:
 
 
 def _layout(workspace: int, total_tokens: int, n_heads: int, n_seqs: int, scalar_gate: bool = False):
-    """The workspace arena, in the artifact's exact order. Returns the sub-buffer
-    addresses and the total size.
+    """Return sub-buffer addresses and total bytes for the backward arena.
+
+    Per-channel KDA retains the FP32 accumulator of ``Q_g^T dO`` in ``pmat``
+    until its addition into the FP32 state gradient. Scalar-gate GDN keeps
+    ``pmat`` in BF16, as do the other matrix intermediates in both variants.
 
     On the wide-scan path (see ``_wide_scan``) three k_scan_t outputs share storage
     with the inputs they supersede (``vnew``/``uu``, ``dv2``/``dvl``, ``dhst``/``pmat``);
@@ -352,7 +355,7 @@ def _layout(workspace: int, total_tokens: int, n_heads: int, n_seqs: int, scalar
         dv2 = a.take(total_tokens * n_heads * DH, _BF16)
     hst = a.take(ncs * n_heads * DH * DH, _BF16)
     dhst = a.take(ncs * n_heads * DH * DH, _BF16)
-    pmat = dhst if alias else a.take(ncs * n_heads * DH * DH, _BF16)
+    pmat = dhst if alias else a.take(ncs * n_heads * DH * DH, _BF16 if scalar_gate else _F32)
     return (
         dict(
             cs_t0=cs_t0,
@@ -377,7 +380,11 @@ def _layout(workspace: int, total_tokens: int, n_heads: int, n_seqs: int, scalar
 
 
 def workspace_bytes(total_tokens: int, n_heads: int, n_seqs: int, scalar_gate: bool = False) -> int:
-    """Scratch the backward needs, mirroring ``kda_bwd_workspace_bytes``."""
+    """Caller-owned scratch bytes, with per-channel FP32 or scalar BF16 ``pmat``.
+
+    Chunk slots use a shape-only upper bound for packed sequence tails; no
+    device sequence lengths are read. Sub-buffers are aligned to 256 bytes.
+    """
     _, _, size = _layout(0, total_tokens, n_heads, n_seqs, scalar_gate)
     return size
 
@@ -399,7 +406,7 @@ def _reverse_layout(workspace: int, total_tokens: int, n_heads: int, n_seqs: int
     wneg = a.take(total_tokens * n_heads * DH, _BF16)
     kg = a.take(total_tokens * n_heads * DH, _BF16)
     dvl = a.take(total_tokens * n_heads * DH, _BF16)
-    pmat = a.take(ncs * n_heads * DH * DH, _BF16)
+    pmat = a.take(ncs * n_heads * DH * DH, _F32)
     return (
         dict(cs_t0=cs_t0, cs_len=cs_len, seq_c0=seq_c0, seq_nc=seq_nc, gn2=gn2, wneg=wneg, kg=kg, dvl=dvl, pmat=pmat),
         ncs,
