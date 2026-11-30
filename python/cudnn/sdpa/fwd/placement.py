@@ -1209,7 +1209,7 @@ def _sm107_paged_gqa_prefill(facts) -> bool:
 
 def _place_sm107_f16(caps: Capabilities, facts) -> str:
     from cudnn.sdpa import placement_table
-    from .heuristics import _prefer_paged_d256_lpt, _prefer_thd_pack_gqa, nonpaged_thd_split_choice, paged_d256_prefix_launch, paged_thd_split_choice
+    from .heuristics import _prefer_paged_d256_lpt, nonpaged_thd_split_choice, paged_d256_prefix_launch, paged_thd_split_choice
 
     if facts.device_cc != (10, 7):
         return TRAIL
@@ -1313,30 +1313,6 @@ def _place_sm107_f16(caps: Capabilities, facts) -> str:
             if _sm107_dense_chunk(facts):
                 return LEAD
     if _sm107_paged_gqa_prefill(facts):
-        return LEAD
-    # The shared paged pipeline also benefits from GQA packing without a
-    # split. Large-batch short queries recover unused Q rows without partials.
-    # Smaller GPU-only gains do not reliably repay the host submission cost;
-    # leave full/long-Q placement unchanged. Reuse the packing preference.
-    if (
-        facts.has_paged_kv
-        and not facts.shape_overrides
-        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
-        and 8 <= facts.b <= 64
-        and 4 <= facts.h_q <= 64
-        and facts.h_kv > 0
-        and 64 <= facts.s_q <= 128
-        and 2048 <= facts.s_kv <= 32768
-        and facts.page_size == 16
-        and facts.bottom_right
-        and facts.window_left is None
-        and not facts.has_sink
-        and not facts.right_band_widening
-        and facts.k_t is not None
-        and facts.k_t.get_stride()[2] < facts.k_t.get_stride()[1]
-        and facts.h_q // facts.h_kv in (4, 8)  # the measured groups; GQA16 packs by default now but was not timed at Q 64-128
-        and _prefer_thd_pack_gqa(caps, facts)
-    ):
         return LEAD
     return TRAIL
 

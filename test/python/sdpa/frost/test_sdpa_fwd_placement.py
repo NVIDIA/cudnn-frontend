@@ -603,11 +603,10 @@ def test_sm107_sink_decode_shard_stays_inside_its_configured_domain(monkeypatch,
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("group, expected", [(8, placement.LEAD), (16, placement.TRAIL)], ids=["gqa8", "gqa16"])
-def test_sm107_paged_packed_prefill_shard_keeps_its_measured_groups(group, expected):
-    """The paged packed-GQA prefill shard (Q 64-128, page 16, no sink) was timed on GQA 4 / 8; GQA16 now packs by default
-    on cc 10.7 paged THD (issue #1472's paged table) but the shard keeps the backend first there. An exact bf16 graph is
-    answered first by study sm107_thd_prefill_20261111, which leads both groups."""
+@pytest.mark.parametrize("group", [8, 16], ids=["gqa8", "gqa16"])
+def test_sm107_paged_packed_prefill_follows_its_study(group):
+    """Paged packed-GQA prefill on cc 10.7 (Q 128, page 16, no sink) is answered by study sm107_thd_prefill_20261111, which leads
+    both groups."""
     from types import SimpleNamespace
 
     from cudnn.sdpa import placement_table
@@ -629,7 +628,6 @@ def test_sm107_paged_packed_prefill_shard_keeps_its_measured_groups(group, expec
         device_cc=(10, 7),
         device_sm_count=216,
     )
-    assert placement._place_sm107_f16(spec.capabilities, facts) == expected
     assert placement.place(spec, facts) == placement.LEAD
     assert placement_table.matched_entry(spec.name, facts).study == "sm107_thd_prefill_20261111"
 
