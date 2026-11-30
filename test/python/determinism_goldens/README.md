@@ -10301,6 +10301,8 @@ CUDA 13.2. Import paths were verified against the fix checkout.
   cases use one CTA per SM, below the control's three-CTA geometry; this is
   limited rate evidence. Racecheck and the per-reader dependency are the
   ordering checks.
+- The two plain and two block-scale MoE suites plus template parity passed:
+  1287 passed, 720 skipped, 33 warnings in 736.52 s with four workers.
 
 Commands from the repository root, with source imports and cuDNN configured:
 
@@ -10309,8 +10311,22 @@ python -m pytest test/python/gemm/frost/test_moe_grouped_matmul_fwd_swiglu.py::t
 compute-sanitizer --tool racecheck --report-api-errors no --target-processes all --error-exitcode 86 \
   python -m pytest test/python/gemm/frost/test_moe_grouped_matmul_fwd.py::test_moe_swap_ab_plain_swiglu \
   test/python/gemm/frost/test_moe_grouped_matmul_fwd_swiglu.py::test_dual_moe_grouped_matmul_fwd_swiglu_exact_case -q
+python -m pytest test/python/gemm/frost/test_moe_grouped_matmul_fwd.py \
+  test/python/gemm/frost/test_moe_grouped_matmul_fwd_swiglu.py \
+  test/python/gemm/frost/test_moe_grouped_block_scale_matmul_fwd.py \
+  test/python/gemm/frost/test_moe_grouped_block_scale_matmul_fwd_swiglu.py \
+  test/python/gemm/frost/test_template_epilogue_parity.py -n 4 --dist loadfile -q
 ```
 
+Native SM107 job [579417180](https://gitlab-master.nvidia.com/cudnn/cudnn_frontend/-/jobs/579417180)
+passed all six selected cases in 18.08 s: both original swap-AB cases and
+the four new replay checks. Each replay case completed 3000 warm and 3000
+poisoned launches with zero byte differences; the unsafe control failed
+200/200. This used 16 workers across four SM107 GPUs (212 SMs each),
+CuTe DSL 4.8.0, CUDA 13.4, cuDNN 9.29 and Torch
+2.15.0a0+875d815502.nv26.10. The run reused the ARM64 bindings wheel from
+job 578522896 and overlaid the changed Python sources from the checkout.
+All 13 kernel/test files match the fix PR by AST.
+
 Forward BF16 SwiGLU is the measured determinism scope. This graph path has
-no backward entry. SM103, SM107 and SM120 execution remain unverified by
-these local results. Native SM107 validation is pending in pipeline 86685237.
+no backward entry. SM103 and SM120 native execution remain unverified.
