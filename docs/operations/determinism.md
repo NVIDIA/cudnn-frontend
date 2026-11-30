@@ -65,12 +65,18 @@ under `cudnn.gemm`) is a direct-call step entry of the same kind.
 The block-sparse attention (BSA) APIs `block_sparse_attention_forward`,
 `block_sparse_attention_backward` and `block_sparse_attention_backward_metadata`
 are in `cudnn.ops`; their rows cover the blk64 kernels (`sparse_block_size=64`).
+`MoeEp` (expert-parallel MoE, `cudnn.MoeEp`) has an inference entry (`__call__`)
+and stateless training entries (`training_forward`, `training_backward`,
+`training_wgrad`).
 The required settings below apply to this table. The `pygraph.custom_reduction`
 rows describe only the named reducer bodies and consumed graph outputs, not
 arbitrary user callbacks.
 
 | API | Direction | Datatype | SM90 (Hopper) | SM100/103 | SM107 (Rubin) |
 | --- | --- | --- | --- | --- | --- |
+| `pygraph.matmul` with numerical note `BATCH_INVARIANT`, optional column bias | fprop | BF16 inputs and output, FP32 accumulation | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
+| Scaled `pygraph.matmul` with numerical note `BATCH_INVARIANT` | fprop | Per-tensor E4M3/E5M2, groupwise E4M3, MXFP8, NVFP4, MXFP4, MXFP8 × MXFP4. FP16/BF16 output | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
+| `pygraph.rmsnorm` with numerical note `BATCH_INVARIANT` | fprop | FP32, FP16 or BF16 input, scale and output; FP32 arithmetic and inverse RMS | Unsupported | Supported on SM100 and SM103 for the tested configurations | Supported for the tested configurations |
 | `Conv3dRawSm100`, `Conv3dRmsNormSiluSm100`, `Conv3dRmsNormSiluPadSm100`, `Conv3dBiasResidualPadSm100`, `CausalConv3dWithCacheSm100` and their wrappers | fprop | BF16; FP32 with `allow_tf32=True` | Unsupported | Supported on SM100 | Unsupported |
 | `RmsNormSiluPadSm100` and its wrapper | fprop | BF16, FP32 | Unsupported | Supported on SM100 | Unsupported |
 | Cake `dsa_det_forward` / `dsa_det_backward` | fprop, bprop | BF16 | Unsupported | Unverified (SM100 repeatability and isolated-row bounds cases tested; general batch invariance and SM103 unverified) | Unverified |
@@ -82,7 +88,11 @@ arbitrary user callbacks.
 | `grouped_gemm_glu_hadamard_quant_wrapper_sm100`, `glu_layout="gate_then_up"` | fprop | NVFP4 E2M1/E4M3; BF16 saved C; BF16 or NVFP4 rowwise RHT | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Unsupported |
 | `grouped_gemm_glu_hadamard_quant_wrapper_sm100` (Torch); colwise RHT | fprop | NVFP4 E2M1 / E4M3; standard GEMM-blocked column scales; both GLU input layouts | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Unverified for interleaved input; gate/up unsupported |
 | `grouped_gemm_glu_hadamard_quant_jax_forward`, JAX shared wrapper; colwise RHT | fprop | NVFP4 E2M1 / E4M3; standard GEMM-blocked column scales | Unsupported | SM100 replay verified; batch invariance and SM103 unverified; gate/up unsupported | Unverified for interleaved input; gate/up unsupported |
-| `kimi_delta_attention` (KDA) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
+| `kimi_delta_attention` (KDA) | fprop, bprop | FP16 | Unverified | Supported | Supported |
+| `kimi_delta_attention` (KDA) | fprop, bprop | BF16 | Supported for the CUDA K=V=128 path below | Supported | Supported |
+| `kimi_delta_attention_summary` | state / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
+| `kimi_delta_attention_summary_bwd` | state-gradient / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
+| KDA reverse summary, G-only request on SM90 | reverse state G only | BF16 ordinary-backward scan, FP32 output | Supported | Unsupported | Unsupported |
 | `gated_delta_product` (GDP) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `use_qk_l2norm_in_kernel`, at the default `qk_l2norm_eps` and at a custom one | fprop, bprop | BF16 | Unverified | Supported | Supported |
 | `gated_delta_net` (GDN) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
@@ -91,6 +101,10 @@ arbitrary user callbacks.
 | `GdnVerifyFused` (fused GDN MTP-verify step) | fprop (inference step) | BF16 in; FP8 E4M3 and BF16 out; FP32 state | Unsupported | Replay only | Replay only |
 | `cudnn.ops.causal_conv1d_update`, width four | fprop (inference step) | FP16 inputs, output, and state with FP32 accumulation | Supported (GH200, tested configurations) | Unverified | Unsupported |
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
+| `MoeEp.__call__` (expert-parallel MoE inference) | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
+| `MoeEp.training_forward` | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
+| `MoeEp.training_backward` | bprop | MXFP8 compute; FP32 dprob | Unsupported | Unsupported | Unverified |
+| `MoeEp.training_wgrad` | wgrad | MXFP8 operands; BF16 or FP32 dW | Unsupported | Unsupported | Supported (replay, expert invariance and warm stress; no golden) |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -105,8 +119,8 @@ arbitrary user callbacks.
 | `simplified_sparse_attention_forward_jax` | bprop | BF16 Q/K/V and indexer gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
 | `dense_indexer_kl_forward`, `use_kf=False` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unverified | SM100: Replay only; SM103: Replay only | Unverified |
 | `dense_indexer_kl_forward`, `use_kf=True` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
-| `qsa_forward` | fprop | BF16 | Unverified | Replay only | Replay only |
-| `qsa_backward`, `qsa_indexed_backward` | bprop | BF16 | Unverified | Replay only | Replay only |
+| `qsa_forward` | fprop | BF16, FP16 | Unverified | Replay only | Replay only |
+| `qsa_backward`, `qsa_indexed_backward` | bprop | BF16, FP16 | Unverified | Replay only | Replay only |
 | `CSA.csa_compressor_forward_wrapper` | fprop | BF16 output; FP32 APE | Unverified | Replay only | Unverified |
 | `CSA.csa_compressor_backward_wrapper` (`deterministic=True`) | bprop | BF16 dKV/dScore; FP32 dAPE | Unverified | Supported | Unverified |
 | `CSA.csa_compressor_backward_wrapper` (default atomic dAPE) | bprop | BF16 dKV/dScore; FP32 dAPE | Not guaranteed | Not guaranteed | Not guaranteed |
@@ -133,6 +147,7 @@ arbitrary user callbacks.
 | `pygraph.custom_reduction` with a direct FLOAT ADD body (sum output) | fprop | FP32 | Unverified | Supported (SM100, tested configurations); SM103 unverified | Unverified |
 | FROST SM90 three-WG D512 dense-Q split forward (standalone and fixed-body qualification; fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST native D128/D256 dense-Q forward on the D512 body (64 x 64 tile; standalone qualification, fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unverified | Unverified |
+| FROST SM90 D512 body with additive bias (engine 20540; dense, unsplit, unpacked; 64 x 64 tile) | fprop | matching FP16/BF16 Q/K/V/O; bias in FP32 or the Q/K/V dtype; FP32 Stats | Supported (tested D128 and D256 configurations; D512 unverified) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM107 D256 swap-AB decode, 64-column tile (fixed packing and split count) | fprop only | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this tile | Unsupported for this tile | Unverified after output-store register fix; replay and batch checks added |
 | `pygraph.sdpa`, FROST SM90 native D64 owner (dense, unpadded, unsplit, unpacked; fixed scheduler; O and FP32 Stats) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested noncausal and top-left causal configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM90 dedicated D128 owner (exact dense D128, 128 x 128 tile; unpadded, unsplit, unpacked, no sink or window) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unsupported | Unsupported |
@@ -374,11 +389,38 @@ for replay, batch-invariance, and stress-test results.
   bitwise equal to a host `tanh`. Other activations and SM107 are not covered
   by this row.
 
+- SM90 KDA summaries: pin `kda_summary_hopper_cuda`; K=V=128, equal head
+  counts, caller-normalized Q/K, FP32 log gates and activated FP32 beta/state.
+  The direct FP32 recurrence has no cross-sequence reduction and supports
+  `batch_invariant=True`, including empty spans and changed THD packing.
+  Its 16-token shared-memory staging preserves recurrence order; measured
+  outputs retain the original FP32 goldens without regeneration. There is
+  no global scratch buffer or data-dependent compilation. Physical wide
+  token strides, near-zero/strong/mixed gates and changed-gate replay are covered.
+  Both H/G and transition are covered. These non-differentiable summary APIs
+  do not provide dQ/dK/dV/dG/dBeta or a backward context; this qualification
+  does not establish determinism of the ordinary SM90 KDA apply kernels.
+
+- A KDA backward summary that requests G without transition automatically
+  prefers the state-only SM90 plan for packed K=V=128 BF16 inputs, equal head
+  counts, int32 offsets, `batch_invariant=True`, and no seed/context output.
+  Its output bytes match the ordinary Hopper KDA backward's
+  `d_initial_state`; this is intentionally the ordinary mixed-precision scan
+  rather than the direct FP32 summary recurrence. The unseeded specialization
+  initializes its seed in registers, so the public graph workspace is exactly
+  the reverse-scan scratch and contains no caller-owned final-state row. Four fixed-input replays,
+  changed-neighbor packing,
+  duplicated/empty sequences, poisoned caller workspace, changed-input CUDA
+  Graph replay, and fresh-address rebinding retain identical bytes. The plan
+  does not provide a forward summary, a transition, a seeded state gradient,
+  cu64 offsets, or token gradients. Those forms fall through to another
+  summary provider rather than changing the public G-only contract.
 - Phase 1 dense indexer KL: no deterministic mode. The chunked PyTorch path
   repeats on SM100 but changes loss or saved FP32 gradient bytes when packed
   rows move. The fused CuTe path also changes scalar loss and saved gradient
-  bytes across runs through atomic reductions. Only indexer Q/K receive
-  gradients; the teacher stays frozen. Tiny single-row goldens do not qualify
+  bytes across runs through atomic reductions, including forward loss replay
+  on SM103. Only indexer Q/K receive gradients; the teacher stays frozen.
+  Tiny single-row goldens do not qualify
   larger reductions. CPU and other GPUs are not qualified for determinism.
 
 - Simplified sparse attention (PyTorch and JAX): no deterministic mode. The SM100 forward
@@ -478,6 +520,13 @@ for replay, batch-invariance, and stress-test results.
   launches the first candidate and records nothing. The cuTile engine is not on this page's table: per-candidate replay and
   the hooks are verified on cc 10.3 by `test_la.py`'s determinism tests, batch
   invariance is not claimed.
+- SM90 KDA: select `plan_name="kda_hopper_cuda"` with `batch_invariant=True`.
+  The qualified path uses packed THD, K=V=128, BF16 Q/K/V and their gradients,
+  and FP32 activated log gates, beta, states and their gradients. Repeatability
+  and batch invariance include ragged/empty sequences and partial chunks,
+  with initial and final states enabled. Optional input normalization and
+  gate-activation modes, other head dimensions, and other SM90 providers
+  remain unverified. This does not promise equal bytes across architectures.
 - Fused GDN step entries (`GdnDecodeFused`, `GdnVerifyFused`): no determinism
   switch; every form the entry picks or a knob selects writes the one-CTA
   form's bytes, so the status holds under any knob and at every served
@@ -502,6 +551,28 @@ for replay, batch-invariance, and stress-test results.
   belong to one cc 10.3 runtime and one cc 10.7 runtime: on cc 10.0 the
   status rests on the replay and batch-invariance cells, and the golden
   comparison is not covered there. SM90 and SM120 are declined by type.
+- Expert-parallel MoE (`MoeEp`): no deterministic mode and no determinism
+  suite yet, so SM107 is unverified; SM90, SM100/103 and SM120 are declined by
+  the capability check. Known order-dependent reduction: training backward
+  adds per-tile dprob partials with FP32 atomics. Training forward and
+  backward route tokens in a fixed sequence; inference token communication
+  does not. The functionality tests check that the forward tuning fields write
+  the default tuning's output bytes, and that repeated calls do not
+  accumulate. Neither check qualifies replay or batch invariance.
+  `training_wgrad` is the exception: each output tile is reduced by one CTA
+  over its expert's whole padded segment, with no split-K and no atomics.
+  `test_moe_ep_wgrad.py` checks the following on raw bytes, also on a shape
+  that spans more than one wave of clusters and up to 16 K tiles per expert:
+  - replay with fresh outputs under concurrent work, for dense and discrete
+    destinations and for `accumulate=True` from the same starting value;
+  - that an expert's bytes survive new neighbors, reordering and duplication;
+  - that every output layout and storage form stores the same FP32
+    accumulator;
+  - a warm and poisoned stress against the grouped WGrad API's bytes.
+
+  `accumulate=True` adds to the destination once per element, so its bytes
+  also depend on the destination's prior contents. The bytes equal the
+  grouped WGrad API's on the same operands. No golden is recorded.
 - Attention gate + quantize decode step (`AttentionGateQuantDecode`): no
   determinism switch and no numerics knob. The kernel has no reduction, so a
   row's bytes are a function of its own operand values and of the scale: a
@@ -866,6 +937,21 @@ that cross tile boundaries, unsplit and fixed-split plans. O and FP32 Stats
 retain bytewise identity under replay, reordered/duplicated batches and changed
 neighbors on the qualified A100 runtime. THD PackGQA remains unsupported;
 this forward result does not establish a backward or cross-runtime guarantee.
+
+## SM90 D512-body additive-bias forward
+
+FP16/BF16 dense forward on the SM90 three-WG D512 body (engine 20540) with an
+FP32 or matching-input bias is repeatable and batch invariant for the tested
+D128 and D256 configurations, unmasked and top-left causal. O and FP32 Stats
+keep their bytes across fresh outputs, isolated, reordered and duplicated
+batches, changed neighbors and CUDA Graph replay on H200 (cc 9.0), with partial
+query and key tiles, a bias row pitch wider than S_kv and an empty row. The
+per-KV-tile bias refill passes sustained warm stress.
+
+This covers dense, unpaged, unsplit, unpacked forward. D512 with a bias, other
+runtimes and cross-GPU byte identity are unverified; bias backward is
+unsupported. The bias-free specializations of this body compile to identical
+PTX, so their earlier results are unchanged.
 
 ## SM120 D128 additive-bias forward
 
