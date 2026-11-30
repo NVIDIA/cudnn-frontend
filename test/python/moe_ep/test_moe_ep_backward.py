@@ -917,6 +917,58 @@ def test_resolve_mixed_cga_launch_matches_vendored_geometry(preferred, fallback_
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize(
+    "forward_tuning",
+    ({}, {"token_back_mode": "standalone_warps", "token_in_flag_batch": 8}),
+    ids=("default", "standalone-batched"),
+)
+def test_prepared_kernels_stay_on_integrated_upstream_modes(forward_tuning):
+    # The vendored kernels also offer modes MoeEP does not integrate
+    # (token_back_mode=None, non-interleaved gate/up). The frontend must never
+    # build them, and the kernel attributes and workspace regions it reads must
+    # survive an upstream sync.
+    from cudnn import MoeEpTuningConfig
+    from cudnn.moe_ep._megamoe_backend.mxfp8._backward_compile import (
+        prepare_backward_kernel,
+    )
+    from cudnn.moe_ep._megamoe_backend.mxfp8._compile import (
+        _COL_QUANT_SIZES_REGION,
+        _TOKEN_SRC_METADATA_REGION,
+        prepare_kernel,
+    )
+
+    device = _sm107_device()
+    resolved = _training_config(training_forward_tuning=MoeEpTuningConfig(**forward_tuning))
+    forward = prepare_kernel(
+        resolved,
+        Mxfp8KernelConfig.for_training_forward(resolved, launch_cluster_count=16),
+        device,
+        architecture=(10, 7),
+    )
+    backward = prepare_backward_kernel(
+        resolved,
+        Mxfp8KernelConfig.for_training_backward(resolved, launch_cluster_count=16),
+        device,
+        architecture=(10, 7),
+    )
+
+    assert forward.kernel.token_back_mode == forward_tuning.get("token_back_mode", "epi_warps")
+    assert backward.kernel.token_back_mode == "epi_warps"
+    for prepared in (forward, backward):
+        kernel = prepared.kernel
+        assert kernel.gate_up_interleaved is True
+        name = kernel.name()
+        assert "_gusplit" not in name and "_notb" not in name
+        assert prepared.pool_token_capacity == kernel.pool_token_capacity
+        assert kernel.token_comm.worst_case_sf_token_count > 0
+        assert kernel.get_workspace_sizes()
+        kernel._mega_device_workspace.region(_TOKEN_SRC_METADATA_REGION)
+    forward.kernel._mega_device_workspace.region(_COL_QUANT_SIZES_REGION)
+    with pytest.raises(KeyError):
+        backward.kernel._mega_device_workspace.region(backward.kernel.combine_row_pool_region)
+
+
+@pytest.mark.L0
 def test_resolve_mixed_cga_launch_rejects_unusable_occupancy():
     from cudnn.moe_ep._megamoe_backend.mxfp8._config import resolve_mixed_cga_launch
 

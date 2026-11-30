@@ -1938,3 +1938,38 @@ def test_nvshmem_uid_broadcast_uses_subgroup_root_global_rank(
     assert broadcast_args["tensor"].device.type == "cpu"
     assert init_args["rank"] == 0
     assert init_args["nranks"] == 2
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("module_name", "class_name"),
+    [
+        ("rubin.training.mega.fwd_glu.glu_mxfp8_mega_moe_kernel", "Sm107MegaMoEMxfp8GluKernel"),
+        ("rubin.training.mega.bwd_dglu.dglu_mxfp8_mega_moe_kernel", "Sm107MegaMoEMxfp8DgluKernel"),
+    ],
+)
+def test_vendored_mega_kernels_drain_token_back_writes(module_name, class_name):
+    # Local difference listed in cutedsl_src/VENDOR.md: token_back waits only
+    # until its bulk copies have read shared memory, so each warp that ran it
+    # must wait for the writes before the CTA tail barrier. An upstream sync
+    # that drops the overlay must fail here.
+    import importlib
+
+    from cudnn.moe_ep._megamoe_backend.mxfp8._cutedsl import (
+        require_rubin_cutedsl,
+    )
+
+    try:
+        require_rubin_cutedsl()
+    except RuntimeError as error:
+        pytest.skip(str(error))
+    module = importlib.import_module(f"cudnn.moe_ep._megamoe_backend.cutedsl_src.kernel_src.{module_name}")
+    kernel_class = getattr(module, class_name)
+
+    for hook in (
+        "token_comm_hook_dispatch_warp_body",
+        "token_comm_hook_token_back_warp_body",
+    ):
+        source = inspect.getsource(getattr(kernel_class, hook))
+        token_back = source.index("self.token_comm.token_back(")
+        assert "cute.arch.cp_async_bulk_wait_group(0)" in source[token_back:], hook
