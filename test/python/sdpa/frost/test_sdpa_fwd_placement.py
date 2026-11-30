@@ -1697,7 +1697,8 @@ def test_sm107_paged_unpacked_cga_tile_keys_apart(monkeypatch):
                 x = f(b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, s_q=hi - 61, max_total_seq_len_q=b * (hi - 61))
                 one_wave = pt.PAGED_UNPACKED_CLUSTER_CTAS * b * h_q <= sms
                 assert pt.class_key(spec.name, x)[4] == ("prefill_cga_tile" if one_wave else "prefill_cga_tile_waves"), (h_q, s_kv, b)
-                assert pt.matched_entry(spec.name, x).study == study
+                entry = pt.matched_entry(spec.name, x)  # past one wave the row's own rule trails; the class carries no entry
+                assert (entry.study == study) if one_wave else entry is None
                 assert placement.place(spec, x) == (placement.LEAD if one_wave else placement.TRAIL), (h_q, s_kv, b)
     assert pt.class_key(spec.name, f(s_q=lo, max_total_seq_len_q=lo))[4] == "prefill_one_q_tile"
     assert pt.class_key(spec.name, f(s_q=lo + 1, max_total_seq_len_q=lo + 1))[4] == "prefill_cga_tile"

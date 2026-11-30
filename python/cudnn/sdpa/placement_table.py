@@ -1299,18 +1299,6 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile", "paged", "causal_br", False, "mha", True): Entry(
         "always", None, "rubin_paged_unpacked_waves_20261128"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "gqa", False): Entry(
-        "never", None, "rubin_paged_unpacked_waves_20261128"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "gqa", True): Entry(
-        "never", None, "rubin_paged_unpacked_waves_20261128"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "mha", False): Entry(
-        "never", None, "rubin_paged_unpacked_waves_20261128"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "mha", True): Entry(
-        "never", None, "rubin_paged_unpacked_waves_20261128"
-    ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_one_q_tile", "paged", "causal_br", False, "gqa", False): Entry(
         "always", None, "rubin_paged_unpacked_waves_20261128"
     ),
