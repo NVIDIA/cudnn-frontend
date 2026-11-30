@@ -191,8 +191,8 @@ def _check_split_forward(splits, pack_gqa, dtype, group=4, d=512, graph_layout=N
 
 @pytest.mark.parametrize("splits,pack_gqa", [(3, False), (17, True)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_split_forward_determinism(splits, pack_gqa, dtype):
-    _check_split_forward(splits, pack_gqa, dtype)
+def test_split_forward_determinism(splits, pack_gqa, dtype, _group=4, _d=512):
+    _check_split_forward(splits, pack_gqa, dtype, group=_group, d=_d)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

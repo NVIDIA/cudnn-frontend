@@ -76,7 +76,7 @@ def mismatch(facts, knobs):
 
         # Unpacked, unsplit paged D64 also serves prefill.
         tuned = knobs is not None and (knobs.pack_gqa or (knobs.split_kv or 1) > 1)
-        if not facts.has_paged_kv or tuned:
+        if not facts.has_paged_kv or (tuned and not facts.thd):
             if facts.thd or facts.has_bias or not (facts.h_q > facts.h_kv and 0 < facts.s_q <= min(DECODE_SHAPED_MAX_S_Q, facts.s_kv)):
                 return "D64 three-WG decode requires short dense GQA queries within the KV length and no bias"
     if knobs is not None:
