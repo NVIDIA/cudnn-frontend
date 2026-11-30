@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import inspect
 import os
+from contextlib import nullcontext
 from typing import Any, Optional, Tuple
 
 from cuda.bindings import driver as cuda
 
 import cutlass
 
+from cudnn._torch_stream import device_context
 from cudnn.api_base import APIBase, TupleDict
 from cudnn.datatypes import _convert_to_cutlass_data_type
 from cudnn.tensor_adapter import (
@@ -26,6 +28,7 @@ from cudnn.tensor_adapter import (
     get_device,
     get_shape,
     get_strides,
+    is_torch_tensor,
 )
 
 from ._bf16_api import GroupedGemmBf16API, _validate_pointer_tensor
@@ -35,6 +38,18 @@ from ..canonical import b_nkl, check_canonical_contiguous
 from ..moe_utils import MoEWeightMode
 
 __all__ = ["GroupedGemmBf16API"]
+
+
+def _torch_device_index(tensor) -> Optional[int]:
+    """CUDA ordinal of a torch operand; None for other frameworks, which keep the current device."""
+    if is_torch_tensor(tensor) and tensor.is_cuda:
+        return tensor.device.index
+    return None
+
+
+def _device_scope(index: Optional[int]):
+    """Make GPU ``index`` current for the block and restore the caller's device after; no-op for None."""
+    return nullcontext() if index is None else device_context(index)
 
 
 class GroupedGemmSm100(APIBase):
@@ -71,8 +86,14 @@ class GroupedGemmSm100(APIBase):
         if acc_dtype is None:
             self._pending_init_kwargs["acc_dtype"] = cutlass.Float32
         self._implementation = None
+        # The capability check, compile and launch run on the operands' GPU, not the caller's current one.
+        self._device_index = _torch_device_index(sample_a)
 
     def check_support(self) -> bool:
+        with _device_scope(self._device_index):
+            return self._check_support()
+
+    def _check_support(self) -> bool:
         if self._implementation is None:
             self._implementation = GroupedGemmBf16API(arch=self._ARCH, **self._pending_init_kwargs)
             self._kernel = self._implementation._kernel
@@ -83,8 +104,12 @@ class GroupedGemmSm100(APIBase):
         return supported
 
     def compile(self) -> None:
+        with _device_scope(self._device_index):
+            self._compile()
+
+    def _compile(self) -> None:
         if self._implementation is None:
-            self.check_support()
+            self._check_support()
         if self._is_supported:
             self._implementation._is_supported = True
         self._implementation.compile()
@@ -107,19 +132,21 @@ class GroupedGemmSm100(APIBase):
     ) -> None:
         if self._implementation is None:
             raise RuntimeError("Kernel not compiled; call compile() first")
-        self._implementation.execute(
-            a_tensor=a_tensor,
-            c_tensor=c_tensor,
-            d_tensor=d_tensor,
-            padded_offsets=padded_offsets,
-            alpha_tensor=alpha_tensor,
-            b_tensor=b_tensor,
-            b_ptrs=b_ptrs,
-            bias_tensor=bias_tensor,
-            prob_tensor=prob_tensor,
-            current_stream=current_stream,
-            _workspace=_workspace,
-        )
+        # Also makes the default stream (current_stream=None) the operands' GPU's current stream.
+        with _device_scope(self._device_index):
+            self._implementation.execute(
+                a_tensor=a_tensor,
+                c_tensor=c_tensor,
+                d_tensor=d_tensor,
+                padded_offsets=padded_offsets,
+                alpha_tensor=alpha_tensor,
+                b_tensor=b_tensor,
+                b_ptrs=b_ptrs,
+                bias_tensor=bias_tensor,
+                prob_tensor=prob_tensor,
+                current_stream=current_stream,
+                _workspace=_workspace,
+            )
         self._is_supported = self._implementation._is_supported
         self._compiled_kernel = self._implementation._compiled_kernel
 
@@ -258,7 +285,7 @@ def _normalize_call(
         raise ValueError(f"m_aligned must be 256, got {m_aligned}")
     if not cuda_is_available():
         raise RuntimeError("CUDA is not available")
-    major, minor = get_compute_capability()
+    major, minor = get_compute_capability(_torch_device_index(a_tensor))
     compute_capability = major * 10 + minor
     if arch == "sm90":
         if not has_wgmma(major):

@@ -342,7 +342,8 @@ class GroupedGemmBf16API(APIBase):
 
         if not cuda_is_available():
             raise RuntimeError("CUDA is not available")
-        major, minor = get_compute_capability()
+        # Query the operands' GPU; other frameworks keep the current device.
+        major, minor = get_compute_capability(self.a_desc.device.index if self._framework == "torch" else None)
         compute_capability = major * 10 + minor
         if self._is_sm90:
             if not has_wgmma(major):
