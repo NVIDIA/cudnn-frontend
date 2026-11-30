@@ -2146,31 +2146,47 @@ def test_sm100_quant_windowed_squares_follow_their_study(monkeypatch, mxfp8):
     assert place(d_qk=192, d_v=128) == placement.TRAIL
 
 
+_FP8_PAGED_DECODE = dict(b=8, h_q=32, h_kv=8, s_q=4, s_kv=16384, causal=True, bottom_right=True, has_paged_kv=True, padded=True, page_size=16)
+
+
 @pytest.mark.L0
-def test_sm107_fp8_paged_d512_decode_leads():
-    """cc 10.7 per-tensor FP8 paged D512 decode / MTP over E4M3 page pools with a dense Q (#2374) leads: FROST 0.001-0.89 of
-    the backend at s_q 2-16 and the only plan for one row (module docstring). Before the arm every paged graph trailed."""
+def test_sm107_fp8_paged_decode_leads():
+    """cc 10.7 per-tensor FP8 decode / MTP over E4M3 page pools with a dense Q (module docstring): one cell per class, the d128
+    batch bound read from the module, and the domain edges."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107_fp8")
-    base = dict(b=128, h_q=128, h_kv=1, s_q=2, s_kv=65536, d_qk=512, d_v=512, causal=True, bottom_right=True, has_paged_kv=True, padded=True)
-    base.update(page_size=64, device_cc=(10, 7), device_sm_count=208)
+    base = dict(_FP8_PAGED_DECODE, d_qk=128, d_v=128, device_cc=(10, 7))
 
     def place(**over):
         return placement.place(spec, _facts(**{**base, **_SM107_FP8_QUANT, "dtype_o": cudnn.data_type.FP8_E4M3, **over}))
 
-    assert place() == placement.LEAD
-    assert place(b=1, h_q=16, s_q=16, s_kv=1024, page_size=16) == placement.LEAD  # 0.89, the closest cell
-    assert place(s_q=1, causal=False, bottom_right=False) == placement.LEAD  # no backend plan
-    assert place(h_q=32, h_kv=4, b=1, s_q=16, s_kv=2048) == placement.LEAD
-    assert place(padded=False) == placement.TRAIL  # paged without per-request lengths not measured
-    assert place(thd=True, max_total_seq_len_q=256) == placement.TRAIL  # THD Q not measured
-    assert place(causal=False, bottom_right=False) == placement.TRAIL  # mask-free MTP not measured
-    assert place(window_left=128) == placement.TRAIL
-    assert place(h_kv=128) == placement.TRAIL  # MHA not measured
-    assert place(d_qk=256, d_v=256) == placement.TRAIL  # only D512 measured paged
-    assert place(dtype_o=cudnn.data_type.BFLOAT16) == placement.TRAIL
-    assert place(s_q=17) == placement.TRAIL  # past the decode-shaped rows
+    assert place(d_qk=256, d_v=256, h_q=40) == placement.LEAD  # d256, unpacked too
+    assert place(d_qk=64, d_v=64, s_q=1, causal=False, bottom_right=False) == placement.LEAD  # d64 packed GQA
+    assert place(d_qk=64, d_v=64, h_q=40) == placement.TRAIL  # d64 unpacked
+    assert place(window_left=511) == placement.LEAD  # d128 packed GQA, s_q > 1
+    assert place(s_q=1, causal=False, bottom_right=False) == placement.TRAIL  # d128 S_q 1
+    assert place(h_q=40) == placement.TRAIL  # d128 unpacked
+    assert place(h_q=8) == placement.TRAIL  # MHA
+    units = [place(b=b, h_kv=8) for b in (1, placement.SM107_FP8_PAGED_D128_MAX_UNITS // 8, placement.SM107_FP8_PAGED_D128_MAX_UNITS // 8 + 1, 128)]
+    assert units == [placement.LEAD, placement.LEAD, placement.TRAIL, placement.TRAIL]
+    wide = dict(b=128, h_q=128, h_kv=1, s_q=2, s_kv=65536, d_qk=512, d_v=512, page_size=64)
+    assert place(**wide) == placement.LEAD  # d512 GQA
+    assert place(**{**wide, "window_left": 128}) == placement.TRAIL
+    # outside the measured domain
+    for over in (dict(padded=False), dict(thd=True, max_total_seq_len_q=256), dict(causal=False, bottom_right=False), dict(has_sink=True)):
+        assert place(**over) == placement.TRAIL, over
+    assert place(s_q=placement.DECODE_SHAPED_MAX_S_Q + 1) == placement.TRAIL
+
+
+@pytest.mark.L0
+def test_sm120_fp8_paged_decode_leads():
+    """cc 12.0 per-tensor FP8 decode / MTP over E4M3 page pools with a dense Q leads at every group (module docstring)."""
+    paged = dict(_FP8_PAGED_DECODE, dtype_o=cudnn.data_type.FP8_E4M3)
+    assert _place_sm120(_SM120_FP8, **paged) == placement.LEAD
+    assert _place_sm120(_SM120_FP8, **{**paged, "d_qk": 64, "d_v": 64, "h_q": 40, "s_q": 1, "causal": False, "bottom_right": False}) == placement.LEAD
+    for over in (dict(has_sink=True), dict(thd=True), dict(s_q=placement.DECODE_SHAPED_MAX_S_Q + 1)):
+        assert _place_sm120(_SM120_FP8, **{**paged, **over}) == placement.TRAIL
 
 
 @pytest.mark.L0
