@@ -205,7 +205,7 @@ found it, when the path also cost ~68 us per eager submission). #1425 removed th
 as tile-aligned graphs); the bound stays until split-KV rides the path and the hold-out is re-fit.
 
 SM100 quantized windowed squares (``_sm100_quant_window_square_leads``; study sm100_quant_window_square_20261130, B200 at
-1000 W, cuDNN 9.24.0.43, the training harness's forward): cc 10.0 dense causal squares with a left window of 128-4096 keys,
+1000 W, cuDNN 9.24.0.43, the training harness's forward): dense causal squares with a left window of 128-4096 keys,
 S >= max(1000, 2 x window), per-tensor FP8 (E4M3 O) or MXFP8 (BF16 O), d64 / d128, h_q <= 128. The class is the row's own GQA
 packing (MHA, whole group packed, unpacked). Fitted on 220 train cells, the shipped classes passed a 66-cell holdout at new heads
 and windows, scored once:
@@ -216,7 +216,9 @@ and windows, scored once:
 - MXFP8 d128 packed GQA, from a tile floor (0.683, worst 1.010).
 
 d128 MHA and unpacked d128 GQA failed (holdout worst 1.09-1.28) and keep the backend, as do squares without a window (0.96-1.05
-on 9.24.0.43) and cc 10.3.
+on 9.24.0.43). On cc 10.3 the same rules were scored once on all 286 cells on a B300 (study sm103_quant_window_transfer_20261130):
+every shipped class passed (0.645-0.734 of the default, worst 1.100), and the GB300 nightly's gpt-oss rows gate them. FP8 d64 MHA
+failed that gate (1.012-1.023 against the nightly's backend) and leads on cc 10.0 only; MXFP8 d64 MHA passed it (0.907-0.921).
 
 SM107 half uses the shared paged/nonpaged native THD split selectors and the
 measured packed-GQA paged prefill contract. Selected native splits retain
@@ -1441,11 +1443,12 @@ def _sm100_fp8_decode_gap(caps: Capabilities, facts) -> Optional[str]:
 
 
 def _sm100_quant_window_square_leads(caps: Capabilities, facts, mxfp8: bool) -> bool:
-    """Study sm100_quant_window_square_20261130 (module docstring, "SM100 quantized windowed squares"): whether FROST leads a cc 10.0
-    dense causal square with a left window, per-tensor FP8 (E4M3 in and out) or MXFP8 (BF16 O), at d64 / d128. The class is the
-    row's own GQA packing: MHA, the whole group packed, or unpacked. Classes without a shipped rule, and graphs outside the measured
-    box, return False and keep the backend."""
-    if facts.device_cc != (10, 0) or facts.thd or facts.has_paged_kv or facts.padded or facts.window_left is None or not facts.causal:
+    """Studies sm100_quant_window_square_20261130 and sm103_quant_window_transfer_20261130 (module docstring, "SM100 quantized
+    windowed squares"): whether FROST leads a cc 10.0 / 10.3 dense causal square with a left window, per-tensor FP8 (E4M3 in and out)
+    or MXFP8 (BF16 O), at d64 / d128. The class is the row's own GQA packing: MHA, the whole group packed, or unpacked. Classes without
+    a shipped rule, and graphs outside the measured box, return False and keep the backend."""
+    cc = tuple(facts.device_cc or ())
+    if cc not in ((10, 0), (10, 3)) or facts.thd or facts.has_paged_kv or facts.padded or facts.window_left is None or not facts.causal:
         return False
     if facts.has_sink or facts.right_band_widening or facts.o_block_scale or facts.has_epilogue_gate or facts.has_bias or facts.has_dropout:
         return False
@@ -1468,7 +1471,9 @@ def _sm100_quant_window_square_leads(caps: Capabilities, facts, mxfp8: bool) -> 
     packed = group > 1 and _pack_gqa_group(caps, facts, 128, _pack_gqa_eligible(caps, facts, 128)) == group
     if facts.d_qk == 64:
         if group == 1:
-            return log2_work(facts) >= SM100_MXFP8_WINDOW_D64_MHA_MIN_COST if mxfp8 else log2_kv(facts) <= SM100_FP8_WINDOW_D64_MHA_MAX_KV
+            if mxfp8:
+                return log2_work(facts) >= SM100_MXFP8_WINDOW_D64_MHA_MIN_COST
+            return cc == (10, 0) and log2_kv(facts) <= SM100_FP8_WINDOW_D64_MHA_MAX_KV  # cc 10.3 failed the GB300 nightly
         if mxfp8:
             return not packed  # the MXFP8 d64 row packs no group; a packed class was never measured
         return packed or log2_tiles(facts) <= SM100_FP8_WINDOW_D64_UNPACKED_MAX_TILES

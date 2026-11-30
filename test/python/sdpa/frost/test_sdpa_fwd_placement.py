@@ -2088,10 +2088,11 @@ def test_sm100_fp8_d512_mtp_leads_outside_its_small_work_floor():
 @pytest.mark.L0
 @pytest.mark.parametrize("mxfp8", [False, True], ids=["fp8", "mxfp8"])
 def test_sm100_quant_windowed_squares_follow_their_study(monkeypatch, mxfp8):
-    """Study sm100_quant_window_square_20261130 (module docstring, "SM100 quantized windowed squares"): cc 10.0 dense causal FP8 /
-    MXFP8 squares with a 128-4096 key window lead in the classes that passed (d64 of every packing, d128 packed GQA), monotone in
-    each class's bound; d128 MHA and unpacked GQA, cc 10.3 and graphs outside the measured box keep the backend. The MXFP8 owners,
-    trail-only elsewhere, rank ahead of the backend's block there."""
+    """Studies sm100_quant_window_square_20261130 and sm103_quant_window_transfer_20261130 (module docstring, "SM100 quantized
+    windowed squares"): dense causal FP8 / MXFP8 squares with a 128-4096 key window lead in the classes that passed (d64 of every
+    packing, d128 packed GQA), monotone in each class's bound, on cc 10.0 and 10.3 except FP8 d64 MHA on cc 10.3; d128 MHA and
+    unpacked GQA and graphs outside the measured box keep the backend. The MXFP8 owners, trail-only elsewhere, rank ahead of the
+    backend's block there."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     specs = {s.name: s for s in ENGINE_SPECS}
@@ -2131,8 +2132,11 @@ def test_sm100_quant_windowed_squares_follow_their_study(monkeypatch, mxfp8):
     # failed holdouts: d128 MHA and unpacked d128 GQA
     assert place(d_qk=128, d_v=128, b=8, s_q=8192, s_kv=8192) == placement.TRAIL
     assert place(d_qk=128, d_v=128, b=8, h_q=36, h_kv=6, s_q=8192, s_kv=8192) == placement.TRAIL
+    # cc 10.3: the same classes, except FP8 d64 MHA (failed the GB300 nightly)
+    assert place(device_cc=(10, 3)) == (placement.LEAD if mxfp8 else placement.TRAIL)
+    assert place(device_cc=(10, 3), h_q=64, h_kv=8) == placement.LEAD
     # outside the measured box
-    assert place(device_cc=(10, 3)) == placement.TRAIL
+    assert place(device_cc=(9, 0)) == placement.TRAIL
     assert place(window_left=None) == placement.TRAIL
     assert place(window_left=8191, s_q=32768, s_kv=32768) == placement.TRAIL  # wider than 4096 keys
     assert place(window_left=1535) == placement.TRAIL  # S below twice the window
