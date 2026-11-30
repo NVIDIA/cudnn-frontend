@@ -1518,12 +1518,20 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     # study sm80_train_fwd_gaps_pcie_20261123 (A100 80GB PCIe; the training harness's forward, recorded facts): equal-length THD d256
     # and ragged THD MHA lead from a floor, and dense d512 sliding-window prefill leads (GQA off the tile from a cost floor). Equal-length
-    # THD d128 and ragged d128 GQA keep the hand rule; ragged d256 GQA keeps the entries above.
+    # THD d128 keeps the hand rule; ragged THD d128 GQA is sm80_thd_ragged_d128_gqa_v2_20261130's; ragged d256 GQA keeps the entries above.
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "thd_ragged", "causal_br", False, "mha", False): Entry(
         "ge", 28.5, "sm80_train_fwd_gaps_pcie_20261123", "cost", ("ge", 8.5, "q")
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "thd_ragged", "causal_br", False, "mha", True): Entry(
         "ge", 7.5, "sm80_train_fwd_gaps_pcie_20261123", "tiles", ("ge", 7.006, "q")
+    ),
+    # study sm80_thd_ragged_d128_gqa_v2_20261130 (A100 80GB PCIe; the training harness's forward, recorded facts): ragged THD d128 GQA
+    # leads from a cost floor and a query-token floor on each tile side; the short launches below them keep the backend.
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "thd_ragged", "causal_br", False, "gqa", False): Entry(
+        "ge", 30.357, "sm80_thd_ragged_d128_gqa_v2_20261130", "cost", ("ge", 8.5, "q")
+    ),
+    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "thd_ragged", "causal_br", False, "gqa", True): Entry(
+        "ge", 27.598, "sm80_thd_ragged_d128_gqa_v2_20261130", "cost", ("ge", 7.006, "q")
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (256, 256), "prefill", "thd", "causal_br", False, "gqa", False): Entry(
         "ge", 6.292, "sm80_train_fwd_gaps_pcie_20261123", "tiles", ("ge", 7.5, "kv")
