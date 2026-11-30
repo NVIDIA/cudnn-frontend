@@ -55,7 +55,20 @@ def test_entries_are_well_formed_and_name_known_rows():
         row, cc, dtype, heads, phase, layout, mask, sink, group, kv_off_tile = key
         assert row in rows, key
         assert isinstance(cc, tuple) and len(cc) == 2 and dtype in ("bf16", "f16") and len(heads) == 2
-        assert phase.removesuffix("_det") in ("q1", "mtp", "verify", "prefill", "prefill_short_square", "prefill_short_q")
+        assert phase.removesuffix("_det") in (
+            "q1",
+            "mtp",
+            "mtp_long_kv",
+            "verify",
+            "prefill",
+            "prefill_short_square",
+            "prefill_short_q",
+            "prefill_short_q_long_kv",
+            "prefill_one_q_tile",
+            "prefill_cga_tile",
+            "prefill_cga_tile_waves",
+            "prefill_split",
+        )
         assert not phase.endswith("_det") or row in pt.DETERMINISTIC_KEYED_ROWS, key
         assert layout.removesuffix("_bounded") in ("dense", "paged", "thd", "thd_ragged")
         assert (
@@ -549,8 +562,8 @@ def test_sm80_paged_d256_single_row_decode_follows_its_study(s_kv):
 @pytest.mark.parametrize("s_kv", [131072, 131071], ids=["on_tile", "off_tile"])
 def test_sm80_paged_wide_head_verify_follows_its_study(s_kv):
     """Study sm80_paged_wide_verify_20261117 (A100): paged d192 x V128 speculative decode at s_q 2-16 leads (FROST 0.13-0.20 of the
-    backend). Its d512 / D576 verify twins are retired (a short-cache supplement lost 1.10-1.16x); windowed graphs and f16 are other
-    studies' or the hand rules'."""
+    backend). Its d512 / D576 verify twins are retired (a short-cache supplement lost 1.10-1.16x); windowed graphs are other studies' or
+    the hand rules'. f16 borrows the bf16 entry (f16_transfer_ampere_hopper_20261129)."""
     row = "sdpa_fwd_prefill_sm80"
 
     def spec(**over):
@@ -572,15 +585,70 @@ def test_sm80_paged_wide_head_verify_follows_its_study(s_kv):
         assert pt.matched_entry(row, spec(**over)).study == "sm80_paged_wide_verify_20261117", over
     other = pt.matched_entry(row, spec(d_qk=512, d_v=512, s_q=4))  # d512 MTP: not this study's class
     assert other is None or other.study != "sm80_paged_wide_verify_20261117"
-    assert pt.lookup(row, spec(dtype=cudnn.data_type.HALF)) is None
+    assert pt.matched_entry(row, spec(dtype=cudnn.data_type.HALF)) is pt.matched_entry(row, spec())
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("s_kv", [131072, 131073], ids=["on_tile", "off_tile"])
+def test_sm80_paged_d64_sink_verify_follows_its_study(s_kv):
+    """Study sm80_d64_verify_place_20261128 (A100): d64 paged verify (S_q 5-16) with a sink over the whole cache, which the row splits,
+    leads at every launch size. Without a sink it leads on the tile down to b 1 over a short cache (off the tile it keeps its own
+    entry), and a windowed sink graph keeps its own class."""
+    row = "sdpa_fwd_prefill_sm80"
+    study = "sm80_d64_verify_place_20261128"
+
+    def verify(**over):
+        base = dict(b=1, h_q=8, h_kv=1, s_q=8, s_kv=s_kv, d_qk=64, d_v=64, causal=True, bottom_right=True, has_sink=True)
+        base.update(device_cc=(8, 0), page_size=16, padded=True)
+        base.update(over)
+        return _facts(**base)
+
+    for b, h_q, h_kv, s_q in ((1, 8, 1, 5), (1, 64, 8, 16), (128, 64, 8, 8), (16, 40, 8, 12)):
+        f = verify(b=b, h_q=h_q, h_kv=h_kv, s_q=s_q)
+        assert pt.class_key(row, f)[4] == "verify"
+        assert pt.lookup(row, f) is True and pt.matched_entry(row, f).study == study, (b, h_q, h_kv, s_q)
+    on_tile = s_kv % 128 == 0
+    for over in (dict(has_sink=False), dict(has_sink=False, s_kv=4096 + s_kv % 128)):
+        assert pt.lookup(row, verify(**over)) is True, over
+        assert (pt.matched_entry(row, verify(**over)).study == study) == on_tile, over
+    windowed = pt.matched_entry(row, verify(window_left=128))
+    assert windowed is None or windowed.study != study
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("s_kv", [32768, 32769], ids=["on_tile", "off_tile"])
+def test_sm80_paged_d128_mha_mtp_follows_its_study(s_kv):
+    """Study sm80_d128_decode_place_20261128 (A100): d128 paged MHA MTP (S_q 2-4) leads small launches and keeps the backend for large
+    ones, on and off the tile. MHA and GQA decode (S_q 1) do not take its entries."""
+    row = "sdpa_fwd_prefill_sm80"
+    study = "sm80_d128_decode_place_20261128"
+
+    def gen(**over):
+        base = dict(b=1, h_q=32, h_kv=32, s_q=2, s_kv=s_kv, d_qk=128, d_v=128, causal=True, bottom_right=True)
+        base.update(device_cc=(8, 0), page_size=16, padded=True)
+        base.update(over)
+        return _facts(**base)
+
+    for b, h, s_q in ((1, 32, 2), (2, 40, 4), (4, 16, 3)):
+        f = gen(b=b, h_q=h, h_kv=h, s_q=s_q)
+        assert pt.class_key(row, f)[4] == "mtp" and pt.class_key(row, f)[8] == "mha"
+        assert pt.lookup(row, f) is True and pt.matched_entry(row, f).study == study, (b, h, s_q)
+    for b, h in ((8, 32), (64, 12), (128, 40)):
+        f = gen(b=b, h_q=h, h_kv=h, s_q=4)
+        assert pt.lookup(row, f) is False and pt.matched_entry(row, f).study == study, (b, h)
+    for h_q, h_kv in ((32, 32), (32, 8)):
+        decode = pt.matched_entry(row, gen(h_q=h_q, h_kv=h_kv, s_q=1, causal=False, bottom_right=False))
+        assert decode is None or decode.study != study
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("window_left", [None, 128], ids=["causal", "window"])
 @pytest.mark.parametrize("s_kv", [131072, 131071], ids=["on_tile", "off_tile"])
 def test_sm80_paged_d64_sink_mtp_follows_its_study(window_left, s_kv):
-    """Study sm80_paged_mtp_sink_20261117 (A100, gpt-oss's paged generation graph): d64 sink MTP rows lead once enough tiles are in
-    flight and keep the backend at b 1; f16 and another part keep the hand rules (no sink: sm80_gen_gaps_20261117)."""
+    """Study sm80_paged_mtp_sink_20261117 (A100, gpt-oss's paged generation graph): windowed d64 sink MTP rows lead once enough tiles
+    are in flight and keep the backend at b 1. Over the whole cache the row splits these graphs and they lead at every launch size
+    (study sm80_sink_split_20261128). f16 borrows the bf16 entries (f16_transfer_ampere_hopper_20261129) and cc 8.6 the cc 8.0 ones
+    (sm86_part_transfer_20261129); no sink: sm80_gen_gaps_20261117."""
     row = "sdpa_fwd_prefill_sm80"
 
     def mtp(**over):
@@ -589,14 +657,15 @@ def test_sm80_paged_d64_sink_mtp_follows_its_study(window_left, s_kv):
         base.update(over)
         return _facts(**base)
 
+    study = "sm80_paged_mtp_sink_20261117" if window_left is not None else "sm80_sink_split_20261128"
     for b in (8, 128):
         assert pt.lookup(row, mtp(b=b)) is True, b
-        assert pt.matched_entry(row, mtp(b=b)).study == "sm80_paged_mtp_sink_20261117"
-    assert pt.lookup(row, mtp(b=1, h_q=8, h_kv=1)) is False
-    assert pt.matched_entry(row, mtp(b=1, h_q=8, h_kv=1)).study == "sm80_paged_mtp_sink_20261117"
+        assert pt.matched_entry(row, mtp(b=b)).study == study
+    assert pt.lookup(row, mtp(b=1, h_q=8, h_kv=1)) is (window_left is None)
+    assert pt.matched_entry(row, mtp(b=1, h_q=8, h_kv=1)).study == study
     assert pt.matched_entry(row, mtp(has_sink=False)).study == "sm80_gen_gaps_20261117"  # no sink: the generation-gaps study
-    assert pt.lookup(row, mtp(dtype=cudnn.data_type.HALF)) is None
-    assert pt.lookup(row, mtp(device_cc=(8, 6))) is None
+    assert pt.matched_entry(row, mtp(dtype=cudnn.data_type.HALF)).study == study
+    assert pt.matched_entry(row, mtp(device_cc=(8, 6))).study == study
 
 
 @pytest.mark.L0
@@ -668,7 +737,9 @@ def test_sm80_generation_gaps_follow_their_study(s_kv):
     )
     for over in leads:
         on_tile_d64_sink = over == dict(has_sink=True) and s_kv % 128 == 0
+        on_tile_d64_verify = over == dict(s_q=8) and s_kv % 128 == 0  # refit by sm80_d64_verify_place_20261128
         expected = "sm80_paged_d64_ontile_pcie_20261118" if on_tile_d64_sink else study
+        expected = "sm80_d64_verify_place_20261128" if on_tile_d64_verify else expected
         assert pt.matched_entry(row, f(**over)).study == expected, over
         assert pt.lookup(row, f(**over)) is True, over
     assert pt.matched_entry(row, f(s_q=1, window_left=2047)).study == "sm80_paged_window_decode_pcie_20261118"
@@ -788,7 +859,7 @@ def test_sm80_paged_d256_window_prefill_follows_its_study(s_kv):
 def test_sm80_training_thd_and_d512_window_prefill_follow_their_study(off_tile):
     """sm80_train_fwd_gaps_pcie_20261123 (A100 80GB PCIe): the training harness's equal-length THD d256, ragged THD MHA and dense d512
     sliding-window prefill are owned by the study on both tile sides, and FROST's lead never shrinks as the grid widens. Equal-length THD
-    d128 and ragged THD d128 GQA keep no entry; ragged THD d256 GQA keeps its earlier study."""
+    d128 keeps no entry; ragged THD d128 GQA is sm80_thd_ragged_d128_gqa_v2_20261130's; ragged THD d256 GQA keeps its earlier study."""
     row = "sdpa_fwd_prefill_sm80"
     study = "sm80_train_fwd_gaps_pcie_20261123"
 
@@ -814,8 +885,32 @@ def test_sm80_training_thd_and_d512_window_prefill_follow_their_study(off_tile):
     assert pt.lookup(row, thd(1, 4, 1, 128)) is False
     assert pt.lookup(row, thd(64, 32, 8, 1024)) is True
     assert pt.matched_entry(row, thd(16, 16, 4, 2048, d=128)) is None
-    assert pt.matched_entry(row, thd(16, 16, 4, 2048, d=128, ragged=True)) is None
+    assert pt.matched_entry(row, thd(16, 16, 4, 2048, d=128, ragged=True)).study == "sm80_thd_ragged_d128_gqa_v2_20261130"
     assert pt.matched_entry(row, thd(16, 16, 4, 2048, ragged=True)).study == "sm80_thd_d256_v2_20261117"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("off_tile", [False, True], ids=["on_tile", "off_tile"])
+def test_sm80_ragged_thd_d128_gqa_prefill_follows_its_study(off_tile):
+    """sm80_thd_ragged_d128_gqa_v2_20261130 (A100 80GB PCIe): the training harness's ragged THD d128 GQA prefill is owned by the study on
+    both tile sides, FROST's lead never shrinks as the batch grows, short launches keep the backend and a context-parallel shard leads."""
+    row = "sdpa_fwd_prefill_sm80"
+    study = "sm80_thd_ragged_d128_gqa_v2_20261130"
+
+    def thd(b, h_q, h_kv, s, s_kv=None):
+        s += off_tile
+        s_kv = s if s_kv is None else s_kv + off_tile
+        base = dict(b=b, h_q=h_q, h_kv=h_kv, s_q=s, s_kv=s_kv, d_qk=128, d_v=128, causal=True, bottom_right=s_kv != s, device_cc=(8, 0))
+        return _facts(**base, has_paged_kv=False, thd=True, max_total_seq_len_q=b * s // 2)
+
+    for shape in [(b, h_q, h_kv, s) for b in (1, 16) for h_q, h_kv in ((8, 2), (32, 8), (6, 3)) for s in (256, 4096)]:
+        assert pt.matched_entry(row, thd(*shape)).study == study, shape
+    for h_q, h_kv in ((8, 2), (32, 8), (12, 4)):
+        for s, s_kv in ((256, None), (1024, None), (1024, 8192), (8192, None)):
+            leads = [pt.lookup(row, thd(b, h_q, h_kv, s, s_kv)) for b in (1, 2, 4, 8, 16, 32, 64)]
+            assert leads == sorted(leads), (h_q, h_kv, s, s_kv, leads)
+    assert pt.lookup(row, thd(1, 6, 3, 1024)) is False
+    assert pt.lookup(row, thd(64, 8, 2, 8192)) is True
 
 
 @pytest.mark.L0
@@ -1415,7 +1510,8 @@ def test_sm80_f16_dense_prefill_entries_are_their_own_study():
 @pytest.mark.parametrize("s_kv", [2048, 2049], ids=["on_tile", "off_tile"])
 def test_sm80_d192_gqa_prefill_leads_at_every_query_length(causal, s_kv):
     """Study sm80_d192_gqa_r5_20261112 replaces the q >= 271 threshold of the D192/V128 GQA classes: with packed GQA and split-KV
-    FROST leads from 16 query tokens up (the old b1 64/8 q192 loss is gone). MHA and another Ampere part keep their own answers."""
+    FROST leads from 16 query tokens up (the old b1 64/8 q192 loss is gone). MHA keeps its own answer; cc 8.6 borrows the entries
+    (sm86_part_transfer_20261129)."""
     row = "sdpa_fwd_prefill_sm80"
 
     def prefill(s_q, **over):
@@ -1428,7 +1524,7 @@ def test_sm80_d192_gqa_prefill_leads_at_every_query_length(causal, s_kv):
         assert pt.lookup(row, prefill(s_q)) is True, s_q
         assert pt.matched_entry(row, prefill(s_q)).study == "sm80_d192_gqa_r5_20261112"
     assert getattr(pt.matched_entry(row, prefill(192, h_q=8)), "study", None) != "sm80_d192_gqa_r5_20261112"
-    assert pt.lookup(row, prefill(192, device_cc=(8, 6))) is None
+    assert pt.matched_entry(row, prefill(192, device_cc=(8, 6))).study == "sm80_d192_gqa_r5_20261112"
 
 
 @pytest.mark.L0
@@ -1470,10 +1566,112 @@ def test_a100_sxm_dense_prefill_entries_lead_only_their_classes():
 
 
 @pytest.mark.L0
+def test_sm107_f16_borrows_the_transferred_studies():
+    """Studies f16_transfer_rubin_20261127 and f16_transfer_rubin_gen*_20261129: a Rubin f16 graph answers from its bf16 twin's entry
+    exactly when that entry's study is in the Rubin f16 transfer and the class is a decode / verify phase; prefill classes keep f16
+    on the hand rules, including a transferred study's prefill classes, unless a verify graph falls back to them."""
+    row = "sdpa_fwd_prefill_sm107"
+    base, studies = pt.DTYPE_TRANSFERS[(row, "f16")]
+    phases = pt.DTYPE_TRANSFER_PHASES[(row, "f16")]
+    assert base == "bf16" and studies and not any(p.startswith("prefill") for p in phases)
+    borrowed = set()
+    for key, entry in pt.TABLE.items():
+        if key[0] != row or key[2] != "bf16":
+            continue
+        twin = key[:2] + ("f16",) + key[3:]
+        assert twin not in pt.TABLE, key  # f16 answers only through the transfer
+        lends = entry.study in studies and key[4] in phases
+        assert (pt._class_entry(twin) is entry) == lends, key
+        if key[4] == "prefill":  # a verify graph that falls back to this class borrows it
+            lends = entry.study in studies
+            assert (pt._class_entry(twin, phase="verify") is entry) == lends, key
+        borrowed |= {entry.study} if lends else set()
+    assert borrowed == set(studies)  # every transferred study lends at least one class
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF], ids=["bf16", "f16"])
+def test_small_part_trails_only_below_its_sm_bound(dtype):
+    """Study h20_d256_q1_20261129: a class in SMALL_PART_TRAILS trails on a part of its cc with fewer SMs than the bound, and answers from its
+    entry as before on larger parts and on a graph whose SM count is unknown."""
+    for (row, cc), (bound, classes) in pt.SMALL_PART_TRAILS.items():
+        for key, entry in pt.TABLE.items():
+            if key[0] != row or key[1] != cc or key[2] != "bf16" or key[3:9] not in classes:
+                continue
+            (dims, phase, layout, mask, sink, group), kv = key[3:9], 8192 + (1 if key[9] else 0)
+            assert (phase, mask, sink) == ("q1", "none", False) and group == "gqa", key  # the facts below build this class only
+            f = dict(b=8, h_q=32, h_kv=2, s_q=1, s_kv=kv, d_qk=dims[0], d_v=dims[1], dtype=dtype, device_cc=cc, has_paged_kv=layout == "paged")
+            assert pt.class_key(row, _facts(**f))[3:10] == key[3:10], key
+            assert pt.lookup(row, _facts(**f, device_sm_count=bound - 1)) is False, key
+            big = pt.lookup(row, _facts(**f, device_sm_count=bound))
+            assert big is not None and big == pt.lookup(row, _facts(**f)), key
+
+
+@pytest.mark.L0
+def test_lookup_builds_the_class_key_once(monkeypatch):
+    """The SMALL_PART_TRAILS check and the entry match share one class key (it dominates a lookup's host cost)."""
+    calls = []
+    class_key = pt.class_key
+    monkeypatch.setattr(pt, "class_key", lambda row, facts, verify=True: calls.append(verify) or class_key(row, facts, verify))
+    f = dict(b=8, h_q=32, h_kv=2, s_q=1, s_kv=8192, d_qk=256, d_v=256, has_paged_kv=False, device_cc=(9, 0), device_sm_count=132)
+    assert pt.lookup("sdpa_fwd_prefill_sm90", _facts(**f)) is not None
+    assert calls == [True]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("part", [(8, 6), (8, 9)], ids=["sm86", "sm89"])
+def test_ampere_parts_borrow_the_transferred_studies(part):
+    """Studies sm86_part_transfer_20261129 (A10) and sm89_part_transfer_20261129 (L40S): a cc 8.6 / 8.9 bf16 graph answers from the cc 8.0
+    entry of its class exactly when that entry's study is in the part's transfer and the class is not held back."""
+    base, studies = pt.PART_TRANSFERS[part]
+    held = pt.PART_TRANSFER_HELD_BACK.get(part, frozenset())
+    assert base == (8, 0) and studies
+    borrowed, held_seen = set(), set()
+    for key, entry in pt.TABLE.items():
+        if key[0] != "sdpa_fwd_prefill_sm80" or key[1] != base or key[2] != "bf16":
+            continue
+        twin = key[:1] + (part,) + key[2:]
+        assert twin not in pt.TABLE, key  # the part answers only through the transfer
+        kept = key[:1] + key[3:9] in held
+        held_seen |= {key[:1] + key[3:9]} if kept else set()
+        assert (pt._class_entry(twin) is entry) == (entry.study in studies and not kept), key
+        assert not kept or pt._class_entry(twin[:2] + ("f16",) + twin[3:]) is None, key  # f16 borrows through the bf16 class
+        borrowed |= {entry.study} & studies
+    assert borrowed == set(studies) and held_seen == set(held)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "row",
+    ["sdpa_fwd_prefill_sm80", "sdpa_fwd_prefill_sm90", "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm120"]
+    + ["sdpa_bwd_sm80", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256", "sdpa_bwd_sm107", "sdpa_bwd_sm120"],
+)
+def test_f16_borrows_the_transferred_studies(row):
+    """Studies f16_transfer_ampere_hopper_20261129, f16_transfer_sm100_20261129, f16_transfer_sm120_20261129 and (backward)
+    f16_bwd_transfer_20261129: an f16 graph answers from its bf16 twin's entry when that entry's study is in the row's f16 transfer, unless
+    f16 has an entry of its own there (SM120 / SM80 native f16 backward studies) or a dense prefill study of f16 itself timed the class
+    (A100 d64 / d128 / d256 outside _OWN_DTYPE_UNTIMED, B300 d64 / d128 / d192)."""
+    base, studies = pt.DTYPE_TRANSFERS[(row, "f16")]
+    assert base == "bf16" and studies
+    borrowed = set()
+    for key, entry in pt.TABLE.items():
+        if key[0] != row or key[2] != "bf16":
+            continue
+        twin = key[:2] + ("f16",) + key[3:]
+        if twin in pt.TABLE:
+            assert pt._class_entry(twin) is pt.TABLE[twin], key
+            continue
+        lends = entry.study in studies and not pt._timed_in_own_dtype(twin)
+        assert (pt._class_entry(twin) is entry) == lends, key
+        borrowed |= {entry.study} if lends else set()
+    assert borrowed == set(studies)  # every transferred study lends at least one class
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("heads", [(32, 8), (32, 32)], ids=["gqa", "mha"])
 def test_sm107_paged_prefill_entries_lead_their_classes(heads):
     """Study sm107_paged_prefill_20261109 (Rubin, FlashInfer's paged path): D192/V128 leads on the 128-key tile from 512 KV
-    tokens and always off it; D256 leads everywhere. D128 belongs to study sm107_thd_prefill_20261111; f16, a window, a
+    tokens and always off it; D256 leads everywhere. D128 belongs to the D128 studies; f16, a window, a
     mask-free D192 graph and another part keep the hand rules."""
     row = "sdpa_fwd_prefill_sm107"
     h_q, h_kv = heads
@@ -1492,7 +1690,8 @@ def test_sm107_paged_prefill_entries_lead_their_classes(heads):
     for s_kv in (256, 257, 65536):
         assert pt.lookup(row, paged(d=(256, 256), s_kv=s_kv)) is True
         assert pt.matched_entry(row, paged(d=(256, 256), s_kv=s_kv)).study == "sm107_paged_prefill_20261109"
-    assert pt.matched_entry(row, paged(d=(128, 128))).study == "sm107_thd_prefill_20261111"
+    d128 = "sm107_thd_prefill_20261111" if h_q != h_kv else "rubin_paged_unpacked_waves_20261128"  # unpacked MHA keys `prefill_one_q_tile`
+    assert pt.matched_entry(row, paged(d=(128, 128))).study == d128
     assert pt.lookup(row, paged(dtype=cudnn.data_type.HALF)) is None
     assert pt.lookup(row, paged(window_left=128)) is None
     assert pt.lookup(row, paged(causal=False, bottom_right=False)) is None
@@ -1520,7 +1719,8 @@ _SM107_PAGED_MTP_SHORT_KV = [
 def test_sm107_paged_mtp_entries_lead_their_classes(d, heads, mask, on_tile, off_tile):
     """Study sm107_paged_mtp_20261110 (Rubin, the inference benchmark's paged generation graph): the bf16 MTP rows (s_q 2-4 under the
     bottom-right diagonal) lead from long caches down to the short-KV threshold of each class; d512 / D576 and the windowed d64 sink
-    rows lead at any length. Without the diagonal, f16, and another part keep the hand rules."""
+    rows lead at any length; f16 borrows them (study f16_transfer_rubin_20261127). Without the diagonal, and on another part, the hand
+    rules decide."""
     row = "sdpa_fwd_prefill_sm107"
 
     def mtp(**over):
@@ -1535,7 +1735,9 @@ def test_sm107_paged_mtp_entries_lead_their_classes(d, heads, mask, on_tile, off
         assert pt.lookup(row, mtp(s_kv=s_kv)) is verdict, s_kv
         assert pt.matched_entry(row, mtp(s_kv=s_kv)).study == "sm107_paged_mtp_20261110"
     assert pt.lookup(row, mtp(causal=False, bottom_right=False, window_left=None)) is None
-    assert pt.lookup(row, mtp(dtype=cudnn.data_type.HALF)) is None
+    for s_kv, verdict in on_tile + off_tile:
+        assert pt.lookup(row, mtp(dtype=cudnn.data_type.HALF, s_kv=s_kv)) is verdict, s_kv
+    assert pt.matched_entry(row, mtp(dtype=cudnn.data_type.HALF)).study == "sm107_paged_mtp_20261110"
     assert pt.lookup(row, mtp(device_cc=(10, 3))) is None  # no transfer names this study
 
 
@@ -1548,7 +1750,7 @@ def test_sm107_paged_mtp_entries_lead_their_classes(d, heads, mask, on_tile, off
 def test_sm107_paged_wide_head_verify_entries_lead(d, heads, s_qs):
     """Study sm107_paged_wide_gaps_20261118 (Rubin, the inference benchmark's paged generation graph): paged D576 MLA, d512 and d192x192
     GQA under the bottom-right diagonal lead at every measured S_q on and off the tile. Verify rows (S_q 5-16) key `prefill` on SM107.
-    Without the diagonal, f16, and another part keep the hand rules."""
+    Without the diagonal and on another part they keep the hand rules; f16 verify follows bf16 (f16_transfer_rubin_gen3_20261129)."""
     row = "sdpa_fwd_prefill_sm107"
 
     def paged(**over):
@@ -1562,7 +1764,7 @@ def test_sm107_paged_wide_head_verify_entries_lead(d, heads, s_qs):
             assert pt.lookup(row, paged(s_q=s_q, s_kv=s_kv)) is True, (s_q, s_kv)
             assert pt.matched_entry(row, paged(s_q=s_q, s_kv=s_kv)).study == "sm107_paged_wide_gaps_20261118"
     assert pt.lookup(row, paged(causal=False, bottom_right=False)) is None
-    assert pt.lookup(row, paged(dtype=cudnn.data_type.HALF)) is None
+    assert pt.lookup(row, paged(dtype=cudnn.data_type.HALF)) is True
     assert pt.lookup(row, paged(device_cc=(10, 3))) is None  # no transfer names this study
 
 
@@ -1571,7 +1773,7 @@ def test_sm107_paged_wide_head_verify_entries_lead(d, heads, s_qs):
 def test_sm100_paged_d192_prefill_entries_follow_the_study(device_cc):
     """Study sm100_prefill_d192_gaps_20261118 (B200, B300 transfer): paged THD d192 x 192 context (step5) leads with the full cache and
     with a window, on and off the tile, on cc 10.0 and 10.3. The mimo d192 x 128 classes failed their holdout there; paged d192 x 128
-    now has its own study (sm100_d192x128_paged_924_20261123)."""
+    now has its own study (sm100_d192x128_paged_924_20261123). f16 borrows the bf16 entries (f16_transfer_sm100_20261129)."""
     row = "sdpa_fwd_prefill_sm100"
 
     def paged(**over):
@@ -1584,7 +1786,7 @@ def test_sm100_paged_d192_prefill_entries_follow_the_study(device_cc):
         assert pt.lookup(row, paged(**over)) is True, over
         assert pt.matched_entry(row, paged(**over)).study == "sm100_prefill_d192_gaps_20261118"
     assert pt.matched_entry(row, paged(d_v=128)).study == "sm100_d192x128_paged_924_20261123"  # mimo d192 x 128: its own study
-    assert pt.lookup(row, paged(dtype=cudnn.data_type.HALF)) is None
+    assert pt.matched_entry(row, paged(dtype=cudnn.data_type.HALF)).study == "sm100_prefill_d192_gaps_20261118"
 
 
 @pytest.mark.L0
@@ -1789,7 +1991,7 @@ def test_sm90_d192x128_verify_entries_follow_the_study():
 @pytest.mark.L0
 def test_sm90_d192x128_dense_sink_verify_v2_entries_follow_the_study():
     """Study sm90_d192x128_dense_sink_verify_v2_20261118 (H100): mimo dense d192 x 128 verify with a window and a sink leads from 2^4.16
-    parallel tiles on the KV tile and 2^4.40 off it."""
+    parallel tiles on the KV tile and 2^4.40 off it. f16 borrows the bf16 entries (f16_transfer_ampere_hopper_20261129)."""
     row = "sdpa_fwd_prefill_sm90"
 
     def g(**over):
@@ -1804,14 +2006,38 @@ def test_sm90_d192x128_dense_sink_verify_v2_entries_follow_the_study():
         assert pt.lookup(row, g(s_kv=kv)) is True and pt.matched_entry(row, g(s_kv=kv)).study == study
         assert pt.lookup(row, g(s_kv=kv, b=1)) is False  # 8 parallel tiles: under both floors
     assert pt.lookup(row, g(b=1, h_q=16, h_kv=1, s_q=16, s_kv=16384)) is False
-    assert pt.lookup(row, g(dtype=cudnn.data_type.HALF)) is None
+    assert pt.matched_entry(row, g(dtype=cudnn.data_type.HALF)).study == study
 
 
 @pytest.mark.L0
 def test_sm90_d64_sink_mtp_entries_follow_the_study():
     """Study sm90_d64_sink_mtp_20261118 (H100): gpt-oss paged d64 MTP with a sink, which SM90 runs unpacked, leads with a window always
-    and with the full cache up to 2^4.5 parallel tiles, on and off the KV tile."""
+    and, below SM90_D64_SINK_MTP_LONG_KV keys, with the full cache up to 2^4.5 parallel tiles, on and off the KV tile."""
     row = "sdpa_fwd_prefill_sm90"
+
+    def mtp(**over):
+        base = dict(b=1, h_q=64, h_kv=8, s_q=3, s_kv=16384, d_qk=64, d_v=64, causal=True, bottom_right=True, has_sink=True, device_cc=(9, 0))
+        base.update(has_paged_kv=True, page_size=16, padded=True)
+        base.update(over)
+        return _facts(**base)
+
+    study = "sm90_d64_sink_mtp_20261118"
+    for kv in (16384, 16385):
+        assert pt.class_key(row, mtp(s_kv=kv))[4] == "mtp" and pt.class_key(row, mtp(s_kv=kv))[8] == "gqa_unpacked"
+        assert pt.lookup(row, mtp(s_kv=kv)) is True and pt.matched_entry(row, mtp(s_kv=kv)).study == study
+        assert pt.lookup(row, mtp(s_kv=kv, b=128, h_q=8, h_kv=1)) is False  # 128 parallel tiles: past the full-cache floor
+    for kv in (16384, 131072, 131073):
+        assert pt.lookup(row, mtp(s_kv=kv, b=128, h_q=8, h_kv=1, window_left=127)) is True
+        assert pt.matched_entry(row, mtp(s_kv=kv, window_left=127)).study == study
+
+
+@pytest.mark.L0
+def test_sm90_d64_sink_mtp_long_cache_keys_apart():
+    """Study sm90_d64_sink_mtp_longkv_20261128 (H100): from SM90_D64_SINK_MTP_LONG_KV keys, gpt-oss paged d64 MTP with a sink over the
+    full cache keys `mtp_long_kv` and leads at every launch size, on and off the KV tile. Windows, MHA, single-row decode, verify depth,
+    graphs without a sink and other rows keep their classes."""
+    row = "sdpa_fwd_prefill_sm90"
+    long_kv = pt.SM90_D64_SINK_MTP_LONG_KV
 
     def mtp(**over):
         base = dict(b=1, h_q=64, h_kv=8, s_q=3, s_kv=131072, d_qk=64, d_v=64, causal=True, bottom_right=True, has_sink=True, device_cc=(9, 0))
@@ -1819,12 +2045,19 @@ def test_sm90_d64_sink_mtp_entries_follow_the_study():
         base.update(over)
         return _facts(**base)
 
-    study = "sm90_d64_sink_mtp_20261118"
-    for kv in (131072, 131073):
-        assert pt.class_key(row, mtp(s_kv=kv))[8] == "gqa_unpacked"
-        assert pt.lookup(row, mtp(s_kv=kv)) is True and pt.matched_entry(row, mtp(s_kv=kv)).study == study
-        assert pt.lookup(row, mtp(s_kv=kv, b=128, h_q=8, h_kv=1)) is False  # 128 parallel tiles: past the full-cache floor
-        assert pt.lookup(row, mtp(s_kv=kv, b=128, h_q=8, h_kv=1, window_left=127)) is True
+    study = "sm90_d64_sink_mtp_longkv_20261128"
+    for kv in (long_kv, long_kv + 1, 131072):
+        for b, h_q, h_kv in ((1, 64, 8), (128, 64, 8), (128, 8, 1)):
+            f = mtp(s_kv=kv, b=b, h_q=h_q, h_kv=h_kv)
+            assert pt.class_key(row, f)[4] == "mtp_long_kv" and pt.class_key(row, f)[8] == "gqa_unpacked"
+            assert pt.lookup(row, f) is True and pt.matched_entry(row, f).study == study
+    below = mtp(s_kv=long_kv - 128, b=128, h_q=8, h_kv=1)
+    assert pt.class_key(row, below)[4] == "mtp" and pt.lookup(row, below) is False
+    for other in (mtp(window_left=127), mtp(h_kv=64), mtp(s_q=1), mtp(s_q=5), mtp(has_sink=False)):
+        key = pt.class_key(row, other)
+        assert key is None or key[4] != "mtp_long_kv"
+    rubin = pt.class_key("sdpa_fwd_prefill_sm107", mtp(device_cc=(10, 7)))
+    assert rubin is None or rubin[4] != "mtp_long_kv"
 
 
 @pytest.mark.L0
@@ -1853,7 +2086,8 @@ def test_sm107_paged_window_entries_follow_the_study():
     assert pt.lookup(row, windowed(**d128, s_kv=131072)) is None
     assert pt.matched_entry(row, windowed(**d128, s_q=8)).study == "sm107_d128_window_mtp_verify_20261118"  # windowed d128 verify
     assert pt.lookup(row, windowed(**{**d128, "h_q": 80})) is None  # group 10 runs unpacked: no entry
-    assert pt.lookup(row, windowed(dtype=cudnn.data_type.HALF)) is None
+    assert pt.matched_entry(row, windowed(dtype=cudnn.data_type.HALF)).study == "sm107_window_gaps_20261118"  # f16 MTP borrows
+    assert pt.lookup(row, windowed(dtype=cudnn.data_type.HALF, s_q=1024)) is None  # f16 prefill keeps the hand rules
     assert pt.lookup(row, windowed(device_cc=(10, 3))) is None
 
 
@@ -1885,6 +2119,7 @@ def test_sm107_padded_verify_keys_apart_and_d192x128_sink_window_entries_follow_
         assert pt.class_key(row, d128)[4] == "verify" and pt.class_key(row, d128)[8] == group
         fallback = pt._class_entry(pt.class_key(row, d128, verify=False))
         assert fallback is not None and pt.matched_entry(row, d128) is fallback
+        assert pt.matched_entry(row, dataclasses.replace(d128, dtype=cudnn.data_type.HALF)) is fallback  # f16_transfer_rubin_gen3_20261129
 
 
 @pytest.mark.L0
@@ -1914,7 +2149,7 @@ def test_sm107_d128_window_verify_entries_follow_the_study():
 @pytest.mark.L0
 def test_sm107_paged_d128_unpacked_mtp_entries_follow_the_study():
     """Study sm107_d128_paged_mtp_unpacked_20261118 (Rubin): paged d128 MTP over the full cache at GQA groups the row cannot pack whole
-    leads below cost 2^36.7 on the KV tile and below 2^9.25 query rows off it."""
+    leads below cost 2^36.7 on the KV tile and below 2^9.25 query rows off it; f16 borrows the entries (study f16_transfer_rubin_20261127)."""
     row = "sdpa_fwd_prefill_sm107"
 
     def mtp(**over):
@@ -1931,7 +2166,8 @@ def test_sm107_paged_d128_unpacked_mtp_entries_follow_the_study():
     assert pt.lookup(row, mtp(s_kv=131073)) is True and pt.matched_entry(row, mtp(s_kv=131073)).study == study
     assert pt.lookup(row, mtp(s_kv=131073, b=16)) is False  # 3072 query rows
     assert pt.matched_entry(row, mtp(h_q=64)).study == "sm107_paged_mtp_20261110"  # group 8 packs whole
-    assert pt.lookup(row, mtp(dtype=cudnn.data_type.HALF)) is None
+    assert pt.lookup(row, mtp(dtype=cudnn.data_type.HALF)) is True and pt.matched_entry(row, mtp(dtype=cudnn.data_type.HALF)).study == study
+    assert pt.lookup(row, mtp(dtype=cudnn.data_type.HALF, b=128, h_q=80)) is False
 
 
 @pytest.mark.L0
@@ -1939,14 +2175,14 @@ def test_sm107_paged_d128_unpacked_mtp_entries_follow_the_study():
 @pytest.mark.parametrize("h_kv", [1, 2])
 def test_sm107_paged_mla_single_row_decode_follows_the_q1_study(d, h_kv):
     """Study sm107_decode_q1_20261112 leads paged d512 / D576 s_q == 1 at every length on and off the tile, h_kv 1 and 2 (FROST
-    0.12-0.83 of the backend). f16 and another part keep the hand rules."""
+    0.12-0.83 of the backend). f16 borrows the bf16 entries (f16_transfer_rubin_gen_20261129); another part keeps the hand rules."""
     row = "sdpa_fwd_prefill_sm107"
     for s_kv in (131072, 131071, 1024, 1023):
         facts = _facts(b=128, h_q=16 * h_kv, h_kv=h_kv, s_q=1, s_kv=s_kv, d_qk=d[0], d_v=d[1], device_cc=(10, 7), page_size=64, padded=True)
         assert pt.lookup(row, facts) is True
         assert pt.matched_entry(row, facts).study == "sm107_decode_q1_20261112"
     facts = dict(b=8, h_q=64, h_kv=1, s_q=1, s_kv=8192, d_qk=d[0], d_v=d[1], page_size=64, padded=True)
-    assert pt.lookup(row, _facts(device_cc=(10, 7), dtype=cudnn.data_type.HALF, **facts)) is None
+    assert pt.matched_entry(row, _facts(device_cc=(10, 7), dtype=cudnn.data_type.HALF, **facts)).study == "sm107_decode_q1_20261112"
     assert pt.lookup(row, _facts(device_cc=(10, 3), **facts)) is None
 
 
