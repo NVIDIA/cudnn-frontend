@@ -91,6 +91,7 @@ arbitrary user callbacks.
 | `grouped_gemm_glu_hadamard_quant_jax_forward`, JAX shared wrapper; colwise RHT | fprop | NVFP4 E2M1 / E4M3; standard GEMM-blocked column scales | Unsupported | SM100 replay verified; batch invariance and SM103 unverified; gate/up unsupported | Unverified for interleaved input; gate/up unsupported |
 | `kimi_delta_attention` (KDA) | fprop, bprop | FP16 | Unverified | Supported | Supported |
 | `kimi_delta_attention` (KDA) | fprop, bprop | BF16 | Supported for the CUDA K=V=128 path below | Supported | Supported |
+| `kimi_delta_attention`, `plan_name="kda_hopper_cuda"` | fprop, bprop | BF16 Q/K/V; FP32 gates and state | Supported for the qualified configurations below | Unsupported | Unsupported |
 | `kimi_delta_attention_summary` | state / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
 | `kimi_delta_attention_summary_bwd` | state-gradient / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
 | KDA reverse summary, G-only request on SM90 | reverse state G only | BF16 ordinary-backward scan, FP32 output | Supported | Unsupported | Unsupported |
@@ -152,6 +153,7 @@ arbitrary user callbacks.
 | FROST SM107 D256 swap-AB decode, 64-column tile (fixed packing and split count) | fprop only | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this tile | Unsupported for this tile | Unverified after output-store register fix; replay and batch checks added |
 | `pygraph.sdpa`, FROST SM90 native D64 owner (dense, unpadded, unsplit, unpacked; fixed scheduler; O and FP32 Stats) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested noncausal and top-left causal configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM90 dedicated D128 owner (exact dense D128, 128 x 128 tile; unpadded, unsplit, unpacked, no sink or window) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unsupported | Unsupported |
+| FROST SM90 dedicated D128 owner with additive bias (engine 20541; exact dense D128, 128 x 128 tile; unsplit, unpacked) | fprop | matching FP16/BF16 Q/K/V/O; bias in the Q/K/V dtype; FP32 Stats | Supported (tested noncausal and top-left causal configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST grid / lean-walk split-combine component (fixed reducer form and split count) | fprop combine only | FP32 partial O/LSE, FP16/BF16 O | Unverified | Supported (tested configurations) | Supported (tested configurations) |
 | FROST native D576/V512 dense-Q paged forward (standalone qualification) | fprop | matching FP16/BF16 Q/K/V/O | Unsupported | Unverified | Supported (tested configurations) |
 | FROST native D512 dense-Q paged forward (standalone qualification) | fprop | matching FP16/BF16 Q/K/V/O | Unsupported | Unverified | Supported (tested configurations) |
@@ -368,6 +370,18 @@ association its bytes are identical. `GdnDecodeFused` writes the same bytes for
 a row alone and inside a batch under the entry's own picks.
 
 ## Required settings and precision limits
+
+The SM90 CUDA KDA qualification uses `batch_invariant=True`, K=V=128, equal
+head counts, FP32 log gates/beta/state, and fixed upstream gradients. It covers
+full and partial 64-token chunks, empty documents inside nonempty packs,
+sequence isolation/reordering/duplication, changed neighbors, fresh-buffer
+replay, and concurrent work. This row applies only to the pinned CUDA provider;
+FP16 and grouped-head backward are outside its contract. BF16 P was replaced
+by FP32 P in the backward state-gradient addition, so its output hashes change.
+Packing P into MMA tiles and prefetching it asynchronously preserve those
+FP32-P hashes. The other BF16 intermediates retain their existing precision. See the
+[H20 precision and cost report](https://github.com/NVIDIA/cudnn-frontend/blob/develop/benchmark/linear_attention/sm90_kda_fp32_p_results.md)
+for the tested shapes and limitations.
 
 The Conv3D/post-op APIs provide deterministic inference by default. FP32
 convolution requires `allow_tf32=True`; standalone RMSNorm/SiLU preparation
@@ -950,6 +964,22 @@ This covers dense, unpaged, unsplit, unpacked forward. D512 with a bias, other
 runtimes and cross-GPU byte identity are unverified; bias backward is
 unsupported. The bias-free specializations of this body compile to identical
 PTX, so their earlier results are unchanged.
+
+## SM90 dedicated D128 additive-bias forward
+
+FP16/BF16 dense forward on the SM90 dedicated D128 template (engine 20541) with a
+bias in the Q/K/V dtype is repeatable and batch invariant for the tested
+configurations, unmasked and top-left causal, on the persistent record the
+adapter ships. O and FP32 Stats keep their bytes across fresh outputs,
+isolated, reordered and duplicated batches, changed neighbors and CUDA Graph
+replay on H200 (cc 9.0), with partial query and key tiles, a bias row pitch
+wider than S_kv and an empty row. The per-KV-tile TMA refill of each compute
+warpgroup's bias slot passes sustained warm stress.
+
+This covers dense, unpaged, unsplit, unpacked forward. An FP32 bias is served
+by the D512 body, not this owner. Other runtimes and cross-GPU byte identity
+are unverified; bias backward is unsupported. The bias-free specializations of
+this template compile to identical PTX, so their earlier results are unchanged.
 
 ## SM120 D128 additive-bias forward
 
