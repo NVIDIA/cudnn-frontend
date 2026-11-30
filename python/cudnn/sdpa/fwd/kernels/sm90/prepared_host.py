@@ -48,8 +48,12 @@ def host(
     d_v: cutlass.Constexpr[int],
     lse_head_major: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
+    split_partials: cutlass.Constexpr[bool] = False,
 ):
     """Construct DSL views from validated pointer facts and launch the fixed SM90 tile.
+
+    ``split_partials`` (THD split only): O/Stats are the compact partial slabs, Stats at the
+    given ``lse_strides``, both ``problem_size``'s packed capacity long.
 
     ``thd_origin_ptrs`` is the shared binder's per-port (Q, K, V, O, Stats) physical-offset
     pointers of a THD plan with ``kernel.thd_origins`` (None elsewhere), and ``thd_origin_caps`` each
@@ -64,6 +68,8 @@ def host(
     caps = (sq, skv, skv, sq, sq)
     if cutlass.const_expr(kernel.thd_origins is not None):
         caps = tuple(cutlass.Int32(c) for c in thd_origin_caps)
+        if cutlass.const_expr(split_partials):
+            caps = (caps[0], caps[1], caps[2], sq, sq)
 
     def bhsd(ptr, heads, tokens, dim, strides, batches):
         """Map binder BSH strides to the kernel's BHSD view without changing storage."""
@@ -79,7 +85,7 @@ def host(
     lse = None
     if cutlass.const_expr(lse_ptr is not None):
         strides = lse_strides
-        if cutlass.const_expr(kernel.thd_varlen):
+        if cutlass.const_expr(kernel.thd_varlen and not split_partials):
             strides = (0, cutlass.Int64(kernel.thd_lse_head_stride), 1) if lse_head_major else (0, 1, kernel.h_q)
         lse = cute.make_tensor(lse_ptr, cute.make_layout((batch * kernel.split_kv, kernel.h_q, caps[4]), stride=strides))
     sinks = None
@@ -108,7 +114,7 @@ def host(
         kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream)
 
 
-def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, target):
+def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, target, split_host=None):
     """Compile/cache the pointer ABI with Int64 strides and an explicit CUDA stream."""
 
     def ptr(dtype, align=16):
@@ -116,8 +122,10 @@ def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, t
         return cute.runtime.make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=align)
 
     strides = (cutlass.Int64(0),) * 3
+    # A THD split compiles the template's own ``split_host`` (three-WG only) over this host's slots plus the partials.
+    thd_split = split_host is not None
     return compile_cached(
-        host,
+        split_host if thd_split else host,
         ptr(dtype),
         ptr(dtype),
         ptr(dtype),
@@ -153,6 +161,7 @@ def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, t
         (cutlass.Int64(0),) * 2,
         (cutlass.Int64(0),) * 2 if kernel.page_size else None,
         cutlass.Int32(0),
+        *((ptr(dtype), ptr(cutlass.Float32), strides) if thd_split else ()),
         kernel,
         d_qk,
         d_v,
@@ -160,5 +169,5 @@ def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, t
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options=f"--enable-tvm-ffi --gpu-arch={target}",
         cache_key=cache_key,
-        symbol="frost_sdpa_fwd_prepared",
+        symbol="frost_sdpa_fwd_prepared_thd_split" if thd_split else "frost_sdpa_fwd_prepared",
     )

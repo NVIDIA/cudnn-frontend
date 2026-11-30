@@ -73,6 +73,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     thd_origins_off,
 )
 from cudnn.sdpa.fwd.kernels.sm90.prepared_host import host as _host, compile_host
+from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.thd_split_host import host_thd_split as _host_thd_split
 from cudnn.sdpa.fwd.kernels.sm90.thd_origins import ROW_Q, ROW_STATS, build_thd_origin_setup_kernel, origin_row
 from cudnn.sdpa.fwd.kernels.thd_helpers import THD_SETUP_THREADS, build_thd_meta_o_descs_kernel
 from cudnn.sdpa.fwd.kernels.sm90._common_hopper import (
@@ -243,8 +244,10 @@ class SM90FusedMultiHeadAttentionForward:
         :param thd_origins: THD only: ``config_sm90.TemplateParams.thd_origins``, the
             ports whose bound ragged offsets give each sequence's origin in the caller's
             buffer. ``None`` keeps the packed layout.
-        :param split_kv: Dense-only KV partitions. The producer writes sink-free
-            partials; the shared combine folds sinks and the final Stats log base.
+        :param split_kv: KV partitions. The producer writes sink-free partials; the
+            shared combine folds sinks and the final Stats log base. Dense plans stack
+            partials on the batch axis; THD plans write compact ``[split, token]``
+            partials at each sequence's packed prefix for the packed combine.
         """
 
         _, h_q, h_kv, _, _ = shape
@@ -274,6 +277,7 @@ class SM90FusedMultiHeadAttentionForward:
         self.page_size = page_size
         self.kv_tma_rows = min(page_size, self.KV_TILE) if page_size else self.KV_TILE
         self.thd_origins = thd_origins if thd_varlen else None
+        self.thd_split = thd_varlen and split_kv > 1
         # Dense graphs clamp per-sequence device lengths to the declared envelope; THD
         # reads its lengths from the setup launch's metadata instead.
         self.dense_q_lengths = not thd_varlen and seq_q_lens_present
@@ -289,6 +293,8 @@ class SM90FusedMultiHeadAttentionForward:
         # sentinel as its identity.
         self.anchor_sentinel = -cutlass.Float32.inf if scale_mode >= SCALE_ZERO else cutlass.Float32.inf
         self.stats_log2 = stats_log2 and split_kv == 1
+        # The final Stats base, which a THD split's combine applies.
+        self.final_stats_log2 = stats_log2
 
         # Named-barrier ids. The init publish takes barrier_cta_sync's default id 0, so
         # the named ones start at 1. Id 1 is the V/O alias rendezvous of the 256 PV
@@ -347,7 +353,7 @@ class SM90FusedMultiHeadAttentionForward:
         self.tma_swizzle, self.tma_swizzle_chunks, self.swizzle_chunk_elems = get_swizzle(self.HEAD_TILE)
         self.slab_elements = self.Q_TILE * self.swizzle_chunk_elems
 
-    def tma_slice(self, tma_desc, desc_ptr, head_idx, seq_coord, batch_idx, tma_order, d_coord=None):
+    def tma_slice(self, tma_desc, desc_ptr, head_idx, seq_coord, batch_idx, tma_order, d_coord=None, batched=False):
         """Return one TMA box at view coordinates ``(batch, head, token, d)``.
 
         The coordinates are listed in the map's own axis order. A dense box reads the
@@ -355,11 +361,13 @@ class SM90FusedMultiHeadAttentionForward:
         ``desc_ptr`` overrides it: O reads its own sequence's map, K and V the one
         clamped map every sequence shares (their own sequence's maps under caller-buffer
         origins), and Q keeps the grid-constant map. THD maps
-        drop the batch axis. A PackGQA Q/O box spans ``heads_per_tile`` heads from
-        ``head_idx``. ``tma_order`` is the port's ``self.tma_orders`` entry, the view
+        drop the batch axis, except ``batched`` ones: paged K/V pools (batch = page) and
+        split O partials (batch = split). A PackGQA Q/O box spans ``heads_per_tile`` heads
+        from ``head_idx``. ``tma_order`` is the port's ``self.tma_orders`` entry, the view
         modes ``__call__`` listed innermost first.
         """
-        view = ((head_idx, seq_coord) if self.thd_varlen else (batch_idx, head_idx, seq_coord)) + (cutlass.Int32(0) if d_coord is None else d_coord,)
+        three_d = self.thd_varlen and not batched
+        view = ((head_idx, seq_coord) if three_d else (batch_idx, head_idx, seq_coord)) + (cutlass.Int32(0) if d_coord is None else d_coord,)
         return GmemTileTmaSlice(tma_desc, tuple(view[mode] for mode in tma_order), desc_ptr=desc_ptr)
 
     @cute.jit
@@ -433,7 +441,7 @@ class SM90FusedMultiHeadAttentionForward:
                 page = cutlass.Int32(-1)
                 if token < work.kv_len:
                     page = table[work.batch, token // self.page_size]
-                source = self.tma_slice(tma_desc, None, work.kv_head, token % self.page_size, page, self.tma_orders[2 if is_v else 1])
+                source = self.tma_slice(tma_desc, None, work.kv_head, token % self.page_size, page, self.tma_orders[2 if is_v else 1], batched=True)
                 chunk = SimpleNamespace(
                     base=s_dst.base.subview(part * self.kv_tma_rows * self.swizzle_chunk_elems),
                     tma_loads_per_tile=s_dst.tma_loads_per_tile,
@@ -465,7 +473,7 @@ class SM90FusedMultiHeadAttentionForward:
                 # needs no branch. One state serves K and V, which refill together.
                 q_empty_state = PipelineState.start(phase=1)
                 kv_empty_state = PipelineState.start(phase=1)
-                if cutlass.const_expr(self.thd_origins is not None):
+                if cutlass.const_expr(self.thd_origins is not None and self.page_size == 0):
                     # This sequence's own K/V maps: acquire each once for this warp and
                     # start their fetch before the Q load, so the K/V loads below need no
                     # per-tile acquire (with shared maps every CTA hits one cached map).
@@ -838,6 +846,7 @@ class SM90FusedMultiHeadAttentionForward:
                         work.output_batch,
                         self.tma_orders[3],
                         d_coord=cutlass.Int32(half * self.PV_HALF),
+                        batched=self.thd_split,
                     ),
                 )
                 tma_store_commit()
@@ -902,6 +911,10 @@ class SM90FusedMultiHeadAttentionForward:
             q_len = q_end - q_offset
             kv_len = cutlass.Int32(meta[batch])
             kv_offset = cutlass.Int32(meta[2 * self.b + 1 + batch])
+            if cutlass.const_expr(self.page_size > 0):
+                # Paged K/V: the table capacity bounds the walk, so an out-of-contract
+                # length never reads past a table row.
+                kv_len = cute.math.min(cute.math.max(kv_len, cutlass.Int32(0)), cutlass.Int32(self.s_kv))
             # Map slots: per-sequence O in 0..B-1, the dead-unit pad at B, the clamped
             # K/V pair at B+1 and B+2. Only O carries a sequence origin, and its clip
             # keeps this sequence's last Q_TILE-row store out of the next. Q, K and V
@@ -914,6 +927,7 @@ class SM90FusedMultiHeadAttentionForward:
             k_desc_ptr = base + (self.b + 1) * TENSOR_MAP_QWORDS
             v_desc_ptr = base + (self.b + 2) * TENSOR_MAP_QWORDS
             lse_offset = q_offset
+            compact_offset = q_offset
             if cutlass.const_expr(self.thd_origins is not None):
                 # Caller-buffer origins: O, K and V read their own sequence's map, based at
                 # the port's origin and clipped to the sequence (slots 0..B-1, B+1..2B,
@@ -929,6 +943,9 @@ class SM90FusedMultiHeadAttentionForward:
                 )
                 q_offset = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_Q), batch, q_offset))
                 lse_offset = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_STATS), batch, lse_offset))
+            if cutlass.const_expr(self.thd_split):
+                # Split partials sit at the compact prefix; the combine places final rows.
+                lse_offset = compact_offset
         # Dense device lengths are clamped to the declared envelopes, so an
         # out-of-contract value can neither address past the TMA descriptors nor move a
         # written row outside O or Stats.
@@ -963,13 +980,16 @@ class SM90FusedMultiHeadAttentionForward:
         output_batch = batch
         if cutlass.const_expr(self.split_kv > 1):
             split = cute.arch.block_idx()[2]
+            if cutlass.const_expr(self.thd_varlen):
+                # THD launches (Q tile, head, split * B + batch).
+                split = split // self.b
             # Partition the already clipped interval. Empty splits still execute
             # the normal epilogue and publish O=0/LSE=-inf before combination.
             span = (iterations + self.split_kv - 1) // self.split_kv
             skip = cute.math.min(split * span, iterations)
             kv_right = kv_right - skip
             iterations = cute.math.min(span, iterations - skip)
-            output_batch = batch + split * self.b
+            output_batch = split if cutlass.const_expr(self.thd_varlen) else batch + split * self.b
         kv_head = head * self.heads_per_tile // self.qh_per_kh
         q_output_limit = cutlass.Int32(self.s_q) if cutlass.const_expr(self.dense_q_lengths) else q_len
         work = SimpleNamespace(
@@ -1202,6 +1222,8 @@ class SM90FusedMultiHeadAttentionForward:
                                     origin = cutlass.Int64(work.output_batch) * cutlass.Int64(lse.stride[0])
                                 else:
                                     origin = cutlass.Int64(work.lse_offset) * cutlass.Int64(lse.stride[2])
+                                    if cutlass.const_expr(self.thd_split):
+                                        origin = origin + cutlass.Int64(work.output_batch) * cutlass.Int64(lse.stride[0])
                                 # Base-2 Stats fold at the store: finalization without
                                 # KV work writes a sink logit or -inf without
                                 # normalizing. -inf stays -inf.
@@ -1445,6 +1467,8 @@ class SM90FusedMultiHeadAttentionForward:
             )
         elif cutlass.const_expr(self.sched_policy != SCHED_NATURAL):
             tile, head, batch = lpt_tile_coords(tile, cutlass.Int32(self.heads), cutlass.Int32(self.b), cutlass.Int32(self.q_tiles))
+        elif cutlass.const_expr(self.thd_split):
+            batch = batch % self.b
         elif cutlass.const_expr(self.split_kv > 1):
             batch = tile // (self.q_tiles * self.heads)
             head = tile // self.q_tiles % self.heads
@@ -1540,9 +1564,9 @@ class SM90FusedMultiHeadAttentionForward:
 
         # The shared prepared binder validates addresses, extents and Int64 strides.
         # Each port's compile-time axis order also drives the kernel's coordinates.
-        def port_tma_desc(tensor, heads, rows, stride_order):
+        def port_tma_desc(tensor, heads, rows, stride_order, batched=False):
             box = (1, heads, rows // heads, self.swizzle_chunk_elems)
-            if cutlass.const_expr(self.thd_varlen):
+            if cutlass.const_expr(self.thd_varlen and not batched):
                 # The packed token total is dynamic and a zero-extent map is invalid:
                 # keep one unread token.
                 tokens = cute.math.max(cutlass.Int32(tensor.shape[2]), cutlass.Int32(1))
@@ -1552,9 +1576,9 @@ class SM90FusedMultiHeadAttentionForward:
 
         tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc = (
             port_tma_desc(q, self.heads_per_tile, self.Q_TILE, self.tma_orders[0]),
-            port_tma_desc(k, 1, self.kv_tma_rows, self.tma_orders[1]),
-            port_tma_desc(v, 1, self.kv_tma_rows, self.tma_orders[2]),
-            port_tma_desc(o, self.heads_per_tile, self.Q_TILE, self.tma_orders[3]),
+            port_tma_desc(k, 1, self.kv_tma_rows, self.tma_orders[1], batched=self.page_size > 0),
+            port_tma_desc(v, 1, self.kv_tma_rows, self.tma_orders[2], batched=self.page_size > 0),
+            port_tma_desc(o, self.heads_per_tile, self.Q_TILE, self.tma_orders[3], batched=self.thd_split),
         )
         # The LPT policies launch the same tiles on one axis, which kernel unflattens.
         # THD is NATURAL, over ceil(thd_max_sq / tokens_per_tile) tiles.
@@ -1566,7 +1590,7 @@ class SM90FusedMultiHeadAttentionForward:
             if cutlass.const_expr(tuple(seq_kv_lens.shape) != (meta_words,)):
                 raise ValueError(f"prefill_d512_f16_sm90: THD seq_kv_lens must be the ({meta_words},) metadata tensor")
             q_tiles = (thd_max_sq + self.tokens_per_tile - 1) // self.tokens_per_tile
-            grid = (q_tiles, cutlass.Int32(self.heads), cutlass.Int32(self.b))
+            grid = (q_tiles, cutlass.Int32(self.heads), cutlass.Int32(self.b * self.split_kv))
         if cutlass.const_expr(self.thd_origins is not None):
             # Caller-buffer origins: metadata, the clamped per-port token origins and one
             # map per sequence for O, K and V, released to the tensor-map proxy exactly as
@@ -1606,6 +1630,8 @@ class SM90FusedMultiHeadAttentionForward:
                 token_strides,
                 capacities,
                 self.thd_origins,
+                self.page_size > 0,
+                self.thd_split,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         elif cutlass.const_expr(self.thd_varlen):
             # The shared THD setup launch: one elected thread writes the metadata, the
@@ -1633,6 +1659,7 @@ class SM90FusedMultiHeadAttentionForward:
                 cutlass.Int64(o.stride[2]),
                 cutlass.Int32(self.tokens_per_tile),
                 q_tiles * cutlass.Int32(self.heads * self.b),
+                clamp_kv=self.page_size == 0,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         # Only a has_sink specialization reads sinks; any other plan would ignore the
         # operand.
@@ -1706,7 +1733,8 @@ def compile(  # noqa: A001
     if max(d_qk, d_v) > PARAMS.head_tile:
         raise ValueError("SM90 declared dimensions exceed the specialized head tile")
     if PARAMS.thd_varlen:
-        s_q = s_kv = 0
+        # A paged plan keeps S_kv: the page-table capacity bounds the KV walk.
+        s_q, s_kv = 0, s_kv if PARAMS.page_size else 0
     return _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, target=target, d_qk=d_qk, d_v=d_v)
 
 
@@ -1745,28 +1773,34 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
 
     # Axis order is plan metadata, shared by descriptor construction and kernel
     # coordinates. Physical strides are Int64 runtime leaves in the pointer host.
-    def order(stride, shape, heads):
-        if PARAMS.thd_varlen:
+    def order(stride, shape, heads, pool=False):
+        if PARAMS.thd_varlen and not pool:
             return (2, 0, 1)
         return (3, *sorted(range(3), key=lambda mode: (stride[mode], shape[mode], mode))) if heads == 1 else (3, 1, 2, 0)
 
     kernel.thd_lse_head_stride = int(lse_stride[1]) if PARAMS.thd_varlen and lse_stride else 0
+    paged = PARAMS.page_size > 0
     kernel.tma_orders = tuple(
-        order(stride, shape, heads)
-        for stride, shape, heads in (
-            (q_stride, (b, h_q, s_q), kernel.heads_per_tile),
-            (k_stride, (b, h_kv, s_kv), 1),
-            (v_stride, (b, h_kv, s_kv), 1),
-            (o_stride, (b, h_q, s_q), kernel.heads_per_tile),
+        order(stride, shape, heads, pool)
+        for stride, shape, heads, pool in (
+            (q_stride, (b, h_q, s_q), kernel.heads_per_tile, False),
+            (k_stride, (b, h_kv, s_kv), 1, paged),
+            (v_stride, (b, h_kv, s_kv), 1, paged),
+            (o_stride, (b, h_q, s_q), kernel.heads_per_tile, False),
         )
     )
+    if PARAMS.thd_varlen and PARAMS.split_kv > 1:
+        # Compact [split, token, head, D] partials: split is the map's outer axis.
+        kernel.tma_orders = (*kernel.tma_orders[:3], (3, 1, 2, 0))
     return compile_host(
         kernel,
         STORAGE_DTYPE,
         d_qk,
         d_v,
-        PARAMS.has_lse,
+        # A THD split always writes partial Stats; this names the final (declared) output.
+        lse_stride is not None if kernel.thd_split else PARAMS.has_lse,
         bool(PARAMS.thd_varlen and lse_stride and lse_stride[2] == 1 and lse_stride[1] != 1),
         _cache_key,
         target,
+        split_host=_host_thd_split if kernel.thd_split else None,
     )

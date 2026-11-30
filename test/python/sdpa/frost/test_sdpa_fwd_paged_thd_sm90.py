@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""SM90 THD queries over paged K/V: graph origins, replay, and split/packed plans."""
+
+import pytest
+
+from frost_test_utils import _SM, requires_dsl
+from sdpa.frost.test_sdpa_fwd_paged_thd_origins import test_paged_thd_origins_rebind_and_capture as _check_origins
+
+pytestmark = [requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires native SM90")]
+
+
+@pytest.mark.parametrize(
+    "dim,dtype_name,pool_layout,stats_layout,splits,pack_gqa,page",
+    [
+        pytest.param(128, "bfloat16", "hnd", "token", 1, False, 16, marks=pytest.mark.L0, id="bf16_d128_unsplit"),
+        pytest.param(128, "float16", "nhd", "head", 5, True, 16, marks=pytest.mark.L0, id="fp16_d128_split5_packed"),
+        pytest.param(256, "bfloat16", "mixed", "token", 3, True, 64, marks=pytest.mark.L0, id="bf16_d256_split3_packed"),
+        pytest.param(64, "bfloat16", "hnd", "head", 2, True, 8, marks=pytest.mark.L1, id="bf16_d64_split2_packed"),
+        pytest.param(128, "bfloat16", "mixed", "head", 1, True, 128, marks=pytest.mark.L1, id="bf16_d128_packed_page128"),
+        pytest.param(256, "float16", "hnd", "token", 1, False, 32, marks=pytest.mark.L1, id="fp16_d256_unsplit"),
+        pytest.param((192, 128), "bfloat16", "nhd", "token", 4, True, 16, marks=pytest.mark.L1, id="bf16_d192x128_split4"),
+        pytest.param(128, "bfloat16", "hnd", "token", 16, True, 16, marks=pytest.mark.L1, id="bf16_d128_split16_packed"),
+    ],
+)
+def test_origins_rebind_and_capture(dim, dtype_name, pool_layout, stats_layout, splits, pack_gqa, page):
+    _check_origins(dim, dtype_name, pool_layout, stats_layout, 1, splits, pack_gqa, page_size=page, kv_bound=1024, allow_sm90=True)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("splits,sink", [(1, 2.0), (4, -3.0)])
+def test_origins_window_and_sink(splits, sink):
+    _check_origins(128, "bfloat16", "hnd", "token", 1, splits, True, window_left=97, sink=sink, kv_bound=1024, allow_sm90=True)

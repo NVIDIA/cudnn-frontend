@@ -253,8 +253,9 @@ def test_split_launch_domain():
 
     params = config_sm90.TemplateParams(split_kv=3)
     config_sm90.validate_params(params)
-    with pytest.raises(ValueError, match="dense Q"):
-        config_sm90.validate_params(replace(params, thd_varlen=True))
+    with pytest.raises(ValueError, match="requires paged KV"):
+        config_sm90.validate_params(replace(params, thd_varlen=True, seq_kv_lens_present=True))
+    config_sm90.validate_params(replace(params, thd_varlen=True, seq_kv_lens_present=True, page_size=16))
     for splits in (0, 65536, True):
         with pytest.raises(ValueError, match="split_kv"):
             config_sm90.validate_params(replace(params, split_kv=splits))

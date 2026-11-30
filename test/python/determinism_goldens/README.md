@@ -10134,3 +10134,36 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 python -m pytest linear_attention/hopper/test_kda_summary_sm90.py \
   linear_attention/hopper/test_kda_sm90_cuda.py -m L0 -q -s
 ```
+
+### SM90 THD-Q paged forward — 2026-11-30
+
+`sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py` adds five L0 cases
+for the three-WG engine with ragged (THD) queries over paged K/V: FP16 D128
+unpacked page 16, BF16 D128 packed page 64, FP16 D128 packed split 7, BF16
+D256 packed split 3 at page 8, and BF16 D64 packed split 16. Every case uses
+bottom-right causal with a left window of 700, per-head sinks, an empty
+sequence, a one-key sequence and a 1000-key cache that crosses split spans.
+Each run compares O and Stats with an independent FP64 reference, then checks
+raw bytes for fixed-input replay under concurrent work, the sequence alone vs
+packed, reordered and duplicated (up to 81 sequences), a changed neighbour,
+untouched packed capacity tails and unmodified inputs.
+
+Five golden records under `6521230c64ce3d35` were recorded into a new
+directory, inspected (O and Stats of the 42 live tokens), copied, and
+checked by a strict run with recording unset.
+
+H100 NVL cc9.0, driver 595.71.05, Torch 2.14.1+cu130, cuDNN 9.28.0.38,
+DSL 4.8.0: the strict run passed 5 of 5 L0 cases, zero failures or skips.
+The graph suite `test_sdpa_fwd_paged_thd_sm90.py` (physical Q/O/Stats
+origins, rebinding, CUDA Graph replay under `set_sync_debug_mode("error")`)
+passed 10 of 10 L0+L1 cases. Memcheck (API-error reporting off: the only
+reports were a host `cudaVersion` probe above the 13.2 driver), racecheck
+and synccheck each reported zero errors on five standalone cases, filtered to
+`kns=three_wg`. Batch invariance across split counts or packing choices is
+not claimed.
+
+```bash
+LD_LIBRARY_PATH=<cudnn 9.28.0.38 lib>:$LD_LIBRARY_PATH CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+python -m pytest sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py -m L0 -q -rs
+```

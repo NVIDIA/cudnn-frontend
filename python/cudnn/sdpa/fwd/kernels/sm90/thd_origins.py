@@ -123,6 +123,8 @@ def build_thd_origin_setup_kernel(
     token_strides,
     caps,
     specs: cutlass.Constexpr,
+    paged_kv: cutlass.Constexpr[bool] = False,
+    o_compact: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Metadata, clamped token origins, then the per-sequence O/K/V maps.
 
@@ -150,7 +152,6 @@ def build_thd_origin_setup_kernel(
             )
     cute.arch.barrier()
     step = cutlass.Int32(THD_SETUP_THREADS // 32)
-    cu_k = 2 * n_batch + 1
     emit_origin_maps(
         base_o_desc,
         maps,
@@ -165,40 +166,44 @@ def build_thd_origin_setup_kernel(
         step,
         lane,
         origins,
-        origin_row(specs, ROW_O),
+        # Split partials sit at compact prefixes; the combine places final O rows.
+        -1 if o_compact else origin_row(specs, ROW_O),
     )
-    emit_origin_maps(
-        base_k_desc,
-        maps,
-        meta,
-        cu_k,
-        k,
-        n_batch,
-        token_strides[ROW_K],
-        cutlass.Int64(caps[ROW_K]),
-        n_batch + 1,
-        warp,
-        step,
-        lane,
-        origins,
-        origin_row(specs, ROW_K),
-    )
-    emit_origin_maps(
-        base_v_desc,
-        maps,
-        meta,
-        cu_k,
-        v,
-        n_batch,
-        token_strides[ROW_V],
-        cutlass.Int64(caps[ROW_V]),
-        2 * n_batch + 1,
-        warp,
-        step,
-        lane,
-        origins,
-        origin_row(specs, ROW_V),
-    )
+    if cutlass.const_expr(not paged_kv):
+        # Paged K/V pools keep their pool-shaped maps; the page tables address them.
+        cu_k = 2 * n_batch + 1
+        emit_origin_maps(
+            base_k_desc,
+            maps,
+            meta,
+            cu_k,
+            k,
+            n_batch,
+            token_strides[ROW_K],
+            cutlass.Int64(caps[ROW_K]),
+            n_batch + 1,
+            warp,
+            step,
+            lane,
+            origins,
+            origin_row(specs, ROW_K),
+        )
+        emit_origin_maps(
+            base_v_desc,
+            maps,
+            meta,
+            cu_k,
+            v,
+            n_batch,
+            token_strides[ROW_V],
+            cutlass.Int64(caps[ROW_V]),
+            2 * n_batch + 1,
+            warp,
+            step,
+            lane,
+            origins,
+            origin_row(specs, ROW_V),
+        )
     nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
 
 

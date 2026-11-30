@@ -616,7 +616,6 @@ def test_sm90_template_params_are_validated(over, why):
     [
         pytest.param(dict(device_cc=(8, 9)), id="sm89"),
         pytest.param(dict(device_cc=(10, 0)), id="sm100"),
-        pytest.param(dict(has_paged_kv=True, page_size=128, padded=True, thd=True), id="paged-thd"),
     ],
 )
 def test_sm90_row_declines_what_it_never_claimed(declared):

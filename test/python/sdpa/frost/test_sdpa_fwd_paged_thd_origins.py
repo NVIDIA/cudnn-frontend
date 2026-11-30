@@ -63,13 +63,15 @@ def test_paged_thd_origins_rebind_and_capture(
     heads_override=None,
     q_bound=None,
     batch_override=None,
+    allow_sm90=False,
 ):
     import cudnn
     import torch
     from cudnn.engines.manifest import family_for
     from cudnn.frost.buffers import cutedsl_arch_requirement_error
 
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+    hopper = allow_sm90 and torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+    if not hopper and (not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))):
         pytest.skip("SM100/SM103/SM107 physical THD origin path")
     rubin = torch.cuda.get_device_capability() == (10, 7)
     if rubin and (reason := cutedsl_arch_requirement_error((10, 7))) is not None:
@@ -79,7 +81,7 @@ def test_paged_thd_origins_rebind_and_capture(
     if rubin and not ((native_rubin_shape and splits == 1) or native_rubin_split):
         pytest.skip("native SM107 paged origins: D64/D128 CGA1/2 or D192/V128 CGA2 unsplit, or D64 CGA1 split")
     engine = "sdpa_fwd_sm107_d128_multi_q" if rubin else "sdpa_fwd_prefill_sm100"
-    if dim != 64 and cga == 1 and splits == 1 and torch.cuda.get_device_capability() not in ((10, 0), (10, 7)):
+    if not hopper and dim != 64 and cga == 1 and splits == 1 and torch.cuda.get_device_capability() not in ((10, 0), (10, 7)):
         pytest.skip("CGA1 paged prefill is currently admitted on SM100/SM107")
     torch.manual_seed(261026737)
     d_qk, d_v = dim if isinstance(dim, tuple) else (dim, dim)
@@ -95,6 +97,8 @@ def test_paged_thd_origins_rebind_and_capture(
             if cga == 1 and (splits > 1 or single_q or (d_qk <= 64 and q_bound is not None and q_bound <= 128 and not pack_gqa))
             else "sdpa_fwd_sm100_d128_multi_q"
         )
+    if hopper:
+        engine = "sdpa_fwd_sm90_f16_three_wg"
     batch, heads, kv_heads, maximum, page, kv_max = (
         2,
         (24 if d_qk in (192, 576) else 16),
@@ -213,7 +217,7 @@ def test_paged_thd_origins_rebind_and_capture(
         io_data_type=io_type,
         intermediate_data_type=cudnn.data_type.FLOAT,
         compute_data_type=cudnn.data_type.FLOAT,
-        is_override_shape_enabled=True,
+        is_override_shape_enabled=not hopper,
     )
     nodes = {name: graph.tensor_like(first[name]) for name in graph_ports if name not in ("q", "o", "stats")}
     nodes["q"] = graph.tensor(dim=(batch, heads, maximum, d_qk), stride=(maximum * heads * d_qk, d_qk, heads * d_qk, 1), data_type=io_type)
@@ -278,7 +282,7 @@ def test_paged_thd_origins_rebind_and_capture(
     graph.check_support()
     graph.build_plans()
     assert graph.get_plan_name_at_index(graph._plan_index).startswith(engine)
-    if not rubin and (d_qk == 64 or (d_qk == 256 and splits > 1)):
+    if not rubin and not hopper and (d_qk == 64 or (d_qk == 256 and splits > 1)):
         plan = graph._compiled_plans[graph._plan_index]
         decode_tile = splits > 1 or (cga != 2 and not pack_gqa and maximum <= 128)
         expected_template = ("decode_d128_f16" if decode_tile else "prefill_d128_f16") if d_qk == 64 else "prefill_d256_f16"
@@ -367,7 +371,8 @@ def test_paged_thd_origins_rebind_and_capture(
 
     captures = []
     try:
-        for values, shift in ((first, 0), (buffers(wide=True), 32)):
+        # SM90 plans take no execute-time stride overrides, so they bind the declared buffers only.
+        for values, shift in ((first, 0),) if hopper else ((first, 0), (buffers(wide=True), 32)):
             state = fill(values, shift)
             pack = {nodes[name]: values[name] for name in graph_ports}
             overrides = dict(
@@ -375,6 +380,8 @@ def test_paged_thd_origins_rebind_and_capture(
                 override_shapes=[nodes[name].get_dim() for name in ("q", "o")],
                 override_strides=[(maximum * values[name].stride(0), values[name].stride(1), values[name].stride(0), 1) for name in ("q", "o")],
             )
+            if hopper:
+                overrides = {}
             poison(values)
             torch.cuda.set_sync_debug_mode("error")
             try:

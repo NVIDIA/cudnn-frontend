@@ -678,14 +678,16 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         p = params.page_size
         if p % 8 or (p < TILE_N and TILE_N % p) or (p >= TILE_N and p % TILE_N):
             raise ValueError("SM90 page_size must be divisible by 8 and divide 64 or be a multiple of 64")
-        if params.thd_varlen or not params.seq_kv_lens_present:
-            raise ValueError("SM90 paged KV requires dense Q and device KV lengths")
+        if not params.seq_kv_lens_present:
+            raise ValueError("SM90 paged KV requires device KV lengths")
+        if params.thd_origins is not None and (params.thd_origins[1] is not None or params.thd_origins[2] is not None):
+            raise ValueError("SM90 paged K/V origins are described by the page tables, not THD offsets")
     if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512):
         raise ValueError("SM90 head_tile must be 128, 256 or 512")
     if type(params.split_kv) is not int or not 1 <= params.split_kv <= 65535:
         raise ValueError("SM90 split_kv must be an integer in [1, 65535]")
-    if params.thd_varlen and params.split_kv > 1:
-        raise ValueError("SM90 split-KV requires dense Q")
+    if params.thd_varlen and params.split_kv > 1 and not params.page_size:
+        raise ValueError("SM90 THD split-KV requires paged KV")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         raise ValueError(f"{name} requires uniform FP16 or BF16 Q/K/V/O")
     from .config_sm100 import pack_gqa_supported
