@@ -3465,15 +3465,15 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     GQA16 and KV lengths through 32K with the same physical-grid score and
     bounded partial workspace, excluding splits with more waves than partitions.
     SM100/103 D64 / D256 GQA prefixes take :func:`sm100_paged_packed_split_choice` (packed); Rubin D64 GQA prefixes take the Rubin
-    budget below inside ``SM107_PAGED_D64_SPLIT_*``. On cc 10.3 the D128 envelope also
-    admits pages 32 / 64, s_q from 16, S_kv to 131072 and b to 16 (``SM100_PAGED_D128_WIDE_*``).
+    budget below inside ``SM107_PAGED_D64_SPLIT_*``. On cc 10.3 and cc 10.7 the D128 envelope also
+    admits pages 32 / 64 / 128 and s_q from 16 (``SM100_PAGED_D128_WIDE_*``); cc 10.3 also S_kv to 131072 and b to 16.
     """
     sm100_splits = sm100_paged_packed_split_choice(caps, facts)
     if sm100_splits > 1:
         return sm100_splits, True
     if (facts.d_qk, facts.d_v) == (256, 256):
         return _paged_d256_thd_split_choice(caps, facts), False
-    wide = caps.sm_lo == 100 and facts.device_cc in SM100_PAGED_D128_WIDE_CCS
+    wide = (caps.sm_lo == 100 and facts.device_cc in SM100_PAGED_D128_WIDE_CCS) or caps.sm_lo == 107
     d128 = (
         paged_thd_split_domain(caps, facts)
         and (facts.d_qk, facts.d_v) == (128, 128)

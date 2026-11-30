@@ -1691,7 +1691,10 @@ def test_sm107_paged_unpacked_cga_tile_keys_apart(monkeypatch):
     study = "rubin_paged_unpacked_waves_20261128"
     base = dict(b=1, h_q=24, h_kv=8, s_q=hi, s_kv=8192, page_size=64, max_total_seq_len_q=hi, device_sm_count=sms)
     f = lambda **over: _sm107_paged_facts(**{**base, **over})
-    for h_q, h_kv in ((24, 8), (40, 8), (48, 8), (28, 4), (32, 16), (32, 32), (112, 16), (18, 18)):  # groups 3, 5, 6, 7, 2 and MHA unpacked
+    # Groups 2 and MHA split here on cc 10.7 (the D128 split envelope, rubin_paged_thd_short_q_split_20261130), so they leave the class
+    for h_q, h_kv in ((32, 16), (32, 32), (18, 18)):
+        assert heuristics.paged_thd_split_choice(spec.capabilities, f(h_q=h_q, h_kv=h_kv, s_q=hi - 61, max_total_seq_len_q=hi - 61))[0] > 1
+    for h_q, h_kv in ((24, 8), (40, 8), (48, 8), (28, 4), (112, 16)):  # groups 3, 5, 6, 7 unpacked
         for s_kv in (8192, 8192 + 1):  # on and off the KV tile
             for b in (1, 2, 3, 4, 6, 8, 16, 64):
                 x = f(b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, s_q=hi - 61, max_total_seq_len_q=b * (hi - 61))
@@ -1761,8 +1764,8 @@ def test_sm107_paged_unpacked_short_q_keys_apart(monkeypatch):
             short_gqa = h_q != h_kv and s_kv <= kv  # GQA over a short cache keeps rubin_paged_unpacked_bands_20261128's entries
             assert pt.matched_entry(spec.name, f(h_q=h_q, h_kv=h_kv, s_kv=s_kv)).study == ("rubin_paged_unpacked_bands_20261128" if short_gqa else study)
             assert heuristics._knob_sets(spec, f(h_q=h_q, h_kv=h_kv, s_kv=s_kv))[0].cga == pt.PAGED_UNPACKED_CLUSTER_CTAS
-    # S_q 48 stays off the split chooser over any cache, so the launch sweeps reach b 1
-    sweeps = [(24, 8, s_kv, "prefill_short_q") for s_kv in (kv, kv - 127)] + [(32, 32, s_kv, "prefill_short_q") for s_kv in (kv, kv - 127)]
+    # Group 3 stays off the split chooser over any cache, so the launch sweeps reach b 1 (MHA splits there on cc 10.7)
+    sweeps = [(24, 8, s_kv, "prefill_short_q") for s_kv in (kv, kv - 127)]
     sweeps += [(24, 8, s_kv, "prefill_short_q_long_kv") for s_kv in (kv + 1, 8 * kv, 8 * kv + 1)]
     for h_q, h_kv, s_kv, phase in sweeps:
         facts = [f(b=b, s_q=48, h_q=h_q, h_kv=h_kv, s_kv=s_kv, max_total_seq_len_q=b * 48) for b in (1, 2, 4, 8, 16, 32, 64)]
@@ -1772,10 +1775,10 @@ def test_sm107_paged_unpacked_short_q_keys_apart(monkeypatch):
         assert verdicts == sorted(verdicts, key=lambda v: v == placement.TRAIL), (h_q, s_kv)  # once trailing, a larger launch trails
     for s_kv in (8 * kv, 8 * kv + 1):  # MHA over a long cache: one wave of clusters keys apart and leads; past it keeps its class
         b = sms // (pt.PAGED_UNPACKED_CLUSTER_CTAS * 26)
-        one_wave = f(b=b, s_q=48, h_q=26, h_kv=26, s_kv=s_kv, max_total_seq_len_q=b * 48)
+        one_wave = f(b=b, s_q=8, h_q=26, h_kv=26, s_kv=s_kv, max_total_seq_len_q=b * 8)  # below the split envelope's 16 queries
         assert pt.class_key(spec.name, one_wave)[4] == "prefill_short_q_long_kv" and pt.matched_entry(spec.name, one_wave).study == study
         assert placement.place(spec, one_wave) == placement.LEAD
-        past = f(b=b + 1, s_q=48, h_q=26, h_kv=26, s_kv=s_kv, max_total_seq_len_q=(b + 1) * 48)
+        past = f(b=b + 1, s_q=8, h_q=26, h_kv=26, s_kv=s_kv, max_total_seq_len_q=(b + 1) * 8)
         assert pt.class_key(spec.name, past)[4] == "prefill"
     assert pt.class_key(spec.name, f(s_q=q + 1, max_total_seq_len_q=8 * (q + 1)))[4] == "prefill_one_q_tile"
     assert pt.class_key(spec.name, f(h_q=32, h_kv=8))[4] == "prefill"  # the row packs group 4
