@@ -4,6 +4,30 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM90 D64 packed and split GQA decode
+
+| Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
+|---|---|---|---|---|
+| 20540, dense queries with dense or paged KV | FP16, BF16 | O and natural-log FP32 Stats | Byte-identical | Byte-identical at fixed split count |
+
+The forward graph selects PackGQA at G8 and three KV splits. Each sequence
+has four query tokens, 257 KV tokens, a bottom-right window and per-head sinks.
+O and Stats matched an independent FP64 reference. The replay check covers
+fresh storage, concurrent work, empty sequences, duplication, reordering and
+a changed neighbor across 129 batch slots. A separate one-token graph checks
+independent page tables and base-2 Stats after rebinding and capture.
+
+H100 SXM and H200 each passed four strict golden comparisons and both paged
+rebind cases with cuDNN 9.24.0, CuTe DSL 4.8.0 and Torch 2.14.1+cu130. Each
+runtime has its own records. The two GPUs produced identical hashes for all
+four input and output sets. From `test/python`, run
+
+```bash
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -m L0 \
+    sdpa/frost/test_sdpa_fwd_split_sm90_determinism.py sdpa/frost/test_sdpa_fwd_paged_sm90.py \
+    -k 'd64_decode_graph_replay or d64-g8-decode'
+```
+
 ### Batch-invariant RMSNorm forward (2026-11-27)
 
 All 75 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on a B200 (SM100,

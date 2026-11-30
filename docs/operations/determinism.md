@@ -1064,6 +1064,11 @@ reordering, duplication and changed-neighbor capture replay. Eight new
 runtime goldens accompany the independent numerical checks. This is
 forward-only evidence; SM121 and other runtimes remain unverified.
 
+On SM90, exact D64 FP16/BF16 forward with dense queries, G8, PackGQA and a fixed
+split count preserves O and FP32 Stats byte for byte across replay and batch
+reordering. This covers dense and paged K/V with a sink, bottom-right window
+and per-sequence lengths. Backward uses a separate engine.
+
 SM90 D512 dense split forward preserves per-sequence O/Stats bytes across replay, fresh storage, duplicated/reordered batches and changed neighbors under a fixed split count and PackGQA choice. The qualification covers FP16 and BF16 with masked, padded inputs and sinks, including partial PackGQA groups G12 and G128. Different split counts or packing configurations may round differently. THD split and backward are outside this addition.
 
 SM90 native D128/D256 forward on the D512 body (its head_tile 128/256 path at the
