@@ -12,11 +12,13 @@ Kernel kinds (K = 512, cluster (2, 1) with the 2-CTA 256 x 256 tile unless ``one
 - "dglu_bf16", "dglu": the BF16 and MXFP8 dSwiGLU kernels, dY [rows, K] x W2 [E, N, K] with the saved C [rows, 2N] ->
   BF16 D [rows, 2N] and dprob (``deterministic=True``: one FP32 slot per 256-wide N tile); the input signal.
 
-On SM107 "glu" and "dglu" build the Rubin twins (stock SF atoms only).  The Rubin dGLU has no ``deterministic``: it adds
-the FP32 dprob partials with atomics in tile arrival order, so its dprob (``dprob_atomic``) is compared with a tolerance.
+On SM107 "glu" and "dglu" build the Rubin twins; with ``compact_sfa_sf_warp`` they read the compact rows in the 128-lane
+SFA TMEM layout (no SF warp).  The Rubin dGLU has no ``deterministic``: it adds the FP32 dprob partials with atomics in
+tile arrival order, so its dprob (``dprob_atomic``) is compared with a tolerance.
 
 MXFP8 operands are E4M3 codes with E8M0 exponents, kept row-major (``a_exp``, ``b_exp``) and as the swizzled SF atoms
-the kernels read (``sfa``, ``sfb``); with ``compact_sfa_sf_warp`` the kernel reads ``a_exp`` and builds the atoms.
+the kernels read (``sfa``, ``sfb``); with ``compact_sfa_sf_warp`` the kernel reads ``a_exp`` itself.  A variant with
+the "nvfp4_" prefix runs the NVFP4 recipe instead (the Rubin GLU only): E2M1 codes with E4M3 scales in the same fields.
 """
 
 import pytest
@@ -28,6 +30,8 @@ from gemm.cutedsl.test_grouped_gemm_streaming_signal import levels, release_orde
 
 HIDDEN = 512
 SF_VEC_SIZE = 32
+#: Scale-factor vector size by recipe.
+SF_VEC_SIZES = {"mxfp8": SF_VEC_SIZE, "nvfp4": 16}
 #: Scale-factor atom: 128 rows x 4 scales, 512 bytes (tcgen05 block-scaled MMA layout).
 SF_ATOM_COLS = 4
 #: NaN as an E4M3 code, in both bytes of a BF16 and as an E8M0 scale: a tile read before its producer wrote it carries
@@ -51,14 +55,12 @@ def is_rubin():
     return tuple(torch.cuda.get_device_capability()) == (10, 7)
 
 
-def require_kernel(kind, compact):
-    """Skip what this GPU's kernel of ``kind`` does not take: on SM107, N_CHUNK and the compact SF warp."""
-    if not is_rubin():
-        return
-    if kind == "quant":
+def require_kernel(kind, recipe="mxfp8"):
+    """Skip what this GPU's kernel of ``kind`` does not take: on SM107, N_CHUNK; NVFP4 runs on the Rubin GLU only."""
+    if recipe == "nvfp4" and not (kind == "glu" and is_rubin()):
+        pytest.skip("NVFP4 streaming signal cases: the SM107 (Rubin) GLU only")
+    if is_rubin() and kind == "quant":
         pytest.skip("N_CHUNK on the SM107 (Rubin) quant kernel is not wired yet")
-    if compact:
-        pytest.skip("compact_sfa_sf_warp: the SM100 kernels only (the Rubin twins take SF atoms)")
 
 
 def kernel_class(kind, rubin):
@@ -77,12 +79,12 @@ def kernel_class(kind, rubin):
     return cls
 
 
-def make_kernel(kind, experts, one_cta=False, **options):
+def make_kernel(kind, experts, one_cta=False, recipe="mxfp8", **options):
     """The kernel of ``kind``; an option naming a construction argument overrides it (the rejection tests)."""
     import cutlass
     from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
 
-    require_kernel(kind, bool(options.get("compact_sfa_sf_warp")))
+    require_kernel(kind, recipe)
     rubin = kind in ("glu", "dglu") and is_rubin()
     common = dict(
         acc_dtype=cutlass.Float32,
@@ -94,7 +96,7 @@ def make_kernel(kind, experts, one_cta=False, **options):
         weight_mode=MoEWeightMode.DENSE,
     )
     if kind != "dglu_bf16":
-        common.update(sf_vec_size=SF_VEC_SIZE, discrete_col_sfd=False)
+        common.update(sf_vec_size=SF_VEC_SIZES[recipe], discrete_col_sfd=False)
     if kind in ("quant", "glu"):
         common["generate_sfd"] = False
     if kind == "quant":
@@ -107,7 +109,7 @@ def make_kernel(kind, experts, one_cta=False, **options):
         common["act_func"] = "dswiglu"
         if not rubin:
             options.setdefault("deterministic", True)
-    # compact_sfa_sf_warp is passed only when on: the BF16 and Rubin kernels have no such argument.
+    # compact_sfa_sf_warp is passed only when on: the BF16 kernels have no such argument.
     if not options.get("compact_sfa_sf_warp"):
         options.pop("compact_sfa_sf_warp", None)
     common.update({name: options.pop(name) for name in list(options) if name in common})
@@ -128,12 +130,18 @@ def trigger_options(kind):
     return dict(use_pdl=True, launch_pdl_dependents_at_entry=True)
 
 
+def variant_recipe(variant):
+    """The recipe a variant runs: "nvfp4" with the "nvfp4_" prefix, else "mxfp8"."""
+    return "nvfp4" if variant.startswith("nvfp4_") else "mxfp8"
+
+
 def variant_options(kind, problem, variant):
     """Options of an input-signal ``variant``: "signal" (one flag per M tile), "trigger" (the signal and
     ``trigger_options``), "entry" (the entry trigger alone, on the stock dynamic scheduler: without use_pdl,
     which helper_kernel would be the primary of); a "compact" prefix adds ``compact_sfa_sf_warp`` ("compact" alone: on
-    the stock dynamic scheduler)."""
-    options = dict(use_dynamic_sched=True)
+    the stock dynamic scheduler), before which an "nvfp4_" prefix selects the NVFP4 recipe."""
+    options = dict(use_dynamic_sched=True, recipe=variant_recipe(variant))
+    variant = variant.removeprefix("nvfp4_")
     if variant.startswith("compact"):
         options["compact_sfa_sf_warp"] = True
     if variant.endswith(("signal", "trigger")):
@@ -145,8 +153,8 @@ def variant_options(kind, problem, variant):
     return options
 
 
-def stock_kernel(kind, experts, one_cta=False):
-    return make_kernel(kind, experts, one_cta, use_dynamic_sched=True)
+def stock_kernel(kind, experts, one_cta=False, recipe="mxfp8"):
+    return make_kernel(kind, experts, one_cta, recipe, use_dynamic_sched=True)
 
 
 # ---- Problems ----
@@ -159,9 +167,9 @@ def swizzle_sf(scales):
     return scales.view(rows // 128, 4, 32, cols // 4, 4).permute(0, 3, 2, 1, 4).contiguous().view(-1)
 
 
-def sf_cols(k):
+def sf_cols(k, sf_vec_size=SF_VEC_SIZE):
     """Scale columns per row, padded to whole atoms."""
-    return -(-k // (SF_VEC_SIZE * SF_ATOM_COLS)) * SF_ATOM_COLS
+    return -(-k // (sf_vec_size * SF_ATOM_COLS)) * SF_ATOM_COLS
 
 
 def mxfp8_codes(rows, k, generator):
@@ -172,9 +180,21 @@ def mxfp8_codes(rows, k, generator):
     return codes, exponents
 
 
+def nvfp4_codes(rows, k, generator):
+    """E2M1 codes [rows, k] (two per byte; every byte is two finite codes) and E4M3 scales [rows, sf_cols(k, 16)]
+    (2^-3 .. 2^3, the byte (e + 7) << 3; padding columns 2^0)."""
+    sf_vec_size = SF_VEC_SIZES["nvfp4"]
+    codes = torch.randint(0, 256, (rows, k // 2), generator=generator, device="cuda", dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    scales = torch.full((rows, sf_cols(k, sf_vec_size)), 7 << 3, dtype=torch.uint8, device="cuda")
+    scales[:, : k // sf_vec_size] = torch.randint(4, 11, (rows, k // sf_vec_size), generator=generator, device="cuda", dtype=torch.uint8) << 3
+    return codes, scales
+
+
 def complete(problem):
     """The derived fields: offsets (``layout[1:]``, inclusive row ends), sizes and the swizzled SF atoms."""
     experts, n, k = problem["b"].shape
+    if problem.get("recipe") == "nvfp4":
+        k *= 2  # two E2M1 codes per byte
     problem.update(offsets=problem["layout"][1:], rows=problem["a"].shape[0], n=n, k=k)
     if "a_exp" in problem:
         problem["sfa"] = swizzle_sf(problem["a_exp"])
@@ -182,10 +202,10 @@ def complete(problem):
     return problem
 
 
-def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0):
+def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0, recipe="mxfp8"):
     """Expert-major rows padded to ROWS_ALIGNMENT (padding rows hold data too): A [rows, k], B [experts, n, k], alpha,
-    prob [rows, 1, 1]; MXFP8 exponents ``a_exp`` [rows, sf_cols(k)] and ``b_exp`` [experts, n, sf_cols(k)]; the dGLU's C
-    [rows, 2n] and beta [experts]."""
+    prob [rows, 1, 1]; the scale bytes ``a_exp`` [rows, sf_cols(k)] and ``b_exp`` [experts, n, sf_cols(k)] (MXFP8: E8M0
+    exponents; NVFP4: E4M3 scales); the dGLU's C [rows, 2n] and beta [experts]."""
     n = n or N[kind]
     experts = len(tokens_per_expert)
     if kind == "dglu_bf16":
@@ -193,13 +213,14 @@ def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0):
     else:
         generator = torch.Generator(device="cuda").manual_seed(seed)
         rows = max(sum(padded(tokens) for tokens in tokens_per_expert), ROWS_ALIGNMENT)
-        a, a_exp = mxfp8_codes(rows, k, generator)
-        b, b_exp = mxfp8_codes(experts * n, k, generator)
+        codes = nvfp4_codes if recipe == "nvfp4" else mxfp8_codes
+        a, a_exp = codes(rows, k, generator)
+        b, b_exp = codes(experts * n, k, generator)
         layout = torch.zeros(experts + 1, device="cuda", dtype=torch.int32)
         layout[1:] = torch.tensor([padded(tokens) for tokens in tokens_per_expert], device="cuda", dtype=torch.int64).cumsum(0).to(torch.int32)
         alpha = torch.rand(experts, generator=generator, device="cuda") + 0.5
         prob = torch.rand(rows, 1, 1, generator=generator, device="cuda")
-        problem = dict(a=a, a_exp=a_exp, b=b.view(experts, n, k), b_exp=b_exp.view(experts, n, -1), layout=layout, alpha=alpha, prob=prob)
+        problem = dict(a=a, a_exp=a_exp, b=b.view(experts, n, -1), b_exp=b_exp.view(experts, n, -1), layout=layout, alpha=alpha, prob=prob, recipe=recipe)
     if kind.startswith("dglu"):
         generator = torch.Generator(device="cuda").manual_seed(seed + 1000)
         problem["c"] = (torch.randn(problem["a"].shape[0], 2 * n, generator=generator, device="cuda") * 2).to(torch.bfloat16)
@@ -271,19 +292,20 @@ def kernel_args(kernel, problem, *buffers):
     def tensor(x):
         return from_dlpack(x, assumed_align=16)
 
-    def e8m0(x):
-        return tensor(x.view(torch.float8_e8m0fnu))
+    def sf(x):
+        """The scale bytes as the recipe's scale type (MXFP8: E8M0; NVFP4: E4M3)."""
+        return tensor(x.view(torch.float8_e4m3fn if problem.get("recipe") == "nvfp4" else torch.float8_e8m0fnu))
 
     kind, n, k = kernel.test_kind, problem["n"], problem["k"]
     head = [tensor(problem["a"]), tensor(problem["b"].permute(1, 2, 0) if kind.startswith("dglu") else problem["b"])]
-    head += [] if kind == "dglu_bf16" else [e8m0(problem["sfb"])]
+    head += [] if kind == "dglu_bf16" else [sf(problem["sfb"])]
     head += [cutlass.Int32(n), cutlass.Int32(k), cutlass.Int64(k), OperandMajorMode.K, from_dlpack(buffers[-1], assumed_align=128).iterator]
     offsets, alpha, prob = from_dlpack(problem["offsets"], assumed_align=4), tensor(problem["alpha"]), tensor(problem["prob"])
     d = tensor(buffers[1] if kind == "glu" else buffers[0])
     if kind == "dglu_bf16":
         # (c, d, padded_offsets, alpha, beta, prob, dprob, linear_offset, dbias)
         return head + [tensor(problem["c"]), d, offsets, alpha, tensor(problem["beta"]), prob, tensor(buffers[1].unsqueeze(-1)), cutlass.Float32(0.0), None]
-    sfa = e8m0(problem["a_exp"] if kernel.test_compact else problem["sfa"])
+    sfa = sf(problem["a_exp"] if kernel.test_compact else problem["sfa"])
     if kind == "quant":
         # (d, d_col, sfa, sfd_row, sfd_col, amax, norm_const, offsets, alpha, row_scale, bias, prob)
         return head + [d, d, sfa, None, None, None, None, offsets, alpha, None, None, prob]
@@ -543,7 +565,7 @@ def poison_inputs(problem, late):
 def produce_tiles(problem, final, late, signal, order):
     """The fake producer, enqueued on the current stream: per M tile in ``order``, write the late operands' rows and SFA
     bytes (``[t * 256 * Kc, (t + 1) * 256 * Kc)`` of the atoms, and the compact rows), then ``signal[t] = t``."""
-    sf_bytes = ROWS_ALIGNMENT * sf_cols(problem["k"])
+    sf_bytes = ROWS_ALIGNMENT * sf_cols(problem["k"], SF_VEC_SIZES[problem.get("recipe", "mxfp8")])
     for tile in order:
         rows = slice(tile * ROWS_ALIGNMENT, (tile + 1) * ROWS_ALIGNMENT)
         if late in ("a", "both"):
@@ -562,8 +584,8 @@ def producer_case(kind, variant, routing):
     from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import reset_streaming_signal_workspace
 
     tokens = ROUTINGS[routing]
-    problem = make_problem(kind, tokens, seed=7)
-    expected, _ = Launcher(stock_kernel(kind, len(tokens)), problem)(problem)
+    problem = make_problem(kind, tokens, seed=7, recipe=variant_recipe(variant))
+    expected, _ = Launcher(stock_kernel(kind, len(tokens), recipe=problem["recipe"]), problem)(problem)
     kernel = make_kernel(kind, len(tokens), **variant_options(kind, problem, variant))
     capacity, late = problem["rows"] // ROWS_ALIGNMENT, "a" if kind == "dglu_bf16" else "both"
     # A few clusters only, so the producer finds free SMs while the GEMM waits.

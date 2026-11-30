@@ -4,7 +4,8 @@
 """Bitwise determinism of the streaming signal options on the SM100 block-scaled grouped GEMM kernels: N_CHUNK output
 notify on the MXFP8 quant kernel (FC2), and the input signal on the MXFP8 SwiGLU kernel (FC1; stock SF atoms or
 ``compact_sfa_sf_warp``) and on the BF16 and MXFP8 dSwiGLU kernels (``deterministic=True``).  On SM107 the GLU and MXFP8
-dGLU cases run the Rubin twins (stock SF atoms).  The Rubin dGLU adds its FP32 dprob partials with atomics in tile
+dGLU cases run the Rubin twins (stock SF atoms, or the compact rows in the 128-lane SFA TMEM layout), and the "nvfp4_"
+variants the NVFP4 recipe on the Rubin GLU.  The Rubin dGLU adds its FP32 dprob partials with atomics in tile
 arrival order, so its dprob is not deterministic, not even across replays of the stock scheduler: there D is compared
 bit for bit and dprob is left out (not deterministic on the Rubin MXFP8 dGLU).
 
@@ -64,12 +65,13 @@ def test_mxfp8_output_notify_chunk_size_invariance():
 # ---- The input signal (FC1 GLU, dGLU) ----
 
 # Variants (``variant_options``): the signal, with its trigger (the PDL trigger at entry, the GLU's also with its device
-# layout), and with the compact SF warp.
+# layout), and with compact SFA (SM100: the SF warp; SM107: the 128-lane SFA copy).
 REPLAY_CASES = [("glu", v, r) for v in ("signal", "trigger", "compact_signal", "compact_trigger") for r in ("many_experts_64", "big_expert")]
 REPLAY_CASES += [
     (k, v, "many_experts_64")
     for k, v in [("dglu_bf16", "signal"), ("dglu_bf16", "trigger"), ("dglu", "signal"), ("dglu", "trigger"), ("dglu", "compact_signal")]
 ]
+REPLAY_CASES += [("glu", "nvfp4_compact_signal", "many_experts_64"), ("glu", "nvfp4_compact_trigger", "big_expert")]
 
 
 @pytest.mark.L0
@@ -78,14 +80,15 @@ def test_signal_replays_match_dynamic(kind, variant, routing):
     """Every M tile ready: replays on fresh buffers beside concurrent work give the same bytes, which equal the stock
     scheduler's."""
     tokens = bs.ROUTINGS[routing]
-    problem = bs.make_problem(kind, tokens, seed=len(routing))
-    expected = snapshot(run(bs.Launcher(bs.stock_kernel(kind, len(tokens)), problem), problem))
+    problem = bs.make_problem(kind, tokens, seed=len(routing), recipe=bs.variant_recipe(variant))
+    expected = snapshot(run(bs.Launcher(bs.stock_kernel(kind, len(tokens), recipe=problem["recipe"]), problem), problem))
     launcher = bs.Launcher(bs.make_kernel(kind, len(tokens), **bs.variant_options(kind, problem, variant)), problem)
     assert_bitwise(assert_replays(lambda: run(launcher, problem), repeats=REPLAYS), expected, f"{variant} vs stock")
 
 
 RELEASE_CASES = [("glu", "signal"), ("glu", "trigger"), ("glu", "compact_signal"), ("glu", "compact_trigger")]
 RELEASE_CASES += [("dglu_bf16", "signal"), ("dglu", "signal"), ("dglu", "compact_signal")]
+RELEASE_CASES += [("glu", "nvfp4_signal"), ("glu", "nvfp4_compact_signal"), ("glu", "nvfp4_compact_trigger")]
 
 
 @pytest.mark.L0
@@ -128,6 +131,7 @@ def test_target_expert_batch_invariance(kind, variant):
 
 
 WARM_CASES = [("quant", "n_chunk"), ("glu", "signal"), ("glu", "compact_signal"), ("dglu_bf16", "signal"), ("dglu", "signal"), ("dglu", "compact_signal")]
+WARM_CASES += [("glu", "nvfp4_compact_signal")]
 
 
 @pytest.mark.L0
@@ -139,9 +143,9 @@ def test_claim_slot_release_warm_stress(kind, variant):
     from warm_stress import StressCase, assert_warm_stress
 
     clusters, tokens = 4, bs.ROUTINGS["big_expert"]
-    problem = bs.make_problem(kind, tokens, seed=13)
+    problem = bs.make_problem(kind, tokens, seed=13, recipe=bs.variant_recipe(variant))
     assert problem["rows"] == sum(bs.padded(t) for t in tokens), "every output row is written, so the sentinel fill is overwritten"
-    stock, _ = bs.Launcher(bs.stock_kernel(kind, len(tokens)), problem)(problem)
+    stock, _ = bs.Launcher(bs.stock_kernel(kind, len(tokens), recipe=problem["recipe"]), problem)(problem)
     if kind == "quant":
         kernel = bs.notify_kernel(len(tokens), problem["n"], 256)
     else:
