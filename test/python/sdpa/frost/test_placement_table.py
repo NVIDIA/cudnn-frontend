@@ -859,7 +859,7 @@ def test_sm80_paged_d256_window_prefill_follows_its_study(s_kv):
 def test_sm80_training_thd_and_d512_window_prefill_follow_their_study(off_tile):
     """sm80_train_fwd_gaps_pcie_20261123 (A100 80GB PCIe): the training harness's equal-length THD d256, ragged THD MHA and dense d512
     sliding-window prefill are owned by the study on both tile sides, and FROST's lead never shrinks as the grid widens. Equal-length THD
-    d128 and ragged THD d128 GQA keep no entry; ragged THD d256 GQA keeps its earlier study."""
+    d128 keeps no entry; ragged THD d128 GQA is sm80_thd_ragged_d128_gqa_v2_20261130's; ragged THD d256 GQA keeps its earlier study."""
     row = "sdpa_fwd_prefill_sm80"
     study = "sm80_train_fwd_gaps_pcie_20261123"
 
@@ -885,8 +885,32 @@ def test_sm80_training_thd_and_d512_window_prefill_follow_their_study(off_tile):
     assert pt.lookup(row, thd(1, 4, 1, 128)) is False
     assert pt.lookup(row, thd(64, 32, 8, 1024)) is True
     assert pt.matched_entry(row, thd(16, 16, 4, 2048, d=128)) is None
-    assert pt.matched_entry(row, thd(16, 16, 4, 2048, d=128, ragged=True)) is None
+    assert pt.matched_entry(row, thd(16, 16, 4, 2048, d=128, ragged=True)).study == "sm80_thd_ragged_d128_gqa_v2_20261130"
     assert pt.matched_entry(row, thd(16, 16, 4, 2048, ragged=True)).study == "sm80_thd_d256_v2_20261117"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("off_tile", [False, True], ids=["on_tile", "off_tile"])
+def test_sm80_ragged_thd_d128_gqa_prefill_follows_its_study(off_tile):
+    """sm80_thd_ragged_d128_gqa_v2_20261130 (A100 80GB PCIe): the training harness's ragged THD d128 GQA prefill is owned by the study on
+    both tile sides, FROST's lead never shrinks as the batch grows, short launches keep the backend and a context-parallel shard leads."""
+    row = "sdpa_fwd_prefill_sm80"
+    study = "sm80_thd_ragged_d128_gqa_v2_20261130"
+
+    def thd(b, h_q, h_kv, s, s_kv=None):
+        s += off_tile
+        s_kv = s if s_kv is None else s_kv + off_tile
+        base = dict(b=b, h_q=h_q, h_kv=h_kv, s_q=s, s_kv=s_kv, d_qk=128, d_v=128, causal=True, bottom_right=s_kv != s, device_cc=(8, 0))
+        return _facts(**base, has_paged_kv=False, thd=True, max_total_seq_len_q=b * s // 2)
+
+    for shape in [(b, h_q, h_kv, s) for b in (1, 16) for h_q, h_kv in ((8, 2), (32, 8), (6, 3)) for s in (256, 4096)]:
+        assert pt.matched_entry(row, thd(*shape)).study == study, shape
+    for h_q, h_kv in ((8, 2), (32, 8), (12, 4)):
+        for s, s_kv in ((256, None), (1024, None), (1024, 8192), (8192, None)):
+            leads = [pt.lookup(row, thd(b, h_q, h_kv, s, s_kv)) for b in (1, 2, 4, 8, 16, 32, 64)]
+            assert leads == sorted(leads), (h_q, h_kv, s, s_kv, leads)
+    assert pt.lookup(row, thd(1, 6, 3, 1024)) is False
+    assert pt.lookup(row, thd(64, 8, 2, 8192)) is True
 
 
 @pytest.mark.L0
