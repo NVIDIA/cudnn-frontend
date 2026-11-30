@@ -120,6 +120,7 @@ from cudnn.sdpa.fwd.engines import (
     paged_thd_split_domain,
     packed_thd_split,
     thd_split_domain,
+    sm90_paged_thd_domain,
     _selected_d_shape,
     _synth_kv_padding,
     _thd_decode_leg,
@@ -299,6 +300,9 @@ _SM90_SPLIT_KV_CTA_COST = 16.0
 _SM90_SPLIT_KV_COMBINE_COST = 0.0
 _SM90_SPLIT_KV_COMBINE_FLOOR = 0.2
 _SM90_DECODE_SPLIT_D_SHAPES = frozenset({(128, 128), (192, 128), (192, 192), (256, 256)})
+# SM90 paged THD prefill on the three-WG body (sm90_paged_thd_split_20261130) takes the same constants with this many CTAs resident per
+# SM: the body is latency-bound (one K/V stage), so its best splits measured past one wave of single CTAs.
+_SM90_PAGED_THD_CTAS_PER_SM = 3
 # SM80 half d256 decode on the short-d256 tile (64-row Q tile, 32-key KV tiles), paged at S_q <= 16 and dense single-row: the wave
 # model mis-splits it in both directions, so it takes a direct rule (_sm80_d256_decode_split_choice): the largest power-of-two split
 # that keeps >= 8 KV tiles per split and <= 16 waves of CTAs. Dense S_q 2-16 keeps the shared model: its S_q 16 cells conflict with
@@ -2462,10 +2466,11 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
     # The flavor the PACKED leg lands on, as mismatch() selects it: a dense-only small tile (Rubin d32 / d64) walks to d128.
     packed = SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga)
     packed_shape = _selected_d_shape(caps, facts, packed)
+    sm90_paged_thd = sm90_paged_thd_domain(caps, facts)
     native_d64 = supports_native_d64_pack(packed_shape, device_cc=facts.device_cc, fp8=not half, paged=facts.has_paged_kv, split_kv=split_kv or 1, cga=cga)
     return (
         True in caps.pack_gqas
-        and (caps.pack_gqa_d_shapes is None or packed_shape in caps.pack_gqa_d_shapes)
+        and (caps.pack_gqa_d_shapes is None or packed_shape in caps.pack_gqa_d_shapes or sm90_paged_thd)
         and not (
             caps.sm_lo == 107
             and half
@@ -2475,7 +2480,7 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
             and not rubin_dense_d128_shared_leg(caps, facts, packed)
         )
         and not (caps.sm_lo == 107 and half and packed_shape == (256, 256) and not rubin_decode_tile and not rubin_paged_thd_d256)
-        and not (facts.thd and not _thd_decode_leg(caps, facts) and (facts.d_qk, facts.d_v) not in caps.thd_pack_gqa_d_shapes)
+        and not (facts.thd and not _thd_decode_leg(caps, facts) and not sm90_paged_thd and (facts.d_qk, facts.d_v) not in caps.thd_pack_gqa_d_shapes)
         and not (facts.has_epilogue_gate and not rubin_decode_tile)
         and facts.h_q != facts.h_kv
         and (
@@ -2516,8 +2521,24 @@ def _sm107_paged_half(caps: Capabilities, facts) -> bool:
     return caps.sm_lo == 107 and facts.has_paged_kv and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
 
 
+def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
+    """SM90 paged THD causal graphs on the timed head pairs and groups (sm90_paged_thd_split_20261130): they pack (0.22-0.99 of
+    unpacked on all 84 training rows) and take the SM90 split model."""
+    return (
+        sm90_paged_thd_domain(caps, facts)
+        and facts.causal
+        and facts.d_qk == facts.d_v
+        and facts.d_qk in (64, 128, 256)
+        and facts.h_kv > 0
+        and facts.h_q % facts.h_kv == 0
+        and facts.h_q // facts.h_kv in (4, 8, 16)
+    )
+
+
 def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     """The measured native-half THD causal family, separate from decode."""
+    if caps.sm_lo == 90:
+        return _sm90_paged_thd_packed(caps, facts)
     native_half = _sm100_f16(caps, facts) or _sm107_paged_half(caps, facts)
     return (
         native_half
@@ -2802,8 +2823,13 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int]) -> 
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
     if _sm80_paged_decode_split(caps, facts):
         return dict(_SM80_PAGED_DECODE_SPLIT)
-    if _sm90_decode_split(caps, facts):
-        return dict(cta_cost=_SM90_SPLIT_KV_CTA_COST, combine_cost=_SM90_SPLIT_KV_COMBINE_COST, combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR)
+    if _sm90_decode_split(caps, facts) or _sm90_paged_thd_packed(caps, facts):
+        return dict(
+            cta_cost=_SM90_SPLIT_KV_CTA_COST,
+            combine_cost=_SM90_SPLIT_KV_COMBINE_COST,
+            combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR,
+            ctas_per_sm=_SM90_PAGED_THD_CTAS_PER_SM if facts.thd else 1,
+        )
     return {}
 
 
@@ -2921,7 +2947,11 @@ def _split_points(
     # own, so it has to consult the same set or it hands back a knob the
     # lowering will reject (d64 wires no split; see config_sm100.CfgD64).
     # Read on the flavor the SPLIT leg lands on (a dense-only small tile walks to d128), as mismatch() does.
-    if caps.split_d_shapes is not None and _selected_d_shape(caps, facts, SdpaFwdKnobs(split_kv=2, pack_gqa=pack_g > 1, cga=cga)) not in caps.split_d_shapes:
+    if (
+        caps.split_d_shapes is not None
+        and _selected_d_shape(caps, facts, SdpaFwdKnobs(split_kv=2, pack_gqa=pack_g > 1, cga=cga)) not in caps.split_d_shapes
+        and not _sm90_paged_thd_packed(caps, facts)
+    ):
         return [no_split]
     # Paged KV is padded by construction and the split composes with the
     # per-batch lengths (it IS the decode lever there) — see mismatch().
@@ -2930,7 +2960,7 @@ def _split_points(
     # Under a window the FP8 model counts the whole cache, so a windowed FP8 sink graph keeps the
     # unsplit plan; MXFP8 keeps it too, and a gated graph's split (the gate rides its combine) carries no sink.
     if (
-        (facts.thd and not ragged_decode)
+        (facts.thd and not ragged_decode and not _sm90_paged_thd_packed(caps, facts))
         or (
             facts.has_sink
             and (

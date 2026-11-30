@@ -2279,3 +2279,34 @@ def test_sm90_paged_d512_follows_its_measurement(s_q, paged):
     shape = dict(b=64, h_q=8, h_kv=2, s_q=s_q, s_kv=4096, d_qk=512, d_v=512, dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0), device_sm_count=132)
     assert placement.place(spec, _facts(**shape)) == placement.LEAD
     assert placement.place(spec, _facts(has_paged_kv=True, page_size=16, padded=True, **shape)) == paged
+
+
+@pytest.mark.L0
+def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
+    """Study sm90_paged_thd_split_20261130: SM90 paged THD causal graphs on D 64 / 128 / 256 with groups 4 / 8 / 16 pack, take the
+    SM90 split model and lead, except past 64 query rows: D64 trails, D128 leads only up to 128 query rows inside one wave of packed
+    tiles. Other groups keep the unpacked, unsplit plan."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
+
+    row = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
+    engine = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm90_f16_three_wg")
+    f = lambda **over: _sm107_paged_facts(
+        **{**dict(b=4, h_q=8, h_kv=1, s_q=16, s_kv=65536, max_total_seq_len_q=64, device_cc=(9, 0), device_sm_count=132), **over}
+    )
+
+    def first(x):
+        return next(k for k in heuristics._knob_sets(engine, x) if mismatch(engine.capabilities, x, k) is None)
+
+    short = f()
+    assert heuristics._sm90_paged_thd_packed(row.capabilities, short)
+    assert first(short).pack_gqa is True and first(short).split_kv > 1
+    assert placement.place(row, short) == placement.LEAD
+    assert placement.place(row, f(d_qk=256, d_v=256, h_q=32, h_kv=2, s_q=128, max_total_seq_len_q=512)) == placement.LEAD
+    assert placement.place(row, f(d_qk=64, d_v=64, h_q=32, h_kv=8, s_q=128, max_total_seq_len_q=512)) == placement.TRAIL
+    assert placement.place(row, f(s_q=128, max_total_seq_len_q=512)) == placement.LEAD  # 64 packed tiles: under one wave
+    assert placement.place(row, f(h_q=64, h_kv=8, s_q=128, max_total_seq_len_q=512)) == placement.TRAIL  # 512 tiles
+    assert placement.place(row, f(s_q=256, max_total_seq_len_q=1024)) == placement.TRAIL
+    for h_q, h_kv in ((40, 8), (16, 16), (24, 8)):  # groups 5, 1, 3: outside the packed domain
+        x = f(h_q=h_q, h_kv=h_kv)
+        assert not heuristics._sm90_paged_thd_packed(row.capabilities, x)
+        assert first(x).pack_gqa is not True and first(x).split_kv in (None, 1)
