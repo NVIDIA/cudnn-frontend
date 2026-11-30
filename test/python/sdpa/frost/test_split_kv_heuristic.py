@@ -1681,6 +1681,97 @@ def test_fp8_sink_split_is_proposed_where_mismatch_admits_it(row, device_cc, d, 
     assert mismatch(caps, facts, SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, pack_gqa=True, split_kv=points[0])) is None
 
 
+def test_sm80_half_sink_split_is_proposed_over_the_whole_cache():
+    """The SM80 half split folds a sink once in its combine (#2399), so the chooser proposes it for a sink graph over the whole cache
+    as it does without one (study sm80_sink_split_20261128: one gpt-oss request over a 128k cache ran 4.4 ms unsplit on A100); a
+    windowed sink graph keeps the unsplit plan. 8/1 over 131072 keys is one packed unit on a 108-SM part."""
+    from dataclasses import replace
+
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+    from cudnn.sdpa.fwd.heuristics import _split_points
+
+    caps = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm80_f16_k_prefetch").capabilities
+    facts = ga.SdpaGraphFacts(
+        b=1,
+        h_q=8,
+        h_kv=1,
+        s_q=1,
+        s_kv=131072,
+        d_qk=64,
+        d_v=64,
+        dtype=cudnn.data_type.BFLOAT16,
+        has_sink=True,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_sm_count=108,
+        device_cc=(8, 0),
+    )
+    points = _split_points(caps, facts, 128, 64, 1, 8)
+    assert points[0] > 1 and points[-1] == 1, points
+    assert points == _split_points(caps, replace(facts, has_sink=False), 128, 64, 1, 8)
+    assert mismatch(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=points[0])) is None
+    assert _split_points(caps, replace(facts, window_left=128, causal=True, bottom_right=True), 128, 64, 1, 8) == [1]
+
+
+def test_choose_split_kv_counts_ctas_per_sm_in_the_wave():
+    """ctas_per_sm widens a wave, so an under-full launch splits at least as finely; the default keeps the shared model's answer."""
+    constants = dict(cta_cost=1.0, combine_cost=0.0, combine_floor=0.0)
+    for heads_q, batch, kv_tiles in ((8, 1, 2048), (8, 4, 512), (1, 64, 128), (8, 16, 2048)):
+        kw = dict(q_tiles=1, heads_q=heads_q, batch=batch, kv_tiles=kv_tiles, sm_count=108, combine_rows=8 * heads_q * batch)
+        assert choose_split_kv(**kw) == choose_split_kv(**kw, ctas_per_sm=1)
+        one, two = choose_split_kv(**kw, **constants), choose_split_kv(**kw, **constants, ctas_per_sm=2)
+        assert two >= one, (kw, one, two)
+
+
+def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
+    """SM80 paged half decode up to _SM80_PAGED_DECODE_MAX_S_Q, d64 / d128, no window (sink or not) splits with its own constants
+    (study sm80_paged_decode_split_fit_20261128, two CTAs per SM); a window, THD, a dense cache, d256, a longer query block and another
+    row keep theirs. In the domain the split is at least the shared model's: the shared constants under-split it."""
+    from dataclasses import replace
+
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import heuristics as H
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    caps = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm80_f16_k_prefetch").capabilities
+    facts = ga.SdpaGraphFacts(
+        b=1,
+        h_q=64,
+        h_kv=8,
+        s_q=1,
+        s_kv=131072,
+        d_qk=64,
+        d_v=64,
+        dtype=cudnn.data_type.BFLOAT16,
+        has_sink=True,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_sm_count=108,
+        device_cc=(8, 0),
+    )
+    for f in (facts, replace(facts, has_sink=False, d_qk=128, d_v=128), replace(facts, s_q=H._SM80_PAGED_DECODE_MAX_S_Q, causal=True, bottom_right=True)):
+        assert H._split_model_overrides(caps, f, 128) == H._SM80_PAGED_DECODE_SPLIT
+    outside = (
+        replace(facts, window_left=128, causal=True, bottom_right=True),
+        replace(facts, has_paged_kv=False, page_size=0),
+        replace(facts, d_qk=256, d_v=256),
+        replace(facts, s_q=H._SM80_PAGED_DECODE_MAX_S_Q + 1, causal=True, bottom_right=True),
+        replace(facts, thd=True),
+    )
+    for f in outside:
+        assert H._split_model_overrides(caps, f, 128) != H._SM80_PAGED_DECODE_SPLIT, f
+    sm90 = H.sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90").capabilities
+    assert H._split_model_overrides(sm90, replace(facts, device_cc=(9, 0), device_sm_count=132), 128) != H._SM80_PAGED_DECODE_SPLIT
+    fitted = H._split_points(caps, facts, 128, 64, 1, 8)[0]
+    monkeypatch.setattr(H, "_split_model_overrides", lambda *a, **k: {})
+    assert fitted >= H._split_points(caps, facts, 128, 64, 1, 8)[0] > 1
+
+
 def test_mxfp8_sink_keeps_the_unsplit_plan():
     from dataclasses import replace
 

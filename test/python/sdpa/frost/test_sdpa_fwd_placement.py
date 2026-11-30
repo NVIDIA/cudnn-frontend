@@ -167,8 +167,8 @@ def test_a_trail_only_row_leads_where_a_generated_entry_says_so(monkeypatch, ent
 @pytest.mark.parametrize("s_kv", [131072, 131073], ids=["on_tile", "off_tile"])
 def test_sm80_d128_gqa_long_kv_chunks_lead(s_kv):
     """Studies sm80_dense_d128_gqa_v4_split_20261117 and sm80_dense_d128_split_key_v2_20261122 (A100): bf16 dense d128 GQA causal
-    prefill leads with few query rows / tiles over a long cache; many rows, f16 or another part trail. A short cache that k_prefetch
-    still splits 4 ways is the split class's and leads too."""
+    prefill leads with few query rows / tiles over a long cache, on cc 8.6 through its part transfer too, and in f16 for the split class
+    (f16_untimed_sm80_20261129); many rows trail. A short cache that k_prefetch still splits 4 ways is the split class's and leads too."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -183,8 +183,8 @@ def test_sm80_d128_gqa_long_kv_chunks_lead(s_kv):
     short = f(s_kv=1024 + s_kv % 2)
     assert placement_table.matched_entry("sdpa_fwd_prefill_sm80", short).study == "sm80_dense_d128_split_key_v2_20261122"
     assert placement.place(row, short) == placement.LEAD
-    assert placement.place(row, f(dtype=cudnn.data_type.HALF)) == placement.TRAIL
-    assert placement.place(row, f(device_cc=(8, 6))) == placement.TRAIL
+    assert placement.place(row, f(dtype=cudnn.data_type.HALF)) == placement.LEAD
+    assert placement.place(row, f(device_cc=(8, 6))) == placement.LEAD  # sm86_part_transfer_20261129
 
 
 @pytest.mark.L0
@@ -405,7 +405,8 @@ def test_paged_d512_decode_follows_the_generated_entry_and_trails_without_one():
 @pytest.mark.L0
 def test_paged_d576_mla_decode_leads_past_its_work_floor():
     """Paged bf16 D576x512 MLA decode leads at s_q == 1 once log2(h_q * b * S_kv) passes the generated table's threshold
-    (study sm100_d576_decode_20261027, cc 10.0; log2_work is the table's cost proxy); dense K/V, a window, a sink or f16 keep the backend's decode engine;
+    (study sm100_d576_decode_20261027, cc 10.0; log2_work is the table's cost proxy); dense K/V, a window or a sink keep the backend's decode engine;
+    f16 follows its bf16 twin (f16_transfer_sm100_20261129);
     multi-token decode keeps the decode-shaped LEAD; graphs outside the table (an unmeasured part such as cc 10.1) keep the #1933 hand floor."""
     import math
 
@@ -427,7 +428,7 @@ def test_paged_d576_mla_decode_leads_past_its_work_floor():
     dense = {**mla, "has_paged_kv": False, "page_size": 0}
     assert placement.place(spec, _facts(s_q=1, **lead, **dense)) == placement.LEAD  # study sm100_d576_dense_decode_20261030
     assert placement.place(spec, _facts(s_q=1, device_cc=(10, 1), **lead, **dense)) == placement.TRAIL  # no entry: hand floor (paged only)
-    assert placement.place(spec, _facts(s_q=1, dtype=cudnn.data_type.HALF, **lead, **mla)) == placement.TRAIL
+    assert placement.place(spec, _facts(s_q=1, dtype=cudnn.data_type.HALF, **lead, **mla)) == placement.LEAD
     assert placement.place(spec, _facts(s_q=1, window_left=128, **lead, **mla)) == placement.TRAIL
     assert placement.place(spec, _facts(s_q=1, has_sink=True, **lead, **mla)) == placement.TRAIL
     # 2**19: v2 timed it as a loss (backend 37.4 us, its split-KV reduction uncounted); re-timed 51.0 us vs FROST 41.6 us
@@ -1103,8 +1104,8 @@ def test_sm107_paged_d256_decode_tile_leads_on_its_measured_corner_cells(heads, 
 def test_sm107_paged_d256_mtp_rows_follow_the_generated_table(heads, s_q, b, s_kv, dtype, page, verdict, replay):
     """FlashInfer's paged decode graph at ``q_len_per_req`` 2-4 (the bottom-right causal diagonal with the padding mask) on cc 10.7 is
     placed by study sm107_paged_mtp_20261110 (f16 through its transfer, study f16_transfer_rubin_20261127), the same verdict in both
-    regimes; without the diagonal the graph is another class with no entry and keeps the backend first. With a window (no sink) the bf16
-    graph is study sm107_window_gaps_20261118's class, which f16 does not borrow."""
+    regimes; without the diagonal the graph is another class with no entry and keeps the backend first. With a window (no sink) the
+    graph is study sm107_window_gaps_20261118's class, which f16 borrows too (study f16_transfer_rubin_gen2_20261129)."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -1118,9 +1119,8 @@ def test_sm107_paged_d256_mtp_rows_follow_the_generated_table(heads, s_q, b, s_k
     assert placement.place(spec, _sm107_paged_d256_decode_facts(**shape)) == placement.TRAIL
     windowed = _sm107_paged_d256_decode_facts(causal=True, bottom_right=True, window_left=128, **shape)
     off_tile = s_kv % 128 != 0  # the off-tile class leads from cost 2**29: the 125 / 133-key rows trail
-    assert placement.place(spec, windowed) == (placement.TRAIL if dtype == cudnn.data_type.HALF or off_tile else placement.LEAD)
-    if dtype != cudnn.data_type.HALF:
-        assert placement_table.matched_entry(spec.name, windowed).study == "sm107_window_gaps_20261118"
+    assert placement.place(spec, windowed) == (placement.TRAIL if off_tile else placement.LEAD)
+    assert placement_table.matched_entry(spec.name, windowed).study == "sm107_window_gaps_20261118"
 
 
 @pytest.mark.L0
@@ -1218,14 +1218,16 @@ def test_sm107_dense_d128_whole_pack_chunks_lead_to_512_tiles(s_kv):
 
 
 @pytest.mark.L0
-def test_sm107_d128_window_unpacked_groups_lead_at_few_units_over_wide_windows():
-    """Study sm107_d128_window_unpacked_v2_20261118: Rubin bf16 paged d128 windowed MTP / verify whose group the row does not pack whole
-    leads at b x h_kv <= 4 with a window of at least 8 KV tiles (ripple_swa-tp8 10/1 b 1 window 1024 ran the backend at 1.73x)."""
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF], ids=["bf16", "f16"])
+def test_sm107_d128_window_unpacked_groups_lead_at_few_units_over_wide_windows(dtype):
+    """Study sm107_d128_window_unpacked_v2_20261118: Rubin paged d128 windowed MTP / verify whose group the row does not pack whole
+    leads at b x h_kv <= 4 with a window of at least 8 KV tiles (ripple_swa-tp8 10/1 b 1 window 1024 ran the backend at 1.73x). f16
+    follows the bf16 rule (f16_transfer_rubin_gen3_20261129)."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(spec for spec in ENGINE_SPECS if spec.name == "sdpa_fwd_prefill_sm107")
     base = dict(b=1, h_q=10, h_kv=1, s_q=4, s_kv=131072, d_qk=128, d_v=128, causal=True, bottom_right=True, window_left=1024)
-    base.update(device_cc=(10, 7), device_sm_count=224, has_paged_kv=True, padded=True, page_size=16)
+    base.update(device_cc=(10, 7), device_sm_count=224, has_paged_kv=True, padded=True, page_size=16, dtype=dtype)
     place = lambda **over: placement.place(spec, _facts(**{**base, **over}))
     assert (placement.SM107_D128_WINDOW_UNPACKED_MAX_UNITS, placement.SM107_D128_WINDOW_UNPACKED_MIN_TILES) == (4, 8)
     assert place() == placement.LEAD  # ripple_swa-tp8 MTP
@@ -1235,15 +1237,17 @@ def test_sm107_d128_window_unpacked_groups_lead_at_few_units_over_wide_windows()
 
 
 @pytest.mark.L0
-def test_sm107_d128_window_mtp_leads_outside_two_long_cache_bands():
-    """Study sm107_d128_window_mtp_v4_20261118: Rubin bf16 paged d128 windowed MTP on the tile leads, except over caches of 2^16 keys
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF], ids=["bf16", "f16"])
+def test_sm107_d128_window_mtp_leads_outside_two_long_cache_bands(dtype):
+    """Study sm107_d128_window_mtp_v4_20261118: Rubin paged d128 windowed MTP on the tile leads, except over caches of 2^16 keys
     or more with 32-95 units and a window of at most 8 KV tiles, or a window of at most 4 tiles at S_q >= 4 below 96 units.
-    step37_swa b 128 (window 512, 128k keys) ran the backend at 5.8-6.1x FROST's time."""
+    step37_swa b 128 (window 512, 128k keys) ran the backend at 5.8-6.1x FROST's time. f16 follows the bf16 rule
+    (f16_transfer_rubin_gen3_20261129)."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(spec for spec in ENGINE_SPECS if spec.name == "sdpa_fwd_prefill_sm107")
     base = dict(b=128, h_q=64, h_kv=8, s_q=4, s_kv=131072, d_qk=128, d_v=128, causal=True, bottom_right=True, window_left=512)
-    base.update(device_cc=(10, 7), device_sm_count=224, has_paged_kv=True, padded=True, page_size=16)
+    base.update(device_cc=(10, 7), device_sm_count=224, has_paged_kv=True, padded=True, page_size=16, dtype=dtype)
     place = lambda **over: placement.place(spec, _facts(**{**base, **over}))
     assert place() == placement.LEAD  # step37_swa b 128
     assert place(b=8, h_q=32) == placement.TRAIL  # 64 units, 4-tile window, 128k keys
@@ -1255,7 +1259,7 @@ def test_sm107_d128_window_mtp_leads_outside_two_long_cache_bands():
 
 @pytest.mark.L0
 def test_sm107_dense_d256_decode_leads_from_32_planned_ctas():
-    """Study sm107_dense_d256_q1_cta_v2_20261118: Rubin bf16 dense d256 GQA single-row decode leads when the decode tile's eager plan
+    """Study sm107_dense_d256_q1_cta_v2_20261118: Rubin bf16 / f16 dense d256 GQA single-row decode leads when the decode tile's eager plan
     launches at least 32 CTAs (b x h_q / pack x split). FROST lost only unsplit launches under 32 CTAs; qwen3.5 b 1 over 8k-32k keys,
     split 64-128, ran 0.55-0.75 of the backend that the retired cost entry chose."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
@@ -1274,7 +1278,8 @@ def test_sm107_dense_d256_decode_leads_from_32_planned_ctas():
     assert place(b=16, s_kv=2049) == placement.TRAIL
     assert place(s_kv=8193) == placement.TRAIL  # one CTA
     assert place(b=2, s_kv=2048, cuda_graph_replay=True) == placement.TRAIL  # the captured split (16) was not timed
-    assert place(dtype=cudnn.data_type.HALF) == placement.TRAIL  # f16 is not in the class
+    assert place(dtype=cudnn.data_type.HALF) == placement.LEAD  # f16 follows the same rule (f16_transfer_rubin_gen2_20261129)
+    assert place(dtype=cudnn.data_type.HALF, b=4, s_kv=2048) == placement.TRAIL
 
 
 @pytest.mark.L0
@@ -2091,6 +2096,67 @@ def test_sm100_fp8_d512_mtp_leads_outside_its_small_work_floor():
     assert place(window_left=128) == placement.TRAIL
     assert place(h_kv=128) == placement.TRAIL  # MHA not measured
     assert place(dtype_o=cudnn.data_type.BFLOAT16) == placement.TRAIL
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["fp8", "mxfp8"])
+def test_sm100_quant_windowed_squares_follow_their_study(monkeypatch, mxfp8):
+    """Studies sm100_quant_window_square_20261130 and sm103_quant_window_transfer_20261130 (module docstring, "SM100 quantized
+    windowed squares"): dense causal FP8 / MXFP8 squares with a 128-4096 key window lead in the classes that passed (d64 of every
+    packing, d128 packed GQA), monotone in each class's bound, on cc 10.0 and 10.3 except FP8 d64 MHA on cc 10.3; d128 MHA and
+    unpacked GQA and graphs outside the measured box keep the backend. The MXFP8 owners, trail-only elsewhere, rank ahead of the
+    backend's block there."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    specs = {s.name: s for s in ENGINE_SPECS}
+    row = specs["sdpa_fwd_prefill_sm100_mxfp8" if mxfp8 else "sdpa_fwd_prefill_sm100_fp8"]
+    out = cudnn.data_type.BFLOAT16 if mxfp8 else cudnn.data_type.FP8_E4M3
+    quant = dict(dtype=cudnn.data_type.FP8_E4M3, dtype_o=out, is_fp8=not mxfp8, is_mxfp8=mxfp8)
+    gpt_oss = dict(b=2, h_q=128, h_kv=128, s_q=2048, s_kv=2048, d_qk=64, d_v=64, causal=True, bottom_right=True, window_left=127, **quant)
+
+    def facts(**over):
+        return _facts(**{**gpt_oss, **over})
+
+    def place(**over):
+        return placement.place(row, facts(**over))
+
+    # the GB200 nightly's gpt-oss rows lead, through the public proposal too
+    assert place() == placement.LEAD
+    assert not is_backend_block(heuristics.propose("A", facts(), _OFFERED)[0])
+    if mxfp8:
+        owner = specs["sdpa_fwd_sm100_d128_mxfp8_multi_q"]
+        assert placement.place(owner, facts()) == placement.LEAD
+        monkeypatch.setattr(heuristics, "recommend", lambda kind, facts, offered: [PlanConfig(_OFFERED[owner.name], None)])
+        assert not is_backend_block(heuristics.propose("A", facts(), _OFFERED)[0])
+        monkeypatch.undo()
+    # d64 GQA of either packing leads small and large (64/8 packs on the FP8 row; 36/6 packs on neither)
+    for heads in (dict(h_q=64, h_kv=8), dict(h_q=36, h_kv=6)):
+        assert place(**heads, b=1, s_q=1024, s_kv=1024) == placement.LEAD
+    # each class's bound orders it: one flip at most along the bounding scalar
+    sweeps = [
+        [place(s_q=s, s_kv=s) for s in (2048, 4096, 8192, 16384, 32768)],  # d64 MHA: FP8 up to a KV ceiling
+        [place(b=b, h_q=8, h_kv=8, s_q=1024, s_kv=1024) for b in (1, 2, 4, 8, 16)],  # d64 MHA: MXFP8 from a cost floor
+        [place(b=b, h_q=64, h_kv=8, d_qk=128, d_v=128, s_q=4096, s_kv=4096) for b in (1, 2, 4, 8)],  # d128 packed GQA floor
+    ]
+    for verdicts in sweeps:
+        assert sum(a != b for a, b in zip(verdicts, verdicts[1:])) <= 1, verdicts
+    assert place(b=1, h_q=8, h_kv=4, d_qk=128, d_v=128, s_q=1024, s_kv=1024) == placement.TRAIL  # below the d128 packed floor
+    assert place(b=8, h_q=64, h_kv=8, d_qk=128, d_v=128, s_q=8192, s_kv=8192) == placement.LEAD
+    # failed holdouts: d128 MHA and unpacked d128 GQA
+    assert place(d_qk=128, d_v=128, b=8, s_q=8192, s_kv=8192) == placement.TRAIL
+    assert place(d_qk=128, d_v=128, b=8, h_q=36, h_kv=6, s_q=8192, s_kv=8192) == placement.TRAIL
+    # cc 10.3: the same classes, except FP8 d64 MHA (failed the GB300 nightly)
+    assert place(device_cc=(10, 3)) == (placement.LEAD if mxfp8 else placement.TRAIL)
+    assert place(device_cc=(10, 3), h_q=64, h_kv=8) == placement.LEAD
+    # outside the measured box
+    assert place(device_cc=(9, 0)) == placement.TRAIL
+    assert place(window_left=None) == placement.TRAIL
+    assert place(window_left=8191, s_q=32768, s_kv=32768) == placement.TRAIL  # wider than 4096 keys
+    assert place(window_left=1535) == placement.TRAIL  # S below twice the window
+    assert place(s_kv=4096) == placement.TRAIL  # a chunk, not a square
+    assert place(has_sink=True) == placement.TRAIL
+    assert place(dtype_o=cudnn.data_type.FP8_E4M3 if mxfp8 else cudnn.data_type.BFLOAT16) == placement.TRAIL
+    assert place(d_qk=192, d_v=128) == placement.TRAIL
 
 
 @pytest.mark.L0
