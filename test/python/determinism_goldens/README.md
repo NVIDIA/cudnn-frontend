@@ -10716,3 +10716,108 @@ neighbor, all byte-equal to the single-sequence run.
 
 From `test/python`: `python -m pytest -o addopts= -m L0 sdpa/frost/test_sdpa_dense_cu_lengths.py sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py`.
 cc 8.6 is unverified.
+
+## Blackwell canonical Hadamard+quant default 2CTA — 2026-12-01
+
+`grouped_gemm_glu_hadamard_quant_wrapper_sm100` now admits the existing default
+`mma_tiler_mn=(256,256), cluster_shape_mn=(2,1)` for `glu_layout="gate_then_up"`
+on SM100/103, alongside explicit `(128,256)/(1,1)`. Tests omit both launch
+keywords to exercise the default and assert the selected API uses 2CTA MMA.
+The canonical 2CTA kernel uses per-CTA SFB TMA completion, a dedicated scale
+permutation warp, and a cluster-scope acquire before collective S2T. The
+original AB pipeline continues to own stage reuse. The scale warp retains
+its scheduler slot until that tile's K loop has consumed the loaded metadata.
+No output scale format or backward API is added.
+
+Qualification used NVIDIA GB200, cc 10.0, 152 SMs, job 9487981, Torch
+`2.13.0a0+8145d630e8.nv26.06`, framework CUDA 13.3, driver API 13030, cuDNN
+92600, frontend 1.34.0, CuTe DSL 4.8.0 compiling with CUDA 13.4, and TVM FFI
+0.1.11. The imported checkout was
+`glu_canonical_validation/blackwell_hquant_2cta_20261201/cudnn-frontend`,
+based on `2b3af85ea7b44f0a65d34e05cf8d03766ce13f86` with this patch. The kernel
+SHA256 was `4acd693e2dd251e44997d0b3cc6c5d35a7db7144e8ce937d043fcd6abcacd50a`.
+SM103 and runtime combinations other than those recorded here remain unverified.
+
+The branch-layout and natural-rank suites passed **149 cases, no skips**
+with warm stress and goldens selected separately. The same selection passed
+**149 cases, no skips** with an isolated CuTe DSL 4.8.0 CUDA 12.9 compiler on
+the same GPU/framework runtime; PyTorch continued to use CUDA 13.3. These two
+compiler runs cover the same cases and are not additive coverage. Warm stress
+below also passes both compiler flavors; strict goldens were run with the
+CUDA 13.4 compiler only. Coverage includes:
+
+- Default canonical 2CTA, explicit canonical 1CTA, and legacy interleave32
+  2CTA, with packed and discrete NVFP4 E2M1 weights and E4M3 scales.
+- BF16 saved C, BF16 or NVFP4 D, BF16/NVFP4 rowwise H16 RHT, and NVFP4
+  columnwise RHT. Independent GEMM/SwiGLU/Hadamard references and independent
+  FP4/scale decoding are separate from exact payload/scale byte comparisons.
+- Fresh allocations with concurrent stream work; unchanged inputs; experts
+  alone, reordered, duplicated or removed; changed neighboring experts;
+  changed A/B and scale CUDA Graph replay; prepared output rebinding.
+- F=128/384/1024, K=512/576/1088, empty experts, entirely empty batches, and
+  varying valid token counts under the API's 256-token alignment contract.
+  K=576/1088 exercises a partial final K tile without input padding.
+
+The three warm-stress cases use M=[1024,0,2048], N=2048, K=4096 and the default
+canonical 2CTA launch: BF16 row RHT with packed weights, NVFP4 row RHT with
+packed weights, and NVFP4 column RHT with discrete weights. Each first checks
+an independent numerical reference and exact equality with legacy 2CTA and
+canonical 1CTA. Each then completed **3,000 warm and 3,000 poisoned launches
+with zero differing bytes** for every live output, including scale storage.
+These results hold separately with the CUDA 13.4 and CUDA 12.9 compilers.
+The explicit cluster-two unsafe-ring control failed **200/200** launches in
+each run.
+The target has 152 CTAs (one per SM), whereas the control has 456; these bounded
+stress results do not exhaust possible schedules. The helper's byte reference
+is two cold launches, supplemented by the independent numerical checks before
+stress; it is not an independently calculated exact-byte oracle.
+
+The initial warm run stopped its BF16 row case at one end-to-end reference
+mismatch among 3,145,728 elements, before stress. A same-input diagnostic found
+all output bytes identical across legacy 2CTA, canonical 2CTA and canonical
+1CTA. All D elements passed the independent GEMM/SwiGLU envelope; the same
+single RHT difference appeared in all three paths after BF16 rounding and
+cancellation in H16. Only this long-K warm case now checks RHT stagewise from
+the stored BF16 D, retaining the independent C/D checks and the original RHT
+atol=0.01/rtol=0.03. Smaller end-to-end tests and all numerical tolerances are
+unchanged. The final stress selection passed **3 cases, no skips**; the initial
+failure and diagnostics remain in the evidence directory. The CUDA 12.9
+stress rerun also passed **3 cases, no skips**.
+
+The adjacent unchanged quantization suite passed **19 cases with 6 skips**
+for E5M3 scale factors requiring SM107. The existing canonical dGLU suite
+and nonquant Hadamard layout suite passed **48 cases, no skips**. These are
+regression checks for downstream canonical saved-C gradients and the shared
+scale-permutation helper; Hadamard+quant itself has no backward entry point.
+
+Three small golden cases cover BF16 row RHT, NVFP4 row RHT and NVFP4 column
+RHT at M=[256,0,256], N=256, K=512. Independent numerical and replay checks
+passed before recording into new directories. Review confirmed matching input,
+runtime and C hashes across all paths, plus identical D/SFD hashes between the
+two FP4 paths. Recording passed **3 cases**
+and separate processes with recording disabled passed **3 strict comparisons**
+(two FP4 cases and one BF16 case). Only the three new
+`101c08052f81afc3/grouped_glu_hadamard_quant_gate_then_up_2cta_*.json` records
+were added; no historical golden was replaced. These goldens qualify this
+CUDA 13.4 compiler run only.
+
+From `test/python`, with the checkout's `python/` first in `PYTHONPATH` and
+`CUBLAS_WORKSPACE_CONFIG=:4096:8`:
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_gate_then_up.py \
+  gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_canonical.py \
+  -m L0 -k 'not small_golden and not warm_stress' -q -rs
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_gate_then_up.py \
+  -m L0 -k warm_stress -q -rs -s
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant.py -m L0 -q -rs
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up.py \
+  gemm/cutedsl/test_grouped_gemm_glu_hadamard_layout.py -m L0 -q -rs
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest \
+  gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_gate_then_up.py \
+  -m L0 -k small_golden -q -rs
+```
+
+Logs, XML, diagnostics, source provenance and compilation artifacts are under
+`glu_canonical_validation/blackwell_hquant_2cta_20261201/` in the validation
+workspace. No numerical tolerance or existing golden was changed.

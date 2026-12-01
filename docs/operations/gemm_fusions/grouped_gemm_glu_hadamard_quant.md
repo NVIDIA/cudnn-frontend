@@ -33,17 +33,22 @@ D, RHT and their scale tensors retain their natural post-activation feature orde
 
 The canonical branch option currently requires Torch on SM100/SM103,
 `act_func="swiglu"`, NVFP4 E2M1 operands with E4M3 scales, `sf_vec_size=16`,
-K-major weights, BF16 saved C, and `N/2` divisible by 128. Set
-`mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1)` for this option.
+K-major weights, BF16 saved C, and `N/2` divisible by 128. Omitting tile and
+cluster arguments selects `mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 1)`.
+The explicit one-CTA configuration
+`mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1)` remains supported.
 Both dense and discrete expert weights are supported. The existing output
 modes remain available: BF16 or NVFP4 D, BF16/NVFP4 rowwise RHT, and NVFP4
 colwise RHT. Expert token offsets still require 256-row alignment.
 JAX, Rubin and UE5M3 input-scale overrides do not gain this branch option.
 
-Capability metadata is explicit:
-`supports_glu_layouts=("interleaved_32", "gate_then_up")`,
-`supports_gate_then_up_precisions=("nvfp4",)`, and
-`supports_gate_then_up_mma_tilers=((128, 256),)`.
+Capability metadata is explicit: `supports_glu_layouts`,
+`supports_gate_then_up_precisions`, and
+`supports_gate_then_up_launch_configs_by_arch`. The last attribute lists valid
+`(tile, cluster)` pairs per architecture, with the preferred pair first.
+`supports_gate_then_up_archs`, `preferred_gate_then_up_mma_tiler_by_arch`, and
+the cross-architecture inventory `supports_gate_then_up_mma_tilers` are derived
+from that map. Callers can omit launch geometry for either GLU layout.
 These branch-order capabilities are separate from tensor rank/stride support.
 
 ### Natural tensor ranks (Torch)
@@ -397,8 +402,8 @@ result = grouped_gemm_glu_hadamard_quant_wrapper_sm100(
 
 - `act_func`: `"swiglu"`, `"geglu"`, or `"srelu"`
 - `cd_major`: must be `"n"`
-- `mma_tiler_mn`: `(256, 256)` for the default `glu_layout="interleaved_32"`; `(128, 256)` for `"gate_then_up"`
-- `cluster_shape_mn`: for `"interleaved_32"`, the 2-CTA tiler requires the first dimension to be `2` and the second to be a positive power of two no larger than `4`; `"gate_then_up"` requires `(1, 1)`
+- `mma_tiler_mn`: defaults to `(256, 256)` for either GLU layout; `"gate_then_up"` also accepts explicit `(128, 256)`
+- `cluster_shape_mn`: when omitted, `(2, 1)` for the 256-row tile or `(1, 1)` for the 128-row tile. For `"gate_then_up"`, these are the supported tile/cluster pairs. For `"interleaved_32"`, the 2-CTA tiler requires the first dimension to be `2` and the second to be a positive power of two no larger than `4`.
 - `sf_vec_size`: must be `16`
 - `sf_fp8_dtype_override`: `None` uses the scale format implied by `SFA`/`SFB` dtype. `"e5m3"` reinterprets `torch.float8_e4m3fn` SFA/SFB storage as UE5M3 input scale factors; this is Rubin-only and does not convert tensor contents.
 - `m_aligned`: must be `256`
