@@ -80,8 +80,8 @@ class MoEGroupedGemmWgradBF16Kernel:
     :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream, so this kernel's setup
         (shared memory, barriers, scheduler state) overlaps that kernel's tail; every thread waits for that grid before
         its first global memory access. When the call launches the helper kernel (TensorRagged inputs, discrete output,
-        ``atomic_counter_claim``), the helper is launched the same way and waits at its start, so the chain is
-        previous kernel -> helper -> this kernel.
+        ``atomic_counter_claim`` without a caller's ``scheduler_counter``), the helper is launched the same way and waits
+        at its start, so the chain is previous kernel -> helper -> this kernel.
     :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
     """
 
@@ -477,7 +477,7 @@ class MoEGroupedGemmWgradBF16Kernel:
         # Step 6: Launch helper kernel when descriptors are needed
         # =================================================================
         # Builds A/B (TensorRagged only) + C (Discrete weight_mode only), and
-        # resets the atomic_counter_claim tile counter (block 0).
+        # resets the atomic_counter_claim workspace tile counter (block 0).
         # The WgradTensormapConstructor
         # is created inside the kernel body from the raw params — it has too
         # many Constexpr fields for MLIR serialization as a kernel argument.
@@ -499,7 +499,9 @@ class MoEGroupedGemmWgradBF16Kernel:
             b_op_helper = None
 
         needs_descriptors = self.input_order == WGradInputOrder.TensorRagged or self.weight_mode == MoEWeightMode.DISCRETE
-        if cutlass.const_expr(needs_descriptors or self.atomic_counter_claim):
+        # A caller's scheduler_counter leaves the helper no counter to reset.
+        needs_counter_reset = self.atomic_counter_claim and not self._caller_counter
+        if cutlass.const_expr(needs_descriptors or needs_counter_reset):
             self.helper_kernel(
                 offs,
                 workspace.iterator,
@@ -832,8 +834,8 @@ class MoEGroupedGemmWgradBF16Kernel:
         # Cluster wait
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
         # use_pdl: the setup above touches no global memory; the kernel before this one on the stream (the helper
-        # kernel, or the producer of A, B, the offsets or the output) may still be running, so every thread waits for
-        # it here. The helper itself waited for the producer, so this covers both.
+        # kernel, or the producer of A, B, the offsets, the output or the scheduler_counter) may still be running, so
+        # every thread waits for it here. The helper itself waited for the producer, so this covers both.
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 

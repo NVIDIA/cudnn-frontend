@@ -528,17 +528,22 @@ def test_counter_clustered_exhaustion_stress(monkeypatch, precision, config):
 # ---------------------------------------------------------------------------
 
 
-def _bf16_kernel(config, *, counter=True):
+def _bf16_kernel(config, *, counter=True, **options):
     from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
 
     tile, cluster = config
     return MoEGroupedGemmWgradBF16Kernel(
-        use_2cta_instrs=tile[0] == 256, mma_tiler_mn=tile, cluster_shape_mn=cluster, expert_cnt=len(BF16_GROUPS), atomic_counter_claim=counter
+        use_2cta_instrs=tile[0] == 256,
+        mma_tiler_mn=tile,
+        cluster_shape_mn=cluster,
+        expert_cnt=len(BF16_GROUPS),
+        atomic_counter_claim=counter,
+        **options,
     )
 
 
 def _compile_bf16_kernel(kernel, problem, workspace, clusters, scheduler_counter):
-    """Dense Tensor2D operands, compiled as the wrapper does, plus ``scheduler_counter``."""
+    """Dense output, compiled as the wrapper does, plus ``scheduler_counter``."""
     import cutlass.cute as cute
     from cutlass.cute.runtime import from_dlpack, make_fake_stream
 
@@ -626,6 +631,93 @@ def test_caller_scheduler_counter_bf16(config):
     assert_bitwise({"wgrad": merged}, expected, "two launches sharing a caller counter vs CLC")
     for workspace in workspaces:
         assert torch.equal(workspace, poison), "the workspace counter was written"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("input_order", ["tensor2d", "tensor_ragged"])
+def test_caller_scheduler_counter_helper_launch_and_pdl(input_order):
+    """The helper kernel launches only when it has work: with a caller's scheduler_counter only to build the TensorRagged
+    descriptors, so not at all for dense Tensor2D operands; with the workspace counter always, to reset it. With use_pdl
+    the main kernel then waits for the kernel right before it: the helper, or the caller's own predecessor. Here that
+    predecessor is ``EarlyReleaseWriter`` resetting the counter: it releases its dependents first and reaches the counter
+    last, from a value past the last tile, so a claim in front of the wait would write nothing. The bytes equal the CLC
+    launch with use_pdl on and off, eager and replayed from a CUDA graph. The positive control (a dependent copy without
+    a wait behind the same writer) shows the early start reproduces."""
+    import cutlass
+    from cuda.bindings import driver as cuda
+    from cudnn.gemm.cutedsl.grouped.moe_utils import WGradInputOrder
+    from launch_records import kernel_records
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    config = L0_CONFIGS[0]
+    order = WGradInputOrder.TensorRagged if input_order == "tensor_ragged" else WGradInputOrder.Tensor2D
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=BF16_GROUPS, m=M, n=N, input_order=input_order)
+    expected = snapshot({"wgrad": _bf16_wrapper(problem, config, counter=False, input_order=input_order)})
+    _, (cluster_m, cluster_n) = config
+    clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster_m * cluster_n)
+    counter_buf = torch.zeros((1 << 20) + 1, dtype=torch.int32, device="cuda")
+    counter = counter_buf[-1:]
+    reset = torch.zeros_like(counter_buf)
+    exhausted = torch.full_like(counter_buf, _cluster_tiles(config, len(BF16_GROUPS), M, N))
+
+    def compiled(use_pdl, scheduler_counter):
+        kernel = _bf16_kernel(config, input_order=order, use_pdl=use_pdl)
+        workspace = torch.zeros(kernel.get_workspace_bytes(), dtype=torch.uint8, device="cuda")
+        fn = _compile_bf16_kernel(kernel, problem, workspace, clusters, scheduler_counter)
+
+        def launch(output):
+            stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+            fn(problem["a"], problem["b"], output, problem["offsets"], workspace, stream, None, scheduler_counter)
+
+        return launch
+
+    plain, pdl, own_counter = compiled(False, counter), compiled(True, counter), compiled(False, None)
+    output = torch.full_like(problem["output"], float("nan"))
+    helper = 1 if input_order == "tensor_ragged" else 0
+    for name, launch, helpers in (("caller counter", plain, helper), ("caller counter, use_pdl", pdl, helper), ("workspace counter", own_counter, 1)):
+        records = kernel_records(lambda: launch(output))
+        if not records:
+            pytest.skip("the profiler recorded no kernel launch on this node")
+        assert len(records) == 1 + helpers, f"{name}: {[r.name for r in records]}"
+
+    writer = EarlyReleaseWriter(torch.device("cuda"), passes=1)
+    unwaited = DependentCopy(torch.device("cuda"), wait=False)
+    seen = torch.empty_like(counter_buf)
+    chains = {"plain": lambda: (writer(reset, counter_buf), plain(output)), "use_pdl": lambda: (writer(reset, counter_buf), pdl(output))}
+
+    def control():
+        writer(reset, counter_buf)
+        unwaited(counter_buf, seen)
+
+    def run(chain):
+        counter_buf.copy_(exhausted)
+        output.fill_(float("nan"))
+        torch.cuda.synchronize()
+        chain()
+        torch.cuda.synchronize()
+
+    for chain in (*chains.values(), control):  # warm every launch
+        run(chain)
+    early_starts = 0
+    for mode in ("eager", "graph"):
+        graphs = {}
+        if mode == "graph":
+            for key, chain in (*chains.items(), ("control", control)):
+                graphs[key] = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graphs[key]):
+                    chain()
+        try:
+            for _ in range(3):
+                run(graphs["control"].replay if graphs else control)
+                early_starts += not torch.equal(seen, reset)
+                for key, chain in chains.items():
+                    run(graphs[key].replay if graphs else chain)
+                    assert_bitwise({"wgrad": output}, expected, f"{key} behind a counter reset, {mode}: caller counter vs CLC")
+        finally:
+            for graph in graphs.values():
+                graph.reset()
+    if early_starts == 0:
+        pytest.skip("the outputs match, but the early start of a dependent did not reproduce on this device (a coverage gap)")
 
 
 # ---------------------------------------------------------------------------
