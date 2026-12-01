@@ -10647,6 +10647,22 @@ python -m pytest sdpa/frost/test_sdpa_fwd_fp8_sm120.py::TestFp8GeneralPaged -m L
 python -m pytest sdpa/frost/test_sdpa_fp8_d512_paged_determinism.py::test_fp8_paged_replay_and_batch_invariance -m L0
 ```
 
+## 2026-12-01: SM80 dense cumulative lengths
+
+`sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py` checks forward FP16/BF16
+D64, D256, D576/V512 and D128 split3 + PackGQA + sinks in-test, without goldens:
+fresh outputs replayed under concurrent work, and a 129-sequence batch with the
+reference inserted, reordered, duplicated, beside empty sequences and a changed
+neighbor, all byte-equal to the single-sequence run.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| A100 PCIe 40GB (cc 8.0), driver 595.71.05 | Torch 2.14.1+cu130, cuDNN 9.27.0, DSL 4.8.0, CUDA 13.2 | **146 passed** |
+| L40S (cc 8.9), driver 595.71.05 | same | **146 passed** |
+
+From `test/python`: `python -m pytest -o addopts= -m L0 sdpa/frost/test_sdpa_dense_cu_lengths.py sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py`.
+cc 8.6 is unverified.
+
 ## Deterministic per-tensor FP8 D128 pair, and the SM100 FP8 / MXFP8 bodies on SM107 — 2026-12-01 (PT)
 
 `sdpa_bwd_sm100_d128_fp8_pair` (20622) now serves `use_deterministic_algorithm`. The row routes every deterministic request
