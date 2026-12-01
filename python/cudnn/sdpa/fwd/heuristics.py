@@ -2482,7 +2482,7 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
         and (
             rubin_decode_tile
             or pack_gqa_supported(
-                facts.h_q, facts.h_kv, tile_m, partial=pack_gqa_partial(caps, facts), requires_divisible=pack_gqa_requires_divisible(caps, facts, packed)
+                facts.h_q, facts.h_kv, tile_m, partial=pack_gqa_partial(caps, facts), requires_divisible=_requires_divisible(caps, facts, packed)
             )
         )
     )
@@ -2508,7 +2508,7 @@ def _pack_gqa_group(caps: Capabilities, facts, tile_m: Optional[int], packed: Op
         return 1
     g = facts.h_q // facts.h_kv
     p = pack_gqa_group_size(
-        g, tile_m or 128, partial=pack_gqa_partial(caps, facts), requires_divisible=pack_gqa_requires_divisible(caps, facts, SdpaFwdKnobs(split_kv=split_kv))
+        g, tile_m or 128, partial=pack_gqa_partial(caps, facts), requires_divisible=_requires_divisible(caps, facts, SdpaFwdKnobs(split_kv=split_kv))
     )
     if p == 0 and _d256_decode_tile_selected(caps, facts, g, split_kv):
         return g
@@ -2540,6 +2540,19 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     )
 
 
+def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs] = None, tile_m: int = 128) -> bool:
+    """``pack_gqa_requires_divisible`` as the row plans it. Where the Rubin policy row admits a whole group that leaves dead
+    tail rows, the plan, the split model and the placement keys use it only on decode-shaped graphs, whose S_q x G rows per KV
+    head fit one CGA tile (decode / MTP / verify); prefill keeps the divisor form it was fitted with."""
+    if not caps.pack_gqa_requires_divisible or pack_gqa_requires_divisible(caps, facts, knobs):
+        return caps.pack_gqa_requires_divisible
+    g = facts.h_q // facts.h_kv if facts.h_kv else 0
+    if g <= 1 or tile_m % g == 0:
+        return False
+    tile_q = _pack_gqa_tile_q(caps, facts, tile_m, knobs.cga if knobs is not None else None)
+    return facts.s_q * g > tile_q
+
+
 def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] = None, split_kv: Optional[int] = None) -> Tuple[bool, ...]:
     """The pack_gqa axis, best first: ``(True, False)`` when packing wins,
     ``(False, True)`` when it is only eligible, ``(False,)`` when it is not.
@@ -2562,7 +2575,7 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         wins = _ceil_div(facts.s_q * g, tile_q) < _ceil_div(facts.s_q, tile_q) * g
     else:
         wins = _pack_gqa_wins(facts, tile_q)
-        if wins and not pack_gqa_requires_divisible(caps, facts, SdpaFwdKnobs(cga=cga, split_kv=split_kv)):
+        if wins and not _requires_divisible(caps, facts, SdpaFwdKnobs(cga=cga, split_kv=split_kv)):
             # When tile_q % G != 0 a packed tile holds tile_q // G tokens, its tail rows dead: packing wins only while it launches no
             # more Q tiles than the unpacked set (G per KV head here, since S_q < tile_q).  48/1 at S_q = 120 would
             # launch 60 two-token tiles against 48, 71/1 at S_q = 100 one-token tiles 100 against 71.  A group that

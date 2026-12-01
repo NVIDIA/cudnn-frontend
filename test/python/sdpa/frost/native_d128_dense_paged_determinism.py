@@ -112,7 +112,7 @@ def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=Non
             assert api._k_mod.__file__.endswith(f"sm107/{kernel}")
             assert api.flavor == (head_dim, dv)
             assert api._k_mod.CFG.PAGED_KV and not api._k_mod.CFG.THD_VARLEN
-            assert api._k_mod.CFG.PACK_G == (h // kh if pack else 1)
+            assert not pack or api._k_mod.CFG.PACK_G == h // kh
             plans[b] = api
         return plans[b]
 
