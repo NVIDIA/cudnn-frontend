@@ -151,6 +151,26 @@ def test_signal_consumer_matches_dynamic(glu, variant, routing):
         torch.testing.assert_close(d[:rows].float(), d_ref[:rows], atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("glu", [False, True], ids=["plain", "glu"])
+def test_ab_stages_fill_the_device_shared_memory(glu):
+    """The A/B stages are sized for the device's shared memory (SM107 has more than SM100/SM103): the kernel's shared
+    storage fits the device's opt-in capacity, and one more A/B stage would not."""
+    n = 2 * FFN if glu else FFN
+    problem = make_problem(ROUTINGS["uneven"], n, HIDDEN)
+    kernel = make_kernel(glu, use_dynamic_sched=True, streaming_signal_capacity=problem["rows"] // ROWS_ALIGNMENT)
+    # A fresh compile: the trace sets the kernel's shared storage.
+    kernel.test_compile_key = (kernel.test_compile_key, object())
+    run(kernel, problem, glu, prepare_workspace=signal_ready(kernel))
+    torch.cuda.synchronize()
+    # Per CTA and stage: the CTA's A rows and its share of the B rows, one K tile each.
+    ctas_per_mma = kernel.mma_tiler[0] // kernel.cta_tile_shape_mnk[0]
+    stage_bytes = (kernel.cta_tile_shape_mnk[0] + kernel.mma_tiler[1] // ctas_per_mma) * kernel.mma_tiler[2] * problem["a"].element_size()
+    used = kernel.shared_storage.size_in_bytes()
+    capacity = torch.cuda.get_device_properties(problem["a"].device).shared_memory_per_block_optin
+    assert used <= capacity < used + stage_bytes, (kernel.num_ab_stage, used, capacity, stage_bytes)
+
+
 NO_ROWS_CASES = [(device_layout, experts) for device_layout in (False, True) for experts in (EXPERTS, 64)]
 
 
