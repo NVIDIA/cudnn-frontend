@@ -6165,6 +6165,9 @@ def _sm90_specs():
         three_wg,
         implementation=_sm90_bi_owner.NAME,
         split_d_shapes=frozenset(shape for shape in three_wg.d_shapes if max(shape) <= 256),
+        # 64: the three-WG body; 128: the D128 body's placement (the owner keeps it to that body's domain).
+        tile_ms=frozenset({64, 128}),
+        tile_ns=frozenset({64, 128}),
         bias=False,
         batch_invariant=True,
     )

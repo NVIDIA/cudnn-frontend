@@ -739,8 +739,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if type(params.split_kv) is not int or not 1 <= params.split_kv <= 65535:
         raise ValueError("SM90 split_kv must be an integer in [1, 65535]")
     if params.batch_invariant:
-        if flavor != D512_FLAVOR:
-            raise ValueError(f"{name} has no batch-invariant class; the three-warpgroup body serves it")
+        if flavor == D128_FLAVOR and (params.intra_wg_overlap or params.persistent or params.split_kv != 1):
+            raise ValueError(f"{name} batch-invariant placement runs the one-tile v1 loop, unsplit")
         if params.scale_mode != SCALE_POSITIVE or params.has_bias:
             raise ValueError(f"{name} batch-invariant class requires a positive scale and no bias")
         if params.split_kv != 1 and (bi_chunk_tiles(params) == 0 or params.thd_varlen):

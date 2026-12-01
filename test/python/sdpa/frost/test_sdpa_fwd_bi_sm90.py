@@ -469,3 +469,35 @@ def test_every_plan_matches_the_fused_rows(sink_value):
             split_seen |= knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
     assert split_seen
+
+
+def _unpadded(reqs, r, d, dtype):
+    """One request as a dense, unpadded B=1 graph: the training-forward form the D128 placement serves."""
+    g, vp = _graph(dtype), {}
+    q, k, v = (x.transpose(0, 1).unsqueeze(0).contiguous() for x in reqs[r])
+    qi, ki, vi = (g.tensor_like(x) for x in (q, k, v))
+    vp.update({qi: q, ki: k, vi: v})
+    o, st = g.sdpa(q=qi, k=ki, v=vi, generate_stats=True, attn_scale=1.0 / math.sqrt(d), use_causal_mask_bottom_right=True)
+    n = q.shape[2]
+    out = {"o": torch.empty_like(q), "stats": torch.empty(1, H_Q, n, 1, dtype=torch.float32, device="cuda")}
+    o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
+    st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
+    vp[o], vp[st] = out["o"], out["stats"]
+    out["row"] = lambda i, j: (out["o"][0, :, j], out["stats"][0, :, j, 0])
+    return _Run(g, vp, out, [(r, 0, n)], _plans(g))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_d128_placement_matches_the_class(dtype):
+    """The dedicated D128 body's 128 x 128 placement (each 128-key load as two class tile steps) stores the three-WG
+    body's bits for every row of a dense training-forward prefill, whichever plan the note offers."""
+    d = 128
+    reqs = _problem(dtype, d)
+    reference = _thd(reqs, _full(reqs), d, dtype).launch()
+    for r in (0, 1):
+        run = _unpadded(reqs, r, d, dtype)
+        tiles = [run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_M) for plan in run.plans]
+        assert 128 in tiles, tiles
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"request {r}, plan {run.g.get_plan_name_at_index(plan)}")

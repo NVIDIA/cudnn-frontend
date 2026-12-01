@@ -967,7 +967,8 @@ this forward result does not establish a backward or cross-runtime guarantee.
 `pygraph.sdpa` with the `BATCH_INVARIANT` numerical note runs engine 20571 (`sdpa_fwd_sm90_bi`). A row's O and Stats
 keep their bytes across the dense padded, THD ragged, dense-Q paged and THD-Q paged layouts, full prefill, chunked
 prefill, decode and multi-token decode of the same token, permuted, isolated and duplicated batches, every plan the note
-offers (PackGQA, scheduler order, the fused fold or the `KV_CHUNK_SPLIT` split placement with its ordered fixup), repeated
+offers (PackGQA, scheduler order, the fused fold, the `KV_CHUNK_SPLIT` split placement with its ordered fixup, or the
+dedicated D128 body's 128 x 128 placement for dense D128 prefill), repeated
 launches and CUDA Graph replay, on H100 SXM (cc 9.0), for FP16 and BF16 at
 D64, D128, D256 and D512, with request lengths that cross the class's 512-key chunks, sinks and a left window. Unused
 paged-pool rows hold NaN in these checks. Outputs stay within the usual tolerance of an FP64 reference.

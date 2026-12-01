@@ -126,6 +126,8 @@ from cudnn.sdpa.fwd.kernels.sm90._common_hopper import (
     wgmma_descriptor,
 )
 
+from cudnn.frost.tile_dsl import fp_rn
+from cudnn.sdpa.fwd.kernels.sm90 import bi_class
 from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract as _template_contract
 
 # Public metadata consumed by the shared loader after dynamic module loading.
@@ -404,6 +406,7 @@ class SM90FusedMultiHeadAttentionForward:
         causal_claim: int = 0,
         has_bias: bool = False,
         bias_fp32: bool = False,
+        batch_invariant: bool = False,
     ):
         """Initialize the SM90 D128 FMHA prefill kernel configuration.
 
@@ -470,6 +473,12 @@ class SM90FusedMultiHeadAttentionForward:
         # identity.
         self.anchor_sentinel = -cutlass.Float32.inf if self.softmax_mode >= SCALE_ZERO else cutlass.Float32.inf
         self.stats_log2 = stats_log2
+        # The batch-invariant class (three-WG body's bi_class arithmetic): each 128-key load runs as two 64-key class tile
+        # steps, upper half first, and chunks of BI_CHUNK_KEYS merge in order. The v1 loop only.
+        if batch_invariant and (scale_mode != SCALE_POSITIVE or has_bias or intra_wg_overlap or persistent):
+            raise ValueError("prefill_d128_f16_sm90: the batch-invariant class needs a positive scale, no bias and the one-tile v1 loop")
+        self.bi = batch_invariant
+        self.bi_chunk_tiles = 512 // 128
         self.intra_wg_overlap = intra_wg_overlap
         self.persistent = persistent
         self.persistent_ctas = persistent_ctas
@@ -970,6 +979,143 @@ class SM90FusedMultiHeadAttentionForward:
         return advance(kv_full_state, self.KV_STAGES)
 
     @cute.jit
+    def online_softmax_bi(
+        self,
+        basic_params: SimpleNamespace,
+        softmax_params: SimpleNamespace,
+        s_regs: cutlass.Array,
+        kv_seq_idx: cutlass.Int32,
+        active_masks: cutlass.Constexpr,
+        is_first_kv_tile: cutlass.Constexpr,
+    ):
+        """The batch-invariant softmax of one 128-key load: two class tile steps (``bi_class.tile_step``), the upper
+        64 keys (fragments 8..15) first, as the three-WG body's reverse walk visits them. Each lane holds keys
+        ``8j + 2q + e`` of a 64-key half at fragment ``j`` of that half, the three-WG tile's slot order. The upper step's
+        factor goes to ``alpha_hi``, the lower one's to ``alpha``; P is packed into the consumed score slots.
+        """
+        work, local_tid = basic_params.work, basic_params.local_tid
+        row_anchor, row_sum = softmax_params.anchor, softmax_params.partial_sum
+        c, neg_c = softmax_params.scale_log2, softmax_params.neg_scale_log2
+        sentinel, zero = cutlass.Float32(self.anchor_sentinel), cutlass.Float32(0.0)
+        p_zero = opaque_f32_zero() if cutlass.const_expr(active_masks != MASK_NONE) else zero
+        for row_half in cutlass.range_constexpr(2):
+            row_live = cutlass.Boolean(True)
+            column_mask = cutlass.Uint32(0xFFFFFFFF)
+            if cutlass.const_expr(active_masks != MASK_NONE):
+                q_token = basic_params.row_base + owned_row(local_tid, row_half)
+                if cutlass.const_expr(not self.q_rows_full):
+                    row_live = q_token < work.q_len
+                diagonal = q_token + work.kv_len - work.q_len if cutlass.const_expr(self.bottom_right) else q_token
+                column_base = kv_seq_idx + 2 * (local_tid % 4)
+                if cutlass.const_expr(active_masks & MASK_PADDED):
+                    column_mask = score_prefix_mask_128(work.kv_len, column_base)
+                if cutlass.const_expr(active_masks & MASK_CAUSAL):
+                    column_mask = column_mask & score_prefix_mask_128(diagonal, column_base, inclusive=True)
+            column_mask = column_mask if row_live else cutlass.Uint32(0)
+            for half in cutlass.range_constexpr(2):
+                frag0 = 8 * (1 - half)
+                scores, validity = [], []
+                for k in cutlass.range_constexpr(8):
+                    k_frag = frag0 + k
+                    s0, s1 = s_regs[k_frag * 4 + row_half * 2], s_regs[k_frag * 4 + row_half * 2 + 1]
+                    valid0 = cutlass.Boolean(column_mask & cutlass.Uint32(1 << (2 * k_frag)))
+                    valid1 = cutlass.Boolean(column_mask & cutlass.Uint32(1 << (2 * k_frag + 1)))
+                    validity.append((valid0, valid1))
+                    if not valid0:
+                        s0 = sentinel
+                    if not valid1:
+                        s1 = sentinel
+                    scores += [s0, s1]
+                current, factor, new_l, probabilities = bi_class.tile_step(
+                    scores, validity, row_anchor[row_half], row_sum[row_half], c, neg_c, p_zero, is_first=is_first_kv_tile and half == 0
+                )
+                row_anchor[row_half] = current
+                row_sum[row_half] = new_l
+                if cutlass.const_expr(half == 0):
+                    softmax_params.alpha_hi[row_half] = factor
+                else:
+                    softmax_params.alpha[row_half] = factor
+                for k in cutlass.range_constexpr(8):
+                    p_pack = fp32_to_fp16(probabilities[2 * k], probabilities[2 * k + 1], dtype=self.storage_dtype).bitcast(cutlass.Float32)
+                    s_regs[(frag0 + k) * 4 + row_half * 2] = p_pack
+        return s_regs
+
+    @cute.jit
+    def compute_one_kv_tile_bi(
+        self,
+        basic_params: SimpleNamespace,
+        mma_params: SimpleNamespace,
+        softmax_params: SimpleNamespace,
+        s_regs: cutlass.Array,
+        kv_step: cutlass.Int32,
+        kv_full_state,
+        bi_state,
+        active_masks: cutlass.Constexpr,
+        is_first_kv_tile: cutlass.Constexpr,
+    ):
+        """The batch-invariant KV step: QK over the 128-key load, the two class tile steps, then per half (upper first)
+        ``O *= alpha`` and its four PV steps, keys ascending; at an absolute chunk end the chunk merges into ``bi_state``."""
+        output = mma_params.o_regs
+        bars, work = basic_params.bars, basic_params.work
+        stage = kv_full_state.idx
+        tile_index = work.kv_right - 1 - kv_step
+        kv_seq_idx = tile_index * self.KV_TILE
+        tile = SimpleNamespace(
+            q_desc=mma_params.q_desc,
+            k_desc=mma_params.k_desc + stage * self.kv_stage_units,
+            v_desc=mma_params.v_desc + stage * self.kv_stage_units,
+            o_regs=output,
+        )
+        bars.mb_tma_k_full[stage].wait(kv_full_state.phase)
+        mma_qk(
+            tile,
+            s_regs,
+            ab_dtype=self.storage_dtype,
+            c_slots=self.qk_row_slots * 2,
+            k_steps=self.HEAD_TILE // 16,
+            q_slab_rows=self.Q_TILE,
+            k_slab_rows=self.KV_TILE,
+        )
+        prims.bar_warp_sync(cute.arch.FULL_MASK)
+        if prims.elect_sync():
+            bars.mb_tma_k_empty[stage].arrive()
+        self.online_softmax_bi(basic_params, softmax_params, s_regs, kv_seq_idx, active_masks=active_masks, is_first_kv_tile=is_first_kv_tile)
+        words = cutlass.Vector.from_elements([s_regs[2 * word] for word in range(self.qk_row_slots)], cutlass.Float32).bitcast(cutlass.Uint32)
+        bars.mb_tma_v_full[stage].wait(kv_full_state.phase)
+        upper = SimpleNamespace(q_desc=tile.q_desc, k_desc=tile.k_desc, v_desc=tile.v_desc + 128 * 4, o_regs=output)
+        if cutlass.const_expr(not is_first_kv_tile):
+            rescale_output(output, softmax_params.alpha_hi.load(0, 2))
+        mma_pv(upper, words[16:32], is_first_kv_tile, ab_dtype=self.storage_dtype, k_steps=4)
+        rescale_output(output, softmax_params.alpha.load(0, 2))
+        mma_pv(tile, words[0:16], False, ab_dtype=self.storage_dtype, k_steps=4)
+        prims.bar_warp_sync(cute.arch.FULL_MASK)
+        if prims.elect_sync():
+            bars.mb_tma_v_empty[stage].arrive()
+        if (tile_index % self.bi_chunk_tiles == 0) | (kv_step == work.iterations - 1):
+            self.bi_merge_chunk(softmax_params, bi_state.m, bi_state.l, bi_state.o, bi_state.factors, output)
+        return advance(kv_full_state, self.KV_STAGES)
+
+    @cute.jit
+    def bi_merge_chunk(self, softmax_params, merged_m, merged_l, merged_o, factors, output):
+        """Fold the finished chunk (``anchor``, ``partial_sum``, ``output``) into the merged state with the class's
+        ``merge``, then restart the chunk at ``(-inf, 0, +0)``. C slots repeat [row0, row0, row1, row1]."""
+        c, neg_c = softmax_params.scale_log2, softmax_params.neg_scale_log2
+        for row_half in cutlass.range_constexpr(2):
+            top, new_l, a1, a2 = bi_class.merge(
+                merged_m[row_half], merged_l[row_half], softmax_params.anchor[row_half], softmax_params.partial_sum[row_half], c, neg_c
+            )
+            merged_m[row_half] = top
+            merged_l[row_half] = new_l
+            factors[row_half] = a1
+            factors[2 + row_half] = a2
+            softmax_params.anchor[row_half] = cutlass.Float32(self.anchor_sentinel)
+            softmax_params.partial_sum[row_half] = cutlass.Float32(0.0)
+        for i in cutlass.range_constexpr(self.o_fragment_slots):
+            row_half = (i // 2) % 2
+            merged_o[i] = fp_rn.fma(output[i], factors[2 + row_half], fp_rn.mul(merged_o[i], factors[row_half]))
+            output[i] = cutlass.Float32(0.0)
+
+    @cute.jit
     def pack_probability_words(self, s_regs: cutlass.Array, p_words: cutlass.Array):
         """Pack the FP32 P that ``online_softmax(pack_p=False)`` left in ``s_regs`` into the 32 RS words.
 
@@ -1131,7 +1277,12 @@ class SM90FusedMultiHeadAttentionForward:
         wait moves to the start of the next item's staging (before ``stmatrix`` overwrites this half) and to the end of
         the CTA (compute_persistent).
         """
-        rescale_output(output, row_sum_inv)
+        if cutlass.const_expr(self.bi):
+            # The class's epilogue: O * inv + 0, both rounded.
+            for i in cutlass.range_constexpr(self.o_fragment_slots):
+                output[i] = fp_rn.add(fp_rn.mul(output[i], row_sum_inv[(i // 2) % 2]), cutlass.Float32(0.0))
+        else:
+            rescale_output(output, row_sum_inv)
         if cutlass.const_expr(not persistent):
             if work.iterations > 0:
                 prims.bar_warp_sync(cute.arch.FULL_MASK)
@@ -1212,6 +1363,8 @@ class SM90FusedMultiHeadAttentionForward:
             if cutlass.const_expr(self.has_bias):
                 softmax_scale = cutlass.Float32(1.0)
             scale_log2 = softmax_scale * cutlass.Float32(LOG2_E)
+            if cutlass.const_expr(self.bi):
+                scale_log2 = fp_rn.mul(softmax_scale, cutlass.Float32(LOG2_E))
             scale_log2_wide = cutlass.Float64(softmax_scale) * cutlass.Float64(LOG2_E)
             wide_uniform, wide_limit = cutlass.Boolean(False), cutlass.Float32(0.0)
             if cutlass.const_expr(self.softmax_mode == SCALE_POSITIVE and not self.has_bias):
@@ -1243,7 +1396,21 @@ class SM90FusedMultiHeadAttentionForward:
                 wide_uniform=wide_uniform,
                 wide_limit=wide_limit,
                 **(dict(bias=self.bias_view(bias, bars, w), qk_scale=scale) if cutlass.const_expr(self.has_bias) else {}),
+                # The batch-invariant class's -c and the upper half's correction factor.
+                **(dict(neg_scale_log2=-scale_log2, alpha_hi=cutlass.Array(cutlass.Float32, 2, alignment=8)) if cutlass.const_expr(self.bi) else {}),
             )
+            bi_state = None
+            if cutlass.const_expr(self.bi):
+                # The merged row state with its O.
+                bi_state = SimpleNamespace(
+                    m=cutlass.Array(cutlass.Float32, 2, alignment=8),
+                    l=cutlass.Array(cutlass.Float32, 2, alignment=8),
+                    o=cutlass.Array(cutlass.Float32, self.o_fragment_slots, alignment=16),
+                    factors=cutlass.Array(cutlass.Float32, 4, alignment=16),
+                )
+                bi_state.m.store((sentinel, sentinel))
+                bi_state.l.store((0.0, 0.0))
+                bi_state.o.store((0.0,) * self.o_fragment_slots)
             row_lse = cutlass.Array(cutlass.Float32, 2, alignment=8)
             row_lse.store((-cutlass.Float32.inf, -cutlass.Float32.inf))
             row_sum_inv_values, row_lse_values = row_sum_inv.load(0, 2), row_lse.load(0, 2)
@@ -1261,6 +1428,18 @@ class SM90FusedMultiHeadAttentionForward:
                 v_state = kv_full_state
                 if cutlass.const_expr(self.intra_wg_overlap):
                     kv_full_state = self.overlap_first_tile(basic_params, mma_params, softmax_params, qk, p_words, kv_full_state)
+                elif cutlass.const_expr(self.bi):
+                    kv_full_state = self.compute_one_kv_tile_bi(
+                        basic_params,
+                        mma_params,
+                        softmax_params,
+                        qk,
+                        cutlass.Int32(0),
+                        kv_full_state,
+                        bi_state,
+                        active_masks=self.mask_flags | MASK_PADDED,
+                        is_first_kv_tile=True,
+                    )
                 else:
                     # Phase 1: the first tile and the right boundary, both possibly masked.
                     kv_full_state = self.compute_one_kv_tile(
@@ -1309,6 +1488,35 @@ class SM90FusedMultiHeadAttentionForward:
                             basic_params, mma_params, softmax_params, qk, p_words, kv_step, kv_full_state, v_state, active_masks=self.mask_flags | MASK_PADDED
                         )
                     self.overlap_drain(basic_params, mma_params, softmax_params, p_words, v_state)
+                elif cutlass.const_expr(self.bi):
+                    for kv_step in cutlass.range(1, masked_end, unroll=1):
+                        kv_full_state = self.compute_one_kv_tile_bi(
+                            basic_params,
+                            mma_params,
+                            softmax_params,
+                            qk,
+                            kv_step,
+                            kv_full_state,
+                            bi_state,
+                            active_masks=self.mask_flags | MASK_PADDED,
+                            is_first_kv_tile=False,
+                        )
+                    for kv_step in cutlass.range(masked_end, unmasked_end, unroll=1):
+                        kv_full_state = self.compute_one_kv_tile_bi(
+                            basic_params, mma_params, softmax_params, qk, kv_step, kv_full_state, bi_state, active_masks=MASK_NONE, is_first_kv_tile=False
+                        )
+                    for kv_step in cutlass.range(unmasked_end, work.iterations, unroll=1):
+                        kv_full_state = self.compute_one_kv_tile_bi(
+                            basic_params,
+                            mma_params,
+                            softmax_params,
+                            qk,
+                            kv_step,
+                            kv_full_state,
+                            bi_state,
+                            active_masks=self.mask_flags | MASK_PADDED,
+                            is_first_kv_tile=False,
+                        )
                 else:
                     for kv_step in cutlass.range(1, masked_end, unroll=1):
                         kv_full_state = self.compute_one_kv_tile(
@@ -1342,8 +1550,11 @@ class SM90FusedMultiHeadAttentionForward:
                 # Finalization with KV work: normalize both rows. Keep it in the live-KV arm,
                 # as the D512 template does.
                 for row_half in cutlass.range_constexpr(2):
-                    total = quad_reduce(softmax_params.partial_sum[row_half], "sum")
-                    inv, value = normalize_row(softmax_params.anchor[row_half], softmax_params.scale, softmax_params.scale_log2, total, self.softmax_mode)
+                    if cutlass.const_expr(self.bi):
+                        inv, value = bi_class.normalize(bi_state.m[row_half], bi_state.l[row_half], softmax_params.scale_log2, None, stats_log2=self.stats_log2)
+                    else:
+                        total = quad_reduce(softmax_params.partial_sum[row_half], "sum")
+                        inv, value = normalize_row(softmax_params.anchor[row_half], softmax_params.scale, softmax_params.scale_log2, total, self.softmax_mode)
                     row_sum_inv[row_half], row_lse[row_half] = inv, value
                 row_sum_inv_values, row_lse_values = row_sum_inv.load(0, 2), row_lse.load(0, 2)
             # Stores: Stats rows, then this warpgroup's O rows through the epilogue.
@@ -1356,12 +1567,13 @@ class SM90FusedMultiHeadAttentionForward:
                         if token < work.q_output_limit:
                             origin = cutlass.Int64(work.batch) * cutlass.Int64(lse.stride[0])
                             lse_out = row_lse_values[row_half]
-                            if cutlass.const_expr(self.stats_log2):
+                            # A batch-invariant row's Stats are already in the plan's base (bi_class.normalize).
+                            if cutlass.const_expr(self.stats_log2 and not self.bi):
                                 lse_out = lse_out * cutlass.Float32(LOG2_E)
                             lse.iterator[
                                 origin + cutlass.Int64(work.head) * cutlass.Int64(lse.stride[1]) + cutlass.Int64(token) * cutlass.Int64(lse.stride[2])
                             ] = lse_out
-            self.epilogue(bars, work, tma_o_desc, sO, output, row_sum_inv_values, local_tid, w, row_base)
+            self.epilogue(bars, work, tma_o_desc, sO, bi_state.o if cutlass.const_expr(self.bi) else output, row_sum_inv_values, local_tid, w, row_base)
 
     @cute.jit
     def work_record(self, tile, head, batch):
@@ -2313,6 +2525,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         causal_claim=PARAMS.causal_claim,
         has_bias=PARAMS.has_bias,
         bias_fp32=PARAMS.bias_fp32,
+        batch_invariant=PARAMS.batch_invariant,
     )
 
     # Axis order is plan metadata, shared by descriptor construction and kernel
