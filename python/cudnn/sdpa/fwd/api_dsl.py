@@ -5871,7 +5871,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
     The tile knob names the template: a 128 x 128 tile the dedicated D128 template, which
     serves exact (128, 128) dense declarations outside ``config_sm90.NOT_SERVED`` and refuses
     the rest; a 64 x 64 tile the D512 body, which serves every head dim up to 512 and every
-    declared feature. The 64 x 64 tile also serves exact paged (576, 512) MLA decode as
+    declared feature. The 64 x 64 tile also serves exact (576, 512) MLA decode as
     specified by config_sm90.head_dims_mismatch. With no tile pinned, an exact (128, 128) declaration D128 serves runs on
     it and every other declaration on the D512 body. The choice is made once, in
     ``check_support``.
@@ -6033,10 +6033,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         reason = _sm90_head_dims_mismatch(
             d_qk,
             d_v,
-            h_q=h_q,
             h_kv=h_kv,
             s_q=s_q,
-            page_size=self.paged_page_size,
             thd=self.thd,
             sink=self.has_sink,
             bias=self.bias_desc is not None,

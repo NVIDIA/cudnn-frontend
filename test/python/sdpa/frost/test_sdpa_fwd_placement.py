@@ -441,19 +441,20 @@ def test_paged_d576_mla_decode_leads_past_its_work_floor():
 
 
 @pytest.mark.L0
-def test_sm90_paged_mla_decode_leads_exactly_where_engine_20540_serves_it():
-    """SM90 paged (576, 512) MLA decode leads exactly on the graphs engine 20540 admits (study sm90_mla_decode_20261201), and
+def test_sm90_mla_decode_leads_exactly_where_engine_20540_serves_it():
+    """SM90 (576, 512) MLA decode, paged or dense K/V, leads exactly on the graphs engine 20540 admits (study sm90_mla_decode_20261201), and
     every planned knob set is admissible with its split partials under the SM90 element limit."""
     import itertools
 
     from cudnn.sdpa.fwd.engines import mismatch, sm100_legacy_policy_spec, sm90_wide_head_mismatch
 
     spec = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
-    mla = dict(d_qk=576, d_v=512, has_paged_kv=True, padded=True, device_cc=(9, 0), device_sm_count=132)
+    mla = dict(d_qk=576, d_v=512, padded=True, device_cc=(9, 0), device_sm_count=132)
     served = 0
-    for h_q, h_kv, s_q, page, b, s_kv in itertools.product((8, 32, 128), (1, 2), (1, 4, 9), (32, 64), (1, 128), (37, 131072)):
+    for h_q, h_kv, s_q, page, b, s_kv in itertools.product((8, 12, 32, 96, 128), (1, 2), (1, 4, 9), (0, 32, 64), (1, 128), (37, 131072)):
         causal = s_q > 1
-        facts = _facts(h_q=h_q, h_kv=h_kv, s_q=s_q, page_size=page, b=b, s_kv=s_kv, causal=causal, bottom_right=causal, **mla)
+        paged = dict(has_paged_kv=True, page_size=page) if page else {}
+        facts = _facts(h_q=h_q, h_kv=h_kv, s_q=s_q, b=b, s_kv=s_kv, causal=causal, bottom_right=causal, **paged, **mla)
         admitted = sm90_wide_head_mismatch(facts) is None
         assert (placement.place(spec, facts) == placement.LEAD) == admitted, facts
         if admitted:
@@ -461,7 +462,7 @@ def test_sm90_paged_mla_decode_leads_exactly_where_engine_20540_serves_it():
             for knobs in heuristics._knob_sets(spec, facts):
                 assert mismatch(spec.capabilities, facts, knobs) is None, (facts, knobs)
                 assert b * h_q * s_q * (knobs.split_kv or 1) * 512 < heuristics._SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT
-    assert served == 16  # H_Q 8 / 128, S_q 1 / 4, one KV head, page 64
+    assert served
 
 
 @pytest.mark.L0

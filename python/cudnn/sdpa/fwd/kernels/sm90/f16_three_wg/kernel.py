@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """
-Fused multi-head attention in FP16/BF16 on Hopper WGMMA (sm_90a), including paged MLA decode.
+Fused multi-head attention in FP16/BF16 on Hopper WGMMA (sm_90a), including MLA decode.
 
 The CTA tile is (64, 64). QK contracts the specialized 128/256/512/576-column
 head tile in one group of k16 instructions. Two compute warpgroups split
@@ -36,7 +36,7 @@ factors cross through FP32 arrays.
 
 Constraints:
 - FP16/BF16 in, O in the input dtype, FP32 accumulation.
-- Paged MLA decode adds exact D576/V512. Otherwise D_QK and D_V are multiples of 8 up to 512 (``config_sm90.head_dims_mismatch``);
+- MLA decode adds exact D576/V512. Otherwise D_QK and D_V are multiples of 8 up to 512 (``config_sm90.head_dims_mismatch``);
   the maps carry the actual extents, so loads past D zero-fill and O stores clip.
 - Q/K/V/O keep their declared strides: D contiguous, the rest 16-byte multiples.
 - ``SdpaFwdDslSm90.check_support`` owns the served set.
@@ -1846,10 +1846,8 @@ def compile(  # noqa: A001
     reason = head_dims_mismatch(
         d_qk,
         d_v,
-        h_q=h_q,
         h_kv=h_kv,
         s_q=s_q,
-        page_size=PARAMS.page_size,
         thd=PARAMS.thd_varlen,
         sink=PARAMS.has_sink,
         bias=PARAMS.has_bias,
