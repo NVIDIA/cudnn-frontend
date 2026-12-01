@@ -738,13 +738,14 @@ def test_atomic_counter_claim_api_surface():
     wrapper = inspect.signature(cudnn.grouped_gemm_wgrad_wrapper_sm100).parameters["atomic_counter_claim"]
     assert wrapper.kind is inspect.Parameter.KEYWORD_ONLY and wrapper.default is False
     init = list(inspect.signature(cudnn.GroupedGemmWgradSm100.__init__).parameters.values())
-    # Appended after input_order, so earlier positional calls keep their meaning; only the PDL options follow it.
+    # Appended after input_order, so earlier positional calls keep their meaning; only the PDL options and the streaming
+    # signal follow it.
     names = [p.name for p in init]
     at = names.index("atomic_counter_claim")
-    after = ["use_pdl", "launch_pdl_dependents_at_entry", "pdl_mode", "sample_scheduler_counter"]
+    after = ["use_pdl", "launch_pdl_dependents_at_entry", "pdl_mode", "sample_scheduler_counter", "streaming_signal_rows"]
     assert names[at - 1] == "input_order" and names[at + 1 :] == after
     assert all(p.default is False for p in init[at : at + 3])
-    assert init[at + 3].default == "wait_at_start" and init[at + 4].default is None
+    assert init[at + 3].default == "wait_at_start" and init[at + 4].default is None and init[at + 5].default == 0
     counter = inspect.signature(cudnn.grouped_gemm_wgrad_wrapper_sm100).parameters["scheduler_counter_tensor"]
     assert counter.kind is inspect.Parameter.KEYWORD_ONLY and counter.default is None
     size = inspect.signature(cudnn.get_grouped_gemm_wgrad_workspace_size_sm100).parameters["atomic_counter_claim"]

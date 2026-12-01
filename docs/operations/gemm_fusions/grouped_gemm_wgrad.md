@@ -359,6 +359,40 @@ producers: the producers of A and B, then the first launch
 the grid from the device; the kernel classes take `max_active_clusters` per
 launch.
 
+`MoEGroupedGemmWgradBF16Kernel` also takes `pdl_mode`. The default,
+`"wait_at_start"`, is the `use_pdl` wait above. `"trigger_then_wait_at_exit"`
+(with `use_pdl`, without `launch_pdl_dependents_at_entry`) lets the kernel's own
+dependent launch at entry and moves the wait to the kernel's end, so the GEMM
+runs beside the grid before it. That grid must write no input of the GEMM other
+than the rows a `streaming_signal` covers. The call must launch no helper kernel:
+Tensor2D input, dense output, and with `atomic_counter_claim` a caller's
+`scheduler_counter`; otherwise the kernel raises `ValueError`. With a caller's
+`scheduler_counter`, Tensor2D input and dense output, the BF16 call launches no
+helper kernel in any mode.
+
+### Streaming readiness signal (BF16)
+
+`streaming_signal_rows=R` (a keyword of `grouped_gemm_wgrad_wrapper_sm100`,
+`GroupedGemmWgradSm100` and the BF16 kernel; 0 by default, which generates the
+same code as without it; else a multiple of the K tile, 64 rows for 16-bit
+inputs) makes the BF16 kernel wait for a producer of the token
+rows, such as an expert-parallel dispatch, instead of for the producer's grid to
+end. The call then takes `streaming_signal`, a contiguous int32 vector of at
+least `ceil(tokens_sum / R)` entries:
+
+- Entry `i` covers token rows `[i * R, (i + 1) * R)` of A and B. The producer
+  writes those rows, then stores a value `>= 0` with a gpu-scope release. The
+  caller resets every entry to -1 before the producer starts.
+- Before its first load of a tile, the TMA warp acquires every entry covering
+  the tile's expert rows, so a tile starts once its expert's rows are in memory.
+- The producer must be able to run while the GEMM waits: give the GEMM fewer
+  clusters than the device holds (`atomic_counter_claim`), or launch it as the
+  producer's programmatic dependent with `pdl_mode="trigger_then_wait_at_exit"`.
+- The wait does not change the result: the output is the same bytes as without
+  the signal. It is available on the SM100-class BF16 kernel (SM100, SM103,
+  SM107) only; `cudnn.gemm.cutedsl.grouped.BF16_WGRAD_STREAMING_SIGNAL` reports
+  it. The block-scaled backend raises `ValueError`.
+
 The BF16 kernel uses dynamic persistent scheduling. The token dimension is
 compiled dynamically, and the wrapper cache abstracts the token-sized axes of A
 and B while retaining static dimensions, layouts, dtypes, output descriptors,

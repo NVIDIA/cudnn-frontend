@@ -234,6 +234,20 @@ Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py`:
 - `device_layout` requires `streaming_signal_capacity`.
 - Covered today: the BF16 plain and GLU grouped GEMM forward kernels. Other recipes are not wired up yet.
 
+## 7. BF16 wgrad, input direction
+
+The SM100-class BF16 wgrad kernel `MoEGroupedGemmWgradBF16Kernel` (`wgrad/`) reads a producer's signal from a caller's
+vector, not from its own workspace: `streaming_signal_rows=R` at construction and `streaming_signal` at the call
+(see [grouped_gemm_wgrad.md](../gemm_fusions/grouped_gemm_wgrad.md)).
+
+| Item | Contract |
+|---|---|
+| `R` | A multiple of the kernel's K tile (64 token rows for 16-bit inputs). |
+| `signal[i]` | int32; -1 not ready, any value `>= 0` ready: token rows `[i R, (i + 1) R)` of A and B are in memory. The producer orders its stores before a gpu-scope release, as in section 1. |
+| wait | Per tile, the TMA warp acquires every entry covering the tile's expert rows, then issues `fence.proxy.async.global` before its loads. |
+| reset | The caller, before the producer starts. The GEMM never writes `signal[]`. |
+| options | `pdl_mode="trigger_then_wait_at_exit"` with `use_pdl` and, with `atomic_counter_claim`, a caller's `scheduler_counter`: the GEMM runs as the producer's programmatic dependent and waits for it at exit. |
+
 ## Acknowledgements
 
 The streaming signal contract and its schedulers were designed and developed by Wentao Guo, Phuong Nguyen,
