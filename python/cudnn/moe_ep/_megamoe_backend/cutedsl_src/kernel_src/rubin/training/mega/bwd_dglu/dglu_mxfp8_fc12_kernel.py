@@ -14,6 +14,7 @@ import cutlass.cute as cute
 
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 import cutlass.utils as utils
+from ......helpers.target import smem_capacity, target_arch
 import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 import cutlass.utils.blackwell_helpers as sm100_utils
@@ -186,9 +187,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
         if use_scaled_cvt:
             # scaled::n1::ue8m0 is accepted by ptxas only for the
             # architecture-specific Rubin target, not sm_107/sm_107f.
-            from cutlass.cutlass_dsl import CuTeDSL
-
-            target = CuTeDSL._get_dsl().get_arch_enum()
+            target = target_arch()
             target_tuple = (
                 int(target.major),
                 int(target.minor),
@@ -351,7 +350,7 @@ class Sm107Mxfp8DgluDfc21Kernel:
         self.tmem_dealloc_sync_bar_id = 3
         self.epi_subtile_bar_ids = (4, 5, 6, 7)
 
-        self.smem_capacity = utils.get_smem_capacity_in_bytes()
+        self.smem_capacity = smem_capacity()
         self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols(
             self.arch
         )

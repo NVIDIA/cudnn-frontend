@@ -254,6 +254,54 @@ supports both layouts and normalizes them to the same kernel-native layout.
 Training preparation, instance packing, native weights, and standalone pack
 functions support only `GATE_UP_INTERLEAVED_32`.
 
+### Bitwise-matched rollout and training forward
+
+Set `batch_invariant=True` on each participating `MoeEpConfig`. The mode uses
+the Blackwell MXFP8 kernel on SM100 and SM103 and the Rubin MXFP8 kernel on
+SM107. Set the same `data_path.operand_format` on both instances.
+The default `MoeFormat.MXFP8` selects E4M3. Select
+`MoeFormat.MXFP8_E5M2` for E5M2 activations and expert weights with E8M0
+scales. Both formats use BF16 combine and BF16 output.
+On a fixed GPU architecture and EP topology, the BF16 output row for
+a token matches bit for bit across rollout decode, rollout prefill and
+training forward. The token's activation, ordered expert IDs, routing weights,
+expert weights (including MXFP8 scales), and `gate_up_clamp` must agree.
+Batch size, token order, neighboring tokens and `max_tokens_per_rank` may
+differ. The contract covers the primary forward
+output. Training also produces the auxiliary tensors used by backward.
+
+```python
+from dataclasses import replace
+
+rollout_config = replace(
+    config,
+    batch_invariant=True,
+    data_path=replace(config.data_path, operand_format=MoeFormat.MXFP8_E5M2),
+)
+training_config = replace(
+    rollout_config,
+    data_path=replace(rollout_config.data_path, fc1_weight_layout=MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32),
+)
+rollout = MoeEp(rollout_config)
+train = MoeEp(training_config)
+```
+
+Call `rollout(...)` for both decode and prefill. For training, pack the same
+logical MXFP8 weight bank with `train.pack_forward_weights(...)` and use the
+usual `prepare_training` and `training_forward` calls. Both phases stage
+ordinary BF16 or FP32 activations with the same row-wise MXFP8 quantizer.
+An axis-1 MXFP8 activation supplies its payload and scales directly. For
+E5M2, use `BlockScaledTensor(format=MoeFormat.MXFP8_E5M2, ...)` with
+`torch.float8_e5m2` data and `torch.float8_e8m0fnu` scales. This also
+applies to prequantized FC1 and FC2 weights.
+
+The default forward tuning, BF16 combine, 128-row token and scale padding,
+and `physical_recv_pool_rows=None` satisfy this mode. An explicit pool must
+hold all routes at maximum capacity including expert padding. The two forward
+tunings may each select `epi_flag_batch=(1, 1)` or `(4, 2)`. Keep the other
+forward knobs at their defaults, or set `group_hint` to the resident cluster
+count. Incompatible forward configurations raise an error.
+
 ### Routing contract
 
 Inference and training require dense routing: `topk_idx` has shape `(T, K)`
@@ -413,7 +461,7 @@ from cudnn import (
 
 Each `MoeEpNativeWeight` contains:
 
-- `payload`: kernel-native E4M3 data;
+- `payload`: kernel-native FP8 data in the configured operand format;
 - `scale`: contiguous Rubin-blocked E8M0 scales;
 - `layout_id`: the exact versioned payload-and-scale layout.
 
@@ -482,6 +530,10 @@ native_fw = MoeEpNativeDiscreteForwardWeights(
     ),
 )
 ```
+
+For E5M2, pass `operand_format=MoeFormat.MXFP8_E5M2` on each
+`MoeEpNativeDiscreteWeight`. The pointer tables themselves contain only
+addresses. The default format for discrete weights is E4M3.
 
 Build the backward bundle analogously with
 `MoeEpNativeDiscreteBackwardWeights` and the discrete-only
@@ -627,7 +679,7 @@ defined. For local expert `e`, let `begin` be zero when `e == 0` and
 `[begin, expert_offsets[e])`, a multiple of 128 rows.
 
 - The first `valid_route_counts[e]` rows of the segment carry routed data.
-- The remaining rows of the segment are zero-contribution padding: their E4M3
+- The remaining rows of the segment are zero-contribution padding: their FP8
   payload is zero and every scale byte of the segment is finite (never the
   E8M0 NaN encoding `0xFF`). A consumer may therefore reduce over the whole
   padded segment.
@@ -794,7 +846,10 @@ new operator preparation; caller-address changes require recapture.
 
 ## Execution support
 
-- NVIDIA Rubin SM107 GPUs (compute capability 10.7).
+- NVIDIA Rubin SM107 GPUs (compute capability 10.7). Blackwell SM100 and
+  SM103 GPUs (compute capabilities 10.0 and 10.3) support rollout and training
+  forward with `batch_invariant=True`. Blackwell training preparation uses
+  the default `training_backward_tuning.dgrad_optimization="baseline"`.
 - CUDA and PyTorch execution.
 - `nvidia-cutlass-dsl[cu13]>=4.8.0`, provided by the package-wide required
   dependency except on Windows ARM64. The CuTe DSL and TVM-FFI runtime dependencies
@@ -811,11 +866,11 @@ new operator preparation; caller-address changes require recapture.
   routing metadata stores the source token index in 16 bits.
 - An expert-parallel group size no greater than 256. The routing metadata
   stores the source rank in 8 bits.
-- `training_wgrad` uses Rubin TMA descriptor overrides, which public
+- `training_wgrad` is currently available on Rubin. It uses TMA descriptor overrides, which public
   `nvidia-cutlass-dsl` 4.8.0 and later provide. On a DSL without them the
   method raises and the rest of training remains available.
 
-The stateless training CUDA Graph path has hardware acceptance through EP32 when
+On Rubin the stateless training CUDA Graph path has hardware acceptance through EP32 when
 all ranks are in one direct-P2P MNNVL peer-access domain. Beyond the 256-rank
 routing-metadata bound, the Python capability layer does not impose an EP-size
 ceiling; cross-MNNVL execution is not part of the validated support surface. This acceptance requires one identical total
@@ -841,8 +896,9 @@ BF16 or MXFP8. NVFP4 types are represented by the public API but native NVFP4
 operands, combine, and output are not executable by this backend.
 
 Training accepts contiguous BF16/FP32 or MXFP8 block-scaled activation and
-gradient inputs. Execution weights use versioned kernel-native E4M3 payload
-and Rubin-blocked E8M0 scale layouts.
+gradient inputs. Execution weights use the configured E4M3 or E5M2
+payload and blocked E8M0 scale layouts. Blackwell training preparation
+requires the baseline dgrad profile for both operand formats. The separate `training_wgrad` operation currently supports E4M3 on Rubin.
 
 ## Tensor contracts
 

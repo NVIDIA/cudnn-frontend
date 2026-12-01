@@ -11,6 +11,7 @@ from typing import Literal
 import torch
 
 from ..._config import ResolvedMoeEpConfig
+from ..._types import MoeFormat
 from ._formats import combine_wire_format
 
 _PHYSICAL_POOL_ALIGNMENT = 128
@@ -132,6 +133,8 @@ class Mxfp8KernelConfig:
     fallback_cluster_shape_mn: tuple[int, int] | None = None
     preferred_cluster_count: int | None = None
     fallback_cluster_count: int | None = None
+    batch_invariant: bool = False
+    operand_format: MoeFormat = MoeFormat.MXFP8
 
     def __post_init__(self) -> None:
         if self.physical_recv_pool_size <= 0:
@@ -144,6 +147,8 @@ class Mxfp8KernelConfig:
             raise ValueError("group_hint must be positive")
         if self.launch_cluster_count <= 0:
             raise ValueError("launch_cluster_count must be positive")
+        if self.batch_invariant and self.group_hint != self.launch_cluster_count:
+            raise ValueError(f"batch_invariant requires group_hint=None or the resident cluster count ({self.launch_cluster_count}), got {self.group_hint}")
         if self.dgrad_optimization not in (
             "baseline",
             "rolling",
@@ -225,6 +230,8 @@ class Mxfp8KernelConfig:
             top_k=model.top_k,
             max_tokens_per_rank=parallel.max_tokens_per_rank,
             gate_up_clamp=data_path.gate_up_clamp,
+            batch_invariant=public.batch_invariant and not backward,
+            operand_format=data_path.operand_format,
             generate_c=training,
             physical_recv_pool_size=physical_recv_pool_size,
             max_recv_size_per_rank=logical_route_limit,

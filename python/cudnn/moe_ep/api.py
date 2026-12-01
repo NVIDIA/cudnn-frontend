@@ -178,13 +178,22 @@ class MoeEp:
     exposed through read-only properties. There is no scalar-kwargs
     constructor or post-construction general reconfiguration surface.
 
-    The Rubin training-Mega backend accepts plain BF16/FP32 operands
-    (staged to MXFP8 E4M3) or MXFP8 ``BlockScaledTensor`` operands. Final
+    The MegaMoE backend stages plain BF16/FP32 operands to the selected
+    MXFP8 format. Prequantized ``BlockScaledTensor`` operands must use that
+    same format. The default is E4M3. Select E5M2 with
+    ``MoeEpDataPathConfig(operand_format=MoeFormat.MXFP8_E5M2)`` and
+    ``batch_invariant=True``. Both use one E8M0 scale per 32 values. Final
     output is BF16. ``combine_format`` may be BF16 or MXFP8; forward MXFP8
     combine quantizes each FP32 route accumulator directly before top-k
     reduction. The Rubin training backend requires
     ``apply_topk_in_fc1=True``.
     Native NVFP4 operands and NVFP4 combine/output are not executable.
+
+    Set ``MoeEpConfig.batch_invariant=True`` on both rollout and training
+    instances to obtain bitwise-identical BF16 output for the same token,
+    ordered routes, routing weights and expert weights across batch sizes.
+    SM100, SM103 and SM107 each use an architecture-specific MXFP8 forward
+    kernel with BF16 combine and a full receive pool.
 
     ``__call__`` is the inference-only forward surface. Training uses
     :meth:`prepare_training`, :meth:`training_forward`, and
@@ -332,6 +341,10 @@ class MoeEp:
     @property
     def training_weight_storage_mode(self) -> MoeEpNativeWeightStorageMode:
         return self.config.training_weight_storage_mode
+
+    @property
+    def batch_invariant(self) -> bool:
+        return self.config.batch_invariant
 
     @property
     def validation_mode(self) -> Literal["strict", "trusted"]:
@@ -1365,7 +1378,11 @@ class MoeEp:
         torch.Tensor,
         MoeEpTrainingWgradOperands,
     ]:
-        """Run backward sequentially using explicit caller-owned forward state."""
+        """Run backward sequentially using explicit caller-owned forward state.
+
+        Blackwell training uses the baseline dgrad profile. Rubin also supports
+        rolling dgrad with E4M3 or E5M2 operands.
+        """
 
         with self._lifecycle_lock:
             self._require_training_prepared()

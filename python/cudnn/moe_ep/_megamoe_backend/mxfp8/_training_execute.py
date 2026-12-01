@@ -59,6 +59,7 @@ def _activation_views(
     execution: Mxfp8TrainingExecutionViews,
     *,
     backward: bool,
+    dtype: torch.dtype,
     capacity: int,
     hidden: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -66,7 +67,7 @@ def _activation_views(
     return (
         _typed_view(
             workspace.symmetric["activation_data"],
-            torch.float8_e4m3fn,
+            dtype,
             (capacity, hidden),
         ),
         _typed_view(
@@ -107,7 +108,7 @@ def _stage_input(
     scale_in_place = value.scale.data_ptr() == activation_sf.data_ptr()
     if data_in_place != scale_in_place:
         raise ValueError("MXFP8 training input data and scale must either both use the " "instance's symmetric buffers or neither use them")
-    routing_topk_idx.fill_(-1)
+    routing_topk_idx[token_count:].fill_(-1)
     if token_count == 0:
         return
     if not data_in_place:
@@ -152,6 +153,7 @@ def launch_training_forward(
     activation_data, activation_sf = _activation_views(
         execution,
         backward=False,
+        dtype=config.operand_format._mxfp8_dtype,
         capacity=capacity,
         hidden=config.hidden,
     )
@@ -272,6 +274,7 @@ def launch_training_backward(
     activation_data, activation_sf = _activation_views(
         execution,
         backward=True,
+        dtype=config.operand_format._mxfp8_dtype,
         capacity=capacity,
         hidden=config.hidden,
     )

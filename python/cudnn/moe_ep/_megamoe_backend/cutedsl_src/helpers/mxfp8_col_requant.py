@@ -27,6 +27,7 @@ from cutlass._mlir.dialects import arith, llvm
 from cutlass.cute.typing import AddressSpace
 
 from .constants import Fp8E4M3FNMax, Fp8E5M2Max
+from .target import smem_capacity, target_arch, target_sm_count
 
 # Fixed by the MXFP8 spec and the dispatch pool's 32x4x4 SF atom layout.
 Mxfp8BlockSize = 32
@@ -42,9 +43,7 @@ def _lcm(a: int, b: int) -> int:
 def _smem_capacity() -> int:
     """Max dynamic SMEM per CTA, from CUTLASS's per-arch table."""
     try:
-        from cutlass.utils import get_smem_capacity_in_bytes
-
-        return int(get_smem_capacity_in_bytes())
+        return smem_capacity()
     except Exception:
         return 227 * 1024
 
@@ -56,9 +55,7 @@ _SCALED_CVT_ARCHS = frozenset({(10, 7)})
 
 def _target_arch_tuple() -> "tuple[int, int, str]":
     """``(major, minor, suffix)`` of the active cuTeDSL compilation target."""
-    from cutlass.cutlass_dsl import CuTeDSL
-
-    arch = CuTeDSL._get_dsl().get_arch_enum()
+    arch = target_arch()
     return int(arch.major), int(arch.minor), (getattr(arch, "suffix", "") or "")
 
 
@@ -85,6 +82,9 @@ _SM_COUNT_CACHE: "list[int | None]" = [None]
 
 def _resolve_sm_count(default: int) -> int:
     """SM count of the current device."""
+    configured = target_sm_count()
+    if configured is not None:
+        return configured
     if _SM_COUNT_CACHE[0] is None:
         n = 0
         try:
@@ -644,8 +644,6 @@ class Mxfp8ColRequant:
             raise TypeError(f"dst_data must use {self.quant_dtype}, got {dst_data.element_type}.")
 
         if cutlass.const_expr(previous_expert_token_sizes is not None):
-            if cutlass.const_expr(not self.dst_k_major):
-                raise ValueError("Retired-row clearing currently requires K-major output")
             if cutlass.const_expr(previous_expert_token_sizes.shape[0] != self.num_experts):
                 raise ValueError("Previous expert counts must match the current expert count")
 
@@ -814,7 +812,7 @@ class Mxfp8ColRequant:
     def _clear_retired_data_rows(
         self, dst_data, current_rows, previous_rows, tidx, bidx, grid_dim_x,
     ):
-        """Clear only the retired rectangle in the K-major DATA carrier.
+        """Clear the retired rectangle of a K-major or row-major DATA carrier.
 
         Current and previous counts are immutable for this export launch. The
         preceding main launch snapshots both, so no export CTA publishes state
@@ -834,12 +832,15 @@ class Mxfp8ColRequant:
                 cute.nvgpu.CopyUniversalOp(), Int32, num_bits_per_copy=128
             )
             while vector_index < total_vectors:
-                column = vector_index // Int64(row_vectors)
-                row_vector = vector_index - column * Int64(row_vectors)
-                byte_offset = (
-                    column * Int64(dst_data.shape[0]) + Int64(current_rows)
-                    + row_vector * Int64(16)
-                )
+                if cutlass.const_expr(self.dst_k_major):
+                    column = vector_index // Int64(row_vectors)
+                    row_vector = vector_index - column * Int64(row_vectors)
+                    byte_offset = (
+                        column * Int64(dst_data.shape[0]) + Int64(current_rows)
+                        + row_vector * Int64(16)
+                    )
+                else:
+                    byte_offset = Int64(current_rows) * Int64(self.hidden) + vector_index * Int64(16)
                 destination = cute.make_tensor(
                     cute.make_ptr(
                         Int32, dst_data.iterator.toint() + byte_offset,

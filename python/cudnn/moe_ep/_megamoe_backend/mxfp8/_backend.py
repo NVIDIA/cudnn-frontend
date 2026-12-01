@@ -13,6 +13,7 @@ import torch.distributed as dist
 from ..._backend import BackendUnavailableError
 from ..._config import ResolvedMoeEpConfig
 from ..._contracts import _ForwardCall
+from ..._types import MoeFormat
 from .._plan import _InferenceRuntimeWorkspaceOwner
 from ._adapter import Mxfp8InputAdapter
 from ._backward_compile import prepare_backward_kernel
@@ -73,6 +74,9 @@ class Mxfp8Backend:
 
     def _ensure_prepare_context(self) -> tuple[tuple[int, int], int]:
         if self._prepare_context is None:
+            from .._capability import _validate_device
+
+            _validate_device(self.device, batch_invariant=self.resolved_config.public_config.batch_invariant)
             self._prepare_context = prepare_environment(self.device)
         return self._prepare_context
 
@@ -147,6 +151,9 @@ class Mxfp8Backend:
         capacity = self.resolved_config.receive_capacity
         signature = (
             prepared.config.tuning_signature(),
+            prepared.architecture,
+            public.batch_invariant,
+            public.data_path.operand_format.value,
             capacity.physical_recv_pool_rows,
             capacity.inference_logical_route_capacity,
             capacity.inference_sf_pool_rows,
@@ -312,7 +319,9 @@ class Mxfp8Backend:
             # WGrad is optional: without a DSL that has Rubin TMA overrides,
             # forward/backward still prepare and training_wgrad reports why.
             wgrad = None
-            wgrad_reason = wgrad_unavailable_reason()
+            wgrad_reason = wgrad_unavailable_reason() if architecture == (10, 7) else "MoeEp WGrad is unavailable on Blackwell SM100/SM103"
+            if forward_kernel_config.operand_format is MoeFormat.MXFP8_E5M2:
+                wgrad_reason = "MoeEp WGrad does not support MXFP8_E5M2 operands"
             if wgrad_reason is None:
                 wgrad = prepare_wgrad(
                     self.resolved_config,

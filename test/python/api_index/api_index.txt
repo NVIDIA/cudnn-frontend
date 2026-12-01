@@ -1178,6 +1178,7 @@ cudnn.moe_ep.MoeEp.apply_topk_in_fc1
 cudnn.moe_ep.MoeEp.autotune_inference
 cudnn.moe_ep.MoeEp.autotune_training_backward
 cudnn.moe_ep.MoeEp.autotune_training_forward
+cudnn.moe_ep.MoeEp.batch_invariant
 cudnn.moe_ep.MoeEp.close
 cudnn.moe_ep.MoeEp.combine_format
 cudnn.moe_ep.MoeEp.config
@@ -1217,6 +1218,7 @@ cudnn.moe_ep.MoeEpAutotuneResult.evaluated_candidates
 cudnn.moe_ep.MoeEpBackwardWeightStaging
 cudnn.moe_ep.MoeEpBackwardWeights
 cudnn.moe_ep.MoeEpConfig
+cudnn.moe_ep.MoeEpConfig.batch_invariant
 cudnn.moe_ep.MoeEpConfig.training_weight_storage_mode
 cudnn.moe_ep.MoeEpConfig.validation_mode
 cudnn.moe_ep.MoeEpDataPathConfig
@@ -1224,6 +1226,7 @@ cudnn.moe_ep.MoeEpDataPathConfig.apply_topk_in_fc1
 cudnn.moe_ep.MoeEpDataPathConfig.combine_format
 cudnn.moe_ep.MoeEpDataPathConfig.fc1_weight_layout
 cudnn.moe_ep.MoeEpDataPathConfig.gate_up_clamp
+cudnn.moe_ep.MoeEpDataPathConfig.operand_format
 cudnn.moe_ep.MoeEpDataPathConfig.output_format
 cudnn.moe_ep.MoeEpFc1WeightLayout
 cudnn.moe_ep.MoeEpFc1WeightLayout.GATE_THEN_UP
@@ -1285,6 +1288,7 @@ cudnn.moe_ep.MoeEpNativeDiscreteBackwardWeights
 cudnn.moe_ep.MoeEpNativeDiscreteForwardWeights
 cudnn.moe_ep.MoeEpNativeDiscreteWeight
 cudnn.moe_ep.MoeEpNativeDiscreteWeight.device
+cudnn.moe_ep.MoeEpNativeDiscreteWeight.operand_format
 cudnn.moe_ep.MoeEpNativeForwardWeights
 cudnn.moe_ep.MoeEpNativeWeight
 cudnn.moe_ep.MoeEpNativeWeight.device
@@ -1486,6 +1490,7 @@ cudnn.moe_ep.MoeEpWgradLayout.zfill
 cudnn.moe_ep.MoeFormat
 cudnn.moe_ep.MoeFormat.BF16
 cudnn.moe_ep.MoeFormat.MXFP8
+cudnn.moe_ep.MoeFormat.MXFP8_E5M2
 cudnn.moe_ep.MoeFormat.NVFP4
 cudnn.moe_ep.MoeFormat.capitalize
 cudnn.moe_ep.MoeFormat.casefold

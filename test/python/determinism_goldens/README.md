@@ -193,6 +193,106 @@ Command, run from the cudnn-frontend checkout's `test/python`:
 pytest moe_ep/test_moe_ep_wgrad.py -m "L0 or L1" -q -rs
 ```
 
+### MoeEp batch-invariant rollout and training forward (2026-12-01)
+
+The E5M2 cases set `MoeEpDataPathConfig.operand_format` to
+`MoeFormat.MXFP8_E5M2` in both roles. The BF16 output matched the
+independent E5M2 reference, repeated calls, and the corresponding token in
+the other role. E5M2 tests exercise BF16 and FP32 staging, compare FP32
+staging with independently encoded E5M2 inputs, and cover prequantized
+weights. EP1 also checks staging of ordinary expert weights and decodes the
+saved token-axis FC1 payload and scales for both receiving experts.
+
+The E5M2 [P2021 SM100 EP1](./aa6120c0182e69f6/moe_ep_batch_invariant_forward_e5m2.json),
+[B300 SM103 EP1](./701928dfa6c65c27/moe_ep_batch_invariant_forward_e5m2.json),
+and [Rubin SM107 EP1](./5c5769e487d3bf6d/moe_ep_batch_invariant_forward_e5m2.json)
+cases passed strict golden comparison. B300 and Rubin each passed EP2 and
+EP4, giving seven passing public E5M2 cases across the three architectures.
+SM100 was tested on one GPU. Its training forward also matched eager output
+bytes under CUDA Graph replay with contiguous and discrete weight storage.
+Each JSON records its exact runtime.
+The source trees were based on cuDNN Frontend `06c840d38` and upstream MegaMoE
+`2a714272`. Run the EP1 E5M2 test from `test/python`.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n0 -q -m L0 'moe_ep/test_moe_ep_batch_invariance.py::test_batch_invariant_rollout_matches_training[ep1-e5m2]'
+```
+
+With E4M3 operands on Blackwell, the same public test exercises the Blackwell
+MXFP8 kernel for both roles. It also shrinks a 129-token training batch to one token after
+poisoning the row-major FC1 auxiliary buffer and checks that the kernel
+clears its retired rows. The EP1 cases passed strict golden comparison on
+[P2021 SM100](./aa6120c0182e69f6/moe_ep_batch_invariant_forward.json) and
+[B300 SM103](./72f1264e555bf849/moe_ep_batch_invariant_forward.json).
+Both used cuDNN 9.29.0, PyTorch 2.15.0+cu132 and CuTe DSL 4.8.1. The
+goldens record the device and runtime for each measurement. SM100
+multi-rank execution was not measured on the single P2021.
+The B300 also passed EP2 and EP4, including an empty source rank,
+remote experts, and different local token counts. These four Blackwell
+public API cases passed without skips. On both P2021 and B300, a separate
+check compared the saved forward operands and the gradients from ordinary
+training backward with an independent reference for contiguous and discrete
+weights.
+
+Run EP1 on either GPU with the command below. On a homogeneous multi-GPU node,
+select `ep2` with `-m L0` or `ep4` with `-m L1` in the same suite.
+
+```bash
+cd test/python
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -q -m L0 \
+  'moe_ep/test_moe_ep_batch_invariance.py::test_batch_invariant_rollout_matches_training[ep1]'
+```
+
+The [public forward test](../moe_ep/test_moe_ep_batch_invariance.py) compares
+the BF16 main output of `MoeEp.__call__` with a snapshot from
+`MoeEp.training_forward`, with `MoeEpConfig.batch_invariant=True` on both.
+It uses H=128, intermediate size 256, two experts per rank, top-k 2 and 129
+training tokens per rank. Rollout takes the same logical gate-then-up weight
+bank that training packs with `pack_forward_weights`. The test covers BF16
+and FP32 activation inputs as well as fixed MXFP8 payloads and E8M0 scales.
+
+For each input format, the full training output is checked against
+`MoeEpReference` with MXFP8 quantization of the post-SwiGLU intermediate
+(`rtol=0.05`, `atol=0.0625`).
+The raw-byte comparison covers repeated training and rollout calls, the
+middle row alone, and reordered rows with different neighbors and a duplicate
+in a rollout configured for at most five tokens per rank. Training reuses
+its registered symmetric output, cloning the first result before replay.
+The scope is the primary forward output. Concurrent side-stream work and
+the separate warm/poisoned shared-memory stage stress are unverified.
+
+The measurements use SM107 (204 SMs), driver 620.70.08, PyTorch 2.15.0+cu132,
+cuDNN 9.29.0, TVM FFI 0.1.15.post2 and CuTe DSL 4.8.1 with the CUDA 13.4
+compiler. They use cuDNN Frontend `d4b605ff1` with the batch-invariant changes and the
+MegaMoE forward backport from `0a3665bb`. Training uses
+`epi_flag_batch=(1, 1)` and rollout uses `(4, 2)`. The EP1 L0 case passed with
+recording disabled against the [runtime golden](./5c5769e487d3bf6d/moe_ep_batch_invariant_forward.json).
+It checks the inputs and BF16 outputs for row 64 in each of the three input
+formats. It also checks both public roles with zero input rows.
+The EP2 L0 and EP4 L1 cases passed with local and remote expert routes and
+different live token counts per rank. One call leaves rank zero without local source
+tokens while its experts still process tokens sent by a peer. An early
+test worker exited during NVSHMEM proxy teardown. The final run shut down
+the shared NVSHMEM runtime while all peers were still available. Across the
+three final selections, **3 passed, 0 failed, 0 skipped**.
+
+An independent EP1 run on SM107 compared discrete training weights against
+contiguous rollout weights with H=512, intermediate size 256, top-k 3,
+MXFP8 inputs and a gate/up clamp of 10. Rows from 129 training tokens matched
+rollout batches of 1 and 65 tokens bytewise. This check used a separate
+script and is outside the pytest counts. Two default-mode regression tests
+also passed, covering BF16 inference and discrete forward/backward with
+CUDA graph replay and numerical reference checks.
+
+The final selections ran from `test/python` with
+
+```bash
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -q -s moe_ep/test_moe_ep_batch_invariance.py -k ep1
+python -m pytest -q -s moe_ep/test_moe_ep_batch_invariance.py -k ep2
+python -m pytest -q -s moe_ep/test_moe_ep_batch_invariance.py -k ep4 -m L1
+```
+
 ### MoeEp forward and backward: no determinism suite (2026-11-23)
 
 `MoeEp.__call__`, `MoeEp.training_forward` and `MoeEp.training_backward`

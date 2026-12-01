@@ -246,6 +246,16 @@ def backward_discrete_native_to_kernel(
     )
 
 
+def _validate_pack_sources(first_name: str, first: BlockScaledTensor, second_name: str, second: BlockScaledTensor) -> None:
+    for name, value in ((first_name, first), (second_name, second)):
+        if not isinstance(value, BlockScaledTensor) or not value.format._is_mxfp8 or value.axis != 1:
+            raise TypeError(f"{name} must be an axis-1 MXFP8 BlockScaledTensor")
+        if not value.data.is_contiguous() or not value.scale.is_contiguous():
+            raise ValueError(f"{name} data and scale must be contiguous")
+    if first.format is not second.format:
+        raise ValueError(f"{first_name} and {second_name} must have the same MXFP8 operand format")
+
+
 def materialize_forward(
     weights: MoeEpForwardWeights,
     *,
@@ -262,11 +272,7 @@ def materialize_forward(
         raise TypeError("out must be a MoeEpForwardWeightStaging")
     fc1 = weights.fc1
     fc2 = weights.fc2
-    for name, value in (("weights.fc1", fc1), ("weights.fc2", fc2)):
-        if not isinstance(value, BlockScaledTensor) or value.format.value != "mxfp8" or value.axis != 1:
-            raise TypeError(f"{name} must be an axis-1 MXFP8 BlockScaledTensor")
-        if not value.data.is_contiguous() or not value.scale.is_contiguous():
-            raise ValueError(f"{name} data and scale must be contiguous")
+    _validate_pack_sources("weights.fc1", fc1, "weights.fc2", fc2)
     experts, hidden, gate_up = fc1.data.shape
     intermediate = fc2.data.shape[1]
     if tuple(fc2.data.shape) != (experts, intermediate, hidden) or gate_up != 2 * intermediate:
@@ -364,14 +370,7 @@ def materialize_backward(
         raise TypeError("out must be a MoeEpBackwardWeightStaging")
     w2t = weights.w2_transpose
     w1t = weights.w1_transpose
-    for name, value in (
-        ("weights.w2_transpose", w2t),
-        ("weights.w1_transpose", w1t),
-    ):
-        if not isinstance(value, BlockScaledTensor) or value.format.value != "mxfp8" or value.axis != 1:
-            raise TypeError(f"{name} must be an axis-1 MXFP8 BlockScaledTensor")
-        if not value.data.is_contiguous() or not value.scale.is_contiguous():
-            raise ValueError(f"{name} data and scale must be contiguous")
+    _validate_pack_sources("weights.w2_transpose", w2t, "weights.w1_transpose", w1t)
     experts, hidden, intermediate = w2t.data.shape
     if tuple(w1t.data.shape) != (experts, 2 * intermediate, hidden):
         raise ValueError("backward source weight shapes are inconsistent")
