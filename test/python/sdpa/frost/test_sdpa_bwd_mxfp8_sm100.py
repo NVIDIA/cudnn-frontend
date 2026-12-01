@@ -583,6 +583,9 @@ def test_default_walk_replays_bitwise(monkeypatch, d, hq, hkv, left):
     dQ / dK / dV must replay bitwise."""
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     kw = {} if left is None else dict(left_bound=left)
+    g = _build_graph(1, hq, hkv, 1024, 1024, d, use_causal_mask=True, **kw)[0]
+    g.create_execution_plans([cudnn.heur_mode.A])
+    assert _plan_index(g) == 0, g.get_plan_name_at_index(0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
