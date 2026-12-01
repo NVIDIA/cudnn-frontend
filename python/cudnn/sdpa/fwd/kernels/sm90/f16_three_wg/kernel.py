@@ -927,7 +927,8 @@ class SM90FusedMultiHeadAttentionForward:
     def sanitize_v_tail(self, sV_raw, work, local_tid, half: cutlass.Constexpr):
         """Zero this warpgroup's V-half rows past the batch's runtime KV length.
 
-        A dense graph's pad rows lie inside the declared S_kv, so TMA loads them as they
+        A dense graph's pad rows lie inside the declared S_kv, and a paged THD sequence's
+        last live page holds stale pool rows past its length, so TMA loads them as they
         are: the score mask zeroes P there, but ``0 * NaN = NaN`` would still reach O.
         Only the first visited tile can hold such rows, because the reverse walk starts at
         the tile that holds ``kv_len - 1``. Runtime padding is unread data, as in the

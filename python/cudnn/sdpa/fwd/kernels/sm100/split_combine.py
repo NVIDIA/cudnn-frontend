@@ -2805,11 +2805,53 @@ def _host_ptr_packed(
     origin_ptrs=None,
     origin_specs: cutlass.Constexpr = None,
     n_batch: cutlass.Int32 = 0,
+) -> None:
+    """Combine compact [split, packed token, head, D] partials (B must be 1)."""
+    _launch_packed(
+        o_partial_ptr,
+        lse_partial_ptr,
+        o_out_ptr,
+        lse_out_ptr,
+        problem_size,
+        n_splits,
+        o_strides,
+        lse_strides,
+        total_q_ptr,
+        stats_log2,
+        stream,
+        sinks_ptr=sinks_ptr,
+        prefetch_group=prefetch_group,
+        cu_q_ptr=cu_q_ptr,
+        origin_ptrs=origin_ptrs,
+        origin_specs=origin_specs,
+        n_batch=n_batch,
+    )
+
+
+def _launch_packed(
+    o_partial_ptr,
+    lse_partial_ptr,
+    o_out_ptr,
+    lse_out_ptr,
+    problem_size,
+    n_splits,
+    o_strides,
+    lse_strides,
+    total_q_ptr,
+    stats_log2,
+    stream,
+    sinks_ptr=None,
+    prefetch_group=0,
+    cu_q_ptr=None,
+    origin_ptrs=None,
+    origin_specs=None,
+    n_batch=0,
     origin_caps=None,
 ) -> None:
-    """Combine compact [split, packed token, head, D] partials (B must be 1).
+    """Trace the packed combine launch inside a caller's ``cute.jit``.
 
-    ``origin_caps`` is the (O, Stats) token capacity pair bounding the origin-placed final rows."""
+    ``_host_ptr_packed``'s compiled positional frame stays fixed; in-JIT callers that bound
+    origin-placed final rows by the (O, Stats) token capacities pass ``origin_caps`` here."""
     o_partial, lse_partial, o_out, lse_out = _ptr_operands(
         o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides
     )

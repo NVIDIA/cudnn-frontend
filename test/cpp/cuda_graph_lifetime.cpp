@@ -489,6 +489,162 @@ TEST_CASE("Native CUDA graph APIs preserve caller scalar bindings", "[cudagraph]
 #endif
 }
 
+// A payload without runtime_scalar_uids cannot say whether a scalar is caller-declared, so a binding
+// under a scalar uid fails instead of being applied or dropped; unbound executions keep working.
+TEST_CASE("Plans serialized without scalar ownership reject scalar bindings", "[cudagraph][graph][scalar_bindings]") {
+#if (CUDART_VERSION < 12000)
+    SKIP("Test requires cuda toolkit 12.0 or above");
+#else
+    if (cudnnGetCudartVersion() < 12000 || cudnn_frontend::detail::get_backend_version() < 90500) {
+        SKIP("Test requires native CUDA graph API support");
+    }
+    auto handle_ptr = create_cudnn_handle();
+    auto handle     = *handle_ptr;
+    int64_t const b = 8, m = 32, n = 16, k = 8;
+    auto built = create_graph(b, m, n, k, 2.f);
+    REQUIRE(built->validate().is_good());
+    REQUIRE(built->build_operation_graph(handle).is_good());
+    REQUIRE(built->create_execution_plans({cudnn_frontend::HeurMode_t::A}).is_good());
+    built->select_behavior_notes({cudnn_frontend::BehaviorNote_t::SUPPORTS_CUDA_GRAPH_NATIVE_API});
+    if (built->check_support().is_bad()) {
+        SKIP("No native CUDA graph engine for scalar-binding graph");
+    }
+    REQUIRE(built->build_plans().is_good());
+    auto const scale_uid = built->get_variant_pack_scalar_defaults().begin()->first;
+    std::vector<uint8_t> data;
+    REQUIRE(built->serialize(data).is_good());
+    auto payload = nlohmann::json::from_ubjson(data);
+    REQUIRE(payload.at("runtime_scalar_uids") == nlohmann::json::array({scale_uid}));
+
+    half bias            = __float2half(2.f);
+    float override_scale = .25f;
+    Surface<half> a(b * m * k, __float2half(1.f));
+    Surface<half> weights(b * k * n, __float2half(1.f));
+    Surface<half> output(b * m * n);
+    Surface<int8_t> workspace(built->get_workspace_size());
+    std::unordered_map<int64_t, void *> pack = {
+        {A_UID, a.devPtr}, {B_UID, weights.devPtr}, {C_UID, &bias}, {D_UID, output.devPtr}};
+    auto expect_output = [&](float scale) {
+        std::vector<half> actual(output.size);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(actual.data(), output.devPtr, actual.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        for (auto value : actual) {
+            REQUIRE(__half2float(value) == scale * k + __half2float(bias));
+        }
+    };
+
+    // Control: the recorded payload honours the override.
+    cudnn_frontend::graph::Graph current;
+    REQUIRE(current.deserialize(handle, payload).is_good());
+    REQUIRE(current.get_unrecorded_scalar_uids().empty());
+    auto overridden = pack;
+    overridden.emplace(scale_uid, &override_scale);
+    REQUIRE(current.execute(handle, overridden, workspace.devPtr).is_good());
+    expect_output(override_scale);
+
+    payload.erase("runtime_scalar_uids");
+    cudnn_frontend::graph::Graph legacy;
+    REQUIRE(legacy.deserialize(handle, payload).is_good());
+    REQUIRE(legacy.get_unrecorded_scalar_uids() == std::vector<int64_t>{scale_uid});
+    REQUIRE(legacy.execute(handle, pack, workspace.devPtr).is_good());
+    expect_output(2.f);
+    auto status = legacy.execute(handle, overridden, workspace.devPtr);
+    REQUIRE(status.get_code() == cudnn_frontend::error_code_t::INVALID_VARIANT_PACK);
+    REQUIRE(status.get_message().find("runtime_scalar_uids") != std::string::npos);
+    cudaGraph_t recorded;
+    CUDA_CHECK(cudaGraphCreate(&recorded, 0));
+    auto const before = overridden;
+    for (bool direct : {false, true}) {
+        CAPTURE(direct);
+        auto recording = direct ? legacy.populate_cuda_graph_direct(handle, overridden, workspace.devPtr, recorded)
+                                : legacy.populate_cuda_graph(handle, overridden, workspace.devPtr, recorded);
+        REQUIRE(recording.get_message().find("runtime_scalar_uids") != std::string::npos);
+    }
+    REQUIRE(overridden == before);
+    CUDA_CHECK(cudaGraphDestroy(recorded));
+
+    // Re-serializing keeps the ownership unknown instead of recording "none".
+    std::vector<uint8_t> again;
+    REQUIRE(legacy.serialize(again).is_good());
+    REQUIRE_FALSE(nlohmann::json::from_ubjson(again).contains("runtime_scalar_uids"));
+#endif
+}
+
+// SDPA's float attn_scale is a node-internal scalar whose uid assign_uids() picks; a caller key
+// that equals it binds nothing, on eager execution and on native CUDA graph recording alike.
+TEST_CASE("Node-internal scalars ignore a colliding caller key", "[cudagraph][graph][scalar_bindings]") {
+#if (CUDART_VERSION < 12000)
+    SKIP("Test requires cuda toolkit 12.0 or above");
+#else
+    namespace fe = cudnn_frontend;
+    if (cudnnGetCudartVersion() < 12000 || fe::detail::get_backend_version() < 90500) {
+        SKIP("Test requires native CUDA graph API support");
+    }
+    bool const direct = GENERATE(false, true);
+    CAPTURE(direct);
+    auto handle_ptr = create_cudnn_handle();
+    auto handle     = *handle_ptr;
+    int64_t const b = 1, h = 1, s = 128, d = 64;
+    auto graph = std::make_shared<fe::graph::Graph>();
+    graph->set_io_data_type(fe::DataType_t::HALF)
+        .set_intermediate_data_type(fe::DataType_t::FLOAT)
+        .set_compute_data_type(fe::DataType_t::FLOAT);
+    auto qkv = [&](int64_t uid) {
+        return graph->tensor(
+            fe::graph::Tensor_attributes().set_uid(uid).set_dim({b, h, s, d}).set_stride({h * s * d, s * d, d, 1}));
+    };
+    auto options    = fe::graph::SDPA_attributes().set_name("sdpa").set_generate_stats(false).set_attn_scale(0.125f);
+    auto [o, stats] = graph->sdpa(qkv(1), qkv(2), qkv(3), options);
+    (void)stats;
+    o->set_output(true).set_uid(5).set_dim({b, h, s, d}).set_stride({h * s * d, s * d, d, 1});
+    REQUIRE(graph->validate().is_good());
+    REQUIRE(graph->build_operation_graph(handle).is_good());
+    REQUIRE(graph->create_execution_plans({fe::HeurMode_t::A}).is_good());
+    graph->select_behavior_notes({fe::BehaviorNote_t::SUPPORTS_CUDA_GRAPH_NATIVE_API});
+    if (graph->check_support().is_bad()) {
+        SKIP("No native CUDA graph SDPA engine here");
+    }
+    REQUIRE(graph->build_plans().is_good());
+    auto const &defaults = graph->get_variant_pack_scalar_defaults();
+    REQUIRE(defaults.size() == 1);
+    auto const internal = defaults.begin()->first;
+    auto const order    = graph->get_variant_pack_uids_sorted();
+    REQUIRE(std::find(order.begin(), order.end(), internal) == order.end());
+
+    Surface<half> q(b * h * s * d), k(b * h * s * d), v(b * h * s * d), out(b * h * s * d);
+    Surface<int8_t> workspace(graph->get_workspace_size());
+    std::unordered_map<int64_t, void *> pack = {{1, q.devPtr}, {2, k.devPtr}, {3, v.devPtr}, {5, out.devPtr}};
+    auto read_out                            = [&]() {
+        std::vector<uint16_t> host(out.size);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(host.data(), out.devPtr, host.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        return host;
+    };
+    REQUIRE(graph->execute(handle, pack, workspace.devPtr).is_good());
+    auto const reference = read_out();
+
+    float stray = 7.f;
+    pack.emplace(internal, &stray);
+    CUDA_CHECK(cudaMemset(out.devPtr, 0xFF, out.size * sizeof(half)));
+    REQUIRE(graph->execute(handle, pack, workspace.devPtr).is_good());
+    REQUIRE(read_out() == reference);
+
+    cudaGraph_t recorded;
+    CUDA_CHECK(cudaGraphCreate(&recorded, 0));
+    REQUIRE((direct ? graph->populate_cuda_graph_direct(handle, pack, workspace.devPtr, recorded)
+                    : graph->populate_cuda_graph(handle, pack, workspace.devPtr, recorded))
+                .is_good());
+    REQUIRE(pack.at(internal) == &stray);
+    cudaGraphExec_t executable;
+    CUDA_CHECK(cudaGraphInstantiate(&executable, recorded, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaMemset(out.devPtr, 0xFF, out.size * sizeof(half)));
+    CUDA_CHECK(cudaGraphLaunch(executable, 0));
+    REQUIRE(read_out() == reference);
+    CUDA_CHECK(cudaGraphExecDestroy(executable));
+    CUDA_CHECK(cudaGraphDestroy(recorded));
+#endif
+}
+
 /*
 Only execution plans with runtime-compiled kernels are retained by the CUDA graphs recorded from
 them. A plan of a precompiled engine (kernels that are part of the cuDNN library) is recorded

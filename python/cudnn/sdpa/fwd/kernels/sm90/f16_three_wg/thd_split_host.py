@@ -8,7 +8,7 @@ import cutlass
 import cutlass.cute as cute
 from cuda.bindings import driver as cuda_driver
 
-from cudnn.sdpa.fwd.kernels.sm100.split_combine import _host_ptr_packed
+from cudnn.sdpa.fwd.kernels.sm100.split_combine import _launch_packed
 from cudnn.sdpa.fwd.kernels.sm90.prepared_host import host
 
 
@@ -105,7 +105,7 @@ def host_thd_split(
         # The combine's (row, multiplier, token stride, bits) form; it reads the O and Stats rows.
         stats_stride = 1 if lse_head_major else kernel.h_q
         origin_specs = tuple(None if spec is None else (row, spec[1], stats_stride if row == 4 else 0, spec[0]) for row, spec in enumerate(kernel.thd_origins))
-    _host_ptr_packed(
+    _launch_packed(
         o_partial_ptr,
         lse_partial_ptr,
         o_ptr,
