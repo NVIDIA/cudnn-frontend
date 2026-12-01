@@ -860,10 +860,11 @@ class SM90FusedMultiHeadAttentionForward:
     def bi_normalize(self, softmax_params, big_m, big_l, sink_logit):
         """The class's finalization: inverse mass and Stats in the plan's base (``stats_log2`` or natural).
 
-        Without a sink, ``inv = rcp(L)`` and ``lse2 = M*c + lg2(L)``; an empty row gives ``(0, -inf)``. A sink is one more
-        merge with a virtual key of logit ``sink`` (natural units) and no value: with ``ms = M*c``, ``s2 = sink*log2(e)``
-        and ``t = max(ms, s2)``, ``a = ex2(ms - t)``, ``l' = fma(L, a, ex2(s2 - t))``, ``inv = a * rcp(l')`` and
-        ``lse2 = t + lg2(l')``.
+        Without a sink, ``inv = rcp(L)`` and ``lse2 = M*c + lg2(L)``. A sink is one more merge with a virtual key of logit
+        ``sink`` (natural units) and no value: with ``ms = M*c``, ``s2 = sink*log2(e)`` and ``t = max(ms, s2)``,
+        ``a = ex2(ms - t)``, ``l' = fma(L, a, ex2(s2 - t))``, ``inv = a * rcp(l')`` and ``lse2 = t + lg2(l')``. A row with
+        no real key (``L = 0``) keeps ``inv = 0`` and stores ``-inf``, or the sink logit itself in the plan's base (``sink`` or
+        ``s2``), as the non-invariant normalizer does: the merge would form ``s2 - t = -inf - -inf`` for a disabled sink.
         """
         inv, lse = bi_class.normalize(big_m, big_l, softmax_params.scale_log2, sink_logit, stats_log2=self.stats_log2)
         return inv, lse
