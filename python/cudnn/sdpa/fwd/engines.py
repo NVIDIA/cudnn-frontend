@@ -6155,7 +6155,15 @@ def _sm90_specs():
     # The batch-invariant class: the three-warpgroup body's domain (every head dim, dense, THD and paged KV, PackGQA,
     # sinks, windows), unsplit and unbiased; _sm90_bi_owner.mismatch holds the rest.
     three_wg = next(spec.capabilities for spec in specs if spec.name == _sm90_three_wg_owner.NAME)
-    bi = replace(three_wg, implementation=_sm90_bi_owner.NAME, split_kv_supported=False, split_d_shapes=frozenset(), bias=False, batch_invariant=True)
+    bi = replace(
+        three_wg,
+        implementation=_sm90_bi_owner.NAME,
+        split_kv_supported=False,
+        split_d_shapes=frozenset(),
+        bias=False,
+        zero_scale=False,  # the class needs a positive scale
+        batch_invariant=True,
+    )
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))
     )
