@@ -361,6 +361,7 @@ class pygraph:
         self._slot_of_uid = None  # uid -> slot of that order, built with the layout
         self._ordered_binding_schema = None  # native, bounded metadata cache; never retains caller buffers
         self._ordered_binding_uids = None
+        self._unrecorded_scalar_uids = frozenset()  # built with the schema
         self._selected_engine_cache = None  # (plan config, engine); see selected_engine
 
     # =========================================================================
@@ -2610,6 +2611,8 @@ class pygraph:
             schema = self._prepare_ordered_binding_schema()
             if schema is None:
                 raise ValueError("The graph has no operand layout for ordered execution")
+            if self._unrecorded_scalar_uids:
+                self._reject_unrecorded_scalar_keys(tensor_uids)
             result = self._lowered_graph._execute_ordered(
                 schema,
                 tensor_dict,
@@ -2708,6 +2711,8 @@ class pygraph:
             if order is not None:
                 self._ordered_binding_uids = tuple(order)
                 defaults = self._lowered_graph._get_variant_pack_scalar_defaults() if self._lowered_graph is not None else {}
+                # A plan loaded without runtime_scalar_uids cannot tell which scalar a caller key binds; reject those keys.
+                self._unrecorded_scalar_uids = frozenset(self._lowered_graph._get_unrecorded_scalar_uids() if self._lowered_graph is not None else ())
                 self._ordered_binding_schema = _pybind_module._OrderedBindingSchema(
                     order, self._declared_layout(order), self._lowered_graph is not None, defaults
                 )
@@ -2762,8 +2767,18 @@ class pygraph:
         schema = self._prepare_ordered_binding_schema()
         if schema is None:
             raise ValueError("The graph has no operand layout for ordered execution")
+        if self._unrecorded_scalar_uids:
+            self._reject_unrecorded_scalar_keys(tensor_uids)
         result = schema.read(buffers, tensor_uids, self._data_bindings, workspace, override_uids, override_shapes, override_strides)
         return self._finish_ordered(schema, result, workspace, override_uids)
+
+    def _reject_unrecorded_scalar_keys(self, uids):
+        bound = self._unrecorded_scalar_uids.intersection(uids)
+        if bound:
+            raise ValueError(
+                f"scalar uid {min(bound)} is bound, but this plan was serialized without runtime_scalar_uids and cannot tell a runtime scalar "
+                "from a graph-owned one; rebuild and re-serialize the graph to override it"
+            )
 
     def _finish_ordered(self, schema, result, workspace, override_uids):
         native, unread, extent, described = result
@@ -2800,6 +2815,8 @@ class pygraph:
         # is the slots whose producer publishes no exchange vtable; those are
         # described here without taking the rest down with them.
         unread = self._prepare_ordered_binding_schema().read_mapping(native, uid_to_data)
+        if self._unrecorded_scalar_uids:
+            self._reject_unrecorded_scalar_keys(uid_to_data)
         # The backend's layout is exactly the slots it REQUIRES, so a hole is the
         # caller's mistake. A python-only graph's layout is every wired port,
         # including optional ones, where a hole means "not requested".
@@ -3090,6 +3107,7 @@ class pygraph:
         self._slot_of_uid = None
         self._ordered_binding_schema = None
         self._ordered_binding_uids = None
+        self._unrecorded_scalar_uids = frozenset()
 
     def _lower_to_cpp(self) -> Any:
         """Lower Python graph to C++ (the internal ``_pybind_module.backend_graph``)."""

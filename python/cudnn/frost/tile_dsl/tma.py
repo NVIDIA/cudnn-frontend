@@ -97,6 +97,59 @@ def tma_load_tile(
 
 
 @cute.jit
+def tma_load_paged_tile(
+    smem_tile,
+    tma,
+    block_table,
+    batch_idx,
+    kv_head_idx,
+    n_pages_b,
+    kv_tile,
+    row_off,
+    d_coord,
+    mbar,
+    mcast_mask,
+    tile_n: cutlass.Constexpr[int],
+    page_size: cutlass.Constexpr[int],
+    box_rows: cutlass.Constexpr[int],
+    n_boxes: cutlass.Constexpr[int],
+    granu_elems: cutlass.Constexpr[int],
+    cta_group: cutlass.Constexpr[int],
+):
+    """One paged K or V tile as ``n_boxes`` row boxes through a ``(B, max_pages)`` block table.
+
+    Box ``j`` covers sequence rows ``[kv_tile*tile_n + row_off + j*box_rows, +box_rows)`` and lands at that row offset
+    in SMEM. ``box_rows`` must be a multiple of 8 so stacked boxes equal one tall box under the swizzle, and must
+    not straddle a page. ``tma(d, head, row_in_page, page)`` addresses the pool. A box whose page slot is at or past
+    the batch's live page count gets page ``-1``: TMA-OOB zero fill, bytes still credited to ``mbar``. Table reads
+    are clamped into the live range. Call with the whole warp: the table is read with one coalesced warp load.
+    """
+    bt = cutlass.make_array_view(block_table)
+    last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
+    if cutlass.const_expr(n_boxes > 1):
+        lane_box = cute.math.min(cute.arch.lane_idx(), cutlass.Int32(n_boxes - 1))
+        lane_slot = (kv_tile * cutlass.Int32(tile_n) + row_off + lane_box * cutlass.Int32(box_rows)) // cutlass.Int32(page_size)
+        lane_page = cutlass.Int32(bt[batch_idx, cute.math.min(lane_slot, last_live)])
+    for j in cutlass.range_constexpr(n_boxes):
+        g = kv_tile * cutlass.Int32(tile_n) + row_off + cutlass.Int32(j * box_rows)
+        slot = g // cutlass.Int32(page_size)
+        row_in_page = g % cutlass.Int32(page_size)
+        if cutlass.const_expr(n_boxes > 1):
+            page_live = cute.arch.shuffle_sync(lane_page, j)
+        else:
+            page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
+        in_range = slot < n_pages_b
+        page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
+        tma_load_tile(
+            smem_tile.shifted(j * box_rows * granu_elems),
+            tma(d_coord, kv_head_idx, row_in_page, page),
+            mbar,
+            cta_group=cta_group,
+            mcast_mask=mcast_mask,
+        )
+
+
+@cute.jit
 def tma_load_tile_multicast(
     smem_tile,
     gmem_slice,
