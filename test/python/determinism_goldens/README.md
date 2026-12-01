@@ -809,8 +809,10 @@ On SM107 (204 SMs), Torch 2.14.1+cu130, cuDNN 9.30.0.17, CuTe DSL
 checks and skipped only the golden comparison (no golden is recorded for this
 runtime, as for the existing D512/D576 dense-paged cells). The paged-THD origins
 file passed 16 and skipped 15 (other architectures and widths). No golden was
-recorded or replaced. SM100/SM103 are unchanged by this work; the SM100
-D256-envelope origin gap is tracked in GitHub #3037.
+recorded or replaced. On SM100/SM103 the same lookahead body now lowers paged
+THD at D256 envelopes with physical origins as well (GitHub #3037):
+`d192x192_paged_lookahead*` failed on SM100 with origins unwired and passes
+with them (3 passed with the native D256 control, P2021 function check).
 
 ### D256 nonpaged split physical origins (2026-11-16)
 
