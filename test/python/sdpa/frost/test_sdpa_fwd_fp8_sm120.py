@@ -2072,3 +2072,37 @@ def test_fp8_sm120_negative_descale_product(scale_sign, D, mask):
     sdpa_kwargs = dict(use_causal_mask=True) if mask == "causal" else {}
     res = _run(1, 2, 1, 17, 65, scale=scale_sign * 0.7 / math.sqrt(D), sdpa_kwargs=sdpa_kwargs, D=D, o_dtype=torch.bfloat16, negative_descale_q=True)
     _check(*res)
+
+
+class TestFp8GeneralPaged:
+    """The FP8 general body over page pools, through the shared paged FP8 harness."""
+
+    from test_sdpa_fwd_paged_sm100 import (
+        test_paged_graph_fp8_matches_reference as _reference,
+        test_paged_graph_fp8_output_dtypes as _outputs,
+        test_paged_graph_fp8_long_kv_heuristic_splits as _long_kv,
+        test_paged_graph_fp8_d64_envelope as _d64,
+        test_paged_graph_fp8_causal_s_q as _causal,
+        test_paged_graph_fp8_sliding_window as _window,
+        test_paged_graph_fp8_sink as _sink,
+        test_paged_graph_fp8_d256_page_boundaries as _d256_pages,
+        test_paged_graph_fp8_d256_persistent_batch_lengths as _d256_persistent,
+    )
+
+    test_reference = staticmethod(_reference)
+    test_output_dtypes = staticmethod(_outputs)
+    test_long_kv_splits = staticmethod(_long_kv)
+    test_d64 = staticmethod(_d64)
+    test_causal = staticmethod(_causal)
+    test_sliding_window = staticmethod(_window)
+    test_sink = staticmethod(_sink)
+    test_d256_page_boundaries = staticmethod(_d256_pages)
+    test_d256_persistent_batch_lengths = staticmethod(_d256_persistent)
+
+    from test_sdpa_fp8_d512_paged_determinism import _PORTABLE_CASES, test_fp8_paged_replay_and_batch_invariance as _determinism
+
+    # The suite's L0 comes from its module mark, which does not travel with the function.
+    @pytest.mark.L0
+    @pytest.mark.parametrize("d,page,split,hnd,in_key,dtype", _PORTABLE_CASES)
+    def test_replay_and_batch_invariance(self, d, page, split, hnd, in_key, dtype):
+        type(self)._determinism(d, page, split, hnd, in_key, dtype)

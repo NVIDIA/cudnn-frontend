@@ -316,7 +316,7 @@ def supports_fp8_padded_split(d_shape, *, device_cc, pertensor, thd, paged):
 # `_validate_params` already receives, so adding a ported flavor is one entry.
 _F16_THD_FLAVORS = frozenset({"sm107 d64", "sm107 d128", "sm107 d192xd128", "sm107 d192xd128 paged", "sm107 d256", "sm107 d512"})
 
-# Paged KV (TemplateParams.paged_kv / page_size) on the Rubin line uses native half D128, per-tensor FP8 D512 and MXFP8 D128/D256
+# Paged KV (TemplateParams.paged_kv / page_size) on the Rubin line uses native half D128, per-tensor FP8 D64-D256 and D512, and MXFP8 D128/D256
 # K/V TMA-LDG sites. Half D256 prefill and the single-Q THD split retain their shared bodies. The page id is the TMA
 # batch coordinate; MXFP8 also indexes its SF descriptor by the page and tile-in-page. _validate_params declines
 # every other flavor, and each unwired MXFP8 kernel file refuses paged_kv at module scope as well. MXFP8 pages hold
@@ -1754,7 +1754,10 @@ def _validate_params(flavor: str, k: TemplateParams, *, split_wired: bool = Fals
     # descriptors to a packed total), unsplit and unpacked, and a page is a whole number of 128-row F8_128x4 SF atom
     # sets (the SF pools page with K/V; a 64-row page cannot hold one).
     if k.paged_kv:
-        if flavor not in _PAGED_KV_FLAVORS_SM107 and not (flavor == "sm107 d256" and k.dtype_kv in (_DTYPE_E4M3, _DTYPE_E5M2)):
+        fp8_qkv = k.dtype_qkv in (_DTYPE_E4M3, _DTYPE_E5M2)
+        if fp8_qkv and k.thd_varlen and flavor in ("sm107 d64", "sm107 d128", "sm107 d256"):
+            raise ValueError(f"{flavor}: paged per-tensor FP8 KV requires dense Q")
+        if flavor not in _PAGED_KV_FLAVORS_SM107 and not (flavor == "sm107 d256" and (fp8_qkv or k.dtype_kv in (_DTYPE_E4M3, _DTYPE_E5M2))):
             raise ValueError(
                 f"{flavor}: paged_kv is not wired on this Rubin flavor (the cc 10.7 PAGED_KV specialization lives in "
                 "sm107/d128_f16_multi_q/kernel.py, sm107/d128_mxfp8_multi_q/kernel.py, sm107/d256_mxfp8_single_q/kernel.py and per-tensor "
@@ -1769,13 +1772,14 @@ def _validate_params(flavor: str, k: TemplateParams, *, split_wired: bool = Fals
             p = k.page_size
             if p < 8 or p % 8 or (p < 128 and 128 % p) or (p > 128 and p % 128):
                 raise ValueError(f"{flavor}: page_size must be a multiple of 8 dividing 128, or a multiple of 128; got {p}")
-        elif flavor == "sm107 d256" and k.dtype_kv != -1:
+        elif flavor == "sm107 d256" and (k.dtype_kv != -1 or fp8_qkv):
             p = k.page_size
             if p < 8 or p % 8 or (p < 128 and 128 % p) or (p > 128 and p % 128):
                 raise ValueError(f"{flavor}: page_size must be a multiple of 8 dividing 128, or a multiple of 128; got {p}")
         elif flavor in ("sm107 d64", "sm107 d128", "sm107 d192xd128 paged"):
             expected_d = {"sm107 d64": 64, "sm107 d128": 128, "sm107 d192xd128 paged": 192}[flavor]
-            if k.dtype_qkv not in (_DTYPE_BF16, _DTYPE_FP16) or k.d_flavor != expected_d:
+            fp8_small = fp8_qkv and flavor != "sm107 d192xd128 paged"
+            if not fp8_small and (k.dtype_qkv not in (_DTYPE_BF16, _DTYPE_FP16) or k.d_flavor != expected_d):
                 raise ValueError(f"{flavor}: native paged half prefill requires half inputs and d_flavor={expected_d}")
             p = k.page_size
             if p < 8 or p % 8 or (p < 128 and 128 % p) or (p > 128 and p % 128):
