@@ -243,15 +243,18 @@ def test_graph_declines_cleanly_until_a_row_serves_it():
 # =========================================================================== registration / capabilities (host)
 
 
-def test_engine_is_registered_and_opt_in():
+def test_engine_is_registered_and_offered_by_default():
     from cudnn.engines.engine_ids import FROST_SDPA_BWD_ID_BASE
     from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.bwd.heuristics import TRAIL_ONLY_ROWS
 
     _spec()
     fam = next(f for f in MANIFEST if f.name == _FAMILY_NAME)
     assert _ENGINE in fam.slots, f"{_ENGINE} has no manifest slot (never reuse a retired slot; plan s7 says slot {_SLOT})"
     slot = fam.slots[_ENGINE]
-    assert slot.slot == _SLOT and slot.opt_in, "new engines stay opt-in until they earn arch coverage + benchmarks"
+    # Default since 2026-11-16, behind the backend (cudnn.sdpa.bwd.heuristics.TRAIL_ONLY_ROWS).
+    assert slot.slot == _SLOT and not slot.opt_in
+    assert _ENGINE in TRAIL_ONLY_ROWS
     assert FROST_SDPA_BWD_ID_BASE + slot.slot == _ENGINE_ID
 
 
@@ -710,6 +713,7 @@ def _run_fp8(
     attn_scale=None,
     d_v=None,
     record=None,
+    pin=True,
 ):
     """Quantize unit-normal operands per tensor, run the oracle (forward for O / Stats, then backward with the oracle's
     Stats injected -- the kernel recomputes P from the forward's exact LSE), build the graph with the contract's twelve
@@ -719,7 +723,7 @@ def _run_fp8(
     reading a dS tile the main kernel skipped lands NaN in an output (``check`` asserts finite first).  ``left`` without
     ``causal`` is a sliding window alone.  ``attn_scale`` (None = 1/sqrt(d)) declares an EXPLICIT scale on the graph and the
     oracle alike -- 0.0 included, a valid scale the adapter must preserve.  ``d_v`` (None = ``_D``) is the value head
-    dimension of V / O / dO / dV for the rectangular rows."""
+    dimension of V / O / dO / dV for the rectangular rows.  ``pin=False`` takes the default walk instead of pinning ``_ENGINE``."""
     from sdpa.fp8_ref import compute_ref, compute_ref_backward
     from sdpa.helpers import get_fp8_descale_factor, get_fp8_scale_factor
     from sdpa.ref_cache import cached_reference  # a node-local DISK cache of oracle outputs; off unless CUDNN_TEST_REF_CACHE names a dir
@@ -834,7 +838,8 @@ def _run_fp8(
     g.build_operation_graph()
     if record is None:
         g.create_execution_plans([cudnn.heur_mode.A])
-        select_engine(g, _ENGINE)
+        if pin:
+            select_engine(g, _ENGINE)
     else:
         g.create_execution_plan(*record)
         g.select_plan(0)

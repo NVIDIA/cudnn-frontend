@@ -79,6 +79,8 @@ class EngineSlot:
     # sibling serves it, so withholding the slot leaves the graph with no plan at all rather than with
     # the backend's.  Every other graph still sees the slot only under the opt-in flag.
     unlocked_by: Tuple[str, ...] = ()
+    # A numerical-mode engine is offered only when the caller requests its contract.
+    required_numeric_note: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -152,7 +154,16 @@ class EngineFamily:
         """
         enabled = opt_in_engines_enabled()
         set_attrs = _set_params(graph) if graph is not None else frozenset()
-        return {name: self.engine_id + s.slot for name, s in self.slots.items() if enabled or not s.opt_in or not set_attrs.isdisjoint(s.unlocked_by)}
+        requested = {note.name for kind, note, keep in getattr(graph, "_note_filters", ()) if kind == "numerical" and keep}
+        return {
+            name: self.engine_id + slot.slot
+            for name, slot in self.slots.items()
+            if (
+                slot.required_numeric_note in requested
+                if slot.required_numeric_note
+                else enabled or not slot.opt_in or not set_attrs.isdisjoint(slot.unlocked_by)
+            )
+        }
 
 
 def _set_params(graph) -> frozenset:
@@ -228,8 +239,17 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "gdn",
         "cudnn.linear_attention",
         "GdnEngines",
-        slots={"gdn_frost": EngineSlot(0), "gdn_cutile": EngineSlot(1), "gdn_summary_frost": EngineSlot(2), "gdn_cake_det": EngineSlot(3, opt_in=True)},
+        slots={
+            "gdn_frost": EngineSlot(0),
+            "gdn_cutile": EngineSlot(1),
+            "gdn_summary_frost": EngineSlot(2),
+            "gdn_cake_det": EngineSlot(3, opt_in=True),
+            "gdn_hopper_cuda": EngineSlot(4),
+        },
         analyzer=("cudnn.linear_attention.graph_analyzer", "analyze"),
+        # Ordering only, and only on Hopper: without it the slot-1 cuTile engine
+        # wins every sm90 graph ahead of the dedicated sm90 engine at slot 4.
+        heuristics=("cudnn.linear_attention.gdn_heuristics", "recommend"),
     ),
     EngineFamily(
         KDA_ID_BASE,
@@ -247,6 +267,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "kda_hopper": EngineSlot(4),
             "kda_hopper_cuda": EngineSlot(5),
             "kda_cake_det": EngineSlot(6, opt_in=True),
+            "kda_summary_hopper_cuda": EngineSlot(7),
+            "kda_summary_hopper_scan": EngineSlot(8),
         },
         analyzer=("cudnn.linear_attention.graph_analyzer", "analyze"),
         # Ordering only, and only on Hopper: slot order is identity, not
@@ -283,7 +305,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "frost_gemm",
         "cudnn.gemm.frost.engine",
         "FrostGemmEngines",
-        slots={"frost_gemm": EngineSlot(0, opt_in=True)},
+        slots={"frost_gemm": EngineSlot(0, opt_in=True), "batch_invariant_gemm": EngineSlot(1, opt_in=True, required_numeric_note="BATCH_INVARIANT")},
         # Facts + heuristics: the plan the engine would build, listed WITH its
         # tile config spelled as public knobs, so a recorded (engine_id, knobs)
         # pins the exact kernel (cudnn.gemm.frost.heuristics). One candidate for
@@ -334,9 +356,9 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm107_shared_d256_lookahead": EngineSlot(70),
             "sdpa_fwd_sm100_d512_fp8_role_split": EngineSlot(23),
             "sdpa_fwd_sm100_d256_fp8_single_q": EngineSlot(24),
-            "sdpa_fwd_sm100_d256_mxfp8_single_q": EngineSlot(45, opt_in=True),
-            "sdpa_fwd_sm100_d128_mxfp8_multi_q": EngineSlot(50, opt_in=True, unlocked_by=("causal_exclude_own_block",)),
-            "sdpa_fwd_sm100_d192_mxfp8_multi_q": EngineSlot(51, opt_in=True),
+            "sdpa_fwd_sm100_d256_mxfp8_single_q": EngineSlot(45),
+            "sdpa_fwd_sm100_d128_mxfp8_multi_q": EngineSlot(50, unlocked_by=("causal_exclude_own_block",)),
+            "sdpa_fwd_sm100_d192_mxfp8_multi_q": EngineSlot(51),
             "sdpa_fwd_sm100_d192_fp8_multi_q": EngineSlot(25),
             "sdpa_fwd_sm120_d512_paired": EngineSlot(26),
             "sdpa_fwd_sm100_d128_fp8_multi_q": EngineSlot(27),
@@ -357,9 +379,9 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm80_d256_kv_prefetch": EngineSlot(47),
             "sdpa_fwd_sm80_wide_cooperative": EngineSlot(48),
             "sdpa_fwd_sm107_d512_fp8_role_split": EngineSlot(49),
-            # Opt-in like the MXFP8 row they split; that row's causal_exclude_own_block unlock serves D128 only.
-            "sdpa_fwd_sm100_d512_mxfp8_slice_recompute": EngineSlot(52, opt_in=True),
-            "sdpa_fwd_sm100_d512_mxfp8_retained_p": EngineSlot(53, opt_in=True),
+            # Offered by default behind the backend (placement.TRAIL_ONLY_ROWS), unlike the opt-in MXFP8 row they split.
+            "sdpa_fwd_sm100_d512_mxfp8_slice_recompute": EngineSlot(52),
+            "sdpa_fwd_sm100_d512_mxfp8_retained_p": EngineSlot(53),
             "sdpa_fwd_sm107_d192_fp8_multi_q": EngineSlot(61),
             "sdpa_fwd_sm107_d256_fp8_single_q": EngineSlot(62),
             "sdpa_fwd_sm107_d128_fp8_multi_q": EngineSlot(63),
@@ -387,19 +409,19 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_bwd_sm100": EngineSlot(2),
             "sdpa_bwd_sm100_mxfp8": EngineSlot(3, opt_in=True),
             "sdpa_bwd_sm107": EngineSlot(4),
-            "sdpa_bwd_sm107_fp8": EngineSlot(5, opt_in=True),
-            "sdpa_bwd_sm107_mxfp8": EngineSlot(6, opt_in=True),
+            "sdpa_bwd_sm107_fp8": EngineSlot(5),
+            "sdpa_bwd_sm107_mxfp8": EngineSlot(6),
             "sdpa_bwd_sm100_d256": EngineSlot(7),
             "sdpa_bwd_sm107_d512": EngineSlot(8),
             "sdpa_bwd_sm100_d128": EngineSlot(9),
-            "sdpa_bwd_sm107_d192": EngineSlot(10, opt_in=True),
+            "sdpa_bwd_sm107_d192": EngineSlot(10),
             "sdpa_bwd_sm100_d128_fp8": EngineSlot(11, opt_in=True),
             "sdpa_bwd_sm100_d192": EngineSlot(12, opt_in=True),
             "sdpa_bwd_sm100_d192_fp8": EngineSlot(13, opt_in=True),
-            "sdpa_bwd_d512_fp8": EngineSlot(14, opt_in=True),
-            "sdpa_bwd_d512_mxfp8": EngineSlot(15, opt_in=True),
-            "sdpa_bwd_sm120_fp8": EngineSlot(16, opt_in=True),
-            "sdpa_bwd_sm120_mxfp8": EngineSlot(17, opt_in=True),
+            "sdpa_bwd_d512_fp8": EngineSlot(14),
+            "sdpa_bwd_d512_mxfp8": EngineSlot(15),
+            "sdpa_bwd_sm120_fp8": EngineSlot(16),
+            "sdpa_bwd_sm120_mxfp8": EngineSlot(17),
             "sdpa_bwd_sm120_f16_fused": EngineSlot(18),
             "sdpa_bwd_sm80_f16_d64": EngineSlot(19),
             "sdpa_bwd_sm80_f16_two_subgroup": EngineSlot(20),
@@ -407,7 +429,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_bwd_sm100_d128_fp8_pair": EngineSlot(22, opt_in=True),
             "sdpa_bwd_sm100_d128_fp8_accumulation": EngineSlot(23, opt_in=True),
             "sdpa_bwd_sm100_mxfp8_pair": EngineSlot(24, opt_in=True),
-            "sdpa_bwd_sm100_d256_mxfp8": EngineSlot(25, opt_in=True),
+            "sdpa_bwd_sm100_d256_mxfp8": EngineSlot(25),
             "sdpa_bwd_sm100_d512_role_split": EngineSlot(26),
             "sdpa_bwd_sm100_d512_2x2": EngineSlot(27, opt_in=True),
             "sdpa_bwd_sm100_d128_recompute": EngineSlot(28),
@@ -416,7 +438,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_bwd_sm100_d128_accumulation_2cta": EngineSlot(31),
             "sdpa_bwd_sm107_d256_f16_4x1": EngineSlot(32),
             "sdpa_bwd_sm107_d256_f16_2x2": EngineSlot(33, opt_in=True),
-            "sdpa_bwd_sm90": EngineSlot(34, opt_in=True),
+            "sdpa_bwd_sm90": EngineSlot(34),
             "sdpa_bwd_sm89": EngineSlot(35),
             "sdpa_bwd_sm89_f16_d64": EngineSlot(36),
             "sdpa_bwd_sm100_d128_mxfp8": EngineSlot(37, opt_in=True),
@@ -443,7 +465,11 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "cudnn.norm.fprop.engine",
         "FrostNormFwdEngines",
         # Slots are FIXED FOREVER; append the next free one, never reorder.
-        slots={"norm_fprop_sm100": EngineSlot(0), "norm_fprop_sm90": EngineSlot(1, opt_in=True)},
+        slots={
+            "norm_fprop_sm100": EngineSlot(0),
+            "norm_fprop_sm90": EngineSlot(1, opt_in=True),
+            "batch_invariant_rmsnorm": EngineSlot(2, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+        },
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn.norm.affine", "validate_graph"),
     ),
