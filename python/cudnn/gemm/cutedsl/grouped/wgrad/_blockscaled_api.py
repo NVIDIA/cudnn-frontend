@@ -776,7 +776,7 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
         if backend_utils.DEBUG_VALIDATE_DEVICE_VALUES:
             backend_utils._check_not_capturing(current_stream, "validating offsets_tensor values")
             with backend_utils._torch_stream_context(current_stream, offsets_tensor.device):
-                offset_values = self._validate_offsets(offsets_tensor, a_tensor.shape[1], name="offsets_tensor")
+                offset_values = self._validate_offsets(offsets_tensor, a_tensor.shape[1] * self._tokens_per_a_col, name="offsets_tensor")
             self._check_expert_starts(offset_values, name="offsets_tensor")
 
         # The kernel rebuilds a flat SF layout from the A/B shapes, so the buffer itself is checked on every call.
