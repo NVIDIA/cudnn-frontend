@@ -3102,7 +3102,7 @@ as part of this addition.
 
 ### Block-scaled grouped GEMM streaming signal — SM100, 2026-11-24
 
-`gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` holds 37 L0 cases for the streaming signal
+`gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` holds 31 L0 and 6 L1 cases for the streaming signal
 options of the SM100 block-scaled kernels (dense weights, dynamic scheduler, E4M3/E8M0 inputs quantized once and reused
 unchanged): `streaming_output_notify=N_CHUNK` on the MXFP8 quant kernel (FC2, BF16 D, cluster (2, 1) with the 256 x 256
 2-CTA tile and (1, 1) with the 128 x 256 1-CTA tile), and `streaming_signal_capacity` on the MXFP8 SwiGLU kernel (FC1,
@@ -3122,7 +3122,7 @@ scheduler:
   random order (64 experts).
 - Batch invariance (6): a 700-row target expert alone, with neighbors, behind empty experts, among 1/255/257-row
   experts, reordered and duplicated: FC2 at both cluster shapes, the GLU under host and device layout, both dGLUs.
-- Claim-slot warm stress (6, consume-then-arrive slot release; the compact cases also cover the SF warp's tile_info slot): 0 wrong of 500 warm
+- Claim-slot warm stress (6, L1: they run the warm-stress helper's unsafe positive control; consume-then-arrive slot release; the compact cases also cover the SF warp's tile_info slot): 0 wrong of 500 warm
   and 0 of 500 poisoned launches each.
 
 `test_grouped_gemm_blockscaled_streaming_signal.py` holds the functional cases: every N_CHUNK chunk published with stock
