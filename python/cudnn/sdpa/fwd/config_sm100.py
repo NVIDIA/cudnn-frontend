@@ -178,7 +178,7 @@ def supports_d64_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h
     """Legal eight-live-column D64 decode geometry, independent of ranking."""
     group = h_q // h_kv if pack_gqa and h_kv else 1
     return (
-        device_cc == (10, 0)
+        device_cc in ((10, 0), (10, 3))
         and shape == (64, 64)
         and paged
         and not thd

@@ -291,6 +291,10 @@ _SM80_SPLIT_KV_COMBINE_COST = 0.02
 # holdout cells, 1.267 -> 1.005 on the A100 nightly's 114 shapes; no changed cell past 1.030 / 1.008 / 1.017 of the previous choice.
 _SM80_PAGED_DECODE_SPLIT = dict(ctas_per_sm=2, cta_cost=1.0, combine_cost=0.0, combine_floor=0.0, min_tiles=2)
 _SM80_PAGED_DECODE_MAX_S_Q = 8
+# SM100 / SM103 paged per-tensor FP8 D64 decode on the swap-AB tile (_sm100_fp8_paged_d64_swap_split): waves count two light CTAs
+# per SM, a CTA re-pays eight KV tiles, each partial costs a tenth of a tile in the combine, and a split keeps two KV tiles.
+# Fitted on a forced split ladder (study f12_sm100_fp8_d64_swap_split, B200 + B300, one constant set for both parts).
+_SM100_FP8_D64_PAGED_SWAP_SPLIT = dict(ctas_per_sm=2, cta_cost=8.0, combine_cost=0.1, combine_floor=0.0, min_tiles=2)
 # SM90 (H200, 132 SMs) half decode without a window (_sm90_decode_split): the shared model with these constants in place of SM100's.
 # With no per-wave combine term, the floor prices every partial. Fitted on a forced split ladder (study sm90_decode_split_cal_20261123,
 # two timing passes): regret 1.080 -> 1.052 on 157 train cells and 1.099 -> 1.073 on 64 holdout cells, no changed cell past 1.027 /
@@ -2806,6 +2810,8 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int]) -> 
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
     if _sm80_paged_decode_split(caps, facts):
         return dict(_SM80_PAGED_DECODE_SPLIT)
+    if _sm100_fp8_paged_d64_swap_split(caps, facts):
+        return dict(_SM100_FP8_D64_PAGED_SWAP_SPLIT)
     if _sm90_decode_split(caps, facts):
         return dict(cta_cost=_SM90_SPLIT_KV_CTA_COST, combine_cost=_SM90_SPLIT_KV_COMBINE_COST, combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR)
     return {}
@@ -2822,6 +2828,26 @@ def _sm80_paged_decode_split(caps: Capabilities, facts) -> bool:
         and facts.d_qk == facts.d_v
         and facts.d_qk in (64, 128)
         and facts.s_q <= _SM80_PAGED_DECODE_MAX_S_Q
+    )
+
+
+def _sm100_fp8_paged_d64_swap_split(caps: Capabilities, facts) -> bool:
+    """The paged FP8 D64 decode domain select_sm100_small_fp8_geometry routes to the swap-AB tile (every live row in one
+    eight-column unit), whose split model counts its own light CTAs (_SM100_FP8_D64_PAGED_SWAP_SPLIT)."""
+    from .config_sm100 import supports_d64_fp8_swap_ab
+
+    return (
+        caps.is_fp8
+        and caps.sm_lo == 100
+        and facts.is_fp8
+        and facts.has_paged_kv
+        and not facts.thd
+        and (facts.d_qk, facts.d_v) == (64, 64)
+        and facts.h_kv > 0
+        and facts.s_q * (facts.h_q // facts.h_kv) <= 8
+        and supports_d64_fp8_swap_ab(
+            (64, 64), device_cc=facts.device_cc, paged=True, thd=False, batch_size=facts.b, s_q=facts.s_q, h_q=facts.h_q, h_kv=facts.h_kv, pack_gqa=True, cga=1
+        )
     )
 
 
@@ -2869,6 +2895,9 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
     if _sm100_f16(caps, facts) or sm120_f16:
         # SM120 kernels clip the KV loop to the window too: the whole cache split 4 ways ran 2x (study sm120_swa_split_20261117).
         kv_tiles = _swa_kv_tiles(facts, token_span=rows // pack_g, tile_n=tile_n or 128)
+    elif _sm100_fp8_paged_d64_swap_split(caps, facts):
+        # The swap-AB tile splits the window-clipped range (_unit_bounds); its unit spans all S_q tokens.
+        kv_tiles = _swa_kv_tiles(facts, token_span=facts.s_q, tile_n=tile_n or 128)
     if _sm100_f16(caps, facts) and physical:
         ctas = cga_ctas(_selected_d_shape(caps, facts)[0], cga)
     # Whole tokens per tile (rows // pack_g): the same count as ceil(S_q * pack_g / rows) when the group divides
@@ -2932,7 +2961,8 @@ def _split_points(
     # A sink splits on the SM100 / SM120 half flavors, on the SM80 half flavors over the whole cache, and,
     # over the whole cache, on the per-tensor FP8 plans mismatch() admits (the combine folds it once).
     # Under a window the FP8 model counts the whole cache, so a windowed FP8 sink graph keeps the
-    # unsplit plan; MXFP8 keeps it too, and a gated graph's split (the gate rides its combine) carries no sink.
+    # unsplit plan, except on the paged D64 swap-AB tile, whose model counts the window;
+    # MXFP8 keeps it too, and a gated graph's split (the gate rides its combine) carries no sink.
     if (
         (facts.thd and not ragged_decode)
         or (
@@ -2942,7 +2972,7 @@ def _split_points(
                 or (
                     facts.is_fp8
                     and (
-                        facts.window_left is not None
+                        (facts.window_left is not None and not _sm100_fp8_paged_d64_swap_split(caps, facts))
                         or not supports_quantized_split_sink(
                             device_cc=facts.device_cc, pertensor=True, thd=facts.thd, d_shape=(facts.d_qk, facts.d_v), paged=facts.has_paged_kv
                         )
@@ -3933,13 +3963,22 @@ def select_sm100_small_fp8_geometry(facts, knobs):
     )
     explicit_decode = knobs.swap_ab == 1 and (supports_d64_fp8_swap_ab(shape, **geometry) or supports_dense_fp8_swap_ab(shape, **geometry, tile_n=knobs.tile_n))
     automatic_decode = (
-        facts.device_cc == (10, 0) and shape == (128, 128) and cga == 1 and facts.has_paged_kv and not facts.thd and 0 < rows <= 8 and facts.b <= 65535
-    ) or (
-        facts.device_cc == (10, 0)
-        and shape == (64, 64)
-        and knobs.swap_ab is None
-        and knobs.sched_policy in (None, SCHED_NATURAL)
-        and supports_dense_fp8_swap_ab(shape, **geometry, tile_n=knobs.tile_n)
+        (facts.device_cc == (10, 0) and shape == (128, 128) and cga == 1 and facts.has_paged_kv and not facts.thd and 0 < rows <= 8 and facts.b <= 65535)
+        or (
+            facts.device_cc == (10, 0)
+            and shape == (64, 64)
+            and knobs.swap_ab is None
+            and knobs.sched_policy in (None, SCHED_NATURAL)
+            and supports_dense_fp8_swap_ab(shape, **geometry, tile_n=knobs.tile_n)
+        )
+        or (
+            # Paged D64 decode with every live row in one eight-column unit: the 128-row multi-Q tile would carry 8 live rows.
+            # Any scheduler request resolves to swap-AB's own (canonical_knobs).
+            shape == (64, 64)
+            and knobs.swap_ab is None
+            and 0 < rows <= 8
+            and supports_d64_fp8_swap_ab(shape, **geometry)
+        )
     )
     if decode_semantics and (explicit_decode or automatic_decode):
         return SwapAB(d_flavor=shape[0])

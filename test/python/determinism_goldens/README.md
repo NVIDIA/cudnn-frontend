@@ -4,6 +4,36 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 / SM103 paged D64 FP8 swap-AB decode route (2026-12-01)
+
+Paged per-tensor FP8 D64 decode with S_Q * G <= 8 now defaults to the swap-AB tile on cc 10.0 and cc 10.3. Paged D64 swap-AB
+was SM100-only before this change. `TestNativeFp8DecodeDeterminism` now runs on SM103 as well; its D128 cases still skip
+there. `TestNativeFp8D64PagedDecode` adds the automatic route with a sink and a window together, at split 1 and 4, against
+the FP64 reference.
+
+| GPU | Runtime | Result |
+|---|---|---|
+| B200 (cc 10.0, 148 SMs, 1000 W) | cuDNN 9.28.1.4, Torch 2.14.1+cu130, CuTeDSL 4.8.0 | 163 passed, 10 skipped |
+| B300 SXM6 AC (cc 10.3, 148 SMs, 1100 W) | same | 93 passed, 80 skipped |
+
+- **Skips:** on both parts, every golden check skips because these runtimes have no recorded golden. On B300 the rest are
+  the D128 and SM100-only cases.
+- **D64 checks on both parts:**
+  - fixed-input replay;
+  - batch insertion, reordering, duplication and B513;
+  - retained-capture restore;
+  - warm refill: 1776 CTAs, five stage refills, 256 warm + 256 poisoned launches, 0 wrong;
+  - the unsafe-ring control fails 200 of 200 launches.
+- **Not run:** no golden was recorded, and nothing ran under a sanitizer on SM103.
+
+```bash
+cd test/python
+pytest -m L0 -n 0 -rs "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8D64PagedDecode" \
+  "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8DecodeDeterminism" \
+  "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8Decode" \
+  "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestDenseFp8SwapAB" sdpa/frost/test_sdpa_fwd_small_fp8_explicit_engines.py
+```
+
 ### SM90 paged MLA decode forward
 
 Engine 20540 produced repeatable, batch-invariant O and FP32 Stats on H100 80 GB HBM3

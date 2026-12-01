@@ -1062,6 +1062,124 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
     assert fitted >= H._split_points(caps, facts, 128, 64, 1, 8)[0] > 1
 
 
+def _fp8_paged_d64_decode(device_cc=(10, 0), b=2, h_q=8, h_kv=2, s_q=1, s_kv=65536, window=None, sink=False, page=64, sm=B200_SMS, **kw):
+    """Facts of a paged per-tensor FP8 D64 decode graph, spelled as the swap-AB split study (f12_sm100_fp8_d64_swap_split) timed it."""
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+
+    banded = window is not None or s_q > 1
+    fields = dict(
+        b=b,
+        h_q=h_q,
+        h_kv=h_kv,
+        s_q=s_q,
+        s_kv=s_kv,
+        d_qk=64,
+        d_v=64,
+        dtype=cudnn.data_type.FP8_E4M3,
+        dtype_o=cudnn.data_type.FP8_E4M3,
+        is_fp8=True,
+        causal=banded,
+        bottom_right=banded,
+        window_left=window,
+        has_sink=sink,
+        has_paged_kv=True,
+        page_size=page,
+        padded=True,
+        device_cc=tuple(device_cc),
+        device_sm_count=sm,
+    )
+    fields.update(kw)
+    return ga.SdpaGraphFacts(**fields)
+
+
+def _swap_ab_split(facts):
+    """The split of the first swap-AB plan recommend() proposes (None when it proposes none)."""
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics
+
+    offered = next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids()
+    swap = offered["sdpa_fwd_sm100_d128_fp8_swap_ab"]
+    return next((p.knobs.split_kv for p in heuristics.recommend("A", facts, offered) if p.engine_id == swap), None)
+
+
+def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
+    """Paged per-tensor FP8 D64 decode with S_q x G <= 8 on cc 10.0 / 10.3, window and sink or not, splits with the swap-AB
+    constants; D128, more live rows, THD, a dense cache and another row keep theirs."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics as H
+
+    caps = _row_caps("sdpa_fwd_prefill_sm100_fp8")
+    facts = _fp8_paged_d64_decode()
+    inside = (
+        facts,
+        replace(facts, device_cc=(10, 3)),
+        replace(facts, has_sink=True, window_left=128, causal=True, bottom_right=True),
+        replace(facts, h_q=8, h_kv=2, s_q=2, causal=True, bottom_right=True),
+        replace(facts, h_q=16, h_kv=2),
+    )
+    for f in inside:
+        assert H._split_model_overrides(caps, f, 16) == H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
+    outside = (
+        replace(facts, d_qk=128, d_v=128),
+        replace(facts, h_q=16, h_kv=2, s_q=2, causal=True, bottom_right=True),
+        replace(facts, h_q=32, h_kv=2),
+        replace(facts, thd=True),
+        replace(facts, has_paged_kv=False, page_size=0),
+    )
+    for f in outside:
+        assert H._split_model_overrides(caps, f, 16) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
+    sm107 = _row_caps("sdpa_fwd_prefill_sm107_fp8")
+    assert H._split_model_overrides(sm107, replace(facts, device_cc=(10, 7)), 16) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+def test_sm100_fp8_paged_d64_swap_split_counts_the_window(device_cc):
+    """The swap-AB tile splits the window-clipped KV range, so a windowed graph's split is bounded by the window's tiles, not
+    the cache's, and a windowed sink graph splits there like any other (the combine folds the sink once)."""
+    from cudnn.sdpa.fwd import heuristics as H
+
+    for sink in (False, True):
+        for window in (128, 1024):
+            f = _fp8_paged_d64_decode(device_cc, window=window, sink=sink)
+            split = _swap_ab_split(f)
+            tiles = H._swa_kv_tiles(f, token_span=f.s_q, tile_n=128)
+            assert split is not None and split * H._SM100_FP8_D64_PAGED_SWAP_SPLIT["min_tiles"] <= max(tiles, 1), (sink, window, split, tiles)
+        assert _swap_ab_split(_fp8_paged_d64_decode(device_cc, window=1024, sink=sink)) > 1, sink
+
+
+# Recorded swap-AB split ladders (study f12_sm100_fp8_d64_swap_split pass B, train grid, B200 and B300 x86_64): every cell's
+# kernel time in us at each split the chooser can return. Bounds sit above the fitted regret (geomean 1.010, worst 1.16).
+_SWAP_SPLIT_LADDERS = "swap_split_ladders_sm100_fp8_d64.json"
+_SWAP_SPLIT_GEOMEAN_BOUND = 1.03
+_SWAP_SPLIT_CELL_BOUND = 1.25
+
+
+def test_sm100_fp8_paged_d64_swap_split_is_near_best_on_recorded_ladders():
+    import json
+    import math
+    from pathlib import Path
+
+    cells = json.loads((Path(__file__).parent / _SWAP_SPLIT_LADDERS).read_text())
+    by_cc, over = {}, []
+    for c in cells:
+        f = _fp8_paged_d64_decode(
+            c["cc"], b=c["b"], h_q=c["h_q"], h_kv=c["h_kv"], s_q=c["s_q"], s_kv=c["s_kv"], window=c["window"], sink=c["sink"], page=c["page"], sm=c["sm"]
+        )
+        split = _swap_ab_split(f)
+        ladder = {int(k): v for k, v in c["us"].items()}
+        assert split in ladder, (c, split)
+        regret = ladder[split] / min(ladder.values())
+        by_cc.setdefault(tuple(c["cc"]), []).append(regret)
+        if regret > _SWAP_SPLIT_CELL_BOUND:
+            over.append((round(regret, 3), split, c))
+    assert not over, over
+    for cc, regrets in by_cc.items():
+        geomean = math.exp(sum(map(math.log, regrets)) / len(regrets))
+        assert geomean <= _SWAP_SPLIT_GEOMEAN_BOUND, (cc, geomean)
+
+
 def test_mxfp8_sink_keeps_the_unsplit_plan():
     from dataclasses import replace
 

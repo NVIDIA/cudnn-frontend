@@ -2583,7 +2583,15 @@ class TestNativeFp8Decode:
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM != 100, reason="native FP8 decode lowering is selected on SM100")
+@pytest.mark.skipif(_SM not in (100, 103), reason="paged D64 swap-AB serves SM100 and SM103")
+class TestNativeFp8D64PagedDecode:
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+
+    test_sink_window = staticmethod(_decode.test_d64_paged_decode_takes_swap_ab_with_sink_and_window)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="native FP8 decode lowering is selected on SM100 (D64 also SM103)")
 class TestNativeFp8DecodeDeterminism:
     from sdpa.frost import native_fp8_decode_determinism as _decode
 
