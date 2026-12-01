@@ -246,8 +246,9 @@ def test_capabilities_match_what_is_implemented():
     assert not c.decode, "prefill bodies: a 128-row q tile per iteration; s_q == 1 is out of scope"
     assert c.layouts == frozenset({"bshd"})
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
-    for deferred in ("sink", "dsink", "deterministic"):
+    for deferred in ("sink", "dsink"):
         assert not getattr(c, deferred), f"{deferred} is deferred to PR-2c (plan Q4): claim it together with its accept test here and the tracker line"
+    assert c.deterministic, "dense graphs: replay and batch isolation in test_sdpa_bwd_d256_implementation_determinism.py"
     # Not a deferral the kernel arm could lift alone: a graph padding mask carries seq_len_q AND seq_len_kv (the frontend
     # requires both -- test_padding_mask_graph_always_carries_seq_len_q) and no body threads a per-batch Q length, so the graph
     # form is declined rather than served while ignoring the q lengths.  The half body's per-batch KV lengths are served on
@@ -486,13 +487,19 @@ def test_padding_mask_graph_always_carries_seq_len_q(monkeypatch):
 
 
 def test_deterministic_follows_the_claim(monkeypatch):
-    """``use_deterministic_algorithm``: INFERRED true (dV in TMEM, dK / dQ as GEMMs over the dS workspace, fixed-order
-    fold, no atomics) but claimed only after the two-run bitwise test below has run on the node (plan Q4)."""
+    """``use_deterministic_algorithm`` on a dense graph: no atomics in the chain (dV in TMEM, dK / dQ as GEMMs over the dS
+    workspace, fixed-order fold); replay and batch isolation are qualified on both D256 bodies."""
     reason = _decline_reason(monkeypatch, use_deterministic_algorithm=True)
     if _spec().capabilities.deterministic:
         assert reason is None, reason
     else:
         assert reason is not None
+
+
+def test_deterministic_thd_is_declined(monkeypatch):
+    """The deterministic claim covers dense graphs; a deterministic THD graph is a typed decline."""
+    reason = _decline_reason(monkeypatch, use_deterministic_algorithm=True, thd=True)
+    assert reason is not None and "dense graphs only" in reason, reason
 
 
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (12, 0), (8, 0), (9, 0)], ids=["sm100", "sm103", "sm120", "sm80", "sm90"])
@@ -2258,7 +2265,7 @@ def test_half_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_
         (dict(is_causal=True, window_size_right=16), "right-band"),
         (dict(window_size_left=0), "window_left > 0"),
         (dict(causal_bottom_right=True), "requires a causal mask"),
-        (dict(deterministic=True), "deterministic"),
+        (dict(deterministic=True, thd=True, max_total_seq_len_q=1024, max_total_seq_len_kv=1024), "dense graphs only"),
         (dict(seq_q_lens_present=True), "seq_q_lens"),
         (dict(seq_kv_lens_present=True, seq_q_lens_present=True), "seq_q_lens"),
         (dict(thd=True), "max_total_seq_len"),
@@ -2271,7 +2278,7 @@ def test_half_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_
         "right-band",
         "swa-zero",
         "br-without-causal",
-        "deterministic",
+        "deterministic-thd",
         "seq-q-lens",
         "seq-q-and-kv-lens",
         "thd-undeclared-totals",

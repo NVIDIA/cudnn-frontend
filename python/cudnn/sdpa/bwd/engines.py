@@ -1789,9 +1789,9 @@ def _sm107_spec() -> EngineSpec:
     standalone surface (``seq_kv_lens_present=True`` + ``execute(seq_kv_lens=)``,
     ``api_dsl_sm107`` module doc; the quantized rows serve the same surface) -- sink /
     dSink, bias / dBias, right-band widening, decode shapes,
-    ``dense_flex`` layouts, and ``deterministic`` -- the chain has no atomics and a two-run
-    bitwise test exists, but the claim waits on the bring-up sweep (plan Q4).  The bf16
-    d256 graph has a native backend competitor (engine 17, which forces its own
+    ``dense_flex`` layouts, and ``deterministic`` THD graphs.  Dense graphs are ``deterministic``:
+    the chain has no atomics, and replay, batch-reorder and neighbor-isolation tests cover both
+    bodies.  The bf16 d256 graph has a native backend competitor (engine 17, which forces its own
     deterministic flag): pin the engine when validating or measuring this row.
 
     A prepared launch: ``compile()`` builds one pointer-host artifact for the whole
@@ -1801,7 +1801,7 @@ def _sm107_spec() -> EngineSpec:
     return EngineSpec(
         name="sdpa_bwd_sm107",
         capabilities=Capabilities(
-            declaration_check=_sm107_chunk_launch_mismatch,
+            declaration_check=_sm107_half_mismatch,
             select_implementation=_sm107_d256_half.select_implementation,
             delegated=frozenset({_sm107_d256_half.NATIVE, _sm107_d256_half.TWO_BY_TWO}),
             zero_scale=True,
@@ -1825,6 +1825,7 @@ def _sm107_spec() -> EngineSpec:
             thd_declared_totals=True,
             decode=False,  # prefill bodies: a 128-row q tile per iteration
             layouts=frozenset({"bshd"}),
+            deterministic=True,  # dense only: _sm107_half_mismatch declines a deterministic THD graph
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM107),
     )
@@ -2169,6 +2170,12 @@ def _sm107_chunk_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optiona
     return launch_error(facts.b, group, thd=facts.thd, batch_chunking=not quantized, allow_subgroups=subgroups)
 
 
+def _sm107_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    if facts.deterministic and facts.thd:
+        return "the Rubin D256 half bodies serve use_deterministic_algorithm on dense graphs only"
+    return _sm107_chunk_launch_mismatch(facts, version)
+
+
 def _native_d256_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     return _native_d256_head_mismatch(facts, version) or _sm107_chunk_launch_mismatch(facts, version)
 
@@ -2382,7 +2389,7 @@ def _sm100_d128_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Opt
         if facts.h_kv <= 0 or facts.h_q % facts.h_kv:
             return "d128 deterministic grouped backward requires an integral head ratio"
         if tuple(facts.device_cc) not in PAIR_CCS:
-            return "d128 deterministic grouped backward requires SM100 or SM103 (cc 10.0 / 10.3)"
+            return f"d128 deterministic grouped backward requires cc in {PAIR_CCS}"
         match = re.match(r"^(\d+)\.(\d+)\.(\d+)", version[1]) if version and version[0] == "nvidia-cutlass-dsl" else None
         if match is None or tuple(map(int, match.groups())) < (4, 8, 0):
             return f"d128 deterministic grouped backward requires nvidia-cutlass-dsl >= 4.8.0; found {version}"
@@ -2570,7 +2577,7 @@ def _sm100_d128_pair_spec() -> EngineSpec:
         _sm100_d128_spec(),
         PAIR_OWNER,
         partial(lower_dsl_bwd, api_type=_SM100_D128_PAIR),
-        sm_hi=103,
+        sm_hi=107,
         sm_extra=frozenset(),
         thd=False,
         thd_declared_totals=False,

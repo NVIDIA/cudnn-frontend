@@ -1,13 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bounded repeatability and batch isolation for the fixed D256 and D192 backward bodies."""
+"""Bounded repeatability and batch isolation for the fixed D256 and D192 backward bodies and the D64 / D128 deterministic pair."""
 
 import pytest
 
-from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell, requires_rubin
+from frost_test_utils import requires_bwd_engine_row, requires_dsl, requires_pre_rubin_blackwell, requires_rubin
 
 pytestmark = [pytest.mark.L0, requires_dsl]
+_PAIR = 20629  # sdpa_bwd_sm100_d128_pair: serves only a deterministic request on grouped heads
+requires_pair_row = requires_bwd_engine_row("sdpa_bwd_sm100_d128_pair")
 
 
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"], ids=["fp16", "bf16"])
@@ -20,6 +22,8 @@ pytestmark = [pytest.mark.L0, requires_dsl]
         pytest.param(20632, 256, 256, marks=requires_rubin, id="sm107-native"),
         pytest.param(20633, 256, 256, marks=requires_rubin, id="sm107-two-by-two"),
         pytest.param(20610, 192, 128, marks=requires_rubin, id="sm107-d192"),
+        pytest.param(_PAIR, 128, 128, marks=requires_pair_row, id="pair-d128"),
+        pytest.param(_PAIR, 64, 64, marks=requires_pair_row, id="pair-d64"),
     ],
 )
 def test_fixed_record_replay_batch_and_golden(dtype_name, hkv, record_id, d, dv):
@@ -60,7 +64,9 @@ def test_fixed_record_replay_batch_and_golden(dtype_name, hkv, record_id, d, dv)
         for dst, src in (("dq", "q"), ("dk", "k"), ("dv", "v")):
             selected[dst] = torch.empty_like(selected[src]).fill_(float("nan"))
         if b not in compiled:
-            graph, refs, outputs = helper._half_bwd_graph(b=b, hq=h, hkv=hkv, sq=sq, skv=skv, d=d, d_v=dv, dt=dtype, use_causal_mask=True)
+            graph, refs, outputs = helper._half_bwd_graph(
+                b=b, hq=h, hkv=hkv, sq=sq, skv=skv, d=d, d_v=dv, dt=dtype, use_causal_mask=True, use_deterministic_algorithm=record_id == _PAIR
+            )
             graph.validate()
             graph.build_operation_graph()
             graph.create_execution_plan(record_id, {})

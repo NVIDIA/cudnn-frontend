@@ -10646,3 +10646,34 @@ python -m pytest sdpa/frost/test_sdpa_fp8_sm107.py::TestNativeSmallMidFp8Paged -
 python -m pytest sdpa/frost/test_sdpa_fwd_fp8_sm120.py::TestFp8GeneralPaged -m L0 -k replay_and_batch -v
 python -m pytest sdpa/frost/test_sdpa_fp8_d512_paged_determinism.py::test_fp8_paged_replay_and_batch_invariance -m L0
 ```
+
+## SM107 deterministic D64/D128 pair and D256 half backward — 2026-12-01 (PT)
+
+`sdpa_bwd_sm100_d128_pair` (20629) is admitted on cc 10.7, and the two Rubin D256 half bodies (20632, 20633) claim
+`use_deterministic_algorithm` on dense graphs; a deterministic THD graph is declined.
+`test_sdpa_bwd_d256_implementation_determinism.py` gains the pair at D128 and D64, run with
+`use_deterministic_algorithm` and gated on the pair row's arch range. The checks are the file's existing ones: an FP64
+reference, finite results, unmodified inputs, fresh poisoned buffers, eight executions with concurrent work, batch one
+versus three, reordered and duplicated sequences, and changed neighbor gradients (causal S=257, MHA 4/4 and GQA 4/2,
+FP16 and BF16).
+
+Each lane recorded into a new directory, then passed again in a separate process with `CUDNN_DETERMINISM_GOLDENS`
+pointing at it. Only new files were added; no existing golden was replaced.
+
+| GPU | Runtime key | Recorded and re-checked | Added to the tree |
+| --- | --- | --- | --- |
+| cc 10.7, 208 SMs, driver 13060 | `2916acaa3402817b` | 20 (20610, 20632, 20633, 20629) | all 20 |
+| B200 (cc 10.0), driver 13040 | `c8aefc970ef3af15` | 16 (20607, 20629) | the 8 pair files; the re-recorded 20607 files are byte-identical to the committed ones |
+| B300 (cc 10.3), driver 13040 | `98a778ce33bb9402` | 16 (20607, 20629) | the 8 pair files |
+
+All lanes: torch 2.14.1+cu130, CuTe DSL 4.8.0, cuDNN 9.30.0. On cc 10.7 the fp64 reference of the pair suite compiles a
+Triton kernel; Triton's bundled `ptxas-blackwell` does not know `sm_107a`, so run it with
+`TRITON_PTXAS_BLACKWELL_PATH` pointing at a CUDA 13 `ptxas`. These are tested-configuration results; general batch
+invariance is not claimed.
+
+From `test/python`:
+
+```bash
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+python -m pytest sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py -m "L0 or L1"
+```
