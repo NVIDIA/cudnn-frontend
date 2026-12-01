@@ -4221,16 +4221,10 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     If bias removes every A candidate, reuse validated FALLBACK candidates.
     This restores discovery without changing any existing nonempty list.
     """
-    return _recommend_with_bias_fallback(kind, facts, offered)[0]
-
-
-def _recommend_with_bias_fallback(kind, facts, offered):
-    """Return candidates and whether A needed bias fallback recovery."""
     plans = _recommend(kind, facts, offered)
     if kind == "A" and not plans and facts.has_bias:
-        plans = _recommend("FALLBACK", facts, offered)
-        return plans, bool(plans)
-    return plans, False
+        return _recommend("FALLBACK", facts, offered)
+    return plans
 
 
 def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
@@ -4376,7 +4370,7 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     FROST (the ``cudnn_oss`` benchmark lane, the FROST suites): ours lead
     everywhere. Recovered bias candidates trail every backend mode by default.
     An empty proposal list stays empty — nothing to place."""
-    ours, recovered_bias = _recommend_with_bias_fallback(kind, facts, offered)
+    ours = recommend(kind, facts, offered)
     if not ours:
         return ours
     from cudnn.engines.heuristics import BACKEND, LAST_RESORT
@@ -4386,9 +4380,9 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
 
     if opt_in_engines_enabled():
         return ours + [BACKEND]
-    if recovered_bias:
-        # These plans previously were absent from A. Existing placement studies
-        # do not qualify them: preserve the backend default across all modes.
+    if kind == "A" and facts.has_bias and not _recommend("A", facts, offered):
+        # Recovered FALLBACK plans: existing placement studies do not qualify
+        # them, so preserve the backend default across all modes.
         return [BACKEND, LAST_RESORT] + ours
     spec_of = {offered[s.name]: s for s in ENGINE_SPECS if s.name in offered}
     # A trail-only row still leads where a generated placement_table entry says so.
