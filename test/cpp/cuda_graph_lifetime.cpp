@@ -489,6 +489,81 @@ TEST_CASE("Native CUDA graph APIs preserve caller scalar bindings", "[cudagraph]
 #endif
 }
 
+// SDPA's float attn_scale is a node-internal scalar whose uid assign_uids() picks; a caller key
+// that equals it binds nothing, on eager execution and on native CUDA graph recording alike.
+TEST_CASE("Node-internal scalars ignore a colliding caller key", "[cudagraph][graph][scalar_bindings]") {
+#if (CUDART_VERSION < 12000)
+    SKIP("Test requires cuda toolkit 12.0 or above");
+#else
+    namespace fe = cudnn_frontend;
+    if (cudnnGetCudartVersion() < 12000 || fe::detail::get_backend_version() < 90500) {
+        SKIP("Test requires native CUDA graph API support");
+    }
+    bool const direct = GENERATE(false, true);
+    CAPTURE(direct);
+    auto handle_ptr = create_cudnn_handle();
+    auto handle     = *handle_ptr;
+    int64_t const b = 1, h = 1, s = 128, d = 64;
+    auto graph = std::make_shared<fe::graph::Graph>();
+    graph->set_io_data_type(fe::DataType_t::HALF)
+        .set_intermediate_data_type(fe::DataType_t::FLOAT)
+        .set_compute_data_type(fe::DataType_t::FLOAT);
+    auto qkv = [&](int64_t uid) {
+        return graph->tensor(
+            fe::graph::Tensor_attributes().set_uid(uid).set_dim({b, h, s, d}).set_stride({h * s * d, s * d, d, 1}));
+    };
+    auto options    = fe::graph::SDPA_attributes().set_name("sdpa").set_generate_stats(false).set_attn_scale(0.125f);
+    auto [o, stats] = graph->sdpa(qkv(1), qkv(2), qkv(3), options);
+    (void)stats;
+    o->set_output(true).set_uid(5).set_dim({b, h, s, d}).set_stride({h * s * d, s * d, d, 1});
+    REQUIRE(graph->validate().is_good());
+    REQUIRE(graph->build_operation_graph(handle).is_good());
+    REQUIRE(graph->create_execution_plans({fe::HeurMode_t::A}).is_good());
+    graph->select_behavior_notes({fe::BehaviorNote_t::SUPPORTS_CUDA_GRAPH_NATIVE_API});
+    if (graph->check_support().is_bad()) {
+        SKIP("No native CUDA graph SDPA engine here");
+    }
+    REQUIRE(graph->build_plans().is_good());
+    auto const &defaults = graph->get_variant_pack_scalar_defaults();
+    REQUIRE(defaults.size() == 1);
+    auto const internal = defaults.begin()->first;
+    auto const order    = graph->get_variant_pack_uids_sorted();
+    REQUIRE(std::find(order.begin(), order.end(), internal) == order.end());
+
+    Surface<half> q(b * h * s * d), k(b * h * s * d), v(b * h * s * d), out(b * h * s * d);
+    Surface<int8_t> workspace(graph->get_workspace_size());
+    std::unordered_map<int64_t, void *> pack = {{1, q.devPtr}, {2, k.devPtr}, {3, v.devPtr}, {5, out.devPtr}};
+    auto read_out                            = [&]() {
+        std::vector<uint16_t> host(out.size);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(host.data(), out.devPtr, host.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        return host;
+    };
+    REQUIRE(graph->execute(handle, pack, workspace.devPtr).is_good());
+    auto const reference = read_out();
+
+    float stray = 7.f;
+    pack.emplace(internal, &stray);
+    CUDA_CHECK(cudaMemset(out.devPtr, 0xFF, out.size * sizeof(half)));
+    REQUIRE(graph->execute(handle, pack, workspace.devPtr).is_good());
+    REQUIRE(read_out() == reference);
+
+    cudaGraph_t recorded;
+    CUDA_CHECK(cudaGraphCreate(&recorded, 0));
+    REQUIRE((direct ? graph->populate_cuda_graph_direct(handle, pack, workspace.devPtr, recorded)
+                    : graph->populate_cuda_graph(handle, pack, workspace.devPtr, recorded))
+                .is_good());
+    REQUIRE(pack.at(internal) == &stray);
+    cudaGraphExec_t executable;
+    CUDA_CHECK(cudaGraphInstantiate(&executable, recorded, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaMemset(out.devPtr, 0xFF, out.size * sizeof(half)));
+    CUDA_CHECK(cudaGraphLaunch(executable, 0));
+    REQUIRE(read_out() == reference);
+    CUDA_CHECK(cudaGraphExecDestroy(executable));
+    CUDA_CHECK(cudaGraphDestroy(recorded));
+#endif
+}
+
 /*
 Only execution plans with runtime-compiled kernels are retained by the CUDA graphs recorded from
 them. A plan of a precompiled engine (kernels that are part of the cuDNN library) is recorded

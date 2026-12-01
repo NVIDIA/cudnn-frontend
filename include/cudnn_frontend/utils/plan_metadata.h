@@ -127,6 +127,7 @@ binding_read_bytes(Tensor_attributes const &tensor) {
 struct PlanMetadata {
     std::unordered_set<uid_t> uids;
     std::unordered_map<uid_t, Tensor_attributes::pass_by_values_t> scalars;
+    std::unordered_set<uid_t> runtime_scalars;  // caller-bindable subset of scalars; absent field = none
     Workspace workspace;
     std::unordered_map<uid_t, std::pair<int64_t, int64_t>> aligned;
     std::unordered_set<uid_t> ragged_aligned;
@@ -384,6 +385,16 @@ parse(json const &j) {
         (void)value;
         require(result.workspace.count(key) == 0 && destinations.count(key) == 0,
                 "Serialized scalar UID has another binding owner");
+    }
+
+    if (j.contains("runtime_scalar_uids")) {
+        auto const &values = j.at("runtime_scalar_uids");
+        require(values.is_array(), "Serialized runtime_scalar_uids must be an integer array");
+        for (auto const &value : values) {
+            auto const key = integer(value);
+            require(result.scalars.count(key) != 0, "Serialized runtime scalar UID has no scalar value");
+            require(result.runtime_scalars.insert(key).second, "Serialized runtime scalar UID is repeated");
+        }
     }
 
     if (j.contains("tensors_to_dump")) {

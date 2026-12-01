@@ -73,6 +73,7 @@ class Graph : public ICudnn, public INode {
 
     std::unordered_set<std::shared_ptr<Tensor_attributes>> deserialized_tensor_properties;
     std::unordered_map<uid_t, pass_by_values_t> deserialized_pass_by_value;
+    std::unordered_set<uid_t> deserialized_runtime_scalar_uids;
     std::unordered_map<uid_t, std::tuple<int64_t, int64_t, std::vector<float>>> deserialized_workspace_modifications;
     AlignedOperands deserialized_aligned_operands;
 
@@ -834,8 +835,7 @@ class Graph : public ICudnn, public INode {
         // time of launching the cuda_graph executable, cached values being
         // deallocated does not affect these cpu values. No cuda graph nodes are
         // required for handling fe owned pass by value tensors.
-        CHECK_CUDNN_FRONTEND_ERROR(
-            extend_tensor_map_with_pass_by_value_tensors_(uid_to_device_ptrs, cached_pass_by_value));
+        CHECK_CUDNN_FRONTEND_ERROR(bind_scalar_defaults_(uid_to_device_ptrs));
 
         ////////////////////////////
         //// WORKSPACE HANDLING ////
@@ -1003,8 +1003,7 @@ class Graph : public ICudnn, public INode {
         // time of launching the cuda_graph executable, cached values being
         // deallocated does not affect these cpu values. No cuda graph nodes are
         // required for handling fe owned pass by value tensors.
-        CHECK_CUDNN_FRONTEND_ERROR(
-            extend_tensor_map_with_pass_by_value_tensors_(uid_to_device_ptrs, cached_pass_by_value));
+        CHECK_CUDNN_FRONTEND_ERROR(bind_scalar_defaults_(uid_to_device_ptrs));
 
         /////////////////////////////////
         //// WORKSPACE HANDLING ////
@@ -1225,8 +1224,7 @@ class Graph : public ICudnn, public INode {
         ///////////////////////////////////////
         //// PASS BY VALUE TENSOR HANDLING ////
         ///////////////////////////////////////
-        CHECK_CUDNN_FRONTEND_ERROR(
-            extend_tensor_map_with_pass_by_value_tensors_(uid_to_device_ptrs, cached_pass_by_value));
+        CHECK_CUDNN_FRONTEND_ERROR(bind_scalar_defaults_(uid_to_device_ptrs));
 
         ////////////////////////////
         //// WORKSPACE HANDLING ////
@@ -1315,8 +1313,7 @@ class Graph : public ICudnn, public INode {
                                        "cannot be updated directly. Use "
                                        "update_cuda_graph() instead.");
 
-        CHECK_CUDNN_FRONTEND_ERROR(
-            extend_tensor_map_with_pass_by_value_tensors_(uid_to_device_ptrs, cached_pass_by_value));
+        CHECK_CUDNN_FRONTEND_ERROR(bind_scalar_defaults_(uid_to_device_ptrs));
         for (auto const &entry : cached_workspace_modifications) {
             uid_to_device_ptrs[entry.first] = static_cast<char *>(workspace) + std::get<1>(entry.second);
         }
@@ -2241,6 +2238,13 @@ class Graph : public ICudnn, public INode {
         }
         j["pass_by_values"] = pass_by_values_json;
 
+        std::vector<uid_t> runtime_scalar_uids;
+        for (auto uid : runtime_scalar_uids_()) {
+            if (tensor_to_pass_by_value.count(uid) != 0) runtime_scalar_uids.push_back(uid);
+        }
+        std::sort(runtime_scalar_uids.begin(), runtime_scalar_uids.end());
+        j["runtime_scalar_uids"] = runtime_scalar_uids;
+
         std::unordered_map<uid_t, std::tuple<int64_t, int64_t, std::vector<float>>> workspace_modifications;
 
         // Workspace modifications are cached when the graph is deserialized, walked otherwise.
@@ -2494,6 +2498,7 @@ class Graph : public ICudnn, public INode {
         plans.numeric_notes                  = {std::move(numerics)};
         variant_pack_uids                    = std::move(metadata.uids);
         deserialized_pass_by_value           = std::move(metadata.scalars);
+        deserialized_runtime_scalar_uids     = std::move(metadata.runtime_scalars);
         deserialized_workspace_modifications = std::move(metadata.workspace);
         deserialized_aligned_operands        = std::move(metadata.aligned);
         variant_pack_replacements            = std::move(metadata.replacements);
@@ -3012,8 +3017,10 @@ class Graph : public ICudnn, public INode {
             }
         }
 
-        // 5. Runtime PBV defaults remain user-fillable: an explicit binding takes
-        // precedence over the graph's value. Workspace/replacement targets are internal.
+        // 5. Caller-declared runtime PBV defaults remain user-fillable: an explicit binding takes
+        // precedence over the graph's value. Node-internal scalars, workspace and replacement
+        // targets are graph-owned.
+        auto const runtime_scalars = runtime_scalar_uids_();
         std::unordered_set<int64_t> workspace_uids;
         for (auto const &[uid, data] : cached_workspace_modifications) {
             workspace_uids.insert(uid);
@@ -3025,10 +3032,15 @@ class Graph : public ICudnn, public INode {
         }
         for (int i = 0; i < (int)t.template_ptrs.size(); i++) {
             int64_t uid = t.all_uids[i];
-            if (workspace_uids.find(uid) == workspace_uids.end() &&
-                replacement_dst_uids.find(uid) == replacement_dst_uids.end()) {
+            if (workspace_uids.find(uid) != workspace_uids.end() ||
+                replacement_dst_uids.find(uid) != replacement_dst_uids.end()) {
+                continue;
+            }
+            if (t.template_ptrs[i] == nullptr) {
                 t.user_slots.push_back(i);
-                if (t.template_ptrs[i] == nullptr) ++t.required_user_count;
+                ++t.required_user_count;
+            } else if (runtime_scalars.count(uid) != 0) {
+                t.user_slots.push_back(i);
             }
         }
 
@@ -3105,6 +3117,37 @@ class Graph : public ICudnn, public INode {
     std::unordered_map<uid_t, pass_by_values_t> const &
     get_variant_pack_scalar_defaults() const {
         return cached_pass_by_value;
+    }
+
+    // Runtime scalars the caller declared as graph inputs; only these may be rebound at execute.
+    // A node-internal scalar's uid is auto-assigned and can equal an unrelated caller key, so it
+    // stays graph-owned. A deserialized plan knows only what it recorded (none if the field is absent).
+    std::unordered_set<uid_t>
+    runtime_scalar_uids_() const {
+        std::unordered_set<uid_t> uids = deserialized_runtime_scalar_uids;
+        for (auto const &input : full_graph_inputs) {
+            if (input != nullptr && input->has_uid() && input->get_pass_by_value().has_value()) {
+                uids.insert(input->get_uid());
+            }
+        }
+        return uids;
+    }
+
+    // CUDA graph recording: a caller entry wins only for a caller-declared runtime scalar;
+    // every other scalar default replaces whatever the (call-local) map holds under its uid.
+    error_t
+    bind_scalar_defaults_(std::unordered_map<int64_t, void *> &uid_to_device_ptrs) const {
+        std::unordered_map<int64_t, void *> defaults;
+        CHECK_CUDNN_FRONTEND_ERROR(extend_tensor_map_with_pass_by_value_tensors_(defaults, cached_pass_by_value));
+        auto const rebindable = runtime_scalar_uids_();
+        for (auto const &[uid, ptr] : defaults) {
+            if (rebindable.count(uid) != 0) {
+                uid_to_device_ptrs.emplace(uid, ptr);
+            } else {
+                uid_to_device_ptrs[uid] = ptr;
+            }
+        }
+        return {error_code_t::OK, ""};
     }
 
     std::vector<int64_t>

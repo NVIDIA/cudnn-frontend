@@ -116,6 +116,58 @@ def test_scalar_default_payload_preserves_width_and_bits(code, bits, payload):
     assert tuple(pack.dtype(0)) == (code, bits)
 
 
+def _sdpa_graph(handle):
+    g = cudnn.pygraph(
+        io_data_type=cudnn.data_type.HALF,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        handle=handle,
+    )
+    q = g.tensor(dim=[1, 1, 128, 64], stride=[8192, 8192, 64, 1], data_type=cudnn.data_type.HALF).set_uid(1)
+    k = g.tensor(dim=[1, 1, 128, 64], stride=[8192, 8192, 64, 1], data_type=cudnn.data_type.HALF).set_uid(2)
+    v = g.tensor(dim=[1, 1, 128, 64], stride=[8192, 8192, 64, 1], data_type=cudnn.data_type.HALF).set_uid(3)
+    # A float attn_scale becomes a node-internal scalar; assign_uids() gives it uid 4.
+    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, generate_stats=False, attn_scale=0.125)
+    o.set_output(True).set_uid(5).set_dim([1, 1, 128, 64]).set_stride([8192, 8192, 64, 1])
+    try:
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        g.check_support()
+        g.build_plans()
+    except cudnn.cudnnGraphNotSupportedError as e:
+        pytest.skip(f"SDPA forward unsupported here: {e}")
+    return g
+
+
+@pytest.mark.parametrize("mode", ["mapping", "ordered"])
+@pytest.mark.parametrize("serialized", [False, True], ids=["fresh", "serialized"])
+def test_node_internal_scalar_ignores_a_stray_caller_key(mode, serialized):
+    handle = cudnn.create_handle()
+    try:
+        g = _sdpa_graph(handle)
+        if serialized:
+            payload = g.serialize(as_bytes=True)
+            g = cudnn.pygraph()
+            g.deserialize(handle, payload, enforce_precompiled=True)
+        q, k, v = (torch.randn(1, 1, 128, 64, device="cuda", dtype=torch.float16) for _ in range(3))
+        o = torch.empty_like(q)
+        workspace = torch.empty(max(1, g.get_workspace_size()), device="cuda", dtype=torch.uint8)
+        # uid 4 is not a tensor the caller declared. A device buffer under it, as a harness
+        # binding a tensor this graph lacks would pass, must not replace the host scale.
+        pack = {1: q, 2: k, 3: v, 5: o, 4: torch.empty(1024, device="cuda", dtype=torch.float16)}
+        cudnn.set_stream(handle, torch.cuda.current_stream().cuda_stream)
+        if mode == "ordered":
+            g.execute(tuple(pack.values()), workspace, handle=handle, tensor_uids=tuple(pack))
+        else:
+            g.execute(pack, workspace, handle=handle)
+        torch.cuda.synchronize()
+        reference = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), scale=0.125)
+        torch.testing.assert_close(o.float(), reference, rtol=2e-3, atol=2e-3)
+    finally:
+        cudnn.destroy_handle(handle)
+
+
 def test_unread_scalar_override_is_not_replaced_with_default():
     native = cudnn._pybind_module
     schema = native._OrderedBindingSchema([31], native.DeclaredLayout(1), True, {31: (2, 32, struct.pack("=f", 2))})
