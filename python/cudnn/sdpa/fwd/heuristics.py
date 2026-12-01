@@ -2794,17 +2794,27 @@ def _sm90_decode_split(caps: Capabilities, facts) -> bool:
     )
 
 
-# A windowed SM100 / SM103 per-tensor FP8 graph whose window walk is at most this many KV tiles runs unsplit: its kernels walk
-# only the window, and a split's second launch costs more than the few tiles it takes off the walk.
-SM100_FP8_WINDOW_UNSPLIT_MAX_TILES = 8
+# A windowed SM100 / SM103 per-tensor FP8 launch that fills this many waves unsplit, over a window of at most this many KV tiles,
+# runs unsplit: its kernels walk only the window, so a split adds waves and a combine and finds no idle SM to fill.
+SM100_FP8_WINDOW_UNSPLIT_MIN_WAVES = 1.5
+SM100_FP8_WINDOW_UNSPLIT_MAX_TILES = 20
+# A window walk of at most this many KV tiles runs unsplit at any launch size: a split's second launch costs more than the few
+# tiles it takes off the walk.
+SM100_FP8_WINDOW_UNSPLIT_SHORT_TILES = 8
 
 
 def _sm100_fp8_window_unsplit(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int) -> bool:
-    """A windowed per-tensor FP8 graph on the SM100 / SM103 row with a short window walk (SM100_FP8_WINDOW_UNSPLIT_MAX_TILES)."""
+    """A windowed per-tensor FP8 graph on the SM100 / SM103 row with a short window walk, or one whose unsplit launch already fills
+    the part (see the constants)."""
     if not (100 <= caps.sm_lo and caps.sm_hi < 107 and facts.is_fp8 and not facts.is_mxfp8 and facts.window_left is not None):
         return False
     rows = _pack_gqa_tile_q(caps, facts, tile_m, cga, split_kv=1)
-    return _swa_kv_tiles(facts, token_span=rows // pack_g, tile_n=tile_n or 128) <= SM100_FP8_WINDOW_UNSPLIT_MAX_TILES
+    walk = _swa_kv_tiles(facts, token_span=rows // pack_g, tile_n=tile_n or 128)
+    if walk <= SM100_FP8_WINDOW_UNSPLIT_SHORT_TILES:
+        return True
+    launch = _split_launch(caps, facts, tile_m, tile_n, cga, pack_g)
+    ctas = launch.q_tiles * launch.heads_q * facts.b * launch.ctas_per_tile
+    return walk <= SM100_FP8_WINDOW_UNSPLIT_MAX_TILES and ctas >= SM100_FP8_WINDOW_UNSPLIT_MIN_WAVES * (facts.device_sm_count or 0) > 0
 
 
 # CTAs of the cc 10.0 D128 FP8 swap-AB decode body resident per SM, the count its split choice is costed with.
@@ -2954,8 +2964,8 @@ def _split_points(
     # per-batch lengths (it IS the decode lever there) — see mismatch().
     # A sink splits on the SM100 / SM120 half flavors, on the SM80 half flavors over the whole cache, and,
     # over the whole cache, on the per-tensor FP8 plans mismatch() admits (the combine folds it once).
-    # Under a window the FP8 model counts the whole cache, so a windowed FP8 sink graph keeps the
-    # unsplit plan; MXFP8 keeps it too, and a gated graph's split (the gate rides its combine) carries no sink.
+    # A windowed FP8 sink graph keeps the unsplit plan (its splits are unmeasured); MXFP8 keeps it too, and a gated
+    # graph's split (the gate rides its combine) carries no sink.
     if (
         (facts.thd and not ragged_decode)
         or (
