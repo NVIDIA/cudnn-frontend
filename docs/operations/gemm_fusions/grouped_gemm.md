@@ -43,8 +43,11 @@ experts:
 | optional `bias` | `(N, L)` | `(1, N)`, BF16/FP16/FP32 |
 | `C`, `D` | `(M, N, 1)` | `(N, 1, M*N)`, BF16/FP16/FP32 |
 
-`cudnn.gemm.cutedsl.grouped.INT64_OFFSETS` is `True` where the grouped GEMMs take
-int64 `padded_offsets` as well as int32; read it with `getattr(module, "INT64_OFFSETS", False)`.
+`cudnn.gemm.cutedsl.grouped.INT64_OFFSETS` is `True` where the grouped GEMM class APIs and
+wrapper functions take int64 `padded_offsets` as well as int32; read it with
+`getattr(module, "INT64_OFFSETS", False)`. It does not cover the `jax.jit` entry points
+(`grouped_gemm_jax_sm100` and the other `*_jax_sm100` and `*_jax_forward` functions): they
+take int32 offsets only, so JAX callers keep casting, e.g. `padded_offsets.astype(jnp.int32)`.
 The kernels read int64 offsets as int32, so every value must fit in int32. Valid offsets
 do (they lie in `(0, M]`); the host does not read them to check, as that would sync.
 `CUDNN_FE_GROUPED_GEMM_VALIDATE_DEVICE_VALUES=1` turns on the blocking debug check of

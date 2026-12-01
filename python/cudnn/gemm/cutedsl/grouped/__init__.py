@@ -60,7 +60,8 @@ from .unfused.api import (
 from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 
 # Features a caller can check with getattr(module, name, False).
-#: The grouped GEMMs take int64 offsets as well as int32 ones.
+#: The grouped GEMM class APIs and wrapper functions take int64 offsets as well as int32 ones;
+#: the jax.jit entry points take int32 only.
 INT64_OFFSETS = True
 
 __all__ = [
@@ -98,6 +99,7 @@ __all__ = [
     "grouped_gemm_srelu_jax_forward",
     "grouped_gemm_glu_hadamard_jax_forward",
     "grouped_gemm_glu_hadamard_quant_jax_forward",
+    "INT64_OFFSETS",
 ]
 
 # Lazy: the jax entry points import jax/cutlass.jax, which must not be pulled in
