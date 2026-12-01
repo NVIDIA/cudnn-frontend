@@ -14,6 +14,7 @@ Supports:
     - Dense (contiguous 3-D B) weights, K-major (forward) or N-major (dgrad)
     - Routing-probability (prob) fusion and optional C output (generate_c)
     - A streaming input producer of A (streaming_signal_capacity; docs/operations/moe/streaming_signal_contract.md)
+    - A streaming output consumer of D (streaming_output_notify, the plain kernel; same contract)
 
 WGMMA accumulates in registers, so the MMA warp groups also run the epilogue (no TMEM).
 """
@@ -40,6 +41,7 @@ from ..moe_utils import MoEWeightMode, rewrite_tensor_shape
 from ..moe_sched_extension import ContiguousGroupedGemmSchedExtension
 from ..moe_kernel_helpers import compute_grid, fmax, fmin, is_valid_tensor_alignment, silu_f32, silu_f32_geglu_scaled
 from ..moe_streaming_input_block_tile_scheduler import MoEInputBlockSignalSchedulerParams, StreamingInputSignalMixin
+from ..moe_streaming_output_chunk_tile_scheduler import StreamingOutputNotifyConfig
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
 
 
@@ -138,6 +140,10 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
         it ready; needs CTA tile M 128 and cluster (2, 1).  See docs/operations/moe/streaming_signal_contract.md.
     :param device_layout, use_pdl, launch_pdl_dependents_at_entry: the streaming input options of the contract (sections
         2 and 5).
+    :param streaming_output_notify: ``StreamingOutputNotifyConfig``; ``N_CHUNK`` publishes each finished chunk of D columns to a
+        streaming consumer (``MoEStreamingOutputChunkSignalTileScheduler``). The plain kernel only (no fused GLU); not combined
+        with ``streaming_signal_capacity``. With its own reset (not ``caller_reset``) and ``use_pdl``, every thread waits
+        for that reset at entry.
     """
 
     FIX_PAD_SIZE = 256
@@ -205,6 +211,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
         device_layout: bool = False,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        streaming_output_notify: Optional[StreamingOutputNotifyConfig] = None,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if act_func not in (None, "swiglu", "geglu"):
@@ -231,6 +238,13 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
         pingpong_error = pingpong_config_error(mma_tiler_mn, cluster_shape_mn) if pingpong else None
         if pingpong_error is not None:
             raise ValueError(f"SM90: {pingpong_error}.")
+        self.streaming_output_notify = (streaming_output_notify or StreamingOutputNotifyConfig()).bind(
+            tuple(mma_tiler_mn), expert_cnt, streaming_signal_capacity is not None
+        )
+        if self.streaming_output_notify.enabled and act_func is not None:
+            raise ValueError("streaming_output_notify: the plain kernel only, not a fused GLU")
+        # With its own N_CHUNK reset, the reset is the launch right before this kernel, not helper_kernel.
+        own_n_chunk_reset = self.streaming_output_notify.enabled and not self.streaming_output_notify.caller_reset
         self.init_streaming_input_signal(
             streaming_signal_capacity,
             use_dynamic_sched=use_dynamic_sched,
@@ -241,7 +255,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
             cluster_barrier_at_exit=True,
-            launches_helper=streaming_signal_capacity is None,
+            launches_helper=streaming_signal_capacity is None and not own_n_chunk_reset,
         )
 
         self.expert_cnt = expert_cnt
@@ -459,7 +473,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
         return 0
 
     def get_workspace_bytes(self) -> int:
-        return 4 + self.streaming_input_workspace_bytes()
+        return 4 + self.streaming_input_workspace_bytes() + self.streaming_output_notify.workspace_bytes
 
     @cute.jit
     def _get_sched_counter_ptr(self, workspace_ptr):
@@ -597,9 +611,11 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
         # ---- Helper kernel: dynamic scheduler counter reset (the signal scheduler's caller resets it with signal[]) ----
         if cutlass.const_expr(not self.use_streaming_signal_sched):
             self.helper_kernel(workspace_ptr).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream, min_blocks_per_mp=1)
+        self.streaming_output_notify.launch_reset(workspace_ptr, self.get_workspace_bytes(), stream)
 
         # ---- Grid computation via MoE scheduler ----
         b_n, b_k, b_l = cute.shape(b)
+        self.streaming_output_notify.check_output_cols(b_n)
         sched_params = self.make_streaming_input_sched_params((self.expert_cnt, b_n, b_k), self.cta_tile_shape_mnk, self.cluster_shape_mn, True)
         self.sched_params, grid = compute_grid(sched_params, max_active_clusters, False)
         self.buffer_align_bytes = 1024
@@ -764,6 +780,10 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
         rz = release_zero(rz_arg)
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
+        # With its own N_CHUNK reset, this kernel is the programmatic dependent of that reset: wait for it before any
+        # count lands on signal[] and before a dependent consumer can poll signal[].
+        if cutlass.const_expr(self.use_pdl and self.streaming_output_notify.enabled and not self.streaming_output_notify.caller_reset):
+            cute.arch.griddepcontrol_wait()
         self.streaming_input_entry()
 
         if warp_idx == self.tma_warp_id:
@@ -810,6 +830,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
 
         # ---- Scheduler ----
         scheduler = self.create_streaming_input_scheduler(sched_params, padded_offsets, self._get_sched_counter_ptr(workspace_ptr), sched_storage, rz)
+        scheduler = self.streaming_output_notify.tile_order(scheduler)
         scheduler.internal_init()
 
         if cute.size(self.cluster_shape_mn) > 1:
@@ -1088,6 +1109,8 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                         )
                         tile_info_consumer_state.advance()
 
+            streaming_output_notifier = self.streaming_output_notify.make_notifier(workspace_ptr, self.get_workspace_bytes(), sched_params.intermediate)
+            streaming_output_notify_state = streaming_output_notifier.make_state()
             num_prev_subtiles = cutlass.Int32(0)
             while is_valid_tile:
                 epi_work_tile_info = MoEWorkTileInfo(
@@ -1185,6 +1208,8 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                 subtile_shape = gD_epi.shape[1]
                 subtile_layout = cute.make_layout(subtile_shape, stride=(subtile_shape[1], 1))
 
+                if warp_idx == epi_store_warp:
+                    streaming_output_notify_state = streaming_output_notifier.begin_tile(streaming_output_notify_state, epi_work_tile_info, padded_offsets)
                 if cutlass.const_expr(self.pingpong):
                     epi_turn.arrive_and_wait()
                 for subtile_idx in cutlass.range_constexpr(subtile_cnt):
@@ -1312,6 +1337,8 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                         d_pipeline.producer_commit()
                         d_pipeline.producer_acquire()
                     epilog_barrier.arrive_and_wait()
+                if warp_idx == epi_store_warp:
+                    streaming_output_notify_state = streaming_output_notifier.end_tile(streaming_output_notify_state)
 
                 if cutlass.const_expr(self.pingpong):
                     # Own C/D buffers: no store drain before the other warp group's epilogue.
@@ -1341,6 +1368,8 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                         )
                         tile_info_consumer_state.advance()
 
+            if warp_idx == epi_store_warp:
+                streaming_output_notifier.finalize(streaming_output_notify_state, padded_offsets)
             if cutlass.const_expr(self.generate_c):
                 c_pipeline.producer_tail()
             d_pipeline.producer_tail()

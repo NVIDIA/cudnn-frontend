@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Streaming input signal of the SM90 BF16 grouped GEMM kernels: plain and GLU forward (cooperative and pingpong) and
-dGLU backward (cooperative), cluster (2, 1).
+"""Streaming signal options of the SM90 BF16 grouped GEMM kernels: the input signal on the plain and GLU forward
+(cooperative and pingpong) and the dGLU backward (cooperative), cluster (2, 1); N_CHUNK output notify on the plain kernel.
 
 Each signal path must give the same bytes as the stock dynamic scheduler: the tile math is the same, only the order
-in which tiles run and the readiness waits differ.
+in which tiles run and the readiness waits differ.  Output direction: a concurrent consumer copies each N chunk the
+moment ``signal[u] == u``; a chunk published before its rows are in global memory carries the NaN prefill into that copy.
 
 L0 keeps one case per behaviour and kernel; the remaining routings, variants and release orders are L1.
 """
@@ -179,3 +180,161 @@ def test_streaming_options_reject_invalid():
     offsets = streaming_signal_workspace_offsets(kernel)
     assert offsets["counter"] == 0 and offsets["signal"] == 4 and offsets["state"] % 128 == 0
     assert make_kernel("plain", 4).get_workspace_bytes() == 4
+
+
+# ---- N_CHUNK output notify (plain kernel) ----
+
+# (D columns N, N chunk C): whole chunks; a partial last chunk; N < C (one chunk); N == C.  Pingpong's CTA tile N is 192.
+OUTPUT_CHUNKS = {
+    "n1024_c256": (1024, 256),
+    "n768_c512": (768, 512),
+    "n768_c1024": (768, 1024),
+    "n768_c768": (768, 768),
+    "n768_c384": (768, 384),
+    "n960_c576": (960, 576),
+}
+# (schedule, cluster, chunks): cluster (1, 2) has a 512-column cluster tile N, so its last N tile of N = 768 lies wholly
+# past N and stores nothing.
+NOTIFY_SHAPES = [
+    ("cooperative", (2, 1), ("n1024_c256", "n768_c512", "n768_c1024", "n768_c768")),
+    ("cooperative", (1, 1), ("n1024_c256", "n768_c512")),
+    ("cooperative", (1, 2), ("n768_c512",)),
+    ("pingpong", (2, 1), ("n768_c384", "n960_c576", "n768_c768")),
+]
+NOTIFY_CASES = [
+    (schedule, cluster, beside, chunk, routing)
+    for schedule, cluster, chunks in NOTIFY_SHAPES
+    for beside in (1, 1000)
+    for chunk in chunks
+    for routing in ("uneven", "many_experts_64")
+]
+# 1 cluster beside the consumer: the extras stop early; 1000: never.
+NOTIFY_L0 = {
+    ("cooperative", (2, 1), 1, "n768_c512", "many_experts_64"),
+    ("cooperative", (1, 1), 1000, "n1024_c256", "uneven"),
+    ("pingpong", (2, 1), 1, "n960_c576", "many_experts_64"),
+}
+
+
+def notify_id(schedule, cluster, beside, chunk, routing):
+    return f"{schedule}-cluster{cluster[0]}{cluster[1]}-{beside}-{chunk}-{routing}"
+
+
+@pytest.mark.parametrize("schedule, cluster, clusters_beside_consumer, n_and_chunk, routing", levels(NOTIFY_CASES, NOTIFY_L0, notify_id))
+def test_output_notify_publishes_every_chunk(schedule, cluster, clusters_beside_consumer, n_and_chunk, routing):
+    """Every chunk is published (``signal[u] == u``), and C and D equal the stock dynamic scheduler's bytes."""
+    from gemm.cutedsl._streaming_signal_blockscaled import chunk_signal
+
+    n, chunk = OUTPUT_CHUNKS[n_and_chunk]
+    tokens = sig.ROUTINGS[routing]
+    problem = make_problem("plain", tokens, seed=3, n=n)
+    want = Launcher(make_kernel("plain", len(tokens), schedule, cluster), problem)(problem)
+    kernel = make_kernel("plain", len(tokens), schedule, cluster, **sig.notify_options(n, chunk, clusters_beside_consumer))
+    launcher = Launcher(kernel, problem)
+    buffers = launcher.buffers(problem)
+    launcher.launch(problem, buffers)
+    torch.cuda.synchronize()
+    assert_same_bytes(sig.outputs(problem, buffers), want, f"N_CHUNK {notify_id(schedule, cluster, clusters_beside_consumer, n_and_chunk, routing)}")
+    assert chunk_signal(kernel, buffers["workspace"]).tolist() == list(range(len(range(0, n, chunk))))
+
+
+# The consumer is the GEMM's PDL dependent on its stream.  full_grid: the GEMM takes every cluster, so the consumer overlaps
+# only once extras stop early; spare_sms: the GEMM leaves SMs free.  The GEMM is the PDL dependent of its own reset (waits
+# for it at entry), except with caller_reset, where the caller resets signal[].
+CONSUMER_CASES = [
+    ("full_grid", 1, "cooperative"),
+    ("spare_sms", 1, "pingpong"),
+    ("caller_reset", 1, "cooperative"),
+    ("full_grid", 1000, "pingpong"),
+    ("spare_sms", 1000, "cooperative"),
+    ("caller_reset", 1000, "pingpong"),
+]
+CONSUMER_CHUNKS = {"cooperative": (1024, 256), "pingpong": (768, 384)}
+SPARE_CLUSTERS = 4
+
+
+@pytest.mark.parametrize(
+    "topology, clusters_beside_consumer, schedule",
+    levels(CONSUMER_CASES, set(CONSUMER_CASES[:3]), lambda topology, beside, schedule: f"{topology}-{beside}-{schedule}"),
+)
+def test_output_notify_consumer_reads_each_published_chunk(topology, clusters_beside_consumer, schedule):
+    """A consumer kernel copies chunk u's D words as soon as it acquires ``signal[u] == u``, while the GEMM still runs.
+    Each copy equals the final D, so no chunk was published before every row of it was in global memory."""
+    from cutlass.utils import HardwareInfo
+    from gemm.cutedsl._streaming_signal_blockscaled import chunk_consumer, chunk_signal, chunk_words
+
+    n, chunk = CONSUMER_CHUNKS[schedule]
+    tokens = sig.ROUTINGS["many_experts_64"]
+    problem = make_problem("plain", tokens, seed=5, n=n)
+    want = Launcher(make_kernel("plain", len(tokens), schedule), problem)(problem)
+    caller_reset = topology == "caller_reset"
+    options = sig.notify_options(n, chunk, clusters_beside_consumer, caller_reset=caller_reset)
+    kernel = make_kernel("plain", len(tokens), schedule, use_pdl=not caller_reset, **options)
+    clusters = HardwareInfo().get_max_active_clusters(2)
+    launcher = Launcher(kernel, problem, max_active_clusters=clusters if topology == "full_grid" else clusters - SPARE_CLUSTERS)
+    rows = sig.valid_rows(problem)
+    words, begins = chunk_words(rows, n, chunk)
+    stream = torch.cuda.Stream()
+    for attempt in range(2):
+        buffers = launcher.buffers(problem)
+        signal = chunk_signal(kernel, buffers["workspace"])
+        consume, copied = chunk_consumer(signal, buffers["d"], words, begins, use_pdl=True)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            if caller_reset:
+                signal.fill_(-1)
+            launcher.launch(problem, buffers, stream)
+            consume(stream)
+        torch.cuda.synchronize()
+        assert_same_bytes(sig.outputs(problem, buffers), want, f"attempt {attempt}")
+        final = buffers["d"].view(torch.int32).view(-1)
+        early = torch.count_nonzero(copied[words.long()] != final[words.long()]).item()
+        assert early == 0, f"attempt {attempt}: {early} of {words.numel()} D words read at publication differ from the final D"
+        assert signal.tolist() == list(range(begins.numel() - 1))
+
+
+@pytest.mark.parametrize("schedule", levels([("cooperative",), ("pingpong",)], {("cooperative",)}, lambda schedule: schedule))
+def test_output_notify_with_no_rows_exits(schedule):
+    """A GEMM with no rows exits and publishes nothing: signal[] keeps its reset value."""
+    from gemm.cutedsl._streaming_signal_blockscaled import chunk_signal
+
+    n, chunk = CONSUMER_CHUNKS[schedule]
+    problem = make_problem("plain", [0] * 4, n=n)
+    kernel = make_kernel("plain", 4, schedule, **sig.notify_options(n, chunk))
+    launcher = Launcher(kernel, problem)
+    buffers = launcher.buffers(problem)
+    launcher.launch(problem, buffers)
+    torch.cuda.synchronize()
+    assert chunk_signal(kernel, buffers["workspace"]).tolist() == [-1] * len(range(0, n, chunk))
+
+
+@pytest.mark.L0
+def test_output_notify_rejects_invalid():
+    """A chunk that is not a whole number of CTA (or cluster) N tiles, a signal[] too small for N, a fused GLU, the input
+    signal, and use_pdl behind the helper kernel (caller_reset) are rejected; use_pdl with its own reset builds."""
+    from gemm.cutedsl._streaming_signal_blockscaled import chunk_signal
+
+    with pytest.raises(AssertionError, match="multiple of CTA tile N"):
+        make_kernel("plain", 4, **sig.notify_options(1024, 128))
+    with pytest.raises(AssertionError, match="multiple of CTA tile N"):
+        make_kernel("plain", 4, "pingpong", **sig.notify_options(1024, 256))
+    with pytest.raises(ValueError, match="streaming_output_notify"):
+        make_kernel("glu", 4, **sig.notify_options(1024, 256))
+    with pytest.raises(AssertionError):
+        make_kernel("plain", 4, streaming_signal_capacity=4, **sig.notify_options(1024, 256))
+    with pytest.raises(ValueError, match="helper_kernel"):
+        make_kernel("plain", 4, use_pdl=True, **sig.notify_options(1024, 256, caller_reset=True))
+    make_kernel("plain", 4, use_pdl=True, **sig.notify_options(1024, 256))
+    problem = make_problem("plain", [256, 256, 0, 0], n=1024)
+    # signal[] sized for N = 512, launched on N = 1024.
+    small = make_kernel("plain", 4, **sig.notify_options(512, 256))
+    with pytest.raises(Exception, match="n_chunk_capacity"):
+        Launcher(small, problem)
+    # Cluster (1, 2): the chunk must also be a whole number of 512-column cluster tiles.
+    with pytest.raises(Exception, match="N_TILE_SIZE"):
+        Launcher(make_kernel("plain", 4, "cooperative", (1, 2), **sig.notify_options(1024, 256)), problem)
+    # signal[] ends the workspace, one int32 per chunk.
+    kernel = make_kernel("plain", 4, **sig.notify_options(1024, 256))
+    assert kernel.get_workspace_bytes() == make_kernel("plain", 4).get_workspace_bytes() + 4 * 4
+    workspace = torch.zeros(kernel.get_workspace_bytes(), device="cuda", dtype=torch.uint8)
+    assert chunk_signal(kernel, workspace).numel() == 4

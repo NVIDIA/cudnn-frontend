@@ -70,9 +70,9 @@ def kernel_class(kind):
     return cls
 
 
-def make_kernel(kind, experts, schedule="cooperative", **options):
+def make_kernel(kind, experts, schedule="cooperative", cluster=(2, 1), **options):
     """The stock dynamic-scheduler kernel, or with ``streaming_signal_capacity`` (and the other options) the signal
-    consumer; cluster (2, 1)."""
+    consumer, or with ``streaming_output_notify`` the N_CHUNK publisher; cluster ``cluster``."""
     import cutlass
     from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
 
@@ -81,7 +81,7 @@ def make_kernel(kind, experts, schedule="cooperative", **options):
         acc_dtype=cutlass.Float32,
         use_2cta_instrs=False,
         mma_tiler_mn=tile,
-        cluster_shape_mn=(2, 1),
+        cluster_shape_mn=cluster,
         vectorized_f32=False,
         expert_cnt=experts,
         weight_mode=MoEWeightMode.DENSE,
@@ -111,14 +111,30 @@ def signal_options(kind, capacity, variant):
     return options
 
 
+def notify_options(n, chunk, clusters_beside_consumer=1, caller_reset=False):
+    """The N_CHUNK publisher over D's ``n`` columns in chunks of ``chunk``, which lets its consumer launch at its entry."""
+    from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import (
+        StreamingOutputNotifyConfig,
+        StreamingOutputNotifyMode,
+        streaming_output_notify_capacity,
+    )
+
+    capacity = streaming_output_notify_capacity(chunk, n)
+    notify = StreamingOutputNotifyConfig(
+        StreamingOutputNotifyMode.N_CHUNK, chunk, capacity, caller_reset=caller_reset, clusters_beside_consumer=clusters_beside_consumer
+    )
+    return dict(streaming_output_notify=notify, launch_pdl_dependents_at_entry=True)
+
+
 def gemm_n(kind):
     """The GEMM N: B's rows per expert."""
     return 2 * FFN if kind == "glu" else FFN
 
 
-def make_problem(kind, tokens_per_expert, seed=0, rows=None):
-    """Expert-major rows padded to ROWS_ALIGNMENT (padding rows hold data too); the dGLU also gets C and beta."""
-    problem = make_base_problem(tokens_per_expert, gemm_n(kind), HIDDEN, seed=seed, rows=rows)
+def make_problem(kind, tokens_per_expert, seed=0, rows=None, n=None):
+    """Expert-major rows padded to ROWS_ALIGNMENT (padding rows hold data too); the dGLU also gets C and beta.  ``n``
+    overrides the GEMM N of the plain kernel."""
+    problem = make_base_problem(tokens_per_expert, n or gemm_n(kind), HIDDEN, seed=seed, rows=rows)
     if kind == "dglu":
         generator = torch.Generator(device="cuda").manual_seed(seed + 1000)
         experts = len(tokens_per_expert)

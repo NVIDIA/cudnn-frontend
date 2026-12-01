@@ -71,6 +71,8 @@ from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 INT64_OFFSETS = True
 #: The MXFP8 dGLU kernels skip the column-quantized D when sfd_col_tensor is None.
 DGLU_OPTIONAL_SFD_COL = True
+#: The SM90 plain grouped GEMM takes streaming_output_notify (N_CHUNK), as the SM100 one does.
+SM90_STREAMING_OUTPUT_NOTIFY = True
 
 __all__ = [
     "PreparedGroupedGemm",
