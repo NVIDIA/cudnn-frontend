@@ -1832,12 +1832,15 @@ def _combine_packed_kernel(
     cu_q: Optional[cute.Tensor] = None,
     origin_offsets=None,
     origin_specs: cutlass.Constexpr = None,
+    origin_caps=None,
 ) -> None:
     """Four packed rows per CTA; each warp reuses split weights across D.
 
     Packed partials have no per-sequence padding or batch coordinate. The
     device total guards their unwritten tail before any partial is read.
     Final O/Stats retain the caller's strides and partial Stats stay in ln.
+    ``origin_caps`` (O, Stats token capacities) drops a final store whose
+    origin-placed row falls outside its bound buffer.
     """
     thread = cute.arch.thread_idx()[0]
     lane = thread % 32
@@ -1866,6 +1869,11 @@ def _combine_packed_kernel(
                 cutlass.Int64(cutlass.make_array_view(origin_offsets[4])[lo]) * cutlass.Int64(origin_specs[4][1]) // cutlass.Int64(origin_specs[4][2])
                 + local_row
             )
+    o_live = o_row >= cutlass.Int64(0)
+    stats_live = stats_row >= cutlass.Int64(0)
+    if cutlass.const_expr(origin_caps is not None):
+        o_live = o_live & (o_row < cutlass.Int64(origin_caps[0]))
+        stats_live = stats_live & (stats_row < cutlass.Int64(origin_caps[1]))
     op = cutlass.make_array_view(o_partial)
     lp = cutlass.make_array_view(lse_partial)
     oo = cutlass.make_array_view(o_out)
@@ -1901,10 +1909,11 @@ def _combine_packed_kernel(
                     inv_den = cutlass.Float32(1.0) / cute.math.max(den, cutlass.Float32(1e-30))
                     inv_den = cutlass.Float32(arith.select(all_dead.ir_value(), cutlass.Float32(0.0).ir_value(), inv_den.ir_value()))
                     values = (a0, a1, a2, a3)
-                    for slot in cutlass.range_constexpr(4):
-                        oo[0, o_row, head, d0 + slot] = (values[slot] * inv_den).to(o_out.element_type)
+                    if o_live:
+                        for slot in cutlass.range_constexpr(4):
+                            oo[0, o_row, head, d0 + slot] = (values[slot] * inv_den).to(o_out.element_type)
                     if cutlass.const_expr(lse_out is not None):
-                        if (lane == 0) & (d_base == 0):
+                        if (lane == 0) & (d_base == 0) & stats_live:
                             value = m_safe + cute.math.log(cute.math.max(den, cutlass.Float32(1e-30)), fastmath=True)
                             value = cutlass.Float32(arith.select(all_dead.ir_value(), neg_inf.ir_value(), value.ir_value()))
                             if cutlass.const_expr(stats_log2):
@@ -1969,10 +1978,10 @@ def _combine_packed_kernel(
                         acc[slot] = acc[slot] + weight * cutlass.Float32(op[split, row, head, d])
         for slot in cutlass.range_constexpr(4):
             d = d_base + lane + slot * 32
-            if d < o_partial.shape[3]:
+            if (d < o_partial.shape[3]) & o_live:
                 oo[0, o_row, head, d] = (acc[slot] * inv_den).to(o_out.element_type)
     if cutlass.const_expr(lse_out is not None):
-        if lane == 0:
+        if (lane == 0) & stats_live:
             value = m_safe + cute.math.log(cute.math.max(den, cutlass.Float32(1e-30)), fastmath=True)
             value = cutlass.Float32(arith.select(all_dead.ir_value(), neg_inf.ir_value(), value.ir_value()))
             if cutlass.const_expr(stats_log2):
@@ -2796,8 +2805,11 @@ def _host_ptr_packed(
     origin_ptrs=None,
     origin_specs: cutlass.Constexpr = None,
     n_batch: cutlass.Int32 = 0,
+    origin_caps=None,
 ) -> None:
-    """Combine compact [split, packed token, head, D] partials (B must be 1)."""
+    """Combine compact [split, packed token, head, D] partials (B must be 1).
+
+    ``origin_caps`` is the (O, Stats) token capacity pair bounding the origin-placed final rows."""
     o_partial, lse_partial, o_out, lse_out = _ptr_operands(
         o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides
     )
@@ -2813,7 +2825,7 @@ def _host_ptr_packed(
         if cutlass.const_expr(origin_ptrs is not None)
         else None
     )
-    _combine_packed_kernel(*args, prefetch_group=prefetch_group, cu_q=cu_q, origin_offsets=offsets, origin_specs=origin_specs).launch(
+    _combine_packed_kernel(*args, prefetch_group=prefetch_group, cu_q=cu_q, origin_offsets=offsets, origin_specs=origin_specs, origin_caps=origin_caps).launch(
         grid=grid, block=[THREADS, 1, 1], stream=stream
     )
 

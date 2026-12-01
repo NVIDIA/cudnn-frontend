@@ -98,8 +98,10 @@ def host_thd_split(
         (cutlass.Int64(0), cutlass.Int64(lse_ext), cutlass.Int64(1)) if cutlass.const_expr(lse_head_major) else (cutlass.Int64(0), cutlass.Int64(1), heads)
     )
     splits = kernel.split_kv
-    origin_specs = None
+    origin_specs, origin_caps = None, None
     if cutlass.const_expr(kernel.thd_origins is not None):
+        # The forward setup clamps origins to these capacities; the final stores take the raw offsets.
+        origin_caps = (cutlass.Int32(thd_origin_caps[3]), cutlass.Int32(thd_origin_caps[4]))
         # The combine's (row, multiplier, token stride, bits) form; it reads the O and Stats rows.
         stats_stride = 1 if lse_head_major else kernel.h_q
         origin_specs = tuple(None if spec is None else (row, spec[1], stats_stride if row == 4 else 0, spec[0]) for row, spec in enumerate(kernel.thd_origins))
@@ -121,4 +123,5 @@ def host_thd_split(
         origin_ptrs=thd_origin_ptrs,
         origin_specs=origin_specs,
         n_batch=cutlass.Int32(b),
+        origin_caps=origin_caps,
     )

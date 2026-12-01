@@ -31,3 +31,18 @@ def test_origins_rebind_and_capture(dim, dtype_name, pool_layout, stats_layout, 
 @pytest.mark.parametrize("splits,sink", [(1, 2.0), (4, -3.0)])
 def test_origins_window_and_sink(splits, sink):
     _check_origins(128, "bfloat16", "hnd", "token", 1, splits, True, window_left=97, sink=sink, kv_bound=1024, allow_sm90=True)
+
+
+@pytest.mark.parametrize(
+    "overflow,stats_layout,splits",
+    [
+        pytest.param("o", "token", 3, marks=pytest.mark.L0, id="split3_o"),
+        pytest.param("stats", "head", 3, marks=pytest.mark.L1, id="split3_stats_head"),
+        pytest.param("stats", "token", 3, marks=pytest.mark.L1, id="split3_stats_token"),
+        pytest.param("o", "head", 1, marks=pytest.mark.L1, id="unsplit_o"),
+        pytest.param("stats", "token", 1, marks=pytest.mark.L1, id="unsplit_stats"),
+    ],
+)
+def test_origins_past_bound_output(overflow, stats_layout, splits):
+    """A stale O or Stats origin runs the last sequence past its bound view: in-view rows match, the tail is untouched."""
+    _check_origins(128, "bfloat16", "hnd", stats_layout, 1, splits, True, kv_bound=1024, allow_sm90=True, overflow=overflow)

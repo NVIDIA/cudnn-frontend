@@ -54,12 +54,13 @@ classes' entries nor count as unmeasured. The SM100 d256 body is deterministic b
 the backend's deterministic engine, which a study times separately."""
 
 
-def _unmeasured(facts, row: Optional[str] = None) -> bool:
-    """Features no study sweeps: such a graph keeps the hand-written rules."""
+def _unmeasured(facts, row: Optional[str] = None, *, bias_measured: bool = False) -> bool:
+    """Features no study sweeps: such a graph keeps the hand-written rules. ``bias_measured`` asks about every feature but
+    an additive bias, for a hand rule that measured biased graphs itself (``placement._sm90_bias_lead``)."""
     return bool(
         getattr(facts, "is_fp8", False)
         or getattr(facts, "is_mxfp8", False)
-        or facts.has_bias
+        or (facts.has_bias and not bias_measured)
         or facts.has_dropout
         or getattr(facts, "has_score_mod", False)
         or getattr(facts, "has_alibi", False)
@@ -1044,37 +1045,19 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     # study sm100_paged_d64_d256_prefill_20261111 (full-power B200, cuDNN 9.24.0.43; FlashInfer's paged cudnn path, recorded facts;
     # bf16 HND page 16/64, GQA 2-16, causal: D64 / D256 b 1-16, Q 8-1024, KV 2k-64k on and off the 128-key tile, plus D64 short
-    # KV 128-1536, b 32-128 and Q 1024-8192; 752 train cells). ``gqa_split`` is the row's packed split (#2471); D256 unsplit
-    # keeps sm100_d256_paged_context_20261030's entries above.
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (256, 256), "prefill", "paged", "causal_br", False, "gqa_split", False): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
-    ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (256, 256), "prefill", "paged", "causal_br", False, "gqa_split", True): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
-    ),
+    # KV 128-1536, b 32-128 and Q 1024-8192; 752 train cells). Its ``gqa_split`` classes (the row's packed split, #2471) keep no
+    # entry: the hand rule's split arm leads exactly those graphs. D256 unsplit keeps sm100_d256_paged_context_20261030's entries above.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
         "le", 11.5, "sm100_paged_d64_d256_prefill_20261111", "kv"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
         "le", 12.026, "sm100_paged_d64_d256_prefill_20261111", "kv"
     ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_split", False): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
-    ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_split", True): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
-    ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill_short_q", "paged", "causal_br", False, "gqa", False): Entry(
         "ge", 7.5, "sm100_paged_d64_d256_prefill_20261111", "kv"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill_short_q", "paged", "causal_br", False, "gqa", True): Entry(
         "ge", 8.219, "sm100_paged_d64_d256_prefill_20261111", "kv"
-    ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill_short_q", "paged", "causal_br", False, "gqa_split", False): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
-    ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill_short_q", "paged", "causal_br", False, "gqa_split", True): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
     ),
     # study sm100_paged_unpacked_short_q_20261128 (cuDNN 9.24.0.43; the inference harness's paged context graph, bf16 THD causal d128
     # that the row runs unpacked and unsplit: MHA and groups 2 / 3 / 5 / 6 / 7, S_q 16-192, b 1-64, 2049-131072 keys, pages 16 / 64).
@@ -1554,22 +1537,19 @@ TABLE: Dict[Tuple, Entry] = {
     # study sm80_dense_prefill_20261031 (cuDNN 9.29.0.18; A100 80GB PCIe; dense bf16 context d64 / d128 / d192x128 / d256, causal,
     # mask-free and d64 sink / window + sink, s_q 8-8192 over S_kv on and off the tile; 2,448 train cells incl. two consumed
     # holdouts, 96-cell holdout 3; d128 GQA causal is non-monotone and keeps the hand-written order; d256 mask-free MHA,
-    # dropped after holdout 3, is refit in round 4 below)
+    # dropped after holdout 3, is refit in round 4 below; d128 mask-free trailed everywhere, which the row does without an entry)
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "mha", False): Entry(
         "le", 10.0, "sm80_dense_prefill_20261031", "kv"
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "mha", True): Entry(
         "le", 10.758, "sm80_dense_prefill_20261031", "kv"
     ),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "none", False, "gqa", False): Entry("never", None, "sm80_dense_prefill_20261031"),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "none", False, "gqa", True): Entry("never", None, "sm80_dense_prefill_20261031"),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "none", False, "mha", False): Entry("never", None, "sm80_dense_prefill_20261031"),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "none", False, "mha", True): Entry("never", None, "sm80_dense_prefill_20261031"),
     # study sm80_d192_gqa_r5_20261112 replaces this study's four D192/V128 GQA entries (ge 8.085 on q): after native split-KV,
     # smaller tiles and packed GQA (#2399 / #2400 / #2403) FROST leads every short-q cell the threshold sent to the backend.
     # A100 80GB PCIe, cuDNN 9.29.0.18 (this study's), 512 train cells (GQA 8/1 / 16/2 / 32/8 / 64/8, b 1-16, s_q 16-4096,
     # S_kv 2k-16.5k on and off the tile, causal and mask-free) all FROST-first (backend-only regret 2.62 geomean, max 26x);
-    # a 96-cell seeded holdout scored once: 64 changed cells at 0.28-0.46 geomean per class, worst 0.75.
+    # a 96-cell seeded holdout scored once: 64 changed cells at 0.28-0.46 geomean per class, worst 0.75. Its s_q 8-16 cells, all
+    # FROST-first too, key the verify phase, which these entries answer through _matched_entry's verify fallback.
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
         "always", None, "sm80_d192_gqa_r5_20261112"
     ),
@@ -2054,16 +2034,6 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "mha", True): Entry(
         "le", 7.453, "sm80_d128_decode_place_20261128", "tiles"
     ),
-    # study sm80_d192_gqa_r5_20261112's D192/V128 GQA cells at s_q 8-16 now key the verify phase: 96 train cells (s_q 16) and the
-    # holdout's s_q <= 16 cells all FROST-first (A100 80GB PCIe, cuDNN 9.29.0.18; the prefill-phase twins of these entries are #2499's)
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "verify", "dense", "causal_br", False, "gqa", False): Entry(
-        "always", None, "sm80_d192_gqa_r5_20261112"
-    ),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "verify", "dense", "causal_br", False, "gqa", True): Entry(
-        "always", None, "sm80_d192_gqa_r5_20261112"
-    ),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "verify", "dense", "none", False, "gqa", False): Entry("always", None, "sm80_d192_gqa_r5_20261112"),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (192, 128), "verify", "dense", "none", False, "gqa", True): Entry("always", None, "sm80_d192_gqa_r5_20261112"),
     # study sm80_d512_decode_v3_pcie_20261121: d512 decode over one or more KV heads, K / V shared or distinct. The floors are on `cost`,
     # which grows with h_kv, so a cache with more KV heads reaches them at fewer keys.
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (512, 512), "mtp", "dense", "causal_br", False, "gqa", False): Entry(
@@ -2206,27 +2176,14 @@ TABLE: Dict[Tuple, Entry] = {
     # study sm107_dense_decode_20261031 (cuDNN 9.29.0.18; cc 10.7, 216 SMs; dense bf16 decode and MTP, s_q 1-4: d64 with the gpt-oss
     # masks (sink, window + sink, neither), GQA 4 / 8; d256 without a sink, GQA 4-16; b 1-128, S_kv 3k-128k on and off the tile;
     # 396 train + 52 scored random holdout cells incl. groups 5, 6, 12; d256 single-row decode keeps the hand order: its
-    # frontier moves with the group, which one cost threshold per class cannot follow)
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "mtp", "dense", "causal_br", False, "gqa", False): Entry(
-        "always", None, "sm107_dense_decode_20261031"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "mtp", "dense", "causal_br", False, "gqa", True): Entry(
-        "always", None, "sm107_dense_decode_20261031"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "mtp", "dense", "causal_br", False, "gqa", False): Entry(
-        "always", None, "sm107_dense_decode_20261031"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "mtp", "dense", "causal_br", False, "gqa", True): Entry(
-        "always", None, "sm107_dense_decode_20261031"
-    ),
+    # frontier moves with the group, which one cost threshold per class cannot follow). The sink-free MTP classes and the mask-free
+    # d64 single-row decode keep no entry: _place_sm107_f16 leads every dense decode-shaped graph and trails dense single-row decode.
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "mtp", "dense", "causal_br", True, "gqa", False): Entry(
         "always", None, "sm107_dense_decode_20261031"
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "mtp", "dense", "causal_br", True, "gqa", True): Entry("always", None, "sm107_dense_decode_20261031"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "mtp", "dense", "window", True, "gqa", False): Entry("always", None, "sm107_dense_decode_20261031"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "mtp", "dense", "window", True, "gqa", True): Entry("always", None, "sm107_dense_decode_20261031"),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "q1", "dense", "none", False, "gqa", False): Entry("never", None, "sm107_dense_decode_20261031"),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (64, 64), "q1", "dense", "none", False, "gqa", True): Entry("never", None, "sm107_dense_decode_20261031"),
     # study sm107_d64_sink_prefill_20261112 (208-SM Rubin, cuDNN 9.30.0.4; benchmark/attention_inference's context graph: dense d64
     # with a sink, bottom-right causal with and without a 128-key window, GQA 8, s_q 128-8192, S_kv 2k-131k on and off the tile,
     # b 1 / 4; 264 train cells (measured default regret 1.52, up to 37.8x) + a 48-cell seeded holdout scored once: 0.61 geomean

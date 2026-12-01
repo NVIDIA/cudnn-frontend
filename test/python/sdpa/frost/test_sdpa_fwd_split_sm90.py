@@ -261,9 +261,12 @@ def test_split_launch_domain():
             config_sm90.validate_params(replace(params, split_kv=splits))
     caps = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm90_f16_three_wg")
     knobs = engines.SdpaFwdKnobs(split_kv=3, sched_policy=0)
-    assert engines.launch_grid_mismatch(caps, SimpleNamespace(b=65535, h_q=1), knobs) is None
+    assert engines.launch_grid_mismatch(caps, SimpleNamespace(b=65535, h_q=1, thd=False), knobs) is None
     for batch, heads, splits in ((65536, 1, 3), (1, 65536, 3), (1, 1, 65536)):
-        assert "65535" in engines.launch_grid_mismatch(caps, SimpleNamespace(b=batch, h_q=heads), replace(knobs, split_kv=splits))
+        assert "65535" in engines.launch_grid_mismatch(caps, SimpleNamespace(b=batch, h_q=heads, thd=False), replace(knobs, split_kv=splits))
+    # A THD launch puts batch x split_kv on gridDim.z.
+    assert engines.launch_grid_mismatch(caps, SimpleNamespace(b=21845, h_q=1, thd=True), knobs) is None
+    assert "gridDim.y/z" in engines.launch_grid_mismatch(caps, SimpleNamespace(b=21846, h_q=1, thd=True), knobs)
 
 
 @pytest.mark.parametrize("group", [12, 128])
