@@ -1,9 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""D512 FP8 backward with tiled gradient ownership and no score workspace.
+"""Large-head FP8 backward with tiled gradient ownership and no score workspace.
 
 Each query/key owner writes 128 gradient columns. QK and dOV retain their
-complete 512-column contraction. The two 64-KiB input slabs are reused only
+complete head-width contraction. The two input slabs are reused only
 after the preceding MMA has completed; probabilities and dS stay in shared
 memory. Key owners fold GQA heads in a fixed order.
 """
@@ -22,7 +22,6 @@ from cudnn.frost.tile_dsl.mma import mma_ss
 from cudnn.frost.tile_dsl.pointwise import abs_max_tree, fmax_f32, opaque_f32_zero
 from cudnn.frost.tile_dsl.tma import tma_load_tile
 from cudnn.sdpa.bwd.kernels.sm100._fp8_common import (
-    FP8,
     HALF_DTYPES,
     LOG2E,
     _bpe,
@@ -39,20 +38,23 @@ from cudnn.sdpa.bwd.kernels.sm100._fp8_common import (
     _view,
 )
 
+SPEC = globals().get("FROST_TEMPLATE_PARAMS", (512, 512, False, False, 0))
+D = int(SPEC[0])
+FP8 = cutlass.Float8E5M2 if SPEC[-1] == "e5m2" else cutlass.Float8E4M3FN
 M = N = C = 128
-D = 512
+CHUNKS = D // C
 A = 0
-B = 65536
-P = 131072
-DS = 147456
-BAR = 163840
+B = M * D
+P = B + N * D
+DS = P + M * N
+BAR = DS + M * N
 HANDLE = BAR + 16
 SMEM = BAR + 1024
 TS = 0
-TDP = 128
-TG = 256
-TV = 384
-SPEC = globals().get("FROST_TEMPLATE_PARAMS", (512, 512, False, False, 0))
+TDP = TS + N
+TG = TDP + N
+TV = TG + C
+TMEM_COLS = TV + C
 WINDOW = int(SPEC[4])
 
 
@@ -70,7 +72,7 @@ def _load_pair(slab, bar, phase, adesc, bdesc, arow, brow, ahead, bhead, batch, 
 def _product(slab, done, phase, tmem, dst: cutlass.Constexpr[int], cols: cutlass.Constexpr[int]):
     if cute.arch.warp_idx() == 0:
         mma_ss(
-            _mma_desc(M, N, cols, mx=False),
+            _mma_desc(M, N, cols, dtype=FP8),
             _operand(slab, A, FP8, M, cols).desc(),
             _operand(slab, B, FP8, N, cols).desc(),
             nvvm.make_tmem_ptr(tmem + dst, cutlass.Float32),
@@ -123,9 +125,9 @@ def _softmax(
             val = cute.math.exp2((scores[i] * s_scale - stat) * cutlass.Float32(LOG2E), fastmath=True) * p_scale
         probs.append(val)
         derivs.append((dp[i] * dp_scale - dstat * delta_scale) * val)
-    _store_chunks(slab, DS, row, _pack_fp8(derivs), group * 4, 4)
+    _store_chunks(slab, DS, row, _pack_fp8(derivs, FP8), group * 4, 4)
     if cutlass.const_expr(not dq):
-        _store_chunks(slab, P, row, _pack_fp8(probs), group * 4, 4)
+        _store_chunks(slab, P, row, _pack_fp8(probs, FP8), group * 4, 4)
     nvvm.fence_proxy("async.shared", space="cta")
     nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
     nvvm.barrier_cta_sync()
@@ -135,7 +137,7 @@ def _softmax(
 @cute.jit
 def _grad(slab, done, phase, tmem, accumulate, dq: cutlass.Constexpr[bool]):
     if cute.arch.warp_idx() == 0:
-        desc = _mma_desc(M, C, N, btranspose=True, mx=False)
+        desc = _mma_desc(M, C, N, btranspose=True, dtype=FP8)
         mma_ss(
             desc,
             _operand(slab, DS, FP8, M, N).desc(),
@@ -181,14 +183,14 @@ def kernel(
     dq: cutlass.Constexpr[bool],
 ):
     x, head, batch = cute.arch.block_idx()
-    owner, chunk = x // 4, x % 4
+    owner, chunk = x // CHUNKS, x % CHUNKS
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     slab = cutlass.Array(cutlass.Uint8, SMEM, alignment=1024, space=cutlass.AddressSpace.smem)
     full = MBarrier(_view(slab, BAR, cutlass.Int64, 1), stages=1, init_count=1, producer=Producer.TMA_LOAD, try_wait=True)
     done = MBarrier(_view(slab, BAR + 8, cutlass.Int64, 1), stages=1, init_count=1, producer=Producer.MMA_COMMIT, try_wait=True)
     slot = _view(slab, HANDLE, cutlass.Int32, 1, alignment=4)
     if warp == 0:
-        nvvm.tcgen05_alloc(slot, cutlass.Int32(512), group=nvvm.CTAGroup.CTA_1)
+        nvvm.tcgen05_alloc(slot, cutlass.Int32(TMEM_COLS), group=nvvm.CTAGroup.CTA_1)
         nvvm.tcgen05_relinquish_alloc_permit(group=nvvm.CTAGroup.CTA_1)
         nvvm.bar_warp_sync(cute.arch.FULL_MASK)
         if nvvm.elect_sync():
@@ -252,7 +254,7 @@ def kernel(
     nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
     nvvm.barrier_cta_sync()
     if warp == 0:
-        nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem, cutlass.Float32), cutlass.Int32(512), group=nvvm.CTAGroup.CTA_1)
+        nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem, cutlass.Float32), cutlass.Int32(TMEM_COLS), group=nvvm.CTAGroup.CTA_1)
 
 
 kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -279,10 +281,10 @@ def host(
     stream: cuda.CUstream,
 ):
     dtype = dg.element_type
-    if cutlass.const_expr(dtype not in HALF_DTYPES and dtype != FP8):
-        raise ValueError("D512 FP8 backward gradients must be FP8 E4M3, FP16, or BF16")
+    if cutlass.const_expr(dtype not in HALF_DTYPES and dtype not in (cutlass.Float8E4M3FN, cutlass.Float8E5M2)):
+        raise ValueError("Large-head FP8 backward gradients must be FP8, FP16, or BF16")
     if cutlass.const_expr(any(t.element_type != FP8 for t in (q, k, v, do)) or any(t.shape[3] != D for t in (q, k, v, do, dg, dv))):
-        raise ValueError("D512 FP8 backward requires full D512 E4M3 inputs and D512 gradients")
+        raise ValueError("Large-head FP8 backward requires uniform FP8 inputs and matching head dimensions")
     ratio = q.shape[2] // k.shape[2]
     n = q.shape[1] if cutlass.const_expr(dq) else k.shape[1]
     h = q.shape[2] if cutlass.const_expr(dq) else k.shape[2]
@@ -307,7 +309,7 @@ def host(
         causal,
         window,
         dq,
-    ).launch(grid=((n + M - 1) // M * 4, h, q.shape[0]), block=(256, 1, 1), stream=stream, min_blocks_per_mp=1)
+    ).launch(grid=((n + M - 1) // M * CHUNKS, h, q.shape[0]), block=(256, 1, 1), stream=stream, min_blocks_per_mp=1)
 
 
 @cute.jit

@@ -6546,6 +6546,35 @@ Sanitizers select `test_boundaries`, `test_shared_mla_record` or `test_paged`
 from that same class with `--error-exitcode 99`. Pre-commit passes; Fern has
 zero errors and its existing unauthenticated-redirect warning.
 
+### SM100/103 D256 per-tensor FP8 backward
+
+Engine 20614 uses deterministic compact BSHD gradient tile ownership for D256.
+The B200 (cc 10.0) and B300 (cc 10.3) runs used Torch 2.14.1+cu130, cuDNN 9.28.0,
+CuTe DSL 4.8.0 and driver 615.71.10. Each GPU passed 552 selected L0 cases
+on the implementation based on `f448dadbe`, including the D512 regression and
+declaration bounds. The packet included the unpinned backend-first graph,
+independent gradient and amax references, GQA and partial sequence tiles.
+The four amax outputs use the max of the constituent examples. Reordered
+and duplicated batches, changed neighbors, concurrent replay, and CUDA Graph
+replay compare bytes. The refilled-stage test qualified its unsafe control on both
+GPUs. D512 hash payloads matched the existing SM100 baselines on both devices.
+
+`test_sdpa_bwd_d512_fp8.py` is the feature suite, including the runtime-keyed
+D256 goldens for the small 17-query/33-key GQA graph with BF16 gradients. Each
+input format has a separate baseline. After recording and inspecting these
+hashes, a strict run passed 60 cases on each GPU (code revision `8982ab37c`).
+From `test/python` the strict verification command was:
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+python -m pytest -n0 -m L0 -q -rs sdpa/frost/test_sdpa_bwd_d512_fp8.py \
+  sdpa/frost/test_sdpa_bwd_d512_quantized_bounds.py sdpa/frost/test_sdpa_bwd_heuristics.py \
+  sdpa/frost/test_sdpa_graph_analyzer.py \
+  -k 'd256_input_format or d256-e4m3 or d256-e5m2 or large_head_fp8_format_admission or test_d256_fp8_architecture_owner or test_fp8_bwd_every_other_row_declines_by_message'
+```
+
+This engine implements backward only.
+
 ### D512 per-tensor FP8 backward — 2026-11-10
 
 `sdpa/frost/test_sdpa_bwd_d512_fp8.py` covers graph numerical references and

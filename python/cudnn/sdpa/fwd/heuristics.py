@@ -3967,6 +3967,12 @@ def select_sm100_small_fp8_geometry(facts, knobs):
     explicit_decode = knobs.swap_ab == 1 and (supports_d64_fp8_swap_ab(shape, **geometry) or supports_dense_fp8_swap_ab(shape, **geometry, tile_n=knobs.tile_n))
     automatic_decode = (
         facts.device_cc == (10, 0) and shape == (128, 128) and cga == 1 and facts.has_paged_kv and not facts.thd and 0 < rows <= 8 and facts.b <= 65535
+    ) or (
+        facts.device_cc == (10, 0)
+        and shape == (64, 64)
+        and knobs.swap_ab is None
+        and knobs.sched_policy in (None, SCHED_NATURAL)
+        and supports_dense_fp8_swap_ab(shape, **geometry, tile_n=knobs.tile_n)
     )
     if decode_semantics and (explicit_decode or automatic_decode):
         return SwapAB(d_flavor=shape[0])
@@ -3978,12 +3984,14 @@ def select_sm100_small_fp8_geometry(facts, knobs):
 def select_sm107_small_fp8_geometry(facts, knobs):
     """Resolve the existing Rubin native/swap-AB choice before fixed lowering."""
     from .kernels.sm107.d128_fp8_multi_q.contract import Geometry as MultiQ
-    from .kernels.sm107.d128_fp8_swap_ab.contract import Geometry as SwapAB
+    from .kernels.sm107.d128_fp8_swap_ab.contract import Geometry as SwapAB, mismatch as swap_mismatch
     from .kernels.sm107.fp8_flavor_contract import padded_shape
     from .config_sm100 import supports_dense_fp8_swap_ab
 
     shape = padded_shape(facts)
-    if knobs.swap_ab == 1 and supports_dense_fp8_swap_ab(
+    # The decode tile schedules only NATURAL, so a non-NATURAL scheduler keeps multi-Q.
+    automatic = knobs.swap_ab is None and knobs.sched_policy in (None, SCHED_NATURAL) and swap_mismatch(facts, None) is None
+    if (knobs.swap_ab == 1 or automatic) and supports_dense_fp8_swap_ab(
         shape,
         device_cc=facts.device_cc,
         paged=facts.has_paged_kv,
@@ -3993,10 +4001,10 @@ def select_sm107_small_fp8_geometry(facts, knobs):
         h_q=facts.h_q,
         h_kv=facts.h_kv,
         pack_gqa=knobs.pack_gqa,
-        cga=knobs.cga,
+        cga=1 if knobs.cga is None else knobs.cga,
         tile_n=knobs.tile_n,
     ):
-        return SwapAB()
+        return SwapAB(d_flavor=shape[0])
     return MultiQ(d_flavor=shape[0], cga=(1 if shape[0] == 64 else 2) if knobs.cga is None else knobs.cga)
 
 
@@ -4256,7 +4264,18 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     — honored-or-never-listed — and NO mode. Standalone callers (wrappers,
     autotuners) use this directly: build a ``SdpaGraphFacts``, pass the
     family's ``offered_ids()``, run or time the sets in order.
+
+    If bias removes every A candidate, reuse validated FALLBACK candidates.
+    This restores discovery without changing any existing nonempty list.
     """
+    plans = _recommend(kind, facts, offered)
+    if kind == "A" and not plans and facts.has_bias:
+        return _recommend("FALLBACK", facts, offered)
+    return plans
+
+
+def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """Generate and validate the requested mode before bias recovery."""
     from .kernels.sm107 import d512_half_contract as sm107_wide_half
 
     from .kernels.sm107 import shared_half_contract as sm107_half
@@ -4396,7 +4415,8 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     FROST is timed ahead of the backend, the backend's block first where it is
     not. ``CUDNN_FRONTEND_ENABLE_FROST_ENGINES`` set means the caller asked for
     FROST (the ``cudnn_oss`` benchmark lane, the FROST suites): ours lead
-    everywhere. An empty proposal list stays empty — nothing to place."""
+    everywhere. Recovered bias candidates trail every backend mode by default.
+    An empty proposal list stays empty — nothing to place."""
     ours = recommend(kind, facts, offered)
     if not ours:
         return ours
@@ -4407,6 +4427,10 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
 
     if opt_in_engines_enabled():
         return ours + [BACKEND]
+    if kind == "A" and facts.has_bias and not _recommend("A", facts, offered):
+        # Recovered FALLBACK plans: existing placement studies do not qualify
+        # them, so preserve the backend default across all modes.
+        return [BACKEND, LAST_RESORT] + ours
     spec_of = {offered[s.name]: s for s in ENGINE_SPECS if s.name in offered}
     # A trail-only row still leads where a generated placement_table entry says so.
     last = [p for p in ours if p.engine_id in spec_of and spec_of[p.engine_id].name in TRAIL_ONLY_ROWS and place(spec_of[p.engine_id], facts) != LEAD]
