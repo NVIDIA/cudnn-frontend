@@ -296,10 +296,14 @@ _SM80_PAGED_DECODE_MAX_S_Q = 8
 # With no per-wave combine term, the floor prices every partial. Fitted on a forced split ladder (study sm90_decode_split_cal_20261123,
 # two timing passes): regret 1.080 -> 1.052 on 157 train cells and 1.099 -> 1.073 on 64 holdout cells, no changed cell past 1.027 /
 # 0.946 of today's choice. Windowed graphs keep the shared constants (sm90_window_split_model_20261123 found none that fit).
+# Paged MLA (576, 512) takes the same constants (study sm90_mla_decode_20261201).
 _SM90_SPLIT_KV_CTA_COST = 16.0
 _SM90_SPLIT_KV_COMBINE_COST = 0.0
 _SM90_SPLIT_KV_COMBINE_FLOOR = 0.2
-_SM90_DECODE_SPLIT_D_SHAPES = frozenset({(128, 128), (192, 128), (192, 192), (256, 256)})
+_SM90_DECODE_SPLIT_D_SHAPES = frozenset({(128, 128), (192, 128), (192, 192), (256, 256), (576, 512)})
+# SM90 split partials (B * H_Q * S_q * split rows of D_V) at 2^32 elements or more fault with an illegal address; the planner keeps
+# its split below that until the kernel fix lands.
+_SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT = 2**32
 # SM90 paged THD prefill on the three-WG body (sm90_paged_thd_split_20261130) takes the same constants with this many CTAs resident per
 # SM: the body is latency-bound (one K/V stage), so its best splits measured past one wave of single CTAs.
 _SM90_PAGED_THD_CTAS_PER_SM = 3
@@ -3133,6 +3137,8 @@ def _split_points(
         # KV) is unmeasured and timed slower on an SM100 board, so keep the
         # fitted answer there.
         split = min(split, _choose(physical=False))
+    while caps.sm_lo == 90 and split > 1 and facts.b * facts.h_q * facts.s_q * split * facts.d_v >= _SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT:
+        split //= 2
     if ragged_decode:
         # No unsplit runner-up: the ragged final rows exist only through the combine.
         return [max(split, 2)]

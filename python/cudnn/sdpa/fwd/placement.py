@@ -362,7 +362,7 @@ arch range) TRAIL until measured.
 SM107 per-tensor FP8 row (``sdpa_fwd_prefill_sm107_fp8``, offered by default since 2026-10-16): LEAD on exact
 cc 10.7 at exact d256 / d512, dense, E4M3, causal (top-left or bottom-right) or mask-free, Stats on or off; TRAIL
 for one KV tile with at most 8 Q tiles, for d192, for d128 outside the chunk arm below, and for every feature the A/B did not cover (THD, paged
-KV, padding mask, window, right band, sink, block-scaled O, fused gate, E5M2), except paged D512 decode, dense d64
+KV, padding mask, window, right band, sink, block-scaled O, fused gate, E5M2), except paged decode, dense d64
 sink decode and dense d192 x 128 verify below. Measured 2026-10-16 on a 216-SM
 cc 10.7 board, cuDNN 9.27.0.42 GA, ab.py (same graph, Amax_S virtual), CUDA-graph replay, two rounds with the
 arm order swapped, warm and cold L2; FROST time over backend time on the led graphs:
@@ -379,6 +379,10 @@ Paged D512 decode / MTP (dense Q over E4M3 page pools with per-request lengths, 
 one mask-free row or s_q 2-16 under the bottom-right diagonal; 2026-11-10, 208-SM, cuDNN 9.30.0.2, 264 cases b 1-128,
 KV 1k-64k, page 16 / 64, plus a 48-cell hold-out with uneven lengths): FROST 0.001-0.89 of the backend at s_q 2-16,
 and the backend has no plan for one row -> LEAD; the hold-out never fell behind the default.
+
+Paged d64 / d128 / d256 decode / MTP (``_fp8_paged_decode``, study f5h_paged_fp8kv_place_20261130, numbers in the PR): d256
+LEADs; d64 LEADs where the row packs a GQA group whole; d128 LEADs packed at s_q > 1 up to ``SM107_FP8_PAGED_D128_MAX_UNITS``.
+MHA, unpacked d64 / d128 groups and d128 S_q 1 keep the backend.
 
 Dense d192 x 128 verify / MTP (mimo; study sm107_fp8_d192_decode_20261118, 2026-11-18, Rubin 2300 W, cuDNN 9.30.0.8, the
 attention_inference generation graph, mean of 100 cold launches; 1075 train cells: b 1-128, S_q 1-16, KV 2k-128k, groups 4-16, full
@@ -542,6 +546,10 @@ Mean regret against the faster provider: 45 / 55 % with the backend first -> 0.2
 1.03x. Graph features the harness does not build (THD, padding mask, right band, block-scaled O, fused gate,
 E5M2) TRAIL until measured.
 
+SM120 per-tensor FP8 row, paged decode / MTP (``_fp8_paged_decode``: E4M3 page pools with a dense Q and E4M3 O, one row or
+s_q 2-16 under the bottom-right diagonal, a left window allowed, no sink): LEAD at d64 / d128 and every group (study
+f5h_paged_fp8kv_place_20261130, numbers in the PR). The backend plans no s_q == 1 or d > 128 graph here.
+
 SM120 per-tensor FP8 row with a sink (``_sm120_fp8_sink_leads``): measured 2026-11-07 on an RTX PRO 6000 and an
 RTX 5090, cuDNN 9.27.0.42, dense BSHD E4M3 Q/K/V/O with unit descales, Amax_O and a per-head sink, bottom-right causal
 (no mask at s_q == 1 without a window), d64 / d128, decode-shaped s_q 1-16 and prefill s_q 32-4096 over KV 512-128k,
@@ -626,6 +634,7 @@ from .engines import (
     rubin_dense_d128_shared_leg,
     sm100_legacy_policy_spec,
     sm90_paged_thd_domain,
+    sm90_wide_head_mismatch,
 )
 
 LEAD = "lead"  # FROST's proposals ahead of the backend block
@@ -838,6 +847,7 @@ SM107_FP8_D128_MASKFREE_MAX_S_Q = 128  # mask-free chunk on the KV tile: 0.28-0.
 SM107_FP8_D192_GAP_MAX_GROUP = 16  # cc 10.7 FP8 dense d192 x 128 decode / verify: measured GQA groups 4-16
 SM107_FP8_D192_MIN_KV = 1024  # ... and caches from 1k (2k-128k grid, 1k-128k holdout)
 SM107_FP8_D192_SINK_MIN_TOKENS = 3208  # ... with a window and a sink: b * h_kv * keys per row; the b 1 rows (~11 us) lose
+SM107_FP8_PAGED_D128_MAX_UNITS = 362  # cc 10.7 FP8 paged d128 packed GQA s_q > 1 leads up to this b * h_kv (2^8.5)
 SM120_FP8_SHORT_KV = 512  # cc 12.x per-tensor FP8 d128 prefill at or below this cache: 0.81-1.19 on 13-60 us launches
 SM120_FP8_MASKFREE_SHORT_KV = 1024  # ... mask-free at or below this cache: 0.93-1.16
 SM120_FP8_SINK_SHORT_WINDOW = 383  # cc 12.x FP8 d64 with a sink: a left window of at most this many keys (cuDNN length) ...
@@ -1533,24 +1543,41 @@ def _place_sm100_fp8(caps: Capabilities, facts, knobs=None) -> str:
     return LEAD if tiles <= CHUNKED_MAX_Q_TILES or facts.s_q <= FP8_D128_ANY_TILES_MAX_S_Q else TRAIL
 
 
-def _sm107_fp8_paged_d512_decode(facts) -> bool:
-    """cc 10.7 per-tensor FP8 paged D512 decode / MTP rows over E4M3 page pools with a dense Q (module docstring, "SM107
-    per-tensor FP8 row"): one mask-free row or MTP rows under the bottom-right diagonal, GQA / MLA-absorbed."""
-    rows = (facts.s_q == 1 and not facts.causal) or (2 <= facts.s_q <= DECODE_SHAPED_MAX_S_Q and facts.causal and facts.bottom_right)
+def _fp8_paged_decode(facts) -> bool:
+    """A per-tensor E4M3 decode / MTP graph over E4M3 page pools with a dense (padded) Q and E4M3 O: one row (mask-free, or a
+    bottom-right window) or s_q 2-16 under the bottom-right diagonal, no sink. The FP8 rows' paged measurements cover these."""
+    rows = 1 <= facts.s_q <= DECODE_SHAPED_MAX_S_Q and (facts.bottom_right if facts.causal else facts.s_q == 1)
     return (
-        facts.device_cc == (10, 7)
-        and facts.has_paged_kv
+        facts.has_paged_kv
         and facts.padded
         and not facts.thd
-        and (facts.d_qk, facts.d_v) == (512, 512)
         and rows
         and bool(facts.h_kv)
-        and facts.h_q > facts.h_kv
-        and facts.window_left is None
+        and facts.h_q % facts.h_kv == 0
         and not (facts.right_band_widening or facts.has_sink or facts.o_block_scale or facts.has_epilogue_gate)
         and facts.dtype == cudnn.data_type.FP8_E4M3
         and facts.dtype_o == cudnn.data_type.FP8_E4M3
     )
+
+
+def _sm107_fp8_paged_decode_leads(caps: Capabilities, facts) -> bool:
+    """cc 10.7 per-tensor FP8 paged decode / MTP (module docstring, "SM107 per-tensor FP8 row"): d256 leads; d64 / d128 lead
+    where the row packs a GQA group whole, d128 only for s_q > 1 up to SM107_FP8_PAGED_D128_MAX_UNITS; d512 leads for GQA
+    without a window."""
+    if facts.device_cc != (10, 7) or not _fp8_paged_decode(facts):
+        return False
+    heads, group = (facts.d_qk, facts.d_v), facts.h_q // facts.h_kv
+    if heads == (512, 512):
+        return group > 1 and facts.window_left is None
+    if heads == (256, 256):
+        return True
+    if heads not in ((64, 64), (128, 128)) or group == 1:
+        return False
+    if heads == (128, 128) and (facts.s_q == 1 or facts.b * facts.h_kv > SM107_FP8_PAGED_D128_MAX_UNITS):
+        return False
+    from .heuristics import _pack_gqa_eligible, _pack_gqa_group
+
+    return _pack_gqa_group(caps, facts, 128, _pack_gqa_eligible(caps, facts, 128)) == group
 
 
 def _sm107_fp8_d192_decode_gap(caps: Capabilities, facts) -> Optional[str]:
@@ -1587,7 +1614,7 @@ def _place_sm107_fp8(caps: Capabilities, facts, knobs=None) -> str:
     gap = _sm107_fp8_d192_decode_gap(caps, facts)
     if gap is not None:
         return gap
-    if _sm107_fp8_paged_d512_decode(facts):
+    if _sm107_fp8_paged_decode_leads(caps, facts):
         return LEAD
     if _sm107_fp8_d64_sink_decode_leads(facts, knobs):
         return LEAD
@@ -1677,7 +1704,9 @@ def _sm120_fp8_sink_leads(facts) -> bool:
 
 
 def _place_sm120_fp8(facts) -> str:
-    # Measured: cc 12.0, dense per-tensor E4M3, causal (TL / BR), mask-free or a left window.
+    # Measured: cc 12.0, dense per-tensor E4M3, causal (TL / BR), mask-free or a left window; and paged decode / MTP.
+    if _fp8_paged_decode(facts):
+        return LEAD
     if facts.thd or facts.padded or facts.right_band_widening or facts.o_block_scale or facts.has_epilogue_gate or facts.dtype != cudnn.data_type.FP8_E4M3:
         return TRAIL
     if facts.has_sink:
@@ -1795,6 +1824,9 @@ def _place_sm90_f16(caps: Capabilities, facts) -> str:
             under_one_wave = launch.q_tiles * launch.heads_q * facts.b < (facts.device_sm_count or 0)
             if facts.d_qk == 64 or facts.s_q > 128 or not under_one_wave:
                 return TRAIL
+        return LEAD
+    if (facts.d_qk, facts.d_v) == (576, 512) and sm90_wide_head_mismatch(facts) is None:
+        # Paged MLA decode on engine 20540: 3-120x faster than the backend (study sm90_mla_decode_20261201).
         return LEAD
     # Measured only dense, exact d512 without a sink (a window only inside _d512_swa); everything else, paged KV included
     # (unmeasured since the row admits it), stays backend-first.
