@@ -1092,41 +1092,44 @@ _DIMS = ((64, 64), (128, 128), (192, 128), (256, 256), (512, 512), (576, 512))
 _HEADS = ((8, 1), (32, 8), (64, 8), (16, 16), (40, 8), (128, 1))
 
 
-def _planned_split_chains(n, seed=0):
-    """``n`` shapes, each a list of (facts, engine id, knobs) over doubling KV lengths (None where no FROST plan is proposed)."""
-    import random
+def _bf16_facts(cc, sm, b, hq, hkv, s_q, s_kv, dqk, dv, window=None, sink=False, paged=False):
+    """Facts of a BSHD bf16 graph (a page-64 pool when ``paged``); decode (S_q 1) without a window carries no mask."""
     from types import SimpleNamespace
 
     import cudnn
-    from cudnn.engines.manifest import MANIFEST
-    from cudnn.sdpa.fwd import heuristics
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
-
     def tensor(dims):
-        b, h, s, d = dims
+        _, h, s, d = dims
         return SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: (s * h * d, d, h * d, 1), get_data_type=lambda: cudnn.data_type.BFLOAT16)
+
+    band = s_q > 1 or window is not None
+    return SdpaGraphFacts(
+        b=b, h_q=hq, h_kv=hkv, s_q=s_q, s_kv=s_kv, d_qk=dqk, d_v=dv, dtype=cudnn.data_type.BFLOAT16, causal=band, bottom_right=band,
+        window_left=window, has_sink=sink, has_paged_kv=paged, page_size=64 if paged else 0, padded=paged, device_cc=cc, device_sm_count=sm,
+        q_t=tensor((b, hq, s_q, dqk)), o_t=tensor((b, hq, s_q, dv)),
+        k_t=tensor((1, hkv, 64, dqk) if paged else (b, hkv, s_kv, dqk)), v_t=tensor((1, hkv, 64, dv) if paged else (b, hkv, s_kv, dv)),
+    )  # fmt: skip
+
+
+def _first_plan(f):
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics
+
+    plans = heuristics.recommend("A", f, next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids())
+    return (f, plans[0].engine_id, plans[0].knobs) if plans else None
+
+
+def _planned_split_chains(n, seed=0):
+    """``n`` shapes, each a list of (facts, engine id, knobs) over doubling KV lengths (None where no FROST plan is proposed)."""
+    import random
 
     rng = random.Random(seed)
     for _ in range(n):
         (cc, sm), (dqk, dv), (hq, hkv) = rng.choice(_PARTS), rng.choice(_DIMS), rng.choice(_HEADS)
         b, s_q, paged = rng.choice((1, 2, 8, 32)), rng.choice((1, 2, 4, 8, 16, 64, 512)), rng.random() < 0.5
         window, sink = rng.choice((None, None, 128)), rng.random() < 0.2
-        chain = []
-        for s_kv in (1 << e for e in range(10, 18)):
-            if s_kv < s_q:
-                continue
-            band = s_q > 1 or window is not None
-            f = SdpaGraphFacts(
-                b=b, h_q=hq, h_kv=hkv, s_q=s_q, s_kv=s_kv, d_qk=dqk, d_v=dv, dtype=cudnn.data_type.BFLOAT16, causal=band, bottom_right=band,
-                window_left=window, has_sink=sink, has_paged_kv=paged, page_size=64 if paged else 0, padded=paged, device_cc=cc, device_sm_count=sm,
-                q_t=tensor((b, hq, s_q, dqk)), o_t=tensor((b, hq, s_q, dv)),
-                k_t=tensor((1, hkv, 64, dqk) if paged else (b, hkv, s_kv, dqk)), v_t=tensor((1, hkv, 64, dv) if paged else (b, hkv, s_kv, dv)),
-            )  # fmt: skip
-            plans = heuristics.recommend("A", f, offered)
-            chain.append((f, plans[0].engine_id, plans[0].knobs) if plans else None)
-        yield chain
+        yield [_first_plan(_bf16_facts(cc, sm, b, hq, hkv, s_q, s_kv, dqk, dv, window, sink, paged)) for s_kv in (1 << e for e in range(10, 18)) if s_kv >= s_q]
 
 
 def _any_dsl(mp):
@@ -1160,6 +1163,18 @@ def test_planned_split_is_admissible_and_gives_every_split_kv(_chains):
             assert 1 <= split <= -(-f.s_kv // (knobs.tile_n or 128)), (f, knobs)
             checked += 1
     assert checked > 100
+    planned = {(f.device_cc, f.device_sm_count) for chain in _chains for f, _, _ in filter(None, chain)}
+    assert planned == set(_PARTS)  # every sampled part keeps a FROST plan somewhere in the sweep
+
+
+@pytest.mark.parametrize("cc, sm", _PARTS, ids=[f"cc{cc[0]}{cc[1]}" for cc, _ in _PARTS])
+def test_an_underfilled_long_cache_decode_splits(cc, sm, monkeypatch):
+    """Positive control: one bf16 d128 GQA 32/8 decode row (8 CTAs) over a 64k cache has a FROST plan on every part and
+    splits its KV. The split count is the chooser's own."""
+    _any_dsl(monkeypatch)
+    planned = _first_plan(_bf16_facts(cc, sm, b=1, hq=32, hkv=8, s_q=1, s_kv=65536, dqk=128, dv=128))
+    assert planned is not None
+    assert (planned[2].split_kv or 1) > 1, planned[2]
 
 
 def test_planned_split_never_falls_as_the_kv_grows(_chains):
