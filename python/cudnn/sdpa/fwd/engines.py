@@ -6169,6 +6169,7 @@ def _sm90_specs():
         tile_ms=frozenset({64, 128}),
         tile_ns=frozenset({64, 128}),
         bias=False,
+        zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
     )
     specs.append(
