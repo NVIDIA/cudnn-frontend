@@ -298,7 +298,7 @@ _SM80_PAGED_DECODE_MAX_S_Q = 8
 _SM90_SPLIT_KV_CTA_COST = 16.0
 _SM90_SPLIT_KV_COMBINE_COST = 0.0
 _SM90_SPLIT_KV_COMBINE_FLOOR = 0.2
-_SM90_DECODE_SPLIT_D_SHAPES = frozenset({(128, 128), (192, 128), (192, 192), (256, 256)})
+_SM90_DECODE_SPLIT_D_SHAPES = frozenset({(64, 64), (128, 128), (192, 128), (192, 192), (256, 256)})
 # SM80 half d256 decode on the short-d256 tile (64-row Q tile, 32-key KV tiles), paged at S_q <= 16 and dense single-row: the wave
 # model mis-splits it in both directions, so it takes a direct rule (_sm80_d256_decode_split_choice): the largest power-of-two split
 # that keeps >= 8 KV tiles per split and <= 16 waves of CTAs. Dense S_q 2-16 keeps the shared model: its S_q 16 cells conflict with
@@ -2727,21 +2727,21 @@ SM107_WINDOW_SPLIT_MAX_UNITS = 96  # so does a launch of this many (Q tile, head
 SM107_WINDOW_SPLIT_CAP_FACTOR = 4  # elsewhere at most this many splits per window tile (power of two at or above)
 
 
-def _sm107_window_decode(caps: Capabilities, facts) -> bool:
-    """Rubin half sliding-window decode on a paged cache with padded Q, S_q <= 16: the domain of _sm107_window_split, the range
-    its study timed."""
+def _window_split_decode(caps: Capabilities, facts) -> bool:
+    """Half sliding-window decode, S_q <= 16, not THD, where _window_split caps the split: Rubin on a paged cache with padded Q, and
+    SM90 D64 on either layout. The ranges their studies timed (Rubin: sm107_swa_split_v2_20261118; SM90 D64:
+    sm90_d64_decode_pack_split_20261201)."""
     return (
-        caps.sm_lo == 107
+        (caps.sm_lo == 107 and facts.has_paged_kv or caps.sm_lo == 90 and (facts.d_qk, facts.d_v) == (64, 64))
         and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
         and not (facts.is_fp8 or facts.is_mxfp8)
         and facts.window_left is not None
-        and facts.has_paged_kv
         and not facts.thd
         and facts.s_q <= 16
     )
 
 
-def _sm107_window_split(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, split: int) -> int:
+def _window_split(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, split: int) -> int:
     """The shared model counts the whole cache, but the Rubin kernels cut only the clipped window into SPLIT_KV chunks, and any split
     costs a fixed 1.3-1.8x at the low end (split 2 never led). Over a narrow window or a wide grid the unsplit kernel leads; elsewhere
     the model's split leads up to a few chunks per window tile (study sm107_swa_split_v2_20261118: 128-key windows ran unsplit at
@@ -2768,7 +2768,7 @@ def _sm90_decode_split(caps: Capabilities, facts) -> bool:
         and not (facts.is_fp8 or facts.is_mxfp8)
         and facts.window_left is None
         and (facts.causal or facts.s_q == 1)
-        and not facts.has_sink
+        and (not facts.has_sink or (facts.d_qk, facts.d_v) == (64, 64))
         and not facts.thd
         and facts.s_q <= 16
         and (facts.d_qk, facts.d_v) in _SM90_DECODE_SPLIT_D_SHAPES
@@ -2945,9 +2945,12 @@ def _split_points(
                     )
                 )
                 or facts.has_epilogue_gate
-                or caps.sm_lo not in (80, 100, 107, 120)
-                # cc 10.7: a window already bounds the KV walk, and the split's combine measured slower there (sink-split study 2026-11-01)
-                or (caps.sm_lo == 107 and facts.window_left is not None)
+                or caps.sm_lo not in (80, 90, 100, 107, 120)
+                # SM90: the sink folds into the combine on the D64 three-WG body only (#2976)
+                or (caps.sm_lo == 90 and (facts.d_qk, facts.d_v) != (64, 64))
+                # cc 10.7 / 9.0: a window already bounds the KV walk, and the split's combine measured slower there (sink-split study
+                # 2026-11-01; SM90 D64: sm90_d64_decode_pack_split_20261201)
+                or (caps.sm_lo in (90, 107) and facts.window_left is not None)
                 # SM80: windowed sink splits are unmeasured (sm80_sink_split_20261128 timed the whole cache)
                 or (caps.sm_lo == 80 and facts.window_left is not None)
             )
@@ -3082,8 +3085,8 @@ def _split_points(
     split = _sm80_d256_decode_split_choice(facts, tile_m, tile_n, pack_g, sm_count) if _sm80_d256_decode_split(caps, facts, tile_m) else _choose(physical=True)
     if _sm80_window_decode(caps, facts):
         split = min(split, _sm80_window_split_cap(facts, tile_m, tile_n, pack_g))
-    if _sm107_window_decode(caps, facts):
-        split = _sm107_window_split(caps, facts, tile_m, tile_n, cga, pack_g, split)
+    if _window_split_decode(caps, facts):
+        split = _window_split(caps, facts, tile_m, tile_n, cga, pack_g, split)
     if split > 1 and _sm100_fp8_window_unsplit(caps, facts, tile_m, tile_n, cga, pack_g):
         split = 1
     if _sm100_f16(caps, facts) and cga_ctas(_selected_d_shape(caps, facts)[0], cga) != (cga or 1):
@@ -4056,7 +4059,7 @@ def select_sm90_geometry(facts, knobs):
     from .kernels.sm90.f16_three_wg import contract as three_wg
     from .kernels.sm90.d128_f16_multi_q import contract as d128
 
-    if native.in_domain(facts):
+    if native.in_domain(facts) and not (knobs.pack_gqa or (knobs.split_kv or 1) > 1) and native.declaration_mismatch(facts) is None:
         return native.Geometry()
     return d128.Geometry() if 128 in (knobs.tile_m, knobs.tile_n) else three_wg.Geometry()
 

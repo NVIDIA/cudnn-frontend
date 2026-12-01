@@ -2046,8 +2046,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         reason = _sm120_quant_general_mismatch(capabilities.implementation, facts, knobs)
         if reason is not None:
             return reason
-    if capabilities.sm_lo == 90 and not capabilities.implementation and _sm90_d64_owner.in_domain(facts):
-        # The historical policy selects the one-WG body for nonpaged D64.
+    if capabilities.sm_lo == 90 and not capabilities.implementation and _sm90_d64_owner.in_domain(facts) and not _sm90_three_wg_owner.in_domain(facts):
+        # Nonpaged D64 without a sink or a window has only the one-WG body.
         why = _sm90_d64_owner.declaration_mismatch(facts)
         if why is not None:
             return why
@@ -6025,7 +6025,7 @@ def _sm90_spec() -> EngineSpec:
             thd=True,
             cu_seq_len=True,
             split_kv_supported=True,
-            split_d_shapes=packed_split_shapes,
+            split_d_shapes=packed_split_shapes | {(64, 64)},
             skv_tile=0,
             layouts=frozenset({"bshd", "dense_flex"}),
             sched_policies=frozenset({SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2}),
@@ -6038,7 +6038,7 @@ def _sm90_spec() -> EngineSpec:
             cgas=frozenset({1}),
             pack_gqas=frozenset({False, True}),
             pack_gqa_partial_d_shapes=packed_split_shapes,
-            pack_gqa_d_shapes=packed_split_shapes,
+            pack_gqa_d_shapes=packed_split_shapes | {(64, 64)},
             softmax_precisions=frozenset({cudnn.data_type.FLOAT}),
             # Additive bias: mismatch's SM90 bias block keeps it dense, nonpaged, unsplit and unpacked; the D64 row
             # below clears it and the D128 row keeps it in the Q/K/V dtype.
