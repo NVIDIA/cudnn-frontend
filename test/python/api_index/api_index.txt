@@ -915,6 +915,7 @@ cudnn.gemm.cutedsl.grouped.GroupedGemmWgradSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmWgradSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmWgradSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmWgradSm100.execute
+cudnn.gemm.cutedsl.grouped.INT64_OFFSETS
 cudnn.gemm.cutedsl.grouped.PreparedGroupedGemm
 cudnn.gemm.cutedsl.grouped.PreparedGroupedGemm.allocate_outputs
 cudnn.gemm.cutedsl.grouped.PreparedGroupedGemm.check_call
