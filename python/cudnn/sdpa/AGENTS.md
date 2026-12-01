@@ -266,7 +266,9 @@ from whatever GPU you have.**
   committed chooser on fresh cases) before commit.
 - Keep refinements local; an unqualified new class gets no entry. Check both sides of the first tile boundary
   (`test_sm120_short_square_class_keeps_default_and_long_square_leads`).
-- Test ownership via `class_key` and the matched entry's `study`. Square causal canonicalizes to bottom-right; use
+- Test an entry by its effect, not a pinned verdict: add its study's cells to the near-best fixture
+  (`benchmark/placement_gen/near_best_cells.py`) and run `test_placement_near_best.py -m L1`. Hand-written placement tests
+  assert machinery (keys, transfers, fallbacks) on synthetic entries. Square causal canonicalizes to bottom-right; use
   unequal Q/KV for top-left. Re-run placement tests on the develop integration when another study lands.
 - Default-placement tests under `test/python/sdpa/frost` unset `CUDNN_FRONTEND_ENABLE_FROST_ENGINES` in the test body
   (the autouse fixture sets it); record default and candidate plan identities (`test_sdpa_fwd_placement.py`).
