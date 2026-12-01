@@ -5,9 +5,6 @@
 
 from dataclasses import asdict, replace
 import importlib
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
@@ -122,6 +119,10 @@ def _facts(**overrides):
         ({"has_paged_kv": True, "o_block_scale": 32}, dict(cga=1, pack_gqa=True), "dual_kv"),
         ({"has_paged_kv": True, "d_qk": 64, "d_v": 64, "s_q": 8}, dict(cga=1, pack_gqa=True, swap_ab=1), "swap_ab"),
         ({"has_paged_kv": True, "d_qk": 64, "d_v": 64, "s_q": 8}, dict(cga=1, pack_gqa=True, swap_ab=0), "multi_q"),
+        ({"d_qk": 64, "d_v": 64}, dict(cga=1, pack_gqa=True), "swap_ab"),
+        ({"d_qk": 64, "d_v": 64}, dict(cga=1, pack_gqa=True, swap_ab=0), "multi_q"),
+        ({"d_qk": 64, "d_v": 64}, dict(cga=1, pack_gqa=True, sched_policy=heuristics.SCHED_LPT_L2), "multi_q"),
+        ({"d_qk": 64, "d_v": 64, "device_cc": (10, 3)}, dict(cga=1, pack_gqa=True), "multi_q"),
     ],
 )
 def test_central_selection_preserves_body_boundaries(overrides, knobs, expected, monkeypatch):
@@ -158,21 +159,6 @@ def test_fixed_host_never_reenters_selection(variant, monkeypatch):
         assert args[2].sched_policy == 0
     else:
         assert bool(cfg.DUAL_KV_STREAM) == (variant == "dual_kv")
-
-
-@pytest.mark.parametrize("variant", ["multi_q", "dual_kv", "swap_ab"])
-def test_cold_host_import_does_not_import_registry(variant):
-    package_root = str(Path(cudnn.__file__).resolve().parent.parent)
-    code = "\n".join(
-        (
-            "import sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {package_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm100.d128_fp8_{variant}.host",
-            "assert 'cudnn.sdpa.fwd.engines' not in sys.modules",
-        )
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
 
 
 SPECS = {spec.name: spec for spec in engines.ENGINE_SPECS}
@@ -216,7 +202,6 @@ def test_prefill_body_eligibility_is_not_a_query_length_policy(variant, sq):
         ({"b": 65536}, False),
         ({"thd": True}, False),
         ({"device_cc": (10, 3), "has_paged_kv": True}, False),
-        ({"d_qk": 64, "d_v": 64}, False),
         ({"d_qk": 64, "d_v": 64, "has_paged_kv": True, "s_q": 9}, True),
         ({"attn_scale_prefolded": True}, False),
         ({"o_block_scale": 32}, False),

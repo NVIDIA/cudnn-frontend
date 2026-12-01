@@ -93,6 +93,55 @@ def test_scalar_binding_precedence_and_capture(mode, serialized, constant):
         cudnn.destroy_handle(handle)
 
 
+def _without_runtime_scalar_uids(payload):
+    """The same UBJSON payload as written before runtime_scalar_uids existed."""
+    key = b"runtime_scalar_uids"
+    marker = b"i" + bytes([len(key)]) + key + b"["
+    assert payload.count(marker) == 1
+    start = payload.index(marker)
+    end = start + len(marker)
+    widths = {ord("i"): 1, ord("U"): 1, ord("I"): 2, ord("l"): 4, ord("L"): 8}
+    while payload[end] != ord("]"):
+        end += 1 + widths[payload[end]]
+    return payload[:start] + payload[end + 1 :]
+
+
+@pytest.mark.parametrize("mode", ["raw", "mapping", "ordered"])
+def test_payload_without_scalar_ownership_rejects_a_scalar_binding(mode):
+    raw = mode == "raw"
+    g, x_uid, alpha_uid, y_uid = _graph(raw, False)
+    g.build_plan_at_index(0)
+    payload = _without_runtime_scalar_uids(bytes(g.serialize(as_bytes=True)))
+    handle = cudnn.create_handle()
+    try:
+        g = (cudnn._pybind_module.backend_graph if raw else cudnn.pygraph)()
+        g.deserialize(handle.backend_handle if raw else handle, payload, enforce_precompiled=True)
+        x = torch.arange(256, device="cuda", dtype=torch.float32).reshape(1, 16, 1, 16).contiguous(memory_format=torch.channels_last)
+        y = torch.empty_like(x)
+        workspace = torch.empty(max(1, g.get_workspace_size_plan_at_index(0)), device="cuda", dtype=torch.uint8)
+        cudnn.set_stream(handle, torch.cuda.current_stream().cuda_stream)
+
+        def execute(pack):
+            if raw:
+                g._execute_plan_at_index({uid: value.data_ptr() for uid, value in pack.items()}, workspace.data_ptr(), 0, handle.backend_handle)
+            elif mode == "ordered":
+                g.execute_plan_at_index(tuple(pack.values()), workspace, index=0, tensor_uids=tuple(pack), handle=handle)
+            else:
+                g.execute_plan_at_index(pack, workspace, index=0, handle=handle)
+
+        y.fill_(float("nan"))
+        execute({x_uid: x, y_uid: y})
+        torch.testing.assert_close(y, x * 2, rtol=0, atol=0)
+        # Older payloads do not say whether alpha was declared by the caller or by a node.
+        with pytest.raises(Exception, match="runtime_scalar_uids"):
+            execute({x_uid: x, y_uid: y, alpha_uid: torch.tensor([3.0], dtype=torch.float32)})
+        # Re-serializing must not turn unknown ownership into "graph-owned".
+        if not raw:
+            assert b"runtime_scalar_uids" not in bytes(g.serialize(as_bytes=True))
+    finally:
+        cudnn.destroy_handle(handle)
+
+
 @pytest.mark.parametrize(
     "code,bits,payload",
     [
@@ -114,6 +163,58 @@ def test_scalar_default_payload_preserves_width_and_bits(code, bits, payload):
     assert pack.first_unfilled() == -1
     assert ctypes.string_at(pack.pointer(0), bits // 8) == payload
     assert tuple(pack.dtype(0)) == (code, bits)
+
+
+def _sdpa_graph(handle):
+    g = cudnn.pygraph(
+        io_data_type=cudnn.data_type.HALF,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        handle=handle,
+    )
+    q = g.tensor(dim=[1, 1, 128, 64], stride=[8192, 8192, 64, 1], data_type=cudnn.data_type.HALF).set_uid(1)
+    k = g.tensor(dim=[1, 1, 128, 64], stride=[8192, 8192, 64, 1], data_type=cudnn.data_type.HALF).set_uid(2)
+    v = g.tensor(dim=[1, 1, 128, 64], stride=[8192, 8192, 64, 1], data_type=cudnn.data_type.HALF).set_uid(3)
+    # A float attn_scale becomes a node-internal scalar; assign_uids() gives it uid 4.
+    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, generate_stats=False, attn_scale=0.125)
+    o.set_output(True).set_uid(5).set_dim([1, 1, 128, 64]).set_stride([8192, 8192, 64, 1])
+    try:
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        g.check_support()
+        g.build_plans()
+    except cudnn.cudnnGraphNotSupportedError as e:
+        pytest.skip(f"SDPA forward unsupported here: {e}")
+    return g
+
+
+@pytest.mark.parametrize("mode", ["mapping", "ordered"])
+@pytest.mark.parametrize("serialized", [False, True], ids=["fresh", "serialized"])
+def test_node_internal_scalar_ignores_a_stray_caller_key(mode, serialized):
+    handle = cudnn.create_handle()
+    try:
+        g = _sdpa_graph(handle)
+        if serialized:
+            payload = g.serialize(as_bytes=True)
+            g = cudnn.pygraph()
+            g.deserialize(handle, payload, enforce_precompiled=True)
+        q, k, v = (torch.randn(1, 1, 128, 64, device="cuda", dtype=torch.float16) for _ in range(3))
+        o = torch.empty_like(q)
+        workspace = torch.empty(max(1, g.get_workspace_size()), device="cuda", dtype=torch.uint8)
+        # uid 4 is not a tensor the caller declared. A device buffer under it, as a harness
+        # binding a tensor this graph lacks would pass, must not replace the host scale.
+        pack = {1: q, 2: k, 3: v, 5: o, 4: torch.empty(1024, device="cuda", dtype=torch.float16)}
+        cudnn.set_stream(handle, torch.cuda.current_stream().cuda_stream)
+        if mode == "ordered":
+            g.execute(tuple(pack.values()), workspace, handle=handle, tensor_uids=tuple(pack))
+        else:
+            g.execute(pack, workspace, handle=handle)
+        torch.cuda.synchronize()
+        reference = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), scale=0.125)
+        torch.testing.assert_close(o.float(), reference, rtol=2e-3, atol=2e-3)
+    finally:
+        cudnn.destroy_handle(handle)
 
 
 def test_unread_scalar_override_is_not_replaced_with_default():

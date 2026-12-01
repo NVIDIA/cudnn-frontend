@@ -63,13 +63,17 @@ def test_paged_thd_origins_rebind_and_capture(
     heads_override=None,
     q_bound=None,
     batch_override=None,
+    allow_sm90=False,
+    overflow=None,
+    stale_tail=False,
 ):
     import cudnn
     import torch
     from cudnn.engines.manifest import family_for
     from cudnn.frost.buffers import cutedsl_arch_requirement_error
 
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+    hopper = allow_sm90 and torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+    if not hopper and (not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))):
         pytest.skip("SM100/SM103/SM107 physical THD origin path")
     rubin = torch.cuda.get_device_capability() == (10, 7)
     if rubin and (reason := cutedsl_arch_requirement_error((10, 7))) is not None:
@@ -79,7 +83,7 @@ def test_paged_thd_origins_rebind_and_capture(
     if rubin and not ((native_rubin_shape and splits == 1) or native_rubin_split):
         pytest.skip("native SM107 paged origins: D64/D128 CGA1/2 or D192/V128 CGA2 unsplit, or D64 CGA1 split")
     engine = "sdpa_fwd_sm107_d128_multi_q" if rubin else "sdpa_fwd_prefill_sm100"
-    if dim != 64 and cga == 1 and splits == 1 and torch.cuda.get_device_capability() not in ((10, 0), (10, 7)):
+    if not hopper and dim != 64 and cga == 1 and splits == 1 and torch.cuda.get_device_capability() not in ((10, 0), (10, 7)):
         pytest.skip("CGA1 paged prefill is currently admitted on SM100/SM107")
     torch.manual_seed(261026737)
     d_qk, d_v = dim if isinstance(dim, tuple) else (dim, dim)
@@ -95,6 +99,8 @@ def test_paged_thd_origins_rebind_and_capture(
             if cga == 1 and (splits > 1 or single_q or (d_qk <= 64 and q_bound is not None and q_bound <= 128 and not pack_gqa))
             else "sdpa_fwd_sm100_d128_multi_q"
         )
+    if hopper:
+        engine = "sdpa_fwd_sm90_f16_three_wg"
     batch, heads, kv_heads, maximum, page, kv_max = (
         2,
         (24 if d_qk in (192, 576) else 16),
@@ -126,14 +132,20 @@ def test_paged_thd_origins_rebind_and_capture(
     def buffers(wide=False):
         q_capacity, o_capacity, stats_capacity = (640 if wide else 512), 640, 672
         pitch = d_qk + (16 if wide else 0)
+        backing_stats = torch.empty((stats_capacity, heads) if stats_layout == "token" else (heads, stats_capacity), device="cuda", dtype=torch.float32)
+        bound_stats = backing_stats
+        if overflow == "stats":
+            # ``overflow`` binds a 512-token view at the front of the allocation; the rest is a canary.
+            bound_stats = backing_stats[:512] if stats_layout == "token" else backing_stats.view(-1)[: heads * 512].view(heads, 512)
         result = {
             "q": torch.empty(q_capacity, heads, pitch, device="cuda", dtype=dtype)[..., :d_qk],
             "backing_o": torch.empty(o_capacity, heads, pitch, device="cuda", dtype=dtype),
-            "stats": torch.empty((stats_capacity, heads) if stats_layout == "token" else (heads, stats_capacity), device="cuda", dtype=torch.float32),
+            "backing_stats": backing_stats,
+            "stats": bound_stats,
             "ql": torch.empty(batch, 1, 1, 1, device="cuda", dtype=torch.int32),
             "kl": torch.empty(batch, 1, 1, 1, device="cuda", dtype=torch.int32),
         }
-        result["o"] = result["backing_o"][..., :d_v]
+        result["o"] = result["backing_o"][: 512 if overflow == "o" else o_capacity, :, :d_v]
         if sink is not None:
             result["sink"] = torch.full((1, heads, 1, 1), sink, device="cuda", dtype=torch.float32)
         if pool_layout != "mixed":
@@ -172,6 +184,9 @@ def test_paged_thd_origins_rebind_and_capture(
             "stats": [shift + (32 if shift else 0), 320 + shift + (64 if shift else 0)],
         }
         starts = {name: rows[:batch] for name, rows in starts.items()}
+        if overflow is not None and ql[-1]:
+            # A stale origin: the last sequence starts inside the bound view and runs past its end.
+            starts[overflow][-1] = 512 - ql[-1] // 2
         for name, lengths in (("ql", ql), ("kl", kl)):
             values[name].copy_(torch.tensor(lengths, device="cuda", dtype=torch.int32).view(batch, 1, 1, 1))
         for name in ("q", "o", "stats"):
@@ -206,6 +221,12 @@ def test_paged_thd_origins_rebind_and_capture(
                 factors = key_growth ** (torch.arange(kv_max, device="cuda") // 64)
                 keys = values["k"][pages].abs() * factors.view(pages_per_sequence, 1, page, 1)
                 values["k"][pages] = keys.to(kv_dtype)
+        if stale_tail:
+            # Stale pool rows past kv_len in each sequence's last live page.
+            for b, nk in enumerate(kl):
+                if nk % page:
+                    for name, table in (("k", "kt"), ("v", "vt")):
+                        values[name][int(values[table][b].flatten()[nk // page]), :, nk % page :] = float("nan")
         return ql, kl, starts
 
     first = buffers()
@@ -213,7 +234,7 @@ def test_paged_thd_origins_rebind_and_capture(
         io_data_type=io_type,
         intermediate_data_type=cudnn.data_type.FLOAT,
         compute_data_type=cudnn.data_type.FLOAT,
-        is_override_shape_enabled=True,
+        is_override_shape_enabled=not hopper,
     )
     nodes = {name: graph.tensor_like(first[name]) for name in graph_ports if name not in ("q", "o", "stats")}
     nodes["q"] = graph.tensor(dim=(batch, heads, maximum, d_qk), stride=(maximum * heads * d_qk, d_qk, heads * d_qk, 1), data_type=io_type)
@@ -247,7 +268,7 @@ def test_paged_thd_origins_rebind_and_capture(
     nodes["o"].set_output(True).set_dim((batch, heads, maximum, d_v)).set_stride((maximum * heads * d_qk, d_qk, heads * d_qk, 1)).set_ragged_offset(
         nodes["ro_o"]
     ).set_ragged_offset_multiplier(multipliers["o"])
-    stats_stride = (maximum * heads, 1, heads, 1) if stats_layout == "token" else (maximum, first["stats"].shape[1], 1, 1)
+    stats_stride = (maximum * heads, 1, heads, 1) if stats_layout == "token" else (maximum, first["stats"].stride(0), 1, 1)
     nodes["stats"].set_output(True).set_dim((batch, heads, maximum, 1)).set_stride(stats_stride).set_data_type(cudnn.data_type.FLOAT).set_ragged_offset(
         nodes["ro_stats"]
     )
@@ -278,7 +299,7 @@ def test_paged_thd_origins_rebind_and_capture(
     graph.check_support()
     graph.build_plans()
     assert graph.get_plan_name_at_index(graph._plan_index).startswith(engine)
-    if not rubin and (d_qk == 64 or (d_qk == 256 and splits > 1)):
+    if not rubin and not hopper and (d_qk == 64 or (d_qk == 256 and splits > 1)):
         plan = graph._compiled_plans[graph._plan_index]
         decode_tile = splits > 1 or (cga != 2 and not pack_gqa and maximum <= 128)
         expected_template = ("decode_d128_f16" if decode_tile else "prefill_d128_f16") if d_qk == 64 else "prefill_d256_f16"
@@ -312,7 +333,7 @@ def test_paged_thd_origins_rebind_and_capture(
 
     def poison(values):
         values["backing_o"].fill_(-17)
-        values["stats"].fill_(-29)
+        values["backing_stats"].fill_(-29)
         workspace.fill_(255)
 
     def check(values, state):
@@ -354,8 +375,9 @@ def test_paged_thd_origins_rebind_and_capture(
                 expected = (scores.softmax(-1)[..., :nk] @ v).transpose(0, 1)
                 expected_stats = scores.logsumexp(-1).T * (math.log2(math.e) if stats_layout == "head" else 1)
                 os, ss = starts["o"][b], starts["stats"][b]
-                torch.testing.assert_close(values["o"][os + lo : os + hi].double(), expected, atol=0.004, rtol=0.004)
-                torch.testing.assert_close(stats[ss + lo : ss + hi].double(), expected_stats, atol=0.0006, rtol=0)
+                o_rows, stats_rows = values["o"][os + lo : os + hi], stats[ss + lo : ss + hi]
+                torch.testing.assert_close(o_rows.double(), expected[: len(o_rows)], atol=0.004, rtol=0.004)
+                torch.testing.assert_close(stats_rows.double(), expected_stats[: len(stats_rows)], atol=0.0006, rtol=0)
             live_o[starts["o"][b] : starts["o"][b] + nq] = True
             live_stats[starts["stats"][b] : starts["stats"][b] + nq] = True
         if key_growth != 1.0 and any(nq and nk for nq, nk in zip(ql, kl)):
@@ -363,11 +385,14 @@ def test_paged_thd_origins_rebind_and_capture(
         assert torch.all(values["o"][~live_o] == -17)
         assert torch.all(stats[~live_stats] == -29)
         assert torch.all(values["backing_o"][..., d_v:] == -17)
+        assert torch.all(values["backing_o"][len(values["o"]) :] == -17)
+        assert torch.all(values["backing_stats"].view(-1)[values["stats"].numel() :] == -29)
         assert torch.isnan(values["k"][-1]).all() and torch.isnan(values["v"][-1]).all()
 
     captures = []
     try:
-        for values, shift in ((first, 0), (buffers(wide=True), 32)):
+        # SM90 plans take no execute-time stride overrides, so they bind the declared buffers only.
+        for values, shift in ((first, 0),) if hopper else ((first, 0), (buffers(wide=True), 32)):
             state = fill(values, shift)
             pack = {nodes[name]: values[name] for name in graph_ports}
             overrides = dict(
@@ -375,6 +400,8 @@ def test_paged_thd_origins_rebind_and_capture(
                 override_shapes=[nodes[name].get_dim() for name in ("q", "o")],
                 override_strides=[(maximum * values[name].stride(0), values[name].stride(1), values[name].stride(0), 1) for name in ("q", "o")],
             )
+            if hopper:
+                overrides = {}
             poison(values)
             torch.cuda.set_sync_debug_mode("error")
             try:
