@@ -345,10 +345,27 @@ def test_kernel_rejects_options(options, match):
 )
 def test_kernel_rejects_arguments_at_trace(signal_rows, variant, signal_dtype, caller_counter, match):
     problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=GROUPS, m=256, n=256)
-    signal = None if signal_dtype is None else torch.full((_entries(256),), -1, dtype=signal_dtype, device="cuda")
+    signal = None if signal_dtype is None else torch.full((_entries(signal_rows or 256),), -1, dtype=signal_dtype, device="cuda")
     counter = torch.zeros(1, dtype=torch.int32, device="cuda") if caller_counter else None
     with pytest.raises(ValueError, match=match):
         _Launch(_kernel(((128, 256), (1, 1)), signal_rows, variant), problem, signal, 1, counter)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "layout, match",
+    [("strided", "unit stride"), ("rank2", "rank-1"), ("short", "entries")],
+)
+def test_kernel_rejects_signal_layout_at_trace(layout, match):
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=GROUPS, m=256, n=256)
+    entries = _entries(256)
+    signal = {
+        "strided": lambda: torch.full((2 * entries,), -1, dtype=torch.int32, device="cuda")[::2],
+        "rank2": lambda: torch.full((entries, 1), -1, dtype=torch.int32, device="cuda"),
+        "short": lambda: torch.full((entries - 1,), -1, dtype=torch.int32, device="cuda"),
+    }[layout]()
+    with pytest.raises(ValueError, match=match):
+        _Launch(_kernel(((128, 256), (1, 1)), 256, "clc"), problem, signal, 1)
 
 
 @pytest.mark.L0

@@ -108,10 +108,11 @@ class MoEGroupedGemmWgradBF16Kernel:
         rows ``streaming_signal`` covers. The call must launch no helper kernel.
     :param streaming_signal_rows: Token rows each entry of ``streaming_signal`` covers, a multiple of the K tile (64 for
         16-bit inputs); 0 (default) for no signal.
-        With it, ``__call__`` takes ``streaming_signal``, int32 entries a producer sets to a value ``>= 0`` (with a
-        gpu-scope release) once token rows ``[i * streaming_signal_rows, (i + 1) * streaming_signal_rows)`` of
-        ``mat_a`` and ``mat_b`` are in memory; the caller resets them to -1. Before its first load of a tile, the TMA
-        warp waits until every entry covering the tile's expert rows is set.
+        With it, ``__call__`` takes ``streaming_signal``, a unit-stride rank-1 tensor of at least
+        ``ceil(tokens_sum / streaming_signal_rows)`` int32 entries (the caller checks a dynamic extent) a producer sets
+        to a value ``>= 0`` (with a gpu-scope release) once token rows ``[i * streaming_signal_rows, (i + 1) *
+        streaming_signal_rows)`` of ``mat_a`` and ``mat_b`` are in memory; the caller resets them to -1. Before its
+        first load of a tile, the TMA warp waits until every entry covering the tile's expert rows is set.
     """
 
     FIX_PAD_SIZE = 256
@@ -288,6 +289,21 @@ class MoEGroupedGemmWgradBF16Kernel:
             raise ValueError("scheduler_counter must have one element")
         return True
 
+    def _check_streaming_signal(self, streaming_signal, tokens_sum) -> None:
+        """Trace time: ``streaming_signal`` goes with ``streaming_signal_rows``, one int32 word per entry."""
+        if (streaming_signal is not None) != (self.streaming_signal_rows > 0):
+            raise ValueError("streaming_signal goes with streaming_signal_rows > 0")
+        if streaming_signal is None:
+            return
+        if streaming_signal.element_type != cutlass.Int32:
+            raise ValueError("streaming_signal must be int32")
+        # The wait reads entry i at word i.
+        if cute.rank(streaming_signal.layout) != 1 or not cute.is_static(streaming_signal.stride[0]) or streaming_signal.stride[0] != 1:
+            raise ValueError("streaming_signal must be a rank-1 tensor of unit stride")
+        entries = streaming_signal.shape[0]
+        if cute.is_static(entries) and cute.is_static(tokens_sum) and entries * self.streaming_signal_rows < tokens_sum:
+            raise ValueError(f"streaming_signal needs {-(-tokens_sum // self.streaming_signal_rows)} entries for {tokens_sum} token rows, got {entries}")
+
     @cute.jit
     def _claim_counter_ptr(self, workspace_ptr, scheduler_counter_ptr):
         """The counter the clusters claim from: the caller's, else the workspace's."""
@@ -415,10 +431,7 @@ class MoEGroupedGemmWgradBF16Kernel:
         streaming_signal: Optional[cute.Tensor] = None,  # streaming_signal_rows: int32 readiness entries
     ) -> None:
         self._caller_counter = self._check_scheduler_counter(scheduler_counter)
-        if cutlass.const_expr((streaming_signal is not None) != (self.streaming_signal_rows > 0)):
-            raise ValueError("streaming_signal goes with streaming_signal_rows > 0")
-        if cutlass.const_expr(streaming_signal is not None and streaming_signal.element_type != cutlass.Int32):
-            raise ValueError("streaming_signal must be int32")
+        self._check_streaming_signal(streaming_signal, mat_a.shape[1])
 
         # =================================================================
         # Step 1: Transform to GEMM domain (2Dx2D)
