@@ -128,6 +128,7 @@ from .kernels.sm100.d128_fp8_swap_ab import contract as _small_fp8_swap_ab
 from .kernels.sm100.d192_f16_multi_q import contract as _d192_half_multi_q
 from .kernels.sm100.d128_f16_single_q import contract as _half_single_q
 from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi_owner
+from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
 from .kernels.sm100.d64_f16_quadrant import contract as _half_quadrant
 
@@ -2638,7 +2639,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             if facts.batch_invariant
             else "a batch-invariant row serves only graphs that request the BATCH_INVARIANT numerical note"
         )
-    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_bi_owner, _sm100_bi_owner):
+    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):
         if capabilities.implementation == owner.NAME:
             reason = owner.mismatch(facts, knobs)
             if reason is not None:
@@ -3599,6 +3600,20 @@ def _sm100_d256_specs():
         # (d256_f16_swap_ab.contract.cluster_reduce_decline, read by mismatch()).
         cluster_reduces=frozenset({False, True}),
     )
+    # The swap-AB decode placement of the SM100 batch-invariant class: exact D128 over paged K/V, dense queries, at most
+    # eight live rows; _sm100_bi_swap_owner.mismatch holds the rest.
+    d128 = frozenset({(128, 128)})
+    bi_swap = replace(
+        swap_ab,
+        implementation=_sm100_bi_swap_owner.NAME,
+        d_shapes=d128,
+        paged_d_shapes=d128,
+        split_d_shapes=d128,
+        tile_ms=frozenset({16}),
+        cluster_reduces=frozenset({False}),
+        zero_scale=False,  # the class needs a positive scale
+        batch_invariant=True,
+    )
     return (
         EngineSpec(
             _D256_LOOKAHEAD,
@@ -3607,6 +3622,7 @@ def _sm100_d256_specs():
             packed_hn_stats_override=lookahead_host.PACKED_HN_STATS_OVERRIDE,
         ),
         EngineSpec(_D256_SWAP_AB, swap_ab, lower_swap_ab),
+        EngineSpec(_sm100_bi_swap_owner.NAME, bi_swap, partial(_sm100_bi_swap_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs)),
     )
 
 

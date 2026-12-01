@@ -66,6 +66,12 @@ class CfgD256Decode:
     TOTAL_WARPS: int = 6
     THREADS_PER_CTA: int = 6 * 32
 
+    # The SM100 batch-invariant class's decode placement (TemplateParams.batch_invariant): BI = 1, the absolute chunk in
+    # tiles and the class's rescale threshold.
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_THRESHOLD: float = 0.0
+
 
 def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D256_DECODE_Q_TILES) -> None:
     """``q_tiles`` (appended): the tile widths the CALLING arch line compiles -- the Blackwell set by default; the
@@ -100,6 +106,17 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
     for ok, msg in checks:
         if not ok:
             raise ValueError(msg)
+
+
+def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
+    if not params.batch_invariant:
+        return {}
+    from cudnn.sdpa.fwd.config_common import rescale_threshold
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import CHUNK_TILES
+
+    if head_dim != 128 or params.decode_q_tile != 16 or not params.paged_kv or getattr(params, "decode_live_columns", 0) != 8:
+        raise ValueError("swap-AB batch-invariant: the D128 envelope, 16-row tile, eight live columns over paged K/V")
+    return dict(BI=1, BI_CHUNK_TILES=CHUNK_TILES, BI_THRESHOLD=rescale_threshold(params.dtype_qkv))
 
 
 def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D256_DECODE_Q_TILES) -> Tuple[CfgD256Decode, TmaIters]:
@@ -173,6 +190,7 @@ def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D25
         QH_PER_KH=int(params.qh_per_kh),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
+        **_bi_fields(params, decode_head_dim),
     )
     _validate_cfg_d256_decode(cfg, q_tiles)
     return cfg, _tma_iters(cfg)

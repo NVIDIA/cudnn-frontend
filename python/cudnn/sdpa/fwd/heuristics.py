@@ -4164,11 +4164,13 @@ def _recommend_batch_invariant(kind, facts, offered):
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
     from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+    from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap
 
     # Per class owner: (tile rows, tile keys, the split placement's domain).
     owners = {
         _sm90_bi.NAME: (_sm90_bi, 64, 64, _sm90_bi.split_domain),
         _sm100_bi.NAME: (_sm100_bi, 128, 128, _sm100_bi.split_domain),
+        _sm100_bi_swap.NAME: (_sm100_bi_swap, _sm100_bi_swap.QUERY_TILE, 128, _sm100_bi_swap.split_domain),
     }
     out = []
     for spec in ENGINE_SPECS:
@@ -4204,6 +4206,9 @@ def _recommend_batch_invariant(kind, facts, offered):
                     )
                     if mismatch(spec.capabilities, facts, knobs) is None:
                         out.append(PlanConfig(engine_id, knobs))
+    # A decode step the swap-AB placement serves leads with it: it exponentiates and merges only the live rows.
+    swap_id = offered.get(_sm100_bi_swap.NAME)
+    out.sort(key=lambda plan: plan.engine_id != swap_id)
     return out if kind == "A" else out[:1]
 
 

@@ -160,6 +160,7 @@ from cudnn.frost.tile_dsl.pointwise import (
     vec_zero_where_neg_inf,
 )
 from cudnn.frost.tile_dsl import fp_rn
+from cudnn.sdpa.fwd.kernels.sm100 import bi_arith
 from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
 from cudnn.frost.tile_dsl.mma import mma_ss, mma_ts_step
 from cudnn.frost.tile_dsl.tma import (
@@ -1658,28 +1659,24 @@ def _softmax_kv_body_full(
 
     reg_S = RegTile(reg_S_vec, size=CFG.TILE_N)
     if cutlass.const_expr(BI):
-        current_max = fp_rn.mul(current_max_unscaled, scale_log2)
-        update_cond = fp_rn.add(current_max, -total_max) > RESCALE_THRESHOLD
+        total_max, total_max_safe, alpha = bi_arith.tile_step(total_max, total_max_safe, current_max_unscaled, scale_log2, RESCALE_THRESHOLD)
     else:
         current_max = current_max_unscaled * scale_log2  # -inf when the whole iteration is masked
         # Online softmax with RESCALE_THRESHOLD skip (see d128_f16_multi_q/kernel.py).
         update_cond = (current_max - total_max) > RESCALE_THRESHOLD
-    total_max = cutlass.Float32(
-        arith.select(
-            update_cond.ir_value(),
-            current_max.ir_value(),
-            total_max.ir_value(),
+        total_max = cutlass.Float32(
+            arith.select(
+                update_cond.ir_value(),
+                current_max.ir_value(),
+                total_max.ir_value(),
+            )
         )
-    )
-    new_total_max_safe = row_max_for_exp2(total_max)
-    if cutlass.const_expr(BI):
-        alpha = fp_rn.ex2(cute.math.min(fp_rn.add(total_max_safe, -new_total_max_safe), cutlass.Float32(0.0)))
-    else:
+        new_total_max_safe = row_max_for_exp2(total_max)
         alpha = cute.math.exp2(
             cute.math.min(total_max_safe - new_total_max_safe, cutlass.Float32(0.0)),
             fastmath=True,
         )
-    total_max_safe = new_total_max_safe
+        total_max_safe = new_total_max_safe
 
     if cutlass.const_expr(CFG.PACK_GQA):
         alpha_lane = cute.arch.thread_idx()[0] - cutlass.Int32(CFG.SOFTMAX_WG0_BASE * 32)
@@ -2398,13 +2395,7 @@ def _bi_merge(acc, big_m, big_l, chunk_m, chunk_l, o_base):
     The class's merge, in the ordered fixup's exact forms (``sm90/f16_three_wg/bi_fixup.py``): ``top = max(M, m)``,
     ``a1 = ex2(M - top)`` (0 while the row is empty), ``a2 = ex2(m - top)`` (0 for an empty chunk),
     ``L = fma(l, a2, L * a1)``, ``acc = fma(O, a2, acc * a1)``. Returns ``(top, L)``."""
-    neg_inf, zero = cutlass.Float32(float("-inf")), cutlass.Float32(0.0)
-    top = cute.arch.fmax(big_m, chunk_m)
-    a1, a2 = zero, zero
-    if big_m != neg_inf:
-        a1 = fp_rn.ex2(fp_rn.add(big_m, -top))
-    if chunk_m != neg_inf:
-        a2 = fp_rn.ex2(fp_rn.add(chunk_m, -top))
+    top, a1, a2 = bi_arith.merge_coeffs(big_m, chunk_m)
     big_l = fp_rn.fma(chunk_l, a2, fp_rn.mul(big_l, a1))
     a1_pair = cutlass.Vector.from_elements((a1, a1), cutlass.Float32)
     a2_pair = cutlass.Vector.from_elements((a2, a2), cutlass.Float32)
@@ -2418,33 +2409,6 @@ def _bi_merge(acc, big_m, big_l, chunk_m, chunk_l, o_base):
             new = vec_fma_vec_pair(cutlass.Vector.from_elements((o[2 * i], o[2 * i + 1]), cutlass.Float32), a2_pair, prev)
             acc[k], acc[k + 1] = new[0], new[1]
     return top, big_l
-
-
-@cute.jit
-def _bi_finalize(big_m, big_l, sink_logit):
-    """The class's row finish, in the fixup's forms: ``inv = rcp(L)`` and ``lse2 = M + lg2(L)`` (an empty row: 0 and -inf);
-    a sink is one more merge with a virtual key of logit ``sink`` (natural units) and no value. Returns ``(inv, lse)`` with
-    the Stats in the plan's base."""
-    zero = cutlass.Float32(0.0)
-    inv, lse2 = zero, cutlass.Float32(float("-inf"))
-    if cutlass.const_expr(sink_logit is None):
-        if big_l > zero:
-            inv = fp_rn.rcp(big_l)
-            lse2 = fp_rn.add(big_m, fp_rn.lg2(big_l))
-    else:
-        s2 = fp_rn.mul(sink_logit, cutlass.Float32(1.4426950408889634))
-        sink_top = s2
-        sink_a = zero
-        if big_l > zero:
-            sink_top = cute.arch.fmax(big_m, s2)
-            sink_a = fp_rn.ex2(fp_rn.add(big_m, -sink_top))
-        mass = fp_rn.fma(big_l, sink_a, fp_rn.ex2(fp_rn.add(s2, -sink_top)))
-        inv = fp_rn.mul(sink_a, fp_rn.rcp(mass))
-        lse2 = fp_rn.add(sink_top, fp_rn.lg2(mass))
-    lse = lse2
-    if cutlass.const_expr(not CFG.STATS_LOG2):
-        lse = fp_rn.mul(lse2, cutlass.Float32(0.6931471805599453))
-    return inv, lse
 
 
 @cute.jit
@@ -2662,7 +2626,7 @@ def _correction_warp_group(
                 # Fold the last chunk in, on every lane: tcgen05.ld needs the warp converged, and a row with no earlier chunk
                 # merges with the init state, which gives its own chunk up to the sign of zero (erased by the + 0 below).
                 fin_m, fin_l = _bi_merge(bi_acc, bi_m, bi_l, bi_last_m, total_sum, o_base_epi)
-                inv_bi, lse_val = _bi_finalize(fin_m, fin_l, bi_sink)
+                inv_bi, lse_val = bi_arith.finalize(fin_m, fin_l, bi_sink, CFG.STATS_LOG2)
                 if row_trim:
                     inv_bi = cutlass.Float32(0.0)
                     lse_val = cutlass.Float32(float("-inf"))
