@@ -4,10 +4,12 @@
 """Graphs, inputs and the exact CPU model for the batch-invariant RMSNorm tests."""
 
 import numpy as np
+import pytest
 import torch
 
 import cudnn
 from cudnn.norm.batch_invariant import RmsNormClass, class_for
+from cudnn.norm.batch_invariant._spec import GROUPS_PER_BLOCK
 
 TAGS = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
 EPS = 1e-6
@@ -30,6 +32,52 @@ def adversarial(rows, hidden, dtype, seed, device):
 def weight(hidden, dtype, seed, device):
     g = torch.Generator().manual_seed(seed)
     return (torch.rand(hidden, generator=g) * 1.5 + 0.25).to(dtype).to(device)
+
+
+# Classes a single CTA cannot hold, or a cluster may hold: blocks of the two-level fold, ragged and narrow granules, FP32.
+CLUSTER_CLASSES = [
+    pytest.param(65536, torch.bfloat16, id="bf16-h65536"),
+    pytest.param(65544, torch.bfloat16, id="bf16-h65544-ragged"),
+    pytest.param(65537, torch.bfloat16, id="bf16-h65537-2byte-granules"),
+    pytest.param(131072, torch.bfloat16, id="bf16-h131072-two-blocks"),
+    pytest.param(131072, torch.float32, id="fp32-h131072"),
+]
+
+
+def assert_placements(device, rows, hidden, dtype, choose_placements):
+    """Each placement ``choose_placements(class)`` returns, among those the device launches, computes the class: at its
+    scheduled grid, and at grids of 1 and 7 CTAs (or clusters) that make each walk many row groups."""
+    from determinism_utils import assert_bitwise
+
+    from cudnn.norm.batch_invariant._schedule import part_for
+    from cudnn.norm.batch_invariant.kernel import build as build_kernel
+
+    tag = TAGS[dtype]
+    x = adversarial(rows, hidden, dtype, 41, device)
+    w = weight(hidden, dtype, 42, device)
+    y_ref, rstd_ref = exact(x, w)
+    schedule, _ = build_kernel(rows, hidden, tag, tag, tag, True, device.index)
+    part, _ = part_for(device.index, schedule.cls)
+    placements = [k for k in choose_placements(schedule.cls) if k.cluster <= part.max_cluster]
+    assert len(placements) > 1
+    stream = torch.cuda.current_stream()
+    for knobs in placements:
+        sched, compiled = build_kernel(rows, hidden, tag, tag, tag, True, device.index, knobs)
+        for grid in (sched.grid, 1, 7):
+            y = torch.full_like(x, float("nan"))
+            rstd = torch.full((rows, 1), float("nan"), dtype=torch.float32, device=device)
+            compiled.execute(x.data_ptr(), w.data_ptr(), y.data_ptr(), rstd.data_ptr(), rows, hidden, hidden, EPS, grid, stream.cuda_stream)
+            assert_bitwise({"y": y, "rstd": rstd}, {"y": y_ref, "rstd": rstd_ref}, f"placement {knobs}, grid {grid}")
+
+
+def cluster_placements(cls):
+    """The first and last placement of each cluster size: different thread counts, staging and grids."""
+    from cudnn.norm.batch_invariant._knobs import knob_space
+
+    by_cluster = {}
+    for knobs in knob_space(cls):
+        by_cluster.setdefault(knobs.cluster, []).append(knobs)
+    return [k for ks in by_cluster.values() for k in dict.fromkeys((ks[0], ks[-1]))]
 
 
 def _packed(shape):
@@ -169,9 +217,14 @@ def sum_of_squares(cls: RmsNormClass, x: np.ndarray) -> np.ndarray:
     while offset < cls.group:
         acc = add_rn(acc, acc[:, lane ^ offset])
         offset *= 2
-    total = acc[:, 0]
-    for k in range(1, cls.groups):
-        total = add_rn(total, acc[:, k * cls.group])
+    sums = acc[:, :: cls.group]
+    total = None
+    for b in range(cls.blocks):
+        first = b * GROUPS_PER_BLOCK
+        block = sums[:, first]
+        for k in range(first + 1, min(first + GROUPS_PER_BLOCK, cls.groups)):
+            block = add_rn(block, sums[:, k])
+        total = block if total is None else add_rn(total, block)
     return total
 
 

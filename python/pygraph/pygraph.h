@@ -819,6 +819,9 @@ class PyGraph {
     get_variant_pack_scalar_defaults();
 
     std::vector<int64_t>
+    get_unrecorded_scalar_uids() const;
+
+    std::vector<int64_t>
     get_variant_pack_uids_sorted() {
         return graph->get_variant_pack_uids_sorted();
     }
