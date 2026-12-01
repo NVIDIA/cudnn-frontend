@@ -6,6 +6,8 @@
 NAME = "sdpa_fwd_sm107_d128_multi_q"
 TEMPLATE_NAME = "prefill_d128_f16"
 KERNEL_FILE = "sm107/d128_f16_multi_q/kernel.py"
+# PackGQA packs the whole group when it fits the 128-row tile; the last 128 % G rows stay dead.
+PACK_GQA_REQUIRES_DIVISIBLE = False
 
 
 def mismatch(facts, knobs):

@@ -4084,6 +4084,7 @@ def _correction_warp_group(
             # The dense-row store predicate: the OOB-row guard, AND each warp lane's liveness at TILE_M 64 (a dead lane aliases a live row).
             _row_store = ((q_row_global < seqlen_q) & lane_live) if _M64 else (q_row_global < seqlen_q)
             if cutlass.const_expr(LIVE_Q_ROWS < CFG.TILE_M):
+                # A dead row's row // G names the next tile's first token: it must not store anything.
                 _row_store = _row_store & (row_in_tile < cutlass.Int32(LIVE_Q_ROWS))
             _kv_empty = bounds.right <= bounds.left
             # A row with no live key inside a live tile -- bottom-right rows above the diagonal, a left band
@@ -4197,7 +4198,7 @@ def _correction_warp_group(
                             tmem_O_off,
                             inv_sum,
                             _kv_empty,
-                            q_row_global < seqlen_q,
+                            _row_store,
                             _partial_batch(batch_idx, split_idx, n_batch),
                             q_row_global,
                             row_head_idx,

@@ -3106,8 +3106,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             )
             self._value_error_if(
                 not pack_gqa_supported(
-                    int(h_qo), int(h_kv), partial=_partial, requires_divisible=not (self._device_cc == (10, 7) and self.flavor == (128, 128) and not self._fp8)
-                )  # F3K PROTOTYPE
+                    int(h_qo),
+                    int(h_kv),
+                    partial=_partial,
+                    requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", True),
+                )
                 and not (self._device_cc == (10, 7) and self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))),
                 f"PackGQA requires h_q/h_kv to {'share a factor with' if _partial else 'divide'} the kernel tile_m; got h_q/h_kv = {int(h_qo)}/{int(h_kv)}",
             )
@@ -5516,9 +5519,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 initial_limit = resident * numerator // denominator
                 pack_g = int(cfg.PACK_G) if cfg.PACK_GQA else 1
                 tile = int(self._k_mod.CGA_TILE_M)
-                if pack_g <= 0 or tile % pack_g or self.h_q % pack_g:
+                if pack_g <= 0 or self.h_q % pack_g:
                     raise ValueError("invalid THD packed initial-wave geometry")
-                geometry = (tile // pack_g, self.h_q // pack_g, initial_limit)
+                # A whole group that does not divide the tile leaves dead rows; the binder then bounds units unpacked.
+                geometry = (tile // pack_g, self.h_q // pack_g, initial_limit) if tile % pack_g == 0 else None
             units = env if env <= initial_limit else resident
             wave_envelope = env
             if (

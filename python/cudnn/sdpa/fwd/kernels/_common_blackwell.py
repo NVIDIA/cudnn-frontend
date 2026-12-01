@@ -1076,7 +1076,7 @@ def make_sdpa_helpers(
     # f16).  A Cfg without PACK_G packs the whole group.
     _pack_g = int(getattr(CFG, "PACK_G", 0)) or int(getattr(CFG, "QH_PER_KH", 1))
     _packed_heads_per_kv = max(1, int(getattr(CFG, "QH_PER_KH", 1)) // _pack_g) if CFG.PACK_GQA else 1
-    thd_token_tile_m = cga_tile_m // (_pack_g if CFG.PACK_GQA else 1)
+    thd_token_tile_m = q_tiles_live * (CFG.TILE_M // _pack_g) * _q_supers_per_cluster if CFG.PACK_GQA else cga_tile_m
 
     @cute.jit
     def _lpt_linear(block_id):
@@ -1185,8 +1185,8 @@ def make_sdpa_helpers(
 
     @cute.jit
     def _bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, qh_per_kh: int = 1):
-        # Token capacity of one CGA super-tile: TILES_Q * TILE_M rows hold
-        # rows / p tokens when packing (CFG.PACK_GQA; ``qh_per_kh`` is the
+        # Token capacity of one CGA super-tile: each of the TILES_Q tiles holds
+        # TILE_M // p tokens when packing (CFG.PACK_GQA; ``qh_per_kh`` is the
         # caller's packed group p = HEADS_PER_TILE), else one token per row.
         tokens_per_super = q_tiles_live * (CFG.TILE_M // qh_per_kh) if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
         cga_base_super = q_super_idx - cta_in_pair

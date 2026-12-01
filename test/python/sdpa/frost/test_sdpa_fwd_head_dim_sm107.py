@@ -405,15 +405,17 @@ def test_loader_binds_the_flavor_to_the_record():
 
 
 def test_expect_tx_is_the_full_box_and_every_box_is_the_tile():
-    """Static pin of the zero-fill contract (frost-tile-dsl.md s5: an overshooting TMA box delivers the FULL box's bytes): the aggregate boxes cover each tile, every
-    per-tile element count is a TILE product, every transaction byte count is that count x BPE x CTA_MMA, and no head-dim
+    """Static pin of the zero-fill contract (frost-tile-dsl.md s5: an overshooting TMA box delivers the FULL box's bytes): the aggregate boxes cover each tile's
+    live rows (all of them unless a packed group leaves a dead tail), every K/V element count is a TILE product, every transaction byte
+    count is the box volume x BPE x CTA_MMA, and no head-dim
     EXTENT (d_qk / d_v) reaches a byte count or a box -- the extents live in the descriptors only."""
     code = "\n".join(ln for ln in _KERNEL.read_text().splitlines() if not ln.lstrip().startswith("#"))
     for line in (
         "qBufferElems = CFG.TILE_M * CFG.TILE_K",
         "kBufferElems = CFG.TILE_N * CFG.TILE_K // CFG.CTA_MMA",
         "vBufferElems = CFG.TILE_O * CFG.TILE_N // CFG.CTA_MMA",
-        "qTmaTransactionBytes = qBufferElems * CFG.BPE * CFG.CTA_MMA",
+        "LIVE_Q_ROWS = TOKENS_PER_TILE * HEADS_PER_TILE",
+        "qTmaTransactionBytes = LIVE_Q_ROWS * CFG.TILE_K * CFG.BPE * CFG.CTA_MMA",
         "kTmaTransactionBytes = kBufferElems * CFG.BPE * CFG.CTA_MMA",
         "vTmaTransactionBytes = vBufferElems * CFG.BPE * CFG.CTA_MMA",
         "HEADS_PER_TILE = CFG.PACK_G if CFG.PACK_GQA else 1",
@@ -426,7 +428,7 @@ def test_expect_tx_is_the_full_box_and_every_box_is_the_tile():
         assert line in code, line
     # Evaluate the kernel's box expressions: packing trades token rows for
     # heads without changing the transfer volume or the unpacked geometry.
-    names = ("HEADS_PER_TILE", "TOKENS_PER_TILE", "qk_box_q", "vo_box_o")
+    names = ("HEADS_PER_TILE", "TOKENS_PER_TILE", "LIVE_Q_ROWS", "qk_box_q", "vo_box_o")
     expressions = {
         target.id: node.value
         for node in ast.walk(ast.parse(code))
@@ -434,13 +436,14 @@ def test_expect_tx_is_the_full_box_and_every_box_is_the_tile():
         for target in node.targets
         if isinstance(target, ast.Name) and target.id in names
     }
-    for packed, pack_g in ((False, 1), (True, 1), (True, 2), (True, 4), (True, 8), (True, 16)):
+    for packed, pack_g in ((False, 1), (True, 1), (True, 2), (True, 4), (True, 8), (True, 16), (True, 5), (True, 10), (True, 96)):
         for granularity in (16, 32, 64):
             env = dict(CFG=SimpleNamespace(TILE_M=128, PACK_GQA=packed, PACK_G=pack_g), TMA_QK_GRANU_ELEMS=granularity, _O_GRANU_ELEMS=granularity)
             for name in names:
                 env[name] = eval(compile(ast.Expression(expressions[name]), str(_KERNEL), "eval"), {"__builtins__": {}}, env)
+            assert env["LIVE_Q_ROWS"] == (128 if 128 % pack_g == 0 or not packed else 128 // pack_g * pack_g)
             for name in ("qk_box_q", "vo_box_o"):
-                assert math.prod(env[name]) == 128 * granularity, (packed, pack_g, name, env[name])
+                assert math.prod(env[name]) == env["LIVE_Q_ROWS"] * granularity, (packed, pack_g, name, env[name])
                 if not packed or pack_g == 1:
                     assert env[name] == (1, 128, 1, granularity)
     # Evaluate the source's page subdivision and byte-count expressions together.
