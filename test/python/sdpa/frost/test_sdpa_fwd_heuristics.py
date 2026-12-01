@@ -435,6 +435,54 @@ def _sm120_gqa6_facts(**over):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("row", sorted(_SM120_ROW_FACTS))
+def test_sm120_packs_a_gqa_ratio_the_tile_does_not_divide(row):
+    """Every SM120 template packs any GQA group up to the tile (the rows past (tile_m // G) * G are dead), at
+    D=128, 256 and 512, and declines a group past the tile. An unset tile_m is the adapter's own Q tile: 64 rows on
+    the D=512 templates, so 96 / 1 is declined there and 64 / 1 admitted. SM100/SM90 retain a divisor-based packing rule; SM80 packs consecutive query/head rows across tile boundaries.
+    """
+    from cudnn.sdpa.fwd.config_sm100 import pack_gqa_supported
+    from cudnn.sdpa.fwd.config_sm120 import tile_domain
+
+    caps = _sm120_spec(row).capabilities
+    quantized = bool(_SM120_ROW_FACTS[row])
+
+    def reason(tile, **over):
+        knobs = engines.SdpaFwdKnobs(sched_policy=SCHED_NATURAL, tile_m=tile[0], tile_n=tile[1], cga=1, pack_gqa=True, split_kv=1)
+        facts = _sm120_gqa6_facts(**_SM120_ROW_FACTS[row], **over)
+        return engines.mismatch(_sm120_owner_caps(facts.d_qk, facts.d_v, row, tile[0]), facts, knobs)
+
+    for d in (128, 256, 512):
+        for tile in sorted(tile_domain(d, d, quantized)):
+            assert reason(tile, d_qk=d, d_v=d) is None, (d, tile)
+            assert reason(tile, d_qk=d, d_v=d, h_q=20) is None, (d, tile)  # G = 5
+            refused = reason(tile, d_qk=d, d_v=d, h_q=2 * tile[0], h_kv=1)
+            if (d, d) in (caps.pack_gqa_partial_d_shapes or ()):
+                assert refused is None, (d, tile, refused)  # partial PackGQA packs a tile-sized subgroup
+            else:
+                assert refused is not None and f"does not pack at tile_m={tile[0]}" in refused, (d, tile, refused)
+
+    def unset(h_q, d):
+        facts = _sm120_gqa6_facts(**{**_SM120_ROW_FACTS[row], **dict(h_q=h_q, h_kv=1, d_qk=d, d_v=d)})
+        return engines.mismatch(_sm120_owner_caps(d, d, row), facts, engines.SdpaFwdKnobs(pack_gqa=True))
+
+    refused = unset(96, 512)
+    if engines.pack_gqa_partial(caps, _sm120_gqa6_facts(**{**_SM120_ROW_FACTS[row], **dict(h_q=96, h_kv=1, d_qk=512, d_v=512)})):
+        assert refused is None, refused  # partial PackGQA packs a 32-head subgroup of the 96
+    else:
+        assert refused is not None and "does not pack at tile_m=64" in refused, refused
+    assert unset(64, 512) is None
+    assert unset(96, 256) is None  # 128 rows below D=512
+    assert pack_gqa_supported(24, 4, 64, requires_divisible=False) and pack_gqa_supported(64, 1, 64, requires_divisible=False)
+    assert not pack_gqa_supported(128, 1, 64, requires_divisible=False) and not pack_gqa_supported(24, 5, 64, requires_divisible=False)
+    assert not pack_gqa_supported(24, 4, 64)  # the full-ratio contract the other rows keep
+    assert caps.pack_gqa_requires_divisible is False
+    for other in ("sdpa_fwd_prefill_sm100", "sdpa_fwd_sm90_f16_three_wg"):
+        assert _sm120_spec(other).capabilities.pack_gqa_requires_divisible, other
+    assert _sm120_spec("sdpa_fwd_prefill_sm80").capabilities.pack_gqa_requires_divisible is False
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("row", sorted(_SM120_ROW_FACTS))
 @pytest.mark.parametrize(
     "over",
     [
