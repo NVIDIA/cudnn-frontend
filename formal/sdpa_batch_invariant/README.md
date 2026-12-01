@@ -16,4 +16,4 @@ cd formal/sdpa_batch_invariant
 lake build && lake exe axioms
 ```
 
-A GitHub Actions job running the same commands on every change under `formal/` is proposed separately.
+`.github/workflows/lean.yml` runs the same commands on every change under `formal/`.
