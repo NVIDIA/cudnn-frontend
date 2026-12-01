@@ -19,6 +19,7 @@ Supports:
     - K-major or MN-major A and B
     - k_tile_cnt == 0 handling (zero output for empty experts)
     - Cooperative (both MMA warp groups on one tile) or pingpong (each MMA warp group owns alternate tiles)
+    - A producer's per-row readiness signal (streaming_signal_rows)
 
 Scheduler: moe_persistent_scheduler.py (scenario="2Dx2D", atomic_counter_claim=True)
 Extension: moe_sched_extension.py (WgradGemmSchedExtension)
@@ -44,8 +45,24 @@ from ..moe_persistent_scheduler import (
 )
 from ..moe_utils import MoEWeightMode, TensormapWorkspace, WGradInputOrder
 from ..moe_sched_extension import WgradGemmSchedExtension
+from ..moe_streaming_input_block_tile_scheduler import _spin_until_at_least
 from ..unfused.moe_grouped_gemm_sm90 import apply_schedule_override, pingpong_config_error
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
+
+#: ``pdl_mode`` values; the first is the default.
+PDL_MODES = ("wait_at_start", "trigger_then_wait_at_exit")
+
+
+@cute.jit
+def _wait_rows_ready(signal, row_begin, row_end, rows_per_entry: cutlass.Constexpr) -> None:
+    """From one warp, before its TMA loads of token rows ``[row_begin, row_end)``: wait until every ``signal`` entry
+    covering them is set (lane l takes entries l, l + 32, ...), then order the acquires before the async-proxy loads."""
+    first = row_begin // rows_per_entry
+    end = (row_end + rows_per_entry - 1) // rows_per_entry
+    for entry in cutlass.range(first + cute.arch.lane_idx(), end, cute.arch.WARP_SIZE, unroll=1):
+        _spin_until_at_least(signal + entry, cutlass.Int32(0))
+    cute.arch.sync_warp()
+    cute.arch.fence_proxy("async.global")
 
 
 def use_pingpong(n: int, mma_tiler_mn: Optional[Tuple[int, int]], cluster_shape_mn: Optional[Tuple[int, int]]) -> bool:
@@ -80,6 +97,18 @@ class MoEGroupedGemmWgradBF16KernelSm90:
     :param atomic_counter_claim: SM90 has no cluster launch control, so its persistent clusters always claim output
         tiles from an int32 counter: the workspace's, which the helper kernel resets before every launch, or a caller's
         ``scheduler_counter``. Taken so both kernels take the same arguments; ``scheduler_counter`` requires it.
+    :param pdl_mode: Where the kernel waits for the grid before it on the stream. ``"wait_at_start"`` (default) is the
+        ``use_pdl`` wait above. ``"trigger_then_wait_at_exit"`` (needs ``use_pdl``, no
+        ``launch_pdl_dependents_at_entry``) lets the kernel's own dependent launch at entry and waits at exit, so the
+        GEMM runs beside that grid: the caller guarantees that grid writes no input of this GEMM, other than the token
+        rows ``streaming_signal`` covers. The call must launch no helper kernel (it needs a caller's
+        ``scheduler_counter``).
+    :param streaming_signal_rows: Token rows each entry of ``streaming_signal`` covers, a multiple of the K tile (64 for
+        16-bit inputs); 0 (default) for no signal.
+        With it, ``__call__`` takes ``streaming_signal``, int32 entries a producer sets to a value ``>= 0`` (with a
+        gpu-scope release) once token rows ``[i * streaming_signal_rows, (i + 1) * streaming_signal_rows)`` of
+        ``mat_a`` and ``mat_b`` are in memory; the caller resets them to -1. Before its first load of a tile, the TMA
+        warp waits until every entry covering the tile's expert rows is set.
     """
 
     FIX_PAD_SIZE = 256
@@ -154,7 +183,16 @@ class MoEGroupedGemmWgradBF16KernelSm90:
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         atomic_counter_claim: bool = False,
+        pdl_mode: str = "wait_at_start",
+        streaming_signal_rows: int = 0,
     ):
+        if pdl_mode not in PDL_MODES:
+            raise ValueError(f"pdl_mode must be one of {PDL_MODES}, got {pdl_mode!r}")
+        wait_at_exit = pdl_mode == "trigger_then_wait_at_exit"
+        if wait_at_exit and (not use_pdl or launch_pdl_dependents_at_entry):
+            raise ValueError(f"pdl_mode={pdl_mode!r} requires use_pdl and sets the trigger itself (no launch_pdl_dependents_at_entry)")
+        if not isinstance(streaming_signal_rows, int) or streaming_signal_rows < 0:
+            raise ValueError(f"streaming_signal_rows must be a non-negative int, got {streaming_signal_rows!r}")
         if use_2cta_instrs or accumulate_on_output:
             raise ValueError("SM90 wgrad has no 2-CTA MMA and no accumulate_on_output")
         if weight_mode != MoEWeightMode.DENSE or input_order != WGradInputOrder.Tensor2D:
@@ -173,6 +211,11 @@ class MoEGroupedGemmWgradBF16KernelSm90:
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
         self.atomic_counter_claim = atomic_counter_claim
+        self.pdl_mode = pdl_mode
+        self.streaming_signal_rows = streaming_signal_rows
+        self._trigger_at_entry = launch_pdl_dependents_at_entry or wait_at_exit
+        self._wait_at_start = use_pdl and not wait_at_exit
+        self._wait_at_exit = wait_at_exit
         if pingpong:
             # Two MMA warp groups, each with the whole 128-row tile (two WGMMA M blocks) and its own epilogue.
             self.atom_layout_mnk = (1, 1, 1)
@@ -303,8 +346,13 @@ class MoEGroupedGemmWgradBF16KernelSm90:
         stream: cuda.CUstream,
         out_single_expert: Optional[cute.Tensor] = None,
         scheduler_counter: Optional[cute.Tensor] = None,  # (1,) int32 claim counter the caller resets
+        streaming_signal: Optional[cute.Tensor] = None,  # streaming_signal_rows: int32 readiness entries
     ) -> None:
         caller_counter = self._check_scheduler_counter(scheduler_counter)
+        if cutlass.const_expr((streaming_signal is not None) != (self.streaming_signal_rows > 0)):
+            raise ValueError("streaming_signal goes with streaming_signal_rows > 0")
+        if cutlass.const_expr(streaming_signal is not None and streaming_signal.element_type != cutlass.Int32):
+            raise ValueError("streaming_signal must be int32")
         c1 = cutlass.Int32(1)
         c0 = cutlass.Int32(0)
         hidden, tokens_sum = mat_a.shape
@@ -330,6 +378,8 @@ class MoEGroupedGemmWgradBF16KernelSm90:
         self.b_major_mode = self.b_layout.sm90_mma_major_mode()
 
         self._setup_attributes()
+        if cutlass.const_expr(self.streaming_signal_rows % self.mma_tiler[2] != 0):
+            raise ValueError(f"streaming_signal_rows must be a multiple of the K tile ({self.mma_tiler[2]} token rows), got {self.streaming_signal_rows}")
         tiled_mma = self._make_tiled_mma()
 
         a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, 0))
@@ -370,6 +420,8 @@ class MoEGroupedGemmWgradBF16KernelSm90:
 
         self.shared_storage = SharedStorage
 
+        if cutlass.const_expr(not caller_counter and self._wait_at_exit):
+            raise ValueError("pdl_mode='trigger_then_wait_at_exit' needs a caller's scheduler_counter: the GEMM would claim before its counter reset ends")
         # The helper only resets the workspace counter. A caller's scheduler_counter is never reset here: launches sharing
         # it split one tile list.
         if cutlass.const_expr(not caller_counter):
@@ -392,6 +444,7 @@ class MoEGroupedGemmWgradBF16KernelSm90:
             self.epi_tile,
             cutlass.Int32(0),
             scheduler_counter.iterator if cutlass.const_expr(scheduler_counter is not None) else None,
+            streaming_signal.iterator if cutlass.const_expr(streaming_signal is not None) else None,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -438,13 +491,14 @@ class MoEGroupedGemmWgradBF16KernelSm90:
         epi_tile: cute.Tile,
         rz_arg: cutlass.Int32,
         scheduler_counter_ptr=None,
+        streaming_signal_ptr=None,
     ):
         """GPU device kernel for MoE BF16 wgrad on SM90."""
         # The release-zero argument of tile_dsl.consume: the host passes 0; its only use is this call.
         rz = release_zero(rz_arg)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
-        if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
+        if cutlass.const_expr(self._trigger_at_entry):
             cute.arch.griddepcontrol_launch_dependents()
         if warp_idx == self.tma_warp_id:
             cpasync.prefetch_descriptor(tma_atom_a)
@@ -518,7 +572,8 @@ class MoEGroupedGemmWgradBF16KernelSm90:
         # use_pdl: the setup above touches no global memory; the kernel before this one on the stream (the helper
         # kernel, or the producer of A, B, the offsets, the output or the scheduler_counter) may still be running, so
         # every thread waits for it here. The helper itself waited for the producer, so this covers both.
-        if cutlass.const_expr(self.use_pdl):
+        # pdl_mode='trigger_then_wait_at_exit' moves this wait to the kernel's end.
+        if cutlass.const_expr(self._wait_at_start):
             cute.arch.griddepcontrol_wait()
 
         ext = WgradGemmSchedExtension(
@@ -595,6 +650,10 @@ class MoEGroupedGemmWgradBF16KernelSm90:
                 )
                 tAgA_slice = tAgA[(None, work_tile_info.tile_m_idx, None, 0)]
                 tBgB_slice = tBgB[(None, work_tile_info.tile_n_idx, None, 0)]
+
+                if cutlass.const_expr(streaming_signal_ptr is not None):
+                    if k_tile_cnt > 0:
+                        _wait_rows_ready(streaming_signal_ptr, ext.token_offset, ext.token_offset + ext.tokens_i, self.streaming_signal_rows)
 
                 ab_producer_state.reset_count()
                 peek_empty = cutlass.Boolean(1)
@@ -754,6 +813,10 @@ class MoEGroupedGemmWgradBF16KernelSm90:
         if cutlass.const_expr(cluster_size > 1):
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
+        # pdl_mode='trigger_then_wait_at_exit': every thread waits for the grid before this one last, so this grid ends
+        # after it.
+        if cutlass.const_expr(self._wait_at_exit):
+            cute.arch.griddepcontrol_wait()
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 

@@ -396,6 +396,19 @@ launch control. It covers the BF16 contract above with these limits:
 Each output tile is computed by one CTA over the expert's whole token range
 (no split-K), so the result does not depend on the claim order.
 
+The kernel class `MoEGroupedGemmWgradBF16KernelSm90` also takes a producer's
+readiness signal: `streaming_signal_rows=R` (a multiple of the K tile, 64 token
+rows for 16-bit inputs) at construction and `streaming_signal` at the call, an
+int32 vector whose entry `i` a producer sets to a value `>= 0` (gpu-scope
+release) once token rows `[i * R, (i + 1) * R)` of A and B are in memory; the
+caller resets the entries to -1. Before its first load of a tile, the TMA warp
+waits until every entry covering the tile's expert rows is set. With `use_pdl`
+and a caller's `scheduler_counter`, `pdl_mode="trigger_then_wait_at_exit"` lets
+the kernel's own dependent launch at entry and moves its wait for the grid
+before it to the end, so the GEMM runs beside that grid; the caller guarantees
+the grid writes no input of the GEMM other than the rows the signal covers. The
+wait does not change the result.
+
 The APIs reject unsupported dtypes or layouts, malformed/unaligned offsets or
 pointers, mixed devices, forbidden BF16 scale controls, unsupported tiling, use
 before `compile()`, unavailable CUDA, and devices other than SM100+ (SM90 for the `_sm90` names). Support and
