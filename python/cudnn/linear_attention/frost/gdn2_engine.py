@@ -1830,6 +1830,7 @@ class CompiledGdn2Summary:
             tail_fused_bytes = tensormap_workspace_bytes(summary_module, self.tail_pieces_total)
             regions.append(("tail_fused_tensormaps", layout.add(tail_fused_bytes, align=128), "int64", (tail_fused_bytes // 8,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -2177,6 +2178,7 @@ class CompiledGdn2SummaryBwd:
             tail_recompute_bytes = tensormap_workspace_bytes(tail_recompute_module, self.tail_pieces_total)
             regions.append(("tail_recompute_tensormaps_m", layout.add(tail_recompute_bytes, align=128), "int64", (tail_recompute_bytes // 8,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 

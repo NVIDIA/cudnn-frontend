@@ -2026,6 +2026,7 @@ class CompiledGdnSummary:
         if self.use_qk_l2norm and not self.has_k_normalized:
             regions.append(("k_n", layout.add(total * HK * K * 2), self.io_name, (total, HK, K)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -2421,6 +2422,7 @@ class CompiledGdnSummaryBwd:
             words = tensormap_workspace_bytes(tail_recompute_module, self.tail_pieces_total, self.num_householder) // 8
             regions.append(("tail_recompute_tensormaps_m", layout.add(words * 8, align=128), "int64", (words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 

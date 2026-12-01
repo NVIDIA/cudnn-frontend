@@ -124,6 +124,7 @@ def assert_close(actual, expected, tol=0.04):
         ((64, 128), (2, 1, 1), jnp.float16, 16, False, False),
         ((128, 64), (1, 2, 2), jnp.bfloat16, 0, True, False),
         ((128, 128), (1, 1, 1), jnp.bfloat16, 16, True, True),
+        ((64, 64), (3, 1, 1), jnp.bfloat16, 0, False, True),
     ],
 )
 def test_forward_and_jitted_gradients(dims, heads, dtype, checkpoint, gates, invariant):
@@ -521,15 +522,32 @@ def test_half_sm_heads_forward_and_gradients(ragged, checkpoint):
         assert_close(got, want, 0.06)
 
 
+@pytest.mark.parametrize("checkpoint", [16, 64])
+def test_long_sequence_gradients_from_checkpoints(checkpoint):
+    """One 2051-token sequence on one head; its backward starts from the forward's checkpoints."""
+    bounds = (0, 2051)
+    args, cu = inputs(dv=128, bounds=bounds)
+    options = dict(checkpoint_every_n_tokens=checkpoint)
+
+    def loss(args, reference_mode=False):
+        o, state = reference(args, bounds, **options) if reference_mode else run(args, cu, **options)
+        return o.astype(jnp.float32).sum() + state.astype(jnp.float32).sum()
+
+    actual = jax.jit(jax.grad(loss))(args)
+    expected = jax.jit(jax.grad(partial(loss, reference_mode=True)))(args)
+    for got, want in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        assert_close(got, want, 0.06)
+
+
 @pytest.mark.parametrize("waves", [1, 2], ids=["one_wave", "two_waves"])
 def test_chain_route_forward_and_gradients(monkeypatch, waves):
     """A batch-invariant sequence above 8192 tokens takes the chain hosts, forward and backward, in one head wave and in two."""
     from cudnn.linear_attention import jax_api
-    from cudnn.linear_attention.frost import kda_engine, kda_jax
+    from cudnn.linear_attention.frost import jax_launch, kda_engine
 
     plans = []
-    make_launcher = kda_jax.make_launcher
-    monkeypatch.setattr(kda_jax, "make_launcher", lambda plan, names: plans.append(plan) or make_launcher(plan, names))
+    make_launcher = jax_launch.make_launcher
+    monkeypatch.setattr(jax_launch, "make_launcher", lambda plan, names: plans.append(plan) or make_launcher(plan, names))
     monkeypatch.setattr(kda_engine, "_forward_head_divisor", lambda *args: waves)
     monkeypatch.setattr(kda_engine, "_checkpoint_head_divisor", lambda *args: waves)
     monkeypatch.setattr(kda_engine, "_KDA_STATE_WAVE_BYTES", 0)

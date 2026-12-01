@@ -2639,6 +2639,75 @@ To reproduce the selections, use `python -m pytest --confcutdir=linear_attention
 -o addopts= -m L0` from `test/python`, with
 `CUBLAS_WORKSPACE_CONFIG=:4096:8` in the determinism jobs.
 
+### JAX linear attention shared launcher
+
+On 2026-12-01 UTC the JAX path of KDA, GDN, GDP, GDN-2 and Mamba-2 moved to one
+launcher, `cudnn/linear_attention/frost/jax_launch.py`. It runs each FROST plan
+once over placeholder buffers with `compile_host` passed to the plan's kernel
+builders, keeps the host and the compile-time arguments each builder passed,
+and at launch runs the same plan over the XLA buffers. No plan states its host
+in `host_config()` any more (KDA's two are removed), and each kernel builder
+takes the `compile_host` keyword. One module, `cudnn.linear_attention.jax_api`,
+serves the five families, and their summaries gained JAX entries
+(`<op>_summary_forward_jax`, `<op>_summary_backward_jax`).
+
+Measured on one B200 (SM100, 148 SMs), driver 610.43.03, JAX/JAXlib 0.12.0.1,
+CuTeDSL 4.8.1 with its CUDA 13.4 compiler, PyTorch 2.13.0a0, cuDNN 9.27 and
+TVM FFI 0.1.12, on the working tree over merge `a95126c2` (branch head
+`ebdced5a` with develop `4c263069`):
+
+| Selection from `test/python` | Pytest result |
+| --- | --- |
+| `linear_attention/jax`, whole directory | 136 passed, 6 skipped in 3755 s |
+| `linear_attention/test_la.py -k 'not cutile' -n 4` | 3154 passed, 3184 skipped, 23 failed |
+
+The 23 failures are `test_gdp_token_major_bitwise` (20 cases) and
+`test_gdp_summary_token_major_bitwise` (3 cases). They fail the same way on
+develop: the plan refuses the token-major `beta` view (`needs 16-byte aligned
+outer strides and base (TMA)`).
+
+The six skips are the four `test_golden` cases (no baseline for this runtime:
+the committed records are keyed to JAX 0.9.1 on B300) and the two cases that
+need a second GPU. The numerical, replay, per-sequence batch-invariance and
+scheduling-boundary cases of the five families ran and passed.
+
+`test_summaries_match_torch` compares the forward summary (final state,
+transition) and the backward summary (incoming state gradient, transition) of
+KDA, GDN, GDP, GDN-2 and Mamba-2 with the PyTorch summary ops byte for byte in
+BF16, on three packed sequences (one empty) and on one 8,200-token sequence
+under `batch_invariant=True`: 10 passed.
+`test_summary_replay_and_batch_invariance` replays both summaries four times
+with concurrent GPU work and compares a 65-token sequence alone with four
+packed layouts under `batch_invariant=True`: 5 passed.
+`test_head_ratio_three` (GDN, GDP, GDN-2, Mamba-2) and a row of
+`test_kda_jax.py::test_forward_and_jitted_gradients` run head counts in ratio
+3: 5 passed.
+
+`test_kda_jax.py::test_long_sequence_gradients_from_checkpoints` (2,051 tokens,
+cadence 16 and 64) fails 2 of 2 on develop, where `CompiledKdaBwd.host_config()`
+names head divisors of configs that a backward starting from the forward's
+checkpoints does not build. It passes with this launcher.
+
+No test in the directory has a shape whose plan carries a chain tail or the
+length-rule group. Compared outside it at 16 heads, on ten 4,096-token
+sequences and on one 32,768-token sequence packed with five or with eleven
+64-token ones: output, final state and every gradient of the five families
+equal the PyTorch ops byte for byte, 15 of 15 cases. The launcher passes a
+host's `Int32` arguments as Python ints for this. Wrapped as `cutlass.Int32`
+they are constants of run-time type, and GDN, GDP and Mamba-2 then fail to
+compile on these shapes: `cute-to-nvvm` rejects, without a diagnostic, the
+prefill launch whose final-state view is sized by such a constant.
+
+Not measured for this change: SM103 (the B300 records above predate it), SM107
+(accepted by the JAX entries, never run), FP16 summaries, summary goldens,
+CUDA 12, a second device, and CuTeDSL below 4.8.1.
+
+Reproduce from `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest linear_attention/jax -rs -q
+```
+
 ### Native SDPA service register release — validation, 2026-11-12 (UTC)
 
 Twenty-six SM100/SM107 forward templates now release the unchanged service

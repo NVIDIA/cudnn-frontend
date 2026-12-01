@@ -513,9 +513,9 @@ def build_warmup_forward(
             if ragged_pieces
             else None
         ),
+        compile_host,
     )
-    compiled = warmup_forward_cache.get(key) if compile_host is None else None
-    if compiled is None:
+    if compile_host is not None or key not in warmup_forward_cache:
         prefill_cfg = mamba2_prefill_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -675,7 +675,7 @@ def build_warmup_forward(
                 ),
                 from_dlpack(DeviceView(256, fold_shape, dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        compiled = (compile_host or compile_cached)(
+        warmup_forward_cache[key] = (compile_host or compile_cached)(
             warmup_forward_host,
             facts.split,
             facts.b_t,
@@ -738,8 +738,7 @@ def build_warmup_forward(
             symbol="frost_la_mamba2_warmup_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
-        if compile_host is None:
-            warmup_forward_cache[key] = compiled
+    compiled = warmup_forward_cache[key]
     return compiled, facts
 
 
@@ -782,10 +781,9 @@ def run_warmup_forward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
-    launch_host=None,
 ) -> None:
     """Replay the warmup or uncut forward: one crossing into the DSL for the table, prologue and prefill launches."""
-    (launch_host or cpp_launcher.launch)(
+    cpp_launcher.launch(
         compiled,
         facts.n_heads_out,
         facts.n_tiles,
@@ -1065,6 +1063,7 @@ def build_recompute(
     tail_chain_rows=0,
     tail_scalars=(),
     tail_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the recompute launch (the state chain alone) over the buffers of one plan."""
     _HK, DK = k.shape[1], k.shape[2]
@@ -1113,8 +1112,9 @@ def build_recompute(
             if tail is not None
             else None
         ),
+        compile_host,
     )
-    if key not in recompute_cache:
+    if compile_host is not None or key not in recompute_cache:
         recompute_cfg = mamba2_recompute_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -1198,7 +1198,7 @@ def build_recompute(
                 from_dlpack(buffers["seed"], assumed_align=4).mark_layout_dynamic(leading_dim=3) if buffers["seed"] is not None else None,
                 from_dlpack(buffers["final_state"], assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        recompute_cache[key] = compile_cached(
+        recompute_cache[key] = (compile_host or compile_cached)(
             recompute_host,
             facts.split,
             facts.b_t,

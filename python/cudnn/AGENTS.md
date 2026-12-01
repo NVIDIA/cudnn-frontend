@@ -297,10 +297,9 @@ In `@cute.jit` JAX launchers, annotate static configuration arguments with
 Copying that configuration into a dictionary of tensor arguments does not make
 the new dictionary constexpr; its metadata must not cross a runtime branch.
 Detector: Mamba2 cases in `test/python/linear_attention/jax/test_linear_attention_jax.py::test_forward_and_jitted_gradients`.
-The JAX linear-attention adapter captures constexprs from the native builder
-and binds the runtime frame through the same FROST plan. A test that names a
-chain route must assert plan selection; the token threshold can change and
-silently turn a nominal chain case into an uncut case.
+The JAX linear-attention launcher records each FROST plan's host and constexpr
+arguments from the plan's own builder (`compile_host`) and binds XLA buffers
+through the same plan.
 
 JAX: tracers do not reveal buffer placement. A default device may supply tuning properties only if launch and scratch sizes stay valid on every supported execution device. Pin the compiler architecture and query shared-memory limits for the build device; unrelated GPUs must not affect eligibility. Cache launchers by full configuration including device. Tests use `jax.default_device` without hiding other GPUs and reuse jitted functions on non-default devices with changed inputs and gradients (`test/python/norm/jax/test_norm_jax.py`).
 

@@ -687,9 +687,9 @@ def build_warmup_backward(
             if ragged_pieces
             else None
         ),
+        compile_host,
     )
-    compiled = warmup_backward_cache.get(key) if compile_host is None else None
-    if compiled is None:
+    if compile_host is not None or key not in warmup_backward_cache:
         bprop_cfg = mamba2_bprop_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -866,7 +866,7 @@ def build_warmup_backward(
                 ),
                 from_dlpack(DeviceView(256, fold_shape, dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        compiled = (compile_host or compile_cached)(
+        warmup_backward_cache[key] = (compile_host or compile_cached)(
             warmup_backward_host,
             facts.split,
             facts.b_t,
@@ -934,8 +934,7 @@ def build_warmup_backward(
             symbol="frost_la_mamba2_warmup_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
-        if compile_host is None:
-            warmup_backward_cache[key] = compiled
+    compiled = warmup_backward_cache[key]
     return compiled, facts
 
 
@@ -982,10 +981,9 @@ def run_warmup_backward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
-    launch_host=None,
 ) -> None:
     """Replay the warmup or uncut backward: one crossing into the DSL for the table, prologue and bprop launches."""
-    (launch_host or cpp_launcher.launch)(
+    cpp_launcher.launch(
         compiled,
         facts.n_heads_out,
         facts.n_tiles,
@@ -1842,9 +1840,9 @@ def build_regenerate_backward(
             if ragged_pieces
             else None
         ),
+        compile_host,
     )
-    compiled = regenerate_backward_cache.get(key) if compile_host is None else None
-    if compiled is None:
+    if compile_host is not None or key not in regenerate_backward_cache:
         recompute_cfg = mamba2_recompute_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -2046,7 +2044,7 @@ def build_regenerate_backward(
                 ),
                 from_dlpack(DeviceView(256, fold_shape, dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        compiled = (compile_host or compile_cached)(
+        regenerate_backward_cache[key] = (compile_host or compile_cached)(
             regenerate_backward_host,
             facts.split,
             facts.b_t,
@@ -2125,9 +2123,7 @@ def build_regenerate_backward(
             symbol="frost_la_mamba2_regenerate_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
-        if compile_host is None:
-            regenerate_backward_cache[key] = compiled
-    return compiled, facts
+    return regenerate_backward_cache[key], facts
 
 
 def run_regenerate_backward(
@@ -2182,10 +2178,9 @@ def run_regenerate_backward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
-    launch_host=None,
 ) -> None:
     """Replay the regenerate backward: one crossing into the DSL for the table, prologue, recompute and bprop launches."""
-    (launch_host or cpp_launcher.launch)(
+    cpp_launcher.launch(
         compiled,
         facts.n_heads_out,
         facts.n_tiles,
@@ -2406,6 +2401,7 @@ def build_summary_backward(
     tail_chain_rows=0,
     tail_scalars=(),
     tail_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the backward summary launch over the buffers of one plan."""
     _HQ, DK = q.shape[1], q.shape[2]
@@ -2435,8 +2431,9 @@ def build_summary_backward(
             if tail is not None
             else None
         ),
+        compile_host,
     )
-    if key not in summary_backward_cache:
+    if compile_host is not None or key not in summary_backward_cache:
         summary_cfg = mamba2_bprop_summary_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -2484,7 +2481,7 @@ def build_summary_backward(
                 from_dlpack(buffers["dstate_in"], assumed_align=4).mark_layout_dynamic(leading_dim=3) if buffers["dstate_in"] is not None else None,
                 from_dlpack(buffers["dstate0"], assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        summary_backward_cache[key] = compile_cached(
+        summary_backward_cache[key] = (compile_host or compile_cached)(
             summary_backward_host,
             int(b_t),
             io_dtype,

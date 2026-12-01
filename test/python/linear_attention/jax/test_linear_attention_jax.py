@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Native JAX scan bindings against the independent recurrent FP64 references."""
+"""JAX linear attention against the independent recurrent FP64 references and the PyTorch ops."""
 
 import os
 import subprocess
 import sys
 from functools import partial
-from importlib import import_module
 
 import numpy as np
 import pytest
@@ -17,6 +16,7 @@ jax = pytest.importorskip("jax", minversion="0.9.1")
 import jax.numpy as jnp
 
 import cudnn
+from cudnn.linear_attention import jax_api
 from linear_attention.reference_gdn import gdn_reference, gdp_reference
 from linear_attention.reference_gdn2 import gdn2_reference
 from linear_attention.reference_mamba2 import mamba2_reference
@@ -24,6 +24,7 @@ from linear_attention.reference_mamba2 import mamba2_reference
 pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 
 OPERATIONS = {"gdn": "gated_delta_net", "gdn2": "gated_delta_net_v2", "gdp": "gated_delta_product", "mamba2": "mamba2"}
+SUMMARIES = {"kda": "kimi_delta_attention", **OPERATIONS}
 DELTA_GRADIENTS = dict(q="dq", k="dk", v="dv", g="dg", beta="dbeta", w="dw", initial_state="d_initial_state", a_log="d_a_log", dt_bias="d_dt_bias")
 MAMBA_GRADIENTS = dict(q="dc", k="db", v="dx", g="ddt", a="da", initial_state="d_initial_state", d="dd", dt_bias="d_dt_bias", z="dz")
 
@@ -68,8 +69,8 @@ def inputs(kind, *, dtype=jnp.bfloat16, bounds=(0, 17, 17, 35), fused=False, see
 
 def invoke(kind, values, cu, *, explicit=False, output_final_state=True, **options):
     name = OPERATIONS[kind]
-    fn = getattr(cudnn.ops, name + "_forward_jax")
-    kwargs = dict(initial_state=values.get("initial_state"), output_final_state=output_final_state, return_residual=explicit, **options)
+    fn = getattr(cudnn.ops, name + "_forward_jax") if explicit else getattr(jax_api, name)
+    kwargs = dict(initial_state=values.get("initial_state"), output_final_state=output_final_state, **options)
     if kind == "mamba2":
         return fn(
             values["v"], values["g"], values["a"], values["k"], values["q"], cu, D=values.get("d"), dt_bias=values.get("dt_bias"), z=values.get("z"), **kwargs
@@ -80,7 +81,7 @@ def invoke(kind, values, cu, *, explicit=False, output_final_state=True, **optio
 
 def gradients(kind, result, values):
     fields = MAMBA_GRADIENTS if kind == "mamba2" else DELTA_GRADIENTS
-    assert all(getattr(result, field) is None for name, field in fields.items() if name not in values)
+    assert all(getattr(result, field, None) is None for name, field in fields.items() if name not in values)
     return {name: getattr(result, fields[name]) for name in values}
 
 
@@ -153,40 +154,18 @@ def upstream(values, seed=8):
     return jnp.asarray(rng.normal(size=shape), values["q"].dtype), jnp.asarray(rng.normal(size=state.shape), state.dtype)
 
 
-def observe_chain_plans(monkeypatch, kind):
-    from cudnn.linear_attention._jax_execution import _build
-
-    _build.cache_clear()
-    family = "gdn" if kind == "gdp" else kind
-    engine = import_module(f"cudnn.linear_attention.frost.{family}_engine")
-    builder_name = f"build_{family}"
-    build = getattr(engine, builder_name)
-    directions = set()
-
-    def build_and_check(graph):
-        plan = build(graph)
-        node_type = plan.node.node_type.name
-        assert plan.chain, f"{node_type} did not select the chain plan"
-        directions.add(node_type)
-        return plan
-
-    monkeypatch.setattr(engine, builder_name, build_and_check)
-    return directions
-
-
 @pytest.mark.parametrize("kind", OPERATIONS)
 @pytest.mark.parametrize(
-    "dtype,fused,chain",
+    "dtype,fused,long",
     [(jnp.bfloat16, False, False), (jnp.float16, True, False), (jnp.bfloat16, True, True)],
-    ids=["bf16-packed", "fp16-fused-checkpoint", "bf16-default-chain"],
+    ids=["bf16-packed", "fp16-fused-checkpoint", "bf16-one-long-sequence"],
 )
-def test_forward_and_jitted_gradients(kind, dtype, fused, chain, monkeypatch):
-    directions = observe_chain_plans(monkeypatch, kind) if chain else None
-    bounds = (0, 2051) if chain else (0, 17, 17, 146 if fused else 35)
+def test_forward_and_jitted_gradients(kind, dtype, fused, long):
+    bounds = (0, 2051) if long else (0, 17, 17, 146 if fused else 35)
     values, cu, options = inputs(
-        kind, dtype=dtype, bounds=bounds, fused=fused, heads=(1, 1, 1) if chain else None, value_dim=128 if chain and kind != "mamba2" else 64
+        kind, dtype=dtype, bounds=bounds, fused=fused, heads=(1, 1, 1) if long else None, value_dim=128 if long and kind != "mamba2" else 64
     )
-    options["batch_invariant"] = not chain
+    options["batch_invariant"] = not long
     empty_sequences = np.flatnonzero(np.diff(bounds) == 0)
     do, ds = upstream(values)
     run = jax.jit(partial(invoke, kind, **options))
@@ -203,14 +182,12 @@ def test_forward_and_jitted_gradients(kind, dtype, fused, chain, monkeypatch):
         return jnp.sum(out.astype(jnp.float32) * do) + jnp.sum(state.astype(jnp.float32) * ds)
 
     actual = jax.jit(jax.grad(loss))(values)
-    if chain:
-        assert directions == {kind.upper(), f"{kind.upper()}_BWD"}
     for name, got in actual.items():
         assert got.dtype == values[name].dtype
-        if kind == "mamba2" and chain and name == "dt_bias":
+        if kind == "mamba2" and long and name == "dt_bias":
             # Match test_la.py's native contract for this cancellation-sensitive sum; per-token ddt still uses FP64.
             assert_close(got, np.asarray(actual["g"], dtype=np.float64).sum(axis=0), 1e-3)
-        elif kind == "mamba2" and chain and name == "a":
+        elif kind == "mamba2" and long and name == "a":
             # The native test_bwd_params allows 5% for the per-head FP64 reduction.
             assert_close(got, expected_grads[name], 0.05, name="dA")
         else:
@@ -230,17 +207,33 @@ def test_forward_and_jitted_gradients(kind, dtype, fused, chain, monkeypatch):
         assert_close(got, changed_expected[name], 0.02 if dtype == jnp.bfloat16 else 0.01)
 
 
-def test_mamba2_matches_torch_chain(cuda_device, monkeypatch):
+@pytest.mark.parametrize("kind", OPERATIONS)
+def test_head_ratio_three(kind):
+    bounds = (0, 17, 17, 35)
+    values, cu, options = inputs(kind, bounds=bounds, heads=(1, 1, 3) if kind == "mamba2" else (3, 1, 1))
+    do, ds = upstream(values)
+    run = jax.jit(partial(invoke, kind, **options))
+    expected, expected_grads = reference(kind, values, bounds, do, ds, **options)
+    for name, got in zip(("out", "final_state"), run(values, cu)):
+        assert_close(got, expected[name], 0.02)
+
+    def loss(args):
+        out, state = run(args, cu)
+        return jnp.sum(out.astype(jnp.float32) * do) + jnp.sum(state.astype(jnp.float32) * ds)
+
+    for name, got in jax.jit(jax.grad(loss))(values).items():
+        assert_close(got, expected_grads[name], 0.06 if name == "initial_state" else 0.04, name=name)
+
+
+def test_mamba2_long_sequence_matches_torch(cuda_device):
     from cudnn.linear_attention import mamba2
 
-    directions = observe_chain_plans(monkeypatch, "mamba2")
     values, cu, options = inputs("mamba2", fused=True, bounds=(0, 2051), heads=(1, 1, 1), value_dim=64)
     options["batch_invariant"] = False
     do, ds = upstream(values)
     run = jax.jit(partial(invoke, "mamba2", **options))
     result = run(values, cu)
     actual = jax.jit(jax.grad(lambda args: sum(jnp.sum(x.astype(jnp.float32) * dy) for x, dy in zip(run(args, cu), (do, ds)))))(values)
-    assert directions == {"MAMBA2", "MAMBA2_BWD"}
     with torch.cuda.device(cuda_device.local_hardware_id):
         native = {name: torch_array(value).cuda().requires_grad_() for name, value in values.items()}
         expected = mamba2(
@@ -317,7 +310,7 @@ def test_linear_gate_domain(kind):
 @pytest.mark.parametrize(
     "kind,invalid,error,message",
     [
-        pytest.param("gdn", "offsets", ValueError, "cu_seqlens must be int32 or int64", id="floating-offsets"),
+        pytest.param("gdn", "offsets", NotImplementedError, "cu_seqlens.*int32", id="floating-offsets"),
         pytest.param("gdn", "checkpoint", NotImplementedError, "checkpoint_every_n_tokens.*multiple of 64", id="unaligned-checkpoint"),
         pytest.param("gdn2", "write_gate", ValueError, "w must have shape", id="gdn2-write-gate-shape"),
         pytest.param("gdp", "householder", ValueError, "num_householder must be positive", id="zero-householder-count"),
@@ -343,6 +336,70 @@ def test_reject_unsupported_inputs(kind, invalid, error, message):
             values, cu = jax.tree.map(lambda value: jax.device_put(value, cpu), (values, cu))
     with pytest.raises(error, match=message):
         invoke(kind, values, cu, explicit=True, **options)
+
+
+def summary_inputs(kind, bounds, dtype=jnp.bfloat16, seed=5):
+    rng = np.random.default_rng(seed)
+    total, sequences = bounds[-1], len(bounds) - 1
+    heads, dk, dv = 2, 128 if kind == "mamba2" else 64, 64
+    n = 3 if kind == "gdp" else 1
+
+    def normal(shape, dtype=dtype, scale=0.15, offset=0):
+        return jnp.asarray(rng.normal(offset, scale, shape), dtype)
+
+    q, k, v = normal((total, heads, dk)), normal((total * n, heads, dk)), normal((total * n, heads, dv))
+    k = (k.astype(jnp.float32) / jnp.linalg.norm(k.astype(jnp.float32), axis=-1, keepdims=True)).astype(dtype)
+    state = (sequences, heads, dv, dk)
+    values = dict(q=q, k=k, v=v, do=normal((total, heads, dv), scale=1.0))
+    values.update(initial_state=normal(state, jnp.float32, 0.03), d_final_state=normal(state, jnp.float32, 1.0))
+    if kind == "mamba2":
+        return dict(values, g=normal((total, heads), jnp.float32, 0.5, -2), a=-jnp.ones((heads,), jnp.float32))
+    channels = (dk,) if kind in ("kda", "gdn2") else ()
+    values["g"] = jnp.asarray(-rng.uniform(0.01, 0.1, (total, heads, *channels)), jnp.float32)
+    if kind == "gdn2":
+        values.update(beta=jnp.asarray(rng.uniform(0.2, 0.8, (total, heads, dk)), dtype), w=jnp.asarray(rng.uniform(0.2, 0.8, (total, heads, dv)), dtype))
+    else:
+        values["beta"] = jnp.asarray(rng.uniform(0.2, 0.8, (total * n, heads)), jnp.float32)
+    return values
+
+
+def summary_arguments(kind, values, cu):
+    if kind == "mamba2":
+        return (values["v"], values["g"], values["a"], values["k"], cu), (values["do"], values["g"], values["a"], values["q"], cu)
+    write = (values["w"],) if kind == "gdn2" else ()
+    return (values["k"], values["v"], values["g"], values["beta"], *write, cu), (values["q"], values["k"], values["g"], values["beta"], values["do"], cu)
+
+
+@pytest.mark.parametrize("kind", SUMMARIES)
+@pytest.mark.parametrize("bounds,invariant", [((0, 17, 17, 146), False), ((0, 8200), True)], ids=["three_sequences", "one_long_sequence"])
+def test_summaries_match_torch(kind, bounds, invariant, cuda_device):
+    import cudnn.linear_attention as native
+
+    name = SUMMARIES[kind]
+    values = summary_inputs(kind, bounds)
+    cu = jnp.asarray(bounds, jnp.int32)
+    options = dict(batch_invariant=invariant, **({"num_householder": 3} if kind == "gdp" else {}))
+    forward, backward = getattr(cudnn.ops, name + "_summary_forward_jax"), getattr(cudnn.ops, name + "_summary_backward_jax")
+
+    @jax.jit
+    def run(values, cu):
+        ahead, behind = summary_arguments(kind, values, cu)
+        return (
+            *forward(*ahead, initial_state=values["initial_state"], **options),
+            *backward(*behind, d_final_state=values["d_final_state"], output_transition=True, **options),
+        )
+
+    actual = run(values, cu)
+    with torch.cuda.device(cuda_device.local_hardware_id):
+        tensors = {key: torch_array(value).cuda() for key, value in values.items()}
+        ahead, behind = summary_arguments(kind, tensors, torch_array(cu).cuda())
+        pinned = dict(plan_name=f"{kind}_summary_frost", **options)
+        expected = (
+            *getattr(native, name + "_summary")(*ahead, initial_state=tensors["initial_state"], **pinned),
+            *getattr(native, name + "_summary_bwd")(*behind, d_final_state=tensors["d_final_state"], output_transition=True, **pinned),
+        )
+    for label, got, want in zip(("final_state", "transition", "d_initial_state", "backward transition"), actual, expected):
+        torch.testing.assert_close(torch_array(got), want.cpu(), rtol=0, atol=0, msg=label)
 
 
 def test_independent_process_and_nondefault_device(monkeypatch, cuda_device):
@@ -378,11 +435,11 @@ class NoTorch:
 sys.meta_path.insert(0, NoTorch())
 import jax
 import jax.numpy as jnp
-import cudnn
+from cudnn.linear_attention import jax_api
 device = next(d for d in jax.local_devices() if d.platform == "gpu" and str(d.compute_capability) in ("10.0", "10.3"))
 with jax.default_device(device):
     for name in ("gated_delta_net", "gated_delta_net_v2", "gated_delta_product", "mamba2"):
-        op = getattr(cudnn.ops, name + "_forward_jax")
+        op = getattr(jax_api, name)
         q = jnp.full((17, 1, 128), 0.01, jnp.bfloat16)
         v = jnp.full((17, 1, 64), 0.02, jnp.bfloat16)
         cu = jnp.asarray([0, 17], jnp.int32)

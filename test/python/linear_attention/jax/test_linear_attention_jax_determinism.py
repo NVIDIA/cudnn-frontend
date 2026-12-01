@@ -14,7 +14,8 @@ import jax.numpy as jnp
 
 import cudnn
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
-from test_linear_attention_jax import OPERATIONS, assert_close, gradients, inputs, invoke, reference, torch_array, upstream
+from test_linear_attention_jax import OPERATIONS, SUMMARIES, assert_close, gradients, inputs, invoke, reference, summary_arguments, summary_inputs
+from test_linear_attention_jax import torch_array, upstream
 
 pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 TOKEN_NAMES = {"q", "k", "v", "g", "beta", "w", "z"}
@@ -145,3 +146,41 @@ def test_golden(kind, cuda_device):
 
         name = f"{kind}-jax{jax.__version__}-cu{CUDA_VERSION.major}.{CUDA_VERSION.minor}-fprop-bprop"
         assert_golden(name, tensor_inputs(packed), actual)
+
+
+def summary_pack(selected):
+    values = {name: selected[0][name] if name == "a" else jnp.concatenate([sample[name] for sample in selected]) for name in selected[0]}
+    bounds = np.cumsum([0] + [sample["q"].shape[0] for sample in selected], dtype=np.int32)
+    return values, jnp.asarray(bounds)
+
+
+@lru_cache(maxsize=None)
+def summary_runner(kind):
+    name = SUMMARIES[kind]
+    options = dict(batch_invariant=True, **({"num_householder": 3} if kind == "gdp" else {}))
+    forward, backward = getattr(cudnn.ops, name + "_summary_forward_jax"), getattr(cudnn.ops, name + "_summary_backward_jax")
+
+    @jax.jit
+    def run(values, cu):
+        ahead, behind = summary_arguments(kind, values, cu)
+        final_state, transition = forward(*ahead, initial_state=values["initial_state"], **options)
+        d_initial_state, backward_transition = backward(*behind, d_final_state=values["d_final_state"], output_transition=True, **options)
+        return {"final_state": final_state, "transition": transition, "d_initial_state": d_initial_state, "backward_transition": backward_transition}
+
+    return run
+
+
+def execute_summary(kind, packed):
+    fresh = jax.tree.map(lambda value: value.copy(), packed)
+    return snapshot({name: torch_array(value) for name, value in summary_runner(kind)(*fresh).items()})
+
+
+@pytest.mark.parametrize("kind", SUMMARIES, ids=lambda kind: kind + "-bf16-summary")
+def test_summary_replay_and_batch_invariance(kind, cuda_device):
+    target, empty, neighbor, changed = (summary_inputs(kind, (0, length), seed=23 + index) for index, length in enumerate((65, 0, 17, 17)))
+    with torch.cuda.device(cuda_device.local_hardware_id):
+        expected = assert_replays(lambda: execute_summary(kind, summary_pack([target])), repeats=4)
+    for layout, slot in (([target, empty, neighbor], 0), ([neighbor, target, empty], 1), ([target, target], 1), ([changed, empty, target], 2)):
+        actual = execute_summary(kind, summary_pack(layout))
+        sequence = {name: value[slot : slot + 1] for name, value in actual.items()}
+        assert_bitwise(sequence, expected, f"target slot {slot}, lengths {[sample['q'].shape[0] for sample in layout]}")

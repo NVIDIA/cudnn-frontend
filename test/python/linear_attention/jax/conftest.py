@@ -11,15 +11,17 @@ def cuda_device(request):
         pytest.importorskip("cudnn._jax", exc_type=ImportError)
         from cudnn.frost import cutedsl_runtime_available
         from cudnn.frost.buffers import cutedsl_requirement_error
-        from cudnn.linear_attention._jax_execution import _MIN_DSL
+        from cudnn.linear_attention.jax_api import DSL_FLOOR
 
-        if error := cutedsl_requirement_error("JAX linear attention", floor=_MIN_DSL):
+        if error := cutedsl_requirement_error("JAX linear attention", floor=DSL_FLOOR):
             pytest.skip(error)
 
-        devices = [device for device in jax.local_devices() if device.platform == "gpu" and str(getattr(device, "compute_capability", "")) in ("10.0", "10.3")]
+        devices = [
+            device for device in jax.local_devices() if device.platform == "gpu" and str(getattr(device, "compute_capability", "")) in ("10.0", "10.3", "10.7")
+        ]
         devices = [device for device in devices if cutedsl_runtime_available(tuple(map(int, str(device.compute_capability).split("."))))]
         if not devices:
-            pytest.skip("JAX linear attention requires an SM100/SM103 GPU supported by CuTeDSL")
+            pytest.skip("JAX linear attention requires an SM100/SM103/SM107 GPU supported by CuTeDSL")
         with jax.default_device(devices[0]):
             yield devices[0]
         return
@@ -31,6 +33,6 @@ def cuda_device(request):
     # Other GPUs may be visible (CI exposes several). The first one is JAX's default
     # device and the GPU CuTeDSL compiles for, so it has to be the supported one.
     first = jax.local_devices()[0]
-    if first.platform != "gpu" or str(getattr(first, "compute_capability", "")) not in ("10.0", "10.3"):
-        pytest.skip("KDA requires the first visible GPU to be SM100/SM103")
+    if first.platform != "gpu" or str(getattr(first, "compute_capability", "")) not in ("10.0", "10.3", "10.7"):
+        pytest.skip("KDA requires the first visible GPU to be SM100/SM103/SM107")
     yield

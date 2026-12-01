@@ -1,133 +1,97 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Trace native FROST launch frames with XLA buffers and stream."""
+"""Bind XLA buffers to a Frost linear-attention plan's host."""
 
-from collections.abc import Callable
-from dataclasses import dataclass
+import copy
+from functools import partial
 import inspect
-from math import prod
+import math
 
 import cutlass as ct
 import cutlass.cute as cute
 
 from cudnn.frost.buffers import DeviceView
 
-_DTYPES = {
-    "BFLOAT16": "bfloat16",
-    "HALF": "float16",
-    "FLOAT": "float32",
-    "INT32": "int32",
-    "INT64": "int64",
-}
-_CUTE_TYPES = {
-    "bfloat16": ct.BFloat16,
-    "float16": ct.Float16,
-    "float32": ct.Float32,
-    "int32": ct.Int32,
-    "int64": ct.Int64,
-    "uint8": ct.Uint8,
-}
+DTYPES = dict(BFLOAT16="bfloat16", HALF="float16", FLOAT="float32", INT32="int32", INT64="int64")
+CUTE_TYPES = dict(int32=ct.Int32, int64=ct.Int64, float32=ct.Float32, float16=ct.Float16, bfloat16=ct.BFloat16)
 
 
 def contiguous_view(pointer, shape):
-    strides = tuple(prod(shape[i + 1 :]) for i in range(len(shape)))
-    return cute.make_tensor(pointer, cute.make_layout(shape, stride=strides))
+    return cute.make_tensor(pointer, cute.make_layout(shape, stride=tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))))
 
 
-class CuTeView:
-    """Metadata interface used by the native frame binder."""
+class Regions:
+    """The plan's workspace regions, answering the plan's carve."""
 
-    def __init__(self, tensor):
-        self.tensor = tensor
-        self.shape = tuple(tensor.shape)
-        self.dtype = next(name for name, kind in _CUTE_TYPES.items() if kind == tensor.element_type)
+    def __init__(self, views):
+        self.views = views
 
-    def stride(self):
-        return tuple(self.tensor.stride)
-
-    def view(self, extent):
-        if extent != -1:
-            raise ValueError("expected a contiguous flat view")
-        return CuTeView(contiguous_view(self.tensor.iterator, (prod(self.shape),)))
+    def carve(self, plan):
+        return self.views
 
 
-class WorkspaceViews:
-    def __init__(self, workspace, regions, adapt_view=None):
-        self._views = tuple(
-            contiguous_view(cute.recast_ptr(workspace.iterator + offset, dtype=_CUTE_TYPES[dtype]), shape) for _, offset, dtype, shape in regions
-        )
-        if adapt_view is not None:
-            self._views = tuple(map(adapt_view, self._views))
+class Recorded:
+    """What a builder passed to compile and what the plan launched it with; nothing is compiled or launched."""
 
-    def carve(self, _):
-        return self._views
+    def __init__(self, host, *args, **options):
+        self.host = host
+        self.compiled = inspect.signature(host).bind(*args).arguments
 
-
-class MetadataWorkspace:
-    def __init__(self, regions, device):
-        # The capture sink consumes just the descriptors and cannot launch.
-        self._views = tuple(DeviceView(256, shape, dtype, device) for _, _, dtype, shape in regions)
-
-    def carve(self, _):
-        return self._views
+    def __call__(self, *arguments):
+        self.launched = arguments
 
 
-def metadata_views(node, names, device):
-    tensors = node.inputs | node.outputs
-    return tuple(DeviceView(256, tensors[name].dim, _DTYPES[tensors[name].get_data_type().name], device) for name in names)
-
-
-def bind_host(host, config, stream, *, row_views=()):
-    parameters = inspect.signature(host).parameters
-    runtime = tuple(name for name, p in parameters.items() if "Constexpr" not in str(p.annotation))
-    scalar_types = {name: p.annotation for name, p in parameters.items() if p.annotation in (ct.Int32, ct.Int64, ct.Float32)}
-
-    def launch(*arguments):
-        if len(arguments) > len(runtime):
-            raise TypeError(f"{host.__name__} received {len(arguments)} runtime arguments for {len(runtime)} ports")
-        kwargs = dict(config)
-        for name, value in zip(runtime, arguments):
-            if isinstance(value, CuTeView):
-                value = value.tensor
-            if value is not None and name in row_views:
-                value = contiguous_view(value.iterator, (1, *value.shape[1:]))
-            if name in scalar_types and value is not None:
-                value = scalar_types[name](value)
-            kwargs[name] = value
-        kwargs["stream"] = stream
-        host(**kwargs)
-
-    return launch
-
-
-@dataclass(frozen=True)
-class CapturedHost:
-    host: Callable
-    config: tuple[tuple[str, object], ...]
-
-    def __call__(self, *_):
-        """Discard the metadata-only launch that builds this frame."""
-
-    def bind(self, stream, *, row_views=()):
-        return bind_host(self.host, dict(self.config), stream, row_views=row_views)
-
-
-def capture_host(host, *args, **_):
-    signature = inspect.signature(host)
-    bound = signature.bind(*args)
-    bound.apply_defaults()
-    config = tuple((name, value) for name, value in bound.arguments.items() if "Constexpr" in str(signature.parameters[name].annotation))
-    return CapturedHost(host, config)
-
-
-def wrap_launcher(plan, names, trace_plan, *, adapt_view=None):
+def make_launcher(plan, names, **settings):
     plan.bind(names)
+    recorded = copy.copy(plan)
+    for name, value in settings.items():
+        setattr(recorded, name, value)
+    for name, value in vars(plan).items():
+        if name.startswith("build_"):
+            setattr(recorded, name, partial(value, compile_host=Recorded))
+    ports = plan.node.inputs | plan.node.outputs
+    shapes = [DeviceView(256, ports[name].dim, DTYPES[ports[name].get_data_type().name], plan.device) for name in names]
+    recorded.run(shapes, Regions([DeviceView(256, shape, dtype, plan.device) for name, offset, dtype, shape in plan.workspace_regions]), 0)
 
     def launch(stream, *buffers):
-        views = buffers[:-1]
-        if adapt_view is not None:
-            views = tuple(map(adapt_view, views))
-        trace_plan(plan, views, WorkspaceViews(buffers[-1], plan.workspace_regions, adapt_view), stream)
+        def bind(record):
+            parameters = inspect.signature(record.host).parameters
+            runtime = [name for name, parameter in parameters.items() if "Constexpr" not in str(parameter.annotation)]
+            floats = [name for name, parameter in parameters.items() if parameter.annotation is ct.Float32]
+            defaults = {name: parameter.default for name, parameter in parameters.items() if parameter.default is not inspect.Parameter.empty}
+            config = {name: value for name, value in record.compiled.items() if name not in runtime}
+            rows = [
+                name
+                for name, buffer in zip(runtime, record.launched)
+                if hasattr(buffer, "shape") and buffer.shape[0] != 1 and record.compiled[name].shape[0] == 1
+            ]
+
+            def call_host(*arguments):
+                args = dict(defaults)
+                args.update(zip(runtime, arguments))
+                args.update(config, stream=stream)
+                for name in rows:
+                    args[name] = contiguous_view(args[name].iterator, (1, *args[name].shape[1:]))
+                # Int32 arguments stay Python ints, so a view sized by one is static: as a constant of run-time type the extent
+                # fails to compile once a host re-derives a view from it (the GDN and Mamba-2 prefill hosts do).
+                for name in floats:
+                    args[name] = ct.Float32(args[name])
+                record.host(**{name: args[name] for name in parameters})
+
+            return call_host
+
+        bound = copy.copy(recorded)
+        for name, value in vars(recorded).items():
+            if isinstance(value, Recorded):
+                setattr(bound, name, bind(value))
+            elif isinstance(value, tuple) and value and isinstance(value[0], Recorded):
+                setattr(bound, name, (bind(value[0]), *value[1:]))
+        workspace = buffers[-1]
+        regions = [
+            contiguous_view(cute.recast_ptr(workspace.iterator + offset, dtype=CUTE_TYPES[dtype]), shape)
+            for name, offset, dtype, shape in plan.workspace_regions
+        ]
+        bound.run(buffers[:-1], Regions(regions), 0)
 
     return launch

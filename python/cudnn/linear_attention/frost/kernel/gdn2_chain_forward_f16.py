@@ -456,6 +456,7 @@ def build_chain_forward(
         tuple(str(buffer.dtype) if buffer is not None else None for buffer in lead_buffers),
         fold_rows,
         int(state_head_divisor),
+        compile_host,
     )
     if compile_host is not None or key not in chain_forward_cache:
         summary_cfg = gdn2_summary_f16.build_cfg(
@@ -511,7 +512,7 @@ def build_chain_forward(
                 ),
                 from_dlpack(DeviceView(256, (1, HO, DV, DK), dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        compiled = (compile_host or compile_cached)(
+        chain_forward_cache[key] = (compile_host or compile_cached)(
             chain_forward_host,
             int(unit_chunks),
             int(b_t),
@@ -580,9 +581,6 @@ def build_chain_forward(
             symbol="frost_la_gdn2_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
-        if compile_host is not None:
-            return compiled
-        chain_forward_cache[key] = compiled
     return chain_forward_cache[key]
 
 
@@ -890,6 +888,7 @@ def build_chain_summary(
     stream,
     tail=False,
     tail_enable=None,
+    compile_host=None,
 ):
     """Compile (cached per static config) the summary chain launch over the buffers of one plan; ``pieces``, ``heads_out``
     and ``num_seqs`` are launch arguments."""
@@ -937,8 +936,9 @@ def build_chain_summary(
         int(chain_rows),
         bool(tail),
         tail_enable is not None,
+        compile_host,
     )
-    if key not in chain_summary_cache:
+    if compile_host is not None or key not in chain_summary_cache:
         summary_cfg = gdn2_summary_f16.build_cfg(
             io_dtype,
             gate_dtype,
@@ -956,7 +956,7 @@ def build_chain_summary(
         )
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        chain_summary_cache[key] = compile_cached(
+        chain_summary_cache[key] = (compile_host or compile_cached)(
             chain_summary_host,
             int(unit_chunks),
             int(b_t),

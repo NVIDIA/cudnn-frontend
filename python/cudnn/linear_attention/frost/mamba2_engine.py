@@ -384,7 +384,7 @@ class CompiledMamba2:
             self.ragged_buffers = itemgetter(*indices)
             self.ragged_scalars = (int(self.ragged_pieces), int(self.num_seqs), 0, 0)
 
-    def run(self, views, workspace, stream, *, launch_host=None) -> None:
+    def run(self, views, workspace, stream) -> None:
         composed = views[self.index_composed] if self.index_composed is not None else None
         fold = self.index_preceding_state_update is not None
         fold_buffers = (
@@ -396,7 +396,7 @@ class CompiledMamba2:
         q = views[self.index_q]
         if self.chain and self.chain_launch is not None:
             carved = workspace.carve(self.carve)
-            (launch_host or cpp_launcher.launch)(
+            cpp_launcher.launch(
                 self.chain_launch,
                 *self.chain_scalars,
                 *self.chain_buffers((*views, *carved, None)),
@@ -741,8 +741,10 @@ class CompiledMamba2Bwd:
         regions.append(("gate_slots", layout.add(self.n_slots * 8), "int32", (self.n_slots, 2)))
         if self.skip_bwd_in_kernel and self.d_per_channel:
             regions.append(("skip_bwd_part", layout.add(4 * self.n_slots * HO * V * 4), "float32", (4 * self.n_slots, HO, V)))
+            regions.append(("skip_bwd_part_flat", regions[-1][1], "float32", (4 * self.n_slots * HO * V,)))
         elif self.skip_bwd_in_kernel:
             regions.append(("skip_bwd_part", layout.add(4 * self.n_slots * HO * 4), "float32", (4 * self.n_slots, HO)))
+            regions.append(("skip_bwd_part_flat", regions[-1][1], "float32", (4 * self.n_slots * HO,)))
         regions.append(("dot_q", layout.add(total * HO * 4), "float32", (total, HO)))
         regions.append(("dot_k", layout.add(total * HO * 4), "float32", (total, HO)))
         regions.append(("gate_part_a", layout.add(self.n_slots * HO * 4), "float32", (self.n_slots * HO,)))
@@ -925,9 +927,6 @@ class CompiledMamba2Bwd:
         o_pre = views[self.index_o_pre] if self.index_o_pre is not None else None
         dq = views[self.index_dq]
         dk = views[self.index_dk]
-        for port, grad, fold in (("dQ", dq, self.fold_dq), ("dK", dk, self.fold_dk)):
-            if fold and any(s % 2 for s in tuple(grad.stride())[:-1]):
-                raise ValueError(f"{self.plan_name}: buffer for {port!r} must have even outer strides (grouped B / C fold), got {tuple(grad.stride())}")
         dv = views[self.index_dv]
         dg = views[self.index_dg]
         da = views[self.index_da]
@@ -963,7 +962,7 @@ class CompiledMamba2Bwd:
             dg,
             region["gate_part_a"],
             region.get("gate_part_dt"),
-            skip_bwd_part.view(-1) if self.skip_bwd_in_kernel else None,
+            region.get("skip_bwd_part_flat"),
             da,
             d_dt_bias,
             dd if self.skip_bwd_in_kernel else None,
@@ -1425,6 +1424,7 @@ class CompiledMamba2Summary:
             tail_words = tensormap_workspace_bytes(mamba2_prefill_f16, self.tail_pieces_total) // 8
             regions.append(("tail_tensormaps", layout.add(tail_words * 8, align=128), "int64", (tail_words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1679,6 +1679,7 @@ class CompiledMamba2SummaryBwd:
             tail_words = tensormap_workspace_bytes(mamba2_prefill_f16, self.tail_pieces_total) // 8
             regions.append(("tail_tensormaps", layout.add(tail_words * 8, align=128), "int64", (tail_words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
