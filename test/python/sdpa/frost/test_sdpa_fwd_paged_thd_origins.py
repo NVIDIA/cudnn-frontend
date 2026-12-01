@@ -64,6 +64,7 @@ def test_paged_thd_origins_rebind_and_capture(
     q_bound=None,
     batch_override=None,
     allow_sm90=False,
+    overflow=None,
 ):
     import cudnn
     import torch
@@ -130,14 +131,20 @@ def test_paged_thd_origins_rebind_and_capture(
     def buffers(wide=False):
         q_capacity, o_capacity, stats_capacity = (640 if wide else 512), 640, 672
         pitch = d_qk + (16 if wide else 0)
+        backing_stats = torch.empty((stats_capacity, heads) if stats_layout == "token" else (heads, stats_capacity), device="cuda", dtype=torch.float32)
+        bound_stats = backing_stats
+        if overflow == "stats":
+            # ``overflow`` binds a 512-token view at the front of the allocation; the rest is a canary.
+            bound_stats = backing_stats[:512] if stats_layout == "token" else backing_stats.view(-1)[: heads * 512].view(heads, 512)
         result = {
             "q": torch.empty(q_capacity, heads, pitch, device="cuda", dtype=dtype)[..., :d_qk],
             "backing_o": torch.empty(o_capacity, heads, pitch, device="cuda", dtype=dtype),
-            "stats": torch.empty((stats_capacity, heads) if stats_layout == "token" else (heads, stats_capacity), device="cuda", dtype=torch.float32),
+            "backing_stats": backing_stats,
+            "stats": bound_stats,
             "ql": torch.empty(batch, 1, 1, 1, device="cuda", dtype=torch.int32),
             "kl": torch.empty(batch, 1, 1, 1, device="cuda", dtype=torch.int32),
         }
-        result["o"] = result["backing_o"][..., :d_v]
+        result["o"] = result["backing_o"][: 512 if overflow == "o" else o_capacity, :, :d_v]
         if sink is not None:
             result["sink"] = torch.full((1, heads, 1, 1), sink, device="cuda", dtype=torch.float32)
         if pool_layout != "mixed":
@@ -176,6 +183,9 @@ def test_paged_thd_origins_rebind_and_capture(
             "stats": [shift + (32 if shift else 0), 320 + shift + (64 if shift else 0)],
         }
         starts = {name: rows[:batch] for name, rows in starts.items()}
+        if overflow is not None and ql[-1]:
+            # A stale origin: the last sequence starts inside the bound view and runs past its end.
+            starts[overflow][-1] = 512 - ql[-1] // 2
         for name, lengths in (("ql", ql), ("kl", kl)):
             values[name].copy_(torch.tensor(lengths, device="cuda", dtype=torch.int32).view(batch, 1, 1, 1))
         for name in ("q", "o", "stats"):
@@ -251,7 +261,7 @@ def test_paged_thd_origins_rebind_and_capture(
     nodes["o"].set_output(True).set_dim((batch, heads, maximum, d_v)).set_stride((maximum * heads * d_qk, d_qk, heads * d_qk, 1)).set_ragged_offset(
         nodes["ro_o"]
     ).set_ragged_offset_multiplier(multipliers["o"])
-    stats_stride = (maximum * heads, 1, heads, 1) if stats_layout == "token" else (maximum, first["stats"].shape[1], 1, 1)
+    stats_stride = (maximum * heads, 1, heads, 1) if stats_layout == "token" else (maximum, first["stats"].stride(0), 1, 1)
     nodes["stats"].set_output(True).set_dim((batch, heads, maximum, 1)).set_stride(stats_stride).set_data_type(cudnn.data_type.FLOAT).set_ragged_offset(
         nodes["ro_stats"]
     )
@@ -316,7 +326,7 @@ def test_paged_thd_origins_rebind_and_capture(
 
     def poison(values):
         values["backing_o"].fill_(-17)
-        values["stats"].fill_(-29)
+        values["backing_stats"].fill_(-29)
         workspace.fill_(255)
 
     def check(values, state):
@@ -358,8 +368,9 @@ def test_paged_thd_origins_rebind_and_capture(
                 expected = (scores.softmax(-1)[..., :nk] @ v).transpose(0, 1)
                 expected_stats = scores.logsumexp(-1).T * (math.log2(math.e) if stats_layout == "head" else 1)
                 os, ss = starts["o"][b], starts["stats"][b]
-                torch.testing.assert_close(values["o"][os + lo : os + hi].double(), expected, atol=0.004, rtol=0.004)
-                torch.testing.assert_close(stats[ss + lo : ss + hi].double(), expected_stats, atol=0.0006, rtol=0)
+                o_rows, stats_rows = values["o"][os + lo : os + hi], stats[ss + lo : ss + hi]
+                torch.testing.assert_close(o_rows.double(), expected[: len(o_rows)], atol=0.004, rtol=0.004)
+                torch.testing.assert_close(stats_rows.double(), expected_stats[: len(stats_rows)], atol=0.0006, rtol=0)
             live_o[starts["o"][b] : starts["o"][b] + nq] = True
             live_stats[starts["stats"][b] : starts["stats"][b] + nq] = True
         if key_growth != 1.0 and any(nq and nk for nq, nk in zip(ql, kl)):
@@ -367,6 +378,8 @@ def test_paged_thd_origins_rebind_and_capture(
         assert torch.all(values["o"][~live_o] == -17)
         assert torch.all(stats[~live_stats] == -29)
         assert torch.all(values["backing_o"][..., d_v:] == -17)
+        assert torch.all(values["backing_o"][len(values["o"]) :] == -17)
+        assert torch.all(values["backing_stats"].view(-1)[values["stats"].numel() :] == -29)
         assert torch.isnan(values["k"][-1]).all() and torch.isnan(values["v"][-1]).all()
 
     captures = []
