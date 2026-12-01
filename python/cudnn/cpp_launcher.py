@@ -158,7 +158,9 @@ def cpp_launched(fn=None, *, env=(), stream=None):
         # A shape seen a few times only is counted and nothing else: the key costs more than a call that never repeats can save.
         probe = args[0] if args else kwargs.get(first)
         hot = HOT_CALLS
-        if type(probe) in (_TENSORS or _tensor_types()):
+        if not (_TENSORS or _tensor_types()):  # without torch nothing is recorded
+            return fn(*args, **kwargs)
+        if type(probe) in _TENSORS:
             shape = probe.shape
             seen = warm.get(shape, 0)
             if seen < hot // 2:
@@ -239,7 +241,12 @@ def _load():
 
 
 def _tensor_types():
-    _load()
+    global _torch
+    if _torch is None:
+        try:
+            _load()
+        except ImportError:
+            _torch = False
     return _TENSORS
 
 
