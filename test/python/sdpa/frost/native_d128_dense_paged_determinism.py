@@ -18,8 +18,9 @@ _CASES = [
 ]
 
 
-def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=None, pack=True, num_q_heads=8):
+def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=None, pack=True, num_q_heads=8, shared=False):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from cudnn.sdpa.fwd.kernels.sm107 import shared_half_contract
 
     _rubin_only()
     dtype, kv_dtype = getattr(torch, dtype_name), getattr(torch, kv_name)
@@ -106,10 +107,13 @@ def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=Non
                 pack_gqa=pack,
                 tile_n=tile_n,
             )
+            if shared:
+                # The graph lowering attaches the selected shared body the same way.
+                api._selected_kernel = shared_half_contract.Geometry(shared_half_contract.SINGLE_Q, head_dim)
             api.check_support()
             api.compile()
             kernel = "d512_f16_2x2/kernel.py" if head_dim >= 512 else "d256_f16_lookahead/kernel.py" if head_dim == 256 else "d128_f16_multi_q/kernel.py"
-            assert api._k_mod.__file__.endswith(f"sm107/{kernel}")
+            assert api._k_mod.__file__.endswith("sm100/d128_f16_single_q/kernel.py" if shared else f"sm107/{kernel}")
             assert api.flavor == (head_dim, dv)
             assert api._k_mod.CFG.PAGED_KV and not api._k_mod.CFG.THD_VARLEN
             plans[b] = api
@@ -167,8 +171,8 @@ def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=Non
 
 
 @pytest.mark.parametrize("dtype_name,kv_name,cga,split,tile_n", _CASES)
-def test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=None, pack=True):
-    run, inputs = _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=head_dim, value_dim=value_dim, pack=pack)
+def test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=None, pack=True, shared=False):
+    run, inputs = _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=head_dim, value_dim=value_dim, pack=pack, shared=shared)
     target = assert_replays(lambda: run([0]), repeats=4)
     for order in ([1, 0, 2], [2, 1, 0], [0, 1, 0, 2, 3], [4, 0, 3], [1] * 64 + [0] + [2] * 64):
         actual = snapshot(run(order))
@@ -177,5 +181,14 @@ def test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, head_d
                 assert_bitwise({n: actual[n][row : row + 1] for n in target}, target, f"batch row {row}")
     run([0, 1, 2, 3, 4], capture=True)
     actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
-    suffix = "" if pack else "-unpacked"
+    suffix = ("" if pack else "-unpacked") + ("-shared-single-q" if shared else "")
     assert_golden(f"sdpa-half-d{head_dim}-dense-paged-{dtype_name}-{kv_name}-cga{cga}-split{split}-n{tile_n}{suffix}", inputs, actual)
+
+
+@pytest.mark.parametrize(
+    "dtype_name,kv_name,split,head_dim",
+    [("bfloat16", "bfloat16", 4, 128), ("float16", "float8_e4m3fn", 2, 128), ("float16", "float16", 1, 64)],
+)
+def test_shared_single_q_replay_batch_and_golden(dtype_name, kv_name, split, head_dim):
+    """Dense-Q paged graphs at CGA 1 / TILE_N 128 select the shared single-Q body."""
+    test_replay_batch_and_golden(dtype_name, kv_name, 1, split, 128, head_dim=head_dim, shared=True)

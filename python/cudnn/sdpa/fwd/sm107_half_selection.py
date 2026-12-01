@@ -90,6 +90,18 @@ def select_sm107_half_geometry(facts, knobs, *, flavor, packed_split, thd_decode
     if d == 64 and facts.uniform_dtype and cga == 1 and tile_n == 128:
         if (split > 1 and (not facts.has_paged_kv or facts.thd)) or short_q:
             return single_q()
+    # Dense-Q paged small heads also use the shared body; partial packs need the native one.
+    if (
+        d <= 128
+        and cga == 1
+        and tile_n == 128
+        and facts.has_paged_kv
+        and not facts.thd
+        and 128 % group == 0
+        and (d == 128 or facts.uniform_dtype)
+        and not (facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp)
+    ):
+        return single_q()
     if (
         d == 128
         and cga == 1
