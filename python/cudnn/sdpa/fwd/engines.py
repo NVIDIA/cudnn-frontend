@@ -1388,10 +1388,11 @@ def effective_tile_ns(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
         selected == (64, 64)
         and facts.thd
         and not (facts.is_fp8 or facts.is_mxfp8)
-        and (capabilities.sm_lo == 100 or (knobs is not None and (knobs.split_kv or 1) > 1))
+        and (capabilities.sm_lo == 100 or (capabilities.sm_lo != 90 and knobs is not None and (knobs.split_kv or 1) > 1))
     ):
         # Native SM100 D64 THD and the shared split body use N128. The N64
         # small-tile factory serves dense, unpacked inputs on SM100 only.
+        # SM90's three-WG split body keeps the row's N64.
         return frozenset({128})
     if capabilities.sm_lo == 107 and facts.is_fp8 and not facts.is_mxfp8:
         # Explicit per-tensor widths do not inherit the half-precision resident-arm

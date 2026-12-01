@@ -2357,7 +2357,36 @@ def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
     assert placement.place(row, f(s_q=128, max_total_seq_len_q=512)) == placement.LEAD  # 64 packed tiles: under one wave
     assert placement.place(row, f(h_q=64, h_kv=8, s_q=128, max_total_seq_len_q=512)) == placement.TRAIL  # 512 tiles
     assert placement.place(row, f(s_q=256, max_total_seq_len_q=1024)) == placement.TRAIL
-    for h_q, h_kv in ((40, 8), (16, 16), (24, 8)):  # groups 5, 1, 3: outside the packed domain
-        x = f(h_q=h_q, h_kv=h_kv)
+    for h_q, h_kv in ((40, 8), (16, 16), (24, 8)):  # groups 5, 1, 3 past decode: outside the packed domain
+        x = f(h_q=h_q, h_kv=h_kv, s_q=32, max_total_seq_len_q=128)
         assert not heuristics._sm90_paged_thd_packed(row.capabilities, x)
         assert first(x).pack_gqa is not True and first(x).split_kv in (None, 1)
+
+
+@pytest.mark.L0
+def test_sm90_paged_thd_decode_splits_and_places():
+    """Study sm90_paged_thd_decode_20261201: SM90 THD-Q paged decode / MTP (S_q <= 16) of any group, causal or mask-free, takes
+    the SM90 split model (packed where the group divides the 64-row tile) and leads ahead of the padded-Q paged table, except
+    single-row graphs of an unpackable group, single-row and unpacked graphs past one wave of unsplit CTAs. One cell per class."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
+
+    row = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
+    engine = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm90_f16_three_wg")
+    f = lambda **over: _sm107_paged_facts(
+        **{**dict(b=1, h_q=32, h_kv=8, s_q=1, s_kv=32768, max_total_seq_len_q=1, device_cc=(9, 0), device_sm_count=132), **over}
+    )
+
+    def first(x):
+        return next(k for k in heuristics._knob_sets(engine, x) if mismatch(engine.capabilities, x, k) is None)
+
+    for x in (f(), f(causal=False, bottom_right=False), f(d_qk=64, d_v=64, s_q=16, max_total_seq_len_q=16)):  # GQA decode, mask-free, D64 MTP
+        assert first(x).pack_gqa is True and first(x).split_kv > 1
+        assert placement.place(row, x) == placement.LEAD
+    mha = f(h_q=16, h_kv=16, s_q=4, max_total_seq_len_q=4)
+    assert first(mha).pack_gqa is not True and first(mha).split_kv > 1
+    assert placement.place(row, mha) == placement.LEAD
+    assert placement.place(row, f(h_q=40, h_kv=8, s_q=4, max_total_seq_len_q=4)) == placement.LEAD  # group 5 MTP, unpacked
+    assert placement.place(row, f(h_q=40, h_kv=8)) == placement.TRAIL  # group 5 single row
+    wide = f(b=64, s_kv=4096, max_total_seq_len_q=64)  # 512 unsplit CTAs
+    assert placement.place(row, wide) == placement.TRAIL
+    assert first(wide).split_kv in (None, 1)

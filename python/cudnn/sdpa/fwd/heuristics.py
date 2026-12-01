@@ -303,6 +303,8 @@ _SM90_DECODE_SPLIT_D_SHAPES = frozenset({(128, 128), (192, 128), (192, 192), (25
 # SM90 paged THD prefill on the three-WG body (sm90_paged_thd_split_20261130) takes the same constants with this many CTAs resident per
 # SM: the body is latency-bound (one K/V stage), so its best splits measured past one wave of single CTAs.
 _SM90_PAGED_THD_CTAS_PER_SM = 3
+SM90_PAGED_THD_DECODE_MAX_S_Q = 16
+SM90_PAGED_THD_DECODE_UNSPLIT_WAVES = 2
 # SM80 half d256 decode on the short-d256 tile (64-row Q tile, 32-key KV tiles), paged at S_q <= 16 and dense single-row: the wave
 # model mis-splits it in both directions, so it takes a direct rule (_sm80_d256_decode_split_choice): the largest power-of-two split
 # that keeps >= 8 KV tiles per split and <= 16 waves of CTAs. Dense S_q 2-16 keeps the shared model: its S_q 16 cells conflict with
@@ -2521,18 +2523,20 @@ def _sm107_paged_half(caps: Capabilities, facts) -> bool:
     return caps.sm_lo == 107 and facts.has_paged_kv and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
 
 
+def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
+    """SM90 paged THD graphs that take the SM90 split model: causal prefill on the timed groups (sm90_paged_thd_split_20261130), and
+    decode / MTP (S_q <= 16) of any group, causal or mask-free (sm90_paged_thd_decode_20261201)."""
+    if not (sm90_paged_thd_domain(caps, facts) and facts.d_qk == facts.d_v and facts.d_qk in (64, 128, 256) and facts.h_kv > 0 and facts.h_q % facts.h_kv == 0):
+        return False
+    if facts.causal and facts.h_q // facts.h_kv in (4, 8, 16):
+        return True
+    return facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q and facts.window_left is None and not (facts.has_sink or facts.has_bias or facts.has_kv_mask)
+
+
 def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
-    """SM90 paged THD causal graphs on the timed head pairs and groups (sm90_paged_thd_split_20261130): they pack (0.22-0.99 of
-    unpacked on all 84 training rows) and take the SM90 split model."""
-    return (
-        sm90_paged_thd_domain(caps, facts)
-        and facts.causal
-        and facts.d_qk == facts.d_v
-        and facts.d_qk in (64, 128, 256)
-        and facts.h_kv > 0
-        and facts.h_q % facts.h_kv == 0
-        and facts.h_q // facts.h_kv in (4, 8, 16)
-    )
+    """The SM90 paged THD split domain packs every group the 64-row Q tile divides (packed 0.22-0.99 of unpacked on F1K's rows)."""
+    group = facts.h_q // facts.h_kv if facts.h_kv > 0 else 1
+    return _sm90_paged_thd_split(caps, facts) and group > 1 and 64 % group == 0
 
 
 def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
@@ -2823,7 +2827,7 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int]) -> 
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
     if _sm80_paged_decode_split(caps, facts):
         return dict(_SM80_PAGED_DECODE_SPLIT)
-    if _sm90_decode_split(caps, facts) or _sm90_paged_thd_packed(caps, facts):
+    if _sm90_decode_split(caps, facts) or _sm90_paged_thd_split(caps, facts):
         return dict(
             cta_cost=_SM90_SPLIT_KV_CTA_COST,
             combine_cost=_SM90_SPLIT_KV_COMBINE_COST,
@@ -2950,7 +2954,7 @@ def _split_points(
     if (
         caps.split_d_shapes is not None
         and _selected_d_shape(caps, facts, SdpaFwdKnobs(split_kv=2, pack_gqa=pack_g > 1, cga=cga)) not in caps.split_d_shapes
-        and not _sm90_paged_thd_packed(caps, facts)
+        and not _sm90_paged_thd_split(caps, facts)
     ):
         return [no_split]
     # Paged KV is padded by construction and the split composes with the
@@ -2960,7 +2964,7 @@ def _split_points(
     # Under a window the FP8 model counts the whole cache, so a windowed FP8 sink graph keeps the
     # unsplit plan; MXFP8 keeps it too, and a gated graph's split (the gate rides its combine) carries no sink.
     if (
-        (facts.thd and not ragged_decode and not _sm90_paged_thd_packed(caps, facts))
+        (facts.thd and not ragged_decode and not _sm90_paged_thd_split(caps, facts))
         or (
             facts.has_sink
             and (
@@ -3110,6 +3114,11 @@ def _split_points(
         )
 
     split = _sm80_d256_decode_split_choice(facts, tile_m, tile_n, pack_g, sm_count) if _sm80_d256_decode_split(caps, facts, tile_m) else _choose(physical=True)
+    if _sm90_paged_thd_split(caps, facts) and facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q:
+        # SM90 THD-Q decode / MTP whose unsplit launch already fills this many waves ran fastest unsplit on every timed row.
+        launch = _split_launch(caps, facts, tile_m, tile_n, cga, pack_g)
+        if launch.q_tiles * launch.heads_q * facts.b >= SM90_PAGED_THD_DECODE_UNSPLIT_WAVES * sm_count:
+            split = no_split
     if _sm80_window_decode(caps, facts):
         split = min(split, _sm80_window_split_cap(facts, tile_m, tile_n, pack_g))
     if _sm107_window_decode(caps, facts):
