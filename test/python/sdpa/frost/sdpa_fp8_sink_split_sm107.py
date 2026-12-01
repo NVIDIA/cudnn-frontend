@@ -21,8 +21,16 @@ def test_native_fp8_sink_split_rebind_replay(d, dv, split, dtype, output):
     sq = 1 if split == 2 else 17
     sink = torch.linspace(-120, 120, 4, device="cuda").view(1, 4, 1, 1)
     g, vp, ws, bufs, tensors = shared._case(arch="sm107", d=d, dv=dv, sq=sq, skv=256, split_kv=split, dtype=dtype, output_dtype=output, sink=sink)
+    from cudnn.engines.manifest import family_for
+    from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.contract import NAME as MULTI_Q, Geometry as MultiQ
+
     selected = g.plans[g._plan_index]
-    g.create_execution_plan(selected.engine_id, replace(selected.knobs, pack_gqa=split == 9, sched_policy=split % 3))
+    eid, knobs = selected.engine_id, replace(selected.knobs, pack_gqa=split == 9, sched_policy=split % 3)
+    multi_q = family_for(g).offered_ids()[MULTI_Q]
+    if d != 192 and eid != multi_q:
+        # Decode defaults to the swap-AB record, and this test covers the native multi-Q body.
+        eid, knobs = multi_q, MultiQ(d_flavor=d, cga=1).canonical_knobs(knobs)
+    g.create_execution_plan(eid, knobs)
     g.select_plan(len(g.plans) - 1)
     g.check_support()
     g.build_plans()

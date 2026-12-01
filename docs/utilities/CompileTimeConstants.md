@@ -15,6 +15,9 @@ removing the binding restores the graph default. CUDA Graph capture snapshots
 host scalar values at capture time. Updating a host scalar afterwards takes
 effect on a new execute/capture, while device tensor inputs remain live on replay.
 `COMPILE_TIME_CONST` is baked into the graph and is not a runtime input slot.
+Only runtime scalars you create as graph inputs can be overridden. A scalar an
+operation creates from a value attribute, such as SDPA's float `attn_scale`, is
+graph-owned: a variant-pack entry under its UID is ignored.
 
 The C++ sorted-pointer overload accepts either the full sorted UID list or the
 original list containing only required bindings. The latter uses every graph

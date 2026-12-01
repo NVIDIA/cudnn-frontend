@@ -76,10 +76,10 @@ def _fold_amax(value, tensor):
         nvvm.atomicrmw(nvvm.AtomicOp.MAX, Pointer(tensor.iterator.raw_ptr(), dtype=cutlass.Int32), value.bitcast(cutlass.Int32))
 
 
-def _pack_fp8(values):
+def _pack_fp8(values, dtype=FP8):
     words = []
     for chunk in range(len(values) // 16):
-        packed = fp32_to_fp8_pack(values[chunk * 16 : chunk * 16 + 16], dtype=FP8)
+        packed = fp32_to_fp8_pack(values[chunk * 16 : chunk * 16 + 16], dtype=dtype)
         words.extend(packed[j] for j in range(4))
     return cutlass.Vector.from_elements(tuple(words), cutlass.Int32)
 
@@ -148,7 +148,7 @@ def _sf_copy(tmem_base, col, smem_desc, groups: cutlass.Constexpr[int]):
             )
 
 
-def _mma_desc(m, n, k, *, atranspose=False, btranspose=False, mx=MX, k_hw=None):
+def _mma_desc(m, n, k, *, atranspose=False, btranspose=False, mx=MX, k_hw=None, dtype=FP8):
     k_hw = CFG.K_HW if k_hw is None else k_hw
     if mx:
         return MmaDesc(
@@ -180,7 +180,7 @@ def _mma_desc(m, n, k, *, atranspose=False, btranspose=False, mx=MX, k_hw=None):
         btranspose=btranspose,
         cta_group=1,
         idesc=nvvm.Tcgen05InstrDesc.build(
-            c_dtype=cutlass.Float32, a_dtype=FP8, b_dtype=FP8, m_dim=m, n_dim=n, k_dim=int(k_hw == 64), a_major=int(atranspose), b_major=int(btranspose)
+            c_dtype=cutlass.Float32, a_dtype=dtype, b_dtype=dtype, m_dim=m, n_dim=n, k_dim=int(k_hw == 64), a_major=int(atranspose), b_major=int(btranspose)
         ),
         kind=nvvm.Tcgen05MMAKind.F8F6F4,
     )
@@ -206,8 +206,8 @@ def _output(
     scaled = _scale_pairs([vals[i] for i in range(64)], factor)
     if cutlass.const_expr(amax is not None):
         _fold_amax(abs_max_tree(scaled), amax)
-    if cutlass.const_expr(dtype == FP8):
-        _store_chunks(slab, A, row, _pack_fp8(_scale_pairs(scaled, out_scale)), group * 4, 4)
+    if cutlass.const_expr(dtype in (cutlass.Float8E4M3FN, cutlass.Float8E5M2)):
+        _store_chunks(slab, A, row, _pack_fp8(_scale_pairs(scaled, out_scale), dtype), group * 4, 4)
     else:
         words = cutlass.Vector.from_elements(tuple(fp32_to_fp16(scaled[2 * i], scaled[2 * i + 1], dtype=dtype) for i in range(32)), cutlass.Int32)
         _store_chunks(slab, A + group * M * 128, row, words, 0, 8)
