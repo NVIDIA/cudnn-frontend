@@ -2719,6 +2719,21 @@ SM107_WINDOW_SPLIT_MAX_UNITS = 96  # so does a launch of this many (Q tile, head
 SM107_WINDOW_SPLIT_CAP_FACTOR = 4  # elsewhere at most this many splits per window tile (power of two at or above)
 
 
+SM107_WIDE_SPLIT_SHAPES = ((192, 128), (512, 512), (576, 512))  # the D192 multi-Q and D512 / D576 2x2 flavors
+SM107_WIDE_TAIL_SPLIT_MIN_TILES = 16  # a dense cache off the KV tile splits from this many KV tiles (shorter ones lost to unsplit)
+
+
+def _sm107_wide_packed_split(caps: Capabilities, facts, cga, pack_g: int) -> bool:
+    """Rubin packed half splits on the wide flavors, which compose with the scalar KV-tail mask (a dense cache off the KV tile)."""
+    return (
+        caps.sm_lo == 107
+        and pack_g > 1
+        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+        and not (facts.is_fp8 or facts.is_mxfp8)
+        and _selected_d_shape(caps, facts, SdpaFwdKnobs(split_kv=2, pack_gqa=True, cga=cga)) in SM107_WIDE_SPLIT_SHAPES
+    )
+
+
 def _sm107_window_decode(caps: Capabilities, facts) -> bool:
     """Rubin half sliding-window decode on a paged cache with padded Q, S_q <= 16: the domain of _sm107_window_split, the range
     its study timed."""
@@ -2958,10 +2973,12 @@ def _split_points(
         # combine would write the un-gated O (mismatch declines the same pair,
         # so this is hygiene: never PROPOSE a knob the row cannot honour).
         return [no_split]
-    if _synth_kv_padding(caps, facts):
+    wide_tail = _sm107_wide_packed_split(caps, facts, cga, pack_g) and _ceil_div(facts.s_kv, tile_n or 128) >= SM107_WIDE_TAIL_SPLIT_MIN_TILES
+    if _synth_kv_padding(caps, facts) and not wide_tail:
         # D128 scalar-tail splitting is available explicitly. Keep automatic
-        # selection conservative until this tail domain is independently tuned;
-        # paged graphs continue to use their existing live-length split rule.
+        # selection conservative until this tail domain is independently tuned
+        # (the Rubin wide flavors are: wide_tail); paged graphs continue to use
+        # their existing live-length split rule.
         return [no_split]
     # A quantized O is a legal split target: the partials stay WIDER than the
     # O dtype whatever it is, and the combine performs the only cast down to it.

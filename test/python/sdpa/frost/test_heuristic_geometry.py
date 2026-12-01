@@ -922,6 +922,25 @@ def test_rubin_nonpaged_wide_gqa_decode_packs_on_its_owner(monkeypatch, d_qk, d_
 
 
 @requires_dsl
+@pytest.mark.parametrize("d_qk,d_v,h_q,h_kv", [(192, 128, 64, 4), (512, 512, 64, 1)], ids=["d192", "d512"])
+@pytest.mark.parametrize("long_cache", [True, False], ids=["long", "short"])
+def test_rubin_nonpaged_wide_offtile_cache_splits_from_min_tiles(monkeypatch, d_qk, d_v, h_q, h_kv, long_cache):
+    """A dense cache off the 128-key tile (the scalar KV-tail mask) splits on the Rubin wide flavors once it holds
+    SM107_WIDE_TAIL_SPLIT_MIN_TILES KV tiles, and stays unsplit below; every proposed plan is one its owner admits."""
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    tiles = 8 * heur.SM107_WIDE_TAIL_SPLIT_MIN_TILES if long_cache else heur.SM107_WIDE_TAIL_SPLIT_MIN_TILES - 1
+    facts = _facts(b=1, h_q=h_q, h_kv=h_kv, s_q=1, s_kv=128 * tiles - 37, d_qk=d_qk, d_v=d_v, device_cc=(10, 7), device_sm_count=208)
+    offered = _rubin_offered()
+    plans = heur.recommend("A", facts, offered)
+    assert plans and plans[0].knobs.pack_gqa
+    assert ((plans[0].knobs.split_kv or 1) > 1) == long_cache
+    by_id = {offered[s.name]: s for s in ENGINE_SPECS if s.name in offered}
+    assert all(mismatch(by_id[p.engine_id].capabilities, facts, p.knobs) is None for p in plans)
+
+
+@requires_dsl
 @pytest.mark.parametrize("sink", [True, False])
 @pytest.mark.parametrize("window", [None, 128])
 @pytest.mark.parametrize("b", [1, 16])
