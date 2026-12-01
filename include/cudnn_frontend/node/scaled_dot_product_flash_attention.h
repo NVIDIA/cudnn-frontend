@@ -204,6 +204,16 @@ class SDPANodeBase : public NodeCRTP<DerivedT> {
                 descale_q->get_reordering_type() == TensorReordering_t::F8_128x4);
     }
 
+    // A bottom-right band with no left bound masks nothing when Q holds at most one row per sequence (Q's row dim
+    // bounds every sequence's rows in the padded, ragged and paged layouts alike). The expansion leaves it out:
+    // with it, the backend picks a decode plan up to ~50x slower than for the unmasked graph (GitHub #3024).
+    bool
+    band_masks_nothing() const {
+        return attributes.inputs.at(input_names::Q)->get_dim()[2] == 1 && !attributes.left_bound.has_value() &&
+               attributes.diagonal_alignment == DiagonalAlignment_t::BOTTOM_RIGHT &&
+               attributes.right_bound.has_value() && attributes.right_bound.value() >= 0;
+    }
+
     // Helper function to infer KV sequence length
     // Note that it cannot be run as part of infer_properties_node as
     // this is being used in pre_validate_node
@@ -989,7 +999,7 @@ class CompositeSDPANode : public SDPANodeBase<CompositeSDPANode> {
         }
 
         // Apply (bottom-right) causal masking (with right bound) and/or set the left bound
-        if (attributes.left_bound.has_value() || attributes.right_bound.has_value()) {
+        if ((attributes.left_bound.has_value() || attributes.right_bound.has_value()) && !band_masks_nothing()) {
             auto graph_                  = std::make_shared<Graph>();
             std::shared_ptr<INode> node_ = std::static_pointer_cast<INode>(graph_);
             node_->context               = this->context;
@@ -2561,7 +2571,7 @@ class UnifiedSDPANode : public SDPANodeBase<UnifiedSDPANode> {
         }
 
         // Optional casual masking
-        if (attributes.left_bound.has_value() || attributes.right_bound.has_value()) {
+        if ((attributes.left_bound.has_value() || attributes.right_bound.has_value()) && !band_masks_nothing()) {
             if (!subgraph) init_subgraph();
 
             auto s_q         = attributes.inputs[input_names::Q]->get_dim()[2];
