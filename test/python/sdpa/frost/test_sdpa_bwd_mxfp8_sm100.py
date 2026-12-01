@@ -583,7 +583,11 @@ def test_default_walk_replays_bitwise(monkeypatch, d, hq, hkv, left):
     dQ / dK / dV must replay bitwise."""
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     kw = {} if left is None else dict(left_bound=left)
-    _run(d=d, hq=hq, hkv=hkv, sq=1024, skv=1024, causal=True, pin=False, repeat_outputs=8, **kw)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        _run(d=d, hq=hq, hkv=hkv, sq=1024, skv=1024, causal=True, pin=False, repeat_outputs=8, **kw)
+    stream.synchronize()
 
 
 @pytest.mark.L0
