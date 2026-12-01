@@ -181,8 +181,11 @@ def _sm100_quantized_leads(facts) -> bool:
     square, full-length graphs in the classes where FROST led the backend on two holdouts. Inside it: a sliding window with
     GQA (D64 / D128), or with FP8 at D64; causal GQA D128 for MXFP8, and on cc 10.0 for FP8. Every other graph trails the
     backend, including D64 without a window (parity), tile-aligned D128 MHA and D128 without a mask. Only the measured
-    gradient dtypes lead: E4M3 for the per-tensor FP8 row, BF16 for MXFP8."""
+    gradient dtypes lead: E4M3 for the per-tensor FP8 row, BF16 for MXFP8. A deterministic per-tensor FP8 graph trails: the
+    study timed none."""
     if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q != facts.s_kv or facts.padded or facts.seq_q_trim:
+        return False
+    if facts.is_fp8 and facts.deterministic:
         return False
     if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128)) or facts.right_band_widening:
         return False

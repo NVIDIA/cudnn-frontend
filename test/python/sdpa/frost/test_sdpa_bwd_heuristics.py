@@ -442,6 +442,7 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
     "dt, cc, over, lead",
     [
         ("fp8", (10, 0), dict(h_kv=1), True),  # causal GQA D128
+        ("fp8", (10, 0), dict(h_kv=1, deterministic=True), False),  # deterministic FP8: not in the study
         ("fp8", (10, 3), dict(h_kv=1), False),
         ("fp8", (10, 7), dict(h_kv=1), False),  # the D128 pair on cc 10.7: offered behind the backend
         ("fp8", (10, 0), dict(), False),  # tile-aligned MHA D128
