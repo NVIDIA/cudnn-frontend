@@ -4161,6 +4161,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     graph leads with its load-balancing order.
     """
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
+    from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
 
     out = []
     for spec in ENGINE_SPECS:
@@ -4173,11 +4174,21 @@ def _recommend_batch_invariant(kind, facts, offered):
         scheds = [SCHED_NATURAL]
         if not facts.thd and (facts.causal or facts.right_band_widening):
             scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
-        for pack in packs:
-            for sched in scheds:
-                knobs = SdpaFwdKnobs(sched_policy=sched, tile_m=64, tile_n=64, cga=1, pack_gqa=pack, split_kv=1)
-                if mismatch(spec.capabilities, facts, knobs) is None:
-                    out.append(PlanConfig(engine_id, knobs))
+        # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid leaves SMs idle.
+        chunks = _sm90_bi.chunk_count(facts) if _sm90_bi.split_domain(facts) else 1
+        splits = [False]
+        if chunks > 1:
+            pack_g = gcd(facts.h_q // facts.h_kv, 64) if packs[0] else 1
+            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // 64)
+            splits = [True, False] if units < (facts.device_sm_count or 132) else [False, True]
+        for split in splits:
+            for pack in packs:
+                for sched in scheds:
+                    knobs = SdpaFwdKnobs(
+                        sched_policy=sched, tile_m=64, tile_n=64, cga=1, pack_gqa=pack, split_kv=chunks if split else 1, kv_chunk_split=split or None
+                    )
+                    if mismatch(spec.capabilities, facts, knobs) is None:
+                        out.append(PlanConfig(engine_id, knobs))
     return out if kind == "A" else out[:1]
 
 

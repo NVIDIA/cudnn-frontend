@@ -97,6 +97,8 @@ class _Run:
         if plan is not None:
             self.g.select_plan(plan)
             self.g.build_plans()
+            # Each plan sizes its own workspace: a split placement holds its chunk partials there.
+            self.ws = torch.empty(max(self.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
         self.out["o"].fill_(float("nan"))
         self.out["stats"].fill_(float("nan"))
         self.ws.fill_(255)
@@ -445,3 +447,25 @@ def test_unserved_request_raises_instead_of_falling_back(when):
         g.build_plans()
     with pytest.raises(Exception):
         _execute(g, pack, o, st)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("sink_value", [None, 2.0], ids=["no_sink", "sink"])
+def test_every_plan_matches_the_fused_rows(sink_value):
+    """Every plan the note offers for dense-Q graphs -- the fused fold and the split placement (KV_CHUNK_SPLIT: one
+    absolute chunk per CTA, then the ordered fixup), packed or not, in any scheduler order -- stores the THD fused rows."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
+    reference = _thd(reqs, _full(reqs), d, dtype, sink=sink).launch()
+    n = reqs[0][0].shape[0]
+    split_seen = False
+    for label, run in (
+        ("paged decode", _dense(reqs, [(0, p, p + 1) for p in (511, 512, 1023, n - 1)] + [(1, 516, 517), (3, 0, 1)], d, dtype, sink=sink, page=64)),
+        ("dense prefill", _dense(reqs, _full(reqs), d, dtype, sink=sink)),
+    ):
+        for plan in run.plans:
+            knobs = run.g.get_engine_and_knobs_at_index(plan)[1]
+            split_seen |= knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+    assert split_seen

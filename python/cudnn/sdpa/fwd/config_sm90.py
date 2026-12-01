@@ -741,8 +741,10 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if params.batch_invariant:
         if flavor != D512_FLAVOR:
             raise ValueError(f"{name} has no batch-invariant class; the three-warpgroup body serves it")
-        if params.scale_mode != SCALE_POSITIVE or params.has_bias or params.split_kv != 1:
-            raise ValueError(f"{name} batch-invariant class requires a positive scale, no bias and split_kv 1")
+        if params.scale_mode != SCALE_POSITIVE or params.has_bias:
+            raise ValueError(f"{name} batch-invariant class requires a positive scale and no bias")
+        if params.split_kv != 1 and (bi_chunk_tiles(params) == 0 or params.thd_varlen):
+            raise ValueError(f"{name} batch-invariant split needs merged chunks (head tile <= 256) and dense queries")
     if params.thd_varlen and params.split_kv > 1 and not params.page_size:
         raise ValueError("SM90 THD split-KV requires paged KV")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):

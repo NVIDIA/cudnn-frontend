@@ -966,13 +966,14 @@ this forward result does not establish a backward or cross-runtime guarantee.
 `pygraph.sdpa` with the `BATCH_INVARIANT` numerical note runs engine 20571 (`sdpa_fwd_sm90_bi`). A row's O and Stats
 keep their bytes across the dense padded, THD ragged, dense-Q paged and THD-Q paged layouts, full prefill, chunked
 prefill, decode and multi-token decode of the same token, permuted, isolated and duplicated batches, every plan the note
-offers (PackGQA, scheduler order), repeated launches and CUDA Graph replay, on H100 SXM (cc 9.0), for FP16 and BF16 at
+offers (PackGQA, scheduler order, the fused fold or the `KV_CHUNK_SPLIT` split placement with its ordered fixup), repeated
+launches and CUDA Graph replay, on H100 SXM (cc 9.0), for FP16 and BF16 at
 D64, D128, D256 and D512, with request lengths that cross the class's 512-key chunks, sinks and a left window. Unused
 paged-pool rows hold NaN in these checks. Outputs stay within the usual tolerance of an FP64 reference.
 
 The class is defined per GPU architecture and software stack: bytes are not promised across other architectures or
-across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the class. Additive bias and
-split-KV plans are unsupported. Backward graphs do not take the note.
+across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the class. Additive bias is
+unsupported, and the split placement serves dense queries up to D256. Backward graphs do not take the note.
 
 ## SM90 D512-body additive-bias forward
 

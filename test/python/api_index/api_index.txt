@@ -1081,6 +1081,7 @@ cudnn.knob_type.IDX_MODE
 cudnn.knob_type.INPUT_TMA_ENABLE
 cudnn.knob_type.KBLOCK
 cudnn.knob_type.KERNEL_CFG
+cudnn.knob_type.KV_CHUNK_SPLIT
 cudnn.knob_type.LDGA
 cudnn.knob_type.LDGB
 cudnn.knob_type.LDGC
