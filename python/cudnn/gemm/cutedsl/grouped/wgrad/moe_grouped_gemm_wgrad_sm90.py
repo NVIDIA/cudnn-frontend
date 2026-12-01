@@ -71,6 +71,11 @@ class MoEGroupedGemmWgradBF16KernelSm90:
     :param input_order: ``WGradInputOrder.Tensor2D``.
     :param pingpong: Two MMA warp groups own alternate tiles, so one's epilogue overlaps the other's mainloop.
         The tile must be 128x192 and the cluster (2, 1).
+    :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream, so this kernel's setup
+        (shared memory, barriers, scheduler state) overlaps that kernel's tail; every thread waits for that grid before
+        its first global memory access. The helper kernel that resets the tile counter is launched the same way and
+        waits at its start, so the chain is previous kernel -> helper -> this kernel.
+    :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
     """
 
     FIX_PAD_SIZE = 256
@@ -142,6 +147,8 @@ class MoEGroupedGemmWgradBF16KernelSm90:
         weight_mode: MoEWeightMode = MoEWeightMode.DENSE,
         input_order: WGradInputOrder = WGradInputOrder.Tensor2D,
         pingpong: bool = False,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
     ):
         if use_2cta_instrs or accumulate_on_output:
             raise ValueError("SM90 wgrad has no 2-CTA MMA and no accumulate_on_output")
@@ -158,6 +165,8 @@ class MoEGroupedGemmWgradBF16KernelSm90:
         if pingpong_error is not None:
             raise ValueError(f"SM90 wgrad: {pingpong_error}")
         self.pingpong = pingpong
+        self.use_pdl = use_pdl
+        self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
         if pingpong:
             # Two MMA warp groups, each with the whole 128-row tile (two WGMMA M blocks) and its own epilogue.
             self.atom_layout_mnk = (1, 1, 1)
@@ -332,7 +341,7 @@ class MoEGroupedGemmWgradBF16KernelSm90:
 
         self.shared_storage = SharedStorage
 
-        self.helper_kernel(workspace.iterator).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream, min_blocks_per_mp=1)
+        self.helper_kernel(workspace.iterator).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream, min_blocks_per_mp=1, use_pdl=self.use_pdl)
         self.kernel(
             tiled_mma,
             tma_atom_a,
@@ -357,11 +366,16 @@ class MoEGroupedGemmWgradBF16KernelSm90:
             smem=self.shared_storage.size_in_bytes(),
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
     def helper_kernel(self, workspace_ptr):
         """One thread resets the scheduler's tile counter."""
+        # use_pdl: the main kernel waits for this one only, so this one waits for the kernel before it (the producer of
+        # the operands, or an earlier launch still claiming from this counter).
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
         counter[0] = cutlass.Int32(0)
 
@@ -396,6 +410,8 @@ class MoEGroupedGemmWgradBF16KernelSm90:
         rz = release_zero(rz_arg)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
+        if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
+            cute.arch.griddepcontrol_launch_dependents()
         if warp_idx == self.tma_warp_id:
             cpasync.prefetch_descriptor(tma_atom_a)
             cpasync.prefetch_descriptor(tma_atom_b)
@@ -465,6 +481,11 @@ class MoEGroupedGemmWgradBF16KernelSm90:
             cute.arch.cluster_wait()
         else:
             self.cta_sync_barrier.arrive_and_wait()
+        # use_pdl: the setup above touches no global memory; the kernel before this one on the stream (the helper
+        # kernel) may still be running, so every thread waits for it here. The helper itself waited for the producer of
+        # A, B, the offsets or the output, so this covers both.
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         ext = WgradGemmSchedExtension(
             tensormap_ctor=TensormapWorkspace(workspace_ptr, []),

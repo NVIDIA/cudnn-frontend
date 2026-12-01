@@ -11,6 +11,7 @@ import torch
 from cudnn.tensor_adapter import has_wgmma
 import cudnn
 
+from determinism_utils import assert_bitwise, snapshot
 from gemm.cutedsl.test_grouped_gemm_sm90 import override_schedule
 from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import (
     assert_grouped_gemm_wgrad_close,
@@ -217,3 +218,149 @@ def test_sm90_wgrad_rejects_sm100_names():
             acc_dtype=torch.float32,
             wgrad_dtype=problem["output_dtype"],
         )
+
+
+# ---------------------------------------------------------------------------
+# Kernel class options (MoEGroupedGemmWgradBF16KernelSm90; the SM90 wrapper does not take them)
+# ---------------------------------------------------------------------------
+
+# (mma_tiler_mn, cluster_shape_mn) per schedule: pingpong runs only on 128x192 tiles and (2, 1) clusters.
+KERNEL_CONFIGS = {"cooperative": ((128, 256), (2, 1)), "pingpong": ((128, 192), (2, 1))}
+KERNEL_GROUPS = (256, 0, 1024, 256, 0, 0, 512, 2048)
+KERNEL_M, KERNEL_N = 1024, 768
+
+
+def kernel_problem():
+    return make_grouped_gemm_wgrad_bf16_problem(group_k_list=KERNEL_GROUPS, m=KERNEL_M, n=KERNEL_N, a_major="m", b_major="n")
+
+
+def sm90_kernel(schedule, **options):
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad_sm90 import MoEGroupedGemmWgradBF16KernelSm90
+
+    tile, cluster = KERNEL_CONFIGS[schedule]
+    return MoEGroupedGemmWgradBF16KernelSm90(
+        mma_tiler_mn=tile, cluster_shape_mn=cluster, expert_cnt=len(KERNEL_GROUPS), pingpong=schedule == "pingpong", **options
+    )
+
+
+def max_active_clusters(schedule):
+    _, (cluster_m, cluster_n) = KERNEL_CONFIGS[schedule]
+    return cutlass.utils.HardwareInfo().get_max_active_clusters(cluster_m * cluster_n)
+
+
+def compile_sm90_kernel(kernel, problem, workspace, clusters):
+    """Dense output, compiled as the wrapper does."""
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack, make_fake_stream
+
+    def operand(tensor, align):
+        return from_dlpack(tensor, assumed_align=align, enable_tvm_ffi=True)
+
+    return cute.compile(
+        kernel,
+        operand(problem["a"], 16),
+        operand(problem["b"], 16),
+        operand(problem["output"], 16),
+        operand(problem["offsets"], 4),
+        operand(workspace, 128),
+        clusters,
+        make_fake_stream(use_tvm_ffi_env_stream=False),
+        None,
+        options="--enable-tvm-ffi",
+    )
+
+
+def sm90_launcher(problem, schedule, **options):
+    """The kernel class compiled with ``options`` on every persistent cluster; the call launches it on torch's current stream."""
+    from cuda.bindings import driver as cuda
+
+    kernel = sm90_kernel(schedule, **options)
+    workspace = torch.zeros(kernel.get_workspace_bytes(), dtype=torch.uint8, device="cuda")
+    compiled = compile_sm90_kernel(kernel, problem, workspace, max_active_clusters(schedule))
+
+    def launch(output):
+        compiled(problem["a"], problem["b"], output, problem["offsets"], workspace, cuda.CUstream(torch.cuda.current_stream().cuda_stream), None)
+
+    return launch
+
+
+def plain_launch_bytes(problem, launch):
+    """The default kernel's output (``launch``): every tile written (no NaN left) and close to the reference."""
+    output = torch.full_like(problem["output"], float("nan"))
+    launch(output)
+    torch.cuda.synchronize()
+    expected = snapshot({"wgrad": output})
+    assert_grouped_gemm_wgrad_close(expected["wgrad"], grouped_gemm_wgrad_bf16_reference(problem))
+    return expected
+
+
+@pytest.mark.parametrize(
+    "schedule, use_pdl, at_entry",
+    [("cooperative", True, False), ("cooperative", False, True), ("cooperative", True, True), ("pingpong", True, True)],
+    ids=["pdl", "dependents_at_entry", "both", "pingpong-both"],
+)
+def test_sm90_wgrad_pdl_matches_plain_launch(schedule, use_pdl, at_entry):
+    """use_pdl and launch_pdl_dependents_at_entry change only how the kernels launch: the bytes equal the default
+    kernel's."""
+    problem = kernel_problem()
+    expected = plain_launch_bytes(problem, sm90_launcher(problem, schedule))
+    output = torch.full_like(problem["output"], float("nan"))
+    sm90_launcher(problem, schedule, use_pdl=use_pdl, launch_pdl_dependents_at_entry=at_entry)(output)
+    torch.cuda.synchronize()
+    assert_bitwise({"wgrad": output}, expected, f"use_pdl={use_pdl} launch_pdl_dependents_at_entry={at_entry} vs default")
+
+
+def test_sm90_wgrad_pdl_waits_for_its_predecessor():
+    """With use_pdl the helper kernel launches as the programmatic dependent of the kernel before it and waits for it,
+    and the main kernel waits for the helper. Here that predecessor is ``EarlyReleaseWriter`` writing A: it releases its
+    dependents first and writes A last, so a read of A in front of the waits takes other bytes. The bytes equal the
+    default kernel's with use_pdl on and off, eager and replayed from a CUDA graph. The positive control (a dependent
+    copy without a wait behind the same writer) shows the early start reproduces."""
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    problem = kernel_problem()
+    plain = sm90_launcher(problem, "cooperative")
+    expected = plain_launch_bytes(problem, plain)
+    a_flat = problem["a"].as_strided((problem["a"].numel(),), (1,))
+    a_bytes = a_flat.clone()
+    pdl = sm90_launcher(problem, "cooperative", use_pdl=True)
+    output = torch.full_like(problem["output"], float("nan"))
+
+    writer = EarlyReleaseWriter(torch.device("cuda"), passes=1)
+    unwaited = DependentCopy(torch.device("cuda"), wait=False)
+    seen = torch.empty_like(a_flat)
+    chains = {"plain": lambda: (writer(a_bytes, a_flat), plain(output)), "use_pdl": lambda: (writer(a_bytes, a_flat), pdl(output))}
+
+    def control():
+        writer(a_bytes, a_flat)
+        unwaited(a_flat, seen)
+
+    def run(chain):
+        a_flat.zero_()
+        output.fill_(float("nan"))
+        torch.cuda.synchronize()
+        chain()
+        torch.cuda.synchronize()
+
+    for chain in (*chains.values(), control):  # warm every launch
+        run(chain)
+    early_starts = 0
+    for mode in ("eager", "graph"):
+        graphs = {}
+        if mode == "graph":
+            for key, chain in (*chains.items(), ("control", control)):
+                graphs[key] = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graphs[key]):
+                    chain()
+        try:
+            for _ in range(3):
+                run(graphs["control"].replay if graphs else control)
+                early_starts += not torch.equal(seen, a_bytes)
+                for key, chain in chains.items():
+                    run(graphs[key].replay if graphs else chain)
+                    assert_bitwise({"wgrad": output}, expected, f"{key} behind a writer of A, {mode}")
+        finally:
+            for graph in graphs.values():
+                graph.reset()
+    if early_starts == 0:
+        pytest.skip("the outputs match, but the early start of a dependent did not reproduce on this device (a coverage gap)")
