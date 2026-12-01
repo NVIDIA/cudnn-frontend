@@ -33,6 +33,8 @@ class TestD512Fp8Backward:
     test_replay_batch_and_golden = staticmethod(d512_checks.test_replay_batch_and_golden)
     test_default_planning_serves_large_head = staticmethod(d512_checks.test_default_planning_serves_large_head)
 
+    @pytest.mark.gpu_exclusive
+    @pytest.mark.xdist_group("gpu_exclusive")
     def test_refilled_stage(self, d512):
         from warm_stress import StressCase, assert_warm_stress
 
