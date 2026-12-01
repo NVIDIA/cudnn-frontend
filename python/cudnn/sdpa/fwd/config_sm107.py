@@ -2531,11 +2531,10 @@ def make_cfg_d192(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
 
 
 def make_cfg_d192_paged(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
-    """Paged half D192/V128 in the shared native prefill body.
+    """Unsplit paged half D192/V128 configuration.
 
     Two CTAs keep Q/O and both K/V stages within 240 KiB, below the
-    version-0 descriptor window. The older nonpaged D192 body cannot read
-    page tables and retains its separate factory and admission boundary.
+    version-0 descriptor window.
     """
     if not params.paged_kv or params.cta_mma != 2 or (params.split_kv or 1) != 1:
         raise ValueError("sm107 d192xd128 paged: requires paged KV, two CTAs and no split")

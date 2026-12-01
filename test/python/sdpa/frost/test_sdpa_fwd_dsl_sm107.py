@@ -262,7 +262,7 @@ _SPIN_RING_WAITS = {  # (kind, flavor): (SPIN_RING_WAITS, ring wait sites, idle 
         38,
         13,
     ),  # +1 ring wait: the block-scaled O epilogue's first mb_o_empty wait (sf_o); +1: the FP32 split-partial epilogue's mb_o_empty wait; +1: the P-slot hand-over wait
-    ("f16", (192, 128)): _HALF_MULTI_Q_WAITS,
+    ("f16", (192, 128)): (True, 32, 11),
     ("fp8", (192, 128)): (
         True,
         54,

@@ -3,12 +3,11 @@
 
 """Local identity and admission for the native SM107 d192_f16_multi_q body."""
 
-from ..d128_f16_multi_q import contract as multi_q
 from ..half_flavor_contract import padded_shape
 
 NAME = "sdpa_fwd_sm107_d192_multi_q"
-TEMPLATE_NAME = multi_q.TEMPLATE_NAME
-KERNEL_FILE = multi_q.KERNEL_FILE
+TEMPLATE_NAME = "prefill_d192_d128_f16"
+KERNEL_FILE = "sm107/d192_f16_multi_q/kernel.py"
 
 
 def mismatch(facts, knobs):

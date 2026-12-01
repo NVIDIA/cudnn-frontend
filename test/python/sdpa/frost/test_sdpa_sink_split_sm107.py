@@ -20,7 +20,7 @@ CASES = {
     "native128": ((128, 128), 4, 129, 513, 2, 8, True, True, None, "sm107/d128_f16_multi_q/kernel.py"),
     "partial6": ((96, 80), 6, 129, 385, 2, 4, True, True, 31, "sm107/d128_f16_multi_q/kernel.py"),
     "plain128": ((128, 128), 1, 129, 257, 2, 4, False, False, None, "sm107/d128_f16_multi_q/kernel.py"),
-    "native192": ((192, 128), 2, 257, 385, 2, 8, False, True, 47, "sm107/d128_f16_multi_q/kernel.py"),
+    "native192": ((192, 128), 2, 257, 385, 2, 8, False, True, 47, "sm107/d192_f16_multi_q/kernel.py"),
     "keyless": ((128, 128), 4, 257, 65, 2, 8, True, True, None, "sm107/d128_f16_multi_q/kernel.py"),
     "decode256": ((256, 256), 4, 4, 513, 2, 4, True, True, None, "sm107/d256_f16_swap_ab/kernel.py"),
     "native64plain": ((64, 64), 1, 1, 4096, 1, 8, False, False, None, "sm107/d128_f16_multi_q/kernel.py"),
@@ -189,7 +189,7 @@ def _check_sink_split(case, dtype_name, stats, *, graph_api, handle=None, tile_n
         kernel = {
             "sdpa_fwd_sm107_d128_multi_q": "sm107/d128_f16_multi_q/kernel.py",
             "sdpa_fwd_sm107_shared_single_q": "sm100/d128_f16_single_q/kernel.py",
-            "sdpa_fwd_sm107_d192_multi_q": "sm107/d128_f16_multi_q/kernel.py",
+            "sdpa_fwd_sm107_d192_multi_q": "sm107/d192_f16_multi_q/kernel.py",
             "sdpa_fwd_sm107_d256_swap_ab": "sm107/d256_f16_swap_ab/kernel.py",
         }[owner]
     assert api._k_mod.__file__.endswith(kernel), api._k_mod.__file__

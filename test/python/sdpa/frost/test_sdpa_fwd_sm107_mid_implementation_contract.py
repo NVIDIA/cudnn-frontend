@@ -107,5 +107,4 @@ def test_fixed_host_passes_the_named_body_to_common_lowering(folder, name, d, sq
     args, kw = calls[0]
     assert args[:2] == (sentinel_spec, f)
     assert kw["selected_kernel"].implementation == name
-    body = "d128_f16_multi_q" if name == D192 else folder
-    assert kw["selected_kernel"].kernel_file == f"sm107/{body}/kernel.py"
+    assert kw["selected_kernel"].kernel_file == f"sm107/{folder}/kernel.py"

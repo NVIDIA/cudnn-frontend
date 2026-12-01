@@ -6,6 +6,8 @@ This report holds test coverage, measured results, and failure diagnostics.
 
 ### SM107 packed D192/V128 forward
 
+The dedicated D192 two-CTA body matches both existing O and Stats fixtures.
+
 On SM107 (212 SMs), cuDNN 9.30.0, CUDA 13.5 and CuTe DSL 4.8.0a0,
 `python -m pytest sdpa/frost/test_sdpa_d192_pack_split_sm107.py -m L0` passed six cases.
 The dense-Q paged standalone path produced byte-identical O and FP32 Stats for
