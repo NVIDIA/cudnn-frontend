@@ -11,8 +11,10 @@ Run from an environment with the checkout's cuDNN FE and test dependencies:
     python benchmark/gemm/benchmark_grouped_glu_hadamard_quant_layouts.py --json results.json
 Add ``--m 1024 256`` for a smaller per-expert token count as well. Timing covers
 fixed-output class execution, including required GPU descriptor/setup work and
-the fused quantization. Allocation, JIT, input conversion, reference checks,
-CPU dispatch, routing, and FC2 are outside the CUDA Graph device measurement.
+the fused quantization. Each CUDA Graph contains ``--replays`` executions;
+one replay is timed per sample and divided by that execution count. This keeps
+CPU replay dispatch between executions outside the measurement. Allocation,
+JIT, input conversion, reference checks, routing, and FC2 are also excluded.
 """
 
 import argparse
@@ -119,7 +121,7 @@ def main():
         metadata=dict(
             source=str(source),
             head=subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip(),
-            git_status=subprocess.check_output(["git", "-C", str(source), "status", "--short"], text=True).strip(),
+            git_status=subprocess.check_output(["git", "--no-optional-locks", "-C", str(source), "status", "--short"], text=True).strip(),
             cudnn=cudnn.__file__,
             binding=cudnn._pybind_module.__file__,
             binding_sha256=digest(Path(cudnn._pybind_module.__file__)),
@@ -129,10 +131,12 @@ def main():
             matrix=matrix,
             rounds=options.rounds,
             replays=options.replays,
+            executions_per_graph=options.replays,
             warmup=options.warmup,
+            graph_warmup_replays=math.ceil(options.warmup / options.replays),
             order_seed=options.order_seed,
             input_seed=401,
-            timing="CUDA events around repeated one-call graph replays; all three paths adjacent in random order each round",
+            timing="CUDA events around one repeated-node graph replay per sample, divided by executions_per_graph; all three paths adjacent in random order each round",
             scope="fixed-output API GPU work including descriptor setup and fused quantization; excludes allocation/JIT/conversion/routing/FC2",
             mode="D FP4 + columnwise RHT FP4; norm_const=rht_norm_const=1; no bias; forward only",
             flop_count="2*G*M*N*K; GEMM-equivalent throughput, measured time includes fused epilogue and API GPU work",
@@ -290,9 +294,10 @@ def main():
                 graph = torch.cuda.CUDAGraph()
                 graphs[name] = graph
                 with torch.cuda.graph(graph):
-                    item["run"]()
+                    for _ in range(options.replays):
+                        item["run"]()
             for graph in graphs.values():
-                for _ in range(options.warmup):
+                for _ in range(math.ceil(options.warmup / options.replays)):
                     graph.replay()
             torch.cuda.synchronize()
             samples, orders = {name: [] for name in PATHS}, []
@@ -303,8 +308,7 @@ def main():
                 for name in order:
                     begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                     begin.record()
-                    for _ in range(options.replays):
-                        graphs[name].replay()
+                    graphs[name].replay()
                     end.record()
                     end.synchronize()
                     samples[name].append(begin.elapsed_time(end) * 1000 / options.replays)
