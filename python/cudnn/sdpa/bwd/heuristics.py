@@ -133,6 +133,7 @@ TRAIL_ONLY_ROWS = frozenset(
         "sdpa_bwd_sm107",
         "sdpa_bwd_sm107_d512",
         "sdpa_bwd_sm100_mxfp8",
+        "sdpa_bwd_sm100_d192_fp8",
         "sdpa_bwd_sm100_d128_fp8",
         "sdpa_bwd_sm107_fp8",
         "sdpa_bwd_sm107_mxfp8",
