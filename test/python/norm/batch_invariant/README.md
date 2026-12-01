@@ -9,8 +9,10 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
 
 - [Plan selection](test_bi_rmsnorm_dispatch.py) checks that the BATCH_INVARIANT note selects the engine, that unsupported graphs raise,
   and that every class of at most 65536 elements keeps its granules and lanes. It also checks the cluster limit:
-  - on a device limited to clusters of 8 CTAs, rows that fit get placements of at most 8 CTAs, also through overrides, and wider rows decline;
+  - on a device limited to clusters of 8 CTAs, whether the driver reports no larger clusters or rejects their size, rows that fit get
+    placements of at most 8 CTAs, also through overrides, and wider rows decline;
   - a full part keeps its largest cluster, and a failed driver query falls back to the part's limit;
+  - a plan launches every row count with the limit it was built with, even if the device's answer changes later;
   - rows of one CTA never query the device.
 - [Determinism](test_bi_rmsnorm_determinism.py) covers:
   - Byte comparisons against the exact CPU model of the class, for FP32, FP16 and BF16 inputs, mixed-dtype weights, uneven lane loads, sub-warp rows, hidden sizes whose granules are 8, 4 and 2 bytes, and a row of 131072 elements held by a cluster. The model is `reference` in [bi_rmsnorm_utils.py](bi_rmsnorm_utils.py).

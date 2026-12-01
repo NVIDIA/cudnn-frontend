@@ -32,12 +32,18 @@ class Schedule:
 
 @lru_cache(maxsize=None)
 def _active_clusters(device: int, size: int) -> int:
-    """Clusters of ``size`` CTAs the device co-schedules; 0 if it launches none. Successful queries are cached; a
-    transient driver or context error is retried on the next plan."""
+    """Clusters of ``size`` CTAs the device co-schedules; 0 if it launches none, whether the driver answers 0 or rejects
+    the size. Answers are cached; any other driver or context error is raised, and retried on the next plan."""
     from cutlass.utils import HardwareInfo
 
     with execution_context(None, device):
-        return int(HardwareInfo(device_id=device).get_max_active_clusters(size))
+        try:
+            return int(HardwareInfo(device_id=device).get_max_active_clusters(size))
+        except RuntimeError as exc:
+            # The DSL raises the driver's status by name.
+            if "CUDA_ERROR_INVALID_CLUSTER_SIZE" in str(exc):
+                return 0
+            raise
 
 
 def max_cluster(device: int, ceiling: int) -> int:
@@ -55,15 +61,17 @@ def max_cluster(device: int, ceiling: int) -> int:
     return 1
 
 
-def part_for(device: int, cls: RmsNormClass) -> tuple[Part, int]:
-    """The part of ``device`` and its SM count. When ``cls`` may spread a row over a cluster, the largest cluster is
-    the one the device co-schedules, at most the part's; other classes never query the device."""
+def part_for(device: int, cls: RmsNormClass, knobs: Optional[Knobs] = None) -> tuple[Part, int]:
+    """The part of ``device`` and its SM count. When the placement may take a cluster (the pinned ``knobs``, else any
+    placement of ``cls``), the largest cluster is the one the device co-schedules, at most the part's; otherwise the
+    device is not queried."""
     info = device_info(device)
     family = ARCH_FAMILIES.get(info.compute_capability)
     if family is None:
         raise NotImplementedError(f"batch_invariant_rmsnorm requires SM100, SM103 or SM107, got {info.compute_capability}")
     part = PART_TABLE[family]
-    if may_cluster(cls):
+    clustered = knobs.cluster > 1 if knobs is not None else may_cluster(cls)
+    if clustered:
         part = replace(part, max_cluster=max_cluster(device, part.max_cluster))
     return part, info.sm_count
 
@@ -77,6 +85,20 @@ def grid_for(knobs: Knobs, cls: RmsNormClass, rows: int, part: Part, sm_count: i
     return max(1, min(groups, resident_ctas(knobs, cls, part) * sm_count // knobs.cluster))
 
 
+def schedule_for(cls: RmsNormClass, rows: int, part: Part, sm_count: int, knobs: Optional[Knobs] = None) -> Schedule:
+    """The schedule of ``rows`` rows of ``cls`` on the ``part`` and SM count :func:`part_for` gives.
+
+    ``knobs`` pins a placement; any well-formed one gives the same bits.
+    """
+    if rows <= 0 or rows >= 2**31:
+        raise NotImplementedError("batch_invariant_rmsnorm requires a positive int32 row count")
+    if knobs is None:
+        knobs = _pick(cls, rows, part, sm_count)
+    elif not well_formed(knobs, cls) or knobs.cluster > part.max_cluster:
+        raise NotImplementedError(f"batch_invariant_rmsnorm: {knobs} is not a placement of {cls.name} on this device")
+    return Schedule(cls, knobs, grid_for(knobs, cls, rows, part, sm_count))
+
+
 def select_schedule(
     rows: int,
     hidden: int,
@@ -84,19 +106,14 @@ def select_schedule(
     device: int,
     knobs: Optional[Knobs] = None,
 ) -> Schedule:
-    """The schedule of one launch shape.
+    """The schedule of one launch shape on ``device``.
 
     ``knobs`` pins a placement; any well-formed one gives the same bits.
     """
     if rows <= 0 or rows >= 2**31:
         raise NotImplementedError("batch_invariant_rmsnorm requires a positive int32 row count")
     cls = class_for(hidden, in_dtype)
-    part, sm_count = part_for(device, cls)
-    if knobs is None:
-        knobs = _pick(cls, rows, part, sm_count)
-    elif not well_formed(knobs, cls) or (knobs.cluster > 1 and knobs.cluster > max_cluster(device, part.max_cluster)):
-        raise NotImplementedError(f"batch_invariant_rmsnorm: {knobs} is not a placement of {cls.name} on this device")
-    return Schedule(cls, knobs, grid_for(knobs, cls, rows, part, sm_count))
+    return schedule_for(cls, rows, *part_for(device, cls, knobs), knobs)
 
 
 @lru_cache(maxsize=4096)
