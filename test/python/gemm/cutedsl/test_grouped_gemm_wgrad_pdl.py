@@ -28,10 +28,11 @@ M, N = 512, 512
 BF16_GROUPS = (256, 0, 512, 256, 0, 1024)
 MXFP8_GROUPS = (128, 0, 384, 1024, 0, 128)
 # Other valid group sizes with the same total: what a kernel that read the offsets in front of its wait would see.
-# Experts that end inside a K tile (the global-descriptor variant builds their descriptors in the kernel), long enough on
-# average that the API picks that variant for them.
-MXFP8_PARTIAL_GROUPS = (1120, 0, 1696, 1376, 0, 736)
-STALE_GROUPS = {"bf16": (1024, 256, 0, 512, 0, 256), "mxfp8": (1024, 128, 0, 384, 128, 0), "mxfp8_partial": (1696, 1120, 0, 736, 1376, 0)}
+# A last expert that ends inside a K tile (the global-descriptor variant builds its descriptors in the kernel), with the
+# experts long enough on average that the API picks that variant. Every other expert starts and ends on a 128-token
+# scale-factor atom: whole K tiles on SM100/SM103, and half K tiles on Rubin's 256-token K tile.
+MXFP8_PARTIAL_GROUPS = (1152, 0, 1664, 1408, 0, 736)
+STALE_GROUPS = {"bf16": (1024, 256, 0, 512, 0, 256), "mxfp8": (1024, 128, 0, 384, 128, 0), "mxfp8_partial": (1664, 1152, 0, 1408, 736, 0)}
 # The offsets operand sits at the end of a buffer of this many int32: a one-pass writer reaches it last.
 OFFSETS_PREFIX = 1 << 20
 # (mma_tiler_mn, cluster_shape_mn): one-CTA and a (2, 1) pair. MXFP8 takes the 128x128 tile for the one-CTA case.
@@ -350,8 +351,8 @@ def test_use_pdl_matches_plain_launch_behind_producers(variant, operand, config)
 @pytest.mark.parametrize("variant", ["mxfp8_partial", "mxfp8_partial_counter"])
 def test_use_pdl_global_descriptor_partial_k_tiles_behind_producers(variant, operand):
     """As above for the MXFP8 global-descriptor variant (on Rubin its Rubin subclass) with experts that end inside a K
-    tile: its load warp builds those experts' descriptors from the offsets and A in the workspace, which must happen
-    after its wait."""
+    tile (the last one; on Rubin also the experts of odd multiples of 128 tokens): its load warp builds those experts'
+    descriptors from the offsets and A in the workspace, which must happen after its wait."""
     _require_sm100()
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("The global-descriptor wgrad is SM100/SM103/SM107 only")

@@ -1669,6 +1669,10 @@ def _global_desc_force_kernel(monkeypatch, kernel_class, **kernel_options):
     monkeypatch.setattr(_blockscaled_api.GroupedGemmWgradBlockScaledAPI, "_select_kernel", select)
     monkeypatch.setattr(cudnn.gemm.cutedsl.grouped.wgrad.api, "_wgrad_wrapper_memo", {})
     monkeypatch.setattr(cudnn.gemm.cutedsl.grouped.wgrad.api, "_cache_of_GroupedGemmWgradSm100Objects", {})
+    # The C++ launcher replays a call signature that got hot in an earlier test with the operation it recorded there.
+    recordings = getattr(cudnn.gemm.cutedsl.grouped.wgrad.api.grouped_gemm_wgrad_wrapper_sm100, "recordings", None)
+    if recordings is not None:
+        recordings.clear()
     return picked
 
 
@@ -1687,14 +1691,12 @@ def test_dense_mxfp8_wgrad_picks_global_descriptors(monkeypatch):
     assert picked[1] not in (BlockScaledMoEGroupedGemmWgradDenseKernel, BlockScaledMoEGroupedGemmWgradReuseKernel)
 
 
-# (data groups, experts): partial last K tiles with nonzero data after them, empty experts, and starts that are not
-# multiples of 128 (the stock kernel addresses an expert's scale factors at rows * start / 32 bytes and reads whole
-# 512-byte atoms, so each case keeps those reads inside the scale-factor buffer).
+# (data groups, experts): a partial last K tile with nonzero data after it, empty experts. Every non-empty expert starts
+# on a 128-token scale-factor atom (the API contract), so only the last one can end inside a K tile.
 _GLOBAL_DESC_CASES = [
     pytest.param((256, 0, 192, 128), 3, id="partial-last-expert-then-data", marks=pytest.mark.L0),
-    pytest.param((128, 64, 0, 384, 96, 256), 5, id="partial-experts-then-data", marks=pytest.mark.L0),
+    pytest.param((128, 384, 0, 256, 96, 256), 5, id="short-partial-last-expert-then-data", marks=pytest.mark.L0),
     pytest.param((0, 0, 0), 3, id="all-empty", marks=pytest.mark.L1),
-    pytest.param((96, 160, 32, 0, 224, 256), 5, id="unaligned-starts", marks=pytest.mark.L1),
 ]
 
 
@@ -1924,14 +1926,12 @@ _REUSE_CASES = [
     pytest.param(768, (256, 128, 768, 0, 640), 5, id="n768-aligned", marks=pytest.mark.L0),
     # experts longer than the A ring (A reloaded per N tile) next to short ones
     pytest.param(512, (1024, 128, 896, 256), 4, id="n512-long-and-short", marks=pytest.mark.L0),
-    # partial last K tiles with nonzero data after them, empty experts
-    pytest.param(1024, (128, 64, 0, 384, 96, 256), 5, id="n1024-partial-experts-then-data", marks=pytest.mark.L0),
+    # a partial last K tile (the only expert that may end inside one) with nonzero data after it, empty experts
+    pytest.param(1024, (128, 384, 0, 256, 96, 256), 5, id="n1024-short-partial-last-expert-then-data", marks=pytest.mark.L0),
     pytest.param(1536, (256, 0, 192, 128), 3, id="n1536-partial-last-expert-then-data", marks=pytest.mark.L0),
-    pytest.param(512, (992, 32, 512), 2, id="n512-long-partial-then-data", marks=pytest.mark.L1),
+    pytest.param(512, (128, 992, 512), 2, id="n512-long-partial-then-data", marks=pytest.mark.L1),
     pytest.param(768, (0, 0, 0), 3, id="n768-all-empty", marks=pytest.mark.L1),
     pytest.param(768, (0, 0, 256), 2, id="n768-empty-experts-then-data", marks=pytest.mark.L1),
-    # starts that are not multiples of 128 (each case keeps the stock kernel's whole-atom SF reads in the buffer)
-    pytest.param(1024, (96, 160, 32, 0, 224, 256), 5, id="n1024-unaligned-starts", marks=pytest.mark.L1),
 ]
 
 
@@ -2048,11 +2048,16 @@ def test_rubin_api_picks_wgrad_variants(monkeypatch, counter):
         assert_bitwise({"wgrad": variant}, snapshot({"wgrad": stock}), f"Rubin {kernel.__name__} vs Rubin stock")
 
 
-# Partial K tiles at scale: every expert ends inside a K tile, and each has several output tiles (dW 512 x 768: six
-# cluster tiles on the global-descriptor kernel, two units of three N tiles on the A-reuse kernel), so many load warps
-# build partial-K descriptors at once; a few experts are longer than the A-reuse kernel's A ring. Several launches into
-# NaN-poisoned dW, alternating two token layouts on the same output buffer, each bitwise equal to the stock kernel.
+# Partial K tiles at scale. Every non-empty expert starts on a 128-token scale-factor atom (the API contract), so on
+# SM100/SM103 (128-token K tile) only the last one can end inside a K tile, while on Rubin (256-token K tile) every
+# expert of an odd multiple of 128 tokens does too. Each expert has several output tiles (dW 512 x 768: six cluster
+# tiles on the global-descriptor kernel, two units of three N tiles on the A-reuse kernel), so several load warps build
+# the partial-K descriptors of an expert at once; a few experts are longer than the A-reuse kernel's A ring. Six token
+# layouts (one total, so one compiled plan) vary the partial last expert from 32 tokens to past the A ring, one of them
+# followed by empty experts, each with nonzero data after the last offset. Two rounds of launches into NaN-poisoned dW
+# on the same output buffer, each bitwise equal to the stock kernel.
 _PARTIAL_STRESS_EXPERTS, _PARTIAL_STRESS_LONG = 48, 4
+_PARTIAL_STRESS_LAST = (32, 96, 224, 864, 1120, 1248)
 
 
 def _partial_stress_classes():
@@ -2079,21 +2084,25 @@ def test_partial_k_descriptors_stress(monkeypatch, kernel, counter):
     kernel_class = _partial_stress_classes()[kernel]
     picked = _global_desc_force_kernel(monkeypatch, kernel_class)
     generator = torch.Generator().manual_seed(29)
-    # Token counts in whole 32-token scale blocks but not whole 128-token K tiles: short experts, and a few past the A ring.
-    short = torch.randint(1, 12, (_PARTIAL_STRESS_EXPERTS - _PARTIAL_STRESS_LONG,), generator=generator)
-    long = torch.randint(25, 36, (_PARTIAL_STRESS_LONG,), generator=generator)
-    groups = [32 * (k + 1 if k % 4 == 0 else k) for k in torch.cat([short, long]).tolist()]
-    # Two orders of the same experts (one total, so one compiled plan), each with 256 tokens of nonzero data after the
-    # last expert.
-    layouts = [tuple(groups[i] for i in torch.randperm(len(groups), generator=generator).tolist()) + (256,) for _ in range(2)]
-    problems = [_global_desc_problem(layout, _PARTIAL_STRESS_EXPERTS, seed=seed) for layout, seed in zip(layouts, (31, 37))]
+    # Every expert but the last in whole 128-token atoms: short experts, and a few past the A ring.
+    short = torch.randint(1, 7, (_PARTIAL_STRESS_EXPERTS - 1 - _PARTIAL_STRESS_LONG,), generator=generator)
+    long = torch.randint(7, 10, (_PARTIAL_STRESS_LONG,), generator=generator)
+    groups = [128 * k for k in torch.cat([short, long]).tolist()]
+    total = sum(groups) + max(_PARTIAL_STRESS_LAST) + 256
+    layouts = []
+    for idx, last in enumerate(_PARTIAL_STRESS_LAST):
+        order = [groups[i] for i in torch.randperm(len(groups), generator=generator).tolist()]
+        # The second layout ends with two empty experts after the partial one.
+        experts = order[:-2] + [last, 0, 0] if idx == 1 else order + [last]
+        layouts.append(tuple(experts) + (total - sum(experts),))
+    problems = [_global_desc_problem(layout, _PARTIAL_STRESS_EXPERTS, seed=31 + idx) for idx, layout in enumerate(layouts)]
     expected = [snapshot({"wgrad": _global_desc_run(problem, "discrete", counter=counter)}) for problem in problems]
     output = torch.empty((_PARTIAL_STRESS_EXPERTS, _GLOBAL_DESC_M, _GLOBAL_DESC_N), dtype=torch.bfloat16, device="cuda")
     start = len(picked)
-    for launch in range(6):
+    for launch in range(2 * len(layouts)):
         output.fill_(float("nan"))
-        _global_desc_run(problems[launch % 2], "dense", counter=counter, output=output)
-        assert_bitwise({"wgrad": output}, expected[launch % 2], f"launch {launch}: {kernel_class.__name__} vs stock")
+        _global_desc_run(problems[launch % len(layouts)], "dense", counter=counter, output=output)
+        assert_bitwise({"wgrad": output}, expected[launch % len(layouts)], f"launch {launch}: {kernel_class.__name__} vs stock")
     assert set(picked[start:]) == {kernel_class}, picked[start:]
 
 
