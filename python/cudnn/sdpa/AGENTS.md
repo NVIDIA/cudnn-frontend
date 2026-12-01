@@ -245,7 +245,8 @@ from whatever GPU you have.**
 
 - `cudnn/sdpa/placement_table.py` answers first in `fwd/placement.place` and `bwd/heuristics._leads`. Generate entries
   with `benchmark/placement_gen/gen.py` from a frozen sweep, qualify on a frozen holdout used once, cite the study.
-  Never edit `TABLE` by hand.
+  Never edit `TABLE` by hand. The table holds only entries that change a verdict: `--emit` leaves out a class whose entry
+  placement without it already answers on every study cell (twins go together).
 - A new boundary is a study: class key from graph facts, one monotone threshold per class on a
   `placement_table.FEATURES` scalar. Hand rules in `placement.py` only for what the table cannot express, with a reason.
   A second condition (`Entry.also`) is allowed when no single feature orders a class; pre-register the candidate set
