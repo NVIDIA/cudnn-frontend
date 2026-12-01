@@ -62,6 +62,10 @@ _OFFERED = {
     "sdpa_bwd_sm100_d256_mxfp8": 20625,
     "sdpa_bwd_sm89": 20635,
     "sdpa_bwd_sm89_f16_d64": 20636,
+    "sdpa_bwd_d512_fp8": 20614,
+    "sdpa_bwd_d512_mxfp8": 20615,
+    "sdpa_bwd_sm120_fp8": 20616,
+    "sdpa_bwd_sm120_mxfp8": 20617,
 }
 
 
@@ -224,10 +228,10 @@ def test_sm107_d512_row_lists_one_knobless_entry_on_the_rubin_line(monkeypatch, 
     assert all(p.mode is None and p.cpp_index is None for p in plans)
 
 
-@pytest.mark.parametrize("cc, want", [((10, 7), [20605]), ((10, 0), []), ((12, 0), [])], ids=["sm107", "sm100", "sm120"])
+@pytest.mark.parametrize("cc, want", [((10, 7), [20605]), ((10, 0), []), ((12, 0), [20616])], ids=["sm107", "sm100", "sm120"])
 def test_sm107_fp8_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
     """The per-tensor FP8 d256 backward row (slot 5 -> 20605): one knob-less entry for an E4M3 ``sdpa_fp8_backward``
-    graph with FP8 gradients on Rubin; no python row serves that graph off the Rubin line."""
+    graph with FP8 gradients on Rubin; off the Rubin line only SM120's own FP8 row (20616) serves that graph."""
     assert any(s.name == "sdpa_bwd_sm107_fp8" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107_fp8 is not registered (plan s7)"
     facts = _facts(d_qk=256, d_v=256, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3, is_fp8=True, causal=True, device_cc=cc)
     plans = recommend("A", facts, _OFFERED)
@@ -236,13 +240,13 @@ def test_sm107_fp8_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
 
 @pytest.mark.parametrize(
     "cc, want",
-    [((10, 7), [20606]), ((11, 0), []), ((10, 0), [20625]), ((10, 3), [20625]), ((12, 0), [])],
+    [((10, 7), [20606]), ((11, 0), []), ((10, 0), [20625]), ((10, 3), [20625]), ((12, 0), [20617])],
     ids=["sm107", "sm110", "sm100", "sm103", "sm120"],
 )
 def test_sm107_mxfp8_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
     """The block-scale MXFP8 d256 backward row (slot 6 -> 20606): one knob-less entry for an E4M3 ``sdpa_mxfp8_backward`` graph
     with bf16 gradients on the Rubin line (the sm107 rows have no tile axis, unlike the SM100 MXFP8 row's single-point domain);
-    on the SM100 line only that line's own D256 chain (20625, the 20603 row's body) lists; nothing on SM120."""
+    on the SM100 line only that line's own D256 chain (20625, the 20603 row's body) lists; on SM120 only its own MXFP8 row (20617)."""
     assert any(s.name == "sdpa_bwd_sm107_mxfp8" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107_mxfp8 is not registered"
     facts = _facts(d_qk=256, d_v=256, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=True, causal=True, device_cc=cc)
     plans = recommend("A", facts, _OFFERED)

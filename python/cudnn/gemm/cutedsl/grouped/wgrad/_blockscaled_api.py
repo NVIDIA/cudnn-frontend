@@ -14,6 +14,7 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 
 from cudnn.api_base import APIBase, TensorDesc, ceil_div, is_power_of_2
 from cudnn.datatypes import _convert_to_cutlass_data_type
+from cudnn.cpp_launcher import launch, scratch
 from cudnn.gemm.cutedsl.grouped.unfused._bf16_api import _validate_pointer_tensor
 from cudnn.tensor_adapter import is_torch_tensor
 
@@ -21,6 +22,7 @@ from .moe_blockscaled_grouped_gemm_wgrad import BlockScaledMoEGroupedGemmWgradKe
 from .moe_blockscaled_grouped_gemm_wgrad_dense import BlockScaledMoEGroupedGemmWgradDenseKernel
 from .moe_blockscaled_grouped_gemm_wgrad_reuse import BlockScaledMoEGroupedGemmWgradReuseKernel
 from .. import backend_utils
+from ..backend_utils import kernel_stream
 from ..canonical import check_sf_shape, make_flat_sf_fake
 from ..moe_utils import MoEWeightMode, WGradInputOrder
 from ..scheduler_counter import validate_scheduler_counter
@@ -594,7 +596,8 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
             global_scale_b: Optional[torch.Tensor],
             scheduler_counter: Optional[torch.Tensor],
         ) -> None:
-            compiled(
+            launch(
+                compiled,
                 a_tensor,
                 b_tensor,
                 sfa_tensor,
@@ -602,7 +605,7 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
                 wgrad_tensor,
                 offsets_tensor,
                 workspace,
-                stream,
+                kernel_stream(stream),
                 global_scale_a,
                 global_scale_b,
                 None,
@@ -710,7 +713,8 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
             global_scale_b: Optional[torch.Tensor],
             scheduler_counter: Optional[torch.Tensor],
         ) -> None:
-            compiled(
+            launch(
+                compiled,
                 a_tensor,
                 b_tensor,
                 sfa_tensor,
@@ -718,7 +722,7 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
                 wgrad_ptrs.data_ptr(),
                 offsets_tensor,
                 workspace,
-                stream,
+                kernel_stream(stream),
                 global_scale_a,
                 global_scale_b,
                 cached_single_expert,
@@ -786,7 +790,11 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
         if self.weight_mode == MoEWeightMode.DENSE:
             self._value_error_if(wgrad_tensor is None, "wgrad_tensor is required in dense mode")
             if descriptor_workspace is None:
-                workspace_arg = self._workspace_arg if _workspace is None else self._private_workspace_arg(_workspace)
+                if _workspace is None:
+                    scratch(self._workspace)
+                    workspace_arg = self._workspace_arg
+                else:
+                    workspace_arg = self._private_workspace_arg(_workspace)
             else:
                 self._value_error_if(
                     descriptor_workspace.dtype != torch.uint8,
@@ -836,7 +844,11 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
                 wgrad_ptrs = torch.tensor(ptrs, dtype=torch.int64, device=wgrad_tensor.device)
         _validate_pointer_tensor(wgrad_ptrs, "wgrad_ptrs", self.expert_cnt)
         if descriptor_workspace is None:
-            workspace_arg = self._workspace_arg if _workspace is None else self._private_workspace_arg(_workspace)
+            if _workspace is None:
+                scratch(self._workspace)
+                workspace_arg = self._workspace_arg
+            else:
+                workspace_arg = self._private_workspace_arg(_workspace)
         else:
             self._value_error_if(
                 descriptor_workspace.dtype != torch.uint8,

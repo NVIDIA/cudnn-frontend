@@ -136,8 +136,11 @@ def test_sm120_fused_host_refuses_other_bodies():
         lower(None, _sm120_facts(thd=True), None, lower_impl=_lower)
 
 
-@pytest.mark.parametrize("package,slot", [("sm120.fp8", 16), ("sm120.mxfp8", 17), ("sm100.d512_fp8", 14), ("sm100.d512_mxfp8", 15), ("sm100.d128_mxfp8", 37)])
-def test_one_body_quantized_rows_name_their_body(package, slot):
+@pytest.mark.parametrize(
+    "package,slot,opt_in",
+    [("sm120.fp8", 16, False), ("sm120.mxfp8", 17, False), ("sm100.d512_fp8", 14, False), ("sm100.d512_mxfp8", 15, False), ("sm100.d128_mxfp8", 37, True)],
+)
+def test_one_body_quantized_rows_name_their_body(package, slot, opt_in):
     import importlib
     import pathlib
 
@@ -145,7 +148,7 @@ def test_one_body_quantized_rows_name_their_body(package, slot):
 
     contract = importlib.import_module(f"cudnn.sdpa.bwd.kernels.{package}.contract")
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd")
-    assert family.slots[contract.NAME].slot == slot and family.slots[contract.NAME].opt_in
+    assert (family.slots[contract.NAME].slot, family.slots[contract.NAME].opt_in) == (slot, opt_in)
     caps = _spec(contract.NAME).capabilities
     assert (caps.implementation, caps.select_implementation, caps.delegated) == (contract.NAME, None, frozenset())
     assert (pathlib.Path(bwd_engines.__file__).parent / "kernels" / contract.KERNEL_FILE).is_file()
