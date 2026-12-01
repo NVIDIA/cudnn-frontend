@@ -16,7 +16,7 @@ runs first (``frost`` / ``backend``). ``freeze`` keeps the cells whose verdict a
 leg the nightly's default measured; a cell that does not is an offline fact gap, not a placement decision. Each kept
 cell prices a FROST verdict at the default's own FROST time when the nightly default ran FROST, else at ``cudnn_oss``.
 ``publish`` writes the checked-in fixture: cells of ``PUBLIC_CC`` parts only, without suite (model) names, timings as
-ratios to the cell's faster leg. Every other cell goes to the private file, which stays off the public tree.
+ratios to the cell's faster leg. Cells of other parts go to the private file, which stays off the public tree.
 """
 
 from __future__ import annotations
@@ -561,8 +561,9 @@ def freeze(cells_path, verdict_paths, out, studies=None):
     print(len(kept), "kept;", dict(dropped), file=sys.stderr)
 
 
-# Parts whose per-shape kernel timings may ship in the public tree. Add a part only once its timings are cleared.
-PUBLIC_CC = {(8, 0), (9, 0), (10, 0), (10, 3), (12, 0)}
+# Parts whose per-shape kernel timings may ship in the public tree (as ratios, without model names). Add a part only
+# once it is released.
+PUBLIC_CC = {(8, 0), (9, 0), (10, 0), (10, 3), (10, 7), (12, 0)}
 
 
 def publish(frozen, out, private_out):
