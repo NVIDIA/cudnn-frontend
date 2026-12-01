@@ -320,6 +320,11 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
             assert engines._prepared_decline_reason(spec.capabilities, replace(paged, d_qk=dims[0], d_v=dims[1]), 1) is not None
     for change in (dict(thd=True), dict(is_fp8=True), dict(is_mxfp8=True)):
         assert engines._prepared_decline_reason(spec.capabilities, replace(paged, **change), 1) is not None, change
+    if d <= 256:
+        # Per-tensor FP8 pools bind on the FP8 row's general tiles, not on a half row.
+        fp8_caps = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == engines.engine_name(arch="sm120", fp8=True))
+        assert engines._prepared_decline_reason(fp8_caps, replace(paged, is_fp8=True, dtype=cudnn.data_type.FP8_E4M3), 1) is None
+        assert engines._prepared_decline_reason(fp8_caps, replace(paged, is_fp8=True, dtype=cudnn.data_type.FP8_E4M3, thd=True), 1) is not None
     assert engines._prepared_decline_reason(spec.capabilities, replace(facts, is_mxfp8=True), 1) is not None
 
 
@@ -409,14 +414,21 @@ def test_prepared_fp8_override_capability_envelope(dtype_o, feature, d_qk, d_v, 
         table = graph.tensor(dim=(B, 1, 8, 1), stride=(8, 8, 1, 1), data_type=cudnn.data_type.INT32)
         changed.update(paged_k_table_t=table, paged_v_table_t=table)
     reason = engines._prepared_decline_reason(caps, replace(facts, **changed), 2 if feature == "split" else 1)
-    if feature in ("supported", "split", "head_dim", "sm107") or (arch == "sm100" and feature == "paged"):
+    if feature in ("supported", "split", "head_dim", "sm107", "paged"):
         assert reason is None
     else:
         assert reason is not None
-        if arch == "sm120" and feature == "paged":
-            assert "SM120 paged KV requires FP16/BF16" in reason
+        assert "prepared" in reason
+    if arch == "sm120" and feature == "paged":
+        # The prepared binder represents the tables at every width; the general FP8 tiles page through D256 and the D512 tile does not.
+        paged = replace(facts, **changed, padded=True, page_size=16, device_cc=(12, 0))
+        if (d_qk, d_v) == (512, 512):
+            d512 = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm120_d512_fp8_paired")
+            assert "paged" in engines.mismatch(d512, paged)
         else:
-            assert "prepared" in reason
+            general = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm120_fp8_general")
+            reason = engines.mismatch(general, paged)
+            assert reason is None or "paged" not in reason, reason
 
 
 @pytest.mark.parametrize("d,dv", [(64, 64), (112, 96), (384, 320)])
@@ -2910,7 +2922,7 @@ def test_paged_quantized_rows_mismatch_reasons():
     rubin_small = spec["sdpa_fwd_sm107_d128_fp8_multi_q"].capabilities
     small_envelope = paged_facts(is_fp8=True, device_cc=(10, 7), d_qk=96, d_v=96)
     assert "owned by" in engines.mismatch(legacy_fp8_rubin, small_envelope)
-    assert "paged" in engines.mismatch(rubin_small, small_envelope)
+    assert engines.mismatch(rubin_small, small_envelope) is None  # the D128 multi-Q body pages its envelopes
     assert engines.mismatch(rubin_small, paged_facts(is_fp8=True, device_cc=(10, 7), d_qk=96, d_v=96, has_paged_kv=False)) is None
     assert "D512/V512 per-tensor FP8 envelope" in engines.mismatch(fp8_rubin, paged_facts(is_fp8=True, device_cc=(10, 7)))
     rubin_d512 = paged_facts(is_fp8=True, device_cc=(10, 7), d_qk=512, d_v=512)

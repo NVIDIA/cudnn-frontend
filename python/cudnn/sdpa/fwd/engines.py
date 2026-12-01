@@ -1156,7 +1156,7 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
         if (
             facts.thd
             or facts.is_mxfp8
-            or (facts.is_fp8 and not capabilities.paged_kv)
+            or (facts.is_fp8 and not (capabilities.is_fp8 and capabilities.paged_kv))
             or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, decode=True, d512=True, d576=True)
         ):
             return "SM120 paged KV requires FP16/BF16 or per-tensor FP8 dense Q with head dims through 256 or D512/D576-V512 wide envelopes, divisible by 8"
@@ -5042,7 +5042,10 @@ def _sm120_d512_fp8_paired_spec() -> EngineSpec:
 
     from .kernels.sm120.d512_fp8_paired.host import lower
 
-    return _sm120_explicit_spec(_sm120_fp8_spec(), _SM120_D512_FP8_PAIRED, {D512_FLAVOR}, {FP8_D512_TILE[0]}, lower, {FP8_D512_TILE[1]})
+    legacy = _sm120_fp8_spec()
+    # The D512 tile has no page loader; per-tensor FP8 pools stay on the general tiles.
+    legacy = replace(legacy, capabilities=replace(legacy.capabilities, paged_kv=False, paged_d_shapes=frozenset()))
+    return _sm120_explicit_spec(legacy, _SM120_D512_FP8_PAIRED, {D512_FLAVOR}, {FP8_D512_TILE[0]}, lower, {FP8_D512_TILE[1]})
 
 
 def _sm120_d512_mxfp8_paired_spec() -> EngineSpec:

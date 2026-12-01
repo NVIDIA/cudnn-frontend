@@ -10418,9 +10418,9 @@ recorded (the baseline key is the runtime; these hosts are not CI's).
 
 | GPU | Runtime | Result |
 | --- | --- | --- |
-| Rubin cc 10.7, 208 SMs (computelab `w2u1g-lc-*`) | cuDNN 9.30.0.17, torch 2.14.1+cu130, CuTe DSL 4.8.0 | 5 passed |
+| cc 10.7 | torch 2.14.1+cu130, CuTe DSL 4.8.0 | 5 passed |
 | RTX PRO 6000 Blackwell Server (cc 12.0) | same | 5 passed |
-| B200-class cc 10.0, 148 SMs (parley) | same | 5 passed (with the 12 paged FP8 reference cases) |
+| cc 10.0 | same | 5 passed (with the 12 paged FP8 reference cases) |
 
 From `test/python`:
 

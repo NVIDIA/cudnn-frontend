@@ -2621,6 +2621,20 @@ class TestNativeSmallMidFp8Paged:
 
     test_replay_and_batch_invariance = staticmethod(_determinism)
 
+    @pytest.mark.L0
+    @pytest.mark.parametrize("d", [128, 256])
+    def test_half_softmax(self, d):
+        import cudnn
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(3, 8, 2, d, 16, 5, [65, 0, 33], True, s_q=2, causal="bottom_right", softmax_precision=cudnn.data_type.HALF)
+
+    @pytest.mark.L0
+    def test_d96_envelope(self):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(2, 8, 2, 96, 16, 4, [50, 33], False, s_q=4)
+
 
 # D512 backward is included by this explicitly selected SM107 CI file.
 import d512_fp8_bwd_checks as d512_checks
