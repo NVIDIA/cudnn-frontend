@@ -361,6 +361,7 @@ class pygraph:
         self._slot_of_uid = None  # uid -> slot of that order, built with the layout
         self._ordered_binding_schema = None  # native, bounded metadata cache; never retains caller buffers
         self._ordered_binding_uids = None
+        self._unrecorded_scalar_uids = frozenset()  # built with the schema
         self._selected_engine_cache = None  # (plan config, engine); see selected_engine
 
     # =========================================================================
@@ -1071,16 +1072,7 @@ class pygraph:
         if self._backend_lowerable() and self._lowered_graph is None:
             validator = self._python_native_validator()
             if not (validator is not None and validator(self)):
-                self._lowered_graph = self._lower_to_cpp()
-                try:
-                    self._lowered_graph.validate()
-                    self._verify_uid_ownership()
-                except Exception:
-                    # A rejected lowering must not survive: the next validate()
-                    # would find _lowered_graph set, skip the backend check, and mark
-                    # the rejected graph valid.
-                    self._reset_lowered_state()
-                    raise
+                self._ensure_lowered()
         # Only a graph that passed EVERY check above is validated: a rejection
         # (python-native or C++) leaves the flag False so build()/plan() re-run
         # validate() and raise again instead of planning a rejected graph.
@@ -1174,7 +1166,7 @@ class pygraph:
         sequencing — lowering happens now, so plan-configuration and query
         methods (deselect_engines, get_engine_count, ...) work between
         build_operation_graph() and create_execution_plans(), exactly as on the
-        classic API (they delegate to the lowered C++ graph via __getattr__).
+        classic API.
         """
         if not self._is_validated:
             self.validate()
@@ -1611,6 +1603,26 @@ class pygraph:
         self._is_built = False
         return self
 
+    def get_engine_count(self) -> int:
+        """Classic: the number of cuDNN backend engines for this graph. Backend-only:
+        python engines are not counted (``plans`` lists every candidate). Lowers the graph."""
+        return self._lowered_for_backend_query("get_engine_count").get_engine_count()
+
+    def get_knobs_for_engine(self, engine_id: int) -> List[Any]:
+        """Classic: the knob domains of cuDNN backend engine ``engine_id``. Backend-only. Lowers the graph."""
+        return self._lowered_for_backend_query("get_knobs_for_engine").get_knobs_for_engine(engine_id)
+
+    def _lowered_for_backend_query(self, what: str) -> Any:
+        if self._lowered_graph is None:
+            node = self._unlowerable_node()
+            if node is not None:
+                raise cudnn_graph_not_supported(f"{what}() queries the cuDNN backend; {node.node_type.name} has no backend lowering")
+            if not self._is_validated:
+                self.validate()
+        if self._nodes:  # a deserialized container has no IR and is already lowered
+            self._lower_backend_graph()
+        return self._lowered_graph
+
     def deselect_workspace_greater_than(self, workspace_limit: int) -> "pygraph":
         """Classic: exclude plans needing more than ``workspace_limit`` bytes.
 
@@ -1833,14 +1845,14 @@ class pygraph:
             if cpp_uid != ir_uid:
                 raise AssertionError(f"uid ownership violated: IR tensor uid {ir_uid} lowered to C++ uid {cpp_uid} — a lowering path failed to push the uid")
 
-    def _lower_backend_graph(self) -> None:
-        """Lower to C++ and build its operation graph (once).
-
-        Kept separate from plan creation because the two failures mean different
-        things: a failure HERE is "the backend cannot represent this graph"
-        (a node it has no lowering for, a dtype/layout its descriptors reject),
-        which is a decline; a failure in plan creation is about engines."""
-        if self._lowered_graph is None:
+    def _ensure_lowered(self) -> None:
+        """Lower the IR to C++ (once): lower, backend validate, uid check, replay
+        the plan filters. The only place a lowering is created from the IR. Any
+        failure drops the partial lowering, so no later call finds a rejected
+        descriptor in ``_lowered_graph`` and operates on it."""
+        if self._lowered_graph is not None:
+            return
+        try:
             self._lowered_graph = self._lower_to_cpp()
             self._lowered_graph.validate()
             self._verify_uid_ownership()
@@ -1852,9 +1864,25 @@ class pygraph:
             cap = self._workspace_cap(self._handle)
             if cap is not None:
                 self._lowered_graph.deselect_workspace_greater_than(cap)
+        except BaseException:
+            self._reset_lowered_state()
+            raise
 
+    def _lower_backend_graph(self) -> None:
+        """Lower to C++ and build its operation graph (once).
+
+        Kept separate from plan creation because the two failures mean different
+        things: a failure HERE is "the backend cannot represent this graph"
+        (a node it has no lowering for, a dtype/layout its descriptors reject),
+        which is a decline; a failure in plan creation is about engines."""
+        self._ensure_lowered()
         if not self._cpp_bog_done:
-            self._lowered_graph.build_operation_graph()
+            try:
+                self._lowered_graph.build_operation_graph()
+            except BaseException:
+                if self._nodes:  # a deserialized container has no IR to lower again
+                    self._reset_lowered_state()
+                raise
             self._cpp_bog_done = True
             self._sync_ir_shapes_from_backend()
 
@@ -2531,6 +2559,8 @@ class pygraph:
                 if not explicit_index:
                     self._is_built = True
             plan = self._compiled_plans[index]
+            if context is not None and not plan.get_context_size():
+                raise ValueError(f"{eng.name}: this plan takes no context (get_context_size() is 0); pass context= only to a plan that reports one")
             native_ordered = getattr(plan, "_ordered_native", None) if ordered else None
             if native_ordered is not None:
                 schema = self._prepare_ordered_binding_schema()
@@ -2581,6 +2611,8 @@ class pygraph:
             schema = self._prepare_ordered_binding_schema()
             if schema is None:
                 raise ValueError("The graph has no operand layout for ordered execution")
+            if self._unrecorded_scalar_uids:
+                self._reject_unrecorded_scalar_keys(tensor_uids)
             result = self._lowered_graph._execute_ordered(
                 schema,
                 tensor_dict,
@@ -2635,8 +2667,9 @@ class pygraph:
         side that can see every user slot, including the ones a walk over node
         ports cannot name (a tensor's ragged_offset hangs off the Tensor, not
         off a port) and correctly excluding the slots the graph fills itself
-        (pass-by-value scalars it already knows, slice replacement
-        destinations, cached workspace modifications).
+        (slice replacement destinations and cached workspace modifications).
+        Runtime pass-by-value scalars remain input slots with graph-owned
+        defaults, so explicit bindings override them on either provider.
 
         A python-only graph — gdn / kda / gdn2, which cannot lower by
         construction — has no C++ side, so its variant_pack come from the IR. The
@@ -2677,7 +2710,12 @@ class pygraph:
             order = self._variant_pack_uids()
             if order is not None:
                 self._ordered_binding_uids = tuple(order)
-                self._ordered_binding_schema = _pybind_module._OrderedBindingSchema(order, self._declared_layout(order), self._lowered_graph is not None)
+                defaults = self._lowered_graph._get_variant_pack_scalar_defaults() if self._lowered_graph is not None else {}
+                # A plan loaded without runtime_scalar_uids cannot tell which scalar a caller key binds; reject those keys.
+                self._unrecorded_scalar_uids = frozenset(self._lowered_graph._get_unrecorded_scalar_uids() if self._lowered_graph is not None else ())
+                self._ordered_binding_schema = _pybind_module._OrderedBindingSchema(
+                    order, self._declared_layout(order), self._lowered_graph is not None, defaults
+                )
         return self._ordered_binding_schema
 
     def _observe_unread(self, native, entries, order):
@@ -2729,8 +2767,18 @@ class pygraph:
         schema = self._prepare_ordered_binding_schema()
         if schema is None:
             raise ValueError("The graph has no operand layout for ordered execution")
+        if self._unrecorded_scalar_uids:
+            self._reject_unrecorded_scalar_keys(tensor_uids)
         result = schema.read(buffers, tensor_uids, self._data_bindings, workspace, override_uids, override_shapes, override_strides)
         return self._finish_ordered(schema, result, workspace, override_uids)
+
+    def _reject_unrecorded_scalar_keys(self, uids):
+        bound = self._unrecorded_scalar_uids.intersection(uids)
+        if bound:
+            raise ValueError(
+                f"scalar uid {min(bound)} is bound, but this plan was serialized without runtime_scalar_uids and cannot tell a runtime scalar "
+                "from a graph-owned one; rebuild and re-serialize the graph to override it"
+            )
 
     def _finish_ordered(self, schema, result, workspace, override_uids):
         native, unread, extent, described = result
@@ -2766,7 +2814,9 @@ class pygraph:
         # One crossing for the whole pack, uid lookups included. What comes back
         # is the slots whose producer publishes no exchange vtable; those are
         # described here without taking the rest down with them.
-        unread = native.read_from(uid_to_data, order)
+        unread = self._prepare_ordered_binding_schema().read_mapping(native, uid_to_data)
+        if self._unrecorded_scalar_uids:
+            self._reject_unrecorded_scalar_keys(uid_to_data)
         # The backend's layout is exactly the slots it REQUIRES, so a hole is the
         # caller's mistake. A python-only graph's layout is every wired port,
         # including optional ones, where a hole means "not requested".
@@ -2965,19 +3015,6 @@ class pygraph:
             return lowered.get_cuda_graph_retention()
         return _pybind_module._effective_cuda_graph_retention(self._cpp_graph_kwargs.get("cuda_graph_retention"))
 
-    def __getattr__(self, name: str):
-        # Plan-configuration and query methods (deselect_engines,
-        # get_engine_and_knobs_at_index, key, populate_cuda_graph, ...) operate
-        # on the lowered C++ graph — delegate to it. Only reached when normal
-        # attribute lookup fails, i.e. for names this class doesn't define.
-        lowered = self.__dict__.get("_lowered_graph")
-        if lowered is not None and not name.startswith("_") and hasattr(lowered, name):
-            return getattr(lowered, name)
-        raise AttributeError(
-            f"{type(self).__name__!r} object has no attribute {name!r}"
-            + ("" if lowered is not None else " (graph not lowered yet — call build_operation_graph() first)")
-        )
-
     def __repr__(self) -> str:
         if self._lowered_graph is not None:
             return repr(self._lowered_graph)  # classic JSON dump
@@ -3015,10 +3052,7 @@ class pygraph:
                 # would deserialize as the f32 pipeline).
                 raise cudnn_graph_not_supported(f"serialize() is the cuDNN backend's graph format; the {node.node_type.name} node has no backend lowering")
             self.validate()
-            if self._lowered_graph is None:  # python engines registered
-                self._lowered_graph = self._lower_to_cpp()
-                self._lowered_graph.validate()
-                self._verify_uid_ownership()
+            self._ensure_lowered()  # validate() skips it when a python-native validator accepted the graph
         return self._lowered_graph.serialize(as_bytes=as_bytes)
 
     def deserialize(self, *args, **kwargs) -> None:
@@ -3050,7 +3084,7 @@ class pygraph:
 
             if self._nodes:  # deserializing into a built-up graph: lower it
                 self.validate()
-                self._lowered_graph = self._lower_to_cpp()
+                self._ensure_lowered()
             else:
                 # Fresh container: forward only the fields that should survive
                 # container replacement. Datatypes are deliberately NOT forwarded —
@@ -3073,6 +3107,7 @@ class pygraph:
         self._slot_of_uid = None
         self._ordered_binding_schema = None
         self._ordered_binding_uids = None
+        self._unrecorded_scalar_uids = frozenset()
 
     def _lower_to_cpp(self) -> Any:
         """Lower Python graph to C++ (the internal ``_pybind_module.backend_graph``)."""

@@ -41,8 +41,6 @@ def _case(
     torch.manual_seed(381)
     b, pages = 2, 3
     d_qk, d_v = dims
-    io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
-    g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     bufs = {"q": torch.randn(b, sq, h, d_qk, device="cuda", dtype=dtype).transpose(1, 2) * 0.3}
     for name, hnd, capacity in [("k", k_hnd, pool_capacity), ("v", v_hnd, pool_capacity)]:
         d = d_qk if name == "k" else d_v
@@ -86,13 +84,25 @@ def _case(
         bufs["sink"] = torch.randn(1, h, 1, 1, device="cuda")
         if sink_value is not None:
             bufs["sink"].fill_(sink_value)
+    g, nodes, ws = _build_graph(bufs, page, mask, packed, stats_log2, tile_m, tile_n, split_kv, scheduler, explicit_plan)
+    return g, nodes, bufs, ws, storage, stats_storage
+
+
+def _build_graph(bufs, page, mask, packed, stats_log2, tile_m, tile_n, split_kv, scheduler, explicit_plan):
+    b, h, sq, d_qk = bufs["q"].shape
+    d_v, pages = bufs["v"].shape[-1], bufs["kt"].shape[2]
+    dtype = bufs["q"].dtype
+    io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
+    g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     nodes = {n: g.tensor_like(t, name=n) for n, t in bufs.items() if n not in ("o", "stats")}
     extra = {}
     if mask != "none":
         extra["diagonal_band_right_bound"] = 3 if mask == "band" else 0
+        if mask == "br":
+            extra.update(diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT)
         if mask == "br_swa":
             extra.update(diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT, diagonal_band_left_bound=20)
-    if sink:
+    if "sink" in bufs:
         extra["sink_token"] = nodes["sink"]
     o, stats = g.sdpa(
         q=nodes["q"],
@@ -110,7 +120,7 @@ def _case(
         **extra,
     )
     o.set_output(True).set_dim(bufs["o"].shape).set_stride(bufs["o"].stride())
-    stats.set_output(True).set_data_type(cudnn.data_type.FLOAT).set_dim([b, h, sq, 1]).set_stride([h * sq * 2, sq * 2, 2, 1])
+    stats.set_output(True).set_data_type(cudnn.data_type.FLOAT).set_dim([b, h, sq, 1]).set_stride([*bufs["stats"].stride(), 1])
     nodes.update(o=o, stats=stats)
     g.validate()
     g.build_operation_graph()
@@ -139,7 +149,7 @@ def _case(
     if split_kv == 1:
         assert g.get_workspace_size() == 0
     ws = torch.full((g.get_workspace_size() + 16,), 113, device="cuda", dtype=torch.uint8)
-    return g, nodes, bufs, ws, storage, stats_storage
+    return g, nodes, ws
 
 
 def _check(bufs, page, *, mask="none", stats_log2=False):
@@ -157,7 +167,7 @@ def _check(bufs, page, *, mask="none", stats_log2=False):
         kr = torch.arange(length, device=q.device)[None, :]
         visible = qr < qlength
         if mask != "none":
-            diagonal = qr + (length - qlength if mask == "br_swa" else 0)
+            diagonal = qr + (length - qlength if mask in ("br", "br_swa") else 0)
             visible = visible & (kr <= diagonal + (3 if mask == "band" else 0))
             if mask == "br_swa":
                 visible = visible & (kr >= diagonal - 19)

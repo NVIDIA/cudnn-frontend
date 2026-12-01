@@ -1409,7 +1409,7 @@ def _prefer_paged_d256_lpt(facts) -> bool:
         and facts.causal
         and facts.window_left is None
         and (facts.right_bound or 0) == 0
-        and (facts.dtype == cudnn.data_type.BFLOAT16 or (facts.device_cc == (10, 0) and facts.dtype == cudnn.data_type.HALF))
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and (facts.d_qk, facts.d_v) == (256, 256)
         and facts.b == 1
         and (facts.h_q, facts.h_kv) in ((8, 1), (16, 2))
@@ -2209,7 +2209,7 @@ def _auto_sched_cga(spec: EngineSpec, facts, *, split_kv: int, sched_policy: int
         prefer = (
             pack_gqa is not False
             and _prefer_thd_pack_gqa(caps, facts)
-            and (facts.dtype == cudnn.data_type.BFLOAT16 or (not rubin_paged and facts.has_paged_kv and facts.dtype == cudnn.data_type.HALF))
+            and (facts.dtype == cudnn.data_type.BFLOAT16 or (facts.has_paged_kv and facts.dtype == cudnn.data_type.HALF))
             and facts.bottom_right
             and facts.window_left is None
             and not facts.right_band_widening
@@ -3400,7 +3400,7 @@ def _sm107_paged_d64_split_domain(caps: Capabilities, facts) -> bool:
         and paged_thd_split_domain(caps, facts)
         and (facts.d_qk, facts.d_v) == (64, 64)
         and getattr(cudnn._pybind_module._SdpaThdBinder, "supports_paged_packed_split", False)
-        and facts.dtype == cudnn.data_type.BFLOAT16
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and 1 <= facts.b <= SM107_PAGED_D64_SPLIT_MAX_B
         and facts.h_kv > 0
         and facts.h_q % facts.h_kv == 0
@@ -3448,7 +3448,7 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         paged_thd_split_domain(caps, facts)
         and (facts.d_qk, facts.d_v) == (128, 128)
         and getattr(cudnn._pybind_module._SdpaThdBinder, "supports_paged_packed_split", False)
-        and (facts.dtype == cudnn.data_type.BFLOAT16 or (caps.sm_lo == 100 and facts.dtype == cudnn.data_type.HALF))
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and 1 <= facts.b <= (64 if caps.sm_lo == 107 else SM100_PAGED_D128_WIDE_MAX_B if wide else 4)
         and 4 <= facts.h_q <= 64
         and facts.h_kv > 0
@@ -3790,6 +3790,17 @@ def _knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
         unique.insert(
             0, replace(base, cga=1, pack_gqa=nonpaged_packed, split_kv=nonpaged_splits, sched_policy=SCHED_NATURAL if caps.sm_lo == 107 else SCHED_LPT)
         )
+    if caps.sm_lo == 90 and facts.has_bias:
+        # The SM90 bias leg is unsplit and unpacked (mismatch's SM90 bias block): drop the split and packed sets it would
+        # refuse and keep one unsplit, unpacked set, or a graph whose every set splits or packs (short-Q GQA over a long
+        # KV) is left with no candidate in this mode.
+        sched_policy, cga = _auto_sched_cga(spec, facts, split_kv=1, sched_policy=scheds[0], pack_gqa=False)
+        plain = SdpaFwdKnobs(
+            sched_policy=sched_policy, tile_m=tiles[0][0], tile_n=_resident_arm_tile_n(spec, facts, tiles[0][1]), cga=cga, pack_gqa=False, split_kv=1
+        )
+        unique = [knobs for knobs in unique if (knobs.split_kv or 1) == 1 and knobs.pack_gqa is not True]
+        if plain not in unique:
+            unique.append(plain)
     # SM90 at exact (128, 128): the dedicated D128 template's 128 x 128 set first, where it serves the graph, then the
     # D512 body's 64 x 64 sets above.
     lead = _sm90_d128_knob_sets(spec, facts)
@@ -4206,7 +4217,18 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     — honored-or-never-listed — and NO mode. Standalone callers (wrappers,
     autotuners) use this directly: build a ``SdpaGraphFacts``, pass the
     family's ``offered_ids()``, run or time the sets in order.
+
+    If bias removes every A candidate, reuse validated FALLBACK candidates.
+    This restores discovery without changing any existing nonempty list.
     """
+    plans = _recommend(kind, facts, offered)
+    if kind == "A" and not plans and facts.has_bias:
+        return _recommend("FALLBACK", facts, offered)
+    return plans
+
+
+def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """Generate and validate the requested mode before bias recovery."""
     from .kernels.sm107 import d512_half_contract as sm107_wide_half
 
     from .kernels.sm107 import shared_half_contract as sm107_half
@@ -4346,7 +4368,8 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     FROST is timed ahead of the backend, the backend's block first where it is
     not. ``CUDNN_FRONTEND_ENABLE_FROST_ENGINES`` set means the caller asked for
     FROST (the ``cudnn_oss`` benchmark lane, the FROST suites): ours lead
-    everywhere. An empty proposal list stays empty — nothing to place."""
+    everywhere. Recovered bias candidates trail every backend mode by default.
+    An empty proposal list stays empty — nothing to place."""
     ours = recommend(kind, facts, offered)
     if not ours:
         return ours
@@ -4357,6 +4380,10 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
 
     if opt_in_engines_enabled():
         return ours + [BACKEND]
+    if kind == "A" and facts.has_bias and not _recommend("A", facts, offered):
+        # Recovered FALLBACK plans: existing placement studies do not qualify
+        # them, so preserve the backend default across all modes.
+        return [BACKEND, LAST_RESORT] + ours
     spec_of = {offered[s.name]: s for s in ENGINE_SPECS if s.name in offered}
     # A trail-only row still leads where a generated placement_table entry says so.
     last = [p for p in ours if p.engine_id in spec_of and spec_of[p.engine_id].name in TRAIL_ONLY_ROWS and place(spec_of[p.engine_id], facts) != LEAD]

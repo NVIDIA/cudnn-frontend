@@ -27,3 +27,4 @@ class TestD512Fp8Backward:
     test_unsupported_graphs_decline = staticmethod(d512_checks.test_unsupported_graphs_decline)
     test_graph_numerics = staticmethod(d512_checks.test_graph_numerics)
     test_replay_batch_and_golden = staticmethod(d512_checks.test_replay_batch_and_golden)
+    test_default_planning_serves_d512 = staticmethod(d512_checks.test_default_planning_serves_d512)
