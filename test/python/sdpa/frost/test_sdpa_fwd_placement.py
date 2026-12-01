@@ -514,6 +514,28 @@ def test_sm107_fp8_d128_chunk_placement_structure():
     assert place(**{**mha, **free}) == placement.TRAIL
 
 
+_FP8_PAGED_DECODE = dict(b=8, h_q=32, h_kv=8, s_q=4, s_kv=16384, causal=True, bottom_right=True, has_paged_kv=True, padded=True, page_size=16)
+
+
+@pytest.mark.L0
+def test_sm107_fp8_paged_decode_placement_structure():
+    """cc 10.7 per-tensor FP8 decode / MTP over E4M3 page pools: the d128 batch bound comes from the module, and every graph
+    feature the A/B did not cover keeps the backend first. This pins the gate's structure, not a measured boundary."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107_fp8")
+    base = dict(_FP8_PAGED_DECODE, d_qk=128, d_v=128, device_cc=(10, 7))
+
+    def place(**over):
+        return placement.place(spec, _facts(**{**base, **_SM107_FP8_QUANT, "dtype_o": cudnn.data_type.FP8_E4M3, **over}))
+
+    bound = placement.SM107_FP8_PAGED_D128_MAX_UNITS // 8
+    assert [place(b=b) for b in (bound, bound + 1)] == [placement.LEAD, placement.TRAIL]
+    for over in (dict(padded=False), dict(thd=True, max_total_seq_len_q=256), dict(causal=False, bottom_right=False), dict(has_sink=True)):
+        assert place(b=1, **over) == placement.TRAIL, over
+    assert place(b=1, s_q=placement.DECODE_SHAPED_MAX_S_Q + 1) == placement.TRAIL
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 def test_propose_ranks_the_rubin_fp8_row_first_without_the_flag(monkeypatch, kind):
@@ -593,6 +615,17 @@ def test_sm120_fp8_sink_band_structure():
     assert _place_sm120(_SM120_FP8, s_q=mtp + 1, window_left=short - 1, **d64) == placement.TRAIL
     assert _place_sm120(_SM120_FP8, s_q=mtp, window_left=short - 1, **d64) == placement.LEAD
     assert _place_sm120(_SM120_FP8, s_q=mtp + 1, window_left=short, **d64) == placement.LEAD
+
+
+@pytest.mark.L0
+def test_sm120_fp8_paged_decode_placement_structure():
+    """cc 12.0 per-tensor FP8 decode / MTP over E4M3 page pools with a dense Q leads at every group; a sink, a THD Q or a
+    query past the decode-shaped rows keeps the backend first."""
+    paged = dict(_FP8_PAGED_DECODE, dtype_o=cudnn.data_type.FP8_E4M3)
+    for h_q in (8, 16, 32, 40, 64):
+        assert _place_sm120(_SM120_FP8, **{**paged, "h_q": h_q}) == placement.LEAD, h_q
+    for over in (dict(has_sink=True), dict(thd=True), dict(s_q=placement.DECODE_SHAPED_MAX_S_Q + 1)):
+        assert _place_sm120(_SM120_FP8, **{**paged, **over}) == placement.TRAIL, over
 
 
 @pytest.mark.L0
@@ -784,6 +817,30 @@ def test_sm107_fp8_sink_lead_follows_the_proposed_split():
     lead = heuristics.propose("A", facts, _OFFERED)[0]
     assert not is_backend_block(lead) and (lead.knobs.split_kv or 1) >= 2, lead
     assert is_backend_block(heuristics.propose("B", facts, _OFFERED)[0])
+
+
+@pytest.mark.L0
+def test_sm90_paged_mla_decode_leads_exactly_where_engine_20540_serves_it():
+    """SM90 paged (576, 512) MLA decode leads exactly on the graphs engine 20540 admits (study sm90_mla_decode_20261201), and
+    every planned knob set is admissible with its split partials under the SM90 element limit."""
+    import itertools
+
+    from cudnn.sdpa.fwd.engines import mismatch, sm100_legacy_policy_spec, sm90_wide_head_mismatch
+
+    spec = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
+    mla = dict(d_qk=576, d_v=512, has_paged_kv=True, padded=True, device_cc=(9, 0), device_sm_count=132)
+    served = 0
+    for h_q, h_kv, s_q, page, b, s_kv in itertools.product((8, 32, 128), (1, 2), (1, 4, 9), (32, 64), (1, 128), (37, 131072)):
+        causal = s_q > 1
+        facts = _facts(h_q=h_q, h_kv=h_kv, s_q=s_q, page_size=page, b=b, s_kv=s_kv, causal=causal, bottom_right=causal, **mla)
+        admitted = sm90_wide_head_mismatch(facts) is None
+        assert (placement.place(spec, facts) == placement.LEAD) == admitted, facts
+        if admitted:
+            served += 1
+            for knobs in heuristics._knob_sets(spec, facts):
+                assert mismatch(spec.capabilities, facts, knobs) is None, (facts, knobs)
+                assert b * h_q * s_q * (knobs.split_kv or 1) * 512 < heuristics._SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT
+    assert served == 16  # H_Q 8 / 128, S_q 1 / 4, one KV head, page 64
 
 
 @pytest.mark.L0
