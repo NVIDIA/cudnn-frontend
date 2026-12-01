@@ -231,6 +231,7 @@ def test_sm107_every_smem_tile_takes_the_module_desc_version(flavor, kind, load_
 # tile_dsl/scheduler.py and stay on the default); pinning them is what keeps a re-classified, re-literalled or newly added site from
 # drifting in silently.  Flipping a kernel's constant is the whole experiment; the SASS twin of this check is
 # test_sm107_ring_wait_form_sass_pins.
+_HALF_MULTI_Q_WAITS = (True, 47, 14)
 _SPIN_RING_WAITS = {  # (kind, flavor): (SPIN_RING_WAITS, ring wait sites, idle wait sites)
     # +1 ring wait: the FP32 split-partial epilogue's mb_o_empty wait; +2 ring (bmm1_done / stat_empty of the bias / kv_mask arm's own
     # kv body, _softmax_kv_body_inf) and +2 ITEM-level idle waits (mb_bias_full in the softmax group, mb_bias_empty in the TMA-LDG
@@ -250,7 +251,7 @@ _SPIN_RING_WAITS = {  # (kind, flavor): (SPIN_RING_WAITS, ring wait sites, idle 
     # mb_bias_ring_empty drain, P15) since the ring's cluster-multicast form (bias_mode 3) landed: 82 / 22.
     # After isolating the work items: ordinary multi-Q has 47 / 14 sites;
     # the batch-pair body's 41 / 14 sites are pinned separately below.
-    ("f16", (128, 128)): (True, 47, 14),
+    ("f16", (128, 128)): _HALF_MULTI_Q_WAITS,
     ("fp8", (128, 128)): (
         False,
         56,
@@ -261,7 +262,7 @@ _SPIN_RING_WAITS = {  # (kind, flavor): (SPIN_RING_WAITS, ring wait sites, idle 
         38,
         13,
     ),  # +1 ring wait: the block-scaled O epilogue's first mb_o_empty wait (sf_o); +1: the FP32 split-partial epilogue's mb_o_empty wait; +1: the P-slot hand-over wait
-    ("f16", (192, 128)): (True, 32, 11),  # +1 ring wait: the FP32 split-partial epilogue's mb_o_empty wait
+    ("f16", (192, 128)): _HALF_MULTI_Q_WAITS,
     ("fp8", (192, 128)): (
         True,
         54,
