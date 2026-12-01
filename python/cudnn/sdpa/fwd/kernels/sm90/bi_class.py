@@ -86,23 +86,25 @@ def merge(big_m, big_l, chunk_m, chunk_l, c, neg_c):
 
 @cute.jit
 def normalize(big_m, big_l, c, sink_logit, stats_log2: cutlass.Constexpr):
-    """The class's finalization: ``(inv, Stats)`` in the plan's base. See ``kernel.bi_normalize`` of the three-WG body."""
+    """The class's finalization: ``(inv, Stats)`` in the plan's base. See ``kernel.bi_normalize`` of the three-WG body.
+
+    A row with no real key (``L = 0``) keeps ``inv = 0`` and stores ``-inf``, or the sink logit itself in the plan's base.
+    """
     zero = cutlass.Float32(0.0)
-    inv, lse2 = zero, cutlass.Float32(-cutlass.Float32.inf)
-    if cutlass.const_expr(sink_logit is None):
-        if big_l > zero:
+    inv, lse = zero, cutlass.Float32(-cutlass.Float32.inf)
+    if cutlass.const_expr(sink_logit is not None):
+        lse = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E)) if cutlass.const_expr(stats_log2) else sink_logit
+    if big_l > zero:
+        if cutlass.const_expr(sink_logit is None):
             inv = fp_rn.rcp(big_l)
             lse2 = fp_rn.add(fp_rn.mul(big_m, c), fp_rn.lg2(big_l))
-    else:
-        s2 = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E))
-        sink_top = s2
-        sink_a = zero
-        if big_l > zero:
+        else:
+            s2 = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E))
             ms = fp_rn.mul(big_m, c)
             sink_top = cute.arch.fmax(ms, s2)
             sink_a = fp_rn.ex2(fp_rn.add(ms, -sink_top))
-        mass = fp_rn.fma(big_l, sink_a, fp_rn.ex2(fp_rn.add(s2, -sink_top)))
-        inv = fp_rn.mul(sink_a, fp_rn.rcp(mass))
-        lse2 = fp_rn.add(sink_top, fp_rn.lg2(mass))
-    lse = lse2 if cutlass.const_expr(stats_log2) else fp_rn.mul(lse2, cutlass.Float32(LN2))
+            mass = fp_rn.fma(big_l, sink_a, fp_rn.ex2(fp_rn.add(s2, -sink_top)))
+            inv = fp_rn.mul(sink_a, fp_rn.rcp(mass))
+            lse2 = fp_rn.add(sink_top, fp_rn.lg2(mass))
+        lse = lse2 if cutlass.const_expr(stats_log2) else fp_rn.mul(lse2, cutlass.Float32(LN2))
     return inv, lse
