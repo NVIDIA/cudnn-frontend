@@ -4,6 +4,27 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM90 batch-invariant SDPA forward
+
+Engine 20571 (`sdpa_fwd_sm90_bi`, the `BATCH_INVARIANT` numerical note) kept O and FP32 Stats bytewise across every phase,
+layout, batch and plan on H100 80 GB HBM3 (132 SMs, PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0). One token-level
+problem (requests of 1100, 517, 64 and 1 tokens, H_q/H_kv 8/2, bottom-right causal) ran through the public graph API;
+every (request, token) row was compared with the THD full prefill.
+
+| Check | Measured result |
+| --- | --- |
+| Dense padded prefill, THD-Q prefill over paged K/V (page 16, permuted tables, NaN in every unused pool row), chunked THD prefill (cuts at 300, 512, 700), dense-Q paged decode at positions 0, 63, 64, 511, 512, 1023, 1099, THD-Q paged multi-token decode (page 8), THD decode | All rows matched bytewise; FP16 and BF16 at D128, BF16 at D64, D256, D512, and BF16 D128 with sinks and a 200-key left window |
+| Every plan the note offers (PackGQA, scheduler order), a repeat, CUDA Graph replay | Matched bytewise |
+| Permuted (3, 0, 2, 1), isolated (1), duplicated (0, 0, 2) and mixed (2, 1, 1, 3, 0) batches | Matched bytewise |
+| FP64 reference | max abs O error below 2e-2 (BF16) / 4e-3 (FP16), Stats below 1e-4 |
+| Note dispatch and timing | Only engine 20571 offered; the note before planning, after the heuristics or after a non-BI plan was built and run selects the same plan and the same bytes (the built non-BI plan is invalidated); a negative `attn_scale` or an additive bias raises `cudnnGraphNotSupportedError` before or after a non-BI plan was built, never running a non-BI plan |
+
+From `test/python`, the following passed all 11 cases (7 L0, 4 L1).
+
+```bash
+pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi_sm90.py
+```
+
 ### SM90 paged MLA decode forward
 
 Engine 20540 produced repeatable, batch-invariant O and FP32 Stats on H100 80 GB HBM3
