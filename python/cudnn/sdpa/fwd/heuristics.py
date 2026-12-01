@@ -2879,17 +2879,18 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
         # The d64 f16 decode tile (api_dsl._d64_decode_tile): one 128-row Q tile
         # per CTA once S_q x packed heads fit it, in place of the 256-row prefill.
         rows = _D64_DECODE_TILE_ROWS
+    # Whole tokens per tile, counted per 128-row slab as the multi-Q grid counts them (CGA_TOKENS): the same count as
+    # ceil(S_q * pack_g / rows) when the group divides the slab, and the true one when it does not (G96 at 512 rows: 4).
+    tokens = rows // pack_g if rows <= 128 or 128 % pack_g == 0 else (rows // 128) * (128 // pack_g)
     kv_tiles = _ceil_div(facts.s_kv, tile_n or 128)
     ctas = cga or 1
     sm120_f16 = 120 <= caps.sm_lo and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
     if _sm100_f16(caps, facts) or sm120_f16:
         # SM120 kernels clip the KV loop to the window too: the whole cache split 4 ways ran 2x (study sm120_swa_split_20261117).
-        kv_tiles = _swa_kv_tiles(facts, token_span=rows // pack_g, tile_n=tile_n or 128)
+        kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)
     if _sm100_f16(caps, facts) and physical:
         ctas = cga_ctas(_selected_d_shape(caps, facts)[0], cga)
-    # Whole tokens per tile (rows // pack_g): the same count as ceil(S_q * pack_g / rows) when the group divides
-    # the tile, and the true one when it does not (SM120: tile_q % G != 0).
-    return _SplitKvLaunch(_ceil_div(facts.s_q, rows // pack_g), facts.h_q // pack_g, kv_tiles, ctas)
+    return _SplitKvLaunch(_ceil_div(facts.s_q, tokens), facts.h_q // pack_g, kv_tiles, ctas)
 
 
 def _split_points(

@@ -1811,7 +1811,7 @@ def test_sm107_whole_group_policy_matches_selected_config(monkeypatch, group, cg
     from cudnn.api_base import TensorDesc
     from cudnn.frost import buffers
     from cudnn.sdpa.fwd import api_dsl
-    from cudnn.sdpa.fwd.heuristics import _pack_gqa_eligible, _pack_gqa_group, _requires_divisible
+    from cudnn.sdpa.fwd.heuristics import _pack_gqa_eligible, _pack_gqa_group, _requires_divisible, _split_launch
     from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q import config as multi_q
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
@@ -1866,6 +1866,9 @@ def test_sm107_whole_group_policy_matches_selected_config(monkeypatch, group, cg
         assert _requires_divisible(row, decode, engines.SdpaFwdKnobs(cga=cga, split_kv=1)) == (s_q > tokens), s_q
         if math.gcd(group, 128) == 1:
             assert _pack_gqa_eligible(row, decode, 128, 1, cga) == (s_q == tokens), s_q
+        if cga == 2:
+            # At cga1 the split cost keeps the 128-row tile its constants were fitted with, for every group.
+            assert _split_launch(row, decode, 128, 128, cga, group).q_tiles == (1 if s_q == tokens else 2), s_q
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
