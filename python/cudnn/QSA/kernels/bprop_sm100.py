@@ -2381,6 +2381,7 @@ def qsa_bwd_index_scan_kernel(
     bid, _, _ = cute.arch.block_idx()
     nt, _, _ = cute.arch.grid_dim()
     lane = tidx % 32
+    # 96 warp slots of the two scans, then the ticket and the three look-back bases
     sm = cutlass.Array(I32, 100, space=cutlass.AddressSpace.smem, alignment=16)
     sp = sm.data_ptr()
     if g_window_count.iterator.raw_ptr().load() == 0:
