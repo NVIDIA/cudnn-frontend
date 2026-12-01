@@ -398,16 +398,22 @@ Each output tile is computed by one CTA over the expert's whole token range
 
 The kernel class `MoEGroupedGemmWgradBF16KernelSm90` also takes a producer's
 readiness signal: `streaming_signal_rows=R` (a multiple of the K tile, 64 token
-rows for 16-bit inputs) at construction and `streaming_signal` at the call, an
-int32 vector whose entry `i` a producer sets to a value `>= 0` (gpu-scope
-release) once token rows `[i * R, (i + 1) * R)` of A and B are in memory; the
-caller resets the entries to -1. Before its first load of a tile, the TMA warp
-waits until every entry covering the tile's expert rows is set. With `use_pdl`
+rows for 16-bit inputs) at construction and `streaming_signal` at the call, a
+contiguous int32 vector of at least `ceil(tokens_sum / R)` entries whose entry
+`i` a producer sets to a value `>= 0` (gpu-scope release) once token rows
+`[i * R, (i + 1) * R)` of A and B are in memory; the caller resets the entries
+to -1. Before its first load of a tile, the TMA warp waits until every entry
+covering the tile's expert rows is set. The producer must be able to run while
+the GEMM waits: give the GEMM fewer clusters than the device holds, or launch it
+as the producer's programmatic dependent with
+`pdl_mode="trigger_then_wait_at_exit"`. A GEMM on every SM that waits for a
+producer launched after it on another stream never finishes. With `use_pdl`
 and a caller's `scheduler_counter`, `pdl_mode="trigger_then_wait_at_exit"` lets
 the kernel's own dependent launch at entry and moves its wait for the grid
 before it to the end, so the GEMM runs beside that grid; the caller guarantees
-the grid writes no input of the GEMM other than the rows the signal covers. The
-wait does not change the result.
+the grid writes no input of the GEMM other than the rows the signal covers, and
+does not read or write what the GEMM writes (the output and the
+`scheduler_counter`). The wait does not change the result.
 
 The APIs reject unsupported dtypes or layouts, malformed/unaligned offsets or
 pointers, mixed devices, forbidden BF16 scale controls, unsupported tiling, use
