@@ -731,6 +731,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm90_d128_h100_refit_20261114",
                 "sm90_d192x128_dense_sink_verify_v2_20261118",
                 "sm90_d192x128_verify_20261118",
+                "sm90_d64_sink_mtp_20261118",
                 "sm90_d64_decode_pack_split_20261201",
                 "sm90_decode_20261112",
                 "sm90_decode_gaps_20261117",
@@ -2602,6 +2603,29 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa_partial", True): Entry(
         "le", 4.5, "sm90_paged_window_q1_v2_20261121", "tiles"
     ),
+    # Windowed paged d64 MTP keeps the verdict of its earlier studies (always). The packed plans key whole power-of-two packs gqa where
+    # the unpacked ones keyed gqa_unpacked; sm90_d64_decode_pack_split_20261201 fitted no entry for these classes that passed both its
+    # holdouts.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa_unpacked", False): Entry(
+        "always", None, "sm90_d64_sink_mtp_20261118"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa_unpacked", True): Entry(
+        "always", None, "sm90_d64_sink_mtp_20261118"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa_unpacked", False): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa_unpacked", True): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa", False): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa", True): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa", False): Entry("always", None, "sm90_d64_sink_mtp_20261118"),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa", True): Entry("always", None, "sm90_d64_sink_mtp_20261118"),
     # study sm90_d64_decode_pack_split_20261201: SM90 d64 GQA decode and MTP on the packed / split plans of the three-WG body, paged
     # (S_q > 1) or with a sink, classes with >= 8 train cells over both sides of the KV tile that passed the study's second holdout.
     # Replaces the d64 entries of
@@ -2629,24 +2653,6 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa_unpacked", True): Entry(
         "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa", False): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa", True): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa_unpacked", False): Entry(
-        "le", 6.5, "sm90_d64_decode_pack_split_20261201", "tiles"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa_unpacked", True): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "causal_br", True, "gqa", False): Entry(
-        "le", 3.0, "sm90_d64_decode_pack_split_20261201", "tiles"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "causal_br", True, "gqa", True): Entry(
-        "le", 4.5, "sm90_d64_decode_pack_split_20261201", "tiles"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "window", True, "gqa", False): Entry(
         "always", None, "sm90_d64_decode_pack_split_20261201"
