@@ -176,6 +176,24 @@ Run the comparison from `test/python` with the checkout installed.
 python -m pytest -n0 -q gemm/batch_invariant/test_quantized_matmul.py::test_quantized_cluster_split_matches_workspace
 ```
 
+### MXFP8 dGLU without its column outputs (2026-12-01)
+
+`gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py` launches the MXFP8 dSwiGLU kernel (SM100/SM103:
+`BlockScaledMoEGroupedGemmDgluDbiasKernel` with `deterministic=True`; SM107: `BlockScaledMoEGroupedGemmDgluKernel`)
+with and without `d_col` / `sfd_col_tensor`, on poisoned outputs. Without them, D_row, SFD_row, dprob and h with its
+column scales equal the full launch's bytes, a second launch replays them bitwise, and the poisoned column buffers stay
+untouched. On SM107 dprob is summed with atomics and is compared numerically. Leaving out the column pair does not
+change which tiles run, so batch invariance is that of the full kernel. Routings: uneven, 64 small experts and one big
+expert, each with and without h (L0: three cases).
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py -m "L0 or L1" -q -rs
+```
+
+Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21e7cde` plus this change: **8 passed,
+0 skipped** (L0: 3 column-free cases and 2 one-sided rejections; L1: 3 cases). With `0e21e7cde`'s kernel all 8 fail.
+SM100 and SM107 are unverified.
+
 ### Batch-invariant MXFP8, MXFP4 and NVFP4 quantization (2026-11-26)
 
 The [batch-invariant quantization suite](../quantize/batch_invariant/README.md) passed on SM100 (148 SMs) with cuDNN
