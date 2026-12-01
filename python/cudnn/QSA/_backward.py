@@ -157,8 +157,9 @@ class LaunchPlan:
         self.pass_tokens = KV_PASS
         self.num_passes = (T + self.pass_tokens - 1) // self.pass_tokens
         assert self.num_passes < POS, f"sequence length {T} needs {self.num_passes} KV passes, the offset rows hold {POS - 1}"
-        # Sparse queries: exactly T - dense_cap of a single sequence, up to T of packed ones (counted on the device).
-        nsq = 0 if not self.has_sparse else (T - dense_cap if seq_mode == SEQ_SINGLE else T)
+        # Sparse queries: exactly T - dense_cap of a single sequence. Packed ones (counted on the device) keep at least
+        # their first DENSE_QUERIES_MAX queries dense, so they hold at most T - DENSE_QUERIES_MAX.
+        nsq = 0 if not self.has_sparse else T - (dense_cap if seq_mode == SEQ_SINGLE else DENSE_QUERIES_MAX)
         self.window_capacity = min(nsq, SPARSE_WINDOW_QUERIES)
         self.query_windows = tuple((lo, min(lo + SPARSE_WINDOW_QUERIES, nsq)) for lo in range(0, nsq, SPARSE_WINDOW_QUERIES))
         # the query-major kernel's item is a query, or a pair of queries with one KV head
