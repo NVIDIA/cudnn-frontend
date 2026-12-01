@@ -14,8 +14,6 @@ from cudnn.tensor_adapter import has_wgmma
 from determinism_utils import assert_bitwise, assert_replays, snapshot
 from gemm.cutedsl.test_grouped_gemm_sm90 import check, make_problem, run
 
-pytestmark = pytest.mark.L0
-
 DIRECTIONS = ["fwd", "dgrad"]
 SCHEDULES = ["cooperative", "pingpong"]
 
@@ -50,6 +48,7 @@ def rows_of(result, segments, index):
     return {name: value[begin : begin + segments[index][0]] for name, value in result.items()}
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("direction", DIRECTIONS)
 @pytest.mark.parametrize("tile,cluster", [(None, None), ((64, 256), (1, 2))], ids=["default", "64x256-c12"])
 def test_sm90_replay_fresh_buffers_with_concurrent_work(direction, tile, cluster):
@@ -62,6 +61,7 @@ def test_sm90_replay_fresh_buffers_with_concurrent_work(direction, tile, cluster
     assert_bitwise(inputs(), original, "input bytes")
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("direction", DIRECTIONS)
 def test_sm90_batch_invariance(direction):
     target = (512, 11)
@@ -80,6 +80,7 @@ def test_sm90_batch_invariance(direction):
     assert_bitwise(rows_of(changed, [(768, 4), target, (256, 6)], 1), expected, "changed neighbors")
 
 
+@pytest.mark.L1
 @pytest.mark.parametrize("direction", DIRECTIONS)
 def test_sm90_warm_stress(direction):
     import cutlass
@@ -118,6 +119,7 @@ TILE_INFO_STRESS = {
 }
 
 
+@pytest.mark.L1
 @pytest.mark.parametrize("schedule", list(TILE_INFO_STRESS))
 @pytest.mark.parametrize("direction", DIRECTIONS)
 def test_sm90_tile_info_warm_stress(direction, schedule):
@@ -152,6 +154,7 @@ def test_sm90_tile_info_warm_stress(direction, schedule):
 # ---- pingpong schedule (byte equality with cooperative: test_sm90_pingpong_matches_cooperative) ----
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("direction", DIRECTIONS)
 def test_sm90_pingpong_replay_fresh_buffers_with_concurrent_work(direction):
     # The claim order moves tiles between CTAs and so between the two warp groups; the bytes must not move.
@@ -164,6 +167,7 @@ def test_sm90_pingpong_replay_fresh_buffers_with_concurrent_work(direction):
     assert_bitwise(inputs(), original, "input bytes")
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("direction", DIRECTIONS)
 def test_sm90_pingpong_batch_invariance(direction):
     target = (512, 11)

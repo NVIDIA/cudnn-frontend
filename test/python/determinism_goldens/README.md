@@ -226,14 +226,18 @@ compute-sanitizer 2026.1.1.0; source built from the commit under test.
 G=gemm/cutedsl
 F=$(ls $G/test_grouped_gemm*sm90*.py)
 CUBLAS_WORKSPACE_CONFIG=:4096:8 pytest -m L0 $F
+CUBLAS_WORKSPACE_CONFIG=:4096:8 pytest -m L1 $G/test_grouped_gemm_sm90_determinism.py -k warm_stress
 ```
+
+The warm-stress cases are L1: they run the warm-stress helper's unsafe positive control.
+
 
 - L0: 113 passed, 0 skipped. D is scaled once per row by `alpha * prob`,
   at most one bf16 ulp from `(acc * alpha) * prob`.
 - Replay: 8 fresh-buffer launches against concurrent second-stream work. Batch invariance:
   alone, packed, reordered, duplicated, changed neighbors. Pingpong also: bytes equal to
   cooperative 128x192, claim-order invariance down to one persistent cluster.
-- Warm stress (M = 8 x 512, N = 2048, K = 4096, 132 CTAs): 0 wrong of 3000 warm + 3000
+- Warm stress (L1; M = 8 x 512, N = 2048, K = 4096, 132 CTAs): 0 wrong of 3000 warm + 3000
   poisoned launches for forward and dgrad; the unsafe control failed 200 of 200.
   The tile-info case (`test_sm90_tile_info_warm_stress`: K = 64; about 12 (cooperative)
   or 16 (pingpong) tiles per CTA) covers the tile-info slot release sites.
