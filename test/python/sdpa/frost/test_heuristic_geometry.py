@@ -900,6 +900,28 @@ def test_rubin_decode_packing_uses_selected_flavor(monkeypatch, d, s_q, window, 
 
 
 @requires_dsl
+@pytest.mark.parametrize(
+    "d_qk,d_v,h_q,h_kv", [(192, 128, 64, 4), (192, 128, 48, 8), (512, 512, 64, 1), (512, 512, 96, 8)], ids=["d192", "d192_partial", "d512", "d512_partial"]
+)
+@pytest.mark.parametrize("s_q", [1, 4])
+def test_rubin_nonpaged_wide_gqa_decode_packs_on_its_owner(monkeypatch, d_qk, d_v, h_q, h_kv, s_q):
+    """Nonpaged half D192 / D512 GQA decode on cc 10.7 leads with a packed set, whole or partial: each flavor's own admission
+    decides packing, and every proposed plan is one its owner admits."""
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    causal = s_q > 1
+    facts = _facts(
+        b=1, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=131072, d_qk=d_qk, d_v=d_v, causal=causal, bottom_right=causal, device_cc=(10, 7), device_sm_count=208
+    )
+    offered = _rubin_offered()
+    plans = heur.recommend("A", facts, offered)
+    assert plans and plans[0].knobs.pack_gqa
+    by_id = {offered[s.name]: s for s in ENGINE_SPECS if s.name in offered}
+    assert all(mismatch(by_id[p.engine_id].capabilities, facts, p.knobs) is None for p in plans)
+
+
+@requires_dsl
 @pytest.mark.parametrize("sink", [True, False])
 @pytest.mark.parametrize("window", [None, 128])
 @pytest.mark.parametrize("b", [1, 16])
