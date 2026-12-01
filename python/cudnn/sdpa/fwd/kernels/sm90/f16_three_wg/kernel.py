@@ -302,6 +302,9 @@ class SM90FusedMultiHeadAttentionForward:
         # reads its lengths from the setup launch's metadata instead.
         self.dense_q_lengths = not thd_varlen and seq_q_lens_present
         self.dense_kv_lengths = not thd_varlen and seq_kv_lens_present
+        # The first visited tile may hold rows past the runtime KV length: a dense graph's pad rows, or the stale rows of
+        # a THD sequence's last live page.
+        self.sanitize_kv_tail = self.dense_kv_lengths or (thd_varlen and page_size > 0)
 
         self.pack_gqa = pack_gqa
         self.qh_per_kh = qh_per_kh
@@ -1064,7 +1067,7 @@ class SM90FusedMultiHeadAttentionForward:
             rescale_output(output, alpha)
         if not v_ready:
             bars.mb_tma_v_full.wait(kv_full_state.phase)
-        if cutlass.const_expr(self.dense_kv_lengths and is_first_kv_tile):
+        if cutlass.const_expr(self.sanitize_kv_tail and is_first_kv_tile):
             self.sanitize_v_tail(basic_params.sV_raw, work, local_tid, half=0)
         mma_pv(mma_params, probability_words, is_first_kv_tile, ab_dtype=self.storage_dtype)
         prims.bar_warp_sync(cute.arch.FULL_MASK)
@@ -1128,7 +1131,7 @@ class SM90FusedMultiHeadAttentionForward:
         bars.mb_p_xfer_full[p_state.idx].wait(p_state.phase)
         if not v_ready:
             bars.mb_tma_v_full.wait(v_full_state.phase)
-        if cutlass.const_expr(self.dense_kv_lengths and is_first_kv_tile):
+        if cutlass.const_expr(self.sanitize_kv_tail and is_first_kv_tile):
             self.sanitize_v_tail(basic_params.sV_raw, basic_params.work, local_tid, half=1)
         mma_pv(mma_params, p_desc + p_state.idx * (self.p_xfer_elems * self.storage_dtype.bytes // 16), is_first_kv_tile, ab_dtype=self.storage_dtype)
         prims.bar_warp_sync(cute.arch.FULL_MASK)

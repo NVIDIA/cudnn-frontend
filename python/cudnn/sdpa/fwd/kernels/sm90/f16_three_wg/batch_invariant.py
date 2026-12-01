@@ -33,8 +33,6 @@ def mismatch(facts, knobs):
         return "serves only graphs that request the BATCH_INVARIANT numerical note"
     if not in_domain(facts):
         return "requires an SM90 FP16/BF16 forward graph"
-    if facts.has_bias:
-        return "the batch-invariant class has no additive bias"
     # An omitted scale is 1/sqrt(d_qk).
     if facts.scale is not None and not facts.scale > 0:
         return "the batch-invariant class requires a positive attn_scale"
