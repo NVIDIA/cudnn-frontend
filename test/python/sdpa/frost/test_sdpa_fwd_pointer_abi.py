@@ -52,6 +52,20 @@ def test_host_order_reused_but_each_compiled_wrapper_still_checked(monkeypatch, 
     assert prepared._positional_order(api) == (new_entry, new_entry, ["q", "extra", "stream"])
 
 
+@pytest.mark.parametrize(
+    "module,entry",
+    [("prepared_host", n) for n in ("host", "paged_host", "bias_host", "fp8_host", "fp8_paged_host")] + [("prepared_mxfp8_host", "host")],
+)
+def test_sm120_prepared_host_entries_end_with_stream(module, entry):
+    """The positional launcher reads the runtime slots of every SM120 prepared host and requires ``stream`` last."""
+    import importlib
+
+    from cudnn.sdpa.fwd import prepared
+
+    host = getattr(importlib.import_module(f"cudnn.sdpa.fwd.kernels.sm120.{module}"), entry)
+    assert prepared._host_parameter_order(host)[-1] == "stream"
+
+
 def _load(arch, template, d_qk, d_v, **overrides):
     from cudnn.frost.template_loader import load_template
     from cudnn.sdpa.fwd import api_dsl
