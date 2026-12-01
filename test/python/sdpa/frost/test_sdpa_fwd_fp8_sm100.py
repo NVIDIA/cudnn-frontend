@@ -2599,6 +2599,7 @@ class TestDenseFp8SwapAB:
 
     test_rebind_capture = staticmethod(_dense.test_rebind_capture)
     test_public_choice = staticmethod(_dense.test_public_choice)
+    test_d64_decode = staticmethod(_dense.test_d64_decode)
     test_standalone_current_lengths_and_logbase = staticmethod(_dense.test_standalone_current_lengths_and_logbase)
     test_domain = staticmethod(_dense.test_domain)
     test_invalid_plan_then_recovery = staticmethod(_dense.test_invalid_plan_then_recovery)
