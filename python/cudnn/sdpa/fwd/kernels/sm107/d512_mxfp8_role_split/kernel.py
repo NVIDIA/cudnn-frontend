@@ -109,6 +109,7 @@ import cuda.bindings.driver as _cuda_driver  # noqa: F401  (cute.compile pulls c
 # parameters travel as typed dataclasses). The loader injects
 # FROST_TEMPLATE_PARAMS before this body runs; the default keeps a plain
 # `import` usable as a standalone driver.
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.config_sm107 import TemplateParams, make_cfg_d512_mxfp8
 from cudnn.sdpa.fwd.kernels.sm107.d512_mxfp8_role_split import contract as _implementation_contract
 
@@ -286,6 +287,17 @@ else:
     raise ValueError(
         f"prefill_sdpa_d512_mxfp8 (SM107): DTYPE_QKV={CFG.DTYPE_QKV} not supported " f"(expected 0=E4M3 or 1=E5M2; BF16/FP16 ship in prefill_sdpa_d512_f16.py)"
     )
+
+# E4M3 P is cast as P * 2**P_CAST_LOG2_SCALE (config_common.E4M3_P_CAST_LOG2_SCALE) so a long row's
+# small probabilities stay above the subnormal floor. The bias rides the exp offset and total_sum
+# carries the same factor, so O_acc / total_sum cancels it; the published max is lowered to match,
+# which keeps the LSE and the sink fold unchanged.
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 0.0
+
+
+def _p_cast_offset(row_max):
+    return row_max - cutlass.Float32(P_CAST_LOG2_SCALE) if P_CAST_LOG2_SCALE else row_max
+
 
 # Block-scale MXFP8 MMA kind + scale-vec size (32-element blocks share one
 # E8M0 SF byte; mirrors d256_mxfp8.py).
@@ -1402,9 +1414,9 @@ def _sg0_softmax_kv_iter(
             src_tile = reg_S_tile
         else:
             if cutlass.const_expr(SCALE_PREFOLDED):
-                reg_S_shifted = reg_S_tile.vec - new_total_max
+                reg_S_shifted = reg_S_tile.vec - _p_cast_offset(new_total_max)
             else:
-                reg_S_shifted = reg_S_tile.vec * scale_log2 - new_total_max
+                reg_S_shifted = reg_S_tile.vec * scale_log2 - _p_cast_offset(new_total_max)
             src_tile = RegTile(reg_S_shifted, size=CFG.TILE_N)
         p_pairs = []
         for chunk in cutlass.range_constexpr(P_TMA_ITERS):
@@ -1414,7 +1426,7 @@ def _sg0_softmax_kv_iter(
                 for i in cutlass.range_constexpr(P_ELEMS_PER_VEC):
                     vals.append(chunk_vals[k * P_ELEMS_PER_VEC + i])
                 if cutlass.const_expr(_FUSED_SHIFT_CVT and not has_lse):
-                    words, pairs = _softmax_f16.f16_exp_values(vals, _FP8_TAG_P, P_ELEMS_PER_VEC, fused_m=new_total_max)
+                    words, pairs = _softmax_f16.f16_exp_values(vals, _FP8_TAG_P, P_ELEMS_PER_VEC, fused_m=_p_cast_offset(new_total_max))
                 else:
                     words, pairs = _softmax_f16.f16_exp_values(vals, _FP8_TAG_P, P_ELEMS_PER_VEC)
                 p_pairs.extend(pairs)
@@ -1435,9 +1447,9 @@ def _sg0_softmax_kv_iter(
         # FP32 RegTile (slice via .vec slicing) and cast each 16-elem unit to FP8 -- RegTile(Float8E4M3FN) is
         # illegal at JIT, but slicing the FP32 RegTile then casting the slice is fine (per d256_fp8 pattern).
         if cutlass.const_expr(SCALE_PREFOLDED):
-            reg_S_scaled = reg_S_tile.vec - new_total_max
+            reg_S_scaled = reg_S_tile.vec - _p_cast_offset(new_total_max)
         else:
-            reg_S_scaled = reg_S_tile.vec * scale_log2 - new_total_max
+            reg_S_scaled = reg_S_tile.vec * scale_log2 - _p_cast_offset(new_total_max)
         reg_P_fp32 = cute.math.exp2(reg_S_scaled, fastmath=True)
         reg_P_tile = RegTile(reg_P_fp32, size=CFG.TILE_N)
         for chunk in cutlass.range_constexpr(P_TMA_ITERS):
@@ -1794,7 +1806,7 @@ def _compute_warp_group(
             stats_sum_slot = sStats_xfer_raw.subview(tid_in_wg)
             stats_max_slot = sStats_xfer_raw.subview(cutlass.Int32(CFG.TILE_M) + tid_in_wg)
             stats_sum_slot.store(final_sum)
-            stats_max_slot.store(total_max)
+            stats_max_slot.store(_p_cast_offset(total_max))
 
             nvvm.fence_proxy("async.shared", space="cta")
             nvvm.barrier_cta_sync(barrier_id=8, thread_count=128)

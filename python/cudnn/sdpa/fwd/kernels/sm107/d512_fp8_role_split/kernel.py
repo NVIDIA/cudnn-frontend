@@ -82,6 +82,7 @@ from cutlass._mlir.dialects import arith
 import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one
 from cutlass.base_dsl.typing import Pointer
 from cutlass.experimental.cuda import tensor_map as tmap
@@ -272,6 +273,17 @@ else:
     raise ValueError(
         f"prefill_sdpa_d512_fp8 (SM107): DTYPE_QKV={CFG.DTYPE_QKV} not supported " f"(expected 0=E4M3 or 1=E5M2; BF16/FP16 ship in prefill_sdpa_d512_f16.py)"
     )
+
+# E4M3 P is cast as P * 2**P_CAST_LOG2_SCALE (config_common.E4M3_P_CAST_LOG2_SCALE) so a long row's
+# small probabilities stay above the subnormal floor. The bias rides the exp offset and total_sum
+# carries the same factor, so O_acc / total_sum cancels it; the published max is lowered to match,
+# which keeps the LSE and the sink fold unchanged.
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 0.0
+
+
+def _p_cast_offset(row_max):
+    return row_max - cutlass.Float32(P_CAST_LOG2_SCALE) if P_CAST_LOG2_SCALE else row_max
+
 
 # DTYPE_O is independent of DTYPE_QKV (C++ Cfg::DTYPE_O — defaults to DTYPE_QKV
 # but can be promoted to BF16/FP16 to skip downstream dequant).  Dispatch on
@@ -1297,7 +1309,7 @@ def _sg0_softmax_kv_iter(
     # at exp2(sentinel) = +0); then exp2 and the FP8 pack.  Keep the FP32 RegTile (slice via .vec slicing) and
     # cast each chunk to FP8 inside the P_TMA_ITERS loop — RegTile(Float8E4M3FN) is illegal at JIT, but slicing the FP32
     # RegTile then casting the slice is fine (per d256_fp8 pattern).
-    reg_S_scaled = reg_S_tile.vec * scale_log2 - new_total_max
+    reg_S_scaled = reg_S_tile.vec * scale_log2 - _p_cast_offset(new_total_max)
 
     # ---- Write P[tid, :] to SMEM xfer ring slot[parity] (K1 swizzle hoist + K2 fp8 pack) ----
     # K1: the Swizzle(3,4,3) XOR term of every 16-B vector of this lane's P row is LOOP-INVARIANT: the swizzle XORs bits
@@ -1739,7 +1751,7 @@ def _compute_warp_group(
             stats_sum_slot = sStats_xfer_raw.subview(tid_in_wg)
             stats_max_slot = sStats_xfer_raw.subview(cutlass.Int32(CFG.TILE_M) + tid_in_wg)
             stats_sum_slot.store(final_sum)
-            stats_max_slot.store(total_max)
+            stats_max_slot.store(_p_cast_offset(total_max))
 
             nvvm.fence_proxy("async.shared", space="cta")
             nvvm.barrier_cta_sync(barrier_id=8, thread_count=128)

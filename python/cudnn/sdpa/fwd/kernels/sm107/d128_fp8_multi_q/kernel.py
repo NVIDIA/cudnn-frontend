@@ -48,6 +48,7 @@ head-major); the amax_o atomicMax is gated on live rows. Dense path
 byte-identical. Hunk-symmetric with sm100/d128_fp8_multi_q/kernel.py.
 """
 
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one
 
 from cudnn.frost.compiled_cache import template_key as _template_key
@@ -219,18 +220,14 @@ else:
         f"for the f16 kernel, or extend this dispatch for new fp8 variants)"
     )
 
-# P -> fp8 cast bias (BAKED constant — NOT cuDNN's Scale_S; that pair is
-# accepted and ignored). P is quantized as P * 2**P_CAST_LOG2_SCALE: the
-# lazy-rescale skip bounds P by 2**RESCALE_THRESHOLD (4.0 for fp8, see
-# config_sm107.rescale_threshold), so the cast peaks at 2^(4+4) = 256 < 448
-# (e4m3 max) — no saturation — while flat-row entries (P ~ 1/S) sit four
-# binades above e4m3's subnormal cliff (quantization stays normal out to
-# S ~ 2^13). The bias rides the exp2 argument, so total_sum accumulates in
-# the SAME 2^4-scaled units and the O normalization (O_acc / total_sum)
-# cancels it exactly; only the LSE subtracts the constant (and the sink
-# denominator term is scaled up to match). Invariant:
-# RESCALE_THRESHOLD + P_CAST_LOG2_SCALE <= log2(448).
-P_CAST_LOG2_SCALE = 4.0
+# P -> fp8 cast bias (internal; the graph's Scale_S/Descale_S only scale O). P is quantized as
+# P * 2**P_CAST_LOG2_SCALE. The lazy-rescale skip bounds P by 2**RESCALE_THRESHOLD
+# (config_common.rescale_threshold), so the cast peaks at 2^(8 + 0.75) < 448 for E4M3 and
+# 2^(4 + 4) for E5M2, while P down to 2^-17 (E4M3) of the row max stays above the subnormal
+# floor. The bias rides the exp2 argument, so total_sum accumulates in the same scaled units
+# and O_acc / total_sum cancels it; only the LSE subtracts it and the sink term is scaled to
+# match. Invariant: RESCALE_THRESHOLD + P_CAST_LOG2_SCALE <= log2(448).
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 4.0
 
 # DTYPE_O is independent of DTYPE_QKV (mirrors C++ Cfg::DTYPE_O — defaults to
 # DTYPE_QKV but may be promoted to BF16/FP16 so a downstream consumer skips a
@@ -1382,8 +1379,8 @@ NUM_KPHASES_PV_PER_CHUNK = NUM_KPHASES_PV // CFG.N_BMM2_CHUNKS
 
 # softmax_precision=cudnn.data_type.HALF (TemplateParams.softmax_f16): the exponent runs as MUFU EX2.F16x2
 # pairs and P casts straight from f16x2 to the FP8 pair format (the shared arms in
-# cudnn.frost.tile_dsl.softmax_f16).  Exp args are bounded by RESCALE_THRESHOLD + P_CAST_LOG2_SCALE (= 8, so
-# P <= 2^8 = 256): f16 range is exact there and the satfinite cast never clips (256 < 448 e4m3).  Default stays
+# cudnn.frost.tile_dsl.softmax_f16).  Exp args are bounded by RESCALE_THRESHOLD + P_CAST_LOG2_SCALE (<= 8.75, so
+# P < 448): f16 range is exact there and the satfinite cast never clips (e4m3 max 448).  Default stays
 # the f32 chain.  The pre-folded scale is NOT served on per-tensor FP8 (descale_q * descale_k is folded into the
 # softmax scale in-kernel, see _kernel), so there is no SCALE_PREFOLDED arm and no fused shift+convert here.
 SOFTMAX_F16 = int(PARAMS.softmax_f16)

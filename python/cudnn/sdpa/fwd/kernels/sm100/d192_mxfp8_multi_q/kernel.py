@@ -24,6 +24,7 @@ plus the MXFP8 TMEM scale-factor (SF) relayout:
 
 TEMPLATE_NAME = "prefill_d192_d128_mxfp8"
 
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax
 
 from cudnn.frost.compiled_cache import template_key as _template_key
@@ -320,6 +321,17 @@ else:
 # retained in TMEM as BF16 and V is fetched/stored as BF16, so BMM2 is a
 # non-block-scale BF16 MMA.  The Q/K SF machinery below remains unchanged.
 P_STORAGE_DTYPE = cutlass.BFloat16 if CFG.PV_BF16 else STORAGE_DTYPE
+# E4M3 P is cast as P * 2**P_CAST_LOG2_SCALE (config_common.E4M3_P_CAST_LOG2_SCALE) so a long row's
+# small probabilities stay above the subnormal floor. The bias rides the exp offset and total_sum
+# carries the same factor, so O_acc / total_sum cancels it; the published max is lowered to match,
+# which keeps the LSE and the sink fold unchanged. A BF16 P is unbiased.
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 and not CFG.PV_BF16 else 0.0
+
+
+def _p_cast_offset(row_max):
+    return row_max - cutlass.Float32(P_CAST_LOG2_SCALE) if P_CAST_LOG2_SCALE else row_max
+
+
 V_STORAGE_DTYPE = cutlass.BFloat16 if CFG.PV_BF16 else STORAGE_DTYPE
 
 MMA_KIND = nvvm.MMABlockScaleKind.MXF8F6F4
@@ -2754,8 +2766,9 @@ def _softmax_kv_body(
     sStats_raw.subview(stats_base + tid_in_wg).store(alpha)
     bars.mb_stat_full[sub_tile_id].arrive()
 
-    reg_S_a = reg_S_a * scale_log2 - new_total_max
-    reg_S_b = reg_S_b * scale_log2 - new_total_max
+    p_offset = _p_cast_offset(new_total_max)
+    reg_S_a = reg_S_a * scale_log2 - p_offset
+    reg_S_b = reg_S_b * scale_log2 - p_offset
     if cutlass.const_expr(CFG.DTYPE_QKV == 0 and CFG.MASK_FLAGS == MASK_NONE and sub_tile_id == 1):
         reg_P_a = _exp2_chunk0_e4_6pairs(reg_S_a)
     else:
@@ -3077,7 +3090,7 @@ def _softmax_warp_group(
         total_sum_scalar = total_sum[0] + total_sum[1]
 
         stats_base = cutlass.Int32(sub_tile_id * 2 * CFG.TILE_M)
-        sStats_raw.subview(stats_base + tid_in_wg).store(total_max)
+        sStats_raw.subview(stats_base + tid_in_wg).store(_p_cast_offset(total_max))
         sStats_raw.subview(stats_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(total_sum_scalar)
         bars.mb_stat_full[sub_tile_id].arrive()
 

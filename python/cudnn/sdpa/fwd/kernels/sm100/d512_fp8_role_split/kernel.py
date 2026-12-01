@@ -56,6 +56,7 @@ from cutlass._mlir.dialects import arith
 import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one
 from cutlass.base_dsl.typing import Pointer
 import cuda.bindings.driver as _cuda_driver
@@ -186,6 +187,17 @@ else:
     raise ValueError(
         f"prefill_sdpa_d512_fp8 (SM100): DTYPE_QKV={CFG.DTYPE_QKV} not supported (expected 0=E4M3 or 1=E5M2; BF16/FP16 ship in sm100/d512_f16_role_split/kernel.py)"
     )
+
+# E4M3 P is cast as P * 2**P_CAST_LOG2_SCALE (config_common.E4M3_P_CAST_LOG2_SCALE) so a long row's
+# small probabilities stay above the subnormal floor. The bias lowers the safe max (the exp offset),
+# so total_sum carries the same factor and O_acc / total_sum cancels it; the published (safe max,
+# sum) pair, and with it the LSE and the sink fold, is unchanged.
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 0.0
+
+
+def _p_cast_offset(row_max):
+    return row_max - cutlass.Float32(P_CAST_LOG2_SCALE) if P_CAST_LOG2_SCALE else row_max
+
 
 # DTYPE_O is independent of DTYPE_QKV: an FP8 graph may ask for a half-precision
 # O to skip a downstream dequant.  BPE_O in {1, 2}; the epilogue cast loop is
@@ -969,7 +981,7 @@ def _sg0_softmax_kv_iter(
     # Canonical 0-substitution at point of use, on BOTH alpha operands;
     # min(., 0) guards the dead->alive drop of the safe max (total_sum is
     # still 0 there).  total_max_safe starts at -inf: iter-0 alpha = 0.
-    new_total_max_safe = row_max_for_exp2(total_max)
+    new_total_max_safe = _p_cast_offset(row_max_for_exp2(total_max))
     alpha = cute.math.exp2(
         cute.math.min(total_max_safe - new_total_max_safe, cutlass.Float32(0.0)),
         fastmath=True,

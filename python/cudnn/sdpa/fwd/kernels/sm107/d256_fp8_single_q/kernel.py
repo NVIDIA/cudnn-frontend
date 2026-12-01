@@ -63,6 +63,7 @@ from cutlass._mlir.dialects import arith
 import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit
 from cutlass.base_dsl.typing import Pointer
 from cutlass.experimental.cuda import tensor_map as tmap
@@ -250,6 +251,16 @@ elif CFG.DTYPE_O == 3:
     OUT_STORAGE_DTYPE = cutlass.Float16
 else:
     raise ValueError(f"prefill_sdpa_d256_fp8: DTYPE_O={CFG.DTYPE_O} not supported " f"(expected 0=E4M3 / 1=E5M2 / 2=BF16 / 3=FP16)")
+
+# E4M3 P is cast as P * 2**P_CAST_LOG2_SCALE (config_common.E4M3_P_CAST_LOG2_SCALE) so a long row's
+# small probabilities stay above the subnormal floor. The bias rides the exp offset and total_sum
+# carries the same factor, so O_acc / total_sum cancels it; the published max is lowered to match,
+# which keeps the LSE and the sink fold unchanged.
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 0.0
+
+
+def _p_cast_offset(row_max):
+    return row_max - cutlass.Float32(P_CAST_LOG2_SCALE) if P_CAST_LOG2_SCALE else row_max
 
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
@@ -1945,7 +1956,7 @@ def _softmax_p_tail(has_lse: cutlass.Constexpr[bool], reg_S, new_total_max, alph
     CHUNK = 64
     P_COLS_PER_CHUNK = CHUNK // 4  # fp8 packed 4:1 into FP32 cells
     N_CHUNKS = CFG.N_BMM2_CHUNKS  # 2 at TILE_N=128, 1 at TILE_N=64
-    reg_S = reg_S * scale_log2 - new_total_max
+    reg_S = reg_S * scale_log2 - _p_cast_offset(new_total_max)
     if cutlass.const_expr(SOFTMAX_F16):
         chunk_sums = []
         for c in cutlass.range_constexpr(N_CHUNKS):
@@ -2256,7 +2267,7 @@ def _softmax_warp_group(
         # End-of-tile: publish final (total_max, total_sum)
         total_sum_scalar = total_sum[0] + total_sum[1]
         stats_addr_epi = tmem_ptr_i32.load() + cutlass.Int32(LAYOUT.STATS_OFF)
-        stats_vec_epi = cutlass.Vector.from_elements((total_max, total_sum_scalar), cutlass.Float32)
+        stats_vec_epi = cutlass.Vector.from_elements((_p_cast_offset(total_max), total_sum_scalar), cutlass.Float32)
         nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(stats_addr_epi, cutlass.Float32), stats_vec_epi)
         nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
         bars.mb_stat_full.arrive()
@@ -2836,7 +2847,7 @@ def _softmax_pair_exp(has_lse: cutlass.Constexpr[bool], reg_S, new_total_max, sc
     HALF arms only (the pair build pins SOFTMAX_F16): stats-less = the f16 pair-tree sum of the stored P words, Stats = the exact f32 sum."""
     CHUNK = 64
     if cutlass.const_expr(has_lse):
-        shifted = reg_S * scale_log2 - new_total_max
+        shifted = reg_S * scale_log2 - _p_cast_offset(new_total_max)
         p_lo, s_lo = _softmax_f16.f16_exp_chunk_sum(shifted[0:CHUNK].vec, _FP8_TAG_P, CHUNK)
         p_hi, s_hi = _softmax_f16.f16_exp_chunk_sum(shifted[CHUNK : 2 * CHUNK].vec, _FP8_TAG_P, CHUNK)
         return p_lo, p_hi, s_lo + s_hi
@@ -2845,7 +2856,7 @@ def _softmax_pair_exp(has_lse: cutlass.Constexpr[bool], reg_S, new_total_max, sc
     words_all = []
     pairs_all = []
     for c in cutlass.range_constexpr(CFG.TILE_N // _EXP_SUB):
-        shifted_c = reg_S[c * _EXP_SUB : (c + 1) * _EXP_SUB] * scale_log2 - new_total_max
+        shifted_c = reg_S[c * _EXP_SUB : (c + 1) * _EXP_SUB] * scale_log2 - _p_cast_offset(new_total_max)
         words_c, pairs_c = _softmax_f16.f16_exp_values([shifted_c.vec[i] for i in range(_EXP_SUB)], _FP8_TAG_P, _EXP_SUB)
         words_all.extend(words_c)
         pairs_all.extend(pairs_c)
@@ -3076,7 +3087,7 @@ def _softmax_warp_group_pair(
         if ((bounds.right - cutlass.Int32(1)) & cutlass.Int32(1)) == cutlass.Int32(softmax_half):
             other_sum_pp = stats_smem.subview(cutlass.Int32((2 + (1 - softmax_half)) * CFG.TILE_M) + tid_in_wg).load()
             final_sum_pp = my_sum_pp + alpha_own_last * other_sum_pp
-            stats_smem.subview(tid_in_wg).store(total_max)
+            stats_smem.subview(tid_in_wg).store(_p_cast_offset(total_max))
             stats_smem.subview(cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(final_sum_pp)
             bars.mb_stat_full.arrive()
         nvvm.barrier_cta_sync(barrier_id=8, thread_count=32 * 2 * CFG.SOFTMAX_WG_WARPS)
