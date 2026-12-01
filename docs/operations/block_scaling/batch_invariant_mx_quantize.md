@@ -85,7 +85,9 @@ Each function returns a `TupleDict`: it unpacks as a tuple in the order below an
 On the same GPU architecture and software stack, a row with identical values gives identical bytes alone, packed with
 other rows, reordered, duplicated or padded to a tile, and across repeated launches. The tests compare raw bytes, never
 a tolerance. They also compare against an independent torch implementation of each recipe and against FlashInfer's
-batch-invariant quantizers. See the [test guide](../../../test/python/quantize/batch_invariant/README.md) and the
+batch-invariant quantizers. A Lean model of each recipe and of the kernels' amax reductions, in
+`python/cudnn/quantize/batch_invariant/lean/`, checks the kernel placements of a set of generated cases against the
+recipe's reduction; a test keeps those cases equal to what the Python specs and schedules emit. See the [test guide](../../../test/python/quantize/batch_invariant/README.md) and the
 [determinism support matrix](/operations/determinism).
 
 The kernels in `python/cudnn/quantize/batch_invariant/` are adapted from FlashInfer's `flashinfer/batch_invariant/`

@@ -21,3 +21,12 @@ forms, the per-token scale vector and the per-tensor scale input as well). Both 
 
 [`test_quantize_contract.py`](test_quantize_contract.py) checks what the three functions share: named (`TupleDict`) results,
 inputs strided along the last dimension, the CuTe DSL gate before any compilation, and the compile target of the input's device.
+
+[`test_quant_lean.py`](test_quant_lean.py) couples the quantizers to their Lean model in
+[`python/cudnn/quantize/batch_invariant/lean/`](../../../../python/cudnn/quantize/batch_invariant/lean/) (`Quant.lean` for
+NVFP4, `MXQuant.lean` for MXFP8 and MXFP4). It needs no GPU. The L0 case checks that the committed `QuantCases.lean` is
+byte for byte what `lean_cases.py` generates from the Python specs and the reduction engine; after changing a spec, a
+schedule or the engine, regenerate it with `python -m cudnn.quantize.batch_invariant.lean_cases`. The L1 case needs the
+Lean toolchain pinned in `lean-toolchain` (`elan`, `lake`) and skips without it: `lake build` checks the proofs and the
+generated cases, `lake exe axioms` checks that no theorem uses `sorry` or an axiom outside Lean's standard three, and
+`lake exe quantconformance` prints the Lean model's terms, which the test compares with the Python S-expressions.
