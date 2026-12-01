@@ -489,6 +489,87 @@ TEST_CASE("Native CUDA graph APIs preserve caller scalar bindings", "[cudagraph]
 #endif
 }
 
+// A payload without runtime_scalar_uids cannot say whether a scalar is caller-declared, so a binding
+// under a scalar uid fails instead of being applied or dropped; unbound executions keep working.
+TEST_CASE("Plans serialized without scalar ownership reject scalar bindings", "[cudagraph][graph][scalar_bindings]") {
+#if (CUDART_VERSION < 12000)
+    SKIP("Test requires cuda toolkit 12.0 or above");
+#else
+    if (cudnnGetCudartVersion() < 12000 || cudnn_frontend::detail::get_backend_version() < 90500) {
+        SKIP("Test requires native CUDA graph API support");
+    }
+    auto handle_ptr = create_cudnn_handle();
+    auto handle     = *handle_ptr;
+    int64_t const b = 8, m = 32, n = 16, k = 8;
+    auto built = create_graph(b, m, n, k, 2.f);
+    REQUIRE(built->validate().is_good());
+    REQUIRE(built->build_operation_graph(handle).is_good());
+    REQUIRE(built->create_execution_plans({cudnn_frontend::HeurMode_t::A}).is_good());
+    built->select_behavior_notes({cudnn_frontend::BehaviorNote_t::SUPPORTS_CUDA_GRAPH_NATIVE_API});
+    if (built->check_support().is_bad()) {
+        SKIP("No native CUDA graph engine for scalar-binding graph");
+    }
+    REQUIRE(built->build_plans().is_good());
+    auto const scale_uid = built->get_variant_pack_scalar_defaults().begin()->first;
+    std::vector<uint8_t> data;
+    REQUIRE(built->serialize(data).is_good());
+    auto payload = nlohmann::json::from_ubjson(data);
+    REQUIRE(payload.at("runtime_scalar_uids") == nlohmann::json::array({scale_uid}));
+
+    half bias            = __float2half(2.f);
+    float override_scale = .25f;
+    Surface<half> a(b * m * k, __float2half(1.f));
+    Surface<half> weights(b * k * n, __float2half(1.f));
+    Surface<half> output(b * m * n);
+    Surface<int8_t> workspace(built->get_workspace_size());
+    std::unordered_map<int64_t, void *> pack = {
+        {A_UID, a.devPtr}, {B_UID, weights.devPtr}, {C_UID, &bias}, {D_UID, output.devPtr}};
+    auto expect_output = [&](float scale) {
+        std::vector<half> actual(output.size);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(actual.data(), output.devPtr, actual.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        for (auto value : actual) {
+            REQUIRE(__half2float(value) == scale * k + __half2float(bias));
+        }
+    };
+
+    // Control: the recorded payload honours the override.
+    cudnn_frontend::graph::Graph current;
+    REQUIRE(current.deserialize(handle, payload).is_good());
+    REQUIRE(current.get_unrecorded_scalar_uids().empty());
+    auto overridden = pack;
+    overridden.emplace(scale_uid, &override_scale);
+    REQUIRE(current.execute(handle, overridden, workspace.devPtr).is_good());
+    expect_output(override_scale);
+
+    payload.erase("runtime_scalar_uids");
+    cudnn_frontend::graph::Graph legacy;
+    REQUIRE(legacy.deserialize(handle, payload).is_good());
+    REQUIRE(legacy.get_unrecorded_scalar_uids() == std::vector<int64_t>{scale_uid});
+    REQUIRE(legacy.execute(handle, pack, workspace.devPtr).is_good());
+    expect_output(2.f);
+    auto status = legacy.execute(handle, overridden, workspace.devPtr);
+    REQUIRE(status.get_code() == cudnn_frontend::error_code_t::INVALID_VARIANT_PACK);
+    REQUIRE(status.get_message().find("runtime_scalar_uids") != std::string::npos);
+    cudaGraph_t recorded;
+    CUDA_CHECK(cudaGraphCreate(&recorded, 0));
+    auto const before = overridden;
+    for (bool direct : {false, true}) {
+        CAPTURE(direct);
+        auto recording = direct ? legacy.populate_cuda_graph_direct(handle, overridden, workspace.devPtr, recorded)
+                                : legacy.populate_cuda_graph(handle, overridden, workspace.devPtr, recorded);
+        REQUIRE(recording.get_message().find("runtime_scalar_uids") != std::string::npos);
+    }
+    REQUIRE(overridden == before);
+    CUDA_CHECK(cudaGraphDestroy(recorded));
+
+    // Re-serializing keeps the ownership unknown instead of recording "none".
+    std::vector<uint8_t> again;
+    REQUIRE(legacy.serialize(again).is_good());
+    REQUIRE_FALSE(nlohmann::json::from_ubjson(again).contains("runtime_scalar_uids"));
+#endif
+}
+
 // SDPA's float attn_scale is a node-internal scalar whose uid assign_uids() picks; a caller key
 // that equals it binds nothing, on eager execution and on native CUDA graph recording alike.
 TEST_CASE("Node-internal scalars ignore a colliding caller key", "[cudagraph][graph][scalar_bindings]") {

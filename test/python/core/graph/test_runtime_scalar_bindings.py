@@ -93,6 +93,55 @@ def test_scalar_binding_precedence_and_capture(mode, serialized, constant):
         cudnn.destroy_handle(handle)
 
 
+def _without_runtime_scalar_uids(payload):
+    """The same UBJSON payload as written before runtime_scalar_uids existed."""
+    key = b"runtime_scalar_uids"
+    marker = b"i" + bytes([len(key)]) + key + b"["
+    assert payload.count(marker) == 1
+    start = payload.index(marker)
+    end = start + len(marker)
+    widths = {ord("i"): 1, ord("U"): 1, ord("I"): 2, ord("l"): 4, ord("L"): 8}
+    while payload[end] != ord("]"):
+        end += 1 + widths[payload[end]]
+    return payload[:start] + payload[end + 1 :]
+
+
+@pytest.mark.parametrize("mode", ["raw", "mapping", "ordered"])
+def test_payload_without_scalar_ownership_rejects_a_scalar_binding(mode):
+    raw = mode == "raw"
+    g, x_uid, alpha_uid, y_uid = _graph(raw, False)
+    g.build_plan_at_index(0)
+    payload = _without_runtime_scalar_uids(bytes(g.serialize(as_bytes=True)))
+    handle = cudnn.create_handle()
+    try:
+        g = (cudnn._pybind_module.backend_graph if raw else cudnn.pygraph)()
+        g.deserialize(handle.backend_handle if raw else handle, payload, enforce_precompiled=True)
+        x = torch.arange(256, device="cuda", dtype=torch.float32).reshape(1, 16, 1, 16).contiguous(memory_format=torch.channels_last)
+        y = torch.empty_like(x)
+        workspace = torch.empty(max(1, g.get_workspace_size_plan_at_index(0)), device="cuda", dtype=torch.uint8)
+        cudnn.set_stream(handle, torch.cuda.current_stream().cuda_stream)
+
+        def execute(pack):
+            if raw:
+                g._execute_plan_at_index({uid: value.data_ptr() for uid, value in pack.items()}, workspace.data_ptr(), 0, handle.backend_handle)
+            elif mode == "ordered":
+                g.execute_plan_at_index(tuple(pack.values()), workspace, index=0, tensor_uids=tuple(pack), handle=handle)
+            else:
+                g.execute_plan_at_index(pack, workspace, index=0, handle=handle)
+
+        y.fill_(float("nan"))
+        execute({x_uid: x, y_uid: y})
+        torch.testing.assert_close(y, x * 2, rtol=0, atol=0)
+        # Older payloads do not say whether alpha was declared by the caller or by a node.
+        with pytest.raises(Exception, match="runtime_scalar_uids"):
+            execute({x_uid: x, y_uid: y, alpha_uid: torch.tensor([3.0], dtype=torch.float32)})
+        # Re-serializing must not turn unknown ownership into "graph-owned".
+        if not raw:
+            assert b"runtime_scalar_uids" not in bytes(g.serialize(as_bytes=True))
+    finally:
+        cudnn.destroy_handle(handle)
+
+
 @pytest.mark.parametrize(
     "code,bits,payload",
     [

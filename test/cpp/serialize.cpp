@@ -258,10 +258,18 @@ TEST_CASE("Plan metadata reads caller-bindable runtime scalars", "[serialize][pl
               {"behavior_notes", json::array({json::array()})}};
     base["pass_by_values"] = {{"4", fe::graph::Tensor_attributes(0.125F).get_pass_by_value().value()},
                               {"7", fe::graph::Tensor_attributes(2.0F).get_pass_by_value().value()}};
-    // Payloads written before the field existed keep every scalar graph-owned.
-    REQUIRE(md::parse(base).runtime_scalars.empty());
+    // A payload written before the field existed has unknown ownership, unlike an empty list.
+    auto const legacy = md::parse(base);
+    REQUIRE_FALSE(legacy.runtime_scalars_recorded);
+    REQUIRE(legacy.runtime_scalars.empty());
+    auto none                   = base;
+    none["runtime_scalar_uids"] = json::array();
+    auto const graph_owned      = md::parse(none);
+    REQUIRE(graph_owned.runtime_scalars_recorded);
+    REQUIRE(graph_owned.runtime_scalars.empty());
     auto declared                   = base;
     declared["runtime_scalar_uids"] = json::array({7});
+    REQUIRE(md::parse(declared).runtime_scalars_recorded);
     REQUIRE(md::parse(declared).runtime_scalars == std::unordered_set<int64_t>{7});
     for (auto value : {json::array({1}), json::array({7, 7}), json::array({1.5}), json(7)}) {
         auto bad                   = base;

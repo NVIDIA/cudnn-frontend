@@ -74,6 +74,7 @@ class Graph : public ICudnn, public INode {
     std::unordered_set<std::shared_ptr<Tensor_attributes>> deserialized_tensor_properties;
     std::unordered_map<uid_t, pass_by_values_t> deserialized_pass_by_value;
     std::unordered_set<uid_t> deserialized_runtime_scalar_uids;
+    bool runtime_scalar_ownership_recorded = true;  // false: loaded from a payload without runtime_scalar_uids
     std::unordered_map<uid_t, std::tuple<int64_t, int64_t, std::vector<float>>> deserialized_workspace_modifications;
     AlignedOperands deserialized_aligned_operands;
 
@@ -1830,6 +1831,7 @@ class Graph : public ICudnn, public INode {
                           std::vector<int64_t> const &override_uids                 = {},
                           std::vector<std::vector<int64_t>> const &override_shapes  = {},
                           std::vector<std::vector<int64_t>> const &override_strides = {}) const {
+        CHECK_CUDNN_FRONTEND_ERROR(check_unrecorded_scalar_bindings_(tensor_uid_to_pointer_map));
         return execute_uid_map_impl(handle,
                                     tensor_uid_to_pointer_map,
                                     workspace,
@@ -2238,12 +2240,15 @@ class Graph : public ICudnn, public INode {
         }
         j["pass_by_values"] = pass_by_values_json;
 
-        std::vector<uid_t> runtime_scalar_uids;
-        for (auto uid : runtime_scalar_uids_()) {
-            if (tensor_to_pass_by_value.count(uid) != 0) runtime_scalar_uids.push_back(uid);
+        // Re-serializing a plan whose ownership was never recorded keeps it unrecorded.
+        if (runtime_scalar_ownership_recorded) {
+            std::vector<uid_t> runtime_scalar_uids;
+            for (auto uid : runtime_scalar_uids_()) {
+                if (tensor_to_pass_by_value.count(uid) != 0) runtime_scalar_uids.push_back(uid);
+            }
+            std::sort(runtime_scalar_uids.begin(), runtime_scalar_uids.end());
+            j["runtime_scalar_uids"] = runtime_scalar_uids;
         }
-        std::sort(runtime_scalar_uids.begin(), runtime_scalar_uids.end());
-        j["runtime_scalar_uids"] = runtime_scalar_uids;
 
         std::unordered_map<uid_t, std::tuple<int64_t, int64_t, std::vector<float>>> workspace_modifications;
 
@@ -2499,6 +2504,7 @@ class Graph : public ICudnn, public INode {
         variant_pack_uids                    = std::move(metadata.uids);
         deserialized_pass_by_value           = std::move(metadata.scalars);
         deserialized_runtime_scalar_uids     = std::move(metadata.runtime_scalars);
+        runtime_scalar_ownership_recorded    = metadata.runtime_scalars_recorded;
         deserialized_workspace_modifications = std::move(metadata.workspace);
         deserialized_aligned_operands        = std::move(metadata.aligned);
         variant_pack_replacements            = std::move(metadata.replacements);
@@ -3119,6 +3125,38 @@ class Graph : public ICudnn, public INode {
         return cached_pass_by_value;
     }
 
+    // Scalar uids of a plan loaded from a payload without runtime_scalar_uids. Such a plan cannot
+    // tell a caller-declared runtime scalar from a node-internal one, so a binding under any of
+    // these uids is rejected; rebuilding and re-serializing the graph records the ownership.
+    std::vector<int64_t>
+    get_unrecorded_scalar_uids() const {
+        std::vector<int64_t> uids;
+        if (!runtime_scalar_ownership_recorded) {
+            for (auto const &[uid, value] : deserialized_pass_by_value) {
+                (void)value;
+                uids.push_back(uid);
+            }
+            std::sort(uids.begin(), uids.end());
+        }
+        return uids;
+    }
+
+    error_t
+    check_unrecorded_scalar_bindings_(std::unordered_map<int64_t, void *> const &bindings) const {
+        if (runtime_scalar_ownership_recorded) {
+            return {error_code_t::OK, ""};
+        }
+        for (auto uid : get_unrecorded_scalar_uids()) {
+            RETURN_CUDNN_FRONTEND_ERROR_IF(bindings.count(uid) != 0,
+                                           error_code_t::INVALID_VARIANT_PACK,
+                                           "Scalar uid " + std::to_string(uid) +
+                                               " is bound, but this plan was serialized without runtime_scalar_uids "
+                                               "and cannot tell a runtime scalar from a graph-owned one. Rebuild and "
+                                               "re-serialize the graph to override it.");
+        }
+        return {error_code_t::OK, ""};
+    }
+
     // Runtime scalars the caller declared as graph inputs; only these may be rebound at execute.
     // A node-internal scalar's uid is auto-assigned and can equal an unrelated caller key, so it
     // stays graph-owned. A deserialized plan knows only what it recorded (none if the field is absent).
@@ -3137,6 +3175,7 @@ class Graph : public ICudnn, public INode {
     // every other scalar default replaces whatever the (call-local) map holds under its uid.
     error_t
     bind_scalar_defaults_(std::unordered_map<int64_t, void *> &uid_to_device_ptrs) const {
+        CHECK_CUDNN_FRONTEND_ERROR(check_unrecorded_scalar_bindings_(uid_to_device_ptrs));
         std::unordered_map<int64_t, void *> defaults;
         CHECK_CUDNN_FRONTEND_ERROR(extend_tensor_map_with_pass_by_value_tensors_(defaults, cached_pass_by_value));
         auto const rebindable = runtime_scalar_uids_();
