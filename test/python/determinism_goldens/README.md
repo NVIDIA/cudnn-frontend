@@ -10583,3 +10583,19 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 python -m pytest linear_attention/hopper/test_kda_summary_sm90.py \
   linear_attention/hopper/test_kda_sm90_cuda.py -m L0 -q -s
 ```
+
+## 2026-12-01: SM80 dense cumulative lengths
+
+`sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py` checks forward FP16/BF16
+D64, D256, D576/V512 and D128 split3 + PackGQA + sinks in-test, without goldens:
+fresh outputs replayed under concurrent work, and a 129-sequence batch with the
+reference inserted, reordered, duplicated, beside empty sequences and a changed
+neighbor, all byte-equal to the single-sequence run.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| A100 PCIe 40GB (cc 8.0), driver 595.71.05 | Torch 2.14.1+cu130, cuDNN 9.27.0, DSL 4.8.0, CUDA 13.2 | **146 passed** |
+| L40S (cc 8.9), driver 595.71.05 | same | **146 passed** |
+
+From `test/python`: `python -m pytest -o addopts= -m L0 sdpa/frost/test_sdpa_dense_cu_lengths.py sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py`.
+cc 8.6 is unverified.

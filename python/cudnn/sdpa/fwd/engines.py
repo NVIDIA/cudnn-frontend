@@ -766,8 +766,9 @@ class Capabilities:
     # the launch. WHICH plans it does so for is the implementation's own check in mismatch(). APPENDED after sm_extra
     # (append-only contract above).
     cluster_reduces: frozenset[bool] = frozenset({False})
-    # Dense device-prefix lengths are independent of THD; preserve all older positional fields.
-    dense_cu_parts: frozenset = frozenset()
+    # Dense (B+1,) prefixes read on device (cu_seq_len covers THD only). APPENDED after cluster_reduces (append-only
+    # contract above).
+    dense_cu_seq_len: bool = False
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -3051,7 +3052,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     if facts.has_cu_seq_len:
         if not capabilities.cu_seq_len:
             return "graph uses cu_seq_len_q / cu_seq_len_kv, which this engine does not support"
-        if not facts.thd and facts.device_cc not in capabilities.dense_cu_parts:
+        if not facts.thd and not capabilities.dense_cu_seq_len:
             return "cu_seq_len_* on dense graphs is not supported yet (kernel CU read mode not plumbed)"
         if not facts.thd and not facts.padded:
             return "dense cu_seq_len_* requires a padding mask"
@@ -4840,7 +4841,7 @@ def _sm80_spec() -> EngineSpec:
     declared data strides, and per-shape kernel caching. Dense and packed THD
     graphs share the eight-aligned head-dim envelope. Dense graphs expose
     scheduler tuning; THD requires the natural 3-D grid."""
-    from cudnn.sdpa.native_sm80 import DENSE_CU_PARTS, graph_mismatch
+    from cudnn.sdpa.native_sm80 import graph_mismatch
 
     return EngineSpec(
         name="sdpa_fwd_prefill_sm80",
@@ -4865,7 +4866,7 @@ def _sm80_spec() -> EngineSpec:
             paged_kv=True,
             independent_paged_pool_counts=True,
             cu_seq_len=True,
-            dense_cu_parts=DENSE_CU_PARTS,
+            dense_cu_seq_len=True,
             sink=True,
             stats=True,
             stats_log2=True,

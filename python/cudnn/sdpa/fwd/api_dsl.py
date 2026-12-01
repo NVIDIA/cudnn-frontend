@@ -7966,15 +7966,10 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         device = self.q_desc.device
         major, minor = torch.cuda.get_device_capability(device)
         self._device_cc = (major, minor)
-        from cudnn.sdpa.native_sm80 import DENSE_CU_PARTS, part_mismatch, smem_budget_bytes
+        from cudnn.sdpa.native_sm80 import part_mismatch, smem_budget_bytes
 
         part_reason = part_mismatch(self._device_cc, "SdpaFwdDslSm80")
         self._value_error_if(part_reason is not None, f"{part_reason} on {device}")
-
-        self._not_implemented_error_if(
-            not self.thd and (self.cu_seq_q_lens or self.cu_seq_kv_lens) and self._device_cc not in DENSE_CU_PARTS,
-            "Dense cumulative lengths on the SM80 forward row require SM80",
-        )
 
         self.flavor = _sm80_pick_flavor(d_qk, d_v)
         self.flavor_d_qk, self.flavor_d_v = _SM80_FLAVOR_DIMS[self.flavor]

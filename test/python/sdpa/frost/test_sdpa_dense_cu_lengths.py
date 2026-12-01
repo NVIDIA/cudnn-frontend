@@ -8,6 +8,7 @@ import torch
 
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.fwd import engines
+from cudnn.sdpa.native_sm80 import SM80_ROW_PARTS
 
 pytestmark = pytest.mark.L0
 _ARCHES = [(8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (10, 7), (12, 0)]
@@ -61,7 +62,7 @@ def test_dense_length_forms_keep_existing_owners(architecture, dtype, forms):
     ordinary = _offered(_graph(dtype, (False, False)))
     assert ordinary, f"ordinary dense padded control has no owner on {architecture}"
     candidate = _offered(_graph(dtype, forms))
-    if architecture == (8, 0) or not any(forms):
+    if architecture in SM80_ROW_PARTS or not any(forms):
         assert ordinary <= candidate, f"cumulative lengths lost existing dense owners: {sorted(ordinary - candidate)}"
     else:
         assert not candidate, "unimplemented dense CU readers must still decline"
@@ -77,7 +78,7 @@ def test_dense_cumulative_requires_padding_mask(architecture, forms):
     assert not _offered(_graph(cudnn.data_type.HALF, forms, padding=False))
 
 
-@pytest.mark.skipif(torch.cuda.get_device_capability() != (8, 0), reason="requires native SM80")
+@pytest.mark.skipif(torch.cuda.get_device_capability() not in SM80_ROW_PARTS, reason="requires an SM80-row part")
 class TestSm80DenseCumulativeLengths:
     @pytest.mark.parametrize("dims,splits,pack_gqa", [((64, 64), 1, False), ((256, 256), 1, False), ((576, 512), 1, False), ((128, 128), 3, True)])
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])

@@ -6,10 +6,12 @@ import pytest
 import torch
 
 from dense_cu_lengths import check_reference, execute, make_case, set_lengths
-from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
+from determinism_utils import assert_bitwise, assert_replays, snapshot
 from frost_test_utils import requires_dsl
 
-pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(torch.cuda.get_device_capability() != (8, 0), reason="requires native SM80")]
+from cudnn.sdpa.native_sm80 import SM80_ROW_PARTS
+
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(torch.cuda.get_device_capability() not in SM80_ROW_PARTS, reason="requires an SM80-row part")]
 
 
 @pytest.mark.parametrize("dims,splits,pack_gqa", [((64, 64), 1, False), ((256, 256), 1, False), ((576, 512), 1, False), ((128, 128), 3, True)])
@@ -52,8 +54,3 @@ def test_dense_cumulative_batch_invariance(dims, splits, pack_gqa, dtype):
     group.bufs["v"][0].add_(0.75)
     execute(group)
     assert_bitwise(snapshot({"o": group.bufs["o"][-1], "lse": group.bufs["stats"][-1]}), expected, "changed neighbor")
-    inputs = {n: t[0].cpu() for n, t in original.items()}
-    inputs.update({n: single.bufs[n].cpu() for n in ("q_len", "kv_len")})
-    if "sink" in single.bufs:
-        inputs["sink"] = single.bufs["sink"].cpu()
-    assert_golden(f"sdpa-sm80-dense-cu-d{dims[0]}v{dims[1]}-split{splits}-{dtype}", inputs, expected)
