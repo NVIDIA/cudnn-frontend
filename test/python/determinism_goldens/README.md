@@ -52,12 +52,12 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -m L0 
 
 ### Batch-invariant RMSNorm forward (2026-11-30)
 
-All 90 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
-driver 590.47), goldens compared strictly. The 86 non-golden L0 cases passed on a B200 (SM100, 148 SMs, driver
-615.71.10), a B300 (SM103, 148 SMs, driver 615.71.10) and SM107 (208 and 216 SMs, driver 620.62), and the 5 L1 cases
-(every placement of five classes beyond one CTA) passed on the B200. The goldens recorded for each runtime hold the
+All 122 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
+driver 590.47), goldens compared strictly. The 118 non-golden L0 cases and the 8 L1 cases (every placement of five
+classes beyond one CTA and of three QK-norm layouts) passed on a B200 (SM100, 148 SMs, driver 615.71.10), a B300
+(SM103, 148 SMs, driver 615.71.10) and SM107 (216 SMs, driver 620.62). The goldens recorded for each runtime hold the
 same input and output bytes and match the committed files. The runs used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch
-2.13.0+cu130 and TVM-FFI 0.1.13.post3, on `4c263069` with this change.
+2.13.0+cu130 and TVM-FFI 0.1.13.post3, on `f2cf441c` with this change.
 
 Coverage:
 
@@ -82,6 +82,16 @@ Coverage:
   direct loads or a shared-memory prefetch 1 to 3 row groups deep, and persistent or one-CTA-per-row-group grids. Each
   placement was run with its scheduled grid and with grids of 1 and 7 CTAs (or clusters), so that each walks many row
   groups. Training `y` matched inference `y`.
+- Graphs over strided rows matched the model and the same rows packed byte for byte, for inference and training:
+  rows sliced from wider rows (BF16, 512 of 576, packed and strided Y), and the query and key heads of a fused QKV
+  projection read through a token stride and a head stride (BF16 8 x 128 and 2 x 128, FP16 8 x 64, FP32 2 x 128),
+  with Y packed or strided into another fused buffer. They kept their bytes over replays, reordered, duplicated and
+  truncated tokens, and changed neighbour rows, including the other heads of the projection.
+- Every placement of the 128-element class with 8 heads per token, and the cluster placements of H=65536 with 2 heads,
+  matched the model at its scheduled grid and at grids of 1 and 7 and wrote nothing outside the rows of Y (every
+  placement of three QK-norm layouts at L1). Token counts run through overrides matched graphs built for them; an
+  override changing the rows per token was rejected, as were overlapping or unaligned row strides, rows that need
+  more than two strides, and rows that X and Y split at different axes.
 - A cluster exchanging group sums with two CTAs per SM, each group-sum buffer refilled 28 times per launch, kept the
   model's bytes over the warm and poisoned launches of `warm_stress.assert_warm_stress`; the unsafe ring of its
   positive control failed 200 of 200 launches at cluster size 4.

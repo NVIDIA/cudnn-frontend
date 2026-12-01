@@ -26,5 +26,14 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
     pick, for inference and training graphs, at 4096 elements and at 65536, where the plan includes clusters),
     rejected overrides, mismatched bindings (short or wrong-dtype buffers), misaligned operand pointers, rank-3
     inputs, kernel row strides, and known output bytes at 4096 and 131072 elements.
+  - Rows addressed through a token stride and a head stride (8 heads of 128 elements, 2 heads of 65536), under CTAs
+    that hold rows of several tokens and heads, staged and direct loads, and every cluster size, without writing
+    outside the rows of Y ([every placement](test_bi_rmsnorm_cluster_placements.py) of three QK-norm classes at L1).
+- [Strided rows](test_bi_rmsnorm_strided.py) covers graphs over rows sliced from wider rows and over the query and key
+  heads of a fused QKV projection (QK-norm), in BF16, FP16 and FP32, with packed or strided outputs: byte comparisons
+  against the exact model and against the same rows packed, replays, batch invariance (reordered, duplicated and
+  truncated tokens, and changed neighbours including the other heads of the projection), token counts run through
+  overrides, rejected layouts and overrides, output strides inferred from X, the note requested after `validate()`,
+  and `key()` on rows the backend cannot lay out.
 
 The [goldens](goldens/) are grouped by the test runtime hash. Each JSON file records its GPU and software versions.

@@ -192,6 +192,33 @@ def _nhwc_stride(dim):
     return stride
 
 
+def _stride_order_like(reference_stride, dim):
+    """Packed strides for ``dim`` with the axes ordered as ``reference_stride`` orders them; axes beyond the reference
+    come last. Mirrors the C++ ``generate_stride_order_preserving_format`` followed by ``generate_stride``."""
+    rank = {axis: r for r, axis in enumerate(sorted(range(len(reference_stride)), key=lambda i: reference_stride[i]))}
+    stride = [0] * len(dim)
+    product = 1
+    for axis in sorted(range(len(dim)), key=lambda i: rank.get(i, i)):
+        stride[axis] = product
+        product *= dim[axis]
+    return stride
+
+
+def _infer_rmsnorm_strides(node):
+    """Mirror ``RMSNormNode::infer_properties_node`` for strides the caller did not set: Y takes X's strides and the
+    saved inverse RMS keeps X's stride order. A lowered graph gets the same from the backend; a graph its family
+    validates natively is never lowered, so its IR must carry them itself."""
+    x = node.inputs.get("input")
+    if x is None or not x.stride:
+        return
+    y = node.outputs.get("Y")
+    if y is not None and not y.stride_assigned and len(y.dim) == len(x.stride):
+        y.stride = list(x.stride)
+    inv = node.outputs.get("inv_var")
+    if inv is not None and inv.dim and not inv.stride_assigned:
+        inv.stride = _stride_order_like(x.stride, inv.dim)
+
+
 def _python_plan_deserialize_args(args: tuple, kwargs: Dict[str, Any]):
     """``(handle, data, enforce_precompiled)`` when a deserialize call carries a python-engine
     plan blob, else None. Mirrors the two classic overloads: ``(data)`` and
@@ -1038,6 +1065,8 @@ class pygraph:
                                 out_t.dim = list(d)
                                 if not (reinferred and out_t.stride_assigned):  # a re-inferred port keeps the caller's stride
                                     out_t.stride = _row_major_stride(out_t.dim)
+                if node.node_type == NodeType.RMSNORM:
+                    _infer_rmsnorm_strides(node)
                 node.validate()
         except ValueError:
             # Inference can reject shapes before the family validator runs
@@ -1689,6 +1718,12 @@ class pygraph:
             self._candidates = None
             self._facts.clear()
             self._backend_entries = None
+            # validate() lowered the graph for the backend before the note was requested. If its family now validates
+            # it natively, drop that lowering so that build_operation_graph() does not finalize it on the backend.
+            if self._lowered_graph is not None and not self._cpp_bog_done and not self._planning_done:
+                validator = self._python_native_validator()
+                if validator is not None and validator(self):
+                    self._reset_lowered_state()
             if self._planning_done:
                 from .engines.heuristics import rank
 
@@ -2113,11 +2148,28 @@ class pygraph:
             self._plan_index, self._is_built = selected_index, True
             return
         if self._backend_declined is not None and not failures:
+            # Under the BATCH_INVARIANT note the backend is guarded off and the engines that serve the note declined at
+            # planning, so their reasons are the answer.
+            declines = self._batch_invariant_declines()
+            if declines:
+                raise cudnn_graph_not_supported(f"{self._backend_declined}, and they declined: {declines}")
             raise _detached_exception(self._backend_declined)  # nothing else ran: the backend's failure IS the answer
         # The recorded backend decline too: a list with no backend entry (the backend declined, or a family guard kept
         # it out) whose python plans all failed to build would otherwise read as if the backend had never been asked.
         why = f"\n  the backend declined: {self._backend_declined}" if self._backend_declined is not None else ""
         raise cudnn_graph_not_supported("no plan in the list could be built:\n  " + "\n  ".join(failures or ["the plan list is empty"]) + why)
+
+    def _batch_invariant_declines(self) -> str:
+        """Why the engines that serve the BATCH_INVARIANT note decline this graph, when the note is requested."""
+        if not self._requires_batch_invariant:
+            return ""
+        import cudnn
+
+        from .engines.heuristics import decline_reasons
+
+        engines = [e for e in self._candidate_engines() if cudnn.numerical_note.BATCH_INVARIANT in e.numerical_notes]
+        declined, _ = decline_reasons(engines, self)
+        return "; ".join(msg if msg.startswith(name) else f"{name}: {msg}" for name, msg in declined.items())
 
     def _build_plan_at(self, index: int, *args, ctx: Any = None, **kwargs) -> None:
         """Build one entry — the single place the two sides diverge.
