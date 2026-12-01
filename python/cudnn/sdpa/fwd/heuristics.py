@@ -2535,12 +2535,21 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     )
 
 
+def _sm90_one_wg_graph(caps: Capabilities, facts) -> bool:
+    """A graph the SM90 policy row serves on the one-WG D64 body, which neither packs nor splits."""
+    if caps.sm_lo != 90 or caps.implementation:
+        return False
+    from .kernels.sm90.d64_f16_one_wg import contract as native
+
+    return native.in_domain(facts) and native.declaration_mismatch(facts) is None
+
+
 def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] = None, split_kv: Optional[int] = None) -> Tuple[bool, ...]:
     """The pack_gqa axis, best first: ``(True, False)`` when packing wins,
     ``(False, True)`` when it is only eligible, ``(False,)`` when it is not.
     ``split_kv`` is the set's split (None = some plan): a GATED d256 graph packs
     only on the decode tile's split, whose combine applies the gate."""
-    if not _pack_gqa_eligible(caps, facts, tile_m, split_kv, cga):
+    if not _pack_gqa_eligible(caps, facts, tile_m, split_kv, cga) or _sm90_one_wg_graph(caps, facts):
         return (False,)
     if facts.thd and not _thd_decode_leg(caps, facts):
         # On the admitted d128 half prefill tile, packing shortens the token
@@ -2907,7 +2916,7 @@ def _split_points(
     default build never used the split the model had just computed.
     """
     no_split = 1
-    if not caps.split_kv_supported:
+    if not caps.split_kv_supported or _sm90_one_wg_graph(caps, facts):
         return [no_split]
     # The decode tile's ragged-Q leg (cga=1 on a THD-over-paged-KV graph at
     # S_q(max) == 1): the combine places the ragged O / Stats rows, so the

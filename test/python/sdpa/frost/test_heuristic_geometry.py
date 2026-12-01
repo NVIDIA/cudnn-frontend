@@ -827,7 +827,6 @@ def test_split_chooser_receives_the_row_cost_profile(monkeypatch, row, device_cc
         (4, True, 128, False, 128, False),
         (4, True, None, True, 128, False),
         (32, True, None, False, 128, False),
-        (4, True, None, False, 64, True),
         (4, True, None, True, 64, True),
     ],
 )
