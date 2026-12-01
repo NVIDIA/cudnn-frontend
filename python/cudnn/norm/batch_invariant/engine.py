@@ -339,6 +339,6 @@ class BatchInvariantRmsNormEngine(BaseEngine):
 
         schedule = select_schedule(op.rows, op.hidden, op.in_dtype, device)
         overrides = bool(graph._cpp_graph_kwargs.get("is_override_shape_enabled"))
-        placements = reachable(schedule.cls, *part_for(device)) if overrides else {schedule.knobs}
+        placements = reachable(schedule.cls, *part_for(device, schedule.cls)) if overrides else {schedule.knobs}
         kernels = {k: compile_config(make_config(schedule.cls, k, op.w_dtype, op.out_dtype, op.rstd is not None), device) for k in placements}
         return _BatchInvariantRmsNormPlan(op, kernels, overrides, device)

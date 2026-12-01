@@ -101,14 +101,14 @@ def test_cluster_placements_compute_the_class(bi_device, hidden, dtype):
 def test_cluster_group_sum_refill(bi_device):
     """A cluster refills each of its two group-sum buffers every second row group, from its peers' pushes: warm and
     poisoned launches with two CTAs per SM keep the model's bytes."""
+    from cudnn._device import device_info
     from cudnn.norm.batch_invariant._knobs import Knobs
-    from cudnn.norm.batch_invariant._schedule import part_for
     from cudnn.norm.batch_invariant.kernel import build as build_kernel
     from warm_stress import StressCase, assert_warm_stress, stress_validation
 
     hidden, rows, cluster = 16384, 4096, 4
     knobs = Knobs(128, 1, 0, True, True, cluster)  # 128-thread CTAs, so that several share an SM
-    _, sm_count = part_for(bi_device.index)
+    sm_count = device_info(bi_device.index).sm_count
     grid = 2 * sm_count // cluster  # two CTAs per SM, each cluster walking many row groups
     x = adversarial(rows, hidden, torch.bfloat16, 91, bi_device)
     w = weight(hidden, torch.bfloat16, 92, bi_device)
@@ -141,7 +141,7 @@ def test_rows_across_waves(bi_device):
 
     hidden, rows = 4096, 24576
     schedule = select_schedule(rows, hidden, "bf16", bi_device.index)
-    part, sm_count = part_for(bi_device.index)
+    part, sm_count = part_for(bi_device.index, schedule.cls)
     wave = resident_ctas(schedule.knobs, schedule.cls, part) * sm_count * schedule.knobs.rows_per_cta
     assert wave < rows // 2, "the launch must span several waves"
     x = adversarial(rows, hidden, torch.bfloat16, 51, bi_device)
@@ -165,7 +165,8 @@ def test_row_count_overrides(bi_device, hidden, most, training):
     first = {}
     for rows in range(1, most + 1):
         first.setdefault(select_schedule(rows, hidden, "bf16", bi_device.index).knobs, rows)
-    assert set(first) == reachable(select_schedule(most, hidden, "bf16", bi_device.index).cls, *part_for(bi_device.index))
+    cls = select_schedule(most, hidden, "bf16", bi_device.index).cls
+    assert set(first) == reachable(cls, *part_for(bi_device.index, cls))
     for rows in sorted({*first.values(), most}):
         y_ref, rstd_ref = exact(x[:rows], w)
         expected = {"y": y_ref, "rstd": rstd_ref} if training else {"y": y_ref}

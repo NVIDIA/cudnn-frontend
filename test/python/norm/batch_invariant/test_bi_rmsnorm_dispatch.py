@@ -63,3 +63,58 @@ def test_classes_of_one_cta_keep_their_lanes():
                 continue  # not a class before: a single CTA could not hold the row
             cls = class_for(hidden, in_dtype)
             assert (cls.vector, cls.lanes) == (vector, lanes), f"{in_dtype} H={hidden}"
+
+
+def test_rows_fit_the_device_cluster_limit(bi_device, monkeypatch):
+    """On a device that co-schedules clusters of at most 8 CTAs, every row that 8 CTAs hold gets a placement of at most
+    8, at every row count an override can reach, and a row that needs more declines."""
+    from cudnn.norm.batch_invariant import _schedule
+    from cudnn.norm.batch_invariant._heuristic import reachable
+    from cudnn.norm.batch_invariant._spec import CTA_LANES, class_for
+
+    monkeypatch.setattr(_schedule, "_active_clusters", lambda device, size: 0 if size > 8 else 1)
+    for in_dtype in ("bf16", "fp16", "fp32"):
+        for hidden in (16384, 65536, 65537, 131072, 524288, 524289):
+            cls = class_for(hidden, in_dtype)
+            for rows in (1, 64, 32768):
+                if cls.lanes > 8 * CTA_LANES:
+                    with pytest.raises(NotImplementedError, match="at most 8"):
+                        _schedule.select_schedule(rows, hidden, in_dtype, bi_device.index)
+                else:
+                    assert _schedule.select_schedule(rows, hidden, in_dtype, bi_device.index).knobs.cluster <= 8
+            if cls.lanes <= 8 * CTA_LANES:
+                assert max(k.cluster for k in reachable(cls, *_schedule.part_for(bi_device.index, cls))) <= 8
+
+
+def test_cluster_limit_query(bi_device, monkeypatch, caplog):
+    """A device with its part's SM count runs the part's largest cluster; if the driver cannot answer, the part's limit
+    holds, with a warning."""
+    from cudnn.norm.batch_invariant import _schedule
+    from cudnn.norm.batch_invariant._spec import class_for
+
+    cls = class_for(131072, "bf16")
+    part, sm_count = _schedule.part_for(bi_device.index, cls)
+    nominal = _schedule.PART_TABLE[part.family]
+    if sm_count >= nominal.sm_count:
+        assert part.max_cluster == nominal.max_cluster
+
+    def fail(device, size):
+        raise RuntimeError("CUDA_ERROR_NOT_PERMITTED")
+
+    monkeypatch.setattr(_schedule, "_active_clusters", fail)
+    assert _schedule.part_for(bi_device.index, cls)[0] == nominal
+    assert "could not query occupancy" in caplog.text
+
+
+def test_rows_of_one_cta_never_query_the_cluster_limit(bi_device, monkeypatch):
+    """Building a graph whose rows no placement spreads over a cluster loads no occupancy module, so it waits for no
+    work queued on the device."""
+    from cudnn.norm.batch_invariant import _schedule
+
+    def query(device, size):
+        raise AssertionError("the cluster limit was queried")
+
+    monkeypatch.setattr(_schedule, "_active_clusters", query)
+    x = adversarial(8, 8192, torch.bfloat16, 5, bi_device)
+    w = weight(8192, torch.bfloat16, 6, bi_device)
+    assert build(x, w)[0].selected_engine.name == "batch_invariant_rmsnorm"

@@ -250,13 +250,19 @@ def choose(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> Knobs:
     return knobs if knobs is not None else direct
 
 
+def may_cluster(cls: RmsNormClass) -> bool:
+    """Whether :func:`choose` spreads the rows of ``cls`` over a cluster for some row count: rows one CTA cannot hold,
+    and rows of at least ``CLUSTER_ROW_BYTES``."""
+    return cls.lanes > CTA_LANES or cls.hidden * ELEMENT_BYTES[cls.in_dtype] >= CLUSTER_ROW_BYTES
+
+
 def _cluster(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> int:
     """CTAs of the cluster that holds one row: every CTA the device clusters for a row one CTA cannot hold; for a wide
     row, more of them the fewer row groups each SM takes."""
     row_bytes = cls.hidden * ELEMENT_BYTES[cls.in_dtype]
     if cls.lanes > CTA_LANES:
         return part.max_cluster
-    if row_bytes < CLUSTER_ROW_BYTES:
+    if not may_cluster(cls):
         return 1
     per_sm = rows / sm_count
     if per_sm <= CLUSTER_ROWS_PER_SM[0]:

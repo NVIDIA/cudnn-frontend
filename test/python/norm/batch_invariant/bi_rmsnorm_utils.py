@@ -57,7 +57,7 @@ def assert_placements(device, rows, hidden, dtype, choose_placements):
     w = weight(hidden, dtype, 42, device)
     y_ref, rstd_ref = exact(x, w)
     schedule, _ = build_kernel(rows, hidden, tag, tag, tag, True, device.index)
-    part, _ = part_for(device.index)
+    part, _ = part_for(device.index, schedule.cls)
     placements = [k for k in choose_placements(schedule.cls) if k.cluster <= part.max_cluster]
     assert len(placements) > 1
     stream = torch.cuda.current_stream()
