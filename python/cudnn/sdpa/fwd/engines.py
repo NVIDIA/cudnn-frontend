@@ -6189,6 +6189,7 @@ def _sm90_specs():
         implementation=_sm90_bi_owner.NAME,
         split_d_shapes=frozenset(shape for shape in three_wg.d_shapes if max(shape) <= 256),
         bias=False,
+        zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
     )
     specs.append(
