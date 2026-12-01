@@ -572,9 +572,12 @@ TEST_CASE("SDPA Graph with serialization", "[sdpa][graph][serialization]") {
                                                        {uid_K, devPtrK},
                                                        {uid_V, devPtrV},
                                                        {uid_ATTN_SCALE, &attn_scale_cpu},
-                                                       {uid_SEED, dropoutSeed.devPtr},
-                                                       {uid_OFFSET, dropoutOffset.devPtr},
                                                        {uid_O, devPtrO}};
+
+    if (use_dropout_with_rng) {
+        variant_pack.emplace(uid_SEED, dropoutSeed.devPtr);
+        variant_pack.emplace(uid_OFFSET, dropoutOffset.devPtr);
+    }
 
     REQUIRE(graph->execute(handle, variant_pack, workspace.devPtr).is_good());
 }
