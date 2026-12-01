@@ -859,7 +859,7 @@ def test_sm80_paged_d256_window_prefill_follows_its_study(s_kv):
 def test_sm80_training_thd_and_d512_window_prefill_follow_their_study(off_tile):
     """sm80_train_fwd_gaps_pcie_20261123 (A100 80GB PCIe): the training harness's equal-length THD d256, ragged THD MHA and dense d512
     sliding-window prefill are owned by the study on both tile sides, and FROST's lead never shrinks as the grid widens. Equal-length THD
-    d128 and ragged THD d128 GQA keep no entry; ragged THD d256 GQA keeps its earlier study."""
+    d128 keeps no entry; ragged THD d128 GQA is sm80_thd_ragged_d128_gqa_v2_20261130's; ragged THD d256 GQA keeps its earlier study."""
     row = "sdpa_fwd_prefill_sm80"
     study = "sm80_train_fwd_gaps_pcie_20261123"
 
@@ -885,8 +885,32 @@ def test_sm80_training_thd_and_d512_window_prefill_follow_their_study(off_tile):
     assert pt.lookup(row, thd(1, 4, 1, 128)) is False
     assert pt.lookup(row, thd(64, 32, 8, 1024)) is True
     assert pt.matched_entry(row, thd(16, 16, 4, 2048, d=128)) is None
-    assert pt.matched_entry(row, thd(16, 16, 4, 2048, d=128, ragged=True)) is None
+    assert pt.matched_entry(row, thd(16, 16, 4, 2048, d=128, ragged=True)).study == "sm80_thd_ragged_d128_gqa_v2_20261130"
     assert pt.matched_entry(row, thd(16, 16, 4, 2048, ragged=True)).study == "sm80_thd_d256_v2_20261117"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("off_tile", [False, True], ids=["on_tile", "off_tile"])
+def test_sm80_ragged_thd_d128_gqa_prefill_follows_its_study(off_tile):
+    """sm80_thd_ragged_d128_gqa_v2_20261130 (A100 80GB PCIe): the training harness's ragged THD d128 GQA prefill is owned by the study on
+    both tile sides, FROST's lead never shrinks as the batch grows, short launches keep the backend and a context-parallel shard leads."""
+    row = "sdpa_fwd_prefill_sm80"
+    study = "sm80_thd_ragged_d128_gqa_v2_20261130"
+
+    def thd(b, h_q, h_kv, s, s_kv=None):
+        s += off_tile
+        s_kv = s if s_kv is None else s_kv + off_tile
+        base = dict(b=b, h_q=h_q, h_kv=h_kv, s_q=s, s_kv=s_kv, d_qk=128, d_v=128, causal=True, bottom_right=s_kv != s, device_cc=(8, 0))
+        return _facts(**base, has_paged_kv=False, thd=True, max_total_seq_len_q=b * s // 2)
+
+    for shape in [(b, h_q, h_kv, s) for b in (1, 16) for h_q, h_kv in ((8, 2), (32, 8), (6, 3)) for s in (256, 4096)]:
+        assert pt.matched_entry(row, thd(*shape)).study == study, shape
+    for h_q, h_kv in ((8, 2), (32, 8), (12, 4)):
+        for s, s_kv in ((256, None), (1024, None), (1024, 8192), (8192, None)):
+            leads = [pt.lookup(row, thd(b, h_q, h_kv, s, s_kv)) for b in (1, 2, 4, 8, 16, 32, 64)]
+            assert leads == sorted(leads), (h_q, h_kv, s, s_kv, leads)
+    assert pt.lookup(row, thd(1, 6, 3, 1024)) is False
+    assert pt.lookup(row, thd(64, 8, 2, 8192)) is True
 
 
 @pytest.mark.L0
@@ -2320,9 +2344,9 @@ def _sm100_paged(d, h_q, h_kv, b, s_q, s_kv, **over):
 @pytest.mark.L0
 def test_sm100_paged_packed_split_classes_follow_their_study():
     """The SM100 row's packed split is its own group (``gqa_split``) and, at D64, one Q tile per request its own phase
-    (``prefill_short_q``): study sm100_paged_d64_d256_prefill_20261111 leads the split and short-Q D64 graphs, keeps the backend
-    for a long-Q D64 graph over a long cache, and leaves D256 unsplit graphs to sm100_d256_paged_context_20261030. cc 10.3 borrows
-    the study after its own B300 transfer check (b300_d64_transfer_20261117), so the unsplit short-Q D64 graphs lead there too."""
+    (``prefill_short_q``). The split graphs have no entry: the hand rule's split arm leads them, on cc 10.0 and cc 10.3. Study
+    sm100_paged_d64_d256_prefill_20261111 keeps the backend for a long-Q D64 graph over a long cache and leaves D256 unsplit graphs
+    to sm100_d256_paged_context_20261030; cc 10.3 borrows it after its own B300 transfer check (b300_d64_transfer_20261117)."""
     from cudnn.sdpa.fwd import placement
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -2333,10 +2357,11 @@ def test_sm100_paged_packed_split_classes_follow_their_study():
     assert pt.class_key(row, split64)[4] == "prefill_short_q" and pt.class_key(row, split64)[8] == "gqa_split"
     split256 = _sm100_paged(256, 16, 8, 1, 128, 32768)
     assert pt.class_key(row, split256)[4] == "prefill" and pt.class_key(row, split256)[8] == "gqa_split"
-    short_unsplit = _sm100_paged(64, 16, 8, 16, 64, 16384)
-    for facts in (split64, split256, short_unsplit):
-        assert pt.lookup(row, facts) is True
-        assert pt.matched_entry(row, facts).study == study
+    short = _sm100_paged(64, 16, 8, 16, 64, 16384)
+    for facts in (split64, split256, short):
+        assert pt.class_key(row, facts)[8] == "gqa_split"
+        assert pt.lookup(row, facts) is None and placement.place(spec, facts) == placement.LEAD
+    assert pt.matched_entry(row, _sm100_paged(64, 32, 8, 16, 512, 32768)).study == study
     assert pt.lookup(row, _sm100_paged(64, 32, 8, 16, 512, 32768)) is False
     unsplit256 = _sm100_paged(256, 32, 8, 16, 512, 8192)
     assert pt.class_key(row, unsplit256)[8] == "gqa"
@@ -2344,11 +2369,13 @@ def test_sm100_paged_packed_split_classes_follow_their_study():
     exact_d128 = _sm100_paged(128, 32, 8, 1, 64, 32768)
     assert pt.class_key(row, exact_d128)[4] == "prefill" and pt.class_key(row, exact_d128)[8] == "gqa"
     b300 = dict(device_cc=(10, 3))
-    for d, h_q, s_q in ((64, 32, 64), (256, 16, 128)):
-        facts = _sm100_paged(d, h_q, 8, 1, s_q, 32768, **b300)
-        assert pt.lookup(row, facts) is True and placement.place(spec, facts) == placement.LEAD
-    assert pt.lookup(row, _sm100_paged(64, 16, 8, 16, 64, 16384, **b300)) is True
-    assert pt.matched_entry(row, _sm100_paged(64, 16, 8, 16, 64, 16384, **b300)).study == study
+    for facts in (
+        _sm100_paged(64, 32, 8, 1, 64, 32768, **b300),
+        _sm100_paged(256, 16, 8, 1, 128, 32768, **b300),
+        _sm100_paged(64, 16, 8, 16, 64, 16384, **b300),
+    ):
+        assert pt.lookup(row, facts) is None and placement.place(spec, facts) == placement.LEAD
+    assert pt.matched_entry(row, _sm100_paged(64, 32, 8, 16, 512, 32768, **b300)).study == study
     assert pt.matched_entry(row, _sm100_paged(256, 32, 8, 16, 512, 8192, **b300)).study == "sm100_d256_paged_context_20261030"
 
 
