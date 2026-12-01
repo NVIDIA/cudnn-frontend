@@ -60,8 +60,8 @@ from .unfused.api import (
 from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 
 # Features a caller can check with getattr(module, name, False).
-#: The grouped GEMM class APIs and wrapper functions take int64 offsets as well as int32 ones;
-#: the jax.jit entry points take int32 only.
+#: The grouped GEMM class APIs and wrapper functions take int64 offsets as well as int32 ones with torch
+#: tensors; JAX arrays, through the *_jax_* entry points or a wrapper, take int32 only.
 INT64_OFFSETS = True
 
 __all__ = [
