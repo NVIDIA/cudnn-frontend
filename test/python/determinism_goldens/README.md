@@ -4,6 +4,28 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM90 paged MLA decode forward
+
+Engine 20540 produced repeatable, batch-invariant O and FP32 Stats on H100 80 GB HBM3
+(132 SMs, driver 615.71.10, PyTorch 2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0).
+The public graph tests used exact D576/V512, one KV head and 64-token pages.
+FP16 used a fixed split of one and BF16 used three. Both used packed heads.
+Paged MLA backward is unsupported.
+
+| Check | Measured result |
+| --- | --- |
+| Gather K and V through independent page tables, compare O and Stats to FP64 | Both dtypes passed, including masked tails and empty KV |
+| Replay under concurrent work, rebuild with new storage, split, duplicate and reorder batches, change a neighbor under CUDA graph capture | O and Stats matched bytewise through a batch of 130 sequences |
+| Strict runtime goldens | Two new input/output records matched under runtime key `935a1d7372119aa7` |
+| Two-slot probability ring, 512 CTAs, three KV tiles | 0 differences in 1,000 warm and 1,000 poisoned launches. The unsafe control differed in 200 of 200 launches |
+
+From `test/python`, the following command passed all 19 cases, including the numerical width sweep and graph admission controls.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py
+```
+
 ### SM90 D64 packed and split GQA decode
 
 | Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
@@ -333,6 +355,42 @@ Not covered here: D512 with a bias has FP64 checks in `test_sdpa_bias_sm90.py`
 but no replay or batch cells in this suite. Bottom-right causal with a bias is
 refused by the graph validator. THD, paged KV, split-KV and PackGQA decline the
 bias, and there is no bias backward or dBias.
+
+### Dense GEMM + GLU (`cudnn.ops.gemm_glu_forward`) — SM100, 2026-11-21
+
+`gemm/cutedsl/test_gemm_glu_determinism.py` is the first determinism suite for
+the dense GEMM + GLU fusion. It covers `act_func="swiglu"` and `"geglu"`
+(non-default `linear_offset`, `geglu_alpha` and clamps) on four numerical
+paths: standard BF16 and FP8 E4M3, block-scaled MXFP8 (E4M3/E8M0) and NVFP4
+(E2M1/E4M3), each with one- and two-CTA tiles. Outputs compared are AB12, C
+and, for FP4 inputs, FP32 amax. The fusion is forward-only.
+
+- Replay: eight launches with fresh output buffers and concurrent GPU work on
+  M = N = K = 512, L = 3; an independent FP32 reference; unchanged input bytes.
+- Batch invariance over the L axis: each sequence alone, packed, reordered,
+  duplicated and beside a changed neighbor. Sequences are quantized once and
+  keep their payload and scale bytes. amax is one reduction over the whole
+  launch and is excluded from the per-sequence comparison; replay covers it.
+- Goldens: eight M = N = K = 256, L = 2 cases (two activations, four paths),
+  recorded after replay and the reference passed.
+
+The kernels read A/B stages only through `tcgen05` MMA and scale copies, so no
+warm-stress case was added; `test_gemm_swiglu_retained_outputs_replay` keeps the
+TMA-store stage coverage.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest gemm/cutedsl/test_gemm_glu_determinism.py -m L0 -q -rs
+```
+
+Measured on an SM100 part reporting `NVIDIA Graphics Device` (148 SMs), driver
+580.159.03 (API 13000), Torch 2.15.0+cu134, CUDA 13.4, cuDNN 93000, CuTe DSL
+4.8.1 with its CUDA 13.4 compiler, TVM FFI 0.1.16, on `7ea29fe4f` plus this
+change: **40 passed, 0 skipped** (16 replay, 16 batch invariance, 8 golden;
+runtime key `60a5ec93deccba7a`). SM103 and SM107 are unverified. SwiGLU bytes
+were additionally compared against the pre-change kernel on 28 configurations
+(standard BF16/FP32/FP8, MXFP8, MXFP4, NVFP4; both tiles): all identical.
 
 ### GH200 block-sparse attention and causal convolution goldens (2026-11-19)
 
@@ -1510,6 +1568,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `gemm/cutedsl/test_grouped_gemm_glu_hadamard_layout.py` | `grouped_gemm_glu_hadamard_wrapper_sm100`, `glu_layout="gate_then_up"` | C, D, pre/post-RHT amax | — |
 | `gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_gate_then_up.py` | `grouped_gemm_glu_hadamard_quant_wrapper_sm100` | C, D/RHT payloads and scales, including standard GEMM-blocked column scales | — |
 | `gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_canonical.py` | `GroupedGemmGluHadamardQuantSm100` and its wrapper, natural tensor ranks with either GLU branch order | C, D/RHT payloads and scales; legacy-rank equality, replay, batch invariance and graph replay | — |
+| `gemm/cutedsl/test_gemm_glu_determinism.py` | `cudnn.ops.gemm_glu_forward`, `swiglu` and `geglu`, standard and block-scaled | AB12, C, FP4-input amax (replay only) | Unsupported (forward-only fusion) |
 | `gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_determinism.py` | `grouped_gemm_glu_hadamard_quant_wrapper_sm100` | C, D, columnwise RHT data and GEMM-blocked scales | Unsupported (forward-only fusion) |
 | `gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py` | `grouped_gemm_dglu_wrapper_sm100`, BF16 kernel with `deterministic=True` | — | dprob and D_row: replay under concurrent work (both activations, dense/discrete, static/dynamic scheduler, ragged and empty experts), expert reorder, duplicate and neighbor isolation in both GLU orders; launch-stream ordering; D_row equal to the atomic path |
 | `gemm/cutedsl/test_grouped_gemm_streaming_signal_determinism.py` | `MoEGroupedGemmBf16Kernel`, `MoEGroupedGemmGluBiasBf16Kernel` with `streaming_signal_capacity` (host / device layout, PDL) or `streaming_output_notify=N_CHUNK` | BF16 C and D over the experts' rows | Unsupported (forward-only kernels) |
