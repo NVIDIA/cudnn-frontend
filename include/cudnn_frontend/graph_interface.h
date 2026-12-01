@@ -3146,7 +3146,8 @@ class Graph : public ICudnn, public INode {
         if (runtime_scalar_ownership_recorded) {
             return {error_code_t::OK, ""};
         }
-        for (auto uid : get_unrecorded_scalar_uids()) {
+        for (auto const &[uid, value] : deserialized_pass_by_value) {
+            (void)value;
             RETURN_CUDNN_FRONTEND_ERROR_IF(bindings.count(uid) != 0,
                                            error_code_t::INVALID_VARIANT_PACK,
                                            "Scalar uid " + std::to_string(uid) +
