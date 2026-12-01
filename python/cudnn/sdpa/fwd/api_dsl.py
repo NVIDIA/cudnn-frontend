@@ -941,7 +941,7 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
         # version-0 descriptor window) -- the dense twin of the single-CTA THD leg above (issue #1472).  THD_VARLEN at cga1
         # is the two-slab paged prefill (above) or the single-Q split (above); never this body.
         return load_body(_SM100_DECODE_KERNEL_FILE, params, f"sdpa_fwd_sm107_{tag}_decode")
-    if rubin and fp8 and pertensor and flavor == (128, 128) and getattr(params, "decode_q_tile", 0):
+    if rubin and fp8 and pertensor and flavor in ((64, 64), (128, 128)) and getattr(params, "decode_q_tile", 0):
         # This shared body has a dense TMA loader and fits the version-0 SMEM
         # descriptor window. Compile it for the actual Rubin target.
         return load_body("sm100/d128_fp8_swap_ab/kernel.py", params, f"sdpa_fwd_sm107_fp8_decode_{tag}")

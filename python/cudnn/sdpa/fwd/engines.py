@@ -4525,7 +4525,7 @@ def _sm107_small_fp8_specs():
     swap = replace(
         base,
         implementation=_sm107_swap_fp8_owner.NAME,
-        d_shapes=d128,
+        d_shapes=shapes,
         paged_kv=False,
         paged_d_shapes=frozenset(),
         thd=False,
