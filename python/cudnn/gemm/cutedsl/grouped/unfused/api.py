@@ -17,6 +17,7 @@ import cutlass
 from cudnn._torch_stream import device_context
 from cudnn.api_base import APIBase, TupleDict
 from cudnn.datatypes import _convert_to_cutlass_data_type
+from cudnn.cpp_launcher import cpp_launched
 from cudnn.tensor_adapter import (
     canonicalize_unit_dim_strides,
     cuda_is_available,
@@ -33,7 +34,7 @@ from cudnn.tensor_adapter import (
 
 from ._bf16_api import GroupedGemmBf16API, _validate_pointer_tensor
 from .moe_grouped_gemm_sm90 import schedule_override
-from ..backend_utils import execute_with_wrapper_workspace, row_major_layout
+from ..backend_utils import LAUNCHER_ENV, execute_with_wrapper_workspace, row_major_layout
 from ..canonical import b_nkl, check_canonical_contiguous
 from ..moe_utils import MoEWeightMode
 
@@ -562,6 +563,7 @@ def _grouped_gemm_wrapper(
     )
 
 
+@cpp_launched(env=LAUNCHER_ENV, stream="current_stream")
 def grouped_gemm_wrapper_sm100(
     a_tensor: torch.Tensor,
     padded_offsets: torch.Tensor,
