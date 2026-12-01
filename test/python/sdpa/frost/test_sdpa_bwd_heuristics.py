@@ -438,6 +438,59 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
     assert first(facts(device_cc=(10, 3), causal=False, dtype=cudnn.data_type.HALF)) == "backend"
 
 
+@pytest.mark.parametrize(
+    "dt, cc, over, lead",
+    [
+        ("fp8", (10, 0), dict(h_kv=1), True),  # causal GQA D128
+        ("fp8", (10, 3), dict(h_kv=1), False),
+        ("fp8", (10, 0), dict(), False),  # tile-aligned MHA D128
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, window_left=127), True),
+        ("fp8", (10, 0), dict(d_qk=64, d_v=64, causal=False), True),
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, causal=False), False),
+        ("mxfp8", (10, 3), dict(h_kv=1), True),
+        ("mxfp8", (10, 0), dict(h_kv=1, deterministic=True), True),
+        ("mxfp8", (10, 0), dict(h_kv=1, causal=False), False),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64), False),
+        ("mxfp8", (10, 3), dict(d_qk=64, d_v=64, window_left=127, deterministic=True), True),
+        ("mxfp8", (10, 0), dict(d_qk=192, d_v=128, h_kv=1), False),
+        ("mxfp8", (10, 0), dict(h_kv=1, s_kv=512), False),  # unequal lengths: not measured
+    ],
+)
+def test_sm100_quantized_bodies_lead_only_inside_their_box(monkeypatch, dt, cc, over, lead):
+    """The SM100 / SM103 FP8 and MXFP8 bodies are offered by default: ahead of the backend inside the measured box
+    (study sm100_fp8_bwd_default_20261201), behind LAST_RESORT elsewhere; the FROST opt-in keeps them first everywhere.
+    One representative graph per class."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.bwd import heuristics
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd")
+    bodies = ("sdpa_bwd_sm100_d128_fp8_pair", "sdpa_bwd_sm100_d128_fp8_accumulation", "sdpa_bwd_sm100_mxfp8_pair")
+    assert not any(family.slots[n].opt_in for n in bodies)
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    fp8 = dt == "fp8"
+    facts = _facts(
+        **{
+            "device_cc": cc,
+            "h_q": 8,
+            "h_kv": 8,
+            "s_q": 4096,
+            "s_kv": 4096,
+            "dtype": cudnn.data_type.FP8_E4M3,
+            "dtype_o": cudnn.data_type.FP8_E4M3 if fp8 else cudnn.data_type.BFLOAT16,
+            "is_fp8": fp8,
+            "is_mxfp8": not fp8,
+            **over,
+        }
+    )
+    tag = lambda p: "backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost"
+    plans = heuristics.propose("A", facts, _OFFERED)
+    assert [p.engine_id for p in plans if tag(p) == "frost"], "no quantized body admits the graph"
+    assert [tag(p) for p in plans] == (["frost"] if lead else ["backend", "last_resort", "frost"])
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    assert [tag(p) for p in heuristics.propose("A", facts, _OFFERED)] == ["frost"]
+
+
 def test_trail_only_rows_rank_behind_the_backend(monkeypatch):
     """The default rows with no measured lead shard sit after the LAST_RESORT marker: behind every requested mode's
     backend block (a correctness fallback for graphs the backend declines); the FROST opt-in keeps them first."""

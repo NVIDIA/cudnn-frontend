@@ -577,6 +577,16 @@ def test_causal_gqa_d192x128():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("d,hq,hkv,left", [(128, 8, 2, None), (64, 4, 4, 127)], ids=["d128-gqa-causal", "d64-window"])
+def test_default_walk_replays_bitwise(monkeypatch, d, hq, hkv, left):
+    """With the FROST opt-in unset, the default walk runs these graphs on the pair (heuristics._sm100_quantized_leads);
+    dQ / dK / dV must replay bitwise."""
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    kw = {} if left is None else dict(left_bound=left)
+    _run(d=d, hq=hq, hkv=hkv, sq=1024, skv=1024, causal=True, pin=False, repeat_outputs=8, **kw)
+
+
+@pytest.mark.L0
 def test_causal_empty_kv_tiles_d192x128():
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
