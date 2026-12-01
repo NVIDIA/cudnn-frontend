@@ -4153,6 +4153,34 @@ def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     return bool(getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False))
 
 
+def _recommend_batch_invariant(kind, facts, offered):
+    """Plans of the batch-invariant rows, which alone serve a BATCH_INVARIANT graph.
+
+    The class fixes every rounded operation, so each set below computes the same bits: only the placements vary --
+    PackGQA (row-local) and the scheduler order. Short GQA queries lead packed, longer ones unpacked; a causal dense
+    graph leads with its load-balancing order.
+    """
+    from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
+
+    out = []
+    for spec in ENGINE_SPECS:
+        engine_id = offered.get(spec.name)
+        if engine_id is None or not spec.capabilities.batch_invariant or mismatch(spec.capabilities, facts) is not None:
+            continue
+        packs = [False]
+        if facts.h_q > facts.h_kv and not (facts.thd and not facts.has_paged_kv):
+            packs = [True, False] if facts.s_q < 64 else [False, True]
+        scheds = [SCHED_NATURAL]
+        if not facts.thd and (facts.causal or facts.right_band_widening):
+            scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
+        for pack in packs:
+            for sched in scheds:
+                knobs = SdpaFwdKnobs(sched_policy=sched, tile_m=64, tile_n=64, cga=1, pack_gqa=pack, split_kv=1)
+                if mismatch(spec.capabilities, facts, knobs) is None:
+                    out.append(PlanConfig(engine_id, knobs))
+    return out if kind == "A" else out[:1]
+
+
 def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, policy=None):
     """Retain the existing candidate budget/order, naming each actual body.
 
@@ -4222,6 +4250,8 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
 
     from .kernels.sm107 import shared_half_contract as sm107_half
 
+    if facts.batch_invariant:
+        return _recommend_batch_invariant(kind, facts, offered)
     if sm107_half.in_domain(facts):
         return _recommend_sm100_implementation(kind, facts, offered, select_sm107_half_geometry, policy=sm100_legacy_policy_spec(sm107_half.LEGACY_ROW))
     if sm107_wide_half.in_domain(facts):
@@ -4359,7 +4389,8 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     FROST (the ``cudnn_oss`` benchmark lane, the FROST suites): ours lead
     everywhere. An empty proposal list stays empty — nothing to place."""
     ours = recommend(kind, facts, offered)
-    if not ours:
+    if not ours or facts.batch_invariant:
+        # A BATCH_INVARIANT graph has no backend competitor to place against.
         return ours
     from cudnn.engines.heuristics import BACKEND, LAST_RESORT
     from cudnn.engines.manifest import opt_in_engines_enabled

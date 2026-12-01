@@ -613,6 +613,21 @@ class TemplateParams:
     # tile fits beside neither that storage nor the D128 template's, D128_NOT_SERVED); validate_params refuses the rest.
     has_bias: bool = False
     bias_fp32: bool = False
+    # The batch-invariant class (the BATCH_INVARIANT numerical note), appended so every earlier specialization keeps
+    # its defaults. A row's bits then depend only on its own Q, K, V, position and the class: absolute 64-key tiles,
+    # explicitly rounded exponents and sums, a per-tile row-sum tree, and an ordered merge of absolute BI_CHUNK_TILES
+    # chunks (bi_chunk_tiles). D512/D576 storage has no room for the merged accumulator, so its class folds every tile
+    # into one chunk. Positive scale only; score-scale overflow is outside the class.
+    batch_invariant: bool = False
+
+
+# Tiles per merged chunk of the batch-invariant class: 512 keys.
+BI_CHUNK_TILES = 8
+
+
+def bi_chunk_tiles(params) -> int:
+    """Tiles per merged chunk of a batch-invariant specialization; 0 folds the whole row as one chunk."""
+    return BI_CHUNK_TILES if params.head_tile <= 256 else 0
 
 
 # The ports of ``TemplateParams.thd_origins``, in order.
@@ -723,6 +738,11 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError(f"{name} additive bias binds through the python dense frame, which has no claim counter; a bias plan keeps the static schedules")
     if type(params.split_kv) is not int or not 1 <= params.split_kv <= 65535:
         raise ValueError("SM90 split_kv must be an integer in [1, 65535]")
+    if params.batch_invariant:
+        if flavor != D512_FLAVOR:
+            raise ValueError(f"{name} has no batch-invariant class; the three-warpgroup body serves it")
+        if params.scale_mode != SCALE_POSITIVE or params.has_bias or params.split_kv != 1:
+            raise ValueError(f"{name} batch-invariant class requires a positive scale, no bias and split_kv 1")
     if params.thd_varlen and params.split_kv > 1 and not params.page_size:
         raise ValueError("SM90 THD split-KV requires paged KV")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
