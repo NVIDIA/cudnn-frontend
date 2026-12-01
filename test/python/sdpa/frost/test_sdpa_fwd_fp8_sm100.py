@@ -2576,7 +2576,7 @@ class TestNativeFp8Decode:
     test_d64_public_choice = staticmethod(_decode.test_d64_swap_ab_public_choice)
     test_d64_knob_declines = staticmethod(_decode.test_d64_swap_ab_declines_unsupported)
 
-    test_packed_g3_decline = staticmethod(_decode.test_native_fp8_decode_keeps_packed_g3_decline)
+    test_whole_group_pack = staticmethod(_decode.test_native_fp8_whole_group_pack)
     test_optional_outputs = staticmethod(_decode.test_native_fp8_decode_optional_outputs)
     test_direct_partial_log_base = staticmethod(_decode.test_native_fp8_decode_direct_partial_log_base)
     test_score_release = staticmethod(_decode.test_native_fp8_decode_score_release)
@@ -2588,6 +2588,7 @@ class TestNativeFp8DecodeDeterminism:
     from sdpa.frost import native_fp8_decode_determinism as _decode
 
     test_replay_batch = staticmethod(_decode.test_replay_batch)
+    test_whole_group_replay_batch = staticmethod(_decode.test_whole_group_replay_batch)
     test_golden = staticmethod(_decode.test_golden)
     test_warm_refill = staticmethod(_decode.test_warm_refill)
 

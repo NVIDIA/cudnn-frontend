@@ -380,7 +380,7 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         QH_PER_KH=int(params.qh_per_kh),
         # Partial PackGQA is wired in the f16/bf16 d128 kernel; the fp8 / mxfp8
         # siblings pack HEADS_PER_TILE = QH_PER_KH and keep the full-ratio contract.
-        PACK_G=_pack_g(params, CfgD128.TILE_M, partial=not fp8),
+        PACK_G=_pack_g(params, CfgD128.TILE_M, partial=not fp8, requires_divisible=not fp8),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         # f16 / bf16 register split: 8 more per lane to the MMA / TMA / scheduler warpgroup, taken from the two
@@ -518,7 +518,7 @@ def make_cfg_d64(params: TemplateParams) -> Tuple[CfgD64, TmaIters]:
         # pack_gqa_partial_d_shapes, so only a group that FULLY divides TILE_M
         # is admitted here. _pack_g raises on a group the gate would not pass,
         # which is the check this used to open-code after _validate_cfg_d64.
-        PACK_G=_pack_g(params, CfgD64.TILE_M, partial=False),
+        PACK_G=_pack_g(params, CfgD64.TILE_M, partial=False, requires_divisible=False),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
     )
