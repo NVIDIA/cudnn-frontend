@@ -557,7 +557,7 @@ instead of silently degrading FlashInfer to its fallback path.
 | does the native SDPA binder honor a packed-split / stride contract? | `cudnn._pybind_module._SdpaThdBinder.supports_stats_stride_override`, `.supports_nonpaged_packed_split`, `.supports_paged_split_sink`, ... (static read-only properties, `True`) | `"<cap>" in cudnn.sdpa_capabilities()` -- the frozenset of every `supports_<cap>` flag the build provides; append-only, never renamed |
 | which engine serves the selected plan? | `graph.selected_engine` (`None` = the cuDNN backend; else `.name`) | the same property, documented: `.name` is the engine's manifest name, a stable identifier (`sdpa_fwd_prefill_sm100` / `sdpa_fwd_prefill_sm107` / `sdpa_fwd_prefill_sm120`, ...; manifest names and slots are append-only) |
 | can the cuDNN backend still serve this graph? | `graph.backend_plan_entries()` after `create_execution_plans` (`[]` = declined, guarded or not installed) | the same method, documented above |
-| can the FROST engines run on this install, for this GPU? | `cudnn.frost.buffers.cutedsl_state()` / `cutedsl_too_old(version)` / `CUTEDSL_MIN_VERSION` -- the version half only | `cudnn.frost.cutedsl_runtime_available(device_cc=None)`: the version half, plus -- given a `(major, minor)` cc -- the target half (`cutedsl_arch_requirement_error`). **The floor is 4.7.0 everywhere and 4.8.0 on cc 10.7** (the first public wheel whose `Arch` knows `sm_107a`), and a part below cc 8.0 has no target in any DSL (its `Arch` starts at `sm_80`): a device-blind probe on a cc 10.7 part with a 4.7.x DSL says True while every FROST row declines, so pass the GPU you route to |
+| can the FROST engines run on this install, for this GPU? | `cudnn.frost.buffers.cutedsl_state()` / `cutedsl_too_old(version)` / `CUTEDSL_MIN_VERSION` -- the version half only | `cudnn.frost.cutedsl_runtime_available(device_cc=None)`: the version half, plus -- given a `(major, minor)` cc -- the target half (`cutedsl_arch_requirement_error`). **The version floor is 4.8.0; on cc 10.7 the DSL's `Arch` must also know `sm_107a`**, and a part below cc 8.0 has no target in any DSL (its `Arch` starts at `sm_80`): a device-blind probe on a cc 10.7 part with a DSL lacking `sm_107a` says True while every FROST row declines, so pass the GPU you route to |
 | the cuDNN dtype of a torch dtype | `cudnn.datatypes._torch_to_cudnn_data_type(dtype)` | `cudnn.datatypes.torch_to_cudnn_data_type(dtype)` (the private name is an alias of it) |
 | the unified attention implementation, the graph helpers, the caller hints | `cudnn.attention_implementation.UNIFIED`, `cudnn.graph_cache(key_fn=)`, `cudnn.jit(heur_modes=)`, `cudnn.graph(handle, **graph_kwargs)`, `cudnn.pygraph(is_override_shape_enabled=, is_cuda_graph_replay_expected=)` | already public; listed so the pin covers them |
 
@@ -688,11 +688,12 @@ records as `FROST_SOURCE_DIGEST`, joined with the function's name and its
 arguments, which pin shapes, strides and flags the way the params pin dtypes
 and masks (SDPA + GEMM suites: 5867 tests, 53:06 cold, 2:53 warm). An
 argument that is not a plain value (a tensor, a device, a stream) makes the
-key None and the call compiles as before. The GDN/GDP warmup forwards and GDN2/KDA uncut and piece-chain forwards
+key None and the call compiles as before. The linear-attention hosts the FROST engines build (GDN/GDP/Mamba-2 warmup,
+GDN2/KDA uncut and every family's piece-chain hosts: forward, backward and summary)
 also use this cache, with their existing static specialization tuples as keys.
 Those tuples include dtype, rank/layout specialization, device, schedule and
-gate/state flags; packed token totals remain dynamic. Other linear-attention
-compilers and the SDPA adapters'
+gate/state flags; packed token totals remain dynamic. The stand-alone linear-attention
+`chunk_*` launchers and the SDPA adapters'
 helper kernels in `api_dsl` still compile without persistent artifacts. A
 hit is the same object a miss produced, so the reloaded kernel is called
 exactly as the in-process one.
@@ -888,8 +889,9 @@ plan from C++ is a separate problem: the engine's host logic is Python.
   rejection the *backend* alone would raise — version or arch gate — surfaces
   at `plan()` instead, and only if no python engine proposes a plan), conditional outputs return
   `None`, torch dtypes/`torch.Size` accepted, ragged (THD) offsets and
-  multipliers on outputs, serialize/deserialize passthrough, plan queries
-  delegate to the lowered graph.
+  multipliers on outputs, serialize/deserialize passthrough; the backend-only
+  queries `get_engine_count()` / `get_knobs_for_engine()` are explicit methods
+  that lower the graph.
 
 ## Naming
 
@@ -959,17 +961,17 @@ accepts legal execution-time Stats stride overrides, including changes to the
 head stride of packed HN Stats. It does not permit changing the packing, dtype,
 or storage capacity, or bypass the plan's ragged-offset and override bounds.
 
-The declaration covers admitted override-enabled FP16/BF16 THD plans
-with packed HN Stats through the prepared THD binder on qualified SM100/SM103
-devices, plus qualified SM107 and SM120 (cc 12.0) half THD plans.
-SM121 remains unqualified. The note follows the admitted graph/config and the
-prepared binder, including the new explicit implementation owners; it does not
-apply to every plan on those architectures.
-This includes the explicit D256 lookahead engine and eligible legacy
-half engines. Dense, token-major/padded Stats, no-Stats, override-disabled,
-quantized and ragged-Q dense-decode plans do not declare it. D256 swap-AB does
-not serve THD. Backend plans retain their existing notes and do not inherit this
-frontend declaration. `RUNTIME_COMPILATION` remains present on FROST plans.
+Each forward implementation declares whether it can bind a runtime head stride.
+The declaration applies on every device that admits the selected implementation.
+For the half-precision prepared THD binder, the graph must enable shape overrides
+and declare packed head-major FP32 Stats. The selected configuration must use
+that binder, and the installed extension must support the override. Half Q/O plans that
+admit FP8 K/V use the same FP32 Stats binder. Both note
+queries and graph-plan lowering use the same implementation declaration.
+
+For example, the SM120 general half, D256 all-compute and D512 paired
+implementations can advertise the note on both RTX 5080 and GB10. Dense decode,
+quantized, token-major and padded Stats plans keep their existing stride contract.
 
 Callers should use the selected plan's note to choose direct HN execution or
 retain their existing NH fallback. Do not infer support from the engine name or
@@ -977,6 +979,13 @@ from FROST membership. Selecting/deselecting behavior notes uses the same
 per-plan declaration, but integrations should not filter the candidate pool just
 to choose a Stats layout. Consumers of this new enum must require an FE release
 that supplies it.
+
+If direct HN with a changing head stride is mandatory, call
+`graph.select_behavior_notes([cudnn.behavior_note.SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE])`
+between `create_execution_plans()` and `build_plans()`. This keeps the heuristic
+order among matching plans. The build fails if none qualify. Callers that can
+stage through NH can keep the full candidate list and cache the final plan's
+layout choice when they prepare it.
 
 The note has frontend-only integer value **1000**, in the band starting at
 `FRONTEND_BEHAVIOR_NOTE_BASE`; existing values 0–5 are unchanged. It serializes

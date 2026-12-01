@@ -97,13 +97,22 @@ class PlanConfig:
     mode: Any = None
 
 
+def require_stream(stream: Any, owner: str) -> int:
+    """``ExecutionContext.stream`` as the int a launch takes. The graph always resolves one; a None
+    here is a caller that bypassed it, refused rather than launched on stream 0."""
+    if stream is None:
+        raise ValueError(f"{owner}: no launch stream; pass the graph's ExecutionContext.stream (a concrete CUDA stream handle)")
+    return int(stream)
+
+
 class ExecutionContext(NamedTuple):
     """Runtime context passed to a compiled plan at execute time.
 
     Everything an engine may need is explicit here — no engine should reach
     into private graph state, hard-code a stream, or allocate hidden workspace.
-    ``stream`` is resolved from the handle when available (classic
-    ``cudnn.set_stream(handle, ...)`` semantics).
+    The graph always passes a concrete ``stream``: the handle's (classic
+    ``cudnn.set_stream(handle, ...)`` semantics), else the caller's current
+    torch stream on the plan's device (0 when torch is not loaded).
 
     A ``NamedTuple`` (not a frozen dataclass): both immutable, but built on every
     execute, where the NamedTuple is ~220 ns/execute cheaper.
@@ -186,6 +195,12 @@ class VariantPack:
         """``(ok, slot)`` over every filled operand: the innermost size>1 dim
         must be stride-1. Padded or permuted outer strides pass."""
         ok, offender = self.native.all_dense_layout()
+        return ok, (int(offender) if offender else -1)
+
+    def all_tma_layout(self):
+        """``(ok, slot)`` over every filled operand of rank 3 or more: a 16-byte
+        aligned base and 16-byte-multiple outer strides (TMA's descriptor rule)."""
+        ok, offender = self.native.all_tma_layout()
         return ok, (int(offender) if offender else -1)
 
     @property

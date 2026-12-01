@@ -19,8 +19,9 @@ heads, dim]`` tensors plus ``cu_seqlens`` sequence boundaries.
 The op is a thin adapter over the graph API; forward
 and backward execute cached single-node ``GDN`` / ``GDN_BWD`` pygraphs.
 Engine selection happens at graph planning time over the manifest's python
-engines, ``GdnFrostEngine`` (default on SM100/SM103) with ``GdnCuTileEngine``
-as the fallback everywhere else. Registered through
+engines, ``GdnFrostEngine`` (default on SM100/SM103), ``GdnHopperCudaEngine``
+(default on SM90, ranked first there by ``gdn_heuristics``) and
+``GdnCuTileEngine`` as the fallback everywhere else. Registered through
 ``torch.library.custom_op`` so it composes with autograd, ``torch.compile``,
 and DDP.
 
@@ -33,16 +34,20 @@ from typing import Dict, Optional, Tuple
 
 import torch
 import cudnn
+from cudnn.cpp_launcher import cpp_launched
 
 from .common import (
     check_composed_state,
     check_composed_summaries,
     check_context,
+    eager_backward,
+    eager_dispatch,
     execute_graph,
     make_execution_resources,
     make_summary_cache_key,
     select_plan,
     summary_backward,
+    summary_dispatch,
     summary_setup_context,
     torch_dtype_to_cudnn,
 )
@@ -346,6 +351,7 @@ def build_fprop_graph(
 # ---------------------------------------------------------------------------
 
 
+@cpp_launched
 def run_gdn_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -678,7 +684,9 @@ def gdn_fwd_overwrite_state(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """GDN forward whose final state overwrites ``initial_state``, the rows ``state_indices`` names when that int32 or int64 ``[N]``
     table addresses a state pool.  The engine runs the chain or the uncut schedule and
-    never the split-K cut, so the state a sequence reads at its first chunk is the one it writes at its last.  Inference
+    never the split-K cut, so the state a sequence reads at its first chunk is the one it writes at its last (a prefill
+    kernel built with its levelled plan may run a tile as two work items, the second handed out behind the first one's
+    store of that state: see ``gated_delta_net``).  Inference
     only: a mutating op registers no autograd formula.  Returns ``(o, state_checkpoints)``."""
     o, _, state_checkpoints, _, _ = run_gdn_fwd(
         q=q,
@@ -958,8 +966,8 @@ def build_bprop_graph(
 # ---------------------------------------------------------------------------
 
 
-@torch.library.custom_op("cudnn::gated_delta_net_bwd", mutates_args=())
-def gdn_bwd(
+@cpp_launched
+def run_gdn_bwd(
     dO: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1192,6 +1200,9 @@ def gdn_bwd(
     return dq, dk, dv, dg, dbeta, dstate0, d_a_log, d_dt_bias
 
 
+gdn_bwd = torch.library.custom_op("cudnn::gated_delta_net_bwd", run_gdn_bwd, mutates_args=())
+
+
 @gdn_bwd.register_fake
 def gdn_bwd_fake(
     dO,
@@ -1311,7 +1322,7 @@ def gdn_setup_context(ctx, inputs, output):
     ctx.mark_non_differentiable(output[2], output[3], output[4])
 
 
-def gdn_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, d_context):
+def gdn_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, d_context, bwd=None):
     # Non-reentrant activation checkpointing permits each saved-tensor unpack
     # hook to run only once.  Keep the returned tuple and slice that tuple;
     # reading ``ctx.saved_tensors`` again would trigger a second unpack.
@@ -1331,7 +1342,7 @@ def gdn_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, 
     if dO is None:
         dO = torch.zeros(q.shape[0], max(q.shape[1], v.shape[1]), v.shape[2], dtype=q.dtype, device=q.device)
     dstate_in = dFinal if (dFinal is not None and dFinal.numel() > 0) else None
-    dq, dk, dv, dg, dbeta, dstate0, d_a_log, d_dt_bias = torch.ops.cudnn.gated_delta_net_bwd(
+    dq, dk, dv, dg, dbeta, dstate0, d_a_log, d_dt_bias = (bwd or torch.ops.cudnn.gated_delta_net_bwd)(
         dO,
         q,
         k,
@@ -1391,6 +1402,57 @@ torch.library.register_autograd(
     gdn_backward,
     setup_context=gdn_setup_context,
 )
+
+
+# ---------------------------------------------------------------------------
+# Eager path: the forward op and its autograd formula without the custom op's dispatch
+# ---------------------------------------------------------------------------
+
+FWD_ARGS = (
+    "q",
+    "k",
+    "v",
+    "g",
+    "beta",
+    "cu_seqlens",
+    "scale",
+    "initial_state",
+    "output_final_state",
+    "use_qk_l2norm_in_kernel",
+    "batch_invariant",
+    "use_beta_sigmoid_in_kernel",
+    "allow_neg_eigval",
+    "safe_gate",
+    "gate_domain",
+    "a_log",
+    "dt_bias",
+    "checkpoint_every_n_tokens",
+    "checkpoint_dtype",
+    "plan_name",
+    "preceding_state_update",
+    "preceding_transition",
+    "context",
+    "checkpoint_after_block",
+    "output_context",
+)
+
+
+class EagerGdn(torch.autograd.Function):
+    """``cudnn::gated_delta_net_fwd`` with its registered autograd formula (:func:`gdn_setup_context`,
+    :func:`gdn_backward`), applied directly."""
+
+    @staticmethod
+    def forward(*args):
+        return run_gdn_fwd(**dict(zip(FWD_ARGS, args)))
+
+    setup_context = staticmethod(gdn_setup_context)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        # create_graph=True runs the backward with grad on: keep the op, whose missing double-backward formula raises when
+        # differentiated (the eager body's outputs would silently carry no graph); a profile names the op's range, and a
+        # trace or mode that started after the forward has to see the op
+        return gdn_backward(ctx, *grads, bwd=run_gdn_bwd if eager_backward(grads) else None)
 
 
 # ---------------------------------------------------------------------------
@@ -1470,8 +1532,22 @@ def gated_delta_net(
             into the ``initial_state`` buffer, which is required and
             returned as the final state; the engine runs the chain or the
             uncut schedule and never the split-K cut, so the aliasing is
-            race-free.  Inference only: the in-place op has no autograd
-            formula.
+            race-free.  A prefill kernel built with its levelled plan may
+            run a (sequence, head) tile as two work items on two thread
+            blocks: the second starts from the state the first stored in
+            this buffer and is handed out only behind that store, so the
+            output and the final state stay the uncut schedule's.  A batch
+            whose sequences do not all have the chunk count its token rows
+            give them (the rows shared out evenly to the sequences), or
+            whose ``state_indices`` name one row twice, keeps the uncut
+            schedule.  A last chunk that is not full counts as a chunk, so
+            sequences that end in a partial chunk are levelled as
+            sequences of full chunks are.  Where the engine would otherwise
+            run a batch's last partial wave as a chain of pieces, whose
+            output and final state differ from the uncut schedule's inside
+            the op's tolerance, a levelled plan runs the whole batch and
+            returns the uncut schedule's.
+            Inference only: the in-place op has no autograd formula.
         use_beta_sigmoid_in_kernel: apply ``sigmoid(beta)`` inside the kernel.
         allow_neg_eigval: scale the fused beta sigmoid by 2, so the delta-rule
             operator ``I - beta k k^T`` can reach negative eigenvalues
@@ -1586,7 +1662,7 @@ def gated_delta_net(
         )
         final_state = initial_state if (output_final_state or overwrite_initial_state) else initial_state.new_empty(0)
     else:
-        o, final_state, state_checkpoints, composed_initial_state, context_out = torch.ops.cudnn.gated_delta_net_fwd(
+        args = (
             q,
             k,
             v,
@@ -1594,25 +1670,32 @@ def gated_delta_net(
             beta,
             cu_seqlens,
             float(scale),
-            initial_state=initial_state,
-            output_final_state=bool(output_final_state),
-            use_qk_l2norm_in_kernel=bool(use_qk_l2norm_in_kernel),
-            batch_invariant=bool(batch_invariant),
-            use_beta_sigmoid_in_kernel=bool(use_beta_sigmoid_in_kernel),
-            allow_neg_eigval=bool(allow_neg_eigval),
-            safe_gate=bool(safe_gate),
-            gate_domain=str(gate_domain),
-            a_log=a_log,
-            dt_bias=dt_bias,
-            checkpoint_every_n_tokens=int(checkpoint_every_n_tokens),
-            checkpoint_dtype=checkpoint_dtype,
-            plan_name=plan_name,
-            preceding_state_update=preceding_state_update,
-            preceding_transition=preceding_transition,
-            context=context,
-            checkpoint_after_block=bool(checkpoint_after_block),
-            output_context=bool(output_context),
+            initial_state,
+            bool(output_final_state),
+            bool(use_qk_l2norm_in_kernel),
+            bool(batch_invariant),
+            bool(use_beta_sigmoid_in_kernel),
+            bool(allow_neg_eigval),
+            bool(safe_gate),
+            str(gate_domain),
+            a_log,
+            dt_bias,
+            int(checkpoint_every_n_tokens),
+            checkpoint_dtype,
+            plan_name,
+            preceding_state_update,
+            preceding_transition,
+            context,
+            bool(checkpoint_after_block),
+            bool(output_context),
         )
+        if not eager_dispatch(args):
+            outputs = torch.ops.cudnn.gated_delta_net_fwd(*args)
+        elif torch.is_grad_enabled() and any(a.requires_grad for a in args if isinstance(a, torch.Tensor)):
+            outputs = EagerGdn.apply(*args)
+        else:
+            outputs = run_gdn_fwd(**dict(zip(FWD_ARGS, args)))
+        o, final_state, state_checkpoints, composed_initial_state, context_out = outputs
         if preceding_state_update is not None:
             if output_context:
                 return o, final_state, state_checkpoints, composed_initial_state, context_out
@@ -1709,8 +1792,8 @@ def build_gdn_summary_graph(
 # ---------------------------------------------------------------------------
 
 
-@torch.library.custom_op("cudnn::gated_delta_net_summary", mutates_args=())
-def gdn_summary(
+@cpp_launched
+def run_gdn_summary(
     k: torch.Tensor,
     v: torch.Tensor,
     g: torch.Tensor,
@@ -1861,6 +1944,9 @@ def gdn_summary(
     return final_state, transition, context
 
 
+gdn_summary = torch.library.custom_op("cudnn::gated_delta_net_summary", run_gdn_summary, mutates_args=())
+
+
 @gdn_summary.register_fake
 def gdn_summary_fake(
     k,
@@ -1996,8 +2082,8 @@ def build_gdn_summary_bwd_graph(
 # ---------------------------------------------------------------------------
 
 
-@torch.library.custom_op("cudnn::gated_delta_net_summary_bwd", mutates_args=())
-def gdn_summary_bwd(
+@cpp_launched
+def run_gdn_summary_bwd(
     dO: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2164,6 +2250,9 @@ def gdn_summary_bwd(
     return d_initial_state, transition, context
 
 
+gdn_summary_bwd = torch.library.custom_op("cudnn::gated_delta_net_summary_bwd", run_gdn_summary_bwd, mutates_args=())
+
+
 @gdn_summary_bwd.register_fake
 def gdn_summary_bwd_fake(
     dO,
@@ -2268,7 +2357,9 @@ def gated_delta_net_summary(
     """
     if k.dim() != 3:
         raise ValueError("expected THD [total_tokens, heads, dim] tensors")
-    final_state, transition, context = torch.ops.cudnn.gated_delta_net_summary(
+    final_state, transition, context = summary_dispatch(
+        torch.ops.cudnn.gated_delta_net_summary,
+        run_gdn_summary,
         k,
         v,
         g,
@@ -2338,7 +2429,9 @@ def gated_delta_net_summary_bwd(
         raise ValueError("expected THD [total_tokens, heads, dim] tensors")
     if scale is None:
         scale = 1.0 / math.sqrt(q.shape[-1])
-    d_initial_state, transition, context = torch.ops.cudnn.gated_delta_net_summary_bwd(
+    d_initial_state, transition, context = summary_dispatch(
+        torch.ops.cudnn.gated_delta_net_summary_bwd,
+        run_gdn_summary_bwd,
         dO,
         q,
         k,

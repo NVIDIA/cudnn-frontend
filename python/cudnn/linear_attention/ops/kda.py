@@ -37,16 +37,20 @@ from typing import Dict, Optional, Tuple
 
 import torch
 import cudnn
+from cudnn.cpp_launcher import cpp_launched
 
 from .common import (
     check_composed_state,
     check_composed_summaries,
     check_context,
+    eager_backward,
+    eager_dispatch,
     execute_graph,
     make_execution_resources,
     make_summary_cache_key,
     select_plan,
     summary_backward,
+    summary_dispatch,
     summary_setup_context,
     torch_dtype_to_cudnn,
 )
@@ -357,6 +361,7 @@ def build_fprop_graph(
 # ---------------------------------------------------------------------------
 
 
+@cpp_launched
 def run_kda_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -975,8 +980,8 @@ def build_bprop_graph(
 # ---------------------------------------------------------------------------
 
 
-@torch.library.custom_op("cudnn::kimi_delta_attention_bwd", mutates_args=())
-def kda_bwd(
+@cpp_launched
+def run_kda_bwd(
     dO: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1219,6 +1224,9 @@ def kda_bwd(
     return dq, dk, dv, dg, dbeta, dstate0, d_a_log, d_dt_bias
 
 
+kda_bwd = torch.library.custom_op("cudnn::kimi_delta_attention_bwd", run_kda_bwd, mutates_args=())
+
+
 @kda_bwd.register_fake
 def kda_bwd_fake(
     dO,
@@ -1342,8 +1350,8 @@ def kda_setup_context(ctx, inputs, output):
     ctx.mark_non_differentiable(output[2], output[3], output[4])
 
 
-def kda_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, d_context):
-    """Apply the registered first-order KDA backward formula."""
+def kda_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, d_context, bwd=None):
+    """Apply the registered first-order KDA backward formula; ``bwd`` replaces the raw backward op (the eager path)."""
     # Non-reentrant activation checkpointing allows one saved-tensor unpack.
     saved_tensors = ctx.saved_tensors
     if ctx.checkpoint_reuse:
@@ -1361,7 +1369,7 @@ def kda_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, 
     if dO is None:
         dO = torch.zeros(q.shape[0], max(q.shape[1], v.shape[1]), v.shape[2], dtype=q.dtype, device=q.device)
     dstate_in = dFinal if (dFinal is not None and dFinal.numel() > 0) else None
-    dq, dk, dv, dg, dbeta, dstate0, d_a_log, d_dt_bias = torch.ops.cudnn.kimi_delta_attention_bwd(
+    dq, dk, dv, dg, dbeta, dstate0, d_a_log, d_dt_bias = (bwd or torch.ops.cudnn.kimi_delta_attention_bwd)(
         dO,
         q,
         k,
@@ -1425,6 +1433,57 @@ torch.library.register_autograd(
 
 
 # ---------------------------------------------------------------------------
+# Eager path: the forward op and its autograd formula without the custom op's dispatch
+# ---------------------------------------------------------------------------
+
+FWD_ARGS = (
+    "q",
+    "k",
+    "v",
+    "g",
+    "beta",
+    "cu_seqlens",
+    "scale",
+    "initial_state",
+    "output_final_state",
+    "use_qk_l2norm_in_kernel",
+    "batch_invariant",
+    "use_beta_sigmoid_in_kernel",
+    "allow_neg_eigval",
+    "safe_gate",
+    "gate_lower_bound",
+    "gate_domain",
+    "a_log",
+    "dt_bias",
+    "checkpoint_every_n_tokens",
+    "checkpoint_dtype",
+    "plan_name",
+    "preceding_state_update",
+    "preceding_transition",
+    "checkpoint_after_block",
+    "output_context",
+)
+
+
+class EagerKda(torch.autograd.Function):
+    """``cudnn::kimi_delta_attention_fwd`` with its registered autograd formula (:func:`kda_setup_context`,
+    :func:`kda_backward`), applied directly."""
+
+    @staticmethod
+    def forward(*args):
+        return run_kda_fwd(**dict(zip(FWD_ARGS, args)))
+
+    setup_context = staticmethod(kda_setup_context)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        # create_graph=True runs the backward with grad on: keep the op, whose missing double-backward formula raises when
+        # differentiated (the eager body's outputs would silently carry no graph); a profile names the op's range, and a
+        # trace or mode that started after the forward has to see the op
+        return kda_backward(ctx, *grads, bwd=run_kda_bwd if eager_backward(grads) else None)
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -1484,6 +1543,13 @@ def kimi_delta_attention(
     records and round only after the FP32 residual subtraction. This does not
     upgrade the MMA operands, chunk inverse, or checkpoint storage to FP32;
     FP16 retains the existing packed residual arithmetic.
+
+    The SM90 ``kda_hopper_cuda`` backward preserves ``P = Q_g^T dO`` in FP32
+    through its addition into the FP32 recurrent state gradient. Its BF16
+    Tensor Core inputs and other BF16 intermediates are unchanged. Relative
+    to BF16 P storage, the backward workspace grows by 32 KiB per allocated
+    64-token chunk slot per head; query the plan's workspace size when reusing
+    caller-owned storage.
 
     Args:
         g: per-key-channel decay: log-space by default (``alpha = exp(g) in
@@ -1629,7 +1695,7 @@ def kimi_delta_attention(
         )
         final_state = initial_state if (output_final_state or overwrite_initial_state) else initial_state.new_empty(0)
     else:
-        o, final_state, state_checkpoints, composed_initial_state, context_out = torch.ops.cudnn.kimi_delta_attention_fwd(
+        args = (
             q,
             k,
             v,
@@ -1637,25 +1703,32 @@ def kimi_delta_attention(
             beta,
             cu_seqlens,
             float(scale),
-            initial_state=initial_state,
-            output_final_state=bool(output_final_state),
-            use_qk_l2norm_in_kernel=bool(use_qk_l2norm_in_kernel),
-            batch_invariant=bool(batch_invariant),
-            use_beta_sigmoid_in_kernel=bool(use_beta_sigmoid_in_kernel),
-            allow_neg_eigval=bool(allow_neg_eigval),
-            safe_gate=bool(safe_gate),
-            gate_lower_bound=float(gate_lower_bound) if gate_lower_bound is not None else None,
-            gate_domain=str(gate_domain),
-            a_log=a_log,
-            dt_bias=dt_bias,
-            checkpoint_every_n_tokens=int(checkpoint_every_n_tokens),
-            checkpoint_dtype=checkpoint_dtype,
-            plan_name=plan_name,
-            preceding_state_update=preceding_state_update,
-            preceding_transition=preceding_transition,
-            checkpoint_after_block=bool(checkpoint_after_block),
-            output_context=bool(output_context),
+            initial_state,
+            bool(output_final_state),
+            bool(use_qk_l2norm_in_kernel),
+            bool(batch_invariant),
+            bool(use_beta_sigmoid_in_kernel),
+            bool(allow_neg_eigval),
+            bool(safe_gate),
+            float(gate_lower_bound) if gate_lower_bound is not None else None,
+            str(gate_domain),
+            a_log,
+            dt_bias,
+            int(checkpoint_every_n_tokens),
+            checkpoint_dtype,
+            plan_name,
+            preceding_state_update,
+            preceding_transition,
+            bool(checkpoint_after_block),
+            bool(output_context),
         )
+        if not eager_dispatch(args):
+            outputs = torch.ops.cudnn.kimi_delta_attention_fwd(*args)
+        elif torch.is_grad_enabled() and any(a.requires_grad for a in args if isinstance(a, torch.Tensor)):
+            outputs = EagerKda.apply(*args)
+        else:
+            outputs = run_kda_fwd(**dict(zip(FWD_ARGS, args)))
+        o, final_state, state_checkpoints, composed_initial_state, context_out = outputs
         if preceding_state_update is not None:
             if output_context:
                 return o, final_state, state_checkpoints, composed_initial_state, context_out
@@ -1753,8 +1826,8 @@ def build_kda_summary_graph(
 # ---------------------------------------------------------------------------
 
 
-@torch.library.custom_op("cudnn::kimi_delta_attention_summary", mutates_args=())
-def kda_summary(
+@cpp_launched
+def run_kda_summary(
     k: torch.Tensor,
     v: torch.Tensor,
     g: torch.Tensor,
@@ -1902,6 +1975,9 @@ def kda_summary(
     return final_state, transition
 
 
+kda_summary = torch.library.custom_op("cudnn::kimi_delta_attention_summary", run_kda_summary, mutates_args=())
+
+
 @kda_summary.register_fake
 def kda_summary_fake(
     k,
@@ -2038,8 +2114,8 @@ def build_kda_summary_bwd_graph(
 # ---------------------------------------------------------------------------
 
 
-@torch.library.custom_op("cudnn::kimi_delta_attention_summary_bwd", mutates_args=())
-def kda_summary_bwd(
+@cpp_launched
+def run_kda_summary_bwd(
     dO: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2209,6 +2285,9 @@ def kda_summary_bwd(
     return d_initial_state, transition, context
 
 
+kda_summary_bwd = torch.library.custom_op("cudnn::kimi_delta_attention_summary_bwd", run_kda_summary_bwd, mutates_args=())
+
+
 @kda_summary_bwd.register_fake
 def kda_summary_bwd_fake(
     dO,
@@ -2304,9 +2383,32 @@ def kimi_delta_attention_summary(
     semantics match :func:`kimi_delta_attention` (k ``[total_tokens, HK, K]``, v ``[total_tokens, HV, V]``, g
     ``[total_tokens, HO, K]`` per-key-channel log decay, beta ``[total_tokens, HO]``, cu_seqlens ``[N+1]``); ``initial_state`` is float32.
 
+    For composition, request H with ``initial_state=None``; a seeded H already
+    includes its boundary state's contribution.
+
     FROST BF16 H/M projection accumulators, residual subtraction and beta
     multiplication remain FP32 until the Y operand is rounded to BF16. MMA
     operands and the chunk inverse are not upgraded; FP16 arithmetic is unchanged.
+
+    On SM90, ``kda_summary_hopper_cuda`` computes H and M directly with FP32
+    state operands and accumulation; M never reads V or ``initial_state``.
+    Do not extract M by subtracting two ordinary KDA forwards: their BF16
+    state MMA operands make that subtraction inaccurate. The SM90 summary
+    accepts BF16 k/v, FP32 log gates, activated FP32 beta and FP32 state,
+    equal head counts and K=V=128. Normalize k and activate gates/beta before
+    calling; in-kernel normalization, safe gate and beta sigmoid are not
+    supported on this route. INT32/INT64 packed offsets and nonnegative
+    outer strides with a unit innermost stride are supported, including empty
+    sequences. Outputs must not overlap inputs or each other. No workspace is
+    needed by the engine; compilation occurs when the graph plan is built.
+    The engine stages 16 tokens of keys and decay factors in shared memory
+    for 16 state rows, preserving direct FP32 recurrence order without a
+    global scratch buffer. This is not a tensor-core apply kernel. Warm the
+    public op before CUDA Graph capture.
+    The public wrapper allocates outputs; the graph engine only writes caller
+    buffers, on the handle's execution stream. Keep all bindings alive until
+    that stream finishes. Execute-time shape changes are rejected; offset
+    values may change in-place between replays within the declared capacity.
 
     Args:
         use_beta_sigmoid_in_kernel: apply ``sigmoid(beta)`` in the kernel; ``beta`` then holds raw logits.
@@ -2315,11 +2417,13 @@ def kimi_delta_attention_summary(
         gate_lower_bound: safe-gate lower bound in log space (default -5.0).
         gate_domain: ``"log"`` (``g = ln(alpha)``) or ``"linear"`` (``g = alpha in (0, 1]^K``, 1e-10 floor, ``dG`` with respect
             to ``alpha``); not with ``safe_gate``.
-        plan_name: pin one execution plan by name (e.g. ``kda_summary_frost``).
+        plan_name: pin one execution plan by name (e.g. ``kda_summary_frost`` or ``kda_summary_hopper_cuda``).
     """
     if k.dim() != 3:
         raise ValueError("expected THD [total_tokens, heads, dim] tensors")
-    final_state, transition = torch.ops.cudnn.kimi_delta_attention_summary(
+    final_state, transition = summary_dispatch(
+        torch.ops.cudnn.kimi_delta_attention_summary,
+        run_kda_summary,
         k,
         v,
         g,
@@ -2374,6 +2478,28 @@ def kimi_delta_attention_summary_bwd(
     ``[total_tokens, HO, K]``, beta ``[total_tokens, HO]``, dO ``[total_tokens, HO, V]`` in the io dtype, cu_seqlens
     ``[N+1]``); ``d_final_state`` is float32 ``[N, HO, V, K]``.
 
+    On SM90, ``kda_summary_hopper_cuda`` uses a direct FP32 reverse recurrence
+    with the same dtype, dimension, layout and activation restrictions as
+    :func:`kimi_delta_attention_summary`. Q and dO must be BF16. Its transition
+    is independent of Q, dO and ``d_final_state``; it represents the transpose
+    of the forward summary's transition (within FP32 rounding). This route
+    does not produce a backward context or state checkpoints. It computes
+    only the state-gradient summary, not dQ/dK/dV/dG/dBeta, and is not an
+    autograd implementation for the summary operation itself.
+
+    With ``output_transition=False``, an eligible SM90 graph automatically
+    prefers a state-only reverse summary for packed context-parallel callers
+    that already own the forward span transition. It accepts only BF16 K=V=128
+    inputs with equal head counts, int32 ``cu_seqlens``,
+    ``batch_invariant=True``, and no ``d_final_state``. The plan runs the same
+    chunk-parallel reverse scan as the ordinary Hopper KDA backward, so its G
+    output is bitwise equal to that backward's ``d_initial_state``; it does not
+    have the direct-FP32 summary's arithmetic. It stops before
+    dQ/dK/dV/dG/dBeta and omits the unused forward scan CTAs. Unsupported graphs
+    fall through to another G-only summary provider. The caller-owned workspace
+    is sized by ``graph.get_workspace_size()`` and may be large; the plan
+    allocates no hidden storage. A complete CUDA toolkit selected by
+    ``CUDA_HOME`` may be required.
     Args:
         scale: attention scale applied to ``q``; defaults to ``1 / sqrt(K)``.
         use_beta_sigmoid_in_kernel: apply ``sigmoid(beta)`` in the kernel; ``beta`` then holds raw logits.
@@ -2382,7 +2508,8 @@ def kimi_delta_attention_summary_bwd(
         gate_lower_bound: safe-gate lower bound in log space (default -5.0).
         gate_domain: ``"log"`` (``g = ln(alpha)``) or ``"linear"`` (``g = alpha in (0, 1]^K``, 1e-10 floor, ``dG`` with respect
             to ``alpha``); not with ``safe_gate``.
-        plan_name: pin one execution plan by name (e.g. ``kda_summary_frost``).
+        plan_name: optionally pin one execution plan for testing or tuning; normal calls should leave this unset so
+            unsupported state-only graphs can fall through to another summary provider.
         output_context: with ``output_transition``, also return the backward's context as a third value, for
             ``torch.ops.cudnn.kimi_delta_attention_bwd(..., context=context)``; prepared at ``checkpoint_every_n_tokens``, which must
             equal the backward's.
@@ -2391,7 +2518,9 @@ def kimi_delta_attention_summary_bwd(
         raise ValueError("expected THD [total_tokens, heads, dim] tensors")
     if scale is None:
         scale = 1.0 / math.sqrt(q.shape[-1])
-    d_initial_state, transition, context = torch.ops.cudnn.kimi_delta_attention_summary_bwd(
+    d_initial_state, transition, context = summary_dispatch(
+        torch.ops.cudnn.kimi_delta_attention_summary_bwd,
+        run_kda_summary_bwd,
         dO,
         q,
         k,
