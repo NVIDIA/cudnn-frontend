@@ -72,6 +72,9 @@ _TRAIN_KEY = (
     "deterministic_bwd",
 )
 _HALF = {"bfloat16": "bf16", "float16": "f16"}
+# Keys of the captured FP8 / MXFP8 / FP8-KV harness facts (``--fp8-facts``: one JSON line per row, {"key": [...], "facts": {...}}).
+_CAP_INF_KEY = _INF_KEY[:-1]
+_CAP_TR_KEY = ("model_name",) + _TRAIN_KEY[:10] + ("profile_pass", "deterministic_bwd", "sliding_window_size", "layout", "thd_min_fill")
 
 
 def _ran_frost(detail: str) -> bool:
@@ -117,7 +120,23 @@ def _facts_json(f) -> dict:
     return out
 
 
-def extract(boards, out):
+def _captured(paths):
+    out = {}
+    for path in paths:
+        for line in open(path):
+            r = json.loads(line)
+            if r.get("facts"):
+                out[json.dumps(r["key"])] = r["facts"]
+    return out
+
+
+def _facts_from_captured(raw, cc, sm):
+    """A captured graph's facts moved to the board's device."""
+    raw = dict(raw, device_cc=list(cc), device_sm_count=sm)
+    return facts_from_json({k: v for k, v in raw.items() if not k.endswith("_t")})
+
+
+def extract(boards, out, fp8_facts=()):
     sys.path.insert(0, _HERE)
     import gen  # noqa: E402
 
@@ -134,7 +153,8 @@ def extract(boards, out):
         except (OSError, ValueError):
             info = {}
         meta[board] = dict(run=os.path.basename(run.rstrip("/")), fe_commit=info.get("fe_commit"), cc=cc, sm=sm)
-        inf_rows, train_rows = [], []
+        captured = _captured(fp8_facts) if fp8_facts else {}
+        inf_rows, train_rows, fp8_rows = [], [], []
         for path in glob.glob(os.path.join(root, "**", "*.csv"), recursive=True):
             rel = os.path.relpath(path, root)
             if rel.startswith("linear_attention"):
@@ -144,8 +164,12 @@ def extract(boards, out):
                     if rel.startswith("inference" + os.sep):
                         if _HALF.get(r.get("data_type")) and r.get("kv_cache_dtype") in (r.get("data_type"), "", None):
                             inf_rows.append(((rel.split(os.sep)[1],) + tuple(r.get(k) or "" for k in _INF_KEY), r))
+                        elif captured and r.get("data_type") == "bfloat16" and r.get("kv_cache_dtype") == "fp8_e4m3":
+                            fp8_rows.append(((rel.split(os.sep)[1], json.dumps(["inf"] + [r.get(x) for x in _CAP_INF_KEY])), r))
                     elif "profile_pass" in r and _HALF.get(r.get("data_type")) and "attn_mask" in r:
                         train_rows.append(((rel.split(os.sep)[0],) + tuple(r.get(k) or "" for k in _TRAIN_KEY), r))
+                    elif captured and "profile_pass" in r and r.get("data_type") in ("fp8", "mxfp8"):
+                        fp8_rows.append(((rel.split(os.sep)[0], json.dumps(["tr"] + [r.get(x) for x in _CAP_TR_KEY])), r))
         n0 = len(cells)
         for key, legs in sorted(_legs(inf_rows).items()):
             d = dict(zip(_INF_KEY, key[1:]))
@@ -207,7 +231,17 @@ def extract(boards, out):
                 deterministic=bwd and g["det"],
             )
             cells.append(_cell(board, "bwd" if bwd else "fwd", "training/" + key[0], "train", f, legs))
-        print(board, meta[board], len(cells) - n0, "cells", file=sys.stderr)
+        missing = 0
+        for (suite, ckey), legs in sorted(_legs(fp8_rows).items()):
+            raw = captured.get(ckey)
+            if raw is None:
+                missing += 1
+                continue
+            f = _facts_from_captured(raw, cc, sm)
+            inference = ckey.startswith('["inf"')
+            direction = "bwd" if f.is_backward else "fwd"
+            cells.append(_cell(board, direction, ("inference/" if inference else "training/") + suite, "fp8", f, legs, tensors=False))
+        print(board, meta[board], len(cells) - n0, "cells;", missing, "FP8 rows without captured facts", file=sys.stderr)
     json.dump(dict(meta=meta, cells=cells), open(out, "w"))
 
 
@@ -236,8 +270,8 @@ def _tensors(f):
     return dataclasses.replace(f, **kw)
 
 
-def _cell(board, direction, suite, phase, f, legs):
-    f = _tensors(f)
+def _cell(board, direction, suite, phase, f, legs, tensors=True):
+    f = _tensors(f) if tensors else f
     return dict(
         board=board,
         dir=direction,
@@ -345,6 +379,40 @@ _SM_BY_CC = {(8, 0): (108,), (8, 6): (72, 84), (8, 9): (142, 128), (9, 0): (132,
 _SM_BY_CC.update({(10, 7): (224, 208, 212), (12, 0): (188, 170), (12, 1): (48,)})
 
 
+def _facts_bias(c, st):
+    """The SM90 additive-bias study's cases (``sm90_bias_fwd_20261123``): dense BSHD, a bias in the Q/K/V dtype shared over
+    batch and heads or full, unmasked or causal on a square."""
+    from types import SimpleNamespace
+
+    import cudnn
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    dtype = cudnn.data_type.BFLOAT16 if c["dtype"] == "bf16" else cudnn.data_type.HALF
+    batch, heads = {"shared": (1, 1), "batch": (c["b"], 1), "head": (1, c["hq"]), "full": (c["b"], c["hq"])}[c["bias"]]
+    dims = (batch, heads, c["q"], c["kv"])
+    strides = (dims[1] * dims[2] * dims[3], dims[2] * dims[3], dims[3], 1)
+    bias = SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
+    return SdpaGraphFacts(
+        b=c["b"],
+        h_q=c["hq"],
+        h_kv=c["hkv"],
+        s_q=c["q"],
+        s_kv=c["kv"],
+        d_qk=c["d"],
+        d_v=c["d"],
+        dtype=dtype,
+        causal=c["causal"],
+        bottom_right=c["causal"],
+        has_bias=True,
+        bias_dtype=dtype,
+        bias_t=bias,
+        bias_dim=dims,
+        bias_stride=strides,
+        wants_stats=bool(c.get("stats")),
+        device_cc=tuple(st["device_cc"]),
+    )
+
+
 def extract_studies(study_paths, out, per_entry=8):
     """Cells of the studies that produced ``placement_table`` entries: per entry the study owns, up to ``per_entry`` of its
     cells (the two nearest its threshold on each side, then spread over the feature). A study records no SM count, so the
@@ -369,7 +437,7 @@ def extract_studies(study_paths, out, per_entry=8):
         cc = tuple(st["device_cc"])
 
         def facts(rec, sm):
-            f = gen.ADAPTERS[st["adapter"]](rec["cudnn"]["case"], st)
+            f = (_facts_bias if st["adapter"] == "bias" else gen.ADAPTERS[st["adapter"]])(rec["cudnn"]["case"], st)
             f = dataclasses.replace(f, device_sm_count=sm, is_backward=direction == "bwd") if sm else f
             return _tensors(f)
 
@@ -393,19 +461,29 @@ def extract_studies(study_paths, out, per_entry=8):
             e = pt.matched_entry(st["row"], f)
             if e is not None and e.study == st["id"]:
                 by_entry[id(e)].append((pt.FEATURES[e.feature](f), e, rec, f))
+        if not by_entry:  # a hand-rule (or superseded) study: spread over its class keys
+            for rec in good:
+                f = facts(rec, sm)
+                # a feature no table class measures (an additive bias) has no class key: group on the coarse shape
+                key = pt.class_key(st["row"], f) or ("unkeyed", f.d_qk, f.d_v, f.causal, f.has_paged_kv, f.s_q == 1, f.dtype)
+                by_entry[key].append((pt.log2_work(f), None, rec, f))
+            per_key = max(2, 64 // max(1, len(by_entry)))
+            by_entry = {k: v for k, v in by_entry.items()}
+        else:
+            per_key = per_entry
         kept = 0
         for group in by_entry.values():
             group.sort(key=lambda x: x[0])
             e = group[0][1]
             pick = set()
-            if e.log2_work is not None:
+            if e is not None and e.log2_work is not None:
                 below = [i for i, x in enumerate(group) if x[0] < e.log2_work]
                 above = [i for i, x in enumerate(group) if x[0] >= e.log2_work]
                 pick |= set(below[-2:]) | set(above[:2])
-            step = max(1, len(group) // per_entry)
+            step = max(1, len(group) // per_key)
             pick |= set(range(0, len(group), step))
             pick |= {len(group) - 1}
-            for i in sorted(pick)[: per_entry + 4]:
+            for i in sorted(pick)[: per_key + 4]:
                 _, _, rec, f = group[i]
                 verdict, sig = first_leg(f, direction)
                 if not same_plan(sig, plan_signature(rec["cudnn_oss"].get("plan"))):
@@ -470,10 +548,11 @@ def freeze(cells_path, verdict_paths, out, studies=None):
             continue
         kept.append(dict(board=c["board"], dir=c["dir"], suite=c["suite"], facts=c["facts"], be=round(c["be"], 5), fr=round(fr, 5), dflt=c["dflt"], plan=sig))
     meta = dict(data["meta"], dropped={f"{b}: {why}": n for (b, why), n in sorted(dropped.items())})
-    if studies:
-        st = json.load(open(studies))
+    meta["studies"] = {}
+    for path in studies or ():
+        st = json.load(open(path))
         kept += st["cells"]
-        meta["studies"] = {k: dict(sm=v["sm"], cells=v["kept"]) for k, v in sorted(st["report"].items()) if isinstance(v, dict) and v["kept"]}
+        meta["studies"].update({k: dict(sm=v["sm"], cells=v["kept"]) for k, v in sorted(st["report"].items()) if isinstance(v, dict) and v["kept"]})
     with gzip.open(out, "wt") as fh:
         json.dump(dict(meta=meta, cells=kept), fh, separators=(",", ":"))
     print(len(kept), "kept;", dict(dropped), file=sys.stderr)
@@ -484,6 +563,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("extract")
     e.add_argument("boards", nargs="+")
+    e.add_argument("--fp8-facts", nargs="*", default=(), help="captured FP8 / MXFP8 / FP8-KV harness facts (JSON lines)")
     e.add_argument("--out", required=True)
     v = sub.add_parser("verdicts")
     v.add_argument("cells")
@@ -494,11 +574,11 @@ def main():
     z = sub.add_parser("freeze")
     z.add_argument("cells")
     z.add_argument("verdicts", nargs="+")
-    z.add_argument("--studies", help="study cells from the study command, appended as they are")
+    z.add_argument("--studies", nargs="*", help="study cells from the study command, appended as they are")
     z.add_argument("--out", required=True)
     a = p.parse_args()
     if a.cmd == "extract":
-        extract(a.boards, a.out)
+        extract(a.boards, a.out, a.fp8_facts)
     elif a.cmd == "study":
         extract_studies(a.studies, a.out)
     elif a.cmd == "verdicts":

@@ -51,10 +51,10 @@ Entries carry the study id. Re-run the study when a kernel change touches the ro
 `test/python/sdpa/frost/test_placement_near_best.py` checks that the default dispatch's first leg is near the faster of the two recorded legs on `placement_cells.json.gz`: nightly rows plus cells of the studies behind table entries. `near_best_cells.py` builds it:
 
 ```
-near_best_cells.py extract gb200=<run dir>,10.0,152 ... --out cells.json        # nightly rows -> facts + legs
+near_best_cells.py extract gb200=<run dir>,10.0,152 ... [--fp8-facts cap_*.jsonl] --out cells.json   # nightly rows -> facts + legs
 near_best_cells.py verdicts cells.json --out v_<sha>.json                        # once per nightly commit, in that tree
 near_best_cells.py study <study.json> ... --out study_cells.json                 # in the tree under test
 near_best_cells.py freeze cells.json gb200=v_<sha>.json ... --studies study_cells.json --out placement_cells.json.gz
 ```
 
-`freeze` drops a nightly row whose verdict at its own commit does not reproduce the measured default (an offline fact gap) or whose FROST plan the default would not run (unpriced). A study cell is kept only when the tree under test runs the FROST plan the study timed. The SM count is part of the facts: pass the nightly part's (GB300 152, Rubin 212 on the current boards; a wrong count shows as plans that do not reproduce). Refresh after a kernel or split change, or when a study lands: add the new study's JSON to `study`.
+FP8 / MXFP8 / FP8-KV rows take their facts from graphs captured from the harness (`--fp8-facts`: `{"key", "facts"}` lines keyed like the rows), moved to the board's device. `study` takes any study JSON with `train` / `holdout` lists: a study that owns table entries contributes cells around each entry's threshold, any other (a hand-rule or superseded study) a spread over its classes; adapter `bias` reads the SM90 bias study's cases. `freeze` drops a nightly row whose verdict at its own commit does not reproduce the measured default (an offline fact gap) or whose FROST plan the default would not run (unpriced). A study cell is kept only when the tree under test runs the FROST plan the study timed. The SM count is part of the facts: pass the nightly part's (GB300 152, Rubin 212 on the current boards; a wrong count shows as plans that do not reproduce). Refresh after a kernel or split change, or when a study lands: add the new study's JSON to `study`.

@@ -91,6 +91,8 @@ def cell_class(cell):
         phase = "train"
     else:
         phase = "q1" if f["s_q"] == 1 else "mtp" if f["s_q"] <= 16 else "prefill"
+    if f.get("is_mxfp8") or f.get("is_fp8") or str(f.get("kv_dtype", "")).startswith("dt:FP8"):
+        phase += "_mxfp8" if f.get("is_mxfp8") else "_fp8"
     layout = "paged" if f.get("has_paged_kv") else "thd" if f.get("thd") else "dense"
     board = cell["board"] if cell["board"] != "study" else "study_cc{}{}".format(*f["device_cc"])
     return (board, cell["dir"], phase, layout)
