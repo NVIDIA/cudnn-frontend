@@ -214,7 +214,8 @@ class MoEGroupedGemmWgradBF16Kernel:
         self.tmem_alloc_sync_bar_id = 2
         self.tmem_dealloc_sync_bar_id = 3
 
-        self.smem_capacity = get_smem_capacity_in_bytes("sm_100")
+        # The compile target's capacity: SM107 fits more A/B stages than SM100/SM103.
+        self.smem_capacity = get_smem_capacity_in_bytes()
         self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols("sm_100")
 
     # ------------------------------------------------------------------

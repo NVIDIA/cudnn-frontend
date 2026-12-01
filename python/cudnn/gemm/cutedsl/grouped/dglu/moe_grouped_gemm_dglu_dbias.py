@@ -206,7 +206,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             barrier_id=4,
             num_threads=self.threads_per_warp,
         )
-        self.num_smem_capacity = get_smem_capacity_in_bytes("sm_100")
+        # The compile target's capacity: SM107 fits more A/B stages than SM100/SM103.
+        self.num_smem_capacity = get_smem_capacity_in_bytes()
 
         self.vectorized_f32 = vectorized_f32
         self.use_dynamic_sched = use_dynamic_sched

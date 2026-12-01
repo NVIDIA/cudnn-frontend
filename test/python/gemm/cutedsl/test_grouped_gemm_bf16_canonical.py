@@ -192,3 +192,22 @@ def test_class_api_rejects_layout_mismatch():
     api.execute(a_tensor=a, **kwargs)
     with pytest.raises(ValueError, match="layout mismatch"):
         api.execute(a_tensor=problem["a"], **kwargs)
+
+
+def test_dglu_and_wgrad_size_shared_memory_for_the_device():
+    """The BF16 dGLU and wgrad kernels size their A/B stages for the device's shared memory (SM107: 334848 B)."""
+    import cutlass
+
+    from cudnn._cutlass_compat import get_smem_capacity_in_bytes
+    from cudnn.gemm.cutedsl.grouped.dglu.moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+
+    common = dict(acc_dtype=cutlass.Float32, use_2cta_instrs=True, mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 1))
+    kernels = {
+        "dglu": (MoEGroupedGemmDgluDbiasBf16Kernel(**common, vectorized_f32=False, expert_cnt=2), "num_smem_capacity"),
+        "wgrad": (MoEGroupedGemmWgradBF16Kernel(**common, expert_cnt=2), "smem_capacity"),
+    }
+    major, minor = torch.cuda.get_device_capability()
+    expected = get_smem_capacity_in_bytes(f"sm_{major}{minor}")
+    for name, (kernel, attribute) in kernels.items():
+        assert getattr(kernel, attribute) == expected, name
