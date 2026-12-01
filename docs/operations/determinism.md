@@ -978,8 +978,9 @@ unsupported, and the split placement serves dense queries up to D256. Backward g
 
 ## SM100 / SM103 batch-invariant SDPA forward
 
-`pygraph.sdpa` with the `BATCH_INVARIANT` numerical note runs engine 20572 (`sdpa_fwd_sm100_bi`) on SM100 and SM103. A
-row's O and Stats keep their bytes across the dense padded, THD ragged, dense-Q paged and THD-Q paged layouts, full
+`pygraph.sdpa` with the `BATCH_INVARIANT` numerical note runs engine 20572 (`sdpa_fwd_sm100_bi`) on SM100 and SM103, and
+engine 20573 (`sdpa_fwd_sm100_bi_swap`, the same class's swap-AB decode placement) for decode steps of at most eight live
+query rows over paged KV. A row's O and Stats keep their bytes across the dense padded, THD ragged, dense-Q paged and THD-Q paged layouts, full
 prefill, chunked prefill, decode and multi-token decode of the same token, permuted, isolated and duplicated batches,
 every plan the note offers (PackGQA, scheduler order, the fused fold or the `KV_CHUNK_SPLIT` split placement with its
 ordered fixup), any SM count the planner reads, repeated launches and CUDA Graph replay, for FP16 and BF16 at D64 and

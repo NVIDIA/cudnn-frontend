@@ -508,3 +508,20 @@ def test_sm_count_does_not_change_bits(monkeypatch):
     for sm_count in (1, 8, 1000):
         monkeypatch.setattr(graph_analyzer, "_device_sm_count", lambda n=sm_count: n)
         _assert_rows_equal(reference, _dense(reqs, segments, d, dtype, page=64).launch(), f"SM count {sm_count}")
+
+
+@pytest.mark.L1
+def test_split_fold_matches_fused_past_one_fold_segment():
+    """A decode step over 137 absolute chunks: the split plans' ordered fixup (folded in segments of slots) stores the
+    fused fold's rows."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d, lengths=(70000,), seed=9)
+    run = _dense(reqs, [(0, 69999, 70000)], d, dtype, page=64)
+    by_split = {}
+    for plan in run.plans:
+        split = run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+        by_split.setdefault(split, []).append(run.launch(plan))
+    assert by_split.get(True) and by_split.get(False)
+    reference = by_split[False][0]
+    for rows in by_split[True] + by_split[False][1:]:
+        _assert_rows_equal(reference, rows, "split vs fused over 137 chunks")
