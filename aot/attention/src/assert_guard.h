@@ -11,7 +11,8 @@
 
 struct AotAssertGuard {
     std::jmp_buf env;
-    int err;
+    // Written after setjmp and read after the longjmp; only a volatile object keeps a determinate value across it.
+    volatile int err;
 };
 
 // Defined in aot_attention.cpp; nullptr outside a guarded call.
