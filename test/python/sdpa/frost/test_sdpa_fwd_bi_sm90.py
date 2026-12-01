@@ -352,3 +352,96 @@ def test_note_selects_only_the_class():
     assert g.plans and all(g.get_plan_name_at_index(i).startswith(BI) for i in range(len(g.plans)))
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         graph(True, scale=-0.125).check_support()
+
+
+def _dense_graph(dtype, q, k, v, bias=None, causal=True):
+    g = _graph(dtype)
+    qi, ki, vi = (g.tensor_like(x) for x in (q, k, v))
+    pack = {qi: q, ki: k, vi: v}
+    extra = {}
+    if bias is not None:
+        bi = g.tensor_like(bias)
+        pack[bi] = bias
+        extra["bias"] = bi
+    oi, si = g.sdpa(q=qi, k=ki, v=vi, generate_stats=True, attn_scale=q.shape[-1] ** -0.5, use_causal_mask_bottom_right=causal, **extra)
+    o = torch.empty_like(q)
+    st = torch.empty(*q.shape[:3], 1, device="cuda", dtype=torch.float32)
+    oi.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride()))
+    si.set_output(True).set_dim(list(st.shape)).set_stride(list(st.stride())).set_data_type(cudnn.data_type.FLOAT)
+    pack.update({oi: o, si: st})
+    return g, pack, o, st
+
+
+def _execute(g, pack, o, st):
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    o.fill_(float("nan"))
+    st.fill_(float("nan"))
+    g.execute(pack, ws)
+    torch.cuda.synchronize()
+    return o.clone(), st.clone()
+
+
+@pytest.mark.L0
+def test_note_timing_selects_the_same_class_plan():
+    """The note before planning, after the heuristics, or after a non-BI plan was built selects the same BI plan and
+    the same bits; the built non-BI plan is invalidated, never run under the note."""
+    dtype, d = torch.bfloat16, 128
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    q, k, v = (torch.randn(2, h, 600, d, generator=gen, device="cuda").to(dtype) for h in (H_Q, H_KV, H_KV))
+    results = {}
+    for when in ("before_plans", "after_plans", "after_build"):
+        g, pack, o, st = _dense_graph(dtype, q, k, v)
+        note = lambda: g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])  # noqa: E731
+        if when == "before_plans":
+            note()
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+        if when == "after_plans":
+            note()
+        g.check_support()
+        g.build_plans()
+        if when == "after_build":
+            assert not g.get_plan_name_at_index(g._plan_index).startswith(BI)
+            _execute(g, pack, o, st)
+            note()
+            assert g.get_plan_name_at_index(g._plan_index).startswith(BI)
+            g.build_plans()
+        assert g.get_plan_name_at_index(g._plan_index).startswith(BI), when
+        results[when] = (g.get_engine_and_knobs_at_index(g._plan_index), *_execute(g, pack, o, st))
+    reference = results["before_plans"]
+    for when, (plan, out, stats) in results.items():
+        assert plan == reference[0], when
+        assert torch.equal(_bits(out), _bits(reference[1])) and torch.equal(_bits(stats), _bits(reference[2])), when
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("when", ["before_plans", "after_build"])
+def test_unserved_request_raises_instead_of_falling_back(when):
+    """An additive bias is outside the class: the note never lets a non-BI plan run, whenever it is requested."""
+    dtype, d = torch.bfloat16, 128
+    gen = torch.Generator(device="cuda").manual_seed(6)
+    q, k, v = (torch.randn(1, h, 128, d, generator=gen, device="cuda").to(dtype) for h in (H_Q, H_KV, H_KV))
+    bias = torch.randn(1, H_Q, 128, 128, generator=gen, device="cuda").to(dtype)
+    # Unmasked: a non-BI plan serves this graph, so a fallback would have something to run.
+    g, pack, o, st = _dense_graph(dtype, q, k, v, bias=bias, causal=False)
+    if when == "before_plans":
+        g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+            g.validate()
+            g.build_operation_graph()
+            g.create_execution_plans([cudnn.heur_mode.A])
+            g.check_support()
+            g.build_plans()
+        return
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.check_support()
+    g.build_plans()
+    _execute(g, pack, o, st)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        g.build_plans()
+    with pytest.raises(Exception):
+        _execute(g, pack, o, st)
