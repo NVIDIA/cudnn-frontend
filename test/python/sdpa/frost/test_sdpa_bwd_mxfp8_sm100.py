@@ -215,6 +215,7 @@ def _run(
     d=None,
     dv=None,
     pin=True,
+    first=None,
     **sdpa_kwargs,
 ):
     """Quantize random operands, build the graph, pin the engine (``pin=False``: take the default walk), execute,
@@ -279,6 +280,8 @@ def _run(
         sdpa_kwargs["use_causal_mask"] = True
     g, t, (dq_t, dk_t, dv_t, *_amax) = _build_graph(b, hq, hkv, sq, skv, d, dv=dv, out_dt=out_dt, scale=None if omit_scale else scale, **sdpa_kwargs)
     g.create_execution_plans([cudnn.heur_mode.A])
+    if first is not None:
+        assert _plan_index(g, first) == 0, g.get_plan_name_at_index(0)
     if pin:
         idx = _plan_index(g)
         assert idx is not None, f"{_ENGINE} not offered; plans = {[g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]}"
@@ -583,13 +586,10 @@ def test_default_walk_replays_bitwise(monkeypatch, d, hq, hkv, left):
     dQ / dK / dV must replay bitwise."""
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     kw = {} if left is None else dict(left_bound=left)
-    g = _build_graph(1, hq, hkv, 1024, 1024, d, use_causal_mask=True, **kw)[0]
-    g.create_execution_plans([cudnn.heur_mode.A])
-    assert _plan_index(g) == 0, g.get_plan_name_at_index(0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        _run(d=d, hq=hq, hkv=hkv, sq=1024, skv=1024, causal=True, pin=False, repeat_outputs=8, **kw)
+        _run(d=d, hq=hq, hkv=hkv, sq=1024, skv=1024, causal=True, pin=False, first=_ENGINE, repeat_outputs=8, **kw)
     stream.synchronize()
 
 
