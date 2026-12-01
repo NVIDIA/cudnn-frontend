@@ -8,6 +8,8 @@ its own Q, K, V, position, the head dims, the mask and the dtype: never on the b
 paged / ragged / dense layout, the SM count or the plan's placement knobs. The arithmetic is
 ``kernel.online_softmax_bi`` over absolute 64-key tiles, merged in absolute 512-key chunks
 (``config_sm90.bi_chunk_tiles``). Placements that keep the bits: the scheduler order and PackGQA.
+
+The class follows FlashInfer's batch-invariant attention contract (absolute chunk merge, sinks as a virtual key).
 """
 
 from dataclasses import dataclass, replace
