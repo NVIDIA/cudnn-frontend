@@ -893,30 +893,30 @@ class SM90FusedMultiHeadAttentionForward:
     def bi_normalize(self, softmax_params, big_m, big_l, sink_logit):
         """The class's finalization: inverse mass and Stats in the plan's base (``stats_log2`` or natural).
 
-        Without a sink, ``inv = rcp(L)`` and ``lse2 = M*c + lg2(L)``; an empty row gives ``(0, -inf)``. A sink is one more
-        merge with a virtual key of logit ``sink`` (natural units) and no value: with ``ms = M*c``, ``s2 = sink*log2(e)``
-        and ``t = max(ms, s2)``, ``a = ex2(ms - t)``, ``l' = fma(L, a, ex2(s2 - t))``, ``inv = a * rcp(l')`` and
-        ``lse2 = t + lg2(l')``.
+        Without a sink, ``inv = rcp(L)`` and ``lse2 = M*c + lg2(L)``. A sink is one more merge with a virtual key of logit
+        ``sink`` (natural units) and no value: with ``ms = M*c``, ``s2 = sink*log2(e)`` and ``t = max(ms, s2)``,
+        ``a = ex2(ms - t)``, ``l' = fma(L, a, ex2(s2 - t))``, ``inv = a * rcp(l')`` and ``lse2 = t + lg2(l')``. A row with
+        no real key (``L = 0``) keeps ``inv = 0`` and stores ``-inf``, or the sink logit itself in the plan's base (``sink`` or
+        ``s2``), as the non-invariant normalizer does: the merge would form ``s2 - t = -inf - -inf`` for a disabled sink.
         """
         c = softmax_params.scale_log2
         zero = cutlass.Float32(0.0)
-        inv, lse2 = zero, cutlass.Float32(-cutlass.Float32.inf)
-        if cutlass.const_expr(sink_logit is None):
-            if big_l > zero:
+        inv, lse = zero, cutlass.Float32(-cutlass.Float32.inf)
+        if cutlass.const_expr(sink_logit is not None):
+            lse = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E)) if cutlass.const_expr(self.stats_log2) else sink_logit
+        if big_l > zero:
+            if cutlass.const_expr(sink_logit is None):
                 inv = fp_rn.rcp(big_l)
                 lse2 = fp_rn.add(fp_rn.mul(big_m, c), fp_rn.lg2(big_l))
-        else:
-            s2 = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E))
-            top = s2
-            a = zero
-            if big_l > zero:
+            else:
+                s2 = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E))
                 ms = fp_rn.mul(big_m, c)
                 top = cute.arch.fmax(ms, s2)
                 a = fp_rn.ex2(fp_rn.add(ms, -top))
-            mass = fp_rn.fma(big_l, a, fp_rn.ex2(fp_rn.add(s2, -top)))
-            inv = fp_rn.mul(a, fp_rn.rcp(mass))
-            lse2 = fp_rn.add(top, fp_rn.lg2(mass))
-        lse = lse2 if cutlass.const_expr(self.stats_log2) else fp_rn.mul(lse2, cutlass.Float32(LN2))
+                mass = fp_rn.fma(big_l, a, fp_rn.ex2(fp_rn.add(s2, -top)))
+                inv = fp_rn.mul(a, fp_rn.rcp(mass))
+                lse2 = fp_rn.add(top, fp_rn.lg2(mass))
+            lse = lse2 if cutlass.const_expr(self.stats_log2) else fp_rn.mul(lse2, cutlass.Float32(LN2))
         return inv, lse
 
     @cute.jit

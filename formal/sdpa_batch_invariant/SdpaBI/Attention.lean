@@ -33,8 +33,9 @@ request's key count (non-causal), and on its row: never on the batch, the layout
 the placement knobs. Not modelled, and covered by bitwise GPU tests (`test/python/sdpa/frost/test_sdpa_fwd_bi_sm90.py`):
 the plumbing (TMA, barriers, the P and factor hand-offs between warpgroups), the instruction semantics (`score`, `pv`,
 `ex2`, `lg2`), the exact operations whose association the model fixes canonically (`fmax`; the commutativity of `add`, see
-`Butterfly`) and the null steps (a tile with no visible key for a row, exact up to the sign of a zero that the epilogue's
-`add +0` erases).
+`Butterfly`), the null steps (a tile with no visible key for a row, exact up to the sign of a zero that the epilogue's
+`add +0` erases) and the zero-mass finalization (a row with no visible key stores `O = +0` and Stats `-inf`, or the sink
+logit in the plan's base: a select on the row's own state).
 -/
 namespace SdpaBI
 
