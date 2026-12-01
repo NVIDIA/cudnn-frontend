@@ -476,6 +476,18 @@ def d128_decline(d_qk: int, d_v: int, declared: frozenset[str] = frozenset()) ->
     return None
 
 
+def declares_lengths(facts) -> bool:
+    """Whether the graph declares per-batch lengths (a padding mask, a Q trim, or seq_len / cu_seq_len tensors)."""
+    return bool(
+        facts.seq_q_trim
+        or facts.padded
+        or facts.seq_q_t is not None
+        or facts.cu_seq_q_t is not None
+        or facts.seq_kv_t is not None
+        or facts.cu_seq_kv_t is not None
+    )
+
+
 def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
     """Why the SM90 row's 128 x 128 tile, the dedicated D128 template (#378), cannot run this graph with this packing
     and split, or None: :func:`d128_decline` on the graph's declared features, then the two declines that are the
@@ -491,14 +503,7 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
         sink=facts.has_sink,
         window_left=facts.window_left,
         window_right=(facts.right_bound or 1) if facts.right_band_widening else None,
-        lengths=bool(
-            facts.seq_q_trim
-            or facts.padded
-            or facts.seq_q_t is not None
-            or facts.cu_seq_q_t is not None
-            or facts.seq_kv_t is not None
-            or facts.cu_seq_kv_t is not None
-        ),
+        lengths=declares_lengths(facts),
         pack_gqa=pack_gqa,
         paged=facts.has_paged_kv,
         split_kv=split_kv,

@@ -32,9 +32,10 @@ def split_domain(facts) -> bool:
 def d128_domain(facts) -> bool:
     """Whether the dedicated D128 body serves the graph as a placement of the class: exact (128, 128), dense, uniform
     lengths, no window or sink (its own declines), S_q > 1, unsplit and unpacked."""
-    from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline
+    from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline, declares_lengths
 
-    return _d128.in_domain(facts) and d128_graph_decline(facts) is None
+    # The D128 body serves per-batch lengths, but its batch-invariant step does not clear the V tail past kv_len.
+    return _d128.in_domain(facts) and not declares_lengths(facts) and d128_graph_decline(facts) is None
 
 
 def chunk_count(facts) -> int:
