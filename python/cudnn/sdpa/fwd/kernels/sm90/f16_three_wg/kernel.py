@@ -2,10 +2,9 @@
 # SPDX-License-Identifier: MIT
 
 """
-A fused multi-head attention (FMHA) FP16/BF16 prefill kernel for D128/D256/D512 on NVIDIA
-Hopper SM90 (sm_90a), on WGMMA tensor cores.
+Fused multi-head attention in FP16/BF16 on Hopper WGMMA (sm_90a), including paged MLA decode.
 
-The CTA tile is (64, 64). QK contracts the specialized 128/256/512-column
+The CTA tile is (64, 64). QK contracts the specialized 128/256/512/576-column
 head tile in one group of k16 instructions. Two compute warpgroups split
 V/O into 64/128/256-column halves, each using four k16 PV instructions.
 The D512 specialization retains its original arithmetic and geometry.
@@ -23,16 +22,21 @@ The kernel implements:
 - Causal masks (top-left or bottom-right), sliding windows, right bands, dense per-batch
   lengths, THD (ragged / packed) batches, PackGQA, per-Q-head sinks, and per-row LSE
   (Stats) in natural log or, under ``stats_log2``, base 2.
+- An optional additive bias ``[1|B, 1|H_q, S_q, S_kv]`` on dense, unsplit, unpacked
+  tiles: each WG1 warp stages its 16 rows of the tile's bias in shared memory with
+  ``cp.async`` before QK, and the softmax forms the natural-unit logit
+  ``scale * Q.K + bias`` before masking, anchors the row at its maximum logit and
+  subtracts that anchor before the base-2 conversion.
 
-Storage: Q, K and V/O are single-stage regions of two/four/eight SW128 slabs, V and O
-aliasing one of them. Single-stage K and V mean the producer cannot run a KV tile ahead:
+Q, K and V/O occupy single-stage regions. MLA uses nine SW128 slabs for each of Q and K
+and eight for the shared V/O region. Single-stage K and V mean the producer cannot run a KV tile ahead:
 the next K lands only after QK releases the current one. P is the one multi-stage
-region, crossing WG1 to WG2 through a three-stage ring; the alpha and inverse row
+region, crossing WG1 to WG2 through a two-slot (D576) or three-slot ring; the alpha and inverse row
 factors cross through FP32 arrays.
 
 Constraints:
 - FP16/BF16 in, O in the input dtype, FP32 accumulation.
-- D_QK and D_V are each a multiple of 8 up to 512 (``config_sm90.head_dims_mismatch``);
+- Paged MLA decode adds exact D576/V512. Otherwise D_QK and D_V are multiples of 8 up to 512 (``config_sm90.head_dims_mismatch``);
   the maps carry the actual extents, so loads past D zero-fill and O stores clip.
 - Q/K/V/O keep their declared strides: D contiguous, the rest 16-byte multiples.
 - ``SdpaFwdDslSm90.check_support`` owns the served set.
@@ -72,7 +76,8 @@ from cudnn.sdpa.fwd.config_sm90 import (
     thd_origin_maps,
     thd_origins_off,
 )
-from cudnn.sdpa.fwd.kernels.sm90.prepared_host import host as _host, compile_host
+from cudnn.sdpa.fwd.kernels.sm90.prepared_host import compile_host, host as _host, host_bias as _host_bias
+from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.thd_split_host import host_thd_split as _host_thd_split
 from cudnn.sdpa.fwd.kernels.sm90.thd_origins import ROW_Q, ROW_STATS, build_thd_origin_setup_kernel, origin_row
 from cudnn.sdpa.fwd.kernels.thd_helpers import THD_SETUP_THREADS, build_thd_meta_o_descs_kernel
 from cudnn.sdpa.fwd.kernels.sm90._common_hopper import (
@@ -162,9 +167,11 @@ class SM90FusedMultiHeadAttentionForward:
     # The CTA tile: Q_TILE rows by KV_TILE keys over the HEAD_TILE-column D envelope.
     Q_TILE = TILE_M
     KV_TILE = TILE_N
-    HEAD_TILE = PARAMS.head_tile
+    QK_TILE = PARAMS.head_tile
+    HEAD_TILE = min(QK_TILE, 512)
     PV_HALF = HEAD_TILE // 2
-    P_STAGES = 3  # Slots of the WG1-to-WG2 P ring.
+    # Two probability slots leave room for the additional Q and K slabs.
+    P_STAGES = 2 if QK_TILE > HEAD_TILE else 3
     # setmaxnreg budgets per warpgroup: 128 * (24 + 240 + 240) fits the SM's 65,536.
     REG_BUDGETS = (24, 240, 240)
 
@@ -189,6 +196,8 @@ class SM90FusedMultiHeadAttentionForward:
         thd_origins: tuple | None = None,
         split_kv: int = 1,
         page_size: int = 0,
+        has_bias: bool = False,
+        bias_fp32: bool = False,
     ):
         """Initialize the SM90 D512 FMHA prefill kernel configuration.
 
@@ -243,8 +252,16 @@ class SM90FusedMultiHeadAttentionForward:
         :param thd_origins: THD only: ``config_sm90.TemplateParams.thd_origins``, the
             ports whose bound ragged offsets give each sequence's origin in the caller's
             buffer. ``None`` keeps the packed layout.
-        :param split_kv: Dense-only KV partitions. The producer writes sink-free
-            partials; the shared combine folds sinks and the final Stats log base.
+        :param split_kv: KV partitions. The producer writes sink-free partials; the
+            shared combine folds sinks and the final Stats log base. Dense plans stack
+            partials on the batch axis; THD plans write compact ``[split, token]``
+            partials at each sequence's packed prefix for the packed combine.
+        :param has_bias: Add a ``[1|B, 1|H_q, S_q, S_kv]`` bias to every score: the logit is
+            ``scale * Q.K + bias`` in natural units, formed before masking, and the softmax
+            then anchors each row at its maximum logit with unit scale, whatever the sign of
+            ``scale_mode`` (a zero scale keeps the bias alone). Dense, unsplit and unpacked
+            only. ``False`` binds no ``bias`` operand.
+        :param bias_fp32: Load the bias as FP32 instead of the Q/K/V dtype.
         """
 
         _, h_q, h_kv, _, _ = shape
@@ -274,21 +291,41 @@ class SM90FusedMultiHeadAttentionForward:
         self.page_size = page_size
         self.kv_tma_rows = min(page_size, self.KV_TILE) if page_size else self.KV_TILE
         self.thd_origins = thd_origins if thd_varlen else None
+        self.thd_split = thd_varlen and split_kv > 1
         # Dense graphs clamp per-sequence device lengths to the declared envelope; THD
         # reads its lengths from the setup launch's metadata instead.
         self.dense_q_lengths = not thd_varlen and seq_q_lens_present
         self.dense_kv_lengths = not thd_varlen and seq_kv_lens_present
+        # The first visited tile may hold rows past the runtime KV length: a dense graph's pad rows, or the stale rows of
+        # a THD sequence's last live page.
+        self.sanitize_kv_tail = self.dense_kv_lengths or (thd_varlen and page_size > 0)
 
         self.pack_gqa = pack_gqa
         self.qh_per_kh = qh_per_kh
         # Split a GQA group into equal subgroups that divide the 64-row tile.
         self.heads_per_tile = pack_gqa_group_size(qh_per_kh, self.Q_TILE, partial=True) if pack_gqa else 1
         self.scale_mode = scale_mode
+        if has_bias and (thd_varlen or page_size or split_kv != 1 or pack_gqa):
+            raise ValueError("prefill_d512_f16_sm90: an additive bias is dense, nonpaged, unsplit and unpacked")
+        self.has_bias = has_bias
+        self.bias_dtype = (cutlass.Float32 if bias_fp32 else in_dtype) if has_bias else None
+        if has_bias and bias_fp32 and self.HEAD_TILE == 512:
+            raise ValueError("prefill_d512_f16_sm90: an FP32 bias tile does not fit beside the D512 storage; bias the D512 tile in the Q/K/V dtype")
+        # The staged bias tile: Q_TILE rows of KV_TILE keys as 128-byte column slabs (one for a
+        # 16-bit bias, two for FP32), each row's 16-byte chunks XOR-swizzled by row % 8.
+        self.bias_elem_bytes = self.bias_dtype.width // 8 if has_bias else 0
+        self.bias_slabs = self.KV_TILE * self.bias_elem_bytes // 128 if has_bias else 0
+        # The softmax's numerical path. Without a bias it is the scale's sign. With one, the
+        # scores reach the softmax as natural-unit logits, so the row runs the positive path at
+        # unit scale (scale_mode then only says how a logit is formed).
+        self.softmax_mode = SCALE_POSITIVE if has_bias else scale_mode
         # The anchor is the raw-score extremum that maximizes the scaled score: the
         # maximum for a non-negative scale, the minimum for a negative one, with the
         # sentinel as its identity.
-        self.anchor_sentinel = -cutlass.Float32.inf if scale_mode >= SCALE_ZERO else cutlass.Float32.inf
+        self.anchor_sentinel = -cutlass.Float32.inf if self.softmax_mode >= SCALE_ZERO else cutlass.Float32.inf
         self.stats_log2 = stats_log2 and split_kv == 1
+        # The final Stats base, which a THD split's combine applies.
+        self.final_stats_log2 = stats_log2
 
         # Named-barrier ids. The init publish takes barrier_cta_sync's default id 0, so
         # the named ones start at 1. Id 1 is the V/O alias rendezvous of the 256 PV
@@ -314,9 +351,8 @@ class SM90FusedMultiHeadAttentionForward:
         # whole tiles; online_softmax's row-validity test and _run_unit's partial-tile
         # guard fold away.
         self.q_rows_full = not self.thd_varlen and not self.dense_q_lengths and self.s_q % self.tokens_per_tile == 0
-        # Q_TILE == KV_TILE, so one Q_TILE x HEAD_TILE count sizes the Q, K and V/O
-        # regions.
-        self.qkv_tile_elems = self.Q_TILE * self.HEAD_TILE
+        # Q and K have equal row counts. V/O retain their own width.
+        self.qk_tile_elems = self.Q_TILE * self.QK_TILE
         self.vo_half_elements = self.Q_TILE * self.PV_HALF
         self.p_xfer_elems = self.Q_TILE * self.KV_TILE
 
@@ -324,15 +360,13 @@ class SM90FusedMultiHeadAttentionForward:
         # slots.
         self.qk_row_slots = self.p_xfer_elems // cute.arch.THREADS_PER_WARPGROUP // 2
         self.o_fragment_slots = self.vo_half_elements // cute.arch.THREADS_PER_WARPGROUP
-        # SMEM: kernel() allocates every region at a fixed size, 222,408 B of SM90's
-        # 232,448 B. Row r's FP32 factor sits at slot 2*r of the alpha and inverse
-        # arrays; the odd slots are unused. WG1 writes each slot, WG2 reads it for its O
-        # half.
+        # Row r's FP32 factor sits at slot 2*r of the alpha and inverse arrays.
+        # WG1 writes each slot and WG2 reads it for its O half.
         self.row_factor_elems = 2 * self.Q_TILE
 
         # TMA: every region moves in SW128 slabs of 128-byte rows, so one Q_TILE x
         # HEAD_TILE tile is tma_swizzle_chunks boxes of swizzle_chunk_elems columns,
-        # slab_elements apart in SMEM. One geometry serves all three load ports.
+        # slab_elements apart in SMEM. Q/K may load one additional slab.
         # __call__ builds the maps themselves, over the caller's strides.
         def get_swizzle(head_tile: int):
             head_bytes = head_tile * self.storage_dtype.bytes
@@ -347,7 +381,7 @@ class SM90FusedMultiHeadAttentionForward:
         self.tma_swizzle, self.tma_swizzle_chunks, self.swizzle_chunk_elems = get_swizzle(self.HEAD_TILE)
         self.slab_elements = self.Q_TILE * self.swizzle_chunk_elems
 
-    def tma_slice(self, tma_desc, desc_ptr, head_idx, seq_coord, batch_idx, tma_order, d_coord=None):
+    def tma_slice(self, tma_desc, desc_ptr, head_idx, seq_coord, batch_idx, tma_order, d_coord=None, batched=False):
         """Return one TMA box at view coordinates ``(batch, head, token, d)``.
 
         The coordinates are listed in the map's own axis order. A dense box reads the
@@ -355,11 +389,13 @@ class SM90FusedMultiHeadAttentionForward:
         ``desc_ptr`` overrides it: O reads its own sequence's map, K and V the one
         clamped map every sequence shares (their own sequence's maps under caller-buffer
         origins), and Q keeps the grid-constant map. THD maps
-        drop the batch axis. A PackGQA Q/O box spans ``heads_per_tile`` heads from
-        ``head_idx``. ``tma_order`` is the port's ``self.tma_orders`` entry, the view
+        drop the batch axis, except ``batched`` ones: paged K/V pools (batch = page) and
+        split O partials (batch = split). A PackGQA Q/O box spans ``heads_per_tile`` heads
+        from ``head_idx``. ``tma_order`` is the port's ``self.tma_orders`` entry, the view
         modes ``__call__`` listed innermost first.
         """
-        view = ((head_idx, seq_coord) if self.thd_varlen else (batch_idx, head_idx, seq_coord)) + (cutlass.Int32(0) if d_coord is None else d_coord,)
+        three_d = self.thd_varlen and not batched
+        view = ((head_idx, seq_coord) if three_d else (batch_idx, head_idx, seq_coord)) + (cutlass.Int32(0) if d_coord is None else d_coord,)
         return GmemTileTmaSlice(tma_desc, tuple(view[mode] for mode in tma_order), desc_ptr=desc_ptr)
 
     @cute.jit
@@ -433,7 +469,7 @@ class SM90FusedMultiHeadAttentionForward:
                 page = cutlass.Int32(-1)
                 if token < work.kv_len:
                     page = table[work.batch, token // self.page_size]
-                source = self.tma_slice(tma_desc, None, work.kv_head, token % self.page_size, page, self.tma_orders[2 if is_v else 1])
+                source = self.tma_slice(tma_desc, None, work.kv_head, token % self.page_size, page, self.tma_orders[2 if is_v else 1], batched=True)
                 chunk = SimpleNamespace(
                     base=s_dst.base.subview(part * self.kv_tma_rows * self.swizzle_chunk_elems),
                     tma_loads_per_tile=s_dst.tma_loads_per_tile,
@@ -465,7 +501,7 @@ class SM90FusedMultiHeadAttentionForward:
                 # needs no branch. One state serves K and V, which refill together.
                 q_empty_state = PipelineState.start(phase=1)
                 kv_empty_state = PipelineState.start(phase=1)
-                if cutlass.const_expr(self.thd_origins is not None):
+                if cutlass.const_expr(self.thd_origins is not None and self.page_size == 0):
                     # This sequence's own K/V maps: acquire each once for this warp and
                     # start their fetch before the Q load, so the K/V loads below need no
                     # per-tile acquire (with shared maps every CTA hits one cached map).
@@ -513,13 +549,22 @@ class SM90FusedMultiHeadAttentionForward:
         anchors and alpha agree and their complementary sums merge only at finalization.
         ``MASK_NONE`` requires every score in the tile to be valid.
 
+        With a bias, ``softmax_params.bias`` is the shared tile ``stage_bias_tile`` filled for
+        this warp's rows; each score becomes the logit ``scale * score + bias`` first, and the
+        anchor and exponents then use ``softmax_params.scale_log2 = log2(e)``.
+
         :return: ``s_regs``, with this tile's P packed into the consumed score slots.
         """
         work, local_tid = basic_params.work, basic_params.local_tid
         row_anchor, row_sum, alpha = softmax_params.anchor, softmax_params.partial_sum, softmax_params.alpha
         scale_log2, scale_log2_wide = softmax_params.scale_log2, softmax_params.scale_log2_wide
-        extremum, quad_op = (cute.arch.fmax, "max") if cutlass.const_expr(self.scale_mode >= SCALE_ZERO) else (cute.arch.fmin, "min")
+        extremum, quad_op = (cute.arch.fmax, "max") if cutlass.const_expr(self.softmax_mode >= SCALE_ZERO) else (cute.arch.fmin, "min")
         sentinel, zero = cutlass.Float32(self.anchor_sentinel), cutlass.Float32(0.0)
+        if cutlass.const_expr(self.has_bias):
+            # This lane's copies of the warp's bias rows have landed; the warp barrier makes
+            # every lane's copies visible to the lanes that read them.
+            prims.cp_async_wait_group(0)
+            prims.bar_warp_sync(cute.arch.FULL_MASK)
         # A masked-out P stays a runtime value. On a dense unmasked graph the first
         # tile's padding mask folds, and a literal 0.0 would reach fp32_to_fp16's inline
         # PTX as an immediate, which ICEs libNVVM (pointwise.opaque_f32_zero).
@@ -559,8 +604,18 @@ class SM90FusedMultiHeadAttentionForward:
                 # alpha and P are exp2(+-0) = 1 from runtime EX2s. P must stay a runtime
                 # value: a constant would reach fp32_to_fp16's inline PTX as an
                 # immediate, which ICEs libNVVM (pointwise.opaque_f32_zero).
-                s0 = zero if cutlass.const_expr(self.scale_mode == SCALE_ZERO) else s_regs[s_off + s_reg_idx_lo]
-                s1 = zero if cutlass.const_expr(self.scale_mode == SCALE_ZERO) else s_regs[s_off + s_reg_idx_hi]
+                s0 = zero if cutlass.const_expr(self.softmax_mode == SCALE_ZERO) else s_regs[s_off + s_reg_idx_lo]
+                s1 = zero if cutlass.const_expr(self.softmax_mode == SCALE_ZERO) else s_regs[s_off + s_reg_idx_hi]
+                if cutlass.const_expr(self.has_bias):
+                    # The natural-unit logit (SDPA Rule S17): the bias joins the scaled score
+                    # before masking and the extremum. A zero scale keeps the bias alone, so a
+                    # nonfinite raw score cannot reach the row.
+                    b0, b1 = self.read_bias_pair(softmax_params.bias, owned_row(local_tid, row_half), k_frag, local_tid % 4)
+                    if cutlass.const_expr(self.scale_mode == SCALE_ZERO):
+                        s0, s1 = b0, b1
+                    else:
+                        s0 = s0 * softmax_params.qk_scale + b0
+                        s1 = s1 * softmax_params.qk_scale + b1
                 valid0 = cutlass.Boolean(column_mask & cutlass.Uint32(1 << (2 * k_frag)))
                 valid1 = cutlass.Boolean(column_mask & cutlass.Uint32(1 << (2 * k_frag + 1)))
                 validity.append((valid0, valid1))
@@ -574,7 +629,7 @@ class SM90FusedMultiHeadAttentionForward:
                 else:
                     chain = 2 * (k_frag % 2)
                     chains[chain], chains[chain + 1] = extremum(chains[chain], s0), extremum(chains[chain + 1], s1)
-                if cutlass.const_expr(self.scale_mode == SCALE_POSITIVE):
+                if cutlass.const_expr(self.softmax_mode == SCALE_POSITIVE and not self.has_bias):
                     # A magnitude guard, not a finiteness proof: fmax quiets NaNs.
                     if valid0:
                         local_abs = cute.arch.fmax(local_abs, cute.math.abs(s0))
@@ -597,8 +652,8 @@ class SM90FusedMultiHeadAttentionForward:
             # A positive scale takes them when the launch-uniform term is set, or when a
             # valid score, either anchor or their distance could overflow the FP32
             # products.
-            wide = cutlass.Boolean(self.scale_mode < SCALE_ZERO)
-            if cutlass.const_expr(self.scale_mode == SCALE_POSITIVE):
+            wide = cutlass.Boolean(self.softmax_mode < SCALE_ZERO)
+            if cutlass.const_expr(self.softmax_mode == SCALE_POSITIVE and not self.has_bias):
                 bound = cute.arch.fmax(cute.arch.fmax(quad_reduce(local_abs, "max"), cute.math.abs(safe_current)), cute.math.abs(safe_old))
                 wide = softmax_params.wide_uniform
                 if bound > softmax_params.wide_floor:
@@ -611,23 +666,31 @@ class SM90FusedMultiHeadAttentionForward:
             # Keeping the branch outside the pairs avoids reconvergence around each
             # exp2, and computing the old anchor's exponent inside it keeps its FP64
             # difference off the narrow path.
-            exponents, old_exponent = scores.vec, zero
-            if wide:
-                old_exponent = cutlass.Float32((cutlass.Float64(old) - cutlass.Float64(current)) * scale_log2_wide)
-                # FP64 differences; the zero-select below discards every invalid slot's
-                # exponent.
-                exponent_pairs = []
-                for k_frag in cutlass.range_constexpr(self.qk_row_slots // 2):
-                    pair = scores[2 * k_frag : 2 * k_frag + 2]
-                    s0, s1 = pair[0], pair[1]
-                    x0 = cutlass.Float32((cutlass.Float64(s0) - cutlass.Float64(current)) * scale_log2_wide)
-                    x1 = cutlass.Float32((cutlass.Float64(s1) - cutlass.Float64(current)) * scale_log2_wide)
-                    exponent_pairs.append(cutlass.Vector.from_elements((x0, x1), cutlass.Float32))
-                exponents = vec_concat(exponent_pairs)
-            else:
+            if cutlass.const_expr(self.has_bias):
+                # SDPA Rule S17: subtract the anchor in natural units, then convert to base 2. The
+                # anchor's own exponent is then exactly 0 and every other one <= 0 at any logit
+                # magnitude; two rounded products would differ at the anchor by their rounding
+                # error, which past ~1e10 exceeds EX2's range.
                 old_exponent = (old - safe_current) * scale_log2
-                # Preserve both products and the existing exponent rounding policy.
-                exponents = (scores * scale_log2 - safe_current * scale_log2).vec
+                exponents = ((scores - safe_current) * scale_log2).vec
+            else:
+                exponents, old_exponent = scores.vec, zero
+                if wide:
+                    old_exponent = cutlass.Float32((cutlass.Float64(old) - cutlass.Float64(current)) * scale_log2_wide)
+                    # FP64 differences; the zero-select below discards every invalid slot's
+                    # exponent.
+                    exponent_pairs = []
+                    for k_frag in cutlass.range_constexpr(self.qk_row_slots // 2):
+                        pair = scores[2 * k_frag : 2 * k_frag + 2]
+                        s0, s1 = pair[0], pair[1]
+                        x0 = cutlass.Float32((cutlass.Float64(s0) - cutlass.Float64(current)) * scale_log2_wide)
+                        x1 = cutlass.Float32((cutlass.Float64(s1) - cutlass.Float64(current)) * scale_log2_wide)
+                        exponent_pairs.append(cutlass.Vector.from_elements((x0, x1), cutlass.Float32))
+                    exponents = vec_concat(exponent_pairs)
+                else:
+                    old_exponent = (old - safe_current) * scale_log2
+                    # Preserve both products and the existing exponent rounding policy.
+                    exponents = (scores * scale_log2 - safe_current * scale_log2).vec
             old_scale = zero
             if cutlass.const_expr(is_first_kv_tile):
                 old_scale = cutlass.Float32(1.0)
@@ -661,7 +724,8 @@ class SM90FusedMultiHeadAttentionForward:
     def sanitize_v_tail(self, sV_raw, work, local_tid, half: cutlass.Constexpr):
         """Zero this warpgroup's V-half rows past the batch's runtime KV length.
 
-        A dense graph's pad rows lie inside the declared S_kv, so TMA loads them as they
+        A dense graph's pad rows lie inside the declared S_kv, and a paged THD sequence's
+        last live page holds stale pool rows past its length, so TMA loads them as they
         are: the score mask zeroes P there, but ``0 * NaN = NaN`` would still reach O.
         Only the first visited tile can hold such rows, because the reverse walk starts at
         the tile that holds ``kv_len - 1``. Runtime padding is unread data, as in the
@@ -671,6 +735,55 @@ class SM90FusedMultiHeadAttentionForward:
         zero_v_tail_rows(sV_raw.subview(half * self.vo_half_elements), row_lo, local_tid, self.storage_dtype, self.PV_HALF)
         prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
         prims.barrier_cta_sync(self.bar_v_tail_base + half, thread_count=cute.arch.THREADS_PER_WARPGROUP)
+
+    def bias_offset(self, row, chunk):
+        """Element offset of 16-byte chunk ``chunk`` of tile row ``row`` in the staged bias tile."""
+        chunk_elems = 16 // self.bias_elem_bytes
+        slab, within = chunk // 8, chunk % 8
+        return slab * (self.Q_TILE * 128 // self.bias_elem_bytes) + row * (128 // self.bias_elem_bytes) + (within ^ (row % 8)) * chunk_elems
+
+    @cute.jit
+    def stage_bias_tile(self, work, local_tid, bias, sBias, kv_seq_idx):
+        """Start this warp's ``cp.async`` copies of its 16 bias rows for the tile at ``kv_seq_idx``.
+
+        Warp w owns tile rows 16w..16w+15, the rows its score fragment covers, so the copy
+        and the reads stay within one warp. Lanes copy 16-byte chunks in row order (four
+        rows of one 16-bit tile per warp-wide copy). A row past S_q is zero-filled, and the
+        chunk holding key S_kv-1 reads only the bytes up to it: masked slots, never read as
+        logits. A broadcast batch or head axis reads index 0. The copies join one committed
+        group, which ``online_softmax`` waits for.
+        """
+        lane, warp = local_tid % cute.arch.WARP_SIZE, local_tid // cute.arch.WARP_SIZE
+        elem = self.bias_elem_bytes
+        chunks_per_row = self.KV_TILE * elem // 16
+        bb = cutlass.Int64(cute.math.min(work.batch, cutlass.Int32(bias.shape[0]) - cutlass.Int32(1)))
+        bh = cutlass.Int64(cute.math.min(work.head, cutlass.Int32(bias.shape[1]) - cutlass.Int32(1)))
+        base = bb * cutlass.Int64(bias.stride[0]) + bh * cutlass.Int64(bias.stride[1])
+        for i in cutlass.range_constexpr(16 * chunks_per_row // cute.arch.WARP_SIZE):
+            index = i * cute.arch.WARP_SIZE + lane
+            row = 16 * warp + index // chunks_per_row
+            chunk = index % chunks_per_row
+            q_row = work.q_base + row
+            column = kv_seq_idx + chunk * (16 // elem)
+            live = cute.math.min(cute.math.max((cutlass.Int32(self.s_kv) - column) * elem, cutlass.Int32(0)), cutlass.Int32(16))
+            if q_row >= cutlass.Int32(self.s_q):
+                live = cutlass.Int32(0)
+            # A copy that reads nothing still needs a valid source: the bias base.
+            offset = cutlass.Int64(0)
+            if live > 0:
+                offset = base + cutlass.Int64(q_row) * cutlass.Int64(bias.stride[2]) + cutlass.Int64(column)
+            prims.cp_async_shared_global(sBias.data_ptr() + self.bias_offset(row, chunk), bias.iterator + offset, 16, prims.LoadCacheModifier.CG, cp_size=live)
+        prims.cp_async_commit_group()
+
+    @cute.jit
+    def read_bias_pair(self, sBias, row, k_frag: cutlass.Constexpr, quad):
+        """Read the staged bias of keys 8*k_frag+2*quad+{0,1} in tile row ``row`` as two FP32 values."""
+        elem = self.bias_elem_bytes
+        pair = 8 * k_frag + 2 * quad
+        chunk = pair * elem // 16
+        within = pair % (16 // elem)
+        start = sBias.data_ptr() + self.bias_offset(row, chunk) + within
+        return cutlass.Float32(start.load()), cutlass.Float32((start + 1).load())
 
     @cute.jit
     def compute_one_kv_tile(
@@ -700,8 +813,14 @@ class SM90FusedMultiHeadAttentionForward:
         bars, work, local_tid = basic_params.bars, basic_params.work, basic_params.local_tid
         sP_xfer_raw, sAlpha_xfer_raw = basic_params.sP_xfer_raw, basic_params.sAlpha_xfer_raw
         kv_seq_idx = (work.kv_right - 1 - kv_step) * self.KV_TILE
+        if cutlass.const_expr(self.has_bias):
+            # Issued ahead of the K wait and QK, so the copies overlap both. The refill follows
+            # this warp's reads of the previous tile, which its P store already depends on
+            # (SDPA Rule S15's stored-result order); the barrier joins the warp's lanes.
+            prims.bar_warp_sync(cute.arch.FULL_MASK)
+            self.stage_bias_tile(work, local_tid, softmax_params.bias_tensor, softmax_params.bias, kv_seq_idx)
         bars.mb_tma_k_full.wait(kv_full_state.phase)
-        mma_qk(mma_params, s_regs, ab_dtype=self.storage_dtype, head_tile=self.HEAD_TILE)
+        mma_qk(mma_params, s_regs, ab_dtype=self.storage_dtype, head_tile=self.QK_TILE)
         prims.bar_warp_sync(cute.arch.FULL_MASK)
         if prims.elect_sync():
             bars.mb_tma_k_empty.arrive()
@@ -736,7 +855,7 @@ class SM90FusedMultiHeadAttentionForward:
             rescale_output(output, alpha)
         if not v_ready:
             bars.mb_tma_v_full.wait(kv_full_state.phase)
-        if cutlass.const_expr(self.dense_kv_lengths and is_first_kv_tile):
+        if cutlass.const_expr(self.sanitize_kv_tail and is_first_kv_tile):
             self.sanitize_v_tail(basic_params.sV_raw, work, local_tid, half=0)
         mma_pv(mma_params, probability_words, is_first_kv_tile, ab_dtype=self.storage_dtype)
         prims.bar_warp_sync(cute.arch.FULL_MASK)
@@ -785,7 +904,7 @@ class SM90FusedMultiHeadAttentionForward:
         bars.mb_p_xfer_full[p_state.idx].wait(p_state.phase)
         if not v_ready:
             bars.mb_tma_v_full.wait(v_full_state.phase)
-        if cutlass.const_expr(self.dense_kv_lengths and is_first_kv_tile):
+        if cutlass.const_expr(self.sanitize_kv_tail and is_first_kv_tile):
             self.sanitize_v_tail(basic_params.sV_raw, basic_params.work, local_tid, half=1)
         mma_pv(mma_params, p_desc + p_state.idx * (self.p_xfer_elems * self.storage_dtype.bytes // 16), is_first_kv_tile, ab_dtype=self.storage_dtype)
         prims.bar_warp_sync(cute.arch.FULL_MASK)
@@ -838,6 +957,7 @@ class SM90FusedMultiHeadAttentionForward:
                         work.output_batch,
                         self.tma_orders[3],
                         d_coord=cutlass.Int32(half * self.PV_HALF),
+                        batched=self.thd_split,
                     ),
                 )
                 tma_store_commit()
@@ -871,6 +991,8 @@ class SM90FusedMultiHeadAttentionForward:
         batch,
         block_table=None,
         block_table_v=None,
+        bias=None,
+        sBias_raw=None,
     ):
         """Resolve one (Q tile, head, batch) work tile and run this thread's role on it.
 
@@ -902,6 +1024,10 @@ class SM90FusedMultiHeadAttentionForward:
             q_len = q_end - q_offset
             kv_len = cutlass.Int32(meta[batch])
             kv_offset = cutlass.Int32(meta[2 * self.b + 1 + batch])
+            if cutlass.const_expr(self.page_size > 0):
+                # Paged K/V: the table capacity bounds the walk, so an out-of-contract
+                # length never reads past a table row.
+                kv_len = cute.math.min(cute.math.max(kv_len, cutlass.Int32(0)), cutlass.Int32(self.s_kv))
             # Map slots: per-sequence O in 0..B-1, the dead-unit pad at B, the clamped
             # K/V pair at B+1 and B+2. Only O carries a sequence origin, and its clip
             # keeps this sequence's last Q_TILE-row store out of the next. Q, K and V
@@ -914,6 +1040,7 @@ class SM90FusedMultiHeadAttentionForward:
             k_desc_ptr = base + (self.b + 1) * TENSOR_MAP_QWORDS
             v_desc_ptr = base + (self.b + 2) * TENSOR_MAP_QWORDS
             lse_offset = q_offset
+            compact_offset = q_offset
             if cutlass.const_expr(self.thd_origins is not None):
                 # Caller-buffer origins: O, K and V read their own sequence's map, based at
                 # the port's origin and clipped to the sequence (slots 0..B-1, B+1..2B,
@@ -929,6 +1056,9 @@ class SM90FusedMultiHeadAttentionForward:
                 )
                 q_offset = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_Q), batch, q_offset))
                 lse_offset = cutlass.Int32(thd_port_origin(org, origin_row(self.thd_origins, ROW_STATS), batch, lse_offset))
+            if cutlass.const_expr(self.thd_split):
+                # Split partials sit at the compact prefix; the combine places final rows.
+                lse_offset = compact_offset
         # Dense device lengths are clamped to the declared envelopes, so an
         # out-of-contract value can neither address past the TMA descriptors nor move a
         # written row outside O or Stats.
@@ -963,13 +1093,16 @@ class SM90FusedMultiHeadAttentionForward:
         output_batch = batch
         if cutlass.const_expr(self.split_kv > 1):
             split = cute.arch.block_idx()[2]
+            if cutlass.const_expr(self.thd_varlen):
+                # THD launches (Q tile, head, split * B + batch).
+                split = split // self.b
             # Partition the already clipped interval. Empty splits still execute
             # the normal epilogue and publish O=0/LSE=-inf before combination.
             span = (iterations + self.split_kv - 1) // self.split_kv
             skip = cute.math.min(split * span, iterations)
             kv_right = kv_right - skip
             iterations = cute.math.min(span, iterations - skip)
-            output_batch = batch + split * self.b
+            output_batch = split if cutlass.const_expr(self.thd_varlen) else batch + split * self.b
         kv_head = head * self.heads_per_tile // self.qh_per_kh
         q_output_limit = cutlass.Int32(self.s_q) if cutlass.const_expr(self.dense_q_lengths) else q_len
         work = SimpleNamespace(
@@ -1023,10 +1156,15 @@ class SM90FusedMultiHeadAttentionForward:
                 # halves before compute_one_kv_tile publishes them, so alpha needs no
                 # initial store.
                 alpha = cutlass.Array(cutlass.Float32, 2, alignment=8)
-                scale_log2 = scale * cutlass.Float32(LOG2_E)
-                scale_log2_wide = cutlass.Float64(scale) * cutlass.Float64(LOG2_E)
+                # The softmax's natural-unit scale: the host scale, or 1 when a bias makes
+                # the scores logits before the softmax sees them.
+                softmax_scale = scale
+                if cutlass.const_expr(self.has_bias):
+                    softmax_scale = cutlass.Float32(1.0)
+                scale_log2 = softmax_scale * cutlass.Float32(LOG2_E)
+                scale_log2_wide = cutlass.Float64(softmax_scale) * cutlass.Float64(LOG2_E)
                 wide_uniform, wide_floor, wide_limit = cutlass.Boolean(False), cutlass.Float32(0.0), cutlass.Float32(0.0)
-                if cutlass.const_expr(self.scale_mode == SCALE_POSITIVE):
+                if cutlass.const_expr(self.softmax_mode == SCALE_POSITIVE):
                     # Launch-uniform: decide the scale-only guard once, in WG1 setup.
                     magnitude = cutlass.Float64(cute.math.abs(scale_log2))
                     wide_uniform = magnitude > cutlass.Float64(FLT_MAX_F64)
@@ -1035,17 +1173,21 @@ class SM90FusedMultiHeadAttentionForward:
                         limit = (limit.bitcast(cutlass.Uint32) - cutlass.Uint32(1)).bitcast(cutlass.Float32)
                     wide_floor, wide_limit = cute.arch.fmin(limit, cutlass.Float32(2.0**126)), limit
                 # Natural-log scale for finalization, FP32/FP64 log2 scales for EX2, and
-                # the launch-uniform guard terms for the per-row magnitude test.
+                # the launch-uniform guard terms for the per-row magnitude test. A bias
+                # plan also carries its operand, the staged tile and the QK scale.
                 softmax_params = SimpleNamespace(
                     anchor=anchor,
                     partial_sum=partial_sum,
                     alpha=alpha,
-                    scale=scale,
+                    scale=softmax_scale,
                     scale_log2=scale_log2,
                     scale_log2_wide=scale_log2_wide,
                     wide_uniform=wide_uniform,
                     wide_floor=wide_floor,
                     wide_limit=wide_limit,
+                    bias_tensor=bias,
+                    bias=sBias_raw,
+                    qk_scale=scale,
                 )
                 row_lse = cutlass.Array(cutlass.Float32, 2, alignment=8)
                 row_lse.store((-cutlass.Float32.inf, -cutlass.Float32.inf))
@@ -1140,9 +1282,11 @@ class SM90FusedMultiHeadAttentionForward:
                     for row_half in cutlass.range_constexpr(2):
                         total = quad_reduce(softmax_params.partial_sum[row_half], "sum")
                         if cutlass.const_expr(self.fold_sink):
-                            inv, value = normalize_sink_row(softmax_params.anchor[row_half], softmax_params.scale, total, logits[row_half], self.scale_mode)
+                            inv, value = normalize_sink_row(softmax_params.anchor[row_half], softmax_params.scale, total, logits[row_half], self.softmax_mode)
                         else:
-                            inv, value = normalize_row(softmax_params.anchor[row_half], softmax_params.scale, softmax_params.scale_log2, total, self.scale_mode)
+                            inv, value = normalize_row(
+                                softmax_params.anchor[row_half], softmax_params.scale, softmax_params.scale_log2, total, self.softmax_mode
+                            )
                         if cutlass.const_expr(self.fold_sink and self.dense_q_lengths):
                             inv = cutlass.Float32(0.0) if trimmed[row_half] else inv
                             value = cutlass.Float32(-cutlass.Float32.inf) if trimmed[row_half] else value
@@ -1202,6 +1346,8 @@ class SM90FusedMultiHeadAttentionForward:
                                     origin = cutlass.Int64(work.output_batch) * cutlass.Int64(lse.stride[0])
                                 else:
                                     origin = cutlass.Int64(work.lse_offset) * cutlass.Int64(lse.stride[2])
+                                    if cutlass.const_expr(self.thd_split):
+                                        origin = origin + cutlass.Int64(work.output_batch) * cutlass.Int64(lse.stride[0])
                                 # Base-2 Stats fold at the store: finalization without
                                 # KV work writes a sink logit or -inf without
                                 # normalizing. -inf stays -inf.
@@ -1272,6 +1418,7 @@ class SM90FusedMultiHeadAttentionForward:
         scale: cutlass.Float32,
         block_table=None,
         block_table_v=None,
+        bias=None,
     ):
         """Run one work tile per CTA: allocate, decode, then run the three roles.
 
@@ -1283,14 +1430,19 @@ class SM90FusedMultiHeadAttentionForward:
         # 1024 B, one SW128 swizzle atom (8 rows x 128 B) and what every WGMMA
         # descriptor assumes; the FP32 row-factor arrays to 128 B; each mbarrier array
         # to 16 B, with a ring's stages 8 B apart.
-        sQ_raw = cutlass.Array(self.storage_dtype, self.qkv_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
-        sK_raw = cutlass.Array(self.storage_dtype, self.qkv_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
-        sVO_raw = cutlass.Array(self.storage_dtype, self.qkv_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
+        sQ_raw = cutlass.Array(self.storage_dtype, self.qk_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
+        sK_raw = cutlass.Array(self.storage_dtype, self.qk_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
+        sVO_raw = cutlass.Array(self.storage_dtype, self.KV_TILE * self.HEAD_TILE, alignment=1024, space=cutlass.AddressSpace.smem)
         sV_raw = sVO_raw
         sO_raw = sVO_raw
         sP_xfer_raw = cutlass.Array(self.storage_dtype, self.P_STAGES * self.p_xfer_elems, alignment=1024, space=cutlass.AddressSpace.smem)
         sAlpha_xfer_raw = cutlass.Array(cutlass.Float32, self.row_factor_elems, alignment=128, space=cutlass.AddressSpace.smem)
         sInvSum_xfer_raw = cutlass.Array(cutlass.Float32, self.row_factor_elems, alignment=128, space=cutlass.AddressSpace.smem)
+        # The staged bias tile (has_bias only): Q_TILE x KV_TILE elements, written by WG1's
+        # cp.async copies and read by the same warp (stage_bias_tile).
+        sBias_raw = None
+        if cutlass.const_expr(self.has_bias):
+            sBias_raw = cutlass.Array(self.bias_dtype, self.Q_TILE * self.KV_TILE, alignment=128, space=cutlass.AddressSpace.smem)
         bars = Bars(
             mb_tma_q_full=MBarrier(
                 cutlass.Array(cutlass.Int64, 1, alignment=16, space=cutlass.AddressSpace.smem),
@@ -1364,21 +1516,21 @@ class SM90FusedMultiHeadAttentionForward:
         # Arrays instead.
         sQ = SmemTile(
             base=sQ_raw,
-            elems_per_stage=self.qkv_tile_elems,
+            elems_per_stage=self.qk_tile_elems,
             leading_byte_offset=0,
             stride_byte_offset=0,
             layout=prims.Tcgen05SmemSwizzle.SWIZZLE_128B,
-            tma_loads_per_tile=self.tma_swizzle_chunks,
+            tma_loads_per_tile=self.QK_TILE // self.swizzle_chunk_elems,
             tma_granu_elems=self.swizzle_chunk_elems,
             tma_subtile_stride_elems=self.slab_elements,
         )
         sK = SmemTile(
             base=sK_raw,
-            elems_per_stage=self.qkv_tile_elems,
+            elems_per_stage=self.qk_tile_elems,
             leading_byte_offset=0,
             stride_byte_offset=0,
             layout=prims.Tcgen05SmemSwizzle.SWIZZLE_128B,
-            tma_loads_per_tile=self.tma_swizzle_chunks,
+            tma_loads_per_tile=self.QK_TILE // self.swizzle_chunk_elems,
             tma_granu_elems=self.swizzle_chunk_elems,
             tma_subtile_stride_elems=self.slab_elements,
         )
@@ -1430,7 +1582,7 @@ class SM90FusedMultiHeadAttentionForward:
             # underfills the machine. A PackGQA tile already holds its group, so its head
             # ratio is 1. lpt_l2_tile_coords floors its per-group bytes and group count at
             # 1, so its wrapping Int32 product cannot matter.
-            row_bytes = 2 * self.HEAD_TILE * self.storage_dtype.bytes
+            row_bytes = (self.QK_TILE + self.HEAD_TILE) * self.storage_dtype.bytes
             groups = SCHED_L2_BUDGET_BYTES // max(1, self.s_kv * row_bytes)
             l2_bytes = (1 << groups.bit_length() - 1) * self.s_kv * row_bytes if groups > 1 else 0
             tile, head, batch = lpt_l2_tile_coords(
@@ -1445,6 +1597,8 @@ class SM90FusedMultiHeadAttentionForward:
             )
         elif cutlass.const_expr(self.sched_policy != SCHED_NATURAL):
             tile, head, batch = lpt_tile_coords(tile, cutlass.Int32(self.heads), cutlass.Int32(self.b), cutlass.Int32(self.q_tiles))
+        elif cutlass.const_expr(self.thd_split):
+            batch = batch % self.b
         elif cutlass.const_expr(self.split_kv > 1):
             batch = tile // (self.q_tiles * self.heads)
             head = tile // self.q_tiles % self.heads
@@ -1474,6 +1628,8 @@ class SM90FusedMultiHeadAttentionForward:
             batch,
             block_table,
             block_table_v,
+            bias,
+            sBias_raw,
         )
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -1502,6 +1658,7 @@ class SM90FusedMultiHeadAttentionForward:
         stream: cuda_driver.CUstream,
         block_table: Optional[cute.Tensor] = None,
         block_table_v: Optional[cute.Tensor] = None,
+        bias: Optional[cute.Tensor] = None,
     ) -> None:
         """Build the port maps, run the THD setup when packed, and launch the kernel.
 
@@ -1536,13 +1693,15 @@ class SM90FusedMultiHeadAttentionForward:
             ``None`` for a port without them; likewise ``thd_ro_k`` .. ``thd_ro_lse``.
             Each THD view's token extent is then that port's own capacity.
         :param stream: CUDA stream of the THD setup launch and the attention launch.
+        :param bias: ``has_bias`` only: the ``(B_b, H_b, S_q, S_kv)`` additive bias, B_b and
+            H_b each 1 or the full extent, its key dim contiguous. ``None`` otherwise.
         """
 
         # The shared prepared binder validates addresses, extents and Int64 strides.
         # Each port's compile-time axis order also drives the kernel's coordinates.
-        def port_tma_desc(tensor, heads, rows, stride_order):
+        def port_tma_desc(tensor, heads, rows, stride_order, batched=False):
             box = (1, heads, rows // heads, self.swizzle_chunk_elems)
-            if cutlass.const_expr(self.thd_varlen):
+            if cutlass.const_expr(self.thd_varlen and not batched):
                 # The packed token total is dynamic and a zero-extent map is invalid:
                 # keep one unread token.
                 tokens = cute.math.max(cutlass.Int32(tensor.shape[2]), cutlass.Int32(1))
@@ -1552,9 +1711,9 @@ class SM90FusedMultiHeadAttentionForward:
 
         tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc = (
             port_tma_desc(q, self.heads_per_tile, self.Q_TILE, self.tma_orders[0]),
-            port_tma_desc(k, 1, self.kv_tma_rows, self.tma_orders[1]),
-            port_tma_desc(v, 1, self.kv_tma_rows, self.tma_orders[2]),
-            port_tma_desc(o, self.heads_per_tile, self.Q_TILE, self.tma_orders[3]),
+            port_tma_desc(k, 1, self.kv_tma_rows, self.tma_orders[1], batched=self.page_size > 0),
+            port_tma_desc(v, 1, self.kv_tma_rows, self.tma_orders[2], batched=self.page_size > 0),
+            port_tma_desc(o, self.heads_per_tile, self.Q_TILE, self.tma_orders[3], batched=self.thd_split),
         )
         # The LPT policies launch the same tiles on one axis, which kernel unflattens.
         # THD is NATURAL, over ceil(thd_max_sq / tokens_per_tile) tiles.
@@ -1566,7 +1725,7 @@ class SM90FusedMultiHeadAttentionForward:
             if cutlass.const_expr(tuple(seq_kv_lens.shape) != (meta_words,)):
                 raise ValueError(f"prefill_d512_f16_sm90: THD seq_kv_lens must be the ({meta_words},) metadata tensor")
             q_tiles = (thd_max_sq + self.tokens_per_tile - 1) // self.tokens_per_tile
-            grid = (q_tiles, cutlass.Int32(self.heads), cutlass.Int32(self.b))
+            grid = (q_tiles, cutlass.Int32(self.heads), cutlass.Int32(self.b * self.split_kv))
         if cutlass.const_expr(self.thd_origins is not None):
             # Caller-buffer origins: metadata, the clamped per-port token origins and one
             # map per sequence for O, K and V, released to the tensor-map proxy exactly as
@@ -1606,6 +1765,8 @@ class SM90FusedMultiHeadAttentionForward:
                 token_strides,
                 capacities,
                 self.thd_origins,
+                self.page_size > 0,
+                self.thd_split,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         elif cutlass.const_expr(self.thd_varlen):
             # The shared THD setup launch: one elected thread writes the metadata, the
@@ -1633,6 +1794,7 @@ class SM90FusedMultiHeadAttentionForward:
                 cutlass.Int64(o.stride[2]),
                 cutlass.Int32(self.tokens_per_tile),
                 q_tiles * cutlass.Int32(self.heads * self.b),
+                clamp_kv=self.page_size == 0,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         # Only a has_sink specialization reads sinks; any other plan would ignore the
         # operand.
@@ -1640,6 +1802,15 @@ class SM90FusedMultiHeadAttentionForward:
             raise ValueError("prefill_d512_f16_sm90: sinks must be provided exactly when the kernel is configured with has_sink")
         if cutlass.const_expr(sinks is not None and tuple(sinks.shape) != (self.h_q,)):
             raise ValueError(f"prefill_d512_f16_sm90: sinks must have shape (H_q,) = ({self.h_q},); got {tuple(sinks.shape)}")
+        if cutlass.const_expr(self.has_bias != (bias is not None)):
+            raise ValueError("prefill_d512_f16_sm90: bias must be provided exactly when the kernel is configured with has_bias")
+        # Static bias extents must match the declared plane; the pointer host's are runtime values the binder checked.
+        if cutlass.const_expr(
+            bias is not None and any(isinstance(extent, int) and extent != size for extent, size in zip(bias.shape[2:], (self.s_q, self.s_kv)))
+        ):
+            raise ValueError(
+                f"prefill_d512_f16_sm90: bias must be (1|B, 1|H_q, S_q, S_kv) with (S_q, S_kv) = ({self.s_q}, {self.s_kv}); got {tuple(bias.shape)}"
+            )
         # The declared problem sizes the grid, the KV-head addressing and the Stats
         # store, so each operand must carry it. A THD port is a batch-1 view whose token
         # total has no static extent.
@@ -1658,6 +1829,10 @@ class SM90FusedMultiHeadAttentionForward:
         read_kv_lens = seq_kv_lens if cutlass.const_expr(self.thd_varlen or self.dense_kv_lengths) else None
         if cutlass.const_expr(self.page_size > 0):
             self.kernel(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, read_q_lens, read_kv_lens, scale, block_table, block_table_v).launch(
+                grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream
+            )
+        elif cutlass.const_expr(self.has_bias):
+            self.kernel(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, read_q_lens, read_kv_lens, scale, None, None, bias).launch(
                 grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream
             )
         else:
@@ -1699,14 +1874,28 @@ def compile(  # noqa: A001
     also bound the GMEM maps. This front coerces them to plain ints: ``template_key`` refuses a
     non-plain argument, which would drop the persisted cache entry.
     """
-    reason = head_dims_mismatch(d_qk, d_v)
+    reason = head_dims_mismatch(
+        d_qk,
+        d_v,
+        h_q=h_q,
+        h_kv=h_kv,
+        s_q=s_q,
+        page_size=PARAMS.page_size,
+        thd=PARAMS.thd_varlen,
+        sink=PARAMS.has_sink,
+        bias=PARAMS.has_bias,
+        causal=PARAMS.causal,
+        bottom_right=PARAMS.bottom_right is not False,
+        windowed=PARAMS.window_left is not None or PARAMS.window_right is not None,
+    )
     if reason is not None:
         raise ValueError(f"prefill_d512_f16_sm90: {reason}")
     d_qk, d_v = int(d_qk), int(d_v)
     if max(d_qk, d_v) > PARAMS.head_tile:
         raise ValueError("SM90 declared dimensions exceed the specialized head tile")
     if PARAMS.thd_varlen:
-        s_q = s_kv = 0
+        # A paged plan keeps S_kv: the page-table capacity bounds the KV walk.
+        s_q, s_kv = 0, s_kv if PARAMS.page_size else 0
     return _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, target=target, d_qk=d_qk, d_v=d_v)
 
 
@@ -1741,32 +1930,41 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         thd_origins=PARAMS.thd_origins,
         split_kv=PARAMS.split_kv,
         page_size=PARAMS.page_size,
+        has_bias=PARAMS.has_bias,
+        bias_fp32=PARAMS.bias_fp32,
     )
 
     # Axis order is plan metadata, shared by descriptor construction and kernel
     # coordinates. Physical strides are Int64 runtime leaves in the pointer host.
-    def order(stride, shape, heads):
-        if PARAMS.thd_varlen:
+    def order(stride, shape, heads, pool=False):
+        if PARAMS.thd_varlen and not pool:
             return (2, 0, 1)
         return (3, *sorted(range(3), key=lambda mode: (stride[mode], shape[mode], mode))) if heads == 1 else (3, 1, 2, 0)
 
     kernel.thd_lse_head_stride = int(lse_stride[1]) if PARAMS.thd_varlen and lse_stride else 0
+    paged = PARAMS.page_size > 0
     kernel.tma_orders = tuple(
-        order(stride, shape, heads)
-        for stride, shape, heads in (
-            (q_stride, (b, h_q, s_q), kernel.heads_per_tile),
-            (k_stride, (b, h_kv, s_kv), 1),
-            (v_stride, (b, h_kv, s_kv), 1),
-            (o_stride, (b, h_q, s_q), kernel.heads_per_tile),
+        order(stride, shape, heads, pool)
+        for stride, shape, heads, pool in (
+            (q_stride, (b, h_q, s_q), kernel.heads_per_tile, False),
+            (k_stride, (b, h_kv, s_kv), 1, paged),
+            (v_stride, (b, h_kv, s_kv), 1, paged),
+            (o_stride, (b, h_q, s_q), kernel.heads_per_tile, False),
         )
     )
+    if PARAMS.thd_varlen and PARAMS.split_kv > 1:
+        # Compact [split, token, head, D] partials: split is the map's outer axis.
+        kernel.tma_orders = (*kernel.tma_orders[:3], (3, 1, 2, 0))
     return compile_host(
         kernel,
         STORAGE_DTYPE,
         d_qk,
         d_v,
-        PARAMS.has_lse,
+        # A THD split always writes partial Stats; this names the final (declared) output.
+        lse_stride is not None if kernel.thd_split else PARAMS.has_lse,
         bool(PARAMS.thd_varlen and lse_stride and lse_stride[2] == 1 and lse_stride[1] != 1),
         _cache_key,
         target,
+        bias_dtype=kernel.bias_dtype,
+        split_host=_host_thd_split if kernel.thd_split else None,
     )

@@ -24,7 +24,7 @@
 4. **Qualify on the frozen holdout, once, at the frozen head.** The holdout must exercise every class the entries cover (on- and off-tile S_kv, every layout), was never used to fit or to choose a feature or constant, and is consumed by the run.
 5. **Score.** The tool prints generated vs measured-default vs backend-only regret on train and holdout. The holdout must show no case where the generated choice is slower than the measured default beyond noise.
    A bounded declaration (`shape_overrides`, e.g. FlashInfer's ragged envelope) is classified on what it declares (layout `*_bounded`), so one entry answers every live shape under the declaration and some cells will trail the default by construction. Write its per-class bar (geomean vs the measured default, worst-cell cap) into the study record before the holdout is read, and score it on the realized shapes.
-6. **Emit:** `gen.py study.json --emit` prints the entries. Paste them as one block under a comment naming the study, part, cuDNN version and case counts.
+6. **Emit:** `gen.py study.json --emit` prints the entries, leaving out any entry that placement without it answers the same way on every train cell of its class (reported as "restates placement without it"). Paste them as one block under a comment naming the study, part, cuDNN version and case counts.
 
 ## Criterion-constrained fit (`--constrained`)
 
@@ -45,3 +45,19 @@ gen.py study.json --score RULES.json holdout.jsonl ...                          
 When a study fails on a few cells, pool its train and holdout (`train` takes a list of paths) as the next study's train, and score once on a fresh holdout at new head pairs. Where the pooled data's default leg was timed under entries that have since changed, take the backend-only leg as the default (see `sm80_paged_d256_d192_v3_20261117/pool.py`). Time on a full-power board: record `power.limit` per shard.
 
 Entries carry the study id. Re-run the study when a kernel change touches the row's capabilities.
+
+## Near-best test fixture
+
+`test/python/sdpa/frost/test_placement_near_best.py` checks that the default dispatch's first leg is near the faster of the two recorded legs on `placement_cells.json.gz`: nightly rows plus cells of the studies behind table entries. `near_best_cells.py` builds it:
+
+```
+near_best_cells.py extract gb200=<run dir>,10.0,152 ... --out cells.json        # nightly rows -> facts + legs
+near_best_cells.py verdicts cells.json --out v_<sha>.json                        # once per nightly commit, in that tree
+near_best_cells.py study <study.json> ... --out study_cells.json                 # in the tree under test
+near_best_cells.py freeze cells.json gb200=v_<sha>.json ... --studies study_cells.json --out frozen.json.gz
+near_best_cells.py publish frozen.json.gz --out placement_cells.json.gz --private private_cells.json.gz
+```
+
+`freeze` drops a nightly row whose verdict at its own commit does not reproduce the measured default (an offline fact gap) or whose FROST plan the default would not run (unpriced). A study cell is kept only when the tree under test runs the FROST plan the study timed. The SM count is part of the facts: pass the nightly part's (GB300 152, Rubin 212 on the current boards; a wrong count shows as plans that do not reproduce). Refresh after a kernel or split change, or when a study lands: add the new study's JSON to `study`. The test reports a cell as stale when the default's first FROST plan is no longer the one its timing is for, and fails past 2% stale cells.
+
+`publish` writes the checked-in file: shapes and timings as ratios to each cell's faster leg, no suite or model names and no absolute times, for the released parts in `PUBLIC_CC`. The frozen file (model names, absolute times) and the private file (cells of any part not yet released) stay off the public tree; pass the private file to an internal run with `CUDNN_FE_PLACEMENT_CELLS=<path>`.

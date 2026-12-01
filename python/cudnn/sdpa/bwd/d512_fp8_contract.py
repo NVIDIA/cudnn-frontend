@@ -14,20 +14,28 @@ def environment_error(cc, version):
     return None
 
 
-def launch_error(batch, heads, kv_heads, sq, sk):
-    """The dense D512 owners' additional limits, after ``validate_dense_bounds``.
+def fp8_format_error(cc, width, has_e5m2):
+    if width == 256 and tuple(cc) not in ((10, 0), (10, 3)):
+        return "D256 per-tensor FP8 backward requires SM100 or SM103"
+    if width != 256 and (width != 512 or has_e5m2):
+        return "requires D256 or D512; E5M2 is supported only at D256"
+    return None
 
-    Both precisions launch four CTAs per gradient tile and use the same
+
+def launch_error(batch, heads, kv_heads, sq, sk, width=512):
+    """The dense quantized owners' additional limits, after ``validate_dense_bounds``.
+
+    Each CTA owns 128 gradient columns. Both precisions use the same
     rounded Int32 delta rows. Two-byte gradients set the TMA stride bound
     even when the activation payloads are FP8. These checks also apply to
     causal schedules: the helper and owner grids still use batch/head axes.
     """
     if max(batch, heads, kv_heads) > 65535:
         return "batch/head grid dimensions must fit CUDA grid.y/z (65535)"
-    if 4 * ((max(sq, sk) + 127) // 128) > 2**31 - 1:
+    if (width // 128) * ((max(sq, sk) + 127) // 128) > 2**31 - 1:
         return "gradient tile grid exceeds CUDA grid.x"
     if batch * heads * ((sq + 127) // 128 * 128) > 2**31 - 1:
         return "rounded delta index exceeds the Int32 range"
-    if max(sq, sk) * heads * 512 * 2 >= 2**40:
+    if max(sq, sk) * heads * width * 2 >= 2**40:
         return "BSHD byte strides exceed TMA limits"
     return None

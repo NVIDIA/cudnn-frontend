@@ -62,6 +62,10 @@ _OFFERED = {
     "sdpa_bwd_sm100_d256_mxfp8": 20625,
     "sdpa_bwd_sm89": 20635,
     "sdpa_bwd_sm89_f16_d64": 20636,
+    "sdpa_bwd_d512_fp8": 20614,
+    "sdpa_bwd_d512_mxfp8": 20615,
+    "sdpa_bwd_sm120_fp8": 20616,
+    "sdpa_bwd_sm120_mxfp8": 20617,
 }
 
 
@@ -224,10 +228,10 @@ def test_sm107_d512_row_lists_one_knobless_entry_on_the_rubin_line(monkeypatch, 
     assert all(p.mode is None and p.cpp_index is None for p in plans)
 
 
-@pytest.mark.parametrize("cc, want", [((10, 7), [20605]), ((10, 0), []), ((12, 0), [])], ids=["sm107", "sm100", "sm120"])
-def test_sm107_fp8_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
+@pytest.mark.parametrize("cc, want", [((10, 7), [20605]), ((10, 0), [20614]), ((10, 3), [20614]), ((12, 0), [20616])], ids=["sm107", "sm100", "sm103", "sm120"])
+def test_d256_fp8_architecture_owner(cc, want):
     """The per-tensor FP8 d256 backward row (slot 5 -> 20605): one knob-less entry for an E4M3 ``sdpa_fp8_backward``
-    graph with FP8 gradients on Rubin; no python row serves that graph off the Rubin line."""
+    graph with FP8 gradients on Rubin; SM100/103 use 20614 and SM120 uses 20616."""
     assert any(s.name == "sdpa_bwd_sm107_fp8" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107_fp8 is not registered (plan s7)"
     facts = _facts(d_qk=256, d_v=256, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3, is_fp8=True, causal=True, device_cc=cc)
     plans = recommend("A", facts, _OFFERED)
@@ -236,13 +240,13 @@ def test_sm107_fp8_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
 
 @pytest.mark.parametrize(
     "cc, want",
-    [((10, 7), [20606]), ((11, 0), []), ((10, 0), [20625]), ((10, 3), [20625]), ((12, 0), [])],
+    [((10, 7), [20606]), ((11, 0), []), ((10, 0), [20625]), ((10, 3), [20625]), ((12, 0), [20617])],
     ids=["sm107", "sm110", "sm100", "sm103", "sm120"],
 )
 def test_sm107_mxfp8_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
     """The block-scale MXFP8 d256 backward row (slot 6 -> 20606): one knob-less entry for an E4M3 ``sdpa_mxfp8_backward`` graph
     with bf16 gradients on the Rubin line (the sm107 rows have no tile axis, unlike the SM100 MXFP8 row's single-point domain);
-    on the SM100 line only that line's own D256 chain (20625, the 20603 row's body) lists; nothing on SM120."""
+    on the SM100 line only that line's own D256 chain (20625, the 20603 row's body) lists; on SM120 only its own MXFP8 row (20617)."""
     assert any(s.name == "sdpa_bwd_sm107_mxfp8" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107_mxfp8 is not registered"
     facts = _facts(d_qk=256, d_v=256, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=True, causal=True, device_cc=cc)
     plans = recommend("A", facts, _OFFERED)
@@ -322,13 +326,15 @@ def test_sm100_d128_deterministic_entries_key_apart(monkeypatch):
                 led.add(key)
     assert led == set(entries)
     # the GB nightlies' deterministic rows: wan 2.2 / ltx 2 (d128 MHA mask-free) and gpt-oss (d64 MHA, 128-key window) lead; llama's
-    # d128 GQA 64/8 causal keeps the backend; classes without an entry (d64 causal GQA, cc 10.0 d128 mask-free GQA) and f16 trail
+    # d128 GQA 64/8 causal keeps the backend; classes without an entry (d64 causal GQA, cc 10.0 d128 mask-free GQA) trail; f16 follows
+    # its bf16 twin (DTYPE_TRANSFERS)
     for cc in ((10, 0), (10, 3)):
         assert first(facts(device_cc=cc, b=1, h_q=40, h_kv=40, s_q=7800, s_kv=7800, causal=False)) == "frost"
         assert first(facts(device_cc=cc, d_qk=64, d_v=64, b=2, h_q=128, h_kv=128, s_q=4096, s_kv=4096, window_left=127)) == "frost"
         assert first(facts(device_cc=cc, b=2, h_q=64, h_kv=8, s_q=4096, s_kv=4096)) == "backend"
         assert pt.matched_entry(row, facts(device_cc=cc, d_qk=64, d_v=64, b=2, h_q=64, h_kv=8, s_q=4096, s_kv=4096)) is None
-        assert first(facts(device_cc=cc, b=1, h_q=40, h_kv=40, s_q=7800, s_kv=7800, causal=False, dtype=cudnn.data_type.HALF)) == "backend"
+        assert first(facts(device_cc=cc, b=1, h_q=40, h_kv=40, s_q=7800, s_kv=7800, causal=False, dtype=cudnn.data_type.HALF)) == "frost"
+        assert first(facts(device_cc=cc, b=2, h_q=64, h_kv=8, s_q=4096, s_kv=4096, dtype=cudnn.data_type.HALF)) == "backend"
     assert pt.matched_entry(row, facts(device_cc=(10, 0), b=2, h_q=64, h_kv=8, s_q=4096, s_kv=4096, causal=False)) is None
 
 
@@ -427,7 +433,66 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
     assert pt.matched_entry(row, facts(device_cc=(10, 3), causal=False)) is None
     assert first(facts(device_cc=(10, 3), causal=False)) == "backend"
     assert first(facts(device_cc=(10, 3), causal=True, thd=True, max_total_seq_len_q=4 * 8192, deterministic=True)) == "backend"
-    assert first(facts(device_cc=(10, 3), causal=True, dtype=cudnn.data_type.HALF)) == "backend"
+    # f16 follows the study's bf16 classes (DTYPE_TRANSFERS) and nothing else
+    assert first(facts(device_cc=(10, 3), causal=True, dtype=cudnn.data_type.HALF)) == "frost"
+    assert first(facts(device_cc=(10, 3), causal=False, dtype=cudnn.data_type.HALF)) == "backend"
+
+
+@pytest.mark.parametrize(
+    "dt, cc, over, lead",
+    [
+        ("fp8", (10, 0), dict(h_kv=1), True),  # causal GQA D128
+        ("fp8", (10, 3), dict(h_kv=1), False),
+        ("fp8", (10, 0), dict(), False),  # tile-aligned MHA D128
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, window_left=127), True),
+        ("fp8", (10, 0), dict(d_qk=64, d_v=64, causal=False), False),  # D64 without a window: parity
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, causal=False), False),
+        ("mxfp8", (10, 3), dict(h_kv=1), True),
+        ("mxfp8", (10, 0), dict(h_kv=1, deterministic=True), True),
+        ("mxfp8", (10, 0), dict(h_kv=1, causal=False), False),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64), False),
+        ("mxfp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1, window_left=127, deterministic=True), True),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, window_left=127), False),  # MHA window: parity
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1), False),
+        ("mxfp8", (10, 0), dict(d_qk=192, d_v=128, h_kv=1), False),
+        ("mxfp8", (10, 0), dict(h_kv=1, s_kv=512), False),  # unequal lengths: not measured
+        ("fp8", (10, 0), dict(h_kv=1, dtype_o=cudnn.data_type.BFLOAT16), False),  # gradient dtypes not measured
+        ("mxfp8", (10, 0), dict(h_kv=1, dtype_o=cudnn.data_type.HALF), False),
+    ],
+)
+def test_sm100_quantized_bodies_lead_only_inside_their_box(monkeypatch, dt, cc, over, lead):
+    """The SM100 / SM103 FP8 and MXFP8 bodies are offered by default: ahead of the backend inside the measured box
+    (study sm100_fp8_bwd_default_20261201), behind LAST_RESORT elsewhere; the FROST opt-in keeps them first everywhere.
+    One representative graph per class."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.bwd import heuristics
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd")
+    bodies = ("sdpa_bwd_sm100_d128_fp8_pair", "sdpa_bwd_sm100_d128_fp8_accumulation", "sdpa_bwd_sm100_mxfp8_pair")
+    assert not any(family.slots[n].opt_in for n in bodies)
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    fp8 = dt == "fp8"
+    facts = _facts(
+        **{
+            "device_cc": cc,
+            "h_q": 8,
+            "h_kv": 8,
+            "s_q": 4096,
+            "s_kv": 4096,
+            "dtype": cudnn.data_type.FP8_E4M3,
+            "dtype_o": cudnn.data_type.FP8_E4M3 if fp8 else cudnn.data_type.BFLOAT16,
+            "is_fp8": fp8,
+            "is_mxfp8": not fp8,
+            **over,
+        }
+    )
+    tag = lambda p: "backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost"
+    plans = heuristics.propose("A", facts, _OFFERED)
+    assert [p.engine_id for p in plans if tag(p) == "frost"], "no quantized body admits the graph"
+    assert [tag(p) for p in plans] == (["frost"] if lead else ["backend", "last_resort", "frost"])
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    assert [tag(p) for p in heuristics.propose("A", facts, _OFFERED)] == ["frost"]
 
 
 def test_trail_only_rows_rank_behind_the_backend(monkeypatch):
@@ -553,9 +618,9 @@ def test_rtx5090_backward_entries_lift_the_sm120_row_on_cc_12_0(monkeypatch):
             for s_q, s_kv in ((512, 1024), (1024, 512)):  # the key does not see squareness, the guard does
                 assert pt.lookup("sdpa_bwd_sm120", facts(dtype=dtype, d_qk=d, d_v=d, causal=False, s_q=s_q, s_kv=s_kv)) is True
                 assert order(dtype=dtype, d_qk=d, d_v=d, causal=False, s_q=s_q, s_kv=s_kv) == trails
-            # Deterministic graphs are classes of their own (sm120_det_bwd_20261117, bf16 only; no holdout cell exercised d128 causal MHA).
+            # Deterministic graphs are classes of their own (sm120_det_bwd_20261117, lent to f16; no holdout cell exercised d128 causal MHA).
             det = order(dtype=dtype, d_qk=d, d_v=d, deterministic=True)
-            if (dtype, d) == (cudnn.data_type.BFLOAT16, 64):
+            if d == 64:
                 assert det[0] == "frost", det
             else:
                 assert det == trails, (dtype, d, det)
@@ -630,7 +695,11 @@ def test_rubin_d256_backward_entries_lead_thd_and_full_length_bshd(monkeypatch):
         if layout == "dense":  # the key does not see per-batch lengths; the guard does
             assert order(**shape, padded=True) == trails, key
             assert order(**shape, seq_q_trim=True) == trails, key
-        assert order(**shape, dtype=cudnn.data_type.HALF) == trails, key
+        f16 = order(**shape, dtype=cudnn.data_type.HALF)
+        if pt.TABLE[key].study in pt.DTYPE_TRANSFERS[("sdpa_bwd_sm107", "f16")][1]:  # f16 follows the classes lent to it
+            assert f16[0] == "frost", key
+        else:
+            assert f16 == trails, key
         assert order(**shape, window_left=1024, bottom_right=True) == trails, key
         assert order(**shape, deterministic=True) == trails, key
 

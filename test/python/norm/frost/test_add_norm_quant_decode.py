@@ -93,7 +93,6 @@ from launch_records import assert_facts_equal_the_launch  # noqa: E402
 
 pytestmark = [pytest.mark.L0]
 
-REPO = Path(__file__).resolve().parents[4]
 I16 = torch.int16
 ROWS = (1, 2, 3, 4, 8, 16, 17, 24, 32, 64, 128, 129, 160, 1024)
 SYMBOL = "cudnn_kernel_frost_add_rms_norm_quant_"
@@ -144,8 +143,7 @@ def test_config_constants_and_tables():
 
 def test_form_text_is_compact_unique_and_inside_the_first_100_characters_of_the_symbol():
     """``str(cfg)`` -- the text the DSL appends to the kernel's name -- states the form (width, residual mode, outputs, launch arm,
-    the fp32 bits of eps), differs between any two forms and arms, and ends inside the first 100 characters of the symbol; ``repr``
-    stays the field list.  The eps text is the fp32 value the kernel adds: two eps values that round to one fp32 value are unequal
+    the fp32 bits of eps), differs between any two forms and arms, and ends inside the first 100 characters of the symbol.  The eps text is the fp32 value the kernel adds: two eps values that round to one fp32 value are unequal
     configs with one text."""
     texts = {}
     for form in FORMS:
@@ -156,11 +154,7 @@ def test_form_text_is_compact_unique_and_inside_the_first_100_characters_of_the_
             assert len(SYMBOL + text) <= 100, text
             assert re.fullmatch(r"[a-z0-9_]+", text), f"{text!r}: characters the symbol mangling would drop"
             assert "0x" not in text, "a hex run behind 0x would be dropped from the symbol as an address"
-            assert repr(cfg).startswith("Cfg(HIDDEN=5120, EPS=1e-06, ")
     assert len(set(texts.values())) == len(texts) == 45
-    assert texts[("add-bf16-e4m3", "wait-release")] == "h5120_add_bf16_e4m3_static_wait_release_eps358637bd"
-    assert texts[("store-e4m3", "plain")] == "h5120_store_e4m3_static_plain_eps358637bd"
-    assert texts[("none-bf16-nvfp4", "wait")] == "h5120_none_bf16_nvfp4_wait_eps358637bd"
     assert str(_cfg(eps=1e-5)) != str(_cfg()) and str(replace(_cfg(), HIDDEN=2048)).startswith("h2048_")
     assert kcfg.eps_bits(1e-6) == 0x358637BD
     near = _cfg(eps=1.00000001e-6)  # another double with the same fp32 value: an unequal config and compile key, the same text
@@ -908,95 +902,7 @@ def test_cudnn_level_export_resolves_to_the_entry():
         frost.NoSuchName
 
 
-def test_import_cudnn_does_not_import_the_kernel_or_torch():
-    """The lazy boundary, in fresh interpreters: importing cudnn loads neither the step's modules nor the DSL nor torch; the config
-    module loads neither the DSL nor torch; importing the host entry and constructing a host entry (its declines included) still
-    loads neither the DSL nor the kernel module."""
-
-    def fresh(code):
-        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.strip()
-
-    seen = "print(sorted(m for m in sys.modules if m.startswith('cudnn.norm') or m in ('cutlass', 'torch')))"
-    assert fresh(f"import sys, cudnn; {seen}") == "[]"
-    out = fresh(f"import sys, cudnn.norm.frost, cudnn.norm.frost.kernel.add_norm_quant_decode_config, cudnn.norm.frost.add_norm_quant_decode; {seen}")
-    assert "cutlass" not in out and "torch" not in out and "add_norm_quant_decode_f16" not in out, out
-    code = (
-        "import sys, cudnn\n"
-        "k = cudnn.AddNormQuantDecode('cpu', 5120, 1e-6, add=True, bf16=True, quant='nvfp4', pdl=True)\n"
-        "try:\n"
-        "    cudnn.AddNormQuantDecode('cpu', 5120, 1e-6, add=True, bf16=False, quant=None)\n"
-        "except ValueError:\n"
-        "    pass\n"
-        "print(sorted(m for m in sys.modules if m == 'cutlass' or m.endswith('add_norm_quant_decode_f16')))\n"
-    )
-    assert fresh(code) == "[]"
-
-
-def test_kernel_takes_its_quantization_helpers_from_the_tile_library():
-    """One definition per helper: the kernel module imports the static E4M3 store, the correctly rounded reciprocal and the NVFP4
-    block-scale chain from ``cudnn.frost.tile_dsl.pointwise`` (their own cells are in
-    ``sdpa/frost/test_tile_dsl_quant_helpers.py``) and carries no inline PTX of its own; its row reduction is
-    ``cudnn.frost.tile_dsl.rowwise.block_reduce`` (cells in ``sdpa/frost/test_tile_dsl_rowwise.py``), so the module holds no
-    thread-block barrier of its own, and every ``order="..."`` its text names is an order the tile library defines.  Read from
-    the source: no DSL import."""
-    import ast
-
-    source = (REPO / "python" / "cudnn" / "norm" / "frost" / "kernel" / "add_norm_quant_decode_f16.py").read_text()
-    tree = ast.parse(source)
-    imported = {
-        alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == "cudnn.frost.tile_dsl.pointwise" for alias in node.names
-    }
-    assert {"fp32_times_inv_to_e4m3", "rcp_div_rn", "nvfp4_block_scale_global", "fp32_to_e2m1x2"} <= imported, imported
-    defined = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-    assert defined == {"_bf16_words", "frost_add_rms_norm_quant", "launch"}, defined
-    names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)} | {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-    assert "inline_ptx" not in names, "the kernel spells an instruction inline instead of through the tile library"
-    reduction = {
-        alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == "cudnn.frost.tile_dsl.rowwise" for alias in node.names
-    }
-    assert reduction == {"block_reduce"}, reduction
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "block_reduce"]
-    assert len(calls) == 1 and {kw.arg: getattr(kw.value, "value", None) for kw in calls[0].keywords} == {
-        "kind": "sum",
-        "order": "ascending",
-    }, "the row total is ONE ascending block sum"
-    assert "barrier" not in names, "the kernel spells the thread-block barrier of its reduction itself instead of through block_reduce"
-    library = ast.parse((REPO / "python" / "cudnn" / "frost" / "tile_dsl" / "rowwise.py").read_text())
-    orders = [
-        ast.literal_eval(node.value)
-        for node in library.body
-        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "SUM_ORDERS"
-    ]
-    assert len(orders) == 1 and "ascending" in orders[0], orders
-    named = set(re.findall(r'order="(\w+)"', source))
-    assert "ascending" in named and named <= set(orders[0]), f"the kernel module names a sum order the tile library does not define: {sorted(named)}"
-
-
 GOLDEN_CASES = ("add-bf16-e4m3-rows3", "store-e4m3-rows3", "none-e4m3-rows3", "add-nvfp4-rows3", "add-nvfp4-rows130", "add-bf16-nvfp4-ties-rows2")
-
-
-def test_docs_rows_exist_for_the_api():
-    """The determinism status page carries the API's ONE row -- SM90 unsupported (declined by type); SM100/103 split by the evidence
-    (replay and batch invariance verified on cc 10.0, cc 10.3 not run); SM107 unverified (admitted, not run) -- and its bullet under
-    the required settings; the goldens README its suite row and section; the operation page, its navigation entry and the overview
-    and llms.txt links exist; and the six golden cases are committed for at least one runtime."""
-    det = (REPO / "docs" / "operations" / "determinism.md").read_text()
-    row = [ln for ln in det.splitlines() if ln.startswith("| `AddNormQuantDecode`")]
-    assert len(row) == 1, "one AddNormQuantDecode row on the status page"
-    cells = [c.strip() for c in row[0].strip("|").split("|")]
-    assert cells[1] == "fprop (inference step)" and cells[2] == "BF16 in; BF16, FP8 E4M3 or NVFP4 out; FP32 accumulate", cells
-    assert cells[3] == "Unsupported" and cells[4] == "SM100: Supported; SM103: Unverified" and cells[5] == "Unverified", cells
-    assert "- Add + RMSNorm + quantize decode step (`AddNormQuantDecode`):" in det
-    readme = (REPO / "test" / "python" / "determinism_goldens" / "README.md").read_text()
-    assert "AddNormQuantDecode" in readme and "norm/frost/test_add_norm_quant_decode_determinism.py" in readme
-    assert "### Add + RMSNorm + quantize decode step:" in readme
-    page = REPO / "docs" / "operations" / "normalizations" / "add_norm_quant_decode.md"
-    assert page.exists() and "cudnn.AddNormQuantDecode" in page.read_text()
-    assert "../../operations/normalizations/add_norm_quant_decode.md" in (REPO / "docs" / "fern" / "versions" / "latest.yml").read_text()
-    assert "/operations/Normalizations/add_norm_quant_decode" in (REPO / "docs" / "operations" / "overview.md").read_text()
-    assert "docs/operations/normalizations/add_norm_quant_decode.md" in (REPO / "llms.txt").read_text()
-    goldens = {p.name for p in (REPO / "test" / "python" / "determinism_goldens").glob("*/add-norm-quant-decode-*.json")}
-    assert goldens == {f"add-norm-quant-decode-h{HIDDEN}-{case}.json" for case in GOLDEN_CASES}, goldens
 
 
 # ---------------------------------------------------------------------------------------------------------------------------

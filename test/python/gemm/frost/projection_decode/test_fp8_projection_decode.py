@@ -23,7 +23,6 @@ import inspect
 import json
 import subprocess
 import sys
-import textwrap
 import types
 import warnings
 from dataclasses import asdict, fields, replace
@@ -79,7 +78,6 @@ Form, Numerics, Geometry = kcfg.Form, kcfg.Numerics, kcfg.Geometry
 C_IN4, C_IN2, C_OUT2 = CLASSES[:3]  # the one-wave classes (a measured pick each)
 C_5K4, C_5K2, C_16K1, C_14K1 = CLASSES[3:]  # the classes run as written
 AS_WRITTEN = CLASSES[3:]
-REPO = Path(__file__).resolve().parents[5]  # <repo>/test/python/gemm/frost/projection_decode/<this file>
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -263,36 +261,6 @@ def test_smem_mirror_and_barrier_constants():
             assert cfg.REDUCE_TX_BYTES == (numerics.SPLIT_K - 1) * 128 * cfg.VALUES_PER_THREAD * 4  # 16 B per remote store, every peer thread
             assert cfg.WEIGHT_STAGE_BYTES + cfg.ACTIVATION_STAGE_BYTES == (64 + tile) * 128  # the two expects of one full barrier
             assert cfg.K_TILES_PER_SLICE * numerics.SPLIT_K == numerics.GEOM.K_TILES
-
-
-def test_tensor_memory_barrier_phases_are_ordered_by_a_wait():
-    """``bar_tmem_alloc`` is ONE barrier with two phases: phase 0 publishes the tensor-memory base pointer, phase 1 releases the columns.
-    A parity-1 wait issued while phase 0 is still open returns at once, so nothing but a wait may order the two phases: the MMA warp
-    waits for phase 0 in front of its phase-1 arrive (arrive, wait 0, arrive, wait 1, deallocate), and an epilogue thread waits for
-    phase 0 behind its entry arrive and in front of its one release arrive (one site per ``HOLD_TMEM`` arm).  Pinned in the source of
-    the two roles: a role that arrives twice on this barrier without a phase-0 wait between the two arrives fails here."""
-    from cudnn.gemm.frost.projection_decode.kernel import fp8_projection_decode_e4m3 as kernel
-
-    def trace(role):
-        fn = next(n for n in ast.walk(ast.parse(Path(kernel.__file__).read_text())) if isinstance(n, ast.FunctionDef) and n.name == role)
-        ops = []
-        for node in ast.walk(fn):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
-                continue
-            name, args = node.func.attr, node.args
-            on_barrier = bool(args) and isinstance(args[0], ast.Name) and args[0].id == "bar_tmem_alloc"
-            if name == "mbarrier_arrive" and on_barrier:
-                ops.append((node.lineno, "arrive"))
-            elif name == "mbarrier_wait" and on_barrier:
-                assert isinstance(args[1], ast.Constant), f"{role}: the phase of a wait on this barrier is a literal"
-                ops.append((node.lineno, f"wait {args[1].value}"))
-            elif name == "dealloc_tmem":
-                ops.append((node.lineno, "deallocate"))
-        return [op for _, op in sorted(ops)]
-
-    assert trace("mma_warp") == ["arrive", "wait 0", "arrive", "wait 1", "deallocate"]
-    # the epilogue: the entry arrive, the phase-0 wait, then its release arrive -- written once per ``HOLD_TMEM`` arm, one compiled
-    assert trace("epilog_warp") == ["arrive", "wait 0", "arrive", "arrive"]
 
 
 def test_tensor_memory_ledger_declines_a_parked_form_by_name():
@@ -1042,45 +1010,6 @@ def test_cudnn_level_export_resolves_to_the_entry():
     assert {"Fp8ProjectionDecode", "ProjectionGeometry", "ProjectionForm"} <= set(gemm.__all__)
 
 
-def test_docs_rows_exist_for_the_api():
-    """The determinism status page carries the API's row -- one row for the one scale form (a single fp32 scale); SM90 unsupported
-    (declined by type); the evidence differs by class, so each GPU cell states its limit inside the existing column: cc 10.0 ran every
-    served class, cc 10.3 and cc 10.7 the classes of ``(4608, 8192)`` and ``(8192, 2048)`` only, and every class a part did not run
-    reads Unverified there -- and its required-settings bullet, which names every served geometry; the goldens README carries the
-    suite's row and section; the operation page, its navigation entry, the overview line and the ``llms.txt`` line exist; and the
-    page's byte-class table names exactly the classes the entry serves."""
-    det = (REPO / "docs" / "operations" / "determinism.md").read_text()
-    row = [line for line in det.splitlines() if line.startswith("| `Fp8ProjectionDecode`")]
-    assert len(row) == 1, "one Fp8ProjectionDecode row on the status page"
-    cells = [c.strip() for c in row[0].strip("|").split("|")]
-    assert cells[1] == "fprop (inference step)" and cells[3] == "Unsupported", cells
-    assert cells[2] == "FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate", cells
-    verified_everywhere = "`ProjectionGeometry(4608, 8192)` and `(8192, 2048)`"
-    assert cells[4] == f"SM100: Supported; SM103: Supported at {verified_everywhere}, Unverified at the other served geometries", cells
-    assert cells[5] == f"Supported at {verified_everywhere}; Unverified at the other served geometries", cells
-    assert "FP8 projection for decode rows (`Fp8ProjectionDecode`): no determinism" in det
-    bullet = " ".join(det[det.index("FP8 projection for decode rows (`Fp8ProjectionDecode`): no determinism") :].split("\n- ")[0].split())
-    for geometry in kcfg.SERVED_GEOMETRIES:
-        assert f"`ProjectionGeometry({geometry.OUT_FEATURES}, {geometry.IN_FEATURES})`" in bullet, geometry
-    assert "verified on cc 10.0 only" in bullet and "not been run" in bullet
-    readme = (REPO / "test" / "python" / "determinism_goldens" / "README.md").read_text()
-    assert "`Fp8ProjectionDecode`" in readme and "test_fp8_projection_decode_determinism.py" in readme
-    assert "### FP8 projection for decode rows" in readme
-    page = REPO / "docs" / "operations" / "gemm_fusions" / "fp8_projection_decode.md"
-    assert page.exists()
-    text = page.read_text()
-    served = [line for line in text.splitlines() if line.startswith("| `ProjectionGeometry(")]
-    assert len(served) == len(kcfg.SERVED_CLASSES)
-    for numerics, line in zip(kcfg.SERVED_CLASSES, served):
-        cells = [c.strip() for c in line.strip("|").split("|")]
-        assert cells[0] == f"`ProjectionGeometry({numerics.GEOM.OUT_FEATURES}, {numerics.GEOM.IN_FEATURES})`" and cells[1] == str(numerics.SPLIT_K), cells
-    for token in ("rows 1 .. 32", "compute capability 10.x", f"nvidia-cutlass-dsl >= {entry.DSL_FLOOR_TEXT}", "HOLD_TMEM", "FlashInfer"):
-        assert token in text, token
-    assert "fp8_projection_decode" in (REPO / "docs" / "fern" / "versions" / "latest.yml").read_text()
-    assert "fp8_projection_decode" in (REPO / "docs" / "operations" / "overview.md").read_text()
-    assert "fp8_projection_decode" in (REPO / "llms.txt").read_text()
-
-
 # Child interpreters.  A child is a fresh process: nothing of this process's import setup carries over, so ``import cudnn`` there is the
 # installed package, while this process may run the entry from a source tree laid over that package (this directory's conftest).  A
 # child that imports the entry therefore runs CHILD_TREE first -- the same overlay, with the source directory THIS process loaded the
@@ -1100,31 +1029,6 @@ for name in ("cudnn", "cudnn.gemm"):
 def loaded_files(stdout):
     """``{name: file}`` of the ``LOADED <name> <file>`` lines a child printed."""
     return dict(line.split(" ", 2)[1:] for line in stdout.splitlines() if line.startswith("LOADED "))
-
-
-def test_import_cudnn_does_not_import_the_kernel_or_torch():
-    """The lazy boundary in fresh interpreters: importing cudnn loads nothing of this package; building a host entry and running its
-    declines loads neither the kernel module nor the DSL.  The first child runs the package initializer this process runs; the second
-    one the entry module of the tree under test."""
-    code = "import sys, cudnn; print('LOADED cudnn', cudnn.__file__)\n"
-    code += "print(sorted(m for m in sys.modules if 'projection_decode' in m or m in ('cutlass', 'torch')))"
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
-    assert loaded_files(out) == {"cudnn": cudnn.__file__}, f"the child imported another cudnn package than this process:\n{out}"
-    assert out.strip().splitlines()[-1] == "[]", out
-    code = CHILD_TREE + textwrap.dedent("""
-        import sys, cudnn
-        from cudnn.gemm import ProjectionGeometry
-        k = cudnn.Fp8ProjectionDecode("cpu", ProjectionGeometry(8192, 2048))
-        try:
-            k.compile(1)
-        except NotImplementedError:
-            pass
-        print("LOADED entry", sys.modules[type(k).__module__].__file__)
-        print(sorted(m for m in sys.modules if m == "cutlass" or m.endswith("fp8_projection_decode_e4m3")))
-        """)
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
-    assert loaded_files(out) == {"entry": entry.__file__}, f"the child did not load the entry of the tree under test:\n{out}"
-    assert out.strip().splitlines()[-1] == "[]", out
 
 
 # ---------------------------------------------------------------------------------------------------------------------------

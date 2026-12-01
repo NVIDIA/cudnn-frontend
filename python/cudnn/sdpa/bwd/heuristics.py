@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
+import cudnn
 from cudnn.engines.base import PlanConfig
 
 from .engines import ENGINE_SPECS, EngineSpec, SdpaBwdKnobs, legal_implementations, mismatch, policy_name
@@ -119,6 +120,8 @@ def _leads(spec: EngineSpec, facts) -> bool:
         return facts.device_cc in D128_LEAD_CCS and facts.thd and facts.window_left is None and (facts.d_qk, facts.d_v) == (128, 128)
     if name == "sdpa_bwd_sm100_d256":
         return _d256_leads(facts)
+    if name in SM100_QUANTIZED_ROWS:
+        return _sm100_quantized_leads(facts)
     return name not in TRAIL_ONLY_ROWS
 
 
@@ -130,14 +133,20 @@ TRAIL_ONLY_ROWS = frozenset(
         "sdpa_bwd_sm107",
         "sdpa_bwd_sm107_d512",
         "sdpa_bwd_sm100_mxfp8",
+        "sdpa_bwd_sm100_d128_fp8",
         "sdpa_bwd_sm107_fp8",
         "sdpa_bwd_sm107_mxfp8",
         "sdpa_bwd_sm107_d192",
+        "sdpa_bwd_sm90",
+        "sdpa_bwd_d512_fp8",
+        "sdpa_bwd_d512_mxfp8",
+        "sdpa_bwd_sm120_fp8",
+        "sdpa_bwd_sm120_mxfp8",
     }
 )
 """Default-offered rows with no hand-written lead shard: ranked after the backend's block, so they serve a graph only when the
 backend declines it (a correctness fallback, not a performance claim) -- except where a measured ``placement_table`` entry
-leads the graph's class (:func:`_measured_lead`)."""
+leads the graph's class (:func:`_measured_lead`) or the graph is in the quantized lead box (:func:`_sm100_quantized_leads`)."""
 
 
 SQUARE_ONLY_STUDIES = ("sm80_bwd_square_", "sm120_bwd_", "sm120_det_bwd_", "sm80_det_bwd_")
@@ -162,6 +171,32 @@ def _measured_lead(spec: EngineSpec, facts) -> bool:
         return False
     runtime_lengths = (facts.padded and not facts.thd) or facts.seq_q_trim
     return not runtime_lengths and placement_table.lookup(name, facts) is True
+
+
+SM100_QUANTIZED_ROWS = ("sdpa_bwd_sm100_d128_fp8", "sdpa_bwd_sm100_mxfp8")
+
+
+def _sm100_quantized_leads(facts) -> bool:
+    """The measured lead box of the SM100 / SM103 per-tensor FP8 and MXFP8 backward rows (study sm100_fp8_bwd_default_v2_20261201):
+    square, full-length graphs in the classes where FROST led the backend on two holdouts. Inside it: a sliding window with
+    GQA (D64 / D128), or with FP8 at D64; causal GQA D128 for MXFP8, and on cc 10.0 for FP8. Every other graph trails the
+    backend, including D64 without a window (parity), tile-aligned D128 MHA and D128 without a mask. Only the measured
+    gradient dtypes lead: E4M3 for the per-tensor FP8 row, BF16 for MXFP8."""
+    if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q != facts.s_kv or facts.padded or facts.seq_q_trim:
+        return False
+    if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128)) or facts.right_band_widening:
+        return False
+    if facts.dtype_o != (cudnn.data_type.FP8_E4M3 if facts.is_fp8 else cudnn.data_type.BFLOAT16):
+        return False
+    gqa = facts.h_q != facts.h_kv
+    if facts.window_left is not None:
+        return gqa or (facts.d_qk == 64 and facts.is_fp8)
+    return facts.d_qk == 128 and facts.causal and gqa and (facts.is_mxfp8 or facts.device_cc == (10, 0))
+
+
+def _lifted(spec: EngineSpec, facts) -> bool:
+    """A trail-only row that leads this graph: a measured ``placement_table`` class or the quantized lead box."""
+    return _measured_lead(spec, facts) or (policy_name(spec) in SM100_QUANTIZED_ROWS and _sm100_quantized_leads(facts))
 
 
 D128_LEAD_CCS = ((10, 0), (10, 3), (10, 7))
@@ -195,7 +230,7 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     from cudnn.engines.heuristics import BACKEND, LAST_RESORT
 
     spec_of = {offered[s.name]: s for s in ENGINE_SPECS if s.name in offered}
-    last = [p for p in ours if policy_name(spec_of[p.engine_id]) in TRAIL_ONLY_ROWS and not _measured_lead(spec_of[p.engine_id], facts)]
+    last = [p for p in ours if policy_name(spec_of[p.engine_id]) in TRAIL_ONLY_ROWS and not _lifted(spec_of[p.engine_id], facts)]
     lead = [p for p in ours if p not in last and _leads(spec_of[p.engine_id], facts)]
     trail = [p for p in ours if p not in last and p not in lead]
     if last:
