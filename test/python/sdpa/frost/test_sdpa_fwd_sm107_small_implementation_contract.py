@@ -173,3 +173,69 @@ def test_common_lowering_fixes_work_item_before_adapter_support(monkeypatch, nam
     with pytest.raises(ConstructorReached):
         engines.lower_dsl_prefill(spec, f, k, selected_kernel=g)
     assert seen == dict(n_chunk=g.n_chunk, softmax_wgs=g.softmax_wgs)
+
+
+def _shared_lookahead_wrapper_decline(d, paged):
+    """The standalone wrapper's decline message for a half THD graph at width d (built from descriptors only), or None."""
+    import torch
+
+    from cudnn.api_base import TensorDesc
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    def desc(shape, stride, name, dtype=torch.bfloat16):
+        return TensorDesc(dtype=dtype, shape=shape, stride=stride, stride_order=TensorDesc._compute_stride_order(shape, stride), device="cuda", name=name)
+
+    b, h, kh, s, page, pages = 2, 8, 2, 256, 64, 16
+    rows = (b, h, s, d)
+    ragged = (s * h * d, d, h * d, 1)
+    kv = (pages, kh, page, d) if paged else (b, kh, s, d)
+    kv_stride = (kh * page * d, page * d, d, 1) if paged else (s * kh * d, d, kh * d, 1)
+    paged_kw = dict(paged_page_size=page, paged_max_seq_len_kv=page * (pages // b), paged_table_stride=(pages // b, 1), paged_table_v_stride=(pages // b, 1))
+    api = SdpaFwdDslSm100(
+        desc(rows, ragged, "q"),
+        desc(kv, kv_stride, "k"),
+        desc(kv, kv_stride, "v"),
+        desc(rows, ragged, "o"),
+        None,
+        is_causal=True,
+        causal_bottom_right=True,
+        thd=True,
+        max_total_seq_len_q=b * s,
+        seq_kv_lens_present=True,
+        cga=2,
+        split_kv=1,
+        **(paged_kw if paged else {}),
+    )
+    try:
+        api.check_support()
+    except NotImplementedError as exc:
+        return str(exc)
+    return None
+
+
+@pytest.mark.parametrize("d", [192, 232, 256])
+@pytest.mark.parametrize("envelope_rule", [True, False])
+def test_paged_thd_widths_match_the_standalone_wrapper(monkeypatch, d, envelope_rule):
+    """The graph row's THD width clause and the standalone wrapper's gate read one predicate (rule 8b'): half THD over
+    page pools rides every D256 envelope on SM107. Switching the predicate off moves both sides together."""
+    import torch
+
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd import config_sm107, engines
+    from cudnn.sdpa.fwd.kernels.sm107.shared_half_contract import LOOKAHEAD
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    if not envelope_rule:
+        monkeypatch.setattr(config_sm107, "supports_paged_thd_envelope", lambda *a, **k: False)
+    f = _facts(
+        device_cc=(10, 7), device_sm_count=208, d_qk=d, d_v=d, b=2, h_q=8, h_kv=2, s_q=256, s_kv=512, thd=True, padded=True, has_paged_kv=True, page_size=64
+    )
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == LOOKAHEAD)
+    row = engines.mismatch(spec.capabilities, f, SdpaFwdKnobs(cga=2, split_kv=1, tile_m=128, tile_n=128, pack_gqa=False, sched_policy=0))
+    wrapper = _shared_lookahead_wrapper_decline(d, paged=True)
+    admitted = envelope_rule or d == 256
+    assert (row is None) == (wrapper is None) == admitted, (row, wrapper)
+    if not admitted:
+        assert "rides the packed native-tile leg" in row and "THD/varlen on the Rubin (SM107) line" in wrapper

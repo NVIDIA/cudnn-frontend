@@ -791,6 +791,27 @@ python -m pytest conv/cutedsl/test_conv3d_postops.py -m 'L0 or L1' -q -rs -x
 
 See the [golden workflow](#golden-checks) for recording and reviewing new baselines.
 
+### SM107 paged THD on the D512 2x2 and shared D256 lookahead (2026-12-01)
+
+`sdpa/frost/test_sdpa_fwd_native_paged_sm107.py::TestPagedThdWide` runs the
+compact THD batch harness of `native_d64_paged_thd_determinism.py` on the two
+SM107 bodies that now serve THD queries over page pools: the D512 2x2 owner
+(FP16, BF16) and the shared SM100 lookahead at the D192/V192 envelope (BF16).
+Each case keeps the FP64 reference, four-launch replay, packed-origin byte
+comparisons across reordered, duplicated and removed sequences (up to 129
+sequences), and the capacity-tail and input-mutation checks.
+`test_sdpa_fwd_paged_thd_origins.py` (`rubin_d512_2x2*`,
+`rubin_d192x192_lookahead*`, `rubin_d256_lookahead`) covers independent
+Q/O/Stats physical origins with gaps, rebinding and CUDA Graph replay.
+
+On SM107 (204 SMs), Torch 2.14.1+cu130, cuDNN 9.30.0.17, CuTe DSL
+4.8.0: the three new batch cases passed their reference, replay and batch
+checks and skipped only the golden comparison (no golden is recorded for this
+runtime, as for the existing D512/D576 dense-paged cells). The paged-THD origins
+file passed 16 and skipped 15 (other architectures and widths). No golden was
+recorded or replaced. SM100/SM103 are unchanged by this work; the SM100
+D256-envelope origin gap is tracked in GitHub #3037.
+
 ### D256 nonpaged split physical origins (2026-11-16)
 
 `sdpa/frost/test_sdpa_fwd_d256_split_origins_determinism.py` exercises fixed
