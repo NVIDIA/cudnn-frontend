@@ -2046,23 +2046,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         reason = _sm120_quant_general_mismatch(capabilities.implementation, facts, knobs)
         if reason is not None:
             return reason
-    if capabilities.sm_lo == 90 and capabilities.implementation != _sm90_d64_owner.NAME and (facts.d_qk, facts.d_v) == (64, 64) and not facts.has_paged_kv:
-        from cudnn.sdpa.fwd.config_sm90 import native_d64_mismatch
-
-        why = native_d64_mismatch(
-            split_kv=(knobs.split_kv or 1) if isinstance(knobs, SdpaFwdKnobs) else 1,
-            thd=facts.thd,
-            sink=facts.has_sink,
-            pack_gqa=bool(knobs.pack_gqa) if isinstance(knobs, SdpaFwdKnobs) else False,
-            q_lengths=facts.seq_q_trim or facts.seq_q_t is not None or facts.cu_seq_q_t is not None,
-            kv_lengths=facts.padded or facts.seq_kv_t is not None or facts.cu_seq_kv_t is not None,
-            window_left=facts.window_left,
-            window_right=(facts.right_bound or 1) if facts.right_band_widening else None,
-            bottom_right=facts.causal and facts.bottom_right,
-            s_q=facts.s_q,
-            s_kv=facts.s_kv,
-            bias=facts.has_bias,
-        )
+    if capabilities.sm_lo == 90 and not capabilities.implementation and _sm90_d64_owner.in_domain(facts):
+        # The historical policy selects the one-WG body for nonpaged D64.
+        why = _sm90_d64_owner.declaration_mismatch(facts)
         if why is not None:
             return why
     if capabilities.sm_lo == 90 and facts.has_paged_kv:
@@ -3008,8 +2994,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             return "SM120 bias requires contiguous keys and 16-byte aligned outer pitches"
 
     if facts.has_bias and capabilities.sm_lo == 90:
-        # The D512 body's bias leg (config_sm90.TemplateParams.has_bias): dense, nonpaged, unsplit and unpacked. The
-        # row's own dense_flex checks already cover Q/K/V/O.
+        # The SM90 bias legs (config_sm90.TemplateParams.has_bias) of the D512 body and the D128 template: dense,
+        # nonpaged, unsplit and unpacked. The row's own dense_flex checks already cover Q/K/V/O.
         if facts.thd or facts.has_paged_kv:
             return "SM90 additive bias requires dense, nonpaged Q/K/V"
         if knobs is not None and ((knobs.split_kv or 1) > 1 or knobs.pack_gqa):
@@ -6036,8 +6022,8 @@ def _sm90_spec() -> EngineSpec:
             pack_gqa_partial_d_shapes=frozenset({(128, 128), (256, 256), (D_TILE, D_TILE)}),
             pack_gqa_d_shapes=frozenset({(128, 128), (256, 256), (D_TILE, D_TILE)}),
             softmax_precisions=frozenset({cudnn.data_type.FLOAT}),
-            # Additive bias on the D512 body only: mismatch's SM90 bias block keeps it dense, nonpaged, unsplit and
-            # unpacked, and the D64 / D128 rows below clear it.
+            # Additive bias: mismatch's SM90 bias block keeps it dense, nonpaged, unsplit and unpacked; the D64 row
+            # below clears it and the D128 row keeps it in the Q/K/V dtype.
             bias=True,
         ),
         lower=partial(lower_dsl_prefill, api_type=_SM90),
@@ -6060,7 +6046,9 @@ def _sm90_specs():
             tile_ms_by_d_shape=(),
             tile_ns_by_d_shape=(),
         )
-        if owner is not _sm90_three_wg_owner:
+        if owner is _sm90_three_wg_owner:
+            capabilities = replace(capabilities, split_d_shapes=legacy.d_shapes, pack_gqa_d_shapes=legacy.d_shapes)
+        else:
             dim = 64 if owner is _sm90_d64_owner else 128
             tile = dim
             capabilities = replace(
@@ -6080,7 +6068,9 @@ def _sm90_specs():
                 padded=False,
                 paged_kv=False,
                 sink=False,
-                bias=False,
+                # The dedicated D128 body stages a bias tile in the Q/K/V dtype only; an FP32 bias keeps engine 20540.
+                bias=owner is _sm90_d128_owner,
+                bias_io_dtype_only=owner is _sm90_d128_owner,
                 decode=owner is _sm90_d64_owner,
                 band=None,
                 declaration_check=owner.declaration_mismatch,
