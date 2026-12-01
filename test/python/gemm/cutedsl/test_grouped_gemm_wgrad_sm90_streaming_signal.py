@@ -271,7 +271,7 @@ def test_kernel_rejects_options(options, match):
 )
 def test_kernel_rejects_arguments_at_trace(signal_rows, variant, signal_dtype, caller_counter, match):
     problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=GROUPS, m=256, n=256)
-    signal = None if signal_dtype is None else torch.full((_entries(256),), -1, dtype=signal_dtype, device="cuda")
+    signal = None if signal_dtype is None else torch.full((_entries(signal_rows or 256),), -1, dtype=signal_dtype, device="cuda")
     counter = torch.zeros(1, dtype=torch.int32, device="cuda") if caller_counter else None
     kernel = _kernel("cooperative", signal_rows, variant)
     with pytest.raises(ValueError, match=match):
