@@ -9,6 +9,7 @@ from frost_test_utils import requires_bwd_engine_row, requires_dsl, requires_pre
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 _PAIR = 20629  # sdpa_bwd_sm100_d128_pair: serves only a deterministic request on grouped heads
+_DETERMINISTIC_RECORDS = (_PAIR, 20632, 20633)  # run with use_deterministic_algorithm, the guarantee they claim
 requires_pair_row = requires_bwd_engine_row("sdpa_bwd_sm100_d128_pair")
 
 
@@ -65,7 +66,7 @@ def test_fixed_record_replay_batch_and_golden(dtype_name, hkv, record_id, d, dv)
             selected[dst] = torch.empty_like(selected[src]).fill_(float("nan"))
         if b not in compiled:
             graph, refs, outputs = helper._half_bwd_graph(
-                b=b, hq=h, hkv=hkv, sq=sq, skv=skv, d=d, d_v=dv, dt=dtype, use_causal_mask=True, use_deterministic_algorithm=record_id == _PAIR
+                b=b, hq=h, hkv=hkv, sq=sq, skv=skv, d=d, d_v=dv, dt=dtype, use_causal_mask=True, use_deterministic_algorithm=record_id in _DETERMINISTIC_RECORDS
             )
             graph.validate()
             graph.build_operation_graph()
