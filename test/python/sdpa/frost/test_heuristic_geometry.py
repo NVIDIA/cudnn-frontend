@@ -827,12 +827,13 @@ def test_split_chooser_receives_the_row_cost_profile(monkeypatch, row, device_cc
         (4, True, 128, False, 128, False),
         (4, True, None, True, 128, False),
         (32, True, None, False, 128, False),
-        (4, True, None, False, 64, False),
+        (4, True, None, False, 64, True),
+        (4, True, None, True, 64, True),
     ],
 )
 def test_sm90_decode_split_uses_its_own_constants(monkeypatch, s_q, causal, window, sink, d, sm90):
-    """SM90 half decode (S_q <= 16, no window or sink, the calibrated head dims) hands the chooser SM90's constants; the rest of the
-    row keeps the shared ones."""
+    """SM90 half decode (S_q <= 16, no window, the calibrated head dims; a sink only at D64) hands the chooser SM90's constants; the
+    rest of the row keeps the shared ones."""
     from cudnn.sdpa.fwd.engines import _sm90_spec
 
     spec = _sm90_spec()

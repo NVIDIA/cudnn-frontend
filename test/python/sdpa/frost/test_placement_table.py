@@ -58,7 +58,6 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert phase.removesuffix("_det") in (
             "q1",
             "mtp",
-            "mtp_long_kv",
             "verify",
             "prefill",
             "prefill_short_square",
@@ -2016,57 +2015,6 @@ def test_sm90_d192x128_dense_sink_verify_v2_entries_follow_the_study():
 
 
 @pytest.mark.L0
-def test_sm90_d64_sink_mtp_entries_follow_the_study():
-    """Study sm90_d64_sink_mtp_20261118 (H100): gpt-oss paged d64 MTP with a sink, which SM90 runs unpacked, leads with a window always
-    and, below SM90_D64_SINK_MTP_LONG_KV keys, with the full cache up to 2^4.5 parallel tiles, on and off the KV tile."""
-    row = "sdpa_fwd_prefill_sm90"
-
-    def mtp(**over):
-        base = dict(b=1, h_q=64, h_kv=8, s_q=3, s_kv=16384, d_qk=64, d_v=64, causal=True, bottom_right=True, has_sink=True, device_cc=(9, 0))
-        base.update(has_paged_kv=True, page_size=16, padded=True)
-        base.update(over)
-        return _facts(**base)
-
-    study = "sm90_d64_sink_mtp_20261118"
-    for kv in (16384, 16385):
-        assert pt.class_key(row, mtp(s_kv=kv))[4] == "mtp" and pt.class_key(row, mtp(s_kv=kv))[8] == "gqa_unpacked"
-        assert pt.lookup(row, mtp(s_kv=kv)) is True and pt.matched_entry(row, mtp(s_kv=kv)).study == study
-        assert pt.lookup(row, mtp(s_kv=kv, b=128, h_q=8, h_kv=1)) is False  # 128 parallel tiles: past the full-cache floor
-    for kv in (16384, 131072, 131073):
-        assert pt.lookup(row, mtp(s_kv=kv, b=128, h_q=8, h_kv=1, window_left=127)) is True
-        assert pt.matched_entry(row, mtp(s_kv=kv, window_left=127)).study == study
-
-
-@pytest.mark.L0
-def test_sm90_d64_sink_mtp_long_cache_keys_apart():
-    """Study sm90_d64_sink_mtp_longkv_20261128 (H100): from SM90_D64_SINK_MTP_LONG_KV keys, gpt-oss paged d64 MTP with a sink over the
-    full cache keys `mtp_long_kv` and leads at every launch size, on and off the KV tile. Windows, MHA, single-row decode, verify depth,
-    graphs without a sink and other rows keep their classes."""
-    row = "sdpa_fwd_prefill_sm90"
-    long_kv = pt.SM90_D64_SINK_MTP_LONG_KV
-
-    def mtp(**over):
-        base = dict(b=1, h_q=64, h_kv=8, s_q=3, s_kv=131072, d_qk=64, d_v=64, causal=True, bottom_right=True, has_sink=True, device_cc=(9, 0))
-        base.update(has_paged_kv=True, page_size=16, padded=True)
-        base.update(over)
-        return _facts(**base)
-
-    study = "sm90_d64_sink_mtp_longkv_20261128"
-    for kv in (long_kv, long_kv + 1, 131072):
-        for b, h_q, h_kv in ((1, 64, 8), (128, 64, 8), (128, 8, 1)):
-            f = mtp(s_kv=kv, b=b, h_q=h_q, h_kv=h_kv)
-            assert pt.class_key(row, f)[4] == "mtp_long_kv" and pt.class_key(row, f)[8] == "gqa_unpacked"
-            assert pt.lookup(row, f) is True and pt.matched_entry(row, f).study == study
-    below = mtp(s_kv=long_kv - 128, b=128, h_q=8, h_kv=1)
-    assert pt.class_key(row, below)[4] == "mtp" and pt.lookup(row, below) is False
-    for other in (mtp(window_left=127), mtp(h_kv=64), mtp(s_q=1), mtp(s_q=5), mtp(has_sink=False)):
-        key = pt.class_key(row, other)
-        assert key is None or key[4] != "mtp_long_kv"
-    rubin = pt.class_key("sdpa_fwd_prefill_sm107", mtp(device_cc=(10, 7)))
-    assert rubin is None or rubin[4] != "mtp_long_kv"
-
-
-@pytest.mark.L0
 def test_sm107_paged_window_entries_follow_the_study():
     """Study sm107_window_gaps_20261118 (Rubin, the inference benchmark's windowed paged generation graph): windowed paged d192 x 192 and
     d256 lead at S_q 1 through prefill, d64 up to S_q 45, d128 MTP (whole-pack groups) on caches up to 32k. The unpacked d128 MTP
@@ -2496,8 +2444,7 @@ def test_sm90_paged_decode_gap_entries_follow_the_study(s_kv):
 @pytest.mark.parametrize("s_kv", [131072, 131073], ids=["on_tile", "off_tile"])
 def test_sm90_paged_window_and_unpacked_mtp_follow_their_study(s_kv):
     """Study sm90_paged_window_mtp_gaps_20261121 owns paged d128 MTP whose group the decode tile does not divide (gqa_unpacked),
-    windowed d128 single-row decode, windowed d128 verify off the KV tile, and windowed d64 MTP and verify. Windowed d192 x 192 and
-    d64 single-row decode are not its."""
+    windowed d128 single-row decode and windowed d128 verify off the KV tile. Windowed d192 x 192 and d64 are not its."""
     row = "sdpa_fwd_prefill_sm90"
     study = "sm90_paged_window_mtp_gaps_20261121"
     on_tile = s_kv % 128 == 0
@@ -2516,9 +2463,6 @@ def test_sm90_paged_window_and_unpacked_mtp_follow_their_study(s_kv):
     for b, h_q, h_kv in ((1, 10, 1), (4, 64, 8)):
         verify = g(b=b, h_q=h_q, h_kv=h_kv, s_q=8, window_left=1023)
         assert pt.matched_entry(row, verify).study == ("sm90_paged_decode_gaps_20261118" if on_tile else study)
-    for s_q, h_q, h_kv in ((4, 16, 2), (8, 16, 2), (4, 128, 16), (8, 128, 16)):
-        d64 = g(b=128, h_q=h_q, h_kv=h_kv, s_q=s_q, d_qk=64, d_v=64, window_left=2047)
-        assert pt.matched_entry(row, d64).study == study
     for single_row in (g(s_q=1, d_qk=192, d_v=192, h_q=64, h_kv=4, window_left=511), g(s_q=1, d_qk=64, d_v=64, h_q=16, h_kv=2, window_left=2047)):
         entry = pt.matched_entry(row, single_row)
         assert entry is None or entry.study != study
