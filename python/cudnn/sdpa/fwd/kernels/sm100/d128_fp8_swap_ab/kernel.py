@@ -64,7 +64,7 @@ from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_PADDED, MASK_SWA, comput
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16, fp32_to_fp8_pack, opaque_f32_zero
 from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.kernels._common_blackwell import row_max_for_exp2
-from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax
+from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax, _s_gain
 
 STORAGE_DTYPE = cutlass.Float8E4M3FN if CFG.DTYPE_QKV == 0 else cutlass.Float8E5M2
 # The running max is exact here (P <= 1), so P is cast as P * 2**P_CAST_LOG2_SCALE and the value
@@ -607,6 +607,8 @@ def _softmax_warp_group(
     amax_o_tensor: Optional[cute.Tensor],
     rz,
     use_pdl: cutlass.Constexpr[bool] = False,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
 ):
     nvvm.barrier_cta_sync(barrier_id=_BAR_TMEM, thread_count=32 * (SOFTMAX_WARPS + 1))
     tidx = cute.arch.thread_idx()[0]
@@ -625,7 +627,7 @@ def _softmax_warp_group(
         # PDL: the TMEM handshake above is this role's prologue; its first global read (the lengths) is below.
         wait_on_dependent_grids()
     scale_log2 = scale_log2 * cutlass.Float32(cutlass.make_array_view(descale_q_t)[0]) * cutlass.Float32(cutlass.make_array_view(descale_k_t)[0])
-    value_scale = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0]) * cutlass.Float32(2.0**-P_CAST_LOG2_SCALE)
+    value_scale = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0]) * _s_gain(scale_s_t, descale_s_t) * cutlass.Float32(2.0**-P_CAST_LOG2_SCALE)
     output_scale = cutlass.Float32(1.0)
     if cutlass.const_expr(scale_o_t is not None):
         output_scale = cutlass.Float32(cutlass.make_array_view(scale_o_t)[0])
@@ -943,6 +945,8 @@ def _kernel(
     # dependent grid right after its own prologue and before its first global read, and the TMA role releases the dependent grid.
     use_pdl: cutlass.Constexpr[bool] = False,
     rz_arg: cutlass.Int32 = 0,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
 ) -> None:
     rz = release_zero(rz_arg)
     # The following combine owns the reduction; one producer initializes it.
@@ -1086,6 +1090,8 @@ def _kernel(
             amax_o_tensor=amax_o_tensor,
             rz=rz,
             use_pdl=use_pdl,
+            descale_s_t=descale_s_t,
+            scale_s_t=scale_s_t,
         )
     elif warp_idx == MMA_WARP_ID:
         _mma_warp_group(
@@ -1161,6 +1167,8 @@ def _host(
     block_table_v_tensor: Optional[cute.Tensor] = None,
     paged_hnd_prepared: cutlass.Constexpr[bool] = False,
     prepared: cutlass.Constexpr[bool] = True,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
     stream: _cuda_driver.CUstream = None,
 ):
     B, QH, KH, SQ, SKV, _ = problem_size
@@ -1215,7 +1223,7 @@ def _host(
         n_tok_units,
     )
 
-    _kernel(*kernel_args, block_table_tensor, block_table_v_tensor, paged_hnd, False, cutlass.Int32(0)).launch(
+    _kernel(*kernel_args, block_table_tensor, block_table_v_tensor, paged_hnd, False, cutlass.Int32(0), descale_s_t=descale_s_t, scale_s_t=scale_s_t).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
         stream=stream,

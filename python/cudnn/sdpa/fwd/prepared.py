@@ -78,7 +78,8 @@ def facts_of_roles(pack, indices: List[int]) -> List[BufferFacts]:
     return pack.native._facts_as(indices, BufferFacts, _DTYPE_BY_CODE)
 
 
-_QUANT_ROLES = ("descale_q", "descale_k", "descale_v", "scale_o", "amax_o")
+# Order matches the native binders' role enum. Per-tensor FP8 scales O by scale_s * descale_s; an unbound S scale is 1.
+_QUANT_ROLES = ("descale_q", "descale_k", "descale_v", "scale_o", "amax_o", "descale_s", "scale_s")
 _QUANT_SLOTS = frozenset(name + "_ptr" for name in _QUANT_ROLES)
 _NATIVE_MX_ROLES = _QUANT_ROLES + ("sf_q", "sf_k", "sf_v")
 _NATIVE_BLOCK_ROLES = _NATIVE_MX_ROLES + ("sf_o",)
@@ -127,6 +128,12 @@ def _native_quant_roles(quant):
     if quant.block_output is not None:
         return _NATIVE_BLOCK_ROLES
     return _NATIVE_MX_ROLES if quant.sf_sizes else _QUANT_ROLES
+
+
+def _require_s_scale_roles(quant, binder):
+    # An older extension lacks the two S roles, so every later quantized role index would be off by two.
+    if quant is not None and not getattr(binder, "supports_fp8_s_scales", False):
+        raise NotImplementedError("prepared FP8 requires rebuilding the native extension (Scale_S / Descale_S roles)")
 
 
 def _quant_roles(quant):
@@ -488,6 +495,7 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
         raise NotImplementedError("nonpaged D64 THD split requires rebuilding the native extension")
     if s.quant is not None and s.paged and not getattr(_pybind_module._SdpaThdBinder, "supports_paged_fp8_physical_origins", False):
         raise NotImplementedError("paged FP8 THD requires rebuilding the native extension")
+    _require_s_scale_roles(s.quant, _pybind_module._SdpaThdBinder)
     s.native = _pybind_module._SdpaThdBinder(s)
     return s
 
@@ -1094,6 +1102,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
 
     if s.claim_counter and not getattr(_pybind_module._SdpaDenseBinder, "supports_claim_counter", False):
         raise NotImplementedError(f"{km.__name__}: this extension's native dense binder has no work-item claim counter role")
+    _require_s_scale_roles(s.quant, _pybind_module._SdpaDenseBinder)
     s.native = _pybind_module._SdpaDenseBinder(s)
     return s
 

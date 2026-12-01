@@ -396,6 +396,8 @@ def fp8_host(
     descale_v_ptr: cute.Pointer,
     scale_o_ptr: Optional[cute.Pointer],
     amax_o_ptr: cute.Pointer,
+    descale_s_ptr: cute.Pointer,
+    scale_s_ptr: cute.Pointer,
     sf_o_ptr: Optional[cute.Pointer],
     has_amax: cutlass.Constexpr[bool],
     sfo_geometry: cutlass.Constexpr,
@@ -448,7 +450,7 @@ def fp8_host(
     amax_i32 = cute.make_ptr(cutlass.Int32, amax_o_ptr.toint(), cute.AddressSpace.gmem, assumed_align=4)
     if cutlass.const_expr(kernel.split_kv == 1 and has_amax):
         _reset_amax_kernel(amax_o_ptr).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
-    kwargs = dict(prepared=True)
+    kwargs = dict(prepared=True, descale_s_t=scalar(descale_s_ptr), scale_s_t=scalar(scale_s_ptr))
     if cutlass.const_expr(thd_origin_specs is not None):
         origins = tuple(None if ptr is None else cute.make_tensor(ptr, cute.make_layout((problem_size[0] + 1,), stride=(1,))) for ptr in thd_origin_ptrs)
         kwargs.update(thd_origins=origins, thd_origin_specs=thd_origin_specs)
@@ -553,6 +555,8 @@ def compile_host(
             (ptr(cutlass.Float32, 4),) * 3
             + (
                 None if scale_o_in_combine else ptr(cutlass.Float32, 4),
+                ptr(cutlass.Float32, 4),
+                ptr(cutlass.Float32, 4),
                 ptr(cutlass.Float32, 4),
                 ptr(cutlass.Int8) if sfo_geometry is not None else None,
                 has_amax,

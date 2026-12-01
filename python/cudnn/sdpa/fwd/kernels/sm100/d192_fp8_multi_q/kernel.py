@@ -48,7 +48,7 @@ import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
 from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
-from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one
+from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one, _s_gain
 import cuda.bindings.driver as _cuda_driver  # noqa: F401  (cute.compile pulls cuda)
 
 from dataclasses import dataclass
@@ -765,6 +765,8 @@ def _kernel(
     thd_origins: Optional[cute.Tensor] = None,
     block_table_tensor: Optional[cute.Tensor] = None,
     block_table_v_tensor: Optional[cute.Tensor] = None,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
 ) -> None:
 
     if cutlass.const_expr(CFG.SPLIT_KV > 1):
@@ -947,7 +949,7 @@ def _kernel(
     if cutlass.const_expr(not _ROLE_LOCAL_E4_SCALES):
         _pre_dsc_q = cutlass.Float32(cutlass.make_array_view(descale_q_t)[0])
         _pre_dsc_k = cutlass.Float32(cutlass.make_array_view(descale_k_t)[0])
-        _pre_dsc_v = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0])
+        _pre_dsc_v = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0]) * _s_gain(scale_s_t, descale_s_t)
         _pre_scl_o = _scale_or_one(scale_o_t)
         scale_softmax_log2 = cute.math.abs(scale_softmax_log2 * _pre_dsc_q * _pre_dsc_k)
         o_scale_fused = o_scale_fused * _pre_dsc_v * _pre_scl_o
@@ -1023,7 +1025,7 @@ def _kernel(
     elif warp_idx >= CFG.CORR_WARP_BASE and warp_idx < CFG.CORR_WARP_BASE + CFG.CORRECTION_WARPS:
         nvvm.setmaxregister(CFG.CORRECTION_REGS, nvvm.SetMaxRegisterAction.DECREASE)
         if cutlass.const_expr(_ROLE_LOCAL_E4_SCALES):
-            _corr_dsc_v = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0])
+            _corr_dsc_v = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0]) * _s_gain(scale_s_t, descale_s_t)
             _corr_scl_o = _scale_or_one(scale_o_t)
             o_scale_corr = o_scale_fused * _corr_dsc_v * _corr_scl_o
         else:
@@ -3081,6 +3083,8 @@ def _host(
     thd_kv_lens_tensor: Optional[cute.Tensor] = None,
     thd_lens_form: Optional[cutlass.Int32] = None,
     o_partial_f32: Optional[cute.Tensor] = None,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
     stream: _cuda_driver.CUstream = None,
     prepared: cutlass.Constexpr[bool] = False,
     thd_origin_ptrs=None,
@@ -3263,6 +3267,8 @@ def _host(
         block_table_v_tensor=block_table_v_tensor,
         k_rank4=k_rank4,
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+        descale_s_t=descale_s_t,
+        scale_s_t=scale_s_t,
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],

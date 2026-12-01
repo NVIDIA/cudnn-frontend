@@ -27,7 +27,7 @@ import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
 from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
-from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one
+from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one, _s_gain
 import cuda.bindings.driver as _cuda_driver  # noqa: F401
 
 from dataclasses import dataclass
@@ -585,6 +585,8 @@ def _kernel(
     thd_origins: Optional[cute.Tensor] = None,
     qk_padded: cutlass.Constexpr[bool] = False,
     v_padded: cutlass.Constexpr[bool] = False,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
 ) -> None:
 
     if cutlass.const_expr(CFG.SPLIT_KV > 1):
@@ -748,7 +750,7 @@ def _kernel(
         scale_log2_fused = cute.math.abs(
             scale_softmax_log2 * cutlass.Float32(cutlass.make_array_view(descale_q_t)[0]) * cutlass.Float32(cutlass.make_array_view(descale_k_t)[0])
         )
-    o_scale_fused = o_scale_fused * cutlass.Float32(cutlass.make_array_view(descale_v_t)[0]) * _scale_or_one(scale_o_t)
+    o_scale_fused = o_scale_fused * (cutlass.Float32(cutlass.make_array_view(descale_v_t)[0]) * _s_gain(scale_s_t, descale_s_t)) * _scale_or_one(scale_o_t)
 
     nvvm.fence_mbarrier_init()
     nvvm.barrier_cta_sync()
@@ -3008,6 +3010,8 @@ def _host(
     thd_kv_lens_tensor: Optional[cute.Tensor] = None,
     thd_lens_form: Optional[cutlass.Int32] = None,
     o_partial_f32: Optional[cute.Tensor] = None,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
     stream: _cuda_driver.CUstream = None,
     prepared: cutlass.Constexpr[bool] = False,
     block_table_tensor: Optional[cute.Tensor] = None,
@@ -3217,6 +3221,8 @@ def _host(
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
         qk_padded=qk_padded,
         v_padded=v_padded,
+        descale_s_t=descale_s_t,
+        scale_s_t=scale_s_t,
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],

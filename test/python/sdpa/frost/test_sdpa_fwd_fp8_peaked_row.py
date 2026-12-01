@@ -21,7 +21,8 @@ pytestmark = [requires_blackwell, requires_dsl]
 _ARCH = "sm107" if _SM == 107 else "sm100"
 _S_KV = 16384
 _ANCHOR_LOGIT = 10.0
-# Per-tensor FP8 and MXFP8 forward bodies with an E4M3 P cast, by arch line.
+# Per-tensor FP8 and MXFP8 forward bodies with an E4M3 P cast, by arch line. d512_mxfp8_retained_p serves
+# one 128-key window only, so no long row reaches it.
 _BODIES = {
     "sm100": [
         ("fp8", "d128_fp8_multi_q", 128, 128),
@@ -34,7 +35,6 @@ _BODIES = {
         ("mxfp8", "d192_mxfp8_multi_q", 192, 128),
         ("mxfp8", "d256_mxfp8_single_q", 256, 256),
         ("mxfp8", "d512_mxfp8_slice_recompute", 512, 512),
-        ("mxfp8", "d512_mxfp8_retained_p", 512, 512),
     ],
     "sm107": [
         ("fp8", "d128_fp8_multi_q", 128, 128),
@@ -64,20 +64,23 @@ def _peaked(s_q, d_qk, d_v):
 
 
 def _pin(body):
-    """A graph selector that builds exactly this body's plan: the heuristics' own entry when offered."""
+    """A graph selector that builds exactly this body's unsplit plan (a KV split hides the loss in its anchor-free splits)."""
+    import cudnn
     from cudnn.engines.manifest import family_for
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
-    from frost_test_utils import offers_engine, select_engine
+    from frost_test_utils import select_engine
 
     contract = importlib.import_module(f"cudnn.sdpa.fwd.kernels.{_ARCH}.{body}.contract")
     geometry = getattr(contract, "Geometry", None)
     name = geometry().implementation if geometry is not None else contract.NAME
 
     def select(graph, *_, **__):
-        if offers_engine(graph, name):
-            select_engine(graph, name)
+        try:
+            select_engine(graph, name, split_kv=1)
             return
-        knobs = geometry().canonical_knobs(SdpaFwdKnobs()).to_public() if geometry is not None else {}
+        except AssertionError:
+            pass
+        knobs = geometry().canonical_knobs(SdpaFwdKnobs(split_kv=1)).to_public() if geometry is not None else {cudnn.knob_type.SPLIT_KV: 1}
         graph.create_execution_plan(family_for(graph).offered_ids()[name], knobs)
         graph.select_plan(graph.get_execution_plan_count() - 1)
 
