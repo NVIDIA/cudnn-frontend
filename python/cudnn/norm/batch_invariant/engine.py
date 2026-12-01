@@ -25,6 +25,7 @@ from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 from cudnn.frost import device as devices
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
 
+from ._heuristic import Part
 from ._spec import ELEMENT_BYTES, class_for
 
 _DTYPES = {data_type.BFLOAT16: "bf16", data_type.HALF: "fp16", data_type.FLOAT: "fp32"}
@@ -188,12 +189,17 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
     #: Execute geometries remembered per plan; a serving loop sees one per batch size.
     MAX_LAUNCHES = 4096
 
-    def __init__(self, op: _RmsNorm, kernels, overrides: bool, device: int):
-        """``kernels`` maps every placement the plan may launch to its kernel; ``overrides`` admits shape overrides."""
+    def __init__(self, op: _RmsNorm, kernels, overrides: bool, device: int, part: Part, sm_count: int):
+        """``kernels`` maps every placement the plan may launch to its kernel; ``overrides`` admits shape overrides.
+        ``part`` and ``sm_count`` are those the placements were chosen for: every row count is scheduled on them, so
+        the plan never asks the device again and never picks a placement it did not compile."""
         self.op = op
         self.kernels = kernels
         self.overrides = overrides
         self.device = device
+        self.cls = class_for(op.hidden, op.in_dtype)
+        self.part = part
+        self.sm_count = sm_count
         self.w_bytes = ELEMENT_BYTES[op.w_dtype] * op.hidden
         self._dtypes = {t.uid: _dlpack_code_bits(t.get_data_type()) for t in (op.x, op.scale, op.y, op.rstd, op.eps) if t is not None}
         self._launches = {}
@@ -203,9 +209,9 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         key = (rows, x_ld, y_ld)
         launch = self._launches.get(key)
         if launch is None:
-            from ._schedule import select_schedule
+            from ._schedule import schedule_for
 
-            schedule = select_schedule(rows, self.op.hidden, self.op.in_dtype, self.device)
+            schedule = schedule_for(self.cls, rows, self.part, self.sm_count)
             launch = _Launch(
                 self.kernels[schedule.knobs],
                 schedule.grid,
@@ -334,11 +340,13 @@ class BatchInvariantRmsNormEngine(BaseEngine):
         op = self._operation(graph)
         device = devices.current_device()
         from ._heuristic import reachable
-        from ._schedule import part_for, select_schedule
+        from ._schedule import part_for, schedule_for
         from .kernel import compile_config, make_config
 
-        schedule = select_schedule(op.rows, op.hidden, op.in_dtype, device)
+        cls = class_for(op.hidden, op.in_dtype)
+        part, sm_count = part_for(device, cls)
+        schedule = schedule_for(cls, op.rows, part, sm_count)
         overrides = bool(graph._cpp_graph_kwargs.get("is_override_shape_enabled"))
-        placements = reachable(schedule.cls, *part_for(device)) if overrides else {schedule.knobs}
-        kernels = {k: compile_config(make_config(schedule.cls, k, op.w_dtype, op.out_dtype, op.rstd is not None), device) for k in placements}
-        return _BatchInvariantRmsNormPlan(op, kernels, overrides, device)
+        placements = reachable(cls, part, sm_count) if overrides else {schedule.knobs}
+        kernels = {k: compile_config(make_config(cls, k, op.w_dtype, op.out_dtype, op.rstd is not None), device) for k in placements}
+        return _BatchInvariantRmsNormPlan(op, kernels, overrides, device, part, sm_count)
