@@ -1188,7 +1188,7 @@ def make_sdpa_helpers(
         # Token capacity of one CGA super-tile: TILES_Q * TILE_M rows hold
         # rows / p tokens when packing (CFG.PACK_GQA; ``qh_per_kh`` is the
         # caller's packed group p = HEADS_PER_TILE), else one token per row.
-        tokens_per_super = (q_tiles_live * CFG.TILE_M) // qh_per_kh if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
+        tokens_per_super = q_tiles_live * (CFG.TILE_M // qh_per_kh) if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
         cga_base_super = q_super_idx - cta_in_pair
         q_row_coord = cga_base_super * cutlass.Int32(tokens_per_super)
         return compute_kv_loop_bounds(
@@ -1198,7 +1198,7 @@ def make_sdpa_helpers(
             CFG.WINDOW_LEFT,
             CFG.MASK_FLAGS,
             CFG.TILE_N,
-            cga_tile_m // qh_per_kh if CFG.PACK_GQA else cga_tile_m,
+            q_tiles_live * (CFG.TILE_M // qh_per_kh) * _q_supers_per_cluster if CFG.PACK_GQA else cga_tile_m,
             bottom_right=bool(CFG.BOTTOM_RIGHT),
             window_right=int(CFG.WINDOW_RIGHT),
         )
@@ -1228,7 +1228,7 @@ def make_sdpa_helpers(
         """
         b = _bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, qh_per_kh)
         if cutlass.const_expr(int(getattr(CFG, "SEQ_Q_LENS_PRESENT", 0)) == 1):
-            tokens_per_super = (q_tiles_live * CFG.TILE_M) // qh_per_kh if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
+            tokens_per_super = q_tiles_live * (CFG.TILE_M // qh_per_kh) if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
             cga_base_super = q_super_idx - cta_in_pair
             q_row_coord = cga_base_super * cutlass.Int32(tokens_per_super)
             arr = cute.make_tensor(cute.make_ptr(cutlass.Int32, seq_q_lens_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(1 << 24))

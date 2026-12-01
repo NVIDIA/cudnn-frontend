@@ -3105,7 +3105,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 "Rubin half PackGQA at D256 is wired on the decode tile (a decode-shaped dense graph: S_q x G packed rows within its routed envelope) and on the paged half THD prefill (CGA2, unsplit) only; the dense d256 prefill kernel runs unpacked",
             )
             self._value_error_if(
-                not pack_gqa_supported(int(h_qo), int(h_kv), partial=_partial)
+                not pack_gqa_supported(
+                    int(h_qo), int(h_kv), partial=_partial, requires_divisible=not (self._device_cc == (10, 7) and self.flavor == (128, 128) and not self._fp8)
+                )  # F3K PROTOTYPE
                 and not (self._device_cc == (10, 7) and self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))),
                 f"PackGQA requires h_q/h_kv to {'share a factor with' if _partial else 'divide'} the kernel tile_m; got h_q/h_kv = {int(h_qo)}/{int(h_kv)}",
             )

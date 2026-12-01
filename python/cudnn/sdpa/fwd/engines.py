@@ -2562,7 +2562,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             # SM80 maps each MMA row to (query, subhead), so a group may
             # straddle tile boundaries without padding or a divisibility rule.
             _sm80_packs_across_tiles = capabilities.sm_lo == 80 and facts.h_kv > 0 and facts.h_q > 0 and facts.h_q % facts.h_kv == 0
-            _requires_divisible = capabilities.pack_gqa_requires_divisible
+            _requires_divisible = capabilities.pack_gqa_requires_divisible and not (  # F3K PROTOTYPE
+                tuple(facts.device_cc or ()) == (10, 7) and _selected_d_shape(capabilities, facts, knobs) == (128, 128) and not (facts.is_fp8 or facts.is_mxfp8)
+            )
             if (
                 not pack_gqa_supported(facts.h_q, facts.h_kv, _pg_tile_m, partial=_partial, requires_divisible=_requires_divisible)
                 and not _decode_packs_whole_group
