@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 """E4M3 forward bodies keep the small-probability tail of a long peaked row.
 
 Each row has two keys at logit +10 over a flat tail of zero logits; V marks the anchors in column 0
