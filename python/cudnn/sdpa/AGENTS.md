@@ -245,7 +245,8 @@ from whatever GPU you have.**
 
 - `cudnn/sdpa/placement_table.py` answers first in `fwd/placement.place` and `bwd/heuristics._leads`. Generate entries
   with `benchmark/placement_gen/gen.py` from a frozen sweep, qualify on a frozen holdout used once, cite the study.
-  Never edit `TABLE` by hand.
+  Never edit `TABLE` by hand. The table holds only entries that change a verdict: `--emit` leaves out a class whose entry
+  placement without it already answers on every study cell (twins go together).
 - A new boundary is a study: class key from graph facts, one monotone threshold per class on a
   `placement_table.FEATURES` scalar. Hand rules in `placement.py` only for what the table cannot express, with a reason.
   A second condition (`Entry.also`) is allowed when no single feature orders a class; pre-register the candidate set
@@ -261,6 +262,9 @@ from whatever GPU you have.**
 - The off-tile twin needs its own train lattice.
 - Fit under the criterion: print changed-train worst before reading the holdout; prefer constrained fits (changed train
   worst <= 1.05) and one-parameter changes. Holdout gate is worst <= 1.10.
+- A dtype transfer (`DTYPE_TRANSFERS`) is gated against its twin: a changed cell above 1.10 passes when its regret is
+  within 1.10x of the same cell's regret in the source dtype, which is timed in the same holdout. Detector: the score
+  prints each changed cell beside its twin's regret.
 - A split-chooser fit times every split `split_kv_candidates` can return, then runs the real-path check (new vs
   committed chooser on fresh cases) before commit.
 - Keep refinements local; an unqualified new class gets no entry. Check both sides of the first tile boundary

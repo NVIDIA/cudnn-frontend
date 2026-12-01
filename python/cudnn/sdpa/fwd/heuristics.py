@@ -1409,7 +1409,7 @@ def _prefer_paged_d256_lpt(facts) -> bool:
         and facts.causal
         and facts.window_left is None
         and (facts.right_bound or 0) == 0
-        and (facts.dtype == cudnn.data_type.BFLOAT16 or (facts.device_cc == (10, 0) and facts.dtype == cudnn.data_type.HALF))
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and (facts.d_qk, facts.d_v) == (256, 256)
         and facts.b == 1
         and (facts.h_q, facts.h_kv) in ((8, 1), (16, 2))
@@ -2209,7 +2209,7 @@ def _auto_sched_cga(spec: EngineSpec, facts, *, split_kv: int, sched_policy: int
         prefer = (
             pack_gqa is not False
             and _prefer_thd_pack_gqa(caps, facts)
-            and (facts.dtype == cudnn.data_type.BFLOAT16 or (not rubin_paged and facts.has_paged_kv and facts.dtype == cudnn.data_type.HALF))
+            and (facts.dtype == cudnn.data_type.BFLOAT16 or (facts.has_paged_kv and facts.dtype == cudnn.data_type.HALF))
             and facts.bottom_right
             and facts.window_left is None
             and not facts.right_band_widening
@@ -3400,7 +3400,7 @@ def _sm107_paged_d64_split_domain(caps: Capabilities, facts) -> bool:
         and paged_thd_split_domain(caps, facts)
         and (facts.d_qk, facts.d_v) == (64, 64)
         and getattr(cudnn._pybind_module._SdpaThdBinder, "supports_paged_packed_split", False)
-        and facts.dtype == cudnn.data_type.BFLOAT16
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and 1 <= facts.b <= SM107_PAGED_D64_SPLIT_MAX_B
         and facts.h_kv > 0
         and facts.h_q % facts.h_kv == 0
@@ -3448,7 +3448,7 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         paged_thd_split_domain(caps, facts)
         and (facts.d_qk, facts.d_v) == (128, 128)
         and getattr(cudnn._pybind_module._SdpaThdBinder, "supports_paged_packed_split", False)
-        and (facts.dtype == cudnn.data_type.BFLOAT16 or (caps.sm_lo == 100 and facts.dtype == cudnn.data_type.HALF))
+        and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and 1 <= facts.b <= (64 if caps.sm_lo == 107 else SM100_PAGED_D128_WIDE_MAX_B if wide else 4)
         and 4 <= facts.h_q <= 64
         and facts.h_kv > 0
