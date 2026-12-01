@@ -254,12 +254,13 @@ def test_compact_sfa_nvfp4_without_c_matches_dynamic(variant):
     problem = bs.make_problem("glu", tokens, k=2560, seed=3, recipe="nvfp4")
     stock = bs.make_kernel("glu", len(tokens), recipe="nvfp4", use_dynamic_sched=True, generate_c=False)
     expected, _ = bs.Launcher(stock, problem)(problem)
-    kernel = bs.make_kernel("glu", len(tokens), generate_c=False, **bs.variant_options("glu", problem, variant))
-    got, _ = bs.Launcher(kernel, problem)(problem)
+    launcher = bs.Launcher(bs.make_kernel("glu", len(tokens), generate_c=False, **bs.variant_options("glu", problem, variant)), problem)
+    got, _ = launcher(problem)
     torch.cuda.synchronize()
-    assert (kernel.num_ab_stage, kernel.sfa_rows_box_k, kernel.sfa_rows_handoff) == (8, 2, 4)
     bs.assert_same_bytes(got, expected, f"glu {variant} without C")
     assert not torch.isnan(got["d"].float()).any()
+    traced = launcher.traced_kernel
+    assert (traced.num_ab_stage, traced.sfa_rows_box_k, traced.sfa_rows_handoff) == (8, 2, 4)
 
 
 @pytest.mark.L0

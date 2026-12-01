@@ -334,7 +334,11 @@ COMPILED = {}
 
 class Launcher:
     """One compile of ``kernel`` per construction and argument layout in this process (tensors pass static layouts),
-    launched on fresh NaN-filled outputs and a zeroed workspace."""
+    launched on fresh NaN-filled outputs and a zeroed workspace.
+
+    ``traced_kernel`` is the kernel object that was traced for the compile: ``kernel`` itself, or an equal construction
+    compiled earlier in this process.  Attributes set while tracing (the stage counts) are read from it; ``kernel`` has
+    none of them on a compile cache hit."""
 
     def __init__(self, kernel, problem, max_active_clusters=None):
         import cutlass.cute as cute
@@ -347,8 +351,8 @@ class Launcher:
         tensors = [value for _, value in sorted(problem.items()) if isinstance(value, torch.Tensor)] + list(buffers)
         key = (kernel.test_compile_key, max_active_clusters, tuple((tuple(x.shape), tuple(x.stride()), str(x.dtype)) for x in tensors))
         if key not in COMPILED:
-            COMPILED[key] = cute.compile(kernel, *kernel_args(kernel, problem, *buffers), max_active_clusters, cu_stream())
-        self._compiled = COMPILED[key]
+            COMPILED[key] = (cute.compile(kernel, *kernel_args(kernel, problem, *buffers), max_active_clusters, cu_stream()), kernel)
+        self._compiled, self.traced_kernel = COMPILED[key]
 
     def buffers(self, problem):
         return new_buffers(self.kernel, problem)
