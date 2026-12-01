@@ -813,7 +813,6 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
         "bf16",
         frozenset(
             {
-                "sm107_d128_paged_mtp_unpacked_20261118",
                 "sm107_d128_window_mtp_verify_20261118",
                 "sm107_d192x128_sink_verify_20261118",
                 "sm107_decode_q1_20261112",
@@ -1184,17 +1183,6 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (576, 512), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
         "always", None, "sm107_paged_wide_gaps_20261118"
-    ),
-    # study sm107_d128_paged_mtp_unpacked_20261118 (Rubin, cuDNN 9.30.0.8; the inference benchmark's paged generation graph, page 16, padded
-    # Q, bottom-right causal, full cache: d128 MTP at GQA groups the row does not pack whole, 3-12; mean of 100 cold launches; 900 train
-    # cells, b 1-128, KV 2k-128k on and off the tile). FROST runs these unpacked with a KV split: on the tile it leads below cost 2^36.7
-    # (447 of 450 train cells changed at 0.548, worst 1.043), off it below 2^9.25 query rows (180 at 0.293, worst 0.997). Holdout at fresh
-    # head pairs, scored once: 24 changed at 0.334 (worst 0.906) / 14 at 0.146 (worst 0.226).
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
-        "le", 36.696, "sm107_d128_paged_mtp_unpacked_20261118"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa_unpacked", True): Entry(
-        "le", 9.246, "sm107_d128_paged_mtp_unpacked_20261118", "rows"
     ),
     # study sm107_d192x128_sink_verify_20261118 (Rubin, cuDNN 9.30.0.8; mimo swa spec-decode verify: the inference benchmark's paged
     # generation graph, page 16, padded Q, S_q 5-16, window 128 / 512 + attention sink; 768 train cells at groups 6-16, b 1-128, KV 8k /
