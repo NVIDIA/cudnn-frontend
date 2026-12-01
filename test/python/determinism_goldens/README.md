@@ -87,6 +87,24 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -m L0 
     -k 'd64_decode_graph_replay or d64-g8-decode'
 ```
 
+### Grouped GEMM int64 offsets (2026-12-01)
+
+`gemm/cutedsl/test_grouped_gemm_offsets_dtype_determinism.py` checks that int64 `padded_offsets` / `offsets_tensor`
+give the int32 path's bytes. Each case runs the wrapper with int32 offsets, then three times with the same offsets as
+int64 on fresh outputs; every output replays bitwise and equals the int32 bytes. Cases: BF16 unfused, GLU, dGLU and
+wgrad; MXFP8 unfused, GLU, quant, dGLU and wgrad. The BF16 dGLU dprob (atomic without `deterministic`) and the MXFP8
+dGLU dbias (atomic) are compared numerically. The kernels read int64 offsets as int32, so batch invariance is that of
+the int32 path. `test_execute_rejects_other_offsets_dtype` checks that the BF16 unfused and wgrad class APIs reject an
+offsets dtype other than the compiled one.
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_offsets_dtype_determinism.py -m L0 -q -rs
+```
+
+Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21e7cde` plus this change: **13 passed,
+0 skipped** (9 replay and int32 equality, 4 dtype rejections). On `0e21e7cde` alone all 11 int64 cases fail (int64
+rejected). SM100 and SM107 are unverified.
+
 ### Batch-invariant RMSNorm forward (2026-12-02)
 
 All 121 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
