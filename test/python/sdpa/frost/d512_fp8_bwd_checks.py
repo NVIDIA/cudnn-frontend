@@ -128,7 +128,6 @@ def _check_replay_batch_and_golden(d512, dtype):
             graph.execute(pack, workspace)
         finally:
             torch.cuda.set_sync_debug_mode("default")
-            captured.reset()
     assert_bitwise(snapshot({**sources, **scalars}), before, "inputs preserved")
     if d512._D in (512, 128):
         assert_golden(f"sdpa_d{d512._D}_fp8_bwd_" + str(dtype).split(".")[-1], before, baseline)
