@@ -27,6 +27,8 @@ from cudnn.frost.tile_dsl import fp_rn
 from cudnn.sdpa.fwd.kernels.sm90._common_hopper import LN2, LOG2_E
 
 THREADS = 128
+# Partial slots loaded together before they are folded in order.
+GROUP = 8
 _ELEM = {"f16": cutlass.Float16, "bf16": cutlass.BFloat16}
 
 
@@ -51,21 +53,37 @@ def _fixup_kernel(
     acc = cutlass.Array(cutlass.Float32, cols, alignment=4)
     for i in cutlass.range_constexpr(cols):
         acc[i] = zero
-    for step in cutlass.range(n_splits, unroll=1):
-        plane = batch + (n_splits - 1 - step) * b_count
-        chunk_m, chunk_l = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
-        top = cute.arch.fmax(big_m, chunk_m)
-        a1, a2 = zero, zero
-        if big_m != neg_inf:
-            a1 = fp_rn.ex2(fp_rn.add(big_m, -top))
-        if chunk_m != neg_inf:
-            a2 = fp_rn.ex2(fp_rn.add(chunk_m, -top))
-        big_l = fp_rn.fma(chunk_l, a2, fp_rn.mul(big_l, a1))
-        big_m = top
-        for i in cutlass.range_constexpr(cols):
-            d = tid + i * THREADS
-            if d < d_v:
-                acc[i] = fp_rn.fma(o_partial[plane, token, head, d], a2, fp_rn.mul(acc[i], a1))
+    # Slots load GROUP at a time so their latencies overlap; the fold below still visits them one by one in descending
+    # chunk order, so the bits are the sequential fold's.
+    loaded_m = cutlass.Array(cutlass.Float32, GROUP, alignment=4)
+    loaded_l = cutlass.Array(cutlass.Float32, GROUP, alignment=4)
+    loaded_o = cutlass.Array(cutlass.Float32, GROUP * cols, alignment=4)
+    for group in cutlass.range((n_splits + GROUP - 1) // GROUP, unroll=1):
+        for k in cutlass.range_constexpr(GROUP):
+            chunk = n_splits - 1 - group * GROUP - k
+            loaded_m[k], loaded_l[k] = neg_inf, zero
+            if chunk >= 0:
+                plane = batch + chunk * b_count
+                loaded_m[k], loaded_l[k] = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
+                for i in cutlass.range_constexpr(cols):
+                    d = tid + i * THREADS
+                    if d < d_v:
+                        loaded_o[k * cols + i] = o_partial[plane, token, head, d]
+        for k in cutlass.range_constexpr(GROUP):
+            if n_splits - 1 - group * GROUP - k >= 0:
+                chunk_m, chunk_l = loaded_m[k], loaded_l[k]
+                top = cute.arch.fmax(big_m, chunk_m)
+                a1, a2 = zero, zero
+                if big_m != neg_inf:
+                    a1 = fp_rn.ex2(fp_rn.add(big_m, -top))
+                if chunk_m != neg_inf:
+                    a2 = fp_rn.ex2(fp_rn.add(chunk_m, -top))
+                big_l = fp_rn.fma(chunk_l, a2, fp_rn.mul(big_l, a1))
+                big_m = top
+                for i in cutlass.range_constexpr(cols):
+                    d = tid + i * THREADS
+                    if d < d_v:
+                        acc[i] = fp_rn.fma(loaded_o[k * cols + i], a2, fp_rn.mul(acc[i], a1))
     inv, lse2 = zero, neg_inf
     if cutlass.const_expr(sinks is None):
         if big_l > zero:

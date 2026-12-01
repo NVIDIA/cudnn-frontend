@@ -4174,13 +4174,14 @@ def _recommend_batch_invariant(kind, facts, offered):
         scheds = [SCHED_NATURAL]
         if not facts.thd and (facts.causal or facts.right_band_widening):
             scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
-        # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid leaves SMs idle.
+        # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid fills at most
+        # half the SMs.
         chunks = _sm90_bi.chunk_count(facts) if _sm90_bi.split_domain(facts) else 1
         splits = [False]
         if chunks > 1:
             pack_g = gcd(facts.h_q // facts.h_kv, 64) if packs[0] else 1
             units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // 64)
-            splits = [True, False] if units < (facts.device_sm_count or 132) else [False, True]
+            splits = [True, False] if 2 * units <= (facts.device_sm_count or 132) else [False, True]
         for split in splits:
             for pack in packs:
                 for sched in scheds:
