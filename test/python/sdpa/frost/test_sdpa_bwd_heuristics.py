@@ -42,6 +42,7 @@ _OFFERED = {
     "sdpa_bwd_sm100_mxfp8": 20603,
     "sdpa_bwd_sm107": 20604,  # retained record; delegated to the fixed native owner
     "sdpa_bwd_sm107_d256_f16_4x1": 20632,
+    "sdpa_bwd_sm100_d192_fp8": 20613,
     "sdpa_bwd_sm107_fp8": 20605,
     "sdpa_bwd_sm107_mxfp8": 20606,
     "sdpa_bwd_sm107_d192": 20610,
@@ -436,6 +437,20 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
     # f16 follows the study's bf16 classes (DTYPE_TRANSFERS) and nothing else
     assert first(facts(device_cc=(10, 3), causal=True, dtype=cudnn.data_type.HALF)) == "frost"
     assert first(facts(device_cc=(10, 3), causal=False, dtype=cudnn.data_type.HALF)) == "backend"
+
+
+@pytest.mark.parametrize("cc", [(10, 0), (10, 7)], ids=["sm100", "sm107"])
+def test_d192_fp8_pair_is_the_first_trailing_fallback(monkeypatch, cc):
+    """FP8 D192/V128 backward keeps the backend first; behind it the shared pair (20613) precedes cc 10.7's native body (20605)."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+    from cudnn.sdpa.bwd import heuristics
+
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    facts = _facts(
+        device_cc=cc, d_qk=192, d_v=128, h_q=8, h_kv=8, s_q=4096, s_kv=4096, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3, is_fp8=True
+    )
+    tags = ["backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else p.engine_id for p in heuristics.propose("A", facts, _OFFERED)]
+    assert tags[:3] == ["backend", "last_resort", 20613], tags
 
 
 def test_trail_only_rows_rank_behind_the_backend(monkeypatch):
