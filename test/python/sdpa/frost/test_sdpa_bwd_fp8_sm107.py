@@ -714,6 +714,7 @@ def _run_fp8(
     d_v=None,
     record=None,
     pin=True,
+    deterministic=False,
 ):
     """Quantize unit-normal operands per tensor, run the oracle (forward for O / Stats, then backward with the oracle's
     Stats injected -- the kernel recomputes P from the forward's exact LSE), build the graph with the contract's twelve
@@ -833,6 +834,7 @@ def _run_fp8(
         grad_dtypes=(cudnn_grad,) * 3,
         scale=scale,
         request_amax=request_amax,
+        deterministic=deterministic,
     )
     g.validate()
     g.build_operation_graph()
