@@ -456,6 +456,8 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
         ("fp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1), False),
         ("mxfp8", (10, 0), dict(d_qk=192, d_v=128, h_kv=1), False),
         ("mxfp8", (10, 0), dict(h_kv=1, s_kv=512), False),  # unequal lengths: not measured
+        ("fp8", (10, 0), dict(h_kv=1, dtype_o=cudnn.data_type.BFLOAT16), False),  # gradient dtypes not measured
+        ("mxfp8", (10, 0), dict(h_kv=1, dtype_o=cudnn.data_type.HALF), False),
     ],
 )
 def test_sm100_quantized_bodies_lead_only_inside_their_box(monkeypatch, dt, cc, over, lead):

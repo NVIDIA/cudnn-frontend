@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
+import cudnn
 from cudnn.engines.base import PlanConfig
 
 from .engines import ENGINE_SPECS, EngineSpec, SdpaBwdKnobs, legal_implementations, mismatch, policy_name
@@ -179,10 +180,13 @@ def _sm100_quantized_leads(facts) -> bool:
     """The measured lead box of the SM100 / SM103 per-tensor FP8 and MXFP8 backward rows (study sm100_fp8_bwd_default_v2_20261201):
     square, full-length graphs in the classes where FROST led the backend on two holdouts. Inside it: a sliding window with
     GQA (D64 / D128), or with FP8 at D64; causal GQA D128 for MXFP8, and on cc 10.0 for FP8. Every other graph trails the
-    backend, including D64 without a window (parity), tile-aligned D128 MHA and D128 without a mask."""
+    backend, including D64 without a window (parity), tile-aligned D128 MHA and D128 without a mask. Only the measured
+    gradient dtypes lead: E4M3 for the per-tensor FP8 row, BF16 for MXFP8."""
     if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q != facts.s_kv or facts.padded or facts.seq_q_trim:
         return False
     if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128)) or facts.right_band_widening:
+        return False
+    if facts.dtype_o != (cudnn.data_type.FP8_E4M3 if facts.is_fp8 else cudnn.data_type.BFLOAT16):
         return False
     gqa = facts.h_q != facts.h_kv
     if facts.window_left is not None:
