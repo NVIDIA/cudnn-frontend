@@ -54,7 +54,10 @@ Entries carry the study id. Re-run the study when a kernel change touches the ro
 near_best_cells.py extract gb200=<run dir>,10.0,152 ... --out cells.json        # nightly rows -> facts + legs
 near_best_cells.py verdicts cells.json --out v_<sha>.json                        # once per nightly commit, in that tree
 near_best_cells.py study <study.json> ... --out study_cells.json                 # in the tree under test
-near_best_cells.py freeze cells.json gb200=v_<sha>.json ... --studies study_cells.json --out placement_cells.json.gz
+near_best_cells.py freeze cells.json gb200=v_<sha>.json ... --studies study_cells.json --out frozen.json.gz
+near_best_cells.py publish frozen.json.gz --out placement_cells.json.gz --private private_cells.json.gz
 ```
 
-`freeze` drops a nightly row whose verdict at its own commit does not reproduce the measured default (an offline fact gap) or whose FROST plan the default would not run (unpriced). A study cell is kept only when the tree under test runs the FROST plan the study timed. The SM count is part of the facts: pass the nightly part's (GB300 152, Rubin 212 on the current boards; a wrong count shows as plans that do not reproduce). Refresh after a kernel or split change, or when a study lands: add the new study's JSON to `study`.
+`freeze` drops a nightly row whose verdict at its own commit does not reproduce the measured default (an offline fact gap) or whose FROST plan the default would not run (unpriced). A study cell is kept only when the tree under test runs the FROST plan the study timed. The SM count is part of the facts: pass the nightly part's (GB300 152, Rubin 212 on the current boards; a wrong count shows as plans that do not reproduce). Refresh after a kernel or split change, or when a study lands: add the new study's JSON to `study`. The test reports a cell as stale when the default's first FROST plan is no longer the one its timing is for, and fails past 2% stale cells.
+
+`publish` writes the checked-in file: only parts in `PUBLIC_CC` (parts cleared for per-shape kernel timings), no suite or model names, timings as ratios to each cell's faster leg. The other parts' cells go to the private file; keep it off the public tree and pass it to an internal run with `CUDNN_FE_PLACEMENT_CELLS=<path>`.
