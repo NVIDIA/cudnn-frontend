@@ -105,7 +105,15 @@ def _run_dense(dtype, *, h, sq, mask, b=3, s_kv=301):
     ports = {n: g.tensor_like(t, name=n) for n, t in dict(q=q, k=k, v=v, ql=ql, kl=kl).items()}
     extra = dict(diagonal_band_right_bound=0, diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT) if mask == "br" else {}
     out, _ = g.sdpa(
-        q=ports["q"], k=ports["k"], v=ports["v"], attn_scale=576**-0.5, use_padding_mask=True, seq_len_q=ports["ql"], seq_len_kv=ports["kl"], **extra
+        q=ports["q"],
+        k=ports["k"],
+        v=ports["v"],
+        attn_scale=576**-0.5,
+        generate_stats=False,
+        use_padding_mask=True,
+        seq_len_q=ports["ql"],
+        seq_len_kv=ports["kl"],
+        **extra,
     )
     out.set_output(True).set_dim(o.shape).set_stride(o.stride())
     g.validate()
