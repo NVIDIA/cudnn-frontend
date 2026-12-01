@@ -18,9 +18,11 @@ rounded launch and halo arithmetic must also fit signed 32-bit indexing.
 Vector configurations require channels divisible by their vector width.
 
 The supported GPU targets are SM100, SM103 and SM107. SM103 runs the same
-thresholds as SM100, not re-measured. Native SM103 qualification used
+thresholds as SM100, not re-measured. Historical November 18–19 native SM103
+qualification used
 Torch 2.16.0.dev20261118+cu132 and CuTe DSL 4.8.0; stable Torch on SM103
-has not been qualified. The engine checks the
+has not been qualified. Fresh SM103 correctness and determinism qualification
+on cuDNN 9.29.0.41 is pending as a follow-up. The engine checks the
 installed DSL before importing any depthwise kernel. It requires DSL 4.8.0
 or later and the CUDA 13 compiler flavor; SM107 additionally requires the
 DSL's `sm_107a` target (present in 4.8). CUDA 12 DSL builds are unqualified
@@ -35,71 +37,132 @@ On the original 45-shape public selector hold-out, the first-pick setting reache
 reaches 90% / 95%. These are offline selector-quality estimates;
 improving the selector toward the 95% first-pick target is planned follow-up work.
 
-Reproduce full FE execution measurements with:
+## GPU execution timing limits
 
-```bash
-python benchmark/conv/frost/benchmark_depthwise.py --output depthwise_results.json
-```
+A separate November 20 original-kernel/port/tuned-cuDNN comparison is not
+published here because its harness and original-kernel selection inputs are
+not included in this tree. The shipped benchmark below measures automatic
+opt-in off/on and explicit depthwise, without an original-kernel or tuned
+backend arm. Those comparisons have different execution boundaries and must
+not be used interchangeably.
 
-The benchmark ships the same 45 public hold-out shapes, generated with seed
-2087902. It compares automatic opt-in off/on planning on identical inputs and
-also measures the first offered depthwise candidate by explicit selection.
-The explicit arm is reported separately: it can measure depthwise while the
-automatic placement follows cuDNN. Samples alternate arm order in one process.
-Eager wall time covers the full FE `graph.execute` calls and completion of
-GPU work; eager CUDA-event intervals include host enqueue gaps. Setup, compilation,
-allocation and independent FP32 reference checks are outside timing. JSON
-records every selected plan, per-shape times and speedups, median/minimum/
-geomean speedups, cuDNN wins, and source/software/hardware identities.
-Placement and the automatic on/off performance gate use CUDA-graph replay
-GPU time, excluding host enqueue, following
-[`sdpa/fwd/placement.py`](../../sdpa/fwd/placement.py). Both warm and
-512 MiB L2-flushed measurements qualify placement. Eager execution is a
-separate use case: the Python execute path adds about 18–21 us per call over
-cuDNN's plan on the measured B200 host and 11–16 us on the SM107 host, so
-small shapes are slower eagerly. These are isolated host-call measurements,
-not a subtraction of GPU time from the batched eager times below.
+The single-execution external-event method used in the separate comparison
+also has limited resolution: SM100 flushed intervals are quantized at about
+2.048 us; four of five observed matched-configuration gaps above 10% are
+approximately one such step. These differences alone do not establish a
+kernel regression. Replay results do not establish an eager speedup.
 
-November 17 eager measurements used 11 samples of 50 full executions per arm on
-cuDNN 9.29, Torch 2.14.1+cu130 and CuTe DSL 4.9.0.dev1 (CUDA 13 compiler).
-Automatic off/on selected the same cuDNN plan on every shape. Ratios below
-use per-shape median wall time, with speedup defined as off / compared arm:
+## Placement and automatic-routing qualification
 
-| GPU | Automatic on geomean | Explicit depthwise median / minimum / geomean | cuDNN wins vs explicit |
-| --- | --- | --- | --- |
-| B200, 148 SMs, driver 615.71.10 | 0.996x | 0.424x / 0.406x / 0.664x | 30 / 45 |
-| SM107, 216 SMs, driver 615.71.09 | 0.994x | 0.483x / 0.413x / 0.639x | 35 / 45 |
-
-These eager observations include FE execution overhead. Results are specific to these devices and software;
-clock locking was refused on both devices, so fixed clocks are not claimed.
-The benchmark JSON retains all per-shape samples and identities. Placement
-uses the broad size rules in `placement.py`, fitted from 240 public
+Placement uses the broad size rules in `placement.py`, fitted from 240 public
 warm/flushed graph-replay training cells (seed 208791811). Small outputs and
 BF16 5x5 stride-1 regions with measured losses trail; the remaining measured
 domain leads. The exceptions include some winning cells to keep the rules
 broad. Only the first measured candidate can lead; unmeasured regions and
 alternate candidates trail. A separate 120-cell validation grid (seed
-208791812, disjoint geometry) was frozen before measurement and measured once
-after the rules were frozen. November 18 validation on the same software
-versions passes the automatic replay geomean gate of 1.05x on both GPUs:
+208791812, disjoint geometry) was frozen before the original November 18
+measurement. The December 2 rerun below qualifies the unchanged rules on the
+updated backend.
+
+### December 2: cuDNN 9.29.0.41
+
+December 2 qualification after the upstream rebase uses cuDNN **9.29.0.41**
+(CUDA 13.5 build), CuTe DSL 4.8.0 (CUDA 13.4 DSL compiler) and Torch 2.14.1+cu130. The unchanged
+120-cell public validation grid (seed 208791812) was measured once per GPU
+with the existing frozen placement rules. Every cell includes numerical and
+changed-input replay checks. CUDA-graph GPU time uses 11 samples of 50
+executions per arm, with warm and 512 MiB L2-flushed caches. Ratios compare
+opt-in-off time with automatic opt-in-on or explicitly pinned depthwise time.
+
+| GPU | Automatic warm GM / minimum | Automatic flushed GM / minimum | Explicit warm GM / minimum | Explicit flushed GM / minimum |
+| --- | --- | --- | --- | --- |
+| B200, 148 SMs, driver 615.71.10 | 1.449x / 0.927x | 1.369x / 0.800x | 1.683x / 0.697x | 1.560x / 0.690x |
+| SM107, 208 SMs, driver 615.71.09 | 1.519x / 0.961x | 1.477x / 0.951x | 1.660x / 0.611x | 1.602x / 0.603x |
+
+Automatic routing selects depthwise on 79/120 B200 and 86/120 SM107 cells.
+Both cache states clear the 1.05x automatic geomean gate on both GPUs;
+individual regressions remain visible in the minima. These ratios compare
+arms inside one allocation; absolute timings should not be compared across
+boards. Graphics-clock locking was refused on both allocations; these are
+observed unlocked runs. Power telemetry was unavailable on the SM100 board.
+Explicit depthwise is the first selected configuration, not an oracle
+across every legal configuration. No placement refitting or validation rerun
+was used to improve these results.
+
+An oracle choosing the faster of cuDNN and the first explicit depthwise
+configuration per measured cell gives warm/flushed geomeans of 1.688x/1.569x
+on B200 and 1.687x/1.632x on SM107. This is perfect routing between those two
+measured choices, not a search over every legal kernel configuration.
+
+Eager wall-time automatic geomeans on this same grid are 1.075x / 1.069x
+(B200 / SM107), with minima 0.336x / 0.354x. Explicit depthwise eager
+geomeans are 0.819x / 0.897x. GPU replay gains do not promise faster eager
+execution for every shape. Host execution overhead remains follow-up work.
+
+### Historical November 18 validation
+
+The original November 18 validation passes the automatic replay geomean
+gate of 1.05x on both GPUs:
 
 | GPU | Automatic warm geomean / minimum | Automatic flushed geomean / minimum | Explicit warm / flushed geomean |
 | --- | --- | --- | --- |
 | B200 | 1.420x / 0.825x | 1.351x / 0.801x | 1.655x / 1.539x |
 | SM107 | 1.453x / 0.950x | 1.404x / 0.953x | 1.613x / 1.536x |
 
-These are aggregate improvements, with individual regressions retained in
+These historical results are aggregate improvements, with individual regressions retained in
 the minima. The worst automatic replay cases use the same backend plan
 off/on; their measured time differences remain in the results. Depthwise is
 selected automatically on 79/120 B200 and 86/120 SM107 cells. On those cells,
 automatic warm/flushed minima are 1.048x/1.000x and 1.108x/1.018x respectively.
 This does not promise that every interpolated declaration wins.
 
-On this validation grid, automatic eager geomeans are 1.016x on B200 and
-0.975x on SM107, with minima 0.429x and 0.439x. Explicit depthwise eager
-geomeans are 0.807x and 0.823x, with minima 0.395x and 0.432x. Replay results
-do not establish an eager speedup. The earlier 45-shape results above remain
-historical evidence; they were not used to adjust the new rules.
+## Eager execution and reproduction
+
+November 17 eager measurements on the original 45-shape public hold-out
+used 11 samples of 50 full executions per arm, cuDNN 9.29, Torch
+2.14.1+cu130 and CuTe DSL 4.9.0.dev1 (CUDA 13 compiler). These runs used the
+earlier placement policy that always put depthwise after cuDNN, so automatic
+off/on selected the same cuDNN plan on every shape. Speedup is opt-in-off time
+divided by comparison-arm time, using per-shape median wall times:
+
+| GPU | Historical automatic on geomean (depthwise always trailing) | Explicit depthwise median / minimum / geomean | cuDNN wins vs explicit |
+| --- | --- | --- | --- |
+| B200, 148 SMs, driver 615.71.10 | 0.996x | 0.424x / 0.406x / 0.664x | 30 / 45 |
+| SM107, 216 SMs, driver 615.71.09 | 0.994x | 0.483x / 0.413x / 0.639x | 35 / 45 |
+
+These eager wall times include FE execution and GPU completion. Clock
+locking was refused on both devices. The table is historical evidence from
+the 45-shape grid, separate from the November 18 120-cell replay validation
+above; neither grid was used to refit placement after validation.
+
+The current placement rule instead puts the first depthwise candidate ahead
+of cuDNN on 21/45 SM100 and 24/45 SM107 declarations in this grid, as determined
+from the rule. The historical automatic column is not a measurement of that
+policy; no automatic eager result for the current policy on this 45-shape
+grid is reported here. The explicit depthwise column is unaffected by ordering.
+
+Replay results do not establish an eager speedup. The measured Python execute
+path adds about 18–21 us per call over cuDNN's plan on the B200
+and 11–16 us on the SM107 host. These are separate host-call measurements,
+not differences between GPU and wall times. On the November 18 validation
+grid, automatic eager geomeans are 1.016x / 0.975x (B200 / SM107), with minima
+0.429x / 0.439x; explicit depthwise eager geomeans are 0.807x / 0.823x.
+Reducing execute overhead remains follow-up work.
+
+The public FE benchmark runs automatic opt-in off/on and explicit depthwise
+on its 45-cell public hold-out (seed 2087902), with eager and replay modes.
+It uses the current placement policy, so it does not reproduce the historical
+always-trailing automatic column above:
+
+```bash
+python benchmark/conv/frost/benchmark_depthwise.py --output depthwise_results.json
+```
+
+The benchmark retains per-shape identities and numerical/replay controls.
+It has no original-kernel or tuned-backend arm. The earlier 45-cell
+hold-out was not used to adjust the current placement rules.
+
+## Execution contract
 
 The engine uses zero workspace and binds the current caller-owned storage on
 the caller's stream, including raw default stream zero. Every pointer must be
