@@ -225,7 +225,7 @@ def test_canonical_rht_quant_batch_invariance(mode, discrete, tile_m, precision)
     assert_bitwise(expert_outputs(run(changed, mode, discrete, tile_m=tile_m), 0, 256, 128), expected, "changed neighbors")
 
 
-@pytest.mark.parametrize("option", ["layout", "tile", "branch", "activation"])
+@pytest.mark.parametrize("option", ["layout", "tile", "cluster", "branch", "activation"])
 @pytest.mark.L0
 def test_canonical_rht_quant_rejects_unsupported(option):
     from cudnn import grouped_gemm_glu_hadamard_quant_wrapper_sm100 as call
@@ -235,6 +235,8 @@ def test_canonical_rht_quant_rejects_unsupported(option):
         kwargs["glu_layout"] = "invalid"
     elif option == "tile":
         kwargs["mma_tiler_mn"], kwargs["cluster_shape_mn"] = (128, 128), (1, 1)
+    elif option == "cluster":
+        kwargs["cluster_shape_mn"] = (4, 1)
     elif option == "branch":
         kwargs["b_tensor"] = kwargs["b_tensor"][:128]
     else:
