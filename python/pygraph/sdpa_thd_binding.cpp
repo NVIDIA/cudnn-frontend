@@ -405,6 +405,12 @@ class SdpaThdBinder {
             }
         }
         if (order.size() != template_.size()) invalid("native THD host argument template has the wrong size");
+        // The batch-invariant D256 prefill's per-SM merged-O scratch, at this workspace offset, bound in o_partial_ptr.
+        bi_om_offset_ = py::hasattr(spec, "bi_om_offset") ? integer(spec, "bi_om_offset") : -1;
+        if (bi_om_offset_ >= 0 &&
+            (splits_ > 1 || bi_om_offset_ % 16 || bi_om_offset_ < add(off_o_desc_, multiply(add(b_, 3), 128)) ||
+             (scratch_bytes_ >= 0 && bi_om_offset_ >= scratch_bytes_)))
+            invalid("a merged-O scratch needs an unsplit plan and a region after the THD metadata");
         for (size_t slot = 0; slot < NumHostSlots; ++slot) {
             if (slot == OriginPtrs && !has_origins_) continue;
             if (slot == OriginCaps) {
@@ -419,7 +425,9 @@ class SdpaThdBinder {
             }
             // Nonpaged hosts (including SM120) need not expose paged ABI slots.
             if (!paged_ && slot >= KTablePtr && slot <= NumPages) continue;
-            if (splits_ == 1 && slot >= OPartialPtr && slot <= PartialOStrides) continue;
+            if (splits_ == 1 && slot >= OPartialPtr && slot <= PartialOStrides &&
+                !(slot == OPartialPtr && bi_om_offset_ >= 0))
+                continue;
             // Only a gated plan addresses the gate slots (an ungated gate-capable host keeps the template's None
             // there).
             if (!has_gate_ && (slot == GatePtr || slot == GateStrides)) continue;
@@ -710,6 +718,7 @@ class SdpaThdBinder {
         put(frame, SinksPtr, py::int_(has_sink_ ? facts[Sinks].pointer : 0));
         put(frame, MetaPtr, py::int_(workspace));
         put(frame, ODescPtr, py::int_(add(workspace, off_o_desc_)));
+        if (bi_om_offset_ >= 0) put(frame, OPartialPtr, py::int_(add(workspace, bi_om_offset_)));
         if (splits_ > 1) {
             put(frame, OPartialPtr, py::int_(add(workspace, off_partial_o_)));
             put(frame, LSEPartialPtr, py::int_(add(workspace, off_partial_lse_)));
@@ -1069,6 +1078,7 @@ class SdpaThdBinder {
     int64_t quant_offset_  = 0;
     bool quantized_ = false, has_amax_ = false;
     int64_t b_, qh_, kh_, device_, lens_form_, off_o_desc_, total_q_, total_kv_, lse_head_stride_;
+    int64_t bi_om_offset_ = -1;
     int64_t cga_tile_m_, units_, page_size_, workspace_alignment_;
     int64_t wave_envelope_ = 0, resident_units_ = 0, initial_wave_limit_ = 0;
     int64_t unit_rows_, unit_heads_;
@@ -1099,6 +1109,8 @@ init_sdpa_thd_binding(py::module_ &m) {
              py::arg("indices"),
              py::arg("stream").none())
         .def_prop_ro_static("supports_physical_origins", [](py::object) { return true; })
+        // The batch-invariant D256 prefill's merged-O scratch (bi_om_offset spec attribute) in o_partial_ptr.
+        .def_prop_ro_static("supports_bi_om_scratch", [](py::object) { return true; })
         .def_prop_ro_static("supports_physical_origin_caps", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_fp8_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_fp8_origin_maps", [](py::object) { return true; })

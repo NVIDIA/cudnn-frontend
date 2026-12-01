@@ -21,16 +21,22 @@ from frost_test_utils import _SM, requires_dsl
 # Per arch: the class's engine, whether it serves THD queries, and its head dims besides 128.
 _CLASSES = {
     90: ("sdpa_fwd_sm90_bi", True, (64, 256, 512)),
-    100: ("sdpa_fwd_sm100_bi", True, (64,)),
-    103: ("sdpa_fwd_sm100_bi", True, (64,)),
+    100: ("sdpa_fwd_sm100_bi", True, (64, 256)),
+    103: ("sdpa_fwd_sm100_bi", True, (64, 256)),
 }
 pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100 or SM103")]
 
 BI, THD_Q, EXTRA_DIMS = _CLASSES.get(_SM, (None, False, ()))
-# Head dims the class serves for paged decode only (its swap-AB placement; no prefill placement yet).
-DECODE_ONLY_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
+# Head dims whose paged decode is also checked across every plan and batch composition (the swap-AB placement's own width).
+DECODE_PLAN_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
+# D256 folds 2048-key chunks: its requests cross them (and the merged-O scratch's merges).
+LENGTHS_D256 = (4500, 2100, 64, 1)
+
+
+def _lengths_for(d):
+    return LENGTHS_D256 if d == 256 else LENGTHS
 
 
 def _io(dtype):
@@ -276,7 +282,7 @@ def _layout():
 
 
 def _check_phases(dtype, d, sink_value=None, window=None):
-    reqs = _problem(dtype, d)
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     kw = dict(sink=sink, window=window)
     reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
@@ -288,7 +294,7 @@ def _check_phases(dtype, d, sink_value=None, window=None):
     long_r = 0
     n = reqs[long_r][0].shape[0]
     chunked = [(long_r, 0, 300), (long_r, 300, 512), (long_r, 512, 700), (long_r, 700, n)]
-    decode = [(long_r, p, p + 1) for p in (0, 63, 64, 511, 512, 1023, n - 1)] + [(1, 516, 517)]
+    decode = [(long_r, p, p + 1) for p in sorted({0, 63, 64, 511, 512, 1023, 2047, 2048, 4095, n - 1} & set(range(n)))] + [(1, 516, 517)]
     mtp = [(long_r, 1020, 1025), (1, 513, 517), (2, 60, 64)]
     phases = {
         "dense prefill, batch reversed": _dense(reqs, _full(reqs)[::-1], d, dtype, **kw),
@@ -326,8 +332,11 @@ def test_phases_agree_head_dims(d):
 
 
 @pytest.mark.L1
-def test_phases_agree_with_sink_and_window():
-    _check_phases(torch.bfloat16, 128, sink_value=3.0, window=200)
+@pytest.mark.parametrize("d", [128, 256])
+def test_phases_agree_with_sink_and_window(d):
+    if d != 128 and d not in EXTRA_DIMS:
+        pytest.skip(f"head dim {d} is outside this arch's class")
+    _check_phases(torch.bfloat16, d, sink_value=3.0, window=200)
 
 
 @pytest.mark.L0
@@ -358,15 +367,15 @@ def test_batch_composition_plans_and_replay():
 
 @pytest.mark.L0
 @pytest.mark.parametrize("d", [256])
-def test_decode_only_head_dims(d):
-    """A decode-only head dim keeps each row's bits across every offered plan (fused and split), batch order,
-    sub-batches and duplicates, and stays within the usual tolerance of FP64."""
-    if d not in DECODE_ONLY_DIMS:
-        pytest.skip(f"head dim {d} has no decode-only placement on this arch")
+def test_decode_head_dims_every_plan(d):
+    """Paged decode keeps each row's bits across every offered plan (fused and split), batch order, sub-batches and
+    duplicates, and stays within the usual tolerance of FP64."""
+    if d not in DECODE_PLAN_DIMS:
+        pytest.skip(f"head dim {d} is not checked here on this arch")
     dtype = torch.bfloat16
-    reqs = _problem(dtype, d)
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
-    decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, n - 1)] + [(1, 516, 517), (2, 63, 64), (3, 0, 1)]
+    decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, 2047, 2048, n - 1)] + [(1, 516, 517), (1, 2099, 2100), (2, 63, 64), (3, 0, 1)]
     base = _dense(reqs, decode, d, dtype, page=64)
     reference = base.launch()
     exact = _reference(reqs, d)

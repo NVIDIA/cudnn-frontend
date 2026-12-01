@@ -157,6 +157,12 @@ class CfgD256:
     # correction warps. Append-only internal topology, not an autotune knob.
     HALF_FUSED_CORR_SPLIT_P: int = 0
 
+    # The SM100 batch-invariant class (d256_f16_lookahead/batch_invariant.py): BI_CHUNK_TILES-tile absolute chunks merged
+    # into a per-SM global scratch of BI_OM_SLOTS slots. 0 = off.
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_OM_SLOTS: int = 0
+
 
 def d256_gate_smem_bytes(cfg: CfgD256) -> int:
     """The SMEM the GATED d256 half rendering allocates, from the SAME constants its arrays are declared with:
@@ -240,6 +246,16 @@ def _validate_cfg_d256(cfg: CfgD256) -> None:
             raise ValueError(msg)
 
 
+def _bi_fields(params: TemplateParams) -> dict:
+    if not params.batch_invariant:
+        return {}
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
+
+    if params.split_kv != 1 or params.epilogue_gate or params.bi_om_slots <= 0:
+        raise ValueError("d256 batch-invariant: the fused fold over a per-SM merged-O scratch, no split or gate")
+    return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(256), BI_OM_SLOTS=int(params.bi_om_slots))
+
+
 def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
     """Build the half lookahead geometry; no dispatch or performance choice."""
     _validate_params("d256", params)
@@ -257,6 +273,7 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         and not params.paged_kv
         and not params.epilogue_gate
         and params.split_kv == 1
+        and not params.batch_invariant
     )
     # Preserve the existing padded top-left register profile, including its
     # unused WG1 tracing placeholder. Pipeline retuning is outside this move.
@@ -282,7 +299,8 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         SCHEDULER_REGS=producer_regs,
         OTHER_REGS=producer_regs,
         SOFTMAX_WG1_REGS=144 if padded_top_left else 40,
-        CORRECTION_REGS=216 if fused else 88 if padded_top_left else 96,
+        # A batch-invariant merge holds a group of merged-O, O_c and the next group's prefetch.
+        CORRECTION_REGS=224 if params.batch_invariant else 216 if fused else 88 if padded_top_left else 96,
         SOFTMAX_WG1_BASE=64,
         MASK_FLAGS=mask_flags,
         WINDOW_LEFT=params.window_left or 0,
@@ -302,6 +320,7 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         EPILOGUE_GATE=int(params.epilogue_gate),
+        **_bi_fields(params),
     )
     _validate_cfg_d256(cfg)
     return cfg, _tma_iters(cfg)

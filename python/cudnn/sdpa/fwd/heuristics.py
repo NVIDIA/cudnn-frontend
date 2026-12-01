@@ -4165,12 +4165,14 @@ def _recommend_batch_invariant(kind, facts, offered):
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
     from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
     from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap
+    from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead
 
     # Per class owner: (tile rows, tile keys, the split placement's domain).
     owners = {
         _sm90_bi.NAME: (_sm90_bi, 64, 64, _sm90_bi.split_domain),
         _sm100_bi.NAME: (_sm100_bi, 128, 128, _sm100_bi.split_domain),
         _sm100_bi_swap.NAME: (_sm100_bi_swap, _sm100_bi_swap.QUERY_TILE, 128, _sm100_bi_swap.split_domain),
+        _sm100_bi_lookahead.NAME: (_sm100_bi_lookahead, _sm100_bi_lookahead.QUERY_TILE, 128, _sm100_bi_lookahead.split_domain),
     }
     out = []
     for spec in ENGINE_SPECS:
@@ -4199,7 +4201,7 @@ def _recommend_batch_invariant(kind, facts, offered):
                         sched_policy=sched,
                         tile_m=tile_m,
                         tile_n=tile_n,
-                        cga=1,
+                        cga=2 if spec.name == _sm100_bi_lookahead.NAME else 1,
                         pack_gqa=pack,
                         split_kv=chunks if split else 1,
                         kv_chunk_split=split or None,

@@ -315,6 +315,11 @@ class SdpaDenseBinder {
         // A persistent SM90 D128 causal plan claims its work items from an Int32 counter: word 0 of the caller's
         // workspace, bound as the meta pointer and zeroed on the launch stream before every launch.
         claim_counter_ = py::hasattr(spec, "claim_counter") && flag("claim_counter");
+        // The batch-invariant D256 prefill's per-SM merged-O scratch: the whole caller workspace, bound in
+        // o_partial_ptr.
+        bi_om_bytes_ = py::hasattr(spec, "bi_om_bytes") ? integer("bi_om_bytes") : 0;
+        if (bi_om_bytes_ < 0 || bi_om_bytes_ % 16 || (bi_om_bytes_ && (split_ != 1 || quantized_ || claim_counter_)))
+            invalid("a merged-O scratch needs an unsplit half plan without a claim counter");
         if (claim_counter_ && (split_ != 1 || quantized_ || paged_ || ragged_ || seq_kv_ || has_gate_ || block_output_))
             invalid("a work-item claim counter needs a dense unsplit half plan without KV lengths, paging or a gate");
         auto order = py::cast<std::vector<std::string>>(spec.attr("order"));
@@ -325,9 +330,9 @@ class SdpaDenseBinder {
             // SM107 D256 and SM120 have no paged slots. SM120 half partials
             // use o_ptr; only FP32 partials require the separate output slot.
             const bool paged_slot = slot >= KTablePtr && slot <= NPages;
-            if (found == order.end() && slot != VTableStrides && !(slot == PartialOPtr && !fp32_partial_) &&
-                !(paged_slot && !paged_) && !(slot == RaggedQPtr && !ragged_) &&
-                !((slot == GatePtr || slot == GateStrides) && !has_gate_) &&
+            if (found == order.end() && slot != VTableStrides &&
+                !(slot == PartialOPtr && !fp32_partial_ && !bi_om_bytes_) && !(paged_slot && !paged_) &&
+                !(slot == RaggedQPtr && !ragged_) && !((slot == GatePtr || slot == GateStrides) && !has_gate_) &&
                 !(slot >= FinalOPtr && slot <= FinalLSEStrides && !fused_split_))
                 invalid(std::string("native dense host has no argument ") + slot_names[slot]);
             index_[slot] = static_cast<size_t>(found - order.begin());
@@ -357,7 +362,7 @@ class SdpaDenseBinder {
     }
     py::tuple
     bind(const py::handle &pack, const std::vector<int64_t> &indices, py::object stream) {
-        if (claim_counter_) invalid("a work-item claim-counter plan binds the caller workspace; use execute");
+        if (claim_counter_ || bi_om_bytes_) invalid("a plan with caller-workspace scratch binds through execute");
         if (quantized_) invalid("FP8 binding needs a workspace and bind_quantized");
         if (split_ != 1) invalid("split decode needs a workspace and bind_split");
         return bind_launch(pack, indices, std::move(stream), 0).first;
@@ -539,6 +544,22 @@ class SdpaDenseBinder {
                     invalid("the work-item claim counter's workspace overlaps " + std::string(names[role]));
             }
         }
+        if (bi_om_bytes_) {
+            if (workspace <= 0 || workspace % 16)
+                invalid(
+                    "this plan's merged-O scratch lives in the caller workspace; pass a non-null 16-byte aligned "
+                    "workspace of " +
+                    std::to_string(bi_om_bytes_) + " bytes");
+            const auto scratch_end = add(workspace, bi_om_bytes_);
+            for (size_t role = Q; role < facts.size(); ++role) {
+                const auto &f = facts[role];
+                if (!f.filled) continue;
+                const auto bytes = storage_span(f);
+                if (bytes && workspace < add(f.pointer, bytes) && f.pointer < scratch_end)
+                    invalid("the merged-O scratch overlaps " + std::string(names[role]));
+            }
+            put(frame, PartialOPtr, py::int_(workspace));
+        }
         put(frame, MetaPtr, py::int_(seq_kv_ ? lengths(facts[KVLens], KVLens, b) : claim_counter_ ? workspace : 0));
         const int64_t q_lens_address = seq_q_ ? lengths(facts[QLens], QLens, b + (ragged_q_lens_ == 2 ? 1 : 0)) : 0;
         if (seq_q_) put(frame, QLensPtr, py::int_(q_lens_address));
@@ -650,17 +671,17 @@ class SdpaDenseBinder {
         // same binder runs; malformed buffers never trigger another executor.
         if (quantized_ || split_ > 1 || !py::cast<py::list>(read[1]).empty() || read[2].is_none()) return read;
         int64_t claim_workspace = 0;
-        if (claim_counter_) {
+        if (claim_counter_ || bi_om_bytes_) {
             // The claim counter's workspace, checked as the THD binder checks its scratch: the shared reader's extent
             // and the device it observed with it, so the counter plan keeps the ordered native path.
             const auto extent = py::cast<py::tuple>(read[2]);
             claim_workspace   = py::cast<int64_t>(extent[0]);
             if (!claim_workspace)
-                invalid("requires a " + std::to_string(kClaimWorkspaceBytes) +
+                invalid("requires a " + std::to_string(ordered_workspace_bytes()) +
                         "-byte workspace but execute() received none; allocate graph.get_workspace_size() bytes");
             const int64_t bytes = py::cast<int64_t>(extent[1]);
-            if (bytes < kClaimWorkspaceBytes)
-                invalid("needs a " + std::to_string(kClaimWorkspaceBytes) + "-byte workspace, got " +
+            if (bytes < ordered_workspace_bytes())
+                invalid("needs a " + std::to_string(ordered_workspace_bytes()) + "-byte workspace, got " +
                         std::to_string(bytes) + " bytes (size it with graph.get_workspace_size())");
             if (workspace_device.device_type != kDLCUDA || workspace_device.device_id != device_)
                 invalid("workspace must be on CUDA device " + std::to_string(device_));
@@ -672,7 +693,7 @@ class SdpaDenseBinder {
     ordered_workspace_bytes() const {
         // The workspace the ordered native path checks and binds: the claim counter's bytes, 0 for every other plan
         // (split and quantized plans keep the Python path, which binds their workspace).
-        return claim_counter_ ? kClaimWorkspaceBytes : 0;
+        return claim_counter_ ? kClaimWorkspaceBytes : bi_om_bytes_;
     }
 
    private:
@@ -981,6 +1002,7 @@ class SdpaDenseBinder {
     py::object fn_, owner_, dense_layout_, pool_layout_, table_layout_, lse_layout_;
     py::object combine_fn_, combine_owner_, fill_word_;
     bool quantized_ = false, has_amax_ = false, pv_bf16_ = false, claim_counter_ = false;
+    int64_t bi_om_bytes_  = 0;
     int64_t quant_offset_ = 0;
     bool block_output_ = false, block_has_scale_ = false;
     bool has_gate_       = false;
@@ -1034,6 +1056,8 @@ init_sdpa_dense_binding(py::module_ &m) {
         // on its static schedules on an older extension instead of launching a counter kernel whose counter pointer is
         // 0.
         .def_prop_ro_static("supports_claim_counter", [](py::object) { return true; })
+        // The batch-invariant D256 prefill's merged-O scratch (bi_om_bytes spec attribute) in o_partial_ptr.
+        .def_prop_ro_static("supports_bi_om_scratch", [](py::object) { return true; })
         .def_prop_ro("ordered_workspace_bytes", &SdpaDenseBinder::ordered_workspace_bytes)
         .def("bind", &SdpaDenseBinder::bind, py::arg("pack"), py::arg("indices"), py::arg("stream"))
         .def("bind_split",

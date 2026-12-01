@@ -385,9 +385,11 @@ class TemplateParams:
     causal_exclude_own_block: int = 0
     # The batch-invariant class (APPENDED; the graph's BATCH_INVARIANT numerical note): 1 = a row's bits depend only on its own
     # inputs -- absolute 512-key chunks merged in order, pinned rounding, one exp2 form per head dim. Served by the SM100 half
-    # single-Q body only (kernels/sm100/d128_f16_single_q); _validate_params refuses it elsewhere. 0 renders every record
+    # single-Q (D64 / D128) and D256 lookahead bodies; _validate_params refuses it elsewhere. 0 renders every record
     # byte-identically.
     batch_invariant: int = 0
+    # The batch-invariant D256 prefill's merged-O scratch: one slot per SM (the device's SM count); 0 elsewhere.
+    bi_om_slots: int = 0
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -432,8 +434,9 @@ def _validate_params(
         raise ValueError(f"{flavor}: softmax_scale_prefolded is served by the cc 10.7 kernels only (this line applies the scale in-kernel)")
     if k.pv_bf16 and (not fp8 or flavor not in ("d128", "d192")):
         raise ValueError(f"{flavor}: pv_bf16 is an experimental MXFP8 D128/D192 specialization")
-    if k.batch_invariant and not (k.cta_mma == 1 and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv == -1 and flavor in ("d64", "d128")):
-        raise ValueError(f"{flavor}: the batch-invariant class is served by the half single-Q body (D64 / D128, cga1, uniform half K/V)")
+    bi_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256")
+    if k.batch_invariant and not (bi_body and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv == -1):
+        raise ValueError(f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128) and lookahead (D256) bodies, uniform half K/V")
     if k.causal_exclude_own_block:
         # The one body that reads the field is the MXFP8 d128 prefill (dense, unpadded, unpaged).
         if k.causal_exclude_own_block != 32:
