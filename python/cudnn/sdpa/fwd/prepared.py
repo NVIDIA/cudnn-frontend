@@ -501,13 +501,13 @@ class ThdSplitWorkspace(NamedTuple):
     off_lse: int
 
 
-def thd_split_workspace(base_bytes: int, splits: int, capacity: int, heads: int, d_v: int):
-    """Fixed caller-owned partial regions shared by graph and standalone plans."""
+def thd_split_workspace(base_bytes: int, splits: int, capacity: int, heads: int, d_v: int, stats_slabs: int = 1):
+    """Fixed caller-owned partial regions shared by graph and standalone plans; ``stats_slabs`` Stats planes per split."""
     if capacity <= 0 or capacity > _I32_MAX or splits <= 1:
         raise ValueError("packed split requires positive Int32 capacity and split_kv > 1")
     off_o = (base_bytes + 255) // 256 * 256
     off_lse = off_o + splits * capacity * heads * d_v * 4
-    scratch_bytes = (off_lse + splits * capacity * heads * 4 + 255) // 256 * 256
+    scratch_bytes = (off_lse + stats_slabs * splits * capacity * heads * 4 + 255) // 256 * 256
     return ThdSplitWorkspace(splits, capacity, off_o, off_lse), scratch_bytes
 
 

@@ -6162,7 +6162,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 from cudnn.sdpa.fwd.config_sm90 import BI_CHUNK_TILES, TILE_N as _BI_TILE
 
                 chunks = -(-s_kv // (BI_CHUNK_TILES * _BI_TILE))
-                self._not_implemented_error_if(self.thd, "SM90 batch-invariant split serves dense queries")
+                self._not_implemented_error_if(self.thd and not self.paged_page_size, "SM90 batch-invariant THD split needs paged K/V")
                 self._not_implemented_error_if(max(d_qk, d_v) > 256, "SM90 batch-invariant split needs a head tile of at most 256")
                 self._value_error_if(self.split_kv != chunks, f"SM90 batch-invariant split_kv must be the chunk count ceil(S_kv / 512) = {chunks}")
         sched = self.sched_policy
@@ -6353,7 +6353,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         capacity = self.batch_size * self.s_q_max
         if self.max_total_seq_len_q is not None:
             capacity = min(capacity, self.max_total_seq_len_q)
-        return thd_split_workspace(base, self.split_kv, capacity, self.h_q, self.head_dim_v)
+        # A batch-invariant split's Stats region holds its (ms, L) slabs.
+        return thd_split_workspace(base, self.split_kv, capacity, self.h_q, self.head_dim_v, stats_slabs=2 if self.batch_invariant else 1)
 
     def _persistent_ctas(self, device) -> int:
         """The persistent D128 grid cap: the device's SM count. One CTA per SM fits (min_blocks_per_mp=1, 196,704 B of

@@ -743,8 +743,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError(f"{name} batch-invariant placement runs the one-tile v1 loop, unsplit")
         if params.scale_mode != SCALE_POSITIVE or params.has_bias:
             raise ValueError(f"{name} batch-invariant class requires a positive scale and no bias")
-        if params.split_kv != 1 and (bi_chunk_tiles(params) == 0 or params.thd_varlen):
-            raise ValueError(f"{name} batch-invariant split needs merged chunks (head tile <= 256) and dense queries")
+        if params.split_kv != 1 and (bi_chunk_tiles(params) == 0 or (params.thd_varlen and not params.page_size)):
+            raise ValueError(f"{name} batch-invariant split needs merged chunks (head tile <= 256) and dense queries or paged K/V")
     if params.thd_varlen and params.split_kv > 1 and not params.page_size:
         raise ValueError("SM90 THD split-KV requires paged KV")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
