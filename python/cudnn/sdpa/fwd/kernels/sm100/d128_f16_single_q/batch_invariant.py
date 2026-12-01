@@ -37,6 +37,11 @@ def e2e_for(d: int) -> bool:
     return E2E_D64 and d <= 64
 
 
+def split_domain(facts) -> bool:
+    """Whether the split placement (KV_CHUNK_SPLIT) serves the graph: dense or padded queries."""
+    return not facts.thd
+
+
 def chunk_count(facts) -> int:
     """The split placement's CTA count per row: the absolute chunks of the launch's KV envelope (paged: the table
     capacity, rounded up to whole pages as the adapter launches it)."""
@@ -62,14 +67,14 @@ def mismatch(facts, knobs):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
     if max(facts.d_qk, facts.d_v) > 128:
         return "the SM100 batch-invariant class serves head dims up to 128"
-    if facts.thd:
-        return "the SM100 batch-invariant class serves dense or padded queries"
     if facts.softmax_precision is not None and facts.softmax_precision != data_type.FLOAT:
         return "the batch-invariant class computes the softmax in FP32"
     # An omitted scale is 1/sqrt(d_qk).
     if facts.scale is not None and not facts.scale > 0:
         return "the batch-invariant class requires a positive attn_scale"
-    reason = _single_q_mismatch(facts, None)
+    # THD queries run the fused fold (the split placement's fixup is dense); the single-Q body's own THD admission
+    # covers only its split legs, so it is checked on the dense form.
+    reason = _single_q_mismatch(replace(facts, thd=False) if facts.thd else facts, None)
     if reason is not None:
         return reason
     if knobs is not None:
@@ -78,6 +83,8 @@ def mismatch(facts, knobs):
         if knobs.cga not in (None, 1):
             return "the batch-invariant class runs one-CTA clusters"
         if knobs.kv_chunk_split:
+            if facts.thd:
+                return "KV_CHUNK_SPLIT serves dense or padded queries"
             if knobs.split_kv not in (None, chunk_count(facts)):
                 return "KV_CHUNK_SPLIT runs one CTA per absolute 512-key chunk; SPLIT_KV is that count, never tuned"
         elif (knobs.split_kv or 1) != 1:
@@ -99,5 +106,6 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
         knobs = replace(knobs, sched_policy=0)
     knobs = replace(knobs, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
     d_flavor = 64 if max(facts.d_qk, facts.d_v) <= 64 else 128
-    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=True)
+    # Early Q release needs O out of the Q slab: the dense direct store or the split's partials; THD keeps the staged store.
+    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=not facts.thd)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

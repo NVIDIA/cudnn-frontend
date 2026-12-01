@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The SM90 batch-invariant SDPA forward class through the public graph API.
+"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103) through the public graph API.
 
 One token-level problem -- requests whose lengths cross the class's 512-key chunks -- runs through every graph form
 that requests the ``BATCH_INVARIANT`` numerical note. A segment ``(request, q_lo, kv_len)`` runs the request's query
@@ -18,9 +18,15 @@ import torch
 import cudnn
 from frost_test_utils import _SM, requires_dsl
 
-pytestmark = [requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires native SM90")]
+# Per arch: the class's engine, whether it serves THD queries, and its head dims besides 128.
+_CLASSES = {
+    90: ("sdpa_fwd_sm90_bi", True, (64, 256, 512)),
+    100: ("sdpa_fwd_sm100_bi", True, (64,)),
+    103: ("sdpa_fwd_sm100_bi", True, (64,)),
+}
+pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100 or SM103")]
 
-BI = "sdpa_fwd_sm90_bi"
+BI, THD_Q, EXTRA_DIMS = _CLASSES.get(_SM, (None, False, ()))
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
 
@@ -262,11 +268,16 @@ def _full(reqs):
     return [(r, 0, q.shape[0]) for r, (q, _, _) in enumerate(reqs)]
 
 
+def _layout():
+    """The class's reference layout: THD where it serves THD queries, else dense padded."""
+    return _thd if THD_Q else _dense
+
+
 def _check_phases(dtype, d, sink_value=None, window=None):
     reqs = _problem(dtype, d)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     kw = dict(sink=sink, window=window)
-    reference = _thd(reqs, _full(reqs), d, dtype, **kw).launch()
+    reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
     # Accuracy, against FP64.
     exact = _reference(reqs, d, sink, window)
     worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
@@ -274,14 +285,26 @@ def _check_phases(dtype, d, sink_value=None, window=None):
     assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) and worst_lse < 1e-4, (worst_o, worst_lse)
     long_r = 0
     n = reqs[long_r][0].shape[0]
+    chunked = [(long_r, 0, 300), (long_r, 300, 512), (long_r, 512, 700), (long_r, 700, n)]
+    decode = [(long_r, p, p + 1) for p in (0, 63, 64, 511, 512, 1023, n - 1)] + [(1, 516, 517)]
+    mtp = [(long_r, 1020, 1025), (1, 513, 517), (2, 60, 64)]
     phases = {
-        "dense prefill": _dense(reqs, _full(reqs), d, dtype, **kw),
-        "THD prefill over paged K/V": _thd(reqs, _full(reqs), d, dtype, page=16, **kw),
-        "chunked THD prefill": _thd(reqs, [(long_r, 0, 300), (long_r, 300, 512), (long_r, 512, 700), (long_r, 700, n)], d, dtype, **kw),
-        "decode over paged K/V": _dense(reqs, [(long_r, p, p + 1) for p in (0, 63, 64, 511, 512, 1023, n - 1)] + [(1, 516, 517)], d, dtype, page=64, **kw),
-        "multi-token decode over paged K/V": _thd(reqs, [(long_r, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8, **kw),
-        "THD decode": _thd(reqs, [(r, q.shape[0] - 1, q.shape[0]) for r, (q, _, _) in enumerate(reqs)], d, dtype, **kw),
+        "dense prefill, batch reversed": _dense(reqs, _full(reqs)[::-1], d, dtype, **kw),
+        "dense prefill over paged K/V": _dense(reqs, _full(reqs), d, dtype, page=16, **kw),
+        "chunked dense prefill": _dense(reqs, chunked, d, dtype, **kw),
+        "decode over paged K/V": _dense(reqs, decode, d, dtype, page=64, **kw),
+        "decode over dense K/V": _dense(reqs, decode, d, dtype, **kw),
+        "multi-token decode over paged K/V": _dense(reqs, mtp, d, dtype, page=8, **kw),
     }
+    if THD_Q:
+        phases.update(
+            {
+                "THD prefill over paged K/V": _thd(reqs, _full(reqs), d, dtype, page=16, **kw),
+                "chunked THD prefill": _thd(reqs, chunked, d, dtype, **kw),
+                "multi-token THD decode over paged K/V": _thd(reqs, mtp, d, dtype, page=8, **kw),
+                "THD decode": _thd(reqs, [(r, q.shape[0] - 1, q.shape[0]) for r, (q, _, _) in enumerate(reqs)], d, dtype, **kw),
+            }
+        )
     for label, run in phases.items():
         _assert_rows_equal(reference, run.launch(), label)
 
@@ -295,6 +318,8 @@ def test_phases_agree_d128(dtype):
 @pytest.mark.L1
 @pytest.mark.parametrize("d", [64, 256, 512])
 def test_phases_agree_head_dims(d):
+    if d not in EXTRA_DIMS:
+        pytest.skip(f"head dim {d} is outside this arch's class")
     _check_phases(torch.bfloat16, d)
 
 
@@ -307,7 +332,7 @@ def test_phases_agree_with_sink_and_window():
 def test_batch_composition_plans_and_replay():
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d)
-    base = _thd(reqs, _full(reqs), d, dtype)
+    base = _layout()(reqs, _full(reqs), d, dtype)
     reference = base.launch()
     # Repeats, every offered plan (the class's placements), and CUDA graph replay.
     for plan in base.plans:
@@ -326,7 +351,7 @@ def test_batch_composition_plans_and_replay():
     # Permuted, sub-batched and duplicated batches.
     for order in ([3, 0, 2, 1], [1], [0, 0, 2], [2, 1, 1, 3, 0]):
         segments = [(r, 0, reqs[r][0].shape[0]) for r in order]
-        _assert_rows_equal(reference, _thd(reqs, segments, d, dtype).launch(), f"batch order {order}")
+        _assert_rows_equal(reference, _layout()(reqs, segments, d, dtype).launch(), f"batch order {order}")
 
 
 @pytest.mark.L0
@@ -457,7 +482,7 @@ def test_every_plan_matches_the_fused_rows(sink_value):
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
-    reference = _thd(reqs, _full(reqs), d, dtype, sink=sink).launch()
+    reference = _layout()(reqs, _full(reqs), d, dtype, sink=sink).launch()
     n = reqs[0][0].shape[0]
     split_seen = False
     for label, run in (
@@ -469,3 +494,17 @@ def test_every_plan_matches_the_fused_rows(sink_value):
             split_seen |= knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
     assert split_seen
+
+
+@pytest.mark.L0
+def test_sm_count_does_not_change_bits(monkeypatch):
+    """The proposer reads the SM count (the split placement leads on a sparse grid); the rows never do."""
+    from cudnn.sdpa import graph_analyzer
+
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    segments = [(0, p, p + 1) for p in (511, 1023, 1099)] + [(1, 516, 517)]
+    reference = _layout()(reqs, _full(reqs), d, dtype).launch()
+    for sm_count in (1, 8, 1000):
+        monkeypatch.setattr(graph_analyzer, "_device_sm_count", lambda n=sm_count: n)
+        _assert_rows_equal(reference, _dense(reqs, segments, d, dtype, page=64).launch(), f"SM count {sm_count}")

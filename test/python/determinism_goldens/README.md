@@ -22,7 +22,7 @@ every (request, token) row was compared with the THD full prefill.
 From `test/python`, the following passed all 11 cases (7 L0, 4 L1).
 
 ```bash
-pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi_sm90.py
+pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
 
 ### SM90 paged MLA decode forward

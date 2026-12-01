@@ -2206,7 +2206,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             split_kv=knobs.split_kv or 1,
             max_q=facts.s_q,
         )
-        ragged_decode = knobs.cga == 1 and facts.thd and not paged_prefill_cga1 and _thd_decode_leg(capabilities, facts)
+        # The batch-invariant class runs every THD graph fused on its own single-Q leg (no ragged-Q split).
+        ragged_decode = knobs.cga == 1 and facts.thd and not paged_prefill_cga1 and not capabilities.batch_invariant and _thd_decode_leg(capabilities, facts)
         packed_split = packed_thd_split(capabilities, facts, knobs)
         ragged_pack = knobs.pack_gqa and supports_nonpaged_d128_thd_pack_gqa(
             (facts.d_qk, facts.d_v),
@@ -2317,6 +2318,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 or sm100_nonpaged_d128_thd_single_cta_leg(capabilities, facts, cga=1, split_kv=knobs.split_kv or 1)
             )
             and capabilities.sm_lo == 100
+            and not capabilities.batch_invariant
             and _selected_d_shape(capabilities, facts, knobs) == (128, 128)
         ):
             return (
@@ -3423,8 +3425,8 @@ def _sm100_d192_half_specs():
         )
         for caps, host in ((multi_q, multi_q_host), (single_q, single_q_host))
     )
-    # The SM100 / SM103 batch-invariant class: the single-Q body at D64 / D128 over dense or paged K/V, unbiased;
-    # _sm100_bi_owner.mismatch holds the rest (no THD queries yet).
+    # The SM100 / SM103 batch-invariant class: the single-Q body at D64 / D128, dense, padded or THD queries over dense or
+    # paged K/V, unbiased; _sm100_bi_owner.mismatch holds the rest.
     bi_shapes = frozenset({(64, 64), (128, 128)})
     bi = replace(
         single_q,
@@ -3433,7 +3435,7 @@ def _sm100_d192_half_specs():
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
         pack_gqa_d_shapes=bi_shapes,
-        thd_pack_gqa_d_shapes=frozenset(),
+        thd_pack_gqa_d_shapes=bi_shapes,
         batch_invariant=True,
     )
     bi_spec = EngineSpec(

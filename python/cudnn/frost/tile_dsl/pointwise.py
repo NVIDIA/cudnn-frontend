@@ -609,6 +609,30 @@ def vec_fma_pair(vec, a, c, N):
     return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
 
 
+def vec_fma_vec_pair(a, b, c):
+    """``fma.rn.f32x2(a, b, c)`` on three 2-element fp32 Vectors: one explicit FFMA2, never left to contraction."""
+    if _PACKED_RES_FIRST:
+        fused = nvvm_ops.fma_packed_f32x2(a.ir_value().type, a.ir_value(), b.ir_value(), c.ir_value(), rnd=nvvm_ops.FPRoundingMode.RN)
+    else:
+        fused = nvvm_ops.fma_packed_f32x2(a.ir_value(), b.ir_value(), c.ir_value(), rnd=nvvm_ops.FPRoundingMode.RN)
+    return cutlass.Vector(fused, dtype=cutlass.Float32)
+
+
+def vec_scale_add_zero(vec, scalar, N):
+    """``add.rn(mul.rn(vec, scalar), +0)`` per element on packed pairs: a scaled output whose negative zeros become +0."""
+    scaled = vec_scale_pair(vec, scalar, N)
+    pair_ty = _ir.VectorType.get([2], T_.f32())
+    paired_ty = _ir.VectorType.get([N // 2, 2], T_.f32())
+    flat_ty = _ir.VectorType.get([N], T_.f32())
+    zero_pair = vector.broadcast(pair_ty, cutlass.Float32(0.0).ir_value())
+    paired_in = vector.shape_cast(paired_ty, scaled.ir_value())
+    result = paired_in
+    for i in range(N // 2):
+        pair = vector.extract(paired_in, dynamic_position=[], static_position=[i])
+        result = vector.insert(_packed_f32x2(nvvm_ops.add_packed_f32x2, pair, zero_pair), result, dynamic_position=[], static_position=[i])
+    return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
+
+
 def row_sum_sigma(vec):
     """The batch-invariant row-sum tree over one row's ``N`` keys (``N`` a multiple of 32), in key order.
 

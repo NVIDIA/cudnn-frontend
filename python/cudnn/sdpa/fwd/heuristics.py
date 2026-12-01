@@ -4168,7 +4168,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     # Per class owner: (tile rows, tile keys, the split placement's domain).
     owners = {
         _sm90_bi.NAME: (_sm90_bi, 64, 64, _sm90_bi.split_domain),
-        _sm100_bi.NAME: (_sm100_bi, 128, 128, lambda f: True),
+        _sm100_bi.NAME: (_sm100_bi, 128, 128, _sm100_bi.split_domain),
     }
     out = []
     for spec in ENGINE_SPECS:
@@ -4180,7 +4180,9 @@ def _recommend_batch_invariant(kind, facts, offered):
         if facts.h_q > facts.h_kv and not (facts.thd and not facts.has_paged_kv):
             packs = [True, False] if facts.s_q < 64 else [False, True]
         scheds = [SCHED_NATURAL]
-        if not facts.thd and (facts.causal or facts.right_band_widening):
+        # A causal prefill leads with its load-balancing order; a decode-shaped query (one tile of rows) has no imbalance
+        # to balance and keeps the natural order.
+        if not facts.thd and (facts.causal or facts.right_band_widening) and facts.s_q * (facts.h_q // facts.h_kv) > tile_m:
             scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
         chunks = owner.chunk_count(facts) if split_domain(facts) else 1
         splits = [False]
