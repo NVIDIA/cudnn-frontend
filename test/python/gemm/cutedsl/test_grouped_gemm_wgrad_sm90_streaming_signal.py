@@ -276,3 +276,20 @@ def test_kernel_rejects_arguments_at_trace(signal_rows, variant, signal_dtype, c
     kernel = _kernel("cooperative", signal_rows, variant)
     with pytest.raises(ValueError, match=match):
         _Launch(kernel, problem, signal, 1, counter)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "layout, match",
+    [("strided", "unit stride"), ("rank2", "rank-1"), ("short", "entries")],
+)
+def test_kernel_rejects_signal_layout_at_trace(layout, match):
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=GROUPS, m=256, n=256)
+    entries = _entries(256)
+    signal = {
+        "strided": lambda: torch.full((2 * entries,), -1, dtype=torch.int32, device="cuda")[::2],
+        "rank2": lambda: torch.full((entries, 1), -1, dtype=torch.int32, device="cuda"),
+        "short": lambda: torch.full((entries - 1,), -1, dtype=torch.int32, device="cuda"),
+    }[layout]()
+    with pytest.raises(ValueError, match=match):
+        _Launch(_kernel("cooperative", 256, "counter"), problem, signal, 1)
