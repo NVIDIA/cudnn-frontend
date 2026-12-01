@@ -92,9 +92,9 @@ def test_paged_d192_and_shared_single_q_boundaries():
     k = g.canonical_knobs(SdpaFwdKnobs())
     assert mismatch(MULTI_Q, f, k) is None
     p = g.configure_params(legacy.TemplateParams(paged_kv=True, page_size=128, seq_kv_lens_present=True))
-    from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q.config import make_cfg_d192_paged
+    from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q.config import make_cfg_d192
 
-    assert [asdict(x) for x in make_cfg_d192_paged(p)] == [asdict(x) for x in legacy.make_cfg_d192_paged(p)]
+    assert [asdict(x) for x in make_cfg_d192(p)] == [asdict(x) for x in legacy.make_cfg_d192_paged(p)]
     assert mismatch(MULTI_Q, facts(128), SdpaFwdKnobs(cga=1))
     assert mismatch(MULTI_Q, facts(64, thd=True), SdpaFwdKnobs(cga=1, split_kv=3))
 

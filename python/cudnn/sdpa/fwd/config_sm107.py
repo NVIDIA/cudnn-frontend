@@ -401,9 +401,9 @@ SM107_SMALL_D_NATIVE_LEGS = {(32, 32): frozenset(), (64, 64): frozenset({"THD", 
 SM107_SMALL_D_CGAS = {(32, 32): frozenset({1}), (64, 64): frozenset({1, 2})}
 
 
-def supports_native_d192_paged(d_shape, *, device_cc, fp8, paged, cga=None, split_kv=1):
-    """Native half D192/V128 page-pool loader, dense or ragged Q."""
-    return device_cc == (10, 7) and d_shape == (192, 128) and not fp8 and paged and cga in (None, 2) and split_kv == 1
+def supports_native_d192_multi_q(d_shape, *, device_cc, fp8, paged, thd, pack_gqa, cga=None, split_kv=1):
+    """Two-CTA half D192/V128 packing and paging domain."""
+    return device_cc == (10, 7) and d_shape == (192, 128) and not fp8 and cga in (None, 2) and ((paged and split_kv == 1) or (pack_gqa and not thd))
 
 
 def supports_native_d64_pack(d_shape, *, device_cc, fp8, paged, split_kv=1, cga=None, thd=False):

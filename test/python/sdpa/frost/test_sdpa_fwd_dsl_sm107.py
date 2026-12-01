@@ -7527,10 +7527,6 @@ _HALF_PREFOLD_MASKS = {
 }
 
 
-def _half_prefold_twin_file(d_qk):
-    return "sm107/d128_f16_multi_q/kernel.py" if d_qk == 128 else "sm107/d192_f16_multi_q/kernel.py"
-
-
 def _half_prefold_check(out, lse, ref_o, ref_lse, *, tag):
     """One leg's oracle bounds: every O cell written and finite, O within 0.1 * max|ref|, LSE rows written where the
     oracle's are finite and within 5e-4 natural, -inf exactly where the oracle's are.  Returns (O max abs err, max|ref|)."""
@@ -7586,7 +7582,7 @@ def _half_prefold_leg(
     assert api.check_support()
     api.compile()
     # the build that ran is the twin's, specialized by the fold flag (a compile-time PARAMS fact, not a runtime scale)
-    assert api._k_mod.__file__.endswith(_half_prefold_twin_file(d_qk)), api._k_mod.__file__
+    assert api._k_mod.__file__.endswith("sm107/d128_f16_multi_q/kernel.py"), api._k_mod.__file__
     assert int(api._k_mod.SCALE_PREFOLDED) == int(prefolded)
     ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device="cuda", dtype=torch.uint8)
     api.execute(q_tensor=t["q"], k_tensor=t["k"], v_tensor=t["v"], o_tensor=t["out"], lse_tensor=t["lse"], sinks=t["sinks"], workspace=ws)
@@ -7683,7 +7679,7 @@ def test_half_masked_leading_tile_bottom_right_padded_keeps_rows_with_later_keys
     )
     assert api.check_support()
     api.compile()
-    assert api._k_mod.__file__.endswith(_half_prefold_twin_file(d_qk)), api._k_mod.__file__
+    assert api._k_mod.__file__.endswith("sm107/d128_f16_multi_q/kernel.py"), api._k_mod.__file__
     out, lse_out = _handoff_execute(api, q, k, v, o, lse, q_lens, kv_lens)
     ref_o, ref_lse = _handoff_reference(q, k, v, scale=1.0, causal_br=True, window_left=33, q_lens=q_lens, kv_lens=kv_lens)
     assert torch.isfinite(ref_lse[..., :65]).all() and torch.isneginf(ref_lse[..., 65:]).all(), "geometry: rows 0..64 have keys, the rest are padded"
@@ -7773,7 +7769,7 @@ def test_half_prefolded_scale_thd_matches_the_oracle(d_qk, d_v):
         )
         assert api.check_support()
         api.compile()
-        assert api._k_mod.__file__.endswith(_half_prefold_twin_file(d_qk)) and api._k_mod.CFG.THD_VARLEN
+        assert api._k_mod.__file__.endswith("sm107/d128_f16_multi_q/kernel.py") and api._k_mod.CFG.THD_VARLEN
         assert int(api._k_mod.SCALE_PREFOLDED) == int(prefolded)
         ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device="cuda", dtype=torch.uint8)
         # the token-major Stats are bound PACKED (T, H) at execute; the strided (B, H, S) view only declared the layout
@@ -8915,19 +8911,21 @@ def test_native_d192_paged_admission_boundaries(thd, packed, dims):
     reason = _half_mismatch(facts, knobs)
     # Ragged inputs retain their existing exact-native-width contract.
     assert (reason is None) == (not thd or dims == (192, 128)), reason
-    for bad in (dataclasses.replace(knobs, cga=1), dataclasses.replace(knobs, split_kv=2)):
-        assert _half_mismatch(facts, bad) is not None
+    assert _half_mismatch(facts, dataclasses.replace(knobs, cga=1)) is not None
+    split = dataclasses.replace(knobs, split_kv=2)
+    assert (engines.mismatch(_caps("sdpa_fwd_sm107_d192_multi_q"), facts, split) is None) == (packed and not thd)
+    assert engines.mismatch(_caps("sdpa_fwd_sm107_d128_multi_q"), facts, split) is not None
 
 
 @pytest.mark.parametrize("thd,cga,splits", [(False, 2, 1), (True, 1, 2), (True, 2, 1)])
-def test_native_d192_paged_pack_keeps_nonpaged_decline(thd, cga, splits):
+def test_native_d192_pack_dense_and_thd_boundaries(thd, cga, splits):
     from cudnn.sdpa.fwd import engines
 
     facts = _f16_facts(d_qk=192, d_v=128, thd=thd, padded=thd, h_q=16, h_kv=4)
     caps = _caps("sdpa_fwd_prefill_sm107")
     knobs = engines.SdpaFwdKnobs(cga=cga, split_kv=splits, pack_gqa=False)
     assert _half_mismatch(facts, knobs) is None
-    assert _half_mismatch(facts, dataclasses.replace(knobs, pack_gqa=True)) is not None
+    assert (_half_mismatch(facts, dataclasses.replace(knobs, pack_gqa=True)) is None) == (not thd)
 
 
 @pytest.mark.parametrize(

@@ -37,7 +37,7 @@ def test_fixed_geometry_preserves_parameters_and_public_record(name, d, tile, cg
         thd_varlen=d == 128,
         decode_q_tile=tile if name == SWAP_AB else 0,
     )
-    assert g.configure_params(p) == p
+    assert g.configure_params(p) == (replace(p, d_flavor=192) if name == D192 else p)
     assert mismatch(name, f, replace(k, cga=3 - cga)) is not None
 
 
@@ -48,8 +48,9 @@ def test_native_owners_decline_other_architectures(name, d, cc):
 
 
 def test_shared_and_native_body_boundaries():
-    # Paging changes D192's body, even though its head dimensions stay the same.
-    assert mismatch(D192, facts(192, has_paged_kv=True), None)
+    paged = facts(192, has_paged_kv=True)
+    assert mismatch(D192, paged, SdpaFwdKnobs(pack_gqa=False))
+    assert mismatch(D192, paged, SdpaFwdKnobs(pack_gqa=True, split_kv=4)) is None
     assert mismatch(D192, facts(192, thd=True), SdpaFwdKnobs(cga=1))
     assert mismatch(D192, facts(192, thd=True), SdpaFwdKnobs(cga=2)) is None
     # Same-dtype paging and nonpaged THD splitting use the SM100 lookahead.
@@ -106,4 +107,5 @@ def test_fixed_host_passes_the_named_body_to_common_lowering(folder, name, d, sq
     args, kw = calls[0]
     assert args[:2] == (sentinel_spec, f)
     assert kw["selected_kernel"].implementation == name
-    assert kw["selected_kernel"].kernel_file == f"sm107/{folder}/kernel.py"
+    body = "d128_f16_multi_q" if name == D192 else folder
+    assert kw["selected_kernel"].kernel_file == f"sm107/{body}/kernel.py"

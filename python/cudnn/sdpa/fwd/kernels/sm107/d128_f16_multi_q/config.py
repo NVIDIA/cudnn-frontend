@@ -482,13 +482,9 @@ def make_cfg_d128(params: TemplateParams) -> Tuple[CfgD128, TmaIters]:
     return _make_cfg_d128_family(params, flavor="sm107 d128", tile_k=128, tile_o=128, mxfp8=False)
 
 
-def make_cfg_d192_paged(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
-    """Paged half D192/V128 in the shared native prefill body.
-
-    Two CTAs keep Q/O and both K/V stages within 240 KiB, below the
-    version-0 descriptor window. The older nonpaged D192 body cannot read
-    page tables and retains its separate factory and admission boundary.
-    """
-    if not params.paged_kv or params.cta_mma != 2 or (params.split_kv or 1) != 1:
-        raise ValueError("sm107 d192xd128 paged: requires paged KV, two CTAs and no split")
-    return _make_cfg_d128_family(params, flavor="sm107 d192xd128 paged", tile_k=192, tile_o=128, mxfp8=False)
+def make_cfg_d192(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
+    """CGA2 keeps Q/O and both K/V stages inside the version-0 descriptor window."""
+    if params.cta_mma != 2:
+        raise ValueError("sm107 d192xd128 multi-Q requires two CTAs")
+    flavor = "sm107 d192xd128 paged" if params.paged_kv else "sm107 d192xd128"
+    return _make_cfg_d128_family(params, flavor=flavor, tile_k=192, tile_o=128, mxfp8=False)
