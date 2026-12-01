@@ -4164,11 +4164,13 @@ def _recommend_batch_invariant(kind, facts, offered):
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
     from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+    from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
 
     # Per class owner: (tile rows, tile keys, the split placement's domain).
     owners = {
         _sm90_bi.NAME: (_sm90_bi, 64, 64, _sm90_bi.split_domain),
         _sm100_bi.NAME: (_sm100_bi, 128, 128, _sm100_bi.split_domain),
+        _sm107_bi.NAME: (_sm107_bi, 128, 128, _sm107_bi.split_domain),
     }
     out = []
     for spec in ENGINE_SPECS:

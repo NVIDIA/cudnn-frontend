@@ -66,6 +66,11 @@ def mismatch(facts, knobs):
         return "serves only graphs that request the BATCH_INVARIANT numerical note"
     if not in_domain(facts):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
+    return class_mismatch(facts, knobs)
+
+
+def class_mismatch(facts, knobs):
+    """The class's rules on a graph its architecture serves; shared with the Rubin row, which runs this body too."""
     if max(facts.d_qk, facts.d_v) > 128:
         return "the SM100 batch-invariant class serves head dims up to 128"
     if facts.softmax_precision is not None and facts.softmax_precision != data_type.FLOAT:

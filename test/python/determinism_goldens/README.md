@@ -35,6 +35,10 @@ FP16 and BF16 at D128, BF16 at D64 and with sinks and a 200-key left window. A b
 configurations (FP16 / BF16, D64 / D128, with and without a sink, dense prefill and paged decode) matched between a
 B200 (cc 10.0) and a B300 (cc 10.3).
 
+Engine 20573 (`sdpa_fwd_sm107_bi`) passed the same suite on a Rubin part (cc 10.7, 204 SMs, PyTorch 2.14.1+cu130, cuDNN
+9.30 nightly, CuTe DSL 4.8.0): 12 passed, with D256 and D512 skipped as outside the class. The 16-configuration byte
+hash matched the B200 / B300 values.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```

@@ -2644,10 +2644,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         self._check_tensor_shape(self.o_desc, (b, h_qo, s_qo, d_v), name="O")
         if self.batch_invariant:
             from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+            from cudnn.sdpa.fwd.kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
 
             selected = getattr(self, "_selected_kernel", None)
             self._not_implemented_error_if(
-                selected is None or selected.implementation != _sm100_bi.NAME, "SM100 batch-invariant SDPA runs the single-Q class body"
+                selected is None or selected.implementation not in (_sm100_bi.NAME, _sm107_bi.NAME), "SM100 batch-invariant SDPA runs the single-Q class body"
             )
             self._not_implemented_error_if(self.thd and self.split_kv > 1, "SM100 batch-invariant THD queries run the fused fold")
             self._not_implemented_error_if(

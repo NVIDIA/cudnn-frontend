@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103) through the public graph API.
+"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103; SM107) through the public graph API.
 
 One token-level problem -- requests whose lengths cross the class's 512-key chunks -- runs through every graph form
 that requests the ``BATCH_INVARIANT`` numerical note. A segment ``(request, q_lo, kv_len)`` runs the request's query
@@ -23,8 +23,9 @@ _CLASSES = {
     90: ("sdpa_fwd_sm90_bi", True, (64, 256, 512)),
     100: ("sdpa_fwd_sm100_bi", True, (64,)),
     103: ("sdpa_fwd_sm100_bi", True, (64,)),
+    107: ("sdpa_fwd_sm107_bi", True, (64,)),
 }
-pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100 or SM103")]
+pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100, SM103 or SM107")]
 
 BI, THD_Q, EXTRA_DIMS = _CLASSES.get(_SM, (None, False, ()))
 H_Q, H_KV = 8, 2
