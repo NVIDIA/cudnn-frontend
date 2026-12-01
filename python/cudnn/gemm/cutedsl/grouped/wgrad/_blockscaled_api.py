@@ -20,6 +20,7 @@ from cudnn.tensor_adapter import is_torch_tensor
 from .moe_blockscaled_grouped_gemm_wgrad import BlockScaledMoEGroupedGemmWgradKernel, check_pdl_mode
 from .moe_blockscaled_grouped_gemm_wgrad_dense import BlockScaledMoEGroupedGemmWgradDenseKernel
 from .moe_blockscaled_grouped_gemm_wgrad_reuse import BlockScaledMoEGroupedGemmWgradReuseKernel
+from .. import backend_utils
 from ..canonical import check_sf_shape, make_flat_sf_fake
 from ..moe_utils import MoEWeightMode, WGradInputOrder
 from ..scheduler_counter import validate_scheduler_counter
@@ -182,6 +183,7 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
             f"sample_a and sample_b token dimensions must match, got {tokens_sum_a} and {tokens_sum_b}",
         )
         self._offset_values = self._validate_offsets(sample_offsets, tokens_sum_a, name="sample_offsets")
+        self._check_expert_starts(self._offset_values, name="sample_offsets")
         self._scale_cols = _round_up(ceil_div(tokens_sum_a, self.sf_vec_size), 4)
         # Only the token count changes between calls, so the flat scale-buffer check precomputes the rest.
         self._flat_sf_rows = (_round_up(self.a_desc.shape[0], 128), _round_up(self.b_desc.shape[1], 128))
@@ -277,6 +279,21 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
             self._value_error_if(tokens_sum != 0, f"{name} cannot be empty when total tokens is {tokens_sum}")
 
         return offset_values
+
+    def _check_expert_starts(self, offset_values: Tuple[int, ...], name: str) -> None:
+        """Every kernel reads an expert's A and B from its first token. With 8-bit A or B token-innermost (Tensor2D), a
+        first token that is not a multiple of 16 puts that read at an address that is not 16-byte aligned, which TMA
+        does not support: the stock kernel then reads the wrong tokens and the dense-output variants fault. Reject
+        such starts of non-empty experts."""
+        token_innermost = (self.a_desc.stride[1] == 1 and self.a_desc.dtype.itemsize == 1) or (self.b_desc.stride[0] == 1 and self.b_desc.dtype.itemsize == 1)
+        if self.input_order != WGradInputOrder.Tensor2D or not token_innermost or self._is_fp4x2(self.a_desc):
+            return
+        for idx, (start, end) in enumerate(zip((0,) + offset_values[:-1], offset_values)):
+            self._value_error_if(
+                end > start and start % 16 != 0,
+                f"{name}: expert {idx} starts at token {start}; with 8-bit token-innermost A or B, every non-empty "
+                "expert must start at a multiple of 16 tokens (16 bytes)",
+            )
 
     def _check_rubin_quantization_support(self) -> None:
         import torch
@@ -751,6 +768,12 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
             "scheduler_counter_tensor presence must match sample_scheduler_counter at construction",
         )
         validate_scheduler_counter(scheduler_counter_tensor, a_tensor)
+        # The offsets are device data, read on the host only by the debug check (see CUDNN_FE_GROUPED_GEMM_VALIDATE_DEVICE_VALUES).
+        if backend_utils.DEBUG_VALIDATE_DEVICE_VALUES:
+            backend_utils._check_not_capturing(current_stream, "validating offsets_tensor values")
+            with backend_utils._torch_stream_context(current_stream, offsets_tensor.device):
+                offset_values = self._validate_offsets(offsets_tensor, a_tensor.shape[1], name="offsets_tensor")
+            self._check_expert_starts(offset_values, name="offsets_tensor")
 
         # The kernel rebuilds a flat SF layout from the A/B shapes, so the buffer itself is checked on every call.
         if sfa_tensor.ndim == 1 or sfb_tensor.ndim == 1:

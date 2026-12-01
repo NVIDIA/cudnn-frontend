@@ -1524,7 +1524,7 @@ def test_wgrad_variant_selection_per_architecture():
         assert pick(n=2304, groups=(capacity, capacity)) is reuse, device_type
         assert pick(n=2048, groups=(capacity, capacity)) is dense, device_type
         assert pick(n=1536, groups=(capacity, capacity)) is dense, device_type
-        assert pick(n=3072, groups=(capacity + 1, capacity)) is dense, device_type
+        assert pick(n=3072, groups=(capacity, capacity + 1)) is dense, device_type
         assert pick(n=3072, groups=(capacity, 0, capacity)) is reuse, device_type
         assert pick(n=3072, groups=(256, 256), discrete=True) is stock, device_type
         assert dense_output_token_class(2 * capacity + 1, 2, device_type == "rubin") == 0
@@ -1667,7 +1667,7 @@ _REUSE_CASES = [
     # partial last K tiles with nonzero data after them, empty experts
     pytest.param(1024, (128, 64, 0, 384, 96, 256), 5, id="n1024-partial-experts-then-data", marks=pytest.mark.L0),
     pytest.param(1536, (256, 0, 192, 128), 3, id="n1536-partial-last-expert-then-data", marks=pytest.mark.L0),
-    pytest.param(512, (1000, 24, 512), 2, id="n512-long-partial-then-data", marks=pytest.mark.L1),
+    pytest.param(512, (992, 32, 512), 2, id="n512-long-partial-then-data", marks=pytest.mark.L1),
     pytest.param(768, (0, 0, 0), 3, id="n768-all-empty", marks=pytest.mark.L1),
     pytest.param(768, (0, 0, 256), 2, id="n768-empty-experts-then-data", marks=pytest.mark.L1),
     # starts that are not multiples of 128 (each case keeps the stock kernel's whole-atom SF reads in the buffer)

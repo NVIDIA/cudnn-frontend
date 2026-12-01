@@ -106,6 +106,13 @@ does not reinterpret these controls; it rejects them instead. `sfa_tensor` and
 `(round_up(rows, 128), round_up(ceil(tokens / sf_vec_size), 4))` view, which is checked on
 every call; the wrapper advertises `supports_canonical_layouts`.
 
+With 8-bit A or B stored token-innermost (`"tensor2d"`), every expert that has
+tokens must start at a multiple of 16 tokens (`offsets[e - 1] % 16 == 0`): the
+kernels load each expert's A and B from its first token, and TMA requires that
+address to be 16-byte aligned. The sample offsets are checked at construction
+(`ValueError`); the offsets passed to `execute()` are device data, checked only
+under `CUDNN_FE_GROUPED_GEMM_VALIDATE_DEVICE_VALUES=1`.
+
 Torch block-scaled callers in dense or discrete output mode that retain
 operations for CUDA Graph replay may provide a caller-owned
 `descriptor_workspace`; pass this extension by keyword. Allocate its size with
