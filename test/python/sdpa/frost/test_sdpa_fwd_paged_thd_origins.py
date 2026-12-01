@@ -65,6 +65,7 @@ def test_paged_thd_origins_rebind_and_capture(
     batch_override=None,
     allow_sm90=False,
     overflow=None,
+    stale_tail=False,
 ):
     import cudnn
     import torch
@@ -220,6 +221,12 @@ def test_paged_thd_origins_rebind_and_capture(
                 factors = key_growth ** (torch.arange(kv_max, device="cuda") // 64)
                 keys = values["k"][pages].abs() * factors.view(pages_per_sequence, 1, page, 1)
                 values["k"][pages] = keys.to(kv_dtype)
+        if stale_tail:
+            # Stale pool rows past kv_len in each sequence's last live page.
+            for b, nk in enumerate(kl):
+                if nk % page:
+                    for name, table in (("k", "kt"), ("v", "vt")):
+                        values[name][int(values[table][b].flatten()[nk // page]), :, nk % page :] = float("nan")
         return ql, kl, starts
 
     first = buffers()

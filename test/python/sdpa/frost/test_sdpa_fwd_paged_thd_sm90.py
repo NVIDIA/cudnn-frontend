@@ -60,3 +60,9 @@ def test_origins_window_and_sink(splits, sink):
 def test_origins_past_bound_output(overflow, stats_layout, splits):
     """A stale O or Stats origin runs the last sequence past its bound view: in-view rows match, the tail is untouched."""
     _check_origins(128, "bfloat16", "hnd", stats_layout, 1, splits, True, kv_bound=1024, allow_sm90=True, overflow=overflow)
+
+
+@pytest.mark.parametrize("splits", [pytest.param(3, marks=pytest.mark.L0, id="split3"), pytest.param(1, marks=pytest.mark.L1, id="unsplit")])
+def test_stale_last_page_tail(splits):
+    """NaN K/V rows past kv_len in the last live page never reach O: live rows match the reference."""
+    _check_origins(128, "bfloat16", "hnd", "token", 1, splits, True, kv_bound=1024, allow_sm90=True, stale_tail=True)
