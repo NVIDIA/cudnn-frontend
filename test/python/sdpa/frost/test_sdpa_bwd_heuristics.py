@@ -445,7 +445,7 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
         ("fp8", (10, 3), dict(h_kv=1), False),
         ("fp8", (10, 0), dict(), False),  # tile-aligned MHA D128
         ("fp8", (10, 3), dict(d_qk=64, d_v=64, window_left=127), True),
-        ("fp8", (10, 0), dict(d_qk=64, d_v=64, causal=False), True),
+        ("fp8", (10, 0), dict(d_qk=64, d_v=64, causal=False), False),  # D64 without a window: parity
         ("fp8", (10, 3), dict(d_qk=64, d_v=64, causal=False), False),
         ("mxfp8", (10, 3), dict(h_kv=1), True),
         ("mxfp8", (10, 0), dict(h_kv=1, deterministic=True), True),
