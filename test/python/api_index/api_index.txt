@@ -849,6 +849,7 @@ cudnn.gemm.cutedsl.discrete_grouped.discrete_grouped_gemm_dswiglu_wrapper_sm100
 cudnn.gemm.cutedsl.discrete_grouped.discrete_grouped_gemm_swiglu_jax_sm100
 cudnn.gemm.cutedsl.discrete_grouped.discrete_grouped_gemm_swiglu_wrapper_sm100
 cudnn.gemm.cutedsl.grouped
+cudnn.gemm.cutedsl.grouped.DGLU_OPTIONAL_SFD_COL
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.compile
