@@ -2168,7 +2168,8 @@ class pygraph:
         from .engines.heuristics import decline_reasons
 
         engines = [e for e in self._candidate_engines() if cudnn.numerical_note.BATCH_INVARIANT in e.numerical_notes]
-        declined, _ = decline_reasons(engines, self)
+        with self._planning_scope():  # the engines check the device in scope, as they did at planning
+            declined, _ = decline_reasons(engines, self)
         return "; ".join(msg if msg.startswith(name) else f"{name}: {msg}" for name, msg in declined.items())
 
     def _build_plan_at(self, index: int, *args, ctx: Any = None, **kwargs) -> None:

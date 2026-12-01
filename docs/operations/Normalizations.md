@@ -339,22 +339,30 @@ co-schedules if fewer; a row that needs a larger cluster than the device runs is
 must be packed and trailing. The row axes must collapse to one row stride, so rows may be slices of wider rows, or to
 a token stride and a head stride, as in a `[tokens, heads, head_dim]` view of the query or key heads of a fused QKV
 projection (QK-norm); X and Y must split their rows into tokens and heads at the same axis. As in the C++ node, an
-unset Y stride takes the strides of X, and an unset `INV_VARIANCE` stride keeps their order. Rows are accessed in
-granules of the largest power-of-two number of elements that divides the hidden size, up to 16 bytes of the input;
-the row strides must be multiples of the granule, rows of Y must not overlap, the address ranges of the outputs must
-not overlap those of the inputs, and X, Y and the scale must be aligned to their granule accesses. `INV_VARIANCE`
-must be a packed FP32 tensor and epsilon a pass-by-value FP32 scalar bound at execute. Bias and adaptive scales are
-not supported. Requesting the note on an unsupported graph raises `cudnnGraphNotSupportedError` with the engine's
-reason. To run varying row counts through one graph, build it with `is_override_shape_enabled=True` and override the
-row axes of X, Y and `INV_VARIANCE` at execute; a graph with heads keeps their number and varies the tokens.
+unset Y stride takes the strides of X, and an unset `INV_VARIANCE` stride keeps their order; `INV_VARIANCE` must be
+packed in token-major row order, so a training graph whose X steps over heads more widely than over tokens sets that
+stride. Rows are accessed in granules of the largest power-of-two number of elements that divides the hidden size, up
+to 16 bytes of the input; the row strides must be non-negative multiples of the granule, rows of Y must not overlap,
+the address ranges of the outputs must not overlap those of the inputs, and X, Y and the scale must be aligned to
+their granule accesses. `INV_VARIANCE` must be a packed FP32 tensor and epsilon a pass-by-value FP32 scalar bound at
+execute. Bias and adaptive scales are not supported. Requesting the note on an unsupported graph raises
+`cudnnGraphNotSupportedError` with the engine's reason. To run varying row counts through one graph, build it with
+`is_override_shape_enabled=True` and override the row axes of X, Y and `INV_VARIANCE` at execute. A graph whose rows
+split into heads keeps the head count its declared strides give and varies the tokens, so declare a QK view at the
+token and head strides its overrides use.
 
 ```python
 # QK-norm on the query heads of a fused projection qkv[tokens, (hq + 2 * hk) * d], into a packed output
+g = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
 q = g.tensor(dim=[tokens, hq, d], stride=[(hq + 2 * hk) * d, d, 1], data_type=cudnn.data_type.BFLOAT16)
 wq = g.tensor(dim=[1, 1, d], stride=[d, d, 1], data_type=cudnn.data_type.BFLOAT16)
+eps = g.tensor(dim=[1, 1, 1], stride=[1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
 yq, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=q, scale=wq, bias=None, epsilon=eps)
 yq.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_stride([hq * d, d, 1])
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+g.build()
 ```
+
 See the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/determinism) and the
 [batch-invariant tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/norm/batch_invariant/README.md) for executable graphs.
 

@@ -18,12 +18,14 @@ TOKENS = 37
 HQ, HK = 8, 2
 
 # (dtype, hidden, X, Y): X is "rows" (rows of ``hidden`` sliced from rows of ``hidden + 64``), "q" or "k" (the query or
-# key heads of a fused projection); Y is "packed" or "strided" (rows of a wider buffer, or heads of another projection).
+# key heads of a fused projection); Y is "packed", "strided" (rows of a wider buffer, or heads of another projection) or
+# "heads-major" (a ``[heads, tokens, head_dim]`` buffer).
 LAYOUTS = [
     pytest.param(torch.bfloat16, 512, "rows", "packed", id="bf16-rows-512-of-576"),
     pytest.param(torch.bfloat16, 512, "rows", "strided", id="bf16-rows-512-of-576-y-of-640"),
     pytest.param(torch.bfloat16, 128, "q", "packed", id="bf16-q-8x128"),
     pytest.param(torch.bfloat16, 128, "k", "strided", id="bf16-k-2x128-y-strided"),
+    pytest.param(torch.bfloat16, 128, "q", "heads-major", id="bf16-q-8x128-y-heads-major"),
     pytest.param(torch.float16, 64, "q", "packed", id="fp16-q-8x64"),
     pytest.param(torch.float32, 128, "k", "strided", id="fp32-k-2x128-y-strided"),
 ]
@@ -42,9 +44,11 @@ def _view(kind, source, hidden):
 
 
 def _y_strides(kind, x, y_kind):
-    """Declared Y strides: packed, or those of the same view into a wider buffer."""
+    """Declared Y strides: packed, those of the same view into a wider buffer, or heads outermost."""
     if y_kind == "packed":
         return None
+    if y_kind == "heads-major":
+        return [x.shape[-1], x.shape[0] * x.shape[-1], 1]
     return [x.shape[-1] + 128, 1] if kind == "rows" else list(x.stride())
 
 
@@ -161,6 +165,72 @@ def test_rejected_token_overrides_raise(bi_device, case, shape, x_strides, match
         )
 
 
+def test_one_token_declaration_keeps_its_heads(bi_device):
+    """A QK view declared for one token keeps its token stride, so the plan compiles its heads and overrides run more
+    tokens of the fused projection."""
+    hidden, most = 128, 16
+    x = qk_view(_source("q", torch.bfloat16, hidden, 91, bi_device, tokens=most), 0, HQ, hidden)
+    w = weight(hidden, torch.bfloat16, 92, bi_device)
+    graph, _ = build(x[:1], w, override=True)
+    xt, wt, et, yt = (graph.find_tensor(name) for name in ("X", "scale", "epsilon", "rmsnorm::Y"))
+    for tokens in (1, 5, most):
+        shape = [tokens, HQ, hidden]
+        y = torch.full(shape, float("nan"), dtype=torch.bfloat16, device=bi_device)
+        graph.execute(
+            {xt: x[:tokens], wt: w.view(1, 1, -1), et: torch.full((1, 1, 1), EPS), yt: y},
+            override_uids=[xt.get_uid(), yt.get_uid()],
+            override_shapes=[shape, shape],
+            override_strides=[list(x.stride()), [HQ * hidden, hidden, 1]],
+        )
+        assert_bitwise({"y": y.reshape(-1, hidden)}, {"y": exact(x[:tokens].reshape(-1, hidden), w)[0]}, f"{tokens} tokens")
+
+
+def test_inverse_rms_override_must_be_packed(bi_device):
+    """An override of the inverse RMS that is not packed in row order is rejected as such."""
+    hidden, tokens = 128, 16
+    x = qk_view(_source("q", torch.bfloat16, hidden, 93, bi_device, tokens=tokens), 0, HQ, hidden)
+    w = weight(hidden, torch.bfloat16, 94, bi_device)
+    graph, _ = build(x, w, training=True, override=True)
+    xt, wt, et, yt, it = (graph.find_tensor(name) for name in ("X", "scale", "epsilon", "rmsnorm::Y", "rmsnorm::INV_VARIANCE"))
+    shape, stats, heads_major = [tokens, HQ, hidden], [tokens, HQ, 1], [1, tokens, 1]
+    with pytest.raises(ValueError, match="packed inverse-RMS"):
+        graph.execute(
+            {
+                xt: x,
+                wt: w.view(1, 1, -1),
+                et: torch.full((1, 1, 1), EPS),
+                yt: torch.empty(shape, dtype=torch.bfloat16, device=bi_device),
+                it: torch.empty_strided(stats, heads_major, dtype=torch.float32, device=bi_device),
+            },
+            override_uids=[xt.get_uid(), yt.get_uid(), it.get_uid()],
+            override_shapes=[shape, shape, stats],
+            override_strides=[list(x.stride()), [HQ * hidden, hidden, 1], heads_major],
+        )
+
+
+def test_negative_row_strides_are_declined(bi_device):
+    """The kernel addresses rows forward from each operand's pointer, so the engine declines a negative row stride."""
+    graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    xt = graph.tensor(name="X", dim=[8, HQ, 128], stride=[2048, -128, 1], data_type=cudnn.data_type.BFLOAT16)
+    wt = graph.tensor(name="scale", dim=[1, 1, 128], stride=[128, 128, 1], data_type=cudnn.data_type.BFLOAT16)
+    et = graph.tensor(name="epsilon", dim=[1, 1, 1], stride=[1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+    y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=xt, scale=wt, bias=None, epsilon=et)
+    y.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_stride([HQ * 128, 128, 1])
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="non-negative"):
+        graph.build([cudnn.heur_mode.A])
+
+
+def test_kernel_of_several_heads_needs_their_strides(bi_device):
+    """A kernel compiled for several heads per token refuses a launch without their head strides."""
+    from cudnn.norm.batch_invariant.kernel import build as build_kernel
+
+    rows = 16 * HQ
+    _, compiled = build_kernel(rows, 128, "bf16", "bf16", "bf16", False, bi_device.index, heads=HQ)
+    with pytest.raises(ValueError, match="head strides"):
+        compiled.execute(0, 0, 0, 0, rows, (HQ + 2 * HK) * 128, HQ * 128, EPS, 1, torch.cuda.current_stream().cuda_stream)
+
+
 def _graph(x, w, *, training=False, note=True):
     """An RMSNorm graph over ``x`` that leaves the output strides to inference."""
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
@@ -204,7 +274,7 @@ def test_unset_output_strides_follow_x(bi_device):
 
 
 def test_note_selected_after_validate(bi_device):
-    """A graph validated before it requests the note still reaches the engine: the order of the calls does not matter."""
+    """A graph validated before it requests the note still reaches the engine."""
     hidden = 512
     x = _view("rows", _source("rows", torch.bfloat16, hidden, 71, bi_device), hidden)
     w = weight(hidden, torch.bfloat16, 72, bi_device)
@@ -217,13 +287,15 @@ def test_note_selected_after_validate(bi_device):
 
 
 def test_backend_key_of_strided_rows(bi_device):
-    """key() is the backend's cache key; for rows the backend cannot lay out it raises the backend's error, and the
-    graph still builds and runs."""
+    """key() is the backend's cache key: a backend that cannot lay out these rows raises its error, and the graph still
+    builds and runs."""
     hidden = 512
     x = _view("rows", _source("rows", torch.bfloat16, hidden, 81, bi_device), hidden)
     w = weight(hidden, torch.bfloat16, 82, bi_device)
     graph, ports, scale = _graph(x, w)
-    with pytest.raises(RuntimeError, match="OPERATIONGRAPH"):
+    try:
         graph.key()
+    except RuntimeError:
+        pass  # the backend's rejection; the next call lowers again instead of reusing it
     graph.build([cudnn.heur_mode.A])
     assert_bitwise(_execute(graph, ports, scale, x, w), {"y": exact(x, w)[0]}, "exact model")

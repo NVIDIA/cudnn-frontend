@@ -57,13 +57,14 @@ class RowLayout:
         return (self.tokens - 1) * self.token_stride + (self.heads - 1) * self.head_stride + hidden
 
     def with_heads(self, heads: int) -> Optional["RowLayout"]:
-        """The same rows cut into ``heads`` rows per token, if they can be: rows at one stride ``s`` lie at token
-        stride ``heads * s`` and head stride ``s``."""
+        """The same rows cut into ``heads`` rows per token, if they can be: rows at one stride ``s`` (or the heads of a
+        single token) lie at token stride ``heads * s`` and head stride ``s``."""
         if heads == self.heads:
             return self
-        if self.heads != 1 or self.rows % heads:
+        flat = RowLayout(self.heads, 1, self.head_stride, self.head_stride) if self.tokens == 1 else self
+        if flat.heads != 1 or flat.rows % heads:
             return None
-        return RowLayout(self.rows // heads, heads, self.token_stride * heads, self.token_stride)
+        return RowLayout(flat.rows // heads, heads, flat.token_stride * heads, flat.token_stride)
 
 
 @dataclass(frozen=True)
@@ -95,28 +96,33 @@ class _RmsNorm:
 
 def _row_layout(dims, strides, hidden, what) -> RowLayout:
     """The rows of a tensor whose trailing ``hidden`` elements are one packed row: its row axes must collapse to one
-    stride, or to a token stride and a head stride."""
+    stride, or to a token stride and a head stride. A leading axis of one token whose stride does not continue the
+    rows after it is a token axis, so a QK view declared for one token keeps its heads."""
     dims, strides = tuple(dims), tuple(strides)
+    layout = f"{what} (dims {list(dims)}, strides {list(strides)})"
     tail, inner = 1, 1
     k = len(dims)
     while k > 0 and tail < hidden:
         k -= 1
         if dims[k] != 1:
             if strides[k] != inner:
-                raise NotImplementedError(f"{NAME} requires the normalized axes of {what} to be packed")
+                raise NotImplementedError(f"{NAME} requires the normalized axes of {layout} to be packed")
             inner *= dims[k]
         tail *= dims[k]
     if tail != hidden:
-        raise NotImplementedError(f"{NAME} requires the normalized axes of {what} to form its trailing dimensions")
+        raise NotImplementedError(f"{NAME} requires the normalized axes of {layout} to form its trailing dimensions")
     outer = [(d, s) for d, s in zip(dims[:k], strides[:k]) if d != 1]
     if not outer:
         return RowLayout(1, 1, hidden, hidden)
     # Adjacent row axes collapse where the outer one steps over the inner one; the rest split tokens from heads.
     splits = [i for i in range(1, len(outer)) if outer[i - 1][1] != outer[i][1] * outer[i][0]]
     if len(splits) > 1:
-        raise NotImplementedError(f"{NAME} requires the row axes of {what} to collapse to one stride, or to a token stride and a head stride")
+        raise NotImplementedError(f"{NAME} requires the row axes of {layout} to collapse to one stride, or to a token stride and a head stride")
     if not splits:
-        return RowLayout(prod(d for d, _ in outer), 1, outer[-1][1], outer[-1][1])
+        rows, stride = prod(d for d, _ in outer), outer[-1][1]
+        if k > 1 and dims[0] == 1 and strides[0] != rows * stride:
+            return RowLayout(1, rows, strides[0], stride)
+        return RowLayout(rows, 1, stride, stride)
     tokens, heads = outer[: splits[0]], outer[splits[0] :]
     return RowLayout(prod(d for d, _ in tokens), prod(d for d, _ in heads), tokens[-1][1], heads[-1][1])
 
@@ -165,7 +171,10 @@ def _match(graph) -> _RmsNorm:
     heads = max(x_rows.heads, y_rows.heads)
     x_rows, y_rows = x_rows.with_heads(heads), y_rows.with_heads(heads)
     if x_rows is None or y_rows is None:
-        raise NotImplementedError(f"{NAME} requires X and Y to split their row axes into tokens and heads at the same axis")
+        raise NotImplementedError(
+            f"{NAME} requires X and Y to split their row axes into tokens and heads at the same axis, got X strides "
+            f"{list(x.get_stride())} and Y strides {list(y.get_stride())} for dims {list(x.get_dim())}"
+        )
     rows = x_rows.rows
     rstd, stat_ld = None, 1
     if facts.training:
@@ -174,10 +183,12 @@ def _match(graph) -> _RmsNorm:
             raise NotImplementedError(f"{NAME} training forward requires an inverse-RMS output")
         if _DTYPES.get(rstd.get_data_type()) != "fp32":
             raise NotImplementedError(f"{NAME} requires an FP32 inverse-RMS output")
-        stats = _row_layout(rstd.get_dim(), rstd.get_stride(), 1, "inverse RMS")
+        stats = _row_layout(rstd.get_dim(), rstd.get_stride(), 1, "inverse RMS").with_heads(1)
+        if stats is None or stats.rows != rows or (rows > 1 and stats.token_stride != 1):
+            raise NotImplementedError(
+                f"{NAME} requires a packed inverse-RMS output with one value per row, got dims {list(rstd.get_dim())} and strides " f"{list(rstd.get_stride())}"
+            )
         stat_ld = stats.token_stride
-        if stats.rows != rows or stats.heads != 1 or (rows > 1 and stat_ld != 1):
-            raise NotImplementedError(f"{NAME} requires a packed inverse-RMS output with one value per row")
     in_dtype, out_dtype = _DTYPES[x.get_data_type()], _DTYPES[y.get_data_type()]
     vector = class_for(hidden, in_dtype).vector
     reason = _geometry_error(x_rows, y_rows, hidden, vector)
@@ -208,16 +219,21 @@ def _geometry_error(x: RowLayout, y: RowLayout, hidden: int, vector: int) -> Opt
         return f"{NAME} requires at least one row, got {rows}"
     # Row indices are int32. A CTA forms row-group indices up to three grid strides past its last row group, so every
     # row index stays below 4 * (rows + 32).
+    axes = {what: [(s, n) for s, n in ((lay.token_stride, lay.tokens), (lay.head_stride, lay.heads)) if n > 1] for what, lay in (("X", x), ("Y", y))}
+    if any(s < 0 for steps in axes.values() for s, _ in steps):
+        return f"{NAME} requires non-negative row strides, got (stride, rows) {axes['X']} for X and {axes['Y']} for Y"
     if rows >= 2**28 or max(x.span(hidden), y.span(hidden)) >= 2**62:
         return f"{NAME} geometry exceeds the kernel's index range"
-    if y.heads == 1 and y.tokens > 1 and y.token_stride < hidden:
-        return f"{NAME} requires a Y row stride of at least the {hidden} normalized elements, got {y.token_stride}: rows of Y must not overlap"
-    if y.heads > 1 and (y.head_stride < hidden or (y.tokens > 1 and y.token_stride < (y.heads - 1) * y.head_stride + hidden)):
-        return (
-            f"{NAME} requires a Y head stride of at least {hidden} and a token stride of at least {(y.heads - 1) * y.head_stride + hidden}, "
-            f"got {y.head_stride} and {y.token_stride}: rows of Y must not overlap"
-        )
-    used = [s for layout in (x, y) for s, n in ((layout.token_stride, layout.tokens), (layout.head_stride, layout.heads)) if n > 1]
+    # Rows of Y are disjoint when each row axis, from the smaller stride up, steps past every row the smaller ones reach.
+    reach = hidden
+    for stride, count in sorted(axes["Y"]):
+        if stride < reach:
+            return (
+                f"{NAME} requires Y row strides that nest, each stepping past the {reach} elements the smaller ones reach, "
+                f"got (stride, rows) {axes['Y']}: rows of Y must not overlap"
+            )
+        reach += (count - 1) * stride
+    used = [s for steps in axes.values() for s, _ in steps]
     if any(s % vector for s in used):
         return f"{NAME} requires X and Y row strides of multiples of {vector} elements, the class granule, got {used}"
     return None
@@ -276,18 +292,27 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             self._launches[key] = launch
         return launch
 
-    def _overridden_rows(self, pack, tensor, hidden: int, what: str, heads: int) -> Optional[RowLayout]:
-        """The rows of an operand under this execute's override, cut into ``heads`` rows per token, else None."""
+    def _overridden_rows(self, pack, tensor, hidden: int, what: str) -> Optional[RowLayout]:
+        """The rows of an operand under this execute's override, else None."""
         index = pack.index_of(tensor)
         if index not in pack.overridden:
             return None
         try:
-            rows = _row_layout(pack.native.shape(index), pack.native.stride(index), hidden, what)
+            return _row_layout(pack.native.shape(index), pack.native.stride(index), hidden, what)
         except NotImplementedError as exc:
             raise ValueError(f"{exc}; an override may change only the row axes") from None
-        cut = rows.with_heads(heads)
+
+    def _overridden_heads(self, pack, tensor, what: str) -> Optional[RowLayout]:
+        """The rows of X or Y under this execute's override, cut into the heads the plan compiled, else None."""
+        rows = self._overridden_rows(pack, tensor, self.op.hidden, what)
+        if rows is None:
+            return None
+        cut = rows.with_heads(self.op.heads)
         if cut is None:
-            raise ValueError(f"{NAME}: an override of {what} must keep {heads} rows per token, the count the plan compiled")
+            raise ValueError(
+                f"{NAME}: an override of {what} must keep {self.op.heads} rows per token, the count the plan compiled from "
+                f"the declared strides of X and Y; got {rows.tokens} tokens of {rows.heads} rows"
+            )
         return cut
 
     def _geometry(self, pack) -> tuple[RowLayout, RowLayout]:
@@ -300,17 +325,18 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         for tensor, what in ((op.scale, "scale"), (op.eps, "epsilon")):
             if pack.index_of(tensor) in pack.overridden:
                 raise ValueError(f"{NAME}: the {what} takes no shape override")
-        x = self._overridden_rows(pack, op.x, op.hidden, "X", op.heads) or op.x_rows
-        y = self._overridden_rows(pack, op.y, op.hidden, "Y", op.heads) or op.y_rows
+        x = self._overridden_heads(pack, op.x, "X") or op.x_rows
+        y = self._overridden_heads(pack, op.y, "Y") or op.y_rows
         rows = x.rows
         if y.rows != rows:
             raise ValueError(f"{NAME}: X and Y must have the same row count, got {x.rows} and {y.rows}")
         if op.rstd is not None:
-            stats = self._overridden_rows(pack, op.rstd, 1, "inverse RMS", 1) or RowLayout(op.rows, 1, op.stat_ld, op.stat_ld)
-            if stats.rows != rows:
-                raise ValueError(f"{NAME}: the inverse RMS must have the row count of X, {rows}, got {stats.rows}")
-            if rows > 1 and stats.token_stride != 1:
+            stats = self._overridden_rows(pack, op.rstd, 1, "inverse RMS") or RowLayout(op.rows, 1, op.stat_ld, op.stat_ld)
+            packed = stats.with_heads(1)
+            if packed is None or (packed.rows > 1 and packed.token_stride != 1):
                 raise ValueError(f"{NAME} requires a packed inverse-RMS output with one value per row")
+            if packed.rows != rows:
+                raise ValueError(f"{NAME}: the inverse RMS must have the row count of X, {rows}, got {packed.rows}")
         reason = _geometry_error(x, y, op.hidden, op.vector)
         if reason:
             raise ValueError(reason)

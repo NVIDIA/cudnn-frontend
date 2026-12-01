@@ -52,12 +52,12 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -m L0 
 
 ### Batch-invariant RMSNorm forward (2026-11-30)
 
-All 122 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
-driver 590.47), goldens compared strictly. The 118 non-golden L0 cases and the 8 L1 cases (every placement of five
+All 128 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
+driver 590.47), goldens compared strictly. The 124 non-golden L0 cases and the 8 L1 cases (every placement of five
 classes beyond one CTA and of three QK-norm layouts) passed on a B200 (SM100, 148 SMs, driver 615.71.10), a B300
-(SM103, 148 SMs, driver 615.71.10) and SM107 (216 SMs, driver 620.62). The goldens recorded for each runtime hold the
-same input and output bytes and match the committed files. The runs used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch
-2.13.0+cu130 and TVM-FFI 0.1.13.post3, on `f2cf441c` with this change.
+(SM103, 148 SMs, driver 615.71.10) and SM107 (208 SMs, driver 620.62). The goldens recorded for each runtime hold the
+same input and output bytes and match the committed files. The runs used cuDNN 9.28.1, CuTe DSL 4.8.1,
+PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3, on `f2cf441c` with this change.
 
 Coverage:
 

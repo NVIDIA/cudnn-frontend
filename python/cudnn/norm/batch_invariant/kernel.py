@@ -30,6 +30,7 @@ its granules (the engine checks both), so each granule is one aligned access.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -587,8 +588,26 @@ class Compiled:
     launch: object
     config: KernelConfig
 
-    def execute(self, x: int, w: int, y: int, rstd: int, rows: int, x_ld: int, y_ld: int, eps: float, grid: int, stream, x_hs: int = 0, y_hs: int = 0) -> None:
-        self.launch(x, w, y, rstd or 0, rows, x_ld, y_ld, eps, grid, x_hs, y_hs, cuda.CUstream(stream))
+    def execute(
+        self,
+        x: int,
+        w: int,
+        y: int,
+        rstd: int,
+        rows: int,
+        x_ld: int,
+        y_ld: int,
+        eps: float,
+        grid: int,
+        stream,
+        x_hs: Optional[int] = None,
+        y_hs: Optional[int] = None,
+    ) -> None:
+        """Launch on ``rows`` rows at token strides ``x_ld`` / ``y_ld``; a kernel compiled for several heads per token
+        also takes their head strides ``x_hs`` / ``y_hs``."""
+        if self.config.heads > 1 and (x_hs is None or y_hs is None):
+            raise ValueError(f"batch_invariant_rmsnorm: a kernel compiled for {self.config.heads} heads per token needs the head strides of X and Y")
+        self.launch(x, w, y, rstd or 0, rows, x_ld, y_ld, eps, grid, x_hs or 0, y_hs or 0, cuda.CUstream(stream))
 
 
 def compile_config(cfg: KernelConfig, device: int) -> Compiled:
