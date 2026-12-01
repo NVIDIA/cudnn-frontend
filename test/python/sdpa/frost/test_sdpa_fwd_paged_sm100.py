@@ -2068,10 +2068,8 @@ def test_paged_graph_fp8_declines_off_contract():
 # d192x128 / d256 kernels are probed at cga1); the guard under test is the module's own.
 _PAGED_UNWIRED_KERNELS = [
     ("sm100/d512_f16_2x2/kernel.py", 2, 2),
-    ("sm107/d128_fp8_multi_q/kernel.py", 0, 2),
     ("sm107/d192_mxfp8_multi_q/kernel.py", 0, 2),
     ("sm107/d256_f16_lookahead/kernel.py", 2, 2),
-    ("sm107/d256_fp8_single_q/kernel.py", 0, 1),
     ("sm107/d512_mxfp8_role_split/kernel.py", 0, 2),
 ]
 
@@ -2083,9 +2081,9 @@ def test_paged_unwired_kernels_refuse_paged_params(rel, dtype_qkv, cta_mma):
     family (per-tensor FP8 d128 is wired now, MXFP8 shares its dtype codes) and names
     the d192 flavor for the f16/bf16 kernel, so each d128 / d192x128 / d256 / d512 kernel
     file WITHOUT the PAGED_KV specialization -- the d192x128 / d512 FP8 flavors, the
-    d512 2x2-datapath twin, the SM107 d256 half and d128 / d256 per-tensor FP8 siblings and
-    the SM107 d192x128 / d512 MXFP8 siblings (the SM107 d128 / d256 MXFP8 siblings carry
-    their own PAGED_KV loader) -- must refuse a paged TemplateParams itself, at module scope
+    d512 2x2-datapath twin, the SM107 d256 half sibling and the SM107 d192x128 / d512 MXFP8
+    siblings (the SM107 d128 / d256 MXFP8 and per-tensor FP8 siblings carry their own
+    PAGED_KV loader) -- must refuse a paged TemplateParams itself, at module scope
     (or in its config backstop) -- never load its dense K/V descriptors over a page pool."""
     from cudnn.frost.template_loader import load_template
     from cudnn.sdpa.fwd import api_dsl
@@ -2093,15 +2091,14 @@ def test_paged_unwired_kernels_refuse_paged_params(rel, dtype_qkv, cta_mma):
 
     path = os.path.join(os.path.dirname(os.path.abspath(api_dsl.__file__)), "kernels", *rel.split("/"))
     params = TemplateParams(dtype_qkv=dtype_qkv, dtype_o=2, seq_kv_lens_present=True, paged_kv=True, page_size=16, cta_mma=cta_mma)
-    expected_error = "native paged half prefill requires half inputs and d_flavor=128" if rel == "sm107/d128_fp8_multi_q/kernel.py" else "paged_kv is not wired"
-    with pytest.raises(ValueError, match=expected_error):
+    with pytest.raises(ValueError, match="paged_kv is not wired"):
         load_template(path, params, tag=f"paged_unwired_probe_{rel.replace('/', '_')}")
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("fp8", [False, True], ids=["f16", "fp8"])
 def test_paged_adapter_sm107_device_contract(monkeypatch, fp8):
-    """Native half D128 accepts dense Q; per-tensor FP8 D128 retains its decline."""
+    """Native half D128 and per-tensor FP8 D128 accept dense-Q page pools on cc 10.7."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
     B, H, KH, P, max_pages = 2, 8, 2, 16, 8
@@ -2139,11 +2136,7 @@ def test_paged_adapter_sm107_device_contract(monkeypatch, fp8):
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (10, 7))
-    if fp8:
-        with pytest.raises(NotImplementedError, match="Rubin paged KV"):
-            _api().check_support()
-    else:
-        assert _api().check_support()
+    assert _api().check_support()
 
 
 @pytest.mark.L0

@@ -61,3 +61,9 @@ Legacy flat API (`include/cudnn_frontend_*.h`: Tensor, Operation, ExecutionPlan,
 ## Versioning
 
 `cudnn_frontend_version.h` defines `CUDNN_FRONTEND_{MAJOR,MINOR,PATCH}_VERSION`. Keep in sync with `CMakeLists.txt` `project(VERSION ...)` and `python/cudnn/__init__.py.__version__` when bumping.
+
+## Runtime scalar defaults
+
+`ScalarType::RUNTIME_PARAM` values the caller declares as graph inputs (`Graph::tensor(scalar)`, `tensor_scalar`) are defaults, not immutable inputs. A caller binding for the same UID must override the default on every execution entry, including prepared pointer arrays, native CUDA graph recording and serialized plans. Keep these slots in the sorted binding schema; compile-time constants, internal workspace/replacement slots and scalars a node creates itself (SDPA's float `attn_scale`) are omitted. A node-internal scalar's UID is auto-assigned and can equal an unrelated caller key, so it is graph-owned on every entry; serialized plans list the bindable set in `runtime_scalar_uids`. A payload without that field has unknown ownership: a binding under any of its scalar uids fails, and re-serializing keeps the field absent. The detector is `test/python/core/graph/test_runtime_scalar_bindings.py`, which covers raw C++, Python mapping/ordered execution, serialization, capture, exact scalar payload widths and a stray caller key on a node-internal scalar; `test/cpp/cuda_graph_lifetime.cpp` covers the same key on native CUDA graph recording.
+
+Native CUDA graph population and update must not insert graph-owned scalar defaults or workspace pointers into the caller's UID map. A map can be reused after the original Graph is destroyed; those inserted pointers would become dangling overrides. Test both native APIs, explicit scalar overrides, errors, and reuse with a different graph default.

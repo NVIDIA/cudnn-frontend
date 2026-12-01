@@ -24,7 +24,7 @@
 4. **Qualify on the frozen holdout, once, at the frozen head.** The holdout must exercise every class the entries cover (on- and off-tile S_kv, every layout), was never used to fit or to choose a feature or constant, and is consumed by the run.
 5. **Score.** The tool prints generated vs measured-default vs backend-only regret on train and holdout. The holdout must show no case where the generated choice is slower than the measured default beyond noise.
    A bounded declaration (`shape_overrides`, e.g. FlashInfer's ragged envelope) is classified on what it declares (layout `*_bounded`), so one entry answers every live shape under the declaration and some cells will trail the default by construction. Write its per-class bar (geomean vs the measured default, worst-cell cap) into the study record before the holdout is read, and score it on the realized shapes.
-6. **Emit:** `gen.py study.json --emit` prints the entries. Paste them as one block under a comment naming the study, part, cuDNN version and case counts.
+6. **Emit:** `gen.py study.json --emit` prints the entries, leaving out any entry that placement without it answers the same way on every train cell of its class (reported as "restates placement without it"). Paste them as one block under a comment naming the study, part, cuDNN version and case counts.
 
 ## Criterion-constrained fit (`--constrained`)
 
