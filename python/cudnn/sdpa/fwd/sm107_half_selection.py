@@ -12,6 +12,8 @@ from dataclasses import replace
 
 from .config_sm100 import supports_paged_prefill_cga1
 
+SHARED_PAGED_MAX_S_Q = 16  # dense-Q paged graphs select the shared single-Q body up to this S_q (decode / MTP / verify timed)
+
 
 def select_sm107_half_geometry(facts, knobs, *, flavor, packed_split, thd_decode, decode_tile):
     """Name the existing small/mid-width Rubin body before fixed lowering.
@@ -90,12 +92,13 @@ def select_sm107_half_geometry(facts, knobs, *, flavor, packed_split, thd_decode
     if d == 64 and facts.uniform_dtype and cga == 1 and tile_n == 128:
         if (split > 1 and (not facts.has_paged_kv or facts.thd)) or short_q:
             return single_q()
-    # Dense-Q paged small heads also use the shared body; partial packs need the native one.
+    # Dense-Q paged small heads also use the shared body up to the measured verify length; partial packs need the native one.
     if (
         d <= 128
         and cga == 1
         and tile_n == 128
         and facts.has_paged_kv
+        and facts.s_q <= SHARED_PAGED_MAX_S_Q
         and not facts.thd
         and 128 % group == 0
         and (d == 128 or facts.uniform_dtype)
