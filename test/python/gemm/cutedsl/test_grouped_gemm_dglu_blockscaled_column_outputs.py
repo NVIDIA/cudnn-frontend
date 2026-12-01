@@ -17,7 +17,7 @@ import torch
 
 from determinism_utils import assert_bitwise
 from gemm.cutedsl._streaming_signal import BIG_EXPERT, MANY_EXPERTS_64, ROWS_ALIGNMENT, padded
-from gemm.cutedsl.test_grouped_gemm_streaming_signal import levels, require_sm10x  # noqa: F401  (autouse fixture)
+from gemm.cutedsl.test_grouped_gemm_streaming_signal import levels
 
 HIDDEN = 512
 N = 512
@@ -29,6 +29,24 @@ NAN_CODE, NAN_SCALE = 0x7F, 0xFF
 ROUTINGS = {"uneven": [700, 0, 256, 1], "many_experts_64": MANY_EXPERTS_64, "big_expert": BIG_EXPERT}
 #: Positions of the compile-time b_major_mode, d_col and sfd_col_tensor in the kernel's arguments.
 B_MAJOR_ARG, D_COL_ARG, SFD_COL_ARG = 6, 10, 13
+
+
+@pytest.fixture(autouse=True)
+def require_sm10x():
+    """Every test here: an SM10x GPU with tcgen05 and a CuTe DSL that is new enough and targets the device."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_state, cutedsl_too_old
+    from cudnn.tensor_adapter import has_tcgen05
+
+    cc = torch.cuda.get_device_capability()
+    if cc[0] != 10 or not has_tcgen05(cc[0]):
+        pytest.skip("an SM10x GPU (compute capability 10.x) is required")
+    if cutedsl_too_old(cutedsl_state()[1]):
+        pytest.skip(f"the CuTe DSL is older than the library floor: {cutedsl_state()[1]}")
+    reason = cutedsl_arch_requirement_error(cc)
+    if reason is not None:
+        pytest.skip(reason)
 
 
 def is_rubin():
@@ -162,17 +180,18 @@ def cu_stream():
 COMPILED = {}
 
 
-def run_dglu(problem, col=True, h=False, buffers=None):
+def run_dglu(problem, col=True, h=False, buffers=None, kernel=None):
     """One launch on fresh poisoned outputs (``buffers`` when given) with E4M3 dD and its SFD (the column pair unless
-    ``col`` is False, h with ``h``); returns the outputs by name."""
+    ``col`` is False, h with ``h``), compiled from ``kernel`` when given, else from a fresh instance; returns the
+    outputs by name."""
     import cutlass.cute as cute
     from cutlass.utils import HardwareInfo
 
     experts = len(problem["offsets"])
-    kernel = make_kernel(experts)
+    key = (experts, col, h, problem["rows"], kernel)
+    kernel = make_kernel(experts) if kernel is None else kernel
     buf = dglu_buffers(problem, kernel) if buffers is None else buffers
     args, h_kwargs = dglu_args(problem, buf, col, h)
-    key = (experts, col, h, problem["rows"])
     if key not in COMPILED:
         COMPILED[key] = cute.compile(kernel, *args, HardwareInfo().get_max_active_clusters(2), cu_stream(), **h_kwargs)
     COMPILED[key](*[x for i, x in enumerate(args) if i != B_MAJOR_ARG], cu_stream(), *h_kwargs.values())
@@ -206,6 +225,23 @@ def test_dglu_without_column_outputs_matches_row_outputs(routing, h):
     for name in ("d_col", "sfd_col"):
         want.pop(name)
     assert_bitwise(got, want, label)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("order", [(False, True), (True, False)], ids=["without_then_with", "with_then_without"])
+def test_dglu_column_outputs_across_compiles(order):
+    """One kernel instance compiled without and with the column pair, in either order, writes what a fresh instance
+    writes for each, column layout included."""
+    problem = make_problem(ROUTINGS["uneven"], seed=5)
+    kernel = make_kernel(len(problem["offsets"]))
+    for col in order:
+        got = run_dglu(problem, col=col, kernel=kernel)
+        want = run_dglu(problem, col=col)
+        label = f"compile order {order} col={col}"
+        if is_rubin():
+            # The Rubin kernel sums dprob with atomics.
+            torch.testing.assert_close(got.pop("dprob"), want.pop("dprob"), rtol=1e-4, atol=1e-4, msg=lambda m: f"{label}: dprob: {m}")
+        assert_bitwise(got, want, label)
 
 
 @pytest.mark.L0

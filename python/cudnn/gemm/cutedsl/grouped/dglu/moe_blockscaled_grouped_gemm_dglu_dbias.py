@@ -868,8 +868,8 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel:
             if cutlass.const_expr(self.glu_layout != "interleaved_32"):
                 raise ValueError("h: the interleaved_32 GLU layout")
         # discrete_col_sfd is enabled via __init__, padded_offsets contains the same info as m_split_cumsum
-        if cutlass.const_expr(self.generate_sfd_col == False):
-            self.discrete_col_sfd = False
+        # Set per trace, so discrete_col_sfd keeps its constructor value across compiles.
+        self.use_discrete_col_sfd = self.generate_sfd_col and self.discrete_col_sfd
         if cutlass.const_expr(self.generate_sfd):
             output_sfd_shape = (m, n_d, l)
             sfd_layout = blockscaled_utils.tile_atom_to_shape_SF(output_sfd_shape, self.sf_vec_size)
@@ -880,7 +880,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel:
                 output_sfd_shape,
                 (1, 2, 3),
             )
-            if cutlass.const_expr(self.discrete_col_sfd):
+            if cutlass.const_expr(self.use_discrete_col_sfd):
                 sfd_col_quant_layout = sfd_layout
             sfd_col_tensor = cute.make_tensor(sfd_col_tensor.iterator, sfd_col_quant_layout)
 
@@ -3161,7 +3161,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel:
 
                     if cutlass.const_expr(self.generate_sfd_col):
                         # SFD Col: layout depends on discrete_col_sfd
-                        if cutlass.const_expr(self.discrete_col_sfd):
+                        if cutlass.const_expr(self.use_discrete_col_sfd):
                             # discrete_col_sfd uses tile_atom_to_shape_SF layout
                             real_sfd_col, _ = epi_ext.get_gmem_tensor("sfd", mSFDCol_mnl, padded_offsets, epi_work_tile_info)
                         else:
@@ -3179,12 +3179,12 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel:
                         thr_copy_sfd_col_quant = tiled_copy_sfd_col_quant.get_slice(tidx)
                         tCgSFDCol_mnl = thr_copy_sfd_col_quant.partition_D(cute.filter_zeros(gSFDCol_mnl))
                         tCgSFDCol_mnl = cute.filter_zeros(tCgSFDCol_mnl)
-                        if cutlass.const_expr(self.discrete_col_sfd):
+                        if cutlass.const_expr(self.use_discrete_col_sfd):
                             tCgSFDCol_mnl = self.create_and_partition_new_SFDCol(real_sfd_col)
                         tCrSFDCol = cute.make_rmem_tensor(tCrSFDRow.layout, tCrSFDRow.element_type)
                         tCrSFDCol_pvscale = cute.make_rmem_tensor_like(tCrSFDRow_pvscale.layout, cutlass.Float32)
                         tCgSFDCol_mn = tCgSFDCol_mnl[(None, None, None, None, None, 0)]
-                        if cutlass.const_expr(self.glu_layout == "gate_then_up" and self.discrete_col_sfd):
+                        if cutlass.const_expr(self.glu_layout == "gate_then_up" and self.use_discrete_col_sfd):
                             # Discrete column scales use expert-local M atom capacity.
                             # The extension provides the plane pointer; quantization
                             # indexes the transposed scale atom layout within it.
@@ -3457,7 +3457,7 @@ class BlockScaledMoEGroupedGemmDgluDbiasKernel:
                                 local_n_tile * self.epi_tile_cnt[1] // 2 + (real_subtile_idx // 2),
                             )
                             sfd_col_idx_mn = sfd_row_idx_mn
-                            if cutlass.const_expr(self.discrete_col_sfd):
+                            if cutlass.const_expr(self.use_discrete_col_sfd):
                                 sfd_col_idx_mn = (
                                     local_m_tile * self.epi_tile_cnt[0] + 0,
                                     local_n_tile * self.epi_tile_cnt[1] // 2 + (real_subtile_idx // 2),
