@@ -6,7 +6,7 @@
 The same class as ``d128_f16_single_q/batch_invariant.py`` (the same rows, bit for bit), computed with keys on the MMA
 M axis and at most eight live query rows on N, so a decode step exponentiates and merges only its live rows. Served for
 exact D64 and D128 over paged K/V with dense queries and at most eight live rows per unit, both on the body's 128-wide head
-envelope (zero K-steps leave the D64 class's scores unchanged); fused, or one absolute chunk per CTA (``KV_CHUNK_SPLIT``)
+envelope (zero K-steps leave the D64 class's scores unchanged), and D256 at the body's native width; fused, or one absolute chunk per CTA (``KV_CHUNK_SPLIT``)
 with the ordered fixup.
 """
 
@@ -38,8 +38,8 @@ def mismatch(facts, knobs):
         return "serves only graphs that request the BATCH_INVARIANT numerical note"
     if not _class.in_domain(facts):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
-    if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128)):
-        return "the batch-invariant swap-AB placement serves exact D64 and D128"
+    if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128), (256, 256)):
+        return "the batch-invariant swap-AB placement serves exact D64, D128 and D256"
     if facts.thd or not facts.has_paged_kv:
         return "the batch-invariant swap-AB placement serves dense queries over paged K/V"
     if facts.softmax_precision is not None:
@@ -72,11 +72,20 @@ class Geometry(D256Geometry):
     bi: bool = True
 
     def configure_params(self, params):
-        return replace(super().configure_params(params), batch_invariant=1)
+        params = replace(params, batch_invariant=1)
+        if self.head_dim != 256:
+            return super().configure_params(params)
+        from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
+
+        # The native D256 width keeps the body's own Q and K/V streams; only the live-column softmax is the class's.
+        values = vars(replace(params, decode_q_tile=self.query_tile)).copy()
+        values.update(decode_head_dim=256, decode_live_columns=self.live_columns)
+        return TemplateParamsDecode(**values)
 
 
 def lower(spec, facts, knobs, *, lower_impl, knob_type):
     knobs = knobs or knob_type()
     knobs = replace(knobs, sched_policy=0, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
-    geometry = Geometry(SWAP_AB, QUERY_TILE, head_dim=128, live_columns=LIVE_COLUMNS, early_q=True)
+    head_dim = 256 if facts.d_qk == 256 else 128
+    geometry = Geometry(SWAP_AB, QUERY_TILE, head_dim=head_dim, live_columns=LIVE_COLUMNS, early_q=True)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

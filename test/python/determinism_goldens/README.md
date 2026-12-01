@@ -32,7 +32,8 @@ row for row with 20572 in the paged-decode phases and the every-plan check) pass
 9.24.0, CuTe DSL 4.8.0): the phase matrix above with the dense padded prefill as the reference layout (THD-Q, dense-Q
 paged and chunked layouts compared with it), every offered plan including the split placement, permuted / isolated /
 duplicated batches, CUDA Graph replay, SM counts 1, 8 and 1000 in the planner, the note-timing and no-fallback checks,
-FP16 and BF16 at D128, BF16 at D64 and with sinks and a 200-key left window. A byte hash of O and Stats over 16
+FP16 and BF16 at D128, BF16 at D64 and with sinks and a 200-key left window, and BF16 D256 paged decode on 20573
+(`test_decode_only_head_dims`: every plan, batch order, sub-batches, duplicates, FP64 tolerance). A byte hash of O and Stats over 16
 configurations (FP16 / BF16, D64 / D128, with and without a sink, dense prefill and paged decode) matched between a
 B200 (cc 10.0) and a B300 (cc 10.3).
 

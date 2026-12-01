@@ -3600,9 +3600,9 @@ def _sm100_d256_specs():
         # (d256_f16_swap_ab.contract.cluster_reduce_decline, read by mismatch()).
         cluster_reduces=frozenset({False, True}),
     )
-    # The swap-AB decode placement of the SM100 batch-invariant class: exact D64 / D128 (both on the 128-wide envelope) over
-    # paged K/V, dense queries, at most eight live rows; _sm100_bi_swap_owner.mismatch holds the rest.
-    bi_shapes = frozenset({(64, 64), (128, 128)})
+    # The swap-AB decode placement of the SM100 batch-invariant class: exact D64 / D128 (both on the 128-wide envelope) or
+    # D256 over paged K/V, dense queries, at most eight live rows; _sm100_bi_swap_owner.mismatch holds the rest.
+    bi_shapes = frozenset({(64, 64), (128, 128), (256, 256)})
     bi_swap = replace(
         swap_ab,
         implementation=_sm100_bi_swap_owner.NAME,

@@ -27,6 +27,8 @@ _CLASSES = {
 pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100 or SM103")]
 
 BI, THD_Q, EXTRA_DIMS = _CLASSES.get(_SM, (None, False, ()))
+# Head dims the class serves for paged decode only (its swap-AB placement; no prefill placement yet).
+DECODE_ONLY_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
 
@@ -352,6 +354,31 @@ def test_batch_composition_plans_and_replay():
     for order in ([3, 0, 2, 1], [1], [0, 0, 2], [2, 1, 1, 3, 0]):
         segments = [(r, 0, reqs[r][0].shape[0]) for r in order]
         _assert_rows_equal(reference, _layout()(reqs, segments, d, dtype).launch(), f"batch order {order}")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [256])
+def test_decode_only_head_dims(d):
+    """A decode-only head dim keeps each row's bits across every offered plan (fused and split), batch order,
+    sub-batches and duplicates, and stays within the usual tolerance of FP64."""
+    if d not in DECODE_ONLY_DIMS:
+        pytest.skip(f"head dim {d} has no decode-only placement on this arch")
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d)
+    n = reqs[0][0].shape[0]
+    decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, n - 1)] + [(1, 516, 517), (2, 63, 64), (3, 0, 1)]
+    base = _dense(reqs, decode, d, dtype, page=64)
+    reference = base.launch()
+    exact = _reference(reqs, d)
+    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
+    assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    split_seen = False
+    for plan in base.plans:
+        split_seen |= base.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+        _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
+    assert split_seen
+    for order in (decode[::-1], decode[5:6], decode + decode[:3]):
+        _assert_rows_equal(reference, _dense(reqs, order, d, dtype, page=64).launch(), f"segments {order}")
 
 
 @pytest.mark.L0
