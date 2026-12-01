@@ -192,11 +192,11 @@ def supports_d64_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h
 
 
 def supports_dense_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h_q, h_kv, pack_gqa, cga, tile_n):
-    """Dense D128 decode with all live query rows in one eight-column unit."""
+    """Dense D64/D128 decode with all live query rows in one eight-column unit."""
     group = h_q // h_kv if pack_gqa and h_kv else 1
     return (
         device_cc in ((10, 0), (10, 3), (10, 7))
-        and shape == (128, 128)
+        and shape in ((64, 64), (128, 128))
         and not paged
         and not thd
         and 0 < batch_size <= 65535

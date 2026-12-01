@@ -91,6 +91,24 @@ def test_graph_recipe_widths(dtype, h, sq, splits, mask):
 
 
 @pytest.mark.L1
+def test_split_partials_past_int32_elements(splits=2):
+    """The smallest batch whose split partials pass 2**31 elements matches the two-row batch bitwise, its last row included."""
+    graph, nodes, source, ws, _, _ = _case(torch.bfloat16, h=128, sq=4, splits=splits)
+    graph.execute({nodes[k]: v for k, v in source.items()}, ws)
+    paging._check(source, 64, mask="br")
+    expected = {"o": source["o"].clone(), "lse": source["stats"].clone()}
+    _, h, sq, d_v = source["o"].shape
+    # Row 0 has live KV in both splits; the last row's second split starts past the line.
+    order = [row % 2 for row in range(2**31 // (splits * h * sq * d_v) + 1)]
+    batch = {name: t if name in ("k", "v") else t[order] for name, t in source.items()}
+    batch["o"].fill_(torch.nan)
+    batch["stats"].fill_(torch.nan)
+    g, ports, scratch = paging._build_graph(batch, 64, "br", True, False, 64, 64, splits, 0, True)
+    g.execute({ports[name]: tensor for name, tensor in batch.items()}, scratch)
+    assert_bitwise({"o": batch["o"], "lse": batch["stats"]}, {n: t[order] for n, t in expected.items()}, "rows past 2**31 partial elements")
+
+
+@pytest.mark.L1
 @pytest.mark.parametrize(
     "changes", [dict(dims=(568, 512)), dict(dims=(576, 504)), dict(kh=2), dict(page=32), dict(h=32), dict(sq=9), dict(mask="br_swa"), dict(mask="band")]
 )
