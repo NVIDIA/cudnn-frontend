@@ -3752,7 +3752,7 @@ SM107 instead of 6. One GPU ran each command:
 
 - `test_grouped_gemm_streaming_signal_determinism.py`: **17 passed** (10 L0,
   7 L1), 0 failed, 0 skipped.
-- `test_grouped_gemm_streaming_signal.py`: **77 passed** at L1 and **16
+- `test_grouped_gemm_streaming_signal.py`: **77 passed** at L1 and **15
   passed** at L0, 0 failed. The L0 count includes the stage-sizing check for
   both kernels, which fails on the previous 6-stage kernels.
 - The previous 6-stage kernels also passed both suites' L0 cases on SM107
