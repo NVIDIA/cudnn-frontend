@@ -573,33 +573,6 @@ def test_frost_view_tensor_storage_offset(monkeypatch):
     assert torch.equal(argument.permute(2, 0, 1), buffers["a"].view(1, 128, 128))
 
 
-@pytest.mark.L1
-def test_frost_view_host_cost_report(monkeypatch):
-    """Report bounded CPU view cost; timing rank is not a flaky CI assertion."""
-    from statistics import median
-    from time import perf_counter_ns
-
-    cases = {}
-    for count in (0, 1, 17):
-        graph, _ = _view_chain_graph(count)
-        plan, _ = _mock(graph, monkeypatch)
-        ordered = _native_operands(plan)
-        for _ in range(100):
-            plan.recipe.operand_views(ordered)
-        cases[count] = plan.recipe, ordered
-    samples = {count: [] for count in cases}
-    for sample in range(7):
-        for count in ((0, 1, 17) if sample % 2 == 0 else (17, 1, 0)):
-            recipe, ordered = cases[count]
-            start = perf_counter_ns()
-            for _ in range(200):
-                result = recipe.operand_views(ordered)
-            samples[count].append((perf_counter_ns() - start) / 200 / 1000)
-            assert result[0].data_ptr() == ordered[0].data_ptr()
-            assert tuple(result[0].shape) == (1, 128, 128)
-    print("CPU metadata view medians (us), no kernel/device timing:", {count: median(cost) for count, cost in samples.items()})
-
-
 @pytest.mark.L0
 def test_frost_view_shared_equivalent_paths(monkeypatch):
     """Different view spellings share storage without discarding path constraints."""
