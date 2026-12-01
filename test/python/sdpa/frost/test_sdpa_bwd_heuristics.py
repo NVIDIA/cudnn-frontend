@@ -451,7 +451,9 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
         ("mxfp8", (10, 0), dict(h_kv=1, deterministic=True), True),
         ("mxfp8", (10, 0), dict(h_kv=1, causal=False), False),
         ("mxfp8", (10, 0), dict(d_qk=64, d_v=64), False),
-        ("mxfp8", (10, 3), dict(d_qk=64, d_v=64, window_left=127, deterministic=True), True),
+        ("mxfp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1, window_left=127, deterministic=True), True),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, window_left=127), False),  # MHA window: parity
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1), False),
         ("mxfp8", (10, 0), dict(d_qk=192, d_v=128, h_kv=1), False),
         ("mxfp8", (10, 0), dict(h_kv=1, s_kv=512), False),  # unequal lengths: not measured
     ],

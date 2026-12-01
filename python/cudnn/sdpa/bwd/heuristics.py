@@ -176,20 +176,19 @@ SM100_QUANTIZED_ROWS = ("sdpa_bwd_sm100_d128_fp8", "sdpa_bwd_sm100_mxfp8")
 
 
 def _sm100_quantized_leads(facts) -> bool:
-    """The measured lead box of the SM100 / SM103 per-tensor FP8 and MXFP8 backward rows (study sm100_fp8_bwd_default_20261201):
-    square, full-length D64 / D128 graphs in the classes where FROST ran at most 1.05x the backend on every train cell. Inside it:
-    a sliding window at D64, or with GQA at D128; FP8 D64 under the causal mask (and without a mask on cc 10.0); causal GQA D128
-    for MXFP8 (and for FP8 on cc 10.0). Every other graph trails the backend, including tile-aligned D128 MHA and D128 without
-    a mask."""
+    """The measured lead box of the SM100 / SM103 per-tensor FP8 and MXFP8 backward rows (study sm100_fp8_bwd_default_v2_20261201):
+    square, full-length D64 / D128 graphs in the classes where FROST ran at most 1.05x the backend. Inside it: a sliding window
+    with GQA, or with FP8 at D64; FP8 D64 MHA under the causal mask, and on cc 10.0 any FP8 D64; causal GQA D128 for MXFP8, and
+    on cc 10.0 for FP8. Every other graph trails the backend, including tile-aligned D128 MHA and D128 without a mask."""
     if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q != facts.s_kv or facts.padded or facts.seq_q_trim:
         return False
     if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128)) or facts.right_band_widening:
         return False
     gqa = facts.h_q != facts.h_kv
     if facts.window_left is not None:
-        return facts.d_qk == 64 or gqa
+        return gqa or (facts.d_qk == 64 and facts.is_fp8)
     if facts.d_qk == 64:
-        return facts.is_fp8 and (facts.causal or facts.device_cc == (10, 0))
+        return facts.is_fp8 and (facts.device_cc == (10, 0) or (facts.causal and not gqa))
     return facts.causal and gqa and (facts.is_mxfp8 or facts.device_cc == (10, 0))
 
 

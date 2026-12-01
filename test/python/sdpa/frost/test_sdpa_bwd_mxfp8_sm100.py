@@ -580,7 +580,7 @@ def test_causal_gqa_d192x128():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d,hq,hkv,left", [(128, 8, 2, None), (64, 4, 4, 127)], ids=["d128-gqa-causal", "d64-window"])
+@pytest.mark.parametrize("d,hq,hkv,left", [(128, 8, 2, None), (64, 4, 2, 127)], ids=["d128-gqa-causal", "d64-window"])
 def test_default_walk_replays_bitwise(monkeypatch, d, hq, hkv, left):
     """With the FROST opt-in unset, the default walk runs these graphs on the pair (heuristics._sm100_quantized_leads);
     dQ / dK / dV must replay bitwise."""
