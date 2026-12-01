@@ -2,10 +2,9 @@
 # SPDX-License-Identifier: MIT
 
 """
-A fused multi-head attention (FMHA) FP16/BF16 prefill kernel for D128/D256/D512 on NVIDIA
-Hopper SM90 (sm_90a), on WGMMA tensor cores.
+Fused multi-head attention in FP16/BF16 on Hopper WGMMA (sm_90a), including paged MLA decode.
 
-The CTA tile is (64, 64). QK contracts the specialized 128/256/512-column
+The CTA tile is (64, 64). QK contracts the specialized 128/256/512/576-column
 head tile in one group of k16 instructions. Two compute warpgroups split
 V/O into 64/128/256-column halves, each using four k16 PV instructions.
 The D512 specialization retains its original arithmetic and geometry.
@@ -29,15 +28,15 @@ The kernel implements:
   ``scale * Q.K + bias`` before masking, anchors the row at its maximum logit and
   subtracts that anchor before the base-2 conversion.
 
-Storage: Q, K and V/O are single-stage regions of two/four/eight SW128 slabs, V and O
-aliasing one of them. Single-stage K and V mean the producer cannot run a KV tile ahead:
+Q, K and V/O occupy single-stage regions. MLA uses nine SW128 slabs for each of Q and K
+and eight for the shared V/O region. Single-stage K and V mean the producer cannot run a KV tile ahead:
 the next K lands only after QK releases the current one. P is the one multi-stage
-region, crossing WG1 to WG2 through a three-stage ring; the alpha and inverse row
+region, crossing WG1 to WG2 through a two-slot (D576) or three-slot ring; the alpha and inverse row
 factors cross through FP32 arrays.
 
 Constraints:
 - FP16/BF16 in, O in the input dtype, FP32 accumulation.
-- D_QK and D_V are each a multiple of 8 up to 512 (``config_sm90.head_dims_mismatch``);
+- Paged MLA decode adds exact D576/V512. Otherwise D_QK and D_V are multiples of 8 up to 512 (``config_sm90.head_dims_mismatch``);
   the maps carry the actual extents, so loads past D zero-fill and O stores clip.
 - Q/K/V/O keep their declared strides: D contiguous, the rest 16-byte multiples.
 - ``SdpaFwdDslSm90.check_support`` owns the served set.
@@ -167,9 +166,11 @@ class SM90FusedMultiHeadAttentionForward:
     # The CTA tile: Q_TILE rows by KV_TILE keys over the HEAD_TILE-column D envelope.
     Q_TILE = TILE_M
     KV_TILE = TILE_N
-    HEAD_TILE = PARAMS.head_tile
+    QK_TILE = PARAMS.head_tile
+    HEAD_TILE = min(QK_TILE, 512)
     PV_HALF = HEAD_TILE // 2
-    P_STAGES = 3  # Slots of the WG1-to-WG2 P ring.
+    # Two probability slots leave room for the additional Q and K slabs.
+    P_STAGES = 2 if QK_TILE > HEAD_TILE else 3
     # setmaxnreg budgets per warpgroup: 128 * (24 + 240 + 240) fits the SM's 65,536.
     REG_BUDGETS = (24, 240, 240)
 
@@ -341,9 +342,8 @@ class SM90FusedMultiHeadAttentionForward:
         # whole tiles; online_softmax's row-validity test and _run_unit's partial-tile
         # guard fold away.
         self.q_rows_full = not self.thd_varlen and not self.dense_q_lengths and self.s_q % self.tokens_per_tile == 0
-        # Q_TILE == KV_TILE, so one Q_TILE x HEAD_TILE count sizes the Q, K and V/O
-        # regions.
-        self.qkv_tile_elems = self.Q_TILE * self.HEAD_TILE
+        # Q and K have equal row counts. V/O retain their own width.
+        self.qk_tile_elems = self.Q_TILE * self.QK_TILE
         self.vo_half_elements = self.Q_TILE * self.PV_HALF
         self.p_xfer_elems = self.Q_TILE * self.KV_TILE
 
@@ -351,15 +351,13 @@ class SM90FusedMultiHeadAttentionForward:
         # slots.
         self.qk_row_slots = self.p_xfer_elems // cute.arch.THREADS_PER_WARPGROUP // 2
         self.o_fragment_slots = self.vo_half_elements // cute.arch.THREADS_PER_WARPGROUP
-        # SMEM: kernel() allocates every region at a fixed size, 222,408 B of SM90's
-        # 232,448 B. Row r's FP32 factor sits at slot 2*r of the alpha and inverse
-        # arrays; the odd slots are unused. WG1 writes each slot, WG2 reads it for its O
-        # half.
+        # Row r's FP32 factor sits at slot 2*r of the alpha and inverse arrays.
+        # WG1 writes each slot and WG2 reads it for its O half.
         self.row_factor_elems = 2 * self.Q_TILE
 
         # TMA: every region moves in SW128 slabs of 128-byte rows, so one Q_TILE x
         # HEAD_TILE tile is tma_swizzle_chunks boxes of swizzle_chunk_elems columns,
-        # slab_elements apart in SMEM. One geometry serves all three load ports.
+        # slab_elements apart in SMEM. Q/K may load one additional slab.
         # __call__ builds the maps themselves, over the caller's strides.
         def get_swizzle(head_tile: int):
             head_bytes = head_tile * self.storage_dtype.bytes
@@ -810,7 +808,7 @@ class SM90FusedMultiHeadAttentionForward:
             prims.bar_warp_sync(cute.arch.FULL_MASK)
             self.stage_bias_tile(work, local_tid, softmax_params.bias_tensor, softmax_params.bias, kv_seq_idx)
         bars.mb_tma_k_full.wait(kv_full_state.phase)
-        mma_qk(mma_params, s_regs, ab_dtype=self.storage_dtype, head_tile=self.HEAD_TILE)
+        mma_qk(mma_params, s_regs, ab_dtype=self.storage_dtype, head_tile=self.QK_TILE)
         prims.bar_warp_sync(cute.arch.FULL_MASK)
         if prims.elect_sync():
             bars.mb_tma_k_empty.arrive()
@@ -1406,9 +1404,9 @@ class SM90FusedMultiHeadAttentionForward:
         # 1024 B, one SW128 swizzle atom (8 rows x 128 B) and what every WGMMA
         # descriptor assumes; the FP32 row-factor arrays to 128 B; each mbarrier array
         # to 16 B, with a ring's stages 8 B apart.
-        sQ_raw = cutlass.Array(self.storage_dtype, self.qkv_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
-        sK_raw = cutlass.Array(self.storage_dtype, self.qkv_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
-        sVO_raw = cutlass.Array(self.storage_dtype, self.qkv_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
+        sQ_raw = cutlass.Array(self.storage_dtype, self.qk_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
+        sK_raw = cutlass.Array(self.storage_dtype, self.qk_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
+        sVO_raw = cutlass.Array(self.storage_dtype, self.KV_TILE * self.HEAD_TILE, alignment=1024, space=cutlass.AddressSpace.smem)
         sV_raw = sVO_raw
         sO_raw = sVO_raw
         sP_xfer_raw = cutlass.Array(self.storage_dtype, self.P_STAGES * self.p_xfer_elems, alignment=1024, space=cutlass.AddressSpace.smem)
@@ -1492,21 +1490,21 @@ class SM90FusedMultiHeadAttentionForward:
         # Arrays instead.
         sQ = SmemTile(
             base=sQ_raw,
-            elems_per_stage=self.qkv_tile_elems,
+            elems_per_stage=self.qk_tile_elems,
             leading_byte_offset=0,
             stride_byte_offset=0,
             layout=prims.Tcgen05SmemSwizzle.SWIZZLE_128B,
-            tma_loads_per_tile=self.tma_swizzle_chunks,
+            tma_loads_per_tile=self.QK_TILE // self.swizzle_chunk_elems,
             tma_granu_elems=self.swizzle_chunk_elems,
             tma_subtile_stride_elems=self.slab_elements,
         )
         sK = SmemTile(
             base=sK_raw,
-            elems_per_stage=self.qkv_tile_elems,
+            elems_per_stage=self.qk_tile_elems,
             leading_byte_offset=0,
             stride_byte_offset=0,
             layout=prims.Tcgen05SmemSwizzle.SWIZZLE_128B,
-            tma_loads_per_tile=self.tma_swizzle_chunks,
+            tma_loads_per_tile=self.QK_TILE // self.swizzle_chunk_elems,
             tma_granu_elems=self.swizzle_chunk_elems,
             tma_subtile_stride_elems=self.slab_elements,
         )
@@ -1558,7 +1556,7 @@ class SM90FusedMultiHeadAttentionForward:
             # underfills the machine. A PackGQA tile already holds its group, so its head
             # ratio is 1. lpt_l2_tile_coords floors its per-group bytes and group count at
             # 1, so its wrapping Int32 product cannot matter.
-            row_bytes = 2 * self.HEAD_TILE * self.storage_dtype.bytes
+            row_bytes = (self.QK_TILE + self.HEAD_TILE) * self.storage_dtype.bytes
             groups = SCHED_L2_BUDGET_BYTES // max(1, self.s_kv * row_bytes)
             l2_bytes = (1 << groups.bit_length() - 1) * self.s_kv * row_bytes if groups > 1 else 0
             tile, head, batch = lpt_l2_tile_coords(
@@ -1845,7 +1843,20 @@ def compile(  # noqa: A001
     also bound the GMEM maps. This front coerces them to plain ints: ``template_key`` refuses a
     non-plain argument, which would drop the persisted cache entry.
     """
-    reason = head_dims_mismatch(d_qk, d_v)
+    reason = head_dims_mismatch(
+        d_qk,
+        d_v,
+        h_q=h_q,
+        h_kv=h_kv,
+        s_q=s_q,
+        page_size=PARAMS.page_size,
+        thd=PARAMS.thd_varlen,
+        sink=PARAMS.has_sink,
+        bias=PARAMS.has_bias,
+        causal=PARAMS.causal,
+        bottom_right=PARAMS.bottom_right is not False,
+        windowed=PARAMS.window_left is not None or PARAMS.window_right is not None,
+    )
     if reason is not None:
         raise ValueError(f"prefill_d512_f16_sm90: {reason}")
     d_qk, d_v = int(d_qk), int(d_v)

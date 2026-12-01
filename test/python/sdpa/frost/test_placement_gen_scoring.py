@@ -32,3 +32,29 @@ def test_changed_cells_follow_the_default(gen, default_plan):
     keep, switch = ("always", "never") if x["dflt"] else ("never", "always")
     assert gen._changed([x], (keep, None))[1] == []
     assert len(gen._changed([x], (switch, None))[1]) == 1
+
+
+@pytest.mark.L0
+def test_emitted_block_keeps_every_fitted_verdict(gen):
+    """An entry placement answers only through another emitted entry (verify falls back to prefill) is kept."""
+    import cudnn
+    from cudnn.sdpa import placement_table as pt
+    from cudnn.sdpa.fwd import placement
+    from cudnn.sdpa.fwd.engines import sm100_legacy_policy_spec
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    row, cells = "sdpa_fwd_prefill_sm80", []
+    for s_q, lead in ((64, True), (16, False)):
+        for s_kv in (2048, 2049):
+            facts = dict(b=4, h_q=32, h_kv=8, s_q=s_q, s_kv=s_kv, d_qk=128, d_v=128, dtype=cudnn.data_type.BFLOAT16, causal=False, bottom_right=False)
+            facts.update(window_left=None, has_sink=False, has_paged_kv=False, page_size=0, padded=False, thd=False, max_total_seq_len_q=None)
+            cells.append((SdpaGraphFacts(**facts, device_cc=(8, 0), device_sm_count=108, has_bias=False, has_dropout=False, right_band_widening=False), lead))
+    block = {pt.class_key(row, f): pt.Entry("always" if lead else "never", None, "synthetic") for f, lead in cells}
+    drop = gen._drop_restating(row, "synthetic", block, cells)
+    saved = dict(pt.TABLE)
+    pt.TABLE.update({k: e for k, e in block.items() if k not in drop})
+    try:
+        assert all((placement.place(sm100_legacy_policy_spec(row), f) == placement.LEAD) == lead for f, lead in cells)
+    finally:
+        pt.TABLE.clear()
+        pt.TABLE.update(saved)

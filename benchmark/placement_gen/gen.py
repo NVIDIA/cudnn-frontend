@@ -15,7 +15,10 @@ exactly the class a graph looks up.
 Per class, every scalar in ``placement_table.FEATURES`` is fit monotonically: ``always`` (FROST never loses beyond the
 margin), ``never`` (it never wins), or a threshold halfway between the last training loss and the first win past it, in
 the direction that keeps more wins. The feature with the lowest training regret is kept and recorded in the entry; the
-frozen holdout, run once at the frozen head, remains the independent qualification. A class whose
+frozen holdout, run once at the frozen head, remains the independent qualification. ``--emit`` leaves out an entry that placement
+without it, with the rest of the study's block installed, already answers the same way on every train cell of the study (the hand
+rules, a transfer or the verify fallback), so the table holds only entries that change a verdict; on / off-tile twins are left out
+together or kept together. A class whose
 wins and losses interleave so that neither direction keeps a win is reported as NON-MONOTONE and gets no entry: split
 the class (add a key field) rather than fitting around it.
 
@@ -226,7 +229,7 @@ def _cells(paths, s):
         f = to_facts(d["cudnn"]["case"], s)
         key = pt.class_key(s["row"], f)
         if key is not None:
-            x = dict(be=d["cudnn"]["ms"], fr=d["cudnn_oss"]["ms"], au=d["cudnn_auto"]["ms"], dflt=_ran_frost(d["cudnn_auto"].get("plan")))
+            x = dict(be=d["cudnn"]["ms"], fr=d["cudnn_oss"]["ms"], au=d["cudnn_auto"]["ms"], dflt=_ran_frost(d["cudnn_auto"].get("plan")), f=f)
             x.update({k: round(fn(f), 6) for k, fn in pt.FEATURES.items()})
             by[key].append(x)
     return by
@@ -270,6 +273,46 @@ def constrained_fit(xs, two_feature=False):
         if best is None or rank < best[0]:
             best = (rank, rule)
     return None if best is None else best[1]
+
+
+def _drop_restating(row, study, block, cells):
+    """The keys of ``block`` (the study's {key: Entry}) to leave out. With the block installed in place of the study's entries,
+    each on / off-tile twin pair is removed in turn and stays out only if every train cell (``cells``: [(facts, fitted lead)])
+    keeps its verdict, so an entry another class falls back to (verify to prefill) stays."""
+    from cudnn.sdpa.fwd import placement
+    from cudnn.sdpa.fwd.engines import sm100_legacy_policy_spec
+
+    if row.startswith("sdpa_bwd"):
+        from cudnn.sdpa.bwd import heuristics as bwd
+        from cudnn.sdpa.bwd.engines import ENGINE_SPECS
+
+        spec = next(x for x in ENGINE_SPECS if x.name == row)
+        off = lambda: sum(bool(bwd._leads(spec, f)) != lead for f, lead in cells)  # noqa: E731
+    else:
+        spec = sm100_legacy_policy_spec(row)
+        off = lambda: sum((placement.place(spec, f) == placement.LEAD) != lead for f, lead in cells)  # noqa: E731
+    saved, drop = dict(pt.TABLE), set()
+    pt.TABLE.clear()
+    pt.TABLE.update({k: e for k, e in saved.items() if e.study != study})
+    pt.TABLE.update(block)
+    try:
+        for key in sorted(block, key=str):
+            pair = {key, key[:-1] + (not key[-1],)}
+            if pair & drop or any(k in pt.TABLE and k not in block for k in pair):
+                continue
+            pair &= set(block)
+            for k in pair:
+                del pt.TABLE[k]
+            if off():
+                pt.TABLE.update({k: block[k] for k in pair})
+            else:
+                drop |= pair
+                print(*(f"  {k[3:]}  placement answers it without an entry: no entry" for k in sorted(pair, key=str)), sep="\n")
+        print(f"  emitted block: {off()} of {len(cells)} train cells off their fitted verdict")
+    finally:
+        pt.TABLE.clear()
+        pt.TABLE.update(saved)
+    return drop
 
 
 def _entry(key, rule, study):
@@ -318,9 +361,13 @@ def constrained_main(args, s):
     if args.rules_out:
         json.dump({json.dumps(list(k[3:])): list(r) for k, r in rules.items()}, open(args.rules_out, "w"), indent=1)
     if args.emit:
+        cells = _cells(s["train"], s)
+        block = {k: pt.Entry(r[0], r[1], s["id"], r[2] or "cost", tuple(r[3:]) if len(r) == 6 else None) for k, r in rules.items()}
+        drop = _drop_restating(s["row"], s["id"], block, [(x["f"], _leads(x, r)) for k, r in rules.items() for x in cells[k]])
         print(f"\n    # study {s['id']}")
         for key, rule in rules.items():
-            print(_entry(key, rule, s["id"]))
+            if key not in drop:
+                print(_entry(key, rule, s["id"]))
     return 0
 
 
@@ -412,9 +459,18 @@ def main():
     if bad:
         print("NON-MONOTONE classes (split the key; no entry emitted):", *bad, sep="\n  ")
     if args.emit:
+
+        def rule_leads(k, f):
+            direction, t = table[k]
+            w = None if t is None else pt.FEATURES[feature_of[k]](f)
+            return direction == "always" or (direction == "ge" and w >= t) or (direction == "le" and w <= t)
+
+        fitted = {k: (d, t) for k, (d, t) in table.items() if d != "non-monotone"}
+        block = {k: pt.Entry(d, t, s["id"], "cost" if t is None else feature_of[k]) for k, (d, t) in fitted.items()}
+        drop = _drop_restating(s["row"], s["id"], block, [(f, rule_leads(k, f)) for k in fitted for f, *_ in by[k]])
         print(f"\n    # study {s['id']}")
         for k, (direction, t) in sorted(table.items(), key=lambda kv: str(kv[0])):
-            if direction != "non-monotone":
+            if direction != "non-monotone" and k not in drop:
                 feat = "" if t is None or feature_of[k] == "cost" else f", {feature_of[k]!r}"
                 print(f"    {k!r}: Entry({direction!r}, {t!r}, {s['id']!r}{feat}),")
     return 1 if bad else 0

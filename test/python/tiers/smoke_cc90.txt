@@ -36,9 +36,12 @@ sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_layouts_and_masks[thd-causal
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_thd_physical_origins[head_major-128]
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_multiple_stages[1-br_window--0.125-128]
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_partial_pack_replay[12-128]
-sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[8-dims0-none-False-1-67-0-fp16]
-sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[16-dims1-br_swa-True-3-5-1-bf16]
-sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[32-dims2-band-False-1-65-2-fp16]
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_graph_reference_replay_and_batch_invariance[dtype0-1]
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_graph_reference_replay_and_batch_invariance[dtype1-3]
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_probability_ring_refill
+sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[8-dims0-none-False-1-67-0-4-fp16]
+sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[16-dims1-br_swa-True-3-5-1-4-bf16]
+sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[32-dims2-band-False-1-65-2-4-fp16]
 sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_admission_and_optional_stats
 sdpa/frost/test_sdpa_fwd_split_sm90.py::test_dense_split_partial_initialization[False-False-False-dtype0-dims0]
 sdpa/frost/test_sdpa_fwd_split_sm90.py::test_partial_pack_graph_binding[False-12]

@@ -14,7 +14,7 @@ The ops live in `cudnn.linear_attention.ops` and are PyTorch custom operators wi
 
 ## Support Matrix
 
-Requires an SM100 / SM103 / SM107 GPU (Blackwell data center) and the CuTe DSL runtime the package depends on (`nvidia-cutlass-dsl`, a required dependency except on Windows ARM64; these kernels need 4.7.0 or newer and the engines decline with an error that names the installed version otherwise). On Windows ARM64, the CuTe DSL and TVM-FFI runtime dependencies are excluded from the base installation, so the base install does not enable these kernels there. One linear-attention node per graph.
+Requires an SM100 / SM103 / SM107 GPU (Blackwell data center) and the CuTe DSL runtime the package depends on (`nvidia-cutlass-dsl`, a required dependency except on Windows ARM64; these kernels need 4.8.0 or newer and the engines decline with an error that names the installed version otherwise). On Windows ARM64, the CuTe DSL and TVM-FFI runtime dependencies are excluded from the base installation, so the base install does not enable these kernels there. One linear-attention node per graph.
 
 | | GDN | KDA | GDN-2 | GDP | Mamba-2 |
 |---|---|---|---|---|---|
@@ -35,6 +35,16 @@ Requires an SM100 / SM103 / SM107 GPU (Blackwell data center) and the CuTe DSL r
 
 `T` is the total token count of the packed batch, `N` the number of sequences.
 
+### GDN on Hopper (SM90)
+
+On SM90, `GDN` and `GDN_BWD` run on `gdn_hopper_cuda`, a CUDA engine compiled with NVRTC from the SM90 KDA kernels in their scalar-gate build. It is the default there; `plan_name="gdn_hopper_cuda"` pins it.
+
+- It serves packed THD BF16 `q` / `k` / `v` with equal head counts and `K` = `V` = 128, a log-space FP32 gate, a post-sigmoid FP32 `beta`, and an optional FP32 or BF16 state.
+- The forward runs one chain per (sequence, head), so `batch_invariant` is served with the same kernels.
+- It declines `use_qk_l2norm_in_kernel`, `safe_gate`, `use_beta_sigmoid_in_kernel`, the linear gate domain, `allow_neg_eigval`, `state_checkpoints`, `state_indices`, `overwrite_initial_state`, `output_context` and the summary / context-parallel ports.
+- Of those, `use_qk_l2norm_in_kernel` and a forward `safe_gate` run on the cuTile engine `gdn_cutile`, which needs the `cuda.tile` runtime, CUDA 13.3 or newer and an FP32 state. It also serves FP16 `q` / `k` / `v` and head dims other than 128 (up to 256). The rest have no SM90 engine, and those graphs raise `cudnnGraphNotSupportedError` on SM90.
+- KDA has its own SM90 engines (`kda_hopper_cuda`, then `kda_hopper`, forward only), not described here. GDN-2, GDP and Mamba-2 have no SM90 engine.
+
 ## Layout
 
 All operands use the packed THD layout, where the tokens of every sequence are concatenated with `cu_seqlens` (`[N + 1]`) giving the sequence boundaries. For example, a dense batch of `N` equal-length sequences is `cu_seqlens = [0, T, 2T, ...]`.
@@ -49,7 +59,7 @@ Operands may be strided views, as the engines build their TMA descriptors from t
 - **Checkpoint conventions.** By default row `j` of a sequence of `L` tokens is the state before block `j` (after `j * n` tokens): row 0 is the incoming state, the sequence end is excluded, `ceil(L / n)` rows per sequence and `T // n + N` rows of capacity. With `checkpoint_after_block=True` row `j` is the state after block `j` (after `(j + 1) * n` tokens): the incoming state is never stored, an aligned sequence end is stored and equals `final_state`, `floor(L / n)` rows per sequence (none for a sequence shorter than `n`) and `T // n` rows of capacity. A backward node given after-block rows does not seed from them; it recomputes the series as it does without checkpoints.
 - **batch_invariant.** Each sequence's results are bitwise independent of the batch composition (whole-sequence scheduling; split-K load balancing is disabled).
 - **Clamps and guards.** Mamba-2's `dt` clamp zeroes the gate gradient where active. GDN-2's `beta_guard` is recomputed, not differentiated, in the backward.
-- **Engines.** The FROST engines are the only engines for these nodes and are pure pass-through: `check_support` verifies the kernel-native dtypes and head dims listed above and declines everything else. A plan can be pinned by name through `plan_name` (for example `gdn_frost`, `mamba2_frost`, `mamba2_summary_frost`).
+- **Engines.** On SM100 / SM103 / SM107 the FROST engines serve these nodes and are pure pass-through: `check_support` verifies the kernel-native dtypes and head dims listed above and declines everything else. A plan can be pinned by name through `plan_name` (for example `gdn_frost`, `mamba2_frost`, `mamba2_summary_frost`). On SM90, GDN runs on `gdn_hopper_cuda`, with `gdn_cutile` taking the declined graphs it serves (GDN on Hopper, above), and KDA on `kda_hopper_cuda` / `kda_hopper`.
 - **GDN prefill build switches.** The chunked GDN prefill kernel (`python/cudnn/linear_attention/frost/kernel/gdn_prefill_f16.py`) has four module-level build switches. All four are `False` and no engine sets one: with them off the compiled kernels are the ones without them. Each acts only where the one before it acts. The first three change no word of the output or of a state; `LEVEL_PLAN` returns the uncut plan's bytes, which are not the bytes of the engine's own plan where that plan runs a chain of pieces (see its entry).
   - `STATE_IO_COALESCED`: the fp32 recurrent state moves between global and tensor memory as 8 state rows x 64 bytes per instruction instead of 32 rows x 16 bytes, through a per-warp shared-memory scratch (fp32 states at `V = 128`, no checkpoint rows, outside the chain plan).
   - `TILE_HANDOVER_EARLY`: where a state table seeds the work items, a thread block takes its next work item in front of the current item's final-state store and issues the next seed's loads there, so the seed arrives under the store.
