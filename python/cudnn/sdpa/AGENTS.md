@@ -605,6 +605,9 @@ Backward (d512 stage 2):
 - Head-dimension halves split by two warps contain whole swizzle chunks; check aliased storage phases; keep binder
   dimension admission in sync (`test_sdpa_fwd_d576_sm120.py`).
 - Padded output rows get an explicit zero store after conversion (`test_sdpa_sm80_padding_nan.py`).
+- Dense runtime KV lengths make V padding unread storage; P=0 does not suppress `0 * NaN` in PV. When compute
+  warpgroups share a V tile, clear the tail and synchronize all readers before PV, not each warpgroup apart
+  (`test_sdpa_fwd_d128_sm90_lengths.py`).
 - Split-KV slab offsets use the same 128-byte alignment as `scratch_workspace_bytes`
   (`test_split_workspace_128_byte_alignment`).
 - Splitting a broad engine into explicit implementations preserves each capability subdomain
