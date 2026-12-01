@@ -243,38 +243,41 @@ def extract(boards, out, fp8_facts=()):
             f = _facts_from_captured(raw, cc, sm)
             inference = ckey.startswith('["inf"')
             direction = "bwd" if f.is_backward else "fwd"
-            cells.append(_cell(board, direction, ("inference/" if inference else "training/") + suite, "fp8", f, legs, tensors=False))
+            cells.append(_cell(board, direction, ("inference/" if inference else "training/") + suite, "fp8", f, legs))
         print(board, meta[board], len(cells) - n0, "cells;", missing, "FP8 rows without captured facts", file=sys.stderr)
     json.dump(dict(meta=meta, cells=cells), open(out, "w"))
 
 
 def _tensors(f):
     """The Q / K / V / O operands and sequence-length tensors the harnesses declare: BSHD-physical (THD token-major) Q / O,
-    K / V likewise or, paged, the head-major page pool. Placement and admissibility read their geometry and dtype."""
+    K / V likewise or, paged, the head-major page pool; K / V carry ``kv_dtype`` when it is set (FP8-KV). Placement and
+    admissibility read their geometry and dtype. Captured FP8 graphs record no operands, so they get these too."""
     from types import SimpleNamespace
 
-    def tensor(dims, strides):
-        return SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: f.dtype)
+    def tensor(dims, strides, dtype=f.dtype):
+        return SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
 
-    def bshd(h, s, d):
-        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1))
+    kv_dtype = f.kv_dtype or f.dtype
+
+    def bshd(h, s, d, dtype=f.dtype):
+        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1), dtype)
 
     kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk), o_t=bshd(f.h_q, f.s_q, f.d_v))
     if f.has_paged_kv:
         page = f.page_size
         for name, d in (("k_t", f.d_qk), ("v_t", f.d_v)):
             stride = f.k_t.get_stride() if f.k_t is not None and name == "k_t" else (page * d * f.h_kv, page * d, d, 1)
-            kw[name] = tensor((1, f.h_kv, page, d), tuple(stride))
+            kw[name] = tensor((1, f.h_kv, page, d), tuple(stride), kv_dtype)
         kw.update(paged_k_table_t=SimpleNamespace(), paged_v_table_t=SimpleNamespace(), seq_kv_t=SimpleNamespace())
     else:
-        kw.update(k_t=bshd(f.h_kv, f.s_kv, f.d_qk), v_t=bshd(f.h_kv, f.s_kv, f.d_v))
+        kw.update(k_t=bshd(f.h_kv, f.s_kv, f.d_qk, kv_dtype), v_t=bshd(f.h_kv, f.s_kv, f.d_v, kv_dtype))
     if f.thd or f.padded:
         kw.update(seq_q_t=SimpleNamespace(), seq_kv_t=SimpleNamespace())
     return dataclasses.replace(f, **kw)
 
 
-def _cell(board, direction, suite, phase, f, legs, tensors=True):
-    f = _tensors(f) if tensors else f
+def _cell(board, direction, suite, phase, f, legs):
+    f = _tensors(f)
     return dict(
         board=board,
         dir=direction,
