@@ -1,11 +1,16 @@
 # MegaMoE backend
 
 The private backend provides MXFP8 execution for `cudnn.moe_ep` on Rubin
-SM107 and Blackwell SM100.
+SM107 and Blackwell SM100/SM103.
 
 ## Capability
 
-- Rubin SM107 supports inference and training, including `training_wgrad`.
+- On SM100, SM103 and SM107, `batch_invariant=True` selects the same MXFP8
+  forward arithmetic for rollout and training. Each rank must select the
+  same operand format (E4M3 or E5M2), BF16 combine, static scheduling and
+  a full receive pool. SM103 requires this mode, as does SM100 inference.
+- Rubin SM107 supports inference and training. Both `training_wgrad` and
+  fused Combine–WGrad require E4M3 operands.
 - Rubin SM107 also supports opt-in `training_backward_with_wgrad` with CuTe
   DSL Rubin TMA overrides and a CUDA 13.4 or newer compiler. The fused path
   requires contiguous native weights, `drop_on_overflow=False`, hidden and
@@ -16,7 +21,7 @@ SM107 and Blackwell SM100.
   consume the resulting operands.
 - Rubin SM107 training backward supports epilogue and standalone combine and
   independent rank input deduplication with the baseline and rolling profiles.
-  Blackwell SM100 uses epilogue combine and supports rank deduplication
+  Blackwell uses epilogue combine and supports rank deduplication
   through the DS3 preset. DS3 requires epilogue combine and rank deduplication
   on both architectures.
 - Rank input deduplication requires a full-topology receive pool and fewer

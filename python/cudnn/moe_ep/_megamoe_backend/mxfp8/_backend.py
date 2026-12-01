@@ -15,6 +15,7 @@ import torch.distributed as dist
 from ..._backend import BackendUnavailableError, training_preflight
 from ..._config import ResolvedMoeEpConfig
 from ..._contracts import _ForwardCall
+from ..._types import MoeFormat
 from .._plan import _InferenceRuntimeWorkspaceOwner
 from ._adapter import Mxfp8InputAdapter
 from ._arch import architecture_for, inference_architecture_for
@@ -76,7 +77,7 @@ class Mxfp8Backend:
 
     def _ensure_prepare_context(self) -> tuple[tuple[int, int], int]:
         if self._prepare_context is None:
-            self._prepare_context = prepare_environment(self.device)
+            self._prepare_context = prepare_environment(self.device, batch_invariant=self.resolved_config.public_config.batch_invariant)
         return self._prepare_context
 
     def _mixed_cga_launch_for(self, tuning) -> Mxfp8MixedCgaLaunch | None:
@@ -117,7 +118,7 @@ class Mxfp8Backend:
         if self._prepared_kernel is None:
             try:
                 architecture, launch_cluster_count = self._ensure_prepare_context()
-                inference_architecture_for(architecture)
+                inference_architecture_for(architecture, batch_invariant=self.resolved_config.public_config.batch_invariant)
                 kernel_config = Mxfp8KernelConfig.for_inference(
                     self.resolved_config,
                     launch_cluster_count=launch_cluster_count,
@@ -151,6 +152,9 @@ class Mxfp8Backend:
         capacity = self.resolved_config.receive_capacity
         signature = (
             prepared.config.tuning_signature(),
+            prepared.architecture,
+            public.batch_invariant,
+            public.data_path.operand_format.value,
             capacity.physical_recv_pool_rows,
             capacity.inference_logical_route_capacity,
             capacity.inference_sf_pool_rows,
@@ -300,7 +304,7 @@ class Mxfp8Backend:
                     architecture, launch_cluster_count = self._ensure_prepare_context()
                     forward_tuning = self.resolved_config.public_config.training_forward_tuning
                     # Before the mixed-CGA occupancy query and any allocation, so every rank declines alike.
-                    kernel_architecture = architecture_for(architecture)
+                    kernel_architecture = architecture_for(architecture, batch_invariant=self.resolved_config.public_config.batch_invariant)
                     kernel_architecture.validate_forward_tuning(
                         "training_forward_tuning",
                         forward_tuning,
@@ -344,8 +348,10 @@ class Mxfp8Backend:
                         combine = prepare_combine_wgrad(backward)
                         combine_callable = compile_combine_wgrad_or_get(combine)
                         wgrad_reason = "standalone training_wgrad is unavailable for a fused training instance"
+                    elif forward_kernel_config.operand_format is MoeFormat.MXFP8_E5M2:
+                        wgrad_reason = "MoeEp training WGrad requires MXFP8 E4M3 operands"
                     else:
-                        wgrad_reason = wgrad_unavailable_reason(architecture)
+                        wgrad_reason = wgrad_unavailable_reason(kernel_architecture)
                     if wgrad_reason is None:
                         wgrad = prepare_wgrad(
                             self.resolved_config,
