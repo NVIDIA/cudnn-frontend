@@ -2095,7 +2095,7 @@ def test_sm107_paged_window_entries_follow_the_study():
 def test_sm107_padded_verify_keys_apart_and_d192x128_sink_window_entries_follow_the_study():
     """Study sm107_d192x128_sink_verify_20261118 (Rubin): padded-Q GQA verify (S_q 5-16) keys `verify` and falls back to the prefill
     entry while its own class has none; THD Q keeps `prefill`. Mimo d192 x 128 verify with a window and a sink leads from 2^2 parallel
-    tiles where the row packs the group whole; a group packed in part keys `gqa_partial` and leads up to 2^6.5 tiles."""
+    tiles where the row packs the group whole, dead tail rows included."""
     row = "sdpa_fwd_prefill_sm107"
 
     def v(**over):
@@ -2109,12 +2109,10 @@ def test_sm107_padded_verify_keys_apart_and_d192x128_sink_window_entries_follow_
         assert pt.class_key(row, v(s_kv=kv))[4:9] == ("verify", "paged", "window", True, "gqa")
         assert pt.lookup(row, v(s_kv=kv)) is True and pt.matched_entry(row, v(s_kv=kv)).study == study
         assert pt.lookup(row, v(s_kv=kv, b=1, h_q=16, h_kv=1)) is False  # one parallel tile: under the floor
-        assert pt.class_key(row, v(s_kv=kv, h_q=48))[8] == "gqa_partial"  # group 6 packs 2
-        assert pt.lookup(row, v(s_kv=kv, h_q=48)) is False  # 1024 parallel tiles: past the partial-pack ceiling
-        assert pt.lookup(row, v(s_kv=kv, h_q=48, b=4)) is True
+        assert pt.class_key(row, v(s_kv=kv, h_q=48)) == pt.class_key(row, v(s_kv=kv))  # group 6 packs whole
     assert pt.class_key(row, v(thd=True, max_total_seq_len_q=128 * 8))[4] == "prefill"
-    # a verify graph whose own class has no entry answers from its prefill entry, packed whole or in part
-    for h_q, group in ((64, "gqa"), (48, "gqa_partial")):
+    # a verify graph whose own class has no entry answers from its prefill entry
+    for h_q, group in ((64, "gqa"), (48, "gqa")):
         d128 = v(d_qk=128, d_v=128, h_q=h_q, h_kv=8, window_left=None, has_sink=False)
         assert pt.class_key(row, d128)[4] == "verify" and pt.class_key(row, d128)[8] == group
         fallback = pt._class_entry(pt.class_key(row, d128, verify=False))
@@ -2125,7 +2123,7 @@ def test_sm107_padded_verify_keys_apart_and_d192x128_sink_window_entries_follow_
 @pytest.mark.L0
 def test_sm107_d128_window_verify_entries_follow_the_study():
     """Study sm107_d128_window_mtp_verify_20261118 (Rubin): windowed paged d128 verify the row packs whole leads from 2^10.8 query rows
-    on the KV tile and 2^5.3 parallel tiles off it; partial packs keep the hand rule, and MTP keeps the 91st commit's entries."""
+    on the KV tile and 2^5.3 parallel tiles off it, a whole group with dead tail rows included; MTP keeps the 91st commit's entries."""
     row = "sdpa_fwd_prefill_sm107"
 
     def v(**over):
@@ -2141,7 +2139,7 @@ def test_sm107_d128_window_verify_entries_follow_the_study():
         assert pt.lookup(row, v(s_kv=kv, b=1)) is False  # 2^9 query rows / 2^3 tiles: under both floors
     assert pt.lookup(row, v(b=4)) is True  # 2^11 query rows
     assert pt.lookup(row, v(s_kv=131073, b=8)) is True  # 2^6 tiles
-    assert pt.class_key(row, v(h_q=80))[8] == "gqa_partial" and pt.matched_entry(row, v(h_q=80)) is None
+    assert pt.matched_entry(row, v(h_q=80)).study == study  # group 10 packs whole
     assert pt.matched_entry(row, v(s_q=4)) is None  # MTP on the tile: the SM107 hand rule (sm107_d128_window_mtp_v4_20261118)
     assert pt.matched_entry(row, v(s_q=4, s_kv=131073)).study == "sm107_window_gaps_20261118"
 

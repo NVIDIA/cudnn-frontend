@@ -1188,18 +1188,12 @@ TABLE: Dict[Tuple, Entry] = {
     # generation graph, page 16, padded Q, S_q 5-16, window 128 / 512 + attention sink; 768 train cells at groups 6-16, b 1-128, KV 8k /
     # 128k on and off the tile; 48 holdout cells at fresh head pairs and windows, scored once). Groups the row packs whole lead from 2^2
     # parallel tiles (holdout 0.464 / 0.381): under it, 12-25 us b 1-2 graphs, the study's event timing and the nightly's profiler disagree
-    # past 10% (amendment 2). Partial packs (gqa_partial) lead up to 2^6.5 parallel tiles (0.681 / 0.711).
+    # past 10% (amendment 2). The study's partial packs (2 of 6 heads) have no class now that the body packs every group whole.
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "verify", "paged", "window", True, "gqa", False): Entry(
         "ge", 2.0, "sm107_d192x128_sink_verify_20261118", "tiles"
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "verify", "paged", "window", True, "gqa", True): Entry(
         "ge", 2.0, "sm107_d192x128_sink_verify_20261118", "tiles"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "verify", "paged", "window", True, "gqa_partial", False): Entry(
-        "le", 6.5, "sm107_d192x128_sink_verify_20261118", "tiles"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "verify", "paged", "window", True, "gqa_partial", True): Entry(
-        "le", 6.5, "sm107_d192x128_sink_verify_20261118", "tiles"
     ),
     # study sm107_d128_window_mtp_verify_20261118 (Rubin, cuDNN 9.30.0.8; windowed paged d128 spec-decode verify priced at the 104th
     # commit's split; 1200 train cells at groups 2-16, windows 128-2048; 84 holdout cells at fresh head pairs and windows 256 / 1024, scored
