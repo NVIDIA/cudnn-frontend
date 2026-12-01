@@ -877,6 +877,10 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         rest = (linear % per_split) * cga + (raw % cga)
         return rest, split
 
+    # The batch-invariant class splits by ABSOLUTE chunk (Cfg.BI_CHUNK_TILES tiles): split j walks tiles
+    # [CT*j, CT*j + CT) of the masked range, so a chunk's state never depends on the range the mask left.
+    BI_CHUNK_TILES = int(getattr(CFG, "BI_CHUNK_TILES", 0))
+
     @cute.jit
     def _split_chunk(left, right, split_idx):
         """Cut ``[left, right)`` into SPLIT_KV near-equal chunks.
@@ -888,6 +892,10 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         writes O := 0 / LSE := -inf, exactly the identity of the combine's
         log-sum-exp, so no special case is needed downstream.
         """
+        if cutlass.const_expr(BI_CHUNK_TILES > 0):
+            lo = cute.math.max(left, split_idx * cutlass.Int32(BI_CHUNK_TILES))
+            hi = cute.math.min(right, (split_idx + cutlass.Int32(1)) * cutlass.Int32(BI_CHUNK_TILES))
+            return lo, cute.math.max(lo, hi)
         n_tiles = right - left
         per = n_tiles // cutlass.Int32(SPLIT_KV)
         rem = n_tiles % cutlass.Int32(SPLIT_KV)
@@ -1741,6 +1749,7 @@ def sdpa_operand_tensors(
     n_pages=0,
     o_pack=1,
     table_v_strides=None,
+    stats_planes=1,
 ) -> SdpaOperandTensors:
     """Pointer + stride prologue shared by every SM100 / SM107 prefill host (called while the
     host traces, so the branches below are static).
@@ -1749,7 +1758,8 @@ def sdpa_operand_tensors(
     max_pages*page_size. Strides are the caller's (batch, seq, head) element strides; paged K/V are
     (n_pages, page_size, KH, D) pools with (page, row, head) strides. ``lse_kind``: "dense"
     (B*split_kv, QH, SQ) in ``lse_strides``; "token" (SQ, QH) packed; "head" (1, QH, lse_ext);
-    "padded" (B, QH, lse_ext, 1) in ``lse_strides``. ``lse_ptr`` None compiles the store out."""
+    "padded" (B, QH, lse_ext, 1) in ``lse_strides``. ``lse_ptr`` None compiles the store out. ``stats_planes`` multiplies
+    the dense planes (2: a batch-invariant split's (m, l) slabs)."""
     B, QH, KH, SQ, SKV, _ = problem_size
     q = _bshd(q_ptr, B, SQ, QH, d_qk, q_strides, thd)
     packed_split = thd and split_kv > 1
@@ -1771,7 +1781,7 @@ def sdpa_operand_tensors(
         lse = cute.make_tensor(lse_ptr, cute.make_layout((B, QH, lse_ext, 1), stride=(l0, l1, l2, 1)))
     else:
         l0, l1, l2 = lse_strides
-        lse = cute.make_tensor(lse_ptr, cute.make_layout((split_kv if packed_split else B * split_kv, QH, SQ), stride=(l0, l1, l2)))
+        lse = cute.make_tensor(lse_ptr, cute.make_layout(((split_kv if packed_split else B * split_kv) * stats_planes, QH, SQ), stride=(l0, l1, l2)))
     sinks = _vec(sinks_ptr, QH)
     if thd:
         # [seq_kv(B) | cu_q(B+1) | cu_k(B+1) | remap(B) | live | ctr | unit prefix(B+1)] and (B + 3) O/K/V descriptor slots

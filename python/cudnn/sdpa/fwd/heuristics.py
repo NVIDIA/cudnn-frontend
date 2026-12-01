@@ -4157,36 +4157,48 @@ def _recommend_batch_invariant(kind, facts, offered):
     """Plans of the batch-invariant rows, which alone serve a BATCH_INVARIANT graph.
 
     The class fixes every rounded operation, so each set below computes the same bits: only the placements vary --
-    PackGQA (row-local) and the scheduler order. Short GQA queries lead packed, longer ones unpacked; a causal dense
-    graph leads with its load-balancing order.
+    PackGQA (row-local), the scheduler order and KV_CHUNK_SPLIT. Short GQA queries lead packed, longer ones unpacked; a
+    causal dense graph leads with its load-balancing order; the split placement (one absolute chunk per CTA, then the
+    ordered fixup) leads when the fused grid fills at most half the SMs.
     """
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
+    from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
 
+    # Per class owner: (tile rows, tile keys, the split placement's domain).
+    owners = {
+        _sm90_bi.NAME: (_sm90_bi, 64, 64, _sm90_bi.split_domain),
+        _sm100_bi.NAME: (_sm100_bi, 128, 128, lambda f: True),
+    }
     out = []
     for spec in ENGINE_SPECS:
         engine_id = offered.get(spec.name)
         if engine_id is None or not spec.capabilities.batch_invariant or mismatch(spec.capabilities, facts) is not None:
             continue
+        owner, tile_m, tile_n, split_domain = owners[spec.name]
         packs = [False]
         if facts.h_q > facts.h_kv and not (facts.thd and not facts.has_paged_kv):
             packs = [True, False] if facts.s_q < 64 else [False, True]
         scheds = [SCHED_NATURAL]
         if not facts.thd and (facts.causal or facts.right_band_widening):
             scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
-        # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid fills at most
-        # half the SMs.
-        chunks = _sm90_bi.chunk_count(facts) if _sm90_bi.split_domain(facts) else 1
+        chunks = owner.chunk_count(facts) if split_domain(facts) else 1
         splits = [False]
         if chunks > 1:
-            pack_g = gcd(facts.h_q // facts.h_kv, 64) if packs[0] else 1
-            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // 64)
+            pack_g = gcd(facts.h_q // facts.h_kv, tile_m) if packs[0] else 1
+            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // tile_m)
             splits = [True, False] if 2 * units <= (facts.device_sm_count or 132) else [False, True]
         for split in splits:
             for pack in packs:
                 for sched in scheds:
                     knobs = SdpaFwdKnobs(
-                        sched_policy=sched, tile_m=64, tile_n=64, cga=1, pack_gqa=pack, split_kv=chunks if split else 1, kv_chunk_split=split or None
+                        sched_policy=sched,
+                        tile_m=tile_m,
+                        tile_n=tile_n,
+                        cga=1,
+                        pack_gqa=pack,
+                        split_kv=chunks if split else 1,
+                        kv_chunk_split=split or None,
                     )
                     if mismatch(spec.capabilities, facts, knobs) is None:
                         out.append(PlanConfig(engine_id, knobs))

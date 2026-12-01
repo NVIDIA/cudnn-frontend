@@ -5,8 +5,8 @@
 
 A split plan runs one absolute 512-key chunk per CTA (``kernel.py``, ``bi_split``) and stores the chunk's merged state
 raw: O in FP32, ``ms = M * c`` in the Stats slab and ``L`` in a second slab right after it (``c = scale * log2(e)``). An
-empty chunk stores the init state ``(-inf, 0, 0)``. This pass folds the slots of each row in DESCENDING chunk order, the
-fused walk's order, with the class's merge, then finalizes as the fused kernel does (``kernel.bi_normalize``): the sink
+empty chunk stores the init state ``(-inf, 0, 0)``. This pass folds the slots of each row in the fused walk's chunk order
+(DESCENDING for SM90; ``ascending`` for the SM100 class, ``sm100/d128_f16_single_q/batch_invariant.py``) with the class's merge, then finalizes as the fused kernel does (``kernel.bi_normalize``): the sink
 merge, ``inv = rcp.rn(L)``, ``O * inv + 0`` and the Stats in the plan's base. Every operation is explicitly rounded, so a
 row's bits equal the fused plan's: merging an empty slot is an identity, and ``ms`` carries the scaled maximum losslessly
 (``mul(max(a, b), c) = max(mul(a, c), mul(b, c))`` and ``mul(x, -c) = -mul(x, c)`` under round-to-nearest, ``c > 0``).
@@ -43,6 +43,7 @@ def _fixup_kernel(
     n_splits: cutlass.Int32,
     cols: cutlass.Constexpr[int],
     stats_log2: cutlass.Constexpr[bool],
+    ascending: cutlass.Constexpr[bool] = False,
 ):
     token, head, batch = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
@@ -60,9 +61,9 @@ def _fixup_kernel(
     loaded_o = cutlass.Array(cutlass.Float32, GROUP * cols, alignment=4)
     for group in cutlass.range((n_splits + GROUP - 1) // GROUP, unroll=1):
         for k in cutlass.range_constexpr(GROUP):
-            chunk = n_splits - 1 - group * GROUP - k
+            chunk = group * GROUP + k if cutlass.const_expr(ascending) else n_splits - 1 - group * GROUP - k
             loaded_m[k], loaded_l[k] = neg_inf, zero
-            if chunk >= 0:
+            if (chunk >= 0) & (chunk < n_splits):
                 plane = batch + chunk * b_count
                 loaded_m[k], loaded_l[k] = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
                 for i in cutlass.range_constexpr(cols):
@@ -70,7 +71,7 @@ def _fixup_kernel(
                     if d < d_v:
                         loaded_o[k * cols + i] = o_partial[plane, token, head, d]
         for k in cutlass.range_constexpr(GROUP):
-            if n_splits - 1 - group * GROUP - k >= 0:
+            if group * GROUP + k < n_splits:
                 chunk_m, chunk_l = loaded_m[k], loaded_l[k]
                 top = cute.arch.fmax(big_m, chunk_m)
                 a1, a2 = zero, zero
@@ -142,11 +143,14 @@ def _host_ptr(
     lse_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
     stats_log2: cutlass.Constexpr[bool],
     cols: cutlass.Constexpr[int],
+    ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, None, None, n_splits, cols, stats_log2).launch(grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream)
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, None, None, n_splits, cols, stats_log2, ascending).launch(
+        grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
+    )
 
 
 @cute.jit
@@ -162,12 +166,15 @@ def _host_ptr_sink(
     sinks_ptr: cute.Pointer,
     stats_log2: cutlass.Constexpr[bool],
     cols: cutlass.Constexpr[int],
+    ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((H,), stride=(1,)))
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, None, n_splits, cols, stats_log2).launch(grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream)
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, None, n_splits, cols, stats_log2, ascending).launch(
+        grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
+    )
 
 
 @cute.jit
@@ -184,19 +191,22 @@ def _host_ptr_sink_q_lens(
     q_lens_ptr: cute.Pointer,
     stats_log2: cutlass.Constexpr[bool],
     cols: cutlass.Constexpr[int],
+    ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((H,), stride=(1,)))
     q_lens = cute.make_tensor(q_lens_ptr, cute.make_layout((B,), stride=(1,)))
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, q_lens, n_splits, cols, stats_log2).launch(
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, q_lens, n_splits, cols, stats_log2, ascending).launch(
         grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
     )
 
 
 @lru_cache(maxsize=None)
-def compile_ptr(dtype_o: str, d_v: int, has_lse: bool = False, stats_log2: bool = False, has_sink: bool = False, has_q_lens: bool = False):
+def compile_ptr(
+    dtype_o: str, d_v: int, has_lse: bool = False, stats_log2: bool = False, has_sink: bool = False, has_q_lens: bool = False, ascending: bool = False
+):
     """Compile the fixup's pointer entry for O dtype ``dtype_o`` ("f16" / "bf16") and V width ``d_v``.
 
     The positional frame is the dense split combine's: partial O (FP32), the ``(ms, L)`` slabs, O, optional Stats,
@@ -235,6 +245,7 @@ def compile_ptr(dtype_o: str, d_v: int, has_lse: bool = False, stats_log2: bool 
         *extra,
         bool(stats_log2),
         -(-d_v // THREADS),
+        bool(ascending),
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,

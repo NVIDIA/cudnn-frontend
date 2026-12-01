@@ -995,6 +995,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 stats_log2=bool(api.stats_log2),
                 has_sink=bool(s.has_sink),
                 has_q_lens=s.combine_q_lens,
+                # The fold follows the class's fused walk: SM90 descending, the SM100 class ascending.
+                ascending=type(api).__name__ != "SdpaFwdDslSm90",
             )
             fn = positional_entry(owner)
             if fn is None:

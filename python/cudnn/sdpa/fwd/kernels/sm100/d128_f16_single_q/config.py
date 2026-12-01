@@ -122,6 +122,10 @@ class CfgD128Decode:
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
     RAGGED_Q: int = 0
+    # The batch-invariant class (TemplateParams.batch_invariant): BI = 1, the absolute chunk in tiles, and the exp2 form.
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_E2E: int = 0
 
 
 @dataclass(frozen=True)
@@ -217,6 +221,22 @@ class CfgD64Decode:
     PAGED_KV: int = 0
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_E2E: int = 0
+
+
+def _bi_fields(params: TemplateParams, d: int) -> dict:
+    """The batch-invariant record fields: the class's chunk, its exp2 form for head dim ``d`` and the correction warps'
+    registers for the merged-chunk accumulator they hold (``kernel._bi_merge``)."""
+    if not params.batch_invariant:
+        return {}
+    from .batch_invariant import CHUNK_TILES, e2e_for
+
+    if d not in (64, 128) or params.thd_varlen or params.ragged_q or params.dtype_kv != -1:
+        raise ValueError("single-Q batch-invariant: D64 / D128, dense or padded queries over dense or paged uniform half K/V")
+    # 240 (softmax) + 224 + 40 (the service warps) = 504: the launch's 168 registers x 3 warpgroups.
+    return dict(BI=1, BI_CHUNK_TILES=CHUNK_TILES, BI_E2E=int(e2e_for(d)), CORRECTION_REGS=224)
 
 
 def _d128_smem_bytes(cfg) -> int:
@@ -367,6 +387,7 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         RAGGED_Q=int(params.ragged_q),
+        **_bi_fields(params, d_qk),
     )
     _validate_cfg_d128_decode(cfg)
     return cfg, _tma_iters(cfg)
@@ -475,6 +496,7 @@ def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]
         PACK_G=_pack_g(params, CfgD64Decode.TILE_M, partial=True),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
+        **_bi_fields(params, 64),
     )
     _validate_cfg_d64_decode(cfg)
     return cfg, _tma_iters(cfg)
