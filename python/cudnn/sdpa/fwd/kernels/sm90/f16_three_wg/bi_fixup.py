@@ -84,26 +84,27 @@ def _fixup_kernel(
                     d = tid + i * THREADS
                     if d < d_v:
                         acc[i] = fp_rn.fma(loaded_o[k * cols + i], a2, fp_rn.mul(acc[i], a1))
-    inv, lse2 = zero, neg_inf
-    if cutlass.const_expr(sinks is None):
-        if big_l > zero:
+    # A row with no real key (L = 0) keeps inv = 0 and stores -inf, or the sink logit itself in the plan's base
+    # (kernel.bi_normalize).
+    inv, lse = zero, neg_inf
+    if cutlass.const_expr(sinks is not None):
+        lse = fp_rn.mul(sinks[head], cutlass.Float32(LOG2_E)) if cutlass.const_expr(stats_log2) else sinks[head]
+    if big_l > zero:
+        if cutlass.const_expr(sinks is None):
             inv = fp_rn.rcp(big_l)
             lse2 = fp_rn.add(big_m, fp_rn.lg2(big_l))
-    else:
-        s2 = fp_rn.mul(sinks[head], cutlass.Float32(LOG2_E))
-        sink_top = s2
-        sink_a = zero
-        if big_l > zero:
+        else:
+            s2 = fp_rn.mul(sinks[head], cutlass.Float32(LOG2_E))
             sink_top = cute.arch.fmax(big_m, s2)
             sink_a = fp_rn.ex2(fp_rn.add(big_m, -sink_top))
-        mass = fp_rn.fma(big_l, sink_a, fp_rn.ex2(fp_rn.add(s2, -sink_top)))
-        inv = fp_rn.mul(sink_a, fp_rn.rcp(mass))
-        lse2 = fp_rn.add(sink_top, fp_rn.lg2(mass))
-        if cutlass.const_expr(q_lens is not None):
-            # A padded query row keeps O = 0 and Stats = -inf whatever the sink, as the fused kernel stores it.
-            if token >= q_lens[batch]:
-                inv, lse2 = zero, neg_inf
-    lse = lse2 if cutlass.const_expr(stats_log2) else fp_rn.mul(lse2, cutlass.Float32(LN2))
+            mass = fp_rn.fma(big_l, sink_a, fp_rn.ex2(fp_rn.add(s2, -sink_top)))
+            inv = fp_rn.mul(sink_a, fp_rn.rcp(mass))
+            lse2 = fp_rn.add(sink_top, fp_rn.lg2(mass))
+        lse = lse2 if cutlass.const_expr(stats_log2) else fp_rn.mul(lse2, cutlass.Float32(LN2))
+    if cutlass.const_expr(q_lens is not None):
+        # A padded query row keeps O = 0 and Stats = -inf whatever the sink, as the fused kernel stores it.
+        if token >= q_lens[batch]:
+            inv, lse = zero, neg_inf
     for i in cutlass.range_constexpr(cols):
         d = tid + i * THREADS
         if d < d_v:

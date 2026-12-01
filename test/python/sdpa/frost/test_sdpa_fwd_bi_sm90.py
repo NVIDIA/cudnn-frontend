@@ -107,10 +107,11 @@ class _Run:
         return self.rows()
 
     def rows(self):
+        """A snapshot: the rows are copies, so a later launch into the same buffers cannot change a saved reference."""
         result = {}
         for i, (r, q_lo, kv_len) in enumerate(self.segments):
             for j in range(kv_len - q_lo):
-                result[(r, q_lo + j)] = self.out["row"](i, j)
+                result[(r, q_lo + j)] = tuple(t.clone() for t in self.out["row"](i, j))
         return result
 
 
@@ -469,3 +470,32 @@ def test_every_plan_matches_the_fused_rows(sink_value):
             split_seen |= knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
     assert split_seen
+
+
+@pytest.mark.L0
+def test_keyless_row_stores_the_sink():
+    """A live query with no real key keeps O = +0 and stores the sink logit itself as Stats (natural base), whether the
+    head's sink is disabled (-inf) or finite, as the non-invariant normalizer does; fused and split (the fixup) alike."""
+    dtype, d, b, s_q, s_kv = torch.bfloat16, 128, 2, 5, 1100
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    q = torch.randn(b, H_Q, s_q, d, generator=gen, device="cuda").to(dtype)
+    k = torch.randn(b, H_KV, s_kv, d, generator=gen, device="cuda").to(dtype)
+    v = torch.randn(b, H_KV, s_kv, d, generator=gen, device="cuda").to(dtype)
+    sink = torch.tensor([float("-inf"), 0.9375] * (H_Q // 2), device="cuda").view(1, H_Q, 1, 1)
+    g, vp = _graph(dtype), {}
+    qi, ki, vi, si = (g.tensor_like(x) for x in (q, k, v, sink))
+    vp.update({qi: q, ki: k, vi: v, si: sink})
+    ql, kl = _lengths(g, [s_q, s_q], vp), _lengths(g, [0, s_kv], vp)
+    o, st = g.sdpa(q=qi, k=ki, v=vi, generate_stats=True, attn_scale=1.0 / math.sqrt(d), use_padding_mask=True, seq_len_q=ql, seq_len_kv=kl, sink_token=si)
+    out = {"o": torch.empty_like(q), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
+    o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
+    st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
+    vp[o], vp[st] = out["o"], out["stats"]
+    run = _Run(g, vp, out, [], _plans(g))
+    assert any(run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1 for plan in run.plans)
+    for plan in run.plans:
+        run.launch(plan)
+        assert torch.equal(_bits(out["o"][0]), _bits(torch.zeros_like(out["o"][0]))), "a keyless row's O is +0"
+        expected = sink.view(H_Q, 1).expand(H_Q, s_q)
+        assert torch.equal(_bits(out["stats"][0, :, :, 0]), _bits(expected.contiguous())), "a keyless row's Stats is its sink logit"
+        assert not out["o"][1].isnan().any() and not out["stats"][1].isnan().any()
