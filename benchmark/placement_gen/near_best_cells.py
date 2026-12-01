@@ -7,6 +7,7 @@
     python benchmark/placement_gen/near_best_cells.py verdicts <cells.json> --out verdicts.json   # in the tree under test
     python benchmark/placement_gen/near_best_cells.py study <study.json> [...] --out study_cells.json      # in the tree under test
     python benchmark/placement_gen/near_best_cells.py freeze <cells.json> <board>=<verdicts.json> [...] --studies study_cells.json --out fixture.json.gz
+    python benchmark/placement_gen/near_best_cells.py publish fixture.json.gz --out placement_cells.json.gz --private private_cells.json.gz
 
 ``extract`` reads a nightly run's 16-bit inference rows and training fwd / bwd rows that timed all three legs (``cudnn``
 backend only, ``cudnn_oss`` FROST only, ``cudnn_auto`` default dispatch) and maps each case to graph facts with the
@@ -14,6 +15,8 @@ study adapters in ``gen.py``. ``verdicts`` prints, per cell, which leg the defau
 runs first (``frost`` / ``backend``). ``freeze`` keeps the cells whose verdict at the nightly's own commit reproduces the
 leg the nightly's default measured; a cell that does not is an offline fact gap, not a placement decision. Each kept
 cell prices a FROST verdict at the default's own FROST time when the nightly default ran FROST, else at ``cudnn_oss``.
+``publish`` writes the checked-in fixture: cells of ``PUBLIC_CC`` parts only, without suite (model) names, timings as
+ratios to the cell's faster leg. Every other cell goes to the private file, which stays off the public tree.
 """
 
 from __future__ import annotations
@@ -558,6 +561,31 @@ def freeze(cells_path, verdict_paths, out, studies=None):
     print(len(kept), "kept;", dict(dropped), file=sys.stderr)
 
 
+# Parts whose per-shape kernel timings may ship in the public tree. Add a part only once its timings are cleared.
+PUBLIC_CC = {(8, 0), (9, 0), (10, 0), (10, 3), (12, 0)}
+
+
+def publish(frozen, out, private_out):
+    data = json.load(gzip.open(frozen, "rt"))
+    split = {True: [], False: []}
+    for c in data["cells"]:
+        best = min(c["be"], c["fr"])
+        cell = dict(board=c["board"], dir=c["dir"], train=c["suite"].startswith("training/"), facts=c["facts"])
+        if c["board"] == "study":
+            cell["study"] = c["suite"].removeprefix("study/")
+        cell.update(be=round(c["be"] / best, 4), fr=round(c["fr"] / best, 4), dflt=c["dflt"], plan=c["plan"])
+        split[tuple(c["facts"]["device_cc"]) in PUBLIC_CC].append(cell)
+    for public, path in ((True, out), (False, private_out)):
+        cells = split[public]
+        boards = {c["board"] for c in cells}
+        studies = collections.Counter(c["study"] for c in cells if "study" in c)
+        meta = {b: dict(cc=v["cc"], sm=v["sm"]) for b, v in data["meta"].items() if b in boards}
+        meta["studies"] = {k: dict(sm=v["sm"], cells=studies[k]) for k, v in data["meta"].get("studies", {}).items() if studies[k]}
+        with gzip.open(path, "wt") as fh:
+            json.dump(dict(meta=meta, cells=cells), fh, separators=(",", ":"))
+        print(path, len(cells), "cells", file=sys.stderr)
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -576,11 +604,17 @@ def main():
     z.add_argument("verdicts", nargs="+")
     z.add_argument("--studies", nargs="*", help="study cells from the study command, appended as they are")
     z.add_argument("--out", required=True)
+    pb = sub.add_parser("publish")
+    pb.add_argument("frozen")
+    pb.add_argument("--out", required=True)
+    pb.add_argument("--private", required=True)
     a = p.parse_args()
     if a.cmd == "extract":
         extract(a.boards, a.out, a.fp8_facts)
     elif a.cmd == "study":
         extract_studies(a.studies, a.out)
+    elif a.cmd == "publish":
+        publish(a.frozen, a.out, a.private)
     elif a.cmd == "verdicts":
         verdicts(a.cells, a.out)
     else:

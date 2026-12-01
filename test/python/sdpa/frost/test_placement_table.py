@@ -300,24 +300,29 @@ def test_sm100_dense_split_class_reads_the_planner(cc, sm):
 
 @pytest.mark.L0
 def test_sm107_f16_borrows_the_transferred_studies():
-    """Studies f16_transfer_rubin_20261127 and f16_transfer_rubin_gen*_20261129: a Rubin f16 graph answers from its bf16 twin's entry
-    exactly when that entry's study is in the Rubin f16 transfer and the class is a decode / verify phase; prefill classes keep f16
-    on the hand rules, including a transferred study's prefill classes, unless a verify graph falls back to them."""
+    """Studies f16_transfer_rubin_20261127, f16_transfer_rubin_gen*_20261129 and rubin_f16_prefill_20261127: a Rubin f16 graph answers
+    from its bf16 twin's entry exactly when that entry's study is in the Rubin f16 transfer, a prefill class is not excluded (nonpaged
+    THD at d128 / d192 x 128), and the study lends the graph's phase (the gen studies lend decode / verify only, also where a verify graph
+    falls back to a prefill class); the window-sink, non-causal dense and paged d64 sink studies keep f16 on the hand rules."""
     row = "sdpa_fwd_prefill_sm107"
     base, studies = pt.DTYPE_TRANSFERS[(row, "f16")]
     phases = pt.DTYPE_TRANSFER_PHASES[(row, "f16")]
-    assert base == "bf16" and studies and not any(p.startswith("prefill") for p in phases)
+    excluded = pt.DTYPE_TRANSFER_EXCLUDED[(row, "f16")]
+    assert base == "bf16" and set(phases) <= studies
+    assert not any(p.startswith("prefill") for ps in phases.values() for p in ps)
+    assert {"sm107_thd_prefill_20261111", "sm107_paged_prefill_20261109", "rubin_paged_unpacked_waves_20261128"} <= studies - set(phases)
+    assert not {"sm107_paged_d64_sink_v2_20261117", "sm107_dense_d128_nc_mha_v2_20261117"} & studies
     borrowed = set()
     for key, entry in pt.TABLE.items():
         if key[0] != row or key[2] != "bf16":
             continue
         twin = key[:2] + ("f16",) + key[3:]
         assert twin not in pt.TABLE, key  # f16 answers only through the transfer
-        lends = entry.study in studies and key[4] in phases
+        kept = key[4].startswith("prefill") and (key[3], key[5]) in excluded
+        lends = entry.study in studies and not kept and key[4] in phases.get(entry.study, {key[4]})
         assert (pt._class_entry(twin) is entry) == lends, key
         if key[4] == "prefill":  # a verify graph that falls back to this class borrows it
-            lends = entry.study in studies
-            assert (pt._class_entry(twin, phase="verify") is entry) == lends, key
+            assert (pt._class_entry(twin, phase="verify") is entry) == (entry.study in studies), key
         borrowed |= {entry.study} if lends else set()
     assert borrowed == set(studies)  # every transferred study lends at least one class
 

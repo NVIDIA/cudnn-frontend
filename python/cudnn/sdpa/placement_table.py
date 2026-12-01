@@ -801,18 +801,22 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
         frozenset({"sm120_decode_20261112", "sm120_paged_d128_body_20261117", "sm120_paged_window_decode_20261117"}),
     ),
     # study f16_transfer_rubin_20261127: Rubin f16 paged / dense MTP and decode timed against these studies' bf16 verdicts (208 SMs, a
-    # pre-registered 115-cell holdout): the 53 changed f16 cells ran 0.107 of the measured default, worst 1.031. f16 THD prefill is not
-    # transferred: a borrowed bf16 prefill entry lost 1.78x on an unpacked GQA3 cell.
+    # pre-registered 115-cell holdout): the 53 changed f16 cells ran 0.107 of the measured default, worst 1.031.
     # study f16_transfer_rubin_gen_20261129 (208 SMs): f16 twins of the Rubin nightly's decode and verify rows of three more studies
     # (d512 / D576 q1, d192 x 128 sink verify, d128 window verify), timed against their bf16 verdicts in a pre-registered holdout: the 22
     # changed cells ran 0.262 of the FE default before, worst 0.569. Study f16_transfer_rubin_gen2_20261129 adds sm107_window_gaps_20261118's
     # decode / verify classes (DTYPE_TRANSFER_PHASES): 24 changed cells at 0.195, worst 0.485. Study f16_transfer_rubin_gen3_20261129 adds
-    # the three prefill studies for their MTP / verify answers, verify graphs included where they fall back to a prefill class (the
-    # prefill classes themselves stay on the hand rules): 63 changed cells at 0.068, worst 0.966.
+    # the prefill studies' MTP / verify answers, verify graphs included where they fall back to a prefill class: 63 changed cells at
+    # 0.068, worst 0.966.
+    # study rubin_f16_prefill_20261127: Rubin f16 prefill (paged THD, ragged THD, dense chunks) timed against the bf16 verdicts of the
+    # prefill studies below, except the classes in DTYPE_TRANSFER_EXCLUDED, gated relative to the bf16 twin (S12).
     ("sdpa_fwd_prefill_sm107", "f16"): (
         "bf16",
         frozenset(
             {
+                "dense_d128_split_key_bw_20261123",
+                "rubin_paged_unpacked_bands_20261128",
+                "rubin_paged_unpacked_waves_20261128",
                 "sm107_d128_paged_mtp_unpacked_20261118",
                 "sm107_d128_window_mtp_verify_20261118",
                 "sm107_d192x128_sink_verify_20261118",
@@ -822,6 +826,8 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm107_paged_prefill_20261109",
                 "sm107_paged_wide_gaps_20261118",
                 "sm107_thd_prefill_20261111",
+                "sm107_thd_ragged_gqa_v2_20261122",
+                "sm107_thd_te_prefill_20261122",
                 "sm107_window_gaps_20261118",
             }
         ),
@@ -838,6 +844,15 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
 }
 """A dtype with no study of its own may borrow another dtype's entries on a row, study by study, once a transfer check timed
 those studies' classes in it."""
+
+DTYPE_TRANSFER_EXCLUDED: Dict[Tuple[str, str], FrozenSet[Tuple[Tuple[int, int], str]]] = {
+    # study rubin_f16_prefill_20261127: the borrowed bf16 verdicts lost on Rubin f16 nonpaged THD at d128 / d192 x 128 (long caches past
+    # the measured range of sm107_thd_te_prefill_20261122, and FlashInfer's d128 / d192 x 128 declarations); these keep the hand rules.
+    ("sdpa_fwd_prefill_sm107", "f16"): frozenset(
+        (dims, layout) for dims in ((128, 128), (192, 128)) for layout in ("thd", "thd_ragged", "thd_bounded", "thd_ragged_bounded")
+    ),
+}
+"""(dims, layout) classes whose prefill graphs a transfer leaves to the hand rules although their study is transferred."""
 
 
 _OWN_DTYPE_DENSE_PREFILL: Dict[Tuple[str, Tuple[int, int], str], Tuple[Tuple[int, int], ...]] = {
@@ -870,28 +885,36 @@ def _timed_in_own_dtype(key: Tuple) -> bool:
     return (key[3], key[6], key[8]) not in _OWN_DTYPE_UNTIMED.get(key[:3], ())
 
 
-DTYPE_TRANSFER_PHASES: Dict[Tuple[str, str], FrozenSet[str]] = {
-    # Rubin f16 prefill keeps the hand rules: f16_transfer_rubin_20261127 v2 lost 1.78x on a borrowed bf16 prefill entry.
-    ("sdpa_fwd_prefill_sm107", "f16"): frozenset({"q1", "mtp", "verify"}),
+_RUBIN_F16_DECODE_PHASES = frozenset({"q1", "mtp", "verify"})
+DTYPE_TRANSFER_PHASES: Dict[Tuple[str, str], Dict[str, FrozenSet[str]]] = {
+    # f16_transfer_rubin_gen*_20261129 timed these studies' decode / verify classes only; their prefill classes keep the hand rules.
+    ("sdpa_fwd_prefill_sm107", "f16"): {
+        study: _RUBIN_F16_DECODE_PHASES
+        for study in (
+            "sm107_d128_window_mtp_verify_20261118",
+            "sm107_d192x128_sink_verify_20261118",
+            "sm107_decode_q1_20261112",
+            "sm107_paged_wide_gaps_20261118",
+            "sm107_window_gaps_20261118",
+        )
+    },
 }
-"""The class phases a dtype transfer answers for, where it does not answer for all of them."""
+"""Transferred studies that lend only some class phases (gated on the graph's own phase); a study not listed lends every phase."""
 
 
 def _class_entry(key: Optional[Tuple], phase: Optional[str] = None) -> Optional[Entry]:
     """``phase`` is the graph's own phase when ``key`` is the prefill class a verify graph falls back to: a dtype transfer's phases
     gate on it."""
     entry = _measured_entry(key)
-    phases = None if key is None else DTYPE_TRANSFER_PHASES.get((key[0], key[2]))
-    if (
-        entry is None
-        and key is not None
-        and (key[0], key[2]) in DTYPE_TRANSFERS
-        and not _timed_in_own_dtype(key)
-        and (phases is None or (phase or key[4]) in phases)
-    ):
+    if entry is None and key is not None and (key[0], key[2]) in DTYPE_TRANSFERS and not _timed_in_own_dtype(key):
         base, studies = DTYPE_TRANSFERS[(key[0], key[2])]
         borrowed = _measured_entry(key[:2] + (base,) + key[3:])
-        entry = borrowed if borrowed is not None and borrowed.study in studies else None
+        if borrowed is None or borrowed.study not in studies:
+            return None
+        phases = DTYPE_TRANSFER_PHASES.get((key[0], key[2]), {}).get(borrowed.study)
+        own = phase or key[4]
+        excluded = own.startswith("prefill") and (key[3], key[5]) in DTYPE_TRANSFER_EXCLUDED.get((key[0], key[2]), frozenset())
+        entry = None if excluded or (phases is not None and own not in phases) else borrowed
     return entry
 
 

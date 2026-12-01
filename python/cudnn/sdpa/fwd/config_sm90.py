@@ -35,6 +35,7 @@ SCALE_NEGATIVE = -1
 # extents, with zero-filled loads and clipped stores at head tails. Eight elements
 # satisfy the TMA 16-byte global-stride rule for both half types.
 D_TILE = 512
+MLA_DECODE_SHAPE = (576, 512)
 D_ALIGN = 8
 # Sequence tile geometry shared by the native head widths.
 TILE_M = 64
@@ -425,8 +426,15 @@ def native_d64_mismatch(
     return None
 
 
-def head_dims_mismatch(d_qk, d_v) -> str | None:
+def head_dims_mismatch(
+    d_qk, d_v, *, h_q=0, h_kv=0, s_q=0, page_size=0, thd=False, sink=False, bias=False, causal=False, bottom_right=False, windowed=False
+) -> str | None:
     """Why ``(d_qk, d_v)`` is outside the D envelope, or None; D_QK != D_V is served."""
+    if (d_qk, d_v) == MLA_DECODE_SHAPE and all(isinstance(d, numbers.Integral) for d in (d_qk, d_v)):
+        plain_decode = not (thd or sink or bias or windowed) and (not causal or bottom_right)
+        if h_kv == 1 and h_q in (8, 16, 64, 128) and 1 <= s_q <= 8 and page_size == 64 and plain_decode:
+            return None
+        return "SM90 D576/V512 requires dense Q, page_size=64, H_KV=1, H_Q in (8,16,64,128), S_q <= 8 and unmasked or bottom-right causal decode"
     for value in (d_qk, d_v):
         if isinstance(value, bool) or not isinstance(value, numbers.Integral) or not 0 < value <= D_TILE or value % D_ALIGN:
             return (
@@ -699,8 +707,10 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError("SM90 page_size must be divisible by 8 and divide 64 or be a multiple of 64")
         if params.thd_varlen or not params.seq_kv_lens_present:
             raise ValueError("SM90 paged KV requires dense Q and device KV lengths")
-    if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512):
-        raise ValueError("SM90 head_tile must be 128, 256 or 512")
+    if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512, 576):
+        raise ValueError("SM90 head_tile must be 128, 256, 512 or 576")
+    if params.head_tile == 576 and (flavor != D512_FLAVOR or params.page_size != 64):
+        raise ValueError("SM90 D576 requires the page-64 three-warpgroup kernel")
     if params.bias_fp32 and not params.has_bias:
         raise ValueError(f"{name} bias_fp32 names the dtype of a bias the specialization does not bind")
     if params.has_bias and (params.thd_varlen or params.page_size or params.split_kv != 1 or params.pack_gqa):
