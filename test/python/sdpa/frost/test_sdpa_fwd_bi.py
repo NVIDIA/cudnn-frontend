@@ -27,8 +27,11 @@ _CLASSES = {
 pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100 or SM103")]
 
 BI, THD_Q, EXTRA_DIMS = _CLASSES.get(_SM, (None, False, ()))
-# Head dims whose paged decode is also checked across every plan and batch composition (the swap-AB placement's own width).
-DECODE_PLAN_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
+# Head dims whose paged decode is also checked across every plan and batch composition: the quadrant placement's D64 and
+# the swap-AB placement's own width.
+DECODE_PLAN_DIMS = {100: (64, 256), 103: (64, 256)}.get(_SM, ())
+# The SM100 / SM103 class's quadrant placement (D64 decode-shaped units of at most 32 live rows).
+QUAD = "sdpa_fwd_sm100_bi_quad"
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
 # D256 folds 2048-key chunks: its requests cross them (and the merged-O scratch's merges).
@@ -366,7 +369,7 @@ def test_batch_composition_plans_and_replay():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d", [256])
+@pytest.mark.parametrize("d", [64, 256])
 def test_decode_head_dims_every_plan(d):
     """Paged decode keeps each row's bits across every offered plan (fused and split), batch order, sub-batches and
     duplicates, and stays within the usual tolerance of FP64."""
@@ -375,7 +378,8 @@ def test_decode_head_dims_every_plan(d):
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
-    decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, 2047, 2048, n - 1)] + [(1, 516, 517), (1, 2099, 2100), (2, 63, 64), (3, 0, 1)]
+    steps = [(0, p) for p in (0, 63, 511, 512, 1023, 2047, 2048, n - 1)] + [(1, 516), (1, 2099), (2, 63), (3, 0)]
+    decode = [(r, p, p + 1) for r, p in steps if p < reqs[r][0].shape[0]]
     base = _dense(reqs, decode, d, dtype, page=64)
     reference = base.launch()
     exact = _reference(reqs, d)
@@ -386,8 +390,34 @@ def test_decode_head_dims_every_plan(d):
         split_seen |= base.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
         _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
     assert split_seen
+    if d == 64:
+        assert any(base.g.get_plan_name_at_index(plan).startswith(QUAD) for plan in base.plans)
     for order in (decode[::-1], decode[5:6], decode + decode[:3]):
         _assert_rows_equal(reference, _dense(reqs, order, d, dtype, page=64).launch(), f"segments {order}")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [64, None], ids=["paged", "dense"])
+def test_d64_quadrant_placement_stores_the_single_q_rows(page):
+    """The quadrant placement stores the single-Q placement's rows bit for bit -- one- and four-token steps, fused and
+    split, packed or not -- and a packed unit past 32 live rows is not offered it."""
+    if _SM not in (100, 103):
+        pytest.skip("the quadrant placement is the SM100 / SM103 class's")
+    dtype, d = torch.bfloat16, 64
+    reqs = _problem(dtype, d)
+    n = reqs[0][0].shape[0]
+    run = _dense(reqs, [(0, n - 4, n), (1, 513, 517), (2, 60, 64), (3, 0, 1), (0, 511, 512)], d, dtype, page=page)
+    names = {plan: run.g.get_plan_name_at_index(plan) for plan in run.plans}
+    single = [plan for plan, name in names.items() if name.startswith(BI + "[")]
+    assert single and any(name.startswith(QUAD) for name in names.values()), names
+    reference = run.launch(single[0])
+    for plan, name in names.items():
+        _assert_rows_equal(reference, run.launch(plan), f"plan {name}")
+    # Nine tokens of a four-head group are 36 packed rows.
+    wide = _dense(reqs, [(0, n - 9, n)], d, dtype, page=page)
+    for plan in wide.plans:
+        name = wide.g.get_plan_name_at_index(plan)
+        assert not (name.startswith(QUAD) and "PACK_GQA=1" in name), name
 
 
 @pytest.mark.L0

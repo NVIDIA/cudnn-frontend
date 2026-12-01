@@ -128,6 +128,7 @@ from .kernels.sm100.d128_fp8_swap_ab import contract as _small_fp8_swap_ab
 from .kernels.sm100.d192_f16_multi_q import contract as _d192_half_multi_q
 from .kernels.sm100.d128_f16_single_q import contract as _half_single_q
 from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi_owner
+from .kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_bi_quad_owner
 from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap_owner
 from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
@@ -2640,7 +2641,16 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             if facts.batch_invariant
             else "a batch-invariant row serves only graphs that request the BATCH_INVARIANT numerical note"
         )
-    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner, _sm100_bi_lookahead_owner):
+    for owner in (
+        _sm90_d64_owner,
+        _sm90_three_wg_owner,
+        _sm90_d128_owner,
+        _sm90_bi_owner,
+        _sm100_bi_owner,
+        _sm100_bi_quad_owner,
+        _sm100_bi_swap_owner,
+        _sm100_bi_lookahead_owner,
+    ):
         if capabilities.implementation == owner.NAME:
             reason = owner.mismatch(facts, knobs)
             if reason is not None:
@@ -3447,7 +3457,28 @@ def _sm100_d192_half_specs():
         partial(_sm100_bi_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
         packed_hn_stats_override=single_q_host.PACKED_HN_STATS_OVERRIDE,
     )
-    return specs + (bi_spec,)
+    # The class's quadrant placement on the same body: exact D64, dense or padded queries, at most 32 live rows per unit;
+    # _sm100_bi_quad_owner.mismatch holds the rest.
+    quad_shapes = frozenset({(64, 64)})
+    bi_quad = replace(
+        bi,
+        implementation=_sm100_bi_quad_owner.NAME,
+        d_shapes=quad_shapes,
+        paged_d_shapes=quad_shapes,
+        split_d_shapes=quad_shapes,
+        pack_gqa_d_shapes=quad_shapes,
+        pack_gqa_partial_d_shapes=frozenset(),  # whole groups that divide 32 rows
+        thd=False,
+        thd_padded_stats=False,
+        thd_pack_gqa_d_shapes=frozenset(),
+    )
+    bi_quad_spec = EngineSpec(
+        _sm100_bi_quad_owner.NAME,
+        bi_quad,
+        partial(_sm100_bi_quad_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
+        packed_hn_stats_override=single_q_host.PACKED_HN_STATS_OVERRIDE,
+    )
+    return specs + (bi_spec, bi_quad_spec)
 
 
 def _resolve_sm100_multi_q_geometry(facts, knobs, *, d_flavor):
