@@ -1044,37 +1044,19 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     # study sm100_paged_d64_d256_prefill_20261111 (full-power B200, cuDNN 9.24.0.43; FlashInfer's paged cudnn path, recorded facts;
     # bf16 HND page 16/64, GQA 2-16, causal: D64 / D256 b 1-16, Q 8-1024, KV 2k-64k on and off the 128-key tile, plus D64 short
-    # KV 128-1536, b 32-128 and Q 1024-8192; 752 train cells). ``gqa_split`` is the row's packed split (#2471); D256 unsplit
-    # keeps sm100_d256_paged_context_20261030's entries above.
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (256, 256), "prefill", "paged", "causal_br", False, "gqa_split", False): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
-    ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (256, 256), "prefill", "paged", "causal_br", False, "gqa_split", True): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
-    ),
+    # KV 128-1536, b 32-128 and Q 1024-8192; 752 train cells). Its ``gqa_split`` classes (the row's packed split, #2471) keep no
+    # entry: the hand rule's split arm leads exactly those graphs. D256 unsplit keeps sm100_d256_paged_context_20261030's entries above.
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
         "le", 11.5, "sm100_paged_d64_d256_prefill_20261111", "kv"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
         "le", 12.026, "sm100_paged_d64_d256_prefill_20261111", "kv"
     ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_split", False): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
-    ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "gqa_split", True): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
-    ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill_short_q", "paged", "causal_br", False, "gqa", False): Entry(
         "ge", 7.5, "sm100_paged_d64_d256_prefill_20261111", "kv"
     ),
     ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill_short_q", "paged", "causal_br", False, "gqa", True): Entry(
         "ge", 8.219, "sm100_paged_d64_d256_prefill_20261111", "kv"
-    ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill_short_q", "paged", "causal_br", False, "gqa_split", False): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
-    ),
-    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (64, 64), "prefill_short_q", "paged", "causal_br", False, "gqa_split", True): Entry(
-        "always", None, "sm100_paged_d64_d256_prefill_20261111"
     ),
     # study sm100_paged_unpacked_short_q_20261128 (cuDNN 9.24.0.43; the inference harness's paged context graph, bf16 THD causal d128
     # that the row runs unpacked and unsplit: MHA and groups 2 / 3 / 5 / 6 / 7, S_q 16-192, b 1-64, 2049-131072 keys, pages 16 / 64).
