@@ -2282,6 +2282,9 @@ def _part_host(
     ).launch(grid=((nsq_cap + 7) // 8, 1, 1), block=(256, 1, 1), stream=stream)
 
 
+KEY_GROUPS = QB // 4  # 16-byte groups of a key's query bits
+
+
 @cute.kernel
 def qsa_bwd_index_scan_kernel(
     g_window_count: cute.Tensor,
@@ -2392,7 +2395,7 @@ def qsa_bwd_index_fill_kernel(
     g_sparse_count: cute.Tensor,
     g_sparse_blocks: cute.Tensor,
     g_sparse_pass_offsets: cute.Tensor,
-    g_key_slot_offsets: cute.Tensor,
+    g_key_group_base: cute.Tensor,
     g_key_query_bits: cute.Tensor,
     g_sparse_block_slots: cute.Tensor,
     g_slot_queries: cute.Tensor,
@@ -2407,7 +2410,7 @@ def qsa_bwd_index_fill_kernel(
     j = bid * 8 + tidx // 32
     p_sparse_blocks = g_sparse_blocks.iterator.raw_ptr()
     p_sparse_pass_offsets = g_sparse_pass_offsets.iterator.raw_ptr()
-    p_key_slot_offsets = g_key_slot_offsets.iterator.raw_ptr()
+    p_key_group_base = g_key_group_base.iterator.raw_ptr()
     p_key_query_bits = g_key_query_bits.iterator.raw_ptr()
     p_sparse_block_slots = g_sparse_block_slots.iterator.raw_ptr()
     p_slot_queries = g_slot_queries.iterator.raw_ptr()
@@ -2419,18 +2422,17 @@ def qsa_bwd_index_fill_kernel(
         tot = (p_sparse_pass_offsets + (j * POS + NP)).load()
         for L in cutlass.range(lane, tot, 32, unroll=1):
             key = kb + (p_sparse_blocks + (j * PART_W + L)).load()
-            row = p_key_query_bits + key * QB
-            pos = (p_key_slot_offsets + key).load()
-            for w4 in cutlass.range(0, jw // 4 + 1, unroll=1):
-                bits = (row + w4 * 4).load(count=4, alignment=16)
-                for e in cutlass.range_constexpr(4):
-                    word = w4 * 4 + e
-                    mask = I32(-1)
-                    if word == jw:
-                        mask = below
-                    if word > jw:
-                        mask = I32(0)
-                    pos = pos + cute.arch.popc(bits[e] & mask)
+            w4 = jw // 4
+            pos = (p_key_group_base + (key * KEY_GROUPS + w4)).load()
+            bits = (p_key_query_bits + (key * QB + w4 * 4)).load(count=4, alignment=16)
+            for e in cutlass.range_constexpr(4):
+                word = w4 * 4 + e
+                mask = I32(-1)
+                if word == jw:
+                    mask = below
+                if word > jw:
+                    mask = I32(0)
+                pos = pos + cute.arch.popc(bits[e] & mask)
             (p_sparse_block_slots + (j * PART_W + L)).store(pos)
             (p_slot_queries + pos).store(qi)
 
@@ -2444,7 +2446,7 @@ def _fill_host(
     sparse_count: cute.Tensor,
     sparse_blocks: cute.Tensor,
     sparse_pass_offsets: cute.Tensor,
-    key_slot_offsets: cute.Tensor,
+    key_group_base: cute.Tensor,
     key_query_bits: cute.Tensor,
     sparse_block_slots: cute.Tensor,
     slot_queries: cute.Tensor,
@@ -2454,7 +2456,7 @@ def _fill_host(
     stream: cuda_driver.CUstream,
 ):
     qsa_bwd_index_fill_kernel(
-        sparse_queries, sparse_count, sparse_blocks, sparse_pass_offsets, key_slot_offsets, key_query_bits, sparse_block_slots, slot_queries, NP, KR
+        sparse_queries, sparse_count, sparse_blocks, sparse_pass_offsets, key_group_base, key_query_bits, sparse_block_slots, slot_queries, NP, KR
     ).launch(grid=((nsq_cap + 7) // 8, 1, 1), block=(256, 1, 1), stream=stream)
 
 
