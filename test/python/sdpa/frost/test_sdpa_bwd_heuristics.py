@@ -465,9 +465,9 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
         ("fp8", (10, 3), dict(d_qk=64, d_v=64, causal=False, s_q=4000, s_kv=4000), True),
         ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, window_left=127, s_q=4000, s_kv=4000), True),
         ("mxfp8", (10, 3), dict(h_kv=1, causal=False, s_q=4000, s_kv=4000), False),  # mask-free GQA MXFP8
-        ("mxfp8", (10, 3), dict(h_kv=1, causal=False, deterministic=True, s_q=4000, s_kv=4000), True),
-        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, h_kv=1, causal=False, s_q=4000, s_kv=4000), False),
-        ("mxfp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1, causal=False, s_q=4000, s_kv=4000), True),
+        ("mxfp8", (10, 0), dict(h_kv=1, causal=False, deterministic=True, s_q=4000, s_kv=4000), False),
+        ("mxfp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1, causal=False, s_q=4000, s_kv=4000), False),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, h_kv=1, s_q=4000, s_kv=4000), True),  # causal GQA D64
         ("mxfp8", (10, 0), dict(window_left=127, s_q=4000, s_kv=4000), False),  # not timed
         ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, deterministic=True, s_q=4000, s_kv=4000), False),  # not timed
         ("fp8", (10, 0), dict(s_q=4000, s_kv=3968), False),  # unequal lengths

@@ -200,15 +200,12 @@ def _sm100_quantized_leads(facts) -> bool:
 def _sm100_quantized_off_tile_leads(facts, gqa: bool) -> bool:
     """Classes of the quantized box's graphs that lead only when S is not a multiple of 128 (study
     sm100_fp8_bwd_offtile_20261201): the backend's partial last key tile costs it more than FROST. Every timed class leads
-    except mask-free GQA with MXFP8 at D64 on cc 10.0 and at D128 on cc 10.3 (deterministic D128 leads there). Untimed:
-    a window at D128 without GQA, and deterministic D64 without a window."""
+    except mask-free GQA with MXFP8. Untimed: a window at D128 without GQA, and deterministic D64 without a window."""
     if facts.window_left is not None:
         return facts.d_qk == 64
     if facts.deterministic and facts.d_qk == 64:
         return False
-    if facts.is_mxfp8 and gqa and not facts.causal:
-        return facts.d_qk == 128 if facts.device_cc == (10, 0) else facts.d_qk == 64 or facts.deterministic
-    return True
+    return not (facts.is_mxfp8 and gqa and not facts.causal)
 
 
 def _lifted(spec: EngineSpec, facts) -> bool:
