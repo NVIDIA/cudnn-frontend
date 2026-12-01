@@ -189,7 +189,7 @@ class SdpaDenseBinder {
                                : "native dense binding requires a supported half attention head dimension pair");
         fp32_partial_ = flag("fp32_partial");
         // A batch-invariant split: FP32 partials on the O port itself and a Stats region of two slabs (ms, L).
-        bi_split_      = flag("bi_split");
+        bi_split_      = py::hasattr(spec, "bi_split") && flag("bi_split");
         ragged_        = flag("ragged");
         ragged_q_lens_ = py::hasattr(spec, "ragged_q_lens") ? integer("ragged_q_lens") : 0;
         if (ragged_q_lens_ < 0 || ragged_q_lens_ > 2 || (ragged_q_lens_ && !ragged_))
