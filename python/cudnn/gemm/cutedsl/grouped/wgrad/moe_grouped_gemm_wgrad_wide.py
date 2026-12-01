@@ -105,6 +105,26 @@ class MoEGroupedGemmWgradWideBF16Kernel:
             assumed_align=4,
         )
 
+    def _check_scheduler_counter(self, scheduler_counter) -> bool:
+        """Trace time: whether the call claims from a caller's ``scheduler_counter``."""
+        if scheduler_counter is None:
+            return False
+        if not self.atomic_counter_claim:
+            raise ValueError("scheduler_counter requires atomic_counter_claim")
+        if scheduler_counter.element_type != cutlass.Int32:
+            raise ValueError("scheduler_counter must be int32")
+        elements = cute.size(scheduler_counter.shape)
+        if cute.is_static(elements) and elements != 1:
+            raise ValueError("scheduler_counter must have one element")
+        return True
+
+    @cute.jit
+    def _claim_counter_ptr(self, workspace_ptr, scheduler_counter_ptr):
+        """The counter the clusters claim from: the caller's, else the workspace's."""
+        if cutlass.const_expr(scheduler_counter_ptr is not None):
+            return scheduler_counter_ptr
+        return self._get_sched_counter_ptr(workspace_ptr)
+
     # ------------------------------------------------------------------
 
     def _create_tiled_mma(self):
@@ -167,7 +187,9 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
         out_single_expert: Optional[cute.Tensor] = None,  # MoEGroupedGemmWgradBF16Kernel's discrete-only argument
+        scheduler_counter: Optional[cute.Tensor] = None,  # (1,) int32 claim counter the caller resets
     ):
+        caller_counter = self._check_scheduler_counter(scheduler_counter)
         assert out_single_expert is None, "dense output only"
         c1 = cutlass.Int32(1)
         c0 = cutlass.Int32(0)
@@ -227,8 +249,9 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         fallback = make_variant(self.fallback_cluster_mn) if cutlass.const_expr(self.fallback_cluster_mn is not None) else preferred
         grid = MoESchedulerParams.get_grid_shape(preferred[4], max_active_clusters)
 
-        # No per-expert descriptors: a helper launch only resets the atomic-counter-claim counter.
-        if cutlass.const_expr(self.atomic_counter_claim):
+        # No per-expert descriptors: a helper launch only resets the atomic-counter-claim counter. A caller's
+        # scheduler_counter is never reset here: launches sharing it split one tile list.
+        if cutlass.const_expr(self.atomic_counter_claim and not caller_counter):
             self.counter_reset_kernel(workspace.iterator).launch(
                 grid=(1, 1, 1),
                 block=(1, 1, 1),
@@ -252,6 +275,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
             self.b_smem_layout_staged,
             self.c_smem_layout_staged,
             self.epi_tile,
+            scheduler_counter.iterator if cutlass.const_expr(scheduler_counter is not None) else None,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -311,6 +335,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         b_smem_layout_staged: cute.ComposedLayout,
         c_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
+        scheduler_counter_ptr=None,
     ):
         """Run the body traced for the cluster shape this CTA was launched with (preferred or fallback)."""
         if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
@@ -324,6 +349,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
             b_smem_layout_staged,
             c_smem_layout_staged,
             epi_tile,
+            scheduler_counter_ptr,
         )
         preferred = self.preferred_cluster_mn
         if cutlass.const_expr(self.fallback_cluster_mn is None):
@@ -366,6 +392,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         b_smem_layout_staged: cute.ComposedLayout,
         c_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
+        scheduler_counter_ptr=None,
     ):
         # TMA multicast fan-out: A is shared along N work units and B along M CTA pairs.
         num_mcast_ctas_a = cluster_shape_mn[1]
@@ -442,7 +469,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
             offs,
             cute.arch.block_idx(),
             cute.arch.grid_dim(),
-            counter_ptr=self._get_sched_counter_ptr(workspace_ptr) if cutlass.const_expr(self.atomic_counter_claim) else None,
+            counter_ptr=self._claim_counter_ptr(workspace_ptr, scheduler_counter_ptr) if cutlass.const_expr(self.atomic_counter_claim) else None,
             sched_storage=sched_storage,
         )
         scheduler.internal_init()
