@@ -10624,3 +10624,29 @@ LD_LIBRARY_PATH=<cudnn 9.28.0.38 lib>:$LD_LIBRARY_PATH CUBLAS_WORKSPACE_CONFIG=:
 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 python -m pytest sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py -m L0 -q -rs
 ```
+
+## Paged per-tensor FP8 D64/D128/D256 forward — SM107 and SM120, 2026-11-30 (UTC)
+
+`test_sdpa_fp8_d512_paged_determinism.py::test_fp8_paged_replay_and_batch_invariance`
+adds five arch-neutral cases (no CGA pin): D64 page 16 split 4 E4M3/BF16 NHD,
+D128 page 16 unsplit E4M3/E4M3 HND, D128 page 128 split 2 E5M2/FP16 NHD,
+D192x192 page 16 split 2 E4M3/BF16 HND (D256 envelope on SM107, native tile on
+SM120), D256 page 8 unsplit E5M2/E5M2 NHD. Each checks fixed-input replay with
+fresh buffers and side-stream work, and batch isolation (reordered, duplicated,
+changed neighbors, a 129-row arrangement). The SM107 and SM120 entries run them
+as `TestNativeSmallMidFp8Paged` and `TestFp8GeneralPaged`. No goldens were
+recorded (the baseline key is the runtime; these hosts are not CI's).
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| cc 10.7 | torch 2.14.1+cu130, CuTe DSL 4.8.0 | 5 passed |
+| RTX PRO 6000 Blackwell Server (cc 12.0) | same | 5 passed |
+| cc 10.0 | same | 5 passed (with the 12 paged FP8 reference cases) |
+
+From `test/python`:
+
+```bash
+python -m pytest sdpa/frost/test_sdpa_fp8_sm107.py::TestNativeSmallMidFp8Paged -m L0 -k replay_and_batch -v
+python -m pytest sdpa/frost/test_sdpa_fwd_fp8_sm120.py::TestFp8GeneralPaged -m L0 -k replay_and_batch -v
+python -m pytest sdpa/frost/test_sdpa_fp8_d512_paged_determinism.py::test_fp8_paged_replay_and_batch_invariance -m L0
+```
