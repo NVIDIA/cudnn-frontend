@@ -142,6 +142,21 @@ convert_to_cudnn_data_type(const DLDataType& dtype) {
                     return cudnn_frontend::DataType_t::BOOLEAN;
             }
             break;
+        case DLDataTypeCode::kDLFloat8_e4m3fn:
+            if (dtype.bits == 8 && dtype.lanes == 1) {
+                return cudnn_frontend::DataType_t::FP8_E4M3;
+            }
+            break;
+        case DLDataTypeCode::kDLFloat8_e5m2:
+            if (dtype.bits == 8 && dtype.lanes == 1) {
+                return cudnn_frontend::DataType_t::FP8_E5M2;
+            }
+            break;
+        case DLDataTypeCode::kDLFloat8_e8m0fnu:
+            if (dtype.bits == 8 && dtype.lanes == 1) {
+                return cudnn_frontend::DataType_t::FP8_E8M0;
+            }
+            break;
     }
     return cudnn_frontend::DataType_t::NOT_SET;
 }
@@ -808,6 +823,22 @@ PyGraph::execute(std::unordered_map<int64_t, std::intptr_t> var_pack,
     return;
 }
 
+py::dict
+PyGraph::get_variant_pack_scalar_defaults() {
+    py::dict result;
+    for (auto const& [uid, scalar] : graph->get_variant_pack_scalar_defaults()) {
+        std::visit(
+            [&](auto const& value) {
+                using T            = std::decay_t<decltype(value)>;
+                constexpr int code = std::is_integral_v<T> ? 0 : (std::is_same_v<T, nv_bfloat16> ? 4 : 2);
+                result[py::int_(uid)] =
+                    py::make_tuple(code, sizeof(T) * 8, py::bytes(reinterpret_cast<char const*>(&value), sizeof(T)));
+            },
+            scalar);
+    }
+    return result;
+}
+
 void
 PyGraph::prepare_variant_pack_template() {
     auto status = graph->prepare_variant_pack_template();
@@ -828,6 +859,14 @@ PyGraph::check_workspace_capacity(std::intptr_t workspace,
     if (*workspace_bytes < 0) throw py::value_error("workspace byte capacity must be nonnegative");
     int64_t required = 0;
     error_t status;
+#if (CUDNN_VERSION < 92300)
+    // The override-aware workspace query needs the cuDNN 9.23 headers. A build against older
+    // headers sizes the workspace from the plan alone and does not read these arguments.
+    CUDNN_FRONTEND_UNUSED(exec_handle);
+    CUDNN_FRONTEND_UNUSED(override_uids);
+    CUDNN_FRONTEND_UNUSED(override_shapes);
+    CUDNN_FRONTEND_UNUSED(override_strides);
+#endif
 #if (CUDNN_VERSION >= 92300)
     if (!override_uids.empty() && cudnn_frontend::detail::get_backend_version() >= 92300) {
         status =
@@ -1549,6 +1588,7 @@ init_pygraph_submodule(py::module_& m) {
              py::arg("workspace_bytes")  = std::nullopt)
         .def("_prepare_variant_pack_template", &PyGraph::prepare_variant_pack_template)
         .def("_get_variant_pack_uids_sorted", &PyGraph::get_variant_pack_uids_sorted)
+        .def("_get_variant_pack_scalar_defaults", &PyGraph::get_variant_pack_scalar_defaults)
         .def("_execute_with_raw_ptrs",
              &PyGraph::execute_with_raw_ptrs,
              py::arg("user_ptrs_array"),

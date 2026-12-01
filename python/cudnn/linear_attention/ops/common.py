@@ -132,6 +132,58 @@ def execute_graph(graph, variant_pack, workspace, handle, context=None):
     graph.execute(variant_pack, workspace=workspace, handle=handle, context=context)
 
 
+try:
+    EAGER_PROBES = (
+        torch.autograd._profiler_enabled,
+        torch._C._is_tracing,
+        torch._C._len_torch_dispatch_stack,
+        torch._C._len_torch_function_stack,
+        torch._C._functorch.peek_interpreter_stack,
+    )
+except AttributeError:
+    EAGER_PROBES = None
+
+
+def eager_dispatch(args) -> bool:
+    """Whether a call may bypass its custom op: eager, plain tensors, and no torch function or
+    dispatch mode or functorch transform or ``torch.jit.trace`` or autograd profiler that has to see the op.  The custom op's
+    own dispatch costs more host time than the op's Python (its autograd wrapper re-reads the op's schema once per
+    argument).  A trace records the dispatcher's ops, so without the custom op it would keep the allocations and
+    miss the kernels; a profile names its ranges after the ops (``cudnn::<op>_fwd`` / ``_bwd``).  The queries are private
+    to torch (``EAGER_PROBES``); on a torch without them every call takes the custom op."""
+    if EAGER_PROBES is None:
+        return False
+    profiling, tracing, dispatch_modes, function_modes, functorch_level = EAGER_PROBES
+    return (
+        not torch.compiler.is_compiling()
+        and not profiling()
+        and not tracing()
+        and dispatch_modes() == 0
+        and function_modes() == 0
+        and functorch_level() is None
+        and all(type(a) in (torch.Tensor, torch.nn.Parameter) for a in args if isinstance(a, torch.Tensor))
+    )
+
+
+def eager_backward(grads) -> bool:
+    """Whether the backward of an eager forward may call its body: no graph of the backward is being built, and the
+    conditions of :func:`eager_dispatch` hold now.  A trace, mode or transform can start between the forward and its
+    backward, and has to see the backward's op as it would the forward's."""
+    return not torch.is_grad_enabled() and eager_dispatch(grads)
+
+
+def summary_dispatch(op, body, *args, **kwargs):
+    """A summary op's call: ``op``, or its ``body`` directly where the call may bypass the custom op
+    (:func:`eager_dispatch`).  A summary's outputs are non-differentiable, so the op adds no autograd formula; the body
+    runs without grad, as it does under the op."""
+    if not eager_dispatch((*args, *kwargs.values())):
+        return op(*args, **kwargs)
+    if torch.is_grad_enabled():
+        with torch.no_grad():
+            return body(*args, **kwargs)
+    return body(*args, **kwargs)
+
+
 def torch_dtype_to_cudnn(dtype: torch.dtype):
     """Map a PyTorch dtype to a cuDNN data_type enum."""
     return TORCH_DTYPE_TO_CUDNN[dtype]

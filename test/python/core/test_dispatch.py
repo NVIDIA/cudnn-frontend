@@ -194,6 +194,23 @@ def test_uid_map_plan_rejects_runtime_overrides_before_execute(monkeypatch, over
     assert _marked(result)
 
 
+def test_python_plan_without_context_rejects_one(monkeypatch):
+    """A context passed to a plan that reports none raises instead of being dropped."""
+    g = pygraph()
+    eng = StubEngine()
+    _offer(monkeypatch, eng)
+    C = g.matmul(torch.randn(2, 3, 4), torch.randn(2, 4, 5), name="mm")
+    c = torch.zeros(2, 3, 5)
+    _pin(g, "stub")
+    g.build_plans()
+    assert g.get_context_size() == 0
+    with pytest.raises(ValueError, match="context"):
+        g.execute({C: c}, context=torch.empty(16, dtype=torch.uint8))
+    assert not eng.seen
+    g.execute({C: c})
+    assert _marked(c)
+
+
 def test_variant_pack_plan_receives_runtime_overrides(monkeypatch):
     """The legacy guard must preserve the normalized-plan execution contract."""
     from unittest.mock import Mock
@@ -286,6 +303,46 @@ def test_select_plan_survives_build_and_execute(monkeypatch):
     assert g.selected_engine.name == "b"
     g.execute({C: torch.empty(2, 2)})  # implicit build() must preserve the pin
     assert EngB.ran == 1 and EngA.ran == 0
+
+
+class _RejectingLowering:
+    """A lowered C++ graph whose backend validate() rejects; every call is recorded."""
+
+    def __init__(self, calls):
+        self.calls = calls
+
+    def validate(self):
+        self.calls.append("validate")
+        raise RuntimeError("backend rejected the descriptor")
+
+    def build_operation_graph(self):
+        self.calls.append("build_operation_graph")
+
+    def key(self, *args, **kwargs):
+        self.calls.append("key")
+        return 0
+
+    def serialize(self, *args, **kwargs):
+        self.calls.append("serialize")
+        return b""
+
+
+@pytest.mark.parametrize("call", ["key", "serialize"])
+def test_a_rejected_lowering_is_not_reused(monkeypatch, call):
+    """A python-native validator accepted the graph, so the backend's rejection
+    surfaces at the first on-demand lowering; the next call lowers again and
+    raises again instead of reading the rejected descriptor."""
+    g = pygraph()
+    _offer(monkeypatch, StubEngine())
+    g.matmul(torch.randn(2, 3, 4), torch.randn(2, 4, 5), name="mm")
+    calls = []
+    monkeypatch.setattr(g, "_python_native_validator", lambda: lambda graph: True)
+    monkeypatch.setattr(g, "_lower_to_cpp", lambda: _RejectingLowering(calls))
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="rejected"):
+            getattr(g, call)()
+        assert g._lowered_graph is None
+    assert calls == ["validate", "validate"]
 
 
 def test_unexpected_engine_exception_propagates(monkeypatch):
@@ -424,7 +481,7 @@ def test_indexed_execution_keeps_each_callers_plan(monkeypatch):
     first_entered, second_entered, first_finished = (threading.Event() for _ in range(3))
     local = threading.local()
 
-    def stream(handle):
+    def stream(handle, device=None):
         if local.first:
             first_entered.set()
             assert second_entered.wait(10)
@@ -1801,6 +1858,104 @@ def test_build_all_does_not_reuse_a_selection_above_the_workspace_cap(monkeypatc
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="over the 16 limit"):
         g.build_plans(cudnn.build_plan_policy.ALL)
     assert not g._is_built
+
+
+def _device_of_bytes(monkeypatch, total):
+    """Every GPU reports ``total`` bytes of memory (the cap a plan's workspace must fit without a caller's limit)."""
+    from types import SimpleNamespace
+
+    from cudnn import _pygraph
+
+    monkeypatch.setattr(_pygraph.pygraph, "_python_plan_device", staticmethod(lambda handle: 0))
+    monkeypatch.setattr(_pygraph, "device_info", lambda ordinal: SimpleNamespace(total_memory=total))
+
+
+@pytest.mark.parametrize("limit", [None, 1 << 20])
+def test_a_plan_needing_more_than_the_device_holds_is_skipped(monkeypatch, limit):
+    """With no deselect_workspace_greater_than(), the cap is the GPU's memory: no allocation exceeds it, so the walk skips a
+    plan over it and builds the next entry. A caller's limit replaces the cap, even one above the device's memory."""
+    from cudnn.engines.base import PlanConfig
+
+    class Hungry(StubEngine):
+        name = "hungry"
+        engine_id = _FAKE + 71
+
+        def build_plan(self, graph, plan, ctx=None):
+            built = super().build_plan(graph, plan, ctx)
+            built.get_workspace_size = lambda: 4096
+            return built
+
+    _device_of_bytes(monkeypatch, 1024)
+    _ranking(monkeypatch, lambda graph, engines, backend_plans, modes=None: [PlanConfig(e.engine_id, None) for e in engines])
+    g = pygraph()
+    _offer(monkeypatch, Hungry(), StubEngine())
+    g.matmul(torch.randn(2, 3), torch.randn(3, 2))
+    g._lowered_graph = _FakeBackend()
+    g._lowered_graph.deselect_workspace_greater_than = lambda limit: None
+    g._cpp_plans_created = g._cpp_bog_done = True
+    if limit is not None:
+        g.deselect_workspace_greater_than(limit)
+    g.build()
+    assert g.selected_engine.name == ("stub" if limit is None else "hungry")
+
+
+def test_a_cached_plan_is_capped_by_the_gpu_it_was_built_for(monkeypatch):
+    """A rebuild reuses a compiled plan on the GPU it was built for, so a smaller GPU made current since does not reject it; a
+    caller's limit still applies."""
+    from types import SimpleNamespace
+
+    import cudnn
+    from cudnn import _pygraph
+
+    class Hungry(StubEngine):
+        name = "hungry"
+        engine_id = _FAKE + 72
+
+        def build_plan(self, graph, plan, ctx=None):
+            built = super().build_plan(graph, plan, ctx)
+            built.get_workspace_size = lambda: 4096
+            return built
+
+    current = [0]
+    monkeypatch.setattr(_pygraph.pygraph, "_python_plan_device", staticmethod(lambda handle: current[0]))
+    monkeypatch.setattr(_pygraph, "device_info", lambda ordinal: SimpleNamespace(total_memory={0: 8192, 1: 1024}[ordinal]))
+    g = pygraph()
+    _offer(monkeypatch, Hungry())
+    g.matmul(torch.randn(2, 3), torch.randn(3, 2))
+    g.create_execution_plans()
+    idx = _index_of(g, "hungry")
+    g.build_plan_at_index(idx)
+    current[0] = 1
+    g.build_plan_at_index(idx)
+    assert g._plan_devices[idx] == 0
+    g.deselect_workspace_greater_than(4095)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="over the 4095 limit"):
+        g.build_plan_at_index(idx)
+
+
+def test_the_device_cap_reaches_the_backend_graph(monkeypatch):
+    """The lowered C++ graph gets the same cap, so the backend's own plan walk skips a plan the GPU cannot hold."""
+
+    class Lowered(_FakeBackend):
+        def validate(self):
+            pass
+
+        def build_operation_graph(self):
+            pass
+
+        def deselect_workspace_greater_than(self, limit):
+            self.calls.append(("workspace cap", limit))
+
+    _device_of_bytes(monkeypatch, 1024)
+    g = pygraph()
+    g.matmul(torch.randn(2, 3), torch.randn(3, 2))
+    lowered = Lowered()
+    monkeypatch.setattr(g, "_lower_to_cpp", lambda: lowered)
+    monkeypatch.setattr(g, "_sync_ir_shapes_from_backend", lambda: None)
+    g._lower_backend_graph()
+    assert lowered.calls == [("workspace cap", 1024)]
+    g.deselect_workspace_greater_than(1 << 40)  # the caller's limit replaces it
+    assert lowered.calls[-1] == ("workspace cap", 1 << 40)
 
 
 @pytest.mark.parametrize("pin_python", [False, True])

@@ -135,3 +135,14 @@ def test_replay_batch_and_golden(d512_mx, monkeypatch, dtype):
             torch.cuda.set_sync_debug_mode("default")
     assert_bitwise(snapshot(sources), before, "inputs preserved")
     assert_golden("sdpa_d512_mxfp8_bwd_" + str(dtype).split(".")[-1], before, baseline)
+
+
+def test_default_planning_serves_d512(d512_mx, monkeypatch):
+    """Flag unset, nothing pinned: the backend has no MXFP8 D512 backward, so the walk reaches the trailing D512 owner and its
+    gradients pass the reference."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("the backend's D512 quantized backward coverage was checked on cc 10.0 / 10.3")
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    run = d512_mx._run(d=512, sq=129, skv=257, hq=2, hkv=1, out_dt=torch.bfloat16, causal=True, left_bound=127, pin=False)
+    engine = run.graph.selected_engine
+    assert engine is not None and engine.name == "sdpa_bwd_d512_mxfp8", engine

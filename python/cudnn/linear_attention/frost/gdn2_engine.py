@@ -11,9 +11,10 @@ import math
 from operator import itemgetter
 
 import cudnn
-from cudnn.engines.base import BaseEngine, CompiledPlan
+from cudnn import cpp_launcher
+from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 
-from cudnn.frost.device import build_device, current_device, multiprocessor_count
+from cudnn.frost.device import current_device, multiprocessor_count
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
 from ..graph_analyzer import analyze
 from . import kda_engine
@@ -120,10 +121,7 @@ class Gdn2FrostEngine(BaseEngine):
             raise NotImplementedError("Gdn2FrostEngine: initial_state and final_state dtypes must match")
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
-        handle = ctx.handle if ctx is not None else None
-        device = handle.device.ordinal if hasattr(handle, "device") else None
-        with build_device(device):
-            return FrostLaPlan(build_gdn2(graph))
+        return FrostLaPlan(build_gdn2(graph))
 
 
 class CompiledGdn2:
@@ -565,10 +563,11 @@ class CompiledGdn2:
             carved = workspace.carve(self.carve)
             context_views = context.carve(self.context.carve) if self.has_context else ()
             merged = (*views, *carved, *context_views, None)
-            self.chain_launch(
+            cpp_launcher.launch(
+                self.chain_launch,
                 *self.chain_scalars,
                 *self.chain_buffers(merged),
-                self.stream_type(int(stream or 0)),
+                self.stream_type(require_stream(stream, type(self).__name__)),
                 None,
                 *self.chain_lead(merged),
                 merged[self.index_state_wave_counts],
@@ -587,7 +586,7 @@ class CompiledGdn2:
         state_checkpoints = views[self.index_state_checkpoints] if self.index_state_checkpoints is not None else None
         a_log = views[self.index_a_log] if self.index_a_log is not None else None
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
         context_region = self.context.regions(context) if self.has_context else {}
         if self.output_piece_transitions:
@@ -1341,7 +1340,7 @@ class CompiledGdn2Bwd:
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
         d_a_log = views[self.index_d_a_log] if self.index_d_a_log is not None else None
         d_dt_bias = views[self.index_d_dt_bias] if self.index_d_dt_bias is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
 
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
         context_region = self.context.regions(context) if self.has_context else {}
@@ -1649,6 +1648,9 @@ class Gdn2SummaryFrostEngine(BaseEngine):
             raise NotImplementedError(f"Gdn2SummaryFrostEngine: v head dim must be 64 or 128, got {facts.d_v}")
         if facts.gate_channels != facts.d_qk:
             raise NotImplementedError(f"Gdn2SummaryFrostEngine: g must carry d_qk = {facts.d_qk} channels, got {facts.gate_channels}")
+        checkpoint = facts.checkpoint_every_n_tokens
+        if checkpoint and checkpoint % 16 != 0:
+            raise NotImplementedError(f"Gdn2SummaryFrostEngine: checkpoint_every_n_tokens must be a positive multiple of 16 (got {checkpoint})")
         if facts.beta_guard and not facts.use_qk_l2norm:
             raise NotImplementedError("Gdn2SummaryFrostEngine: beta_guard requires use_qk_l2norm (the sensor is defined on the normalized key)")
         if facts.io_dtype is not None:
@@ -1658,10 +1660,7 @@ class Gdn2SummaryFrostEngine(BaseEngine):
         summary_support_gates("Gdn2SummaryFrostEngine", facts, graph)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
-        handle = ctx.handle if ctx is not None else None
-        device = handle.device.ordinal if hasattr(handle, "device") else None
-        with build_device(device):
-            return FrostLaPlan(build_gdn2_summary(graph))
+        return FrostLaPlan(build_gdn2_summary(graph))
 
 
 class CompiledGdn2Summary:
@@ -1879,7 +1878,7 @@ class CompiledGdn2Summary:
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
         final_state = views[self.index_final_state]
         transition = views[self.index_transition] if self.index_transition is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
 
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
         if self.chain:
@@ -2225,7 +2224,7 @@ class CompiledGdn2SummaryBwd:
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
         dstate0 = views[self.index_d_initial_state]
         transition = views[self.index_transition] if self.index_transition is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
 
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
         context_region = self.context.regions(context) if self.has_context else {}

@@ -524,10 +524,10 @@ def fill_word_strided_async(ptr: int, shape, strides, elem_bytes: int, word: int
     apply_fill_plan(ptr, plan, word, stream)
 
 
-# The CuTe primitives these engines lower through landed in 4.7.0; older DSLs
-# fail during codegen with errors that name a missing attribute rather than the
-# version, so the check belongs where an engine can still decline.
-CUTEDSL_MIN_VERSION = (4, 7, 0)
+# Matches the pyproject floor. Older DSLs fail during codegen with errors that
+# name a missing attribute rather than the version, so the check belongs where
+# an engine can still decline.
+CUTEDSL_MIN_VERSION = (4, 8, 0)
 
 _RELEASE_INT = _re.compile(r"^(\d+)")  # leading integer of one version component ("2rc1" -> 2)
 
@@ -604,31 +604,44 @@ def cutedsl_too_old(version, floor=CUTEDSL_MIN_VERSION):
     return tuple(parts) < tuple(floor)
 
 
-@lru_cache(maxsize=1)
-def _cutedsl_has_sm107():
-    # Only the SM107 support check imports the DSL. A public version alone
+# The parts whose kernels compile for a family-specific target a DSL build may lack.
+_ARCH_TARGETS = {(10, 7): "sm_107a", (11, 0): "sm_110a"}
+
+
+@lru_cache(maxsize=None)
+def _cutedsl_has_target(name):
+    # Only these support checks import the DSL. A public version alone
     # cannot identify target support in the differently numbered internal builds.
     from cutlass.base_dsl import Arch
 
-    return hasattr(Arch, "sm_107a")
+    return hasattr(Arch, name)
+
+
+def _cutedsl_has_sm107():
+    return _cutedsl_has_target("sm_107a")
+
+
+def _cutedsl_has_sm110():
+    return _cutedsl_has_target("sm_110a")
 
 
 def cutedsl_arch_requirement_error(device_cc):
     """Reject a DSL without the target architecture before kernel compilation.
 
     The TARGET half of the public probe :func:`cudnn.frost.cutedsl_runtime_available`: cc 10.7 needs a DSL whose
-    ``Arch`` knows ``sm_107a`` (the public 4.8.0 wheel is the first), so the floor is 4.7.0 everywhere and 4.8.0 on
-    cc 10.7. A part below cc 8.0 has no target in any CuTe DSL (its ``Arch`` starts at ``sm_80``; compiling for a
+    ``Arch`` knows ``sm_107a``; a build at the version floor can still lack it (an internal RC, a future part). A part below cc 8.0 has no target in any CuTe DSL (its ``Arch`` starts at ``sm_80``; compiling for a
     Turing part raises ``KeyError: 'sm_75'`` inside the DSL), so it is refused without importing the DSL. None when
     the target is present; otherwise the message names the part or the installed DSL."""
     if device_cc is not None and tuple(device_cc) < (8, 0):
         major, minor = device_cc
         return f"the CuTe DSL has no target below SM80 (its Arch starts at sm_80); found cc {major}.{minor}"
-    if device_cc != (10, 7) or _cutedsl_has_sm107():
+    target = None if device_cc is None else _ARCH_TARGETS.get(tuple(device_cc))
+    if target is None or (_cutedsl_has_sm107() if target == "sm_107a" else _cutedsl_has_sm110()):
         return None
     _, version = cutedsl_state()
     found = "unknown version" if version is None else " ".join(version)
-    return f"SM107 requires a CuTe DSL build supporting sm_107a; found {found} without that target"
+    major, minor = device_cc
+    return f"SM{major}{minor} requires a CuTe DSL build supporting {target}; found {found} without that target"
 
 
 def cutedsl_primitives_error(what):
