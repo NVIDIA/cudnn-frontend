@@ -443,14 +443,18 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
 def test_d192_fp8_pair_is_the_first_trailing_fallback(monkeypatch, cc):
     """FP8 D192/V128 backward keeps the backend first; behind it the shared pair (20613) precedes cc 10.7's native body (20605)."""
     from cudnn.engines.heuristics import is_backend_block, is_last_resort
+    from cudnn.engines.manifest import MANIFEST
     from cudnn.sdpa.bwd import heuristics
 
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd").offered_ids()
     facts = _facts(
         device_cc=cc, d_qk=192, d_v=128, h_q=8, h_kv=8, s_q=4096, s_kv=4096, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3, is_fp8=True
     )
-    tags = ["backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else p.engine_id for p in heuristics.propose("A", facts, _OFFERED)]
+    tags = ["backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else p.engine_id for p in heuristics.propose("A", facts, offered)]
     assert tags[:3] == ["backend", "last_resort", 20613], tags
+    if cc == (10, 7):
+        assert 20605 in tags[3:], tags
 
 
 def test_trail_only_rows_rank_behind_the_backend(monkeypatch):
