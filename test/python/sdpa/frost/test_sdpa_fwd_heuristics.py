@@ -2286,16 +2286,16 @@ def _sm107_paged_thd_facts(**over):
         (dict(has_sink=False), 1),
         (dict(h_kv=4), 1),
         (dict(b=24, h_kv=4, s_q=8), 2),
-        (dict(dtype=cudnn.data_type.HALF), 2),
+        (dict(dtype=cudnn.data_type.HALF), 1),
         (dict(page_size=128), 1),
     ],
-    ids=["b128_64_8_q4_sink", "q1_sink", "q8_sink", "sink_free", "gqa16_b128", "gqa16_b24_one_wave", "f16_keeps_cga2", "page128"],
+    ids=["b128_64_8_q4_sink", "q1_sink", "q8_sink", "sink_free", "gqa16_b128", "gqa16_b24_one_wave", "f16_follows_bf16", "page128"],
 )
 def test_sm107_paged_thd_sink_sets_pack_and_order_like_their_sink_free_twins(sm107_metadata_target, over, cga):
     """The cc 10.7 paged THD plan ordering measured with and without an attention sink (issue #1472's paged table): the
     first proposal packs the group (GQA 8 and 16 alike), walks the live tiles LPT, and takes the two-slab cga1 tile where
     the wave rule prefers it (b128: 1024 / 512 units over 216 SMs) -- cga2 where one wave fits either way (b24 64/4: 96
-    units) or outside the measured bf16 family (f16).  A sink changes none of that (the sink cells ranked like their
+    units); f16 follows bf16 (rubin_f16_prefill_20261127).  A sink changes none of that (the sink cells ranked like their
     sink-free twins), and every proposed set stays admissible."""
     from cudnn.sdpa.fwd.heuristics import _prefer_thd_pack_gqa, _sm107_paged_half
 
