@@ -946,6 +946,8 @@ def place(spec, facts, knobs=None) -> str:
 
     from .kernels.sm120.d512_f16_paired.contract import NAME as SM120_D512_PAIRED, LEGACY_ROW as SM120_LEGACY_ROW
 
+    if _sm107_divisor_lead(spec, facts):
+        return LEAD
     # Studies for an explicit implementation take precedence over inherited
     # placement, including a measured TRAIL and non-default legal variants.
     measured = placement_table.lookup(spec.name, facts)
@@ -1099,10 +1101,8 @@ def place(spec, facts, knobs=None) -> str:
         # a shallow copy, as dataclasses.replace re-runs every field's init.
         facts = copy.copy(facts)
         object.__setattr__(facts, "bottom_right", True)
-    if spec.name == "sdpa_fwd_prefill_sm107":
-        previous = placement_table.divisor_pack_key(spec.name, facts)
-        if previous is not None and _sm107_verdict(spec.capabilities, facts, previous) == LEAD:
-            return LEAD
+    if _sm107_divisor_lead(spec, facts):
+        return LEAD
     measured = placement_table.lookup(spec.name, facts)
     if measured is not None:
         return LEAD if measured else TRAIL
@@ -1235,6 +1235,15 @@ def _sm107_paged_gqa_prefill(facts) -> bool:
     )
     square = facts.s_q == facts.s_kv and 768 <= facts.s_q <= 8192
     return chunk or square
+
+
+def _sm107_divisor_lead(spec, facts) -> bool:
+    """Whether the Rubin row leads ``facts`` from the class its group had before the row packed it whole: a group that does not
+    divide the tile keeps the FROST answers that class measured (placement_table.divisor_pack_key)."""
+    from cudnn.sdpa import placement_table
+
+    previous = placement_table.divisor_pack_key(spec.name, facts)
+    return previous is not None and _sm107_verdict(spec.capabilities, facts, previous) == LEAD
 
 
 def _sm107_verdict(caps: Capabilities, facts, key) -> str:
