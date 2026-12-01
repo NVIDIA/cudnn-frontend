@@ -54,12 +54,13 @@ classes' entries nor count as unmeasured. The SM100 d256 body is deterministic b
 the backend's deterministic engine, which a study times separately."""
 
 
-def _unmeasured(facts, row: Optional[str] = None) -> bool:
-    """Features no study sweeps: such a graph keeps the hand-written rules."""
+def _unmeasured(facts, row: Optional[str] = None, *, bias_measured: bool = False) -> bool:
+    """Features no study sweeps: such a graph keeps the hand-written rules. ``bias_measured`` asks about every feature but
+    an additive bias, for a hand rule that measured biased graphs itself (``placement._sm90_bias_lead``)."""
     return bool(
         getattr(facts, "is_fp8", False)
         or getattr(facts, "is_mxfp8", False)
-        or facts.has_bias
+        or (facts.has_bias and not bias_measured)
         or facts.has_dropout
         or getattr(facts, "has_score_mod", False)
         or getattr(facts, "has_alibi", False)
