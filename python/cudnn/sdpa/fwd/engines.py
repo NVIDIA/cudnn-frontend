@@ -3600,15 +3600,15 @@ def _sm100_d256_specs():
         # (d256_f16_swap_ab.contract.cluster_reduce_decline, read by mismatch()).
         cluster_reduces=frozenset({False, True}),
     )
-    # The swap-AB decode placement of the SM100 batch-invariant class: exact D128 over paged K/V, dense queries, at most
-    # eight live rows; _sm100_bi_swap_owner.mismatch holds the rest.
-    d128 = frozenset({(128, 128)})
+    # The swap-AB decode placement of the SM100 batch-invariant class: exact D64 / D128 (both on the 128-wide envelope) over
+    # paged K/V, dense queries, at most eight live rows; _sm100_bi_swap_owner.mismatch holds the rest.
+    bi_shapes = frozenset({(64, 64), (128, 128)})
     bi_swap = replace(
         swap_ab,
         implementation=_sm100_bi_swap_owner.NAME,
-        d_shapes=d128,
-        paged_d_shapes=d128,
-        split_d_shapes=d128,
+        d_shapes=bi_shapes,
+        paged_d_shapes=bi_shapes,
+        split_d_shapes=bi_shapes,
         tile_ms=frozenset({16}),
         cluster_reduces=frozenset({False}),
         zero_scale=False,  # the class needs a positive scale

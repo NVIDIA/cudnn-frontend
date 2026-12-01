@@ -5,8 +5,9 @@
 
 The same class as ``d128_f16_single_q/batch_invariant.py`` (the same rows, bit for bit), computed with keys on the MMA
 M axis and at most eight live query rows on N, so a decode step exponentiates and merges only its live rows. Served for
-exact D128 over paged K/V with dense queries and at most eight live rows per unit; fused, or one absolute chunk per CTA
-(``KV_CHUNK_SPLIT``) with the ordered fixup.
+exact D64 and D128 over paged K/V with dense queries and at most eight live rows per unit, both on the body's 128-wide head
+envelope (zero K-steps leave the D64 class's scores unchanged); fused, or one absolute chunk per CTA (``KV_CHUNK_SPLIT``)
+with the ordered fixup.
 """
 
 from dataclasses import dataclass, replace
@@ -37,8 +38,8 @@ def mismatch(facts, knobs):
         return "serves only graphs that request the BATCH_INVARIANT numerical note"
     if not _class.in_domain(facts):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
-    if (facts.d_qk, facts.d_v) != (128, 128):
-        return "the batch-invariant swap-AB placement serves exact D128"
+    if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128)):
+        return "the batch-invariant swap-AB placement serves exact D64 and D128"
     if facts.thd or not facts.has_paged_kv:
         return "the batch-invariant swap-AB placement serves dense queries over paged K/V"
     if facts.softmax_precision is not None:

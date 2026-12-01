@@ -994,8 +994,9 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
         params = replace(params, single_q_head_dim=192)
         filename = _SM100_DECODE_KERNEL_FILE
         tag = f"sdpa_fwd_sm100_{tag}_single_q"
-    elif flavor == (128, 128) and getattr(params, "decode_q_tile", 0):
-        # Native D128 geometry and live-column softmax in the swap-AB body.
+    elif (flavor == (128, 128) or getattr(params, "batch_invariant", 0)) and getattr(params, "decode_q_tile", 0):
+        # Native D128 geometry and live-column softmax in the swap-AB body (the batch-invariant class's D64 decode rides
+        # the same 128-wide envelope).
         filename = _SM100_DECODE_KERNEL_FILES[(256, 256)]
         tag = f"sdpa_fwd_sm100_decode_{tag}"
     elif getattr(params, "decode_tile", False) or (flavor == _SM100_DECODE_FLAVOR and params.cta_mma == 1 and (not params.thd_varlen or params.split_kv > 1)):
