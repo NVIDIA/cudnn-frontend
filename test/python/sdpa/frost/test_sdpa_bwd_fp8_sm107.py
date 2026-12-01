@@ -713,6 +713,7 @@ def _run_fp8(
     attn_scale=None,
     d_v=None,
     record=None,
+    pin=True,
 ):
     """Quantize unit-normal operands per tensor, run the oracle (forward for O / Stats, then backward with the oracle's
     Stats injected -- the kernel recomputes P from the forward's exact LSE), build the graph with the contract's twelve
@@ -722,7 +723,7 @@ def _run_fp8(
     reading a dS tile the main kernel skipped lands NaN in an output (``check`` asserts finite first).  ``left`` without
     ``causal`` is a sliding window alone.  ``attn_scale`` (None = 1/sqrt(d)) declares an EXPLICIT scale on the graph and the
     oracle alike -- 0.0 included, a valid scale the adapter must preserve.  ``d_v`` (None = ``_D``) is the value head
-    dimension of V / O / dO / dV for the rectangular rows."""
+    dimension of V / O / dO / dV for the rectangular rows.  ``pin=False`` takes the default walk instead of pinning ``_ENGINE``."""
     from sdpa.fp8_ref import compute_ref, compute_ref_backward
     from sdpa.helpers import get_fp8_descale_factor, get_fp8_scale_factor
     from sdpa.ref_cache import cached_reference  # a node-local DISK cache of oracle outputs; off unless CUDNN_TEST_REF_CACHE names a dir
@@ -837,7 +838,8 @@ def _run_fp8(
     g.build_operation_graph()
     if record is None:
         g.create_execution_plans([cudnn.heur_mode.A])
-        select_engine(g, _ENGINE)
+        if pin:
+            select_engine(g, _ENGINE)
     else:
         g.create_execution_plan(*record)
         g.select_plan(0)
