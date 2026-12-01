@@ -47,7 +47,14 @@ STUDY_CLASS_GEOMEAN_BOUND = 1.10  # study cells cluster at their entry's thresho
 CELL_BOUND = 1.25
 STALE_BOUND = 0.02  # fraction of cells whose FROST plan may have moved before the fixture must be regenerated
 L0_STRIDE = 20  # L0 runs every 20th cell of each class (at least one per class); L1 runs them all
-_SIG = (("SPLIT_KV", "split_kv"), ("TILE_M", "tile_m"), ("TILE_N", "tile_n"), ("PACK_GQA", "pack_gqa"), ("TILE_CGA_M", "cga"))
+_SIG = (
+    ("SPLIT_KV", "split_kv"),
+    ("TILE_M", "tile_m"),
+    ("TILE_N", "tile_n"),
+    ("PACK_GQA", "pack_gqa"),
+    ("TILE_CGA_M", "cga"),
+    ("SCHED_POLICY", "sched_policy"),
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -164,6 +171,12 @@ def _default_dispatch(monkeypatch):
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
 
 
+def _pooled(selected, report):
+    """Geomean regret over every priced cell; a stale cell carries no regret and no weight."""
+    n = {k: len(selected[k]) - len(stale) for k, (_, _, _, stale) in report.items()}
+    return math.exp(sum(math.log(g) * n[k] for k, (g, _, _, _) in report.items()) / max(1, sum(n.values())))
+
+
 def _check(level):
     selected = _selected(level)
     report = score(selected)
@@ -178,8 +191,7 @@ def _check(level):
     bad_cells = {k: over for k, (_, _, over, _) in report.items() if over}
     assert not bad_cells, f"cells above max({CELL_BOUND}, recorded default regret): {bad_cells}"
     if level == "L0":  # a class's sample is too thin for its own geomean; the pooled one stands in
-        n = {k: len(v) for k, v in selected.items()}
-        pooled = math.exp(sum(math.log(g) * n[k] for k, (g, _, _, _) in report.items()) / sum(n.values()))
+        pooled = _pooled(selected, report)
         assert pooled <= CLASS_GEOMEAN_BOUND, f"pooled geomean regret {pooled:.4f} above {CLASS_GEOMEAN_BOUND}"
     else:
         bound = {k: STUDY_CLASS_GEOMEAN_BOUND if k[0].startswith("study") else CLASS_GEOMEAN_BOUND for k in report}
@@ -218,3 +230,19 @@ def test_a_moved_frost_plan_is_stale_not_priced():
     assert all(len(stale) == 1 and not over for (_, _, over, stale) in moved.values())
     kept = {k: [dict(c, plan="another_engine[SPLIT_KV=3]") for c in v] for k, v in by_class.items()}
     assert all(not stale for (*_, stale) in score(kept, leg=lambda facts, direction: ("frost", "another_engine[SPLIT_KV=3]")).values())
+
+
+@pytest.mark.L0
+def test_a_frost_plan_that_moves_only_its_scheduler_is_stale():
+    cell = next(c for c in _fixture()["cells"] if "SCHED_POLICY=" in (c["plan"] or ""))
+    name, _, knobs = cell["plan"].partition("[")
+    moved = ";".join(f"SCHED_POLICY={int(v) + 1}" if k == "SCHED_POLICY" else f"{k}={v}" for k, v in (x.split("=") for x in knobs.rstrip("]").split(";")))
+    _, _, over, stale = score({"c": [cell]}, leg=lambda facts, direction: ("frost", f"{name}[{moved}]"))["c"]
+    assert len(stale) == 1 and not over
+
+
+@pytest.mark.L0
+def test_stale_cells_carry_no_weight_in_the_pooled_geomean():
+    selected = {"priced": [None] * 98, "stale": [None] * 2}
+    report = {"priced": (1.051, 1.051, [], []), "stale": (1.0, 1.0, [], [None, None])}
+    assert _pooled(selected, report) == pytest.approx(1.051)
