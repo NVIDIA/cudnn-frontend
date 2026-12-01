@@ -304,7 +304,7 @@ class GroupedGemmWgradBlockScaledAPI(APIBase):
             )
 
         self._check_rubin_quantization_support()
-        self._check_dtype(self.offsets_desc, torch.int32, "sample_offsets", extra_error_msg="sample_offsets must be int32")
+        self._check_dtype(self.offsets_desc, [torch.int32, torch.int64], "sample_offsets", extra_error_msg="sample_offsets must be int32 or int64")
         self._check_dtype(
             self.wgrad_dtype, [torch.bfloat16, torch.float16, torch.float32], "wgrad_dtype", extra_error_msg="wgrad_dtype must be bfloat16, float16, or float32"
         )

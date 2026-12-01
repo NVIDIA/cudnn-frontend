@@ -1488,7 +1488,7 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
 
-        total_token = padded_offsets[self.expert_cnt - 1]
+        total_token = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         # Prefetch TMA descriptors
         if warp_idx == self.tma_warp_id:

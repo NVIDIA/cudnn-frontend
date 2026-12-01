@@ -37,11 +37,18 @@ experts:
 | `A` | `(M, K, 1)` | `(K, 1, M*K)`, BF16 |
 | dense `B` | `(N, K, L)` | `(K, 1, N*K)`, BF16 |
 | discrete `b_ptrs` | `(L,)` | contiguous CUDA int64 pointers to `(N, K)` BF16 matrices |
-| `padded_offsets` | `(L,)` | `(1,)`, CUDA int32 cumulative ends |
+| `padded_offsets` | `(L,)` | `(1,)`, CUDA int32 or int64 cumulative ends (values fit in int32) |
 | `alpha` | `(L,)` | `(1,)`, CUDA FP32 |
 | `prob` | `(M, 1, 1)` | `(1, 1, 1)`, CUDA FP32 |
 | optional `bias` | `(N, L)` | `(1, N)`, BF16/FP16/FP32 |
 | `C`, `D` | `(M, N, 1)` | `(N, 1, M*N)`, BF16/FP16/FP32 |
+
+`cudnn.gemm.cutedsl.grouped.INT64_OFFSETS` is `True` where the grouped GEMMs take
+int64 `padded_offsets` as well as int32; read it with `getattr(module, "INT64_OFFSETS", False)`.
+The kernels read int64 offsets as int32, so every value must fit in int32. Valid offsets
+do (they lie in `(0, M]`); the host does not read them to check, as that would sync.
+`CUDNN_FE_GROUPED_GEMM_VALIDATE_DEVICE_VALUES=1` turns on the blocking debug check of
+the values. The wrapper functions compile one kernel per offsets dtype.
 
 `M` and every cumulative offset must be 256-aligned. Dense weights are
 K-major. Discrete mode accepts `b_major="k"` (physical stride `(K,1)`)

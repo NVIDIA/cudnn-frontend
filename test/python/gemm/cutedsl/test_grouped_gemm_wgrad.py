@@ -110,7 +110,8 @@ def test_grouped_gemm_wgrad_preserves_legacy_positional_prefix(callable_obj, leg
 
 @pytest.mark.L0
 @pytest.mark.parametrize("discrete", [False, True], ids=["bf16-dense", "bf16-discrete"])
-def test_grouped_gemm_wgrad_wrapper_bf16(discrete):
+@pytest.mark.parametrize("offsets_dtype", [torch.int32, torch.int64], ids=["offsets-int32", "offsets-int64"])
+def test_grouped_gemm_wgrad_wrapper_bf16(discrete, offsets_dtype):
     from cudnn.tensor_adapter import has_tcgen05
 
     if not has_tcgen05(torch.cuda.get_device_capability()[0]):
@@ -123,7 +124,7 @@ def test_grouped_gemm_wgrad_wrapper_bf16(discrete):
         b_tensor=problem["b"],
         sfa_tensor=None,
         sfb_tensor=None,
-        offsets_tensor=problem["offsets"],
+        offsets_tensor=problem["offsets"].to(offsets_dtype),
         output_mode="discrete" if discrete else "dense",
         wgrad_tensor=problem["output"],
         wgrad_ptrs=problem["output_ptrs"],

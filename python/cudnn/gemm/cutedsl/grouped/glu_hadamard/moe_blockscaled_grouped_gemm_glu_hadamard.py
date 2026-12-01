@@ -1423,7 +1423,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         lane_idx = cute.arch.lane_idx()
         cta_rank = cute.arch.block_in_cluster_idx()[0]
 
-        total_token = padded_offsets[self.expert_cnt - 1]
+        total_token = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         # Prefetch TMA descriptors
         if warp_idx == self.tma_warp_id:

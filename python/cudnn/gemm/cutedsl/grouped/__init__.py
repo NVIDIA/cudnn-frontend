@@ -59,6 +59,10 @@ from .unfused.api import (
 
 from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 
+# Features a caller can check with getattr(module, name, False).
+#: The grouped GEMMs take int64 offsets as well as int32 ones.
+INT64_OFFSETS = True
+
 __all__ = [
     "PreparedGroupedGemm",
     "prepare_grouped_gemm",

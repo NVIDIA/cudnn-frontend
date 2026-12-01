@@ -64,7 +64,8 @@ experts, BF16 uses:
 - dense `B`: `(N, K, L)`, K-major stride `(K, 1, N*K)`, BF16;
 - discrete `b_ptrs`: contiguous CUDA int64 pointers to expert `(N, K)` BF16
   matrices, with `n=N`, `b_dtype=torch.bfloat16`, and `b_major="k"` or `"n"`;
-- `padded_offsets`: `(L,)`, stride `(1,)`, int32 cumulative 256-aligned ends;
+- `padded_offsets`: `(L,)`, stride `(1,)`, int32 or int64 cumulative 256-aligned ends
+  (values fit in int32);
 - `alpha`: `(L,)`, FP32; `prob`: `(M, 1, 1)`, stride `(1, 1, 1)`, FP32;
 - optional bias: `(N, L)`, stride `(1, N)`, BF16/FP16/FP32;
 - `C`: `(M, N, 1)`, stride `(N, 1, M*N)`;
@@ -649,7 +650,7 @@ Providing both or neither raises `ValueError`.
 - **Scale factor tensors**: Same as contiguous swiglu (SFA, SFB, SFD_row, SFD_col)
   - SFB (discrete mode): use `sfb_ptrs` (1-D int64 device tensor of per-expert SFB pointers)
 
-- **Group offsets**: `padded_offsets` -- shape `(L,)`, dtype `int32`
+- **Group offsets**: `padded_offsets` -- shape `(L,)`, dtype `int32` or `int64` (values fit in int32)
 
 - **Scaling tensors**: `alpha` shape `(L,)`, `prob` shape `(valid_m, 1, 1)`, `amax` shape `(L, 1)`, `norm_const` shape `(1,)`
 

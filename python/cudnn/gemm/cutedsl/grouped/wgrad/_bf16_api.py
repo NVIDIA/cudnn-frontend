@@ -206,7 +206,7 @@ class GroupedGemmWgradBf16API(APIBase):
         self.b_major = self._infer_b_major(self.b_desc)
         self._check_dtype(self.a_desc, cutlass.BFloat16, "sample_a")
         self._check_dtype(self.b_desc, cutlass.BFloat16, "sample_b")
-        self._check_dtype(self.offsets_desc, cutlass.Int32, "sample_offsets")
+        self._check_dtype(self.offsets_desc, [cutlass.Int32, cutlass.Int64], "sample_offsets")
         self._check_dtype(self.wgrad_dtype, _output_dtypes(), "wgrad_dtype")
         if self.acc_dtype is not cutlass.Float32:
             raise ValueError(f"acc_dtype must be torch.float32, got {self.acc_dtype}")
@@ -470,8 +470,8 @@ class GroupedGemmWgradBf16API(APIBase):
         if b_desc.shape[0] != a_desc.shape[1]:
             raise ValueError("a_tensor and b_tensor token dimensions must match")
         offsets_desc = self._make_tensor_desc(offsets_tensor, name="offsets_tensor", canonical=True)
-        if offsets_desc.shape != (self.expert_cnt,) or offsets_desc.stride != (1,) or offsets_desc.dtype is not cutlass.Int32:
-            raise ValueError("offsets_tensor must be a contiguous rank-1 int32 tensor with one entry per expert")
+        if offsets_desc.shape != (self.expert_cnt,) or offsets_desc.stride != (1,) or offsets_desc.dtype is not self.offsets_desc.dtype:
+            raise ValueError(f"offsets_tensor must be a contiguous rank-1 {self.offsets_desc.dtype} tensor with one entry per expert")
         if offsets_desc.device != self.a_desc.device:
             raise ValueError(f"offsets_tensor device mismatch: expected {self.a_desc.device}, got {offsets_desc.device}")
         if self.weight_mode == MoEWeightMode.DENSE:
