@@ -839,6 +839,7 @@ class TestD512Mxfp8Backward:
     test_graph_numerics = staticmethod(d512_mx_checks.test_graph_numerics)
     test_declines_unsupported = staticmethod(d512_mx_checks.test_declines_unsupported)
     test_replay_batch_and_golden = staticmethod(d512_mx_checks.test_replay_batch_and_golden)
+    test_default_planning_serves_d512 = staticmethod(d512_mx_checks.test_default_planning_serves_d512)
 
 
 @pytest.mark.L0
