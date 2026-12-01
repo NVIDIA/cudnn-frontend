@@ -651,3 +651,23 @@ def test_a_shape_that_does_not_repeat_is_only_counted(monkeypatch):
     for n in range(256, 256 + 3000):
         api(torch.zeros(n, device="cuda"), alpha=1.0)
     assert len(calls) == 3000 and not api.recordings
+
+
+@pytest.mark.parametrize("mode", ["1", "verify"])
+def test_a_call_without_torch_runs_the_function(mode):
+    """A process that cannot import torch (a JAX-only one) gets the function's own call."""
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import sys\n"
+        "sys.modules['torch'] = None\n"
+        "from cudnn import cpp_launcher\n"
+        "api = cpp_launcher.cpp_launched(lambda x, alpha=1.0: x * alpha)\n"
+        "n = 2 * cpp_launcher.HOT_CALLS\n"
+        "assert [api(3, alpha=2.0) for _ in range(n)] == [6.0] * n\n"
+    )
+    env = {**os.environ, "CUDNN_FRONTEND_CPP_LAUNCHER": mode}
+    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stdout + result.stderr
