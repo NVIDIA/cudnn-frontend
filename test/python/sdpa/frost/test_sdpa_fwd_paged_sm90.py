@@ -111,7 +111,8 @@ def test_paged_admission_and_optional_stats():
     facts, caps = analyze(graph), _sm90_spec().capabilities
     for page in (8, 16, 32, 64, 128, 192, 256):
         assert mismatch(caps, replace(facts, page_size=page), SdpaFwdKnobs(tile_m=64, tile_n=64)) is None
-    assert "dense Q" in mismatch(caps, replace(facts, thd=True))
+    # THD queries over the pools are admitted; this dense graph's per-batch Stats remain a THD decline of their own.
+    assert "dense Q" not in (mismatch(caps, replace(facts, thd=True), SdpaFwdKnobs(tile_m=64, tile_n=64)) or "")
     assert "page_size" in mismatch(caps, replace(facts, page_size=24))
     options = dict(paged_page_size=16, paged_max_seq_len_kv=48, seq_kv_lens_present=True, seq_q_lens_present=True)
 
@@ -119,7 +120,6 @@ def test_paged_admission_and_optional_stats():
         return SdpaFwdDslSm90(bufs["q"], bufs["k"], bufs["v"], bufs["o"], **(options | changes))
 
     for changes, kind, message in (
-        ({"thd": True}, NotImplementedError, "dense Q"),
         ({"paged_page_size": 24}, NotImplementedError, "page size"),
         ({"seq_kv_lens_present": False}, NotImplementedError, "KV lengths"),
         ({"paged_max_seq_len_kv": None}, ValueError, "paged_max_seq_len_kv"),
