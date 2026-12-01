@@ -555,7 +555,7 @@ def _compile_bf16_kernel(kernel, problem, workspace, clusters, scheduler_counter
         clusters,
         make_fake_stream(use_tvm_ffi_env_stream=False),
         None,
-        operand(scheduler_counter, 4),
+        operand(scheduler_counter, 4) if isinstance(scheduler_counter, torch.Tensor) else scheduler_counter,
         options="--enable-tvm-ffi",
     )
 
@@ -701,12 +701,24 @@ def test_atomic_counter_claim_rejections(precision):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("counter, dtype", [(False, torch.int32), (True, torch.int64)], ids=["without_claim", "int64"])
-def test_scheduler_counter_rejections(counter, dtype):
-    """A caller's scheduler_counter needs atomic_counter_claim and int32; the kernel refuses it when it traces."""
+@pytest.mark.parametrize(
+    "counter, dtype, shape",
+    [(False, torch.int32, (1,)), (True, torch.int64, (1,)), (True, torch.int32, (0,)), (True, torch.int32, (2,)), (True, torch.int32, None)],
+    ids=["without_claim", "int64", "empty", "two_elements", "dynamic_shape"],
+)
+def test_scheduler_counter_rejections(counter, dtype, shape):
+    """A caller's scheduler_counter needs atomic_counter_claim, int32 and a static shape of one element (every claim adds
+    to it); the kernel refuses it when it traces."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_tensor
+
     problem = make_grouped_gemm_wgrad_bf16_problem(m=256, n=256)
     workspace = torch.zeros(128, dtype=torch.uint8, device="cuda")
-    scheduler_counter = torch.zeros(1, dtype=dtype, device="cuda")
+    if shape is None:
+        scheduler_counter = make_fake_tensor(cutlass.Int32, (cute.sym_int(),), stride=(1,), assumed_align=4)
+    else:
+        scheduler_counter = torch.zeros(shape, dtype=dtype, device="cuda")
     with pytest.raises(ValueError, match="scheduler_counter"):
         _compile_bf16_kernel(_bf16_kernel(((128, 128), (1, 1)), counter=counter), problem, workspace, 1, scheduler_counter)
 
