@@ -5,7 +5,7 @@
 #
 # libcudnn_frontend_aot_attention.so is produced by aot/attention/build.py, which needs a Python with this checkout importable
 # (e.g. `pip install -e .`, which brings the CuTeDSL wheel). Point CMake at it with -DPython3_EXECUTABLE=<python>.
-# No GPU is needed to build. The test needs a 12.x GPU (or 8.x for the quantized-KV part only); the benchmark a 12.x GPU.
+# No GPU is needed to build. The test needs a 12.0 / 12.1 GPU (or 8.x for the quantized-KV part only); the benchmark a 12.0 / 12.1 GPU.
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 

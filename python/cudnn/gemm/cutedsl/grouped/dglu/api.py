@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 import math
 
 from ..backend_utils import (
+    LAUNCHER_ENV,
     GroupedGemmBackend,
     _torch_stream_context,
     allocate_wrapper_workspace,
@@ -35,6 +36,7 @@ from ..backend_utils import (
 )
 from ..canonical import b_nkl, check_canonical_contiguous, check_packed_sf, is_canonical_b, is_flat_sf, normalize_prob
 from ..moe_utils import MoEWeightMode
+from ..glu_layout import GLU_LAYOUTS, validate_glu_layout
 from cuda.bindings import driver as cuda
 import logging
 import os
@@ -47,6 +49,7 @@ import cutlass
 
 from cudnn.api_base import APIBase, TupleDict, ceil_div, get_device_type
 from cudnn.datatypes import _convert_to_cutlass_data_type
+from cudnn.cpp_launcher import cpp_launched
 from cudnn.tensor_adapter import (
     cuda_is_available,
     detect_framework,
@@ -137,10 +140,15 @@ class DgluCall:
     round_dgrad_to_input_dtype: bool = False
     activation_tensor: Optional[torch.Tensor] = None
     deterministic: bool = False
+    glu_layout: str = "interleaved_32"
+    generate_h: bool = False
 
 
 class GroupedGemmDgluSm100(APIBase):
     """Stable public facade that selects the dGLU backend during support checking."""
+
+    supports_glu_layouts = GLU_LAYOUTS
+    supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")
 
     # BF16 implementation
     @overload
@@ -222,8 +230,13 @@ class GroupedGemmDgluSm100(APIBase):
         round_dgrad_to_input_dtype: bool = False,
         sample_activation: Optional[torch.Tensor] = None,
         _deterministic: bool = False,
+        glu_layout: str = "interleaved_32",
+        sample_h: Optional[torch.Tensor] = None,
+        sample_sfh_col: Optional[torch.Tensor] = None,
     ) -> None:
         super().__init__()
+        validate_glu_layout(glu_layout)
+        self.glu_layout = glu_layout
         self._pending_init_kwargs = dict(locals())
         self._pending_init_kwargs.pop("self")
         self._pending_init_kwargs.pop("__class__", None)
@@ -254,6 +267,8 @@ class GroupedGemmDgluSm100(APIBase):
                     ("sf_fp8_dtype_override", kwargs["sf_fp8_dtype_override"]),
                     ("discrete_col_sfd", kwargs["discrete_col_sfd"] if kwargs["discrete_col_sfd"] else None),
                     ("epilogue_op", kwargs["epilogue_op"] if kwargs["epilogue_op"] not in (None, "none", "identity") else None),
+                    ("sample_h", kwargs["sample_h"]),
+                    ("sample_sfh_col", kwargs["sample_sfh_col"]),
                 ),
                 block_scaled_dtype_pairs=_block_scaled_dtype_pairs(),
             )
@@ -293,6 +308,8 @@ class GroupedGemmDgluSm100(APIBase):
                     glu_clamp_min=kwargs["glu_clamp_min"],
                     round_dgrad_to_input_dtype=kwargs["round_dgrad_to_input_dtype"],
                     sample_activation=kwargs["sample_activation"],
+                    glu_layout=kwargs["glu_layout"],
+                    _deterministic=kwargs["_deterministic"],
                 )
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
@@ -383,6 +400,8 @@ class GroupedGemmDgluSm100(APIBase):
         amax_tensor: Optional[torch.Tensor] = None,
         norm_const_tensor: Optional[torch.Tensor] = None,
         workspace: Any = None,
+        h_tensor: Optional[torch.Tensor] = None,
+        sfh_col_tensor: Optional[torch.Tensor] = None,
     ) -> None: ...
 
     def execute(
@@ -410,6 +429,8 @@ class GroupedGemmDgluSm100(APIBase):
         activation_tensor: Optional[torch.Tensor] = None,
         *,
         workspace: Any = None,
+        h_tensor: Optional[torch.Tensor] = None,
+        sfh_col_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         if self._implementation is None:
             raise RuntimeError("Kernel not compiled; call compile() first")
@@ -423,6 +444,8 @@ class GroupedGemmDgluSm100(APIBase):
                 ("sfd_col_tensor", sfd_col_tensor),
                 ("amax_tensor", amax_tensor),
                 ("norm_const_tensor", norm_const_tensor),
+                ("h_tensor", h_tensor),
+                ("sfh_col_tensor", sfh_col_tensor),
             )
             forbidden = [name for name, value in controls if value is not None]
             if forbidden:
@@ -469,6 +492,8 @@ class GroupedGemmDgluSm100(APIBase):
                 norm_const_tensor=norm_const_tensor,
                 current_stream=current_stream,
                 workspace=workspace,
+                h_tensor=h_tensor,
+                sfh_col_tensor=sfh_col_tensor,
             )
         self._is_supported = self._implementation._is_supported
         self._compiled_kernel = self._implementation._compiled_kernel
@@ -558,7 +583,8 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
 
     Returns:
         TupleDict with keys: d_row_tensor, d_col_tensor, dprob_tensor,
-            dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor
+            dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor,
+            and h_tensor, sfh_col_tensor with ``generate_h``
     """
     import torch
 
@@ -647,6 +673,8 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
         b_shape = (n_weight, k_logical)
         l = num_experts
 
+    if call.glu_layout == "gate_then_up" and n_weight % 128:
+        raise ValueError("gate_then_up dGLU requires each gate/up half to be divisible by 128; padding is not implicit")
     n_out = 2 * n_weight
     logical_k = k_physical * 2 if a_tensor.dtype in (torch.float4_e2m1fn_x2, torch.uint8) else k_physical
     check_packed_sf(sfa_tensor, sfb_tensor, valid_m, n_weight, l, ceil_div(ceil_div(logical_k, sf_vec_size), 4))
@@ -658,9 +686,20 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
     is_fp8_config = a_tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and sfa_tensor.dtype in (torch.float8_e8m0fnu, torch.float8_e4m3fn)
     sf_dtype = sfa_tensor.dtype if is_fp8_config else None
     outputs = dglu_block_scaled_outputs(
-        valid_m, n_out, l, d_dtype, sf_dtype, sf_vec_size, generate_dbias, dprob_tensor, a_tensor.device, call.current_stream, a_tensor.ndim == 2
+        valid_m,
+        n_out,
+        l,
+        d_dtype,
+        sf_dtype,
+        sf_vec_size,
+        generate_dbias,
+        dprob_tensor,
+        a_tensor.device,
+        call.current_stream,
+        a_tensor.ndim == 2,
+        call.generate_h,
     )
-    d_row_tensor, d_col_tensor, _, dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor = outputs
+    d_row_tensor, d_col_tensor, _, dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor, *_ = outputs
     deterministic = call.deterministic
 
     if valid_m == 0:
@@ -786,6 +825,7 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
 
     cache_key = (
         *cache_key,
+        call.glu_layout,
         is_flat_sf(sfa_tensor),
         is_flat_sf(sfb_tensor),
         b_major if is_canonical_b(b_tensor) else None,
@@ -795,6 +835,8 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
         from ..dsrelu.api import _dprob_n_slots
 
         cache_key = (*cache_key, "deterministic", _dprob_n_slots(n_weight, mma_tiler_mn, cluster_shape_mn, True))
+    if call.generate_h:
+        cache_key = (*cache_key, "h")
 
     # ---- Cache lookup or create + compile ----
     if cache_key in _cache_of_GroupedGemmDgluSm100Objects:
@@ -842,6 +884,9 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
                 situ_beta1=situ_beta1,
                 situ_beta2=situ_beta2,
                 _deterministic=deterministic,
+                glu_layout=call.glu_layout,
+                sample_h=outputs.get("h_tensor"),
+                sample_sfh_col=outputs.get("sfh_col_tensor"),
             )
         else:
             api = GroupedGemmDgluSm100(
@@ -883,6 +928,9 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
                 situ_beta1=situ_beta1,
                 situ_beta2=situ_beta2,
                 _deterministic=deterministic,
+                glu_layout=call.glu_layout,
+                sample_h=outputs.get("h_tensor"),
+                sample_sfh_col=outputs.get("sfh_col_tensor"),
             )
 
         if not api.check_support():
@@ -897,7 +945,7 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
 
 
 def dglu_block_scaled_outputs(
-    valid_m, n_out, l, d_dtype, sf_dtype, sf_vec_size, generate_dbias, dprob_tensor, device, current_stream, canonical=False
+    valid_m, n_out, l, d_dtype, sf_dtype, sf_vec_size, generate_dbias, dprob_tensor, device, current_stream, canonical=False, generate_h=False
 ) -> TupleDict:
     import torch
 
@@ -913,6 +961,12 @@ def dglu_block_scaled_outputs(
         if generate_dbias:
             dbias_tensor = torch.zeros((l, n_out, 1), dtype=torch.bfloat16, device=device)
         d_layout = row_major_layout(valid_m, n_out, canonical)
+        h_outputs = {}
+        if generate_h:
+            h_outputs = dict(
+                h_tensor=torch.empty_strided(*row_major_layout(valid_m, n_out // 2, canonical), dtype=d_dtype, device=device),
+                sfh_col_tensor=torch.empty((valid_m * (n_out // 2) // 32,), dtype=torch.float8_e8m0fnu, device=device),
+            )
         return TupleDict(
             d_row_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device),
             d_col_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device),
@@ -921,6 +975,7 @@ def dglu_block_scaled_outputs(
             amax_tensor=amax_tensor,
             sfd_row_tensor=sfd_row_tensor,
             sfd_col_tensor=sfd_col_tensor,
+            **h_outputs,
         )
 
 
@@ -939,6 +994,7 @@ def dglu_block_scaled_run(api, valid_m, n_out, l, d_dtype, sf_dtype, generate_db
             call.a_tensor.device,
             call.current_stream,
             call.a_tensor.ndim == 2,
+            call.generate_h,
         )
     dprob_slots = _dglu_dprob_slots(call, n_out // 2, valid_m) if call.deterministic else None
     api.execute(
@@ -963,6 +1019,8 @@ def dglu_block_scaled_run(api, valid_m, n_out, l, d_dtype, sf_dtype, generate_db
         norm_const_tensor=call.norm_const_tensor,
         current_stream=call.current_stream,
         workspace=allocate_wrapper_workspace("torch", api.scratch_workspace_bytes(), call.a_tensor.device, call.current_stream),
+        h_tensor=outputs.get("h_tensor"),
+        sfh_col_tensor=outputs.get("sfh_col_tensor"),
     )
     if dprob_slots is not None:
         from ..dsrelu.api import _reduce_dprob_slots
@@ -995,6 +1053,7 @@ def _normalize_dglu_call(
         b_dtype=_convert_to_cutlass_data_type(call.b_dtype) if call.b_dtype is not None else None,
     )
 
+    validate_glu_layout(call.glu_layout)
     if call.act_func not in ("dswiglu", "dgeglu", "dsituglu"):
         raise ValueError(f"act_func must be 'dswiglu', 'dgeglu', or 'dsituglu', got {call.act_func}")
     if call.act_func == "dsituglu":
@@ -1056,6 +1115,7 @@ def _normalize_dglu_call(
                 "epilogue_op",
                 call.epilogue_op if call.epilogue_op not in (None, "none", "identity") else None,
             ),
+            ("generate_h", call.generate_h or None),
         ),
         block_scaled_dtype_pairs=_block_scaled_dtype_pairs(),
     )
@@ -1083,8 +1143,8 @@ def _normalize_dglu_call(
     if call.activation_tensor is not None:
         if detect_framework(call.a_tensor) != "torch":
             raise ValueError("activation output currently requires torch tensors")
-        if call.act_func != "dgeglu" or _convert_to_cutlass_data_type(call.c_tensor.dtype) != cutlass.BFloat16 or call.d_dtype != cutlass.BFloat16:
-            raise ValueError("activation output requires BF16 C/D and dgeglu")
+        if _convert_to_cutlass_data_type(call.c_tensor.dtype) != cutlass.BFloat16 or call.d_dtype != cutlass.BFloat16:
+            raise ValueError("activation output requires BF16 C/D")
 
     if call.use_single_group_runtime_offsets:
         raise ValueError("use_single_group_runtime_offsets is supported only by the block-scaled kernel")
@@ -1200,11 +1260,14 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
     d_row_tensor, dbias_tensor = _dglu_allocate_outputs(
         framework, valid_m, two_n, call.d_dtype, call.generate_dbias, call.num_experts, call.a_tensor, call.current_stream
     )
+    dprob_slots = _dglu_dprob_slots(call, n_weight, valid_m) if call.deterministic else None
+    dprob_kernel_tensor = call.dprob_tensor if dprob_slots is None else dprob_slots
 
     overlap_margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
     workspace_bytes = (128 * call.num_experts if call.weight_mode == MoEWeightMode.DISCRETE else 0) + (4 if call.use_dynamic_sched else 0)
     cache_key = backend_cache_key(
         GroupedGemmBackend.BF16,
+        call.glu_layout,
         call.weight_mode,
         call.act_func,
         call.geglu_alpha,
@@ -1222,7 +1285,7 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
         _dglu_tensor_signature(call.alpha_tensor),
         _dglu_tensor_signature(call.beta_tensor),
         _dglu_tensor_signature(call.prob_tensor, dynamic_m=True),
-        _dglu_tensor_signature(call.dprob_tensor, dynamic_m=True),
+        _dglu_tensor_signature(dprob_kernel_tensor, dynamic_m=True),
         _dglu_tensor_signature(dbias_tensor),
         (_dglu_tensor_signature(call.b_ptrs) if call.b_ptrs is not None else None),
         call.acc_dtype,
@@ -1237,6 +1300,8 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
         ((get_device(call.a_tensor).type, get_device(call.a_tensor).index)),
         overlap_margin,
     )
+    if dprob_slots is not None:  # one slot has the same signature as dprob itself
+        cache_key = (*cache_key, "deterministic")
 
     if cache_key in _cache_of_GroupedGemmDgluSm100Objects:
         api = _cache_of_GroupedGemmDgluSm100Objects[cache_key]
@@ -1251,7 +1316,7 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
             sample_alpha=call.alpha_tensor,
             sample_beta=call.beta_tensor,
             sample_prob=call.prob_tensor,
-            sample_dprob=call.dprob_tensor,
+            sample_dprob=dprob_kernel_tensor,
             sample_b=call.b_tensor,
             sample_sfb=None,
             sample_dbias=dbias_tensor,
@@ -1279,13 +1344,15 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
             glu_clamp_min=call.glu_clamp_min,
             round_dgrad_to_input_dtype=call.round_dgrad_to_input_dtype,
             sample_activation=call.activation_tensor,
+            glu_layout=call.glu_layout,
+            _deterministic=call.deterministic,
         )
         if not api.check_support():
             raise RuntimeError("Unsupported BF16 configuration")
         api.compile()
         _cache_of_GroupedGemmDgluSm100Objects[cache_key] = api
 
-    if memo_key is not None:
+    if memo_key is not None and dprob_slots is None:  # the memo fast path below has no slot reduction
         _dglu_wrapper_memo[memo_key] = (api, framework, valid_m, two_n, call.d_dtype, call.generate_dbias, call.num_experts)
 
     launch_stream = call.current_stream if call.current_stream is not None or framework == "torch" else default_stream(framework)
@@ -1298,7 +1365,7 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
             alpha_tensor=call.alpha_tensor,
             beta_tensor=call.beta_tensor,
             prob_tensor=call.prob_tensor,
-            dprob_tensor=call.dprob_tensor,
+            dprob_tensor=dprob_kernel_tensor,
             b_tensor=call.b_tensor,
             b_ptrs=call.b_ptrs,
             dbias_tensor=dbias_tensor,
@@ -1307,6 +1374,10 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
             workspace=workspace,
             activation_tensor=call.activation_tensor,
         )
+    if dprob_slots is not None:
+        from ..dsrelu.api import _reduce_dprob_slots
+
+        _reduce_dprob_slots(dprob_slots, normalize_prob(call.dprob_tensor)[1], launch_stream)
     return TupleDict(
         d_row_tensor=d_row_tensor,
         d_col_tensor=None,
@@ -1319,6 +1390,7 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
     )
 
 
+@cpp_launched(env=LAUNCHER_ENV, stream="current_stream")
 def grouped_gemm_dglu_wrapper_sm100(
     a_tensor: torch.Tensor,
     c_tensor: torch.Tensor,
@@ -1361,12 +1433,27 @@ def grouped_gemm_dglu_wrapper_sm100(
     round_dgrad_to_input_dtype: bool = False,
     activation_tensor: Optional[torch.Tensor] = None,
     deterministic: bool = False,
+    glu_layout: str = "interleaved_32",
+    generate_h: bool = False,
 ) -> TupleDict:
     """Dispatch grouped GEMM dGLU once from an immutable normalized call.
 
-    ``deterministic=True`` makes ``dprob`` bit-identical run to run (block-scaled kernel, torch,
-    no dbias). See docs/operations/gemm_fusions/grouped_gemm_dglu.md.
+    ``deterministic=True`` makes ``dprob`` bit-identical run to run (SM100 block-scaled or BF16
+    kernel, torch, no dbias). See docs/operations/gemm_fusions/grouped_gemm_dglu.md.
+    ``glu_layout="gate_then_up"`` consumes canonical C and returns canonical
+    gate/up halves in D, dbias and both D scale buffers. It is independent of
+    the natural-rank tensor convention advertised by ``supports_canonical_layouts``.
+    ``generate_h=True`` (block-scaled MXFP8 dSwiGLU, SM100/103) also returns ``h_tensor`` and
+    ``sfh_col_tensor``, the forward activation h column-quantized for the FC2 weight gradient.
     """
+    validate_glu_layout(glu_layout)
+    if glu_layout == "gate_then_up":
+        # Validate before both wrapper memo and dynamic-plan cache hits.
+        n_weight = b_nkl(b_tensor, b_major)[0] if b_tensor is not None else n
+        if (n_weight is not None and n_weight % 128) or c_tensor.shape[1] % 256:
+            raise ValueError("gate_then_up dGLU requires each gate/up half to be divisible by 128; padding is not implicit")
+    if glu_layout != "interleaved_32" and detect_framework(a_tensor) == "jax":
+        raise NotImplementedError("gate_then_up dGLU currently requires torch tensors")
     if b_tensor is not None and detect_framework(a_tensor) == "jax":
         from ..canonical_jax import check_jax_wrapper_options
         from .jax_api import grouped_gemm_dglu_jax_sm100
@@ -1393,6 +1480,7 @@ def grouped_gemm_dglu_wrapper_sm100(
             ("activation_tensor", activation_tensor is not None),
             ("deterministic", deterministic),
             ("b_dtype", b_dtype is not None),
+            ("generate_h", generate_h),
         ):
             if rejected:
                 raise ValueError(f"{name} is unsupported for the JAX MXFP8 path")
@@ -1420,6 +1508,8 @@ def grouped_gemm_dglu_wrapper_sm100(
             glu_clamp_min=glu_clamp_min,
             generate_dbias=generate_dbias,
             sf_vec_size=sf_vec_size,
+            situ_beta1=situ_beta1,
+            situ_beta2=situ_beta2,
         )
     # Hot-loop memo; same shape as the unfused and GLU wrappers. Everything from here to
     # execute() is derivation -- dtype resolution, DgluCall construction, normalization and
@@ -1428,6 +1518,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     # check: execute() still validates every operand, including the data pointers the key
     # omits. linear_offset is in the key because the block-scaled kernel specializes on it.
     memo_key = (
+        glu_layout,
         type(a_tensor),
         linear_offset,
         wrapper_operand_meta(a_tensor),
@@ -1471,6 +1562,7 @@ def grouped_gemm_dglu_wrapper_sm100(
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         os.getenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0",
         deterministic,
+        *(("h",) if generate_h else ()),
     )
     memo = _dglu_wrapper_memo.get(memo_key)
     if memo is not None and memo[0].backend is GroupedGemmBackend.BF16:
@@ -1552,7 +1644,9 @@ def grouped_gemm_dglu_wrapper_sm100(
         use_dynamic_sched=use_dynamic_sched,
         use_single_group_runtime_offsets=use_single_group_runtime_offsets,
         current_stream=current_stream,
+        glu_layout=glu_layout,
         deterministic=deterministic and dprob_tensor is not None,  # without dprob there is nothing to make deterministic
+        generate_h=generate_h,
     )
     if memo is not None:
         return dglu_block_scaled_run(*memo, call)
@@ -1563,8 +1657,8 @@ def grouped_gemm_dglu_wrapper_sm100(
     if framework == "jax" and b_tensor is not None:
         raise ValueError(_JAX_DENSE_B_ERROR)
     normalized, backend = _normalize_dglu_call(call)
-    if deterministic and (framework != "torch" or backend is GroupedGemmBackend.BF16):
-        raise NotImplementedError("deterministic=True is implemented only for the block-scaled kernel with torch tensors")
+    if deterministic and framework != "torch":
+        raise NotImplementedError("deterministic=True is implemented only with torch tensors")
     if backend is GroupedGemmBackend.BF16:
         return _grouped_gemm_dglu_bf16_call(normalized, memo_key)
     if framework == "jax":
@@ -1574,3 +1668,6 @@ def grouped_gemm_dglu_wrapper_sm100(
 
 grouped_gemm_dglu_wrapper_sm100.supports_canonical_layouts = True
 grouped_gemm_dglu_wrapper_sm100.supports_bf16_canonical_layouts = True
+grouped_gemm_dglu_wrapper_sm100.supports_glu_layouts = GLU_LAYOUTS
+
+grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")

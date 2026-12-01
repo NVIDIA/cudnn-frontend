@@ -6,35 +6,34 @@ import pytest
 import torch
 
 import test_sdpa_fwd_paged_sm120 as paging
-from frost_test_utils import _SM, requires_dsl
+from frost_test_utils import _SM, requires_dsl, sm90_half_owner
 
 pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires native SM90")]
 
 
 @pytest.fixture(autouse=True)
 def native(monkeypatch):
-    from cudnn.sdpa.fwd.engines import engine_name
-
-    monkeypatch.setattr(paging, "engine_name", lambda **kw: engine_name(arch="sm90"))
+    monkeypatch.setattr(paging, "sm120_half_owner", lambda dq, dv, tile_m=None: sm90_half_owner(dq, dv, paged=True))
     with torch.cuda.stream(torch.cuda.Stream()):
         yield
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize(
-    "page,dims,mask,packed,splits,sq,sched",
+    "page,dims,mask,packed,splits,sq,sched,heads",
     [
-        (8, (128, 128), "none", False, 1, 67, 0),
-        (16, (192, 128), "br_swa", True, 3, 5, 1),
-        (32, (256, 256), "band", False, 1, 65, 2),
-        (64, (512, 512), "br_swa", True, 3, 1, 1),
-        (128, (120, 72), "none", False, 1, 67, 0),
-        (192, (248, 136), "band", True, 1, 67, 1),
-        (256, (384, 320), "none", False, 3, 67, 2),
-        (8, (64, 64), "br_swa", False, 1, 1, 0),
+        (8, (128, 128), "none", False, 1, 67, 0, 4),
+        (16, (192, 128), "br_swa", True, 3, 5, 1, 4),
+        (32, (256, 256), "band", False, 1, 65, 2, 4),
+        (64, (512, 512), "br_swa", True, 3, 1, 1, 4),
+        (128, (120, 72), "none", False, 1, 67, 0, 4),
+        (192, (248, 136), "band", True, 1, 67, 1, 4),
+        (256, (384, 320), "none", False, 3, 67, 2, 4),
+        (8, (64, 64), "br_swa", False, 1, 1, 0, 4),
+        pytest.param(16, (64, 64), "br_swa", True, 3, 1, 0, 16, id="d64-g8-decode"),
     ],
 )
-def test_paged_replay(dtype, page, dims, mask, packed, splits, sq, sched):
+def test_paged_replay(dtype, page, dims, mask, packed, splits, sq, sched, heads):
     g, nodes, bufs, ws, storage, stats_storage = paging._case(
         dtype,
         2,
@@ -42,6 +41,7 @@ def test_paged_replay(dtype, page, dims, mask, packed, splits, sq, sched):
         True,
         False,
         dims=dims,
+        h=heads,
         mask=mask,
         sink=True,
         packed=packed,

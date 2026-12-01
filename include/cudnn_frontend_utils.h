@@ -705,6 +705,10 @@ NLOHMANN_JSON_SERIALIZE_ENUM(HeurMode_t,
                                  {HeurMode_t::OPENSOURCE, "OPENSOURCE"},
                              })
 
+// Frontend-only behavior notes use a separate append-only band. These values
+// may be serialized and filtered by FE, but have no backend enum equivalent.
+constexpr int64_t FRONTEND_BEHAVIOR_NOTE_BASE = 1000;
+
 enum class BehaviorNote_t {
     NOT_SET,
 
@@ -713,7 +717,14 @@ enum class BehaviorNote_t {
     REQUIRES_BIAS_INT8x32_REORDER,
     SUPPORTS_CUDA_GRAPH_NATIVE_API,
     CUBLASLT_DEPENDENCY,
+
+    SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE = FRONTEND_BEHAVIOR_NOTE_BASE,
 };
+
+static_assert(static_cast<int64_t>(BehaviorNote_t::CUBLASLT_DEPENDENCY) == 5,
+              "existing behavior-note integers are append-only");
+static_assert(static_cast<int64_t>(BehaviorNote_t::SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE) == FRONTEND_BEHAVIOR_NOTE_BASE,
+              "frontend-only behavior notes start at FRONTEND_BEHAVIOR_NOTE_BASE");
 
 NLOHMANN_JSON_SERIALIZE_ENUM(BehaviorNote_t,
                              {
@@ -723,7 +734,12 @@ NLOHMANN_JSON_SERIALIZE_ENUM(BehaviorNote_t,
                                  {BehaviorNote_t::REQUIRES_BIAS_INT8x32_REORDER, "REQUIRES_BIAS_INT8x32_REORDER"},
                                  {BehaviorNote_t::SUPPORTS_CUDA_GRAPH_NATIVE_API, "SUPPORTS_CUDA_GRAPH_NATIVE_API"},
                                  {BehaviorNote_t::CUBLASLT_DEPENDENCY, "CUBLASLT_DEPENDENCY"},
+                                 {BehaviorNote_t::SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE,
+                                  "SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE"},
                              })
+
+// Frontend-defined arithmetic contracts have no corresponding backend enum.
+constexpr int64_t FRONTEND_NUMERICAL_NOTE_BASE = 1000;
 
 enum class NumericalNote_t {
     NOT_SET,
@@ -739,6 +755,7 @@ enum class NumericalNote_t {
     WINOGRAD_TILE_13x13,
     STRICT_NAN_PROP,
     FULL_PRECISION_MATH,
+    BATCH_INVARIANT = FRONTEND_NUMERICAL_NOTE_BASE,
 };
 
 NLOHMANN_JSON_SERIALIZE_ENUM(NumericalNote_t,
@@ -755,6 +772,7 @@ NLOHMANN_JSON_SERIALIZE_ENUM(NumericalNote_t,
                                  {NumericalNote_t::WINOGRAD_TILE_13x13, "WINOGRAD_TILE_13x13"},
                                  {NumericalNote_t::STRICT_NAN_PROP, "STRICT_NAN_PROP"},
                                  {NumericalNote_t::FULL_PRECISION_MATH, "FULL_PRECISION_MATH"},
+                                 {NumericalNote_t::BATCH_INVARIANT, "BATCH_INVARIANT"},
                              })
 
 enum class DataType_t {
@@ -1527,6 +1545,8 @@ convert_to_cudnn_type(cudnn_frontend::NumericalNote_t const mode, cudnnBackendNu
 #else
             return cudnnStatus_t::CUDNN_STATUS_INVALID_VALUE;
 #endif
+        case NumericalNote_t::BATCH_INVARIANT:
+            return cudnnStatus_t::CUDNN_STATUS_INVALID_VALUE;
 
 #ifndef NO_DEFAULT_IN_SWITCH
         default:
@@ -1539,6 +1559,9 @@ convert_to_cudnn_type(cudnn_frontend::NumericalNote_t const mode, cudnnBackendNu
 static inline cudnnStatus_t
 convert_to_cudnn_type(cudnn_frontend::BehaviorNote_t const mode, cudnnBackendBehaviorNote_t& cudnn_mode) {
     switch (mode) {
+        case BehaviorNote_t::SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE:
+            // FE-only capability: never manufacture a backend enum value.
+            return cudnnStatus_t::CUDNN_STATUS_INVALID_VALUE;
         case BehaviorNote_t::RUNTIME_COMPILATION:
             cudnn_mode = CUDNN_BEHAVIOR_NOTE_RUNTIME_COMPILATION;
             return cudnnStatus_t::CUDNN_STATUS_SUCCESS;

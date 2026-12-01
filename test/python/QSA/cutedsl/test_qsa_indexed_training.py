@@ -55,10 +55,27 @@ def test_indexed_packed_reference(supported_gpu, lengths):
     check_case(inputs, indices_for(inputs))
 
 
+@pytest.mark.parametrize("hq", [12, 6])
+@pytest.mark.parametrize("lengths", [(3, 5, 7), (2049,)])
+def test_indexed_fp16(supported_gpu, lengths, hq):
+    """BF16 and FP16 calls of one shape alternate in one process, so each must build its own plan."""
+    for dtype in (torch.bfloat16, torch.float16, torch.bfloat16):
+        inputs = make_inputs(lengths, hq, 1, empty=True, all_selected=True, dtype=dtype)
+        out, grads = check_case(inputs, indices_for(inputs))
+        assert all(tensor.dtype == dtype for tensor in (out["out"], *grads))
+
+
 @pytest.mark.parametrize("lengths", [(3, 5, 7), (129, 133)])
 def test_indexed_six_query_heads(supported_gpu, lengths):
     """6Q/1KV runs the same forward kernels and backward engine as 12Q/1KV, with six head rows per query."""
     inputs = make_inputs(lengths, 6, 1, empty=True, all_selected=True)
+    check_case(inputs, indices_for(inputs))
+
+
+@pytest.mark.parametrize("lengths", [(3, 5, 7), (2049,)])
+def test_indexed_two_kv_heads(supported_gpu, lengths):
+    """24Q/2KV: each query head reads the KV head of its twelve-head group, and dK / dV gather per KV head."""
+    inputs = make_inputs(lengths, 24, 2, empty=True, all_selected=True)
     check_case(inputs, indices_for(inputs))
 
 
@@ -234,7 +251,7 @@ def test_indexed_execute_on_a_sparse_plan_uses_only_caller_storage(canonical_inp
 
     inputs = canonical_inputs(28000, 83, h_kv=1, width=2052, saved_output_dtype=torch.float32)
     q, k, v, indices = (inputs[name] for name in ("q", "k", "v", "topk_idxs"))
-    plan = _plan(q.shape[0], indices.shape[1], q.device, "bprop", 0, 12, 3)
+    plan = _plan(q.shape[0], indices.shape[1], q.device, "bprop", 0, 12)
     assert plan.engine_plan.has_sparse
     outputs = (torch.empty_like(q), torch.empty_like(k), torch.empty_like(v))
     workspace = torch.empty(plan.scratch_workspace_bytes(), dtype=torch.uint8, device=q.device)
@@ -266,7 +283,6 @@ def test_causal_topk_options_are_explicit_and_append_only(supported_gpu):
         ({"selection_mode": None}, "selection_mode"),
         ({"cu_seqlens": torch.tensor([0, 5], device="cuda", dtype=torch.int32)}, "require selection_mode"),
         ({"max_seq_len": 5}, "require selection_mode"),
-        ({"ds_precision": "fp16"}, "ds_precision"),
         ({"deterministic": 1}, "deterministic"),
     ]:
         with pytest.raises(ValueError, match=message):
@@ -294,5 +310,5 @@ def test_indexed_dsl_gate_precedes_kernel_import(supported_gpu, monkeypatch, ver
 
     plan = _QsaIndexedPlan(7, 4, torch.device("cuda", torch.cuda.current_device()), "bprop")
     monkeypatch.setattr(buffers, "cutedsl_state", lambda: (version is not None, version))
-    with pytest.raises(ImportError, match="nvidia-cutlass-dsl.*4.7.0"):
+    with pytest.raises(ImportError, match="nvidia-cutlass-dsl.*4.8.0"):
         plan.compile()

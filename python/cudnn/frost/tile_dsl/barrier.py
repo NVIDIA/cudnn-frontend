@@ -167,6 +167,27 @@ def wait_poll(mb, phase, tight_iters: cutlass.Constexpr[int] = POLL_TIGHT_ITERS,
     nvvm.inline_ptx(poll_ptx(tight_iters, sleep_ns), read_only_args=[mb, cutlass.Int32(phase)])
 
 
+def sleep_ptx(units: int) -> str:
+    """The inline-PTX body of :func:`timer_sleep` -- plain Python so a host test can pin the rendering: ``units`` plain TIMER
+    sleeps of one microsecond each, counted in a PTX register (a loop neither compiler can fold)."""
+    units = int(units)
+    if units < 1:
+        raise ValueError(f"timer_sleep: units must be >= 1, got {units}")
+    return "{\n\t.reg .pred P1;\n\t.reg .u32 n;\n\tmov.u32 n, 0;\n\tLAB_SLEEP:\n\tnanosleep.u32 1000;\n\tadd.u32 n, n, 1;\n\t" + (
+        f"setp.lt.u32 P1, n, {units};\n\t@P1 bra LAB_SLEEP;\n\t}}"
+    )
+
+
+@cute.jit
+def timer_sleep(units: cutlass.Constexpr[int]):
+    """Every calling lane sleeps about ``units`` microseconds: ``units`` x ``nanosleep.u32 1000`` (SASS NANOSLEEP, the plain timer
+    form; each sleep lasts between 0 and twice its argument and at most 1 ms, so the total is approximate).  A DELAY FOR
+    STRESS PROBES ONLY -- a role held back in a producer's gap shows whether an order rests on a barrier or on timing: a
+    bounded wait only slows down, an unordered hand-over returns wrong bytes or hangs.  It orders nothing and no served
+    path may call it.  Block-scoped labels: the fixed names are legal at every instantiation."""
+    inline_ptx(sleep_ptx(units), write_only_types=[], read_only_args=[])
+
+
 @cute.jit
 def arrive(mb):
     nvvm.mbarrier_arrive(mb)
@@ -324,7 +345,7 @@ def arrive_on_leader_release(mb, leader_cta_id, cta_group: int):
     SASS (``USYNCS.ARRIVE.TRANS64.RED.ACT0``), so this form is FREE, and the ordering instruction on the path is the
     caller's ``fence_proxy`` (``MEMBAR.ALL.CTA`` + ``FENCE.VIEW.ASYNC.S``) -- keep the fence; 0 stale reads without it is
     margin on that shape, not a licence (PTX memory model).  First consumer:
-    ``sdpa/bwd/kernels/sm107/bprop_d256_mxfp8.py`` (``mb_p_ready``).  Lane ledger: same as :func:`arrive_on_leader` (one
+    ``sdpa/bwd/kernels/sm107/d256_mxfp8/kernel.py`` (``mb_p_ready``).  Lane ledger: same as :func:`arrive_on_leader` (one
     arrive per calling lane -- nothing here elects)."""
     if cutlass.const_expr(cta_group == 1):
         nvvm.mbarrier_arrive(mb)
@@ -483,3 +504,19 @@ class MBarrier:
     def arrive_on_peer(self, peer_cta_id, pred=None, release_cta: bool = False):
         # release_cta=True = the .release.cta cluster arrive of a READ-then-credit across CTAs (see mbar_arrive_on_peer); appended, default off.
         mbar_arrive_on_peer(self.smem_ptr, peer_cta_id, pred=pred, release_cta=release_cta)
+
+
+@cute.jit
+def named_barrier_sync_unaligned(barrier_id: cutlass.Constexpr[int], thread_count: cutlass.Constexpr[int]):
+    """``barrier.sync id, n`` WITHOUT the aligned-CTA promise: the named barrier of a warp-role SUBSET.
+
+    ``bar.sync`` -- what :func:`named_barrier_fence` emits and what the DSL's named-barrier helpers lower to by default -- is
+    ``barrier.sync.aligned``: it promises that EVERY thread of the CTA executes the same barrier instruction, even with an
+    explicit participant count.  A barrier reached only from a warp-role branch (the producer, MMA, epilogue or reduction
+    warps of a warp-specialized kernel) breaks that promise and is undefined; this is its form (the DSL's own unaligned
+    barrier op).  ``thread_count`` is the number of participating threads -- a positive multiple of 32, the same at every use
+    of ``barrier_id`` -- and ``barrier_id`` one of the CTA's sixteen slots, kept disjoint from the kernel's other named
+    barriers.  Like any barrier it synchronizes the participants and orders their memory accesses; it is not a scheduling
+    fence (:func:`named_barrier_fence`) and it elects nobody.  Numerics tests pass with either form: pin ``barrier.sync`` in
+    the kernel's rendering test and run the kernel under the sanitizer's synchronization check."""
+    nvvm.barrier_cta_sync(barrier_id, thread_count=thread_count)

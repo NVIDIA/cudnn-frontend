@@ -51,7 +51,7 @@ CLASSES = tuple(ShapeClass(d, causal, None, False) for d in (64, 128, 256) for c
     ShapeClass(64, True, 127, True, pack_gqa=(8,)),
 )
 
-# Q tiles of the decode tile (sm120/decode_f16.py, config_sm120.DECODE_Q_TILES); every other tile_m is a prefill
+# Q tiles of the decode tile (sm120/decode_f16_key_group/kernel.py, config_sm120.DECODE_Q_TILES); every other tile_m is a prefill
 # template's. The decode tile's KV tile is its stage width (config_sm120.decode_kv_stage).
 DECODE_TILE_MS = (16, 32)
 PREFILL_TILE_MS = (64, 128)

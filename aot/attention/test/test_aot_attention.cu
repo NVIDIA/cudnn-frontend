@@ -17,6 +17,7 @@
 // On a compute capability 8.x device only the q8_0/q4_0 parts run (f16/bf16 plans must report ARCH_MISMATCH); on any
 // other device both kinds of plan must report ARCH_MISMATCH.
 
+#include "sm120_family.h"
 #include "cudnn_frontend/experimental/aot_attention.h"
 
 #include "decode_problem.h"
@@ -1024,7 +1025,7 @@ main(int argc, char** argv) {
     for (dev = 0; dev < n; ++dev) {
         cudaDeviceProp p;
         CK(cudaGetDeviceProperties(&p, dev));
-        if (p.major == 12) break;
+        if (cudnn_frontend::aot_sm120::supports_device(10 * p.major + p.minor)) break;
         if (p.major == 8 && dev8 < 0) dev8 = dev;
     }
     if (dev == n) dev = dev8 >= 0 ? dev8 : 0;
@@ -1037,7 +1038,8 @@ main(int argc, char** argv) {
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop, dev));
     std::printf("device %d: %s (%d SMs); %s\n", dev, prop.name, prop.multiProcessorCount, lib.build_info());
-    if (prop.major == 12) {  // the f16/bf16 reference; this binary has no SASS for every device
+    const bool frost = cudnn_frontend::aot_sm120::supports_device(10 * prop.major + prop.minor);
+    if (frost) {  // the f16/bf16 reference; this binary has no SASS for every device
         CK(cudaFuncSetAttribute(reference_kernel<__half>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024));
         CK(cudaFuncSetAttribute(
             reference_kernel<__nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024));
@@ -1051,8 +1053,8 @@ main(int argc, char** argv) {
         std::printf("compare against %s\n", second.build_info());
         return run_compare(second);
     }
-    const bool frost = prop.major == 12, quantized = frost || prop.major == 8;
-    auto want = [&](const char* part) { return !only || !std::strcmp(only, part); };
+    const bool quantized = frost || prop.major == 8;
+    auto want            = [&](const char* part) { return !only || !std::strcmp(only, part); };
     if (!frost) {
         std::printf(
             "compute capability %d.%d: f16/bf16 parts (prefill, graph, reject) skipped\n", prop.major, prop.minor);

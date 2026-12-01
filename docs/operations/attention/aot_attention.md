@@ -30,7 +30,7 @@ motivating consumer is llama.cpp/ggml, where building a cuDNN graph cost about 3
 
 | KV dtype | kernels | GPUs | Q / O | masks | head dim |
 |---|---|---|---|---|---|
-| f16, bf16 | FROST SM120 templates (`python/cudnn/sdpa/fwd/kernels/sm120/`), exported ahead of time with run-time batch, sequence lengths, head counts and strides: the prefill templates, and the decode tile (`decode_f16.py`) for decode-shaped calls (S_q × G ≤ 32), split-KV and PackGQA | 12.x | same dtype as KV | none, causal (bottom-right), causal + 128-token window with sinks | 64, 128, 256 |
+| f16, bf16 | FROST SM120 templates (`python/cudnn/sdpa/fwd/kernels/sm120/`), exported ahead of time with run-time batch, sequence lengths, head counts and strides: the prefill templates, and the decode tile (`decode_f16_key_group/kernel.py`) for decode-shaped calls (S_q × G ≤ 32), split-KV and PackGQA | 12.x | same dtype as KV | none, causal (bottom-right), causal + 128-token window with sinks | 64, 128, 256 |
 | q8_0, q4_0 (ggml blocks) | flash-decode over the quantized cache (`aot/attention/src/decode_q8_q4.cu`) | 8.x, 12.x | f32 | none or an additive f16 `[b, s_q, s_kv]` mask | 128, 256 |
 
 The plan's `kv_dtype` picks the backend. A combination outside this table fails `plan_create` with
@@ -186,7 +186,7 @@ instead, and `test_aot_attention --compare-lib` checks that both libraries produ
 ## Limits
 
 - **Architecture:** f16/bf16 KV needs 12.x; q8_0/q4_0 KV needs 8.x or 12.x. Hopper and datacenter Blackwell (9.x, 10.x)
-  are not built. The 12.1 path is exercised only by the CI `aot/attention:test:sm121` job.
+  are not built.
 - **Masks:** the f16/bf16 kernels mask by index. There is no mask tensor, ALiBi or softcap, and a sliding window is built
   only with sinks at d = 64. A caller with a causal mask tensor (llama.cpp's `KQ_mask`) has to recognize it as causal.
 - **Outputs and sequences:** there is no LSE output. Batches are dense: every sequence has the same `s_q` and `s_kv`.

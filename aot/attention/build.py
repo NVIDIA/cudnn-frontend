@@ -95,10 +95,9 @@ def _sel_init(repo_python: str):
 def _candidates(c: V.ShapeClass, g: int, sm: int, units: int, sq: int, skv: int):
     import cudnn
     from cudnn.sdpa.fwd import heuristics as heur
-    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+    from cudnn.sdpa.fwd.kernels.sm120 import half_exact_contract
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
-    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
     facts = SdpaGraphFacts(
         b=1,
         h_q=units * g,
@@ -117,7 +116,9 @@ def _candidates(c: V.ShapeClass, g: int, sm: int, units: int, sq: int, skv: int)
         device_sm_count=sm,
     )
     out = []
-    for plan in heur.recommend("A", facts, {spec.name: 0}):
+    # TILE_M selects the current owner. Decode proposals can still snap to a compiled prefill tile.
+    offered = {name: i for i, name in enumerate(sorted(half_exact_contract.IMPLEMENTATIONS))}
+    for plan in heur.recommend("A", facts, offered):
         k = plan.knobs
         out.append(V.Knobs(g if k.pack_gqa else 0, int(k.sched_policy), int(k.split_kv), int(k.tile_m), int(k.tile_n)))
     return out

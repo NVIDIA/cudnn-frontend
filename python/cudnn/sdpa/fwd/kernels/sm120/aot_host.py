@@ -25,7 +25,6 @@ from cudnn.frost.template_loader import load_template
 from cudnn.sdpa.fwd.config_sm120 import is_decode_tile
 from cudnn.sdpa.fwd.kernels._common_blackwell import _bshd
 
-# The 12.x family target: same SASS as sm_120a for these templates, and loadable on 12.1 (DGX Spark).
 EXPORT_OPTIONS = "--gpu-arch sm_120f"
 
 
@@ -86,7 +85,10 @@ def aot_prefill_host(
 
 
 def _template_path(d: int, q_tile: int) -> str:
-    name = "decode_f16.py" if is_decode_tile(q_tile) else "prefill_d256_f16.py" if d == 256 else "prefill_f16.py"
+    if is_decode_tile(q_tile):
+        name = "decode_f16_key_group/kernel.py"
+    else:
+        name = "d256_f16_all_compute/kernel.py" if d == 256 else "f16_general/kernel.py"
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
 
 

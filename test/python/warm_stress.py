@@ -554,6 +554,7 @@ def assert_warm_stress(case: StressCase, *, validation: Optional[Validation] = N
 # The rendering pin: is the address of an arrive computed from the loaded registers through the kernel-argument mask?
 # ---------------------------------------------------------------------------
 
+_STAGE_LOADS = ("ld.shared", "tcgen05.ld")
 _REGISTER = re.compile(r"%[a-z]+\d+")
 _NO_RESULT = ("st.", "bra", "barrier", "bar.", "cp.async", "fence", "mbarrier.init", "ret", "prefetch", "griddepcontrol", "trap", "exit")
 
@@ -564,18 +565,19 @@ class ArriveSite:
     text: str
     dependent: bool  # the address reaches an `and` whose mask comes from a kernel parameter
     parameter: str = ""  # the parameter symbol of the mask
-    loaded_registers: int = 0  # distinct ld.shared destination registers the masked value is computed from
-    loads: int = 0  # ld.shared instructions among them
+    loaded_registers: int = 0  # distinct shared/TMEM destination registers the masked value is computed from
+    loads: int = 0  # shared/TMEM load instructions among them
 
 
-def release_dependence(ptx_text: str) -> List[ArriveSite]:
+def release_dependence(ptx_text: str, *, named_barrier: Optional[int] = None) -> List[ArriveSite]:
     """Every ``mbarrier.arrive`` (not ``expect_tx``) of a kernel's PTX with what its address is computed from.
 
     A definition-use walk, not an instruction pattern: from the address operand of the arrive backwards through every
     instruction that defines a register on the way (flow-insensitive: every definition of a register counts).  The site is
     ``dependent`` when the walk meets an ``and`` one of whose operands is computed from a kernel parameter alone
-    (``ld.param``) -- the release-zero -- and it reports how many ``ld.shared`` destination registers the other operand is
+    (``ld.param``) -- the release-zero -- and it reports how many shared-memory or TMEM destination registers the other operand is
     computed from.  The walk does not look through a shared-memory load's own address.
+    With a named barrier ID, trace the participant count of its unaligned arrive instead.
     """
     instructions = []  # (line number, predicate register, opcode, results, sources, parameter symbol, text)
     for number, raw in enumerate(ptx_text.splitlines(), start=1):
@@ -588,7 +590,7 @@ def release_dependence(ptx_text: str) -> List[ArriveSite]:
             head, _, text = text.partition(" ")
             predicate = head.lstrip("@!")
             text = text.strip()
-        opcode, _, operands = text.partition(" ")
+        opcode, _, operands = text.expandtabs(1).partition(" ")
         operands = operands.strip()
         opcode = opcode.strip()
         results, rest = [], operands
@@ -614,7 +616,7 @@ def release_dependence(ptx_text: str) -> List[ArriveSite]:
             definitions.setdefault(register, []).append(index)
 
     def closure(registers):
-        """Indices of every instruction the registers are computed from; loads from shared memory and parameters end the walk."""
+        """Indices of every instruction the registers are computed from; stage loads and parameters end the walk."""
         seen, todo = set(), list(registers)
         visited = set()
         while todo:
@@ -627,28 +629,33 @@ def release_dependence(ptx_text: str) -> List[ArriveSite]:
                     continue
                 seen.add(index)
                 opcode = instructions[index][2]
-                if opcode.startswith(("ld.shared", "ld.param")):
+                if opcode.startswith((*_STAGE_LOADS, "ld.param")):
                     continue
                 todo.extend(instructions[index][4])
         return seen
 
     sites = []
     for number, _, opcode, _, _, _, text in instructions:
-        if not opcode.startswith("mbarrier.arrive") or "expect_tx" in opcode:
-            continue
-        match = re.search(r"\[([^\]]+)\]", text)
-        address = _REGISTER.findall(match.group(1)) if match else []
+        if named_barrier is None:
+            if not opcode.startswith("mbarrier.arrive") or "expect_tx" in opcode:
+                continue
+            match = re.search(r"\[([^\]]+)\]", text)
+        else:
+            match = re.fullmatch(rf"(?:bar|barrier)\.arrive\s+{named_barrier},\s*([^;]+);", text)
+            if not match:
+                continue
+        operands = _REGISTER.findall(match.group(1)) if match else []
         site = ArriveSite(number, text, False)
-        for index in sorted(closure(address)):
+        for index in sorted(closure(operands)):
             _, _, and_opcode, _, and_sources, _, _ = instructions[index]
             if not and_opcode.startswith("and.") or len(and_sources) != 2:
                 continue
             for mask, value in ((and_sources[0], and_sources[1]), (and_sources[1], and_sources[0])):
                 mask_from = closure([mask])
                 symbols = {instructions[i][5] for i in mask_from if instructions[i][2].startswith("ld.param")}
-                if not symbols or any(instructions[i][2].startswith("ld.shared") for i in mask_from):
+                if not symbols or any(instructions[i][2].startswith(_STAGE_LOADS) for i in mask_from):
                     continue
-                loads = [i for i in closure([value]) if instructions[i][2].startswith("ld.shared")]
+                loads = [i for i in closure([value]) if instructions[i][2].startswith(_STAGE_LOADS)]
                 wanted = closure([value])
                 registers = set()
                 for i in loads:
@@ -667,7 +674,7 @@ def release_dependence(ptx_text: str) -> List[ArriveSite]:
 
 def assert_release_dependence(ptx_text: str, *, sites: int, words: int) -> List[ArriveSite]:
     """Pin a rendering: exactly ``sites`` arrives whose address is computed, through an ``and`` with a kernel parameter, from at
-    least ``words`` loaded shared-memory registers each.  Returns every arrive site of the PTX for further checks."""
+    least ``words`` loaded shared-memory or TMEM registers each.  Returns every arrive site of the PTX for further checks."""
     found = release_dependence(ptx_text)
     dependent = [site for site in found if site.dependent]
     listing = "\n".join(f"  line {s.line}: dependent={s.dependent} loaded registers={s.loaded_registers} ({s.loads} loads) :: {s.text}" for s in found)

@@ -3,7 +3,7 @@
 
 """The launch sequence of the Qwen Sparse Attention (QSA) backward: its plan, compiled kernels and launch.
 
-The kernels come from ``kernels/bprop_sm100.py``. On SM107 the query-major, key-major and dense pair kernels of
+The kernels come from ``kernels/bprop_sm100.py``. On SM107 the key-major and dense pair kernels of
 ``kernels/bprop_sm107.py`` take their place when the driver offers the oversized shared memory carveout.
 """
 
@@ -16,6 +16,7 @@ from typing import Optional
 
 import torch
 
+import cutlass
 import cutlass.cute as cute
 from cuda.bindings import driver as cuda_driver
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
@@ -25,14 +26,12 @@ from cudnn.frost.compiled_cache import compile_cached, template_key
 
 from .kernels import bprop_sm100
 from .kernels.bprop_sm100 import (
-    BF16,
     D,
     DENSE_QUERIES_MAX,
     DP_G,
     DP_SYNC,
     DP_TT,
     DP_U_MAX,
-    DQ_PARTS_DEFAULT,
     F32,
     GQ,
     I32,
@@ -94,8 +93,8 @@ class LaunchPlan:
 
     ``seq_mode`` SEQ_SINGLE treats the T rows as one sequence, SEQ_CU takes the caller's ``cu_seqlens`` of ``num_seqs``
     sequences, SEQ_ORIGIN derives the sequences on the device from the per-token origins (at most ``num_seqs`` of
-    them). The per-sequence dense / sparse split is decided on the device. ``rubin`` runs the query-major, key-major and
-    dense pair kernels of ``bprop_sm107`` (SM107 only).
+    them). The per-sequence dense / sparse split is decided on the device. ``rubin`` runs the key-major and dense pair
+    kernels of ``bprop_sm107`` (SM107 only).
     """
 
     def __init__(
@@ -108,13 +107,11 @@ class LaunchPlan:
         max_seq_len: Optional[int] = None,
         arch: int = 100,
         gq: int = GQ,
-        dq_parts: int = DQ_PARTS_DEFAULT,
         rubin: bool = False,
         deterministic: bool = False,
     ):
         T = int(seq_len)
         assert hkv in (1, 2), f"{hkv} KV heads"
-        assert dq_parts in (1, 3), f"{dq_parts} dS parts"
         assert gq == GQ or (gq == 6 and hkv == 1), f"{gq} query heads per KV head with {hkv} KV heads"
         assert 1 <= T <= max_packed_len(hkv, gq), f"sequence length {T} outside [1, {max_packed_len(hkv, gq)}]"
         assert not rubin or arch == 107, f"the SM107 kernels on SM{arch}"
@@ -126,7 +123,6 @@ class LaunchPlan:
         self.deterministic = bool(deterministic)
         self.hkv = hkv
         self.gq = gq
-        self.dq_parts = dq_parts
         self.arch = int(arch)
         self.seq_len = T
         self.seq_mode = seq_mode
@@ -248,7 +244,6 @@ def plan_for(
     seq_mode: int,
     num_seqs: int = 1,
     gq: int = GQ,
-    dq_parts: int = DQ_PARTS_DEFAULT,
     max_seq_len: Optional[int] = None,
     deterministic: bool = False,
 ) -> LaunchPlan:
@@ -262,7 +257,6 @@ def plan_for(
         int(gq),
         bool(deterministic),
         None if max_seq_len is None else int(max_seq_len),
-        int(dq_parts),
     )
     with _PLANS_LOCK:
         plan = _PLANS.pop(key, None)
@@ -284,7 +278,6 @@ def plan_for(
                 max_seq_len,
                 arch=arch,
                 gq=gq,
-                dq_parts=dq_parts,
                 rubin=rubin,
                 deterministic=deterministic,
             )
@@ -301,17 +294,17 @@ def _fake(dtype, shape, sym, align=16):
 
 
 @lru_cache(maxsize=None)
-def _compile_args(hkv: int, gq: int, parts: int, rubin: bool, det: int) -> dict:
+def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
     """Storage-free kernel signatures, reused across plans. The shared cache owns the CUDA objects."""
     HQ = gq * hkv
-    query_host, key_host, dense_host = _sparse_query_host, _sparse_key_host, _dpair_host
+    key_host, dense_host = _sparse_key_host, _dpair_host
     if rubin:
         from .kernels import bprop_sm107
 
-        query_host, key_host, dense_host = bprop_sm107._sparse_query_host, bprop_sm107._sparse_key_host, bprop_sm107._dpair_host
+        key_host, dense_host = bprop_sm107._sparse_key_host, bprop_sm107._dpair_host
     sym_t = cute.sym_int64()
-    f_q = _fake(BF16, (None, HQ, D), sym_t)
-    f_kv = _fake(BF16, (None, hkv, D), sym_t)
+    f_q = _fake(dtype, (None, HQ, D), sym_t)
+    f_kv = _fake(dtype, (None, hkv, D), sym_t)
     f_out = _fake(F32, (None, HQ, D), sym_t)
     f_lse = _fake(F32, (HQ, None), sym_t, align=4)
     f_delta = _fake(F32, (None, HQ), sym_t)
@@ -406,7 +399,7 @@ def _compile_args(hkv: int, gq: int, parts: int, rubin: bool, det: int) -> dict:
         "scan": lambda: (_scan_host, f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "fill": lambda: (_fill_host, f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "query": lambda: (
-            query_host,
+            _sparse_query_host,
             f_q,
             f_kv,
             f_kv,
@@ -427,11 +420,10 @@ def _compile_args(hkv: int, gq: int, parts: int, rubin: bool, det: int) -> dict:
             F32(1),
             hkv,
             gq,
-            parts,
             stream,
         ),
-        "dense": lambda: (dense_host, *dense_fakes, 0, hkv, gq, parts, det, stream),
-        "dense_pdl": lambda: (dense_host, *dense_fakes, 1, hkv, gq, parts, det, stream),
+        "dense": lambda: (dense_host, *dense_fakes, 0, hkv, gq, det, stream),
+        "dense_pdl": lambda: (dense_host, *dense_fakes, 1, hkv, gq, det, stream),
         "fin": lambda: (_fin_host, *fin_fakes, 0, hkv, gq, stream),
         "fin_sparse": lambda: (_fin_host, *fin_fakes, 1, hkv, gq, stream),
     }
@@ -458,7 +450,7 @@ def _compile_args(hkv: int, gq: int, parts: int, rubin: bool, det: int) -> dict:
     return {name: build() for name, build in builders.items()}
 
 
-def compile_kernels(plan: LaunchPlan) -> dict:
+def compile_kernels(plan: LaunchPlan, dtype) -> dict:
     """Compile the launch sequence of the plan's path through the device-aware compiled cache.
 
     Every extent is symbolic, so one set of artifacts serves all sequence lengths of a path on one architecture.
@@ -469,9 +461,9 @@ def compile_kernels(plan: LaunchPlan) -> dict:
     else:
         names += ["dense", "fin_sparse" if plan.sum_sparse else "fin"]
     config = {
+        "dtype": dtype,
         "hkv": plan.hkv,
         "gq": plan.gq,
-        "parts": plan.dq_parts,
         "arch": plan.arch,
         "sources": SOURCE_DIGESTS,
         "sm107": _SM107_SOURCE_DIGEST if plan.rubin else None,
@@ -479,7 +471,7 @@ def compile_kernels(plan: LaunchPlan) -> dict:
     key = template_key(globals(), config, "compile_kernels")
     # only the dense pair kernel has an ordered form
     dense_key = template_key(globals(), {**config, "deterministic": True}, "compile_kernels") if plan.deterministic else key
-    args = _compile_args(plan.hkv, plan.gq, plan.dq_parts, plan.rubin, int(plan.deterministic))
+    args = _compile_args(dtype, plan.hkv, plan.gq, plan.rubin, int(plan.deterministic))
     options = f"--enable-tvm-ffi --gpu-arch=sm_{plan.arch}a"
     return {
         name: compile_cached(*args[name], cache_key=dense_key if name.startswith("dense") else key, symbol=f"qsa_backward_{name}", options=options)
@@ -675,9 +667,7 @@ def dsl_cuda_major():
     return CUDA_VERSION.major
 
 
-def backward(
-    grad_out, q, k, v, out_fp32, lse, sel_blocks, lo, hi, tok_base, block_first, block_last, scale, arch, dq_parts=DQ_PARTS_DEFAULT, deterministic=False
-):
+def backward(grad_out, q, k, v, out_fp32, lse, sel_blocks, lo, hi, tok_base, block_first, block_last, scale, arch, deterministic=False):
     """``cudnn.ops.qsa_backward`` on SM100 / SM103 / SM107: the compacted selection through the launch sequence above."""
     from cudnn.api_base import TupleDict, WorkspaceCarver
     from . import _metadata
@@ -686,15 +676,13 @@ def backward(
     if hkv == 1 and dsl_cuda_major() < 13:
         # the one-KV-head key-major kernel crashes the CUDA 12 DSL compiler
         raise NotImplementedError(
-            "QSA backward with one KV head requires the CUDA 13 build of CuTe DSL: install 'nvidia-cutlass-dsl[cu13]>=4.7.0' with a CUDA 13 compatible driver"
+            "QSA backward with one KV head requires the CUDA 13 build of CuTe DSL: install 'nvidia-cutlass-dsl[cu13]>=4.8.0' with a CUDA 13 compatible driver"
         )
     stream = cuda_driver.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
     ids, counts = _metadata.compact(sel_blocks, lo, hi, block_first, block_last, arch, stream)
     # the sequences come from tok_base on the device. There are at most as many as blocks.
-    plan = plan_for(
-        total, q.device, hkv, SEQ_ORIGIN, num_seqs=min(total, block_first.shape[0]), gq=q.shape[1] // hkv, dq_parts=dq_parts, deterministic=deterministic
-    )
-    fns = compile_kernels(plan)
+    plan = plan_for(total, q.device, hkv, SEQ_ORIGIN, num_seqs=min(total, block_first.shape[0]), gq=q.shape[1] // hkv, deterministic=deterministic)
+    fns = compile_kernels(plan, {torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16}[q.dtype])
     workspace = torch.empty(plan.workspace_bytes(), dtype=torch.uint8, device=q.device)
     scratch = plan.carve(WorkspaceCarver(workspace, plan.workspace_bytes(), "qsa_backward"))
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)

@@ -68,7 +68,7 @@ Notes:
 
 The tensor parameters are type-erased: torch tensors and JAX arrays are both accepted (torch is only imported when torch tensors/dtypes are passed, jax only when JAX arrays are passed). Dtype parameters accept torch dtypes, numpy/ml_dtypes dtypes, dtype name strings, or `cutlass` types. The JAX contract matches gemm_amax (see `gemm_amax.md` "Using JAX arrays"): A/B k-major `(M, K, 1)`/`(N, K, 1)`, outputs n-major only, batch `L == 1`, SF tensors accepted in the physical C-contiguous atom shape `(L, MN', K', 32, 4, 4)`; the eager entry points run on the CUDA legacy default stream (synchronize before reading outputs).
 
-For jitted JAX programs, use **`gemm_swiglu_jax_sm100`** — an XLA custom call (built on `cudnn.jax.call` / CuTeDSL's native `cutlass.jax` bridge, `jax` dependency group) that runs on XLA's compute stream, returns fresh `(ab12, c)` arrays, and composes with `jax.jit`. Both the standard and the blockscaled MXFP8 quantized kernels are supported. `alpha` is a static (trace-time) parameter.
+For jitted JAX programs, use **`gemm_swiglu_jax_sm100`** — an XLA custom call (built on `cutlass.jax.cutlass_call` / CuTeDSL's native `cutlass.jax` bridge, `jax` dependency group) that runs on XLA's compute stream, returns fresh `(ab12, c)` arrays, and composes with `jax.jit`. Both the standard and the blockscaled MXFP8 quantized kernels are supported. `alpha` is a static (trace-time) parameter.
 
 ```python
 from cudnn import gemm_swiglu_jax_sm100
@@ -78,6 +78,38 @@ def swiglu_mlp(a, b):
     ab12, c = gemm_swiglu_jax_sm100(a, b, alpha=1.0, ab12_dtype=jnp.float32, c_dtype=jnp.bfloat16)
     return c
 ```
+
+### Selectable activation: `cudnn.ops.gemm_glu_forward`
+
+`cudnn.ops.gemm_glu_forward` and `cudnn.ops.gemm_glu_forward_jax` are the same kernels with a selectable activation. `gemm_swiglu_wrapper_sm100` and `gemm_swiglu_jax_sm100` are aliases of them, and `GemmSwigluSm100` takes `act_func` too. The arguments below are appended after the existing ones.
+
+```python
+from cudnn.ops import gemm_glu_forward
+
+result = gemm_glu_forward(
+    a_tensor,
+    b_tensor,
+    act_func="geglu",  # "swiglu" (default) or "geglu"
+    linear_offset=None,  # None -> 1.0 for geglu
+    geglu_alpha=1.702,
+    glu_clamp_max=7.0,
+    glu_clamp_min=-7.0,
+)
+```
+
+With `act_func="geglu"`:
+
+$$
+C[:, \, bG:(b+1)G, \, :] = \left(\operatorname{clamp}(X_b, c_{min}, c_{max}) + o\right) \cdot \hat{G}_b \cdot \sigma(a \, \hat{G}_b), \quad
+\hat{G}_b = \min(G_b, c_{max})
+$$
+
+where `o = linear_offset`, `a = geglu_alpha`, `c_max = glu_clamp_max` and `c_min = glu_clamp_min` (the gate has no lower clamp), matching the grouped `grouped_gemm_glu` GeGLU.
+
+- `AB12` is never clamped.
+- `linear_offset`, `geglu_alpha` and the clamps are runtime parameters (one compiled kernel serves any value; static under `jax.jit`) and are ignored for `"swiglu"`.
+- `"geglu"` requires `acc_dtype == float32`.
+- `act_func="situglu"` raises `NotImplementedError`; it exists only in the block-scaled grouped GEMM GLU.
 
 ### High-level wrapper (Standard Mode)
 

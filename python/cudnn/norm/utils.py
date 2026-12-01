@@ -54,17 +54,13 @@ def is_aligned_contiguous_vector(t):
     return t is None or (t.stride(0) == 1 and t.data_ptr() % 16 == 0)
 
 
-def sm_count():
-    """Multiprocessor count of the current device (cached)."""
-    global _SM_COUNT
-    if _SM_COUNT is None:
-        import torch
+def sm_count() -> int:
+    """Multiprocessor count of the build or current CUDA device, cached per device."""
+    from cudnn.frost.device import current_device, multiprocessor_count
 
-        _SM_COUNT = torch.cuda.get_device_properties(0).multi_processor_count
-    return _SM_COUNT
+    return multiprocessor_count(current_device())
 
 
-_SM_COUNT = None
 _COOP_OCC = {}
 COOP_OCC_MAX = 4
 
@@ -97,31 +93,15 @@ def run_coop(key, run):
             occ //= 2
 
 
-_SMEM_CAPACITY = None
-
-
 def smem_capacity():
-    """Per-block shared memory budget for the CURRENT architecture, via the CuTe DSL.
+    """Opt-in per-block shared memory limit of the build/current CUDA device.
 
-    ``cutlass.memory.get_smem_capacity_in_bytes()`` resolves the running arch through
-    ``CuTeDSL.get_arch_enum()`` and returns the per-BLOCK opt-in limit, which is what a
-    launch is actually validated against. Two reasons not to hardcode it:
-
-    * it is architecture-dependent -- 232448 on sm_90/sm_100, but 101376 on sm_120, so
-      a Blackwell constant does not merely mis-tune elsewhere, it over-requests and the
-      launch fails;
-    * it is NOT ``shared_memory_per_multiprocessor`` (233472 on sm_100). Sizing against
-      the per-SM figure leaves a 1 KB window where the driver rejects the launch
-      instead of us rejecting it first.
-
-    Queried once and cached; the call itself is ~4 us.
+    Use the per-device driver cache: the DSL's ambient architecture may describe
+    another GPU, and the larger per-SM limit is not a valid per-block budget.
     """
-    global _SMEM_CAPACITY
-    if _SMEM_CAPACITY is None:
-        from cutlass.memory import get_smem_capacity_in_bytes
+    from cudnn.frost.device import current_device, shared_memory_per_block_optin
 
-        _SMEM_CAPACITY = int(get_smem_capacity_in_bytes())
-    return _SMEM_CAPACITY
+    return shared_memory_per_block_optin(current_device())
 
 
 def smem_budget(preferred_bytes):
@@ -171,24 +151,13 @@ def unsupported_device_reason(device):
     return _DEVICE_FLOOR_ERROR[index]
 
 
-_HAS_TMEM = {}
-
-
 def has_tmem():
-    """Whether the current device has tensor memory (``tcgen05``): the SM10x/SM11x
-    parts. On SM90 the TMEM cache tiers are disabled and the smem tiers serve.
+    """Whether the build or current device has tensor memory (``tcgen05``): the SM10x/SM11x
+    parts. On SM90 the TMEM cache tiers are disabled and the smem tiers serve."""
+    from cudnn._device import device_info
+    from cudnn.frost.device import current_device
 
-    Cached per device ordinal: the kernels launch on the current device, and a
-    process can hold an SM100 and an SM90 part."""
-    import torch
-
-    device = torch.cuda.current_device()
-    if device not in _HAS_TMEM:
-        _HAS_TMEM[device] = torch.cuda.get_device_capability(device)[0] in (10, 11)
-    return _HAS_TMEM[device]
-
-
-_SMEM_PER_SM = None
+    return device_info(current_device()).compute_capability[0] in (10, 11)
 
 
 def smem_per_sm():
@@ -198,21 +167,15 @@ def smem_per_sm():
     more than ``smem_per_sm() // (occ + 1)`` so that only ``occ`` CTAs can co-reside,
     which is what makes the per-CTA TMEM budget enforceable. The CuTe DSL exposes only
     the per-BLOCK limit (232448 on sm_100) and this is the per-SM total (233472), so
-    it comes from the device properties -- still queried, not hardcoded.
+    it comes from the build or current device's properties -- still queried, not hardcoded.
     """
-    global _SMEM_PER_SM
-    if _SMEM_PER_SM is None:
-        import torch
+    from cudnn._device import device_info
+    from cudnn.frost.device import current_device
 
-        prop = torch.cuda.get_device_properties(0)
-        _SMEM_PER_SM = int(getattr(prop, "shared_memory_per_multiprocessor", 0)) or smem_capacity()
-    return _SMEM_PER_SM
+    return device_info(current_device()).shared_memory_per_multiprocessor or smem_capacity()
 
 
-_EXT_STREAMS: dict = {}
-
-
-def on_stream(raw):
+def on_stream(raw, device=None):
     """Context manager putting torch's current stream on the graph's execution stream.
 
     The engines reach the GPU two ways -- CuTe kernel launches and torch ``copy_``
@@ -229,26 +192,16 @@ def on_stream(raw):
     leaves whatever side stream happens to be current in force -- a producer
     queued on the requested default stream then goes unwaited for and the norm
     reads the stale input. The two cases look identical and behave oppositely,
-    so they are kept apart here.
-
-    ``ExternalStream`` objects are cached because building one per execute is
-    pure overhead on the hot path.
+    so they are kept apart here. ``device`` is the plan's GPU (the current one when None).
     """
-    import torch
+    from cudnn._torch_stream import _raw_current_stream, stream_context
 
-    if raw is None:
-        return torch.cuda.stream(None)  # no stream requested: leave the current one alone
-    handle = int(raw)
-    from cudnn._torch_stream import _raw_current_stream
+    if raw is not None:
+        import torch
 
-    if handle == _raw_current_stream(torch, torch.cuda.current_device()):
-        return nullcontext()  # the requested stream is already current (the usual call): entering it again is pure cost
-    if handle == 0:
-        return torch.cuda.stream(torch.cuda.default_stream())  # explicitly the default stream
-    s = _EXT_STREAMS.get(handle)
-    if s is None:
-        s = _EXT_STREAMS[handle] = torch.cuda.ExternalStream(handle)
-    return torch.cuda.stream(s)
+        if int(raw) == _raw_current_stream(torch, device):
+            return nullcontext()  # the usual call: skip the generator context entirely
+    return stream_context(raw, device)
 
 
 def fake_stream():
