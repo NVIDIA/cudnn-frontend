@@ -411,6 +411,16 @@ product by an epilogue that applies SiLU(gate) x up and writes packed FP4 codes 
 E4M3 block scales, stages the first weight tiles before the dependent-launch wait, and
 adds the host entry with its typed declines.
 
+The absorbed-MLA decode kernels in python/cudnn/sdpa/fwd/kernels/sm100/mla_decode/
+(mla_decode_fp16.py, mla_decode_fp8.py, mla_reducer.py, mla_helpers.py) are vendored from
+FlashInfer's CuTe DSL monolithic MLA decode (flashinfer/cute_dsl/attention/monolithic/, last
+changed at commit b4af846126d25a846b672ef631a2c56935a32f15), which derives from the CUTLASS
+example examples/python/CuTeDSL/blackwell/mla/ (entry 3). The files carry NVIDIA's BSD-3-Clause
+notice and keep it; mla_decode_fp16.py and mla_helpers.py are unchanged, and the local edits to
+mla_decode_fp8.py and mla_reducer.py (device-resident FP8 scales and the Amax_O output) are
+licensed under Apache-2.0 and listed in that package's PORTING.md. FlashInfer's launcher
+(Apache-2.0) is not copied; the cuDNN Frontend host is its own.
+
 FlashInfer's NOTICE:
 
     FlashInfer

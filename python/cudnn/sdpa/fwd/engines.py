@@ -123,6 +123,7 @@ from .kernels.sm107.d128_fp8_multi_q import contract as _sm107_small_fp8_owner
 from .kernels.sm107.d128_fp8_swap_ab import contract as _sm107_swap_fp8_owner
 from .kernels.sm107 import mxfp8_contract as _sm107_mxfp8
 from .kernels.sm100.d128_fp8_dual_kv import contract as _small_fp8_dual_kv
+from .kernels.sm100.mla_decode import contract as _mla_decode
 from .kernels.sm100.d128_fp8_swap_ab import contract as _small_fp8_swap_ab
 from .kernels.sm100.d192_f16_multi_q import contract as _d192_half_multi_q
 from .kernels.sm100.d128_f16_single_q import contract as _half_single_q
@@ -1944,6 +1945,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if delegated == (facts.d_qk, facts.d_v):
             return f"exact sm{major}{minor} {precision} D{facts.d_qk}/V{facts.d_v} is owned by the explicit implementation engines"
         return f"sm{major}{minor} {precision} D{facts.d_qk}/V{facts.d_v} (padded to D{delegated[0]}/V{delegated[1]}) is owned by the explicit implementation engines"
+    if capabilities.implementation in (_mla_decode.NAME, _mla_decode.FP8_NAME):
+        reason = _mla_decode.mismatch(facts, knobs, fp8=capabilities.implementation == _mla_decode.FP8_NAME)
+        if reason is not None:
+            return reason
     if capabilities.implementation in _sm107_small_half.IMPLEMENTATIONS:
         if not _sm107_small_half.in_domain(facts):
             return "requires SM107 and supported half small-head graph declarations"
@@ -3488,6 +3493,50 @@ def _sm100_d512_specs():
             partial(two_by_two_host.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
             packed_hn_stats_override=two_by_two_host.PACKED_HN_STATS_OVERRIDE,
         ),
+    )
+
+
+def _sm100_mla_decode_specs():
+    """Absorbed-MLA decode (D576/V512, one latent KV head, paged): one body per precision, vendored kernels."""
+    from .kernels.sm100.mla_decode.host import lower
+
+    shape = frozenset({_mla_decode.D_SHAPE})
+    half = replace(
+        _sm100_d512_specs()[1].capabilities,
+        implementation=_mla_decode.NAME,
+        d_shapes=shape,
+        d_envelope_floors=(),
+        paged_d_shapes=shape,
+        split_kv_supported=True,
+        split_d_shapes=shape,
+        pack_gqas=frozenset({True}),
+        pack_gqa_d_shapes=shape,
+        pack_gqa_partial_d_shapes=None,
+        pack_gqa_requires_divisible=False,
+        thd=False,
+        thd_pack_gqa_d_shapes=frozenset(),
+        thd_padded_stats=False,
+        cu_seq_len=False,
+        stats=False,
+        sink=False,
+        swa=False,
+        right_band_widening=False,
+        layouts=frozenset({"bshd", "dense_flex"}),
+        tile_ms=frozenset({_mla_decode.TILE_M}),
+        tile_ns=frozenset({_mla_decode.TILE_N}),
+        cgas=frozenset({_mla_decode.CGA}),
+        sched_policies=frozenset({SCHED_NATURAL}),
+    )
+    fp8 = replace(
+        half,
+        implementation=_mla_decode.FP8_NAME,
+        is_fp8=True,
+        dtypes=frozenset({cudnn.data_type.FP8_E4M3}),
+        out_dtypes=frozenset({cudnn.data_type.BFLOAT16, cudnn.data_type.HALF, cudnn.data_type.FP8_E4M3}),
+    )
+    return (
+        EngineSpec(_mla_decode.NAME, half, partial(lower, fp8=False)),
+        EngineSpec(_mla_decode.FP8_NAME, fp8, partial(lower, fp8=True)),
     )
 
 
@@ -6126,6 +6175,7 @@ ENGINE_SPECS = (
     *_sm100_small_half_specs(),
     *_sm100_d256_specs(),
     *_sm100_d512_specs(),
+    *_sm100_mla_decode_specs(),
     _sm100_mxfp8_spec(),
     _sm100_d256_mxfp8_spec(),
     *_sm100_small_mxfp8_specs(),

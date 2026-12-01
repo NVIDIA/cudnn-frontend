@@ -4236,7 +4236,37 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
 
 
 def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
-    """Generate and validate the requested mode before bias recovery."""
+    """Generate and validate the requested mode before bias recovery: the absorbed-MLA decode body's splits first
+    where it owns the graph, then the general bodies' candidates."""
+    mla = _recommend_mla_decode(kind, facts, offered)
+    rest = _recommend_bodies(kind, facts, offered)
+    return mla + [p for p in rest if p not in mla]
+
+
+def _recommend_mla_decode(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """The chosen split, then its neighbours and the unsplit launch (kind A); the unsplit launch alone (FALLBACK)."""
+    from .kernels.sm100.mla_decode import contract as mla
+
+    if not mla.in_domain(facts):
+        return []
+    name = mla.FP8_NAME if facts.is_fp8 else mla.NAME
+    engine_id = offered.get(name)
+    if engine_id is None:
+        return []
+    caps = next(s for s in ENGINE_SPECS if s.name == name).capabilities
+    chosen = mla.choose_split(facts.b, facts.h_q, facts.s_q, facts.s_kv, int(facts.device_sm_count or 0))
+    splits = [chosen, chosen * 2, chosen // 2, 1] if kind == "A" else [1]
+    out = []
+    for split in splits:
+        knobs = SdpaFwdKnobs(sched_policy=SCHED_NATURAL, tile_m=mla.TILE_M, tile_n=mla.TILE_N, cga=mla.CGA, pack_gqa=True, split_kv=split)
+        plan = PlanConfig(engine_id, knobs)
+        if 1 <= split <= mla.MAX_SPLITS and plan not in out and mismatch(caps, facts, knobs) is None:
+            out.append(plan)
+    return out
+
+
+def _recommend_bodies(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """Generate and validate the requested mode for the general bodies."""
     from .kernels.sm107 import d512_half_contract as sm107_wide_half
 
     from .kernels.sm107 import shared_half_contract as sm107_half

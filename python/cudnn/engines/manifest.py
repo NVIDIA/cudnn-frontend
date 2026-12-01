@@ -390,6 +390,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm107_d192_mxfp8_multi_q": EngineSlot(66),
             "sdpa_fwd_sm107_d256_mxfp8_single_q": EngineSlot(67),
             "sdpa_fwd_sm107_d512_mxfp8_role_split": EngineSlot(68),
+            "sdpa_fwd_sm100_mla_decode": EngineSlot(75),
+            "sdpa_fwd_sm100_mla_decode_fp8": EngineSlot(76),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         heuristics=("cudnn.sdpa.fwd.heuristics", "propose"),

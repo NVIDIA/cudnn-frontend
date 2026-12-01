@@ -403,41 +403,25 @@ def test_paged_d512_decode_follows_the_generated_entry_and_trails_without_one():
 
 
 @pytest.mark.L0
-def test_paged_d576_mla_decode_leads_past_its_work_floor():
-    """Paged bf16 D576x512 MLA decode leads at s_q == 1 once log2(h_q * b * S_kv) passes the generated table's threshold
-    (study sm100_d576_decode_20261027, cc 10.0; log2_work is the table's cost proxy); dense K/V, a window or a sink keep the backend's decode engine;
-    f16 follows its bf16 twin (f16_transfer_sm100_20261129);
-    multi-token decode keeps the decode-shaped LEAD; graphs outside the table (an unmeasured part such as cc 10.1) keep the #1933 hand floor."""
-    import math
-
-    from cudnn.sdpa import placement_table
+def test_paged_d576_mla_decode_belongs_to_the_mla_bodies():
+    """Paged absorbed-MLA decode (D576/V512, one KV head) is served by the MLA decode bodies, which lead every graph they
+    admit. The legacy row has no paged D576 q1 / MTP entry left: past the table its D576 s_q == 1 arm trails, dense K/V keeps
+    study sm100_d576_dense_decode_rt924_20261030, and multi-token decode keeps the decode-shaped lead."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
-    spec = next(spec for spec in ENGINE_SPECS if spec.name == _SM100)
+    by_name = {spec.name: spec for spec in ENGINE_SPECS}
+    spec = by_name[_SM100]
     mla = dict(d_qk=576, d_v=512, h_kv=1, has_paged_kv=True, padded=True, page_size=64, causal=False, bottom_right=False)
-    entry = placement_table.TABLE[(_SM100, (10, 0), "bf16", (576, 512), "q1", "paged", "none", False, "gqa", False)]
-    assert entry.direction == "ge"
-    for h_q in (16, 32, 64, 128):
-        for b in (1, 8, 32, 128):
-            for s_kv in (2048, 8192, 32768, 131072):
-                facts = _facts(s_q=1, h_q=h_q, b=b, s_kv=s_kv, **mla)
-                want = placement.LEAD if placement_table.log2_work(facts) >= entry.log2_work else placement.TRAIL
-                assert placement.place(spec, facts) == want, (h_q, b, s_kv)
+    for h_q, b, s_kv in ((16, 1, 2048), (128, 128, 131072), (64, 8, 8191)):
+        facts = _facts(s_q=1, h_q=h_q, b=b, s_kv=s_kv, **mla)
+        assert placement.place(by_name["sdpa_fwd_sm100_mla_decode"], facts) == placement.LEAD
+        assert placement.place(by_name["sdpa_fwd_sm100_mla_decode_fp8"], facts) == placement.LEAD
+        assert placement.place(spec, facts) == placement.TRAIL
     lead = dict(h_q=64, b=64, s_kv=8192)
-    assert placement.place(spec, _facts(s_q=1, **lead, **mla)) == placement.LEAD
     dense = {**mla, "has_paged_kv": False, "page_size": 0}
-    assert placement.place(spec, _facts(s_q=1, **lead, **dense)) == placement.LEAD  # study sm100_d576_dense_decode_20261030
-    assert placement.place(spec, _facts(s_q=1, device_cc=(10, 1), **lead, **dense)) == placement.TRAIL  # no entry: hand floor (paged only)
-    assert placement.place(spec, _facts(s_q=1, dtype=cudnn.data_type.HALF, **lead, **mla)) == placement.LEAD
-    assert placement.place(spec, _facts(s_q=1, window_left=128, **lead, **mla)) == placement.TRAIL
-    assert placement.place(spec, _facts(s_q=1, has_sink=True, **lead, **mla)) == placement.TRAIL
-    # 2**19: v2 timed it as a loss (backend 37.4 us, its split-KV reduction uncounted); re-timed 51.0 us vs FROST 41.6 us
-    assert placement.place(spec, _facts(s_q=1, h_q=16, b=1, s_kv=32768, **mla)) == placement.LEAD
+    assert placement.place(spec, _facts(s_q=1, **lead, **dense)) == placement.LEAD
+    assert placement.place(spec, _facts(s_q=1, device_cc=(10, 1), **lead, **dense)) == placement.TRAIL
     assert placement.place(spec, _facts(s_q=4, h_q=16, b=1, s_kv=2048, **mla)) == placement.LEAD
-    # Outside the table (another SM100-row part, a bounded declaration) the #1933 hand floor still decides.
-    assert placement.place(spec, _facts(s_q=1, device_cc=(10, 1), **lead, **mla)) == placement.LEAD
-    assert placement.place(spec, _facts(s_q=1, shape_overrides=True, **lead, **mla)) == placement.LEAD
-    assert placement.place(spec, _facts(s_q=1, device_cc=(10, 1), h_q=16, b=1, s_kv=32768, **mla)) == placement.TRAIL
 
 
 @pytest.mark.L0

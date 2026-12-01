@@ -41,6 +41,11 @@ def _facts(**over):
     return SdpaGraphFacts(**base)
 
 
+# Paged one-KV-head D512 decode: the specimen class for generic table mechanics. Paged absorbed-MLA (D576/V512) decode now
+# belongs to the MLA decode bodies and has no table entry.
+_D512 = dict(d_qk=512, d_v=512, page_size=64, padded=True)
+
+
 @pytest.mark.L0
 def test_entries_are_well_formed_and_name_known_rows():
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS as BWD
@@ -102,8 +107,8 @@ def test_class_key_ignores_bottom_right_causal_for_one_query_row():
 @pytest.mark.parametrize("feature", [dict(has_bias=True), dict(has_dropout=True), dict(right_band_widening=True), dict(is_fp8=True)])
 def test_unmeasured_features_never_reach_the_table(feature):
     row = "sdpa_fwd_prefill_sm100"
-    assert pt.lookup(row, _facts()) is not None, "the D576 decode entry should answer the plain graph"
-    assert pt.lookup(row, _facts(**feature)) is None
+    assert pt.lookup(row, _facts(**_D512)) is not None, "the d512 decode entry should answer the plain graph"
+    assert pt.lookup(row, _facts(**_D512, **feature)) is None
 
 
 @pytest.mark.L0
@@ -111,20 +116,20 @@ def test_bounded_declaration_is_its_own_class():
     """A bounded declaration (``shape_overrides``) serves every live shape up to the declared one, so an exact graph's entry
     never answers it: its class differs only in the layout, and it has no entry until a study measures it."""
     row = "sdpa_fwd_prefill_sm100"
-    exact, bounded = pt.class_key(row, _facts()), pt.class_key(row, _facts(shape_overrides=True))
+    exact, bounded = pt.class_key(row, _facts(**_D512)), pt.class_key(row, _facts(shape_overrides=True, **_D512))
     assert bounded[5] == exact[5] + "_bounded" and bounded[:5] + bounded[6:] == exact[:5] + exact[6:]
-    assert pt.lookup(row, _facts()) is not None and pt.lookup(row, _facts(shape_overrides=True)) is None
+    assert pt.lookup(row, _facts(**_D512)) is not None and pt.lookup(row, _facts(shape_overrides=True, **_D512)) is None
 
 
 @pytest.mark.L0
 def test_threshold_entries_split_on_log2_work():
     row = "sdpa_fwd_prefill_sm100"
-    entry = pt.TABLE[pt.class_key(row, _facts())]
+    entry = pt.TABLE[pt.class_key(row, _facts(**_D512))]
     assert entry.direction == "ge"
-    low, high = _facts(h_q=16, b=1, s_kv=2048), _facts(h_q=128, b=128, s_kv=131072)
+    low, high = _facts(h_q=16, b=1, s_kv=2048, **_D512), _facts(h_q=128, b=128, s_kv=131072, **_D512)
     assert pt.log2_work(low) < entry.log2_work < pt.log2_work(high)
     assert pt.lookup(row, low) is False and pt.lookup(row, high) is True
-    assert pt.lookup(row, _facts(device_cc=(10, 1))) is None  # another part: no study, hand rules decide
+    assert pt.lookup(row, _facts(device_cc=(10, 1), **_D512)) is None  # another part: no study, hand rules decide
 
 
 @pytest.mark.L0
@@ -158,7 +163,7 @@ def test_kv_off_the_tile_is_its_own_class_with_its_own_entry():
             continue
         twin = key[:-1] + (not key[-1],)
         assert twin in pt.TABLE or twin in pt.HAND_RULE_SIDES, key
-    assert pt.lookup(row, _facts(s_kv=49151, h_q=16, b=1)) is True
+    assert pt.lookup(row, _facts(s_kv=65535, h_q=16, b=8, **_D512)) is True
 
 
 @pytest.mark.L0
@@ -211,7 +216,6 @@ def test_cc103_borrows_only_the_studies_its_transfer_check_named(monkeypatch):
     base, studies = pt.PART_TRANSFERS[(10, 3)]
     assert base == (10, 0)
     cases = (
-        dict(),  # paged D576 decode
         dict(d_qk=512, d_v=512, b=8, s_kv=65536, page_size=64, padded=True),  # paged d512 decode
         dict(d_qk=576, d_v=512, has_paged_kv=False, b=1, h_q=96, s_kv=131072),  # dense D576 decode
         dict(d_qk=256, d_v=256, h_q=32, h_kv=2, s_q=2048, s_kv=65536, causal=True, bottom_right=True),  # paged d256 context

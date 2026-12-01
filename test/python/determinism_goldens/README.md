@@ -4,6 +4,27 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 absorbed-MLA decode forward (2026-12-01)
+
+Engines 20575 (FP16/BF16) and 20576 (per-tensor FP8) produced repeatable, batch-invariant O on an SM100 part
+(NVIDIA DRIVE P2021, 68 SMs, driver 595.71, PyTorch 2.14.1+cu130, cuDNN 9.28.1, CuTe DSL 4.8.0). The public graph tests pin
+the plan with an explicit `(engine_id, knobs)` record, so the split count stays fixed across batch changes. The default plan's
+split follows the batch size, so batch invariance holds only with the split pinned. Exact D576/V512, one KV head, 64-token
+shuffled pages, KV lengths 1-1100.
+
+| Check | Measured result |
+| --- | --- |
+| Five cases: BF16 h128 q1 split 1, BF16 h128 q2 split 4, FP16 h16 q1 split 4, E4M3->BF16 h128 q1 split 4, E4M3->E4M3 h16 q2 split 1 with Amax_O | Replay under concurrent work (4x), and the request alone vs packed, reordered, duplicated and among 80 neighbours: O bytewise equal; FP64 reference within tolerance; inputs unmodified |
+| Strict runtime goldens | Not recorded: all 5 skipped (no baseline for this runtime) |
+| Warm/poisoned stress of the 15-stage KV ring (Rule 11) | Not run |
+| SM103 | Not run |
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 pytest -q -p no:randomly sdpa/frost/test_sdpa_mla_decode_determinism.py
+```
+
+5 passed, 5 skipped (goldens).
+
 ### SM90 paged MLA decode forward
 
 Engine 20540 produced repeatable, batch-invariant O and FP32 Stats on H100 80 GB HBM3
