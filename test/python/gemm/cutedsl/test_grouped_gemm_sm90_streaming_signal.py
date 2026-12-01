@@ -261,7 +261,7 @@ def test_output_notify_consumer_reads_each_published_chunk(topology, clusters_be
     """A consumer kernel copies chunk u's D words as soon as it acquires ``signal[u] == u``, while the GEMM still runs.
     Each copy equals the final D, so no chunk was published before every row of it was in global memory."""
     from cutlass.utils import HardwareInfo
-    from gemm.cutedsl._streaming_signal_blockscaled import chunk_consumer, chunk_signal, chunk_words
+    from gemm.cutedsl._streaming_signal_blockscaled import chunk_consumer, chunk_signal, chunk_words, missing_chunks
 
     n, chunk = CONSUMER_CHUNKS[schedule]
     tokens = sig.ROUTINGS["many_experts_64"]
@@ -278,7 +278,7 @@ def test_output_notify_consumer_reads_each_published_chunk(topology, clusters_be
     for attempt in range(2):
         buffers = launcher.buffers(problem)
         signal = chunk_signal(kernel, buffers["workspace"])
-        consume, copied = chunk_consumer(signal, buffers["d"], words, begins, use_pdl=True)
+        consume, copied, late = chunk_consumer(signal, buffers["d"], words, begins, use_pdl=True)
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             if caller_reset:
@@ -286,6 +286,7 @@ def test_output_notify_consumer_reads_each_published_chunk(topology, clusters_be
             launcher.launch(problem, buffers, stream)
             consume(stream)
         torch.cuda.synchronize()
+        assert not late.any(), f"attempt {attempt}: {missing_chunks(late)}"
         assert_same_bytes(sig.outputs(problem, buffers), want, f"attempt {attempt}")
         final = buffers["d"].view(torch.int32).view(-1)
         early = torch.count_nonzero(copied[words.long()] != final[words.long()]).item()
