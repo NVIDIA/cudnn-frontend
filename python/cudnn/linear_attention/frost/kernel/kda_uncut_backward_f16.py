@@ -994,7 +994,6 @@ def build_uncut_backward(
             if ragged_pieces
             else None
         ),
-        compile_host,
     )
     if compile_host is not None or key not in uncut_backward_cache:
         recompute_cfg, bprop_cfg = build_configs(
@@ -1248,7 +1247,7 @@ def build_uncut_backward(
                     leading_dim=3
                 ),
             ]
-        uncut_backward_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_backward_host,
             int(b_t),
             io_dtype,
@@ -1311,6 +1310,9 @@ def build_uncut_backward(
             symbol="frost_la_kda_uncut_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_backward_cache[key] = compiled
+        return compiled
     return uncut_backward_cache[key]
 
 
@@ -1738,7 +1740,6 @@ def build_uncut_summary_backward(
         bool(allow_neg_eigval),
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
-        compile_host,
     )
     if compile_host is not None or key not in uncut_summary_backward_cache:
         flags = dict(
@@ -1815,7 +1816,7 @@ def build_uncut_summary_backward(
             ]
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        uncut_summary_backward_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_summary_backward_host,
             io_dtype,
             int(b_t),
@@ -1849,6 +1850,9 @@ def build_uncut_summary_backward(
             symbol="frost_la_kda_uncut_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_summary_backward_cache[key] = compiled
+        return compiled
     return uncut_summary_backward_cache[key]
 
 

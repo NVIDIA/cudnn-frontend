@@ -644,7 +644,6 @@ def build_uncut_forward(
         (int(tail.unit_chunks), int(tail_chain_rows), bool(tail.dv_split), bool(tail_prep)) if tail is not None else None,
         (int(fold_rows), tuple(str(buffer.dtype) if buffer is not None else None for buffer in fold_buffers)),
         (int(ragged_pieces), int(ragged_unit_chunks), int(ragged_chain_rows)),
-        compile_host,
     )
     if compile_host is not None or key not in uncut_forward_cache:
         prefill_cfg, prep_cfg = build_configs(
@@ -844,7 +843,7 @@ def build_uncut_forward(
             ]
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        uncut_forward_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_forward_host,
             int(b_t),
             int(num_sm),
@@ -891,6 +890,9 @@ def build_uncut_forward(
             symbol="frost_la_kda_uncut_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_forward_cache[key] = compiled
+        return compiled
     return uncut_forward_cache[key]
 
 
@@ -1291,7 +1293,6 @@ def build_uncut_summary(
         prep,
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
-        compile_host,
     )
     if compile_host is not None or key not in uncut_summary_cache:
         flags = dict(
@@ -1380,7 +1381,7 @@ def build_uncut_summary(
             ]
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        uncut_summary_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_summary_host,
             io_dtype,
             int(b_t),
@@ -1412,6 +1413,9 @@ def build_uncut_summary(
             symbol="frost_la_kda_uncut_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_summary_cache[key] = compiled
+        return compiled
     return uncut_summary_cache[key]
 
 

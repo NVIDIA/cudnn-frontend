@@ -413,6 +413,11 @@ def build_call(family, summary, metadata, attributes, device, gpu_arch):
 
 def execute(family, values, attributes, summary=False):
     validate_inputs(family, values, attributes)
+    if summary:
+        for name in ("initial_state", "d_final_state"):
+            state = values.get(name)
+            if state is not None and state.dtype != jnp.float32:
+                raise ValueError(f"{name} must have dtype float32 for linear-attention summaries; got {state.dtype}")
     metadata = tuple((name, tuple(value.shape), np.dtype(value.dtype).name) for name, value in values.items() if value is not None)
     invoke, inputs, outputs = build_call(family, summary, metadata, tuple(attributes.items()), *target_device(values.values()))
     return dict(zip(outputs, invoke(*(values[name] for name in inputs))[:-1]))
@@ -889,6 +894,7 @@ def gated_delta_net_v2_summary(
     safe_gate=False,
     batch_invariant=False,
     gate_domain="log",
+    gate_lower_bound=None,
 ):
     """Return ``(final_state, transition)`` of every sequence; see the JAX linear-attention guide."""
     values = dict(k=k, v=v, g=g, beta=beta, w=w, cu_seqlens=cu_seqlens, initial_state=initial_state, a_log=a_log, dt_bias=dt_bias)
@@ -899,6 +905,7 @@ def gated_delta_net_v2_summary(
         allow_neg_eigval=allow_neg_eigval,
         beta_guard=beta_guard,
         safe_gate=safe_gate,
+        gate_lower_bound=gate_lower_bound,
         gate_domain=gate_domain,
         batch_invariant=batch_invariant,
     )
@@ -926,6 +933,7 @@ def gated_delta_net_v2_summary_bwd(
     safe_gate=False,
     batch_invariant=False,
     gate_domain="log",
+    gate_lower_bound=None,
 ):
     """Return ``(d_initial_state, transition_or_None)`` of every sequence; see the JAX linear-attention guide."""
     values = dict(q=q, k=k, g=g, beta=beta, cu_seqlens=cu_seqlens, dO=doutput, d_final_state=d_final_state, a_log=a_log, dt_bias=dt_bias)
@@ -937,6 +945,7 @@ def gated_delta_net_v2_summary_bwd(
         allow_neg_eigval=allow_neg_eigval,
         beta_guard=beta_guard,
         safe_gate=safe_gate,
+        gate_lower_bound=gate_lower_bound,
         gate_domain=gate_domain,
         batch_invariant=batch_invariant,
     )

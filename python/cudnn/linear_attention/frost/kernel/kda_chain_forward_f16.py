@@ -463,7 +463,6 @@ def build_chain_forward(
         tail_enable is not None,
         (int(fold_rows), tuple(str(buffer.dtype) if buffer is not None else None for buffer in fold_buffers)),
         int(state_head_divisor),
-        compile_host,
     )
     if compile_host is not None or key not in chain_forward_cache:
         summary_cfg, prefill_cfg = build_configs(
@@ -509,7 +508,7 @@ def build_chain_forward(
                     leading_dim=3
                 ),
             ]
-        chain_forward_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_forward_host,
             int(unit_chunks),
             int(b_t),
@@ -576,6 +575,9 @@ def build_chain_forward(
             symbol="frost_la_kda_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_forward_cache[key] = compiled
+        return compiled
     return chain_forward_cache[key]
 
 
@@ -918,7 +920,6 @@ def build_chain_summary(
         int(chain_rows),
         bool(tail),
         tail_enable is not None,
-        compile_host,
     )
     if compile_host is not None or key not in chain_summary_cache:
         summary_cfg = kda_summary_f16.build_cfg(
@@ -937,7 +938,7 @@ def build_chain_summary(
         )
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        chain_summary_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_summary_host,
             int(unit_chunks),
             int(b_t),
@@ -988,6 +989,9 @@ def build_chain_summary(
             symbol="frost_la_kda_chain_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_summary_cache[key] = compiled
+        return compiled
     return chain_summary_cache[key]
 
 

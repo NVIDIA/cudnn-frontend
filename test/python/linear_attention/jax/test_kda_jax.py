@@ -397,16 +397,16 @@ def test_explicit_entries_moved_to_cudnn_ops():
     assert not hasattr(cudnn, "jax")
 
 
-def test_arrays_on_another_gpu_run_there_and_split_arrays_are_rejected():
+def test_arrays_on_another_gpu_run_there_and_split_arrays_are_rejected(supported_cuda_devices):
     """Other GPUs may be visible: concrete arrays run on the GPU holding them, and must all share it."""
-    devices = [d for d in jax.local_devices() if str(getattr(d, "compute_capability", "")) in ("10.0", "10.3")]
     if len(jax.local_devices()) < 2:
         pytest.skip("needs two visible GPUs")
     args, cu = inputs()
-    if len(devices) > 1:
-        moved = jax.device_put((args, cu), devices[1])
+    if len(supported_cuda_devices) > 1:
+        target = supported_cuda_devices[1]
+        moved = jax.device_put((args, cu), target)
         out, _ = run(*moved)
-        assert out.devices() == {devices[1]}
+        assert out.devices() == {target}
         assert_close(out, run(args, cu)[0])
     moved = jax.device_put(args[0], jax.local_devices()[1])
     with pytest.raises(ValueError, match="one GPU"):
@@ -544,6 +544,7 @@ def test_chain_route_forward_and_gradients(monkeypatch, waves):
     """A batch-invariant sequence above 8192 tokens takes the chain hosts, forward and backward, in one head wave and in two."""
     from cudnn.linear_attention import jax_api
     from cudnn.linear_attention.frost import jax_launch, kda_engine
+    from cudnn.linear_attention.frost.kernel import kda_chain_backward_f16, kda_chain_forward_f16
 
     plans = []
     make_launcher = jax_launch.make_launcher
@@ -551,6 +552,9 @@ def test_chain_route_forward_and_gradients(monkeypatch, waves):
     monkeypatch.setattr(kda_engine, "_forward_head_divisor", lambda *args: waves)
     monkeypatch.setattr(kda_engine, "_checkpoint_head_divisor", lambda *args: waves)
     monkeypatch.setattr(kda_engine, "_KDA_STATE_WAVE_BYTES", 0)
+    forward_cache, backward_cache = {}, {}
+    monkeypatch.setattr(kda_chain_forward_f16, "chain_forward_cache", forward_cache)
+    monkeypatch.setattr(kda_chain_backward_f16, "chain_backward_cache", backward_cache)
     jax_api.build_call.cache_clear()
     options = dict(batch_invariant=True)
     try:
@@ -575,5 +579,7 @@ def test_chain_route_forward_and_gradients(monkeypatch, waves):
             assert_close(got, want, 0.06)
         assert all(plan.chain for plan in plans)
         assert [plan.checkpoint_head_divisor for plan in plans if hasattr(plan, "checkpoint_head_divisor")] == [waves]
+        assert not forward_cache
+        assert not backward_cache
     finally:
         jax_api.build_call.cache_clear()

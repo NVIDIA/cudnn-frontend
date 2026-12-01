@@ -984,7 +984,6 @@ def build_chain_backward(
         l2norm_k_slots,
         l2norm_k_expand_num,
         m_count is not None,
-        compile_host,
     )
     if compile_host is not None or key not in chain_backward_cache:
         tinv_cfg, summary_cfg, transition_cfg, series_cfg, bwd_summary_cfg, bprop_cfg = build_configs(
@@ -1054,7 +1053,7 @@ def build_chain_backward(
             from_dlpack(buffer, assumed_align=4).mark_layout_dynamic(leading_dim=len(buffer.shape) - 1) if buffer is not None else None
             for buffer in post_buffers
         ]
-        chain_backward_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_backward_head_host,
             int(unit_chunks),
             int(b_t),
@@ -1175,6 +1174,9 @@ def build_chain_backward(
             symbol="frost_la_gdn_chain_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_backward_cache[key] = compiled
+        return compiled
     return chain_backward_cache[key]
 
 
@@ -1722,7 +1724,6 @@ def build_chain_summary_backward(
         len(l2norm_k.shape) if l2norm_k is not None else 0,
         l2norm_k_slots,
         l2norm_k_expand_num,
-        compile_host,
     )
     if compile_host is not None or key not in chain_summary_backward_cache:
         tinv_cfg = gdn_tinv_f16.build_cfg(
@@ -1770,7 +1771,7 @@ def build_chain_summary_backward(
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
         state_m_placeholder = from_dlpack(state_m, assumed_align=16)
         state_m_placeholder.mark_layout_dynamic().mark_compact_shape_dynamic(mode=3, stride_order=(0, 1, 2, 3), divisibility=DK)
-        chain_summary_backward_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_summary_backward_host,
             int(unit_chunks),
             int(b_t),
@@ -1840,6 +1841,9 @@ def build_chain_summary_backward(
             symbol="frost_la_gdn_chain_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_summary_backward_cache[key] = compiled
+        return compiled
     return chain_summary_backward_cache[key]
 
 

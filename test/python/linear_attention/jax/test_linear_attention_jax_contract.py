@@ -24,6 +24,18 @@ def test_old_cutedsl_rejected_before_build(monkeypatch):
         ops.gated_delta_net_forward_jax(q, q, q, g, g, cu)
 
 
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16], ids=["bf16", "fp16"])
+def test_summaries_require_float32_boundary_states(dtype):
+    q = jnp.zeros((1, 1, 64), jnp.bfloat16)
+    g = jnp.zeros((1, 1), jnp.float32)
+    cu = jnp.arange(2, dtype=jnp.int32)
+    state = jnp.zeros((1, 1, 64, 64), dtype)
+    with pytest.raises(ValueError, match="initial_state must have dtype float32"):
+        ops.gated_delta_net_summary_forward_jax(q, q, g, g, cu, initial_state=state)
+    with pytest.raises(ValueError, match="d_final_state must have dtype float32"):
+        ops.gated_delta_net_summary_backward_jax(q, q, g, g, q, cu, d_final_state=state)
+
+
 @pytest.fixture
 def forward_residual(monkeypatch):
     q = jnp.zeros((1, 1, 64), jnp.bfloat16)

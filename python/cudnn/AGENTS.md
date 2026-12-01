@@ -292,14 +292,10 @@ Performance claims:
 
 Public functions (`cudnn.ops.<op>_<direction>(...)` / `..._jax(...)`, see `docs/operations/api_conventions.md`) allocate outputs and return them in a stable documented order. PyTorch functions return a **`TupleDict`**; JAX functions return a plain tuple or dict (`jax.jit` rejects `TupleDict`).
 
-In `@cute.jit` JAX launchers, annotate static configuration arguments with
-`cutlass.Constexpr` and guard plan-dependent branches with `cutlass.const_expr`.
-Copying that configuration into a dictionary of tensor arguments does not make
-the new dictionary constexpr; its metadata must not cross a runtime branch.
-Detector: Mamba2 cases in `test/python/linear_attention/jax/test_linear_attention_jax.py::test_forward_and_jitted_gradients`.
-The JAX linear-attention launcher records each FROST plan's host and constexpr
-arguments from the plan's own builder (`compile_host`) and binds XLA buffers
-through the same plan.
+`linear_attention/frost/jax_launch.py` records each FROST plan's host and
+constexpr arguments through the builder's `compile_host` hook and binds XLA
+buffers through the same plan. Keep recordings local to the plan so concurrent
+traces each retain their own launch arguments.
 
 JAX: tracers do not reveal buffer placement. A default device may supply tuning properties only if launch and scratch sizes stay valid on every supported execution device. Pin the compiler architecture and query shared-memory limits for the build device; unrelated GPUs must not affect eligibility. Cache launchers by full configuration including device. Tests use `jax.default_device` without hiding other GPUs and reuse jitted functions on non-default devices with changed inputs and gradients (`test/python/norm/jax/test_norm_jax.py`).
 

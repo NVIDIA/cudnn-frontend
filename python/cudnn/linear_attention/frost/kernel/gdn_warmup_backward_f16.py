@@ -1243,7 +1243,6 @@ def build_warmup_backward(
             if ragged_pieces
             else None
         ),
-        compile_host,
     )
     if compile_host is not None or key not in warmup_backward_cache:
         tinv_cfg = None
@@ -1558,7 +1557,7 @@ def build_warmup_backward(
             from_dlpack(buffer, assumed_align=4).mark_layout_dynamic(leading_dim=len(buffer.shape) - 1) if buffer is not None else None
             for buffer in post_buffers
         ]
-        warmup_backward_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             warmup_backward_host,
             facts.split,
             facts.b_t,
@@ -1662,6 +1661,9 @@ def build_warmup_backward(
             symbol="frost_la_gdn_warmup_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            warmup_backward_cache[key] = compiled
+        return compiled, facts
     return warmup_backward_cache[key], facts
 
 
@@ -2267,7 +2269,6 @@ def build_warmup_summary_backward(
         l2norm_k_slots,
         l2norm_k_expand_num,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
-        compile_host,
     )
     if compile_host is not None or key not in warmup_summary_backward_cache:
         tinv_cfg = gdn_tinv_f16.build_cfg(
@@ -2385,7 +2386,7 @@ def build_warmup_summary_backward(
                     leading_dim=3
                 ),
             ]
-        warmup_summary_backward_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             warmup_summary_backward_host,
             facts.split,
             facts.b_t,
@@ -2462,6 +2463,9 @@ def build_warmup_summary_backward(
             symbol="frost_la_gdn_warmup_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            warmup_summary_backward_cache[key] = compiled
+        return compiled, facts
     return warmup_summary_backward_cache[key], facts
 
 

@@ -621,7 +621,6 @@ def build_chain_backward(
         tail_enable is not None,
         tuple((str(buffer.dtype), len(buffer.shape)) if buffer is not None else None for buffer in post_buffers),
         tuple(str(buffer.dtype) if buffer is not None else None for buffer in fold_buffers),
-        compile_host,
     )
     if compile_host is not None or key not in chain_backward_cache:
         recompute_summary_cfg, recompute_series_cfg, bprop_summary_cfg, bprop_cfg = build_configs(
@@ -667,7 +666,7 @@ def build_chain_backward(
                 ),
                 from_dlpack(DeviceView(256, fold_shape, dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        chain_backward_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_backward_host,
             int(unit_chunks),
             int(b_t),
@@ -747,6 +746,9 @@ def build_chain_backward(
             symbol="frost_la_mamba2_chain_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_backward_cache[key] = compiled
+        return compiled
     return chain_backward_cache[key]
 
 
@@ -1114,7 +1116,6 @@ def build_chain_summary_backward(
         int(chain_rows),
         bool(tail),
         tail_enable is not None,
-        compile_host,
     )
     if compile_host is not None or key not in chain_summary_backward_cache:
         bprop_summary_cfg = mamba2_bprop_summary_f16.build_cfg(
@@ -1130,7 +1131,7 @@ def build_chain_summary_backward(
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
         work_items_summary_placeholder = from_dlpack(work_items_summary, assumed_align=16)
         work_items_summary_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        chain_summary_backward_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_summary_backward_host,
             int(unit_chunks),
             int(b_t),
@@ -1174,6 +1175,9 @@ def build_chain_summary_backward(
             symbol="frost_la_mamba2_chain_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_summary_backward_cache[key] = compiled
+        return compiled
     return chain_summary_backward_cache[key]
 
 

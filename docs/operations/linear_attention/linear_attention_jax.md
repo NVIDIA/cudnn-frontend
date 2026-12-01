@@ -10,7 +10,7 @@ The JAX entries run the existing CuTeDSL FROST kernels of the five linear-attent
 | Gated DeltaProduct | `gated_delta_product` | `gated_delta_product_forward_jax`, `gated_delta_product_backward_jax` | `gated_delta_product_summary_forward_jax`, `gated_delta_product_summary_backward_jax` |
 | Mamba-2 | `mamba2` | `mamba2_forward_jax`, `mamba2_backward_jax` | `mamba2_summary_forward_jax`, `mamba2_summary_backward_jax` |
 
-The differentiable op returns `(output, final_state_or_None)` and supports `jax.grad`. The forward in `cudnn.ops` takes the same arguments and returns `(output, final_state_or_None, residual)`; pass that residual unchanged to the family's backward. XLA owns outputs and scratch; no workspace, output buffer, or stream argument is needed. [Kimi Delta Attention in JAX](/operations/LinearAttention/kda_jax) lists the KDA inputs and options; this page lists the other four families and the summaries of all five.
+The differentiable op returns `(output, final_state_or_None)` and supports `jax.grad`. The forward in `cudnn.ops` takes the same arguments and returns `(output, final_state_or_None, residual)`; pass that residual unchanged to the family's backward. XLA owns outputs and scratch; no workspace, output buffer, or stream argument is needed. See the KDA guide for its inputs and options. [Kimi Delta Attention in JAX](/operations/LinearAttention/kda_jax) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/kda_jax.md))
 
 ## Packed Sequences and State
 
@@ -128,15 +128,15 @@ d_initial_state, transition = gated_delta_net_summary_backward_jax(
 - The backward summary returns `(d_initial_state, transition_or_None)`: `d_initial_state [N, HO, V, K]` is each sequence's incoming state gradient under `d_final_state`, the pure summary term when omitted; `output_transition=True` also returns the transition.
 - For the delta-rule families and KDA, `transition [N, HO, K, K]` is the span's transition in the stored orientation of each direction: `final = initial @ transition + final_from_zero` and `d_initial = d_final @ transition + d_initial_from_zero`.
 - For Mamba-2, `transition [N, H]` is the base-2 logarithm of the span's decay product `gamma`: `final = gamma * initial + final_from_zero`, and likewise for the gradient.
-- States, state gradients, and transitions are FP32. The summaries have no autodiff rule.
+- Pass FP32 `initial_state` and `d_final_state` arrays when supplying boundary states. All returned states, state gradients, and transitions are FP32. The summaries have no autodiff rule.
 
-GDN2's forward summary takes `w` between `beta` and `cu_seqlens`; GDP's summaries take `num_householder=n` as a keyword. Mamba-2 uses `mamba2_summary_forward_jax(x, dt, A, B, cu_seqlens, ...)` and `mamba2_summary_backward_jax(doutput, dt, A, C, cu_seqlens, ...)`.
+GDN2's forward summary takes `w` between `beta` and `cu_seqlens`. With `safe_gate=True`, pass the same `gate_lower_bound` to both GDN2 summaries and the full operation. GDP's summaries take `num_householder=n` as a keyword. Mamba-2 uses `mamba2_summary_forward_jax(x, dt, A, B, cu_seqlens, ...)` and `mamba2_summary_backward_jax(doutput, dt, A, C, cu_seqlens, ...)`.
 
 The PyTorch ops fold the gathered summaries of the other ranks inside the op (`preceding_state_update`, `preceding_transition`, `following_state_grad`, `following_transition`). The JAX entries do not take those ports: compose the boundary state with the identities above and pass it as `initial_state` or `d_final_state`.
 
 ## Placement and Qualification
 
-All operands of a call must reside on one supported GPU. For traced calls (including closures that capture every operand), set `jax.default_device` to the GPU that JAX will execute on. The entries use it for CuTeDSL compilation and tuning. Without an explicit default, tracing uses JAX's first local device and rejects hosts with both SM100 and SM103 visible. Separate local calls do not require a single-process job.
+All operands of a call must reside on one supported GPU. For traced calls (including closures that capture every operand), set `jax.default_device` to the GPU that JAX will execute on. The entries use it for CuTeDSL compilation and tuning. Without an explicit default, tracing uses JAX's first local device and requires that at most one of SM100, SM103, and SM107 be visible. Separate local calls do not require a single-process job.
 
 `batch_invariant=True` requests the existing per-sequence scheduling mode for outputs, recurrent states, and token and state gradients. Shared parameter gradients are whole-batch reductions: `a_log` and `dt_bias` of GDN, GDP, and GDN2, and `A`, `D`, and `dt_bias` of Mamba-2. Their fixed-shape replay is deterministic, but changing batch shape or order can change the association of FP32 sums and their result bytes, even when only one sequence has nonzero cotangents.
 

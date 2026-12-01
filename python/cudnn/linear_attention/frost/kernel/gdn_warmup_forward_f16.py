@@ -702,7 +702,6 @@ def build_warmup_forward(
         bool(gdn_prefill_f16.TILE_HANDOVER_EARLY),
         bool(gdn_prefill_f16.STATE_SEED_COPY),
         gdn_prefill_f16.level_build_key(bool(level_plan), level_group),
-        compile_host,
     )
     if compile_host is not None or key not in warmup_forward_cache:
         prefill_cfg = gdn_prefill_f16.build_cfg(
@@ -932,7 +931,7 @@ def build_warmup_forward(
                     leading_dim=3
                 ),
             ]
-        warmup_forward_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             warmup_forward_host,
             facts.split,
             facts.b_t,
@@ -1009,8 +1008,10 @@ def build_warmup_forward(
             symbol="frost_la_gdn_warmup_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
-    compiled = warmup_forward_cache[key]
-    return compiled, facts
+        if compile_host is None:
+            warmup_forward_cache[key] = compiled
+        return compiled, facts
+    return warmup_forward_cache[key], facts
 
 
 def run_warmup_forward(
@@ -1524,7 +1525,6 @@ def build_warmup_summary(
         l2norm_k_slots,
         l2norm_k_expand_num,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
-        compile_host,
     )
     if compile_host is not None or key not in warmup_summary_cache:
         tinv_cfg = gdn_tinv_f16.build_cfg(
@@ -1639,7 +1639,7 @@ def build_warmup_summary(
                     leading_dim=3
                 ),
             ]
-        warmup_summary_cache[key] = (compile_host or compile_cached)(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             warmup_summary_host,
             facts.split,
             facts.b_t,
@@ -1704,6 +1704,9 @@ def build_warmup_summary(
             symbol="frost_la_gdn_warmup_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            warmup_summary_cache[key] = compiled
+        return compiled, facts
     return warmup_summary_cache[key], facts
 
 

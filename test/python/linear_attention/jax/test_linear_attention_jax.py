@@ -373,7 +373,7 @@ def summary_arguments(kind, values, cu):
 @pytest.mark.parametrize("kind", SUMMARIES)
 @pytest.mark.parametrize("bounds,invariant", [((0, 17, 17, 146), False), ((0, 8200), True)], ids=["three_sequences", "one_long_sequence"])
 def test_summaries_match_torch(kind, bounds, invariant, cuda_device):
-    import cudnn.linear_attention as native
+    from cudnn import linear_attention as native
 
     name = SUMMARIES[kind]
     values = summary_inputs(kind, bounds)
@@ -402,15 +402,30 @@ def test_summaries_match_torch(kind, bounds, invariant, cuda_device):
         torch.testing.assert_close(torch_array(got), want.cpu(), rtol=0, atol=0, msg=label)
 
 
-def test_independent_process_and_nondefault_device(monkeypatch, cuda_device):
+def test_gdn2_summary_custom_gate_lower_bound():
+    bounds = (0, 17, 17, 146)
+    values = summary_inputs("gdn2", bounds)
+    cu = jnp.asarray(bounds, jnp.int32)
+    doutput, d_final_state = values.pop("do"), values.pop("d_final_state")
+    values.update(a_log=jnp.zeros((2,), jnp.float32), dt_bias=jnp.zeros((2, 64), jnp.float32))
+    options = dict(safe_gate=True, gate_lower_bound=-0.125, batch_invariant=True)
+    ahead, behind = summary_arguments("gdn2", dict(values, do=doutput), cu)
+    gate_options = dict(a_log=values["a_log"], dt_bias=values["dt_bias"], **options)
+    final_state, _ = cudnn.ops.gated_delta_net_v2_summary_forward_jax(*ahead, initial_state=values["initial_state"], **gate_options)
+    d_initial_state, _ = cudnn.ops.gated_delta_net_v2_summary_backward_jax(*behind, d_final_state=d_final_state, **gate_options)
+    expected, expected_grads = reference("gdn2", values, bounds, doutput, d_final_state, **options)
+    assert_close(final_state, expected["final_state"], 0.02, name="final_state")
+    assert_close(d_initial_state, expected_grads["initial_state"], 0.06, name="d_initial_state")
+
+
+def test_independent_process_and_nondefault_device(monkeypatch, cuda_device, supported_cuda_devices):
     values, cu, options = inputs("gdn")
     monkeypatch.setattr(jax, "process_count", lambda: 2)
     run = jax.jit(partial(invoke, "gdn", **options))
     run(values, cu)[0].block_until_ready()
-    devices = [device for device in jax.local_devices() if device.platform == "gpu" and str(getattr(device, "compute_capability", "")) in ("10.0", "10.3")]
-    if len(devices) < 2:
+    if len(supported_cuda_devices) < 2:
         pytest.skip("requires two supported GPUs for nondefault-device placement")
-    target = next(device for device in devices if device != cuda_device)
+    target = next(device for device in supported_cuda_devices if device != cuda_device)
     changed = jax.tree.map(lambda x: jax.device_put(x * 0.7, target), values)
     other_cu = jax.device_put(cu, target)
     with jax.default_device(target):
@@ -423,7 +438,7 @@ def test_independent_process_and_nondefault_device(monkeypatch, cuda_device):
     assert_close(out, expected["out"], 0.02)
 
 
-def test_execution_without_torch():
+def test_execution_without_torch(cuda_device):
     script = r"""
 import faulthandler
 faulthandler.dump_traceback_later(540, exit=True)
@@ -436,7 +451,7 @@ sys.meta_path.insert(0, NoTorch())
 import jax
 import jax.numpy as jnp
 from cudnn.linear_attention import jax_api
-device = next(d for d in jax.local_devices() if d.platform == "gpu" and str(d.compute_capability) in ("10.0", "10.3"))
+device = next(d for d in jax.local_devices(backend="gpu") if d.local_hardware_id == int(sys.argv[1]))
 with jax.default_device(device):
     for name in ("gated_delta_net", "gated_delta_net_v2", "gated_delta_product", "mamba2"):
         op = getattr(jax_api, name)
@@ -461,7 +476,11 @@ assert "torch" not in sys.modules
 """
     try:
         result = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, timeout=600, env={**os.environ, "XLA_PYTHON_CLIENT_PREALLOCATE": "false"}
+            [sys.executable, "-c", script, str(cuda_device.local_hardware_id)],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            env={**os.environ, "XLA_PYTHON_CLIENT_PREALLOCATE": "false"},
         )
     except subprocess.TimeoutExpired as error:
         pytest.fail(f"Torch-free execution timed out:\n{error.stdout}\n{error.stderr}")

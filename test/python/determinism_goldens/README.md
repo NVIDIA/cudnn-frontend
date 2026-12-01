@@ -3047,15 +3047,14 @@ cancellation-sensitive scalar.
 
 Measured runtime: NVIDIA B300 SXM6 AC, SM103, 148 SMs; JAX/JAXlib 0.9.1,
 CuTe DSL 4.8.1 cu13, Torch 2.12.1+cu130, frontend 1.33, cuDNN backend `92000`,
-TVM FFI 0.1.12, and driver API `13040` (driver `615.71.10` on the original
-node). The actual CUDA 13.4 compiler module is
-`/home/mgoldfarb/scratch/cudnn-jax-norm-deps/nvidia_cutlass_dsl/dsl_packages/cutlass/_mlir/_mlir_libs/_cutlass_ir.cu13.cpython-312-x86_64-linux-gnu.so`.
-The binding revision is `d3478d01`, based on `fb53e410`; the eight replay and
-reference cases ran at `dbd28763` in job `5885948`. Native Torch parity job
-`5886058` passed one case in 50.65 s. Recording job `5886181` passed four BF16
-goldens plus the long Mamba-2 rerun in 109.89 s. The four reviewed JSON records
+TVM FFI 0.1.12, and driver API `13040` (driver `615.71.10`). The CUDA 13.4
+compiler module is `cutlass._mlir._mlir_libs._cutlass_ir`.
+The binding revision is `d3478d01`, based on `fb53e410`. The eight replay and
+reference cases ran at `dbd28763`. Native Torch parity passed one case in
+50.65 s. Golden recording passed four BF16 cases plus the long Mamba-2 rerun
+in 109.89 s. The four reviewed JSON records
 use runtime key [`c14221f3a5e6ed0c`](c14221f3a5e6ed0c). Final qualification
-at `628f1754` in job `5886393` passed 16 cases without failures or skips in
+at `628f1754` passed 16 cases without failures or skips in
 355.39 s: eight per-sequence batch cases, four scheduling-boundary cases,
 and four strict golden comparisons with recording disabled. Across focused
 runs, all 32 numerical/API and 24 determinism cases pass. Process shutdown
@@ -3083,8 +3082,8 @@ On 2026-11-13, revision `ce9c4f84` restored the Mamba-2 launcher's `@cute.jit`
 with an explicit `config: cutlass.Constexpr[dict]` parameter and
 `cutlass.const_expr` guards on plan-dependent branches. The constexpr-dictionary
 annotation alone reproduced the `NumericMeta` missing-`self` error at a plain
-`if is_bwd` in control job `5912692`. With the static guards, job `5912819`
-passed six existing Mamba-2 numerical/API cases in 92.95 s on B300 using the
+`if is_bwd` in the control run. With the static guards, six existing Mamba-2
+numerical/API cases passed in 92.95 s on B300 using the
 same JAX 0.9.1 / CuTe DSL 4.8.1 cu13 environment. They cover BF16, fused FP16,
 long-sequence dispatch, optional state, state-only gradients, and exact native
 Torch output/gradient parity. The 56-case record above describes the initial
@@ -3099,12 +3098,12 @@ PyTorch 2.12.1+cu130, and cuDNN 9.20. The 2,051-token BF16 cases assert chain di
 directions. Short packed cases change the sequence offsets under the same
 jitted function.
 
-| Job | Selection from `test/python/linear_attention/jax` | Pytest result |
+| GPU | Selection from `test/python/linear_attention/jax` | Pytest result |
 | --- | --- | --- |
-| B300 `6229423` | `bf16-packed` numerical cases, contract and placement suites | 14 passed |
-| B300 `6229517` | Numerical suite excluding `bf16-packed`, full determinism suite with `CUDNN_DETERMINISM_GOLDENS` set | 50 passed, 1 failed, 1 skipped |
-| B200 `6229516` | Numerical, determinism, contract and placement suites, excluding `test_golden` | 60 passed, 1 failed, 1 skipped |
-| B300 `6229846`, B200 `6229845` | `test_forward_and_jitted_gradients[bf16-default-chain-mamba2]` and `test_mamba2_matches_torch_chain` at `fd8f2762` | 2 passed on each GPU |
+| B300 | `bf16-packed` numerical cases, contract and placement suites | 14 passed |
+| B300 | Numerical suite excluding `bf16-packed`, full determinism suite with `CUDNN_DETERMINISM_GOLDENS` set | 50 passed, 1 failed, 1 skipped |
+| B200 | Numerical, determinism, contract and placement suites, excluding `test_golden` | 60 passed, 1 failed, 1 skipped |
+| B300 and B200 | `test_forward_and_jitted_gradients[bf16-default-chain-mamba2]` and `test_mamba2_matches_torch_chain` at `fd8f2762` | 2 passed on each GPU |
 
 The initial Mamba-2 chain check applied a 4% bound to `dA` and measured a
 4.97185% FP64 error on both GPUs. The exact same 2,051-token case matched
@@ -3113,14 +3112,14 @@ native Torch byte for byte. The reruns use the native
 with unchanged bounds on other gradients and independent references retained.
 The strict B300 run matched all four existing BF16 goldens without recording.
 The B200 run checked byte replay, per-sequence batch invariance and scheduling
-boundaries with no architecture-specific golden. Both broad jobs skipped the
-two-device test because Slurm assigned one GPU. CUDA 12, real mixed-architecture
+boundaries with no architecture-specific golden. Both broad runs skipped the
+two-device test because only one GPU was available. CUDA 12, real mixed-architecture
 or multiprocess execution, refilled-stage warm stress, and dedicated tail and ragged route checks remain
 unqualified. The prior nanobind shutdown diagnostics remain observable.
 
 After merging the GDP normalization epsilon change at `9718a044` (base
 `fdae16db`), the GDN and GDP packed, checkpoint, and chain numerical cases
-passed on B200 (`6230177`, 6 passed) and B300 (`6230176`, 8 passed including
+passed on B200 (6 cases) and B300 (8 cases including
 both strict BF16 golden comparisons). JAX uses the native default epsilon.
 
 To reproduce the selections, use `python -m pytest --confcutdir=linear_attention/jax
@@ -3194,6 +3193,26 @@ Reproduce from `test/python`:
 
 ```bash
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest linear_attention/jax -rs -q
+```
+
+#### Review follow-up, 2026-12-01 (UTC)
+
+On one B200 (SM100), driver 615.71.10, JAX/JAXlib 0.9.1, CuTeDSL 4.8.1
+with its CUDA 13.4 compiler, PyTorch 2.12.1+cu130, and cuDNN 9.20,
+16 distinct cases passed across focused runs. They cover BF16 and FP16 state
+rejection at the FP32 summary boundary, a custom GDN-2 gate bound against the
+FP64 recurrence, native parity and bytewise replay and batch invariance for the
+five BF16 summaries, KDA chain launch recording, Torch-free execution, and the
+SM107 target selection with a simulated device. Two placement cases skipped
+because each requires two GPUs. SM103 and SM107 hardware remain unverified for
+this follow-up.
+
+Run the selections from `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 XLA_PYTHON_CLIENT_PREALLOCATE=false \
+  python -m pytest linear_attention/jax --confcutdir=linear_attention/jax -m L0 -q -rs \
+  -k 'test_summaries_require_float32_boundary_states or test_gdn2_summary_custom_gate_lower_bound or (test_summaries_match_torch and three_sequences) or test_summary_replay_and_batch_invariance or (test_chain_route_forward_and_gradients and one_wave) or test_execution_without_torch or test_independent_process_and_nondefault_device or test_arrays_on_another_gpu_run_there_and_split_arrays_are_rejected or test_sm107_is_a_target'
 ```
 
 ### Native SDPA service register release — validation, 2026-11-12 (UTC)
