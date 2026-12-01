@@ -106,11 +106,15 @@ does not reinterpret these controls; it rejects them instead. `sfa_tensor` and
 `(round_up(rows, 128), round_up(ceil(tokens / sf_vec_size), 4))` view, which is checked on
 every call; the wrapper advertises `supports_canonical_layouts`.
 
-With 8-bit A or B stored token-innermost (`"tensor2d"`), every expert that has
-tokens must start at a multiple of 16 tokens (`offsets[e - 1] % 16 == 0`): the
-kernels load each expert's A and B from its first token, and TMA requires that
-address to be 16-byte aligned. The sample offsets are checked at construction
-(`ValueError`); the offsets passed to `execute()` are device data, checked only
+The scale factors are laid out per expert, as for the JAX entry: for each expert in
+order, its `(round_up(rows, 128), ceil(tokens_e / sf_vec_size))` scales in 128x4 atoms,
+starting at element `round_up(rows, 128) * begin / sf_vec_size` of the view above. One
+atom spans `4 * sf_vec_size` tokens, so every expert with tokens must begin at a multiple
+of `4 * sf_vec_size` tokens: 128 for MXFP8 and MXFP4, 64 for NVFP4. Pad the tokens of
+every expert but the last to that multiple (zero A/B values, finite scales); the last
+expert with tokens may end anywhere, and tokens after the final offset are allowed. The
+sample offsets are checked when the operation is built (`ValueError`). Later
+`offsets_tensor` values follow the device-data contract above and are checked only
 under `CUDNN_FE_GROUPED_GEMM_VALIDATE_DEVICE_VALUES=1`.
 
 Torch block-scaled callers in dense or discrete output mode that retain
