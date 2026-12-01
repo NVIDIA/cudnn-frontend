@@ -29,11 +29,17 @@ def _io(dtype):
     return cudnn.data_type.BFLOAT16 if dtype == torch.bfloat16 else cudnn.data_type.HALF
 
 
+def _dims(d):
+    """``d`` is one head dim or a ``(D_QK, D_V)`` pair."""
+    return (d, d) if isinstance(d, int) else d
+
+
 def _problem(dtype, d, lengths=LENGTHS, seed=1234):
     gen = torch.Generator(device="cuda").manual_seed(seed)
+    dq, dv = _dims(d)
     reqs = []
     for n in lengths:
-        q, k, v = (torch.randn(n, h, d, generator=gen, device="cuda", dtype=torch.float32).to(dtype) for h in (H_Q, H_KV, H_KV))
+        q, k, v = (torch.randn(n, h, w, generator=gen, device="cuda", dtype=torch.float32).to(dtype) for h, w in ((H_Q, dq), (H_KV, dq), (H_KV, dv)))
         reqs.append((q, k, v))
     return reqs
 
@@ -48,7 +54,7 @@ def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, **paging):
         k=k,
         v=v,
         generate_stats=True,
-        attn_scale=1.0 / math.sqrt(d),
+        attn_scale=1.0 / math.sqrt(_dims(d)[0]),
         use_causal_mask_bottom_right=True,
         use_padding_mask=True,
         seq_len_q=ql,
@@ -117,23 +123,24 @@ class _Run:
 def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages."""
     g, vp = _graph(dtype), {}
+    dq, dv = _dims(d)
     b = len(segments)
     q_lens = [kv - lo for _, lo, kv in segments]
     kv_lens = [kv for _, _, kv in segments]
     s_q, s_kv = max(q_lens), max(kv_lens)
     starts_q = [sum(q_lens[:i]) for i in range(b + 1)]
     q_store = torch.cat([reqs[r][0][lo:kv] for r, lo, kv in segments])
-    q = g.tensor(dim=[b, H_Q, s_q, d], stride=[s_q * H_Q * d, d, H_Q * d, 1], data_type=_io(dtype))
-    _ragged(g, q, H_Q * d, starts_q, vp)
+    q = g.tensor(dim=[b, H_Q, s_q, dq], stride=[s_q * H_Q * dq, dq, H_Q * dq, 1], data_type=_io(dtype))
+    _ragged(g, q, H_Q * dq, starts_q, vp)
     vp[q] = q_store
     paging = {}
     if page is None:
         starts_kv = [sum(kv_lens[:i]) for i in range(b + 1)]
         kv = {}
-        for idx, name in ((1, "k"), (2, "v")):
+        for idx, name, w in ((1, "k", dq), (2, "v", dv)):
             store = torch.cat([reqs[r][idx][:n] for r, _, n in segments])
-            node = g.tensor(dim=[b, H_KV, s_kv, d], stride=[s_kv * H_KV * d, d, H_KV * d, 1], data_type=_io(dtype))
-            _ragged(g, node, H_KV * d, starts_kv, vp)
+            node = g.tensor(dim=[b, H_KV, s_kv, w], stride=[s_kv * H_KV * w, w, H_KV * w, 1], data_type=_io(dtype))
+            _ragged(g, node, H_KV * w, starts_kv, vp)
             vp[node] = store
             kv[name] = node
     else:
@@ -146,9 +153,9 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None):
         vp[sink_node] = sink_t
     o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, **paging)
     total = starts_q[-1]
-    out = {"o": torch.empty(total, H_Q, d, dtype=dtype, device="cuda"), "stats": torch.empty(total, H_Q, dtype=torch.float32, device="cuda")}
-    o.set_output(True).set_dim([b, H_Q, s_q, d]).set_stride([s_q * H_Q * d, d, H_Q * d, 1])
-    _ragged(g, o, H_Q * d, starts_q, vp)
+    out = {"o": torch.empty(total, H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(total, H_Q, dtype=torch.float32, device="cuda")}
+    o.set_output(True).set_dim([b, H_Q, s_q, dv]).set_stride([s_q * H_Q * dv, dv, H_Q * dv, 1])
+    _ragged(g, o, H_Q * dv, starts_q, vp)
     st.set_output(True).set_dim([b, H_Q, s_q, 1]).set_stride([s_q * H_Q, 1, H_Q, 1]).set_data_type(cudnn.data_type.FLOAT)
     _ragged(g, st, H_Q, starts_q, vp)
     vp[o], vp[st] = out["o"], out["stats"]
@@ -163,7 +170,7 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
     max_pages = max(-(-kv // page) for _, _, kv in segments)
     count = sum(-(-kv // page) for _, _, kv in segments) + 3
     order = torch.randperm(count, generator=gen).tolist()
-    pools = [torch.full((count, H_KV, page, d), float("nan"), dtype=dtype, device="cuda") for _ in range(2)]
+    pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=dtype, device="cuda") for w in _dims(d)]
     table = torch.full((len(segments), 1, max_pages, 1), count - 1, dtype=torch.int32)
     used = 0
     for i, (r, _, kv) in enumerate(segments):
@@ -190,11 +197,12 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
 def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V."""
     g, vp = _graph(dtype), {}
+    dq, dv = _dims(d)
     b = len(segments)
     q_lens = [kv - lo for _, lo, kv in segments]
     kv_lens = [kv for _, _, kv in segments]
     s_q, s_kv = max(q_lens), max(kv_lens)
-    q_store = torch.full((b, H_Q, s_q, d), float("nan"), dtype=dtype, device="cuda")
+    q_store = torch.full((b, H_Q, s_q, dq), float("nan"), dtype=dtype, device="cuda")
     for i, (r, lo, kv) in enumerate(segments):
         q_store[i, :, : kv - lo] = reqs[r][0][lo:kv].transpose(0, 1)
     q = g.tensor_like(q_store)
@@ -202,8 +210,8 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
     paging = {}
     if page is None:
         kv = {}
-        for idx, name in ((1, "k"), (2, "v")):
-            store = torch.full((b, H_KV, s_kv, d), float("nan"), dtype=dtype, device="cuda")
+        for idx, name, w in ((1, "k", dq), (2, "v", dv)):
+            store = torch.full((b, H_KV, s_kv, w), float("nan"), dtype=dtype, device="cuda")
             for i, (r, _, n) in enumerate(segments):
                 store[i, :, :n] = reqs[r][idx][:n].transpose(0, 1)
             kv[name] = g.tensor_like(store)
@@ -217,7 +225,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, **paging)
-    out = {"o": torch.empty(b, H_Q, s_q, d, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
+    out = {"o": torch.empty(b, H_Q, s_q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
     vp[o], vp[st] = out["o"], out["stats"]
@@ -243,7 +251,7 @@ def _reference(reqs, d, sink=None, window=None):
     for r, (q, k, v) in enumerate(reqs):
         n = q.shape[0]
         g = H_Q // H_KV
-        s = torch.einsum("qhd,khd->hqk", q.double(), k.double().repeat_interleave(g, 1)) / math.sqrt(d)
+        s = torch.einsum("qhd,khd->hqk", q.double(), k.double().repeat_interleave(g, 1)) / math.sqrt(_dims(d)[0])
         qi, ki = torch.arange(n, device="cuda")[:, None], torch.arange(n, device="cuda")[None, :]
         masked = ki > qi
         if window is not None:
@@ -294,7 +302,7 @@ def test_phases_agree_d128(dtype):
 
 @pytest.mark.L1
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-@pytest.mark.parametrize("d", [64, 256, 512])
+@pytest.mark.parametrize("d", [64, 256, 512, (192, 128)], ids=["64", "256", "512", "192x128"])
 def test_phases_agree_head_dims(d, dtype):
     _check_phases(dtype, d)
 

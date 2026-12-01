@@ -970,7 +970,7 @@ prefill, decode and multi-token decode of the same token, permuted, isolated and
 offers (PackGQA, scheduler order, the fused fold, the `KV_CHUNK_SPLIT` split placement with its ordered fixup, or the
 dedicated D128 body's 128 x 128 placement for dense D128 prefill), repeated
 launches and CUDA Graph replay, on H100 SXM and H200 (cc 9.0), for FP16 and BF16 at
-D64, D128, D256 and D512, with request lengths that cross the class's 512-key chunks, sinks and a left window. Unused
+D64, D128, (192, 128), D256 and D512, with request lengths that cross the class's 512-key chunks, sinks and a left window. Unused
 paged-pool rows hold NaN in these checks. Outputs stay within the usual tolerance of an FP64 reference.
 
 The class is defined per GPU architecture and software stack: bytes are not promised across other architectures or
