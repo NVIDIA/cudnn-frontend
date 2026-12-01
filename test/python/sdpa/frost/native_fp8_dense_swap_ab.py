@@ -299,6 +299,30 @@ def test_d64_decode(options, cudnn_handle):
 
 
 @pytest.mark.L0
+def test_d64_sink_endpoints(cudnn_handle):
+    """Unsplit default D64 decode: a +inf sink owns every live row, and a -inf sink leaves a keyless row dead."""
+    swap = 1 if torch.cuda.get_device_capability() == (10, 3) else None
+    g, vp, ws, bufs, _ = _case(d=64, dv=64, sq=2, group=4, split=1, sink=True, lengths=True, skv=1025, swap=swap)
+    sinks = bufs["sinks"].view(-1)
+    sinks[0::2] = float("inf")
+    sinks[1::2] = float("-inf")
+    with _bound_handle(cudnn_handle) as execute:
+        execute(g, vp, ws)
+    descales = (bufs["descale_q"], bufs["descale_k"], bufs["descale_v"])
+    lens = dict(seq_lens_q=bufs["seq_q"].flatten(), seq_lens_kv=bufs["seq_kv"].flatten())
+    ref, lse = _ref(bufs["q"], bufs["k"], bufs["v"], *descales, "e4m3", scale=64**-0.5, return_stats=True, **lens)
+    live = torch.arange(2, device="cuda").view(1, 1, 2) < bufs["seq_q"].view(-1, 1, 1)
+    owned = live & (torch.arange(sinks.numel(), device="cuda").view(1, -1, 1) % 2 == 0)
+    attended = live & ~owned & (bufs["seq_kv"].view(-1, 1, 1) > 0)
+    expected_o = torch.where(attended.unsqueeze(-1), ref, 0.0)
+    expected_lse = torch.where(owned, float("inf"), torch.where(attended, lse.float(), float("-inf")))
+    am = expected_o.abs().max().item()
+    _check(bufs["o"], expected_o * bufs["scale_o"], bufs["o"].dtype, "e4m3", am, am)
+    assert torch.isfinite(bufs["o"].float()).all()
+    torch.testing.assert_close(bufs["lse"], expected_lse, atol=0.001, rtol=0.001)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("split", [1, 3])
 @pytest.mark.parametrize("log2", [False, True], ids=["ln", "log2"])
 def test_standalone_current_lengths_and_logbase(split, log2):
