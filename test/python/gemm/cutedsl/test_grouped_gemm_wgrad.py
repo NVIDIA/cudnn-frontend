@@ -1399,9 +1399,11 @@ def _global_desc_force_kernel(monkeypatch, kernel_class, **kernel_options):
 
     def select(self):
         kernel = original(self)
-        if kernel_class is not None and issubclass(kernel, BlockScaledMoEGroupedGemmWgradDenseKernel):
-            kernel = kernel_class
         picked.append(kernel)
+        if not issubclass(kernel, BlockScaledMoEGroupedGemmWgradDenseKernel):
+            return kernel  # the stock kernel takes none of the variants' options
+        if kernel_class is not None:
+            kernel = picked[-1] = kernel_class
         return functools.partial(kernel, **kernel_options) if kernel_options else kernel
 
     monkeypatch.setattr(_blockscaled_api.GroupedGemmWgradBlockScaledAPI, "_select_kernel", select)
