@@ -1386,6 +1386,7 @@ def _sg0_softmax_kv_iter(
     total_max, alpha, new_total_max = running_max_step_finite_sentinel(
         current_max_raw, current_max, total_max, NEG_INF_F32, RESCALE_THRESHOLD_F32, masked=CFG.MASK_FLAGS != MASK_NONE
     )
+    new_total_max = _p_cast_offset(new_total_max)
 
     # ---- Write P[tid, :] to SMEM xfer ring slot[parity] (K1 swizzle hoist + K2 fp8 pack) ----
     # K1: the Swizzle(3,4,3) XOR term of every 16-B vector of this lane's P row is LOOP-INVARIANT: the swizzle XORs bits
@@ -1414,9 +1415,9 @@ def _sg0_softmax_kv_iter(
             src_tile = reg_S_tile
         else:
             if cutlass.const_expr(SCALE_PREFOLDED):
-                reg_S_shifted = reg_S_tile.vec - _p_cast_offset(new_total_max)
+                reg_S_shifted = reg_S_tile.vec - new_total_max
             else:
-                reg_S_shifted = reg_S_tile.vec * scale_log2 - _p_cast_offset(new_total_max)
+                reg_S_shifted = reg_S_tile.vec * scale_log2 - new_total_max
             src_tile = RegTile(reg_S_shifted, size=CFG.TILE_N)
         p_pairs = []
         for chunk in cutlass.range_constexpr(P_TMA_ITERS):
@@ -1426,7 +1427,7 @@ def _sg0_softmax_kv_iter(
                 for i in cutlass.range_constexpr(P_ELEMS_PER_VEC):
                     vals.append(chunk_vals[k * P_ELEMS_PER_VEC + i])
                 if cutlass.const_expr(_FUSED_SHIFT_CVT and not has_lse):
-                    words, pairs = _softmax_f16.f16_exp_values(vals, _FP8_TAG_P, P_ELEMS_PER_VEC, fused_m=_p_cast_offset(new_total_max))
+                    words, pairs = _softmax_f16.f16_exp_values(vals, _FP8_TAG_P, P_ELEMS_PER_VEC, fused_m=new_total_max)
                 else:
                     words, pairs = _softmax_f16.f16_exp_values(vals, _FP8_TAG_P, P_ELEMS_PER_VEC)
                 p_pairs.extend(pairs)
@@ -1447,9 +1448,9 @@ def _sg0_softmax_kv_iter(
         # FP32 RegTile (slice via .vec slicing) and cast each 16-elem unit to FP8 -- RegTile(Float8E4M3FN) is
         # illegal at JIT, but slicing the FP32 RegTile then casting the slice is fine (per d256_fp8 pattern).
         if cutlass.const_expr(SCALE_PREFOLDED):
-            reg_S_scaled = reg_S_tile.vec - _p_cast_offset(new_total_max)
+            reg_S_scaled = reg_S_tile.vec - new_total_max
         else:
-            reg_S_scaled = reg_S_tile.vec * scale_log2 - _p_cast_offset(new_total_max)
+            reg_S_scaled = reg_S_tile.vec * scale_log2 - new_total_max
         reg_P_fp32 = cute.math.exp2(reg_S_scaled, fastmath=True)
         reg_P_tile = RegTile(reg_P_fp32, size=CFG.TILE_N)
         for chunk in cutlass.range_constexpr(P_TMA_ITERS):

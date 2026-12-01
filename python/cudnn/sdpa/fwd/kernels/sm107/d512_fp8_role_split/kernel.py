@@ -1305,13 +1305,14 @@ def _sg0_softmax_kv_iter(
     total_max, alpha, new_total_max = running_max_step_finite_sentinel(
         current_max_raw, current_max, total_max, NEG_INF_F32, RESCALE_THRESHOLD_F32, masked=CFG.MASK_FLAGS != MASK_NONE
     )
+    new_total_max = _p_cast_offset(new_total_max)
 
     # reg_S = reg_S * scale_log2 - new_total_max (one FFMA2 per pair -- the per-tensor descale fold rides in scale_log2, so
     # there is no pre-folded arm here; new_total_max is the running max, or 0 on a dead leading tile, whose columns then land
     # at exp2(sentinel) = +0); then exp2 and the FP8 pack.  Keep the FP32 RegTile (slice via .vec slicing) and
     # cast each chunk to FP8 inside the P_TMA_ITERS loop — RegTile(Float8E4M3FN) is illegal at JIT, but slicing the FP32
     # RegTile then casting the slice is fine (per d256_fp8 pattern).
-    reg_S_scaled = reg_S_tile.vec * scale_log2 - _p_cast_offset(new_total_max)
+    reg_S_scaled = reg_S_tile.vec * scale_log2 - new_total_max
 
     # ---- Write P[tid, :] to SMEM xfer ring slot[parity] (K1 swizzle hoist + K2 fp8 pack) ----
     # K1: the Swizzle(3,4,3) XOR term of every 16-B vector of this lane's P row is LOOP-INVARIANT: the swizzle XORs bits

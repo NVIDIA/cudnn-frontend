@@ -2150,6 +2150,7 @@ def _softmax_kv_body(
     total_max, alpha, new_total_max = running_max_step_finite_sentinel(
         raw_max, current_max, total_max, NEG_INF, RESCALE_THRESHOLD, masked=CFG.MASK_FLAGS != MASK_NONE
     )
+    new_total_max = _p_cast_offset(new_total_max)
 
     if cutlass.const_expr(_PSLOT):
         Pointer(sStats_raw.subview((cutlass.Int32(sub_tile_id * CFG.TILE_M) + tid_in_wg) * cutlass.Int32(2)).data_ptr(), dtype=cutlass.Float32).store(
@@ -2173,27 +2174,27 @@ def _softmax_kv_body(
         # Fused arm (stats-less): the RAW scores go straight into FHADD2 -- shift and f32->f16 in one
         # instruction per pair -- then MUFU EX2.F16x2 and the f16x2 -> FP8 pack.  No shifted f32 copy exists.
         if cutlass.const_expr(_PSLOT):
-            p_words_a, p_sum_a = _softmax_f16.fused_shift_f16_exp_chunk_f16sum(reg_S_a, _p_cast_offset(new_total_max), _FP8_TAG_P, CHUNK)
+            p_words_a, p_sum_a = _softmax_f16.fused_shift_f16_exp_chunk_f16sum(reg_S_a, new_total_max, _FP8_TAG_P, CHUNK)
         else:
-            p_words_a = _softmax_f16.fused_shift_f16_exp_chunk(reg_S_a, _p_cast_offset(new_total_max), _FP8_TAG_P, CHUNK)
+            p_words_a = _softmax_f16.fused_shift_f16_exp_chunk(reg_S_a, new_total_max, _FP8_TAG_P, CHUNK)
         nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(p_addr_a, cutlass.Int32), p_words_a)
         nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
         bars.mb_bmm2_ready[sub_tile_id * CFG.N_BMM2_CHUNKS + 0].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
 
         if cutlass.const_expr(_PSLOT):
-            p_words_b, p_sum_b = _softmax_f16.fused_shift_f16_exp_chunk_f16sum(reg_S_b, _p_cast_offset(new_total_max), _FP8_TAG_P, CHUNK)
+            p_words_b, p_sum_b = _softmax_f16.fused_shift_f16_exp_chunk_f16sum(reg_S_b, new_total_max, _FP8_TAG_P, CHUNK)
         else:
-            p_words_b = _softmax_f16.fused_shift_f16_exp_chunk(reg_S_b, _p_cast_offset(new_total_max), _FP8_TAG_P, CHUNK)
+            p_words_b = _softmax_f16.fused_shift_f16_exp_chunk(reg_S_b, new_total_max, _FP8_TAG_P, CHUNK)
         nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(p_addr_b, cutlass.Int32), p_words_b)
         nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
         bars.mb_bmm2_ready[sub_tile_id * CFG.N_BMM2_CHUNKS + 1].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
     else:
         if cutlass.const_expr(SCALE_PREFOLDED):
-            reg_S_a = reg_S_a - _p_cast_offset(new_total_max)
-            reg_S_b = reg_S_b - _p_cast_offset(new_total_max)
+            reg_S_a = reg_S_a - new_total_max
+            reg_S_b = reg_S_b - new_total_max
         else:
-            reg_S_a = reg_S_a * scale_log2 - _p_cast_offset(new_total_max)
-            reg_S_b = reg_S_b * scale_log2 - _p_cast_offset(new_total_max)
+            reg_S_a = reg_S_a * scale_log2 - new_total_max
+            reg_S_b = reg_S_b * scale_log2 - new_total_max
         if cutlass.const_expr(SOFTMAX_F16):
             if cutlass.const_expr(has_lse):
                 p_words_a, p_sum_a = _softmax_f16.f16_exp_chunk_sum(reg_S_a, _FP8_TAG_P, CHUNK)

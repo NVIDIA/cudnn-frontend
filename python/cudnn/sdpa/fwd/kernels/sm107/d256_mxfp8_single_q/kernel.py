@@ -2044,6 +2044,7 @@ def _softmax_tail(
     total_max, alpha, new_total_max = running_max_step_finite_sentinel(
         raw_max, current_max, total_max, NEG_INF, RESCALE_THRESHOLD, masked=CFG.MASK_FLAGS != MASK_NONE
     )
+    new_total_max = _p_cast_offset(new_total_max)
     alpha_vec = cutlass.Vector.from_elements((alpha,), cutlass.Float32)
     nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(stats_addr, cutlass.Float32), alpha_vec)
     nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
@@ -2052,22 +2053,22 @@ def _softmax_tail(
     if cutlass.const_expr(_FUSED_SHIFT_CVT and not has_lse):
         # Fused arm (stats-less): RAW scores -> FHADD2 (shift + f32->f16 per pair) -> MUFU EX2.F16x2 -> FP8 words,
         # plus the f16 pair-tree sum of those words.  No shifted f32 copy of the scores exists.
-        p_words_a, p_sum_a = _softmax_f16.fused_shift_f16_exp_chunk_f16sum(reg_S_a, _p_cast_offset(new_total_max), _FP8_TAG_P, CHUNK)
+        p_words_a, p_sum_a = _softmax_f16.fused_shift_f16_exp_chunk_f16sum(reg_S_a, new_total_max, _FP8_TAG_P, CHUNK)
         nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(p_addr_a, cutlass.Int32), p_words_a)
         nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
         bars.mb_bmm2_ready[parity_rt * cutlass.Int32(CFG.N_BMM2_CHUNKS) + cutlass.Int32(0)].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
 
-        p_words_b, p_sum_b = _softmax_f16.fused_shift_f16_exp_chunk_f16sum(reg_S_b, _p_cast_offset(new_total_max), _FP8_TAG_P, CHUNK)
+        p_words_b, p_sum_b = _softmax_f16.fused_shift_f16_exp_chunk_f16sum(reg_S_b, new_total_max, _FP8_TAG_P, CHUNK)
         nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(p_addr_b, cutlass.Int32), p_words_b)
         nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
         bars.mb_bmm2_ready[parity_rt * cutlass.Int32(CFG.N_BMM2_CHUNKS) + cutlass.Int32(1)].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
     else:
         if cutlass.const_expr(SCALE_PREFOLDED):
-            reg_S_a = reg_S_a - _p_cast_offset(new_total_max)
-            reg_S_b = reg_S_b - _p_cast_offset(new_total_max)
+            reg_S_a = reg_S_a - new_total_max
+            reg_S_b = reg_S_b - new_total_max
         else:
-            reg_S_a = reg_S_a * scale_log2 - _p_cast_offset(new_total_max)
-            reg_S_b = reg_S_b * scale_log2 - _p_cast_offset(new_total_max)
+            reg_S_a = reg_S_a * scale_log2 - new_total_max
+            reg_S_b = reg_S_b * scale_log2 - new_total_max
 
         if cutlass.const_expr(SOFTMAX_F16):
             if cutlass.const_expr(has_lse):

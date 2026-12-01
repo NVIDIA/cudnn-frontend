@@ -1958,7 +1958,7 @@ def _softmax_p_tail(has_lse: cutlass.Constexpr[bool], reg_S, new_total_max, alph
     CHUNK = 64
     P_COLS_PER_CHUNK = CHUNK // 4  # fp8 packed 4:1 into FP32 cells
     N_CHUNKS = CFG.N_BMM2_CHUNKS  # 2 at TILE_N=128, 1 at TILE_N=64
-    reg_S = reg_S * scale_log2 - _p_cast_offset(new_total_max)
+    reg_S = reg_S * scale_log2 - new_total_max
     if cutlass.const_expr(SOFTMAX_F16):
         chunk_sums = []
         for c in cutlass.range_constexpr(N_CHUNKS):
@@ -2104,6 +2104,7 @@ def _softmax_warp_group(
                 total_max, alpha, new_total_max = running_max_step_finite_sentinel(
                     current_max_unscaled, current_max, total_max, NEG_INF, RESCALE_THRESHOLD, masked=CFG.MASK_FLAGS != MASK_NONE
                 )
+                new_total_max = _p_cast_offset(new_total_max)
                 alpha_vec = cutlass.Vector.from_elements((alpha,), cutlass.Float32)
                 nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(stats_addr, cutlass.Float32), alpha_vec)
                 nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
@@ -2165,6 +2166,7 @@ def _softmax_warp_group(
                 total_max, alpha, new_total_max = running_max_step_finite_sentinel(
                     current_max_unscaled, current_max, total_max, NEG_INF, RESCALE_THRESHOLD, masked=CFG.MASK_FLAGS != MASK_NONE
                 )
+                new_total_max = _p_cast_offset(new_total_max)
                 alpha_vec = cutlass.Vector.from_elements((alpha,), cutlass.Float32)
                 nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(stats_addr, cutlass.Float32), alpha_vec)
                 nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
@@ -2200,6 +2202,7 @@ def _softmax_warp_group(
                 total_max, alpha, new_total_max = running_max_step_finite_sentinel(
                     current_max_unscaled, current_max, total_max, NEG_INF, RESCALE_THRESHOLD, masked=CFG.MASK_FLAGS != MASK_NONE
                 )
+                new_total_max = _p_cast_offset(new_total_max)
                 alpha_vec = cutlass.Vector.from_elements((alpha,), cutlass.Float32)
                 nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(stats_addr, cutlass.Float32), alpha_vec)
                 nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
@@ -2258,6 +2261,7 @@ def _softmax_warp_group(
                 total_max, alpha, new_total_max = running_max_step_finite_sentinel(
                     current_max_unscaled, current_max, total_max, NEG_INF, RESCALE_THRESHOLD, masked=CFG.MASK_FLAGS != MASK_NONE
                 )
+                new_total_max = _p_cast_offset(new_total_max)
                 alpha_vec = cutlass.Vector.from_elements((alpha,), cutlass.Float32)
                 nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(stats_addr, cutlass.Float32), alpha_vec)
                 nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
@@ -2849,7 +2853,7 @@ def _softmax_pair_exp(has_lse: cutlass.Constexpr[bool], reg_S, new_total_max, sc
     HALF arms only (the pair build pins SOFTMAX_F16): stats-less = the f16 pair-tree sum of the stored P words, Stats = the exact f32 sum."""
     CHUNK = 64
     if cutlass.const_expr(has_lse):
-        shifted = reg_S * scale_log2 - _p_cast_offset(new_total_max)
+        shifted = reg_S * scale_log2 - new_total_max
         p_lo, s_lo = _softmax_f16.f16_exp_chunk_sum(shifted[0:CHUNK].vec, _FP8_TAG_P, CHUNK)
         p_hi, s_hi = _softmax_f16.f16_exp_chunk_sum(shifted[CHUNK : 2 * CHUNK].vec, _FP8_TAG_P, CHUNK)
         return p_lo, p_hi, s_lo + s_hi
@@ -2858,7 +2862,7 @@ def _softmax_pair_exp(has_lse: cutlass.Constexpr[bool], reg_S, new_total_max, sc
     words_all = []
     pairs_all = []
     for c in cutlass.range_constexpr(CFG.TILE_N // _EXP_SUB):
-        shifted_c = reg_S[c * _EXP_SUB : (c + 1) * _EXP_SUB] * scale_log2 - _p_cast_offset(new_total_max)
+        shifted_c = reg_S[c * _EXP_SUB : (c + 1) * _EXP_SUB] * scale_log2 - new_total_max
         words_c, pairs_c = _softmax_f16.f16_exp_values([shifted_c.vec[i] for i in range(_EXP_SUB)], _FP8_TAG_P, _EXP_SUB)
         words_all.extend(words_c)
         pairs_all.extend(pairs_c)
@@ -3037,6 +3041,7 @@ def _softmax_warp_group_pair(
             total_max, alpha, exp_shift = running_max_step_finite_sentinel(
                 raw_max, current_max, total_max, NEG_INF, RESCALE_THRESHOLD, masked=CFG.MASK_FLAGS != MASK_NONE
             )
+            exp_shift = _p_cast_offset(exp_shift)
             is_last = kv_loop == last_step_pp
             # Publish the running max: the other warpgroup's step k+1 waits for it.
             if ~is_last:
