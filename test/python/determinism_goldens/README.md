@@ -6561,7 +6561,19 @@ GPUs. D512 hash payloads matched the existing SM100 baselines on both devices.
 
 `test_sdpa_bwd_d512_fp8.py` is the feature suite, including the runtime-keyed
 D256 goldens for the small 17-query/33-key GQA graph with BF16 gradients. Each
-input format has a separate baseline. This engine implements backward only.
+input format has a separate baseline. After recording and inspecting these
+hashes, a strict run passed 60 cases on each GPU (code revision `8982ab37c`).
+From `test/python` the strict verification command was:
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+python -m pytest -n0 -m L0 -q -rs sdpa/frost/test_sdpa_bwd_d512_fp8.py \
+  sdpa/frost/test_sdpa_bwd_d512_quantized_bounds.py sdpa/frost/test_sdpa_bwd_heuristics.py \
+  sdpa/frost/test_sdpa_graph_analyzer.py \
+  -k 'd256_input_format or d256-e4m3 or d256-e5m2 or large_head_fp8_format_admission or test_d256_fp8_architecture_owner or test_fp8_bwd_every_other_row_declines_by_message'
+```
+
+This engine implements backward only.
 
 ### D512 per-tensor FP8 backward — 2026-11-10
 

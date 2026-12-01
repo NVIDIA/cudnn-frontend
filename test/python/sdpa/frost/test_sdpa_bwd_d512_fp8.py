@@ -54,5 +54,9 @@ def test_d256_input_format_cache_isolation(monkeypatch):
     for payload in (torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fn):
         fp8._run_fp8(sq=17, skv=33, input_dtype=payload, grad_dtype=torch.float8_e5m2, record=(20614, {})).check()
 
-    monkeypatch.setattr(fp8, "_run_fp8", partial(fp8._run_fp8, input_dtype=torch.float8_e5m2, deterministic=True))
+
+@pytest.mark.parametrize("payload", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_d256_e5m2_gradient_replay(monkeypatch, payload):
+    monkeypatch.setattr(fp8, "_ENGINE", "sdpa_bwd_d512_fp8")
+    monkeypatch.setattr(fp8, "_run_fp8", partial(fp8._run_fp8, input_dtype=payload, deterministic=True))
     d512_checks._check_replay_batch_and_golden(fp8, torch.float8_e5m2)
