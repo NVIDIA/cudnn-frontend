@@ -3,8 +3,8 @@
 
 """The SDPA default dispatch picks a near-best plan on recorded cells.
 
-``placement_cells.json.gz`` holds graph facts plus two timings per cell: the backend's own pick (``be``) and the FROST plan
-the default dispatch runs (``fr``). Two sources:
+``placement_cells.json.gz`` holds graph facts plus two timings per cell, as ratios to the faster one: the backend's own
+pick (``be``) and the FROST plan ``plan`` that the default dispatch runs (``fr``). Two sources:
 
 - nightly cases (inference and training forward / backward, 16-bit, six boards). Every cell's verdict at its nightly's commit
   reproduced the leg that nightly's default measured, so the facts follow the real path;
@@ -18,9 +18,11 @@ Bounds, per class (board, or study and compute capability, x direction x phase x
 measured leg, or for a study cell the fixture head's verdict). The second term admits open gaps without naming a plan for
 them; any choice at least that good passes, including fixing the gap.
 
-A FROST verdict is priced with the plan recorded in ``plan``; when the default's FROST plan for a cell changes (a split or
-tile refit), its price goes stale. Regenerate the fixture with ``benchmark/placement_gen/near_best_cells.py`` (extract ->
-verdicts at each nightly's commit -> study -> freeze).
+A FROST verdict is priced only while the default's first FROST plan is still ``plan``. A cell whose plan changed (an
+engine, split or tile refit) is stale: it is not priced, and more than ``STALE_BOUND`` of them fails the test. Regenerate
+the fixture with ``benchmark/placement_gen/near_best_cells.py`` (extract -> verdicts at each nightly's commit -> study ->
+freeze -> publish). The checked-in file holds only parts cleared for public timings; ``CUDNN_FE_PLACEMENT_CELLS`` (paths
+joined by ``os.pathsep``) adds the private cells of the other parts.
 """
 
 import functools
@@ -39,16 +41,26 @@ from cudnn.engines.manifest import MANIFEST
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "placement_cells.json.gz")
+PRIVATE_FIXTURES = "CUDNN_FE_PLACEMENT_CELLS"
 CLASS_GEOMEAN_BOUND = 1.05
 STUDY_CLASS_GEOMEAN_BOUND = 1.10  # study cells cluster at their entry's threshold, where the two legs are close calls
 CELL_BOUND = 1.25
+STALE_BOUND = 0.02  # fraction of cells whose FROST plan may have moved before the fixture must be regenerated
 L0_STRIDE = 20  # L0 runs every 20th cell of each class (at least one per class); L1 runs them all
+_SIG = (("SPLIT_KV", "split_kv"), ("TILE_M", "tile_m"), ("TILE_N", "tile_n"), ("PACK_GQA", "pack_gqa"), ("TILE_CGA_M", "cga"))
 
 
 @functools.lru_cache(maxsize=1)
 def _fixture():
-    with gzip.open(FIXTURE, "rt") as fh:
-        return json.load(fh)
+    paths = [FIXTURE] + [p for p in os.environ.get(PRIVATE_FIXTURES, "").split(os.pathsep) if p]
+    data = {"meta": {"studies": {}}, "cells": []}
+    for path in paths:
+        with gzip.open(path, "rt") as fh:
+            part = json.load(fh)
+        data["meta"]["studies"].update(part["meta"].pop("studies", {}))
+        data["meta"].update(part["meta"])
+        data["cells"] += part["cells"]
+    return data
 
 
 def _facts(kw) -> SdpaGraphFacts:
@@ -78,16 +90,23 @@ def _family(direction):
     return heuristics, family.offered_ids()
 
 
-def first_leg(facts, direction) -> str:
-    """``frost`` or ``backend``: which leg the default dispatch runs first. An empty proposal is the backend's alone."""
+def first_leg(facts, direction):
+    """(``frost`` or ``backend``, signature of the first FROST plan or None): which leg the default dispatch runs first,
+    and which FROST plan. An empty proposal is the backend's alone."""
     heuristics, offered = _family(direction)
+    name = {v: k for k, v in offered.items()}
     plans = [p for p in heuristics.propose("A", facts, offered) if not is_last_resort(p)]
-    return "frost" if plans and not is_backend_block(plans[0]) else "backend"
+    ours = next((p for p in plans if not is_backend_block(p)), None)
+    sig = None
+    if ours is not None:
+        knobs = ";".join(f"{pub}={int(getattr(ours.knobs, attr))}" for pub, attr in _SIG if getattr(ours.knobs, attr, None) is not None)
+        sig = f"{name.get(ours.engine_id, ours.engine_id)}[{knobs}]"
+    return ("frost" if plans and not is_backend_block(plans[0]) else "backend"), sig
 
 
 def cell_class(cell):
     f = cell["facts"]
-    if cell["suite"].startswith("training/"):
+    if cell["train"]:
         phase = "train"
     else:
         phase = "q1" if f["s_q"] == 1 else "mtp" if f["s_q"] <= 16 else "prefill"
@@ -109,21 +128,28 @@ def _selected(level):
     return by
 
 
+def _shape(cell):
+    return {k: cell["facts"].get(k) for k in ("device_cc", "b", "h_q", "h_kv", "s_q", "s_kv", "d_qk")}
+
+
 def score(by_class, leg=first_leg):
-    """Per class: (geomean regret, worst regret, cells over their bound) under the verdicts ``leg`` returns."""
+    """Per class: (geomean regret, worst regret, cells over their bound, stale cells) under the verdicts ``leg`` returns.
+    A FROST verdict whose plan is not the recorded one is stale and unpriced."""
     out = {}
     for key, cells in sorted(by_class.items()):
-        regrets, over = [], []
+        regrets, over, stale = [], [], []
         for cell in cells:
+            verdict, plan = leg(_facts(cell["facts"]), cell["dir"])
+            if verdict == "frost" and plan != cell["plan"]:
+                stale.append((plan, cell["plan"], _shape(cell)))
+                continue
             best = min(cell["be"], cell["fr"])
-            regret = (cell["fr"] if leg(_facts(cell["facts"]), cell["dir"]) == "frost" else cell["be"]) / best
+            regret = (cell["fr"] if verdict == "frost" else cell["be"]) / best
             recorded = (cell["fr"] if cell["dflt"] == "frost" else cell["be"]) / best
             regrets.append(regret)
             if regret > max(CELL_BOUND, recorded) * (1 + 1e-9):
-                over.append(
-                    (round(regret, 3), round(recorded, 3), cell["suite"], {k: cell["facts"].get(k) for k in ("b", "h_q", "h_kv", "s_q", "s_kv", "d_qk")})
-                )
-        out[key] = (_geomean(regrets), max(regrets), over)
+                over.append((round(regret, 3), round(recorded, 3), _shape(cell)))
+        out[key] = (_geomean(regrets) if regrets else 1.0, max(regrets, default=1.0), over, stale)
     return out
 
 
@@ -137,17 +163,25 @@ def _default_dispatch(monkeypatch):
 
 
 def _check(level):
-    report = score(_selected(level))
-    print("\n".join([f"{'class':<38} {'geomean':>8} {'worst':>7}"] + [f"{str(k):<38} {g:8.4f} {w:7.3f}" for k, (g, w, _) in report.items()]))
-    bad_cells = {k: over for k, (_, _, over) in report.items() if over}
+    selected = _selected(level)
+    report = score(selected)
+    rows = [f"{str(k):<38} {g:8.4f} {w:7.3f} {len(s):6d}" for k, (g, w, _, s) in report.items()]
+    print("\n".join([f"{'class':<38} {'geomean':>8} {'worst':>7} {'stale':>6}"] + rows))
+    stale = [s for (_, _, _, ss) in report.values() for s in ss]
+    n_cells = sum(map(len, selected.values()))
+    assert len(stale) <= STALE_BOUND * n_cells, (
+        f"{len(stale)} of {n_cells} cells run a FROST plan other than the one their timing is for; regenerate the fixture "
+        f"(benchmark/placement_gen/near_best_cells.py): {stale[:20]}"
+    )
+    bad_cells = {k: over for k, (_, _, over, _) in report.items() if over}
     assert not bad_cells, f"cells above max({CELL_BOUND}, recorded default regret): {bad_cells}"
     if level == "L0":  # a class's sample is too thin for its own geomean; the pooled one stands in
-        n = {k: len(v) for k, v in _selected(level).items()}
-        pooled = math.exp(sum(math.log(g) * n[k] for k, (g, _, _) in report.items()) / sum(n.values()))
+        n = {k: len(v) for k, v in selected.items()}
+        pooled = math.exp(sum(math.log(g) * n[k] for k, (g, _, _, _) in report.items()) / sum(n.values()))
         assert pooled <= CLASS_GEOMEAN_BOUND, f"pooled geomean regret {pooled:.4f} above {CLASS_GEOMEAN_BOUND}"
     else:
         bound = {k: STUDY_CLASS_GEOMEAN_BOUND if k[0].startswith("study") else CLASS_GEOMEAN_BOUND for k in report}
-        bad_geo = {k: (round(g, 4), bound[k]) for k, (g, _, _) in report.items() if g > bound[k]}
+        bad_geo = {k: (round(g, 4), bound[k]) for k, (g, _, _, _) in report.items() if g > bound[k]}
         assert not bad_geo, f"class geomean regret above its bound: {bad_geo}"
 
 
@@ -167,8 +201,18 @@ def test_fixture_is_well_formed():
     assert data["cells"]
     for cell in data["cells"]:
         assert cell["dir"] in ("fwd", "bwd") and cell["dflt"] in ("frost", "backend")
-        assert cell["be"] > 0 and cell["fr"] > 0
+        assert min(cell["be"], cell["fr"]) == 1 and cell["plan"]
         if cell["board"] == "study":
-            assert cell["suite"].removeprefix("study/") in data["meta"]["studies"]
+            assert cell["study"] in data["meta"]["studies"]
         else:
             assert tuple(cell["facts"]["device_cc"]) == tuple(data["meta"][cell["board"]]["cc"])
+
+
+@pytest.mark.L0
+def test_a_moved_frost_plan_is_stale_not_priced():
+    """Same leg, another FROST plan: the recorded timing no longer prices it, whichever leg was faster."""
+    by_class = {k: v[:1] for k, v in list(_selected("L0").items())[:4]}
+    moved = score(by_class, leg=lambda facts, direction: ("frost", "another_engine[SPLIT_KV=3]"))
+    assert all(len(stale) == 1 and not over for (_, _, over, stale) in moved.values())
+    kept = {k: [dict(c, plan="another_engine[SPLIT_KV=3]") for c in v] for k, v in by_class.items()}
+    assert all(not stale for (*_, stale) in score(kept, leg=lambda facts, direction: ("frost", "another_engine[SPLIT_KV=3]")).values())
