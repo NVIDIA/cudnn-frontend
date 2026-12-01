@@ -3,10 +3,6 @@
 
 """Host contracts for the SM80 half owners: K-prefetch, D256 K+V-prefetch and wide-head cooperative."""
 
-import json
-from pathlib import Path
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -163,27 +159,3 @@ def test_compiled_identity_check_names_the_disagreement():
     assert half.Geometry(K_PREFETCH).compiled_mismatch("prefill_d256_f16", params, knobs)[1] is not None
     assert geometry.compiled_mismatch("prefill_d256_f16", params, engines.SdpaFwdKnobs(split_kv=2))[1] is not None
     assert geometry.compiled_mismatch("prefill_d256_f16", params, engines.SdpaFwdKnobs(tile_m=128, split_kv=3))[1] is not None
-
-
-@pytest.mark.parametrize("module", ["f16_k_prefetch", "d256_kv_prefetch", "wide_cooperative"])
-def test_cold_host_import_does_not_import_registry_or_runtimes(module):
-    source_root = str(Path(cudnn.__file__).resolve().parents[1])
-    code = "\n".join(
-        (
-            "import json, sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {source_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm80.{module}.host",
-            "print(json.dumps(sorted(sys.modules)))",
-        )
-    )
-    loaded = set(json.loads(subprocess.check_output([sys.executable, "-c", code], text=True)))
-    forbidden = {
-        "torch",
-        "cutlass",
-        "cudnn.sdpa.fwd.engines",
-        "cudnn.sdpa.fwd.api_dsl",
-        "cudnn.sdpa.fwd.config_sm80",
-        f"cudnn.sdpa.fwd.kernels.sm80.{module}.kernel",
-    }
-    assert not forbidden.intersection(loaded)

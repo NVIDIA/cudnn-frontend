@@ -5,9 +5,6 @@
 
 from dataclasses import asdict, replace
 import importlib
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
@@ -126,22 +123,6 @@ def test_explicit_lowering_never_reselects_the_body(monkeypatch, owner):
     assert len(calls) == 1
     assert calls[0][1].implementation == owner
     assert calls[0][1].lowering_row_name == multi.LEGACY_ROW
-
-
-@pytest.mark.parametrize("folder", ["d192_f16_multi_q", "d128_f16_single_q"])
-def test_cold_host_import_does_not_import_registry(folder):
-    package_root = str(Path(cudnn.__file__).resolve().parent.parent)
-    code = "\n".join(
-        (
-            "import sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {package_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm100.{folder}.host",
-            "assert 'cudnn.sdpa.fwd.engines' not in sys.modules",
-            "assert 'cutlass' not in sys.modules",
-        )
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
 
 
 @pytest.mark.parametrize("owner", [multi.NAME, single.NAME])

@@ -6566,6 +6566,35 @@ Sanitizers select `test_boundaries`, `test_shared_mla_record` or `test_paged`
 from that same class with `--error-exitcode 99`. Pre-commit passes; Fern has
 zero errors and its existing unauthenticated-redirect warning.
 
+### SM100/103 D256 per-tensor FP8 backward
+
+Engine 20614 uses deterministic compact BSHD gradient tile ownership for D256.
+The B200 (cc 10.0) and B300 (cc 10.3) runs used Torch 2.14.1+cu130, cuDNN 9.28.0,
+CuTe DSL 4.8.0 and driver 615.71.10. Each GPU passed 552 selected L0 cases
+on the implementation based on `f448dadbe`, including the D512 regression and
+declaration bounds. The packet included the unpinned backend-first graph,
+independent gradient and amax references, GQA and partial sequence tiles.
+The four amax outputs use the max of the constituent examples. Reordered
+and duplicated batches, changed neighbors, concurrent replay, and CUDA Graph
+replay compare bytes. The refilled-stage test qualified its unsafe control on both
+GPUs. D512 hash payloads matched the existing SM100 baselines on both devices.
+
+`test_sdpa_bwd_d512_fp8.py` is the feature suite, including the runtime-keyed
+D256 goldens for the small 17-query/33-key GQA graph with BF16 gradients. Each
+input format has a separate baseline. After recording and inspecting these
+hashes, a strict run passed 60 cases on each GPU (code revision `8982ab37c`).
+From `test/python` the strict verification command was:
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+python -m pytest -n0 -m L0 -q -rs sdpa/frost/test_sdpa_bwd_d512_fp8.py \
+  sdpa/frost/test_sdpa_bwd_d512_quantized_bounds.py sdpa/frost/test_sdpa_bwd_heuristics.py \
+  sdpa/frost/test_sdpa_graph_analyzer.py \
+  -k 'd256_input_format or d256-e4m3 or d256-e5m2 or large_head_fp8_format_admission or test_d256_fp8_architecture_owner or test_fp8_bwd_every_other_row_declines_by_message'
+```
+
+This engine implements backward only.
+
 ### D512 per-tensor FP8 backward — 2026-11-10
 
 `sdpa/frost/test_sdpa_bwd_d512_fp8.py` covers graph numerical references and
@@ -10612,6 +10641,39 @@ python -m pytest linear_attention/hopper/test_kda_summary_sm90.py \
   linear_attention/hopper/test_kda_sm90_cuda.py -m L0 -q -s
 ```
 
+### SM90 THD-Q paged forward — 2026-11-30
+
+`sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py` adds five L0 cases
+for the three-WG engine with ragged (THD) queries over paged K/V: FP16 D128
+unpacked page 16, BF16 D128 packed page 64, FP16 D128 packed split 7, BF16
+D256 packed split 3 at page 8, and BF16 D64 packed split 16. Every case uses
+bottom-right causal with a left window of 700, per-head sinks, an empty
+sequence, a one-key sequence and a 1000-key cache that crosses split spans.
+Each run compares O and Stats with an independent FP64 reference, then checks
+raw bytes for fixed-input replay under concurrent work, the sequence alone vs
+packed, reordered and duplicated (up to 81 sequences), a changed neighbour,
+untouched packed capacity tails and unmodified inputs.
+
+Five golden records under `6521230c64ce3d35` were recorded into a new
+directory, inspected (O and Stats of the 42 live tokens), copied, and
+checked by a strict run with recording unset.
+
+H100 NVL cc9.0, driver 595.71.05, Torch 2.14.1+cu130, cuDNN 9.28.0.38,
+DSL 4.8.0: the strict run passed 5 of 5 L0 cases, zero failures or skips.
+The graph suite `test_sdpa_fwd_paged_thd_sm90.py` (physical Q/O/Stats
+origins, rebinding, CUDA Graph replay under `set_sync_debug_mode("error")`)
+passed 10 of 10 L0+L1 cases. Memcheck (API-error reporting off: the only
+reports were a host `cudaVersion` probe above the 13.2 driver), racecheck
+and synccheck each reported zero errors on five standalone cases, filtered to
+`kns=three_wg`. Batch invariance across split counts or packing choices is
+not claimed.
+
+```bash
+LD_LIBRARY_PATH=<cudnn 9.28.0.38 lib>:$LD_LIBRARY_PATH CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+python -m pytest sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py -m L0 -q -rs
+```
+
 ## Paged per-tensor FP8 D64/D128/D256 forward — SM107 and SM120, 2026-11-30 (UTC)
 
 `test_sdpa_fp8_d512_paged_determinism.py::test_fp8_paged_replay_and_batch_invariance`
@@ -10637,3 +10699,19 @@ python -m pytest sdpa/frost/test_sdpa_fp8_sm107.py::TestNativeSmallMidFp8Paged -
 python -m pytest sdpa/frost/test_sdpa_fwd_fp8_sm120.py::TestFp8GeneralPaged -m L0 -k replay_and_batch -v
 python -m pytest sdpa/frost/test_sdpa_fp8_d512_paged_determinism.py::test_fp8_paged_replay_and_batch_invariance -m L0
 ```
+
+## 2026-12-01: SM80 dense cumulative lengths
+
+`sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py` checks forward FP16/BF16
+D64, D256, D576/V512 and D128 split3 + PackGQA + sinks in-test, without goldens:
+fresh outputs replayed under concurrent work, and a 129-sequence batch with the
+reference inserted, reordered, duplicated, beside empty sequences and a changed
+neighbor, all byte-equal to the single-sequence run.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| A100 PCIe 40GB (cc 8.0), driver 595.71.05 | Torch 2.14.1+cu130, cuDNN 9.27.0, DSL 4.8.0, CUDA 13.2 | **146 passed** |
+| L40S (cc 8.9), driver 595.71.05 | same | **146 passed** |
+
+From `test/python`: `python -m pytest -o addopts= -m L0 sdpa/frost/test_sdpa_dense_cu_lengths.py sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py`.
+cc 8.6 is unverified.

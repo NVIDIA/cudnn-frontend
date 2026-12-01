@@ -1412,24 +1412,24 @@ def test_causal_walk_rule_honours_its_constants():
     assert mod.STRIDE_DEAL in ("auto", "straight", "snake")
 
 
-def test_causal_walk_rule_stays_cheap_on_large_plans():
-    """The rule runs once per compile, in Python: on four large plans (up to 262,144 items, T = 512 Q tiles over 512
-    groups with unequal pairs on the top-left S_q > S_kv one) it stays far below a compile's seconds. Measured at most
-    0.1 s each in the offline compile container (2 CPUs); the bound leaves room for a slow host."""
-    import time
-
+def test_causal_walk_rule_evaluates_at_most_one_walk_per_light_row_count(monkeypatch):
+    """The rule runs once per compile, in Python: on large plans (up to 262,144 items) it costs at most T + 1 walk
+    evaluations, T the Q tiles per group."""
     from cudnn.frost.tile_dsl.constants import SCHED_LPT_L2
+    from cudnn.sdpa.fwd import config_sm90
 
-    mod = _walk_module()
+    calls = []
+    unit_costs = config_sm90._walk_unit_costs
+    monkeypatch.setattr(config_sm90, "_walk_unit_costs", lambda *a, **k: calls.append(1) or unit_costs(*a, **k))
     for shape, bottom_right in [
         ((32, 32, 8, 32000, 32020), True),
         ((8, 64, 8, 65536, 32768), False),
         ((16, 32, 8, 16000, 16010), True),
         ((2, 16, 4, 4096, 2048), False),
     ]:
-        start = time.perf_counter()
-        mod.causal_walk_plan(shape, bottom_right, SCHED_LPT_L2, shape[1] // shape[2], 132, 2)
-        assert time.perf_counter() - start < 2.0, shape
+        calls.clear()
+        config_sm90.causal_walk_plan.__wrapped__(shape, bottom_right, SCHED_LPT_L2, shape[1] // shape[2], 132, 2)
+        assert len(calls) <= len(config_sm90.causal_kv_tiles(shape, bottom_right)) + 1, shape
 
 
 def test_causal_walk_record_carries_the_rule():
