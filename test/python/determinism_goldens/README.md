@@ -4,6 +4,28 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM90 paged MLA decode forward
+
+Engine 20540 produced repeatable, batch-invariant O and FP32 Stats on H100 80 GB HBM3
+(132 SMs, driver 615.71.10, PyTorch 2.14.1+cu130, cuDNN 9.30.0, CuTe DSL 4.8.0).
+The public graph tests used exact D576/V512, one KV head and 64-token pages.
+FP16 used a fixed split of one and BF16 used three. Both used packed heads.
+Paged MLA backward is unsupported.
+
+| Check | Measured result |
+| --- | --- |
+| Gather K and V through independent page tables, compare O and Stats to FP64 | Both dtypes passed, including masked tails and empty KV |
+| Replay under concurrent work, rebuild with new storage, split, duplicate and reorder batches, change a neighbor under CUDA graph capture | O and Stats matched bytewise through a batch of 130 sequences |
+| Strict runtime goldens | Two new input/output records matched under runtime key `935a1d7372119aa7` |
+| Two-slot probability ring, 512 CTAs, three KV tiles | 0 differences in 1,000 warm and 1,000 poisoned launches. The unsafe control differed in 200 of 200 launches |
+
+From `test/python`, the following command passed all 19 cases, including the numerical width sweep and graph admission controls.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py
+```
+
 ### SM90 D64 packed and split GQA decode
 
 | Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
