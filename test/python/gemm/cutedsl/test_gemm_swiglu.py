@@ -624,3 +624,179 @@ def _test_gemm_swiglu_wrapper_quant(
         alpha=cfg["alpha"],
         skip_ref=cfg["skip_ref"],
     )
+
+
+"""
+GeGLU: act_func="geglu" through cudnn.ops.gemm_glu_forward.
+"""
+
+# The second variant reuses the first one's compiled plan: these are runtime parameters.
+GEGLU_VARIANTS = [
+    dict(),
+    dict(linear_offset=0.25, geglu_alpha=1.0, glu_clamp_max=1.5, glu_clamp_min=-1.0),
+]
+
+
+def skip_unless_tcgen05():
+    from cudnn.tensor_adapter import has_tcgen05
+
+    if not has_tcgen05(torch.cuda.get_device_capability()[0]):
+        pytest.skip("Requires SM100 or newer")
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+@pytest.mark.parametrize(
+    "ab_dtype",
+    [torch.bfloat16, torch.float32, torch.float8_e4m3fn],
+    ids=["bf16", "fp32", "fp8"],
+)
+@pytest.mark.parametrize("tile,cluster", [((128, 128), (1, 1)), ((256, 256), (2, 2))], ids=["1cta", "2cta"])
+@pytest.mark.parametrize("c_major", ["m", "n"])
+def test_gemm_glu_forward_geglu(ab_dtype, tile, cluster, c_major):
+    skip_unless_tcgen05()
+    from cudnn.ops import gemm_glu_forward
+    from cudnn.gemm.cutedsl.dense.swiglu import api
+
+    # alpha keeps the pre-activations inside the sigmoid's active range.
+    alpha = 0.05
+    a, _, b, *_ = allocate_input_tensors(256, 256, 512, 2, ab_dtype, "k", "k")
+    plans = None
+    for glu in GEGLU_VARIANTS:
+        ab12, c, sfc, amax = gemm_glu_forward(
+            a,
+            b,
+            alpha=alpha,
+            c_major=c_major,
+            ab12_dtype=torch.float32,
+            c_dtype=torch.bfloat16,
+            mma_tiler_mn=tile,
+            cluster_shape_mn=cluster,
+            act_func="geglu",
+            **glu,
+        )
+        assert sfc is None and amax is None
+        check_ref_gemm_swiglu(a, b, ab12, c, alpha=alpha, act_func="geglu", **glu)
+        assert plans in (None, len(api._cache_of_GemmSwigluSm100Objects))
+        plans = len(api._cache_of_GemmSwigluSm100Objects)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+@pytest.mark.parametrize(
+    "ab_dtype,sf_dtype,sf_vec_size,c_dtype",
+    [
+        (torch.float8_e4m3fn, torch.float8_e8m0fnu, 32, torch.bfloat16),
+        (torch.float8_e4m3fn, torch.float8_e8m0fnu, 32, torch.float32),
+        (torch.float4_e2m1fn_x2, torch.float8_e8m0fnu, 32, torch.bfloat16),
+        (torch.float4_e2m1fn_x2, torch.float8_e4m3fn, 16, torch.bfloat16),
+    ],
+    ids=["mxfp8-bf16", "mxfp8-fp32", "mxfp4-bf16-amax", "nvfp4-bf16-amax"],
+)
+@pytest.mark.parametrize("tile,cluster", [((128, 128), (1, 1)), ((256, 256), (2, 2))], ids=["1cta", "2cta"])
+@pytest.mark.parametrize("vector_f32", [True, False])
+def test_gemm_glu_forward_geglu_quant(ab_dtype, sf_dtype, sf_vec_size, c_dtype, tile, cluster, vector_f32):
+    skip_unless_tcgen05()
+    from cudnn.ops import gemm_glu_forward
+
+    alpha = 0.02
+    ab12_dtype = torch.float32 if ab_dtype == torch.float4_e2m1fn_x2 else torch.bfloat16
+    a, a_ref, b, b_ref, sfa, sfa_ref, sfb, sfb_ref, norm_const = allocate_input_tensors(
+        256, 256, 512, 2, ab_dtype, "k", "k", True, sf_vec_size, sf_dtype, c_dtype
+    )
+    for glu in GEGLU_VARIANTS:
+        ab12, c, sfc, amax = gemm_glu_forward(
+            a,
+            b,
+            alpha=alpha,
+            ab12_dtype=ab12_dtype,
+            c_dtype=c_dtype,
+            mma_tiler_mn=tile,
+            cluster_shape_mn=cluster,
+            sfa_tensor=sfa,
+            sfb_tensor=sfb,
+            norm_const_tensor=norm_const,
+            sf_vec_size=sf_vec_size,
+            vector_f32=vector_f32,
+            act_func="geglu",
+            **glu,
+        )
+        check_ref_gemm_swiglu_quant(
+            a,
+            a_ref,
+            b,
+            b_ref,
+            sfa_ref,
+            sfb_ref,
+            ab12,
+            c,
+            sfc,
+            amax,
+            norm_const,
+            sf_vec_size,
+            alpha=alpha,
+            act_func="geglu",
+            **glu,
+        )
+
+
+@pytest.mark.L0
+def test_gemm_glu_forward_keeps_positional_order():
+    pytest.importorskip("cudnn.gemm.cutedsl.dense.swiglu.api")
+    import inspect
+    from cudnn.ops import gemm_glu_forward
+
+    names = list(inspect.signature(gemm_glu_forward).parameters)
+    assert names == [
+        "a_tensor",
+        "b_tensor",
+        "alpha",
+        "c_major",
+        "ab12_dtype",
+        "c_dtype",
+        "acc_dtype",
+        "mma_tiler_mn",
+        "cluster_shape_mn",
+        "sfa_tensor",
+        "sfb_tensor",
+        "norm_const_tensor",
+        "sf_vec_size",
+        "vector_f32",
+        "ab12_stages",
+        "stream",
+        "act_func",
+        "linear_offset",
+        "geglu_alpha",
+        "glu_clamp_max",
+        "glu_clamp_min",
+    ]
+
+
+@pytest.mark.L0
+def test_gemm_glu_forward_rejects_unsupported_activation():
+    skip_unless_tcgen05()
+    from cudnn.ops import gemm_glu_forward
+
+    a, _, b, *_ = allocate_input_tensors(256, 256, 512, 1, torch.float8_e4m3fn, "k", "k")
+    with pytest.raises(NotImplementedError, match="situglu"):
+        gemm_glu_forward(a, b, act_func="situglu")
+    with pytest.raises(ValueError, match="act_func must be"):
+        gemm_glu_forward(a, b, act_func="relu")
+    a16, b16 = a.to(torch.float16), b.to(torch.float16)
+    with pytest.raises(NotImplementedError, match="float32 acc_dtype"):
+        gemm_glu_forward(
+            a16,
+            b16,
+            ab12_dtype=torch.float16,
+            acc_dtype=torch.float16,
+            act_func="geglu",
+        )
+
+
+@pytest.mark.L0
+def test_dense_swiglu_legacy_api_lowers_to_glu():
+    pytest.importorskip("cudnn.gemm.cutedsl.dense.swiglu.api")
+    from cudnn import gemm_swiglu_wrapper_sm100
+    from cudnn.ops import gemm_glu_forward
+
+    assert gemm_swiglu_wrapper_sm100 is gemm_glu_forward

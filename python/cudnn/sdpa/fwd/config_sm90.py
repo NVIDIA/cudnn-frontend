@@ -35,6 +35,7 @@ SCALE_NEGATIVE = -1
 # extents, with zero-filled loads and clipped stores at head tails. Eight elements
 # satisfy the TMA 16-byte global-stride rule for both half types.
 D_TILE = 512
+MLA_DECODE_SHAPE = (576, 512)
 D_ALIGN = 8
 # Sequence tile geometry shared by the native head widths.
 TILE_M = 64
@@ -72,7 +73,7 @@ D128_NOT_SERVED = {
     "window_right": "a widened right band",
     "lengths": "per-batch lengths",
     "pack_gqa": "PackGQA",
-    "bias": "an additive bias",
+    "bias_fp32": "an FP32 additive bias",
 }
 NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED}
 
@@ -374,15 +375,15 @@ def d128_claim_coords(item: int, q_tiles: int, heads: int) -> tuple[int, int, in
 
 
 def declared_features(
-    *, thd=False, sink=False, window_left=None, window_right=None, lengths=False, pack_gqa=False, paged=False, split_kv=1, bias=False
+    *, thd=False, sink=False, window_left=None, window_right=None, lengths=False, pack_gqa=False, paged=False, split_kv=1, bias_fp32=False
 ) -> frozenset[str]:
     """The features one declaration names, in the vocabulary of ``NOT_SERVED``.
 
     ``window_left`` is the sliding-window offset and ``window_right`` a widened right bound,
     each None when absent; a ``window_right`` of 0 is plain causal and names nothing.
     ``lengths`` is any per-batch Q or KV length tensor, ``paged`` a paged K/V pool and
-    ``split_kv`` the KV partition count (1, unsplit, names nothing) and ``bias`` an
-    additive score bias.
+    ``split_kv`` the KV partition count (1, unsplit, names nothing) and ``bias_fp32`` an
+    additive score bias in FP32 (one in the Q/K/V dtype names nothing).
     """
     named = (
         ("thd", thd),
@@ -393,7 +394,7 @@ def declared_features(
         ("window_right", bool(window_right)),
         ("lengths", lengths),
         ("pack_gqa", pack_gqa),
-        ("bias", bias),
+        ("bias_fp32", bias_fp32),
     )
     return frozenset(feature for feature, on in named if on)
 
@@ -425,8 +426,15 @@ def native_d64_mismatch(
     return None
 
 
-def head_dims_mismatch(d_qk, d_v) -> str | None:
+def head_dims_mismatch(
+    d_qk, d_v, *, h_q=0, h_kv=0, s_q=0, page_size=0, thd=False, sink=False, bias=False, causal=False, bottom_right=False, windowed=False
+) -> str | None:
     """Why ``(d_qk, d_v)`` is outside the D envelope, or None; D_QK != D_V is served."""
+    if (d_qk, d_v) == MLA_DECODE_SHAPE and all(isinstance(d, numbers.Integral) for d in (d_qk, d_v)):
+        plain_decode = not (thd or sink or bias or windowed) and (not causal or bottom_right)
+        if h_kv == 1 and h_q in (8, 16, 64, 128) and 1 <= s_q <= 8 and page_size == 64 and plain_decode:
+            return None
+        return "SM90 D576/V512 requires dense Q, page_size=64, H_KV=1, H_Q in (8,16,64,128), S_q <= 8 and unmasked or bottom-right causal decode"
     for value in (d_qk, d_v):
         if isinstance(value, bool) or not isinstance(value, numbers.Integral) or not 0 < value <= D_TILE or value % D_ALIGN:
             return (
@@ -477,6 +485,8 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
     declines it for D64 so the row ranks no D128 plan that cannot build. ``facts`` is the graph's
     ``graph_analyzer.SdpaGraphFacts``. It lives here, beside the decline it extends, so the row's placement can ask it
     without importing the engines module."""
+    import cudnn
+
     declared = declared_features(
         thd=facts.thd,
         sink=facts.has_sink,
@@ -493,7 +503,7 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
         pack_gqa=pack_gqa,
         paged=facts.has_paged_kv,
         split_kv=split_kv,
-        bias=facts.has_bias,
+        bias_fp32=bool(facts.has_bias and facts.bias_t is not None and facts.bias_t.get_data_type() == cudnn.data_type.FLOAT),
     )
     why = d128_decline(facts.d_qk, facts.d_v, declared)
     if why is not None:
@@ -596,11 +606,11 @@ class TemplateParams:
     # sets it from api_dsl.D128_CAUSAL_CLAIM on causal persistent records the route keeps, above
     # api_dsl.D128_CLAIM_MIN_ROUNDS rounds of items per CTA. D512 refuses it.
     causal_claim: int = 0
-    # Additive score bias of the D512 body, appended so every earlier specialization keeps its defaults. ``has_bias``
-    # binds one [1|B, 1|H_q, S_q, S_kv] operand (key dim contiguous) whose element is added to scale * Q.K in natural
-    # units before masking and softmax (SDPA Rule S17); ``bias_fp32`` loads it as FP32 instead of the Q/K/V dtype. The
-    # bias leg is dense, nonpaged, unsplit and unpacked, and FP32 only below the 512-column storage (the staged FP32 tile
-    # does not fit beside it); validate_params refuses the rest.
+    # Additive score bias, appended so every earlier specialization keeps its defaults. ``has_bias`` binds one
+    # [1|B, 1|H_q, S_q, S_kv] operand (key dim contiguous) whose element is added to scale * Q.K in natural units before
+    # masking and softmax (SDPA Rule S17); ``bias_fp32`` loads it as FP32 instead of the Q/K/V dtype. The bias leg is
+    # dense, nonpaged, unsplit and unpacked, and FP32 only on the D512 body below its 512-column storage (a staged FP32
+    # tile fits beside neither that storage nor the D128 template's, D128_NOT_SERVED); validate_params refuses the rest.
     has_bias: bool = False
     bias_fp32: bool = False
 
@@ -657,7 +667,7 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             pack_gqa=params.pack_gqa,
             paged=params.page_size != 0,
             split_kv=params.split_kv,
-            bias=params.has_bias,
+            bias_fp32=params.bias_fp32,
         )
         for feature, label in D128_NOT_SERVED.items():
             if feature in declared:
@@ -699,14 +709,18 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError("SM90 paged KV requires device KV lengths")
         if params.thd_origins is not None and (params.thd_origins[1] is not None or params.thd_origins[2] is not None):
             raise ValueError("SM90 paged K/V origins are described by the page tables, not THD offsets")
-    if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512):
-        raise ValueError("SM90 head_tile must be 128, 256 or 512")
+    if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512, 576):
+        raise ValueError("SM90 head_tile must be 128, 256, 512 or 576")
+    if params.head_tile == 576 and (flavor != D512_FLAVOR or params.page_size != 64 or params.thd_varlen):
+        raise ValueError("SM90 D576 requires dense Q and the page-64 three-warpgroup kernel")
     if params.bias_fp32 and not params.has_bias:
         raise ValueError(f"{name} bias_fp32 names the dtype of a bias the specialization does not bind")
     if params.has_bias and (params.thd_varlen or params.page_size or params.split_kv != 1 or params.pack_gqa):
         raise ValueError(f"{name} additive bias is dense, nonpaged, unsplit and unpacked")
     if params.bias_fp32 and params.head_tile == 512:
         raise ValueError(f"{name} D512 storage leaves no room for an FP32 bias tile; the D512 bias is in the Q/K/V dtype")
+    if params.has_bias and params.causal_claim:
+        raise ValueError(f"{name} additive bias binds through the python dense frame, which has no claim counter; a bias plan keeps the static schedules")
     if type(params.split_kv) is not int or not 1 <= params.split_kv <= 65535:
         raise ValueError("SM90 split_kv must be an integer in [1, 65535]")
     if params.thd_varlen and params.split_kv > 1 and not params.page_size:
