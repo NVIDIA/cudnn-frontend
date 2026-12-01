@@ -9,8 +9,9 @@ A work unit is up to four N tiles of one (expert, M tile). When the expert's K t
 stages), A and its scale factors are loaded once per unit and reused for every N tile of it; B streams through its own
 ring. Otherwise A is reloaded per N tile. The scheduler (CLC or atomic counter) claims work units. Loads, MMA and dW
 bits are those of ``BlockScaledMoEGroupedGemmWgradDenseKernel``: A, B and the scale factors are read through global
-descriptors (an expert's partial last K tile through its own A and B descriptors), and each epilogue warp stores its
-own 32 x 64 boxes.
+descriptors (an expert's partial last K tile through its own A and B descriptors, which the load warp builds into the
+dW of the unit's last N tile, see ``BlockScaledMoEGroupedGemmWgradDenseKernel._expert_desc_slots``), and each epilogue
+warp stores its own 32 x 64 boxes.
 On a unit's start the load warp prefetches into L2 the B columns of the next N unit (and, when that unit opens the next
 expert, this M tile's A rows of it); a hint only.
 """
@@ -380,6 +381,7 @@ class BlockScaledMoEGroupedGemmWgradReuseKernel(BlockScaledMoEGroupedGemmWgradDe
             tma_tensor_c,
             a_gemm,
             b_gemm,
+            c_gemm,
             offs,
             sched_params,
             workspace.iterator,
@@ -418,6 +420,7 @@ class BlockScaledMoEGroupedGemmWgradReuseKernel(BlockScaledMoEGroupedGemmWgradDe
         mC_mnl: cute.Tensor,
         a_gemm: cute.Tensor,
         b_gemm: cute.Tensor,
+        c_gemm: cute.Tensor,
         offs: cute.Tensor,
         sched_params: MoESchedulerParams,
         workspace_ptr,
@@ -586,10 +589,7 @@ class BlockScaledMoEGroupedGemmWgradReuseKernel(BlockScaledMoEGroupedGemmWgradDe
             cute.make_layout((4, self.num_sched_stages), stride=(1, 4)),
         )
 
-        # Descriptor slots: an expert's partial last K tile reads A and B through its own descriptors.
-        from ..moe_utils import TensormapWorkspace, WgradSfTensormapConstructor, acquire_tma_desc, rewrite_tensor_shape, tensormap_ptr_for_copy
-
-        desc_workspace = TensormapWorkspace(workspace_ptr, WgradSfTensormapConstructor.slot_names(self.input_order, self.weight_mode))
+        from ..moe_utils import rewrite_tensor_shape, tensormap_ptr_for_copy
 
         # Cluster wait
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
@@ -714,12 +714,20 @@ class BlockScaledMoEGroupedGemmWgradReuseKernel(BlockScaledMoEGroupedGemmWgradDe
                 k_tile_cnt = work_tile_info.k_tile_cnt
                 expert_idx = work_tile_info.expert_idx
                 token_offset, tokens_i = compute_expert_token_range(offs, expert_idx)
-                # A partial last K tile reads through this expert's own descriptors, bounded at its token count.
+                # A partial last K tile reads through this expert's own descriptors, bounded at its token count and
+                # built by this warp into the dW of the unit's last N tile: every load of the unit precedes that tile's
+                # last MMA, so its epilogue overwrites them only after they were last read (_expert_desc_slots).
                 has_partial_k_tile = tokens_i % self.K_TILE != 0
-                desc_a_raw = desc_workspace.get_ptr("a", expert_idx)
-                desc_b_raw = desc_workspace.get_ptr("b", expert_idx)
+                first_n_tile = work_tile_info.tile_n_idx * self.n_group
+                unit_tiles = cutlass.min(self.n_group, n_tiles_total - first_n_tile)
+                desc_a_raw, desc_b_raw = self._expert_desc_slots(
+                    c_gemm,
+                    expert_idx,
+                    (work_tile_info.tile_m_idx // 2 * 2 + mma_tile_coord_v) * self.cta_tile_shape_mnk[0],
+                    (first_n_tile + unit_tiles - 1) * self.cta_tile_shape_mnk[1],
+                )
                 if has_partial_k_tile:
-                    self._write_expert_ab_descs(
+                    self._build_expert_ab_descs(
                         tiled_mma,
                         cluster_layout_vmnk,
                         cute.slice_(a_smem_layout_staged, (None, None, None, 0)),
@@ -731,8 +739,6 @@ class BlockScaledMoEGroupedGemmWgradReuseKernel(BlockScaledMoEGroupedGemmWgradDe
                         desc_a_raw,
                         desc_b_raw,
                     )
-                    acquire_tma_desc(desc_a_raw)
-                    acquire_tma_desc(desc_b_raw)
                 desc_a = tensormap_ptr_for_copy(desc_a_raw, acquire=False)
                 desc_b = tensormap_ptr_for_copy(desc_b_raw, acquire=False)
 
@@ -813,8 +819,6 @@ class BlockScaledMoEGroupedGemmWgradReuseKernel(BlockScaledMoEGroupedGemmWgradDe
                             cute.prefetch(tma_atom_a, prefetch_tAgA[(None, mma_tile_m, prefetch_k_tile, 0)])
 
                 stream_a = k_tile_cnt > self.num_a_stage
-                first_n_tile = work_tile_info.tile_n_idx * self.n_group
-                unit_tiles = cutlass.min(self.n_group, n_tiles_total - first_n_tile)
                 for unit_tile in cutlass.range(0, unit_tiles, 1, unroll=1):
                     n_idx = first_n_tile + unit_tile
                     tBgB_slice = tBgB[(None, n_idx, None, 0)]

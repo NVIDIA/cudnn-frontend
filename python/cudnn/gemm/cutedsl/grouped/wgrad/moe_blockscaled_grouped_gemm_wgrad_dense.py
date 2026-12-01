@@ -14,8 +14,9 @@ cluster, but:
       in 32 x 64 boxes through its own shared memory buffer, with no barrier between the four epilogue warps.
 
 An expert whose token count is not a multiple of the K tile (128 tokens) reads its last K tile of A and B through
-per-expert descriptors that the load warp builds into the workspace, so the bounds match the stock kernel's for
-every input.
+descriptors bounded at its token count, so the bounds match the stock kernel's for every input. The load warp builds
+them for each such work tile into that tile's own dW, which only this CTA writes them to and only the tile's epilogue
+overwrites, after the last load that reads them (``_expert_desc_slots``): one writer, no shared slots.
 
 The Rubin subclass (``moe_blockscaled_grouped_gemm_wgrad_dense_rubin``) runs this kernel with a 256-token K tile (two SF
 atoms per K tile) and two disjoint accumulator stages; the defaults here are the SM100 ones.
@@ -45,8 +46,8 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
     """MXFP8 wgrad for dense output and Tensor2D inputs at 2-CTA 256x256 tiles in a (2, 1) cluster.
 
     Takes the parameters of ``BlockScaledMoEGroupedGemmWgradKernel``; see ``can_implement`` for the configurations.
-    The workspace layout is the stock kernel's: per-expert descriptor slots (only the A and B slots of experts
-    whose token count is not a multiple of the K tile are written), then the atomic-counter-claim counter.
+    The workspace layout is the stock kernel's: per-expert descriptor slots (not written by this kernel), then the
+    atomic-counter-claim counter.
     """
 
     K_TILE = 128
@@ -165,7 +166,7 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
         scale_b: cute.Tensor,  # SFB, as SFA
         out: cute.Tensor,  # (experts, hidden, intermediate)
         offs: cute.Tensor,  # (experts,) cumulative token ends, int32
-        workspace: cute.Tensor,  # descriptor slots for experts with a partial K tile, then the claim counter
+        workspace: cute.Tensor,  # the stock kernel's layout: descriptor slots (unused here), then the claim counter
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
         global_scale_a: Optional[cute.Tensor] = None,
@@ -257,6 +258,7 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
             tma_tensor_c,
             a_gemm,
             b_gemm,
+            c_gemm,
             offs,
             sched_params,
             workspace.iterator,
@@ -307,10 +309,65 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
     counter_reset_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
     @cute.jit
+    def _expert_desc_slots(self, c_gemm, expert_idx, cta_row, column):
+        """The two 128-byte, 128-byte aligned slots (A, B) for the partial-K descriptors of one work tile of this CTA,
+        inside that work tile's dW: ``cta_row`` is the first of the CTA's 128 rows of it and ``column`` its first column
+        (the A-reuse kernel passes the unit's last N tile). Each slot starts at the first 128-byte boundary of a
+        contiguous run of the tile, rows ``cta_row`` and ``cta_row + 1`` (512 bytes each) on N-major dW, columns
+        ``column`` and ``column + 1`` (256 bytes each) on M-major dW, so with dW 16-byte aligned it stays in its run.
+
+        Single writer and lifetime: an output tile is computed by one cluster in a launch and the two CTAs' slots are
+        disjoint, so only this CTA's load warp writes them (once per work tile, by one elected lane). Only this CTA's loads of
+        the tile read them, and the tile's epilogue overwrites them with dW only after its last MMA, so after every
+        load that reads them has completed: load -> full barrier -> MMA -> accumulator barrier -> epilogue store.
+        """
+        elem_bytes = self.c_dtype.width // 8
+        base = c_gemm.iterator.toint()
+        stride_m = cutlass.Int64(c_gemm.stride[0])
+        stride_n = cutlass.Int64(c_gemm.stride[1])
+        expert_offset = cutlass.Int64(expert_idx) * cutlass.Int64(c_gemm.stride[2])
+        row_b, column_b = cta_row + 1, column
+        if cutlass.const_expr(not self.c_layout.is_n_major_c()):
+            row_b, column_b = cta_row, column + 1
+        run_a = base + (cutlass.Int64(cta_row) * stride_m + cutlass.Int64(column) * stride_n + expert_offset) * elem_bytes
+        run_b = base + (cutlass.Int64(row_b) * stride_m + cutlass.Int64(column_b) * stride_n + expert_offset) * elem_bytes
+        slot_a = cute.make_ptr(cutlass.Uint8, (run_a + 127) & cutlass.Int64(-128), cute.AddressSpace.gmem, assumed_align=128)
+        slot_b = cute.make_ptr(cutlass.Uint8, (run_b + 127) & cutlass.Int64(-128), cute.AddressSpace.gmem, assumed_align=128)
+        return slot_a, slot_b
+
+    @cute.jit
+    def _build_expert_ab_descs(
+        self, tiled_mma, cluster_layout_vmnk, a_smem_layout, b_smem_layout, a_gemm, b_gemm, token_offset, tokens_i, desc_a_ptr, desc_b_ptr
+    ):
+        """Load warp, whole warp: one elected lane writes the expert's A and B descriptors to the slots and publishes them, then
+        every lane acquires them for its TMA loads.
+
+        The writer releases its generic-proxy stores to the tensormap proxy and orders them before the async proxy's
+        later dW store to the same bytes (``fence.proxy.async.global``); after ``__syncwarp`` every lane acquires each
+        descriptor through the tensormap proxy, as the descriptor cache may hold an older one at that address."""
+        from ..moe_utils import TensormapDescBytes, acquire_tma_desc
+
+        with cute.arch.elect_one():
+            self._write_expert_ab_descs(
+                tiled_mma, cluster_layout_vmnk, a_smem_layout, b_smem_layout, a_gemm, b_gemm, token_offset, tokens_i, desc_a_ptr, desc_b_ptr
+            )
+            # The device-built descriptor defines its first 64 bytes only (store_tma_desc's store of the rest is
+            # dropped as undefined); zero the rest so no slot keeps dW bytes there.
+            for desc_ptr in (desc_a_ptr, desc_b_ptr):
+                tail = cute.make_tensor(cute.recast_ptr(desc_ptr + TensormapDescBytes // 2, dtype=cutlass.Int64), cute.make_layout(TensormapDescBytes // 16))
+                tail.fill(0)
+            cpasync.fence_tma_desc_release()
+            cute.arch.fence_proxy("async.global")
+        cute.arch.sync_warp()
+        acquire_tma_desc(desc_a_ptr)
+        acquire_tma_desc(desc_b_ptr)
+
+    @cute.jit
     def _write_expert_ab_descs(
         self, tiled_mma, cluster_layout_vmnk, a_smem_layout, b_smem_layout, a_gemm, b_gemm, token_offset, tokens_i, desc_a_ptr, desc_b_ptr
     ):
-        """Build this expert's A and B descriptors (K bounded by its token count) as the stock helper kernel does."""
+        """Build this expert's A and B descriptors (K bounded by its token count) as the stock helper kernel does;
+        the caller publishes them."""
         from ..moe_utils import store_tma_desc
 
         c1 = cutlass.Int32(1)
@@ -326,7 +383,7 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
             tiled_mma,
             cluster_layout_vmnk.shape,
         )
-        store_tma_desc(tma_atom_a, desc_a_ptr)
+        store_tma_desc(tma_atom_a, desc_a_ptr, publish=False)
         b_offset = (cutlass.Int64(b_gemm.stride[1]) * cutlass.Int64(token_offset) * self.b_dtype.width) // 8
         b_iter = cute.recast_ptr(cute.recast_ptr(b_gemm.iterator, dtype=cutlass.Uint8) + b_offset, dtype=self.b_dtype)
         b_expert = cute.make_tensor(b_iter, cute.make_layout((cute.size(b_gemm, mode=[0]), tokens_i, c1), stride=(b_gemm.stride[0], b_gemm.stride[1], c0)))
@@ -338,7 +395,7 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
             tiled_mma,
             cluster_layout_vmnk.shape,
         )
-        store_tma_desc(tma_atom_b, desc_b_ptr)
+        store_tma_desc(tma_atom_b, desc_b_ptr, publish=False)
 
     def epi_store_chunk(
         self, tTR_rC_vec, r2s_atom, warp_buffer_base, row_offset, row_swizzle, tma_atom_c, bSG_sC, bSG_gC, warp_idx, row_block, column_block, expert_idx
@@ -376,6 +433,7 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
         mC: cute.Tensor,
         a_gemm: cute.Tensor,
         b_gemm: cute.Tensor,
+        c_gemm: cute.Tensor,
         offs: cute.Tensor,
         sched_params: MoESchedulerParams,
         workspace_ptr,
@@ -537,9 +595,8 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
         # TMA load warp
         # =================================================================
         if warp_idx == self.tma_warp_id:
-            from ..moe_utils import TensormapWorkspace, WgradSfTensormapConstructor, acquire_tma_desc, rewrite_tensor_shape, tensormap_ptr_for_copy
+            from ..moe_utils import rewrite_tensor_shape, tensormap_ptr_for_copy
 
-            desc_workspace = TensormapWorkspace(workspace_ptr, WgradSfTensormapConstructor.slot_names(self.input_order, self.weight_mode))
             thr_mma = tiled_mma.get_slice(mma_tile_coord_v)
             a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
             b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape)
@@ -580,12 +637,17 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
                 k_tile_cnt = work_tile_info.k_tile_cnt
                 expert_idx = work_tile_info.expert_idx
                 token_offset, tokens_i = compute_expert_token_range(offs, expert_idx)
-                # A partial last K tile reads through this expert's own descriptors, bounded at its token count.
+                # A partial last K tile reads through this expert's own descriptors, bounded at its token count and
+                # built by this warp into this work tile's dW (_expert_desc_slots).
                 has_partial_k_tile = tokens_i % self.K_TILE != 0
-                desc_a_raw = desc_workspace.get_ptr("a", expert_idx)
-                desc_b_raw = desc_workspace.get_ptr("b", expert_idx)
+                desc_a_raw, desc_b_raw = self._expert_desc_slots(
+                    c_gemm,
+                    expert_idx,
+                    (work_tile_info.tile_m_idx // 2 * 2 + mma_tile_coord_v) * self.cta_tile_shape_mnk[0],
+                    work_tile_info.tile_n_idx * self.cta_tile_shape_mnk[1],
+                )
                 if has_partial_k_tile:
-                    self._write_expert_ab_descs(
+                    self._build_expert_ab_descs(
                         tiled_mma,
                         cluster_layout_vmnk,
                         cute.slice_(a_smem_layout_staged, (None, None, None, 0)),
@@ -597,8 +659,6 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
                         desc_a_raw,
                         desc_b_raw,
                     )
-                    acquire_tma_desc(desc_a_raw)
-                    acquire_tma_desc(desc_b_raw)
                 desc_a = tensormap_ptr_for_copy(desc_a_raw, acquire=False)
                 desc_b = tensormap_ptr_for_copy(desc_b_raw, acquire=False)
 

@@ -1361,8 +1361,9 @@ def _global_desc_problem(data_groups, num_experts, *, seed, n=_GLOBAL_DESC_N):
     }
 
 
-def _global_desc_run(problem, output_mode, *, counter=False):
-    output = torch.full((problem["experts"], _GLOBAL_DESC_M, problem["n"]), float("nan"), dtype=torch.bfloat16, device="cuda")
+def _global_desc_run(problem, output_mode, *, counter=False, output=None):
+    if output is None:
+        output = torch.full((problem["experts"], _GLOBAL_DESC_M, problem["n"]), float("nan"), dtype=torch.bfloat16, device="cuda")
     discrete = output_mode == "discrete"
     cudnn.grouped_gemm_wgrad_wrapper_sm100(
         a_tensor=problem["a"],
@@ -1783,6 +1784,55 @@ def test_rubin_api_picks_wgrad_variants(monkeypatch, counter):
         stock = _global_desc_run(problem, "discrete", counter=counter)
         assert picked[start:] == [kernel, BlockScaledMoEGroupedGemmWgradRubinKernel], (n, groups, picked[start:])
         assert_bitwise({"wgrad": variant}, snapshot({"wgrad": stock}), f"Rubin {kernel.__name__} vs Rubin stock")
+
+
+# Partial K tiles at scale: every expert ends inside a K tile, and each has several output tiles (dW 512 x 768: six
+# cluster tiles on the global-descriptor kernel, two units of three N tiles on the A-reuse kernel), so many load warps
+# build partial-K descriptors at once; a few experts are longer than the A-reuse kernel's A ring. Several launches into
+# NaN-poisoned dW, alternating two token layouts on the same output buffer, each bitwise equal to the stock kernel.
+_PARTIAL_STRESS_EXPERTS, _PARTIAL_STRESS_LONG = 48, 4
+
+
+def _partial_stress_classes():
+    """The global-descriptor and A-reuse classes of this device (SM100/SM103 or Rubin), or skip."""
+    from cudnn.api_base import get_device_type
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("The global-descriptor and A-reuse wgrads are SM100/SM103/SM107 only")
+    if get_device_type() == "rubin":
+        from cudnn.gemm.cutedsl.grouped.wgrad.moe_blockscaled_grouped_gemm_wgrad_dense_rubin import BlockScaledMoEGroupedGemmWgradDenseRubinKernel
+        from cudnn.gemm.cutedsl.grouped.wgrad.moe_blockscaled_grouped_gemm_wgrad_reuse_rubin import BlockScaledMoEGroupedGemmWgradReuseRubinKernel
+
+        return {"dense": BlockScaledMoEGroupedGemmWgradDenseRubinKernel, "reuse": BlockScaledMoEGroupedGemmWgradReuseRubinKernel}
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_blockscaled_grouped_gemm_wgrad_dense import BlockScaledMoEGroupedGemmWgradDenseKernel
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_blockscaled_grouped_gemm_wgrad_reuse import BlockScaledMoEGroupedGemmWgradReuseKernel
+
+    return {"dense": BlockScaledMoEGroupedGemmWgradDenseKernel, "reuse": BlockScaledMoEGroupedGemmWgradReuseKernel}
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("kernel", ["dense", "reuse"])
+@pytest.mark.parametrize("counter", [False, True], ids=["clc", "counter"])
+def test_partial_k_descriptors_stress(monkeypatch, kernel, counter):
+    kernel_class = _partial_stress_classes()[kernel]
+    picked = _global_desc_force_kernel(monkeypatch, kernel_class)
+    generator = torch.Generator().manual_seed(29)
+    # Token counts in whole 32-token scale blocks but not whole 128-token K tiles: short experts, and a few past the A ring.
+    short = torch.randint(1, 12, (_PARTIAL_STRESS_EXPERTS - _PARTIAL_STRESS_LONG,), generator=generator)
+    long = torch.randint(25, 36, (_PARTIAL_STRESS_LONG,), generator=generator)
+    groups = [32 * (k + 1 if k % 4 == 0 else k) for k in torch.cat([short, long]).tolist()]
+    # Two orders of the same experts (one total, so one compiled plan), each with 256 tokens of nonzero data after the
+    # last expert.
+    layouts = [tuple(groups[i] for i in torch.randperm(len(groups), generator=generator).tolist()) + (256,) for _ in range(2)]
+    problems = [_global_desc_problem(layout, _PARTIAL_STRESS_EXPERTS, seed=seed) for layout, seed in zip(layouts, (31, 37))]
+    expected = [snapshot({"wgrad": _global_desc_run(problem, "discrete", counter=counter)}) for problem in problems]
+    output = torch.empty((_PARTIAL_STRESS_EXPERTS, _GLOBAL_DESC_M, _GLOBAL_DESC_N), dtype=torch.bfloat16, device="cuda")
+    start = len(picked)
+    for launch in range(6):
+        output.fill_(float("nan"))
+        _global_desc_run(problems[launch % 2], "dense", counter=counter, output=output)
+        assert_bitwise({"wgrad": output}, expected[launch % 2], f"launch {launch}: {kernel_class.__name__} vs stock")
+    assert set(picked[start:]) == {kernel_class}, picked[start:]
 
 
 # ---------------------------------------------------------------------------
