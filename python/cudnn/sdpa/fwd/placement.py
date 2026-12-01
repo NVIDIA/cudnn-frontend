@@ -937,7 +937,9 @@ def place(spec, facts, knobs=None) -> str:
 
     from .kernels.sm120.d512_f16_paired.contract import NAME as SM120_D512_PAIRED, LEGACY_ROW as SM120_LEGACY_ROW
 
-    if spec.name == "sdpa_fwd_prefill_sm90":
+    from .kernels.sm90.f16_three_wg import contract as sm90_three_wg
+
+    if spec.name in (sm90_three_wg.LEGACY_ROW, sm90_three_wg.NAME):
         decode = _sm90_paged_thd_decode(spec.capabilities, facts)
         if decode is not None:
             return decode
