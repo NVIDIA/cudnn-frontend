@@ -618,7 +618,15 @@ from typing import Optional
 
 import cudnn
 
-from .engines import Capabilities, _selected_d_shape, _synth_kv_padding, d256_decode_tile_selected, rubin_dense_d128_shared_leg, sm100_legacy_policy_spec
+from .engines import (
+    Capabilities,
+    _selected_d_shape,
+    _synth_kv_padding,
+    d256_decode_tile_selected,
+    rubin_dense_d128_shared_leg,
+    sm100_legacy_policy_spec,
+    sm90_wide_head_mismatch,
+)
 
 LEAD = "lead"  # FROST's proposals ahead of the backend block
 TRAIL = "trail"  # the backend block ahead of FROST's proposals
@@ -1751,6 +1759,9 @@ def _place_sm90_f16(caps: Capabilities, facts) -> str:
         key = placement_table.class_key("sdpa_fwd_prefill_sm90", facts)
         if key is not None and key[:2] + ("bf16",) + key[3:] in SM90_D128_HAND_RULE_CLASSES:
             return _place_sm90_d128(facts)
+    if (facts.d_qk, facts.d_v) == (576, 512) and sm90_wide_head_mismatch(facts) is None:
+        # Paged MLA decode on engine 20540: 3-120x faster than the backend (study sm90_mla_decode_20261201).
+        return LEAD
     # Measured only dense, exact d512 without a sink (a window only inside _d512_swa); everything else, paged KV included
     # (unmeasured since the row admits it), stays backend-first.
     if facts.thd or facts.has_paged_kv or (facts.window_left is not None and not _d512_swa(facts)) or facts.has_sink or (facts.d_qk, facts.d_v) != (512, 512):
