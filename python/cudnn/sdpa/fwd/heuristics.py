@@ -3973,8 +3973,9 @@ def select_sm100_small_fp8_geometry(facts, knobs):
         )
         or (
             # Paged D64 decode with every live row in one eight-column unit: the 128-row multi-Q tile would carry 8 live rows.
-            # Any scheduler request resolves to swap-AB's own (canonical_knobs).
-            shape == (64, 64)
+            # Any scheduler request resolves to swap-AB's own (canonical_knobs). Logical D64 only: the domain of
+            # _sm100_fp8_paged_d64_swap_split, whose split model this route needs.
+            (facts.d_qk, facts.d_v) == (64, 64)
             and knobs.swap_ab is None
             and 0 < rows <= 8
             and supports_d64_fp8_swap_ab(shape, **geometry)

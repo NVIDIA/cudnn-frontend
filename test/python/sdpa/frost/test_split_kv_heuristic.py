@@ -1135,6 +1135,23 @@ def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+def test_sm100_fp8_paged_swap_route_is_logical_d64_only(device_cc):
+    """The automatic paged swap-AB route and its split model share one domain: logical D64 / V64. Narrower widths pad to the
+    same tile but keep the multi-Q route, so no swap-AB plan leads with a split the model never priced."""
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics
+
+    offered = next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids()
+    swap = offered["sdpa_fwd_sm100_d128_fp8_swap_ab"]
+    for window in (None, 128):
+        assert heuristics.recommend("A", _fp8_paged_d64_decode(device_cc, window=window), offered)[0].engine_id == swap, window
+        for d_qk, d_v in ((32, 64), (64, 32), (48, 48), (16, 16)):
+            facts = _fp8_paged_d64_decode(device_cc, window=window, d_qk=d_qk, d_v=d_v)
+            plans = heuristics.recommend("A", facts, offered)
+            assert plans and plans[0].engine_id != swap, (d_qk, d_v, window)
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 def test_sm100_fp8_paged_d64_swap_split_counts_the_window(device_cc):
     """The swap-AB tile splits the window-clipped KV range, so a windowed graph's split is bounded by the window's tiles, not
     the cache's, and a windowed sink graph splits there like any other (the combine folds the sink once)."""
