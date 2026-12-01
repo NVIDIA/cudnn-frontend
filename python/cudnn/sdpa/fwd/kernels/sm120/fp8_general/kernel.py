@@ -55,7 +55,7 @@ Constraints:
 """
 
 from cudnn.frost.compiled_cache import template_key as _template_key
-from cudnn.sdpa.fwd.kernels.sm120.prepared_host import compile_host as _compile_prepared_host, fp8_host as _host_prepared
+from cudnn.sdpa.fwd.kernels.sm120.prepared_host import compile_host as _compile_prepared_host, fp8_host, fp8_paged_host
 from functools import lru_cache, partial
 from types import SimpleNamespace
 from typing import Callable, Optional, Type
@@ -114,6 +114,7 @@ PREPARED_KV_TAIL_NATIVE = True
 # The FROST loader injects one immutable specialization before executing this
 # module. A direct import uses dense e4m3 defaults.
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams(dtype_qkv=DTYPE_E4M3))
+_host_prepared = fp8_paged_host if PARAMS.page_size else fp8_host
 
 # P -> fp8 cast bias (BAKED constant — NOT cuDNN's Scale_S; that pair is
 # accepted and ignored). P is quantized as P * 2**P_CAST_LOG2_SCALE via the
@@ -132,6 +133,8 @@ validate_params(
     allowed_dtypes=(DTYPE_E4M3, DTYPE_E5M2),
     allowed_o_dtypes=(DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16, DTYPE_O_NVFP4, DTYPE_O_MXFP8),
     allow_right_band=True,
+    allow_paged=True,
+    allow_paged_split=True,
 )
 
 IN_DTYPE = cutlass.Float8E4M3FN if PARAMS.dtype_qkv == DTYPE_E4M3 else cutlass.Float8E5M2
@@ -235,6 +238,7 @@ class SM120FusedMultiHeadAttentionForward:
         stats_log2: bool = False,
         o_block_scale: int = 0,
         sfo_geometry: Optional[tuple[int, int, int, int]] = None,
+        page_size: int = 0,
     ):
         """Initialize the FMHA prefill kernel configuration.
 
@@ -350,6 +354,13 @@ class SM120FusedMultiHeadAttentionForward:
         self.diag_shifted = bottom_right or self.window_right > 0 or (self.tile_tokens % kv_tile != 0 and kv_tile % self.tile_tokens != 0)
         self.o_block_scale = o_block_scale
         self.sfo_geometry = sfo_geometry
+        # Paged K/V: each KV tile loads as stacks of page-row boxes (rows a multiple of 8, so stacked boxes equal one
+        # tall box under the swizzle) through the block tables; page_size 0 keeps the dense descriptors.
+        self.page_size = page_size
+        self.page_box_rows = min(page_size, kv_tile) if page_size else kv_tile
+        self.page_boxes = kv_tile // self.page_box_rows
+        if page_size and (self.page_box_rows % 8 or kv_tile % self.page_box_rows or (page_size > kv_tile and page_size % kv_tile)):
+            raise ValueError(f"SM120 FP8 paged KV: page_size {page_size} must be a multiple of 8 dividing {kv_tile}, or a multiple of it")
 
         # Warp roles
         if self.q_tile == 128:
@@ -417,6 +428,8 @@ class SM120FusedMultiHeadAttentionForward:
         seq_coord: cutlass.Int32,
         is_v: cutlass.Constexpr[bool],
         envelope: cutlass.Constexpr[bool],
+        block_table: Optional[cute.Tensor] = None,
+        n_pages_b: Optional[cutlass.Int32] = None,
     ) -> None:
         """Launch the TMA load(s) for a complete K/V tile into swizzled SMEM.
 
@@ -448,7 +461,29 @@ class SM120FusedMultiHeadAttentionForward:
         """
         chunks = self.v_tma_swizzle_chunks if is_v else self.k_tma_swizzle_chunks
         chunk_elems = self.v_swizzle_chunk_elems if is_v else self.k_swizzle_chunk_elems
-        if prims.elect_sync():
+        if cutlass.const_expr(self.page_size > 0):
+            # Paged: rank-4 (c, row, head, page) descriptors over the pools, one copy per (chunk, page box). A box
+            # whose page slot is past the batch's live pages reads page -1: TMA-OOB zeros, bytes still credited.
+            bt = cutlass.make_array_view(block_table)
+            last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
+            if prims.elect_sync():
+                prims.mbarrier_arrive_expect_tx(mbar, chunks * self.page_boxes * tma_desc.global_tx_bytes())
+            for j in cutlass.range_constexpr(self.page_boxes):
+                g = seq_coord + cutlass.Int32(j * self.page_box_rows)
+                slot = g // cutlass.Int32(self.page_size)
+                row_in_page = g % cutlass.Int32(self.page_size)
+                page = cutlass.Int32(-1)
+                if slot < n_pages_b:
+                    page = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
+                if prims.elect_sync():
+                    for i in cutlass.range_constexpr(chunks):
+                        prims.cp_async_bulk_tensor_shared_cta_global(
+                            s_dst.subview(i * self.kv_tile * chunk_elems + j * self.page_box_rows * chunk_elems),
+                            tma_desc.get_ptr(),
+                            (i * chunk_elems, row_in_page, head_idx, page),
+                            mbar,
+                        )
+        elif prims.elect_sync():
             if cutlass.const_expr(envelope):
                 # Every copy completes with its full box (OOB regions arrive as
                 # zeros but still count), so the expected transaction total is
@@ -984,6 +1019,8 @@ class SM120FusedMultiHeadAttentionForward:
         sfo_cols,
         thd_origins=None,
         thd_origin_specs: cutlass.Constexpr = None,
+        block_table=None,
+        block_table_v=None,
     ) -> cutlass.Int32:
         """One unit of work: the (Q tile, sequence, head) triple named by the
         ``q_tile_idx`` / ``batch_idx`` / ``head_idx`` arguments.
@@ -1122,6 +1159,9 @@ class SM120FusedMultiHeadAttentionForward:
             tma_batch_idx = batch_idx
             if cutlass.const_expr(self.thd_varlen):
                 tma_batch_idx = cutlass.Int32(0)
+            n_pages_b = None
+            if cutlass.const_expr(self.page_size > 0):
+                n_pages_b = (seqlen_k + cutlass.Int32(self.page_size - 1)) // cutlass.Int32(self.page_size)
 
             # The attention loop walks K/V tiles right-to-left so causal and
             # tail-masked tiles are processed before fully unmasked tiles.
@@ -1136,6 +1176,8 @@ class SM120FusedMultiHeadAttentionForward:
                     kv_row_base + kv_seq_idx,
                     is_v=False,
                     envelope=k_envelope,
+                    block_table=block_table,
+                    n_pages_b=n_pages_b,
                 )
                 self.load_one_kv_tile(
                     sV,
@@ -1146,6 +1188,8 @@ class SM120FusedMultiHeadAttentionForward:
                     v_row_base + kv_seq_idx,
                     is_v=True,
                     envelope=v_envelope,
+                    block_table=block_table_v,
+                    n_pages_b=n_pages_b,
                 )
 
                 kv_seq_idx -= self.kv_tile
@@ -1163,6 +1207,8 @@ class SM120FusedMultiHeadAttentionForward:
                         kv_row_base + kv_seq_idx,
                         is_v=False,
                         envelope=k_envelope,
+                        block_table=block_table,
+                        n_pages_b=n_pages_b,
                     )
 
                     prims.barrier_cta_sync(
@@ -1178,6 +1224,8 @@ class SM120FusedMultiHeadAttentionForward:
                         v_row_base + kv_seq_idx,
                         is_v=True,
                         envelope=v_envelope,
+                        block_table=block_table_v,
+                        n_pages_b=n_pages_b,
                     )
                     kv_seq_idx -= self.kv_tile
                 # Consume the LAST tile's consumer arrivals. compute_one_kv_tile
@@ -1708,6 +1756,8 @@ class SM120FusedMultiHeadAttentionForward:
         sfo_cols: cutlass.Int64 = 0,
         thd_origins=None,
         thd_origin_specs: cutlass.Constexpr = None,
+        block_table: Optional[cute.Tensor] = None,
+        block_table_v: Optional[cute.Tensor] = None,
     ) -> None:
         """SM120 per-tensor FP8 FMHA prefill kernel.
 
@@ -1937,6 +1987,8 @@ class SM120FusedMultiHeadAttentionForward:
                 sfo_cols,
                 thd_origins=thd_origins,
                 thd_origin_specs=thd_origin_specs,
+                block_table=block_table,
+                block_table_v=block_table_v,
             )
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -1973,6 +2025,10 @@ class SM120FusedMultiHeadAttentionForward:
         prepared: cutlass.Constexpr[bool] = False,
         thd_origins=None,
         thd_origin_specs: cutlass.Constexpr = None,
+        k_pool: Optional[cute.Tensor] = None,
+        v_pool: Optional[cute.Tensor] = None,
+        block_table: Optional[cute.Tensor] = None,
+        block_table_v: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch the SM120 per-tensor FP8 FMHA kernel.
 
@@ -2118,8 +2174,24 @@ class SM120FusedMultiHeadAttentionForward:
                 swizzle=swizzle,
             )
 
-        tma_k_desc = kv_tma_desc(k, head_dim_qk, self.k_tma_swizzle, self.k_tma_swizzle_chunks, self.k_swizzle_chunk_elems, head_dim_qk != self.head_tile_qk)
-        tma_v_desc = kv_tma_desc(v, head_dim_v, self.v_tma_swizzle, self.v_tma_swizzle_chunks, self.v_swizzle_chunk_elems, head_dim_v != self.head_tile_v)
+        def pool_tma_desc(t, head_dim, swizzle, swizzle_chunk_elems):
+            # (n_pages, page_size, H, D) pool with its own (page, row, head) strides; HND or NHD alike.
+            layout = cute.make_layout((t.shape[0], t.shape[2], t.shape[1], head_dim), stride=(t.stride[0], t.stride[2], t.stride[1], 1))
+            return cuda.create_tensor_map_tiled_from_view(
+                cute.make_tensor(t.iterator, layout),
+                box_dims=(1, 1, self.page_box_rows, swizzle_chunk_elems),
+                stride_order=(3, 2, 1, 0),
+                swizzle=swizzle,
+            )
+
+        if cutlass.const_expr(self.page_size > 0):
+            tma_k_desc = pool_tma_desc(k_pool, head_dim_qk, self.k_tma_swizzle, self.k_swizzle_chunk_elems)
+            tma_v_desc = pool_tma_desc(v_pool, head_dim_v, self.v_tma_swizzle, self.v_swizzle_chunk_elems)
+        else:
+            tma_k_desc = kv_tma_desc(
+                k, head_dim_qk, self.k_tma_swizzle, self.k_tma_swizzle_chunks, self.k_swizzle_chunk_elems, head_dim_qk != self.head_tile_qk
+            )
+            tma_v_desc = kv_tma_desc(v, head_dim_v, self.v_tma_swizzle, self.v_tma_swizzle_chunks, self.v_swizzle_chunk_elems, head_dim_v != self.head_tile_v)
         thd_batch = THD_BATCH_OF_WORK_META_WORDS(seq_kv_lens.shape[0]) if cutlass.const_expr(prepared and self.thd_varlen) else self.thd_batch
         if cutlass.const_expr(self.thd_varlen):
             # Build the [kv|cu_q|cu_k|remap|live|ctr] metadata buffer DEVICE-side
@@ -2185,6 +2257,8 @@ class SM120FusedMultiHeadAttentionForward:
             sfo_cols,
             thd_origins=thd_origins,
             thd_origin_specs=thd_origin_specs,
+            block_table=block_table,
+            block_table_v=block_table_v,
         ).launch(
             grid=grid,
             block=(self.threads_per_cta, 1, 1),
@@ -2255,6 +2329,7 @@ def compile(  # noqa: A001
         qh_per_kh=qh // kh,
         o_block_scale=O_BLOCK_SCALE,
         sfo_geometry=sfo_geometry if prepared else None,
+        page_size=PARAMS.page_size,
     )
     return _compile_prepared_host(
         kernel,
