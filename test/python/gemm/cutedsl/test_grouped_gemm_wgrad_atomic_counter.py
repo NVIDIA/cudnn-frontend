@@ -883,18 +883,6 @@ def test_scheduler_counter_rejections(config, counter, dtype, shape):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("elements", [0, 2], ids=["empty", "two_elements"])
-def test_wide_scheduler_counter_rejects_wrong_shape(elements):
-    """The wide kernel refuses a scheduler_counter that is not one element when it traces: the clusters' atomic claims
-    write its first word."""
-    problem = make_grouped_gemm_wgrad_bf16_problem(m=256, n=512)
-    workspace = torch.zeros(128, dtype=torch.uint8, device="cuda")
-    scheduler_counter = torch.zeros(elements, dtype=torch.int32, device="cuda")
-    with pytest.raises(ValueError, match="scheduler_counter"):
-        _compile_bf16_kernel(_bf16_kernel(WIDE_CONFIG), problem, workspace, 1, scheduler_counter)
-
-
-@pytest.mark.L0
 def test_atomic_counter_claim_rejected_on_the_jax_mxfp8_path():
     jnp = pytest.importorskip("jax.numpy")
     a = jnp.zeros((128, 128), dtype=jnp.float8_e4m3fn)

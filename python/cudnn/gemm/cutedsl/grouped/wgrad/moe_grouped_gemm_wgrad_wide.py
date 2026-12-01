@@ -113,8 +113,9 @@ class MoEGroupedGemmWgradWideBF16Kernel:
             raise ValueError("scheduler_counter requires atomic_counter_claim")
         if scheduler_counter.element_type != cutlass.Int32:
             raise ValueError("scheduler_counter must be int32")
+        # Every claim, the final empty one included, adds to its one element; a dynamic shape cannot be checked here.
         elements = cute.size(scheduler_counter.shape)
-        if cute.is_static(elements) and elements != 1:
+        if not cute.is_static(elements) or elements != 1:
             raise ValueError("scheduler_counter must have one element")
         return True
 
