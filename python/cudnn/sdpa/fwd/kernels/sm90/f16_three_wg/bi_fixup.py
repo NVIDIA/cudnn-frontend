@@ -27,8 +27,9 @@ from cudnn.frost.tile_dsl import fp_rn
 from cudnn.sdpa.fwd.kernels.sm90._common_hopper import LN2, LOG2_E
 
 THREADS = 128
-# Partial slots loaded together before they are folded in order.
+# Partial slots loaded together before they are folded in order (the SM100 class's ascending form loads more).
 GROUP = 8
+GROUP_ASCENDING = 32
 _ELEM = {"f16": cutlass.Float16, "bf16": cutlass.BFloat16}
 
 
@@ -54,14 +55,16 @@ def _fixup_kernel(
     acc = cutlass.Array(cutlass.Float32, cols, alignment=4)
     for i in cutlass.range_constexpr(cols):
         acc[i] = zero
-    # Slots load GROUP at a time so their latencies overlap; the fold below still visits them one by one in descending
+    # The SM100 class folds up to 256 chunks per row on a launch of few rows: a deeper prefetch hides more load latency.
+    G = GROUP_ASCENDING if cutlass.const_expr(ascending) else GROUP
+    # Slots load G at a time so their latencies overlap; the fold below still visits them one by one in the walk's
     # chunk order, so the bits are the sequential fold's.
-    loaded_m = cutlass.Array(cutlass.Float32, GROUP, alignment=4)
-    loaded_l = cutlass.Array(cutlass.Float32, GROUP, alignment=4)
-    loaded_o = cutlass.Array(cutlass.Float32, GROUP * cols, alignment=4)
-    for group in cutlass.range((n_splits + GROUP - 1) // GROUP, unroll=1):
-        for k in cutlass.range_constexpr(GROUP):
-            chunk = group * GROUP + k if cutlass.const_expr(ascending) else n_splits - 1 - group * GROUP - k
+    loaded_m = cutlass.Array(cutlass.Float32, G, alignment=4)
+    loaded_l = cutlass.Array(cutlass.Float32, G, alignment=4)
+    loaded_o = cutlass.Array(cutlass.Float32, G * cols, alignment=4)
+    for group in cutlass.range((n_splits + G - 1) // G, unroll=1):
+        for k in cutlass.range_constexpr(G):
+            chunk = group * G + k if cutlass.const_expr(ascending) else n_splits - 1 - group * G - k
             loaded_m[k], loaded_l[k] = neg_inf, zero
             if (chunk >= 0) & (chunk < n_splits):
                 plane = batch + chunk * b_count
@@ -70,8 +73,8 @@ def _fixup_kernel(
                     d = tid + i * THREADS
                     if d < d_v:
                         loaded_o[k * cols + i] = o_partial[plane, token, head, d]
-        for k in cutlass.range_constexpr(GROUP):
-            if group * GROUP + k < n_splits:
+        for k in cutlass.range_constexpr(G):
+            if group * G + k < n_splits:
                 chunk_m, chunk_l = loaded_m[k], loaded_l[k]
                 top = cute.arch.fmax(big_m, chunk_m)
                 a1, a2 = zero, zero

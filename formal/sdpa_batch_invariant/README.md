@@ -1,7 +1,9 @@
 # The batch-invariant SDPA forward classes (SM90; SM100 / SM103), in Lean
 
-`SdpaBI/Attention.lean` models the per-row dataflow of the class that `sdpa_fwd_sm90_bi` computes
-(`python/cudnn/sdpa/fwd/kernels/sm90/f16_three_wg/kernel.py` under `batch_invariant`) and proves that a row's term depends
+`SdpaBI/Attention.lean` models the per-row dataflow of two classes: `sm90Class`, which `sdpa_fwd_sm90_bi` computes
+(`python/cudnn/sdpa/fwd/kernels/sm90/f16_three_wg/kernel.py` under `batch_invariant`), and `sm100Class`, which
+`sdpa_fwd_sm100_bi` computes (`kernels/sm100/d128_f16_single_q/kernel.py` under `BI`: ascending walk, 128-key tiles in
+512-key chunks, the lazy max in scaled units). It proves that a row's term depends
 only on its position, window or key count, and its own row: batch invariance, permutation and sub-batch invariance,
 prefill == chunked prefill == decode (output, Stats, sinks), placement invariance over the plan's knobs, and the split
 placement's equality with the fused fold. `SdpaBI/Butterfly.lean` shows the quad butterfly computes the class's row-sum

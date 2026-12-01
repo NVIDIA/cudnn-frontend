@@ -432,9 +432,9 @@ def sm100SumOrder : List Nat :=
   (List.range 128).map (fun s => 32 * (s / 32) + bitrev5 (s % 32))
 
 /-- The classes the single-Q body computes under `BI`: 128-key tiles, 4 tiles per 512-key chunk, ascending, the lazy
-max, and the FMA-pipe exp2 on a quarter of the columns at D64. -/
-def sm100Class (headDim : Nat) (win : Int) (causal : Bool) : Class :=
-  ⟨7, 4, sm100SumOrder, win, causal, true, true, decide (headDim ≤ 64)⟩
+max, `ex2` on every column (the FMA-pipe columns, `e2e`, are off on SM100 / SM103). -/
+def sm100Class (win : Int) (causal : Bool) : Class :=
+  ⟨7, 4, sm100SumOrder, win, causal, true, true, false⟩
 
 theorem sm100SumOrder_perm : sm100SumOrder.length = 128 ∧ sm100SumOrder.Nodup ∧ ∀ k ∈ sm100SumOrder, k < 128 := by
   native_decide

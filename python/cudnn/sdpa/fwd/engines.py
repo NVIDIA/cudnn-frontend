@@ -3436,6 +3436,7 @@ def _sm100_d192_half_specs():
         split_d_shapes=bi_shapes,
         pack_gqa_d_shapes=bi_shapes,
         thd_pack_gqa_d_shapes=bi_shapes,
+        zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
     )
     bi_spec = EngineSpec(

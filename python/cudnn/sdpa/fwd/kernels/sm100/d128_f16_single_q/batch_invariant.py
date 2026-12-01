@@ -11,8 +11,8 @@ scaled units:
 - absolute 128-key tiles, folded in ascending order inside absolute 512-key chunks (``CHUNK_TILES`` tiles) from
   ``(-inf, 0, +0)``; the chunks are merged in ascending order (``kernel._bi_merge``, ``bi_fixup``);
 - the tile step: ``m := mul(rowmax, c)`` when it exceeds the running max by more than the rescale threshold (8), else
-  the running max stays; ``alpha = ex2(min(m_safe_old - m_safe, 0))``; ``p = ex2(fma(s, c, -m_safe))`` (the FMA-pipe
-  exp2 on a fixed quarter of the columns at D64, ``e2e_for``); ``l = fma(l, alpha, row_sum_sigma(p))``;
+  the running max stays; ``alpha = ex2(min(m_safe_old - m_safe, 0))``; ``p = ex2(fma(s, c, -m_safe))``;
+  ``l = fma(l, alpha, row_sum_sigma(p))``;
 - the merge ``l = fma(l_b, a2, mul(l_a, a1))``, ``O = fma(O_b, a2, mul(O_a, a1))`` with ``a = ex2(m - max(m_a, m_b))``,
   then ``O * rcp(l) + 0`` and ``Stats = m + lg2(l)`` (natural: times ln 2); a sink is one more merge after the last chunk.
 
@@ -23,14 +23,15 @@ from dataclasses import dataclass, replace
 
 from cudnn import data_type
 
-from .contract import Geometry as _SingleQGeometry, mismatch as _single_q_mismatch
+from .contract import Geometry as _SingleQGeometry
 
 NAME = "sdpa_fwd_sm100_bi"
 TILE_KEYS = 128
 CHUNK_TILES = 4
 CHUNK_KEYS = CHUNK_TILES * TILE_KEYS
-# The FMA-pipe exp2 on a quarter of each row's columns at D64 (pointwise.exp2_mixed), on every cc of the class.
-E2E_D64 = True
+# The FMA-pipe exp2 on a quarter of each row's columns at D64 (pointwise.exp2_mixed). Off: it speeds the B200 up but
+# slows the B300 down, and the class must compute the same bits on both.
+E2E_D64 = False
 
 
 def e2e_for(d: int) -> bool:
@@ -72,11 +73,6 @@ def mismatch(facts, knobs):
     # An omitted scale is 1/sqrt(d_qk).
     if facts.scale is not None and not facts.scale > 0:
         return "the batch-invariant class requires a positive attn_scale"
-    # THD queries run the fused fold (the split placement's fixup is dense); the single-Q body's own THD admission
-    # covers only its split legs, so it is checked on the dense form.
-    reason = _single_q_mismatch(replace(facts, thd=False) if facts.thd else facts, None)
-    if reason is not None:
-        return reason
     if knobs is not None:
         if knobs.tile_m not in (None, 128) or knobs.tile_n not in (None, 128):
             return "the batch-invariant class is the 128 x 128 tile"
