@@ -299,6 +299,14 @@ def decode_grid_selected(b: int, h: int, s_q: int, d_v: int, has_sink: bool = Fa
     return not has_sink and int(d_v) % 4 == 0 and lean_grid_blocks(b, h, s_q) <= _DECODE_COMBINE_MAX_LEAN_BLOCKS
 
 
+def _split_row(batch, s, n_batch):
+    """Row ``batch + s * n_batch`` of the split-major partial slabs, as Int64.
+
+    An ``Array`` slice (``view[row, ..., :]``) computes its offset at the index's
+    width, so an Int32 row wraps once ``(B * splits) * S_q * H * D`` reaches 2**31."""
+    return cutlass.Int64(batch + s * n_batch)
+
+
 def _serial_legs(n_splits):
     """``(n_main, n_splits)``: the end of the last full _SERIAL_UNROLL group."""
     return n_splits - n_splits % cutlass.Int32(_SERIAL_UNROLL), n_splits
@@ -332,7 +340,7 @@ def _accumulate_splits(
     op = cutlass.make_array_view(o_partial)
     lp = cutlass.make_array_view(lse_partial)
     for s in cutlass.range(lo, hi, 1, unroll=unroll):
-        lse_row = lp[batch + s * n_batch, head, :]
+        lse_row = lp[_split_row(batch, s, n_batch), head, :]
         lse_s = cutlass.Float32(lse_row[q_row])
         live = lse_s > neg_inf
         e = cute.math.exp(lse_s - m_safe, fastmath=True)
@@ -358,7 +366,7 @@ def _accumulate_splits(
                 e2 = cutlass.Float32(v[2])
                 e3 = cutlass.Float32(v[3])
             else:
-                o_row = op[batch + s * n_batch, q_row, head, :]
+                o_row = op[_split_row(batch, s, n_batch), q_row, head, :]
                 e0 = cutlass.Float32(o_row[d0])
                 if d0 + cutlass.Int32(1) < d_v:
                     e1 = cutlass.Float32(o_row[d0 + cutlass.Int32(1)])
@@ -367,7 +375,7 @@ def _accumulate_splits(
                 if d0 + cutlass.Int32(3) < d_v:
                     e3 = cutlass.Float32(o_row[d0 + cutlass.Int32(3)])
         else:
-            o_row = op[batch + s * n_batch, q_row, head, :]
+            o_row = op[_split_row(batch, s, n_batch), q_row, head, :]
             e0 = cutlass.Float32(o_row[d0])
             if d0 + cutlass.Int32(1) < d_v:
                 e1 = cutlass.Float32(o_row[d0 + cutlass.Int32(1)])
@@ -876,10 +884,10 @@ def _combine_kernel(
             n_main, n_all = _serial_legs(n_splits)
             m = cutlass.Float32(NEG_INF)
             for s in cutlass.range(0, n_main, 1, unroll=_SERIAL_UNROLL):
-                lse_row = lp[batch + s * n_batch, head, :]
+                lse_row = lp[_split_row(batch, s, n_batch), head, :]
                 m = cute.math.max(m, cutlass.Float32(lse_row[q_row]))
             for s in cutlass.range(n_main, n_all, 1, unroll=_SERIAL_TAIL_UNROLL):
-                lse_row = lp[batch + s * n_batch, head, :]
+                lse_row = lp[_split_row(batch, s, n_batch), head, :]
                 m = cute.math.max(m, cutlass.Float32(lse_row[q_row]))
 
             # All splits dead (every row fully masked): emit O := 0 / lse := -inf
@@ -900,13 +908,13 @@ def _combine_kernel(
             # is only approximately zero.  (Observed: d512 with 5 KV tiles over 8
             # splits produced NaN without the guard.)
             for s in cutlass.range(0, n_main, 1, unroll=_SERIAL_UNROLL):
-                lse_row = lp[batch + s * n_batch, head, :]
+                lse_row = lp[_split_row(batch, s, n_batch), head, :]
                 lse_s = cutlass.Float32(lse_row[q_row])
                 live = lse_s > neg_inf
                 e = cute.math.exp(lse_s - m_safe, fastmath=True)
                 den = den + cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
             for s in cutlass.range(n_main, n_all, 1, unroll=_SERIAL_TAIL_UNROLL):
-                lse_row = lp[batch + s * n_batch, head, :]
+                lse_row = lp[_split_row(batch, s, n_batch), head, :]
                 lse_s = cutlass.Float32(lse_row[q_row])
                 live = lse_s > neg_inf
                 e = cute.math.exp(lse_s - m_safe, fastmath=True)
@@ -1227,7 +1235,7 @@ def _combine_decode_kernel(
         i = c + lane
         if active & (i < n_sub):
             s = warp_in_row + warps_per_row * i
-            m_lane = cute.math.max(m_lane, cutlass.Float32(lp[batch + s * n_batch, head, q_row]))
+            m_lane = cute.math.max(m_lane, cutlass.Float32(lp[_split_row(batch, s, n_batch), head, q_row]))
     m = m_lane
     for bit in cutlass.range_constexpr(5):
         m = cute.math.max(m, cute.arch.shuffle_sync_bfly(m, 1 << bit))
@@ -1263,7 +1271,7 @@ def _combine_decode_kernel(
         i = c + lane
         if active & (i < n_sub):
             s = warp_in_row + warps_per_row * i
-            lse_s = cutlass.Float32(lp[batch + s * n_batch, head, q_row])
+            lse_s = cutlass.Float32(lp[_split_row(batch, s, n_batch), head, q_row])
             e = cute.math.exp(lse_s - m_safe, fastmath=True)
             den_lane = den_lane + cutlass.Float32(arith.select((lse_s > neg_inf).ir_value(), e.ir_value(), zero.ir_value()))
     den = den_lane
@@ -1348,7 +1356,7 @@ def _combine_decode_kernel(
                                 e2 = cutlass.Float32(v[2])
                                 e3 = cutlass.Float32(v[3])
                             else:
-                                o_row = op[batch + s * n_batch, q_row, head, :]
+                                o_row = op[_split_row(batch, s, n_batch), q_row, head, :]
                                 e0 = cutlass.Float32(o_row[d0])
                                 if d0 + cutlass.Int32(1) < d_v:
                                     e1 = cutlass.Float32(o_row[d0 + cutlass.Int32(1)])
@@ -1357,7 +1365,7 @@ def _combine_decode_kernel(
                                 if d0 + cutlass.Int32(3) < d_v:
                                     e3 = cutlass.Float32(o_row[d0 + cutlass.Int32(3)])
                         else:
-                            o_row = op[batch + s * n_batch, q_row, head, :]
+                            o_row = op[_split_row(batch, s, n_batch), q_row, head, :]
                             e0 = cutlass.Float32(o_row[d0])
                             if d0 + cutlass.Int32(1) < d_v:
                                 e1 = cutlass.Float32(o_row[d0 + cutlass.Int32(1)])

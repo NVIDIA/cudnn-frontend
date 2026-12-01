@@ -269,7 +269,9 @@ from whatever GPU you have.**
   committed chooser on fresh cases) before commit.
 - Keep refinements local; an unqualified new class gets no entry. Check both sides of the first tile boundary
   (`test_sm120_short_square_class_keeps_default_and_long_square_leads`).
-- Test ownership via `class_key` and the matched entry's `study`. Square causal canonicalizes to bottom-right; use
+- Test an entry by its effect, not a pinned verdict: add its study's cells to the near-best fixture
+  (`benchmark/placement_gen/near_best_cells.py`) and run `test_placement_near_best.py -m L1`. Hand-written placement tests
+  assert machinery (keys, transfers, fallbacks) on synthetic entries. Square causal canonicalizes to bottom-right; use
   unequal Q/KV for top-left. Re-run placement tests on the develop integration when another study lands.
 - Default-placement tests under `test/python/sdpa/frost` unset `CUDNN_FRONTEND_ENABLE_FROST_ENGINES` in the test body
   (the autouse fixture sets it); record default and candidate plan identities (`test_sdpa_fwd_placement.py`).
@@ -605,6 +607,9 @@ Backward (d512 stage 2):
 - Head-dimension halves split by two warps contain whole swizzle chunks; check aliased storage phases; keep binder
   dimension admission in sync (`test_sdpa_fwd_d576_sm120.py`).
 - Padded output rows get an explicit zero store after conversion (`test_sdpa_sm80_padding_nan.py`).
+- Dense runtime KV lengths make V padding unread storage; P=0 does not suppress `0 * NaN` in PV. When compute
+  warpgroups share a V tile, clear the tail and synchronize all readers before PV, not each warpgroup apart
+  (`test_sdpa_fwd_d128_sm90_lengths.py`).
 - Split-KV slab offsets use the same 128-byte alignment as `scratch_workspace_bytes`
   (`test_split_workspace_128_byte_alignment`).
 - Splitting a broad engine into explicit implementations preserves each capability subdomain
