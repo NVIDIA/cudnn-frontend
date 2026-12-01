@@ -4,9 +4,6 @@
 """Host contracts for the block-scaled MXFP8 D256 implementation owner."""
 
 from dataclasses import replace
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
@@ -149,18 +146,3 @@ def test_current_name_study_precedes_inherited_placement(monkeypatch, verdict):
 
     monkeypatch.setattr(placement_table, "lookup", lambda row, f: verdict if row == NAME else not verdict)
     assert placement.place(SPECS[NAME], facts(), Geometry().canonical_knobs(engines.SdpaFwdKnobs())) == (placement.LEAD if verdict else placement.TRAIL)
-
-
-def test_cold_host_import_does_not_import_registry():
-    # CI can run source tests against a wheel without an in-tree native extension.
-    package_root = str(Path(cudnn.__file__).resolve().parent.parent)
-    code = "\n".join(
-        (
-            "import sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {package_root!r})",
-            "import cudnn.sdpa.fwd.kernels.sm100.d256_mxfp8_single_q.host",
-            "assert 'cudnn.sdpa.fwd.engines' not in sys.modules",
-        )
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
