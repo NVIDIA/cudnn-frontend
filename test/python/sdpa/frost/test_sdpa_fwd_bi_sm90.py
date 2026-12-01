@@ -293,14 +293,16 @@ def test_phases_agree_d128(dtype):
 
 
 @pytest.mark.L1
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("d", [64, 256, 512])
-def test_phases_agree_head_dims(d):
-    _check_phases(torch.bfloat16, d)
+def test_phases_agree_head_dims(d, dtype):
+    _check_phases(dtype, d)
 
 
 @pytest.mark.L1
-def test_phases_agree_with_sink_and_window():
-    _check_phases(torch.bfloat16, 128, sink_value=3.0, window=200)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_phases_agree_with_sink_and_window(dtype):
+    _check_phases(dtype, 128, sink_value=3.0, window=200)
 
 
 @pytest.mark.L0
@@ -450,11 +452,15 @@ def test_unserved_request_raises_instead_of_falling_back(when):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("sink_value", [None, 2.0], ids=["no_sink", "sink"])
-def test_every_plan_matches_the_fused_rows(sink_value):
+@pytest.mark.parametrize(
+    "dtype, sink_value",
+    [(torch.bfloat16, None), (torch.bfloat16, 2.0), (torch.float16, 2.0)],
+    ids=["bf16-no_sink", "bf16-sink", "fp16-sink"],
+)
+def test_every_plan_matches_the_fused_rows(dtype, sink_value):
     """Every plan the note offers for dense-Q graphs -- the fused fold and the split placement (KV_CHUNK_SPLIT: one
     absolute chunk per CTA, then the ordered fixup), packed or not, in any scheduler order -- stores the THD fused rows."""
-    dtype, d = torch.bfloat16, 128
+    d = 128
     reqs = _problem(dtype, d)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     reference = _thd(reqs, _full(reqs), d, dtype, sink=sink).launch()
