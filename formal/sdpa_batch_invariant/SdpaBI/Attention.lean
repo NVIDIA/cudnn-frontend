@@ -1,0 +1,363 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Adapted from FlashInfer's flashinfer/batch_invariant/lean/BIKernels/Attention.lean (83cb8dac1) for the SM90
+-- batch-invariant SDPA forward class of cuDNN Frontend.
+
+/-!
+# The SM90 batch-invariant SDPA forward class
+
+The class computed by `python/cudnn/sdpa/fwd/kernels/sm90/f16_three_wg/kernel.py` under `batch_invariant`
+(`online_softmax_bi`, `bi_merge_state`, `bi_normalize`). The model is per logical row: the row's identity (its query token
+and head, hence its own K and V) is the leaf index of every score and value term, so the theorems quantify over every row.
+A causal row at position `p` sees the keys `[lo, p + 1)` (`lo` from the optional window); a non-causal row sees `[0, kvLen)`.
+
+Per row and output column `d`, with `c = scale * log2(e)` and `nc = -c`:
+
+* the score of key `k` is the opaque `score row k` (the QK `wgmma` k16 chain over the head dim, a class dimension);
+* a **tile** is `T = 2^tbits` keys at an absolute multiple of `T`; its **step** on the state `(m, l, O)` takes the tile
+  maximum (exact), `m' = fmax(m, mT)`, `alpha = ex2(add(mul(m, c), mul(m', nc)))`,
+  `p_k = ex2(fma(s_k, c, mul(m', nc)))` (an invisible key contributes `+0`), the row sum `r` as the adjacent-pairs tree over
+  the tile's keys in the order `sumOrder` (the lane layout of the reduction: `Butterfly`), `l' = fma(l, alpha, r)` and
+  `O' = mul(O, alpha)` followed by one opaque `pv` step per 16 keys, ascending, on the cast probabilities;
+* a **chunk** is `cpt` tiles at an absolute multiple of `cpt * T` (`cpt = 0`: the whole row is one chunk); its state is the
+  step fold of its present tiles in DESCENDING order (the kernel's reverse walk) from the init `(-inf, +0, +0)`;
+* the **row** is its present chunks merged in descending order from the init state (`merge`), then the epilogue
+  `cvt(add(mul(O, rcp(l)), +0))` (`rcp` the correctly rounded reciprocal);
+* the **Stats** member: `lse2 = add(mul(m, c), lg2(l))`, natural `mul(lse2, ln2)`;
+* a **sink**: one more merge of the final `(m, l)` with a virtual key of the head's sink logit and no value.
+
+Tile and chunk boundaries are absolute, so the term of a token depends only on its position and window (causal) or its
+request's key count (non-causal), and on its row: never on the batch, the layout (dense, ragged, paged), the query length or
+the placement knobs. Not modelled, and covered by bitwise GPU tests (`test/python/sdpa/frost/test_sdpa_fwd_bi_sm90.py`):
+the plumbing (TMA, barriers, the P and factor hand-offs between warpgroups), the instruction semantics (`score`, `pv`,
+`ex2`, `lg2`), the exact operations whose association the model fixes canonically (`fmax`; the commutativity of `add`, see
+`Butterfly`) and the null steps (a tile with no visible key for a row, exact up to the sign of a zero that the epilogue's
+`add +0` erases).
+-/
+namespace SdpaBI
+
+inductive ATerm where
+  | const (c : String)
+  | sym (s : String)
+  | score (row k : Nat)
+  | add (a b : ATerm)
+  | mul (a b : ATerm)
+  | fma (a b c : ATerm)
+  | rcp (a : ATerm)
+  | fmax (a b : ATerm)
+  | ex2 (a : ATerm)
+  | lg2 (a : ATerm)
+  | cvt (a : ATerm)
+  | nil
+  | cons (head tail : ATerm)
+  | pv (acc slice : ATerm) (k0 d : Nat)
+  deriving DecidableEq, Repr, Inhabited
+
+/-! ## Adjacent-pairs trees (absent leaves dropped) -/
+
+def oComb (f : ATerm → ATerm → ATerm) : Option ATerm → Option ATerm → Option ATerm
+  | none, b => b
+  | some a, none => some a
+  | some a, some b => some (f a b)
+
+def pairUp (f : ATerm → ATerm → ATerm) : List (Option ATerm) → List (Option ATerm)
+  | a :: b :: rest => oComb f a b :: pairUp f rest
+  | l => l
+
+/-- The tree over `2^n` leaves: `n` rounds of adjacent pairing. -/
+def ptree (f : ATerm → ATerm → ATerm) : Nat → List (Option ATerm) → Option ATerm
+  | 0, xs => xs.headD none
+  | n+1, xs => ptree f n (pairUp f xs)
+
+/-! ## Rows, tiles and chunks -/
+
+/-- The fixed data of one logical row: tile `T = 2^tbits`, tiles per chunk `cpt` (0: one chunk), the row-sum leaf order
+`sumOrder` (a permutation of `[0, T)`), the position `p`, the window (negative: none), the row id of the leaves, the output
+column `d`, the mask mode and the request's key count. -/
+structure Params where
+  tbits : Nat
+  cpt : Nat
+  sumOrder : List Nat
+  p : Nat
+  win : Int
+  row : Nat
+  d : Nat
+  causal : Bool
+  kvLen : Nat
+
+def loOf (p : Nat) (win : Int) : Nat := if win < 0 then 0 else ((p : Int) - win).toNat
+def loMode (causal : Bool) (p : Nat) (win : Int) : Nat := if causal then loOf p win else 0
+def LMode (causal : Bool) (p kvLen : Nat) : Nat := if causal then p + 1 else kvLen
+
+/-- What the dataflow reads of a row: the class data, its visible range `[lo, L)` and its identity. -/
+structure Core where
+  tbits : Nat
+  cpt : Nat
+  sumOrder : List Nat
+  lo : Nat
+  L : Nat
+  row : Nat
+  d : Nat
+
+def Params.lo (P : Params) : Nat := loMode P.causal P.p P.win
+def Params.L (P : Params) : Nat := LMode P.causal P.p P.kvLen
+def Params.core (P : Params) : Core := ⟨P.tbits, P.cpt, P.sumOrder, P.lo, P.L, P.row, P.d⟩
+
+def Core.T (G : Core) : Nat := 2 ^ G.tbits
+def Core.visible (G : Core) (k : Nat) : Bool := decide (G.lo ≤ k ∧ k < G.L)
+def Core.tilePresent (G : Core) (t : Nat) : Bool := (List.range G.T).any (fun i => G.visible (t * G.T + i))
+def Core.nTiles (G : Core) : Nat := (G.L + G.T - 1) / G.T
+
+def Core.tilesOfChunk (G : Core) (j : Nat) : List Nat :=
+  (if G.cpt = 0 then List.range G.nTiles else (List.range G.cpt).map (fun i => j * G.cpt + i)).filter G.tilePresent
+
+def Core.nChunks (G : Core) : Nat := if G.cpt = 0 then 1 else (G.nTiles + G.cpt - 1) / G.cpt
+
+def Core.presentChunks (G : Core) : List Nat := (List.range G.nChunks).filter (fun j => !(G.tilesOfChunk j).isEmpty)
+
+def Params.presentChunks (P : Params) : List Nat := P.core.presentChunks
+def Params.tilesOfChunk (P : Params) (j : Nat) : List Nat := P.core.tilesOfChunk j
+
+structure State where
+  m : ATerm
+  l : ATerm
+  o : ATerm
+  deriving DecidableEq, Repr, Inhabited
+
+def c : ATerm := .sym "c"
+def nc : ATerm := .sym "nc"
+def zero : ATerm := .const "0.0"
+def initState : State := ⟨.const "-inf", zero, zero⟩
+
+def slice : List ATerm → ATerm
+  | [] => .nil
+  | x :: xs => .cons x (slice xs)
+
+/-- The PV fold of one tile from `o0`: one opaque `pv` step per 16 keys, ascending, each on its 16 cast probabilities. -/
+def pvFold (o0 : ATerm) (pcast : List ATerm) (k0 d : Nat) : ATerm :=
+  (List.range (pcast.length / 16)).foldl (fun acc j => .pv acc (slice ((pcast.drop (16 * j)).take 16)) (k0 + 16 * j) d) o0
+
+/-- `online_softmax_bi` on a present tile `t`. -/
+def tileStep (G : Core) (st : State) (t : Nat) : State :=
+  let keys := (List.range G.T).map (fun i => t * G.T + i)
+  let scores : List (Option ATerm) := keys.map (fun k => if G.visible k then some (.score G.row k) else none)
+  let mT := (ptree ATerm.fmax G.tbits scores).getD (.const "-inf")
+  let mNew := ATerm.fmax st.m mT
+  let alpha := ATerm.ex2 (.add (.mul st.m c) (.mul mNew nc))
+  let nms := ATerm.mul mNew nc
+  let probs : List ATerm := scores.map (fun s => match s with | some s => .ex2 (.fma s c nms) | none => zero)
+  let rT := (ptree ATerm.add G.tbits (G.sumOrder.map (fun i => some (probs.getD i zero)))).getD zero
+  ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (probs.map ATerm.cvt) (t * G.T) G.d⟩
+
+/-- `bi_merge_state` / `bi_merge_output`: the running state `a` with the finished chunk `b`. -/
+def merge (a b : State) : State :=
+  let m := ATerm.fmax a.m b.m
+  let nms := ATerm.mul m nc
+  let a1 := ATerm.ex2 (.add (.mul a.m c) nms)
+  let a2 := ATerm.ex2 (.add (.mul b.m c) nms)
+  ⟨m, .fma b.l a2 (.mul a.l a1), .fma b.o a2 (.mul a.o a1)⟩
+
+/-- A chunk: its present tiles in descending order from the init state. -/
+def chunkState (G : Core) (j : Nat) : State := (G.tilesOfChunk j).reverse.foldl (tileStep G) initState
+
+/-- The fused row: its present chunks merged in descending order from the init state. -/
+def fused (G : Core) : State := G.presentChunks.reverse.foldl (fun acc j => merge acc (chunkState G j)) initState
+
+def epilogue (st : State) : ATerm := .cvt (.add (.mul st.o (.rcp st.l)) zero)
+
+def output (P : Params) : ATerm := epilogue (fused P.core)
+
+/-! ## Stats and sinks (`bi_normalize`) -/
+
+def ln2 : ATerm := .const "ln2"
+def log2e : ATerm := .const "log2e"
+def sink : ATerm := .sym "sink"
+
+def lse2Of (st : State) : ATerm := .add (.mul st.m c) (.lg2 st.l)
+def lseEOf (st : State) : ATerm := .mul (lse2Of st) ln2
+
+def lse2 (P : Params) : ATerm := lse2Of (fused P.core)
+def lseE (P : Params) : ATerm := lseEOf (fused P.core)
+
+/-- The sink merge of a final state: `t = fmax(mul(m, c), s2)`, `a = ex2(ms - t)`, `l' = fma(l, a, ex2(s2 - t))`. -/
+structure SinkState where
+  top : ATerm
+  a : ATerm
+  l : ATerm
+  o : ATerm
+  deriving DecidableEq, Repr
+
+def sinkMerge (st : State) : SinkState :=
+  let ms := ATerm.mul st.m c
+  let s2 := ATerm.mul sink log2e
+  let top := ATerm.fmax ms s2
+  let a := ATerm.ex2 (.add ms (.mul top (.const "-1.0")))
+  ⟨top, a, .fma st.l a (.ex2 (.add s2 (.mul top (.const "-1.0")))), st.o⟩
+
+def epilogueSink (s : SinkState) : ATerm := .cvt (.add (.mul s.o (.mul s.a (.rcp s.l))) zero)
+def lse2SinkOf (s : SinkState) : ATerm := .add s.top (.lg2 s.l)
+
+def outputSink (P : Params) : ATerm := epilogueSink (sinkMerge (fused P.core))
+def lse2Sink (P : Params) : ATerm := lse2SinkOf (sinkMerge (fused P.core))
+
+/-! ## The visible range: mask mode and position only -/
+
+theorem causal_output_ignores_kvLen (P : Params) (h : P.causal = true) (k : Nat) :
+    output { P with kvLen := k } = output P := by
+  simp [output, Params.core, Params.L, Params.lo, LMode, loMode, h]
+
+theorem noncausal_output_ignores_position (P : Params) (h : P.causal = false) (p : Nat) (win : Int) :
+    output { P with p := p, win := win } = output P := by
+  simp [output, Params.core, Params.L, Params.lo, LMode, loMode, h]
+
+/-- The present chunks and tiles of a row are functions of `(causal, p, win, kvLen, T, cpt)` only: the batch, the layout
+and the plan do not appear. -/
+theorem boundaries_absolute (P Q : Params) (hp : P.p = Q.p) (hw : P.win = Q.win) (hT : P.tbits = Q.tbits)
+    (hC : P.cpt = Q.cpt) (hs : P.sumOrder = Q.sumOrder) (hm : P.causal = Q.causal) (hk : P.kvLen = Q.kvLen) :
+    P.presentChunks = Q.presentChunks := by
+  simp only [Params.presentChunks, Params.core, Params.lo, Params.L, hp, hw, hT, hC, hs, hm, hk]
+
+theorem tiles_absolute (P Q : Params) (j : Nat) (hp : P.p = Q.p) (hw : P.win = Q.win) (hT : P.tbits = Q.tbits)
+    (hC : P.cpt = Q.cpt) (hs : P.sumOrder = Q.sumOrder) (hm : P.causal = Q.causal) (hk : P.kvLen = Q.kvLen) :
+    P.tilesOfChunk j = Q.tilesOfChunk j := by
+  simp only [Params.tilesOfChunk, Params.core, Params.lo, Params.L, hp, hw, hT, hC, hs, hm, hk]
+
+/-! ## The split placement: one chunk per CTA, an index-addressed workspace, the ordered fixup -/
+
+/-- Slot `j` of the workspace holds chunk `j`'s state, whatever CTA `σ` computed it on. -/
+def workspace (P : Params) (_σ : Nat → Nat) (j : Nat) : State := chunkState P.core j
+
+/-- The fixup merges the present slots in the fused order (descending) from the init state. -/
+def fixup (ws : Nat → State) (js : List Nat) : State := js.reverse.foldl (fun acc j => merge acc (ws j)) initState
+
+def splitKernel (P : Params) (σ : Nat → Nat) : ATerm := epilogue (fixup (workspace P σ) P.presentChunks)
+
+/-- **The split placement computes the fused class** for every assignment of chunks to CTAs. -/
+theorem splitKernel_eq_fused (P : Params) (σ : Nat → Nat) : splitKernel P σ = output P := rfl
+
+/-- The merge is not associative as a dataflow, so a CTA holds exactly one chunk or all of them: a unit covering a proper
+prefix of chunks, merged with a later state, computes a different term. -/
+theorem merge_not_assoc :
+    let a : State := ⟨.sym "ma", .sym "la", .sym "oa"⟩
+    let b : State := ⟨.sym "mb", .sym "lb", .sym "ob"⟩
+    let d : State := ⟨.sym "md", .sym "ld", .sym "od"⟩
+    merge (merge a b) d ≠ merge a (merge b d) := by decide
+
+/-! ## The launch model -/
+
+/-- A row of a launch: the token's absolute position, its request's key count, its head and its row id. -/
+structure Row where
+  p : Nat
+  kvLen : Nat
+  h : Nat
+  row : Nat
+  deriving DecidableEq, Repr
+
+/-- The class data of a launch: tile bits, tiles per chunk, the row-sum order, the window and the mask mode. -/
+structure Class where
+  tbits : Nat
+  cpt : Nat
+  sumOrder : List Nat
+  win : Int
+  causal : Bool
+
+def Class.params (K : Class) (d : Nat) (r : Row) : Params := ⟨K.tbits, K.cpt, K.sumOrder, r.p, K.win, r.row, d, K.causal, r.kvLen⟩
+
+def rowOutput (K : Class) (d : Nat) (r : Row) : ATerm := output (K.params d r)
+def rowLse (K : Class) (r : Row) : ATerm := lse2 (K.params 0 r)
+def rowOutputSink (K : Class) (d : Nat) (r : Row) : ATerm := outputSink (K.params d r)
+def rowLseSink (K : Class) (r : Row) : ATerm := lse2Sink (K.params 0 r)
+
+/-- Row `i` of a segment whose query tokens end at key `kv_len` (bottom-right causal): position `kv_len - q_len + i`.
+A full prefill, a chunked prefill and a multi-token decode step are all segments. -/
+def segmentRow (kv_len q_len i h row : Nat) : Row := ⟨kv_len - q_len + i, kv_len, h, row⟩
+
+/-- A decode step for a request with `kv_len` keys: the token at position `kv_len - 1`. -/
+def decodeRow (kv_len h row : Nat) : Row := ⟨kv_len - 1, kv_len, h, row⟩
+
+/-- **Prefill == decode, causal class.** Row `i` of any segment and the decode step at the same position have the same
+term, so a full prefill, a chunked prefill, a multi-token decode and a decode step agree; dense, ragged and paged K/V hand
+the kernel the same keys at the same positions, so they are the same rows of this model. -/
+theorem prefill_decode_agree (K : Class) (hc : K.causal = true) (d kv_len q_len i h row : Nat) :
+    rowOutput K d (segmentRow kv_len q_len i h row) = rowOutput K d (decodeRow (kv_len - q_len + i + 1) h row) := by
+  simp [rowOutput, Class.params, segmentRow, decodeRow, output, Params.core, Params.L, Params.lo, LMode, loMode, hc]
+
+theorem lse_prefill_decode_agree (K : Class) (hc : K.causal = true) (kv_len q_len i h row : Nat) :
+    rowLse K (segmentRow kv_len q_len i h row) = rowLse K (decodeRow (kv_len - q_len + i + 1) h row) := by
+  simp [rowLse, Class.params, segmentRow, decodeRow, lse2, Params.core, Params.L, Params.lo, LMode, loMode, hc]
+
+theorem sink_prefill_decode_agree (K : Class) (hc : K.causal = true) (d kv_len q_len i h row : Nat) :
+    rowOutputSink K d (segmentRow kv_len q_len i h row) = rowOutputSink K d (decodeRow (kv_len - q_len + i + 1) h row) ∧
+    rowLseSink K (segmentRow kv_len q_len i h row) = rowLseSink K (decodeRow (kv_len - q_len + i + 1) h row) := by
+  constructor <;>
+    simp [rowOutputSink, rowLseSink, Class.params, segmentRow, decodeRow, outputSink, lse2Sink, Params.core, Params.L,
+      Params.lo, LMode, loMode, hc]
+
+/-- **Prefill == multi-token decode, non-causal class**: every token of a request has its request's term, whichever
+segment it sits in. -/
+theorem prefill_decode_agree_noncausal (K : Class) (hc : K.causal = false) (d kv_len q_len q_len' i j h row : Nat) :
+    rowOutput K d (segmentRow kv_len q_len i h row) = rowOutput K d (segmentRow kv_len q_len' j h row) := by
+  simp [rowOutput, Class.params, segmentRow, output, Params.core, Params.L, Params.lo, LMode, loMode, hc]
+
+/-- The launch applies the per-row term to every row; there is no batch parameter inside. -/
+def launch (K : Class) (d M : Nat) (rows : Fin M → Row) (r : Fin M) : ATerm := rowOutput K d (rows r)
+
+theorem determinism (K : Class) (d M : Nat) (rows : Fin M → Row) (r : Fin M) : launch K d M rows r = launch K d M rows r :=
+  rfl
+
+/-- **Batch invariance**: equal rows give equal outputs whatever the batch size, position or neighbours. -/
+theorem batch_invariance (K : Class) (d : Nat) {M₁ M₂ : Nat} (rows₁ : Fin M₁ → Row) (rows₂ : Fin M₂ → Row) (r₁ : Fin M₁)
+    (r₂ : Fin M₂) (h : rows₁ r₁ = rows₂ r₂) : launch K d M₁ rows₁ r₁ = launch K d M₂ rows₂ r₂ := by
+  simp only [launch, h]
+
+theorem permutation_invariance (K : Class) (d : Nat) {M : Nat} (rows : Fin M → Row) (σ : Fin M → Fin M) (r : Fin M) :
+    launch K d M (rows ∘ σ) r = launch K d M rows (σ r) := rfl
+
+theorem subbatch_invariance (K : Class) (d : Nat) {M k : Nat} (rows : Fin M → Row) (sel : Fin k → Fin M) (i : Fin k) :
+    launch K d k (rows ∘ sel) i = launch K d M rows (sel i) := rfl
+
+theorem lse_batch_invariance (K : Class) {M₁ M₂ : Nat} (rows₁ : Fin M₁ → Row) (rows₂ : Fin M₂ → Row) (r₁ : Fin M₁)
+    (r₂ : Fin M₂) (h : rows₁ r₁ = rows₂ r₂) : rowLse K (rows₁ r₁) = rowLse K (rows₂ r₂) := by
+  rw [h]
+
+/-! ## The placement space
+
+The BI plans vary the scheduler order, PackGQA and (with the split placement) the fused or one-chunk-per-CTA unit. None of
+them reaches a row's term: the order assigns rows to CTAs, PackGQA groups rows of one KV head into a tile without any
+reduction across rows, and the unit kind picks the fused fold or the split kernel, which `splitKernel_eq_fused` equates. -/
+
+structure Config where
+  sched : Nat
+  pack : Bool
+  split : Bool
+  deriving DecidableEq, Repr
+
+def kernel (b : Config) (P : Params) (σ : Nat → Nat) : ATerm := if b.split then splitKernel P σ else output P
+
+theorem kernel_eq_output (b : Config) (P : Params) (σ : Nat → Nat) : kernel b P σ = output P := by
+  unfold kernel
+  split <;> rfl
+
+/-- **Configuration invariance**: every plan of the class computes the class term. -/
+theorem config_invariance (b₁ b₂ : Config) (P : Params) (σ τ : Nat → Nat) : kernel b₁ P σ = kernel b₂ P τ := by
+  rw [kernel_eq_output, kernel_eq_output]
+
+/-! ## The SM90 instance -/
+
+/-- The row-sum leaf order of the SM90 64-key tile: lane `q` of a quad owns keys `8j + 2q + e`; its 16 keys are summed as
+the adjacent-pairs tree in slot order (`e` fastest, then `j`), and the quad's four lane sums then pair as `(0,1),(2,3)` and
+the two pairs (`Butterfly`). That is the adjacent-pairs tree over the keys in this order. -/
+def sm90SumOrder : List Nat :=
+  (List.range 64).map (fun s => 8 * ((s / 2) % 8) + 2 * (s / 16) + s % 2)
+
+/-- The classes `three_wg` computes: 64-key tiles, 8 tiles per 512-key chunk up to a 256-column head tile, and one chunk
+per row for the D512/D576 storage. -/
+def sm90Class (headTile : Nat) (win : Int) (causal : Bool) : Class :=
+  ⟨6, if headTile ≤ 256 then 8 else 0, sm90SumOrder, win, causal⟩
+
+theorem sm90SumOrder_perm : sm90SumOrder.length = 64 ∧ sm90SumOrder.Nodup ∧ ∀ k ∈ sm90SumOrder, k < 64 := by
+  native_decide
+
+end SdpaBI
