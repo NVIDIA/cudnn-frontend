@@ -319,6 +319,8 @@ def test_output_notify_rejects_invalid():
     with pytest.raises(AssertionError, match="multiple of CTA tile N"):
         make_kernel("plain", 4, "pingpong", **sig.notify_options(1024, 256))
     with pytest.raises(ValueError, match="streaming_output_notify"):
+        make_kernel("plain", 4, act_func="swiglu", **sig.notify_options(1024, 256))
+    with pytest.raises(TypeError, match="streaming_output_notify"):
         make_kernel("glu", 4, **sig.notify_options(1024, 256))
     with pytest.raises(AssertionError):
         make_kernel("plain", 4, streaming_signal_capacity=4, **sig.notify_options(1024, 256))
