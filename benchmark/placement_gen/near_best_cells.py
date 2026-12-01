@@ -283,7 +283,14 @@ def facts_from_json(kw):
     return SdpaGraphFacts(**out)
 
 
-_SIG = (("SPLIT_KV", "split_kv"), ("TILE_M", "tile_m"), ("TILE_N", "tile_n"), ("PACK_GQA", "pack_gqa"), ("TILE_CGA_M", "cga"))
+_SIG = (
+    ("SPLIT_KV", "split_kv"),
+    ("TILE_M", "tile_m"),
+    ("TILE_N", "tile_n"),
+    ("PACK_GQA", "pack_gqa"),
+    ("TILE_CGA_M", "cga"),
+    ("SCHED_POLICY", "sched_policy"),
+)
 
 
 def plan_signature(detail: str) -> str:
