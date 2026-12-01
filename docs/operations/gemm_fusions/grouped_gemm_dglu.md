@@ -464,6 +464,14 @@ outputs = grouped_gemm_dglu_wrapper_sm100(
 h, sfh_col = outputs["h_tensor"], outputs["sfh_col_tensor"]
 ```
 
+### Optional column-quantized D (MXFP8)
+
+The MXFP8 dGLU kernels (SM100/SM103 and SM107) take `d_col=None` and
+`sfd_col_tensor=None`: D_col and SFD_col are not written, and the other outputs
+are unchanged. Giving only one of the two raises `ValueError`.
+`cudnn.gemm.cutedsl.grouped.DGLU_OPTIONAL_SFD_COL` is `True` where the kernels
+support this; read it with `getattr(module, "DGLU_OPTIONAL_SFD_COL", False)`.
+
 ---
 
 ## API usage
