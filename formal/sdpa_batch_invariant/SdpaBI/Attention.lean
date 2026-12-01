@@ -106,16 +106,24 @@ def Params.L (P : Params) : Nat := LMode P.causal P.p P.kvLen
 def Params.core (P : Params) : Core := ⟨P.tbits, P.cpt, P.sumOrder, P.lo, P.L, P.row, P.d⟩
 
 def Core.T (G : Core) : Nat := 2 ^ G.tbits
-def Core.visible (G : Core) (k : Nat) : Bool := decide (G.lo ≤ k ∧ k < G.L)
-def Core.tilePresent (G : Core) (t : Nat) : Bool := (List.range G.T).any (fun i => G.visible (t * G.T + i))
-def Core.nTiles (G : Core) : Nat := (G.L + G.T - 1) / G.T
 
-def Core.tilesOfChunk (G : Core) (j : Nat) : List Nat :=
-  (if G.cpt = 0 then List.range G.nTiles else (List.range G.cpt).map (fun i => j * G.cpt + i)).filter G.tilePresent
+/-! The geometry over the raw fields it reads, so the row id and the output column visibly do not enter. -/
 
-def Core.nChunks (G : Core) : Nat := if G.cpt = 0 then 1 else (G.nTiles + G.cpt - 1) / G.cpt
+def visibleR (lo L k : Nat) : Bool := decide (lo ≤ k ∧ k < L)
 
-def Core.presentChunks (G : Core) : List Nat := (List.range G.nChunks).filter (fun j => !(G.tilesOfChunk j).isEmpty)
+def tilePresentR (tbits lo L t : Nat) : Bool := (List.range (2 ^ tbits)).any (fun i => visibleR lo L (t * 2 ^ tbits + i))
+
+def nTilesR (tbits L : Nat) : Nat := (L + 2 ^ tbits - 1) / 2 ^ tbits
+
+def tilesOfChunkR (tbits cpt lo L j : Nat) : List Nat :=
+  (if cpt = 0 then List.range (nTilesR tbits L) else (List.range cpt).map (fun i => j * cpt + i)).filter (tilePresentR tbits lo L)
+
+def presentChunksR (tbits cpt lo L : Nat) : List Nat :=
+  (List.range (if cpt = 0 then 1 else (nTilesR tbits L + cpt - 1) / cpt)).filter (fun j => !(tilesOfChunkR tbits cpt lo L j).isEmpty)
+
+def Core.visible (G : Core) (k : Nat) : Bool := visibleR G.lo G.L k
+def Core.tilesOfChunk (G : Core) (j : Nat) : List Nat := tilesOfChunkR G.tbits G.cpt G.lo G.L j
+def Core.presentChunks (G : Core) : List Nat := presentChunksR G.tbits G.cpt G.lo G.L
 
 def Params.presentChunks (P : Params) : List Nat := P.core.presentChunks
 def Params.tilesOfChunk (P : Params) (j : Nat) : List Nat := P.core.tilesOfChunk j
@@ -215,14 +223,14 @@ theorem noncausal_output_ignores_position (P : Params) (h : P.causal = false) (p
 /-- The present chunks and tiles of a row are functions of `(causal, p, win, kvLen, T, cpt)` only: the batch, the layout
 and the plan do not appear. -/
 theorem boundaries_absolute (P Q : Params) (hp : P.p = Q.p) (hw : P.win = Q.win) (hT : P.tbits = Q.tbits)
-    (hC : P.cpt = Q.cpt) (hs : P.sumOrder = Q.sumOrder) (hm : P.causal = Q.causal) (hk : P.kvLen = Q.kvLen) :
+    (hC : P.cpt = Q.cpt) (hm : P.causal = Q.causal) (hk : P.kvLen = Q.kvLen) :
     P.presentChunks = Q.presentChunks := by
-  simp only [Params.presentChunks, Params.core, Params.lo, Params.L, hp, hw, hT, hC, hs, hm, hk]
+  simp only [Params.presentChunks, Params.core, Params.lo, Params.L, Core.presentChunks, hp, hw, hT, hC, hm, hk]
 
 theorem tiles_absolute (P Q : Params) (j : Nat) (hp : P.p = Q.p) (hw : P.win = Q.win) (hT : P.tbits = Q.tbits)
-    (hC : P.cpt = Q.cpt) (hs : P.sumOrder = Q.sumOrder) (hm : P.causal = Q.causal) (hk : P.kvLen = Q.kvLen) :
+    (hC : P.cpt = Q.cpt) (hm : P.causal = Q.causal) (hk : P.kvLen = Q.kvLen) :
     P.tilesOfChunk j = Q.tilesOfChunk j := by
-  simp only [Params.tilesOfChunk, Params.core, Params.lo, Params.L, hp, hw, hT, hC, hs, hm, hk]
+  simp only [Params.tilesOfChunk, Params.core, Params.lo, Params.L, Core.tilesOfChunk, hp, hw, hT, hC, hm, hk]
 
 /-! ## The split placement: one chunk per CTA, an index-addressed workspace, the ordered fixup -/
 
