@@ -72,7 +72,7 @@ def test_single_row_band_matches_reference(case, request, cudnn_handle):
     exec_sdpa(_config(*CASES[case]), request, cudnn_handle)
 
 
-def _first_backend_plan(handle, causal_bottom_right):
+def _first_backend_plan(handle, causal_bottom_right, implementation):
     b, h_q, h_kv, s_kv, d = 2, 16, 4, 4096, 128
     q = torch.randn(b, h_q, 1, d, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(b, h_kv, s_kv, d, device="cuda", dtype=torch.bfloat16)
@@ -89,6 +89,7 @@ def _first_backend_plan(handle, causal_bottom_right):
         generate_stats=False,
         attn_scale=1 / math.sqrt(d),
         use_causal_mask_bottom_right=causal_bottom_right,
+        implementation=implementation,
     )
     o.set_output(True).set_dim([b, h_q, 1, d]).set_stride([h_q * d, d, d, 1])
     g.validate()
@@ -97,9 +98,14 @@ def _first_backend_plan(handle, causal_bottom_right):
     return next((g.get_plan_name_at_index(i) for i in range(len(g.plans)) if g.get_plan_name_at_index(i).startswith("eng")), None)
 
 
+# Both lowerings, pinned: AUTO resolves to one of them, so it alone would not catch a predicate missing from the other.
 @pytest.mark.L0
-def test_single_row_bottom_right_band_reaches_backend_as_unmasked(cudnn_handle):
-    unmasked = _first_backend_plan(cudnn_handle, False)
+@pytest.mark.parametrize("implementation", ["COMPOSITE", "UNIFIED"])
+def test_single_row_bottom_right_band_reaches_backend_as_unmasked(implementation, cudnn_handle):
+    if implementation == "UNIFIED" and cudnn.backend_version() < 91301:
+        pytest.skip("unified SDPA implementation requires cudnn 9.13.1 or higher")
+    impl = getattr(cudnn.attention_implementation, implementation)
+    unmasked = _first_backend_plan(cudnn_handle, False, impl)
     if unmasked is None:
         pytest.skip("no backend plan for single-row decode on this backend / GPU")
-    assert _first_backend_plan(cudnn_handle, True) == unmasked
+    assert _first_backend_plan(cudnn_handle, True, impl) == unmasked
