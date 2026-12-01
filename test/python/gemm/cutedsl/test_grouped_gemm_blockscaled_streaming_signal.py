@@ -114,7 +114,8 @@ def test_mxfp8_output_notify_consumer_reads_each_published_chunk(topology, clust
             launcher.launch(problem, (d, workspace), stream)
             consume(stream)
         torch.cuda.synchronize()
-        assert not late.any(), f"attempt {attempt}: {bs.missing_chunks(late)}"
+        missing = bs.missing_chunks(late)
+        assert not missing, f"attempt {attempt}: {missing}"
         bs.assert_same_bytes({"d": d[:rows]}, stock, f"attempt {attempt}")
         final = d.view(torch.int32).view(-1)
         early = torch.count_nonzero(copied[words.long()] != final[words.long()]).item()

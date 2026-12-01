@@ -286,7 +286,8 @@ def test_output_notify_consumer_reads_each_published_chunk(topology, clusters_be
             launcher.launch(problem, buffers, stream)
             consume(stream)
         torch.cuda.synchronize()
-        assert not late.any(), f"attempt {attempt}: {missing_chunks(late)}"
+        missing = missing_chunks(late)
+        assert not missing, f"attempt {attempt}: {missing}"
         assert_same_bytes(sig.outputs(problem, buffers), want, f"attempt {attempt}")
         final = buffers["d"].view(torch.int32).view(-1)
         early = torch.count_nonzero(copied[words.long()] != final[words.long()]).item()
