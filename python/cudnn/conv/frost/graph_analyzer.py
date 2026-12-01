@@ -97,6 +97,20 @@ class WgradGraph:
     epilogue_node: Optional[Node] = None
 
 
+@dataclass(frozen=True)
+class DgradGraph:
+    """The materialized dY, W, and dX tensors for a data-gradient graph."""
+
+    context: GraphContext
+    conv_node: Node
+    loss: Tensor
+    weight: Tensor
+    dx: Tensor
+    epilogue: str = "identity"
+    epilogue_attrs: tuple[tuple[str, float], ...] = ()
+    epilogue_node: Optional[Node] = None
+
+
 def analyze_wgrad(graph: pygraph) -> WgradGraph:
     """Match wgrad and an optional unary suffix without importing the kernel."""
     convs = [n for n in graph.nodes if n.node_type == NodeType.CONV_WGRAD]
@@ -121,6 +135,32 @@ def analyze_wgrad(graph: pygraph) -> WgradGraph:
     if any(t.is_virtual for t in (x, dy, output)):
         raise NotImplementedError("frost_conv_wgrad requires materialized X, dY and dW")
     return WgradGraph(graph.context, node, x, dy, output, mode, attrs, epi)
+
+
+def analyze_dgrad(graph: pygraph) -> DgradGraph:
+    """Match dgrad and an optional unary suffix without importing the kernel."""
+    convs = [n for n in graph.nodes if n.node_type == NodeType.CONV_DGRAD]
+    if len(convs) != 1:
+        raise NotImplementedError("frost_conv_dgrad requires one CONV_DGRAD node")
+    node = convs[0]
+    if set(node.inputs) != {"loss", "filter"} or set(node.outputs) != {"DX"}:
+        raise NotImplementedError("frost_conv_dgrad requires loss, filter, and DX ports")
+    dy, w, dx = node.inputs["loss"], node.inputs["filter"], node.outputs["DX"]
+    mode, attrs, epi = "identity", (), None
+    output = dx
+    if match := _match_pointwise_epilogue_node(graph, dx):
+        mode, attrs, epi, output = match
+        if len(epi.inputs) != 1 or len(epi.outputs) != 1:
+            raise NotImplementedError("frost_conv_dgrad requires a unary epilogue with one input and one output")
+        if not dx.is_virtual:
+            raise NotImplementedError("frost_conv_dgrad requires a virtual intermediate before its unary epilogue")
+        if tuple(dx.dim) != tuple(output.dim) or tuple(dx.stride) != tuple(output.stride):
+            raise NotImplementedError("frost_conv_dgrad epilogue must preserve dX shape and layout")
+    if any(n not in (node, epi) for n in graph.nodes):
+        raise NotImplementedError("frost_conv_dgrad supports only a unary epilogue")
+    if any(t.is_virtual for t in (dy, w, output)):
+        raise NotImplementedError("frost_conv_dgrad requires materialized dY, W and dX")
+    return DgradGraph(graph.context, node, dy, w, output, mode, attrs, epi)
 
 
 def _conv_operands(node: Node) -> tuple[Tensor, Tensor, Tensor]:
@@ -325,4 +365,14 @@ def analyze_fprop(graph: pygraph) -> FpropGraph:
     )
 
 
-__all__ = ["BlockScaleData", "FpropGraph", "OutputQuantizeData", "SUPPORTED_UNARY_EPILOGUES", "WgradGraph", "analyze_fprop", "analyze_wgrad"]
+__all__ = [
+    "BlockScaleData",
+    "DgradGraph",
+    "FpropGraph",
+    "OutputQuantizeData",
+    "SUPPORTED_UNARY_EPILOGUES",
+    "WgradGraph",
+    "analyze_dgrad",
+    "analyze_fprop",
+    "analyze_wgrad",
+]

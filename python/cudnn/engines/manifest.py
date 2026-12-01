@@ -47,6 +47,7 @@ from .engine_ids import (
     KDA_ID_BASE,
     FROST_CONV_FPROP_ID_BASE,
     FROST_CONV_WGRAD_ID_BASE,
+    FROST_CONV_DGRAD_ID_BASE,
     MAMBA2_ID_BASE,
 )
 
@@ -206,6 +207,7 @@ _ANCHOR_NODE_TO_FAMILY = {
     "MOE_GROUPED_MATMUL": "frost_gemm",
     "CONV_FPROP": "frost_conv_fprop",
     "CONV_WGRAD": "frost_conv_wgrad",
+    "CONV_DGRAD": "frost_conv_dgrad",
     "SDPA": "frost_sdpa_fwd",
     "SDPA_FP8": "frost_sdpa_fwd",
     "SDPA_MXFP8": "frost_sdpa_fwd",
@@ -483,6 +485,15 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         slots={"frost_conv_wgrad": EngineSlot(0, opt_in=True)},
         analyzer=("cudnn.conv.frost.wgrad_heuristics", "analyze_facts"),
         heuristics=("cudnn.conv.frost.wgrad_heuristics", "propose"),
+    ),
+    EngineFamily(
+        FROST_CONV_DGRAD_ID_BASE,
+        "frost_conv_dgrad",
+        "cudnn.conv.frost.dgrad_engine",
+        "FrostConvDgradEngines",
+        slots={"frost_conv_dgrad": EngineSlot(0, opt_in=True)},
+        analyzer=("cudnn.conv.frost.dgrad_heuristics", "analyze_facts"),
+        heuristics=("cudnn.conv.frost.dgrad_heuristics", "propose"),
     ),
     EngineFamily(
         FROST_NORM_FWD_ID_BASE,
