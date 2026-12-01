@@ -367,20 +367,14 @@ Mean regret against the faster provider on d256 / d512: 67-152 % (backend only) 
 1.03x warm or cold. The hold-out set was visible when the head-dim split was chosen; the KV-tile floor was fitted
 on the other sets.
 
-Paged decode / MTP (``_fp8_paged_decode``: dense Q over E4M3 page pools with per-request lengths, one row or s_q 2-16 under
-the bottom-right diagonal, no sink):
-  d512, GQA / MLA-absorbed, no window (native since #2374; 2026-11-10, 208-SM, cuDNN 9.30.0.2, 264 cases b 1-128, KV 1k-64k,
-    page 16 / 64, plus a 48-cell hold-out with uneven lengths): FROST 0.001-0.89 of the backend at s_q 2-16, and the backend has
-    no plan for one row -> LEAD; the hold-out never fell behind the default.
-  d64 / d128 / d256 (study f5h_paged_fp8kv_place_20261130, 2026-11-30, Rubin 204-SM 2300 W, cuDNN 9.30.0.17, the attention_inference
-    generation graph, CUDA-graph replay; 288 seeded train cells: groups 1-16, b 1-128, KV 1k-128k on and off the tile, s_q 1-16,
-    windows 512 / 4096, ragged batches, plus the 159 run-586 nightly rows the backend plans): d256 LEADs (0.13 of the backend,
-    worst 0.70, unpacked groups included); d64 LEADs where the row packs a GQA group whole (0.19, worst 0.66); d128 LEADs packed
-    at s_q > 1 up to ``SM107_FP8_PAGED_D128_MAX_UNITS`` (0.33, worst 0.89; a windowed ragged b 64 x 8 cell ran 1.41). MHA, unpacked
-    d64 / d128 groups (d128 up to 34x behind until they pack) and d128 S_q 1 (2-7x behind) keep the backend; MHA, unpacked d64
-    and windowed b 1 d128 S_q 1 won on a few cells no nightly row covers and did not get a constant. A fresh 108-cell holdout
-    (groups 1-16 at new head pairs) scored once: the changed cells ran 0.15 (d256, 29 cells, worst 0.79), 0.15 (d64, 8, worst 0.63)
-    and 0.24 (d128, 5, worst 0.37) of the backend; unpacked d64 there lost up to 1.15.
+Paged D512 decode / MTP (dense Q over E4M3 page pools with per-request lengths, native since #2374; GQA / MLA-absorbed,
+one mask-free row or s_q 2-16 under the bottom-right diagonal; 2026-11-10, 208-SM, cuDNN 9.30.0.2, 264 cases b 1-128,
+KV 1k-64k, page 16 / 64, plus a 48-cell hold-out with uneven lengths): FROST 0.001-0.89 of the backend at s_q 2-16,
+and the backend has no plan for one row -> LEAD; the hold-out never fell behind the default.
+
+Paged d64 / d128 / d256 decode / MTP (``_fp8_paged_decode``, study f5h_paged_fp8kv_place_20261130, numbers in the PR): d256
+LEADs; d64 LEADs where the row packs a GQA group whole; d128 LEADs packed at s_q > 1 up to ``SM107_FP8_PAGED_D128_MAX_UNITS``.
+MHA, unpacked d64 / d128 groups and d128 S_q 1 keep the backend.
 
 Dense d192 x 128 verify / MTP (mimo; study sm107_fp8_d192_decode_20261118, 2026-11-18, Rubin 2300 W, cuDNN 9.30.0.8, the
 attention_inference generation graph, mean of 100 cold launches; 1075 train cells: b 1-128, S_q 1-16, KV 2k-128k, groups 4-16, full
@@ -545,12 +539,8 @@ Mean regret against the faster provider: 45 / 55 % with the backend first -> 0.2
 E5M2) TRAIL until measured.
 
 SM120 per-tensor FP8 row, paged decode / MTP (``_fp8_paged_decode``: E4M3 page pools with a dense Q and E4M3 O, one row or
-s_q 2-16 under the bottom-right diagonal, a left window allowed, no sink): LEAD. Study f5h_paged_fp8kv_place_20261130
-(2026-11-30, RTX PRO 6000 Server 600 W, cuDNN 9.30.0.17, the attention_inference generation graph, CUDA-graph replay; 247 seeded
-train cells at d64 / d128, groups 1-16, b 1-128, KV 1k-128k on and off the tile, s_q 1-16, windows 512 / 4096, ragged batches, plus
-the 90 run-605 nightly rows): FROST 0.13 / 0.21 of the backend (d64 / d128 geomean), worst 0.83; a fresh 54-cell holdout
-(groups 1-16 at new head pairs) scored once ran 0.18 / 0.26, worst 0.65. The backend plans no s_q == 1 or d > 128 graph here,
-so FROST already ran those.
+s_q 2-16 under the bottom-right diagonal, a left window allowed, no sink): LEAD at d64 / d128 and every group (study
+f5h_paged_fp8kv_place_20261130, numbers in the PR). The backend plans no s_q == 1 or d > 128 graph here.
 
 SM120 per-tensor FP8 row with a sink (``_sm120_fp8_sink_leads``): measured 2026-11-07 on an RTX PRO 6000 and an
 RTX 5090, cuDNN 9.27.0.42, dense BSHD E4M3 Q/K/V/O with unit descales, Amax_O and a per-head sink, bottom-right causal
@@ -839,7 +829,7 @@ SM107_FP8_D128_MASKFREE_MAX_S_Q = 128  # mask-free chunk on the KV tile: 0.28-0.
 SM107_FP8_D192_GAP_MAX_GROUP = 16  # cc 10.7 FP8 dense d192 x 128 decode / verify: measured GQA groups 4-16
 SM107_FP8_D192_MIN_KV = 1024  # ... and caches from 1k (2k-128k grid, 1k-128k holdout)
 SM107_FP8_D192_SINK_MIN_TOKENS = 3208  # ... with a window and a sink: b * h_kv * keys per row; the b 1 rows (~11 us) lose
-SM107_FP8_PAGED_D128_MAX_UNITS = 362  # cc 10.7 FP8 paged d128 packed GQA s_q > 1 leads up to b * h_kv = 2^8.5 (256 win, 512 mixed)
+SM107_FP8_PAGED_D128_MAX_UNITS = 362  # cc 10.7 FP8 paged d128 packed GQA s_q > 1 leads up to this b * h_kv (2^8.5)
 SM120_FP8_SHORT_KV = 512  # cc 12.x per-tensor FP8 d128 prefill at or below this cache: 0.81-1.19 on 13-60 us launches
 SM120_FP8_MASKFREE_SHORT_KV = 1024  # ... mask-free at or below this cache: 0.93-1.16
 SM120_FP8_SINK_SHORT_WINDOW = 383  # cc 12.x FP8 d64 with a sink: a left window of at most this many keys (cuDNN length) ...
