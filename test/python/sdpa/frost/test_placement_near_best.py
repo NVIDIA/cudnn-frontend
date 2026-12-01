@@ -21,7 +21,7 @@ them; any choice at least that good passes, including fixing the gap.
 A FROST verdict is priced only while the default's first FROST plan is still ``plan``. A cell whose plan changed (an
 engine, split or tile refit) is stale: it is not priced, and more than ``STALE_BOUND`` of them fails the test. Regenerate
 the fixture with ``benchmark/placement_gen/near_best_cells.py`` (extract -> verdicts at each nightly's commit -> study ->
-freeze -> publish). The checked-in file holds only parts cleared for public timings; ``CUDNN_FE_PLACEMENT_CELLS`` (paths
+freeze -> publish). The checked-in file holds released parts only, with no model names; ``CUDNN_FE_PLACEMENT_CELLS`` (paths
 joined by ``os.pathsep``) adds the private cells of the other parts.
 """
 
