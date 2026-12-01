@@ -58,7 +58,6 @@ epilogues, release rendering) and test_frost_conv_wgrad_determinism.py (replay,
 CUDA-graph capture, no allocation and no host sync on the execute path).
 """
 
-from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Callable, Type
 
@@ -77,27 +76,39 @@ from cudnn.frost.device import build_target, device_context, shared_memory_per_b
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arrive_on_peer, release_zero
 from ..tile_config import ConvTileConfig
 from .epilogue import get_epilogue_op
-from .sm100_common import _EpiDatapath, _c_smem_swizzle, _mma_kind_for_dtype, _select_epi_datapath, _to_tensor_map_swizzle
+from .sm100_common import (
+    OperandLayout,
+    _BITS_PER_BYTE,
+    _EpiDatapath,
+    _MAX_AB_STAGES,
+    _MAX_SWIZZLE_BYTES,
+    _MIN_AB_STAGES,
+    _MIN_SWIZZLE_BYTES,
+    _MMA_INST_K_BYTES,
+    _NUM_C_STAGES,
+    _SMEM_ALIGNMENT,
+    _TF32_BITS,
+    _WIDE_SUBTILE_N,
+    _align_up,
+    _c_smem_swizzle,
+    _mma_kind_for_dtype,
+    _select_ab_stages,
+    _select_epi_datapath,
+    _select_wgrad_epi_datapath,
+    _smem_bytes,
+    _to_tensor_map_swizzle,
+)
 
 DEFAULT_CONFIG = ConvTileConfig(128, 128, 128, 1)
 
 # Hardware, layout, and swizzle constants
-_BITS_PER_BYTE = 8
-_TF32_BITS = 32
-_MIN_SWIZZLE_BYTES = 32
-_MAX_SWIZZLE_BYTES = 128
-_MMA_INST_K_BYTES = 32
 _SMEM_DESC_UNIT_BYTES = 16
 _TENSOR_ALIGN_BYTES = 16
 _TENSOR_ALIGN_BITS = _TENSOR_ALIGN_BYTES * _BITS_PER_BYTE
-_SMEM_ALIGNMENT = 1024
 _TMEM_COLS = 512
 
 # Pipeline stage counts, warp roles, and synchronization constants
-_MIN_AB_STAGES = 2
-_MAX_AB_STAGES = 6
 _NUM_ACC_STAGES = 2
-_NUM_C_STAGES = 2
 _WARP_SIZE = 32
 _ALLOCATOR_WARP_ID = 0
 _NUM_EPI_WARPS = 4
@@ -120,132 +131,7 @@ _STMATRIX_ALIGN_BYTES = 32
 _SWIZZLE_32B_MASK = 128
 _SWIZZLE_32B_SHIFT = 3
 _LDTM_CONTIGUOUS_CHANNELS = 32
-_WIDE_SUBTILE_N = 64
 _STORE_SWIZZLED_ALIGN_BYTES = 64
-
-
-@dataclass(frozen=True)
-class OperandLayout:
-    """A TMA box is (contiguous MN channels, reduction pixels), swizzled in bytes.
-
-    Both tcgen05 operands are MN-major (``a_major``/``b_major`` = 1), so a
-    pipeline stage is a stack of whole swizzle TMA boxes: each TMA box is
-    ``tma_box_channels`` channels by ``reduction`` pixels, laid out so that the
-    channel axis of every pixel row is one contiguous, swizzled run.
-    Channel counts that do not fill the last TMA box are padded up to it, which is
-    why ``stage_bytes`` can exceed ``channels * reduction * bits / 8``.
-
-    Every consumer of the TMA-box geometry -- the host TMA box, the SMEM stage
-    capacity, the tcgen05 SMEM descriptors and the per-MMA-issue descriptor
-    offsets -- reads this one object, so a change here cannot drift between
-    them.
-    """
-
-    channels: int  # MN extent of this operand's tile: K-out channels for dY, C-in for X
-    reduction: int  # reduction pixels per stage, i.e. the CTA K tile in elements
-    bits: int  # element width of the operand
-    minimum_tma_box_bytes: int = _MIN_SWIZZLE_BYTES  # floor for the swizzle width (X keeps 128 for alignment)
-
-    @property
-    def tma_box_bytes(self) -> int:
-        """Swizzle width of one TMA box: 128 B, unless a channel row is narrower."""
-        # TF32 must use the 32-byte-atomic 128 B swizzle; the 16-byte-atomic
-        # modes take the largest power of two that still spans a whole channel
-        # row, clamped to [minimum_tma_box_bytes, 128].
-        if self.bits == _TF32_BITS:
-            return _MAX_SWIZZLE_BYTES
-        channel_row_bytes = self.channels * self.bits // _BITS_PER_BYTE
-        floor_pow2_bytes = 1 << (channel_row_bytes.bit_length() - 1)
-        return min(_MAX_SWIZZLE_BYTES, max(self.minimum_tma_box_bytes, floor_pow2_bytes))
-
-    @property
-    def tma_box_channels(self) -> int:
-        """Channels in one TMA box: the width of one swizzled TMA-box row."""
-        return self.tma_box_bytes * _BITS_PER_BYTE // self.bits
-
-    @property
-    def tma_boxes(self) -> int:
-        """TMA boxes per stage; the last one is partially filled when channels do not divide."""
-        return (self.channels + self.tma_box_channels - 1) // self.tma_box_channels
-
-    @property
-    def tma_box_size(self) -> int:
-        """Bytes of one TMA box: ``tma_box_bytes`` per pixel row, ``reduction`` rows."""
-        return self.tma_box_bytes * self.reduction
-
-    @property
-    def stage_bytes(self) -> int:
-        """Bytes of one pipeline stage (a smem slot holding every TMA box)."""
-        return self.tma_boxes * self.tma_box_size
-
-    @property
-    def swizzle(self) -> cuda.TensorMapSwizzle:
-        """Tensor-map swizzle of the load box; matches ``descriptor_layout``."""
-        if self.bits == _TF32_BITS:
-            return cuda.TensorMapSwizzle.s128b_atom_32b
-        return {
-            32: cuda.TensorMapSwizzle.s32b,
-            64: cuda.TensorMapSwizzle.s64b,
-            128: cuda.TensorMapSwizzle.s128b,
-        }[self.tma_box_bytes]
-
-    @property
-    def descriptor_layout(self) -> prims.Tcgen05SmemSwizzle:
-        """The same swizzle as a tcgen05 SMEM-descriptor field."""
-        # TensorMapSwizzle is also an IntEnum, with different numeric values.
-        # Convert explicitly before build() can take its plain-integer branch.
-        return self.swizzle.to(prims.Tcgen05SmemSwizzle)
-
-    @property
-    def stride_bytes(self) -> int:
-        """Descriptor stride between neighbouring MN atom groups along the reduction axis."""
-        # TF32's 32B-atomic MN atom spans four pixels; the others span eight.
-        atom_pixels = 4 if self.bits == _TF32_BITS else 8
-        return atom_pixels * self.tma_box_bytes
-
-    @property
-    def instruction_bytes(self) -> int:
-        """Bytes one tcgen05 MMA issue consumes: a 32-byte K step over all TMA-box channels."""
-        return (_MMA_INST_K_BYTES * _BITS_PER_BYTE // self.bits) * self.tma_box_bytes
-
-
-def _align_up(value: int, alignment: int = _SMEM_ALIGNMENT) -> int:
-    return ((value + alignment - 1) // alignment) * alignment
-
-
-def _smem_bytes(
-    a_layout: OperandLayout,
-    b_layout: OperandLayout,
-    epi_datapath: _EpiDatapath,
-    c_dtype: Type[Numeric],
-    num_ab_stages: int,
-) -> int:
-    c_bytes = _NUM_C_STAGES * epi_datapath.c_tile_rows * epi_datapath.subtile_n * c_dtype.width // _BITS_PER_BYTE
-    return _SMEM_ALIGNMENT + _align_up(num_ab_stages * a_layout.stage_bytes) + _align_up(num_ab_stages * b_layout.stage_bytes) + _align_up(c_bytes)
-
-
-def _select_ab_stages(
-    a_layout: OperandLayout,
-    b_layout: OperandLayout,
-    epi_datapath: _EpiDatapath,
-    c_dtype: Type[Numeric],
-    smem_capacity_bytes: int,
-    stages: int | None = None,
-) -> int:
-    if stages is not None and (type(stages) is not int or stages not in range(_MIN_AB_STAGES, _MAX_AB_STAGES + 1)):
-        raise ValueError(f"frost_conv_wgrad: stages must be in [{_MIN_AB_STAGES}, {_MAX_AB_STAGES}], got {stages}")
-    cap = _MAX_AB_STAGES if stages is None else stages
-    for candidate in range(cap, _MIN_AB_STAGES - 1, -1):
-        if _smem_bytes(a_layout, b_layout, epi_datapath, c_dtype, candidate) <= smem_capacity_bytes:
-            return candidate
-    raise ValueError("frost_conv_wgrad: operand stages do not fit in shared memory")
-
-
-def _select_wgrad_epi_datapath(config: ConvTileConfig, output_dtype: Type[Numeric]) -> _EpiDatapath:
-    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs, output_dtype)
-    if epi_datapath.store_kind == "swizzled" and output_dtype.width <= 16 and config.cta_tile_n % (epi_datapath.warp_n_count * _WIDE_SUBTILE_N) == 0:
-        return replace(epi_datapath, subtile_n=_WIDE_SUBTILE_N, ldtm_repx=_WIDE_SUBTILE_N)
-    return epi_datapath
 
 
 def check_config(config: ConvTileConfig, output_dtype: Type[Numeric]) -> None:

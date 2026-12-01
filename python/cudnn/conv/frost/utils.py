@@ -55,6 +55,8 @@ def _input_channel_tile(dtype_name: str) -> int:
 
 def _tuple_param(node, name: str, default: Sequence[int]) -> tuple[int, ...]:
     value = node.params.get(name)
+    if value is None and name in ("pre_padding", "post_padding"):
+        value = node.params.get("padding")
     return tuple(default if value is None else value)
 
 
