@@ -134,7 +134,7 @@ WARM_CASES = [("quant", "n_chunk"), ("glu", "signal"), ("glu", "compact_signal")
 WARM_CASES += [("glu", "nvfp4_compact_signal")]
 
 
-@pytest.mark.L0
+@pytest.mark.L1
 @pytest.mark.parametrize("kind, variant", WARM_CASES, ids=case_ids(WARM_CASES))
 def test_claim_slot_release_warm_stress(kind, variant):
     """The claim slot each cluster broadcasts, and with the SF warp its tile_info slot, are released only after every

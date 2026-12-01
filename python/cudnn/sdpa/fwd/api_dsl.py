@@ -5871,7 +5871,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
     The tile knob names the template: a 128 x 128 tile the dedicated D128 template, which
     serves exact (128, 128) dense declarations outside ``config_sm90.NOT_SERVED`` and refuses
     the rest; a 64 x 64 tile the D512 body, which serves every head dim up to 512 and every
-    declared feature. With no tile pinned, an exact (128, 128) declaration D128 serves runs on
+    declared feature. The 64 x 64 tile also serves exact paged (576, 512) MLA decode as
+    specified by config_sm90.head_dims_mismatch. With no tile pinned, an exact (128, 128) declaration D128 serves runs on
     it and every other declaration on the D512 body. The choice is made once, in
     ``check_support``.
 
@@ -5986,7 +5987,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             pack_gqa=self.pack_gqa,
             paged=self.paged,
             split_kv=self.split_kv,
-            bias=self.bias_desc is not None,
+            bias_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
         )
         pool = tuple(
             flavor
@@ -6029,7 +6030,20 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         )
         for refused, feature in refusals:
             self._not_implemented_error_if(refused, f"SM90 SDPA does not support {feature}")
-        reason = _sm90_head_dims_mismatch(d_qk, d_v)
+        reason = _sm90_head_dims_mismatch(
+            d_qk,
+            d_v,
+            h_q=h_q,
+            h_kv=h_kv,
+            s_q=s_q,
+            page_size=self.paged_page_size,
+            thd=self.thd,
+            sink=self.has_sink,
+            bias=self.bias_desc is not None,
+            causal=self.is_causal,
+            bottom_right=self.causal_bottom_right,
+            windowed=self.window_size_left is not None or self.window_size_right not in (None, 0),
+        )
         self._not_implemented_error_if(reason is not None, reason)
         if self.bias_desc is not None:
             self._check_dtype(self.bias_desc, [torch.float32, self.q_desc.dtype], name="bias")
@@ -6151,7 +6165,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             sched = SCHED_NATURAL
         self.params = Sm90TemplateParams(
             dtype_qkv=DTYPE_BF16 if self.q_desc.dtype == torch.bfloat16 else DTYPE_FP16,
-            head_tile=next(width for width in (128, 256, 512) if max(d_qk, d_v) <= width),
+            head_tile=next(width for width in (128, 256, 512, 576) if max(d_qk, d_v) <= width),
             **band,
             thd_varlen=self.thd,
             has_lse=self.lse_desc is not None or self.split_kv > 1,
@@ -6207,7 +6221,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         claim = D128_CAUSAL_CLAIM
         if type(claim) is not int or claim not in (_SM90_D128_CLAIM_OFF, _SM90_D128_CLAIM_NATURAL):
             raise ValueError(f"api_dsl.D128_CAUSAL_CLAIM must be 0 or 1; got {claim!r}")
-        if claim and self.params.causal_walk and self.params.sched_policy == SCHED_NATURAL and _sm90_claim_binder_ready():
+        # A bias plan binds through the python dense frame, which has no workspace for the counter: it keeps the static
+        # record.
+        if claim and self.params.causal_walk and self.params.sched_policy == SCHED_NATURAL and self.bias_desc is None and _sm90_claim_binder_ready():
             # A causal persistent record of the walk's rule the route kept, in NATURAL order: past the gate its items go
             # out from the workspace counter instead (D128_CAUSAL_CLAIM); the counter numbers them itself, so the walk's
             # plan is not built.

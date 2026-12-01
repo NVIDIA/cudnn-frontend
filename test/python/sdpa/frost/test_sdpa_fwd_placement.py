@@ -603,11 +603,10 @@ def test_sm107_sink_decode_shard_stays_inside_its_configured_domain(monkeypatch,
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("group, expected", [(8, placement.LEAD), (16, placement.TRAIL)], ids=["gqa8", "gqa16"])
-def test_sm107_paged_packed_prefill_shard_keeps_its_measured_groups(group, expected):
-    """The paged packed-GQA prefill shard (Q 64-128, page 16, no sink) was timed on GQA 4 / 8; GQA16 now packs by default
-    on cc 10.7 paged THD (issue #1472's paged table) but the shard keeps the backend first there. An exact bf16 graph is
-    answered first by study sm107_thd_prefill_20261111, which leads both groups."""
+@pytest.mark.parametrize("group", [8, 16], ids=["gqa8", "gqa16"])
+def test_sm107_paged_packed_prefill_follows_its_study(group):
+    """Paged packed-GQA prefill on cc 10.7 (Q 128, page 16, no sink) is answered by study sm107_thd_prefill_20261111, which leads
+    both groups."""
     from types import SimpleNamespace
 
     from cudnn.sdpa import placement_table
@@ -629,7 +628,6 @@ def test_sm107_paged_packed_prefill_shard_keeps_its_measured_groups(group, expec
         device_cc=(10, 7),
         device_sm_count=216,
     )
-    assert placement._place_sm107_f16(spec.capabilities, facts) == expected
     assert placement.place(spec, facts) == placement.LEAD
     assert placement_table.matched_entry(spec.name, facts).study == "sm107_thd_prefill_20261111"
 
@@ -1126,7 +1124,8 @@ def test_sm107_paged_d256_mtp_rows_follow_the_generated_table(heads, s_q, b, s_k
 @pytest.mark.L0
 def test_sm107_dense_d128_chunks_lead_up_to_256_tiles():
     """Study sm107_dense_d128_chunk_tiles_20261117: Rubin dense bf16 d128 chunks from a 4k cache lead up to 256 launch tiles
-    (llama3.1 64/8 b 1 at S_q 512 ran the backend at 1.4-1.6x); past it, and for f16 or other widths past 128, the backend stays."""
+    (llama3.1 64/8 b 1 at S_q 512 ran the backend at 1.4-1.6x); past it, and for other widths past 128, the backend stays. f16 follows
+    bf16 (rubin_f16_prefill_20261127)."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(spec for spec in ENGINE_SPECS if spec.name == "sdpa_fwd_prefill_sm107")
@@ -1138,7 +1137,8 @@ def test_sm107_dense_d128_chunks_lead_up_to_256_tiles():
     assert place(h_q=32, h_kv=4, s_q=1024) == placement.LEAD  # 256 tiles
     assert place(s_q=1024) == placement.LEAD  # 512 tiles: group 8 packs whole (sm107_dense_d128_longkv_v2_20261118)
     assert place(h_q=56, s_q=1024) == placement.TRAIL  # 448 tiles: group 7 runs unpacked and keeps the cap
-    assert place(dtype=cudnn.data_type.HALF) == placement.TRAIL  # f16 keeps 128 tiles
+    assert place(dtype=cudnn.data_type.HALF) == placement.LEAD  # f16 follows bf16
+    assert place(dtype=cudnn.data_type.HALF, h_q=56, s_q=1024) == placement.TRAIL  # ... and keeps the unpacked cap
     assert place(h_q=32, h_kv=4) == placement.LEAD  # 128 tiles, every width
     assert place(b=2, h_q=56, h_kv=8, s_q=192, s_kv=16384) == placement.TRAIL  # 224 tiles below S_q 256: the edge supplement lost 1.37x
 
@@ -1148,7 +1148,8 @@ def test_sm107_dense_d128_chunks_lead_up_to_256_tiles():
 def test_sm107_dense_d256_long_cache_chunks_lead_past_the_tile_cap(s_kv):
     """Study sm107_dense_d256_longkv_20261117: Rubin bf16 dense d256 GQA causal chunks past the 128-tile cap lead from a 32k cache (qwen3.5
     32/2 at b 1, S_q 1024 over 128k ran the backend at 2.3-2.95x). Study rubin_dense_thd_prefill_20261127 extends the lead to any d256
-    chunk over a cache of at least 8 x S_q (shorter S_q and MHA included); wider chunks and f16 keep the tile cap."""
+    chunk over a cache of at least 8 x S_q (shorter S_q and MHA included); wider chunks keep the tile cap. f16 follows bf16
+    (rubin_f16_prefill_20261127)."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(spec for spec in ENGINE_SPECS if spec.name == "sdpa_fwd_prefill_sm107")
@@ -1162,7 +1163,8 @@ def test_sm107_dense_d256_long_cache_chunks_lead_past_the_tile_cap(s_kv):
     assert place(s_kv=16384 + s_kv % 2) == placement.LEAD  # below the 32k floor, but 16 x S_q (rubin_dense_thd_prefill_20261127)
     assert place(s_q=192, b=8, s_kv=65536 + s_kv % 2) == placement.LEAD  # below S_q 256, likewise
     assert place(h_kv=32, s_kv=65536 + s_kv % 2) == placement.LEAD  # MHA, likewise
-    assert place(dtype=cudnn.data_type.HALF) == placement.TRAIL
+    assert place(dtype=cudnn.data_type.HALF) == placement.LEAD  # f16 follows bf16
+    assert place(dtype=cudnn.data_type.HALF, s_kv=4096 + s_kv % 2) == placement.TRAIL  # ... and keeps its tile cap
 
 
 @pytest.mark.L0
@@ -1192,7 +1194,7 @@ def test_sm107_dense_d128_whole_pack_chunks_lead_to_512_tiles(s_kv):
     """Study sm107_dense_d128_longkv_v2_20261118: Rubin bf16 dense d128 GQA causal chunks whose group the row packs whole lead up to 512
     launch tiles from an 8k cache (llama3.1 chunks at b 1 over 8k-128k ran the backend at 1.12-1.52x); groups the row runs unpacked keep
     the 256-tile cap (they lost up to 2.0x past it). Past the cap, a chunk the row splits over KV is the split class's
-    (dense_d128_split_key_bw_20261123), which leads."""
+    (dense_d128_split_key_bw_20261123), which leads. f16 follows bf16 (rubin_f16_prefill_20261127)."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -1209,7 +1211,8 @@ def test_sm107_dense_d128_whole_pack_chunks_lead_to_512_tiles(s_kv):
     assert placement.place(spec, split) == placement.LEAD
     assert place(h_q=48) == placement.TRAIL  # group 6 runs unpacked: 384 tiles past the 256-tile cap
     assert place(s_kv=4096 + s_kv % 2, s_q=1024) == placement.TRAIL  # below the cache floor
-    assert place(dtype=cudnn.data_type.HALF) == placement.TRAIL
+    assert place(dtype=cudnn.data_type.HALF) == placement.LEAD  # f16 follows bf16
+    assert place(dtype=cudnn.data_type.HALF, h_q=48) == placement.TRAIL  # ... unpacked groups included
 
 
 @pytest.mark.L0
@@ -1450,9 +1453,9 @@ def _sm107_paged_facts(**over):
 
 @pytest.mark.L0
 def test_sm107_paged_gqa_prefill_leads_inside_its_box():
-    """Rubin paged bf16 d128 GQA 4/8/16 prefill chunks (exact or bounded) and full squares lead; MHA, group 2,
+    """Rubin paged bf16 / f16 d128 GQA 4/8/16 prefill chunks (exact or bounded) and full squares lead; MHA, group 2,
     short queries and out-of-box batches keep the backend. The box is the hand rule; an exact graph is answered first by
-    study sm107_thd_prefill_20261111, so the box below is read through the row's hand rules."""
+    study sm107_thd_prefill_20261111, so the box below is read through the row's hand rules. f16 follows bf16 (rubin_f16_prefill_20261127)."""
     from cudnn.sdpa import placement_table
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -1480,7 +1483,8 @@ def test_sm107_paged_gqa_prefill_leads_inside_its_box():
     assert placement._sm107_paged_gqa_prefill(_sm107_paged_facts(h_q=32, h_kv=8, shape_overrides=True))  # bounded GQA4
     assert place(h_q=32, h_kv=16, shape_overrides=True) == placement.TRAIL  # bounded group 2
     assert place(b=placement.SM107_PAGED_GQA_MAX_B + 1, max_total_seq_len_q=5 * 864) == placement.TRAIL
-    assert place(dtype=cudnn.data_type.HALF) == placement.TRAIL
+    assert place(dtype=cudnn.data_type.HALF) == placement.LEAD  # f16 follows bf16
+    assert place(dtype=cudnn.data_type.HALF, h_q=32, h_kv=16, shape_overrides=True) == placement.TRAIL  # ... outside the box too
     assert not placement._sm107_paged_gqa_prefill(_sm107_paged_facts(s_kv=65536))  # the box ends at 32768 ...
     assert place(s_kv=65536) == placement.LEAD  # ... and the split leads past it (paged_thd_long_kv_split_rubin_v2_20261127)
     assert place(s_kv=131073) == placement.TRAIL
@@ -1519,7 +1523,7 @@ def test_sm100_paged_mixed_full_squares_lead(cc, sms):
 def test_sm107_dense_chunks_lead_at_any_launch_size():
     """Study rubin_dense_thd_prefill_20261127: Rubin dense bf16 causal bottom-right chunks lead past the 128-tile cap at d64, at d128 GQA
     within one Q tile and at d256 over a cache of at least 8 x S_q (FROST 0.03-0.89 of the backend there). Longer d128 chunks, d128 MHA
-    and d256 chunks near the square keep the tile cap; the box bounds the rest."""
+    and d256 chunks near the square keep the tile cap; the box bounds the rest. f16 follows bf16 (rubin_f16_prefill_20261127)."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107")
@@ -1537,12 +1541,13 @@ def test_sm107_dense_chunks_lead_at_any_launch_size():
     assert not rule(**d128, b=64, h_q=16, h_kv=16, s_q=128, s_kv=2048)  # d128 MHA
     assert rule(**d256, b=16, h_q=64, h_kv=8, s_q=256, s_kv=8 * 256)
     assert not rule(**d256, b=16, h_q=64, h_kv=8, s_q=1024, s_kv=2048)  # near the square: 1.20 of the backend
+    assert rule(**d64, b=16, h_q=64, h_kv=64, s_q=128, s_kv=16384, dtype=cudnn.data_type.HALF)  # f16 follows bf16
     for over in (
         dict(thd=True),
         dict(has_paged_kv=True),
         dict(has_sink=True),
         dict(window_left=127),
-        dict(dtype=cudnn.data_type.HALF),
+        dict(dtype=cudnn.data_type.FP8_E4M3),
         dict(device_cc=(10, 0), device_sm_count=148),
         dict(bottom_right=False),
         dict(s_q=16384),  # S_q == S_kv
@@ -1699,6 +1704,8 @@ def test_sm107_paged_unpacked_cga_tile_keys_apart(monkeypatch):
                 assert pt.class_key(spec.name, x)[4] == ("prefill_cga_tile" if one_wave else "prefill_cga_tile_waves"), (h_q, s_kv, b)
                 assert pt.matched_entry(spec.name, x).study == study
                 assert placement.place(spec, x) == (placement.LEAD if one_wave else placement.TRAIL), (h_q, s_kv, b)
+                x16 = f(b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, s_q=hi - 61, max_total_seq_len_q=b * (hi - 61), dtype=cudnn.data_type.HALF)
+                assert placement.place(spec, x16) == placement.place(spec, x), (h_q, s_kv, b)  # f16 borrows (DTYPE_TRANSFERS)
     assert pt.class_key(spec.name, f(s_q=lo, max_total_seq_len_q=lo))[4] == "prefill_one_q_tile"
     assert pt.class_key(spec.name, f(s_q=lo + 1, max_total_seq_len_q=lo + 1))[4] == "prefill_cga_tile"
     assert pt.class_key(spec.name, f(s_q=hi + 1, max_total_seq_len_q=hi + 1))[4] == "prefill"
@@ -1731,6 +1738,8 @@ def test_sm107_paged_unpacked_one_q_tile_keys_apart(monkeypatch):
                 assert pt.class_key(spec.name, x)[4] == "prefill_one_q_tile", (h_q, s_kv, b)
                 assert pt.matched_entry(spec.name, x).study == "rubin_paged_unpacked_waves_20261128"
                 assert placement.place(spec, x) == placement.LEAD, (h_q, s_kv, b)
+                x16 = f(b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, max_total_seq_len_q=b * q, dtype=cudnn.data_type.HALF)
+                assert pt.matched_entry(spec.name, x16).study == "rubin_paged_unpacked_waves_20261128"  # f16 borrows
     assert pt.class_key(spec.name, f(s_q=pt.SM107_PAGED_UNPACKED_SHORT_MAX_S_Q + 1, max_total_seq_len_q=8 * 65))[4] == "prefill_one_q_tile"
     assert pt.class_key(spec.name, f(h_q=32, h_kv=8))[4] == "prefill"  # the row packs group 4
 
@@ -1759,6 +1768,8 @@ def test_sm107_paged_unpacked_short_q_keys_apart(monkeypatch):
             assert pt.class_key(spec.name, f(h_q=h_q, h_kv=h_kv, s_kv=s_kv))[4] == "prefill_short_q"
             short_gqa = h_q != h_kv and s_kv <= kv  # GQA over a short cache keeps rubin_paged_unpacked_bands_20261128's entries
             assert pt.matched_entry(spec.name, f(h_q=h_q, h_kv=h_kv, s_kv=s_kv)).study == ("rubin_paged_unpacked_bands_20261128" if short_gqa else study)
+            x16 = f(h_q=h_q, h_kv=h_kv, s_kv=s_kv, dtype=cudnn.data_type.HALF)  # f16 borrows (DTYPE_TRANSFERS)
+            assert pt.matched_entry(spec.name, x16).study == pt.matched_entry(spec.name, f(h_q=h_q, h_kv=h_kv, s_kv=s_kv)).study
             assert heuristics._knob_sets(spec, f(h_q=h_q, h_kv=h_kv, s_kv=s_kv))[0].cga == pt.PAGED_UNPACKED_CLUSTER_CTAS
     # S_q 48 stays off the split chooser over any cache, so the launch sweeps reach b 1
     sweeps = [(24, 8, s_kv, "prefill_short_q") for s_kv in (kv, kv - 127)] + [(32, 32, s_kv, "prefill_short_q") for s_kv in (kv, kv - 127)]
@@ -2233,6 +2244,54 @@ def test_sm90_d128_declined_graphs_trail(monkeypatch, over, want):
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm90_f16_three_wg")
     shape = dict(b=8, d_qk=128, d_v=128, dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0), device_sm_count=132, causal=True, bottom_right=True)
     assert placement.place(spec, _facts(**{**shape, **over})) == want
+
+
+_SM90_BIAS = dict(
+    b=4,
+    h_q=16,
+    h_kv=16,
+    s_q=1024,
+    s_kv=1024,
+    d_qk=128,
+    d_v=128,
+    dtype=cudnn.data_type.BFLOAT16,
+    causal=False,
+    bottom_right=False,
+    device_cc=(9, 0),
+    device_sm_count=132,
+    has_bias=True,
+    bias_dtype=cudnn.data_type.BFLOAT16,
+)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "over, want",
+    [
+        pytest.param({}, placement.LEAD, id="d128-mha"),
+        pytest.param(dict(h_q=32, h_kv=8, causal=True, bottom_right=True), placement.LEAD, id="d128-gqa-causal"),
+        pytest.param(dict(s_q=32, s_kv=32), placement.LEAD, id="d128-sq32"),
+        pytest.param(dict(s_q=512, s_kv=2048), placement.LEAD, id="d128-cross"),
+        pytest.param(dict(dtype=cudnn.data_type.HALF, bias_dtype=cudnn.data_type.HALF), placement.LEAD, id="d128-f16"),
+        pytest.param(dict(d_qk=256, d_v=256, h_q=32, h_kv=8, causal=True, bottom_right=True), placement.LEAD, id="d256-gqa-causal"),
+        pytest.param(dict(s_q=16, s_kv=16), placement.TRAIL, id="below-sq32"),
+        pytest.param(dict(bias_dtype=cudnn.data_type.FLOAT), placement.TRAIL, id="fp32-bias"),
+        pytest.param(dict(s_q=512, s_kv=2048, causal=True), placement.TRAIL, id="causal-off-square"),
+        pytest.param(dict(causal=True, bottom_right=True, window_left=256), placement.TRAIL, id="window"),
+        pytest.param(dict(has_sink=True), placement.TRAIL, id="sink"),
+        pytest.param(dict(has_dropout=True), placement.TRAIL, id="dropout"),
+        pytest.param(dict(d_qk=192, d_v=128), placement.TRAIL, id="d192x128"),
+        pytest.param(dict(has_bias=False, bias_dtype=None, s_q=128, s_kv=8192), placement.TRAIL, id="bias-free-hand-rule"),
+    ],
+)
+def test_sm90_bias_follows_its_study(over, want):
+    """Study sm90_bias_fwd_20261123 (module docstring): a dense exact d128 / d256 graph with a bias in the Q/K/V dtype, unmasked or
+    causal on a square, leads from SM90_BIAS_MIN_S_Q query rows; every graph outside that measured domain keeps the rules it had
+    (the backend first for a biased d128 / d256 graph). Default placement: the FROST flag unset (Rule S12)."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm90_f16_three_wg")
+    assert placement.place(spec, _facts(**{**_SM90_BIAS, **over})) == want
 
 
 @pytest.mark.L0

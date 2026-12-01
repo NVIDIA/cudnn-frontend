@@ -10,9 +10,9 @@ consumes the forward activations (`Q/K/V/O`), the loss gradient `dO` and the for
 produces `dQ/dK/dV`.
 
 The engine (`sdpa_bwd_sm90`, see `cudnn.sdpa.bwd.engines`) serves single-node `sdpa_backward()` graphs
-built with `cudnn.pygraph`. It is an opt-in row: set `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1` to offer it
-(ranked first), then let the default dispatch take it or select it from the ranked plan list
-(`graph.plans` / `graph.select_plan(i)`). The standalone adapter is
+built with `cudnn.pygraph`. It is offered by default and ranked after the backend's plans, so the default dispatch takes it
+only when no backend plan builds; set `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1` to rank it first, or
+select it from the ranked plan list (`graph.plans` / `graph.select_plan(i)`). The standalone adapter is
 `cudnn.sdpa.bwd.api_dsl_sm90.SdpaBwdDslSm90`.
 
 The kernel lives in `python/cudnn/sdpa/bwd/kernels/sm90/bprop_f16.py`; the pointer entry that chains
