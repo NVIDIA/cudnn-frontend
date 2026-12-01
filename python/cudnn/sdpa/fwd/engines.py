@@ -1914,6 +1914,26 @@ def _bias_arm_decline(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
     return None
 
 
+def sm90_wide_head_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
+    """Why the SM90 row declines a graph past D 512 (exact paged MLA decode only, config_sm90.head_dims_mismatch), or None."""
+    from cudnn.sdpa.fwd.config_sm90 import head_dims_mismatch
+
+    return head_dims_mismatch(
+        facts.d_qk,
+        facts.d_v,
+        h_q=facts.h_q,
+        h_kv=facts.h_kv,
+        s_q=facts.s_q,
+        page_size=facts.page_size if facts.has_paged_kv else 0,
+        thd=facts.thd,
+        sink=facts.has_sink,
+        bias=facts.has_bias,
+        causal=facts.causal,
+        bottom_right=facts.bottom_right,
+        windowed=facts.window_left is not None or facts.right_band_widening,
+    )
+
+
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> Optional[str]:
     """First reason this engine is not a candidate for these facts and tuning
     knobs, or ``None`` when lowering should perform the final feasibility check.
@@ -2057,22 +2077,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if why is not None:
             return why
     if capabilities.sm_lo == 90 and facts.d_qk > 512:
-        from cudnn.sdpa.fwd.config_sm90 import head_dims_mismatch
-
-        reason = head_dims_mismatch(
-            facts.d_qk,
-            facts.d_v,
-            h_q=facts.h_q,
-            h_kv=facts.h_kv,
-            s_q=facts.s_q,
-            page_size=facts.page_size if facts.has_paged_kv else 0,
-            thd=facts.thd,
-            sink=facts.has_sink,
-            bias=facts.has_bias,
-            causal=facts.causal,
-            bottom_right=facts.bottom_right,
-            windowed=facts.window_left is not None or facts.right_band_widening,
-        )
+        reason = sm90_wide_head_mismatch(facts)
         if reason is not None:
             return reason
     if capabilities.sm_lo == 90 and facts.has_paged_kv:
@@ -4525,7 +4530,7 @@ def _sm107_small_fp8_specs():
     swap = replace(
         base,
         implementation=_sm107_swap_fp8_owner.NAME,
-        d_shapes=d128,
+        d_shapes=shapes,
         paged_kv=False,
         paged_d_shapes=frozenset(),
         thd=False,
@@ -6106,7 +6111,7 @@ def _sm90_specs():
                 cu_seq_len=False,
                 right_band_widening=False,
                 swa=False,
-                padded=False,
+                padded=owner is _sm90_d128_owner,
                 paged_kv=False,
                 sink=False,
                 # The dedicated D128 body stages a bias tile in the Q/K/V dtype only; an FP32 bias keeps engine 20540.

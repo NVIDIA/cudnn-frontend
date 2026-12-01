@@ -2770,17 +2770,21 @@ def _sm100_d192_fp8_spec() -> EngineSpec:
 
 def _d512_quantized_declaration_mismatch(facts, version):
     from .d128_contract import validate_accumulation_scale, validate_dense_bounds
-    from .d512_fp8_contract import environment_error, launch_error
+    from .d512_fp8_contract import environment_error, fp8_format_error, launch_error
 
     error = environment_error(facts.device_cc, version)
     if error is not None:
         return error
+    if not facts.is_mxfp8:
+        error = fp8_format_error(facts.device_cc, facts.d_qk, cudnn.data_type.FP8_E5M2 in (facts.dtype, facts.dtype_o))
+        if error is not None:
+            return error
     try:
         validate_dense_bounds(facts.b, facts.h_q, facts.s_q, facts.s_kv, facts.window_left)
-        validate_accumulation_scale(512**-0.5 if facts.scale is None else facts.scale)
+        validate_accumulation_scale(facts.d_qk**-0.5 if facts.scale is None else facts.scale)
     except ValueError as error:
         return str(error)
-    return launch_error(facts.b, facts.h_q, facts.h_kv, facts.s_q, facts.s_kv)
+    return launch_error(facts.b, facts.h_q, facts.h_kv, facts.s_q, facts.s_kv, facts.d_qk)
 
 
 def _d512_fp8_spec() -> EngineSpec:
@@ -2793,11 +2797,11 @@ def _d512_fp8_spec() -> EngineSpec:
             implementation=contract.NAME,
             sm_lo=100,
             sm_hi=107,
-            d=frozenset({512}),
+            d=frozenset({256, 512}),
             declaration_check=_d512_quantized_declaration_mismatch,
-            dtypes=frozenset({cudnn.data_type.FP8_E4M3}),
+            dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
             is_fp8=True,
-            out_dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
+            out_dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
             amax_dgrad=True,
             causal=True,
             swa=True,

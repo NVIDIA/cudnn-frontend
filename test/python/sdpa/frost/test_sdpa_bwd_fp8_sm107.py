@@ -655,7 +655,8 @@ def _view_bhsd(x_bshd):
 
 
 class _Fp8Run:
-    def __init__(self, outs, amax, refs, ref_amax, ref_bwd, operands, flip_units, keys, descales, grad_dtype):
+    def __init__(self, outs, amax, refs, ref_amax, ref_bwd, operands, flip_units, keys, descales, grad_dtype, input_dtype=_T_E4M3):
+        self.input_dtype = input_dtype
         self.outs, self.amax, self.refs, self.ref_amax = outs, amax, refs, ref_amax
         self.ref_bwd, self.operands, self.flip_units, self.keys, self.descales, self.grad_dtype = ref_bwd, operands, flip_units, keys, descales, grad_dtype
 
@@ -676,7 +677,7 @@ class _Fp8Run:
                 operand=self.operands[name],
                 flip_unit=self.flip_units[name],
                 intermediates=lambda selection: self.ref_bwd(return_intermediates=selection)[8],
-                fp8_dtype=_T_E4M3,
+                fp8_dtype=self.input_dtype,
                 out_dtype=self.grad_dtype,
             )
         for name in ("dQ", "dK", "dV"):
@@ -714,6 +715,7 @@ def _run_fp8(
     d_v=None,
     record=None,
     pin=True,
+    input_dtype=_T_E4M3,
     deterministic=False,
 ):
     """Quantize unit-normal operands per tensor, run the oracle (forward for O / Stats, then backward with the oracle's
@@ -729,6 +731,8 @@ def _run_fp8(
     from sdpa.helpers import get_fp8_descale_factor, get_fp8_scale_factor
     from sdpa.ref_cache import cached_reference  # a node-local DISK cache of oracle outputs; off unless CUDNN_TEST_REF_CACHE names a dir
 
+    from cudnn.datatypes import torch_to_cudnn_data_type
+
     hkv = hq if hkv is None else hkv
     d_v = _D if d_v is None else d_v
     dev = "cuda"
@@ -738,8 +742,8 @@ def _run_fp8(
         return torch.randn(bb, s, h, d, generator=gen).to(dev)
 
     def quant(x):
-        scale = get_fp8_scale_factor(x.abs().max().item(), _T_E4M3)
-        return (x * scale).to(_T_E4M3), 1.0 / scale
+        scale = get_fp8_scale_factor(x.abs().max().item(), input_dtype)
+        return (x * scale).to(input_dtype), 1.0 / scale
 
     q32, do32, k32, v32 = draw(b, sq, hq), draw(b, sq, hq, d_v), draw(b, skv, hkv), draw(b, skv, hkv, d_v)
     q8, q_ds = quant(q32)
@@ -747,32 +751,34 @@ def _run_fp8(
     v8, v_ds = quant(v32)
     do8, do_ds = quant(do32)
     scale = 1.0 / math.sqrt(_D) if attn_scale is None else float(attn_scale)
-    s_scale = get_fp8_scale_factor(1.0, _T_E4M3)  # P <= 1
+    s_scale = get_fp8_scale_factor(1.0, input_dtype)  # P <= 1
     s_descale = 1.0 / s_scale
     right = 0 if causal else None
     align = (cudnn.diagonal_alignment.BOTTOM_RIGHT if bottom_right else cudnn.diagonal_alignment.TOP_LEFT) if causal else None
     # Everything the oracles depend on that this module's content does not pin: the operands are drawn from `seed` on the CPU
-    # generator and quantized per tensor by the two helpers above, `_D` is the row's head dim, `_T_E4M3` the operand dtype.  The
+    # generator and quantized per tensor by the two helpers above, `_D` is the row's head dim, `input_dtype` the operand dtype.  The
     # RECIPE itself -- this function: the draw order, the quantization call sites, `ref_bwd` -- reaches the disk key as the content
     # of this WHOLE module (sdpa/ref_cache.py hashes the file the oracle callable is defined in and every test-tree file on the call
     # stack at the call), so an edit here is a miss; `quant` scales through sdpa/helpers.py, a listed reference source.
     fwd_key = ("fwd", b, hq, hkv, sq, skv, causal, bottom_right, left, seed, scale)
     _KEY_NAMES = ("b", "hq", "hkv", "sq", "skv", "causal", "bottom_right", "left", "seed", "scale")
-    _disk_key_common = dict(d=_D, in_dtype=str(_T_E4M3)) if d_v == _D else dict(d=_D, d_v=d_v, in_dtype=str(_T_E4M3))
+    _disk_key_common = dict(d=_D, in_dtype=str(input_dtype)) if d_v == _D else dict(d=_D, d_v=d_v, in_dtype=str(input_dtype))
 
     def _fwd_oracle():
-        return compute_ref(q8, k8, v8, scale, q_ds, k_ds, v_ds, s_scale, s_descale, _T_E4M3, _T_E4M3, left_bound=left, right_bound=right, diag_align=align)
+        return compute_ref(
+            q8, k8, v8, scale, q_ds, k_ds, v_ds, s_scale, s_descale, input_dtype, input_dtype, left_bound=left, right_bound=right, diag_align=align
+        )
 
     o8, stats, o_amax = _oracle_memo(
-        fwd_key,
-        lambda: cached_reference("fp8_row_fwd", dict(zip(_KEY_NAMES, fwd_key[1:]), recipe="compute_ref e4m3 P, e4m3 O", **_disk_key_common), _fwd_oracle),
+        (fwd_key, _D, d_v, input_dtype),
+        lambda: cached_reference("fp8_row_fwd", dict(zip(_KEY_NAMES, fwd_key[1:]), recipe="compute_ref quantized P and O", **_disk_key_common), _fwd_oracle),
     )
     # compute_ref hands O back as a [B, S, H, D]-SHAPED VIEW over B,H,S,D-contiguous memory (its strides are BHSD).  The
     # graph declares O with BSHD strides, so without this the kernel reads O scrambled -> delta wrong on ~all rows (max
     # 5.1 at B1 H2 S512) -> dS off by attn_scale * P * ddelta -> ~4 dQ elements past atol and amax_dP 5.6 % high, while
     # dV (no delta) stays bitwise.  q8 / k8 / v8 / do8 come from `draw(...).to(...)` and are contiguous already.
     o8 = o8.contiguous()
-    o_ds = get_fp8_descale_factor(o_amax, _T_E4M3)
+    o_ds = get_fp8_descale_factor(o_amax, input_dtype)
 
     ds_knob = _ds_dtype_code()
 
@@ -783,7 +789,7 @@ def _run_fp8(
         if quantize_ds is None:
             quantize_ds = ds_knob == DTYPE_E4M3
         return compute_ref_backward(
-            q8, k8, v8, o8, do8, scale, q_ds, k_ds, v_ds, s_scale, s_descale, _T_E4M3, o_ds, do_ds, grad_dtype,
+            q8, k8, v8, o8, do8, scale, q_ds, k_ds, v_ds, s_scale, s_descale, input_dtype, o_ds, do_ds, grad_dtype,
             left_bound=left, right_bound=right, diag_align=align, stats=stats, return_intermediates=return_intermediates,
             quantize_ds=quantize_ds, quantize_grads=quantize_grads,
         )  # fmt: skip
@@ -795,12 +801,12 @@ def _run_fp8(
         return (dq32, dk32, dv32, dp_amax, dq_amax, dk_amax, dv_amax, inter["ds_scaled"].abs().max().item())
 
     dq32, dk32, dv32, dp_amax, dq_amax, dk_amax, dv_amax, ds_scaled_max = _oracle_memo(
-        bwd_key,
+        (bwd_key, _D, d_v, input_dtype),
         lambda: cached_reference(
             "fp8_row_bwd", dict(zip(_KEY_NAMES + ("e4m3_ds",), bwd_key[1:]), recipe="compute_ref_backward fp32 grads", **_disk_key_common), _bwd_oracle
         ),
     )
-    dp_scale = get_fp8_scale_factor(dp_amax, _T_E4M3)
+    dp_scale = get_fp8_scale_factor(dp_amax, input_dtype)
     ds_amax = ds_scaled_max / dp_scale  # the fp32 dS the contract's amax_dP reduces
     grad_scale = {n: get_fp8_scale_factor(a, grad_dtype) for n, a in (("dQ", dq_amax), ("dK", dk_amax), ("dV", dv_amax))}
     # the reference's own quantize_grads=True cast, applied here per gradient dtype: (grad * get_fp8_scale_factor(amax, torch_otype)).to(torch_otype)
@@ -819,7 +825,7 @@ def _run_fp8(
         scale_dV=grad_scale["dV"],
         scale_dP=dp_scale,
     )
-    cudnn_grad = {_T_E4M3: _FP8, torch.bfloat16: _BF16, torch.float16: cudnn.data_type.HALF}[grad_dtype]
+    cudnn_grad = torch_to_cudnn_data_type(grad_dtype)
     g, ts = _graph_and_ports(
         b,
         hq,
@@ -832,9 +838,10 @@ def _run_fp8(
         bottom_right=bottom_right,
         left_bound=left,
         grad_dtypes=(cudnn_grad,) * 3,
+        fp8=torch_to_cudnn_data_type(input_dtype),
+        deterministic=deterministic,
         scale=scale,
         request_amax=request_amax,
-        deterministic=deterministic,
     )
     g.validate()
     g.build_operation_graph()
@@ -885,6 +892,7 @@ def _run_fp8(
         keys=dict(dQ=skv, dK=sq, dV=sq),
         descales={n: 1.0 / s for n, s in grad_scale.items()},
         grad_dtype=grad_dtype,
+        input_dtype=input_dtype,
     )
     # The live graph state, for the prepared-launch pins (re-execute, replay, standalone twin).
     run.graph, run.ts, run.pack, run.workspace, run.outs_t, run.amax_t, run.scale = g, ts, pack, ws, outs_t, amax_t, scale
