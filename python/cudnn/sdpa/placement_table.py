@@ -731,6 +731,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm90_d128_h100_refit_20261114",
                 "sm90_d192x128_dense_sink_verify_v2_20261118",
                 "sm90_d192x128_verify_20261118",
+                "sm90_d64_decode_pack_split_20261201",
                 "sm90_decode_20261112",
                 "sm90_decode_gaps_20261117",
                 "sm90_dense_d256_chunk_v2_20261117",
@@ -2601,21 +2602,9 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa_partial", True): Entry(
         "le", 4.5, "sm90_paged_window_q1_v2_20261121", "tiles"
     ),
-    # study sm90_d64_decode_pack_split_20261201: SM90 d64 GQA decode and MTP (dense and paged, sinks, windows) on the packed / split plans
-    # of the three-WG body. Replaces the d64 entries of sm90_d64_sink_mtp_20261118, sm90_d64_sink_mtp_longkv_20261128 and
-    # sm90_paged_window_mtp_gaps_20261121.
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "causal_br", False, "gqa", False): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "causal_br", False, "gqa", True): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "causal_br", False, "gqa_unpacked", False): Entry(
-        "ge", 10.377, "sm90_d64_decode_pack_split_20261201", "rows"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "causal_br", False, "gqa_unpacked", True): Entry(
-        "ge", 4.5, "sm90_d64_decode_pack_split_20261201", "tiles"
-    ),
+    # study sm90_d64_decode_pack_split_20261201: SM90 d64 GQA decode and MTP on the packed / split plans of the three-WG body, paged
+    # (S_q > 1) or with a sink, classes with >= 8 train cells over both sides of the KV tile. Replaces the d64 entries of
+    # sm90_d64_sink_mtp_20261118, sm90_d64_sink_mtp_longkv_20261128 and sm90_paged_window_mtp_gaps_20261121.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "causal_br", True, "gqa", False): Entry(
         "always", None, "sm90_d64_decode_pack_split_20261201"
     ),
@@ -2628,28 +2617,10 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "causal_br", True, "gqa_unpacked", True): Entry(
         "never", None, "sm90_d64_decode_pack_split_20261201"
     ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "window", False, "gqa", False): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "window", False, "gqa", True): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "window", False, "gqa_unpacked", False): Entry(
-        "le", 28.221, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "window", False, "gqa_unpacked", True): Entry(
-        "ge", 28.69, "sm90_d64_decode_pack_split_20261201"
-    ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "window", True, "gqa", False): Entry(
         "always", None, "sm90_d64_decode_pack_split_20261201"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "window", True, "gqa", True): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "window", True, "gqa_unpacked", False): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "window", True, "gqa_unpacked", True): Entry(
         "always", None, "sm90_d64_decode_pack_split_20261201"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", False, "gqa", False): Entry(
@@ -2676,12 +2647,6 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa_unpacked", True): Entry(
         "always", None, "sm90_d64_decode_pack_split_20261201"
     ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "mha", False): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "mha", True): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa", False): Entry(
         "always", None, "sm90_d64_decode_pack_split_20261201"
     ),
@@ -2706,51 +2671,11 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa_unpacked", True): Entry(
         "always", None, "sm90_d64_decode_pack_split_20261201"
     ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "mha", False): Entry(
-        "le", 29.307, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "prefill", "paged", "causal_br", False, "mha", True): Entry(
-        "never", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "q1", "dense", "window", False, "gqa", False): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "q1", "dense", "window", False, "gqa", True): Entry(
-        "always", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "q1", "dense", "window", False, "gqa_unpacked", False): Entry(
-        "never", None, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "q1", "dense", "window", False, "gqa_unpacked", True): Entry(
-        "le", 22.08, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "q1", "paged", "window", False, "gqa", False): Entry("le", 31.5, "sm90_d64_decode_pack_split_20261201"),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "q1", "paged", "window", False, "gqa", True): Entry(
-        "le", 30.875, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "q1", "paged", "window", False, "gqa_unpacked", False): Entry(
-        "le", 28.554, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "q1", "paged", "window", False, "gqa_unpacked", True): Entry(
-        "ge", 28.418, "sm90_d64_decode_pack_split_20261201"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "causal_br", False, "gqa", False): Entry(
-        "le", 13.142, "sm90_d64_decode_pack_split_20261201", "kv"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "causal_br", False, "gqa", True): Entry(
-        "ge", 6.0, "sm90_d64_decode_pack_split_20261201", "tiles"
-    ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "causal_br", True, "gqa", False): Entry(
         "le", 3.0, "sm90_d64_decode_pack_split_20261201", "tiles"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "causal_br", True, "gqa", True): Entry(
         "le", 4.5, "sm90_d64_decode_pack_split_20261201", "tiles"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "window", False, "gqa", False): Entry(
-        "ge", 12.792, "sm90_d64_decode_pack_split_20261201", "rows"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "window", False, "gqa", True): Entry(
-        "le", 26.322, "sm90_d64_decode_pack_split_20261201"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "window", True, "gqa", False): Entry(
         "always", None, "sm90_d64_decode_pack_split_20261201"

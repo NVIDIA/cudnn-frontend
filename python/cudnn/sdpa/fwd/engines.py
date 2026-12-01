@@ -2046,8 +2046,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         reason = _sm120_quant_general_mismatch(capabilities.implementation, facts, knobs)
         if reason is not None:
             return reason
-    if capabilities.sm_lo == 90 and not capabilities.implementation and _sm90_d64_owner.in_domain(facts) and not _sm90_three_wg_owner.in_domain(facts):
-        # Nonpaged D64 without a sink or a window has only the one-WG body.
+    if capabilities.sm_lo == 90 and not capabilities.implementation and _sm90_d64_owner.in_domain(facts) and not facts.has_sink:
+        # Nonpaged D64 without a sink keeps the one-WG body; with a sink only the three-WG body serves it.
         why = _sm90_d64_owner.declaration_mismatch(facts)
         if why is not None:
             return why
