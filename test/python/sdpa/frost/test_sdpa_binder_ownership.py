@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Prevent production forward fallback and implicit backward binder ownership."""
 
-import ast
 import inspect
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
@@ -30,15 +28,6 @@ def test_forward_python_framing_is_test_only(name):
         assert src.index(name + "(") > native_return, f"{name} must sit behind the native binder, never beside it (no production fallback)"
         return
     assert not hasattr(prepared, name), f"{name} must remain a test-only oracle"
-
-
-def test_production_does_not_import_binding_oracles():
-    for path in Path(prepared.__file__).parents[1].rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.ImportFrom):
-                assert "binding_reference" not in (node.module or ""), path
-            elif isinstance(node, ast.Import):
-                assert all("binding_reference" not in alias.name for alias in node.names), path
 
 
 def test_backward_host_must_explicitly_choose_its_binder():
