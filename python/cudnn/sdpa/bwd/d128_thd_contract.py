@@ -8,8 +8,13 @@ ABI_VERSION = 1
 IMPLEMENTATION = "accumulation_thd"
 ORIGIN_PORTS = ("q", "k", "v", "o", "do", "dq", "dk", "dv", "stats")
 RAGGED_ROLES = tuple("ragged_" + port for port in ORIGIN_PORTS)
-Q_PORTS = frozenset({"q", "o", "do", "dq", "stats"})
-KV_PORTS = frozenset({"k", "v", "dk", "dv"})
+# The MXFP8 backward binds four more ragged payloads (the transposed quantizations and the bf16 dO): they extend the table as rows
+# 9-12 on that row only, so the nine rows and every nine-row artifact keep their layout.
+MXFP8_EXTRA_ORIGIN_PORTS = ("q_T", "k_T", "do_T", "do_f16")
+ORIGIN_PORTS_MXFP8 = ORIGIN_PORTS + MXFP8_EXTRA_ORIGIN_PORTS
+RAGGED_ROLES_MXFP8 = tuple("ragged_" + port for port in ORIGIN_PORTS_MXFP8)
+Q_PORTS = frozenset({"q", "o", "do", "dq", "stats", "q_T", "do_T", "do_f16"})
+KV_PORTS = frozenset({"k", "v", "dk", "dv", "k_T"})
 MAPS_PER_SEQUENCE = 7
 
 
@@ -55,11 +60,12 @@ def validate_stats_span(heads, row_capacity):
         raise ValueError("packed FP32 Stats span exceeds the signed pointer range")
 
 
-def validate_launch(pointers, spans, workspace, workspace_bytes, scale):
-    """Validate all pointer relationships before setup can write any scratch."""
+def validate_launch(pointers, spans, workspace, workspace_bytes, scale, n_offsets=len(ORIGIN_PORTS)):
+    """Validate all pointer relationships before setup can write any scratch.  ``n_offsets`` (appended) is the origin table's
+    length: nine, or the MXFP8 row's thirteen."""
     validate_accumulation_scale(scale)
-    if len(pointers) != 20 or len(spans) != 20:
-        raise ValueError("d128 THD requires nine tensors, two lengths and nine optional offset slots")
+    if len(pointers) != 11 + n_offsets or len(spans) != 11 + n_offsets:
+        raise ValueError(f"d128 THD requires nine tensors, two lengths and {n_offsets} optional offset slots")
     if workspace <= 0 or workspace % 16 or workspace + workspace_bytes > 2**63 - 1:
         raise ValueError("d128 THD requires aligned caller workspace within the signed pointer range")
     extents = []

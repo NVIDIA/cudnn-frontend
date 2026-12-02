@@ -951,23 +951,35 @@ def _length_bindings(facts: "ga.SdpaGraphFacts") -> dict:
     return {"seq_len_kv": facts.seq_kv_t if facts.padded else None, "seq_len_q": facts.seq_q_t if facts.padded else None}
 
 
-def _ragged_ports(facts) -> dict:
-    """Per port: the IR tensor's bound ragged-offset tensor, its torch dtype and its multiplier."""
+# The analyzer fact holding each origin port's IR tensor (``d128_thd_contract.ORIGIN_PORTS_MXFP8`` order).
+_ORIGIN_PORT_FACTS = {
+    "q": "q_t",
+    "k": "k_t",
+    "v": "v_t",
+    "o": "o_t",
+    "do": "do_t",
+    "dq": "dq_t",
+    "dk": "dk_t",
+    "dv": "dv_t",
+    "stats": "stats_t",
+    "q_T": "q_T_t",
+    "k_T": "k_T_t",
+    "do_T": "dO_T_t",
+    "do_f16": "dO_f16_t",
+}
+
+
+def _ragged_ports(facts, ports=None) -> dict:
+    """Per port of ``ports`` (default the nine-row origin table): the IR tensor's bound ragged-offset tensor, its torch dtype and its
+    multiplier."""
     import torch
+
+    from .d128_thd_contract import ORIGIN_PORTS
 
     dtypes = {cudnn.data_type.INT32: torch.int32, cudnn.data_type.INT64: torch.int64}
     ragged = {}
-    for port, t in (
-        ("q", facts.q_t),
-        ("k", facts.k_t),
-        ("v", facts.v_t),
-        ("o", facts.o_t),
-        ("do", facts.do_t),
-        ("dq", facts.dq_t),
-        ("dk", facts.dk_t),
-        ("dv", facts.dv_t),
-        ("stats", facts.stats_t),
-    ):
+    for port in ports or ORIGIN_PORTS:
+        t = getattr(facts, _ORIGIN_PORT_FACTS[port], None)
         ro = getattr(t, "ragged_offset", None) if t is not None else None
         if ro is not None:
             if ro.get_data_type() not in dtypes:

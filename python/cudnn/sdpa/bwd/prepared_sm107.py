@@ -343,19 +343,20 @@ def compile_plan(api, main, mm_dk, mm_dq):
     )
 
 
-def check_thd_origins(api):
-    """Per-port declarations only: origins remain device operands at every call."""
+def check_thd_origins(api, ports=THD_ORIGIN_PORTS):
+    """Per-port declarations only: origins remain device operands at every call.  ``ports`` is the row's origin table (the nine
+    rows, or the MXFP8 row's thirteen); row ``i`` of the materialized origins is ``ports[i]``."""
     import torch
 
     spec = api._thd_ro_spec
     fail = api._value_error_if
-    fail(bool(set(spec) - set(THD_ORIGIN_PORTS)), f"{api._NAME}: unknown THD origin port")
+    fail(bool(set(spec) - set(ports)), f"{api._NAME}: unknown THD origin port")
     fail(api.max_total_seq_len_q is None or api.max_total_seq_len_kv is None, f"{api._NAME}: THD origins require declared capacities")
     tq, tk = int(api.max_total_seq_len_q), int(api.max_total_seq_len_kv)
     fail(min(tq, tk) < 1 or max(tq, tk) > 2**32 - 1, f"{api._NAME}: physical capacities must fit positive tensor-map extents")
     fail(max(api._t_q_cap, api._t_kv_cap, api.s_q_max, api.s_k_max) > 2**31 - 256, f"{api._NAME}: packed prefix or tile count exceeds Int32")
     origins, dtypes = [], []
-    for row, port in enumerate(THD_ORIGIN_PORTS):
+    for row, port in enumerate(ports):
         if port not in spec:
             origins.append(None)
             dtypes.append(None)
