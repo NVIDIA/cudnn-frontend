@@ -76,7 +76,10 @@ def _plans(g):
     names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
     assert names and all(name.startswith(BI) for name in names), names
     g.check_support()
-    g.build_plans()
+    # One plan at a time: building all plans at once drops a plan that fails to build instead of raising.
+    for i in reversed(range(len(g.plans))):
+        g.select_plan(i)
+        g.build_plans()
     return range(len(g.plans))
 
 
@@ -305,6 +308,7 @@ def _check_phases(dtype, d, sink_value=None, window=None):
                 "chunked THD prefill": _thd(reqs, chunked, d, dtype, **kw),
                 "multi-token THD decode over paged K/V": _thd(reqs, mtp, d, dtype, page=8, **kw),
                 "THD decode": _thd(reqs, [(r, q.shape[0] - 1, q.shape[0]) for r, (q, _, _) in enumerate(reqs)], d, dtype, **kw),
+                "THD decode over paged K/V": _thd(reqs, decode, d, dtype, page=64, **kw),
             }
         )
     for label, run in phases.items():
