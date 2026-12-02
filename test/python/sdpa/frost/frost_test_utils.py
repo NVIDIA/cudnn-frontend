@@ -884,3 +884,15 @@ def packed_offsets_rows(monkeypatch):
     from cudnn.sdpa.bwd import engines
 
     monkeypatch.setattr(engines, "_thd_offsets_mismatch", lambda capabilities, facts: None)
+
+
+@pytest.fixture
+def packed_offsets_fwd_legs(monkeypatch):
+    """Let the forward legs that never read the bound THD offsets (``fwd.engines._thd_offsets_unread``) be offered THD graphs.
+
+    In production they decline: they address sequences at the length prefixes, so a padded layout would be mis-addressed. A
+    suite that drives their lowering with PACKED offsets (offsets == prefix(lengths)) turns the decline off here.
+    """
+    from cudnn.sdpa.fwd import engines
+
+    monkeypatch.setattr(engines, "_thd_offsets_unread", lambda engine_name, facts, api: False)

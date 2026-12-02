@@ -5251,6 +5251,20 @@ def _epilogue_gate_ctor_kwargs(facts: "ga.SdpaGraphFacts", ctor_params: frozense
     return out
 
 
+def _thd_offsets_unread(engine_name, facts, api):
+    """Legs measured to mis-address a padded THD layout: they address sequences at the length prefixes and never read the
+    offsets the graph binds. Other legs outside the origin-aware set are not audited yet (support/README.md)."""
+    if not facts.thd or facts.has_paged_kv or getattr(api, "thd_decode_leg", False):
+        return False
+    from .thd_origins import graph_origin_specs
+
+    if all(origin is None for origin in graph_origin_specs(facts)):
+        return False
+    if engine_name == "sdpa_fwd_sm100_d128_multi_q":
+        return (facts.d_qk, facts.d_v) == (64, 64) and api.cga == 1
+    return engine_name == "sdpa_fwd_sm100_d256_lookahead" and (facts.d_qk, facts.d_v) == (192, 192)
+
+
 def lower_dsl_prefill(
     spec: EngineSpec,
     facts: "ga.SdpaGraphFacts",
@@ -5593,12 +5607,8 @@ def lower_dsl_prefill(
         api._thd_origin_specs = graph_origin_specs(facts)
         if lowering_row_name == "sdpa_fwd_prefill_sm90" and all(origin is None for origin in api._thd_origin_specs):
             api._thd_origin_specs = None  # no port binds offsets: the packed layout and its B + 3 maps
-    elif facts.thd and not getattr(api, "thd_decode_leg", False) and lowering_row_name.startswith(("sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107")):
-        from .thd_origins import graph_origin_specs
-
-        # A leg outside the origin-aware set addresses sequences at the length prefixes; bound offsets may differ (padding).
-        if any(origin is not None for origin in graph_origin_specs(facts)):
-            raise NotImplementedError(f"{spec.name}: this leg does not read the THD ragged offsets bound by the graph (padded layouts would be mis-addressed)")
+    elif _thd_offsets_unread(spec.name, facts, api):
+        raise NotImplementedError(f"{spec.name}: this leg does not read the THD ragged offsets bound by the graph (padded layouts would be mis-addressed)")
     if facts.shape_overrides:
         reason = _prepared_decline_reason(spec.capabilities, facts, getattr(api, "split_kv", 1))
         if reason is not None:
