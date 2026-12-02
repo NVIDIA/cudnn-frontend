@@ -74,10 +74,6 @@ class Geometry:
         return pack_gqa_requires_divisible(self.implementation)
 
     @property
-    def pack_gqa_requires_divisible(self):
-        return pack_gqa_requires_divisible(self.implementation)
-
-    @property
     def cta_group(self):
         return self.cga
 
