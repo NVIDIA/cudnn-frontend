@@ -499,3 +499,70 @@ def test_keyless_row_stores_the_sink():
         expected = sink.view(H_Q, 1).expand(H_Q, s_q)
         assert torch.equal(_bits(out["stats"][0, :, :, 0]), _bits(expected.contiguous())), "a keyless row's Stats is its sink logit"
         assert not out["o"][1].isnan().any() and not out["stats"][1].isnan().any()
+
+
+_SERDES_CHILD = r"""
+import hashlib, json, sys, torch, cudnn
+from cudnn.frost import compiled_cache
+mode, blob_dir = sys.argv[1:3]
+gen = torch.Generator(device="cuda").manual_seed(11)
+q, k, v = (torch.randn(1, h, 1100, 128, generator=gen, device="cuda").to(torch.bfloat16) for h in (8, 2, 2))
+o, st = torch.empty_like(q), torch.empty(1, 8, 1100, 1, device="cuda", dtype=torch.float32)
+pack = {1: q, 2: k, 3: v, 4: o, 5: st}
+
+def run(g):
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    o.fill_(float("nan")); st.fill_(float("nan"))
+    g.execute(pack, ws); torch.cuda.synchronize()
+    return [hashlib.sha256(x.contiguous().view(torch.uint8).cpu().numpy().tobytes()).hexdigest() for x in (o, st)]
+
+def graph():
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    qi, ki, vi = (g.tensor_like(x).set_uid(u) for u, x in ((1, q), (2, k), (3, v)))
+    oi, si = g.sdpa(q=qi, k=ki, v=vi, generate_stats=True, attn_scale=128 ** -0.5, use_causal_mask_bottom_right=True)
+    oi.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride())).set_uid(4)
+    si.set_output(True).set_dim(list(st.shape)).set_stride(list(st.stride())).set_data_type(cudnn.data_type.FLOAT).set_uid(5)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate(); g.build_operation_graph(); g.create_execution_plans([cudnn.heur_mode.A]); g.check_support()
+    return g
+
+out = {}
+if mode == "produce":
+    for i in range(len(graph().plans)):
+        g = graph()
+        g.select_plan(i); g.build_plans()
+        split = g.get_engine_and_knobs_at_index(i)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+        out[str(i)] = dict(split=split, digest=run(g), name=g.get_plan_name_at_index(i))
+        open(f"{blob_dir}/{i}.bin", "wb").write(g.serialize(as_bytes=True))
+else:
+    for i in sys.argv[3:]:
+        g = cudnn.pygraph()
+        g.deserialize(open(f"{blob_dir}/{i}.bin", "rb").read(), enforce_precompiled=True)
+        out[i] = dict(digest=run(g), misses=compiled_cache.stats()["misses"])
+print(json.dumps(out))
+"""
+
+
+def _serdes_child(cache_dir, *argv):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, CUDNN_FRONTEND_COMPILED_CACHE=str(cache_dir))
+    env.pop("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", None)
+    out = subprocess.run([sys.executable, "-c", _SERDES_CHILD, *map(str, argv)], env=env, capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stderr[-3000:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.L0
+def test_every_plan_restores_precompiled_in_a_fresh_process(tmp_path):
+    """Every plan the note offers, the split placement's ordered fixup included, serializes with all its kernels: a fresh
+    process with an empty compiled cache restores it with compilation refused and stores the same bits."""
+    produced = _serdes_child(tmp_path / "producer_cache", "produce", tmp_path)
+    assert any(p["split"] for p in produced.values()), produced
+    restored = _serdes_child(tmp_path / "consumer_cache", "consume", tmp_path, *produced)
+    for i, plan in produced.items():
+        assert restored[i]["digest"] == plan["digest"], plan["name"]
+    assert all(r["misses"] == 0 for r in restored.values()), restored

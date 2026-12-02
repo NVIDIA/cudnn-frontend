@@ -318,6 +318,8 @@ def test_bi_fixup_compile_reaches_the_device_aware_cache(monkeypatch):
     monkeypatch.setattr(bi_fixup, "_compile_cached", lambda *args, **kwargs: calls.append(kwargs["cache_key"]) or object())
     first, second = (bi_fixup.compile_ptr("bf16", 128, has_lse=True) for _ in range(2))
     assert len(calls) == 2 and first is not second
+    # A key, so the cache memoizes and persists the fixup (a serialized split plan restores precompiled).
+    assert calls[0] is not None and calls[0] == calls[1]
 
 
 @pytest.mark.parametrize("s", [1100, 8192, 65536])
