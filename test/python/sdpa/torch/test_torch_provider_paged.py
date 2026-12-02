@@ -35,6 +35,9 @@ _VARLEN = torch.ops.torch_attn._varlen_attn.default
 if not sdpa_provider._has_backend_arg(_VARLEN):
     pytest.skip("paged varlen through the provider needs a torch whose varlen ops carry `backend`", allow_module_level=True)
 _CUDNN = SDPBackend.CUDNN_ATTENTION.value
+# Transitional Torch versions select a backend for _varlen_attn but keep _varlen_attn_out Flash-only (no override).
+_OUT_SELECTS = sdpa_provider._has_backend_arg(torch.ops.torch_attn._varlen_attn_out.default)
+_needs_out = pytest.mark.skipif(not _OUT_SELECTS, reason="this torch's varlen_attn_out has no `backend` (Flash-only)")
 
 
 def _split(call):
@@ -123,6 +126,8 @@ def test_paged_varlen_is_served(lens_q, lens_k, Hq, Hkv, D, page, window, varian
     if reasons:
         pytest.skip(f"no cuDNN plan on this GPU: {reasons}")
     fwd0 = provider.calls["fwd"]
+    if variant == "out" and not _OUT_SELECTS:
+        pytest.skip("this torch's varlen_attn_out has no `backend` (Flash-only)")
     if variant == "fwd":
         out, lse, _ = _varlen(call, **common)
     else:
@@ -138,12 +143,19 @@ def test_paged_varlen_is_served(lens_q, lens_k, Hq, Hkv, D, page, window, varian
 def test_paged_decode_runs_as_dense_queries(monkeypatch):
     """One query per sequence is declared as (B, H, 1, D) with per-sequence ones, not as packed THD."""
     seen = []
-    impl = sdpa_provider._cudnn_ops._sdpa_fwd_impl
-    monkeypatch.setattr(sdpa_provider._cudnn_ops, "_sdpa_fwd_impl", lambda q, *a, **kw: seen.append((q.shape, kw.get("cu_seqlens_q"))) or impl(q, *a, **kw))
+    pick = sdpa_provider._varlen_fwd_call
+
+    def spy(*a, **kw):
+        seen.append(pick(*a, **kw))
+        return seen[-1]
+
+    monkeypatch.setattr(sdpa_provider, "_varlen_fwd_call", spy)
     call = _paged_inputs([1, 1, 1], [100, 300, 64], 8, 8, 128, 64)
-    out = torch.empty_like(call["query"])
-    _varlen_out(out, call, is_causal=True, window_size=[-1, 0])
-    assert seen and seen[-1] == ((3, 8, 1, 128), None)
+    fwd0 = provider.calls["fwd"]
+    _varlen(call, is_causal=True, window_size=[-1, 0])
+    q, _, _, kwargs, dense_q = seen[-1]
+    assert provider.calls["fwd"] == fwd0 + 1
+    assert dense_q and q.shape == (3, 8, 1, 128) and "cu_seqlens_q" not in kwargs and kwargs["seq_len_q"].tolist() == [1, 1, 1]
 
 
 @pytest.mark.L0
@@ -153,12 +165,11 @@ def test_paged_decode_replays_under_cuda_graph_capture(overrides):
     common = dict(is_causal=True, window_size=[-1, 0])
     if overrides.varlen_rejection_reasons(**call, **common):
         pytest.skip("no cuDNN plan on this GPU")
-    out = torch.empty_like(call["query"])
-    _varlen_out(out, call, **common)  # build outside capture
+    _varlen(call, **common)  # build outside capture
     graph = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.graph(graph):
-            _varlen_out(out, call, **common)
+            out, _, _ = _varlen(call, **common)
         nxt = _paged_inputs([1, 1], [201, 7], 8, 8, 128, 64, seed=1)  # same table width
         for name in ("query", "key", "value", "seqused_k", "block_table"):
             call[name].copy_(nxt[name])
@@ -232,6 +243,7 @@ def test_paged_op_has_no_backward():
 
 
 @pytest.mark.L0
+@_needs_out
 def test_public_paged_decode_reaches_the_provider(overrides):
     """``varlen_attn_out`` with a KV cache under ``sdpa_kernel(CUDNN_ATTENTION)``: when Torch's own selector admits
     the call, the provider serves it; when it does not, Torch rejects it before the provider sees it."""
