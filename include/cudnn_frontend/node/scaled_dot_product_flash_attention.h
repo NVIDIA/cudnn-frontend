@@ -652,63 +652,6 @@ class SDPANodeBase : public NodeCRTP<DerivedT> {
         return {error_code_t::OK, ""};
     }
 
-    error_t
-    collect_tensors_to_dump_node(
-        std::vector<std::pair<std::shared_ptr<Tensor_attributes>, char>>& tensors_to_dump) const override final {
-        auto add_tensor = [&tensors_to_dump](std::shared_ptr<Tensor_attributes> const& tensor) {
-            if (tensor == nullptr) {
-                return;
-            }
-            tensors_to_dump.emplace_back(tensor, 'd');
-        };
-
-        auto const seq_len_q_it = attributes.inputs.find(input_names::SEQ_LEN_Q);
-        if (seq_len_q_it != attributes.inputs.end()) {
-            add_tensor(seq_len_q_it->second);
-        }
-
-        auto const seq_len_kv_it = attributes.inputs.find(input_names::SEQ_LEN_KV);
-        if (seq_len_kv_it != attributes.inputs.end()) {
-            add_tensor(seq_len_kv_it->second);
-        }
-
-        auto const cu_seq_len_q_it = attributes.inputs.find(input_names::CU_SEQ_LEN_Q);
-        if (cu_seq_len_q_it != attributes.inputs.end()) {
-            add_tensor(cu_seq_len_q_it->second);
-        }
-
-        auto const cu_seq_len_kv_it = attributes.inputs.find(input_names::CU_SEQ_LEN_KV);
-        if (cu_seq_len_kv_it != attributes.inputs.end()) {
-            add_tensor(cu_seq_len_kv_it->second);
-        }
-
-        for (auto const& tensor : {attributes.inputs.at(input_names::Q),
-                                   attributes.inputs.at(input_names::K),
-                                   attributes.inputs.at(input_names::V),
-                                   attributes.outputs.at(output_names::O)}) {
-            if (tensor != nullptr) {
-                add_tensor(tensor->get_ragged_offset());
-            }
-        }
-
-        auto const stats_it = attributes.outputs.find(output_names::Stats);
-        if (stats_it != attributes.outputs.end() && stats_it->second != nullptr) {
-            add_tensor(stats_it->second->get_ragged_offset());
-        }
-
-        auto const max_it = attributes.outputs.find(output_names::Max);
-        if (max_it != attributes.outputs.end() && max_it->second != nullptr) {
-            add_tensor(max_it->second->get_ragged_offset());
-        }
-
-        auto const sum_exp_it = attributes.outputs.find(output_names::Sum_exp);
-        if (sum_exp_it != attributes.outputs.end() && sum_exp_it->second != nullptr) {
-            add_tensor(sum_exp_it->second->get_ragged_offset());
-        }
-
-        return {error_code_t::OK, ""};
-    }
-
 #ifndef CUDNN_FRONTEND_SKIP_JSON_LIB
     virtual void
     serialize(json& j) const override final {
@@ -2467,47 +2410,6 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
             workspace_modifications.emplace(workaround_padding_mask_seq_len_kv->get_uid(),
                                             std::make_tuple(0, offset, workaround_padding_mask_seq_len_kv_vec_float));
             offset = offset + batch_size_for_workaround_padding_mask * sizeof(float);
-        }
-
-        return {error_code_t::OK, ""};
-    }
-
-    error_t
-    collect_tensors_to_dump_node(
-        std::vector<std::pair<std::shared_ptr<Tensor_attributes>, char>>& tensors_to_dump) const override final {
-        auto add_tensor = [&tensors_to_dump](std::shared_ptr<Tensor_attributes> const& tensor) {
-            if (tensor != nullptr) {
-                tensors_to_dump.emplace_back(tensor, 'd');
-            }
-        };
-        auto add_input = [&](input_names name) {
-            auto it = attributes.inputs.find(name);
-            if (it != attributes.inputs.end()) {
-                add_tensor(it->second);
-            }
-        };
-        auto add_input_offset = [&](input_names name) {
-            auto it = attributes.inputs.find(name);
-            if (it != attributes.inputs.end() && it->second != nullptr) {
-                add_tensor(it->second->get_ragged_offset());
-            }
-        };
-        auto add_output_offset = [&](output_names name) {
-            auto it = attributes.outputs.find(name);
-            if (it != attributes.outputs.end() && it->second != nullptr) {
-                add_tensor(it->second->get_ragged_offset());
-            }
-        };
-
-        add_input(input_names::SEQ_LEN_Q);
-        add_input(input_names::SEQ_LEN_KV);
-
-        for (auto name :
-             {input_names::Q, input_names::K, input_names::V, input_names::O, input_names::dO, input_names::Stats}) {
-            add_input_offset(name);
-        }
-        for (auto name : {output_names::dQ, output_names::dK, output_names::dV}) {
-            add_output_offset(name);
         }
 
         return {error_code_t::OK, ""};
