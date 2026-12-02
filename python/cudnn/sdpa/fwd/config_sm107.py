@@ -1783,7 +1783,7 @@ def _validate_params(flavor: str, k: TemplateParams, *, split_wired: bool = Fals
             if k.dtype_qkv not in (_DTYPE_E4M3, _DTYPE_E5M2) and not half_2x2:
                 raise ValueError(f"{flavor}: paged KV requires per-tensor FP8 or native two-CTA half 2x2 inputs")
             if k.thd_varlen and not half_2x2:
-                raise ValueError(f"{flavor}: THD Q over paged KV requires the native two-CTA half 2x2 body")
+                raise ValueError(f"{flavor}: THD Q over paged KV requires the native two-CTA half 2x2 body; per-tensor FP8 pools need dense Q")
             p = k.page_size
             if p < 8 or p % 8 or (p < 128 and 128 % p) or (p > 128 and p % 128):
                 raise ValueError(f"{flavor}: page_size must be a multiple of 8 dividing 128, or a multiple of 128; got {p}")
