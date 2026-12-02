@@ -618,8 +618,9 @@ def test_fp8_single_query_guard_is_current(monkeypatch):
 
 
 # ------------------------------------------------------------------------------------ paged THD decode engine-10 guard
-# The native SM100 forward engine (10) returns a wrong O for a paged d128 forward with THD queries of one token per
-# sequence (declared S_q = 1); sdpa/fwd/backend_guard.py keeps engine 10 off those graphs until a recorded fix.
+# The native SM100 / SM107 forward engines (10, and 18 on cc 10.7) return a wrong O for a paged d128 forward with THD
+# queries of one token per sequence (declared S_q = 1); sdpa/fwd/backend_guard.py keeps them off those graphs until a
+# recorded fix.
 
 _PAGED_THD_DECODE = dict(
     dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=False, device_cc=(10, 0), s_q=1, s_kv=1024,
@@ -627,13 +628,13 @@ _PAGED_THD_DECODE = dict(
 )  # fmt: skip
 
 
-@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("cc, engines", [((10, 0), {10}), ((10, 3), {10}), ((10, 7), {10, 18})])
 @pytest.mark.parametrize("h_q", [8, 16, 32])
-def test_paged_thd_decode_engine_guard_arms(monkeypatch, cc, h_q):
+def test_paged_thd_decode_engine_guard_arms(monkeypatch, cc, engines, h_q):
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
     monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.30.0")
     excluded = _bg.backend_engine_guard(None, _facts(**{**_PAGED_THD_DECODE, "device_cc": cc, "h_q": h_q}))
-    assert list(excluded) == [_bg.PAGED_THD_SQ1_WRONG_O_ENGINE] and "one token per sequence" in excluded[10]
+    assert set(excluded) == engines and all("one token per sequence" in excluded[e] for e in engines)
 
 
 @pytest.mark.parametrize(
@@ -644,6 +645,8 @@ def test_paged_thd_decode_engine_guard_arms(monkeypatch, cc, h_q):
         dict(has_paged_kv=False),
         dict(d_qk=64, d_v=64),
         dict(device_cc=(9, 0)),
+        dict(device_cc=(12, 0)),
+        dict(device_cc=(10, 7), d_qk=64, d_v=64),
         dict(is_backward=True),
     ],
 )
@@ -703,39 +706,46 @@ def _requires_paged_thd_decode_device():
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _bg.PAGED_THD_SQ1_WRONG_O_DEVICES:
-        pytest.skip("the paged THD decode engine guard covers cc 10.0 / 10.3 devices")
+        pytest.skip("the paged THD decode engine guard covers cc 10.0 / 10.3 / 10.7 devices")
 
 
-def test_paged_thd_decode_never_offers_engine_10_and_its_default_is_right(monkeypatch):
+def test_paged_thd_decode_never_offers_the_wrong_engines_and_its_default_is_right(monkeypatch):
     _requires_paged_thd_decode_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     g, pack, o, ref = _paged_thd_decode_graph()
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-    if _bg.backend_engine_guard(g, g._facts_for(graph_analyzer.analyze)):
-        assert _bg.PAGED_THD_SQ1_WRONG_O_ENGINE not in [int(p.engine_id) for p in g.plans]
+    excluded = _bg.backend_engine_guard(g, g._facts_for(graph_analyzer.analyze))
+    assert not set(excluded) & {int(p.engine_id) for p in g.plans}
     _run_plan(g, pack, 0)
     assert (o.float() - ref).abs().max().item() < 0.02
 
 
 def test_paged_thd_decode_engine_guard_is_current(monkeypatch):
-    """Detector for PAGED_THD_SQ1_WRONG_O_FIXED_IN: with the guard lifted, the installed backend's engine-10 plan runs
-    the graph above against an fp32 reference. While no fix version is recorded it must still be wrong (a right O fails
-    with the version to record); at or above a recorded version it must be right."""
+    """Detector for PAGED_THD_SQ1_WRONG_O_FIXED_IN: with the guard lifted, each of the device's guarded engines that the
+    installed backend offers runs the graph above against an fp32 reference. While no fix version is recorded each must
+    still be wrong (a right O fails with the version to record); at or above a recorded version each must be right."""
+    import torch
+
     _requires_paged_thd_decode_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     recorded = _bg.PAGED_THD_SQ1_WRONG_O_FIXED_IN
     monkeypatch.setattr(_bg, "PAGED_THD_SQ1_WRONG_O_FIXED_IN", 0)  # lift the guard
     g, pack, o, ref = _paged_thd_decode_graph()
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-    native = [i for i, p in enumerate(g.plans) if int(p.engine_id) == _bg.PAGED_THD_SQ1_WRONG_O_ENGINE]
-    if not native:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no engine 10 plan for this graph")
-    try:
-        _run_plan(g, pack, native[0])
-    except cudnn.cudnnGraphNotSupportedError as e:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} engine 10 does not build this graph: {str(e)[:120]}")
-    err = (o.float() - ref).abs().max().item()
+    errors = {}
+    for engine in _bg.PAGED_THD_SQ1_WRONG_O_ENGINES[torch.cuda.get_device_capability()]:
+        native = [i for i, p in enumerate(g.plans) if int(p.engine_id) == engine]
+        if not native:
+            continue
+        try:
+            _run_plan(g, pack, native[0])
+        except cudnn.cudnnGraphNotSupportedError:
+            continue
+        errors[engine] = (o.float() - ref).abs().max().item()
+    if not errors:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} builds none of the guarded engines for this graph")
     if recorded is None:
-        assert err > 0.02, f"cuDNN {cudnn.backend_version()} engine 10 returns the right O (err {err:.1e}): record PAGED_THD_SQ1_WRONG_O_FIXED_IN"
+        right = {e: err for e, err in errors.items() if err <= 0.02}
+        assert not right, f"cuDNN {cudnn.backend_version()} engines {right} return the right O: record PAGED_THD_SQ1_WRONG_O_FIXED_IN"
     elif cudnn.backend_version() >= recorded:
-        assert err < 0.02, f"cuDNN {cudnn.backend_version()} engine 10 err {err:.1e} at or above the recorded fix {recorded}"
+        assert all(err < 0.02 for err in errors.values()), f"cuDNN {cudnn.backend_version()} errors {errors} at or above the recorded fix {recorded}"
