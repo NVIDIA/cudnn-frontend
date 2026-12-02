@@ -87,7 +87,7 @@ producer does not need a proxy fence of its own.
   `moe_kernel_helpers.reset_streaming_signal_workspace(workspace, kernel)`: counter and state 0, `signal[]` -1. With
   `all_complete=True` it sets `signal[t] = t`, which runs the GEMM with no producer (tests, warm-up). With `use_pdl`
   the reset must not be the GEMM's immediate predecessor on its stream, since the GEMM waits for that launch only at
-  exit (section 4).
+  exit (section 5).
 - **No GEMM-side reset:** the GEMM never resets the signal workspace, and on this path its helper kernel does not reset
   the claim counter either.
 - **Unbounded wait:** waits have no timeout; a bounded wait could return with the M tile not ready. A cluster stops once
@@ -162,9 +162,8 @@ routing.
   previous launch's `signal[u] == u`.
 - `caller_reset=True`: the caller runs `streaming_output_notify.reset(workspace_ptr, kernel.get_workspace_bytes(), stream)`
   before each GEMM, on the GEMM's stream. The caller then owns the ordering: the reset's stores must be visible before
-  the GEMM starts counting, which holds when the reset completes before the GEMM launches. The SM100 BF16 plain
-  kernel's constructor rejects `use_pdl=True` here (see §5). The consumer is still the GEMM's programmatic dependent
-  (see below).
+  the GEMM starts counting, which holds when the reset completes before the GEMM launches. The constructor rejects
+  `use_pdl=True` here (see §5). The consumer is still the GEMM's programmatic dependent (see below).
 
 ### Extra clusters and liveness
 
@@ -188,7 +187,7 @@ wired yet.
 
 The MXFP8 / NVFP4 block-scaled GLU kernel `BlockScaledMoEGroupedGemmGluBiasKernel` (`glu/`, FC1 forward, SM100) takes
 the BF16 GLU kernel's input-direction options: `streaming_signal_capacity`, `device_layout`, `use_pdl` and
-`launch_pdl_dependents_at_all_streaming_signal_slots_ready`. Sections 1 and 2 hold unchanged, and `signal[t]` also covers
+`launch_pdl_dependents_at_entry`. Sections 1 and 2 hold unchanged, and `signal[t]` also covers
 M tile t's scale factors:
 
 | Item | Contract |
@@ -241,7 +240,7 @@ ordinary inputs that must be complete before the GEMM starts.
 
 | Item | Contract |
 |---|---|
-| options | `streaming_signal_capacity`, `use_pdl` and `launch_pdl_dependents_at_entry`; MXFP8 also `compact_sfa_sf_warp` (as above). No `device_layout` and no all-slots-ready trigger: the expert layout is known before the backward dispatch. |
+| options | `streaming_signal_capacity`, `use_pdl` and `launch_pdl_dependents_at_entry`; MXFP8 also `compact_sfa_sf_warp` (as above). No `device_layout`: the expert layout is known before the backward dispatch. |
 | M tile t | dY rows `[256 t, 256 (t + 1))`; MXFP8: their SF atoms or compact scale rows, as for the GLU. |
 | outputs | D, the row and column SFD and dprob are written per tile as without a producer. With `deterministic=True` dprob has one slot per N tile, so it is bitwise independent of the release order. |
 | other | Dense weights, `padded_offsets` in global memory, cluster (2, 1) with the 2-CTA MMA. |
@@ -266,7 +265,7 @@ The SM90 plain, GLU and dGLU kernels take the input direction with sections 1 an
 
 | Item | Contract |
 |---|---|
-| options | `streaming_signal_capacity`, `use_pdl` and `launch_pdl_dependents_at_entry`; the plain and GLU kernels also `device_layout`. There is no all-slots-ready trigger. |
+| options | `streaming_signal_capacity`, `use_pdl` and `launch_pdl_dependents_at_entry`; the plain and GLU kernels also `device_layout`. |
 | M tile t | A rows `[256 t, 256 (t + 1))`: the two CTA tiles (M 128) of a (2, 1) cluster, which multicasts B. |
 | schedules | Cooperative (both MMA warp groups on one tile) and pingpong (128x192 tile, each warp group on alternate tiles of the scheduler's sequence) for the plain and GLU kernels; the dGLU is cooperative. |
 | GEMM | The scheduler warp's claim acquires `signal[t]`; the TMA warp issues `fence.proxy.async.global` before each tile's loads. Every CTA passes a cluster barrier before it exits. |
@@ -288,9 +287,8 @@ SM100 BF16 plain kernel: `streaming_output_notify`, `use_pdl` and `launch_pdl_de
 
 | Option | Effect | Use |
 |---|---|---|
-| `use_pdl=True` | The GEMM launches as the programmatic dependent of the kernel before it on the stream, so it can start before that kernel ends; at exit every thread waits for that grid (`griddepcontrol.wait`). With `N_CHUNK` and its own reset, that kernel is the reset, and the wait moves to entry (see §3, Reset). The SM100 BF16 plain and GLU kernels and the SM90 kernels reject it whenever the GEMM call enqueues its helper kernel right before the GEMM (discrete weights, or the dynamic scheduler without `streaming_signal_capacity`), other than that own reset: the GEMM reads what the helper writes (B descriptors, the claim counter) before its exit wait. | The GEMM runs beside its producer on one stream (`streaming_signal_capacity`), or `N_CHUNK` with its own reset. |
-| `launch_pdl_dependents_at_entry=True` (plain, block-scaled quant and dGLU kernels) | The GEMM lets its own dependent launch at entry. | A second GEMM on the same counter or an `N_CHUNK` consumer takes the SMs this grid leaves. |
-| `launch_pdl_dependents_at_all_streaming_signal_slots_ready=True` (GLU kernels, needs `streaming_signal_capacity`) | One extra warp per CTA polls until every `signal[]` entry (M tile) is ready (with `device_layout`, after the layout), then lets the dependent launch. | The dependent lands on the SMs the producer frees as it ends, not the first ones it frees. |
+| `use_pdl=True` | The GEMM launches as the programmatic dependent of the kernel before it on the stream, so it can start before that kernel ends; at exit every thread waits for that grid (`griddepcontrol.wait`). With `N_CHUNK` and its own reset, that kernel is the reset, and the wait moves to entry (see §3, Reset). It is rejected whenever the GEMM call enqueues its helper kernel right before the GEMM (discrete weights, or the dynamic scheduler with neither `streaming_signal_capacity` nor a caller's `scheduler_counter`), other than that own reset: the GEMM reads what the helper writes (B descriptors, the claim counter) before its exit wait. The constructor rejects what it can tell; the dependence on `scheduler_counter` is rejected at trace time. | The GEMM runs beside its producer on one stream (`streaming_signal_capacity`), or `N_CHUNK` with its own reset. |
+| `launch_pdl_dependents_at_entry=True` (plain, GLU, block-scaled quant and dGLU kernels) | The GEMM lets its own dependent launch at entry. | A second GEMM on the same counter, an `N_CHUNK` consumer, or the next GEMM of a chain takes the SMs this grid leaves. |
 
 ## 6. Sketches
 
@@ -351,8 +349,7 @@ Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py`:
   cluster shape of the plain kernel, since every CTA passes a cluster barrier before it exits.
 - `streaming_signal_capacity` and `N_CHUNK` cannot be combined in one kernel; both need `use_dynamic_sched=True`.
 - N must be known at build time (dense B).
-- `device_layout` requires `streaming_signal_capacity`. `launch_pdl_dependents_at_all_streaming_signal_slots_ready`
-  exists on the GLU kernels only and requires `streaming_signal_capacity`.
+- `device_layout` requires `streaming_signal_capacity`.
 - Covered today: the BF16 plain and GLU grouped GEMM forward kernels (sections 1-3); on SM100 the input direction on the
   block-scaled GLU forward kernel and the BF16 and MXFP8 dGLU kernels (section 4a), and `N_CHUNK` on the block-scaled
   quant forward kernel with BF16 D (section 4b); on SM90 the input direction on the BF16 plain, GLU and dGLU kernels

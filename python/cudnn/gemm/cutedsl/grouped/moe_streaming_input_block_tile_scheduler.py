@@ -693,7 +693,7 @@ class MoEStreamingInputBlockSignalTileScheduler:
 
 class StreamingInputSignalMixin:
     """The streaming input signal wiring of a MoE grouped GEMM kernel whose A (and SFA) a producer fills while it runs: the
-    options, the workspace, the scheduler, the trigger warp, entry and exit.  Contract and options:
+    options, the workspace, the scheduler, entry and exit.  Contract and options:
     docs/operations/moe/streaming_signal_contract.md.
 
     The kernel calls ``init_streaming_input_signal`` in ``__init__``; with ``streaming_signal_capacity`` None every method
@@ -709,7 +709,6 @@ class StreamingInputSignalMixin:
         unmet_requirement: Optional[str] = None,
         device_layout: bool = False,
         use_pdl: bool = False,
-        launch_pdl_dependents_at_all_streaming_signal_slots_ready: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         cluster_barrier_at_exit: bool = False,
         launches_helper: bool = False,
@@ -728,8 +727,6 @@ class StreamingInputSignalMixin:
         if device_layout and not self.use_streaming_signal_sched:
             raise ValueError("device_layout requires streaming_signal_capacity")
         reject_pdl_behind_helper(use_pdl, launches_helper, "streaming_signal_capacity (dense weights)")
-        if launch_pdl_dependents_at_all_streaming_signal_slots_ready and not self.use_streaming_signal_sched:
-            raise ValueError("launch_pdl_dependents_at_all_streaming_signal_slots_ready requires streaming_signal_capacity")
         if self.use_streaming_signal_sched and cluster_barrier_at_exit:
             if tuple(cluster_shape_mn) != (2, 1):
                 raise ValueError(f"streaming_signal_capacity requires cluster_shape_mn=(2, 1) on this kernel, got {tuple(cluster_shape_mn)}")
@@ -737,17 +734,7 @@ class StreamingInputSignalMixin:
             check_dynamic_sched_cluster_shape(use_2cta_instrs, cluster_shape_mn)
         self.device_layout = device_layout
         self.use_pdl = use_pdl
-        self.launch_pdl_dependents_at_all_streaming_signal_slots_ready = launch_pdl_dependents_at_all_streaming_signal_slots_ready
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
-        self.trigger_warp_id = None
-
-    def streaming_input_trigger_warps(self, first_free_warp_id: int) -> List[int]:
-        """``launch_pdl_dependents_at_all_streaming_signal_slots_ready``: one more warp, which only waits for every
-        ``signal[]`` entry and then triggers; its id in a list (else empty), for the kernel's warp list."""
-        if not self.launch_pdl_dependents_at_all_streaming_signal_slots_ready:
-            return []
-        self.trigger_warp_id = first_free_warp_id
-        return [first_free_warp_id]
 
     def streaming_input_workspace_bytes(self) -> int:
         """Workspace bytes after the claim counter: ``signal[]`` and the scheduler state (0 without a producer)."""
@@ -774,7 +761,8 @@ class StreamingInputSignalMixin:
 
     def create_streaming_input_scheduler(self, sched_params, padded_offsets, counter_ptr, sched_storage, zero):
         """In the kernel: the signal scheduler, or the stock persistent one.  ``zero``: ``release_zero(<the kernel's
-        release-zero argument>)``, which the host passes with the signal scheduler (consume-then-arrive slot release)."""
+        release-zero argument>)``, which the host passes with the signal scheduler (consume-then-arrive slot release).
+        The kernel's ``FIX_PAD_SIZE`` is its expert row alignment."""
         if self.use_streaming_signal_sched:
             return MoEStreamingInputBlockSignalTileScheduler.create(
                 sched_params,
@@ -782,6 +770,7 @@ class StreamingInputSignalMixin:
                 counter_ptr=counter_ptr,
                 sched_storage=sched_storage,
                 streaming_signal_capacity=self.streaming_signal_capacity,
+                rows_alignment=self.FIX_PAD_SIZE,
                 release_zero=zero,
                 device_layout=self.device_layout,
             )
@@ -799,14 +788,6 @@ class StreamingInputSignalMixin:
         """At kernel entry: ``launch_pdl_dependents_at_entry`` lets this kernel's own dependent launch."""
         if const_expr(self.launch_pdl_dependents_at_entry):
             cute.arch.griddepcontrol_launch_dependents()
-
-    @cute.jit
-    def streaming_input_trigger_warp(self, warp_idx, scheduler) -> None:
-        """The trigger warp's whole job: wait until every ``signal[]`` entry is ready, then launch the dependent."""
-        if const_expr(self.launch_pdl_dependents_at_all_streaming_signal_slots_ready):
-            if warp_idx == self.trigger_warp_id:
-                scheduler.wait_all_streaming_signal_slots_ready()
-                cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def streaming_input_tile_fence(self) -> None:

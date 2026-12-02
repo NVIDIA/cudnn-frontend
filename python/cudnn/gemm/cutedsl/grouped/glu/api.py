@@ -1598,7 +1598,7 @@ def grouped_gemm_glu_wrapper_sm100(
     mma_tiler_mn: Optional[Tuple[int, int]] = None,
     cluster_shape_mn: Optional[Tuple[int, int]] = None,
     sf_vec_size: int = 16,
-    vector_f32: bool = False,
+    vector_f32: Optional[bool] = None,
     m_aligned: int = 256,
     discrete_col_sfd: bool = False,
     act_func: str = "swiglu",

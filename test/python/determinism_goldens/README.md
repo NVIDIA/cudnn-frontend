@@ -50,38 +50,6 @@ pytest -m L0 -n 0 -rs "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8D64Pa
   "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestDenseFp8SwapAB" sdpa/frost/test_sdpa_fwd_small_fp8_explicit_engines.py
 ```
 
-### H100 SM90 BF16 grouped GEMM determinism (2026-11-22)
-
-Forward and dgrad have no golden record. Replay, batch invariance and warm stress cover both
-directions and both warp-group schedules; `test_sm90_pingpong_matches_cooperative` checks that
-pingpong (128x192 tile, (2, 1) cluster) gives the cooperative bytes for forward and dgrad.
-
-Wgrad has no golden record either. Warm stress at the same setup: 0 wrong of 3000 warm + 3000
-poisoned wgrad launches. The tile-info case `test_sm90_wgrad_warm_stress` (K = 64, 256 tokens per
-expert) covers wgrad's tile-info slot release sites.
-
-Runtime: NVIDIA H100 80GB HBM3 (SM90, 132 SMs, x86-64 host), PyTorch 2.14.0+cu130,
-CUDA 13.0, driver API 13020, cuDNN 92400, CuTe DSL 4.8.0, tvm-ffi 0.1.16,
-compute-sanitizer 2026.1.1.0; source built from the commit under test.
-
-```
-G=gemm/cutedsl
-F=$(ls $G/test_grouped_gemm*sm90*.py)
-CUBLAS_WORKSPACE_CONFIG=:4096:8 pytest -m L0 $F
-```
-
-- L0: 113 passed, 0 skipped. D is scaled once per row by `alpha * prob`,
-  at most one bf16 ulp from `(acc * alpha) * prob`.
-- Replay: 8 fresh-buffer launches against concurrent second-stream work. Batch invariance:
-  alone, packed, reordered, duplicated, changed neighbors. Pingpong also: bytes equal to
-  cooperative 128x192, claim-order invariance down to one persistent cluster.
-- Warm stress (M = 8 x 512, N = 2048, K = 4096, 132 CTAs): 0 wrong of 3000 warm + 3000
-  poisoned launches for forward and dgrad; the unsafe control failed 200 of 200.
-  The tile-info case (`test_sm90_tile_info_warm_stress`: K = 64; about 12 (cooperative)
-  or 16 (pingpong) tiles per CTA) covers the tile-info slot release sites.
-- compute-sanitizer: racecheck and synccheck 0 errors; memcheck 0 device
-  errors (exit 99 on 28 host API messages: cuda-python requests CUDA 13030 > driver 13020).
-
 ### SM90 batch-invariant SDPA forward
 
 Engine 20571 (`sdpa_fwd_sm90_bi`, the `BATCH_INVARIANT` numerical note) kept O and FP32 Stats bytewise across every phase,
@@ -401,6 +369,43 @@ the default tuning's output bytes over repeated calls. These checks do not
 cover replay under concurrent work, batch invariance, warm stress or goldens,
 and no golden files are recorded.
 
+### H100 SM90 BF16 grouped GEMM determinism (2026-11-22)
+
+Forward and dgrad have no golden record. Replay, batch invariance and warm stress cover both
+directions and both warp-group schedules; `test_sm90_pingpong_matches_cooperative` checks that
+pingpong (128x192 tile, (2, 1) cluster) gives the cooperative bytes for forward and dgrad.
+
+Wgrad has no golden record either. Warm stress at the same setup: 0 wrong of 3000 warm + 3000
+poisoned wgrad launches. The tile-info case `test_sm90_wgrad_warm_stress` (K = 64, 256 tokens per
+expert) covers wgrad's tile-info slot release sites.
+
+Runtime: NVIDIA H100 80GB HBM3 (SM90, 132 SMs, x86-64 host), PyTorch 2.14.0+cu130,
+CUDA 13.0, driver API 13020, cuDNN 92400, CuTe DSL 4.8.0, tvm-ffi 0.1.16,
+compute-sanitizer 2026.1.1.0; source built from the commit under test.
+
+```
+G=gemm/cutedsl
+F=$(ls $G/test_grouped_gemm*sm90*.py)
+CUBLAS_WORKSPACE_CONFIG=:4096:8 pytest -m L0 $F
+```
+
+- L0: 113 passed, 0 skipped. D is scaled once per row by `alpha * prob`,
+  at most one bf16 ulp from `(acc * alpha) * prob`.
+- Replay: 8 fresh-buffer launches against concurrent second-stream work. Batch invariance:
+  alone, packed, reordered, duplicated, changed neighbors. Pingpong also: bytes equal to
+  cooperative 128x192, claim-order invariance down to one persistent cluster.
+- Warm stress (M = 8 x 512, N = 2048, K = 4096, 132 CTAs): 0 wrong of 3000 warm + 3000
+  poisoned launches for forward and dgrad; the unsafe control failed 200 of 200.
+  The tile-info case (`test_sm90_tile_info_warm_stress`: K = 64; about 12 (cooperative)
+  or 16 (pingpong) tiles per CTA) covers the tile-info slot release sites.
+- compute-sanitizer: racecheck and synccheck 0 errors; memcheck 0 device
+  errors (exit 99 on 28 host API messages: cuda-python requests CUDA 13030 > driver 13020).
+
+GLU and dGLU have no golden record either. `test_sm90_glu_pingpong_with_c` and
+`test_sm90_glu_pingpong_matches_cooperative_and_fp16` check that the GLU pingpong schedule gives
+the cooperative bytes. Warm stress at the same setup: 0 wrong of 3000 warm + 3000 poisoned
+launches for GLU and dGLU. The tile-info case `test_sm90_glu_tile_info_warm_stress` (K = 64)
+covers the tile-info slot release sites.
 ### SM90 dedicated D128 additive-bias forward (issue #378) (2026-11-23)
 
 `sdpa/frost/test_sdpa_bias_sm90_determinism.py` adds 4 L0 forward-only cases for
@@ -572,12 +577,6 @@ change: **40 passed, 0 skipped** (16 replay, 16 batch invariance, 8 golden;
 runtime key `60a5ec93deccba7a`). SM103 and SM107 are unverified. SwiGLU bytes
 were additionally compared against the pre-change kernel on 28 configurations
 (standard BF16/FP32/FP8, MXFP8, MXFP4, NVFP4; both tiles): all identical.
-
-GLU and dGLU have no golden record either. `test_sm90_glu_pingpong_with_c` and
-`test_sm90_glu_pingpong_matches_cooperative_and_fp16` check that the GLU pingpong schedule gives
-the cooperative bytes. Warm stress at the same setup: 0 wrong of 3000 warm + 3000 poisoned
-launches for GLU and dGLU. The tile-info case `test_sm90_glu_tile_info_warm_stress` (K = 64)
-covers the tile-info slot release sites.
 
 ### GH200 block-sparse attention and causal convolution goldens (2026-11-19)
 
@@ -1799,10 +1798,9 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_canonical.py` | `GroupedGemmGluHadamardQuantSm100` and its wrapper, natural tensor ranks with either GLU branch order | C, D/RHT payloads and scales; legacy-rank equality, replay, batch invariance and graph replay | — |
 | `gemm/cutedsl/test_gemm_glu_determinism.py` | `cudnn.ops.gemm_glu_forward`, `swiglu` and `geglu`, standard and block-scaled | AB12, C, FP4-input amax (replay only) | Unsupported (forward-only fusion) |
 | `gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_determinism.py` | `grouped_gemm_glu_hadamard_quant_wrapper_sm100` | C, D, columnwise RHT data and GEMM-blocked scales | Unsupported (forward-only fusion) |
-| `gemm/cutedsl/test_grouped_gemm_streaming_signal_determinism.py` | `MoEGroupedGemmBf16Kernel`, `MoEGroupedGemmGluBiasBf16Kernel` with `streaming_signal_capacity` (host / device layout, PDL) or `streaming_output_notify=N_CHUNK` | BF16 C and D over the experts' rows | Unsupported (forward-only kernels) |
-| `gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` | `BlockScaledMoEGroupedGemmQuantKernel` (SM100), MXFP8, with `streaming_output_notify=N_CHUNK`; `BlockScaledMoEGroupedGemmGluBiasKernel` (SM100), MXFP8 SwiGLU, with `streaming_signal_capacity` (host / device layout, PDL trigger; stock or compact SFA); the dSwiGLU kernels `MoEGroupedGemmDgluDbiasBf16Kernel` and `BlockScaledMoEGroupedGemmDgluDbiasKernel` (SM100, `deterministic=True`) with `streaming_signal_capacity` (PDL entry trigger; MXFP8: stock or compact SFA) | BF16 D (FC2); BF16 C and D (FC1) over the experts' rows | dGLU: BF16 D and the FP32 dprob slots over the experts' rows: replay, producer release order, batch invariance, claim-slot warm stress |
 | `gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py` | `grouped_gemm_dglu_wrapper_sm100`, BF16 kernel with `deterministic=True` | — | dprob and D_row: replay under concurrent work (both activations, dense/discrete, static/dynamic scheduler, ragged and empty experts), expert reorder, duplicate and neighbor isolation in both GLU orders; launch-stream ordering; D_row equal to the atomic path |
 | `gemm/cutedsl/test_grouped_gemm_streaming_signal_determinism.py` | `MoEGroupedGemmBf16Kernel`, `MoEGroupedGemmGluBiasBf16Kernel` with `streaming_signal_capacity` (host / device layout, PDL) or `streaming_output_notify=N_CHUNK` | BF16 C and D over the experts' rows | Unsupported (forward-only kernels) |
+| `gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` | `BlockScaledMoEGroupedGemmQuantKernel` (SM100), MXFP8, with `streaming_output_notify=N_CHUNK`; `BlockScaledMoEGroupedGemmGluBiasKernel` (SM100), MXFP8 SwiGLU, with `streaming_signal_capacity` (host / device layout, PDL trigger; stock or compact SFA); the dSwiGLU kernels `MoEGroupedGemmDgluDbiasBf16Kernel` and `BlockScaledMoEGroupedGemmDgluDbiasKernel` (SM100, `deterministic=True`) with `streaming_signal_capacity` (PDL entry trigger; MXFP8: stock or compact SFA) | BF16 D (FC2); BF16 C and D (FC1) over the experts' rows | dGLU: BF16 D and the FP32 dprob slots over the experts' rows: replay, producer release order, batch invariance, claim-slot warm stress |
 | `TestKDA` | `kimi_delta_attention` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `hopper/test_kda_sm90_local_precision.py` | `kimi_delta_attention`, pinned `kda_hopper_cuda` | output, FP32 final state | BF16 dQ/dK/dV; FP32 dG/dBeta/dInitialState |
 | `causal_conv1d/cutedsl/test_causal_conv1d_update_determinism.py` | `cudnn.ops.causal_conv1d_update`, FP16 width-four decode | FP16 output and mutated state | Unsupported (inference only) |
@@ -3789,7 +3787,7 @@ as part of this addition.
 options of the SM100 block-scaled kernels (dense weights, dynamic scheduler, E4M3/E8M0 inputs quantized once and reused
 unchanged): `streaming_output_notify=N_CHUNK` on the MXFP8 quant kernel (FC2, BF16 D, cluster (2, 1) with the 256 x 256
 2-CTA tile and (1, 1) with the 128 x 256 1-CTA tile), and `streaming_signal_capacity` on the MXFP8 SwiGLU kernel (FC1,
-BF16 C and D, host or `device_layout` expert layout with the all-slots-ready PDL trigger; stock SF atoms or
+BF16 C and D, host or `device_layout` expert layout with the PDL entry trigger; stock SF atoms or
 `compact_sfa_sf_warp`, compact E8M0 rows from which the SF warp builds the atoms) and on the BF16 and MXFP8 dSwiGLU
 kernels (FC1's backward, `deterministic=True`: one FP32 dprob slot per N tile; optional PDL entry trigger). The options
 reorder tiles only, so every case compares raw bytes (FC2 D; FC1 C and D; dGLU D and dprob) with the stock dynamic
@@ -11098,6 +11096,39 @@ cluster and one with the (128, 256) tile. Racecheck ran the two default-tile
 launches. SM103 and SM107 were not run, only compiled: ptxas 13.4.92 reports
 0 spills for the deterministic configurations, 26 on sm_100a and 24 on sm_107a.
 
+### Grouped BF16 dGLU deterministic dprob - SM90 kernel, 2026-11-23 UTC
+
+The SM90 (Hopper) BF16 dGLU kernel takes the same `deterministic=True` flag:
+each (token, N-tile) partial goes to its own FP32 slot, with one slot per
+SM90 N tile (128 or 256 columns, rounded up to whole clusters along N). The
+wrapper zero-fills the slots and sums them on the launch stream, as on SM100.
+`gemm/cutedsl/test_grouped_gemm_dglu_bf16_sm90_determinism.py` (18 L0 cases,
+plus an L1 case at the DeepSeek-V3 FC2 dgrad shape) checks replay under
+concurrent work at both tiles and the (1, 2) and (2, 2) clusters. It also
+checks partial N tiles, expert reorder, solo, duplicate and changed-neighbor
+runs, D_row against the atomic path, dprob against the Torch reference,
+empty experts, the launch stream, and dbias and JAX rejections.
+
+On H100 (NVIDIA H100 80GB HBM3, SM90), the suite passed 19
+of 19 (L0 and L1). The L1 control shows the atomic dprob changed in 19 of 19
+replays, in up to 6444 of 8192 rows, while the deterministic path replayed
+bitwise and D never changed. The full SM90 L0 regression passed 235 of 235,
+and compute-sanitizer memcheck (2 cases,
+including N tiles rounded up to whole clusters), racecheck and synccheck found
+nothing. Cost on fc2 dGLU (deterministic / atomic time): EP8 and EP4
+DeepSeek-V3 and qwen38_2p4t measured 1.007 to 1.009 gated and 0.991 to 1.006
+back-to-back.
+
+Before the H100 run, compile checks: with CuTe DSL
+4.8.0 and ptxas 13.2.86 for sm_90a, all nine dGLU configurations report 0
+spills and no warnings, with the flag off and on. setmaxnreg stays at 56/224.
+With the flag off, the SM90 PTX is byte-identical to the kernel before the flag was added in 9 of 9
+configurations, and the SM100 BF16 dGLU PTX is byte-identical in 36 of 36.
+On GB200, the suite runs on the SM100 kernel when its SM90 gate is removed;
+18 of 19 cases pass. The JAX case fails because it targets the SM90-only
+rejection. At the L1 shape, the SM100 atomic dprob changed in 19 of 19
+replays, in up to 4450 of 8192 rows.
+
 ### Phase 1 SM100/SM103 loss-byte expectations — 2026-11-24
 
 Pipeline 85038338, job 569171688, reports `replay 2 loss: 1/4 bytes differ`
@@ -11503,36 +11534,3 @@ Sanitizers use `CUDNN_TEST_NO_ISOLATION=1`, `--report-api-errors no`,
 `--target-processes all`, `--error-exitcode 99`, and pytest `-m L0 -k
 'interleave128_boundaries or default_and_advertised_geometry' -s` on the
 ordinary GLU, H+amax layout and H+quant gate-order suites.
-
-### Grouped BF16 dGLU deterministic dprob - SM90 kernel, 2026-11-23 UTC
-
-The SM90 (Hopper) BF16 dGLU kernel takes the same `deterministic=True` flag:
-each (token, N-tile) partial goes to its own FP32 slot, with one slot per
-SM90 N tile (128 or 256 columns, rounded up to whole clusters along N). The
-wrapper zero-fills the slots and sums them on the launch stream, as on SM100.
-`gemm/cutedsl/test_grouped_gemm_dglu_bf16_sm90_determinism.py` (18 L0 cases,
-plus an L1 case at the DeepSeek-V3 FC2 dgrad shape) checks replay under
-concurrent work at both tiles and the (1, 2) and (2, 2) clusters. It also
-checks partial N tiles, expert reorder, solo, duplicate and changed-neighbor
-runs, D_row against the atomic path, dprob against the Torch reference,
-empty experts, the launch stream, and dbias and JAX rejections.
-
-On H100 (NVIDIA H100 80GB HBM3, SM90), the suite passed 19
-of 19 (L0 and L1). The L1 control shows the atomic dprob changed in 19 of 19
-replays, in up to 6444 of 8192 rows, while the deterministic path replayed
-bitwise and D never changed. The full SM90 L0 regression passed 235 of 235,
-and compute-sanitizer memcheck (2 cases,
-including N tiles rounded up to whole clusters), racecheck and synccheck found
-nothing. Cost on fc2 dGLU (deterministic / atomic time): EP8 and EP4
-DeepSeek-V3 and qwen38_2p4t measured 1.007 to 1.009 gated and 0.991 to 1.006
-back-to-back.
-
-Before the H100 run, compile checks: with CuTe DSL
-4.8.0 and ptxas 13.2.86 for sm_90a, all nine dGLU configurations report 0
-spills and no warnings, with the flag off and on. setmaxnreg stays at 56/224.
-With the flag off, the SM90 PTX is byte-identical to the kernel before the flag was added in 9 of 9
-configurations, and the SM100 BF16 dGLU PTX is byte-identical in 36 of 36.
-On GB200, the suite runs on the SM100 kernel when its SM90 gate is removed;
-18 of 19 cases pass. The JAX case fails because it targets the SM90-only
-rejection. At the L1 shape, the SM100 atomic dprob changed in 19 of 19
-replays, in up to 4450 of 8192 rows.
