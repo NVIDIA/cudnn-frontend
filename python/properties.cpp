@@ -655,7 +655,8 @@ init_properties(py::module_& m) {
         .value("CTA_GROUP", cudnn_frontend::KnobType_t::CTA_GROUP)
         .value("WARPS_M", cudnn_frontend::KnobType_t::WARPS_M)
         .value("WARPS_N", cudnn_frontend::KnobType_t::WARPS_N)
-        .value("CLUSTER_K_REDUCE", cudnn_frontend::KnobType_t::CLUSTER_K_REDUCE);
+        .value("CLUSTER_K_REDUCE", cudnn_frontend::KnobType_t::CLUSTER_K_REDUCE)
+        .value("KV_CHUNK_SPLIT", cudnn_frontend::KnobType_t::KV_CHUNK_SPLIT);
     m.attr("FRONTEND_KNOB_TYPE_BASE") = py::int_(cudnn_frontend::FRONTEND_KNOB_TYPE_BASE);
     m.def(
         "is_frontend_knob_type",

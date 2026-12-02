@@ -97,6 +97,8 @@ class _Run:
         if plan is not None:
             self.g.select_plan(plan)
             self.g.build_plans()
+            # Each plan sizes its own workspace: a split placement holds its chunk partials there.
+            self.ws = torch.empty(max(self.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
         self.out["o"].fill_(float("nan"))
         self.out["stats"].fill_(float("nan"))
         self.ws.fill_(255)
@@ -449,10 +451,32 @@ def test_unserved_request_raises_instead_of_falling_back(when):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("sink_value", [None, 2.0], ids=["no_sink", "sink"])
+def test_every_plan_matches_the_fused_rows(sink_value):
+    """Every plan the note offers for dense-Q graphs -- the fused fold and the split placement (KV_CHUNK_SPLIT: one
+    absolute chunk per CTA, then the ordered fixup), packed or not, in any scheduler order -- stores the THD fused rows."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
+    reference = _thd(reqs, _full(reqs), d, dtype, sink=sink).launch()
+    n = reqs[0][0].shape[0]
+    split_seen = False
+    for label, run in (
+        ("paged decode", _dense(reqs, [(0, p, p + 1) for p in (511, 512, 1023, n - 1)] + [(1, 516, 517), (3, 0, 1)], d, dtype, sink=sink, page=64)),
+        ("dense prefill", _dense(reqs, _full(reqs), d, dtype, sink=sink)),
+    ):
+        for plan in run.plans:
+            knobs = run.g.get_engine_and_knobs_at_index(plan)[1]
+            split_seen |= knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+    assert split_seen
+
+
+@pytest.mark.L0
 def test_keyless_row_stores_the_sink():
     """A live query with no real key keeps O = +0 and stores the sink logit itself as Stats (natural base), whether the
-    head's sink is disabled (-inf) or finite, as the non-invariant normalizer does."""
-    dtype, d, b, s_q, s_kv = torch.bfloat16, 128, 2, 5, 96
+    head's sink is disabled (-inf) or finite, as the non-invariant normalizer does; fused and split (the fixup) alike."""
+    dtype, d, b, s_q, s_kv = torch.bfloat16, 128, 2, 5, 1100
     gen = torch.Generator(device="cuda").manual_seed(7)
     q = torch.randn(b, H_Q, s_q, d, generator=gen, device="cuda").to(dtype)
     k = torch.randn(b, H_KV, s_kv, d, generator=gen, device="cuda").to(dtype)
@@ -468,9 +492,77 @@ def test_keyless_row_stores_the_sink():
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
     vp[o], vp[st] = out["o"], out["stats"]
     run = _Run(g, vp, out, [], _plans(g))
+    assert any(run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1 for plan in run.plans)
     for plan in run.plans:
         run.launch(plan)
         assert torch.equal(_bits(out["o"][0]), _bits(torch.zeros_like(out["o"][0]))), "a keyless row's O is +0"
         expected = sink.view(H_Q, 1).expand(H_Q, s_q)
         assert torch.equal(_bits(out["stats"][0, :, :, 0]), _bits(expected.contiguous())), "a keyless row's Stats is its sink logit"
         assert not out["o"][1].isnan().any() and not out["stats"][1].isnan().any()
+
+
+_SERDES_CHILD = r"""
+import hashlib, json, sys, torch, cudnn
+from cudnn.frost import compiled_cache
+mode, blob_dir = sys.argv[1:3]
+gen = torch.Generator(device="cuda").manual_seed(11)
+q, k, v = (torch.randn(1, h, 1100, 128, generator=gen, device="cuda").to(torch.bfloat16) for h in (8, 2, 2))
+o, st = torch.empty_like(q), torch.empty(1, 8, 1100, 1, device="cuda", dtype=torch.float32)
+pack = {1: q, 2: k, 3: v, 4: o, 5: st}
+
+def run(g):
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    o.fill_(float("nan")); st.fill_(float("nan"))
+    g.execute(pack, ws); torch.cuda.synchronize()
+    return [hashlib.sha256(x.contiguous().view(torch.uint8).cpu().numpy().tobytes()).hexdigest() for x in (o, st)]
+
+def graph():
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    qi, ki, vi = (g.tensor_like(x).set_uid(u) for u, x in ((1, q), (2, k), (3, v)))
+    oi, si = g.sdpa(q=qi, k=ki, v=vi, generate_stats=True, attn_scale=128 ** -0.5, use_causal_mask_bottom_right=True)
+    oi.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride())).set_uid(4)
+    si.set_output(True).set_dim(list(st.shape)).set_stride(list(st.stride())).set_data_type(cudnn.data_type.FLOAT).set_uid(5)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate(); g.build_operation_graph(); g.create_execution_plans([cudnn.heur_mode.A]); g.check_support()
+    return g
+
+out = {}
+if mode == "produce":
+    for i in range(len(graph().plans)):
+        g = graph()
+        g.select_plan(i); g.build_plans()
+        split = g.get_engine_and_knobs_at_index(i)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+        out[str(i)] = dict(split=split, digest=run(g), name=g.get_plan_name_at_index(i))
+        open(f"{blob_dir}/{i}.bin", "wb").write(g.serialize(as_bytes=True))
+else:
+    for i in sys.argv[3:]:
+        g = cudnn.pygraph()
+        g.deserialize(open(f"{blob_dir}/{i}.bin", "rb").read(), enforce_precompiled=True)
+        out[i] = dict(digest=run(g), misses=compiled_cache.stats()["misses"])
+print(json.dumps(out))
+"""
+
+
+def _serdes_child(cache_dir, *argv):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, CUDNN_FRONTEND_COMPILED_CACHE=str(cache_dir))
+    env.pop("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", None)
+    out = subprocess.run([sys.executable, "-c", _SERDES_CHILD, *map(str, argv)], env=env, capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stderr[-3000:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.L0
+def test_every_plan_restores_precompiled_in_a_fresh_process(tmp_path):
+    """Every plan the note offers, the split placement's ordered fixup included, serializes with all its kernels: a fresh
+    process with an empty compiled cache restores it with compilation refused and stores the same bits."""
+    produced = _serdes_child(tmp_path / "producer_cache", "produce", tmp_path)
+    assert any(p["split"] for p in produced.values()), produced
+    restored = _serdes_child(tmp_path / "consumer_cache", "consume", tmp_path, *produced)
+    for i, plan in produced.items():
+        assert restored[i]["digest"] == plan["digest"], plan["name"]
+    assert all(r["misses"] == 0 for r in restored.values()), restored
