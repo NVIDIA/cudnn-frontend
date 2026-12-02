@@ -119,6 +119,8 @@ def hadamard_in(rmem_src: cute.Tensor, cols: cutlass.Constexpr, tmem_ptr, tidx):
 
 @cute.jit
 def hadamard_transpose_in(sD, d_buffer, feature_offset: cutlass.Constexpr, tmem_ptr, tidx):
+    # The MMA reads BF16 pairs from eight 32-bit TMEM columns.
+    packed_cols = HADAMARD_SIZE // 2
     tmem_ptr = cute.make_ptr(
         cutlass.Float32,
         tmem_ptr.toint(),
@@ -127,26 +129,27 @@ def hadamard_transpose_in(sD, d_buffer, feature_offset: cutlass.Constexpr, tmem_
     )
     tmem_tensor = cute.make_tensor(
         tmem_ptr,
-        cute.make_layout((128, HADAMARD_SIZE), stride=(TMEM_ROW_STRIDE, 1)),
+        cute.make_layout((128, packed_cols), stride=(TMEM_ROW_STRIDE, 1)),
     )
 
-    st_atom = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition.x16), cutlass.Float32)
+    st_atom = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition.x8), cutlass.Float32)
     tiled_st = tcgen05.make_tmem_copy(st_atom, tmem_tensor)
     thr_st = tiled_st.get_slice(tidx)
 
-    cT = cute.make_identity_tensor((128, HADAMARD_SIZE))
-    t_c_st = thr_st.partition_S(cT)
-    rmem_src = cute.make_rmem_tensor(t_c_st.shape, cutlass.BFloat16)
+    coords = thr_st.partition_S(cute.make_identity_tensor((128, packed_cols)))
+    rmem_packed = cute.make_rmem_tensor(coords.shape, cutlass.Float32)
+    rmem_src = cute.recast_tensor(rmem_packed, cutlass.BFloat16)
     for i in cutlass.range_constexpr(cute.size(rmem_src)):
-        row = cute.get(t_c_st[i], mode=[0])
-        token_offset = cute.get(t_c_st[i], mode=[1])
+        coord = coords[i // 2]
+        row = cute.get(coord, mode=[0])
+        token_offset = cute.get(coord, mode=[1]) * 2 + i % 2
         token_block = row // HADAMARD_SIZE
         feature = (row % HADAMARD_SIZE) + feature_offset
         token = token_block * HADAMARD_SIZE + token_offset
         rmem_src[i] = sD[(token, feature, d_buffer)].to(cutlass.BFloat16)
 
     t_d_st = thr_st.partition_D(tmem_tensor)
-    cute.copy(thr_st, cute.recast_tensor(rmem_src, cutlass.Float32), t_d_st)
+    cute.copy(thr_st, rmem_packed, t_d_st)
 
 
 @cute.jit
