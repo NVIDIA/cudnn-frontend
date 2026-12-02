@@ -85,7 +85,13 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert mask != "window_narrow" or (row, phase) == ("sdpa_bwd_sm80", "prefill_det"), key  # a row-local key
         assert group != "gqa_body" or (row, layout, phase in ("mtp", "prefill")) == ("sdpa_fwd_prefill_sm120", "paged", True), key
         sm100_window_q1 = (row, phase, layout, mask) == ("sdpa_fwd_prefill_sm100", "q1", "paged", "window")
-        assert group != "gqa_partial" or (row, phase) in (("sdpa_fwd_prefill_sm107", "verify"), ("sdpa_fwd_prefill_sm90", "q1")) or sm100_window_q1, key
+        sm107_paged_thd = (row, phase, layout) == ("sdpa_fwd_prefill_sm107", "prefill", "paged") and heads in ((512, 512), (192, 192))
+        assert (
+            group != "gqa_partial"
+            or (row, phase) in (("sdpa_fwd_prefill_sm107", "verify"), ("sdpa_fwd_prefill_sm90", "q1"))
+            or sm100_window_q1
+            or sm107_paged_thd
+        ), key
         assert group != "gqa_long_cache" or (row, heads, layout, mask, kv_off_tile) == ("sdpa_fwd_prefill_sm100", (192, 128), "dense", "window", False), key
         assert isinstance(kv_off_tile, bool)
         assert entry.direction in ("always", "never", "ge", "le") and entry.study
@@ -183,6 +189,19 @@ def test_kv_off_the_tile_is_its_own_class_with_its_own_entry():
             continue
         twin = key[:-1] + (not key[-1],)
         assert twin in pt.TABLE or twin in pt.HAND_RULE_SIDES, key
+
+
+@pytest.mark.L0
+def test_rubin_paged_thd_prefill_keys_its_pack_regime():
+    """Rubin THD prefill over page pools at D512 / D192x192 keys whole, partial and unpacked GQA packs apart: a partial pack
+    (D512 2x2: 8 of 24 heads per tile) and an unpacked group (D192 G = 12) run different regimes from whole packs."""
+    row = "sdpa_fwd_prefill_sm107"
+    base = dict(device_cc=(10, 7), device_sm_count=208, b=2, s_q=64, s_kv=512, page_size=64, padded=True, thd=True, has_paged_kv=True)
+    assert pt.class_key(row, _facts(d_qk=512, d_v=512, h_q=24, h_kv=1, **base))[8] == "gqa_partial"
+    assert pt.class_key(row, _facts(d_qk=512, d_v=512, h_q=16, h_kv=2, **base))[8] == "gqa"
+    assert pt.class_key(row, _facts(d_qk=192, d_v=192, h_q=24, h_kv=2, **base))[8] == "gqa_unpacked"
+    assert pt.class_key(row, _facts(d_qk=192, d_v=192, h_q=16, h_kv=2, **base))[8] == "gqa"
+    assert pt._sm107_paged_thd_pack_regime(row, _facts(d_qk=192, d_v=192, h_q=24, h_kv=2, **dict(base, thd=False))) is None  # dense Q
 
 
 @pytest.mark.L0
