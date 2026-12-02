@@ -393,14 +393,15 @@ def test_sm90_thd_mla_score_max_replay(packing, dtype, scale):
     assert torch.equal(maxima, previous)
 
 
-def test_sm90_packed_mla_causal_tile_order():
+@pytest.mark.parametrize("heads", [3, 32])
+def test_sm90_packed_mla_causal_tile_order(heads):
     from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_NATURAL
 
     # Unequal lengths, partial tiles and a zero-Q sequence. Padded gaps also catch writes by idle CTAs.
     args = ([89, 0, 131], [97, 5, 80], {"q": [0, 8, 2], "o": [4, 2, 11], "stats": [2, 12, 1]})
 
     def outputs(policy):
-        _, storage, _ = _run_padded(*args, h_q=3, h_kv=3, mask="causal", stats="token_major", score_max=True, sched_policy=policy)
+        _, storage, _ = _run_padded(*args, h_q=heads, h_kv=heads, mask="causal", stats="token_major", score_max=True, sched_policy=policy)
         return storage["o"], storage["stats"]
 
     natural = outputs(SCHED_NATURAL)

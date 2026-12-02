@@ -287,6 +287,9 @@ from whatever GPU you have.**
 
 **Rule S13 — Register redistribution must converge at warpgroup scope.**
 
+- Budget register redistribution per resident CTA. For SM90 packed MLA at two CTAs/SM, `cuobjdump --dump-resource-usage` reports
+  80 registers/thread. The producer, softmax and second PV warpgroups share `3 * 80 = 24 + 136 + 80` registers per lane across the
+  three roles. Check the compiled register count together with the SASS release/allocation operands when changing this partition.
 - All four warps of a warpgroup execute the same `setmaxnreg`. Put the shared service-role release before branching
   into role warps; keep the original register budget reachable by every releasing warp.
 - Detector: in PTX/SASS, one common `setmaxnreg.dec` / `USETMAXREG.DEALLOC` site before role dispatch; trace the release

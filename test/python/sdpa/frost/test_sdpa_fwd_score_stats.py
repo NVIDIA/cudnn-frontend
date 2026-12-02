@@ -118,7 +118,8 @@ def test_sm90_packed_mla_scheduler_domain():
     caps = _caps(NAME)
     facts = _facts(device_cc=(9, 0), thd=True, causal=True, h_q=4, h_kv=4, s_q=8192, s_kv=8192, d_qk=192, has_score_sum_exp=False)
     assert heuristics._sched_points(caps, facts) == [SCHED_LPT, SCHED_NATURAL]
-    for change in ({"s_q": 128}, {"h_q": 32, "h_kv": 32}, {"window_left": 64}):
+    assert heuristics._sched_points(caps, replace(facts, h_q=128, h_kv=128)) == [SCHED_LPT, SCHED_NATURAL]
+    for change in ({"s_q": 128}, {"h_q": 256, "h_kv": 256}, {"window_left": 64}):
         assert heuristics._sched_points(caps, replace(facts, **change)) == [SCHED_NATURAL, SCHED_LPT]
     for change in ({"causal": False}, {"has_score_max": False}, {"d_qk": 128}):
         assert engines.effective_sched_policies(caps, replace(facts, **change)) == {SCHED_NATURAL}
@@ -154,6 +155,24 @@ def test_sm90_packed_mla_max_requires_its_row_port(change):
     validate_params(params)
     with pytest.raises(ValueError, match="packed_score_max requires"):
         validate_params(replace(params, **change))
+
+
+def test_sm90_packed_mla_compile_key_buckets_query_work(monkeypatch):
+    from cudnn.sdpa.fwd.api_dsl import _load_sm90_kernel_module
+    from cudnn.sdpa.fwd.config_sm90 import D512_FLAVOR, TemplateParams
+
+    params = TemplateParams(thd_varlen=True, seq_kv_lens_present=True, has_lse=True, packed_score_max=True, head_tile=192)
+    module = _load_sm90_kernel_module(D512_FLAVOR, params)
+    monkeypatch.setattr(module, "_compile", lambda *args, **kwargs: (args, kwargs))
+
+    def key(sq):
+        qk, vo = (0, 192, 4 * 192, 1), (0, 128, 4 * 128, 1)
+        return module.compile(2, 4, 4, sq, sq, qk, qk, vo, vo, (0, 1, 4), d_qk=192, d_v=128)
+
+    small, large = key(2048), key(8192)
+    assert small == key(1024) and large == key(8193)
+    assert small[0] == large[0] and small[0][3:5] == (0, 0)
+    assert small[1]["two_ctas"] is False and large[1]["two_ctas"] is True
 
 
 def test_sm90_native_mla_template_requires_score_max():

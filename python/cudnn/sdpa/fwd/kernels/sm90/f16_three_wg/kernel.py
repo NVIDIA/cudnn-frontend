@@ -178,8 +178,6 @@ class SM90FusedMultiHeadAttentionForward:
     PV_HALF = HEAD_TILE // 2
     # Two probability slots leave room for the additional Q and K slabs.
     P_STAGES = 2 if QK_TILE == 576 else 3
-    # setmaxnreg budgets per warpgroup: 128 * (24 + 240 + 240) fits the SM's 65,536.
-    REG_BUDGETS = (24, 240, 240)
 
     def __init__(
         self,
@@ -205,9 +203,11 @@ class SM90FusedMultiHeadAttentionForward:
         has_bias: bool = False,
         bias_fp32: bool = False,
         batch_invariant: bool = False,
+        two_ctas: bool = False,
     ):
         """Initialize the SM90 D512 FMHA prefill kernel configuration.
 
+        :param two_ctas: Request two CTAs/SM and the corresponding register partition for packed MLA.
         :param page_size: Dense-Q paged KV specialization; zero means ordinary
             dense or THD KV. Page sizes divide 64 or are multiples of 64, with
             an eight-row minimum for complete SW128 atoms.
@@ -351,7 +351,11 @@ class SM90FusedMultiHeadAttentionForward:
         # Ids 4 and 5 order each compute warpgroup's V-tail zeroing before its PV.
         self.bar_v_tail_base = 4
 
-        self.threads_per_cta = len(self.REG_BUDGETS) * cute.arch.THREADS_PER_WARPGROUP
+        # At two CTAs/SM each role starts with 80 registers/thread. The producer
+        # releases 56 to the QK/softmax warpgroup; the second PV warpgroup keeps 80.
+        self.reg_budgets = (24, 136, 80) if two_ctas else (24, 240, 240)
+        self.min_blocks_per_mp = 2 if two_ctas else 0
+        self.threads_per_cta = len(self.reg_budgets) * cute.arch.THREADS_PER_WARPGROUP
 
         self._setup_attributes()
 
@@ -1165,7 +1169,7 @@ class SM90FusedMultiHeadAttentionForward:
                 output[i] = fp_rn.add(fp_rn.mul(output[i], row_sum_inv[(i // 2) % 2]), cutlass.Float32(0.0))
         else:
             rescale_output(output, row_sum_inv)
-        # The O store stays on the compute warpgroups: WG0 runs at REG_BUDGETS[0]
+        # The O store stays on the compute warpgroups: WG0 runs at its producer budget of 24
         # registers, and there is no fourth warpgroup.
         if cutlass.const_expr(half == 0):
             if work.iterations > 0:
@@ -1364,10 +1368,10 @@ class SM90FusedMultiHeadAttentionForward:
             block_table_v=block_table_v,
         )
         if wg == 0:
-            prims.setmaxregister(self.REG_BUDGETS[0], prims.SetMaxRegisterAction.DECREASE)
+            prims.setmaxregister(self.reg_budgets[0], prims.SetMaxRegisterAction.DECREASE)
             self.tmaldg_warp_group(sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, work)
         elif wg == 1:
-            prims.setmaxregister(self.REG_BUDGETS[1], prims.SetMaxRegisterAction.INCREASE)
+            prims.setmaxregister(self.reg_budgets[1], prims.SetMaxRegisterAction.INCREASE)
             # The compute warpgroups start at threads 128 and 256, so every helper's
             # warpgroup-local index is the global one modulo the warpgroup.
             local_tid = cute.arch.thread_idx()[0] % cute.arch.THREADS_PER_WARPGROUP
@@ -1664,7 +1668,7 @@ class SM90FusedMultiHeadAttentionForward:
                                 score_max[cutlass.Int64(work.batch), cutlass.Int64(head_idx), cutlass.Int64(token)] = maximum
                 self.epilogue(bars, work, tma_o_desc, sO, bi_state.o if cutlass.const_expr(self.bi_merge) else output, row_sum_inv_values, local_tid, half=0)
         else:
-            prims.setmaxregister(self.REG_BUDGETS[2], prims.SetMaxRegisterAction.INCREASE)
+            prims.setmaxregister(self.reg_budgets[2], prims.SetMaxRegisterAction.INCREASE)
             # The WG1 arm's warpgroup-local index and predicate.
             local_tid = cute.arch.thread_idx()[0] % cute.arch.THREADS_PER_WARPGROUP
             if work.q_base < work.q_output_limit:
@@ -2169,7 +2173,7 @@ class SM90FusedMultiHeadAttentionForward:
             )
         else:
             self.kernel(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, read_q_lens, read_kv_lens, scale, bias=bias, score_max=score_max).launch(
-                grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream
+                grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream, min_blocks_per_mp=self.min_blocks_per_mp
             )
 
 
@@ -2227,14 +2231,17 @@ def compile(  # noqa: A001
         raise ValueError("SM90 192-column storage requires D_QK=192 and D_V=128")
     if max(d_qk, d_v) > PARAMS.head_tile:
         raise ValueError("SM90 declared dimensions exceed the specialized head tile")
+    # Small packed problems cannot fill a second resident CTA and benefit from
+    # the larger per-thread budget. Key only the choice, never the exact THD extent.
+    two_ctas = PARAMS.packed_score_max and h_q * ((s_q + TILE_M - 1) // TILE_M) >= 256
     if PARAMS.thd_varlen:
         # A paged plan keeps S_kv: the page-table capacity bounds the KV walk.
         s_q, s_kv = 0, s_kv if PARAMS.page_size else 0
-    return _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, target=target, d_qk=d_qk, d_v=d_v)
+    return _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, target=target, d_qk=d_qk, d_v=d_v, two_ctas=two_ctas)
 
 
 @lru_cache(maxsize=None)
-def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, *, target, d_qk, d_v):
+def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, *, target, d_qk, d_v, two_ctas):
     """Build the compiled launcher for :func:`compile`.
 
     ``compiled_cache`` persists it across processes.
@@ -2244,6 +2251,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
     _cache_key = _template_key(globals(), locals(), "compile")
     kernel = SM90FusedMultiHeadAttentionForward(
         (b, h_q, h_kv, s_q, s_kv),
+        two_ctas=two_ctas,
         in_dtype=STORAGE_DTYPE,
         out_dtype=STORAGE_DTYPE,
         is_causal=PARAMS.causal,

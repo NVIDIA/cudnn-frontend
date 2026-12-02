@@ -598,7 +598,8 @@ For packed THD 192×128, the same engine writes either Stats or `score_max` thro
 Each sequence uses the output’s own offsets and live Q length. Token-major and head-major packing are supported.
 For causal packed MLA with `score_max`, engine 20540 also offers plain LPT. It dispatches high query tiles
 first across heads and sequences while retaining the THD grid and the within-row reduction order.
-The heuristic prefers LPT for plain causal MLA with at least 2048 declared query positions and at most 16 query heads.
+The heuristic prefers LPT for plain causal MLA with at least 2048 declared query positions and at most 128 query heads.
+Packed score-max plans with at least 256 head/query-tile pairs in the declared Q extent use a two-CTA-per-SM launch bound. Smaller problems retain the larger register budget per CTA.
 Engine 20541 also serves this output at Dqk=192, Dv=128 for dense full or causal prefill, optionally with Stats.
 One CTA computes 128 query rows in two independent 64-row warpgroups and streams keys in 64-token tiles.
 Bias, explicit lengths, windows, sinks, packing and split KV are outside this MLA specialization. The three engines are default candidates ranked using the retained historical

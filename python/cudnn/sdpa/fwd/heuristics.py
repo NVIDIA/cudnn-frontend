@@ -1470,9 +1470,8 @@ def _sched_points(caps: Capabilities, facts, *, d128: bool = False) -> List[Opti
         if caps.sm_lo == 90 and SCHED_LPT in domain:
             # Long causal MLA tiles have very different KV walk lengths. Dispatch the longest
             # rows across heads and sequences first so they do not all land in the last wave.
-            # A sliding window caps that cost. At high head counts natural order also retains
-            # more K/V reuse; keep LPT available for tuning outside the measured low-head regime.
-            prefer_lpt = facts.s_q >= 2048 and facts.h_q <= 16 and facts.window_left is None and not facts.right_band_widening
+            # A sliding window caps that cost. Keep natural first outside the tested head range.
+            prefer_lpt = facts.s_q >= 2048 and facts.h_q <= 128 and facts.window_left is None and not facts.right_band_widening
             return [SCHED_LPT, SCHED_NATURAL] if prefer_lpt else [SCHED_NATURAL, SCHED_LPT]
         # A ragged batch walks LIVE units through batch_remap over a
         # machine-sized grid. Only flavors with a THD policy decoder can tune
