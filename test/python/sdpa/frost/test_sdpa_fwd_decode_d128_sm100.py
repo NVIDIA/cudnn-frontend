@@ -176,6 +176,26 @@ def test_decode_cfg_accepts_the_decode_geometry_and_rejects_the_rest():
 
 
 @pytest.mark.L0
+def test_standalone_window_pack_form_reads_the_resolved_width():
+    """The divisor-form flag (``TemplateParams.pack_g_divisor``) is read at the width the plan runs: an omitted cga that resolves
+    to the decode tile packs like an explicit cga1. A group that divides the tile never sets it (both forms pack it whole)."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    def params(b, h_q, h_kv, cga, window):
+        q = torch.empty(b, h_q, 4, D, dtype=torch.bfloat16, device="cuda")
+        kv = torch.empty(b, h_kv, 512, D, dtype=torch.bfloat16, device="cuda")
+        api = SdpaFwdDslSm100(q, kv, kv, torch.empty_like(q), None, window_size_left=window, cga=cga, split_kv=2, pack_gqa=True)
+        assert api.check_support()
+        return api.template_params()
+
+    explicit, auto = params(1, 12, 2, 1, 63), params(1, 12, 2, None, 63)
+    assert auto.cta_mma == explicit.cta_mma == 1
+    assert auto.pack_g_divisor and explicit.pack_g_divisor, "a windowed launch below one wave runs the divisor form at either spelling"
+    assert not params(1, 12, 2, 1, None).pack_g_divisor, "unwindowed: the whole group"
+    assert not params(1, 16, 2, 1, 63).pack_g_divisor and not params(1, 16, 2, None, 63).pack_g_divisor, "G = 8 divides the tile"
+
+
+@pytest.mark.L0
 def test_standalone_cga_domain_cga1_is_a_decode_tile_only_on_d128_f16():
     """The adapter's twin of the engine row's domain (keep the three in lockstep).
     cga1 on the d128 f16/bf16 flavor IS the decode tile; the quantized families
