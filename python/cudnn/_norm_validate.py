@@ -12,7 +12,7 @@ qualify:
   finalizing its operation graph; ``cudnn.norm.affine.validate_graph`` validates them;
 - RMSNorm forward graphs that request the ``BATCH_INVARIANT`` numerical note, which only python engines serve, over
   rows the backend may not lay out, such as rows sliced from wider rows or the per-head rows of a fused QKV
-  projection.
+  projection, and with or without a residual add into X.
 
 Every other norm graph keeps the classic validation, in which ``validate()`` raises the backend's rejection.
 """
