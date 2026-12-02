@@ -739,3 +739,137 @@ def test_paged_thd_decode_engine_guard_is_current(monkeypatch):
         assert err > 0.02, f"cuDNN {cudnn.backend_version()} engine 10 returns the right O (err {err:.1e}): record PAGED_THD_SQ1_WRONG_O_FIXED_IN"
     elif cudnn.backend_version() >= recorded:
         assert err < 0.02, f"cuDNN {cudnn.backend_version()} engine 10 err {err:.1e} at or above the recorded fix {recorded}"
+
+
+# ------------------------------------------------------------------------- SM90 ragged score-output engine-9 guard
+# The native SM90 forward engine (9) fails NVRTC for ragged f16 / bf16 SDPA with score_max / score_sum_exp
+# (NVIDIA/cudnn-frontend#3085); sdpa/fwd/backend_guard.py keeps engine 9 off those graphs until a recorded fix.
+
+_SM90_RAGGED_SCORE = dict(
+    dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=False, device_cc=(9, 0), s_q=1024, s_kv=1024,
+    thd=True, padded=True, has_score_max=True, has_score_sum_exp=True, d_qk=192, d_v=128, h_kv=4, h_q=4,
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("outputs", [dict(), dict(has_score_sum_exp=False), dict(has_score_max=False)], ids=["both", "max", "sum_exp"])
+def test_sm90_ragged_score_engine_guard_arms(monkeypatch, outputs):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92800)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.28.0")
+    excluded = _bg.backend_engine_guard(None, _facts(**{**_SM90_RAGGED_SCORE, **outputs}))
+    assert list(excluded) == [_bg.SM90_RAGGED_SCORE_NVRTC_ENGINE] and "#3085" in excluded[9]
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(thd=False),  # dense graphs build
+        dict(has_score_max=False, has_score_sum_exp=False),  # ragged Stats-only builds
+        dict(device_cc=(10, 0)),
+        dict(dtype=cudnn.data_type.FP8_E4M3),
+        dict(is_backward=True),
+    ],
+)
+def test_sm90_ragged_score_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    assert _bg.backend_engine_guard(None, _facts(**{**_SM90_RAGGED_SCORE, **over})) == {}
+
+
+def test_sm90_ragged_score_engine_guard_version_bounds(monkeypatch):
+    facts = _facts(**_SM90_RAGGED_SCORE)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 91900)  # 9.19.0.56 measured to build
+    assert _bg._sm90_ragged_score_engine_guard(None, facts) == {}
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    monkeypatch.setattr(_bg, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", 93100)
+    assert _bg._sm90_ragged_score_engine_guard(None, facts) == {}
+    monkeypatch.setattr(_bg, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", 93101)
+    assert list(_bg._sm90_ragged_score_engine_guard(None, facts)) == [_bg.SM90_RAGGED_SCORE_NVRTC_ENGINE]
+
+
+def _sm90_ragged_score_graph(implementation=None):
+    """bf16 THD, 2 sequences [256, 768], 4 heads, d192 x 128, causal + padding, Max / SumExp with Stats-style ragged offsets."""
+    import torch
+
+    s, h, dq, dv, lens = 1024, 4, 192, 128, [256, 768]
+    prefix = torch.tensor([0, lens[0], s], device="cuda", dtype=torch.int64)
+    bf16 = torch.bfloat16
+    q = torch.randn(1, s, h, dq, device="cuda", dtype=bf16).transpose(1, 2)
+    k, v = torch.randn_like(q), torch.randn(1, s, h, dv, device="cuda", dtype=bf16).transpose(1, 2)
+    length = torch.tensor(lens, device="cuda", dtype=torch.int32).view(2, 1, 1, 1)
+    g = pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    pack = {}
+
+    def ragged(t, width, dim, output=False):
+        a = g.tensor_like(t).set_dim((2, h, s, dim))
+        off = (prefix * h * width).view(3, 1, 1, 1)
+        oa = g.tensor_like(off)
+        a.set_ragged_offset(oa)
+        pack[a], pack[oa] = t, off
+        return a.set_output(True) if output else a
+
+    Q, K, V = ragged(q, dq, dq), ragged(k, dq, dq), ragged(v, dv, dv)
+    L = g.tensor_like(length)
+    pack[L] = length
+    aux = {}
+    for name in ("score_max", "score_sum_exp"):
+        t = torch.empty(1, s, h, 1, device="cuda", dtype=torch.float32).transpose(1, 2)
+        aux[name] = ragged(t, 1, 1, output=True)
+    O, _ = g.sdpa(
+        q=Q, k=K, v=V, generate_stats=False, attn_scale=dq**-0.5, use_causal_mask=True, use_padding_mask=True,
+        seq_len_q=L, seq_len_kv=L, **aux, **({} if implementation is None else {"implementation": implementation}),
+    )  # fmt: skip
+    o = torch.empty(1, s, h, dv, device="cuda", dtype=bf16).transpose(1, 2)
+    O.set_output(True).set_dim((2, h, s, dv)).set_stride(o.stride())
+    off = (prefix * h * dv).view(3, 1, 1, 1)
+    oa = g.tensor_like(off)
+    O.set_ragged_offset(oa)
+    pack[O], pack[oa] = o, off
+    g.validate()
+    g.build_operation_graph()
+    return g, pack
+
+
+def _requires_sm90_ragged_score_device():
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("the SM90 ragged score-output guard covers cc 9.0 devices")
+    if cudnn.backend_version() < _bg.SM90_RAGGED_SCORE_NVRTC_SINCE:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} predates the defect (9.20.0)")
+
+
+@pytest.mark.parametrize("implementation", ["AUTO", "COMPOSITE"])
+def test_sm90_ragged_score_graph_never_offers_the_failing_engine_and_builds(monkeypatch, implementation):
+    """AUTO graphs list global engine ids (the failing engine is 9), COMPOSITE graphs the backend's own (the same engine is 2)."""
+    _requires_sm90_ragged_score_device()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    g, pack = _sm90_ragged_score_graph(getattr(cudnn.attention_implementation, implementation))
+    excluded = g._backend_engine_exclusions()
+    assert list(excluded) == [_bg.SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if implementation == "COMPOSITE" else _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE]
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    assert not set(excluded) & {int(p.engine_id) for p in g.plans}
+    _run_plan(g, pack, 0)
+
+
+def test_sm90_ragged_score_engine_guard_is_current(monkeypatch):
+    """Detector for SM90_RAGGED_SCORE_NVRTC_FIXED_IN: with the guard lifted, the installed backend's engine-9 plans are
+    built for the graph above. While no fix version is recorded one must still fail NVRTC (all building fails the test with
+    the version to record); at or above a recorded version every one must build."""
+    _requires_sm90_ragged_score_device()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    recorded = _bg.SM90_RAGGED_SCORE_NVRTC_FIXED_IN
+    monkeypatch.setattr(_bg, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", 0)  # lift the guard
+    g, pack = _sm90_ragged_score_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    native = [i for i, p in enumerate(g.plans) if int(p.engine_id) == _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE]
+    if not native:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no engine 9 plan for this graph")
+    failed = []
+    for index in native:
+        try:
+            _run_plan(g, pack, index)
+        except cudnn.cudnnGraphNotSupportedError:
+            failed.append(index)
+    if recorded is None:
+        assert failed, f"cuDNN {cudnn.backend_version()} builds every engine 9 plan: record SM90_RAGGED_SCORE_NVRTC_FIXED_IN"
+    elif cudnn.backend_version() >= recorded:
+        assert not failed, f"cuDNN {cudnn.backend_version()} engine 9 plans {failed} fail at or above the recorded fix {recorded}"
