@@ -5,7 +5,9 @@
 only on its position, window or key count, and its own row: batch invariance, permutation and sub-batch invariance,
 prefill == chunked prefill == decode (output, Stats, sinks), placement invariance over the plan's knobs, and the split
 placement's equality with the fused fold. `SdpaBI/Butterfly.lean` shows the quad butterfly computes the class's row-sum
-tree up to the commutativity of `add`. The model is adapted from FlashInfer's `BIKernels/Attention.lean`; what it does not
+tree up to the commutativity of `add`. The split placement's workspace slot stores the chunk's `mul(M, c)` instead of `M`
+(`kernels/sm90/f16_three_wg/bi_fixup.py`): the fixup's merge then reads `mul(m, c)` and `-mul(max, c)` where the model has
+`mul(m, c)` and `mul(max, nc)`, the same values under round-to-nearest for `c > 0`; the GPU tests check those bits. The model is adapted from FlashInfer's `BIKernels/Attention.lean`; what it does not
 model (instruction semantics, plumbing, null steps) is checked bit for bit by
 `test/python/sdpa/frost/test_sdpa_fwd_bi_sm90.py`.
 

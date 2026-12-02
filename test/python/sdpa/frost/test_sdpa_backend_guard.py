@@ -615,3 +615,127 @@ def test_fp8_single_query_guard_is_current(monkeypatch):
         assert wrong, f"cuDNN {cudnn.backend_version()} returns the right O and Stats on {errors}: lower FP8_SQ1_WRONG_O_FIXED_IN"
     else:
         assert not wrong, f"cuDNN {cudnn.backend_version()} at or above the recorded fix {recorded}: {errors}"
+
+
+# ------------------------------------------------------------------------------------ paged THD decode engine-10 guard
+# The native SM100 forward engine (10) returns a wrong O for a paged d128 forward with THD queries of one token per
+# sequence (declared S_q = 1); sdpa/fwd/backend_guard.py keeps engine 10 off those graphs until a recorded fix.
+
+_PAGED_THD_DECODE = dict(
+    dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=False, device_cc=(10, 0), s_q=1, s_kv=1024,
+    thd=True, padded=True, has_paged_kv=True, h_kv=8,
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("h_q", [8, 16, 32])
+def test_paged_thd_decode_engine_guard_arms(monkeypatch, cc, h_q):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.30.0")
+    excluded = _bg.backend_engine_guard(None, _facts(**{**_PAGED_THD_DECODE, "device_cc": cc, "h_q": h_q}))
+    assert list(excluded) == [_bg.PAGED_THD_SQ1_WRONG_O_ENGINE] and "one token per sequence" in excluded[10]
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(s_q=2),  # a sequence with two queries: engine 10 is right
+        dict(thd=False),  # dense (B, H, 1, D) queries
+        dict(has_paged_kv=False),
+        dict(d_qk=64, d_v=64),
+        dict(device_cc=(9, 0)),
+        dict(is_backward=True),
+    ],
+)
+def test_paged_thd_decode_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    assert _bg.backend_engine_guard(None, _facts(**{**_PAGED_THD_DECODE, **over})) == {}
+
+
+def test_paged_thd_decode_engine_guard_version_bound(monkeypatch):
+    facts = _facts(**_PAGED_THD_DECODE)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    monkeypatch.setattr(_bg, "PAGED_THD_SQ1_WRONG_O_FIXED_IN", 93100)
+    assert _bg.backend_engine_guard(None, facts) == {}
+    monkeypatch.setattr(_bg, "PAGED_THD_SQ1_WRONG_O_FIXED_IN", 93101)
+    assert list(_bg.backend_engine_guard(None, facts)) == [10]
+
+
+def _paged_thd_decode_graph():
+    """bf16 d128, 4 sequences of one query each over a paged cache (page 64, KV 700 / 1000 / 300 / 64), bottom-right causal."""
+    import torch
+
+    lens, hq, hkv, d, page = [700, 1000, 300, 64], 8, 8, 128, 64
+    b, width = len(lens), max(-(-n // page) for n in lens)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    k = torch.randn(b * width + 3, page, hkv, d, device="cuda", generator=gen).to(torch.bfloat16)
+    v = torch.randn(b * width + 3, page, hkv, d, device="cuda", generator=gen).to(torch.bfloat16)
+    q = torch.randn(b, hq, d, device="cuda", generator=gen).to(torch.bfloat16)
+    o = torch.empty_like(q)
+    table = torch.randperm(b * width + 3, device="cuda", generator=gen)[: b * width].view(b, 1, width, 1).to(torch.int32)
+    len_q = torch.ones(b, 1, 1, 1, device="cuda", dtype=torch.int32)
+    len_kv = torch.tensor(lens, device="cuda", dtype=torch.int32).view(b, 1, 1, 1)
+    rq = torch.arange(b + 1, device="cuda", dtype=torch.int64).view(b + 1, 1, 1, 1) * (hq * d)
+    g = pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    Q = g.tensor(name="q", dim=[b, hq, 1, d], stride=[hq * d, d, hq * d, 1], data_type=cudnn.data_type.BFLOAT16)
+    RQ, RO = g.tensor_like(rq), g.tensor_like(rq)
+    Q.set_ragged_offset(RQ)
+    kd, vd = k.permute(0, 2, 1, 3), v.permute(0, 2, 1, 3)  # [num_pages, H_kv, page, D]
+    K, V, TK, TV, LQ, LKV = (g.tensor_like(t) for t in (kd, vd, table, table, len_q, len_kv))
+    O, _ = g.sdpa(
+        q=Q, k=K, v=V, attn_scale=d**-0.5, generate_stats=False, use_causal_mask_bottom_right=True, use_padding_mask=True,
+        seq_len_q=LQ, seq_len_kv=LKV, paged_attention_k_table=TK, paged_attention_v_table=TV, paged_attention_max_seq_len_kv=width * page,
+    )  # fmt: skip
+    O.set_output(True).set_dim([b, hq, 1, d]).set_stride([hq * d, d, hq * d, 1]).set_ragged_offset(RO)
+    g.validate()
+    g.build_operation_graph()
+    refs = []
+    for i, n in enumerate(lens):
+        rows = table[i, 0, : -(-n // page), 0].long()
+        ki, vi = k[rows].flatten(0, 1)[:n].float(), v[rows].flatten(0, 1)[:n].float()
+        s = torch.einsum("hd,khd->hk", q[i].float(), ki) * d**-0.5
+        refs.append(torch.einsum("hk,khd->hd", torch.softmax(s, -1), vi))
+    pack = {Q: q, K: kd, V: vd, TK: table, TV: table, LQ: len_q, LKV: len_kv, RQ: rq, RO: rq, O: o}
+    return g, pack, o, torch.stack(refs)
+
+
+def _requires_paged_thd_decode_device():
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _bg.PAGED_THD_SQ1_WRONG_O_DEVICES:
+        pytest.skip("the paged THD decode engine guard covers cc 10.0 / 10.3 devices")
+
+
+def test_paged_thd_decode_never_offers_engine_10_and_its_default_is_right(monkeypatch):
+    _requires_paged_thd_decode_device()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    g, pack, o, ref = _paged_thd_decode_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    if _bg.backend_engine_guard(g, g._facts_for(graph_analyzer.analyze)):
+        assert _bg.PAGED_THD_SQ1_WRONG_O_ENGINE not in [int(p.engine_id) for p in g.plans]
+    _run_plan(g, pack, 0)
+    assert (o.float() - ref).abs().max().item() < 0.02
+
+
+def test_paged_thd_decode_engine_guard_is_current(monkeypatch):
+    """Detector for PAGED_THD_SQ1_WRONG_O_FIXED_IN: with the guard lifted, the installed backend's engine-10 plan runs
+    the graph above against an fp32 reference. While no fix version is recorded it must still be wrong (a right O fails
+    with the version to record); at or above a recorded version it must be right."""
+    _requires_paged_thd_decode_device()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    recorded = _bg.PAGED_THD_SQ1_WRONG_O_FIXED_IN
+    monkeypatch.setattr(_bg, "PAGED_THD_SQ1_WRONG_O_FIXED_IN", 0)  # lift the guard
+    g, pack, o, ref = _paged_thd_decode_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    native = [i for i, p in enumerate(g.plans) if int(p.engine_id) == _bg.PAGED_THD_SQ1_WRONG_O_ENGINE]
+    if not native:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no engine 10 plan for this graph")
+    try:
+        _run_plan(g, pack, native[0])
+    except cudnn.cudnnGraphNotSupportedError as e:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} engine 10 does not build this graph: {str(e)[:120]}")
+    err = (o.float() - ref).abs().max().item()
+    if recorded is None:
+        assert err > 0.02, f"cuDNN {cudnn.backend_version()} engine 10 returns the right O (err {err:.1e}): record PAGED_THD_SQ1_WRONG_O_FIXED_IN"
+    elif cudnn.backend_version() >= recorded:
+        assert err < 0.02, f"cuDNN {cudnn.backend_version()} engine 10 err {err:.1e} at or above the recorded fix {recorded}"
