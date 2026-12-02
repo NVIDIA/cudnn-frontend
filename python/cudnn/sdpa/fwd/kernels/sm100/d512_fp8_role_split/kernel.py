@@ -36,7 +36,7 @@ them is derived from ``CFG`` rather than spelled as a literal:
     ``descale_v * scale_o`` into ``o_scale_fused``, which the epilogue folds
     into ``beta``.  ``Amax_O`` is produced in-kernel by atomicMax over the
     fp32 pre-cast output and divided by ``scale_o`` on device in the adapter.
-    ``descale_s`` / ``scale_s`` are accepted and ignored (P is cast unscaled).
+    ``scale_s * descale_s`` scales O as well; P keeps the kernel's own cast bias.
 
 MXFP8 (block-scale) uses its separate D512 implementation.
 """
@@ -56,7 +56,8 @@ from cutlass._mlir.dialects import arith
 import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
-from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
+from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one, _s_gain
 from cutlass.base_dsl.typing import Pointer
 import cuda.bindings.driver as _cuda_driver
 
@@ -186,6 +187,17 @@ else:
     raise ValueError(
         f"prefill_sdpa_d512_fp8 (SM100): DTYPE_QKV={CFG.DTYPE_QKV} not supported (expected 0=E4M3 or 1=E5M2; BF16/FP16 ship in sm100/d512_f16_role_split/kernel.py)"
     )
+
+# E4M3 P is cast as P * 2**P_CAST_LOG2_SCALE (config_common.E4M3_P_CAST_LOG2_SCALE) so a long row's
+# small probabilities stay above the subnormal floor. The bias lowers the safe max (the exp offset),
+# so total_sum carries the same factor and O_acc / total_sum cancels it; the published (safe max,
+# sum) pair, and with it the LSE and the sink fold, is unchanged.
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 0.0
+
+
+def _p_cast_offset(row_max):
+    return row_max - cutlass.Float32(P_CAST_LOG2_SCALE) if P_CAST_LOG2_SCALE else row_max
+
 
 # DTYPE_O is independent of DTYPE_QKV: an FP8 graph may ask for a half-precision
 # O to skip a downstream dequant.  BPE_O in {1, 2}; the epilogue cast loop is
@@ -511,8 +523,8 @@ def _kernel(
     # 1-element fp32 DEVICE scales (Rule 3: no host readback anywhere).  The
     # kernel folds descale_q*descale_k into scale_softmax_log2 and
     # descale_v*scale_o into o_scale_fused; the scalar args carry only the
-    # bases (attn*log2(e) and 1.0).  descale_s / scale_s are accepted by the
-    # adapter and ignored — P is cast unscaled.
+    # bases (attn*log2(e) and 1.0).  descale_s_t / scale_s_t (keyword
+    # arguments) scale O by their product.
     descale_q_t: cute.Tensor,
     descale_k_t: cute.Tensor,
     descale_v_t: cute.Tensor,
@@ -528,6 +540,8 @@ def _kernel(
     block_table_v_tensor: Optional[cute.Tensor] = None,
     paged_hnd: cutlass.Constexpr[bool] = False,
     thd_origins: Optional[cute.Tensor] = None,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
 ) -> None:
     if cutlass.const_expr(CFG.SPLIT_KV > 1):
         _initialize_split_amax(amax_o_tensor)
@@ -643,7 +657,7 @@ def _kernel(
     # softmax scale and the output scale.
     _dsc_q = cutlass.Float32(cutlass.make_array_view(descale_q_t)[0])
     _dsc_k = cutlass.Float32(cutlass.make_array_view(descale_k_t)[0])
-    _dsc_v = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0])
+    _dsc_v = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0]) * _s_gain(scale_s_t, descale_s_t)
     _scl_o = _scale_or_one(scale_o_t)
     scale_softmax_log2 = cute.math.abs(scale_softmax_log2 * _dsc_q * _dsc_k)
     o_scale_fused = o_scale_fused * _dsc_v * _scl_o
@@ -969,7 +983,7 @@ def _sg0_softmax_kv_iter(
     # Canonical 0-substitution at point of use, on BOTH alpha operands;
     # min(., 0) guards the dead->alive drop of the safe max (total_sum is
     # still 0 there).  total_max_safe starts at -inf: iter-0 alpha = 0.
-    new_total_max_safe = row_max_for_exp2(total_max)
+    new_total_max_safe = _p_cast_offset(row_max_for_exp2(total_max))
     alpha = cute.math.exp2(
         cute.math.min(total_max_safe - new_total_max_safe, cutlass.Float32(0.0)),
         fastmath=True,
@@ -2449,6 +2463,8 @@ def _host(
     thd_kv_lens_tensor: Optional[cute.Tensor] = None,
     thd_lens_form: Optional[cutlass.Int32] = None,
     o_partial_f32: Optional[cute.Tensor] = None,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
     stream: _cuda_driver.CUstream = None,
     prepared: cutlass.Constexpr[bool] = False,
     block_table_tensor: Optional[cute.Tensor] = None,
@@ -2604,6 +2620,8 @@ def _host(
         block_table_v_tensor,
         paged_hnd_prepared,
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+        descale_s_t=descale_s_t,
+        scale_s_t=scale_s_t,
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],

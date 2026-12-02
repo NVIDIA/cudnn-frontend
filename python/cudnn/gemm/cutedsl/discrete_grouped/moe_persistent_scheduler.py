@@ -673,7 +673,7 @@ class MoEPersistentTileScheduler:
         Create a MoE persistent tile scheduler.
 
         :param params: Scheduler parameters (from host)
-        :param offs: Cumsum tensor of token counts per expert, shape (experts,)
+        :param offs: Cumsum tensor of token counts per expert, shape (experts,), int32 or int64
         :param block_idx: CUDA block index
         :param grid_dim: CUDA grid dimensions
         :param counter_ptr: Pointer to gmem atomic counter (dynamic mode only)
@@ -946,9 +946,9 @@ class MoEPersistentTileScheduler:
             return cluster_tile_m_cnt * cluster_tile_n_cnt
         else:  # 2Dx3D
             # Variable M (tokens), fixed N
-            tokens_i = self.offs[expert_idx]
+            tokens_i = Int32(self.offs[expert_idx])
             if expert_idx > 0:
-                tokens_i = tokens_i - self.offs[expert_idx - 1]
+                tokens_i = tokens_i - Int32(self.offs[expert_idx - 1])
             cluster_tile_m_cnt = (tokens_i + self.cluster_tile_m - 1) // self.cluster_tile_m
             cluster_tile_n_cnt = (self.intermediate + self.cluster_tile_n - 1) // self.cluster_tile_n
             return cluster_tile_m_cnt * cluster_tile_n_cnt
@@ -1010,9 +1010,9 @@ class MoEPersistentTileScheduler:
             cluster_tile_n_cnt = (self.intermediate + self.cluster_tile_n - 1) // self.cluster_tile_n
         else:  # 2Dx3D
             # Variable M (tokens), fixed N
-            tokens_i = self.offs[expert_idx]
+            tokens_i = Int32(self.offs[expert_idx])
             if expert_idx > 0:
-                tokens_i = tokens_i - self.offs[expert_idx - 1]
+                tokens_i = tokens_i - Int32(self.offs[expert_idx - 1])
             cluster_tile_m_cnt = (tokens_i + self.cluster_tile_m - 1) // self.cluster_tile_m
             cluster_tile_n_cnt = (self.intermediate + self.cluster_tile_n - 1) // self.cluster_tile_n
         return (cluster_tile_m_cnt, cluster_tile_n_cnt)
@@ -1037,7 +1037,7 @@ class MoEPersistentTileScheduler:
             return (self.hidden + self.cta_tile_k - 1) // self.cta_tile_k
         else:  # 2Dx2D
             # K is tokens_i (variable per expert)
-            tokens_i = self.offs[expert_idx]
+            tokens_i = Int32(self.offs[expert_idx])
             if expert_idx > cutlass.Int32(0):
-                tokens_i = tokens_i - self.offs[expert_idx - 1]
+                tokens_i = tokens_i - Int32(self.offs[expert_idx - 1])
             return (tokens_i + self.cta_tile_k - 1) // self.cta_tile_k
