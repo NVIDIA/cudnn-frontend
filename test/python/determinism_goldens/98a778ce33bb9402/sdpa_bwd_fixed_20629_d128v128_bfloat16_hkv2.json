@@ -1,0 +1,111 @@
+{
+  "inputs": {
+    "do": {
+      "dtype": "torch.bfloat16",
+      "sha256": "14ce7cc605c0c359c560dab3022d5f90e197f30e8b64362101a37d8e60084538",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    },
+    "k": {
+      "dtype": "torch.bfloat16",
+      "sha256": "bfa5b380fad8588aa37e097d9ffe037625f34fcad872d733de40194ebd80c147",
+      "shape": [
+        1,
+        2,
+        257,
+        128
+      ]
+    },
+    "o": {
+      "dtype": "torch.bfloat16",
+      "sha256": "62e14331b11a158131f4e083055371d01a652abf353e1a6ffa97b0490bba6d0c",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    },
+    "q": {
+      "dtype": "torch.bfloat16",
+      "sha256": "b9220d50ce37f5ff259bdc7f6b0bfd44b4d384d6702b7146d50171c5dafdd702",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    },
+    "stats": {
+      "dtype": "torch.float32",
+      "sha256": "c5439c926e974850a043fb8396fdf0d8b34667ec5197f551da74a325bf07e1fd",
+      "shape": [
+        1,
+        4,
+        257,
+        1
+      ]
+    },
+    "v": {
+      "dtype": "torch.bfloat16",
+      "sha256": "f74334ea08b323582fb0c122e62f3c001da01e8d9c791a48d337bcad052037c7",
+      "shape": [
+        1,
+        2,
+        257,
+        128
+      ]
+    }
+  },
+  "outputs": {
+    "dk": {
+      "dtype": "torch.bfloat16",
+      "sha256": "a3a5f6cae5d345a78e595564d57bc12603af4bbdb194cbbf6ac56ace3a96e9b7",
+      "shape": [
+        1,
+        2,
+        257,
+        128
+      ]
+    },
+    "dq": {
+      "dtype": "torch.bfloat16",
+      "sha256": "efc27d96c1122b79d74a3f903f14d98789707b6360e2b74ee32d4dda28577424",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    },
+    "dv": {
+      "dtype": "torch.bfloat16",
+      "sha256": "6508634b5322e2bc3e113964a3f45bb9f50bca7a494a4c5c1daa5221211599af",
+      "shape": [
+        1,
+        2,
+        257,
+        128
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13040,
+    "cudnn": 93000,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA B300 SXM6 AC",
+    "sm": [
+      10,
+      3
+    ],
+    "sm_count": 148,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}
