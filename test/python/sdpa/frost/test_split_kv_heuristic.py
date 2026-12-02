@@ -308,6 +308,43 @@ def test_split_kv_tail_rule_exempts_paged_but_not_dense_padded():
     assert why is not None and "split_kv" in why, why
 
 
+@requires_dsl
+def test_bi_fixup_compile_reaches_the_device_aware_cache(monkeypatch):
+    """Two plans with the same fixup specialization (as on two devices) each reach compiled_cache, which keys the
+    artifact by device and context; no argument-only cache answers first (Python Rule 4)."""
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
+
+    calls = []
+    monkeypatch.setattr(bi_fixup, "_compile_cached", lambda *args, **kwargs: calls.append(kwargs["cache_key"]) or object())
+    first, second = (bi_fixup.compile_ptr("bf16", 128, has_lse=True) for _ in range(2))
+    assert len(calls) == 2 and first is not second
+    # A key, so the cache memoizes and persists the fixup (a serialized split plan restores precompiled).
+    assert calls[0] is not None and calls[0] == calls[1]
+
+
+@pytest.mark.parametrize("s", [1100, 8192, 65536])
+@pytest.mark.parametrize("batch", [1, 8])
+def test_bi_split_alternatives_fit_the_workspace_bound(s, batch):
+    """Every split plan the batch-invariant note lists for a dense prefill fits BI_SPLIT_ALTERNATIVE_BYTES, unless it
+    leads (a fused grid of at most half the SMs)."""
+    from cudnn import data_type
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.heuristics import BI_SPLIT_ALTERNATIVE_BYTES, bi_split_partial_bytes, recommend
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
+    offered = {name: family.engine_id + slot.slot for name, slot in family.slots.items()}
+    facts = ga.SdpaGraphFacts(
+        b=batch, h_q=32, h_kv=8, s_q=s, s_kv=s, d_qk=128, d_v=128, dtype=data_type.BFLOAT16, causal=True, bottom_right=True,
+        wants_stats=True, batch_invariant=True, device_cc=(9, 0), device_sm_count=132,
+    )  # fmt: skip
+    plans = recommend("A", facts, offered)
+    assert plans and not plans[0].knobs.kv_chunk_split
+    for plan in plans:
+        if plan.knobs.kv_chunk_split:
+            assert bi_split_partial_bytes(facts, plan.knobs.split_kv) <= BI_SPLIT_ALTERNATIVE_BYTES, plan
+
+
 def test_split_domains_match_the_wired_lowerings():
     """Guards the pairing: a row sets split_kv_supported exactly when its
     adapter forwards the knob into TemplateParams and launches the combine.
@@ -318,6 +355,8 @@ def test_split_domains_match_the_wired_lowerings():
     assert advertising == {
         "sdpa_fwd_prefill_sm80",
         "sdpa_fwd_sm90_f16_three_wg",
+        # The batch-invariant class: KV_CHUNK_SPLIT forwards the absolute-chunk count and launches bi_fixup.
+        "sdpa_fwd_sm90_bi",
         "sdpa_fwd_prefill_sm100",
         "sdpa_fwd_sm100_d128_multi_q",
         "sdpa_fwd_sm100_d64_quadrant",
@@ -1190,16 +1229,18 @@ def test_sm100_fp8_paged_swap_split_prices_only_swap_ab_plans(device_cc, monkeyp
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 def test_sm100_fp8_paged_d64_swap_split_counts_the_window(device_cc):
-    """The swap-AB tile splits the window-clipped KV range, so a windowed graph's split is bounded by the window's tiles, not
-    the cache's, and a windowed sink graph splits there like any other (the combine folds the sink once)."""
+    """The swap-AB tile splits the window-clipped KV range of its S_q live tokens, so a windowed graph's split is bounded by
+    those tiles, not the cache's nor a whole Q tile's (MHA included), and a windowed sink graph splits there like any other
+    (the combine folds the sink once)."""
     from cudnn.sdpa.fwd import heuristics as H
 
     for sink in (False, True):
         for window in (128, 1024):
-            f = _fp8_paged_d64_decode(device_cc, window=window, sink=sink)
-            split = _swap_ab_split(f)
-            tiles = H._swa_kv_tiles(f, token_span=f.s_q, tile_n=128)
-            assert split is not None and split * H._SM100_FP8_D64_PAGED_SWAP_SPLIT["min_tiles"] <= max(tiles, 1), (sink, window, split, tiles)
+            for heads in (dict(), dict(h_q=8, h_kv=8, b=8, s_kv=16384, page=16), dict(h_q=8, h_kv=8, b=8, s_q=2, s_kv=16384, page=16)):
+                f = _fp8_paged_d64_decode(device_cc, window=window, sink=sink, **heads)
+                split = _swap_ab_split(f)
+                tiles = H._swa_kv_tiles(f, token_span=f.s_q, tile_n=128)
+                assert split is not None and split * H._SM100_FP8_D64_PAGED_SWAP_SPLIT["min_tiles"] <= max(tiles, 1), (sink, window, heads, split, tiles)
         assert _swap_ab_split(_fp8_paged_d64_decode(device_cc, window=1024, sink=sink)) > 1, sink
 
 
@@ -1244,8 +1285,8 @@ def test_mxfp8_sink_keeps_the_unsplit_plan():
 
 
 def test_windowed_fp8_sink_keeps_the_unsplit_plan():
-    """Only a full-cache FP8 sink graph splits: under a window the FP8 split model counts the whole cache, and a window-clipped
-    model lost on short windows (sm100_fp8_sink_split_20261126)."""
+    """Only a full-cache FP8 sink graph splits: a windowed sink graph keeps the unsplit plan, whose splits are unmeasured
+    (sm100_fp8_sink_split_20261126)."""
     from dataclasses import replace
 
     from cudnn.sdpa.fwd.heuristics import _split_points
@@ -1255,6 +1296,64 @@ def test_windowed_fp8_sink_keeps_the_unsplit_plan():
     windowed = replace(full, window_left=128, causal=True, bottom_right=True)
     assert _split_points(caps, full, 128, 128, 1, 8)[0] > 1
     assert _split_points(caps, windowed, 128, 128, 1, 8) == [1]
+
+
+@pytest.mark.parametrize("d, short_walk_rule", [(64, True), (128, True), (256, False)])
+def test_fp8_short_window_walk_unsplit_rule_covers_only_the_small_head_bodies(d, short_walk_rule):
+    """The short-walk unsplit exception is measured on the D64 / D128 bodies only; wider FP8 flavors keep the wave rule alone."""
+    from cudnn.sdpa.fwd.heuristics import _sm100_fp8_window_unsplit
+
+    caps = _row_caps("sdpa_fwd_prefill_sm100_fp8")
+    facts = _fp8_sink_decode((10, 0), d=d, has_sink=False, window_left=256, causal=True, bottom_right=True)
+    assert _sm100_fp8_window_unsplit(caps, facts, 128, 128, 1, 8) is short_walk_rule
+
+
+# SM100 / SM103 per-tensor FP8 paged decode (page 16, bf16 O, bottom-right causal): the timed plans of a cell, keyed
+# (body, pack_gqa, split_kv, cga, sched_policy), in us of CUDA-graph replay (cuDNN 9.30, 148 SMs; swap-AB ignores sched).
+# One cell per chooser: the window-clipped split model, the short-walk unsplit rule, NATURAL under a window, swap-AB residency.
+_FP8_DECODE_NEAR_BEST = 1.10
+_FP8_DECODE_CELLS = (
+    ((10, 3), dict(d=64, h_q=16, h_kv=2, window=2048, b=1, s_q=4, s_kv=131072),
+     {("multi_q", 1, 8, 1, 0): 12.7, ("multi_q", 1, 4, 1, 0): 14.5, ("multi_q", 1, 16, 1, 0): 14.5, ("multi_q", 1, 64, 1, 0): 18.6,
+      ("multi_q", 1, 2, 1, 0): 18.6, ("multi_q", 1, 1, 1, 0): 22.7, ("multi_q", 1, 1, 1, 1): 22.7, ("multi_q", 1, 1, 1, 2): 24.4}),
+    ((10, 3), dict(d=128, h_q=16, h_kv=2, window=256, b=2, s_q=2, s_kv=131072),
+     {("dual_kv", 1, 1, 1, 0): 8.4, ("dual_kv", 1, 1, 1, 1): 10.4, ("dual_kv", 1, 1, 1, 2): 10.4, ("multi_q", 1, 1, 2, 0): 10.4,
+      ("dual_kv", 1, 2, 1, 0): 10.5, ("dual_kv", 1, 8, 1, 0): 10.5, ("dual_kv", 1, 4, 1, 0): 11.4, ("dual_kv", 1, 16, 1, 0): 12.2,
+      ("dual_kv", 1, 32, 1, 0): 14.5, ("dual_kv", 1, 64, 1, 0): 18.6}),
+    ((10, 3), dict(d=128, h_q=8, h_kv=4, window=1024, b=64, s_q=2, s_kv=131072),
+     {("dual_kv", 1, 1, 1, 0): 23.3, ("dual_kv", 1, 1, 1, 1): 25.0, ("dual_kv", 1, 1, 1, 2): 27.9, ("dual_kv", 1, 2, 1, 0): 35.0,
+      ("dual_kv", 1, 4, 1, 0): 47.3, ("multi_q", 1, 1, 2, 0): 57.7, ("dual_kv", 1, 8, 1, 0): 64.2, ("dual_kv", 1, 16, 1, 0): 92.3,
+      ("dual_kv", 1, 64, 1, 0): 257.8}),
+    ((10, 0), dict(d=128, h_q=4, h_kv=1, window=None, b=24, s_q=2, s_kv=65536),
+     {("swap_ab", 1, 8, 1, 0): 75.0, ("swap_ab", 1, 16, 1, 0): 86.0, ("dual_kv", 1, 16, 1, 0): 97.2, ("dual_kv", 1, 4, 1, 0): 103.3,
+      ("dual_kv", 1, 8, 1, 0): 110.5, ("swap_ab", 1, 4, 1, 0): 112.9, ("dual_kv", 1, 64, 1, 0): 114.2, ("dual_kv", 1, 2, 1, 0): 189.4,
+      ("swap_ab", 1, 2, 1, 0): 215.9, ("swap_ab", 0, 16, 1, 0): 233.5, ("swap_ab", 0, 4, 1, 0): 272.8, ("dual_kv", 1, 1, 1, 0): 335.2,
+      ("dual_kv", 1, 1, 1, 2): 342.6, ("swap_ab", 1, 1, 1, 0): 444.7, ("swap_ab", 0, 1, 1, 0): 497.3, ("multi_q", 1, 1, 2, 0): 633.5}),
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("device_cc, shape, timings", _FP8_DECODE_CELLS, ids=["window_clip", "short_walk", "natural", "swap_ab"])
+def test_fp8_decode_first_plan_is_near_best(device_cc, shape, timings):
+    """The first FROST plan of a recorded FP8 decode cell is one of its timed plans and within _FP8_DECODE_NEAR_BEST of the best."""
+    import cudnn
+    from cudnn.engines.heuristics import is_backend_block
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    s = dict(shape)
+    facts = SdpaGraphFacts(
+        b=s["b"], h_q=s["h_q"], h_kv=s["h_kv"], s_q=s["s_q"], s_kv=s["s_kv"], d_qk=s["d"], d_v=s["d"], dtype=cudnn.data_type.FP8_E4M3,
+        is_fp8=True, dtype_o=cudnn.data_type.BFLOAT16, causal=True, bottom_right=True, window_left=s["window"], has_paged_kv=True,
+        page_size=16, padded=True, device_cc=device_cc, device_sm_count=B200_SMS,
+    )  # fmt: skip
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    plan = next(p for p in heuristics.recommend("A", facts, offered) if not is_backend_block(p))
+    k = plan.knobs
+    body = type(heuristics.select_sm100_small_fp8_geometry(facts, k)).__module__.split(".")[-2].split("fp8_")[-1]
+    key = (body, int(bool(k.pack_gqa)), k.split_kv or 1, k.cga or 1, 0 if body == "swap_ab" else k.sched_policy or 0)
+    assert key in timings, f"untimed plan {key}: re-time the cell"
+    assert timings[key] <= _FP8_DECODE_NEAR_BEST * min(timings.values()), (key, timings[key], min(timings.values()))
 
 
 # Invariants of the planned split on the real planning path (the first FROST plan ``recommend`` proposes), over a seeded

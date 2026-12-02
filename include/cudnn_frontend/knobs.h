@@ -99,6 +99,9 @@ enum class KnobType_t : int64_t {
     // Reduce all SPLIT_K_SLC (GEMM) or SPLIT_KV (SDPA) partials inside one CTA
     // cluster (0/1).
     CLUSTER_K_REDUCE = 1010,
+    // Run each absolute KV chunk of a batch-invariant SDPA row in its own CTA and fold the chunks with the ordered
+    // fixup (1), or fold every chunk in the row's own CTA (0). The same bits either way.
+    KV_CHUNK_SPLIT = 1011,
     // Knobs are performance-only: a plan must compute the same function
     // whichever knob values it runs with, so an autotuner may pick any of
     // them. Anything that changes numerics (e.g. a reduced-precision softmax

@@ -104,7 +104,7 @@ class MoEStreamingOutputChunkSignalTileScheduler(MoEPersistentTileScheduler):
     @cute.jit
     def _total_m_tiles(self) -> Int32:
         """Cluster M tiles over every expert."""
-        return self.expert_freq_offsets[const_expr(self.local_expert_count - 1)] // const_expr(self.cluster_tile_m)
+        return Int32(self.expert_freq_offsets[const_expr(self.local_expert_count - 1)]) // const_expr(self.cluster_tile_m)
 
     @cute.jit
     def _expert_m_tiles(self, expert_idx: Int32) -> Int32:
@@ -414,7 +414,7 @@ class StreamingOutputStoreNotifier:
             counted_tile_count = pending_tile_count - 1 - cute.arch.warp_redux_sync(signal_before, "or")
             # CTA tiles of the chunk: every M tile times the N tiles of this possibly partial chunk.
             n_chunk_cols = cutlass.min(const_expr(config.n_chunk_size), self.output_cols - n_chunk * const_expr(config.n_chunk_size))
-            total_rows = padded_offsets[const_expr(config.expert_cnt - 1)]
+            total_rows = Int32(padded_offsets[const_expr(config.expert_cnt - 1)])
             n_chunk_tile_count = total_rows // const_expr(config.cta_tile_m) * ceil_div(n_chunk_cols, const_expr(config.cta_tile_n))
             if counted_tile_count == n_chunk_tile_count:
                 # Lane 0 holds the acquire; elect.sync's leader is not specified to be lane 0.
