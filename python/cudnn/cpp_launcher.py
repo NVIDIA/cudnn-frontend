@@ -158,7 +158,9 @@ def cpp_launched(fn=None, *, env=(), stream=None):
         # A shape seen a few times only is counted and nothing else: the key costs more than a call that never repeats can save.
         probe = args[0] if args else kwargs.get(first)
         hot = HOT_CALLS
-        if type(probe) in (_TENSORS or _tensor_types()):
+        if not (_TENSORS or _tensor_types()):  # without torch nothing is recorded
+            return fn(*args, **kwargs)
+        if type(probe) in _TENSORS:
             shape = probe.shape
             seen = warm.get(shape, 0)
             if seen < hot // 2:
@@ -239,7 +241,12 @@ def _load():
 
 
 def _tensor_types():
-    _load()
+    global _torch
+    if _torch is None:
+        try:
+            _load()
+        except ImportError:
+            _torch = False
     return _TENSORS
 
 
@@ -941,7 +948,10 @@ def _verified(fn, bind, env, stream):
     def run(*args, **kwargs):
         if getattr(_state, "capture", None) is not None or getattr(_state, "verifying", False):
             return fn(*args, **kwargs)
-        if (_torch or _load()).cuda.is_current_stream_capturing():  # a capture takes no readback, and would keep all three runs
+        if not (_TENSORS or _tensor_types()):
+            VERIFIED[f"{fn.__qualname__} not checked: torch cannot be imported"] += 1
+            return fn(*args, **kwargs)
+        if _torch.cuda.is_current_stream_capturing():  # a capture takes no readback, and would keep all three runs
             VERIFIED[f"{fn.__qualname__} not checked: inside a CUDA graph capture"] += 1
             return fn(*args, **kwargs)
         try:
