@@ -11,13 +11,15 @@ jax = pytest.importorskip("jax", minversion="0.9.1")
 import jax.numpy as jnp
 
 from cudnn import ops
-from determinism_utils import assert_bitwise, assert_replays, snapshot
+from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
 from test_spatial_norm_jax import invoke, reference
 
 pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 
 
 def byte_snapshot(values):
+    for name, value in values.items():
+        assert np.isfinite(np.asarray(value, np.float32)).all(), f"non-finite {name}"
     return snapshot({name: torch.from_numpy(np.asarray(value).view(np.uint8).copy()) for name, value in values.items()})
 
 
@@ -25,8 +27,8 @@ def inputs(kind, dtype):
     rng = np.random.default_rng(61)
     # Adaptive affine has one row per sample here, so each gradient slot has
     # one writer. General shared affine reductions have no replay guarantee.
-    shape = (257, 1, 129) if kind == "adaptive" else (257, 6, 129)
-    parameter = (257, 129) if kind == "adaptive" else (6,)
+    shape = (2049, 1, 129) if kind == "adaptive" else (2049, 6, 129)
+    parameter = (2049, 129) if kind == "adaptive" else (6,)
     args = tuple(jnp.asarray(rng.normal(size=s), dtype) for s in (shape, parameter, parameter))
     dy = jnp.asarray(rng.normal(size=shape), dtype)
     return args, dy
@@ -55,7 +57,7 @@ def test_replay_and_sample_isolation(kind, dtype, cuda_device):
 
     before = byte_snapshot(dict(x=args[0], w=args[1], b=args[2], dy=dy))
     with torch.cuda.device(cuda_device.local_hardware_id):
-        actual = assert_replays(lambda: execute(args, dy), repeats=4)
+        assert_replays(lambda: execute(args, dy), repeats=4)
     assert_bitwise(byte_snapshot(dict(x=args[0], w=args[1], b=args[2], dy=dy)), before, "input mutation")
     variant = "layer" if kind == "adaptive" else kind
     expected = reference(variant, *args, adaptive=kind == "adaptive")
@@ -109,3 +111,24 @@ def test_batch_invariant_rmsnorm(dtype, cuda_device):
     for order, slot in (([0, 1, 2], 0), ([1, 0, 2], 1), ([0, 0], 1), (list(range(257)), 0)):
         actual = run(x[jnp.asarray(order)])[slot : slot + 1]
         assert_bitwise(byte_snapshot(dict(y=actual)), expected, "batch-invariant RMSNorm")
+
+
+@pytest.mark.parametrize("kind", ["group", "instance", "adaptive"])
+def test_golden(kind, cuda_device):
+    args, dy = inputs(kind, jnp.bfloat16)
+    args = tuple(a[:2] if i == 0 or kind == "adaptive" else a for i, a in enumerate(args))
+    dy = dy[:2]
+    run = runner(kind)
+    outputs = run(args, dy)
+    variant = "layer" if kind == "adaptive" else kind
+    expected, pullback = jax.vjp(lambda args: reference(variant, *args, adaptive=kind == "adaptive"), args)
+    reference_outputs = dict(zip(("y", "dx", "dw", "db"), (expected, *pullback(dy)[0])))
+    for name, actual in outputs.items():
+        np.testing.assert_allclose(np.asarray(actual, np.float32), np.asarray(reference_outputs[name], np.float32), rtol=0.04, atol=0.04)
+    with torch.cuda.device(cuda_device.local_hardware_id):
+        replay = assert_replays(lambda: byte_snapshot(run(args, dy)), repeats=4)
+        assert_golden(
+            f"norm-jax{jax.__version__}-{kind}-bf16-fprop-bprop",
+            byte_snapshot(dict(x=args[0], w=args[1], b=args[2], dy=dy)),
+            replay,
+        )

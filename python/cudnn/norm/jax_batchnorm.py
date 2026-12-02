@@ -63,8 +63,7 @@ def _backward_call(config):
 
 def _forward(config, x, weight, bias, running_mean, running_var):
     gamma = jnp.ones((config.spec.C,), x.dtype) if weight is None else weight
-    beta = gamma if bias is None else bias
-    y, mean, rstd, *updated = _forward_call(config)(x, gamma, beta, running_mean, running_var)
+    y, mean, rstd, *updated = _forward_call(config)(x, gamma, bias, running_mean, running_var)
     state = tuple(updated) if updated else (running_mean, running_var)
     outputs = (y.reshape(x.shape), *(None if s is None else jax.lax.stop_gradient(s) for s in state))
     return outputs, (x, weight, bias, gamma, mean, rstd)

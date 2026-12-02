@@ -21,7 +21,8 @@ def make_rowwise(spec, dtype, has_beta, epsilon, *, backward=False, affine=None)
     def forward(stream, x, gamma, beta, y, mean, rstd):
         x = cute.make_tensor(x.iterator, cute.make_layout((spec.R, spec.M), stride=(spec.M, 1)))
         gamma = cute.make_tensor(gamma.iterator, cute.make_layout(spec.gamma_len))
-        beta = cute.make_tensor(beta.iterator, cute.make_layout(spec.gamma_len))
+        if cutlass.const_expr(has_beta):
+            beta = cute.make_tensor(beta.iterator, cute.make_layout(spec.gamma_len))
         if cutlass.const_expr(affine is not None):
             affine_kernels.forward(
                 x,

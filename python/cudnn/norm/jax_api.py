@@ -214,7 +214,9 @@ def _backward_call(config):
 
 def _forward(config, x, weight, bias):
     gamma = jnp.ones((config.spec.gamma_len,), dtype=x.dtype) if weight is None else weight
-    beta = gamma if bias is None else bias
+    beta = bias
+    if bias is None and config.affine is None and config.spec.variant in (NormVariant.LAYER_NORM, NormVariant.RMS_NORM):
+        beta = gamma
     y, mean, rstd = _forward_call(config)(x, gamma, beta)
     return y.reshape(x.shape), (x, weight, bias, gamma, mean, rstd)
 
