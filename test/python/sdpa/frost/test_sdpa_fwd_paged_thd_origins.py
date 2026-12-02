@@ -67,6 +67,7 @@ def test_paged_thd_origins_rebind_and_capture(
     independent_table_strides=False,
     single_q=False,
     heads_override=None,
+    kv_heads_override=None,
     q_bound=None,
     batch_override=None,
     allow_sm90=False,
@@ -131,6 +132,8 @@ def test_paged_thd_origins_rebind_and_capture(
         kv_max = kv_bound
     if heads_override is not None:
         heads = heads_override
+    if kv_heads_override is not None:
+        kv_heads = kv_heads_override
     scale = d_qk**-0.5 if attention_scale is None else attention_scale
     pages_per_sequence, page_count = kv_max // page, batch * kv_max // page
     dtype = getattr(torch, dtype_name)
@@ -455,8 +458,9 @@ def test_paged_thd_origins_rebind_and_capture(
 
 @pytest.mark.L0
 def test_rubin_d192x192_lookahead_packed_origins():
-    """The shared lookahead packs a D192/V192 group that divides its 128-row tile (16/2 here; the parametrized 24/2 cannot pack)."""
-    test_paged_thd_origins_rebind_and_capture((192, 192), "bfloat16", "mixed", "head", None, 1, True, heads_override=16)
+    """The shared lookahead packs a D192/V192 group that divides its 128-row tile: 48/6 (the parametrized 24/2 cannot pack;
+    a head count that is a multiple of 3 keeps the wide rebinding's O offsets whole multiples of D_V)."""
+    test_paged_thd_origins_rebind_and_capture((192, 192), "bfloat16", "mixed", "head", None, 1, True, heads_override=48, kv_heads_override=6)
 
 
 @pytest.mark.L1

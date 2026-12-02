@@ -887,6 +887,25 @@ file passed 16 and skipped 15 (other architectures and widths). No golden was
 recorded or replaced. SM100/SM103 are unchanged by this work; the SM100
 D256-envelope origin gap is tracked in GitHub #3037.
 
+### SM107 packed paged THD on the D512 2x2 and shared D256 lookahead (2026-12-02)
+
+The same two harnesses now also run packed query heads over page pools:
+`TestPagedThdWide` adds `bfloat16-512-None-True` (D512 2x2, 8/2 heads) and
+`float16-192-2-True` (shared lookahead at D192/V192), with the FP64 O and Stats
+reference, sink, window, four-launch replay and the reordered / duplicated /
+removed batch byte comparisons. `test_sdpa_fwd_paged_thd_origins.py` adds
+`rubin_d512_2x2_packed` and `test_rubin_d192x192_lookahead_packed_origins`
+(48/6 heads): NaN-poisoned Q gaps, Q/O/Stats offsets that are not prefix sums,
+poisoned O/Stats backing, rebinding and CUDA Graph replay.
+
+On SM107 (Rubin, 208 SMs), Torch 2.14.1+cu130, cuDNN 9.30.0.17, CuTe DSL
+4.8.0 (computelab): the packed batch cases passed their reference, replay and
+batch checks and skipped only the golden comparison (no golden is recorded for
+this runtime). The origins file passed 18 and skipped 15. The first run of the
+packed D512 cases failed the Stats reference (the 2x2 THD Stats store indexed
+the packed head tile); after the fix both suites pass. No golden was recorded
+or replaced.
+
 ### D256 nonpaged split physical origins (2026-11-16)
 
 `sdpa/frost/test_sdpa_fwd_d256_split_origins_determinism.py` exercises fixed
