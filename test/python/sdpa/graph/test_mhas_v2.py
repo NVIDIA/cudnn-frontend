@@ -5400,9 +5400,10 @@ def _p1_backend_shape_decline(graph_case):
 
 def _p1_plan_pin(pin, frost, graph_case):
     """A ``plan_pin`` for exec_sdpa_mxfp8: applied to the dense forward graph between create_execution_plans and
-    check_support (every failure through pytest.fail -- see exec_sdpa_mxfp8).  ``apply.backend_declined``: the decline
-    the graph recorded for an empty backend list that was accepted as the backend's shape decline (None otherwise), for
-    the caller to recognize in the failure a backend pin then raises."""
+    check_support (every failure through pytest.fail -- see exec_sdpa_mxfp8).  For the caller to tell a backend pin's
+    failures apart: ``apply.backend_listed``, whether the list held a backend plan, and ``apply.backend_declined``, the
+    decline the graph recorded for an empty backend list that was accepted as the backend's shape decline (None
+    otherwise)."""
     from cudnn.engines.manifest import MANIFEST
 
     frost_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[frost]
@@ -5414,6 +5415,7 @@ def _p1_plan_pin(pin, frost, graph_case):
         bi = [i for i in range(len(names)) if _p1_is_backend_plan(g, i)]
         if not fi:
             pytest.fail(f"the default (flag-less) plan list has no {frost} plan: {names}", pytrace=False)
+        apply.backend_listed = bool(bi)
         if not bi:
             # Normal only as the backend's shape decline of a graph it cannot serve: a typed decline on record here, and
             # the head-dim diagnostic from the backend's first heuristic mode.  The FROST pins then run the row and
@@ -5442,7 +5444,7 @@ def _p1_plan_pin(pin, frost, graph_case):
         else:
             g.deselect_engines([frost])
 
-    apply.backend_declined = None
+    apply.backend_listed, apply.backend_declined = False, None
     return apply
 
 
@@ -5477,10 +5479,11 @@ def test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, graph_case, pin, reque
         except pytest.fail.Exception as e:
             # _must_run turned a harness WAIVED skip into a failure.  Legitimate for exactly one case: a backend pin on a
             # graph the backend cannot serve here -- the strict pin (or the walk with the row barred) surfaces the
-            # backend's own typed build failure, or the very decline the graph recorded for an empty backend list the
-            # pin accepted as the backend's shape decline.  Everything else is the failure it is.
+            # backend's own typed build failure of a plan it listed, or the very decline the graph recorded for an empty
+            # backend list the pin accepted as the backend's shape decline.  Everything else is the failure it is.
             declined = plan_pin.backend_declined
-            typed = any(t in str(e) for t in _P1_BACKEND_BUILD_FAILURE) or (declined is not None and str(declined) in str(e))
+            build_failure = plan_pin.backend_listed and any(t in str(e) for t in _P1_BACKEND_BUILD_FAILURE)
+            typed = build_failure or (declined is not None and str(declined) in str(e))
             if not (backend_pin and not backend_builds and typed):
                 raise
             served = False
@@ -5498,16 +5501,17 @@ def test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, graph_case, pin, reque
 @_cc107_only
 @pytest.mark.L0
 @pytest.mark.parametrize("pin", ("backend_first", "frost_by_name"))
-@pytest.mark.parametrize("error", ("import_error", "other_decline"))
+@pytest.mark.parametrize("error", ("import_error", "other_decline", "build_failure_text"))
 def test_sdpa_mxfp8_cc107_explicit_plan_pins_unrelated_backend_error_L0(env_info, error, pin, request, cudnn_handle, monkeypatch):
     """An empty backend list that is not the backend's shape decline of the d256 graph fails the explicit-plan test: a
-    backend that cannot be lowered to, and a typed decline that does not name the head dim."""
+    backend that cannot be lowered to, a typed decline that does not name the head dim, and one whose text reads like
+    a plan's build failure although no plan was listed."""
     from cudnn._pygraph import cudnn_graph_not_supported, pygraph
 
     def stub(self):
         if error == "import_error":
             raise ImportError("stub backend: missing binding")
-        raise cudnn_graph_not_supported("stub backend: declined")
+        raise cudnn_graph_not_supported("stub backend: " + ("declined" if error == "other_decline" else _P1_BACKEND_BUILD_FAILURE[0]))
 
     monkeypatch.setattr(pygraph, "_lower_backend_graph", stub)
     with pytest.raises(pytest.fail.Exception, match="no backend plan to pin"):
