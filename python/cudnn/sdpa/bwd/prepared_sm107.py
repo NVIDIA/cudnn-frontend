@@ -125,6 +125,7 @@ _REGION_SLOTS_FP8 = (
     "q_bf16",
     "k_bf16",
     "amax_scratch",
+    "thd_origins",
 )
 # The MXFP8 row's slots (``prepared_host.R_DOT_PAD .. R_MX_DV_FOLD``): the shared nine, the dO_T staging copy, the five zero-filled SF
 # pad slabs, the two dequantized bf16 stage-3 operands and the half row's partial / fold set.
@@ -377,24 +378,31 @@ def check_thd_origins(api):
 
 
 class _ThdOriginEntry:
-    """Reject gradient/metadata aliases before any prepared setup writes."""
+    """Reject gradient/metadata aliases before any prepared setup writes.
 
-    def __init__(self, fn, operands, workspace_bytes):
+    The frame is the row's operands in spec order (nine tensors, two lengths, the row's scalars, the delta slot at ``delta``, then
+    the nine ragged-offset slots) followed by its runtime slots: the workspace at ``delta + 10``, the accumulation scale at
+    ``scale``, the length form at ``scale + 1`` and the stream.  The half row has no scalars (delta 11, scale 22); the fp8 row
+    carries twelve scalars and four amax slots (delta 27, scale 39)."""
+
+    def __init__(self, fn, operands, workspace_bytes, delta=11, scale=22):
         self.fn, self.workspace_bytes = fn, workspace_bytes
         self.spans = tuple(0 if op is None else op.span * op.itemsize for op in operands)
+        self.delta, self.scale = delta, scale
 
     def __call__(self, *frame):
-        if len(frame) != 25:
-            raise ValueError("D256 THD origin frame requires twenty-one operands and four runtime slots")
-        form = frame[23]
+        d, sc = self.delta, self.scale
+        if len(frame) != sc + 3:
+            raise ValueError(f"D256 THD origin frame requires {d + 10} operands and {sc + 3 - d - 10} runtime slots")
+        form = frame[sc + 1]
         if form not in (0, 1, 2, 3):
             raise ValueError("D256 THD length form must encode Q and KV prefix bits")
         spans = tuple(n + (4 if i == 9 and form & 1 or i == 10 and form & 2 else 0) for i, n in enumerate(self.spans))
         from .d128_thd_contract import validate_launch
 
-        validate_launch(frame[:11] + frame[12:21], spans[:11] + spans[12:21], frame[21], self.workspace_bytes, frame[22])
-        if spans[11]:
-            lo, hi = frame[11], frame[11] + spans[11]
+        validate_launch(frame[:11] + frame[d + 1 : d + 10], spans[:11] + spans[d + 1 : d + 10], frame[d + 10], self.workspace_bytes, frame[sc])
+        if spans[d]:
+            lo, hi = frame[d], frame[d] + spans[d]
             for i in (6, 7, 8):
                 if lo < frame[i] + spans[i] and frame[i] < hi:
                     raise ValueError("D256 THD external delta overlaps a gradient output")
@@ -618,6 +626,11 @@ def compile_plan_fp8_thd(api, main, mm_dk, mm_dq):
     operands += scalars
     operands += [_thd_delta_operand(api)]
     external = bool(api.external_delta)
+    origins = bool(api._thd_ro_spec)
+    if origins:
+        for name in api._thd_origin_dtypes:
+            width = 8 if name == "int64" else 4
+            operands.append(None if name is None else Operand(name, (b + 1,), (1,), b + 1, width, width))
     regions, offset = _regions(api, _REGION_SLOTS_FP8)
     config = _thd_config(api)
     sm = _sm(api)
@@ -635,24 +648,43 @@ def compile_plan_fp8_thd(api, main, mm_dk, mm_dq):
             sm,
             sm_count,
             external,
+            api._thd_origins if origins else None,
+            api._thd_origin_dtypes if origins else None,
         )
     )
+    extra = dict(origin_specs=api._thd_origins, origin_dtypes=api._thd_origin_dtypes) if origins else {}
     entry = compile_host_fp8_thd(
-        main._host, mm_dk._host, mm_dq._host, config, geometry, regions, grad_dtype, requested, sm, key, sm_count=sm_count, external_delta=external
+        main._host_origins if origins else main._host,
+        mm_dk._host_chain if origins else mm_dk._host,
+        mm_dq._host_chain if origins else mm_dq._host,
+        config,
+        geometry,
+        regions,
+        grad_dtype,
+        requested,
+        sm,
+        key,
+        sm_count=sm_count,
+        external_delta=external,
+        **extra,
     )
-    return _spec(
+    spec = _spec(
         api,
         entry,
         operands,
         offset,
         "sdpa_bwd_sm107_fp8",
-        ROLES_FP8_THD,
-        ATTRIBUTES_FP8_THD,
+        ROLES_FP8_THD + (RAGGED_ROLES if origins else ()),
+        ATTRIBUTES_FP8_THD + (RAGGED_ROLES if origins else ()),
         scale_log2=True,
         standalone_only_roles=(EXTERNAL_DELTA_ROLE,),
         length_form=True,
         native_binding=False,
     )
+    if origins:
+        # Frame: 28 operands (delta last) + 9 offsets, then workspace, scale_log2, scale, lens_form, stream.
+        spec = replace(spec, fn=_ThdOriginEntry(spec.fn, operands, offset, delta=27, scale=39))
+    return spec
 
 
 def compile_plan_mxfp8(api, main, mm_dk, mm_dq):
