@@ -746,6 +746,9 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if params.batch_invariant:
         if flavor == D128_FLAVOR and (params.intra_wg_overlap or params.persistent or params.split_kv != 1):
             raise ValueError(f"{name} batch-invariant placement runs the one-tile v1 loop, unsplit")
+        if flavor == D128_FLAVOR and (params.seq_q_lens_present or params.seq_kv_lens_present):
+            # Its step masks scores past kv_len but does not clear the V tail, so a NaN there would reach O.
+            raise ValueError(f"{name} batch-invariant placement serves uniform lengths only")
         if params.scale_mode != SCALE_POSITIVE or params.has_bias:
             raise ValueError(f"{name} batch-invariant class requires a positive scale and no bias")
         if params.split_kv != 1 and (bi_chunk_tiles(params) == 0 or params.thd_varlen):
