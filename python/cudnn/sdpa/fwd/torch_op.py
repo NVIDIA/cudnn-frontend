@@ -83,6 +83,8 @@ class _UIDs(IntEnum):
     RAGGED_DQ = 12
     RAGGED_DK = 13
     RAGGED_DV = 14
+    PAGE_TABLE_K = 15
+    PAGE_TABLE_V = 16
     O = 100  # noqa: E741 — matches the SDPA output tensor name
     STATS = 101
     DO = 200
@@ -105,6 +107,10 @@ def _get_handle(device: torch.device):
     return handles[device]
 
 
+# Configs no plan serves, so an eligibility probe does not rebuild them on every call. Same bound and eviction.
+_unsupported: Dict[tuple, Exception] = {}
+
+
 def _cached_graph(key, build):
     """Graph-cache lookup with serialized builds and bounded (FIFO) size."""
     hit = _graph_cache.get(key)
@@ -113,7 +119,15 @@ def _cached_graph(key, build):
     with _graph_cache_lock:
         hit = _graph_cache.get(key)  # racing builder may have won
         if hit is None:
-            hit = _graph_cache[key] = build()
+            if key in _unsupported:
+                raise _unsupported[key]
+            try:
+                hit = _graph_cache[key] = build()
+            except cudnn.cudnnGraphNotSupportedError as e:
+                _unsupported[key] = e
+                while len(_unsupported) > _GRAPH_CACHE_MAX:
+                    _unsupported.pop(next(iter(_unsupported)))
+                raise
             while len(_graph_cache) > _GRAPH_CACHE_MAX:
                 _graph_cache.pop(next(iter(_graph_cache)))
     return hit
@@ -272,8 +286,14 @@ def _build_graph(
     is_thd: bool,
     return_lse: bool,
     stats_stride,
+    page_table=None,
+    batch_invariant: bool = False,
 ):
+    """``page_table``: ``(max_pages, table_stride)`` when K/V are page pools; ``k_stride`` / ``v_stride`` are then
+    ``(num_pages, page_size, stride)`` of a ``[num_pages, H, page_size, D]`` descriptor and ``S_kv`` is the declared
+    KV maximum."""
     io_dtype = _TORCH_DTYPE_TO_CUDNN[dtype]
+    is_paged = page_table is not None
     g = cudnn.pygraph(
         handle=handle,
         io_data_type=io_dtype,
@@ -282,8 +302,18 @@ def _build_graph(
     )
 
     q_t = g.tensor(name="q", dim=[B, H_q, S_q, D_qk], stride=list(q_stride), data_type=io_dtype, uid=_UIDs.Q)
-    k_t = g.tensor(name="k", dim=[B, H_k, S_kv, D_qk], stride=list(k_stride), data_type=io_dtype, uid=_UIDs.K)
-    v_t = g.tensor(name="v", dim=[B, H_v, S_kv, D_v], stride=list(v_stride), data_type=io_dtype, uid=_UIDs.V)
+    if is_paged:
+        (num_pages, page_size, k_stride), (_, _, v_stride) = k_stride, v_stride
+        k_t = g.tensor(name="k", dim=[num_pages, H_k, page_size, D_qk], stride=list(k_stride), data_type=io_dtype, uid=_UIDs.K)
+        v_t = g.tensor(name="v", dim=[num_pages, H_v, page_size, D_v], stride=list(v_stride), data_type=io_dtype, uid=_UIDs.V)
+        max_pages, table_stride = page_table
+        tables = [
+            g.tensor(name=f"page_table_{n}", dim=[B, 1, max_pages, 1], stride=[table_stride, max_pages, 1, 1], data_type=cudnn.data_type.INT32, uid=uid)
+            for n, uid in (("k", _UIDs.PAGE_TABLE_K), ("v", _UIDs.PAGE_TABLE_V))
+        ]
+    else:
+        k_t = g.tensor(name="k", dim=[B, H_k, S_kv, D_qk], stride=list(k_stride), data_type=io_dtype, uid=_UIDs.K)
+        v_t = g.tensor(name="v", dim=[B, H_v, S_kv, D_v], stride=list(v_stride), data_type=io_dtype, uid=_UIDs.V)
 
     sinks_t = None
     if has_sinks:
@@ -300,8 +330,9 @@ def _build_graph(
         rv = g.tensor(name="ragged_v", dim=[B + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64, uid=_UIDs.RAGGED_V)
         ro = g.tensor(name="ragged_o", dim=[B + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64, uid=_UIDs.RAGGED_O)
         q_t.set_ragged_offset(rq)
-        k_t.set_ragged_offset(rk)
-        v_t.set_ragged_offset(rv)
+        if not is_paged:
+            k_t.set_ragged_offset(rk)
+            v_t.set_ragged_offset(rv)
 
     rb = window_right if window_right >= 0 else (0 if is_causal else None)
     lb = window_left if window_left >= 0 else None
@@ -321,6 +352,7 @@ def _build_graph(
         diagonal_band_left_bound=lb,
         diagonal_band_right_bound=rb,
         sink_token=sinks_t,
+        **({"paged_attention_k_table": tables[0], "paged_attention_v_table": tables[1], "paged_attention_max_seq_len_kv": S_kv} if is_paged else {}),
     )
 
     o_t.set_uid(_UIDs.O).set_output(True).set_dim([B, H_q, S_q, D_v]).set_stride(list(o_stride)).set_data_type(io_dtype)
@@ -333,6 +365,8 @@ def _build_graph(
             rs = g.tensor(name="ragged_stats", dim=[B + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64, uid=_UIDs.RAGGED_STATS)
             stats_t.set_ragged_offset(rs)
 
+    if batch_invariant:
+        g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
@@ -349,9 +383,12 @@ def _build_graph(
         tensor_uids.extend((_UIDs.SEQ_LEN_Q, _UIDs.SEQ_LEN_KV, _UIDs.RAGGED_Q, _UIDs.RAGGED_O))
         if return_lse:
             tensor_uids.append(_UIDs.RAGGED_STATS)
-        tensor_uids.extend((_UIDs.RAGGED_KV, _UIDs.RAGGED_V))
+        if not is_paged:
+            tensor_uids.extend((_UIDs.RAGGED_KV, _UIDs.RAGGED_V))
     elif has_seq_lens:
         tensor_uids.extend((_UIDs.SEQ_LEN_Q, _UIDs.SEQ_LEN_KV))
+    if is_paged:
+        tensor_uids.extend((_UIDs.PAGE_TABLE_K, _UIDs.PAGE_TABLE_V))
     return g, g.get_workspace_size(), tuple(int(uid) for uid in tensor_uids)
 
 
@@ -370,7 +407,7 @@ _lib.define(
     "Tensor? seq_len_q=None, Tensor? seq_len_kv=None, "
     "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_kv=None, "
     "int max_seqlen_q=0, int max_seqlen_kv=0, "
-    "bool return_lse=True) -> (Tensor, Tensor)"
+    "bool return_lse=True, Tensor? block_table=None, bool batch_invariant=False) -> (Tensor, Tensor)"
 )
 
 
@@ -391,41 +428,79 @@ def _sdpa_fwd_impl(
     max_seqlen_q: int = 0,
     max_seqlen_kv: int = 0,
     return_lse: bool = True,
+    block_table: Optional[torch.Tensor] = None,
+    batch_invariant: bool = False,
     _out: Optional[torch.Tensor] = None,
+    _probe: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``_out`` (not in the op schema): a caller-owned O to write in place, for the ``*_out`` provider overrides."""
+    """``_out`` (not in the op schema): a caller-owned O to write in place, for the ``*_out`` provider overrides.
+    ``_probe``: build (or look up) the graph and return None without executing; raises what the build raises.
+
+    Paged KV (``block_table``, ``(B, max_pages)`` int32): K/V are page pools ``(num_pages, page_size, H_kv, D)``,
+    each sequence's KV length is ``seq_len_kv`` (``(B,)``), and ``max_seqlen_kv`` (else the table's capacity) is the
+    declared KV maximum. Q is dense BHSD (with ``seq_len_q``) or THD (with ``cu_seqlens_q``). Forward only."""
     _check_io_dtypes("sdpa_fwd", q=q, k=k, v=v)
+    is_paged = block_table is not None
+    page_table = None
+    if is_paged:
+        if k.ndim != 4 or v.ndim != 4:
+            raise ValueError(f"paged K/V are (num_pages, page_size, H_kv, D) pools; got k.ndim={k.ndim}, v.ndim={v.ndim}")
+        if seq_len_kv is None or cu_seqlens_kv is not None:
+            raise ValueError("paged KV takes per-sequence KV lengths as seq_len_kv, not cu_seqlens_kv")
+        if block_table.dtype != torch.int32 or block_table.ndim != 2:
+            raise ValueError(f"block_table must be a (B, max_pages) int32 tensor; got {tuple(block_table.shape)} {block_table.dtype}")
+        if block_table.stride(1) != 1:
+            block_table = block_table.contiguous()
+        num_pages, page_size, H_k, _ = k.shape
+        H_v, D_v = v.shape[2], v.shape[3]
+        if v.shape[:2] != k.shape[:2]:
+            raise ValueError(f"paged K/V pools must share (num_pages, page_size); got {tuple(k.shape)} and {tuple(v.shape)}")
+        k = _normalize_operand(k, "k")
+        v = _normalize_operand(v, "v")
+        max_pages = block_table.shape[1]
+        capacity = max_pages * page_size
+        if max_seqlen_kv > capacity:
+            raise ValueError(f"max_seqlen_kv={max_seqlen_kv} exceeds what block_table addresses ({max_pages} pages x {page_size})")
+        page_table = (max_pages, block_table.stride(0))
+        # [num_pages, H, page_size, D] descriptors over the (num_pages, page_size, H, D) pools.
+        k_stride = (num_pages, page_size, (k.stride(0), k.stride(2), k.stride(1), k.stride(3)))
+        v_stride = (num_pages, page_size, (v.stride(0), v.stride(2), v.stride(1), v.stride(3)))
     if causal_bottom_right and not (is_causal or window_left >= 0 or window_right >= 0):
         raise ValueError("causal_bottom_right only re-anchors an active diagonal band; set is_causal, window_left or window_right too")
     if is_causal and window_right > 0:
         raise ValueError(f"is_causal masks every future column but window_right={window_right} admits some; pass one or the other")
     is_thd = cu_seqlens_q is not None
     if is_thd:
-        if cu_seqlens_kv is None or max_seqlen_q <= 0 or max_seqlen_kv <= 0:
+        if max_seqlen_q <= 0 or (not is_paged and (cu_seqlens_kv is None or max_seqlen_kv <= 0)):
             raise ValueError("varlen path needs cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv")
         if q.ndim != 3:
             raise ValueError(f"varlen path expects packed (T, H, D) tensors, got q.ndim={q.ndim}")
-        if seq_len_q is not None or seq_len_kv is not None:
+        if seq_len_q is not None or (seq_len_kv is not None and not is_paged):
             raise ValueError("varlen path derives seq lens from cu_seqlens; do not pass seq_len_q/kv")
         B = cu_seqlens_q.numel() - 1
         q = _normalize_operand(q, "q")
-        k = _normalize_operand(k, "k")
-        v = _normalize_operand(v, "v")
         T_q, H_q, D_qk = q.shape
-        T_kv, H_v, D_v = v.shape
-        H_k = k.shape[1]
-        # cuDNN supports h_k != h_v (each must divide h_q).
-        if k.shape != (T_kv, H_k, D_qk):
-            raise ValueError(f"k shape {tuple(k.shape)} must be (T_kv={T_kv}, H_k, D_qk={D_qk}) to match q and v")
+        if is_paged:
+            S_kv = max_seqlen_kv if max_seqlen_kv > 0 else capacity
+        else:
+            k = _normalize_operand(k, "k")
+            v = _normalize_operand(v, "v")
+            T_kv, H_v, D_v = v.shape
+            H_k = k.shape[1]
+            # cuDNN supports h_k != h_v (each must divide h_q).
+            if k.shape != (T_kv, H_k, D_qk):
+                raise ValueError(f"k shape {tuple(k.shape)} must be (T_kv={T_kv}, H_k, D_qk={D_qk}) to match q and v")
+            S_kv = max_seqlen_kv
         if H_q % H_k or H_q % H_v:
             raise ValueError(f"GQA head counts must divide H_q={H_q}; got H_k={H_k}, H_v={H_v}")
-        S_q, S_kv = max_seqlen_q, max_seqlen_kv
+        S_q = max_seqlen_q
         _check_same_device(q, cu_seqlens_q=cu_seqlens_q, cu_seqlens_kv=cu_seqlens_kv)
         # Descriptors honor ACTUAL strides (kv-packed views etc.); O is ours,
         # allocated packed.
         q_stride = _thd_desc_stride(q, S_q)
-        k_stride = _thd_desc_stride(k, S_kv)
-        v_stride = _thd_desc_stride(v, S_kv)
+        if not is_paged:
+            k_stride = _thd_desc_stride(k, S_kv)
+            v_stride = _thd_desc_stride(v, S_kv)
         if _out is not None and not _out_bindable(_out, (T_q, H_q, D_v), q, (q, k, v, sinks)):
             _out = None
         o_stride = _thd_desc_stride(_out, S_q) if _out is not None else _packed_bhsd_stride(B, H_q, S_q, D_v)
@@ -434,28 +509,33 @@ def _sdpa_fwd_impl(
         if q.ndim != 4:
             raise ValueError(f"dense path expects BHSD tensors, got q.ndim={q.ndim}")
         B, H_q, S_q, D_qk = q.shape
-        _, H_v, S_kv, D_v = v.shape
-        H_k = k.shape[1]
-        # cuDNN supports h_k != h_v (each must divide h_q).
-        if k.shape != (B, H_k, S_kv, D_qk) or v.shape[0] != B:
-            raise ValueError(f"k shape {tuple(k.shape)} must be (B={B}, H_k, S_kv={S_kv}, D_qk={D_qk}) to match q and v")
+        if is_paged:
+            S_kv = max_seqlen_kv if max_seqlen_kv > 0 else capacity
+        else:
+            _, H_v, S_kv, D_v = v.shape
+            H_k = k.shape[1]
+            # cuDNN supports h_k != h_v (each must divide h_q).
+            if k.shape != (B, H_k, S_kv, D_qk) or v.shape[0] != B:
+                raise ValueError(f"k shape {tuple(k.shape)} must be (B={B}, H_k, S_kv={S_kv}, D_qk={D_qk}) to match q and v")
         if H_q % H_k or H_q % H_v:
             raise ValueError(f"GQA head counts must divide H_q={H_q}; got H_k={H_k}, H_v={H_v}")
         # Same descriptor contract as THD: dense strides are declared as-is,
         # but a strided innermost dim or a misaligned base still has to be
         # repaired before the descriptors are built.
         q = _normalize_operand(q, "q")
-        k = _normalize_operand(k, "k")
-        v = _normalize_operand(v, "v")
-        q_stride, k_stride, v_stride = q.stride(), k.stride(), v.stride()
+        q_stride = q.stride()
+        if not is_paged:
+            k = _normalize_operand(k, "k")
+            v = _normalize_operand(v, "v")
+            k_stride, v_stride = k.stride(), v.stride()
         if _out is not None and not _out_bindable(_out, (B, H_q, S_q, D_v), q, (q, k, v, sinks)):
             _out = None
         o_stride = tuple(_out.stride()) if _out is not None else _like_layout_stride((B, H_q, S_q, D_v), q)  # O adopts Q's layout
         stats_stride = (H_q * S_q, S_q, 1, 1)
 
-    _check_same_device(q, k=k, v=v, sinks=sinks, seq_len_q=seq_len_q, seq_len_kv=seq_len_kv)
+    _check_same_device(q, k=k, v=v, sinks=sinks, seq_len_q=seq_len_q, seq_len_kv=seq_len_kv, block_table=block_table)
     has_sinks = sinks is not None
-    has_seq_lens = seq_len_q is not None or seq_len_kv is not None
+    has_seq_lens = not is_thd and (seq_len_q is not None or seq_len_kv is not None)
     if has_seq_lens and (seq_len_q is None or seq_len_kv is None):
         raise ValueError("padded path needs both seq_len_q and seq_len_kv")
 
@@ -483,6 +563,8 @@ def _sdpa_fwd_impl(
         has_seq_lens,
         is_thd,
         return_lse,
+        page_table,
+        batch_invariant,
         q.device,
     )
 
@@ -514,8 +596,12 @@ def _sdpa_fwd_impl(
             is_thd=is_thd,
             return_lse=return_lse,
             stats_stride=stats_stride,
+            page_table=page_table,
+            batch_invariant=batch_invariant,
         ),
     )
+    if _probe:
+        return None
 
     # Outputs + workspace (workspace per call: the torch allocator recycles it).
     # The no-LSE placeholder is a 0-elem CUDA fp32 tensor (a CUDA op must not
@@ -531,7 +617,7 @@ def _sdpa_fwd_impl(
     buffers = [q, k, v, o]
     if return_lse:
         buffers.append(stats)
-    if has_sinks or has_seq_lens:
+    if has_sinks or has_seq_lens or is_paged:
         from cudnn.sdpa.forward_metadata import prepare_forward_metadata
 
         len_q_col, len_kv_col, sinks_col = prepare_forward_metadata(seq_len_q, seq_len_kv, sinks, B, H_q)
@@ -541,10 +627,18 @@ def _sdpa_fwd_impl(
         # Each ragged offset is an int64 ELEMENT offset using its own tensor's
         # token stride. The shared producer widens prefixes before multiplying.
         q_strides = (q.stride(0), o.stride(0)) + ((H_q,) if return_lse else ())
-        metadata = prepare_varlen_metadata(cu_seqlens_q, cu_seqlens_kv, q_strides, (k.stride(0), v.stride(0)))
+        if is_paged:
+            # Q-side lengths and offsets only; the KV lengths are seq_len_kv.
+            len_q, _, *offsets = prepare_varlen_metadata(cu_seqlens_q, cu_seqlens_q, q_strides, ())
+            metadata = (len_q, len_kv_col, *offsets)
+        else:
+            metadata = prepare_varlen_metadata(cu_seqlens_q, cu_seqlens_kv, q_strides, (k.stride(0), v.stride(0)))
         buffers.extend(metadata)
     elif has_seq_lens:
         buffers.extend((len_q_col, len_kv_col))
+    if is_paged:
+        table = block_table.view(B, 1, block_table.shape[1], 1)
+        buffers.extend((table, table))
 
     g.execute(buffers, workspace, handle=handle, tensor_uids=tensor_uids)
     return o, stats
@@ -571,6 +665,8 @@ def _sdpa_fwd_fake(
     max_seqlen_q=0,
     max_seqlen_kv=0,
     return_lse=True,
+    block_table=None,
+    batch_invariant=False,
 ):
     # Mirrors the REAL kernel's output metadata exactly — torch.compile plans
     # downstream layouts from these strides.
@@ -1114,8 +1210,11 @@ def _sdpa_setup_context(ctx, inputs, output):
         max_seqlen_q,
         max_seqlen_kv,
         return_lse,
+        block_table,
+        _batch_invariant,
     ) = inputs
     o, stats = output
+    ctx.paged = block_table is not None
     ctx.save_for_backward(q, k, v, o, stats, cu_seqlens_q, cu_seqlens_kv)
     ctx.attn_scale = attn_scale
     ctx.is_causal = is_causal
@@ -1159,7 +1258,9 @@ def thd_lse_to_padded(lse_th: torch.Tensor, cu_seqlens_q: torch.Tensor, max_seql
 def _sdpa_backward(ctx, grad_o, _grad_stats):  # stats marked non-differentiable
     q, k, v, o, stats, cu_q, cu_kv = ctx.saved_tensors
     if grad_o is None:  # o unused in the loss; stats is non-differentiable
-        return (None,) * 16
+        return (None,) * 18
+    if ctx.paged:
+        raise NotImplementedError("cudnn::sdpa_fwd: paged KV (block_table) is forward-only")
     if ctx.has_sinks:
         raise NotImplementedError("cudnn::sdpa_fwd autograd does not support attention sinks yet (dSink is a follow-up)")
     if ctx.has_seq_lens and cu_q is None:
@@ -1183,7 +1284,7 @@ def _sdpa_backward(ctx, grad_o, _grad_stats):  # stats marked non-differentiable
             window_right=ctx.window_right,
             is_deterministic=torch.are_deterministic_algorithms_enabled(),
         )
-        return (dq, dk, dv) + (None,) * 13
+        return (dq, dk, dv) + (None,) * 15
 
     # Packed TH1 (T, H, 1) -> padded (B, H, max_seqlen_q, 1): the backend
     # rejects ragged LSE for bprop THD on SM8X/SM12X. Entirely device-side
@@ -1212,8 +1313,8 @@ def _sdpa_backward(ctx, grad_o, _grad_stats):  # stats marked non-differentiable
     # One grad slot per op input: (q, k, v, attn_scale, is_causal,
     # causal_bottom_right, window_left, window_right, sinks, seq_len_q,
     # seq_len_kv, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv,
-    # return_lse).
-    return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None, None, None
+    # return_lse, block_table, batch_invariant).
+    return (dq, dk, dv) + (None,) * 15
 
 
 torch.library.register_autograd("cudnn::sdpa_fwd", _sdpa_backward, setup_context=_sdpa_setup_context)
@@ -1242,6 +1343,8 @@ def sdpa(
     max_seqlen_q: int = 0,
     max_seqlen_kv: int = 0,
     return_lse: bool = False,
+    block_table: Optional[torch.Tensor] = None,
+    batch_invariant: bool = False,
 ):
     """cuDNN SDPA forward with the extended feature surface (see module docstring).
 
@@ -1267,5 +1370,7 @@ def sdpa(
         max_seqlen_q=max_seqlen_q,
         max_seqlen_kv=max_seqlen_kv,
         return_lse=return_lse,
+        block_table=block_table,
+        batch_invariant=batch_invariant,
     )
     return (o, lse) if return_lse else o
