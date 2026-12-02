@@ -2165,8 +2165,6 @@ class pygraph:
         """Why the engines that serve the BATCH_INVARIANT note decline this graph, when the note is requested."""
         if not self._requires_batch_invariant:
             return ""
-        import cudnn
-
         from .engines.heuristics import decline_reasons
 
         engines = [e for e in self._candidate_engines() if cudnn.numerical_note.BATCH_INVARIANT in e.numerical_notes]
