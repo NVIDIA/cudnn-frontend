@@ -108,10 +108,15 @@ def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=Non
             )
             api.check_support()
             api.compile()
-            kernel = "d512_f16_2x2/kernel.py" if head_dim >= 512 else "d256_f16_lookahead/kernel.py" if head_dim == 256 else "d128_f16_multi_q/kernel.py"
+            kernel = (
+                "d512_f16_2x2/kernel.py"
+                if head_dim >= 512
+                else {256: "d256_f16_lookahead/kernel.py", 192: "d192_f16_multi_q/kernel.py"}.get(head_dim, "d128_f16_multi_q/kernel.py")
+            )
             assert api._k_mod.__file__.endswith(f"sm107/{kernel}")
             assert api.flavor == (head_dim, dv)
             assert api._k_mod.CFG.PAGED_KV and not api._k_mod.CFG.THD_VARLEN
+            assert not pack or api._k_mod.CFG.PACK_G == h // kh
             plans[b] = api
         return plans[b]
 
@@ -166,9 +171,18 @@ def _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=Non
     return run, before
 
 
+# Whole GQA groups that do not divide the 128-row tile (two KV heads). A dead row's row // G names the next
+# tile's first token; at G24 (five tokens per tile) that token is live in another CTA, so a dead-row store would race.
+_WHOLE_GROUP_CASES = [
+    ("float16", "float16", 2, 1, 128, 20),
+    ("bfloat16", "bfloat16", 1, 4, 64, 48),
+    ("bfloat16", "float8_e4m3fn", 2, 4, 64, 20),
+]
+
+
 @pytest.mark.parametrize("dtype_name,kv_name,cga,split,tile_n", _CASES)
-def test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=None, pack=True):
-    run, inputs = _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=head_dim, value_dim=value_dim, pack=pack)
+def test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, head_dim=128, value_dim=None, pack=True, num_q_heads=8):
+    run, inputs = _runner(dtype_name, kv_name, cga, split, tile_n, head_dim=head_dim, value_dim=value_dim, pack=pack, num_q_heads=num_q_heads)
     target = assert_replays(lambda: run([0]), repeats=4)
     for order in ([1, 0, 2], [2, 1, 0], [0, 1, 0, 2, 3], [4, 0, 3], [1] * 64 + [0] + [2] * 64):
         actual = snapshot(run(order))
@@ -177,5 +191,10 @@ def test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, head_d
                 assert_bitwise({n: actual[n][row : row + 1] for n in target}, target, f"batch row {row}")
     run([0, 1, 2, 3, 4], capture=True)
     actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
-    suffix = "" if pack else "-unpacked"
+    suffix = ("" if pack else "-unpacked") + ("" if num_q_heads == 8 else f"-h{num_q_heads}")
     assert_golden(f"sdpa-half-d{head_dim}-dense-paged-{dtype_name}-{kv_name}-cga{cga}-split{split}-n{tile_n}{suffix}", inputs, actual)
+
+
+@pytest.mark.parametrize("dtype_name,kv_name,cga,split,tile_n,num_q_heads", _WHOLE_GROUP_CASES)
+def test_whole_group_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, num_q_heads):
+    test_replay_batch_and_golden(dtype_name, kv_name, cga, split, tile_n, num_q_heads=num_q_heads)

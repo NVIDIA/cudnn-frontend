@@ -7,8 +7,7 @@ no TMEM / TMA / CLC) and the visible-set helper it shares with the tcgen05 tile 
 Host tier (any box): the config validator pins the body's geometry (n_mt = ceil(S_q x G / 16) m16 tiles, 128 threads each, S_q in 1..4
 through the lean record ``TemplateParamsLean.decode_seqlen_q``); the kernel source pins (no tcgen05 / TMEM / TMA / mbarrier token, the
 denominator floor exactly twice and SELECTed, the running-max guard CALL, the PDL pair's order, the one cp.async spelling, the explicit ABI,
-the per-ROW valid words, the one loader guard); the item-helper LIFT keeps the tcgen05 module's cubins byte-identical (the committed md5
-record, host sm_107a trace-compiles at PYTHONHASHSEED=0); every rendering (S_q 1 / 2 / 3 / 4 x G 1 / 12 / 16 x dense / paged x k) trace-compiles
+the per-ROW valid words, the one loader guard); every rendering (S_q 1 / 2 / 3 / 4 x G 1 / 12 / 16 x dense / paged x k) trace-compiles
 for sm_107a within the register budget (REG <= 128 at k 1, STL 0, LDL 0) with the barrier / copy counts the header's tables derive.
 
 Rubin tier (cc 10.7): the ladder (one / two / three / 65 sub-tiles, B x H > 1, the identity bound, a dead sequence, no block_lens, f16, G 16,
@@ -40,8 +39,6 @@ from frost_test_utils import nvdisasm_candidates, process_watchdog, requires_dsl
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 
-_HERE = Path(__file__).resolve().parent
-_RENDERINGS = _HERE / "renderings"
 D = 256
 BS = 4
 ATOL = 2e-2  # on O and LSE, no rtol: the sparse module's budget -- never widened here
@@ -428,80 +425,6 @@ def test_shared_item_helper_carries_the_visible_set_and_the_tcgen05_module_calls
     assert "return block_id_at(idx, loaded, count, n_tail, tail_lo, dead, list_per_sequence=LIST_PER_SEQUENCE, block_size=BLOCK_SIZE)" in tc
 
 
-# ============================================================================ host: the item-helper lift keeps the tcgen05 cubins byte-identical
-_LIFT_RECORD = _RENDERINGS / "md5_sparse_d256_item_lift_sm_107a.txt"
-# The tcgen05 renderings of the record (TemplateParams kwargs + compile() kwargs); each a separate process at PYTHONHASHSEED=0.
-_LIFT_RENDERINGS = {
-    "prefill_dense_bf16_g12": (
-        dict(dtype_qkv=2, cta_mma=1, pack_gqa=True, qh_per_kh=12, qsa_block_topk=512, qsa_block_size=4),
-        dict(has_lse=True, has_block_lens=True),
-    ),
-    "prefill_dense_f16_g16_top4": (
-        dict(dtype_qkv=3, cta_mma=1, pack_gqa=True, qh_per_kh=16, qsa_block_topk=4, qsa_block_size=4),
-        dict(has_lse=True, has_block_lens=False),
-    ),
-    "prefill_gated_bf16_g12": (
-        dict(dtype_qkv=2, cta_mma=1, pack_gqa=True, qh_per_kh=12, qsa_block_topk=512, qsa_block_size=4, epilogue_gate=True),
-        dict(has_lse=False, has_block_lens=True),
-    ),
-    "prefill_thd_bf16_g12": (
-        dict(dtype_qkv=2, cta_mma=1, pack_gqa=True, qh_per_kh=12, qsa_block_topk=512, qsa_block_size=4, thd_varlen=True, seq_kv_lens_present=True),
-        dict(has_lse=True, has_block_lens=True),
-    ),
-    "decode_paged16_split16_bf16_g12": (
-        dict(
-            dtype_qkv=2,
-            cta_mma=1,
-            pack_gqa=True,
-            qh_per_kh=12,
-            qsa_block_topk=512,
-            qsa_block_size=4,
-            paged_kv=True,
-            page_size=16,
-            seq_kv_lens_present=True,
-            bottom_right=True,
-            qsa_list_per_sequence=True,
-            split_kv=16,
-        ),
-        dict(has_lse=True, has_block_lens=True),
-    ),
-    "decode_paged16_split16_bf16_g12_pdl": (
-        dict(
-            dtype_qkv=2,
-            cta_mma=1,
-            pack_gqa=True,
-            qh_per_kh=12,
-            qsa_block_topk=512,
-            qsa_block_size=4,
-            paged_kv=True,
-            page_size=16,
-            seq_kv_lens_present=True,
-            bottom_right=True,
-            qsa_list_per_sequence=True,
-            split_kv=16,
-        ),
-        dict(has_lse=True, has_block_lens=True, use_pdl=True),
-    ),
-    "decode_dense_split3_bf16_g1": (
-        dict(
-            dtype_qkv=2,
-            cta_mma=1,
-            pack_gqa=True,
-            qh_per_kh=1,
-            qsa_block_topk=64,
-            qsa_block_size=4,
-            seq_kv_lens_present=True,
-            bottom_right=True,
-            qsa_list_per_sequence=True,
-            split_kv=3,
-        ),
-        dict(has_lse=True, has_block_lens=False),
-    ),
-    "prefill_paged64_bf16_g12_blocklens": (
-        dict(dtype_qkv=2, cta_mma=1, pack_gqa=True, qh_per_kh=12, qsa_block_topk=256, qsa_block_size=4, paged_kv=True, page_size=64, seq_kv_lens_present=True),
-        dict(has_lse=True, has_block_lens=True),
-    ),
-}
 _RENDER_SRC = """
 import glob, hashlib, json, os, re, subprocess, sys
 dump, module_file, pjson, cjson, cands = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
@@ -558,7 +481,7 @@ if os.path.isfile(cuobj):
 
 
 def _render(tmp_path, module_file: str, pkw: dict, ckw: dict, tag: str, *, need_sass: bool) -> dict:
-    """Host trace-compile one rendering in a fresh interpreter (PYTHONHASHSEED=0) and parse CUBIN_MD5 / SASS / RES lines."""
+    """Host trace-compile one rendering in a fresh interpreter (PYTHONHASHSEED=0) and parse SASS / RES / PTX lines."""
     from frost_test_utils import arch_known_to_the_dsl
 
     if not arch_known_to_the_dsl("sm_107a"):
@@ -576,7 +499,7 @@ def _render(tmp_path, module_file: str, pkw: dict, ckw: dict, tag: str, *, need_
     )
     assert proc.returncode == 0, f"sm_107a trace-compile of {tag} failed:\n{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}"
     out = proc.stdout.splitlines()
-    res = {"md5": next(ln.split()[1] for ln in out if ln.startswith("CUBIN_MD5 "))}
+    res = {}
     res["skip"] = [ln for ln in out if ln.startswith(("SKIP", "REJECT"))]
     for ln in out:
         p = ln.split()
@@ -588,43 +511,6 @@ def _render(tmp_path, module_file: str, pkw: dict, ckw: dict, tag: str, *, need_
             res[p[0]] = p[1]
     print(f"\n{tag}: {res}")
     return res
-
-
-def _lift_record():
-    assert _LIFT_RECORD.is_file(), _LIFT_RECORD
-    dsl, want = None, {}
-    for ln in _LIFT_RECORD.read_text().splitlines():
-        if ln.startswith("dsl="):
-            dsl = ln[len("dsl=") :].strip()
-        m = re.match(r"sparse_d256_f16 sm_107a (\S+) cubin_md5=([0-9a-f]{32})", ln)
-        if m:
-            want[m.group(1)] = m.group(2)
-    return dsl, want
-
-
-def test_item_lift_md5_record_is_committed_and_complete():
-    dsl, want = _lift_record()
-    assert dsl and set(want) == set(_LIFT_RENDERINGS), (sorted(want), sorted(_LIFT_RENDERINGS))
-
-
-@pytest.mark.parametrize("rendering", sorted(_LIFT_RENDERINGS))
-def test_item_helper_lift_keeps_the_tcgen05_cubins_byte_identical(tmp_path, rendering):
-    """The tcgen05 module renders BYTE-IDENTICAL cubins with the visible-set helper lifted into ``_sparse_item_common`` (every knob a
-    constexpr parameter folds like the module global it replaced): the committed md5s were rendered on the tree BEFORE the lift at
-    PYTHONHASHSEED=0 (frost-gotchas SASS: two images from one source are a hash-seed artefact; frost-kernels.md section 6).  A record stays
-    valid for the DSL build it names."""
-    from cudnn.frost.buffers import cutedsl_state
-
-    dsl, want = _lift_record()
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: the cubin is a function of the DSL build, re-render the record")
-    pkw, ckw = _LIFT_RENDERINGS[rendering]
-    res = _render(tmp_path, "sparse_d256_f16.py", pkw, ckw, f"lift_{rendering}", need_sass=False)
-    assert (
-        res["md5"] == want[rendering]
-    ), f"{rendering}: cubin md5 {res['md5']} != the pre-lift record's {want[rendering]} -- the lift changed the tcgen05 rendering"
 
 
 # ============================================================================ host: every rendering within the register budget

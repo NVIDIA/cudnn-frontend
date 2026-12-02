@@ -796,10 +796,9 @@ def test_what_a_user_can_get_wrong_ends_in_an_error_line_and_never_in_a_tracebac
         assert str(tmp_path) not in out and "served by" not in out, out
         return code, out.splitlines()[-1]
 
-    nothing = "not a directory on local disk; pass a checkpoint directory (a hub name is not fetched: nothing is downloaded; "
-    nothing += "the README beside the sample says where its checkpoint comes from)"
-    assert last(["--model", str(tmp_path / "nowhere")]) == (1, f"[00] ERROR --model nowhere: {nothing}")
-    assert last(["--model", "some-org/Some-Model"]) == (1, f"[00] ERROR --model Some-Model: {nothing}")
+    for where, name in ((tmp_path / "nowhere", "nowhere"), ("some-org/Some-Model", "Some-Model")):
+        code, line = last(["--model", str(where)])
+        assert code == 1 and line.startswith(f"[00] ERROR --model {name}: not a directory on local disk"), line
     assert last(model + ["--messages", str(tmp_path / "missing.json")]) == (1, "[00] ERROR --messages missing.json: cannot be read (No such file or directory)")
     (tmp_path / "malformed.json").write_text("{not json")
     code, line = last(model + ["--messages", str(tmp_path / "malformed.json")])

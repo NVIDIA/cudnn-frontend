@@ -3251,7 +3251,7 @@ def test_the_collector_helpers_are_one_text_across_every_template():
     """Both helpers are the same predicate everywhere, so they are kept textually
     identical -- same body, same parameter names, same A-then-B order, and both
     immediately above the kernel. Divergence here is how the epilogue drifted
-    before test_template_epilogue_parity.py started pinning it."""
+    before the epilogue parity check (scripts/check_python_invariants.py) existed."""
     import ast
 
     blobs = {}
