@@ -733,6 +733,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm90_d192x128_verify_20261118",
                 "sm90_d64_sink_mtp_20261118",
                 "sm90_d64_decode_pack_split_20261201",
+                "sm90_d64_window_decode_20261201",
                 "sm90_decode_20261112",
                 "sm90_decode_gaps_20261117",
                 "sm90_dense_d256_chunk_v2_20261117",
@@ -925,8 +926,25 @@ SMALL_PART_TRAILS: Dict[Tuple[str, Tuple[int, int]], Tuple[int, FrozenSet[Tuple]
 entries say: those entries were fit on larger parts."""
 
 
-def lookup(row: str, facts) -> Optional[bool]:
+def divisor_pack_key(row: str, facts) -> Optional[Tuple]:
+    """The class a Rubin decode / verify graph whose GQA group does not divide the 128-row tile had while the row packed only
+    divisors of it: ``gqa_unpacked`` up to the decode depth, ``gqa_partial`` at verify depth. None for every other graph. The row
+    now packs such groups whole, which reads K/V once where those classes' FROST plans read it per head, so their measured
+    FROST answers still hold (placement.place consults them first)."""
+    if row != "sdpa_fwd_prefill_sm107":
+        return None
     key = class_key(row, facts)
+    if key is None or key[8] != "gqa" or key[4] not in ("q1", "mtp", "verify"):
+        return None
+    group = facts.h_q // facts.h_kv
+    if group <= 1 or 128 % group == 0:
+        return None
+    return key[:8] + ("gqa_partial" if key[4] == "verify" else "gqa_unpacked",) + key[9:]
+
+
+def lookup(row: str, facts, key: Optional[Tuple] = None) -> Optional[bool]:
+    """The measured verdict for ``facts`` in its class, or in ``key`` when given; None where no entry answers."""
+    key = class_key(row, facts) if key is None else key
     small = None if key is None else SMALL_PART_TRAILS.get(key[:2])
     if small is not None and 0 < (facts.device_sm_count or 0) < small[0] and key[3:9] in small[1]:
         return False
@@ -2675,6 +2693,15 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", True, "gqa", True): Entry(
         "ge", 3.5, "sm90_d64_decode_pack_split_20261201", "q"
+    ),
+    # study sm90_d64_window_decode_20261201 (H200 700 W, cuDNN 9.24.0.43; 224 train cells stratified over the launch, holdout at a fresh
+    # seed scored once): windowed paged d64 single-row decode without a sink, whole GQA packs. On the KV tile FROST leads past a 2^14
+    # key cache; off it, up to 2^7.5 packed tiles.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "q1", "paged", "window", False, "gqa", False): Entry(
+        "ge", 14.138, "sm90_d64_window_decode_20261201", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "q1", "paged", "window", False, "gqa", True): Entry(
+        "le", 7.5, "sm90_d64_window_decode_20261201", "tiles"
     ),
     # study sm100_d192x128_paged_924_20261123 (B200 1000 W / B300 1100 W, cuDNN 9.24.0.43 only; sm100_d192x128_paged_v2_20261118's 9.24
     # cells plus a lower-edge supplement as train, holdout at fresh head pairs scored once): mimo full paged d192 x 128 context leads

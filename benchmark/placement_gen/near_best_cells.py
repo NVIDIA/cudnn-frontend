@@ -75,6 +75,9 @@ _TRAIN_KEY = (
     "deterministic_bwd",
 )
 _HALF = {"bfloat16": "bf16", "float16": "f16"}
+# Keys of the captured FP8 / MXFP8 / FP8-KV harness facts (``--fp8-facts``: one JSON line per row, {"key": [...], "facts": {...}}).
+_CAP_INF_KEY = _INF_KEY[:-1]
+_CAP_TR_KEY = ("model_name",) + _TRAIN_KEY[:10] + ("profile_pass", "deterministic_bwd", "sliding_window_size", "layout", "thd_min_fill")
 
 
 def _ran_frost(detail: str) -> bool:
@@ -99,6 +102,12 @@ def _legs(rows):
     return {k: {leg: v[0] for leg, v in legs.items()} for k, legs in seen.items() if all(len(legs.get(leg, ())) == 1 for leg in _LEGS)}
 
 
+def _tensor_json(t, q_dtype):
+    out = [list(t.get_dim()), list(t.get_stride())]
+    dtype = t.get_data_type() if hasattr(t, "get_data_type") else q_dtype
+    return out + ["dt:" + dtype.name] if dtype is not None and dtype != q_dtype else out
+
+
 def _facts_json(f) -> dict:
     """Non-default SdpaGraphFacts fields; dtypes by name, strides as a tuple."""
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
@@ -108,7 +117,8 @@ def _facts_json(f) -> dict:
     for name, v in ((fl.name, getattr(f, fl.name)) for fl in dataclasses.fields(f)):
         if name.endswith("_t"):
             if v is not None:  # a tensor: its dims and strides when it has them, else only its presence
-                out[name] = [list(v.get_dim()), list(v.get_stride())] if hasattr(v, "get_stride") else True  # dtype is the graph's
+                # dims and strides when it has them (plus its dtype where that is not Q's), else only its presence
+                out[name] = _tensor_json(v, f.dtype) if hasattr(v, "get_stride") else True
             continue
         if v == defaults.get(name, dataclasses.MISSING):
             continue
@@ -120,7 +130,23 @@ def _facts_json(f) -> dict:
     return out
 
 
-def extract(boards, out):
+def _captured(paths):
+    out = {}
+    for path in paths:
+        for line in open(path):
+            r = json.loads(line)
+            if r.get("facts"):
+                out[json.dumps(r["key"])] = r["facts"]
+    return out
+
+
+def _facts_from_captured(raw, cc, sm):
+    """A captured graph's facts moved to the board's device."""
+    raw = dict(raw, device_cc=list(cc), device_sm_count=sm)
+    return facts_from_json({k: v for k, v in raw.items() if not k.endswith("_t")})
+
+
+def extract(boards, out, fp8_facts=()):
     sys.path.insert(0, _HERE)
     import gen  # noqa: E402
 
@@ -137,7 +163,8 @@ def extract(boards, out):
         except (OSError, ValueError):
             info = {}
         meta[board] = dict(run=os.path.basename(run.rstrip("/")), fe_commit=info.get("fe_commit"), cc=cc, sm=sm)
-        inf_rows, train_rows = [], []
+        captured = _captured(fp8_facts) if fp8_facts else {}
+        inf_rows, train_rows, fp8_rows = [], [], []
         for path in glob.glob(os.path.join(root, "**", "*.csv"), recursive=True):
             rel = os.path.relpath(path, root)
             if rel.startswith("linear_attention"):
@@ -147,8 +174,12 @@ def extract(boards, out):
                     if rel.startswith("inference" + os.sep):
                         if _HALF.get(r.get("data_type")) and r.get("kv_cache_dtype") in (r.get("data_type"), "", None):
                             inf_rows.append(((rel.split(os.sep)[1],) + tuple(r.get(k) or "" for k in _INF_KEY), r))
+                        elif captured and r.get("data_type") == "bfloat16" and r.get("kv_cache_dtype") == "fp8_e4m3":
+                            fp8_rows.append(((rel.split(os.sep)[1], json.dumps(["inf"] + [r.get(x) for x in _CAP_INF_KEY])), r))
                     elif "profile_pass" in r and _HALF.get(r.get("data_type")) and "attn_mask" in r:
                         train_rows.append(((rel.split(os.sep)[0],) + tuple(r.get(k) or "" for k in _TRAIN_KEY), r))
+                    elif captured and "profile_pass" in r and r.get("data_type") in ("fp8", "mxfp8"):
+                        fp8_rows.append(((rel.split(os.sep)[0], json.dumps(["tr"] + [r.get(x) for x in _CAP_TR_KEY])), r))
         n0 = len(cells)
         for key, legs in sorted(_legs(inf_rows).items()):
             d = dict(zip(_INF_KEY, key[1:]))
@@ -210,30 +241,46 @@ def extract(boards, out):
                 deterministic=bwd and g["det"],
             )
             cells.append(_cell(board, "bwd" if bwd else "fwd", "training/" + key[0], "train", f, legs))
-        print(board, meta[board], len(cells) - n0, "cells", file=sys.stderr)
+        missing = 0
+        for (suite, ckey), legs in sorted(_legs(fp8_rows).items()):
+            raw = captured.get(ckey)
+            if raw is None:
+                missing += 1
+                continue
+            f = _facts_from_captured(raw, cc, sm)
+            inference = ckey.startswith('["inf"')
+            direction = "bwd" if f.is_backward else "fwd"
+            cells.append(_cell(board, direction, ("inference/" if inference else "training/") + suite, "fp8", f, legs))
+        print(board, meta[board], len(cells) - n0, "cells;", missing, "FP8 rows without captured facts", file=sys.stderr)
     json.dump(dict(meta=meta, cells=cells), open(out, "w"))
 
 
 def _tensors(f):
     """The Q / K / V / O operands and sequence-length tensors the harnesses declare: BSHD-physical (THD token-major) Q / O,
-    K / V likewise or, paged, the head-major page pool. Placement and admissibility read their geometry and dtype."""
+    K / V likewise or, paged, the head-major page pool of ``paged_pool_counts`` pages (1 where no count was recorded). K / V
+    carry ``kv_dtype`` when it is set (FP8-KV); O carries ``dtype_o`` except on the per-tensor FP8 backward, where O is a
+    payload in Q's dtype and ``dtype_o`` names the gradients. Placement and admissibility read their geometry and dtype.
+    Captured FP8 graphs record no operands, so they get these too."""
     from types import SimpleNamespace
 
-    def tensor(dims, strides):
-        return SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: f.dtype)
+    def tensor(dims, strides, dtype=f.dtype):
+        return SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
 
-    def bshd(h, s, d):
-        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1))
+    kv_dtype = f.kv_dtype or f.dtype
 
-    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk), o_t=bshd(f.h_q, f.s_q, f.d_v))
+    def bshd(h, s, d, dtype=f.dtype):
+        return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1), dtype)
+
+    o_dtype = f.dtype if f.is_fp8 and f.is_backward else (f.dtype_o or f.dtype)
+    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk), o_t=bshd(f.h_q, f.s_q, f.d_v, o_dtype))
     if f.has_paged_kv:
         page = f.page_size
-        for name, d in (("k_t", f.d_qk), ("v_t", f.d_v)):
+        for name, d, pages in (("k_t", f.d_qk, f.paged_pool_counts[0]), ("v_t", f.d_v, f.paged_pool_counts[1])):
             stride = f.k_t.get_stride() if f.k_t is not None and name == "k_t" else (page * d * f.h_kv, page * d, d, 1)
-            kw[name] = tensor((1, f.h_kv, page, d), tuple(stride))
+            kw[name] = tensor((pages or 1, f.h_kv, page, d), tuple(stride), kv_dtype)
         kw.update(paged_k_table_t=SimpleNamespace(), paged_v_table_t=SimpleNamespace(), seq_kv_t=SimpleNamespace())
     else:
-        kw.update(k_t=bshd(f.h_kv, f.s_kv, f.d_qk), v_t=bshd(f.h_kv, f.s_kv, f.d_v))
+        kw.update(k_t=bshd(f.h_kv, f.s_kv, f.d_qk, kv_dtype), v_t=bshd(f.h_kv, f.s_kv, f.d_v, kv_dtype))
     if f.thd or f.padded:
         kw.update(seq_q_t=SimpleNamespace(), seq_kv_t=SimpleNamespace())
     return dataclasses.replace(f, **kw)
@@ -263,12 +310,13 @@ def facts_from_json(kw):
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
     names = {fl.name for fl in dataclasses.fields(SdpaGraphFacts)}
-    dtype = getattr(cudnn.data_type, kw["dtype"][3:])
+    q_dtype = getattr(cudnn.data_type, kw["dtype"][3:])
     out = {}
     for k, v in kw.items():
         if k.endswith("_t"):
+            dtype = getattr(cudnn.data_type, v[2][3:]) if isinstance(v, list) and len(v) > 2 else q_dtype
             out[k] = (
-                SimpleNamespace(get_dim=lambda d=tuple(v[0]): d, get_stride=lambda s=tuple(v[1]): s, get_data_type=lambda: dtype)
+                SimpleNamespace(get_dim=lambda d=tuple(v[0]): d, get_stride=lambda s=tuple(v[1]): s, get_data_type=lambda t=dtype: t)
                 if isinstance(v, list)
                 else SimpleNamespace()
             )
@@ -355,6 +403,40 @@ _SM_BY_CC = {(8, 0): (108,), (8, 6): (72, 84), (8, 9): (142, 128), (9, 0): (132,
 _SM_BY_CC.update({(10, 7): (224, 208, 212), (12, 0): (188, 170), (12, 1): (48,)})
 
 
+def _facts_bias(c, st):
+    """The SM90 additive-bias study's cases (``sm90_bias_fwd_20261123``): dense BSHD, a bias in the Q/K/V dtype shared over
+    batch and heads or full, unmasked or causal on a square."""
+    from types import SimpleNamespace
+
+    import cudnn
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    dtype = cudnn.data_type.BFLOAT16 if c["dtype"] == "bf16" else cudnn.data_type.HALF
+    batch, heads = {"shared": (1, 1), "batch": (c["b"], 1), "head": (1, c["hq"]), "full": (c["b"], c["hq"])}[c["bias"]]
+    dims = (batch, heads, c["q"], c["kv"])
+    strides = (dims[1] * dims[2] * dims[3], dims[2] * dims[3], dims[3], 1)
+    bias = SimpleNamespace(get_dim=lambda: dims, get_stride=lambda: strides, get_data_type=lambda: dtype)
+    return SdpaGraphFacts(
+        b=c["b"],
+        h_q=c["hq"],
+        h_kv=c["hkv"],
+        s_q=c["q"],
+        s_kv=c["kv"],
+        d_qk=c["d"],
+        d_v=c["d"],
+        dtype=dtype,
+        causal=c["causal"],
+        bottom_right=c["causal"],
+        has_bias=True,
+        bias_dtype=dtype,
+        bias_t=bias,
+        bias_dim=dims,
+        bias_stride=strides,
+        wants_stats=bool(c.get("stats")),
+        device_cc=tuple(st["device_cc"]),
+    )
+
+
 def extract_studies(study_paths, out, per_entry=8):
     """Cells of the studies that produced ``placement_table`` entries: per entry the study owns, up to ``per_entry`` of its
     cells (the two nearest its threshold on each side, then spread over the feature). A study records no SM count, so the
@@ -379,7 +461,7 @@ def extract_studies(study_paths, out, per_entry=8):
         cc = tuple(st["device_cc"])
 
         def facts(rec, sm):
-            f = gen.ADAPTERS[st["adapter"]](rec["cudnn"]["case"], st)
+            f = (_facts_bias if st["adapter"] == "bias" else gen.ADAPTERS[st["adapter"]])(rec["cudnn"]["case"], st)
             f = dataclasses.replace(f, device_sm_count=sm, is_backward=direction == "bwd") if sm else f
             return _tensors(f)
 
@@ -403,19 +485,29 @@ def extract_studies(study_paths, out, per_entry=8):
             e = pt.matched_entry(st["row"], f)
             if e is not None and e.study == st["id"]:
                 by_entry[id(e)].append((pt.FEATURES[e.feature](f), e, rec, f))
+        if not by_entry:  # a hand-rule (or superseded) study: spread over its class keys
+            for rec in good:
+                f = facts(rec, sm)
+                # a feature no table class measures (an additive bias) has no class key: group on the coarse shape
+                key = pt.class_key(st["row"], f) or ("unkeyed", f.d_qk, f.d_v, f.causal, f.has_paged_kv, f.s_q == 1, f.dtype)
+                by_entry[key].append((pt.log2_work(f), None, rec, f))
+            per_key = max(2, 64 // max(1, len(by_entry)))
+            by_entry = {k: v for k, v in by_entry.items()}
+        else:
+            per_key = per_entry
         kept = 0
         for group in by_entry.values():
             group.sort(key=lambda x: x[0])
             e = group[0][1]
             pick = set()
-            if e.log2_work is not None:
+            if e is not None and e.log2_work is not None:
                 below = [i for i, x in enumerate(group) if x[0] < e.log2_work]
                 above = [i for i, x in enumerate(group) if x[0] >= e.log2_work]
                 pick |= set(below[-2:]) | set(above[:2])
-            step = max(1, len(group) // per_entry)
+            step = max(1, len(group) // per_key)
             pick |= set(range(0, len(group), step))
             pick |= {len(group) - 1}
-            for i in sorted(pick)[: per_entry + 4]:
+            for i in sorted(pick)[: per_key + 4]:
                 _, _, rec, f = group[i]
                 verdict, sig = first_leg(f, direction)
                 if not same_plan(sig, plan_signature(rec["cudnn_oss"].get("plan"))):
@@ -480,10 +572,11 @@ def freeze(cells_path, verdict_paths, out, studies=None):
             continue
         kept.append(dict(board=c["board"], dir=c["dir"], suite=c["suite"], facts=c["facts"], be=round(c["be"], 5), fr=round(fr, 5), dflt=c["dflt"], plan=sig))
     meta = dict(data["meta"], dropped={f"{b}: {why}": n for (b, why), n in sorted(dropped.items())})
-    if studies:
-        st = json.load(open(studies))
+    meta["studies"] = {}
+    for path in studies or ():
+        st = json.load(open(path))
         kept += st["cells"]
-        meta["studies"] = {k: dict(sm=v["sm"], cells=v["kept"]) for k, v in sorted(st["report"].items()) if isinstance(v, dict) and v["kept"]}
+        meta["studies"].update({k: dict(sm=v["sm"], cells=v["kept"]) for k, v in sorted(st["report"].items()) if isinstance(v, dict) and v["kept"]})
     with gzip.open(out, "wt") as fh:
         json.dump(dict(meta=meta, cells=kept), fh, separators=(",", ":"))
     print(len(kept), "kept;", dict(dropped), file=sys.stderr)
@@ -520,6 +613,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("extract")
     e.add_argument("boards", nargs="+")
+    e.add_argument("--fp8-facts", nargs="*", default=(), help="captured FP8 / MXFP8 / FP8-KV harness facts (JSON lines)")
     e.add_argument("--out", required=True)
     v = sub.add_parser("verdicts")
     v.add_argument("cells")
@@ -530,7 +624,7 @@ def main():
     z = sub.add_parser("freeze")
     z.add_argument("cells")
     z.add_argument("verdicts", nargs="+")
-    z.add_argument("--studies", help="study cells from the study command, appended as they are")
+    z.add_argument("--studies", nargs="*", help="study cells from the study command, appended as they are")
     z.add_argument("--out", required=True)
     pb = sub.add_parser("publish")
     pb.add_argument("frozen")
@@ -538,7 +632,7 @@ def main():
     pb.add_argument("--private", required=True)
     a = p.parse_args()
     if a.cmd == "extract":
-        extract(a.boards, a.out)
+        extract(a.boards, a.out, a.fp8_facts)
     elif a.cmd == "study":
         extract_studies(a.studies, a.out)
     elif a.cmd == "publish":
