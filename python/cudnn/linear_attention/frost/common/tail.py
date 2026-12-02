@@ -23,6 +23,7 @@ from .piece_chain import (
     CHAIN_MIN_UNITS_PER_PIECE,
     CHAIN_PIECE_TOKENS,
     DV_SPLIT_TILES,
+    RAGGED_MIN_PIECES,
     piece_count,
 )
 
@@ -117,7 +118,7 @@ def gate_body(
         longest = n if n > longest else longest
         shortest = n if (n > cutlass.Int32(0)) and (n < shortest) else shortest
         if cutlass.const_expr(chain_pieces > 0):
-            count = piece_count(cutlass.Int32(chain_pieces), 1, 1, True, n, cutlass.Int32(1), CHAIN_MIN_PIECES)
+            count = piece_count(cutlass.Int32(chain_pieces), 1, 1, True, n, cutlass.Int32(1), RAGGED_MIN_PIECES)
             item = (n + count - cutlass.Int32(1)) // count
             cut_item = item if item > cut_item else cut_item
             cut_seqs = cut_seqs + (cutlass.Int32(1) if count > cutlass.Int32(1) else cutlass.Int32(0))

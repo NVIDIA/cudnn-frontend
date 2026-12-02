@@ -400,6 +400,8 @@ def epilogue_warp(
         if elect_one:
             tma_tensormap_acquire(desc_o_slot)
         num_chunks_tile = write_end - compute_start
+        has_pending_o = cutlass.Int32(0)
+        pending_o_stage = cutlass.Int32(0)
         if cutlass.const_expr(cfg.enable_checkpoints and not cfg.checkpoint_after_block):
             if num_chunks_tile > 0 and write_start == 0:
                 checkpoint_stage = checkpoint_ready_index.idx
@@ -532,9 +534,16 @@ def epilogue_warp(
                         if nvvm.elect_sync():
                             bars.mb_o_tmastg_done[o_stage].arrive()
                 else:
-                    tma_store_wait(0)
-                    if nvvm.elect_sync():
-                        bars.mb_o_tmastg_done[o_stage].arrive()
+                    if did_o == 1:
+                        if has_pending_o == 1:
+                            tma_store_wait(1)
+                            if nvvm.elect_sync():
+                                bars.mb_o_tmastg_done[pending_o_stage].arrive()
+                        pending_o_stage = o_stage
+                        has_pending_o = cutlass.Int32(1)
+                    else:
+                        if nvvm.elect_sync():
+                            bars.mb_o_tmastg_done[o_stage].arrive()
 
         # ---- last computed chunk store -----------------------------------------------
         if num_chunks_tile > 0:
@@ -548,6 +557,9 @@ def epilogue_warp(
             tma_store_commit()
             tma_store_wait(0)
             if nvvm.elect_sync():
+                if cutlass.const_expr(not cfg.enable_checkpoints):
+                    if has_pending_o == 1:
+                        bars.mb_o_tmastg_done[pending_o_stage].arrive()
                 bars.mb_o_tmastg_done[o_stage].arrive()
             if cutlass.const_expr(cfg.enable_checkpoints and cfg.checkpoint_after_block):
                 if (write_end % checkpoint_chunks == 0) and (write_end * cutlass.Int32(cfg.b_t) <= batch_seqlen):
