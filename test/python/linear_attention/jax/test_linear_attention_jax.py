@@ -373,8 +373,6 @@ def summary_arguments(kind, values, cu):
 @pytest.mark.parametrize("kind", SUMMARIES)
 @pytest.mark.parametrize("bounds,invariant", [((0, 17, 17, 146), False), ((0, 8200), True)], ids=["three_sequences", "one_long_sequence"])
 def test_summaries_match_torch(kind, bounds, invariant, cuda_device):
-    from cudnn import linear_attention as native
-
     name = SUMMARIES[kind]
     values = summary_inputs(kind, bounds)
     cu = jnp.asarray(bounds, jnp.int32)
@@ -395,8 +393,8 @@ def test_summaries_match_torch(kind, bounds, invariant, cuda_device):
         ahead, behind = summary_arguments(kind, tensors, torch_array(cu).cuda())
         pinned = dict(plan_name=f"{kind}_summary_frost", **options)
         expected = (
-            *getattr(native, name + "_summary")(*ahead, initial_state=tensors["initial_state"], **pinned),
-            *getattr(native, name + "_summary_bwd")(*behind, d_final_state=tensors["d_final_state"], output_transition=True, **pinned),
+            *getattr(cudnn.linear_attention, name + "_summary")(*ahead, initial_state=tensors["initial_state"], **pinned),
+            *getattr(cudnn.linear_attention, name + "_summary_bwd")(*behind, d_final_state=tensors["d_final_state"], output_transition=True, **pinned),
         )
     for label, got, want in zip(("final_state", "transition", "d_initial_state", "backward transition"), actual, expected):
         torch.testing.assert_close(torch_array(got), want.cpu(), rtol=0, atol=0, msg=label)

@@ -547,8 +547,8 @@ for replay, batch-invariance, and stress-test results.
   launches the first candidate and records nothing. The cuTile engine is not on this page's table: per-candidate replay and
   the hooks are verified on cc 10.3 by `test_la.py`'s determinism tests, batch
   invariance is not claimed.
-  Shared parameter gradients reduce across the batch, so their bytes may
-  change with batch shape or order. The
+- JAX linear attention: shared parameter gradients reduce across the batch,
+  so their bytes may change with batch shape or order. The
   [JAX linear-attention guide](/operations/LinearAttention/linear_attention_jax)
   documents the API and qualification.
 - SM90 KDA: select `plan_name="kda_hopper_cuda"` with `batch_invariant=True`.

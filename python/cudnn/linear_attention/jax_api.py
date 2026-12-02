@@ -495,7 +495,7 @@ def kimi_delta_attention_fwd(
     checkpoint_every_n_tokens=0,
     gate_domain="log",
 ):
-    """Return ``(output, final_state_or_None, residual)``; see the JAX KDA guide."""
+    """Return ``(output, final_state_or_None, residual)``; see the JAX linear-attention guide."""
     config = KdaConfig(
         output_final_state=output_final_state,
         scale=scale,
