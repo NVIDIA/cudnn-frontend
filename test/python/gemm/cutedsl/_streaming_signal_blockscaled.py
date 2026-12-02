@@ -440,7 +440,7 @@ PUBLISHED = -(2**31)
 def _consumer_module():
     """The chunk consumer, built once: block u acquire-waits (thread 0) for ``signal[u] == u``, then copies chunk u's
     words of ``src`` into ``dst`` with gpu-scope loads, so every chunk is read the moment it is published. A block that
-    waits longer than CONSUMER_TIMEOUT_S stores the last ``signal[u]`` it read in ``late[u]`` and stops waiting."""
+    waits longer than CONSUMER_TIMEOUT_S stores the last ``signal[u]`` it read in ``late[u]`` and copies nothing."""
     import cutlass
     import cutlass.cute as cute
     from cutlass.cutlass_dsl import Int32
@@ -460,9 +460,10 @@ def _consumer_module():
                     waiting = Int32(0)
                     late[u] = seen
         cute.arch.sync_threads()
-        for i in cutlass.range(begins[u] + tidx, begins[u + 1], CONSUMER_THREADS, unroll=1):
-            word = words[i]
-            dst[word] = cute.arch.load((src.iterator + word).llvm_ptr, Int32, sem="relaxed", scope="gpu")
+        if late[u] == Int32(PUBLISHED):
+            for i in cutlass.range(begins[u] + tidx, begins[u + 1], CONSUMER_THREADS, unroll=1):
+                word = words[i]
+                dst[word] = cute.arch.load((src.iterator + word).llvm_ptr, Int32, sem="relaxed", scope="gpu")
 
     @cute.jit
     def launch(
