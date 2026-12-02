@@ -1072,8 +1072,8 @@ def test_mxfp8_sink_keeps_the_unsplit_plan():
 
 
 def test_windowed_fp8_sink_keeps_the_unsplit_plan():
-    """Only a full-cache FP8 sink graph splits: under a window the FP8 split model counts the whole cache, and a window-clipped
-    model lost on short windows (sm100_fp8_sink_split_20261126)."""
+    """Only a full-cache FP8 sink graph splits: a windowed sink graph keeps the unsplit plan, whose splits are unmeasured
+    (sm100_fp8_sink_split_20261126)."""
     from dataclasses import replace
 
     from cudnn.sdpa.fwd.heuristics import _split_points
@@ -1083,6 +1083,64 @@ def test_windowed_fp8_sink_keeps_the_unsplit_plan():
     windowed = replace(full, window_left=128, causal=True, bottom_right=True)
     assert _split_points(caps, full, 128, 128, 1, 8)[0] > 1
     assert _split_points(caps, windowed, 128, 128, 1, 8) == [1]
+
+
+@pytest.mark.parametrize("d, short_walk_rule", [(64, True), (128, True), (256, False)])
+def test_fp8_short_window_walk_unsplit_rule_covers_only_the_small_head_bodies(d, short_walk_rule):
+    """The short-walk unsplit exception is measured on the D64 / D128 bodies only; wider FP8 flavors keep the wave rule alone."""
+    from cudnn.sdpa.fwd.heuristics import _sm100_fp8_window_unsplit
+
+    caps = _row_caps("sdpa_fwd_prefill_sm100_fp8")
+    facts = _fp8_sink_decode((10, 0), d=d, has_sink=False, window_left=256, causal=True, bottom_right=True)
+    assert _sm100_fp8_window_unsplit(caps, facts, 128, 128, 1, 8) is short_walk_rule
+
+
+# SM100 / SM103 per-tensor FP8 paged decode (page 16, bf16 O, bottom-right causal): the timed plans of a cell, keyed
+# (body, pack_gqa, split_kv, cga, sched_policy), in us of CUDA-graph replay (cuDNN 9.30, 148 SMs; swap-AB ignores sched).
+# One cell per chooser: the window-clipped split model, the short-walk unsplit rule, NATURAL under a window, swap-AB residency.
+_FP8_DECODE_NEAR_BEST = 1.10
+_FP8_DECODE_CELLS = (
+    ((10, 3), dict(d=64, h_q=16, h_kv=2, window=2048, b=1, s_q=4, s_kv=131072),
+     {("multi_q", 1, 8, 1, 0): 12.7, ("multi_q", 1, 4, 1, 0): 14.5, ("multi_q", 1, 16, 1, 0): 14.5, ("multi_q", 1, 64, 1, 0): 18.6,
+      ("multi_q", 1, 2, 1, 0): 18.6, ("multi_q", 1, 1, 1, 0): 22.7, ("multi_q", 1, 1, 1, 1): 22.7, ("multi_q", 1, 1, 1, 2): 24.4}),
+    ((10, 3), dict(d=128, h_q=16, h_kv=2, window=256, b=2, s_q=2, s_kv=131072),
+     {("dual_kv", 1, 1, 1, 0): 8.4, ("dual_kv", 1, 1, 1, 1): 10.4, ("dual_kv", 1, 1, 1, 2): 10.4, ("multi_q", 1, 1, 2, 0): 10.4,
+      ("dual_kv", 1, 2, 1, 0): 10.5, ("dual_kv", 1, 8, 1, 0): 10.5, ("dual_kv", 1, 4, 1, 0): 11.4, ("dual_kv", 1, 16, 1, 0): 12.2,
+      ("dual_kv", 1, 32, 1, 0): 14.5, ("dual_kv", 1, 64, 1, 0): 18.6}),
+    ((10, 3), dict(d=128, h_q=8, h_kv=4, window=1024, b=64, s_q=2, s_kv=131072),
+     {("dual_kv", 1, 1, 1, 0): 23.3, ("dual_kv", 1, 1, 1, 1): 25.0, ("dual_kv", 1, 1, 1, 2): 27.9, ("dual_kv", 1, 2, 1, 0): 35.0,
+      ("dual_kv", 1, 4, 1, 0): 47.3, ("multi_q", 1, 1, 2, 0): 57.7, ("dual_kv", 1, 8, 1, 0): 64.2, ("dual_kv", 1, 16, 1, 0): 92.3,
+      ("dual_kv", 1, 64, 1, 0): 257.8}),
+    ((10, 0), dict(d=128, h_q=4, h_kv=1, window=None, b=24, s_q=2, s_kv=65536),
+     {("swap_ab", 1, 8, 1, 0): 75.0, ("swap_ab", 1, 16, 1, 0): 86.0, ("dual_kv", 1, 16, 1, 0): 97.2, ("dual_kv", 1, 4, 1, 0): 103.3,
+      ("dual_kv", 1, 8, 1, 0): 110.5, ("swap_ab", 1, 4, 1, 0): 112.9, ("dual_kv", 1, 64, 1, 0): 114.2, ("dual_kv", 1, 2, 1, 0): 189.4,
+      ("swap_ab", 1, 2, 1, 0): 215.9, ("swap_ab", 0, 16, 1, 0): 233.5, ("swap_ab", 0, 4, 1, 0): 272.8, ("dual_kv", 1, 1, 1, 0): 335.2,
+      ("dual_kv", 1, 1, 1, 2): 342.6, ("swap_ab", 1, 1, 1, 0): 444.7, ("swap_ab", 0, 1, 1, 0): 497.3, ("multi_q", 1, 1, 2, 0): 633.5}),
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("device_cc, shape, timings", _FP8_DECODE_CELLS, ids=["window_clip", "short_walk", "natural", "swap_ab"])
+def test_fp8_decode_first_plan_is_near_best(device_cc, shape, timings):
+    """The first FROST plan of a recorded FP8 decode cell is one of its timed plans and within _FP8_DECODE_NEAR_BEST of the best."""
+    import cudnn
+    from cudnn.engines.heuristics import is_backend_block
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    s = dict(shape)
+    facts = SdpaGraphFacts(
+        b=s["b"], h_q=s["h_q"], h_kv=s["h_kv"], s_q=s["s_q"], s_kv=s["s_kv"], d_qk=s["d"], d_v=s["d"], dtype=cudnn.data_type.FP8_E4M3,
+        is_fp8=True, dtype_o=cudnn.data_type.BFLOAT16, causal=True, bottom_right=True, window_left=s["window"], has_paged_kv=True,
+        page_size=16, padded=True, device_cc=device_cc, device_sm_count=B200_SMS,
+    )  # fmt: skip
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    plan = next(p for p in heuristics.recommend("A", facts, offered) if not is_backend_block(p))
+    k = plan.knobs
+    body = type(heuristics.select_sm100_small_fp8_geometry(facts, k)).__module__.split(".")[-2].split("fp8_")[-1]
+    key = (body, int(bool(k.pack_gqa)), k.split_kv or 1, k.cga or 1, 0 if body == "swap_ab" else k.sched_policy or 0)
+    assert key in timings, f"untimed plan {key}: re-time the cell"
+    assert timings[key] <= _FP8_DECODE_NEAR_BEST * min(timings.values()), (key, timings[key], min(timings.values()))
 
 
 # Invariants of the planned split on the real planning path (the first FROST plan ``recommend`` proposes), over a seeded
