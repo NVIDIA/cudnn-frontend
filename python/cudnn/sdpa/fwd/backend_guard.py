@@ -154,8 +154,8 @@ SM90_ZERO_KV_WRONG_O_FIXED_IN = 92500
 
 
 # The native SM100 forward engine (10) reads KV slots outside each sequence's length on a paged, THD-query (ragged Q)
-# forward whose every sequence has one query (declared S_q = 1): with dead slots set to NaN its O is NaN, while engine 8
-# and the FROST plans do not move by one bit. Measured on cc 10.0 (B200) and cc 10.3 (B300), d128, bf16, bottom-right
+# forward whose every sequence has one query (declared S_q = 1): setting the slots no sequence owns to 100.0 moves its O
+# by 3.5, while engine 8's O does not move by one bit. Measured on cc 10.0 (B200) and cc 10.3 (B300), d128, bf16, bottom-right
 # causal, page 64 / 128, against a per-sequence fp32 reference: max |O - ref| 0.08-0.85 for batch 1 / 4 / 16 / 100, MHA
 # and GQA 2 / 4, KV 130-9500, on 9.28.1.4, 9.29.0.35 and the 9.30.0.9 nightly (9.26.0.51 fails to compile the plan, so it
 # is never offered). The same engine is right once any sequence has two queries, at d64, and when every KV length fits one page.
