@@ -6483,13 +6483,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 sinks,
                 block_table,
                 block_table_v,
-                score_max_tensor,
-                score_sum_exp_tensor,
             )
             stats_desc = next((d for d in (self.lse_desc, self.score_max_desc, self.score_sum_exp_desc) if d is not None), None)
             lse_geometry = None if stats_desc is None else (tuple(stats_desc.shape), tuple(stats_desc.stride))
             # SM90's host consumes natural scale units, including literal zero.
-            execute_native_thd_tensors(spec, buffers, ws_ptr, stream, scale, lse_bhs_geometry=lse_geometry)
+            execute_native_thd_tensors(spec, buffers, ws_ptr, stream, scale, lse_bhs_geometry=lse_geometry, scores=(score_max_tensor, score_sum_exp_tensor))
         elif self.bias_desc is not None:
             # A bias plan binds through the python dense frame (the native binder has no bias slots); the bias leg is
             # unsplit and unpaged, so the frame carries no workspace.

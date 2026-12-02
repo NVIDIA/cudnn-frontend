@@ -539,7 +539,7 @@ def _native_pack_from_facts(facts, roles=_NATIVE_THD_ROLES):
     return _pybind_module._native_pack_from_facts(facts, roles, _buffers.DTYPES, _buffers.DTYPE_ITEMSIZE)
 
 
-def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, lse_bhs_geometry=None, gate=None):
+def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, lse_bhs_geometry=None, gate=None, scores=(None, None)):
     """Standalone observation, shared native validation/launch with graph.execute.
 
     Each invocation owns its pack and frame. Frameworks without the DLPack
@@ -548,6 +548,8 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
     of the pack OUTSIDE the role tuple and handed to the binder by its index -- the binder validates it like Q / O
     (dtype, device, alignment, declared strides, a capacity covering the packed Q tokens) and refuses a gate on an
     ungated plan or a missing one on a gated plan.
+    ``scores`` (appended): ``(score_max, score_sum_exp)``. ``buffers`` keeps the ten-role prefix followed by the quant /
+    origin suffix, so a caller that has no score outputs is unchanged; the score slots are spliced in after the prefix here.
     """
     from cudnn import _pybind_module
 
@@ -556,7 +558,10 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
         from .thd_origins import ROLES
 
         roles += ROLES
-    buffers = tuple(buffers) + (None,) * (len(roles) - len(buffers))
+    buffers = tuple(buffers)
+    prefix = len(_NATIVE_THD_ROLES) - 2
+    buffers = buffers[:prefix] + (None,) * (prefix - len(buffers)) + tuple(scores) + buffers[prefix:]
+    buffers += (None,) * (len(roles) - len(buffers))
     gate_index = -1
     if gate is not None:
         gate_index = len(buffers)
