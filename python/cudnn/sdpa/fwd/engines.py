@@ -40,6 +40,7 @@ from cudnn.frost.buffers import CUTEDSL_MIN_VERSION, cutedsl_arch_requirement_er
 from cudnn.sdpa import band
 from .kernels.sm90.d64_f16_one_wg import contract as _sm90_d64_owner
 from .kernels.sm90.f16_three_wg import contract as _sm90_three_wg_owner
+from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi_owner
 from .kernels.sm90.d128_f16_multi_q import contract as _sm90_d128_owner
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.fwd.config_sm80 import graph_tile_domains as _sm80_graph_tile_domains
@@ -769,6 +770,9 @@ class Capabilities:
     # Dense (B+1,) prefixes read on device (cu_seq_len covers THD only). APPENDED after cluster_reduces (append-only
     # contract above).
     dense_cu_seq_len: bool = False
+    # The row computes the batch-invariant class and serves exactly the graphs that request the BATCH_INVARIANT
+    # numerical note (SdpaGraphFacts.batch_invariant). APPENDED after dense_cu_seq_len (append-only contract above).
+    batch_invariant: bool = False
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -2094,11 +2098,13 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         reason = _sm120_quant_general_mismatch(capabilities.implementation, facts, knobs)
         if reason is not None:
             return reason
-    if capabilities.sm_lo == 90 and not capabilities.implementation and _sm90_d64_owner.in_domain(facts):
-        # The historical policy selects the one-WG body for nonpaged D64.
+    if capabilities.sm_lo == 90 and not capabilities.implementation and _sm90_d64_owner.in_domain(facts) and not facts.has_sink:
+        # Nonpaged D64 without a sink keeps the one-WG body, which neither packs nor splits; with a sink only the three-WG body serves it.
         why = _sm90_d64_owner.declaration_mismatch(facts)
         if why is not None:
             return why
+        if isinstance(knobs, SdpaFwdKnobs) and (knobs.pack_gqa or (knobs.split_kv or 1) > 1):
+            return "SM90 nonpaged D64 without a sink runs the one-WG body: PACK_GQA and SPLIT_KV are not available"
     if capabilities.sm_lo == 90 and facts.d_qk > 512:
         reason = sm90_wide_head_mismatch(facts)
         if reason is not None:
@@ -2628,7 +2634,13 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     if sm is None or not (capabilities.sm_lo <= sm <= capabilities.sm_hi or sm in capabilities.sm_extra):
         extra = "".join(f" or SM{code}" for code in sorted(capabilities.sm_extra))
         return f"requires SM{capabilities.sm_lo}-{capabilities.sm_hi}{extra}; current device is {cc}"
-    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner):
+    if facts.batch_invariant != capabilities.batch_invariant:
+        return (
+            "the BATCH_INVARIANT numerical note is served by the batch-invariant rows only"
+            if facts.batch_invariant
+            else "a batch-invariant row serves only graphs that request the BATCH_INVARIANT numerical note"
+        )
+    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_bi_owner):
         if capabilities.implementation == owner.NAME:
             reason = owner.mismatch(facts, knobs)
             if reason is not None:
@@ -5318,6 +5330,8 @@ def lower_dsl_prefill(
         **({"swap_ab": knobs.swap_ab} if knobs is not None and knobs.swap_ab is not None else {}),
         # CLUSTER_K_REDUCE: forwarded only when SET (mismatch admitted it on this row), so only an adapter that declares it sees it.
         **({"cluster_reduce": True} if knobs is not None and knobs.cluster_reduce else {}),
+        # BATCH_INVARIANT: forwarded only by a batch-invariant row, so only the adapter that serves the class sees it.
+        **({"batch_invariant": True} if spec.capabilities.batch_invariant else {}),
         softmax_precision=facts.softmax_precision,  # op attribute (None = the f32 pipeline)
         # Op attribute attn_scale_prefolded -> the adapter's softmax_scale_prefolded (the row's
         # attn_scale_prefolded_d_shapes claim gated it; every forward adapter declares the kwarg).
@@ -6081,7 +6095,7 @@ def _sm90_spec() -> EngineSpec:
             thd=True,
             cu_seq_len=True,
             split_kv_supported=True,
-            split_d_shapes=packed_split_shapes,
+            split_d_shapes=packed_split_shapes | {(64, 64)},
             skv_tile=0,
             layouts=frozenset({"bshd", "dense_flex"}),
             sched_policies=frozenset({SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2}),
@@ -6094,7 +6108,7 @@ def _sm90_spec() -> EngineSpec:
             cgas=frozenset({1}),
             pack_gqas=frozenset({False, True}),
             pack_gqa_partial_d_shapes=packed_split_shapes,
-            pack_gqa_d_shapes=packed_split_shapes,
+            pack_gqa_d_shapes=packed_split_shapes | {(64, 64)},
             softmax_precisions=frozenset({cudnn.data_type.FLOAT}),
             # Additive bias: mismatch's SM90 bias block keeps it dense, nonpaged, unsplit and unpacked; the D64 row
             # below clears it and the D128 row keeps it in the Q/K/V dtype.
@@ -6150,6 +6164,21 @@ def _sm90_specs():
                 declaration_check=owner.declaration_mismatch,
             )
         specs.append(EngineSpec(owner.NAME, capabilities, partial(lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs)))
+    # The batch-invariant class: the three-warpgroup body's domain (every head dim, dense, THD and paged KV, PackGQA,
+    # sinks, windows), unsplit and unbiased; _sm90_bi_owner.mismatch holds the rest.
+    three_wg = next(spec.capabilities for spec in specs if spec.name == _sm90_three_wg_owner.NAME)
+    bi = replace(
+        three_wg,
+        implementation=_sm90_bi_owner.NAME,
+        split_kv_supported=False,
+        split_d_shapes=frozenset(),
+        bias=False,
+        zero_scale=False,  # the class needs a positive scale
+        batch_invariant=True,
+    )
+    specs.append(
+        EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))
+    )
     return tuple(specs)
 
 

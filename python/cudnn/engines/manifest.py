@@ -390,6 +390,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm107_d192_mxfp8_multi_q": EngineSlot(66),
             "sdpa_fwd_sm107_d256_mxfp8_single_q": EngineSlot(67),
             "sdpa_fwd_sm107_d512_mxfp8_role_split": EngineSlot(68),
+            # The batch-invariant class: offered only to a graph that requests the BATCH_INVARIANT numerical note.
+            "sdpa_fwd_sm90_bi": EngineSlot(71, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         heuristics=("cudnn.sdpa.fwd.heuristics", "propose"),
@@ -417,7 +419,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_bwd_sm107_d192": EngineSlot(10),
             "sdpa_bwd_sm100_d128_fp8": EngineSlot(11, opt_in=True),
             "sdpa_bwd_sm100_d192": EngineSlot(12, opt_in=True),
-            "sdpa_bwd_sm100_d192_fp8": EngineSlot(13, opt_in=True),
+            "sdpa_bwd_sm100_d192_fp8": EngineSlot(13),
             "sdpa_bwd_d512_fp8": EngineSlot(14),
             "sdpa_bwd_d512_mxfp8": EngineSlot(15),
             "sdpa_bwd_sm120_fp8": EngineSlot(16),
