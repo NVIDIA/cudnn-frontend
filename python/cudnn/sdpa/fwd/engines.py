@@ -456,10 +456,8 @@ class Capabilities:
     # SUPPORT_MATRIX_TRACKER.md for this scope and the remaining sibling gaps;
     # thd=True alone does not promise support for padding between sequences.
     thd: bool = False
-    # cu_seq_len_q / cu_seq_len_kv (B+1,) prefix sums (cuDNN 9.24+). Serving
-    # rows consume the form on THD host-side (lens = adjacent differences of
-    # the inherent tolist); dense cu graphs stay declined until the kernels
-    # grow a CU read mode (len = cu[b+1] - cu[b]) — see mismatch().
+    # INT32 (B+1,) prefixes, read on device. THD and dense storage have
+    # independent lowerings; a THD claim alone does not enable dense readers.
     cu_seq_len: bool = False
     # Dense padded + stats: the per-batch seq_len_q LSE trim (padded q-rows
     # write LSE=-inf / O=0, cuDNN >= 9.14). Every kernel carries the dense
@@ -773,8 +771,11 @@ class Capabilities:
     # the launch. WHICH plans it does so for is the implementation's own check in mismatch(). APPENDED after sm_extra
     # (append-only contract above).
     cluster_reduces: frozenset[bool] = frozenset({False})
+    # Dense (B+1,) prefixes read on device (cu_seq_len covers THD only). APPENDED after cluster_reduces (append-only
+    # contract above).
+    dense_cu_seq_len: bool = False
     # The row computes the batch-invariant class and serves exactly the graphs that request the BATCH_INVARIANT
-    # numerical note (SdpaGraphFacts.batch_invariant). APPENDED after cluster_reduces (append-only contract above).
+    # numerical note (SdpaGraphFacts.batch_invariant). APPENDED after dense_cu_seq_len (append-only contract above).
     batch_invariant: bool = False
 
 
@@ -1942,6 +1943,26 @@ def _bias_arm_decline(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
     return None
 
 
+def sm90_wide_head_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
+    """Why the SM90 row declines a graph past D 512 (exact paged MLA decode only, config_sm90.head_dims_mismatch), or None."""
+    from cudnn.sdpa.fwd.config_sm90 import head_dims_mismatch
+
+    return head_dims_mismatch(
+        facts.d_qk,
+        facts.d_v,
+        h_q=facts.h_q,
+        h_kv=facts.h_kv,
+        s_q=facts.s_q,
+        page_size=facts.page_size if facts.has_paged_kv else 0,
+        thd=facts.thd,
+        sink=facts.has_sink,
+        bias=facts.has_bias,
+        causal=facts.causal,
+        bottom_right=facts.bottom_right,
+        windowed=facts.window_left is not None or facts.right_band_widening,
+    )
+
+
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> Optional[str]:
     """First reason this engine is not a candidate for these facts and tuning
     knobs, or ``None`` when lowering should perform the final feasibility check.
@@ -2087,22 +2108,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if why is not None:
             return why
     if capabilities.sm_lo == 90 and facts.d_qk > 512:
-        from cudnn.sdpa.fwd.config_sm90 import head_dims_mismatch
-
-        reason = head_dims_mismatch(
-            facts.d_qk,
-            facts.d_v,
-            h_q=facts.h_q,
-            h_kv=facts.h_kv,
-            s_q=facts.s_q,
-            page_size=facts.page_size if facts.has_paged_kv else 0,
-            thd=facts.thd,
-            sink=facts.has_sink,
-            bias=facts.has_bias,
-            causal=facts.causal,
-            bottom_right=facts.bottom_right,
-            windowed=facts.window_left is not None or facts.right_band_widening,
-        )
+        reason = sm90_wide_head_mismatch(facts)
         if reason is not None:
             return reason
     if (
@@ -3100,14 +3106,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return f"negative diagonal_band_right_bound ({band_facts.right_bound}) is not supported"
 
     if facts.has_cu_seq_len:
-        # cu_seq_len_* ((B+1,) prefix sums, cuDNN 9.24+). The THD lowering
-        # consumes either length form host-side; the dense kernels' CU read
-        # mode (len = cu[b+1] - cu[b]) is not plumbed yet, so dense cu graphs
-        # stay declined even on serving rows.
         if not capabilities.cu_seq_len:
             return "graph uses cu_seq_len_q / cu_seq_len_kv, which this engine does not support"
-        if not facts.thd:
+        if not facts.thd and not capabilities.dense_cu_seq_len:
             return "cu_seq_len_* on dense graphs is not supported yet (kernel CU read mode not plumbed)"
+        if not facts.thd and not facts.padded:
+            return "dense cu_seq_len_* requires a padding mask"
+        if not facts.thd and facts.has_paged_kv:
+            return "dense cu_seq_len_* with paged KV is not supported yet"
         if (facts.seq_q_t is not None and facts.cu_seq_q_t is not None) or (facts.seq_kv_t is not None and facts.cu_seq_kv_t is not None):
             return "seq_len_* and cu_seq_len_* on the same side is ambiguous (backend precedence is not replicated here)"
 
@@ -4564,7 +4570,7 @@ def _sm107_small_fp8_specs():
     swap = replace(
         base,
         implementation=_sm107_swap_fp8_owner.NAME,
-        d_shapes=d128,
+        d_shapes=shapes,
         paged_kv=False,
         paged_d_shapes=frozenset(),
         thd=False,
@@ -4921,6 +4927,7 @@ def _sm80_spec() -> EngineSpec:
             paged_kv=True,
             independent_paged_pool_counts=True,
             cu_seq_len=True,
+            dense_cu_seq_len=True,
             sink=True,
             stats=True,
             stats_log2=True,
@@ -5239,7 +5246,7 @@ def lower_dsl_prefill(
     # graph carrying per-batch Q lengths compiles the kernel's trim
     # specialization (every kernel has one), and execute forwards the buffer
     # (THD sources cu_seqlens from it instead).
-    seq_q_lens_present = facts.padded and not facts.thd and facts.seq_q_t is not None
+    seq_q_lens_present = facts.padded and not facts.thd and (facts.seq_q_t is not None or facts.cu_seq_q_t is not None)
     api_cls = _adapter(api_type)
     _ctor_params = _parameter_names(api_cls.__init__)
     _exec_params = _parameter_names(api_cls.execute)
@@ -5262,8 +5269,8 @@ def lower_dsl_prefill(
         # THD carries Q lengths via cu_seqlens; support is selected per native
         # flavor above because only kernels with a quantized Q-length ABI consume it.
         seq_q_lens_present=seq_q_lens_present,
-        # cu_seq_len form (THD-only; the probe declined dense cu graphs): the
-        # adapter's seq-lens execute arguments carry (B+1,) prefix sums.
+        # The selected length form is static; execute binds the original
+        # (B,) lengths or (B+1,) prefixes without host reads or conversion.
         cu_seq_q_lens=facts.cu_seq_q_t is not None,
         cu_seq_kv_lens=facts.cu_seq_kv_t is not None,
         has_sink=facts.has_sink,
@@ -6147,7 +6154,7 @@ def _sm90_specs():
                 cu_seq_len=False,
                 right_band_widening=False,
                 swa=False,
-                padded=False,
+                padded=owner is _sm90_d128_owner,
                 paged_kv=False,
                 sink=False,
                 # The dedicated D128 body stages a bias tile in the Q/K/V dtype only; an FP32 bias keeps engine 20540.

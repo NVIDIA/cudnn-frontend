@@ -747,8 +747,8 @@ it waits dQ(t-1) (the LAGGING order: the WAR on a stage is dq_done(t-2), one til
     the Rubin task, 2026-11-03): "s_tail" = THE default on EVERY part (the only map served on the 512-column parts cc 10.0 / 10.3: a NAMED
     "dq_576" is the engine's typed decline there, the 576-column carve does not exist) = the rendering of sections 5 / 9 as written,
     byte-identical (the sm_100a / sm_103a records; main-kernel md5 d9b419aa @ 2/8/2 on sm_107a too) | "dq_576" = selectable BY NAME on cc 10.7
-    under warp_roles 16w, NOT the default (section 13: a NEUTRAL structural map; the record md5_d128_accum_grouped_2cta_stail_dq576_sm_107a.txt
-    is the NAMED rendering; main-kernel md5 11df3211 @ 2/8/2): the dQ image at
+    under warp_roles 16w, NOT the default (section 13: a NEUTRAL structural map; main-kernel md5
+    11df3211 @ 2/8/2): the dQ image at
     [512, 576) of the 576-column carve (geo = CFG_DQ576 / CFG_RING_DQ576: TMEM_COLS 576 = TMEM_COLS_SM107, TMEM_IS_EXCLUSIVE ->
     `tcgen05.alloc.exclusive.cta_group::2` on both CTAs, the SAME constant at the dealloc; DQ_COL 512), the rows s_read + s_tail_empty DELETED
     (BAR_LAYOUT_DQ576 / BAR_LAYOUT_RING_DQ576; the leader's five wait sites, its s_tail state, the P15 drain, the softmax's fence + arrive and the
@@ -774,8 +774,8 @@ it waits dQ(t-1) (the LAGGING order: the WAR on a stage is dq_done(t-2), one til
     stats_form, tmem_map)`` in the prepared module (Q's device cc) and in compile_host (``sm`` -> cc); the compile key carries the NAME; the SOL card's
     arm R2.c of the Rubin task, 2026-11-03): "sm100" = THE default on every part (the 232448-B opt-in slab chain of section 8 as written, byte-identical:
     the sm_100a / sm_103a / sm_107a records, main-kernel md5 d9b419aa @ 2/8/2; dq_576 x sm100 11df3211) | "rubin_b2" = the 327 KiB oversized carveout
-    of cc 10.7, selectable BY NAME together with tmem_map "dq_576" under the default role shape and stats form (the record
-    md5_d128_accum_grouped_2cta_stail_dq576_b2_sm_107a.txt; main-kernel md5 a58973ea @ 2/8/2): geo = CFG_RING_DQ576_B2 (SMEM_BYTES 314368; sQ1 x2,
+    of cc 10.7, selectable BY NAME together with tmem_map "dq_576" under the default role shape and stats form (main-kernel
+    md5 a58973ea @ 2/8/2): geo = CFG_RING_DQ576_B2 (SMEM_BYTES 314368; sQ1 x2,
     sDO1 x2, sDS x2 + sDS_xchg x2; every tcgen05 root < 262144); the ring Constexprs are the geometry's stage fields (the `_slot` / `_do1_slot` forms,
     `advance(.., geo.<RING>_STAGES)`, the per-tile sDO1 descriptor, the per-issue dS descriptor advance); the epilogue's LAGGING order (section 5: dS(t)
     staged into stage sds_state.idx BEFORE the dq_done(t-1) wait; round B of dQ(t-2) carried across the staging; the item end reads dQ(hi-1) out and

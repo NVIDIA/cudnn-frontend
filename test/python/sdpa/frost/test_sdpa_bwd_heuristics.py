@@ -42,6 +42,7 @@ _OFFERED = {
     "sdpa_bwd_sm100_mxfp8": 20603,
     "sdpa_bwd_sm107": 20604,  # retained record; delegated to the fixed native owner
     "sdpa_bwd_sm107_d256_f16_4x1": 20632,
+    "sdpa_bwd_sm100_d192_fp8": 20613,
     "sdpa_bwd_sm107_fp8": 20605,
     "sdpa_bwd_sm107_mxfp8": 20606,
     "sdpa_bwd_sm107_d192": 20610,
@@ -228,10 +229,10 @@ def test_sm107_d512_row_lists_one_knobless_entry_on_the_rubin_line(monkeypatch, 
     assert all(p.mode is None and p.cpp_index is None for p in plans)
 
 
-@pytest.mark.parametrize("cc, want", [((10, 7), [20605]), ((10, 0), []), ((12, 0), [20616])], ids=["sm107", "sm100", "sm120"])
-def test_sm107_fp8_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
+@pytest.mark.parametrize("cc, want", [((10, 7), [20605]), ((10, 0), [20614]), ((10, 3), [20614]), ((12, 0), [20616])], ids=["sm107", "sm100", "sm103", "sm120"])
+def test_d256_fp8_architecture_owner(cc, want):
     """The per-tensor FP8 d256 backward row (slot 5 -> 20605): one knob-less entry for an E4M3 ``sdpa_fp8_backward``
-    graph with FP8 gradients on Rubin; off the Rubin line only SM120's own FP8 row (20616) serves that graph."""
+    graph with FP8 gradients on Rubin; SM100/103 use 20614 and SM120 uses 20616."""
     assert any(s.name == "sdpa_bwd_sm107_fp8" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107_fp8 is not registered (plan s7)"
     facts = _facts(d_qk=256, d_v=256, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3, is_fp8=True, causal=True, device_cc=cc)
     plans = recommend("A", facts, _OFFERED)
@@ -436,6 +437,81 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
     # f16 follows the study's bf16 classes (DTYPE_TRANSFERS) and nothing else
     assert first(facts(device_cc=(10, 3), causal=True, dtype=cudnn.data_type.HALF)) == "frost"
     assert first(facts(device_cc=(10, 3), causal=False, dtype=cudnn.data_type.HALF)) == "backend"
+
+
+@pytest.mark.parametrize("cc", [(10, 0), (10, 7)], ids=["sm100", "sm107"])
+def test_d192_fp8_pair_is_the_first_trailing_fallback(monkeypatch, cc):
+    """FP8 D192/V128 backward keeps the backend first; behind it the shared pair (20613) precedes cc 10.7's native body (20605)."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.bwd import heuristics
+
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd").offered_ids()
+    facts = _facts(
+        device_cc=cc, d_qk=192, d_v=128, h_q=8, h_kv=8, s_q=4096, s_kv=4096, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3, is_fp8=True
+    )
+    tags = ["backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else p.engine_id for p in heuristics.propose("A", facts, offered)]
+    assert tags[:3] == ["backend", "last_resort", 20613], tags
+    if cc == (10, 7):
+        assert 20605 in tags[3:], tags
+
+
+@pytest.mark.parametrize(
+    "dt, cc, over, lead",
+    [
+        ("fp8", (10, 0), dict(h_kv=1), True),  # causal GQA D128
+        ("fp8", (10, 3), dict(h_kv=1), False),
+        ("fp8", (10, 0), dict(), False),  # tile-aligned MHA D128
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, window_left=127), True),
+        ("fp8", (10, 0), dict(d_qk=64, d_v=64, causal=False), False),  # D64 without a window: parity
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, causal=False), False),
+        ("mxfp8", (10, 3), dict(h_kv=1), True),
+        ("mxfp8", (10, 0), dict(h_kv=1, deterministic=True), True),
+        ("mxfp8", (10, 0), dict(h_kv=1, causal=False), False),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64), False),
+        ("mxfp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1, window_left=127, deterministic=True), True),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, window_left=127), False),  # MHA window: parity
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1), False),
+        ("mxfp8", (10, 0), dict(d_qk=192, d_v=128, h_kv=1), False),
+        ("mxfp8", (10, 0), dict(h_kv=1, s_kv=512), False),  # unequal lengths: not measured
+        ("fp8", (10, 0), dict(h_kv=1, dtype_o=cudnn.data_type.BFLOAT16), False),  # gradient dtypes not measured
+        ("mxfp8", (10, 0), dict(h_kv=1, dtype_o=cudnn.data_type.HALF), False),
+    ],
+)
+def test_sm100_quantized_bodies_lead_only_inside_their_box(monkeypatch, dt, cc, over, lead):
+    """The SM100 / SM103 FP8 and MXFP8 bodies are offered by default: ahead of the backend inside the measured box
+    (study sm100_fp8_bwd_default_20261201), behind LAST_RESORT elsewhere; the FROST opt-in keeps them first everywhere.
+    One representative graph per class."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.bwd import heuristics
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd")
+    bodies = ("sdpa_bwd_sm100_d128_fp8_pair", "sdpa_bwd_sm100_d128_fp8_accumulation", "sdpa_bwd_sm100_mxfp8_pair")
+    assert not any(family.slots[n].opt_in for n in bodies)
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    fp8 = dt == "fp8"
+    facts = _facts(
+        **{
+            "device_cc": cc,
+            "h_q": 8,
+            "h_kv": 8,
+            "s_q": 4096,
+            "s_kv": 4096,
+            "dtype": cudnn.data_type.FP8_E4M3,
+            "dtype_o": cudnn.data_type.FP8_E4M3 if fp8 else cudnn.data_type.BFLOAT16,
+            "is_fp8": fp8,
+            "is_mxfp8": not fp8,
+            **over,
+        }
+    )
+    tag = lambda p: "backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost"
+    plans = heuristics.propose("A", facts, _OFFERED)
+    assert [p.engine_id for p in plans if tag(p) == "frost"], "no quantized body admits the graph"
+    assert [tag(p) for p in plans] == (["frost"] if lead else ["backend", "last_resort", "frost"])
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    assert [tag(p) for p in heuristics.propose("A", facts, _OFFERED)] == ["frost"]
 
 
 def test_trail_only_rows_rank_behind_the_backend(monkeypatch):

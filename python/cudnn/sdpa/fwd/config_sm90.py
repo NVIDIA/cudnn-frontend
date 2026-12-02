@@ -71,7 +71,6 @@ D128_NOT_SERVED = {
     "sink": "attention sinks",
     "window_left": "a sliding window",
     "window_right": "a widened right band",
-    "lengths": "per-batch lengths",
     "pack_gqa": "PackGQA",
     "bias_fp32": "an FP32 additive bias",
 }
@@ -477,6 +476,18 @@ def d128_decline(d_qk: int, d_v: int, declared: frozenset[str] = frozenset()) ->
     return None
 
 
+def declares_lengths(facts) -> bool:
+    """Whether the graph declares per-batch lengths (a padding mask, a Q trim, or seq_len / cu_seq_len tensors)."""
+    return bool(
+        facts.seq_q_trim
+        or facts.padded
+        or facts.seq_q_t is not None
+        or facts.cu_seq_q_t is not None
+        or facts.seq_kv_t is not None
+        or facts.cu_seq_kv_t is not None
+    )
+
+
 def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
     """Why the SM90 row's 128 x 128 tile, the dedicated D128 template (#378), cannot run this graph with this packing
     and split, or None: :func:`d128_decline` on the graph's declared features, then the two declines that are the
@@ -492,14 +503,7 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
         sink=facts.has_sink,
         window_left=facts.window_left,
         window_right=(facts.right_bound or 1) if facts.right_band_widening else None,
-        lengths=bool(
-            facts.seq_q_trim
-            or facts.padded
-            or facts.seq_q_t is not None
-            or facts.cu_seq_q_t is not None
-            or facts.seq_kv_t is not None
-            or facts.cu_seq_kv_t is not None
-        ),
+        lengths=declares_lengths(facts),
         pack_gqa=pack_gqa,
         paged=facts.has_paged_kv,
         split_kv=split_kv,
@@ -510,7 +514,7 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
         return why
     if facts.s_q == 1:
         return "s_q == 1 (decode) is outside the SM90 D128 template's scope; the 64 x 64 tile serves it"
-    if facts.causal and facts.bottom_right and facts.s_q > facts.s_kv:
+    if facts.causal and facts.bottom_right and facts.s_q > facts.s_kv and "lengths" not in declared:
         return "unpadded bottom-right S_q > S_kv is not yet supported on SM90"
     return None
 
@@ -684,6 +688,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             split_kv=params.split_kv,
             bias_fp32=params.bias_fp32,
         )
+        if params.persistent and (params.seq_q_lens_present or params.seq_kv_lens_present):
+            raise ValueError("SM90 D128 per-batch lengths require one work tile per CTA")
         for feature, label in D128_NOT_SERVED.items():
             if feature in declared:
                 raise ValueError(f"SM90 D128 does not serve {label}; the D512 body (tile 64) serves such declarations")

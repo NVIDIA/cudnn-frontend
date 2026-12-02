@@ -5,15 +5,14 @@
 import pytest
 import torch
 
-import cudnn
 from cudnn.api_base import TensorDesc
+from cudnn.datatypes import torch_to_cudnn_data_type
 from cudnn.sdpa.bwd import engines
 from cudnn.sdpa.bwd.heuristics import recommend
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
 pytestmark = pytest.mark.L0
 
-_DTYPES = {torch.float16: cudnn.data_type.HALF, torch.bfloat16: cudnn.data_type.BFLOAT16, torch.float8_e4m3fn: cudnn.data_type.FP8_E4M3}
 _ROUTES = [
     pytest.param(mx, grad, id=f"{'mxfp8' if mx else 'fp8'}-{str(grad).split('.')[-1]}")
     for mx, grads in ((False, (torch.float16, torch.bfloat16, torch.float8_e4m3fn)), (True, (torch.float16, torch.bfloat16)))
@@ -39,7 +38,7 @@ _CASES = [
 ]
 
 
-def _declarations(monkeypatch, cc, mx, grad, *, b=1, h=1, hk=1, sq=2, sk=3, causal=False, left=None, scale=512**-0.5):
+def _declarations(monkeypatch, cc, mx, grad, *, b=1, h=1, hk=1, sq=2, sk=3, causal=False, left=None, scale=512**-0.5, d=512, payload=torch.float8_e4m3fn):
     from cudnn.frost import buffers, device
     from cudnn.sdpa.bwd.api_dsl_d512_fp8 import SdpaBwdDslD512Fp8
     from cudnn.sdpa.bwd.api_dsl_d512_mxfp8 import SdpaBwdDslD512Mxfp8
@@ -59,9 +58,9 @@ def _declarations(monkeypatch, cc, mx, grad, *, b=1, h=1, hk=1, sq=2, sk=3, caus
     for role in ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv"):
         kv = role in ("k", "v", "dk", "dv")
         length, heads = (sk, hk) if kv else (sq, h)
-        shape = (b, heads, length, 1 if role == "stats" else 512)
-        stride = (h * sq, sq, 1, 1) if role == "stats" else (length * heads * 512, 512, heads * 512, 1)
-        dtype = torch.float32 if role == "stats" else grad if role in ("dq", "dk", "dv") or (mx and role == "o") else torch.float8_e4m3fn
+        shape = (b, heads, length, 1 if role == "stats" else d)
+        stride = (h * sq, sq, 1, 1) if role == "stats" else (length * heads * d, d, heads * d, 1)
+        dtype = torch.float32 if role == "stats" else grad if role in ("dq", "dk", "dv") or (mx and role == "o") else payload
         samples["sample_" + role] = desc(dtype, shape, stride, role)
         if role != "stats":
             ports.append((role, shape, stride))
@@ -82,10 +81,10 @@ def _declarations(monkeypatch, cc, mx, grad, *, b=1, h=1, hk=1, sq=2, sk=3, caus
         h_kv=hk,
         s_q=sq,
         s_kv=sk,
-        d_qk=512,
-        d_v=512,
-        dtype=cudnn.data_type.FP8_E4M3,
-        dtype_o=_DTYPES[grad],
+        d_qk=d,
+        d_v=d,
+        dtype=torch_to_cudnn_data_type(payload),
+        dtype_o=torch_to_cudnn_data_type(grad),
         is_fp8=not mx,
         is_mxfp8=mx,
         device_cc=cc,
@@ -122,3 +121,16 @@ def test_d512_quantized_bounds_match_standalone(monkeypatch, cc, mx, grad, entry
     for mode in ("A", "FALLBACK"):
         records = recommend(mode, facts, offered)
         assert [p.engine_id for p in records] == ([] if expected else list(offered.values()))
+
+
+@pytest.mark.parametrize("cc,d,accepted", [((10, 0), 256, True), ((10, 3), 256, True), ((10, 7), 256, False), ((10, 0), 512, False)])
+@pytest.mark.parametrize("payload,grad", [(torch.float8_e4m3fn, torch.float8_e5m2), (torch.float8_e5m2, torch.bfloat16)])
+def test_large_head_fp8_format_admission(monkeypatch, cc, d, accepted, payload, grad):
+    facts, api, spec, _ = _declarations(monkeypatch, cc, False, grad, d=d, payload=payload, scale=None)
+    assert (engines.mismatch(spec.capabilities, facts) is None) == accepted
+    if accepted:
+        assert api.check_support()
+        assert api.scale_softmax == d**-0.5
+    else:
+        with pytest.raises(NotImplementedError, match="D256"):
+            api.check_support()

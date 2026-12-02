@@ -523,6 +523,34 @@ def test_d128_placement_matches_the_class(dtype):
 
 
 @pytest.mark.L0
+def test_d128_placement_keeps_uniform_lengths():
+    """A padded exact (128, 128) graph with per-batch lengths gets no 128 x 128 plan from the note, and V rows past
+    kv_len (NaN here) never reach O or Stats."""
+    dtype, d, b, s_q, s_kv = torch.bfloat16, 128, 2, 256, 384
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    q = torch.randn(b, H_Q, s_q, d, generator=gen, device="cuda").to(dtype)
+    k = torch.randn(b, H_KV, s_kv, d, generator=gen, device="cuda").to(dtype)
+    v = torch.randn(b, H_KV, s_kv, d, generator=gen, device="cuda").to(dtype)
+    v[:, :, 200:] = float("nan")
+    g, vp = _graph(dtype), {}
+    qi, ki, vi = (g.tensor_like(x) for x in (q, k, v))
+    vp.update({qi: q, ki: k, vi: v})
+    ql, kl = _lengths(g, [s_q, 130], vp), _lengths(g, [200, 130], vp)
+    o, st = g.sdpa(q=qi, k=ki, v=vi, generate_stats=True, attn_scale=1.0 / math.sqrt(d), use_padding_mask=True, seq_len_q=ql, seq_len_kv=kl)
+    out = {"o": torch.empty_like(q), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
+    o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
+    st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
+    vp[o], vp[st] = out["o"], out["stats"]
+    run = _Run(g, vp, out, [], _plans(g))
+    tiles = [run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_M) for plan in run.plans]
+    assert 128 not in tiles, tiles
+    for plan in run.plans:
+        run.launch(plan)
+        assert not out["o"][0].isnan().any() and not out["stats"][0].isnan().any()
+        assert not out["o"][1, :, :130].isnan().any() and not out["stats"][1, :, :130].isnan().any()
+
+
+@pytest.mark.L0
 def test_keyless_row_stores_the_sink():
     """A live query with no real key keeps O = +0 and stores the sink logit itself as Stats (natural base), whether the
     head's sink is disabled (-inf) or finite, as the non-invariant normalizer does; fused and split (the fixup) alike."""

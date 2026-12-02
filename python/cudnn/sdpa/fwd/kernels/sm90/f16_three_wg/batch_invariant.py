@@ -8,6 +8,8 @@ its own Q, K, V, position, the head dims, the mask and the dtype: never on the b
 paged / ragged / dense layout, the SM count or the plan's placement knobs. The arithmetic is
 ``kernel.online_softmax_bi`` over absolute 64-key tiles, merged in absolute 512-key chunks
 (``config_sm90.bi_chunk_tiles``). Placements that keep the bits: the scheduler order and PackGQA.
+
+The class follows FlashInfer's batch-invariant attention contract (absolute chunk merge, sinks as a virtual key).
 """
 
 from dataclasses import dataclass, replace
@@ -31,9 +33,10 @@ def split_domain(facts) -> bool:
 def d128_domain(facts) -> bool:
     """Whether the dedicated D128 body serves the graph as a placement of the class: exact (128, 128), dense, uniform
     lengths, no window or sink (its own declines), S_q > 1, unsplit and unpacked."""
-    from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline
+    from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline, declares_lengths
 
-    return _d128.in_domain(facts) and d128_graph_decline(facts) is None
+    # The D128 body serves per-batch lengths, but its batch-invariant step does not clear the V tail past kv_len.
+    return _d128.in_domain(facts) and not declares_lengths(facts) and d128_graph_decline(facts) is None
 
 
 def chunk_count(facts) -> int:
