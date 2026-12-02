@@ -437,8 +437,9 @@ def _sdpa_fwd_impl(
     ``_probe``: build (or look up) the graph and return None without executing; raises what the build raises.
 
     Paged KV (``block_table``, ``(B, max_pages)`` int32): K/V are page pools ``(num_pages, page_size, H_kv, D)``,
-    each sequence's KV length is ``seq_len_kv`` (``(B,)``), and ``max_seqlen_kv`` (else the table's capacity) is the
-    declared KV maximum. Q is dense BHSD (with ``seq_len_q``) or THD (with ``cu_seqlens_q``). Forward only."""
+    each sequence's KV length is ``seq_len_kv`` (``(B,)``), and the declared KV maximum is the table's capacity
+    (``max_seqlen_kv``, if given, must not exceed it): paged plans read S_kv off the table at launch. Q is dense BHSD
+    (with ``seq_len_q``) or THD (with ``cu_seqlens_q``). Forward only."""
     _check_io_dtypes("sdpa_fwd", q=q, k=k, v=v)
     is_paged = block_table is not None
     page_table = None
@@ -481,7 +482,7 @@ def _sdpa_fwd_impl(
         q = _normalize_operand(q, "q")
         T_q, H_q, D_qk = q.shape
         if is_paged:
-            S_kv = max_seqlen_kv if max_seqlen_kv > 0 else capacity
+            S_kv = capacity
         else:
             k = _normalize_operand(k, "k")
             v = _normalize_operand(v, "v")
@@ -510,7 +511,7 @@ def _sdpa_fwd_impl(
             raise ValueError(f"dense path expects BHSD tensors, got q.ndim={q.ndim}")
         B, H_q, S_q, D_qk = q.shape
         if is_paged:
-            S_kv = max_seqlen_kv if max_seqlen_kv > 0 else capacity
+            S_kv = capacity
         else:
             _, H_v, S_kv, D_v = v.shape
             H_k = k.shape[1]

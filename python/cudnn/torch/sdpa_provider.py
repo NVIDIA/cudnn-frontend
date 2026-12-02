@@ -24,6 +24,11 @@ Conveniently, aten's logsumexp convention for this op is (B, H, S, 1) float32
 (keepdim) — bit-identical in layout to cuDNN's Stats tensor, so tensors cross
 the boundary with no reshape or copy.
 
+``torch_attn::_varlen_attn`` / ``_varlen_attn_out`` / ``_varlen_attn_backward`` are overridden the same way for
+calls that selected cuDNN. Paged KV (``block_table`` + ``seqused_k``) is served forward-only, and a step with one
+query per sequence runs as dense ``(B, H, 1, D)`` queries. ``num_splits=1`` is served by BATCH_INVARIANT plans or
+declined. ``SdpaOverrides.varlen_rejection_reasons`` answers eligibility with the predicate the override serves by.
+
 Hybrid fallback to the C++ worker ops (bit-exact with the shadowed native
 kernel): attn_bias, dropout_p > 0, and the padded dense backward (per-batch
 lengths). Dense and varlen backward both run on the python API. The forward runs on the python API
@@ -229,18 +234,17 @@ def _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_cau
     if key.ndim != 4:
         return "paged K/V must be (num_pages, page_size, H_kv, D) pools"
     batch = cu_seq_q.numel() - 1
-    capacity = block_table.shape[1] * key.shape[1]
-    # Declared maxima are bucketed so a decode loop with growing lengths reuses one graph per power of two; the
-    # per-sequence lengths stay exact on device.
+    # The KV extent declared is the table's capacity, so a decode loop with growing lengths reuses one graph.
     kwargs.update(
         causal_bottom_right=causal or window_right >= 0 or kwargs["window_left"] >= 0,
-        seq_len_kv=seqused_k, block_table=block_table, max_seqlen_kv=min(_next_pow2(max_k), capacity),
+        seq_len_kv=seqused_k, block_table=block_table,
     )  # fmt: skip
     if max_q == 1 and query.shape[0] == batch:
         heads, dim = query.shape[1], query.shape[2]
         q = query.view(batch, 1, heads, dim).transpose(1, 2)
         kwargs.update(seq_len_q=_ones(batch, query.device))
         return q, key, value, kwargs, True
+    # Bucketed so prefill chunks of varying length share a graph per power of two; lengths stay exact on device.
     kwargs.update(cu_seqlens_q=cu_seq_q, max_seqlen_q=min(_next_pow2(max_q), query.shape[0]))
     return query, key, value, kwargs, False
 
