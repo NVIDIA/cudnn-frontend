@@ -88,7 +88,7 @@ from .rht_utils import (
     HADAMARD_SIZE,
 )
 from .quant_utils import load_row_bf16, nvfp4_quant_rmem_row
-from ..glu_layout import interleaved_glu_view, paired_glu_sfb_view, interleave_sfb_in_place, validate_glu_layout
+from ..glu_layout import interleaved_glu_view, paired_glu_sfb_view, validate_glu_layout
 from ..moe_utils import tensormap_ptr_for_copy
 from ..moe_sched_extension import (
     DiscreteWeightScaledGemmSchedExtension,
@@ -158,7 +158,10 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
     ) -> bool:
         # speical requirements for hadamard fusion
         if glu_layout == "gate_then_up":
-            if use_2cta_instrs or mma_tiler_mn != (128, 256) or cluster_shape_mn != (1, 1) or n % 256:
+            supported_geometry = (use_2cta_instrs and mma_tiler_mn == (256, 256) and cluster_shape_mn == (2, 1)) or (
+                not use_2cta_instrs and mma_tiler_mn == (128, 256) and cluster_shape_mn == (1, 1)
+            )
+            if not supported_geometry or n % 256:
                 return False
         elif not use_2cta_instrs or mma_tiler_mn != (256, 256):
             return False
@@ -497,7 +500,10 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
         )
 
         self.epi_tile_n_required = cute.size(self.epi_tile[1]) if self.act_func == "srelu" else 2 * cute.size(self.epi_tile[1])
-        self.iter_acc_early_release_in_epilogue = (self.num_reserved_tmem_cols + self.epi_tile_n_required - 1) // self.epi_tile_n_required - 1
+        # Canonical gate/up occupy separate 128-column halves. Each pair drains
+        # only epi_tile[1] columns at the overlapping accumulator boundary.
+        release_columns = self.epi_tile[1] if self.glu_layout == "gate_then_up" else self.epi_tile_n_required
+        self.iter_acc_early_release_in_epilogue = (self.num_reserved_tmem_cols + release_columns - 1) // release_columns - 1
         if self.act_func != "srelu":
             self.iter_acc_early_release_in_epilogue = self.iter_acc_early_release_in_epilogue * 2
 
@@ -576,7 +582,7 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
                 cute.make_layout((n, k, c1), stride=(stride_n, stride_k, c0)),
             )
             if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-                b_expert = interleaved_glu_view(b_expert, 0)
+                b_expert = interleaved_glu_view(b_expert, 0, block_size=128)
             tma_atom_b, _ = cute.nvgpu.make_tiled_tma_atom_B(
                 b_tma_op_arg,
                 b_expert,
@@ -735,7 +741,7 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
             sfb = cute.make_tensor(sfb_ptr_typed, sfb_layout)
 
         if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-            b = interleaved_glu_view(b, 0)
+            b = interleaved_glu_view(b, 0, block_size=128)
             c = interleaved_glu_view(c, 1)
             sfb = paired_glu_sfb_view(sfb)
             if cutlass.const_expr(self.enable_bias):
@@ -1944,8 +1950,6 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
                 for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                     if is_leader_cta:
                         ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
-                        if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-                            interleave_sfb_in_place(sSFB, ab_consumer_state.index, cute.arch.lane_idx(), self.mma_tiler[2], self.sf_vec_size, self.num_ab_stage)
                         s2t_stage_coord = (None, None, None, None, ab_consumer_state.index)
                         tCsSFA_compact_s2t_staged = tCsSFA_compact_s2t[s2t_stage_coord]
                         tCsSFB_compact_s2t_staged = tCsSFB_compact_s2t[s2t_stage_coord]
@@ -2246,6 +2250,9 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
                     #
                     if cutlass.const_expr(self.act_func == "srelu"):
                         tTR_tAcc_mn_gate = tTR_tAcc[(None, None, None, real_subtile_idx)]
+                    elif cutlass.const_expr(self.glu_layout == "gate_then_up"):
+                        tTR_tAcc_mn_gate = tTR_tAcc[(None, None, None, real_subtile_idx)]
+                        tTR_tAcc_mn_up = tTR_tAcc[(None, None, None, real_subtile_idx + self.cta_tile_shape_mnk[1] // (2 * self.epi_tile[1]))]
                     else:
                         tTR_tAcc_mn_gate = tTR_tAcc[(None, None, None, real_subtile_idx * 2)]
                         tTR_tAcc_mn_up = tTR_tAcc[(None, None, None, real_subtile_idx * 2 + 1)]
@@ -2257,7 +2264,7 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
                     #
                     # Async arrive accumulator buffer empty earlier when overlapping_accum is enabled
                     #
-                    if cutlass.const_expr(self.overlapping_accum):
+                    if cutlass.const_expr(self.overlapping_accum and self.glu_layout != "gate_then_up"):
                         if subtile_idx == self.iter_acc_early_release_in_epilogue:
                             cute.arch.fence_view_async_tmem_load()
                             with cute.arch.elect_one():
@@ -2378,6 +2385,14 @@ class BlockScaledMoEGroupedGemmGluHadamardQuantKernel:
                             real_subtile_idx,
                         )
                     num_prev_subtiles = num_prev_subtiles + 1
+                    # C stores consume both accumulator fragments before their
+                    # overlapping TMEM columns can be reused by the next MMA.
+                    if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "gate_then_up"):
+                        if subtile_idx == self.iter_acc_early_release_in_epilogue:
+                            cute.arch.fence_view_async_tmem_load()
+                            with cute.arch.elect_one():
+                                acc_pipeline.consumer_release(acc_consumer_state)
+                            acc_consumer_state.advance()
 
                     #
                     # GeGLU clamp before C store

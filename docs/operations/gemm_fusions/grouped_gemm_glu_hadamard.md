@@ -54,8 +54,9 @@ The Torch wrapper and `GroupedGemmGluHadamardSm100` class accept the appended
 `glu_layout` option. Its default, `"interleaved_32"`, preserves the existing
 32-column gate/up representation. `glu_layout="gate_then_up"` accepts weights,
 weight scales, optional bias, and intermediate `C` in ordinary `[gate | up]`
-order. TMA views and an in-kernel shared-memory scale permutation adapt this
-storage to the existing fused GEMM. No global weight repacking or implicit
+order. TMA views load 128 gate rows followed by 128 up rows into the existing
+fused GEMM. The corresponding weight-scale atoms are loaded intact, with no
+shared-memory scale permutation. No global weight repacking or implicit
 padding is performed. `D`, `amax`, and `post_rht_amax` retain their usual meaning.
 
 This branch-storage option currently supports SwiGLU on SM100/103 with NVFP4
