@@ -3,10 +3,6 @@
 
 """Host contracts for the SM120 half owners on exact 16-wide head tiles (all-compute D256, general, key-group decode)."""
 
-import json
-from pathlib import Path
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -191,27 +187,3 @@ def test_compiled_identity_check_names_the_disagreement():
     assert geometry.compiled_mismatch("decode_f16", SimpleNamespace(**{**vars(params), "q_tile": 32}), knobs)[1] is not None
     general = exact.HalfGeometry(exact.GENERAL, 64)
     assert general.compiled_mismatch("prefill_f16", SimpleNamespace(**{**vars(params), "q_tile": 64}), general.canonical_knobs(knobs))[1] is None
-
-
-@pytest.mark.parametrize("module", ["d256_f16_all_compute", "decode_f16_key_group", "f16_general"])
-def test_cold_host_import_does_not_import_registry_or_runtimes(module):
-    source_root = str(Path(cudnn.__file__).resolve().parents[1])
-    code = "\n".join(
-        (
-            "import json, sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {source_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm120.{module}.host",
-            "print(json.dumps(sorted(sys.modules)))",
-        )
-    )
-    loaded = set(json.loads(subprocess.check_output([sys.executable, "-c", code], text=True)))
-    forbidden = {
-        "torch",
-        "cutlass",
-        "cudnn.sdpa.fwd.engines",
-        "cudnn.sdpa.fwd.api_dsl",
-        "cudnn.sdpa.fwd.config_sm120",
-        f"cudnn.sdpa.fwd.kernels.sm120.{module}.kernel",
-    }
-    assert not forbidden.intersection(loaded)

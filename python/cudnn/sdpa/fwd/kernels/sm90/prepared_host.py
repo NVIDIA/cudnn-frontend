@@ -48,8 +48,12 @@ def host(
     d_v: cutlass.Constexpr[int],
     lse_head_major: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
+    split_partials: cutlass.Constexpr[bool] = False,
 ):
     """Construct DSL views from validated pointer facts and launch the fixed SM90 tile.
+
+    ``split_partials`` (THD split only): O/Stats are the compact partial slabs, Stats at the
+    given ``lse_strides``, both ``problem_size``'s packed capacity long.
 
     ``thd_origin_ptrs`` is the shared binder's per-port (Q, K, V, O, Stats) physical-offset
     pointers of a THD plan with ``kernel.thd_origins`` (None elsewhere), and ``thd_origin_caps`` each
@@ -93,6 +97,7 @@ def host(
         lse_head_major,
         stream,
         None,
+        split_partials,
     )
 
 
@@ -219,6 +224,7 @@ def _launch(
     lse_head_major: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
     bias,
+    split_partials: cutlass.Constexpr[bool] = False,
 ):
     """Build the kernel's views and launch it; traced inside :func:`host` or :func:`host_bias`."""
     # Dense extents and the THD batch are fixed by this tile's scheduler. Packed
@@ -228,6 +234,8 @@ def _launch(
     caps = (sq, skv, skv, sq, sq)
     if cutlass.const_expr(kernel.thd_origins is not None):
         caps = tuple(cutlass.Int32(c) for c in thd_origin_caps)
+        if cutlass.const_expr(split_partials):
+            caps = (caps[0], caps[1], caps[2], sq, sq)
 
     def bhsd(ptr, heads, tokens, dim, strides, batches):
         """Map binder BSH strides to the kernel's BHSD view without changing storage."""
@@ -243,9 +251,11 @@ def _launch(
     lse = None
     if cutlass.const_expr(lse_ptr is not None):
         strides = lse_strides
-        if cutlass.const_expr(kernel.thd_varlen):
+        if cutlass.const_expr(kernel.thd_varlen and not split_partials):
             strides = (0, cutlass.Int64(kernel.thd_lse_head_stride), 1) if lse_head_major else (0, 1, kernel.h_q)
-        lse = cute.make_tensor(lse_ptr, cute.make_layout((batch * kernel.split_kv, kernel.h_q, caps[4]), stride=strides))
+        # A batch-invariant split's Stats slab holds (ms, L): twice the split-major planes.
+        planes = batch * kernel.split_kv * (2 if cutlass.const_expr(getattr(kernel, "bi_split", False)) else 1)
+        lse = cute.make_tensor(lse_ptr, cute.make_layout((planes, kernel.h_q, caps[4]), stride=strides))
     sinks = None
     if cutlass.const_expr(kernel.has_sink):
         sinks = cute.make_tensor(sinks_ptr, cute.make_layout((kernel.h_q,), stride=(1,)))
@@ -275,28 +285,35 @@ def _launch(
         kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream)
 
 
-def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, target, bias_dtype=None):
+def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, target, bias_dtype=None, split_host=None):
     """Compile/cache the pointer ABI with Int64 strides and an explicit CUDA stream.
 
     ``bias_dtype`` (appended) is the element type of a ``has_bias`` tile's bias, which compiles :func:`host_bias`;
-    None, every other tile, compiles :func:`host`."""
+    None, every other tile, compiles :func:`host`. ``split_host`` (appended) is a THD split template's own entry
+    (three-WG only), compiled over this host's slots plus the partials; a bias tile has no THD split."""
 
     def ptr(dtype, align=16):
         """Describe a pointer argument for tracing; no device allocation is made."""
         return cute.runtime.make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=align)
 
     strides = (cutlass.Int64(0),) * 3
+    thd_split = split_host is not None
+    if thd_split and bias_dtype is not None:
+        raise ValueError("SM90 THD split has no additive bias")
     # A bias tile compiles host_bias, whose bias slots follow n_pages; the bias needs only
     # element alignment (the binder still checks its 16-byte pitches).
     bias_slots = ()
     if bias_dtype is not None:
         bias_slots = (ptr(bias_dtype, bias_dtype.width // 8), strides, (cutlass.Int32(1), cutlass.Int32(1)))
+    # A THD split's partial slots follow n_pages too.
+    split_slots = (ptr(dtype), ptr(cutlass.Float32), strides) if thd_split else ()
     return compile_cached(
-        host_bias if bias_dtype is not None else host,
+        split_host if thd_split else host_bias if bias_dtype is not None else host,
         ptr(dtype),
         ptr(dtype),
         ptr(dtype),
-        ptr(dtype),
+        # A batch-invariant split stores its raw FP32 O partials (three_wg's bi_split).
+        ptr(cutlass.Float32) if getattr(kernel, "bi_split", False) else ptr(dtype),
         ptr(cutlass.Float32, 4) if has_lse else None,
         ptr(cutlass.Float32, 4),
         ptr(cutlass.Int32, 4),
@@ -329,6 +346,7 @@ def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, t
         (cutlass.Int64(0),) * 2 if kernel.page_size else None,
         cutlass.Int32(0),
         *bias_slots,
+        *split_slots,
         kernel,
         d_qk,
         d_v,
@@ -336,5 +354,5 @@ def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, t
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options=f"--enable-tvm-ffi --gpu-arch={target}",
         cache_key=cache_key,
-        symbol="frost_sdpa_fwd_prepared",
+        symbol="frost_sdpa_fwd_prepared_thd_split" if thd_split else "frost_sdpa_fwd_prepared",
     )

@@ -668,6 +668,29 @@ stats.set_output(True).set_data_type(cudnn.data_type.FLOAT)
 # Build and execute
 graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
 ```
+#### Batch-invariant forward (SM90)
+
+Request the `BATCH_INVARIANT` numerical note on the forward graph:
+
+```python
+o, stats = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask_bottom_right=True)
+...
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+g.build_operation_graph()
+g.create_execution_plans([cudnn.heur_mode.A])
+```
+
+On Hopper (cc 9.0) the note selects `sdpa_fwd_sm90_bi`, and the backend is not consulted. A token's O and Stats bits then
+depend only on its own Q, K, V and position: the same token computes the same bits in a training forward, a ragged or
+paged prefill, a chunked prefill and a decode step, whatever the batch around it, the plan's knobs or the SM count. The
+engine serves the three-warpgroup body's layouts (dense, THD, dense-Q and THD-Q paged K/V, sinks, windows, PackGQA) with a
+positive `attn_scale` and no additive bias. For dense queries up to D256 the `KV_CHUNK_SPLIT` knob splits the KV range by
+absolute 512-key chunk for decode parallelism; split and fused plans store the same bits. A graph it cannot serve raises
+`cudnnGraphNotSupportedError`
+instead of running a non-invariant plan. The class and its proofs are described in
+[the SM90 support page](../../python/cudnn/sdpa/frost/support/sm90.md#batch-invariant-class) and
+[determinism](determinism.md#sm90-batch-invariant-sdpa-forward).
+
 ### SDPA FP16/BF16 Backward
 
 This operation computes gradient tensors for scaled dot product attention (SDPA) using the FlashAttention-2 algorithm as described in the paper [FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning](https://arxiv.org/abs/2307.08691). You are required to pass the stats tensor from the forward operation to the backward operation as input.
