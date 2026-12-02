@@ -43,8 +43,8 @@ The C++ build uses `-Werror` (`/WX` on MSVC) with `-Wall -Wextra -Wpedantic` —
 Python (editable; compiles the nanobind extension via CMake):
 
 ```bash
-pip install -e .              # graph API + the OSS CuTeDSL kernels (nvidia-cutlass-dsl, cuda-python, tvm-ffi; framework-neutral)
-                              # ".[cutedsl]" still resolves -- it now holds only cuda-python, which the DSL pulls in anyway
+pip install -e .              # graph API + cuDNN backend engines (no CuTeDSL; FROST engines decline)
+pip install -e ".[cutedsl]"   # + the FROST engines and OSS CuTeDSL kernels (nvidia-cutlass-dsl, cuda-python, tvm-ffi; framework-neutral)
 pip install -e ".[cutile]"    # + the cuTile linear-attention engines (cuda-tile; needs a system tileiras)
 pip install --group torch      # + torch for the CuTeDSL APIs (torch, torch-c-dlpack-ext)
 pip install --group jax        # + jax for the CuTeDSL APIs (jax >= 0.9.1; XLA entry points via cutlass.jax)
@@ -89,7 +89,7 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 - `include/` is header-only: no `.cpp` files, no new required dependencies. Vendored third-party code lives in `include/cudnn_frontend/thirdparty/`.
 - Docs moves: check `/cudnn/<route>` and `/cudnn/latest/<route>` redirects against the navigation slugs. Shared Markdown pages need explicit GitHub links alongside Fern site links; see [docs/README.md](docs/README.md).
 - Every new frontend-only Python API needs: public functions, lazy export in `python/cudnn/ops/__init__.py`, docs under `docs/operations/<family>/`, and pytest coverage under `test/python/<op>/cutedsl/`. The checklist in [python/cudnn/AGENTS.md](python/cudnn/AGENTS.md) and the `cutedsl-kernel-integration` skill are canonical.
-- Frontend-only OSS APIs are experimental; keep the lazy-import boundary intact (no eager `torch`/`cutlass` imports at `cudnn` import time). CuTeDSL is a required dependency now, but a tensor framework is not, and `import cudnn` still has to stay cheap.
+- Frontend-only OSS APIs are experimental; keep the lazy-import boundary intact (no eager `torch`/`cutlass` imports at `cudnn` import time). CuTeDSL is the `cutedsl` extra and a tensor framework is not a dependency at all: `import cudnn` must work without either and stay cheap.
 - The `nvidia-cutlass-dsl` floor must not exceed the lowest version any downstream pins exactly or caps: vLLM, SGLang, FlashInfer, TransformerEngine, Megatron-LM, and PyTorch's `torch/_native/cutedsl_utils.py` allowlist (4.8.0 as of 2026-11, set by vLLM/SGLang `==4.8.0`). Re-check them before raising it. Every backend/kernel gates the DSL version at runtime and declines with an error that names the version — never assume the installed DSL satisfies your kernel. [python/cudnn/AGENTS.md](python/cudnn/AGENTS.md) **Rule 7** is canonical; cite it in review.
 - Version lives in three places that must stay in sync: `CMakeLists.txt` (`project(... VERSION ...)`), `include/cudnn_frontend_version.h`, `python/cudnn/__init__.py` (`__version__`).
 - Runtime debugging: set `CUDNN_FRONTEND_LOG_INFO=1` and `CUDNN_FRONTEND_LOG_FILE=stderr` for FE logs; backend logs via `CUDNN_LOGLEVEL_DBG=3 CUDNN_LOGDEST_DBG=stderr`.

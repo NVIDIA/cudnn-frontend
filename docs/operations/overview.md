@@ -114,18 +114,18 @@ The experimental API catalog includes:
 
 ## Installation and setup
 
-All Frontend OSS APIs come installed with the `nvidia-cudnn-frontend` package. Except on Windows ARM64, `nvidia-cutlass-dsl[cu13]>=4.8.0` and `apache-tvm-ffi` are required dependencies, so the CuTeDSL runtime comes with the base install (and the DSL pulls `cuda-python` in transitively):
+All Frontend OSS APIs come with the `nvidia-cudnn-frontend` package. Their CuTeDSL runtime (`nvidia-cutlass-dsl[cu13]>=4.8.0`, `apache-tvm-ffi` and `cuda-python`) is the `cutedsl` extra:
 ```bash
-pip install nvidia-cudnn-frontend
+pip install nvidia-cudnn-frontend[cutedsl]
 ```
-On Windows ARM64, these two runtime dependencies are excluded from the base installation, so the base install does not enable the CuTeDSL APIs there.
+The base install (`pip install nvidia-cudnn-frontend`) has the graph API and the cuDNN backend engines; without the extra, the FROST engines decline and the OSS APIs raise an `ImportError` that names it. On Windows ARM64, the extra installs no CuTeDSL runtime, so it does not enable the CuTeDSL APIs there.
 
-(`pip install nvidia-cudnn-frontend[cutedsl]` still works; the `cutedsl` extra now names only `cuda-python`. A few APIs still want extras of their own — the cuTile linear-attention engines need `[cutile]`.)
+A few APIs want extras of their own: the cuTile linear-attention engines need `[cutile]`.
 
 The Triton NVFP4 attention QAT backward API additionally requires the
 `triton` extra. Its API page documents the framework and GPU requirements.
 
-Those required dependencies are framework-neutral. Install your tensor framework separately — from a checkout, the PEP 735 dependency groups pin the right companion packages:
+Those dependencies are framework-neutral. Install your tensor framework separately — from a checkout, the PEP 735 dependency groups pin the right companion packages:
 ```bash
 pip install --group torch   # torch + torch-c-dlpack-ext
 pip install --group jax     # JAX entry points via cutlass.jax, shipped with nvidia-cutlass-dsl
