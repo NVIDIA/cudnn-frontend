@@ -153,13 +153,13 @@ WIDE_V_WRONG_O_ENGINES = (10, 18)
 SM90_ZERO_KV_WRONG_O_FIXED_IN = 92500
 
 
-# The native SM100 forward engine (10) reads KV slots outside each sequence's length on a paged, THD-query (ragged Q)
-# forward whose every sequence has one query (declared S_q = 1): setting the slots no sequence owns to 100.0 moves its O
-# by 3.5, while engine 8's O does not move by one bit. Measured on cc 10.0 (B200) and cc 10.3 (B300), d128, bf16, bottom-right
-# causal, page 64 / 128, against a per-sequence fp32 reference: max |O - ref| 0.08-0.85 for batch 1 / 4 / 16 / 100, MHA
-# and GQA 2 / 4, KV 130-9500, on 9.28.1.4, 9.29.0.35 and the 9.30.0.9 nightly (9.26.0.51 fails to compile the plan, so it
-# is never offered). The same engine is right once any sequence has two queries, at d64, and when every KV length fits one page.
-# Engine 10 is the first plan the heuristics offer for this graph. Engine 8 and FROST serve it.
+# The native SM100 forward engine (10) returns an incorrect O for paged-KV d128 f16 / bf16 SDPA forward with THD (ragged)
+# queries of one token per sequence (declared S_q = 1). Setting the KV slots no sequence owns to a finite value changes its
+# O, while engine 8's O does not change by one bit. Measured on B200 (cc 10.0) and B300 (cc 10.3), bottom-right causal,
+# page 64 / 128, against a per-sequence fp32 reference: max |O - ref| 0.08-0.85 for batch 1 / 4 / 16 / 100, MHA and GQA
+# 2 / 4, KV 130-9500, on cuDNN 9.28.1 and later versions up to the current development build (9.26 / 9.27 fail to compile
+# the plan, so it is never offered there). The same engine is right once any sequence has two queries, at d64, and when
+# every KV length fits one page. Engine 10 is the first plan the heuristics offer for this graph; engine 8 and FROST serve it.
 PAGED_THD_SQ1_WRONG_O_ENGINE = 10
 # First backend version shown to return the right O, or None while every measured build is wrong. A measurement, re-taken
 # by test_sdpa_backend_guard.py::test_paged_thd_decode_engine_guard_is_current on a cc 10.x device.
@@ -181,7 +181,7 @@ def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
         return {}
     return {
         PAGED_THD_SQ1_WRONG_O_ENGINE: f"cuDNN {cudnn.backend_version_string()} engine {PAGED_THD_SQ1_WRONG_O_ENGINE} returns a wrong O for "
-        f"paged d128 SDPA forward with THD queries of one token per sequence on cc 10.0 / 10.3 (measured 9.28.1 through 9.30); "
+        f"paged d128 SDPA forward with THD queries of one token per sequence on cc 10.0 / 10.3 (observed from 9.28.1); "
         f"the backend's other engines serve this graph"
     }
 
