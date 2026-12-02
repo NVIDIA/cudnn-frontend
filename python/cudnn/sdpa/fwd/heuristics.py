@@ -300,7 +300,7 @@ _SM80_PAGED_DECODE_MAX_S_Q = 8
 _SM90_SPLIT_KV_CTA_COST = 16.0
 _SM90_SPLIT_KV_COMBINE_COST = 0.0
 _SM90_SPLIT_KV_COMBINE_FLOOR = 0.2
-_SM90_DECODE_SPLIT_D_SHAPES = frozenset({(128, 128), (192, 128), (192, 192), (256, 256), (576, 512)})
+_SM90_DECODE_SPLIT_D_SHAPES = frozenset({(64, 64), (128, 128), (192, 128), (192, 192), (256, 256), (576, 512)})
 # SM90 split partials (B * H_Q * S_q * split rows of D_V) at 2^32 elements or more fault with an illegal address; the planner keeps
 # its split below that until the kernel fix lands.
 _SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT = 2**32
@@ -2559,12 +2559,21 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
     return facts.s_q > body.softmax_wgs * (body.query_tile // g) * body.cga
 
 
+def _sm90_one_wg_graph(caps: Capabilities, facts) -> bool:
+    """A graph the SM90 policy row serves on the one-WG D64 body, which neither packs nor splits."""
+    if caps.sm_lo != 90 or caps.implementation:
+        return False
+    from .kernels.sm90.d64_f16_one_wg import contract as native
+
+    return native.in_domain(facts) and native.declaration_mismatch(facts) is None
+
+
 def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] = None, split_kv: Optional[int] = None) -> Tuple[bool, ...]:
     """The pack_gqa axis, best first: ``(True, False)`` when packing wins,
     ``(False, True)`` when it is only eligible, ``(False,)`` when it is not.
     ``split_kv`` is the set's split (None = some plan): a GATED d256 graph packs
     only on the decode tile's split, whose combine applies the gate."""
-    if not _pack_gqa_eligible(caps, facts, tile_m, split_kv, cga):
+    if not _pack_gqa_eligible(caps, facts, tile_m, split_kv, cga) or _sm90_one_wg_graph(caps, facts):
         return (False,)
     if facts.thd and not _thd_decode_leg(caps, facts):
         # On the admitted d128 half prefill tile, packing shortens the token
@@ -2751,21 +2760,21 @@ SM107_WINDOW_SPLIT_MAX_UNITS = 96  # so does a launch of this many (Q tile, head
 SM107_WINDOW_SPLIT_CAP_FACTOR = 4  # elsewhere at most this many splits per window tile (power of two at or above)
 
 
-def _sm107_window_decode(caps: Capabilities, facts) -> bool:
-    """Rubin half sliding-window decode on a paged cache with padded Q, S_q <= 16: the domain of _sm107_window_split, the range
-    its study timed."""
+def _window_split_decode(caps: Capabilities, facts) -> bool:
+    """Half sliding-window decode, S_q <= 16, not THD, where _window_split caps the split: Rubin on a paged cache with padded Q, and
+    SM90 D64 on either layout. The ranges their studies timed (Rubin: sm107_swa_split_v2_20261118; SM90 D64:
+    sm90_d64_decode_pack_split_20261201)."""
     return (
-        caps.sm_lo == 107
+        (caps.sm_lo == 107 and facts.has_paged_kv or caps.sm_lo == 90 and (facts.d_qk, facts.d_v) == (64, 64))
         and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
         and not (facts.is_fp8 or facts.is_mxfp8)
         and facts.window_left is not None
-        and facts.has_paged_kv
         and not facts.thd
         and facts.s_q <= 16
     )
 
 
-def _sm107_window_split(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, split: int) -> int:
+def _window_split(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, split: int) -> int:
     """The shared model counts the whole cache, but the Rubin kernels cut only the clipped window into SPLIT_KV chunks, and any split
     costs a fixed 1.3-1.8x at the low end (split 2 never led). Over a narrow window or a wide grid the unsplit kernel leads; elsewhere
     the model's split leads up to a few chunks per window tile (study sm107_swa_split_v2_20261118: 128-key windows ran unsplit at
@@ -2792,7 +2801,7 @@ def _sm90_decode_split(caps: Capabilities, facts) -> bool:
         and not (facts.is_fp8 or facts.is_mxfp8)
         and facts.window_left is None
         and (facts.causal or facts.s_q == 1)
-        and not facts.has_sink
+        and (not facts.has_sink or (facts.d_qk, facts.d_v) == (64, 64))
         and not facts.thd
         and facts.s_q <= 16
         and (facts.d_qk, facts.d_v) in _SM90_DECODE_SPLIT_D_SHAPES
@@ -2932,7 +2941,7 @@ def _split_points(
     default build never used the split the model had just computed.
     """
     no_split = 1
-    if not caps.split_kv_supported:
+    if not caps.split_kv_supported or _sm90_one_wg_graph(caps, facts):
         return [no_split]
     # The decode tile's ragged-Q leg (cga=1 on a THD-over-paged-KV graph at
     # S_q(max) == 1): the combine places the ragged O / Stats rows, so the
@@ -2970,9 +2979,12 @@ def _split_points(
                     )
                 )
                 or facts.has_epilogue_gate
-                or caps.sm_lo not in (80, 100, 107, 120)
-                # cc 10.7: a window already bounds the KV walk, and the split's combine measured slower there (sink-split study 2026-11-01)
-                or (caps.sm_lo == 107 and facts.window_left is not None)
+                or caps.sm_lo not in (80, 90, 100, 107, 120)
+                # SM90: the sink folds into the combine on the D64 three-WG body only (#2976)
+                or (caps.sm_lo == 90 and (facts.d_qk, facts.d_v) != (64, 64))
+                # cc 10.7 / 9.0: a window already bounds the KV walk, and the split's combine measured slower there (sink-split study
+                # 2026-11-01; SM90 D64: sm90_d64_decode_pack_split_20261201)
+                or (caps.sm_lo in (90, 107) and facts.window_left is not None)
                 # SM80: windowed sink splits are unmeasured (sm80_sink_split_20261128 timed the whole cache)
                 or (caps.sm_lo == 80 and facts.window_left is not None)
             )
@@ -3107,8 +3119,8 @@ def _split_points(
     split = _sm80_d256_decode_split_choice(facts, tile_m, tile_n, pack_g, sm_count) if _sm80_d256_decode_split(caps, facts, tile_m) else _choose(physical=True)
     if _sm80_window_decode(caps, facts):
         split = min(split, _sm80_window_split_cap(facts, tile_m, tile_n, pack_g))
-    if _sm107_window_decode(caps, facts):
-        split = _sm107_window_split(caps, facts, tile_m, tile_n, cga, pack_g, split)
+    if _window_split_decode(caps, facts):
+        split = _window_split(caps, facts, tile_m, tile_n, cga, pack_g, split)
     if split > 1 and _sm100_fp8_window_unsplit(caps, facts, tile_m, tile_n, cga, pack_g):
         split = 1
     if _sm100_f16(caps, facts) and cga_ctas(_selected_d_shape(caps, facts)[0], cga) != (cga or 1):
@@ -4091,7 +4103,7 @@ def select_sm90_geometry(facts, knobs):
     from .kernels.sm90.f16_three_wg import contract as three_wg
     from .kernels.sm90.d128_f16_multi_q import contract as d128
 
-    if native.in_domain(facts):
+    if native.in_domain(facts) and not (knobs.pack_gqa or (knobs.split_kv or 1) > 1) and native.declaration_mismatch(facts) is None:
         return native.Geometry()
     return d128.Geometry() if 128 in (knobs.tile_m, knobs.tile_n) else three_wg.Geometry()
 
@@ -4188,6 +4200,34 @@ def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     return bool(getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False))
 
 
+def _recommend_batch_invariant(kind, facts, offered):
+    """Plans of the batch-invariant rows, which alone serve a BATCH_INVARIANT graph.
+
+    The class fixes every rounded operation, so each set below computes the same bits: only the placements vary --
+    PackGQA (row-local) and the scheduler order. Short GQA queries lead packed, longer ones unpacked; a causal dense
+    graph leads with its load-balancing order.
+    """
+    from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
+
+    out = []
+    for spec in ENGINE_SPECS:
+        engine_id = offered.get(spec.name)
+        if engine_id is None or not spec.capabilities.batch_invariant or mismatch(spec.capabilities, facts) is not None:
+            continue
+        packs = [False]
+        if facts.h_q > facts.h_kv and not (facts.thd and not facts.has_paged_kv):
+            packs = [True, False] if facts.s_q < 64 else [False, True]
+        scheds = [SCHED_NATURAL]
+        if not facts.thd and (facts.causal or facts.right_band_widening):
+            scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
+        for pack in packs:
+            for sched in scheds:
+                knobs = SdpaFwdKnobs(sched_policy=sched, tile_m=64, tile_n=64, cga=1, pack_gqa=pack, split_kv=1)
+                if mismatch(spec.capabilities, facts, knobs) is None:
+                    out.append(PlanConfig(engine_id, knobs))
+    return out if kind == "A" else out[:1]
+
+
 def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, policy=None):
     """Retain the existing candidate budget/order, naming each actual body.
 
@@ -4268,6 +4308,8 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
 
     from .kernels.sm107 import shared_half_contract as sm107_half
 
+    if facts.batch_invariant:
+        return _recommend_batch_invariant(kind, facts, offered)
     if sm107_half.in_domain(facts):
         return _recommend_sm100_implementation(kind, facts, offered, select_sm107_half_geometry, policy=sm100_legacy_policy_spec(sm107_half.LEGACY_ROW))
     if sm107_wide_half.in_domain(facts):
@@ -4406,7 +4448,8 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     everywhere. Recovered bias candidates trail every backend mode by default.
     An empty proposal list stays empty — nothing to place."""
     ours = recommend(kind, facts, offered)
-    if not ours:
+    if not ours or facts.batch_invariant:
+        # A BATCH_INVARIANT graph has no backend competitor to place against.
         return ours
     from cudnn.engines.heuristics import BACKEND, LAST_RESORT
     from cudnn.engines.manifest import opt_in_engines_enabled

@@ -1434,7 +1434,9 @@ def test_d128_adapter_applies_the_shipped_switches(monkeypatch):
     1 the stride by the grid, 2 the walk's rule), the walk's rule's plan going one tile per CTA where
     D128_CAUSAL_WALK_ROUTE routes it, as it routes this two-item plan (at most one item per CTA). A causal record of the
     walk's rule walks the NATURAL order and every other causal record the causal order (_causal_sched_policy), unless
-    the caller pins one, which every record keeps. A D512 plan (tile 64/64 pinned) never carries a switch."""
+    the caller pins one, which every record keeps. A plan with runtime lengths keeps the one-tile record (no
+    persistence, no walk) and so the causal order under every switch setting. A D512 plan (tile 64/64 pinned) never
+    carries a switch."""
     import itertools
 
     from cudnn.sdpa.fwd import api_dsl
@@ -1459,6 +1461,13 @@ def test_d128_adapter_applies_the_shipped_switches(monkeypatch):
         assert api.params.sched_policy == order, (causal, walk, route, api.params.sched_policy)
         pinned = api_dsl.SdpaFwdDslSm90(q, k, v, o, sched_policy=SCHED_LPT, **mask)
         assert pinned.check_support() and pinned.params.sched_policy == SCHED_LPT, (causal, walk, route, pinned.params)
+        for lengths in (dict(seq_kv_lens_present=True), dict(seq_q_lens_present=True, seq_kv_lens_present=True)):
+            varlen = api_dsl.SdpaFwdDslSm90(q, k, v, o, **lengths, **mask)
+            assert varlen.check_support() and varlen.flavor == (128, 128), (lengths, varlen.flavor)
+            got = {name: getattr(varlen.params, name) for name in _SWITCHES}
+            assert got == dict(intra_wg_overlap=overlap, persistent=False, causal_walk=0, causal_claim=0), (lengths, causal, walk, route, got)
+            causal_order = api_dsl._causal_sched_policy(128, 128, 128, 2) if causal else SCHED_NATURAL
+            assert varlen.params.sched_policy == causal_order, (lengths, causal, walk, route, varlen.params.sched_policy)
         d512 = api_dsl.SdpaFwdDslSm90(q, k, v, o, tile_m=64, tile_n=64, **mask)
         assert d512.check_support() and d512.flavor == (512, 512), d512.flavor
         assert not any(getattr(d512.params, name) for name in _SWITCHES), d512.params
