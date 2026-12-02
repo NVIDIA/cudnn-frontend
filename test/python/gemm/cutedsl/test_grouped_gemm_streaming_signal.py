@@ -155,7 +155,8 @@ def test_signal_consumer_matches_dynamic(glu, variant, routing):
 @pytest.mark.parametrize("glu", [False, True], ids=["plain", "glu"])
 def test_ab_stages_fill_the_target_shared_memory(glu):
     """The A/B stages are sized for the compile target's shared memory (SM107 has more than SM100/SM103): the kernel's
-    shared storage fits the target's capacity, and one more A/B stage would not."""
+    shared storage fits the target's capacity, and one more A/B stage would not. Compile only, so a DSL target other
+    than the device's is checked without a launch."""
     from cudnn._cutlass_compat import get_smem_capacity_in_bytes
 
     n = 2 * FFN if glu else FFN
@@ -163,8 +164,7 @@ def test_ab_stages_fill_the_target_shared_memory(glu):
     kernel = make_kernel(glu, use_dynamic_sched=True, streaming_signal_capacity=problem["rows"] // ROWS_ALIGNMENT)
     # A fresh compile: the trace sets the kernel's shared storage.
     kernel.test_compile_key = (kernel.test_compile_key, object())
-    run(kernel, problem, glu, prepare_workspace=signal_ready(kernel))
-    torch.cuda.synchronize()
+    compile_once(kernel, problem, glu, new_buffers(kernel, problem, glu), max_active_clusters=1)
     # Per CTA and stage: the CTA's A rows and its share of the B rows, one K tile each.
     ctas_per_mma = kernel.mma_tiler[0] // kernel.cta_tile_shape_mnk[0]
     stage_bytes = (kernel.cta_tile_shape_mnk[0] + kernel.mma_tiler[1] // ctas_per_mma) * kernel.mma_tiler[2] * problem["a"].element_size()

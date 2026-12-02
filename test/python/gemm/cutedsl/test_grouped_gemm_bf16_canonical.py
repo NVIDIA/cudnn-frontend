@@ -194,20 +194,42 @@ def test_class_api_rejects_layout_mismatch():
         api.execute(a_tensor=problem["a"], **kwargs)
 
 
-def test_dglu_and_wgrad_size_shared_memory_for_the_device():
-    """The BF16 dGLU and wgrad kernels size their A/B stages for the device's shared memory (SM107: 334848 B)."""
-    import cutlass
+CAPACITY_PROBE = """
+import json
+import cutlass
+from cudnn.gemm.cutedsl.grouped.dglu.moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
+from cudnn.gemm.cutedsl.grouped.glu.moe_grouped_gemm_glu_bias import MoEGroupedGemmGluBiasBf16Kernel
+from cudnn.gemm.cutedsl.grouped.unfused.moe_grouped_gemm import MoEGroupedGemmBf16Kernel
+from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+
+common = dict(acc_dtype=cutlass.Float32, use_2cta_instrs=True, mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 1), expert_cnt=2)
+print(json.dumps({
+    "gemm": MoEGroupedGemmBf16Kernel(**common, vectorized_f32=False, generate_c=True, enable_bias=False).num_smem_capacity,
+    "glu": MoEGroupedGemmGluBiasBf16Kernel(**common, vectorized_f32=False).num_smem_capacity,
+    "dglu": MoEGroupedGemmDgluDbiasBf16Kernel(**common, vectorized_f32=False).num_smem_capacity,
+    "wgrad": MoEGroupedGemmWgradBF16Kernel(**common).smem_capacity,
+}))
+"""
+
+
+@pytest.mark.parametrize("arch", ["sm_100a", "sm_103a", "sm_107a"])
+def test_kernels_size_shared_memory_for_the_compile_target(arch):
+    """The BF16 kernels take the shared memory of the DSL compile target (SM107: 334848 B), not of the device.
+
+    Each target is constructed in its own process; nothing is compiled or launched."""
+    import json
+    import os
+    import subprocess
+    import sys
 
     from cudnn._cutlass_compat import get_smem_capacity_in_bytes
-    from cudnn.gemm.cutedsl.grouped.dglu.moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
-    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+    from cudnn.frost.buffers import cutedsl_arch_requirement_error
 
-    common = dict(acc_dtype=cutlass.Float32, use_2cta_instrs=True, mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 1))
-    kernels = {
-        "dglu": (MoEGroupedGemmDgluDbiasBf16Kernel(**common, vectorized_f32=False, expert_cnt=2), "num_smem_capacity"),
-        "wgrad": (MoEGroupedGemmWgradBF16Kernel(**common, expert_cnt=2), "smem_capacity"),
-    }
-    major, minor = torch.cuda.get_device_capability()
-    expected = get_smem_capacity_in_bytes(f"sm_{major}{minor}")
-    for name, (kernel, attribute) in kernels.items():
-        assert getattr(kernel, attribute) == expected, name
+    if arch == "sm_107a" and cutedsl_arch_requirement_error((10, 7)):
+        pytest.skip(cutedsl_arch_requirement_error((10, 7)))
+    env = dict(os.environ, CUTE_DSL_ARCH=arch, PYTHONPATH=os.pathsep.join(sys.path))
+    proc = subprocess.run([sys.executable, "-c", CAPACITY_PROBE], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    capacities = json.loads(proc.stdout.strip().splitlines()[-1])
+    expected = get_smem_capacity_in_bytes(arch[: -len("a")])
+    assert capacities == dict.fromkeys(("gemm", "glu", "dglu", "wgrad"), expected)
