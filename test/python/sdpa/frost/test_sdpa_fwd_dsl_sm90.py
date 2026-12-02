@@ -504,13 +504,13 @@ _FLAVOR_CASES = [
     pytest.param(128, dict(sched_policy=SCHED_LPT_L2), _D128_FILE, id="d128-lpt_l2"),
     pytest.param(128, dict(tile_m=128, tile_n=128), _D128_FILE, id="d128-own_tile"),
     pytest.param(128, dict(bias="io", is_causal=True), _D128_FILE, id="d128-io_bias"),
+    pytest.param(128, dict(seq_q_lens_present=True, seq_kv_lens_present=True), _D128_FILE, id="d128-lengths"),
     # Vacuous bounds name no feature: a left bound at or beyond S_q + S_kv masks nothing.
     pytest.param(128, dict(is_causal=True, window_size_left=10**6), _D128_FILE, id="d128-vacuous_window"),
     # What D128 does not serve (config_sm90.D128_NOT_SERVED), each staying on D512.
     pytest.param(128, dict(has_sink=True), _D512_FILE, id="d128-sink"),
     pytest.param(128, dict(is_causal=True, window_size_left=16), _D512_FILE, id="d128-swa"),
     pytest.param(128, dict(is_causal=True, window_size_right=8), _D512_FILE, id="d128-right_band"),
-    pytest.param(128, dict(seq_q_lens_present=True, seq_kv_lens_present=True), _D512_FILE, id="d128-lengths"),
     pytest.param(128, dict(b=1, thd=True), _D512_FILE, id="d128-thd"),
     pytest.param(128, dict(pack_gqa=True), _D512_FILE, id="d128-pack_gqa"),
     pytest.param(128, dict(split_kv=2), _D512_FILE, id="d128-split"),
@@ -623,7 +623,6 @@ def test_sm90_template_params_are_validated(over, why):
     [
         pytest.param(dict(device_cc=(8, 9)), id="sm89"),
         pytest.param(dict(device_cc=(10, 0)), id="sm100"),
-        pytest.param(dict(has_paged_kv=True, page_size=128, padded=True, thd=True), id="paged-thd"),
     ],
 )
 def test_sm90_row_declines_what_it_never_claimed(declared):

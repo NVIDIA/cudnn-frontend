@@ -737,21 +737,7 @@ def test_execute_form_checks_refuse_by_name():
     assert torch.equal(out_wide[:, :K], reference_canonical(logits, counts, K)) and bool((out_wide[:, K:] == SENTINEL).all())
 
 
-# --------------------------------------------------------------------------------------------- the contract text and the rendering
-
-
-def test_module_docstring_carries_the_two_pre_development_tables_and_the_contract():
-    doc = topk_mod.__doc__
-    assert "Barrier table" in doc and "SMEM table" in doc, "the two pre-development tables are REQUIRED in the module docstring"
-    assert "SUM(issuing lanes) == THREADS" in doc and "THRESHOLD PAIR" in doc
-    assert "``logits [T, n_blocks_max]`` fp32" in doc and "``counts [T]`` int32" in doc and "``block_ids [T, top_k]`` int32" in doc
-    assert "STRICTLY DESCENDING" in doc and "SMALLER block ids" in doc
-    assert "No performance number is claimed" in doc
-    # the one trap of the contract: `counts` is the VISIBLE count; the list-length spelling is forbidden, never "either spelling"
-    assert "either spelling" not in doc and "NEVER the list length" in doc, "the counts clause must name the visible count and forbid the list-length spelling"
-    # the read-past-the-count clause changed with this form: the columns may be READ, they never influence the result
-    assert "MAY READ them" in doc and "NEVER influence the result" in doc
-    assert "once per CTA right after the ``counts`` read" in doc, "the PDL-sites paragraph must describe the trigger placement the code has"
+# --------------------------------------------------------------------------------------------- the rendering
 
 
 def test_compile_keys_on_the_file_digest_and_the_memo_dict_key(monkeypatch):

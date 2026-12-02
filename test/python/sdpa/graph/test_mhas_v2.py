@@ -617,7 +617,7 @@ def _exec_sdpa_on_frost(
             (32, 32): small,
             (64, 64): small,
             (128, 128): {"prefill_d128_f16": ordinary, "decode_d128_f16": shared_single, "prefill_d256_f16": lookahead},
-            (192, 128): {"prefill_d192_d128_f16": ("sdpa_fwd_sm107_d192_multi_q",), "prefill_d128_f16": ordinary, "decode_d128_f16": shared_single},
+            (192, 128): {"prefill_d192_d128_f16": ordinary + ("sdpa_fwd_sm107_d192_multi_q",), "decode_d128_f16": shared_single},
             (256, 256): {"prefill_d256_f16": lookahead + ("sdpa_fwd_sm107_shared_d256_lookahead",), "decode_d256_f16": ("sdpa_fwd_sm107_d256_swap_ab",)},
             (512, 512): {"prefill_d512_f16": ("sdpa_fwd_sm107_d512_role_split",), "prefill_d512_f16_2x2": ("sdpa_fwd_sm107_d512_2x2",)},
             (576, 512): {"prefill_d512_f16_2x2": ("sdpa_fwd_sm107_d512_2x2",)},
@@ -4188,34 +4188,49 @@ def _p2_fp8_pools_graph(form):
     return g
 
 
+def _p2_pinned_fp8_pools_plan(form):
+    """_p2_fp8_pools_graph with the D128 FP8 multi-Q plan pinned by engine id through create_execution_plan, so the
+    implementation, not the walk, answers.  The explicit FLOAT softmax keeps the backend out of planning (as the
+    quantized cc 10.7 sweeps do)."""
+    graph = _p2_fp8_pools_graph(form)
+    graph.validate()
+    graph.build_operation_graph()
+    try:
+        graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    except cudnn.cudnnGraphNotSupportedError as e:
+        print(f"@@@@ no engine proposed a plan ({e}); the cell pins its own")
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.contract import NAME
+
+    engine_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[NAME]
+    graph.create_execution_plan(engine_id, {})
+    graph.select_plan(graph.get_execution_plan_count() - 1)
+    return graph
+
+
 @_cc107_only
 @pytest.mark.L0
-@pytest.mark.parametrize("form", ["thd", "dense"])
-def test_sdpa_paged_sink_fp8_pools_decline_cc107_L0(env_info, form, request, cudnn_handle):
-    """The lift is the HALF row's: per-tensor FP8 pools with a sink (graph.sdpa_fp8 over paged K/V, packed THD or dense
-    queries, _p2_fp8_pools_graph) keep a typed decline on cc 10.7 at the GRAPH level -- the D128 FP8 multi-Q implementation
-    has no paged capability -- pinned by engine id through create_execution_plan so the implementation, not the
-    walk, answers (test_sdpa_fwd_dsl_sm107.py::test_sm107_fp8_paged_sink_declines is the host-only facts twin).  The
-    explicit FLOAT softmax keeps the backend out of planning (as the quantized cc 10.7 sweeps do), so the walk proposes
-    nothing and the pinned plan's check_support is the only answer."""
+@pytest.mark.parametrize("form", ["thd"])
+def test_sdpa_paged_sink_fp8_pools_decline_cc107_L0(env_info, form, request, cudnn_handle, monkeypatch):
+    """Per-tensor FP8 pools with a sink and packed THD queries keep a typed decline on cc 10.7 at the GRAPH level: the
+    D128 FP8 multi-Q row pages only dense queries (test_sdpa_fwd_dsl_sm107.py::test_sm107_fp8_paged_sink_declines is
+    the host-only facts twin)."""
     _require_p2_env()
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")   # include the explicit FP8 owner regardless of default placement
-        graph = _p2_fp8_pools_graph(form)
-        graph.validate()
-        graph.build_operation_graph()
-        try:
-            graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        except cudnn.cudnnGraphNotSupportedError as e:
-            print(f"@@@@ no engine proposed a plan ({e}); the cell pins its own")
-        from cudnn.engines.manifest import MANIFEST
-        from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.contract import NAME
-        engine_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[NAME]
-        graph.create_execution_plan(engine_id, {})
-        graph.select_plan(graph.get_execution_plan_count() - 1)
-        with pytest.raises((NotImplementedError, cudnn.cudnnGraphNotSupportedError), match="paged") as decline:
-            graph.check_support()
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")  # include the explicit FP8 owner regardless of default placement
+    graph = _p2_pinned_fp8_pools_plan(form)
+    with pytest.raises((NotImplementedError, cudnn.cudnnGraphNotSupportedError), match="paged") as decline:
+        graph.check_support()
     print(f"@@@@ P2 fp8 pools decline ({form}): {decline.value}")
+
+
+@_cc107_only
+@pytest.mark.L0
+def test_sdpa_paged_sink_fp8_pools_dense_served_cc107_L0(env_info, request, cudnn_handle, monkeypatch):
+    """Dense queries over the same per-tensor FP8 pools with a sink are served by the D128 FP8 multi-Q row; numerics are
+    covered by test_sdpa_fp8_sm107.py::TestNativeSmallMidFp8Paged::test_sink."""
+    _require_p2_env()
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")  # include the explicit FP8 owner regardless of default placement
+    _p2_pinned_fp8_pools_plan("dense").check_support()
 # ---- P6a: SM107 paged MXFP8 pools (sdpa_mxfp8 over F8_128x4 descale pools on the cc 10.7 MXFP8 row) ----------------
 #
 # EXACTLY the SM100 paged MXFP8 contract (#1214) on cc 10.7, d128 / d256, dense queries: K/V pools [num_pages, H_kv, page, D]

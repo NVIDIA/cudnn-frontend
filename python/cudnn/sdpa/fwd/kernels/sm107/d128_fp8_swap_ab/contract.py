@@ -20,8 +20,8 @@ class Geometry(SharedGeometry):
 
 
 def mismatch(facts, knobs):
-    if not in_domain(facts) or padded_shape(facts) != (128, 128):
-        return "swap-AB requires a D128 per-tensor FP8 envelope on SM107"
+    if not in_domain(facts) or padded_shape(facts) not in ((64, 64), (128, 128)):
+        return "swap-AB requires a D64 or D128 per-tensor FP8 envelope on SM107"
     if facts.thd or facts.has_paged_kv or not (0 < facts.b <= 65535):
         return "swap-AB requires dense nonpaged queries and batch in [1, 65535]"
     if facts.o_block_scale or facts.dtype_o not in (data_type.FP8_E4M3, data_type.FP8_E5M2, data_type.HALF, data_type.BFLOAT16):

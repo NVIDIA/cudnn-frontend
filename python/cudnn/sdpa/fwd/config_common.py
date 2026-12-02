@@ -704,7 +704,7 @@ def pack_gqa_supported(h_q: int, h_kv: int, tile_m: int = 128, *, partial: bool 
     return p == g or p > 1
 
 
-def _pack_g(params: TemplateParams, tile_m: int, *, partial: bool) -> int:
+def _pack_g(params: TemplateParams, tile_m: int, *, partial: bool, requires_divisible: bool = True) -> int:
     """``Cfg.PACK_G`` for a flavor: the packed group size, validated the way
     ``engines.mismatch`` admits it (full contract, or partial where the kernel
     carries it), so a knob that passed the gate can never reach a kernel that
@@ -712,7 +712,7 @@ def _pack_g(params: TemplateParams, tile_m: int, *, partial: bool) -> int:
     if not params.pack_gqa:
         return 1
     g = int(params.qh_per_kh)
-    p = pack_gqa_group_size(g, tile_m, partial=partial)
+    p = pack_gqa_group_size(g, tile_m, partial=partial, requires_divisible=requires_divisible)
     if p == 0 or (p == 1 and g != 1):
         how = "share a factor with" if partial else "divide"
         raise ValueError(f"qh_per_kh ({g}) must {how} TILE_M ({tile_m}) when PACK_GQA is enabled")
