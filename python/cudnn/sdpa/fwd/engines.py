@@ -1942,16 +1942,14 @@ def _bias_arm_decline(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
 
 
 def sm90_wide_head_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
-    """Why the SM90 row declines a graph past D 512 (exact paged MLA decode only, config_sm90.head_dims_mismatch), or None."""
+    """Why the SM90 row declines a graph past D 512 (exact MLA decode only, config_sm90.head_dims_mismatch), or None."""
     from cudnn.sdpa.fwd.config_sm90 import head_dims_mismatch
 
     return head_dims_mismatch(
         facts.d_qk,
         facts.d_v,
-        h_q=facts.h_q,
         h_kv=facts.h_kv,
         s_q=facts.s_q,
-        page_size=facts.page_size if facts.has_paged_kv else 0,
         thd=facts.thd,
         sink=facts.has_sink,
         bias=facts.has_bias,
