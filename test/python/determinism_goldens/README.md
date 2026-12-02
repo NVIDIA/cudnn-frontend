@@ -121,6 +121,20 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
     python -m pytest -n0 -q -rs norm/batch_invariant/
 ```
 
+### MXFP8 batch-invariant split-K (2026-12-01)
+
+On SM100 (P2021) and SM107 with cuDNN 9.29.0 and CuTe DSL 4.8.1, both cases passed
+for MXFP8 to BF16 at M=257, N=128 and K=4096 or 8192. The `batch_invariant_gemm` plan
+used a 128×64 single-block MMA tile with two or four K chunks, respectively.
+For each shape, eight in-cluster launches and eight workspace-split launches
+produced identical output bytes with the same K-chunk reduction order.
+
+Run the comparison from `test/python` with the checkout installed.
+
+```sh
+python -m pytest -n0 -q gemm/batch_invariant/test_quantized_matmul.py::test_quantized_cluster_split_matches_workspace
+```
+
 ### Quantized batch-invariant matmul (2026-11-24)
 
 The [batch-invariant suite](../gemm/batch_invariant/README.md) passed on SM100 (P2021, 68 SMs) and SM107
