@@ -89,8 +89,24 @@ def test_rows_claim_exactly_the_wired_flavors():
     for spec in engines.ENGINE_SPECS:
         if spec.name == "sdpa_fwd_sm90_f16_three_wg":
             assert spec.capabilities.score_max and not spec.capabilities.score_sum_exp
+        elif spec.name == "sdpa_fwd_sm90_d128_multi_q":
+            assert spec.capabilities.score_max and not spec.capabilities.score_sum_exp
+            assert spec.capabilities.score_stats_d_shapes == {(192, 128)}
         elif spec.name not in (*_ROWS, "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107"):
             assert not spec.capabilities.score_max and not spec.capabilities.score_sum_exp, spec.name
+
+
+def test_sm90_mla_score_max_prefers_row_split_at_8k():
+    from cudnn.sdpa.fwd import heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q.contract import NAME as rows
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.contract import NAME as columns
+
+    facts = _facts(device_cc=(9, 0), b=1, h_q=128, h_kv=128, s_q=8192, s_kv=8192, d_qk=192, has_score_sum_exp=False)
+    owners = {columns: 20540, rows: 20541}
+    lead = heuristics.recommend("A", facts, owners)[0]
+    assert (lead.engine_id, lead.knobs.tile_m, lead.knobs.tile_n) == (20541, 128, 64)
+    tiny = replace(facts, h_q=1, h_kv=1, s_q=64)
+    assert heuristics.recommend("A", tiny, owners)[0].engine_id == 20540
 
 
 @pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128)])
@@ -113,6 +129,13 @@ def test_sm90_score_max_template_declines_unsupported_modes(params):
 
     with pytest.raises(ValueError, match="score_max requires"):
         validate_params(TemplateParams(has_score_max=True, **params))
+
+
+def test_sm90_native_mla_template_requires_score_max():
+    from cudnn.sdpa.fwd.config_sm90 import TemplateParams, validate_params
+
+    with pytest.raises(ValueError, match="native D192/V128 requires score_max"):
+        validate_params(TemplateParams(head_tile=192))
 
 
 def test_sm90_score_max_rejected_by_native_d64():

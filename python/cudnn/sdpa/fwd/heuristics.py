@@ -3613,22 +3613,27 @@ def nonpaged_thd_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]:
 
 
 def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
-    """The SM90 row's 128 x 128 set: the dedicated D128 template (#378). Its tile names the template, and mismatch()
-    admits it only on an exact (128, 128) graph the template serves (engines._sm90_d128_tile_mismatch), so the set
-    exists there alone and leads the D512 body's 64 x 64 sets (:func:`_knob_sets`). One CTA, unsplit, unpacked, in the
-    order the template's route proposes (_sched_points with ``d128``): its other orders measured slower on causal
-    graphs on H100 SXM, so the remaining slots go to the D512 body's sets, split and packed runners among them. Empty on
-    every other row and graph, and below config_sm90.D128_LEAD_MIN_SQ query rows, where the D512 body's 64-row and
-    packed decode tiles keep the row's order (the template stays reachable by pinning its tile)."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ
+    """Lead with the dedicated row-split template on eligible D128 and MLA score-max graphs.
+
+    Short queries use the three-WG tile. MLA also needs enough query tiles for one wave of CTAs.
+    The persistent D128 causal walk has its own scheduler order.
+    """
+    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, D128_FLAVOR, MLA_PREFILL_SHAPE, flavor_tiles
 
     caps = spec.capabilities
-    lead = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1)
+    tile_m, tile_n = flavor_tiles(D128_FLAVOR, (facts.d_qk, facts.d_v))
+    lead = SdpaFwdKnobs(tile_m=tile_m, tile_n=tile_n, cga=1, pack_gqa=False, split_kv=1)
     if caps.sm_lo != 90 or 128 not in effective_tile_ms(caps, facts, lead) or mismatch(caps, facts, lead) is not None:
         return []
     if facts.s_q < D128_LEAD_MIN_SQ:
         return []
-    scheds = _sched_points(caps, facts, d128=True)
+    if (facts.d_qk, facts.d_v) == MLA_PREFILL_SHAPE:
+        # Split query rows across the two compute groups when there is at least one wave of 128-row tiles.
+        if facts.b * facts.h_q * ((facts.s_q + 127) // 128) < (facts.device_sm_count or _SM90_MEASURED_SMS):
+            return []
+        scheds = _sched_points(caps, facts)
+    else:
+        scheds = _sched_points(caps, facts, d128=True)
     first, _ = _auto_sched_cga(spec, facts, split_kv=1, sched_policy=scheds[0], pack_gqa=False)
     return [replace(lead, sched_policy=first)]
 
@@ -4089,7 +4094,7 @@ def select_sm90_geometry(facts, knobs):
 
     if native.in_domain(facts) and not (knobs.pack_gqa or (knobs.split_kv or 1) > 1) and native.declaration_mismatch(facts) is None:
         return native.Geometry()
-    return d128.Geometry() if 128 in (knobs.tile_m, knobs.tile_n) else three_wg.Geometry()
+    return d128.Geometry.for_shape(facts.d_qk, facts.d_v) if 128 in (knobs.tile_m, knobs.tile_n) else three_wg.Geometry()
 
 
 def select_sm100_d192_half_geometry(facts, knobs):

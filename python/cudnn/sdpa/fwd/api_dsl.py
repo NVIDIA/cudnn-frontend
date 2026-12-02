@@ -47,7 +47,8 @@ from cudnn.sdpa.fwd.config_sm90 import (
     D128_ROUTE_MAX_L as _D128_ROUTE_MAX_L,
     D512_FLAVOR as _SM90_D512_FLAVOR,
     FLAVORS as _SM90_FLAVORS,
-    FLAVOR_TILES as _SM90_FLAVOR_TILES,
+    MLA_PREFILL_SHAPE as _SM90_MLA_PREFILL_SHAPE,
+    flavor_tiles as _sm90_flavor_tiles,
     SCALE_NEGATIVE as _SM90_SCALE_NEGATIVE,
     SCALE_POSITIVE as _SM90_SCALE_POSITIVE,
     SCALE_ZERO as _SM90_SCALE_ZERO,
@@ -6005,6 +6006,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         declared = _sm90_declared_features(
             thd=self.thd,
             score_max=has_score_max,
+            bias=self.bias_desc is not None,
             sink=self.has_sink,
             window_left=left,
             window_right=right,
@@ -6017,7 +6019,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         pool = tuple(
             flavor
             for flavor in _SM90_FLAVORS
-            if flavor in _SM90_KERNEL_FILES and self.tile_m in (None, _SM90_FLAVOR_TILES[flavor][0]) and self.tile_n in (None, _SM90_FLAVOR_TILES[flavor][1])
+            if flavor in _SM90_KERNEL_FILES
+            and self.tile_m in (None, _sm90_flavor_tiles(flavor, (d_qk, d_v))[0])
+            and self.tile_n in (None, _sm90_flavor_tiles(flavor, (d_qk, d_v))[1])
             # The batch-invariant class is the three-warpgroup body's 64-key tile.
             and (not self.batch_invariant or flavor == _SM90_D512_FLAVOR)
         )
@@ -6027,7 +6031,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             # At (128, 128) the pinned tile names the D128 template, refused with the feature it does not serve. Other
             # head dims keep the D512 body and meet its tile refusal below ("tiles other than 64/64").
             self._not_implemented_error_if(True, f"SM90 SDPA: {_sm90_d128_decline(d_qk, d_v, declared)}")
-        tile_m, tile_n = _SM90_FLAVOR_TILES[self.flavor]
+        tile_m, tile_n = _sm90_flavor_tiles(self.flavor, (d_qk, d_v))
 
         # Well-formed declarations this engine does not serve.
         refusals = (
@@ -6196,7 +6200,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._not_implemented_error_if(max(b * self.split_kv, units) >= 2**31, "SM90 split-KV batch planes and flat grid must fit positive Int32")
         # D128 only, read at call time (the module constants above); causal plans as D128_PERSISTENT_CAUSAL_WALK says.
         persistent, causal_walk = _sm90_d128_persistence(self.flavor, band["causal"])
-        if self.seq_q_lens_present or self.seq_kv_lens_present:
+        native_mla = has_score_max and (d_qk, d_v) == _SM90_MLA_PREFILL_SHAPE and not (self.thd or self.paged or self.batch_invariant) and self.split_kv == 1
+        if native_mla or self.seq_q_lens_present or self.seq_kv_lens_present:
+            # MLA uses one work tile per CTA.
             # Runtime lengths can make any item empty. The dedicated D128
             # persistent loop requires KV work in every item; use its existing
             # one-tile pipeline, which owns and writes empty output rows too.
@@ -6209,7 +6215,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             sched = SCHED_NATURAL
         self.params = Sm90TemplateParams(
             dtype_qkv=DTYPE_BF16 if self.q_desc.dtype == torch.bfloat16 else DTYPE_FP16,
-            head_tile=next(width for width in (128, 256, 512, 576) if max(d_qk, d_v) <= width),
+            head_tile=192 if native_mla else next(width for width in (128, 256, 512, 576) if max(d_qk, d_v) <= width),
             **band,
             thd_varlen=self.thd,
             has_lse=self.lse_desc is not None or self.split_kv > 1,

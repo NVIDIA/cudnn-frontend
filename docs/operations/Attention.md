@@ -525,7 +525,9 @@ next to `stats`, with `O` bitwise unchanged and `stats` within one fp32 rounding
 Unlike the backend's composite softmax, which outputs `stats` alone or the pair alone, these engines serve any combination of the three.
 
 On SM90 the three-warpgroup engine (20540) serves `score_max` with or without `stats` on dense, unsplit,
-unpaged FP16/BF16 graphs, including MLA prefill with `Dqk=192` and `Dv=128`. See
+unpaged FP16/BF16 graphs, including MLA prefill with `Dqk=192` and `Dv=128`.
+For this MLA shape, engine 20541 also serves full and causal attention with `score_max` and optional `stats`.
+It assigns 128 query rows to a CTA and retains the 64-key softmax reduction order. Both engines use the same graph call. See
 `python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`.
 
 #### Limitations

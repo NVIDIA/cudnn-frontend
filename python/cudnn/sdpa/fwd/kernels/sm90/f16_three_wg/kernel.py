@@ -174,10 +174,10 @@ class SM90FusedMultiHeadAttentionForward:
     Q_TILE = TILE_M
     KV_TILE = TILE_N
     QK_TILE = PARAMS.head_tile
-    HEAD_TILE = min(QK_TILE, 512)
+    HEAD_TILE = 128 if QK_TILE == 192 else min(QK_TILE, 512)
     PV_HALF = HEAD_TILE // 2
     # Two probability slots leave room for the additional Q and K slabs.
-    P_STAGES = 2 if QK_TILE > HEAD_TILE else 3
+    P_STAGES = 2 if QK_TILE == 576 else 3
     # setmaxnreg budgets per warpgroup: 128 * (24 + 240 + 240) fits the SM's 65,536.
     REG_BUDGETS = (24, 240, 240)
 
@@ -1658,7 +1658,7 @@ class SM90FusedMultiHeadAttentionForward:
                                 if cutlass.const_expr(self.fold_sink):
                                     if token < work.q_len:
                                         maximum = cute.arch.fmax(maximum, sinks[head_idx])
-                                score_max[work.batch, head_idx, token] = maximum
+                                score_max[cutlass.Int64(work.batch), cutlass.Int64(head_idx), cutlass.Int64(token)] = maximum
                 self.epilogue(bars, work, tma_o_desc, sO, bi_state.o if cutlass.const_expr(self.bi_merge) else output, row_sum_inv_values, local_tid, half=0)
         else:
             prims.setmaxregister(self.REG_BUDGETS[2], prims.SetMaxRegisterAction.INCREASE)
@@ -2214,6 +2214,8 @@ def compile(  # noqa: A001
     if reason is not None:
         raise ValueError(f"prefill_d512_f16_sm90: {reason}")
     d_qk, d_v = int(d_qk), int(d_v)
+    if PARAMS.head_tile == 192 and (d_qk, d_v) != (192, 128):
+        raise ValueError("SM90 192-column storage requires D_QK=192 and D_V=128")
     if max(d_qk, d_v) > PARAMS.head_tile:
         raise ValueError("SM90 declared dimensions exceed the specialized head tile")
     if PARAMS.thd_varlen:

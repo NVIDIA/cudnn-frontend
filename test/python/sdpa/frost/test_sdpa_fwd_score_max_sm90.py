@@ -16,7 +16,7 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason
 ENGINE = 20540
 
 
-def _plan(q, k, v, *, backend=False, stats=False, causal=False, scale, sink=None, lengths=None, pack_gqa=False, bias=None):
+def _plan(q, k, v, *, backend=False, stats=False, causal=False, scale, sink=None, lengths=None, pack_gqa=False, bias=None, engine_id=ENGINE):
     b, h, sq, _ = q.shape
     dtype = cudnn.data_type.BFLOAT16 if q.dtype == torch.bfloat16 else cudnn.data_type.HALF
     fp32 = cudnn.data_type.FLOAT
@@ -59,8 +59,10 @@ def _plan(q, k, v, *, backend=False, stats=False, causal=False, scale, sink=None
     if backend:
         indices = [i for i, plan in enumerate(g.plans) if plan.cpp_index is not None]
     else:
-        indices = [i for i, plan in enumerate(g.plans) if plan.engine_id == ENGINE]
-    assert indices, f"missing {'backend' if backend else ENGINE} plan: {g.plans}"
+        if engine_id == 20541:
+            g.create_execution_plan(engine_id, {cudnn.knob_type.TILE_M: 128, cudnn.knob_type.TILE_N: 64})
+        indices = [i for i, plan in enumerate(g.plans) if plan.engine_id == engine_id]
+    assert indices, f"missing {'backend' if backend else engine_id} plan: {g.plans}"
     if pack_gqa:
         engine, knobs = g.get_engine_and_knobs_at_index(indices[0])
         g.create_execution_plan(engine, {**knobs, cudnn.knob_type.PACK_GQA: 1})
@@ -70,7 +72,11 @@ def _plan(q, k, v, *, backend=False, stats=False, causal=False, scale, sink=None
     g.check_support()
     g.build_plans()
     ws = torch.empty(max(1, g.get_workspace_size()), device=q.device, dtype=torch.uint8)
-    return lambda: g.execute(pack, ws), outputs
+
+    def run(*, score_max=None):
+        g.execute(pack if score_max is None else {**pack, tm: score_max}, ws)
+
+    return run, outputs
 
 
 def _inputs(dtype, *, sq=128, sk=192):
@@ -98,6 +104,45 @@ def test_mla_score_max_matches_backend(dtype, causal):
     torch.testing.assert_close(out["O"], be["O"], rtol=2e-2, atol=8e-3)
     delta = (out["score_max"] - be["score_max"]).abs()
     print(f"{dtype} causal={causal} score_max vs BE: max_abs={delta.max().item():.8g} mean_abs={delta.mean().item():.8g}")
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("scale,causal", [(0.0, True), (-0.125, False), (0.125, True)])
+def test_row_split_mla_matches_three_wg_bitwise(dtype, scale, causal):
+    q, k, v = _inputs(dtype, sq=193, sk=257)
+    # Exercise both warpgroup halves, a partial query tile and one key beyond a four-tile KV walk.
+    options = dict(scale=scale, causal=causal, stats=True)
+    reference, expected = _plan(q, k, v, **options)
+    reference()
+    run, outputs = _plan(q, k, v, engine_id=20541, **options)
+    run()
+    assert_bitwise(outputs, snapshot(expected), "row-split MLA")
+    capture = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(capture):
+        run()
+    k.neg_()
+    reference()
+    for tensor in outputs.values():
+        tensor.fill_(float("nan"))
+    capture.replay()
+    assert_bitwise(outputs, snapshot(expected), "row-split MLA replay after K update")
+
+
+def test_row_split_score_max_rebinds_strides_and_address():
+    q, k, v = _inputs(torch.bfloat16, sq=129, sk=191)
+    run, out = _plan(q, k, v, scale=0.125, engine_id=20541)
+    run()
+    expected = out["score_max"].clone()
+    out["score_max"].fill_(float("nan"))
+    for _ in range(2):
+        storage = torch.full((*q.shape[:3], 2), -1234.0, device=q.device)
+        rebound = storage[..., 1:]
+        run(score_max=rebound)
+        assert_bitwise({"max": rebound}, {"max": expected}, "fresh strided score_max")
+        assert (storage[..., 0] == -1234.0).all()
+    assert out["score_max"].isnan().all()
+    with pytest.raises((ValueError, RuntimeError), match="alias"):
+        run(score_max=rebound[:, :1].expand_as(rebound))
 
 
 @pytest.mark.parametrize("width", [64, 128])

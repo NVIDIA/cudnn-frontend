@@ -4,8 +4,8 @@
 """Kernel-facing configuration for the FROST SM90 SDPA forward templates.
 
 Two templates ship: the dedicated D128 template (``sm90/d128_f16_multi_q/kernel.py``,
-issue #378), a 128 x 128 tile for the exact (128, 128) dense declarations it
-serves, and the D512 body (``sm90/f16_three_wg/kernel.py``, with its native
+issue #378), a 128 x 128 tile at (128, 128) and a 128 x 64 tile for dense (192, 128)
+MLA with score_max, and the D512 body (``sm90/f16_three_wg/kernel.py``, with its native
 128/256/512-column storage and the exact dense D64 body beside it) on a 64 x 64
 tile for every head dim up to 512 and every declared feature. A pinned tile
 names the template; with none pinned ``pick_flavor`` chooses once, from the head
@@ -35,6 +35,7 @@ SCALE_NEGATIVE = -1
 # extents, with zero-filled loads and clipped stores at head tails. Eight elements
 # satisfy the TMA 16-byte global-stride rule for both half types.
 D_TILE = 512
+MLA_PREFILL_SHAPE = (192, 128)
 MLA_DECODE_SHAPE = (576, 512)
 D_ALIGN = 8
 # Sequence tile geometry shared by the native head widths.
@@ -375,7 +376,18 @@ def d128_claim_coords(item: int, q_tiles: int, heads: int) -> tuple[int, int, in
 
 
 def declared_features(
-    *, thd=False, sink=False, window_left=None, window_right=None, lengths=False, pack_gqa=False, paged=False, split_kv=1, bias_fp32=False, score_max=False
+    *,
+    thd=False,
+    sink=False,
+    window_left=None,
+    window_right=None,
+    lengths=False,
+    pack_gqa=False,
+    paged=False,
+    split_kv=1,
+    bias_fp32=False,
+    score_max=False,
+    bias=False,
 ) -> frozenset[str]:
     """The features one declaration names, in the vocabulary of ``NOT_SERVED``.
 
@@ -396,6 +408,7 @@ def declared_features(
         ("lengths", lengths),
         ("pack_gqa", pack_gqa),
         ("bias_fp32", bias_fp32),
+        ("bias", bias),
     )
     return frozenset(feature for feature, on in named if on)
 
@@ -445,6 +458,13 @@ def head_dims_mismatch(
     return None
 
 
+def flavor_tiles(flavor, shape):
+    """Query rows and keys per CTA. MLA keeps the three-WG kernel's 64-key softmax reduction order."""
+    if flavor == D128_FLAVOR and shape == MLA_PREFILL_SHAPE:
+        return (128, TILE_N)
+    return FLAVOR_TILES[flavor]
+
+
 def pick_flavor(d_qk: int, d_v: int, flavors: tuple[tuple[int, int], ...] = (D512_FLAVOR,), declared: frozenset[str] = frozenset()) -> tuple[int, int]:
     """The template that serves a ``(d_qk, d_v)`` declaration naming ``declared``, among ``flavors``.
 
@@ -457,6 +477,8 @@ def pick_flavor(d_qk: int, d_v: int, flavors: tuple[tuple[int, int], ...] = (D51
     SM100 line); the default pool is D512 alone, so every declaration selects D512.
     ``declared`` is ``declared_features`` of the declaration.
     """
+    if (d_qk, d_v) == MLA_PREFILL_SHAPE and D128_FLAVOR in flavors and declared == {"score_max"}:
+        return D128_FLAVOR
     for flavor in FLAVORS:
         if flavor == D512_FLAVOR or flavor not in flavors or declared & NOT_SERVED.get(flavor, {}).keys():
             continue
@@ -470,6 +492,8 @@ def d128_decline(d_qk: int, d_v: int, declared: frozenset[str] = frozenset()) ->
     declaration naming ``declared``, or None: the refusal a pinned 128 tile meets where
     ``pick_flavor`` keeps the declaration on the D512 body. The head dims first (exactly
     (128, 128), ``FLAVOR_FLOORS``), then the first ``NOT_SERVED`` feature in table order."""
+    if (d_qk, d_v) == MLA_PREFILL_SHAPE:
+        return None if declared == {"score_max"} else "SM90 row-split MLA requires dense score_max without bias, lengths, sinks, packing, split KV or a window"
     if pick_flavor(d_qk, d_v, FLAVORS) != D128_FLAVOR:
         return f"SM90's 128 x 128 tile (the D128 template) serves exact (128, 128) head dims; graph has D_QK={d_qk}/D_V={d_v}"
     for feature, label in D128_NOT_SERVED.items():
@@ -505,6 +529,7 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
         pack_gqa=pack_gqa,
         paged=facts.has_paged_kv,
         split_kv=split_kv,
+        bias=facts.has_bias,
         bias_fp32=bool(facts.has_bias and facts.bias_t is not None and facts.bias_t.get_data_type() == cudnn.data_type.FLOAT),
     )
     why = d128_decline(facts.d_qk, facts.d_v, declared)
@@ -688,6 +713,10 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             split_kv=params.split_kv,
             bias_fp32=params.bias_fp32,
         )
+        if params.head_tile == MLA_PREFILL_SHAPE[0]:
+            if declared != {"score_max"} or params.has_bias or params.persistent:
+                raise ValueError("SM90 row-split MLA requires dense score_max without bias or persistence")
+            declared = declared - {"score_max"}
         if params.persistent and (params.seq_q_lens_present or params.seq_kv_lens_present):
             raise ValueError("SM90 D128 per-batch lengths require one work tile per CTA")
         for feature, label in D128_NOT_SERVED.items():
@@ -730,8 +759,10 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError("SM90 paged KV requires device KV lengths")
         if params.thd_origins is not None and (params.thd_origins[1] is not None or params.thd_origins[2] is not None):
             raise ValueError("SM90 paged K/V origins are described by the page tables, not THD offsets")
-    if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512, 576):
-        raise ValueError("SM90 head_tile must be 128, 256, 512 or 576")
+    if type(params.head_tile) is not int or params.head_tile not in (128, 192, 256, 512, 576):
+        raise ValueError("SM90 head_tile must be 128, 192, 256, 512 or 576")
+    if params.head_tile == MLA_PREFILL_SHAPE[0] and not params.has_score_max:
+        raise ValueError("SM90 native D192/V128 requires score_max")
     if params.head_tile == 576 and (flavor != D512_FLAVOR or params.page_size != 64 or params.thd_varlen):
         raise ValueError("SM90 D576 requires dense Q and the page-64 three-warpgroup kernel")
     if params.bias_fp32 and not params.has_bias:

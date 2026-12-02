@@ -782,15 +782,10 @@ CAUSAL_EXCLUDE_OWN_BLOCK_SIZES = frozenset({32})
 
 
 def _sm90_d128_tile_mismatch(facts: "ga.SdpaGraphFacts", knobs: "SdpaFwdKnobs") -> Optional[str]:
-    """Why the SM90 row's 128 x 128 tile, the dedicated D128 template (#378), cannot run this graph and knob set, or None.
+    """Check the dedicated body's query/key tile against the head shape and its graph features."""
+    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, flavor_tiles, d128_graph_decline
 
-    A tile of 128 on either axis names that template, so the other axis must be 128 or unset; then the graph's own
-    refusal with the knobs' split and packing (config_sm90.d128_graph_decline: config_sm90.d128_decline's exact
-    (128, 128) head dims and nothing in config_sm90.D128_NOT_SERVED, then the row's S_q == 1 and unpadded bottom-right
-    S_q > S_kv declines)."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, FLAVOR_TILES, d128_graph_decline
-
-    tile_m, tile_n = FLAVOR_TILES[D128_FLAVOR]
+    tile_m, tile_n = flavor_tiles(D128_FLAVOR, (facts.d_qk, facts.d_v))
     if knobs.tile_m not in (None, tile_m) or knobs.tile_n not in (None, tile_n):
         return f"SM90's D128 template runs a {tile_m} x {tile_n} tile; requested tile_m={knobs.tile_m}/tile_n={knobs.tile_n}"
     return d128_graph_decline(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
@@ -6061,10 +6056,10 @@ def _sm90_spec() -> EngineSpec:
     D128 template (#378), beside the D512 body's 64 x 64: mismatch() declines that tile for what the template does not
     serve (_sm90_d128_tile_mismatch, config_sm90.d128_decline), so those graphs keep the D512 body. The D128 tile comes
     from the config_sm90 constants the adapter reads (rule 8b')."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D_ALIGN, D_TILE, MLA_DECODE_SHAPE, FLAVOR_TILES, TILE_M, TILE_N
+    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D_ALIGN, D_TILE, MLA_DECODE_SHAPE, MLA_PREFILL_SHAPE, FLAVOR_TILES, TILE_M, TILE_N
 
     d128_tile_m, d128_tile_n = FLAVOR_TILES[D128_FLAVOR]
-    packed_split_shapes = frozenset({(128, 128), (256, 256), (D_TILE, D_TILE), MLA_DECODE_SHAPE})
+    packed_split_shapes = frozenset({(128, 128), MLA_PREFILL_SHAPE, (256, 256), (D_TILE, D_TILE), MLA_DECODE_SHAPE})
     return EngineSpec(
         name="sdpa_fwd_prefill_sm90",
         capabilities=Capabilities(
@@ -6078,7 +6073,14 @@ def _sm90_spec() -> EngineSpec:
             # tile that covers it. Keep padding bounded on both axes; direct
             # adapters retain their wider eight-aligned envelope. Exact D64
             # keeps its separate dense body and feature bounds.
-            d_envelope_floors=(((64, 64), 63), ((128, 128), 63), ((256, 256), 127), ((D_TILE, D_TILE), 256), (MLA_DECODE_SHAPE, D_TILE)),
+            d_envelope_floors=(
+                ((64, 64), 63),
+                ((128, 128), 63),
+                (MLA_PREFILL_SHAPE, MLA_PREFILL_SHAPE[0]),
+                ((256, 256), 127),
+                ((D_TILE, D_TILE), 256),
+                (MLA_DECODE_SHAPE, D_TILE),
+            ),
             d_pad_multiple=D_ALIGN,
             dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
             causal=True,
@@ -6104,7 +6106,7 @@ def _sm90_spec() -> EngineSpec:
             # instead; a knob of 128 on either axis is judged by _sm90_d128_tile_mismatch.
             tile_ms=frozenset({TILE_M}),
             tile_ns=frozenset({TILE_N}),
-            tile_ms_by_d_shape=((D128_FLAVOR, frozenset({TILE_M, d128_tile_m})),),
+            tile_ms_by_d_shape=tuple((shape, frozenset({TILE_M, d128_tile_m})) for shape in (D128_FLAVOR, MLA_PREFILL_SHAPE)),
             tile_ns_by_d_shape=((D128_FLAVOR, frozenset({TILE_N, d128_tile_n})),),
             cgas=frozenset({1}),
             pack_gqas=frozenset({False, True}),
@@ -6125,13 +6127,15 @@ def _sm90_specs():
     from .kernels.sm90.f16_three_wg.host import lower as three_wg_lower
     from .kernels.sm90.d128_f16_multi_q.host import lower as d128_lower
 
+    from cudnn.sdpa.fwd.config_sm90 import MLA_PREFILL_SHAPE, TILE_N
+
     legacy = _sm90_spec().capabilities
     specs = []
     for owner, lower in ((_sm90_d64_owner, native_lower), (_sm90_three_wg_owner, three_wg_lower), (_sm90_d128_owner, d128_lower)):
         capabilities = replace(
             legacy,
             implementation=owner.NAME,
-            score_max=owner is _sm90_three_wg_owner,
+            score_max=owner is not _sm90_d64_owner,
             delegated_exact=frozenset(),
             tile_ms_by_d_shape=(),
             tile_ns_by_d_shape=(),
@@ -6143,11 +6147,13 @@ def _sm90_specs():
             tile = dim
             capabilities = replace(
                 capabilities,
-                d_shapes=frozenset({(dim, dim)}),
+                d_shapes=frozenset({(128, 128), MLA_PREFILL_SHAPE}) if owner is _sm90_d128_owner else frozenset({(dim, dim)}),
+                score_stats_d_shapes=frozenset({MLA_PREFILL_SHAPE}) if owner is _sm90_d128_owner else None,
                 d_pad_multiple=0,
                 d_envelope_floors=(),
                 tile_ms=frozenset({tile}),
                 tile_ns=frozenset({tile}),
+                tile_ns_by_d_shape=((MLA_PREFILL_SHAPE, frozenset({TILE_N})),) if owner is _sm90_d128_owner else (),
                 pack_gqa_partial_d_shapes=None,
                 pack_gqas=frozenset({False}),
                 split_kv_supported=False,
