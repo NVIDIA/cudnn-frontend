@@ -116,7 +116,7 @@ def test_deterministic_request_takes_the_pair(monkeypatch, cc):
     "kw,needle",
     [
         (dict(d=256), "serves D in [64, 128]"),
-        (dict(cc=(11, 0)), "requires SM100-107"),
+        (dict(cc=(11, 0)), "requires SM100"),
         (dict(cc=(12, 0)), "requires SM100"),
         (dict(hkv=3), "GQA"),
         (dict(left_bound=64), "sliding window at d64 only"),
