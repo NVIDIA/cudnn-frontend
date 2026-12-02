@@ -299,8 +299,9 @@ class RejectTorch:
 sys.meta_path.insert(0, RejectTorch())
 import jax
 import jax.numpy as jnp
+from cudnn import ops
 from cudnn.ops import layer_norm_forward_jax, rms_norm_forward_jax
-target = next(device for device in jax.local_devices() if device.platform == "gpu" and str(getattr(device, "compute_capability", "")) in ("10.0", "10.3"))
+target = next(device for device in jax.local_devices() if device.platform == "gpu" and str(getattr(device, "compute_capability", "")) in ("9.0", "10.0", "10.3", "10.7"))
 with jax.default_device(target):
     for rows, cols in ((3, 31), (2, 16384)):
         x = jnp.arange(rows * cols, dtype=jnp.float32).reshape(rows, cols) / (rows * cols)
@@ -310,6 +311,19 @@ with jax.default_device(target):
             run = jax.jit(jax.value_and_grad(lambda args: jnp.square(op(*args)[0]).sum()))
             value, gradients = jax.block_until_ready(run(args))
             assert jnp.isfinite(value) and all(jnp.all(jnp.isfinite(g)) for g in gradients)
+    x = jnp.arange(2 * 6 * 17, dtype=jnp.float32).reshape(2, 6, 17) / 204
+    args = (x, jnp.ones(6), jnp.zeros(6))
+    for op in (lambda x, w, b: ops.group_norm_forward_jax(x, 2, w, b), ops.instance_norm_forward_jax, ops.batch_norm_forward_jax):
+        value, gradients = jax.block_until_ready(jax.jit(jax.value_and_grad(lambda args: jnp.square(op(*args)[0]).sum()))(args))
+        assert jnp.isfinite(value) and all(jnp.all(jnp.isfinite(g)) for g in gradients)
+    adaptive = lambda args: layer_norm_forward_jax(*args, adaptive=True, zero_centered_gamma=True)[0]
+    args = (x, jnp.ones((2, 17)), jnp.zeros((2, 17)))
+    value, gradients = jax.block_until_ready(jax.jit(jax.value_and_grad(lambda args: jnp.square(adaptive(args)).sum()))(args))
+    assert jnp.isfinite(value) and all(jnp.all(jnp.isfinite(g)) for g in gradients)
+    if str(target.compute_capability) != "9.0":
+        x = jnp.ones((2, 1024), jnp.float32)
+        y, = jax.jit(lambda x: rms_norm_forward_jax(x, batch_invariant=True))(x)
+        assert jnp.all(jnp.isfinite(y))
 assert "torch" not in sys.modules
 """
     subprocess.run(
