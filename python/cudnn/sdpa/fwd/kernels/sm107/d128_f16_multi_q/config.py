@@ -187,20 +187,13 @@ class CfgD64(CfgD128):
     TILE_O: int = 64
 
 
-@dataclass(frozen=True)
-class CfgD192(CfgD128):
-    """d_qk = 192, d_v = 128. Same pipeline as d128; Q/K swizzle drops to 64 B at
-    FP8 because TILE_K * 1 = 192 is not a multiple of 128."""
-
-
 def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, tile_o: int, mxfp8: bool):
     if (int(getattr(params, "n_chunk", 0)) > 0) != False:
         raise ValueError("d128_f16_multi_q: n_chunk selects the other work-item implementation")
-    # Per-tensor FP8 D64/D128/D192, half D64/D128/D192 and MXFP8 D128 share FP32 split partials.
     if mxfp8:
         split_shapes = SM107_MXFP8_SPLIT_SHAPES
     else:
-        split_shapes = SM107_FP8_SPLIT_SHAPES if params.dtype_qkv <= _DTYPE_E5M2 else {(64, 64), (128, 128), (192, 128)}
+        split_shapes = SM107_FP8_SPLIT_SHAPES if params.dtype_qkv <= _DTYPE_E5M2 else {(64, 64), (128, 128)}
     split_wired = (tile_k, tile_o) in split_shapes
     # The block-scaled O epilogue lives in the two d128 kernels (per-tensor fp8 and
     # mxfp8); the d192xd128 siblings share this config family but not the epilogue.
@@ -349,7 +342,7 @@ def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, t
             f"without a bias, PackGQA or the gated epilogue; THD requires non-paged, unsplit D64; got bias_mode={bias_mode}, n_chunk={n_chunk}, TILE_K={tile_k}, "
             f"dtype_qkv={params.dtype_qkv}, pack_gqa={params.pack_gqa}, thd_varlen={params.thd_varlen}, epilogue_gate={params.epilogue_gate}"
         )
-    cls = {192: CfgD192, 128: CfgD128, 64: CfgD64, 32: CfgD32}[tile_k]
+    cls = {128: CfgD128, 64: CfgD64, 32: CfgD32}[tile_k]
     if tile_k <= 64:
         # Per-tensor FP8 can issue one Rubin K=64 MMA at the native D64 width.
         # Block-scaled FP8 and D32 retain their existing larger envelope.
@@ -483,15 +476,3 @@ def make_cfg_d64(params: TemplateParams) -> Tuple[CfgD64, TmaIters]:
 
 def make_cfg_d128(params: TemplateParams) -> Tuple[CfgD128, TmaIters]:
     return _make_cfg_d128_family(params, flavor="sm107 d128", tile_k=128, tile_o=128, mxfp8=False)
-
-
-def make_cfg_d192_paged(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
-    """Paged half D192/V128 in the shared native prefill body.
-
-    Two CTAs keep Q/O and both K/V stages within 240 KiB, below the
-    version-0 descriptor window. The older nonpaged D192 body cannot read
-    page tables and retains its separate factory and admission boundary.
-    """
-    if not params.paged_kv or params.cta_mma != 2 or (params.split_kv or 1) != 1:
-        raise ValueError("sm107 d192xd128 paged: requires paged KV, two CTAs and no split")
-    return _make_cfg_d128_family(params, flavor="sm107 d192xd128 paged", tile_k=192, tile_o=128, mxfp8=False)

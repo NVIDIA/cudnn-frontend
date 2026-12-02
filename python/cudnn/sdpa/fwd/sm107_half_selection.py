@@ -80,7 +80,7 @@ def select_sm107_half_geometry(facts, knobs, *, flavor, packed_split, thd_decode
     def single_q():
         return shared.Geometry(shared.SINGLE_Q, d)
 
-    if d == 192 and facts.has_paged_kv:
+    if d == 192 and facts.has_paged_kv and split == 1:
         return small.explicit_geometry(small.MULTI_Q, facts, resolved, d_flavor=d)
     # Uniform D64 uses the shared body for either THD split cache, dense
     # split, and short dense unsplit Q. N64 and native mixed-KV stay native.
