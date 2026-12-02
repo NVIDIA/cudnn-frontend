@@ -290,9 +290,12 @@ class SdpaFwdKnobs:
     # partials there, in the separate reduction pass's own order, instead of a second launch. None and False are the
     # two-launch form. Meaningful with split_kv > 1 only; a row that cannot run it for the plan declines the request.
     cluster_reduce: Optional[bool] = None
+    # Batch-invariant rows only: run each absolute KV chunk in its own CTA and fold them with the ordered fixup (True), or
+    # fold every chunk in the row's CTA (None / False). The same bits either way; split_kv then is the chunk count.
+    kv_chunk_split: Optional[bool] = None
 
     # The 0/1 knobs: a public record carries them as ints, the native field is a bool.
-    _BOOL_KNOBS = ("pack_gqa", "cluster_reduce")
+    _BOOL_KNOBS = ("pack_gqa", "cluster_reduce", "kv_chunk_split")
 
     # field name -> cudnn.knob_type member name (resolved lazily: the compiled
     # module is not importable at class-definition time in every build).
@@ -306,6 +309,7 @@ class SdpaFwdKnobs:
         ("warp_spec_cfg", "WARP_SPEC_CFG"),
         ("swap_ab", "SWAP_AB"),
         ("cluster_reduce", "CLUSTER_K_REDUCE"),
+        ("kv_chunk_split", "KV_CHUNK_SPLIT"),
     )
 
     def to_public(self) -> dict:
@@ -1996,6 +2000,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "this engine serves sdpa() forward graphs only"
     if knobs is not None and not isinstance(knobs, SdpaFwdKnobs):
         return f"knob request is a {type(knobs).__name__}, not SdpaFwdKnobs — wrong operation's vocabulary"
+    if knobs is not None and knobs.kv_chunk_split and not capabilities.batch_invariant:
+        return "KV_CHUNK_SPLIT=1 (one absolute KV chunk per CTA) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
         return "CLUSTER_K_REDUCE=1 (the split-KV partials reduced inside the launch) is a form of the SM100 D256 swap-AB split decode tile; this engine has no such form"
     delegated = (facts.d_qk, facts.d_v)
@@ -6204,8 +6210,7 @@ def _sm90_specs():
     bi = replace(
         three_wg,
         implementation=_sm90_bi_owner.NAME,
-        split_kv_supported=False,
-        split_d_shapes=frozenset(),
+        split_d_shapes=frozenset(shape for shape in three_wg.d_shapes if max(shape) <= 256),
         bias=False,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
