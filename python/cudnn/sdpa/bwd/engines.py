@@ -1774,7 +1774,9 @@ def _sm107_spec() -> EngineSpec:
     the gradients are PACKED ``[1, T, H, D]`` (packed BSHD rows; a padded token
     stride is served as declared), the per-sequence ``seq_len_q/kv`` arrive as
     ``(B,)`` tensors (the backward node has no ``cu_seq_len_*`` port) and a setup
-    launch builds the metadata on device -- no host cumsum.  The dS workspace is
+    launch builds the metadata on device -- no host cumsum.  Each port's bound ragged
+    offsets are its sequences' physical origins (padded THD is served; the lengths still
+    come from ``seq_len_q/kv``).  The dS workspace is
     BLOCKED over packed KV tokens (each sequence owns a 256-row-aligned block, the
     kernel's kv block, so no store needs a skip predicate; q columns uniform at the
     padded q envelope), the kernel reads the packed operands through descriptors
@@ -1831,9 +1833,11 @@ def _sm107_spec() -> EngineSpec:
             # rows (no workspace zero-fill) with per-sequence clipped output descriptors, GQA via per-Q-head partials over the
             # packed kv axis and one dQ launch per head chunk.  Requires the declared totals (the blocked workspace is sized at
             # build time) and packed BSHD rows; the fp8 and MXFP8 rows carry the same leg (the MXFP8 row over packed
-            # per-sequence-tile-padded scale factors).
+            # per-sequence-tile-padded scale factors).  Every port reads its bound ragged offsets (padded THD): the body
+            # addresses each sequence through per-port maps at its own origin.
             thd=True,
             thd_declared_totals=True,
+            thd_ragged_offsets=True,
             decode=False,  # prefill bodies: a 128-row q tile per iteration
             layouts=frozenset({"bshd"}),
             deterministic=True,  # dense only: _sm107_half_mismatch declines a deterministic THD graph
@@ -1853,6 +1857,7 @@ def _sm107_d256_two_by_two_spec() -> EngineSpec:
         partial(lower_dsl_bwd, api_type=_SM107_D256_2X2),
         thd=False,
         thd_declared_totals=False,
+        thd_ragged_offsets=False,
     )
 
 
