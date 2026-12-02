@@ -2669,7 +2669,7 @@ def _sm100_d128_fp8_pair_spec() -> EngineSpec:
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), d=frozenset({128}))
+    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), d=frozenset({128}), sm_hi=_RUBIN[1])
 
 
 def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:

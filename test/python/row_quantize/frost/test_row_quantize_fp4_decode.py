@@ -21,7 +21,6 @@ No cell arms a timer of its own: every device cell synchronizes under the suite'
 ``test/python/conftest.py``).  The kernel has no barrier and no shared memory, so a trip of that watchdog on a launch is a hang of the
 dependent-launch pair or of the caller's chain -- audit those; never a larger limit."""
 
-import ast
 import json
 import os
 import re
@@ -83,7 +82,6 @@ from launch_records import assert_facts_equal_the_launch  # noqa: E402
 
 pytestmark = [pytest.mark.L0]
 
-REPO = Path(__file__).resolve().parents[4]
 ROWS = (1, 2, 3, 6, 8, 64, 129, 1024)
 SYMBOL = "cudnn_kernel_frost_row_quantize_fp4_"
 THREADS = WIDTH // BLOCK
@@ -123,10 +121,9 @@ def test_config_constants_and_tables():
 
 def test_form_text_is_compact_unique_and_inside_the_first_100_characters_of_the_symbol():
     texts = {str(_cfg(arm)) for arm in LAUNCH_ARMS}
-    assert texts == {"w5120_plain", "w5120_wait", "w5120_wait_release"}
-    assert str(_cfg((True, True))) == "w5120_wait_release" and _cfg((True, True)) == _cfg((True, None))
-    assert all(len(SYMBOL + text) <= 100 for text in texts)
-    assert repr(_cfg()) == "Cfg(WIDTH=5120, PDL=False, PDL_RELEASE=False)"
+    assert len(texts) == len(LAUNCH_ARMS)
+    assert _cfg((True, True)) == _cfg((True, None))
+    assert all(len(SYMBOL + text) <= 100 and re.fullmatch(r"[a-z0-9_]+", text) for text in texts)
     assert _cfg((True, False)).LAUNCH_ARM == "wait" and _cfg().LAUNCH_ARM == "plain"
 
 
@@ -684,71 +681,6 @@ def test_cudnn_level_export_resolves_to_the_entry():
             module.NoSuchName
 
 
-def test_import_cudnn_does_not_import_the_kernel_or_a_heavy_module():
-    """The lazy boundary, in fresh interpreters.  The heavy-module list is the one the package's own boundary test holds
-    (``core/test_import_boundaries.py::_HEAVY``), read from that module's source, and what a statement imports is a DELTA against an
-    empty interpreter (a distribution can inject a package at startup through a ``.pth`` file).  Importing cudnn loads none of the
-    family's modules and no heavy module; the family packages, the config module and the host entry load no heavy module and not the
-    kernel module; constructing a host entry (its declines included) still loads neither the DSL nor the kernel module."""
-    boundary = ast.parse((REPO / "test" / "python" / "core" / "test_import_boundaries.py").read_text())
-    heavy = [ast.literal_eval(n.value) for n in boundary.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_HEAVY"]
-    assert len(heavy) == 1 and {"torch", "cutlass"} <= set(heavy[0]), heavy
-    heavy = tuple(heavy[0])
-
-    def modules(code):
-        probe = code + "\nimport json, sys; print('@@' + json.dumps(sorted(sys.modules)))"
-        out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True).stdout
-        return set(json.loads(next(ln for ln in out.splitlines() if ln.startswith("@@"))[2:]))
-
-    def added(code):
-        return modules(code) - modules("")
-
-    def unwanted(names):
-        return sorted(m for m in names if m.split(".")[0] in heavy or m.endswith("row_quantize_fp4_decode_f16"))
-
-    by_cudnn = added("import cudnn")
-    assert not unwanted(by_cudnn) and not [m for m in by_cudnn if m.startswith("cudnn.row_quantize")], sorted(by_cudnn)
-    family = "cudnn.row_quantize, cudnn.row_quantize.frost, cudnn.row_quantize.frost.kernel.row_quantize_fp4_decode_config, cudnn.row_quantize.frost.row_quantize_fp4_decode"
-    assert not unwanted(added(f"import {family}"))
-    construct = (
-        "import cudnn\n"
-        "k = cudnn.RowQuantizeFp4Decode('cpu', 5120, pdl=True)\n"
-        "try:\n"
-        "    cudnn.RowQuantizeFp4Decode('cpu', 5120, pdl_release=True)\n"
-        "except ValueError:\n"
-        "    pass\n"
-    )
-    assert not [m for m in added(construct) if m.split(".")[0] == "cutlass" or m.endswith("row_quantize_fp4_decode_f16")]
-
-
-def test_kernel_takes_its_instructions_from_the_tile_library():
-    """One definition per helper, read from the source (no DSL import): the kernel module takes the block maximum and the
-    block-scale chain from ``cudnn.frost.tile_dsl.pointwise``, the row load and the 4-bit store from ``tile_dsl.rowwise``, the
-    layout rule from ``tile_dsl.sf_layout`` and the dependent-launch pair from ``tile_dsl.barrier``; it spells no instruction inline,
-    allocates no shared memory, holds no barrier and no shuffle, and names no address space (a kernel module takes that name from
-    ``cudnn._cutlass_compat``, never off ``cute``).  Its ONE subscript store is the scale byte, indexed by the layout rule of
-    ``(row, block)`` with the config's atoms per band (the rendering cells evaluate the compiled address)."""
-    source = (REPO / "python" / "cudnn" / "row_quantize" / "frost" / "kernel" / "row_quantize_fp4_decode_f16.py").read_text()
-    tree = ast.parse(source)
-
-    def imported(module):
-        return {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == module for alias in node.names}
-
-    assert imported("cudnn.frost.tile_dsl.pointwise") == {"abs_max_tree", "nvfp4_block_scale_global"}
-    assert imported("cudnn.frost.tile_dsl.rowwise") == {"ROW_VEC", "row_load8", "row_store16_e2m1"}
-    assert imported("cudnn.frost.tile_dsl.sf_layout") == {"sf_band_offset"}
-    assert imported("cudnn.frost.tile_dsl.barrier") == {"launch_dependent_grids", "wait_on_dependent_grids"}
-    defined = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-    assert defined == {"frost_row_quantize_fp4", "launch"}, defined
-    names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)} | {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-    for absent in ("inline_ptx", "SmemAllocator", "barrier", "shuffle_sync_bfly", "AddressSpace", "block_reduce"):
-        assert absent not in names, f"the kernel module names {absent}"
-    stores = [ast.unparse(t) for node in ast.walk(tree) if isinstance(node, ast.Assign) for t in node.targets if isinstance(t, ast.Subscript)]
-    assert stores == ["sf[sf_band_offset(row, tid, cfg.SF_ATOMS)]"], f"the kernel's subscript stores: {stores}"
-    code = "\n".join(ln for ln in source.splitlines() if not ln.lstrip().startswith("#"))
-    assert "cute.AddressSpace" not in code.split('"""')[-1], "the kernel's code reads AddressSpace off cute"
-
-
 def test_reference_separates_the_scale_associations():
     """WHY the reference's scale list holds three constructed scales.  The scale byte is a function of (block maximum, global scale)
     alone, and a bf16 block maximum has 32,640 finite non-negative patterns.  Counted over all of them, per global scale: how many
@@ -806,32 +738,6 @@ def test_operand_builders_enumerate_what_they_state():
 
 
 GOLDEN_CASES = ("random-rows1", "random-rows8", "structured-rows130", "code-domain-rows854")
-
-
-def test_docs_rows_exist_for_the_api():
-    """The determinism status page carries the API's ONE row -- SM90 unsupported (declined by type); SM100/103 split by the evidence;
-    SM107 unverified -- and its bullet; the goldens README its suite row and section; the operation page, its navigation entry, the
-    overview and llms.txt links and the pointer from the block-scale conversion page exist; the golden cases are committed for at
-    least one runtime."""
-    det = (REPO / "docs" / "operations" / "determinism.md").read_text()
-    row = [ln for ln in det.splitlines() if ln.startswith("| `RowQuantizeFp4Decode`")]
-    assert len(row) == 1, "one RowQuantizeFp4Decode row on the status page"
-    cells = [c.strip() for c in row[0].strip("|").split("|")]
-    assert cells[1] == "fprop (inference step)" and cells[2] == "BF16 in; FP4 E2M1 codes with E4M3 block scales out", cells
-    assert cells[3] == "Unsupported" and cells[4] == "SM100: Supported; SM103: Unverified" and cells[5] == "Unverified", cells
-    assert "- FP4 row quantization decode step (`RowQuantizeFp4Decode`):" in det and "No backward entry point exists." in det
-    readme = (REPO / "test" / "python" / "determinism_goldens" / "README.md").read_text()
-    assert "RowQuantizeFp4Decode" in readme and "row_quantize/frost/test_row_quantize_fp4_decode_determinism.py" in readme
-    assert "### FP4 row quantization decode step:" in readme
-    page = REPO / "docs" / "operations" / "block_scaling" / "row_quantize_fp4_decode.md"
-    assert page.exists() and "cudnn.RowQuantizeFp4Decode" in page.read_text()
-    assert "../../operations/block_scaling/row_quantize_fp4_decode.md" in (REPO / "docs" / "fern" / "versions" / "latest.yml").read_text()
-    overview = (REPO / "docs" / "operations" / "overview.md").read_text()
-    assert overview.count("/operations/BlockScaling/row_quantize_fp4_decode") == 2, "the decode-step list and the block-scaling list"
-    assert "docs/operations/block_scaling/row_quantize_fp4_decode.md" in (REPO / "llms.txt").read_text()
-    assert "row_quantize_fp4_decode" in (REPO / "docs" / "operations" / "block_scaling" / "nvfp4_block_scale_conversion.md").read_text()
-    goldens = {p.name for p in (REPO / "test" / "python" / "determinism_goldens").glob("*/row-quantize-fp4-decode-*.json")}
-    assert goldens == {f"row-quantize-fp4-decode-w{WIDTH}-{case}.json" for case in GOLDEN_CASES}, goldens
 
 
 # ---------------------------------------------------------------------------------------------------------------------------

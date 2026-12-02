@@ -4,6 +4,27 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM90 batch-invariant SDPA forward
+
+Engine 20571 (`sdpa_fwd_sm90_bi`, the `BATCH_INVARIANT` numerical note) kept O and FP32 Stats bytewise across every phase,
+layout, batch and plan on H100 80 GB HBM3 (132 SMs, PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0). One token-level
+problem (requests of 1100, 517, 64 and 1 tokens, H_q/H_kv 8/2, bottom-right causal) ran through the public graph API;
+every (request, token) row was compared with the THD full prefill.
+
+| Check | Measured result |
+| --- | --- |
+| Dense padded prefill, THD-Q prefill over paged K/V (page 16, permuted tables, NaN in every unused pool row), chunked THD prefill (cuts at 300, 512, 700), dense-Q paged decode at positions 0, 63, 64, 511, 512, 1023, 1099, THD-Q paged multi-token decode (page 8), THD decode | All rows matched bytewise; FP16 and BF16 at D128, BF16 at D64, D256, D512, and BF16 D128 with sinks and a 200-key left window |
+| Every plan the note offers (PackGQA, scheduler order), a repeat, CUDA Graph replay | Matched bytewise |
+| Permuted (3, 0, 2, 1), isolated (1), duplicated (0, 0, 2) and mixed (2, 1, 1, 3, 0) batches | Matched bytewise |
+| FP64 reference | max abs O error below 2e-2 (BF16) / 4e-3 (FP16), Stats below 1e-4 |
+| Note dispatch and timing | Only engine 20571 offered; the note before planning, after the heuristics or after a non-BI plan was built and run selects the same plan and the same bytes (the built non-BI plan is invalidated); a negative `attn_scale` or an additive bias raises `cudnnGraphNotSupportedError` before or after a non-BI plan was built, never running a non-BI plan |
+
+From `test/python`, the following passed all 11 cases (7 L0, 4 L1).
+
+```bash
+pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi_sm90.py
+```
+
 ### SM90 paged MLA decode forward
 
 Engine 20540 produced repeatable, batch-invariant O and FP32 Stats on H100 80 GB HBM3
@@ -98,6 +119,20 @@ Run from `test/python`:
 ```sh
 CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invariant/goldens" \
     python -m pytest -n0 -q -rs norm/batch_invariant/
+```
+
+### MXFP8 batch-invariant split-K (2026-12-01)
+
+On SM100 (P2021) and SM107 with cuDNN 9.29.0 and CuTe DSL 4.8.1, both cases passed
+for MXFP8 to BF16 at M=257, N=128 and K=4096 or 8192. The `batch_invariant_gemm` plan
+used a 128×64 single-block MMA tile with two or four K chunks, respectively.
+For each shape, eight in-cluster launches and eight workspace-split launches
+produced identical output bytes with the same K-chunk reduction order.
+
+Run the comparison from `test/python` with the checkout installed.
+
+```sh
+python -m pytest -n0 -q gemm/batch_invariant/test_quantized_matmul.py::test_quantized_cluster_split_matches_workspace
 ```
 
 ### Quantized batch-invariant matmul (2026-11-24)
@@ -10619,6 +10654,39 @@ CUDA_HOME=/usr/local/cuda-12.8 CUBLAS_WORKSPACE_CONFIG=:4096:8 \
 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 python -m pytest linear_attention/hopper/test_kda_summary_sm90.py \
   linear_attention/hopper/test_kda_sm90_cuda.py -m L0 -q -s
+```
+
+### SM90 THD-Q paged forward — 2026-11-30
+
+`sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py` adds five L0 cases
+for the three-WG engine with ragged (THD) queries over paged K/V: FP16 D128
+unpacked page 16, BF16 D128 packed page 64, FP16 D128 packed split 7, BF16
+D256 packed split 3 at page 8, and BF16 D64 packed split 16. Every case uses
+bottom-right causal with a left window of 700, per-head sinks, an empty
+sequence, a one-key sequence and a 1000-key cache that crosses split spans.
+Each run compares O and Stats with an independent FP64 reference, then checks
+raw bytes for fixed-input replay under concurrent work, the sequence alone vs
+packed, reordered and duplicated (up to 81 sequences), a changed neighbour,
+untouched packed capacity tails and unmodified inputs.
+
+Five golden records under `6521230c64ce3d35` were recorded into a new
+directory, inspected (O and Stats of the 42 live tokens), copied, and
+checked by a strict run with recording unset.
+
+H100 NVL cc9.0, driver 595.71.05, Torch 2.14.1+cu130, cuDNN 9.28.0.38,
+DSL 4.8.0: the strict run passed 5 of 5 L0 cases, zero failures or skips.
+The graph suite `test_sdpa_fwd_paged_thd_sm90.py` (physical Q/O/Stats
+origins, rebinding, CUDA Graph replay under `set_sync_debug_mode("error")`)
+passed 10 of 10 L0+L1 cases. Memcheck (API-error reporting off: the only
+reports were a host `cudaVersion` probe above the 13.2 driver), racecheck
+and synccheck each reported zero errors on five standalone cases, filtered to
+`kns=three_wg`. Batch invariance across split counts or packing choices is
+not claimed.
+
+```bash
+LD_LIBRARY_PATH=<cudnn 9.28.0.38 lib>:$LD_LIBRARY_PATH CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+python -m pytest sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py -m L0 -q -rs
 ```
 
 ## Paged per-tensor FP8 D64/D128/D256 forward — SM107 and SM120, 2026-11-30 (UTC)
