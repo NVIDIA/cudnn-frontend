@@ -198,7 +198,9 @@ def test_recommend_split_leads_and_respects_structure():
 @pytest.mark.L0
 def test_recommend_every_set_is_admissible():
     facts = _facts()
-    for p in recommend("A", facts, _OFFERED):
+    plans = recommend("A", facts, _OFFERED)
+    assert plans, "an ordinary D128 graph gets at least one plan"
+    for p in plans:
         spec = next(s for s in engines.ENGINE_SPECS if _OFFERED.get(s.name) == p.engine_id)
         assert engines.mismatch(spec.capabilities, facts, p.knobs) is None
 
