@@ -1,8 +1,8 @@
-# LayerNorm and RMSNorm in JAX
+# Normalization in JAX
 
 `cudnn.ops.layer_norm_forward_jax` and `cudnn.ops.rms_norm_forward_jax`
 return `(y,)`, a one-element tuple containing the normalized JAX array. They
-use the existing SM100/SM103 CuTeDSL normalization kernels and support eager calls,
+use the existing CuTeDSL normalization kernels and support eager calls,
 `jax.jit`, and first-order reverse-mode
 differentiation through `jax.grad` and `jax.vjp`. PyTorch is not required.
 
@@ -11,8 +11,15 @@ These APIs are experimental.
 ## Signatures and semantics
 
 ```python
-layer_norm_forward_jax(x, weight=None, bias=None, *, normalized_shape=None, eps=1e-5)
-rms_norm_forward_jax(x, weight=None, *, normalized_shape=None, eps=1e-5)
+layer_norm_forward_jax(x, weight=None, bias=None, *, normalized_shape=None, eps=1e-5,
+                       adaptive=False, zero_centered_gamma=False)
+rms_norm_forward_jax(x, weight=None, *, normalized_shape=None, eps=1e-5,
+                     adaptive=False, zero_centered_gamma=False, batch_invariant=False)
+group_norm_forward_jax(x, num_groups, weight=None, bias=None, *, eps=1e-5)
+instance_norm_forward_jax(x, weight=None, bias=None, *, eps=1e-5,
+                          adaptive=False, zero_centered_gamma=False)
+batch_norm_forward_jax(x, weight=None, bias=None, *, running_mean=None,
+                       running_var=None, training=True, momentum=0.1, eps=1e-5)
 ```
 
 Both functions normalize over the trailing dimensions specified by
@@ -32,7 +39,7 @@ LayerNorm accepts weight and bias independently; omitted weight means one and
 omitted bias means zero. RMSNorm has no bias argument.
 
 The returned array `y` has the same shape and dtype as `x`. Statistics and
-scratch remain internal; neither function returns or mutates them. The native backward
+scratch remain internal; LayerNorm/RMSNorm do not return or mutate them. The native backward
 accumulates parameter gradients in FP32; the VJP casts each gradient to its
 primal parameter's dtype. Input gradients also match the input dtype.
 The backward implementation is private and is invoked by JAX's reverse-mode
@@ -53,9 +60,9 @@ Install the frontend and a CUDA-enabled JAX build (>=0.9.1). The frontend alread
 on CuTeDSL; these kernels require a build at least version 4.7.1 that provides
 `cutlass.experimental.primitives`. No additional frontend dependency is introduced.
 
-Place inputs on one SM100 or SM103 GPU per invocation. Independent local calls are allowed
+Place inputs on one SM90, SM100, SM103, or SM107 GPU per invocation. Independent local calls are allowed
 in multi-process JAX programs; process count and other visible devices do not
-restrict eligibility. Compilation targets `sm_100a` or `sm_103a` according to the input
+restrict eligibility. Compilation targets the matching `sm_90a`, `sm_100a`, `sm_103a`, or `sm_107a` according to the input
 device or, during tracing, JAX's default device; launch tuning uses the same device.
 Use `jax.default_device` to select the intended GPU for tracing and new arrays
 when the system default is another architecture. Existing committed arrays retain their placement and must already
@@ -106,8 +113,8 @@ with jax.default_device(target):
 
 | Feature | Supported contract |
 |---|---|
-| GPU | One SM100 or SM103 GPU per invocation; no frontend restriction on process count or other visible devices |
-| Operations | LayerNorm and RMSNorm |
+| GPU | One SM90, SM100, SM103, or SM107 GPU per invocation; no frontend restriction on process count or other visible devices |
+| Operations | LayerNorm, RMSNorm, GroupNorm, InstanceNorm, BatchNorm training/inference |
 | Input and affine dtypes | BF16, FP16, FP32; matching dtypes |
 | Normalization axes | Positive static trailing dimensions; exact shape match |
 | Tensor size | Fewer than 2^31 elements (native signed 32-bit indexing) |
@@ -116,9 +123,49 @@ with jax.default_device(target):
 | Execution | Eager and `jax.jit`; XLA-managed outputs and execution stream |
 | Differentiation | First-order reverse mode for `x` and supplied affine parameters |
 
-GroupNorm, InstanceNorm, BatchNorm, fused normalization operations, JVP,
-higher derivatives, `vmap`, and distributed sharding are outside this API's
-qualified scope. The functions do not expose a cuDNN graph-planning interface.
+Fused normalization operations, JVP, higher derivatives, `vmap`, and distributed sharding remain outside this API's qualified scope. The functions do not expose a cuDNN graph-planning interface.
+
+## Spatial normalization and functional state
+
+GroupNorm and InstanceNorm take compact `[N, C, *spatial]` arrays. GroupNorm
+reduces each sample over `C / num_groups` channels and their spatial elements;
+InstanceNorm reduces each sample/channel over its spatial elements. Optional
+weight and bias have shape `[C]` and match the input dtype. Both return `(y,)`
+and support first-order gradients of all supplied operands.
+
+`adaptive=True` on LayerNorm, RMSNorm, or InstanceNorm uses separate affine
+parameters per sample. LayerNorm/RMSNorm parameters have shape
+`[N, *normalized_shape]`; InstanceNorm parameters have shape `[N, C]`.
+Adaptive normalization requires a weight. `zero_centered_gamma=True` uses
+`1 + weight`, rounded to the weight dtype before normalization's affine
+multiply. It requires a weight and can be combined with adaptive affine.
+These extended affine modes also accept FP32 affine operands for FP16/BF16 input.
+
+`batch_invariant=True` on RMSNorm selects the native batch-invariant forward
+kernel on SM100/SM103/SM107. It requires ordinary shared affine parameters.
+The guarantee applies to forward outputs; backward retains the existing
+normalization derivative and parameter-reduction behavior.
+
+BatchNorm returns `(y, new_running_mean, new_running_var)`. Its optional affine
+vectors have shape `[C]` and match the input dtype. Running statistics are
+FP32 `[C]` arrays, supplied together, and are never mutated. Pass returned state
+to the next training call, including inside `jax.lax.scan`.
+
+Training normalizes using population variance over the batch and spatial axes.
+When running statistics are provided, the update is
+`new_mean = (1 - momentum) * running_mean + momentum * batch_mean`; the variance
+update uses the unbiased sample variance. Training requires more than one value
+per channel. Without running state, the two state outputs are `None`.
+Inference (`training=False`) requires running state and returns it unchanged.
+State is stop-gradient; first-order gradients are defined for input, weight,
+and bias in both modes. Epsilon, momentum, training, group counts and affine
+options are static under `jax.jit`.
+
+Native GroupNorm/InstanceNorm backward uses its atomic-free implementation
+where eligible and the native atomic fallback otherwise. Shared affine
+gradients, including adaptive affine reused across multiple rows, are not
+promised to be bitwise repeatable or batch invariant. BatchNorm training is
+inherently batch dependent.
 
 ## Validation
 
@@ -142,3 +189,9 @@ test fixtures:
 ```bash
 python -m pytest test/python/norm/jax/ --confcutdir=test/python/norm/jax -q
 ```
+
+The added spatial/adaptive, BatchNorm state and SM90/SM107 paths have not yet
+been qualified on GPU for this change. The focused reference and byte-replay
+suites are `test_spatial_norm_jax.py` and `test_norm_jax_determinism.py` in the
+same test directory. Unavailable execution is recorded as unverified in the
+[qualification report](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#jax-normalization-family-extension).

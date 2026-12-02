@@ -74,6 +74,9 @@ arbitrary user callbacks.
 
 | API | Direction | Datatype | SM90 (Hopper) | SM100/103 | SM107 (Rubin) |
 | --- | --- | --- | --- | --- | --- |
+| JAX GroupNorm, InstanceNorm, adaptive/zero-centered LayerNorm and RMSNorm | fprop / first-order bprop | BF16, FP16, FP32 | Unverified | Unverified; atomic affine-gradient fallback is not guaranteed | Unverified |
+| `cudnn.ops.batch_norm_forward_jax` | training/inference fprop / first-order bprop | BF16, FP16, FP32; FP32 running state | Unverified; training is batch dependent | Unverified; training is batch dependent | Unverified; training is batch dependent |
+| `cudnn.ops.rms_norm_forward_jax`, `batch_invariant=True` | fprop | BF16, FP16, FP32 | Unsupported | Unverified | Unverified |
 | `pygraph.matmul` with numerical note `BATCH_INVARIANT`, optional column bias | fprop | BF16 inputs and output, FP32 accumulation | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
 | Scaled `pygraph.matmul` with numerical note `BATCH_INVARIANT` | fprop | Per-tensor E4M3/E5M2, groupwise E4M3, MXFP8, NVFP4, MXFP4, MXFP8 × MXFP4. FP16/BF16 output. [MXFP8 split-K coverage](../../test/python/determinism_goldens/README.md#mxfp8-batch-invariant-split-k-2026-12-01) | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
 | `pygraph.rmsnorm` with numerical note `BATCH_INVARIANT`, over packed or strided rows ([layouts](/operations/Normalizations#batch-invariant-forward), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#batch-invariant-forward)) | fprop | FP32, FP16 or BF16 input, scale and output; FP32 arithmetic and inverse RMS | Unsupported | Supported on SM100 and SM103 for the tested configurations | Supported for the tested configurations |

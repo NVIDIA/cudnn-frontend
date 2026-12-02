@@ -300,6 +300,8 @@ traces each retain their own launch arguments.
 
 JAX: tracers do not reveal buffer placement. A default device may supply tuning properties only if launch and scratch sizes stay valid on every supported execution device. Pin the compiler architecture and query shared-memory limits for the build device; unrelated GPUs must not affect eligibility. Cache launchers by full configuration including device. Tests use `jax.default_device` without hiding other GPUs and reuse jitted functions on non-default devices with changed inputs and gradients (`test/python/norm/jax/test_norm_jax.py`).
 
+JAX aliased outputs retain their input ABI slots; the bridge must restore output order even when no output needs initialization. Use `cudnn._jax.call` and test that non-donated inputs retain their bytes (`core/jax/test_call_jax.py::test_explicit_alias_without_initialized_output`, BatchNorm running-state tests).
+
 ## Adding a new frontend-only API — required checklist
 
 1. Kernel package under the closest existing family (layout above).

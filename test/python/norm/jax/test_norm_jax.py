@@ -184,7 +184,7 @@ def test_rejects_cpu_arrays(kind):
 
 @pytest.mark.parametrize("kind", ["layer", "rms"])
 def test_rejects_unsupported_gpu(kind, monkeypatch):
-    monkeypatch.setattr("cudnn.frost.device.compute_capability", lambda device: (9, 0))
+    monkeypatch.setattr("cudnn.frost.device.compute_capability", lambda device: (8, 0))
     x = jnp.ones((2, 8), jnp.float32)
     with pytest.raises(NotImplementedError, match="SM100"):
         invoke(kind, (x, None, None))

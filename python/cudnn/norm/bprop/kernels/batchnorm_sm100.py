@@ -39,6 +39,7 @@ def _bn_bwd_kernel(
     S: cutlass.Int32,
     bt: cutlass.Constexpr,
     has_beta: cutlass.Constexpr,
+    training: cutlass.Constexpr = True,
 ) -> None:
     tid, _, _ = cute.arch.thread_idx()
     c, _, _ = cute.arch.block_idx()
@@ -81,7 +82,10 @@ def _bn_bwd_kernel(
         x = mX[n, c, s].to(cutlass.Float32)
         dy = mDY[n, c, s].to(cutlass.Float32)
         xhat = (x - mean) * rstd
-        dx = g * rstd * (dy - a - xhat * b)
+        if cutlass.const_expr(training):
+            dx = g * rstd * (dy - a - xhat * b)
+        else:
+            dx = g * rstd * dy
         mDX[n, c, s] = dx.to(mDX.element_type)
         i = i + bt
 
@@ -105,6 +109,7 @@ def _bn_bwd_host(
     bt: cutlass.Constexpr,
     has_beta: cutlass.Constexpr,
     stream: cuda.CUstream,
+    training: cutlass.Constexpr = True,
 ) -> None:
     _bn_bwd_kernel(
         mDY,
@@ -119,6 +124,7 @@ def _bn_bwd_host(
         S,
         bt,
         has_beta,
+        training,
     ).launch(stream=stream, grid=(C, 1, 1), block=(bt, 1, 1))
 
 

@@ -84,6 +84,9 @@ def _bn_fwd_kernel(
         mean = mRunMean[c].to(cutlass.Float32)
         var = mRunVar[c].to(cutlass.Float32)
         rstd = cute.math.rsqrt(var + eps)
+        if tid == 0:
+            mSavedMean[c] = mean
+            mSavedRstd[c] = rstd
 
     g = mGamma[c].to(cutlass.Float32)
     b = mBeta[c].to(cutlass.Float32) if cutlass.const_expr(has_beta) else cutlass.Float32(0.0)

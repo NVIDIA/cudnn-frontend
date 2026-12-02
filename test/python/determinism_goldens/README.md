@@ -4,6 +4,40 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+
+### JAX normalization family extension
+
+New source coverage is in `norm/jax/test_spatial_norm_jax.py` and
+`norm/jax/test_norm_jax_determinism.py`, alongside the existing LayerNorm/RMSNorm
+suite. New APIs cover GroupNorm/InstanceNorm, adaptive and zero-centered affine,
+BatchNorm training/inference with functional running state, and the native
+batch-invariant RMSNorm forward. Input and affine gradients retain primal dtypes;
+BatchNorm running state is FP32 and stop-gradient.
+
+- Numerical references cover BF16, FP16 and FP32 outputs and every input/affine
+  gradient, with changed-input execution and running-state preservation.
+- Replay covers forward and all gradients for eligible atomic-free spatial
+  kernels, one-writer adaptive affine, and fixed-shape BatchNorm. Sample isolation
+  covers spatial outputs/dX and per-sample adaptive affine gradients. The general
+  atomic affine fallback is not guaranteed repeatable; shared affine reductions
+  are not batch invariant. BatchNorm training is batch dependent by definition.
+- The RMSNorm batch-invariance flag qualifies forward only. Its backward uses
+  the existing derivative and does not inherit the forward byte guarantee.
+- GPU executions: **not run**. SM90, SM100, SM103 and SM107 remain unverified for
+  the new paths. No goldens have been recorded.
+
+Pending command, from `test/python` on each target GPU:
+
+```bash
+python -c 'import cudnn; print(cudnn.__file__)'
+python -m pytest core/jax/test_call_jax.py norm/jax --confcutdir=norm/jax -m L0 -q -rs
+```
+
+The two-GPU tests retain their hardware requirement; a skip is not a pass.
+Existing graph affine and BatchNorm suites also need targeted regression runs
+because the adapters extend shared native kernel specializations.
+
+
 ### SM107 packed D192/V128 forward
 
 The dedicated D192 two-CTA body matches both existing O and Stats fixtures.
