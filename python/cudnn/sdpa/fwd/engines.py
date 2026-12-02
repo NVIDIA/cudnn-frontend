@@ -5538,9 +5538,9 @@ def lower_dsl_prefill(
             and api.split_kv == 1
         )
         or (
-            # The shared SM100 lookahead over Rubin page pools, at D256 and its envelopes (D192/V192).
+            # The SM100 lookahead over page pools (shared on Rubin), at D256 and its envelopes (D192/V192).
             facts.thd
-            and lowering_row_name == "sdpa_fwd_prefill_sm107"
+            and (lowering_row_name == "sdpa_fwd_prefill_sm107" or (lowering_row_name == "sdpa_fwd_prefill_sm100" and facts.device_cc in _THD_ORIGIN_CCS))
             and api.flavor == (256, 256)
             and facts.has_paged_kv
             and not (facts.is_fp8 or facts.is_mxfp8)
@@ -5688,6 +5688,8 @@ def lower_dsl_prefill(
         descale_k=facts.descale_k_t,
         descale_v=facts.descale_v_t,
         scale_o=facts.scale_o_t,
+        descale_s=facts.descale_s_t,
+        scale_s=facts.scale_s_t,
         # The gate tail's G is a REQUIRED bound operand; its virtual O_v and s
         # never are (facts.o_t already points at the mul output).
         gate=facts.epilogue_gate_t,
@@ -5778,6 +5780,8 @@ def lower_dsl_prefill(
                 ("descale_k", binding.descale_k),
                 ("descale_v", binding.descale_v),
                 ("scale_o", binding.scale_o),
+                ("descale_s", binding.descale_s),
+                ("scale_s", binding.scale_s),
                 # Block-scaled O: the SF_O output travels with the quantized operands.
                 ("sf_o", binding.sf_o),
             )
@@ -5967,10 +5971,10 @@ def engine_name(
 def _sm120_fp8_spec() -> EngineSpec:
     """SM120 per-tensor FP8 engine (E4M3/E5M2 in + scalar descales, FP16/BF16/FP8 out).
 
-    P quantization is stateless: a baked 2^4 cast bias preserves fp8 precision
-    and is canceled in the epilogue. Graph Scale_S/Descale_S operands are
-    accepted and ignored; they do not change the mathematical attention gain.
-    Q/K/V descales and Scale_O remain runtime device scalars.
+    P quantization is stateless: a baked 2^8 cast bias preserves fp8 precision
+    and is canceled in the epilogue. Graph Scale_S * Descale_S scales O, as on
+    the backend engines. Q/K/V descales, Scale_O and the S pair remain runtime
+    device scalars.
 
     Same mma.sync architecture as the f16 SM120 cell with the MMA lowered to
     m16n8k32 e4m3; ``descale_q*descale_k`` folds into the softmax scale and

@@ -17,8 +17,8 @@ pytestmark = [requires_dsl]
         pytest.param(128, "bfloat16", "hnd", "token", 2, 1, True, marks=pytest.mark.L0),
         pytest.param((512, 512), "bfloat16", "hnd", "head", None, 1, False, marks=pytest.mark.L0, id="rubin_d512_2x2"),
         pytest.param((512, 512), "float16", "mixed", "token", None, 1, False, marks=pytest.mark.L1, id="rubin_d512_2x2_fp16_mixed"),
-        pytest.param((192, 192), "bfloat16", "hnd", "head", None, 1, False, marks=pytest.mark.L0, id="rubin_d192x192_lookahead"),
-        pytest.param((192, 192), "float16", "nhd", "token", None, 1, False, marks=pytest.mark.L1, id="rubin_d192x192_lookahead_fp16"),
+        pytest.param((192, 192), "bfloat16", "hnd", "head", None, 1, False, marks=pytest.mark.L0, id="d192x192_paged_lookahead"),
+        pytest.param((192, 192), "float16", "nhd", "token", None, 1, False, marks=pytest.mark.L1, id="d192x192_paged_lookahead_fp16"),
         pytest.param(256, "bfloat16", "nhd", "head", None, 1, False, marks=pytest.mark.L1, id="rubin_d256_lookahead"),
         pytest.param((576, 512), "bfloat16", "mixed", "token", 2, 1, True, marks=pytest.mark.L0, id="d576_partial_pack_mixed"),
         pytest.param((576, 512), "bfloat16", "hnd", "head", 2, 1, False, marks=pytest.mark.L0, id="d576_unpacked_hnd"),
@@ -85,16 +85,16 @@ def test_paged_thd_origins_rebind_and_capture(
         pytest.skip(reason)
     native_rubin_shape = (dim in (64, 128) and cga in (1, 2)) or (dim == (192, 128) and cga == 2)
     native_rubin_split = dim == 64 and cga == 1 and splits > 1
-    # Default plans over page pools: the D512 2x2 body and the shared SM100 lookahead at D256 and its envelopes.
-    rubin_wide = dim in ((512, 512), (192, 192), 256) and cga is None
-    if rubin_wide and not rubin:
-        pytest.skip("Rubin default-plan cases (the SM100 envelope path is tracked separately)")
-    native_rubin_shape = native_rubin_shape or rubin_wide
+    # Default plans over page pools: the Rubin D512 2x2 body, and the SM100 lookahead (shared on Rubin) at D256 and its envelopes.
+    wide = dim in ((512, 512), (192, 192), 256) and cga is None
+    if wide and not rubin and dim != (192, 192):
+        pytest.skip("Rubin default-plan case")
+    native_rubin_shape = native_rubin_shape or wide
     if rubin and not ((native_rubin_shape and splits == 1) or native_rubin_split):
         pytest.skip("native SM107 paged origins: D64/D128 CGA1/2 or D192/V128 CGA2 unsplit, or D64 CGA1 split")
     engine = "sdpa_fwd_sm107_d128_multi_q" if rubin else "sdpa_fwd_prefill_sm100"
-    if rubin_wide:
-        engine = "sdpa_fwd_sm107_d512_2x2" if dim == (512, 512) else "sdpa_fwd_sm107_shared_d256_lookahead"
+    if wide:
+        engine = "sdpa_fwd_sm107_d512_2x2" if dim == (512, 512) else "sdpa_fwd_sm107_shared_d256_lookahead" if rubin else "sdpa_fwd_sm100_d256_lookahead"
     if not hopper and dim != 64 and cga == 1 and splits == 1 and torch.cuda.get_device_capability() not in ((10, 0), (10, 7)):
         pytest.skip("CGA1 paged prefill is currently admitted on SM100/SM107")
     torch.manual_seed(261026737)
@@ -318,13 +318,13 @@ def test_paged_thd_origins_rebind_and_capture(
         assert plan._compiled.kernel_template == expected_template
         assert plan._prepared.spec.native is not None
         assert plan._prepared.spec.origin_specs is not None
-    if rubin_wide:
+    if wide:
         import inspect
 
         api = inspect.getclosurevars(graph._compiled_plans[graph._plan_index]._compiled.default_stream).nonlocals["api"]
         assert api._k_mod.__file__.endswith("sm107/d512_f16_2x2/kernel.py" if dim == (512, 512) else "sm100/d256_f16_lookahead/kernel.py")
         assert api._k_mod.CFG.PAGED_KV and api._k_mod.CFG.THD_VARLEN
-        assert api._thd_origin_specs is not None
+        assert getattr(api, "_thd_origin_specs", None) is not None, "physical THD origins are not wired"
     elif rubin:
         import inspect
 
