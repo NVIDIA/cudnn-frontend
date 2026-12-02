@@ -1986,7 +1986,7 @@ _FP8_PAGED_DECODE = dict(b=8, h_q=32, h_kv=8, s_q=4, s_kv=16384, causal=True, bo
 @pytest.mark.L0
 def test_sm107_fp8_paged_decode_leads():
     """cc 10.7 per-tensor FP8 decode / MTP over E4M3 page pools with a dense Q (module docstring): one cell per class, the d128
-    batch bound read from the module, and the domain edges."""
+    group-2 batch bound read from the module, and the domain edges."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107_fp8")
@@ -2002,7 +2002,9 @@ def test_sm107_fp8_paged_decode_leads():
     assert place(s_q=1, causal=False, bottom_right=False) == placement.TRAIL  # d128 S_q 1
     assert place(h_q=40) == placement.TRAIL  # d128 unpacked
     assert place(h_q=8) == placement.TRAIL  # MHA
-    units = [place(b=b, h_kv=8) for b in (1, placement.SM107_FP8_PAGED_D128_MAX_UNITS // 8, placement.SM107_FP8_PAGED_D128_MAX_UNITS // 8 + 1, 128)]
+    assert place(b=128) == placement.LEAD  # d128 group >= 4, past the group-2 bound
+    bound = placement.SM107_FP8_PAGED_D128_MAX_UNITS // 8
+    units = [place(b=b, h_q=16, h_kv=8) for b in (1, bound, bound + 1, 128)]  # d128 group 2
     assert units == [placement.LEAD, placement.LEAD, placement.TRAIL, placement.TRAIL]
     wide = dict(b=128, h_q=128, h_kv=1, s_q=2, s_kv=65536, d_qk=512, d_v=512, page_size=64)
     assert place(**wide) == placement.LEAD  # d512 GQA

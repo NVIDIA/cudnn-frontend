@@ -4,6 +4,22 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM107 packed D192/V128 forward
+
+The dedicated D192 two-CTA body matches both existing O and Stats fixtures.
+
+On SM107 (212 SMs), cuDNN 9.30.0, CUDA 13.5 and CuTe DSL 4.8.0a0,
+`python -m pytest sdpa/frost/test_sdpa_d192_pack_split_sm107.py -m L0` passed six cases.
+The dense-Q paged standalone path produced byte-identical O and FP32 Stats for
+FP16 and BF16 under fresh allocations, batch splitting, duplication, reordering
+and concurrent work. Independent tables, page layouts, live lengths, empty
+sequences and retained captures were checked against the reference. The
+public graph executed the packed split record in both dtypes, including FP16
+with physical widths 160/96 inside the D192/V128 tile. The BF16 dense
+test checked every head against the CPU oracle and stressed the same two-stage
+KV ring for 512 warm and 512 poisoned launches. This suite qualifies forward.
+[Regression suite](../sdpa/frost/test_sdpa_d192_pack_split_sm107.py)
+
 ### SM100 / SM103 paged D64 FP8 swap-AB decode route (2026-12-01)
 
 Paged per-tensor FP8 D64 decode with S_Q * G <= 8 now defaults to the swap-AB tile on cc 10.0 and cc 10.3. Paged D64 swap-AB
@@ -163,6 +179,30 @@ Run the comparison from `test/python` with the checkout installed.
 
 ```sh
 python -m pytest -n0 -q gemm/batch_invariant/test_quantized_matmul.py::test_quantized_cluster_split_matches_workspace
+```
+
+### Batch-invariant MXFP8, MXFP4 and NVFP4 quantization (2026-11-26)
+
+The [batch-invariant quantization suite](../quantize/batch_invariant/README.md) passed on SM100 (148 SMs) with cuDNN
+backend 9.26.0, CuTe DSL 4.8.1, PyTorch 2.15.0+cu132 and TVM-FFI 0.1.16: 201 passed and 9 skipped. The skips are the
+FlashInfer MXFP4 parity cases with FP32 input, which FlashInfer's quantizer does not accept. The forward comparison covers
+MXFP8, MXFP4 and NVFP4 (per tensor and per token) with BF16, FP16 and FP32 inputs and the 128x4, 8x4 and linear scale
+layouts. For each, a row quantized alone, reordered, duplicated, and next to changed neighbours has the same codes, scale
+bytes and (per token) scale as in the full batch, and eight replays with concurrent GPU work match byte for byte. Codes
+and scale bytes match an independent torch implementation of each recipe. They match FlashInfer's `batch_invariant=True`
+quantizers for M in {1, 5, 300}; K in {32, 128, 4096} for the MX formats and K in {16, 128, 4096} for NVFP4 (BF16 and
+FP16 inputs only for NVFP4). Boundary inputs (zero and signed-zero blocks, subnormal and near-max values, rounding
+midpoints, a wide exponent range, outliers) match the independent reference and FlashInfer byte for byte, and blocks
+holding inf and NaN match FlashInfer and leave neighbouring rows unchanged; they have no independent reference. Eight small
+[goldens](../quantize/batch_invariant/goldens/) passed the strict comparison after replay and the independent reference passed. SM103 and SM107 hardware execution is unverified. The 128x4 kernels stage a
+scale tile in shared memory within one launch; no warm shared-memory stress case was added for them, so that coverage gap
+remains.
+
+Run from `test/python`:
+
+```sh
+CUDNN_DETERMINISM_GOLDENS="$PWD/quantize/batch_invariant/goldens" \
+    python -m pytest -n0 -q -rs -m L0 quantize/batch_invariant/
 ```
 
 ### Quantized batch-invariant matmul (2026-11-24)

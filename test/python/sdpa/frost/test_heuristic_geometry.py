@@ -262,7 +262,18 @@ def test_nonpaged_split_choice_transport_and_native_fallback(monkeypatch, wants_
 
 @requires_dsl
 @pytest.mark.parametrize(
-    "batch,heads,q,kv", [(1, 4, 64, 32768), (3, 4, 129, 4097), (4, 8, 128, 8192), (1, 64, 512, 8192), (1, 64, 69, 8192), (2, 16, 8, 8192), (4, 32, 37, 16384)]
+    "batch,heads,q,kv",
+    [
+        (1, 4, 64, 32768),
+        (3, 4, 129, 4097),
+        (4, 8, 128, 8192),
+        (1, 64, 512, 8192),
+        (1, 64, 69, 8192),
+        (2, 16, 8, 8192),
+        (4, 32, 37, 16384),
+        (1, 16, 512, 65536),
+        (2, 8, 96, 131072),
+    ],
 )
 @pytest.mark.parametrize("sm_count", [0, 64, 148])
 @pytest.mark.parametrize("d,group", [(128, 1), (128, 4), (128, 16), (192, 1)])
@@ -285,6 +296,16 @@ def test_nonpaged_split_choice_obeys_physical_launch_bounds(batch, heads, q, kv,
         assert mismatch(_d192_owner(facts, knobs).capabilities, facts, knobs) is None
     elif not sm_count:
         assert (splits, packed) == (1, False)
+
+
+@requires_dsl
+@pytest.mark.parametrize("kv_past_bound", [False, True])
+def test_nonpaged_d192_split_reaches_long_caches(kv_past_bound):
+    """Short MLA chunks over caches past 32K keys split up to THD_D192_SPLIT_MAX_KV, and not beyond it."""
+    kv = heur.THD_D192_SPLIT_MAX_KV + 128 if kv_past_bound else heur.THD_D192_SPLIT_MAX_KV // 2
+    facts = _mla_split_facts(b=1, h_q=16, h_kv=16, s_q=512, s_kv=kv, device_sm_count=148, d_qk=192)
+    splits, _ = heur.nonpaged_thd_split_choice(SPEC.capabilities, facts)
+    assert (splits > 1) != kv_past_bound
 
 
 @requires_dsl

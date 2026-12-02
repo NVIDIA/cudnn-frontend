@@ -313,7 +313,7 @@ def test_paged_thd_origins_rebind_and_capture(
         expected_template = (
             "sm100/d128_f16_single_q/kernel.py"
             if native_rubin_split
-            else "sm107/d256_f16_lookahead/kernel.py" if single_q else "sm107/d128_f16_multi_q/kernel.py"
+            else "sm107/d256_f16_lookahead/kernel.py" if single_q else "sm107/d192_f16_multi_q/kernel.py" if d_qk == 192 else "sm107/d128_f16_multi_q/kernel.py"
         )
         assert api._k_mod.__file__.endswith(expected_template)
         assert api._k_mod.CFG.STAGES_KV == (3 if native_rubin_split else 4 if d_qk == 64 else 2 if d_qk == 192 else 2 * cga)

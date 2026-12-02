@@ -3564,6 +3564,11 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     return 1, False
 
 
+THD_D192_SPLIT_MAX_HEADS = 64  # nonpaged THD d192 x 128 MHA splits up to this many heads,
+THD_D192_SPLIT_MAX_S_Q = 1024  # ... this many query tokens per request,
+THD_D192_SPLIT_MAX_KV = 131072  # ... over a cache of at most this many keys
+
+
 def nonpaged_thd_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]:
     """(split count, packing) for the underfilled nonpaged tile; one keeps the old choice.
 
@@ -3597,9 +3602,9 @@ def nonpaged_thd_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]:
         and getattr(cudnn._pybind_module._SdpaThdBinder, "supports_nonpaged_d128_packed_split" if d128 else "supports_nonpaged_packed_split", False)
         and (facts.dtype == cudnn.data_type.BFLOAT16 or (d128 and facts.dtype == cudnn.data_type.HALF))
         and 1 <= facts.b <= 4
-        and 4 <= facts.h_q <= 64
-        and (8 if counted_d128 else 64) <= facts.s_q <= 1024
-        and (_SM107_THD_SPLIT_MIN_KV if counted_d128 and caps.sm_lo == 107 else 2048) <= facts.s_kv <= 32768
+        and 4 <= facts.h_q <= (64 if d128 else THD_D192_SPLIT_MAX_HEADS)
+        and (8 if counted_d128 else 64) <= facts.s_q <= (1024 if d128 else THD_D192_SPLIT_MAX_S_Q)
+        and (_SM107_THD_SPLIT_MIN_KV if counted_d128 and caps.sm_lo == 107 else 2048) <= facts.s_kv <= (32768 if d128 else THD_D192_SPLIT_MAX_KV)
         and (facts.s_kv >= 2048 or _SM107_THD_SPLIT_SHORT_KV_RATIO * facts.s_q <= facts.s_kv)
         and 4 * facts.s_q <= facts.s_kv
         and (not facts.causal or facts.bottom_right)
