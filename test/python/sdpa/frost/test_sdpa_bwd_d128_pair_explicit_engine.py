@@ -9,6 +9,7 @@ import cudnn
 import pytest
 
 from cudnn.sdpa.bwd import engines, heuristics
+from cudnn.sdpa.bwd.d128_contract import PAIR_CCS
 from cudnn.sdpa.bwd.d128_selection import ACCUMULATION_OWNER, LEGACY_ROW, PAIR_OWNER, RECOMPUTE_OWNER, TWO_CTA_OWNER
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 from frost_test_utils import requires_bwd_engine_row, requires_dsl
@@ -45,10 +46,10 @@ def test_pair_preserves_admission_and_default_order(monkeypatch, cc, d, dtype, p
     plans = heuristics.recommend("A", facts, offered)
     if baseline is not None:
         assert not plans
-    elif profile in ("deterministic", "grouped_deterministic") and cc in ((10, 0), (10, 3)):
+    elif profile in ("deterministic", "grouped_deterministic") and cc in PAIR_CCS:
         assert plans[0].engine_id == 20629
         assert reasons[LEGACY_ROW] is not None
-    elif profile == "plain" and cc in ((10, 0), (10, 3)):
+    elif profile == "plain" and cc in PAIR_CCS:
         assert [p.engine_id for p in plans] == [20630, 20628, 20629]
     elif profile == "negative_scale":
         assert [p.engine_id for p in plans] == [20628]
