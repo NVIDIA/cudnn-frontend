@@ -1891,12 +1891,17 @@ class SdpaFwdDsl(APIBase):
         on the recombined value, rather than once per split.  fp32 where the
         kernel can store its accumulator registers straight to the workspace
         (see :meth:`_fp32_partial_split`), half elsewhere."""
-        if self._fp32_partial_split():
+        if self._fp32_partial_split() or self._bi_split():
+            # A batch-invariant split types its O port FP32 itself (no separate partial slot).
             return torch.float32
         # A quantized O has no half counterpart to inherit, so pick f16 -- its
         # 10-bit mantissa carries the partials more precisely than bf16's 7, and
         # the range that would favour bf16 is what scale_o already handles.
         return torch.bfloat16 if self._o_dtype() == torch.bfloat16 else torch.float16
+
+    def _bi_split(self) -> bool:
+        """A batch-invariant split plan: raw FP32 O partials and an (ms, L) Stats region twice the split-major planes."""
+        return bool(getattr(self, "batch_invariant", False)) and self.split_kv > 1
 
     def _fp32_partial_split(self) -> bool:
         """Whether this launch's partials are fp32.
@@ -1961,7 +1966,7 @@ class SdpaFwdDsl(APIBase):
 
     def _split_workspace_bytes(self):
         rows = self.split_kv * self.batch_size * self.s_q_max * self.h_q
-        return ws_align(rows * self.head_dim_v * self._o_itemsize()) + ws_align(rows * 4)
+        return ws_align(rows * self.head_dim_v * self._o_itemsize()) + ws_align(rows * 4 * (2 if self._bi_split() else 1))
 
     def _split_partials(self, workspace, device, current_stream=None):
         """The split-major (O, LSE) partial buffers, carved from the caller's
@@ -1975,7 +1980,7 @@ class SdpaFwdDsl(APIBase):
         those launches."""
         rows = self.split_kv * self.batch_size
         o_shape = (rows, self.s_q_max, self.h_q, self.head_dim_v)
-        lse_shape = (rows, self.h_q, self.s_q_max)
+        lse_shape = (rows * (2 if self._bi_split() else 1), self.h_q, self.s_q_max)
         # NOT o_like.dtype: a quantized O is stored narrower than its partials,
         # which stay wide (fp32 on SM100, half on SM120) so the reduction runs
         # wider than the final cast.
@@ -1988,7 +1993,7 @@ class SdpaFwdDsl(APIBase):
                 )
         carver = WorkspaceCarver(workspace, self.scratch_workspace_bytes(), f"{type(self).__name__} (KV split)")
         o_part = carver.take(rows * self.s_q_max * self.h_q * self.head_dim_v, o_dtype).view(o_shape)
-        lse_part = carver.take(rows * self.h_q * self.s_q_max, torch.float32).view(lse_shape)
+        lse_part = carver.take(lse_shape[0] * self.h_q * self.s_q_max, torch.float32).view(lse_shape)
         return o_part, lse_part
 
     @abstractmethod
@@ -6162,7 +6167,14 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._not_implemented_error_if(self.flavor != _SM90_D512_FLAVOR, "SM90 batch-invariant SDPA runs on the 64 x 64 three-warpgroup body")
             self._not_implemented_error_if(scale_mode != _SM90_SCALE_POSITIVE, "SM90 batch-invariant SDPA requires a positive attn_scale")
             self._not_implemented_error_if(self.bias_desc is not None, "SM90 batch-invariant SDPA does not support an additive bias")
-            self._not_implemented_error_if(self.split_kv > 1, "SM90 batch-invariant SDPA is unsplit")
+            if self.split_kv > 1:
+                # The split placement runs one absolute chunk per CTA: the chunk count, never a tuned split.
+                from cudnn.sdpa.fwd.config_sm90 import BI_CHUNK_TILES, TILE_N as _BI_TILE
+
+                chunks = -(-s_kv // (BI_CHUNK_TILES * _BI_TILE))
+                self._not_implemented_error_if(self.thd, "SM90 batch-invariant split serves dense queries")
+                self._not_implemented_error_if(max(d_qk, d_v) > 256, "SM90 batch-invariant split needs a head tile of at most 256")
+                self._value_error_if(self.split_kv != chunks, f"SM90 batch-invariant split_kv must be the chunk count ceil(S_kv / 512) = {chunks}")
         sched = self.sched_policy
         if sched is None:
             # The shared heuristic's first candidate and the sibling adapters' rule.

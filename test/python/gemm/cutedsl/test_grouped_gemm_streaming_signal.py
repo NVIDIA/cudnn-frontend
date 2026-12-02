@@ -13,6 +13,7 @@ release orders and chunk shapes are L1.
 import pytest
 import torch
 
+from determinism_utils import assert_bitwise
 from gemm.cutedsl._streaming_signal import BIG_EXPERT, MANY_EXPERTS_64, ROWS_ALIGNMENT, SMALL_EXPERTS_64, compile_once, kernel_args, launch_args
 from gemm.cutedsl._streaming_signal import make_kernel as build_kernel
 from gemm.cutedsl._streaming_signal import make_problem, new_buffers, signal_ready, spin_before_pdl_launch
@@ -325,6 +326,35 @@ def test_output_notify_publishes_every_chunk(clusters_beside_consumer, one_cta, 
     offset = streaming_output_notify_offsets(kernel)["signal"]
     signal = workspace[offset : offset + 4 * capacity].view(torch.int32)
     assert signal.tolist() == list(range(capacity))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("variant", ["signal", "output_notify"])
+def test_signal_schedulers_take_int64_offsets(variant):
+    """int64 padded offsets give the bits of int32 ones on the input signal and output notify schedulers."""
+    from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import (
+        StreamingOutputNotifyConfig,
+        StreamingOutputNotifyMode,
+        streaming_output_notify_capacity,
+    )
+
+    routing = "many_experts_64"
+    problem = make_problem(ROUTINGS[routing], FFN, HIDDEN, seed=7)
+    if variant == "signal":
+        options = dict(use_dynamic_sched=True, streaming_signal_capacity=problem["rows"] // ROWS_ALIGNMENT)
+    else:
+        notify = StreamingOutputNotifyConfig(StreamingOutputNotifyMode.N_CHUNK, 256, streaming_output_notify_capacity(256, FFN), clusters_beside_consumer=1)
+        options = dict(use_dynamic_sched=True, streaming_output_notify=notify, launch_pdl_dependents_at_entry=True)
+    outputs = []
+    for offsets in (problem["offsets"], problem["offsets"].long()):
+        kernel = make_kernel(False, experts=experts_of(routing), **options)
+        prepare = signal_ready(kernel) if variant == "signal" else None
+        c, d, _, _ = run(kernel, dict(problem, offsets=offsets), False, prepare_workspace=prepare)
+        outputs.append((c, d))
+    torch.cuda.synchronize()
+    rows = valid_rows(problem)
+    (c32, d32), (c64, d64) = outputs
+    assert_bitwise({"c": c64[:rows], "d": d64[:rows]}, {"c": c32[:rows], "d": d32[:rows]}, "int64 offsets")
 
 
 @pytest.mark.L0

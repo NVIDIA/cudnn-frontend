@@ -3,6 +3,9 @@
 
 """Graph engine for RMSNorm forward graphs that request the ``BATCH_INVARIANT`` numerical note.
 
+The rows of X and of Y each lie at one row stride, so rows may be slices of wider rows, and Y may lie at another
+stride than X.
+
 A graph built with ``is_override_shape_enabled`` runs any row count through execute-time shape overrides of X, Y
 and the inverse RMS; the normalized axes stay as declared. Each execute picks the placement for its own row count.
 Such a plan compiles every placement the heuristic can pick for the class when it is built, so execute does not
@@ -56,17 +59,18 @@ class _RmsNorm:
 def _row_layout(dims, strides, hidden, what):
     """``(rows, row stride)`` of a tensor whose trailing ``hidden`` elements are one packed row."""
     dims, strides = tuple(dims), tuple(strides)
+    layout = f"{what} (dims {list(dims)}, strides {list(strides)})"
     tail, inner = 1, 1
     k = len(dims)
     while k > 0 and tail < hidden:
         k -= 1
         if dims[k] != 1:
             if strides[k] != inner:
-                raise NotImplementedError(f"{NAME} requires the normalized axes of {what} to be packed")
+                raise NotImplementedError(f"{NAME} requires the normalized axes of {layout} to be packed")
             inner *= dims[k]
         tail *= dims[k]
     if tail != hidden:
-        raise NotImplementedError(f"{NAME} requires the normalized axes of {what} to form its trailing dimensions")
+        raise NotImplementedError(f"{NAME} requires the normalized axes of {layout} to form its trailing dimensions")
     outer = [(d, s) for d, s in zip(dims[:k], strides[:k]) if d != 1]
     rows = 1
     for d, _ in outer:
@@ -78,7 +82,7 @@ def _row_layout(dims, strides, hidden, what):
     expect = ld
     for d, s in reversed(outer):
         if s != expect:
-            raise NotImplementedError(f"{NAME} requires the row axes of {what} to collapse to one stride")
+            raise NotImplementedError(f"{NAME} requires the row axes of {layout} to collapse to one stride")
         expect = s * d
     return rows, ld
 
@@ -109,10 +113,7 @@ def _match(graph) -> _RmsNorm:
         raise NotImplementedError(f"{NAME}: {reason}")
     x, scale, y = facts.x_t, facts.scale_t, facts.y_t
     for tensor, what in ((x, "X"), (scale, "scale"), (y, "Y")):
-        if tensor.is_virtual or tensor.is_pass_by_value or tensor.ragged_offset is not None:
-            raise NotImplementedError(f"{NAME} requires a dense device tensor for {what}")
-        if tensor.reordering_type not in (None, tensor_reordering.NONE):
-            raise NotImplementedError(f"{NAME} does not support storage reordering on {what}")
+        _require_dense(tensor, what)
         if tensor.get_data_type() not in _DTYPES:
             raise NotImplementedError(f"{NAME} requires FP32, FP16 or BF16 {what}")
     hidden = 1
@@ -128,11 +129,14 @@ def _match(graph) -> _RmsNorm:
         rstd = facts.inv_var_t
         if rstd is None or rstd.is_virtual:
             raise NotImplementedError(f"{NAME} training forward requires an inverse-RMS output")
+        _require_dense(rstd, "the inverse RMS")
         if _DTYPES.get(rstd.get_data_type()) != "fp32":
             raise NotImplementedError(f"{NAME} requires an FP32 inverse-RMS output")
         stat_rows, stat_ld = _row_layout(rstd.get_dim(), rstd.get_stride(), 1, "inverse RMS")
         if stat_rows != rows or (rows > 1 and stat_ld != 1):
-            raise NotImplementedError(f"{NAME} requires a packed inverse-RMS output with one value per row")
+            raise NotImplementedError(
+                f"{NAME} requires a packed inverse-RMS output with one value per row, got dims {list(rstd.get_dim())} and strides {list(rstd.get_stride())}"
+            )
     in_dtype, out_dtype = _DTYPES[x.get_data_type()], _DTYPES[y.get_data_type()]
     vector = class_for(hidden, in_dtype).vector
     reason = _geometry_error(rows, hidden, x_ld, y_ld, vector)
@@ -156,11 +160,22 @@ def _match(graph) -> _RmsNorm:
     )
 
 
+def _require_dense(tensor, what: str) -> None:
+    """Raise unless ``tensor`` is a device buffer the kernel addresses by its dims and strides alone: not virtual or
+    pass-by-value, and without ragged offsets or storage reordering, which the kernel does not read."""
+    if tensor.is_virtual or tensor.is_pass_by_value or tensor.ragged_offset is not None:
+        raise NotImplementedError(f"{NAME} requires a dense device tensor for {what}")
+    if tensor.reordering_type not in (None, tensor_reordering.NONE):
+        raise NotImplementedError(f"{NAME} does not support storage reordering on {what}")
+
+
 def _geometry_error(rows: int, hidden: int, x_ld: int, y_ld: int, vector: int) -> Optional[str]:
     """Why the kernel, reading and writing rows ``vector`` elements (one granule) at a time, cannot address ``rows``
     rows at these row strides, if it cannot."""
     if rows <= 0:
         return f"{NAME} requires at least one row, got {rows}"
+    if rows > 1 and min(x_ld, y_ld) < 0:
+        return f"{NAME} requires non-negative row strides, got {x_ld} for X and {y_ld} for Y"
     # Row indices are int32. A CTA forms row-group indices up to three grid strides past its last row group, so every
     # row index stays below 4 * (rows + 32).
     if rows >= 2**28 or max(x_ld, y_ld) * rows >= 2**62:
