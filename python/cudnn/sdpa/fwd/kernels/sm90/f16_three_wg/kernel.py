@@ -871,6 +871,7 @@ class SM90FusedMultiHeadAttentionForward:
         batch,
         block_table=None,
         block_table_v=None,
+        score_max=None,
     ):
         """Resolve one (Q tile, head, batch) work tile and run this thread's role on it.
 
@@ -1211,6 +1212,20 @@ class SM90FusedMultiHeadAttentionForward:
                                 lse.iterator[
                                     origin + cutlass.Int64(q_head) * cutlass.Int64(lse.stride[1]) + cutlass.Int64(token) * cutlass.Int64(lse.stride[2])
                                 ] = lse_out
+                if cutlass.const_expr(score_max is not None):
+                    # WG1 already quad-reduced the sign-aware QK extremum over all KV tiles.
+                    if local_tid % 4 == 0:
+                        for row_half in cutlass.range_constexpr(2):
+                            row = owned_row(local_tid, row_half)
+                            token = work.q_base + row // self.heads_per_tile
+                            if token < work.q_output_limit:
+                                head_idx = work.head * self.heads_per_tile + row % self.heads_per_tile
+                                peak = anchor[row_half]
+                                maximum = peak * scale if peak != sentinel else cutlass.Float32(-cutlass.Float32.inf)
+                                if cutlass.const_expr(self.fold_sink):
+                                    if token < work.q_len:
+                                        maximum = cute.arch.fmax(maximum, sinks[head_idx])
+                                score_max[work.batch, head_idx, token] = maximum
                 self.epilogue(bars, work, tma_o_desc, sO, output, row_sum_inv_values, local_tid, half=0)
         else:
             prims.setmaxregister(self.REG_BUDGETS[2], prims.SetMaxRegisterAction.INCREASE)
@@ -1272,6 +1287,7 @@ class SM90FusedMultiHeadAttentionForward:
         scale: cutlass.Float32,
         block_table=None,
         block_table_v=None,
+        score_max=None,
     ):
         """Run one work tile per CTA: allocate, decode, then run the three roles.
 
@@ -1474,6 +1490,7 @@ class SM90FusedMultiHeadAttentionForward:
             batch,
             block_table,
             block_table_v,
+            score_max,
         )
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -1502,6 +1519,7 @@ class SM90FusedMultiHeadAttentionForward:
         stream: cuda_driver.CUstream,
         block_table: Optional[cute.Tensor] = None,
         block_table_v: Optional[cute.Tensor] = None,
+        score_max: Optional[cute.Tensor] = None,
     ) -> None:
         """Build the port maps, run the THD setup when packed, and launch the kernel.
 
@@ -1661,7 +1679,7 @@ class SM90FusedMultiHeadAttentionForward:
                 grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream
             )
         else:
-            self.kernel(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, read_q_lens, read_kv_lens, scale).launch(
+            self.kernel(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, read_q_lens, read_kv_lens, scale, score_max=score_max).launch(
                 grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream
             )
 
@@ -1769,4 +1787,5 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         bool(PARAMS.thd_varlen and lse_stride and lse_stride[2] == 1 and lse_stride[1] != 1),
         _cache_key,
         target,
+        has_score_max=PARAMS.has_score_max,
     )

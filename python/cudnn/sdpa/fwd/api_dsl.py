@@ -1189,8 +1189,8 @@ class SdpaFwdDsl(APIBase):
         LSE is built from, so ``Stats == score_max + ln(score_sum_exp)`` to fp32 rounding; a keyless
         row reads ``-inf`` / ``0`` (with a sink ``sink_logit`` / ``1``), like its LSE.  Plan-time state
         exactly like ``sample_lse``: None compiles the store out of the kernel.  Served by the f16/bf16
-        d128 prefill kernels (SM100 / SM107) on dense, unsplit, unpaged plans of the 2-CTA tile; every
-        other selection declines at ``check_support``.
+        d128 prefill kernels (SM100 / SM107) on dense, unsplit, unpaged plans of the 2-CTA tile.
+        The SM90 three-warpgroup tile serves ``sample_score_max`` on dense, unsplit, unpaged plans.
 
         ``ragged_divisors`` (THD only): the (Q, O, Stats) elements-per-token
         divisors of the graph's ragged-offset tensors -- ``row_elems /
@@ -1611,6 +1611,21 @@ class SdpaFwdDsl(APIBase):
         declared view directly over the caller's storage.
         """
         return self._checked_row_stat_view(lse_tensor, "lse_tensor", getattr(self, "_lse_stride", None))
+
+    def _check_score_descriptors(self, b, h_q, s_q):
+        from cudnn.sdpa.graph_analyzer import dense_layout_ok
+
+        for _name, _desc in (("score_max", self.score_max_desc), ("score_sum_exp", self.score_sum_exp_desc)):
+            if _desc is not None:
+                # The dense Stats contract, per score side output: fp32 (b, h, s) in a non-overlapping layout
+                # (the kernel indexes [batch, head, row] through the declared strides).
+                self._check_dtype(_desc, torch.float32, name=_name)
+                self._check_tensor_shape(_desc, (b, h_q, s_q), name=_name)
+                self._value_error_if(
+                    not dense_layout_ok((*_desc.shape, 1), (*_desc.stride, 1)),
+                    f"{_name} must use a dense-compatible B/H/S permutation or padded layout with non-broadcast, non-overlapping-by-span strides; got {_desc.stride}",
+                )
+                self._score_strides[_name] = None if _desc.is_contiguous() else tuple(int(stride) for stride in _desc.stride)
 
     def _checked_row_stat_view(self, tensor: torch.Tensor, name: str, stride: Optional[tuple]) -> torch.Tensor:
         """The (B, H_q, S_q) fp32 view of one per-row statistic buffer (the LSE, ``score_max`` or
@@ -2741,17 +2756,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                     f"with non-broadcast, non-overlapping-by-span strides; got {self.lse_desc.stride}",
                 )
                 self._lse_stride = None if self.lse_desc.is_contiguous() else tuple(int(stride) for stride in self.lse_desc.stride)
-        for _name, _desc in (("score_max", self.score_max_desc), ("score_sum_exp", self.score_sum_exp_desc)):
-            if _desc is not None:
-                # The dense Stats contract, per score side output: fp32 (b, h, s) in a non-overlapping layout
-                # (the kernel indexes [batch, head, row] through the declared strides).
-                self._check_dtype(_desc, torch.float32, name=_name)
-                self._check_tensor_shape(_desc, (b, h_qo, s_qo), name=_name)
-                self._value_error_if(
-                    not dense_layout_ok((*_desc.shape, 1), (*_desc.stride, 1)),
-                    f"{_name} must use a dense-compatible B/H/S permutation or padded layout with non-broadcast, non-overlapping-by-span strides; got {_desc.stride}",
-                )
-                self._score_strides[_name] = None if _desc.is_contiguous() else tuple(int(stride) for stride in _desc.stride)
+        self._check_score_descriptors(b, h_qo, s_qo)
 
         self._value_error_if(not torch.cuda.is_available(), "CUDA must be available for SM100 DSL SDPA")
         device = self.q_desc.device
@@ -5910,7 +5915,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # Contradictory declarations first.
         descs = (self.q_desc, self.k_desc, self.v_desc, self.o_desc)
         device = buffers.current_device_id()
-        for desc in (*descs, self.lse_desc):
+        for desc in (*descs, self.lse_desc, self.score_max_desc):
             if desc is not None:
                 self._value_error_if(
                     desc.device.type != "cuda" or desc.device.index not in (None, device),
@@ -5963,6 +5968,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         self._value_error_if(self.window_size_right is not None and not self.is_causal, "SM90 SDPA: window_size_right requires is_causal=True")
         self._value_error_if(self.causal_bottom_right and not self.is_causal, "SM90 SDPA: causal_bottom_right requires is_causal=True")
 
+        self._not_implemented_error_if(self.score_sum_exp_desc is not None, "SM90 SDPA does not serve score_sum_exp")
+        has_score_max = self.score_max_desc is not None
+        if has_score_max:
+            self._not_implemented_error_if(self.thd or self.paged or self.split_kv != 1, "SM90 score_max requires dense, unsplit, unpaged attention")
+            self._check_score_descriptors(b, h_q, s_q)
+
         # The base's canonical band; a bound at or beyond S_q + S_kv masks nothing.
         unpadded = not (self.thd or self.seq_q_lens_present or self.seq_kv_lens_present)
         envelope = s_q + s_kv
@@ -5976,6 +5987,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # PackGQA and split checks below read the chosen flavor's tile.
         declared = _sm90_declared_features(
             thd=self.thd,
+            score_max=has_score_max,
             sink=self.has_sink,
             window_left=left,
             window_right=right,
@@ -6125,6 +6137,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             **band,
             thd_varlen=self.thd,
             has_lse=self.lse_desc is not None or self.split_kv > 1,
+            has_score_max=has_score_max,
             has_sink=self.has_sink,
             stats_log2=self.stats_log2,
             pack_gqa=self.pack_gqa,
@@ -6142,7 +6155,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             causal_walk=causal_walk,
         )
         self._native_d64 = selected_kernel.native_d64 if selected_kernel is not None else False
-        if selected_kernel is None and (d_qk, d_v) == (64, 64) and not self.paged:
+        if selected_kernel is None and (d_qk, d_v) == (64, 64) and not self.paged and not has_score_max:
             from cudnn.sdpa.fwd.config_sm90 import native_d64_mismatch
 
             why = native_d64_mismatch(
@@ -6277,8 +6290,10 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         current_stream: Optional[cuda.CUstream] = None,
         block_table: Optional[torch.Tensor] = None,
         block_table_v: Optional[torch.Tensor] = None,
+        score_max_tensor: Optional[torch.Tensor] = None,
     ) -> None:
-        """Execute tensors matching the compiled specialization, on the plan's device: the launcher only checks that operands agree."""
+        """Launch on the supplied stream with caller-owned buffers. For a plan built with
+        sample_score_max, supply its FP32 (B, H_q, S_q[, 1]) output in score_max_tensor."""
         self._logger.debug("Entering execute")
         if self._compiled_kernel is None:
             raise RuntimeError("SM90 SDPA: execute requires a compiled plan; runtime JIT is forbidden")
@@ -6293,6 +6308,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         self._value_error_if(
             self.lse_desc is None and lse_tensor is not None, "this specialization was compiled without an LSE output; construct the API with sample_lse"
         )
+        self._value_error_if((score_max_tensor is None) != (self.score_max_desc is None), "score_max_tensor presence must match sample_score_max")
         scale = self.scale_softmax if scale_softmax is None else float(scale_softmax)
         self._value_error_if(
             (scale == 0) != (self.scale_softmax == 0) or (scale < 0) != (self.scale_softmax < 0), "SM90 SDPA scale does not match its compile-time sign mode"
@@ -6311,7 +6327,32 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                     f"{desc.name} tensor stride mismatch: expected {strides} (size-1 axes ignored), got {tensor.stride()}",
                 )
         spec = self._thd_spec if self.thd else self._dense_spec
-        if self.thd:
+        if score_max_tensor is not None:
+            from .prepared import bind_dense, facts_of_tensor
+
+            maximum = self._checked_row_stat_view(score_max_tensor, "score_max_tensor", self._score_strides["score_max"])
+            if seq_q_lens is not None:
+                seq_q_lens = self._checked_seq_lens(seq_q_lens, "seq_q_lens")
+            if seq_kv_lens is not None:
+                seq_kv_lens = self._checked_seq_lens(seq_kv_lens, "seq_kv_lens")
+            facts = {
+                name: facts_of_tensor(tensor)
+                for name, tensor in (
+                    ("q", q_tensor),
+                    ("k", k_tensor),
+                    ("v", v_tensor),
+                    ("o", o_tensor),
+                    ("lse", lse_tensor),
+                    ("sinks", sinks),
+                    ("seq_q_lens", seq_q_lens),
+                    ("seq_kv_lens", seq_kv_lens),
+                    ("score_max", maximum),
+                )
+            }
+            frame = bind_dense(spec, facts, stream, int(stream))
+            frame[spec.index["scale_softmax"]] = scale
+            spec.fn(*frame)
+        elif self.thd:
             if workspace is None:
                 raise ValueError(f"SdpaFwdDslSm90 requires a {spec.scratch_bytes}-byte workspace; pass scratch_workspace_bytes() bytes")
             if workspace.device != q_tensor.device or not workspace.is_contiguous():

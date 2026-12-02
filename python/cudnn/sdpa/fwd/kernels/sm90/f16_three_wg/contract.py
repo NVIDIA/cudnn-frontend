@@ -17,7 +17,7 @@ def in_domain(facts):
     # Native nonpaged D64 keeps its separate body and feature bounds.
     return (
         facts.device_cc == (9, 0)
-        and ((facts.d_qk, facts.d_v) != (64, 64) or facts.has_paged_kv)
+        and ((facts.d_qk, facts.d_v) != (64, 64) or facts.has_paged_kv or facts.has_score_max)
         and not (facts.invalid or facts.is_backward or facts.is_fp8 or facts.is_mxfp8)
         and facts.dtype in (data_type.HALF, data_type.BFLOAT16)
     )

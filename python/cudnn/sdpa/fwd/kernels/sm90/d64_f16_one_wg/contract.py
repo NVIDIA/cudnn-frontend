@@ -13,12 +13,12 @@ LEGACY_ROW = "sdpa_fwd_prefill_sm90"
 
 
 def in_domain(facts):
-    # Exact D64: the three-WG body owns its paged leg;
+    # Exact D64: the three-WG body owns its paged and score_max legs;
     # the native two-WG body owns only the already-admitted nonpaged subset.
     return (
         facts.device_cc == (9, 0)
         and (facts.d_qk, facts.d_v) == (64, 64)
-        and not facts.has_paged_kv
+        and not (facts.has_paged_kv or facts.has_score_max)
         and not (facts.invalid or facts.is_backward or facts.is_fp8 or facts.is_mxfp8)
         and facts.dtype in (data_type.HALF, data_type.BFLOAT16)
     )

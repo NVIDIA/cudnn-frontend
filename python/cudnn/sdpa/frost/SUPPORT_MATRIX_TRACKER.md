@@ -392,8 +392,7 @@ row max (the sink folded in as one more column) and the row-sum of `exp(s − ma
 the two operands the LSE is built from, so `Stats = score_max + ln(score_sum_exp)`
 to fp32 rounding; a keyless row reads `−inf` / `0` (with a sink `sink_logit` / `1`),
 `stats_use_log2` leaves them untouched. Dense, unsplit, unpaged plans of the 2-CTA
-prefill tile only; every other flavor / arch declines them (the backend serves those
-graphs). The graph-level contract and the masked-row conventions of the other
+prefill tile. The SM90 three-warpgroup tile also serves `score_max` alone, optionally alongside Stats. The graph-level contract and the masked-row conventions of the other
 implementations are in `docs/operations/Attention.md`.
 
 **An explicit `attn_scale = 0`** (`zero_scale`) is a zero scale (uniform P), never the 1/sqrt(d) default.
@@ -592,7 +591,9 @@ plan time · — not applicable · ⁿ footnote.
 ## SM90 (Hopper, cc 9.0 exactly)
 
 Engines: **20539** native D64, **20540** three-WG split-output, and **20541**
-dedicated D128. All are default candidates ranked using the retained historical
+dedicated D128. Engine 20540 stores optional FP32 `score_max` directly from its sign-aware row extrema on dense,
+unsplit, unpaged FP16/BF16 graphs (including 192×128 MLA). Sinks count as an extra key for live queries.
+A trimmed query or keyless row without a sink receives −∞. All are default candidates ranked using the retained historical
 SM90 policy and `placement._place_sm90_f16`; ID 20517 is retired.
 Dense and THD execute through the shared prepared pointer binder; graph shape/stride
 overrides remain unsupported. The scheduler keeps its declared batch and dense

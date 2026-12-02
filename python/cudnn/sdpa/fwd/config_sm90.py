@@ -68,6 +68,7 @@ D128_NOT_SERVED = {
     "paged": "paged KV",
     "split_kv": "split-KV",
     "sink": "attention sinks",
+    "score_max": "score_max output",
     "window_left": "a sliding window",
     "window_right": "a widened right band",
     "lengths": "per-batch lengths",
@@ -372,7 +373,9 @@ def d128_claim_coords(item: int, q_tiles: int, heads: int) -> tuple[int, int, in
     return item % q_tiles, (item // q_tiles) % heads, item // (q_tiles * heads)
 
 
-def declared_features(*, thd=False, sink=False, window_left=None, window_right=None, lengths=False, pack_gqa=False, paged=False, split_kv=1) -> frozenset[str]:
+def declared_features(
+    *, thd=False, sink=False, window_left=None, window_right=None, lengths=False, pack_gqa=False, paged=False, split_kv=1, score_max=False
+) -> frozenset[str]:
     """The features one declaration names, in the vocabulary of ``NOT_SERVED``.
 
     ``window_left`` is the sliding-window offset and ``window_right`` a widened right bound,
@@ -385,6 +388,7 @@ def declared_features(*, thd=False, sink=False, window_left=None, window_right=N
         ("paged", paged),
         ("split_kv", split_kv != 1),
         ("sink", sink),
+        ("score_max", score_max),
         ("window_left", window_left is not None),
         ("window_right", bool(window_right)),
         ("lengths", lengths),
@@ -471,6 +475,7 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
     without importing the engines module."""
     declared = declared_features(
         thd=facts.thd,
+        score_max=facts.has_score_max,
         sink=facts.has_sink,
         window_left=facts.window_left,
         window_right=(facts.right_bound or 1) if facts.right_band_widening else None,
@@ -587,6 +592,7 @@ class TemplateParams:
     # sets it from api_dsl.D128_CAUSAL_CLAIM on causal persistent records the route keeps, above
     # api_dsl.D128_CLAIM_MIN_ROUNDS rounds of items per CTA. D512 refuses it.
     causal_claim: int = 0
+    has_score_max: bool = False
 
 
 # The ports of ``TemplateParams.thd_origins``, in order.
@@ -635,6 +641,7 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         declared = declared_features(
             thd=params.thd_varlen,
             sink=params.has_sink,
+            score_max=params.has_score_max,
             window_left=params.window_left,
             window_right=params.window_right,
             lengths=params.seq_q_lens_present or params.seq_kv_lens_present,

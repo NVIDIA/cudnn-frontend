@@ -43,6 +43,8 @@ def host(
     table_strides: Tuple[cutlass.Int64, cutlass.Int64],
     table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]],
     n_pages: cutlass.Int32,
+    score_max_ptr: Optional[cute.Pointer],
+    score_max_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
     kernel: cutlass.Constexpr,
     d_qk: cutlass.Constexpr[int],
     d_v: cutlass.Constexpr[int],
@@ -104,11 +106,14 @@ def host(
         table = cute.make_tensor(block_table_ptr, cute.make_layout(table_shape, stride=table_strides))
         table_v = cute.make_tensor(block_table_v_ptr, cute.make_layout(table_shape, stride=table_v_strides))
         kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream, table, table_v)
+    elif cutlass.const_expr(score_max_ptr is not None):
+        maximum = cute.make_tensor(score_max_ptr, cute.make_layout((batch, kernel.h_q, sq), stride=score_max_strides))
+        kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream, score_max=maximum)
     else:
         kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream)
 
 
-def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, target):
+def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, target, has_score_max=False):
     """Compile/cache the pointer ABI with Int64 strides and an explicit CUDA stream."""
 
     def ptr(dtype, align=16):
@@ -153,6 +158,8 @@ def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, t
         (cutlass.Int64(0),) * 2,
         (cutlass.Int64(0),) * 2 if kernel.page_size else None,
         cutlass.Int32(0),
+        ptr(cutlass.Float32, 4) if has_score_max else None,
+        strides,
         kernel,
         d_qk,
         d_v,

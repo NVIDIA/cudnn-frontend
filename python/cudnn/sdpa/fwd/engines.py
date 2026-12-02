@@ -2577,7 +2577,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             # flavors) carries no store.  api_dsl.check_support mirrors both (keep them in lockstep).
             if knobs.split_kv is not None and knobs.split_kv > 1:
                 return "score_max / score_sum_exp cannot be combined with split_kv > 1 (the combine writes no score outputs)"
-            if knobs.cga == 1:
+            if knobs.cga == 1 and capabilities.sm_lo != 90:
                 return "score_max / score_sum_exp are stored by the 2-CTA prefill tile; cga=1 selects a tile without the store"
     cc = facts.device_cc
     sm = None if cc is None else cc[0] * 10 + cc[1]
@@ -5974,6 +5974,7 @@ def _sm90_spec() -> EngineSpec:
     return EngineSpec(
         name="sdpa_fwd_prefill_sm90",
         capabilities=Capabilities(
+            score_max=True,
             zero_scale=True,
             sm_lo=90,
             sm_hi=90,
@@ -6033,6 +6034,7 @@ def _sm90_specs():
         capabilities = replace(
             legacy,
             implementation=owner.NAME,
+            score_max=owner is _sm90_three_wg_owner,
             delegated_exact=frozenset(),
             tile_ms_by_d_shape=(),
             tile_ns_by_d_shape=(),

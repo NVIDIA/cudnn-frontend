@@ -25,7 +25,7 @@ strided layouts, and the bitwise identity of O / Stats with the outputs off -- e
 import inspect
 import math
 import re
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
@@ -74,7 +74,7 @@ def _caps(name):
 
 def test_rows_claim_exactly_the_wired_flavors():
     """The two f16/bf16 rows claim the outputs through the config constants (rule 8b': ONE definition for the row and the
-    adapter); every other forward row declines them (quantized kernels, SM80 / SM90 / SM120 carry no store)."""
+    adapter); every other forward row declines them (quantized kernels, SM80 / SM120 carry no store; SM90 three-WG serves score_max alone)."""
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd.config_sm100 import SM100_SCORE_STATS_SHAPES
     from cudnn.sdpa.fwd.config_sm107 import SM107_SCORE_STATS_SHAPES
@@ -90,8 +90,24 @@ def test_rows_claim_exactly_the_wired_flavors():
         assert caps.score_max and caps.score_sum_exp, name
         assert caps.score_stats_d_shapes is shapes, name
     for spec in engines.ENGINE_SPECS:
-        if spec.name not in (*_ROWS, "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107"):
+        if spec.name == "sdpa_fwd_sm90_f16_three_wg":
+            assert spec.capabilities.score_max and not spec.capabilities.score_sum_exp
+        elif spec.name not in (*_ROWS, "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107"):
             assert not spec.capabilities.score_max and not spec.capabilities.score_sum_exp, spec.name
+
+
+@pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128)])
+def test_sm90_score_max_selects_unsplit_three_wg(dims):
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.contract import NAME
+
+    facts = _facts(device_cc=(9, 0), d_qk=dims[0], d_v=dims[1], has_score_sum_exp=False)
+    caps = _caps(NAME)
+    plans = heuristics.recommend("A", facts, {NAME: 20540})
+    assert plans and all(plan.engine_id == 20540 and (plan.knobs.split_kv or 1) == 1 for plan in plans)
+    for change in ({"thd": True}, {"has_paged_kv": True}, {"has_score_sum_exp": True}):
+        assert engines.mismatch(caps, replace(facts, **change)) is not None
+    assert engines.mismatch(caps, facts, engines.SdpaFwdKnobs(split_kv=2)) is not None
 
 
 @pytest.mark.parametrize("row", list(_ROWS))
@@ -148,7 +164,6 @@ def test_mismatch_accepts_and_rejects(row):
     assert engines.effective_cgas(caps, _facts(device_cc=cc, s_q=128)) == frozenset({2})
     assert engines.effective_cgas(caps, _facts(device_cc=cc, s_q=128, has_score_max=False, has_score_sum_exp=False)) >= frozenset({2})
     # The flags are the row's whole claim: a row without them declines the ports before any of the above.
-    from dataclasses import replace
 
     off = replace(caps, score_max=False, score_sum_exp=False)
     assert "score_max output" in engines.mismatch(off, _facts(device_cc=cc))

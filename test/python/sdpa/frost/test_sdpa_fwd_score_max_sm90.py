@@ -1,0 +1,158 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+
+"""Per-query score maxima for Hopper MLA prefill, including closed-backend parity."""
+
+import math
+
+import cudnn
+import pytest
+import torch
+
+from determinism_utils import assert_bitwise, snapshot
+from frost_test_utils import _SM, requires_dsl
+
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires SM90")]
+ENGINE = 20540
+
+
+def _plan(q, k, v, *, backend=False, stats=False, causal=False, scale, sink=None, lengths=None):
+    b, h, sq, _ = q.shape
+    dtype = cudnn.data_type.BFLOAT16 if q.dtype == torch.bfloat16 else cudnn.data_type.HALF
+    fp32 = cudnn.data_type.FLOAT
+    g = cudnn.pygraph(io_data_type=dtype, intermediate_data_type=fp32, compute_data_type=fp32)
+    tq, tk, tv = [g.tensor_like(t) for t in (q, k, v)]
+    maximum = torch.empty((b, sq, h, 1), device=q.device, dtype=torch.float32).transpose(1, 2)
+    tm = g.tensor_like(maximum).set_output(True)
+    pack = {tq: q, tk: k, tv: v, tm: maximum}
+    kw = {}
+    if backend:
+        # The composite softmax supports max and sum together without Stats even on older BE versions.
+        denominator = torch.empty_like(maximum)
+        ts = g.tensor_like(denominator).set_output(True)
+        kw["score_sum_exp"] = ts
+        pack[ts] = denominator
+    if sink is not None:
+        tsink = g.tensor_like(sink)
+        kw["sink_token"] = tsink
+        pack[tsink] = sink
+    if lengths is not None:
+        tq_len, tkv_len = [g.tensor_like(t) for t in lengths]
+        kw.update(use_padding_mask=True, seq_len_q=tq_len, seq_len_kv=tkv_len)
+        pack[tq_len], pack[tkv_len] = lengths
+    to, tlse = g.sdpa(q=tq, k=tk, v=tv, generate_stats=stats, score_max=tm, attn_scale=scale, use_causal_mask=causal, **kw)
+    o = torch.empty((b, sq, h, v.size(-1)), device=q.device, dtype=q.dtype).transpose(1, 2)
+    to.set_output(True).set_dim(o.shape).set_stride(o.stride())
+    pack[to] = o
+    outputs = {"O": o, "score_max": maximum}
+    if stats:
+        lse = torch.empty_like(maximum)
+        tlse.set_output(True).set_dim(lse.shape).set_stride(lse.stride()).set_data_type(fp32)
+        pack[tlse] = outputs["Stats"] = lse
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    indices = [i for i, plan in enumerate(g.plans) if (plan.cpp_index is not None if backend else plan.engine_id == ENGINE)]
+    assert indices, f"missing {'backend' if backend else ENGINE} plan: {g.plans}"
+    g.select_plan(indices[0])
+    g.check_support()
+    g.build_plans()
+    ws = torch.empty(max(1, g.get_workspace_size()), device=q.device, dtype=torch.uint8)
+    return lambda: g.execute(pack, ws), outputs
+
+
+def _inputs(dtype, *, sq=128, sk=192):
+    gen = torch.Generator(device="cuda").manual_seed(847)
+    return tuple(torch.randn(2, s, 4, d, dtype=dtype, device="cuda", generator=gen).transpose(1, 2) for s, d in ((sq, 192), (sk, 192), (sk, 128)))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+def test_mla_score_max_matches_backend(dtype, causal):
+    q, k, v = _inputs(dtype)
+    scale = 1 / math.sqrt(192)
+    run, out = _plan(q, k, v, causal=causal, scale=scale)
+    run()
+    scores = (q.double() @ k.double().transpose(-1, -2)) * scale
+    if causal:
+        scores.masked_fill_(torch.ones_like(scores, dtype=torch.bool).triu(1), -torch.inf)
+    ref = scores.amax(-1, keepdim=True).float()
+    torch.testing.assert_close(out["score_max"], ref, rtol=1e-5, atol=1e-4)
+    if cudnn.backend_version() < 91801:
+        pytest.skip("MLA score-output reference qualified on cuDNN 9.18.1+")
+    run_be, be = _plan(q, k, v, backend=True, causal=causal, scale=scale)
+    run_be()
+    torch.testing.assert_close(out["score_max"], be["score_max"], rtol=1e-5, atol=1e-4)
+    torch.testing.assert_close(out["O"], be["O"], rtol=2e-2, atol=8e-3)
+    delta = (out["score_max"] - be["score_max"]).abs()
+    print(f"{dtype} causal={causal} score_max vs BE: max_abs={delta.max().item():.8g} mean_abs={delta.mean().item():.8g}")
+
+
+@pytest.mark.parametrize("scale", [0.0, -0.125])
+@pytest.mark.skipif(cudnn.backend_version() < 91300, reason="graph validation with sinks requires cuDNN 9.13+")
+def test_mla_score_max_replay(scale, monkeypatch):
+    import cutlass.cute as cute
+
+    q, k, v = _inputs(torch.bfloat16, sq=67, sk=129)
+    lengths = tuple(torch.tensor(x, dtype=torch.int32, device="cuda").reshape(2, 1, 1, 1) for x in ([64, 67], [0, 123]))
+    sink = torch.tensor([-2.0, -1.0, 0.0, 1.0], device="cuda").reshape(1, 4, 1, 1)
+    run, out = _plan(q, k, v, stats=True, scale=scale, sink=sink, lengths=lengths)
+    run()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("prepared execution recompiled the score-max kernel")
+
+    monkeypatch.setattr(cute, "compile", forbidden)
+    first = snapshot(out, allowed_inf={"score_max": -torch.inf, "Stats": -torch.inf})
+    capture = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(capture):
+        run()
+    for t in out.values():
+        t.fill_(float("nan"))
+    capture.replay()
+    assert_bitwise(out, first, "score_max fixed-input replay")
+    k.neg_()
+    capture.replay()
+    scores = (q.double() @ k.double().transpose(-1, -2)) * scale
+    scores[0] = -torch.inf
+    scores[1, :, :, 123:] = -torch.inf
+    ref = torch.maximum(scores.amax(-1, keepdim=True), sink)
+    ref[0, :, 64:] = -torch.inf
+    torch.testing.assert_close(out["score_max"], ref.float(), atol=1e-4, rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_mla_score_max_batch_invariance(dtype):
+    inputs = _inputs(dtype, sq=65, sk=129)
+
+    def evaluate(operands):
+        run, out = _plan(*operands, scale=0.125)
+        run()
+        return snapshot(out)
+
+    batch = evaluate(inputs)
+    solo = evaluate(tuple(t[1:] for t in inputs))
+    assert_bitwise(solo, {name: value[1:] for name, value in batch.items()}, "sequence alone")
+    order = [1, 0, 1]
+    mixed = evaluate(tuple(t[order] for t in inputs))
+    assert_bitwise(mixed, {name: value[order] for name, value in batch.items()}, "reordered and duplicated")
+
+
+def test_standalone_score_max_rebinds_scale_and_storage(monkeypatch):
+    import cutlass.cute as cute
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q, k, v = _inputs(torch.float16)
+    o = torch.empty_like(v[:, :, : q.size(2)])
+    maximum = torch.empty(q.shape[:3], device=q.device, dtype=torch.float32)
+    plan = SdpaFwdDslSm90(q, k, v, o, sample_score_max=maximum, scale_softmax=0.125)
+    plan.check_support()
+    plan.compile()
+    monkeypatch.setattr(cute, "compile", lambda *a, **kw: pytest.fail("runtime scale or output pointer triggered a compile"))
+    ref = (q.double() @ k.double().transpose(-1, -2)).amax(-1).float()
+    with pytest.raises(ValueError, match="score_max_tensor presence"):
+        plan.execute(q, k, v, o)
+    for scale in (0.125, 0.25):
+        out_max = torch.full_like(maximum, float("nan"))
+        plan.execute(q, k, v, o, scale_softmax=scale, score_max_tensor=out_max)
+        torch.testing.assert_close(out_max, ref * scale, rtol=1e-5, atol=1e-4)
