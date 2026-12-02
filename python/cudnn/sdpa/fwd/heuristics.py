@@ -2472,7 +2472,7 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
     # The flavor the PACKED leg lands on, as mismatch() selects it: a dense-only small tile (Rubin d32 / d64) walks to d128.
     packed = SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga)
     packed_shape = _selected_d_shape(caps, facts, packed)
-    sm90_paged_thd = sm90_paged_thd_domain(caps, facts)
+    sm90_paged_thd = _sm90_paged_thd_split(caps, facts)
     native_d64 = supports_native_d64_pack(packed_shape, device_cc=facts.device_cc, fp8=not half, paged=facts.has_paged_kv, split_kv=split_kv or 1, cga=cga)
     return (
         True in caps.pack_gqas
@@ -2529,12 +2529,13 @@ def _sm107_paged_half(caps: Capabilities, facts) -> bool:
 
 def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
     """SM90 paged THD graphs that take the SM90 split model: causal prefill on the timed groups (sm90_paged_thd_split_20261130), and
-    decode / MTP (S_q <= 16) of any group, causal or mask-free (sm90_paged_thd_decode_20261201)."""
+    decode / MTP (S_q <= 16) of any group, causal or mask-free (sm90_paged_thd_decode_20261201). Neither study timed windows, sinks,
+    bias or kv_mask."""
     if not (sm90_paged_thd_domain(caps, facts) and facts.d_qk == facts.d_v and facts.d_qk in (64, 128, 256) and facts.h_kv > 0 and facts.h_q % facts.h_kv == 0):
         return False
-    if facts.causal and facts.h_q // facts.h_kv in (4, 8, 16):
-        return True
-    return facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q and facts.window_left is None and not (facts.has_sink or facts.has_bias or facts.has_kv_mask)
+    if facts.window_left is not None or facts.has_sink or facts.has_bias or facts.has_kv_mask:
+        return False
+    return (facts.causal and facts.h_q // facts.h_kv in (4, 8, 16)) or facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q
 
 
 def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
