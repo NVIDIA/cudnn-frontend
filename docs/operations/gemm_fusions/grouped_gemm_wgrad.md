@@ -45,7 +45,7 @@ The BF16 backend accepts:
 | --- | --- | --- | --- |
 | `a_tensor` | `(hidden, tokens_sum)` | `(tokens_sum, 1)` K-major or `(1, hidden)` M-major | `torch.bfloat16` |
 | `b_tensor` | `(tokens_sum, intermediate)` | `(1, tokens_sum)` K-major or `(intermediate, 1)` N-major | `torch.bfloat16` |
-| `offsets_tensor` | `(num_experts,)` | contiguous `(1,)` | `torch.int32` |
+| `offsets_tensor` | `(num_experts,)` | contiguous `(1,)` | `torch.int32` or `torch.int64` (values fit in int32) |
 | dense `wgrad_tensor` | `(num_experts, hidden, intermediate)` | `(hidden * intermediate, intermediate, 1)` | BF16, FP16, or FP32 |
 | one discrete output | `(hidden, intermediate)` | `(intermediate, 1)` | BF16, FP16, or FP32 |
 | `wgrad_ptrs` | `(num_experts,)` | contiguous `(1,)` | `torch.int64` |

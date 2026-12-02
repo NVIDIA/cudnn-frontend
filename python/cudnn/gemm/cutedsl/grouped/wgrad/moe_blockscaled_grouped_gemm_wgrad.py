@@ -428,7 +428,7 @@ class BlockScaledMoEGroupedGemmWgradKernel:
         scale_b: cute.Tensor,  # SFB (assembled block-scaled layout)
         out,  # Dense: cute.Tensor (experts, hidden, intermediate)
         # Discrete: cute.Pointer to int64[]
-        offs,  # Union[cute.Tensor, cute.Pointer] (experts,) cumsum end offsets, int32
+        offs,  # Union[cute.Tensor, cute.Pointer] (experts,) cumsum end offsets, int32 or int64
         workspace: cute.Tensor,  # expert-wise TMA desc (discrete only)
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
