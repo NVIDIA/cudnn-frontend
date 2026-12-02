@@ -40,9 +40,9 @@ class Forbid(importlib.abc.MetaPathFinder):
         if fullname.startswith('cudnn.conv.cutedsl.'):
             raise AssertionError('eager kernel import: ' + fullname)
 sys.meta_path.insert(0, Forbid())
-from cudnn.conv.frost.engine import FrostConvEngines
-from cudnn.engines.engine_ids import FROST_CONV_ID_BASE
-engines = FrostConvEngines({'conv_depthwise': FROST_CONV_ID_BASE + 1})
+from cudnn.conv.frost.fprop_engine import FrostConvFpropEngines
+from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
+engines = FrostConvFpropEngines({'conv_depthwise': FROST_CONV_FPROP_ID_BASE + 1})
 assert len(engines) == 1 and engines[0].name == 'conv_depthwise'
 """
     result = subprocess.run([sys.executable, "-c", probe], text=True, capture_output=True, timeout=90)

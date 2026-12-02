@@ -23,7 +23,7 @@ from cudnn.frost.device import compute_capability, current_device
 from cudnn.frost.workspace import Workspace, WorkspaceLayout
 
 from .configs import Config
-from .heuristics import analyze_facts as analyze
+from .fprop_heuristics import analyze_facts as analyze
 from .family_analyzer import Conv2dAnalysis
 
 

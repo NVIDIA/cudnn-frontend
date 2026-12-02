@@ -125,12 +125,12 @@ def test_single_legal_configuration_public_pin(monkeypatch, cudnn_handle, dtype)
 @pytest.mark.parametrize("knobs", [list(assignments())[i] for i in (0, 24, 48, 52)])
 @pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
 def test_unequal_spatial_padding(monkeypatch, cudnn_handle, knobs, dtype):
-    from cudnn.engines.engine_ids import FROST_CONV_ID_BASE
+    from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
     from shared_engine_utils import make_graph
 
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     graph = make_graph(image=(2, 32, 9, 11), weight=(32, 1, 3, 3), padding=(0, 2), dtype=dtype)
-    graph.create_execution_plan(FROST_CONV_ID_BASE + 1, knobs)
+    graph.create_execution_plan(FROST_CONV_FPROP_ID_BASE + 1, knobs)
     graph.select_plan(0)
     graph.check_support()
     graph.build_plans()

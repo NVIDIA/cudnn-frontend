@@ -14,7 +14,7 @@ pytestmark = pytest.mark.L0
 
 
 def facts(graph):
-    from cudnn.conv.frost.heuristics import analyze_facts as analyze
+    from cudnn.conv.frost.fprop_heuristics import analyze_facts as analyze
 
     return graph._facts_for(analyze)
 
@@ -170,12 +170,12 @@ def test_2d_reader_failure_records_diagnostic(monkeypatch, error):
 
 @pytest.mark.parametrize("error", [RuntimeError, ValueError])
 def test_dense_reader_retains_upstream_exception_behavior(monkeypatch, error):
-    from cudnn.conv.frost import heuristics
+    from cudnn.conv.frost import fprop_heuristics as heuristics
 
     def fail(graph):
         raise error("injected dense reader failure")
 
-    monkeypatch.setattr(heuristics, "analyze", fail)
+    monkeypatch.setattr(heuristics, "analyze_fprop", fail)
     graph = make_graph(image=(1, 64, 2, 7, 9), weight=(64, 64, 1, 3, 3), padding=(0, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1))
     with pytest.raises(error, match="injected dense reader failure"):
         facts(graph)
@@ -278,7 +278,7 @@ def test_declines_with_concrete_reason(case, reason):
 
 
 def test_legacy_description_survives_2d_decline():
-    from cudnn.conv.frost.graph_analyzer import analyze as legacy
+    from cudnn.conv.frost.graph_analyzer import analyze_fprop as legacy
 
     graph = make_graph(image=(1, 64, 2, 7, 9), weight=(64, 64, 1, 3, 3), padding=(0, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1), suffix=("tanh",))
     old, result = legacy(graph), facts(graph)
@@ -287,7 +287,7 @@ def test_legacy_description_survives_2d_decline():
 
 
 def test_legacy_decline_does_not_hide_new_fusion():
-    from cudnn.conv.frost.graph_analyzer import analyze as dense
+    from cudnn.conv.frost.graph_analyzer import analyze_fprop as dense
 
     graph = make_graph(suffix=("bias", "relu"))
     result = facts(graph)
@@ -311,7 +311,7 @@ def test_facts_recompute_while_mutable_and_share_once_frozen(monkeypatch):
 
 
 def test_dense_analysis_is_independent_of_the_family_cache():
-    from cudnn.conv.frost.engine import analyze as dense
+    from cudnn.conv.frost.fprop_engine import analyze_fprop as dense
 
     graph = make_graph(image=(1, 64, 2, 7, 9), weight=(64, 64, 1, 3, 3), padding=(0, 1, 1), stride=(1, 1, 1), dilation=(1, 1, 1))
     graph._freeze()

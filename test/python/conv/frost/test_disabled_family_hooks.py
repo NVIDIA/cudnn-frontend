@@ -12,12 +12,12 @@ pytestmark = pytest.mark.L0
 
 
 def conv_family():
-    return next(family for family in manifest.MANIFEST if family.name == "frost_conv")
+    return next(family for family in manifest.MANIFEST if family.name == "frost_conv_fprop")
 
 
 def test_only_convolution_declares_disabled_hook_elision():
     assert getattr(conv_family(), "skip_hooks_when_disabled", False)
-    assert all(not family.skip_hooks_when_disabled for family in manifest.MANIFEST if family.name != "frost_conv")
+    assert all(not family.skip_hooks_when_disabled for family in manifest.MANIFEST if family.name != "frost_conv_fprop")
 
 
 def test_disabled_policy_follows_the_declaration_not_the_family_name(monkeypatch):
@@ -37,7 +37,7 @@ def test_other_families_keep_their_declared_hook_resolution(monkeypatch, enabled
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", str(int(enabled)))
     monkeypatch.setattr(manifest, "_resolve", lambda family, ref, what: (family, ref, what))
     for family in manifest.MANIFEST:
-        if family.name != "frost_conv":
+        if family.name != "frost_conv_fprop":
             assert manifest.resolve_analyzer(family) == (family, family.analyzer, "analyzer")
             assert manifest.resolve_heuristics(family) == (family, family.heuristics, "heuristics")
 

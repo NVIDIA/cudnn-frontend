@@ -26,7 +26,7 @@ def test_decline_before_import(monkeypatch, scenario, reason, entry):
     from cudnn.conv.frost import engine_base, depthwise_engine
     from cudnn.frost import buffers, device
     from cudnn.engines.base import PlanConfig
-    from cudnn.engines.engine_ids import FROST_CONV_ID_BASE
+    from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
 
     class NoKernel(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname, path=None, target=None):
@@ -55,7 +55,7 @@ def test_decline_before_import(monkeypatch, scenario, reason, entry):
     monkeypatch.setattr(engine_base, "compute_capability", lambda ordinal: cc)
     monkeypatch.setattr(device, "compute_capability", lambda ordinal: cc)
     engine = depthwise_engine.ConvDepthwiseEngine()
-    engine.engine_id = FROST_CONV_ID_BASE + 1
+    engine.engine_id = FROST_CONV_FPROP_ID_BASE + 1
     with pytest.raises(NotImplementedError, match=reason):
         if entry == "check_support":
             engine.check_support(graph_for())
@@ -66,7 +66,7 @@ def test_decline_before_import(monkeypatch, scenario, reason, entry):
 def test_depthwise_is_explicit_opt_in(monkeypatch):
     from cudnn.engines import manifest
 
-    family = next(f for f in manifest.MANIFEST if f.name == "frost_conv")
+    family = next(f for f in manifest.MANIFEST if f.name == "frost_conv_fprop")
     assert family.slots["conv_depthwise"].opt_in is True
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     assert "conv_depthwise" not in family.offered_ids()

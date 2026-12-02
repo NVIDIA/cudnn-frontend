@@ -14,7 +14,7 @@ from .graph_analyzer import FpropGraph, analyze_fprop
 from .family_analyzer import Conv2dAnalysis, analyze as analyze_2d
 from . import placement
 
-_LOG = logging.getLogger("cudnn.conv.frost.heuristics")
+_LOG = logging.getLogger("cudnn.conv.frost.fprop_heuristics")
 
 
 def analyze_facts(graph):

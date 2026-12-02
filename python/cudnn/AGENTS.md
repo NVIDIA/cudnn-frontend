@@ -309,7 +309,7 @@ Follow the `cutedsl-kernel-integration` skill (`skills/cutedsl-kernel-integratio
 
 ### Adding a convolution graph engine family
 
-Use `conv/frost/heuristics.py` entry points and upstream dense analysis; keep
+Use `conv/frost/fprop_heuristics.py` entry points and upstream dense analysis; keep
 only the private 2D reader in `conv/frost/family_analyzer.py`. Dense and 2D
 analysis do not share cache identity or cross-reader exception isolation. Keep
 host configuration and

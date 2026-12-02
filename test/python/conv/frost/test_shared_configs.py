@@ -84,7 +84,7 @@ def test_schema_rejects_duplicate_names_ids_and_knob_meanings():
 
 
 def test_selector_preserves_mocked_rank_deduplicates_and_checks_legality():
-    from cudnn.conv.frost.heuristics import analyze_facts as analyze
+    from cudnn.conv.frost.fprop_heuristics import analyze_facts as analyze
     from cudnn.conv.frost.selector import FamilySelector
 
     s = schema()
@@ -172,7 +172,7 @@ def test_target_illegal_pin_is_a_decline_before_compilation(monkeypatch):
 
     from cudnn.conv.frost import engine_base
     from cudnn.conv.frost.configs import Config, ConfigSchema, KnobAxis, Variant
-    from cudnn.conv.frost.heuristics import analyze_facts as analyze
+    from cudnn.conv.frost.fprop_heuristics import analyze_facts as analyze
     from cudnn.conv.frost.selector import FamilySelector
     from cudnn.engines.base import PlanConfig
 

@@ -3,7 +3,7 @@
 
 # Convolution graph engines
 
-`frost_conv` serves rank-5 SM100 dense/block-scale convolution. `conv_depthwise`
+`frost_conv_fprop` serves rank-5 SM100 dense/block-scale convolution. `conv_depthwise`
 adds plain 2D depthwise convolution in slot 1 of the same engine family.
 Enable available engines with `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`.
 
@@ -180,7 +180,7 @@ configuration `(rows=8, columns=2, threads=64, vector=4)` is always excluded.
 
 ## Shared family lifecycle
 
-`heuristics.analyze_facts` uses upstream's dense analyzer for rank-5 graphs
+`fprop_heuristics.analyze_facts` uses upstream's dense analyzer for rank-5 graphs
 and a private 2D reader for rank-4 graphs. Frozen 2D records share FE's fact
 cache; mutable support probes recompute. Dense engine analysis is independent:
 there is no dense/shared cache-identity or cross-reader exception-isolation
@@ -200,7 +200,7 @@ An explicit legal pin can therefore work when automatic ranking declines a
 declaration with only one legal choice. Candidate validation and
 rank-preserving deduplication live in `selector.py`. Expose that selector on
 the engine's `selector` attribute; add its append-only manifest slot when a real
-kernel is ready. `heuristics.propose` transports offered configurations and
+kernel is ready. `fprop_heuristics.propose` transports offered configurations and
 one cuDNN marker. Depthwise placement follows the measured size rules above.
 A fitted configuration alone does not qualify a shape to lead cuDNN. Dense ranking builds on
 upstream's hook from #2089, keeping its BF16 C96 backend-first rule unchanged

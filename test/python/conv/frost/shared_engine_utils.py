@@ -46,13 +46,13 @@ def fixture_engine():
     from cudnn.conv.frost.configs import Config, ConfigSchema, KnobAxis, Variant
     from cudnn.conv.frost.engine_base import ConvFamilyEngine
     from cudnn.conv.frost.selector import FamilySelector
-    from cudnn.engines.engine_ids import FROST_CONV_ID_BASE
+    from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
 
     schema = ConfigSchema((Variant(0, (KnobAxis("block_size", cudnn.knob_type.BLOCK_SIZE, (64, 128), 64),)),))
 
     class FixtureEngine(ConvFamilyEngine):
         name = "conv_contract_fixture"
-        engine_id = FROST_CONV_ID_BASE + 99
+        engine_id = FROST_CONV_FPROP_ID_BASE + 99
         supported_sms = (100, 103, 107)
         selector = FamilySelector(
             schema,

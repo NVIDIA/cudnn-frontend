@@ -27,20 +27,20 @@ def assignments():
 
 
 def facts_for(**kwargs):
-    from cudnn.conv.frost.heuristics import analyze_facts as analyze
+    from cudnn.conv.frost.fprop_heuristics import analyze_facts as analyze
 
     return analyze(graph_for(**kwargs)).require_2d()
 
 
 def build_depthwise(monkeypatch, *, knobs=None, handle=None, **kwargs):
     from cudnn.engines import manifest
-    from cudnn.engines.engine_ids import FROST_CONV_ID_BASE
+    from cudnn.engines.engine_ids import FROST_CONV_FPROP_ID_BASE
 
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     graph = graph_for(**kwargs)
     if handle is not None:
         graph._handle = handle
-    engine_id = FROST_CONV_ID_BASE + 1
+    engine_id = FROST_CONV_FPROP_ID_BASE + 1
     assert manifest.engine_for_id(engine_id).name == "conv_depthwise"
     graph.create_execution_plan(engine_id, knobs)
     graph.select_plan(0)

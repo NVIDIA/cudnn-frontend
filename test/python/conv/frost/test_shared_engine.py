@@ -233,7 +233,7 @@ def test_explicit_replay_infers_layout_through_same_public_calls(monkeypatch, ca
         if prepare_bog:
             graph.build_operation_graph()
         # A direct fact lookup must not poison support with provisional layouts.
-        from cudnn.conv.frost.heuristics import analyze_facts as analyze
+        from cudnn.conv.frost.fprop_heuristics import analyze_facts as analyze
 
         graph._facts_for(analyze)
         pin = (fixture.engine_id, {cudnn.knob_type.KERNEL_CFG: 0, cudnn.knob_type.BLOCK_SIZE: 128}) if provider == "shared" else backend_pin
@@ -253,7 +253,7 @@ def test_explicit_replay_infers_layout_through_same_public_calls(monkeypatch, ca
 
 @pytest.mark.parametrize("inference", ["family", "public_bog", "backend_pin"])
 def test_multichannel_support_refreshes_facts_after_any_public_layout_inference(monkeypatch, caller_handle, inference):
-    from cudnn.conv.frost.heuristics import analyze_facts as analyze
+    from cudnn.conv.frost.fprop_heuristics import analyze_facts as analyze
     from cudnn.conv.frost.selector import FamilySelector
     from cudnn.engines import manifest
     from shared_engine_utils import channels_last
