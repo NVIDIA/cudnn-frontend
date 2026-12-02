@@ -1139,6 +1139,10 @@ class SdpaFwdDsl(APIBase):
         # (d256_f16_swap_ab.contract.cluster_reduce_decline); every other request declines at check_support.  None / False =
         # the two-launch form.
         cluster_reduce: Optional[bool] = None,
+        # APPENDED: compute the batch-invariant class (the graph's BATCH_INVARIANT numerical note): a row's bits depend
+        # only on its own inputs, never on the batch, its neighbours, the phase or the plan's placement. Served by the
+        # SM90 three-warpgroup body (config_sm90.TemplateParams.batch_invariant); every other adapter refuses it.
+        batch_invariant: bool = False,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1372,6 +1376,9 @@ class SdpaFwdDsl(APIBase):
         if cluster_reduce and not isinstance(self, SdpaFwdDslSm100):
             raise NotImplementedError("CLUSTER_K_REDUCE is a form of the SM100 D256 swap-AB split decode tile")
         self.cluster_reduce = bool(cluster_reduce)
+        if batch_invariant and not isinstance(self, SdpaFwdDslSm90):
+            raise NotImplementedError("the batch-invariant SDPA forward class is served by the SM90 three-warpgroup body")
+        self.batch_invariant = bool(batch_invariant)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -5994,6 +6001,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             flavor
             for flavor in _SM90_FLAVORS
             if flavor in _SM90_KERNEL_FILES and self.tile_m in (None, _SM90_FLAVOR_TILES[flavor][0]) and self.tile_n in (None, _SM90_FLAVOR_TILES[flavor][1])
+            # The batch-invariant class is the three-warpgroup body's 64-key tile.
+            and (not self.batch_invariant or flavor == _SM90_D512_FLAVOR)
         )
         selected_kernel = getattr(self, "_selected_kernel", None)
         self.flavor = selected_kernel.flavor if selected_kernel is not None else _sm90_pick_flavor(d_qk, d_v, pool, declared)
@@ -6137,6 +6146,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # The kernel specializes on the scale's sign; a literal zero stays zero.
         scale = self.scale_softmax
         scale_mode = _SM90_SCALE_ZERO if scale == 0 else _SM90_SCALE_NEGATIVE if scale < 0 else _SM90_SCALE_POSITIVE
+        if self.batch_invariant:
+            # Score-scale overflow is outside the class, so it has no wide path and no sign-specific anchors.
+            self._not_implemented_error_if(self.flavor != _SM90_D512_FLAVOR, "SM90 batch-invariant SDPA runs on the 64 x 64 three-warpgroup body")
+            self._not_implemented_error_if(scale_mode != _SM90_SCALE_POSITIVE, "SM90 batch-invariant SDPA requires a positive attn_scale")
+            self._not_implemented_error_if(self.bias_desc is not None, "SM90 batch-invariant SDPA does not support an additive bias")
+            self._not_implemented_error_if(self.split_kv > 1, "SM90 batch-invariant SDPA is unsplit")
         sched = self.sched_policy
         if sched is None:
             # The shared heuristic's first candidate and the sibling adapters' rule.
@@ -6198,6 +6213,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             causal_walk=causal_walk,
             has_bias=self.bias_desc is not None,
             bias_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
+            batch_invariant=self.batch_invariant,
         )
         self._native_d64 = selected_kernel.native_d64 if selected_kernel is not None else False
         if selected_kernel is None and (d_qk, d_v) == (64, 64) and not self.paged:
@@ -6218,8 +6234,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 bias=self.bias_desc is not None,
             )
             # The standalone adapter already serves these richer declarations
-            # on the D512 envelope; only select D64 inside its native subset.
-            self._native_d64 = why is None
+            # on the D512 envelope; only select D64 inside its native subset. The batch-invariant class keeps the
+            # three-warpgroup body.
+            self._native_d64 = why is None and not self.batch_invariant
         if causal_walk and D128_CAUSAL_WALK_ROUTE:
             # A plan of at most one item per CTA, or of L at least _D128_ROUTE_MAX_L, takes the one-tile record
             # (D128_CAUSAL_WALK_ROUTE) under the alignment the template reads and the CTA count compile() gives the
