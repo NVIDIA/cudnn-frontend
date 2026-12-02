@@ -2529,11 +2529,11 @@ def _sm107_paged_half(caps: Capabilities, facts) -> bool:
 
 def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
     """SM90 paged THD graphs that take the SM90 split model: causal prefill on the timed groups (sm90_paged_thd_split_20261130), and
-    decode / MTP (S_q <= 16) of any group, causal or mask-free (sm90_paged_thd_decode_20261201). Neither study timed windows, sinks,
-    bias or kv_mask."""
+    decode / MTP (S_q <= 16) of any group, causal or mask-free (sm90_paged_thd_decode_20261201). Neither study timed windows (left or
+    right), sinks, bias or kv_mask."""
     if not (sm90_paged_thd_domain(caps, facts) and facts.d_qk == facts.d_v and facts.d_qk in (64, 128, 256) and facts.h_kv > 0 and facts.h_q % facts.h_kv == 0):
         return False
-    if facts.window_left is not None or facts.has_sink or facts.has_bias or facts.has_kv_mask:
+    if facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask:
         return False
     return (facts.causal and facts.h_q // facts.h_kv in (4, 8, 16)) or facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q
 

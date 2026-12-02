@@ -2240,7 +2240,14 @@ def test_sm90_paged_thd_decode_splits_and_places():
     wide = f(b=64, s_kv=4096, max_total_seq_len_q=64)  # 512 unsplit CTAs
     assert placement.place(row, wide) == placement.TRAIL
     assert first(wide).split_kv in (None, 1)
-    # Windows and sinks stay outside both studies: unpacked, unsplit and behind the backend, decode and prefill alike.
-    for x in (f(window_left=1024), f(has_sink=True), f(s_q=64, max_total_seq_len_q=64, window_left=1024), f(s_q=64, max_total_seq_len_q=64, has_sink=True)):
+    # Windows (left or right) and sinks stay outside both studies: unpacked, unsplit and behind the backend, decode and prefill alike.
+    right = dict(causal=False, right_band_widening=True, right_bound=8, max_total_seq_len_q=4, s_q=4)
+    for x in (
+        f(window_left=1024),
+        f(has_sink=True),
+        f(**right),
+        f(s_q=64, max_total_seq_len_q=64, window_left=1024),
+        f(s_q=64, max_total_seq_len_q=64, has_sink=True),
+    ):
         assert first(x).pack_gqa is not True and first(x).split_kv in (None, 1)
         assert placement.place(row, x) == placement.TRAIL
