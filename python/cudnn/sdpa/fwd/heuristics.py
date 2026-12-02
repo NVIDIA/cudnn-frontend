@@ -2557,6 +2557,15 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
     g = facts.h_q // facts.h_kv if facts.h_kv else 0
     if g <= 1 or tile_m % g == 0:
         return False
+    if caps.sm_lo != 107:
+        # The SM100 FP8 bodies leave the choice to the packed-win test on the D128 flavor (the measured one) for decode-shaped
+        # graphs (S_q tokens within one cluster's packed rows), except where the split model would split a windowed packed
+        # launch: it counts the whole cache, not the window the kernel walks.
+        from .kernels.sm100.fp8_flavor_contract import padded_shape
+
+        if padded_shape(facts) != (128, 128) or facts.s_q > (tile_m // g) * ((knobs.cga if knobs else None) or 1):
+            return True
+        return _sm100_fp8_window_split_pack(caps, facts, knobs.cga if knobs else None)
     body = select_sm107_half_geometry(facts, replace(knobs or SdpaFwdKnobs(), pack_gqa=True))
     return facts.s_q > body.softmax_wgs * (body.query_tile // g) * body.cga
 
@@ -2864,6 +2873,16 @@ def _sm100_fp8_swap_ab_split(caps: Capabilities, facts, cga: Optional[int], pack
     from .kernels.sm100.fp8_flavor_contract import padded_shape
 
     return _sm100_fp8_d128_swap_ab_route(facts, padded_shape(facts), 1 if cga is None else cga, facts.s_q * pack_g)
+
+
+def _sm100_fp8_window_split_pack(caps: Capabilities, facts, cga: Optional[int]) -> bool:
+    """A windowed per-tensor FP8 graph on the SM100 / SM103 row, short enough for the window to bound the walk, whose packed
+    launch the split model splits (the launch underfills the part and :func:`_sm100_fp8_window_unsplit` does not apply)."""
+    if not (100 <= caps.sm_lo and caps.sm_hi < 107 and facts.is_fp8 and not facts.is_mxfp8 and facts.window_left is not None and facts.h_kv):
+        return False
+    g = facts.h_q // facts.h_kv
+    tokens = _pack_gqa_tile_q(caps, facts, 128, cga, split_kv=1) // g
+    return _swa_kv_tiles(facts, token_span=tokens, tile_n=128) <= SM100_FP8_WINDOW_UNSPLIT_MAX_TILES and _split_points(caps, facts, 128, 128, cga, g)[0] > 1
 
 
 def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int]) -> dict:
