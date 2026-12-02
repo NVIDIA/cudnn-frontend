@@ -54,6 +54,7 @@ from frost_test_utils import (
     assert_no_new_spills,
     cuda_launch_counts,
     nvdisasm_candidates,
+    packed_offsets_rows,  # noqa: F401
     requires_dsl,
     requires_rubin,
     select_engine,
@@ -436,6 +437,17 @@ def test_reject_sink(monkeypatch):
     assert _decline_reason(monkeypatch, sink=True) is not None
 
 
+def test_thd_declines_without_ragged_offsets(monkeypatch):
+    """The row addresses sequences at prefix(lengths) and never reads the bound ragged offsets, so it declines every
+    THD graph (a padded layout would be mis-addressed); the backend serves them. ``test_accept_thd`` keeps the row's own
+    THD conjunctions under ``packed_offsets_rows``."""
+    if _spec().capabilities.thd_ragged_offsets:
+        pytest.skip("this row reads the bound offsets")
+    reason = _decline_reason(monkeypatch, thd=True)
+    assert reason is not None and "ragged offsets" in reason, reason
+
+
+@pytest.mark.usefixtures("packed_offsets_rows")
 def test_accept_thd(monkeypatch):
     """Packed / ragged Q/K/V IS served on this row (the inverse of the reject this used to be -- test/AGENTS.md: invert, never
     delete): the packed path with the kv-blocked dS workspace, per-sequence lengths from the metadata buffer and per-sequence
@@ -496,6 +508,7 @@ def test_deterministic_follows_the_claim(monkeypatch):
         assert reason is not None
 
 
+@pytest.mark.usefixtures("packed_offsets_rows")
 def test_deterministic_thd_is_declined(monkeypatch):
     """The deterministic claim covers dense graphs; a deterministic THD graph is a typed decline."""
     reason = _decline_reason(monkeypatch, use_deterministic_algorithm=True, thd=True)

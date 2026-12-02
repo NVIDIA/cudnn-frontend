@@ -48,7 +48,9 @@ def test_legacy_record_delegates_and_only_native_serves_packed(thd, dtype):
     facts = _facts(d_qk=256, d_v=256, dtype=dtype, device_cc=(10, 7), thd=thd, max_total_seq_len_q=512, max_total_seq_len_kv=512)
     by_name = {s.name: s for s in ENGINE_SPECS}
     assert "owned by the explicit implementation" in mismatch(by_name["sdpa_bwd_sm107"].capabilities, facts)
-    assert mismatch(by_name["sdpa_bwd_sm107_d256_f16_4x1"].capabilities, facts) is None
+    native = mismatch(by_name["sdpa_bwd_sm107_d256_f16_4x1"].capabilities, facts)
+    # The native 4x1 row addresses sequences at prefix(lengths) and never reads the bound ragged offsets: it declines THD.
+    assert (native is None) == (not thd) and (not thd or "ragged offsets" in native), native
     assert (mismatch(by_name["sdpa_bwd_sm107_d256_f16_2x2"].capabilities, facts) is None) == (not thd)
 
 
