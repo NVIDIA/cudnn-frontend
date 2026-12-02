@@ -153,7 +153,10 @@ def test_dsl_gate_names_resolve_as_spelled():
         "floor",
     ]  # `floor` appended (a kernel's own DSL floor); FlashInfer passes `version` positionally
     assert list(inspect.signature(buffers.cutedsl_arch_requirement_error).parameters) == ["device_cc"]
-    assert list(inspect.signature(buffers.cutedsl_requirement_error).parameters) == ["what", "floor"]  # `floor` appended, same contract
+    # FlashInfer passes (what, floor) positionally; anything appended after them is keyword-only with a default.
+    params = list(inspect.signature(buffers.cutedsl_requirement_error).parameters.values())
+    assert [p.name for p in params[:2]] == ["what", "floor"]
+    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY and p.default is not inspect.Parameter.empty for p in params[2:])
     installed, version = buffers.cutedsl_state()
     assert isinstance(installed, bool)
     assert version is None or (isinstance(version, tuple) and len(version) == 2)

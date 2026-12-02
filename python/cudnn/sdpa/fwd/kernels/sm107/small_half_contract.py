@@ -8,6 +8,7 @@ from cudnn import data_type
 from cudnn.sdpa import band
 from ... import config_sm107 as config
 from .d128_f16_multi_q import contract as ordinary
+from .d192_f16_multi_q import contract as d192
 from .small_f16_batch_pair import contract as pair
 from .half_flavor_contract import padded_shape
 
@@ -27,6 +28,10 @@ def in_domain(facts):
         and padded_shape(facts) in ((32, 32), (64, 64), (128, 128), (192, 128))
         and (facts.uniform_dtype or (mixed and (facts.d_qk, facts.d_v) in ((64, 64), (128, 128))))
     )
+
+
+def pack_gqa_requires_divisible(implementation):
+    return getattr(_CONTRACTS[implementation], "PACK_GQA_REQUIRES_DIVISIBLE", True)
 
 
 def kv_padded(facts):
@@ -53,12 +58,20 @@ class Geometry:
             raise ValueError("n_chunk belongs to the other work-item implementation")
 
     @property
+    def _contract(self):
+        return d192 if self.d_flavor == 192 else _CONTRACTS[self.implementation]
+
+    @property
     def template(self):
-        return _CONTRACTS[self.implementation].TEMPLATE_NAME
+        return self._contract.TEMPLATE_NAME
 
     @property
     def kernel_file(self):
-        return _CONTRACTS[self.implementation].KERNEL_FILE
+        return self._contract.KERNEL_FILE
+
+    @property
+    def pack_gqa_requires_divisible(self):
+        return pack_gqa_requires_divisible(self.implementation)
 
     @property
     def cta_group(self):
