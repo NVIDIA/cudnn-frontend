@@ -4336,6 +4336,63 @@ initialisation unless listed), beta, initial state and state gradient.
 
 ### Fused GDN step kernels: per-geometry replay and batch invariance, no goldens
 
+#### Symbol naming validation, 2026-12-02 (UTC)
+
+The decode and verify kernel registrations remove the `cutlass` token while
+retaining the `cudnn` prefix and the original mangled function name, as required
+by Python Rule 6. This changes symbol metadata only; kernel arithmetic, dispatch,
+layouts and tolerances are unchanged. Existing L0 launch-facts cases check the
+actual profiler name as well as the entry's reported symbol, grid, block and
+shared-memory use; their prefix assertions are retained.
+
+Local configuration: RTX 5080 (cc 12.0), driver 610.57.04, Python 3.12,
+torch 2.15.0a0+875d815502.nv26.10, CUDA 13.4, cuDNN 9.30.0 and CuTe DSL 4.8.1.
+Source is `develop` at `b5717c5c6` plus the two registration changes.
+`cudnn.__file__` resolves to `/workspace/python/cudnn/__init__.py`, the mounted
+checkout under test, not the image's installed frontend wheel.
+
+Before the changes, the decode `rows1` and verify `req2-tok2` launch-facts cases
+both failed on their profiler-name prefixes. After the changes, from
+`test/python`:
+
+```bash
+python3 -m pytest linear_attention/frost/test_gdn_decode_fused.py \
+  linear_attention/frost/test_gdn_verify_fused.py -m L0 -q -rs \
+  -k 'launch_facts or deterministic or rank_geometry_rows_are_batch_invariant or rank_geometry_requests_are_batch_invariant or rank_geometry_matches_the_torch'
+```
+
+Result with CuTe DSL 4.8.1: **195 passed**, no skips or failures. This includes
+the seven GPU profiler-name cases, forward raw-byte replay and CUDA-graph
+replay, all five per-rank geometries' batch-invariance cases, and independent
+FP64 Torch reference checks. The byte checks include FP8/BF16 outputs, FP32
+state, convolution history and reader tickets. In particular,
+`Geometry(2, 8, 4096)` is now measured on this cc 12.0 device.
+
+The complete two-module L0 run was also repeated in the same container after
+selecting CuTe DSL 4.8.0, the version used by the reported CI lane:
+
+```bash
+python3 -m pytest linear_attention/frost/test_gdn_decode_fused.py \
+  linear_attention/frost/test_gdn_verify_fused.py -m L0 -q -rs \
+  --junitxml=/evidence/full-4.8.0.xml
+```
+
+Result: **602 passed, 112 skipped**, no failures, in 281.36 s. All seven GPU
+profiler-name cases pass. The skips are 109 shared-memory form declines on
+this device, two checks requiring a second GPU, and one saved-reference-set
+check without supplied files. They are coverage gaps, not passes. The full
+run also retains independent Torch references, byte replay, cross-form
+comparisons, batch invariance and CUDA-graph replay; no tolerances or tests
+were changed. Logs and JUnit evidence are under `/tmp/fe-2963/` on the local
+host (`/evidence` inside the test container).
+
+These direct-call entries are inference-only; backward is unsupported. No
+goldens were changed or regenerated. Saved reference-kernel operand/output
+sets were not supplied; the independent Torch reference is a separate
+correctness check, not a replacement for those saved-set comparisons.
+SM100, SM103, SM107 and other cc 12.x devices were not rerun for this change;
+earlier measurements below remain separate evidence.
+
 The fused decode / MTP-verify step entries (`cudnn.linear_attention.frost.gdn_decode_fused` / `gdn_verify_fused`) carry their determinism
 cells inside their own modules (`linear_attention/frost/test_gdn_decode_fused.py`, `test_gdn_verify_fused.py`; the FlashInfer plan-API twin in
 `test_flashinfer_gdn_backend.py`), at the default geometry (16 K / 48 V heads, hidden 5120) and at five per-rank geometries ((1, 8, 8192),
