@@ -108,7 +108,8 @@ def _get_handle(device: torch.device):
 
 
 # Configs no plan serves, so an eligibility probe does not rebuild them on every call. Same bound and eviction.
-_unsupported: Dict[tuple, Exception] = {}
+# Holds the message, not the exception: a re-raised exception keeps every raising call's frames (and tensors) alive.
+_unsupported: Dict[tuple, str] = {}
 
 
 def _cached_graph(key, build):
@@ -120,11 +121,11 @@ def _cached_graph(key, build):
         hit = _graph_cache.get(key)  # racing builder may have won
         if hit is None:
             if key in _unsupported:
-                raise _unsupported[key]
+                raise cudnn.cudnnGraphNotSupportedError(_unsupported[key])
             try:
                 hit = _graph_cache[key] = build()
             except cudnn.cudnnGraphNotSupportedError as e:
-                _unsupported[key] = e
+                _unsupported[key] = str(e)
                 while len(_unsupported) > _GRAPH_CACHE_MAX:
                     _unsupported.pop(next(iter(_unsupported)))
                 raise
@@ -534,6 +535,8 @@ def _sdpa_fwd_impl(
         o_stride = tuple(_out.stride()) if _out is not None else _like_layout_stride((B, H_q, S_q, D_v), q)  # O adopts Q's layout
         stats_stride = (H_q * S_q, S_q, 1, 1)
 
+    if is_paged and k.shape[3] != D_qk:
+        raise ValueError(f"paged k pool head width {k.shape[3]} must equal q's D_qk={D_qk}")
     _check_same_device(q, k=k, v=v, sinks=sinks, seq_len_q=seq_len_q, seq_len_kv=seq_len_kv, block_table=block_table)
     has_sinks = sinks is not None
     has_seq_lens = not is_thd and (seq_len_q is not None or seq_len_kv is not None)
@@ -552,8 +555,8 @@ def _sdpa_fwd_impl(
         D_qk,
         D_v,
         tuple(q.stride()),
-        tuple(k.stride()),
-        tuple(v.stride()),
+        k_stride if is_paged else tuple(k.stride()),  # paged: the pool extents (num_pages, page_size) are in the descriptor
+        v_stride if is_paged else tuple(v.stride()),
         tuple(o_stride),
         attn_scale,
         is_causal,

@@ -243,6 +243,88 @@ def test_paged_op_has_no_backward():
 
 
 @pytest.mark.L0
+def test_pool_size_is_part_of_the_graph_identity(overrides, monkeypatch):
+    """Pools that differ only in page count share strides; the larger one's table addresses pages the smaller lacks,
+    so it needs its own graph (a plan bounded by the declared pool would read zeros there)."""
+    from cudnn.sdpa.fwd import torch_op
+
+    call = _paged_inputs([1, 1, 1], [300, 64, 200], 8, 2, 128, 64)
+    common = dict(is_causal=True, window_size=[-1, 0], enable_gqa=True)
+    if overrides.varlen_rejection_reasons(**call, **common):
+        pytest.skip("no cuDNN plan on this GPU")
+    n = call["key"].shape[0]
+    grown = dict(call, block_table=call["block_table"] + n)
+    grown.update(key=torch.cat([torch.zeros_like(call["key"]), call["key"]]), value=torch.cat([torch.zeros_like(call["value"]), call["value"]]))
+    built, build = [], torch_op._build_graph
+    monkeypatch.setattr(torch_op, "_build_graph", lambda *a, **kw: built.append(1) or build(*a, **kw))
+    for c in (call, grown):
+        out, _, _ = _varlen(c, **common)
+        err = (out.float() - _reference(c, (-1, 0))).abs().max().item()
+        assert err < 2e-2, f"{c['key'].shape[0]} pages: max abs error {err:.4f}"
+    assert len(built) == 1, "the grown pool reused the smaller pool's graph"
+
+
+@pytest.mark.L0
+def test_paged_k_width_must_match_q():
+    call = _paged_inputs([1, 1], [64, 64], 8, 8, 128, 64)
+    q = call["query"].view(2, 1, 8, 128).transpose(1, 2)
+    with pytest.raises(ValueError, match="D_qk"):
+        torch.ops.cudnn.sdpa_fwd(
+            q, call["key"][..., :64].contiguous(), call["value"], 128**-0.5, is_causal=True, causal_bottom_right=True,
+            seq_len_q=torch.ones(2, dtype=torch.int32, device="cuda"), seq_len_kv=call["seqused_k"],
+            block_table=call["block_table"], return_lse=False,
+        )  # fmt: skip
+
+
+@pytest.mark.L0
+def test_fake_eligibility_probe_leaves_eager_decode_intact(overrides):
+    """An eligibility probe under fake tensors (as torch.compile traces) must not leave state an eager call reuses."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    call = _paged_inputs([1, 1, 1, 1, 1], [100, 300, 64, 9, 700], 8, 8, 128, 64)
+    common = dict(is_causal=True, window_size=[-1, 0])
+    with FakeTensorMode(allow_non_fake_inputs=True) as mode:
+        fake = {n: mode.from_tensor(t) if isinstance(t, torch.Tensor) else t for n, t in call.items()}
+        overrides.varlen_rejection_reasons(**fake, **common)
+    if overrides.varlen_rejection_reasons(**call, **common):
+        pytest.skip("no cuDNN plan on this GPU")
+    out, _, _ = _varlen(call, **common)
+    err = (out.float() - _reference(call, (-1, 0))).abs().max().item()
+    assert err < 2e-2, f"max abs error {err:.4f}"
+
+
+@pytest.mark.L0
+def test_unsupported_config_cache_keeps_no_call_frames():
+    """A config no plan serves is remembered, but repeated rejections must not keep earlier calls' inputs alive."""
+    import gc
+    import weakref
+
+    from cudnn.sdpa.fwd import torch_op
+
+    class Payload:
+        pass
+
+    key, refs = ("test-unsupported", object()), []
+
+    def build():
+        refs.append(weakref.ref(payload := Payload()))
+        raise cudnn.cudnnGraphNotSupportedError(f"no plan for {payload!r}")
+
+    def call():
+        refs.append(weakref.ref(payload := Payload()))  # noqa: F841 (a frame local, as a caller's tensors are)
+        torch_op._cached_graph(key, build)
+
+    try:
+        for _ in range(3):
+            with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="no plan"):
+                call()
+        gc.collect()
+        assert len(refs) == 4 and all(r() is None for r in refs), "a rejected call's locals are still referenced"
+    finally:
+        torch_op._unsupported.pop(key, None)
+
+
+@pytest.mark.L0
 @_needs_out
 def test_public_paged_decode_reaches_the_provider(overrides):
     """``varlen_attn_out`` with a KV cache under ``sdpa_kernel(CUDNN_ATTENTION)``: when Torch's own selector admits

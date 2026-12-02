@@ -26,8 +26,10 @@ the boundary with no reshape or copy.
 
 ``torch_attn::_varlen_attn`` / ``_varlen_attn_out`` / ``_varlen_attn_backward`` are overridden the same way for
 calls that selected cuDNN. Paged KV (``block_table`` + ``seqused_k``) is served forward-only, and a step with one
-query per sequence runs as dense ``(B, H, 1, D)`` queries. ``num_splits=1`` is served by BATCH_INVARIANT plans or
-declined. ``SdpaOverrides.varlen_rejection_reasons`` answers eligibility with the predicate the override serves by.
+query per sequence runs as dense ``(B, H, 1, D)`` queries. A call carrying ``num_splits=1`` is served by
+BATCH_INVARIANT plans or declined. ``SdpaOverrides.varlen_rejection_reasons`` answers eligibility with the predicate
+the override serves by. Torch's public varlen selector does not consult it yet: its built-in cuDNN rules reject every
+``num_splits``, so such a call reaches the provider only through a selector that asks it.
 
 Hybrid fallback to the C++ worker ops (bit-exact with the shadowed native
 kernel): attn_bias, dropout_p > 0, and the padded dense backward (per-batch
@@ -193,19 +195,10 @@ def _next_pow2(n: int) -> int:
     return 1 << max(n - 1, 0).bit_length()
 
 
-_ones_cache: dict = {}
-
-
 def _ones(n: int, device) -> torch.Tensor:
-    """Read-only per-sequence query lengths of a decode step (one token each). Cached only when made eagerly: a
-    fill recorded under stream capture runs only on replay."""
-    key = (n, device)
-    t = _ones_cache.get(key)
-    if t is None:
-        t = torch.ones(n, dtype=torch.int32, device=device)
-        if not torch.cuda.is_current_stream_capturing():
-            _ones_cache[key] = t
-    return t
+    """Per-sequence query lengths of a decode step (one token each). Made per call on the current stream: a cached
+    tensor would need ordering against its fill on every other stream, and a fake-mode probe would cache a fake."""
+    return torch.ones(n, dtype=torch.int32, device=device)
 
 
 def _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal=False, scale=None, window_size=None, enable_gqa=False, seqused_k=None, block_table=None, num_splits=None, **_):  # fmt: skip
@@ -435,10 +428,10 @@ class SdpaOverrides:
     def varlen_rejection_reasons(self, *, needs_backward: bool = False, **call) -> list:
         """Why this provider would not serve a varlen call that selects cuDNN; empty when it serves it.
 
-        ``call`` holds ``torch_attn::_varlen_attn``'s arguments by name (``query`` ... ``num_splits``). When the
-        switch is on, Torch's varlen selector asks this instead of applying its built-in cuDNN rules, so the
-        provider's capability needs no Torch change. The answer is the predicate the override serves by, and a
-        positive answer means a plan was built (and cached) for the call.
+        ``call`` holds ``torch_attn::_varlen_attn``'s arguments by name (``query`` ... ``num_splits``). It is the
+        hook for a varlen selector that asks the provider in place of its built-in cuDNN rules; Torch's selector
+        does not call it yet. The answer is the predicate the override serves by, and a positive answer means a plan
+        was built (and cached) for the call.
         """
         return _varlen_rejection_reasons(needs_backward, call)
 
