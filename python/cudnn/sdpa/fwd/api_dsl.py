@@ -6173,6 +6173,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._not_implemented_error_if(scale_mode != _SM90_SCALE_POSITIVE, "SM90 batch-invariant SDPA requires a positive attn_scale")
             self._not_implemented_error_if(self.bias_desc is not None, "SM90 batch-invariant SDPA does not support an additive bias")
             self._not_implemented_error_if(self.split_kv > 1, "SM90 batch-invariant SDPA is unsplit")
+        packed_score_max = getattr(selected_kernel, "packed_score_max", False)
         sched = self.sched_policy
         if sched is None:
             # The shared heuristic's first candidate and the sibling adapters' rule.
@@ -6181,8 +6182,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             sched not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2), "SM90 SDPA supports only NATURAL/LPT/LPT_L2 single-tile scheduling"
         )
         self._not_implemented_error_if(
-            self.thd and sched != SCHED_NATURAL,
-            "SM90 SDPA: THD walks its live units with the natural single-tile work decoder; SCHED_LPT and SCHED_LPT_L2 are dense-only",
+            self.thd and sched != SCHED_NATURAL and not (packed_score_max and self.is_causal and sched == SCHED_LPT),
+            "SM90 THD uses natural scheduling; causal packed MLA score_max also supports LPT",
         )
         self._not_implemented_error_if(
             self.pack_gqa and not pack_gqa_supported(h_q, h_kv, tile_m, partial=True),
@@ -6201,7 +6202,6 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # D128 only, read at call time (the module constants above); causal plans as D128_PERSISTENT_CAUSAL_WALK says.
         persistent, causal_walk = _sm90_d128_persistence(self.flavor, band["causal"])
         native_mla = has_score_max and (d_qk, d_v) == _SM90_MLA_PREFILL_SHAPE and not (self.thd or self.paged or self.batch_invariant) and self.split_kv == 1
-        packed_score_max = getattr(selected_kernel, "packed_score_max", False)
         if native_mla or self.seq_q_lens_present or self.seq_kv_lens_present:
             # MLA uses one work tile per CTA.
             # Runtime lengths can make any item empty. The dedicated D128

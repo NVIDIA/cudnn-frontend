@@ -804,8 +804,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
     if params.sched_policy not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2):
         raise ValueError(f"{name} supports only NATURAL/LPT/LPT_L2 single-tile scheduling")
-    if params.thd_varlen and params.sched_policy != SCHED_NATURAL:
-        raise ValueError(f"{name} THD uses the natural single-tile work decoder")
+    if params.thd_varlen and params.sched_policy != SCHED_NATURAL and not (params.packed_score_max and params.causal and params.sched_policy == SCHED_LPT):
+        raise ValueError(f"{name} THD uses the natural single-tile work decoder; causal packed MLA score_max also supports LPT")
     if params.scale_mode not in (SCALE_POSITIVE, SCALE_ZERO, SCALE_NEGATIVE):
         raise ValueError(f"{name} scale mode must be positive, zero, or negative")
     if params.thd_varlen:

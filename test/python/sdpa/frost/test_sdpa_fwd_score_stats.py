@@ -110,6 +110,20 @@ def test_sm90_mla_score_max_prefers_row_split_at_8k():
     assert heuristics.recommend("A", tiny, owners)[0].engine_id == 20540
 
 
+def test_sm90_packed_mla_scheduler_domain():
+    from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_NATURAL
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.contract import NAME
+
+    caps = _caps(NAME)
+    facts = _facts(device_cc=(9, 0), thd=True, causal=True, h_q=4, h_kv=4, s_q=8192, s_kv=8192, d_qk=192, has_score_sum_exp=False)
+    assert heuristics._sched_points(caps, facts) == [SCHED_LPT, SCHED_NATURAL]
+    for change in ({"s_q": 128}, {"h_q": 32, "h_kv": 32}, {"window_left": 64}):
+        assert heuristics._sched_points(caps, replace(facts, **change)) == [SCHED_NATURAL, SCHED_LPT]
+    for change in ({"causal": False}, {"has_score_max": False}, {"d_qk": 128}):
+        assert engines.effective_sched_policies(caps, replace(facts, **change)) == {SCHED_NATURAL}
+
+
 @pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128)])
 def test_sm90_score_max_selects_unsplit_three_wg(dims):
     from cudnn.sdpa.fwd import engines, heuristics

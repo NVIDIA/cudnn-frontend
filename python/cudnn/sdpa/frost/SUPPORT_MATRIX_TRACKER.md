@@ -596,6 +596,9 @@ unsplit, unpaged FP16/BF16 graphs (including 192×128 MLA). Sinks count as an ex
 A trimmed dense query or keyless row without a sink receives −∞.
 For packed THD 192×128, the same engine writes either Stats or `score_max` through its packed FP32 row port.
 Each sequence uses the output’s own offsets and live Q length. Token-major and head-major packing are supported.
+For causal packed MLA with `score_max`, engine 20540 also offers plain LPT. It dispatches high query tiles
+first across heads and sequences while retaining the THD grid and the within-row reduction order.
+The heuristic prefers LPT for plain causal MLA with at least 2048 declared query positions and at most 16 query heads.
 Engine 20541 also serves this output at Dqk=192, Dv=128 for dense full or causal prefill, optionally with Stats.
 One CTA computes 128 query rows in two independent 64-row warpgroups and streams keys in 64-token tiles.
 Bias, explicit lengths, windows, sinks, packing and split KV are outside this MLA specialization. The three engines are default candidates ranked using the retained historical
@@ -769,14 +772,14 @@ The following are **declined, pending**:
 | Tight-tail dense layouts outside `dense_flex` | Shared eligibility; native declaration |
 | THD PackGQA and THD split-KV | Shared eligibility; native declaration |
 | Head-major THD data, including `S_max == 1` | Shared eligibility where detectable; native declaration always |
-| THD with `SCHED_LPT` or `SCHED_LPT_L2` | Native declaration at build |
+| THD with `SCHED_LPT_L2`, or `SCHED_LPT` outside causal packed MLA score_max | Shared scheduler domain and native declaration |
 
 Explicit records stay partial: `{}` exports `{}` before and after build.
 The adapter defaults to unpacked execution. Dense causal and right-widened
 declarations take LPT_L2 while one KV head's K+V (`S_kv·(D_QK+D_V)·2` bytes)
 fits 50 MiB and LPT above it, the shared SM100/SM120 rule; others take NATURAL. Heuristics use the shared
 ordering (for example, 8/2 GQA packs first at `S_q=32`, unpacked first at `S_q=1024`), and
-THD offers NATURAL/unpacked only. Requested values remain unchanged; public
+causal packed MLA score_max additionally offers plain LPT. Requested values remain unchanged; public
 float and string knob keys follow shared integer coercion. Tiles are 64/64, plus
 128/128 at exact (128, 128) (the dedicated D128 template, offered unpacked and
 unsplit and proposed first where it serves the graph),

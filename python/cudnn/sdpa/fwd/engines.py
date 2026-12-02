@@ -1326,6 +1326,10 @@ def effective_sched_policies(capabilities: Capabilities, facts: "ga.SdpaGraphFac
     """
     if knobs is not None and sm120_decode_tile(capabilities, knobs.tile_m):
         return frozenset({SCHED_NATURAL})
+    if facts.thd and capabilities.sm_lo == 90:
+        if facts.has_score_max and facts.causal and (facts.d_qk, facts.d_v) in capabilities.packed_score_max_d_shapes:
+            return frozenset({SCHED_NATURAL, SCHED_LPT})
+        return frozenset({SCHED_NATURAL})
     selected = _selected_d_shape(capabilities, facts, knobs)
     if selected is not None:
         for shape, shape_domain in capabilities.sched_policies_by_d_shape:

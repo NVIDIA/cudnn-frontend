@@ -63,7 +63,7 @@ from cudnn.frost.tile_dsl.handles import GmemTileTmaSlice, SmemTile
 from cudnn.frost.tile_dsl.mask import compute_kv_loop_bounds
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16, opaque_f32_zero
 from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
-from cudnn.frost.tile_dsl.scheduler import SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_tile_coords, lpt_tile_coords
+from cudnn.frost.tile_dsl.scheduler import SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_tile_coords, lpt_tile_coords
 from cudnn.frost.tile_dsl.thd import TENSOR_MAP_QWORDS, THD_MAPS_OFF, thd_port_origin
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
 from cudnn.sdpa.fwd.config_sm100 import pack_gqa_group_size
@@ -222,8 +222,8 @@ class SM90FusedMultiHeadAttentionForward:
             SMEM region.
         :param is_causal: Apply the causal upper bound to QK (``MASK_CAUSAL``).
         :param sched_policy: CTA order over the (Q tile, head, batch) tiles.
-            ``SCHED_NATURAL`` launches the 3-D grid; ``SCHED_LPT`` and ``SCHED_LPT_L2``
-            launch one axis that ``kernel`` unflattens.
+            Dense LPT policies decode a flat grid. THD uses its bound 3-D grid for
+            natural order and for the plain LPT order of causal packed MLA with score_max.
         :param bottom_right: Anchor the diagonal at ``delta = kv_len - q_len`` instead
             of 0.
         :param window_size_left: Sliding-window offset ``W``: key ``k`` is visible from
@@ -1899,8 +1899,7 @@ class SM90FusedMultiHeadAttentionForward:
                 bars.mb_inv_sum_xfer_full.init()
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync()
-        # One (Q tile, head, batch) work tile per CTA; the LPT policies unflatten the
-        # single grid axis they launch.
+        # One (Q tile, head, batch) work tile per CTA.
         tile, head, batch = cute.arch.block_idx()
         if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2):
             # A block holds a power of two of whole KV groups -- one KV head and the
@@ -1922,6 +1921,13 @@ class SM90FusedMultiHeadAttentionForward:
                 row_bytes,
                 l2_bytes,
             )
+        elif cutlass.const_expr(self.thd_varlen and self.sched_policy == SCHED_LPT):
+            # The prepared THD launch binds a 3-D grid. Use its actual Q extent, which can differ
+            # from the declaration. Flatten in 64 bits: each grid axis fits int32, their product need not.
+            q_tiles = cute.arch.grid_dim()[0]
+            ordinal = (cutlass.Int64(batch) * self.heads + head) * q_tiles + tile
+            row, head_idx, batch_idx = lpt_tile_coords(ordinal, cutlass.Int64(self.heads), cutlass.Int64(self.b), q_tiles)
+            tile, head, batch = cutlass.Int32(row), cutlass.Int32(head_idx), cutlass.Int32(batch_idx)
         elif cutlass.const_expr(self.sched_policy != SCHED_NATURAL):
             tile, head, batch = lpt_tile_coords(tile, cutlass.Int32(self.heads), cutlass.Int32(self.b), cutlass.Int32(self.q_tiles))
         elif cutlass.const_expr(self.thd_split):
@@ -2046,7 +2052,7 @@ class SM90FusedMultiHeadAttentionForward:
             port_tma_desc(o, self.heads_per_tile, self.Q_TILE, self.tma_orders[3], batched=self.thd_split),
         )
         # The LPT policies launch the same tiles on one axis, which kernel unflattens.
-        # THD is NATURAL, over ceil(thd_max_sq / tokens_per_tile) tiles.
+        # THD retains its rectangular grid for both natural and LPT order.
         grid = (self.q_tiles, self.heads, self.b)
         if cutlass.const_expr(self.sched_policy != SCHED_NATURAL or self.split_kv > 1):
             grid = (self.q_tiles * self.heads * self.b, 1, self.split_kv)

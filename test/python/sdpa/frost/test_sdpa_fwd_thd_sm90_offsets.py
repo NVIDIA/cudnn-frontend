@@ -70,6 +70,7 @@ def _run_padded_full(
     handles=False,
     score_max=False,
     scale=None,
+    sched_policy=None,
 ):
     """Build and execute a padded THD forward graph on the SM90 row; returns the packed Q/K/V,
     the O (and Stats) storage and the per-port geometry. ``stats`` is None, ``"token_major"``
@@ -172,7 +173,7 @@ def _run_padded_full(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, "sdpa_fwd_sm90_f16_three_wg")
+    _select_engine(g, "sdpa_fwd_sm90_f16_three_wg", sched_policy=sched_policy)
     g.check_support()
     g.build_plans()
     workspace = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
@@ -390,3 +391,19 @@ def test_sm90_thd_mla_score_max_replay(packing, dtype, scale):
     maxima.fill_(_SENTINEL)
     graph.replay()
     assert torch.equal(maxima, previous)
+
+
+def test_sm90_packed_mla_causal_tile_order():
+    from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_NATURAL
+
+    # Unequal lengths, partial tiles and a zero-Q sequence. Padded gaps also catch writes by idle CTAs.
+    args = ([89, 0, 131], [97, 5, 80], {"q": [0, 8, 2], "o": [4, 2, 11], "stats": [2, 12, 1]})
+
+    def outputs(policy):
+        _, storage, _ = _run_padded(*args, h_q=3, h_kv=3, mask="causal", stats="token_major", score_max=True, sched_policy=policy)
+        return storage["o"], storage["stats"]
+
+    natural = outputs(SCHED_NATURAL)
+    lpt = outputs(SCHED_LPT)
+    for expected, actual in zip(natural, lpt):
+        assert torch.equal(expected, actual)
