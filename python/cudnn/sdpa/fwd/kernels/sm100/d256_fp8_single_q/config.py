@@ -262,7 +262,7 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         SPLIT_KV=int(params.split_kv),
         PACK_GQA=int(params.pack_gqa),
         QH_PER_KH=int(params.qh_per_kh),
-        PACK_G=_pack_g(params, CfgD256.TILE_M, partial=False),
+        PACK_G=_pack_g(params, CfgD256.TILE_M, partial=False, requires_divisible=False),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         EPILOGUE_GATE=0,
