@@ -1085,6 +1085,16 @@ def test_windowed_fp8_sink_keeps_the_unsplit_plan():
     assert _split_points(caps, windowed, 128, 128, 1, 8) == [1]
 
 
+@pytest.mark.parametrize("d, short_walk_rule", [(64, True), (128, True), (256, False)])
+def test_fp8_short_window_walk_unsplit_rule_covers_only_the_small_head_bodies(d, short_walk_rule):
+    """The short-walk unsplit exception is measured on the D64 / D128 bodies only; wider FP8 flavors keep the wave rule alone."""
+    from cudnn.sdpa.fwd.heuristics import _sm100_fp8_window_unsplit
+
+    caps = _row_caps("sdpa_fwd_prefill_sm100_fp8")
+    facts = _fp8_sink_decode((10, 0), d=d, has_sink=False, window_left=256, causal=True, bottom_right=True)
+    assert _sm100_fp8_window_unsplit(caps, facts, 128, 128, 1, 8) is short_walk_rule
+
+
 # SM100 / SM103 per-tensor FP8 paged decode (page 16, bf16 O, bottom-right causal): the timed plans of a cell, keyed
 # (body, pack_gqa, split_kv, cga, sched_policy), in us of CUDA-graph replay (cuDNN 9.30, 148 SMs; swap-AB ignores sched).
 # One cell per chooser: the window-clipped split model, the short-walk unsplit rule, NATURAL under a window, swap-AB residency.

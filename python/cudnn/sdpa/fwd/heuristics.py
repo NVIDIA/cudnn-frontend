@@ -2798,19 +2798,19 @@ def _sm90_decode_split(caps: Capabilities, facts) -> bool:
 # runs unsplit: its kernels walk only the window, so a split adds waves and a combine and finds no idle SM to fill.
 SM100_FP8_WINDOW_UNSPLIT_MIN_WAVES = 1.5
 SM100_FP8_WINDOW_UNSPLIT_MAX_TILES = 20
-# A window walk of at most this many KV tiles runs unsplit at any launch size: a split's second launch costs more than the few
-# tiles it takes off the walk.
+# On the D64 / D128 bodies (measured there only), a window walk of at most this many KV tiles runs unsplit at any launch size: a
+# split's second launch costs more than the few tiles it takes off the walk.
 SM100_FP8_WINDOW_UNSPLIT_SHORT_TILES = 8
 
 
 def _sm100_fp8_window_unsplit(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int) -> bool:
-    """A windowed per-tensor FP8 graph on the SM100 / SM103 row with a short window walk, or one whose unsplit launch already fills
-    the part (see the constants)."""
+    """A windowed per-tensor FP8 graph on the SM100 / SM103 row whose unsplit launch already fills the part, or a D64 / D128 one
+    with a short window walk (see the constants)."""
     if not (100 <= caps.sm_lo and caps.sm_hi < 107 and facts.is_fp8 and not facts.is_mxfp8 and facts.window_left is not None):
         return False
     rows = _pack_gqa_tile_q(caps, facts, tile_m, cga, split_kv=1)
     walk = _swa_kv_tiles(facts, token_span=rows // pack_g, tile_n=tile_n or 128)
-    if walk <= SM100_FP8_WINDOW_UNSPLIT_SHORT_TILES:
+    if walk <= SM100_FP8_WINDOW_UNSPLIT_SHORT_TILES and _sm100_small_fp8(caps, facts):
         return True
     launch = _split_launch(caps, facts, tile_m, tile_n, cga, pack_g)
     ctas = launch.q_tiles * launch.heads_q * facts.b * launch.ctas_per_tile
