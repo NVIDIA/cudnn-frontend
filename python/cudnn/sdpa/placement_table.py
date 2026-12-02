@@ -926,8 +926,25 @@ SMALL_PART_TRAILS: Dict[Tuple[str, Tuple[int, int]], Tuple[int, FrozenSet[Tuple]
 entries say: those entries were fit on larger parts."""
 
 
-def lookup(row: str, facts) -> Optional[bool]:
+def divisor_pack_key(row: str, facts) -> Optional[Tuple]:
+    """The class a Rubin decode / verify graph whose GQA group does not divide the 128-row tile had while the row packed only
+    divisors of it: ``gqa_unpacked`` up to the decode depth, ``gqa_partial`` at verify depth. None for every other graph. The row
+    now packs such groups whole, which reads K/V once where those classes' FROST plans read it per head, so their measured
+    FROST answers still hold (placement.place consults them first)."""
+    if row != "sdpa_fwd_prefill_sm107":
+        return None
     key = class_key(row, facts)
+    if key is None or key[8] != "gqa" or key[4] not in ("q1", "mtp", "verify"):
+        return None
+    group = facts.h_q // facts.h_kv
+    if group <= 1 or 128 % group == 0:
+        return None
+    return key[:8] + ("gqa_partial" if key[4] == "verify" else "gqa_unpacked",) + key[9:]
+
+
+def lookup(row: str, facts, key: Optional[Tuple] = None) -> Optional[bool]:
+    """The measured verdict for ``facts`` in its class, or in ``key`` when given; None where no entry answers."""
+    key = class_key(row, facts) if key is None else key
     small = None if key is None else SMALL_PART_TRAILS.get(key[:2])
     if small is not None and 0 < (facts.device_sm_count or 0) < small[0] and key[3:9] in small[1]:
         return False

@@ -6590,6 +6590,28 @@ synccheck7 and racecheck4 passed, zero diagnostics. The final published tests
 also pass the smallest D32 head envelope boundary separately (1 case).
 Other GPU results are not inferred from this native SM107 qualification.
 
+### Native SM107 half D128 whole-group PackGQA (2026-12-01)
+
+The native multi-Q body packs whole GQA groups that do not divide its 128-row
+tile; each tile then leaves `128 % G` dead rows. `TestNativeD128DensePaged`
+adds three cases (`test_whole_group_replay_batch_and_golden`) to the six
+existing ones. G10 FP16 runs CGA2 unsplit; G24 BF16 runs CGA1 split 4; G10
+BF16-Q with E4M3 K/V runs CGA2 split 4. All three pass the existing replay,
+batch-isolation, changed-input capture and CPU-double reference checks. G24
+leaves five tokens per tile, so a dead row's `row // G` names a live token of
+another CTA. With the split-partial store guard reverted, that case fails its
+reference (525 elements, max 0.012); with the guard it passes.
+
+Control for groups that divide the tile: the six existing cases were recorded
+with `CUDNN_DETERMINISM_RECORD` on develop and on this change in the same
+runtime. All six records are byte-identical (inputs and outputs).
+
+Runtime: SM107 204 SM, driver 13050, Python 3.12.16, Torch 2.14.1+cu130,
+cuDNN 9.24.0, CuTeDSL 4.8.0, FE 1.34 bindings rebuilt from this branch. Strict
+suite: `40 passed, 9 skipped` (the nine skips are golden comparisons: no golden
+exists for this runtime key). The three new goldens are committed under this
+runtime's key. GPUs other than SM107 are not covered by this change.
+
 ### Native SM107 half D64 dense/THD paging (2026-11-10)
 
 `test_sdpa_fwd_dsl_sm107.py::TestNativeD64Paged` qualifies physical D64

@@ -16,8 +16,10 @@ class TestNativeD128DensePaged:
     test_page_boundaries = staticmethod(_checks.test_page_boundaries)
 
     from native_d128_dense_paged_determinism import test_replay_batch_and_golden as _determinism
+    from native_d128_dense_paged_determinism import test_whole_group_replay_batch_and_golden as _whole_group
 
     test_replay_batch_and_golden = staticmethod(_determinism)
+    test_whole_group_replay_batch_and_golden = staticmethod(_whole_group)
 
 
 @pytest.mark.L0

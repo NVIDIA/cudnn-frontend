@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Graph and standalone native partial PackGQA admission and retained captures."""
+"""Native SM107 PackGQA of GQA groups that do not divide the 128-row tile: admission, numerics and retained captures."""
 
 import inspect
-import math
 
 import pytest
 
@@ -32,8 +31,92 @@ def test_native_dense_partial_admission(group, monkeypatch):
         assert _half_mismatch(f, knobs) is None
         assert _half_mismatch(f, dataclasses.replace(knobs, split_kv=2)) is None
     assert engines.mismatch(caps, facts, dataclasses.replace(knobs, cga=1)) is not None
-    for changed in (dict(attn_scale_prefolded=True), dict(h_q=6), dict(d_qk=256, d_v=256), dict(has_paged_kv=True)):
+    for changed in (dict(attn_scale_prefolded=True), dict(h_q=2 * 129), dict(d_qk=256, d_v=256), dict(has_paged_kv=True)):
         assert engines.mismatch(caps, dataclasses.replace(facts, **changed), knobs) is not None
+
+
+@pytest.mark.parametrize("group", [3, 5, 9, 10, 127])
+def test_whole_group_admission(group, monkeypatch):
+    """The multi-Q body packs any whole group that fits its tile, and declines a group larger than the tile with no divisor."""
+    import dataclasses
+
+    from test_sdpa_fwd_dsl_sm107 import _caps, _f16_facts
+
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd import engines
+
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    multi_q = _caps("sdpa_fwd_sm107_d128_multi_q")
+    facts = _f16_facts(h_q=group * 2, h_kv=2, s_q=4, s_kv=4096, padded=True, has_paged_kv=True, page_size=16)
+    for dims, cga, split in (((128, 128), 1, 4), ((128, 128), 2, 1), ((64, 64), 1, 2)):
+        knobs = engines.SdpaFwdKnobs(cga=cga, pack_gqa=True, split_kv=split)
+        assert engines.mismatch(multi_q, dataclasses.replace(facts, d_qk=dims[0], d_v=dims[1]), knobs) is None
+    knobs = engines.SdpaFwdKnobs(cga=1, pack_gqa=True, split_kv=1)
+    assert engines.mismatch(multi_q, dataclasses.replace(facts, h_q=2 * 129), knobs) is not None
+
+
+@pytest.mark.parametrize(
+    "dims,cga,split,s_q",
+    [((128, 128), 1, 4, 4), ((128, 128), 2, 1, 8), ((64, 64), 1, 2, 4), ((192, 128), 2, 1, 4)],
+    ids=["d128-cga1-split4-q4", "d128-cga2-q8", "d64-cga1-split2-q4", "d192x128-cga2-q4"],
+)
+@pytest.mark.parametrize("group", [5, 6, 9, 10, 12, 40, 96])
+def test_whole_group_dense_paged(group, dims, cga, split, s_q, monkeypatch):
+    """Dense-query paged decode / MTP (the generation graph) on the whole-group packed tile, every Q row against the reference."""
+    import cudnn
+    import torch
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from sm107_half_test_utils import _rubin_only
+    from test_sdpa_fwd_paged_sm100 import _run_graph
+
+    _rubin_only()
+    if dims != (128, 128) and group not in (5, 10):
+        pytest.skip("the other flavors run a reduced group set")
+    original = SdpaFwdDslSm100.compile
+    seen = []
+
+    def compile_native(api):
+        original(api)
+        assert api._k_mod.__file__.endswith("sm107/d128_f16_multi_q/kernel.py")
+        assert (api._k_mod.CFG.PACK_G, api._k_mod.CFG.CTA_MMA, api._k_mod.CFG.SPLIT_KV) == (group, cga, split)
+        seen.append(True)
+
+    monkeypatch.setattr(SdpaFwdDslSm100, "compile", compile_native)
+    _run_graph(
+        3,
+        2 * group,
+        2,
+        dims[0],
+        16,
+        64,
+        [1024, 257, s_q],
+        cga == 2,
+        dtype=torch.bfloat16 if group % 2 else torch.float16,
+        stats=dims != (192, 128),
+        s_q=s_q,
+        sink=group == 10,
+        window_left=73 if group == 9 else None,
+        causal_br=True,
+        d_v=dims[1],
+        pack_gqa=True,
+        v_hnd=cga != 2,
+        replay=True,
+        arch="sm107",
+        explicit_knobs={
+            cudnn.knob_type.TILE_CGA_M: cga,
+            cudnn.knob_type.SPLIT_KV: split,
+            cudnn.knob_type.PACK_GQA: 1,
+        },
+    )
+    assert seen
+
+
+@pytest.mark.parametrize("heads,cga", [(20, 2), (36, 1), (40, 2)], ids=["g5-cga2", "g9-cga1", "g10-cga2"])
+def test_whole_group_paged_thd(heads, cga):
+    """Ragged (THD) queries over paged KV, the FlashInfer context graph, on the whole-group packed tile."""
+    from test_sdpa_fwd_paged_thd_origins import test_paged_thd_origins_rebind_and_capture
+
+    test_paged_thd_origins_rebind_and_capture(128, "bfloat16", "hnd", "token", cga, 1, True, heads_override=heads, cpu_reference=True)
 
 
 @pytest.mark.parametrize("dtype_name", ["bfloat16", "float16"])
@@ -103,7 +186,7 @@ def test_native_dense_partial_graph_rebind(cudnn_handle, dtype_name, with_stats,
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    owner = "sdpa_fwd_prefill_sm107" if dims == (96, 80) else "sdpa_fwd_sm107_d128_multi_q"
+    owner = "sdpa_fwd_sm107_d128_multi_q"
     index = next(i for i in range(g.get_execution_plan_count()) if g.get_plan_name_at_index(i).split("[", 1)[0] == owner)
     engine, knobs = g.get_engine_and_knobs_at_index(index)
     # Pin the same tile knobs for native D64 and the larger flavors.
@@ -131,7 +214,7 @@ def test_native_dense_partial_graph_rebind(cudnn_handle, dtype_name, with_stats,
     compiled_api = inspect.getclosurevars(selected._compiled.default_stream).nonlocals["api"]
     assert compiled_api._k_mod.__file__.endswith("sm107/d128_f16_multi_q/kernel.py")
     cfg = compiled_api._k_mod.CFG
-    assert (cfg.PACK_G, cfg.CGA_M, cfg.SPLIT_KV) == (math.gcd(group, 128), 2, splits)
+    assert (cfg.PACK_G, cfg.CGA_M, cfg.SPLIT_KV) == (group, 2, splits)
     stream = torch.cuda.Stream()
     saved_stream = cudnn.get_stream(cudnn_handle)
     captures, bindings = [], []
