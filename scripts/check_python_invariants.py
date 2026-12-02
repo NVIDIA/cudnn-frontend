@@ -75,6 +75,7 @@ KERNEL_PREFIX_ROOTS = (
     "python/cudnn/sdpa/",
     "python/cudnn/engram/",
     "python/cudnn/rope/",
+    "python/cudnn/quantize/",
     "python/cudnn/row_quantize/",
     "python/cudnn/row_argmax/",
     "python/cudnn/linear_attention/frost/common/state_snapshot.py",
