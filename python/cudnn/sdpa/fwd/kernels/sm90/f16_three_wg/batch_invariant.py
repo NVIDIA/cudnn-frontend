@@ -19,6 +19,22 @@ from cudnn import data_type
 from .contract import Geometry as _ThreeWgGeometry
 
 NAME = "sdpa_fwd_sm90_bi"
+# Keys per absolute chunk: config_sm90.BI_CHUNK_TILES tiles of 64.
+CHUNK_KEYS = 512
+
+
+def split_domain(facts) -> bool:
+    """Whether the split placement (KV_CHUNK_SPLIT) serves the graph: dense queries and merged chunks."""
+    return not facts.thd and max(facts.d_qk, facts.d_v) <= 256
+
+
+def chunk_count(facts) -> int:
+    """The split placement's CTA count per row: the absolute chunks of the launch's KV envelope (paged: the table
+    capacity, rounded up to whole pages as the adapter launches it)."""
+    s_kv = facts.s_kv
+    if facts.has_paged_kv and facts.page_size:
+        s_kv = -(-s_kv // facts.page_size) * facts.page_size
+    return -(-s_kv // CHUNK_KEYS)
 
 
 def in_domain(facts):
@@ -43,8 +59,13 @@ def mismatch(facts, knobs):
             return "the batch-invariant class is the 64 x 64 tile"
         if knobs.cga not in (None, 1):
             return "the batch-invariant class runs one-CTA clusters"
-        if (knobs.split_kv or 1) != 1:
-            return "the batch-invariant class is unsplit"
+        if knobs.kv_chunk_split:
+            if not split_domain(facts):
+                return "KV_CHUNK_SPLIT serves dense queries at head dims up to 256"
+            if knobs.split_kv not in (None, chunk_count(facts)):
+                return "KV_CHUNK_SPLIT runs one CTA per absolute 512-key chunk; SPLIT_KV is that count, never tuned"
+        elif (knobs.split_kv or 1) != 1:
+            return "the batch-invariant class splits KV only by absolute chunk (KV_CHUNK_SPLIT=1)"
     return None
 
 
@@ -57,5 +78,6 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     knobs = knobs or knob_type()
     if knobs.sched_policy is None:
         knobs = replace(knobs, sched_policy=0)
+    knobs = replace(knobs, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
     geometry = Geometry()
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

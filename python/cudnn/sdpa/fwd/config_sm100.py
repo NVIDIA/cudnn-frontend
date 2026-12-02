@@ -259,7 +259,7 @@ def supports_scalar_kv_tail_split(d_shape, *, device_cc, fp8, pertensor):
         return False
     if fp8:
         return d_shape == (128, 128) and pertensor
-    return d_shape in ((64, 64), (128, 128), (192, 128), (256, 256), (512, 512))
+    return d_shape in ((64, 64), (128, 128), (192, 128), (256, 256), (512, 512)) or (device_cc == (10, 7) and d_shape == SM100_NATIVE_D576_SHAPE)
 
 
 def supports_quantized_split_sink(*, device_cc, pertensor, thd, d_shape=None, paged=False):
