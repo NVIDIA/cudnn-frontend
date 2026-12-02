@@ -40,9 +40,10 @@ from typing import Dict, List, Optional, Tuple
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Int32, const_expr, dsl_user_op, extract_mlir_values, new_from_mlir_values
+from cutlass.cutlass_dsl import Boolean, Int32, const_expr, dsl_user_op, extract_mlir_values, new_from_mlir_values
 from cutlass.cute.typing import AddressSpace
 from cutlass._mlir import ir
+from cutlass._mlir.dialects import nvvm
 
 from .moe_persistent_scheduler import MoEPersistentTileScheduler, MoEWorkTileInfo, atomic_add_i32
 from .moe_utils import ceil_div, compute_expert_token_range
@@ -172,7 +173,20 @@ class MoEStreamingOutputChunkSignalTileScheduler(MoEPersistentTileScheduler):
                 cute.arch.store_async_dsmem(dynamic_state.broadcast_ptr, atomic_idx, full_barrier_ptr, lane_idx, loc=loc, ip=ip)
             self._cluster_producer_commit(loc=loc, ip=ip)
         dynamic_state.producer_state.advance()
-        self.cluster_pipeline.consumer_wait(dynamic_state.consumer_state)
+        consumer_full_barrier_ptr = self.cluster_pipeline.sync_object_full.get_barrier(dynamic_state.consumer_state.index, loc=loc, ip=ip)
+        broadcast_arrived = Boolean(False)
+        while not broadcast_arrived:
+            # try_wait.parity.acquire.cluster: the leader's st.async completes this barrier from another CTA, and the
+            # default .acquire.cta does not order the read of the broadcast slot after that store.
+            broadcast_arrived = Boolean(
+                nvvm.mbarrier_wait_parity(
+                    consumer_full_barrier_ptr.to_llvm_ptr(),
+                    Int32(dynamic_state.consumer_state.phase).ir_value(),
+                    nvvm.MBarrierWaitKind.TRY,
+                    scope=nvvm.MemScopeKind.CLUSTER,
+                    order=nvvm.MemOrderKind.ACQUIRE,
+                )
+            )
         return broadcast_tensor[0]
 
     @dsl_user_op
