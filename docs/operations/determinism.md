@@ -566,9 +566,13 @@ for replay, batch-invariance, and stress-test results.
   cc 10.0 and cc 10.3, SM107 on cc 10.7 (a VR200-class part, 212 SMs);
   SM90 is declined by type. The entries also serve
   SM120-class parts (compute capability 12.x; verified on cc 12.0 with the
-  forms a 99 KB per-CTA opt-in holds, at the default geometry and four of
-  the five shards -- `Geometry(2, 8, 4096)` is unverified there) with the
-  same statuses; this page has no SM120 column.
+  forms a 99 KB per-CTA opt-in holds, at the default geometry and five
+  per-rank shards) with the same statuses; this page has no SM120 column.
+  The [symbol naming validation](../../test/python/determinism_goldens/README.md#symbol-naming-validation-2026-12-02-utc)
+  adds RTX 5080/cc 12.0 forward replay, batch-invariance and independent
+  reference evidence for all five shards, including `Geometry(2, 8, 4096)`.
+  Backward is unsupported for these inference-only entries. That validation
+  does not extend coverage to other cc 12.x devices or rerun SM100/103/107.
 - Shared-expert decode pair (`SharedExpertDecode`): no determinism switch; the
   accumulation order of every output element is a function of the geometry
   alone (`K_SPLIT` pinned per geometry -- never per part: a GPU too small for
