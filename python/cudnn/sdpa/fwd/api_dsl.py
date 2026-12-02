@@ -79,6 +79,7 @@ from cudnn.sdpa.fwd.config_sm107 import SM107_MXFP8_THD_SHAPES as _SM107_MXFP8_T
 from cudnn.sdpa.fwd.config_sm107 import SM107_EPILOGUE_GATE_SHAPES as _SM107_EPILOGUE_GATE_SHAPES
 from cudnn.sdpa.fwd.config_sm107 import SM107_SCORE_STATS_SHAPES as _SM107_SCORE_STATS_SHAPES
 from cudnn.sdpa.fwd.config_sm107 import SM107_BIAS_D_SHAPES as _SM107_BIAS_D_SHAPES
+from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole
 from cudnn.sdpa.fwd.config_sm100 import SM100_BIAS_D_SHAPES as _SM100_BIAS_D_SHAPES
 from cudnn.sdpa.fwd.config_sm100 import sm100_bias_auto_cga as _sm100_bias_auto_cga
 from cudnn.sdpa.fwd.config_sm100 import sm100_bias_mode_pick as _sm100_bias_mode_pick
@@ -2101,6 +2102,13 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             return not causal_covers_tail
         return False
 
+    def _decode_tile_pack_g_divisor(self) -> bool:
+        """Whether the half D128 decode tile compiles its divisor PackGQA form (``config_common.decode_tile_packs_whole``)."""
+        if self._device_cc == (10, 7) or self._fp8 or self.thd or not self.pack_gqa or self.flavor != _SM100_DECODE_FLAVOR or self.cga != 1:
+            return False
+        b, h_kv = int(self.q_desc.shape[0]), int(self.k_desc.shape[1])
+        return not decode_tile_packs_whole(b, h_kv, self.window_left is not None, _device_sm_count(self.q_desc.device))
+
     def _effective_tile_n(self) -> int:
         """The KV tile width this plan renders: the request, else -- on the Rubin small tiles -- the heuristics' measured pick
         (``config_sm107.sm107_tile_n_pick``: 64 for a bias TOGETHER WITH a kv_mask, for a bias at one or two 128-wide kv tiles and for the
@@ -3120,7 +3128,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                     int(h_qo),
                     int(h_kv),
                     partial=_partial,
-                    requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", True),
+                    # The SM100 / SM103 half D128 decode tile (dense, cga1) packs the whole group whatever its divisibility.
+                    requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", True)
+                    and not (self._device_cc != (10, 7) and not self._fp8 and not self.thd and self.flavor == _SM100_DECODE_FLAVOR and self.cga == 1)
+                    or self._decode_tile_pack_g_divisor(),
                 )
                 and not (self._device_cc == (10, 7) and self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))),
                 f"PackGQA requires h_q/h_kv to {'share a factor with' if _partial else 'divide'} the kernel tile_m; got h_q/h_kv = {int(h_qo)}/{int(h_kv)}",
@@ -4376,6 +4387,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             ragged_q=self.thd_decode_leg,
             pack_gqa=self.pack_gqa,
             qh_per_kh=int(self.q_desc.shape[1]) // int(self.k_desc.shape[1]),
+            pack_g_divisor=self._decode_tile_pack_g_divisor(),
             split_kv=self.split_kv,
             # d64 defaults to cga1, the width cuDNN's own native kernel picks
             # for this geometry: the collective cga2 MMA exists to halve

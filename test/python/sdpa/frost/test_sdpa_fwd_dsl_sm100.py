@@ -3633,6 +3633,8 @@ class TestDecodeLiveColumns:
     test_features = staticmethod(_graph.test_live_columns_graph_features)
     test_existing_routes = staticmethod(_graph.test_live_columns_keep_existing_routes)
     test_replay_batch = staticmethod(_determinism.test_live_columns_replay_batch)
+    test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
+    test_window_boundary_replay_batch = staticmethod(_determinism.test_window_one_wave_boundary_replay_batch)
     test_golden = staticmethod(_determinism.test_live_columns_golden)
     test_warm_refill = staticmethod(_determinism.test_live_columns_warm_refill)
 

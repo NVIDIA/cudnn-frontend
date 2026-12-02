@@ -10901,3 +10901,21 @@ From `test/python`:
 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 python -m pytest sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py -m "L0 or L1"
 ```
+
+## SM100/SM103 half D128 single-Q whole-group PackGQA (2026-12-02)
+
+Suites: `sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py::test_whole_group_replay_batch` (G10 S_q 4,
+G6 S_q 13 split 4, G3 S_q 8; one KV head, no window) and `::test_window_one_wave_boundary_replay_batch` (G10 S_q 4,
+G6 S_q 2 split 4; window 73), both also collected through `test_sdpa_fwd_dsl_sm100.py::TestDecodeLiveColumns`. The
+single-Q decode tile packs a group that does not divide its 128 rows whole, except a windowed launch below one wave of
+(batch, KV head) units, which compiles the divisor form. The cases check repeat replay, batch reordering, duplication
+and a 513-sequence batch by raw bytes, plus retained capture with changed V and restored inputs, against an FP64
+reference. In the boundary cases the small batches run the divisor form and the 513-sequence batch the whole group;
+each sequence's bytes match across the two. No goldens are recorded for these cases.
+
+Environment: an SM100 part (cc 10.0, 68 SMs), cuDNN 9.29, CUDA 13.2, CuTeDSL 4.8.0. Result: **11 passed, 4 skipped**
+(the four skips are the existing live-column golden lookups, which have no goldens for this part). Not run on cc 10.3.
+
+```bash
+pytest sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py -m L0 -q
+```

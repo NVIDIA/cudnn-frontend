@@ -2555,6 +2555,9 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
     g = facts.h_q // facts.h_kv if facts.h_kv else 0
     if g <= 1 or tile_m % g == 0:
         return False
+    if caps.sm_lo != 107:
+        # The SM100 half row and its single-Q owner: decode-shaped graphs only (S_q tokens within one tile).
+        return facts.s_q > tile_m // g
     body = select_sm107_half_geometry(facts, replace(knobs or SdpaFwdKnobs(), pack_gqa=True))
     return facts.s_q > body.softmax_wgs * (body.query_tile // g) * body.cga
 
