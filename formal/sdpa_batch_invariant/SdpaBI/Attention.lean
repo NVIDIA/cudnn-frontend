@@ -201,7 +201,7 @@ def mergeScaled (a b : State) : State :=
   let a2 := ATerm.ex2 (.add b.m (neg m))
   ⟨m, .fma b.l a2 (.mul a.l a1), .fma b.o a2 (.mul a.o a1)⟩
 
-def Core.merge (G : Core) : State → State → State := if G.lazy then mergeScaled else merge
+def Core.merge (G : Core) : State → State → State := if G.lazy then mergeScaled else SdpaBI.merge
 
 /-- The walk order of tiles in a chunk and of chunks in a row: SM90 descending, SM100 ascending. -/
 def Core.order (G : Core) (xs : List Nat) : List Nat := if G.asc then xs else xs.reverse
