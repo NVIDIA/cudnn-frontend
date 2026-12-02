@@ -5538,9 +5538,9 @@ def lower_dsl_prefill(
             and api.split_kv == 1
         )
         or (
-            # The shared SM100 lookahead over Rubin page pools, at D256 and its envelopes (D192/V192).
+            # The SM100 lookahead over page pools (shared on Rubin), at D256 and its envelopes (D192/V192).
             facts.thd
-            and lowering_row_name == "sdpa_fwd_prefill_sm107"
+            and (lowering_row_name == "sdpa_fwd_prefill_sm107" or (lowering_row_name == "sdpa_fwd_prefill_sm100" and facts.device_cc in _THD_ORIGIN_CCS))
             and api.flavor == (256, 256)
             and facts.has_paged_kv
             and not (facts.is_fp8 or facts.is_mxfp8)
