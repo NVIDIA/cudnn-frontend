@@ -238,8 +238,9 @@ def test_paged_op_has_no_backward():
         )  # fmt: skip
     except cudnn.cudnnGraphNotSupportedError as e:
         pytest.skip(f"no cuDNN plan on this GPU: {e}")
-    with pytest.raises(NotImplementedError, match="block_table"):
-        o.sum().backward()
+    else:
+        with pytest.raises(NotImplementedError, match="block_table"):
+            o.sum().backward()
 
 
 @pytest.mark.L0
