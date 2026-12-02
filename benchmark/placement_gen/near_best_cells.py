@@ -102,6 +102,12 @@ def _legs(rows):
     return {k: {leg: v[0] for leg, v in legs.items()} for k, legs in seen.items() if all(len(legs.get(leg, ())) == 1 for leg in _LEGS)}
 
 
+def _tensor_json(t, q_dtype):
+    out = [list(t.get_dim()), list(t.get_stride())]
+    dtype = t.get_data_type() if hasattr(t, "get_data_type") else q_dtype
+    return out + ["dt:" + dtype.name] if dtype is not None and dtype != q_dtype else out
+
+
 def _facts_json(f) -> dict:
     """Non-default SdpaGraphFacts fields; dtypes by name, strides as a tuple."""
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
@@ -111,7 +117,8 @@ def _facts_json(f) -> dict:
     for name, v in ((fl.name, getattr(f, fl.name)) for fl in dataclasses.fields(f)):
         if name.endswith("_t"):
             if v is not None:  # a tensor: its dims and strides when it has them, else only its presence
-                out[name] = [list(v.get_dim()), list(v.get_stride())] if hasattr(v, "get_stride") else True  # dtype is the graph's
+                # dims and strides when it has them (plus its dtype where that is not Q's), else only its presence
+                out[name] = _tensor_json(v, f.dtype) if hasattr(v, "get_stride") else True
             continue
         if v == defaults.get(name, dataclasses.MISSING):
             continue
@@ -250,8 +257,10 @@ def extract(boards, out, fp8_facts=()):
 
 def _tensors(f):
     """The Q / K / V / O operands and sequence-length tensors the harnesses declare: BSHD-physical (THD token-major) Q / O,
-    K / V likewise or, paged, the head-major page pool; K / V carry ``kv_dtype`` when it is set (FP8-KV). Placement and
-    admissibility read their geometry and dtype. Captured FP8 graphs record no operands, so they get these too."""
+    K / V likewise or, paged, the head-major page pool of ``paged_pool_counts`` pages (1 where no count was recorded). K / V
+    carry ``kv_dtype`` when it is set (FP8-KV); O carries ``dtype_o`` except on the per-tensor FP8 backward, where O is a
+    payload in Q's dtype and ``dtype_o`` names the gradients. Placement and admissibility read their geometry and dtype.
+    Captured FP8 graphs record no operands, so they get these too."""
     from types import SimpleNamespace
 
     def tensor(dims, strides, dtype=f.dtype):
@@ -262,12 +271,13 @@ def _tensors(f):
     def bshd(h, s, d, dtype=f.dtype):
         return tensor((f.b, h, s, d), (s * h * d, d, h * d, 1), dtype)
 
-    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk), o_t=bshd(f.h_q, f.s_q, f.d_v))
+    o_dtype = f.dtype if f.is_fp8 and f.is_backward else (f.dtype_o or f.dtype)
+    kw = dict(q_t=bshd(f.h_q, f.s_q, f.d_qk), o_t=bshd(f.h_q, f.s_q, f.d_v, o_dtype))
     if f.has_paged_kv:
         page = f.page_size
-        for name, d in (("k_t", f.d_qk), ("v_t", f.d_v)):
+        for name, d, pages in (("k_t", f.d_qk, f.paged_pool_counts[0]), ("v_t", f.d_v, f.paged_pool_counts[1])):
             stride = f.k_t.get_stride() if f.k_t is not None and name == "k_t" else (page * d * f.h_kv, page * d, d, 1)
-            kw[name] = tensor((1, f.h_kv, page, d), tuple(stride), kv_dtype)
+            kw[name] = tensor((pages or 1, f.h_kv, page, d), tuple(stride), kv_dtype)
         kw.update(paged_k_table_t=SimpleNamespace(), paged_v_table_t=SimpleNamespace(), seq_kv_t=SimpleNamespace())
     else:
         kw.update(k_t=bshd(f.h_kv, f.s_kv, f.d_qk, kv_dtype), v_t=bshd(f.h_kv, f.s_kv, f.d_v, kv_dtype))
@@ -300,12 +310,13 @@ def facts_from_json(kw):
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
     names = {fl.name for fl in dataclasses.fields(SdpaGraphFacts)}
-    dtype = getattr(cudnn.data_type, kw["dtype"][3:])
+    q_dtype = getattr(cudnn.data_type, kw["dtype"][3:])
     out = {}
     for k, v in kw.items():
         if k.endswith("_t"):
+            dtype = getattr(cudnn.data_type, v[2][3:]) if isinstance(v, list) and len(v) > 2 else q_dtype
             out[k] = (
-                SimpleNamespace(get_dim=lambda d=tuple(v[0]): d, get_stride=lambda s=tuple(v[1]): s, get_data_type=lambda: dtype)
+                SimpleNamespace(get_dim=lambda d=tuple(v[0]): d, get_stride=lambda s=tuple(v[1]): s, get_data_type=lambda t=dtype: t)
                 if isinstance(v, list)
                 else SimpleNamespace()
             )

@@ -71,13 +71,14 @@ def _fixture():
 
 
 def _facts(kw) -> SdpaGraphFacts:
-    dtype = getattr(cudnn.data_type, kw["dtype"][3:])
+    q_dtype = getattr(cudnn.data_type, kw["dtype"][3:])
     out = {}
     for k, v in kw.items():
         if k.endswith("_t"):
-            # A declared operand: its geometry when recorded, else only its presence.
+            # A declared operand: its geometry (and its dtype where that is not Q's) when recorded, else only its presence.
+            dtype = getattr(cudnn.data_type, v[2][3:]) if isinstance(v, list) and len(v) > 2 else q_dtype
             out[k] = (
-                SimpleNamespace(get_dim=lambda d=tuple(v[0]): d, get_stride=lambda s=tuple(v[1]): s, get_data_type=lambda: dtype)
+                SimpleNamespace(get_dim=lambda d=tuple(v[0]): d, get_stride=lambda s=tuple(v[1]): s, get_data_type=lambda t=dtype: t)
                 if isinstance(v, list)
                 else SimpleNamespace()
             )
@@ -220,6 +221,42 @@ def test_fixture_is_well_formed():
             assert cell["study"] in data["meta"]["studies"]
         else:
             assert tuple(cell["facts"]["device_cc"]) == tuple(data["meta"][cell["board"]]["cc"])
+        pools = cell["facts"].get("paged_pool_counts")
+        if pools:
+            assert [cell["facts"]["k_t"][0][0], cell["facts"]["v_t"][0][0]] == pools
+
+
+@pytest.mark.L0
+def test_fixture_operands_round_trip_their_page_pools_and_port_dtypes():
+    """The builder writes each paged K / V with its recorded pool size and each port with its own dtype; the reader returns both."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("near_best_cells", Path(__file__).resolve().parents[4] / "benchmark" / "placement_gen" / "near_best_cells.py")
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    fp8, bf16 = cudnn.data_type.FP8_E4M3, cudnn.data_type.BFLOAT16
+    facts = SdpaGraphFacts(
+        device_cc=(10, 0),
+        b=2,
+        h_q=8,
+        h_kv=1,
+        s_q=4,
+        s_kv=4096,
+        d_qk=128,
+        d_v=128,
+        dtype=fp8,
+        kv_dtype=fp8,
+        dtype_o=bf16,
+        is_mxfp8=True,
+        has_paged_kv=True,
+        page_size=64,
+        paged_pool_counts=(300, 200),
+    )
+    for read in (_facts, builder.facts_from_json):
+        back = read(json.loads(json.dumps(builder._facts_json(builder._tensors(facts)))))
+        assert (back.k_t.get_dim()[0], back.v_t.get_dim()[0]) == (300, 200)
+        assert [t.get_data_type() for t in (back.q_t, back.k_t, back.v_t, back.o_t)] == [fp8, fp8, fp8, bf16]
 
 
 @pytest.mark.L0
