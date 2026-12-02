@@ -75,8 +75,9 @@ arbitrary user callbacks.
 | API | Direction | Datatype | SM90 (Hopper) | SM100/103 | SM107 (Rubin) |
 | --- | --- | --- | --- | --- | --- |
 | `pygraph.matmul` with numerical note `BATCH_INVARIANT`, optional column bias | fprop | BF16 inputs and output, FP32 accumulation | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
-| Scaled `pygraph.matmul` with numerical note `BATCH_INVARIANT` | fprop | Per-tensor E4M3/E5M2, groupwise E4M3, MXFP8, NVFP4, MXFP4, MXFP8 × MXFP4. FP16/BF16 output | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
+| Scaled `pygraph.matmul` with numerical note `BATCH_INVARIANT` | fprop | Per-tensor E4M3/E5M2, groupwise E4M3, MXFP8, NVFP4, MXFP4, MXFP8 × MXFP4. FP16/BF16 output. [MXFP8 split-K coverage](../../test/python/determinism_goldens/README.md#mxfp8-batch-invariant-split-k-2026-12-01) | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
 | `pygraph.rmsnorm` with numerical note `BATCH_INVARIANT` | fprop | FP32, FP16 or BF16 input, scale and output; FP32 arithmetic and inverse RMS | Unsupported | Supported on SM100 and SM103 for the tested configurations | Supported for the tested configurations |
+| `pygraph.sdpa` with numerical note `BATCH_INVARIANT` | fprop | FP16 or BF16 Q/K/V/O; FP32 Stats | Supported for the tested configurations ([SM90 batch-invariant SDPA forward](#sm90-batch-invariant-sdpa-forward)) | Unsupported | Unsupported |
 | `Conv3dRawSm100`, `Conv3dRmsNormSiluSm100`, `Conv3dRmsNormSiluPadSm100`, `Conv3dBiasResidualPadSm100`, `CausalConv3dWithCacheSm100` and their wrappers | fprop | BF16; FP32 with `allow_tf32=True` | Unsupported | Supported on SM100 | Unsupported |
 | `RmsNormSiluPadSm100` and its wrapper | fprop | BF16, FP32 | Unsupported | Supported on SM100 | Unsupported |
 | Cake `dsa_det_forward` / `dsa_det_backward` | fprop, bprop | BF16 | Unsupported | Unverified (SM100 repeatability and isolated-row bounds cases tested; general batch invariance and SM103 unverified) | Unverified |
@@ -149,6 +150,7 @@ arbitrary user callbacks.
 | `pygraph.custom_reduction` with a direct FLOAT ADD body (sum output) | fprop | FP32 | Unverified | Supported (SM100, tested configurations); SM103 unverified | Unverified |
 | `pygraph.sdpa`, FROST SM90 paged MLA decode (D576/V512, page 64, fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O, FP32 Stats | Supported (tested H100 configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM90 three-WG D512 dense-Q split forward (standalone and fixed-body qualification; fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unsupported for this owner | Unsupported for this owner |
+| FROST SM90 three-WG THD-Q paged forward (D64/D128/D256; standalone qualification, fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Supported (tested configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST native D128/D256 dense-Q forward on the D512 body (64 x 64 tile; standalone qualification, fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unverified | Unverified |
 | FROST SM90 D512 body with additive bias (engine 20540; dense, unsplit, unpacked; 64 x 64 tile) | fprop | matching FP16/BF16 Q/K/V/O; bias in FP32 or the Q/K/V dtype; FP32 Stats | Supported (tested D128 and D256 configurations; D512 unverified) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM107 D256 swap-AB decode, 64-column tile (fixed packing and split count) | fprop only | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this tile | Unsupported for this tile | Unverified after output-store register fix; replay and batch checks added |
@@ -183,12 +185,13 @@ arbitrary user callbacks.
 | `pygraph.sdpa`, FROST D64/D128 split THD setup (CGA1, fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O | Unverified | Supported (SM100, tested configurations); SM103 execution unverified | Unverified by this suite |
 | `pygraph.sdpa` / standalone FROST D64 packed THD prefill (CGA1/2, N128, unsplit, independent origins) | fprop | matching FP16/BF16 Q/K/V/O | Unsupported | Supported (tested configurations) | Unverified by this suite |
 | `pygraph.sdpa_backward`, explicit FROST SM100 D512 role-split and 2x2 owners (batch <= 65535; each GEMM head chunk respects the same batch/head product limit) | bprop | matching FP16/BF16 inputs and gradients | Unsupported for these engines | Unverified for general batch invariance; fixed-plan repeatability verified on SM100 in tested configurations; SM103 unverified | Unsupported for these engines |
-| `pygraph.sdpa_backward`, fixed D256 and D192/V128 half implementations (20607, 20610, 20632, 20633) | bprop | matching FP16/BF16 inputs and gradients | Unsupported for these engines | SM100: repeatability and batch isolation verified at causal S=257, MHA/GQA; general batch invariance and SM103 unverified | Repeatability and batch isolation verified at causal S=257, MHA/GQA for the three fixed owners; general batch invariance unverified; deterministic-mode declarations unchanged |
 
 | `pygraph.sdpa_backward`, explicit FROST SM100 D512 role-split and 2x2 owners | bprop | matching FP16/BF16 inputs and gradients | Unsupported for these engines | Unverified for general batch invariance; fixed-plan repeatability verified on SM100 in tested configurations; SM103 unverified | Unsupported for these engines |
-| `pygraph.sdpa_backward`, fixed D256 and D192/V128 half implementations (20607, 20610, 20632, 20633), within final GEMM chunk-grid bounds | bprop | matching FP16/BF16 inputs and gradients | Unsupported for these engines | SM100: repeatability and batch isolation verified at causal S=257, MHA/GQA; general batch invariance and SM103 unverified | Repeatability and batch isolation verified at causal S=257, MHA/GQA for the three fixed owners; general batch invariance unverified; deterministic-mode declarations unchanged |
+| `pygraph.sdpa_backward`, fixed D256 and D192/V128 half implementations (20607, 20610, 20632, 20633), within final GEMM chunk-grid bounds | bprop | matching FP16/BF16 inputs and gradients | Unsupported for these engines | SM100: repeatability and batch isolation verified at causal S=257, MHA/GQA; general batch invariance and SM103 unverified | Supported with `use_deterministic_algorithm` on dense graphs (20632, 20633; a deterministic THD graph is declined) and on 20610; repeatability and batch isolation verified at causal S=257, MHA/GQA; general batch invariance unverified |
+| `pygraph.sdpa_backward`, FROST D64/D128 deterministic pair (`sdpa_bwd_sm100_d128_pair`, 20629; dense compact BSHD, MHA/GQA/MQA) | bprop | matching FP16/BF16 inputs and gradients; FP32 Stats | Unsupported | Supported with `use_deterministic_algorithm`; repeatability and batch isolation verified at causal S=257, MHA/GQA, on SM100 and SM103; general batch invariance unverified | Same contract as SM100/103; repeatability and batch isolation verified at causal S=257, MHA/GQA; general batch invariance unverified |
 | `pygraph.sdpa_backward`, FROST SM107 D512 fixed implementation (20608) | bprop | matching FP16/BF16 inputs and gradients | Unsupported for this engine | Unsupported for this engine | Repeatability and batch isolation verified for dense causal D384 GQA / D512 MHA in FP16/BF16; general batch invariance unverified; the graph does not advertise deterministic mode |
 | `pygraph.sdpa_fp8_backward` / `sdpa_mxfp8_backward`, fixed SM107 implementations (20605, 20606), within full-batch/whole-group GEMM grid bounds | bprop | E4M3 inputs with tensor/block scales; BF16 gradients in these checks | Unsupported for these engines | Unsupported for these engines | Fixed-plan repeatability, record rebuild and changed-input capture verified at causal D256, S=257, MHA/GQA; general batch invariance unverified; deterministic-mode declarations unchanged |
+| `pygraph.sdpa_fp8_backward`, FROST D128 dK/dV + dQ pair (`sdpa_bwd_sm100_d128_fp8_pair`, 20622) | bprop | E4M3 payloads and FP32 tensor scales; E4M3/BF16 gradients | Unsupported | Fixed-plan repeatability (dQ / dK / dV / amax bytes, MHA and GQA) verified on SM100 and SM103 in the tested configurations; general batch invariance unverified; the row does not advertise deterministic mode | Fixed-plan repeatability verified on SM107 in the tested configurations (same checks); general batch invariance unverified |
 | `pygraph.sdpa_fp8_backward`, FROST D256 on SM100/103 (20614) | bprop | E4M3/E5M2 payloads and per-tensor scales, E4M3/E5M2/FP16/BF16 gradients | Unsupported | Supported (tested compact BSHD configurations on both GPUs) | Unsupported for this engine at D256 |
 | `pygraph.sdpa_fp8_backward`, FROST exact D512 dense pair | bprop | E4M3 payloads and FP32 tensor scales; E4M3/FP16/BF16 gradients | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Supported (tested configurations) |
 | `pygraph.sdpa_mxfp8_backward`, FROST exact D512 dense pair | bprop | E4M3 payloads and canonical E8M0 block scales; FP16/BF16 gradients | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Supported (tested configurations) |
@@ -198,6 +201,7 @@ arbitrary user callbacks.
 | `grouped_gemm_dglu_jax_sm100`, `dsituglu` | bprop | MXFP8 | Unsupported | Unverified; atomic dprob is not guaranteed | Unsupported |
 | `grouped_gemm_dglu_wrapper_sm100` with `deterministic=True`, BF16 kernel (`dswiglu`, `dgeglu`; Torch; no dbias) | bprop | BF16 A/B/C/D_row; FP32 dprob | Unsupported | Supported for dprob and D_row (SM100, tested configurations); SM103 unverified | Unverified |
 | `grouped_gemm_glu_hadamard_wrapper_sm100`, `srelu` with `tanh_clamp_scale` and `rht_sign_mask` | fprop | FP4 inputs with E8M0 block scales; BF16 C/D; FP32 Amax and PostRhtAmax | Unsupported | Replay only (tested configurations) | Unverified |
+| `grouped_gemm_glu_hadamard_wrapper_sm100`, packed TMEM post-RHT amax | fprop | FP4 inputs; BF16 or FP16 C/D; FP32 Amax and PostRhtAmax | Unsupported | Unverified | Unverified |
 | `cutemok_forward` / `cutemok_backward` | fprop, bprop | BF16; MXFP8 routed weights | Unsupported | Unverified (SM100 MXFP8 replay checked; batch invariance and SM103 unverified) | Unsupported |
 | BF16 grouped GEMM kernels (`MoEGroupedGemmBf16Kernel`, `MoEGroupedGemmGluBiasBf16Kernel`), `use_dynamic_sched=True` with `streaming_signal_capacity` (host or `device_layout` expert layout, optional PDL triggers), dense weights, (2, 1) cluster | fprop | BF16 A/B/C/D; FP32 accumulate | Unsupported | SM100: Supported (tested configurations; bytes equal the stock dynamic scheduler's for every producer release order); SM103: Unverified | Unverified |
 | `MoEGroupedGemmBf16Kernel`, `use_dynamic_sched=True` with `streaming_output_notify` (`N_CHUNK`), dense weights | fprop | BF16 A/B/C/D; FP32 accumulate | Unsupported | SM100: Supported (tested configurations, early-stopping and non-stopping extra clusters); SM103: Unverified | Unverified |
@@ -960,6 +964,29 @@ that cross tile boundaries, unsplit and fixed-split plans. O and FP32 Stats
 retain bytewise identity under replay, reordered/duplicated batches and changed
 neighbors on the qualified A100 runtime. THD PackGQA remains unsupported;
 this forward result does not establish a backward or cross-runtime guarantee.
+
+SM80 dense cumulative-length forward is repeatable and batch invariant for
+FP16/BF16 D64, D256 and D576/V512, plus D128 with fixed split3, PackGQA and
+sinks. This qualification covers O and FP32 Stats on A100 (cc 8.0) and L40S
+(cc 8.9), including empty sequences, reordered and duplicated batches, changed
+neighbors, and device-length changes under replay. Ordinary and cumulative
+length forms produce identical bytes for the same plan settings. cc 8.6 is
+unverified. Other architectures and dense paged cumulative lengths are
+unsupported by this addition; the backward graph API does not expose these
+cumulative-length attributes.
+
+## SM90 batch-invariant SDPA forward
+
+`pygraph.sdpa` with the `BATCH_INVARIANT` numerical note runs engine 20571 (`sdpa_fwd_sm90_bi`). A row's O and Stats
+keep their bytes across the dense padded, THD ragged, dense-Q paged and THD-Q paged layouts, full prefill, chunked
+prefill, decode and multi-token decode of the same token, permuted, isolated and duplicated batches, every plan the note
+offers (PackGQA, scheduler order), repeated launches and CUDA Graph replay, on H100 SXM (cc 9.0), for FP16 and BF16 at
+D64, D128, D256 and D512, with request lengths that cross the class's 512-key chunks, sinks and a left window. Unused
+paged-pool rows hold NaN in these checks. Outputs stay within the usual tolerance of an FP64 reference.
+
+The class is defined per GPU architecture and software stack: bytes are not promised across other architectures or
+across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the class. Additive bias and
+split-KV plans are unsupported. Backward graphs do not take the note.
 
 ## SM90 D512-body additive-bias forward
 

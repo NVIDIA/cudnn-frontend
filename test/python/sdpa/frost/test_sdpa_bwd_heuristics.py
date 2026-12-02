@@ -42,6 +42,7 @@ _OFFERED = {
     "sdpa_bwd_sm100_mxfp8": 20603,
     "sdpa_bwd_sm107": 20604,  # retained record; delegated to the fixed native owner
     "sdpa_bwd_sm107_d256_f16_4x1": 20632,
+    "sdpa_bwd_sm100_d192_fp8": 20613,
     "sdpa_bwd_sm107_fp8": 20605,
     "sdpa_bwd_sm107_mxfp8": 20606,
     "sdpa_bwd_sm107_d192": 20610,
@@ -181,12 +182,12 @@ def test_sm100_d256_row_lists_ahead_of_the_d192_half_row_on_dense_graphs(monkeyp
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 6), (10, 7), (11, 0)], ids=["cc10.0", "cc10.3", "cc10.6", "cc10.7", "cc11.0"])
 def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
     """Dense MHA offers recompute explicitly; grouped and THD retain the accumulation row."""
-    from cudnn.sdpa.bwd.d128_contract import ACCUMULATION_CCS
+    from cudnn.sdpa.bwd.d128_contract import ACCUMULATION_CCS, PAIR_CCS
 
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
     facts = _facts(device_cc=cc)
     expected = [(20630, None), (20628, None)] if cc in ACCUMULATION_CCS else [(20628, None)]
-    if cc in ((10, 0), (10, 3)):
+    if cc in PAIR_CCS:
         expected.append((20629, None))
     assert [(p.engine_id, p.knobs) for p in recommend("A", facts, _OFFERED)] == expected
     grouped = recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.BFLOAT16), _OFFERED)
@@ -206,7 +207,7 @@ def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
         ((10, 0), 512, [20626, 20627]),
         ((10, 3), 512, [20626, 20627]),
         ((10, 7), 256, [20632]),
-        ((10, 7), 128, [20630, 20628]),  # accumulation default, followed by explicit recompute; never the d512 row
+        ((10, 7), 128, [20630, 20628, 20629]),  # accumulation default, explicit recompute, then the pair; never the d512 row
         ((11, 0), 128, [20630, 20628]),  # Thor: the SM100 d128 rows (sm_extra), the cc 10.7 order
         ((12, 0), 512, [20621]),  # SM120's two-subgroup body
     ],
@@ -216,7 +217,7 @@ def test_sm107_d512_row_lists_one_knobless_entry_on_the_rubin_line(monkeypatch, 
     """The cc 10.7 d512 bf16 / fp16 backward row (slot 8 -> 20608) is fixed-geometry: on the Rubin line (cc 10.7-11.x) a
     d in (256, 512] graph lists exactly one entry with NO knobs (``{}`` is the complete record); the SM100 line keeps its
     explicit d512 owners (20626 then 20627); d = 256 on the Rubin line stays the d256 row's (20632: the envelope floor is exclusive at 256);
-    d = 128 on cc 10.7 lists accumulation then explicit recompute; past that range (cc 11.0) neither is listed,
+    d = 128 on cc 10.7 lists accumulation, explicit recompute and the pair; past that range (cc 11.0) neither is listed,
     on SM120 the native wide row lists its 16x16 tile pair."""
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
     assert any(s.name == "sdpa_bwd_sm107_d512" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107_d512 is not registered"
@@ -436,6 +437,96 @@ def test_sm100_d256_dense_entries_key_deterministic_graphs_apart(monkeypatch):
     # f16 follows the study's bf16 classes (DTYPE_TRANSFERS) and nothing else
     assert first(facts(device_cc=(10, 3), causal=True, dtype=cudnn.data_type.HALF)) == "frost"
     assert first(facts(device_cc=(10, 3), causal=False, dtype=cudnn.data_type.HALF)) == "backend"
+
+
+@pytest.mark.parametrize("cc", [(10, 0), (10, 7)], ids=["sm100", "sm107"])
+def test_d192_fp8_pair_is_the_first_trailing_fallback(monkeypatch, cc):
+    """FP8 D192/V128 backward keeps the backend first; behind it the shared pair (20613) precedes cc 10.7's native body (20605)."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.bwd import heuristics
+
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd").offered_ids()
+    facts = _facts(
+        device_cc=cc, d_qk=192, d_v=128, h_q=8, h_kv=8, s_q=4096, s_kv=4096, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3, is_fp8=True
+    )
+    tags = ["backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else p.engine_id for p in heuristics.propose("A", facts, offered)]
+    assert tags[:3] == ["backend", "last_resort", 20613], tags
+    if cc == (10, 7):
+        assert 20605 in tags[3:], tags
+
+
+@pytest.mark.parametrize(
+    "dt, cc, over, lead",
+    [
+        ("fp8", (10, 0), dict(h_kv=1), True),  # causal GQA D128
+        ("fp8", (10, 3), dict(h_kv=1), False),
+        ("fp8", (10, 7), dict(h_kv=1), False),  # the D128 pair on cc 10.7: offered behind the backend
+        ("fp8", (10, 0), dict(), False),  # tile-aligned MHA D128
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, window_left=127), True),
+        ("fp8", (10, 0), dict(d_qk=64, d_v=64, causal=False), False),  # D64 without a window: parity
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, causal=False), False),
+        ("mxfp8", (10, 3), dict(h_kv=1), True),
+        ("mxfp8", (10, 0), dict(h_kv=1, deterministic=True), True),
+        ("mxfp8", (10, 0), dict(h_kv=1, causal=False), False),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64), False),
+        ("mxfp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1, window_left=127, deterministic=True), True),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, window_left=127), False),  # MHA window: parity
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1), False),
+        ("mxfp8", (10, 0), dict(d_qk=192, d_v=128, h_kv=1), False),
+        ("mxfp8", (10, 0), dict(h_kv=1, s_kv=512), False),  # unequal lengths: not measured
+        ("fp8", (10, 0), dict(h_kv=1, dtype_o=cudnn.data_type.BFLOAT16), False),  # gradient dtypes not measured
+        ("mxfp8", (10, 0), dict(h_kv=1, dtype_o=cudnn.data_type.HALF), False),
+        # S off the 128-key tile
+        ("fp8", (10, 0), dict(s_q=4000, s_kv=4000), True),  # MHA D128
+        ("mxfp8", (10, 3), dict(s_q=4000, s_kv=4000, causal=False), True),
+        ("fp8", (10, 3), dict(h_kv=1, s_q=4000, s_kv=4000), True),  # causal GQA D128 on cc 10.3
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, causal=False, s_q=4000, s_kv=4000), True),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, window_left=127, s_q=4000, s_kv=4000), True),
+        ("mxfp8", (10, 3), dict(h_kv=1, causal=False, s_q=4000, s_kv=4000), False),  # mask-free GQA MXFP8
+        ("mxfp8", (10, 0), dict(h_kv=1, causal=False, deterministic=True, s_q=4000, s_kv=4000), False),
+        ("mxfp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1, causal=False, s_q=4000, s_kv=4000), False),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, h_kv=1, s_q=4000, s_kv=4000), True),  # causal GQA D64
+        ("mxfp8", (10, 0), dict(window_left=127, s_q=4000, s_kv=4000), False),  # not timed
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, deterministic=True, s_q=4000, s_kv=4000), False),  # not timed
+        ("fp8", (10, 0), dict(s_q=4000, s_kv=3968), False),  # unequal lengths
+    ],
+)
+def test_sm100_quantized_bodies_lead_only_inside_their_box(monkeypatch, dt, cc, over, lead):
+    """The SM100 / SM103 FP8 and MXFP8 bodies are offered by default: ahead of the backend inside the measured box
+    (studies sm100_fp8_bwd_default_20261201 and, for S off the 128-key tile, sm100_fp8_bwd_offtile_20261201), behind
+    LAST_RESORT elsewhere; the FROST opt-in keeps them first everywhere.
+    One representative graph per class."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.bwd import heuristics
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd")
+    bodies = ("sdpa_bwd_sm100_d128_fp8_pair", "sdpa_bwd_sm100_d128_fp8_accumulation", "sdpa_bwd_sm100_mxfp8_pair")
+    assert not any(family.slots[n].opt_in for n in bodies)
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    fp8 = dt == "fp8"
+    facts = _facts(
+        **{
+            "device_cc": cc,
+            "h_q": 8,
+            "h_kv": 8,
+            "s_q": 4096,
+            "s_kv": 4096,
+            "dtype": cudnn.data_type.FP8_E4M3,
+            "dtype_o": cudnn.data_type.FP8_E4M3 if fp8 else cudnn.data_type.BFLOAT16,
+            "is_fp8": fp8,
+            "is_mxfp8": not fp8,
+            **over,
+        }
+    )
+    tag = lambda p: "backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost"
+    plans = heuristics.propose("A", facts, _OFFERED)
+    assert [p.engine_id for p in plans if tag(p) == "frost"], "no quantized body admits the graph"
+    assert [tag(p) for p in plans] == (["frost"] if lead else ["backend", "last_resort", "frost"])
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    assert [tag(p) for p in heuristics.propose("A", facts, _OFFERED)] == ["frost"]
 
 
 def test_trail_only_rows_rank_behind_the_backend(monkeypatch):

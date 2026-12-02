@@ -9,7 +9,7 @@ import pytest
 import torch
 
 import test_sdpa_bwd_fp8_sm107 as _rubin
-from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
+from frost_test_utils import requires_bwd_engine_row, requires_dsl, requires_pre_rubin_blackwell
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 
@@ -18,6 +18,8 @@ _D = 128
 _SM100_CC = (10, 0)
 _SM103_CC = (10, 3)
 _GRAD_DTYPES = [torch.float8_e4m3fn, torch.bfloat16]
+_SM107_CC = (10, 7)
+requires_pair = requires_bwd_engine_row("sdpa_bwd_sm100_d128_fp8_pair")  # the D128 pair also runs on cc 10.7
 
 
 @pytest.fixture
@@ -86,12 +88,17 @@ def test_row_admits_dense_d128_e4m3(monkeypatch, cc):
     assert _mismatch(monkeypatch, cc=cc, request_amax=()) is None
 
 
+def test_pair_admits_cc107_d128(monkeypatch):
+    assert _mismatch(monkeypatch, cc=_SM107_CC) is None
+    assert _mismatch(monkeypatch, cc=_SM107_CC, hkv=1, grad_dtypes=(cudnn.data_type.BFLOAT16,) * 3) is None
+
+
 @pytest.mark.parametrize(
     "kw,needle",
     [
         (dict(d=256), "serves D in [64, 128]"),
-        (dict(cc=(10, 7)), "requires SM100-106"),
-        (dict(cc=(12, 0)), "requires SM100-106"),
+        (dict(cc=(10, 7), d=64), "requires SM100-106"),
+        (dict(cc=(12, 0)), "requires SM100"),
         (dict(hkv=3), "GQA"),
         (dict(left_bound=64), "sliding window at d64 only"),
         (dict(deterministic=True), "deterministic"),
@@ -105,32 +112,32 @@ def test_row_declines(monkeypatch, kw, needle):
     assert reason is not None and needle.lower() in reason.lower(), reason
 
 
-@requires_pre_rubin_blackwell
+@requires_pair
 @pytest.mark.parametrize("grad_dtype", _GRAD_DTYPES, ids=["e4m3", "bf16"])
 def test_dense(sm100_row, grad_dtype):
     sm100_row._run_fp8(b=1, hq=2, sq=512, skv=512, causal=False, grad_dtype=grad_dtype).check()
 
 
-@requires_pre_rubin_blackwell
+@requires_pair
 @pytest.mark.parametrize("grad_dtype", _GRAD_DTYPES, ids=["e4m3", "bf16"])
 def test_causal(sm100_row, grad_dtype):
     sm100_row._run_fp8(b=2, hq=3, sq=768, skv=768, causal=True, grad_dtype=grad_dtype).check()
 
 
-@requires_pre_rubin_blackwell
+@requires_pair
 @pytest.mark.parametrize("sq,skv", [(768, 1280), (500, 500), (257, 129), (129, 1), (1, 300)], ids=["rect", "500", "257x129", "129x1", "1x300"])
 def test_non_tile_multiple_seqlens(sm100_row, sq, skv):
     sm100_row._run_fp8(b=1, hq=2, sq=sq, skv=skv, causal=False).check()
     sm100_row._run_fp8(b=1, hq=2, sq=sq, skv=skv, causal=True).check()
 
 
-@requires_pre_rubin_blackwell
+@requires_pair
 @pytest.mark.parametrize("request_amax", [(), ("amax_dP",), ("amax_dQ", "amax_dV")], ids=["none", "dP", "dQ-dV"])
 def test_amax_subsets(sm100_row, request_amax):
     sm100_row._run_fp8(b=1, hq=2, sq=512, skv=640, causal=True, request_amax=request_amax).check()
 
 
-@requires_pre_rubin_blackwell
+@requires_pair
 def test_repeated_launches_are_bitwise(sm100_row):
     run = sm100_row._run_fp8(b=1, hq=4, sq=1024, skv=1024, causal=True, runs=3, poison=float("nan")).check()
     for later in run.outs[1:]:
@@ -141,14 +148,14 @@ def test_repeated_launches_are_bitwise(sm100_row):
             assert torch.equal(value, later[name]), name
 
 
-@requires_pre_rubin_blackwell
+@requires_pair
 @pytest.mark.parametrize("grad_dtype", _GRAD_DTYPES, ids=["e4m3", "bf16"])
 @pytest.mark.parametrize("hq,hkv,causal", [(4, 2, False), (4, 2, True), (8, 1, True), (16, 2, False)], ids=["r2-dense", "r2-causal", "r8-mqa", "r8-dense"])
 def test_gqa(sm100_row, hq, hkv, causal, grad_dtype):
     sm100_row._run_fp8(b=2, hq=hq, hkv=hkv, sq=640, skv=512, causal=causal, grad_dtype=grad_dtype).check()
 
 
-@requires_pre_rubin_blackwell
+@requires_pair
 def test_gqa_repeated_launches_are_bitwise(sm100_row):
     run = sm100_row._run_fp8(b=1, hq=8, hkv=2, sq=1024, skv=1024, causal=True, runs=2, poison=float("nan")).check()
     for name in ("dQ", "dK", "dV"):
@@ -178,7 +185,7 @@ def test_negative_scale_declined_at_check():
         api(-0.1).check_support()
 
 
-@requires_pre_rubin_blackwell
+@requires_pair
 def test_explicit_attn_scale(sm100_row):
     sm100_row._run_fp8(b=1, hq=2, sq=384, skv=512, causal=True, attn_scale=0.5 / math.sqrt(_D)).check()
 
@@ -213,6 +220,18 @@ def test_d64_gqa_amax_bitwise(sm100_row_d64):
 )
 def test_d64_sliding_window(sm100_row_d64, grad_dtype, causal, left):
     sm100_row_d64._run_fp8(b=2, hq=2, sq=1024, skv=1024, causal=causal, left=left, grad_dtype=grad_dtype).check()
+
+
+@requires_pre_rubin_blackwell
+@pytest.mark.parametrize("hq,hkv", [(4, 4), (8, 2)], ids=["mha", "gqa"])
+def test_d64_sliding_window_repeated_launches_are_bitwise(sm100_row_d64, hq, hkv):
+    run = sm100_row_d64._run_fp8(b=2, hq=hq, hkv=hkv, sq=2048, skv=2048, causal=True, left=127, runs=3, poison=float("nan")).check()
+    for later in run.outs[1:]:
+        for name in ("dQ", "dK", "dV"):
+            assert torch.equal(run.outs[0][name].view(torch.int8), later[name].view(torch.int8)), name
+    for later in run.amax[1:]:
+        for name, value in run.amax[0].items():
+            assert torch.equal(value, later[name]), name
 
 
 @requires_pre_rubin_blackwell
