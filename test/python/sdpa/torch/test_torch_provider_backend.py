@@ -9,6 +9,8 @@ cuDNN and the cuDNN python path supports it; everything else must reach torch's
 own op body: flash when flash was selected, torch's C++ cuDNN path otherwise.
 """
 
+import re
+
 import pytest
 import torch
 
@@ -24,12 +26,18 @@ except ImportError:
 from cudnn.torch import sdpa_provider  # noqa: E402
 from sdpa.torch._provider_test_utils import assert_public_rejection, cudnn_rejection_reasons  # noqa: E402
 
-if not sdpa_provider._has_backend_arg(torch.ops.torch_attn._varlen_attn.default):
+
+def _schema_has_backend(op):
+    # Read from torch's schema text, not through the provider's detector, so a detector regression fails here.
+    return re.search(r"\bbackend\b", str(op._schema)) is not None
+
+
+if not _schema_has_backend(torch.ops.torch_attn._varlen_attn.default):
     pytest.skip("this torch's varlen ops take no backend argument", allow_module_level=True)
 
 FLASH = [SDPBackend.FLASH_ATTENTION]
 CUDNN = [SDPBackend.CUDNN_ATTENTION]
-_OUT_SELECTS_BACKEND = sdpa_provider._has_backend_arg(torch.ops.torch_attn._varlen_attn_out.default)
+_OUT_SELECTS_BACKEND = _schema_has_backend(torch.ops.torch_attn._varlen_attn_out.default)
 
 
 @pytest.fixture
@@ -61,6 +69,25 @@ def _attn(backends, **kwargs):
     return out, _calls_since(before)
 
 
+class _Op:
+    def __init__(self, schema):
+        self._schema = torch._C.parse_schema(schema)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("op", ["_varlen_attn", "_varlen_attn_out", "_varlen_attn_backward"])
+def test_backend_detector_matches_the_schema(op):
+    op = getattr(torch.ops.torch_attn, op).default
+    assert sdpa_provider._has_backend_arg(op) == _schema_has_backend(op)
+
+
+@pytest.mark.L0
+def test_backend_detector_finds_backend_before_trailing_arguments():
+    trailing = _Op("torch_attn::f(Tensor q, str? backend=None, bool return_lse=False, Tensor? grad_lse=None) -> Tensor")
+    assert sdpa_provider._has_backend_arg(trailing)
+    assert not sdpa_provider._has_backend_arg(_Op("torch_attn::f(Tensor q, bool is_causal=False) -> Tensor"))
+
+
 @pytest.mark.L0
 def test_selected_cudnn_is_served(overrides):
     q, k, v, cu, mx = _inputs()
@@ -71,6 +98,25 @@ def test_selected_cudnn_is_served(overrides):
         return
     _, served = _attn(CUDNN)
     assert served == {"fwd": 1, "bwd": 1}
+
+
+@pytest.mark.L0
+def test_selected_cudnn_returning_lse_is_served(overrides):
+    # Later schemas append return_lse after backend; the override must still take the call.
+    try:
+        from torch.nn.attention.varlen import AuxRequest
+    except ImportError:
+        pytest.skip("varlen_attn has no return_aux")
+    q, k, v, cu, mx = _inputs()
+    reasons = cudnn_rejection_reasons(q, k, v, cu, cu, mx, [-1, 0])
+    if reasons:
+        pytest.skip(f"torch's selector rejects cuDNN here: {reasons}")
+    before = dict(sdpa_provider.calls)
+    with torch.no_grad(), sdpa_kernel(CUDNN):
+        out, lse = varlen_attn(q, k, v, cu, cu, mx, mx, window_size=(-1, 0), return_aux=AuxRequest(lse=True))
+    assert _calls_since(before) == {"fwd": 1}
+    assert lse.shape == (q.shape[1], q.shape[0])
+    assert torch.isfinite(out).all() and torch.isfinite(lse).all()
 
 
 @pytest.mark.L0
