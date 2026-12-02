@@ -44,47 +44,30 @@ CLUSTER_CLASSES = [
 ]
 
 
-def qk_view(fused, first_head, heads, head_dim):
-    """Heads ``first_head ... first_head + heads - 1`` of every token of a fused projection ``[tokens, width]``, as the
-    ``[tokens, heads, head_dim]`` view a QK-norm reads: token stride ``width``, head stride ``head_dim``."""
-    return fused[:, first_head * head_dim : (first_head + heads) * head_dim].view(fused.shape[0], heads, head_dim)
-
-
-def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1):
+def assert_placements(device, rows, hidden, dtype, choose_placements):
     """Each placement ``choose_placements(class)`` returns, among those the device launches, computes the class: at its
-    scheduled grid, and at grids of 1 and 7 CTAs (or clusters) that make each walk many row groups.
-
-    With ``heads`` above 1 the rows are ``heads`` per token of a fused projection, read and written through a token
-    stride and a head stride; the rest of the output projection must stay untouched."""
+    scheduled grid, and at grids of 1 and 7 CTAs (or clusters) that make each walk many row groups."""
     from determinism_utils import assert_bitwise
 
     from cudnn.norm.batch_invariant._schedule import part_for
     from cudnn.norm.batch_invariant.kernel import build as build_kernel
 
     tag = TAGS[dtype]
-    tokens = rows // heads
-    x = qk_view(adversarial(tokens, (heads + 3) * hidden, dtype, 41, device), 1, heads, hidden) if heads > 1 else adversarial(rows, hidden, dtype, 41, device)
+    x = adversarial(rows, hidden, dtype, 41, device)
     w = weight(hidden, dtype, 42, device)
-    y_ref, rstd_ref = exact(x.reshape(rows, hidden), w)
+    y_ref, rstd_ref = exact(x, w)
     schedule, _ = build_kernel(rows, hidden, tag, tag, tag, True, device.index)
     part, _ = part_for(device.index, schedule.cls)
     placements = [k for k in choose_placements(schedule.cls) if k.cluster <= part.max_cluster]
     assert len(placements) > 1
     stream = torch.cuda.current_stream()
     for knobs in placements:
-        sched, compiled = build_kernel(rows, hidden, tag, tag, tag, True, device.index, knobs, heads)
+        sched, compiled = build_kernel(rows, hidden, tag, tag, tag, True, device.index, knobs)
         for grid in (sched.grid, 1, 7):
-            # Y fills the last ``heads`` heads of a wider output projection; its first two heads must stay untouched.
-            out = torch.full((tokens, (heads + 2) * hidden) if heads > 1 else (rows, hidden), float("nan"), dtype=dtype, device=device)
-            y = qk_view(out, 2, heads, hidden) if heads > 1 else out
+            y = torch.full_like(x, float("nan"))
             rstd = torch.full((rows, 1), float("nan"), dtype=torch.float32, device=device)
-            strides = (x.stride(0), y.stride(0), x.stride(1), y.stride(1)) if heads > 1 else (hidden, hidden, 0, 0)
-            compiled.execute(
-                x.data_ptr(), w.data_ptr(), y.data_ptr(), rstd.data_ptr(), rows, strides[0], strides[1], EPS, grid, stream.cuda_stream, strides[2], strides[3]
-            )
-            assert_bitwise({"y": y.reshape(rows, hidden), "rstd": rstd}, {"y": y_ref, "rstd": rstd_ref}, f"placement {knobs}, grid {grid}")
-            if heads > 1:
-                assert torch.isnan(out[:, : 2 * hidden].float()).all(), f"placement {knobs} wrote outside the rows of Y"
+            compiled.execute(x.data_ptr(), w.data_ptr(), y.data_ptr(), rstd.data_ptr(), rows, hidden, hidden, EPS, grid, stream.cuda_stream)
+            assert_bitwise({"y": y, "rstd": rstd}, {"y": y_ref, "rstd": rstd_ref}, f"placement {knobs}, grid {grid}")
 
 
 def cluster_placements(cls):
@@ -97,18 +80,6 @@ def cluster_placements(cls):
     return [k for ks in by_cluster.values() for k in dict.fromkeys((ks[0], ks[-1]))]
 
 
-def row_group_placements(cls):
-    """The first placement of each rows-per-CTA count and of each staging depth: CTAs that hold rows of several tokens
-    and heads, staged and direct loads."""
-    from cudnn.norm.batch_invariant._knobs import knob_space
-
-    picked = {}
-    for knobs in knob_space(cls):
-        picked.setdefault(("rows", knobs.rows_per_cta), knobs)
-        picked.setdefault(("stages", knobs.stages), knobs)
-    return list(dict.fromkeys(picked.values()))
-
-
 def _packed(shape):
     strides, step = [], 1
     for size in reversed(shape):
@@ -119,11 +90,10 @@ def _packed(shape):
 
 def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=False, y_strides=None):
     """A built graph and ``run(rows=None) -> {"y", ["rstd"]}`` over freshly allocated outputs: Y packed, or at
-    ``y_strides`` (any rank) when given, and a packed inverse RMS.
+    ``y_strides`` when given, and a packed inverse RMS.
 
-    With ``override`` the graph is built for ``x`` and ``run(rows)`` normalizes the leading ``rows`` entries of the
-    first axis of ``x`` (rows of a 2-D ``x``, tokens of a ``[tokens, heads, hidden]`` view) through execute-time shape
-    overrides of X, Y and the inverse RMS.
+    With ``override`` the graph is built for ``x`` and ``run(rows)`` normalizes the leading ``rows`` rows of a 2-D
+    ``x`` through execute-time shape overrides of X, Y and the inverse RMS.
     """
     graph = cudnn.pygraph(
         intermediate_data_type=cudnn.data_type.FLOAT,
@@ -148,10 +118,10 @@ def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=
     graph.build([cudnn.heur_mode.A])
 
     def run(rows=None):
-        shape, stats = tuple(x.shape), stats_shape
+        shape, stats = x.shape, stats_shape
         overrides = {}
         if rows is not None:
-            shape, stats = (rows, *x.shape[1:]), (rows, *stats_shape[1:])
+            shape, stats = (rows, x.shape[1]), (rows, 1)
             ports = [xt, y] + ([inv] if inv is not None else [])
             overrides = dict(
                 override_uids=[t.get_uid() for t in ports],

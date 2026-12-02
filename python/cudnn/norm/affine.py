@@ -118,28 +118,16 @@ def _scalar(t, resolved, default):
 
 
 def validate_graph(graph):
-    """Defer backend planning for extended affine graphs and batch-invariant RMSNorm forward graphs we can validate.
+    """Defer backend planning for extended affine graphs we can validate.
 
-    The backend can reject these while finalizing its operation graph: an extended affine fusion, and a batch-invariant
-    RMSNorm over rows it cannot lay out (rows sliced from a wider buffer, or per-head rows of a fused QKV projection),
-    which only python engines serve. Defer that verdict to plan selection, as the GEMM and SDPA families do. Other norm
-    graphs retain their existing validation path.
+    The backend can reject this fusion while finalizing its operation graph.
+    Defer that verdict to plan selection, as the GEMM and SDPA families do.
+    Other norm graphs retain their existing validation path.
     """
-    from .graph_analyzer import analyze, _norm_node, rowwise_axes_mismatch
+    from .graph_analyzer import analyze, _norm_node
 
     f = analyze(graph)
-    if f is None or f.invalid:
-        return False
-    if f.extended_affine:
-        if mismatch(f) is not None:
-            return False
-    elif not (
-        graph._requires_batch_invariant
-        and f.variant == NormVariant.RMS_NORM
-        and f.phase == "fprop"
-        and f.scale_t is not None
-        and rowwise_axes_mismatch(f) is None
-    ):
+    if f is None or f.invalid or not f.extended_affine or mismatch(f) is not None:
         return False
     if f.phase == "fprop":
         phase = _norm_node(graph).params.get("norm_forward_phase")
