@@ -4193,7 +4193,8 @@ def _recommend_batch_invariant(kind, facts, offered):
         chunks = owner.chunk_count(facts) if split_domain(facts) else 1
         splits = [False]
         if chunks > 1:
-            pack_g = gcd(facts.h_q // facts.h_kv, tile_m) if packs[0] else 1
+            # The swap-AB placement packs a KV head's whole group into one unit; the 128-row bodies pack a divisor of the tile.
+            pack_g = (facts.h_q // facts.h_kv if spec.name == _sm100_bi_swap.NAME else gcd(facts.h_q // facts.h_kv, tile_m)) if packs[0] else 1
             units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // tile_m)
             splits = [True, False] if 2 * units <= (facts.device_sm_count or 132) else [False, True]
         for split in splits:
@@ -4213,13 +4214,17 @@ def _recommend_batch_invariant(kind, facts, offered):
     # A D64 decode-shaped unit leads with the quadrant placement: the single-Q body has one warp exponentiate every live
     # row, and the quadrant placement spreads those exponentials over the four softmax warps. Elsewhere the swap-AB
     # placement, which exponentiates and merges only the live rows, leads when a KV head's packed rows fit one unit and
-    # the grid is small (its split leads); a full grid hides the single-Q body's dead rows behind the K/V traffic.
+    # either the grid is small (its split leads) or the alternative is D256's lookahead pair, whose 128-row tiles a decode
+    # step leaves almost empty at any batch; at D128 a full grid hides the single-Q body's dead rows behind the K/V traffic.
     swap_id = offered.get(_sm100_bi_swap.NAME)
     quad_id = offered.get(_sm100_bi_quad.NAME)
     lead = next((plan for plan in out if plan.engine_id == swap_id), None)
     quad_leads = any(plan.engine_id == quad_id for plan in out)
     swap_leads = (
-        not quad_leads and lead is not None and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS and bool(lead.knobs.kv_chunk_split)
+        not quad_leads
+        and lead is not None
+        and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
+        and (bool(lead.knobs.kv_chunk_split) or facts.d_qk == 256)
     )
 
     def rank(plan):
