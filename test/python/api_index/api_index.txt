@@ -983,6 +983,7 @@ cudnn.gnn.CscGraph.num_dst_nodes
 cudnn.gnn.CscGraph.num_edges
 cudnn.gnn.CscGraph.num_indices
 cudnn.gnn.CscGraph.with_reverse_csc
+cudnn.gnn.agg_hg_basis_post
 cudnn.gnn.agg_simple
 cudnn.gnn.mha_gat
 cudnn.gnn.mha_gat_v2
@@ -997,6 +998,8 @@ cudnn.gnn_activation_op.SIGMOID
 cudnn.gnn_activation_op.TANH
 cudnn.gnn_activation_op.name
 cudnn.gnn_activation_op.value
+cudnn.gnn_agg_hg_basis_post_backward
+cudnn.gnn_agg_hg_basis_post_forward
 cudnn.gnn_agg_op
 cudnn.gnn_agg_op.MAX
 cudnn.gnn_agg_op.MEAN
@@ -1709,6 +1712,8 @@ cudnn.ops.mhc.pre_mix_backward_jax
 cudnn.ops.mhc.pre_mix_forward
 cudnn.ops.mhc.pre_mix_forward_jax
 cudnn.ops.mhc.workspace_size
+cudnn.ops.mxfp4_quantize_forward
+cudnn.ops.mxfp8_quantize_forward
 cudnn.ops.nsa
 cudnn.ops.nsa.compression_attention_forward
 cudnn.ops.nsa.compression_attention_forward_jax
@@ -1719,6 +1724,7 @@ cudnn.ops.nsa.top_k_reduction_forward
 cudnn.ops.nsa.top_k_reduction_forward_jax
 cudnn.ops.nvfp4_block_scale_dequantize_forward
 cudnn.ops.nvfp4_block_scale_quantize_forward
+cudnn.ops.nvfp4_quantize_forward
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward
 cudnn.ops.qsa_forward

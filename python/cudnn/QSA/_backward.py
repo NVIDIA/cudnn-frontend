@@ -35,12 +35,15 @@ from .kernels.bprop_sm100 import (
     F32,
     GQ,
     I32,
+    INDEX_TILE_KEYS,
+    KEY_GROUPS,
     PART_W,
     POS,
     PREP_ROWS,
     QB,
     QR,
     RANGE_PAIRS,
+    SCAN_TILE_W,
     SPARSE_FOLD,
     SPARSE_WINDOW_QUERIES,
     _bitmap_host,
@@ -157,8 +160,9 @@ class LaunchPlan:
         self.pass_tokens = KV_PASS
         self.num_passes = (T + self.pass_tokens - 1) // self.pass_tokens
         assert self.num_passes < POS, f"sequence length {T} needs {self.num_passes} KV passes, the offset rows hold {POS - 1}"
-        # Sparse queries: exactly T - dense_cap of a single sequence, up to T of packed ones (counted on the device).
-        nsq = 0 if not self.has_sparse else (T - dense_cap if seq_mode == SEQ_SINGLE else T)
+        # Sparse queries: exactly T - dense_cap of a single sequence. Packed ones (counted on the device) keep at least
+        # their first DENSE_QUERIES_MAX queries dense, so they hold at most T - DENSE_QUERIES_MAX.
+        nsq = 0 if not self.has_sparse else T - (dense_cap if seq_mode == SEQ_SINGLE else DENSE_QUERIES_MAX)
         self.window_capacity = min(nsq, SPARSE_WINDOW_QUERIES)
         self.query_windows = tuple((lo, min(lo + SPARSE_WINDOW_QUERIES, nsq)) for lo in range(0, nsq, SPARSE_WINDOW_QUERIES))
         # the query-major kernel's item is a query, or a pair of queries with one KV head
@@ -212,6 +216,9 @@ class LaunchPlan:
             ("key_pair_counts", (keys if sp else 0,), torch.int32),
             ("key_slot_offsets", (keys if sp else 0,), torch.int32),
             ("key_query_bits", (keys * QB if sp else 0,), torch.int32),
+            ("key_group_base", (keys * KEY_GROUPS if sp else 0,), torch.int32),
+            # the index scan's ticket, then one look-back state per tile
+            ("scan_state", ((1 + (self.keys_per_range + INDEX_TILE_KEYS - 1) // INDEX_TILE_KEYS) * SCAN_TILE_W if sp else 0,), torch.int32),
             # the tokens of one range, padded to a multiple of the key-major grid
             ("active_keys", ((self.keys_per_range + self.key_ctas + 3) // 4 * 4 if sp else 0,), torch.int32),
             ("slot_queries", ((self.num_pairs + 31) // 16 * 16 if sp else 0,), torch.int32),
@@ -375,7 +382,7 @@ def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
             stream,
         ),
         "bitmap": lambda: (_bitmap_host, f_ids(), f_c(), f_c(), f_c(), f_c(), f_i(), f_i(), f_i(), f_i(), f_dq_acc, I32(1), I32(8), stream),
-        "window": lambda: (_window_host, f_i(), f_i(), f_i(), f_i(), I32(0), I32(1), stream),
+        "window": lambda: (_window_host, f_i(), f_i(), f_i(), f_i(), f_i(), I32(0), I32(1), stream),
         "part": lambda: (
             _part_host,
             f_ids(),
@@ -396,7 +403,7 @@ def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
             gq,
             stream,
         ),
-        "scan": lambda: (_scan_host, f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
+        "scan": lambda: (_scan_host, f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "fill": lambda: (_fill_host, f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "query": lambda: (
             _sparse_query_host,
@@ -573,7 +580,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
         KR = plan.keys_per_range
         for qlo, qhi in plan.query_windows:
             queries = s["sparse_queries"][qlo : (qhi + 3) // 4 * 4]
-            fns["window"](s["sparse_count"], window_count, s["key_pair_counts"], s["key_query_bits"], qlo, qhi - qlo, stream)
+            fns["window"](s["sparse_count"], window_count, s["key_pair_counts"], s["key_query_bits"], s["scan_state"], qlo, qhi - qlo, stream)
             fns["part"](
                 ids,
                 counts,
@@ -594,7 +601,10 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
             fns["scan"](
                 window_count,
                 s["key_pair_counts"],
+                s["scan_state"],
                 s["key_slot_offsets"],
+                s["key_group_base"],
+                s["key_query_bits"],
                 s["active_keys"],
                 s["active_count"],
                 KR,
@@ -607,7 +617,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
                 window_count,
                 s["sparse_blocks"],
                 s["sparse_pass_offsets"],
-                s["key_slot_offsets"],
+                s["key_group_base"],
                 s["key_query_bits"],
                 s["sparse_block_slots"],
                 s["slot_queries"],
