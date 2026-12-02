@@ -817,6 +817,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "dense_d128_split_key_bw_20261123",
                 "rubin_paged_unpacked_bands_20261128",
                 "rubin_paged_unpacked_waves_20261128",
+                "sm107_d128_paged_mtp_unpacked_20261118",
                 "sm107_d128_window_mtp_verify_20261118",
                 "sm107_d192x128_sink_verify_20261118",
                 "sm107_decode_q1_20261112",
@@ -940,8 +941,25 @@ SMALL_PART_TRAILS: Dict[Tuple[str, Tuple[int, int]], Tuple[int, FrozenSet[Tuple]
 entries say: those entries were fit on larger parts."""
 
 
-def lookup(row: str, facts) -> Optional[bool]:
+def divisor_pack_key(row: str, facts) -> Optional[Tuple]:
+    """The class a Rubin decode / verify graph whose GQA group does not divide the 128-row tile had while the row packed only
+    divisors of it: ``gqa_unpacked`` up to the decode depth, ``gqa_partial`` at verify depth. None for every other graph. The row
+    now packs such groups whole, which reads K/V once where those classes' FROST plans read it per head, so their measured
+    FROST answers still hold (placement.place consults them first)."""
+    if row != "sdpa_fwd_prefill_sm107":
+        return None
     key = class_key(row, facts)
+    if key is None or key[8] != "gqa" or key[4] not in ("q1", "mtp", "verify"):
+        return None
+    group = facts.h_q // facts.h_kv
+    if group <= 1 or 128 % group == 0:
+        return None
+    return key[:8] + ("gqa_partial" if key[4] == "verify" else "gqa_unpacked",) + key[9:]
+
+
+def lookup(row: str, facts, key: Optional[Tuple] = None) -> Optional[bool]:
+    """The measured verdict for ``facts`` in its class, or in ``key`` when given; None where no entry answers."""
+    key = class_key(row, facts) if key is None else key
     small = None if key is None else SMALL_PART_TRAILS.get(key[:2])
     if small is not None and 0 < (facts.device_sm_count or 0) < small[0] and key[3:9] in small[1]:
         return False
@@ -1207,16 +1225,33 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (576, 512), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
         "always", None, "sm107_paged_wide_gaps_20261118"
     ),
+    # study sm107_d128_paged_mtp_unpacked_20261118 (Rubin, cuDNN 9.30.0.8; the inference benchmark's paged generation graph, page 16, padded
+    # Q, bottom-right causal, full cache: d128 MTP at GQA groups the row does not pack whole, 3-12; mean of 100 cold launches; 900 train
+    # cells, b 1-128, KV 2k-128k on and off the tile). FROST runs these unpacked with a KV split: on the tile it leads below cost 2^36.7
+    # (447 of 450 train cells changed at 0.548, worst 1.043), off it below 2^9.25 query rows (180 at 0.293, worst 0.997). Holdout at fresh
+    # head pairs, scored once: 24 changed at 0.334 (worst 0.906) / 14 at 0.146 (worst 0.226).
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
+        "le", 36.696, "sm107_d128_paged_mtp_unpacked_20261118"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa_unpacked", True): Entry(
+        "le", 9.246, "sm107_d128_paged_mtp_unpacked_20261118", "rows"
+    ),
     # study sm107_d192x128_sink_verify_20261118 (Rubin, cuDNN 9.30.0.8; mimo swa spec-decode verify: the inference benchmark's paged
     # generation graph, page 16, padded Q, S_q 5-16, window 128 / 512 + attention sink; 768 train cells at groups 6-16, b 1-128, KV 8k /
     # 128k on and off the tile; 48 holdout cells at fresh head pairs and windows, scored once). Groups the row packs whole lead from 2^2
     # parallel tiles (holdout 0.464 / 0.381): under it, 12-25 us b 1-2 graphs, the study's event timing and the nightly's profiler disagree
-    # past 10% (amendment 2). The study's partial packs (2 of 6 heads) have no class now that the body packs every group whole.
+    # past 10% (amendment 2). Partial packs (gqa_partial) lead up to 2^6.5 parallel tiles (0.681 / 0.711).
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "verify", "paged", "window", True, "gqa", False): Entry(
         "ge", 2.0, "sm107_d192x128_sink_verify_20261118", "tiles"
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "verify", "paged", "window", True, "gqa", True): Entry(
         "ge", 2.0, "sm107_d192x128_sink_verify_20261118", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "verify", "paged", "window", True, "gqa_partial", False): Entry(
+        "le", 6.5, "sm107_d192x128_sink_verify_20261118", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 128), "verify", "paged", "window", True, "gqa_partial", True): Entry(
+        "le", 6.5, "sm107_d192x128_sink_verify_20261118", "tiles"
     ),
     # study sm107_d128_window_mtp_verify_20261118 (Rubin, cuDNN 9.30.0.8; windowed paged d128 spec-decode verify priced at the 104th
     # commit's split; 1200 train cells at groups 2-16, windows 128-2048; 84 holdout cells at fresh head pairs and windows 256 / 1024, scored
@@ -1788,8 +1823,8 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     # study sm80_d576_prefill_20261117 (A100-SXM4 80GB, cuDNN 9.24.0.43, FE 9fe376094; absorbed-MLA (576, 512) MQA causal over the whole
     # range: chunks S_q 5-2048 over KV 256-128k and squares 8-4096, on and off the tile, dense and paged THD; 200 train cells). Dense
-    # prefill and verify always, paged prefill from 2^7.5 / 2^3.0 tiles (changed train 0.12-0.69); holdout at fresh h_q, scored once,
-    # 0.08-0.70 (worst 0.878). Paged verify keeps sm80_paged_wide_verify_v2_20261117's entries.
+    # prefill always (dense verify too, which the hand rules answer the same), paged prefill from 2^7.5 / 2^3.0 tiles (changed train
+    # 0.12-0.69); holdout at fresh h_q, scored once, 0.08-0.70 (worst 0.878). Paged verify keeps sm80_paged_wide_verify_v2_20261117's entries.
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (576, 512), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
         "always", None, "sm80_d576_prefill_20261117"
     ),
@@ -1798,12 +1833,6 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (576, 512), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
         "ge", 3.0, "sm80_d576_prefill_20261117", "tiles"
-    ),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (576, 512), "verify", "dense", "causal_br", False, "gqa", False): Entry(
-        "always", None, "sm80_d576_prefill_20261117"
-    ),
-    ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (576, 512), "verify", "dense", "causal_br", False, "gqa", True): Entry(
-        "always", None, "sm80_d576_prefill_20261117"
     ),
     # study sm80_dense_d128_gqa_v4_split_20261117 (A100 80GB PCIe 300 W, cuDNN 9.24.0.43, FE 0f8b0426d; dense BSHD d128 GQA causal
     # prefill, refit on the 252 v3 cells at the SM80 split fix (FROST timed at the split the fixed planner picks)). On the tile: lead
@@ -2123,8 +2152,6 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "verify", "dense", "causal_br", False, "gqa", True): Entry("always", None, "sm90_decode_20261112"),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "verify", "paged", "causal_br", False, "gqa", False): Entry("always", None, "sm90_decode_20261112"),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "verify", "paged", "causal_br", False, "gqa", True): Entry("always", None, "sm90_decode_20261112"),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (512, 512), "mtp", "dense", "causal_br", False, "gqa", False): Entry("always", None, "sm90_decode_20261112"),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (512, 512), "mtp", "dense", "causal_br", False, "gqa", True): Entry("always", None, "sm90_decode_20261112"),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (512, 512), "mtp", "paged", "causal_br", False, "gqa", False): Entry("always", None, "sm90_decode_20261112"),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (512, 512), "mtp", "paged", "causal_br", False, "gqa", True): Entry("always", None, "sm90_decode_20261112"),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (512, 512), "q1", "dense", "none", False, "gqa", False): Entry("ge", 24.5, "sm90_decode_20261112"),

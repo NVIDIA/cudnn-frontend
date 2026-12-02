@@ -216,5 +216,17 @@ def test_d64_sliding_window(sm100_row_d64, grad_dtype, causal, left):
 
 
 @requires_pre_rubin_blackwell
+@pytest.mark.parametrize("hq,hkv", [(4, 4), (8, 2)], ids=["mha", "gqa"])
+def test_d64_sliding_window_repeated_launches_are_bitwise(sm100_row_d64, hq, hkv):
+    run = sm100_row_d64._run_fp8(b=2, hq=hq, hkv=hkv, sq=2048, skv=2048, causal=True, left=127, runs=3, poison=float("nan")).check()
+    for later in run.outs[1:]:
+        for name in ("dQ", "dK", "dV"):
+            assert torch.equal(run.outs[0][name].view(torch.int8), later[name].view(torch.int8)), name
+    for later in run.amax[1:]:
+        for name, value in run.amax[0].items():
+            assert torch.equal(value, later[name]), name
+
+
+@requires_pre_rubin_blackwell
 def test_d64_sliding_window_gqa_ragged(sm100_row_d64):
     sm100_row_d64._run_fp8(b=1, hq=4, hkv=2, sq=700, skv=900, causal=True, left=127).check()

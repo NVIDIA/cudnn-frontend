@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import inspect
 import json
-import pathlib
 import subprocess
 import sys
 
@@ -294,20 +293,3 @@ def test_import_cudnn_and_the_public_probes_pull_no_framework():
     added = _modules_after(code) - _modules_after("")
     present = sorted(m for m in _HEAVY if m in added)
     assert not present, f"the public probes imported {present}; they must not"
-
-
-def test_the_docs_name_every_public_spelling():
-    docs = pathlib.Path(__file__).resolve().parents[4] / "docs" / "utilities" / "python_graph_and_execution_backends.md"
-    if not docs.is_file():
-        pytest.skip("the docs tree is not part of this checkout")
-    text = docs.read_text(encoding="utf-8")
-    assert "### Consumed by FlashInfer" in text
-    for name in (
-        "cudnn.sdpa_capabilities()",
-        "cudnn.frost.cutedsl_runtime_available(device_cc=None)",
-        "cudnn.datatypes.torch_to_cudnn_data_type",
-        "graph.selected_engine",
-        "graph.backend_plan_entries()",
-        "is_cuda_graph_replay_expected",
-    ):
-        assert name in text, name

@@ -235,7 +235,7 @@ from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
 from cudnn.frost.tile_dsl.mma import desc_opaque, mma_ss, mma_ts, mma_ts_step
 from cudnn.sdpa.fwd.kernels.thd_origins import build_thd_origins, origin_tensors, origin_tma_slice
 from cudnn.frost.tile_dsl.thd import exit_if_dead_thd_cluster, thd_port_origin
-from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_tile, tma_store_commit, tma_store_wait, tma_tensormap_acquire
+from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_load_paged_tile, tma_store_tile, tma_store_commit, tma_store_wait, tma_tensormap_acquire
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
@@ -1525,64 +1525,6 @@ def _bias_ring_fill(sBias, tma_bias, bars, bias_ring_state, kv_tile, q_row, bias
 
 
 @cute.jit
-def _paged_load_tile(
-    smem_tile,
-    tma,
-    block_table_tensor,
-    batch_idx,
-    kv_head_idx,
-    n_pages_b,
-    kv_tile,
-    row_off,
-    d_coord,
-    mbar,
-    tma_mcast_mask,
-    box_rows: cutlass.Constexpr[int],
-    n_boxes: cutlass.Constexpr[int],
-    granu_elems: cutlass.Constexpr[int],
-    copy_cta_group: cutlass.Constexpr[int] = CFG.CTA_MMA,
-):
-    """Issue one paged K or V tile as ``n_boxes`` row boxes through the block table.
-
-    Box ``j`` covers sequence rows ``[kv_tile*TILE_N + row_off + j*box_rows, +box_rows)``
-    and lands at that row offset in SMEM (``shifted`` keeps the D-subtile
-    iteration of ``tma_load_tile`` intact; 128 B swizzle repeats every 8 rows
-    and box_rows is a multiple of 8, so stacked boxes equal one tall box).  A
-    box whose page slot is at or past this batch's live page count gets page
-    ``-1``: TMA-OOB, zero-filled, bytes still credited to ``mbar``.  The block
-    table read itself is clamped into the live range so it never leaves the
-    row, whatever the caller left in the padding slots.
-    """
-    bt = cutlass.make_array_view(block_table_tensor)
-    last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
-    if cutlass.const_expr(n_boxes > 1):
-        # Read adjacent page-table entries with one coalesced warp load.
-        # Extra lanes repeat the last box; all table accesses retain the
-        # live-page clamp. Each original TMA receives its page via shfl.
-        lane_box = cute.math.min((cute.arch.thread_idx()[0] % cutlass.Int32(32)), cutlass.Int32(n_boxes - 1))
-        lane_row = kv_tile * cutlass.Int32(CFG.TILE_N) + row_off + lane_box * cutlass.Int32(box_rows)
-        lane_slot = lane_row // cutlass.Int32(PAGE_SIZE)
-        lane_page = cutlass.Int32(bt[batch_idx, cute.math.min(lane_slot, last_live)])
-    for j in cutlass.range_constexpr(n_boxes):
-        g = kv_tile * cutlass.Int32(CFG.TILE_N) + row_off + cutlass.Int32(j * box_rows)
-        slot = g // cutlass.Int32(PAGE_SIZE)
-        row_in_page = g % cutlass.Int32(PAGE_SIZE)
-        if cutlass.const_expr(n_boxes > 1):
-            page_live = cute.arch.shuffle_sync(lane_page, j)
-        else:
-            page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
-        page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
-        tma_load_tile(
-            smem_tile.shifted(j * box_rows * granu_elems),
-            tma(d_coord, kv_head_idx, row_in_page, page),
-            mbar,
-            cta_group=copy_cta_group,
-            mcast_mask=tma_mcast_mask,
-        )
-
-
-@cute.jit
 def _mixed_fp8_load_tile(
     dst,
     raw,
@@ -1616,7 +1558,7 @@ def _mixed_fp8_load_tile(
     src = replace(dst, base=raw)
     copy_bar.arrive(n_bytes=dst.elems_per_stage, pred=nvvm.elect_sync())
     if cutlass.const_expr(PAGED_KV):
-        _paged_load_tile(
+        tma_load_paged_tile(
             src,
             tma,
             block_table,
@@ -1628,10 +1570,12 @@ def _mixed_fp8_load_tile(
             d_coord,
             copy_bar.smem_ptr,
             None,
+            CFG.TILE_N,
+            PAGE_SIZE,
             box_rows,
             n_boxes,
             granu_elems,
-            copy_cta_group=1,
+            1,
         )
     else:
         # THD maps were acquired by this loader at their immutable lifetime
@@ -1851,7 +1795,7 @@ def _tmaldg_warp_group(
                 else:
                     bars.mb_k_full[kv_state.idx].arrive(n_bytes=kTmaTransactionBytes, pred=nvvm.elect_sync())
                 if cutlass.const_expr(PAGED_KV):
-                    _paged_load_tile(
+                    tma_load_paged_tile(
                         sK[kv_state.idx],
                         tma_k,
                         block_table_tensor,
@@ -1863,9 +1807,12 @@ def _tmaldg_warp_group(
                         cutlass.Int32(0),
                         bars.mb_k_full[kv_state.idx].smem_ptr,
                         tma_mcast_mask,
+                        CFG.TILE_N,
+                        PAGE_SIZE,
                         K_BOX_ROWS,
                         K_BOXES,
                         TMA_QK_GRANU_ELEMS,
+                        CFG.CTA_MMA,
                     )
                 else:
                     tma_load_tile(
@@ -1941,7 +1888,7 @@ def _tmaldg_warp_group(
                 else:
                     bars.mb_v_full[kv_state.idx].arrive(n_bytes=vTmaTransactionBytes, pred=nvvm.elect_sync())
                 if cutlass.const_expr(PAGED_KV):
-                    _paged_load_tile(
+                    tma_load_paged_tile(
                         sV[kv_state.idx],
                         tma_v,
                         block_table_v_tensor,
@@ -1953,9 +1900,12 @@ def _tmaldg_warp_group(
                         V_COL_OFFSET_PEER,
                         bars.mb_v_full[kv_state.idx].smem_ptr,
                         tma_mcast_mask,
+                        CFG.TILE_N,
+                        PAGE_SIZE,
                         V_BOX_ROWS,
                         V_BOXES,
                         TMA_VO_GRANU_ELEMS,
+                        CFG.CTA_MMA,
                     )
                 else:
                     tma_load_tile(
@@ -2013,7 +1963,7 @@ def _tmaldg_warp_group(
                     else:
                         bars.mb_k_full[kv_state.idx].arrive(n_bytes=kTmaTransactionBytes, pred=nvvm.elect_sync())
                     if cutlass.const_expr(PAGED_KV):
-                        _paged_load_tile(
+                        tma_load_paged_tile(
                             sK[kv_state.idx],
                             tma_k,
                             block_table_tensor,
@@ -2025,9 +1975,12 @@ def _tmaldg_warp_group(
                             cutlass.Int32(0),
                             bars.mb_k_full[kv_state.idx].smem_ptr,
                             tma_mcast_mask,
+                            CFG.TILE_N,
+                            PAGE_SIZE,
                             K_BOX_ROWS,
                             K_BOXES,
                             TMA_QK_GRANU_ELEMS,
+                            CFG.CTA_MMA,
                         )
                     else:
                         tma_load_tile(
@@ -2081,7 +2034,7 @@ def _tmaldg_warp_group(
                     else:
                         bars.mb_v_full[kv_state.idx].arrive(n_bytes=vTmaTransactionBytes, pred=nvvm.elect_sync())
                     if cutlass.const_expr(PAGED_KV):
-                        _paged_load_tile(
+                        tma_load_paged_tile(
                             sV[kv_state.idx],
                             tma_v,
                             block_table_v_tensor,
@@ -2093,9 +2046,12 @@ def _tmaldg_warp_group(
                             V_COL_OFFSET_PEER,
                             bars.mb_v_full[kv_state.idx].smem_ptr,
                             tma_mcast_mask,
+                            CFG.TILE_N,
+                            PAGE_SIZE,
                             V_BOX_ROWS,
                             V_BOXES,
                             TMA_VO_GRANU_ELEMS,
+                            CFG.CTA_MMA,
                         )
                     else:
                         tma_load_tile(

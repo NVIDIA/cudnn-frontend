@@ -108,7 +108,7 @@ def _case(
     from cudnn.sdpa.fwd.kernels.sm100.fp8_flavor_contract import padded_shape
 
     facts = graph_analyzer.analyze(g)
-    explicit = padded_shape(facts) == (128, 128)
+    explicit = padded_shape(facts) in ((64, 64), (128, 128))
     if explicit:
         from cudnn.engines.manifest import family_for
         from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
@@ -121,7 +121,7 @@ def _case(
             from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB
 
         requested = replace(SdpaFwdKnobs.from_public(knobs), tile_m=128, swap_ab=swap)
-        geometry = SwapAB() if swap == 1 else select_geometry(facts, requested)
+        geometry = SwapAB(d_flavor=padded_shape(facts)[0]) if swap == 1 else select_geometry(facts, requested)
         eid = family_for(g).offered_ids()[geometry.implementation]
         knobs = geometry.canonical_knobs(requested).to_public()
     elif swap is not None:
@@ -273,6 +273,53 @@ def test_public_choice(swap, cudnn_handle):
     with _bound_handle(cudnn_handle) as execute:
         execute(g, vp, ws)
     _reference(bufs)
+
+
+_D64_CASES = [
+    pytest.param(dict(sq=1, group=8, split=4), id="q1-g8-split4"),
+    pytest.param(dict(b=3, sq=1, group=8, split=1, lengths=True, padded=True, skv=1025), id="q1-g8-empty-q-kv-strides"),
+    pytest.param(dict(sq=1, group=8, split=4, d=48, dv=48), id="d48-envelope"),
+]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("options", _D64_CASES)
+def test_d64_decode(options, cudnn_handle):
+    """Dense D64 decode takes the shared swap-AB body, by default on SM100 and SM107, against the fp32 reference."""
+    import importlib
+    from cudnn.engines.manifest import family_for
+
+    NAME = importlib.import_module(f"cudnn.sdpa.fwd.kernels.{_arch()}.d128_fp8_swap_ab.contract").NAME
+    swap = 1 if torch.cuda.get_device_capability() == (10, 3) else None
+    g, vp, ws, bufs, _ = _case(**{"d": 64, "dv": 64, **options}, swap=swap)
+    assert g.get_engine_and_knobs_at_index(g._plan_index)[0] == family_for(g).offered_ids()[NAME]
+    with _bound_handle(cudnn_handle) as execute:
+        execute(g, vp, ws)
+    _reference(bufs)
+
+
+@pytest.mark.L0
+def test_d64_sink_endpoints(cudnn_handle):
+    """Unsplit default D64 decode: a +inf sink owns every live row, and a -inf sink leaves a keyless row dead."""
+    swap = 1 if torch.cuda.get_device_capability() == (10, 3) else None
+    g, vp, ws, bufs, _ = _case(d=64, dv=64, sq=2, group=4, split=1, sink=True, lengths=True, skv=1025, swap=swap)
+    sinks = bufs["sinks"].view(-1)
+    sinks[0::2] = float("inf")
+    sinks[1::2] = float("-inf")
+    with _bound_handle(cudnn_handle) as execute:
+        execute(g, vp, ws)
+    descales = (bufs["descale_q"], bufs["descale_k"], bufs["descale_v"])
+    lens = dict(seq_lens_q=bufs["seq_q"].flatten(), seq_lens_kv=bufs["seq_kv"].flatten())
+    ref, lse = _ref(bufs["q"], bufs["k"], bufs["v"], *descales, "e4m3", scale=64**-0.5, return_stats=True, **lens)
+    live = torch.arange(2, device="cuda").view(1, 1, 2) < bufs["seq_q"].view(-1, 1, 1)
+    owned = live & (torch.arange(sinks.numel(), device="cuda").view(1, -1, 1) % 2 == 0)
+    attended = live & ~owned & (bufs["seq_kv"].view(-1, 1, 1) > 0)
+    expected_o = torch.where(attended.unsqueeze(-1), ref, 0.0)
+    expected_lse = torch.where(owned, float("inf"), torch.where(attended, lse.float(), float("-inf")))
+    am = expected_o.abs().max().item()
+    _check(bufs["o"], expected_o * bufs["scale_o"], bufs["o"].dtype, "e4m3", am, am)
+    assert torch.isfinite(bufs["o"].float()).all()
+    torch.testing.assert_close(bufs["lse"], expected_lse, atol=0.001, rtol=0.001)
 
 
 @pytest.mark.L0
@@ -450,10 +497,13 @@ _BYTE_CASES = [
     pytest.param(torch.float8_e4m3fn, torch.float16, 3, False, id="e4-f16-unpacked-split3"),
     pytest.param(torch.float8_e5m2, torch.float8_e5m2, 1, False, id="e5-e5-unpacked-unsplit"),
 ]
+_REPLAY_CASES = [pytest.param(*case.values, 128, id=case.id) for case in _BYTE_CASES] + [
+    pytest.param(torch.float8_e5m2, torch.bfloat16, 3, True, 64, id="d64-e5-bf16-packed-split3")
+]
 
 
-def _batch_runner(dtype, output, split, pack, execute):
-    options = dict(dtype=dtype, output=output, split=split, pack=pack, skv=512)
+def _batch_runner(dtype, output, split, pack, execute, d=128):
+    options = dict(dtype=dtype, output=output, split=split, pack=pack, skv=512, d=d, dv=d)
     source_case = _case(**options)
     source = source_case[3]
     inputs = snapshot({name: value for name, value in source.items() if name not in _outputs(source)})
@@ -481,10 +531,10 @@ def _batch_runner(dtype, output, split, pack, execute):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("dtype,output,split,pack", _BYTE_CASES)
-def test_replay_batch(dtype, output, split, pack, cudnn_handle):
+@pytest.mark.parametrize("dtype,output,split,pack,d", _REPLAY_CASES)
+def test_replay_batch(dtype, output, split, pack, d, cudnn_handle):
     with _bound_handle(cudnn_handle) as execute:
-        run, inputs, source = _batch_runner(dtype, output, split, pack, execute)
+        run, inputs, source = _batch_runner(dtype, output, split, pack, execute, d=d)
         target = assert_replays(lambda: run([0]), repeats=4)
         concurrent = torch.cuda.Stream()
         noise = torch.zeros(16384, device="cuda")
