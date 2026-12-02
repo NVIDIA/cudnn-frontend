@@ -68,6 +68,8 @@ def _run_padded_full(
     lead=None,
     slack=0,
     handles=False,
+    score_max=False,
+    scale=None,
 ):
     """Build and execute a padded THD forward graph on the SM90 row; returns the packed Q/K/V,
     the O (and Stats) storage and the per-port geometry. ``stats`` is None, ``"token_major"``
@@ -79,7 +81,7 @@ def _run_padded_full(
     dev = "cuda"
     gen = torch.Generator(device=dev).manual_seed(seed)
     b = len(lens_q)
-    d = _D
+    d, dv = (192, 128) if score_max else (_D, _D)
     io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
     lead = lead or {}
     geom = {
@@ -93,18 +95,19 @@ def _run_padded_full(
     packed, stor = {}, {}
     for port in ("q", "k", "v"):
         lens = lens_q if port == "q" else lens_kv
-        packed[port] = torch.randn(sum(lens), heads[port], d, generator=gen, device=dev, dtype=dtype)
+        width = dv if port == "v" else d
+        packed[port] = torch.randn(sum(lens), heads[port], width, generator=gen, device=dev, dtype=dtype)
         rows = tot[port] + max(s_max_q, s_max_kv) + slack
         if gap == "nan":
-            buf = torch.full((rows, heads[port], d), float("nan"), device=dev, dtype=dtype)
+            buf = torch.full((rows, heads[port], width), float("nan"), device=dev, dtype=dtype)
         else:
-            buf = torch.randn(rows, heads[port], d, generator=gen, device=dev, dtype=dtype) * 4
+            buf = torch.randn(rows, heads[port], width, generator=gen, device=dev, dtype=dtype) * 4
         cu = 0
         for i, n in enumerate(lens):
             buf[geom[port][0][i] : geom[port][0][i] + n] = packed[port][cu : cu + n]
             cu += n
         stor[port] = buf
-    stor["o"] = torch.full((tot["o"] + s_max_q + slack, h_q, d), _SENTINEL, device=dev, dtype=dtype)
+    stor["o"] = torch.full((tot["o"] + s_max_q + slack, h_q, dv), _SENTINEL, device=dev, dtype=dtype)
 
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     vp, t = {}, {}
@@ -126,31 +129,35 @@ def _run_padded_full(
         ro_by_port[port], ts_by_port[port] = ro_t, ts
 
     for port, s_max in (("q", s_max_q), ("k", s_max_kv), ("v", s_max_kv)):
-        ts = heads[port] * d
-        t[port] = g.tensor(name=port, dim=[b, heads[port], s_max, d], stride=[s_max * ts, d, ts, 1], data_type=io)
+        width = stor[port].size(-1)
+        ts = heads[port] * width
+        t[port] = g.tensor(name=port, dim=[b, heads[port], s_max, width], stride=[s_max * ts, width, ts, 1], data_type=io)
         ragged(port, t[port], ts)
-        vp[t[port]] = stor[port]
+        vp[t[port]] = stor[port].transpose(0, 1).unsqueeze(0) if score_max else stor[port]
     slq = torch.tensor(lens_q, dtype=torch.int32, device=dev).view(b, 1, 1, 1)
     slk = torch.tensor(lens_kv, dtype=torch.int32, device=dev).view(b, 1, 1, 1)
     sq, skv = g.tensor_like(slq), g.tensor_like(slk)
     vp[sq], vp[skv] = slq, slk
+    maximum = g.tensor(name="score_max", dim=[b, h_q, s_max_q, 1], stride=[s_max_q * h_q, 1, h_q, 1], data_type=cudnn.data_type.FLOAT) if score_max else None
     o, st = g.sdpa(
         name="sdpa",
         q=t["q"],
         k=t["k"],
         v=t["v"],
-        generate_stats=stats is not None,
-        attn_scale=1.0 / math.sqrt(d),
+        generate_stats=stats is not None and not score_max,
+        score_max=maximum,
+        attn_scale=1.0 / math.sqrt(d) if scale is None else scale,
         use_padding_mask=True,
         seq_len_q=sq,
         seq_len_kv=skv,
         **_mask_graph_kwargs(mask),
     )
-    ts_o = h_q * d
-    o.set_output(True).set_dim([b, h_q, s_max_q, d]).set_stride([s_max_q * ts_o, d, ts_o, 1])
+    ts_o = h_q * dv
+    o.set_output(True).set_dim([b, h_q, s_max_q, dv]).set_stride([s_max_q * ts_o, dv, ts_o, 1])
     ragged("o", o, ts_o)
-    vp[o] = stor["o"]
+    vp[o] = stor["o"].transpose(0, 1).unsqueeze(0) if score_max else stor["o"]
     if stats is not None:
+        st = maximum if score_max else st
         rows = tot["stats"] + s_max_q + slack
         if stats == "token_major":
             stor["stats"] = torch.full((rows, h_q), _SENTINEL, device=dev, dtype=torch.float32)
@@ -341,3 +348,45 @@ def test_sm90_thd_cuda_graph_replay_reads_new_offsets():
         _check(lens_q, lens_kv, packed_b, stor, geom_b, "none", stats="token_major")
     finally:
         graph.reset()
+
+
+@pytest.mark.parametrize(("packing", "dtype", "scale"), [("token_major", torch.bfloat16, 0.125), ("head_major", torch.float16, -0.125)])
+def test_sm90_thd_mla_score_max_replay(packing, dtype, scale):
+    # Different Q/O/max origins exercise the packed row port independently of output storage.
+    q_lengths, kv_lengths = [71, 37, 5], [85, 23, 0]
+    pads = {"q": [2, 0, 1], "k": [5, 3, 0], "v": [0, 7, 0], "o": [6, 2, 0], "stats": [9, 3, 0]}
+    _, stor, geom, h = _run_padded_full(q_lengths, kv_lengths, pads, dtype=dtype, stats=packing, score_max=True, scale=scale, slack=24, handles=True)
+    maxima = stor["stats"] if packing == "token_major" else stor["stats"].T
+
+    def check(q_lens, kv_lens, starts):
+        expected = torch.full_like(maxima, _SENTINEL, dtype=torch.float64)
+        for idx, (nq, nk) in enumerate(zip(q_lens, kv_lens)):
+            q0, k0, m0 = geom["q"][0][idx], geom["k"][0][idx], starts[idx]
+            if nk:
+                q = stor["q"][q0 : q0 + nq].double().transpose(0, 1)
+                k = stor["k"][k0 : k0 + nk].double().permute(1, 2, 0)
+                expected[m0 : m0 + nq] = (q @ k * scale).amax(-1).T
+            else:
+                expected[m0 : m0 + nq] = -torch.inf
+        torch.testing.assert_close(maxima.double(), expected, atol=1e-5, rtol=1e-5)
+        assert (maxima[expected == _SENTINEL] == _SENTINEL).all()
+
+    starts = geom["stats"][0]
+    check(q_lengths, kv_lengths, starts)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        h.g.execute(h.vp, h.workspace)
+    # Change lengths and only the maximum's physical offsets in-place after capture.
+    q_lengths, kv_lengths = [65, 9, 5], [17, 21, 0]
+    new_starts = [x + 4 for x in starts]
+    h.slq.copy_(torch.tensor(q_lengths, device="cuda").view_as(h.slq))
+    h.slk.copy_(torch.tensor(kv_lengths, device="cuda").view_as(h.slk))
+    offsets = h.ro["stats"]
+    offsets.copy_((torch.tensor(new_starts + [geom["stats"][1] + 4], device="cuda") * h.ts["stats"]).view_as(offsets))
+    maxima.fill_(_SENTINEL)
+    graph.replay()
+    check(q_lengths, kv_lengths, new_starts)
+    previous = maxima.clone()
+    maxima.fill_(_SENTINEL)
+    graph.replay()
+    assert torch.equal(maxima, previous)

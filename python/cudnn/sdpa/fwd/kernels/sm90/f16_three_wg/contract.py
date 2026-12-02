@@ -32,6 +32,7 @@ class Geometry:
     cga: int = 1
     flavor: tuple = (512, 512)
     native_d64: bool = False
+    packed_score_max: bool = False
 
     def canonical_knobs(self, knobs):
         return replace(

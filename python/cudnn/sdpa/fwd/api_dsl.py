@@ -6201,6 +6201,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # D128 only, read at call time (the module constants above); causal plans as D128_PERSISTENT_CAUSAL_WALK says.
         persistent, causal_walk = _sm90_d128_persistence(self.flavor, band["causal"])
         native_mla = has_score_max and (d_qk, d_v) == _SM90_MLA_PREFILL_SHAPE and not (self.thd or self.paged or self.batch_invariant) and self.split_kv == 1
+        packed_score_max = getattr(selected_kernel, "packed_score_max", False)
         if native_mla or self.seq_q_lens_present or self.seq_kv_lens_present:
             # MLA uses one work tile per CTA.
             # Runtime lengths can make any item empty. The dedicated D128
@@ -6215,11 +6216,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             sched = SCHED_NATURAL
         self.params = Sm90TemplateParams(
             dtype_qkv=DTYPE_BF16 if self.q_desc.dtype == torch.bfloat16 else DTYPE_FP16,
-            head_tile=192 if native_mla else next(width for width in (128, 256, 512, 576) if max(d_qk, d_v) <= width),
+            head_tile=192 if native_mla or packed_score_max else next(width for width in (128, 256, 512, 576) if max(d_qk, d_v) <= width),
             **band,
             thd_varlen=self.thd,
             has_lse=self.lse_desc is not None or self.split_kv > 1,
             has_score_max=has_score_max,
+            packed_score_max=packed_score_max,
             has_sink=self.has_sink,
             stats_log2=self.stats_log2,
             pack_gqa=self.pack_gqa,

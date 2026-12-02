@@ -1635,16 +1635,19 @@ class SM90FusedMultiHeadAttentionForward:
                                     origin = cutlass.Int64(work.lse_offset) * cutlass.Int64(lse.stride[2])
                                     if cutlass.const_expr(self.thd_split):
                                         origin = origin + cutlass.Int64(work.output_batch) * cutlass.Int64(lse.stride[0])
-                                # Base-2 Stats fold at the store: finalization without
-                                # KV work writes a sink logit or -inf without
-                                # normalizing. -inf stays -inf.
-                                lse_out = row_lse_values[row_half]
-                                # A batch-invariant row's Stats are already in the plan's base (bi_normalize).
-                                if cutlass.const_expr(self.stats_log2 and not self.bi):
-                                    lse_out = lse_out * cutlass.Float32(LOG2_E)
+                                if cutlass.const_expr(PARAMS.packed_score_max):
+                                    peak = anchor[row_half]
+                                    row_stat = peak * softmax_params.scale if peak != sentinel else cutlass.Float32(-cutlass.Float32.inf)
+                                    if cutlass.const_expr(self.fold_sink):
+                                        row_stat = cute.arch.fmax(row_stat, sinks[q_head])
+                                else:
+                                    row_stat = row_lse_values[row_half]
+                                    # Batch-invariant Stats are already in the requested base.
+                                    if cutlass.const_expr(self.stats_log2 and not self.bi):
+                                        row_stat = row_stat * cutlass.Float32(LOG2_E)
                                 lse.iterator[
                                     origin + cutlass.Int64(q_head) * cutlass.Int64(lse.stride[1]) + cutlass.Int64(token) * cutlass.Int64(lse.stride[2])
-                                ] = lse_out
+                                ] = row_stat
                 if cutlass.const_expr(score_max is not None):
                     # WG1 holds the sign-aware extremum over all KV tiles. With bias the anchor is already in natural units.
                     if local_tid % 4 == 0:

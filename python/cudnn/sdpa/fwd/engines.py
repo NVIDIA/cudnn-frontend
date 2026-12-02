@@ -773,6 +773,8 @@ class Capabilities:
     # The row computes the batch-invariant class and serves exactly the graphs that request the BATCH_INVARIANT
     # numerical note (SdpaGraphFacts.batch_invariant). APPENDED after dense_cu_seq_len (append-only contract above).
     batch_invariant: bool = False
+    # Exact THD head pairs whose unsplit row-statistic port can return the scaled maximum.
+    packed_score_max_d_shapes: frozenset[tuple[int, int]] = frozenset()
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -2860,12 +2862,16 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             return f"graph uses {label}, which this engine does not support"
 
     if facts.has_score_max or facts.has_score_sum_exp:
-        # The score side outputs are a dense-row store of the prefill epilogue (the row-level flags
-        # above admitted the ports): no THD slot, the paged specialization is not validated with
-        # them, and only the flavors in score_stats_d_shapes carry the store -- on the SELECTED
-        # flavor, like paged_d_shapes, so an envelope-served graph lands on the kernel the set names.
         if facts.thd:
-            return "score_max / score_sum_exp are served on dense graphs only (no THD / ragged)"
+            if (facts.d_qk, facts.d_v) not in capabilities.packed_score_max_d_shapes:
+                return "score_max / score_sum_exp are served on dense graphs only at these head dimensions by this engine"
+            maximum = facts.score_max_t
+            if facts.wants_stats or facts.stats_t is not None or facts.has_score_sum_exp or maximum is None:
+                return "packed score_max requires a single row-statistic output"
+            if maximum.get_data_type() != cudnn.data_type.FLOAT or tuple(maximum.get_dim()) != (facts.b, facts.h_q, facts.s_q, 1):
+                return "packed score_max must be FP32 (B, Hq, Sq, 1)"
+            if _ragged_row_divisor(maximum) is None or ga.thd_stats_packing(*maximum.get_stride()[1:3], facts.h_q) is None:
+                return "packed score_max requires ragged offsets and a token-major or head-major packed layout"
         if facts.has_paged_kv:
             return "score_max / score_sum_exp are not wired on the paged-KV flavors"
         if capabilities.score_stats_d_shapes is not None:
@@ -6064,6 +6070,7 @@ def _sm90_spec() -> EngineSpec:
         name="sdpa_fwd_prefill_sm90",
         capabilities=Capabilities(
             score_max=True,
+            packed_score_max_d_shapes=frozenset({MLA_PREFILL_SHAPE}),
             zero_scale=True,
             sm_lo=90,
             sm_hi=90,
@@ -6136,6 +6143,7 @@ def _sm90_specs():
             legacy,
             implementation=owner.NAME,
             score_max=owner is not _sm90_d64_owner,
+            packed_score_max_d_shapes=legacy.packed_score_max_d_shapes if owner is _sm90_three_wg_owner else frozenset(),
             delegated_exact=frozenset(),
             tile_ms_by_d_shape=(),
             tile_ns_by_d_shape=(),
@@ -6179,6 +6187,7 @@ def _sm90_specs():
         three_wg,
         implementation=_sm90_bi_owner.NAME,
         score_max=False,
+        packed_score_max_d_shapes=frozenset(),
         split_kv_supported=False,
         split_d_shapes=frozenset(),
         bias=False,

@@ -647,6 +647,7 @@ class TemplateParams:
     # into one chunk. Positive scale only; score-scale overflow is outside the class.
     batch_invariant: bool = False
     has_score_max: bool = False
+    packed_score_max: bool = False  # the three-WG THD row port writes the scaled maximum instead of LSE
 
 
 # Tiles per merged chunk of the batch-invariant class: 512 keys.
@@ -761,7 +762,18 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError("SM90 paged K/V origins are described by the page tables, not THD offsets")
     if type(params.head_tile) is not int or params.head_tile not in (128, 192, 256, 512, 576):
         raise ValueError("SM90 head_tile must be 128, 192, 256, 512 or 576")
-    if params.head_tile == MLA_PREFILL_SHAPE[0] and not params.has_score_max:
+    if params.packed_score_max and (
+        flavor != D512_FLAVOR
+        or params.head_tile != MLA_PREFILL_SHAPE[0]
+        or not params.thd_varlen
+        or not params.has_lse
+        or params.page_size
+        or params.split_kv != 1
+        or params.batch_invariant
+        or params.has_score_max
+    ):
+        raise ValueError("packed_score_max requires the unsplit, nonpaged D192/V128 THD row port")
+    if params.head_tile == MLA_PREFILL_SHAPE[0] and not (params.has_score_max or params.packed_score_max):
         raise ValueError("SM90 native D192/V128 requires score_max")
     if params.head_tile == 576 and (flavor != D512_FLAVOR or params.page_size != 64 or params.thd_varlen):
         raise ValueError("SM90 D576 requires dense Q and the page-64 three-warpgroup kernel")

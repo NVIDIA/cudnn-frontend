@@ -87,6 +87,7 @@ def test_rows_claim_exactly_the_wired_flavors():
         assert caps.score_max and caps.score_sum_exp, name
         assert caps.score_stats_d_shapes is shapes, name
     for spec in engines.ENGINE_SPECS:
+        assert spec.capabilities.packed_score_max_d_shapes == ({(192, 128)} if spec.name == "sdpa_fwd_sm90_f16_three_wg" else set())
         if spec.name == "sdpa_fwd_sm90_f16_three_wg":
             assert spec.capabilities.score_max and not spec.capabilities.score_sum_exp
         elif spec.name == "sdpa_fwd_sm90_d128_multi_q":
@@ -129,6 +130,16 @@ def test_sm90_score_max_template_declines_unsupported_modes(params):
 
     with pytest.raises(ValueError, match="score_max requires"):
         validate_params(TemplateParams(has_score_max=True, **params))
+
+
+@pytest.mark.parametrize("change", [{"thd_varlen": False}, {"has_lse": False}, {"split_kv": 2}, {"head_tile": 256}, {"has_score_max": True}])
+def test_sm90_packed_mla_max_requires_its_row_port(change):
+    from cudnn.sdpa.fwd.config_sm90 import TemplateParams, validate_params
+
+    params = TemplateParams(thd_varlen=True, seq_kv_lens_present=True, has_lse=True, packed_score_max=True, head_tile=192)
+    validate_params(params)
+    with pytest.raises(ValueError, match="packed_score_max requires"):
+        validate_params(replace(params, **change))
 
 
 def test_sm90_native_mla_template_requires_score_max():
