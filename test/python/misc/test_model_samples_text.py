@@ -423,7 +423,7 @@ def test_a_directory_without_its_text_files_and_a_missing_package_are_told_apart
         ) as refusal:
             TextIO.from_checkpoint(str(missing))
         assert str(tmp_path) not in str(refusal.value) and f"--model {Path(str(missing)).name}:" in str(refusal.value)
-        assert str(refusal.value).endswith("the README beside the sample says where its checkpoint comes from)")
+        assert "README" in str(refusal.value), "the refusal points at where a checkpoint comes from"
     monkeypatch.setitem(sys.modules, "tokenizers", None)  # as if the package were not installed
     with pytest.raises(NotImplementedError, match=r"tokenizers and jinja2 packages .*: pip install -r samples/models/requirements.txt"):
         TextIO.from_checkpoint(str(directory))
@@ -445,8 +445,6 @@ def test_the_requirement_file_has_lower_bounds_a_validated_list_and_an_update_en
         assert tuple(int(n) for n in version.group(1).split(".")) >= bound, f"{name}: the validated version is not below the lower bound"
     dependabot = (REPO / ".github" / "dependabot.yml").read_text()
     assert re.search(r'package-ecosystem: "?pip"?\n\s+directory: "?/samples/models"?\n', dependabot), "dependency updates watch samples/models/requirements.txt"
-    for readme in (MODELS / "README.md", MODELS / "qwen_dense" / "README.md"):
-        assert "samples/models/requirements.txt" in readme.read_text(), f"{readme.name} names the requirement file"
 
 
 # --------------------------------------------------------------------------- a request body and its options
@@ -646,10 +644,10 @@ def test_a_neutral_value_is_held_by_its_kind():
     assert '"logit_bias": {"0": -100, ' in str(refusal.value) and "... would change the output" in str(refusal.value), "a long value is cut where it is shown"
 
 
-def test_a_field_that_asks_for_what_a_sample_leaves_out_is_a_row_of_the_table_and_the_guide_says_what_holds():
-    """Stop strings, constrained output, logit processors, parsing of the output: the area guide lists what a model
-    sample leaves out.  A request field that asks for one of them is a row of the table, under every name a client
-    sends it, and is refused by name; a field no row names is printed and ignored, and the guide says both halves."""
+def test_a_field_that_asks_for_what_a_sample_leaves_out_is_a_row_of_the_table():
+    """Stop strings, constrained output, logit processors, parsing of the output: what a model sample leaves out.  A
+    request field that asks for one of them is a row of the table, under every name a client sends it, and is refused by
+    name; a field no row names is printed and ignored."""
     import serving_options
 
     for feature, names in LEFT_OUT.items():
@@ -660,19 +658,11 @@ def test_a_field_that_asks_for_what_a_sample_leaves_out_is_a_row_of_the_table_an
     # a client library's keyword for the fields it adds: what stands in it would be decoded without, so it is refused whole
     with pytest.raises(ValueError) as refusal:
         serving_options.parse_request({"messages": CHAT, "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}, "--messages body.json")
-    assert str(refusal.value).endswith(
-        "would change the output and is not served: it is how a client library is handed the fields it adds to a request, "
-        "not a field of the body it sends: its fields go to the top level of the body. Accepted: {}, null, or the field left out"
-    )
+    assert '"extra_body": ' in str(refusal.value) and str(refusal.value).endswith("Accepted: {}, null, or the field left out")
     assert serving_options.parse_request({"messages": CHAT, "extra_body": {}}, "--messages body.json").line().endswith("extra_body {}.")
     # outside the table: printed, by its name, and ignored -- the sample cannot say what such a field would change
     line = serving_options.parse_request({"messages": CHAT, "frobnicate": 1, "cache_salt": "x"}, "--messages body.json").line()
     assert line.endswith("Not known to this sample and ignored: frobnicate, cache_salt.")
-    guide = " ".join((MODELS / "AGENTS.md").read_text().split())
-    out = guide.split("Also out: ", 1)[1].split(" ## Rules", 1)[0]
-    assert all(word in out for word in ("stop strings", "constrained output", "logit processors", "tool-call parsing"))
-    assert "is refused there by name" in out and "is printed as not known and ignored" in out, "the guide says what the code does, both halves"
-    assert "never ignored" not in out, "a field outside the table is ignored: the tripwire does not say otherwise"
 
 
 def test_the_line_of_a_request_body_prints_names_and_the_values_the_table_knows_and_no_path(tmp_path):
@@ -1872,52 +1862,6 @@ def test_the_rows_the_speculative_limit_holds_are_one_fewer_than_the_tokens_the_
     assert fits[1] - fits[2] == 1, fits
 
 
-def test_the_family_readme_says_of_a_request_what_the_data_and_the_run_say():
-    """The section "A request body and its options": the table of fields that would change the output is the data, row for
-    row; every other field the sample answers is named; the lines the README quotes are the lines a run prints; and the
-    flags of the section are rows of the flag table."""
-    import serving_options
-
-    readme = (FAMILY / "README.md").read_text()
-    section = readme.split("## A request body and its options", 1)[1].split("\n## ", 1)[0]
-    table = section.split("| field | accepted | another value is refused because |\n|---|---|---|\n", 1)[1].split("\n\n", 1)[0].splitlines()
-    rows = []
-    for name, (values, reason) in serving_options.NEUTRAL.items():
-        accepted = ", ".join([f"`{json.dumps(value)}`" for value in values] + ["`null`"])
-        rows.append(f"| `{name}` | {accepted} | {reason} |")
-    assert table == rows, "one row per field of serving_options.NEUTRAL, in its order, with its values and its reason"
-    for name in (*serving_options.READ, "model", *serving_options.UNUSED):
-        assert f"`{name}`" in section, name
-    example = json.loads(section.split("```json\n", 1)[1].split("```", 1)[0])
-    said = serving_options.parse_request(example, "--messages -", checkpoint="Qwen3.8-27B-NVFP4").line()
-    assert f"[00] {said}\n" in section, "the line the README quotes for its example body is the line a run prints for it"
-    settings = {"do_sample": True, "temperature": 1.0, "top_k": 20, "top_p": 0.95}
-    assert f"[00] {serving_options.greedy_line(settings)}\n" in section
-    assert f"[00] {serving_options.first_token_line([('the default prompt', 58)])}\n" in section
-    with pytest.raises(ValueError) as refusal:
-        serving_options.parse_request({"messages": CHAT, "temperature": 0.6}, "--messages request.json")
-    assert f"[00] ERROR {refusal.value}\n" in section
-    limits = serving_options.parse_request({"messages": CHAT, "max_tokens": 64}, "--messages request.json")
-    assert serving_options.new_tokens(limits, 58, 2051, flag=32)[1].split(": ", 1)[1] in " ".join(section.split())
-    for flag, default in (
-        ("--messages FILE", "--"),
-        ("--max-tokens N", f"`{serving_options.MAX_TOKENS}`"),
-        ("--max-model-len N", f"`{serving_options.MAX_MODEL_LEN}`"),
-        ("--temperature 0", "--"),
-        ("--text-out FILE", "--"),
-        ("--no-stream", "off"),
-    ):
-        assert f"| `{flag}` | {default} | " in readme, flag
-    for document in (
-        readme,
-        (MODELS / "README.md").read_text(),
-        (REPO / "samples" / "README.md").read_text(),
-        (REPO / "docs" / "model-samples.mdx").read_text(),
-    ):
-        commands = [line for line in document.splitlines() if line.startswith("python samples/models/qwen_dense/00_decode.py")]
-        assert commands and not any("--max-new-tokens" in line for line in commands), "the commands of the documents use the flag's first spelling"
-
-
 # --------------------------------------------------------------------------- the speculative script: its configuration, its flags, its last line
 
 SPECULATIVE = {"method": "mtp", "num_speculative_tokens": 5, "use_local_argmax_reduction": True}
@@ -2016,33 +1960,24 @@ def test_the_speculative_configuration_is_one_json_object_answered_key_by_key():
     for name, shown, value in unknown:  # ... whatever it holds: null is a key left out for a key a table holds, not for a mistyped name
         with pytest.raises(ValueError) as refusal:
             _configured(**{name: value})
-        assert str(refusal.value) == (
-            f"{SHOWN}: {shown} is not a key this sample holds: a key of a speculative configuration selects what is launched, so none is ignored. "
-            "Leave the key out"
-        )
+        assert str(refusal.value).startswith(f"{SHOWN}: {shown} ") and "not a key this sample holds" in str(refusal.value), name
     # a reason is true of its key: "another speculative method" is said of no option of the method mtp or of a way to keep tokens
     other = {name for name, reason in refused.items() if reason.startswith("it is an option of another speculative method")}
     kept = {"synthetic_acceptance_rates", "synthetic_acceptance_length", "fly_window_size", "fly_entropy_threshold", "fly_entropy_top_k"}
     assert len(other) == 10 and not other & {"index_share_for_mtp_iteration", *kept} and len({refused[name] for name in kept}) == 1
     assert refused["index_share_for_mtp_iteration"].startswith("it overrides a field of the drafter's own configuration: ")
     # text that is not a JSON object
-    for text, sentence in (
-        ("{'method': 'mtp'}", f"{SHOWN}: not JSON ("),
-        ("", f"{SHOWN}: not JSON ("),
-        ("[1, 2]", f"{SHOWN}: [1, 2] is not a JSON object; a speculative configuration is one, with its keys"),
-        ('"mtp"', f'{SHOWN}: "mtp" is not a JSON object; a speculative configuration is one, with its keys'),
-        ("5", f"{SHOWN}: 5 is not a JSON object; a speculative configuration is one, with its keys"),
-        ("null", f"{SHOWN}: null is not a JSON object; a speculative configuration is one, with its keys"),
+    for text, token in (
+        ("{'method': 'mtp'}", "not JSON"),
+        ("", "not JSON"),
+        ("[1, 2]", "is not a JSON object"),
+        ('"mtp"', "is not a JSON object"),
+        ("5", "is not a JSON object"),
+        ("null", "is not a JSON object"),
     ):
         with pytest.raises(ValueError) as refusal:
             serving_options.parse_speculative_config(text, SHOWN)
-        assert str(refusal.value).startswith(sentence) if sentence.endswith("(") else str(refusal.value) == sentence, text
-    # the rule the guide states for such an object, beside the rule for a request body
-    guide = " ".join((MODELS / "AGENTS.md").read_text().split())
-    assert (
-        "A configuration object that selects what is launched (`--speculative-config`) is answered key by key in the same module; "
-        "a key it does not hold is an `ERROR` that names it."
-    ) in guide
+        assert str(refusal.value).startswith(f"{SHOWN}: ") and token in str(refusal.value), text
 
 
 @pytest.mark.parametrize("name", sorted(SPECULATIVE_KEYS))
@@ -2376,7 +2311,7 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
     code = sample.main(["--model", str(directory), "--stack", "reference"])
     last = capsys.readouterr().err.splitlines()[-1]
     assert code == 1 and last.startswith("[02] ERROR a checkpoint's drafter needs a draft vocabulary: a JSON list of the token ids its head is cut to.")
-    assert last.endswith('samples/models/qwen_dense/README.md, "The checkpoint\'s drafter"')
+    assert "README.md" in last, "the error names where a draft vocabulary is made"
     (tmp_path / "not_a_list.json").write_text('{"ids": [1, 2]}')
     code = sample.main(["--model", str(directory), "--draft-vocab", str(tmp_path / "not_a_list.json")])
     last = capsys.readouterr().err.splitlines()[-1]
@@ -2501,118 +2436,13 @@ def test_a_wrong_loop_of_the_speculative_script_fails_its_line(monkeypatch, caps
         assert "  bytes             the logits of " in err and _compared(lines, "bytes").endswith("    PASS"), "gated on the reference stack"
 
 
-def _speculative_section() -> str:
-    """The family README's section on the speculative script, as it is written there."""
-    return (FAMILY / "README.md").read_text().split("\n## Speculative decoding\n", 1)[1].split("\n## ", 1)[0]
-
-
-def test_the_family_readme_says_of_the_speculative_script_what_the_data_and_the_run_say(monkeypatch, capsys):
-    """The section "Speculative decoding": the table of the speculative configuration is the data, row for row; its
-    commands are parsed as written; the lines it quotes are the lines a run prints; its flags are the script's; its
-    counts are the schedule's arithmetic and the script's constants; the two kinds of step differ in the blocks it
-    names, per stack.  The area README, the list of samples and the documentation page name the script."""
-    import shlex
-
-    import serving_options
-    from model_samples import blocks, loop
+def test_a_verify_step_and_a_decode_step_are_served_by_other_rows_for_two_blocks_per_stack():
+    """In the stacks ``native`` and ``fe-entries`` on compute capability 10.0 a verify step and a decode step are served by
+    other rows for the linear-attention step and for the out-projection of the linear-attention layers up to 16 rows of a
+    step; in ``fe-cublas`` for the linear-attention step only."""
+    from model_samples import blocks
     from model_samples.qwen_dense import QwenDense
 
-    sample = _sample_script(monkeypatch, "02_speculative_decode.py")
-    section = _speculative_section()
-    text = " ".join(section.split())
-    # the table: one row per key that is read, one per neutral key, one per reason of the refused keys -- in the data's order
-    table = section.split("| key | answer | accepted | another value is refused because |\n|---|---|---|---|\n", 1)[1].split("\n\n", 1)[0].splitlines()
-    rows = []
-    for name, (values, reason) in serving_options.SPECULATIVE_READ.items():
-        accepted = ", ".join(f"`{json.dumps(value)}`" for value in values) or "a whole number from 1"
-        rows.append(f"| `{name}` | read; must be named | {accepted} | {reason} |")
-    for name, (values, reason) in serving_options.SPECULATIVE_NEUTRAL.items():
-        accepted = ", ".join([f"`{json.dumps(value)}`" for value in values] + ["`null`"])
-        rows.append(f"| `{name}` | accepted at the value that changes nothing | {accepted} | {reason} |")
-    reasons = {}
-    for name, reason in serving_options.SPECULATIVE_REFUSED.items():
-        reasons.setdefault(reason, []).append(f"`{name}`")
-    rows += [f"| {', '.join(names)} | refused at any value | `null` | {reason} |" for reason, names in reasons.items()]
-    assert table == rows, "the three tables of serving_options.py, in their order, with their values and reasons"
-    assert "The key names and the values of this table are those of the public JSON object of this name as it stood on 2026-10-31." in text
-    assert "**The speculative configuration.**" in section and "A key no row holds is an `ERROR` that names it." in text
-    # the commands, as they are written: each is parsed by the script, and the object of the third is the default one
-    block = section.split("```bash\n", 1)[1].split("```", 1)[0].replace("\\\n", " ")
-    commands = [shlex.split(line, comments=True) for line in block.splitlines() if line.startswith("python samples/models/qwen_dense/02_speculative_decode.py")]
-    assert len(commands) == 3 and all(command[:2] == ["python", "samples/models/qwen_dense/02_speculative_decode.py"] for command in commands)
-    default, native, real = (sample._arguments([word for word in command[2:] if word not in (">", "answer.txt")]) for command in commands)
-    assert (default.model, default.stack, native.stack, default.speculative_config) == (None, "native", "fe-entries", None)
-    assert (real.model, real.stack, real.draft_vocab, real.messages, real.max_new_tokens) == (
-        "/data/Qwen3.8-27B-NVFP4",
-        "native",
-        "draft_vocab.json",
-        ["request.json"],
-        256,
-    )
-    assert json.loads(real.speculative_config) == json.loads(serving_options.SPECULATIVE_DEFAULT) and commands[2][-2:] == [">", "answer.txt"]
-    # the lines the section quotes are the lines a run prints
-    assert f"[02] {serving_options.speculative_line([('the default prompt', 58)], 5)}\n" in section
-    quoted = dict(json.loads(serving_options.SPECULATIVE_DEFAULT), draft_sample_method="greedy")
-    assert f"[02] {serving_options.parse_speculative_config(json.dumps(quoted), '--speculative-config')[1]}\n" in section
-    with pytest.raises(ValueError) as refusal:
-        serving_options.parse_speculative_config('{"method": "mtp", "num_speculative_tokens": 5}', "--speculative-config")
-    assert f"[02] ERROR {refusal.value}\n" in section
-    assert f'"{loop.ONE_SEQUENCE}"' in text
-    assert '"the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"' in text
-    source = (FAMILY / "02_speculative_decode.py").read_text()
-    assert "the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)" in source
-    scheduled = "acceptance is scheduled, not measured: the drafted tokens of every step are replaced by the plain run's tokens for 0, 1, .., 5 positions"
-    assert f'"{scheduled} in turn and by another token behind them"' in text
-    # the flags of the section's table are flags the script declares, with the defaults it has
-    flags = section.split("| flag | default | meaning |\n|---|---|---|\n", 1)[1].split("\n\n", 1)[0]
-    with pytest.raises(SystemExit):
-        sample._arguments(["--help"])
-    shown = capsys.readouterr().out
-    named = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*[a-z]", flags))
-    assert len(named) >= 18 and [flag for flag in sorted(named) if f"{flag} " not in shown and f"{flag}\n" not in shown] == []
-    assert f"| `--speculative-config JSON` | `{serving_options.SPECULATIVE_DEFAULT}` | " in flags and "| `--sequences 1` | `1` | " in flags
-    assert "| `--dump-census FILE` | -- | not in this script: a usage error." in flags
-
-    # the counts: what a schedule keeps at the default length, what it needs, and which steps a checkpoint run checks
-    def scheduled(new, drafted):  # the counts the steps of a scheduled run of `new` tokens keep: 0, 1, .., drafted in turn
-        kept, done = [], 1
-        while done < new:
-            kept.append(len(kept) % (drafted + 1))
-            done += kept[-1] + 1
-        return kept
-
-    def least(drafted):  # the fewest new tokens of a run that keeps every count once
-        return next(new for new in range(1, 99) if set(scheduled(new, drafted)) == set(range(drafted + 1)))
-
-    assert scheduled(32, 5) == [0, 1, 2, 3, 4, 5, 0, 1, 2, 3] and (least(5), least(8)) == (17, 38)
-    assert "With the default 32 new tokens that is 10 steps that keep 0, 1, 2, 3, 4, 5, 0, 1, 2, 3 drafted tokens." in text
-    assert "(17 at five drafted tokens) is an `ERROR` before the plan; left to its default, the count follows the schedule." in text
-    assert "then 32 new tokens in 10 steps scheduled to keep 0, 1, 2, 3, 4, 5, 0, 1, 2 and 3 drafted tokens" in text and len(scheduled(32, 3)) == 13
-    assert 'three drafted tokens (`"num_speculative_tokens": 3`) passed in 13 steps' in text
-    # the three checkpoint runs it reports -- native on the cuDNN Frontend rows, fe-cublas, native with its library rows: each one's counts
-    # are the counts of one loop (every step in full; the first token is the prompt's)
-    runs = ((204, 63, (14, 11, 11, 9, 10, 8), (49, 38, 27, 18, 8)), (249, 74, (13, 14, 14, 10, 11, 12), (61, 47, 33, 23, 12)))
-    for new, steps, kept, chain in (*runs, (231, 71, (9, 16, 20, 9, 7, 10), (62, 46, 26, 17, 10))):
-        accepted = sum(index * count for index, count in enumerate(kept))
-        assert sum(kept) == steps and [sum(kept[index:]) for index in range(1, 6)] == list(chain) and new <= 1 + steps + accepted
-        assert f"{new} new tokens in {steps} steps: {1 + accepted / steps:.2f} kept tokens a step (1 + {accepted} " in text
-        assert ", ".join(map(str, kept[:-1])) + f" and {kept[-1]} steps kept one to six tokens" in text and f" {chain[0]} of {steps}" in text
-    assert (sample.TRACED_STEPS, sample.CHECKED_PROMPT_STEPS, sample.CHECKED_STEPS) == (16, 16, 8)
-    assert (
-        "The comparison covers the first 16 steps behind the prompt, the block check the first 16 prompt steps and the first 8 steps, the traced pass 16 steps."
-        in text
-    )
-    paragraph = (  # about the two texts, word for word; and the blocks it names: where the two kinds of step are served by other kernels
-        "Every token of a speculative run after the first is a greedy token of a verify step; the first is the greedy token of the prompt's last "
-        "decode step. The drafter decides how many tokens a step keeps, never which. In the stacks `native` and `fe-entries` on compute capability "
-        "10.0 a verify step and a decode step launch different kernels for two blocks (the "
-        "linear-attention step, and the out-projection of the linear-attention layers up to 16 rows of a step); in `fe-cublas` for one, the "
-        "linear-attention step. The speculative run is compared with decode steps of the same tokens at the steps the family's declared band "
-        "decides. On a checkpoint, which declares no band, the comparison is reported: there a verify step and a decode step of the same tokens do "
-        "not choose the same greedy token everywhere (this page has the run), so the text of a speculative run and the text of the plain script "
-        "part early; each is the greedy text of its own kind of step."
-    )
-    assert paragraph in text
     model = QwenDense.reduced()
     facts = blocks.DeviceFacts((10, 0), "stated device", 148, 0, 80 * GIB)
 
@@ -2632,91 +2462,6 @@ def test_the_family_readme_says_of_the_speculative_script_what_the_data_and_the_
     assert differing("native", 2, 8) == {"linear_attention.step", "projection.fp8.out"} and differing("native", 3, 6) == {
         "linear_attention.step"
     }, "16 rows, 18 rows"
-    # what a run reports, and what is not here
-    for sentence in (
-        "The acceptance length is a figure of this run's prompts and of this draft-vocabulary list; it is not comparable with a figure made with another list.",
-        'The rate line reads "not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)"',
-        "`kept tokens per step X.XX of 6 (1 + accepted drafted tokens / steps), n steps; kept 1: .., .. 6: ..` and `accepted per draft: 1: x of n, 2: y of x, ..`",
-        "Every step counts in full, the last one included, whose tokens behind an end token are not written.",
-        "The report is printed before the checks.",
-        "ends in `[02] RAN reference stack (no provider checked)`, or in `[02] FAIL`",
-        "A prompt of N tokens is N decode steps and N - 1 passes of the drafter before the first token; then every step is five draft passes and one "
-        "verify step of six tokens, and keeps one to six of them.",
-        "**What is not here.** The drafter on kernels: every block of it but its embedding lookup is a reference chain.",
-        "More than one request: `--sequences` is accepted at 1. A rate. A count or a position per sequence. A recorded step: every step of this "
-        "script is launched from Python, and a run says so in one line. `--dump-census`.",
-        "Any GPU class but compute capability 10.0: the script has run there only, and a class it has not run on is uncovered, not passing.",
-    ):
-        assert sentence in text, sentence
-    assert "tokens per second" not in text and not re.search(r"\d(?:\.\d+)? (?:ms|tokens/s)\b", text), "the section states no speed"
-    # what ran, as the runs printed it: a figure of a run is changed with the run, here and there
-    for sentence in (
-        "on the 64-layer model 484 of the 485 block calls of a verify step on kernels, on the two-layer model of the default run 20 of 21; on `fe-entries`, "
-        "without the library rows, 387 of the 485 and 15 of 21",
-        "Nor with a figure of another stack: a greedy run follows the first token its stack chooses otherwise (this section's last runs have three).",
-        # a dated run names its rows, and the run of native with the rows a library serves stands beside it with its versions
-        "correctness only; `native` on the cuDNN Frontend rows -- the rows it selected when these runs were made and `fe-entries` selects today without the attention preparation's row).",
-        "With its library rows (2026-11-20; `native` in PyTorch 2.14.0 with FlashInfer 0.7.2.post1; the same GPU class; the attention preparation on its reference chain) the default run on `native` "
-        "ended in `[02] PASS` with the same 32 new tokens: ids hash `11bfb9f9bcf5`, the plain run's of its process.",
-        "The memory sentence of the default run asked for about 5.7 GiB. Without FlashInfer installed the same command ended in `[02] SKIP "
-        "flashinfer.gemm.bmm_fp8 needs flashinfer-python 0.7.2.post1, which is not installed: ...` before anything was loaded, exit code 0.",
-        # the records of two row sets, and where the last runs with a checkpoint are
-        "**The last runs of this recipe with a checkpoint** are those with the attention preparation on its entry, on `native` and on `fe-entries` (2026-11-20;",
-        'compute capability 10.0, 148 SMs): the section "The attention preparation: pages, slots and positions" has their figures.',
-        "**The run with a checkpoint on the cuDNN Frontend rows, before the attention preparation's row** (2026-11-19;",
-        "correctness only; `native` selected those rows then, as `fe-entries` does today without the attention preparation's row; the third command of this section as it is written,",
-        "**The run with a checkpoint on `native` with its library rows, before the attention preparation's row** (2026-11-20; PyTorch 2.14.0, FlashInfer 0.7.2.post1; the same checkpoint, "
-        "command, prompt, list and GPU class; the attention preparation on its reference chain), made twice with the same figures. Both runs ended in `[02] PASS` at the end token.",
-        "accepted in 62 of 71 steps, the second in 46 of those 62, the third in 26 of 46, the fourth in 17 of 26, "
-        'the fifth in 10 of 17 -- the counts of the library loop on `native` in the section "The verify step".',
-        "`tokens` was reported -- 39 of 45 kept tokens were the decode steps' on the same tokens, the first that differs kept token 17.",
-        '| for the stack `native` on compute capability 10.x | FlashInfer at a validated version (the section "The rows a library serves"): the '
-        "verify step and the decode steps call its multiplies on the stored weights. Without it the run stops before anything is loaded with "
-        "`[02] ERROR the stack native cannot run:` and the package's name, exit code 1; `--stack fe-entries`, a functional-validation stack, runs "
-        "the cuDNN Frontend rows without the package |",
-        "so the tokens a checkpoint run writes are held by no line of that run: the loop that writes them is the one the default run proves.",
-        "the stack `reference` serves any count (the seeded run as far as the new tokens its schedule needs fit the context length).",
-        "a prompt of 26 tokens, then 32 new tokens in 10 steps scheduled to keep 0, 1, 2, 3, 4, 5, 0, 1, 2 and 3 drafted tokens -- ended in `[02] PASS` on "
-        "`fe-cublas`, `native` and `fe-entries` and in `[02] RAN reference stack (no provider checked)` on `reference`.",
-        "In each of the four the 32 new tokens were the plain run's of the same process (ids hash `11bfb9f9bcf5`, which is also what `00_decode.py "
-        "--sequences 1 --force-tokens 32 --stack native` printed), nothing was written to standard output, and every gated line of the table above "
-        "passed, `acceptance` with 10 of 10 steps on their scheduled count. `bytes` passed on `reference` and was reported on the other three.",
-        "eight ended in `[02] SKIP cudnn.GdnVerifyFused serves 8 tokens per sequence of 2-8, sequences 1-4; this run has 1 sequences x 9 tokens per "
-        "sequence` before anything was loaded. The four-layer model (`--layers 4`, on the stack `fe-cublas`) passed.",
-        "asked for about 6.3 GiB on `fe-cublas` and `reference` and about 6.1 GiB on `native` and `fe-entries`; PyTorch reserved between 3.8 and 4.6 GiB "
-        "in the four runs, and the device grew by about 0.2 GiB more in each.",
-        "A drafted token written out where the verify step chose another failed `ids` alone; one drafted token kept beyond the compared count failed "
-        "`tokens`, `drafter cache`, `draft proposals`, `acceptance` and `ids`; one kept below it failed `acceptance` alone.",
-        "58 tokens through the prompt, five drafted tokens, the draft vocabulary of this README's recipe with 65,536 ids). Both runs ended in `[02] PASS`, "
-        "and both stopped at the end token.",
-        "the last step kept six tokens and the end token was its fourth, so the last two of them were not written",
-        "the second in 38 of those 49, the third in 27 of 38, the fourth in 18 of 27, the fifth in 8 of 18",
-        "on `native` 38 of 46 kept tokens were the decode steps' on the same tokens, the first that differs kept token 13; on `fe-cublas` 43 of 49, the "
-        "first kept token 30.",
-        "asked for about 43.3 GiB on `native`, where PyTorch reserved 39.8 GiB and the device grew by 40.0 GiB, and for about 61.0 GiB on `fe-cublas`, "
-        "where PyTorch reserved 58.5 GiB and the device grew by 58.7 GiB; the GPU was otherwise empty at the start of each.",
-    ):
-        assert sentence in text, sentence
-    # the other documents name the script, and their commands run its first form
-    family = (FAMILY / "README.md").read_text()
-    assert "| `02_speculative_decode.py` | speculative decoding with the checkpoint's drafter, one request in one process: " in family
-    assert "| a speculative configuration: the JSON object that says how tokens are drafted | `02_speculative_decode.py --speculative-config JSON` | " in family
-    area = " ".join((MODELS / "README.md").read_text().split())
-    assert "The second sample, `02_speculative_decode.py`, runs that step for one request:" in area and "no script drafts yet" not in area + family
-    assert "No block of the drafter is on a kernel yet, and the sample prints no rate." in area
-    for document in ((MODELS / "README.md").read_text(), (REPO / "samples" / "README.md").read_text(), (REPO / "docs" / "model-samples.mdx").read_text()):
-        assert "python samples/models/qwen_dense/02_speculative_decode.py" in document and "`02_speculative_decode.py`" in document
-    guide = " ".join((MODELS / "AGENTS.md").read_text().split())
-    for lesson in (
-        '- A configuration that selects what is launched has no class "printed and ignored".',
-        "- A script that compares where another checks nothing needs the verdict's order.",
-        "- What the library's comparison cannot see, the script holds itself.",
-        "- A default follows what it is the default of. A scheduled run needs enough new tokens to keep every count once: 17 at five drafted tokens, 38 at eight.",
-        "- A flag that is declared in order to be refused is still a string of the script.",
-        "- A refusal belongs where the object is built.",
-        "- A stand-in that rounds otherwise is not given the product's band.",
-    ):
-        assert lesson in guide, lesson
 
 
 def test_the_speculative_loop_writes_the_tokens_a_step_kept_and_ends_inside_a_step_at_an_end_token(tmp_path, monkeypatch, capsys):

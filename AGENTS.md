@@ -118,7 +118,7 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 **Tests**
 - Every test function has exactly one level marker. L0 covers one case per dtype × arch code path; sweeps go to L1 and above.
 - Test behavior through public entry points. Do not assert on repository source or doc text; a source-level invariant belongs in a pre-commit or lint check.
-- Do not re-encode measured tables (placement, heuristics, scheduler constants) or PTX/SASS hashes. Assert properties: well-formed, admissible, monotone. Append-only integer contracts (knob values) are the exception.
+- Do not re-encode measured tables (placement, heuristics, scheduler constants) or PTX/SASS hashes. Assert properties: well-formed, admissible, monotone, near-best (a regret bound against recorded timings). Append-only integer contracts (knob values) are the exception.
 - No wall-clock thresholds in unit tests. `pytest.raises(match=...)` matches a stable token such as the parameter name.
 - A new family, dtype or arch extends an existing parametrized harness instead of copying a test file.
 
