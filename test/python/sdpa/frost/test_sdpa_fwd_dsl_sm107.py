@@ -8359,19 +8359,21 @@ def test_native_d192_paged_admission_boundaries(thd, packed, dims):
     reason = _half_mismatch(facts, knobs)
     # Ragged inputs retain their existing exact-native-width contract.
     assert (reason is None) == (not thd or dims == (192, 128)), reason
-    for bad in (dataclasses.replace(knobs, cga=1), dataclasses.replace(knobs, split_kv=2)):
-        assert _half_mismatch(facts, bad) is not None
+    assert _half_mismatch(facts, dataclasses.replace(knobs, cga=1)) is not None
+    split = dataclasses.replace(knobs, split_kv=2)
+    assert (engines.mismatch(_caps("sdpa_fwd_sm107_d192_multi_q"), facts, split) is None) == (packed and not thd)
+    assert engines.mismatch(_caps("sdpa_fwd_sm107_d128_multi_q"), facts, split) is not None
 
 
 @pytest.mark.parametrize("thd,cga,splits", [(False, 2, 1), (True, 1, 2), (True, 2, 1)])
-def test_native_d192_paged_pack_keeps_nonpaged_decline(thd, cga, splits):
+def test_native_d192_pack_dense_and_thd_boundaries(thd, cga, splits):
     from cudnn.sdpa.fwd import engines
 
     facts = _f16_facts(d_qk=192, d_v=128, thd=thd, padded=thd, h_q=16, h_kv=4)
     caps = _caps("sdpa_fwd_prefill_sm107")
     knobs = engines.SdpaFwdKnobs(cga=cga, split_kv=splits, pack_gqa=False)
     assert _half_mismatch(facts, knobs) is None
-    assert _half_mismatch(facts, dataclasses.replace(knobs, pack_gqa=True)) is not None
+    assert (_half_mismatch(facts, dataclasses.replace(knobs, pack_gqa=True)) is None) == (not thd)
 
 
 @pytest.mark.parametrize(

@@ -262,7 +262,18 @@ def test_nonpaged_split_choice_transport_and_native_fallback(monkeypatch, wants_
 
 @requires_dsl
 @pytest.mark.parametrize(
-    "batch,heads,q,kv", [(1, 4, 64, 32768), (3, 4, 129, 4097), (4, 8, 128, 8192), (1, 64, 512, 8192), (1, 64, 69, 8192), (2, 16, 8, 8192), (4, 32, 37, 16384)]
+    "batch,heads,q,kv",
+    [
+        (1, 4, 64, 32768),
+        (3, 4, 129, 4097),
+        (4, 8, 128, 8192),
+        (1, 64, 512, 8192),
+        (1, 64, 69, 8192),
+        (2, 16, 8, 8192),
+        (4, 32, 37, 16384),
+        (1, 16, 512, 65536),
+        (2, 8, 96, 131072),
+    ],
 )
 @pytest.mark.parametrize("sm_count", [0, 64, 148])
 @pytest.mark.parametrize("d,group", [(128, 1), (128, 4), (128, 16), (192, 1)])
@@ -285,6 +296,16 @@ def test_nonpaged_split_choice_obeys_physical_launch_bounds(batch, heads, q, kv,
         assert mismatch(_d192_owner(facts, knobs).capabilities, facts, knobs) is None
     elif not sm_count:
         assert (splits, packed) == (1, False)
+
+
+@requires_dsl
+@pytest.mark.parametrize("kv_past_bound", [False, True])
+def test_nonpaged_d192_split_reaches_long_caches(kv_past_bound):
+    """Short MLA chunks over caches past 32K keys split up to THD_D192_SPLIT_MAX_KV, and not beyond it."""
+    kv = heur.THD_D192_SPLIT_MAX_KV + 128 if kv_past_bound else heur.THD_D192_SPLIT_MAX_KV // 2
+    facts = _mla_split_facts(b=1, h_q=16, h_kv=16, s_q=512, s_kv=kv, device_sm_count=148, d_qk=192)
+    splits, _ = heur.nonpaged_thd_split_choice(SPEC.capabilities, facts)
+    assert (splits > 1) != kv_past_bound
 
 
 @requires_dsl
@@ -792,12 +813,12 @@ def test_split_chooser_receives_the_row_cost_profile(monkeypatch, row, device_cc
         (4, True, 128, False, 128, False),
         (4, True, None, True, 128, False),
         (32, True, None, False, 128, False),
-        (4, True, None, False, 64, False),
+        (4, True, None, True, 64, True),
     ],
 )
 def test_sm90_decode_split_uses_its_own_constants(monkeypatch, s_q, causal, window, sink, d, sm90):
-    """SM90 half decode (S_q <= 16, no window or sink, the calibrated head dims) hands the chooser SM90's constants; the rest of the
-    row keeps the shared ones."""
+    """SM90 half decode (S_q <= 16, no window, the calibrated head dims; a sink only at D64) hands the chooser SM90's constants; the
+    rest of the row keeps the shared ones."""
     from cudnn.sdpa.fwd.engines import _sm90_spec
 
     spec = _sm90_spec()
@@ -860,6 +881,28 @@ def test_rubin_decode_packing_uses_selected_flavor(monkeypatch, d, s_q, window, 
         assert all(p.knobs.split_kv == 1 for p in plans)  # a window bounds the KV walk; the sink split is not proposed
     else:
         assert any((p.knobs.split_kv or 1) > 1 for p in plans)
+    by_id = {offered[s.name]: s for s in ENGINE_SPECS if s.name in offered}
+    assert all(mismatch(by_id[p.engine_id].capabilities, facts, p.knobs) is None for p in plans)
+
+
+@requires_dsl
+@pytest.mark.parametrize(
+    "d_qk,d_v,h_q,h_kv", [(192, 128, 64, 4), (192, 128, 48, 8), (512, 512, 64, 1), (512, 512, 96, 8)], ids=["d192", "d192_partial", "d512", "d512_partial"]
+)
+@pytest.mark.parametrize("s_q", [1, 4])
+def test_rubin_nonpaged_wide_gqa_decode_packs_on_its_owner(monkeypatch, d_qk, d_v, h_q, h_kv, s_q):
+    """Nonpaged half D192 / D512 GQA decode on cc 10.7 leads with a packed set, whole or partial: each flavor's own admission
+    decides packing, and every proposed plan is one its owner admits."""
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    causal = s_q > 1
+    facts = _facts(
+        b=1, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=131072, d_qk=d_qk, d_v=d_v, causal=causal, bottom_right=causal, device_cc=(10, 7), device_sm_count=208
+    )
+    offered = _rubin_offered()
+    plans = heur.recommend("A", facts, offered)
+    assert plans and plans[0].knobs.pack_gqa
     by_id = {offered[s.name]: s for s in ENGINE_SPECS if s.name in offered}
     assert all(mismatch(by_id[p.engine_id].capabilities, facts, p.knobs) is None for p in plans)
 
