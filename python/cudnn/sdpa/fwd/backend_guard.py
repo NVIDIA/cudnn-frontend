@@ -153,9 +153,44 @@ WIDE_V_WRONG_O_ENGINES = (10, 18)
 SM90_ZERO_KV_WRONG_O_FIXED_IN = 92500
 
 
+# The native SM100 forward engine (10) reads KV slots outside each sequence's length on a paged, THD-query (ragged Q)
+# forward whose every sequence has one query (declared S_q = 1): with dead slots set to NaN its O is NaN, while engine 8
+# and the FROST plans do not move by one bit. Measured on cc 10.0 (B200) and cc 10.3 (B300), d128, bf16, bottom-right
+# causal, page 64 / 128, against a per-sequence fp32 reference: max |O - ref| 0.08-0.85 for batch 1 / 4 / 16 / 100, MHA
+# and GQA 2 / 4, KV 130-9500, on 9.28.1.4, 9.29.0.35 and the 9.30.0.9 nightly (9.26.0.51 fails to compile the plan, so it
+# is never offered). The same engine is right once any sequence has two queries, at d64, and when every KV length fits one page.
+# Engine 10 is the first plan the heuristics offer for this graph. Engine 8 and FROST serve it.
+PAGED_THD_SQ1_WRONG_O_ENGINE = 10
+# First backend version shown to return the right O, or None while every measured build is wrong. A measurement, re-taken
+# by test_sdpa_backend_guard.py::test_paged_thd_decode_engine_guard_is_current on a cc 10.x device.
+PAGED_THD_SQ1_WRONG_O_FIXED_IN: Optional[int] = None
+PAGED_THD_SQ1_WRONG_O_DEVICES = frozenset({(10, 0), (10, 3)})
+PAGED_THD_SQ1_WRONG_O_HEAD_DIMS = (128,)
+
+
+def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
+    import cudnn
+
+    if facts is None or facts.invalid is not None or facts.is_backward:
+        return {}
+    if facts.device_cc not in PAGED_THD_SQ1_WRONG_O_DEVICES or not facts.thd or not facts.has_paged_kv or facts.s_q != 1:
+        return {}
+    if facts.d_qk not in PAGED_THD_SQ1_WRONG_O_HEAD_DIMS or facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+        return {}
+    if PAGED_THD_SQ1_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= PAGED_THD_SQ1_WRONG_O_FIXED_IN:
+        return {}
+    return {
+        PAGED_THD_SQ1_WRONG_O_ENGINE: f"cuDNN {cudnn.backend_version_string()} engine {PAGED_THD_SQ1_WRONG_O_ENGINE} returns a wrong O for "
+        f"paged d128 SDPA forward with THD queries of one token per sequence on cc 10.0 / 10.3 (measured 9.28.1 through 9.30); "
+        f"the backend's other engines serve this graph"
+    }
+
+
 def backend_engine_guard(graph, facts) -> Dict[int, str]:
     """Backend engines (global ids) that must not run ``graph`` (its SDPA facts), each with the reason."""
     excluded = _wide_v_engine_guard(graph, facts)
+    for engine, reason in _paged_thd_sq1_engine_guard(graph, facts).items():
+        excluded.setdefault(engine, reason)
     for engine, reason in _zero_kv_engine_guard(graph, facts).items():
         excluded.setdefault(engine, reason)
     for engine, reason in _sm120_empty_q_engine_guard(graph, facts).items():
