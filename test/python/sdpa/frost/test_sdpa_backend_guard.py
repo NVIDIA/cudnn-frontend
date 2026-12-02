@@ -844,7 +844,9 @@ def test_sm90_ragged_score_graph_never_offers_the_failing_engine_and_builds(monk
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     g, pack = _sm90_ragged_score_graph(getattr(cudnn.attention_implementation, implementation))
     excluded = g._backend_engine_exclusions()
-    assert list(excluded) == [_bg.SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if implementation == "COMPOSITE" else _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE]
+    fixed = _bg.SM90_RAGGED_SCORE_NVRTC_FIXED_IN is not None and cudnn.backend_version() >= _bg.SM90_RAGGED_SCORE_NVRTC_FIXED_IN
+    failing = _bg.SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if implementation == "COMPOSITE" else _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE
+    assert list(excluded) == ([] if fixed else [failing])
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     assert not set(excluded) & {int(p.engine_id) for p in g.plans}
     _run_plan(g, pack, 0)
@@ -852,8 +854,8 @@ def test_sm90_ragged_score_graph_never_offers_the_failing_engine_and_builds(monk
 
 def test_sm90_ragged_score_engine_guard_is_current(monkeypatch):
     """Detector for SM90_RAGGED_SCORE_NVRTC_FIXED_IN: with the guard lifted, the installed backend's engine-9 plans are
-    built for the graph above. While no fix version is recorded one must still fail NVRTC (all building fails the test with
-    the version to record); at or above a recorded version every one must build."""
+    built for the graph above. While no fix version is recorded every one must still fail NVRTC (any that builds fails the
+    test, a partial recovery included); at or above a recorded version every one must build."""
     _requires_sm90_ragged_score_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     recorded = _bg.SM90_RAGGED_SCORE_NVRTC_FIXED_IN
@@ -870,6 +872,10 @@ def test_sm90_ragged_score_engine_guard_is_current(monkeypatch):
         except cudnn.cudnnGraphNotSupportedError:
             failed.append(index)
     if recorded is None:
-        assert failed, f"cuDNN {cudnn.backend_version()} builds every engine 9 plan: record SM90_RAGGED_SCORE_NVRTC_FIXED_IN"
+        built = [i for i in native if i not in failed]
+        assert not built, (
+            f"cuDNN {cudnn.backend_version()} builds engine 9 plans {built} (plans {failed} still fail): the guard drops every engine 9 plan, "
+            f"so narrow it to the failing plans or record SM90_RAGGED_SCORE_NVRTC_FIXED_IN"
+        )
     elif cudnn.backend_version() >= recorded:
         assert not failed, f"cuDNN {cudnn.backend_version()} engine 9 plans {failed} fail at or above the recorded fix {recorded}"
