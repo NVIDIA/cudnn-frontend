@@ -167,7 +167,7 @@ arbitrary user callbacks.
 | FROST native D512 dense-Q mixed-KV forward (CGA2, dense/paged KV) | fprop | FP16/BF16 Q/O, E4M3/E5M2 KV | Unsupported | Unsupported | Supported (tested configurations) |
 | FROST native D256 dense-Q mixed-KV forward (CGA2, unpacked, dense/paged KV) | fprop | FP16/BF16 Q/O, E4M3/E5M2 KV | Unsupported | Unsupported | Supported (tested configurations) |
 | FROST native D64 dense/THD paged forward (standalone qualification; fixed split count and packing) | fprop | FP16/BF16 Q/O; matching half or E4M3/E5M2 KV | Unsupported | Unverified | Supported (tested configurations, including matching-half THD splits) |
-| FROST native D128 dense-Q paged forward (standalone qualification) | fprop | FP16/BF16 Q/O; matching half or E4M3/E5M2 KV | Unsupported | Unverified | Supported (tested configurations) |
+| FROST native D128 dense-Q paged forward (standalone qualification, including PackGQA groups that do not divide the 128-row tile) | fprop | FP16/BF16 Q/O; matching half or E4M3/E5M2 KV | Unsupported | Unverified | Supported (tested configurations) |
 | FROST D128 paged forward with at most eight live query rows per packed unit (fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O | Unsupported for this lowering | Supported (tested configurations) | Unsupported for this lowering |
 | FROST SM100 D256 swap-AB paged decode with 2 to 8 KV chunks, reduced by the separate pass or inside the launch (`CLUSTER_K_REDUCE=1`; fixed packing and split count) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this engine | Supported (SM100, tested configurations); SM103 unverified, and `CLUSTER_K_REDUCE=1` is declined there | Unsupported for this engine |
 | `pygraph.sdpa_fp8`, FROST D512 paged KV with dense Q | fprop | E4M3/E5M2 Q/K/V, FP32 tensor scales; FP16/BF16 or FP8 O | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Supported (tested configurations) |
@@ -566,9 +566,13 @@ for replay, batch-invariance, and stress-test results.
   cc 10.0 and cc 10.3, SM107 on cc 10.7 (a VR200-class part, 212 SMs);
   SM90 is declined by type. The entries also serve
   SM120-class parts (compute capability 12.x; verified on cc 12.0 with the
-  forms a 99 KB per-CTA opt-in holds, at the default geometry and four of
-  the five shards -- `Geometry(2, 8, 4096)` is unverified there) with the
-  same statuses; this page has no SM120 column.
+  forms a 99 KB per-CTA opt-in holds, at the default geometry and five
+  per-rank shards) with the same statuses; this page has no SM120 column.
+  The [symbol naming validation](../../test/python/determinism_goldens/README.md#symbol-naming-validation-2026-12-02-utc)
+  adds RTX 5080/cc 12.0 forward replay, batch-invariance and independent
+  reference evidence for all five shards, including `Geometry(2, 8, 4096)`.
+  Backward is unsupported for these inference-only entries. That validation
+  does not extend coverage to other cc 12.x devices or rerun SM100/103/107.
 - Shared-expert decode pair (`SharedExpertDecode`): no determinism switch; the
   accumulation order of every output element is a function of the geometry
   alone (`K_SPLIT` pinned per geometry -- never per part: a GPU too small for

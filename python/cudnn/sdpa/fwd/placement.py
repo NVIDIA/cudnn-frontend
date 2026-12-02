@@ -947,6 +947,8 @@ def place(spec, facts, knobs=None) -> str:
 
     from .kernels.sm120.d512_f16_paired.contract import NAME as SM120_D512_PAIRED, LEGACY_ROW as SM120_LEGACY_ROW
 
+    if _sm107_divisor_lead(spec, facts):
+        return LEAD
     # Studies for an explicit implementation take precedence over inherited
     # placement, including a measured TRAIL and non-default legal variants.
     measured = placement_table.lookup(spec.name, facts)
@@ -1100,6 +1102,8 @@ def place(spec, facts, knobs=None) -> str:
         # a shallow copy, as dataclasses.replace re-runs every field's init.
         facts = copy.copy(facts)
         object.__setattr__(facts, "bottom_right", True)
+    if _sm107_divisor_lead(spec, facts):
+        return LEAD
     measured = placement_table.lookup(spec.name, facts)
     if measured is not None:
         return LEAD if measured else TRAIL
@@ -1234,13 +1238,32 @@ def _sm107_paged_gqa_prefill(facts) -> bool:
     return chunk or square
 
 
-def _place_sm107_f16(caps: Capabilities, facts) -> str:
+def _sm107_divisor_lead(spec, facts) -> bool:
+    """Whether the Rubin row leads ``facts`` from the class its group had before the row packed it whole: a group that does not
+    divide the tile keeps the FROST answers that class measured (placement_table.divisor_pack_key)."""
+    from cudnn.sdpa import placement_table
+
+    previous = placement_table.divisor_pack_key(spec.name, facts)
+    return previous is not None and _sm107_verdict(spec.capabilities, facts, previous) == LEAD
+
+
+def _sm107_verdict(caps: Capabilities, facts, key) -> str:
+    """The Rubin row's verdict with ``facts`` read in class ``key``: its measured entry, else the hand rules."""
+    from cudnn.sdpa import placement_table
+
+    measured = placement_table.lookup("sdpa_fwd_prefill_sm107", facts, key)
+    if measured is not None:
+        return LEAD if measured else TRAIL
+    return _place_sm107_f16(caps, facts, key)
+
+
+def _place_sm107_f16(caps: Capabilities, facts, key=None) -> str:
     from cudnn.sdpa import placement_table
     from .heuristics import _prefer_paged_d256_lpt, nonpaged_thd_split_choice, paged_d256_prefix_launch, paged_thd_split_choice
 
     if facts.device_cc != (10, 7):
         return TRAIL
-    key = placement_table.class_key("sdpa_fwd_prefill_sm107", facts)
+    key = placement_table.class_key("sdpa_fwd_prefill_sm107", facts) if key is None else key
     if key is not None and key[3:10] == ((128, 128), "mtp", "paged", "window", False, "gqa", False):
         # sm107_d128_window_mtp_v4_20261118: FROST 0.32 of the default across windows 128-4096 (holdout 38 changed at 0.442, worst
         # 1.037); long caches keep the backend where FROST lost (up to 1.35) or sat within the boards' ~15% gap. f16 follows
@@ -1789,7 +1812,7 @@ def _place_sm90_f16(caps: Capabilities, facts) -> str:
         if key is not None and key[:2] + ("bf16",) + key[3:] in SM90_D128_HAND_RULE_CLASSES:
             return _place_sm90_d128(facts)
     if (facts.d_qk, facts.d_v) == (576, 512) and sm90_wide_head_mismatch(facts) is None:
-        # Paged MLA decode on engine 20540: 3-120x faster than the backend (study sm90_mla_decode_20261201).
+        # MLA decode on engine 20540 (studies sm90_mla_decode_20261201, sm90_mla_heads_20261201).
         return LEAD
     # Measured only dense, exact d512 without a sink (a window only inside _d512_swa); everything else, paged KV included
     # (unmeasured since the row admits it), stays backend-first.

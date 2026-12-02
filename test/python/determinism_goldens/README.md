@@ -4400,6 +4400,63 @@ initialisation unless listed), beta, initial state and state gradient.
 
 ### Fused GDN step kernels: per-geometry replay and batch invariance, no goldens
 
+#### Symbol naming validation, 2026-12-02 (UTC)
+
+The decode and verify kernel registrations remove the `cutlass` token while
+retaining the `cudnn` prefix and the original mangled function name, as required
+by Python Rule 6. This changes symbol metadata only; kernel arithmetic, dispatch,
+layouts and tolerances are unchanged. Existing L0 launch-facts cases check the
+actual profiler name as well as the entry's reported symbol, grid, block and
+shared-memory use; their prefix assertions are retained.
+
+Local configuration: RTX 5080 (cc 12.0), driver 610.57.04, Python 3.12,
+torch 2.15.0a0+875d815502.nv26.10, CUDA 13.4, cuDNN 9.30.0 and CuTe DSL 4.8.1.
+Source is `develop` at `b5717c5c6` plus the two registration changes.
+`cudnn.__file__` resolves to `/workspace/python/cudnn/__init__.py`, the mounted
+checkout under test, not the image's installed frontend wheel.
+
+Before the changes, the decode `rows1` and verify `req2-tok2` launch-facts cases
+both failed on their profiler-name prefixes. After the changes, from
+`test/python`:
+
+```bash
+python3 -m pytest linear_attention/frost/test_gdn_decode_fused.py \
+  linear_attention/frost/test_gdn_verify_fused.py -m L0 -q -rs \
+  -k 'launch_facts or deterministic or rank_geometry_rows_are_batch_invariant or rank_geometry_requests_are_batch_invariant or rank_geometry_matches_the_torch'
+```
+
+Result with CuTe DSL 4.8.1: **195 passed**, no skips or failures. This includes
+the seven GPU profiler-name cases, forward raw-byte replay and CUDA-graph
+replay, all five per-rank geometries' batch-invariance cases, and independent
+FP64 Torch reference checks. The byte checks include FP8/BF16 outputs, FP32
+state, convolution history and reader tickets. In particular,
+`Geometry(2, 8, 4096)` is now measured on this cc 12.0 device.
+
+The complete two-module L0 run was also repeated in the same container after
+selecting CuTe DSL 4.8.0, the version used by the reported CI lane:
+
+```bash
+python3 -m pytest linear_attention/frost/test_gdn_decode_fused.py \
+  linear_attention/frost/test_gdn_verify_fused.py -m L0 -q -rs \
+  --junitxml=/evidence/full-4.8.0.xml
+```
+
+Result: **602 passed, 112 skipped**, no failures, in 281.36 s. All seven GPU
+profiler-name cases pass. The skips are 109 shared-memory form declines on
+this device, two checks requiring a second GPU, and one saved-reference-set
+check without supplied files. They are coverage gaps, not passes. The full
+run also retains independent Torch references, byte replay, cross-form
+comparisons, batch invariance and CUDA-graph replay; no tolerances or tests
+were changed. Logs and JUnit evidence are under `/tmp/fe-2963/` on the local
+host (`/evidence` inside the test container).
+
+These direct-call entries are inference-only; backward is unsupported. No
+goldens were changed or regenerated. Saved reference-kernel operand/output
+sets were not supplied; the independent Torch reference is a separate
+correctness check, not a replacement for those saved-set comparisons.
+SM100, SM103, SM107 and other cc 12.x devices were not rerun for this change;
+earlier measurements below remain separate evidence.
+
 The fused decode / MTP-verify step entries (`cudnn.linear_attention.frost.gdn_decode_fused` / `gdn_verify_fused`) carry their determinism
 cells inside their own modules (`linear_attention/frost/test_gdn_decode_fused.py`, `test_gdn_verify_fused.py`; the FlashInfer plan-API twin in
 `test_flashinfer_gdn_backend.py`), at the default geometry (16 K / 48 V heads, hidden 5120) and at five per-rank geometries ((1, 8, 8192),
@@ -6551,6 +6608,28 @@ dense packing/split replay cases. Compute Sanitizer13.4.92: memcheck7,
 synccheck7 and racecheck4 passed, zero diagnostics. The final published tests
 also pass the smallest D32 head envelope boundary separately (1 case).
 Other GPU results are not inferred from this native SM107 qualification.
+
+### Native SM107 half D128 whole-group PackGQA (2026-12-01)
+
+The native multi-Q body packs whole GQA groups that do not divide its 128-row
+tile; each tile then leaves `128 % G` dead rows. `TestNativeD128DensePaged`
+adds three cases (`test_whole_group_replay_batch_and_golden`) to the six
+existing ones. G10 FP16 runs CGA2 unsplit; G24 BF16 runs CGA1 split 4; G10
+BF16-Q with E4M3 K/V runs CGA2 split 4. All three pass the existing replay,
+batch-isolation, changed-input capture and CPU-double reference checks. G24
+leaves five tokens per tile, so a dead row's `row // G` names a live token of
+another CTA. With the split-partial store guard reverted, that case fails its
+reference (525 elements, max 0.012); with the guard it passes.
+
+Control for groups that divide the tile: the six existing cases were recorded
+with `CUDNN_DETERMINISM_RECORD` on develop and on this change in the same
+runtime. All six records are byte-identical (inputs and outputs).
+
+Runtime: SM107 204 SM, driver 13050, Python 3.12.16, Torch 2.14.1+cu130,
+cuDNN 9.24.0, CuTeDSL 4.8.0, FE 1.34 bindings rebuilt from this branch. Strict
+suite: `40 passed, 9 skipped` (the nine skips are golden comparisons: no golden
+exists for this runtime key). The three new goldens are committed under this
+runtime's key. GPUs other than SM107 are not covered by this change.
 
 ### Native SM107 half D64 dense/THD paging (2026-11-10)
 
