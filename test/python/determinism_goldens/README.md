@@ -3125,6 +3125,219 @@ D128 GQA covers poisoned workspace, capture, replay and a changed upstream
 gradient under both request modes. FP16 D64 and BF16 D128 GQA compare dQ, dK
 and dV bytes across reordered and duplicated batches and the sequence alone.
 
+### JAX linear attention — partial qualification, 2026-11-12 (UTC)
+
+The numerical/API suite is
+[`linear_attention/jax/test_linear_attention_jax.py`](../linear_attention/jax/test_linear_attention_jax.py);
+[`test_linear_attention_jax_determinism.py`](../linear_attention/jax/test_linear_attention_jax_determinism.py)
+checks GDN, GDN2, GDP, and Mamba-2 forward/backward replay with fresh inputs,
+concurrent GPU work, empty sequences, and packed batch changes.
+
+| SM103 check | Collected-case result |
+| --- | --- |
+| Numerical/API, including long sequences and exact Mamba-2 Torch parity | 32 passed across split runs |
+| FP16/BF16 raw-byte replay and independent numerical references | 8 passed |
+| FP16/BF16 per-sequence batch invariance | 8 passed |
+| Scheduling-boundary replay | 4 passed |
+| Small BF16 golden recording | 4 passed |
+| Strict golden check without recording | 4 passed |
+
+Replay compares output, final state, and every input/state/parameter gradient
+as raw bytes. Batch invariance under `batch_invariant=True` applies to the
+sequence's output, recurrent state, and token/state gradients; those byte
+assertions remain strict. Shared GDN/GDP/GDN2 `a_log`/`dt_bias` and Mamba-2
+A/D/`dt_bias` gradients are whole-batch FP32 reductions. They are qualified
+for fixed-shape replay only; changed batch shapes/order use numerical checks
+with a fixed target loss.
+
+The first GDN batch test observed **1/8 bytes different in `d_a_log`** for a
+65-token sequence alone versus lengths `[65, 0, 17]`, with neighbor cotangents
+zero. This is a retained aggregate batch-invariance failure. Native scalar
+gate reduction changes from five 13-token stripes to six 14-token stripes;
+the same mathematical sum acquires a different FP32 association. The failure
+does not establish the outcome of comparisons after that first mismatch.
+
+The long fused BF16 Mamba-2 case (1,537 tokens, one head, BF16 state,
+checkpoint cadence 128, D/z and clamped dt) returned `d_dt_bias=0.03699809`
+versus FP64 `0.03411201`, an **8.46% relative scalar difference**. Exact-input
+JAX and native Torch FROST output, state, and every gradient matched bitwise.
+The long-case bias oracle follows the existing
+[`test_bwd_params`](../linear_attention/test_la.py#L972) contract:
+`d_dt_bias = sum_t ddt_t` at `1e-3`, while per-token `ddt` keeps its independent
+4% FP64 check and shorter-case FP64 bias checks remain. This qualifies the
+binding and reduction identity; it does not claim 4% FP64 accuracy for that
+cancellation-sensitive scalar.
+
+Measured runtime: NVIDIA B300 SXM6 AC, SM103, 148 SMs; JAX/JAXlib 0.9.1,
+CuTe DSL 4.8.1 cu13, Torch 2.12.1+cu130, frontend 1.33, cuDNN backend `92000`,
+TVM FFI 0.1.12, and driver API `13040` (driver `615.71.10`). The CUDA 13.4
+compiler module is `cutlass._mlir._mlir_libs._cutlass_ir`.
+The binding revision is `d3478d01`, based on `fb53e410`. The eight replay and
+reference cases ran at `dbd28763`. Native Torch parity passed one case in
+50.65 s. Golden recording passed four BF16 cases plus the long Mamba-2 rerun
+in 109.89 s. The four reviewed JSON records
+use runtime key [`c14221f3a5e6ed0c`](c14221f3a5e6ed0c). Final qualification
+at `628f1754` passed 16 cases without failures or skips in
+355.39 s: eight per-sequence batch cases, four scheduling-boundary cases,
+and four strict golden comparisons with recording disabled. Across focused
+runs, all 32 numerical/API and 24 determinism cases pass. Process shutdown
+still emits nanobind `WorkspaceCarve` leak diagnostics; those are not
+resolved by this binding change.
+
+Reproduce from `test/python` with recording unset; the completed results
+above come from focused split runs:
+
+```bash
+python -m pytest linear_attention/jax/test_linear_attention_jax.py --confcutdir=linear_attention/jax -q
+determinism_suite=linear_attention/jax/test_linear_attention_jax_determinism.py
+python -m pytest "${determinism_suite}::test_replay_and_reference" --confcutdir=linear_attention/jax -vv
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest "${determinism_suite}::test_batch_invariance" \
+    "${determinism_suite}::test_scheduling_boundary" "${determinism_suite}::test_golden" \
+    --confcutdir=linear_attention/jax -vv
+```
+
+SM100, the declared DSL 4.8.0 floor, CUDA 12, actual multiprocess JAX,
+mixed-architecture execution, and refilled-stage warm stress remain
+unqualified. These APIs reject SM90 and SM107.
+
+On 2026-11-13, revision `ce9c4f84` restored the Mamba-2 launcher's `@cute.jit`
+with an explicit `config: cutlass.Constexpr[dict]` parameter and
+`cutlass.const_expr` guards on plan-dependent branches. The constexpr-dictionary
+annotation alone reproduced the `NumericMeta` missing-`self` error at a plain
+`if is_bwd` in the control run. With the static guards, six existing Mamba-2
+numerical/API cases passed in 92.95 s on B300 using the
+same JAX 0.9.1 / CuTe DSL 4.8.1 cu13 environment. They cover BF16, fused FP16,
+long-sequence dispatch, optional state, state-only gradients, and exact native
+Torch output/gradient parity. The 56-case record above describes the initial
+qualification; this follow-up reran those six Mamba-2 cases.
+
+### JAX linear attention native launch binding
+
+On 2026-11-20 UTC, the port at `c8d24160` (base `a013ab37`) used the native
+FROST launch binding on B200 (SM100) and B300 SXM6 AC (SM103), driver
+615.71.10, JAX/JAXlib 0.9.1, CuTeDSL 4.8.1 with its CUDA 13.4 compiler,
+PyTorch 2.12.1+cu130, and cuDNN 9.20. The 2,051-token BF16 cases assert chain dispatch in both
+directions. Short packed cases change the sequence offsets under the same
+jitted function.
+
+| GPU | Selection from `test/python/linear_attention/jax` | Pytest result |
+| --- | --- | --- |
+| B300 | `bf16-packed` numerical cases, contract and placement suites | 14 passed |
+| B300 | Numerical suite excluding `bf16-packed`, full determinism suite with `CUDNN_DETERMINISM_GOLDENS` set | 50 passed, 1 failed, 1 skipped |
+| B200 | Numerical, determinism, contract and placement suites, excluding `test_golden` | 60 passed, 1 failed, 1 skipped |
+| B300 and B200 | `test_forward_and_jitted_gradients[bf16-default-chain-mamba2]` and `test_mamba2_matches_torch_chain` at `fd8f2762` | 2 passed on each GPU |
+
+The initial Mamba-2 chain check applied a 4% bound to `dA` and measured a
+4.97185% FP64 error on both GPUs. The exact same 2,051-token case matched
+native Torch byte for byte. The reruns use the native
+`test_la.py::test_bwd_params` 5% FP64 bound for the per-head `dA` reduction,
+with unchanged bounds on other gradients and independent references retained.
+The strict B300 run matched all four existing BF16 goldens without recording.
+The B200 run checked byte replay, per-sequence batch invariance and scheduling
+boundaries with no architecture-specific golden. Both broad runs skipped the
+two-device test because only one GPU was available. CUDA 12, real mixed-architecture
+or multiprocess execution, refilled-stage warm stress, and dedicated tail and ragged route checks remain
+unqualified. The prior nanobind shutdown diagnostics remain observable.
+
+After merging the GDP normalization epsilon change at `9718a044` (base
+`fdae16db`), the GDN and GDP packed, checkpoint, and chain numerical cases
+passed on B200 (6 cases) and B300 (8 cases including
+both strict BF16 golden comparisons). JAX uses the native default epsilon.
+
+To reproduce the selections, use `python -m pytest --confcutdir=linear_attention/jax
+-o addopts= -m L0` from `test/python`, with
+`CUBLAS_WORKSPACE_CONFIG=:4096:8` in the determinism jobs.
+
+### JAX linear attention shared launcher
+
+On 2026-12-01 UTC the JAX path of KDA, GDN, GDP, GDN-2 and Mamba-2 moved to one
+launcher, `cudnn/linear_attention/frost/jax_launch.py`. It runs each FROST plan
+once over placeholder buffers with `compile_host` passed to the plan's kernel
+builders, keeps the host and the compile-time arguments each builder passed,
+and at launch runs the same plan over the XLA buffers. No plan states its host
+in `host_config()` any more (KDA's two are removed), and each kernel builder
+takes the `compile_host` keyword. One module, `cudnn.linear_attention.jax_api`,
+serves the five families, and their summaries gained JAX entries
+(`<op>_summary_forward_jax`, `<op>_summary_backward_jax`).
+
+Measured on one B200 (SM100, 148 SMs), driver 610.43.03, JAX/JAXlib 0.12.0.1,
+CuTeDSL 4.8.1 with its CUDA 13.4 compiler, PyTorch 2.13.0a0, cuDNN 9.27 and
+TVM FFI 0.1.12, on the working tree over merge `a95126c2` (branch head
+`ebdced5a` with develop `4c263069`):
+
+| Selection from `test/python` | Pytest result |
+| --- | --- |
+| `linear_attention/jax`, whole directory | 136 passed, 6 skipped in 3755 s |
+| `linear_attention/test_la.py -k 'not cutile' -n 4` | 3154 passed, 3184 skipped, 23 failed |
+
+The 23 failures are `test_gdp_token_major_bitwise` (20 cases) and
+`test_gdp_summary_token_major_bitwise` (3 cases). They fail the same way on
+develop: the plan refuses the token-major `beta` view (`needs 16-byte aligned
+outer strides and base (TMA)`).
+
+The six skips are the four `test_golden` cases (no baseline for this runtime:
+the committed records are keyed to JAX 0.9.1 on B300) and the two cases that
+need a second GPU. The numerical, replay, per-sequence batch-invariance and
+scheduling-boundary cases of the five families ran and passed.
+
+`test_summaries_match_torch` compares the forward summary (final state,
+transition) and the backward summary (incoming state gradient, transition) of
+KDA, GDN, GDP, GDN-2 and Mamba-2 with the PyTorch summary ops byte for byte in
+BF16, on three packed sequences (one empty) and on one 8,200-token sequence
+under `batch_invariant=True`: 10 passed.
+`test_summary_replay_and_batch_invariance` replays both summaries four times
+with concurrent GPU work and compares a 65-token sequence alone with four
+packed layouts under `batch_invariant=True`: 5 passed.
+`test_head_ratio_three` (GDN, GDP, GDN-2, Mamba-2) and a row of
+`test_kda_jax.py::test_forward_and_jitted_gradients` run head counts in ratio
+3: 5 passed.
+
+`test_kda_jax.py::test_long_sequence_gradients_from_checkpoints` (2,051 tokens,
+cadence 16 and 64) fails 2 of 2 on develop, where `CompiledKdaBwd.host_config()`
+names head divisors of configs that a backward starting from the forward's
+checkpoints does not build. It passes with this launcher.
+
+No test in the directory has a shape whose plan carries a chain tail or the
+length-rule group. Compared outside it at 16 heads, on ten 4,096-token
+sequences and on one 32,768-token sequence packed with five or with eleven
+64-token ones: output, final state and every gradient of the five families
+equal the PyTorch ops byte for byte, 15 of 15 cases. The launcher passes a
+host's `Int32` arguments as Python ints for this. Wrapped as `cutlass.Int32`
+they are constants of run-time type, and GDN, GDP and Mamba-2 then fail to
+compile on these shapes: `cute-to-nvvm` rejects, without a diagnostic, the
+prefill launch whose final-state view is sized by such a constant.
+
+Not measured for this change: SM103 (the B300 records above predate it), SM107
+(accepted by the JAX entries, never run), FP16 summaries, summary goldens,
+CUDA 12, a second device, and CuTeDSL below 4.8.1.
+
+Reproduce from `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest linear_attention/jax -rs -q
+```
+
+#### Review follow-up, 2026-12-01 (UTC)
+
+On one B200 (SM100), driver 615.71.10, JAX/JAXlib 0.9.1, CuTeDSL 4.8.1
+with its CUDA 13.4 compiler, PyTorch 2.12.1+cu130, and cuDNN 9.20,
+16 distinct cases passed across focused runs. They cover BF16 and FP16 state
+rejection at the FP32 summary boundary, a custom GDN-2 gate bound against the
+FP64 recurrence, native parity and bytewise replay and batch invariance for the
+five BF16 summaries, KDA chain launch recording, Torch-free execution, and the
+SM107 target selection with a simulated device. Two placement cases skipped
+because each requires two GPUs. SM103 and SM107 hardware remain unverified for
+this follow-up.
+
+Run the selections from `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 XLA_PYTHON_CLIENT_PREALLOCATE=false \
+  python -m pytest linear_attention/jax --confcutdir=linear_attention/jax -m L0 -q -rs \
+  -k 'test_summaries_require_float32_boundary_states or test_gdn2_summary_custom_gate_lower_bound or (test_summaries_match_torch and three_sequences) or test_summary_replay_and_batch_invariance or (test_chain_route_forward_and_gradients and one_wave) or test_execution_without_torch or test_independent_process_and_nondefault_device or test_arrays_on_another_gpu_run_there_and_split_arrays_are_rejected or test_sm107_is_a_target'
+```
+
 ### Native SDPA service register release — validation, 2026-11-12 (UTC)
 
 Twenty-six SM100/SM107 forward templates now release the unchanged service
