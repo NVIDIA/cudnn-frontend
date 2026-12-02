@@ -30,6 +30,12 @@ requires_sm100 = pytest.mark.skipif(
 )
 
 
+requires_frost_conv_sm = pytest.mark.skipif(
+    _SM not in (100, 103),
+    reason="frost_conv requires SM100 or SM103, have " + ("no CUDA device" if _SM is None else f"sm_{_SM}"),
+)
+
+
 def _requires_cutedsl(what: str, minimum_version: tuple[int, int]):
     error = cutedsl_requirement_error(what, minimum_version)
     return pytest.mark.skipif(error is not None, reason=error or "CuTeDSL version is supported")
