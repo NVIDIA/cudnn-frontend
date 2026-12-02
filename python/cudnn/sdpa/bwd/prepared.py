@@ -35,6 +35,9 @@ class Operand:
     # larger of ``ceil(T_cap / 128) + B`` tiles per head and the declared scale-factor sample's own count);
     # the counts reach the artifact as appended Int32 frame entries (``BwdLaunchSpec.packed_tile_groups``).
     packed_tile_bytes: int = 0
+    # Smallest bound storage ``bind()`` accepts, in elements (-1 = ``span``): a THD port addressed at bound ragged offsets reads and
+    # writes only rows below offsets[B], so the declared token capacity is not an allocation size.
+    min_span: int = -1
 
 
 @dataclass(frozen=True)
@@ -158,7 +161,7 @@ def _bind_python(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry
                 packed_tiles[name] = nbytes // op.packed_tile_bytes
             elif f.shape and _sf_byte_count(f.shape, f.strides, f.dtype) != op.span:
                 raise ValueError(f"{spec.name}: {name} must contain {op.span} dense storage bytes")
-        if not op.packed_tile_bytes and observed_span >= 0 and observed_span < op.span:
+        if not op.packed_tile_bytes and observed_span >= 0 and observed_span < (op.span if op.min_span < 0 else op.min_span):
             raise ValueError(f"{spec.name}: {name} backing storage is too small for the declared strides")
         if (
             not raw_storage
@@ -174,7 +177,7 @@ def _bind_python(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry
         if op.packed_tile_bytes and name in packed_tiles:
             extent = packed_tiles[name] * op.packed_tile_bytes
         else:
-            extent = (f.numel if op.allowed_numels and f.shape and not raw_storage else op.span) * op.itemsize
+            extent = (f.numel if op.allowed_numels and f.shape and not raw_storage else op.span if op.min_span < 0 else op.min_span) * op.itemsize
         if spec.workspace_bytes > 0 and workspace_ptr < f.ptr + extent and f.ptr < workspace_ptr + spec.workspace_bytes:
             raise ValueError(f"{spec.name}: caller workspace overlaps {name}")
         frame.append(f.ptr)
