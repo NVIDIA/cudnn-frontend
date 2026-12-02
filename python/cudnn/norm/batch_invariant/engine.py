@@ -113,10 +113,7 @@ def _match(graph) -> _RmsNorm:
         raise NotImplementedError(f"{NAME}: {reason}")
     x, scale, y = facts.x_t, facts.scale_t, facts.y_t
     for tensor, what in ((x, "X"), (scale, "scale"), (y, "Y")):
-        if tensor.is_virtual or tensor.is_pass_by_value or tensor.ragged_offset is not None:
-            raise NotImplementedError(f"{NAME} requires a dense device tensor for {what}")
-        if tensor.reordering_type not in (None, tensor_reordering.NONE):
-            raise NotImplementedError(f"{NAME} does not support storage reordering on {what}")
+        _require_dense(tensor, what)
         if tensor.get_data_type() not in _DTYPES:
             raise NotImplementedError(f"{NAME} requires FP32, FP16 or BF16 {what}")
     hidden = 1
@@ -132,6 +129,7 @@ def _match(graph) -> _RmsNorm:
         rstd = facts.inv_var_t
         if rstd is None or rstd.is_virtual:
             raise NotImplementedError(f"{NAME} training forward requires an inverse-RMS output")
+        _require_dense(rstd, "the inverse RMS")
         if _DTYPES.get(rstd.get_data_type()) != "fp32":
             raise NotImplementedError(f"{NAME} requires an FP32 inverse-RMS output")
         stat_rows, stat_ld = _row_layout(rstd.get_dim(), rstd.get_stride(), 1, "inverse RMS")
@@ -160,6 +158,15 @@ def _match(graph) -> _RmsNorm:
         out_dtype,
         vector,
     )
+
+
+def _require_dense(tensor, what: str) -> None:
+    """Raise unless ``tensor`` is a device buffer the kernel addresses by its dims and strides alone: not virtual or
+    pass-by-value, and without ragged offsets or storage reordering, which the kernel does not read."""
+    if tensor.is_virtual or tensor.is_pass_by_value or tensor.ragged_offset is not None:
+        raise NotImplementedError(f"{NAME} requires a dense device tensor for {what}")
+    if tensor.reordering_type not in (None, tensor_reordering.NONE):
+        raise NotImplementedError(f"{NAME} does not support storage reordering on {what}")
 
 
 def _geometry_error(rows: int, hidden: int, x_ld: int, y_ld: int, vector: int) -> Optional[str]:

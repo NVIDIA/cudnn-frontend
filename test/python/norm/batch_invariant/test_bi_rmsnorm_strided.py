@@ -184,6 +184,56 @@ def test_unset_output_strides_follow_x(bi_device):
     assert_bitwise(_execute(graph, ports, scale, x, w), {"y": y, "rstd": rstd}, "outputs at the inferred strides")
 
 
+@pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
+def test_outputs_follow_a_resized_input(bi_device, training):
+    """Output dims left unset follow X when X is resized after the RMSNorm node is created, as the C++ node infers
+    them."""
+    hidden = 512
+    x = _x(torch.bfloat16, hidden, 2, 63, bi_device)[:7]
+    w = weight(hidden, torch.bfloat16, 64, bi_device)
+    graph, ports, scale = _graph(x[:4], w, training=training)
+    ports[0].set_dim([7, hidden])
+    graph.build([cudnn.heur_mode.A])
+    assert list(ports[3].get_dim()) == [7, hidden]
+    y, rstd = exact(x, w)
+    assert_bitwise(_execute(graph, ports, scale, x, w), {"y": y, "rstd": rstd} if training else {"y": y}, "the resized rows")
+
+
+def test_validate_after_build_keeps_the_layout(bi_device):
+    """Validating a built graph again leaves the dims and strides its plan was built for immutable."""
+    hidden = 512
+    x = _x(torch.bfloat16, hidden, 2, 65, bi_device)
+    w = weight(hidden, torch.bfloat16, 66, bi_device)
+    graph, ports, scale = _graph(x, w, training=True)
+    graph.build([cudnn.heur_mode.A])
+    graph.validate()
+    for tensor in ports[3:]:
+        with pytest.raises(TypeError):
+            tensor.dim[0] = 1
+        with pytest.raises(TypeError):
+            tensor.stride[0] = 1
+    y, rstd = exact(x, w)
+    assert_bitwise(_execute(graph, ports, scale, x, w), {"y": y, "rstd": rstd}, "outputs at the built layout")
+
+
+@pytest.mark.parametrize("case", ["ragged offsets", "reordering", "pass by value"])
+def test_inverse_rms_the_kernel_cannot_write_is_declined(bi_device, case):
+    """The kernel writes one packed FP32 value per row, so the engine declines an inverse RMS with ragged offsets,
+    storage reordering or pass by value."""
+    hidden = 512
+    x = _x(torch.bfloat16, hidden, 2, 67, bi_device)
+    graph, ports, _ = _graph(x, weight(hidden, torch.bfloat16, 68, bi_device), training=True)
+    inv = ports[4]
+    if case == "ragged offsets":
+        inv.set_ragged_offset(graph.tensor(name="offsets", dim=[ROWS + 1, 1], stride=[1, 1], data_type=cudnn.data_type.INT32))
+    elif case == "reordering":
+        inv.set_reordering_type(cudnn.tensor_reordering.F16x16)
+    else:
+        inv.set_is_pass_by_value(True)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="inverse RMS"):
+        graph.build([cudnn.heur_mode.A])
+
+
 def test_note_selected_after_validate(bi_device):
     """A graph validated before it requests the note still reaches the engine."""
     hidden = 512

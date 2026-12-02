@@ -1052,8 +1052,9 @@ class pygraph:
                 if spec_entry:
                     _, spec = spec_entry
                     infer = spec.get("infer", {})
-                    # builder-time dims of a "reinfer" port are provisional: they depend on a sibling the caller may set later
-                    reinfer = spec.get("reinfer", ())
+                    # builder-time dims of a "reinfer" port are provisional: they depend on a sibling the caller may set later;
+                    # a frozen graph keeps the layout its lowering or plan was built for
+                    reinfer = () if self._frozen else spec.get("reinfer", ())
                     for oport, out_t in node.outputs.items():
                         if out_t is not None and (not out_t.dim or (oport in reinfer and not out_t.dim_assigned)):
                             try:
@@ -1065,7 +1066,7 @@ class pygraph:
                                 out_t.dim = list(d)
                                 if not (reinferred and out_t.stride_assigned):  # a re-inferred port keeps the caller's stride
                                     out_t.stride = _row_major_stride(out_t.dim)
-                if node.node_type == NodeType.RMSNORM:
+                if node.node_type == NodeType.RMSNORM and not self._frozen:
                     _infer_rmsnorm_strides(node)
                 node.validate()
         except ValueError:
@@ -3769,6 +3770,7 @@ _STRUCTURED_OPS = {
         outputs=("Y", "inv_var"),
         maybe={"inv_var": _training_phase},
         infer={"Y": _like("input"), "inv_var": _rmsnorm_stats},
+        reinfer=("Y", "inv_var"),
     ),
     "rmsnorm_backward": dict(
         node_type=NodeType.RMSNORM_BWD,

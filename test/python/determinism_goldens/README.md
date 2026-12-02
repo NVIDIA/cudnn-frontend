@@ -50,10 +50,10 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -m L0 
     -k 'd64_decode_graph_replay or d64-g8-decode'
 ```
 
-### Batch-invariant RMSNorm forward (2026-12-01)
+### Batch-invariant RMSNorm forward (2026-12-02)
 
-All 115 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
-driver 590.47), goldens compared strictly. The 111 non-golden L0 cases and the 5 L1 cases (every placement of five
+All 121 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
+driver 590.47), goldens compared strictly. The 117 non-golden L0 cases and the 5 L1 cases (every placement of five
 classes beyond one CTA) passed on a B200 (SM100, 148 SMs, driver 615.71.10), a B300 (SM103, 148 SMs, driver
 615.71.10) and SM107 (208 and 216 SMs, driver 620.62). The goldens recorded for each runtime hold the same input and
 output bytes and match the committed files. The runs used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch 2.13.0+cu130 and
@@ -85,8 +85,10 @@ Coverage:
 - Graphs over rows sliced from wider rows matched the model and the same rows packed byte for byte, for inference and
   training: BF16 512 of 576 with Y packed or strided (also as a rank-3 view), FP16 64 of 128, and FP32 128 of 192 with
   Y strided. They kept their bytes over replays, reordered, duplicated and truncated rows, and changed neighbour rows.
-  Row counts run through overrides matched graphs built for them. Overlapping, unaligned or negative row strides, and
-  row axes that do not collapse to one stride, were rejected.
+  Row counts run through overrides matched graphs built for them. An X resized after the node was created ran at the
+  dims it gives the outputs, and a built graph validated again kept its layout immutable. Overlapping, unaligned or
+  negative row strides, row axes that do not collapse to one stride, and an inverse RMS with ragged offsets, storage
+  reordering or pass by value were rejected.
 - A cluster exchanging group sums with two CTAs per SM, each group-sum buffer refilled 28 times per launch, kept the
   model's bytes over the warm and poisoned launches of `warm_stress.assert_warm_stress`; the unsafe ring of its
   positive control failed 200 of 200 launches at cluster size 4.
