@@ -2661,11 +2661,12 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
 
 
 def _sm100_d128_fp8_pair_spec() -> EngineSpec:
-    """The D128 FP8 row's unwindowed D128 graphs on the FP8 dK/dV + dQ pair."""
+    """The D128 FP8 row's unwindowed D128 graphs on the FP8 dK/dV + dQ pair, also on cc 10.7 (the pair compiles per device;
+    the row's accumulation body stays SM100 / SM103)."""
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), d=frozenset({128}))
+    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), d=frozenset({128}), sm_hi=_RUBIN[1])
 
 
 def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:
