@@ -1817,6 +1817,8 @@ def test_the_speculative_loop_runs_on_the_checkpoint_the_loaders_call_described(
     def run(handed):
         scope = dict(names, checkpoint=handed, positions=5 + 24 + 4, limit=24)
         exec(compile(_SPECULATIVE_LOOP, "the speculative loop", "exec"), scope)
+        clock = scope["session"].report().clock
+        assert len(clock.launch) == len(clock.ids) == scope["session"].record.count, "one host read per step, behind the read that ends the prompt"
         return scope["plain"], scope["session"], scope["new"]
 
     plain, session, new = run(checkpoint)
