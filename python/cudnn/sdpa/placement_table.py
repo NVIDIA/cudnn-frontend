@@ -387,20 +387,6 @@ def _sm107_thd_split(row: str, facts) -> bool:
     return heuristics.nonpaged_thd_split_choice(caps, facts)[0] > 1
 
 
-SM90_D64_SINK_MTP_LONG_KV = 32768  # SM90 d64 paged sink MTP over the full cache keys `mtp_long_kv` from this many keys
-
-
-def _sm90_sink_mtp_long_kv(row: str, facts) -> bool:
-    """SM90 d64 paged MTP with a sink over a long full cache, GQA the row runs unpacked (gpt-oss). Past a few tiles FROST against the
-    backend follows the cache length, not the launch size: it loses some short-cache launches and no long-cache one, so one threshold
-    cannot keep the long caches together with the small launches, which it wins at every length (study sm90_d64_sink_mtp_longkv_20261128)."""
-    if row != "sdpa_fwd_prefill_sm90" or not facts.has_paged_kv or (facts.d_qk, facts.d_v) != (64, 64):
-        return False
-    if not facts.has_sink or facts.window_left is not None or facts.h_q == facts.h_kv:
-        return False
-    return facts.s_kv >= SM90_D64_SINK_MTP_LONG_KV and _unpacked_decode(row, facts)
-
-
 _VERIFY_ROWS = frozenset({"sdpa_fwd_prefill_sm80", "sdpa_fwd_prefill_sm90"})
 _VERIFY_MAX_S_Q = 16  # placement.DECODE_SHAPED_MAX_S_Q: the spec-decode verify depth
 
@@ -432,8 +418,6 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         phase = "verify"
     else:
         phase = "prefill"
-    if phase == "mtp" and _sm90_sink_mtp_long_kv(row, facts):
-        phase = "mtp_long_kv"
     bounded = bool(getattr(facts, "shape_overrides", False))
     sm100_paged_d64 = row == "sdpa_fwd_prefill_sm100" and facts.has_paged_kv and (facts.d_qk, facts.d_v) == (64, 64)
     if phase == "prefill" and facts.s_q <= 128 and (bounded or sm100_paged_d64):
@@ -748,7 +732,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm90_d192x128_dense_sink_verify_v2_20261118",
                 "sm90_d192x128_verify_20261118",
                 "sm90_d64_sink_mtp_20261118",
-                "sm90_d64_sink_mtp_longkv_20261128",
+                "sm90_d64_decode_pack_split_20261201",
                 "sm90_decode_20261112",
                 "sm90_decode_gaps_20261117",
                 "sm90_dense_d256_chunk_v2_20261117",
@@ -2580,8 +2564,8 @@ TABLE: Dict[Tuple, Entry] = {
         "never", None, "sm90_paged_decode_gaps_20261118"
     ),
     # study sm90_paged_window_mtp_gaps_20261121: paged d128 MTP whose group the decode tile does not divide (gqa_unpacked), windowed d128
-    # single-row decode, windowed d128 verify off the KV tile (its on-tile twin keeps the entry above), windowed d64 MTP and verify.
-    # Windowed d64 single-row decode has no entry and keeps the rules.
+    # single-row decode, windowed d128 verify off the KV tile (its on-tile twin keeps the entry above). Its windowed d64 MTP and verify
+    # entries moved to sm90_d64_decode_pack_split_20261201.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
         "le", 4.0, "sm90_paged_window_mtp_gaps_20261121", "tiles", ("ge", 9.0, "kv")
     ),
@@ -2597,18 +2581,6 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
         "ge", 1.5, "sm90_paged_window_mtp_gaps_20261121", "tiles"
     ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa_unpacked", False): Entry(
-        "always", None, "sm90_paged_window_mtp_gaps_20261121"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa_unpacked", True): Entry(
-        "always", None, "sm90_paged_window_mtp_gaps_20261121"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", False, "gqa", False): Entry(
-        "always", None, "sm90_paged_window_mtp_gaps_20261121"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", False, "gqa", True): Entry(
-        "always", None, "sm90_paged_window_mtp_gaps_20261121"
-    ),
     # study sm90_paged_window_q1_v2_20261121: windowed paged d192 x 192 single-row decode, keyed by the row's pack group
     # (`_sm90_partial_pack`): a whole pack keys gqa, a partial pack gqa_partial.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa", False): Entry(
@@ -2623,29 +2595,86 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa_partial", True): Entry(
         "le", 4.5, "sm90_paged_window_q1_v2_20261121", "tiles"
     ),
-    # study sm90_d64_sink_mtp_20261118 (H100 700 W, cuDNN 9.24.0.43 and 9.30.0.8; 813 + 318 off-tile train cells, 60 holdout cells at
-    # fresh head pairs scored once): gpt-oss paged d64 MTP with a sink, which the row runs unpacked. Full cache leads up to 2^4.5 parallel
-    # tiles (holdout 0.771 / 0.775 on / off the tile); with a window always (0.768 / 0.664)
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa_unpacked", False): Entry(
-        "le", 4.5, "sm90_d64_sink_mtp_20261118", "tiles"
-    ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa_unpacked", True): Entry(
-        "le", 4.5, "sm90_d64_sink_mtp_20261118", "tiles"
-    ),
+    # Windowed paged d64 MTP keeps the verdict of its earlier studies (always). The packed plans key whole power-of-two packs gqa where
+    # the unpacked ones keyed gqa_unpacked; sm90_d64_decode_pack_split_20261201 fitted no entry for these classes that passed both its
+    # holdouts.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa_unpacked", False): Entry(
         "always", None, "sm90_d64_sink_mtp_20261118"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa_unpacked", True): Entry(
         "always", None, "sm90_d64_sink_mtp_20261118"
     ),
-    # study sm90_d64_sink_mtp_longkv_20261128 (H100 700 W, cuDNN 9.24.0.43; the parent's full-cache cells pooled with 738 cells at
-    # 24k-96k keys, holdout at fresh head pairs scored once: 42 changed at 0.853): the same graphs from SM90_D64_SINK_MTP_LONG_KV keys
-    # lead at every launch size
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp_long_kv", "paged", "causal_br", True, "gqa_unpacked", False): Entry(
-        "always", None, "sm90_d64_sink_mtp_longkv_20261128"
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa_unpacked", False): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
     ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp_long_kv", "paged", "causal_br", True, "gqa_unpacked", True): Entry(
-        "always", None, "sm90_d64_sink_mtp_longkv_20261128"
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa_unpacked", True): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa", False): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", False, "gqa", True): Entry(
+        "always", None, "sm90_paged_window_mtp_gaps_20261121"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa", False): Entry("always", None, "sm90_d64_sink_mtp_20261118"),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "window", True, "gqa", True): Entry("always", None, "sm90_d64_sink_mtp_20261118"),
+    # study sm90_d64_decode_pack_split_20261201: SM90 d64 GQA decode and MTP on the packed / split plans of the three-WG body, paged
+    # (S_q > 1) or with a sink, classes with >= 8 train cells over both sides of the KV tile that passed the study's second holdout.
+    # Replaces the d64 entries of
+    # sm90_d64_sink_mtp_20261118, sm90_d64_sink_mtp_longkv_20261128 and sm90_paged_window_mtp_gaps_20261121.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "window", True, "gqa", False): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "dense", "window", True, "gqa", True): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", False, "gqa", False): Entry(
+        "ge", 18.506, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa", False): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa", True): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa_unpacked", False): Entry(
+        "ge", 8.5, "sm90_d64_decode_pack_split_20261201", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "mtp", "paged", "causal_br", True, "gqa_unpacked", True): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "window", True, "gqa", False): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "dense", "window", True, "gqa", True): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "causal_br", False, "gqa", True): Entry(
+        "ge", 8.362, "sm90_d64_decode_pack_split_20261201", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "causal_br", True, "gqa", False): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "causal_br", True, "gqa", True): Entry(
+        "ge", 9.222, "sm90_d64_decode_pack_split_20261201", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", False, "gqa", False): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", False, "gqa", True): Entry(
+        "always", None, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", True, "gqa", False): Entry(
+        "le", 31.153, "sm90_d64_decode_pack_split_20261201"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (64, 64), "verify", "paged", "window", True, "gqa", True): Entry(
+        "ge", 3.5, "sm90_d64_decode_pack_split_20261201", "q"
     ),
     # study sm100_d192x128_paged_924_20261123 (B200 1000 W / B300 1100 W, cuDNN 9.24.0.43 only; sm100_d192x128_paged_v2_20261118's 9.24
     # cells plus a lower-edge supplement as train, holdout at fresh head pairs scored once): mimo full paged d192 x 128 context leads

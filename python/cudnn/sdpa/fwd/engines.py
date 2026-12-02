@@ -1546,12 +1546,14 @@ def native_d512_dense_leg(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
     )
 
 
-def native_d192_paged_leg(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
-    return capabilities.sm_lo == 107 and _config_sm107.supports_native_d192_paged(
+def native_d192_multi_q_leg(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
+    return capabilities.sm_lo == 107 and _config_sm107.supports_native_d192_multi_q(
         _selected_d_shape(capabilities, facts, knobs),
         device_cc=facts.device_cc,
         fp8=facts.is_fp8 or facts.is_mxfp8,
         paged=facts.has_paged_kv,
+        thd=facts.thd,
+        pack_gqa=knobs is not None and knobs.pack_gqa,
         cga=knobs.cga if knobs is not None else None,
         split_kv=(knobs.split_kv or 1) if knobs is not None else 1,
     )
@@ -2096,11 +2098,13 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         reason = _sm120_quant_general_mismatch(capabilities.implementation, facts, knobs)
         if reason is not None:
             return reason
-    if capabilities.sm_lo == 90 and not capabilities.implementation and _sm90_d64_owner.in_domain(facts):
-        # The historical policy selects the one-WG body for nonpaged D64.
+    if capabilities.sm_lo == 90 and not capabilities.implementation and _sm90_d64_owner.in_domain(facts) and not facts.has_sink:
+        # Nonpaged D64 without a sink keeps the one-WG body, which neither packs nor splits; with a sink only the three-WG body serves it.
         why = _sm90_d64_owner.declaration_mismatch(facts)
         if why is not None:
             return why
+        if isinstance(knobs, SdpaFwdKnobs) and (knobs.pack_gqa or (knobs.split_kv or 1) > 1):
+            return "SM90 nonpaged D64 without a sink runs the one-WG body: PACK_GQA and SPLIT_KV are not available"
     if capabilities.sm_lo == 90 and facts.d_qk > 512:
         reason = sm90_wide_head_mismatch(facts)
         if reason is not None:
@@ -2166,9 +2170,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             and not (facts.is_fp8 or facts.is_mxfp8)
             and facts.has_paged_kv
             and _selected_d_shape(capabilities, facts, knobs) == (192, 128)
-            and not native_d192_paged_leg(capabilities, facts, knobs)
+            and not native_d192_multi_q_leg(capabilities, facts, knobs)
         ):
-            return "native SM107 paged D192/V128 requires two CTAs and no split"
+            return "native SM107 paged D192/V128 requires two CTAs and packed dense queries for splitting"
         if knobs.warp_spec_cfg == 1 and not supports_native_d128_single_q(
             (facts.d_qk, facts.d_v),
             device_cc=facts.device_cc,
@@ -2244,6 +2248,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 cga=knobs.cga,
                 thd=facts.thd,
             )
+            and not native_d192_multi_q_leg(capabilities, facts, knobs)
             and not _config_sm107.supports_native_d512_dense_pack_split(
                 _selected_d_shape(capabilities, facts, knobs),
                 device_cc=facts.device_cc,
@@ -2253,7 +2258,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 cga=knobs.cga,
             )
         ):
-            return "Rubin half PackGQA requires paged KV, the D128 packed split, an unsplit dense or ragged D128 GQA graph without the pre-folded scale, dense D512, or the d256 decode tile (a decode-shaped graph: S_q x G packed rows within its routed envelope)"
+            return "Rubin half PackGQA requires paged KV, the D128 packed split, an unsplit dense or ragged D128 GQA graph without the pre-folded scale, dense D192/D512, or the d256 decode tile (a decode-shaped graph: S_q x G packed rows within its routed envelope)"
         if (
             facts.attn_scale_prefolded
             and capabilities.sm_lo == 107
@@ -2490,9 +2495,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             and capabilities.sm_lo == 107
             and not (facts.is_fp8 or facts.is_mxfp8)
             and _selected_d_shape(capabilities, facts, knobs) == (192, 128)
-            and not native_d192_paged_leg(capabilities, facts, knobs)
+            and not native_d192_multi_q_leg(capabilities, facts, knobs)
         ):
-            return "SM107 half D192 PackGQA requires paged KV, two CTAs and no split"
+            return "SM107 half D192 PackGQA requires two CTAs and either dense queries or unsplit paged KV"
         if knobs.pack_gqa and capabilities.pack_gqa_d_shapes is not None:
             # _selected_d_shape, not the raw dims: the FP8 rows carry
             # d_pad_multiple=16, so an inexact graph (D=112) lowers onto the
@@ -2984,10 +2989,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             and not (_mixed_fp8_kv(capabilities, facts) and (facts.d_qk, facts.d_v) == (256, 256))
             and not native_d512_dense_leg(capabilities, facts, knobs)
             and not d256_decode_tile_served(capabilities, facts, knobs)
-            and not native_d192_paged_leg(capabilities, facts, knobs)
+            and not native_d192_multi_q_leg(capabilities, facts, knobs)
         ):
             # knobs None = the facts-only question: SOME packing rides the tile (the packed form alone past 32 unpacked rows)
-            return "Rubin paged KV requires THD queries, native dense half D64/D128, native half D192/V128 with two CTAs and no split, or a decode-shaped half D256 graph"
+            return "Rubin paged KV requires THD queries, native dense half D64/D128, native half D192/V128 with two CTAs on supported packed or unsplit records, or a decode-shaped half D256 graph"
         # Served by the PAGED_KV specialization of the f16/bf16 kernels on the
         # flavors in paged_d_shapes and of the d128 per-tensor FP8 kernel (the
         # fp8 row's paged_d_shapes; config_sm100._validate_params mirrors these
@@ -5457,7 +5462,7 @@ def lower_dsl_prefill(
             facts.thd
             and facts.epilogue_gate_t is None
             and lowering_row_name == "sdpa_fwd_prefill_sm107"
-            and (api._rubin_native_d64_pack_leg() or api._rubin_native_d192_paged_leg())
+            and (api._rubin_native_d64_pack_leg() or api._rubin_native_d192_multi_q_leg())
         )
         or (
             facts.thd
@@ -6090,7 +6095,7 @@ def _sm90_spec() -> EngineSpec:
             thd=True,
             cu_seq_len=True,
             split_kv_supported=True,
-            split_d_shapes=packed_split_shapes,
+            split_d_shapes=packed_split_shapes | {(64, 64)},
             skv_tile=0,
             layouts=frozenset({"bshd", "dense_flex"}),
             sched_policies=frozenset({SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2}),
@@ -6103,7 +6108,7 @@ def _sm90_spec() -> EngineSpec:
             cgas=frozenset({1}),
             pack_gqas=frozenset({False, True}),
             pack_gqa_partial_d_shapes=packed_split_shapes,
-            pack_gqa_d_shapes=packed_split_shapes,
+            pack_gqa_d_shapes=packed_split_shapes | {(64, 64)},
             softmax_precisions=frozenset({cudnn.data_type.FLOAT}),
             # Additive bias: mismatch's SM90 bias block keeps it dense, nonpaged, unsplit and unpacked; the D64 row
             # below clears it and the D128 row keeps it in the Q/K/V dtype.

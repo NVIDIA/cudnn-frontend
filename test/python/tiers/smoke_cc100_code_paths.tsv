@@ -202,6 +202,7 @@ sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::test_decode_adapter_cuda_graph_re
 sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::test_decode_graph_deep_split_empty_ranges	rule: first L0 cell of test_decode_graph_deep_split_empty_ranges
 sdpa/frost/test_sdpa_fwd_dsl_sm107.py::test_mxfp8_half_softmax_and_prefolded_scale_match_the_oracle[float-True-False-1-8-2-1024-False]	rule: first L0 cell of test_mxfp8_half_softmax_and_prefolded_scale_match_the_oracle
 sdpa/frost/test_sdpa_fwd_dsl_sm107.py::test_rubin_mxfp8_forward_row_exists	rule: first L0 cell of test_rubin_mxfp8_forward_row_exists
+sdpa/frost/test_sdpa_fwd_heuristics.py::test_recommend_every_set_is_admissible	rule: first L0 cell of test_recommend_every_set_is_admissible
 sdpa/frost/test_sdpa_fwd_heuristics.py::test_decode_tile_model_counts_the_whole_packed_group	rule: first L0 cell of test_decode_tile_model_counts_the_whole_packed_group
 sdpa/frost/test_sdpa_fwd_placement.py::test_paged_prefill_placement_stays_inside_configured_domain[None]	rule: first L0 cell of test_paged_prefill_placement_stays_inside_configured_domain
 sdpa/frost/test_sdpa_fwd_pointer_abi.py::test_d256_paged_host_rebinds_table_column_stride[1-1]	rule: first L0 cell of test_d256_paged_host_rebinds_table_column_stride

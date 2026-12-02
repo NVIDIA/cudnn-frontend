@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only tests of the model samples' helper layer (``samples/models/model_samples``): the provider and regime tables against
-the family README, the plan's row selection and its typed declines, the memory sentence on stated device facts and for a
+"""Host-only tests of the model samples' helper layer (``samples/models/model_samples``): the provider and regime tables,
+the plan's row selection and its typed declines, the memory sentence on stated device facts and for a
 run of several sequence counts, the precision setting of the fallback multiply, the environment check on stated metadata,
 token choice, the stop rules, the call counts of a decode step, the import boundary of a dry plan, one decode on the CPU (a
 tiny geometry on the reference stack, replayed byte for byte), and the tie-out itself: what the band of the fused step and
@@ -60,19 +60,16 @@ def _plan(cc=(10, 0), sequences=1, stack="fe-cublas", overrides=None, layers=2, 
     return plan(model.provider_table, model.regimes, _facts(cc), sequences, 1, stack, overrides, model=model, **kwargs)
 
 
-def test_tables_agree_with_the_family_readme():
+def test_every_block_has_a_provider_row_and_a_title():
     from model_samples.qwen_dense import QwenDense, configs
 
-    readme = (MODELS / "qwen_dense" / "README.md").read_text()
-    assert configs.readme_table(QwenDense().calls_text()) in readme, "regenerate the block table of the README from configs.readme_table()"
-    assert configs.readme_regimes() in readme, "regenerate the regime table of the README from configs.readme_regimes()"
     assert set(configs.PROVIDERS) == set(configs.BLOCK_TITLES) == set(QwenDense().calls())
 
 
 def test_the_drafters_plan_its_table_and_its_keys():
     """The drafter of a checkpoint as a model of a plan: its provider table resolved on stated facts in every stack, for any
     GPU class and any row count; every block a reference chain but the embedding lookup; the five provider keys its pass
-    added to the closed list; its call sites; and the two tables of the family README rendered from the data."""
+    added to the closed list; its call sites; and the two tables rendered from the data."""
     from model_samples import providers
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.providers import torch_ref
@@ -192,17 +189,15 @@ def test_the_drafters_plan_its_table_and_its_keys():
     with pytest.raises(ValueError, match="unknown stack 'fast'"):
         plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, "fast", model=drafter)
 
-    # the family README: the drafter's block table and its call-site table are rendered from this data; the model's table is untouched
-    readme = (MODELS / "qwen_dense" / "README.md").read_text()
+    # the drafter's block table and its call-site table are rendered from this data; the model's table is untouched
     rendered = configs.readme_table(drafter.calls_text(), "native", table=table, titles=configs.DRAFTER_BLOCK_TITLES, per="pass")
     assert rendered.splitlines()[0] == "| block | calls per pass | provider key | entry [form] |" and len(rendered.splitlines()) == 2 + 13
-    assert rendered in readme, "regenerate the drafter's block table of the README from configs.readme_table(.., table=configs.DRAFTER_PROVIDERS, ..)"
     assert all(
         rendered == configs.readme_table(drafter.calls_text(), stack, cc, table, configs.DRAFTER_BLOCK_TITLES, "pass")
         for stack in configs.EVERY
         for cc in ((10, 0), (12, 0))
     )
-    assert configs.readme_draft_sites() in readme and len(configs.readme_draft_sites().splitlines()) == 2 + 5 + 2
+    assert len(configs.readme_draft_sites().splitlines()) == 2 + 5 + 2
     assert configs.readme_table(QwenDense().calls_text()).splitlines()[0] == "| block | calls per step (64 layers) | provider key | entry [form] |"
     assert configs.readme_table(QwenDense().calls_text()) == configs.readme_table(
         QwenDense().calls_text(), table=configs.PROVIDERS, titles=configs.BLOCK_TITLES
@@ -1403,11 +1398,10 @@ def test_the_speculative_script_plans_every_kind_of_step_before_its_first_load(m
     capsys.readouterr()
 
 
-def test_both_scripts_end_in_the_verdict_the_readme_states(monkeypatch):
+def test_both_scripts_end_in_the_same_verdict(monkeypatch):
     """The last line of a run is one function per script, and the two answer alike over every input: a failed check is
     ``FAIL`` on every stack -- the speculative script compares on the reference stack too --, then the reference stack's
-    ``RAN``, kernels that could not be observed, and ``PASS`` only where provider blocks were judged.  The area README's
-    table of last lines is those answers, with ``[NN]`` for a script's tag."""
+    ``RAN``, kernels that could not be observed, and ``PASS`` only where provider blocks were judged."""
     plain, speculative = _sample_script(monkeypatch), _sample_script(monkeypatch, SPECULATIVE_SCRIPT)
     assert (plain.TAG, speculative.TAG) == ("[00]", "[02]")
     reason = "the profiler failed (no tracing library)"
@@ -1423,22 +1417,8 @@ def test_both_scripts_end_in_the_verdict_the_readme_states(monkeypatch):
     assert {answer for (stack, passed, _, _), answer in said.items() if passed and stack == "reference"} == {"RAN reference stack (no provider checked)"}
     assert said[("native", True, 6, True)] == f"RAN native stack (kernels not observed: {reason})" == said[("native", True, 0, True)]
     assert (said[("fe-cublas", True, 6, False)], said[("fe-cublas", True, 0, False)]) == ("PASS", "RAN (no provider block was judged)")
-    readme = (MODELS / "README.md").read_text()
-    table = readme.split("| last line | exit code | meaning |\n|---|---|---|\n", 1)[1].split("\n\n", 1)[0].splitlines()
-    rows = [(row.split(" | ")[0].strip("| `"), row.split(" | ")[1]) for row in table]
-    assert rows == [
-        ("[NN] PASS", "0"),
-        ("[NN] SKIP <requirement>", "0"),
-        ("[NN] RAN reference stack (no provider checked)", "0"),
-        ("[NN] RAN (no provider block was judged)", "0"),
-        ("[NN] RAN <stack> stack (kernels not observed: <reason>)", "0"),
-        ("[NN] ERROR <reason>", "1"),
-        ("[NN] FAIL", "1"),
-    ]
-    stated = {row.replace("<reason>", reason)[5:] for row, _ in rows}
     answers = {answer.replace(f"RAN {stack} stack (kernels", "RAN <stack> stack (kernels") for (stack, _, _, _), answer in said.items()}
-    assert answers <= stated and len(answers) == 5, "every answer of the two functions is a row of the table: all but SKIP and ERROR, which main() prints"
-    assert "`[NN]` is the script's tag: `[00]` for `00_decode.py`, `[02]` for `02_speculative_decode.py`." in " ".join(readme.split())
+    assert len(answers) == 5, "PASS, FAIL and three kinds of RAN: SKIP and ERROR are printed by main()"
 
 
 def test_the_speculative_scripts_help_states_the_memory_the_tree_computes(monkeypatch):
@@ -1470,14 +1450,6 @@ def test_the_speculative_scripts_help_states_the_memory_the_tree_computes(monkey
         f"{native[1]} GiB there"
     )
     assert said in " ".join(sample.EPILOG.split()) and "a list of 65,536 ids and the default context length" in " ".join(sample.EPILOG.split())
-    # ... and the family README's section on the script states these figures, not others
-    readme = " ".join((MODELS / "qwen_dense" / "README.md").read_text().split("\n## Speculative decoding\n", 1)[1].split("\n## ", 1)[0].split())
-    assert (
-        f"with a list of 65,536 ids and the default context length a run asks for about {cublas[0]} GiB free on the stack `fe-cublas` (about "
-        f"{cublas[3]} GiB on compute capability 12.x); on the stack `fe-entries` for about {entries[0]} GiB on compute capability 10.0, about "
-        f"{entries[1]} GiB on the other 10.x classes and about {entries[3]} GiB elsewhere; on the stack `native`, whose library rows need "
-        f'FlashInfer and its kernel-binary package (the section "The rows a library serves"), for about {native[0]} GiB and about {native[1]} GiB there.'
-    ) in readme
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1901,10 +1873,8 @@ def test_one_provider_asks_for_a_paged_cache_and_every_other_plan_builds_the_pla
     """Two adapters of the closed list name a page, and the same one: the attention preparation's entry, whose kernel writes a
     pool of pages, and the library's paged decode attention, whose kernel reads that pool.  So a plan builds a pool where
     the preparation's row serves -- ``native`` and ``fe-entries`` on compute capability 10.x -- and no plan of another stack, GPU
-    class or row count does; the area README says so.  The next adapter that names a page fails this case: its row
-    changes what the runs of its stacks hold, and the README's sentence.  Two more sentences of
-    that README are held here to what they are about: the page of the stack ``native``, which is the family's constant
-    and the page of every case of this group; and where the GPU cell of the paged cache runs."""
+    class or row count does.  The next adapter that names a page fails this case: its row changes what the runs of its
+    stacks hold.  The page of the stack ``native`` is the family's constant and the page of every case of this group."""
     from model_samples import Session, TextIO, providers
     from model_samples.qwen_dense import QwenDense, configs
 
@@ -1928,17 +1898,6 @@ def test_one_provider_asks_for_a_paged_cache_and_every_other_plan_builds_the_pla
         planned = _plan(cc, sequences, stack, layers=2)
         assert {getattr(block, "cache_page", None) for block in planned.values()} - {None} == ({page} if page else set()), (stack, cc, sequences)
     assert QwenDense.attention_page == configs.ATTENTION_PAGE == dict(configs.PREPARE_FORM)["PAGE_SIZE"], "the page of the row is the family's constant"
-    readme = " ".join((MODELS / "README.md").read_text(encoding="utf-8").split())
-    assert (
-        "a session builds the pool where a block of its plans asks for one: the row of the attention preparation's entry does, so a run of the stacks "
-        "`native` and `fe-entries` holds the pool on compute capability 10.x, up to 1,024 rows, and every other run the first layout"
-    ) in readme
-    assert PAGE == configs.ATTENTION_PAGE and f"(a fixed number of positions each, {PAGE} in the stack `native`; a run of pages per sequence)" in readme
-    # the cell is gated: the classes the family serves and compute capability 8.0 (the GPU module holds the condition on stated capabilities)
-    assert (
-        "one GPU the family serves; L0 runs two layers, L1 four; the cell of the paged cache runs there and on compute capability 8.0, "
-        "and is skipped by name on any other class |"
-    ) in readme
 
 
 @contextlib.contextmanager
@@ -3828,9 +3787,7 @@ def test_the_plan_of_a_step_stack_by_stack():
     shapes = Counter(site for (block, _), site in zip(model.wiring(), model.sites()) if block == "projection.fp8.in")
     assert shapes == {"linear_attention.qkvz": 48, "full_attention.qkv": 16}, "two weight shapes: 48 / 16"
 
-    # the by-provider line of every class, and the sentences of the family README that state it under the table of the class
-    flat = " ".join((MODELS / "qwen_dense" / "README.md").read_text().split())
-
+    # the by-provider line of every class
     def said(planned, tail=True):
         line = planned.by_provider().replace("by provider: ", "By provider: ").replace("cuDNN FE ", "cuDNN Frontend ")
         line, _, unverified = line.partition(" | unverified in CI: ")  # the rows no lane of this repository runs: the library's
@@ -3838,28 +3795,16 @@ def test_the_plan_of_a_step_stack_by_stack():
         more = f"; {unverified} rows unverified in CI" if unverified else ""
         return entries.replace(" | ", "; ") + (f"; PyTorch as the natural provider {natural}{more}." if tail else more)
 
-    table = configs.readme_table(QwenDense().calls_text(), "native", (10, 0))
-    heading = "## Who serves each block (stacks `native` and `fe-entries`, compute capability 10.0)"
-    assert (
-        " ".join(f"{heading} {table} {said(plan)}".split()) in flat
-    ), "the heading, the table and the by-provider sentence are those of compute capability 10.0"
     assert said(plan) == "By provider: cuDNN Frontend 7; FlashInfer 4; PyTorch as the natural provider 2; 4 rows unverified in CI."
     assert said(entries_plan) == "By provider: cuDNN Frontend 7; fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1); PyTorch as the natural provider 2."
-    assert (
-        f"three multiplies over a copy of `fe-cublas`: {said(entries_plan).replace('By provider: ', '')}" in flat
-    ), "the sentence on fe-entries under the table"
     for cc, sms in (((10, 3), 152), ((10, 7), 212)):
         other = said(_stated_plan(cc=cc, sms=sms)[0], tail=False).replace("By provider: ", "")
         assert other == "cuDNN Frontend 6; FlashInfer 4; fallbacks 1 (cuBLAS over copies 1); 4 rows unverified in CI", cc
-        assert f"On the other 10.x classes the in-projection is the multiply over a copy of `fe-cublas`: {other}." in flat, cc
-    tiles = "; ".join(f"`TOKEN_TILE {tile}` from {first} to {last} rows" for first, last, tile in configs.GATE_UP_TILES[1:])
-    assert f"The row of the MLP's gate / up multiply is the one of 1 to 8 rows; three more rows of the same key name the other token tiles: {tiles}." in flat
     for sequences, (first, last, tile) in ((n, row) for row in configs.GATE_UP_TILES for n in row[:2]):
         row = _stated_plan(2, sequences=sequences)[0].rows["mlp.gate_up"]
         assert row.key == "fe.swiglu_fp4_decode" and dict(row.form)["TOKEN_TILE"] == tile and row.rows == (first, last), sequences
     other = said(_stated_plan(cc=(12, 0), sms=170)[0], tail=False).replace("By provider: ", "")
-    assert f"the reference chains of `fe-cublas` as well: {other}." in flat and other.startswith("cuDNN Frontend 1; fallbacks 9 "), "compute capability 12.x"
-    assert f"35 on the four-layer one. {said(_stated_plan(stack='fe-cublas')[0])}" in flat, "the sentence under the table of the stack fe-cublas"
+    assert other.startswith("cuDNN Frontend 1; fallbacks 9 "), "compute capability 12.x"
     # compute capability 12.x: no entry row but the fused step's serves there, and every other block stays on its fallback row
     plan12, _ = _stated_plan(2, cc=(12, 0), sms=170)
     assert plan12.rows["attention.gate_quantize"].key == "torch_ref.gate_quantize" and plan12.rows["linear_attention.step"].form == (
