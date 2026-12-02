@@ -4251,6 +4251,16 @@ def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     return bool(getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False))
 
 
+# The largest split workspace an automatic full-grid alternative may need: a caller that times every listed plan must be
+# able to allocate each one.
+BI_SPLIT_ALTERNATIVE_BYTES = 1 << 30
+
+
+def bi_split_partial_bytes(facts, chunks: int) -> int:
+    """The batch-invariant split's partials (api_dsl._split_workspace_bytes): FP32 O plus the (ms, L) pair per row."""
+    return chunks * facts.b * facts.s_q * facts.h_q * (4 * facts.d_v + 8)
+
+
 def _recommend_batch_invariant(kind, facts, offered):
     """Plans of the batch-invariant rows, which alone serve a BATCH_INVARIANT graph.
 
@@ -4259,6 +4269,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     graph leads with its load-balancing order.
     """
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
+    from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
 
     out = []
     for spec in ENGINE_SPECS:
@@ -4271,11 +4282,26 @@ def _recommend_batch_invariant(kind, facts, offered):
         scheds = [SCHED_NATURAL]
         if not facts.thd and (facts.causal or facts.right_band_widening):
             scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
-        for pack in packs:
-            for sched in scheds:
-                knobs = SdpaFwdKnobs(sched_policy=sched, tile_m=64, tile_n=64, cga=1, pack_gqa=pack, split_kv=1)
-                if mismatch(spec.capabilities, facts, knobs) is None:
-                    out.append(PlanConfig(engine_id, knobs))
+        # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid fills at most
+        # half the SMs. Past that it stays an alternative only while its FP32 partials fit BI_SPLIT_ALTERNATIVE_BYTES
+        # (explicit knobs still reach it).
+        chunks = _sm90_bi.chunk_count(facts) if _sm90_bi.split_domain(facts) else 1
+        splits = [False]
+        if chunks > 1:
+            pack_g = gcd(facts.h_q // facts.h_kv, 64) if packs[0] else 1
+            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // 64)
+            if 2 * units <= (facts.device_sm_count or 132):
+                splits = [True, False]
+            elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
+                splits = [False, True]
+        for split in splits:
+            for pack in packs:
+                for sched in scheds:
+                    knobs = SdpaFwdKnobs(
+                        sched_policy=sched, tile_m=64, tile_n=64, cga=1, pack_gqa=pack, split_kv=chunks if split else 1, kv_chunk_split=split or None
+                    )
+                    if mismatch(spec.capabilities, facts, knobs) is None:
+                        out.append(PlanConfig(engine_id, knobs))
     return out if kind == "A" else out[:1]
 
 
