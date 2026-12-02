@@ -20,4 +20,4 @@ def cuda_device():
     if not devices:
         pytest.skip("JAX norm tests require an SM90, SM100, SM103 or SM107 GPU")
     with jax.default_device(devices[0]):
-        yield
+        yield devices[0]
