@@ -32,7 +32,7 @@ from sdpa.random_config import (
 from sdpa.fp16 import exec_sdpa
 from sdpa.fp8 import exec_sdpa_fp8
 from sdpa.mxfp8 import exec_sdpa_mxfp8
-from sdpa.blocked import fetch_blocked_tests
+from sdpa.blocked import blocked_reason, fetch_blocked_tests
 from sdpa.helpers import print_section_begin, print_section_end
 from sdpa.softmax_knobs import served_softmax_knob_sets, knob_set_for_case, knob_set_label, is_default_knob_set
 import frost_routing
@@ -1931,6 +1931,8 @@ def test_sdpa_random_bwd_bias_L0(env_info, test_no, request, cudnn_handle):
     test.cfg.is_infer = False
     test.showConfig(test_no, request)
 
+    if request.node.name in test.blocked_tests:
+        pytest.skip(blocked_reason(request.node.name))
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
