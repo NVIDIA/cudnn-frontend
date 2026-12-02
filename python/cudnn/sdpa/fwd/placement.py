@@ -1809,6 +1809,11 @@ def _sm90_bias_lead(facts) -> bool:
 def _place_sm90_f16(caps: Capabilities, facts) -> str:
     if _sm90_bias_lead(facts):
         return LEAD
+    from .backend_guard import sm90_ragged_score_guarded
+
+    if sm90_ragged_score_guarded(facts):
+        # The backend's only plan left is the SM80 fallback; its SM90 plan returns once the guard records a fixed build.
+        return LEAD
     if (facts.d_qk, facts.d_v) == (128, 128):
         from cudnn.sdpa import placement_table
 

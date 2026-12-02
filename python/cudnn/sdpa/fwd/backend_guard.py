@@ -241,6 +241,11 @@ def _sm90_ragged_score_engine_guard(graph, facts) -> Dict[int, str]:
     }
 
 
+def sm90_ragged_score_guarded(facts) -> bool:
+    """True while the guard above drops the backend's SM90 plans for ``facts``; placement keys FROST's lead on it."""
+    return bool(_sm90_ragged_score_engine_guard(None, facts))
+
+
 def _zero_kv_engine_guard(graph, facts) -> Dict[int, str]:
     import cudnn
 

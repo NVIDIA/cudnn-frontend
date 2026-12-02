@@ -877,3 +877,31 @@ def test_sm90_d128_declined_graphs_trail(monkeypatch, over, want):
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm90_f16_three_wg")
     shape = dict(b=8, d_qk=128, d_v=128, dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0), device_sm_count=132, causal=True, bottom_right=True)
     assert placement.place(spec, _facts(**{**shape, **over})) == want
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "version, fixed_in, over, want",
+    [
+        pytest.param(92801, None, {}, placement.LEAD, id="guarded-backend-leads"),
+        pytest.param(92801, None, dict(has_score_sum_exp=False), placement.LEAD, id="max-only-leads"),
+        pytest.param(93000, 92900, {}, placement.TRAIL, id="fixed-backend-flips-back"),
+        pytest.param(91900, None, {}, placement.TRAIL, id="before-the-regression"),
+        pytest.param(92801, None, dict(has_score_max=False, has_score_sum_exp=False), placement.TRAIL, id="stats-only-unchanged"),
+    ],
+)
+def test_sm90_ragged_score_graph_leads_only_while_the_backend_plan_is_guarded_off(monkeypatch, version, fixed_in, over, want):
+    """FROST's SM90 body leads a ragged score-output graph exactly while ``backend_guard`` keeps the backend's SM90 plan off it
+    (NVIDIA/cudnn-frontend#3085); the backend leads again once a fixed build is recorded."""
+    from cudnn.sdpa.fwd import backend_guard
+    from cudnn.sdpa.fwd.engines import sm100_legacy_policy_spec
+
+    monkeypatch.setattr(cudnn, "backend_version", lambda: version)
+    monkeypatch.setattr(backend_guard, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", fixed_in)
+    spec = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
+    graph = dict(
+        b=2, h_q=4, h_kv=4, s_q=8192, s_kv=8192, d_qk=192, d_v=128, thd=True, padded=True, has_score_max=True, has_score_sum_exp=True,
+        device_cc=(9, 0), device_sm_count=132,
+    )  # fmt: skip
+    facts = _facts(**{**graph, **over})
+    assert placement.place(spec, facts) == want

@@ -69,6 +69,7 @@ def _run_padded_full(
     slack=0,
     handles=False,
     scores=None,
+    inputs=None,
 ):
     """Build and execute a padded THD forward graph on the SM90 row; returns the packed Q/K/V,
     the O (and Stats) storage and the per-port geometry. ``stats`` is None, ``"token_major"``
@@ -78,7 +79,8 @@ def _run_padded_full(
     packed Stats layout (``"token_major"`` / ``"head_major"``) of the ``score_max`` / ``score_sum_exp``
     outputs, which share the Stats port's offsets (storage ``stor["score_max"]`` / ``stor["score_sum_exp"]``). The fourth value
     is None, or with ``handles`` the graph, its variant pack, workspace, offset and length tensors
-    and token strides, for a caller that re-executes or captures the plan."""
+    and token strides, for a caller that re-executes or captures the plan. ``inputs`` gives the packed Q/K/V by port
+    instead of random data."""
     dev = "cuda"
     gen = torch.Generator(device=dev).manual_seed(seed)
     b = len(lens_q)
@@ -96,7 +98,7 @@ def _run_padded_full(
     packed, stor = {}, {}
     for port in ("q", "k", "v"):
         lens = lens_q if port == "q" else lens_kv
-        packed[port] = torch.randn(sum(lens), heads[port], d, generator=gen, device=dev, dtype=dtype)
+        packed[port] = inputs[port] if inputs is not None else torch.randn(sum(lens), heads[port], d, generator=gen, device=dev, dtype=dtype)
         rows = tot[port] + max(s_max_q, s_max_kv) + slack
         if gap == "nan":
             buf = torch.full((rows, heads[port], d), float("nan"), device=dev, dtype=dtype)
