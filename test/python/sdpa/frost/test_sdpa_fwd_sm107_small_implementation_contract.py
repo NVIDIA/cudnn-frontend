@@ -268,3 +268,26 @@ def test_paged_thd_pack_gates_move_together(monkeypatch, d, pack_rule):
     eligible = heuristics._pack_gqa_eligible(spec.capabilities, f, tile_m, 1, cga)
     wrapper = _shared_lookahead_wrapper_decline(d, paged=True, pack_gqa=True, cga=None if d == 512 else 2)
     assert (row is None) == (wrapper is None) == eligible == pack_rule, (row, wrapper, eligible)
+
+
+@pytest.mark.parametrize("d, packs_first", [(192, True), (232, False), (512, True)])
+def test_paged_thd_pack_default_order_stays_on_measured_widths(monkeypatch, d, packs_first):
+    """Rubin paged THD orders the packed set first only at the measured head pairs; another lookahead envelope width
+    keeps packing admissible but ranks the unpacked set first."""
+    import torch
+
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm107.d512_f16_2x2.contract import NAME as TWO_BY_TWO
+    from cudnn.sdpa.fwd.kernels.sm107.shared_half_contract import LOOKAHEAD
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    f = _facts(
+        device_cc=(10, 7), device_sm_count=208, d_qk=d, d_v=d, b=2, h_q=8, h_kv=2, s_q=256, s_kv=512, thd=True, padded=True, has_paged_kv=True, page_size=64
+    )
+    name, cga, tile_m = (TWO_BY_TWO, 4, 64) if d == 512 else (LOOKAHEAD, 2, 128)
+    caps = next(s for s in engines.ENGINE_SPECS if s.name == name).capabilities
+    assert heuristics._pack_gqa_eligible(caps, f, tile_m, 1, cga)
+    assert heuristics._pack_gqa_points(caps, f, tile_m, cga, 1) == ((True, False) if packs_first else (False, True))

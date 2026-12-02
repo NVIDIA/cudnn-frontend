@@ -2451,7 +2451,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
     def _rubin_paged_thd_pack_leg(self) -> bool:
         return _config_sm107.supports_paged_thd_pack_gqa(
-            self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, split_kv=self.split_kv or 1
+            self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, split_kv=self.split_kv or 1, cga=self.cga
         )
 
     def _rubin_native_d512_leg(self) -> bool:

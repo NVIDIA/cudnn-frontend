@@ -2469,7 +2469,7 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
     packed = SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga)
     packed_shape = _selected_d_shape(caps, facts, packed)
     native_d64 = supports_native_d64_pack(packed_shape, device_cc=facts.device_cc, fp8=not half, paged=facts.has_paged_kv, split_kv=split_kv or 1, cga=cga)
-    rubin_paged_thd_pack = _rubin_paged_thd_pack(facts, packed_shape, split_kv)
+    rubin_paged_thd_pack = _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
     return (
         True in caps.pack_gqas
         and (caps.pack_gqa_d_shapes is None or packed_shape in caps.pack_gqa_d_shapes)
@@ -2494,7 +2494,7 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
     )
 
 
-def _rubin_paged_thd_pack(facts, packed_shape, split_kv: Optional[int]) -> bool:
+def _rubin_paged_thd_pack(facts, packed_shape, split_kv: Optional[int], cga: Optional[int] = None) -> bool:
     return _config_sm107.supports_paged_thd_pack_gqa(
         packed_shape,
         device_cc=facts.device_cc,
@@ -2502,6 +2502,7 @@ def _rubin_paged_thd_pack(facts, packed_shape, split_kv: Optional[int]) -> bool:
         thd=facts.thd,
         paged=facts.has_paged_kv,
         split_kv=split_kv or 1,
+        cga=cga,
     )
 
 
@@ -2596,9 +2597,9 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         # covers a long declared envelope replayed with short live lengths.
         # Rubin paged THD on the D512 2x2 and the shared lookahead's envelope widths (measured: D512, D192/V192): packing
         # shares each K/V page across the group and keeps a short-Q graph from launching one mostly-empty tile per head.
-        # Exact D256 keeps its order (unmeasured as a default).
+        # Other envelope widths, exact D256 included, keep their order (unmeasured as a default).
         packed_shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga))
-        measured = (facts.d_qk, facts.d_v) != (256, 256) and _rubin_paged_thd_pack(facts, packed_shape, split_kv)
+        measured = (facts.d_qk, facts.d_v) in ((192, 192), (512, 512)) and _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
         prefer = _prefer_thd_pack_gqa(caps, facts) or measured
         return (True, False) if prefer else (False, True)
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)

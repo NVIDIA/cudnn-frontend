@@ -899,7 +899,7 @@ removed batch byte comparisons. `test_sdpa_fwd_paged_thd_origins.py` adds
 poisoned O/Stats backing, rebinding and CUDA Graph replay.
 
 On SM107 (Rubin, 208 SMs), Torch 2.14.1+cu130, cuDNN 9.30.0.17, CuTe DSL
-4.8.0 (computelab): the packed batch cases passed their reference, replay and
+4.8.0: the packed batch cases passed their reference, replay and
 batch checks and skipped only the golden comparison (no golden is recorded for
 this runtime). The origins file passed 18 and skipped 15. The first run of the
 packed D512 cases failed the Stats reference (the 2x2 THD Stats store indexed
