@@ -387,7 +387,7 @@ kernels, schedules, scale-factor layouts and element conversions from
 flashinfer/batch_invariant/quantization/, the canonical reduction engine from
 flashinfer/batch_invariant/canon.py, and the exact, symbolic and CuTe floating-point
 interfaces from flashinfer/batch_invariant/fp_interface/. The Lean model in
-python/cudnn/quantize/batch_invariant/lean/ adapts the quantization modules of
+test/python/quantize/batch_invariant/lean/ adapts the quantization modules of
 flashinfer/batch_invariant/lean/ and the modules they import, with the case generator
 quantization/lean_cases.py and its test tests/batch_invariant/test_quant_lean.py. Each adapted file keeps its
 upstream notice. The cuDNN Frontend port compiles and caches the kernels through its own

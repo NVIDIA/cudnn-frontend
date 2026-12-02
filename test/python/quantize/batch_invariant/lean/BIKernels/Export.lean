@@ -4,7 +4,7 @@
 --
 -- Adapted from FlashInfer's flashinfer/batch_invariant/lean/BIKernels/Export.lean (26075a1331ff).
 import BIKernels.GEMM
-/-! Canonical S-expressions, textually identical to `term.sexpr` on the Python side (`fp_interface/term.py`)
+/-! Canonical S-expressions, textually identical to `term.sexpr` on the Python side (`python/cudnn/quantize/batch_invariant/fp_interface/term.py`)
 for the GEMM terms. The commutative `add` and `mul` print their operands sorted, as Python does. -/
 namespace BIK
 

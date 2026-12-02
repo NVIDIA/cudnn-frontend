@@ -9,7 +9,7 @@ import BIKernels.Support
 /-!
 # NVFP4 quantization on the engine: classes `nvfp4.quant.te` and `nvfp4.quant.te.pertoken`
 
-Mirrors `nvfp4_spec.py` and `nvfp4_schedule.py`.
+Mirrors `nvfp4_spec.py` and `nvfp4_schedule.py` of `python/cudnn/quantize/batch_invariant/`.
 
 * The amax reductions are `pairwise` digits combined with `fmaxc` (the bitwise-commutative max of
   non-negative values): the block amax has the digit `[4]` (16 elements), the row amax of the per-token

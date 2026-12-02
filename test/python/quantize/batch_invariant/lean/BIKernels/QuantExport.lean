@@ -5,7 +5,7 @@
 -- Adapted from FlashInfer's flashinfer/batch_invariant/lean/BIKernels/QuantExport.lean (26075a1331ff).
 import BIKernels.Canon
 import BIKernels.Export
-/-! Canonical S-expressions, textually identical to `term.sexpr` on the Python side (`qterm.py`; `sortPair` is the GEMM export's).
+/-! Canonical S-expressions, textually identical to `term.sexpr` on the Python side (`python/cudnn/quantize/batch_invariant/qterm.py`; `sortPair` is the GEMM export's).
 Commutative nodes (add, mul, fma's first two operands, the commutative max) print their operands sorted. -/
 namespace BIK
 

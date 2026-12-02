@@ -4,7 +4,7 @@
 #
 # Adapted from FlashInfer's tests/batch_invariant/test_quant_lean.py (26075a1331ff).
 
-"""The Lean coupling of the quantization classes (``python/cudnn/quantize/batch_invariant/lean/``: ``Quant.lean``, ``MXQuant.lean``
+"""The Lean coupling of the quantization classes (``lean/`` beside this file: ``Quant.lean``, ``MXQuant.lean``
 and the generated ``QuantCases.lean``).
 
 Device-free (every CI job): the committed ``QuantCases.lean`` is byte for byte what the Python specs and engine emit, so a
@@ -20,7 +20,7 @@ import subprocess
 
 import pytest
 
-from cudnn.quantize.batch_invariant import lean_cases
+import lean_cases
 
 LAKE = shutil.which("lake") or os.path.expanduser("~/.elan/bin/lake")
 needs_lake = pytest.mark.skipif(not os.path.exists(LAKE), reason="Lean toolchain (elan / lake) not installed")
@@ -30,7 +30,7 @@ needs_lake = pytest.mark.skipif(not os.path.exists(LAKE), reason="Lean toolchain
 def test_generated_cases_are_current():
     with open(lean_cases.CASES_PATH) as f:
         committed = f.read()
-    assert committed == lean_cases.render(), "regenerate with: python -m cudnn.quantize.batch_invariant.lean_cases"
+    assert committed == lean_cases.render(), "regenerate with: python quantize/batch_invariant/lean_cases.py (from test/python)"
     assert len(lean_cases.quant_cases()) >= 6
     assert len(lean_cases.quant_out_cases()) == 6
     assert len(lean_cases.quant_block_cases()) >= 4
