@@ -142,6 +142,7 @@ class DgluCall:
     deterministic: bool = False
     glu_layout: str = "interleaved_32"
     generate_h: bool = False
+    generate_d_col: bool = True
 
 
 class GroupedGemmDgluSm100(APIBase):
@@ -698,6 +699,7 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
         call.current_stream,
         a_tensor.ndim == 2,
         call.generate_h,
+        call.generate_d_col,
     )
     d_row_tensor, d_col_tensor, _, dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor, *_ = outputs
     deterministic = call.deterministic
@@ -837,6 +839,8 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
         cache_key = (*cache_key, "deterministic", _dprob_n_slots(n_weight, mma_tiler_mn, cluster_shape_mn, True))
     if call.generate_h:
         cache_key = (*cache_key, "h")
+    if not call.generate_d_col:
+        cache_key = (*cache_key, "no_d_col")
 
     # ---- Cache lookup or create + compile ----
     if cache_key in _cache_of_GroupedGemmDgluSm100Objects:
@@ -945,7 +949,19 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
 
 
 def dglu_block_scaled_outputs(
-    valid_m, n_out, l, d_dtype, sf_dtype, sf_vec_size, generate_dbias, dprob_tensor, device, current_stream, canonical=False, generate_h=False
+    valid_m,
+    n_out,
+    l,
+    d_dtype,
+    sf_dtype,
+    sf_vec_size,
+    generate_dbias,
+    dprob_tensor,
+    device,
+    current_stream,
+    canonical=False,
+    generate_h=False,
+    generate_d_col=True,
 ) -> TupleDict:
     import torch
 
@@ -956,6 +972,8 @@ def dglu_block_scaled_outputs(
         sfd_row_tensor = sfd_col_tensor = amax_tensor = dbias_tensor = None
         if sf_dtype is not None:
             sfd_row_tensor, sfd_col_tensor = block_scaled_sfd_tensors(valid_m, n_out, sf_dtype, sf_vec_size, device, canonical)
+            if not generate_d_col:
+                sfd_col_tensor = None
         if d_dtype in (torch.bfloat16, torch.float16):
             amax_tensor = torch.full((l, 2, 1), float("-inf"), dtype=torch.float32, device=device)
         if generate_dbias:
@@ -969,7 +987,7 @@ def dglu_block_scaled_outputs(
             )
         return TupleDict(
             d_row_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device),
-            d_col_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device),
+            d_col_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device) if generate_d_col else None,
             dprob_tensor=dprob_tensor,
             dbias_tensor=dbias_tensor,
             amax_tensor=amax_tensor,
@@ -995,6 +1013,7 @@ def dglu_block_scaled_run(api, valid_m, n_out, l, d_dtype, sf_dtype, generate_db
             call.current_stream,
             call.a_tensor.ndim == 2,
             call.generate_h,
+            call.generate_d_col,
         )
     dprob_slots = _dglu_dprob_slots(call, n_out // 2, valid_m) if call.deterministic else None
     api.execute(
@@ -1116,6 +1135,7 @@ def _normalize_dglu_call(
                 call.epilogue_op if call.epilogue_op not in (None, "none", "identity") else None,
             ),
             ("generate_h", call.generate_h or None),
+            ("generate_d_col", None if call.generate_d_col else False),
         ),
         block_scaled_dtype_pairs=_block_scaled_dtype_pairs(),
     )
@@ -1435,6 +1455,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     deterministic: bool = False,
     glu_layout: str = "interleaved_32",
     generate_h: bool = False,
+    generate_d_col: bool = True,
 ) -> TupleDict:
     """Dispatch grouped GEMM dGLU once from an immutable normalized call.
 
@@ -1445,6 +1466,8 @@ def grouped_gemm_dglu_wrapper_sm100(
     the natural-rank tensor convention advertised by ``supports_canonical_layouts``.
     ``generate_h=True`` (block-scaled MXFP8 dSwiGLU, SM100/103) also returns ``h_tensor`` and
     ``sfh_col_tensor``, the forward activation h column-quantized for the FC2 weight gradient.
+    ``generate_d_col=False`` (block-scaled MXFP8 D) skips the column-quantized D: ``d_col_tensor`` and
+    ``sfd_col_tensor`` are None and the other outputs are unchanged.
     """
     validate_glu_layout(glu_layout)
     if glu_layout == "gate_then_up":
@@ -1481,6 +1504,7 @@ def grouped_gemm_dglu_wrapper_sm100(
             ("deterministic", deterministic),
             ("b_dtype", b_dtype is not None),
             ("generate_h", generate_h),
+            ("generate_d_col", not generate_d_col),
         ):
             if rejected:
                 raise ValueError(f"{name} is unsupported for the JAX MXFP8 path")
@@ -1563,6 +1587,7 @@ def grouped_gemm_dglu_wrapper_sm100(
         os.getenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0",
         deterministic,
         *(("h",) if generate_h else ()),
+        *(("no_d_col",) if not generate_d_col else ()),
     )
     memo = _dglu_wrapper_memo.get(memo_key)
     if memo is not None and memo[0].backend is GroupedGemmBackend.BF16:
@@ -1647,6 +1672,7 @@ def grouped_gemm_dglu_wrapper_sm100(
         glu_layout=glu_layout,
         deterministic=deterministic and dprob_tensor is not None,  # without dprob there is nothing to make deterministic
         generate_h=generate_h,
+        generate_d_col=generate_d_col,
     )
     if memo is not None:
         return dglu_block_scaled_run(*memo, call)

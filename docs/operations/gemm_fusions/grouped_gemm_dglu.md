@@ -160,7 +160,8 @@ The wrapper return order is exactly `d_row_tensor`, `d_col_tensor`,
 `dprob_tensor`, `dbias_tensor`, `amax_tensor`, `sfd_row_tensor`,
 `sfd_col_tensor`. On BF16, `d_col_tensor`, `amax_tensor`, `sfd_row_tensor`, and
 `sfd_col_tensor` are `None`; `dbias_tensor` is `None` unless
-`generate_dbias=True`.
+`generate_dbias=True`. With `generate_d_col=False`, `d_col_tensor` and
+`sfd_col_tensor` are `None`.
 
 ### Optional recomputed activation for training
 
@@ -469,6 +470,13 @@ h, sfh_col = outputs["h_tensor"], outputs["sfh_col_tensor"]
 The MXFP8 dGLU kernels (SM100/SM103 and SM107) take `d_col=None` and
 `sfd_col_tensor=None`: D_col and SFD_col are not written, and the other outputs
 are unchanged. Giving only one of the two raises `ValueError`.
+
+- Class API: pass `sample_d_col=None` and `sample_sfd_col=None` at
+  construction and `d_col_tensor=None`, `sfd_col_tensor=None` at every
+  `execute()`. Other configurations raise `ValueError`.
+- Wrapper: `generate_d_col=False` returns `d_col_tensor` and `sfd_col_tensor`
+  as None. The default `generate_d_col=True` writes both.
+
 `cudnn.gemm.cutedsl.grouped.DGLU_OPTIONAL_SFD_COL` is `True` where the kernels
 support this; read it with `getattr(module, "DGLU_OPTIONAL_SFD_COL", False)`.
 
@@ -804,6 +812,8 @@ Providing both or neither raises `ValueError`.
   Default: `False`
 - `generate_h`: Also return the column-quantized activation h and its scales — see
   [Optional h output](#optional-h-output-mxfp8-dswiglu). Default: `False`
+- `generate_d_col`: Write the column-quantized D and its scales; `False` returns them as None — see
+  [Optional column-quantized D](#optional-column-quantized-d-mxfp8). Default: `True`
 
 ### Deterministic dprob
 
@@ -824,11 +834,11 @@ Qwen3-2.4T FC2 shapes (EP4 and EP8, 8192 tokens), the flag adds 8-10 us (0.4-1.6
 
 Returns a `TupleDict` (dictionary + tuple unpacking):
 - `d_row_tensor`: Row-quantized dGLU output
-- `d_col_tensor`: Column-quantized dGLU output
+- `d_col_tensor`: Column-quantized dGLU output (None with `generate_d_col=False`)
 - `dprob_tensor`: Gradient of prob
 - `amax_tensor`: Per-group amax (when `d_dtype` is bf16/fp16)
 - `sfd_row_tensor`: Row scale factors (when SFD enabled)
-- `sfd_col_tensor`: Column scale factors (when SFD enabled)
+- `sfd_col_tensor`: Column scale factors (when SFD enabled; None with `generate_d_col=False`)
 - `h_tensor`, `sfh_col_tensor`: The activation h and its column scales (only with `generate_h=True`)
 
 ---
