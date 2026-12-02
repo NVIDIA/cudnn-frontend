@@ -1112,15 +1112,20 @@ def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
 
     caps = _row_caps("sdpa_fwd_prefill_sm100_fp8")
     facts = _fp8_paged_d64_decode()
+
+    def packed(f):
+        return f.h_q // f.h_kv
+
     inside = (
         facts,
         replace(facts, device_cc=(10, 3)),
         replace(facts, has_sink=True, window_left=128, causal=True, bottom_right=True),
         replace(facts, h_q=8, h_kv=2, s_q=2, causal=True, bottom_right=True),
         replace(facts, h_q=16, h_kv=2),
+        replace(facts, h_q=8, h_kv=8),
     )
     for f in inside:
-        assert H._split_model_overrides(caps, f, 16) == H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
+        assert H._split_model_overrides(caps, f, 16, packed(f), 1) == H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
     outside = (
         replace(facts, d_qk=128, d_v=128),
         replace(facts, h_q=16, h_kv=2, s_q=2, causal=True, bottom_right=True),
@@ -1129,9 +1134,12 @@ def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
         replace(facts, has_paged_kv=False, page_size=0),
     )
     for f in outside:
-        assert H._split_model_overrides(caps, f, 16) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
+        assert H._split_model_overrides(caps, f, 16, packed(f), 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
+    # Inside the facts domain, an unpacked GQA candidate resolves to multi-Q and keeps the shared model.
+    for f in (facts, replace(facts, h_q=6, h_kv=2, s_q=2, causal=True, bottom_right=True)):
+        assert H._split_model_overrides(caps, f, 128, 1, 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
     sm107 = _row_caps("sdpa_fwd_prefill_sm107_fp8")
-    assert H._split_model_overrides(sm107, replace(facts, device_cc=(10, 7)), 16) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT
+    assert H._split_model_overrides(sm107, replace(facts, device_cc=(10, 7)), 16, 4, 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
@@ -1156,6 +1164,28 @@ def test_sm100_fp8_paged_swap_route_stays_in_its_split_domain(device_cc):
             for p in heuristics.recommend("A", facts, offered):
                 if p.engine_id == swap:
                     assert p.knobs.pack_gqa or h_q == h_kv, (h_q, h_kv, window, p.knobs)
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+def test_sm100_fp8_paged_swap_split_prices_only_swap_ab_plans(device_cc, monkeypatch):
+    """The swap-AB split constants reach only plans that resolve to the swap-AB body: perturbing them leaves every other
+    plan's split unchanged (an unpacked multi-Q plan on the same facts included) and moves a swap-AB plan's."""
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics as H
+
+    offered = next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids()
+    swap = offered["sdpa_fwd_sm100_d128_fp8_swap_ab"]
+    cells = [_fp8_paged_d64_decode(device_cc, h_q=6, h_kv=2, s_q=2, s_kv=16384, page=16, window=w) for w in (None, 128, 1024)]
+    cells.append(_fp8_paged_d64_decode(device_cc))
+
+    def plans():
+        return [[(p.engine_id, p.knobs) for p in H.recommend("A", f, offered)] for f in cells]
+
+    before = plans()
+    monkeypatch.setattr(H, "_SM100_FP8_D64_PAGED_SWAP_SPLIT", dict(H._SM100_FP8_D64_PAGED_SWAP_SPLIT, cta_cost=1000.0, min_tiles=64))
+    after = plans()
+    assert [[k for e, k in c if e != swap] for c in before] == [[k for e, k in c if e != swap] for c in after]
+    assert [k for e, k in before[-1] if e == swap] != [k for e, k in after[-1] if e == swap]
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])

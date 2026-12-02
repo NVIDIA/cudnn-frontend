@@ -2823,7 +2823,7 @@ def _sm100_fp8_window_unsplit(caps: Capabilities, facts, tile_m, tile_n, cga, pa
     )
 
 
-def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int]) -> dict:
+def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pack_g: int = 1, cga: Optional[int] = None) -> dict:
     """The constants choose_split_kv takes in place of the shared (SM100-fitted) ones, for the machines fitted on their own."""
     if caps.sm_lo == 120 and not (caps.is_fp8 or caps.is_mxfp8):
         return dict(min_tiles=_SM120_SPLIT_KV_MIN_TILES, combine_floor=_SM120_SPLIT_KV_COMBINE_FLOOR)
@@ -2831,7 +2831,7 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int]) -> 
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
     if _sm80_paged_decode_split(caps, facts):
         return dict(_SM80_PAGED_DECODE_SPLIT)
-    if _sm100_fp8_paged_d64_swap_split(caps, facts):
+    if _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga):
         return dict(_SM100_FP8_D64_PAGED_SWAP_SPLIT)
     if _sm90_decode_split(caps, facts):
         return dict(cta_cost=_SM90_SPLIT_KV_CTA_COST, combine_cost=_SM90_SPLIT_KV_COMBINE_COST, combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR)
@@ -2852,12 +2852,11 @@ def _sm80_paged_decode_split(caps: Capabilities, facts) -> bool:
     )
 
 
-def _sm100_fp8_paged_d64_swap_split(caps: Capabilities, facts) -> bool:
-    """The paged FP8 D64 decode domain select_sm100_small_fp8_geometry routes to the swap-AB tile (every live row in one
-    eight-column unit), whose split model counts its own light CTAs (_SM100_FP8_D64_PAGED_SWAP_SPLIT)."""
-    from .config_sm100 import supports_d64_fp8_swap_ab
-
-    return (
+def _sm100_fp8_paged_d64_swap_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
+    """A candidate (packing ``pack_g``, CGA ``cga``) that select_sm100_small_fp8_geometry resolves to the swap-AB tile on the
+    paged FP8 D64 decode route, every live row in one eight-column unit: its split model counts its own light CTAs
+    (_SM100_FP8_D64_PAGED_SWAP_SPLIT). The split is chosen before the body is resolved, so this asks the selector."""
+    if not (
         caps.is_fp8
         and caps.sm_lo == 100
         and facts.is_fp8
@@ -2866,10 +2865,12 @@ def _sm100_fp8_paged_d64_swap_split(caps: Capabilities, facts) -> bool:
         and (facts.d_qk, facts.d_v) == (64, 64)
         and facts.h_kv > 0
         and facts.s_q * (facts.h_q // facts.h_kv) <= 8
-        and supports_d64_fp8_swap_ab(
-            (64, 64), device_cc=facts.device_cc, paged=True, thd=False, batch_size=facts.b, s_q=facts.s_q, h_q=facts.h_q, h_kv=facts.h_kv, pack_gqa=True, cga=1
-        )
-    )
+    ):
+        return False
+    from .kernels.sm100.d128_fp8_swap_ab.contract import Geometry as SwapAB
+    from .kernels.sm100.small_fp8_contract import in_domain
+
+    return in_domain(facts) and isinstance(select_sm100_small_fp8_geometry(facts, SdpaFwdKnobs(pack_gqa=pack_g > 1, cga=cga)), SwapAB)
 
 
 def _sm80_chunk_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
@@ -2919,7 +2920,7 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
     if _sm100_f16(caps, facts) or sm120_f16:
         # SM120 kernels clip the KV loop to the window too: the whole cache split 4 ways ran 2x (study sm120_swa_split_20261117).
         kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)
-    elif _sm100_fp8_paged_d64_swap_split(caps, facts):
+    elif _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga):
         # The swap-AB tile splits the window-clipped range (_unit_bounds); its unit spans all S_q tokens.
         kv_tiles = _swa_kv_tiles(facts, token_span=facts.s_q, tile_n=tile_n or 128)
     if _sm100_f16(caps, facts) and physical:
@@ -2994,7 +2995,7 @@ def _split_points(
                 or (
                     facts.is_fp8
                     and (
-                        (facts.window_left is not None and not _sm100_fp8_paged_d64_swap_split(caps, facts))
+                        (facts.window_left is not None and not _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga))
                         or not supports_quantized_split_sink(
                             device_cc=facts.device_cc, pertensor=True, thd=facts.thd, d_shape=(facts.d_qk, facts.d_v), paged=facts.has_paged_kv
                         )
@@ -3133,7 +3134,7 @@ def _split_points(
             combine_rows=facts.s_q * facts.h_q * facts.b,
             ctas_per_tile=split_launch.ctas_per_tile,
             unsplit_launch=unsplit_launch,
-            **_split_model_overrides(caps, facts, tile_m),
+            **_split_model_overrides(caps, facts, tile_m, pack_g, cga),
             serial_combine=facts.s_q >= _SERIAL_COMBINE_MIN_SQ,
             serial_combine_cost=_SPLIT_KV_SERIAL_COMBINE_COST_QUANTIZED if (facts.is_fp8 or facts.is_mxfp8) else _SPLIT_KV_SERIAL_COMBINE_COST,
         )
@@ -3757,6 +3758,7 @@ def _knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
         pack_g=split_pack_g,
         unsplit_knobs=unsplit_leg,
     )
+    swap_priced = _sm100_fp8_paged_d64_swap_split(caps, facts, split_pack_g, split_leg.cga)
 
     def _resplit(knobs: SdpaFwdKnobs) -> SdpaFwdKnobs:
         # A runner's changed packing/tile/CGA is a different launch, not just
@@ -3764,8 +3766,9 @@ def _knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
         # unchanged until they have their own geometry validation.  On SM120 a
         # runner's packing or Q tile sets its unit count (unpacked: G x the
         # packed launch's; G = 6 at S_q = 31: two 128-row packed tiles, four of
-        # 64), so every runner takes the split of its own launch.
-        if not _sm100_f16(caps, facts) and caps.sm_lo != 120:
+        # 64), so every runner takes the split of its own launch. So does a runner whose baseline split was priced on
+        # the paged D64 FP8 swap-AB tile: an unpacked runner there resolves to multi-Q.
+        if not _sm100_f16(caps, facts) and caps.sm_lo != 120 and not swap_priced:
             return knobs
 
         def leg(split):
