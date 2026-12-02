@@ -684,7 +684,9 @@ On Hopper (cc 9.0) the note selects `sdpa_fwd_sm90_bi`, and the backend is not c
 depend only on its own Q, K, V and position: the same token computes the same bits in a training forward, a ragged or
 paged prefill, a chunked prefill and a decode step, whatever the batch around it, the plan's knobs or the SM count. The
 engine serves the three-warpgroup body's layouts (dense, THD, dense-Q and THD-Q paged K/V, sinks, windows, PackGQA) with a
-positive `attn_scale`, no additive bias and no split-KV. A graph it cannot serve raises `cudnnGraphNotSupportedError`
+positive `attn_scale` and no additive bias. For dense queries up to D256 the `KV_CHUNK_SPLIT` knob splits the KV range by
+absolute 512-key chunk for decode parallelism; split and fused plans store the same bits. A graph it cannot serve raises
+`cudnnGraphNotSupportedError`
 instead of running a non-invariant plan. The class and its proofs are described in
 [the SM90 support page](../../python/cudnn/sdpa/frost/support/sm90.md#batch-invariant-class) and
 [determinism](determinism.md#sm90-batch-invariant-sdpa-forward).
