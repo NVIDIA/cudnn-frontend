@@ -133,6 +133,7 @@ from cudnn.sdpa.fwd.engines import (
     launch_grid_mismatch,
     mismatch,
     pack_gqa_partial,
+    pack_gqa_requires_divisible,
     rubin_dense_d128_shared_leg,
     sm100_nonpaged_d128_thd_single_cta_leg,
     sm120_decode_tile,
@@ -2434,8 +2435,9 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
     tokens in 60 rows of a 64-row tile).
     THD prefill packs only on a flavor advertising token-unit worklists and
     packed-head Stats stores; the decode tile's ragged-Q leg remains separate.
-    cc 10.7 half packs dense D128 on the shared SM100 bodies (issue #1472), unsplit D64 on its
-    native tile (#2053) and dense d256 on the decode tile (below); its other nonpaged half graphs stay unpacked.
+    cc 10.7 half packs nonpaged graphs through each flavor's own admission: dense D128 on the shared SM100 bodies
+    (issue #1472), D64 on its native tile (#2053), D192 on the multi-Q body, D512 / D576 on the 2x2 body and d256
+    on the decode tile only (below).
     The row's per-flavor wiring (``pack_gqa_d_shapes``) is honoured here as
     ``mismatch()`` honours it: a packed proposal on a flavor the row keeps
     unpacked would only be declined there, and when the base leg is a split the
@@ -2470,25 +2472,18 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
     # The flavor the PACKED leg lands on, as mismatch() selects it: a dense-only small tile (Rubin d32 / d64) walks to d128.
     packed = SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga)
     packed_shape = _selected_d_shape(caps, facts, packed)
-    native_d64 = supports_native_d64_pack(packed_shape, device_cc=facts.device_cc, fp8=not half, paged=facts.has_paged_kv, split_kv=split_kv or 1, cga=cga)
     return (
         True in caps.pack_gqas
         and (caps.pack_gqa_d_shapes is None or packed_shape in caps.pack_gqa_d_shapes)
-        and not (
-            caps.sm_lo == 107
-            and half
-            and not facts.has_paged_kv
-            and not rubin_decode_tile
-            and not native_d64
-            and not rubin_dense_d128_shared_leg(caps, facts, packed)
-        )
         and not (caps.sm_lo == 107 and half and packed_shape == (256, 256) and not rubin_decode_tile and not rubin_paged_thd_d256)
         and not (facts.thd and not _thd_decode_leg(caps, facts) and (facts.d_qk, facts.d_v) not in caps.thd_pack_gqa_d_shapes)
         and not (facts.has_epilogue_gate and not rubin_decode_tile)
         and facts.h_q != facts.h_kv
         and (
             rubin_decode_tile
-            or pack_gqa_supported(facts.h_q, facts.h_kv, tile_m, partial=pack_gqa_partial(caps, facts), requires_divisible=caps.pack_gqa_requires_divisible)
+            or pack_gqa_supported(
+                facts.h_q, facts.h_kv, tile_m, partial=pack_gqa_partial(caps, facts), requires_divisible=_requires_divisible(caps, facts, packed)
+            )
         )
     )
 
@@ -2512,7 +2507,10 @@ def _pack_gqa_group(caps: Capabilities, facts, tile_m: Optional[int], packed: Op
     if not packed:
         return 1
     g = facts.h_q // facts.h_kv
-    p = pack_gqa_group_size(g, tile_m or 128, partial=pack_gqa_partial(caps, facts), requires_divisible=caps.pack_gqa_requires_divisible)
+    # The launched geometry: the owner's contract, not _requires_divisible's decode-only preference.
+    p = pack_gqa_group_size(
+        g, tile_m or 128, partial=pack_gqa_partial(caps, facts), requires_divisible=pack_gqa_requires_divisible(caps, facts, SdpaFwdKnobs(split_kv=split_kv))
+    )
     if p == 0 and _d256_decode_tile_selected(caps, facts, g, split_kv):
         return g
     return p
@@ -2541,6 +2539,20 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
         # cga2 2.8 ms against the packed set's 0.22 ms at b128 64/4 q 1 / 4 / 8 KV 2k (page 16 and 128), 184 vs 43 us at b24 mixed.
         and facts.h_q // facts.h_kv in ((2, 4, 8, 16) if _sm100_f16(caps, facts) and not facts.has_paged_kv else (4, 8, 16))
     )
+
+
+def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs] = None, tile_m: int = 128) -> bool:
+    """``pack_gqa_requires_divisible`` as the row prefers it. Where the Rubin policy row's owner packs a whole group that leaves
+    dead tail rows, the plan offers packing for such a group only on decode-shaped graphs, whose S_q tokens fit one cluster of
+    the selected body (``query_tile // G`` tokens per slab, as its grid counts them: decode / MTP / verify); on prefill it offers
+    packing only where the divisor form it was fitted with would. The launched group stays the owner's (:func:`_pack_gqa_group`)."""
+    if not caps.pack_gqa_requires_divisible or pack_gqa_requires_divisible(caps, facts, knobs):
+        return caps.pack_gqa_requires_divisible
+    g = facts.h_q // facts.h_kv if facts.h_kv else 0
+    if g <= 1 or tile_m % g == 0:
+        return False
+    body = select_sm107_half_geometry(facts, replace(knobs or SdpaFwdKnobs(), pack_gqa=True))
+    return facts.s_q > body.softmax_wgs * (body.query_tile // g) * body.cga
 
 
 def _sm90_one_wg_graph(caps: Capabilities, facts) -> bool:
@@ -2574,7 +2586,7 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         wins = _ceil_div(facts.s_q * g, tile_q) < _ceil_div(facts.s_q, tile_q) * g
     else:
         wins = _pack_gqa_wins(facts, tile_q)
-        if wins and not caps.pack_gqa_requires_divisible:
+        if wins and not _requires_divisible(caps, facts, SdpaFwdKnobs(cga=cga, split_kv=split_kv)):
             # When tile_q % G != 0 a packed tile holds tile_q // G tokens, its tail rows dead: packing wins only while it launches no
             # more Q tiles than the unpacked set (G per KV head here, since S_q < tile_q).  48/1 at S_q = 120 would
             # launch 60 two-token tiles against 48, 71/1 at S_q = 100 one-token tiles 100 against 71.  A group that
@@ -2898,20 +2910,21 @@ def _split_launch(caps: Capabilities, facts, tile_m, tile_n, cga, pack_g: int, *
         # The d64 f16 decode tile (api_dsl._d64_decode_tile): one 128-row Q tile
         # per CTA once S_q x packed heads fit it, in place of the 256-row prefill.
         rows = _D64_DECODE_TILE_ROWS
+    # Whole tokens per tile, counted per 128-row slab as the multi-Q grid counts them (CGA_TOKENS): the same count as
+    # ceil(S_q * pack_g / rows) when the group divides the slab, and the true one when it does not (G96 at 512 rows: 4).
+    tokens = rows // pack_g if rows <= 128 or 128 % pack_g == 0 else (rows // 128) * (128 // pack_g)
     kv_tiles = _ceil_div(facts.s_kv, tile_n or 128)
     ctas = cga or 1
     sm120_f16 = 120 <= caps.sm_lo and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
     if _sm100_f16(caps, facts) or sm120_f16:
         # SM120 kernels clip the KV loop to the window too: the whole cache split 4 ways ran 2x (study sm120_swa_split_20261117).
-        kv_tiles = _swa_kv_tiles(facts, token_span=rows // pack_g, tile_n=tile_n or 128)
+        kv_tiles = _swa_kv_tiles(facts, token_span=tokens, tile_n=tile_n or 128)
     elif _sm100_fp8_paged_d64_swap_split(caps, facts):
         # The swap-AB tile splits the window-clipped range (_unit_bounds); its unit spans all S_q tokens.
         kv_tiles = _swa_kv_tiles(facts, token_span=facts.s_q, tile_n=tile_n or 128)
     if _sm100_f16(caps, facts) and physical:
         ctas = cga_ctas(_selected_d_shape(caps, facts)[0], cga)
-    # Whole tokens per tile (rows // pack_g): the same count as ceil(S_q * pack_g / rows) when the group divides
-    # the tile, and the true one when it does not (SM120: tile_q % G != 0).
-    return _SplitKvLaunch(_ceil_div(facts.s_q, rows // pack_g), facts.h_q // pack_g, kv_tiles, ctas)
+    return _SplitKvLaunch(_ceil_div(facts.s_q, tokens), facts.h_q // pack_g, kv_tiles, ctas)
 
 
 def _split_points(

@@ -570,7 +570,6 @@ oBufferElems = CFG.TILE_M * CFG.TILE_O
 IS_QO_ALIAS = bool(CFG.QO_ALIAS)
 QO_SLAB_ELEMS = max(qBufferElems, oBufferElems)
 
-qTmaTransactionBytes = qBufferElems * CFG.BPE * CFG.CTA_MMA
 kTmaTransactionBytes = kBufferElems * CFG.BPE * CFG.CTA_MMA
 vTmaTransactionBytes = vBufferElems * CFG.BPE * CFG.CTA_MMA
 
@@ -581,6 +580,11 @@ HEADS_PER_TILE = CFG.PACK_G if CFG.PACK_GQA else 1
 TOKENS_PER_TILE = CFG.TILE_M // HEADS_PER_TILE
 PACKED_HEADS_PER_KV = CFG.QH_PER_KH // HEADS_PER_TILE if CFG.PACK_GQA else 1
 CGA_TILE_M = CFG.TILES_Q * CFG.TILE_M * CFG.CTA_MMA
+# A packed group that does not divide TILE_M leaves dead tail rows: the Q box
+# fills LIVE_Q_ROWS, the tail is zeroed once, and no per-row store reads it.
+LIVE_Q_ROWS = TOKENS_PER_TILE * HEADS_PER_TILE
+CGA_TOKENS = CFG.TILES_Q * TOKENS_PER_TILE * CFG.CTA_MMA
+qTmaTransactionBytes = LIVE_Q_ROWS * CFG.TILE_K * CFG.BPE * CFG.CTA_MMA
 # The THD scheduler below claims work from a device-bounded counter. Tell the
 # adapter to size its launch for resident workers, as for the other THD bodies.
 THD_PERSISTENT = True
@@ -1120,6 +1124,24 @@ def _kernel(
                 for bs in cutlass.range_constexpr(CFG.STAGES_BIAS):
                     bars.mb_bias_ring_full[bs].init()
                     bars.mb_bias_ring_empty[bs].init()
+
+    if cutlass.const_expr(LIVE_Q_ROWS < CFG.TILE_M):
+        zero4 = cutlass.Vector.from_elements(tuple(cutlass.Int32(0) for _ in range(4)), cutlass.Int32)
+        _tail_chunks = (CFG.TILE_M - LIVE_Q_ROWS) * (TMA_QK_GRANU_ELEMS * CFG.BPE // 16)
+        _n_chunks = CFG.TILES_Q * TMA_QK_ITERS * _tail_chunks
+        for it in cutlass.range_constexpr((_n_chunks + CFG.THREADS_PER_CTA - 1) // CFG.THREADS_PER_CTA):
+            chunk = cutlass.Int32(it * CFG.THREADS_PER_CTA) + tidx
+            if chunk < cutlass.Int32(_n_chunks):
+                sub = chunk // cutlass.Int32(_tail_chunks)
+                within = chunk % cutlass.Int32(_tail_chunks)
+                elem_off = (
+                    (sub // cutlass.Int32(TMA_QK_ITERS)) * cutlass.Int32(QO_SLAB_ELEMS if IS_QO_ALIAS else qBufferElems)
+                    + (sub % cutlass.Int32(TMA_QK_ITERS)) * cutlass.Int32(CFG.TILE_M * TMA_QK_GRANU_ELEMS)
+                    + cutlass.Int32(LIVE_Q_ROWS * TMA_QK_GRANU_ELEMS)
+                    + within * cutlass.Int32(16 // CFG.BPE)
+                )
+                Pointer(sQ_raw.subview(elem_off).data_ptr(), dtype=cutlass.Int32).store(zero4, alignment=16)
+        nvvm.fence_proxy("async.shared", space="cta")
 
     nvvm.fence_mbarrier_init()
     nvvm.barrier_cta_sync()
@@ -4013,6 +4035,9 @@ def _correction_warp_group(
             q_row_global = q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE) + cutlass.Int32(qs * TOKENS_PER_TILE) + row_in_tile // HEADS_PER_TILE
             # The dense-row store predicate: the OOB-row guard, AND each warp lane's liveness at TILE_M 64 (a dead lane aliases a live row).
             _row_store = ((q_row_global < seqlen_q) & lane_live) if _M64 else (q_row_global < seqlen_q)
+            if cutlass.const_expr(LIVE_Q_ROWS < CFG.TILE_M):
+                # A dead row's row // G names the next tile's first token: it must not store anything.
+                _row_store = _row_store & (row_in_tile < cutlass.Int32(LIVE_Q_ROWS))
             _kv_empty = bounds.right <= bounds.left
             # A row with no live key inside a live tile -- bottom-right rows above the diagonal, a left band
             # past the last key, a zero KV length -- read off the mask geometry: these kernels mask with a
@@ -4080,7 +4105,7 @@ def _correction_warp_group(
                         _cu_q_b = cutlass.Int32(_cu[n_batch + batch_idx])
                         _s_q_b = cutlass.Int32(_cu[n_batch + batch_idx + cutlass.Int32(1)]) - _cu_q_b
                         if cutlass.const_expr(lse_tensor is not None):
-                            if q_row_global < _s_q_b:
+                            if (q_row_global < _s_q_b) & (row_in_tile < cutlass.Int32(LIVE_Q_ROWS)):
                                 _stats_base = thd_port_origin(thd_origins, 4, batch_idx, _cu_q_b) if cutlass.const_expr(thd_origins is not None) else _cu_q_b
                                 lse_arr = cutlass.make_array_view(lse_tensor)
                                 # The packed ragged Stats buffer is written in the
@@ -4125,7 +4150,7 @@ def _correction_warp_group(
                             tmem_O_off,
                             inv_sum,
                             _kv_empty,
-                            q_row_global < seqlen_q,
+                            _row_store,
                             _partial_batch(batch_idx, split_idx, n_batch),
                             q_row_global,
                             row_head_idx,
@@ -4400,10 +4425,9 @@ def _host(
     bias_h_ext = cutlass.Int32(bias_extents[1]) if cutlass.const_expr(bias_tensor is not None) else None
     inv_scale_arg = inv_scale_softmax if cutlass.const_expr(_INF_MASK_ARM) else None
 
-    # Each cluster pair (CTA_MMA CTAs) collectively covers TILE_M*TILES_Q*CTA_MMA Q rows;
+    # Each cluster pair (CTA_MMA CTAs) collectively covers CGA_TOKENS Q tokens;
     # without the cluster-wide divisor cga2 over-launches and OOB clusters collide in GMEM.
-    rows_per_cluster = CFG.TILES_Q * CFG.TILE_M * CFG.CTA_MMA
-    q_clusters = (SQ * HEADS_PER_TILE + rows_per_cluster - 1) // rows_per_cluster
+    q_clusters = (SQ + CGA_TOKENS - 1) // CGA_TOKENS
     # The (n, n+1) pair item: a q TILE of TILE_M rows per CTA (both sub-tiles are rows of it), the CHUNK index on the grid's
     # batch axis (ceil(B / N_CHUNK) chunks; `n_batch` = that count for the scheduler, `n_rows_total` = B for the chunk clamp).
     grid_q_supers = q_clusters * CFG.CTA_MMA
@@ -4447,7 +4471,7 @@ def _host(
                 thd_lens_form,
                 cutlass.Int32(B),
                 cutlass.Int32(QH // HEADS_PER_TILE),
-                cutlass.Int32(CGA_TILE_M // HEADS_PER_TILE),
+                cutlass.Int32(CGA_TOKENS),
                 n_thd_units,
                 paged=PAGED_KV,
                 rank_by_kv=PAGED_KV and bool(CFG.BOTTOM_RIGHT) and (CFG.MASK_FLAGS & MASK_SWA) == 0,
@@ -4470,7 +4494,7 @@ def _host(
                 cutlass.Int32(QH // HEADS_PER_TILE),
                 cutlass.Int32(B),
                 cutlass.Int64(o_tensor.stride[1]),
-                cutlass.Int32(CGA_TILE_M // HEADS_PER_TILE),
+                cutlass.Int32(CGA_TOKENS),
                 n_thd_units,
                 not PAGED_KV,
                 rank_by_kv=PAGED_KV and bool(CFG.BOTTOM_RIGHT) and (CFG.MASK_FLAGS & MASK_SWA) == 0,
