@@ -52,6 +52,16 @@ def chunk_count(facts) -> int:
     return max(1, -(-s_kv // CHUNK_KEYS))
 
 
+def _thd_pack_builds(facts) -> bool:
+    """Whether the build admits THD PackGQA on this class's fused one-CTA single-Q body: only the paged D128 prefill form
+    (api_dsl's THD PackGQA check; the body's D64 form packs THD only under a split, which THD never takes here)."""
+    from cudnn.sdpa.fwd.config_sm100 import supports_paged_prefill_cga1
+
+    return supports_paged_prefill_cga1(
+        (facts.d_qk, facts.d_v), device_cc=facts.device_cc, fp8=False, thd=True, paged=facts.has_paged_kv, split_kv=1, max_q=facts.s_q
+    )
+
+
 def in_domain(facts):
     return (
         facts.batch_invariant
@@ -78,6 +88,8 @@ def mismatch(facts, knobs):
             return "the batch-invariant class is the 128 x 128 tile"
         if knobs.cga not in (None, 1):
             return "the batch-invariant class runs one-CTA clusters"
+        if knobs.pack_gqa and facts.thd and not _thd_pack_builds(facts):
+            return "THD PackGQA on the fused single-Q body needs paged D128 with S_q > 1 on SM100"
         if knobs.kv_chunk_split:
             if facts.thd:
                 return "KV_CHUNK_SPLIT serves dense or padded queries"
