@@ -2556,11 +2556,14 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
     if g <= 1 or tile_m % g == 0:
         return False
     if caps.sm_lo != 107:
-        # The SM100 FP8 bodies leave the choice to the packed-win test on the D128 flavor (the measured one), except where the
-        # split model would split a windowed packed launch: it counts the whole cache, not the window the kernel walks.
+        # The SM100 FP8 bodies leave the choice to the packed-win test on the D128 flavor (the measured one) for decode-shaped
+        # graphs (S_q tokens within one cluster's packed rows), except where the split model would split a windowed packed
+        # launch: it counts the whole cache, not the window the kernel walks.
         from .kernels.sm100.fp8_flavor_contract import padded_shape
 
-        return padded_shape(facts) != (128, 128) or _sm100_fp8_window_split_pack(caps, facts, knobs.cga if knobs else None)
+        if padded_shape(facts) != (128, 128) or facts.s_q > (tile_m // g) * ((knobs.cga if knobs else None) or 1):
+            return True
+        return _sm100_fp8_window_split_pack(caps, facts, knobs.cga if knobs else None)
     body = select_sm107_half_geometry(facts, replace(knobs or SdpaFwdKnobs(), pack_gqa=True))
     return facts.s_q > body.softmax_wgs * (body.query_tile // g) * body.cga
 
