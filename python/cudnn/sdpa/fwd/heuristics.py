@@ -295,10 +295,14 @@ _SM80_PAGED_DECODE_MAX_S_Q = 8
 # With no per-wave combine term, the floor prices every partial. Fitted on a forced split ladder (study sm90_decode_split_cal_20261123,
 # two timing passes): regret 1.080 -> 1.052 on 157 train cells and 1.099 -> 1.073 on 64 holdout cells, no changed cell past 1.027 /
 # 0.946 of today's choice. Windowed graphs keep the shared constants (sm90_window_split_model_20261123 found none that fit).
+# Paged MLA (576, 512) takes the same constants (study sm90_mla_decode_20261201).
 _SM90_SPLIT_KV_CTA_COST = 16.0
 _SM90_SPLIT_KV_COMBINE_COST = 0.0
 _SM90_SPLIT_KV_COMBINE_FLOOR = 0.2
-_SM90_DECODE_SPLIT_D_SHAPES = frozenset({(128, 128), (192, 128), (192, 192), (256, 256)})
+_SM90_DECODE_SPLIT_D_SHAPES = frozenset({(128, 128), (192, 128), (192, 192), (256, 256), (576, 512)})
+# SM90 split partials (B * H_Q * S_q * split rows of D_V) at 2^32 elements or more fault with an illegal address; the planner keeps
+# its split below that until the kernel fix lands.
+_SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT = 2**32
 # SM80 half d256 decode on the short-d256 tile (64-row Q tile, 32-key KV tiles), paged at S_q <= 16 and dense single-row: the wave
 # model mis-splits it in both directions, so it takes a direct rule (_sm80_d256_decode_split_choice): the largest power-of-two split
 # that keeps >= 8 KV tiles per split and <= 16 waves of CTAs. Dense S_q 2-16 keeps the shared model: its S_q 16 cells conflict with
@@ -3094,6 +3098,8 @@ def _split_points(
         # KV) is unmeasured and timed slower on an SM100 board, so keep the
         # fitted answer there.
         split = min(split, _choose(physical=False))
+    while caps.sm_lo == 90 and split > 1 and facts.b * facts.h_q * facts.s_q * split * facts.d_v >= _SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT:
+        split //= 2
     if ragged_decode:
         # No unsplit runner-up: the ragged final rows exist only through the combine.
         return [max(split, 2)]
@@ -4161,6 +4167,34 @@ def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     return bool(getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False))
 
 
+def _recommend_batch_invariant(kind, facts, offered):
+    """Plans of the batch-invariant rows, which alone serve a BATCH_INVARIANT graph.
+
+    The class fixes every rounded operation, so each set below computes the same bits: only the placements vary --
+    PackGQA (row-local) and the scheduler order. Short GQA queries lead packed, longer ones unpacked; a causal dense
+    graph leads with its load-balancing order.
+    """
+    from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
+
+    out = []
+    for spec in ENGINE_SPECS:
+        engine_id = offered.get(spec.name)
+        if engine_id is None or not spec.capabilities.batch_invariant or mismatch(spec.capabilities, facts) is not None:
+            continue
+        packs = [False]
+        if facts.h_q > facts.h_kv and not (facts.thd and not facts.has_paged_kv):
+            packs = [True, False] if facts.s_q < 64 else [False, True]
+        scheds = [SCHED_NATURAL]
+        if not facts.thd and (facts.causal or facts.right_band_widening):
+            scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
+        for pack in packs:
+            for sched in scheds:
+                knobs = SdpaFwdKnobs(sched_policy=sched, tile_m=64, tile_n=64, cga=1, pack_gqa=pack, split_kv=1)
+                if mismatch(spec.capabilities, facts, knobs) is None:
+                    out.append(PlanConfig(engine_id, knobs))
+    return out if kind == "A" else out[:1]
+
+
 def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, policy=None):
     """Retain the existing candidate budget/order, naming each actual body.
 
@@ -4241,6 +4275,8 @@ def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
 
     from .kernels.sm107 import shared_half_contract as sm107_half
 
+    if facts.batch_invariant:
+        return _recommend_batch_invariant(kind, facts, offered)
     if sm107_half.in_domain(facts):
         return _recommend_sm100_implementation(kind, facts, offered, select_sm107_half_geometry, policy=sm100_legacy_policy_spec(sm107_half.LEGACY_ROW))
     if sm107_wide_half.in_domain(facts):
@@ -4379,7 +4415,8 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     everywhere. Recovered bias candidates trail every backend mode by default.
     An empty proposal list stays empty — nothing to place."""
     ours = recommend(kind, facts, offered)
-    if not ours:
+    if not ours or facts.batch_invariant:
+        # A BATCH_INVARIANT graph has no backend competitor to place against.
         return ours
     from cudnn.engines.heuristics import BACKEND, LAST_RESORT
     from cudnn.engines.manifest import opt_in_engines_enabled
