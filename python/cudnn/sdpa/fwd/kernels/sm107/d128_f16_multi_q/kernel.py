@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """
-DSL prefill SDPA kernel — classic half pipeline, D32/D64/D128 and paged D192/V128, SM107.
+DSL prefill SDPA kernel — classic half pipeline, D32/D64/D128, SM107.
 
 The native pipeline uses two Q slabs and softmax warpgroups, four correction
 warps, and the persistent scheduler. D128 at CGA2 keeps four KV stages
@@ -18,15 +18,13 @@ the coordinates fold to the unpacked case. THD uses device length metadata
 and per-sequence output descriptors, including changed lengths under replay.
 
 The 32- and 64-wide tiles below run four KV stages at CGA1. D64 also
-serves native packing. Paged D192/V128 uses two KV stages at CGA2; its
-240 KiB of operand buffers stay inside the version-0 descriptor window.
+serves native packing.
 
-**Head-dim tile flavors (``TemplateParams.d_flavor`` in {32, 64, 128, 192}).**  One
-body, four ``Cfg`` geometries: ``make_cfg_d32`` / ``make_cfg_d64`` /
-``make_cfg_d128`` use equal K/O widths; ``make_cfg_d192_paged`` uses K=192,
-O=128. The factories set the widths and everything coupled to them -- the
+**Head-dim tile flavors (``TemplateParams.d_flavor`` in {32, 64, 128}).**  One
+body, three ``Cfg`` geometries: ``make_cfg_d32`` / ``make_cfg_d64`` /
+``make_cfg_d128`` use equal K/O widths. The factories set the widths and everything coupled to them -- the
 Q/K/V/O TMA boxes and swizzle atoms (64-byte rows at TILE_K = 32), the BMM1
-k-step count (``TILE_K / 16``: 2 / 4 / 8 / 12), BMM2's N, the O slab and the TMEM O
+k-step count (``TILE_K / 16``: 2 / 4 / 8), BMM2's N, the O slab and the TMEM O
 slot width (``config_sm107.d128_family_tmem_layout``: S 0 / 128, P in the S
 tails, O at 256 + qs * TILE_O, STATS at the top).  Any head dim D <= TILE_K
 with D % 8 == 0 rides the width: the TMA descriptors carry the TRUE extents
@@ -77,7 +75,7 @@ from dataclasses import dataclass, replace
 # `import` usable as a standalone driver.
 from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.config_sm107 import d128_family_tmem_layout
-from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q.config import make_cfg_d32, make_cfg_d64, make_cfg_d128, make_cfg_d192_paged
+from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q.config import make_cfg_d32, make_cfg_d64, make_cfg_d128
 
 TEMPLATE_NAME = "prefill_d128_f16"
 from cudnn.sdpa.fwd.config_sm107 import KV_MASK_BOOL_WORD, KV_MASK_ADDITIVE_16, KV_MASK_ADDITIVE_F32
@@ -93,10 +91,8 @@ from cudnn.sdpa.fwd.config_sm107 import (
 from cudnn.sdpa.fwd.config_sm107 import BIAS_MAX_HW_UPPER_BOUND
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
-# The record selects equal-width D32/D64/D128 or paged D192/V128. The latter
-# has its own factory so the nonpaged D192 body cannot admit page-pool records.
 # A plain import retains the default D128 geometry.
-_MAKE_CFG = {32: make_cfg_d32, 64: make_cfg_d64, 128: make_cfg_d128, 192: make_cfg_d192_paged}
+_MAKE_CFG = {32: make_cfg_d32, 64: make_cfg_d64, 128: make_cfg_d128}
 if PARAMS.d_flavor not in _MAKE_CFG:
     raise ValueError(f"prefill_d128_f16_sm107: d_flavor must be one of {sorted(_MAKE_CFG)}; got {PARAMS.d_flavor}")
 CFG, _TMA = _MAKE_CFG[PARAMS.d_flavor](PARAMS)
@@ -235,7 +231,7 @@ from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
 from cudnn.frost.tile_dsl.mma import desc_opaque, mma_ss, mma_ts, mma_ts_step
 from cudnn.sdpa.fwd.kernels.thd_origins import build_thd_origins, origin_tensors, origin_tma_slice
 from cudnn.frost.tile_dsl.thd import exit_if_dead_thd_cluster, thd_port_origin
-from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_tile, tma_store_commit, tma_store_wait, tma_tensormap_acquire
+from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_load_paged_tile, tma_store_tile, tma_store_commit, tma_store_wait, tma_tensormap_acquire
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
@@ -1503,64 +1499,6 @@ def _bias_ring_fill(sBias, tma_bias, bars, bias_ring_state, kv_tile, q_row, bias
 
 
 @cute.jit
-def _paged_load_tile(
-    smem_tile,
-    tma,
-    block_table_tensor,
-    batch_idx,
-    kv_head_idx,
-    n_pages_b,
-    kv_tile,
-    row_off,
-    d_coord,
-    mbar,
-    tma_mcast_mask,
-    box_rows: cutlass.Constexpr[int],
-    n_boxes: cutlass.Constexpr[int],
-    granu_elems: cutlass.Constexpr[int],
-    copy_cta_group: cutlass.Constexpr[int] = CFG.CTA_MMA,
-):
-    """Issue one paged K or V tile as ``n_boxes`` row boxes through the block table.
-
-    Box ``j`` covers sequence rows ``[kv_tile*TILE_N + row_off + j*box_rows, +box_rows)``
-    and lands at that row offset in SMEM (``shifted`` keeps the D-subtile
-    iteration of ``tma_load_tile`` intact; 128 B swizzle repeats every 8 rows
-    and box_rows is a multiple of 8, so stacked boxes equal one tall box).  A
-    box whose page slot is at or past this batch's live page count gets page
-    ``-1``: TMA-OOB, zero-filled, bytes still credited to ``mbar``.  The block
-    table read itself is clamped into the live range so it never leaves the
-    row, whatever the caller left in the padding slots.
-    """
-    bt = cutlass.make_array_view(block_table_tensor)
-    last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
-    if cutlass.const_expr(n_boxes > 1):
-        # Read adjacent page-table entries with one coalesced warp load.
-        # Extra lanes repeat the last box; all table accesses retain the
-        # live-page clamp. Each original TMA receives its page via shfl.
-        lane_box = cute.math.min((cute.arch.thread_idx()[0] % cutlass.Int32(32)), cutlass.Int32(n_boxes - 1))
-        lane_row = kv_tile * cutlass.Int32(CFG.TILE_N) + row_off + lane_box * cutlass.Int32(box_rows)
-        lane_slot = lane_row // cutlass.Int32(PAGE_SIZE)
-        lane_page = cutlass.Int32(bt[batch_idx, cute.math.min(lane_slot, last_live)])
-    for j in cutlass.range_constexpr(n_boxes):
-        g = kv_tile * cutlass.Int32(CFG.TILE_N) + row_off + cutlass.Int32(j * box_rows)
-        slot = g // cutlass.Int32(PAGE_SIZE)
-        row_in_page = g % cutlass.Int32(PAGE_SIZE)
-        if cutlass.const_expr(n_boxes > 1):
-            page_live = cute.arch.shuffle_sync(lane_page, j)
-        else:
-            page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
-        page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
-        tma_load_tile(
-            smem_tile.shifted(j * box_rows * granu_elems),
-            tma(d_coord, kv_head_idx, row_in_page, page),
-            mbar,
-            cta_group=copy_cta_group,
-            mcast_mask=tma_mcast_mask,
-        )
-
-
-@cute.jit
 def _mixed_fp8_load_tile(
     dst,
     raw,
@@ -1594,7 +1532,7 @@ def _mixed_fp8_load_tile(
     src = replace(dst, base=raw)
     copy_bar.arrive(n_bytes=dst.elems_per_stage, pred=nvvm.elect_sync())
     if cutlass.const_expr(PAGED_KV):
-        _paged_load_tile(
+        tma_load_paged_tile(
             src,
             tma,
             block_table,
@@ -1606,10 +1544,12 @@ def _mixed_fp8_load_tile(
             d_coord,
             copy_bar.smem_ptr,
             None,
+            CFG.TILE_N,
+            PAGE_SIZE,
             box_rows,
             n_boxes,
             granu_elems,
-            copy_cta_group=1,
+            1,
         )
     else:
         # THD maps were acquired by this loader at their immutable lifetime
@@ -1829,7 +1769,7 @@ def _tmaldg_warp_group(
                 else:
                     bars.mb_k_full[kv_state.idx].arrive(n_bytes=kTmaTransactionBytes, pred=nvvm.elect_sync())
                 if cutlass.const_expr(PAGED_KV):
-                    _paged_load_tile(
+                    tma_load_paged_tile(
                         sK[kv_state.idx],
                         tma_k,
                         block_table_tensor,
@@ -1841,9 +1781,12 @@ def _tmaldg_warp_group(
                         cutlass.Int32(0),
                         bars.mb_k_full[kv_state.idx].smem_ptr,
                         tma_mcast_mask,
+                        CFG.TILE_N,
+                        PAGE_SIZE,
                         K_BOX_ROWS,
                         K_BOXES,
                         TMA_QK_GRANU_ELEMS,
+                        CFG.CTA_MMA,
                     )
                 else:
                     tma_load_tile(
@@ -1919,7 +1862,7 @@ def _tmaldg_warp_group(
                 else:
                     bars.mb_v_full[kv_state.idx].arrive(n_bytes=vTmaTransactionBytes, pred=nvvm.elect_sync())
                 if cutlass.const_expr(PAGED_KV):
-                    _paged_load_tile(
+                    tma_load_paged_tile(
                         sV[kv_state.idx],
                         tma_v,
                         block_table_v_tensor,
@@ -1931,9 +1874,12 @@ def _tmaldg_warp_group(
                         V_COL_OFFSET_PEER,
                         bars.mb_v_full[kv_state.idx].smem_ptr,
                         tma_mcast_mask,
+                        CFG.TILE_N,
+                        PAGE_SIZE,
                         V_BOX_ROWS,
                         V_BOXES,
                         TMA_VO_GRANU_ELEMS,
+                        CFG.CTA_MMA,
                     )
                 else:
                     tma_load_tile(
@@ -1991,7 +1937,7 @@ def _tmaldg_warp_group(
                     else:
                         bars.mb_k_full[kv_state.idx].arrive(n_bytes=kTmaTransactionBytes, pred=nvvm.elect_sync())
                     if cutlass.const_expr(PAGED_KV):
-                        _paged_load_tile(
+                        tma_load_paged_tile(
                             sK[kv_state.idx],
                             tma_k,
                             block_table_tensor,
@@ -2003,9 +1949,12 @@ def _tmaldg_warp_group(
                             cutlass.Int32(0),
                             bars.mb_k_full[kv_state.idx].smem_ptr,
                             tma_mcast_mask,
+                            CFG.TILE_N,
+                            PAGE_SIZE,
                             K_BOX_ROWS,
                             K_BOXES,
                             TMA_QK_GRANU_ELEMS,
+                            CFG.CTA_MMA,
                         )
                     else:
                         tma_load_tile(
@@ -2059,7 +2008,7 @@ def _tmaldg_warp_group(
                     else:
                         bars.mb_v_full[kv_state.idx].arrive(n_bytes=vTmaTransactionBytes, pred=nvvm.elect_sync())
                     if cutlass.const_expr(PAGED_KV):
-                        _paged_load_tile(
+                        tma_load_paged_tile(
                             sV[kv_state.idx],
                             tma_v,
                             block_table_v_tensor,
@@ -2071,9 +2020,12 @@ def _tmaldg_warp_group(
                             V_COL_OFFSET_PEER,
                             bars.mb_v_full[kv_state.idx].smem_ptr,
                             tma_mcast_mask,
+                            CFG.TILE_N,
+                            PAGE_SIZE,
                             V_BOX_ROWS,
                             V_BOXES,
                             TMA_VO_GRANU_ELEMS,
+                            CFG.CTA_MMA,
                         )
                     else:
                         tma_load_tile(

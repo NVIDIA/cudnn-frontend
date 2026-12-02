@@ -215,6 +215,7 @@ def _run(
     d=None,
     dv=None,
     pin=True,
+    first=None,
     **sdpa_kwargs,
 ):
     """Quantize random operands, build the graph, pin the engine (``pin=False``: take the default walk), execute,
@@ -279,6 +280,8 @@ def _run(
         sdpa_kwargs["use_causal_mask"] = True
     g, t, (dq_t, dk_t, dv_t, *_amax) = _build_graph(b, hq, hkv, sq, skv, d, dv=dv, out_dt=out_dt, scale=None if omit_scale else scale, **sdpa_kwargs)
     g.create_execution_plans([cudnn.heur_mode.A])
+    if first is not None:
+        assert _plan_index(g, first) == 0, g.get_plan_name_at_index(0)
     if pin:
         idx = _plan_index(g)
         assert idx is not None, f"{_ENGINE} not offered; plans = {[g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]}"
@@ -577,6 +580,20 @@ def test_causal_gqa_d192x128():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("d,hq,hkv,left", [(128, 8, 2, None), (64, 4, 2, 127)], ids=["d128-gqa-causal", "d64-window"])
+def test_default_walk_replays_bitwise(monkeypatch, d, hq, hkv, left):
+    """With the FROST opt-in unset, the default walk runs these graphs on the pair (heuristics._sm100_quantized_leads);
+    dQ / dK / dV must replay bitwise."""
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    kw = {} if left is None else dict(left_bound=left)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        _run(d=d, hq=hq, hkv=hkv, sq=1024, skv=1024, causal=True, pin=False, first=_ENGINE, repeat_outputs=8, **kw)
+    stream.synchronize()
+
+
+@pytest.mark.L0
 def test_causal_empty_kv_tiles_d192x128():
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -839,6 +856,7 @@ class TestD512Mxfp8Backward:
     test_graph_numerics = staticmethod(d512_mx_checks.test_graph_numerics)
     test_declines_unsupported = staticmethod(d512_mx_checks.test_declines_unsupported)
     test_replay_batch_and_golden = staticmethod(d512_mx_checks.test_replay_batch_and_golden)
+    test_default_planning_serves_d512 = staticmethod(d512_mx_checks.test_default_planning_serves_d512)
 
 
 @pytest.mark.L0

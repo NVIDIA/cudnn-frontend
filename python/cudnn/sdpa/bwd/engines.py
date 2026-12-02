@@ -1789,9 +1789,9 @@ def _sm107_spec() -> EngineSpec:
     standalone surface (``seq_kv_lens_present=True`` + ``execute(seq_kv_lens=)``,
     ``api_dsl_sm107`` module doc; the quantized rows serve the same surface) -- sink /
     dSink, bias / dBias, right-band widening, decode shapes,
-    ``dense_flex`` layouts, and ``deterministic`` -- the chain has no atomics and a two-run
-    bitwise test exists, but the claim waits on the bring-up sweep (plan Q4).  The bf16
-    d256 graph has a native backend competitor (engine 17, which forces its own
+    ``dense_flex`` layouts, and ``deterministic`` THD graphs.  Dense graphs are ``deterministic``:
+    the chain has no atomics, and replay, batch-reorder and neighbor-isolation tests cover both
+    bodies.  The bf16 d256 graph has a native backend competitor (engine 17, which forces its own
     deterministic flag): pin the engine when validating or measuring this row.
 
     A prepared launch: ``compile()`` builds one pointer-host artifact for the whole
@@ -1801,7 +1801,7 @@ def _sm107_spec() -> EngineSpec:
     return EngineSpec(
         name="sdpa_bwd_sm107",
         capabilities=Capabilities(
-            declaration_check=_sm107_chunk_launch_mismatch,
+            declaration_check=_sm107_half_mismatch,
             select_implementation=_sm107_d256_half.select_implementation,
             delegated=frozenset({_sm107_d256_half.NATIVE, _sm107_d256_half.TWO_BY_TWO}),
             zero_scale=True,
@@ -1825,6 +1825,7 @@ def _sm107_spec() -> EngineSpec:
             thd_declared_totals=True,
             decode=False,  # prefill bodies: a 128-row q tile per iteration
             layouts=frozenset({"bshd"}),
+            deterministic=True,  # dense only: _sm107_half_mismatch declines a deterministic THD graph
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM107),
     )
@@ -2169,6 +2170,12 @@ def _sm107_chunk_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optiona
     return launch_error(facts.b, group, thd=facts.thd, batch_chunking=not quantized, allow_subgroups=subgroups)
 
 
+def _sm107_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    if facts.deterministic and facts.thd:
+        return "the Rubin D256 half bodies serve use_deterministic_algorithm on dense graphs only"
+    return _sm107_chunk_launch_mismatch(facts, version)
+
+
 def _native_d256_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     return _native_d256_head_mismatch(facts, version) or _sm107_chunk_launch_mismatch(facts, version)
 
@@ -2382,7 +2389,7 @@ def _sm100_d128_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Opt
         if facts.h_kv <= 0 or facts.h_q % facts.h_kv:
             return "d128 deterministic grouped backward requires an integral head ratio"
         if tuple(facts.device_cc) not in PAIR_CCS:
-            return "d128 deterministic grouped backward requires SM100 or SM103 (cc 10.0 / 10.3)"
+            return f"d128 deterministic grouped backward requires cc in {PAIR_CCS}"
         match = re.match(r"^(\d+)\.(\d+)\.(\d+)", version[1]) if version and version[0] == "nvidia-cutlass-dsl" else None
         if match is None or tuple(map(int, match.groups())) < (4, 8, 0):
             return f"d128 deterministic grouped backward requires nvidia-cutlass-dsl >= 4.8.0; found {version}"
@@ -2570,7 +2577,7 @@ def _sm100_d128_pair_spec() -> EngineSpec:
         _sm100_d128_spec(),
         PAIR_OWNER,
         partial(lower_dsl_bwd, api_type=_SM100_D128_PAIR),
-        sm_hi=103,
+        sm_hi=107,
         sm_extra=frozenset(),
         thd=False,
         thd_declared_totals=False,
@@ -2661,11 +2668,12 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
 
 
 def _sm100_d128_fp8_pair_spec() -> EngineSpec:
-    """The D128 FP8 row's unwindowed D128 graphs on the FP8 dK/dV + dQ pair."""
+    """The D128 FP8 row's unwindowed D128 graphs on the FP8 dK/dV + dQ pair, also on cc 10.7 (the pair compiles per device;
+    the row's accumulation body stays SM100 / SM103)."""
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), d=frozenset({128}))
+    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), d=frozenset({128}), sm_hi=_RUBIN[1])
 
 
 def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:
@@ -2766,17 +2774,21 @@ def _sm100_d192_fp8_spec() -> EngineSpec:
 
 def _d512_quantized_declaration_mismatch(facts, version):
     from .d128_contract import validate_accumulation_scale, validate_dense_bounds
-    from .d512_fp8_contract import environment_error, launch_error
+    from .d512_fp8_contract import environment_error, fp8_format_error, launch_error
 
     error = environment_error(facts.device_cc, version)
     if error is not None:
         return error
+    if not facts.is_mxfp8:
+        error = fp8_format_error(facts.device_cc, facts.d_qk, cudnn.data_type.FP8_E5M2 in (facts.dtype, facts.dtype_o))
+        if error is not None:
+            return error
     try:
         validate_dense_bounds(facts.b, facts.h_q, facts.s_q, facts.s_kv, facts.window_left)
-        validate_accumulation_scale(512**-0.5 if facts.scale is None else facts.scale)
+        validate_accumulation_scale(facts.d_qk**-0.5 if facts.scale is None else facts.scale)
     except ValueError as error:
         return str(error)
-    return launch_error(facts.b, facts.h_q, facts.h_kv, facts.s_q, facts.s_kv)
+    return launch_error(facts.b, facts.h_q, facts.h_kv, facts.s_q, facts.s_kv, facts.d_qk)
 
 
 def _d512_fp8_spec() -> EngineSpec:
@@ -2789,11 +2801,11 @@ def _d512_fp8_spec() -> EngineSpec:
             implementation=contract.NAME,
             sm_lo=100,
             sm_hi=107,
-            d=frozenset({512}),
+            d=frozenset({256, 512}),
             declaration_check=_d512_quantized_declaration_mismatch,
-            dtypes=frozenset({cudnn.data_type.FP8_E4M3}),
+            dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
             is_fp8=True,
-            out_dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
+            out_dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
             amax_dgrad=True,
             causal=True,
             swa=True,

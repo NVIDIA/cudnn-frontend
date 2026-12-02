@@ -27,6 +27,7 @@ cudnn.DeviceInfo.shared_memory_per_block_optin
 cudnn.DeviceInfo.shared_memory_per_multiprocessor
 cudnn.DeviceInfo.sm_count
 cudnn.DeviceInfo.sm_version
+cudnn.DeviceInfo.total_memory
 cudnn.DiscreteGroupedGemmDswigluSm100
 cudnn.DiscreteGroupedGemmSwigluSm100
 cudnn.EngramGateSavedBackward
@@ -521,6 +522,8 @@ cudnn.experimental.ops.layer_norm
 cudnn.experimental.ops.moe_grouped_matmul
 cudnn.experimental.ops.rms_norm
 cudnn.experimental.ops.swiglu_mlp
+cudnn.fft_causal_conv1d_backward
+cudnn.fft_causal_conv1d_forward
 cudnn.fla
 cudnn.fla.accelerate_fla
 cudnn.fla.is_accelerated
@@ -980,6 +983,7 @@ cudnn.gnn.CscGraph.num_dst_nodes
 cudnn.gnn.CscGraph.num_edges
 cudnn.gnn.CscGraph.num_indices
 cudnn.gnn.CscGraph.with_reverse_csc
+cudnn.gnn.agg_hg_basis_post
 cudnn.gnn.agg_simple
 cudnn.gnn.mha_gat
 cudnn.gnn.mha_gat_v2
@@ -994,6 +998,8 @@ cudnn.gnn_activation_op.SIGMOID
 cudnn.gnn_activation_op.TANH
 cudnn.gnn_activation_op.name
 cudnn.gnn_activation_op.value
+cudnn.gnn_agg_hg_basis_post_backward
+cudnn.gnn_agg_hg_basis_post_forward
 cudnn.gnn_agg_op
 cudnn.gnn_agg_op.MAX
 cudnn.gnn_agg_op.MEAN
@@ -1159,6 +1165,9 @@ cudnn.linear_attention.ops.kimi_delta_attention_summary_bwd
 cudnn.linear_attention.ops.mamba2
 cudnn.linear_attention.ops.mamba2_summary
 cudnn.linear_attention.ops.mamba2_summary_bwd
+cudnn.long_fft_causal_conv1d_backward
+cudnn.long_fft_causal_conv1d_forward
+cudnn.long_fft_causal_conv1d_get_buffer_sizes
 cudnn.mhc_projection_backward
 cudnn.moe_ep
 cudnn.moe_ep.BlockScaledTensor
@@ -1667,6 +1676,8 @@ cudnn.ops.dsa_sparse_workspace_size
 cudnn.ops.fft_causal_conv1d
 cudnn.ops.gated_rmsnorm_backward
 cudnn.ops.gated_rmsnorm_forward
+cudnn.ops.gemm_glu_forward
+cudnn.ops.gemm_glu_forward_jax
 cudnn.ops.gqa_attention_backward
 cudnn.ops.gqa_attention_forward
 cudnn.ops.gqa_attention_workspace_size
@@ -1700,6 +1711,8 @@ cudnn.ops.mhc.pre_mix_backward_jax
 cudnn.ops.mhc.pre_mix_forward
 cudnn.ops.mhc.pre_mix_forward_jax
 cudnn.ops.mhc.workspace_size
+cudnn.ops.mxfp4_quantize_forward
+cudnn.ops.mxfp8_quantize_forward
 cudnn.ops.nsa
 cudnn.ops.nsa.compression_attention_forward
 cudnn.ops.nsa.compression_attention_forward_jax
@@ -1710,6 +1723,7 @@ cudnn.ops.nsa.top_k_reduction_forward
 cudnn.ops.nsa.top_k_reduction_forward_jax
 cudnn.ops.nvfp4_block_scale_dequantize_forward
 cudnn.ops.nvfp4_block_scale_quantize_forward
+cudnn.ops.nvfp4_quantize_forward
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward
 cudnn.ops.qsa_forward
@@ -1807,8 +1821,10 @@ cudnn.pygraph.get_behavior_notes_for_plan_at_index
 cudnn.pygraph.get_context_size
 cudnn.pygraph.get_cuda_graph_retention
 cudnn.pygraph.get_engine_and_knobs_at_index
+cudnn.pygraph.get_engine_count
 cudnn.pygraph.get_execution_plan_count
 cudnn.pygraph.get_inputs
+cudnn.pygraph.get_knobs_for_engine
 cudnn.pygraph.get_node
 cudnn.pygraph.get_outputs
 cudnn.pygraph.get_plan_name_at_index

@@ -69,7 +69,7 @@ FROST serves `sdpa` / `sdpa_backward` through python engines (`sdpa_fwd_prefill_
 | Ampere A100 (cc 8.0) | Yes | Yes | Yes | Fprop, bprop | Fprop, bprop | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 256 (d_qk = 192, d_vo = 128) |
 | Ampere GA10x (cc 8.6)⁷ | Yes | d &lt;= 128 | d &lt;= 128 | Fprop, bprop | Fprop, bprop | Fprop as cc 8.0; bprop d &lt;= 128 |
 | Ada AD10x (cc 8.9)⁷ | Yes | Yes | Yes | Fprop, bprop | Fprop, bprop | Fprop as cc 8.0; bprop as cc 8.0 (`sdpa_bwd_sm89`) |
-| Hopper (cc 9.0) | Yes | d = 64, 128 (opt-in)¹⁰ | d = 64, 128 (opt-in)¹⁰ | Fprop (d &gt; 64) | Fprop (d &gt; 64) | Fprop d &lt;= 512; bprop d = 64, 128 |
+| Hopper (cc 9.0) | Yes | d = 64, 128¹⁰ | d = 64, 128¹⁰ | Fprop (d &gt; 64) | Fprop (d &gt; 64) | Fprop d &lt;= 512; bprop d = 64, 128 |
 | Blackwell B200 / B300 (cc 10.0, 10.3)⁸ | Yes | Yes | Yes | Fprop | Fprop; bprop d &gt;= 128 (deterministic: d_qk &gt;= 192) | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 512 (d_qk = 192, d_vo = 128) |
 | Thor (SM110, cc 11.0)⁹ | Yes | Yes | Yes | Fprop | As cc 10.0 / 10.3 | As cc 10.0 / 10.3 |
 | SM107 (cc 10.7)⁸ | Yes | Yes | d &lt;= 128 (d_qk = 192, d_vo = 128) | Fprop | Fprop; bprop d &lt;= 256 (deterministic: d_qk = 192, d_vo = 128) | Fprop d &lt;= 512 (d_qk = 576, d_vo = 512); bprop d &lt;= 512 (d_qk = 192, d_vo = 128) |
@@ -79,11 +79,11 @@ FROST serves `sdpa` / `sdpa_backward` through python engines (`sdpa_fwd_prefill_
 
 ⁷ cc 8.6 / 8.9 run the SM80 kernels under their smaller per-CTA shared-memory budget: the d = 256 prefill runs its 32-key tile. On cc 8.6 the d = 128 backward runs single-buffered Q / dO without the dQ staging tile and the (192, 128) and 256 backward envelopes decline; on cc 8.9 backward is served by the `sdpa_bwd_sm89` rows (32x32 tiles above d = 128). The rows rank after the backend plans.
 
-⁸ The cc 10.x FROST bprop rows take BSHD-physical Q / K / V / O / dO / dQ / dK / dV (BHSD-physical only through the d = 512 row) and do not serve `use_padding_mask` with dense inputs. The ragged (192, 128) rows (`sdpa_bwd_sm100_d192`, `sdpa_bwd_sm107_d192`) are opt-in (`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`).
+⁸ The cc 10.x FROST bprop rows take BSHD-physical Q / K / V / O / dO / dQ / dK / dV (BHSD-physical only through the d = 512 row) and do not serve `use_padding_mask` with dense inputs. The ragged (192, 128) row `sdpa_bwd_sm100_d192` is opt-in (`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`); `sdpa_bwd_sm107_d192` ranks after the backend plans.
 
 ⁹ Thor is served by the SM100-line rows (the kernels compile for `sm_110a`); they rank after the backend plans.
 
-¹⁰ `sdpa_bwd_sm90` is offered only with `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`: exact (64, 64) and (128, 128), FP16 / BF16, dense compact BSHD storage, no padding mask or THD. The default and the deterministic request run the same chain and return identical bytes.
+¹⁰ `sdpa_bwd_sm90` ranks after the backend plans (`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1` ranks it first): exact (64, 64) and (128, 128), FP16 / BF16, dense compact BSHD storage, no padding mask or THD. The default and the deterministic request run the same chain and return identical bytes.
 
 ### Glossary
 ¹ Interleaved q,k,v tensors. Generally they have layouts as BS3HD, B3SHD.
@@ -521,8 +521,8 @@ under test.
 
 Under `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1` the FROST f16/bf16 forward engines serve both ports on their d128 prefill flavor
 (SM100 / SM103 and SM107: dense, unsplit, unpaged plans of the 2-CTA tile; the outputs are stored by the kernel's epilogue
-next to `stats`, with `O` bitwise unchanged and `stats` within one fp32 rounding of the plan without them). Unlike the backend's composite softmax, which outputs `stats` alone or the
-pair alone, these engines serve any combination of the three.
+next to `stats`, with `O` bitwise unchanged and `stats` within one fp32 rounding of the plan without them).
+Unlike the backend's composite softmax, which outputs `stats` alone or the pair alone, these engines serve any combination of the three.
 
 On SM90 the three-warpgroup engine (20540) serves `score_max` with or without `stats` on dense, unsplit,
 unpaged FP16/BF16 graphs, including MLA prefill with `Dqk=192` and `Dv=128`. See
@@ -670,6 +670,27 @@ stats.set_output(True).set_data_type(cudnn.data_type.FLOAT)
 # Build and execute
 graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
 ```
+#### Batch-invariant forward (SM90)
+
+Request the `BATCH_INVARIANT` numerical note on the forward graph:
+
+```python
+o, stats = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask_bottom_right=True)
+...
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+g.build_operation_graph()
+g.create_execution_plans([cudnn.heur_mode.A])
+```
+
+On Hopper (cc 9.0) the note selects `sdpa_fwd_sm90_bi`, and the backend is not consulted. A token's O and Stats bits then
+depend only on its own Q, K, V and position: the same token computes the same bits in a training forward, a ragged or
+paged prefill, a chunked prefill and a decode step, whatever the batch around it, the plan's knobs or the SM count. The
+engine serves the three-warpgroup body's layouts (dense, THD, dense-Q and THD-Q paged K/V, sinks, windows, PackGQA) with a
+positive `attn_scale`, no additive bias and no split-KV. A graph it cannot serve raises `cudnnGraphNotSupportedError`
+instead of running a non-invariant plan. The class and its proofs are described in
+[the SM90 support page](../../python/cudnn/sdpa/frost/support/sm90.md#batch-invariant-class) and
+[determinism](determinism.md#sm90-batch-invariant-sdpa-forward).
+
 ### SDPA FP16/BF16 Backward
 
 This operation computes gradient tensors for scaled dot product attention (SDPA) using the FlashAttention-2 algorithm as described in the paper [FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning](https://arxiv.org/abs/2307.08691). You are required to pass the stats tensor from the forward operation to the backward operation as input.

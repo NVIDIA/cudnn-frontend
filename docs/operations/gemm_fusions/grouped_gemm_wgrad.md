@@ -106,6 +106,17 @@ does not reinterpret these controls; it rejects them instead. `sfa_tensor` and
 `(round_up(rows, 128), round_up(ceil(tokens / sf_vec_size), 4))` view, which is checked on
 every call; the wrapper advertises `supports_canonical_layouts`.
 
+The scale factors are laid out per expert, as for the JAX entry: for each expert in
+order, its `(round_up(rows, 128), ceil(tokens_e / sf_vec_size))` scales in 128x4 atoms,
+starting at element `round_up(rows, 128) * begin / sf_vec_size` of the view above. One
+atom spans `4 * sf_vec_size` tokens, so every expert with tokens must begin at a multiple
+of `4 * sf_vec_size` tokens: 128 for MXFP8 and MXFP4, 64 for NVFP4. Pad the tokens of
+every expert but the last to that multiple (zero A/B values, finite scales); the last
+expert with tokens may end anywhere, and tokens after the final offset are allowed. The
+sample offsets are checked when the operation is built (`ValueError`). Later
+`offsets_tensor` values follow the device-data contract above and are checked only
+under `CUDNN_FE_GROUPED_GEMM_VALIDATE_DEVICE_VALUES=1`.
+
 Torch block-scaled callers in dense or discrete output mode that retain
 operations for CUDA Graph replay may provide a caller-owned
 `descriptor_workspace`; pass this extension by keyword. Allocate its size with
@@ -265,6 +276,39 @@ op.execute(
 ```
 
 ## Scheduling, cache, and errors
+
+### Atomic-counter tile claim
+
+By default the SM100 wgrad kernels (BF16, and block-scaled on SM100 and SM107)
+launch a grid of every output tile and rebalance uneven expert token counts with
+cluster launch control (CLC). `atomic_counter_claim=True` (a keyword of
+`grouped_gemm_wgrad_wrapper_sm100` and of
+`GroupedGemmWgradSm100`) launches persistent clusters instead, which claim output
+tiles from a 4-byte int32 counter in the kernel workspace; a helper kernel resets
+it on the launch stream before every launch. Each output tile is still computed
+by one CTA (pair) over its expert's whole token range, so the result is the same
+bytes as the CLC path. The default, `False`, generates the same code as before.
+
+- The counter follows the TMA descriptors in the workspace.
+  `get_grouped_gemm_wgrad_workspace_size_sm100(..., atomic_counter_claim=True)`
+  includes its 4 bytes; size a block-scaled `descriptor_workspace` with it.
+- The wrapper allocates that workspace per call on the launch stream (BF16
+  always, block-scaled with this option), so same-signature wrapper calls may
+  overlap on different streams. A class-API object without a
+  `descriptor_workspace` uses its own workspace; its calls must not overlap.
+- Dense and discrete output, both input orders, and `accumulate_on_output` are
+  supported. The JAX MXFP8 path does not take the option: the wrapper raises
+  `ValueError` there.
+
+### Programmatic dependent launch (PDL)
+
+Keywords of `GroupedGemmWgradSm100`, both `False` by default (the default
+generates the same code as without them):
+
+| Option | Effect | Use |
+|---|---|---|
+| `use_pdl=True` | The main kernel launches as the programmatic dependent of the kernel before it on the stream, so its setup (shared memory, barriers, scheduler state) overlaps that kernel's tail; every thread waits for that grid (`griddepcontrol.wait`) before its first global memory access. When the call launches the helper kernel (every block-scaled call; BF16 with TensorRagged inputs, discrete output or `atomic_counter_claim`), the helper launches the same way and waits for its predecessor at its start, and the main kernel waits for the helper: previous kernel, helper, main kernel. | Every configuration, BF16 and block-scaled. |
+| `launch_pdl_dependents_at_entry=True` | The main kernel lets its own programmatic dependent launch at its entry. The dependent must wait (`griddepcontrol.wait`) before it reads the wgrad output. | Every configuration, BF16 and block-scaled. |
 
 The BF16 kernel uses dynamic persistent scheduling. The token dimension is
 compiled dynamically, and the wrapper cache abstracts the token-sized axes of A

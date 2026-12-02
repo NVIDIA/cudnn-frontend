@@ -4,6 +4,7 @@
 """Tests for grouped GEMM wgrad FE API."""
 
 import ast
+import contextlib
 import inspect
 from pathlib import Path
 
@@ -1145,6 +1146,265 @@ def test_grouped_gemm_wgrad_dense_wrapper_tensor_ragged_fp4():
     check_ref_grouped_gemm_wgrad(result["wgrad_tensor"], inputs["ref_result"], cfg["tolerance"])
 
 
+# ---------------------------------------------------------------------------
+# Block-scaled scale-factor layout: expert starts on scale-factor atom boundaries
+# ---------------------------------------------------------------------------
+# Each expert's scale factors are its own block of 128x4 atoms at element round_up(rows, 128) * start / sf_vec_size; an
+# atom spans 4 * sf_vec_size tokens. A non-empty expert starting inside an atom would share its first atom with the
+# previous expert's scales (and, near the end of the tokens, read past the scale tensor), so the API rejects it.
+
+
+def _host_blockscaled_wgrad_inputs(groups, pad=0, m=256, n=512, sf_vec_size=32):
+    """Host-only K-major operands (contents unused): MXFP8 for sf_vec_size 32, packed NVFP4 for 16."""
+    tokens = sum(groups) + pad
+    nvfp4 = sf_vec_size == 16
+    ab_dtype = torch.float4_e2m1fn_x2 if nvfp4 else torch.float8_e4m3fn
+    sf_dtype = torch.float8_e4m3fn if nvfp4 else torch.float8_e8m0fnu
+    token_cols = tokens // 2 if nvfp4 else tokens
+    scale_cols = -(-(-(-tokens // sf_vec_size)) // 4) * 4
+    return {
+        "a_tensor": torch.empty((m, token_cols), dtype=ab_dtype),
+        "b_tensor": torch.empty((n, token_cols), dtype=ab_dtype).t(),
+        "sfa_tensor": torch.empty((-(-m // 128) * 128, scale_cols), dtype=sf_dtype),
+        "sfb_tensor": torch.empty((-(-n // 128) * 128, scale_cols), dtype=sf_dtype),
+        "offsets_tensor": torch.tensor(groups, dtype=torch.int32).cumsum(0, dtype=torch.int32),
+        "global_scale_a": torch.ones(len(groups), dtype=torch.float32) if nvfp4 else None,
+        "global_scale_b": torch.ones(len(groups), dtype=torch.float32) if nvfp4 else None,
+    }
+
+
+# (groups, trailing tokens, m, n, sf_vec_size, expected error or None). The rejected layouts give wrong or NaN results,
+# or an illegal address, on the kernels: with no trailing tokens the last off-boundary expert's scales are read past
+# the tensor, and trailing tokens leave its first atom shared with the previous expert.
+_EXPERT_START_LAYOUTS = [
+    pytest.param([288, 208, 160, 288, 336, 288, 32], 0, 768, 2048, 32, "expert 1 starts at token 288", id="mxfp8-7e-tail"),
+    pytest.param([288, 208, 160, 288, 336, 288, 32], 128, 768, 2048, 32, "expert 1 starts at token 288", id="mxfp8-7e-trailing128"),
+    pytest.param([32, 16, 32, 16, 32, 32, 32], 0, 1024, 768, 32, "expert 1 starts at token 32", id="mxfp8-small-experts"),
+    pytest.param([64, 192], 256, 256, 512, 32, "expert 1 starts at token 64", id="mxfp8-64-192"),
+    pytest.param([96, 160, 32], 256, 256, 512, 32, "expert 1 starts at token 96", id="mxfp8-96-160-32"),
+    pytest.param([32, 32, 64, 128], 256, 256, 512, 32, "expert 1 starts at token 32", id="mxfp8-32-32-64-128"),
+    pytest.param([96, 0, 160], 0, 256, 512, 32, "expert 2 starts at token 96", id="mxfp8-empty-then-off"),
+    pytest.param([96, 160], 0, 256, 256, 16, "expert 1 starts at token 96.*multiple of 64", id="nvfp4-96-160"),
+    pytest.param([128, 128], 256, 256, 512, 32, None, id="mxfp8-aligned-trailing"),
+    pytest.param([256, 384, 96], 0, 256, 512, 32, None, id="mxfp8-partial-last"),
+    pytest.param([128, 0, 256, 32], 0, 256, 512, 32, None, id="mxfp8-empty-partial-last"),
+    pytest.param([0, 0, 384], 0, 256, 512, 32, None, id="mxfp8-leading-empty"),
+    pytest.param([96, 0, 0], 32, 256, 512, 32, None, id="mxfp8-partial-then-empty"),
+    pytest.param([64, 192], 0, 256, 256, 16, None, id="nvfp4-64-192"),
+]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("input_order", ["tensor2d", "tensor_ragged"])
+@pytest.mark.parametrize("output_mode", ["dense", "discrete"])
+@pytest.mark.parametrize("groups,pad,m,n,sf_vec_size,error", _EXPERT_START_LAYOUTS)
+def test_grouped_gemm_wgrad_blockscaled_expert_starts_check_support(monkeypatch, groups, pad, m, n, sf_vec_size, error, output_mode, input_order):
+    # Host-only: with CUDA reported unavailable, check_support() stops at its device query once every host check passed.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    inputs = _host_blockscaled_wgrad_inputs(groups, pad, m, n, sf_vec_size)
+    output = (
+        dict(sample_wgrad=torch.empty((len(groups), m, n), dtype=torch.bfloat16))
+        if output_mode == "dense"
+        else dict(num_experts=len(groups), wgrad_shape=(m, n), wgrad_dtype=torch.bfloat16)
+    )
+    op = cudnn.GroupedGemmWgradSm100(
+        sample_a=inputs["a_tensor"],
+        sample_b=inputs["b_tensor"],
+        sample_sfa=inputs["sfa_tensor"],
+        sample_sfb=inputs["sfb_tensor"],
+        sample_offsets=inputs["offsets_tensor"],
+        sample_global_scale_a=inputs["global_scale_a"],
+        sample_global_scale_b=inputs["global_scale_b"],
+        acc_dtype=torch.float32,
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=(1, 1),
+        sf_vec_size=sf_vec_size,
+        input_order=input_order,
+        **output,
+    )
+    if error is None:
+        with pytest.raises(RuntimeError, match="CUDA is not available"):
+            op.check_support()
+    else:
+        with pytest.raises(ValueError, match=f"sample_offsets: {error}"):
+            op.check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("output_mode", ["dense", "discrete"])
+def test_grouped_gemm_wgrad_wrapper_rejects_off_atom_expert_starts(monkeypatch, output_mode):
+    from cudnn.gemm.cutedsl.grouped.wgrad import api as grouped_gemm_wgrad_api
+
+    monkeypatch.setattr(grouped_gemm_wgrad_api, "_wgrad_wrapper_memo", {})
+    monkeypatch.setattr(grouped_gemm_wgrad_api, "_cache_of_GroupedGemmWgradSm100Objects", {})
+    calls = []
+    monkeypatch.setattr(grouped_gemm_wgrad_api.GroupedGemmWgradSm100, "compile", lambda self: calls.append("compile"))
+    monkeypatch.setattr(grouped_gemm_wgrad_api.GroupedGemmWgradSm100, "execute", lambda self, **kwargs: calls.append("execute"))
+
+    for groups, pad, m, n in (
+        ([288, 208, 160, 288, 336, 288, 32], 0, 768, 2048),
+        ([288, 208, 160, 288, 336, 288, 32], 128, 768, 2048),
+        ([32, 16, 32, 16, 32, 32, 32], 0, 1024, 768),
+    ):
+        inputs = _host_blockscaled_wgrad_inputs(groups, pad, m, n)
+        with pytest.raises(ValueError, match="expert 1 starts at token"):
+            cudnn.grouped_gemm_wgrad_wrapper_sm100(
+                **inputs,
+                output_mode=output_mode,
+                acc_dtype=torch.float32,
+                wgrad_dtype=torch.bfloat16,
+                mma_tiler_mn=(256, 256),
+                cluster_shape_mn=(2, 1),
+                sf_vec_size=32,
+            )
+    assert calls == []
+    assert len(grouped_gemm_wgrad_api._cache_of_GroupedGemmWgradSm100Objects) == 0
+    assert len(grouped_gemm_wgrad_api._wgrad_wrapper_memo) == 0
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("output_mode", ["dense", "discrete"])
+def test_blockscaled_wgrad_debug_execute_checks_expert_starts(monkeypatch, output_mode):
+    from cudnn.gemm.cutedsl.grouped import backend_utils
+    from cudnn.gemm.cutedsl.grouped.wgrad import _blockscaled_api
+
+    captures = []
+    monkeypatch.setattr(_blockscaled_api, "from_dlpack", lambda tensor, **kwargs: tensor)
+    monkeypatch.setattr(_blockscaled_api, "_validate_pointer_tensor", lambda tensor, name, count: None)
+    monkeypatch.setattr(backend_utils, "_check_not_capturing", lambda stream, what: captures.append(what))
+    monkeypatch.setattr(backend_utils, "_torch_stream_context", lambda stream, device: contextlib.nullcontext())
+
+    def built_api(groups, sf_vec_size):
+        # Built from host samples and never compiled: the launch is a spy that records the offsets it receives.
+        inputs = _host_blockscaled_wgrad_inputs(groups, sf_vec_size=sf_vec_size)
+        output = (
+            dict(sample_wgrad=torch.empty((len(groups), 256, 512), dtype=torch.bfloat16))
+            if output_mode == "dense"
+            else dict(num_experts=len(groups), wgrad_shape=(256, 512), wgrad_dtype=torch.bfloat16)
+        )
+        api = _blockscaled_api.GroupedGemmWgradBlockScaledAPI(
+            sample_a=inputs["a_tensor"],
+            sample_b=inputs["b_tensor"],
+            sample_sfa=inputs["sfa_tensor"],
+            sample_sfb=inputs["sfb_tensor"],
+            sample_offsets=inputs["offsets_tensor"],
+            sample_global_scale_a=inputs["global_scale_a"],
+            sample_global_scale_b=inputs["global_scale_b"],
+            sf_vec_size=sf_vec_size,
+            **output,
+        )
+        api._workspace_bytes = 16
+        api._compiled_kernel = lambda *args: launches.append(args[5])
+        return api
+
+    def execute(api, groups, pad=0, sf_vec_size=32):
+        inputs = _host_blockscaled_wgrad_inputs(groups, pad, sf_vec_size=sf_vec_size)
+        output = (
+            dict(wgrad_tensor=torch.empty((len(groups), 256, 512), dtype=torch.bfloat16))
+            if output_mode == "dense"
+            else dict(wgrad_ptrs=torch.empty(len(groups), dtype=torch.int64))
+        )
+        api.execute(
+            inputs["a_tensor"],
+            inputs["b_tensor"],
+            inputs["sfa_tensor"],
+            inputs["sfb_tensor"],
+            inputs["offsets_tensor"],
+            descriptor_workspace=torch.empty(16, dtype=torch.uint8),
+            global_scale_a=inputs["global_scale_a"],
+            global_scale_b=inputs["global_scale_b"],
+            current_stream=object(),
+            **output,
+        )
+
+    launches = []
+    monkeypatch.setattr(backend_utils, "DEBUG_VALIDATE_DEVICE_VALUES", True)
+    mxfp8 = built_api([256, 384], sf_vec_size=32)
+    with pytest.raises(ValueError, match="offsets_tensor: expert 1 starts at token 64"):
+        execute(mxfp8, [64, 192], pad=256)
+    assert launches == []
+    execute(mxfp8, [128, 128], pad=256)
+    assert [offsets.tolist() for offsets in launches] == [[128, 256]]
+
+    # Packed FP4: the token extent of A counts bytes, the offsets count tokens.
+    nvfp4 = built_api([64, 192], sf_vec_size=16)
+    with pytest.raises(ValueError, match="offsets_tensor: expert 1 starts at token 96.*multiple of 64"):
+        execute(nvfp4, [96, 160], sf_vec_size=16)
+    execute(nvfp4, [64, 192], sf_vec_size=16)
+    assert [offsets.tolist() for offsets in launches] == [[128, 256], [64, 256]]
+    assert captures == ["validating offsets_tensor values"] * 4
+
+    # Off by default: the offsets stay on the device and are not read.
+    monkeypatch.setattr(backend_utils, "DEBUG_VALIDATE_DEVICE_VALUES", False)
+    mxfp8._validate_offsets = lambda *args, **kwargs: pytest.fail("offsets_tensor was read with the debug check off")
+    execute(mxfp8, [64, 192], pad=256)
+    assert len(launches) == 3 and len(captures) == 4
+
+
+_ATOM_ALIGNED_MMA_CONFIGS = [
+    pytest.param(((128, 128), (1, 1)), marks=pytest.mark.L0, id="tile128x128-cluster1x1"),
+    pytest.param(((256, 256), (2, 1)), marks=pytest.mark.L1, id="tile256x256-cluster2x1"),
+]
+# Four experts each (one compiled kernel per configuration): empty experts, a partial last expert, trailing tokens.
+_ATOM_ALIGNED_LAYOUTS = {
+    "mxfp8": [([128, 128, 256, 0], 256), ([256, 384, 128, 96], 0), ([128, 0, 256, 32], 128), ([384, 128, 0, 0], 0)],
+    "nvfp4": [([64, 192, 0, 64], 0), ([128, 64, 0, 64], 64)],
+}
+
+
+@torch_fork_set_rng(seed=0)
+@pytest.mark.parametrize("config", _ATOM_ALIGNED_MMA_CONFIGS)
+@pytest.mark.parametrize("input_order", ["tensor2d", "tensor_ragged"])
+@pytest.mark.parametrize("output_mode", ["dense", "discrete"])
+@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4"])
+def test_grouped_gemm_wgrad_distinct_expert_scales_atom_aligned(recipe, output_mode, input_order, config):
+    """Expert starts on scale-factor atom boundaries; every expert has its own uniform scale, so an expert that read
+    another expert's scale factors would be off by a power of two. Values and scales are exact: the result must match
+    the reference bit for bit."""
+    mma_tiler_mn, cluster_shape_mn = config
+    nvfp4 = recipe == "nvfp4"
+    if nvfp4 and torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7):
+        pytest.skip("Rubin FP4 wgrad expects every expert K to be a multiple of 256 tokens (see grouped_gemm_wgrad_init)")
+    cfg = grouped_gemm_wgrad_init(
+        ab_dtype=torch.float4_e2m1fn_x2 if nvfp4 else torch.float8_e4m3fn,
+        wgrad_dtype=torch.bfloat16,
+        acc_dtype=torch.float32,
+        mma_tiler_mn=mma_tiler_mn,
+        cluster_shape_mn=cluster_shape_mn,
+        sf_vec_size=16 if nvfp4 else 32,
+        sf_dtype=torch.float8_e4m3fn if nvfp4 else torch.float8_e8m0fnu,
+    )
+    cfg.update(m=256, n=384)
+    for groups, pad in _ATOM_ALIGNED_LAYOUTS[recipe]:
+        layout_cfg = _cfg_with_group_k_list(cfg, groups)
+        inputs = allocate_grouped_gemm_wgrad_tensors(layout_cfg, pad_tokens=pad, expert_scales=[2.0, 0.5, 4.0, 1.0])
+        a_tensor, b_tensor = inputs["a_tensor"], inputs["b_tensor"]
+        if input_order == "tensor_ragged":
+            segments = groups + [pad]
+            a_tensor = wgrad_to_ragged_layout(a_tensor, segments, k_dim=1)
+            b_tensor = wgrad_to_ragged_layout(b_tensor, segments, k_dim=0)
+        result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+            a_tensor=a_tensor,
+            b_tensor=b_tensor,
+            sfa_tensor=inputs["sfa_tensor"],
+            sfb_tensor=inputs["sfb_tensor"],
+            offsets_tensor=inputs["offsets_tensor"],
+            output_mode=output_mode,
+            global_scale_a=inputs["global_scale_a"],
+            global_scale_b=inputs["global_scale_b"],
+            acc_dtype=cfg["acc_dtype"],
+            wgrad_dtype=cfg["wgrad_dtype"],
+            mma_tiler_mn=mma_tiler_mn,
+            cluster_shape_mn=cluster_shape_mn,
+            sf_vec_size=cfg["sf_vec_size"],
+            input_order=input_order,
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            result["wgrad_tensor"].float(), inputs["ref_result"].float(), atol=0, rtol=0, msg=lambda msg: f"groups {groups} + {pad}: {msg}"
+        )
+
+
 def _wgrad_nvfp4_inputs(sf_vec_size=16, sf_dtype=torch.float8_e4m3fn, ab_dtype=torch.float4_e2m1fn_x2):
     cfg = grouped_gemm_wgrad_init(
         ab_dtype=ab_dtype,
@@ -1283,3 +1543,74 @@ def test_wgrad_scheduler_advances_before_producer_tail(kernel):
                     tails += 1
                     assert previous is not None and calls(previous, "sched_producer_state", "advance"), f"{source}:{statement.lineno}"
     assert tails == 1
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("a_major,b_major", [("m", "n"), ("k", "n"), ("m", "k"), ("k", "k")])
+def test_grouped_gemm_wgrad_bf16_infers_zero_token_majors(a_major, b_major):
+    """Zero tokens (every expert empty): torch's dense K-major operands have stride (1, 1), which must still infer."""
+    from types import SimpleNamespace
+
+    from cudnn.gemm.cutedsl.grouped.wgrad._bf16_api import GroupedGemmWgradBf16API
+
+    m, n = 64, 32
+    a = torch.empty((0, m)).t() if a_major == "m" else torch.empty((m, 0))
+    b = torch.empty((0, n)) if b_major == "n" else torch.empty((n, 0)).t()
+
+    def desc(t):
+        return SimpleNamespace(shape=tuple(t.shape), stride=tuple(t.stride()))
+
+    assert GroupedGemmWgradBf16API._infer_a_major(desc(a)) == a_major
+    assert GroupedGemmWgradBf16API._infer_b_major(desc(b)) == b_major
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("a_major,b_major", [("k", "n"), ("m", "k"), ("k", "k")])
+def test_grouped_gemm_wgrad_bf16_zero_token_k_major(monkeypatch, a_major, b_major):
+    """A plan compiled from zero-token stride (1, 1) K-major operands zeroes dW (eager and replayed), then runs T > 0."""
+    from cudnn.gemm.cutedsl.grouped.wgrad import api as wgrad_api
+    from cudnn.tensor_adapter import has_tcgen05
+
+    if not has_tcgen05(torch.cuda.get_device_capability()[0]):
+        pytest.skip("Requires SM100+ for grouped GEMM WGrad BF16 kernel.")
+    monkeypatch.setattr(wgrad_api, "_cache_of_GroupedGemmWgradSm100Objects", {})
+    monkeypatch.setattr(wgrad_api, "_wgrad_wrapper_memo", {})
+    m, n = 256, 256
+    empty = dict(dtype=torch.bfloat16, device="cuda")
+    a = torch.empty((m, 0), **empty) if a_major == "k" else torch.empty((0, m), **empty).t()
+    b = torch.empty((n, 0), **empty).t() if b_major == "k" else torch.empty((0, n), **empty)
+    offsets = torch.zeros(3, dtype=torch.int32, device="cuda")
+    output = torch.full((3, m, n), float("nan"), **empty)
+
+    def run(a, b, offsets, output):
+        cudnn.grouped_gemm_wgrad_wrapper_sm100(
+            a_tensor=a,
+            b_tensor=b,
+            sfa_tensor=None,
+            sfb_tensor=None,
+            offsets_tensor=offsets,
+            wgrad_tensor=output,
+            acc_dtype=torch.float32,
+            wgrad_dtype=torch.bfloat16,
+            mma_tiler_mn=(128, 128),
+            cluster_shape_mn=(1, 1),
+        )
+
+    run(a, b, offsets, output)
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(output.nan_to_num(1.0)) == 0
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            run(a, b, offsets, output)
+        output.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.count_nonzero(output.nan_to_num(1.0)) == 0
+    finally:
+        graph.reset()
+
+    monkeypatch.setattr(wgrad_api.GroupedGemmWgradSm100, "compile", lambda self: pytest.fail("T > 0 must reuse the zero-token plan"))
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 0, 512), m=m, n=n, a_major=a_major, b_major=b_major)
+    run(problem["a"], problem["b"], problem["offsets"], problem["output"])
+    assert_grouped_gemm_wgrad_bf16_close(problem["output"], grouped_gemm_wgrad_bf16_reference(problem))

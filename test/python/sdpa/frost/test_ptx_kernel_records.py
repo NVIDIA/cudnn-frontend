@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Rendering records retain both runtime-selected fold specializations."""
+"""Per-kernel PTX hashes retain both runtime-selected fold specializations."""
 
 import hashlib
 

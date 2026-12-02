@@ -107,7 +107,7 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 - The graph API keeps each concept in one place: engine registry (`engines/manifest.py`), execute contract, public symbol lists, device facts (`cudnn._device`, reached as `Handle.device`), stream conversion (`cudnn._torch_stream`), DSL version (`cudnn.frost.buffers`), compiled cache (`cudnn.frost.compiled_cache`), dtype maps (`cudnn.datatypes`). Grep for the owner before adding a helper.
 - Engines may duplicate implementation. They may not answer the same public call differently (stream, device, overrides, error type). Fix a divergence; leave a duplicate that behaves the same.
 - No `__getattr__` forwarding to another object. No broad `except` that silently changes the result.
-- A graph-API engine builds for the device in scope (`frost.device.current_device()` inside the graph's `build_device`, or `ctx.handle.device`) and launches on `ctx.stream`. It never calls `torch.cuda.current_device()`, reads device 0, or falls back with `stream or 0`. Detector: `engines.base.require_stream` refuses a missing stream.
+- A graph-API engine builds for the device in scope (`frost.device.current_device()` inside the graph's `build_device`, or `ctx.handle.device`) and launches on `ctx.stream`. It never calls `torch.cuda.current_device()`, reads device 0, or falls back with `stream or 0`. Detectors: `engines.base.require_stream` refuses a missing stream; the `python-source-invariants` pre-commit hook flags a device-0 property query.
 - Every `execute()` argument (`context`, overrides, workspace) is honored or rejected by the graph; a plan never drops one silently.
 - A cache of device facts (arch, SM count, shared memory) or of handles is keyed by device ordinal; a handle cache is also per thread. Detector: grep `lru_cache` and module globals next to `get_device_capability` / `get_device_properties` / `create_handle`.
 - License headers: NVIDIA-only code is `SPDX-License-Identifier: Apache-2.0`. Code derived from a third party keeps its upstream license and is listed in [LICENSING.md](LICENSING.md).
@@ -118,7 +118,7 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 **Tests**
 - Every test function has exactly one level marker. L0 covers one case per dtype × arch code path; sweeps go to L1 and above.
 - Test behavior through public entry points. Do not assert on repository source or doc text; a source-level invariant belongs in a pre-commit or lint check.
-- Do not re-encode measured tables (placement, heuristics, scheduler constants) or PTX/SASS hashes. Assert properties: well-formed, admissible, monotone. Append-only integer contracts (knob values) are the exception.
+- Do not re-encode measured tables (placement, heuristics, scheduler constants) or PTX/SASS hashes. Assert properties: well-formed, admissible, monotone, near-best (a regret bound against recorded timings). Append-only integer contracts (knob values) are the exception.
 - No wall-clock thresholds in unit tests. `pytest.raises(match=...)` matches a stable token such as the parameter name.
 - A new family, dtype or arch extends an existing parametrized harness instead of copying a test file.
 

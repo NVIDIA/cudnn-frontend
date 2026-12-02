@@ -184,7 +184,7 @@ class DeviceInfo:
 
     Exposes both forms of compute capability that callers consume — the
     ``(major, minor)`` tuple and the packed ``sm_version`` int — plus the SM
-    count, the per-SM and opt-in / oversized per-CTA SMEM ceilings, the L2 size and the name.
+    count, the per-SM and opt-in / oversized per-CTA SMEM ceilings, the L2 size, the memory size and the name.
     """
 
     def __init__(self, ordinal: int):
@@ -249,6 +249,12 @@ class DeviceInfo:
     def l2_cache_bytes(self) -> int:
         drv = _driver()
         return int(_ck(*drv.cuDeviceGetAttribute(drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, _device_handle(self.ordinal))))
+
+    @functools.cached_property
+    def total_memory(self) -> int:
+        """Device memory in bytes, the ceiling of any one allocation on this GPU."""
+        drv = _driver()
+        return int(_ck(*drv.cuDeviceTotalMem(_device_handle(self.ordinal))))
 
     @functools.cached_property
     def device_name(self) -> str:

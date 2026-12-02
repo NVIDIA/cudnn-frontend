@@ -16,7 +16,7 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason
 ENGINE = 20540
 
 
-def _plan(q, k, v, *, backend=False, stats=False, causal=False, scale, sink=None, lengths=None):
+def _plan(q, k, v, *, backend=False, stats=False, causal=False, scale, sink=None, lengths=None, pack_gqa=False, bias=None):
     b, h, sq, _ = q.shape
     dtype = cudnn.data_type.BFLOAT16 if q.dtype == torch.bfloat16 else cudnn.data_type.HALF
     fp32 = cudnn.data_type.FLOAT
@@ -32,6 +32,10 @@ def _plan(q, k, v, *, backend=False, stats=False, causal=False, scale, sink=None
         ts = g.tensor_like(denominator).set_output(True)
         kw["score_sum_exp"] = ts
         pack[ts] = denominator
+    if bias is not None:
+        tbias = g.tensor_like(bias)
+        kw["bias"] = tbias
+        pack[tbias] = bias
     if sink is not None:
         tsink = g.tensor_like(sink)
         kw["sink_token"] = tsink
@@ -52,9 +56,17 @@ def _plan(q, k, v, *, backend=False, stats=False, causal=False, scale, sink=None
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    indices = [i for i, plan in enumerate(g.plans) if (plan.cpp_index is not None if backend else plan.engine_id == ENGINE)]
+    if backend:
+        indices = [i for i, plan in enumerate(g.plans) if plan.cpp_index is not None]
+    else:
+        indices = [i for i, plan in enumerate(g.plans) if plan.engine_id == ENGINE]
     assert indices, f"missing {'backend' if backend else ENGINE} plan: {g.plans}"
-    g.select_plan(indices[0])
+    if pack_gqa:
+        engine, knobs = g.get_engine_and_knobs_at_index(indices[0])
+        g.create_execution_plan(engine, {**knobs, cudnn.knob_type.PACK_GQA: 1})
+        g.select_plan(len(g.plans) - 1)
+    else:
+        g.select_plan(indices[0])
     g.check_support()
     g.build_plans()
     ws = torch.empty(max(1, g.get_workspace_size()), device=q.device, dtype=torch.uint8)
@@ -86,6 +98,37 @@ def test_mla_score_max_matches_backend(dtype, causal):
     torch.testing.assert_close(out["O"], be["O"], rtol=2e-2, atol=8e-3)
     delta = (out["score_max"] - be["score_max"]).abs()
     print(f"{dtype} causal={causal} score_max vs BE: max_abs={delta.max().item():.8g} mean_abs={delta.mean().item():.8g}")
+
+
+@pytest.mark.parametrize("width", [64, 128])
+def test_exact_head_width_uses_three_wg_score_store(width):
+    q, k, v = (t[..., :width].contiguous() for t in _inputs(torch.float16, sq=65, sk=129))
+    run, out = _plan(q, k, v, scale=0.125)
+    run()
+    ref = (q.double() @ k.double().transpose(-1, -2)).amax(-1, keepdim=True) * 0.125
+    torch.testing.assert_close(out["score_max"], ref.float(), rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["broadcast_bias", "packed_gqa"])
+def test_mla_score_max_composition(packed):
+    q, k, v = _inputs(torch.float16, sq=67, sk=128)
+    scale = -0.125
+    bias = None
+    if packed:
+        k, v = k[:, ::2], v[:, ::2]
+    else:
+        bias = torch.linspace(-2, 3, k.size(2), device=q.device).expand(1, 1, q.size(2), -1).contiguous()
+    run, out = _plan(q, k, v, stats=True, causal=True, scale=scale, pack_gqa=packed, bias=bias)
+    run()
+    groups = q.size(1) // k.size(1)
+    scores = (q.double() @ k.double().repeat_interleave(groups, dim=1).transpose(-1, -2)) * scale
+    if bias is not None:
+        scores += bias
+    scores.masked_fill_(torch.ones_like(scores, dtype=torch.bool).triu(1), -torch.inf)
+    torch.testing.assert_close(out["score_max"], scores.amax(-1, keepdim=True).float(), rtol=1e-5, atol=1e-4)
+    torch.testing.assert_close(out["Stats"], scores.logsumexp(-1, keepdim=True).float(), rtol=1e-5, atol=1e-4)
+    ref_o = scores.softmax(-1) @ v.double().repeat_interleave(groups, dim=1)
+    torch.testing.assert_close(out["O"], ref_o.to(q.dtype), rtol=2e-2, atol=8e-3)
 
 
 @pytest.mark.parametrize("scale", [0.0, -0.125])
@@ -153,6 +196,12 @@ def test_standalone_score_max_rebinds_scale_and_storage(monkeypatch):
     with pytest.raises(ValueError, match="score_max_tensor presence"):
         plan.execute(q, k, v, o)
     for scale in (0.125, 0.25):
-        out_max = torch.full_like(maximum, float("nan"))
+        storage = torch.full((*maximum.shape, 2), -1234.0, device=q.device)
+        out_max = storage[..., 1:2]
         plan.execute(q, k, v, o, scale_softmax=scale, score_max_tensor=out_max)
-        torch.testing.assert_close(out_max, ref * scale, rtol=1e-5, atol=1e-4)
+        torch.testing.assert_close(out_max[..., 0], ref * scale, rtol=1e-5, atol=1e-4)
+        assert (storage[..., 0] == -1234.0).all()
+    with pytest.raises(ValueError, match="score_max_tensor"):
+        plan.execute(q, k, v, o, score_max_tensor=maximum.flatten())
+    with pytest.raises(ValueError, match="alias"):
+        plan.execute(q, k, v, o, score_max_tensor=maximum[:, :1].expand_as(maximum))
