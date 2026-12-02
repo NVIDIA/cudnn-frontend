@@ -235,7 +235,7 @@ def test_kernels_size_shared_memory_for_the_compile_target(arch):
     assert capacities == dict.fromkeys(("gemm", "glu", "dglu", "wgrad"), expected)
 
 
-TMEM_ALLOC_PROBE = """
+BARRIER_PROBE = """
 import collections
 import json
 import re
@@ -245,17 +245,24 @@ import cutlass.cute as cute
 import torch
 
 import cudnn
+from gemm.cutedsl import _streaming_signal as ss
+from gemm.cutedsl.test_grouped_gemm_bf16_utils import make_grouped_gemm_bf16_problem
 from gemm.cutedsl.test_grouped_gemm_dglu_bf16_utils import make_grouped_gemm_dglu_bf16_problem
 from gemm.cutedsl.test_grouped_gemm_glu_bf16_utils import make_grouped_gemm_glu_bf16_problem
+from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import make_grouped_gemm_wgrad_bf16_problem
 
 operation, glu_layout = sys.argv[1:]
-barriers = collections.Counter()
+found = {"aligned": collections.Counter(), "unaligned": collections.Counter()}
 compile_ = cute.compile
 
 
 def count_barriers(*args, **kwargs):
     compiled = compile_(*args, **kwargs)
-    barriers.update(" ".join(found) for found in re.findall(r"^\\s*(bar\\.sync|barrier\\.sync)\\s+(\\d+, \\d+);", compiled.__ptx__, re.M))
+    # Only the GEMM kernel; the occupancy query compiles a probe kernel too.
+    if hasattr(args[0], "threads_per_cta"):
+        found["cta_threads"] = args[0].threads_per_cta
+        for op, aligned, operands in re.findall(r"^\\s*(?:@!?%\\w+\\s+)?(bar|barrier)\\.(?:sync|arrive)(\\.aligned)?\\s+([^;]*);", compiled.__ptx__, re.M):
+            found["aligned" if op == "bar" or aligned else "unaligned"][re.sub(r"\\s", "", operands)] += 1
     return compiled
 
 
@@ -274,7 +281,7 @@ if operation == "glu":
         generate_c=True,
         glu_layout=glu_layout,
     )
-else:
+elif operation == "dglu":
     p = make_grouped_gemm_dglu_bf16_problem()
     cudnn.grouped_gemm_dglu_wrapper_sm100(
         a_tensor=p["a"].squeeze(-1),
@@ -290,15 +297,60 @@ else:
         d_dtype=torch.bfloat16,
         glu_layout=glu_layout,
     )
-print(json.dumps(barriers))
+elif operation == "gemm":
+    p = make_grouped_gemm_bf16_problem()
+    cudnn.grouped_gemm_wrapper_sm100(
+        a_tensor=p["a"].squeeze(-1),
+        padded_offsets=p["offsets"],
+        alpha_tensor=p["alpha"],
+        b_tensor=p["b_storage"],
+        prob_tensor=p["prob"].view(-1),
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        generate_c=True,
+    )
+elif operation == "wgrad":
+    p = make_grouped_gemm_wgrad_bf16_problem()
+    cudnn.grouped_gemm_wgrad_wrapper_sm100(
+        a_tensor=p["a"],
+        b_tensor=p["b"],
+        sfa_tensor=None,
+        sfb_tensor=None,
+        offsets_tensor=p["offsets"],
+        output_mode="dense",
+        acc_dtype=torch.float32,
+        wgrad_dtype=p["output_dtype"],
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=(1, 1),
+    )
+else:
+    glu = operation == "glu_signal"
+    p = ss.make_problem([700, 0, 256, 1], 1024 if glu else 512, 512)
+    kernel = ss.make_kernel(glu, 4, use_dynamic_sched=True, streaming_signal_capacity=p["rows"] // ss.ROWS_ALIGNMENT)
+    ss.compile_once(kernel, p, glu, ss.new_buffers(kernel, p, glu))
+print(json.dumps(found))
 """
 
+# Named barriers each kernel reaches only from warp-role branches: {barrier id: participating threads}.
+ROLE_BARRIERS = {
+    "glu": {2: 128, 3: 160, 4: 32},
+    "dglu": {2: 128, 3: 160, 4: 32},
+    "gemm": {2: 128, 3: 160, 4: 32},
+    "wgrad": {1: 128, 2: 160},
+    # The streaming signal scheduler's batch opener adds barrier 9 on the scheduler warp.
+    "gemm_signal": {2: 128, 3: 160, 4: 32, 9: 32},
+    "glu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
+}
 
-@pytest.mark.parametrize("glu_layout", ["interleaved_32", "gate_then_up"])
-@pytest.mark.parametrize("operation", ["glu", "dglu"])
-def test_tmem_alloc_wait_is_a_subset_barrier(operation, glu_layout, tmp_path):
-    """The MMA and epilogue warps wait for the TMEM allocation at two different statements, so that named barrier
-    (id 3, 160 threads) is the unaligned ``barrier.sync``, never ``bar.sync``.
+
+@pytest.mark.parametrize(
+    "operation, glu_layout",
+    [("glu", "interleaved_32"), ("glu", "gate_then_up"), ("dglu", "interleaved_32"), ("dglu", "gate_then_up")]
+    + [(operation, "interleaved_32") for operation in ("gemm", "wgrad", "gemm_signal", "glu_signal")],
+)
+def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path):
+    """A named barrier reached from a warp-role branch is the unaligned ``barrier.sync``; the aligned ``bar.sync``
+    appears only for the whole CTA.
 
     Compiled in a fresh process, so no cache skips the compile."""
     import json
@@ -314,7 +366,10 @@ def test_tmem_alloc_wait_is_a_subset_barrier(operation, glu_layout, tmp_path):
         CUTE_DSL_DUMP_DIR=str(tmp_path),
         PYTHONPATH=os.pathsep.join(sys.path),
     )
-    proc = subprocess.run([sys.executable, "-c", TMEM_ALLOC_PROBE, operation, glu_layout], env=env, capture_output=True, text=True)
+    proc = subprocess.run([sys.executable, "-c", BARRIER_PROBE, operation, glu_layout], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr[-4000:]
-    barriers = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert barriers.get("barrier.sync 3, 160") == 2 and "bar.sync 3, 160" not in barriers, barriers
+    found = json.loads(proc.stdout.strip().splitlines()[-1])
+    cta_threads = found["cta_threads"]
+    assert all(operands.split(",")[1:] in ([], [str(cta_threads)]) for operands in found["aligned"]), found
+    unaligned = {int(barrier_id): int(threads) for barrier_id, threads in (operands.split(",") for operands in found["unaligned"])}
+    assert unaligned == ROLE_BARRIERS[operation], found
