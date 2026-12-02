@@ -11,6 +11,7 @@
 #include <nanobind/stl/string.h>
 
 #include "cudnn_frontend.h"
+#include "extension_package.h"
 
 namespace py = nanobind;
 
@@ -164,6 +165,16 @@ set_dlhandle_cudnn(std::intptr_t dlhandle) {
 }
 
 NB_MODULE(_compiled_module, m) {
+    // "<package>._compiled_module", or "<package>.Release._compiled_module" on Windows.
+    std::string package = py::cast<std::string>(m.attr("__name__"));
+    for (std::string const suffix : {"._compiled_module", ".Release"}) {
+        if (package.size() > suffix.size() &&
+            package.compare(package.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            package.resize(package.size() - suffix.size());
+        }
+    }
+    extension_package() = package;
+
     m.def("backend_version", &detail::get_backend_version);
     m.def("backend_version_string", &detail::get_backend_version_string);
     // Private. The header version can be older than backend_version(), and some features need both to be new enough.

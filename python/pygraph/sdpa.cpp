@@ -14,6 +14,7 @@
 
 #include "cudnn_frontend.h"
 #include "pygraph.h"
+#include "../extension_package.h"
 
 namespace py = nanobind;
 
@@ -458,7 +459,7 @@ PyGraph::sdpa_backward(std::shared_ptr<cudnn_frontend::graph::Tensor_attributes>
         attributes.set_dsink_token(dSink_token);
     }
 
-    py::object cudnn_tensor_type = py::module_::import_("cudnn").attr("tensor");
+    py::object cudnn_tensor_type = import_package().attr("tensor");
 
     if (!attn_scale.is_none()) {
         if (py::isinstance<py::float_>(attn_scale)) {
@@ -954,7 +955,7 @@ PyGraph::sdpa_fp8_backward(std::shared_ptr<cudnn_frontend::graph::Tensor_attribu
         }
     }
 
-    py::object cudnn_tensor_type = py::module_::import_("cudnn").attr("tensor");
+    py::object cudnn_tensor_type = import_package().attr("tensor");
 
     if (!dropout.is_none()) {
         if (!py::isinstance<py::tuple>(dropout)) {
@@ -1130,7 +1131,7 @@ PyGraph::sdpa_mxfp8_backward(std::shared_ptr<cudnn_frontend::graph::Tensor_attri
         }
     }
 
-    py::object cudnn_tensor_type = py::module_::import_("cudnn").attr("tensor");
+    py::object cudnn_tensor_type = import_package().attr("tensor");
 
     if (!dropout.is_none()) {
         if (!py::isinstance<py::tuple>(dropout)) {

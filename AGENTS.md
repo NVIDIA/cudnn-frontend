@@ -50,7 +50,7 @@ pip install --group torch      # + torch for the CuTeDSL APIs (torch, torch-c-dl
 pip install --group jax        # + jax for the CuTeDSL APIs (jax >= 0.9.1; XLA entry points via cutlass.jax)
 ```
 
-`setup.py` honors env vars: `CUDNN_PATH`, `CUDA_PATH` / `CUDAToolkit_ROOT`, `DEBUG=1` (debug build), `CMAKE_BUILD_PARALLEL_LEVEL`, `CMAKE_GENERATOR`.
+`setup.py` honors env vars: `CUDNN_PATH`, `CUDA_PATH` / `CUDAToolkit_ROOT`, `DEBUG=1` (debug build), `CMAKE_BUILD_PARALLEL_LEVEL`, `CMAKE_GENERATOR`, `CUDNN_FRONTEND_PYTHON_NB_DOMAIN` (nanobind domain of the extension; set it for a vendored copy, see below).
 
 **Editable installs pin one checkout — a worktree or second clone is silently not under test.** `pip install -e .` installs a `sys.meta_path` finder whose `MAPPING` hard-codes the absolute path of the checkout it was installed from; meta-path finders run before `sys.path`, so `PYTHONPATH` cannot shadow it. Before trusting any measurement from a worktree or second clone, confirm the import actually resolves there: `python -c "import cudnn; print(cudnn.__file__)"`. If a deliberately destructive probe changes nothing, suspect the import path before the code.
 
@@ -101,6 +101,7 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 - Every new source file needs the repo's SPDX/license header (flagged in review on PR #747) — enforced by the `spdx-license-header` pre-commit hook.
 - Changing any FROST SDPA `Capabilities` field that affects graph eligibility, or adding/retiring an `EngineSpec`, updates the affected architecture section under [python/cudnn/sdpa/frost/support/](python/cudnn/sdpa/frost/support/README.md) in the same commit. Use its template and SM90 example for sections not yet migrated; mark unchecked scopes pending. The old `SUPPORT_MATRIX_TRACKER.md` is historical reference. A change confined to knob domains (`tile_ms`, `sched_policies`, ...) is exempt; a support-preserving refactor still updates moved source links and engine identities. [python/cudnn/sdpa/AGENTS.md](python/cudnn/sdpa/AGENTS.md) **Rule S2** is canonical for the exact scope; cite it in review.
 - **Vendoring.** `scripts/export_vendored_subset.py` copies the modules a downstream project imports into another package root and renames the torch operator namespace and the on-disk cache directories, so the copy can share a process with an installed `nvidia-cudnn-frontend`. It recognizes only these spellings: `cudnn` imports; module paths as whole string literals (`"cudnn.engines.manifest"`) or relative names; operators as `"cudnn::op"`, `torch.library.Library("cudnn", ...)` or `torch.ops.cudnn`; cache directory names as literals starting with `cudnn_frontend`. Detector: `test/python/core/test_vendored_subset.py`.
+- The native extension never names its package. C++ imports and process-wide registrations (tvm-ffi global functions) go through `import_package()` / `extension_package()` in `python/extension_package.h`, so a vendored copy built with its own `CUDNN_FRONTEND_PYTHON_NB_DOMAIN` loads only itself. Detector: `test_copy_serves_sdpa_without_the_original_package`.
 
 ## Code, comments and tests
 
