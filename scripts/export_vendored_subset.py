@@ -23,7 +23,7 @@ string stays a dangling reference, which the lazy tables report as an ``ImportEr
 ``--include`` adds modules explicitly.
 
 The native extension (``_compiled_module``) is not built here. Build it with
-a nanobind domain of your own and pass it with ``--extension``.
+``CUDNN_FRONTEND_PYTHON_NB_DOMAIN`` set to a domain of your own and pass it with ``--extension``.
 
 Usage::
 
@@ -288,7 +288,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--cache-name", required=True, help="replaces 'cudnn_frontend' in on-disk cache directory names")
     p.add_argument("--entry", action="append", required=True, help="module the embedding project imports (repeatable)")
     p.add_argument("--include", action="append", default=[], help="extra module to copy with its imports (repeatable)")
-    p.add_argument("--extension", help="a _compiled_module built with its own nanobind domain")
+    p.add_argument("--extension", help="a _compiled_module built with CUDNN_FRONTEND_PYTHON_NB_DOMAIN set")
     p.add_argument("--source", default=str(SOURCE_DIR), help=argparse.SUPPRESS)
     p.add_argument("--check", action="store_true", help="import the entries of the copy in a fresh interpreter")
     args = p.parse_args(argv)
