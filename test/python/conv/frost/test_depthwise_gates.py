@@ -10,7 +10,16 @@ pytestmark = pytest.mark.L0
 
 
 @pytest.mark.parametrize(
-    "scenario,reason", [("old", "4.6.2"), ("below_floor", "4.7.0"), ("missing", "not installed"), ("h100", "SM90"), ("unsupported", "SM110"), ("target", "sm_107a"), ("cu12", "CUDA 13")]
+    "scenario,reason",
+    [
+        ("old", "4.6.2"),
+        ("below_floor", "4.7.0"),
+        ("missing", "not installed"),
+        ("h100", "SM90"),
+        ("unsupported", "SM110"),
+        ("target", "sm_107a"),
+        ("cu12", "CUDA 13"),
+    ],
 )
 @pytest.mark.parametrize("entry", ["check_support", "build_plan"])
 def test_decline_before_import(monkeypatch, scenario, reason, entry):

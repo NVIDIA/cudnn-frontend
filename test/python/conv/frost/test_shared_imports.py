@@ -4,6 +4,7 @@
 """Fresh-interpreter import boundaries and exact test-kernel attribution."""
 
 import ast
+import importlib.util
 from pathlib import Path
 import subprocess
 import sys
@@ -49,10 +50,13 @@ assert len(engines) == 1 and engines[0].name == 'conv_depthwise'
 
 
 def check_prefix(source):
-    from core.frost.test_frost_kernel_name_prefix import _missing_prefixes
+    script = Path(__file__).resolve().parents[4] / "scripts" / "check_python_invariants.py"
+    spec = importlib.util.spec_from_file_location("check_python_invariants", script)
+    lint = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lint)
 
     tree = ast.parse(source)
-    assert not _missing_prefixes(tree), "kernel is missing the immediate cudnn prefix"
+    assert not lint.missing_name_prefixes(tree), "kernel is missing the immediate cudnn prefix"
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "set_name_prefix"]
     assert calls, "test fixture must include a named kernel"
     for call in calls:

@@ -499,10 +499,7 @@ def test_compile_context_is_per_plan_device_and_foreign_launch_declines(monkeypa
     graph = make_graph(image=(1, 1, 7, 9), weight=(1, 1, 1, 1), padding=(0, 0))
     monkeypatch.setattr(graph, "build_operation_graph", lambda: None)
     graph._plans = [PlanConfig(engine.engine_id)]
-    plans = [
-        graph._compile_python_plan(0, engine, ExecutionContext(handle=SimpleNamespace(device=SimpleNamespace(ordinal=d)), stream=0))
-        for d in (0, 1)
-    ]
+    plans = [graph._compile_python_plan(0, engine, ExecutionContext(handle=SimpleNamespace(device=SimpleNamespace(ordinal=d)), stream=0)) for d in (0, 1)]
     assert calls == [0, 1] and device_utils.current_device() == 0
     with device_utils.build_device(1), pytest.raises(ValueError, match="built for cuda:0"):
         plans[0].execute(graph, None, ExecutionContext(stream=0))

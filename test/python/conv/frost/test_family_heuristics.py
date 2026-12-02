@@ -71,8 +71,6 @@ def test_selector_rejection_keeps_backend_and_other_family_candidates(monkeypatc
 
 
 def test_support_ranking_and_build_select_for_the_same_graph_target(monkeypatch):
-    from contextlib import nullcontext
-
     from cudnn.conv.frost import engine_base, heuristics
     from cudnn.conv.frost.configs import Config
     from cudnn.conv.frost.heuristics import analyze_facts as analyze
@@ -86,7 +84,6 @@ def test_support_ranking_and_build_select_for_the_same_graph_target(monkeypatch)
     monkeypatch.setattr(engine_base, "compute_capability", lambda ordinal: (10, 0))
     monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 0))
     monkeypatch.setattr(engine_base, "_require_runtime", lambda *args: None)
-    monkeypatch.setattr(engine_base, "device_context", lambda device: nullcontext())
     monkeypatch.setattr(manifest, "engine_for_id", lambda engine_id: engine if engine_id == engine.engine_id else None)
     schema = engine.selector.schema
     configs = [Config(0, (("block_size", block_size),)) for block_size in (64, 128)]
