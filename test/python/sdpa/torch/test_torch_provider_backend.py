@@ -74,6 +74,25 @@ def test_selected_cudnn_is_served(overrides):
 
 
 @pytest.mark.L0
+def test_selected_cudnn_returning_lse_is_served(overrides):
+    # Later schemas append return_lse after backend; the override must still take the call.
+    try:
+        from torch.nn.attention.varlen import AuxRequest
+    except ImportError:
+        pytest.skip("varlen_attn has no return_aux")
+    q, k, v, cu, mx = _inputs()
+    reasons = cudnn_rejection_reasons(q, k, v, cu, cu, mx, [-1, 0])
+    if reasons:
+        pytest.skip(f"torch's selector rejects cuDNN here: {reasons}")
+    before = dict(sdpa_provider.calls)
+    with torch.no_grad(), sdpa_kernel(CUDNN):
+        out, lse = varlen_attn(q, k, v, cu, cu, mx, mx, window_size=(-1, 0), return_aux=AuxRequest(lse=True))
+    assert _calls_since(before) == {"fwd": 1}
+    assert lse.shape == (q.shape[1], q.shape[0])
+    assert torch.isfinite(out).all() and torch.isfinite(lse).all()
+
+
+@pytest.mark.L0
 def test_selected_flash_is_passed_to_torch(overrides):
     out, served = _attn(FLASH)
     assert served == {"fwd_torch": 1, "bwd_torch": 1}

@@ -145,8 +145,9 @@ def install() -> None:
 # custom ops at the CUDA key. Their autograd wiring is untouched; unlike the
 # dead branch we also serve GQA and causal sliding windows.
 #
-# Later torch versions give these ops a trailing `backend` argument: the
-# backend varlen_attn selected from sdpa_kernel and the SDPA priority order.
+# Later torch versions give these ops a `backend` argument (later still
+# followed by return_lse / grad_lse): the backend varlen_attn selected from
+# sdpa_kernel and the SDPA priority order.
 # There the overrides honor it (_honoring_backend): a call runs here only if
 # it selected cuDNN and _varlen_supported admits it. Every other call goes to
 # the kernel the override replaced, torch's own op body, which runs flash or
@@ -339,7 +340,7 @@ def _serves_varlen_fwd(call) -> bool:
 
 
 def _serves_varlen_bwd(call) -> bool:
-    # Only FA4 consumes the gradient of a returned lse.
+    # A gradient reaching the returned lse is Torch's to accept or reject (only FA4 consumes it).
     return call.get("grad_lse") is None and _varlen_supported(_norm_window(call.get("window_size")))
 
 
@@ -352,7 +353,7 @@ _VARLEN_OVERRIDES = (
 
 
 def _has_backend_arg(op) -> bool:
-    # Later schemas append arguments after `backend` (return_lse, grad_lse).
+    # Not necessarily the last argument: later schemas append return_lse / grad_lse after it.
     return any(a.name == "backend" for a in op._schema.arguments)
 
 
