@@ -853,6 +853,7 @@ NLOHMANN_JSON_SERIALIZE_ENUM(KnobType_t,
                                  {KnobType_t::WARPS_M, "WARPS_M"},
                                  {KnobType_t::WARPS_N, "WARPS_N"},
                                  {KnobType_t::CLUSTER_K_REDUCE, "CLUSTER_K_REDUCE"},
+                                 {KnobType_t::KV_CHUNK_SPLIT, "KV_CHUNK_SPLIT"},
                              })
 
 #endif
