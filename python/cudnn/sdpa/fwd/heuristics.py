@@ -4167,6 +4167,16 @@ def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     return bool(getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False))
 
 
+# The largest split workspace an automatic full-grid alternative may need: a caller that times every listed plan must be
+# able to allocate each one.
+BI_SPLIT_ALTERNATIVE_BYTES = 1 << 30
+
+
+def bi_split_partial_bytes(facts, chunks: int) -> int:
+    """The batch-invariant split's partials (api_dsl._split_workspace_bytes): FP32 O plus the (ms, L) pair per row."""
+    return chunks * facts.b * facts.s_q * facts.h_q * (4 * facts.d_v + 8)
+
+
 def _recommend_batch_invariant(kind, facts, offered):
     """Plans of the batch-invariant rows, which alone serve a BATCH_INVARIANT graph.
 
@@ -4189,13 +4199,17 @@ def _recommend_batch_invariant(kind, facts, offered):
         if not facts.thd and (facts.causal or facts.right_band_widening):
             scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
         # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid fills at most
-        # half the SMs.
+        # half the SMs. Past that it stays an alternative only while its FP32 partials fit BI_SPLIT_ALTERNATIVE_BYTES
+        # (explicit knobs still reach it).
         chunks = _sm90_bi.chunk_count(facts) if _sm90_bi.split_domain(facts) else 1
         splits = [False]
         if chunks > 1:
             pack_g = gcd(facts.h_q // facts.h_kv, 64) if packs[0] else 1
             units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // 64)
-            splits = [True, False] if 2 * units <= (facts.device_sm_count or 132) else [False, True]
+            if 2 * units <= (facts.device_sm_count or 132):
+                splits = [True, False]
+            elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
+                splits = [False, True]
         # The D128 body's 128 x 128 placement leads a long D128 prefill: its tile is the faster prefill body.
         if _sm90_bi.d128_domain(facts) and facts.s_q >= 128:
             knobs = SdpaFwdKnobs(sched_policy=scheds[0], tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1)

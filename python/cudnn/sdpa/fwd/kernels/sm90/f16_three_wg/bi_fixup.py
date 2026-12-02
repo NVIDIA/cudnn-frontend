@@ -15,7 +15,8 @@ The pointer entries keep ``sm100/split_combine.compile_ptr``'s dense positional 
 sink with padded-Q lengths), so the native binder calls this pass where it calls the combine.
 """
 
-from functools import lru_cache
+import hashlib
+from pathlib import Path
 from typing import Optional, Tuple
 
 import cuda.bindings.driver as _cuda_driver
@@ -25,6 +26,10 @@ import cutlass.cute as cute
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
 from cudnn.frost.tile_dsl import fp_rn
 from cudnn.sdpa.fwd.kernels.sm90._common_hopper import LN2, LOG2_E
+
+# Imported directly, not through the template loader: without this digest template_key() is None and the compiled
+# cache neither memoizes nor persists the fixup, so a serialized split plan cannot be restored precompiled.
+FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
 
 THREADS = 128
 # Partial slots loaded together before they are folded in order.
@@ -196,7 +201,7 @@ def _host_ptr_sink_q_lens(
     )
 
 
-@lru_cache(maxsize=None)
+# No argument-only cache in front: compile_cached keys the artifact by device and context.
 def compile_ptr(dtype_o: str, d_v: int, has_lse: bool = False, stats_log2: bool = False, has_sink: bool = False, has_q_lens: bool = False):
     """Compile the fixup's pointer entry for O dtype ``dtype_o`` ("f16" / "bf16") and V width ``d_v``.
 

@@ -308,6 +308,43 @@ def test_split_kv_tail_rule_exempts_paged_but_not_dense_padded():
     assert why is not None and "split_kv" in why, why
 
 
+@requires_dsl
+def test_bi_fixup_compile_reaches_the_device_aware_cache(monkeypatch):
+    """Two plans with the same fixup specialization (as on two devices) each reach compiled_cache, which keys the
+    artifact by device and context; no argument-only cache answers first (Python Rule 4)."""
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
+
+    calls = []
+    monkeypatch.setattr(bi_fixup, "_compile_cached", lambda *args, **kwargs: calls.append(kwargs["cache_key"]) or object())
+    first, second = (bi_fixup.compile_ptr("bf16", 128, has_lse=True) for _ in range(2))
+    assert len(calls) == 2 and first is not second
+    # A key, so the cache memoizes and persists the fixup (a serialized split plan restores precompiled).
+    assert calls[0] is not None and calls[0] == calls[1]
+
+
+@pytest.mark.parametrize("s", [1100, 8192, 65536])
+@pytest.mark.parametrize("batch", [1, 8])
+def test_bi_split_alternatives_fit_the_workspace_bound(s, batch):
+    """Every split plan the batch-invariant note lists for a dense prefill fits BI_SPLIT_ALTERNATIVE_BYTES, unless it
+    leads (a fused grid of at most half the SMs)."""
+    from cudnn import data_type
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.heuristics import BI_SPLIT_ALTERNATIVE_BYTES, bi_split_partial_bytes, recommend
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
+    offered = {name: family.engine_id + slot.slot for name, slot in family.slots.items()}
+    facts = ga.SdpaGraphFacts(
+        b=batch, h_q=32, h_kv=8, s_q=s, s_kv=s, d_qk=128, d_v=128, dtype=data_type.BFLOAT16, causal=True, bottom_right=True,
+        wants_stats=True, batch_invariant=True, device_cc=(9, 0), device_sm_count=132,
+    )  # fmt: skip
+    plans = recommend("A", facts, offered)
+    assert plans and not plans[0].knobs.kv_chunk_split
+    for plan in plans:
+        if plan.knobs.kv_chunk_split:
+            assert bi_split_partial_bytes(facts, plan.knobs.split_kv) <= BI_SPLIT_ALTERNATIVE_BYTES, plan
+
+
 def test_split_domains_match_the_wired_lowerings():
     """Guards the pairing: a row sets split_kv_supported exactly when its
     adapter forwards the knob into TemplateParams and launches the combine.
