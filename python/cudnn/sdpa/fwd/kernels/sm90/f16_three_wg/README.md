@@ -1,7 +1,7 @@
 # SM90 three-WG split-output implementation
 
 Engine 20540 owns the existing 64 x 64 tile domain: exact D64 paged KV,
-native D128/D256/D512, the bounded head envelopes and exact page-64 MLA
+native D128/D256/D512, the bounded head envelopes and exact MLA
 decode (576 Q/K columns, 512 V/O columns). The body keeps
 its existing QK/softmax/PV pipeline and cross-WG probability/row-factor handoff.
 

@@ -33,6 +33,14 @@ class TestNativeD512HalfPaged:
 
 @pytest.mark.L0
 @requires_dsl
+class TestPagedThdWide:
+    from native_d64_paged_thd_determinism import test_wide_thd_batch_and_golden as _wide
+
+    test_wide_thd_batch_and_golden = staticmethod(_wide)
+
+
+@pytest.mark.L0
+@requires_dsl
 class TestNativeD576Half:
     import native_d576_sm107_checks as _checks
 
