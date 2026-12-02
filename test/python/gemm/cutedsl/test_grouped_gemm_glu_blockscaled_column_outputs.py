@@ -75,16 +75,23 @@ def glu_args(kernel, problem, buf, col):
 COMPILED = {}
 
 
-def run_glu(problem, col=True, **options):
-    """One launch with E4M3 D and SFD (and the column pair unless ``col`` is False); returns the outputs by name."""
+def run_glu(problem, col=True, kernel=None, **options):
+    """One launch with E4M3 D and SFD (and the column pair unless ``col`` is False); returns the outputs by name.
+
+    With ``kernel``, that instance is compiled for this call (no compile cache), to check state across its compiles.
+    """
     import cutlass.cute as cute
     from cutlass.utils import HardwareInfo
 
-    kernel = bs.make_kernel("glu", len(problem["layout"]) - 1, generate_sfd=True, **options)
+    fresh = kernel is None
+    if fresh:
+        kernel = bs.make_kernel("glu", len(problem["layout"]) - 1, generate_sfd=True, **options)
     buf = glu_buffers(problem, kernel)
     args = glu_args(kernel, problem, buf, col)
     clusters = HardwareInfo().get_max_active_clusters(kernel.test_cluster_size)
     key = (kernel.test_compile_key, col, problem["rows"], problem["n"])
+    if not fresh:
+        key = (key, object())
     if key not in COMPILED:
         COMPILED[key] = cute.compile(kernel, *args, clusters, bs.cu_stream())
     if kernel.test_signal:
@@ -118,3 +125,18 @@ def test_glu_without_column_outputs_matches_row_outputs(variant, routing, requir
     assert not torch.isnan(want["c"].float()).any()
     got = run_glu(problem, col=False, **options)
     assert_equal_bytes(got, want, f"no column outputs {variant} {routing}")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("first_col", [False, True], ids=["row_only_first", "columns_first"])
+def test_glu_discrete_col_sfd_survives_both_compile_orders(first_col, require_sm100):
+    """One instance with per-expert column scales (discrete_col_sfd) compiled without, then with, the column outputs
+    (and the reverse order) writes the same bytes as a fresh instance for each call."""
+    problem = bs.make_problem("glu", bs.ROUTINGS["uneven"], seed=5)
+    options = dict(bs.variant_options("glu", problem, "dynamic"), discrete_col_sfd=True)
+    want = {col: run_glu(problem, col=col, **options) for col in (True, False)}
+    kernel = bs.make_kernel("glu", len(problem["layout"]) - 1, generate_sfd=True, **options)
+    for col in (first_col, not first_col):
+        got = run_glu(problem, col=col, kernel=kernel)
+        assert_equal_bytes(got, want[col], f"discrete_col_sfd, column outputs {col}, first {first_col}")
+        assert kernel.discrete_col_sfd == col

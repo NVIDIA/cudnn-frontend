@@ -463,6 +463,9 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         self.vectorized_f32 = vectorized_f32
 
         self.generate_sfd = generate_sfd
+        # The configured column-scale layout; each trace derives discrete_col_sfd from it (a trace without the column
+        # outputs must not change it for the next compile of this instance).
+        self.discrete_col_sfd_option = discrete_col_sfd
         self.discrete_col_sfd = discrete_col_sfd
         self.weight_mode = weight_mode
         self.use_dynamic_sched = use_dynamic_sched
@@ -961,8 +964,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         if cutlass.const_expr(self.generate_sfd_col and d_col is None):
             raise ValueError("sfd_col_tensor needs d_col, the column-quantized D")
         # discrete_col_sfd is enabled via __init__, padded_offsets contains the same info as m_split_cumsum
-        if cutlass.const_expr(self.generate_sfd_col == False):
-            self.discrete_col_sfd = False
+        self.discrete_col_sfd = self.discrete_col_sfd_option and self.generate_sfd_col
         if cutlass.const_expr(self.generate_sfd):
             sfd_row_layout = blockscaled_utils.tile_atom_to_shape_SF(d.shape, self.sf_vec_size)
             sfd_row_tensor = cute.make_tensor(sfd_row_tensor.iterator, sfd_row_layout)
