@@ -1992,7 +1992,12 @@ def test_sm107_fp8_paged_decode_leads():
     assert place(**wide) == placement.LEAD  # d512 GQA
     assert place(**{**wide, "window_left": 128}) == placement.TRAIL
     # outside the measured domain
-    for over in (dict(padded=False), dict(thd=True, max_total_seq_len_q=256), dict(causal=False, bottom_right=False), dict(has_sink=True)):
+    # a sink takes the d64 / d128 verdicts; d256 / d512 sinks keep the backend
+    assert place(has_sink=True) == placement.LEAD
+    assert place(d_qk=64, d_v=64, has_sink=True, window_left=128) == placement.LEAD
+    assert place(h_q=40, has_sink=True) == placement.TRAIL
+    assert place(d_qk=256, d_v=256, h_q=40, has_sink=True) == placement.TRAIL
+    for over in (dict(padded=False), dict(thd=True, max_total_seq_len_q=256), dict(causal=False, bottom_right=False)):
         assert place(**over) == placement.TRAIL, over
     assert place(s_q=placement.DECODE_SHAPED_MAX_S_Q + 1) == placement.TRAIL
 
