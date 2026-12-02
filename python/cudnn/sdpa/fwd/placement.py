@@ -383,7 +383,8 @@ and the backend has no plan for one row -> LEAD; the hold-out never fell behind 
 Paged d64 / d128 / d256 decode / MTP (``_fp8_paged_decode``, studies f5h_paged_fp8kv_place_20261130 and
 f5h2_rubin_fp8_mtp_units_20261201, numbers in the PRs): d256 LEADs; d64 LEADs where the row packs a GQA group whole; d128 LEADs
 packed at s_q > 1, a group of 2 only up to ``SM107_FP8_PAGED_D128_MAX_UNITS``.
-MHA, unpacked d64 / d128 groups and d128 S_q 1 keep the backend.
+MHA, unpacked d64 / d128 groups and d128 S_q 1 keep the backend. A sink takes the same d64 / d128 verdicts (study
+f5h3_rubin_fp8_sink_decode_20261201); d256 / d512 sinks keep the backend.
 
 Dense d192 x 128 verify / MTP (mimo; study sm107_fp8_d192_decode_20261118, 2026-11-18, Rubin 2300 W, cuDNN 9.30.0.8, the
 attention_inference generation graph, mean of 100 cold launches; 1075 train cells: b 1-128, S_q 1-16, KV 2k-128k, groups 4-16, full
@@ -1559,9 +1560,10 @@ def _place_sm100_fp8(caps: Capabilities, facts, knobs=None) -> str:
     return LEAD if tiles <= CHUNKED_MAX_Q_TILES or facts.s_q <= FP8_D128_ANY_TILES_MAX_S_Q else TRAIL
 
 
-def _fp8_paged_decode(facts) -> bool:
+def _fp8_paged_decode(facts, sink: bool = False) -> bool:
     """A per-tensor E4M3 decode / MTP graph over E4M3 page pools with a dense (padded) Q and E4M3 O: one row (mask-free, or a
-    bottom-right window) or s_q 2-16 under the bottom-right diagonal, no sink. The FP8 rows' paged measurements cover these."""
+    bottom-right window) or s_q 2-16 under the bottom-right diagonal, with a sink only when ``sink``. The FP8 rows' paged
+    measurements cover these."""
     rows = 1 <= facts.s_q <= DECODE_SHAPED_MAX_S_Q and (facts.bottom_right if facts.causal else facts.s_q == 1)
     return (
         facts.has_paged_kv
@@ -1570,7 +1572,7 @@ def _fp8_paged_decode(facts) -> bool:
         and rows
         and bool(facts.h_kv)
         and facts.h_q % facts.h_kv == 0
-        and not (facts.right_band_widening or facts.has_sink or facts.o_block_scale or facts.has_epilogue_gate)
+        and not (facts.right_band_widening or (facts.has_sink and not sink) or facts.o_block_scale or facts.has_epilogue_gate)
         and facts.dtype == cudnn.data_type.FP8_E4M3
         and facts.dtype_o == cudnn.data_type.FP8_E4M3
     )
@@ -1578,11 +1580,13 @@ def _fp8_paged_decode(facts) -> bool:
 
 def _sm107_fp8_paged_decode_leads(caps: Capabilities, facts) -> bool:
     """cc 10.7 per-tensor FP8 paged decode / MTP (module docstring, "SM107 per-tensor FP8 row"): d256 leads; d64 / d128 lead
-    where the row packs a GQA group whole, d128 only for s_q > 1 (a group of 2 up to SM107_FP8_PAGED_D128_MAX_UNITS); d512 leads for GQA
-    without a window."""
-    if facts.device_cc != (10, 7) or not _fp8_paged_decode(facts):
+    where the row packs a GQA group whole, d128 only for s_q > 1 (a group of 2 up to SM107_FP8_PAGED_D128_MAX_UNITS), with or without a
+    sink; d512 leads for GQA without a window."""
+    if facts.device_cc != (10, 7) or not _fp8_paged_decode(facts, sink=True):
         return False
     heads, group = (facts.d_qk, facts.d_v), facts.h_q // facts.h_kv
+    if facts.has_sink and heads not in ((64, 64), (128, 128)):
+        return False
     if heads == (512, 512):
         return group > 1 and facts.window_left is None
     if heads == (256, 256):

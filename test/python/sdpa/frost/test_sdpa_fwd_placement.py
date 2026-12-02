@@ -519,8 +519,9 @@ _FP8_PAGED_DECODE = dict(b=8, h_q=32, h_kv=8, s_q=4, s_kv=16384, causal=True, bo
 
 @pytest.mark.L0
 def test_sm107_fp8_paged_decode_placement_structure():
-    """cc 10.7 per-tensor FP8 decode / MTP over E4M3 page pools: the d128 group-2 batch bound comes from the module, and every graph
-    feature the A/B did not cover keeps the backend first. This pins the gate's structure, not a measured boundary."""
+    """cc 10.7 per-tensor FP8 decode / MTP over E4M3 page pools: the d128 group-2 batch bound comes from the module, a sink takes the
+    d64 / d128 verdict of the same graph without it, and every other graph feature the A/B did not cover keeps the backend first. This
+    pins the gate's structure, not a measured boundary."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107_fp8")
@@ -531,8 +532,11 @@ def test_sm107_fp8_paged_decode_placement_structure():
 
     bound = placement.SM107_FP8_PAGED_D128_MAX_UNITS // 8
     assert [place(b=b, h_q=16) for b in (bound, bound + 1)] == [placement.LEAD, placement.TRAIL]
-    for over in (dict(padded=False), dict(thd=True, max_total_seq_len_q=256), dict(causal=False, bottom_right=False), dict(has_sink=True)):
+    for over in (dict(padded=False), dict(thd=True, max_total_seq_len_q=256), dict(causal=False, bottom_right=False)):
         assert place(b=1, **over) == placement.TRAIL, over
+    for graph in (dict(b=1), dict(b=bound + 1, h_q=16), dict(b=1, d_qk=64, d_v=64, window_left=128), dict(b=1, h_q=40)):
+        assert place(**graph, has_sink=True) == place(**graph), graph
+    assert place(b=1, d_qk=256, d_v=256, h_q=40, has_sink=True) == placement.TRAIL
     assert place(b=1, s_q=placement.DECODE_SHAPED_MAX_S_Q + 1) == placement.TRAIL
 
 
