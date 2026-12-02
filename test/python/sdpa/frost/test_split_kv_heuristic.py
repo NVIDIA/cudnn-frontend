@@ -1135,9 +1135,10 @@ def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
-def test_sm100_fp8_paged_swap_route_is_logical_d64_only(device_cc):
-    """The automatic paged swap-AB route and its split model share one domain: logical D64 / V64. Narrower widths pad to the
-    same tile but keep the multi-Q route, so no swap-AB plan leads with a split the model never priced."""
+def test_sm100_fp8_paged_swap_route_stays_in_its_split_domain(device_cc):
+    """The automatic paged swap-AB route and its split model share one domain: logical D64 / V64 with the packed S_q x G
+    <= 8. Narrower widths pad to the same tile, and an unpacked GQA candidate can fit eight rows when the packed group does
+    not; both keep the multi-Q route, so no swap-AB plan carries a split the model never priced."""
     from cudnn.engines.manifest import MANIFEST
     from cudnn.sdpa.fwd import heuristics
 
@@ -1145,10 +1146,16 @@ def test_sm100_fp8_paged_swap_route_is_logical_d64_only(device_cc):
     swap = offered["sdpa_fwd_sm100_d128_fp8_swap_ab"]
     for window in (None, 128):
         assert heuristics.recommend("A", _fp8_paged_d64_decode(device_cc, window=window), offered)[0].engine_id == swap, window
-        for d_qk, d_v in ((32, 64), (64, 32), (48, 48), (16, 16)):
-            facts = _fp8_paged_d64_decode(device_cc, window=window, d_qk=d_qk, d_v=d_v)
-            plans = heuristics.recommend("A", facts, offered)
-            assert plans and plans[0].engine_id != swap, (d_qk, d_v, window)
+        outside = [dict(d_qk=d_qk, d_v=d_v) for d_qk, d_v in ((32, 64), (64, 32), (48, 48), (16, 16))]
+        outside.append(dict(h_q=6, h_kv=2, s_q=4, s_kv=16384, page=16))
+        for kw in outside:
+            plans = heuristics.recommend("A", _fp8_paged_d64_decode(device_cc, window=window, **kw), offered)
+            assert plans and all(p.engine_id != swap for p in plans), (kw, window)
+        for h_q, h_kv in ((8, 2), (8, 8)):
+            facts = _fp8_paged_d64_decode(device_cc, window=window, h_q=h_q, h_kv=h_kv)
+            for p in heuristics.recommend("A", facts, offered):
+                if p.engine_id == swap:
+                    assert p.knobs.pack_gqa or h_q == h_kv, (h_q, h_kv, window, p.knobs)
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
