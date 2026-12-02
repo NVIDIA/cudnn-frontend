@@ -42,8 +42,14 @@ Detector: `test_mixed_ragged_layout_is_provider_support_not_invalid` in
 A THD graph always binds ragged offsets, and whether they equal `prefix(lengths)` or carry gaps (`cu_seqlens_padded`)
 is runtime data, so plan time cannot tell the two apart. A backward row with `thd` and without `thd_ragged_offsets`
 addresses sequences at the length prefixes and therefore declines every THD graph; a row serves THD only if it reads
-the offsets. On this scope that leaves the SM107 D256 f16, FP8 and MXFP8 backward rows dense only. Forward rows are
-audited per leg, see the architecture pages. Detector: `test_sdpa_bwd_thd_offset_contract.py`.
+the offsets. On this scope that leaves the SM107 D256 f16, FP8 and MXFP8 backward rows dense only.
+
+Forward SM100/SM107 prefill legs follow the same rule through the origin-aware set in `lower_dsl_prefill`
+(`fwd/engines.py`): a leg outside it declines (`NotImplementedError`, the build walk advances) when the graph binds any
+port's offsets. On SM100 this declines the D64 CGA1 `sdpa_fwd_sm100_d128_multi_q` and the D192 (192, 192)
+`sdpa_fwd_sm100_d256_lookahead` legs for THD graphs with offsets; other legs serve padded layouts. Other architectures
+and the FP8/MXFP8, split and paged legs were not audited against padded layouts (pending).
+Detectors: `test_sdpa_bwd_thd_offset_contract.py`, `test_sdpa_fwd_thd_offset_contract_sm100.py`.
 
 ## Reading a support page
 

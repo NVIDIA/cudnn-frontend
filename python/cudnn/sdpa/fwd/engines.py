@@ -5553,6 +5553,12 @@ def lower_dsl_prefill(
         api._thd_origin_specs = graph_origin_specs(facts)
         if lowering_row_name == "sdpa_fwd_prefill_sm90" and all(origin is None for origin in api._thd_origin_specs):
             api._thd_origin_specs = None  # no port binds offsets: the packed layout and its B + 3 maps
+    elif facts.thd and not getattr(api, "thd_decode_leg", False) and lowering_row_name.startswith(("sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107")):
+        from .thd_origins import graph_origin_specs
+
+        # A leg outside the origin-aware set addresses sequences at the length prefixes; bound offsets may differ (padding).
+        if any(origin is not None for origin in graph_origin_specs(facts)):
+            raise NotImplementedError(f"{spec.name}: this leg does not read the THD ragged offsets bound by the graph (padded layouts would be mis-addressed)")
     if facts.shape_overrides:
         reason = _prepared_decline_reason(spec.capabilities, facts, getattr(api, "split_kv", 1))
         if reason is not None:
