@@ -112,6 +112,9 @@ class NormGraphFacts:
     zero_centered_gamma: bool = False
     scale_add_dtype: Any = None
     scale_one_t: Any = None
+    # A pointwise add whose output is X (a residual add): its two operands, in node order. X is then the add's output
+    # and the norm normalizes it as stored, in X's dtype.
+    x_addends: tuple = ()
 
     @property
     def extended_affine(self):
@@ -368,7 +371,8 @@ def _extract_facts(node: Any) -> NormGraphFacts:
 
 
 def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
-    """Describe a norm and its optional scalar-add scale prologue.
+    """Describe a norm and its optional add prologue: a scalar add into the scale (a scale of ``1 + gamma``), or, in
+    a forward graph, an add of two tensors into X (a residual add, see ``NormGraphFacts.x_addends``).
 
     Mutable graphs are analyzed afresh. The graph lifecycle caches facts after
     freezing the declaration, alongside the other engine families.
@@ -388,10 +392,12 @@ def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
     if getattr(add, "compute_data_type", None) not in (None, cudnn.data_type.FLOAT):
         return None
     outputs = list(add.outputs.values())
-    if len(outputs) != 1 or outputs[0] is not facts.scale_t or not outputs[0].get_is_virtual():
-        return None
     operands = list(add.inputs.values())
-    if len(operands) != 2:
+    if len(outputs) != 1 or len(operands) != 2:
+        return None
+    if outputs[0] is facts.x_t and facts.phase == "fprop" and facts.variant in (NormVariant.LAYER_NORM, NormVariant.RMS_NORM):
+        return replace(facts, x_addends=tuple(operands))
+    if outputs[0] is not facts.scale_t or not outputs[0].get_is_virtual():
         return None
     for gamma, one in (operands, operands[::-1]):
         if tuple(gamma.get_dim()) != tuple(facts.scale_t.get_dim()):

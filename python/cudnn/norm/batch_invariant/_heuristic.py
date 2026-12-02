@@ -26,7 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Dict, Optional
 
-from ._knobs import CLUSTERS, ROWS_PER_CTA, Knobs, stageable, well_formed
+from ._knobs import CLUSTERS, ROWS_PER_CTA, Knobs, stageable, staged_bytes, well_formed
 from ._spec import CTA_LANES, ELEMENT_BYTES, RmsNormClass
 
 
@@ -99,9 +99,8 @@ MANY_ROWS_SLICE_BYTES = 65536
 
 def shared_bytes(knobs: Knobs, cls: RmsNormClass) -> int:
     """Shared memory of one CTA: the staged row-group buffers and the double-buffered group sums."""
-    staged = knobs.stages * knobs.rows_per_cta * knobs.staged_elements(cls) * ELEMENT_BYTES[cls.in_dtype]
     groups = 2 * knobs.rows_per_cta * cls.groups * 4 if cls.groups > 1 else 0
-    return staged + groups
+    return staged_bytes(knobs, cls) + groups
 
 
 def resident_ctas(knobs: Knobs, cls: RmsNormClass, part: Part) -> int:
