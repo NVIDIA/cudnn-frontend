@@ -63,7 +63,6 @@ def test_entries_are_well_formed_and_name_known_rows():
         assert phase.removesuffix("_det") in (
             "q1",
             "mtp",
-            "mtp_long_kv",
             "verify",
             "prefill",
             "prefill_short_square",

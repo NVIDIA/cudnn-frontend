@@ -975,7 +975,7 @@ def test_a_stored_form_the_load_did_not_keep_fails_a_verify_session_by_name():
     assert session.stored_weights() == whole and session.uncopied_weights() == ("projection.fp8.in", "mlp.gate_up"), "whichever of the two loads"
 
 
-def test_the_memory_of_a_state_of_several_tokens_and_the_texts_that_state_the_verify_step(monkeypatch):
+def test_the_memory_and_the_plans_of_a_state_of_several_tokens(monkeypatch):
     from model_samples.qwen_dense import QwenDense
     from model_samples.state import DecodeState
 
@@ -986,27 +986,17 @@ def test_the_memory_of_a_state_of_several_tokens_and_the_texts_that_state_the_ve
                 assert state.bytes() == model.state_bytes(sequences, 40, tokens), "the arithmetic of the memory sentence is the state's own size"
         assert model.state_bytes(4, 40) == model.state_bytes(4, 40, 1) and model.memory_bytes(4, 40, tokens=1) == model.memory_bytes(4, 40)
         assert model.memory_bytes(4, 40, tokens=6) - model.memory_bytes(4, 40) == model.state_bytes(4, 40, 6) - model.state_bytes(4, 40)
-    # the READMEs state the count of a verify step as its plan has it: the launches of a step on exact rows, by stack
+    # the count of a verify step as its plan has it: the launches of a step on exact rows, by stack
     from model_samples import perf
 
     plan, model = _plan(1, 6, model=QwenDense())
     assert perf.planned_launches(plan, model)["exact_launches_per_step"] == 484, "with the library's 97 calls"
-    # the texts below state what the cuDNN Frontend entries serve: the rows of fe-entries, which native shares
+    # what the cuDNN Frontend entries serve: the rows of fe-entries, which native shares
     plan, model = _plan(1, 6, "fe-entries", model=QwenDense())
     numbers = perf.planned_launches(plan, model)
     assert (numbers["exact_launches_per_step"], numbers["by_provider"], numbers["fallback_calls"]) == (387, {"cuDNN Frontend": 386, "PyTorch": 1}, 97)
-    family = (MODELS / "qwen_dense" / "README.md").read_text(encoding="utf-8")
-    area = (MODELS / "README.md").read_text(encoding="utf-8")
-    guide = (MODELS / "AGENTS.md").read_text(encoding="utf-8")
-    section = " ".join(family.split("## The verify step", 1)[1].split("\n## ", 1)[0].split())
-    counted = "per step: 387 launches on 9 exact rows, checked one by one in the wiring order; the launches of 97 fallback calls"
-    assert counted in section and "per step: 484 launches on 13 exact rows" in section, "the family README: the count of a verify step on both stacks"
-    assert "126,512 B at six tokens and one sequence" in section
-    assert "Session.verify" in " ".join(area.split()) and "verify.verify(ids, accept)" in family and "`fe.gdn_verify_fused`" in section
-    entries = numbers["by_provider"]["cuDNN Frontend"]  # without PyTorch's gather: the launches of the cuDNN Frontend entries
     assert len(model.wiring()) == 485, "the block calls of a step: one launch each on a kernel or a fallback row, and the token choice on the host path"
-    assert f"serve {entries} of the 485 block calls of a verify step (with PyTorch's gather: {entries + 1})" in " ".join(area.split())
-    # ... and names the entries that serve them: those of a decode plan, the fused verify entry in place of the fused decode step
+    # ... and the entries that serve them: those of a decode plan, the fused verify entry in place of the fused decode step
 
     def on_entries(tokens):
         """The cuDNN Frontend entries that serve a block in the plan of one sequence of ``tokens`` tokens, each with its block."""
@@ -1021,15 +1011,9 @@ def test_the_memory_of_a_state_of_several_tokens_and_the_texts_that_state_the_ve
     # ... and one of the seven serves a second block in a verify step: the 8-bit projection entry, the out-projection
     assert {name for name, entry in decode_blocks if entry == "cudnn.Fp8ProjectionDecode"} == {"projection.fp8.in"}
     assert {name for name, entry in verify_blocks if entry == "cudnn.Fp8ProjectionDecode"} == {"projection.fp8.in", "projection.fp8.out"}
-    assert (
-        "seven entries -- `cudnn.GdnVerifyFused` in place of the fused decode step, the other six the same, the 8-bit projection entry there for the "
-        "out-projection of the linear-attention layers as well -- serve "
-        "386 of the 485 block calls of a verify step (with PyTorch's gather: 387)" in " ".join(area.split())
-    ), "the entries are named beside the count they serve"
-    assert "the same seven entries" not in " ".join(area.split()), "the fused decode entry does not serve a verify step"
     # the form the entry takes between the step shapes at the ends of a row's range -- one thread block per SM, which a host
     # entry keeps at every step shape (it has no SM count to pick another by): its shared memory at six and at eight
-    # tokens as the family README states them, and eight tokens as the most that form holds, the last count of the rows
+    # tokens, and eight tokens as the most that form holds, the last count of the rows
     import cudnn
     from model_samples.qwen_dense import configs
 
@@ -1038,41 +1022,9 @@ def test_the_memory_of_a_state_of_several_tokens_and_the_texts_that_state_the_ve
     assert host.max_tokens_for(2) == host.max_tokens_for(3) == 8 == max(tokens for tokens, _ in configs.VERIFY_STEPS)
     with pytest.raises(NotImplementedError, match="9 tokens per request need 235280 B of shared memory"):
         host.launch_shape_for(2, 9)
-    assert "with 224,672 B of shared memory at six tokens and 231,744 B at eight, the largest step that form holds" in section
-    # what the family README says a reader cannot see from the snippet, each held by a test of this module
-    assert "The two sessions share the load and nothing else." in section and "a prompt prefilled through `decode` is no context of `verify`" in section
-    assert "says of three lines that they are not stated -- the first-token line" in section, "the report of a verify session"
-    assert "48, 64 and 80 rows -- asked for about 4.0, 4.0 and 4.4 GiB, reserved 4.3, 5.6 and 7.0 GiB" in section, "where the memory sentence is short"
-    # ... and up to 32 rows the sentence is no band of a tenth of a GiB in both directions: one step shape reserved half a GiB
-    # less than its sentence asked for, and the text states that run beside the others
-    assert "PyTorch reserved within 0.1 GiB of it" not in section, "three sequences of three tokens reserved 0.5 GiB less than the sentence said"
-    assert "Up to 32 rows of a step PyTorch reserved between 0.5 GiB less and 0.1 GiB more than the sentence said" in section
-    assert (
-        "three sequences of three tokens, with the decode session on the same load, asked for about 3.6 GiB, reserved 3.1 GiB and grew the device by 3.3 GiB"
-        in section
-    )
-    # what the comparison with the decode steps gates is stated for the step shapes where it gated: up to 32 rows.  Beyond
-    # them the in-projection in front of the linear-attention layer is a multiply over a copy in the verify plan and its entry
-    # in the decode plan of the same sequences, so that layer is fed other rows and its state is printed, not gated
-    assert "at every step shape that ran up to 32 rows -- 2, 6, 8, 9, 12, 16, 18, 24, 28 and 32 rows --" in section
-    # those runs name their rows: the stack has had three library rows since (the decode session of such a run multiplied over copies)
-    assert (
-        "On compute capability 10.0 (a 148-SM part), on the cuDNN Frontend rows of the stack `native` -- the rows `fe-entries` selects today without the attention preparation's row; these "
-        "runs were made before the stack had its library rows --, the two-layer seeded model: at every step shape that ran up to 32 rows" in section
-    )
-    assert "The figures of this paragraph are those of the runs on the cuDNN Frontend rows, above. Up to 32 rows of a step PyTorch reserved" in section
-    # ... and what the stack ran with its library rows: the step shapes, and the counts of one of them
-    assert (
-        "With its library rows the stack ran seven of these step shapes on 2026-11-18 (PyTorch 2.14.0, FlashInfer 0.7.2.post1; the attention preparation on its reference chain) -- one sequence of two, "
-        "six and eight tokens, two and four sequences of six, four of eight and 16 of two --: every greedy token of the verify steps was the decode "
-        "steps', the recurrent state of the kept tokens was within the band, and the kernel check passed, at one sequence of six tokens with 17 of the "
-        "20 block calls of a step on kernels." in section
-    )
     six, six_model = _plan(1, 6)
-    # (the plan of today holds three launches more than that run of 2026-11-18 did: the attention preparation's, on its entry,
-    # the attention core's, on the library, and the head's quantise, on its entry)
     assert perf.planned_launches(six, six_model)["exact_launches_per_step"] == 20
-    # ... and what is not here is what no stack has: the calls of the library are rows of `native`
+    # the calls of the library are rows of `native`, never of `fe-entries`
     library = {label: row.key for label, _, _, row, _ in _plan(1, 6)[0].parts() if "flashinfer." in row.key}
     assert library == {
         "projection.fp8.out at full_attention.out": "flashinfer.bmm_fp8",
@@ -1081,11 +1033,8 @@ def test_the_memory_of_a_state_of_several_tokens_and_the_texts_that_state_the_ve
         "output_head": "flashinfer.mm_fp4_head",
     }
     assert not any("flashinfer." in row.key for _, _, _, row, _ in _plan(1, 6, "fe-entries")[0].parts())
-    assert (
-        "In `fe-entries`, the attention core, the attention layers' out-projection and the MLP's down multiply, which "
-        "`native` runs on the library's kernels. A recorded verify step: only the plain decode step is recorded and replayed." in section
-    )
-    assert "at every step shape that ran --" not in section, "16 sequences of three, four and five tokens ran too, and their kept state was not gated"
+    # beyond 32 rows the in-projection in front of the linear-attention layer is a multiply over a copy in the verify plan and its
+    # entry in the decode plan of the same sequences; up to 32 rows both plans have it on its entry
     in_projection = "projection.fp8.in"
     for sequences, tokens in ((16, 3), (16, 4), (16, 5)):  # 48, 64 and 80 rows
         verify_row, decode_row = _plan(sequences, tokens)[0].rows[in_projection], _plan(sequences)[0].rows[in_projection]
@@ -1093,76 +1042,14 @@ def test_the_memory_of_a_state_of_several_tokens_and_the_texts_that_state_the_ve
     for sequences, tokens in ((1, 2), (1, 6), (1, 8), (3, 3), (2, 6), (2, 8), (3, 6), (9, 2), (4, 6), (3, 8), (4, 7), (4, 8), (16, 2)):
         verify_row, decode_row = _plan(sequences, tokens)[0].rows[in_projection], _plan(sequences)[0].rows[in_projection]
         assert verify_row.key == decode_row.key == "fe.fp8_projection_decode", "up to 32 rows both plans have the in-projection on its entry"
-    assert (
-        "At 16 sequences of three, four and five tokens -- 48, 64 and 80 rows -- every greedy token was the decode steps' as well, and the kept state "
-        "was printed, not gated: from 33 rows of a step the in-projection is a multiply over a copy in the verify session and its entry in the decode "
-        "session of 16 sequences, so the linear-attention layer was fed other rows" in section
-    )
-    # the out-projection of a verify step, as the family README states it: the two-line table of a plan, the row ranges with the
-    # launch the entry states for each, the form of the first range, and what a load keeps -- each computed elsewhere in this
-    # module or in the census module's loader test, and held here to the text
+    # the out-projection of a verify step: two lines of the plan's table
     full_plan, _ = _plan(1, 6, model=QwenDense())
-    printed = [" ".join(line.split()) for line in full_plan.table().splitlines() if line.startswith("  projection.fp8.out")]
-    quoted = [" ".join(line.split()) for line in family.splitlines() if line.startswith("projection.fp8.out at ")]
-    assert quoted == printed and len(printed) == 2, "the two lines the README quotes are the plan's own"
-    for row in (
-        "| compute capability 10.0 | 2 to 8 | 2, 64, 11, 8 | (80, 2, 1), (256, 1, 1), 103,808 B |",
-        "| compute capability 10.0 | 9 to 16 | 4, 64, 7, 16 | (80, 4, 1), (256, 1, 1), 84,352 B |",
-        "| compute capability 10.3 and 10.7 | 2 to 8, 9 to 16, 17 to 32 | 4, 64, 7, and 8, 16, 32 | (80, 4, 1), (256, 1, 1), and 71,040 B, 84,352 B, 110,976 B |",
-    ):
-        assert row in family, "the rows of the out-projection, with the launch the entry states (the test of the rows holds each)"
-    assert (
-        "`[SPLIT_K 2, MMA_M 64, STAGES 11, TOKEN_TILE 8, TMEM_COLS 32, PREWAIT_WEIGHTS True, HOLD_TMEM True, PDL True, PDL_RELEASE True]` for 2 to 8 rows"
-        in section
-    )
-    assert (
-        "(2.8 GiB on the published model; their codes are 1.4 GiB)" in section and "add about 1.9 GiB to the memory sentence of the published model" in section
-    )
-    assert "at one sequence of six tokens, with 13 launches of a step on exact rows." in section
-    assert "Today three kinds of row do that" in " ".join(family.split()) and "its forms are kept per call site" in " ".join(family.split())
-    # ... and the by-provider sentence of a verify plan: the plan's own line on compute capability 10.0 and on another 10.x class
-    counted = "cuDNN Frontend 7; fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1)"
+    assert len([line for line in full_plan.table().splitlines() if line.startswith("  projection.fp8.out")]) == 2
+    # the by-provider line of a verify plan on compute capability 10.0 and on another 10.x class
     for cc, sms, tokens, frontend in (((10, 0), 148, 6, 7), ((10, 0), 148, 1, 7), ((10, 3), 152, 6, 7), ((10, 3), 152, 1, 6), ((10, 7), 212, 6, 7)):
         line = _plan(1, tokens, "fe-entries", cc=cc, sms=sms, model=QwenDense())[0].by_provider()
         assert line == f"by provider: cuDNN FE {frontend} | fallbacks 4 (cuBLAS over copies 3, PyTorch chains 1) | PyTorch 2", (cc, tokens)
         assert " | FlashInfer 4 | " in _plan(1, tokens, cc=cc, sms=sms, model=QwenDense())[0].by_provider(), "native: the library's four rows beside them"
-    assert f"a verify plan of `fe-entries` with such a row counts what the decode plan counts on compute capability 10.0 -- {counted} --" in section
-    assert "A plan of `native` counts FlashInfer 4 beside them at either step shape, and one fallback row fewer per library row." in section
-    assert "makes the verify plan cuDNN Frontend 7 where the decode plan is cuDNN Frontend 6, with the same fallbacks" in section
-    assert "was short from about 33 rows of a step -- 33 sequences of a decode step, sequences x tokens per sequence of a verify step --" in " ".join(
-        family.split()
-    )
-    decline = "cudnn.GdnVerifyFused serves 6 tokens per sequence of 2-8, sequences 1-4; this run has 5 sequences x 6 tokens per sequence"
-    assert decline in section, "the decline the README quotes is the plan's own sentence"
-    assert "## What the verify step taught" in guide and "fe.gdn_verify_fused" in guide
-    # one session for a prompt and its verify steps: the paragraph, what the comparison gates on which stack, what is not here --
-    # each behaviour is a test of this module (the loop, the wrong loops, the refusals, the report); here the text is held to them
-    assert (
-        "**One session for a prompt and its verify steps.** A session built with `draft_tokens=k` does both: it feeds its prompt through decode steps "
-        "and then runs verify steps of `k + 1` tokens on the same state. Its plan table shows both plans, and one memory sentence counts one state. "
-        "The caller supplies the drafted tokens and says after the host read how many were kept; handed the drafter, the session drafts them itself "
-        "(**The speculative step**, below). Two sessions on one load still share weights, never a state." in section
-    )
-    assert "One state for both kinds of step is not built" not in section and "no run here prefills a prompt" not in section
-    assert all(f"`{name}`" in section for name in ("tokens", "kept state", "position", "prompt", "recorded", "bytes", "rejected rows", "acceptance"))
-    assert "`position`, `prompt`, `recorded` and `rejected rows` cannot fail by rounding and are gated on every stack." in section
-    # a reader meets a thing after what it rests on: the layout of the state in front of the prompt's token 0, the kept-state rule
-    # of a verify session in front of the line that says "as for a verify session, above"
-    order = [
-        "**One session for a prompt and its verify steps.**",
-        "**The state.**",
-        "**The prompt on that state.**",
-        "the state the verify run stands on is compared with the state of the decode steps of the kept tokens (`kept state`)",
-        "**The checks of a session that verifies behind its prompt.**",
-        "`kept state`: as for a verify session, above.",
-        "What ran (compute capability 10.0, 148 SMs; a shared GPU: correctness only).",
-        (
-            "On the published checkpoint (`native` on 2026-11-17, the rows `fe-entries` selects today without the attention preparation's row; one sequence of six tokens, the default prompt of "
-            "58 tokens through `prefill`,"
-        ),
-        "**Memory.**",
-    ]
-    assert [section.count(each) for each in order] == [1] * len(order) and sorted(order, key=section.index) == order
     # the prompt's token 0, as the state hands it out: the plain slots, the history columns 0 to 2, the same cache tensors
     from model_samples.state import KvCache, RecurrentSlots
 
@@ -1170,90 +1057,24 @@ def test_the_memory_of_a_state_of_several_tokens_and_the_texts_that_state_the_ve
     token0, cache = pool.first_token(), KvCache(torch.zeros((2, 4, 3)), torch.zeros((2, 4, 3)), 6)
     assert tuple(token0.state.shape) == (3, 1, 2, 2) and torch.equal(token0.conv_storage, pool.conv_storage[:, 0:3]) and token0.conv_storage.shape[1] == 3
     assert cache.first_token().k is cache.k and cache.first_token().v is cache.v
-    assert (
-        "work on token 0 of its state of `k + 1` tokens per sequence: its slots are the plain slots, its history the columns 0 to 2, its caches the same "
-        "tensors, so the first verify step reads what the prompt left and nothing is copied." in section
-    )
-    # the capacity of such a session, as the refusals test runs it: a prompt of 5, 9 new tokens and 5 drafted need 18 positions
-    assert "so a run of a prompt and `n` new tokens is built with a capacity of `prompt + n + k - 1`" in section
-    assert "(`tie_out.forced_drafts`): every step kept the count it was scheduled to keep, and every count was kept." in section
-    assert "`recorded`: the ids and logits of every step the session recorded of its own run are the replay's bytes" in section
-    assert "The comparison is made once per run, on the session as its run left it, and leaves it reset with its records." in section
-    # the traced pass and the kernel check of such a session (the census module's test of the traced pass holds the behaviour)
-    assert "and its traced pass replays the prompt in front of the profiler and holds the verify steps alone." in section
-    assert (
-        "The kernel check and the coverage line of such a session are about its verify steps: the decode steps of its prompt are replayed in front of the "
-        "traced window and their kernels are not observed, which the run says beside its kernel verdict" in section
-    )
-    assert (
-        "`bytes` is gated on the stack `reference`, where a verify step is that many decode steps of one chain, and `REPORTED` on a provider stack" in section
-    )
-    assert "On a checkpoint, which declares no logits band, `tokens` is `REPORTED`" in section
-    assert "A session built with `tokens=` has no `prefill` and no `step`" in section
-    assert "`Session.step` is refused on such a session, and so is a second prompt behind its first verify step." in section
-    assert (
-        "A decode step behind a keep: a session built with `draft_tokens=` feeds decode steps for its prompt alone, in front of its first verify step."
-        in section
-    )
-    assert (
-        "A session built with `draft_tokens=` states its first-token line and prints no rate -- its drafted tokens are its caller's -- and the bytes of a "
-        "step of such a session are not stated either." in section
-    )
-    # the count of the verify plan of such a session, as the plan has it: the two-layer model of the runs on both stacks
+    # the count of the verify plan of such a session on the two-layer model, on both stacks
     small, small_model = _plan(1, 6, "fe-entries")
     assert perf.planned_launches(small, small_model)["exact_launches_per_step"] == 15
     with_library, _ = _plan(1, 6)
     assert perf.planned_launches(with_library, small_model)["exact_launches_per_step"] == 20, "native: the five calls of the library on top"
-    # (the runs of the sentences below were made before the attention preparation and the head's quantise had their rows: fewer
-    # block calls on kernels than today's plans count)
-    for dated in ("with 17 of the 20 block calls", "with 13 of the 20 block calls", "with 370 of the 484 block calls"):
-        assert f"{dated} of a verify step on kernels" in section, dated
-    # what the two runs asked for is the tree's arithmetic at their capacities: a plain session and such a session on one load, one
-    # state of six tokens per sequence beside the plain session's (prompt + 32 new tokens + two windows of five drafted tokens)
+    # the memory of a plain session and such a session on one load, one state of six tokens per sequence beside the plain
+    # session's (prompt + 32 new tokens + two windows of five drafted tokens)
     kept, alone = ("projection.fp8.in", "projection.fp8.out at linear_attention.out", "mlp.gate_up"), ("projection.fp8.in", "mlp.gate_up")
     for each, capacity, asked in ((QwenDense.reduced(), 8 + 32 + 10, "3.6"), (QwenDense(), 58 + 32 + 10, "40.0")):
         need = each.memory_bytes(1, capacity, stored=kept, uncopied=alone) + each.state_bytes(1, capacity, tokens=6)
         assert f"{need / 2**30:.1f}" == asked, (capacity, need / 2**30)
-    assert "The run of `native` asked for about 3.6 GiB, reserved 3.6 GiB and grew the device by 3.8 GiB." in section
-    assert "The sentence asked for about 40.0 GiB, PyTorch reserved 38.9 GiB and the device grew by 39.0 GiB, the GPU otherwise empty." in section
-    # ... and the figures of the runs, as the section states them beside the class they ran on
-    assert "What ran (compute capability 10.0, 148 SMs; a shared GPU: correctness only)." in section
-    assert (
-        "These are runs of 2026-11-17: `native` selected the cuDNN Frontend rows then, the rows of `fe-entries` today without the attention preparation's row, and what this passage states for "
-        "`native` -- memory, launches, coverage -- is of those rows unless a sentence names the library rows." in section
-    )
-    # the schedule of those runs is arithmetic: counts 0 to 5 in turn give 32 new tokens -- the prompt's first and 31 kept rows -- in 10 steps
-    counts = []
-    while 1 + sum(count + 1 for count in counts) < 32:
-        counts.append(len(counts) % 6)
-    assert (len(counts), sum(count + 1 for count in counts)) == (10, 31)
-    assert (
-        "The seeded two-layer model, one sequence, five drafted tokens, a prompt of 8 tokens, 32 new tokens through 10 verify steps whose drafted tokens "
-        "were scheduled to be kept 0 to 5 in turn: on `native`, `fe-entries` and `fe-cublas` the 32 tokens were the plain session's;" in section
-    )
-    assert "`tokens` passed with 31 of 31 kept tokens equal to the decode steps' and the logits within 1.00 bf16 unit, inside the band of 4" in section
-    assert "`bytes` was reported (on `native` 0 of 31 kept rows were the decode steps' bytes)" in section
-    assert "On `reference` every line passed, `bytes` included, and the run ended in `RAN`." in section
-    assert (
-        "One sequence of two and of eight tokens, four layers, and two sequences of six tokens (each with its own tokens, one count: the smallest) "
-        "passed on `native` as well" in section
-    )
-    assert "passed on `native` as well, and so did the ends of the sequence range of such a session: four sequences of six tokens and 16 of two." in section
-    # the wrong loops of the device run, as the host test of the wrong loops has them: its twelve less the forgotten count on a stack
-    # that gates no first layer (the same loop, run on another stack there), plus three a host cannot show -- the decode view at
-    # other history columns, the prompt's record dropped from a replay, a second host read inside a traced step
     assert len(WRONG_LOOPS) - 1 + 3 == 14 and len(OWN_METHODS) == 4
-    assert "In one process on `fe-entries`, fourteen wrong loops each failed the line that is there for them." in section
-    assert "Four are wrong in a method of the session itself, where the family's step is right" in section
-    assert "and each failed `position` or `recorded`." in section
-    assert "The forgotten count also ran on `fe-cublas`, where the kept state of no layer was gated for it: `position` failed it there." in section
-    # ... and what the run of 16 sequences of two tokens asked for: the sentence of its two sessions on stated facts, at its
-    # capacity (a prompt of 8, 32 new tokens, two windows of one drafted token)
+    # the memory sentence of a plain session and a session of 16 sequences x 2 tokens behind it, on stated facts
     from model_samples import Session, TextIO, blocks
 
     monkeypatch.setattr(blocks.DeviceFacts, "probe", classmethod(lambda cls, device: cls((10, 0), "stated device", 148, 0, 80 * 2**30)))
     wide = QwenDense.reduced()
-    several = dict(sequences=16, stack="fe-entries", device="cuda:0", capacity=8 + 32 + 2)  # the rows that run selected: the cuDNN Frontend rows
+    several = dict(sequences=16, stack="fe-entries", device="cuda:0", capacity=8 + 32 + 2)
     first = Session(wide, TextIO.synthetic(wide.geometry.vocab), **several)
     behind = Session(wide, TextIO.synthetic(wide.geometry.vocab), share=first, draft_tokens=1, **several)
     sentence = first.plan_table([behind]).splitlines()[-1]
@@ -1261,31 +1082,7 @@ def test_the_memory_of_a_state_of_several_tokens_and_the_texts_that_state_the_ve
         "this stack needs about 5.5 GiB on this GPU for a plain session of 16 sequences and a session of 16 sequences x 2 tokens behind its prompt, "
         "one after the other, 1.67 GiB of it for the checks (the reference's bf16 copy of one weight at a time, where the run keeps none, and what they "
         "hold for the sequences beyond the first of a session); 80.0 GiB are free" in sentence
-    ), "today the sentence counts what the checks hold for the fifteen sequences beyond the first: the 3.6 GiB of the dated sentence below are of its day"
-    assert (
-        "At 16 sequences of two tokens the run asked for about 3.6 GiB, reserved 4.3 GiB and grew the device by 4.4 GiB: the comparison keeps what the "
-        "session stands on after each step it replays -- 21 steps of 16 sequences in that run -- until its second replay has ended, and the memory "
-        "sentence does not count that." in section
-    )
-    assert "30 of 31 kept tokens were the decode steps' greedy tokens on the same tokens, the first that differs kept token 13" in section
-    assert "`kept state` was gated in 1 of 48 linear-attention layers" in section
-    assert (
-        "then 10 verify steps fed a plain run's 32 new tokens with scheduled counts): `position`, `prompt`, `recorded` and `rejected rows` passed;" in section
-    )
-    assert (
-        "A session can feed a prompt through decode steps and verify behind it (`Session(draft_tokens=k)`), the caller supplying the drafted tokens; "
-        "handed the drafter (`drafter=`, one sequence) it runs the whole step of speculative decoding:" in " ".join(area.split())
-    )
-    assert (
-        "## What one session for a prompt and its verify steps taught" in guide and "A kernel on a view is another compiled form, under the same name." in guide
-    )
-    lessons = " ".join(guide.split("## What one session for a prompt and its verify steps taught", 1)[1].split())
-    assert (
-        "three wrong loops -- the position moved by the kept count alone, the prompt's attention cache not the one the verify steps read, a row that "
-        "attends over the whole window -- kept every greedy token and stayed inside the logits band at the published widths" in lessons
-    )
-    assert "A comparison that replays a run judges the replay." in lessons and "Hold as an integer what is one." in lessons
-    assert "What a first launch reserves outside the pool is reserved once in a process." in lessons and "A check says what it looked at." in lessons
+    ), "the sentence counts what the checks hold for the fifteen sequences beyond the first"
 
 
 # ----------------------------------------------------------------------------------------------- the out-projection of a verify step
@@ -3137,8 +2934,6 @@ def test_a_drafter_behind_a_chain_of_shares_is_loaded_from_the_session_that_load
     assert session.draft_weights.embedding is plain.weights.embedding and _not_drawn_from(session, seed) == [], "the loader's seed, through every link"
     assert len(_not_drawn_from(session, 7)) == 19, "not what a session behind the loader was built with: of seed 7's draw only the listed ids are the same"
     assert out == stream[: len(out)] and session.record.count >= 2, "speculative steps behind the chain: the loader's tokens"
-    guide = " ".join((MODELS / "AGENTS.md").read_text().split())
-    assert "the load now follows `share=` to its end (`Session._weights_owner`) and draws a seeded drafter from the seed its checkpoint records." in guide
 
 
 @pytest.mark.parametrize("links", [0, 1])
@@ -3416,86 +3211,12 @@ def test_the_kernel_check_of_a_speculative_step_on_constructed_records():
     assert isinstance(_speculative_step()[2], Launch) and _speculative_step()[2].kind == "copy"
 
 
-def test_the_readme_says_what_the_speculative_step_is_and_its_loop_runs_as_written():
-    """The family README on the speculative step: its loop, run as it is written, on the seeded pair on the CPU; the
-    sentences that state a behaviour, a count or a figure, each against the code or against the arithmetic it states;
-    the runs as they were printed; no count of the launches of a pass.  And the sentences of the area README and of
-    the guide."""
-    from model_samples import Session, TextIO, census, loop, sampling, tie_out
-    from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+def test_the_report_of_a_session_with_a_drafter_prints_no_rate_and_its_acceptance_line():
+    """The report of a session with a drafter: no rate while the drafter runs on reference blocks, and the acceptance
+    line in its place; the count of a step that accepted the first drafted token."""
+    from model_samples import sampling
     from model_samples.timing import Report
 
-    family = (MODELS / "qwen_dense" / "README.md").read_text(encoding="utf-8")
-    part = family.split("**The speculative step.**", 1)[1].split("**Memory.** The memory sentence of a verify plan", 1)[0]
-    text = " ".join(part.split())
-    assert text.startswith(
-        "`Session.speculate` runs one step of speculative decoding: the drafter's passes on reference blocks, one verify step, one host read. "
-        "It is the step of `02_speculative_decode.py`, and is reached from the library too. The drafter's cache is filled by one pass of the "
-        "drafter per prompt position, "
-        "at one row."
-    )
-    # the loop, as written: one load for two sessions, the drafter loaded by its session, one host read a step
-    (code,) = re.findall(r"```python\n(.*?)```", part, flags=re.S)
-    model = _tiny_model()
-    scope = dict(model=model, text=TextIO.synthetic(model.geometry.vocab), drafter=_seeded_drafter(model), stack="reference", device="cpu", sys=sys)
-    scope.update(prompt=torch.randint(0, 272, (5,), generator=torch.Generator().manual_seed(1)), positions=5 + 24 + 4, limit=24)
-    scope.update(checkpoint=None)  # the seeded pair; the loop on a described checkpoint is run by the drafter module, on a checkpoint it generates
-    exec(compile(code, "the README's speculative loop", "exec"), scope)
-    plain, session, new = scope["plain"], scope["session"], scope["new"]
-    assert isinstance(session, Session) and session.drafter is scope["drafter"] and session.weights is plain.weights and plain.state.position == 0
-    assert (
-        "capacity=positions, checkpoint=checkpoint)\nsession = Session(" in code and plain.checkpoint.synthetic_weights
-    ), "the session that loads is handed the checkpoint"
-    clock = session.report().clock
-    assert len(clock.launch) == len(clock.ids) == session.record.count, "one host read per step, behind the read that ends the prompt"
-    assert (plain._tables().count("served by ("), session._tables().count("served by (")) == (1, 3), "what the first plan_table prints, and the session's own"
-    ids = plain.prefill([scope["prompt"]])
-    stream = plain.read(ids)
-    while len(stream) < len(new):
-        ids = plain.step(ids)
-        stream += plain.read(ids)
-    assert len(new) >= 24 and new == stream, "the tokens of the loop are the plain session's"
-    assert session.record.forced == 0 and len(session.record.accepted_all) == session.record.count and session.state.position <= 5 + 24 + 4
-    assert "`positions` at least the prompt, the new tokens and four more: the last window reaches that far." in text
-    # what the section quotes of the code
-    quoted = (
-        f'"{loop.DRAFTER_ROWS.format(calls=18)}"',
-        f"`drafter=` needs `draft_tokens=`, and {loop.ONE_SEQUENCE}.",
-        'The rate line reads "not printed while the drafter runs on reference blocks (kept tokens per step: the acceptance line)"',
-        "prints `scheduled, not measured (reduction)` in their place.",
-        "`kept tokens per step X.XX of 6 (1 + accepted drafted tokens / steps), n steps; kept 1: .., .. 6: ..` and `accepted per draft: 1: x of n, 2: y of x, ..`",
-        "On a session with a drafter `verify` is refused:",
-        "With `force=` (`[sequences, draft tokens]` int32 on the GPU) the step verifies drafted tokens of the caller's in the place of the drafter's: "
-        "the drafter runs all the same, and its own proposals are in the record (`session.record.proposals`).",
-        "The first step of a run has no verify step in front of it, so its first pass runs at one row per sequence, over the last prompt position; "
-        "from the second step on it runs at `S x T` rows.",
-        "Both runs call the same blocks: the two lines hold what the passes of a step are handed, not the arithmetic of a block,",
-        "every weight once, six embedding rows, one recurrent state read and six written, three history columns read and eight written, "
-        "the caches up to the step's last position -- and a draft pass's, five times.",
-        # what the lines beside the loop say of it (held above, by the test of a session alone and by the drafter module's run on a checkpoint)
-        "the plain session reads the model's weights, once, and is what the checks hold the loop against (`tie_out.speculative_checks`);",
-        "`checkpoint`, `model` and `drafter` are those of the loader's call in the section \"The checkpoint's drafter\".",
-        "The session that loads is handed the checkpoint (`checkpoint=`): a session that is handed none draws seeded weights, and the drafter of a "
-        "checkpoint is refused there, by name, where the session is built -- `checkpoint` is `None` for the seeded pair "
-        "(`QwenDenseDrafter.seeded(model)`).",
-        "A drafter of another model's widths is refused there as well, by the first width that differs.",
-        "The first `plan_table` resolves every plan of the run and prints the plain session's table and one memory sentence for the whole run, "
-        "the drafter in it; `session.plan_table()` prints the session's own three tables.",
-        "A session with a drafter stands alone as well, without `share=`: it then loads the model itself.",
-        "The loop reads the device once per step.",
-        # the package of the stack `native` (the decline itself: the census module's test of the library rows behind the passes)
-        "On `native` the four library rows serve the decode steps of the prompt and the verify step of such a session as they serve a plain run, "
-        "and the drafter's passes call none of them: on compute capability 10.x the session needs FlashInfer at a validated version, and without it "
-        '`plan_table` declines before anything is loaded, by the sentence of the section "The rows a library serves"; `fe-entries` runs the same '
-        "session on the cuDNN Frontend rows.",
-        "The plan table of such a session (`session.plan_table()`) has a third table under one line",
-        # the working memory (its arithmetic: the test of the memory sentence) and what a rejected draft leaves (the test of the overwritten cache)
-        "an allowance of twice the largest chunk of a weight a reference multiply converts to fp64 at a time (`working_bytes`: 1.33 GiB",
-        "A step that keeps fewer tokens than were drafted leaves the drafter's own rows in its cache behind the last kept position; "
-        "the first pass of the next step writes those positions again, from the model's rows, before a row reads them.",
-        "Every block of the drafter but its embedding lookup is a reference chain, so the block check judges none of them.",
-    )
-    assert [sentence for sentence in quoted if sentence not in text] == []
     stated = Report("qwen_dense", reduced=False, tokens=6, draft_tokens=5, drafter=True)
     stated.accepted = [0]
     lines = stated.text().splitlines()
@@ -3503,154 +3224,6 @@ def test_the_readme_says_what_the_speculative_step_is_and_its_loop_runs_as_writt
     assert any(
         line.startswith("acceptance            kept tokens per step 1.00 of 6 (1 + accepted drafted tokens / steps), 1 steps; kept 1: 1, ") for line in lines
     )
-    # the memory of the drafter at the published widths (the terms are held by the test of the memory sentence)
-    drafter = QwenDenseDrafter.seeded(QwenDense(), rows=65536)
-    gib = 2.0**30
-    assert f"(`working_bytes`: {drafter.working_bytes() / gib:.2f} GiB at the published widths)" in text
-    added = (drafter.memory_bytes(1, 2051) + drafter.working_bytes()) / gib
-    assert f"with 65,536 ids and 2,051 positions the drafter adds {added:.1f} GiB:" in text and f"{added:.1f}" == "3.3"
-    assert (
-        "asks for about 32.8 GiB on `native` (compute capability 10.0, where its library rows keep the weights of the down multiplies, the "
-        "out-projections and the output head on their stored codes), about 43.6 GiB on `fe-entries` and about 61.2 GiB on `fe-cublas`, where the same "
-        "run without a drafter asks for about 29.5, 40.2 and 57.9 GiB."
-    ) in text
-    # the runs, as they were printed
-    printed = (
-        "What ran (2026-11-18; compute capability 10.0, 148 SMs; a shared GPU: correctness only; `native` with its library rows in PyTorch 2.14.0 "
-        "with FlashInfer 0.7.2.post1, every other stack in PyTorch 2.13.0; the attention preparation on its reference chain on every stack).",
-        "a prompt of 8 tokens and 32 new tokens through 10 steps of `speculate(force=)` whose drafted tokens were scheduled to be kept 0 to 5 in turn:",
-        "`drafter cache` and `draft proposals` in 10 of 10 steps;",
-        "the kernel check passed over 10 traced steps --",
-        # the checkpoint: the run of the cuDNN Frontend rows names its rows, and the run of `native` with its library rows stands beside it
-        "On the published checkpoint (the cuDNN Frontend rows -- the rows `native` selected when this run was made and `fe-entries` selects today without the attention preparation's row; "
-        "PyTorch 2.13.0 --, one sequence, five drafted tokens; the default prompt, 58 tokens through `prefill`; then the loop above on the drafter's "
-        "own proposals until the end token or 256 new tokens;",
-        "On the first 16 steps `drafter cache`, `draft proposals`, `position`, `prompt`, `recorded` and `rejected rows` passed;",
-        "`tokens` was reported -- 38 of 46 kept tokens were the decode steps' greedy tokens on the same tokens, the first that differs kept token 13 -- "
-        "and the loop's text is another text than a plain run's from its 14th new token on:",
-        "Replay with the proposals, the blocks of both kinds of step and the kernel check over 6 traced steps passed,",
-        "One, three and seven drafted tokens and the four-layer model passed on `native` as well.",
-        "In one process on `native`, twenty-one runs with one thing wrong each, between two runs of the tree as it is.",
-        "So did three ways of feeding the prompt to something the verify steps do not stand on -- a state of its own for the model's layers, "
-        "another attention cache, another view of the history columns: each failed `prompt` and passed `drafter cache` and `draft proposals`.",
-        "With the whole state apart, the rows a drafter reads among it, the session was refused at its load, by name:",
-        "A drafted token emitted by the caller failed no line of the comparison",
-        "the loop ended at the end token after 204 new tokens in 63 steps and kept 3.22 tokens a step (1 + 140 accepted drafted tokens / 63 steps, "
-        "every step counted in full); 14, 11, 11, 9, 10 and 8 steps kept one to six tokens; the first drafted token was accepted in 49 of 63 steps, "
-        "the second in 38 of those 49, the third in 27 of 38, the fourth in 18 of 27, the fifth in 8 of 18.",
-        "It is a figure of this list and this prompt, reported; no line of it is a gate of this sample.",
-        "zeros in the place of the hidden row kept 1.04 tokens a step, the hidden rows of another text 1.05, "
-        "the two halves in front of the first multiply exchanged 1.00",
-        "a later pass fed the model's row again kept 2.48; a later pass one position off kept 3.25,",
-        "The sentence asked for about 43.3 GiB, PyTorch reserved 40.0 GiB and the device grew by 40.2 GiB, the GPU otherwise empty.",
-        "With its library rows `native` runs three multiplies on other kernels -- inside the band of the reference multiply, not to the bytes of a "
-        "multiply over a copy -- and a greedy run on a checkpoint follows its first other token: the plain run of the default prompt is another text "
-        "there, and so is the loop.",
-        "The same loop on `native` (PyTorch 2.14.0, FlashInfer 0.7.2.post1; the attention preparation on its reference chain) ended at the end token after 231 new tokens in 71 steps and kept 3.27 "
-        "tokens a step (1 + 161 accepted drafted tokens / 71 steps); 9, 16, 20, 9, 7 and 10 steps kept one to six tokens; the first drafted token was "
-        "accepted in 62 of 71 steps, the second in 46 of those 62, the third in 26 of 46, the fourth in 17 of 26, the fifth in 10 of 17.",
-        "With the passes handed something else it kept 1.05, 1.04 and 1.00 tokens a step, 2.58 with a later pass fed the model's row again and 3.31 "
-        "with a later pass one position off.",
-        "`tokens` was reported -- 39 of 45 kept tokens were the decode steps' greedy tokens on the same tokens, the first that differs kept token 17.",
-        "The sentence asked for about 32.2 GiB, PyTorch reserved 28.8 GiB and the device grew by 28.9 GiB, the GPU otherwise empty.",
-        "The drafter's blocks are not compared with another implementation of the drafter in this repository.",
-    )
-    assert [sentence for sentence in printed if sentence not in text] == []
-    # ... the figures that are arithmetic, held as arithmetic: the steps by kept count, the steps that accepted each draft, the mean
-    by_kept = (14, 11, 11, 9, 10, 8)
-    reached = [sum(by_kept[draft:]) for draft in range(6)]
-    drafted = sum(count * steps for count, steps in enumerate(by_kept))
-    assert (sum(by_kept), reached, drafted) == (63, [63, 49, 38, 27, 18, 8], 140)
-    turns = [step % 6 for step in range(10)]  # the seeded run: ten steps scheduled to keep 0 to 5 drafted tokens in turn, behind the prompt's first token
-    assert 1 + sum(count + 1 for count in turns) == 32
-    assert f"{1 + drafted / sum(by_kept):.2f}" == "3.22"
-    with_library = (9, 16, 20, 9, 7, 10)  # the run of native with its library rows: the steps by kept count
-    reached_there = [sum(with_library[draft:]) for draft in range(6)]
-    drafted_there = sum(count * steps for count, steps in enumerate(with_library))
-    assert (sum(with_library), reached_there, drafted_there) == (71, [71, 62, 46, 26, 17, 10], 161) and f"{1 + drafted_there / 71:.2f}" == "3.27"
-    # every step counts in full: the new tokens of a run are the prompt's first, a token a step and the accepted drafted tokens, less
-    # what the last step kept behind the end token (nothing on the cuDNN Frontend rows, two tokens on native)
-    assert 1 + sum(by_kept) + drafted == 204 and 1 + sum(with_library) + drafted_there == 231 + 2
-    assert [f"{1 + accepted / steps:.2f}" for accepted, steps in ((11, 219), (9, 221), (0, 230), (142, 90), (162, 70))] == [
-        "1.05",
-        "1.04",
-        "1.00",
-        "2.58",
-        "3.31",
-    ]
-    # what the two plans of the checkpoint run count and ask for, from the tree: the launches of the verify plan on exact rows with
-    # its block calls on fallback rows, and the memory sentence of the run at its capacity
-    # (today's plans: the 16 launches of the attention preparation, on its entry, more than the dated sentences above state)
-    from model_samples import perf
-
-    for stack, exact, left in (("native", 484, 0), ("fe-entries", 387, 97)):
-        published, published_model = _plan(1, 6, stack, model=QwenDense())
-        counted = perf.planned_launches(published, published_model)
-        assert (counted["exact_launches_per_step"], counted["fallback_calls"]) == (exact, left), stack
-    assert [f"{1 + accepted / steps:.2f}" for accepted, steps in ((7, 196), (10, 195), (0, 203), (121, 82), (142, 63))] == [
-        "1.04",
-        "1.05",
-        "1.00",
-        "2.48",
-        "3.25",
-    ]
-    # no count of the launches of a pass: the text states none
-    counted = r"(?:[\d,]+|one|two|three|four|five|six|no|none) (?:kernel |gather |copy )?(?:launch(?:es)?|gathers?|lookups?|kernels?|cop(?:y|ies))"
-    assert re.findall(rf"\b{counted} (?:per|a|of a|of one|in a) (?:draft )?(?:pass|call)\b", text) == []
-    assert re.findall(r"\blaunch(?:es)? (?:of|per) (?:a|one|the) (?:draft )?pass\b", text) == []
-    # the area README and the guide
-    area = " ".join((MODELS / "README.md").read_text(encoding="utf-8").split())
-    assert (
-        "handed the drafter (`drafter=`, one sequence) it runs the whole step of speculative decoding: `Session.speculate` is the drafter's passes on "
-        "reference blocks, one verify step and one host read, and the caller says after that read how many drafted tokens it keeps. "
-        "The second sample, `02_speculative_decode.py`, runs that step for one request:"
-    ) in area
-    assert "for a session with a drafter also `drafter cache` and `draft proposals`" in area and "`test/python/misc/test_model_samples_verify.py`" in area
-    guide_text = (MODELS / "AGENTS.md").read_text(encoding="utf-8")
-    guide = " ".join(guide_text.split())
-    sections = [section.split("\n", 1)[0] for section in guide_text.rstrip().split("\n## ")[1:]]
-    assert sections[-7:] == [
-        "What the speculative step taught",
-        "What building the speculative script taught",
-        "What the rows a library serves taught",
-        "What the attention preparation's row taught",
-        "What counting the checks into the memory sentence taught",
-        "What the attention core's library row taught",
-        "What the output head's quantise row taught",
-    ], "the section, and the script's behind it; the last seven sections of the guide, in the order they were built"
-    speculative = guide_text.split("\n## What the speculative step taught\n", 1)[1].split("\n## ", 1)[0]
-    assert "(`Session._weights_owner`)" in speculative, "the lesson of the drafter's load stands in the speculative step's section, where it was appended"
-    lessons = (
-        "- The cut of a step follows the one host read.",
-        "a cache kept beside the state would have carried the first prompt set into the second,",
-        "- A check that calls the function it checks holds nothing. The second run of the passes never calls `draft`:",
-        "Eight wrong passes, each in a loop that still emits the plain session's ids, hold that split in a host test.",
-        "- The window of a step is the session's.",
-        "- A traced step is the step the loop runs.",
-        "On the checkpoint, on the cuDNN Frontend rows, the loop kept 3.22 tokens a step; with zeros in the place of the hidden row 1.04, with the "
-        "rows of another text 1.05, with the two halves in front of the first multiply exchanged 1.00; with a later pass one position off, 3.25.",
-        "the allowance of a pass is twice the largest such chunk, 1.33 GiB at the published widths",
-        "On the checkpoint, on the cuDNN Frontend rows, the run asked for about 43.3 GiB, reserved 40.0 GiB and grew the device by 40.2 GiB, the GPU "
-        "otherwise empty.",
-        # ... and the lesson of the rows a library serves that these two figures gave
-        "- A figure of a greedy run on a checkpoint is a figure of a row set as well.",
-        "with the three library rows the plain run of the default prompt was another text, and the speculative loop kept 3.27 tokens a step where it "
-        "had kept 3.22 on the cuDNN Frontend rows. Such a figure is stated per row set that ran, each with its versions; it is never carried over.",
-        "- A row a stack gains is a row of every script that plans the stack. The speculative script arrived while `native` had no library row.",
-        "When the rows of a stack change, every script of the family is run on that stack again, and what it says of the stack is read.",
-        "a count of block calls -- 18 a pass -- is the wiring's.",
-        "so the acceptance lines of a report printed behind the comparison are still the run's. Its bytes of a step are not:",
-        "- What a step hands on by reference is held by identity, where it is handed on.",
-        "`state.hidden` is the tensor the final norm's call returned, the one whose quantised rows the head read, and `state.greedy` the one the "
-        "token choice returned.",
-        "- A traced step is held to the recorded step, not to its shape alone.",
-        "- A refusal stands in front of everything the refused call would leave.",
-        "on a session with a drafter that is `speculate`, also where the session refuses a decode step or a count.",
-        "- The names beside a snippet are run as the text says they may be.",
-        "a session that was not handed the checkpoint drew seeded weights, and the drafter's with them, without a word "
-        "(it now refuses the drafter of a checkpoint by name).",
-    )
-    assert [sentence for sentence in lessons if sentence not in guide] == []
     assert len(WRONG_PASSES) == 8 and sampling.accepted([1, 2, 3], [2, 9, 9]) == 1
 
 

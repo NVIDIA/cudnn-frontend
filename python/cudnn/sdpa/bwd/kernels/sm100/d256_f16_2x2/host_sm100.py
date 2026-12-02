@@ -64,6 +64,7 @@ class SdpaBwdDslSm100D256(SdpaBwdDslSm107):
     # dV owns each KV tile; dQ/dK GEMMs and the GQA fold reduce in fixed order.
     # Persistent work claims only choose output ownership, never summation order.
     _DETERMINISTIC_SUPPORTED = True
+    _DETERMINISTIC_THD = True
     _IO_DTYPES = SdpaBwdDslSm107._IO_DTYPES
 
     # The half row serves per-batch kv lengths on its standalone surface (its body reads ``seq_kv_lens[b]`` under the
