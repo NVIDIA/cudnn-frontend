@@ -401,9 +401,9 @@ SM107_SMALL_D_NATIVE_LEGS = {(32, 32): frozenset(), (64, 64): frozenset({"THD", 
 SM107_SMALL_D_CGAS = {(32, 32): frozenset({1}), (64, 64): frozenset({1, 2})}
 
 
-def supports_native_d192_paged(d_shape, *, device_cc, fp8, paged, cga=None, split_kv=1):
-    """Native half D192/V128 page-pool loader, dense or ragged Q."""
-    return device_cc == (10, 7) and d_shape == (192, 128) and not fp8 and paged and cga in (None, 2) and split_kv == 1
+def supports_native_d192_multi_q(d_shape, *, device_cc, fp8, paged, thd, pack_gqa, cga=None, split_kv=1):
+    """Two-CTA half D192/V128 packing and paging domain."""
+    return device_cc == (10, 7) and d_shape == (192, 128) and not fp8 and cga in (None, 2) and ((paged and split_kv == 1) or (pack_gqa and not thd))
 
 
 def supports_native_d64_pack(d_shape, *, device_cc, fp8, paged, split_kv=1, cga=None, thd=False):
@@ -2531,11 +2531,10 @@ def make_cfg_d192(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
 
 
 def make_cfg_d192_paged(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
-    """Paged half D192/V128 in the shared native prefill body.
+    """Unsplit paged half D192/V128 configuration.
 
     Two CTAs keep Q/O and both K/V stages within 240 KiB, below the
-    version-0 descriptor window. The older nonpaged D192 body cannot read
-    page tables and retains its separate factory and admission boundary.
+    version-0 descriptor window.
     """
     if not params.paged_kv or params.cta_mma != 2 or (params.split_kv or 1) != 1:
         raise ValueError("sm107 d192xd128 paged: requires paged KV, two CTAs and no split")

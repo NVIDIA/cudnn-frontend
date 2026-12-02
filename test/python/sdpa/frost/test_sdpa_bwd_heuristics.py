@@ -479,11 +479,25 @@ def test_d192_fp8_pair_is_the_first_trailing_fallback(monkeypatch, cc):
         ("mxfp8", (10, 0), dict(h_kv=1, s_kv=512), False),  # unequal lengths: not measured
         ("fp8", (10, 0), dict(h_kv=1, dtype_o=cudnn.data_type.BFLOAT16), False),  # gradient dtypes not measured
         ("mxfp8", (10, 0), dict(h_kv=1, dtype_o=cudnn.data_type.HALF), False),
+        # S off the 128-key tile
+        ("fp8", (10, 0), dict(s_q=4000, s_kv=4000), True),  # MHA D128
+        ("mxfp8", (10, 3), dict(s_q=4000, s_kv=4000, causal=False), True),
+        ("fp8", (10, 3), dict(h_kv=1, s_q=4000, s_kv=4000), True),  # causal GQA D128 on cc 10.3
+        ("fp8", (10, 3), dict(d_qk=64, d_v=64, causal=False, s_q=4000, s_kv=4000), True),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, window_left=127, s_q=4000, s_kv=4000), True),
+        ("mxfp8", (10, 3), dict(h_kv=1, causal=False, s_q=4000, s_kv=4000), False),  # mask-free GQA MXFP8
+        ("mxfp8", (10, 0), dict(h_kv=1, causal=False, deterministic=True, s_q=4000, s_kv=4000), False),
+        ("mxfp8", (10, 3), dict(d_qk=64, d_v=64, h_kv=1, causal=False, s_q=4000, s_kv=4000), False),
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, h_kv=1, s_q=4000, s_kv=4000), True),  # causal GQA D64
+        ("mxfp8", (10, 0), dict(window_left=127, s_q=4000, s_kv=4000), False),  # not timed
+        ("mxfp8", (10, 0), dict(d_qk=64, d_v=64, deterministic=True, s_q=4000, s_kv=4000), False),  # not timed
+        ("fp8", (10, 0), dict(s_q=4000, s_kv=3968), False),  # unequal lengths
     ],
 )
 def test_sm100_quantized_bodies_lead_only_inside_their_box(monkeypatch, dt, cc, over, lead):
     """The SM100 / SM103 FP8 and MXFP8 bodies are offered by default: ahead of the backend inside the measured box
-    (study sm100_fp8_bwd_default_20261201), behind LAST_RESORT elsewhere; the FROST opt-in keeps them first everywhere.
+    (studies sm100_fp8_bwd_default_20261201 and, for S off the 128-key tile, sm100_fp8_bwd_offtile_20261201), behind
+    LAST_RESORT elsewhere; the FROST opt-in keeps them first everywhere.
     One representative graph per class."""
     from cudnn.engines.heuristics import is_backend_block, is_last_resort
     from cudnn.engines.manifest import MANIFEST
