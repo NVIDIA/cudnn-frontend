@@ -240,11 +240,17 @@ def _sm107_verify_partial_pack(row: str, facts) -> bool:
     return pack is not None and pack < facts.h_q // facts.h_kv
 
 
+def _sm107_paged_thd_wide(row: str, facts) -> bool:
+    """Rubin THD-Q prefill over page pools at D512 / D192x192 (the packing D512 2x2 and shared-lookahead classes): its own phase,
+    apart from dense-Q paged prefill and the verify graphs that fall back to it (rubin_paged_thd_pack_v4_20261202)."""
+    return row == "sdpa_fwd_prefill_sm107" and facts.thd and facts.has_paged_kv and (facts.d_qk, facts.d_v) in ((512, 512), (192, 192))
+
+
 def _sm107_paged_thd_pack_regime(row: str, facts) -> Optional[str]:
-    """Rubin THD prefill over page pools at D512 / D192x192: groups the row packs only in part (D512 2x2: 8 of 24 heads per
-    tile) or not at all (D192 groups not dividing the tile, e.g. 10 / 12) run a different regime from whole packs, so they key
-    apart (rubin_paged_thd_pack_v4_20261202). None for a whole pack or outside these classes."""
-    if row != "sdpa_fwd_prefill_sm107" or not (facts.thd and facts.has_paged_kv) or (facts.d_qk, facts.d_v) not in ((512, 512), (192, 192)):
+    """Within :func:`_sm107_paged_thd_wide`: groups the row packs only in part (D512 2x2: 8 of 24 heads per tile) or not at all
+    (D192 groups not dividing the tile, e.g. 10 / 12) run a different regime from whole packs, so they key apart. None for a whole
+    pack."""
+    if not _sm107_paged_thd_wide(row, facts):
         return None
     pack = _row_pack_group(row, facts)
     if pack is None or pack >= facts.h_q // facts.h_kv:
@@ -441,6 +447,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         phase = _paged_unpacked_band(row, facts) or phase
     if phase == "prefill" and _sm107_thd_split(row, facts):
         phase = "prefill_split"
+    if phase == "prefill" and _sm107_paged_thd_wide(row, facts):
+        phase = "prefill_thd"
     if getattr(facts, "deterministic", False):
         phase += "_det"  # only DETERMINISTIC_KEYED_ROWS get here
     if facts.has_paged_kv:
@@ -479,7 +487,7 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_long_cache"
     if group == "gqa" and phase == "verify" and _sm107_verify_partial_pack(row, facts):
         group = "gqa_partial"
-    if group == "gqa" and phase == "prefill":
+    if group == "gqa" and phase == "prefill_thd":
         group = _sm107_paged_thd_pack_regime(row, facts) or group
     # Off the 128-key tile dense KV cannot split and paged KV measures differently near the boundary: its own class, which
     # an on-tile study never answers.
@@ -1206,11 +1214,17 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "causal_br", False, "gqa", True): Entry(
         "always", None, "sm107_paged_wide_gaps_20261118"
     ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
+        "always", None, "sm107_paged_wide_gaps_20261118"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
+        "always", None, "sm107_paged_wide_gaps_20261118"
+    ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
         "always", None, "sm107_paged_wide_gaps_20261118"
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
-        "ge", 21.983, "rubin_paged_thd_pack_v4_20261202"
+        "always", None, "sm107_paged_wide_gaps_20261118"
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (576, 512), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
         "always", None, "sm107_paged_wide_gaps_20261118"
@@ -1256,46 +1270,53 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
         "ge", 5.292, "sm107_d128_window_mtp_verify_20261118", "tiles"
     ),
-    # study rubin_paged_thd_pack_v4_20261202 (208-SM Rubin, cuDNN 9.30.0.17; the inference benchmark's paged context graph (THD Q),
+    # study rubin_paged_thd_pack_v4_20261202 (208-SM Rubin, cuDNN 9.30.0.17; the inference benchmark's paged context graph (THD Q, keyed
+    # `prefill_thd`; dense-Q prefill and verify keep the `prefill` entries),
     # bottom-right causal or windowed, at the packing head; mean of 100 cold launches; train = v3's 284 cells pooled (D512 / D192x192,
     # KV 16-16384 on and off the tile, whole / partial / unpacked GQA groups keyed apart), fresh 90-cell holdout at new head pairs and
     # windows, scored once: changed 0.60-0.88 of the default, worst 1.060, and no holdout cell of these classes leads slower than the
     # backend. Windowed D192 failed the holdout both ways (no feature separates it): whole packs keep the v3 rules (v4 refit the same
     # thresholds), unpacked groups keep the earlier `always`. Classes whose holdout changed no cell keep their earlier entries)
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "causal_br", False, "gqa", False): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "causal_br", False, "gqa", False): Entry(
         "ge", 22.585, "rubin_paged_thd_pack_v4_20261202"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "causal_br", False, "gqa", True): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "causal_br", False, "gqa", True): Entry(
         "ge", 21.199, "rubin_paged_thd_pack_v4_20261202"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
         "ge", 8.0, "rubin_paged_thd_pack_v4_20261202", "kv"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "causal_br", False, "gqa_unpacked", True): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "causal_br", False, "gqa_unpacked", True): Entry(
         "ge", 7.355, "rubin_paged_thd_pack_v4_20261202", "kv"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "window", False, "gqa", False): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "window", False, "gqa", False): Entry(
         "ge", 7.5, "rubin_paged_thd_pack_v3_20261202", "kv"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "window", False, "gqa", True): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "window", False, "gqa", True): Entry(
         "ge", 22.492, "rubin_paged_thd_pack_v3_20261202"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "window", False, "gqa_unpacked", False): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "window", False, "gqa_unpacked", False): Entry(
         "always", None, "sm107_window_gaps_20261118"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "window", False, "gqa_unpacked", True): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "window", False, "gqa_unpacked", True): Entry(
         "always", None, "sm107_window_gaps_20261118"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill", "paged", "causal_br", False, "gqa_partial", False): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa", False): Entry(
         "always", None, "rubin_paged_thd_pack_v4_20261202"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill", "paged", "causal_br", False, "gqa_partial", True): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa", True): Entry(
+        "ge", 21.983, "rubin_paged_thd_pack_v4_20261202"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa_partial", False): Entry(
+        "always", None, "rubin_paged_thd_pack_v4_20261202"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa_partial", True): Entry(
         "ge", 24.594, "rubin_paged_thd_pack_v4_20261202"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
         "always", None, "sm107_paged_wide_gaps_20261118"
     ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill", "paged", "causal_br", False, "gqa_unpacked", True): Entry(
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa_unpacked", True): Entry(
         "always", None, "sm107_paged_wide_gaps_20261118"
     ),
     # study sm107_window_gaps_20261118 (208-SM Rubin, cuDNN 9.30.0.8; the inference benchmark's windowed paged generation graph, page 16,
@@ -1314,6 +1335,12 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry("ge", 33.293, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", False): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", True): Entry("always", None, "sm107_window_gaps_20261118"),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "window", False, "gqa", False): Entry(
+        "always", None, "sm107_window_gaps_20261118"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "window", False, "gqa", True): Entry(
+        "always", None, "sm107_window_gaps_20261118"
+    ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "q1", "paged", "window", False, "gqa", False): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "q1", "paged", "window", False, "gqa", True): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (256, 256), "mtp", "paged", "window", False, "gqa", False): Entry("always", None, "sm107_window_gaps_20261118"),
