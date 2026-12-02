@@ -2,6 +2,11 @@
 
 **This is an experimental API and subject to change.**
 
+`cudnn.ops.grouped_gemm_dglu_backward` is the public entry, used in the
+examples below. On an SM100-family GPU (tcgen05) it runs
+`grouped_gemm_dglu_wrapper_sm100`, the existing SM100-only name with the same
+arguments and outputs; other GPUs raise `RuntimeError`.
+
 ## JAX support
 
 **Canonical MXFP8 (block-scaled, dense weights):** the `jax.jit`-compatible entry point `grouped_gemm_dglu_jax_sm100` takes the canonical operands as keywords. They are `b_tensor` `(experts, n, k)`, already MMA-packed E8M0 `sfa_tensor`/`sfb_tensor` bytes (physical or flat), and an explicit `norm_const_tensor`, along with A `(m, k)`, saved C `(m, 2n)` BF16/FP16, prob `(m,)` fp32/bf16, alpha and beta `(experts,)` fp32, `d_dtype` e4m3, and `act_func` `"dswiglu"`, `"dgeglu"`, or `"dsituglu"`. It returns a `TupleDict` with the eager wrapper's keys (`dbias_tensor` and `amax_tensor` are None). It runs the Rubin dGLU kernel on SM107 and the SM100 kernel otherwise. The activation scalars are compile-time constants of the traced call, and `discrete_col_sfd=True` packs column scales by expert. Only `dprob` is zero-initialized, because the kernel accumulates into it; other outputs are not initialized, so rows at or past `padded_offsets[-1]` are unspecified, as in the Torch path. `grouped_gemm_dglu_wrapper_sm100` dispatches JAX inputs with dense `b_tensor` and `sfa_tensor` to it; set `sf_vec_size=32`, an e4m3 `d_dtype`, and `dprob_tensor=None`. dbias, discrete weights, deterministic reduction, dynamic scheduling, and `round_dgrad_to_input_dtype` raise `ValueError`.
@@ -211,7 +216,7 @@ SM100/SM103 limit.
 ```python
 activation = torch.empty((M, N, 1), device=a.device, dtype=torch.bfloat16)
 dprob.zero_()
-out = cudnn.grouped_gemm_dglu_wrapper_sm100(
+out = cudnn.ops.grouped_gemm_dglu_backward(
     a, c, None, padded_offsets, alpha, beta, prob, dprob,
     b_tensor=b, act_func="dgeglu", geglu_alpha=1.0,
     glu_clamp_min=-10.0, glu_clamp_max=10.0, linear_offset=0.0,
@@ -455,7 +460,7 @@ deterministic dprob, dprob agrees with the run without h to FP32 rounding.
   The default `generate_h=False` returns the original seven results.
 
 ```python
-outputs = grouped_gemm_dglu_wrapper_sm100(
+outputs = cudnn.ops.grouped_gemm_dglu_backward(
     a_tensor=a, c_tensor=c, sfa_tensor=sfa, padded_offsets=padded_offsets,
     alpha_tensor=alpha, beta_tensor=beta, prob_tensor=prob, dprob_tensor=dprob,
     b_tensor=b, sfb_tensor=sfb, norm_const_tensor=norm_const,
@@ -474,8 +479,9 @@ are unchanged. Giving only one of the two raises `ValueError`.
 - Class API: pass `sample_d_col=None` and `sample_sfd_col=None` at
   construction and `d_col_tensor=None`, `sfd_col_tensor=None` at every
   `execute()`. Other configurations raise `ValueError`.
-- Wrapper: `generate_d_col=False` returns `d_col_tensor` and `sfd_col_tensor`
-  as None. The default `generate_d_col=True` writes both.
+- `cudnn.ops.grouped_gemm_dglu_backward` and the wrapper: `generate_d_col=False`
+  returns `d_col_tensor` and `sfd_col_tensor` as None. The default
+  `generate_d_col=True` writes both.
 
 `cudnn.gemm.cutedsl.grouped.DGLU_OPTIONAL_SFD_COL` is `True` where the kernels
 support this; read it with `getattr(module, "DGLU_OPTIONAL_SFD_COL", False)`.
@@ -504,7 +510,7 @@ import cudnn
 import torch
 
 dprob.zero_()
-out = cudnn.grouped_gemm_dglu_wrapper_sm100(
+out = cudnn.ops.grouped_gemm_dglu_backward(
     a_tensor=a,
     c_tensor=c,
     sfa_tensor=None,
@@ -522,7 +528,7 @@ out = cudnn.grouped_gemm_dglu_wrapper_sm100(
 d_row, d_col, dprob, dbias, amax, sfd_row, sfd_col = out
 
 # Discrete mode replaces the dense weight arguments.
-out = cudnn.grouped_gemm_dglu_wrapper_sm100(
+out = cudnn.ops.grouped_gemm_dglu_backward(
     a_tensor=a, c_tensor=c, sfa_tensor=None,
     padded_offsets=padded_offsets, alpha_tensor=alpha, beta_tensor=beta,
     prob_tensor=prob, dprob_tensor=dprob,
@@ -567,12 +573,12 @@ overlap margin.
 **Dense mode:**
 
 ```python
-from cudnn import grouped_gemm_dglu_wrapper_sm100
+import cudnn
 from cuda.bindings import driver as cuda
 
 stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
-outputs = grouped_gemm_dglu_wrapper_sm100(
+outputs = cudnn.ops.grouped_gemm_dglu_backward(
     a_tensor=a,
     c_tensor=c,
     sfa_tensor=sfa,
@@ -614,7 +620,7 @@ d_row, d_col, dprob, dbias, amax, sfd_row, sfd_col = outputs
 **Discrete mode:**
 
 ```python
-outputs = grouped_gemm_dglu_wrapper_sm100(
+outputs = cudnn.ops.grouped_gemm_dglu_backward(
     a_tensor=a,
     c_tensor=c,
     sfa_tensor=sfa,

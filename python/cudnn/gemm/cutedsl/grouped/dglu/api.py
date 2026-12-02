@@ -1697,3 +1697,75 @@ grouped_gemm_dglu_wrapper_sm100.supports_bf16_canonical_layouts = True
 grouped_gemm_dglu_wrapper_sm100.supports_glu_layouts = GLU_LAYOUTS
 
 grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")
+
+
+def _check_backward_gpu(a_tensor) -> None:
+    """Raise unless the operands' GPU (the current GPU for JAX arrays) is SM100+ with tcgen05."""
+    if not cuda_is_available():
+        raise RuntimeError("CUDA is not available")
+    device = get_device(a_tensor) if detect_framework(a_tensor) == "torch" else None
+    major, minor = get_compute_capability(device.index if device is not None and device.type == "cuda" else None)
+    if not has_tcgen05(major):
+        raise RuntimeError(f"grouped_gemm_dglu_backward requires SM100+ with tcgen05 (not cc 12.x), found SM{major * 10 + minor}")
+
+
+def grouped_gemm_dglu_backward(
+    a_tensor: torch.Tensor,
+    c_tensor: torch.Tensor,
+    sfa_tensor: Optional[torch.Tensor],
+    padded_offsets: torch.Tensor,
+    alpha_tensor: torch.Tensor,
+    beta_tensor: torch.Tensor,
+    prob_tensor: Optional[torch.Tensor],
+    dprob_tensor: Optional[torch.Tensor],
+    b_tensor: Optional[torch.Tensor] = None,
+    sfb_tensor: Optional[torch.Tensor] = None,
+    generate_dbias: bool = False,
+    b_ptrs: Optional[torch.Tensor] = None,
+    sfb_ptrs: Optional[torch.Tensor] = None,
+    n: Optional[int] = None,
+    b_dtype: Optional[torch.dtype] = None,
+    b_major: str = "k",
+    norm_const_tensor: Optional[torch.Tensor] = None,
+    acc_dtype: Optional[torch.dtype] = None,
+    d_dtype: Optional[torch.dtype] = None,
+    cd_major: str = "n",
+    mma_tiler_mn: Tuple[int, int] = (256, 256),
+    cluster_shape_mn: Optional[Tuple[int, int]] = None,
+    sf_vec_size: int = 16,
+    sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
+    vector_f32: bool = False,
+    m_aligned: int = 256,
+    discrete_col_sfd: bool = False,
+    act_func: str = "dswiglu",
+    linear_offset: Optional[float] = None,
+    geglu_alpha: float = 1.702,
+    glu_clamp_max: float = 7.0,
+    glu_clamp_min: float = -7.0,
+    situ_beta1: float = 4.0,
+    situ_beta2: float = 25.0,
+    epilogue_op: Optional[str] = None,
+    use_dynamic_sched: bool = False,
+    use_single_group_runtime_offsets: bool = False,
+    current_stream: Optional[cuda.CUstream] = None,
+    round_dgrad_to_input_dtype: bool = False,
+    activation_tensor: Optional[torch.Tensor] = None,
+    deterministic: bool = False,
+    glu_layout: str = "interleaved_32",
+    generate_h: bool = False,
+    generate_d_col: bool = True,
+) -> TupleDict:
+    """Grouped GEMM dGLU backward: the public entry, selected by the operands' GPU.
+
+    Takes the arguments of :func:`grouped_gemm_dglu_wrapper_sm100` and returns the same ``TupleDict``. SM100-family
+    GPUs with tcgen05 run :func:`grouped_gemm_dglu_wrapper_sm100`; other GPUs raise ``RuntimeError``. See
+    docs/operations/gemm_fusions/grouped_gemm_dglu.md.
+    """
+    _check_backward_gpu(a_tensor)
+    return grouped_gemm_dglu_wrapper_sm100(**locals())
+
+
+grouped_gemm_dglu_backward.supports_canonical_layouts = True
+grouped_gemm_dglu_backward.supports_bf16_canonical_layouts = True
+grouped_gemm_dglu_backward.supports_glu_layouts = GLU_LAYOUTS
+grouped_gemm_dglu_backward.supports_gate_then_up_precisions = grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_precisions

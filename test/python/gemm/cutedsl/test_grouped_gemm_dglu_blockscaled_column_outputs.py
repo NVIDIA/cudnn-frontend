@@ -262,9 +262,9 @@ def test_dglu_column_outputs_come_in_pairs(given):
 
 @pytest.mark.L0
 def test_dglu_wrapper_without_column_outputs():
-    """grouped_gemm_dglu_wrapper_sm100 with generate_d_col=False returns d_col and sfd_col as None and the row outputs
-    and dprob of the full launch."""
-    from cudnn import grouped_gemm_dglu_wrapper_sm100
+    """cudnn.ops.grouped_gemm_dglu_backward with generate_d_col=False returns d_col and sfd_col as None and the row
+    outputs and dprob of the full launch."""
+    import cudnn
 
     problem = make_problem(ROUTINGS["uneven"], seed=5)
     rows = int(problem["offsets"][-1].item())
@@ -272,7 +272,7 @@ def test_dglu_wrapper_without_column_outputs():
     deterministic = not is_rubin()
 
     def run(generate_d_col):
-        outputs = grouped_gemm_dglu_wrapper_sm100(
+        outputs = cudnn.ops.grouped_gemm_dglu_backward(
             a_tensor=problem["a"],
             c_tensor=problem["c"],
             sfa_tensor=problem["sfa"].view(torch.float8_e8m0fnu),
@@ -323,7 +323,7 @@ def test_dglu_without_column_outputs_rejections():
         generate_d_col=False,
     )
     with pytest.raises(ValueError, match="generate_d_col"):
-        cudnn.grouped_gemm_dglu_wrapper_sm100(
+        cudnn.ops.grouped_gemm_dglu_backward(
             a_tensor=problem["a"].to(torch.bfloat16),
             sfa_tensor=None,
             b_tensor=problem["b"].to(torch.bfloat16),
@@ -333,7 +333,7 @@ def test_dglu_without_column_outputs_rejections():
         )
     # MXFP4 A/B with a BF16 D: no column scales to skip.
     with pytest.raises(ValueError, match="sample_d_col"):
-        cudnn.grouped_gemm_dglu_wrapper_sm100(
+        cudnn.ops.grouped_gemm_dglu_backward(
             a_tensor=problem["a"].view(torch.uint8)[:, : HIDDEN // 2].contiguous().view(torch.float4_e2m1fn_x2),
             sfa_tensor=problem["sfa"].view(torch.float8_e8m0fnu),
             b_tensor=problem["b"].view(torch.uint8)[..., : HIDDEN // 2].contiguous().view(torch.float4_e2m1fn_x2),
@@ -369,3 +369,30 @@ def test_dglu_without_column_outputs_rejections():
     assert api.check_support()
     with pytest.raises(ValueError, match="d_col_tensor"):
         api.execute(**{**tensors, "d_col_tensor": torch.empty_like(d)})
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("capability", [(9, 0), (12, 0)])
+def test_dglu_backward_rejects_other_gpus(monkeypatch, capability):
+    """cudnn.ops.grouped_gemm_dglu_backward runs on SM100-family GPUs only."""
+    import cudnn
+    from cudnn.gemm.cutedsl.grouped.dglu import api
+
+    monkeypatch.setattr(api, "get_compute_capability", lambda device_index=None: capability)
+    problem = make_problem(ROUTINGS["uneven"], seed=5)
+    with pytest.raises(RuntimeError, match="grouped_gemm_dglu_backward requires SM100"):
+        cudnn.ops.grouped_gemm_dglu_backward(
+            a_tensor=problem["a"],
+            c_tensor=problem["c"],
+            sfa_tensor=problem["sfa"].view(torch.float8_e8m0fnu),
+            padded_offsets=problem["offsets"],
+            alpha_tensor=problem["alpha"],
+            beta_tensor=problem["beta"],
+            prob_tensor=problem["prob"],
+            dprob_tensor=torch.zeros(problem["rows"], 1, 1, device="cuda", dtype=torch.float32),
+            b_tensor=problem["b"],
+            sfb_tensor=problem["sfb"].view(torch.float8_e8m0fnu),
+            norm_const_tensor=torch.ones(1, device="cuda", dtype=torch.float32),
+            d_dtype=torch.float8_e4m3fn,
+            sf_vec_size=SF_VEC_SIZE,
+        )
