@@ -2594,10 +2594,12 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         # Keep the default bounded to the measured GQA4/GQA8 family; other
         # supported groups remain explicit tuning candidates. This also
         # covers a long declared envelope replayed with short live lengths.
-        # Rubin paged THD on the D512 2x2 / shared D256 lookahead: packing shares each K/V page across the group and
-        # keeps a short-Q graph from launching one mostly-empty tile per head.
+        # Rubin paged THD on the D512 2x2 and the shared lookahead's envelope widths (measured: D512, D192/V192): packing
+        # shares each K/V page across the group and keeps a short-Q graph from launching one mostly-empty tile per head.
+        # Exact D256 keeps its order (unmeasured as a default).
         packed_shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga))
-        prefer = _prefer_thd_pack_gqa(caps, facts) or _rubin_paged_thd_pack(facts, packed_shape, split_kv)
+        measured = (facts.d_qk, facts.d_v) != (256, 256) and _rubin_paged_thd_pack(facts, packed_shape, split_kv)
+        prefer = _prefer_thd_pack_gqa(caps, facts) or measured
         return (True, False) if prefer else (False, True)
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
