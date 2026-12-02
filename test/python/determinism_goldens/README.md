@@ -10910,3 +10910,97 @@ From `test/python`:
 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 python -m pytest sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py -m "L0 or L1"
 ```
+
+### Canonical grouped GLU with internal 128-row pairing — SM100, 2026-12-02 UTC
+
+Qualification of the Blackwell `gate_then_up` implementation on top of
+`f8902420e37302886226e224e9150f03ba529d6b`. It loads paired, intact gate/up
+128-row scale atoms and has no SFB permutation warp or local permutation.
+External parameter, bias and saved-C order remains `[gate | up]`; output
+quantization-scale packing is unchanged. H+quant now admits its default
+256x256 tile / (2,1) cluster as well as explicit 128x256 / (1,1).
+
+NVIDIA GB200, SM100, 152 SMs; Torch 2.13.0a0+8145d630e8.nv26.06 / CUDA 13.3;
+CuTe DSL 4.8.0, in separate processes with isolated caches and confirmed
+compiler libraries for CUDA 12.9 and 13.4. FE reports 1.34.0. The FE-only
+environment resolves cuDNN 92501, while importing the existing TE build first
+resolves 92600; these OSS kernels execute independently of the backend.
+The CUDA 12 column qualifies the DSL compiler, not an all-CUDA-12 deployment.
+Import paths and source hashes are recorded by the validation harness.
+
+| Suite | DSL CUDA 12.9 | DSL CUDA 13.4 |
+| --- | --- | --- |
+| Ordinary GLU branch layouts, L0+L1 | 185 passed | 185 passed |
+| H+amax layouts and determinism, L0+L1 | 58 passed | 58 passed |
+| H+quant gate order, natural ranks, and legacy, L0+L1 | 278 passed, 6 skipped | 278 passed, 6 skipped |
+| Unmodified dGLU regression, L0+L1 | 35 passed | 35 passed |
+
+The six H+quant skips per flavor are E5M3 cases requiring SM107, not failing
+Blackwell cases. SM103, SM107 and JAX execution are unverified in this run.
+BF16 is an unchanged control. H+amax/H+quant are forward-only fusions;
+the separate dGLU API provides the tested backward regression.
+
+Added coverage includes F=N/2 of 128/256/384, K tails (MXFP8 K=528; NVFP4
+K=544/576/1056), empty experts, optional bias/prob, saved C and the class API
+without C, packed/discrete weights, 1CTA/2CTA, and ordinary GLU cluster-N
+1/2/4. H+amax covers packed SMEM/TMEM Hadamard and discrete SMEM Hadamard.
+H+quant covers D BF16/FP4 crossed with absent RHT, row-BF16, row-FP4 and
+column-FP4 RHT outputs. F=384 explicitly retains the F%128 contract; F%256
+is not a new requirement.
+
+Every numerical check retains the existing independent GEMM, SwiGLU, H16
+and physical-scale decoding references and tolerances. Raw-byte checks cover
+all returned payloads/scales, saved C, amax where defined, replay, input
+preservation, and the corresponding interleave32 computation. Existing
+expert isolation/reorder/duplicate/removal and changed-input graph checks
+remain enabled. Three default-2CTA golden records are copied byte-for-byte
+from the qualified #3069 implementation (`db58b520`); no numerical baseline
+or tolerance is regenerated to accept the new internal layout.
+
+Warm stress uses 3000 warm and 3000 poisoned launches per configuration:
+ordinary MXFP8 1CTA / NVFP4 2CTA, both H+amax Hadamard locations, and
+H+quant row-BF16/row-FP4/column-FP4. Each arm has zero mismatches; unsafe
+controls fail 200/200. The persistent kernels launch one block per SM,
+below the control's three blocks per SM; this is not a proof of race freedom
+or multi-resident-block coverage. H+amax also passes delayed-producer tests.
+
+On the final source, Compute Sanitizer synccheck and memcheck each report
+**6 passed, zero errors** across ordinary GLU, H+amax and default H+quant
+boundary cases. Host API error reporting is disabled to exclude compiler
+symbol-version probes; device memory and synchronization checking remain
+enabled. PTX inspection confirms C shared stores precede `tcgen05.wait::ld`
+and the second-pair accumulator release. Ordinary no-C keeps its later,
+data-dependent release. The subset-warp barriers use unaligned synchronization.
+
+The expanded matrix exposes a discrete F=128 / cluster-N>1 output alias
+through CuTe's static singleton RestN mode; this also reproduces on #3069.
+Synccheck additionally exposes aligned named barriers inside warp subsets;
+the same barrier sites exist in the previous source, but a baseline sanitizer
+rerun was not recorded. Logical-N store predicates and unaligned subset
+barriers address these without changing valid legacy arithmetic.
+
+Existing TE checkout `0a50b3437e55e07b025b54f7ebffc8532be07398`, without source
+edits: the focused full-MLP forward/backward suite has 50 passes and one
+legacy-interleave32 quantized-weight delayed-gradient dummy-pointer assertion
+failure. The previous FE `db58b520` reproduces the same 50/1 result; the failed
+case passes in isolation on the candidate. This is recorded as an existing
+integration test failure, not an all-green suite. A separate test-only shim
+omitting TE's tile overrides passes 15 RHT-training/changed-input graph tests;
+compile records confirm the canonical H+quant **2CTA** path actually executes.
+The unit-scale recipe disables the FWD activation second-level scale only;
+BWD gradient scaling is unchanged.
+
+Commands from `test/python`, repeated in each compiler environment:
+
+```bash
+export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu_branch_layout.py -m "L0 or L1" -q -rs
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_layout.py gemm/cutedsl/test_grouped_gemm_glu_hadamard_determinism.py -m "L0 or L1" -q -rs
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_gate_then_up.py gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_canonical.py gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant.py -m "L0 or L1" -q -rs
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up.py -m "L0 or L1" -q -rs
+```
+
+Sanitizers use `CUDNN_TEST_NO_ISOLATION=1`, `--report-api-errors no`,
+`--target-processes all`, `--error-exitcode 99`, and pytest `-m L0 -k
+'interleave128_boundaries or default_and_advertised_geometry' -s` on the
+ordinary GLU, H+amax layout and H+quant gate-order suites.
