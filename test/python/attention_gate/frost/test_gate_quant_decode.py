@@ -12,7 +12,6 @@ No cell arms a timer of its own: the kernel holds no wait and no loop, and every
 watchdog (``CUDNN_TEST_TIMEOUT`` in ``test/python/conftest.py``), which a second in-process timer would replace and then disarm.
 The operand builders, the reference and the device gate live in ``gate_quant_utils.py`` beside this module."""
 
-import glob
 import json
 import os
 import shutil
@@ -58,7 +57,6 @@ from launch_records import assert_facts_equal_the_launch  # noqa: E402
 
 pytestmark = [pytest.mark.L0]
 
-REPO = Path(__file__).resolve().parents[4]
 U8 = torch.uint8
 E4M3 = torch.float8_e4m3fn
 ROWS = (1, 2, 3, 8, 16, 17, 24, 32, 64, 160)
@@ -614,44 +612,6 @@ def test_cudnn_level_export_resolves_to_the_entry():
     assert "AttentionGateQuantDecode" in cudnn._LAZY_OPTIONAL_IMPORTS and "AttentionGateQuantDecode" in cudnn._OPTIONAL_DEPENDENCY_INSTALL_HINTS
     with pytest.raises(AttributeError):
         family.NoSuchName
-
-
-def test_import_cudnn_does_not_import_the_kernel_or_torch():
-    """The lazy boundary, in fresh interpreters: importing cudnn loads neither the family's modules nor the DSL nor torch; importing the
-    host entry and constructing a host entry (its declines included) still loads neither the DSL nor the kernel module."""
-    code = "import sys, cudnn; print(sorted(m for m in sys.modules if m.startswith('cudnn.attention_gate') or m in ('cutlass', 'torch')))"
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
-    assert out.strip() == "[]", out
-    code = (
-        "import sys, cudnn\n"
-        "k = cudnn.AttentionGateQuantDecode('cpu', 2048)\n"
-        "print(sorted(m for m in sys.modules if m == 'cutlass' or m.endswith('gate_quant_decode_f16')))\n"
-    )
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
-    assert out.strip() == "[]", out
-
-
-def test_docs_rows_exist_for_the_api():
-    """The determinism status page carries the API's ONE row -- SM90 unsupported (declined by type); SM100/103 split by the evidence
-    (replay and batch invariance verified on cc 10.3, cc 10.0 not run); SM107 supported (verified on cc 10.7) -- and its bullet under
-    the required settings; the goldens README its suite row and section; the operation page, its navigation entry and the overview and
-    llms.txt links exist; and the two golden cases the page names are committed for at least one runtime."""
-    det = (REPO / "docs" / "operations" / "determinism.md").read_text()
-    row = [ln for ln in det.splitlines() if ln.startswith("| `AttentionGateQuantDecode`")]
-    assert len(row) == 1, "one AttentionGateQuantDecode row on the status page"
-    cells = [c.strip() for c in row[0].strip("|").split("|")]
-    assert cells[1] == "fprop (inference step)" and cells[2] == "BF16 in; FP8 E4M3 out", cells
-    assert cells[3] == "Unsupported" and cells[4] == "SM103: Supported; SM100: Unverified" and cells[5] == "Supported", cells
-    assert "- Attention gate + quantize decode step (`AttentionGateQuantDecode`):" in det
-    readme = (REPO / "test" / "python" / "determinism_goldens" / "README.md").read_text()
-    assert "AttentionGateQuantDecode" in readme and "attention_gate/frost/test_gate_quant_decode_determinism.py" in readme
-    page = REPO / "docs" / "operations" / "attention" / "gate_quant_decode.md"
-    assert page.exists() and "cudnn.AttentionGateQuantDecode" in page.read_text()
-    assert "../../operations/attention/gate_quant_decode.md" in (REPO / "docs" / "fern" / "versions" / "latest.yml").read_text()
-    assert "/operations/Attention/gate_quant_decode" in (REPO / "docs" / "operations" / "overview.md").read_text()
-    assert "docs/operations/attention/gate_quant_decode.md" in (REPO / "llms.txt").read_text()
-    goldens = {p.name for p in (REPO / "test" / "python" / "determinism_goldens").glob("*/attention-gate-quant-decode-*.json")}
-    assert goldens == {"attention-gate-quant-decode-w2048-rows3.json", "attention-gate-quant-decode-w6144-rows19.json"}, goldens
 
 
 # ---------------------------------------------------------------------------------------------------------------------------

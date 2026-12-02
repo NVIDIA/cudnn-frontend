@@ -10,8 +10,8 @@ from frost_test_utils import requires_dsl
 
 @pytest.mark.L0
 @requires_dsl
-@pytest.mark.parametrize("dtype,page", [(torch.bfloat16, 16), (torch.float16, 64)])
-def test_paged_packed_split(dtype, page):
+@pytest.mark.parametrize("dtype,page,d_qk,d_v", [(torch.bfloat16, 16, 192, 128), (torch.float16, 64, 192, 128), (torch.float16, 64, 160, 96)])
+def test_paged_packed_split(dtype, page, d_qk, d_v):
     import cudnn
     from test_sdpa_fwd_paged_sm100 import _run_graph
     from test_sdpa_fwd_dsl_sm107 import _rubin_only
@@ -22,7 +22,7 @@ def test_paged_packed_split(dtype, page):
         3,
         32,
         2,
-        192,
+        d_qk,
         page,
         1024 // page,
         [1023, 85, 0],
@@ -30,7 +30,7 @@ def test_paged_packed_split(dtype, page):
         dtype=dtype,
         stats=True,
         s_q=8,
-        d_v=128,
+        d_v=d_v,
         sink=True,
         window_left=127,
         causal_br=True,

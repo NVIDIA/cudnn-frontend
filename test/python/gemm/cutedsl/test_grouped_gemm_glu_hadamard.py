@@ -1147,7 +1147,8 @@ TMEM_POST_RHT_AMAX_REPEATS = 64
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 @pytest.mark.parametrize("act_func", ["swiglu", "srelu"])
-def test_grouped_gemm_glu_hadamard_tmem_post_rht_amax_matches_smem_repeated(request, act_func):
+@pytest.mark.parametrize("cd_dtype", [pytest.param(torch.bfloat16, id="bf16"), pytest.param(torch.float16, id="fp16")])
+def test_grouped_gemm_glu_hadamard_tmem_post_rht_amax_matches_smem_repeated(request, act_func, cd_dtype):
     """The TMEM post-RHT amax equals the shared-memory path, bit for bit, on every back-to-back launch.
 
     In the TMEM path the Hadamard MMA's A operand and accumulator share TMEM columns, and both
@@ -1156,7 +1157,7 @@ def test_grouped_gemm_glu_hadamard_tmem_post_rht_amax_matches_smem_repeated(requ
     changes the amax (or hangs). Prob leaves each expert's amax to a few tokens so that a single
     misread round is visible, and the launches are queued without host synchronization.
     """
-    case = _build_srelu_option_case(request)
+    case = _build_srelu_option_case(request, c_dtype=cd_dtype, d_dtype=cd_dtype)
     inputs, _ = case
     prob = inputs["prob_tensor"]
     spiky = torch.full_like(prob, 1.0 / 64)

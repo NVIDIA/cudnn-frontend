@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """
-DSL prefill SDPA kernel — classic half pipeline, D32/D64/D128 and D192/V128, SM107.
+DSL prefill SDPA kernel — classic half pipeline, D32/D64/D128, SM107.
 
 The native pipeline uses two Q slabs and softmax warpgroups, four correction
 warps, and the persistent scheduler. D128 at CGA2 keeps four KV stages
@@ -18,15 +18,13 @@ the coordinates fold to the unpacked case. THD uses device length metadata
 and per-sequence output descriptors, including changed lengths under replay.
 
 The 32- and 64-wide tiles below run four KV stages at CGA1. D64 also
-serves native packing. D192/V128 uses two KV stages at CGA2; its
-240 KiB of operand buffers stay inside the version-0 descriptor window.
+serves native packing.
 
-**Head-dim tile flavors (``TemplateParams.d_flavor`` in {32, 64, 128, 192}).**  One
-body, four ``Cfg`` geometries: ``make_cfg_d32`` / ``make_cfg_d64`` /
-``make_cfg_d128`` use equal K/O widths; ``make_cfg_d192`` uses K=192,
-O=128. The factories set the widths and everything coupled to them -- the
+**Head-dim tile flavors (``TemplateParams.d_flavor`` in {32, 64, 128}).**  One
+body, three ``Cfg`` geometries: ``make_cfg_d32`` / ``make_cfg_d64`` /
+``make_cfg_d128`` use equal K/O widths. The factories set the widths and everything coupled to them -- the
 Q/K/V/O TMA boxes and swizzle atoms (64-byte rows at TILE_K = 32), the BMM1
-k-step count (``TILE_K / 16``: 2 / 4 / 8 / 12), BMM2's N, the O slab and the TMEM O
+k-step count (``TILE_K / 16``: 2 / 4 / 8), BMM2's N, the O slab and the TMEM O
 slot width (``config_sm107.d128_family_tmem_layout``: S 0 / 128, P in the S
 tails, O at 256 + qs * TILE_O, STATS at the top).  Any head dim D <= TILE_K
 with D % 8 == 0 rides the width: the TMA descriptors carry the TRUE extents
@@ -77,7 +75,7 @@ from dataclasses import dataclass, replace
 # `import` usable as a standalone driver.
 from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.config_sm107 import d128_family_tmem_layout
-from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q.config import make_cfg_d32, make_cfg_d64, make_cfg_d128, make_cfg_d192
+from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q.config import make_cfg_d32, make_cfg_d64, make_cfg_d128
 
 TEMPLATE_NAME = "prefill_d128_f16"
 from cudnn.sdpa.fwd.config_sm107 import KV_MASK_BOOL_WORD, KV_MASK_ADDITIVE_16, KV_MASK_ADDITIVE_F32
@@ -93,9 +91,8 @@ from cudnn.sdpa.fwd.config_sm107 import (
 from cudnn.sdpa.fwd.config_sm107 import BIAS_MAX_HW_UPPER_BOUND
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
-# The D192 record widens K while retaining the 128-column V/O tile.
 # A plain import retains the default D128 geometry.
-_MAKE_CFG = {32: make_cfg_d32, 64: make_cfg_d64, 128: make_cfg_d128, 192: make_cfg_d192}
+_MAKE_CFG = {32: make_cfg_d32, 64: make_cfg_d64, 128: make_cfg_d128}
 if PARAMS.d_flavor not in _MAKE_CFG:
     raise ValueError(f"prefill_d128_f16_sm107: d_flavor must be one of {sorted(_MAKE_CFG)}; got {PARAMS.d_flavor}")
 CFG, _TMA = _MAKE_CFG[PARAMS.d_flavor](PARAMS)

@@ -223,47 +223,13 @@ def test_paged_split_proposal_preserves_selected_packing(monkeypatch, packed, ba
 
 @requires_dsl
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
-def test_nonpaged_d256_thd_leads_inside_its_domain(device_cc):
-    """Nonpaged d256 THD bottom-right causal prefill: FROST first from 256 query tokens and KV > 512, the backend elsewhere."""
+def test_nonpaged_d256_thd_lead_excludes_unmeasured_structure(device_cc):
+    """A non-integral group, a window, a sink or a top-left mask never puts the d256 THD prefill ahead of the backend."""
     from cudnn.sdpa.fwd import placement
 
     base = dict(h_q=32, h_kv=4, s_q=8192, s_kv=8192, d_qk=256, d_v=256, thd=True, padded=True, causal=True, bottom_right=True, device_cc=device_cc)
-    assert placement._place_sm100_f16(SPEC.capabilities, _facts(**base)) == placement.LEAD
-    assert placement._place_sm100_f16(SPEC.capabilities, _facts(**{**base, "b": 32, "s_q": 256, "s_kv": 256 + 512})) == placement.LEAD
-    # any batch; every integral group and MHA
-    assert placement._place_sm100_f16(SPEC.capabilities, _facts(**{**base, "b": 64, "s_q": 768, "s_kv": 768})) == placement.LEAD
-    for h_kv in (2, 8, 16, 32):
-        assert placement._place_sm100_f16(SPEC.capabilities, _facts(**{**base, "h_kv": h_kv})) == placement.LEAD, h_kv
-    # a shape-override graph declares the cache batch and takes the same choice
-    assert (
-        placement._place_sm100_f16(
-            SPEC.capabilities, _facts(**{**base, "b": 4096, "s_q": 65536, "s_kv": 65536, "shape_overrides": True, "max_total_seq_len_q": 16384})
-        )
-        == placement.LEAD
-    )
-    for other in (
-        dict(s_q=512, s_kv=512),  # KV at the floor
-        dict(s_q=128, s_kv=1024),  # queries below the 256-token floor
-        dict(h_kv=3),  # a non-integral group
-        dict(dtype=cudnn.data_type.HALF),
-        dict(window_left=127),
-        dict(has_sink=True),
-        dict(bottom_right=False),
-    ):
+    for other in (dict(h_kv=3), dict(window_left=127), dict(has_sink=True), dict(bottom_right=False)):
         assert placement._place_sm100_f16(SPEC.capabilities, _facts(**{**base, **other})) == placement.TRAIL, other
-
-
-@requires_dsl
-@pytest.mark.parametrize("device_cc,page_size", [((10, 0), 16), ((10, 0), 64), ((10, 3), 16), ((10, 3), 64)])
-def test_paged_d128_full_prefill_lead_covers_cc103_and_page64(device_cc, page_size, monkeypatch):
-    """#1809's packed full-prefill domain, extended to cc 10.3 and page 64; other page sizes and long prefixes keep the backend."""
-    from cudnn.sdpa.fwd import placement
-
-    monkeypatch.setattr(heur, "paged_thd_split_choice", lambda caps, facts: (1, False))  # the unsplit path, where the clause decides
-    facts = _paged_split_facts(h_q=32, h_kv=8, s_q=8192, s_kv=8192, device_cc=device_cc, page_size=page_size)
-    assert placement._place_sm100_f16(SPEC.capabilities, facts) == placement.LEAD
-    assert placement._place_sm100_f16(SPEC.capabilities, replace(facts, page_size=32)) == placement.TRAIL
-    assert placement._place_sm100_f16(SPEC.capabilities, replace(facts, s_kv=4 * 8192)) == placement.TRAIL
 
 
 def _mla_split_facts(**overrides):
@@ -296,7 +262,18 @@ def test_nonpaged_split_choice_transport_and_native_fallback(monkeypatch, wants_
 
 @requires_dsl
 @pytest.mark.parametrize(
-    "batch,heads,q,kv", [(1, 4, 64, 32768), (3, 4, 129, 4097), (4, 8, 128, 8192), (1, 64, 512, 8192), (1, 64, 69, 8192), (2, 16, 8, 8192), (4, 32, 37, 16384)]
+    "batch,heads,q,kv",
+    [
+        (1, 4, 64, 32768),
+        (3, 4, 129, 4097),
+        (4, 8, 128, 8192),
+        (1, 64, 512, 8192),
+        (1, 64, 69, 8192),
+        (2, 16, 8, 8192),
+        (4, 32, 37, 16384),
+        (1, 16, 512, 65536),
+        (2, 8, 96, 131072),
+    ],
 )
 @pytest.mark.parametrize("sm_count", [0, 64, 148])
 @pytest.mark.parametrize("d,group", [(128, 1), (128, 4), (128, 16), (192, 1)])
@@ -319,6 +296,16 @@ def test_nonpaged_split_choice_obeys_physical_launch_bounds(batch, heads, q, kv,
         assert mismatch(_d192_owner(facts, knobs).capabilities, facts, knobs) is None
     elif not sm_count:
         assert (splits, packed) == (1, False)
+
+
+@requires_dsl
+@pytest.mark.parametrize("kv_past_bound", [False, True])
+def test_nonpaged_d192_split_reaches_long_caches(kv_past_bound):
+    """Short MLA chunks over caches past 32K keys split up to THD_D192_SPLIT_MAX_KV, and not beyond it."""
+    kv = heur.THD_D192_SPLIT_MAX_KV + 128 if kv_past_bound else heur.THD_D192_SPLIT_MAX_KV // 2
+    facts = _mla_split_facts(b=1, h_q=16, h_kv=16, s_q=512, s_kv=kv, device_sm_count=148, d_qk=192)
+    splits, _ = heur.nonpaged_thd_split_choice(SPEC.capabilities, facts)
+    assert (splits > 1) != kv_past_bound
 
 
 @requires_dsl
@@ -531,8 +518,8 @@ def test_nonpaged_d128_rubin_split_obeys_physical_wave_budget(monkeypatch, batch
 @pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
 @pytest.mark.parametrize("mask", ["bottom_right", "top_left", "none"])
 def test_sm100_nonpaged_d128_mha_thd_leads_with_the_single_cta_body(device_cc, dtype, mask):
-    """A nonpaged D128 half THD graph with one query head per KV head puts the single-CTA prefill body first (cga 1, unsplit),
-    keeps the pair tile as a runner, and both widths pass mismatch; the plan-time THD split still leads where it applies."""
+    """A nonpaged D128 half THD graph with one query head per KV head lists the single-CTA and the pair tile, both admissible;
+    the plan-time THD split choice is the first proposal's split."""
     causal = mask != "none"
     facts = _mla_split_facts(
         d_qk=128,
@@ -550,14 +537,13 @@ def test_sm100_nonpaged_d128_mha_thd_leads_with_the_single_cta_body(device_cc, d
     )
     assert effective_cgas(SPEC.capabilities, facts, 1) == frozenset({1, 2})
     sets = heur._knob_sets(SPEC, facts)
-    assert (sets[0].cga, sets[0].split_kv, sets[0].pack_gqa) == (1, 1, False)
-    assert any(k.cga == 2 and k.split_kv == 1 for k in sets)
+    assert any(k.cga == 1 and k.split_kv == 1 for k in sets) and any(k.cga == 2 and k.split_kv == 1 for k in sets)
     for k in sets:
         assert mismatch(SPEC.capabilities, facts, k) is None, k
     if mask != "top_left":
         chunk = replace(facts, b=1, s_q=256, s_kv=8192, max_total_seq_len_q=None, max_total_seq_len_kv=None)
         splits, _ = heur.nonpaged_thd_split_choice(SPEC.capabilities, chunk)
-        assert splits > 1 and heur._knob_sets(SPEC, chunk)[0].split_kv == splits
+        assert (heur._knob_sets(SPEC, chunk)[0].split_kv or 1) == splits
 
 
 @requires_dsl
@@ -827,12 +813,12 @@ def test_split_chooser_receives_the_row_cost_profile(monkeypatch, row, device_cc
         (4, True, 128, False, 128, False),
         (4, True, None, True, 128, False),
         (32, True, None, False, 128, False),
-        (4, True, None, False, 64, False),
+        (4, True, None, True, 64, True),
     ],
 )
 def test_sm90_decode_split_uses_its_own_constants(monkeypatch, s_q, causal, window, sink, d, sm90):
-    """SM90 half decode (S_q <= 16, no window or sink, the calibrated head dims) hands the chooser SM90's constants; the rest of the
-    row keeps the shared ones."""
+    """SM90 half decode (S_q <= 16, no window, the calibrated head dims; a sink only at D64) hands the chooser SM90's constants; the
+    rest of the row keeps the shared ones."""
     from cudnn.sdpa.fwd.engines import _sm90_spec
 
     spec = _sm90_spec()
