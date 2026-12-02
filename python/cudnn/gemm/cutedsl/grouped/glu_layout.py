@@ -9,7 +9,6 @@ parameter/checkpoint layout; ``interleaved_32`` is the existing MMA/epilogue ord
 import cutlass
 import cutlass.cute as cute
 
-
 GLU_LAYOUTS = ("interleaved_32", "gate_then_up")
 
 
