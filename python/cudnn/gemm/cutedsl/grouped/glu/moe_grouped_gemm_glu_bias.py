@@ -57,6 +57,7 @@ from ..moe_streaming_input_block_tile_scheduler import (
     streaming_signal_workspace_bytes_after_counter,
 )
 from cudnn.frost.tile_dsl.consume import release_zero
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 
 class MoEGroupedGemmGluBiasBf16Kernel:
@@ -1387,7 +1388,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1590,7 +1591,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor

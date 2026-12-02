@@ -55,6 +55,7 @@ from ..moe_kernel_helpers import (
     can_implement_bf16_grouped_gemm,
     compute_grid,
 )
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 
 def atomic_add_bf16x2(ptr, val_fp32_lo, val_fp32_hi, *, loc=None, ip=None):
@@ -1572,7 +1573,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1681,7 +1682,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor

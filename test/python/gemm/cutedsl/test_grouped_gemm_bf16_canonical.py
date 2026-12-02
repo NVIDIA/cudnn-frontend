@@ -233,3 +233,88 @@ def test_kernels_size_shared_memory_for_the_compile_target(arch):
     capacities = json.loads(proc.stdout.strip().splitlines()[-1])
     expected = get_smem_capacity_in_bytes(arch[: -len("a")])
     assert capacities == dict.fromkeys(("gemm", "glu", "dglu", "wgrad"), expected)
+
+
+TMEM_ALLOC_PROBE = """
+import collections
+import json
+import re
+import sys
+
+import cutlass.cute as cute
+import torch
+
+import cudnn
+from gemm.cutedsl.test_grouped_gemm_dglu_bf16_utils import make_grouped_gemm_dglu_bf16_problem
+from gemm.cutedsl.test_grouped_gemm_glu_bf16_utils import make_grouped_gemm_glu_bf16_problem
+
+operation, glu_layout = sys.argv[1:]
+barriers = collections.Counter()
+compile_ = cute.compile
+
+
+def count_barriers(*args, **kwargs):
+    compiled = compile_(*args, **kwargs)
+    barriers.update(" ".join(found) for found in re.findall(r"^\\s*(bar\\.sync|barrier\\.sync)\\s+(\\d+, \\d+);", compiled.__ptx__, re.M))
+    return compiled
+
+
+cute.compile = count_barriers
+if operation == "glu":
+    p = make_grouped_gemm_glu_bf16_problem()
+    cudnn.grouped_gemm_glu_wrapper_sm100(
+        a_tensor=p["a"].squeeze(-1),
+        sfa_tensor=None,
+        padded_offsets=p["offsets"],
+        alpha_tensor=p["alpha"],
+        b_tensor=p["b_reference"],
+        prob_tensor=p["prob"].view(-1),
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        generate_c=True,
+        glu_layout=glu_layout,
+    )
+else:
+    p = make_grouped_gemm_dglu_bf16_problem()
+    cudnn.grouped_gemm_dglu_wrapper_sm100(
+        a_tensor=p["a"].squeeze(-1),
+        c_tensor=p["c"].squeeze(-1),
+        sfa_tensor=None,
+        padded_offsets=p["offsets"],
+        alpha_tensor=p["alpha"],
+        beta_tensor=p["beta"],
+        prob_tensor=p["prob"].view(-1),
+        dprob_tensor=torch.zeros_like(p["prob"].view(-1)),
+        b_tensor=p["b_reference"],
+        b_major="k",
+        d_dtype=torch.bfloat16,
+        glu_layout=glu_layout,
+    )
+print(json.dumps(barriers))
+"""
+
+
+@pytest.mark.parametrize("glu_layout", ["interleaved_32", "gate_then_up"])
+@pytest.mark.parametrize("operation", ["glu", "dglu"])
+def test_tmem_alloc_wait_is_a_subset_barrier(operation, glu_layout, tmp_path):
+    """The MMA and epilogue warps wait for the TMEM allocation at two different statements, so that named barrier
+    (id 3, 160 threads) is the unaligned ``barrier.sync``, never ``bar.sync``.
+
+    Compiled in a fresh process, so no cache skips the compile."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    env = dict(
+        os.environ,
+        CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
+        CUTE_DSL_DISABLE_FILE_CACHING="1",
+        CUTE_DSL_KEEP_PTX="1",
+        CUTE_DSL_DUMP_DIR=str(tmp_path),
+        PYTHONPATH=os.pathsep.join(sys.path),
+    )
+    proc = subprocess.run([sys.executable, "-c", TMEM_ALLOC_PROBE, operation, glu_layout], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    barriers = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert barriers.get("barrier.sync 3, 160") == 2 and "bar.sync 3, 160" not in barriers, barriers
