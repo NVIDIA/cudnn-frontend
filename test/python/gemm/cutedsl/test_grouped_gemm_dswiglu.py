@@ -184,6 +184,28 @@ def test_grouped_gemm_dswiglu_wrapper_fp8(
 
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
+def test_grouped_gemm_dswiglu_wrapper_int64_offsets(request):
+    """int64 padded_offsets, as torch.cumsum returns for int64 counts."""
+    _test_grouped_gemm_dswiglu_wrapper(
+        ab_dtype=torch.float8_e4m3fn,
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.float8_e4m3fn,
+        b_major="k",
+        cd_major="n",
+        acc_dtype=torch.float32,
+        mma_tiler_mn=(256, 256),
+        cluster_shape_mn=(2, 1),
+        sf_vec_size=32,
+        sf_dtype=torch.float8_e8m0fnu,
+        vector_f32=False,
+        discrete_col_sfd=False,
+        request=request,
+        offsets_dtype=torch.int64,
+    )
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
 @pytest.mark.parametrize(
     "ab_dtype",
     [
@@ -459,6 +481,7 @@ def _test_grouped_gemm_dswiglu_wrapper(
     vector_f32,
     discrete_col_sfd,
     request,
+    offsets_dtype=torch.int32,
 ):
     try:
         from cudnn import grouped_gemm_dswiglu_wrapper_sm100
@@ -494,6 +517,7 @@ def _test_grouped_gemm_dswiglu_wrapper(
         sf_dtype=cfg["sf_dtype"],
         sf_vec_size=cfg["sf_vec_size"],
         m_aligned=cfg["m_aligned"],
+        offsets_dtype=offsets_dtype,
     )
 
     inputs, _ = allocate_grouped_gemm_dswiglu_tensors(

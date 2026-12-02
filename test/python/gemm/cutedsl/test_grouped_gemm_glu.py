@@ -76,7 +76,8 @@ def _apply_grouped_gemm_cfg_overrides(cfg, cfg_overrides=None):
     [(False, "k"), (True, "k"), (True, "n")],
     ids=["bf16-dense", "bf16-discrete-k-major", "bf16-discrete-n-major"],
 )
-def test_grouped_gemm_glu_wrapper_bf16(discrete, b_major):
+@pytest.mark.parametrize("offsets_dtype", [torch.int32, torch.int64], ids=["offsets-int32", "offsets-int64"])
+def test_grouped_gemm_glu_wrapper_bf16(discrete, b_major, offsets_dtype):
     from cudnn.tensor_adapter import has_tcgen05
 
     if not has_tcgen05(torch.cuda.get_device_capability()[0]):
@@ -94,7 +95,7 @@ def test_grouped_gemm_glu_wrapper_bf16(discrete, b_major):
     kwargs = dict(
         a_tensor=problem["a"],
         sfa_tensor=None,
-        padded_offsets=problem["offsets"],
+        padded_offsets=problem["offsets"].to(offsets_dtype),
         alpha_tensor=problem["alpha"],
         bias_tensor=problem["bias"],
         prob_tensor=problem["prob"],

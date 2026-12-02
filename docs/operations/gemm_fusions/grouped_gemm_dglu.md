@@ -68,7 +68,7 @@ For padded rows `M`, reduction dimension `K`, compact gradient width `N`, and
 - discrete `b_ptrs`: contiguous CUDA int64 pointers to expert `(N, K)` BF16
   matrices, with `n=N`, `b_dtype=torch.bfloat16`, and `b_major="k"` or `"n"`;
 - `C`: `(M, 2N, 1)`, stride `(2N, 1, 2M*N)`, BF16/FP16/FP32;
-- `padded_offsets`: `(L,)` int32 cumulative 256-aligned ends;
+- `padded_offsets`: `(L,)` int32 or int64 cumulative 256-aligned ends (values fit in int32);
 - `alpha`, `beta`: `(L,)` FP32; `prob`: `(M, 1, 1)` FP32;
 - caller-zeroed `dprob`: `(M, 1, 1)`, stride `(1, 1, 1)`, FP32;
 - `D_row`: `(M, 2N, 1)`, stride `(2N, 1, 2M*N)`, BF16/FP16/FP32;
