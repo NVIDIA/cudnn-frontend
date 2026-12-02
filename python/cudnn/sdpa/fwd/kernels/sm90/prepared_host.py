@@ -262,7 +262,9 @@ def _launch(
         strides = lse_strides
         if cutlass.const_expr(kernel.thd_varlen and not split_partials):
             strides = (0, cutlass.Int64(kernel.thd_lse_head_stride), 1) if lse_head_major else (0, 1, kernel.h_q)
-        lse = cute.make_tensor(lse_ptr, cute.make_layout((batch * kernel.split_kv, kernel.h_q, caps[4]), stride=strides))
+        # A batch-invariant split's Stats slab holds (ms, L): twice the split-major planes.
+        planes = batch * kernel.split_kv * (2 if cutlass.const_expr(getattr(kernel, "bi_split", False)) else 1)
+        lse = cute.make_tensor(lse_ptr, cute.make_layout((planes, kernel.h_q, caps[4]), stride=strides))
     sinks = None
     if cutlass.const_expr(kernel.has_sink):
         sinks = cute.make_tensor(sinks_ptr, cute.make_layout((kernel.h_q,), stride=(1,)))
@@ -286,7 +288,7 @@ def _launch(
         table = cute.make_tensor(block_table_ptr, cute.make_layout(table_shape, stride=table_strides))
         table_v = cute.make_tensor(block_table_v_ptr, cute.make_layout(table_shape, stride=table_v_strides))
         kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream, table, table_v)
-    elif cutlass.const_expr(score_max is not None):
+    elif cutlass.const_expr(bias is not None or score_max is not None):
         kernel(
             q,
             k,
@@ -306,8 +308,6 @@ def _launch(
             bias=bias,
             score_max=score_max,
         )
-    elif cutlass.const_expr(bias is not None):
-        kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream, None, None, bias)
     else:
         kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream)
 
@@ -344,7 +344,8 @@ def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, t
         ptr(dtype),
         ptr(dtype),
         ptr(dtype),
-        ptr(dtype),
+        # A batch-invariant split stores its raw FP32 O partials (three_wg's bi_split).
+        ptr(cutlass.Float32) if getattr(kernel, "bi_split", False) else ptr(dtype),
         ptr(cutlass.Float32, 4) if has_lse else None,
         ptr(cutlass.Float32, 4),
         ptr(cutlass.Int32, 4),

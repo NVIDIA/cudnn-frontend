@@ -290,9 +290,12 @@ class SdpaFwdKnobs:
     # partials there, in the separate reduction pass's own order, instead of a second launch. None and False are the
     # two-launch form. Meaningful with split_kv > 1 only; a row that cannot run it for the plan declines the request.
     cluster_reduce: Optional[bool] = None
+    # Batch-invariant rows only: run each absolute KV chunk in its own CTA and fold them with the ordered fixup (True), or
+    # fold every chunk in the row's CTA (None / False). The same bits either way; split_kv then is the chunk count.
+    kv_chunk_split: Optional[bool] = None
 
     # The 0/1 knobs: a public record carries them as ints, the native field is a bool.
-    _BOOL_KNOBS = ("pack_gqa", "cluster_reduce")
+    _BOOL_KNOBS = ("pack_gqa", "cluster_reduce", "kv_chunk_split")
 
     # field name -> cudnn.knob_type member name (resolved lazily: the compiled
     # module is not importable at class-definition time in every build).
@@ -306,6 +309,7 @@ class SdpaFwdKnobs:
         ("warp_spec_cfg", "WARP_SPEC_CFG"),
         ("swap_ab", "SWAP_AB"),
         ("cluster_reduce", "CLUSTER_K_REDUCE"),
+        ("kv_chunk_split", "KV_CHUNK_SPLIT"),
     )
 
     def to_public(self) -> dict:
@@ -1304,6 +1308,24 @@ def _sm120_tile_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts",
     return None
 
 
+def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
+    """Whether a packed GQA group must divide tile_m (``pack_gqa_requires_divisible``).
+
+    The Rubin half policy row is not an engine: it answers for the fixed body
+    its packed d32-d256 set resolves to, so candidate generation and the study
+    keys follow the owner's packing contract.
+    """
+    if not capabilities.pack_gqa_requires_divisible or capabilities.implementation or capabilities.sm_lo != 107:
+        return capabilities.pack_gqa_requires_divisible
+    if capabilities.is_fp8 or capabilities.is_mxfp8 or not _sm107_shared_half.in_domain(facts):
+        return True
+    try:
+        geometry = select_sm107_half_geometry(facts, replace(knobs or SdpaFwdKnobs(), pack_gqa=True))
+    except ValueError:
+        return True
+    return getattr(geometry, "pack_gqa_requires_divisible", True)
+
+
 def pack_gqa_partial(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
     """Whether the flavor this graph lowers onto packs a proper divisor of a
     GQA group that does not divide tile_m (``pack_gqa_partial_d_shapes``).
@@ -1943,16 +1965,14 @@ def _bias_arm_decline(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
 
 
 def sm90_wide_head_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
-    """Why the SM90 row declines a graph past D 512 (exact paged MLA decode only, config_sm90.head_dims_mismatch), or None."""
+    """Why the SM90 row declines a graph past D 512 (exact MLA decode only, config_sm90.head_dims_mismatch), or None."""
     from cudnn.sdpa.fwd.config_sm90 import head_dims_mismatch
 
     return head_dims_mismatch(
         facts.d_qk,
         facts.d_v,
-        h_q=facts.h_q,
         h_kv=facts.h_kv,
         s_q=facts.s_q,
-        page_size=facts.page_size if facts.has_paged_kv else 0,
         thd=facts.thd,
         sink=facts.has_sink,
         bias=facts.has_bias,
@@ -1981,6 +2001,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "this engine serves sdpa() forward graphs only"
     if knobs is not None and not isinstance(knobs, SdpaFwdKnobs):
         return f"knob request is a {type(knobs).__name__}, not SdpaFwdKnobs — wrong operation's vocabulary"
+    if knobs is not None and knobs.kv_chunk_split and not capabilities.batch_invariant:
+        return "KV_CHUNK_SPLIT=1 (one absolute KV chunk per CTA) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
         return "CLUSTER_K_REDUCE=1 (the split-KV partials reduced inside the launch) is a form of the SM100 D256 swap-AB split decode tile; this engine has no such form"
     delegated = (facts.d_qk, facts.d_v)
@@ -2611,7 +2633,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             # SM80 maps each MMA row to (query, subhead), so a group may
             # straddle tile boundaries without padding or a divisibility rule.
             _sm80_packs_across_tiles = capabilities.sm_lo == 80 and facts.h_kv > 0 and facts.h_q > 0 and facts.h_q % facts.h_kv == 0
-            _requires_divisible = capabilities.pack_gqa_requires_divisible
+            _requires_divisible = pack_gqa_requires_divisible(capabilities, facts, knobs)
             if (
                 not pack_gqa_supported(facts.h_q, facts.h_kv, _pg_tile_m, partial=_partial, requires_divisible=_requires_divisible)
                 and not _decode_packs_whole_group
@@ -2701,7 +2723,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "native D576x512 THD split requires the matching cuDNN Frontend native extension"
     if facts.thd and _selected_d_shape(capabilities, facts, knobs) in capabilities.thd_excluded_d_shapes:
         return "this native head-dimension flavor requires dense Q; THD origins are not wired"
-    if facts.thd and capabilities.thd_d_shapes is not None and (facts.d_qk, facts.d_v) not in capabilities.thd_d_shapes:
+    if (
+        facts.thd
+        and capabilities.thd_d_shapes is not None
+        and (facts.d_qk, facts.d_v) not in capabilities.thd_d_shapes
+        and not _config_sm107.supports_paged_thd_envelope(
+            _selected_d_shape(capabilities, facts, knobs), device_cc=facts.device_cc, fp8=facts.is_fp8 or facts.is_mxfp8, paged=facts.has_paged_kv
+        )
+    ):
         return f"THD (ragged) rides the packed native-tile leg on this engine (shapes {sorted(capabilities.thd_d_shapes)}); the head-dim envelope is dense-only"
     if facts.thd and capabilities.sm_lo == 107 and not (facts.is_fp8 or facts.is_mxfp8) and (facts.d_qk, facts.d_v) == (64, 64):
         if _selected_d_shape(capabilities, facts, knobs) != (64, 64) or not _config_sm107.supports_native_d64_pack(
@@ -2956,7 +2985,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             and _selected_d_shape(capabilities, facts, knobs) in ((512, 512), SM100_NATIVE_D576_SHAPE)
             and not native_d512_dense_leg(capabilities, facts, knobs)
         ):
-            return "native SM107 half paged D512/D576 requires dense Q and two-CTA MMA"
+            return "native SM107 half paged D512/D576 requires the two-CTA 2x2 body"
         if capabilities.sm_lo == 120:
             reason = _prepared_decline_reason(capabilities, facts, knobs.split_kv if knobs is not None else None)
             if reason is not None:
@@ -3884,6 +3913,7 @@ def _sm107_half_specs():
                 d_shapes=body_shapes.get(name, frozenset({(32, 32), (64, 64), (128, 128), (192, 128)})),
                 epilogue_gate=name in (_sm107_mid_half.LOOKAHEAD, _sm107_mid_half.SWAP_AB),
                 epilogue_gate_d_shapes=(base.epilogue_gate_d_shapes if name in (_sm107_mid_half.LOOKAHEAD, _sm107_mid_half.SWAP_AB) else None),
+                pack_gqa_requires_divisible=name not in _sm107_small_half.IMPLEMENTATIONS or _sm107_small_half.pack_gqa_requires_divisible(name),
                 score_max=name == _sm107_small_half.MULTI_Q,
                 score_sum_exp=name == _sm107_small_half.MULTI_Q,
                 score_stats_d_shapes=base.score_stats_d_shapes if name == _sm107_small_half.MULTI_Q else None,
@@ -5508,9 +5538,19 @@ def lower_dsl_prefill(
             facts.thd
             and lowering_row_name == "sdpa_fwd_prefill_sm107"
             and api.flavor == (512, 512)
-            and not facts.has_paged_kv
+            and (not facts.has_paged_kv or api._rubin_native_d512_leg())
             and facts.epilogue_gate_t is None
             and api.split_kv == 1
+        )
+        or (
+            # The shared SM100 lookahead over Rubin page pools, at D256 and its envelopes (D192/V192).
+            facts.thd
+            and lowering_row_name == "sdpa_fwd_prefill_sm107"
+            and api.flavor == (256, 256)
+            and facts.has_paged_kv
+            and not (facts.is_fp8 or facts.is_mxfp8)
+            and facts.epilogue_gate_t is None
+            and (api.split_kv == 1 or api.packed_thd_split)
         )
         or (
             facts.thd
@@ -6192,8 +6232,7 @@ def _sm90_specs():
         implementation=_sm90_bi_owner.NAME,
         score_max=False,
         packed_score_max_d_shapes=frozenset(),
-        split_kv_supported=False,
-        split_d_shapes=frozenset(),
+        split_d_shapes=frozenset(shape for shape in three_wg.d_shapes if max(shape) <= 256),
         bias=False,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,

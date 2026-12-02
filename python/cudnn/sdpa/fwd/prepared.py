@@ -787,6 +787,7 @@ class DenseLaunchSpec:
         "gate_expect",
         "split",
         "fp32_partial",
+        "bi_split",
         "fused_split",
         "combine",
         # The split sink combine takes the per-batch Q lengths (int32 (B,)) after the sink pointer: a plan with a split sink AND the dense padded-Q
@@ -896,6 +897,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.split = int(api.split_kv)
     s.fused_split = bool(getattr(api, "_cluster_combine", False))
     s.fp32_partial = bool(api._fp32_partial_split()) if s.split > 1 else False
+    # A batch-invariant split types the O port FP32 itself and doubles the Stats region (the native binder's bi_split).
+    s.bi_split = bool(getattr(api, "_bi_split", lambda: False)())
     s.expect = {n: str(getattr(api, f"{n}_desc").dtype).split(".")[-1] for n in ("q", "k", "v", "o")}
     if s.split > 1:  # the main kernel writes the split-major partial slabs, in the partial dtype
         s.expect["o"] = str(api._partial_torch_dtype()).split(".")[-1]
@@ -983,7 +986,22 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
             )
 
         owner = fn = None
-        if not s.fused_split:
+        if getattr(api, "batch_invariant", False):
+            # The batch-invariant class's ordered fixup, on the dense combine's positional frame.
+            from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
+
+            owner = bi_fixup.compile_ptr(
+                dtype_o=api._combine_dtype_tag(),
+                d_v=s.d_v,
+                has_lse=api.lse_desc is not None,
+                stats_log2=bool(api.stats_log2),
+                has_sink=bool(s.has_sink),
+                has_q_lens=s.combine_q_lens,
+            )
+            fn = positional_entry(owner)
+            if fn is None:
+                raise NotImplementedError("the batch-invariant fixup artifact exposes no positional tvm-ffi entry")
+        elif not s.fused_split:
             # The combine kernel's FORM (a plan-time specialization: the declared B / H_q / S_q, the split and the plan's device,
             # never a runtime value; _split_combine_decode_grid states the rule and reads the device the adapter recorded).
             decode_grid = _split_combine_decode_grid(api, s.b, s.qh, s.s_q_max, s.split)

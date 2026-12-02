@@ -440,15 +440,14 @@ def native_d64_mismatch(
     return None
 
 
-def head_dims_mismatch(
-    d_qk, d_v, *, h_q=0, h_kv=0, s_q=0, page_size=0, thd=False, sink=False, bias=False, causal=False, bottom_right=False, windowed=False
-) -> str | None:
-    """Why ``(d_qk, d_v)`` is outside the D envelope, or None; D_QK != D_V is served."""
+def head_dims_mismatch(d_qk, d_v, *, h_kv=0, s_q=0, thd=False, sink=False, bias=False, causal=False, bottom_right=False, windowed=False) -> str | None:
+    """Why ``(d_qk, d_v)`` is outside the D envelope, or None; D_QK != D_V is served. Exact D576/V512 is MLA decode: the
+    head count, page size and dense or paged K/V follow the D512 body's own rules (PackGQA, paged KV)."""
     if (d_qk, d_v) == MLA_DECODE_SHAPE and all(isinstance(d, numbers.Integral) for d in (d_qk, d_v)):
         plain_decode = not (thd or sink or bias or windowed) and (not causal or bottom_right)
-        if h_kv == 1 and h_q in (8, 16, 64, 128) and 1 <= s_q <= 8 and page_size == 64 and plain_decode:
+        if h_kv == 1 and 1 <= s_q <= 8 and plain_decode:
             return None
-        return "SM90 D576/V512 requires dense Q, page_size=64, H_KV=1, H_Q in (8,16,64,128), S_q <= 8 and unmasked or bottom-right causal decode"
+        return "SM90 D576/V512 requires dense Q, H_KV=1, S_q <= 8 and unmasked or bottom-right causal decode"
     for value in (d_qk, d_v):
         if isinstance(value, bool) or not isinstance(value, numbers.Integral) or not 0 < value <= D_TILE or value % D_ALIGN:
             return (
@@ -775,8 +774,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError("packed_score_max requires the unsplit, nonpaged D192/V128 THD row port")
     if params.head_tile == MLA_PREFILL_SHAPE[0] and not (params.has_score_max or params.packed_score_max):
         raise ValueError("SM90 native D192/V128 requires score_max")
-    if params.head_tile == 576 and (flavor != D512_FLAVOR or params.page_size != 64 or params.thd_varlen):
-        raise ValueError("SM90 D576 requires dense Q and the page-64 three-warpgroup kernel")
+    if params.head_tile == 576 and (flavor != D512_FLAVOR or params.thd_varlen):
+        raise ValueError("SM90 D576 requires dense Q and the three-warpgroup D512 body")
     if params.bias_fp32 and not params.has_bias:
         raise ValueError(f"{name} bias_fp32 names the dtype of a bias the specialization does not bind")
     if params.has_score_max and (params.thd_varlen or params.page_size or params.split_kv != 1 or params.batch_invariant):
@@ -792,8 +791,10 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if params.batch_invariant:
         if flavor != D512_FLAVOR:
             raise ValueError(f"{name} has no batch-invariant class; the three-warpgroup body serves it")
-        if params.scale_mode != SCALE_POSITIVE or params.has_bias or params.split_kv != 1:
-            raise ValueError(f"{name} batch-invariant class requires a positive scale, no bias and split_kv 1")
+        if params.scale_mode != SCALE_POSITIVE or params.has_bias:
+            raise ValueError(f"{name} batch-invariant class requires a positive scale and no bias")
+        if params.split_kv != 1 and (bi_chunk_tiles(params) == 0 or params.thd_varlen):
+            raise ValueError(f"{name} batch-invariant split needs merged chunks (head tile <= 256) and dense queries")
     if params.thd_varlen and params.split_kv > 1 and not params.page_size:
         raise ValueError("SM90 THD split-KV requires paged KV")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
