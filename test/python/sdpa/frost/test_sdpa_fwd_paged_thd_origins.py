@@ -19,6 +19,8 @@ pytestmark = [requires_dsl]
         pytest.param((512, 512), "float16", "mixed", "token", None, 1, False, marks=pytest.mark.L1, id="rubin_d512_2x2_fp16_mixed"),
         pytest.param((192, 192), "bfloat16", "hnd", "head", None, 1, False, marks=pytest.mark.L0, id="rubin_d192x192_lookahead"),
         pytest.param((192, 192), "float16", "nhd", "token", None, 1, False, marks=pytest.mark.L1, id="rubin_d192x192_lookahead_fp16"),
+        pytest.param((512, 512), "bfloat16", "nhd", "token", None, 1, True, marks=pytest.mark.L0, id="rubin_d512_2x2_packed"),
+        pytest.param((192, 192), "bfloat16", "mixed", "head", None, 1, True, marks=pytest.mark.L0, id="rubin_d192x192_lookahead_packed"),
         pytest.param(256, "bfloat16", "nhd", "head", None, 1, False, marks=pytest.mark.L1, id="rubin_d256_lookahead"),
         pytest.param((576, 512), "bfloat16", "mixed", "token", 2, 1, True, marks=pytest.mark.L0, id="d576_partial_pack_mixed"),
         pytest.param((576, 512), "bfloat16", "hnd", "head", 2, 1, False, marks=pytest.mark.L0, id="d576_unpacked_hnd"),
@@ -288,7 +290,8 @@ def test_paged_thd_origins_rebind_and_capture(
     graph.build_operation_graph()
     if cga is None:
         graph.create_execution_plans([cudnn.heur_mode.A])
-        graph.select_plan(next(i for i in range(len(graph.plans)) if graph.get_plan_name_at_index(i).startswith(engine)))
+        names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
+        graph.select_plan(next(i for i, n in enumerate(names) if n.startswith(engine) and (not rubin_wide or f"PACK_GQA={int(pack_gqa)}" in n)))
     else:
         knobs = {cudnn.knob_type.TILE_CGA_M: cga, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.PACK_GQA: int(pack_gqa)}
         if tile_n is not None:
@@ -324,6 +327,7 @@ def test_paged_thd_origins_rebind_and_capture(
         api = inspect.getclosurevars(graph._compiled_plans[graph._plan_index]._compiled.default_stream).nonlocals["api"]
         assert api._k_mod.__file__.endswith("sm107/d512_f16_2x2/kernel.py" if dim == (512, 512) else "sm100/d256_f16_lookahead/kernel.py")
         assert api._k_mod.CFG.PAGED_KV and api._k_mod.CFG.THD_VARLEN
+        assert bool(api._k_mod.CFG.PACK_GQA) == pack_gqa
         assert api._thd_origin_specs is not None
     elif rubin:
         import inspect

@@ -341,6 +341,14 @@ def supports_paged_thd_envelope(d_shape, *, device_cc, fp8, paged):
     return device_cc == (10, 7) and not fp8 and paged and d_shape == (256, 256)
 
 
+def supports_paged_thd_pack_gqa(d_shape, *, device_cc, fp8, thd, paged, split_kv):
+    """Unsplit half THD over page pools packs query heads on the D512 2x2 body and the shared D256 lookahead.
+
+    ``d_shape`` is the selected flavor, so the D256 envelopes (D192/V192) pack too. The row's THD pack clause, the
+    heuristics' eligibility and the standalone adapter's gate all read this (rule 8b')."""
+    return device_cc == (10, 7) and not fp8 and thd and paged and split_kv == 1 and d_shape in ((512, 512), (256, 256))
+
+
 # MXFP8 flavor names whose kernel body carries the FROST THD contract (the 14-arg
 # build_thd_meta_o_descs_kernel setup launch, the 4B+4 metadata, the persistent
 # claim-counter scheduler, the dead-unit O-store guard, the packed-total-clamped

@@ -175,7 +175,7 @@ def test_common_lowering_fixes_work_item_before_adapter_support(monkeypatch, nam
     assert seen == dict(n_chunk=g.n_chunk, softmax_wgs=g.softmax_wgs)
 
 
-def _shared_lookahead_wrapper_decline(d, paged):
+def _shared_lookahead_wrapper_decline(d, paged, pack_gqa=False, cga=2):
     """The standalone wrapper's decline message for a half THD graph at width d (built from descriptors only), or None."""
     import torch
 
@@ -202,8 +202,9 @@ def _shared_lookahead_wrapper_decline(d, paged):
         thd=True,
         max_total_seq_len_q=b * s,
         seq_kv_lens_present=True,
-        cga=2,
+        cga=cga,
         split_kv=1,
+        pack_gqa=pack_gqa,
         **(paged_kw if paged else {}),
     )
     try:
@@ -239,3 +240,31 @@ def test_paged_thd_widths_match_the_standalone_wrapper(monkeypatch, d, envelope_
     assert (row is None) == (wrapper is None) == admitted, (row, wrapper)
     if not admitted:
         assert "rides the packed native-tile leg" in row and "THD/varlen on the Rubin (SM107) line" in wrapper
+
+
+@pytest.mark.parametrize("d", [192, 512])
+@pytest.mark.parametrize("pack_rule", [True, False])
+def test_paged_thd_pack_gates_move_together(monkeypatch, d, pack_rule):
+    """THD PackGQA over page pools on the D512 2x2 body and the shared D256 lookahead's envelopes: the graph row's
+    mismatch, the heuristics' eligibility and the standalone wrapper's gate read one predicate (rule 8b')."""
+    import torch
+
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd import config_sm107, engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm107.d512_f16_2x2.contract import NAME as TWO_BY_TWO
+    from cudnn.sdpa.fwd.kernels.sm107.shared_half_contract import LOOKAHEAD
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    if not pack_rule:
+        monkeypatch.setattr(config_sm107, "supports_paged_thd_pack_gqa", lambda *a, **k: False)
+    f = _facts(
+        device_cc=(10, 7), device_sm_count=208, d_qk=d, d_v=d, b=2, h_q=8, h_kv=2, s_q=256, s_kv=512, thd=True, padded=True, has_paged_kv=True, page_size=64
+    )
+    name, cga, tile_m = (TWO_BY_TWO, 4, 64) if d == 512 else (LOOKAHEAD, 2, 128)
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == name)
+    row = engines.mismatch(spec.capabilities, f, SdpaFwdKnobs(cga=cga, split_kv=1, tile_m=tile_m, tile_n=128, pack_gqa=True, sched_policy=0))
+    eligible = heuristics._pack_gqa_eligible(spec.capabilities, f, tile_m, 1, cga)
+    wrapper = _shared_lookahead_wrapper_decline(d, paged=True, pack_gqa=True, cga=None if d == 512 else 2)
+    assert (row is None) == (wrapper is None) == eligible == pack_rule, (row, wrapper, eligible)
