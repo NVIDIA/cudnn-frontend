@@ -485,6 +485,14 @@ class Capabilities:
             )
 
 
+def _thd_offsets_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> Optional[str]:
+    """A THD graph always binds ragged offsets, and whether they equal prefix(lengths) is runtime data. A row that addresses
+    sequences at the length prefixes would silently mis-address a padded layout (cu_seqlens_padded), so it declines THD."""
+    if facts.thd and capabilities.thd and not capabilities.thd_ragged_offsets:
+        return "THD graphs bind ragged offsets (possibly padded), which this row does not read; it addresses sequences at the length prefixes"
+    return None
+
+
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", requested: Any = None) -> Optional[str]:
     """First reason this engine is not a candidate for these facts and tuning
     knobs, or ``None`` when lowering should perform the final feasibility check.
@@ -649,6 +657,9 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         if fact and not cap:
             return f"graph uses {label}, which this engine does not support"
 
+    reason = _thd_offsets_mismatch(capabilities, facts)
+    if reason is not None:
+        return reason
     if facts.thd and capabilities.thd:
         if capabilities.thd_declared_totals and any(t is None or int(t) <= 0 for t in (facts.max_total_seq_len_q, facts.max_total_seq_len_kv)):
             return (

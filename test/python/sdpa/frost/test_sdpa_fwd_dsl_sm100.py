@@ -6,7 +6,7 @@
 import math
 import os
 
-from frost_test_utils import fp8_engine_names, half_engine_names, _is_plan_for
+from frost_test_utils import fp8_engine_names, half_engine_names, _is_plan_for, packed_offsets_fwd_legs  # noqa: F401
 
 import pytest
 import torch
@@ -1999,6 +1999,7 @@ def test_dsl_sm100_pack_gqa_knob_contract():
 @pytest.mark.parametrize("d", _FLAVORS, ids=_FLAVOR_IDS)
 @pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
 @torch_fork_set_rng(seed=0)
+@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 def test_dsl_sm100_thd(dtype, d):
     """THD/varlen self-attention, per-sequence causal; two packed sequences of unequal length."""
     _require_dsl()
@@ -2189,6 +2190,7 @@ def test_dsl_sm100_thd_nan_capacity_tail(dtype, d_qk, d_v):
 @pytest.mark.parametrize("d", _FLAVORS, ids=_FLAVOR_IDS)
 @pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
 @torch_fork_set_rng(seed=0)
+@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 def test_dsl_sm100_thd_cross(dtype, d):
     """THD/varlen cross-attention: unequal per-sequence Q and K/V lengths, with unequal packed totals."""
     _require_dsl()
@@ -2693,6 +2695,7 @@ def test_thd_d128_runs_on_every_arch_line(mask, stats_layout):
 @pytest.mark.parametrize("stats_layout", ["token_major", "head_major"])
 @pytest.mark.parametrize("d", _FLAVORS, ids=_FLAVOR_IDS)
 @torch_fork_set_rng(seed=30)
+@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 def test_dsl_sm100_thd_stats(d, stats_layout):
     """THD + generate_stats: the ragged Stats output is written in the
     caller's declared layout — token-major [t, h] or head-major [h, t] —
@@ -2859,6 +2862,7 @@ def test_dsl_sm100_thd_over_launched_units_are_dead(monkeypatch):
 @pytest.mark.L0
 @pytest.mark.parametrize("d", _FLAVORS, ids=_FLAVOR_IDS)
 @torch_fork_set_rng(seed=41)
+@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 def test_dsl_sm100_thd_multi_unit_per_cta(monkeypatch, d):
     """THD with more live units than the grid has clusters (issue #618).
 
@@ -3363,6 +3367,7 @@ _COMBO_CASES, _COMBO_IDS = _combo_cases()
 @pytest.mark.L0
 @pytest.mark.parametrize("flavor,dtype,heads,sink,layout,mask", _COMBO_CASES, ids=_COMBO_IDS)
 @torch_fork_set_rng(seed=0)
+@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 def test_dsl_sm100_combo(flavor, dtype, heads, sink, layout, mask):
     """Full-cartesian feature-interaction sweep."""
     _require_dsl()

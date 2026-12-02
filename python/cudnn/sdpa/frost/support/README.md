@@ -37,6 +37,20 @@ is independent; version-specific backend correctness guards still apply.
 Detector: `test_mixed_ragged_layout_is_provider_support_not_invalid` in
 `test_sdpa_bwd_backend_guard.py`.
 
+## THD and the bound ragged offsets
+
+A THD graph always binds ragged offsets, and whether they equal `prefix(lengths)` or carry gaps (`cu_seqlens_padded`)
+is runtime data, so plan time cannot tell the two apart. A backward row with `thd` and without `thd_ragged_offsets`
+addresses sequences at the length prefixes and therefore declines every THD graph; a row serves THD only if it reads
+the offsets. On this scope that leaves the SM107 D256 f16, FP8 and MXFP8 backward rows dense only.
+
+Forward legs measured to mis-address a padded layout decline THD graphs that bind offsets (`_thd_offsets_unread` in
+`fwd/engines.py`, a typed `NotImplementedError` that advances the build walk): on SM100 the nonpaged D64 CGA1
+`sdpa_fwd_sm100_d128_multi_q` and the nonpaged D192/V192 `sdpa_fwd_sm100_d256_lookahead`. The other legs outside the
+origin-aware set of `lower_dsl_prefill` (other architectures, the FP8/MXFP8, decode, split and paged legs, and mask or
+sink combinations) have not been audited against padded layouts (pending); a leg joins the decline once measured wrong.
+Detectors: `test_sdpa_bwd_thd_offset_contract.py`, `test_sdpa_fwd_thd_offset_contract_sm100.py`.
+
 ## Reading a support page
 
 - **Supported** means an engine serves the stated graph domain, subject to all

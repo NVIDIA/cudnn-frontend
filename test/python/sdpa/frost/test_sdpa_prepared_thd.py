@@ -15,7 +15,7 @@ import sdpa_binding_reference as binding_reference
 import math
 from itertools import accumulate
 
-from frost_test_utils import half_engine_names, _is_plan_for
+from frost_test_utils import half_engine_names, _is_plan_for, packed_offsets_fwd_legs  # noqa: F401
 
 import pytest
 import torch
@@ -1900,6 +1900,7 @@ def test_native_paged_thd_capture_and_rebind(hnd, dtype, d, cga, causal, window,
 @requires_dsl
 @pytest.mark.parametrize("d,b", [(64, 3), (96, 3), (128, 3), (200, 3), (256, 3), (96, 1), (128, 1)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 def test_thd_scheduler_policies_replay_changed_ragged_metadata(d, b, dtype):
     """Every public policy covers the same live rows, including empty sequences/KV."""
     rubin = torch.cuda.get_device_capability() == (10, 7)
