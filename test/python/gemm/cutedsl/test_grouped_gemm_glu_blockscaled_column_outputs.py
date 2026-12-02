@@ -139,4 +139,4 @@ def test_glu_discrete_col_sfd_survives_both_compile_orders(first_col, require_sm
     for col in (first_col, not first_col):
         got = run_glu(problem, col=col, kernel=kernel)
         assert_equal_bytes(got, want[col], f"discrete_col_sfd, column outputs {col}, first {first_col}")
-        assert kernel.discrete_col_sfd == col
+        assert kernel.discrete_col_sfd and kernel.use_discrete_col_sfd == col

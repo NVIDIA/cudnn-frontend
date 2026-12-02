@@ -463,9 +463,6 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         self.vectorized_f32 = vectorized_f32
 
         self.generate_sfd = generate_sfd
-        # The configured column-scale layout; each trace derives discrete_col_sfd from it (a trace without the column
-        # outputs must not change it for the next compile of this instance).
-        self.discrete_col_sfd_option = discrete_col_sfd
         self.discrete_col_sfd = discrete_col_sfd
         self.weight_mode = weight_mode
         self.use_dynamic_sched = use_dynamic_sched
@@ -964,7 +961,8 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         if cutlass.const_expr(self.generate_sfd_col and d_col is None):
             raise ValueError("sfd_col_tensor needs d_col, the column-quantized D")
         # discrete_col_sfd is enabled via __init__, padded_offsets contains the same info as m_split_cumsum
-        self.discrete_col_sfd = self.discrete_col_sfd_option and self.generate_sfd_col
+        # Set per trace, so discrete_col_sfd keeps its constructor value across compiles.
+        self.use_discrete_col_sfd = self.generate_sfd_col and self.discrete_col_sfd
         if cutlass.const_expr(self.generate_sfd):
             sfd_row_layout = blockscaled_utils.tile_atom_to_shape_SF(d.shape, self.sf_vec_size)
             sfd_row_tensor = cute.make_tensor(sfd_row_tensor.iterator, sfd_row_layout)
@@ -974,7 +972,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                 d.shape,
                 (1, 2, 3),
             )
-            if cutlass.const_expr(self.discrete_col_sfd):
+            if cutlass.const_expr(self.use_discrete_col_sfd):
                 sfd_col_layout = sfd_row_layout
             sfd_col_tensor = cute.make_tensor(sfd_col_tensor.iterator, sfd_col_layout)
 
@@ -2925,7 +2923,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                     ]
                 if cutlass.const_expr(self.generate_sfd_col):
                     tCgSFDCol_mnl_new = tCgSFDCol_mnl
-                    if cutlass.const_expr(self.discrete_col_sfd):
+                    if cutlass.const_expr(self.use_discrete_col_sfd):
                         tCgSFDCol_mnl_new = self.create_and_partition_new_SFDCol(tile_info, mSFDCol_mnl, padded_offsets)
                     tCgSFDCol_mn = tCgSFDCol_mnl_new[
                         (
@@ -3138,7 +3136,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                         )
                         # SFDCol: per-expert (create_and_partition_new_SFDCol already offsets)
                         sfd_col_idx_mn = sfd_row_idx_mn
-                        if cutlass.const_expr(self.discrete_col_sfd):
+                        if cutlass.const_expr(self.use_discrete_col_sfd):
                             sfd_col_idx_mn = (
                                 raw_tile_m,
                                 epi_work_tile_info.tile_n_idx,
