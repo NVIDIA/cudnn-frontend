@@ -459,6 +459,8 @@ class SdpaGraphFacts:
     kv_dtype: Optional[Any] = None  # shared K/V dtype; None when they differ
     uniform_qo_dtype: bool = True  # actual O dtype equals Q
     paged_pool_counts: tuple[int, int] = (0, 0)  # independent K/V physical page capacities
+    # The graph requests the BATCH_INVARIANT numerical note: only a batch-invariant row may serve it.
+    batch_invariant: bool = False
 
     @property
     def band(self) -> "band.BandFacts":
@@ -1160,6 +1162,8 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
         facts = replace(facts, shape_overrides=True)
     if getattr(graph, "is_cuda_graph_replay_expected", False):
         facts = replace(facts, cuda_graph_replay=True)
+    if getattr(graph, "_requires_batch_invariant", False):
+        facts = replace(facts, batch_invariant=True)
     if facts.invalid is not None:
         return facts
     facts = _own_block_fact(node, facts)

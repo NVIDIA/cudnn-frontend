@@ -1192,6 +1192,9 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     assert by_name[native_sm107].pack_gqa_partial_d_shapes == frozenset({(64, 64), (192, 128), (512, 512), (576, 512)})
     native_sm90 = "sdpa_fwd_sm90_f16_three_wg"
     assert by_name[native_sm90].pack_gqa_partial_d_shapes == frozenset({(128, 128), (256, 256), (512, 512), (576, 512)})
+    # The SM90 batch-invariant class runs the three-WG body, so it packs as that row does.
+    sm90_bi = "sdpa_fwd_sm90_bi"
+    assert by_name[sm90_bi].pack_gqa_partial_d_shapes == by_name[native_sm90].pack_gqa_partial_d_shapes
     native_sm120 = engines.engine_name(arch="sm120")
     assert by_name[native_sm120].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
     assert by_name["sdpa_fwd_sm120_d512_paired"].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
@@ -1223,6 +1226,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             native_sm107,
             "sdpa_fwd_sm107_d512_2x2",
             native_sm90,
+            sm90_bi,
             native_sm120,
             "sdpa_fwd_sm120_d512_paired",
             *small_half_owners,
@@ -1340,6 +1344,8 @@ def test_capabilities_positional_prefix_is_append_only():
     assert names[: len(legacy_order)] == list(legacy_order), names
     caps = engines.Capabilities(*[legacy_value(n) for n in legacy_order])
     assert caps.thd_padded_stats is True
+    assert caps.dense_cu_seq_len is False
+    assert names.index("dense_cu_seq_len") > names.index("cluster_reduces")
     assert caps.pack_gqa_partial_d_shapes is None
     assert caps.paged_d_shapes is None
     assert caps.thd_pack_gqa_d_shapes == frozenset()
@@ -1743,18 +1749,19 @@ def test_thd_pack_gqa_admission_agrees_with_adapter(monkeypatch, cc, dtype, h_q,
         (6, 2, 1, 128, True),
         (12, 2, 1, 128, True),
         (24, None, 1, 128, True),
-        (3, 2, 1, 128, False),
-        (6, 1, 1, 128, False),
+        (3, 2, 1, 128, True),
+        (6, 1, 1, 128, True),
         (6, 1, 2, 128, False),
         (6, 2, 2, 128, False),
         (6, 2, 1, 256, False),
     ],
 )
 def test_sm107_paged_partial_pack_admission_agrees_with_adapter(monkeypatch, dtype, group, cga, split, dim, accepted):
-    """Both entry points admit the same paged partial-group domain before compilation."""
+    """The graph checker and the adapter carrying the route's Rubin body admit the same paged packed-group domain."""
     from cudnn.api_base import TensorDesc
     from cudnn.frost import buffers
-    from cudnn.sdpa.fwd import api_dsl, config_sm100
+    from cudnn.sdpa.fwd import api_dsl
+    from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q import config as multi_q
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 7))
@@ -1779,7 +1786,8 @@ def test_sm107_paged_partial_pack_admission_agrees_with_adapter(monkeypatch, dty
     caps = next(
         s.capabilities for s in engines.ENGINE_SPECS if s.name == ("sdpa_fwd_sm107_d128_multi_q" if dim == 128 else "sdpa_fwd_sm107_shared_d256_lookahead")
     )
-    reason = engines.mismatch(caps, facts, engines.SdpaFwdKnobs(cga=cga, split_kv=split, pack_gqa=True))
+    knobs = engines.SdpaFwdKnobs(cga=cga, split_kv=split, pack_gqa=True)
+    reason = engines.mismatch(caps, facts, knobs)
     assert (reason is None) == accepted, reason
 
     def desc(heads, tokens):
@@ -1801,14 +1809,84 @@ def test_sm107_paged_partial_pack_admission_agrees_with_adapter(monkeypatch, dty
         paged_page_size=16,
         paged_max_seq_len_kv=640,
     )
+    if dim == 128:
+        # The graph route attaches the Rubin body before admission; a bare adapter compiles the shared SM100 body.
+        api._selected_kernel = engines.select_sm107_half_geometry(facts, knobs)
     if accepted:
         assert api.check_support()
-        cfg, _ = config_sm100.make_cfg_d128(api.template_params())
-        assert cfg.PACK_G == math.gcd(group, 128)
+        cfg, _ = multi_q.make_cfg_d128(api.template_params())
+        assert cfg.PACK_G == group
         assert cfg.PACK_GQA and cfg.PAGED_KV and cfg.THD_VARLEN
     else:
         with pytest.raises((ValueError, NotImplementedError), match="PackGQA|split"):
             api.check_support()
+
+
+@pytest.mark.parametrize("group,cga", [(5, 2), (96, 2), (10, 1)])
+def test_sm107_whole_group_policy_matches_selected_config(monkeypatch, group, cga):
+    """The Rubin half policy row models the pack the selected multi-Q config launches: the same group at every S_q, offered
+    by default while S_q fits one cluster's tokens (``TILE_M // PACK_G`` per slab, as the kernel's grid counts them)."""
+    from cudnn.api_base import TensorDesc
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd import api_dsl
+    from cudnn.sdpa.fwd.heuristics import _pack_gqa_eligible, _pack_gqa_group, _requires_divisible, _split_launch
+    from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q import config as multi_q
+
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 7))
+
+    def facts(s_q, thd):
+        io = cudnn.data_type.BFLOAT16
+        return ga.SdpaGraphFacts(
+            b=3 if thd else 2,
+            h_q=group,
+            h_kv=1,
+            s_q=s_q,
+            s_kv=640 if thd else 4096,
+            d_qk=128,
+            d_v=128,
+            dtype=io,
+            dtype_o=io,
+            causal=True,
+            thd=thd,
+            has_paged_kv=True,
+            padded=True,
+            page_size=16,
+            device_cc=(10, 7),
+        )
+
+    def desc(heads, tokens):
+        return TensorDesc(torch.bfloat16, (3, heads, tokens, 128), (tokens * heads * 128, 128, heads * 128, 1), (3, 1, 2, 0), "cuda:0")
+
+    api = api_dsl.SdpaFwdDslSm100(
+        desc(group, 513),
+        desc(1, 16),
+        desc(1, 16),
+        desc(group, 513),
+        is_causal=True,
+        seq_kv_lens_present=True,
+        cu_seq_q_lens=True,
+        thd=True,
+        cga=cga,
+        split_kv=1,
+        pack_gqa=True,
+        paged_page_size=16,
+        paged_max_seq_len_kv=640,
+    )
+    api._selected_kernel = engines.select_sm107_half_geometry(facts(513, True), engines.SdpaFwdKnobs(cga=cga, split_kv=1, pack_gqa=True))
+    assert api.check_support()
+    cfg, _ = multi_q.make_cfg_d128(api.template_params())
+    tokens = cfg.TILES_Q * (cfg.TILE_M // cfg.PACK_G) * cfg.CTA_MMA
+    row = engines.sm100_legacy_policy_spec("sdpa_fwd_prefill_sm107").capabilities
+    for s_q in (tokens, tokens + 1):
+        decode = facts(s_q, False)
+        assert _pack_gqa_group(row, decode, 128, True, 1) == cfg.PACK_G == group, s_q
+        assert _requires_divisible(row, decode, engines.SdpaFwdKnobs(cga=cga, split_kv=1)) == (s_q > tokens), s_q
+        if math.gcd(group, 128) == 1:
+            assert _pack_gqa_eligible(row, decode, 128, 1, cga) == (s_q == tokens), s_q
+        if cga == 2:
+            # At cga1 the split cost keeps the 128-row tile its constants were fitted with, for every group.
+            assert _split_launch(row, decode, 128, 128, cga, group).q_tiles == (1 if s_q == tokens else 2), s_q
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
