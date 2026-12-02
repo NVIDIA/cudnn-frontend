@@ -4,6 +4,22 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM107 packed D192/V128 forward
+
+The dedicated D192 two-CTA body matches both existing O and Stats fixtures.
+
+On SM107 (212 SMs), cuDNN 9.30.0, CUDA 13.5 and CuTe DSL 4.8.0a0,
+`python -m pytest sdpa/frost/test_sdpa_d192_pack_split_sm107.py -m L0` passed six cases.
+The dense-Q paged standalone path produced byte-identical O and FP32 Stats for
+FP16 and BF16 under fresh allocations, batch splitting, duplication, reordering
+and concurrent work. Independent tables, page layouts, live lengths, empty
+sequences and retained captures were checked against the reference. The
+public graph executed the packed split record in both dtypes, including FP16
+with physical widths 160/96 inside the D192/V128 tile. The BF16 dense
+test checked every head against the CPU oracle and stressed the same two-stage
+KV ring for 512 warm and 512 poisoned launches. This suite qualifies forward.
+[Regression suite](../sdpa/frost/test_sdpa_d192_pack_split_sm107.py)
+
 ### SM90 batch-invariant SDPA forward
 
 Engine 20571 (`sdpa_fwd_sm90_bi`, the `BATCH_INVARIANT` numerical note) kept O and FP32 Stats bytewise across every phase,
