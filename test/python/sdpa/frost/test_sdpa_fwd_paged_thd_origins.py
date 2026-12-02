@@ -293,7 +293,7 @@ def test_paged_thd_origins_rebind_and_capture(
     if cga is None:
         graph.create_execution_plans([cudnn.heur_mode.A])
         names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
-        graph.select_plan(next(i for i, n in enumerate(names) if n.startswith(engine) and (not rubin_wide or f"PACK_GQA={int(pack_gqa)}" in n)))
+        graph.select_plan(next(i for i, n in enumerate(names) if n.startswith(engine) and (not (rubin and wide) or f"PACK_GQA={int(pack_gqa)}" in n)))
     else:
         knobs = {cudnn.knob_type.TILE_CGA_M: cga, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.PACK_GQA: int(pack_gqa)}
         if tile_n is not None:
@@ -460,6 +460,10 @@ def test_paged_thd_origins_rebind_and_capture(
 def test_rubin_d192x192_lookahead_packed_origins():
     """The shared lookahead packs a D192/V192 group that divides its 128-row tile: 48/6 (the parametrized 24/2 cannot pack;
     a head count that is a multiple of 3 keeps the wide rebinding's O offsets whole multiples of D_V)."""
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("Rubin packs THD over pages at D192/V192")
     test_paged_thd_origins_rebind_and_capture((192, 192), "bfloat16", "mixed", "head", None, 1, True, heads_override=48, kv_heads_override=6)
 
 
