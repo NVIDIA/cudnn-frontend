@@ -15,7 +15,6 @@ The pointer entries keep ``sm100/split_combine.compile_ptr``'s dense positional 
 sink with padded-Q lengths), so the native binder calls this pass where it calls the combine.
 """
 
-from functools import lru_cache
 from typing import Optional, Tuple
 
 import cuda.bindings.driver as _cuda_driver
@@ -196,7 +195,7 @@ def _host_ptr_sink_q_lens(
     )
 
 
-@lru_cache(maxsize=None)
+# No argument-only cache in front: compile_cached keys the artifact by device and context.
 def compile_ptr(dtype_o: str, d_v: int, has_lse: bool = False, stats_log2: bool = False, has_sink: bool = False, has_q_lens: bool = False):
     """Compile the fixup's pointer entry for O dtype ``dtype_o`` ("f16" / "bf16") and V width ``d_v``.
 
