@@ -721,9 +721,10 @@ def test_paged_thd_decode_never_offers_the_wrong_engines_and_its_default_is_righ
 
 
 def test_paged_thd_decode_engine_guard_is_current(monkeypatch):
-    """Detector for PAGED_THD_SQ1_WRONG_O_FIXED_IN: with the guard lifted, each of the device's guarded engines that the
-    installed backend offers runs the graph above against an fp32 reference. While no fix version is recorded each must
-    still be wrong (a right O fails with the version to record); at or above a recorded version each must be right."""
+    """Detector for PAGED_THD_SQ1_WRONG_O_FIXED_IN: with the guard lifted, every plan of the device's guarded engines that
+    the installed backend offers and builds runs the graph above against an fp32 reference. While no fix version is
+    recorded each must still be wrong (a right O fails, naming the plans to record); at or above a recorded version each
+    must be right."""
     import torch
 
     _requires_paged_thd_decode_device()
@@ -732,20 +733,21 @@ def test_paged_thd_decode_engine_guard_is_current(monkeypatch):
     monkeypatch.setattr(_bg, "PAGED_THD_SQ1_WRONG_O_FIXED_IN", 0)  # lift the guard
     g, pack, o, ref = _paged_thd_decode_graph()
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-    errors = {}
-    for engine in _bg.PAGED_THD_SQ1_WRONG_O_ENGINES[torch.cuda.get_device_capability()]:
-        native = [i for i, p in enumerate(g.plans) if int(p.engine_id) == engine]
-        if not native:
-            continue
+    guarded = set(_bg.PAGED_THD_SQ1_WRONG_O_ENGINES[torch.cuda.get_device_capability()])
+    errors = {}  # plan name (engine and knobs) -> max |O - ref|, for every guarded plan that builds
+    for index in [i for i, p in enumerate(g.plans) if int(p.engine_id) in guarded]:
         try:
-            _run_plan(g, pack, native[0])
+            _run_plan(g, pack, index)
         except cudnn.cudnnGraphNotSupportedError:
             continue
-        errors[engine] = (o.float() - ref).abs().max().item()
+        errors[g.get_plan_name_at_index(index)] = (o.float() - ref).abs().max().item()
     if not errors:
         pytest.skip(f"cuDNN {cudnn.backend_version()} builds none of the guarded engines for this graph")
     if recorded is None:
-        right = {e: err for e, err in errors.items() if err <= 0.02}
-        assert not right, f"cuDNN {cudnn.backend_version()} engines {right} return the right O: record PAGED_THD_SQ1_WRONG_O_FIXED_IN"
+        right = {plan: err for plan, err in errors.items() if err <= 0.02}
+        assert not right, (
+            f"cuDNN {cudnn.backend_version()} plans {right} return the right O (all: {errors}): record PAGED_THD_SQ1_WRONG_O_FIXED_IN, "
+            f"narrowed to the recovered engines / devices if only some recovered"
+        )
     elif cudnn.backend_version() >= recorded:
         assert all(err < 0.02 for err in errors.values()), f"cuDNN {cudnn.backend_version()} errors {errors} at or above the recorded fix {recorded}"
