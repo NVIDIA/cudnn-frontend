@@ -17,7 +17,7 @@ Tiers, one probe (2 CTAs x 32 lanes; every lane writes a pattern into its CTA's 
 mbar; the leader waits and reads the FOLLOWER's slab over DSMEM):
 
 * tier 1 (any box whose cutlass-dsl knows ``sm_107a``): the trace-compile is asserted; the PTX carries exactly ONE
-  ``mbarrier.arrive.release.cta.shared::cluster.b64`` for the release form (zero ``.release.cluster``), the relaxed
+  CTA-scope release cluster arrive (explicit or default qualifiers) for the release form (zero ``.release.cluster``), the relaxed
   control keeps its ``.relaxed.cluster`` form, the cga1 form falls through to a plain local arrive; with a decoding
   nvdisasm the SASS of every form has ``CGAERRBAR == 0`` and ``MEMBAR.ALL.GPU == 0`` (the drain the rule forbids).
 * tier 2 (``requires_rubin``): the probe RUNS -- the leader reads the follower's 32-lane pattern exactly, for the release
@@ -28,7 +28,8 @@ mbar; the leader waits and reads the FOLLOWER's slab over DSMEM):
 The two ``mbar_arrive_on_peer(..., release_cta=True)`` arms ride the same probe (forms ``peer_release`` / ``peer_release_pred``): the
 UNPREDICATED arm (``mbarrier_arrive(mapa(mb, peer), scope=CTA, relaxed=False)``, no kernel calls it today -- pinned here so it cannot
 rot unseen) and the predicated inline-PTX arm (the multicast bias ring's cross-CTA stage credit, one elected lane per warp; its kernel
-module pins the rendering, this module pins the helper).  Both must read exactly one ``.release.cta.shared::cluster`` arrive, zero
+module pins the rendering, this module pins the helper).  Both must read exactly one CTA-scope release cluster arrive
+(explicit or default qualifiers), zero
 relaxed, zero ``.release.cluster``, and no GPU-scope drain in SASS; the probe also prints every ``SYNCS.ARRIVE`` mnemonic it decodes
 (``SASS_ARRIVE_MNEMONICS``), because the suffix is the lowering shape, not the memory order.
 """
@@ -125,7 +126,7 @@ _PROBE_SRC = textwrap.dedent('''
 
     if __name__ == "__main__":
         # argv: <arch> <form 0/1/2> <dump dir> [nvdisasm candidates...]; CUTE_DSL_DUMP_DIR is set by the caller (keeps ptx + cubin).
-        import glob, os, subprocess, sys
+        import glob, os, re, subprocess, sys
         from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
         arch, form, dump, cands = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4:]
@@ -136,12 +137,14 @@ _PROBE_SRC = textwrap.dedent('''
         if not ptxs:
             print("FAIL no ptx landed in", dump, os.listdir(dump)); sys.exit(3)
         ptx = open(ptxs[0]).read()
-        for key, pat in (("RELEASE_CTA_CLUSTER", "mbarrier.arrive.release.cta.shared::cluster.b64"),
-                         ("RELEASE_CLUSTER_CLUSTER", "mbarrier.arrive.release.cluster.shared::cluster.b64"),
+        for key, pat in (("RELEASE_CLUSTER_CLUSTER", "mbarrier.arrive.release.cluster.shared::cluster.b64"),
                          ("RELAXED_CLUSTER_CLUSTER", "mbarrier.arrive.relaxed.cluster.shared::cluster.b64"),
-                         ("ANY_CLUSTER_ARRIVE", "shared::cluster.b64 _"),
-                         ("LOCAL_ARRIVE", "mbarrier.arrive.shared")):
+                         ("ANY_CLUSTER_ARRIVE", "shared::cluster.b64 _")):
             print("PTX", key, ptx.count(pat))
+        # PTX defaults to release ordering at CTA scope when both qualifiers are omitted.
+        print("PTX", "RELEASE_CTA_CLUSTER", len(re.findall(r"\\bmbarrier\\.arrive(?:\\.release\\.cta)?\\.shared::cluster\\.b64\\b", ptx)))
+        # A local arrive may spell its CTA address space explicitly, but never uses shared::cluster.
+        print("PTX", "LOCAL_ARRIVE", len(re.findall(r"\\bmbarrier\\.arrive(?:\\.release\\.cta)?\\.shared(?:::cta)?\\.b64\\b", ptx)))
         cubins = glob.glob(os.path.join(dump, f"*.{arch}.cubin"))
         if not cubins:
             print("FAIL no cubin landed in", dump); sys.exit(3)
@@ -194,7 +197,7 @@ def _parse(lines):
 
 @pytest.mark.parametrize("form_name", list(FORMS))
 def test_sm107a_release_arrive_ptx_form_and_no_gpu_drain(tmp_path, form_name):
-    """release / peer_release / peer_release_pred -> exactly one ``mbarrier.arrive.release.cta.shared::cluster.b64`` and NO
+    """release / peer_release / peer_release_pred -> exactly one CTA-scope release cluster arrive (explicit or default qualifiers) and NO
     ``.release.cluster`` (the two ``mbar_arrive_on_peer(release_cta=True)`` arms, unpredicated and predicated, read the same form as
     ``arrive_on_leader_release``); relaxed -> the ``.relaxed.cluster`` form (the ``arrive_on_leader`` control, untouched); cga1 -> a
     plain local arrive and no cluster arrive at all.  With a decoding nvdisasm: ``CGAERRBAR == 0`` and ``MEMBAR.ALL.GPU == 0`` for
@@ -257,3 +260,4 @@ def test_leader_reads_the_followers_slab_after_the_arrive(tmp_path, form_name):
         expect_leader = 1000 + 7 * lane + 1
         assert torch.equal(out[:LANES], expect_leader), f"leader read of the follower's slab: {out[:LANES].tolist()}"
         assert torch.equal(out[LANES:], expect_leader), f"follower control row: {out[LANES:].tolist()}"
+
