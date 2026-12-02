@@ -182,7 +182,8 @@ def _sm100_quantized_leads(facts) -> bool:
     square, full-length graphs in the classes where FROST led the backend on two holdouts. Inside it: a sliding window with
     GQA (D64 / D128), or with FP8 at D64; causal GQA D128 for MXFP8, and on cc 10.0 for FP8. Every other graph trails the
     backend, including D64 without a window (parity), tile-aligned D128 MHA and D128 without a mask. Only the measured
-    gradient dtypes lead: E4M3 for the per-tensor FP8 row, BF16 for MXFP8."""
+    gradient dtypes lead: E4M3 for the per-tensor FP8 row, BF16 for MXFP8. Off the 128-key tile the box widens
+    (:func:`_sm100_quantized_off_tile_leads`)."""
     if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q != facts.s_kv or facts.padded or facts.seq_q_trim:
         return False
     if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128)) or facts.right_band_widening:
@@ -191,8 +192,21 @@ def _sm100_quantized_leads(facts) -> bool:
         return False
     gqa = facts.h_q != facts.h_kv
     if facts.window_left is not None:
-        return gqa or (facts.d_qk == 64 and facts.is_fp8)
-    return facts.d_qk == 128 and facts.causal and gqa and (facts.is_mxfp8 or facts.device_cc == (10, 0))
+        box = gqa or (facts.d_qk == 64 and facts.is_fp8)
+    else:
+        box = facts.d_qk == 128 and facts.causal and gqa and (facts.is_mxfp8 or facts.device_cc == (10, 0))
+    return box or (facts.s_q % 128 != 0 and _sm100_quantized_off_tile_leads(facts, gqa))
+
+
+def _sm100_quantized_off_tile_leads(facts, gqa: bool) -> bool:
+    """Classes of the quantized box's graphs that lead only when S is not a multiple of 128 (study
+    sm100_fp8_bwd_offtile_20261201): the backend's partial last key tile costs it more than FROST. Every timed class leads
+    except mask-free GQA with MXFP8. Untimed: a window at D128 without GQA, and deterministic D64 without a window."""
+    if facts.window_left is not None:
+        return facts.d_qk == 64
+    if facts.deterministic and facts.d_qk == 64:
+        return False
+    return not (facts.is_mxfp8 and gqa and not facts.causal)
 
 
 def _lifted(spec: EngineSpec, facts) -> bool:

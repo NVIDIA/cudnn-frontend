@@ -20,7 +20,8 @@ Both passes fold with ``bi_class.merge`` and finalize with ``bi_class.normalize`
 ``M * c``, and multiplying by 1 or -1 is exact.
 """
 
-from functools import lru_cache
+import hashlib
+from pathlib import Path
 from typing import Optional, Tuple
 
 import cuda.bindings.driver as _cuda_driver
@@ -30,6 +31,11 @@ import cutlass.cute as cute
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
 from cudnn.frost.tile_dsl import fp_rn
 from cudnn.sdpa.fwd.kernels.sm90 import bi_class
+
+# Imported directly, not through the template loader: without this digest template_key() is None and the compiled
+# cache neither memoizes nor persists the fixup, so a serialized split plan cannot be restored precompiled. The traced
+# arithmetic is bi_class's, so its source is part of the digest.
+FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes() + Path(bi_class.__file__).read_bytes()).hexdigest()[:16]
 
 THREADS = 128
 # Partial slots loaded together before they are folded in order.
@@ -322,7 +328,7 @@ def launch_thd(
     ).launch(grid=((T + 3) // 4, H, 1), block=[128, 1, 1], stream=stream)
 
 
-@lru_cache(maxsize=None)
+# No argument-only cache in front: compile_cached keys the artifact by device and context.
 def compile_ptr(dtype_o: str, d_v: int, has_lse: bool = False, stats_log2: bool = False, has_sink: bool = False, has_q_lens: bool = False):
     """Compile the fixup's pointer entry for O dtype ``dtype_o`` ("f16" / "bf16") and V width ``d_v``.
 

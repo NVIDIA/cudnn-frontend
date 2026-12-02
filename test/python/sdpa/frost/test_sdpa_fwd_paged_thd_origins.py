@@ -15,6 +15,11 @@ pytestmark = [requires_dsl]
     "dim,dtype_name,pool_layout,stats_layout,cga,splits,pack_gqa",
     [
         pytest.param(128, "bfloat16", "hnd", "token", 2, 1, True, marks=pytest.mark.L0),
+        pytest.param((512, 512), "bfloat16", "hnd", "head", None, 1, False, marks=pytest.mark.L0, id="rubin_d512_2x2"),
+        pytest.param((512, 512), "float16", "mixed", "token", None, 1, False, marks=pytest.mark.L1, id="rubin_d512_2x2_fp16_mixed"),
+        pytest.param((192, 192), "bfloat16", "hnd", "head", None, 1, False, marks=pytest.mark.L0, id="rubin_d192x192_lookahead"),
+        pytest.param((192, 192), "float16", "nhd", "token", None, 1, False, marks=pytest.mark.L1, id="rubin_d192x192_lookahead_fp16"),
+        pytest.param(256, "bfloat16", "nhd", "head", None, 1, False, marks=pytest.mark.L1, id="rubin_d256_lookahead"),
         pytest.param((576, 512), "bfloat16", "mixed", "token", 2, 1, True, marks=pytest.mark.L0, id="d576_partial_pack_mixed"),
         pytest.param((576, 512), "bfloat16", "hnd", "head", 2, 1, False, marks=pytest.mark.L0, id="d576_unpacked_hnd"),
         pytest.param((576, 512), "float16", "nhd", "head", 2, 1, True, marks=pytest.mark.L1, id="d576_fp16_partial_pack"),
@@ -80,9 +85,16 @@ def test_paged_thd_origins_rebind_and_capture(
         pytest.skip(reason)
     native_rubin_shape = (dim in (64, 128) and cga in (1, 2)) or (dim == (192, 128) and cga == 2)
     native_rubin_split = dim == 64 and cga == 1 and splits > 1
+    # Default plans over page pools: the D512 2x2 body and the shared SM100 lookahead at D256 and its envelopes.
+    rubin_wide = dim in ((512, 512), (192, 192), 256) and cga is None
+    if rubin_wide and not rubin:
+        pytest.skip("Rubin default-plan cases (the SM100 envelope path is tracked separately)")
+    native_rubin_shape = native_rubin_shape or rubin_wide
     if rubin and not ((native_rubin_shape and splits == 1) or native_rubin_split):
         pytest.skip("native SM107 paged origins: D64/D128 CGA1/2 or D192/V128 CGA2 unsplit, or D64 CGA1 split")
     engine = "sdpa_fwd_sm107_d128_multi_q" if rubin else "sdpa_fwd_prefill_sm100"
+    if rubin_wide:
+        engine = "sdpa_fwd_sm107_d512_2x2" if dim == (512, 512) else "sdpa_fwd_sm107_shared_d256_lookahead"
     if not hopper and dim != 64 and cga == 1 and splits == 1 and torch.cuda.get_device_capability() not in ((10, 0), (10, 7)):
         pytest.skip("CGA1 paged prefill is currently admitted on SM100/SM107")
     torch.manual_seed(261026737)
@@ -124,7 +136,7 @@ def test_paged_thd_origins_rebind_and_capture(
     kv_dtype = getattr(torch, kv_dtype_name) if kv_dtype_name is not None else dtype
     io_type = cudnn.data_type.HALF if dtype_name == "float16" else cudnn.data_type.BFLOAT16
     widths = {"q": torch.int64, "o": torch.int32, "stats": torch.int64}
-    multipliers = {"q": heads * (16 if d_qk in (192, 576) or tile_n == 64 else d_qk), "o": 16 if tile_n == 64 else d_v, "stats": 1}
+    multipliers = {"q": heads * (16 if d_qk in (192, 512, 576) or tile_n == 64 else d_qk), "o": 16 if tile_n == 64 else d_v, "stats": 1}
     graph_ports = ("q", "k", "v", "o", "stats", "ql", "kl", "kt", "vt", "ro_q", "ro_o", "ro_stats")
     if sink is not None:
         graph_ports += ("sink",)
@@ -306,14 +318,21 @@ def test_paged_thd_origins_rebind_and_capture(
         assert plan._compiled.kernel_template == expected_template
         assert plan._prepared.spec.native is not None
         assert plan._prepared.spec.origin_specs is not None
-    if rubin:
+    if rubin_wide:
+        import inspect
+
+        api = inspect.getclosurevars(graph._compiled_plans[graph._plan_index]._compiled.default_stream).nonlocals["api"]
+        assert api._k_mod.__file__.endswith("sm107/d512_f16_2x2/kernel.py" if dim == (512, 512) else "sm100/d256_f16_lookahead/kernel.py")
+        assert api._k_mod.CFG.PAGED_KV and api._k_mod.CFG.THD_VARLEN
+        assert api._thd_origin_specs is not None
+    elif rubin:
         import inspect
 
         api = inspect.getclosurevars(graph._compiled_plans[graph._plan_index]._compiled.default_stream).nonlocals["api"]
         expected_template = (
             "sm100/d128_f16_single_q/kernel.py"
             if native_rubin_split
-            else "sm107/d256_f16_lookahead/kernel.py" if single_q else "sm107/d128_f16_multi_q/kernel.py"
+            else "sm107/d256_f16_lookahead/kernel.py" if single_q else "sm107/d192_f16_multi_q/kernel.py" if d_qk == 192 else "sm107/d128_f16_multi_q/kernel.py"
         )
         assert api._k_mod.__file__.endswith(expected_template)
         assert api._k_mod.CFG.STAGES_KV == (3 if native_rubin_split else 4 if d_qk == 64 else 2 if d_qk == 192 else 2 * cga)
