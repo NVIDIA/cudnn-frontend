@@ -186,6 +186,8 @@ class ThdLaunchSpec:
         "expect",
         "gate_expect",
         "has_lse",
+        "has_score_max",
+        "has_score_sum_exp",
         "has_sink",
         "lse_padded",
         "lse_fill_plan",
@@ -266,6 +268,8 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
     host = km._host_prepared if (getattr(api, "_prepared_fp8", False) or getattr(api, "_prepared_mxfp8", False)) else km._host
     if getattr(api, "bias_desc", None) is not None and hasattr(km, "_host_bias"):
         host = km._host_bias
+    if (getattr(api, "score_max_desc", None) is not None or getattr(api, "score_sum_exp_desc", None) is not None) and hasattr(km, "_host_scores"):
+        host = km._host_scores
     if getattr(api, "packed_thd_split", False):
         host = km._host_thd_split
     raw = positional_entry(compiled)
@@ -310,7 +314,10 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     s.gate_expect = str(api.gate_desc.dtype).split(".")[-1] if getattr(api, "gate_desc", None) is not None else None
     if s.gate_expect is not None:
         s.decl["gate"] = api._thd_decl(api.gate_desc)
-    s.has_lse, s.has_sink = api.lse_desc is not None, bool(api.has_sink)
+    # ``has_lse`` names the Stats-layout reference operand: the Stats tensor, else the first score tensor (the score
+    # outputs share Stats' declared layout, so one set of packing facts serves all three).
+    s.has_score_max, s.has_score_sum_exp = api.score_max_desc is not None, api.score_sum_exp_desc is not None
+    s.has_lse, s.has_sink = api.lse_desc is not None or s.has_score_max or s.has_score_sum_exp, bool(api.has_sink)
     s.lse_padded, s.lse_head_major = bool(api.thd_stats_padded), bool(api.thd_stats_head_major)
     s.lse_head_stride = int(api.thd_stats_head_stride or 0)
     s.lse_stride_override = False
@@ -405,6 +412,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     if s.origin_specs is not None and "thd_origin_caps" in s.index and not getattr(_pybind_module._SdpaThdBinder, "supports_physical_origin_caps", False):
         # The SM90 D512 host clamps origins into each port's own buffer; an older binder would leave the slot at None.
         raise NotImplementedError("per-port physical THD origin capacities require rebuilding the native extension")
+    if (s.has_score_max or s.has_score_sum_exp) and not getattr(_pybind_module._SdpaThdBinder, "supports_thd_score_outputs", False):
+        raise NotImplementedError("THD score_max / score_sum_exp outputs require rebuilding the native extension")
     if s.origin_specs is not None and s.paged and not getattr(_pybind_module._SdpaThdBinder, "supports_paged_physical_origins", False):
         raise NotImplementedError("paged physical THD origins require rebuilding the native extension")
     if (
@@ -511,7 +520,7 @@ def thd_split_workspace(base_bytes: int, splits: int, capacity: int, heads: int,
     return ThdSplitWorkspace(splits, capacity, off_o, off_lse), scratch_bytes
 
 
-_NATIVE_THD_ROLES = ("q", "k", "v", "o", "q_lens", "kv_lens", "lse", "sinks", "block_table", "block_table_v")
+_NATIVE_THD_ROLES = ("q", "k", "v", "o", "q_lens", "kv_lens", "lse", "sinks", "block_table", "block_table_v", "score_max", "score_sum_exp")
 _NATIVE_THD_INDICES = tuple(range(len(_NATIVE_THD_ROLES)))
 
 
@@ -604,8 +613,14 @@ class PreparedThdLaunch:
             "q_lens": (binding.cu_seq_len_q if spec.lens_form & 1 else binding.seq_len_q).get_uid(),
             "kv_lens": (binding.cu_seq_len_kv if spec.lens_form & 2 else binding.seq_len_kv).get_uid(),
         }
-        if binding.stats is not None:
-            uids["lse"] = binding.stats.get_uid()
+        # The Stats-layout reference: Stats, else the first score tensor.
+        reference = next((t for t in (binding.stats, getattr(binding, "score_max", None), getattr(binding, "score_sum_exp", None)) if t is not None), None)
+        if reference is not None:
+            uids["lse"] = reference.get_uid()
+        if getattr(spec, "has_score_max", False):
+            uids["score_max"] = binding.score_max.get_uid()
+        if getattr(spec, "has_score_sum_exp", False):
+            uids["score_sum_exp"] = binding.score_sum_exp.get_uid()
         if spec.has_sink:
             uids["sinks"] = binding.sink_token.get_uid()
         if spec.paged:

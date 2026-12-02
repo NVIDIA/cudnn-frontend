@@ -79,7 +79,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     thd_origin_maps,
     thd_origins_off,
 )
-from cudnn.sdpa.fwd.kernels.sm90.prepared_host import compile_host, host as _host, host_bias as _host_bias
+from cudnn.sdpa.fwd.kernels.sm90.prepared_host import compile_host, host as _host, host_bias as _host_bias, host_scores as _host_scores
 from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.thd_split_host import host_thd_split as _host_thd_split
 from cudnn.sdpa.fwd.kernels.sm90.thd_origins import ROW_Q, ROW_STATS, build_thd_origin_setup_kernel, origin_row
 from cudnn.sdpa.fwd.kernels.thd_helpers import THD_SETUP_THREADS, build_thd_meta_o_descs_kernel
@@ -96,6 +96,7 @@ from cudnn.sdpa.fwd.kernels.sm90._common_hopper import (
     owned_row,
     quad_reduce,
     rescale_output,
+    score_row,
     score_prefix_mask,
     store_fragment,
     wgmma_descriptor,
@@ -158,6 +159,10 @@ class Bars(NamedTuple):
     mb_alpha_xfer_full: object
     mb_alpha_xfer_empty: object
     mb_inv_sum_xfer_full: object
+
+
+def _first_present(*tensors):
+    return next(t for t in tensors if t is not None)
 
 
 class SM90FusedMultiHeadAttentionForward:
@@ -1300,6 +1305,8 @@ class SM90FusedMultiHeadAttentionForward:
         sBias_raw=None,
         sMerge_xfer_raw=None,
         o_partial=None,
+        score_max=None,
+        score_sum_exp=None,
     ):
         """Resolve one (Q tile, head, batch) work tile and run this thread's role on it.
 
@@ -1525,6 +1532,12 @@ class SM90FusedMultiHeadAttentionForward:
                 row_lse = cutlass.Array(cutlass.Float32, 2, alignment=8)
                 row_lse.store((-cutlass.Float32.inf, -cutlass.Float32.inf))
                 row_sum_inv_values, row_lse_values = row_sum_inv.load(0, 2), row_lse.load(0, 2)
+                # Score side outputs (natural units): a row without a visible key stores (-inf, 0).
+                row_smax = cutlass.Array(cutlass.Float32, 2, alignment=8)
+                row_ssum = cutlass.Array(cutlass.Float32, 2, alignment=8)
+                row_smax.store((-cutlass.Float32.inf, -cutlass.Float32.inf))
+                row_ssum.store((0.0, 0.0))
+                row_smax_values, row_ssum_values = row_smax.load(0, 2), row_ssum.load(0, 2)
                 if work.iterations > 0:
                     # Stable references for this WG1 unit; mutable contents keep their
                     # owners. Keep the context inside this arm, away from control-flow
@@ -1653,11 +1666,16 @@ class SM90FusedMultiHeadAttentionForward:
                             inv, value = normalize_row(
                                 softmax_params.anchor[row_half], softmax_params.scale, softmax_params.scale_log2, total, self.softmax_mode
                             )
+                            if cutlass.const_expr(score_max is not None or score_sum_exp is not None):
+                                row_smax[row_half], row_ssum[row_half] = score_row(
+                                    softmax_params.anchor[row_half], softmax_params.scale, total, self.softmax_mode
+                                )
                         if cutlass.const_expr(self.fold_sink and self.dense_q_lengths):
                             inv = cutlass.Float32(0.0) if trimmed[row_half] else inv
                             value = cutlass.Float32(-cutlass.Float32.inf) if trimmed[row_half] else value
                         row_sum_inv[row_half], row_lse[row_half] = inv, value
                     row_sum_inv_values, row_lse_values = row_sum_inv.load(0, 2), row_lse.load(0, 2)
+                    row_smax_values, row_ssum_values = row_smax.load(0, 2), row_ssum.load(0, 2)
                     # The inverse carries the sink normalization, so WG2's O half folds
                     # identically.
                     if local_tid % 4 == 0:
@@ -1694,7 +1712,9 @@ class SM90FusedMultiHeadAttentionForward:
                             row_lse[row_half] = value
                         row_lse_values = row_lse.load(0, 2)
                 # Stores: Stats rows, then this warpgroup's O half through the epilogue.
-                if cutlass.const_expr(lse is not None):
+                if cutlass.const_expr(lse is not None or score_max is not None or score_sum_exp is not None):
+                    # The score outputs share Stats' declared layout (the plan requires it), so one reference tensor addresses all.
+                    ref = _first_present(lse, score_max, score_sum_exp)
                     # Stats row address: one sequence origin, then the head and token
                     # terms. Packed Stats stay packed, token-major or head-major, never
                     # dense-padded; the adapter classifies the declaration by stride
@@ -1713,17 +1733,17 @@ class SM90FusedMultiHeadAttentionForward:
                             # origin is clamped into it, the sequence may still overrun it.
                             live = token < work.q_output_limit
                             if cutlass.const_expr(self.thd_origins is not None):
-                                live = live & (cutlass.Int64(work.lse_offset) + cutlass.Int64(token) < cutlass.Int64(lse.shape[2]))
+                                live = live & (cutlass.Int64(work.lse_offset) + cutlass.Int64(token) < cutlass.Int64(ref.shape[2]))
                             if cutlass.const_expr(self.bi_split):
                                 live = token < cutlass.Int32(self.s_q)
                             if live:
                                 q_head = work.head * self.heads_per_tile + subhead
                                 if cutlass.const_expr(not self.thd_varlen):
-                                    origin = cutlass.Int64(work.output_batch) * cutlass.Int64(lse.stride[0])
+                                    origin = cutlass.Int64(work.output_batch) * cutlass.Int64(ref.stride[0])
                                 else:
-                                    origin = cutlass.Int64(work.lse_offset) * cutlass.Int64(lse.stride[2])
+                                    origin = cutlass.Int64(work.lse_offset) * cutlass.Int64(ref.stride[2])
                                     if cutlass.const_expr(self.thd_split):
-                                        origin = origin + cutlass.Int64(work.output_batch) * cutlass.Int64(lse.stride[0])
+                                        origin = origin + cutlass.Int64(work.output_batch) * cutlass.Int64(ref.stride[0])
                                 # Base-2 Stats fold at the store: finalization without
                                 # KV work writes a sink logit or -inf without
                                 # normalizing. -inf stays -inf.
@@ -1731,14 +1751,19 @@ class SM90FusedMultiHeadAttentionForward:
                                 # A batch-invariant row's Stats are already in the plan's base (bi_normalize).
                                 if cutlass.const_expr(self.stats_log2 and not self.bi):
                                     lse_out = lse_out * cutlass.Float32(LOG2_E)
-                                row_offset = cutlass.Int64(q_head) * cutlass.Int64(lse.stride[1]) + cutlass.Int64(token) * cutlass.Int64(lse.stride[2])
+                                row_offset = cutlass.Int64(q_head) * cutlass.Int64(ref.stride[1]) + cutlass.Int64(token) * cutlass.Int64(ref.stride[2])
                                 if cutlass.const_expr(self.bi_split):
                                     # (ms, L) of the merged state: ms = M * c in the Stats slab, L in the slab after it.
-                                    planes = cutlass.Int64(self.b * self.split_kv) * cutlass.Int64(lse.stride[0])
+                                    planes = cutlass.Int64(self.b * self.split_kv) * cutlass.Int64(ref.stride[0])
                                     lse.iterator[origin + row_offset] = fp_rn.mul(bi_state.m[row_half], softmax_params.scale_log2)
                                     lse.iterator[origin + planes + row_offset] = bi_state.l[row_half]
                                 else:
-                                    lse.iterator[origin + row_offset] = lse_out
+                                    if cutlass.const_expr(lse is not None):
+                                        lse.iterator[origin + row_offset] = lse_out
+                                    if cutlass.const_expr(score_max is not None):
+                                        score_max.iterator[origin + row_offset] = row_smax_values[row_half]
+                                    if cutlass.const_expr(score_sum_exp is not None):
+                                        score_sum_exp.iterator[origin + row_offset] = row_ssum_values[row_half]
                 self.epilogue(bars, work, tma_o_desc, sO, bi_state.o if cutlass.const_expr(self.bi_merge) else output, row_sum_inv_values, local_tid, half=0)
         else:
             prims.setmaxregister(self.REG_BUDGETS[2], prims.SetMaxRegisterAction.INCREASE)
@@ -1821,6 +1846,8 @@ class SM90FusedMultiHeadAttentionForward:
         block_table_v=None,
         bias=None,
         o_partial=None,
+        score_max=None,
+        score_sum_exp=None,
     ):
         """Run one work tile per CTA: allocate, decode, then run the three roles.
 
@@ -2039,6 +2066,8 @@ class SM90FusedMultiHeadAttentionForward:
             sBias_raw,
             sMerge_xfer_raw,
             o_partial,
+            score_max,
+            score_sum_exp,
         )
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -2068,6 +2097,8 @@ class SM90FusedMultiHeadAttentionForward:
         block_table: Optional[cute.Tensor] = None,
         block_table_v: Optional[cute.Tensor] = None,
         bias: Optional[cute.Tensor] = None,
+        score_max: Optional[cute.Tensor] = None,
+        score_sum_exp: Optional[cute.Tensor] = None,
     ) -> None:
         """Build the port maps, run the THD setup when packed, and launch the kernel.
 
@@ -2143,13 +2174,18 @@ class SM90FusedMultiHeadAttentionForward:
             # Caller-buffer origins: metadata, the clamped per-port token origins and one
             # map per sequence for O, K and V, released to the tensor-map proxy exactly as
             # the shared setup launch does (thd_origins.py).
-            capacities = (q.shape[2], k.shape[2], v.shape[2], o.shape[2], lse.shape[2] if cutlass.const_expr(lse is not None) else cutlass.Int32(0))
+            stats_ref = (
+                _first_present(lse, score_max, score_sum_exp)
+                if cutlass.const_expr(lse is not None or score_max is not None or score_sum_exp is not None)
+                else None
+            )
+            capacities = (q.shape[2], k.shape[2], v.shape[2], o.shape[2], stats_ref.shape[2] if cutlass.const_expr(stats_ref is not None) else cutlass.Int32(0))
             token_strides = (
                 cutlass.Int64(q.stride[2]),
                 cutlass.Int64(k.stride[2]),
                 cutlass.Int64(v.stride[2]),
                 cutlass.Int64(o.stride[2]),
-                cutlass.Int64(lse.stride[2]) if cutlass.const_expr(lse is not None) else cutlass.Int64(1),
+                cutlass.Int64(stats_ref.stride[2]) if cutlass.const_expr(stats_ref is not None) else cutlass.Int64(1),
             )
             build_thd_origin_setup_kernel(
                 k,
@@ -2231,8 +2267,12 @@ class SM90FusedMultiHeadAttentionForward:
         ports = (("Q", q, self.h_q, self.s_q), ("K", k, self.h_kv, self.s_kv), ("V", v, self.h_kv, self.s_kv), ("O", o, self.h_q, self.s_q))
         if cutlass.const_expr(lse is not None):
             ports = (*ports, ("LSE", lse, self.h_q, self.s_q))
+        if cutlass.const_expr(score_max is not None):
+            ports = (*ports, ("ScoreMax", score_max, self.h_q, self.s_q))
+        if cutlass.const_expr(score_sum_exp is not None):
+            ports = (*ports, ("ScoreSumExp", score_sum_exp, self.h_q, self.s_q))
         for name, tensor, heads, tokens in ports:
-            declared = (batch * (self.split_kv if name in ("O", "LSE") else 1), heads, tokens)
+            declared = (batch * (self.split_kv if name in ("O", "LSE", "ScoreMax", "ScoreSumExp") else 1), heads, tokens)
             if cutlass.const_expr(self.page_size > 0 and name in ("K", "V")):
                 declared = (tensor.shape[0], heads, self.page_size)
             if cutlass.const_expr(self.bi_split and name == "LSE"):
@@ -2274,6 +2314,7 @@ class SM90FusedMultiHeadAttentionForward:
                 read_kv_lens,
                 scale,
                 *((None, None, None, o_partial) if cutlass.const_expr(self.bi_split) else ()),
+                *((None, None, None, None, score_max, score_sum_exp) if cutlass.const_expr(score_max is not None or score_sum_exp is not None) else ()),
             ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream)
 
 
@@ -2381,6 +2422,9 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         return (3, *sorted(range(3), key=lambda mode: (stride[mode], shape[mode], mode))) if heads == 1 else (3, 1, 2, 0)
 
     kernel.thd_lse_head_stride = int(lse_stride[1]) if PARAMS.thd_varlen and lse_stride else 0
+    # Score outputs share Stats' layout; a score-only plan binds that layout through the lse slot and writes no Stats.
+    kernel.writes_lse = PARAMS.has_lse
+    scores = (PARAMS.has_score_max, PARAMS.has_score_sum_exp) if PARAMS.has_score_max or PARAMS.has_score_sum_exp else None
     paged = PARAMS.page_size > 0
     kernel.tma_orders = tuple(
         order(stride, shape, heads, pool)
@@ -2400,10 +2444,11 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         d_qk,
         d_v,
         # A THD split always writes partial Stats; this names the final (declared) output.
-        lse_stride is not None if kernel.thd_split else PARAMS.has_lse,
+        lse_stride is not None if kernel.thd_split else PARAMS.has_lse or scores is not None,
         bool(PARAMS.thd_varlen and lse_stride and lse_stride[2] == 1 and lse_stride[1] != 1),
         _cache_key,
         target,
         bias_dtype=kernel.bias_dtype,
         split_host=_host_thd_split if kernel.thd_split else None,
+        scores=scores,
     )

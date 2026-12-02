@@ -777,6 +777,9 @@ class Capabilities:
     # The row computes the batch-invariant class and serves exactly the graphs that request the BATCH_INVARIANT
     # numerical note (SdpaGraphFacts.batch_invariant). APPENDED after dense_cu_seq_len (append-only contract above).
     batch_invariant: bool = False
+    # The row stores score_max / score_sum_exp on THD (ragged) graphs, and on those only: they share Stats' packed layout and
+    # ragged offsets (the owner's mismatch holds the conditions). APPENDED after batch_invariant (append-only contract above).
+    score_stats_thd: bool = False
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -2649,7 +2652,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             # flavors) carries no store.  api_dsl.check_support mirrors both (keep them in lockstep).
             if knobs.split_kv is not None and knobs.split_kv > 1:
                 return "score_max / score_sum_exp cannot be combined with split_kv > 1 (the combine writes no score outputs)"
-            if knobs.cga == 1:
+            if knobs.cga == 1 and not capabilities.score_stats_thd:
                 return "score_max / score_sum_exp are stored by the 2-CTA prefill tile; cga=1 selects a tile without the store"
     cc = facts.device_cc
     sm = None if cc is None else cc[0] * 10 + cc[1]
@@ -2898,8 +2901,12 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         # above admitted the ports): no THD slot, the paged specialization is not validated with
         # them, and only the flavors in score_stats_d_shapes carry the store -- on the SELECTED
         # flavor, like paged_d_shapes, so an envelope-served graph lands on the kernel the set names.
-        if facts.thd:
-            return "score_max / score_sum_exp are served on dense graphs only (no THD / ragged)"
+        if facts.thd != capabilities.score_stats_thd:
+            return (
+                "score_max / score_sum_exp are served on THD (ragged) graphs only by this row"
+                if capabilities.score_stats_thd
+                else "score_max / score_sum_exp are served on dense graphs only (no THD / ragged)"
+            )
         if facts.has_paged_kv:
             return "score_max / score_sum_exp are not wired on the paged-KV flavors"
         if capabilities.score_stats_d_shapes is not None:
@@ -5703,7 +5710,12 @@ def lower_dsl_prefill(
         ragged_k=getattr(facts.k_t, "ragged_offset", None) if facts.thd else None,
         ragged_v=getattr(facts.v_t, "ragged_offset", None) if facts.thd else None,
         ragged_o=getattr(facts.o_t, "ragged_offset", None) if facts.thd else None,
-        ragged_stats=getattr(facts.stats_t, "ragged_offset", None) if (facts.thd and facts.stats_t is not None) else None,
+        # Score outputs share Stats' offsets (the row's mismatch), so a stats-less graph's offsets are theirs.
+        ragged_stats=(
+            getattr(next((t for t in (facts.stats_t, facts.score_max_t, facts.score_sum_exp_t) if t is not None), None), "ragged_offset", None)
+            if facts.thd
+            else None
+        ),
     )
     thd_decode_leg = bool(getattr(api, "thd_decode_leg", False))
 
@@ -6153,6 +6165,10 @@ def _sm90_spec() -> EngineSpec:
             # Additive bias: mismatch's SM90 bias block keeps it dense, nonpaged, unsplit and unpacked; the D64 row
             # below clears it and the D128 row keeps it in the Q/K/V dtype.
             bias=True,
+            # score_max / score_sum_exp on THD graphs: the D512 body stores them (the D64 / D128 rows below clear them).
+            score_max=True,
+            score_sum_exp=True,
+            score_stats_thd=True,
         ),
         lower=partial(lower_dsl_prefill, api_type=_SM90),
     )
@@ -6196,6 +6212,9 @@ def _sm90_specs():
                 padded=owner is _sm90_d128_owner,
                 paged_kv=False,
                 sink=False,
+                score_max=False,
+                score_sum_exp=False,
+                score_stats_thd=False,
                 # The dedicated D128 body stages a bias tile in the Q/K/V dtype only; an FP32 bias keeps engine 20540.
                 bias=owner is _sm90_d128_owner,
                 bias_io_dtype_only=owner is _sm90_d128_owner,
@@ -6214,6 +6233,9 @@ def _sm90_specs():
         bias=False,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
+        score_max=False,
+        score_sum_exp=False,
+        score_stats_thd=False,
     )
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))

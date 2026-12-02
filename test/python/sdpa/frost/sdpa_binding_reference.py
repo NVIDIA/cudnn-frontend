@@ -541,6 +541,28 @@ def _bind_thd_python(spec: ThdLaunchSpec, facts: Dict[str, Optional[BufferFacts]
     else:
         if lse is not None:
             raise ValueError(f"cudnn.sdpa: " + ("this specialization was compiled without a Stats output; construct the API without sample_lse"))
+    # Score outputs share the Stats-layout reference (the lse role): same dtype, shape and strides, covering its storage.
+    for role in ("score_max", "score_sum_exp"):
+        score = facts.get(role)
+        if not getattr(spec, "has_" + role, False):
+            if score is not None:
+                raise ValueError(f"cudnn.sdpa: this specialization was compiled without {role}; construct the API without it")
+            continue
+        if score is None:
+            raise ValueError(f"cudnn.sdpa: {role} is required by this compiled specialization")
+        on_plan_device(role, score)
+        if score.dtype != "float32":
+            raise ValueError(f"cudnn.sdpa: {role} must be float32")
+        if score.ptr % _ALIGN_F32 != 0:
+            raise ValueError(f"cudnn.sdpa: {role} must be 4-byte aligned")
+        same = len(score.shape) == len(lse.shape) and all(
+            a == b and (a == 1 or sa == sb) for a, b, sa, sb in zip(score.shape, lse.shape, score.strides, lse.strides)
+        )
+        if not same:
+            raise ValueError(f"cudnn.sdpa: {role} must have the same shape and strides as the Stats operand")
+        if (score.span >= 0 and lse.span >= 0 and score.span < lse.span) or (score.span < 0 and not spec.lse_head_major):
+            raise ValueError(f"cudnn.sdpa: {role} observed storage must cover the Stats operand's")
+        frame[ix[role + "_ptr"]] = score.ptr
 
     t_q = min(_capacity(q, geo.roles["q"], "q"), _capacity(o, geo.roles["o"], "o"))
     if spec.total_q is not None:
