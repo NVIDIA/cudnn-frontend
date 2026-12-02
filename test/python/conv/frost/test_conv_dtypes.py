@@ -11,7 +11,7 @@ import cudnn
 import pytest
 import torch
 
-from utils import make_input, requires_dense_cutedsl, requires_sm100, select_and_build_frost_plan
+from utils import make_input, requires_dense_cutedsl, requires_frost_conv_sm, select_and_build_frost_plan
 
 _DTYPES = (
     ("fp16", torch.float16, cudnn.data_type.HALF),
@@ -24,7 +24,7 @@ _DTYPE_COMBINATIONS = tuple(itertools.product(_DTYPES, repeat=2))
 _DTYPE_COMBINATION_IDS = tuple(f"{input_dtype[0]}-to-{output_dtype[0]}" for input_dtype, output_dtype in _DTYPE_COMBINATIONS)
 
 
-pytestmark = [pytest.mark.L0, requires_sm100, requires_dense_cutedsl]
+pytestmark = [pytest.mark.L0, requires_frost_conv_sm, requires_dense_cutedsl]
 
 
 @pytest.mark.parametrize("input_dtype,output_dtype", _DTYPE_COMBINATIONS, ids=_DTYPE_COMBINATION_IDS)

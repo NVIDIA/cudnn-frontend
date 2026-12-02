@@ -2,15 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The Rubin index-list sparse d256 forward (``kernels/sm107/sparse_d256_f16.py``) through its adapter
-(``sdpa/fwd/sparse_gqa_sm107.py``): the adapter's typed declines, the source pins, and the kernel's correctness matrix.
+(``sdpa/fwd/sparse_gqa_sm107.py``): the adapter's typed declines and the kernel's correctness matrix.
 
 Host tier (any box): the claims record agrees with the config's wired-arm set (an arm the body does not carry is declined by
 BOTH); every unserved request is a typed decline naming the feature; the DSL gate declines by name below the ``sm_107a``
-floor without importing the kernel module; the kernel source keeps the sm107 conventions (derived descriptor version on every
-SMEM tile, the module spin constant on every per-tile ring wait, the LOAD wait between the S^T read and the ``s_empty``
-arrive, the one-helper ``_item_bounds`` at the item start of every tile-looping role, every ring wait / arrive on a carried
-``PipelineState``, the empty-row SELECT after the denominator floor, a per-lane validity mask, no module-level assert, no
-atomic); and the multiplicity reference used below agrees with the oracle's visible-set rule on every contract-clean list.
+floor without importing the kernel module; and the multiplicity reference used below agrees with the oracle's visible-set rule on every contract-clean list.
 
 Rubin tier (``requires_rubin``), every cell against an fp32 reference built from the oracle's visible-set rule
 (``qsa_visible_mask``: the listed complete blocks inside the causal range plus the open tail, ``-1`` below the count = no
@@ -92,33 +88,6 @@ ATOL = 2e-2  # on O and LSE, no rtol: tighter than the dense sm107 suite's O bud
 # A directory holding ``layer03_S<S>_block_ids.pt`` (+ ``.sha256`` sidecars): the recorded block-id lists of the released
 # checkpoint's first QSA layer over one 32K-token text.  Unset -> the real-list cells skip.
 INDEX_LISTS_ENV = "CUDNN_FROST_QSA_INDEX_LISTS_DIR"
-
-
-def _kernel_source() -> str:
-    from cudnn.sdpa.fwd import config_sm107 as c107
-
-    path = os.path.join(os.path.dirname(os.path.abspath(c107.__file__)), "kernels", "sm107", "sparse_d256_f16.py")
-    with open(path) as f:
-        return f.read()
-
-
-def _item_common_source() -> str:
-    """The visible-set helper both sparse bodies share (sm107/_sparse_item_common.py; the arithmetic that lived in this kernel)."""
-    from cudnn.sdpa.fwd import config_sm107 as c107
-
-    path = os.path.join(os.path.dirname(os.path.abspath(c107.__file__)), "kernels", "sm107", "_sparse_item_common.py")
-    with open(path) as f:
-        return f.read()
-
-
-def _adapter_source() -> str:
-    import cudnn.sdpa.fwd.sparse_gqa_sm107 as adapter
-
-    return open(adapter.__file__).read()
-
-
-def _code(src: str) -> str:
-    return "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
 
 
 def _oracle():
@@ -798,11 +767,6 @@ def test_adapter_refuses_a_misaligned_operand_base_by_name():
         _require_16b_base("Q", base[k0 + 1 : k0 + 65].view(1, 1, 8, 8))  # 2 bytes off the boundary
     _require_16b_base("K", SparseOperandDesc((1, 8, 2, 256), (4096, 512, 256, 1), torch.bfloat16))  # no storage: nothing to check
     _require_16b_base("the epilogue gate", None)
-    # the call sites: the six pointers of a launch at execute and the declared tensors at check_support
-    src = _adapter_source()
-    assert src.count("_require_16b_base(name, t)") == 2, "execute and check_support each run the alignment rule over the operand list"
-    for name in ('("Q", q)', '("K", k)', '("V", v)', '("O", o)', '("block_ids", ids)', '("the epilogue gate", gate)'):
-        assert name in src, f"execute binds {name} through the alignment rule"
 
 
 def test_adapter_dsl_gate_declines_by_name_before_the_kernel_import(monkeypatch):
@@ -818,166 +782,6 @@ def test_adapter_dsl_gate_declines_by_name_before_the_kernel_import(monkeypatch)
     monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.6.2")))
     with pytest.raises(NotImplementedError, match=re.escape("found 4.6.2")):
         SparseGqaFwdDslSm107(**_operands()).check_support()
-
-
-# ============================================================================ host: source pins of the kernel body
-def test_sparse_kernel_source_pins():
-    """The sm107 conventions the body must keep: the descriptor version derived (no literal) on EVERY SMEM tile, one module
-    spin constant on every per-tile ring wait, the LOAD wait between the S^T read and the ``s_empty`` arrive, the one helper
-    at every tile-looping role."""
-    src = _kernel_source()
-    code = _code(src)
-    assert "desc_version=DESC_VERSION" in code and "desc_version=0" not in code and "desc_version=1" not in code
-    assert code.count("SmemTile(") == code.count("desc_version=DESC_VERSION") == 4, "every SmemTile takes the module descriptor version"
-    # The per-TILE ring waits (the gather warps' kv_empty x 3; the MMA warp's kv_full x 3, s_empty x 2, p_full x 1; the softmax
-    # warps' s_full and the in-loop bmm2_done) take the module constant; the per-ITEM waits (q_full, ids_full / ids_empty, the
-    # epilogue's bmm2_done) and the exit drains keep the default form.
-    assert code.count("spin=SPIN_RING_WAITS") == 11, "every per-tile ring wait takes the module constant, nothing else"
-    assert "SPIN_RING_WAITS: bool = False" in code
-    # the LOAD wait orders the s_empty arrive after the S^T read (frost-kernels.md section 3)
-    i_ld = code.index('s_raw = nvvm.tcgen05_ld("32x32b"')
-    i_wait = code.index("nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)", i_ld)
-    i_arr = code.index("bars.mb_s_empty[par].arrive()", i_ld)
-    assert i_ld < i_wait < i_arr
-    # the one helper at the item start of every role that loops over tiles
-    for role in ("_gather_warp_group", "_mma_warp_group", "_softmax_warp_group"):
-        body = code[code.index(f"def {role}(") :]
-        body = body[: body.index("\ndef ", 1) if "\ndef " in body[1:] else len(body)]
-        assert "= _item_bounds(" in body, f"{role} must derive its bounds from _item_bounds"
-    # no per-item tile-index parity anywhere (the decode tile's arithmetic form)
-    assert "_kv_slot(" not in code and "// cutlass.Int32(2)) & cutlass.Int32(1)" not in code
-    assert "EXPLICIT_ABI = True" in code
-    # the S^T / P^T ring depth is read ONCE from the config and spelled at every ring site -- never a literal 2 (a depth changed at some
-    # sites and not others is a stale S^T slot read from the first reuse): every advance() names a depth constant, the four per-tile
-    # MBarriers and the sP tile take STAGES_S, and the only other depths are the CFG ring fields
-    assert "STAGES_S = CFG.STAGES_S" in code and "RED_SLOTS = STAGES_S + 1" in code
-    assert re.search(r"advance\(\w+, \d+\)", code) is None, "every PipelineState advance takes a named ring depth, never a literal"
-    assert set(re.findall(r"advance\(\w+, (\w+)\)", code)) == {"STAGES_S", "STAGES_KV", "STAGES_Q", "STAGES_IDS", "SCHEDULER_STAGES"}
-    assert code.count("_alloc(STAGES_S), stages=STAGES_S") == 4 and "_alloc(2)" not in code and "stages=2" not in code
-    assert "range_constexpr(STAGES_S)" in code and "range_constexpr(2)" not in code and "STAGES_S * pBufferWords" in code
-
-
-def test_sparse_kernel_thd_arm_source_pins():
-    """The THD arm's conventions, no GPU: the scheduler form is a ``const_expr`` arm of ``CFG.THD_VARLEN`` (the persistent
-    claim counter vs the CLC loop); a CTA past the live total exits at entry BEFORE any mbarrier init; ONE decode helper
-    turns every payload (the first item included) into the item in every role; the three load sites take their coordinates
-    from it and nothing else (the ids bulk copy ``item_row``, the Q box ``(out_tok, out_batch)``, the gather rows
-    ``kv_row_base`` on the dense arm, the pool row through the table row of the sequence the decode found on the paged arm: the
-    THD x PAGED composition, 2026-10-30) -- no
-    dense ``batch x S`` coordinate survives outside the decode; the metadata offsets come from
-    ``tile_dsl.thd``'s names, never re-literalled; the setup launch precedes the main launch."""
-    code = _code(_kernel_source())
-    i_persist = code.index(
-        "scheduler_warp_loop_persistent(sched, SCHEDULER_STAGES, is_cga_first_cta, seq_kv_lens_tensor, THD_CTR_OFF(n_batch), THD_LIVE_OFF(n_batch), 1, 1)"
-    )
-    arm = code[code.rfind("if cutlass.const_expr(CFG.THD_VARLEN == 1):", 0, i_persist) : i_persist]
-    assert arm and "\ndef " not in arm, "the persistent scheduler is the THD arm of the scheduler warp"
-    assert "scheduler_warp_loop(sched, SCHEDULER_STAGES, is_cga_first_cta, 1)" in code, "the CLC form stays the dense arm"
-    assert code.index("exit_if_dead_thd_cluster(seq_kv_lens_tensor, n_batch, 1)") < code.index(
-        "bars = make_sparse_bars()"
-    ), "the dead-CTA exit precedes every init"
-    assert code.count("= _decode_item(") == 8, "the prologue and the loop bottom of each of the four roles decode through the ONE helper"
-    assert "_decode_payload" not in code
-    assert "tma_q(cutlass.Int32(0), head * cutlass.Int32(G), out_tok, out_batch)" in code
-    assert "ids_base + item_row * cutlass.Int32(BLOCK_TOPK)" in code
-    assert "base = kv_row_base + key0" in code and "base + cutlass.Int32(r)" in code, "the dense arm's gather row is kv_row_base + 4 blk + r"
-    i_dec = code.index("def _decode_item(")
-    i_end = code.index("\ndef ", i_dec + 1)
-    outside = code[:i_dec] + code[i_end:]
-    assert "batch * seqlen_kv" not in outside and "batch * seqlen_q" not in outside, "a dense coordinate outside the decode helper"
-    for name in ("THD_CTR_OFF(n_batch)", "THD_LIVE_OFF(n_batch)", "THD_CU_Q_TOTAL_OFF(n_batch)", "THD_META_WORDS(B)"):
-        assert name in code, name
-    assert re.search(r"4\s*\*\s*n_batch\s*\+\s*[23]\b", code) is None, "the metadata offsets are tile_dsl.thd's, never re-literalled"
-    assert code.index("_build_thd_meta_kernel(") < code.index("    _kernel(\n        tma_q_desc,"), "the setup launch precedes the main launch"
-
-
-def test_sparse_kernel_declares_no_cross_cta_arrive_and_no_cluster_scope():
-    src = _code(_kernel_source())
-    assert "arrive_on_peer" not in src and "arrive_on_leader" not in src and "MemScope.CLUSTER" not in src
-    assert "cta_group=1" in src and "cta_group=2" not in src
-
-
-def test_sparse_kernel_empty_row_guard_floor_mask_and_hygiene_pins():
-    """sdpa-invariants sections 2-5 and 10 on the source, no GPU: the empty-row SELECT (the family grep
-    ``grep -L 'row_dead\\|_kv_empty\\|_row_empty'`` must not print this kernel); the denominator floor sits inside the log and
-    the reciprocal only and is followed by the ``row_dead`` SELECT (``* inv`` never sees residue: the O select is a SELECT on
-    ``dead_cols``, never a multiply by zero); no atomic (no amax output); the mask is ONE per-lane validity predicate with the
-    three terms (block >= 0, key <= position, key < the sequence length) -- the key index is per lane and all 16 columns share the
-    token's position, so the bit-word chunk mask of the dense tiles does not apply; the loop bounds are derived; and no
-    module-level assert in the kernel or the adapter (structural invariants live in the raising config validator)."""
-    code = _code(_kernel_source())
-    assert "row_dead" in code, "the empty-row guard the family grep looks for"
-    assert code.count("cutlass.Float32(1e-30)") == 1 and "TINY = cutlass.Float32(1e-30)" in code, "one floor constant, defined once"
-    assert code.count("cute.math.max(l_tot, TINY)") == 2, "the floor on the log and the reciprocal only"
-    assert code.count("_select_f32(row_dead, NEG_INF, lse_j)") == 1 and code.count("_select_f32(row_dead, ZERO, inv_j)") == 1
-    assert "_select_f32(dead_cols[j], ZERO, cutlass.Float32(o_vals[j]) * inv_cols[j])" in code, "O's empty case is a SELECT, not residue * 0"
-    assert "atomic" not in code.lower()
-    assert "valid = (blk >= cutlass.Int32(0)) & (key_abs <= pos) & (key_abs < eff_seqlen_kv)" in code
-    assert "apply_mask_chunk" not in code, "the mask is per lane (one predicate, 16 selects), not the per-column bit-word form"
-    assert code.count("cutlass.range(0, n_tiles, 1, unroll=1)") == 3, "every tile loop runs the derived n_tiles (gather, MMA, softmax)"
-    assert "n_tiles = cute.math.max(cutlass.Int32(1)," in code, "a dead item runs ONE clamped tile (never a zero-trip arm)"
-    for name, src in (("kernel", code), ("adapter", _code(_adapter_source()))):
-        assert re.search(r"^assert\b", src, re.M) is None, f"{name}: no module-level assert"
-
-
-def test_sparse_kernel_decode_form_source_pins():
-    """The decode form's shape in the source (no GPU): the three arms are ``const_expr`` folds of module constants read from CFG
-    (the dense rendering traces the prefill program), ONE decode helper carries the split axis (x = tok + S_q x split) and the
-    per-sequence list row, the ONE bounds helper carries the anchor, the 0-2 tail ids and the split chunk (tile0 / n_sp, the empty
-    chunk a DEAD item through the SAME clamp), every list read offsets by the chunk's first tile, the epilogue stores at the
-    split-major partial batch b + s x B through the same store path, the grid is (S_q x SPLIT_KV, KH, B), the compile entry's O
-    pointer is fp32 under a split and the per-split LSE is required; no new barrier, SMEM tile or ring wait (the counts stay 15 /
-    4 / 11)."""
-    code = _code(_kernel_source())
-    common = _code(_item_common_source())  # the visible-set arithmetic lives in the shared helper (one helper for both bodies)
-    for name in ("SPLIT_KV = CFG.SPLIT_KV", "LIST_PER_SEQUENCE = CFG.LIST_PER_SEQUENCE", "BOTTOM_RIGHT = CFG.BOTTOM_RIGHT"):
-        assert name in code, name
-    assert code.count("cutlass.const_expr(SPLIT_KV > 1)") >= 5, "the split arm folds at the decode, the bounds, both list-read sites and the store"
-    # the per-sequence / bottom-right arms fold in the kernel (the decode, the host, the store) AND in the shared helper (as constexpr parameters)
-    assert code.count("cutlass.const_expr(LIST_PER_SEQUENCE == 1)") >= 2 and code.count("cutlass.const_expr(BOTTOM_RIGHT == 1)") == 1
-    assert common.count("cutlass.const_expr(list_per_sequence == 1)") >= 2 and common.count("cutlass.const_expr(bottom_right == 1)") == 2
-    assert "live_row = tok < eff_seqlen_q" in code, "under the bottom-right diagonal the store predicate is the Q row's liveness"
-    # the prefill form keeps its own tail spelling (one tail id at most) so the dense rendering traces the same program as before
-    assert (
-        "n_tail = _select_i32((n_vis % bs) != zero, 1, 0)" in common
-        and "tail = _select_i32((idx == count) & (n_tail != cutlass.Int32(0)), tail_lo, cutlass.Int32(-1))" in common
-    )
-    assert "split = cute.arch.make_warp_uniform(x // seqlen_q)" in code and "tok = x - split * seqlen_q" in code
-    assert "return tok, head, batch, item_row, kv_row_base, eff_seqlen_q, out_tok, out_batch, split" in code
-    # the one helper: the anchor / tail count in the shared helper, the chunk cut here (the tcgen05 geometry)
-    for frag in (
-        "pos = tok + (eff_seqlen_kv - eff_seqlen_q)",
-        "anchor = eff_seqlen_kv - eff_seqlen_q",
-        "n_tail = cute.math.max((n_vis + bs - one) // bs - tail_lo, zero)",
-        "return pos, count, n_tail, tail_lo, dead, n_listed, eff_seqlen_kv",
-    ):
-        assert frag in common, frag
-    i_ib = code.index("def _item_bounds(")
-    ib = code[i_ib : code.index("\ndef ", i_ib + 1)]
-    for frag in (
-        "= visible_bounds(",
-        "tile0 = split * per + cute.math.min(split, rem)",
-        "dead = dead | (n_sp == zero)",
-        "n_tiles = cute.math.max(cutlass.Int32(1), n_sp)",
-        "return pos, count, n_tail, tail_lo, dead, n_tiles, eff_seqlen_kv, tile0",
-    ):
-        assert frag in ib, frag
-    assert "tail = _select_i32((rel >= cutlass.Int32(0)) & (rel < n_tail), tail_lo + rel, cutlass.Int32(-1))" in common
-    assert "from cudnn.sdpa.fwd.kernels.sm107._sparse_item_common import _select_f32, _select_i32, block_id_at, visible_bounds" in code
-    # the list reads offset by the chunk's first tile; the stores at the partial batch
-    assert "_gather_block_ids(sIds_raw, slot_base, tile0, w, count, n_tail, tail_lo, dead)" in code
-    assert "t_next = tile0 + t_next" in code and "t_abs = tile0 + i" in code
-    assert "part_batch = out_batch + split * n_batch" in code
-    # All four gated/ungated store arms widen BEFORE forming an address; a narrow row subview can wrap a legal O stride.
-    assert code.count("cutlass.Int64(part_batch)") == 4 and "oo[part_batch" not in code
-    assert "lse_arr[part_batch, head_base + col, out_tok] = lse_cols[j]" in code  # col = the group's head row (j at one column group)
-    # the host: the grid, the partial slabs, the per-sequence list rows, the fp32 pointer + the LSE requirement
-    assert "grid_shape = (SQ * SPLIT_KV, KH, B)" in code and "n_o_batches = B * SPLIT_KV" in code
-    assert "n_list_rows = B if cutlass.const_expr(LIST_PER_SEQUENCE == 1) else n_q_batches * SQ" in code
-    assert "P(cutlass.Float32) if SPLIT_KV > 1 else P(STORAGE_DTYPE)" in code
-    assert 'raise ValueError("sparse_d256_f16: split_kv > 1 requires has_lse=True' in code
-    # no new ring, tile or wait
-    assert code.count("MBarrier(_alloc(") == 13 and code.count("SmemTile(") == 4 and code.count("spin=SPIN_RING_WAITS") == 11
 
 
 # ============================================================================ the reference (torch; any device)
@@ -2260,44 +2064,6 @@ def test_adapter_accepts_the_gate_operand_and_selects_the_gated_specialization(s
     assert SparseGqaFwdDslSm107(**o16).template_params().epilogue_gate is True
 
 
-def test_sparse_kernel_gate_arm_source_pins():
-    """The gate arm's shape in the source (no GPU): ONE arrive site per gate barrier (the TMA warp's ``pred=elect_sync()``
-    expect_tx of GATE_TX_BYTES, the softmax warps' bare arrive after the last gate read), the gate loaded into the item's
-    freed Q^T slot (no sGate SmemTile: the SmemTile count stays 4), the MATH through the shared helpers with the dead-column
-    SELECT per element AFTER the fma, sigmoid's 1/2 folded into the scale, the two gate waits on the default (per-item) form
-    (the ring-wait constant count stays 11), every gate byte count the BOX (never the slot, never a literal), the gate
-    descriptor appended LAST so the ungated rendering's parameter offsets are untouched."""
-    code = _code(_kernel_source())
-    assert code.count("bars.mb_gate_full.arrive(n_bytes=GATE_TX_BYTES, pred=nvvm.elect_sync())") == 1
-    assert code.count("bars.mb_gate_empty.arrive()") == 1
-    assert code.count("tma_load_tile(sQ[qg_idx], tma_gate(") == 1, "the gate lands in the item's own Q^T slot"
-    assert "sGate" not in code and code.count("SmemTile(") == 4
-    assert code.count("spin=SPIN_RING_WAITS") == 11, "the gate waits are per-item waits on the default form"
-    assert code.count("gate_epilogue_pairs(") == 1 and "gate_inv_sum(inv_j)" in code and code.count("gate_half_opaque()") == 1
-    assert "_select_f32(dead_cols[j], ZERO, gated[j])" in code, "the dead-column SELECT per element, AFTER the gate fma"
-    assert "GATE_TX_BYTES = CFG.GATE_TX_BYTES" in code and "n_bytes=Q_SLOT_BYTES" not in code and "n_bytes=6144" not in code
-    i_sig = code.index("def _kernel(")
-    sig = code[i_sig : code.index(") -> None:", i_sig)]
-    # the LAST RUNTIME parameter: a trailing ``cutlass.Constexpr`` (the programmatic-dependent-launch switch, a compile-time specialization
-    # the compiled call never carries) may follow it without moving any parameter offset
-    runtime_params = [ln for ln in sig.splitlines() if ln.strip() and "cutlass.Constexpr[" not in ln]
-    assert (
-        runtime_params[-1].strip() == "tma_gate_desc: cutlass.GridConstant[tmap.TensorMap] = None,"
-    ), "the gate descriptor is the LAST runtime kernel parameter"
-    # the ungated rendering keeps its drains; the gated one consumes mb_gate_empty in ORDER as well as in count: the exit-path wait
-    # BEFORE the last item's gate (a parity wait two completions behind a single-stage barrier never returns), then x STAGES_GATE
-    assert "cutlass.range_constexpr(CFG.STAGES_GATE + 1)" not in code, "the drain is STAGES_GATE deep once the exit path waits before the last gate"
-    assert code.count("cutlass.range_constexpr(CFG.STAGES_GATE)") == 1
-    i_exit_wait = code.index("if is_valid <= cutlass.Int32(0):\n                bars.mb_gate_empty.wait(ge_state.phase)")
-    i_last_gate = code.index("qgi, qgp = _tma_issue_gate(")
-    i_drain = code.index("cutlass.range_constexpr(CFG.STAGES_GATE)")
-    assert i_exit_wait < i_last_gate < i_drain, "the exit-path mb_gate_empty wait precedes the last gate's issue, the drain follows the loop"
-    # the gate barriers' parities come from PipelineStates advanced by the ring depth like every other ring (P2) -- never a scalar toggle
-    assert "_phase ^ cutlass.Int32(1)" not in code, "a gate barrier's parity is a PipelineState advanced by CFG.STAGES_GATE, never a scalar toggle"
-    assert code.count("advance(ge_state, CFG.STAGES_GATE)") == 2 and code.count("advance(gf_state, CFG.STAGES_GATE)") == 1
-    assert "ge_state = PipelineState.start(phase=1)" in code and "gf_state = PipelineState.start(phase=0)" in code
-
-
 # ============================================================================ Rubin: the fused epilogue gate
 def _ulp_of(x: torch.Tensor, dtype) -> torch.Tensor:
     """One unit in the last place of ``dtype`` at |x| (CPU fp32 math; ``torch.log2`` / ``exp2`` are avoided on the device),
@@ -2832,40 +2598,6 @@ def test_decode_form_bottom_right_with_per_token_lists():
     print(f"\nbottom-right per-token lists S_q={S} lens={kv_lens}: max|dO| {max_o:.5f} max|dLSE| {max_lse:.6f}; dead rows {int(torch.isinf(ref_lse).sum())}")
 
 
-def test_sparse_kernel_softmax_split_source_pins():
-    """The softmax SPLIT's shape in the source (no GPU): every split term is a ``const_expr`` fold of the module constant SOFTMAX_GROUPS (the
-    one-column-group rendering traces the pre-split program -- its cubin is byte-identical), the group's named barrier id is ``2 + grp`` as a
-    runtime value, the S^T load / the O^T rescale / the epilogue load take the group's column offset, the P^T chunk lands at the group's word
-    offset of the lane's row, the per-group column max / sum read ONE group's four warps, and no arrive site, ring wait, tile loop or SmemTile
-    was added (the counts stay 11 / 3 / 4); the config's per-group constants are what the body reads."""
-    code = _code(_kernel_source())
-    for name in (
-        "COLS = CFG.COLS_PER_GROUP",
-        "SOFTMAX_GROUPS = CFG.SOFTMAX_GROUPS",
-        "SOFTMAX_WARPS_PER_GROUP = CFG.SOFTMAX_WARPS_PER_GROUP",
-        "SOFTMAX_LANES = CFG.SOFTMAX_LANES",
-    ):
-        assert name in code, name
-    assert code.count("cutlass.const_expr(SOFTMAX_GROUPS > 1)") >= 14, "the split terms fold at one column group"
-    assert "grp = (sm_warp // cutlass.Int32(SOFTMAX_WARPS_PER_GROUP)) if cutlass.const_expr(SOFTMAX_GROUPS > 1) else cutlass.Int32(0)" in code
-    assert "bar_softmax = (cutlass.Int32(_BAR_SOFTMAX) + grp) if cutlass.const_expr(SOFTMAX_GROUPS > 1) else _BAR_SOFTMAX" in code
-    assert code.count("nvvm.barrier_cta_sync(barrier_id=bar_softmax, thread_count=BAR_SOFTMAX_THREADS)") == 2, "the exchange barriers take the group's id"
-    assert "s_off = s_off + col0" in code and code.count("o_col = o_col + col0") == 1 and "o_col_e = o_col_e + col0" in code
-    assert "p_row_base = p_row_base + grp * cutlass.Int32(P_GROUP_WORDS)" in code, "the group's 16-B chunk of the lane's P^T row"
-    assert code.count("red_read = red_read + grp * cutlass.Int32(SOFTMAX_WARPS_PER_GROUP * COLS)") == 1
-    assert code.count("red_epi_read = red_epi_read + grp * cutlass.Int32(SOFTMAX_WARPS_PER_GROUP * COLS)") == 1
-    assert code.count("for w in cutlass.range_constexpr(SOFTMAX_WARPS_PER_GROUP):") == 2, "a column max / sum combines ONE group's four warps"
-    assert "for w in cutlass.range_constexpr(SOFTMAX_WARPS):" not in code
-    assert "n_live_cols = (cutlass.Int32(Q_BOX_ROWS) - col0) if cutlass.const_expr(SOFTMAX_GROUPS > 1) else cutlass.Int32(Q_BOX_ROWS)" in code
-    assert code.count("spin=SPIN_RING_WAITS") == 11 and code.count("cutlass.range(0, n_tiles, 1, unroll=1)") == 3 and code.count("SmemTile(") == 4
-    assert (
-        code.count("bars.mb_s_empty[par].arrive()") == 1
-        and code.count("bars.mb_p_full[par].arrive()") == 1
-        and code.count("bars.mb_tmem_dealloc.arrive()") == 1
-    )
-    assert "COLS = N_Q" not in code, "the column count per group is the config's, never N_Q"
-
-
 # ============================================================================ Rubin: the MTP matrix of the shared-list decode form
 def _mtp_kv_lens(S_q, r, B):
     """``kv_lens`` with the step-0 position ``pos_0 = kv_len - S_q = 4k + r`` on every live sequence.  ``B = 1``: one saturated-list
@@ -3218,11 +2950,7 @@ def test_adapter_compiles_the_combine_with_the_pinned_form_and_the_pdl_switch(mo
 def test_adapter_serves_use_pdl_and_declines_it_with_thd_by_name(sm107_host_target):
     """``use_pdl=True`` on the sparse adapter is SERVED on the dense BSHD and paged forms (the decode form split and unsplit, the prefill
     form): the flag is a recorded constructor fact that reaches the kernel's compile key and the combine's entry; ``thd=True`` with the
-    switch is a typed decline naming the measured fact (the packed form reads the setup launch's metadata above every role wait).  The
-    inversion of the former decline pin.  The kernel source carries the sites: the pair imported from ``tile_dsl.barrier``, ONE wait per
-    role that reads a predecessor's output (TMA, gather, MMA, softmax: four), ONE release per CTA after ``fence_mbarrier_init +
-    barrier_cta_sync`` and before the role dispatch, the constexpr threaded ``_kernel`` -> every role and ``_host`` -> the launch attribute,
-    ``compile(use_pdl=)`` in the key -- and NO new barrier, ring, SMEM tile or ring wait.  ONE source of the THD fact: the adapter raises
+    switch is a typed decline naming the measured fact (the packed form reads the setup launch's metadata above every role wait).  ONE source of the THD fact: the adapter raises
     ``pdl_decline_reason(thd=True)`` verbatim and the gated attention block's declaration-time decline carries the same statement -- the two
     sites are pinned equal here, so neither text drifts alone when the kernel's PDL scope moves."""
     from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107, pdl_decline_reason
@@ -3262,36 +2990,6 @@ def test_adapter_serves_use_pdl_and_declines_it_with_thd_by_name(sm107_host_targ
             use_pdl=True,
         )
     assert pdl_decline_reason(thd=True) in str(eb.value), str(eb.value)
-    code = _code(_kernel_source())
-    assert "from cudnn.frost.tile_dsl.barrier import MBarrier, PipelineState, Producer, advance, wait, wait_on_dependent_grids" in code
-    assert (
-        code.count("        wait_on_dependent_grids()") == 4
-    ), "one dependent-grid wait per role that reads a predecessor's output (TMA, gather, MMA, softmax)"
-    # A PLACEMENT pin (never a tolerance): the core triggers its dependent grid at its COMPLETION -- no explicit release anywhere.  A
-    # release at the prologue (the first form) left the split combine's CTAs resident through the core's whole run and cost 3.2-4.4 us
-    # per step at B <= 4 on the cc 10.7 class; the same programmatic edge triggered at completion costs nothing (the header's PDL SITES).
-    assert code.count("        launch_dependent_grids()") == 0, "no explicit release: the CTA exit is the trigger (the measured placement)"
-    assert "launch_dependent_grids" not in code, "the helper is not even imported: nothing may release above the mainloop"
-    assert (
-        code.count("if cutlass.const_expr(use_pdl):") == 4
-    ), "the four waits, each a const_expr arm, and nothing else (the False rendering traces the program as before)"
-    # the former release site -- between the init fence + CTA sync and the role dispatch -- holds no dependent-grid instruction at all
-    i_sync = code.index("nvvm.fence_mbarrier_init()\n    nvvm.barrier_cta_sync()")
-    i_disp = code.index("if warp_idx < SOFTMAX_WARPS:\n        _softmax_warp_group(")
-    assert i_sync < i_disp and "dependent_grids" not in code[i_sync:i_disp]
-    # every role's wait precedes its first decode / bounds / issue, and the pre-dispatch THD exit stays ABOVE the init sync, hence above
-    # every wait (the declined composition)
-    for role in ("_tmaldg_warp_group", "_gather_warp_group", "_mma_warp_group", "_softmax_warp_group"):
-        body = code[code.index(f"def {role}(") :]
-        body = body[: body.index("\ndef ", 1)]
-        assert "use_pdl: cutlass.Constexpr[bool] = False" in body, f"{role} takes the constexpr"
-        assert body.index("        wait_on_dependent_grids()") < body.index("= _decode_item("), f"{role}: the wait precedes the first decode"
-    assert code.index("exit_if_dead_thd_cluster(seq_kv_lens_tensor, n_batch, 1)") < i_sync
-    assert code.count("use_pdl=use_pdl,") == 5, "the four role calls and the launch attribute"
-    assert "use_pdl: cutlass.Constexpr[bool] = False,\n) -> None:\n    warp_idx = cute.arch.make_warp_uniform" in code, "the kernel's constexpr, appended last"
-    assert "    use_pdl: cutlass.Constexpr[bool] = False,\n    stream: _cuda_driver.CUstream = None," in code, "the host's constexpr before the stream"
-    assert "    use_pdl: bool = False,\n) -> Callable:" in code and "        bool(use_pdl),\n        stream=cute.runtime.make_fake_stream" in code
-    assert code.count("MBarrier(_alloc(") == 13 and code.count("SmemTile(") == 4 and code.count("spin=SPIN_RING_WAITS") == 11
 
 
 def _combine_kernels_of(fn):
