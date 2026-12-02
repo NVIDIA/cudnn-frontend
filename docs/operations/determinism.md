@@ -420,6 +420,10 @@ for replay, batch-invariance, and stress-test results.
   outputs retain the original FP32 goldens without regeneration. There is
   no global scratch buffer or data-dependent compilation. Physical wide
   token strides, near-zero/strong/mixed gates and changed-gate replay are covered.
+  For unseeded full summaries, packed token inputs select a specialized
+  kernel at execution. Rebinding any token input to padded rows selects the
+  generic kernel; both paths produce byte-identical state and transition
+  outputs in the SM90 rebind test, including strided output buffers.
   Both H/G and transition are covered. These non-differentiable summary APIs
   do not provide dQ/dK/dV/dG/dBeta or a backward context; this qualification
   does not establish determinism of the ordinary SM90 KDA apply kernels.

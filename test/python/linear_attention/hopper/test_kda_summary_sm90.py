@@ -144,14 +144,15 @@ def test_summary_determinism(backward):
     assert_golden(f"kda_summary_sm90_{'bwd' if backward else 'fwd'}_bf16", target, expected)
 
 
-def make_graph(x, backward=False, transition=True):
+def make_graph(x, backward=False, transition=True, seeded=True):
     graph = cudnn.pygraph()
     names = ("q", "k", "g", "beta", "dO") if backward else ("k", "v", "g", "beta")
-    names += ("cu", "state")
+    names += ("cu", "state") if seeded else ("cu",)
     tensors = {name: graph.tensor_like(x[name]) for name in names}
     args = {name: tensors[name] for name in names if name not in ("cu", "state")}
     args["cu_seqlens"] = tensors["cu"]
-    args["d_final_state" if backward else "initial_state"] = tensors["state"]
+    if seeded:
+        args["d_final_state" if backward else "initial_state"] = tensors["state"]
     if backward:
         state_t, transition_t = graph.kda_summary_bwd(**args, output_transition=transition, scale=128**-0.5)
     else:
@@ -171,6 +172,51 @@ def make_graph(x, backward=False, transition=True):
         bindings[transition_t] = trans
     assert graph.get_workspace_size() == 0
     return graph, tensors, state_t, transition_t, bindings, state, trans
+
+
+@pytest.mark.parametrize("backward", [False, True], ids=["fwd", "bwd"])
+def test_unseeded_summary_dispatch_on_rebind(backward, monkeypatch):
+    from cudnn.linear_attention.cake import compiler
+    from cudnn.linear_attention.hopper.summary_engine import _library
+    from cudnn.linear_attention.ops.common import get_handle
+
+    x = make_case()
+    x["cu"] = x["cu"].long()
+    graph, tensors, state_t, trans_t, bindings, state, trans = make_graph(x, backward, seeded=False)
+    # Output leading strides are independent of the packed token input layout.
+    bindings[state_t], bindings[trans_t] = [torch.empty((*a.shape[:-1], 256), device="cuda")[..., :128] for a in (state, trans)]
+    library = _library(torch.cuda.current_device())
+    symbol = "cudnn_kda_summary_bwd" if backward else "cudnn_kda_summary_fwd"
+    generic, packed = (library.function(symbol + suffix) for suffix in ("", "_packed"))
+    launches = []
+    launch = compiler.launch
+
+    def record(function, *args):
+        launches.append(function)
+        return launch(function, *args)
+
+    monkeypatch.setattr(compiler, "launch", record)
+    workspace = torch.empty(0, dtype=torch.uint8, device="cuda")
+
+    handle = get_handle(workspace.device)
+
+    def execute(expected):
+        launches.clear()
+        graph.execute(bindings, workspace, handle=handle)
+        assert launches == [expected]
+        return dict(state=bindings[state_t], transition=bindings[trans_t])
+
+    expected = {k: v.clone() for k, v in execute(packed).items()}
+    for name, tensor in tensors.items():
+        if name == "cu":
+            continue
+        value = x[name]
+        # Rebind just one input to a padded row, preserving its values.
+        wide = value.new_empty((*value.shape[:-1], value.shape[-1] * 2))
+        bindings[tensor] = wide[..., : value.shape[-1]].copy_(value)
+        assert_bitwise(execute(generic), expected)
+        bindings[tensor] = value
+    assert_bitwise(execute(packed), expected)
 
 
 @pytest.mark.parametrize("backward", [False, True], ids=["fwd", "bwd"])
