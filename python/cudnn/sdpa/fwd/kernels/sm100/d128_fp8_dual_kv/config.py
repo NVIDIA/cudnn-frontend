@@ -283,8 +283,8 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         SPLIT_KV=int(params.split_kv),
         PACK_GQA=int(params.pack_gqa),
         QH_PER_KH=int(params.qh_per_kh),
-        # Partial PackGQA is wired in the f16/bf16 d128 kernel; the fp8 / mxfp8
-        # siblings pack HEADS_PER_TILE = QH_PER_KH and keep the full-ratio contract.
+        # f16 / bf16 pack the largest divisor of the group that divides TILE_M; fp8 / mxfp8
+        # pack the whole group whenever it fits TILE_M, leaving TILE_M % QH_PER_KH dead tail rows.
         PACK_G=_pack_g(params, CfgD128.TILE_M, partial=not fp8, requires_divisible=not fp8),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
