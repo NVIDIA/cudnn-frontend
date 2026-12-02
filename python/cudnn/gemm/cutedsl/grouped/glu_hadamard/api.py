@@ -436,6 +436,9 @@ class GroupedGemmGluHadamardSm100(APIBase):
             tanh_clamp_scale=self.tanh_clamp_scale,
             rht_sign_mask=self.rht_sign_mask,
             glu_layout=self.glu_layout,
+            num_tmem_alloc_cols=cute.arch.get_max_tmem_alloc_cols(
+                "sm_107" if self.glu_layout == "gate_then_up" and torch.cuda.get_device_capability() == (10, 7) else "sm_100"
+            ),
         )
 
         hardware_info = cutlass.utils.HardwareInfo()

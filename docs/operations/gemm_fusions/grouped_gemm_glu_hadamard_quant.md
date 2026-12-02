@@ -28,7 +28,8 @@ Both the wrapper and class accept an append-only `glu_layout` option. The
 existing `"interleaved_32"` default keeps its 256x256 two-CTA geometry.
 `"gate_then_up"` accepts conventional `[gate | up]` weights, matching bias
 and saved C, without a persistent weight repack. It uses the existing kernel
-with a nested TMA view and a local scale-quarter permutation before MMA.
+with nested TMA views that pair complete gate/up scale atoms without a
+scale-quarter permutation before MMA.
 D, RHT and their scale tensors retain their natural post-activation feature order.
 
 The canonical branch option currently requires Torch on SM100/SM103/SM107,
@@ -40,6 +41,11 @@ The explicit one-CTA configuration
 Canonical B loads use internal G128/U128 pairs. SFB loads the matching whole
 128-row atoms with their existing scale swizzle, so no scale reorder warp is
 required. Bias and saved-C retain their canonical storage mapping.
+SM107 uses two disjoint accumulator stages within its existing TMEM
+allocation, so canonical epilogues do not need the overlapping-buffer
+early-release protocol. The shared H+amax implementation uses the SM107
+allocator only for that architecture's canonical path; Blackwell retains
+its existing allocation and pipeline.
 Both dense and discrete expert weights are supported. The existing output
 modes remain available: BF16 or NVFP4 D, BF16/NVFP4 rowwise RHT, and NVFP4
 colwise RHT. Expert token offsets still require 256-row alignment.

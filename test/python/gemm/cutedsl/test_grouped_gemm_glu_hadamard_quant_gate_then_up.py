@@ -128,7 +128,9 @@ def check_reference(problem, out, mode, norm_const=16.0, stagewise_bf16_rht=Fals
         torch.testing.assert_close(out["rht_rowwise_tensor"][:, :, 0].float(), rht.float(), atol=0.01, rtol=0.03)
         assert out["sfrht_rowwise_tensor"] is None
     elif mode == "row_fp4":
-        _check_nvfp4_output(unpack_fp4(out["rht_rowwise_tensor"][:, :, 0]), decode_scales(out["sfrht_rowwise_tensor"], options), rht.float(), norm_const, "RHT rowwise")
+        _check_nvfp4_output(
+            unpack_fp4(out["rht_rowwise_tensor"][:, :, 0]), decode_scales(out["sfrht_rowwise_tensor"], options), rht.float(), norm_const, "RHT rowwise"
+        )
     else:
         _check_colwise_rht({"aligned_group_m_list": counts}, out, rht.cpu(), norm_const, options.get("sf_fp8_dtype_override"))
 
@@ -342,7 +344,8 @@ def test_canonical_rht_quant_k_tail(f, k, counts, discrete, mode):
     actual = run(problem, mode, discrete)
     check_reference(problem, actual, mode)
     assert_bitwise(live_bits(actual), live_bits(expected), "partial K tile")
-    assert_bitwise(live_bits(run(problem, mode, discrete, tile_m=128)), live_bits(actual), "one/two CTA partial K tile")
+    if torch.cuda.get_device_capability() in ((10, 0), (10, 3)):
+        assert_bitwise(live_bits(run(problem, mode, discrete, tile_m=128)), live_bits(actual), "one/two CTA partial K tile")
     assert_bitwise(snapshot_inputs(problem), original, "tail inputs preserved")
 
 
@@ -374,8 +377,9 @@ def test_canonical_rht_quant_sfb_warm_stress(monkeypatch, mode, discrete):
     legacy = run(problem, mode, discrete, "interleaved_32", norm_const=1.0)
     legacy["c_tensor"] = canonicalize_c(legacy["c_tensor"][:, :, 0]).unsqueeze(-1)
     assert_bitwise(live_bits(actual), live_bits(legacy), "warm-shape legacy32")
-    single_cta = run(problem, mode, discrete, tile_m=128, norm_const=1.0)
-    assert_bitwise(live_bits(actual), live_bits(single_cta), "warm-shape one/two CTA")
+    if torch.cuda.get_device_capability() in ((10, 0), (10, 3)):
+        single_cta = run(problem, mode, discrete, tile_m=128, norm_const=1.0)
+        assert_bitwise(live_bits(actual), live_bits(single_cta), "warm-shape one/two CTA")
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     try:

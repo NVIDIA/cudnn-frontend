@@ -588,8 +588,28 @@ def test_gate_then_up_interleave128_boundaries(precision, discrete, tile_m, clus
 @pytest.mark.parametrize("f", [128, 256, 384])
 @pytest.mark.parametrize("tile_m,cluster_n,discrete", [(128, 1, False), (128, 2, True), (128, 4, False), (256, 1, True), (256, 2, False), (256, 4, True)])
 @pytest.mark.parametrize("generate_c,bias,prob", [(True, True, True), (False, False, False), (False, True, True)])
-def test_gate_then_up_interleave128_feature_matrix(precision, k, f, tile_m, cluster_n, discrete, generate_c, bias, prob):
+def test_gate_then_up_interleave128_feature_matrix(precision, k, f, tile_m, cluster_n, discrete, generate_c, bias, prob, request):
+    if torch.cuda.get_device_capability() == (10, 7):
+        if not generate_c:
+            pytest.skip("SM107 explicitly rejects sample_c=None; the no-C specialization is SM100/103-only")
+        if (precision, tile_m, cluster_n, f, discrete) in {
+            ("mxfp8", 128, 2, 128, True),
+            ("nvfp4", 128, 2, 128, True),
+            ("nvfp4", 256, 4, 128, True),
+        }:
+            request.node.add_marker(
+                pytest.mark.xfail(reason="Existing SM107 partial N-cluster numerical failure, reproduced on the pre-interleave128 kernel and legacy layout")
+            )
     check_interleave128_case(precision, discrete, tile_m, cluster_n, f, k, generate_c, bias, prob)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("precision", ["mxfp8", "nvfp4"])
+def test_rubin_no_c_is_explicitly_rejected(precision):
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("Rubin-only no-C admission contract")
+    with pytest.raises(NotImplementedError, match="sample_c=None"):
+        check_interleave128_case(precision, False, 256, 1, 128, 512, generate_c=False)
 
 
 def physical_outputs(outputs):

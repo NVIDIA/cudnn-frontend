@@ -159,6 +159,19 @@ two accumulator halves and waits until overlapping TMEM columns have been
 consumed before releasing them. Both 1CTA and 2CTA configurations retain
 this behavior without new alignment or padding requirements.
 
+On SM107 the canonical block-scaled path uses two disjoint accumulator
+stages when they fit beside the scale columns in the existing 576-column
+TMEM allocation. The 256-column tile uses 512 accumulator columns and 48
+scale columns, avoiding the early-release dependency of overlapping
+accumulators. This is internal to the kernel; callers keep
+`glu_layout="gate_then_up"` and do not select an interleave128 layout.
+
+Rubin's no-C class specialization remains explicitly rejected. The expanded
+SM107 tests also retain narrow expected-failure records for pre-existing
+partial-N-cluster cases with F=128 and discrete weights, reproduced on the
+pre-interleave128 implementation and legacy layout. These cases are not
+qualified by the default `(256,256)/(2,1)` validation.
+
 BF16 keeps its existing operand/output views. Bias loads and saved-C stores
 retain their canonical address mapping; no persistent weight permutation or
 additional global repacking kernel is required. Pair this forward option with
