@@ -20,7 +20,6 @@ pytestmark = [requires_dsl]
         pytest.param((192, 192), "bfloat16", "hnd", "head", None, 1, False, marks=pytest.mark.L0, id="rubin_d192x192_lookahead"),
         pytest.param((192, 192), "float16", "nhd", "token", None, 1, False, marks=pytest.mark.L1, id="rubin_d192x192_lookahead_fp16"),
         pytest.param((512, 512), "bfloat16", "nhd", "token", None, 1, True, marks=pytest.mark.L0, id="rubin_d512_2x2_packed"),
-        pytest.param((192, 192), "bfloat16", "mixed", "head", None, 1, True, marks=pytest.mark.L0, id="rubin_d192x192_lookahead_packed"),
         pytest.param(256, "bfloat16", "nhd", "head", None, 1, False, marks=pytest.mark.L1, id="rubin_d256_lookahead"),
         pytest.param((576, 512), "bfloat16", "mixed", "token", 2, 1, True, marks=pytest.mark.L0, id="d576_partial_pack_mixed"),
         pytest.param((576, 512), "bfloat16", "hnd", "head", 2, 1, False, marks=pytest.mark.L0, id="d576_unpacked_hnd"),
@@ -452,6 +451,12 @@ def test_paged_thd_origins_rebind_and_capture(
     finally:
         for captured, _, _ in captures:
             captured.reset()
+
+
+@pytest.mark.L0
+def test_rubin_d192x192_lookahead_packed_origins():
+    """The shared lookahead packs a D192/V192 group that divides its 128-row tile (16/2 here; the parametrized 24/2 cannot pack)."""
+    test_paged_thd_origins_rebind_and_capture((192, 192), "bfloat16", "mixed", "head", None, 1, True, heads_override=16)
 
 
 @pytest.mark.L1
