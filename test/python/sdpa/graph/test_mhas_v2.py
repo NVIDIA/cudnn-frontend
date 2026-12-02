@@ -5319,7 +5319,10 @@ def test_sdpa_mxfp8_fwd_default_walk_cc107_L0(env_info, test_no, request, cudnn_
 # (cuDNN 9.26.0.51 and 9.27.0.28 on cc 10.7): d128 causal + sink runs on eng16; the d256 MXFP8 plans (eng16 / eng3) are
 # offered but fail to build (NVRTC: CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED), so a backend pin there must surface
 # the backend's own typed decline through the strict pin -- and never run the row.  A backend that builds them is accepted
-# too (the pin then runs against the reference like the d128 graph's).
+# too (the pin then runs against the reference like the d128 graph's).  A backend that declines the d256 graph at support
+# check lists no plan for it: that empty backend list is accepted only together with the decline the graph recorded for it
+# (``pygraph._backend_declined``), which a backend pin must then surface.  An empty backend list on a graph the backend
+# serves, or one the graph recorded no decline for, lost the backend's plans and fails every pin.
 _P1_PIN_GRAPHS = {
     "d128_causal_sink": dict(d=128, s=1024, b=2, h_q=8, h_kv=2, causal=True, sink=True, backend_builds=True),
     "d256_dense": dict(d=256, s=1024, b=2, h_q=8, h_kv=2, causal=False, sink=False, backend_builds=False),
@@ -5377,9 +5380,11 @@ def _p1_is_backend_plan(g, i):
         return True
 
 
-def _p1_plan_pin(pin, frost):
+def _p1_plan_pin(pin, frost, backend_builds):
     """A ``plan_pin`` for exec_sdpa_mxfp8: applied to the dense forward graph between create_execution_plans and
-    check_support (every failure through pytest.fail -- see exec_sdpa_mxfp8)."""
+    check_support (every failure through pytest.fail -- see exec_sdpa_mxfp8).  ``backend_builds``: the graph's entry in
+    ``_P1_PIN_GRAPHS``.  ``apply.backend_declined``: the decline the graph recorded for an empty backend list (None while
+    the backend lists a plan), for the caller to recognize in the failure a backend pin then raises."""
     from cudnn.engines.manifest import MANIFEST
 
     frost_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[frost]
@@ -5391,7 +5396,17 @@ def _p1_plan_pin(pin, frost):
         if not fi:
             pytest.fail(f"the default (flag-less) plan list has no {frost} plan: {names}", pytrace=False)
         if not bi:
-            pytest.fail(f"the default plan list has no backend plan to pin (cuDNN {cudnn.backend_version_string()}): {names}", pytrace=False)
+            # Normal only as the backend's own typed decline of a graph it cannot serve.  The FROST pins then run the row
+            # and deselect_frost bars it, so the walk raises the recorded decline; backend_first has no plan to select.
+            declined = apply.backend_declined = g._backend_declined
+            if backend_builds or declined is None:
+                pytest.fail(
+                    f"the default plan list has no backend plan to pin (cuDNN {cudnn.backend_version_string()}, backend_builds={backend_builds}, "
+                    f"recorded backend decline: {declined}): {names}",
+                    pytrace=False,
+                )
+            if pin == "backend_first":
+                pytest.fail(f"no backend plan to pin, the backend declined the graph: {declined}", pytrace=False)
         if pin == "backend_first":
             g.select_plan(bi[0])
         elif pin == "frost_by_name":
@@ -5404,6 +5419,8 @@ def _p1_plan_pin(pin, frost):
             g.select_plan(g.get_execution_plan_count() - 1)
         else:
             g.deselect_engines([frost])
+
+    apply.backend_declined = None
     return apply
 
 
@@ -5417,12 +5434,14 @@ def test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, graph_case, pin, reque
     walk lands on the backend.  The harness executes every pin against the MXFP8 reference; Amax_O on a backend pin
     xfails with BACKEND_AMAX_O_ISSUE only (Rule 9: outputs and declines, never plan order).  A backend pin on a graph
     whose backend plans do not build on the measured backends (``backend_builds=False``) must surface the backend's own
-    typed build failure through the strict pin / the barred walk -- a decline, never a silent fall-through to the row."""
+    typed build failure through the strict pin / the barred walk -- or, where the backend lists no plan for the graph,
+    the decline the graph recorded for it -- a decline, never a silent fall-through to the row."""
     cfg = _p1_pin_cfg(graph_case)
     frost = _cc107_mxfp8_owner(cfg.d_qk, cfg.d_v)
     _require_frost_sm107_default(frost)
     backend_pin = pin in ("backend_first", "deselect_frost")
     backend_builds = _P1_PIN_GRAPHS[graph_case]["backend_builds"]
+    plan_pin = _p1_plan_pin(pin, frost, backend_builds)
     key, native = f"frost:{frost}", "native:mxfp8-fwd"
     served = True
     with pytest.MonkeyPatch.context() as mp:
@@ -5432,12 +5451,15 @@ def test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, graph_case, pin, reque
         before = frost_routing.snapshot()
         try:
             with _must_run(request):
-                exec_sdpa_mxfp8(cfg, request, cudnn_handle, plan_pin=_p1_plan_pin(pin, frost))
+                exec_sdpa_mxfp8(cfg, request, cudnn_handle, plan_pin=plan_pin)
         except pytest.fail.Exception as e:
             # _must_run turned a harness WAIVED skip into a failure.  Legitimate for exactly one case: a backend pin on a
-            # graph whose backend plans do not build here -- the strict pin (or the walk with the row barred) surfaces the
-            # backend's own typed build failure.  Everything else is the failure it is.
-            if not (backend_pin and not backend_builds and any(t in str(e) for t in _P1_BACKEND_BUILD_FAILURE)):
+            # graph the backend cannot serve here -- the strict pin (or the walk with the row barred) surfaces the
+            # backend's own typed build failure, or the very decline the graph recorded for its empty backend list.
+            # Everything else is the failure it is.
+            declined = plan_pin.backend_declined
+            typed = any(t in str(e) for t in _P1_BACKEND_BUILD_FAILURE) or (declined is not None and str(declined) in str(e))
+            if not (backend_pin and not backend_builds and typed):
                 raise
             served = False
     after = frost_routing.snapshot()
