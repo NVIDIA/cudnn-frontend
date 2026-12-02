@@ -18,9 +18,13 @@ pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group
 
 
 def byte_snapshot(values):
+    dtypes = {jnp.dtype(jnp.bfloat16): torch.bfloat16, jnp.dtype(jnp.float16): torch.float16, jnp.dtype(jnp.float32): torch.float32}
+    tensors = {}
     for name, value in values.items():
         assert np.isfinite(np.asarray(value, np.float32)).all(), f"non-finite {name}"
-    return snapshot({name: torch.from_numpy(np.asarray(value).view(np.uint8).copy()) for name, value in values.items()})
+        raw = torch.from_numpy(np.asarray(value).view(np.uint8).copy())
+        tensors[name] = raw.view(dtypes[value.dtype]).reshape(value.shape)
+    return snapshot(tensors)
 
 
 def inputs(kind, dtype, *, batch=2049):
