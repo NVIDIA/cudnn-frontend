@@ -118,14 +118,17 @@ def test_row_split_mla_matches_three_wg_bitwise(dtype, scale, causal):
     run()
     assert_bitwise(outputs, snapshot(expected), "row-split MLA")
     capture = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(capture):
-        run()
-    k.neg_()
-    reference()
-    for tensor in outputs.values():
-        tensor.fill_(float("nan"))
-    capture.replay()
-    assert_bitwise(outputs, snapshot(expected), "row-split MLA replay after K update")
+    try:
+        with torch.cuda.graph(capture):
+            run()
+        k.neg_()
+        reference()
+        for tensor in outputs.values():
+            tensor.fill_(float("nan"))
+        capture.replay()
+        assert_bitwise(outputs, snapshot(expected), "row-split MLA replay after K update")
+    finally:
+        capture.reset()
 
 
 def test_row_split_score_max_rebinds_strides_and_address():
@@ -193,20 +196,23 @@ def test_mla_score_max_replay(scale, monkeypatch):
     monkeypatch.setattr(cute, "compile", forbidden)
     first = snapshot(out, allowed_inf={"score_max": -torch.inf, "Stats": -torch.inf})
     capture = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(capture):
-        run()
-    for t in out.values():
-        t.fill_(float("nan"))
-    capture.replay()
-    assert_bitwise(out, first, "score_max fixed-input replay")
-    k.neg_()
-    capture.replay()
-    scores = (q.double() @ k.double().transpose(-1, -2)) * scale
-    scores[0] = -torch.inf
-    scores[1, :, :, 123:] = -torch.inf
-    ref = torch.maximum(scores.amax(-1, keepdim=True), sink)
-    ref[0, :, 64:] = -torch.inf
-    torch.testing.assert_close(out["score_max"], ref.float(), atol=1e-4, rtol=1e-5)
+    try:
+        with torch.cuda.graph(capture):
+            run()
+        for t in out.values():
+            t.fill_(float("nan"))
+        capture.replay()
+        assert_bitwise(out, first, "score_max fixed-input replay")
+        k.neg_()
+        capture.replay()
+        scores = (q.double() @ k.double().transpose(-1, -2)) * scale
+        scores[0] = -torch.inf
+        scores[1, :, :, 123:] = -torch.inf
+        ref = torch.maximum(scores.amax(-1, keepdim=True), sink)
+        ref[0, :, 64:] = -torch.inf
+        torch.testing.assert_close(out["score_max"], ref.float(), atol=1e-4, rtol=1e-5)
+    finally:
+        capture.reset()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

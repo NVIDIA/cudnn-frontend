@@ -375,22 +375,25 @@ def test_sm90_thd_mla_score_max_replay(packing, dtype, scale):
     starts = geom["stats"][0]
     check(q_lengths, kv_lengths, starts)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        h.g.execute(h.vp, h.workspace)
-    # Change lengths and only the maximum's physical offsets in-place after capture.
-    q_lengths, kv_lengths = [65, 9, 5], [17, 21, 0]
-    new_starts = [x + 4 for x in starts]
-    h.slq.copy_(torch.tensor(q_lengths, device="cuda").view_as(h.slq))
-    h.slk.copy_(torch.tensor(kv_lengths, device="cuda").view_as(h.slk))
-    offsets = h.ro["stats"]
-    offsets.copy_((torch.tensor(new_starts + [geom["stats"][1] + 4], device="cuda") * h.ts["stats"]).view_as(offsets))
-    maxima.fill_(_SENTINEL)
-    graph.replay()
-    check(q_lengths, kv_lengths, new_starts)
-    previous = maxima.clone()
-    maxima.fill_(_SENTINEL)
-    graph.replay()
-    assert torch.equal(maxima, previous)
+    try:
+        with torch.cuda.graph(graph):
+            h.g.execute(h.vp, h.workspace)
+        # Change lengths and only the maximum's physical offsets in-place after capture.
+        q_lengths, kv_lengths = [65, 9, 5], [17, 21, 0]
+        new_starts = [x + 4 for x in starts]
+        h.slq.copy_(torch.tensor(q_lengths, device="cuda").view_as(h.slq))
+        h.slk.copy_(torch.tensor(kv_lengths, device="cuda").view_as(h.slk))
+        offsets = h.ro["stats"]
+        offsets.copy_((torch.tensor(new_starts + [geom["stats"][1] + 4], device="cuda") * h.ts["stats"]).view_as(offsets))
+        maxima.fill_(_SENTINEL)
+        graph.replay()
+        check(q_lengths, kv_lengths, new_starts)
+        previous = maxima.clone()
+        maxima.fill_(_SENTINEL)
+        graph.replay()
+        assert torch.equal(maxima, previous)
+    finally:
+        graph.reset()
 
 
 @pytest.mark.parametrize("heads", [3, 32])

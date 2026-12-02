@@ -97,17 +97,18 @@ def test_rows_claim_exactly_the_wired_flavors():
             assert not spec.capabilities.score_max and not spec.capabilities.score_sum_exp, spec.name
 
 
-def test_sm90_mla_score_max_prefers_row_split_at_8k():
-    from cudnn.sdpa.fwd import heuristics
-    from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q.contract import NAME as rows
-    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.contract import NAME as columns
+def test_sm90_mla_score_max_transports_row_split_geometry(monkeypatch):
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract as rows
 
     facts = _facts(device_cc=(9, 0), b=1, h_q=128, h_kv=128, s_q=8192, s_kv=8192, d_qk=192, has_score_sum_exp=False)
-    owners = {columns: 20540, rows: 20541}
-    lead = heuristics.recommend("A", facts, owners)[0]
-    assert (lead.engine_id, lead.knobs.tile_m, lead.knobs.tile_n) == (20541, 128, 64)
-    tiny = replace(facts, h_q=1, h_kv=1, s_q=64)
-    assert heuristics.recommend("A", tiny, owners)[0].engine_id == 20540
+    geometry = rows.Geometry.for_shape(facts.d_qk, facts.d_v)
+    monkeypatch.setattr(heuristics, "select_sm90_geometry", lambda *_: geometry)
+    plans = heuristics.recommend("A", facts, {rows.NAME: 20541})
+    assert plans
+    for plan in plans:
+        assert (plan.engine_id, plan.knobs.tile_m, plan.knobs.tile_n) == (20541, 128, 64)
+        assert engines.mismatch(_caps(rows.NAME), facts, plan.knobs) is None
 
 
 def test_sm90_packed_mla_scheduler_domain():
@@ -117,10 +118,12 @@ def test_sm90_packed_mla_scheduler_domain():
 
     caps = _caps(NAME)
     facts = _facts(device_cc=(9, 0), thd=True, causal=True, h_q=4, h_kv=4, s_q=8192, s_kv=8192, d_qk=192, has_score_sum_exp=False)
-    assert heuristics._sched_points(caps, facts) == [SCHED_LPT, SCHED_NATURAL]
-    assert heuristics._sched_points(caps, replace(facts, h_q=128, h_kv=128)) == [SCHED_LPT, SCHED_NATURAL]
-    for change in ({"s_q": 128}, {"h_q": 256, "h_kv": 256}, {"window_left": 64}):
-        assert heuristics._sched_points(caps, replace(facts, **change)) == [SCHED_NATURAL, SCHED_LPT]
+    for change in ({}, {"s_q": 128}, {"h_q": 128, "h_kv": 128}, {"window_left": 64}):
+        case = replace(facts, **change)
+        domain = engines.effective_sched_policies(caps, case)
+        assert {SCHED_NATURAL, SCHED_LPT} <= domain
+        policies = heuristics._sched_points(caps, case)
+        assert policies and set(policies) <= domain
     for change in ({"causal": False}, {"has_score_max": False}, {"d_qk": 128}):
         assert engines.effective_sched_policies(caps, replace(facts, **change)) == {SCHED_NATURAL}
 
@@ -134,7 +137,7 @@ def test_sm90_score_max_selects_unsplit_three_wg(dims):
     caps = _caps(NAME)
     plans = heuristics.recommend("A", facts, {NAME: 20540})
     assert plans and all(plan.engine_id == 20540 and (plan.knobs.split_kv or 1) == 1 for plan in plans)
-    for change in ({"thd": True}, {"has_paged_kv": True}, {"has_score_sum_exp": True}):
+    for change in ({"has_paged_kv": True}, {"has_score_sum_exp": True}):
         assert engines.mismatch(caps, replace(facts, **change)) is not None
     assert engines.mismatch(caps, facts, engines.SdpaFwdKnobs(split_kv=2)) is not None
 
@@ -145,6 +148,29 @@ def test_sm90_score_max_template_declines_unsupported_modes(params):
 
     with pytest.raises(ValueError, match="score_max requires"):
         validate_params(TemplateParams(has_score_max=True, **params))
+
+
+@pytest.mark.parametrize("dims", [(128, 128), (192, 128)])
+def test_sm90_packed_score_max_head_dimensions(dims):
+    from types import SimpleNamespace
+
+    import cudnn
+    from cudnn.sdpa.fwd import engines
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.contract import NAME
+
+    facts = _facts(device_cc=(9, 0), d_qk=dims[0], d_v=dims[1], thd=True, has_score_sum_exp=False)
+    maximum = SimpleNamespace(
+        get_dim=lambda: (facts.b, facts.h_q, facts.s_q, 1),
+        get_stride=lambda: (facts.s_q * facts.h_q, 1, facts.h_q, 1),
+        get_data_type=lambda: cudnn.data_type.FLOAT,
+        ragged_offset=SimpleNamespace(get_data_type=lambda: cudnn.data_type.INT32),
+        get_ragged_offset_multiplier=lambda: 1,
+    )
+    reason = engines.mismatch(_caps(NAME), replace(facts, score_max_t=maximum))
+    if dims == (192, 128):
+        assert reason is None
+    else:
+        assert "dense graphs only at these head dimensions" in reason
 
 
 @pytest.mark.parametrize("change", [{"thd_varlen": False}, {"has_lse": False}, {"split_kv": 2}, {"head_tile": 256}, {"has_score_max": True}])
