@@ -493,6 +493,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
         and not getattr(_pybind_module._SdpaThdBinder, "supports_nonpaged_d64_packed_split", False)
     ):
         raise NotImplementedError("nonpaged D64 THD split requires rebuilding the native extension")
+    if s.split_workspace is not None and s.cga_tile_m == 64 and not getattr(_pybind_module._SdpaThdBinder, "supports_sm90_paged_packed_split", False):
+        raise NotImplementedError("SM90 paged THD split requires rebuilding the native extension")
     if s.quant is not None and s.paged and not getattr(_pybind_module._SdpaThdBinder, "supports_paged_fp8_physical_origins", False):
         raise NotImplementedError("paged FP8 THD requires rebuilding the native extension")
     _require_s_scale_roles(s.quant, _pybind_module._SdpaThdBinder)

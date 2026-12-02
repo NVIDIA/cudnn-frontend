@@ -204,6 +204,9 @@ def legal_facts(kind: str, caps, **overrides) -> ga.SdpaGraphFacts:
     move its decisions, which is what the geometry cases assert.
     """
     values = _values(kind, caps, *_dims(kind, caps))
+    if getattr(caps, "batch_invariant", False):
+        # A batch-invariant row serves only graphs that request the BATCH_INVARIANT note.
+        values["batch_invariant"] = True
     values.update(overrides)
     values.update(_pinned_geometry(kind, caps))
     # Wide native rows validate the actual binding declarations even without

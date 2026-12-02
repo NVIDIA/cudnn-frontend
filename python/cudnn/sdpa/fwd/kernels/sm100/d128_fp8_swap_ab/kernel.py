@@ -846,6 +846,11 @@ def _softmax_warp_group(
                 new_sum = l_tot * scale + cute.math.exp(sink_logit - new_max, fastmath=True)
                 lse_j = new_max + cute.math.log(new_sum, fastmath=True)
                 inv_j = scale / new_sum
+                # Infinite sinks have no finite exponential origin: +inf owns all mass, and -inf leaves a keyless row dead.
+                sink_owns = sink_logit == -NEG_INF
+                sink_off = row_dead & (sink_logit == NEG_INF)
+                lse_j = _select_f32(sink_owns, -NEG_INF, _select_f32(sink_off, NEG_INF, lse_j))
+                inv_j = _select_f32(sink_owns | sink_off, ZERO, inv_j)
             else:
                 lse_j = m_nat + cute.math.log(cute.math.max(l_tot, TINY), fastmath=True)
                 inv_j = ONE / cute.math.max(l_tot, TINY)
