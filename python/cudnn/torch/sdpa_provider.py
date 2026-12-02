@@ -201,7 +201,7 @@ def _ones(n: int, device) -> torch.Tensor:
     return torch.ones(n, dtype=torch.int32, device=device)
 
 
-def _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal=False, scale=None, window_size=None, enable_gqa=False, seqused_k=None, block_table=None, num_splits=None, **_):  # fmt: skip
+def _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal=False, scale=None, window_size=None, enable_gqa=False, seqused_k=None, block_table=None, num_splits=None, _materialize=True, **_):  # fmt: skip
     """The ``cudnn::sdpa_fwd`` call that serves a varlen forward, as ``(q, k, v, kwargs, dense_q)``, or a str saying
     why the python path declines it. Serving and eligibility both use this one predicate.
 
@@ -209,6 +209,7 @@ def _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_cau
     along absolute, batch-independent chunks. Other split counts are a kernel-specific instruction and are declined.
     Paged calls (``block_table`` + ``seqused_k``) anchor the causal diagonal at each sequence's end, as Flash does.
     A paged step with one query token per sequence runs as dense ``(B, H, 1, D)`` queries, the decode graph form.
+    ``_materialize=False`` answers the serving question only: no device tensor is made (``seq_len_q`` is None).
     """
     ws = _norm_window(window_size)
     if num_splits is not None and num_splits != 1:
@@ -235,7 +236,7 @@ def _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_cau
     if max_q == 1 and query.shape[0] == batch:
         heads, dim = query.shape[1], query.shape[2]
         q = query.view(batch, 1, heads, dim).transpose(1, 2)
-        kwargs.update(seq_len_q=_ones(batch, query.device))
+        kwargs.update(seq_len_q=_ones(batch, query.device) if _materialize else None)
         return q, key, value, kwargs, True
     # Bucketed so prefill chunks of varying length share a graph per power of two; lengths stay exact on device.
     kwargs.update(cu_seqlens_q=cu_seq_q, max_seqlen_q=min(_next_pow2(max_q), query.shape[0]))
@@ -333,7 +334,7 @@ def _varlen_bwd(grad_out, query, key, value, out, lse, cu_seq_q, cu_seq_k, max_q
 
 
 def _serves_varlen_fwd(call) -> bool:
-    return not isinstance(_varlen_fwd_call(**call), str)
+    return not isinstance(_varlen_fwd_call(**call, _materialize=False), str)
 
 
 def _serves_varlen_bwd(call) -> bool:

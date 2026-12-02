@@ -159,6 +159,20 @@ def test_paged_decode_runs_as_dense_queries(monkeypatch):
 
 
 @pytest.mark.L0
+def test_warm_decode_makes_its_query_lengths_once(overrides, monkeypatch):
+    """Deciding to serve allocates nothing; only the executed call makes the per-call lengths."""
+    call = _paged_inputs([1, 1, 1], [100, 300, 64], 8, 8, 128, 64)
+    common = dict(is_causal=True, window_size=[-1, 0])
+    if overrides.varlen_rejection_reasons(**call, **common):
+        pytest.skip("no cuDNN plan on this GPU")
+    _varlen(call, **common)
+    made, ones = [], sdpa_provider._ones
+    monkeypatch.setattr(sdpa_provider, "_ones", lambda *a: made.append(1) or ones(*a))
+    _varlen(call, **common)
+    assert len(made) == 1, f"{len(made)} length tensors for one decode call"
+
+
+@pytest.mark.L0
 def test_paged_decode_replays_under_cuda_graph_capture(overrides):
     """No host sync: a captured decode step replays with new lengths, tables and queries written in place."""
     call = _paged_inputs([1, 1], [200, 50], 8, 8, 128, 64)
