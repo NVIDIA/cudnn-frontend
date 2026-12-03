@@ -845,6 +845,7 @@ def test_sm90_decode_split_uses_its_own_constants(monkeypatch, s_q, causal, wind
         (2, True, None, False, 128, (10, 0), True),
         (8, True, None, False, 128, (10, 0), True),
         (2, True, None, False, 128, (10, 3), False),
+        (2, True, None, False, 128, (10, 0, 152), False),  # a Grace-Blackwell board (152 SMs)
         (16, True, None, False, 128, (10, 0), False),
         (2, True, 128, False, 128, (10, 0), False),
         (2, True, None, True, 128, (10, 0), False),
@@ -862,11 +863,13 @@ def test_sm100_decode_split_uses_its_own_constants(monkeypatch, s_q, causal, win
 
 
 def _check_sm100_decode_split_constants(monkeypatch, spec, s_q, causal, window, sink, d, cc, own):
+    sm_count = cc[2] if len(cc) > 2 else 148
+    cc = cc[:2]
     seen = []
     real = heur.choose_split_kv
     monkeypatch.setattr(heur, "choose_split_kv", lambda **kw: seen.append(kw) or real(**kw))
     facts = _facts(b=16, h_q=32, h_kv=4, s_q=s_q, s_kv=16384, d_qk=d, d_v=d, causal=causal, bottom_right=True, window_left=window, has_sink=sink)
-    heur._knob_sets(spec, replace(facts, device_cc=cc, device_sm_count=148))
+    heur._knob_sets(spec, replace(facts, device_cc=cc, device_sm_count=sm_count))
     want = dict(heur._SM100_DECODE_SPLIT) if own else {}
     assert seen or not own
     for kw in seen:
