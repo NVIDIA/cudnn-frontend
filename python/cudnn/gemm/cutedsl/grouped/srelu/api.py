@@ -158,9 +158,9 @@ class GroupedGemmSreluSm100(APIBase):
         :param tanh_mode: ``"approx"`` (default) or ``"accurate"``; any other value, ``None``
             included, raises ``ValueError`` in ``check_support()``. With ``tanh_clamp_scale`` set it
             selects the tanh: ``"approx"`` is MUFU ``tanh.approx.f32`` (~2^-11 relative error,
-            capped at 1) on both backends; ``"accurate"`` is a Cephes-style FP32 tanh (~2e-7
-            relative error) on the BF16 backend and raises ``ValueError`` on the block-scaled one,
-            which has no accurate tanh. Without a clamp scale no tanh is evaluated and both backends
+            capped at 1) on both backends; ``"accurate"`` is the CUDA math library's FP32 ``tanhf``
+            (at most 2 ulp; the tanh eager PyTorch evaluates) on the BF16 backend and raises
+            ``ValueError`` on the block-scaled one, which has no accurate tanh. Without a clamp scale no tanh is evaluated and both backends
             ignore the mode. NaN pre-activations propagate to ``D`` on the BF16 backend in every
             mode; the block-scaled kernel maps them to +0 (clamped: the ``mul.rn.sat.f32`` in
             ``moe_kernel_helpers.tanh_clamp_unit``; plain: its relu select).
@@ -471,8 +471,8 @@ def grouped_gemm_srelu_wrapper_sm100(
         current_stream: CUDA stream
         tanh_mode: ``"approx"`` (default) or ``"accurate"``; any other value, ``None`` included,
             raises ``ValueError``. With ``tanh_clamp_scale`` set it selects the tanh: ``"approx"``
-            is MUFU ``tanh.approx.f32`` (capped at 1) on both backends; ``"accurate"`` is a
-            Cephes-style FP32 tanh on the BF16 backend and raises ``ValueError`` on the
+            is MUFU ``tanh.approx.f32`` (capped at 1) on both backends; ``"accurate"`` is the
+            CUDA math library's FP32 ``tanhf`` on the BF16 backend and raises ``ValueError`` on the
             block-scaled one, which has no accurate tanh. Without ``tanh_clamp_scale`` no tanh is
             evaluated and the mode is ignored (both values share one compiled kernel). A NaN
             pre-activation reaches ``d_tensor`` as NaN on the BF16 backend in every mode; the

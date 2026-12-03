@@ -325,9 +325,9 @@ These are the block-scaled backend's tensors; the BF16 backend's are listed in
 - `tanh_mode: str`
   - `"approx"` (default) or `"accurate"`; any other value, `None` included, raises `ValueError`
   - With `tanh_clamp_scale` set, `"approx"` is MUFU `tanh.approx.f32` (about $2^{-11}$ relative
-    error, capped at 1) on both backends, and `"accurate"` is a Cephes-style FP32 `tanh`
-    (relative error below $3\times10^{-7}$) on the BF16 backend only; the block-scaled backend
-    raises `ValueError` for it
+    error, capped at 1) on both backends, and `"accurate"` is the CUDA math library's FP32
+    `tanhf` (at most 2 ulp) on the BF16 backend only; the block-scaled backend raises
+    `ValueError` for it
   - Without `tanh_clamp_scale` no `tanh` is evaluated, and both backends ignore the value
   - The backward must use the same value; see
     [grouped_gemm_dsrelu](/operations/Matmul/gemm_fusions/grouped_gemm_dsrelu)
@@ -409,16 +409,17 @@ with $z_{in} = Z$ for `act_input="acc"` (default) or $z_{in} = \mathrm{float}(C)
 - tanh-clamped (`tanh_clamp_scale=s`): $t = \tanh(\max(z, 0) \cdot \mathrm{fp32}(1/s))$,
   $c = s \cdot t$ and $\mathrm{srelu}(z) = c \cdot c$.
 
-The epilogue is inline PTX with every multiply rounded to nearest, so the result does not depend
-on the compiler's fast-math choices. `prob` may have any sign.
+The epilogue is inline PTX with every multiply rounded to nearest, and the accurate `tanh` is
+compiled without fast math, so the result does not depend on the compiler's fast-math choices.
+`prob` may have any sign.
 
 `tanh_mode` selects the tanh-clamped path's `tanh`:
 
 - `"approx"` (default): MUFU `tanh.approx.f32`, about $2^{-11}$ relative error, capped at 1. It is
   the instruction the block-scaled kernel uses.
-- `"accurate"`: a Cephes-style FP32 `tanh`, an odd polynomial for arguments below 0.625 and
-  $1 - 2/(e^{2u} + 1)$ above (`ex2.approx`, and `rcp.approx` refined by one Newton step). Its
-  relative error against an exact `tanh` is below $3\times10^{-7}$. Only the BF16 backend has it.
+- `"accurate"`: the CUDA math library's FP32 `tanhf` (`cute.math.tanh` with `fastmath=False`),
+  at most 2 ulp from the exact `tanh`. It is the `tanhf` that eager PyTorch evaluates for an FP32
+  `torch.tanh` on CUDA. Only the BF16 backend has it.
 
 The plain squared-ReLU evaluates no `tanh`: it accepts either value of `tanh_mode` and builds one
 kernel for both. A NaN pre-activation propagates to `D` in every mode, since the relu is a

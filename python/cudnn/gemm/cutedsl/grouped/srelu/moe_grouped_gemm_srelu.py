@@ -1,10 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-FileCopyrightText: Copyright 1984, 1987, 1989, 1992 by Stephen L. Moshier
-# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Cephes
-#
-# The accurate tanh polynomial and range split are adapted from Cephes tanhf.c,
-# Release 2.2 (June 1992). Its original notice and permission are reproduced in
-# THIRD_PARTY_LICENSES.txt; NVIDIA's implementation changes are Apache-2.0.
+# SPDX-License-Identifier: Apache-2.0
 #
 # The kernel class in this file is derived from the BF16 GLU grouped GEMM kernel of
 # NVIDIA/cudnn-frontend@b03c3f3321f5a66b0582db44789f4b5be212aca5
@@ -32,10 +27,10 @@ For expert ``e``, padded routed row ``m`` and output column ``n``:
 With ``clamp_scale=None`` (the plain squared-ReLU) there is no tanh:
 ``r = max(z_in, 0)`` (NaN propagates), ``A = r * r`` and ``H = bf16_rn(A * p[m])``.
 
-``tanh_mode == "accurate"`` evaluates tanh with the Cephes ``tanhf`` scheme: an odd degree-11
-minimax polynomial for u < 0.625 and ``1 - 2 / (exp(2u) + 1)`` above, where ``exp`` is
-``ex2.approx.ftz.f32`` and the reciprocal is ``rcp.approx`` plus one Newton step.
-``tanh_mode == "approx"`` uses ``tanh.approx.f32`` (MUFU, ~2^-11 relative error) capped at 1.
+``tanh_mode == "accurate"`` evaluates tanh with ``cute.math.tanh(u, fastmath=False)``, the CUDA math
+library's FP32 ``tanhf`` (at most 2 ulp from the exact tanh), which is also what eager PyTorch
+evaluates for an FP32 ``torch.tanh`` on CUDA. ``tanh_mode == "approx"`` uses ``tanh.approx.f32``
+(MUFU, ~2^-11 relative error) capped at 1.
 
 Weights are either DISCRETE (a device array of E per-expert ``[N, K]`` base addresses; a helper
 kernel builds one B TMA descriptor per expert in a small device workspace) or DENSE (one
@@ -76,6 +71,7 @@ from ..moe_persistent_scheduler import (
     MoEPersistentTileScheduler,
     MoESchedulerParams,
     MoEWorkTileInfo,
+    resolve_raster_group,
 )
 from ..moe_sched_extension import (
     ContiguousGroupedGemmSchedExtension,
@@ -96,31 +92,21 @@ __all__ = [
 
 
 # =============================================================================
-# Epilogue arithmetic (inline PTX, so the instruction sequence does not depend on the DSL's
-# fast-math lowering of math.tanh / arith.divf)
+# Epilogue arithmetic
 #
-# This is the single definition of the activation for the BF16 sReLU fusion. The dSReLU kernel
-# (dsrelu/moe_grouped_gemm_dsrelu.py) computes t with clamped_srelu_t_f32 from this module and then
-# c = mul.rn(t, fp32(s)), A = mul.rn(c, c), p * A = mul.rn(A, p): the instructions that
-# clamped_srelu_ptx(..., output="h") emits after t. For the plain squared-ReLU (clamp_scale None)
+# This is the single definition of the activation for the BF16 sReLU fusion. Everything except the
+# accurate tanh is inline PTX, so the instruction sequence does not depend on the DSL's fast-math
+# lowering of arith.divf / math.tanh. The accurate tanh is cute.math.tanh with fastmath off: the CUDA
+# math library's tanhf, which the DSL inlines as one branch-free sequence.
+#
+# The dSReLU kernel (dsrelu/moe_grouped_gemm_dsrelu.py) computes t with clamped_srelu_t_f32 from this
+# module and then c = mul.rn(t, fp32(s)), A = mul.rn(c, c), p * A = mul.rn(A, p): the instructions of
+# _h_tail_ptx, which every tanh-clamped "h" ends with. For the plain squared-ReLU (clamp_scale None)
 # the dSReLU kernel takes r from srelu_relu_f32 and computes A = mul.rn(r, r), p * A = mul.rn(A, p),
 # again the "h" instructions. That is what makes H (act_input == "saved") equal to the backward's
 # recomputed H bit for bit. Keep the two in sync: any change to the "h" sequences below must be
 # mirrored in the dSReLU kernel's dsrelu_subtile.
 # =============================================================================
-
-# Cephes tanhf polynomial: tanh(u) = u + u * u^2 * P(u^2) for |u| < 0.625.
-_TANH_POLY = (
-    -5.70498872745e-3,
-    2.06390887954e-2,
-    -5.37397155531e-2,
-    1.33314422036e-1,
-    -3.33332819422e-1,
-)
-_TANH_POLY_LIMIT = 0.625
-# exp(2u) = 2^(u * 2 log2(e)); u is clamped to 10 first (tanh(10) == 1.0f), so exp stays finite.
-_TANH_EXP_CLAMP = 10.0
-_TWO_LOG2E = 2.0 * 1.4426950408889634
 
 
 def _f32_imm(value: float) -> str:
@@ -128,39 +114,17 @@ def _f32_imm(value: float) -> str:
     return "0f%08X" % struct.unpack("<I", struct.pack("<f", float(value)))[0]
 
 
-def _tanh_ptx(dst: str, src: str, tanh_mode: str) -> Tuple[str, ...]:
-    """PTX computing ``dst = tanh(src)`` for ``src >= 0`` or NaN (NaN propagates).
+def _tanh_approx_ptx(dst: str, src: str) -> Tuple[str, ...]:
+    """PTX computing ``dst = tanh(src)`` with MUFU ``tanh.approx.f32`` capped at 1, for ``src >= 0`` or NaN (NaN propagates)."""
+    return (f"tanh.approx.f32 {dst}, {src};", f"min.NaN.f32 {dst}, {dst}, {_f32_imm(1.0)};")
 
-    Uses the scratch registers declared in :func:`_srelu_ptx_prologue`.
-    """
-    if tanh_mode == "approx":
-        return (f"tanh.approx.f32 {dst}, {src};", f"min.NaN.f32 {dst}, {dst}, {_f32_imm(1.0)};")
-    if tanh_mode != "accurate":
-        raise ValueError(f"tanh_mode must be one of {TANH_MODES}, got {tanh_mode!r}")
-    c0, c1, c2, c3, c4 = (_f32_imm(v) for v in _TANH_POLY)
+
+def _h_tail_ptx(t: str, clamp_scale: float) -> Tuple[str, ...]:
+    """PTX computing ``$0 = A * p`` from the tanh ``t`` and ``$2 = p``: ``c = t * s`` and ``A = c * c``."""
     return (
-        # Polynomial branch, valid for src < 0.625.
-        f"mul.rn.f32 k1_q, {src}, {src};",
-        f"fma.rn.f32 k1_p, k1_q, {c0}, {c1};",
-        f"fma.rn.f32 k1_p, k1_p, k1_q, {c2};",
-        f"fma.rn.f32 k1_p, k1_p, k1_q, {c3};",
-        f"fma.rn.f32 k1_p, k1_p, k1_q, {c4};",
-        "mul.rn.f32 k1_p, k1_p, k1_q;",
-        f"fma.rn.f32 k1_p, k1_p, {src}, {src};",
-        # Exponential branch 1 - 2 / (exp(2 src) + 1); min.NaN keeps NaN.
-        f"min.NaN.f32 k1_e, {src}, {_f32_imm(_TANH_EXP_CLAMP)};",
-        f"mul.rn.f32 k1_e, k1_e, {_f32_imm(_TWO_LOG2E)};",
-        "ex2.approx.ftz.f32 k1_e, k1_e;",
-        f"add.rn.f32 k1_e, k1_e, {_f32_imm(1.0)};",
-        # r = 1 / (exp + 1): rcp.approx and one Newton step r += r * (1 - d * r).
-        "rcp.approx.ftz.f32 k1_r, k1_e;",
-        "neg.f32 k1_e, k1_e;",
-        f"fma.rn.f32 k1_n, k1_e, k1_r, {_f32_imm(1.0)};",
-        "fma.rn.f32 k1_r, k1_r, k1_n, k1_r;",
-        f"fma.rn.f32 k1_e, k1_r, {_f32_imm(-2.0)}, {_f32_imm(1.0)};",
-        # Select; NaN compares false and takes the (NaN) exponential branch.
-        f"setp.lt.f32 k1_sm, {src}, {_f32_imm(_TANH_POLY_LIMIT)};",
-        f"selp.f32 {dst}, k1_p, k1_e, k1_sm;",
+        f"mul.rn.f32 k1_c, {t}, {_f32_imm(clamp_scale)};",  # c = s * t
+        "mul.rn.f32 k1_a, k1_c, k1_c;",  # A = c * c
+        "mul.rn.f32 $0, k1_a, $2;",  # A * p
     )
 
 
@@ -174,10 +138,9 @@ def _srelu_ptx_prologue(act_input: str, clamp_scale: Optional[float]) -> Tuple[s
     if clamp_scale is not None:
         _check_clamp_scale(clamp_scale)
     lines = [
-        ".reg .pred k1_sm;",
         ".reg .b16 k1_zb, k1_zl;",
         ".reg .b32 k1_zw;",
-        ".reg .f32 k1_z, k1_u, k1_t, k1_q, k1_p, k1_e, k1_r, k1_n, k1_c, k1_a;",
+        ".reg .f32 k1_z, k1_u, k1_t, k1_c, k1_a;",
     ]
     if act_input == "saved":
         # z_in = float(bf16_rn(acc)): the same RN rounding that produces the stored Z_save.
@@ -201,42 +164,71 @@ def _srelu_ptx_prologue(act_input: str, clamp_scale: Optional[float]) -> Tuple[s
 
 @functools.lru_cache(maxsize=None)
 def clamped_srelu_ptx(clamp_scale: Optional[float], act_input: str, tanh_mode: str, output: str) -> str:
-    """Inline PTX of the forward epilogue for one element.
+    """Inline PTX of the forward epilogue for one element, as far as it is PTX.
 
-    Operands: ``$1`` = FP32 accumulator ``Z_acc``; for ``output == "h"`` also ``$2`` = FP32
-    row prob ``p``. Result ``$0``, in FP32 before the final BF16 rounding: ``t`` (``output ==
-    "t"``, tanh-clamped only), ``A * p`` (``output == "h"``) or ``r = max(z_in, 0)`` (``output ==
-    "r"``, plain squared-ReLU only). ``clamp_scale=None`` selects the plain squared-ReLU, whose
-    ``"h"`` is ``(r * r) * p`` and which ignores ``tanh_mode``.
+    Operands: ``$1`` = FP32 accumulator ``Z_acc``; for ``output == "h"`` also ``$2`` = FP32 row prob ``p``.
+    Result ``$0``, in FP32 before the final BF16 rounding:
+
+    - ``"u"``: the tanh argument ``u = max(z_in, 0) * fp32(1/s)`` (tanh-clamped only);
+    - ``"t"``: ``t = tanh(u)`` (tanh-clamped with ``tanh_mode="approx"`` only);
+    - ``"h"``: ``A * p`` (tanh-clamped with ``tanh_mode="approx"``, or the plain squared-ReLU's ``(r * r) * p``,
+      which ignores ``tanh_mode``);
+    - ``"r"``: ``r = max(z_in, 0)`` (plain squared-ReLU only).
+
+    The accurate tanh is ``cute.math.tanh``, not PTX: :func:`clamped_srelu_t_f32` applies it to ``"u"`` and
+    :func:`weighted_clamped_srelu_f32` finishes its ``"h"`` with the same tail instructions.
     """
-    if output not in ("t", "h", "r"):
-        raise ValueError(f"output must be 't', 'h' or 'r', got {output!r}")
-    if output == "t" and clamp_scale is None:
-        raise ValueError("output 't' (the tanh) needs a clamp_scale")
-    if output == "r" and clamp_scale is not None:
-        raise ValueError("output 'r' (the unscaled relu) is for the plain squared-ReLU only")
+    if output not in ("u", "t", "h", "r"):
+        raise ValueError(f"output must be 'u', 't', 'h' or 'r', got {output!r}")
+    if clamp_scale is None:
+        if output in ("u", "t"):
+            raise ValueError(f"output {output!r} (the tanh argument or the tanh) needs a clamp_scale")
+    else:
+        if output == "r":
+            raise ValueError("output 'r' (the unscaled relu) is for the plain squared-ReLU only")
+        if tanh_mode not in TANH_MODES:
+            raise ValueError(f"tanh_mode must be one of {TANH_MODES}, got {tanh_mode!r}")
+        if output in ("t", "h") and tanh_mode != "approx":
+            raise ValueError("the accurate tanh is cute.math.tanh, not PTX: use clamped_srelu_t_f32 or weighted_clamped_srelu_f32")
     lines = ["{"]
     lines += _srelu_ptx_prologue(act_input, clamp_scale)
-    if output == "r":
+    if output in ("u", "r"):
         lines.append("mov.f32 $0, k1_u;")
     elif clamp_scale is None:
         lines += ["mul.rn.f32 k1_a, k1_u, k1_u;", "mul.rn.f32 $0, k1_a, $2;"]  # A = r * r  # A * p
     elif output == "t":
-        lines += _tanh_ptx("$0", "k1_u", tanh_mode)
+        lines += _tanh_approx_ptx("$0", "k1_u")
     else:
-        lines += _tanh_ptx("k1_t", "k1_u", tanh_mode)
-        lines += [
-            f"mul.rn.f32 k1_c, k1_t, {_f32_imm(clamp_scale)};",  # c = s * t
-            "mul.rn.f32 k1_a, k1_c, k1_c;",  # A = c * c
-            "mul.rn.f32 $0, k1_a, $2;",  # A * p
-        ]
+        lines += _tanh_approx_ptx("k1_t", "k1_u")
+        lines += _h_tail_ptx("k1_t", clamp_scale)
     lines.append("}")
     return "\n".join(lines)
+
+
+@functools.lru_cache(maxsize=None)
+def _h_from_t_ptx(clamp_scale: float) -> str:
+    """Inline PTX ``$0 = A * p`` from ``$1 = t`` and ``$2 = p``: the tanh-clamped ``"h"`` instructions after the tanh."""
+    return "\n".join(["{", ".reg .f32 k1_c, k1_a;", *_h_tail_ptx("$1", clamp_scale), "}"])
 
 
 def _scale_key(clamp_scale: Optional[float]) -> Optional[float]:
     """``clamp_scale`` as the Python float the PTX immediates are derived from (None: plain)."""
     return None if clamp_scale is None else float(clamp_scale)
+
+
+def _asm_f32(ptx: str, constraints: str, operands, *, loc=None, ip=None) -> Float32:
+    """The FP32 result of the side-effect-free inline ``ptx`` block over the FP32 ``operands``."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip) for x in operands],
+            ptx,
+            constraints,
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
 
 
 def weighted_clamped_srelu_f32(
@@ -255,21 +247,13 @@ def weighted_clamped_srelu_f32(
     first. ``clamp_scale``, ``act_input`` and ``tanh_mode`` are trace-time constants.
     Equivalent, bit for bit, to :func:`clamped_srelu_t_f32` followed by ``mul.rn.f32`` of
     ``t * fp32(s)``, ``c * c`` and ``A * p`` (what the dSReLU kernel does for its recomputed
-    ``H``); with
-    ``clamp_scale=None``, to :func:`srelu_relu_f32` followed by ``mul.rn.f32`` of ``r * r`` and
-    ``A * p``.
+    ``H``); with ``clamp_scale=None``, to :func:`srelu_relu_f32` followed by ``mul.rn.f32`` of
+    ``r * r`` and ``A * p``.
     """
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(z).ir_value(loc=loc, ip=ip), Float32(prob).ir_value(loc=loc, ip=ip)],
-            clamped_srelu_ptx(_scale_key(clamp_scale), act_input, tanh_mode, "h"),
-            "=f,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
+    if clamp_scale is not None and tanh_mode == "accurate":
+        t = clamped_srelu_t_f32(z, clamp_scale=clamp_scale, act_input=act_input, tanh_mode=tanh_mode, loc=loc, ip=ip)
+        return _asm_f32(_h_from_t_ptx(float(clamp_scale)), "=f,f,f", (t, prob), loc=loc, ip=ip)
+    return _asm_f32(clamped_srelu_ptx(_scale_key(clamp_scale), act_input, tanh_mode, "h"), "=f,f,f", (z, prob), loc=loc, ip=ip)
 
 
 def clamped_srelu_t_f32(z: Float32, *, clamp_scale: float, act_input: str, tanh_mode: str, loc=None, ip=None) -> Float32:
@@ -281,17 +265,10 @@ def clamped_srelu_t_f32(z: Float32, *, clamp_scale: float, act_input: str, tanh_
     """
     if clamp_scale is None:
         raise ValueError("clamped_srelu_t_f32 needs a clamp_scale; use srelu_relu_f32 without one")
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(z).ir_value(loc=loc, ip=ip)],
-            clamped_srelu_ptx(float(clamp_scale), act_input, tanh_mode, "t"),
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
+    if tanh_mode == "accurate":
+        u = _asm_f32(clamped_srelu_ptx(float(clamp_scale), act_input, tanh_mode, "u"), "=f,f", (z,), loc=loc, ip=ip)
+        return Float32(cute.math.tanh(u, fastmath=False, loc=loc, ip=ip))
+    return _asm_f32(clamped_srelu_ptx(float(clamp_scale), act_input, tanh_mode, "t"), "=f,f", (z,), loc=loc, ip=ip)
 
 
 def srelu_relu_f32(z: Float32, *, act_input: str, loc=None, ip=None) -> Float32:
@@ -301,17 +278,7 @@ def srelu_relu_f32(z: Float32, *, act_input: str, loc=None, ip=None) -> Float32:
     with the ``mul.rn.f32`` instructions of the plain ``"h"`` PTX, so its recomputed ``H`` reproduces
     ``H``.
     """
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(z).ir_value(loc=loc, ip=ip)],
-            clamped_srelu_ptx(None, act_input, "accurate", "r"),
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
+    return _asm_f32(clamped_srelu_ptx(None, act_input, "accurate", "r"), "=f,f", (z,), loc=loc, ip=ip)
 
 
 # =============================================================================
@@ -677,6 +644,10 @@ class MoEGroupedGemmSreluBf16Kernel:
 
     helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
+    # Rows (cluster tiles) per raster band: None picks it per compiled GEMM (resolve_raster_group) and 0 keeps short side
+    # first everywhere. Tests and experiments override it.
+    RASTER_GROUP: Optional[int] = None
+
     @cute.jit
     def __call__(
         self,
@@ -802,6 +773,7 @@ class MoEGroupedGemmSreluBf16Kernel:
             cta_tile_shape_mnk=self.cta_tile_shape_mnk,
             cluster_shape_mn=self.cluster_shape_mn,
             use_dynamic_sched=self.use_dynamic_sched,
+            raster_group=resolve_raster_group(self.RASTER_GROUP, cute.size(a.shape, mode=[1]), self.use_dynamic_sched),
         )
         self.sched_params, grid = compute_grid(sched_params, max_active_clusters, self.use_2cta_instrs)
 
