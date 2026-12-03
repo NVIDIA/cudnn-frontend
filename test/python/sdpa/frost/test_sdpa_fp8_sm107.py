@@ -2706,7 +2706,8 @@ class TestD512Mxfp8Backward:
 import test_sdpa_bwd_sm107_d512_determinism as _d512_half_det
 import test_sdpa_bwd_thd_origins_sm100 as _thd_origins
 import test_sdpa_bwd_thd_sm100 as _thd_bwd
-from test_sdpa_bwd_thd_sm100 import stage2_datapath  # noqa: F401  (fixture of the re-exported tests)
+
+stage2_datapath = _thd_bwd.stage2_datapath  # fixture of the re-exported tests
 
 
 @requires_rubin
