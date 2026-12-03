@@ -719,7 +719,8 @@ def grouped_gemm_forward(
     major, minor = device_info(ordinal).compute_capability
     if has_tcgen05(major):
         for name in _STREAMING_ARGUMENTS:
-            if args.pop(name) not in (None, False):
+            value = args.pop(name)
+            if value is not None and value is not False:
                 raise ValueError(f"{name} is not supported by grouped_gemm_forward on SM100-class GPUs; it is an SM90 option")
         args["use_dynamic_sched"] = bool(use_dynamic_sched)
         return grouped_gemm_wrapper_sm100(**args)

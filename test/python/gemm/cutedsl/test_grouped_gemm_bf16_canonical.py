@@ -357,7 +357,21 @@ elif operation.startswith("sm90_"):
         op = _GroupedGemmSm90(sample_c=c, sample_d=c.clone(), sample_b=torch.zeros(experts, n, k, dtype=torch.bfloat16), generate_c=True, **common)
     elif operation == "sm90_glu_signal":
         c, d = torch.zeros(m, 2 * n, dtype=torch.bfloat16), torch.zeros(m, n, dtype=torch.bfloat16)
-        op = _GroupedGemmGluSm90(sample_c=c, sample_d=d, sample_sfa=None, sample_b=torch.zeros(experts, 2 * n, k, dtype=torch.bfloat16), generate_c=True, **common)
+        op = _GroupedGemmGluSm90(
+            sample_c=c,
+            sample_d=d,
+            sample_sfa=None,
+            sample_d_col=None,
+            sample_b=torch.zeros(experts, 2 * n, k, dtype=torch.bfloat16),
+            sample_sfb=None,
+            sample_bias=None,
+            sample_sfd_row=None,
+            sample_sfd_col=None,
+            sample_amax=None,
+            sample_norm_const=None,
+            generate_c=True,
+            **common,
+        )
     else:
         c, d = torch.zeros(m, 2 * n, dtype=torch.bfloat16), torch.zeros(m, 2 * n, dtype=torch.bfloat16)
         op = _GroupedGemmDgluSm90(
