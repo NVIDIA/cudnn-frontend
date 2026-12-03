@@ -487,22 +487,20 @@ def _kernel(
     tma_mcast_mask = (cutlass.Int16(1) << cta_in_pair) if cutlass.const_expr(CFG.CTA_MMA == 2) else cutlass.Int16(0)
     is_leader = cta_in_pair == cutlass.Int32(0)
 
-    # A runtime attn_scale may be negative: BMM1 negates S for it and every per-score constant runs at |scale|.
-    qk_negate_bit = runtime_scale_negate_bit(scale_softmax_log2)
-    scale_softmax_log2 = runtime_scale_magnitude(scale_softmax_log2)
-
     # Service roles form one warpgroup and must release at one common
     # instruction before branching into MMA, load, store and scheduler.
     if warp_idx >= CFG.MMA_WARP_ID:
         nvvm.setmaxregister(CFG.OTHER_REGS, nvvm.SetMaxRegisterAction.DECREASE)
 
+    # A runtime attn_scale may be negative: BMM1 negates S for it (the MMA role) and every per-score constant runs at
+    # |scale|. Each role derives its part after its register reallocation (a prologue value spills the correction role).
     if warp_idx >= CFG.SOFTMAX_WG0_BASE and warp_idx < CFG.SOFTMAX_WG0_BASE + CFG.SOFTMAX_WG_WARPS:
         nvvm.setmaxregister(CFG.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
         _softmax_warp_group(
             softmax_exchange=softmax_exchange,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
-            scale_log2=scale_softmax_log2,
+            scale_log2=runtime_scale_magnitude(scale_softmax_log2),
             tmem_ptr_i32=tmem_ptr_i32,
             bars=bars,
             sched=sched,
@@ -525,7 +523,7 @@ def _kernel(
             nvvm.setmaxregister(CFG.CORRECTION_REGS, nvvm.SetMaxRegisterAction.DECREASE)
         _correction_warp_group(
             softmax_exchange=softmax_exchange,
-            scale_log2=scale_softmax_log2,
+            scale_log2=runtime_scale_magnitude(scale_softmax_log2),
             thd_origins=thd_origins,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
@@ -569,7 +567,7 @@ def _kernel(
                     mcast_mask=mcast_mask,
                     cta_in_pair=cta_in_pair,
                     qh_per_kh=qh_per_kh,
-                    qk_negate_bit=qk_negate_bit,
+                    qk_negate_bit=runtime_scale_negate_bit(scale_softmax_log2),
                 )
             else:
                 _mma_warp_quiet(tmem_ptr_i32, bars)
@@ -591,7 +589,7 @@ def _kernel(
                 mcast_mask=mcast_mask,
                 cta_in_pair=cta_in_pair,
                 qh_per_kh=qh_per_kh,
-                qk_negate_bit=qk_negate_bit,
+                qk_negate_bit=runtime_scale_negate_bit(scale_softmax_log2),
             )
 
     elif warp_idx == CFG.TMALDG_WARP_ID:
