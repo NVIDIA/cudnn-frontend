@@ -3,9 +3,9 @@
 
 """Streaming signal options of the SM100 block-scaled grouped GEMM kernels: N_CHUNK output notify on the MXFP8 quant
 kernel (FC2); the input signal on the MXFP8 SwiGLU kernel (FC1), with stock SF atoms or ``compact_sfa_sf_warp``, and on
-the BF16 and MXFP8 dSwiGLU kernels.  On SM107 the GLU and MXFP8 dGLU cases run the Rubin twins (stock SF atoms, or the
-compact rows in the 128-lane SFA TMEM layout; the N_CHUNK cases skip there), whose dGLU dprob is an FP32 atomic sum
-compared within 8 FP32 eps of max |dprob|.  The "nvfp4_" variants run the NVFP4 recipe on the Rubin GLU only.
+the BF16 and MXFP8 dSwiGLU kernels.  On SM107 the quant, GLU and MXFP8 dGLU cases run the Rubin twins (stock SF atoms,
+or the compact rows in the 128-lane SFA TMEM layout), whose dGLU dprob is an FP32 atomic sum compared within 8 FP32 eps
+of max |dprob|.  The "nvfp4_" variants run the NVFP4 recipe on the Rubin GLU only.
 
 The options reorder tiles, wait and count; they never change the tile math, so every output must be raw-byte equal to
 the stock dynamic scheduler's.  Input direction: the producer writes A (dY) and its scales, then releases ``signal[t] =
@@ -125,8 +125,8 @@ def test_mxfp8_output_notify_consumer_reads_each_published_chunk(topology, clust
 
 @pytest.mark.L0
 def test_mxfp8_output_notify_rejects_invalid():
-    """N_CHUNK counts BF16 D's bulk stores only: SFD, a static scheduler, discrete weights and other cluster shapes are
-    rejected at construction; amax and an FP8 D at trace time."""
+    """N_CHUNK counts BF16 D's bulk stores only: SFD, a static scheduler, discrete weights and other cluster shapes (and C on
+    SM107) are rejected at construction; amax and an FP8 D at trace time."""
     import cutlass.cute as cute
     from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
     from cutlass.cute.runtime import from_dlpack
@@ -139,13 +139,17 @@ def test_mxfp8_output_notify_rejects_invalid():
         bs.notify_kernel(4, 1024, 256, weight_mode=MoEWeightMode.DISCRETE)
     with pytest.raises(ValueError, match="cluster"):
         bs.notify_kernel(4, 1024, 256, cluster_shape_mn=(4, 1))
+    if bs.is_rubin():
+        with pytest.raises(ValueError, match="generate_c"):
+            bs.notify_kernel(4, 1024, 256, generate_c=True)
     problem = bs.make_problem("quant", [256, 256, 0, 0])
     kernel = bs.notify_kernel(4, 1024, 256)
     d, workspace = bs.new_buffers(kernel, problem)
     args = bs.kernel_args(kernel, problem, d, workspace)
     amax = from_dlpack(torch.zeros(4, 1, device="cuda"), assumed_align=16)
     with pytest.raises(Exception, match="no scheduler_counter, amax or SFD"):
-        cute.compile(kernel, *args[: bs.AMAX_ARG], amax, *args[bs.AMAX_ARG + 1 :], 4, bs.cu_stream())
+        amax_arg = bs.AMAX_ARG + kernel.test_rubin
+        cute.compile(kernel, *args[:amax_arg], amax, *args[amax_arg + 1 :], 4, bs.cu_stream())
     d_fp8 = torch.zeros(problem["rows"], problem["n"], device="cuda", dtype=torch.uint8).view(torch.float8_e4m3fn)
     with pytest.raises(Exception, match="requires BF16 D"):
         cute.compile(kernel, *bs.kernel_args(kernel, problem, d_fp8, workspace), 4, bs.cu_stream())
@@ -357,11 +361,11 @@ def test_pdl_rejected_behind_helper_kernel():
     launch is the GEMM's own helper_kernel (discrete B descriptors, dynamic claim counter reset) the kernel would read
     them unsynchronized: rejected at construction where the constructor can tell, else (the GLU and quant kernels, whose
     helper also depends on ``scheduler_counter``) at trace time.  The input signal and the quant kernel's own N_CHUNK
-    reset keep use_pdl.  On SM107 the GLU and dGLU are the Rubin twins; the quant kernel takes no N_CHUNK there."""
+    reset keep use_pdl.  On SM107 the quant, GLU and dGLU are the Rubin twins."""
     import cutlass.cute as cute
     from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
 
-    kinds = ("glu", "dglu_bf16", "dglu") if bs.is_rubin() else ("glu", "dglu_bf16", "dglu", "quant")
+    kinds = ("glu", "dglu_bf16", "dglu", "quant")
     discrete = dict(use_dynamic_sched=True, weight_mode=MoEWeightMode.DISCRETE, use_pdl=True)
     for kind in kinds:
         with pytest.raises(ValueError, match="helper_kernel"):
@@ -370,13 +374,12 @@ def test_pdl_rejected_behind_helper_kernel():
         with pytest.raises(ValueError, match="helper_kernel"):
             bs.make_kernel(kind, 4, use_dynamic_sched=True, use_pdl=True)
         bs.make_kernel(kind, 4, use_dynamic_sched=True, streaming_signal_capacity=4, use_pdl=True)
-    if not bs.is_rubin():
-        with pytest.raises(ValueError, match="helper_kernel"):
-            bs.notify_kernel(4, 1024, 256, caller_reset=True, use_pdl=True)
-        bs.notify_kernel(4, 1024, 256, use_pdl=True)
+    with pytest.raises(ValueError, match="helper_kernel"):
+        bs.notify_kernel(4, 1024, 256, caller_reset=True, use_pdl=True)
+    bs.notify_kernel(4, 1024, 256, use_pdl=True)
     bs.make_kernel("glu", 4, use_dynamic_sched=True, streaming_signal_capacity=4, use_pdl=True)
     # The dynamic scheduler with no scheduler_counter: the helper resets the claim counter, known only at trace time.
-    for kind in [kind for kind in ("glu", "quant") if kind in kinds]:
+    for kind in ("glu", "quant"):
         problem = bs.make_problem(kind, [256, 256, 0, 0])
         kernel = bs.make_kernel(kind, 4, use_dynamic_sched=True, use_pdl=True)
         with pytest.raises(ValueError, match="helper_kernel"):

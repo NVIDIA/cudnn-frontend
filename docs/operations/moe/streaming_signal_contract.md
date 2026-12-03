@@ -18,8 +18,10 @@ Kernels:
   (`quant/grouped_gemm_quant.py`, FC2 forward) in the output direction (section 4b).
 - dGLU backward on SM100, input direction (section 4a): `MoEGroupedGemmDgluDbiasBf16Kernel` (BF16) and
   `BlockScaledMoEGroupedGemmDgluDbiasKernel` (MXFP8).
-- Rubin (SM107), input direction only (section 4a): the block-scaled GLU twin `BlockScaledMoEGroupedGemmGluKernel` and
-  dGLU twin `BlockScaledMoEGroupedGemmDgluKernel`. The Rubin quant kernel does not take `N_CHUNK` yet.
+- Rubin (SM107): the block-scaled GLU twin `BlockScaledMoEGroupedGemmGluKernel` and dGLU twin
+  `BlockScaledMoEGroupedGemmDgluKernel` in the input direction (section 4a), and the quant twin
+  `BlockScaledMoEGroupedGemmQuantKernel` (`quant/moe_blockscaled_grouped_gemm_quant_rubin.py`) in the output direction
+  (section 4b).
 
 Both directions need `use_dynamic_sched=True`. Every option is off by default; with the defaults the generated code is the
 same as without this feature.
@@ -180,8 +182,8 @@ routing.
 
 On SM100 the block-scaled GLU kernel (FC1 forward) and the BF16 and MXFP8 dGLU kernels (backward) take the input
 direction (4a), and the block-scaled quant kernel (FC2 forward) the output direction (4b). On Rubin (SM107) the
-block-scaled GLU and dGLU twins take the input direction with stock SF atoms or compact SFA rows; the Rubin quant kernel
-is not wired for the output direction yet.
+block-scaled GLU and dGLU twins take the input direction with stock SF atoms or compact SFA rows, and the quant twin the
+output direction.
 
 ### 4a. Input direction: GLU and dGLU kernels
 
@@ -270,7 +272,8 @@ ordinary inputs that must be complete before the GEMM starts.
 
 The SM100 block-scaled quant kernel `BlockScaledMoEGroupedGemmQuantKernel` takes the output direction with the same
 options as the BF16 plain kernel: `streaming_output_notify`, `use_pdl` and `launch_pdl_dependents_at_entry`. Section 3
-holds unchanged, with these limits. The Rubin (SM107) quant kernel does not take these options yet.
+holds unchanged, with these limits. The Rubin (SM107) quant twin (`quant/moe_blockscaled_grouped_gemm_quant_rubin.py`)
+takes the same options with the same contract and rejects `generate_c` with them.
 
 | Item | Contract |
 |---|---|
@@ -347,7 +350,7 @@ Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py`:
 - `device_layout` requires `streaming_signal_capacity`.
 - Covered today: the BF16 plain and GLU grouped GEMM forward kernels (sections 1-3); the input direction on the
   block-scaled GLU forward kernel and the BF16 and MXFP8 dGLU kernels, SM100 and the Rubin twins (section 4a); and
-  `N_CHUNK` on the SM100 block-scaled quant forward kernel with BF16 D (section 4b; not the Rubin quant kernel yet).
+  `N_CHUNK` on the block-scaled quant forward kernel with BF16 D, SM100 and the Rubin twin (section 4b).
   Other recipes are not wired up yet.
 
 ## Acknowledgements

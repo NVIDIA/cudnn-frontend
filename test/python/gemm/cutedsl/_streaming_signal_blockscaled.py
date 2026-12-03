@@ -12,7 +12,7 @@ Kernel kinds (K = 512, cluster (2, 1) with the 2-CTA 256 x 256 tile unless ``one
 - "dglu_bf16", "dglu": the BF16 and MXFP8 dSwiGLU kernels, dY [rows, K] x W2 [E, N, K] with the saved C [rows, 2N] ->
   BF16 D [rows, 2N] and dprob (``deterministic=True``: one FP32 slot per 256-wide N tile); the input signal.
 
-On SM107 "glu" and "dglu" build the Rubin twins; with ``compact_sfa_sf_warp`` they read the compact rows in the 128-lane
+On SM107 "quant", "glu" and "dglu" build the Rubin twins; with ``compact_sfa_sf_warp`` they read the compact rows in the 128-lane
 SFA TMEM layout (no SF warp).  The Rubin dGLU has no ``deterministic``: it adds the FP32 dprob partials with atomics in
 tile arrival order, so its dprob (``dprob_atomic``) is compared with a tolerance.
 
@@ -56,15 +56,15 @@ def is_rubin():
 
 
 def require_kernel(kind, recipe="mxfp8"):
-    """Skip what this GPU's kernel of ``kind`` does not take: on SM107, N_CHUNK; NVFP4 runs on the Rubin GLU only."""
+    """Skip what this GPU's kernel of ``kind`` does not take: NVFP4 runs on the Rubin GLU only."""
     if recipe == "nvfp4" and not (kind == "glu" and is_rubin()):
         pytest.skip("NVFP4 streaming signal cases: the SM107 (Rubin) GLU only")
-    if is_rubin() and kind == "quant":
-        pytest.skip("N_CHUNK on the SM107 (Rubin) quant kernel is not wired yet")
 
 
 def kernel_class(kind, rubin):
-    if kind == "quant":
+    if kind == "quant" and rubin:
+        from cudnn.gemm.cutedsl.grouped.quant.moe_blockscaled_grouped_gemm_quant_rubin import BlockScaledMoEGroupedGemmQuantKernel as cls
+    elif kind == "quant":
         from cudnn.gemm.cutedsl.grouped.quant.grouped_gemm_quant import BlockScaledMoEGroupedGemmQuantKernel as cls
     elif kind == "glu" and rubin:
         from cudnn.gemm.cutedsl.grouped.glu.moe_blockscaled_grouped_gemm_glu_rubin import BlockScaledMoEGroupedGemmGluKernel as cls
@@ -85,7 +85,7 @@ def make_kernel(kind, experts, one_cta=False, recipe="mxfp8", **options):
     from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
 
     require_kernel(kind, recipe)
-    rubin = kind in ("glu", "dglu") and is_rubin()
+    rubin = kind in ("quant", "glu", "dglu") and is_rubin()
     common = dict(
         acc_dtype=cutlass.Float32,
         use_2cta_instrs=not one_cta,
@@ -101,6 +101,8 @@ def make_kernel(kind, experts, one_cta=False, recipe="mxfp8", **options):
         common["generate_sfd"] = False
     if kind == "quant":
         common["enable_bias"] = False
+        if rubin:
+            common["generate_c"] = False
     if kind == "glu":
         common["act_func"] = "swiglu"
         if rubin:
@@ -280,7 +282,7 @@ def assert_same_bytes(got, want, label=""):
         torch.testing.assert_close(got[name], want[name], rtol=1e-5, atol=atol, msg=lambda m: f"{label}: {name}: {m}")
 
 
-#: Index of the amax tensor among the quant kernel's arguments.
+#: Index of the amax tensor among the SM100 quant kernel's arguments (the Rubin twin takes C first: one more).
 AMAX_ARG = 13
 
 
@@ -307,6 +309,9 @@ def kernel_args(kernel, problem, *buffers):
         # (c, d, padded_offsets, alpha, beta, prob, dprob, linear_offset, dbias)
         return head + [tensor(problem["c"]), d, offsets, alpha, tensor(problem["beta"]), prob, tensor(buffers[1].unsqueeze(-1)), cutlass.Float32(0.0), None]
     sfa = sf(problem["a_exp"] if kernel.test_compact else problem["sfa"])
+    if kind == "quant" and kernel.test_rubin:
+        # (c, d, d_col, sfa, sfd_row, sfd_col, amax, norm_const, offsets, alpha, bias, prob); C is not stored
+        return head + [d, d, d, sfa, None, None, None, None, offsets, alpha, None, prob]
     if kind == "quant":
         # (d, d_col, sfa, sfd_row, sfd_col, amax, norm_const, offsets, alpha, row_scale, bias, prob)
         return head + [d, d, sfa, None, None, None, None, offsets, alpha, None, None, prob]

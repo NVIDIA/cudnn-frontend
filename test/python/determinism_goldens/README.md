@@ -1564,7 +1564,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_determinism.py` | `grouped_gemm_glu_hadamard_quant_wrapper_sm100` | C, D, columnwise RHT data and GEMM-blocked scales | Unsupported (forward-only fusion) |
 | `gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py` | `grouped_gemm_dglu_wrapper_sm100`, BF16 kernel with `deterministic=True` | — | dprob and D_row: replay under concurrent work (both activations, dense/discrete, static/dynamic scheduler, ragged and empty experts), expert reorder, duplicate and neighbor isolation in both GLU orders; launch-stream ordering; D_row equal to the atomic path |
 | `gemm/cutedsl/test_grouped_gemm_streaming_signal_determinism.py` | `MoEGroupedGemmBf16Kernel`, `MoEGroupedGemmGluBiasBf16Kernel` with `streaming_signal_capacity` (host / device layout, PDL) or `streaming_output_notify=N_CHUNK` | BF16 C and D over the experts' rows | Unsupported (forward-only kernels) |
-| `gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` | `BlockScaledMoEGroupedGemmQuantKernel` (SM100), MXFP8, with `streaming_output_notify=N_CHUNK`; `BlockScaledMoEGroupedGemmGluBiasKernel` (SM100; the Rubin twin on SM107, also NVFP4), MXFP8 SwiGLU, with `streaming_signal_capacity` (host / device layout, PDL trigger; stock or compact SFA); the dSwiGLU kernels `MoEGroupedGemmDgluDbiasBf16Kernel` and `BlockScaledMoEGroupedGemmDgluDbiasKernel` (SM100, `deterministic=True`; the Rubin twin on SM107) with `streaming_signal_capacity` (PDL entry trigger; MXFP8: stock or compact SFA) | BF16 D (FC2); BF16 C and D (FC1) over the experts' rows | dGLU: BF16 D and the FP32 dprob slots over the experts' rows (Rubin: D only, its dprob is an FP32 atomic sum): replay, producer release order, batch invariance, claim-slot warm stress |
+| `gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` | `BlockScaledMoEGroupedGemmQuantKernel` (SM100; the Rubin twin on SM107), MXFP8, with `streaming_output_notify=N_CHUNK`; `BlockScaledMoEGroupedGemmGluBiasKernel` (SM100; the Rubin twin on SM107, also NVFP4), MXFP8 SwiGLU, with `streaming_signal_capacity` (host / device layout, PDL trigger; stock or compact SFA); the dSwiGLU kernels `MoEGroupedGemmDgluDbiasBf16Kernel` and `BlockScaledMoEGroupedGemmDgluDbiasKernel` (SM100, `deterministic=True`; the Rubin twin on SM107) with `streaming_signal_capacity` (PDL entry trigger; MXFP8: stock or compact SFA) | BF16 D (FC2); BF16 C and D (FC1) over the experts' rows | dGLU: BF16 D and the FP32 dprob slots over the experts' rows (Rubin: D only, its dprob is an FP32 atomic sum): replay, producer release order, batch invariance, claim-slot warm stress |
 | `TestKDA` | `kimi_delta_attention` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `hopper/test_kda_sm90_local_precision.py` | `kimi_delta_attention`, pinned `kda_hopper_cuda` | output, FP32 final state | BF16 dQ/dK/dV; FP32 dG/dBeta/dInitialState |
 | `causal_conv1d/cutedsl/test_causal_conv1d_update_determinism.py` | `cudnn.ops.causal_conv1d_update`, FP16 width-four decode | FP16 output and mutated state | Unsupported (inference only) |
@@ -3373,9 +3373,11 @@ the BF16 dGLU's).
 Measured on NVIDIA GB200 (cc 10.0), PyTorch 2.14.1+cu130, CuTe DSL 4.8.0, with this change's `python/` tree: both files
 at `-m "L0 or L1"` collected 86 and **86 passed** (49 + 37), 0 skipped. SM103 is unverified.
 
-On SM107 the GLU and MXFP8 dGLU cases run the Rubin twins (stock SFA; the compact and `N_CHUNK` cases skip there). The
+On SM107 the quant, GLU and MXFP8 dGLU cases run the Rubin twins (stock SFA or compact SFA rows). The
 Rubin dGLU's dprob is an FP32 atomic sum in tile arrival order, not deterministic even across stock replays, so the files
-compare D bit for bit and dprob within 8 FP32 eps of max |dprob| there; SM107 needs a Rubin run. From `test/python`:
+compare D bit for bit and dprob within 8 FP32 eps of max |dprob| there. Measured on NVIDIA VR NVL72 (cc 10.7), PyTorch
+2.15.0a0, CUDA 13.5, CuTe DSL 4.8.0 (2026-12-03): both files at `-m "L0 or L1"`, **110 passed** (67 + 43), 0 skipped,
+the `N_CHUNK` cases on the Rubin quant kernel included. From `test/python`:
 
 ```bash
 python -m pytest gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py -m L0 -q -rs

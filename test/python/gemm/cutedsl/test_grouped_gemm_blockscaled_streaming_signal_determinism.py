@@ -3,8 +3,8 @@
 
 """Bitwise determinism of the streaming signal options on the SM100 block-scaled grouped GEMM kernels: N_CHUNK output
 notify on the MXFP8 quant kernel (FC2), and the input signal on the MXFP8 SwiGLU kernel (FC1; stock SF atoms or
-``compact_sfa_sf_warp``) and on the BF16 and MXFP8 dSwiGLU kernels (``deterministic=True``).  On SM107 the GLU and MXFP8
-dGLU cases run the Rubin twins (stock SF atoms, or the compact rows in the 128-lane SFA TMEM layout), and the "nvfp4_"
+``compact_sfa_sf_warp``) and on the BF16 and MXFP8 dSwiGLU kernels (``deterministic=True``).  On SM107 the quant, GLU
+and MXFP8 dGLU cases run the Rubin twins (stock SF atoms, or the compact rows in the 128-lane SFA TMEM layout), and the "nvfp4_"
 variants the NVFP4 recipe on the Rubin GLU.  The Rubin dGLU adds its FP32 dprob partials with atomics in tile
 arrival order, so its dprob is not deterministic, not even across replays of the stock scheduler: there D is compared
 bit for bit and dprob is left out (not deterministic on the Rubin MXFP8 dGLU).
