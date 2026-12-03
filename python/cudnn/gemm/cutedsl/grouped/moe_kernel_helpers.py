@@ -1412,9 +1412,22 @@ def streaming_scheduler_state_offset(streaming_signal_capacity: int) -> int:
     return -(-(STREAMING_SIGNAL_OFFSET + 4 * streaming_signal_capacity) // 128) * 128
 
 
-def streaming_signal_workspace_offsets(kernel) -> Dict[str, int]:
-    """Byte offsets ``counter``/``signal``/``state`` plus ``streaming_signal_capacity`` and ``total_bytes``,
-    for one signal-scheduler kernel INSTANCE."""
+def streaming_signal_workspace_offsets(kernel=None, *, streaming_signal_capacity: Optional[int] = None, num_experts: Optional[int] = None) -> Dict[str, int]:
+    """Byte offsets ``counter``/``signal``/``state`` plus ``streaming_signal_capacity`` and ``total_bytes``, for one
+    signal-scheduler kernel INSTANCE, or kernel-free (``kernel=None``) from ``streaming_signal_capacity`` and
+    ``num_experts`` for the dense-weight workspace a grouped GEMM wrapper takes as ``streaming_signal_workspace``."""
+    if kernel is None:
+        if streaming_signal_capacity is None or num_experts is None:
+            raise ValueError("streaming_signal_workspace_offsets: pass a kernel, or streaming_signal_capacity and num_experts")
+        from .moe_streaming_input_block_tile_scheduler import streaming_signal_workspace_bytes_after_counter
+
+        return {
+            "counter": 0,
+            "signal": STREAMING_SIGNAL_OFFSET,
+            "state": streaming_scheduler_state_offset(streaming_signal_capacity),
+            "streaming_signal_capacity": streaming_signal_capacity,
+            "total_bytes": STREAMING_SIGNAL_OFFSET + streaming_signal_workspace_bytes_after_counter(streaming_signal_capacity, num_experts),
+        }
     desc_workspace_bytes = kernel.get_desc_workspace_bytes()
     capacity = kernel.streaming_signal_capacity
     # The state holds 2 words per expert, assigned_claim_count and a 3-word record per M-tile: a kernel that sized
@@ -1435,12 +1448,20 @@ def streaming_signal_workspace_offsets(kernel) -> Dict[str, int]:
     }
 
 
-def reset_streaming_signal_workspace(workspace, kernel, all_complete: bool = False) -> None:
+def reset_streaming_signal_workspace(
+    workspace,
+    kernel=None,
+    all_complete: bool = False,
+    *,
+    streaming_signal_capacity: Optional[int] = None,
+    num_experts: Optional[int] = None,
+) -> None:
     """Make ``workspace`` ready for one launch: claim counter and scheduler state 0, ``signal[]``
-    -1, or ``signal[t] = t`` with ``all_complete`` (every tile ready, as with no producer)."""
+    -1, or ``signal[t] = t`` with ``all_complete`` (every tile ready, as with no producer).  The offsets come from
+    ``streaming_signal_workspace_offsets`` (``kernel``, or kernel-free ``streaming_signal_capacity`` and ``num_experts``)."""
     import torch
 
-    offsets = streaming_signal_workspace_offsets(kernel)
+    offsets = streaming_signal_workspace_offsets(kernel, streaming_signal_capacity=streaming_signal_capacity, num_experts=num_experts)
     # A view of the byte buffer: the offsets are 4-byte aligned because get_desc_workspace_bytes() is.
     int32_words = workspace.view(torch.int32)
     counter_word, signal_word = offsets["counter"] // 4, offsets["signal"] // 4
@@ -1452,3 +1473,44 @@ def reset_streaming_signal_workspace(workspace, kernel, all_complete: bool = Fal
         signal.copy_(torch.arange(signal.numel(), dtype=torch.int32, device=workspace.device))
     else:
         signal.fill_(-1)
+
+
+def streaming_output_notify_offsets(kernel=None, *, streaming_output_notify=None) -> Dict[str, int]:
+    """The byte offset of the N_CHUNK ``signal[]``, its capacity and the workspace's ``total_bytes``: of ``kernel``'s
+    workspace, or kernel-free (``kernel=None``) of the dense-weight workspace the grouped GEMM quant wrapper takes as
+    ``streaming_signal_workspace`` (the claim counter, then ``signal[]``) for ``streaming_output_notify``."""
+    if kernel is not None:
+        from .moe_streaming_output_chunk_tile_scheduler import streaming_output_notify_offsets as kernel_offsets
+
+        return kernel_offsets(kernel)
+    if streaming_output_notify is None or not streaming_output_notify.enabled:
+        raise ValueError("streaming_output_notify_offsets: pass a kernel, or an enabled streaming_output_notify")
+    return {
+        "signal": STREAMING_SIGNAL_OFFSET,
+        "capacity": streaming_output_notify.n_chunk_capacity,
+        "total_bytes": STREAMING_SIGNAL_OFFSET + streaming_output_notify.workspace_bytes,
+    }
+
+
+def check_streaming_signal_workspace(workspace, required_bytes: Optional[int], device, option: str) -> None:
+    """Wrapper-side check of a caller-owned ``streaming_signal_workspace``: present exactly when ``option`` is set
+    (``required_bytes`` not None), a contiguous CUDA uint8 tensor on ``device`` (the operands'), at least
+    ``required_bytes`` long and 128-byte aligned.  The wrappers never allocate or reset it."""
+    import torch
+
+    if required_bytes is None:
+        if workspace is not None:
+            raise ValueError(f"streaming_signal_workspace is passed without {option}")
+        return
+    if workspace is None:
+        raise ValueError(f"{option} requires a caller-owned streaming_signal_workspace")
+    if not isinstance(workspace, torch.Tensor) or not workspace.is_cuda or workspace.dtype != torch.uint8:
+        raise ValueError("streaming_signal_workspace must be a CUDA uint8 tensor")
+    if workspace.device != torch.device(device):
+        raise ValueError(f"streaming_signal_workspace is on {workspace.device}, the operands on {device}")
+    if not workspace.is_contiguous():
+        raise ValueError("streaming_signal_workspace must be contiguous")
+    if workspace.numel() < required_bytes:
+        raise ValueError(f"streaming_signal_workspace holds {workspace.numel()} bytes, {option} needs {required_bytes}")
+    if workspace.data_ptr() % 128:
+        raise ValueError("streaming_signal_workspace must be 128-byte aligned")
