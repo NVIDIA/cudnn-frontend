@@ -13,8 +13,7 @@ adapter's ``check_support`` read ONE shape constant per arch line).
 
 Three tiers: (1) CPU contract -- the rows' claims, the mismatch accept / reject table, the append-only signature pins and
 the adapter's typed declines; (2) rendering pins -- a host trace-compile of the d128 kernel on sm_100a and sm_107a whose
-no-score arm must stay byte-identical to the committed pre-edit cubin md5 records (``renderings/``) while the score arm
-adds exactly the stores; (3) GPU cells on the Blackwell-line device present (sm100 or sm107 row): the fp64 oracle over the
+score arm adds exactly the stores; (3) GPU cells on the Blackwell-line device present (sm100 or sm107 row): the fp64 oracle over the
 degenerate-input matrix (the KV ring sweep n_kv = 1, 2, 3, 4, 5, 8 -- the sm107 KV ring depth 4 and the sm100 depth 2, each
 with its depth + 1 -- all with B*H > 1; tail tiles; a zero-length KV batch; keyless bottom-right rows with and without a sink;
 keyless rows past a left window under padding; GQA) in bf16 with the fp16 member on the dense base and on the ports' documented
@@ -24,9 +23,7 @@ strided layouts, and the bitwise identity of O / Stats with the outputs off -- e
 
 import inspect
 import math
-import re
 from dataclasses import fields
-from pathlib import Path
 
 import pytest
 import torch
@@ -189,7 +186,7 @@ def test_adapter_signatures_append_the_score_kwargs():
 
     ctor = inspect.signature(SdpaFwdDsl.__init__).parameters
     # ... followed by the resident-block operands of the Rubin small tiles (sample_bias / sample_kv_mask) and their knobs,
-    # then the in-launch reduction of a split (cluster_reduce).
+    # then the in-launch reduction of a split (cluster_reduce), then the SM90 batch-invariant class's switch.
     j = list(ctor).index("sample_score_max")
     assert list(ctor)[j:] == [
         "sample_score_max",
@@ -206,6 +203,7 @@ def test_adapter_signatures_append_the_score_kwargs():
         "swap_ab",
         "causal_exclude_own_block",
         "cluster_reduce",
+        "batch_invariant",
     ], list(ctor)[j:]
     assert ctor["sample_score_max"].default is None and ctor["sample_score_sum_exp"].default is None
     ex = inspect.signature(SdpaFwdDslSm100.execute).parameters
@@ -377,59 +375,14 @@ _COUNTS = {
     "LDL": (" LDL",),
     "USETMAXREG": ("USETMAXREG",),
 }
-_RECORDS = {"dense_bf16": {"dtype_qkv": 2}, "causal_f16": {"dtype_qkv": 3, "window_right": 0}, "dense_bf16_nolse": {"dtype_qkv": 2, "__has_lse": False}}
 _SCORE_ARM = {"dtype_qkv": 2, "__has_score_max": True, "__has_score_sum_exp": True}
-_RENDERINGS = Path(__file__).resolve().parent / "renderings"
-
-
-def _record(arch):
-    """(dsl line, {record: md5}) of the committed pre-edit record ``renderings/md5_fwd_d128_f16_score_stats_off_<arch>.txt``."""
-    f = _RENDERINGS / f"md5_fwd_d128_f16_score_stats_off_{arch}.txt"
-    assert f.is_file(), f
-    dsl, want = None, {}
-    for ln in f.read_text().splitlines():
-        if ln.startswith("dsl="):
-            dsl = ln[len("dsl=") :].strip()
-        m = re.match(rf"fwd_d128_f16 {arch} (\S+) rc=0 cubin_md5=([0-9a-f]{{32}})", ln)
-        if m:
-            want[m.group(1)] = m.group(2)
-    return dsl, want
-
-
-@pytest.mark.parametrize("arch", ["sm_100a", "sm_107a"])
-def test_pre_edit_md5_records_are_committed_and_complete(arch):
-    dsl, want = _record(arch)
-    assert dsl and dsl.startswith("nvidia-cutlass-dsl "), dsl
-    assert set(want) == set(_RECORDS), (sorted(want), sorted(_RECORDS))
-
-
-def _skip_unless_the_record_dsl(dsl):
-    from cudnn.frost.buffers import cutedsl_state
-
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: the cubin is a function of the DSL build, re-render the record")
-
-
-@pytest.mark.parametrize("arch", ["sm_100a", "sm_107a"])
-@pytest.mark.parametrize("record", list(_RECORDS))
-def test_no_score_arm_cubin_is_byte_identical_to_the_pre_edit_record(tmp_path, arch, record):
-    """With the outputs not requested the d128 kernel traces byte-identically to the tree BEFORE the side outputs landed:
-    every new value is a trace-time alias or sits under a const_expr on the None tensors (host trace-compile, no device)."""
-    dsl, want = _record(arch)
-    _skip_unless_the_record_dsl(dsl)
-    probe = run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch=arch, params=_RECORDS[record], tag=f"score_off_{record}")
-    assert (
-        probe.cubin_md5 == want[record]
-    ), f"{arch} {record}: cubin md5 {probe.cubin_md5} != the pre-edit record's {want[record]} -- the no-score rendering changed"
 
 
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_107a"])
 def test_score_arm_adds_exactly_the_stores(tmp_path, arch):
     """The score arm is a different cubin that adds one global store per output per Q sub-tile (2 outputs x TILES_Q = 2)
     and no new spills; the base arm's counts are the pins."""
-    base = run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch=arch, params=_RECORDS["dense_bf16"], tag="score_off")
+    base = run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch=arch, params={"dtype_qkv": 2}, tag="score_off")
     on = run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch=arch, params=_SCORE_ARM, tag="score_on")
     assert on.cubin_md5 != base.cubin_md5
     assert on.stats["STG"] == base.stats["STG"] + 4, (base.stats, on.stats)

@@ -197,10 +197,15 @@ def moe_group_at(visit_idx, num_groups, num_experts):
 
 @cute.jit
 def copy_tensormap_to_workspace(src_desc_ptr, dst_i64_ptr) -> None:
-    """Copy the 128-byte A tensormap into ``dst_i64_ptr`` (seeds the SMEM copy)."""
+    """Seed a mutable per-group tensor map in shared memory."""
     src_words = cute.make_ptr(cutlass.Int64, src_desc_ptr.toint(), mem_space=cute.AddressSpace.generic)
     for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
-        dst_i64_ptr.subview(i).store((src_words + i).load())
+        word = (src_words + i).load()
+        if cutlass.const_expr(i == 1):
+            # A group can start less than 128 KiB from the end of the allocation.
+            # Clear descriptor bit 85 before replacing its base or shrinking its extent.
+            word = word & cutlass.Int64(~(1 << 21))
+        dst_i64_ptr.subview(i).store(word)
 
 
 @cute.jit

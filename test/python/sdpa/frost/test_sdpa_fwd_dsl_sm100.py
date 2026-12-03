@@ -3338,10 +3338,12 @@ def _combo_cases():
     cases, ids = [], []
     for flavor, dtype, heads, sink, layout in itertools.product(_FLAVORS, _DTYPES, ["mha", "gqa"], [False, True], ["dense", "thd"]):
         for mask in _COMBO_MASKS[layout]:
-            # THD is not ported to the Rubin f16 kernels, so its half of the
-            # cartesian is a capability decline there -- mark the PARAM, not
-            # the test, so the dense half still runs on Rubin.
-            cases.append(pytest.param(flavor, dtype, heads, sink, layout, mask) if layout == "thd" else (flavor, dtype, heads, sink, layout, mask))
+            # For each masked SM100 row, four triples cover every pair of
+            # dtype, head grouping and sink settings. Sweep all eight without a mask.
+            odd_parity = (dtype == torch.bfloat16) ^ (heads == "gqa") ^ sink
+            in_l0 = _SM != 100 or mask == "none" or odd_parity == (layout == "dense")
+            level = pytest.mark.L0 if in_l0 else pytest.mark.L1
+            cases.append(pytest.param(flavor, dtype, heads, sink, layout, mask, marks=level))
             ids.append(
                 "-".join(
                     [
@@ -3360,11 +3362,10 @@ def _combo_cases():
 _COMBO_CASES, _COMBO_IDS = _combo_cases()
 
 
-@pytest.mark.L0
 @pytest.mark.parametrize("flavor,dtype,heads,sink,layout,mask", _COMBO_CASES, ids=_COMBO_IDS)
 @torch_fork_set_rng(seed=0)
 def test_dsl_sm100_combo(flavor, dtype, heads, sink, layout, mask):
-    """Full-cartesian feature-interaction sweep."""
+    """Compare dtype, head grouping, sink, layout and mask interactions with the reference."""
     _require_dsl()
     d = flavor
     scale = 1.0 / math.sqrt(d)
@@ -3633,6 +3634,8 @@ class TestDecodeLiveColumns:
     test_features = staticmethod(_graph.test_live_columns_graph_features)
     test_existing_routes = staticmethod(_graph.test_live_columns_keep_existing_routes)
     test_replay_batch = staticmethod(_determinism.test_live_columns_replay_batch)
+    test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
+    test_window_boundary_replay_batch = staticmethod(_determinism.test_window_one_wave_boundary_replay_batch)
     test_golden = staticmethod(_determinism.test_live_columns_golden)
     test_warm_refill = staticmethod(_determinism.test_live_columns_warm_refill)
 

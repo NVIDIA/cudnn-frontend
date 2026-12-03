@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Dense per-tensor FP8 delta and amax reset for D_V = 128 or 512."""
+"""Dense per-tensor FP8 delta and amax reset for D_V = 64, 128 or 512."""
 
 from typing import Optional
 
@@ -54,7 +54,7 @@ def dot_do_o_d192_fp8_kernel(
         _reset(amax_dp)
     row = cutlass.Int64(block) * rows_per_cta + cutlass.Int64(tid // lanes_per_row)
     lane = tid % lanes_per_row
-    elements = elements_per_lane * (o.shape[3] // 128)
+    elements = elements_per_lane * o.shape[3] // 128
     column = cutlass.Int64(lane) * elements
     valid = row < cutlass.Int64(o.shape[1])
     io_row = cutlass.Int64(arith.select(valid.ir_value(), row.ir_value(), cutlass.Int64(o.shape[1] - 1).ir_value()))
@@ -67,8 +67,8 @@ def dot_do_o_d192_fp8_kernel(
     delta_offset = (
         cutlass.Int64(batch) * cutlass.Int64(delta.stride[0]) + cutlass.Int64(head) * cutlass.Int64(delta.stride[1]) + row * cutlass.Int64(delta.stride[2])
     )
-    do_values = (do.iterator.raw_ptr() + do_offset).load(count=elements, alignment=elements_per_lane)
-    o_values = (o.iterator.raw_ptr() + o_offset).load(count=elements, alignment=elements_per_lane)
+    do_values = (do.iterator.raw_ptr() + do_offset).load(count=elements, alignment=min(elements, elements_per_lane))
+    o_values = (o.iterator.raw_ptr() + o_offset).load(count=elements, alignment=min(elements, elements_per_lane))
     pairs = []
     for j in cutlass.range_constexpr(elements // 2):
         high = cute.math.mul(do_values[2 * j + 1].to(cutlass.Float32), o_values[2 * j + 1].to(cutlass.Float32), rounding=RN, ftz=True)

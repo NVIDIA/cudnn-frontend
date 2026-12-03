@@ -13,7 +13,7 @@ from cuda.bindings import driver as cuda
 
 from cudnn.api_base import ceil_div
 from cudnn.frost import buffers
-from cudnn.tensor_adapter import get_data_ptr, get_device, get_shape, get_strides, is_jax_array, is_torch_tensor
+from cudnn.tensor_adapter import default_stream, get_data_ptr, get_device, get_shape, get_strides, is_jax_array, is_torch_tensor
 
 
 class GroupedGemmBackend(str, Enum):
@@ -28,6 +28,8 @@ class GroupedGemmBackend(str, Enum):
 # on by default; never memoized.
 DEBUG_VALIDATE_DEVICE_VALUES_ENV = "CUDNN_FE_GROUPED_GEMM_VALIDATE_DEVICE_VALUES"
 DEBUG_VALIDATE_DEVICE_VALUES = os.getenv(DEBUG_VALIDATE_DEVICE_VALUES_ENV, "0") == "1"
+# Read by the wrappers on every call, so part of every C++ launcher key (cudnn.cpp_launcher.cpp_launched(env=...)).
+LAUNCHER_ENV = ("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL")
 
 
 def _check_not_capturing(stream, what: str) -> None:
@@ -120,6 +122,12 @@ def debug_validate_pointer_values(ptrs, name: str, *, stream) -> None:
         values = _host_pointer_values(ptrs)
     if any(value == 0 or value % 16 != 0 for value in values):
         raise ValueError(f"{name} entries must be non-null and 16-byte aligned")
+
+
+def kernel_stream(stream):
+    """``stream`` for a kernel launch: an int handle as a ``CUstream``. The C++ launcher binds a ``CUstream`` kernel argument
+    to each call's stream but records a plain int as a constant (it cannot tell a stream handle from an int argument)."""
+    return cuda.CUstream(stream) if isinstance(stream, int) else stream
 
 
 @contextmanager
@@ -223,6 +231,20 @@ def validate_workspace_aliases(workspace_ptr, workspace_bytes, **operands):
             begin += sum(min(offset, 0) for offset in offsets)
         if workspace_ptr < end and begin < workspace_end:
             raise ValueError(f"workspace must not overlap {name}")
+
+
+def execute_with_wrapper_workspace(op, framework: str, **kwargs) -> None:
+    """``op.execute(**kwargs)`` with the plan's kernel scratch allocated per call on the launch stream.
+
+    The cached plan's own workspace would be shared by overlapping same-signature calls; the
+    BF16 implementations take this buffer as their private ``_workspace``. Plans without
+    ``_scratch_nbytes`` (or with 0) allocate nothing and get ``_workspace=None``.
+    """
+    nbytes = getattr(op._implementation, "_scratch_nbytes", 0)
+    current_stream = kwargs.get("current_stream")
+    launch_stream = current_stream if current_stream is not None or framework == "torch" else default_stream(framework)
+    with wrapper_workspace(framework, nbytes, kwargs["a_tensor"].device, launch_stream) as workspace:
+        op.execute(_workspace=workspace, **kwargs)
 
 
 def wrapper_operand_meta(tensor):

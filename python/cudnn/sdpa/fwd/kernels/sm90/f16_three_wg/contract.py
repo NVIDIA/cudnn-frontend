@@ -13,13 +13,11 @@ LEGACY_ROW = "sdpa_fwd_prefill_sm90"
 
 
 def in_domain(facts):
-    # All existing 64 x 64 tile graphs, including bounded head envelopes.
-    # Native nonpaged D64 keeps its separate body and feature bounds.
     return (
         facts.device_cc == (9, 0)
-        and ((facts.d_qk, facts.d_v) != (64, 64) or facts.has_paged_kv)
         and not (facts.invalid or facts.is_backward or facts.is_fp8 or facts.is_mxfp8)
         and facts.dtype in (data_type.HALF, data_type.BFLOAT16)
+        and ((facts.d_qk, facts.d_v) != (64, 64) or facts.has_paged_kv or facts.has_sink or facts.window_left is not None)
     )
 
 
@@ -72,7 +70,15 @@ class Geometry:
 
 def mismatch(facts, knobs):
     if not in_domain(facts):
-        return "requires SM90 FP16/BF16 outside the native nonpaged D64 domain"
+        return "requires SM90 FP16/BF16 forward and paged KV, a sink or a window at exact D64"
+    if (facts.d_qk, facts.d_v) == (64, 64):
+        from cudnn.sdpa.fwd.placement import DECODE_SHAPED_MAX_S_Q
+
+        # Unpacked, unsplit paged D64 also serves prefill.
+        tuned = knobs is not None and (knobs.pack_gqa or (knobs.split_kv or 1) > 1)
+        if not facts.has_paged_kv or (tuned and not facts.thd):
+            if facts.thd or facts.has_bias or not (facts.h_q > facts.h_kv and 0 < facts.s_q <= min(DECODE_SHAPED_MAX_S_Q, facts.s_kv)):
+                return "D64 three-WG decode requires short dense GQA queries within the KV length and no bias"
     if knobs is not None:
         if knobs.tile_m not in (None, 64) or knobs.tile_n not in (None, 64):
             return "SM90 sdpa_fwd_sm90_f16_three_wg requires TILE_M=TILE_N=64"

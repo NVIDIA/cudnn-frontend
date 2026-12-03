@@ -30,8 +30,11 @@ IDS = [
 ]
 
 
-def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
+def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap_ab"):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    if torch.cuda.get_device_capability() != (10, 0) and max(d, dv) > 64:
+        pytest.skip("paged swap-AB above D64 is SM100-only")
 
     rng = torch.Generator().manual_seed(83519)
     page, blocks, pool = 16, 33, 47
@@ -131,12 +134,19 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
                 cga=1,
                 split_kv=split,
                 pack_gqa=True,
-                swap_ab=1 if max(d, dv) <= 64 else None,
+                swap_ab=1 if body == "swap_ab" and max(d, dv) <= 64 else None,
             )
+            if body != "swap_ab":
+                # The fixed implementation record the graph engine binds before support: it owns the packing contract.
+                from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_dual_kv.contract import Geometry as DualKv
+                from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_multi_q.contract import Geometry as MultiQ
+
+                api._selected_kernel = DualKv() if body == "dual_kv" else MultiQ(d_flavor=d, cga=1)
             api.check_support()
             api.compile()
-            assert api._k_mod.__file__.endswith("sm100/d128_fp8_swap_ab/kernel.py")
-            assert api._k_mod.STAGES == 5 and api._k_mod.COLS == 8
+            assert api._k_mod.__file__.endswith(f"sm100/d128_fp8_{body}/kernel.py")
+            if body == "swap_ab":
+                assert api._k_mod.STAGES == 5 and api._k_mod.COLS == 8
             assert api._amax_folded_out == (not amax)
             plans[b] = api
         api = plans[b]
@@ -203,6 +213,27 @@ def test_replay_batch(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
     target = assert_replays(lambda: run([0]), repeats=4)
     names = [name for name in target if name != "amax"]
     for order in ([1, 0, 2], [2, 1, 0], [0, 1, 0, 2, 3], [4, 0, 3], [1] * 256 + [0] + [2] * 256):
+        actual = snapshot(run(order))
+        for row, sequence in enumerate(order):
+            if sequence == 0:
+                assert_bitwise({name: actual[name][row : row + 1] for name in names}, {name: target[name] for name in names}, f"batch row {row}")
+    run([0, 1, 2, 3, 4], capture=True)
+
+
+@pytest.mark.parametrize(
+    "body,dtype,out_dtype,sq,h,d,split",
+    [
+        ("dual_kv", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 128, 4),
+        ("multi_q", torch.float8_e5m2, torch.float8_e4m3fn, 8, 10, 64, 1),
+    ],
+    ids=["dual_kv-g6-q4-split4", "multi_q-d64-g10-q8"],
+)
+def test_whole_group_replay_batch(body, dtype, out_dtype, sq, h, d, split):
+    """Groups that do not divide the 128-row tile pack whole; the dead tail rows leave every live row's bytes unchanged."""
+    run, _, _, _, _ = _runner(dtype, out_dtype, sq, h, d, d, split, True, True, False, body=body)
+    target = assert_replays(lambda: run([0]), repeats=4)
+    names = [name for name in target if name != "amax"]
+    for order in ([1, 0, 2], [0, 1, 0, 2, 3], [1] * 256 + [0] + [2] * 256):
         actual = snapshot(run(order))
         for row, sequence in enumerate(order):
             if sequence == 0:

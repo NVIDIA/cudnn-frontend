@@ -78,7 +78,8 @@ def facts_of_roles(pack, indices: List[int]) -> List[BufferFacts]:
     return pack.native._facts_as(indices, BufferFacts, _DTYPE_BY_CODE)
 
 
-_QUANT_ROLES = ("descale_q", "descale_k", "descale_v", "scale_o", "amax_o")
+# Order matches the native binders' role enum. Per-tensor FP8 scales O by scale_s * descale_s; an unbound S scale is 1.
+_QUANT_ROLES = ("descale_q", "descale_k", "descale_v", "scale_o", "amax_o", "descale_s", "scale_s")
 _QUANT_SLOTS = frozenset(name + "_ptr" for name in _QUANT_ROLES)
 _NATIVE_MX_ROLES = _QUANT_ROLES + ("sf_q", "sf_k", "sf_v")
 _NATIVE_BLOCK_ROLES = _NATIVE_MX_ROLES + ("sf_o",)
@@ -127,6 +128,12 @@ def _native_quant_roles(quant):
     if quant.block_output is not None:
         return _NATIVE_BLOCK_ROLES
     return _NATIVE_MX_ROLES if quant.sf_sizes else _QUANT_ROLES
+
+
+def _require_s_scale_roles(quant, binder):
+    # An older extension lacks the two S roles, so every later quantized role index would be off by two.
+    if quant is not None and not getattr(binder, "supports_fp8_s_scales", False):
+        raise NotImplementedError("prepared FP8 requires rebuilding the native extension (Scale_S / Descale_S roles)")
 
 
 def _quant_roles(quant):
@@ -486,8 +493,11 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
         and not getattr(_pybind_module._SdpaThdBinder, "supports_nonpaged_d64_packed_split", False)
     ):
         raise NotImplementedError("nonpaged D64 THD split requires rebuilding the native extension")
+    if s.split_workspace is not None and s.cga_tile_m == 64 and not getattr(_pybind_module._SdpaThdBinder, "supports_sm90_paged_packed_split", False):
+        raise NotImplementedError("SM90 paged THD split requires rebuilding the native extension")
     if s.quant is not None and s.paged and not getattr(_pybind_module._SdpaThdBinder, "supports_paged_fp8_physical_origins", False):
         raise NotImplementedError("paged FP8 THD requires rebuilding the native extension")
+    _require_s_scale_roles(s.quant, _pybind_module._SdpaThdBinder)
     s.native = _pybind_module._SdpaThdBinder(s)
     return s
 
@@ -499,13 +509,13 @@ class ThdSplitWorkspace(NamedTuple):
     off_lse: int
 
 
-def thd_split_workspace(base_bytes: int, splits: int, capacity: int, heads: int, d_v: int):
-    """Fixed caller-owned partial regions shared by graph and standalone plans."""
+def thd_split_workspace(base_bytes: int, splits: int, capacity: int, heads: int, d_v: int, stats_slabs: int = 1):
+    """Fixed caller-owned partial regions shared by graph and standalone plans; ``stats_slabs`` Stats planes per split."""
     if capacity <= 0 or capacity > _I32_MAX or splits <= 1:
         raise ValueError("packed split requires positive Int32 capacity and split_kv > 1")
     off_o = (base_bytes + 255) // 256 * 256
     off_lse = off_o + splits * capacity * heads * d_v * 4
-    scratch_bytes = (off_lse + splits * capacity * heads * 4 + 255) // 256 * 256
+    scratch_bytes = (off_lse + stats_slabs * splits * capacity * heads * 4 + 255) // 256 * 256
     return ThdSplitWorkspace(splits, capacity, off_o, off_lse), scratch_bytes
 
 
@@ -783,6 +793,7 @@ class DenseLaunchSpec:
         "gate_expect",
         "split",
         "fp32_partial",
+        "bi_split",
         "fused_split",
         "combine",
         # The split sink combine takes the per-batch Q lengths (int32 (B,)) after the sink pointer: a plan with a split sink AND the dense padded-Q
@@ -892,6 +903,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.split = int(api.split_kv)
     s.fused_split = bool(getattr(api, "_cluster_combine", False))
     s.fp32_partial = bool(api._fp32_partial_split()) if s.split > 1 else False
+    # A batch-invariant split types the O port FP32 itself and doubles the Stats region (the native binder's bi_split).
+    s.bi_split = bool(getattr(api, "_bi_split", lambda: False)())
     s.expect = {n: str(getattr(api, f"{n}_desc").dtype).split(".")[-1] for n in ("q", "k", "v", "o")}
     if s.split > 1:  # the main kernel writes the split-major partial slabs, in the partial dtype
         s.expect["o"] = str(api._partial_torch_dtype()).split(".")[-1]
@@ -979,7 +992,22 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
             )
 
         owner = fn = None
-        if not s.fused_split:
+        if getattr(api, "batch_invariant", False):
+            # The batch-invariant class's ordered fixup, on the dense combine's positional frame.
+            from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
+
+            owner = bi_fixup.compile_ptr(
+                dtype_o=api._combine_dtype_tag(),
+                d_v=s.d_v,
+                has_lse=api.lse_desc is not None,
+                stats_log2=bool(api.stats_log2),
+                has_sink=bool(s.has_sink),
+                has_q_lens=s.combine_q_lens,
+            )
+            fn = positional_entry(owner)
+            if fn is None:
+                raise NotImplementedError("the batch-invariant fixup artifact exposes no positional tvm-ffi entry")
+        elif not s.fused_split:
             # The combine kernel's FORM (a plan-time specialization: the declared B / H_q / S_q, the split and the plan's device,
             # never a runtime value; _split_combine_decode_grid states the rule and reads the device the adapter recorded).
             decode_grid = _split_combine_decode_grid(api, s.b, s.qh, s.s_q_max, s.split)
@@ -1094,6 +1122,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
 
     if s.claim_counter and not getattr(_pybind_module._SdpaDenseBinder, "supports_claim_counter", False):
         raise NotImplementedError(f"{km.__name__}: this extension's native dense binder has no work-item claim counter role")
+    _require_s_scale_roles(s.quant, _pybind_module._SdpaDenseBinder)
     s.native = _pybind_module._SdpaDenseBinder(s)
     return s
 
