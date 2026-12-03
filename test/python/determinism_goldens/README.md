@@ -11166,6 +11166,29 @@ MXFP8 suites for the bodies now admitted there: the FP8 D64 / window accumulatio
 and D192/V128. Their D256 cases skip on cc 10.7, where `sdpa_bwd_sm107_mxfp8` serves D256. These are tested-configuration
 results; general batch invariance is not claimed.
 
+## Deterministic per-tensor FP8 D64 pair, with and without a sliding window — 2026-12-02 (PT)
+
+`sdpa_bwd_sm100_d128_fp8_pair` (20622) now serves every deterministic request of the D64 / D128 FP8 row, D64 and the D64
+sliding window included. The pair writes E4M3 dV at D_V 64 through the 64-byte swizzle that dK already used at D_QK 64.
+`test_sdpa_bwd_fp8_sm100.py` adds:
+- `test_deterministic_pair`: D64 with a window (MHA, and GQA at an off-tile length) and unwindowed D64, with E4M3 and BF16
+  gradients: the FP8 oracle and three launches with identical gradient and amax bytes;
+- `test_deterministic_pair_replay_batch_and_golden[d64-window-*]`: the shared quantized check at D64 with a left window of
+  9 keys, covering singleton-versus-batch bytes, reordered and duplicated batches including 129 sequences, replays,
+  changed-input CUDA Graph capture, input preservation and a golden.
+
+Each lane recorded into a new directory, then passed again in a separate process with `CUDNN_DETERMINISM_GOLDENS`
+pointing at it. Only the D64 files were added. The D128 records of the same run are byte-identical to the committed ones.
+
+| GPU | Runtime key | Recorded and re-checked |
+| --- | --- | --- |
+| cc 10.7, 208 SMs | `2916acaa3402817b` | 3 (E4M3, FP16, BF16 gradients) |
+| B200 (cc 10.0) | `c8aefc970ef3af15` | 3 |
+| B300 (cc 10.3) | `98a778ce33bb9402` | 3 |
+
+All lanes ran torch 2.14.1+cu130, CuTe DSL 4.8.0 and cuDNN 9.30.0. The SM100 FP8 and MXFP8 suites at L0 and L1 also
+passed on each lane. These are tested-configuration results; general batch invariance is not claimed.
+
 ### Canonical grouped GLU with internal 128-row pairing — SM100, 2026-12-02 UTC
 
 Qualification of the Blackwell `gate_then_up` implementation on top of

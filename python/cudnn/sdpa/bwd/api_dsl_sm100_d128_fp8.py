@@ -9,6 +9,7 @@ import torch
 
 from cudnn.sdpa.bwd.api_dsl import SdpaBwdDsl
 from .d128_contract import ACCUMULATION, select_implementation, validate_dense_bounds, workspace_layout
+from .kernels.sm100.quantized_contract import d128_fp8_on_pair
 
 FP8_AMAX = ("amax_dQ", "amax_dK", "amax_dV", "amax_dP")
 _GRAD_DTYPES = (torch.float8_e4m3fn, torch.bfloat16, torch.float16)
@@ -131,7 +132,6 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         bk, hk, sk, dk = self.k_desc.shape
         require(d == dk and d in (64, 128), "D_QK and D_V must equal 64 or 128")
         require(self.window_size_left is None or d == 64, "a sliding window is served at d64 only")
-        require(not self.deterministic or (d == 128 and self.window_size_left is None), "deterministic reductions are served by the unwindowed D128 pair only")
         require(b == bk, "Q and KV require equal batch counts")
         require(h >= hk and h % hk == 0, "H_q must be a positive multiple of H_kv")
         try:
@@ -143,7 +143,10 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         self.grad_dtype = self.dq_desc.dtype
         require(self.grad_dtype in _GRAD_DTYPES, f"dQ/dK/dV dtype {self.grad_dtype} not in {_GRAD_DTYPES}")
         require(self.dk_desc.dtype == self.grad_dtype and self.dv_desc.dtype == self.grad_dtype, "dQ/dK/dV must share one dtype")
-        require(not (h > hk and d == 64 and self.grad_dtype == torch.float16), "FP16 gradients are not served on the grouped d64 route")
+        require(
+            not (h > hk and d == 64 and self.grad_dtype == torch.float16) or d128_fp8_on_pair(d, self.window_size_left, self.deterministic),
+            "FP16 gradients are not served on the grouped d64 route",
+        )
         for role in ROLES[:9]:
             desc = getattr(self, role + "_desc")
             if role == "stats":
@@ -176,7 +179,7 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
 
     def scratch_workspace_bytes(self):
         self._ensure_support_checked()
-        if self.window_size_left is None and self.head_dim_qk == 128:
+        if d128_fp8_on_pair(self.head_dim_qk, self.window_size_left, self.deterministic):
             from .kernels.sm100.prepared_d192_fp8_host import workspace_layout as pair_workspace_layout
 
             return pair_workspace_layout(self.batch_size, self.h_q, self.s_q_max)[1]

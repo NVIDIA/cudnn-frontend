@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """``sdpa_bwd_sm100_d128_fp8``: dense D64 / D128 per-tensor FP8 backward on SM100 / SM103 / SM107."""
 
+import functools
 import math
 
 import cudnn
@@ -106,10 +107,18 @@ def test_deterministic_request_takes_the_pair(monkeypatch, cc):
     from cudnn.sdpa import graph_analyzer
     from cudnn.sdpa.bwd.kernels.sm100 import quantized_contract
 
-    for kw in (dict(), dict(hkv=1), dict(causal=False, grad_dtypes=(cudnn.data_type.BFLOAT16,) * 3)):
+    for kw in (
+        dict(),
+        dict(hkv=1),
+        dict(causal=False, grad_dtypes=(cudnn.data_type.BFLOAT16,) * 3),
+        dict(d=64),
+        dict(d=64, hkv=2, left_bound=127),
+        dict(d=64, hkv=1, grad_dtypes=(cudnn.data_type.HALF,) * 3),
+    ):
         assert _mismatch(monkeypatch, cc=cc, deterministic=True, **kw) is None, kw
-    facts = _rubin._build_graph(d=_D, deterministic=True)._facts_for(graph_analyzer.analyze)
-    assert quantized_contract.select_d128_fp8(facts) == quantized_contract.D128_FP8_PAIR
+    for kw in (dict(d=_D), dict(d=64), dict(d=64, left_bound=127)):
+        facts = _rubin._build_graph(deterministic=True, **kw)._facts_for(graph_analyzer.analyze)
+        assert quantized_contract.select_d128_fp8(facts) == quantized_contract.D128_FP8_PAIR, kw
 
 
 @pytest.mark.parametrize(
@@ -120,12 +129,10 @@ def test_deterministic_request_takes_the_pair(monkeypatch, cc):
         (dict(cc=(12, 0)), "requires SM100"),
         (dict(hkv=3), "GQA"),
         (dict(left_bound=64), "sliding window at d64 only"),
-        (dict(deterministic=True, d=64), "deterministic"),
-        (dict(deterministic=True, d=64, left_bound=127), "deterministic"),
         (dict(bottom_right=True), "bottom-right"),
         (dict(d=64, hkv=1, grad_dtypes=(cudnn.data_type.HALF,) * 3), "FP16 gradients"),
     ],
-    ids=["d256", "sm110", "sm120", "gqa", "window", "deterministic-d64", "deterministic-d64-window", "bottom-right", "fp16-grouped-d64"],
+    ids=["d256", "sm110", "sm120", "gqa", "window", "bottom-right", "fp16-grouped-d64"],
 )
 def test_row_declines(monkeypatch, kw, needle):
     reason = _mismatch(monkeypatch, **kw)
@@ -262,11 +269,22 @@ def test_d64_sliding_window_gqa_ragged(sm100_row_d64):
 @requires_pair
 @pytest.mark.parametrize("grad_dtype", _GRAD_DTYPES, ids=["e4m3", "bf16"])
 @pytest.mark.parametrize(
-    "hq,hkv,causal,sq", [(4, 4, False, 640), (8, 2, True, 1000), (8, 1, False, 2100)], ids=["mha-dense", "gqa-causal-offtile", "mqa-wan-length"]
+    "d,left,hq,hkv,causal,sq",
+    [
+        (128, None, 4, 4, False, 640),
+        (128, None, 8, 2, True, 1000),
+        (128, None, 8, 1, False, 2100),
+        (64, 127, 4, 4, True, 640),
+        (64, 127, 8, 2, True, 1000),
+        (64, None, 4, 4, False, 640),
+    ],
+    ids=["mha-dense", "gqa-causal-offtile", "mqa-wan-length", "d64-window", "d64-window-gqa-offtile", "d64-dense"],
 )
-def test_deterministic_pair(sm100_row, hq, hkv, causal, sq, grad_dtype):
-    """A deterministic graph runs the pair: the oracle, then three launches with identical gradient and amax bytes."""
-    run = sm100_row._run_fp8(b=2, hq=hq, hkv=hkv, sq=sq, skv=sq, causal=causal, grad_dtype=grad_dtype, runs=3, deterministic=True).check()
+def test_deterministic_pair(sm100_row, monkeypatch, d, left, hq, hkv, causal, sq, grad_dtype):
+    """A deterministic graph runs the pair, D64 and windowed included: the oracle, then three launches with identical
+    gradient and amax bytes."""
+    monkeypatch.setattr(sm100_row, "_D", d)
+    run = sm100_row._run_fp8(b=2, hq=hq, hkv=hkv, sq=sq, skv=sq, causal=causal, left=left, grad_dtype=grad_dtype, runs=3, deterministic=True).check()
     for outs, amax in zip(run.outs[1:], run.amax[1:]):
         for name, value in run.outs[0].items():
             assert torch.equal(value.view(torch.uint8), outs[name].view(torch.uint8)), name
@@ -276,7 +294,12 @@ def test_deterministic_pair(sm100_row, hq, hkv, causal, sq, grad_dtype):
 
 @requires_pair
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float16, torch.bfloat16], ids=["e4m3", "fp16", "bf16"])
-def test_deterministic_pair_replay_batch_and_golden(sm100_row, monkeypatch, dtype):
-    """The shared quantized replay / batch-isolation / golden check, on the unwindowed D128 pair."""
-    monkeypatch.setattr(sm100_row, "_REPLAY_LEFT", None, raising=False)
+@pytest.mark.parametrize("d", [128, 64], ids=["d128", "d64-window"])
+def test_deterministic_pair_replay_batch_and_golden(sm100_row, monkeypatch, d, dtype):
+    """The shared quantized replay / batch-isolation / golden check on the pair: unwindowed at D128, windowed at D64. Its
+    oracle run is deterministic too, since a D64 graph reaches the pair only by that request."""
+    monkeypatch.setattr(sm100_row, "_D", d)
+    monkeypatch.setattr(sm100_row, "_run_fp8", functools.partial(sm100_row._run_fp8, deterministic=True))
+    if d == 128:
+        monkeypatch.setattr(sm100_row, "_REPLAY_LEFT", None, raising=False)
     d512_fp8_bwd_checks.test_replay_batch_and_golden(sm100_row, dtype)
