@@ -391,11 +391,10 @@ class SdpaGraphFacts:
     descale_k_t: Any = None
     descale_v_t: Any = None
     scale_o_t: Any = None
-    # cuDNN's Scale_S/Descale_S: they quantize P, the softmax OUTPUT. The FROST
-    # per-tensor FP8 and MXFP8 rows never read them: each kernel casts P with its
-    # own fixed power-of-two bias (P_CAST_LOG2_SCALE) and cancels it exactly, which
-    # equals the graph for the reciprocal pair the docs prescribe. A non-reciprocal
-    # pair is device data, so it is not detected at plan time.
+    # cuDNN's Scale_S/Descale_S: they quantize P, the softmax OUTPUT, so O carries
+    # their product. The FROST per-tensor FP8 rows scale O by scale_s * descale_s on
+    # device; P keeps each kernel's own power-of-two cast bias (P_CAST_LOG2_SCALE),
+    # which cancels exactly. MXFP8 graphs have no S scales.
     descale_s_t: Any = None
     scale_s_t: Any = None
     amax_s_t: Any = None

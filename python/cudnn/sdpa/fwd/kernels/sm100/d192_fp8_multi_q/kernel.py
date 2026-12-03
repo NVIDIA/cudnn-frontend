@@ -47,7 +47,8 @@ from cutlass._mlir.dialects import arith
 import cutlass
 from cutlass.experimental import primitives as prims
 import cutlass.cute as cute
-from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
+from cudnn.sdpa.fwd.kernels._quantized import _descale_qk_negate_bit, _initialize_split_amax, _scale_or_one, _s_gain
 import cuda.bindings.driver as _cuda_driver  # noqa: F401  (cute.compile pulls cuda)
 
 from dataclasses import dataclass
@@ -260,6 +261,11 @@ else:
         f"(expected 0=E4M3 or 1=E5M2; use the DSL backend with --bf16/--fp16 "
         f"for the f16 kernel, or extend this dispatch for new fp8 variants)"
     )
+
+# E4M3 P is cast as P * 2**P_CAST_LOG2_SCALE (config_common.E4M3_P_CAST_LOG2_SCALE) so a long row's
+# small probabilities stay above the subnormal floor. The bias rides the exp2 argument: total_sum
+# (and the sink seed) carry the same factor, O_acc / total_sum cancels it, and the LSE subtracts it.
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 0.0
 
 _P_FP8_TAG = "e4m3" if CFG.DTYPE_QKV == 0 else "e5m2"
 
@@ -759,6 +765,8 @@ def _kernel(
     thd_origins: Optional[cute.Tensor] = None,
     block_table_tensor: Optional[cute.Tensor] = None,
     block_table_v_tensor: Optional[cute.Tensor] = None,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
 ) -> None:
 
     if cutlass.const_expr(CFG.SPLIT_KV > 1):
@@ -941,7 +949,7 @@ def _kernel(
     if cutlass.const_expr(not _ROLE_LOCAL_E4_SCALES):
         _pre_dsc_q = cutlass.Float32(cutlass.make_array_view(descale_q_t)[0])
         _pre_dsc_k = cutlass.Float32(cutlass.make_array_view(descale_k_t)[0])
-        _pre_dsc_v = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0])
+        _pre_dsc_v = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0]) * _s_gain(scale_s_t, descale_s_t)
         _pre_scl_o = _scale_or_one(scale_o_t)
         scale_softmax_log2 = cute.math.abs(scale_softmax_log2 * _pre_dsc_q * _pre_dsc_k)
         o_scale_fused = o_scale_fused * _pre_dsc_v * _pre_scl_o
@@ -1017,7 +1025,7 @@ def _kernel(
     elif warp_idx >= CFG.CORR_WARP_BASE and warp_idx < CFG.CORR_WARP_BASE + CFG.CORRECTION_WARPS:
         nvvm.setmaxregister(CFG.CORRECTION_REGS, nvvm.SetMaxRegisterAction.DECREASE)
         if cutlass.const_expr(_ROLE_LOCAL_E4_SCALES):
-            _corr_dsc_v = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0])
+            _corr_dsc_v = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0]) * _s_gain(scale_s_t, descale_s_t)
             _corr_scl_o = _scale_or_one(scale_o_t)
             o_scale_corr = o_scale_fused * _corr_dsc_v * _corr_scl_o
         else:
@@ -2243,7 +2251,7 @@ def _softmax_kv_body(
 
     # Manual unroll — tracer intercepts range_constexpr in ways that break
     # slice.indices() inside RegTile[]; N_CHUNKS ∈ {1,2} so explicit is cleaner.
-    reg_S = reg_S * scale_log2 - new_total_max
+    reg_S = reg_S * scale_log2 - (new_total_max - cutlass.Float32(P_CAST_LOG2_SCALE))
 
     chunk_S_0 = reg_S[0:CHUNK].vec
     chunk_P_0 = _exp2_chunk0_mask_aware(chunk_S_0, apply_mask)
@@ -2476,7 +2484,7 @@ def _softmax_warp_group(
                 arith.select(
                     sink_is_neg_inf.ir_value(),
                     cutlass.Float32(0.0).ir_value(),
-                    cutlass.Float32(1.0).ir_value(),
+                    cutlass.Float32(2.0**P_CAST_LOG2_SCALE).ir_value(),
                 )
             )
             total_sum = cutlass.Vector.from_elements(
@@ -2783,12 +2791,12 @@ def _correction_warp_group(
                 sink_logit = cutlass.Float32(sinks_arr[row_head_idx])
                 sink_log2 = sink_logit * cutlass.Float32(1.4426950408889634)
                 use_sink_lse = row_dead | (sink_log2 == cutlass.Float32(float("inf")))
-                lse_val = total_max_nat + cute.math.log(total_sum, fastmath=True)
+                lse_val = total_max_nat + cute.math.log(total_sum, fastmath=True) - cutlass.Float32(P_CAST_LOG2_SCALE) * LN2
                 lse_val = cutlass.Float32(arith.select(use_sink_lse.ir_value(), sink_logit.ir_value(), lse_val.ir_value()))
                 beta = cute.arch.rcp_approx(cute.math.max(total_sum, cutlass.Float32(1e-30)))
                 inv_sum = o_scale_fused * beta
             else:
-                lse_val = total_max_nat + cute.math.log(total_sum, fastmath=True)
+                lse_val = total_max_nat + cute.math.log(total_sum, fastmath=True) - cutlass.Float32(P_CAST_LOG2_SCALE) * LN2
                 # Safe inverse: avoid div by 0 on fully-masked rows.
                 beta = cute.arch.rcp_approx(cute.math.max(total_sum, cutlass.Float32(1e-30)))
                 beta = cutlass.Float32(
@@ -3075,6 +3083,8 @@ def _host(
     thd_kv_lens_tensor: Optional[cute.Tensor] = None,
     thd_lens_form: Optional[cutlass.Int32] = None,
     o_partial_f32: Optional[cute.Tensor] = None,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
     stream: _cuda_driver.CUstream = None,
     prepared: cutlass.Constexpr[bool] = False,
     thd_origin_ptrs=None,
@@ -3257,6 +3267,8 @@ def _host(
         block_table_v_tensor=block_table_v_tensor,
         k_rank4=k_rank4,
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+        descale_s_t=descale_s_t,
+        scale_s_t=scale_s_t,
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
