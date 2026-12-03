@@ -140,6 +140,8 @@ from cudnn.frost.tile_dsl.barrier import (
     advance,
     wait,
 )
+from cudnn.frost.tile_dsl.barrier import PipelineState as _PipelineState, wait as _mb_wait
+from cudnn.sdpa.fwd.kernels.sm100.split_combine import G_LEAN_SMALL as _FOLD_MAX_SPLITS, lean_fold_quad, lean_fold_stats
 from cudnn.frost.tile_dsl.scheduler import (
     Sched,
     scheduler_warp_loop,
@@ -424,6 +426,10 @@ def _kernel(
     # The final O under DIRECT_O (None-specialized otherwise): the correction warps store the half output straight from TMEM.
     o_direct: Optional[cute.Tensor] = None,
     thd_origins: Optional[cute.Tensor] = None,
+    # In-launch reduction (compile(cluster_combine=True)): the caller's final O [B, S_q, H_q, d_v] and Stats [B, H_q, S_q]; the partial
+    # slabs stay on o_partial_f32 / lse_tensor.  None (None-specialized) is the two-launch form, whose traced code is unchanged.
+    final_o_tensor: Optional[cute.Tensor] = None,
+    final_lse_tensor: Optional[cute.Tensor] = None,
 ) -> None:
     if cutlass.const_expr(PARAMS.thd_batch_one):
         # Fold the generic batch scan and split-index quotient/remainder.
@@ -435,6 +441,10 @@ def _kernel(
     bidx = cute.arch.block_idx()[0]
     bidy = cute.arch.block_idx()[1]
     bidz = cute.arch.block_idx()[2]
+    if cutlass.const_expr(final_o_tensor is not None):
+        # One unit's chunks are one thread-block cluster, so the launch puts the split on the fast index of z (batch * SPLIT_KV + split);
+        # the decoders read the split-major order (batch + split * B).
+        bidz = (bidz % cutlass.Int32(SPLIT_KV)) * n_batch + bidz // cutlass.Int32(SPLIT_KV)
 
     if cutlass.const_expr(CFG.THD_VARLEN and (SPLIT_KV > 1 or thd_origins is not None)):
         # Physical maps have no initialized sentinel for dead initial units.
@@ -718,11 +728,96 @@ def _kernel(
                 CGA_SIZE,
                 CFG.CGA_M,
             )
+        elif cutlass.const_expr(final_o_tensor is not None):
+            _scheduler_end_of_work(sched)
         else:
             scheduler_warp_loop(sched, CFG.SCHEDULER_STAGES, is_cga_first_cta, CGA_SIZE)
 
+    if cutlass.const_expr(final_o_tensor is not None):
+        # In-launch reduction.  Every thread of every chunk reaches this point: the roles above cover all warps and none returns early
+        # (an empty KV range still publishes the identity partial).  The ordered cluster barrier publishes each chunk's global partial
+        # stores to its peers, so nothing below reads a slab cell before the chunk that owns it stored it in THIS launch.
+        nvvm.barrier_cluster_arrive_aligned()
+        nvvm.barrier_cluster_wait_aligned()
+        if warp_idx < CFG.MMA_WARP_ID:
+            _cluster_fold(
+                o_partial_f32,
+                lse_tensor,
+                final_o_tensor,
+                final_lse_tensor,
+                bidx,
+                bidy,
+                bidz,
+                cta_in_pair,
+                n_q_supers,
+                n_qh,
+                n_batch,
+                seq_kv_lens_tensor,
+                qh_per_kh,
+                seqlen_q,
+                seqlen_kv,
+                tidx,
+            )
+
 
 _kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+
+# The in-launch reduction runs on the softmax and correction warpgroups (their register budgets hold the fold); the service warps only
+# pass the cluster barrier.
+_FOLD_THREADS = CFG.MMA_WARP_ID * 32
+
+
+@cute.jit
+def _scheduler_end_of_work(sched):
+    """The in-launch reduction's scheduler: each CTA runs its one grid unit, so the warp publishes the end of work once.  A try_cancel
+    would hand this CTA a unit of another cluster, whose peers then never reach its cluster barrier."""
+    state = _PipelineState.start()
+    _mb_wait(sched.mb_read_tile_id.subview(state.idx), state.phase)
+    if nvvm.elect_sync():
+        tile = cute.make_tensor(
+            cute.make_ptr(
+                cutlass.Int32,
+                sched.tile_id_smem.subview(state.idx * cutlass.Int32(8)).data_ptr().toint(cutlass.Int32),
+                cutlass.AddressSpace.smem,
+                assumed_align=16,
+            ),
+            cute.make_layout(4),
+        )
+        for w in cutlass.range_constexpr(4):
+            tile[w] = cutlass.Int32(0)
+        nvvm.mbarrier_arrive(sched.mb_scheduler.subview(state.idx))
+    nvvm.bar_warp_sync(cute.arch.FULL_MASK)
+
+
+@cute.jit
+def _cluster_fold(
+    o_partial, lse_partial, final_o, final_lse, bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_q, seqlen_kv, tidx
+):
+    """Fold this unit's live (row, four-column) groups over the cluster's SPLIT_KV x _FOLD_THREADS threads with the separate pass's
+    lean sequence (split_combine.lean_fold_quad): thread t of chunk s owns the groups s * _FOLD_THREADS + t + k * SPLIT_KV *
+    _FOLD_THREADS, so every final element has one writer and the reduction order is the split index."""
+    q_super_idx, head_idx, batch_idx, split_idx = _decode_initial_split(
+        bidx, bidy, bidz, cta_in_pair, n_q_supers, n_qh, n_batch, seq_kv_lens_t, qh_per_kh, seqlen_kv
+    )
+    fold_quads = cutlass.const_expr(final_o.shape[3]) // 4
+    fold_threads = SPLIT_KV * _FOLD_THREADS
+    tok0 = q_super_idx * cutlass.Int32(TOKENS_PER_TILE)
+    live_tok = cute.math.max(cute.math.min(seqlen_q - tok0, cutlass.Int32(TOKENS_PER_TILE)), cutlass.Int32(0))
+    live_items = live_tok * cutlass.Int32(HEADS_PER_TILE * fold_quads)
+    me = split_idx * cutlass.Int32(_FOLD_THREADS) + tidx
+    if cutlass.const_expr(final_lse is not None):
+        final_lse_arr = cutlass.make_array_view(final_lse)
+    for item in cutlass.range((live_items + cutlass.Int32(fold_threads - 1)) // cutlass.Int32(fold_threads), unroll=1):
+        flat = me + item * cutlass.Int32(fold_threads)
+        if flat < live_items:
+            row = flat // cutlass.Int32(fold_quads)
+            d0 = (flat % cutlass.Int32(fold_quads)) * cutlass.Int32(4)
+            tok = tok0 + row // cutlass.Int32(HEADS_PER_TILE)
+            head = head_idx * cutlass.Int32(HEADS_PER_TILE) + row % cutlass.Int32(HEADS_PER_TILE)
+            dead, den, m_safe = lean_fold_quad(o_partial, lse_partial, final_o, n_batch, SPLIT_KV, batch_idx, tok, head, d0)
+            if cutlass.const_expr(final_lse is not None):
+                if d0 == cutlass.Int32(0):
+                    final_lse_arr[batch_idx, head, tok] = lean_fold_stats(dead, den, m_safe)
 
 
 # === TMA-LDG warp ===
@@ -2721,6 +2816,8 @@ def _launch(
     ragged_q_i64: cutlass.Constexpr[bool],
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
+    final_o_tensor: Optional[cute.Tensor] = None,
+    final_lse_tensor: Optional[cute.Tensor] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """TMA construction and launch for the explicit pointer host entry."""
@@ -2872,10 +2969,13 @@ def _launch(
         ragged_q_i64,
         o_tensor if cutlass.const_expr(DIRECT_O) else None,
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+        final_o_tensor=final_o_tensor,
+        final_lse_tensor=final_lse_tensor,
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
-        cluster=(1, 1, 1),
+        # The in-launch reduction launches a unit's split chunks (consecutive z) as one thread-block cluster.
+        cluster=(1, 1, SPLIT_KV) if cutlass.const_expr(final_o_tensor is not None) else (1, 1, 1),
         stream=stream,
     )
 
@@ -2917,6 +3017,10 @@ def _host(
     ragged_q_i64: cutlass.Constexpr[bool],
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
+    final_o_ptr: Optional[cute.Pointer] = None,
+    final_lse_ptr: Optional[cute.Pointer] = None,
+    final_o_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """Bind the shared explicit SDPA ABI and launch the existing decode kernel.
@@ -2980,6 +3084,15 @@ def _host(
         # the row coordinate is the batch's ragged offset (TMA-LDG warp).
         q_tensor = _bshd_view(q_ptr, 1, problem_size[5], problem_size[1], d_qk, q_strides, True)
 
+    # In-launch reduction: the caller's final O / Stats in their own strides (the partial slabs stay on o_ptr / lse_ptr).
+    final_o_tensor = None
+    final_lse_tensor = None
+    if cutlass.const_expr(final_o_ptr is not None):
+        B, QH, _KH, SQ, _SKV, _ = problem_size
+        final_o_tensor = cute.make_tensor(final_o_ptr, cute.make_layout((B, SQ, QH, d_v), stride=(*final_o_strides, 1)))
+        if cutlass.const_expr(final_lse_ptr is not None):
+            final_lse_tensor = cute.make_tensor(final_lse_ptr, cute.make_layout((B, QH, SQ), stride=final_lse_strides))
+
     _launch(
         q_tensor,
         k_tensor,
@@ -3005,6 +3118,8 @@ def _host(
         ragged_q_i64,
         thd_origin_ptrs,
         thd_origin_specs,
+        final_o_tensor,
+        final_lse_tensor,
         stream,
     )
 
@@ -3043,6 +3158,35 @@ def compile_thd_split(*, has_lse: bool = True, lse_kind: str = "head", paged_hnd
     )
 
 
+# The in-launch reduction of this body is the plan's CLUSTER_K_REDUCE knob: an adapter never turns it on by itself.
+CLUSTER_COMBINE_BY_KNOB = True
+
+
+def cluster_combine_supported(d_qk: int, d_v: int) -> bool:
+    """Whether THIS rendering has the in-launch reduction: 2 .. 8 chunks (one portable thread-block cluster, the lean group of the
+    separate pass), the D128 tile on the natural grid (a CTA runs exactly its one unit), dense or paged non-THD queries without the
+    ragged-Q leg, O in the Q/K/V half type, d_v a multiple of 4, and neither fold the separate pass carries instead (a sink, base-2
+    Stats).  A split rendering's own Stats are natural-log whatever the graph asks, so a base-2 request is declined by the caller's
+    contract (``contract.cluster_reduce_decline``) before compile()."""
+    return bool(
+        2 <= SPLIT_KV <= _FOLD_MAX_SPLITS
+        and CFG.TILE_K == 128
+        and CFG.TILE_O == 128
+        and not QUAD
+        and CFG.CTA_MMA == 1
+        and CFG.TILES_Q == 1
+        and CFG.SCHEDULER_POLICY == SCHED_NATURAL
+        and not CFG.THD_VARLEN
+        and not RAGGED_Q
+        and not MIXED_FP8_KV
+        and 0 < d_v <= CFG.TILE_O
+        and d_v % 4 == 0
+        and CFG.DTYPE_O == CFG.DTYPE_QKV
+        and not CFG.HAS_SINK
+        and not CFG.STATS_LOG2
+    )
+
+
 @lru_cache(maxsize=None)
 def compile(  # noqa: A001
     d_qk: int = CFG.TILE_K,
@@ -3052,11 +3196,16 @@ def compile(  # noqa: A001
     paged_hnd: bool = False,
     ragged_i64: bool = False,
     thd_origin_specs=None,
+    cluster_combine: bool = False,
+    has_final_lse: bool = True,
 ) -> Callable:
     """Compile the shared pointer ABI for dense/paged decode. Shapes and strides
     are runtime arguments; head-dim envelopes, Stats presence, pool layout and the
     ragged-Q offset width (``ragged_i64``: int64 offsets; int32 otherwise -- CFG.RAGGED_Q
-    only) are specializations. All stride fakes, including page tables, are Int64."""
+    only) are specializations. All stride fakes, including page tables, are Int64.
+    ``cluster_combine`` (appended; in the key) traces the in-launch reduction of the split partials: the host entry then takes the
+    final O / Stats pointers and strides after the partial slabs.  ``has_final_lse`` is read with it only: False compiles the final
+    Stats store out (a graph without a Stats output still reduces through the partial Stats)."""
     _cache_key = _template_key(globals(), locals(), "compile")
     if ragged_i64 and not RAGGED_Q:
         raise ValueError("ragged_i64 is a RAGGED_Q specialization")
@@ -3072,6 +3221,11 @@ def compile(  # noqa: A001
         raise ValueError(f"lse_kind must be one of {LSE_KINDS}; got {lse_kind!r}")
     if paged_hnd and not PAGED_KV:
         raise ValueError("paged_hnd is a paged-KV specialization")
+    if cluster_combine and (not cluster_combine_supported(d_qk, d_v) or not has_lse or thd_origin_specs is not None):
+        raise ValueError(
+            f"cluster_combine needs 2 .. {_FOLD_MAX_SPLITS} KV chunks on the D128 tile's natural grid with partial Stats, O in the Q/K/V type, "
+            "and no THD, ragged queries, sink or base-2 Stats"
+        )
     if thd_origin_specs is not None:
         supported_origins = (PAGED_KV and CFG.TILE_K == CFG.TILE_O == 64) or (not PAGED_KV and CFG.TILE_K == 192 and CFG.TILE_O == 128)
         if not (CFG.THD_VARLEN and SPLIT_KV == 1 and supported_origins):
@@ -3130,4 +3284,9 @@ def compile(  # noqa: A001
             else None
         ),
         thd_origin_specs=thd_origin_specs,
+        final_o_ptr=P(STORAGE_DTYPE, 2) if cluster_combine else None,
+        final_lse_ptr=P(cutlass.Float32, 4) if cluster_combine and has_final_lse else None,
+        # The stride slots stay typed whatever the form: the binders fill them on every frame.
+        final_o_strides=i64_3,
+        final_lse_strides=i64_3,
     )
