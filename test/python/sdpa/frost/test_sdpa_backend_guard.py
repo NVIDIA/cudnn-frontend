@@ -9,6 +9,7 @@ facts are synthetic, or the device is modelled as cc 10.7 with the sm_107a DSL t
 test_sdpa_fwd_heuristics.py::sm107_metadata_target models it), and nothing is ever built or executed."""
 
 import math
+import os
 
 import pytest
 
@@ -754,8 +755,8 @@ def test_paged_thd_decode_engine_guard_is_current(monkeypatch):
 
 
 # ------------------------------------------------------------------------------- mixed-ragged decode engine guard
-# The native SM100 / SM107 forward engines (10, and 18 on cc 10.7) return a wrong O for some sequences of a GQA d128
-# decode graph with dense Q / O and ragged K / V; sdpa/fwd/backend_guard.py keeps them off those graphs until a recorded fix.
+# The native and composite SM100 / SM107 forward engines return a wrong O for some sequences of a GQA decode graph with
+# dense Q / O and ragged K / V; sdpa/fwd/backend_guard.py keeps them off those graphs until a recorded fix.
 
 _MIXED_RAGGED_DECODE = dict(
     dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=False, device_cc=(10, 0), s_q=1, s_kv=4096,
@@ -870,9 +871,11 @@ def test_mixed_ragged_decode_never_offers_the_wrong_engines_and_its_default_is_r
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     g, pack, o, ref = _mixed_ragged_decode_graph(implementation)
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-    assert _wrong_sequences(g, pack, o, ref, 0, runs=10) == [0] * 10, g.get_plan_name_at_index(0)
     excluded = _bg.backend_engine_guard(g, g._facts_for(graph_analyzer.analyze))
-    assert excluded and not set(excluded) & {int(p.engine_id) for p in g.plans}
+    assert not set(excluded) & {int(p.engine_id) for p in g.plans}
+    fixed_in = _bg.MIXED_RAGGED_DECODE_FIXED_IN
+    assert bool(excluded) == (fixed_in is None or cudnn.backend_version() < fixed_in)
+    assert _wrong_sequences(g, pack, o, ref, 0, runs=10) == [0] * 10, g.get_plan_name_at_index(0)
 
 
 def test_mixed_ragged_decode_engine_guard_is_current(monkeypatch):
@@ -880,14 +883,15 @@ def test_mixed_ragged_decode_engine_guard_is_current(monkeypatch):
     installed backend offers for the default implementation and builds runs the graph above 40 times (the wrong sequences vary from run to run, and on some
     builds most runs are right). While no
     fix version is recorded each must still be wrong in some run (all right fails, naming the plans to record); at or above
-    a recorded version each must be right in every run."""
+    a recorded version each must be right in every run. Run it on a full-size part: on a 68-SM cc 10.0 part every run of
+    engine 10 was right on a build where full-size parts are wrong."""
     import torch
 
     _requires_mixed_ragged_decode_device()
-    # The composite engines (COMPOSITE implementation) can stall on this graph on 9.29 and the native ones on 9.28, which
-    # would hang the run: re-measure those with the guard lifted by hand before recording a version.
-    if cudnn.backend_version() < 92900:
-        pytest.skip("on cuDNN 9.28 a guarded plan can stall on this graph instead of returning")
+    # Some guarded plans stall on this graph instead of returning (cc 10.0 / 10.3 on 9.28, cc 10.3 on later builds), which
+    # hangs the process: this runs only on request, on a device nothing else is using.
+    if os.environ.get("CUDNN_FE_TEST_LIFT_STALLING_GUARDS") != "1":
+        pytest.skip("lifts a guard over plans that can stall: set CUDNN_FE_TEST_LIFT_STALLING_GUARDS=1 to run")
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     recorded = _bg.MIXED_RAGGED_DECODE_FIXED_IN
     monkeypatch.setattr(_bg, "MIXED_RAGGED_DECODE_FIXED_IN", 0)  # lift the guard
