@@ -11,10 +11,10 @@ python benchmark/gemm/benchmark_grouped_gemm_sm90.py --direction all
 Both schedules share identical BF16 operands. The schedule is forced through
 the test hook moe_grouped_gemm_sm90._SCHEDULE_OVERRIDE; pingpong runs its only
 configuration, a 128x192 tile on a (2, 1) cluster, and cooperative a 128x256
-tile on the same cluster. Input generation and JIT are outside timing. The GLU
-and dGLU outputs come from cudnn.ops.grouped_gemm_glu_forward and
-cudnn.ops.grouped_gemm_dglu_backward, and timing runs the private SM90 classes
-behind them. Class execution uses fixed output buffers and a preallocated workspace; graph timing
+tile on the same cluster. Input generation and JIT are outside timing. The
+outputs come from cudnn.ops.grouped_gemm_forward, cudnn.ops.grouped_gemm_glu_forward
+and cudnn.ops.grouped_gemm_dglu_backward; timing runs the private SM90 classes
+behind them with fixed output buffers and a preallocated workspace; graph timing
 is device time for an actual captured bundle, while eager timing includes host
 dispatch and synchronization. Routing and FC2 forward are excluded.
 Forward measures the FC1 GEMM without GLU (N=2F, K=H).
@@ -41,14 +41,15 @@ import cudnn
 from cudnn.gemm.cutedsl.grouped.dglu.api import _GroupedGemmDgluSm90
 from cudnn.gemm.cutedsl.grouped.glu.api import _GroupedGemmGluSm90
 from cudnn.gemm.cutedsl.grouped.unfused import moe_grouped_gemm_sm90
+from cudnn.gemm.cutedsl.grouped.unfused.api import _GroupedGemmSm90
 
 SCHEDULES = ("cooperative", "pingpong")
 #: direction -> its public function, the class it runs (timed with fixed buffers) and the schedules its kernel runs.
 DIRECTIONS = dict(
-    forward=(cudnn.grouped_gemm_wrapper_sm90, cudnn.GroupedGemmSm90, SCHEDULES),
+    forward=(cudnn.ops.grouped_gemm_forward, _GroupedGemmSm90, SCHEDULES),
     glu=(cudnn.ops.grouped_gemm_glu_forward, _GroupedGemmGluSm90, SCHEDULES),
     dglu=(cudnn.ops.grouped_gemm_dglu_backward, _GroupedGemmDgluSm90, ("cooperative",)),
-    dgrad=(cudnn.grouped_gemm_wrapper_sm90, cudnn.GroupedGemmSm90, SCHEDULES),
+    dgrad=(cudnn.ops.grouped_gemm_forward, _GroupedGemmSm90, SCHEDULES),
 )
 
 

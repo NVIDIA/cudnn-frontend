@@ -50,8 +50,8 @@ def _make(op, discrete, seed):
 
 
 def _launch(op, problem, sched, arch="sm100", generate_c=True):
-    """One call on the current stream (the ``*_{arch}`` wrapper; on SM90 the GLU / dGLU ``cudnn.ops`` function); returns
-    its outputs (fresh buffers)."""
+    """One call on the current stream (the ``*_sm100`` wrapper; on SM90 the matching ``cudnn.ops`` function); returns its
+    outputs (fresh buffers)."""
     if op == "wgrad":
         output = torch.empty_like(problem["output"])
         discrete = problem["discrete"]
@@ -106,7 +106,7 @@ def _launch(op, problem, sched, arch="sm100", generate_c=True):
     if op == "glu":
         result = (cudnn.ops.grouped_gemm_glu_forward if arch == "sm90" else cudnn.grouped_gemm_glu_wrapper_sm100)(sfa_tensor=None, **kwargs)
     else:
-        result = getattr(cudnn, f"grouped_gemm_wrapper_{arch}")(**kwargs)
+        result = (cudnn.ops.grouped_gemm_forward if arch == "sm90" else cudnn.grouped_gemm_wrapper_sm100)(**kwargs)
     return {"c": result["c_tensor"], "d": result["d_tensor"]} if generate_c else {"d": result["d_tensor"]}
 
 

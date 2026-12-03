@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileContributor: Wentao Guo, Phuong Nguyen
 
-"""SM90 (Hopper) coverage for grouped_gemm_wrapper_sm90 / GroupedGemmSm90: forward (K-major B) and dgrad (N-major B)."""
+"""SM90 (Hopper) coverage for cudnn.ops.grouped_gemm_forward: forward (K-major B) and dgrad (N-major B)."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def run(problem, schedule=None, generate_c=True, **kwargs):
     import cudnn
 
     with override_schedule(schedule):
-        return cudnn.grouped_gemm_wrapper_sm90(
+        return cudnn.ops.grouped_gemm_forward(
             a_tensor=problem["a"],
             padded_offsets=problem["offsets"],
             alpha_tensor=problem["alpha"],
@@ -144,7 +144,7 @@ def test_sm90_grouped_gemm_fp16_and_legacy_layout():
     check(problem, run(problem))
     # The kernel-facing (m, k, 1) A, (n, k, l) B and (m, 1, 1) prob views give the same bytes.
     m, k = problem["a"].shape
-    legacy = cudnn.grouped_gemm_wrapper_sm90(
+    legacy = cudnn.ops.grouped_gemm_forward(
         a_tensor=problem["a"].as_strided((m, k, 1), (k, 1, m * k)),
         padded_offsets=problem["offsets"],
         alpha_tensor=problem["alpha"],
@@ -156,34 +156,47 @@ def test_sm90_grouped_gemm_fp16_and_legacy_layout():
     assert torch.equal(legacy["d_tensor"].view(m, -1), run(problem)["d_tensor"])
 
 
-def test_sm90_grouped_gemm_static_request_runs_dynamic():
-    # SM90 always runs the dynamic scheduler; use_dynamic_sched=False is accepted.
+def test_sm90_grouped_gemm_explicit_dynamic_sched():
+    # SM90 runs the dynamic scheduler only; use_dynamic_sched=True names it explicitly.
     problem = make_problem((256, 256), n=256, k=256)
-    check(problem, run(problem, use_dynamic_sched=False))
+    check(problem, run(problem, use_dynamic_sched=True))
 
 
-def test_sm90_grouped_gemm_rejects_unsupported():
-    problem = make_problem((256, 256), n=256, k=256)
-    with pytest.raises(NotImplementedError, match="bias"):
-        run(problem, bias_tensor=torch.zeros((2, 256), dtype=torch.bfloat16, device="cuda").t())
-    fp32 = dict(problem, out_dtype=torch.float32)
-    with pytest.raises((NotImplementedError, ValueError)):
-        run(fp32)
-    with pytest.raises((NotImplementedError, ValueError, AssertionError)):
-        run(problem, mma_tiler_mn=(256, 256))
+@pytest.mark.parametrize(
+    "parameter",
+    ["b_ptrs", "bias_tensor", "c_dtype", "d_dtype", "vector_f32", "use_dynamic_sched"],
+)
+def test_sm90_grouped_gemm_rejects_unsupported_argument(parameter):
+    # Each argument the SM90 kernel does not implement raises ValueError naming the parameter.
     import cudnn
 
-    ptrs = torch.tensor([w.data_ptr() for w in problem["weights"]], dtype=torch.int64, device="cuda")
-    with pytest.raises((NotImplementedError, AssertionError)):
-        cudnn.grouped_gemm_wrapper_sm90(
-            a_tensor=problem["a"],
-            padded_offsets=problem["offsets"],
-            alpha_tensor=problem["alpha"],
-            b_ptrs=ptrs,
-            n=256,
-            b_dtype=torch.bfloat16,
-            prob_tensor=problem["prob"],
-        )
+    problem = make_problem((256, 256), n=256, k=256)
+    kwargs = dict(
+        a_tensor=problem["a"],
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["weights"],
+        prob_tensor=problem["prob"],
+    )
+    if parameter == "b_ptrs":
+        ptrs = torch.tensor([w.data_ptr() for w in problem["weights"]], dtype=torch.int64, device="cuda")
+        kwargs.update(b_tensor=None, b_ptrs=ptrs, n=256, b_dtype=torch.bfloat16)
+    else:
+        kwargs[parameter] = dict(
+            bias_tensor=torch.zeros((2, 256), dtype=torch.bfloat16, device="cuda").t(),
+            c_dtype=torch.float32,
+            d_dtype=torch.float32,
+            vector_f32=True,
+            use_dynamic_sched=False,
+        )[parameter]
+    with pytest.raises(ValueError, match=parameter):
+        cudnn.ops.grouped_gemm_forward(**kwargs)
+
+
+def test_sm90_grouped_gemm_rejects_sm100_tile():
+    problem = make_problem((256, 256), n=256, k=256)
+    with pytest.raises((NotImplementedError, ValueError, AssertionError)):
+        run(problem, mma_tiler_mn=(256, 256))
 
 
 @pytest.mark.parametrize("tile,cluster", [((128, 256), (4, 1)), ((64, 128), (8, 1)), ((128, 128), (4, 2))], ids=["128-c41", "64-c81", "128-c42"])
@@ -275,7 +288,7 @@ def test_sm90_pingpong_fp16_genc_and_legacy_layout():
     check(problem, result)
     m, k = problem["a"].shape
     with override_schedule("pingpong"):
-        legacy = cudnn.grouped_gemm_wrapper_sm90(
+        legacy = cudnn.ops.grouped_gemm_forward(
             a_tensor=problem["a"].as_strided((m, k, 1), (k, 1, m * k)),
             padded_offsets=problem["offsets"],
             alpha_tensor=problem["alpha"],
@@ -368,14 +381,18 @@ def test_sm90_schedule_heuristic(n, k, tile, cluster, glu_c, expected):
     assert (api._pingpong, api.mma_tiler_mn) == expected
 
 
-def test_sm90_names_match_sm100_signatures():
+def test_sm90_forward_matches_sm100_wrapper_signature():
+    # grouped_gemm_forward takes grouped_gemm_wrapper_sm100's parameters in its order; only the scheduler default
+    # differs (None: the architecture's default).
     import inspect
 
     import cudnn
 
-    assert inspect.signature(cudnn.grouped_gemm_wrapper_sm90) == inspect.signature(cudnn.grouped_gemm_wrapper_sm100)
-    for method in ("__init__", "check_support", "compile", "execute"):
-        assert inspect.signature(getattr(cudnn.GroupedGemmSm90, method)) == inspect.signature(getattr(cudnn.GroupedGemmSm100, method))
+    forward = inspect.signature(cudnn.ops.grouped_gemm_forward).parameters
+    wrapper = inspect.signature(cudnn.grouped_gemm_wrapper_sm100).parameters
+    assert list(forward) == list(wrapper)
+    assert [name for name in forward if forward[name].default != wrapper[name].default] == ["use_dynamic_sched"]
+    assert forward["use_dynamic_sched"].default is None
 
 
 def test_sm90_rejects_sm100_names():
