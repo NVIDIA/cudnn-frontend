@@ -1306,6 +1306,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
         c_pipeline,
         prev_subtile_idx,
         real_subtile_idx,
+        is_valid_output_tile,
     ) -> None:
         c_buffer = prev_subtile_idx % self.num_c_stage
         tTR_rC.store(tTR_rAcc.load().to(self.c_dtype))
@@ -1325,11 +1326,12 @@ class BlockScaledMoEGroupedGemmGluKernel:
         self.epilog_sync_barrier.arrive_and_wait()
         # TMA store smem to global memory
         if warp_idx == self.epilog_warp_id[0]:
-            cute.copy(
-                tma_atom_c,
-                bSG_sC[(None, c_buffer)],
-                bSG_gC[(None, real_subtile_idx)],
-            )
+            if is_valid_output_tile:
+                cute.copy(
+                    tma_atom_c,
+                    bSG_sC[(None, c_buffer)],
+                    bSG_gC[(None, real_subtile_idx)],
+                )
             # Fence and barrier to make sure shared memory store is visible to TMA store
             c_pipeline.producer_commit()
             c_pipeline.producer_acquire()
@@ -2651,6 +2653,13 @@ class BlockScaledMoEGroupedGemmGluKernel:
                     cutlass.Int32(0),
                 )
 
+                # A static singleton output-tile axis can discard its N coordinate.
+                # Excess cluster-N CTAs must keep participating in every pipeline,
+                # but must not overwrite the valid tile's outputs.
+                is_valid_output_tile = cutlass.Boolean(True)
+                if cutlass.const_expr(self.cluster_shape_mn[1] > 1):
+                    is_valid_output_tile = epi_work_tile_info.tile_n_idx * self.cta_tile_shape_mnk_d[1] < cute.size(mD_mnl.shape[1])
+
                 expert_idx = epi_work_tile_info.expert_idx
                 alpha_val = alpha[expert_idx]
                 epi_ext.update_expert_info(padded_offsets, epi_work_tile_info.expert_idx)
@@ -2937,6 +2946,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
                                 c_pipeline,
                                 num_prev_subtiles,
                                 real_subtile_idx,
+                                is_valid_output_tile,
                             )
                             if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "gate_then_up"):
                                 if subtile_idx == self.iter_acc_early_release_in_epilogue:
@@ -2966,7 +2976,8 @@ class BlockScaledMoEGroupedGemmGluKernel:
                         # Generate amax
                         #
                         if cutlass.const_expr(self.generate_amax):
-                            thread_tile_amax = amax_reduction_per_thread(tCompute, thread_tile_amax)
+                            if is_valid_output_tile:
+                                thread_tile_amax = amax_reduction_per_thread(tCompute, thread_tile_amax)
 
                         if cutlass.const_expr(self.generate_sfd):
                             tCompute_col = cute.make_rmem_tensor(tCompute.layout, tCompute.element_type)
@@ -3074,17 +3085,18 @@ class BlockScaledMoEGroupedGemmGluKernel:
                         # TMA store D to global memory
                         #
                         if warp_idx == self.epilog_warp_id[0]:
-                            cute.copy(
-                                tma_atom_d,
-                                bSG_sD[(None, d_buffer)],
-                                _bSG_gD_h[(None, real_subtile_idx)],
-                            )
-                            if cutlass.const_expr(self.generate_sfd):
+                            if is_valid_output_tile:
                                 cute.copy(
-                                    tma_atom_d_col,
-                                    bSG_sD_col[(None, d_buffer)],
-                                    _bSG_gD_col_h[(None, real_subtile_idx)],
+                                    tma_atom_d,
+                                    bSG_sD[(None, d_buffer)],
+                                    _bSG_gD_h[(None, real_subtile_idx)],
                                 )
+                                if cutlass.const_expr(self.generate_sfd):
+                                    cute.copy(
+                                        tma_atom_d_col,
+                                        bSG_sD_col[(None, d_buffer)],
+                                        _bSG_gD_col_h[(None, real_subtile_idx)],
+                                    )
                             # Fence and barrier to make sure shared memory store is visible to TMA store
                             d_pipeline.producer_commit()
                             # The next subtile overwrites sD/sD_col[(n + 1) % num_d_stage]: wait until the TMA store that

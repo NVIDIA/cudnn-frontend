@@ -11565,6 +11565,50 @@ Sanitizers use `CUDNN_TEST_NO_ISOLATION=1`, `--report-api-errors no`,
 'interleave128_boundaries or default_and_advertised_geometry' -s` on the
 ordinary GLU, H+amax layout and H+quant gate-order suites.
 
+### SM107 discrete GLU singleton N-tile stores - 2026-12-03
+
+The ordinary block-scaled GLU epilogue now excludes excess cluster-N CTAs
+from C/D/D_col global stores and amax contributions without skipping their
+pipeline/barrier participation. Existing scale-store bounds remain intact.
+No supported shape, tile, branch layout or output dtype is removed.
+
+On SM107 (VR NVL72, 212 SMs), CUDA 13.4, cuDNN 9.26.1, CUTLASS DSL 4.8.0
+and PyTorch 2.14.0a0+b2c75dd062.nv26.09, the branch-layout suite passes
+**143 tests**, with **72 skips** for the existing unsupported SM107 no-C
+specialization, **zero failures and zero expected failures**. This removes
+the three former partial-N xfail marks without weakening tolerances.
+
+The 16 new L0 cases in `test_discrete_single_n_tile_multicast_replay` cover
+both GLU layouts, static/dynamic scheduling, MXFP8 K=528 at tile/cluster
+(128,256)/(1,2), NVFP4 K=544 at (128,256)/(1,2) and (256,256)/(2,4), and
+NVFP4/UE5M3 at (256,256)/(2,4). All use F=128, discrete weights, bias,
+probability and expert counts (256,0,768). Each replays a retained graph five
+times for each of three input states, including changed activations and
+probabilities. Independent decoded-input FP64 references check saved C and
+D (both dequantization orientations for MXFP8); all live payload, scale and
+amax bytes also match the corresponding cluster-N=1 result. No goldens changed.
+
+A separate causal control compares the original kernel, a C-store-only guard,
+and the full guard on identical inputs. Across three dtype/tile configurations,
+two layouts, F=128/F=384 and ten repetitions (120 launches per variant), the
+original has 50 saved-C failures, all at F=128. The C-only guard has no C
+failures but retains 20 MXFP8 D-reference failures. The full guard has zero
+C or D-reference failures. This separates output-store protection from GLU
+weight/scale ordering; it is not a hardware-address trace or sanitizer result.
+
+Command, from `test/python`:
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu_branch_layout.py -m "L0 or L1" -q -ra
+```
+
+The existing dGLU regression also passes 50 tests with 38 existing skips.
+The unchanged Hadamard layout/quant/determinism suites pass 186 tests with
+104 skips, and offsets/empty-wgrad/layout-contract suites pass 79 tests.
+Together these FE suites pass 458 tests with 214 existing skips and no failures.
+This follow-up does not qualify SM100/103, distributed training, performance,
+or sanitizer behavior, and does not expand general batch-invariance claims.
+
 ## SM107 D256 half backward over bound THD ragged offsets — 2026-12-02 (PT)
 
 `sdpa_bwd_sm107_d256_f16_4x1` (20632) now reads every port's bound ragged offsets, so padded THD layouts

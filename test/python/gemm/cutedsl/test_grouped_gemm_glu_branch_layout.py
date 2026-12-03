@@ -516,8 +516,8 @@ def check_blockscaled_reference(problem, actual):
     a_data = unpack_fp4(options["a_tensor"]) if is_fp4 else options["a_tensor"].float()
     b_data = unpack_fp4(b) if is_fp4 else b.float()
     k = a_data.shape[1]
-    a_deq = a_data * sa[0].float().repeat_interleave(sf_vec, dim=1)[:, :k]
-    b_deq = b_data * sb.float().repeat_interleave(sf_vec, dim=2)[:, :, :k]
+    a_deq = a_data * decode_scales(sa[0], options).repeat_interleave(sf_vec, dim=1)[:, :k]
+    b_deq = b_data * decode_scales(sb, options).repeat_interleave(sf_vec, dim=2)[:, :, :k]
     expected_d = torch.empty((a_deq.shape[0], f), dtype=torch.float32, device=b.device)
     start = 0
     for expert, count in enumerate(counts):
@@ -588,19 +588,70 @@ def test_gate_then_up_interleave128_boundaries(precision, discrete, tile_m, clus
 @pytest.mark.parametrize("f", [128, 256, 384])
 @pytest.mark.parametrize("tile_m,cluster_n,discrete", [(128, 1, False), (128, 2, True), (128, 4, False), (256, 1, True), (256, 2, False), (256, 4, True)])
 @pytest.mark.parametrize("generate_c,bias,prob", [(True, True, True), (False, False, False), (False, True, True)])
-def test_gate_then_up_interleave128_feature_matrix(precision, k, f, tile_m, cluster_n, discrete, generate_c, bias, prob, request):
+def test_gate_then_up_interleave128_feature_matrix(precision, k, f, tile_m, cluster_n, discrete, generate_c, bias, prob):
     if torch.cuda.get_device_capability() == (10, 7):
         if not generate_c:
             pytest.skip("SM107 explicitly rejects sample_c=None; the no-C specialization is SM100/103-only")
-        if (precision, tile_m, cluster_n, f, discrete) in {
-            ("mxfp8", 128, 2, 128, True),
-            ("nvfp4", 128, 2, 128, True),
-            ("nvfp4", 256, 4, 128, True),
-        }:
-            request.node.add_marker(
-                pytest.mark.xfail(reason="Existing SM107 partial N-cluster numerical failure, reproduced on the pre-interleave128 kernel and legacy layout")
-            )
     check_interleave128_case(precision, discrete, tile_m, cluster_n, f, k, generate_c, bias, prob)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("precision,k,tile_m,cluster_n", [("mxfp8", 528, 128, 2), ("nvfp4", 544, 128, 2), ("nvfp4", 544, 256, 4), ("nvfp4_ue5m3", 544, 256, 4)])
+@pytest.mark.parametrize("layout", ["interleaved_32", "gate_then_up"])
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_discrete_single_n_tile_multicast_replay(precision, k, tile_m, cluster_n, layout, dynamic):
+    from cudnn import grouped_gemm_glu_wrapper_sm100
+
+    problem = make_problem(f=128, k=k, counts=(256, 0, 768), precision=precision)
+    options, b, sb, _, _ = problem
+    options["use_dynamic_sched"] = dynamic
+    # Static N has one output tile, but the cluster includes excess N CTAs.
+    # Keep source buffers alive across capture and all changed-input replays.
+    bias = options["bias_tensor"]
+    if layout == "interleaved_32":
+        order = torch.arange(256, device="cuda").view(2, 4, 32).permute(1, 0, 2).reshape(-1)
+        b = b.view(torch.uint8).index_select(1, order).view(b.dtype)
+        sb = sb.view(torch.uint8).index_select(1, order).view(sb.dtype)
+        bias = bias.t().index_select(1, order).t()
+    scales = pack_scales(sb)
+    kwargs = dict(
+        options,
+        bias_tensor=bias,
+        b_ptrs=torch.tensor([weight.data_ptr() for weight in b], dtype=torch.int64, device="cuda"),
+        sfb_ptrs=torch.tensor([scales.data_ptr() + i * scales.numel() // b.shape[0] for i in range(b.shape[0])], dtype=torch.int64, device="cuda"),
+        n=b.shape[1],
+        b_dtype=b.dtype,
+        glu_layout=layout,
+        mma_tiler_mn=(tile_m, 256),
+        cluster_shape_mn=(2 if tile_m == 256 else 1, cluster_n),
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        grouped_gemm_glu_wrapper_sm100(**kwargs)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph, stream=stream):
+            captured = grouped_gemm_glu_wrapper_sm100(**kwargs)
+        for iteration in range(3):
+            if iteration == 1:
+                options["a_tensor"].view(torch.uint8).zero_()
+            elif iteration == 2:
+                options["prob_tensor"].mul_(0.5)
+            reference = call_problem(problem, layout="gate_then_up", discrete=True, tile_m=tile_m, cluster_n=1)
+            check_blockscaled_reference(problem, reference)
+            for _ in range(5):
+                graph.replay()
+                torch.cuda.synchronize()
+                actual = dict(captured)
+                if layout == "interleaved_32":
+                    actual["c_tensor"] = canonicalize_c(actual["c_tensor"])
+                check_blockscaled_reference(problem, actual)
+                live = {name: actual[name] for name, tensor in reference.items() if tensor is not None}
+                assert_bitwise(live, {name: tensor for name, tensor in reference.items() if tensor is not None}, "excess N CTAs")
+    finally:
+        graph.reset()
 
 
 @pytest.mark.L0

@@ -509,6 +509,11 @@ for replay, batch-invariance, and stress-test results.
   a 2x1 cluster on SM107 (128x256, 1x1 on SM100/103). NVFP4/UE5M3 on
   SM107 is covered by the same GLU, dGLU and Hadamard+quant suites, with
   independently decoded UE5M3 scale references and unchanged byte comparisons.
+  Ordinary block-scaled GLU also checks discrete weights with a singleton
+  N-tile axis and excess cluster-N CTAs. Both branch layouts pass independent
+  C/D references and changed-input graph replay for MXFP8, NVFP4/E4M3 and
+  NVFP4/UE5M3, with static and dynamic scheduling. Out-of-range N tiles do not
+  store C/D/D_col or contribute to amax, but still participate in every pipeline.
   The SM107 dGLU suite checks payload/scale bytes and independent references;
   atomic dprob/dbias receive numerical checks only. Block-scaled
   deterministic dprob remains unsupported on SM107. These tests do not
