@@ -440,7 +440,7 @@ the weighting and can differ by one BF16 ulp.
 | `a_tensor` / `sample_a` | `(valid_m, K, 1)` BF16, `k`-major | required |
 | `b_tensor` / `sample_b` | dense weights: `(N, K, L)` BF16, `k`-major, stride `(K, 1, N * K)` (an `[L, N, K]` tensor `w` passes as `w.permute(1, 2, 0)`) | dense or discrete weights required |
 | `b_ptrs`, `n`, `b_dtype`, `b_major` (wrapper); `num_experts`, `b_shape=(N, K)`, `b_dtype`, `b_major` (class) | discrete weights: a contiguous int64 CUDA tensor of per-expert BF16 pointers, each to a row-major `[N, K]` (`b_major="k"`) or `[K, N]` (`b_major="n"`) matrix | `b_major="k"` |
-| `padded_offsets` / `sample_padded_offsets` | `(L,)` int32 cumulative row ends | required |
+| `padded_offsets` / `sample_padded_offsets` | `(L,)` int32 or int64 cumulative row ends (torch tensors; values fit in int32) | required |
 | `prob_tensor` / `sample_prob` | `(valid_m, 1, 1)` float32 | required |
 | `sample_c` / `c_tensor`, `sample_d` / `d_tensor` (class) | `(valid_m, N, 1)` BF16, `n`-major; the wrapper allocates them | required |
 | `tanh_clamp_scale` | `None`: plain; `s > 0`: tanh-clamped, baked into the kernel | `None` |

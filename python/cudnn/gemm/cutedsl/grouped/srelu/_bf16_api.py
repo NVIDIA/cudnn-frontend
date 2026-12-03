@@ -269,7 +269,7 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
         self._check_dtype(self.b_dtype, cutlass.BFloat16, "b_dtype")
         self._check_dtype(self.c_desc, cutlass.BFloat16, "sample_c")
         self._check_dtype(self.d_desc, cutlass.BFloat16, "sample_d")
-        self._check_dtype(self.padded_offsets_desc, cutlass.Int32, "sample_padded_offsets")
+        self._check_dtype(self.padded_offsets_desc, [cutlass.Int32, cutlass.Int64], "sample_padded_offsets")
         self._check_dtype(self.prob_desc, cutlass.Float32, "sample_prob")
 
         device = self.a_desc.device
@@ -369,7 +369,7 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
         d_fake = compact_bf16(n)
         # One FP32 prob per row is read with scalar loads, so 4-byte alignment is all the kernel assumes.
         prob_fake = cute.runtime.make_fake_tensor(dtype=cutlass.Float32, shape=(cute.sym_int(divisibility=pad), 1, 1), stride=(1, 1, 1), assumed_align=4)
-        offsets_fake = cute.runtime.make_fake_tensor(dtype=cutlass.Int32, shape=(self.expert_cnt,), stride=(1,), assumed_align=16)
+        offsets_fake = cute.runtime.make_fake_tensor(dtype=self.padded_offsets_desc.dtype, shape=(self.expert_cnt,), stride=(1,), assumed_align=16)
 
         if self.weight_mode == MoEWeightMode.DENSE:
             b_fake = cute.runtime.make_fake_tensor(dtype=cutlass.BFloat16, shape=(n, k, self.expert_cnt), stride=(k, 1, n * k), assumed_align=16)
