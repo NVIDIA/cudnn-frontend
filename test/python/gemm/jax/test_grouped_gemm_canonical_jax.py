@@ -355,16 +355,17 @@ def test_jax_wgrad_rejects_invalid_sf():
 def test_jax_wgrad_backward_checks_the_operand_gpu(monkeypatch):
     """An eager array is checked on its own GPU; a traced one, which has no placement, on the current GPU."""
     skip_unless_sm100()
-    import cudnn
-    import cudnn.gemm.cutedsl.grouped.wgrad.api as wgrad_api
+    from cudnn import grouped_gemm_wgrad_wrapper_sm100
+    from cudnn.gemm.cutedsl.grouped.wgrad import api as wgrad_api
+    from cudnn.ops import grouped_gemm_wgrad_backward
 
     arrays = wgrad_problem((256,))
     inputs = {name: jnp.asarray(array) for name, array in arrays.items()}
     operand_gpu = next(iter(inputs["a_tensor"].devices())).local_hardware_id
     # The operand's GPU reports SM100 and the current GPU SM90.
     monkeypatch.setattr(wgrad_api, "get_compute_capability", lambda device_index=None: (10, 0) if device_index == operand_gpu else (9, 0))
-    backward = partial(cudnn.ops.grouped_gemm_wgrad_backward, sf_vec_size=32)
-    assert_outputs(backward(**inputs), cudnn.grouped_gemm_wgrad_wrapper_sm100(**torch_inputs(arrays), sf_vec_size=32))
+    backward = partial(grouped_gemm_wgrad_backward, sf_vec_size=32)
+    assert_outputs(backward(**inputs), grouped_gemm_wgrad_wrapper_sm100(**torch_inputs(arrays), sf_vec_size=32))
     with pytest.raises(RuntimeError, match="grouped_gemm_wgrad_backward requires SM100"):
         jax.jit(backward)(**inputs)
 
