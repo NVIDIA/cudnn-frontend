@@ -496,5 +496,8 @@ def test_warp_role_barriers_are_subset_barriers(operation, schedule, tmp_path):
     if schedule == "pingpong":
         # The turn and per-warp-group epilogue barriers have a register id.
         assert {kind for kind, barrier_id, _ in unaligned if barrier_id.startswith("%")} == {"sync", "arrive"}, found
+        if 9 in ROLE_BARRIERS[operation]:
+            # The streaming signal scheduler barrier keeps its fixed id.
+            assert {int(threads) for _, barrier_id, threads in unaligned if barrier_id == "9"} == {ROLE_BARRIERS[operation][9]}, found
     else:
         assert {int(barrier_id): int(threads) for _, barrier_id, threads in unaligned} == ROLE_BARRIERS[operation], found
