@@ -105,6 +105,8 @@ enum Role : size_t {
     DescaleV,
     ScaleO,
     AmaxO,
+    DescaleS,
+    ScaleS,
     SfQ,
     SfK,
     SfV,
@@ -127,6 +129,8 @@ constexpr std::array<const char *, NumRoles> names = {"q",
                                                       "descale_v",
                                                       "scale_o",
                                                       "amax_o",
+                                                      "descale_s",
+                                                      "scale_s",
                                                       "sf_q",
                                                       "sf_k",
                                                       "sf_v"};
@@ -437,7 +441,7 @@ class SdpaThdBinder {
             if (has_v_table_strides_) table_v_strides_index_ = static_cast<size_t>(found - order.begin());
         }
         if (quantized_) {
-            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= AmaxO; ++role) {
+            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= last_scalar_role(); ++role) {
                 const auto name  = std::string(names[role]) + "_ptr";
                 const auto found = std::find(order.begin(), order.end(), name);
                 if (found == order.end()) invalid("native THD FP8 host has no argument " + name);
@@ -799,12 +803,17 @@ class SdpaThdBinder {
     }
 
    private:
+    // Per-tensor FP8 also binds Scale_S / Descale_S (the kernels scale O by their product).
+    size_t
+    last_scalar_role() const {
+        return mx_scales_ ? AmaxO : ScaleS;
+    }
     void
     bind_quantized_scalars(const std::vector<NativeOperandView> &facts, BoundLaunch &bound, int64_t workspace) const {
         if (!workspace || workspace % 16) invalid("prepared FP8 requires an aligned caller workspace");
         const auto scratch = add(workspace, quant_offset_), identity = add(scratch, 4), end = add(identity, 4);
-        std::array<int64_t, 5> pointers{};
-        for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= AmaxO; ++role) {
+        std::array<int64_t, 7> pointers{};
+        for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= last_scalar_role(); ++role) {
             const auto &f = facts[role];
             int64_t ptr;
             if (!f.filled) {
@@ -857,7 +866,7 @@ class SdpaThdBinder {
         if (!bound.frame.is_none()) {
             py::list frame(bound.frame);
             if (mx_scales_) mx_scales_->bind(facts, SfQ, &frame, true, false, b_, 0, 0, 0);
-            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= AmaxO; ++role)
+            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= last_scalar_role(); ++role)
                 frame[quant_indices_[role - DescaleQ]] = py::int_(pointers[role - DescaleQ]);
             bound.frame = py::tuple(frame);
         }
@@ -1064,7 +1073,7 @@ class SdpaThdBinder {
     bool has_gate_ = false;
     int gate_code_ = kDLBfloat;
     std::array<int64_t, 6> gate_decl_{};
-    std::array<size_t, 5> quant_indices_;
+    std::array<size_t, 7> quant_indices_;
     bool has_v_table_strides_     = false;
     size_t table_v_strides_index_ = 0;
     std::unique_ptr<SdpaMxScaleBinding> mx_scales_;
@@ -1112,6 +1121,7 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_native_d576_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_fp8_physical_origins", [](py::object) { return true; })
+        .def_prop_ro_static("supports_fp8_s_scales", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_split_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_d128_split_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_d192_split_physical_origins", [](py::object) { return true; })

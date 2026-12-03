@@ -483,6 +483,7 @@ def build_chain_forward(
     lead_buffers=(None,) * 8,
     l2norm_skip_k=False,
     l2norm_eps=l2norm.L2_NORM_EPS,
+    compile_host=None,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags, checkpoint and final-state presence, seed dtype,
     chain rows, device) the chain forward launch over the buffers of one plan; ``pieces``, ``heads_out`` and ``num_seqs`` are
@@ -551,7 +552,7 @@ def build_chain_forward(
         l2norm_k_expand_num,
         bool(l2norm_skip_k),
     )
-    if key not in chain_forward_cache:
+    if compile_host is not None or key not in chain_forward_cache:
         tinv_cfg, summary_cfg, prefill_cfg = build_configs(
             io_dtype,
             get_dtype(state_h.dtype),
@@ -599,7 +600,7 @@ def build_chain_forward(
                 ),
                 from_dlpack(DeviceView(256, (1, HO, DV, DK), dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        chain_forward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_forward_host,
             int(unit_chunks),
             int(b_t),
@@ -679,6 +680,9 @@ def build_chain_forward(
             symbol="frost_la_gdn_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_forward_cache[key] = compiled
+        return compiled
     return chain_forward_cache[key]
 
 
@@ -1036,6 +1040,7 @@ def build_chain_summary(
     tail_enable=None,
     l2norm_k=None,
     l2norm_eps=l2norm.L2_NORM_EPS,
+    compile_host=None,
 ):
     """Compile (cached per static config) the summary chain launch over the buffers of one plan; ``pieces``, ``heads_out``,
     ``num_seqs`` and ``l2norm_eps`` (the k normalize's additive epsilon) are launch arguments."""
@@ -1094,7 +1099,7 @@ def build_chain_summary(
         l2norm_k_slots,
         l2norm_k_expand_num,
     )
-    if key not in chain_summary_cache:
+    if compile_host is not None or key not in chain_summary_cache:
         tinv_cfg = gdn_tinv_f16.build_cfg(
             io_dtype,
             num_sm=num_sm,
@@ -1126,7 +1131,7 @@ def build_chain_summary(
         state_h_placeholder.mark_layout_dynamic().mark_compact_shape_dynamic(mode=3, stride_order=(0, 1, 2, 3), divisibility=DK)
         state_m_placeholder = from_dlpack(state_m, assumed_align=16)
         state_m_placeholder.mark_layout_dynamic().mark_compact_shape_dynamic(mode=3, stride_order=(0, 1, 2, 3), divisibility=DK)
-        chain_summary_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_summary_host,
             int(unit_chunks),
             int(b_t),
@@ -1189,6 +1194,9 @@ def build_chain_summary(
             symbol="frost_la_gdn_chain_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_summary_cache[key] = compiled
+        return compiled
     return chain_summary_cache[key]
 
 

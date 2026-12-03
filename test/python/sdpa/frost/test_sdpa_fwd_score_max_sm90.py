@@ -131,8 +131,9 @@ def test_row_split_mla_matches_three_wg_bitwise(dtype, scale, causal):
         capture.reset()
 
 
-def test_row_split_score_max_rebinds_strides_and_address():
-    q, k, v = _inputs(torch.bfloat16, sq=129, sk=191)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_row_split_score_max_rebinds_strides_and_address(dtype):
+    q, k, v = _inputs(dtype, sq=129, sk=191)
     run, out = _plan(q, k, v, scale=0.125, engine_id=20541)
     run()
     expected = out["score_max"].clone()

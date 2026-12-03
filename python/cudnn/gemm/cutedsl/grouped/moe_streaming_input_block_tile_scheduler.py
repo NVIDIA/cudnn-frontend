@@ -398,7 +398,7 @@ class MoEStreamingInputBlockSignalTileScheduler:
     def _expert_end_m_tile(self, expert: Int32) -> Int32:
         """One past the last M tile of ``expert``: the offsets are padded to whole M tiles and each one is where its
         expert ENDS, so an expert starts where the one before it ends.  A slot is one M tile (see ``__init__``)."""
-        return self.expert_freq_offsets[expert] // const_expr(self.slot_rows)
+        return Int32(self.expert_freq_offsets[expert]) // const_expr(self.slot_rows)
 
     @cute.jit
     def _expert_first_m_tile(self, expert: Int32) -> Int32:
