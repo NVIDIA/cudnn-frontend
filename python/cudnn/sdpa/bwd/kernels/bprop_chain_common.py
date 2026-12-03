@@ -75,6 +75,19 @@ def _dot_launch_grid(q_blocks: int, heads: int, batch: int):
     return (work, 1, 1), q_blocks
 
 
+def _fp8_rows_aligned(o, do, D_V) -> bool:
+    """Trace-time: both FP8 payloads keep every eight-element lane chunk 8-byte aligned (base alignment and every stride)."""
+    strides = tuple(o.stride)[:3] + tuple(do.stride)[:3]
+    return (
+        o.element_type.width == 8
+        and do.element_type.width == 8
+        and D_V % _COPY_ELEMS == 0
+        and o.iterator.alignment >= 8
+        and do.iterator.alignment >= 8
+        and all(isinstance(st, int) and st % _COPY_ELEMS == 0 for st in strides)
+    )
+
+
 @cute.kernel
 def dot_do_o_kernel(
     o: cute.Tensor,  # [B, S_Q, H, D_V]
@@ -187,6 +200,11 @@ def dot_do_o_kernel(
                             # offset does. Keep the original arithmetic order.
                             ov = (o_ptr + o_off + chunk * chunk_elems).load(alignment=16, count=_COPY_ELEMS)
                             dov = (do_ptr + do_off + chunk * chunk_elems).load(alignment=16, count=_COPY_ELEMS)
+                        elif cutlass.const_expr(_fp8_rows_aligned(o, do, D_V)):
+                            # The FP8 twin: eight one-byte elements per lane are one 8-byte load (without the hint the strided
+                            # path splits it).
+                            ov = (o_ptr + o_off + chunk * chunk_elems).load(alignment=8, count=_COPY_ELEMS)
+                            dov = (do_ptr + do_off + chunk * chunk_elems).load(alignment=8, count=_COPY_ELEMS)
                         else:
                             ov = (o_ptr + o_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
                             dov = (do_ptr + do_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
@@ -206,6 +224,9 @@ def dot_do_o_kernel(
                         # preserve each input's declared 16-byte base alignment.
                         ov = (o_ptr + g_off + chunk * chunk_elems).load(alignment=16, count=_COPY_ELEMS)
                         dov = (do_ptr + g_off + chunk * chunk_elems).load(alignment=16, count=_COPY_ELEMS)
+                    elif cutlass.const_expr(_fp8_rows_aligned(o, do, D_V)):
+                        ov = (o_ptr + g_off + chunk * chunk_elems).load(alignment=8, count=_COPY_ELEMS)
+                        dov = (do_ptr + g_off + chunk * chunk_elems).load(alignment=8, count=_COPY_ELEMS)
                     else:
                         ov = (o_ptr + g_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
                         dov = (do_ptr + g_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
@@ -768,9 +789,10 @@ def fold_quant_pair_ctas(items_a: int, items_b: int, sm_count: int):
 
 
 @cute.jit
-def _thd_physical_row(meta, origins, row: cutlass.Constexpr[int], s) -> cutlass.Int64:
-    """Physical output row of packed kv row ``s`` (``s < cu_k[B]``): ``origins[row, b] + (s - cu_k[b])`` for the sequence ``b``
-    holding it (binary search over the non-decreasing prefix; an empty sequence shares its neighbour's prefix and is skipped)."""
+def _thd_physical_span(meta, origins, row: cutlass.Constexpr[int], s):
+    """``(start, end, shift)`` of the sequence holding packed kv row ``s`` (``s < cu_k[B]``): its packed rows ``[start, end)`` land
+    at ``row + shift`` in the output port (``shift = origins[row, b] - cu_k[b]``; binary search over the non-decreasing prefix, an
+    empty sequence shares its neighbour's prefix and is skipped)."""
     n_batch = origins.shape[1]
     data = cutlass.make_array_view(meta)
     cu0 = cutlass.Int32(2 * n_batch + 1)
@@ -783,7 +805,8 @@ def _thd_physical_row(meta, origins, row: cutlass.Constexpr[int], s) -> cutlass.
         else:
             hi = mid
     start = cutlass.Int32(data[cu0 + lo])
-    return thd_port_origin(origins, row, lo, start) + cutlass.Int64(s - start)
+    end = cutlass.Int32(data[cu0 + lo + cutlass.Int32(1)])
+    return cutlass.Int64(start), cutlass.Int64(end), thd_port_origin(origins, row, lo, start) - cutlass.Int64(start)
 
 
 @cute.jit
@@ -852,8 +875,18 @@ def _fold_quant_set(
     # The THD row-limit guard decodes the vector's row from this same (widened) element index.
     out_wide = cutlass.const_expr(TOTAL > 2**31 - 1)
     n_iters = (cutlass.Int32(n_items) - cta + cutlass.Int32(n_ctas) - 1) // cutlass.Int32(n_ctas)
+    if cutlass.const_expr(out_physical):
+        # A contiguous run of items per CTA, so a thread's rows advance in order and its cached sequence (start, end, origin
+        # shift) is refreshed only at a sequence boundary rather than searched per vector.
+        per_cta = (cutlass.Int32(n_items) + cutlass.Int32(n_ctas) - 1) // cutlass.Int32(n_ctas)
+        n_iters = cute.math.max(cute.math.min(per_cta, cutlass.Int32(n_items) - cta * per_cta), cutlass.Int32(0))
+    seq_start = cutlass.Int64(1)
+    seq_end = cutlass.Int64(0)
+    seq_shift = cutlass.Int64(0)
     for it in cutlass.range(n_iters):
         item = cta + it * cutlass.Int32(n_ctas)
+        if cutlass.const_expr(out_physical):
+            item = cta * per_cta + it
         item_tid = item * THREADS + tidx
         pos = (cutlass.Int64(item_tid) if cutlass.const_expr(out_wide) else item_tid) * VEC
         live = pos < TOTAL
@@ -883,7 +916,10 @@ def _fold_quant_set(
             if cutlass.const_expr(out_strided):
                 s_out = cutlass.Int64(s)
                 if cutlass.const_expr(out_physical):
-                    s_out = _thd_physical_row(out_meta, out_origins, out_origin_row, s)
+                    s64 = cutlass.Int64(s)
+                    if (s64 < seq_start) | (s64 >= seq_end):
+                        seq_start, seq_end, seq_shift = _thd_physical_span(out_meta, out_origins, out_origin_row, s)
+                    s_out = cutlass.Int64(s) + seq_shift
                 # Int64 like _reduce_group_vec's strided store: a packed gradient with a padded token stride can push
                 # ``s * out_seq_stride`` past 2^31 before the compact index does.
                 (out_ptr + cutlass.Int64(b) * out_batch_stride + s_out * out_seq_stride + cutlass.Int64(h) * out_head_stride + col).store(
