@@ -44,25 +44,24 @@ def merge_coeffs(big_m, chunk_m):
 
 @cute.jit
 def finalize(big_m, big_l, sink_logit, stats_log2: cutlass.Constexpr[bool]):
-    """The row finish: ``inv = rcp(L)`` and ``lse2 = M + lg2(L)`` (an empty row: 0 and -inf); a sink is one more merge
-    with a virtual key of logit ``sink`` (natural units) and no value. Returns ``(inv, lse)`` in the plan's base."""
+    """The row finish: ``inv = rcp(L)`` and ``lse2 = M + lg2(L)``; a sink is one more merge with a virtual key of logit
+    ``sink`` (natural units) and no value. A row with no real key (``L = 0``) keeps ``inv = 0`` and stores ``-inf``, or the
+    sink logit itself, as the split's fixup does. Returns ``(inv, lse)`` in the plan's base."""
     zero = cutlass.Float32(0.0)
-    inv, lse2 = zero, cutlass.Float32(float("-inf"))
-    if cutlass.const_expr(sink_logit is None):
-        if big_l > zero:
+    inv, lse = zero, cutlass.Float32(float("-inf"))
+    if cutlass.const_expr(sink_logit is not None):
+        lse = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E)) if cutlass.const_expr(stats_log2) else sink_logit
+    if big_l > zero:
+        lse2 = zero
+        if cutlass.const_expr(sink_logit is None):
             inv = fp_rn.rcp(big_l)
             lse2 = fp_rn.add(big_m, fp_rn.lg2(big_l))
-    else:
-        s2 = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E))
-        sink_top = s2
-        sink_a = zero
-        if big_l > zero:
+        else:
+            s2 = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E))
             sink_top = cute.arch.fmax(big_m, s2)
             sink_a = fp_rn.ex2(fp_rn.add(big_m, -sink_top))
-        mass = fp_rn.fma(big_l, sink_a, fp_rn.ex2(fp_rn.add(s2, -sink_top)))
-        inv = fp_rn.mul(sink_a, fp_rn.rcp(mass))
-        lse2 = fp_rn.add(sink_top, fp_rn.lg2(mass))
-    lse = lse2
-    if cutlass.const_expr(not stats_log2):
-        lse = fp_rn.mul(lse2, cutlass.Float32(LN2))
+            mass = fp_rn.fma(big_l, sink_a, fp_rn.ex2(fp_rn.add(s2, -sink_top)))
+            inv = fp_rn.mul(sink_a, fp_rn.rcp(mass))
+            lse2 = fp_rn.add(sink_top, fp_rn.lg2(mass))
+        lse = lse2 if cutlass.const_expr(stats_log2) else fp_rn.mul(lse2, cutlass.Float32(LN2))
     return inv, lse

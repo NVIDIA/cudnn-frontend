@@ -16,8 +16,14 @@ class TestNativeD128DensePaged:
     test_page_boundaries = staticmethod(_checks.test_page_boundaries)
 
     from native_d128_dense_paged_determinism import test_replay_batch_and_golden as _determinism
+    from native_d128_dense_paged_determinism import test_whole_group_replay_batch_and_golden as _whole_group
 
     test_replay_batch_and_golden = staticmethod(_determinism)
+    test_whole_group_replay_batch_and_golden = staticmethod(_whole_group)
+
+    from native_d128_dense_paged_determinism import test_shared_single_q_replay_batch_and_golden as _shared_determinism
+
+    test_shared_single_q_replay_batch_and_golden = staticmethod(_shared_determinism)
 
 
 @pytest.mark.L0
@@ -29,6 +35,14 @@ class TestNativeD512HalfPaged:
     test_boundaries = staticmethod(_checks.test_boundaries)
     test_determinism = staticmethod(_checks.test_determinism)
     test_admission_and_config_boundaries = staticmethod(_checks.test_admission_and_config_boundaries)
+
+
+@pytest.mark.L0
+@requires_dsl
+class TestPagedThdWide:
+    from native_d64_paged_thd_determinism import test_wide_thd_batch_and_golden as _wide
+
+    test_wide_thd_batch_and_golden = staticmethod(_wide)
 
 
 @pytest.mark.L0

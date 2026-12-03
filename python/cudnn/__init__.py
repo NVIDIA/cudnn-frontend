@@ -58,6 +58,8 @@ _OPTIONAL_PYBIND_SYMBOLS = (
     "b2b_causal_conv1d_forward",
     "b2b_causal_conv1d_backward",
     "gnn_agg_op",
+    "gnn_agg_hg_basis_post_forward",
+    "gnn_agg_hg_basis_post_backward",
     "gnn_agg_simple_forward",
     "gnn_agg_simple_backward",
     "gnn_activation_op",

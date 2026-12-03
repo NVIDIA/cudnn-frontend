@@ -26,5 +26,12 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
     pick, for inference and training graphs, at 4096 elements and at 65536, where the plan includes clusters),
     rejected overrides, mismatched bindings (short or wrong-dtype buffers), misaligned operand pointers, rank-3
     inputs, kernel row strides, and known output bytes at 4096 and 131072 elements.
+- [Strided rows](test_bi_rmsnorm_strided.py) covers graphs over rows sliced from wider rows, in BF16 (2-D and rank 3),
+  FP16 and FP32, with packed or strided outputs: byte comparisons against the exact model and against the same rows
+  packed, replays, batch invariance (reordered, duplicated and truncated rows, and changed neighbours), row counts run
+  through overrides, rejected layouts (negative strides included) and inverse-RMS outputs (ragged, reordered or pass
+  by value), output dims and strides inferred from X (also after X is resized), a layout that stays immutable when a
+  built graph is validated again, the note requested after `validate()`, and `key()` on rows the backend cannot lay
+  out.
 
 The [goldens](goldens/) are grouped by the test runtime hash. Each JSON file records its GPU and software versions.

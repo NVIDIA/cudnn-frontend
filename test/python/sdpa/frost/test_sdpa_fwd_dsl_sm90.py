@@ -504,13 +504,13 @@ _FLAVOR_CASES = [
     pytest.param(128, dict(sched_policy=SCHED_LPT_L2), _D128_FILE, id="d128-lpt_l2"),
     pytest.param(128, dict(tile_m=128, tile_n=128), _D128_FILE, id="d128-own_tile"),
     pytest.param(128, dict(bias="io", is_causal=True), _D128_FILE, id="d128-io_bias"),
+    pytest.param(128, dict(seq_q_lens_present=True, seq_kv_lens_present=True), _D128_FILE, id="d128-lengths"),
     # Vacuous bounds name no feature: a left bound at or beyond S_q + S_kv masks nothing.
     pytest.param(128, dict(is_causal=True, window_size_left=10**6), _D128_FILE, id="d128-vacuous_window"),
     # What D128 does not serve (config_sm90.D128_NOT_SERVED), each staying on D512.
     pytest.param(128, dict(has_sink=True), _D512_FILE, id="d128-sink"),
     pytest.param(128, dict(is_causal=True, window_size_left=16), _D512_FILE, id="d128-swa"),
     pytest.param(128, dict(is_causal=True, window_size_right=8), _D512_FILE, id="d128-right_band"),
-    pytest.param(128, dict(seq_q_lens_present=True, seq_kv_lens_present=True), _D512_FILE, id="d128-lengths"),
     pytest.param(128, dict(b=1, thd=True), _D512_FILE, id="d128-thd"),
     pytest.param(128, dict(pack_gqa=True), _D512_FILE, id="d128-pack_gqa"),
     pytest.param(128, dict(split_kv=2), _D512_FILE, id="d128-split"),
@@ -538,6 +538,27 @@ def test_sm90_adapter_picks_d128_for_what_it_serves(monkeypatch, d, declared, ex
     with pytest.raises(_TemplateNamed):
         api.compile()
     assert loads == [expected], loads
+
+
+def test_sm90_batch_invariant_d128_refuses_per_batch_lengths(monkeypatch):
+    """The batch-invariant D128 step does not clear the V tail past kv_len, so both the adapter and the template
+    refuse per-batch lengths on it; the unpinned declaration keeps the 64/64 body, and plain D128 keeps lengths."""
+    import dataclasses
+
+    from cudnn.sdpa.fwd import config_sm90
+
+    _spy_template_loads(monkeypatch)
+    lengths = dict(seq_q_lens_present=True, seq_kv_lens_present=True)
+    with pytest.raises(NotImplementedError, match="serves uniform lengths only"):
+        _api_at(128, batch_invariant=True, tile_m=128, tile_n=128, **lengths).check_support()
+    api = _api_at(128, batch_invariant=True, **lengths)
+    assert api.check_support() and api.flavor == (512, 512)
+    api = _api_at(128, tile_m=128, tile_n=128, **lengths)
+    assert api.check_support() and api.flavor == (128, 128)
+    params = dataclasses.replace(config_sm90.TemplateParams(), head_tile=128, batch_invariant=True, seq_kv_lens_present=True)
+    with pytest.raises(ValueError, match="serves uniform lengths only"):
+        config_sm90.validate_params(params, config_sm90.D128_FLAVOR)
+    config_sm90.validate_params(dataclasses.replace(params, seq_kv_lens_present=False), config_sm90.D128_FLAVOR)
 
 
 def test_sm90_adapter_tile_and_pack_gqa_messages_name_the_chosen_flavor(monkeypatch):

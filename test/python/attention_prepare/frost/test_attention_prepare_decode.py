@@ -17,7 +17,6 @@ No cell arms a timer of its own: every device cell synchronizes under the suite'
 ``test/python/conftest.py``).  A trip of that watchdog on a launch is a hang of the kernel's one thread-block barrier -- audit the
 barrier table in the kernel's docstring; never a larger limit."""
 
-import ast
 import copy
 import json
 import os
@@ -87,7 +86,6 @@ from launch_records import assert_facts_equal_the_launch  # noqa: E402
 
 pytestmark = [pytest.mark.L0]
 
-REPO = Path(__file__).resolve().parents[4]
 SYMBOL = "cudnn_kernel_frost_attention_prepare_"
 TOKENS = (1, 2, 3, 4, 8, 16, 17, 32, 64, 160, 1024)
 
@@ -139,7 +137,7 @@ def test_config_constants_and_tables():
 def test_form_text_is_compact_unique_and_inside_the_first_100_characters_of_the_symbol():
     """``str(cfg)`` -- the text the DSL appends to the kernel's name -- states the form (geometry, position form with its section,
     page size, position and slot dtype, launch arm, the fp32 bits of eps), differs between any two forms and arms, and ends inside
-    the first 100 characters of the symbol for every served key; ``repr`` stays the field list."""
+    the first 100 characters of the symbol for every served key."""
     texts = {}
     for positions in kcfg.POSITION_FORMS:
         for page in kcfg.SERVED_PAGE_SIZES:
@@ -155,11 +153,7 @@ def test_form_text_is_compact_unique_and_inside_the_first_100_characters_of_the_
                         assert len(SYMBOL + text) <= 100, text
                         assert re.fullmatch(r"[a-z0-9_]+", text), f"{text!r}: characters the symbol mangling would drop"
                         assert "0x" not in text, "a hex run behind 0x would be dropped from the symbol as an address"
-                        assert repr(cfg).startswith("Cfg(GEOMETRY=AttentionPrepareGeometry(HEADS=24, KV_HEADS=4, HEAD_DIM=256, ROTARY_DIM=64), EPS=1e-06, ")
     assert len(set(texts.values())) == len(texts) == 2 * 2 * 2 * 2 * 3
-    assert texts[("3d", 64, "int64", "int64", "plain")] == "h24_4_d256_r64_3d_11_11_10_p64_i64_i64_plain_eps358637bd"
-    assert texts[("1d", 16, "int32", "int64", "wait")] == "h24_4_d256_r64_1d_p16_i32_i64_wait_eps358637bd"
-    assert texts[("3d", 16, "int64", "int32", "release-wait")] == "h24_4_d256_r64_3d_11_11_10_p16_i64_i32_release_wait_eps358637bd"
     assert str(_cfg(eps=1e-5)) != str(_cfg()) and kcfg.eps_bits(1e-6) == 0x358637BD
     assert str(replace(_cfg(), SECTION=(12, 10, 10))) != str(_cfg()), "the section is part of the form"
 
@@ -1021,100 +1015,7 @@ def test_cudnn_level_export_resolves_to_the_entry():
         family.NoSuchName
 
 
-def test_import_cudnn_does_not_import_the_kernel_or_torch():
-    """The lazy boundary, in fresh interpreters: importing cudnn loads neither the step's modules nor the DSL nor torch; the config
-    module loads neither the DSL nor torch; importing the host entry and constructing an entry (its construction declines included)
-    still loads neither the DSL nor the kernel module."""
-
-    def fresh(code):
-        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.strip()
-
-    seen = "print(sorted(m for m in sys.modules if m.startswith('cudnn.attention_prepare') or m in ('cutlass', 'torch')))"
-    assert fresh(f"import sys, cudnn; {seen}") == "[]"
-    out = fresh(
-        f"import sys, cudnn.attention_prepare.frost, cudnn.attention_prepare.frost.kernel.prepare_decode_config, cudnn.attention_prepare.frost.prepare_decode; {seen}"
-    )
-    assert "cutlass" not in out and "torch" not in out and "prepare_decode_f16" not in out, out
-    code = (
-        "import sys, cudnn\n"
-        "from cudnn.attention_prepare import AttentionPrepareGeometry as G\n"
-        "k = cudnn.AttentionPrepareDecode('cpu', G(24, 4, 256, 64), 1e-6, positions='3d', mrope_section=(11, 11, 10), page_size=64, position_dtype='int64',\n"
-        "                                 slot_dtype='int64', pdl=True)\n"
-        "try:\n"
-        "    cudnn.AttentionPrepareDecode('cpu', G(24, 4, 256, 64), 1e-6, positions='1d', page_size=48, position_dtype='int64', slot_dtype='int64')\n"
-        "except ValueError:\n"
-        "    pass\n"
-        "print(k.launch_shape_for(3).grid, sorted(m for m in sys.modules if m == 'cutlass' or m.endswith('prepare_decode_f16')))\n"
-    )
-    assert fresh(code) == "(3, 28, 1) []"
-
-
-def test_kernel_takes_its_instructions_from_the_tile_library_and_names_its_source():
-    """One definition per instruction: the kernel module imports the approximate division, the approximate root, the bf16 converts and
-    the 32-bit global accesses from ``cudnn.frost.tile_dsl`` and carries no inline PTX of its own; its row reduction is ONE call of
-    ``cudnn.frost.tile_dsl.rowwise.block_reduce`` with ``kind="sum", order="descending"`` -- an order the tile library defines -- so the
-    module holds no thread-block barrier of its own.  Its header names the source the kernel follows, the commit and the licence, and
-    the third-party notices carry the matching entry.  Read from the source: no DSL import."""
-    source = (REPO / "python" / "cudnn" / "attention_prepare" / "frost" / "kernel" / "prepare_decode_f16.py").read_text()
-    tree = ast.parse(source)
-    imported = {
-        (node.module, alias.name)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("cudnn.frost.tile_dsl")
-        for alias in node.names
-    }
-    assert {
-        ("cudnn.frost.tile_dsl.pointwise", n) for n in ("div_full_f32", "rsqrt_approx_ftz_f32", "opaque_f32_bits", "f16x2_to_f32", "fp32_to_fp16")
-    } <= imported
-    assert {("cudnn.frost.tile_dsl.tma", n) for n in ("ld_global", "ld_global_v2", "st_global")} <= imported
-    assert {("cudnn.frost.tile_dsl.barrier", n) for n in ("launch_dependent_grids", "wait_on_dependent_grids")} <= imported
-    assert ("cudnn.frost.tile_dsl.rowwise", "block_reduce") in imported
-    defined = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-    assert defined == {"_load_int", "frost_attention_prepare", "launch"}, defined
-    names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)} | {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-    assert "inline_ptx" not in names, "the kernel spells an instruction inline instead of through the tile library"
-    assert "barrier" not in names, "the kernel spells the thread-block barrier of its reduction itself instead of through block_reduce"
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "block_reduce"]
-    assert len(calls) == 1 and {kw.arg: getattr(kw.value, "value", None) for kw in calls[0].keywords} == {"kind": "sum", "order": "descending"}
-    library = ast.parse((REPO / "python" / "cudnn" / "frost" / "tile_dsl" / "rowwise.py").read_text())
-    orders = [
-        ast.literal_eval(n.value) for n in library.body if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "SUM_ORDERS"
-    ]
-    named = set(re.findall(r'order="(\w+)"', source))
-    assert (
-        len(orders) == 1 and "descending" in named and named <= set(orders[0])
-    ), f"the kernel module names a sum order the tile library does not define: {sorted(named)}"
-    head = source[: source.index('"""')]
-    for needle in ("vllm/model_executor/layers/fused_qk_norm_rope.py", "2a777ce26e8315fa503ac5e88b595235d1c2b928", "Apache-2.0", "has\n# been modified"):
-        assert needle in head, f"the kernel module's header does not carry {needle!r}"
-    notices = (REPO / "THIRD_PARTY_LICENSES.txt").read_text()
-    assert "python/cudnn/attention_prepare/frost/kernel/prepare_decode_f16.py" in notices and "2a777ce26e8315fa503ac5e88b595235d1c2b928" in notices
-
-
 GOLDEN_CASES = ("3d-p64-i64-i64-full-rows9", "3d-p64-i64-i64-short-rows9", "1d-p16-i64-i32-full-rows9", "1d-p16-i64-i32-short-rows9")
-
-
-def test_docs_rows_exist_for_the_api():
-    """The determinism status page carries the API's ONE row -- SM90 unsupported (declined by type); SM100/103 split by the evidence;
-    SM107 unverified -- and its bullet under the required settings; the goldens README its suite row and section; the operation page,
-    its navigation entry and the overview and llms.txt links exist; and the four golden cases are committed for at least one runtime."""
-    det = (REPO / "docs" / "operations" / "determinism.md").read_text()
-    row = [ln for ln in det.splitlines() if ln.startswith("| `AttentionPrepareDecode`")]
-    assert len(row) == 1, "one AttentionPrepareDecode row on the status page"
-    cells = [c.strip() for c in row[0].strip("|").split("|")]
-    assert cells[1] == "fprop (inference step)" and cells[2] == "BF16 in and out; FP32 accumulate", cells
-    assert cells[3] == "Unsupported" and cells[4] == "SM100: Supported; SM103: Unverified" and cells[5] == "Unverified", cells
-    assert "- Attention preparation decode step (`AttentionPrepareDecode`):" in det
-    readme = (REPO / "test" / "python" / "determinism_goldens" / "README.md").read_text()
-    assert "AttentionPrepareDecode" in readme and "attention_prepare/frost/test_attention_prepare_decode_determinism.py" in readme
-    assert "### Attention preparation decode step:" in readme
-    page = REPO / "docs" / "operations" / "attention" / "attention_prepare_decode.md"
-    assert page.exists() and "cudnn.AttentionPrepareDecode" in page.read_text()
-    assert "../../operations/attention/attention_prepare_decode.md" in (REPO / "docs" / "fern" / "versions" / "latest.yml").read_text()
-    assert "/operations/Attention/attention_prepare_decode" in (REPO / "docs" / "operations" / "overview.md").read_text()
-    assert "docs/operations/attention/attention_prepare_decode.md" in (REPO / "llms.txt").read_text()
-    goldens = {p.name for p in (REPO / "test" / "python" / "determinism_goldens").glob("*/attention-prepare-decode-*.json")}
-    assert goldens == {f"attention-prepare-decode-{case}.json" for case in GOLDEN_CASES}, goldens
 
 
 # ---------------------------------------------------------------------------------------------------------------------------

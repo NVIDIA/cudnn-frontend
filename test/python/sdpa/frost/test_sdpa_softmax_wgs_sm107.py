@@ -15,8 +15,7 @@ and declined typed everywhere else (the one-batch-entry paths hand-unroll two su
 Tiers: CPU contract (the record field, the measured rule, the factory's derived warp table / split / arriver counts, the pool equality, the
 TMEM map, the bias budget at three slabs, the typed declines of the factory and the adapter incl. the knob-less rule cells), host rendering pins
 (sm_107a trace-compile: the three-group renderings of the default class carry the split (``USETMAXREG`` 4 = 2 INCREASE sites + 2 DECREASE), no
-cluster drain, the bit-word mask form, and spill within the measured bound; the two-group renderings' byte identity to the committed records is
-pinned by the streamed module), GPU (Rubin): the DEFAULT class knob-less on both tiles (the pick -> record -> plan chain end to end, the
+cluster drain, the bit-word mask form, and spill within the measured bound), GPU (Rubin): the DEFAULT class knob-less on both tiles (the pick -> record -> plan chain end to end, the
 record's ``softmax_wgs`` read off the loaded module) and the public option on the bias-only pair item (a ring wrap with a dead chunk tail, a
 zero-length row in a chunk) -- the fp64 oracle and BITWISE equality with the two-group kernel.
 """
@@ -346,17 +345,18 @@ def _case_inputs(case, dtype, *, kv_mask_p=None, table=None):
 
 def _spy_loaded_records(monkeypatch):
     """Record the ``TemplateParams`` of every kernel module the adapter loads (the record the EXECUTED plan carries; a memoised load still
-    passes through the spy): the compiled record is not on the graph's public surface, so a knob-less cell reads its form here."""
+    passes through the spy): the compiled record is not on the graph's public surface, so a knob-less cell reads its form here.
+    Spies ``load_template``, which both the ordered body dispatch and a fixed implementation entry (``selected_kernel``) reach."""
     from cudnn.sdpa.fwd import api_dsl
 
     seen = []
-    real = api_dsl._load_sm100_kernel_module
+    real = api_dsl.load_template
 
-    def spy(flavor, params, *a, **kw):
+    def spy(path, params, *a, **kw):
         seen.append(params)
-        return real(flavor, params, *a, **kw)
+        return real(path, params, *a, **kw)
 
-    monkeypatch.setattr(api_dsl, "_load_sm100_kernel_module", spy)
+    monkeypatch.setattr(api_dsl, "load_template", spy)
     return seen
 
 
