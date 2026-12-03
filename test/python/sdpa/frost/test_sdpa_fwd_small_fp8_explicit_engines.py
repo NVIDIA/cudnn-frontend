@@ -93,8 +93,9 @@ def test_paged_swap_ab_fixed_record_and_live_columns(monkeypatch, d, sq, group, 
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
     import test_sdpa_fwd_paged_sm100 as paged
 
-    if torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("paged small-head swap-AB retains its SM100-only contract")
+    cc = torch.cuda.get_device_capability()
+    if cc != (10, 0) and not (cc == (10, 3) and d <= 64):
+        pytest.skip("paged small-head swap-AB is SM100-only above D64")
     record = (20529, SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=split).to_public())
 
     def forbidden(*args, **kwargs):

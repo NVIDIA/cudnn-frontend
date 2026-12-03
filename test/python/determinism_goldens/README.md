@@ -20,6 +20,36 @@ test checked every head against the CPU oracle and stressed the same two-stage
 KV ring for 512 warm and 512 poisoned launches. This suite qualifies forward.
 [Regression suite](../sdpa/frost/test_sdpa_d192_pack_split_sm107.py)
 
+### SM100 / SM103 paged D64 FP8 swap-AB decode route (2026-12-01)
+
+Paged per-tensor FP8 D64 decode with S_Q * G <= 8 now defaults to the swap-AB tile on cc 10.0 and cc 10.3. Paged D64 swap-AB
+was SM100-only before this change. `TestNativeFp8DecodeDeterminism` now runs on SM103 as well; its D128 cases still skip
+there. `TestNativeFp8D64PagedDecode` adds the automatic route with a sink and a window together, at split 1 and 4, against
+the FP64 reference.
+
+| GPU | Runtime | Result |
+|---|---|---|
+| B200 (cc 10.0, 148 SMs, 1000 W) | cuDNN 9.28.1.4, Torch 2.14.1+cu130, CuTeDSL 4.8.0 | 163 passed, 10 skipped |
+| B300 SXM6 AC (cc 10.3, 148 SMs, 1100 W) | same | 93 passed, 80 skipped |
+
+- **Skips:** on both parts, every golden check skips because these runtimes have no recorded golden. On B300 the rest are
+  the D128 and SM100-only cases.
+- **D64 checks on both parts:**
+  - fixed-input replay;
+  - batch insertion, reordering, duplication and B513;
+  - retained-capture restore;
+  - warm refill: 1776 CTAs, five stage refills, 256 warm + 256 poisoned launches, 0 wrong;
+  - the unsafe-ring control fails 200 of 200 launches.
+- **Not run:** no golden was recorded, and nothing ran under a sanitizer on SM103.
+
+```bash
+cd test/python
+pytest -m L0 -n 0 -rs "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8D64PagedDecode" \
+  "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8DecodeDeterminism" \
+  "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8Decode" \
+  "sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestDenseFp8SwapAB" sdpa/frost/test_sdpa_fwd_small_fp8_explicit_engines.py
+```
+
 ### SM90 batch-invariant SDPA forward
 
 Engine 20571 (`sdpa_fwd_sm90_bi`, the `BATCH_INVARIANT` numerical note) kept O and FP32 Stats bytewise across every phase,
@@ -30,7 +60,7 @@ every (request, token) row was compared with the THD full prefill.
 | Check | Measured result |
 | --- | --- |
 | Dense padded prefill, THD-Q prefill over paged K/V (page 16, permuted tables, NaN in every unused pool row), chunked THD prefill (cuts at 300, 512, 700), dense-Q paged decode at positions 0, 63, 64, 511, 512, 1023, 1099, THD-Q paged multi-token decode (page 8), THD decode | All rows matched bytewise; FP16 and BF16 at D64, D128, (192, 128), D256 and D512, and at D128 with sinks and a 200-key left window (H100; the FP16 head-dim, sink/window and split cases also on H200) |
-| Every plan the note offers (PackGQA, scheduler order, fused or `KV_CHUNK_SPLIT` split, with and without a sink; FP16 and BF16), a repeat, CUDA Graph replay | Matched bytewise |
+| Every plan the note offers (PackGQA, scheduler order, fused or `KV_CHUNK_SPLIT` split, with and without a sink; FP16 and BF16), a repeat, CUDA Graph replay; dense-Q paged decode, THD-Q paged decode and THD-Q paged multi-token decode each ran a split plan | Matched bytewise |
 | Dense unpadded prefill (requests of 1100 and 517 tokens, FP16 and BF16 D128), every plan the note offers, including the D128 body's 128 x 128 placement | Matched the THD rows bytewise |
 | Permuted (3, 0, 2, 1), isolated (1), duplicated (0, 0, 2) and mixed (2, 1, 1, 3, 0) batches | Matched bytewise |
 | FP64 reference | max abs O error below 2e-2 (BF16) / 4e-3 (FP16), Stats below 1e-4 |
