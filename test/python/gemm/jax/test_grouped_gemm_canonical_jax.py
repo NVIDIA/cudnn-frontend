@@ -356,7 +356,7 @@ def test_jax_wgrad_backward_checks_the_operand_gpu(monkeypatch):
     """An eager array is checked on its own GPU; a traced one, which has no placement, on the current GPU."""
     skip_unless_sm100()
     import cudnn
-    from cudnn.gemm.cutedsl.grouped.wgrad import api as wgrad_api
+    import cudnn.gemm.cutedsl.grouped.wgrad.api as wgrad_api
 
     arrays = wgrad_problem((256,))
     inputs = {name: jnp.asarray(array) for name, array in arrays.items()}
