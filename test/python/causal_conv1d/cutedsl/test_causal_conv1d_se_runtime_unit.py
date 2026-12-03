@@ -61,6 +61,15 @@ def test_capturing_stream_queries_its_context_not_the_stream(monkeypatch):
     assert _runtime().stream_multiprocessors(0) == 108
 
 
+def test_missing_dsl_names_the_cutedsl_extra(monkeypatch):
+    from cudnn.causal_conv1d_se import packed
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(buffers, "cutedsl_state", lambda: (False, None))
+    with pytest.raises(ImportError, match="requires the cutedsl extra"):
+        packed._require_dsl()
+
+
 def test_older_driver_queries_the_launch_streams_converted_context(monkeypatch):
     cuda = _driver(monkeypatch, 12090)
     monkeypatch.setattr(cuda, "cuStreamGetCtx", lambda stream: (cuda.CUresult.CUDA_SUCCESS, "converted-green"))

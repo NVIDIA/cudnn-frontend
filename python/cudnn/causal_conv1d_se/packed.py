@@ -48,7 +48,7 @@ def _require_dsl():
 
     installed, version = cutedsl_state()
     if not installed or cutedsl_too_old(version):
-        raise ImportError(cutedsl_requirement_error("packed causal_conv1d"))
+        raise ImportError(cutedsl_requirement_error("packed causal_conv1d", require_installed=True))
 
 
 def _validate(x, weight, cu, bias, initial, silu, return_final):
