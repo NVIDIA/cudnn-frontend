@@ -2587,6 +2587,9 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
         if padded_shape(facts) != (128, 128) or facts.s_q > (tile_m // g) * ((knobs.cga if knobs else None) or 1):
             return True
         return _sm100_fp8_window_split_pack(caps, facts, knobs.cga if knobs else None)
+    if caps.is_fp8:
+        # The Rubin FP8 multi-Q body (CGA 2 unless pinned): decode-shaped graphs only (S_q tokens within one cluster's packed rows).
+        return facts.s_q > (tile_m // g) * ((knobs.cga if knobs else None) or 2)
     body = select_sm107_half_geometry(facts, replace(knobs or SdpaFwdKnobs(), pack_gqa=True))
     return facts.s_q > body.softmax_wgs * (body.query_tile // g) * body.cga
 
