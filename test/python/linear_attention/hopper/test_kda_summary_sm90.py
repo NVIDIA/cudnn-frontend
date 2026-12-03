@@ -201,12 +201,15 @@ def test_unseeded_summary_dispatch_on_rebind(backward, monkeypatch):
     handle = get_handle(workspace.device)
 
     def execute(expected):
+        # A missed write must not inherit the result of the previous launch.
+        bindings[state_t].fill_(float("nan"))
+        bindings[trans_t].fill_(float("nan"))
         launches.clear()
         graph.execute(bindings, workspace, handle=handle)
         assert launches == [expected]
         return dict(state=bindings[state_t], transition=bindings[trans_t])
 
-    expected = {k: v.clone() for k, v in execute(packed).items()}
+    expected = snapshot(execute(packed))
     for name, tensor in tensors.items():
         if name == "cu":
             continue
