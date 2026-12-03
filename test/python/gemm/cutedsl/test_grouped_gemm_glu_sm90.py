@@ -104,7 +104,7 @@ def run_glu(problem, act="swiglu", schedule=None, **kwargs):
     import cudnn
 
     with override_schedule(schedule):
-        return cudnn.ops.grouped_gemm_glu_forward(
+        args = dict(
             a_tensor=problem["a"],
             sfa_tensor=None,
             padded_offsets=problem["offsets"],
@@ -114,8 +114,10 @@ def run_glu(problem, act="swiglu", schedule=None, **kwargs):
             c_dtype=problem["out_dtype"],
             d_dtype=problem["out_dtype"],
             act_func=act,
-            **{"generate_c": True, **kwargs},
+            generate_c=True,
         )
+        # kwargs override the defaults above, so a test can replace any argument (e.g. the rejection cases).
+        return cudnn.ops.grouped_gemm_glu_forward(**{**args, **kwargs})
 
 
 def check_glu(problem, result, act="swiglu", linear_offset=None, with_c=True):
@@ -423,7 +425,7 @@ def run_dglu(problem, act="dswiglu", dprob=None, **kwargs):
     import cudnn
 
     dprob = torch.zeros_like(problem["prob"]) if dprob is None else dprob
-    return cudnn.ops.grouped_gemm_dglu_backward(
+    args = dict(
         a_tensor=problem["a"],
         c_tensor=problem["c"],
         sfa_tensor=None,
@@ -436,8 +438,9 @@ def run_dglu(problem, act="dswiglu", dprob=None, **kwargs):
         b_major=problem["b_major"],
         d_dtype=problem["out_dtype"],
         act_func=act,
-        **kwargs,
     )
+    # kwargs override the defaults above, so a test can replace any argument (e.g. the rejection cases).
+    return cudnn.ops.grouped_gemm_dglu_backward(**{**args, **kwargs})
 
 
 def check_dglu(problem, result, act="dswiglu", linear_offset=None, round_dgrad=False):
