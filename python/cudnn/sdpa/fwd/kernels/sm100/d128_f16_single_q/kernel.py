@@ -2422,28 +2422,27 @@ def _bi_merge(acc, big_m, big_l, chunk_m, chunk_l, o_base):
 
 @cute.jit
 def _bi_finalize(big_m, big_l, sink_logit):
-    """The class's row finish, in the fixup's forms: ``inv = rcp(L)`` and ``lse2 = M + lg2(L)`` (an empty row: 0 and -inf);
-    a sink is one more merge with a virtual key of logit ``sink`` (natural units) and no value. Returns ``(inv, lse)`` with
-    the Stats in the plan's base."""
+    """The class's row finish, ``sm90/bi_class.normalize`` with ``M`` already scaled: ``inv = rcp(L)`` and
+    ``lse2 = M + lg2(L)``; a sink is one more merge with a virtual key of logit ``sink`` (natural units) and no value. A row
+    with no real key (``L = 0``) keeps ``inv = 0`` and stores ``-inf``, or the sink logit itself, as the split's fixup does.
+    Returns ``(inv, lse)`` with the Stats in the plan's base."""
     zero = cutlass.Float32(0.0)
-    inv, lse2 = zero, cutlass.Float32(float("-inf"))
-    if cutlass.const_expr(sink_logit is None):
-        if big_l > zero:
+    inv, lse = zero, cutlass.Float32(float("-inf"))
+    if cutlass.const_expr(sink_logit is not None):
+        lse = fp_rn.mul(sink_logit, cutlass.Float32(1.4426950408889634)) if cutlass.const_expr(CFG.STATS_LOG2) else sink_logit
+    if big_l > zero:
+        lse2 = zero
+        if cutlass.const_expr(sink_logit is None):
             inv = fp_rn.rcp(big_l)
             lse2 = fp_rn.add(big_m, fp_rn.lg2(big_l))
-    else:
-        s2 = fp_rn.mul(sink_logit, cutlass.Float32(1.4426950408889634))
-        sink_top = s2
-        sink_a = zero
-        if big_l > zero:
+        else:
+            s2 = fp_rn.mul(sink_logit, cutlass.Float32(1.4426950408889634))
             sink_top = cute.arch.fmax(big_m, s2)
             sink_a = fp_rn.ex2(fp_rn.add(big_m, -sink_top))
-        mass = fp_rn.fma(big_l, sink_a, fp_rn.ex2(fp_rn.add(s2, -sink_top)))
-        inv = fp_rn.mul(sink_a, fp_rn.rcp(mass))
-        lse2 = fp_rn.add(sink_top, fp_rn.lg2(mass))
-    lse = lse2
-    if cutlass.const_expr(not CFG.STATS_LOG2):
-        lse = fp_rn.mul(lse2, cutlass.Float32(0.6931471805599453))
+            mass = fp_rn.fma(big_l, sink_a, fp_rn.ex2(fp_rn.add(s2, -sink_top)))
+            inv = fp_rn.mul(sink_a, fp_rn.rcp(mass))
+            lse2 = fp_rn.add(sink_top, fp_rn.lg2(mass))
+        lse = lse2 if cutlass.const_expr(CFG.STATS_LOG2) else fp_rn.mul(lse2, cutlass.Float32(0.6931471805599453))
     return inv, lse
 
 

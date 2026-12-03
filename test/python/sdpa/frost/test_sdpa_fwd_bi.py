@@ -617,13 +617,57 @@ def test_keyless_row_stores_the_sink():
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
     vp[o], vp[st] = out["o"], out["stats"]
     run = _Run(g, vp, out, [], _plans(g))
-    assert any(run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1 for plan in run.plans)
+    # On SM100 the generic split capability declines this padded, unpaged graph, so its plans are all fused.
+    if _SM == 90:
+        assert any(run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1 for plan in run.plans)
     for plan in run.plans:
         run.launch(plan)
         assert torch.equal(_bits(out["o"][0]), _bits(torch.zeros_like(out["o"][0]))), "a keyless row's O is +0"
         expected = sink.view(H_Q, 1).expand(H_Q, s_q)
         assert torch.equal(_bits(out["stats"][0, :, :, 0]), _bits(expected.contiguous())), "a keyless row's Stats is its sink logit"
         assert not out["o"][1].isnan().any() and not out["stats"][1].isnan().any()
+
+
+@pytest.mark.L0
+def test_keyless_paged_decode_row_stores_the_sink():
+    """Paged decode, where every class offers fused and split plans: a keyless row stores O = +0 and the sink logit as
+    Stats under every plan, and every plan stores the same bits."""
+    dtype, d, b = torch.bfloat16, 128, 2
+    reqs = _problem(dtype, d)
+    sink = torch.tensor([float("-inf"), 0.9375] * (H_Q // 2), device="cuda").view(1, H_Q, 1, 1)
+    g, vp = _graph(dtype), {}
+    q = torch.randn(b, H_Q, 1, d, generator=torch.Generator(device="cuda").manual_seed(5), device="cuda").to(dtype)
+    qi, si = g.tensor_like(q), g.tensor_like(sink)
+    vp.update({qi: q, si: sink})
+    kv, paging = _paged_kv(g, reqs, [(0, 0, 0), (0, 0, 1100)], d, dtype, 64, vp)
+    ql, kl = _lengths(g, [1, 1], vp), _lengths(g, [0, 1100], vp)
+    o, st = g.sdpa(
+        q=qi,
+        k=kv["k"],
+        v=kv["v"],
+        generate_stats=True,
+        attn_scale=1.0 / math.sqrt(d),
+        use_padding_mask=True,
+        seq_len_q=ql,
+        seq_len_kv=kl,
+        sink_token=si,
+        **paging,
+    )
+    out = {"o": torch.empty_like(q), "stats": torch.empty(b, H_Q, 1, 1, dtype=torch.float32, device="cuda")}
+    o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
+    st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
+    vp[o], vp[st] = out["o"], out["stats"]
+    run = _Run(g, vp, out, [], _plans(g))
+    splits = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for plan in run.plans}
+    assert splits == {0, 1}, splits
+    first = None
+    for plan in run.plans:
+        run.launch(plan)
+        bits = (_bits(out["o"]).clone(), _bits(out["stats"]).clone())
+        assert torch.equal(bits[0][0], _bits(torch.zeros_like(out["o"][0]))), "a keyless row's O is +0"
+        assert torch.equal(bits[1][0, :, 0, 0], _bits(sink.view(H_Q).contiguous())), "a keyless row's Stats is its sink logit"
+        first = first or bits
+        assert torch.equal(bits[0], first[0]) and torch.equal(bits[1], first[1]), run.g.get_plan_name_at_index(plan)
 
 
 _SERDES_CHILD = r"""
