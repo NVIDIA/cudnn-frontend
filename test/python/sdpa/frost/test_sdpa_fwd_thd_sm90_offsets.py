@@ -351,6 +351,23 @@ def test_sm90_thd_cuda_graph_replay_reads_new_offsets():
         graph.reset()
 
 
+def _check_packed_score_max(stor, geom, q_lens, kv_lens, maxima, starts, scale, *, causal=False):
+    expected = torch.full_like(maxima, _SENTINEL, dtype=torch.float64)
+    for nq, nk, q0, k0, m0 in zip(q_lens, kv_lens, geom["q"][0], geom["k"][0], starts, strict=True):
+        if nk:
+            q = stor["q"][q0 : q0 + nq].double().transpose(0, 1)
+            k = stor["k"][k0 : k0 + nk].double().permute(1, 2, 0)
+            logits = (q @ k) * scale
+            if causal:
+                hidden = torch.ones((nq, nk), dtype=torch.bool, device=q.device).triu(1)
+                logits.masked_fill_(hidden, -torch.inf)
+            expected[m0 : m0 + nq] = logits.amax(-1).T
+        else:
+            expected[m0 : m0 + nq] = -torch.inf
+    torch.testing.assert_close(maxima.double(), expected, atol=1e-5, rtol=1e-5)
+    assert (maxima[expected == _SENTINEL] == _SENTINEL).all()
+
+
 @pytest.mark.parametrize(
     ("packing", "dtype", "scale", "heads"),
     [("token_major", torch.bfloat16, 0.125, 2), ("head_major", torch.float16, -0.125, 2), ("token_major", torch.bfloat16, 0.125, 128)],
@@ -364,21 +381,8 @@ def test_sm90_thd_mla_score_max_replay(packing, dtype, scale, heads):
     )
     maxima = stor["stats"] if packing == "token_major" else stor["stats"].T
 
-    def check(q_lens, kv_lens, starts):
-        expected = torch.full_like(maxima, _SENTINEL, dtype=torch.float64)
-        for idx, (nq, nk) in enumerate(zip(q_lens, kv_lens)):
-            q0, k0, m0 = geom["q"][0][idx], geom["k"][0][idx], starts[idx]
-            if nk:
-                q = stor["q"][q0 : q0 + nq].double().transpose(0, 1)
-                k = stor["k"][k0 : k0 + nk].double().permute(1, 2, 0)
-                expected[m0 : m0 + nq] = (q @ k * scale).amax(-1).T
-            else:
-                expected[m0 : m0 + nq] = -torch.inf
-        torch.testing.assert_close(maxima.double(), expected, atol=1e-5, rtol=1e-5)
-        assert (maxima[expected == _SENTINEL] == _SENTINEL).all()
-
     starts = geom["stats"][0]
-    check(q_lengths, kv_lengths, starts)
+    _check_packed_score_max(stor, geom, q_lengths, kv_lengths, maxima, starts, scale)
     graph = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.graph(graph):
@@ -392,7 +396,7 @@ def test_sm90_thd_mla_score_max_replay(packing, dtype, scale, heads):
         offsets.copy_((torch.tensor(new_starts + [geom["stats"][1] + 4], device="cuda") * h.ts["stats"]).view_as(offsets))
         maxima.fill_(_SENTINEL)
         graph.replay()
-        check(q_lengths, kv_lengths, new_starts)
+        _check_packed_score_max(stor, geom, q_lengths, kv_lengths, maxima, new_starts, scale)
         previous = maxima.clone()
         maxima.fill_(_SENTINEL)
         graph.replay()
@@ -411,6 +415,7 @@ def test_sm90_packed_mla_causal_tile_order(heads):
     options = dict(h_q=heads, h_kv=heads, mask="causal", stats="token_major", score_max=True)
     packed, natural, geom = _run_padded(*args, **options, sched_policy=SCHED_NATURAL)
     _check(args[0], args[1], packed, natural, geom, "causal")
+    _check_packed_score_max(natural, geom, args[0], args[1], natural["stats"], geom["stats"][0], 1.0 / math.sqrt(packed["q"].size(-1)), causal=True)
     _, lpt, _ = _run_padded(*args, **options, sched_policy=SCHED_LPT)
     for port in ("o", "stats"):
         assert torch.equal(natural[port], lpt[port])
