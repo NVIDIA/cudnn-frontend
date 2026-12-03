@@ -43,6 +43,7 @@ from .kernels.sm90.f16_three_wg import contract as _sm90_three_wg_owner
 from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi_owner
 from .kernels.sm90.d128_f16_multi_q import contract as _sm90_d128_owner
 from cudnn.sdpa import graph_analyzer as ga
+from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole
 from cudnn.sdpa.fwd.config_sm80 import graph_tile_domains as _sm80_graph_tile_domains
 from cudnn.sdpa.fwd.config_sm100 import (
     d256_mxfp8_pair_leg,
@@ -125,6 +126,7 @@ from .kernels.sm107.d128_fp8_swap_ab import contract as _sm107_swap_fp8_owner
 from .kernels.sm107 import mxfp8_contract as _sm107_mxfp8
 from .kernels.sm100.d128_fp8_dual_kv import contract as _small_fp8_dual_kv
 from .kernels.sm100.d128_fp8_swap_ab import contract as _small_fp8_swap_ab
+from .kernels.sm100.small_fp8_contract import in_domain as _sm100_small_fp8_domain
 from .kernels.sm100.d192_f16_multi_q import contract as _d192_half_multi_q
 from .kernels.sm100.d128_f16_single_q import contract as _half_single_q
 from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi_owner
@@ -1320,8 +1322,32 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
     its packed d32-d256 set resolves to, so candidate generation and the study
     keys follow the owner's packing contract.
     """
-    if not capabilities.pack_gqa_requires_divisible or capabilities.implementation or capabilities.sm_lo != 107:
+    if not capabilities.pack_gqa_requires_divisible:
+        return False
+    if capabilities.implementation == _half_single_q.NAME:
+        # The single-Q body packs the whole group on its D128 flavor (dead tail rows) but for windowed launches below one
+        # wave; D64 keeps the divisor rule.
+        return not (64 < max(facts.d_qk, facts.d_v) <= 128 and _single_q_packs_whole(facts))
+    if capabilities.implementation:
         return capabilities.pack_gqa_requires_divisible
+    if capabilities.sm_lo != 107:
+        # The SM100 / SM103 FP8 policy row answers for its d64 / d128 per-tensor bodies, which pack the whole group.
+        if capabilities.is_fp8 and not capabilities.is_mxfp8:
+            return not _sm100_small_fp8_domain(facts)
+        # The SM100 / SM103 half row lowers a CGA 1 D128 packed set past swap-AB's eight live columns onto the single-Q
+        # tile; it answers for its whole-group form on decode-shaped graphs (S_q tokens within one 128-row tile).
+        g = facts.h_q // facts.h_kv if facts.h_kv else 0
+        return not (
+            100 <= capabilities.sm_lo
+            and capabilities.sm_hi < 107
+            and not (capabilities.is_fp8 or capabilities.is_mxfp8)
+            and 64 < max(facts.d_qk, facts.d_v) <= 128
+            and (knobs is None or knobs.cga in (None, 1))
+            and 1 < g <= 128
+            and 8 < facts.s_q * g
+            and facts.s_q <= 128 // g
+            and _single_q_packs_whole(facts)
+        )
     if capabilities.is_fp8 or capabilities.is_mxfp8 or not _sm107_shared_half.in_domain(facts):
         return True
     try:
@@ -1329,6 +1355,10 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
     except ValueError:
         return True
     return getattr(geometry, "pack_gqa_requires_divisible", True)
+
+
+def _single_q_packs_whole(facts) -> bool:
+    return decode_tile_packs_whole(facts.b, facts.h_kv, facts.window_left is not None, facts.device_sm_count or 0)
 
 
 def pack_gqa_partial(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
@@ -4462,6 +4492,7 @@ def _sm100_small_fp8_specs():
         cgas_by_d_shape=(((64, 64), frozenset({1})),),
         split_cgas_by_d_shape=(),
         swap_abs=frozenset(),
+        pack_gqa_requires_divisible=False,
     )
     multi_q = replace(base, implementation=_small_fp8_multi_q.NAME)
     dual_kv = replace(
