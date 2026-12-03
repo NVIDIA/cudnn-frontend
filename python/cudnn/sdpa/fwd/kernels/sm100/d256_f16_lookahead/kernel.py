@@ -493,7 +493,7 @@ def _kernel(
         nvvm.setmaxregister(CFG.OTHER_REGS, nvvm.SetMaxRegisterAction.DECREASE)
 
     # A runtime attn_scale may be negative: BMM1 negates S for it (the MMA role) and every per-score constant runs at
-    # |scale|. Each role derives its part after its register reallocation (a prologue value spills the correction role).
+    # |scale|; each role derives its part (runtime_scale_magnitude).
     if warp_idx >= CFG.SOFTMAX_WG0_BASE and warp_idx < CFG.SOFTMAX_WG0_BASE + CFG.SOFTMAX_WG_WARPS:
         nvvm.setmaxregister(CFG.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
         _softmax_warp_group(
