@@ -5254,15 +5254,18 @@ def _epilogue_gate_ctor_kwargs(facts: "ga.SdpaGraphFacts", ctor_params: frozense
 def _thd_offsets_unread(engine_name, facts, api):
     """Legs measured to mis-address a padded THD layout: they address sequences at the length prefixes and never read the
     offsets the graph binds. Other legs outside the origin-aware set are not audited yet (support/README.md)."""
-    if not facts.thd or facts.has_paged_kv or getattr(api, "thd_decode_leg", False):
+    if not facts.thd or getattr(api, "thd_decode_leg", False):
         return False
     from .thd_origins import graph_origin_specs
 
     if all(origin is None for origin in graph_origin_specs(facts)):
         return False
+    dims = (facts.d_qk, facts.d_v)
+    if facts.has_paged_kv:
+        return (engine_name, dims) in (("sdpa_fwd_sm100_d192_multi_q", (192, 128)), ("sdpa_fwd_sm100_d512_role_split", (512, 512)))
     if engine_name == "sdpa_fwd_sm100_d128_multi_q":
-        return (facts.d_qk, facts.d_v) == (64, 64) and api.cga == 1
-    return engine_name == "sdpa_fwd_sm100_d256_lookahead" and (facts.d_qk, facts.d_v) == (192, 192)
+        return dims == (64, 64)
+    return engine_name == "sdpa_fwd_sm100_d256_lookahead" and dims == (192, 192)
 
 
 def lower_dsl_prefill(

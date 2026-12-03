@@ -68,6 +68,7 @@ def _run_padded_full(
     lead=None,
     slack=0,
     handles=False,
+    sink=False,
 ):
     """Build and execute a padded THD forward graph on the SM90 row; returns the packed Q/K/V,
     the O (and Stats) storage and the per-port geometry. ``stats`` is None, ``"token_major"``
@@ -134,6 +135,12 @@ def _run_padded_full(
     slk = torch.tensor(lens_kv, dtype=torch.int32, device=dev).view(b, 1, 1, 1)
     sq, skv = g.tensor_like(slq), g.tensor_like(slk)
     vp[sq], vp[skv] = slq, slk
+    sink_kw = {}
+    if sink:
+        sink_t = torch.randn(1, h_q, 1, 1, generator=torch.Generator(device=dev).manual_seed(seed + 1), device=dev, dtype=torch.float32)
+        sink_node = g.tensor_like(sink_t)
+        vp[sink_node] = sink_t
+        sink_kw["sink_token"] = sink_node
     o, st = g.sdpa(
         name="sdpa",
         q=t["q"],
@@ -145,6 +152,7 @@ def _run_padded_full(
         seq_len_q=sq,
         seq_len_kv=skv,
         **_mask_graph_kwargs(mask),
+        **sink_kw,
     )
     ts_o = h_q * d
     o.set_output(True).set_dim([b, h_q, s_max_q, d]).set_stride([s_max_q * ts_o, d, ts_o, 1])
