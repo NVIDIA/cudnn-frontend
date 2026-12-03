@@ -56,6 +56,10 @@ def _output_dtypes():
 class GroupedGemmDgluBf16API(APIBase):
     """Descriptor-first lifecycle API for the source BF16 dGLU kernel."""
 
+    #: Bytes of the caller's streaming signal workspace with ``streaming_signal_capacity``; None without it (also for
+    #: instances that skip ``__init__``).
+    streaming_workspace_bytes: Optional[int] = None
+
     supports_glu_layouts = GLU_LAYOUTS
 
     def __init__(

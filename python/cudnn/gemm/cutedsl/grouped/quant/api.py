@@ -1739,7 +1739,9 @@ def grouped_gemm_quant_wrapper_sm100(
         use_dynamic_sched,
         use_single_group_runtime_offsets,
         generate_amax,
-        _streaming_key(streaming_options),
+        _notify_key(streaming_output_notify if notify_enabled else None),
+        bool(use_pdl),
+        bool(launch_pdl_dependents_at_entry),
         streaming_signal_workspace is not None,
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         os.getenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0",
@@ -2091,6 +2093,11 @@ def grouped_gemm_quant_wrapper_sm100(
         scheduler_counter_tensor=scheduler_counter_tensor,
         streaming_signal_workspace=streaming_signal_workspace,
     )
+
+
+def _notify_key(streaming_output_notify) -> Optional[tuple]:
+    """A hashable key of an enabled N_CHUNK config, by its fields (None when off)."""
+    return None if streaming_output_notify is None else tuple(sorted(vars(streaming_output_notify).items()))
 
 
 def _streaming_key(streaming_options: dict) -> tuple:

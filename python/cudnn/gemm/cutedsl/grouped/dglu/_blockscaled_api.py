@@ -103,6 +103,10 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         api.execute(...)
     """
 
+    #: Bytes of the caller's streaming signal workspace with ``streaming_signal_capacity``; None without it (also for
+    #: instances that skip ``__init__``).
+    streaming_workspace_bytes: Optional[int] = None
+
     supports_glu_layouts = GLU_LAYOUTS
     # The optional h output's descriptors (set by __init__ when requested).
     h_desc = None
