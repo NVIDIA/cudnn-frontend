@@ -176,6 +176,24 @@ Run the comparison from `test/python` with the checkout installed.
 python -m pytest -n0 -q gemm/batch_invariant/test_quantized_matmul.py::test_quantized_cluster_split_matches_workspace
 ```
 
+### MXFP8 dGLU without its column outputs (2026-12-01)
+
+`gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py` launches the MXFP8 dSwiGLU kernel (SM100/SM103:
+`BlockScaledMoEGroupedGemmDgluDbiasKernel` with `deterministic=True`; SM107: `BlockScaledMoEGroupedGemmDgluKernel`)
+with and without `d_col` / `sfd_col_tensor`, on poisoned outputs. Without them, D_row, SFD_row, dprob and h with its
+column scales equal the full launch's bytes, a second launch replays them bitwise, and the poisoned column buffers stay
+untouched. On SM107 dprob is summed with atomics and is compared numerically. Leaving out the column pair does not
+change which tiles run, so batch invariance is that of the full kernel. Routings: uneven, 64 small experts and one big
+expert, each with and without h (L0: three cases).
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py -m "L0 or L1" -q -rs
+```
+
+Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21e7cde` plus this change: **8 passed,
+0 skipped** (L0: 3 column-free cases and 2 one-sided rejections; L1: 3 cases). With `0e21e7cde`'s kernel all 8 fail.
+SM100 and SM107 are unverified.
+
 ### Batch-invariant MXFP8, MXFP4 and NVFP4 quantization (2026-11-26)
 
 The [batch-invariant quantization suite](../quantize/batch_invariant/README.md) passed on SM100 (148 SMs) with cuDNN
@@ -6829,6 +6847,26 @@ dense packing/split replay cases. Compute Sanitizer13.4.92: memcheck7,
 synccheck7 and racecheck4 passed, zero diagnostics. The final published tests
 also pass the smallest D32 head envelope boundary separately (1 case).
 Other GPU results are not inferred from this native SM107 qualification.
+
+### Shared single-Q body on SM107 dense-Q paging (2026-12-01)
+
+Dense-Q paged graphs at D <= 128 with CGA1 and N128 now select the shared
+single-Q body (`sdpa_fwd_sm107_shared_single_q`, the SM100 single-Q kernel
+compiled for sm_107a) instead of the native multi-Q body.
+`TestNativeD128DensePaged::test_shared_single_q_replay_batch_and_golden`
+reuses the native dense-paged harness with the shared body attached as the
+graph lowering attaches it: BF16 D128 split4, FP16 Q/O with E4M3 K/V D128
+split2, and FP16 D64 unsplit, each packed, with sink, bottom-right causal
+window 73 and independent K/V tables. Each case passes the independent
+CPU-double reference before the byte checks: 4 replays, reordered and
+duplicated batches (129 requests), and changed-input CUDA capture. Goldens
+were recorded into a new directory and then checked against it.
+
+Runtime: SM107 208 SMs, CUDA driver 13.05, Torch 2.14.1+cu130, cuDNN 9.30.0,
+CuTeDSL 4.8.0 (key `aa97de087283f297`). Record: 3 passed; strict check against
+the recorded directory: 3 passed. `test_sdpa_fwd_native_paged_sm107.py` and
+`test_sdpa_fwd_sm107_half_selection.py`: 172 passed, 17 skipped (goldens of
+other runtimes). Other GPU results are not inferred.
 
 ### Native SM107 half D128 whole-group PackGQA (2026-12-01)
 
