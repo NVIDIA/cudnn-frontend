@@ -29,8 +29,6 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-from cutlass._mlir.dialects import nvvm, llvm
-from cutlass.cutlass_dsl import dsl_user_op
 from cudnn._cutlass_helpers.warp_reduce import warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes
 from cutlass.cute.nvgpu import cpasync, tcgen05
@@ -41,8 +39,9 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.typing import Float32, Int32, AddressSpace
 from cudnn.api_base import is_sm107_device
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from ..canonical import kernel_facing_b, kernel_facing_mx, kernel_facing_prob
-from ..glu_layout import validate_glu_layout, interleaved_glu_view, paired_glu_sfb_view, interleave_sfb_in_place
+from ..glu_layout import validate_glu_layout, interleaved_glu_view, paired_glu_sfb_view
 from ..moe_persistent_scheduler import (
     MoEPersistentTileScheduler,
     MoESchedulerParams,
@@ -57,12 +56,9 @@ from ..moe_utils import (
 )
 from .hadamard_utils import (
     hadamard_setup,
-    hadamard_compute,
     hadamard_smem_transpose_fwht_amax,
-    hadamard_transpose_in,
-    hadamard_transpose_out_amax,
+    hadamard_tmem_round,
     HADAMARD_SIZE,
-    M_PER_CLUSTER,
 )
 from ..moe_sched_extension import (
     DiscreteWeightScaledGemmSchedExtension,
@@ -80,22 +76,6 @@ from ..moe_kernel_helpers import (
     can_implement,
     amax_reduction_per_thread,
 )
-
-
-@dsl_user_op
-def _wait_sfb_ready(ptr, phase, *, loc=None, ip=None):
-    """Acquire both CTAs' scale stores before the collective SMEM->TMEM copy."""
-    llvm.inline_asm(
-        None,
-        [cutlass.Int32(ptr.toint()).ir_value(loc=loc, ip=ip), cutlass.Int32(phase).ir_value(loc=loc, ip=ip)],
-        "{ .reg .pred done; WAIT: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 done, [$0], $1, 10000000; @!done bra WAIT; }",
-        "r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
 
 
 class BlockScaledMoEGroupedGemmGluHadamardKernel:
@@ -395,15 +375,11 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             self.d_layout,
             self.sf_dtype,
             self.sf_vec_size,
-            self.num_smem_capacity - (256 if self.glu_layout == "gate_then_up" else 0),
+            self.num_smem_capacity,
             self.occupancy,
             self.bias_dtype if self.enable_bias else None,
             self.use_tmem_post_rht_amax,
         )
-
-        # Two 8-byte SFB barriers per stage, with room for at most 16 stages.
-        if self.glu_layout == "gate_then_up":
-            assert self.num_ab_stage <= 16
 
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
             tiled_mma,
@@ -469,7 +445,13 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         )
 
         self.epi_tile_n_required = cute.size(self.epi_tile[1]) if self.act_func == "srelu" else 2 * cute.size(self.epi_tile[1])
-        self.iter_acc_early_release_in_epilogue = (self.num_reserved_tmem_cols + self.epi_tile_n_required - 1) // self.epi_tile_n_required - 1
+        acc_edge_cols_per_iter = self.epi_tile_n_required
+        if self.glu_layout == "gate_then_up" and self.act_func != "srelu":
+            # Each pair consumes only 32 columns at the overlapping accumulator edge:
+            # its other branch is 128 columns away. Both the 48-column SF reservation
+            # and the 64-column SF + Hadamard reservation therefore require two pairs.
+            acc_edge_cols_per_iter = cute.size(self.epi_tile[1])
+        self.iter_acc_early_release_in_epilogue = (self.num_reserved_tmem_cols + acc_edge_cols_per_iter - 1) // acc_edge_cols_per_iter - 1
         if self.act_func != "srelu":
             self.iter_acc_early_release_in_epilogue = self.iter_acc_early_release_in_epilogue * 2
 
@@ -520,9 +502,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
             b_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma_arg.thr_id)
             sfb_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, tiled_mma_arg.thr_id)
-            if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-                sfb_tma_op_arg = cpasync.CopyBulkTensorTileG2SMulticastOp(tcgen05.CtaGroup.ONE)
-
             # Read per-expert base addresses from the pointer arrays
             b_ptr_tensor = cute.make_tensor(
                 cute.make_ptr(cutlass.Int64, ptrs_b.toint(), AddressSpace.gmem, assumed_align=8),
@@ -550,7 +529,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 cute.make_layout((n, k, c1), stride=(stride_n, stride_k, c0)),
             )
             if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-                b_expert = interleaved_glu_view(b_expert, 0)
+                b_expert = interleaved_glu_view(b_expert, 0, block_size=128)
             tma_atom_b, _ = cute.nvgpu.make_tiled_tma_atom_B(
                 b_tma_op_arg,
                 b_expert,
@@ -680,7 +659,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             sfb = cute.make_tensor(sfb_ptr_typed, sfb_layout)
 
         if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-            b = interleaved_glu_view(b, 0)
+            b = interleaved_glu_view(b, 0, block_size=128)
             sfb = paired_glu_sfb_view(sfb)
             c = interleaved_glu_view(c, 1)
             if cutlass.const_expr(self.enable_bias):
@@ -753,8 +732,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
 
         # TMA load SFB
         sfb_op = sm100_utils.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, tiled_mma.thr_id)
-        if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-            sfb_op = cpasync.CopyBulkTensorTileG2SMulticastOp(tcgen05.CtaGroup.ONE)
         sfb_smem_layout = cute.slice_(self.sfb_smem_layout_staged, (None, None, None, 0))
         tma_atom_sfb, tma_tensor_sfb = cute.nvgpu.make_tiled_tma_atom_B(
             sfb_op,
@@ -790,9 +767,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         sfa_copy_size = cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
         sfb_copy_size = cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
         self.num_tma_load_bytes = (a_copy_size + b_copy_size + sfa_copy_size + sfb_copy_size) * atom_thr_size
-        self.num_sfb_load_bytes = sfb_copy_size
-        if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-            self.num_tma_load_bytes -= sfb_copy_size * atom_thr_size
 
         # TMA store C
         c_smem_layout = cute.slice_(self.c_smem_layout_staged, (None, None, 0))
@@ -867,14 +841,11 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         class SharedStorage:
             ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
             acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage * 2]
-            sfb_load_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage if self.glu_layout == "gate_then_up" else 0]
-            sfb_ready_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage if self.glu_layout == "gate_then_up" else 0]
             pingpong_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_pingpong_stage * 2]
             if cutlass.const_expr(self.enable_bias):
                 bias_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_bias_stage * 2]
             if cutlass.const_expr(self.use_tmem_post_rht_amax):
                 hadamard_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 1 * 2]
-                hadamard_prerequisite_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 1 * 2]
             scheduler: SchedulerStorage
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
@@ -1016,7 +987,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         warp_amax = warp_amax_with_nan(amax_fp32)
         if cute.arch.lane_idx() == 0:
             amax_smem[warp_idx & 0x3] = cutlass.Float32(warp_amax)
-        self.epilog_sync_barrier_group0.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
         if warp_idx == self.epilog_act_warp_id[0] and cute.arch.lane_idx() == 0:
             block_amax = cutlass.Float32(0.0)
             for i in cutlass.range(self.num_epilog_warps):
@@ -1028,7 +999,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         warp_amax = warp_amax_with_nan(amax_fp32)
         if cute.arch.lane_idx() == 0:
             amax_smem[warp_idx & 0x3] = cutlass.Float32(warp_amax)
-        self.epilog_sync_barrier_group1.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier_group1.barrier_id, self.epilog_sync_barrier_group1.num_threads)
         if warp_idx == self.epilog_rht_store_warp_id[0] and cute.arch.lane_idx() == 0:
             block_amax = cutlass.Float32(0.0)
             for i in cutlass.range(self.num_epilog_warps):
@@ -1058,14 +1029,14 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         tRS_rC.store(tTR_rAcc_up.load().to(self.c_dtype))
         cute.copy(tiled_copy_r2s, tRS_rC[(None, None, 0)], tRS_sC[(None, None, 1, c_buffer)])
         cute.arch.fence_proxy("async.shared", space="cta")
-        self.epilog_sync_barrier_group0.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
         if warp_idx == self.epilog_act_warp_id[0]:
             cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, real_subtile_idx)])
             c_pipeline.producer_commit()
             if not cutlass.const_expr(self.delay_tma_store_acquire_sync):
                 c_pipeline.producer_acquire()
         if not cutlass.const_expr(self.delay_tma_store_acquire_sync):
-            self.epilog_sync_barrier_group0.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
 
     @cute.jit
     def store_c_unary(
@@ -1086,14 +1057,14 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         tRS_rC.store(tTR_rAcc.load().to(self.c_dtype))
         cute.copy(tiled_copy_r2s, tRS_rC[(None, None, 0)], tRS_sC[(None, None, 0, c_buffer)])
         cute.arch.fence_proxy("async.shared", space="cta")
-        self.epilog_sync_barrier_group0.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
         if warp_idx == self.epilog_act_warp_id[0]:
             cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, real_subtile_idx)])
             c_pipeline.producer_commit()
             if not cutlass.const_expr(self.delay_tma_store_acquire_sync):
                 c_pipeline.producer_acquire()
         if not cutlass.const_expr(self.delay_tma_store_acquire_sync):
-            self.epilog_sync_barrier_group0.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
 
     @cute.jit
     def geglu_act(self, tCompute, acc_vec_up, acc_vec_gate, mProb, linear_offset=1.0):
@@ -1424,10 +1395,9 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         """GPU device kernel: MoE persistent GEMM + GLU + Hadamard (pingpong epilogue)."""
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
-        lane_idx = cute.arch.lane_idx()
         cta_rank = cute.arch.block_in_cluster_idx()[0]
 
-        total_token = padded_offsets[self.expert_cnt - 1]
+        total_token = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         # Prefetch TMA descriptors
         if warp_idx == self.tma_warp_id:
@@ -1454,13 +1424,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         sched_storage = storage.scheduler
-        if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-            if warp_idx == self.mma_warp_id:
-                with cute.arch.elect_one():
-                    for stage in cutlass.range_constexpr(self.num_ab_stage):
-                        cute.arch.mbarrier_init(storage.sfb_load_mbar_ptr.data_ptr() + stage, 1)
-                        cute.arch.mbarrier_init(storage.sfb_ready_mbar_ptr.data_ptr() + stage, 2)
-            cute.arch.mbarrier_init_fence()
 
         # AB pipeline
         ab_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
@@ -1502,31 +1465,22 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 hadamard_b_layout_staged,
             )
 
-            # Hadamard UMMA pipeline (1 stage)
+            # Hadamard UMMA pipeline (1 stage). Full barrier: tcgen05.commit of the leader's 2-CTA MMA,
+            # multicast to both CTAs. Empty barrier (leader CTA only, via consumer_mask): all 256 RHT
+            # threads of the CTA pair arrive after writing their A operand for the round, which is also
+            # after their tcgen05.ld of the previous accumulator completed (A and the accumulator share
+            # TMEM columns). The MMA is thus gated on both CTAs' operands and on the previous result
+            # having been read. See hadamard_tmem_round().
             hadamard_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
             num_hadamard_consumer_threads = 128 * (2 if use_2cta_instrs else 1)
             hadamard_pipeline_consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, num_hadamard_consumer_threads)
-            hadamard_producer, hadamard_consumer = pipeline.PipelineUmmaAsync.create(
+            hadamard_pipeline = pipeline.PipelineUmmaAsync.create(
                 barrier_storage=storage.hadamard_mbar_ptr.data_ptr(),
                 num_stages=1,
                 producer_group=hadamard_pipeline_producer_group,
                 consumer_group=hadamard_pipeline_consumer_group,
                 cta_layout_vmnk=cluster_layout_vmnk,
-            ).make_participants()
-
-            # Hadamard prerequisite pipeline (cross-CTA sync, 1 stage)
-            num_hadamard_prerequisite_threads = 128
-            hadamard_prerequisite_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, num_hadamard_prerequisite_threads)
-            hadamard_prerequisite_pipeline_consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, num_hadamard_prerequisite_threads)
-            peer_rank = cutlass.Int32(1) - cta_rank
-            hadamard_prerequisite_producer, hadamard_prerequisite_consumer = pipeline.PipelineAsync.create(
-                barrier_storage=storage.hadamard_prerequisite_mbar_ptr.data_ptr(),
-                num_stages=1,
-                producer_group=hadamard_prerequisite_pipeline_producer_group,
-                consumer_group=hadamard_prerequisite_pipeline_consumer_group,
-                producer_mask=peer_rank,
-                defer_sync=True,
-            ).make_participants()
+            )
 
         # Pingpong pipeline
         pingpong_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, len(self.epilog_act_warp_id) * self.threads_per_warp)
@@ -1669,7 +1623,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     sInfo[(2, tile_info_producer_state.index)] = work_tile_info.tile_n_idx
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
-                self.sched_sync_barrier.arrive_and_wait()
+                named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
                 work_tile_info = scheduler.advance_to_next_work()
@@ -1682,7 +1636,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            self.sched_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -1815,14 +1769,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     cute.copy(tma_atom_a, tAgA_k, tAsA_pipe, tma_bar_ptr=tma_bar, mcast_mask=a_full_mcast_mask)
                     cute.copy(tma_atom_b, tBgB_k, tBsB_pipe, tma_bar_ptr=tma_bar, mcast_mask=b_full_mcast_mask, tma_desc_ptr=desc_ptr_b)
                     cute.copy(tma_atom_sfa, tAgSFA_k, tAsSFA_pipe, tma_bar_ptr=tma_bar, mcast_mask=sfa_full_mcast_mask)
-                    sfb_bar = tma_bar
-                    if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-                        # Both half-tile multicasts contribute to this CTA's
-                        # complete SFB stage. Group-one completion stays local.
-                        sfb_bar = storage.sfb_load_mbar_ptr.data_ptr() + ab_producer_state.index
-                        with cute.arch.elect_one():
-                            cute.arch.mbarrier_arrive_and_expect_tx(sfb_bar, self.num_sfb_load_bytes)
-                    cute.copy(tma_atom_sfb, tBgSFB_k, tBsSFB_pipe, tma_bar_ptr=sfb_bar, mcast_mask=sfb_full_mcast_mask, tma_desc_ptr=desc_ptr_sfb)
+                    cute.copy(tma_atom_sfb, tBgSFB_k, tBsSFB_pipe, tma_bar_ptr=tma_bar, mcast_mask=sfb_full_mcast_mask, tma_desc_ptr=desc_ptr_sfb)
 
                     ab_producer_state.advance()
 
@@ -1841,7 +1788,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         # Specialized MMA warp
         # ---------------------------------------------------------------
         if warp_idx == self.mma_warp_id:
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
 
@@ -1928,23 +1875,8 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
 
                 for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                    if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-                        # Each CTA observes its own TMA destination before
-                        # permuting SFB. The permutation stores and proxy fence
-                        # precede the release; both arrivals are required before
-                        # the leader's collective S2T can consume either copy.
-                        cute.arch.mbarrier_wait(storage.sfb_load_mbar_ptr.data_ptr() + ab_consumer_state.index, ab_consumer_state.phase)
-                        interleave_sfb_in_place(sSFB, ab_consumer_state.index, lane_idx, self.mma_tiler[2], self.sf_vec_size, self.num_ab_stage)
-                        ready_barrier = storage.sfb_ready_mbar_ptr.data_ptr() + ab_consumer_state.index
-                        with cute.arch.elect_one():
-                            if is_leader_cta:
-                                cute.arch.mbarrier_arrive(ready_barrier)
-                            else:
-                                cute.arch.mbarrier_arrive(ready_barrier, cta_rank_in_cluster ^ 1, scope=nvvm.MemScopeKind.CLUSTER)
                     if is_leader_cta:
                         ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
-                        if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-                            _wait_sfb_ready(storage.sfb_ready_mbar_ptr.data_ptr() + ab_consumer_state.index, ab_consumer_state.phase)
                         s2t_stage_coord = (None, None, None, None, ab_consumer_state.index)
                         tCsSFA_compact_s2t_staged = tCsSFA_compact_s2t[s2t_stage_coord]
                         tCsSFB_compact_s2t_staged = tCsSFB_compact_s2t[s2t_stage_coord]
@@ -1967,8 +1899,6 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
 
                         ab_pipeline.consumer_release(ab_consumer_state)
                         ab_consumer_state = ab_consumer_state_next
-                    elif cutlass.const_expr(self.glu_layout == "gate_then_up"):
-                        ab_consumer_state.advance()
 
                 if is_leader_cta:
                     acc_pipeline.producer_commit(acd_producer_state)
@@ -2064,7 +1994,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -2245,6 +2175,11 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     #
                     if cutlass.const_expr(self.act_func == "srelu"):
                         tTR_tAcc_mn_gate = tTR_tAcc[(None, None, None, real_subtile_idx)]
+                    elif cutlass.const_expr(self.glu_layout == "gate_then_up"):
+                        # B and SFB retain G128/U128 order; C, bias and D use the
+                        # logical 32-column output pair index below.
+                        tTR_tAcc_mn_gate = tTR_tAcc[(None, None, None, real_subtile_idx)]
+                        tTR_tAcc_mn_up = tTR_tAcc[(None, None, None, real_subtile_idx + 128 // cute.size(self.epi_tile[1]))]
                     else:
                         tTR_tAcc_mn_gate = tTR_tAcc[(None, None, None, real_subtile_idx * 2)]
                         tTR_tAcc_mn_up = tTR_tAcc[(None, None, None, real_subtile_idx * 2 + 1)]
@@ -2256,7 +2191,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     #
                     # Async arrive accumulator buffer empty earlier when overlapping_accum is enabled
                     #
-                    if cutlass.const_expr(self.overlapping_accum):
+                    if cutlass.const_expr(self.overlapping_accum and self.glu_layout != "gate_then_up"):
                         if subtile_idx == self.iter_acc_early_release_in_epilogue:
                             cute.arch.fence_view_async_tmem_load()
                             with cute.arch.elect_one():
@@ -2377,6 +2312,14 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                             real_subtile_idx,
                         )
                     num_prev_subtiles = num_prev_subtiles + 1
+                    # C stores consume both accumulator fragments before their
+                    # overlapping TMEM columns can be reused by the next MMA.
+                    if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "gate_then_up"):
+                        if subtile_idx == self.iter_acc_early_release_in_epilogue:
+                            cute.arch.fence_view_async_tmem_load()
+                            with cute.arch.elect_one():
+                                acc_pipeline.consumer_release(acc_consumer_state)
+                            acc_consumer_state.advance()
 
                     #
                     # GeGLU clamp before C store
@@ -2431,7 +2374,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                         tRS_sD[(None, None, None, d_buffer)],
                     )
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    self.epilog_sync_barrier_group0.arrive_and_wait()
+                    named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
                     if warp_idx == self.epilog_act_warp_id[0]:
                         cute.copy(
                             tma_atom_d,
@@ -2456,9 +2399,9 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                         if warp_idx == self.epilog_act_warp_id[0]:
                             d_pipeline.producer_acquire()
                             c_pipeline.producer_acquire()
-                        self.epilog_sync_barrier_group0.arrive_and_wait()
+                        named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
 
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
                 #
                 # Full epilogue barrier (ACT + RHT must both arrive)
@@ -2467,7 +2410,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     gAmax = mAmax_tensor[(expert_idx, None)].iterator.llvm_ptr  # First element
                     self.amax_reduction_per_warp_and_cta(thread_tile_amax, warp_idx, sAmax, gAmax)
 
-                self.epilog_sync_barrier.arrive_and_wait()
+                named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
                 #
                 # Async arrive accumulator buffer empty
@@ -2492,7 +2435,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             # Dealloc the tensor memory buffer
             #
             tmem.relinquish_alloc_permit()
-            self.epilog_sync_barrier_group0.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier_group0.barrier_id, self.epilog_sync_barrier_group0.num_threads)
             tmem.free(tmem_ptr)
             #
             # Wait for C store / pingpong complete
@@ -2516,7 +2459,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 #
                 # Bar sync for retrieve tensor memory ptr from shared memory
                 #
-                tmem.wait_for_alloc()
+                named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
                 #
                 # Retrieving tensor memory ptr
@@ -2577,6 +2520,10 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     reverse_subtile = cutlass.Boolean(False)
 
                 num_prev_subtiles = cutlass.Int32(0)
+                # Loop-carried Hadamard round state, shared by the leader's empty-barrier wait and every
+                # thread's full-barrier wait. Its phase starts at 0 so the first MMA waits for the
+                # round-0 operand arrivals. Advanced once per hadamard_tmem_round().
+                hadamard_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
             num_prev_d_subtiles = cutlass.Int32(0)
             while is_valid_tile:
                 # sInfo format: (expert_idx, tile_m_idx, tile_n_idx, k_tile_cnt)
@@ -2624,58 +2571,21 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                         if cutlass.const_expr(self.use_tmem_post_rht_amax):
                             hadamard_tmem_a_ptr = self.query_hadamard_tmem_a_ptr(subtile_idx, reverse_subtile, tmem_ptr)
                             hadamard_tmem_out_ptr = self.query_hadamard_tmem_acc_ptr(subtile_idx, reverse_subtile, tmem_ptr)
-                            hadamard_transpose_in(
-                                sD,
-                                d_buffer,
-                                0,
-                                hadamard_tmem_a_ptr,
-                                epi_tidx,
-                            )
-                            hadamard_prerequisite_empty = hadamard_prerequisite_producer.acquire_and_advance()
-                            hadamard_prerequisite_empty.commit()
-                            hadamard_prerequisite_empty = hadamard_prerequisite_consumer.wait_and_advance()
-                            hadamard_prerequisite_consumer.release(hadamard_prerequisite_empty)
-                            hadamard_compute(
-                                tiled_hmma,
-                                hadamard_tmem_a_ptr,
-                                hadamard_tmem_out_ptr,
-                                storage.sHadamard,
-                                (M_PER_CLUSTER, HADAMARD_SIZE),
-                                epi_tidx,
-                                hadamard_producer,
-                            )
-                            hadamard_consumer.wait_and_advance()
-                            thread_tile_post_rht_amax = hadamard_transpose_out_amax(
-                                hadamard_tmem_out_ptr,
-                                epi_tidx,
-                                thread_tile_post_rht_amax,
-                            )
-                            hadamard_transpose_in(
-                                sD,
-                                d_buffer,
-                                HADAMARD_SIZE,
-                                hadamard_tmem_a_ptr,
-                                epi_tidx,
-                            )
-                            hadamard_prerequisite_empty = hadamard_prerequisite_producer.acquire_and_advance()
-                            hadamard_prerequisite_empty.commit()
-                            hadamard_prerequisite_empty = hadamard_prerequisite_consumer.wait_and_advance()
-                            hadamard_prerequisite_consumer.release(hadamard_prerequisite_empty)
-                            hadamard_compute(
-                                tiled_hmma,
-                                hadamard_tmem_a_ptr,
-                                hadamard_tmem_out_ptr,
-                                storage.sHadamard,
-                                (M_PER_CLUSTER, HADAMARD_SIZE),
-                                epi_tidx,
-                                hadamard_producer,
-                            )
-                            hadamard_consumer.wait_and_advance()
-                            thread_tile_post_rht_amax = hadamard_transpose_out_amax(
-                                hadamard_tmem_out_ptr,
-                                epi_tidx,
-                                thread_tile_post_rht_amax,
-                            )
+                            for feature_offset in cutlass.range_constexpr(0, 2 * HADAMARD_SIZE, HADAMARD_SIZE):
+                                thread_tile_post_rht_amax = hadamard_tmem_round(
+                                    sD,
+                                    d_buffer,
+                                    feature_offset,
+                                    tiled_hmma,
+                                    hadamard_tmem_a_ptr,
+                                    hadamard_tmem_out_ptr,
+                                    storage.sHadamard,
+                                    epi_tidx,
+                                    hadamard_pipeline,
+                                    hadamard_state,
+                                    thread_tile_post_rht_amax,
+                                )
+                                hadamard_state.advance()
                         else:
                             thread_tile_post_rht_amax = hadamard_smem_transpose_fwht_amax(
                                 sD,
@@ -2700,7 +2610,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                     pingpong_pipeline.consumer_release(pingpong_rht_consumer_state)
                     pingpong_rht_consumer_state.advance()
                     num_prev_d_subtiles = num_prev_d_subtiles + 1
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
                 #
                 # Full epilogue barrier (ACT + RHT must both arrive)
@@ -2714,7 +2624,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                         gPostRhtAmax,
                     )
 
-                self.epilog_sync_barrier.arrive_and_wait()
+                named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
                 if cutlass.const_expr(self.use_tmem_post_rht_amax):
                     #
@@ -2742,7 +2652,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
                 # Dealloc the tensor memory buffer
                 #
                 tmem.relinquish_alloc_permit()
-                self.epilog_sync_barrier_group1.arrive_and_wait()
+                named_barrier_sync_unaligned(self.epilog_sync_barrier_group1.barrier_id, self.epilog_sync_barrier_group1.num_threads)
                 tmem.free(tmem_ptr)
         # END OF KERNEL
 

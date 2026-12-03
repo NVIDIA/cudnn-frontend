@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fixed-payload compact THD batch checks for native SM107 D64 page loads."""
+"""Fixed-payload compact THD batch checks for SM107 page loads: native D64, and the D512 2x2 and shared D256-envelope bodies."""
 
 import pytest
 import torch
@@ -18,13 +18,13 @@ from sm107_half_test_utils import _rubin_only
         ("bfloat16", 1, True, 64),
     ],
 )
-def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1):
+def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
     _rubin_only()
     dtype = getattr(torch, dtype_name)
     kv_dtype = getattr(torch, kv_name or dtype_name)
-    h, kh, sq, d, page, blocks = 8, 2, 17, 64, 16, 17
+    h, kh, sq, page, blocks = 8, 2, 17, 16, 17
     rng = torch.Generator().manual_seed(93612)
     q = (torch.randn(5, h, sq, d, generator=rng) * 0.3).to(dtype).cuda()
     k = (torch.randn(89, kh, page, d, generator=rng) * 0.3).to(kv_dtype).cuda()
@@ -77,8 +77,11 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
             )
             api.check_support()
             api.compile()
-            assert api.flavor == (64, 64)
-            expected = "sm100/d128_f16_single_q/kernel.py" if split_kv > 1 else "sm107/d128_f16_multi_q/kernel.py"
+            if d == 64:
+                flavor, expected = (64, 64), "sm100/d128_f16_single_q/kernel.py" if split_kv > 1 else "sm107/d128_f16_multi_q/kernel.py"
+            else:
+                flavor, expected = ((512, 512), "sm107/d512_f16_2x2/kernel.py") if d == 512 else ((256, 256), "sm100/d256_f16_lookahead/kernel.py")
+            assert api.flavor == flavor
             assert api._k_mod.__file__.endswith(expected)
             assert api._k_mod.CFG.PAGED_KV and api._k_mod.CFG.THD_VARLEN
             plans[b] = api
@@ -133,10 +136,25 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
     actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
     storage = f"-{kv_name}" if kv_name is not None else ""
     split_tag = f"-split{split_kv}" if split_kv > 1 else ""
-    assert_golden(f"sdpa-half-d64-thd-paged-{dtype_name}{storage}-cga{cga}-pack{int(packed)}-n{tile_n}{split_tag}", inputs, actual)
+    assert_golden(f"sdpa-half-d{d}-thd-paged-{dtype_name}{storage}-cga{cga}-pack{int(packed)}-n{tile_n}{split_tag}", inputs, actual)
 
 
 @pytest.mark.parametrize("dtype_name,packed,split_kv", [("float16", False, 2), ("bfloat16", True, 9)])
 def test_thd_split_batch_and_golden(dtype_name, packed, split_kv):
     """Fixed split counts preserve O/Stats bytes across ragged batch changes."""
     test_thd_batch_and_golden(dtype_name, 1, packed, 128, split_kv=split_kv)
+
+
+@pytest.mark.parametrize(
+    "dtype_name,d,cga,packed",
+    [
+        ("bfloat16", 512, None, False),
+        ("float16", 512, None, False),
+        ("bfloat16", 192, 2, False),
+        ("bfloat16", 512, None, True),
+        ("float16", 192, 2, True),
+    ],
+)
+def test_wide_thd_batch_and_golden(dtype_name, d, cga, packed):
+    """THD queries over page pools on the D512 2x2 body and the shared lookahead at the D192/V192 envelope, packed or not."""
+    test_thd_batch_and_golden(dtype_name, cga, packed, 128, d=d)

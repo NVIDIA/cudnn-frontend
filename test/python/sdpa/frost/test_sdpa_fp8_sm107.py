@@ -73,6 +73,8 @@ class TestHalfForwardOwnerRegressions:
     from sdpa.frost import native_d512_paged_sm107_checks as _wide_paged
     from sdpa.frost import test_sdpa_fwd_d512_2x2_sm107 as _two_by_two
     from sdpa.frost import test_sdpa_single_sequence_setup_sm107 as _single
+    from sdpa.frost import native_d128_dense_paged_determinism as _paged_determinism
+    from sdpa.frost import native_d64_paged_thd_determinism as _paged_thd
 
     _d512_role_split = staticmethod(_half._d512_role_split)
     test_role_split_reference = staticmethod(_half.test_d512_half_prefolded_scale_matches_the_oracle)
@@ -84,6 +86,8 @@ class TestHalfForwardOwnerRegressions:
     test_small_paged_boundaries = staticmethod(_small_paged.test_page_boundaries)
     test_wide_paged_boundaries = staticmethod(_wide_paged.test_boundaries)
     test_single_sequence_batch_bytes = staticmethod(_single.test_single_sequence_batch_bytes)
+    test_d192_whole_group_replay_batch = staticmethod(_paged_determinism.test_d192_whole_group_replay_batch)
+    test_wide_thd_batch_and_golden = staticmethod(_paged_thd.test_wide_thd_batch_and_golden)
 
 
 @requires_rubin
@@ -97,6 +101,19 @@ class TestSparseDecodeForwardRegressions:
     test_sparse_dense_reference = staticmethod(_sparse.test_identity_vs_the_dense_kernel_below_the_bound)
     test_decode_qwen_token_tile = staticmethod(_decode.test_decode_graph_mtp_qwen_24_2_rides_the_32_column_tile_in_token_units)
     test_decode_independent_pool_layouts = staticmethod(_decode.test_paged_decode_independent_pool_layouts)
+    test_decode_wide_output_replay = staticmethod(_decode.test_decode_64_column_tile_wide_output_replays)
+    test_wide_tile_no_spill = staticmethod(_decode.test_sm107_decode_wide_tile_renderings_carry_no_spill)
+    test_column_groups = staticmethod(_decode.test_decode_kernel_four_column_groups)
+    test_source_twin = staticmethod(_decode.test_sm107_decode_body_matches_the_sm100_body)
+
+
+@requires_rubin
+class TestE4M3PeakedRowTailMass:
+    """Keep the E4M3 peaked-row tail-mass regression in the SM107 CI selection."""
+
+    from sdpa.frost import test_sdpa_fwd_fp8_peaked_row as _peaked
+
+    test_keeps_tail_mass = staticmethod(_peaked.test_e4m3_peaked_row_keeps_tail_mass)
 
 
 @requires_rubin
@@ -159,13 +176,13 @@ def _mock_target_for_cross_arch_contracts(monkeypatch):
         monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
 
 
-@pytest.mark.parametrize("dsl_version", ["4.7.0", "0.3.0+internal"])
+@pytest.mark.parametrize("dsl_version", ["4.8.0rc1", "0.3.0+internal"])
 def test_sm107_missing_dsl_target_declines_before_compile(monkeypatch, dsl_version):
     import torch
     from cudnn.frost import buffers
     from cudnn.sdpa.fwd import engines
 
-    dist = "nvidia-cutlass-dsl" if dsl_version == "4.7.0" else "nvidia-cutlass-dsl-internal"
+    dist = "nvidia-cutlass-dsl" if dsl_version == "4.8.0rc1" else "nvidia-cutlass-dsl-internal"
     monkeypatch.setattr(buffers, "_DSL_STATE", (True, (dist, dsl_version)))
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -2150,6 +2167,8 @@ class TestDenseFp8SwapAB:
 
     test_rebind_capture = staticmethod(_dense.test_rebind_capture)
     test_public_choice = staticmethod(_dense.test_public_choice)
+    test_d64_decode = staticmethod(_dense.test_d64_decode)
+    test_d64_sink_endpoints = staticmethod(_dense.test_d64_sink_endpoints)
     test_standalone_current_lengths_and_logbase = staticmethod(_dense.test_standalone_current_lengths_and_logbase)
     test_domain = staticmethod(_dense.test_domain)
     test_invalid_plan_then_recovery = staticmethod(_dense.test_invalid_plan_then_recovery)
@@ -2585,6 +2604,51 @@ class TestNativeD512Fp8Paged:
     test_contract = staticmethod(native_paged_contract)
     test_half_softmax = staticmethod(paged_half_softmax)
     test_half_golden = staticmethod(paged_half_golden)
+
+
+@requires_rubin
+class TestNativeSmallMidFp8Paged:
+    """The D64/D128 multi-Q and D256 single-Q bodies over page pools, through the shared paged FP8 harness."""
+
+    from test_sdpa_fwd_paged_sm100 import (
+        test_paged_graph_fp8_matches_reference as _reference,
+        test_paged_graph_fp8_output_dtypes as _outputs,
+        test_paged_graph_fp8_long_kv_heuristic_splits as _long_kv,
+        test_paged_graph_fp8_d64_envelope as _d64,
+        test_paged_graph_fp8_causal_s_q as _causal,
+        test_paged_graph_fp8_sliding_window as _window,
+        test_paged_graph_fp8_sink as _sink,
+        test_paged_graph_fp8_d256_page_boundaries as _d256_pages,
+        test_paged_graph_fp8_d256_persistent_batch_lengths as _d256_persistent,
+    )
+
+    test_reference = staticmethod(_reference)
+    test_output_dtypes = staticmethod(_outputs)
+    test_long_kv_splits = staticmethod(_long_kv)
+    test_d64 = staticmethod(_d64)
+    test_causal = staticmethod(_causal)
+    test_sliding_window = staticmethod(_window)
+    test_sink = staticmethod(_sink)
+    test_d256_page_boundaries = staticmethod(_d256_pages)
+    test_d256_persistent_batch_lengths = staticmethod(_d256_persistent)
+
+    from test_sdpa_fp8_d512_paged_determinism import test_fp8_paged_replay_and_batch_invariance as _determinism
+
+    test_replay_and_batch_invariance = staticmethod(_determinism)
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("d", [128, 256])
+    def test_half_softmax(self, d):
+        import cudnn
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(3, 8, 2, d, 16, 5, [65, 0, 33], True, s_q=2, causal="bottom_right", softmax_precision=cudnn.data_type.HALF)
+
+    @pytest.mark.L0
+    def test_d96_envelope(self):
+        from test_sdpa_fwd_paged_sm100 import _run_graph_fp8
+
+        _run_graph_fp8(2, 8, 2, 96, 16, 4, [50, 33], False, s_q=4)
 
 
 # D512 backward is included by this explicitly selected SM107 CI file.

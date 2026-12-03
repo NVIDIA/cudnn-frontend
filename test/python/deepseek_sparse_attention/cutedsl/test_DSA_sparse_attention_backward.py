@@ -5885,6 +5885,26 @@ def test_DSA_sparse_attention_backward_sm90_saturating_attn_sink(sink_value, emp
     assert torch.equal(dkv, torch.zeros_like(dkv))
 
 
+@pytest.mark.L1
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("has_lengths", [False, True])
+def test_h16_dkv_read_acknowledges_every_tmem_word(dtype, has_lengths, monkeypatch, tmp_path):
+    """Even lanes with invalid Top-K rows must consume the T2R fragment before slot reuse."""
+    _require_sm100_family()
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100 as interface
+    from warm_stress import release_dependence
+
+    options = interface.compile_options
+    monkeypatch.setattr(interface, "compile_options", lambda **kw: options(f'--keep-ptx --dump-dir="{tmp_path}"', **kw))
+    compiled = interface._compile_nondeterministic_sm100.__wrapped__(
+        torch.cuda.current_device(), torch.cuda.get_device_capability(), "h16_m128", dtype, 576, 512, 16, 513, has_lengths, 128
+    )
+    (bwd,) = (entry for entry in compiled.__ptx__.split(".visible .entry") if entry.lstrip().startswith("kernel_cutlass_bwd_"))
+    for barrier, words in ((8, 32), (10, 128)):
+        (site,) = release_dependence(bwd, named_barrier=barrier)
+        assert site.dependent and site.loaded_registers == words, site
+
+
 @pytest.mark.L0
 @torch_fork_set_rng(seed=434)
 @pytest.mark.parametrize(
@@ -6678,8 +6698,8 @@ def test_DSA_sparse_attention_backward_check_support_validates_contract(monkeypa
 
     with monkeypatch.context() as old_dsl:
         old_dsl.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.6.2")))
-        # CuTe DSL 4.7 is a relay-only requirement. Preserve the repository's
-        # 4.6.2 floor for the established short-context and two-CTA paths.
+        # The DSL floor is checked by the relay only; the established
+        # short-context and two-CTA paths still accept a 4.6.2 DSL.
         assert SparseAttentionBackward(**good, deterministic=True).check_support()
         for route in (
             metadata_case(4, 128, 96, 576, 64),  # H96 composite
@@ -6691,7 +6711,7 @@ def test_DSA_sparse_attention_backward_check_support_validates_contract(monkeypa
 
         # Above 16 GiB of shards this shape runs the cluster relay under 'shards' or an explicit relay size.
         relay = metadata_case(257, 65537, 16, 512, 64)
-        relay_floor = r"deterministic DSA backward cluster relay requires nvidia-cutlass-dsl >= 4\.7\.0; found 4\.6\.2"
+        relay_floor = r"deterministic DSA backward cluster relay requires nvidia-cutlass-dsl >= 4\.8\.0; found 4\.6\.2"
         with pytest.raises(RuntimeError, match=relay_floor):
             SparseAttentionBackward(**relay, deterministic=True, deterministic_dkv_mode="shards").check_support()
         with pytest.raises(RuntimeError, match=relay_floor):
@@ -6702,7 +6722,7 @@ def test_DSA_sparse_attention_backward_check_support_validates_contract(monkeypa
         assert SparseAttentionBackward(**good).check_support()
 
     with monkeypatch.context() as supported_dsl:
-        supported_dsl.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.7.0")))
+        supported_dsl.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.8.0")))
         assert SparseAttentionBackward(**relay, deterministic=True, deterministic_dkv_mode="shards").check_support()
         assert SparseAttentionBackward(**relay, deterministic=True, deterministic_relay_cluster_size=8).check_support()
 

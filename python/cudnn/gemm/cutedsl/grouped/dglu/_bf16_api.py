@@ -22,6 +22,7 @@ from cutlass.cute.runtime import make_fake_stream, make_ptr
 from cudnn.api_base import APIBase, TensorDesc
 from cudnn._torch_stream import as_torch_stream
 from cudnn.datatypes import _convert_to_cutlass_data_type
+from cudnn.cpp_launcher import launch
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace, align_up
 from cudnn.gemm.cutedsl.grouped.unfused._bf16_api import _validate_pointer_tensor
@@ -39,7 +40,7 @@ from cudnn.tensor_adapter import (
     is_torch_tensor,
 )
 
-from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, validate_workspace_aliases
+from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream, validate_workspace_aliases
 from ..canonical import canonical_b_fake, canonical_mx_fake, canonical_prob_fake, live_kernel_view, normalize_b, normalize_mx, normalize_prob, validate_once
 from ..moe_utils import MoEWeightMode
 from .moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
@@ -84,6 +85,7 @@ class GroupedGemmDgluBf16API(APIBase):
         round_dgrad_to_input_dtype: bool = False,
         sample_activation: Optional[torch.Tensor] = None,
         glu_layout: str = "interleaved_32",
+        _deterministic: bool = False,
     ) -> None:
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
@@ -175,6 +177,9 @@ class GroupedGemmDgluBf16API(APIBase):
         self.b_major = b_major
         self.use_dynamic_sched = use_dynamic_sched
         self._has_dbias = self.dbias_desc is not None
+        # Internal (set by grouped_gemm_dglu_wrapper_sm100): dprob is one slot per N-tile, (valid_m, n_slots, 1).
+        self._deterministic = _deterministic
+        self._dprob_slots = 1
         self._kernel = MoEGroupedGemmDgluDbiasBf16Kernel
         self._kernel_obj = None
         self._live_b_ptrs = None
@@ -212,6 +217,9 @@ class GroupedGemmDgluBf16API(APIBase):
                     other_begin, other_end = span(tensor)
                 if begin < other_end and other_begin < end:
                     raise ValueError(f"activation output must not overlap {name}")
+
+    def _dprob_stride(self, tensor_m: int) -> Tuple[int, ...]:
+        return canonicalize_unit_dim_strides((tensor_m, self._dprob_slots, 1), (self._dprob_slots, 1, 1))
 
     @staticmethod
     def _expect_shape(desc: TensorDesc, expected: Tuple[int, ...], name: str) -> None:
@@ -277,13 +285,17 @@ class GroupedGemmDgluBf16API(APIBase):
             raise ValueError(f"N must be positive and divisible by 32, got {n}")
 
         two_n = 2 * n
+        if self._deterministic:
+            from ..dsrelu.api import _dprob_n_slots
+
+            self._dprob_slots = _dprob_n_slots(n, self.mma_tiler_mn, self.cluster_shape_mn, True)
         self._expect_shape(self.c_desc, (tensor_m, two_n, 1), "sample_c")
         self._expect_shape(self.d_row_desc, (tensor_m, two_n, 1), "sample_d_row")
         self._expect_shape(self.padded_offsets_desc, (self.expert_cnt,), "sample_padded_offsets")
         self._expect_shape(self.alpha_desc, (self.expert_cnt,), "sample_alpha")
         self._expect_shape(self.beta_desc, (self.expert_cnt,), "sample_beta")
         self._expect_shape(self.prob_desc, (tensor_m, 1, 1), "sample_prob")
-        self._expect_shape(self.dprob_desc, (tensor_m, 1, 1), "sample_dprob")
+        self._expect_shape(self.dprob_desc, (tensor_m, self._dprob_slots, 1), "sample_dprob")
 
         self._expect_stride(self.a_desc, (k, 1, tensor_m * k), "A tensor")
         self._expect_stride(self.c_desc, (two_n, 1, tensor_m * two_n), "sample_c")
@@ -292,7 +304,7 @@ class GroupedGemmDgluBf16API(APIBase):
         self._expect_stride(self.alpha_desc, (1,), "sample_alpha")
         self._expect_stride(self.beta_desc, (1,), "sample_beta")
         self._expect_stride(self.prob_desc, canonicalize_unit_dim_strides((tensor_m, 1, 1), (1, 1, 1)), "sample_prob")
-        self._expect_stride(self.dprob_desc, canonicalize_unit_dim_strides((tensor_m, 1, 1), (1, 1, 1)), "sample_dprob")
+        self._expect_stride(self.dprob_desc, self._dprob_stride(tensor_m), "sample_dprob")
 
         self._check_dtype(self.a_desc, cutlass.BFloat16, "sample_a")
         if self.b_desc is not None:
@@ -300,7 +312,7 @@ class GroupedGemmDgluBf16API(APIBase):
         self._check_dtype(self.b_dtype, cutlass.BFloat16, "b_dtype")
         self._check_dtype(self.c_desc, _output_dtypes(), "sample_c")
         self._check_dtype(self.d_row_desc, _output_dtypes(), "sample_d_row")
-        self._check_dtype(self.padded_offsets_desc, cutlass.Int32, "sample_padded_offsets")
+        self._check_dtype(self.padded_offsets_desc, [cutlass.Int32, cutlass.Int64], "sample_padded_offsets")
         self._check_dtype(self.alpha_desc, cutlass.Float32, "sample_alpha")
         self._check_dtype(self.beta_desc, cutlass.Float32, "sample_beta")
         self._check_dtype(self.prob_desc, cutlass.Float32, "sample_prob")
@@ -327,8 +339,8 @@ class GroupedGemmDgluBf16API(APIBase):
             self._expect_device(self.dbias_desc, device, "sample_dbias")
 
         if self.activation_desc is not None:
-            if self.act_func != "dgeglu" or self.c_desc.dtype != cutlass.BFloat16 or self.d_row_desc.dtype != cutlass.BFloat16:
-                raise ValueError("activation output requires BF16 C/D and dgeglu")
+            if self.c_desc.dtype != cutlass.BFloat16 or self.d_row_desc.dtype != cutlass.BFloat16:
+                raise ValueError("activation output requires BF16 C/D")
             self._expect_shape(self.activation_desc, (tensor_m, n, 1), "sample_activation")
             self._expect_stride(self.activation_desc, (n, 1, tensor_m * n), "sample_activation")
             self._check_dtype(self.activation_desc, cutlass.BFloat16, "sample_activation")
@@ -356,6 +368,10 @@ class GroupedGemmDgluBf16API(APIBase):
             raise ValueError(f"b_major must be 'k' or 'n', got {self.b_major}")
         if self.expert_cnt <= 0 or self.expert_cnt > 1024:
             raise ValueError(f"expert count must be in [1, 1024], got {self.expert_cnt}")
+        self._not_implemented_error_if(
+            self._deterministic and (self._has_dbias or self._framework != "torch"),
+            "deterministic dprob is implemented only for torch tensors without dbias",
+        )
 
         if not self._kernel.can_implement(
             cutlass.BFloat16,
@@ -382,8 +398,8 @@ class GroupedGemmDgluBf16API(APIBase):
         major, minor = get_compute_capability()
         capability = major * 10 + minor
         if self.glu_layout == "gate_then_up":
-            if (major, minor) not in ((10, 0), (10, 3)) or self._framework != "torch":
-                raise NotImplementedError("gate_then_up BF16 dGLU requires torch tensors on SM100/103")
+            if (major, minor) not in ((10, 0), (10, 3), (10, 7)) or self._framework != "torch":
+                raise NotImplementedError("gate_then_up BF16 dGLU requires torch tensors on SM100/103/107")
             if self.act_func != "dswiglu" or self.c_desc.dtype != cutlass.BFloat16 or self.d_row_desc.dtype != cutlass.BFloat16:
                 raise NotImplementedError("gate_then_up BF16 dGLU requires dswiglu with BF16 C/D")
             if self.c_desc.shape[1] % 256 != 0:
@@ -410,6 +426,7 @@ class GroupedGemmDgluBf16API(APIBase):
                 glu_clamp_min=self.glu_clamp_min,
                 round_dgrad_to_input_dtype=self.round_dgrad_to_input_dtype,
                 glu_layout=self.glu_layout,
+                **({"deterministic": True} if self._deterministic else {}),
             )
         return self._kernel_obj
 
@@ -468,7 +485,7 @@ class GroupedGemmDgluBf16API(APIBase):
             else None
         )
         prob_fake = self._make_fake_cute_tensor(self.prob_desc.dtype, (valid_m, 1, 1), self.prob_desc.stride)
-        dprob_fake = self._make_fake_cute_tensor(self.dprob_desc.dtype, (valid_m, 1, 1), self.dprob_desc.stride)
+        dprob_fake = self._make_fake_cute_tensor(self.dprob_desc.dtype, (valid_m, *self.dprob_desc.shape[1:]), self.dprob_desc.stride)
 
         if self.weight_mode == MoEWeightMode.DENSE:
             b_fake = self._make_fake_cute_tensor_from_desc(self.b_desc)
@@ -527,7 +544,8 @@ class GroupedGemmDgluBf16API(APIBase):
             activation_tensor=None,
         ) -> None:
             b_arg = b_tensor if self.weight_mode == MoEWeightMode.DENSE else int(get_data_ptr(b_ptrs))
-            raw_compiled(
+            launch(
+                raw_compiled,
                 a_tensor,
                 b_arg,
                 cached_n,
@@ -543,7 +561,7 @@ class GroupedGemmDgluBf16API(APIBase):
                 dprob_tensor,
                 cutlass.Float32(linear_offset),
                 dbias_tensor,
-                stream,
+                kernel_stream(stream),
                 activation_tensor,
             )
 
@@ -606,12 +624,12 @@ class GroupedGemmDgluBf16API(APIBase):
         self._expect_shape(c_desc, (tensor_m, two_n, 1), "c_tensor")
         self._expect_shape(d_desc, (tensor_m, two_n, 1), "d_row_tensor")
         self._expect_shape(prob_desc, (tensor_m, 1, 1), "prob_tensor")
-        self._expect_shape(dprob_desc, (tensor_m, 1, 1), "dprob_tensor")
+        self._expect_shape(dprob_desc, (tensor_m, self._dprob_slots, 1), "dprob_tensor")
         self._expect_stride(a_desc, (k, 1, tensor_m * k), "a_tensor")
         self._expect_stride(c_desc, (two_n, 1, tensor_m * two_n), "c_tensor")
         self._expect_stride(d_desc, (two_n, 1, tensor_m * two_n), "d_row_tensor")
         self._expect_stride(prob_desc, canonicalize_unit_dim_strides((tensor_m, 1, 1), (1, 1, 1)), "prob_tensor")
-        self._expect_stride(dprob_desc, canonicalize_unit_dim_strides((tensor_m, 1, 1), (1, 1, 1)), "dprob_tensor")
+        self._expect_stride(dprob_desc, self._dprob_stride(tensor_m), "dprob_tensor")
 
         if self._has_dbias:
             if dbias_tensor is None:
