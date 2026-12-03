@@ -440,6 +440,7 @@ class CompiledGdn2:
             ragged_bytes = tensormap_workspace_bytes(kernel_module, slots)
             regions.append(("ragged_tensormaps", layout.add(ragged_bytes, align=128), "int64", (ragged_bytes // 8,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1206,6 +1207,7 @@ class CompiledGdn2Bwd:
             regions.append(("dstate_snapshot", layout.add(B * HO * V * K * d_bytes, align=128), d_name, (B, HO, V, K)))
         self.order_in_recompute = not self.has_state_checkpoints
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1648,6 +1650,9 @@ class Gdn2SummaryFrostEngine(BaseEngine):
             raise NotImplementedError(f"Gdn2SummaryFrostEngine: v head dim must be 64 or 128, got {facts.d_v}")
         if facts.gate_channels != facts.d_qk:
             raise NotImplementedError(f"Gdn2SummaryFrostEngine: g must carry d_qk = {facts.d_qk} channels, got {facts.gate_channels}")
+        checkpoint = facts.checkpoint_every_n_tokens
+        if checkpoint and checkpoint % 16 != 0:
+            raise NotImplementedError(f"Gdn2SummaryFrostEngine: checkpoint_every_n_tokens must be a positive multiple of 16 (got {checkpoint})")
         if facts.beta_guard and not facts.use_qk_l2norm:
             raise NotImplementedError("Gdn2SummaryFrostEngine: beta_guard requires use_qk_l2norm (the sensor is defined on the normalized key)")
         if facts.io_dtype is not None:
@@ -1825,6 +1830,7 @@ class CompiledGdn2Summary:
             tail_fused_bytes = tensormap_workspace_bytes(summary_module, self.tail_pieces_total)
             regions.append(("tail_fused_tensormaps", layout.add(tail_fused_bytes, align=128), "int64", (tail_fused_bytes // 8,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -2172,6 +2178,7 @@ class CompiledGdn2SummaryBwd:
             tail_recompute_bytes = tensormap_workspace_bytes(tail_recompute_module, self.tail_pieces_total)
             regions.append(("tail_recompute_tensormaps_m", layout.add(tail_recompute_bytes, align=128), "int64", (tail_recompute_bytes // 8,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 

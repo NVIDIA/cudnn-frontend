@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileContributor: Wentao Guo, Phuong Nguyen
 
-"""SM90 (Hopper) coverage for the BF16 grouped GEMM GLU (forward) and dGLU (backward): the *Glu*Sm90 names."""
+"""SM90 (Hopper) coverage for the BF16 grouped GEMM GLU and dGLU: cudnn.ops.grouped_gemm_glu_forward and
+cudnn.ops.grouped_gemm_dglu_backward."""
 
 from __future__ import annotations
 
@@ -103,7 +104,7 @@ def run_glu(problem, act="swiglu", schedule=None, **kwargs):
     import cudnn
 
     with override_schedule(schedule):
-        return cudnn.grouped_gemm_glu_wrapper_sm90(
+        args = dict(
             a_tensor=problem["a"],
             sfa_tensor=None,
             padded_offsets=problem["offsets"],
@@ -113,8 +114,10 @@ def run_glu(problem, act="swiglu", schedule=None, **kwargs):
             c_dtype=problem["out_dtype"],
             d_dtype=problem["out_dtype"],
             act_func=act,
-            **{"generate_c": True, **kwargs},
+            generate_c=True,
         )
+        # kwargs override the defaults above, so a test can replace any argument (e.g. the rejection cases).
+        return cudnn.ops.grouped_gemm_glu_forward(**{**args, **kwargs})
 
 
 def check_glu(problem, result, act="swiglu", linear_offset=None, with_c=True):
@@ -162,11 +165,79 @@ def test_sm90_glu_geglu_linear_offset_fp16_and_all_empty():
     assert result["d_tensor"].shape == (256, 128)
 
 
+def sm90_glu_rejection(problem, parameter):
+    """grouped_gemm_glu_forward arguments that set ``parameter`` to a value the SM90 kernel does not implement."""
+    if parameter == "b_ptrs":
+        ptrs = torch.tensor([w.data_ptr() for w in problem["weights"]], dtype=torch.int64, device="cuda")
+        return dict(b_tensor=None, b_ptrs=ptrs, n=problem["n"], b_dtype=torch.bfloat16)
+    if parameter == "a_tensor":
+        return dict(a_tensor=problem["a"].to(torch.float8_e4m3fn))
+    rows, experts = problem["a"].shape[0], len(problem["counts"])
+    return {
+        parameter: dict(
+            sfa_tensor=torch.zeros((rows, 16), dtype=torch.uint8, device="cuda"),
+            sfb_tensor=torch.zeros((experts, 16), dtype=torch.uint8, device="cuda"),
+            norm_const_tensor=torch.ones(1, dtype=torch.float32, device="cuda"),
+            sf_vec_size=32,
+            sf_fp8_dtype_override="e5m3",
+            discrete_col_sfd=True,
+            bias_tensor=torch.zeros((experts, problem["n"]), dtype=torch.bfloat16, device="cuda").t(),
+            b_major="n",
+            act_func="situglu",
+            c_dtype=torch.float32,
+            d_dtype=torch.float32,
+            vector_f32=True,
+            use_dynamic_sched=False,
+            use_single_group_runtime_offsets=True,
+            scheduler_counter_tensor=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        )[parameter]
+    }
+
+
+SM90_GLU_REJECTED = [
+    "sfa_tensor",
+    "sfb_tensor",
+    "norm_const_tensor",
+    "sf_vec_size",
+    "sf_fp8_dtype_override",
+    "discrete_col_sfd",
+    "a_tensor",
+    "b_ptrs",
+    "bias_tensor",
+    "b_major",
+    "act_func",
+    "c_dtype",
+    "d_dtype",
+    "vector_f32",
+    "use_dynamic_sched",
+    "use_single_group_runtime_offsets",
+    "scheduler_counter_tensor",
+]
+
+
+@pytest.mark.parametrize("parameter", SM90_GLU_REJECTED)
+def test_sm90_glu_rejects_unsupported_argument(parameter):
+    # Each argument the SM90 GLU kernel does not implement raises ValueError naming the parameter, before any compile.
+    problem = make_problem((256, 256), n=256, k=256)
+    with pytest.raises(ValueError, match=parameter):
+        run_glu(problem, **sm90_glu_rejection(problem, parameter))
+
+
+def test_sm90_glu_explicit_dynamic_sched_and_int64_offsets():
+    # SM90 runs the dynamic scheduler only; use_dynamic_sched=True names it. int64 padded_offsets give the int32 bytes.
+    problem = make_problem((256, 0, 512), n=512, k=256)
+    expected = run_glu(problem)
+    result = run_glu(problem, use_dynamic_sched=True)
+    wide = run_glu(dict(problem, offsets=problem["offsets"].to(torch.int64)))
+    check_glu(problem, result)
+    for name in ("c_tensor", "d_tensor"):
+        assert torch.equal(result[name], expected[name]), name
+        assert torch.equal(wide[name], expected[name]), name
+
+
 def test_sm90_glu_rejects_unsupported():
     problem = make_problem((256, 256), n=256, k=256)
-    with pytest.raises(NotImplementedError, match="bias"):
-        run_glu(problem, bias_tensor=torch.zeros((2, 256), dtype=torch.bfloat16, device="cuda").t())
-    with pytest.raises((NotImplementedError, ValueError)):
+    with pytest.raises(ValueError):
         run_glu(dict(problem, out_dtype=torch.float32))
     with pytest.raises(NotImplementedError, match="divisible by 128"):
         # gate_then_up needs each branch's N (here 320 / 2) to be a multiple of 128.
@@ -312,11 +383,17 @@ def test_sm90_glu_gate_then_up_default_fp16_experts_and_empty():
 
 def test_sm90_glu_gate_then_up_advertised():
     import cudnn
+    from cudnn.gemm.cutedsl.grouped.dglu.api import _GroupedGemmDgluSm90
+    from cudnn.gemm.cutedsl.grouped.glu.api import _GroupedGemmGluSm90
 
-    for owner in (cudnn.GroupedGemmGluSm90, cudnn.grouped_gemm_glu_wrapper_sm90, cudnn.GroupedGemmDgluSm90, cudnn.grouped_gemm_dglu_wrapper_sm90):
+    for function in (cudnn.ops.grouped_gemm_glu_forward, cudnn.ops.grouped_gemm_dglu_backward):
+        assert function.supports_glu_layouts == ("interleaved_32", "gate_then_up")
+        assert "bf16" in function.supports_gate_then_up_precisions
+    # The SM90 kernels behind them: BF16 only, and no preferred gate_then_up tile.
+    for owner in (_GroupedGemmGluSm90, _GroupedGemmDgluSm90):
         assert owner.supports_glu_layouts == ("interleaved_32", "gate_then_up")
         assert owner.supports_gate_then_up_precisions == ("bf16",)
-    assert cudnn.GroupedGemmGluSm90.preferred_gate_then_up_mma_tiler is None
+    assert _GroupedGemmGluSm90.preferred_gate_then_up_mma_tiler is None
 
 
 # ---- dGLU backward ----
@@ -348,7 +425,7 @@ def run_dglu(problem, act="dswiglu", dprob=None, **kwargs):
     import cudnn
 
     dprob = torch.zeros_like(problem["prob"]) if dprob is None else dprob
-    return cudnn.grouped_gemm_dglu_wrapper_sm90(
+    args = dict(
         a_tensor=problem["a"],
         c_tensor=problem["c"],
         sfa_tensor=None,
@@ -361,8 +438,9 @@ def run_dglu(problem, act="dswiglu", dprob=None, **kwargs):
         b_major=problem["b_major"],
         d_dtype=problem["out_dtype"],
         act_func=act,
-        **kwargs,
     )
+    # kwargs override the defaults above, so a test can replace any argument (e.g. the rejection cases).
+    return cudnn.ops.grouped_gemm_dglu_backward(**{**args, **kwargs})
 
 
 def check_dglu(problem, result, act="dswiglu", linear_offset=None, round_dgrad=False):
@@ -438,11 +516,96 @@ def test_sm90_glu_and_dglu_zero_rows():
     assert tuple(dglu["d_row_tensor"].shape) == (0, 896) and dglu["dprob_tensor"].numel() == 0
 
 
+def sm90_dglu_rejection(problem, parameter):
+    """grouped_gemm_dglu_backward arguments that set ``parameter`` to a value the SM90 kernel does not implement."""
+    if parameter == "b_ptrs":
+        ptrs = torch.tensor([w.data_ptr() for w in problem["weights"]], dtype=torch.int64, device="cuda")
+        return dict(b_tensor=None, b_ptrs=ptrs, n=problem["n"], b_dtype=torch.bfloat16)
+    if parameter == "a_tensor":
+        return dict(a_tensor=problem["a"].to(torch.float8_e4m3fn))
+    if parameter == "c_tensor":
+        return dict(c_tensor=problem["c"].float())
+    rows, experts = problem["a"].shape[0], len(problem["counts"])
+    return {
+        parameter: dict(
+            sfa_tensor=torch.zeros((rows, 16), dtype=torch.uint8, device="cuda"),
+            sfb_tensor=torch.zeros((experts, 16), dtype=torch.uint8, device="cuda"),
+            norm_const_tensor=torch.ones(1, dtype=torch.float32, device="cuda"),
+            sf_vec_size=32,
+            sf_fp8_dtype_override="e5m3",
+            discrete_col_sfd=True,
+            epilogue_op="srelu",
+            generate_h=True,
+            generate_d_col=False,
+            generate_dbias=True,
+            activation_tensor=torch.empty((rows, problem["n"]), dtype=torch.bfloat16, device="cuda"),
+            act_func="dsituglu",
+            d_dtype=torch.float32,
+            vector_f32=True,
+            use_single_group_runtime_offsets=True,
+        )[parameter]
+    }
+
+
+SM90_DGLU_REJECTED = [
+    "sfa_tensor",
+    "sfb_tensor",
+    "norm_const_tensor",
+    "sf_vec_size",
+    "sf_fp8_dtype_override",
+    "discrete_col_sfd",
+    "epilogue_op",
+    "generate_h",
+    "generate_d_col",
+    "a_tensor",
+    "b_ptrs",
+    "generate_dbias",
+    "activation_tensor",
+    "act_func",
+    "d_dtype",
+    "c_tensor",
+    "vector_f32",
+    "use_single_group_runtime_offsets",
+]
+
+
+@pytest.mark.parametrize("parameter", SM90_DGLU_REJECTED)
+def test_sm90_dglu_rejects_unsupported_argument(parameter):
+    # Each argument the SM90 dGLU kernel does not implement raises ValueError naming the parameter, before any compile.
+    problem = make_problem((256, 256), n=256, k=256)
+    with pytest.raises(ValueError, match=parameter):
+        run_dglu(problem, **sm90_dglu_rejection(problem, parameter))
+
+
+def test_sm90_dglu_backward_defaults_and_int64_offsets():
+    # Called without mma_tiler_mn and use_dynamic_sched, the backward's SM100 defaults (256, 256) and False select the
+    # SM90 default tile (128, 256) and the dynamic scheduler. int64 padded_offsets give the int32 bytes.
+    import cudnn
+
+    problem = make_problem((256, 0, 512), n=512, k=256, b_major="n")
+    expected = run_dglu(problem, mma_tiler_mn=(128, 256), deterministic=True)
+    check_dglu(problem, expected)
+    defaults = cudnn.ops.grouped_gemm_dglu_backward(
+        problem["a"],
+        problem["c"],
+        None,
+        problem["offsets"].to(torch.int64),
+        problem["alpha"],
+        problem["beta"],
+        problem["prob"],
+        torch.zeros_like(problem["prob"]),
+        b_tensor=problem["weights"],
+        b_major="n",
+        d_dtype=torch.bfloat16,
+        deterministic=True,
+    )
+    for name in ("d_row_tensor", "dprob_tensor"):
+        assert torch.equal(defaults[name], expected[name]), name
+
+
 def test_sm90_dglu_rejects_unsupported():
     problem = make_problem((256, 256), n=256, k=256)
-    with pytest.raises(NotImplementedError, match="dbias"):
-        run_dglu(problem, generate_dbias=True)
-    with pytest.raises((NotImplementedError, ValueError)):
+    with pytest.raises(ValueError):
         run_dglu(dict(problem, out_dtype=torch.float32))
     with pytest.raises((NotImplementedError, ValueError)):
         run_dglu(problem, mma_tiler_mn=(64, 256))
@@ -493,16 +656,21 @@ def test_sm90_dglu_gate_then_up_atomic_round_offset_fp16_and_empty(act):
     assert torch.count_nonzero(result["dprob_tensor"]) == 0
 
 
-def test_sm90_glu_names_match_sm100_signatures():
+def test_sm90_glu_ops_match_sm100_wrapper_signatures():
+    # grouped_gemm_glu_forward takes grouped_gemm_glu_wrapper_sm100's parameters in its order; only the tile and
+    # scheduler defaults differ (None: the architecture's default). grouped_gemm_dglu_backward keeps the dGLU wrapper's.
     import inspect
 
     import cudnn
 
-    for sm100, sm90 in (("GroupedGemmGluSm100", "GroupedGemmGluSm90"), ("GroupedGemmDgluSm100", "GroupedGemmDgluSm90")):
-        for method in ("__init__", "check_support", "compile", "execute"):
-            assert inspect.signature(getattr(getattr(cudnn, sm90), method)) == inspect.signature(getattr(getattr(cudnn, sm100), method))
-    for name in ("grouped_gemm_glu_wrapper", "grouped_gemm_dglu_wrapper"):
-        assert inspect.signature(getattr(cudnn, f"{name}_sm90")) == inspect.signature(getattr(cudnn, f"{name}_sm100"))
+    forward = inspect.signature(cudnn.ops.grouped_gemm_glu_forward).parameters
+    wrapper = inspect.signature(cudnn.grouped_gemm_glu_wrapper_sm100).parameters
+    assert [(name, p.kind) for name, p in forward.items()] == [(name, p.kind) for name, p in wrapper.items()]
+    assert [name for name in forward if forward[name].default != wrapper[name].default] == ["mma_tiler_mn", "use_dynamic_sched"]
+    assert forward["mma_tiler_mn"].default is None and forward["use_dynamic_sched"].default is None
+    backward = inspect.signature(cudnn.ops.grouped_gemm_dglu_backward).parameters
+    dglu_wrapper = inspect.signature(cudnn.grouped_gemm_dglu_wrapper_sm100).parameters
+    assert [(name, p.kind, p.default) for name, p in backward.items()] == [(name, p.kind, p.default) for name, p in dglu_wrapper.items()]
 
 
 def test_sm90_glu_rejects_sm100_names():

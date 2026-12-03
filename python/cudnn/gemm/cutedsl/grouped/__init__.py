@@ -28,9 +28,7 @@ from .dsrelu.api import (
 
 from .glu.api import (
     GroupedGemmGluSm100,
-    GroupedGemmGluSm90,
     grouped_gemm_glu_wrapper_sm100,
-    grouped_gemm_glu_wrapper_sm90,
 )
 
 from .glu_hadamard.api import (
@@ -45,9 +43,7 @@ from .glu_hadamard_quant.api import (
 
 from .dglu.api import (
     GroupedGemmDgluSm100,
-    GroupedGemmDgluSm90,
     grouped_gemm_dglu_wrapper_sm100,
-    grouped_gemm_dglu_wrapper_sm90,
 )
 
 from .wgrad.api import (
@@ -65,6 +61,13 @@ from .unfused.api import (
 
 from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 
+# Features a caller can check with getattr(module, name, False).
+#: The grouped GEMM class APIs and wrapper functions take int64 offsets as well as int32 ones with torch
+#: tensors; JAX arrays, through the *_jax_* entry points or a wrapper, take int32 only.
+INT64_OFFSETS = True
+#: The MXFP8 dGLU kernels skip the column-quantized D when sfd_col_tensor is None.
+DGLU_OPTIONAL_SFD_COL = True
+
 __all__ = [
     "PreparedGroupedGemm",
     "prepare_grouped_gemm",
@@ -80,16 +83,12 @@ __all__ = [
     "grouped_gemm_dsrelu_wrapper_sm100",
     "GroupedGemmGluSm100",
     "grouped_gemm_glu_wrapper_sm100",
-    "GroupedGemmGluSm90",
-    "grouped_gemm_glu_wrapper_sm90",
     "GroupedGemmGluHadamardSm100",
     "grouped_gemm_glu_hadamard_wrapper_sm100",
     "GroupedGemmGluHadamardQuantSm100",
     "grouped_gemm_glu_hadamard_quant_wrapper_sm100",
     "GroupedGemmDgluSm100",
     "grouped_gemm_dglu_wrapper_sm100",
-    "GroupedGemmDgluSm90",
-    "grouped_gemm_dglu_wrapper_sm90",
     "GroupedGemmWgradSm100",
     "get_grouped_gemm_wgrad_workspace_size_sm100",
     "grouped_gemm_wgrad_wrapper_sm100",
@@ -106,6 +105,8 @@ __all__ = [
     "grouped_gemm_srelu_jax_forward",
     "grouped_gemm_glu_hadamard_jax_forward",
     "grouped_gemm_glu_hadamard_quant_jax_forward",
+    "INT64_OFFSETS",
+    "DGLU_OPTIONAL_SFD_COL",
 ]
 
 # Lazy: the jax entry points import jax/cutlass.jax, which must not be pulled in

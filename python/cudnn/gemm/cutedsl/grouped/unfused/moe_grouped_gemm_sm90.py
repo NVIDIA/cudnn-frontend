@@ -39,8 +39,10 @@ from ..moe_persistent_scheduler import (
 from ..moe_utils import MoEWeightMode, rewrite_tensor_shape
 from ..moe_sched_extension import ContiguousGroupedGemmSchedExtension
 from ..moe_kernel_helpers import compute_grid, fmax, fmin, is_valid_tensor_alignment, silu_f32, silu_f32_geglu_scaled
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from ..moe_streaming_input_block_tile_scheduler import MoEInputBlockSignalSchedulerParams, StreamingInputSignalMixin
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
+from cutlass.experimental import primitives as nvvm_primitives
 
 
 def _widen_for_cluster(tma_tensor, mode, tile, cluster_count):
@@ -76,6 +78,16 @@ def check_register_split(load_regs: int, mma_regs: int, num_mma_warp_groups: int
     launch_regs = min(65536 // ((num_mma_warp_groups + 1) * 128) // 8 * 8, 256)
     if load_regs + num_mma_warp_groups * mma_regs > (num_mma_warp_groups + 1) * launch_regs:
         raise ValueError(f"setmaxnreg split {load_regs} + {num_mma_warp_groups} x {mma_regs} exceeds {num_mma_warp_groups + 1} x {launch_regs} registers")
+
+
+def subset_barrier_sync(barrier: pipeline.NamedBarrier) -> None:
+    """Arrive and wait on a named barrier of a warp-role subset (not the whole CTA), without the aligned-CTA promise."""
+    named_barrier_sync_unaligned(barrier.barrier_id, barrier.num_threads)
+
+
+def subset_barrier_arrive(barrier: pipeline.NamedBarrier) -> None:
+    """Arrive without waiting (split phase) on a named barrier of a warp-role subset, without the aligned-CTA promise."""
+    nvvm_primitives.barrier_cta_arrive(barrier.barrier_id, barrier.num_threads)
 
 
 def default_mma_tiler(pingpong: bool) -> Tuple[int, int]:
@@ -702,12 +714,12 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
         tRS_rC_out.store(tRS_rC.load().to(self.c_dtype))
         cute.copy(tiled_copy_r2s_c, tRS_rC_out, tRS_sC[(None, None, None, c_buffer)])
         cute.arch.fence_proxy("async.shared", space="cta")
-        epilog_barrier.arrive_and_wait()
+        subset_barrier_sync(epilog_barrier)
         if warp_idx == epi_store_warp:
             cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, gmem_coord)])
             c_pipeline.producer_commit()
             c_pipeline.producer_acquire()
-        epilog_barrier.arrive_and_wait()
+        subset_barrier_sync(epilog_barrier)
 
     def _c_coord(self, c_subtile_layout, c_blocks, subtile_idx, subtile_shape, branch):
         """The C epilogue tile of a fused GLU's D subtile ``subtile_idx`` = (m, j) and ``branch`` (0 gate, 1 up).
@@ -773,7 +785,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
             if cutlass.const_expr(self.generate_c):
                 cpasync.prefetch_descriptor(tma_atom_c)
 
-        total_token = padded_offsets[self.expert_cnt - 1]
+        total_token = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         block_in_cluster_coord_vmnk = cluster_layout_vmnk.get_flat_coord(cta_rank_in_cluster)
@@ -867,7 +879,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                     sInfo[(2, tile_info_producer_state.index)] = work_tile_info.tile_n_idx
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
-                self.sched_sync_barrier.arrive_and_wait()
+                subset_barrier_sync(self.sched_sync_barrier)
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
                 work_tile_info = scheduler.advance_to_next_work()
@@ -879,7 +891,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            self.sched_sync_barrier.arrive_and_wait()
+            subset_barrier_sync(self.sched_sync_barrier)
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -963,7 +975,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                 if ab_producer_state.count < k_tile_cnt:
                     peek_ab_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
 
-                for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                     tAgA_k = tAgA_slice[(None, ab_producer_state.count)]
                     if cutlass.const_expr(not self.gate_then_up):
                         tBgB_k = tBgB_slice[(None, ab_producer_state.count)]
@@ -1071,8 +1083,8 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
             if cutlass.const_expr(self.pingpong):
                 if warp_group_idx == 0:
                     # Warp group 0 takes the first turns.
-                    mma_turn.arrive()
-                    epi_turn.arrive()
+                    subset_barrier_arrive(mma_turn)
+                    subset_barrier_arrive(epi_turn)
                 else:
                     # Warp group 1 starts at the second tile; skipping a tile skips its A/B stages.
                     if is_valid_tile:
@@ -1107,11 +1119,11 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                 # The first k-block zero-inits (K >= 1, so every tile has one): no register fill to sink past the WGMMA.
                 tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
                 if cutlass.const_expr(self.pingpong):
-                    mma_turn.arrive_and_wait()
+                    subset_barrier_sync(mma_turn)
                 warpgroup.fence()
 
                 prologue_mma_cnt = cutlass.min(k_pipe_mmas, k_tile_cnt)
-                for k_tile in cutlass.range(0, prologue_mma_cnt, 1, unroll=1):
+                for _ in cutlass.range(0, prologue_mma_cnt, 1, unroll=1):
                     ab_pipeline.consumer_wait(ab_consumer_read_state)
                     for kblock_idx in cutlass.range_constexpr(num_k_blocks):
                         kblock_coord = (None, None, kblock_idx, ab_consumer_read_state.index)
@@ -1120,7 +1132,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                     warpgroup.commit_group()
                     ab_consumer_read_state.advance()
 
-                for k_tile in cutlass.range(prologue_mma_cnt, k_tile_cnt, 1, unroll=1):
+                for _ in cutlass.range(prologue_mma_cnt, k_tile_cnt, 1, unroll=1):
                     ab_pipeline.consumer_wait(ab_consumer_read_state)
                     for kblock_idx in cutlass.range_constexpr(num_k_blocks):
                         kblock_coord = (None, None, kblock_idx, ab_consumer_read_state.index)
@@ -1133,9 +1145,9 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
 
                 if cutlass.const_expr(self.pingpong):
                     # All of this tile's WGMMAs are issued: the other warp group's mainloop may start.
-                    mma_turn_next.arrive()
+                    subset_barrier_arrive(mma_turn_next)
                 warpgroup.wait_group(0)
-                for k_tile in cutlass.range(0, prologue_mma_cnt, 1, unroll=1):
+                for _ in cutlass.range(0, prologue_mma_cnt, 1, unroll=1):
                     ab_pipeline.consumer_release(ab_consumer_release_state)
                     ab_consumer_release_state.advance()
 
@@ -1186,7 +1198,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                 subtile_layout = cute.make_layout(subtile_shape, stride=(subtile_shape[1], 1))
 
                 if cutlass.const_expr(self.pingpong):
-                    epi_turn.arrive_and_wait()
+                    subset_barrier_sync(epi_turn)
                 for subtile_idx in cutlass.range_constexpr(subtile_cnt):
                     gmem_coord = subtile_layout.get_hier_coord(subtile_idx)
                     if cutlass.const_expr(self.fused_glu):
@@ -1306,16 +1318,16 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                     num_prev_subtiles = num_prev_subtiles + 1
                     cute.copy(tiled_copy_r2s, tRS_rD_out, tRS_sD[(None, None, None, d_buffer)])
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    epilog_barrier.arrive_and_wait()
+                    subset_barrier_sync(epilog_barrier)
                     if warp_idx == epi_store_warp:
                         cute.copy(tma_atom_d, bSG_sD[(None, d_buffer)], bSG_gD[(None, gmem_coord)])
                         d_pipeline.producer_commit()
                         d_pipeline.producer_acquire()
-                    epilog_barrier.arrive_and_wait()
+                    subset_barrier_sync(epilog_barrier)
 
                 if cutlass.const_expr(self.pingpong):
                     # Own C/D buffers: no store drain before the other warp group's epilogue.
-                    epi_turn_next.arrive()
+                    subset_barrier_arrive(epi_turn_next)
 
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                 for idx in cutlass.range(4, unroll_full=True):

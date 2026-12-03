@@ -17,6 +17,7 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 from cudnn.api_base import APIBase, TensorDesc
 from cudnn._torch_stream import as_torch_stream
 from cudnn.datatypes import _convert_to_cutlass_data_type
+from cudnn.cpp_launcher import launch, scratch
 from cudnn.frost.workspace import Workspace
 from cudnn.gemm.cutedsl.grouped.unfused._bf16_api import _validate_pointer_tensor
 from cudnn.tensor_adapter import (
@@ -34,7 +35,7 @@ from cudnn.tensor_adapter import (
     is_torch_tensor,
 )
 
-from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values
+from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream
 from ..canonical import canonical_b_fake, canonical_mx_fake, canonical_prob_fake, live_kernel_view, normalize_b, normalize_mx, normalize_prob, validate_once
 from ..moe_utils import MoEWeightMode
 from ..glu_layout import validate_glu_layout
@@ -126,7 +127,7 @@ class GroupedGemmGluBf16API(APIBase):
         self.b_shape = tuple(b_shape) if b_shape is not None else None
         self.b_dtype = _convert_to_cutlass_data_type(b_dtype) if b_dtype is not None else self.b_desc.dtype
         self.acc_dtype = _convert_to_cutlass_data_type(acc_dtype)
-        # arch="sm90" (GroupedGemmGluSm90) runs the Hopper kernel: tile M <= 128, a (2, 1) cluster by default and the
+        # arch="sm90" (_GroupedGemmGluSm90) runs the Hopper kernel: tile M <= 128, a (2, 1) cluster by default and the
         # dynamic scheduler always.
         self._is_sm90 = arch == "sm90"
         # The SM90 schedule comes from the GEMM's (N, K) and the tile: N is the pre-activation 2I (B is (2I, K, experts)).
@@ -248,7 +249,7 @@ class GroupedGemmGluBf16API(APIBase):
         self._check_dtype(self.b_dtype, cutlass.BFloat16, "b_dtype")
         self._check_dtype(self.c_desc, _output_dtypes(), "sample_c")
         self._check_dtype(self.d_desc, _output_dtypes(), "sample_d")
-        self._check_dtype(self.padded_offsets_desc, cutlass.Int32, "sample_padded_offsets")
+        self._check_dtype(self.padded_offsets_desc, [cutlass.Int32, cutlass.Int64], "sample_padded_offsets")
         self._check_dtype(self.alpha_desc, cutlass.Float32, "sample_alpha")
         self._check_dtype(self.prob_desc, cutlass.Float32, "sample_prob")
 
@@ -322,7 +323,7 @@ class GroupedGemmGluBf16API(APIBase):
         compute_capability = major * 10 + minor
         if self._is_sm90:
             if not has_wgmma(major):
-                raise RuntimeError(f"GroupedGemmGluSm90 requires SM90 (WGMMA), found SM{compute_capability}")
+                raise RuntimeError(f"The SM90 grouped GEMM GLU requires SM90 (WGMMA), found SM{compute_capability}")
         elif not has_tcgen05(major):
             raise RuntimeError(f"GroupedGemmGluSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{compute_capability}")
 
@@ -330,7 +331,7 @@ class GroupedGemmGluBf16API(APIBase):
             # SM90 loads each tile's gate and up weight rows as two TMA boxes: any SM90 tile and schedule, both activations.
             self._not_implemented_error_if(n % 256 != 0, "gate_then_up GLU requires each gate/up branch N divisible by 128; padding is not implicit")
         elif self.glu_layout == "gate_then_up":
-            self._not_implemented_error_if(compute_capability not in (100, 103), "gate_then_up GLU requires SM100/103")
+            self._not_implemented_error_if(compute_capability not in (100, 103, 107), "gate_then_up GLU requires SM100/103/107")
             self._not_implemented_error_if(n % 256 != 0 or self.mma_tiler_mn[1] != 256, "gate_then_up GLU requires N divisible by 256 and tile_N=256")
             self._not_implemented_error_if(self.b_major != "k" or self.act_func != "swiglu", "gate_then_up GLU requires K-major weights and swiglu")
             self._not_implemented_error_if(
@@ -461,8 +462,11 @@ class GroupedGemmGluBf16API(APIBase):
             linear_offset: float,
             workspace=None,
         ) -> None:
+            if workspace is None:
+                scratch(self._workspace)
             b_arg = b_tensor if self.weight_mode == MoEWeightMode.DENSE else int(get_data_ptr(b_ptrs))
-            raw_compiled(
+            launch(
+                raw_compiled,
                 a_tensor,
                 b_arg,
                 cached_n,
@@ -475,7 +479,7 @@ class GroupedGemmGluBf16API(APIBase):
                 alpha_tensor,
                 prob_tensor,
                 bias_tensor,
-                stream,
+                kernel_stream(stream),
                 cutlass.Float32(linear_offset),
             )
 

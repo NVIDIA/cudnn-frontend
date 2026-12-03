@@ -22,7 +22,6 @@ _ADAPTER_MODULE = "cudnn.sdpa.bwd.api_dsl_sm100_d128_2cta"
 _HOST_MODULE = "cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.prepared_host"
 _IMPLEMENTATION = "accumulation_grouped_thd_2cta"
 _IMPLEMENTATIONS = {True: _IMPLEMENTATION, False: "accumulation_grouped_dense_2cta"}  # by the case's layout: packed | the dense compact-BSHD twin
-RECORD_ARCH = "sm_100a"  # the arch every committed rendering record is pinned on (frost_test_utils.read_kernel_record's default)
 # Exit codes of the fresh-process rows (the parents read them by name): the watchdog's HANG kill and the typed decline of the pair body.
 CHILD_EXIT_HANG = 70  # frost_test_utils.process_watchdog: os._exit(70) inside the kernel stage = HANG -> the barrier AUDIT, never a bigger budget
 CHILD_EXIT_SKIP = 77  # the child's pair body DECLINED by name on this device (make_adapter_2cta -> pytest.skip): the parent SKIPS with the reason
@@ -216,14 +215,14 @@ def _setmaxnreg_of():
     return sorted([("inc", CFG.SOFTMAX_REGS), ("inc", CFG.EPILOGUE_REGS)] + [("dec", CFG.SERVICE_REGS)] * (CFG.SERVICE_WARPS + 1))
 
 
-def render_2cta_kernels(tmp_path, form_kw, census, arch=RECORD_ARCH, *, config=None, specs=None, dtypes=None):
-    """Host trace-compile of the pair chain for ``arch`` (the record arch sm_100a by default; sm_103a / sm_107a = the GB300 / Rubin targets the
+def render_2cta_kernels(tmp_path, form_kw, census, arch="sm_100a", *, config=None, specs=None, dtypes=None):
+    """Host trace-compile of the pair chain for ``arch`` (sm_100a by default; sm_103a / sm_107a = the GB300 / Rubin targets the
     prepared host selects on cc 10.3 / 10.7) in a fresh process -> (PTX md5 of the module, census, [(setmaxnreg action, immediate), ...], {kernel: md5 of its `.entry`
-    region} in entry order -- the per-kernel record form, frost_test_utils.ptx_kernel_md5s).  No device needed: the host's ``--gpu-arch sm_{sm}a``
+    region} in entry order (frost_test_utils.ptx_kernel_md5s)).  No device needed: the host's ``--gpu-arch sm_{sm}a``
     option (the production mechanism, ``sm`` from the device cc) selects the target -- it wins over ``CUTE_DSL_ARCH``, which is set to agree.
-    ``config`` / ``specs`` / ``dtypes`` override the record geometry's ``compile_host`` declaration (the packed probe: every port with an int32
+    ``config`` / ``specs`` / ``dtypes`` override the default geometry's ``compile_host`` declaration (the packed probe: every port with an int32
     origin) -- the dense twin renders with ``(B, H, HK, False)``, ``DENSE_ORIGIN_SPECS``, ``DENSE_ORIGIN_DTYPES`` and ``layout="dense"`` in
-    ``form_kw``; left ``None`` the call is the record's, argument for argument."""
+    ``form_kw``; left ``None`` the call is the default geometry's."""
     _adapter_class()  # the tree under test must be the one this venv imports
     sm = int(re.fullmatch(r"sm_(\d+)a", arch).group(1))  # the prepared module's `sm` (cc major * 10 + minor) -> the host's `--gpu-arch sm_{sm}a`
     script = _RENDER.format(

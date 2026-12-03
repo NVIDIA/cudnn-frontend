@@ -2041,7 +2041,7 @@ class BlockScaledDiscreteWeightDgluDbiasGroupedGemmKernel:
         warp_idx = tidx // 32
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
 
-        total_tokens = padded_offsets[self.expert_cnt - 1]
+        total_tokens = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         #
         # Prefetch tma desc

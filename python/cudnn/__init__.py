@@ -49,7 +49,8 @@ symbols_to_import = [
 for symbol_name in symbols_to_import:
     globals()[symbol_name] = getattr(_pybind_module, symbol_name)
 
-for _optional_symbol in [
+# Built only when the extension was compiled with them.
+_OPTIONAL_PYBIND_SYMBOLS = (
     "causal_conv1d_forward",
     "causal_conv1d_backward",
     "causal_conv1d_nwh_forward",
@@ -57,6 +58,8 @@ for _optional_symbol in [
     "b2b_causal_conv1d_forward",
     "b2b_causal_conv1d_backward",
     "gnn_agg_op",
+    "gnn_agg_hg_basis_post_forward",
+    "gnn_agg_hg_basis_post_backward",
     "gnn_agg_simple_forward",
     "gnn_agg_simple_backward",
     "gnn_activation_op",
@@ -71,7 +74,8 @@ for _optional_symbol in [
     "long_fft_causal_conv1d_get_buffer_sizes",
     "long_fft_causal_conv1d_forward",
     "long_fft_causal_conv1d_backward",
-]:
+)
+for _optional_symbol in _OPTIONAL_PYBIND_SYMBOLS:
     if hasattr(_pybind_module, _optional_symbol):
         globals()[_optional_symbol] = getattr(_pybind_module, _optional_symbol)
 
@@ -325,28 +329,7 @@ from typing import Any
 
 _EAGER_PUBLIC_NAMES = (
     *symbols_to_import,
-    *(
-        symbol
-        for symbol in (
-            "causal_conv1d_forward",
-            "causal_conv1d_backward",
-            "causal_conv1d_nwh_forward",
-            "causal_conv1d_nwh_backward",
-            "b2b_causal_conv1d_forward",
-            "b2b_causal_conv1d_backward",
-            "gnn_agg_op",
-            "gnn_agg_simple_forward",
-            "gnn_agg_simple_backward",
-            "gnn_activation_op",
-            "gnn_mha_gat_forward",
-            "gnn_mha_gat_backward",
-            "gnn_mha_gat_v2_forward",
-            "gnn_mha_gat_v2_backward",
-            "gnn_mha_simple_forward",
-            "gnn_mha_simple_backward",
-        )
-        if symbol in globals()
-    ),
+    *(symbol for symbol in _OPTIONAL_PYBIND_SYMBOLS if symbol in globals()),
     "create_handle",
     "destroy_handle",
     "get_stream",
@@ -750,8 +733,6 @@ _LAZY_OPTIONAL_IMPORTS = {
         ".gemm.cutedsl.grouped",
         "grouped_gemm_glu_wrapper_sm100",
     ),
-    "GroupedGemmGluSm90": (".gemm.cutedsl.grouped", "GroupedGemmGluSm90"),
-    "grouped_gemm_glu_wrapper_sm90": (".gemm.cutedsl.grouped", "grouped_gemm_glu_wrapper_sm90"),
     "GroupedGemmGluHadamardSm100": (
         ".gemm.cutedsl.grouped",
         "GroupedGemmGluHadamardSm100",
@@ -773,8 +754,6 @@ _LAZY_OPTIONAL_IMPORTS = {
         ".gemm.cutedsl.grouped",
         "grouped_gemm_dglu_wrapper_sm100",
     ),
-    "GroupedGemmDgluSm90": (".gemm.cutedsl.grouped", "GroupedGemmDgluSm90"),
-    "grouped_gemm_dglu_wrapper_sm90": (".gemm.cutedsl.grouped", "grouped_gemm_dglu_wrapper_sm90"),
     "GroupedGemmWgradSm100": (".gemm.cutedsl.grouped", "GroupedGemmWgradSm100"),
     "get_grouped_gemm_wgrad_workspace_size_sm100": (
         ".gemm.cutedsl.grouped",

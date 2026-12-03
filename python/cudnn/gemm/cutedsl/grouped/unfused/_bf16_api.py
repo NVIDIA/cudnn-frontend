@@ -18,6 +18,7 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 from cudnn.api_base import APIBase, TensorDesc
 from cudnn._torch_stream import as_torch_stream
 from cudnn.datatypes import _convert_to_cutlass_data_type
+from cudnn.cpp_launcher import launch, scratch
 from cudnn.frost.workspace import Workspace
 from cudnn.tensor_adapter import (
     allocate_byte_workspace,
@@ -34,7 +35,7 @@ from cudnn.tensor_adapter import (
     is_torch_tensor,
 )
 
-from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values
+from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream
 from ..canonical import canonical_b_fake, canonical_mx_fake, canonical_prob_fake, live_kernel_view, normalize_b, normalize_mx, normalize_prob, validate_once
 from ..moe_utils import MoEWeightMode
 from .moe_grouped_gemm import MoEGroupedGemmBf16Kernel
@@ -272,7 +273,7 @@ class GroupedGemmBf16API(APIBase):
         self._check_dtype(self.b_dtype, cutlass.BFloat16, "b_dtype")
         self._check_dtype(self.c_desc, _output_dtypes(), "sample_c")
         self._check_dtype(self.d_desc, _output_dtypes(), "sample_d")
-        self._check_dtype(self.padded_offsets_desc, cutlass.Int32, "sample_padded_offsets")
+        self._check_dtype(self.padded_offsets_desc, [cutlass.Int32, cutlass.Int64], "sample_padded_offsets")
         self._check_dtype(self.alpha_desc, cutlass.Float32, "sample_alpha")
         self._check_dtype(self.prob_desc, cutlass.Float32, "sample_prob")
 
@@ -342,7 +343,8 @@ class GroupedGemmBf16API(APIBase):
 
         if not cuda_is_available():
             raise RuntimeError("CUDA is not available")
-        major, minor = get_compute_capability()
+        # Query the operands' GPU; other frameworks keep the current device.
+        major, minor = get_compute_capability(self.a_desc.device.index if self._framework == "torch" else None)
         compute_capability = major * 10 + minor
         if self._is_sm90:
             if not has_wgmma(major):
@@ -472,8 +474,11 @@ class GroupedGemmBf16API(APIBase):
             stream: cuda.CUstream,
             workspace=None,
         ) -> None:
+            if workspace is None:
+                scratch(self._workspace)
             b_arg = b_tensor if self.weight_mode == MoEWeightMode.DENSE else int(get_data_ptr(b_ptrs))
-            raw_compiled(
+            launch(
+                raw_compiled,
                 a_tensor,
                 b_arg,
                 cached_n,
@@ -486,7 +491,7 @@ class GroupedGemmBf16API(APIBase):
                 alpha_tensor,
                 bias_tensor,
                 prob_tensor,
-                stream,
+                kernel_stream(stream),
             )
 
         self._compiled_kernel = tensor_api

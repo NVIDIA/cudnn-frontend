@@ -5,8 +5,9 @@
 
 The dynamic scheduler's tile counter and the discrete-mode TMA descriptors live in the kernel workspace, so overlapping
 calls that shared a cached plan's workspace stole each other's tiles or descriptors (#2881). 32 experts x 512 rows at
-N=4096, K=1024 overlapped on GB200 every run. SM90 always runs its dynamic (atomic-counter) scheduler, whose counter lives
-in the same workspace.
+N=4096, K=1024 overlapped on GB200 every run. The wgrad "counter" cases run atomic_counter_claim, whose tile counter
+lives in the same per-call workspace. SM90 always runs its dynamic (atomic-counter) scheduler, whose counter lives in the
+same workspace.
 """
 
 import pytest
@@ -49,24 +50,28 @@ def _make(op, discrete, seed):
 
 
 def _launch(op, problem, sched, arch="sm100", generate_c=True):
-    """One ``*_{arch}`` wrapper call on the current stream; returns its outputs (fresh buffers)."""
+    """One call on the current stream (the ``*_{arch}`` wrapper; on SM90 the GLU / dGLU ``cudnn.ops`` function); returns
+    its outputs (fresh buffers)."""
     if op == "wgrad":
         output = torch.empty_like(problem["output"])
-        ptrs = torch.tensor([expert.data_ptr() for expert in output], dtype=torch.int64, device="cuda")
+        discrete = problem["discrete"]
+        ptrs = torch.tensor([expert.data_ptr() for expert in output], dtype=torch.int64, device="cuda") if discrete else None
         cudnn.grouped_gemm_wgrad_wrapper_sm100(
             a_tensor=problem["a"],
             b_tensor=problem["b"],
             sfa_tensor=None,
             sfb_tensor=None,
             offsets_tensor=problem["offsets"],
-            output_mode="discrete",
+            output_mode="discrete" if discrete else "dense",
+            wgrad_tensor=None if discrete else output,
             wgrad_ptrs=ptrs,
             acc_dtype=torch.float32,
             wgrad_dtype=torch.bfloat16,
+            atomic_counter_claim=sched == "counter",
         )
         return {"wgrad": output}
     if op == "dglu":
-        result = getattr(cudnn, f"grouped_gemm_dglu_wrapper_{arch}")(
+        result = (cudnn.ops.grouped_gemm_dglu_backward if arch == "sm90" else cudnn.grouped_gemm_dglu_wrapper_sm100)(
             a_tensor=problem["a"],
             c_tensor=problem["c"],
             sfa_tensor=None,
@@ -99,7 +104,7 @@ def _launch(op, problem, sched, arch="sm100", generate_c=True):
     else:
         kwargs.update(b_tensor=problem["b_storage"], b_major="k")
     if op == "glu":
-        result = getattr(cudnn, f"grouped_gemm_glu_wrapper_{arch}")(sfa_tensor=None, **kwargs)
+        result = (cudnn.ops.grouped_gemm_glu_forward if arch == "sm90" else cudnn.grouped_gemm_glu_wrapper_sm100)(sfa_tensor=None, **kwargs)
     else:
         result = getattr(cudnn, f"grouped_gemm_wrapper_{arch}")(**kwargs)
     return {"c": result["c_tensor"], "d": result["d_tensor"]} if generate_c else {"d": result["d_tensor"]}
@@ -115,6 +120,8 @@ CASES = [
     ("glu", True, "static"),
     ("glu", True, "dynamic"),
     ("wgrad", True, None),
+    ("wgrad", False, "counter"),
+    ("wgrad", True, "counter"),
 ]
 
 

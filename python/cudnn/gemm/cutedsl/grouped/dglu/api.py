@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 import math
 
 from ..backend_utils import (
+    LAUNCHER_ENV,
     GroupedGemmBackend,
     _torch_stream_context,
     allocate_wrapper_workspace,
@@ -38,7 +39,6 @@ from ..moe_utils import MoEWeightMode
 from ..glu_layout import GLU_LAYOUTS, validate_glu_layout
 from cuda.bindings import driver as cuda
 import logging
-import inspect
 import os
 from typing import TYPE_CHECKING, Any, Literal, Tuple, Optional, overload
 
@@ -49,6 +49,7 @@ import cutlass
 
 from cudnn.api_base import APIBase, TupleDict, ceil_div, get_device_type
 from cudnn.datatypes import _convert_to_cutlass_data_type
+from cudnn.cpp_launcher import cpp_launched
 from cudnn.tensor_adapter import (
     cuda_is_available,
     detect_framework,
@@ -148,6 +149,8 @@ class DgluCall:
     activation_tensor: Optional[torch.Tensor] = None
     deterministic: bool = False
     glu_layout: str = "interleaved_32"
+    generate_h: bool = False
+    generate_d_col: bool = True
     arch: str = "sm100"
 
 
@@ -218,7 +221,7 @@ class GroupedGemmDgluSm100(APIBase):
         sample_amax: Optional[torch.Tensor] = None,
         sample_norm_const: Optional[torch.Tensor] = None,
         acc_dtype: Optional[torch.dtype] = None,
-        mma_tiler_mn: Optional[Tuple[int, int]] = None,
+        mma_tiler_mn: Tuple[int, int] = (256, 256),
         cluster_shape_mn: Optional[Tuple[int, int]] = None,
         sf_vec_size: int = 16,
         sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
@@ -240,6 +243,8 @@ class GroupedGemmDgluSm100(APIBase):
         sample_activation: Optional[torch.Tensor] = None,
         _deterministic: bool = False,
         glu_layout: str = "interleaved_32",
+        sample_h: Optional[torch.Tensor] = None,
+        sample_sfh_col: Optional[torch.Tensor] = None,
     ) -> None:
         super().__init__()
         validate_glu_layout(glu_layout)
@@ -275,6 +280,8 @@ class GroupedGemmDgluSm100(APIBase):
                     ("sf_fp8_dtype_override", kwargs["sf_fp8_dtype_override"]),
                     ("discrete_col_sfd", kwargs["discrete_col_sfd"] if kwargs["discrete_col_sfd"] else None),
                     ("epilogue_op", kwargs["epilogue_op"] if kwargs["epilogue_op"] not in (None, "none", "identity") else None),
+                    ("sample_h", kwargs["sample_h"]),
+                    ("sample_sfh_col", kwargs["sample_sfh_col"]),
                 ),
                 block_scaled_dtype_pairs=_block_scaled_dtype_pairs(),
             )
@@ -319,7 +326,7 @@ class GroupedGemmDgluSm100(APIBase):
                     arch=self._ARCH,
                 )
             elif self._ARCH == "sm90":
-                raise NotImplementedError("GroupedGemmDgluSm90 supports BF16 operands only (no scale factors)")
+                raise NotImplementedError("The SM90 grouped GEMM dGLU supports BF16 operands only (no scale factors)")
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
                     raise ValueError(_JAX_BLOCK_SCALED_ERROR)
@@ -409,6 +416,8 @@ class GroupedGemmDgluSm100(APIBase):
         amax_tensor: Optional[torch.Tensor] = None,
         norm_const_tensor: Optional[torch.Tensor] = None,
         workspace: Any = None,
+        h_tensor: Optional[torch.Tensor] = None,
+        sfh_col_tensor: Optional[torch.Tensor] = None,
     ) -> None: ...
 
     def execute(
@@ -436,6 +445,8 @@ class GroupedGemmDgluSm100(APIBase):
         activation_tensor: Optional[torch.Tensor] = None,
         *,
         workspace: Any = None,
+        h_tensor: Optional[torch.Tensor] = None,
+        sfh_col_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         if self._implementation is None:
             raise RuntimeError("Kernel not compiled; call compile() first")
@@ -449,6 +460,8 @@ class GroupedGemmDgluSm100(APIBase):
                 ("sfd_col_tensor", sfd_col_tensor),
                 ("amax_tensor", amax_tensor),
                 ("norm_const_tensor", norm_const_tensor),
+                ("h_tensor", h_tensor),
+                ("sfh_col_tensor", sfh_col_tensor),
             )
             forbidden = [name for name, value in controls if value is not None]
             if forbidden:
@@ -495,6 +508,8 @@ class GroupedGemmDgluSm100(APIBase):
                 norm_const_tensor=norm_const_tensor,
                 current_stream=current_stream,
                 workspace=workspace,
+                h_tensor=h_tensor,
+                sfh_col_tensor=sfh_col_tensor,
             )
         self._is_supported = self._implementation._is_supported
         self._compiled_kernel = self._implementation._compiled_kernel
@@ -584,7 +599,8 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
 
     Returns:
         TupleDict with keys: d_row_tensor, d_col_tensor, dprob_tensor,
-            dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor
+            dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor,
+            and h_tensor, sfh_col_tensor with ``generate_h``
     """
     import torch
 
@@ -686,9 +702,21 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
     is_fp8_config = a_tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and sfa_tensor.dtype in (torch.float8_e8m0fnu, torch.float8_e4m3fn)
     sf_dtype = sfa_tensor.dtype if is_fp8_config else None
     outputs = dglu_block_scaled_outputs(
-        valid_m, n_out, l, d_dtype, sf_dtype, sf_vec_size, generate_dbias, dprob_tensor, a_tensor.device, call.current_stream, a_tensor.ndim == 2
+        valid_m,
+        n_out,
+        l,
+        d_dtype,
+        sf_dtype,
+        sf_vec_size,
+        generate_dbias,
+        dprob_tensor,
+        a_tensor.device,
+        call.current_stream,
+        a_tensor.ndim == 2,
+        call.generate_h,
+        call.generate_d_col,
     )
-    d_row_tensor, d_col_tensor, _, dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor = outputs
+    d_row_tensor, d_col_tensor, _, dbias_tensor, amax_tensor, sfd_row_tensor, sfd_col_tensor, *_ = outputs
     deterministic = call.deterministic
 
     if valid_m == 0:
@@ -824,6 +852,10 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
         from ..dsrelu.api import _dprob_n_slots
 
         cache_key = (*cache_key, "deterministic", _dprob_n_slots(n_weight, mma_tiler_mn, cluster_shape_mn, True))
+    if call.generate_h:
+        cache_key = (*cache_key, "h")
+    if not call.generate_d_col:
+        cache_key = (*cache_key, "no_d_col")
 
     # ---- Cache lookup or create + compile ----
     if cache_key in _cache_of_GroupedGemmDgluSm100Objects:
@@ -872,6 +904,8 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
                 situ_beta2=situ_beta2,
                 _deterministic=deterministic,
                 glu_layout=call.glu_layout,
+                sample_h=outputs.get("h_tensor"),
+                sample_sfh_col=outputs.get("sfh_col_tensor"),
             )
         else:
             api = GroupedGemmDgluSm100(
@@ -914,6 +948,8 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
                 situ_beta2=situ_beta2,
                 _deterministic=deterministic,
                 glu_layout=call.glu_layout,
+                sample_h=outputs.get("h_tensor"),
+                sample_sfh_col=outputs.get("sfh_col_tensor"),
             )
 
         if not api.check_support():
@@ -928,7 +964,19 @@ def _grouped_gemm_dglu_block_scaled_call(call: DgluCall, memo_key: Optional[tupl
 
 
 def dglu_block_scaled_outputs(
-    valid_m, n_out, l, d_dtype, sf_dtype, sf_vec_size, generate_dbias, dprob_tensor, device, current_stream, canonical=False
+    valid_m,
+    n_out,
+    l,
+    d_dtype,
+    sf_dtype,
+    sf_vec_size,
+    generate_dbias,
+    dprob_tensor,
+    device,
+    current_stream,
+    canonical=False,
+    generate_h=False,
+    generate_d_col=True,
 ) -> TupleDict:
     import torch
 
@@ -939,19 +987,28 @@ def dglu_block_scaled_outputs(
         sfd_row_tensor = sfd_col_tensor = amax_tensor = dbias_tensor = None
         if sf_dtype is not None:
             sfd_row_tensor, sfd_col_tensor = block_scaled_sfd_tensors(valid_m, n_out, sf_dtype, sf_vec_size, device, canonical)
+            if not generate_d_col:
+                sfd_col_tensor = None
         if d_dtype in (torch.bfloat16, torch.float16):
             amax_tensor = torch.full((l, 2, 1), float("-inf"), dtype=torch.float32, device=device)
         if generate_dbias:
             dbias_tensor = torch.zeros((l, n_out, 1), dtype=torch.bfloat16, device=device)
         d_layout = row_major_layout(valid_m, n_out, canonical)
+        h_outputs = {}
+        if generate_h:
+            h_outputs = dict(
+                h_tensor=torch.empty_strided(*row_major_layout(valid_m, n_out // 2, canonical), dtype=d_dtype, device=device),
+                sfh_col_tensor=torch.empty((valid_m * (n_out // 2) // 32,), dtype=torch.float8_e8m0fnu, device=device),
+            )
         return TupleDict(
             d_row_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device),
-            d_col_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device),
+            d_col_tensor=torch.empty_strided(*d_layout, dtype=d_dtype, device=device) if generate_d_col else None,
             dprob_tensor=dprob_tensor,
             dbias_tensor=dbias_tensor,
             amax_tensor=amax_tensor,
             sfd_row_tensor=sfd_row_tensor,
             sfd_col_tensor=sfd_col_tensor,
+            **h_outputs,
         )
 
 
@@ -970,6 +1027,8 @@ def dglu_block_scaled_run(api, valid_m, n_out, l, d_dtype, sf_dtype, generate_db
             call.a_tensor.device,
             call.current_stream,
             call.a_tensor.ndim == 2,
+            call.generate_h,
+            call.generate_d_col,
         )
     dprob_slots = _dglu_dprob_slots(call, n_out // 2, valid_m) if call.deterministic else None
     api.execute(
@@ -994,6 +1053,8 @@ def dglu_block_scaled_run(api, valid_m, n_out, l, d_dtype, sf_dtype, generate_db
         norm_const_tensor=call.norm_const_tensor,
         current_stream=call.current_stream,
         workspace=allocate_wrapper_workspace("torch", api.scratch_workspace_bytes(), call.a_tensor.device, call.current_stream),
+        h_tensor=outputs.get("h_tensor"),
+        sfh_col_tensor=outputs.get("sfh_col_tensor"),
     )
     if dprob_slots is not None:
         from ..dsrelu.api import _reduce_dprob_slots
@@ -1088,6 +1149,8 @@ def _normalize_dglu_call(
                 "epilogue_op",
                 call.epilogue_op if call.epilogue_op not in (None, "none", "identity") else None,
             ),
+            ("generate_h", call.generate_h or None),
+            ("generate_d_col", None if call.generate_d_col else False),
         ),
         block_scaled_dtype_pairs=_block_scaled_dtype_pairs(),
     )
@@ -1161,9 +1224,9 @@ def _normalize_dglu_call(
     capability = major * 10 + minor
     if call.arch == "sm90":
         if backend is not GroupedGemmBackend.BF16:
-            raise NotImplementedError("grouped_gemm_dglu_wrapper_sm90 supports BF16 operands only (no scale factors)")
+            raise NotImplementedError("The SM90 grouped GEMM dGLU supports BF16 operands only (no scale factors)")
         if not has_wgmma(major):
-            raise RuntimeError(f"GroupedGemmDgluSm90 requires SM90 (WGMMA), found SM{capability}")
+            raise RuntimeError(f"The SM90 grouped GEMM dGLU requires SM90 (WGMMA), found SM{capability}")
     elif not has_tcgen05(major):
         raise RuntimeError(f"GroupedGemmDgluSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{capability}")
     return normalized, backend
@@ -1284,7 +1347,7 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
     if cache_key in _cache_of_GroupedGemmDgluSm100Objects:
         api = _cache_of_GroupedGemmDgluSm100Objects[cache_key]
     else:
-        api = (GroupedGemmDgluSm90 if call.arch == "sm90" else GroupedGemmDgluSm100)(
+        api = (_GroupedGemmDgluSm90 if call.arch == "sm90" else GroupedGemmDgluSm100)(
             sample_a=call.a_tensor,
             sample_c=call.c_tensor,
             sample_d_row=d_row_tensor,
@@ -1412,6 +1475,8 @@ def _grouped_gemm_dglu_wrapper(
     activation_tensor: Optional[torch.Tensor] = None,
     deterministic: bool = False,
     glu_layout: str = "interleaved_32",
+    generate_h: bool = False,
+    generate_d_col: bool = True,
 ) -> TupleDict:
     validate_glu_layout(glu_layout)
     mma_tiler_mn = _default_mma_tiler(mma_tiler_mn, op_class._ARCH)
@@ -1427,7 +1492,7 @@ def _grouped_gemm_dglu_wrapper(
         from .jax_api import grouped_gemm_dglu_jax_sm100
 
         if op_class._ARCH == "sm90":
-            raise NotImplementedError("grouped_gemm_dglu_wrapper_sm90 supports torch tensors only")
+            raise NotImplementedError("The SM90 grouped GEMM dGLU supports torch tensors only")
         check_jax_wrapper_options(
             acc_dtype=acc_dtype,
             cd_major=cd_major,
@@ -1450,6 +1515,8 @@ def _grouped_gemm_dglu_wrapper(
             ("activation_tensor", activation_tensor is not None),
             ("deterministic", deterministic),
             ("b_dtype", b_dtype is not None),
+            ("generate_h", generate_h),
+            ("generate_d_col", not generate_d_col),
         ):
             if rejected:
                 raise ValueError(f"{name} is unsupported for the JAX MXFP8 path")
@@ -1532,6 +1599,8 @@ def _grouped_gemm_dglu_wrapper(
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         os.getenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0",
         deterministic,
+        *(("h",) if generate_h else ()),
+        *(("no_d_col",) if not generate_d_col else ()),
     )
     memo = _dglu_wrapper_memo.get(memo_key)
     if memo is not None and memo[0].backend is GroupedGemmBackend.BF16:
@@ -1615,6 +1684,8 @@ def _grouped_gemm_dglu_wrapper(
         current_stream=current_stream,
         glu_layout=glu_layout,
         deterministic=deterministic and dprob_tensor is not None,  # without dprob there is nothing to make deterministic
+        generate_h=generate_h,
+        generate_d_col=generate_d_col,
         arch=op_class._ARCH,
     )
     if memo is not None:
@@ -1622,7 +1693,7 @@ def _grouped_gemm_dglu_wrapper(
 
     framework = detect_framework(a_tensor)
     if framework not in ("torch", "jax"):
-        raise ValueError(f"Unsupported tensor framework '{framework}' for grouped_gemm_dglu_wrapper_{op_class._ARCH}; pass torch tensors or JAX arrays")
+        raise ValueError(f"Unsupported tensor framework '{framework}' for grouped_gemm_dglu_wrapper_sm100; pass torch tensors or JAX arrays")
     if framework == "jax" and b_tensor is not None:
         raise ValueError(_JAX_DENSE_B_ERROR)
     normalized, backend = _normalize_dglu_call(call)
@@ -1635,6 +1706,7 @@ def _grouped_gemm_dglu_wrapper(
     return _grouped_gemm_dglu_block_scaled_call(normalized, memo_key)
 
 
+@cpp_launched(env=LAUNCHER_ENV, stream="current_stream")
 def grouped_gemm_dglu_wrapper_sm100(
     a_tensor: torch.Tensor,
     c_tensor: torch.Tensor,
@@ -1656,7 +1728,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     acc_dtype: Optional[torch.dtype] = None,
     d_dtype: Optional[torch.dtype] = None,
     cd_major: str = "n",
-    mma_tiler_mn: Optional[Tuple[int, int]] = None,
+    mma_tiler_mn: Tuple[int, int] = (256, 256),
     cluster_shape_mn: Optional[Tuple[int, int]] = None,
     sf_vec_size: int = 16,
     sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
@@ -1678,40 +1750,164 @@ def grouped_gemm_dglu_wrapper_sm100(
     activation_tensor: Optional[torch.Tensor] = None,
     deterministic: bool = False,
     glu_layout: str = "interleaved_32",
+    generate_h: bool = False,
+    generate_d_col: bool = True,
 ) -> TupleDict:
     """Dispatch grouped GEMM dGLU once from an immutable normalized call.
 
-    ``deterministic=True`` makes ``dprob`` bit-identical run to run (SM100 block-scaled kernel or
-    SM100/SM90 BF16 kernel, torch, no dbias). See docs/operations/gemm_fusions/grouped_gemm_dglu.md.
+    ``deterministic=True`` makes ``dprob`` bit-identical run to run (SM100 block-scaled or BF16
+    kernel, torch, no dbias). See docs/operations/gemm_fusions/grouped_gemm_dglu.md.
     ``glu_layout="gate_then_up"`` consumes canonical C and returns canonical
     gate/up halves in D, dbias and both D scale buffers. It is independent of
     the natural-rank tensor convention advertised by ``supports_canonical_layouts``.
+    ``generate_h=True`` (block-scaled MXFP8 dSwiGLU, SM100/103) also returns ``h_tensor`` and
+    ``sfh_col_tensor``, the forward activation h column-quantized for the FC2 weight gradient.
+    ``generate_d_col=False`` (block-scaled MXFP8 D) skips the column-quantized D: ``d_col_tensor`` and
+    ``sfd_col_tensor`` are None and the other outputs are unchanged.
     """
     return _grouped_gemm_dglu_wrapper(GroupedGemmDgluSm100, **locals())
 
 
-class GroupedGemmDgluSm90(GroupedGemmDgluSm100):
+class _GroupedGemmDgluSm90(GroupedGemmDgluSm100):
     """:class:`GroupedGemmDgluSm100` on SM90 (Hopper): the same arguments and lifecycle, running the SM90 BF16 dGLU kernel
-    (``glu_layout`` "interleaved_32" or "gate_then_up")."""
+    (``glu_layout`` "interleaved_32" or "gate_then_up").
+
+    Private: ``cudnn.ops.grouped_gemm_dglu_backward`` is the public entry point on SM90.
+    """
 
     _ARCH = "sm90"
     supports_glu_layouts = GLU_LAYOUTS
     supports_gate_then_up_precisions = ("bf16",)
 
 
-def grouped_gemm_dglu_wrapper_sm90(*args, **kwargs) -> TupleDict:
-    """:func:`grouped_gemm_dglu_wrapper_sm100` on SM90 (Hopper): the same arguments and outputs, running the SM90 BF16 dGLU
-    kernel."""
-    return _grouped_gemm_dglu_wrapper(GroupedGemmDgluSm90, *args, **kwargs)
-
-
-grouped_gemm_dglu_wrapper_sm90.__signature__ = inspect.signature(grouped_gemm_dglu_wrapper_sm100)
-grouped_gemm_dglu_wrapper_sm90.supports_bf16_canonical_layouts = True
-grouped_gemm_dglu_wrapper_sm90.supports_glu_layouts = GroupedGemmDgluSm90.supports_glu_layouts
-grouped_gemm_dglu_wrapper_sm90.supports_gate_then_up_precisions = GroupedGemmDgluSm90.supports_gate_then_up_precisions
-
 grouped_gemm_dglu_wrapper_sm100.supports_canonical_layouts = True
 grouped_gemm_dglu_wrapper_sm100.supports_bf16_canonical_layouts = True
 grouped_gemm_dglu_wrapper_sm100.supports_glu_layouts = GLU_LAYOUTS
 
 grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")
+
+
+def _backward_capability(a_tensor) -> Tuple[int, int]:
+    """(major, minor) of the operands' GPU (the current GPU for JAX arrays); ValueError for a CPU torch tensor or a
+    framework other than torch and JAX."""
+    framework = detect_framework(a_tensor)
+    if framework not in ("torch", "jax"):
+        raise ValueError(f"grouped_gemm_dglu_backward takes CUDA torch tensors or JAX arrays; got a_tensor of type {type(a_tensor).__name__}")
+    device = get_device(a_tensor) if framework == "torch" else None
+    if device is not None and device.type != "cuda":
+        raise ValueError(f"grouped_gemm_dglu_backward takes CUDA tensors; a_tensor is on {device}")
+    if not cuda_is_available():
+        raise RuntimeError("CUDA is not available")
+    return get_compute_capability(device.index if device is not None else None)
+
+
+def grouped_gemm_dglu_backward(
+    a_tensor: torch.Tensor,
+    c_tensor: torch.Tensor,
+    sfa_tensor: Optional[torch.Tensor],
+    padded_offsets: torch.Tensor,
+    alpha_tensor: torch.Tensor,
+    beta_tensor: torch.Tensor,
+    prob_tensor: Optional[torch.Tensor],
+    dprob_tensor: Optional[torch.Tensor],
+    b_tensor: Optional[torch.Tensor] = None,
+    sfb_tensor: Optional[torch.Tensor] = None,
+    generate_dbias: bool = False,
+    b_ptrs: Optional[torch.Tensor] = None,
+    sfb_ptrs: Optional[torch.Tensor] = None,
+    n: Optional[int] = None,
+    b_dtype: Optional[torch.dtype] = None,
+    b_major: str = "k",
+    norm_const_tensor: Optional[torch.Tensor] = None,
+    acc_dtype: Optional[torch.dtype] = None,
+    d_dtype: Optional[torch.dtype] = None,
+    cd_major: str = "n",
+    mma_tiler_mn: Tuple[int, int] = (256, 256),
+    cluster_shape_mn: Optional[Tuple[int, int]] = None,
+    sf_vec_size: int = 16,
+    sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
+    vector_f32: bool = False,
+    m_aligned: int = 256,
+    discrete_col_sfd: bool = False,
+    act_func: str = "dswiglu",
+    linear_offset: Optional[float] = None,
+    geglu_alpha: float = 1.702,
+    glu_clamp_max: float = 7.0,
+    glu_clamp_min: float = -7.0,
+    situ_beta1: float = 4.0,
+    situ_beta2: float = 25.0,
+    epilogue_op: Optional[str] = None,
+    use_dynamic_sched: bool = False,
+    use_single_group_runtime_offsets: bool = False,
+    current_stream: Optional[cuda.CUstream] = None,
+    round_dgrad_to_input_dtype: bool = False,
+    activation_tensor: Optional[torch.Tensor] = None,
+    deterministic: bool = False,
+    glu_layout: str = "interleaved_32",
+    generate_h: bool = False,
+    generate_d_col: bool = True,
+) -> TupleDict:
+    """Grouped GEMM dGLU backward: the public entry, selected by the operands' GPU.
+
+    Takes the arguments of :func:`grouped_gemm_dglu_wrapper_sm100` and returns the same ``TupleDict``. SM100-family
+    GPUs with tcgen05 run :func:`grouped_gemm_dglu_wrapper_sm100`. SM90 GPUs run the Hopper (WGMMA) BF16 dGLU kernel on
+    CUDA torch tensors with the dynamic scheduler (``use_dynamic_sched`` is not read there); ``mma_tiler_mn=(256, 256)``,
+    the default and an SM100 tile, selects the SM90 default tile (128, 256), and arguments the SM90 kernel does not
+    implement raise ``ValueError`` naming the parameter. Other GPUs raise ``RuntimeError``; a CPU tensor raises
+    ``ValueError``. See docs/operations/gemm_fusions/grouped_gemm_dglu.md.
+    """
+    args = dict(locals())
+    major, minor = _backward_capability(a_tensor)
+    if has_tcgen05(major):
+        return grouped_gemm_dglu_wrapper_sm100(**args)
+    if has_wgmma(major):
+        _check_sm90_dglu_arguments(args)
+        if args["mma_tiler_mn"] is not None and tuple(args["mma_tiler_mn"]) == (256, 256):
+            args["mma_tiler_mn"] = None
+        args["use_dynamic_sched"] = True
+        return _grouped_gemm_dglu_wrapper(_GroupedGemmDgluSm90, **args)
+    raise RuntimeError(f"grouped_gemm_dglu_backward requires an SM90 or SM100-class GPU (tcgen05, not cc 12.x), found SM{major * 10 + minor}")
+
+
+def _check_sm90_dglu_arguments(args: dict) -> None:
+    """Reject, by parameter name, what the SM90 BF16 dGLU kernel does not implement."""
+    if detect_framework(args["a_tensor"]) != "torch":
+        raise ValueError("grouped_gemm_dglu_backward takes CUDA torch tensors on SM90; got a_tensor of type " f"{type(args['a_tensor']).__name__}")
+    for name in ("sfa_tensor", "sfb_tensor", "sfb_ptrs", "norm_const_tensor", "sf_fp8_dtype_override"):
+        if args[name] is not None:
+            raise ValueError(f"{name} (block-scaled inputs) is not supported on SM90, which runs BF16 operands only")
+    for name in ("a_tensor", "b_tensor"):
+        if args[name] is not None and _convert_to_cutlass_data_type(args[name].dtype) is not cutlass.BFloat16:
+            raise ValueError(f"{name} dtype {args[name].dtype} is not supported on SM90, which runs BF16 operands only")
+    block_scaled_options = (
+        ("sf_vec_size", args["sf_vec_size"] != 16),
+        ("discrete_col_sfd", args["discrete_col_sfd"]),
+        ("epilogue_op", args["epilogue_op"] not in (None, "none", "identity")),
+        ("generate_h", args["generate_h"]),
+        ("generate_d_col", not args["generate_d_col"]),
+    )
+    for name, given in block_scaled_options:
+        if given:
+            raise ValueError(f"{name}={args[name]!r} (block-scaled outputs) is not supported on SM90, which runs BF16 operands only")
+    if args["b_ptrs"] is not None:
+        raise ValueError("b_ptrs (discrete weights) is not supported on SM90; pass dense b_tensor")
+    if args["generate_dbias"]:
+        raise ValueError("generate_dbias=True is not supported on SM90")
+    if args["activation_tensor"] is not None:
+        raise ValueError("activation_tensor is not supported on SM90")
+    if args["act_func"] not in ("dswiglu", "dgeglu"):
+        raise ValueError(f"act_func={args['act_func']!r} is not supported on SM90; use 'dswiglu' or 'dgeglu'")
+    if args["d_dtype"] is not None and _convert_to_cutlass_data_type(args["d_dtype"]) is cutlass.Float32:
+        raise ValueError("d_dtype=float32 is not supported on SM90; use bfloat16 or float16")
+    if _convert_to_cutlass_data_type(args["c_tensor"].dtype) is cutlass.Float32:
+        raise ValueError("c_tensor dtype float32 is not supported on SM90; use bfloat16 or float16")
+    if args["vector_f32"]:
+        raise ValueError("vector_f32=True is not supported on SM90")
+    if args["use_single_group_runtime_offsets"]:
+        raise ValueError("use_single_group_runtime_offsets=True is not supported on SM90")
+
+
+grouped_gemm_dglu_backward.supports_canonical_layouts = True
+grouped_gemm_dglu_backward.supports_bf16_canonical_layouts = True
+grouped_gemm_dglu_backward.supports_glu_layouts = GLU_LAYOUTS
+grouped_gemm_dglu_backward.supports_gate_then_up_precisions = grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_precisions

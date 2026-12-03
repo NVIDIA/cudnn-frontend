@@ -839,16 +839,12 @@ def run_d512_delayed_observer(tmp_path, engine):
     assert proc.returncode == 0 and "DELAYED_OBSERVER_PASS" in proc.stdout, f"rc={proc.returncode}\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
 
 
-# ------------------------------------------------------------------------------------------------------------ per-kernel PTX md5 records
-# A chain's dumped PTX module holds one `.visible .entry` per kernel it launches.  A rendering record pins each kernel the module under test
-# OWNS by the md5 of that kernel's entry region alone, so a change to a kernel SHARED with other chains (listed below) never reddens the rows
-# of every chain that launches it: #1925 changed the grouped THD dK / dV fold and reddened the chain-wide records of three unrelated modules.
-# The module preamble (compiler banner, `.version` / `.target`, the dynamic-SMEM declaration) is the DSL build's -- the record's ``dsl=``
-# line -- and is not a kernel: not recorded.  Record row: ``<token> <arch> <variant> kernel=<name> rc=0 ptx_md5=<32 hex>``.
+# ------------------------------------------------------------------------------------------------------------ per-kernel PTX hashes
+# A chain's dumped PTX module holds one `.visible .entry` per kernel it launches.  Two renderings are compared kernel by kernel through the md5 of
+# each kernel's entry region alone; the module preamble (compiler banner, `.version` / `.target`, the dynamic-SMEM declaration) is not a kernel.
 D128_THD_SHARED_KERNELS = ("dkv_reduce_thd_origins_kernel",)  # the dK / dV group fold launched by the one-CTA AND the pair grouped THD chains
 _PTX_ENTRY = re.compile(r"^(?:\.visible )?\.entry (\S+?)\(", re.M)
 _KERNEL_NAME = re.compile(r"^cudnn_kernel_(\w+?_kernel)(?:_|$)")
-_RECORD_ROW = re.compile(r"^(\S+) (sm_\w+) (\S+) kernel=(\S+) rc=0 ptx_md5=([0-9a-f]{32})$")
 
 
 def ptx_kernel_name(mangled: str) -> str:
@@ -859,9 +855,9 @@ def ptx_kernel_name(mangled: str) -> str:
 
 def ptx_kernel_md5s(text: str) -> dict:
     """Hash every entry region. The shared THD fold has straight-line and
-    grid-stride specializations in one module, selected by a runtime bound.
-    Hash both in symbol order; ordinary single-entry records stay unchanged.
-    Duplicate symbols and unrecognized multiple specializations remain errors.
+    grid-stride specializations in one module, selected by a runtime bound;
+    both are hashed together in symbol order. Duplicate symbols and
+    unrecognized multiple specializations remain errors.
     """
     entries = list(_PTX_ENTRY.finditer(text))
     regions = {}
@@ -876,33 +872,3 @@ def ptx_kernel_md5s(text: str) -> dict:
         assert not variants or (name in D128_THD_SHARED_KERNELS and len(variants) == 1), f"unexpected multiple entries named {name} in one module"
         variants.append((symbol, text[m.start() : end]))
     return {name: hashlib.md5("".join(region for _, region in sorted(variants)).encode()).hexdigest() for name, variants in regions.items()}
-
-
-def read_kernel_record(path, token: str, arch: str = "sm_100a") -> tuple:
-    """(dsl line or None, {variant: {kernel: md5}}) of a per-kernel record file for ``token`` / ``arch``; `#` lines are comments."""
-    dsl, want = None, {}
-    with open(path) as f:
-        for ln in f.read().splitlines():
-            if ln.startswith("dsl="):
-                dsl = ln[len("dsl=") :].strip()
-                continue
-            m = _RECORD_ROW.match(ln)
-            if m and m.group(1) == token and m.group(2) == arch:
-                want.setdefault(m.group(3), {})[m.group(4)] = m.group(5)
-    return dsl, want
-
-
-def kernel_record_rows(token: str, variant: str, kernels: dict, excluded=(), arch: str = "sm_100a") -> list:
-    """The record rows of a rendering (every kernel outside ``excluded``, in entry order): what a deliberate re-pin pastes into the file."""
-    return [f"{token} {arch} {variant} kernel={k} rc=0 ptx_md5={v}" for k, v in kernels.items() if k not in excluded]
-
-
-def assert_kernel_record(kernels: dict, want: dict, *, token: str, variant: str, excluded=(), what: str = "the rendering") -> None:
-    """Every recorded kernel renders the recorded md5 and every rendered kernel outside ``excluded`` is recorded (a new launch in a chain is a
-    protocol change, re-pinned deliberately); a shared kernel in ``excluded`` is never compared.  The message names the moved / new / missing
-    kernels and carries the rows a deliberate re-pin pastes into the record."""
-    own = {k: v for k, v in kernels.items() if k not in excluded}
-    moved = {k: (want[k], own[k]) for k in want if k in own and own[k] != want[k]}
-    new, missing = sorted(set(own) - set(want)), sorted(set(want) - set(own))
-    rows = "\n".join(kernel_record_rows(token, variant, kernels, excluded))
-    assert not moved and not new and not missing, f"{what}: moved (record -> rendered) {moved}; new {new}; missing {missing}; rendered rows:\n{rows}"
