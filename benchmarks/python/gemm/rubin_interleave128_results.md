@@ -49,11 +49,15 @@ newly qualifying every combination:
 
 - `sample_c=None` remains explicitly rejected on SM107. Its numerical cases
   skip; two rejection-contract tests check the admission error.
-- Three discrete-weight partial-N-cluster configurations at F=128 have known
-  numerical failures: MXFP8 and NVFP4 with tile M=128/cluster N=2, and NVFP4
+- At the time of this snapshot, three discrete-weight partial-N-cluster
+  configurations at F=128 had numerical failures: MXFP8 and NVFP4 with
+  tile M=128/cluster N=2, and NVFP4
   with tile M=256/cluster N=4. They were reproduced on the previous #2926
-  implementation and the legacy layout. Narrow expected-failure marks retain
-  these cases; the last is intermittent and passed in the recorded run.
+  implementation and the legacy layout. Narrow expected-failure marks retained
+  these cases; the last was intermittent and passed in the recorded run.
+  These failures were subsequently fixed and the expected-failure marks removed;
+  see the passing [SM107 discrete GLU singleton N-tile stores follow-up](../../../test/python/determinism_goldens/README.md#sm107-discrete-glu-singleton-n-tile-stores---2026-12-03).
+  The counts above are retained as the historical results of this snapshot.
 - Other skips include explicit SM100/103-only configurations and absent
   architecture-specific stored goldens. A skipped golden is not a numerical
   pass. Independent reference tests are separate.
