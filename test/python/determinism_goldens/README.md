@@ -89,8 +89,9 @@ On SM103, the full suite at `6d97555` (engine 20572 alone, before 20573) passed 
 driver 615.71.10, PyTorch 2.14.1+cu130, cuDNN 9.29.0, CuTe DSL 4.8.0): **30 passed, 9 skipped**. This run includes the
 THD independent-origins cases, the declines for D96 and FP8 K/V, and the explicit chunk-split launch-grid check. At
 `b942708` (with engine 20573), the BI suite with `test_sdpa_fwd_decode_d128_sm100.py` and
-`test_sdpa_fwd_decode_live_columns_determinism.py` passed on the same B300 model: **220 passed, 13 skipped**. Engine 20574
-(D256 prefill) was not run on SM103.
+`test_sdpa_fwd_decode_live_columns_determinism.py` passed on the same B300 model: **220 passed, 13 skipped**. At `931913a`
+(with engine 20574, D256 prefill), the BI suite with `test_sdpa_fwd_decode_d128_sm100.py` passed on a B300 SXM6 AC
+(driver 620.70.10): **213 passed, 7 skipped**.
 
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
