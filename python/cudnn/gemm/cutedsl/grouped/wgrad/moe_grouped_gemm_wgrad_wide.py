@@ -33,6 +33,7 @@ from ..moe_persistent_scheduler import (
     MoEWorkTileInfo,
 )
 from ..moe_utils import compute_expert_token_range
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 
 class MoEGroupedGemmWgradWideBF16Kernel:
@@ -511,11 +512,10 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
-        # TMEM: epilogue warp 0 allocates, and the MMA and epilogue warps wait at this one site: the allocation
-        # barrier is aligned, so every warp must reach it at the same instruction
+        # TMEM: epilogue warp 0 allocates, and the MMA and epilogue warps wait for it on a subset barrier
         tmem.allocate(self.num_tmem_alloc_cols)
         if warp_idx <= self.mma_warp_id:
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(tmem_alloc_barrier.barrier_id, tmem_alloc_barrier.num_threads)
 
         if warp_idx == self.padding_warp_id:
             cute.arch.setmaxregister_decrease(40)
@@ -801,7 +801,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
             if lane_idx == 0:
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
             tmem.relinquish_alloc_permit()
-            epilog_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(epilog_sync_barrier.barrier_id, epilog_sync_barrier.num_threads)
             tmem.free(acc_tmem_ptr)
 
         # Cluster-exit barrier: each CTA releases the last (invalid) CLC response with a remote arrive on the leader's
