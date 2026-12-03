@@ -103,6 +103,7 @@ def test_grouped_gemm_dglu_blockscaled_discrete_records_pointer_streams(monkeypa
     api._has_dbias = False
     api.a_desc = Mock(device=torch.device("cuda:0"))
     api.weight_mode = None
+    api.d_col_desc = Mock()
     api._compiled_kernel = Mock()
     api.scratch_workspace_bytes = lambda: 128  # the workspace contract (R2) is stubbed: this test is about pointer streams
 
@@ -172,7 +173,8 @@ def test_cudnn_all_excludes_module_implementation_helpers():
     [(False, "k"), (True, "k"), (True, "n")],
     ids=["bf16-dense", "bf16-discrete-k-major", "bf16-discrete-n-major"],
 )
-def test_grouped_gemm_dglu_wrapper_bf16(discrete, b_major):
+@pytest.mark.parametrize("offsets_dtype", [torch.int32, torch.int64], ids=["offsets-int32", "offsets-int64"])
+def test_grouped_gemm_dglu_wrapper_bf16(discrete, b_major, offsets_dtype):
     from cudnn.tensor_adapter import has_tcgen05
 
     if not has_tcgen05(torch.cuda.get_device_capability()[0]):
@@ -189,7 +191,7 @@ def test_grouped_gemm_dglu_wrapper_bf16(discrete, b_major):
         a_tensor=problem["a"],
         c_tensor=problem["c"],
         sfa_tensor=None,
-        padded_offsets=problem["offsets"],
+        padded_offsets=problem["offsets"].to(offsets_dtype),
         alpha_tensor=problem["alpha"],
         beta_tensor=problem["beta"],
         prob_tensor=problem["prob"],

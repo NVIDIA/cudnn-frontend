@@ -265,13 +265,17 @@ def assert_hit_matches_cold(monkeypatch, module, memo_name, call, inputs_a, inpu
     memo.clear()
     cold = pick(call(inputs_b))
     assert memo.stores == 2
+    assert_same_results(warm, cold)
+
+
+def assert_same_results(actual, expected):
     torch.cuda.synchronize()
-    assert warm.keys() == cold.keys()
-    for name in warm:
+    assert actual.keys() == expected.keys()
+    for name in actual:
         if name == "dbias_tensor":
-            torch.testing.assert_close(warm[name].float(), cold[name].float(), rtol=0.02, atol=cold[name].float().abs().max().item() * 0.02)
+            torch.testing.assert_close(actual[name].float(), expected[name].float(), rtol=0.02, atol=expected[name].float().abs().max().item() * 0.02)
         else:
-            assert torch.equal(raw_bytes(warm[name]), raw_bytes(cold[name])), name
+            assert torch.equal(raw_bytes(actual[name]), raw_bytes(expected[name])), name
 
 
 def glu_block_scaled_call(inputs, **overrides):
@@ -499,3 +503,58 @@ def test_wgrad_memo_misses_on_plan_time_change(monkeypatch):
     fp16_out = wgrad_call(wgrad_inputs([256, 384]), wgrad_dtype=torch.float16)
     assert memo.stores == 3 and fp16_out["wgrad_tensor"].dtype == torch.float16 and accumulate["wgrad_tensor"].dtype == torch.bfloat16
     assert len(memo) == 3
+
+
+# ---- Offsets dtype ------------------------------------------------------------------
+#
+# int64 offsets (the dtype torch.cumsum returns for int64 counts) compile their own
+# kernel, so they take a different key, and must produce the bytes int32 offsets produce.
+
+
+def quant_block_scaled_call(inputs, **overrides):
+    from cudnn import grouped_gemm_quant_wrapper_sm100
+
+    kwargs = dict(
+        a_tensor=inputs["a_tensor"],
+        sfa_tensor=inputs["sfa_tensor"],
+        padded_offsets=inputs["padded_offsets_tensor"],
+        alpha_tensor=inputs["alpha_tensor"],
+        b_tensor=inputs["b_tensor"],
+        sfb_tensor=inputs["sfb_tensor"],
+        norm_const_tensor=inputs["norm_const_tensor"],
+        prob_tensor=inputs["prob_tensor"],
+        d_dtype=torch.float8_e4m3fn,
+        sf_vec_size=32,
+    )
+    kwargs.update(overrides)
+    return grouped_gemm_quant_wrapper_sm100(**kwargs)
+
+
+def offsets_dtype_case(operation):
+    """(api module, memo name, inputs, offsets key, call, pick) for one wrapper."""
+    if operation == "unfused":
+        b, b_ptrs = _weights()
+        call = lambda inputs, b=b: _call(TENSOR_M, b_ptrs, operands=inputs)
+        return "unfused", "_wrapper_memo", _operands(TENSOR_M), "padded_offsets", call, lambda out: {"d_tensor": out["d_tensor"]}
+    if operation == "wgrad":
+        return "wgrad", "_wgrad_wrapper_memo", wgrad_inputs([384, 256]), "offsets_tensor", wgrad_call, lambda out: out
+    group_m_list = [512, 256, 512, 256]
+    inputs = dglu_block_scaled_inputs(group_m_list) if operation == "dglu" else mxfp8_inputs(group_m_list)
+    call = {"glu": glu_block_scaled_call, "dglu": dglu_block_scaled_call, "quant": quant_block_scaled_call}[operation]
+    return operation, f"_{operation}_wrapper_memo", inputs, "padded_offsets_tensor", call, lambda out: block_scaled_result(out, inputs["valid_m"])
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("operation", ["unfused", "glu", "dglu", "quant", "wgrad"])
+def test_memo_keys_on_offsets_dtype(monkeypatch, operation):
+    import importlib
+
+    module_name, memo_name, inputs, offsets_key, call, pick = offsets_dtype_case(operation)
+    module = importlib.import_module(f"cudnn.gemm.cutedsl.grouped.{module_name}.api")
+    memo = install_memo(monkeypatch, module, memo_name)
+    assert inputs[offsets_key].dtype == torch.int32
+    int32_result = {name: tensor.clone() for name, tensor in pick(call(inputs)).items()}
+    int64_inputs = dict(inputs, **{offsets_key: inputs[offsets_key].to(torch.int64)})
+    int64_result = dict(pick(call(int64_inputs)).items())
+    assert memo.stores == 2 and len(memo) == 2
+    assert_same_results(int64_result, int32_result)
