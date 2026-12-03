@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Public API for the unfused BF16 grouped GEMM: GroupedGemmSm100 (SM100+) and its SM90 (Hopper) counterpart GroupedGemmSm90."""
+"""Public API for the unfused BF16 grouped GEMM: ``cudnn.ops.grouped_gemm_forward`` (SM90 and SM100+) and the SM100+
+class / wrapper ``GroupedGemmSm100`` / ``grouped_gemm_wrapper_sm100``."""
 
 from __future__ import annotations
 
-import inspect
 import os
 from contextlib import nullcontext
 from typing import Any, Optional, Tuple
@@ -152,8 +152,11 @@ class GroupedGemmSm100(APIBase):
         self._compiled_kernel = self._implementation._compiled_kernel
 
 
-class GroupedGemmSm90(GroupedGemmSm100):
-    """:class:`GroupedGemmSm100` on SM90 (Hopper): the same arguments and lifecycle, running the SM90 kernel."""
+class _GroupedGemmSm90(GroupedGemmSm100):
+    """:class:`GroupedGemmSm100` on SM90 (Hopper): the same arguments and lifecycle, running the SM90 kernel.
+
+    Private: ``grouped_gemm_forward`` is the public entry point on SM90.
+    """
 
     _ARCH = "sm90"
 
@@ -290,7 +293,7 @@ def _normalize_call(
     compute_capability = major * 10 + minor
     if arch == "sm90":
         if not has_wgmma(major):
-            raise RuntimeError(f"GroupedGemmSm90 requires SM90 (WGMMA), found SM{compute_capability}")
+            raise RuntimeError(f"The SM90 grouped GEMM requires SM90 (WGMMA), found SM{compute_capability}")
     elif not has_tcgen05(major):
         raise RuntimeError(f"GroupedGemmSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{compute_capability}")
 
@@ -420,7 +423,7 @@ def _grouped_gemm_wrapper(
 
     framework = detect_framework(a_tensor)
     if framework not in ("torch", "jax"):
-        raise ValueError(f"Unsupported tensor framework '{framework}' for grouped_gemm_wrapper_{op_class._ARCH}; pass torch tensors or JAX arrays")
+        raise ValueError(f"Unsupported tensor framework '{framework}' for grouped_gemm_wrapper_sm100; pass torch tensors or JAX arrays")
     acc_dtype = _convert_to_cutlass_data_type(acc_dtype) if acc_dtype is not None else cutlass.Float32
     c_dtype = _convert_to_cutlass_data_type(c_dtype) if c_dtype is not None else cutlass.BFloat16
     d_dtype = _convert_to_cutlass_data_type(d_dtype) if d_dtype is not None else cutlass.BFloat16
@@ -593,20 +596,92 @@ def grouped_gemm_wrapper_sm100(
     return _grouped_gemm_wrapper(GroupedGemmSm100, **locals())
 
 
-def grouped_gemm_wrapper_sm90(*args, **kwargs) -> TupleDict:
-    """:func:`grouped_gemm_wrapper_sm100` on SM90 (Hopper): the same arguments and outputs, running the SM90 kernel."""
-    return _grouped_gemm_wrapper(GroupedGemmSm90, *args, **kwargs)
+def grouped_gemm_forward(
+    a_tensor: torch.Tensor,
+    padded_offsets: torch.Tensor,
+    alpha_tensor: torch.Tensor,
+    b_tensor: Optional[torch.Tensor] = None,
+    bias_tensor: Optional[torch.Tensor] = None,
+    b_ptrs: Optional[torch.Tensor] = None,
+    n: Optional[int] = None,
+    b_dtype: Optional[torch.dtype] = None,
+    b_major: str = "k",
+    prob_tensor: Optional[torch.Tensor] = None,
+    acc_dtype: Optional[torch.dtype] = None,
+    c_dtype: Optional[torch.dtype] = None,
+    d_dtype: Optional[torch.dtype] = None,
+    c_tensor: Optional[torch.Tensor] = None,
+    d_tensor: Optional[torch.Tensor] = None,
+    cd_major: str = "n",
+    mma_tiler_mn: Optional[Tuple[int, int]] = None,
+    cluster_shape_mn: Optional[Tuple[int, int]] = None,
+    vector_f32: bool = False,
+    m_aligned: int = 256,
+    generate_c: bool = False,
+    use_dynamic_sched: Optional[bool] = None,
+    current_stream: Optional[cuda.CUstream] = None,
+) -> TupleDict:
+    """BF16 MoE grouped GEMM: per expert ``C = alpha * A @ B`` and ``D = prob * C``, on SM90 or SM100+.
+
+    The arguments and outputs are those of ``grouped_gemm_wrapper_sm100`` (see
+    docs/operations/gemm_fusions/grouped_gemm.md), and the call runs on the GPU that holds ``a_tensor``:
+
+    - SM100-class GPUs (tcgen05) run ``grouped_gemm_wrapper_sm100``; ``use_dynamic_sched=None`` selects the static
+      scheduler.
+    - SM90 GPUs run the Hopper (WGMMA) kernel with the dynamic scheduler. It takes dense ``b_tensor`` (``b_major``
+      ``"k"`` for the forward GEMM, ``"n"`` for the input gradient), BF16 or FP16 C/D, tiles with M in ``{64, 128}``,
+      and no ``b_ptrs``, ``bias_tensor``, ``vector_f32=True`` or ``use_dynamic_sched=False``; those raise ``ValueError``.
+
+    Args:
+        a_tensor: CUDA torch tensor, ``(M, K)`` BF16 activations with 256-row padded expert segments.
+        padded_offsets: int32 or int64 ``(experts,)`` cumulative padded row ends.
+        use_dynamic_sched: ``True`` for the dynamic (atomic-counter) scheduler, ``False`` for the static one, ``None``
+            for the architecture's default (static on SM100+, dynamic on SM90).
+
+    Returns:
+        TupleDict with ``d_tensor`` and ``c_tensor`` (``None`` unless ``generate_c``).
+
+    Raises:
+        ValueError: ``a_tensor`` is not a CUDA torch tensor, or an argument the GPU's kernel does not support.
+        RuntimeError: the GPU is neither SM90 nor SM100-class.
+    """
+    args = dict(locals())
+    if not is_torch_tensor(a_tensor) or not a_tensor.is_cuda:
+        raise ValueError(f"grouped_gemm_forward takes CUDA torch tensors; got a_tensor of type {type(a_tensor).__name__}")
+    from cudnn._device import device_info
+
+    ordinal = a_tensor.device.index
+    major, minor = device_info(ordinal).compute_capability
+    if has_tcgen05(major):
+        args["use_dynamic_sched"] = bool(use_dynamic_sched)
+        return grouped_gemm_wrapper_sm100(**args)
+    if has_wgmma(major):
+        _check_sm90_arguments(b_ptrs, bias_tensor, c_dtype, d_dtype, vector_f32, use_dynamic_sched)
+        args["use_dynamic_sched"] = True
+        return _grouped_gemm_wrapper(_GroupedGemmSm90, **args)
+    raise RuntimeError(f"grouped_gemm_forward requires an SM90 or SM100-class GPU; cuda:{ordinal} is SM{major}{minor}")
 
 
-grouped_gemm_wrapper_sm90.__signature__ = inspect.signature(grouped_gemm_wrapper_sm100)
+def _check_sm90_arguments(b_ptrs, bias_tensor, c_dtype, d_dtype, vector_f32, use_dynamic_sched) -> None:
+    """Reject, by parameter name, what the SM90 kernel does not implement."""
+    if b_ptrs is not None:
+        raise ValueError("b_ptrs (discrete weights) is not supported on SM90; pass dense b_tensor")
+    if bias_tensor is not None:
+        raise ValueError("bias_tensor is not supported on SM90")
+    for name, dtype in (("c_dtype", c_dtype), ("d_dtype", d_dtype)):
+        if dtype is not None and _convert_to_cutlass_data_type(dtype) is cutlass.Float32:
+            raise ValueError(f"{name}=float32 is not supported on SM90; use bfloat16 or float16")
+    if vector_f32:
+        raise ValueError("vector_f32=True is not supported on SM90")
+    if use_dynamic_sched is False:
+        raise ValueError("use_dynamic_sched=False is not supported on SM90, which runs the dynamic scheduler only")
 
 
 grouped_gemm_wrapper_sm100.supports_bf16_canonical_layouts = True
-grouped_gemm_wrapper_sm90.supports_bf16_canonical_layouts = True
+grouped_gemm_forward.supports_bf16_canonical_layouts = True
 
 __all__ = [
     "GroupedGemmSm100",
-    "GroupedGemmSm90",
+    "grouped_gemm_forward",
     "grouped_gemm_wrapper_sm100",
-    "grouped_gemm_wrapper_sm90",
 ]

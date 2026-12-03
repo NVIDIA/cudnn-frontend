@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileContributor: Wentao Guo, Phuong Nguyen
 
-"""Bitwise replay, batch invariance and warm stress for the SM90 BF16 grouped GEMM (forward and dgrad)."""
+"""Bitwise replay, batch invariance and warm stress for cudnn.ops.grouped_gemm_forward on SM90 (forward and dgrad)."""
 
 from __future__ import annotations
 
