@@ -747,7 +747,7 @@ def _native_epilogue(
             amax = fmax_f32(amax, abs_max_tree(scaled))
         if cutlass.const_expr(fp8_out):
             words = _pack_fp8(_scale_pairs(scaled, out_scale))
-            if cutlass.const_expr(dk and CFG.QK_SWZ == CFG.NARROW_SWIZZLE_BYTES):
+            if cutlass.const_expr((CFG.QK_SWZ if dk else CFG.V_SWZ) == CFG.NARROW_SWIZZLE_BYTES):
                 _store_chunks(slab, base + half * CFG.M * CFG.NARROW_SWIZZLE_BYTES, row, words, 0, 4, CFG.NARROW_SWIZZLE_BYTES)
             else:
                 _store_chunks(slab, base + (half // 2) * CFG.M * CFG.SWIZZLE_BYTES, row, words, (half % 2) * 4, 4)
@@ -1247,6 +1247,7 @@ def _store_loop(
     thd=None,
 ):
     dk_swz = CFG.QK_SWZ if cutlass.const_expr(grad_dtype == FP8) else CFG.SWIZZLE_BYTES
+    dv_swz = CFG.V_SWZ if cutlass.const_expr(grad_dtype == FP8) else CFG.SWIZZLE_BYTES
     out_state = PipelineState.start()
     sched_state = PipelineState.start()
     valid = cutlass.Int32(1)
@@ -1254,12 +1255,12 @@ def _store_loop(
         _credit(bars.sched_empty[sched_state.idx])
         _wait(bars.dv_full, out_state.phase)
         if cutlass.const_expr(thd is None):
-            tma_store_tile(_operand(slab, CFG.OUT, grad_dtype, CFG.M, CFG.DV), GmemTileTma(dv_desc)(0, block * CFG.M, head, batch))
+            tma_store_tile(_operand(slab, CFG.OUT, grad_dtype, CFG.M, CFG.DV, swz=dv_swz), GmemTileTma(dv_desc)(0, block * CFG.M, head, batch))
         else:
             # A key block past its sequence stores nothing: an empty sequence's map has extent 1, not 0.
             q_start, seq_q, seq_k = _seq(thd, batch)
             if block * CFG.M < seq_k:
-                tma_store_tile(_operand(slab, CFG.OUT, grad_dtype, CFG.M, CFG.DV), _src(dv_desc, thd, batch, MAP_DV_THD, 0, block * CFG.M, head))
+                tma_store_tile(_operand(slab, CFG.OUT, grad_dtype, CFG.M, CFG.DV, swz=dv_swz), _src(dv_desc, thd, batch, MAP_DV_THD, 0, block * CFG.M, head))
         _wait(bars.dk_full, out_state.phase)
         if cutlass.const_expr(thd is None):
             tma_store_tile(
@@ -1517,8 +1518,6 @@ def host(
     grad_dtype = dk.element_type
     if cutlass.const_expr(grad_dtype not in (FP8,) + HALF_DTYPES or dv.element_type != grad_dtype):
         raise ValueError("dense d192 fp8 dK / dV requires E4M3, BF16 or FP16 dK/dV of one dtype")
-    if cutlass.const_expr(grad_dtype == FP8 and CFG.DV != 128):
-        raise ValueError("dense fp8 dK / dV writes E4M3 gradients at D_V 128 only")
     if cutlass.const_expr(
         q.shape[3] != CFG.DQK
         or k.shape[3] != CFG.DQK
@@ -1552,7 +1551,7 @@ def host(
         _tensor_map(v, CFG.M, CFG.V_BOX, CFG.V_SWZ),
         do_map,
         _tensor_map(dk, CFG.M, CFG.QK_BOX, CFG.QK_SWZ) if cutlass.const_expr(grad_dtype == FP8) else _tensor_map(dk, CFG.M, _box(grad_dtype)),
-        _tensor_map(dv, CFG.M, _box(grad_dtype)),
+        _tensor_map(dv, CFG.M, CFG.V_BOX, CFG.V_SWZ) if cutlass.const_expr(grad_dtype == FP8) else _tensor_map(dv, CFG.M, _box(grad_dtype)),
         qt_map,
         dot_map,
         sf_maps[0],

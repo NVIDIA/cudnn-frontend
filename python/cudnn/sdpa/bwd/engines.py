@@ -2692,8 +2692,12 @@ def _sm100_d128_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) ->
         return thd_declaration_error(facts.device_cc, facts.d_qk, facts.window_left, facts.causal, facts.dtype_o == cudnn.data_type.FP8_E4M3)
     if facts.window_left is not None and facts.d_qk != 64:
         return "the fp8 d128 row serves a sliding window at d64 only"
-    if facts.d_qk == 64 and facts.h_q != facts.h_kv and facts.dtype_o == cudnn.data_type.HALF:
+    on_pair = _sm100_q.d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic)
+    if facts.d_qk == 64 and facts.h_q != facts.h_kv and facts.dtype_o == cudnn.data_type.HALF and not on_pair:
         return "FP16 gradients are not served on the grouped d64 route"
+    # The pair's dQ consumer waits for a first K stage even when a query tile's window holds no key.
+    if on_pair and facts.window_left is not None and facts.s_q > facts.s_kv + facts.window_left:
+        return "the fp8 pair serves a sliding window while every query row keeps a key (S_q <= S_kv + left offset)"
     return None
 
 
@@ -2727,12 +2731,12 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
 
 
 def _sm100_d128_fp8_pair_spec() -> EngineSpec:
-    """The D128 FP8 row's unwindowed D128 graphs on the FP8 dK/dV + dQ pair; each kernel owns its output tiles and the amax
-    folds are maxima, so a deterministic request is served."""
+    """The D128 FP8 row's unwindowed D128 graphs, every deterministic one (D64 and windowed included) and every packed THD
+    one, on the FP8 dK/dV + dQ pair; each kernel owns its output tiles and the amax folds are maxima, so a deterministic
+    request is served."""
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    # D64 is the pair's on packed THD graphs only; ``select_d128_fp8`` keeps dense D64 on the accumulation body.
     return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), sm_hi=_RUBIN[1])
 
 
