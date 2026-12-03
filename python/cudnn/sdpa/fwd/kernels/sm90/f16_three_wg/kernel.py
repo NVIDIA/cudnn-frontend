@@ -102,6 +102,7 @@ from cudnn.sdpa.fwd.kernels.sm90._common_hopper import (
     zero_v_tail_rows,
 )
 
+from cudnn.sdpa.fwd.kernels.sm90 import bi_class
 from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import contract as _template_contract
 
 # Public metadata consumed by the shared loader after dynamic module loading.
@@ -349,8 +350,8 @@ class SM90FusedMultiHeadAttentionForward:
         self.bi_merge = self.bi_chunk_tiles > 0
         # The class's split placement: CTA j runs the absolute chunk j and stores its merged state raw for bi_fixup.
         self.bi_split = batch_invariant and split_kv > 1
-        if self.bi_split and (not self.bi_merge or thd_varlen):
-            raise ValueError("prefill_d512_f16_sm90: the batch-invariant split needs merged chunks (head tile <= 256) and dense queries")
+        if self.bi_split and (not self.bi_merge or (thd_varlen and not page_size)):
+            raise ValueError("prefill_d512_f16_sm90: the batch-invariant split needs merged chunks (head tile <= 256) and dense queries or paged K/V")
         self.qk_steps = (self.QK_TILE if d_qk is None else min(self.QK_TILE, -(-d_qk // 16) * 16)) // 16
         # WG2's O half holds no real column: WG1 runs the walk alone. Merged batch-invariant chunks keep WG2.
         self.wg2_idle = d_v is not None and d_v <= self.HEAD_TILE // 2 and not self.bi_merge
@@ -806,7 +807,7 @@ class SM90FusedMultiHeadAttentionForward:
                     column_mask = column_mask & ~score_prefix_mask(diagonal - cutlass.Int32(self.window_left), column_base)
             column_mask = column_mask if row_live else cutlass.Uint32(0)
 
-            scores, validity, chains = [], [], []
+            scores, validity = [], []
             for k_frag in cutlass.range_constexpr(self.qk_row_slots // 2):
                 s_off = k_frag * 4
                 s0, s1 = s_regs[s_off + s_reg_idx_lo], s_regs[s_off + s_reg_idx_hi]
@@ -818,48 +819,15 @@ class SM90FusedMultiHeadAttentionForward:
                 if not valid1:
                     s1 = sentinel
                 scores += [s0, s1]
-                if cutlass.const_expr(k_frag < 2):
-                    chains += [s0, s1]
-                else:
-                    chain = 2 * (k_frag % 2)
-                    chains[chain], chains[chain + 1] = cute.arch.fmax(chains[chain], s0), cute.arch.fmax(chains[chain + 1], s1)
-
-            old = row_anchor[row_half]
-            current = cute.arch.fmax(cute.arch.fmax(chains[0], chains[1]), cute.arch.fmax(chains[2], chains[3]))
-            if cutlass.const_expr(not is_first_kv_tile):
-                current = cute.arch.fmax(current, old)
-            current = quad_reduce(current, "max")
+            current, factor, new_l, probabilities = bi_class.tile_step(
+                scores, validity, row_anchor[row_half], row_sum[row_half], c, neg_c, p_zero, is_first=is_first_kv_tile
+            )
             row_anchor[row_half] = current
-            alive = current != sentinel
-            neg_m = fp_rn.mul(current if alive else zero, neg_c)
-            factor = cutlass.Float32(1.0)
-            if cutlass.const_expr(not is_first_kv_tile):
-                if alive:
-                    factor = zero
-                    if old != sentinel:
-                        factor = fp_rn.ex2(fp_rn.add(fp_rn.mul(old, c), neg_m))
             alpha[row_half] = factor
-
-            probabilities = []
+            row_sum[row_half] = new_l
             for k_frag in cutlass.range_constexpr(self.qk_row_slots // 2):
-                valid0, valid1 = validity[k_frag]
-                p0, p1 = p_zero, p_zero
-                if valid0:
-                    p0 = fp_rn.ex2(fp_rn.fma(scores[2 * k_frag], c, neg_m))
-                if valid1:
-                    p1 = fp_rn.ex2(fp_rn.fma(scores[2 * k_frag + 1], c, neg_m))
-                probabilities += [p0, p1]
-                p_pack = fp32_to_fp16(p0, p1, dtype=self.storage_dtype).bitcast(cutlass.Float32)
+                p_pack = fp32_to_fp16(probabilities[2 * k_frag], probabilities[2 * k_frag + 1], dtype=self.storage_dtype).bitcast(cutlass.Float32)
                 s_regs[k_frag * 4 + row_half * 2] = p_pack
-
-            tile_sum = fp_rn.tree_sum(probabilities)
-            for step in cutlass.range_constexpr(2):
-                peer = prims.shfl_sync(thread_mask=0xFFFFFFFF, val=tile_sum, offset=1 << step, mask_and_clamp=0x1F, kind=prims.Shfl.BFLY)
-                tile_sum = fp_rn.add(tile_sum, peer)
-            if cutlass.const_expr(is_first_kv_tile):
-                row_sum[row_half] = tile_sum
-            else:
-                row_sum[row_half] = fp_rn.fma(row_sum[row_half], factor, tile_sum)
 
         return s_regs
 
@@ -874,15 +842,10 @@ class SM90FusedMultiHeadAttentionForward:
         c, neg_c = softmax_params.scale_log2, softmax_params.neg_scale_log2
         sentinel, zero = cutlass.Float32(self.anchor_sentinel), cutlass.Float32(0.0)
         for row_half in cutlass.range_constexpr(2):
-            big_m, chunk_m = merged.m[row_half], softmax_params.anchor[row_half]
-            top = cute.arch.fmax(big_m, chunk_m)
-            neg_top = fp_rn.mul(top if top != sentinel else zero, neg_c)
-            a1, a2 = zero, zero
-            if big_m != sentinel:
-                a1 = fp_rn.ex2(fp_rn.add(fp_rn.mul(big_m, c), neg_top))
-            if chunk_m != sentinel:
-                a2 = fp_rn.ex2(fp_rn.add(fp_rn.mul(chunk_m, c), neg_top))
-            merged.l[row_half] = fp_rn.fma(softmax_params.partial_sum[row_half], a2, fp_rn.mul(merged.l[row_half], a1))
+            top, new_l, a1, a2 = bi_class.merge(
+                merged.m[row_half], merged.l[row_half], softmax_params.anchor[row_half], softmax_params.partial_sum[row_half], c, neg_c
+            )
+            merged.l[row_half] = new_l
             merged.m[row_half] = top
             factors[row_half] = a1
             factors[2 + row_half] = a2
@@ -923,24 +886,7 @@ class SM90FusedMultiHeadAttentionForward:
         no real key (``L = 0``) keeps ``inv = 0`` and stores ``-inf``, or the sink logit itself in the plan's base (``sink`` or
         ``s2``), as the non-invariant normalizer does: the merge would form ``s2 - t = -inf - -inf`` for a disabled sink.
         """
-        c = softmax_params.scale_log2
-        zero = cutlass.Float32(0.0)
-        inv, lse = zero, cutlass.Float32(-cutlass.Float32.inf)
-        if cutlass.const_expr(sink_logit is not None):
-            lse = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E)) if cutlass.const_expr(self.stats_log2) else sink_logit
-        if big_l > zero:
-            if cutlass.const_expr(sink_logit is None):
-                inv = fp_rn.rcp(big_l)
-                lse2 = fp_rn.add(fp_rn.mul(big_m, c), fp_rn.lg2(big_l))
-            else:
-                s2 = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E))
-                ms = fp_rn.mul(big_m, c)
-                top = cute.arch.fmax(ms, s2)
-                a = fp_rn.ex2(fp_rn.add(ms, -top))
-                mass = fp_rn.fma(big_l, a, fp_rn.ex2(fp_rn.add(s2, -top)))
-                inv = fp_rn.mul(a, fp_rn.rcp(mass))
-                lse2 = fp_rn.add(top, fp_rn.lg2(mass))
-            lse = lse2 if cutlass.const_expr(self.stats_log2) else fp_rn.mul(lse2, cutlass.Float32(LN2))
+        inv, lse = bi_class.normalize(big_m, big_l, softmax_params.scale_log2, sink_logit, stats_log2=self.stats_log2)
         return inv, lse
 
     @cute.jit
@@ -1210,16 +1156,19 @@ class SM90FusedMultiHeadAttentionForward:
                         bars.mb_tma_q_empty.arrive()
             o_partial = work.o_partial
             plane = cutlass.Int64(work.output_batch) * cutlass.Int64(o_partial.stride[0])
+            # THD: the split's compact [token, head, D] rows, from the sequence's packed prefix, up to its length.
+            row_base = work.lse_offset if cutlass.const_expr(self.thd_varlen) else cutlass.Int32(0)
+            row_limit = work.q_output_limit if cutlass.const_expr(self.thd_varlen) else cutlass.Int32(self.s_q)
             for i in cutlass.range_constexpr(self.o_fragment_slots):
                 row = owned_row(tid, (i // 2) % 2)
                 token = work.q_base + row // self.heads_per_tile
                 column = half * self.PV_HALF + 8 * (i // 4) + 2 * (tid % 4) + i % 2
-                if (token < cutlass.Int32(self.s_q)) & (column < cutlass.Int32(self.d_v)):
+                if (token < row_limit) & (column < cutlass.Int32(self.d_v)):
                     q_head = work.head * self.heads_per_tile + row % self.heads_per_tile
                     offset = (
                         plane
                         + cutlass.Int64(q_head) * cutlass.Int64(o_partial.stride[1])
-                        + cutlass.Int64(token) * cutlass.Int64(o_partial.stride[2])
+                        + cutlass.Int64(row_base + token) * cutlass.Int64(o_partial.stride[2])
                         + cutlass.Int64(column)
                     )
                     o_partial.iterator[offset] = output[i]
@@ -1714,7 +1663,7 @@ class SM90FusedMultiHeadAttentionForward:
                             live = token < work.q_output_limit
                             if cutlass.const_expr(self.thd_origins is not None):
                                 live = live & (cutlass.Int64(work.lse_offset) + cutlass.Int64(token) < cutlass.Int64(lse.shape[2]))
-                            if cutlass.const_expr(self.bi_split):
+                            if cutlass.const_expr(self.bi_split and not self.thd_varlen):
                                 live = token < cutlass.Int32(self.s_q)
                             if live:
                                 q_head = work.head * self.heads_per_tile + subhead
@@ -1734,7 +1683,7 @@ class SM90FusedMultiHeadAttentionForward:
                                 row_offset = cutlass.Int64(q_head) * cutlass.Int64(lse.stride[1]) + cutlass.Int64(token) * cutlass.Int64(lse.stride[2])
                                 if cutlass.const_expr(self.bi_split):
                                     # (ms, L) of the merged state: ms = M * c in the Stats slab, L in the slab after it.
-                                    planes = cutlass.Int64(self.b * self.split_kv) * cutlass.Int64(lse.stride[0])
+                                    planes = cutlass.Int64((1 if self.thd_varlen else self.b) * self.split_kv) * cutlass.Int64(lse.stride[0])
                                     lse.iterator[origin + row_offset] = fp_rn.mul(bi_state.m[row_half], softmax_params.scale_log2)
                                     lse.iterator[origin + planes + row_offset] = bi_state.l[row_half]
                                 else:

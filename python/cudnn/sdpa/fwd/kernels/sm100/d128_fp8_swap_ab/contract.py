@@ -65,8 +65,8 @@ def mismatch(facts, knobs):
     group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa else 1
     if group > 8:
         return "swap-AB packs a whole group into eight live softmax columns"
-    if facts.has_paged_kv and facts.device_cc != (10, 0):
-        return "paged swap-AB requires SM100"
+    if facts.has_paged_kv and facts.device_cc != (10, 0) and not (facts.device_cc == (10, 3) and padded_shape(facts) == (64, 64)):
+        return "paged swap-AB requires SM100 (paged D64 also SM103)"
     if padded_shape(facts) == (64, 64) and facts.has_paged_kv:
         if not (0 < facts.s_q <= 4 * (8 // group)):
             return "D64 swap-AB supports at most four eight-column token units"
