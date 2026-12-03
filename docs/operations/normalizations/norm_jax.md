@@ -1,10 +1,12 @@
 # Normalization in JAX
 
-`cudnn.ops.layer_norm_forward_jax` and `cudnn.ops.rms_norm_forward_jax`
-return `(y,)`, a one-element tuple containing the normalized JAX array. They
-use the existing CuTeDSL normalization kernels and support eager calls,
-`jax.jit`, and first-order reverse-mode
-differentiation through `jax.grad` and `jax.vjp`. PyTorch is not required.
+`cudnn.ops` provides LayerNorm, RMSNorm, GroupNorm, InstanceNorm and BatchNorm
+through the existing CuTeDSL normalization kernels. All five families support
+eager calls, `jax.jit`, and first-order reverse-mode differentiation through
+`jax.grad` and `jax.vjp`, without requiring PyTorch.
+
+LayerNorm, RMSNorm, GroupNorm and InstanceNorm return `(y,)`. BatchNorm returns
+`(y, new_running_mean, new_running_var)` and preserves the supplied running state.
 
 These APIs are experimental.
 
@@ -115,11 +117,11 @@ with jax.default_device(target):
 |---|---|
 | GPU | One SM90, SM100, SM103, or SM107 GPU per invocation; no frontend restriction on process count or other visible devices |
 | Operations | LayerNorm, RMSNorm, GroupNorm, InstanceNorm, BatchNorm training/inference |
-| Input and affine dtypes | BF16, FP16, FP32; matching dtypes |
-| Normalization axes | Positive static trailing dimensions; exact shape match |
+| Input and affine dtypes | BF16, FP16, FP32; matching dtypes, or FP32 affine in adaptive/zero-centered modes |
+| Normalization axes | LayerNorm/RMSNorm: static trailing dimensions; spatial norms: compact `[N,C,*spatial]` |
 | Tensor size | Fewer than 2^31 elements (native signed 32-bit indexing) |
-| Affine parameters | Optional LayerNorm weight/bias; optional RMSNorm weight |
-| Outputs | `(y,)`; `y` has the input shape and dtype |
+| Affine parameters | Optional weight/bias; RMSNorm has weight only; adaptive modes require weight |
+| Outputs | `(y,)`, or `(y, running_mean, running_var)` for BatchNorm; `y` matches the input shape/dtype |
 | Execution | Eager and `jax.jit`; XLA-managed outputs and execution stream |
 | Differentiation | First-order reverse mode for `x` and supplied affine parameters |
 
@@ -190,8 +192,9 @@ test fixtures:
 python -m pytest test/python/norm/jax/ --confcutdir=test/python/norm/jax -q
 ```
 
-The added spatial/adaptive, BatchNorm state and SM90/SM107 paths have not yet
-been qualified on GPU for this change. The focused reference and byte-replay
-suites are `test_spatial_norm_jax.py` and `test_norm_jax_determinism.py` in the
-same test directory. Unavailable execution is recorded as unverified in the
+The spatial/adaptive and BatchNorm paths have focused numerical, gradient,
+state-preservation and byte-replay coverage on B200 with JAX/jaxlib 0.10.2 and
+CuTeDSL 4.8.1 (CUDA 13.4 compiler). SM90, SM103, SM107, the CUDA 12 compiler
+flavor, and the 4.8.0 dependency floor remain unverified for the new paths.
+See the exact commands and results in the
 [qualification report](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#jax-normalization-family-extension).

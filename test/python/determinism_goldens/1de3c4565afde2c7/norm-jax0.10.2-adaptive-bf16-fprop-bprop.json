@@ -1,0 +1,89 @@
+{
+  "inputs": {
+    "b": {
+      "dtype": "torch.bfloat16",
+      "sha256": "eddde5a5d79a494c0e93b744ce319995ac6b954efdbb34407bbd99689c108aa4",
+      "shape": [
+        2,
+        129
+      ]
+    },
+    "dy": {
+      "dtype": "torch.bfloat16",
+      "sha256": "910d4b9bce8cecd87d91cf6bdc19248f826631c921c9c6dc1a51e83b2e0f26cb",
+      "shape": [
+        2,
+        1,
+        129
+      ]
+    },
+    "w": {
+      "dtype": "torch.bfloat16",
+      "sha256": "7744f1893d2d021b5d8dfaaf47fd95d58091dd13bbcfb9626f4039f400aa8499",
+      "shape": [
+        2,
+        129
+      ]
+    },
+    "x": {
+      "dtype": "torch.bfloat16",
+      "sha256": "926a7997b7c67e307c545dcaa25ef97014f9087760f0eb9b5793295ee1f75d0c",
+      "shape": [
+        2,
+        1,
+        129
+      ]
+    }
+  },
+  "outputs": {
+    "db": {
+      "dtype": "torch.bfloat16",
+      "sha256": "910d4b9bce8cecd87d91cf6bdc19248f826631c921c9c6dc1a51e83b2e0f26cb",
+      "shape": [
+        2,
+        129
+      ]
+    },
+    "dw": {
+      "dtype": "torch.bfloat16",
+      "sha256": "1d0422dd0a12b2fb0de89b1c609f066d73d55d78dacb9e58fb358040ff74312c",
+      "shape": [
+        2,
+        129
+      ]
+    },
+    "dx": {
+      "dtype": "torch.bfloat16",
+      "sha256": "21d88c799c5a80c7c5b19284cc6e16daf67b13a80c0570c2126c5d50fb2b5f83",
+      "shape": [
+        2,
+        1,
+        129
+      ]
+    },
+    "y": {
+      "dtype": "torch.bfloat16",
+      "sha256": "2ac0a83f743b83d7441b5891b132351dc53354d55a4c9e2f55423fb10b385fc1",
+      "shape": [
+        2,
+        1,
+        129
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13040,
+    "cudnn": 92000,
+    "cutlass": "4.8.1",
+    "gpu": "NVIDIA B200",
+    "sm": [
+      10,
+      0
+    ],
+    "sm_count": 148,
+    "torch": "2.12.1+cu130",
+    "tvm_ffi": "0.1.12"
+  },
+  "schema": 1
+}

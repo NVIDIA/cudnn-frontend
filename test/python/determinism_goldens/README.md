@@ -23,19 +23,46 @@ BatchNorm running state is FP32 and stop-gradient.
   are not batch invariant. BatchNorm training is batch dependent by definition.
 - The RMSNorm batch-invariance flag qualifies forward only. Its backward uses
   the existing derivative and does not inherit the forward byte guarantee.
-- GPU executions: **not run**. SM90, SM100, SM103 and SM107 remain unverified for
-  the new paths. No goldens have been recorded.
 
-Pending command, from `test/python` on each target GPU:
+Measured on 2026-12-02 at source `7ab7bf7c3`, NVIDIA B200 (SM100, 148 SMs),
+Python 3.12.3, JAX/jaxlib 0.10.2, Torch 2.12.1+cu130, cuDNN 9.20.0,
+CuTeDSL 4.8.1, TVM FFI 0.1.12 and CUDA driver API 13040. Torch reports CUDA
+13.0; the loaded DSL compiler uses CUDA 13.4. Its native module is
+`cutlass._mlir._mlir_libs._cutlass_ir.cu13` (`_cutlass_ir.cu13.cpython-312-x86_64-linux-gnu.so`).
+The imported `cudnn` resolved to the tested checkout's `python/cudnn/__init__.py`.
+
+Commands ran from `test/python`, with that checkout's `python` and `test/python`
+on `PYTHONPATH` and `XLA_PYTHON_CLIENT_PREALLOCATE=false` (temporary golden paths normalized below):
 
 ```bash
-python -c 'import cudnn; print(cudnn.__file__)'
-python -m pytest core/jax/test_call_jax.py norm/jax --confcutdir=norm/jax -m L0 -q -rs
+norm_goldens_dir=$(mktemp -d)
+# Record into a fresh directory, then check those baselines in a fresh process.
+CUDNN_DETERMINISM_RECORD="$norm_goldens_dir" \
+  python -m pytest norm/jax/test_norm_jax_determinism.py --confcutdir=norm/jax -m L0 -q -rs -x --tb=short
+# 24 passed
+CUDNN_DETERMINISM_GOLDENS="$norm_goldens_dir" \
+  python -m pytest core/jax/test_call_jax.py norm/jax --confcutdir=norm/jax -m L0 -q -rs -x --tb=short
+# 132 passed, 2 skipped (two visible GPUs required)
+CUDNN_DETERMINISM_GOLDENS="$norm_goldens_dir" \
+  python -m pytest norm/jax/test_norm_jax_determinism.py --confcutdir=norm/jax -m L0 -k golden -q -rs -x --tb=short
+# 6 passed, 18 deselected (fresh process)
+CUDNN_TEST_NO_ISOLATION=1 python -m pytest norm/graph/test_frost_norm_affine.py norm/graph/test_batchnorm.py -m L0 -q -rs -x --tb=short
+# 118 passed
 ```
 
-The two-GPU tests retain their hardware requirement; a skip is not a pass.
-Existing graph affine and BatchNorm suites also need targeted regression runs
-because the adapters extend shared native kernel specializations.
+Six new BF16 baselines under `1de3c4565afde2c7/` cover GroupNorm,
+InstanceNorm, adaptive LayerNorm, BatchNorm training/inference (including FP32
+running state), and batch-invariant RMSNorm forward. Each passed independent
+numerical references and byte replay before recording; a fresh process matched
+all hashes. These are initial baselines for the new APIs; no existing hashes
+were replaced. Tensor shapes and BF16/FP32 dtypes are preserved in each record.
+The graph suites qualify shared native affine and BatchNorm changes.
+
+SM90, SM103, SM107, the CUDA 12 compiler flavor and the 4.8.0 dependency floor
+remain unverified for the new paths. Two-GPU tests retain their hardware
+requirement; a skip is not a pass. Adaptive RMSNorm and zero-centered paths have
+numerical coverage; replay qualification is limited to the tested spatial,
+single-writer adaptive LayerNorm and BatchNorm configurations above.
 
 
 ### SM107 packed D192/V128 forward
