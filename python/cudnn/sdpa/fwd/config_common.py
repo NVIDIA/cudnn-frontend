@@ -549,11 +549,12 @@ def _validate_params(
                 )
                 or (flavor == "d256" and k.paged_kv and k.cta_mma == 2)
                 or (flavor == "d512" and k.d_flavor == 576 and k.cta_mma == 2)
+                or (flavor == "d512" and k.paged_kv and k.cta_mma == 2 and k.split_kv == 1)
             )
         ):
             raise ValueError(
                 f"{flavor}: THD PackGQA requires half d128 cga2 unsplit/cga1 split, half d64 cga1/2 unsplit or cga1 split, "
-                "paged half d256 cga2, or native half d576 cga2"
+                "paged half d256 cga2, paged half d512 cga2 unsplit, or native half d576 cga2"
             )
     if k.ragged_q:
         # The decode tile's ragged-Q leg (sm100/d128_f16_single_q/kernel.py): dense grid

@@ -2458,6 +2458,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, pack_gqa=self.pack_gqa
         ) or (self._device_cc == (10, 7) and self._mixed_fp8_kv and self.flavor == (256, 256) and not self.thd and not self.pack_gqa and self.cga == 2)
 
+    def _rubin_paged_thd_pack_leg(self) -> bool:
+        return _config_sm107.supports_paged_thd_pack_gqa(
+            self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, split_kv=self.split_kv or 1, cga=self.cga
+        )
+
     def _rubin_native_d512_leg(self) -> bool:
         return supports_native_d512_dense_pack_split(self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, cga=self.cga)
 
@@ -3069,6 +3074,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and not self._rubin_native_d64_pack_leg()
                 and not self._rubin_native_d192_multi_q_leg()
                 and not (self.packed_thd_split and int(d_qk) in (64, 128, 576))
+                and not self._rubin_paged_thd_pack_leg()
                 and not supports_paged_d256_pack_gqa(
                     (int(d_qk), int(d_v)),
                     device_cc=self._device_cc,
@@ -3131,6 +3137,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and not self._fp8
                 and self.flavor == (256, 256)
                 and not self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))
+                and not self._rubin_paged_thd_pack_leg()
                 and not supports_paged_d256_pack_gqa(
                     (int(d_qk), int(d_v)),
                     device_cc=self._device_cc,
@@ -4660,8 +4667,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 or (
                     self._fp8
                     # SM103's existing producer schedule is faster on the
-                    # measured FP8 decode cells; keep its current lowering.
-                    and self._device_cc == (10, 0)
+                    # measured D128 FP8 decode cells; keep its current lowering
+                    # there. Explicit D64 swap-AB serves SM103 too.
+                    and (self._device_cc == (10, 0) or fp8_d64_decode)
                     # This decode body always puts batch in gridDim.y.
                     and self.batch_size <= 65535
                     and self._pertensor
