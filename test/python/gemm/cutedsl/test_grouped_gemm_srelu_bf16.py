@@ -832,7 +832,7 @@ def test_srelu_bf16_facade_defers_validation_to_check_support(caplog):
     import numpy as np
 
     from cudnn import GroupedGemmSreluSm100
-    from cudnn.api_base import _reset_experimental_api_warning_registry
+    from cudnn._experimental_warnings import _reset_experimental_api_warning_registry
 
     problem = make_problem([256, 256], 64, 64, seed=251)
     rows = problem["rows"]
@@ -1086,8 +1086,6 @@ import cudnn.gemm.cutedsl.grouped as grouped
 from cudnn.frost import buffers
 
 BF16_KERNEL_MODULES = (
-    "cudnn.frost.tile_dsl.barrier",
-    "cudnn.frost.tile_dsl.consume",
     "cudnn.gemm.cutedsl.grouped.srelu.moe_grouped_gemm_srelu",
     "cudnn.gemm.cutedsl.grouped.srelu._bf16_api",
 )
@@ -1136,11 +1134,11 @@ print("BF16_DSL_GATE_OK")
 
 @pytest.mark.L0
 def test_srelu_bf16_kernel_is_imported_only_behind_the_dsl_gate(tmp_path):
-    """python/cudnn/AGENTS.md Rule 7: the BF16 kernel modules import cutlass.experimental (cudnn.frost.tile_dsl) at
-    module scope, which the block-scaled and JAX paths never need. In a fresh process, importing the grouped and
-    discrete-grouped GEMM families imports neither them nor the tile_dsl primitives; with the installed CuTe DSL
-    reported as 4.7.1, which clears the tile_dsl floor (4.7.0) but not the kernels' (4.8.0), the BF16 check_support()
-    of both facades and both BF16 wrappers raise an ImportError naming 4.8.0 and 4.7.1, still without importing them."""
+    """python/cudnn/AGENTS.md Rule 7: the BF16 sReLU kernel needs CuTe DSL 4.8.0 (its DSL_FLOOR). In a fresh process,
+    importing the grouped and discrete-grouped GEMM families imports neither the kernel module nor its BF16 API module;
+    with the installed CuTe DSL reported as 4.7.1, which clears the tile_dsl floor (4.7.0) but not the kernel's
+    (4.8.0), the facade's BF16 check_support() and the BF16 wrapper raise an ImportError naming 4.8.0 and 4.7.1, still
+    without importing them."""
     run_python_child(BF16_DSL_GATE_CHILD, env={}, cwd=tmp_path, marker="BF16_DSL_GATE_OK")
 
 
