@@ -43,7 +43,7 @@ def _check_replay_batch_and_golden(d512, dtype):
     from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
     from frost_test_utils import select_engine
 
-    left = getattr(d512, "_REPLAY_LEFT", 9)  # the D128 pair serves no window
+    left = getattr(d512, "_REPLAY_LEFT", 9)  # the D128 pair serves no window; D64 runs it with this one
     run = d512._run_fp8(b=3, hq=2, hkv=1, sq=17, skv=33, causal=True, left=left, grad_dtype=dtype, seed=91457).check()
     payload = run.inputs["q"].dtype
     sources = {name: value.clone() for name, value in run.inputs.items()}
@@ -129,7 +129,7 @@ def _check_replay_batch_and_golden(d512, dtype):
         finally:
             torch.cuda.set_sync_debug_mode("default")
     assert_bitwise(snapshot({**sources, **scalars}), before, "inputs preserved")
-    if d512._D in (512, 128):
+    if d512._D in (512, 128, 64):
         assert_golden(f"sdpa_d{d512._D}_fp8_bwd_" + str(dtype).split(".")[-1], before, baseline)
     elif dtype == torch.bfloat16:
         assert_golden(f"sdpa_d256_fp8_bwd_{payload}_bf16", before, baseline)
