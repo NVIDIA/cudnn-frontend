@@ -648,7 +648,7 @@ def build_chain_backward(
     dseed_name = dtype_name(dseed.dtype) if has_dseed else "float32"
     fold_update, fold_transition, fold_seed, fold_composed = lead_buffers
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
-    key = (
+    disk_key = (
         str(q.dtype),
         str(seed_checkpoints.dtype) if coarse else "none",
         str(cu_seqlens.dtype),
@@ -660,7 +660,6 @@ def build_chain_backward(
         str(dstate0.dtype) if dstate0 is not None else "none",
         seed_name,
         dseed_name,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -693,6 +692,7 @@ def build_chain_backward(
         int(checkpoint_head_divisor),
         int(state_head_divisor),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_backward_cache:
         flags = dict(
             l2norm=use_qk_l2norm,
@@ -896,7 +896,7 @@ def build_chain_backward(
             int(checkpoint_head_divisor),
             int(state_head_divisor),
             from_dlpack(state_wave_counts, assumed_align=4).mark_layout_dynamic() if state_wave_counts is not None else None,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn2_chain_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -1363,7 +1363,7 @@ def build_chain_summary_backward(
     seed_name = dtype_name(dstate_in.dtype) if has_seed else "float32"
     tail_name = dtype_name(dstate0.dtype)
     summary_name = dtype_name(transition.dtype) if emit_summary else "float32"
-    key = (
+    disk_key = (
         str(q.dtype),
         str(do.dtype),
         str(cu_seqlens.dtype),
@@ -1374,7 +1374,6 @@ def build_chain_summary_backward(
         seed_name,
         tail_name,
         summary_name,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1394,6 +1393,7 @@ def build_chain_summary_backward(
         bool(tail),
         tail_enable is not None,
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_summary_backward_cache:
         flags = dict(
             l2norm=use_qk_l2norm,
@@ -1483,7 +1483,7 @@ def build_chain_summary_backward(
             ),
             cuda.CUstream(int(stream)),
             from_dlpack(tail_enable, assumed_align=16).mark_layout_dynamic() if tail_enable is not None else None,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn2_chain_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )

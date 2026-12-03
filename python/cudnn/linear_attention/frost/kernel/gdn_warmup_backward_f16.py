@@ -1176,7 +1176,7 @@ def build_warmup_backward(
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
-    key = (
+    disk_key = (
         str(q.dtype),
         str(seed_checkpoints.dtype) if coarse else "none",
         str(cu_seqlens.dtype),
@@ -1186,7 +1186,6 @@ def build_warmup_backward(
         str(dt_bias.dtype) if dt_bias is not None else "none",
         str(state_in.dtype) if state_in is not None else "none",
         composed is not None,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1244,6 +1243,7 @@ def build_warmup_backward(
             else None
         ),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in warmup_backward_cache:
         tinv_cfg = None
         if tinv_pass:
@@ -1657,7 +1657,7 @@ def build_warmup_backward(
             *tail_placeholders,
             *ragged_constexprs,
             *ragged_placeholders,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_warmup_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -2236,7 +2236,7 @@ def build_warmup_summary_backward(
     l2norm_k = l2norm_buffers[1]
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(beta.dtype),
@@ -2248,7 +2248,6 @@ def build_warmup_summary_backward(
         str(transition.dtype) if transition is not None else "none",
         transition_m is not None,
         int(transition_rows),
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -2270,6 +2269,7 @@ def build_warmup_summary_backward(
         l2norm_k_expand_num,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in warmup_summary_backward_cache:
         tinv_cfg = gdn_tinv_f16.build_cfg(
             io_dtype,
@@ -2459,7 +2459,7 @@ def build_warmup_summary_backward(
             float(l2norm_eps),
             *tail_constexprs,
             *tail_placeholders,
-            cache_key=repr((__name__, "summary", key)),
+            cache_key=repr((__name__, "summary", disk_key)),
             symbol="frost_la_gdn_warmup_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
