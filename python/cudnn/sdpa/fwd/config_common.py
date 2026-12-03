@@ -666,7 +666,19 @@ def o_swz_bytes(tile_o: int, bpe_o: int, pack_div: int = 1) -> int:
     return 128 if (tile_o * bpe_o // pack_div) % 128 == 0 else 64
 
 
-def rescale_threshold(dtype_qkv: int) -> float:
+# An E4M3 P cast carries a 2^8 bias (P_CAST_LOG2_SCALE in each FP8 forward body) so the small
+# probabilities of a long peaked row stay above e4m3's subnormal floor instead of rounding to zero.
+E4M3_P_CAST_LOG2_SCALE = 8.0
+
+
+def rescale_threshold(dtype_qkv: int, *, fp8_p: bool = True) -> float:
+    """Lazy-rescale allowance in log2 units: P may reach 2**threshold before the running max moves.
+
+    With the E4M3 P-cast bias the allowance is 0.75 bit, so 2**(8 + 0.75) < 448 (e4m3 max).
+    ``fp8_p=False`` is an E4M3 Q/K kernel whose P@V runs in bf16 (no P cast).
+    """
+    if dtype_qkv == 0 and fp8_p:
+        return 0.75
     return 4.0 if dtype_qkv <= 1 else 8.0
 
 
