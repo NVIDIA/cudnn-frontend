@@ -1915,10 +1915,13 @@ def _sized(name, offset, need):
     return Sized()
 
 
-def _walk(monkeypatch, *engines, limit=None, pin=None):
-    """Build a graph whose ranked list is ``engines`` in order on a 8192-byte GPU; return the selected engine's name."""
+def _walk(monkeypatch, *engines, limit=None, pin=None, sdpa=True):
+    """Build a graph whose ranked list is ``engines`` in order on a 8192-byte GPU; return the selected engine's name. ``sdpa``
+    stands in for an SDPA graph (the soft cap's scope, asserted on real graphs below)."""
+    from cudnn import _pygraph
     from cudnn.engines.base import PlanConfig
 
+    monkeypatch.setattr(_pygraph.pygraph, "_workspace_soft_cap_applies", lambda self: sdpa)
     _device_of_bytes(monkeypatch, 8192)
     _ranking(monkeypatch, lambda graph, engines, backend_plans, modes=None: [PlanConfig(e.engine_id, None) for e in engines])
     g = pygraph()
@@ -1965,6 +1968,21 @@ def test_a_caller_limit_or_a_pin_keeps_the_over_share_plan(monkeypatch):
     """deselect_workspace_greater_than() states what the caller can allocate, and select_plan() is strict: neither is second-guessed."""
     assert _walk(monkeypatch, _sized("big", 86, 6000), _sized("small", 87, 16), limit=1 << 20) == "big"
     assert _walk(monkeypatch, _sized("big", 88, 6000), _sized("small", 89, 16), pin="big") == "big"
+
+
+def test_the_soft_cap_is_sdpa_placement_only(monkeypatch):
+    """Outside an SDPA graph the walk keeps the first plan that builds, whatever its workspace; an SDPA graph (forward or
+    backward, recognised as the analyzer recognises it) is in scope and a matmul is not."""
+    import cudnn
+
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    q, k, v = (g.tensor(name=n, dim=[1, 2, 64, 64], stride=[8192, 64, 128, 1]) for n in "qkv")
+    g.sdpa(q=q, k=k, v=v, attn_scale=0.125, generate_stats=True)
+    assert g._workspace_soft_cap_applies()
+    m = pygraph()
+    m.matmul(torch.randn(2, 3), torch.randn(3, 2))
+    assert not m._workspace_soft_cap_applies()
+    assert _walk(monkeypatch, _sized("big", 90, 6000), _sized("small", 91, 16), sdpa=False) == "big"
 
 
 def test_a_cached_plan_is_capped_by_the_gpu_it_was_built_for(monkeypatch):

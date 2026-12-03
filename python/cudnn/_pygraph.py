@@ -42,7 +42,7 @@ from .graph_types import NodeType, Tensor, byte_size as _byte_size, describing_t
 from .nodes import Node, _row_major_stride
 
 _LOG = logging.getLogger("cudnn.pygraph")
-# Share of a GPU's memory above which a built plan's workspace makes the default walk try the later entries first.
+# Share of a GPU's memory above which a built plan's workspace makes an SDPA graph's default walk try the later entries first.
 _WORKSPACE_SOFT_SHARE = 0.5
 
 # A handle-less graph used to let the C++ PyGraph cudnnCreate a handle of its own
@@ -1678,11 +1678,19 @@ class pygraph:
             device = self._python_plan_device(handle)
         return None if device is None else device_info(device).total_memory
 
+    def _workspace_soft_cap_applies(self) -> bool:
+        """The soft cap is SDPA placement: an SDPA graph's ranked list holds a FROST plan with a small workspace behind a backend
+        plan whose deterministic workspace grows with S^2. Other graphs keep the first plan that builds."""
+        from .sdpa.graph_analyzer import _sdpa_node_and_tail
+
+        return _sdpa_node_and_tail(self)[0] is not None
+
     def _defers_for_workspace(self, index: int, ctx: Any = None) -> bool:
-        """Whether the default walk passes over built plan ``index`` for now: with no deselect_workspace_greater_than() limit, a
-        plan whose workspace exceeds _WORKSPACE_SOFT_SHARE of its GPU's memory leaves too little for the operands and the rest
-        of the model, so a later entry that fits is preferred; the walk returns to the first such plan when none builds."""
-        if self._workspace_limit is not None:
+        """Whether the default walk of an SDPA graph passes over built plan ``index`` for now: with no
+        deselect_workspace_greater_than() limit, a plan whose workspace exceeds _WORKSPACE_SOFT_SHARE of its GPU's memory leaves
+        too little for the operands and the rest of the model, so a later entry that fits is preferred; the walk returns to the
+        first such plan when none builds. A select_plan() pin (strict) never reaches here."""
+        if self._workspace_limit is not None or not self._workspace_soft_cap_applies():
             return False
         handle = ctx.handle if ctx is not None else self._handle
         device = self._plan_devices.get(index) if self._engine_for(self._plans[index]) is not None else None
