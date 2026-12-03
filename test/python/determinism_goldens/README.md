@@ -29,13 +29,14 @@ every (request, token) row was compared with the THD full prefill.
 
 | Check | Measured result |
 | --- | --- |
-| Dense padded prefill, THD-Q prefill over paged K/V (page 16, permuted tables, NaN in every unused pool row), chunked THD prefill (cuts at 300, 512, 700), dense-Q paged decode at positions 0, 63, 64, 511, 512, 1023, 1099, THD-Q paged multi-token decode (page 8), THD decode | All rows matched bytewise; FP16 and BF16 at D128, BF16 at D64, D256, D512, and BF16 D128 with sinks and a 200-key left window |
-| Every plan the note offers (PackGQA, scheduler order), a repeat, CUDA Graph replay | Matched bytewise |
+| Dense padded prefill, THD-Q prefill over paged K/V (page 16, permuted tables, NaN in every unused pool row), chunked THD prefill (cuts at 300, 512, 700), dense-Q paged decode at positions 0, 63, 64, 511, 512, 1023, 1099, THD-Q paged multi-token decode (page 8), THD decode | All rows matched bytewise; FP16 and BF16 at D64, D128, (192, 128), D256 and D512, and at D128 with sinks and a 200-key left window (H100; the FP16 head-dim, sink/window and split cases also on H200) |
+| Every plan the note offers (PackGQA, scheduler order, fused or `KV_CHUNK_SPLIT` split, with and without a sink; FP16 and BF16), a repeat, CUDA Graph replay | Matched bytewise |
+| Dense unpadded prefill (requests of 1100 and 517 tokens, FP16 and BF16 D128), every plan the note offers, including the D128 body's 128 x 128 placement | Matched the THD rows bytewise |
 | Permuted (3, 0, 2, 1), isolated (1), duplicated (0, 0, 2) and mixed (2, 1, 1, 3, 0) batches | Matched bytewise |
 | FP64 reference | max abs O error below 2e-2 (BF16) / 4e-3 (FP16), Stats below 1e-4 |
 | Note dispatch and timing | Only engine 20571 offered; the note before planning, after the heuristics or after a non-BI plan was built and run selects the same plan and the same bytes (the built non-BI plan is invalidated); a negative `attn_scale` or an additive bias raises `cudnnGraphNotSupportedError` before or after a non-BI plan was built, never running a non-BI plan |
 
-From `test/python`, the following passed all 11 cases (7 L0, 4 L1).
+From `test/python`, the following passed all 22 cases (12 L0, 10 L1) on H200; the 15 cases before the FP16 extension also passed on H100.
 
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi_sm90.py
@@ -175,6 +176,24 @@ Run the comparison from `test/python` with the checkout installed.
 ```sh
 python -m pytest -n0 -q gemm/batch_invariant/test_quantized_matmul.py::test_quantized_cluster_split_matches_workspace
 ```
+
+### MXFP8 dGLU without its column outputs (2026-12-01)
+
+`gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py` launches the MXFP8 dSwiGLU kernel (SM100/SM103:
+`BlockScaledMoEGroupedGemmDgluDbiasKernel` with `deterministic=True`; SM107: `BlockScaledMoEGroupedGemmDgluKernel`)
+with and without `d_col` / `sfd_col_tensor`, on poisoned outputs. Without them, D_row, SFD_row, dprob and h with its
+column scales equal the full launch's bytes, a second launch replays them bitwise, and the poisoned column buffers stay
+untouched. On SM107 dprob is summed with atomics and is compared numerically. Leaving out the column pair does not
+change which tiles run, so batch invariance is that of the full kernel. Routings: uneven, 64 small experts and one big
+expert, each with and without h (L0: three cases).
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py -m "L0 or L1" -q -rs
+```
+
+Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21e7cde` plus this change: **8 passed,
+0 skipped** (L0: 3 column-free cases and 2 one-sided rejections; L1: 3 cases). With `0e21e7cde`'s kernel all 8 fail.
+SM100 and SM107 are unverified.
 
 ### Batch-invariant MXFP8, MXFP4 and NVFP4 quantization (2026-11-26)
 
@@ -6848,6 +6867,26 @@ dense packing/split replay cases. Compute Sanitizer13.4.92: memcheck7,
 synccheck7 and racecheck4 passed, zero diagnostics. The final published tests
 also pass the smallest D32 head envelope boundary separately (1 case).
 Other GPU results are not inferred from this native SM107 qualification.
+
+### Shared single-Q body on SM107 dense-Q paging (2026-12-01)
+
+Dense-Q paged graphs at D <= 128 with CGA1 and N128 now select the shared
+single-Q body (`sdpa_fwd_sm107_shared_single_q`, the SM100 single-Q kernel
+compiled for sm_107a) instead of the native multi-Q body.
+`TestNativeD128DensePaged::test_shared_single_q_replay_batch_and_golden`
+reuses the native dense-paged harness with the shared body attached as the
+graph lowering attaches it: BF16 D128 split4, FP16 Q/O with E4M3 K/V D128
+split2, and FP16 D64 unsplit, each packed, with sink, bottom-right causal
+window 73 and independent K/V tables. Each case passes the independent
+CPU-double reference before the byte checks: 4 replays, reordered and
+duplicated batches (129 requests), and changed-input CUDA capture. Goldens
+were recorded into a new directory and then checked against it.
+
+Runtime: SM107 208 SMs, CUDA driver 13.05, Torch 2.14.1+cu130, cuDNN 9.30.0,
+CuTeDSL 4.8.0 (key `aa97de087283f297`). Record: 3 passed; strict check against
+the recorded directory: 3 passed. `test_sdpa_fwd_native_paged_sm107.py` and
+`test_sdpa_fwd_sm107_half_selection.py`: 172 passed, 17 skipped (goldens of
+other runtimes). Other GPU results are not inferred.
 
 ### Native SM107 half D128 whole-group PackGQA (2026-12-01)
 

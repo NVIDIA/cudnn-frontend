@@ -4331,6 +4331,11 @@ def _recommend_batch_invariant(kind, facts, offered):
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
                 splits = [False, True]
+        # The D128 body's 128 x 128 placement leads a long D128 prefill: its tile is the faster prefill body.
+        if _sm90_bi.d128_domain(facts) and facts.s_q >= 128:
+            knobs = SdpaFwdKnobs(sched_policy=scheds[0], tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1)
+            if mismatch(spec.capabilities, facts, knobs) is None:
+                out.append(PlanConfig(engine_id, knobs))
         for split in splits:
             for pack in packs:
                 for sched in scheds:
