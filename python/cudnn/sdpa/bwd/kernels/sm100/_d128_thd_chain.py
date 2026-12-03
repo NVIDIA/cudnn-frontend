@@ -93,6 +93,7 @@ def setup_thd_d128_kernel(
     lens_form: cutlass.Int32,
     n_batch: cutlass.Int32,
     partial_dkv: cutlass.Constexpr[bool] = False,
+    dq_origin: cutlass.Constexpr[bool] = False,
 ):
     """Publish prefixes/origins, then seven sequence-local map arrays.
 
@@ -103,6 +104,8 @@ def setup_thd_d128_kernel(
     body's explicit (D, sequence, head, batch) coordinate order. Grouped
     partials use compact KV origins while retaining all external origin rows
     for the final fold; the default MHA specialization is unchanged.
+    ``dq_origin``: ``dq_accum`` is the caller's dQ written in place (the FP8
+    pair), so its maps start at the dQ port's own origins.
     """
     tid = cutlass.Int32(cute.arch.thread_idx()[0])
     warp, lane = tid // 32, tid % 32
@@ -196,6 +199,8 @@ def setup_thd_d128_kernel(
             slot_base=MAP_DQ_THD * n_batch,
             first_batch=warp,
             batch_step=batch_step,
+            origins=origins,
+            origin_row=_origin_row(origin_specs, 5) if dq_origin else -1,
         )
         emit_seq_descs(
             dk_desc,

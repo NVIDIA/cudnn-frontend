@@ -2684,6 +2684,13 @@ def _sm90_spec() -> EngineSpec:
 
 
 def _sm100_d128_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    if facts.thd:
+        from .prepared_sm100_d128_fp8 import THD_CCS
+
+        if facts.d_qk != 128 or facts.window_left is not None:
+            return "the fp8 d128 row serves THD on the unwindowed D128 pair only"
+        if tuple(facts.device_cc or ()) not in THD_CCS:
+            return "the fp8 d128 row serves THD on cc 10.0 / 10.3 only"
     if facts.window_left is not None and facts.d_qk != 64:
         return "the fp8 d128 row serves a sliding window at d64 only"
     if facts.d_qk == 64 and facts.h_q != facts.h_kv and facts.dtype_o == cudnn.data_type.HALF:
@@ -2706,6 +2713,10 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
             causal=True,
             swa=True,
             compact_bshd=True,
+            # Packed THD runs on the pair only (the accumulation body narrows it away).
+            thd=True,
+            thd_declared_totals=True,
+            thd_ragged_offsets=True,
             layouts=frozenset({"bshd"}),
             declaration_check=_sm100_d128_fp8_declaration_mismatch,
             select_implementation=_sm100_q.select_d128_fp8,
@@ -2729,7 +2740,14 @@ def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:
     from .kernels.sm100.d128_fp8_accumulation.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_ACCUMULATION, partial(lower, lower_impl=lower_impl))
+    return explicit_engine(
+        _sm100_d128_fp8_spec(),
+        _sm100_q.D128_FP8_ACCUMULATION,
+        partial(lower, lower_impl=lower_impl),
+        thd=False,
+        thd_declared_totals=False,
+        thd_ragged_offsets=False,
+    )
 
 
 def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
