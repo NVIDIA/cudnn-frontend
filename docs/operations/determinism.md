@@ -515,7 +515,10 @@ for replay, batch-invariance, and stress-test results.
   NVFP4/UE5M3, with static and dynamic scheduling. Out-of-range N tiles do not
   store C/D/D_col or contribute to amax, but still participate in every pipeline.
   The SM107 dGLU suite checks payload/scale bytes and independent references;
-  atomic dprob/dbias receive numerical checks only. Block-scaled
+  MXFP8 also checks `generate_d_col=False` with both branch layouts and
+  dense/discrete weights: row payloads/scales match the full-output launch,
+  including empty experts, column-output toggling and changed-input graph replay.
+  Atomic dprob/dbias receive numerical checks only. Block-scaled
   deterministic dprob remains unsupported on SM107. These tests do not
   establish distributed-training or untested-shape guarantees.
   The GLU+Hadamard+quant natural-rank adapter additionally checks exact

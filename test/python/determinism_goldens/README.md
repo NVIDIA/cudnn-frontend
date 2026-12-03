@@ -11565,6 +11565,41 @@ Sanitizers use `CUDNN_TEST_NO_ISOLATION=1`, `--report-api-errors no`,
 'interleave128_boundaries or default_and_advertised_geometry' -s` on the
 ordinary GLU, H+amax layout and H+quant gate-order suites.
 
+### SM107 canonical dGLU optional column outputs - 2026-12-03
+
+Rebasing onto `556667643` retains optional MXFP8 D_col/SFD_col generation
+alongside canonical scale addressing. Column-only setup, conversion and
+stores are conditional; row payloads and scales remain required. The tested
+FE source is `e5a1701d8` on VR NVL72 (SM107), PyTorch
+2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26.1 and CUTLASS DSL 4.8.0.
+
+The dGLU selection passes **78 tests with 41 skips, zero failures**. Its 16
+new optional-column cases cover both branch layouts, dense/discrete weights,
+global/expert-local column scales, F=128/256 and an empty expert. The full
+output has an independent mathematical reference; row-only payload/scale
+bytes match it, including repeated calls and switching back to full output.
+A seventeenth case captures row-only canonical MXFP8 and replays changed
+activations. Atomic dprob keeps its existing numerical tolerance rather
+than a bitwise guarantee. All 17 new cases pass; none is skipped.
+
+Run from `test/python` with `python -m pytest -m "L0 or L1" -q -ra` and:
+
+- `gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up.py`
+- `gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up_rubin.py`
+- `gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py`
+- `gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py`
+
+The 41 skips are existing Blackwell-only deterministic/auxiliary-output
+cases and unavailable JAX. TE `fcaf8e9be` with this FE passes the targeted
+`tests/pytorch/test_grouped_mlp.py -k "canonical or glu_layout"` selection:
+**124 passed**, including **23 UE5M3** cases, with no skips or failures.
+The accompanying FE GLU, Hadamard and offsets/empty-wgrad/layout-contract
+regressions pass 143, 186 and 79 cases respectively. Together with dGLU,
+the FE selection reports **486 passed, 217 skipped**, with no failures,
+xfails or xpasses; the allocation completes with exit code 0.
+This run does not qualify Blackwell, distributed training, sanitizers or
+performance. No golden bytes or numerical tolerances change.
+
 ### SM107 discrete GLU singleton N-tile stores - 2026-12-03
 
 The ordinary block-scaled GLU epilogue now excludes excess cluster-N CTAs
