@@ -16,16 +16,19 @@ def _runtime():
     return runtime
 
 
-def _driver(monkeypatch, version=13060):
+def _driver(monkeypatch, version=13060, capturing=False):
     from cuda.bindings import driver as cuda
     from cudnn import _device
 
+    status = cuda.CUstreamCaptureStatus
+    capture = status.CU_STREAM_CAPTURE_STATUS_ACTIVE if capturing else status.CU_STREAM_CAPTURE_STATUS_NONE
     monkeypatch.setattr(_device, "execution_context", lambda *args: nullcontext())
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _: SimpleNamespace(cuda_stream=123))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=216))
     monkeypatch.setattr(cuda, "cuDriverGetVersion", lambda: (cuda.CUresult.CUDA_SUCCESS, version))
+    monkeypatch.setattr(cuda, "cuStreamIsCapturing", lambda stream: (cuda.CUresult.CUDA_SUCCESS, capture))
     return cuda
 
 
@@ -39,6 +42,23 @@ def test_current_stream_resources_are_not_cached_by_reusable_handle(monkeypatch)
 
     monkeypatch.setattr(cuda, "cuStreamGetDevResource", resource, raising=False)
     assert [_runtime().stream_multiprocessors(0) for _ in range(3)] == [108, 100, 216]
+
+
+def test_capturing_stream_queries_its_context_not_the_stream(monkeypatch):
+    # Driver 13.3 rejects cuStreamGetDevResource on a capturing stream and the failure invalidates the capture.
+    cuda = _driver(monkeypatch, capturing=True)
+
+    def rejected(*args):
+        raise AssertionError("cuStreamGetDevResource is not legal during capture on every driver")
+
+    def resource(context, kind):
+        assert context == "capturing-green"
+        return cuda.CUresult.CUDA_SUCCESS, SimpleNamespace(sm=SimpleNamespace(smCount=108))
+
+    monkeypatch.setattr(cuda, "cuStreamGetDevResource", rejected, raising=False)
+    monkeypatch.setattr(cuda, "cuStreamGetCtx", lambda stream: (cuda.CUresult.CUDA_SUCCESS, "capturing-green"))
+    monkeypatch.setattr(cuda, "cuCtxGetDevResource", resource)
+    assert _runtime().stream_multiprocessors(0) == 108
 
 
 def test_older_driver_queries_the_launch_streams_converted_context(monkeypatch):

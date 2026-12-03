@@ -38,7 +38,13 @@ def stream_multiprocessors(device):
         stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
         with execution_context(int(stream), torch.cuda.current_device()):
             kind = cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM
-            if version >= 13010 and hasattr(cuda, "cuStreamGetDevResource"):
+            direct = version >= 13010 and hasattr(cuda, "cuStreamGetDevResource")
+            if direct and checked(cuda.cuStreamIsCapturing(stream)) != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE:
+                # Driver 13.3 rejects the stream query on a capturing stream
+                # (CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED), which also invalidates the
+                # capture. The context query below is legal during capture.
+                direct = False
+            if direct:
                 resource = checked(cuda.cuStreamGetDevResource(stream, kind))
             else:
                 # CUDA 12 bindings expose the stream's converted green context.
