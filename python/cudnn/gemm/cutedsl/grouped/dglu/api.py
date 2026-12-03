@@ -1525,7 +1525,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     launch at entry. ``compact_sfa_sf_warp`` (MXFP8) takes ``sfa_tensor`` as compact E8M0
     rows [M, K / 32]. The defaults leave the call and its compiled kernel unchanged.
     """
-    check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor.device, "streaming_signal_capacity")
+    check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
     streaming_options = streaming_kernel_options(
         streaming_signal_capacity=streaming_signal_capacity,
         use_pdl=use_pdl,

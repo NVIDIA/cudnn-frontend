@@ -1492,18 +1492,20 @@ def streaming_output_notify_offsets(kernel=None, *, streaming_output_notify=None
     }
 
 
-def check_streaming_signal_workspace(workspace, required_bytes: Optional[int], device, option: str) -> None:
+def check_streaming_signal_workspace(workspace, required_bytes: Optional[int], operand, option: str) -> None:
     """Wrapper-side check of a caller-owned ``streaming_signal_workspace``: present exactly when ``option`` is set
-    (``required_bytes`` not None), a contiguous CUDA uint8 tensor on ``device`` (the operands'), at least
-    ``required_bytes`` long and 128-byte aligned.  The wrappers never allocate or reset it."""
-    import torch
-
+    (``required_bytes`` not None), a contiguous CUDA uint8 tensor on ``operand``'s device, at least ``required_bytes``
+    long and 128-byte aligned.  ``operand`` is inspected only when a workspace is checked, so calls without the option
+    touch no tensor metadata.  The wrappers never allocate or reset it."""
     if required_bytes is None:
         if workspace is not None:
             raise ValueError(f"streaming_signal_workspace is passed without {option}")
         return
     if workspace is None:
         raise ValueError(f"{option} requires a caller-owned streaming_signal_workspace")
+    import torch
+
+    device = operand.device
     if not isinstance(workspace, torch.Tensor) or not workspace.is_cuda or workspace.dtype != torch.uint8:
         raise ValueError("streaming_signal_workspace must be a CUDA uint8 tensor")
     if workspace.device != torch.device(device):

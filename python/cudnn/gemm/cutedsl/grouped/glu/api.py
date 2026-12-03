@@ -1397,7 +1397,7 @@ def grouped_gemm_glu_wrapper_sm100(
     compact_sfa_sf_warp takes sfa_tensor as compact E8M0 rows [M, K / 32] (MXFP8,
     K % 512 == 0). The defaults leave the call and its compiled kernel unchanged.
     """
-    check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor.device, "streaming_signal_capacity")
+    check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
     validate_glu_layout(glu_layout)
     if glu_layout != "interleaved_32" and detect_framework(a_tensor) != "torch":
         raise NotImplementedError("gate_then_up GLU currently supports torch inputs only")

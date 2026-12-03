@@ -765,7 +765,7 @@ class GroupedGemmDgluBf16API(APIBase):
             self._record_pointer_stream(b_ptrs, current_stream)
 
         if self.streaming_workspace_bytes is not None:
-            check_streaming_signal_workspace(workspace, self.streaming_workspace_bytes, a_tensor.device, "streaming_signal_capacity")
+            check_streaming_signal_workspace(workspace, self.streaming_workspace_bytes, a_tensor, "streaming_signal_capacity")
         nbytes = self.scratch_workspace_bytes()
         ws_view = Workspace(workspace, nbytes, type(self).__name__, device=self.a_desc.device.index).take(nbytes, "uint8")
         validate_workspace_aliases(

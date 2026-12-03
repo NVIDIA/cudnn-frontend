@@ -1332,7 +1332,7 @@ class GroupedGemmQuantSm100(APIBase):
             holds the claim counter and the N_CHUNK ``signal[]`` (``streaming_output_notify_offsets``); the kernel resets
             ``signal[]`` itself unless ``caller_reset``. Never allocated here.
         """
-        check_streaming_signal_workspace(streaming_signal_workspace, self.streaming_workspace_bytes, a_tensor.device, "streaming_output_notify")
+        check_streaming_signal_workspace(streaming_signal_workspace, self.streaming_workspace_bytes, a_tensor, "streaming_output_notify")
         if (scheduler_counter_tensor is None) != (self.scheduler_counter_desc is None):
             raise ValueError("scheduler_counter_tensor presence must match sample_scheduler_counter at compilation")
         validate_scheduler_counter(scheduler_counter_tensor, a_tensor)
@@ -1651,7 +1651,7 @@ def grouped_gemm_quant_wrapper_sm100(
                 d = result[0]  # d_tensor
     """
     notify_enabled = streaming_output_notify is not None and streaming_output_notify.enabled
-    check_streaming_signal_workspace(streaming_signal_workspace, 0 if notify_enabled else None, a_tensor.device, "streaming_output_notify")
+    check_streaming_signal_workspace(streaming_signal_workspace, 0 if notify_enabled else None, a_tensor, "streaming_output_notify")
     streaming_options = streaming_kernel_options(
         streaming_output_notify=streaming_output_notify if notify_enabled else None,
         use_pdl=use_pdl,

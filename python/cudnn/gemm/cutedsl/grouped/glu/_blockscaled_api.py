@@ -1433,7 +1433,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             holds the claim counter, ``signal[]`` and the scheduler state (``streaming_signal_workspace_offsets``); the
             caller resets it before every call (``reset_streaming_signal_workspace``). Never allocated or reset here.
         """
-        check_streaming_signal_workspace(streaming_signal_workspace, self.streaming_workspace_bytes, a_tensor.device, "streaming_signal_capacity")
+        check_streaming_signal_workspace(streaming_signal_workspace, self.streaming_workspace_bytes, a_tensor, "streaming_signal_capacity")
         if (scheduler_counter_tensor is None) != (self.scheduler_counter_desc is None):
             raise ValueError("scheduler_counter_tensor presence must match sample_scheduler_counter at compilation")
         validate_scheduler_counter(scheduler_counter_tensor, a_tensor)
