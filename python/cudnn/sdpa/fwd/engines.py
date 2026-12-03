@@ -2013,9 +2013,10 @@ def sm90_wide_head_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
     )
 
 
-# The runtime attn_scale (Capabilities.dynamic_scale) on the SM100 half rows the F16 gate measured against the backend on
-# cc 10.0; cc 10.3 is admitted after its own gate.
+# The runtime attn_scale (Capabilities.dynamic_scale) on the SM100 half rows, by the parts where each row ran within 1.05x of
+# the backend on TransformerEngine's THD graphs (or the backend has no plan).
 _RUNTIME_SCALE_CCS_SM100 = frozenset({(10, 0)})
+_RUNTIME_SCALE_CCS_SM100_D512 = frozenset({(10, 0), (10, 3)})
 
 
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> Optional[str]:
@@ -3647,7 +3648,7 @@ def _sm100_d512_specs():
         pack_gqa_partial_d_shapes=None,
         thd_pack_gqa_d_shapes=frozenset(),
     )
-    two_by_two = replace(base, implementation=_D512_TWO_BY_TWO, tile_ms=frozenset({64}), cgas=frozenset({2, 4}), dynamic_scale=_RUNTIME_SCALE_CCS_SM100)
+    two_by_two = replace(base, implementation=_D512_TWO_BY_TWO, tile_ms=frozenset({64}), cgas=frozenset({2, 4}), dynamic_scale=_RUNTIME_SCALE_CCS_SM100_D512)
     return (
         EngineSpec(
             _D512_ROLE_SPLIT,

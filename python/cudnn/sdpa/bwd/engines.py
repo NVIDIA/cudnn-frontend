@@ -1460,9 +1460,9 @@ def _sm100_spec() -> EngineSpec:
 
 
 def _sm100_d512_role_split_spec() -> EngineSpec:
-    # The runtime attn_scale: measured against the backend on cc 10.0 (F16 gate); cc 10.3 after its own gate.
+    # The runtime attn_scale: the backend has no plan for these graphs on cc 10.0 / 10.3.
     return explicit_engine(
-        _sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT), dynamic_scale=frozenset({(10, 0)})
+        _sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT), dynamic_scale=frozenset({(10, 0), (10, 3)})
     )
 
 
