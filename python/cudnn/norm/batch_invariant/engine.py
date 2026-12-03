@@ -6,7 +6,8 @@
 Normalized axes (identified by the scale tensor) may sit at any positions of X, Y and the scale as long as they form a
 contiguous slice in the same element order across all three tensors. Row axes may have arbitrary non-negative strides,
 including multi-axis strided layouts such as 3-D QK-norm sliced from a packed QKV buffer and non-trailing reduction
-layouts, with coalescing collapsing contiguous row axes to the minimum rank.
+layouts, with coalescing collapsing contiguous row axes to the minimum rank; ``INV_VARIANCE`` must be packed in X's
+row order.
 
 A graph built with ``is_override_shape_enabled`` runs any row-axis shapes and strides through execute-time shape
 overrides of X, Y and the inverse RMS; the normalized axes stay as declared. Each execute picks the placement for its
@@ -47,11 +48,8 @@ class _RowLayout:
     dims: tuple[int, ...]
     x_strides: tuple[int, ...]
     y_strides: tuple[int, ...]
-    rstd_strides: tuple[int, ...]
-    rstd_strided: bool
     x_span: int
     y_span: int
-    rstd_span: int
 
 
 @dataclass(frozen=True)
@@ -128,13 +126,11 @@ def _decompose_rows(
     if rows >= 1 << 28:
         return None, f"{NAME}: row count {rows} exceeds the kernel's index range"
     if not active:
-        return _RowLayout(1, 1, (), (hidden,), (hidden,), (1,), False, hidden, hidden, 1), None
+        return _RowLayout(1, 1, (), (hidden,), (hidden,), hidden, hidden), None
 
-    for _, sx, sy, sr in active:
+    for _, sx, sy, _ in active:
         if sx < 0 or sy < 0:
             return None, f"{NAME} requires non-negative row strides, got X {sx} and Y {sy}"
-        if with_rstd and sr < 0:
-            return None, f"{NAME} requires non-negative inverse RMS row strides, got {sr}"
         if sx % vector or sy % vector:
             return None, f"{NAME} requires row strides to be multiples of {vector} elements, got X {sx} and Y {sy}"
 
@@ -145,45 +141,31 @@ def _decompose_rows(
         min_next += (dim - 1) * sy
     y_span = min_next
 
-    if with_rstd:
-        min_next = 1
-        for sr, dim in sorted((sr, dim) for dim, _, _, sr in active):
-            if sr < min_next:
-                return None, f"{NAME}: inverse RMS row stride {sr} must not overlap the {min_next}-element span"
-            min_next += (dim - 1) * sr
-        rstd_span = min_next
-    else:
-        rstd_span = 1
-
     x_span = hidden + sum((dim - 1) * sx for dim, sx, _, _ in active)
-    if max(x_span, y_span, rstd_span) >= 1 << 60:
+    if max(x_span, y_span) >= 1 << 60:
         return None, f"{NAME}: addressed span exceeds the kernel's index range"
 
-    active.sort(key=lambda item: (item[1] == 0, item[1], item[2], item[3]))
-    coalesced = [active[0]]
-    for dim, sx, sy, sr in active[1:]:
-        d_in, sx_in, sy_in, sr_in = coalesced[-1]
-        if sx == sx_in * d_in and sy == sy_in * d_in and (not with_rstd or sr == sr_in * d_in):
-            coalesced[-1] = (d_in * dim, sx_in, sy_in, sr_in)
-        else:
-            coalesced.append((dim, sx, sy, sr))
-
-    row_rank = len(coalesced)
-    dims = tuple(dim for dim, *_ in coalesced[:-1])
-    x_s = tuple(sx for _, sx, _, _ in coalesced)
-    y_s = tuple(sy for _, _, sy, _ in coalesced)
-    r_s = tuple(sr for _, _, _, sr in coalesced) if with_rstd else (1,) * row_rank
-
-    rstd_strided = False
+    active.sort(key=lambda item: (item[1] == 0, item[1], item[2]))
     if with_rstd:
         expect = 1
-        for dim, _, _, sr in coalesced:
+        for dim, _, _, sr in active:
             if sr != expect:
-                rstd_strided = True
-                break
+                return None, f"{NAME} requires the inverse RMS to be packed in X's row order"
             expect *= dim
 
-    return _RowLayout(rows, row_rank, dims, x_s, y_s, r_s, rstd_strided, x_span, y_span, rstd_span), None
+    coalesced = [(active[0][0], active[0][1], active[0][2])]
+    for dim, sx, sy, _ in active[1:]:
+        d_in, sx_in, sy_in = coalesced[-1]
+        if sx == sx_in * d_in and sy == sy_in * d_in:
+            coalesced[-1] = (d_in * dim, sx_in, sy_in)
+        else:
+            coalesced.append((dim, sx, sy))
+
+    row_rank = len(coalesced)
+    dims = tuple(dim for dim, _, _ in coalesced[:-1])
+    x_s = tuple(sx for _, sx, _ in coalesced)
+    y_s = tuple(sy for _, _, sy in coalesced)
+    return _RowLayout(rows, row_rank, dims, x_s, y_s, x_span, y_span), None
 
 
 def _match(graph) -> _RmsNorm:
@@ -296,44 +278,22 @@ def _require_dense(tensor, what: str) -> None:
         raise NotImplementedError(f"{NAME} does not support storage reordering on {what}")
 
 
-def _check_device_buffer(native, index: int, uid: int, nbytes: int, align: int, expected_dtype, device: int, graph_described) -> int:
-    ptr = native.pointer(index)
-    if not ptr or ptr % align:
-        raise ValueError(f"{NAME}: tensor UID {uid} requires a non-null {align}-byte aligned pointer")
-    observed = native.observed_bytes(index)
-    if 0 <= observed < nbytes:
-        raise ValueError(f"{NAME}: tensor UID {uid} requires {nbytes} bytes, got {observed}")
-    kind, ordinal = native.observed_device(index)
-    if kind >= 0 and (kind != 2 or ordinal != device):
-        raise ValueError(f"{NAME}: tensor UID {uid} must be on CUDA device {device}")
-    if (not graph_described or index not in graph_described) and native.dtype(index) != expected_dtype:
-        raise ValueError(f"{NAME}: tensor UID {uid} must match its declared dtype")
-    return ptr
-
-
 @dataclass(frozen=True)
 class _Launch:
     """Resolved launch parameters for one decomposed row layout: cached so repeated overrides skip scheduling."""
 
     compiled: object
-    entry: object
     grid: int
     rows: int
     row_rank: int
-    rstd_strided: bool
     dims: tuple[int, ...]
     x_strides: tuple[int, ...]
     y_strides: tuple[int, ...]
-    rstd_strides: tuple[int, ...]
     x_ld: int
     y_ld: int
-    rstd_ld: int
     x_bytes: int
     y_bytes: int
     rstd_bytes: int
-    x_align: int
-    w_align: int
-    y_align: int
 
 
 class _BatchInvariantRmsNormPlan(CompiledPlan):
@@ -343,7 +303,7 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
     MAX_LAUNCHES = 4096
 
     def __init__(self, op: _RmsNorm, kernels, overrides: bool, device: int, part: Part, sm_count: int, max_row_rank: int):
-        """``kernels`` maps ``(placement, row_rank, rstd_strided)`` to compiled kernels; ``overrides`` admits shape
+        """``kernels`` maps ``(placement, row_rank)`` to compiled kernels; ``overrides`` admits shape
         overrides. ``part`` and ``sm_count`` are those the placements were chosen for: every row count is scheduled on
         them, so the plan never asks the device again and never picks a placement it did not compile."""
         self.op = op
@@ -355,17 +315,7 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         self.sm_count = sm_count
         self.max_row_rank = max_row_rank
         self.w_bytes = ELEMENT_BYTES[op.w_dtype] * op.hidden
-        self._x_uid = op.x.uid
-        self._w_uid = op.scale.uid
-        self._y_uid = op.y.uid
-        self._r_uid = op.rstd.uid if op.rstd is not None else None
-        self._e_uid = op.eps.uid
-        self._x_dtype = _dlpack_code_bits(op.x.get_data_type())
-        self._w_dtype = _dlpack_code_bits(op.scale.get_data_type())
-        self._y_dtype = _dlpack_code_bits(op.y.get_data_type())
-        self._r_dtype = _dlpack_code_bits(op.rstd.get_data_type()) if op.rstd is not None else None
-        self._eps_dtype = _dlpack_code_bits(op.eps.get_data_type())
-        self._slots = None
+        self._dtypes = {t.uid: _dlpack_code_bits(t.get_data_type()) for t in (op.x, op.scale, op.eps, op.y, op.rstd) if t is not None}
         self._launches = {}
         self.declared = self._make_launch(op.layout)
 
@@ -374,90 +324,68 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
 
         schedule = schedule_for(self.cls, layout.rows, self.part, self.sm_count)
         compiled_rank = 1 if layout.row_rank == 1 else self.max_row_rank
-        compiled = self.kernels[(schedule.knobs, compiled_rank, layout.rstd_strided)]
-        config = compiled.config
+        compiled = self.kernels[(schedule.knobs, compiled_rank)]
         if compiled_rank == 1:
             dims = ()
             x_strides = layout.x_strides
             y_strides = layout.y_strides
-            rstd_strides = layout.rstd_strides
             x_ld = x_strides[0]
             y_ld = y_strides[0]
-            rstd_ld = rstd_strides[0]
         else:
             pad = compiled_rank - layout.row_rank
             if pad > 0:
                 dims = layout.dims + (1,) * pad
                 x_strides = layout.x_strides[:-1] + (0,) * pad + (layout.x_strides[-1],)
                 y_strides = layout.y_strides[:-1] + (0,) * pad + (layout.y_strides[-1],)
-                rstd_strides = layout.rstd_strides[:-1] + (0,) * pad + (layout.rstd_strides[-1],)
             else:
                 dims = layout.dims
                 x_strides = layout.x_strides
                 y_strides = layout.y_strides
-                rstd_strides = layout.rstd_strides
             x_ld = 0
             y_ld = 0
-            rstd_ld = 1
         return _Launch(
             compiled,
-            compiled.entry,
             schedule.grid,
             layout.rows,
             compiled_rank,
-            layout.rstd_strided,
             dims,
             x_strides,
             y_strides,
-            rstd_strides,
             x_ld,
             y_ld,
-            rstd_ld,
             ELEMENT_BYTES[self.op.in_dtype] * layout.x_span,
             ELEMENT_BYTES[self.op.out_dtype] * layout.y_span,
-            4 * layout.rstd_span,
-            config.x_align,
-            config.w_align,
-            config.y_align,
+            4 * layout.rows,
         )
 
-    def _resolve_slots(self, uids):
-        index_of = {uid: idx for idx, uid in enumerate(uids)}
-        slots = (
-            uids,
-            index_of[self._x_uid],
-            index_of[self._w_uid],
-            index_of[self._y_uid],
-            index_of[self._r_uid] if self._r_uid is not None else -1,
-            index_of[self._e_uid],
-        )
-        self._slots = slots
-        return slots
-
-    def _resolve_override(self, native, overridden, xi: int, wi: int, yi: int, ri: int, ei: int) -> _Launch:
+    def _resolve_override(self, pack) -> _Launch:
         if not self.overrides:
             raise ValueError(f"{NAME}: shape overrides require a graph built with is_override_shape_enabled=True")
-        if wi in overridden:
-            raise ValueError(f"{NAME}: the scale takes no shape override")
-        if ei in overridden:
-            raise ValueError(f"{NAME}: the epsilon takes no shape override")
         op = self.op
+        overridden = pack.overridden
+        for tensor, what in ((op.scale, "scale"), (op.eps, "epsilon")):
+            if pack.index_of(tensor) in overridden:
+                raise ValueError(f"{NAME}: the {what} takes no shape override")
+        xi = pack.index_of(op.x)
         if xi in overridden:
-            x_shape = tuple(native.shape(xi))
-            x_stride = tuple(native.stride(xi))
+            x_shape = tuple(pack.native.shape(xi))
+            x_stride = tuple(pack.native.stride(xi))
         else:
             x_shape = op.x_dims
             x_stride = op.x_strides
+        yi = pack.index_of(op.y)
         if yi in overridden:
-            y_shape = tuple(native.shape(yi))
-            y_stride = tuple(native.stride(yi))
+            y_shape = tuple(pack.native.shape(yi))
+            y_stride = tuple(pack.native.stride(yi))
         else:
             y_shape = op.x_dims
             y_stride = op.y_strides
-        if ri >= 0:
+        with_rstd = op.rstd is not None
+        if with_rstd:
+            ri = pack.index_of(op.rstd)
             if ri in overridden:
-                r_shape = tuple(native.shape(ri))
-                r_stride = tuple(native.stride(ri))
+                r_shape = tuple(pack.native.shape(ri))
+                r_stride = tuple(pack.native.stride(ri))
             else:
                 r_shape = op.rstd_dims
                 r_stride = op.rstd_strides
@@ -484,12 +412,12 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             raise ValueError(f"{exc}; an override may change only the row axes") from None
         if x_order != op.norm_order or y_order != op.norm_order or x_hidden != op.hidden or y_hidden != op.hidden:
             raise ValueError(f"{NAME}: normalized axis order changed; an override may change only the row axes")
-        if ri >= 0:
+        if with_rstd:
             expected_r_shape = tuple(1 if i in op.norm_axes_set else x_shape[i] for i in range(op.rank))
             if r_shape != expected_r_shape or len(r_stride) != op.rank:
                 raise ValueError(f"{NAME}: the inverse RMS must match the row axes of X, expected {list(expected_r_shape)}, got {list(r_shape)}")
 
-        layout, reason = _decompose_rows(op.row_axes, x_shape, x_stride, y_stride, r_stride, op.hidden, op.vector, ri >= 0)
+        layout, reason = _decompose_rows(op.row_axes, x_shape, x_stride, y_stride, r_stride, op.hidden, op.vector, with_rstd)
         if reason:
             raise ValueError(reason)
         launch = self._make_launch(layout)
@@ -501,65 +429,55 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
     def get_workspace_size(self) -> int:
         return 0
 
+    def _device_buffer(self, pack, tensor, nbytes, align):
+        index = pack.index_of(tensor)
+        ptr = pack.native.pointer(index)
+        if not ptr or ptr % align:
+            raise ValueError(f"{NAME}: tensor UID {tensor.uid} requires a non-null {align}-byte aligned pointer")
+        observed = pack.observed_bytes(index)
+        if 0 <= observed < nbytes:
+            raise ValueError(f"{NAME}: tensor UID {tensor.uid} requires {nbytes} bytes, got {observed}")
+        kind, ordinal = pack.observed_device(index)
+        if kind >= 0 and (kind != 2 or ordinal != self.device):
+            raise ValueError(f"{NAME}: tensor UID {tensor.uid} must be on CUDA device {self.device}")
+        if index not in pack.graph_described and pack.native.dtype(index) != self._dtypes[tensor.uid]:
+            raise ValueError(f"{NAME}: tensor UID {tensor.uid} must match its declared dtype")
+        return ptr, ptr + nbytes
+
+    def _epsilon(self, pack) -> float:
+        index = pack.index_of(self.op.eps)
+        ptr = pack.native.pointer(index)
+        kind, _ = pack.observed_device(index)
+        wrong_dtype = index not in pack.graph_described and pack.native.dtype(index) != self._dtypes[self.op.eps.uid]
+        if not ptr or kind not in (-1, 1) or 0 <= pack.observed_bytes(index) < 4 or wrong_dtype:
+            raise ValueError(f"{NAME}: epsilon must be a host FP32 scalar")
+        return ctypes.c_float.from_address(ptr).value
+
     def execute(self, graph, pack, ctx):
         if ctx.context is not None:
             raise ValueError(f"{NAME} takes no context")
-        device = self.device
-        if pack.device != device:
-            raise ValueError(f"{NAME}: plan was built for device {device}, attempted execute on device {pack.device}")
-        uids = pack.uids
-        slots = self._slots
-        if slots is None or slots[0] is not uids:
-            slots = self._resolve_slots(uids)
-        _, xi, wi, yi, ri, ei = slots
-
-        native = pack.native
-        overridden = pack.overridden
-        launch = self._resolve_override(native, overridden, xi, wi, yi, ri, ei) if overridden else self.declared
-
-        graph_described = pack.graph_described
-        x_ptr = _check_device_buffer(native, xi, self._x_uid, launch.x_bytes, launch.x_align, self._x_dtype, device, graph_described)
-        w_ptr = _check_device_buffer(native, wi, self._w_uid, self.w_bytes, launch.w_align, self._w_dtype, device, graph_described)
-        y_ptr = _check_device_buffer(native, yi, self._y_uid, launch.y_bytes, launch.y_align, self._y_dtype, device, graph_described)
-
-        x_hi = x_ptr + launch.x_bytes
-        w_hi = w_ptr + self.w_bytes
-        y_hi = y_ptr + launch.y_bytes
-        if (y_ptr < x_hi and x_ptr < y_hi) or (y_ptr < w_hi and w_ptr < y_hi):
-            raise ValueError(f"{NAME}: outputs must be disjoint from each other and from the inputs")
-        if ri >= 0:
-            r_ptr = _check_device_buffer(native, ri, self._r_uid, launch.rstd_bytes, 4, self._r_dtype, device, graph_described)
-            r_hi = r_ptr + launch.rstd_bytes
-            if (r_ptr < x_hi and x_ptr < r_hi) or (r_ptr < w_hi and w_ptr < r_hi) or (r_ptr < y_hi and y_ptr < r_hi):
+        if pack.device != self.device:
+            raise ValueError(f"{NAME}: plan was built for device {self.device}, attempted execute on device {pack.device}")
+        launch = self._resolve_override(pack) if pack.overridden else self.declared
+        config = launch.compiled.config
+        x = self._device_buffer(pack, self.op.x, launch.x_bytes, config.x_align)
+        w = self._device_buffer(pack, self.op.scale, self.w_bytes, config.w_align)
+        y = self._device_buffer(pack, self.op.y, launch.y_bytes, config.y_align)
+        writes = [y]
+        rstd = None
+        if self.op.rstd is not None:
+            rstd = self._device_buffer(pack, self.op.rstd, launch.rstd_bytes, 4)
+            writes.append(rstd)
+        for i, (lo, hi) in enumerate(writes):
+            if any(lo < end and begin < hi for begin, end in [x, w] + writes[:i]):
                 raise ValueError(f"{NAME}: outputs must be disjoint from each other and from the inputs")
-        else:
-            r_ptr = 0
-
-        e_ptr = native.pointer(ei)
-        e_kind, _ = native.observed_device(ei)
-        wrong_dtype = (not graph_described or ei not in graph_described) and native.dtype(ei) != self._eps_dtype
-        if not e_ptr or e_kind not in (-1, 1) or 0 <= native.observed_bytes(ei) < 4 or wrong_dtype:
-            raise ValueError(f"{NAME}: epsilon must be a host FP32 scalar")
-        eps = ctypes.c_float.from_address(e_ptr).value
-
         stream = require_stream(ctx.stream, NAME)
-        entry = launch.entry
+        r_ptr = rstd[0] if rstd else 0
         if launch.row_rank == 1:
-            if entry is not None:
-                if launch.rstd_strided:
-                    entry(x_ptr, w_ptr, y_ptr, r_ptr, launch.rows, launch.x_ld, launch.y_ld, launch.rstd_ld, eps, launch.grid, stream)
-                else:
-                    entry(x_ptr, w_ptr, y_ptr, r_ptr, launch.rows, launch.x_ld, launch.y_ld, eps, launch.grid, stream)
-            else:
-                launch.compiled.execute(x_ptr, w_ptr, y_ptr, r_ptr, launch.rows, launch.x_ld, launch.y_ld, eps, launch.grid, stream, launch.rstd_ld)
-        elif entry is not None:
-            if launch.rstd_strided:
-                entry(x_ptr, w_ptr, y_ptr, r_ptr, launch.rows, launch.dims, launch.x_strides, launch.y_strides, launch.rstd_strides, eps, launch.grid, stream)
-            else:
-                entry(x_ptr, w_ptr, y_ptr, r_ptr, launch.rows, launch.dims, launch.x_strides, launch.y_strides, eps, launch.grid, stream)
+            launch.compiled.execute(x[0], w[0], y[0], r_ptr, launch.rows, launch.x_ld, launch.y_ld, self._epsilon(pack), launch.grid, stream)
         else:
             launch.compiled.execute_nd(
-                x_ptr, w_ptr, y_ptr, r_ptr, launch.rows, launch.dims, launch.x_strides, launch.y_strides, eps, launch.grid, stream, launch.rstd_strides
+                x[0], w[0], y[0], r_ptr, launch.rows, launch.dims, launch.x_strides, launch.y_strides, self._epsilon(pack), launch.grid, stream
             )
 
 
@@ -604,12 +522,9 @@ class BatchInvariantRmsNormEngine(BaseEngine):
         if overrides:
             max_row_rank = max(1, len(op.row_axes))
             ranks = (1,) if max_row_rank == 1 else (1, max_row_rank)
-            rstd_modes = (False, True) if with_rstd else (False,)
-            specs = {(k, rr, rs) for k in reachable(cls, part, sm_count) for rr in ranks for rs in rstd_modes}
+            specs = {(k, rr) for k in reachable(cls, part, sm_count) for rr in ranks}
         else:
             max_row_rank = op.layout.row_rank
-            specs = {(schedule.knobs, op.layout.row_rank, op.layout.rstd_strided)}
-        kernels = {
-            (k, rr, rs): compile_config(make_config(cls, k, op.w_dtype, op.out_dtype, with_rstd, row_rank=rr, rstd_strided=rs), device) for k, rr, rs in specs
-        }
+            specs = {(schedule.knobs, op.layout.row_rank)}
+        kernels = {(k, rr): compile_config(make_config(cls, k, op.w_dtype, op.out_dtype, with_rstd, row_rank=rr), device) for k, rr in specs}
         return _BatchInvariantRmsNormPlan(op, kernels, overrides, device, part, sm_count, max_row_rank)

@@ -404,7 +404,7 @@ def test_qknorm_3d_is_batch_invariant_and_sync_free(bi_device):
     "case, x_strides, y_strides, rstd_strides",
     [
         ("packed-outer-inferred", [1920, 640, 320, 1, 64], None, None),
-        ("strided-outer-and-rstd", [2560, 832, 384, 1, 64], [2560, 832, 384, 1, 64], [120, 40, 16, 1, 2]),
+        ("strided-outer", [2560, 832, 384, 1, 64], [2560, 832, 384, 1, 64], None),
     ],
 )
 def test_5d_non_trailing_contiguous_reduction(bi_device, case, x_strides, y_strides, rstd_strides, training):
@@ -423,12 +423,12 @@ def test_5d_non_trailing_contiguous_reduction(bi_device, case, x_strides, y_stri
 
 
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-def test_permuted_row_strides_and_strided_rstd(bi_device, training):
-    """Transposed row axes with differing X/Y/rstd stride orders exercise strided ``rstd`` in ND mode."""
+def test_permuted_row_strides(bi_device, training):
+    """Transposed row axes with differing X/Y stride orders and packed ``rstd`` in X's row order."""
     hidden = 64
     x = _strided((4, 5, hidden), (hidden, 4 * hidden, 1), torch.bfloat16, bi_device, 131)
     scale = weight(hidden, torch.bfloat16, 132, bi_device).view(1, 1, hidden)
-    graph, ports, eps_cpu = _nd_graph(x, scale, training=training, y_strides=(5 * hidden, hidden, 1), rstd_strides=(5, 1, 1))
+    graph, ports, eps_cpu = _nd_graph(x, scale, training=training, y_strides=(5 * hidden, hidden, 1), rstd_strides=None)
     assert graph.selected_engine.name == "batch_invariant_rmsnorm"
     got = _run_nd(graph, ports, eps_cpu, x, scale)
     y_ref, rstd_ref = _exact_nd(x, scale, norm_axes=(2,))
@@ -436,8 +436,8 @@ def test_permuted_row_strides_and_strided_rstd(bi_device, training):
     assert_bitwise({k: v.contiguous() for k, v in got.items()}, expected, "permuted row strides")
 
 
-def test_broadcast_x_and_strided_rstd_rank1_and_lower_rank_scale(bi_device):
-    """Exercises 0-stride read-only X broadcast, 1-D strided ``inv_var``, and scale with rank < X rank."""
+def test_broadcast_x_and_lower_rank_scale(bi_device):
+    """Exercises 0-stride read-only X broadcast and scale with rank < X rank."""
     hidden = 64
     # 0-stride broadcast on X axis 0 with non-overlapping packed Y and rstd.
     x_bcast = _strided((3, 4, hidden), (0, hidden, 1), torch.bfloat16, bi_device, 141)
@@ -446,13 +446,6 @@ def test_broadcast_x_and_strided_rstd_rank1_and_lower_rank_scale(bi_device):
     got = _run_nd(graph, ports, eps_cpu, x_bcast, w.view(1, 1, hidden))
     y_ref, rstd_ref = _exact_nd(x_bcast, w.view(1, 1, hidden), norm_axes=(2,))
     assert_bitwise({k: v.contiguous() for k, v in got.items()}, {"y": y_ref, "rstd": rstd_ref}, "0-stride X broadcast")
-
-    # row_rank == 1 with strided inv_var (exercises _launch_rstd_strided).
-    x_2d = adversarial(16, hidden, torch.bfloat16, 143, bi_device)
-    graph_r1, ports_r1, eps_r1 = _nd_graph(x_2d, w.view(1, hidden), training=True, y_strides=(hidden, 1), rstd_strides=(2, 1))
-    got_r1 = _run_nd(graph_r1, ports_r1, eps_r1, x_2d, w.view(1, hidden))
-    y_r1, r_r1 = exact(x_2d, w)
-    assert_bitwise({k: v.contiguous() for k, v in got_r1.items()}, {"y": y_r1, "rstd": r_r1}, "rank-1 strided rstd")
 
     # Lower-rank scale (1-D scale on 3-D QK-norm input).
     qkv = adversarial(6 * 10, hidden, torch.bfloat16, 144, bi_device).view(6, 10, hidden)
@@ -483,7 +476,7 @@ def test_multi_axis_contiguous_reduction(bi_device, case, norm_strides, norm_axe
 
 
 def test_rejected_nd_axis_order_and_rstd_layouts(bi_device):
-    """Engine declines mismatched norm axis order between X and scale, and overlapping or negative rstd strides."""
+    """Engine declines mismatched norm axis order and non-packed, misordered, or negative rstd strides."""
     # X norm axes (2, 3) have stride (16, 1) while scale has (1, 8).
     x = _strided((4, 2, 8, 16), (256, 128, 16, 1), torch.bfloat16, bi_device, 161)
     bad_scale = _strided((1, 1, 8, 16), (128, 128, 1, 8), torch.bfloat16, bi_device, 162)
@@ -493,8 +486,20 @@ def test_rejected_nd_axis_order_and_rstd_layouts(bi_device):
     # Overlapping rstd strides.
     x3 = _strided((4, 8, 64), (512, 64, 1), torch.bfloat16, bi_device, 163)
     w = weight(64, torch.bfloat16, 164, bi_device).view(1, 1, 64)
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="must not overlap"):
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="packed"):
         _nd_graph(x3, w, training=True, rstd_strides=(4, 1, 1))
+
+    # Padded (strided) 3-D and 2-D rstd strides.
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="packed"):
+        _nd_graph(x3, w, training=True, rstd_strides=(16, 2, 1))
+    x2 = adversarial(16, 64, torch.bfloat16, 165, bi_device)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="packed"):
+        _nd_graph(x2, w.view(1, 64), training=True, rstd_strides=(2, 1))
+
+    # Packed rstd in the wrong row order relative to transposed X.
+    x_trans = _strided((4, 5, 64), (64, 256, 1), torch.bfloat16, bi_device, 166)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="packed"):
+        _nd_graph(x_trans, w, training=True, y_strides=(320, 64, 1), rstd_strides=(5, 1, 1))
 
     # Negative rstd stride.
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
@@ -505,13 +510,13 @@ def test_rejected_nd_axis_order_and_rstd_layouts(bi_device):
     yt.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_stride([512, 64, 1])
     inv.set_output(True).set_data_type(cudnn.data_type.FLOAT).set_dim([4, 8, 1]).set_stride([-8, 1, 1])
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="non-negative"):
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="packed"):
         graph.build([cudnn.heur_mode.A])
 
 
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
 def test_qknorm_3d_overrides_and_rank_padding(bi_device, training):
-    """One override-enabled QK-norm graph serves varying (T, H) and packed/strided rstd; a 4-D graph serves padded rank 2."""
+    """One override-enabled QK-norm graph serves varying (T, H) with packed rstd; a 4-D graph serves padded rank 2."""
     hidden, t_max, h_q, h_qkv = 128, 32, 8, 12
     qkv = adversarial(t_max * h_qkv, hidden, torch.bfloat16, 171, bi_device).view(t_max, h_qkv, hidden)
     scale = weight(hidden, torch.bfloat16, 172, bi_device).view(1, 1, hidden)
@@ -522,7 +527,7 @@ def test_qknorm_3d_overrides_and_rank_padding(bi_device, training):
         (1, h_q, (h_q, 1, 1)),
         (13, 1, (1, 1, 1)),
         (13, 4, (4, 1, 1)),
-        (t_max, h_q, (2 * h_q, 2, 1)),
+        (t_max, h_q, (h_q, 1, 1)),
     ]:
         q_sub = qkv[:t_cur, :h_cur, :]
         override = dict(y_shape=(t_cur, h_cur, hidden), y_stride=(h_cur * hidden, hidden, 1), r_shape=(t_cur, h_cur, 1), r_stride=rstd_stride)
@@ -563,6 +568,16 @@ def test_qknorm_3d_overrides_and_rank_padding(bi_device, training):
             scale,
             override=dict(y_shape=(2, h_q, hidden), y_stride=(hidden, hidden, 1), r_shape=(2, h_q, 1), r_stride=(h_q, 1, 1)),
         )
+    if training:
+        with pytest.raises(ValueError, match="packed"):
+            _run_nd(
+                graph,
+                ports,
+                eps_cpu,
+                qkv[:2, :h_q, :],
+                scale,
+                override=dict(y_shape=(2, h_q, hidden), y_stride=(h_q * hidden, hidden, 1), r_shape=(2, h_q, 1), r_stride=(2 * h_q, 2, 1)),
+            )
 
     # 4-D graph (max_row_rank=3) overridden to coalesced row_rank=2 (exercises rank padding in _make_launch).
     if not training:
@@ -575,19 +590,19 @@ def test_qknorm_3d_overrides_and_rank_padding(bi_device, training):
         assert_bitwise({"y": got4["y"].contiguous()}, {"y": y4_ref}, "4-D override padded from rank 2 to 3")
 
 
-def test_nd_strided_rstd_disk_cache_reload(bi_device):
-    """Clearing the in-process memo reloads an ND strided-rstd kernel from the persistent disk cache."""
+def test_nd_disk_cache_reload(bi_device):
+    """Clearing the in-process memo reloads an ND kernel from the persistent disk cache."""
     from cudnn.frost import compiled_cache
 
     hidden = 64
     x = _strided((4, 5, hidden), (hidden, 4 * hidden, 1), torch.bfloat16, bi_device, 181)
     scale = weight(hidden, torch.bfloat16, 182, bi_device).view(1, 1, hidden)
-    g1, p1, eps1 = _nd_graph(x, scale, training=True, y_strides=(5 * hidden, hidden, 1), rstd_strides=(5, 1, 1))
+    g1, p1, eps1 = _nd_graph(x, scale, training=True, y_strides=(5 * hidden, hidden, 1), rstd_strides=None)
     ref = _run_nd(g1, p1, eps1, x, scale)
 
     compiled_cache.clear_memo()
     before = compiled_cache.stats()
-    g2, p2, eps2 = _nd_graph(x, scale, training=True, y_strides=(5 * hidden, hidden, 1), rstd_strides=(5, 1, 1))
+    g2, p2, eps2 = _nd_graph(x, scale, training=True, y_strides=(5 * hidden, hidden, 1), rstd_strides=None)
     after = compiled_cache.stats()
     assert after["hits"] > before["hits"]
     assert after["misses"] == before["misses"]

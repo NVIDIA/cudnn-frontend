@@ -150,11 +150,11 @@ Additional coverage in [test_bi_rmsnorm_strided.py](../norm/batch_invariant/test
   reproducible across replays, batch-invariant under token reordering, duplication, truncation and neighbour changes,
   and sync-free during execution.
 - 5-D non-trailing contiguous-reduction layouts (`(d1, d2, d3, d4_red, d5)` with contiguous `d4_red`) covering both
-  coalesced (`row_rank=1`) and multi-stride (`row_rank>1`) row layouts with packed or strided `INV_VARIANCE`.
+  coalesced (`row_rank=1`) and multi-stride (`row_rank>1`) row layouts with packed `INV_VARIANCE` in X's row order.
 - Permuted row strides, broadcast X row axes, shorter-rank `scale` tensors (left-padded with leading 1s), multi-axis
   contiguous reductions, and execute-time shape/stride overrides with rank padding and row-rank transitions.
-- Rejection of mismatched normalized-axis order across X/Y/`scale`, negative or overlapping `INV_VARIANCE` strides,
-  and disk-cache reload of ND and strided-`INV_VARIANCE` kernels.
+- Rejection of mismatched normalized-axis order across X/Y/`scale`, non-packed, misordered, or negative `INV_VARIANCE`
+  strides, and disk-cache reload of ND kernels.
 
 Run from `test/python`:
 

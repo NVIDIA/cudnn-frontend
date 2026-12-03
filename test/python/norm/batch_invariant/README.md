@@ -28,13 +28,13 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
     inputs, kernel row strides, and known output bytes at 4096 and 131072 elements.
 - [Strided rows](test_bi_rmsnorm_strided.py) covers graphs over single-stride slices, 3-D QK-norm views sliced from
   packed QKV buffers, 5-D non-trailing contiguous-reduction layouts, permuted row strides, broadcast X rows,
-  multi-axis contiguous reductions, shorter-rank scales, and packed or strided `INV_VARIANCE` outputs (in BF16, FP16
-  and FP32): byte comparisons against the exact model and against the same rows packed, replays, batch invariance
+  multi-axis contiguous reductions, shorter-rank scales, and packed `INV_VARIANCE` outputs in X's row order (in BF16,
+  FP16 and FP32): byte comparisons against the exact model and against the same rows packed, replays, batch invariance
   (reordered, duplicated and truncated rows, and changed neighbours) with sync-free execution, row shapes and strides
   run through overrides (including rank padding and row-rank transitions), rejected layouts (negative strides,
-  overlapping Y/`INV_VARIANCE`, mismatched normalized-axis order, ragged/reordered/pass-by-value `INV_VARIANCE`),
+  overlapping Y, non-packed or misordered `INV_VARIANCE`, mismatched normalized-axis order, ragged/reordered/pass-by-value `INV_VARIANCE`),
   output dims and strides inferred from X (also after X is resized), a layout that stays immutable when a built graph
   is validated again, the note requested after `validate()`, `key()` on rows the backend cannot lay out, and disk-cache
-  reload of ND and strided-`INV_VARIANCE` compiled kernels.
+  reload of ND compiled kernels.
 
 The [goldens](goldens/) are grouped by the test runtime hash. Each JSON file records its GPU and software versions.
