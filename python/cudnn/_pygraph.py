@@ -3746,6 +3746,10 @@ def _norm_stats_like(first_axis):  # the C++ node's rule: input dims, 1 wherever
             return None
         if not s:  # no scale (rmsnorm, #188): every axis after the batch axis is normalized
             return [x if i == 0 else 1 for i, x in enumerate(d)]
+        if len(s) > len(d):
+            return None
+        if len(s) < len(d):
+            s = [1] * (len(d) - len(s)) + list(s)
         return [1 if i >= first_axis and s[i] != 1 else x for i, x in enumerate(d)]
 
     return infer

@@ -27,17 +27,17 @@ def validate_graph(graph) -> bool:
 
 
 def _validate_batch_invariant_rmsnorm(graph) -> bool:
-    """An RMSNorm forward that requests the ``BATCH_INVARIANT`` note, with a scale over trailing normalized axes and a
-    phase the C++ node accepts. Extended affine graphs follow their own rule alone."""
+    """An RMSNorm forward that requests the ``BATCH_INVARIANT`` note, with a scale identifying normalized axes of X and
+    a phase the C++ node accepts. Extended affine graphs follow their own rule alone."""
     if not graph._requires_batch_invariant:
         return False
     from .norm.config_sm100 import NormVariant
-    from .norm.graph_analyzer import _norm_node, analyze, rowwise_axes_mismatch
+    from .norm.graph_analyzer import _norm_node, analyze, arbitrary_axes_mismatch
 
     facts = analyze(graph)
     if facts is None or facts.invalid or facts.extended_affine:
         return False
-    if facts.variant != NormVariant.RMS_NORM or facts.phase != "fprop" or facts.scale_t is None or rowwise_axes_mismatch(facts) is not None:
+    if facts.variant != NormVariant.RMS_NORM or facts.phase != "fprop" or facts.scale_t is None or arbitrary_axes_mismatch(facts) is not None:
         return False
     phase = _norm_node(graph).params.get("norm_forward_phase")
     return getattr(phase, "name", None) in ("TRAINING", "INFERENCE")

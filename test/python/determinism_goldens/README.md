@@ -136,6 +136,33 @@ Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21
 rejected). On SM100 the 9 replay and int32 equality cases pass (independent review run, same kernels and tests). On
 Rubin (SM107) the file passes. SM100 dtype rejections are unverified.
 
+### Batch-invariant RMSNorm arbitrary contiguous-reduction & multi-stride layouts (2026-12-03)
+
+All 145 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) (5 deselected L1 cases)
+passed on SM100 (`NVIDIA Graphics Device`, 148 SMs, driver 590.47) with strict golden comparison, using cuDNN 9.28.1,
+CuTe DSL 4.8.1, PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3. SM103 and SM107 hardware execution is unverified for
+the new multi-stride and arbitrary-axis cases.
+
+Additional coverage in [test_bi_rmsnorm_strided.py](../norm/batch_invariant/test_bi_rmsnorm_strided.py) (50 passed):
+
+- 3-D QK-norm views sliced from packed QKV buffers (`[T, H, D]`, `stride=[(H_q + 2*H_kv)*D, D, 1]`) across BF16, FP16
+  and FP32 with packed or strided Y, for inference and training: byte-identical to the exact CPU model and packed rows,
+  reproducible across replays, batch-invariant under token reordering, duplication, truncation and neighbour changes,
+  and sync-free during execution.
+- 5-D non-trailing contiguous-reduction layouts (`(d1, d2, d3, d4_red, d5)` with contiguous `d4_red`) covering both
+  coalesced (`row_rank=1`) and multi-stride (`row_rank>1`) row layouts with packed `INV_VARIANCE` in X's row order.
+- Permuted row strides, broadcast X row axes, shorter-rank `scale` tensors (left-padded with leading 1s), multi-axis
+  contiguous reductions, and execute-time shape/stride overrides with rank padding and row-rank transitions.
+- Rejection of mismatched normalized-axis order across X/Y/`scale`, non-packed, misordered, or negative `INV_VARIANCE`
+  strides, and disk-cache reload of ND kernels.
+
+Run from `test/python`:
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invariant/goldens" \
+    python -m pytest -n0 -q -rs norm/batch_invariant/
+```
+
 ### Batch-invariant RMSNorm forward (2026-12-02)
 
 All 121 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
