@@ -11,6 +11,7 @@ each output tile is computed by one CTA (pair) over its expert's whole token ran
 
 import glob
 import os
+import pathlib
 import re
 
 import pytest
@@ -253,7 +254,7 @@ def _ptx(kernel, problem, dump_dir, *extra):
     cute.compile(kernel, *args, 1, make_fake_stream(use_tvm_ffi_env_stream=False), *extra, options=f"--enable-tvm-ffi --keep-ptx --dump-dir {dump_dir}")
     paths = sorted(glob.glob(os.path.join(dump_dir, "*.ptx")))
     assert paths, f"no PTX in {dump_dir}"
-    text = "".join(open(path).read() for path in paths)
+    text = "".join(pathlib.Path(path).read_text() for path in paths)
     # Drop comments and debug lines, and symbol names, which may carry per-compile suffixes.
     lines = [line.split("//")[0].strip() for line in text.splitlines()]
     return [re.sub(r"[\w$]*(?:kernel|cutlass)[\w$]*", "SYM", line) for line in lines if line and not line.startswith((".loc", ".file"))]
