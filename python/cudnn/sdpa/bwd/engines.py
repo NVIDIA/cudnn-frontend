@@ -2343,10 +2343,11 @@ def _sm107_d512_spec() -> EngineSpec:
 
     The SM100 row's envelope: d in (256, 512], multiples of 8 (TMA 16-byte innermost extent at 2 B/elem), any S_q / S_kv (padded
     to 256 / 128 and masked), dense, top-left and bottom-right causal, right-band widening, sliding window (left), MHA / GQA /
-    MQA, BSHD-physical io, contiguous fp32 Stats, bf16 / fp16.  Declined on day one, each asserted by a test
-    (``test_sdpa_bwd_d512_sm107.py``) and flipped only with a board-run accept + tracker line: THD / ragged (the SM100 row
-    serves it; the packed path has not run on cc 10.7), graph ``dense_flex`` layouts, dense padding masks, sink / dSink,
-    bias / dBias, deterministic, decode.
+    MQA, BSHD-physical io, contiguous fp32 Stats, bf16 / fp16; THD / ragged as on the SM100 row (packed and padded: every
+    port's bound ragged offsets become its token origins; declared totals size the blocked workspace), whose THD stage-2 arm
+    the cc 10.7 fork keeps byte-identical.  Declined, each asserted by a test (``test_sdpa_bwd_d512_sm107.py``) and flipped
+    only with a board-run accept + tracker line: graph ``dense_flex`` layouts, dense padding masks, sink / dSink, bias /
+    dBias, deterministic, decode.
 
     Rule 7: the public DSL 4.7.0 lacks ``sm_107a``; the adapter's ``check_support`` declines through
     ``cutedsl_arch_requirement_error`` first.  A prepared launch like the SM100 row (``prepared_sm100.compile_plan``, symbol
@@ -2370,6 +2371,9 @@ def _sm107_d512_spec() -> EngineSpec:
             swa=True,
             right_band_widening=True,
             gqa=True,  # per-Q-head dK/dV partials + the shared dkv_reduce group fold
+            thd=True,
+            thd_declared_totals=True,  # the blocked workspace is sized at build time
+            thd_ragged_offsets=True,  # the SM100 chain's per-port token origins; stage 2's THD arm is the SM100 twin's
             decode=False,  # prefill chain: a 256-row q cluster per stage-2 work item
             layouts=frozenset({"bshd"}),  # broader graph layouts remain unvalidated on cc 10.7
         ),
