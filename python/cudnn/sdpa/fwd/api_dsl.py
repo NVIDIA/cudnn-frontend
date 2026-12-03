@@ -41,6 +41,7 @@ from cudnn.frost.tile_dsl.constants import (
 from cudnn.sdpa.fwd.config_sm90 import (
     BAND_COORDINATE_LIMIT as _SM90_BAND_COORDINATE_LIMIT,
     D128_FLAVOR as _SM90_D128_FLAVOR,
+    D192_128_FLAVOR as _SM90_D192_128_FLAVOR,
     D128_CLAIM_NATURAL as _SM90_D128_CLAIM_NATURAL,
     D128_CLAIM_OFF as _SM90_D128_CLAIM_OFF,
     D128_CLAIM_WORKSPACE_BYTES as _SM90_D128_CLAIM_WORKSPACE_BYTES,
@@ -495,7 +496,11 @@ _SM120_MXFP8_KERNEL_FILES = {_SM120_D512_FLAVOR: "sm120/d512_mxfp8_paired/kernel
 # Keyed by kernel flavor (config_sm90.FLAVORS), as the SM120 maps above. A flavor is
 # selectable only once it has an entry here: SdpaFwdDslSm90.check_support builds the
 # config_sm90.pick_flavor pool from these keys.
-_SM90_KERNEL_FILES = {_SM90_D512_FLAVOR: "sm90/f16_three_wg/kernel.py", _SM90_D128_FLAVOR: "sm90/d128_f16_multi_q/kernel.py"}
+_SM90_KERNEL_FILES = {
+    _SM90_D512_FLAVOR: "sm90/f16_three_wg/kernel.py",
+    _SM90_D128_FLAVOR: "sm90/d128_f16_multi_q/kernel.py",
+    _SM90_D192_128_FLAVOR: "sm90/d192x128_f16_multi_q/kernel.py",
+}
 
 
 _SM120_DTYPE_QKV_CODE = {
@@ -6032,6 +6037,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             paged=self.paged,
             split_kv=self.split_kv,
             bias_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
+            bias=self.bias_desc is not None,
         )
         pool = tuple(
             flavor
@@ -6248,7 +6254,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             seq_kv_lens_present=self.seq_kv_lens_present,
             page_size=self.paged_page_size,
             # D128 only: the overlap switch, read at call time (module constant above).
-            intra_wg_overlap=self.flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP,
+            intra_wg_overlap=self.flavor in (_SM90_D128_FLAVOR, _SM90_D192_128_FLAVOR) and D128_INTRA_WG_OVERLAP,
             # D128 only: the persistent-loop switch and, on a causal plan, its walk.
             persistent=persistent,
             causal_walk=causal_walk,

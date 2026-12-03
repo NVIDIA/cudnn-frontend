@@ -42,6 +42,7 @@ from .kernels.sm90.d64_f16_one_wg import contract as _sm90_d64_owner
 from .kernels.sm90.f16_three_wg import contract as _sm90_three_wg_owner
 from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi_owner
 from .kernels.sm90.d128_f16_multi_q import contract as _sm90_d128_owner
+from .kernels.sm90.d192x128_f16_multi_q import contract as _sm90_d192_128_owner
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.fwd.config_sm80 import graph_tile_domains as _sm80_graph_tile_domains
 from cudnn.sdpa.fwd.config_sm100 import (
@@ -792,12 +793,13 @@ def _sm90_d128_tile_mismatch(facts: "ga.SdpaGraphFacts", knobs: "SdpaFwdKnobs") 
     refusal with the knobs' split and packing (config_sm90.d128_graph_decline: config_sm90.d128_decline's exact
     (128, 128) head dims and nothing in config_sm90.D128_NOT_SERVED, then the row's S_q == 1 and unpadded bottom-right
     S_q > S_kv declines)."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, FLAVOR_TILES, d128_graph_decline
+    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D192_128_FLAVOR, FLAVOR_TILES, d128_graph_decline, d192_128_graph_decline
 
-    tile_m, tile_n = FLAVOR_TILES[D128_FLAVOR]
+    d192 = (facts.d_qk, facts.d_v) == D192_128_FLAVOR
+    tile_m, tile_n = FLAVOR_TILES[D192_128_FLAVOR if d192 else D128_FLAVOR]
     if knobs.tile_m not in (None, tile_m) or knobs.tile_n not in (None, tile_n):
-        return f"SM90's D128 template runs a {tile_m} x {tile_n} tile; requested tile_m={knobs.tile_m}/tile_n={knobs.tile_n}"
-    return d128_graph_decline(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
+        return f"SM90's {'D192/V128' if d192 else 'D128'} template runs a {tile_m} x {tile_n} tile; requested tile_m={knobs.tile_m}/tile_n={knobs.tile_n}"
+    return (d192_128_graph_decline if d192 else d128_graph_decline)(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
 
 
 def _mixed_fp8_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
@@ -2134,8 +2136,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     if (
         capabilities.sm_lo == 90
         and isinstance(knobs, SdpaFwdKnobs)
-        and 128 in (knobs.tile_m, knobs.tile_n)
-        and 128 in effective_tile_ms(capabilities, facts, knobs)
+        and (
+            (128 in (knobs.tile_m, knobs.tile_n) and 128 in effective_tile_ms(capabilities, facts, knobs))
+            or (knobs.tile_n == 96 and 96 in effective_tile_ns(capabilities, facts, knobs))
+        )
     ):
         why = _sm90_d128_tile_mismatch(facts, knobs)
         if why is not None:
@@ -2662,7 +2666,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             if facts.batch_invariant
             else "a batch-invariant row serves only graphs that request the BATCH_INVARIANT numerical note"
         )
-    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_bi_owner):
+    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_d192_128_owner, _sm90_bi_owner):
         if capabilities.implementation == owner.NAME:
             reason = owner.mismatch(facts, knobs)
             if reason is not None:
@@ -6105,10 +6109,11 @@ def _sm90_spec() -> EngineSpec:
     D128 template (#378), beside the D512 body's 64 x 64: mismatch() declines that tile for what the template does not
     serve (_sm90_d128_tile_mismatch, config_sm90.d128_decline), so those graphs keep the D512 body. The D128 tile comes
     from the config_sm90 constants the adapter reads (rule 8b')."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D_ALIGN, D_TILE, MLA_DECODE_SHAPE, FLAVOR_TILES, TILE_M, TILE_N
+    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D192_128_FLAVOR, D_ALIGN, D_TILE, MLA_DECODE_SHAPE, FLAVOR_TILES, TILE_M, TILE_N
 
     d128_tile_m, d128_tile_n = FLAVOR_TILES[D128_FLAVOR]
-    packed_split_shapes = frozenset({(128, 128), (256, 256), (D_TILE, D_TILE), MLA_DECODE_SHAPE})
+    d192_tile_m, d192_tile_n = FLAVOR_TILES[D192_128_FLAVOR]
+    packed_split_shapes = frozenset({(128, 128), D192_128_FLAVOR, (256, 256), (D_TILE, D_TILE), MLA_DECODE_SHAPE})
     return EngineSpec(
         name="sdpa_fwd_prefill_sm90",
         capabilities=Capabilities(
@@ -6121,7 +6126,14 @@ def _sm90_spec() -> EngineSpec:
             # tile that covers it. Keep padding bounded on both axes; direct
             # adapters retain their wider eight-aligned envelope. Exact D64
             # keeps its separate dense body and feature bounds.
-            d_envelope_floors=(((64, 64), 63), ((128, 128), 63), ((256, 256), 127), ((D_TILE, D_TILE), 256), (MLA_DECODE_SHAPE, D_TILE)),
+            d_envelope_floors=(
+                ((64, 64), 63),
+                ((128, 128), 63),
+                (D192_128_FLAVOR, 191),
+                ((256, 256), 127),
+                ((D_TILE, D_TILE), 256),
+                (MLA_DECODE_SHAPE, D_TILE),
+            ),
             d_pad_multiple=D_ALIGN,
             dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
             causal=True,
@@ -6147,8 +6159,8 @@ def _sm90_spec() -> EngineSpec:
             # instead; a knob of 128 on either axis is judged by _sm90_d128_tile_mismatch.
             tile_ms=frozenset({TILE_M}),
             tile_ns=frozenset({TILE_N}),
-            tile_ms_by_d_shape=((D128_FLAVOR, frozenset({TILE_M, d128_tile_m})),),
-            tile_ns_by_d_shape=((D128_FLAVOR, frozenset({TILE_N, d128_tile_n})),),
+            tile_ms_by_d_shape=((D128_FLAVOR, frozenset({TILE_M, d128_tile_m})), (D192_128_FLAVOR, frozenset({TILE_M, d192_tile_m}))),
+            tile_ns_by_d_shape=((D128_FLAVOR, frozenset({TILE_N, d128_tile_n})), (D192_128_FLAVOR, frozenset({TILE_N, d192_tile_n}))),
             cgas=frozenset({1}),
             pack_gqas=frozenset({False, True}),
             pack_gqa_partial_d_shapes=packed_split_shapes,
@@ -6167,10 +6179,16 @@ def _sm90_specs():
     from .kernels.sm90.d64_f16_one_wg.host import lower as native_lower
     from .kernels.sm90.f16_three_wg.host import lower as three_wg_lower
     from .kernels.sm90.d128_f16_multi_q.host import lower as d128_lower
+    from .kernels.sm90.d192x128_f16_multi_q.host import lower as d192_128_lower
 
     legacy = _sm90_spec().capabilities
     specs = []
-    for owner, lower in ((_sm90_d64_owner, native_lower), (_sm90_three_wg_owner, three_wg_lower), (_sm90_d128_owner, d128_lower)):
+    for owner, lower in (
+        (_sm90_d64_owner, native_lower),
+        (_sm90_three_wg_owner, three_wg_lower),
+        (_sm90_d128_owner, d128_lower),
+        (_sm90_d192_128_owner, d192_128_lower),
+    ):
         capabilities = replace(
             legacy,
             implementation=owner.NAME,
@@ -6182,14 +6200,15 @@ def _sm90_specs():
             capabilities = replace(capabilities, split_d_shapes=legacy.d_shapes, pack_gqa_d_shapes=legacy.d_shapes)
         else:
             dim = 64 if owner is _sm90_d64_owner else 128
-            tile = dim
+            shape = (192, 128) if owner is _sm90_d192_128_owner else (dim, dim)
+            tile_m, tile_n = (_sm90_d192_128_owner.QUERY_TILE, _sm90_d192_128_owner.KV_TILE) if owner is _sm90_d192_128_owner else (dim, dim)
             capabilities = replace(
                 capabilities,
-                d_shapes=frozenset({(dim, dim)}),
+                d_shapes=frozenset({shape}),
                 d_pad_multiple=0,
                 d_envelope_floors=(),
-                tile_ms=frozenset({tile}),
-                tile_ns=frozenset({tile}),
+                tile_ms=frozenset({tile_m}),
+                tile_ns=frozenset({tile_n}),
                 pack_gqa_partial_d_shapes=None,
                 pack_gqas=frozenset({False}),
                 split_kv_supported=False,
@@ -6197,7 +6216,7 @@ def _sm90_specs():
                 cu_seq_len=False,
                 right_band_widening=False,
                 swa=False,
-                padded=owner is _sm90_d128_owner,
+                padded=owner in (_sm90_d128_owner, _sm90_d192_128_owner),
                 paged_kv=False,
                 sink=False,
                 # The dedicated D128 body stages a bias tile in the Q/K/V dtype only; an FP32 bias keeps engine 20540.
