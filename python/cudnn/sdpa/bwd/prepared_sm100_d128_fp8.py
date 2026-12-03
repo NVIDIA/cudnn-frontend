@@ -116,7 +116,25 @@ def compile_plan(api):
 # ---------------------------------------------------------------------------------------------------- packed THD on the pair
 THD_ROLES_FP8_D128 = ROLES[:11] + FP8_SCALARS + FP8_AMAX + RAGGED_ROLES
 THD_ATTRIBUTES_FP8_D128 = ATTRIBUTES[:11] + FP8_SCALARS + FP8_AMAX + RAGGED_ROLES
-THD_CCS = ((10, 0), (10, 3))
+THD_CCS = ((10, 0), (10, 3), (10, 7))
+
+
+def thd_declaration_error(cc, d, window_left, causal, fp8_grads):
+    """Why the pair does not serve this packed declaration, or None: D64 / D128 on cc 10.0 / 10.3 (E4M3 gradients at D128
+    only, as the pair's dK/dV store), a left window only with top-left causal at D64 (as the dense row), and unwindowed D128
+    on cc 10.7 (as the dense pair there)."""
+    cc = tuple(cc or ())
+    if cc not in THD_CCS:
+        return f"THD is served on cc 10.0 / 10.3 / 10.7; got {cc}"
+    if d not in (64, 128):
+        return "THD is served at D 64 / 128"
+    if fp8_grads and d != 128:
+        return "THD E4M3 gradients are served at D128 only"
+    if window_left is not None and (d != 64 or not causal):
+        return "a THD sliding window is served at D64 with top-left causal only"
+    if cc == (10, 7) and (d != 128 or window_left is not None):
+        return "cc 10.7 serves THD on the unwindowed D128 pair only"
+    return None
 
 
 def check_support_thd(api):
@@ -136,13 +154,15 @@ def check_support_thd(api):
     require(installed and not cutedsl_too_old(version), f"requires nvidia-cutlass-dsl >= {'.'.join(map(str, CUTEDSL_MIN_VERSION))}; found {version}")
     require(api.q_desc.device.type == "cuda", "Q must reside on CUDA")
     cc = compute_capability(resolve_device(api.q_desc.device))
-    require(tuple(cc) in THD_CCS, f"is served on cc 10.0 / 10.3; got {cc}")
     arch_error = cutedsl_arch_requirement_error(cc)
     require(arch_error is None, arch_error)
     require(not api._external_delta, "a caller-provided delta is not supported")
     require(not api.seq_q_lens_present and not api.seq_kv_lens_present, "lengths use the packed metadata path, not dense padding flags")
     require(not api.causal_bottom_right, "bottom-right causal is not supported")
-    require(api.window_size_left is None and api.window_size_right is None, "sliding windows are not supported")
+    require(api.window_size_right is None, "right-band widening is not supported")
+    require(
+        api.window_size_left is None or (type(api.window_size_left) is int and api.window_size_left >= 0), "sliding window radius must be a nonnegative integer"
+    )
     require(not api.deterministic, "deterministic reductions are not claimed")
     require(all(d is None for d in (api.sink_desc, api.dsink_desc, api.bias_desc, api.dbias_desc)), "sink / dSink and bias / dBias are not supported")
     require(api.tile_m is None and api.tile_n is None, "the kernel has fixed tile geometry")
@@ -152,16 +172,18 @@ def check_support_thd(api):
         require(desc.device == api.q_desc.device, f"{role} must reside on {api.q_desc.device}")
     b, h, sq, d = map(int, api.q_desc.shape)
     bk, hk, sk, dk = map(int, api.k_desc.shape)
-    require(d == dk == 128 and int(api.v_desc.shape[3]) == 128, "is served at D_QK = D_V = 128")
+    require(d == dk == int(api.v_desc.shape[3]), "requires D_QK = D_V")
+    reason = thd_declaration_error(cc, d, api.window_size_left, api.is_causal, api.dq_desc.dtype == torch.float8_e4m3fn)
+    require(reason is None, reason)
     require(b == bk and h >= hk and h % hk == 0, "requires equal batch counts and H_q a multiple of H_kv")
     require(api.q_desc.dtype == torch.float8_e4m3fn, "Q must be an E4M3 payload")
     api.dtype, api.grad_dtype = api.q_desc.dtype, api.dq_desc.dtype
     require(api.grad_dtype in (torch.float8_e4m3fn, torch.bfloat16, torch.float16), f"dQ/dK/dV dtype {api.grad_dtype} is not served")
     api.batch_size, api.h_q, api.h_kv = b, h, hk
     api.s_q_max, api.s_k_max = sq, sk
-    api.head_dim_qk = api.head_dim_v = 128
+    api.head_dim_qk = api.head_dim_v = d
     thd_plan.plan(api, require, io_dtype=api.dtype, grad_dtype=api.grad_dtype, dq_width=0)
-    scale = 128**-0.5 if api.scale_softmax is None else float(api.scale_softmax)
+    scale = d**-0.5 if api.scale_softmax is None else float(api.scale_softmax)
     try:
         validate_accumulation_scale(scale)
     except ValueError as error:
@@ -188,7 +210,10 @@ def compile_plan_thd(api):
     grad_dtype = {torch.float8_e4m3fn: cutlass.Float8E4M3FN, torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16}[api.grad_dtype]
     config = (api.batch_size, api.h_q, api.h_kv, bool(api.thd_stats_token_major))
     with torch.cuda.device(device):
-        entry = compile_host_thd(config, api._thd_origins, api._thd_origin_dtypes, grad_dtype, api.is_causal, cc[0] * 10 + cc[1], requested)
+        window = 0 if api.window_size_left is None else api.window_size_left + 1
+        entry = compile_host_thd(
+            config, api._thd_origins, api._thd_origin_dtypes, grad_dtype, api.is_causal, cc[0] * 10 + cc[1], requested, api.head_dim_qk, window
+        )
     fn = positional_entry(entry)
     if fn is None:
         raise NotImplementedError(f"{api._NAME} requires a positional tvm-ffi entry")

@@ -2685,12 +2685,9 @@ def _sm90_spec() -> EngineSpec:
 
 def _sm100_d128_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     if facts.thd:
-        from .prepared_sm100_d128_fp8 import THD_CCS
+        from .prepared_sm100_d128_fp8 import thd_declaration_error
 
-        if facts.d_qk != 128 or facts.window_left is not None:
-            return "the fp8 d128 row serves THD on the unwindowed D128 pair only"
-        if tuple(facts.device_cc or ()) not in THD_CCS:
-            return "the fp8 d128 row serves THD on cc 10.0 / 10.3 only"
+        return thd_declaration_error(facts.device_cc, facts.d_qk, facts.window_left, facts.causal, facts.dtype_o == cudnn.data_type.FP8_E4M3)
     if facts.window_left is not None and facts.d_qk != 64:
         return "the fp8 d128 row serves a sliding window at d64 only"
     if facts.d_qk == 64 and facts.h_q != facts.h_kv and facts.dtype_o == cudnn.data_type.HALF:
@@ -2732,7 +2729,8 @@ def _sm100_d128_fp8_pair_spec() -> EngineSpec:
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), d=frozenset({128}), sm_hi=_RUBIN[1])
+    # D64 is the pair's on packed THD graphs only; ``select_d128_fp8`` keeps dense D64 on the accumulation body.
+    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), sm_hi=_RUBIN[1])
 
 
 def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:

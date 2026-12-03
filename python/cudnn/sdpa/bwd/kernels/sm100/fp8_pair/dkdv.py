@@ -1593,8 +1593,8 @@ def thd_templates(q: cute.Tensor, k: cute.Tensor, v: cute.Tensor, do: cute.Tenso
     """The seven packed ``[1, T, H, D]`` template maps ``setup_thd_d128_kernel`` clips per sequence, with the boxes both pair kernels
     load / store (``M == N``, so the dK/dV and dQ kernels share each map)."""
     grad_dtype = dk.element_type
-    if cutlass.const_expr(CFG.M != CFG.N or MX or WINDOW > 0):
-        raise ValueError("the packed THD pair runs per-tensor FP8 at M == N without a window")
+    if cutlass.const_expr(CFG.M != CFG.N or MX):
+        raise ValueError("the packed THD pair runs per-tensor FP8 at M == N")
     return (
         _tensor_map(q, CFG.N, CFG.QK_BOX, CFG.QK_SWZ),
         _tensor_map(k, CFG.M, CFG.QK_BOX, CFG.QK_SWZ),

@@ -18,6 +18,7 @@ LANES_PER_ROW = 16
 ELEMENTS_PER_LANE = 8
 RN = cute.math.RoundingMode.NEAREST_EVEN
 FP8 = cutlass.Float8E4M3FN
+D64_GEOMETRY = (16, 8, 8)  # rows per CTA, lanes per row, elements per lane at D_V 64 (THREADS lanes)
 
 
 @cute.jit
@@ -63,7 +64,7 @@ def dot_do_o_d192_fp8_kernel(
         _reset(amax_dp)
     row = cutlass.Int64(block) * rows_per_cta + cutlass.Int64(tid // lanes_per_row)
     lane = tid % lanes_per_row
-    elements = elements_per_lane * (o.shape[3] // 128)
+    elements = elements_per_lane * max(o.shape[3] // 128, 1)
     column = cutlass.Int64(lane) * elements
     if cutlass.const_expr(thd_meta is None):
         valid = row < cutlass.Int64(o.shape[1])
@@ -134,8 +135,13 @@ def delta_d192_fp8_host(
     stream: cuda_driver.CUstream,
     wide: cutlass.Constexpr[bool] = False,
 ):
-    """One dense launch over delta's rounded rows (a multiple of 128); ``wide`` = 32 rows x 8 lanes x 16 elements per CTA."""
-    if cutlass.const_expr(wide):
+    """One dense launch over delta's rounded rows (a multiple of 128); ``wide`` = 32 rows x 8 lanes x 16 elements per CTA; D_V 64
+    = 16 rows x 8 lanes x 8 elements."""
+    if cutlass.const_expr(o.shape[3] == 64):
+        dot_do_o_d192_fp8_kernel(o, do, delta, descale_o, descale_do, amax_dq, amax_dk, amax_dv, amax_dp, *D64_GEOMETRY).launch(
+            grid=(delta.shape[2] // D64_GEOMETRY[0], o.shape[0], o.shape[2]), block=(THREADS, 1, 1), stream=stream
+        )
+    elif cutlass.const_expr(wide):
         dot_do_o_d192_fp8_kernel(o, do, delta, descale_o, descale_do, amax_dq, amax_dk, amax_dv, amax_dp, 32, 8, 16).launch(
             grid=(delta.shape[2] // 32, o.shape[0], o.shape[2]), block=(256, 1, 1), stream=stream
         )
@@ -163,8 +169,9 @@ def delta_thd_host(
     do_origin: cutlass.Constexpr[int],
     stream: cuda_driver.CUstream,
 ):
-    """Packed THD delta over the Q envelope: grid (row blocks of ``max_sq``, sequence, head)."""
-    blocks = cute.math.max((max_sq + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
+    """Packed THD delta over the Q envelope: grid (row blocks of ``max_sq``, sequence, head), the dense launch's row geometry."""
+    geometry = D64_GEOMETRY if cutlass.const_expr(o.shape[3] == 64) else (ROWS_PER_CTA, LANES_PER_ROW, ELEMENTS_PER_LANE)
+    blocks = cute.math.max((max_sq + geometry[0] - 1) // geometry[0], cutlass.Int32(1))
     dot_do_o_d192_fp8_kernel(
         o,
         do,
@@ -175,9 +182,7 @@ def delta_thd_host(
         amax_dk,
         amax_dv,
         amax_dp,
-        ROWS_PER_CTA,
-        LANES_PER_ROW,
-        ELEMENTS_PER_LANE,
+        *geometry,
         meta,
         origins,
         o_origin,

@@ -639,11 +639,12 @@ def host_thd(
     )
 
 
-def compile_host_thd(config, origin_specs, origin_dtypes, grad_dtype, causal, sm, amax_requested, dqk=128, dv=128):
-    """Compile the packed chain from declarations only; capacities, envelopes and addresses are runtime slots."""
-    spec = _spec(dqk, dv, sm, False, 0)
+def compile_host_thd(config, origin_specs, origin_dtypes, grad_dtype, causal, sm, amax_requested, d=128, window=0):
+    """Compile the packed chain (D_QK = D_V = ``d``, left window of ``window`` keys) from declarations only; capacities,
+    envelopes and addresses are runtime slots."""
+    spec = _spec(d, d, sm, False, window)
     if spec != SPEC:
-        return _specialized(spec).compile_host_thd(config, origin_specs, origin_dtypes, grad_dtype, causal, sm, amax_requested, dqk, dv)
+        return _specialized(spec).compile_host_thd(config, origin_specs, origin_dtypes, grad_dtype, causal, sm, amax_requested, d, window)
     fp8 = cutlass.Float8E4M3FN
     types = [fp8] * 5 + [cutlass.Float32] + [grad_dtype] * 3 + [cutlass.Int32] * 2
     args = [cute.runtime.make_ptr(t, 16, cute.AddressSpace.gmem, assumed_align=4 if i == 5 or i >= 9 else 16) for i, t in enumerate(types)]

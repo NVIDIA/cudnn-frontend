@@ -4,6 +4,40 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 packed THD FP8 pair backward (2026-12-03)
+
+Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and
+the four FP32 amax scalars. The pair has no cross-CTA reduction (each kernel owns its output tiles; the amax folds are
+maxima), and the row does not claim `use_deterministic_algorithm`, so the graphs run without it.
+
+| Check | Measured result (P2021, cc 10.0, 68 SMs) |
+| --- | --- |
+| Eight replays with fresh outputs under concurrent work; inputs (including NaN-poisoned gaps) unchanged | Matched bytewise |
+| Lengths 0, 1, 127, 128, 129, 300, 517 alone, packed, reordered, with removed, duplicated and changed neighbours, other gaps, one declared envelope | Each sequence matched its alone bytes |
+| CUDA Graph captured on one batch, replayed after writing a reordered batch (payloads, Stats, lengths, offsets) into its buffers | Matched an eager execute bytewise |
+| Independent reference ([oracle suite](../sdpa/frost/test_sdpa_bwd_fp8_thd_pair_sm100.py)) | Every sequence bitwise equal to the dense pair on that sequence alone; amax equal to the max over the dense runs; the D64 dense pair within 5 % relative L2 of the dense accumulation engine |
+| Strict goldens | Recorded and compared on the P2021 runtime only (not committed); no committed goldens yet |
+
+Configurations: D128 GQA 8/2 causal BF16, D128 MHA 4/4 unmasked E4M3, D64 GQA 8/2 causal with a 128-key window FP16. On
+the P2021 (cuDNN 9.30.0, CuTe DSL 4.8.0, PyTorch 2.14.1+cu130) 9 cases passed and the 3 golden cases skipped with no
+golden for this runtime. The kernels refill shared-memory stages within a launch; no `warm_stress` case was added, so that
+coverage gap remains.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| B200 (SM100) | | pending |
+| B300 (SM103) | | pending |
+| cc 10.7 | | pending (unwindowed D128 only) |
+
+From `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n0 -q -rs -m L0 sdpa/frost/test_sdpa_bwd_fp8_thd_pair_determinism.py
+```
+
+Record goldens with `CUDNN_DETERMINISM_RECORD=<dir>` in place of `CUDNN_DETERMINISM_GOLDENS`.
+
 ### SM107 packed D192/V128 forward
 
 The dedicated D192 two-CTA body matches both existing O and Stats fixtures.

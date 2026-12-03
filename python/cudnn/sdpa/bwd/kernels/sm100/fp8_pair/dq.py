@@ -1117,8 +1117,8 @@ def host_thd(
     ratio: cutlass.Constexpr[int] = 1,
 ):
     """Packed THD dQ: one CTA per (query tile of the Q envelope, Q head, sequence) through the sequences' clipped maps."""
-    if cutlass.const_expr(MX or TS or WINDOW > 0):
-        raise ValueError("the packed THD pair runs per-tensor FP8 without a window")
+    if cutlass.const_expr(MX or TS):
+        raise ValueError("the packed THD pair runs per-tensor FP8")
     n_batch = origins.shape[1]
     nq = cute.math.max((max_sq + CFG.M - 1) // CFG.M, cutlass.Int32(1))
     q_map, k_map, v_map, do_map, dq_map, _, _ = templates
