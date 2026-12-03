@@ -251,6 +251,7 @@ def test_dglu_blockscaled_workspace_alias_rejected_before_launch(discrete, opera
     op._has_dbias = True
     op.a_desc = Mock(device=torch.device("cuda", torch.cuda.current_device()))
     op.weight_mode = MoEWeightMode.DISCRETE if discrete else MoEWeightMode.DENSE
+    op.d_col_desc = Mock()
     op._compiled_kernel = Mock()
     op.scratch_workspace_bytes = lambda: 128
     monkeypatch.setattr(op, "_record_pointer_stream", lambda *a: None)

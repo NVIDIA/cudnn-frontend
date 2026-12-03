@@ -684,8 +684,9 @@ On Hopper (cc 9.0) the note selects `sdpa_fwd_sm90_bi`, and the backend is not c
 depend only on its own Q, K, V and position: the same token computes the same bits in a training forward, a ragged or
 paged prefill, a chunked prefill and a decode step, whatever the batch around it, the plan's knobs or the SM count. The
 engine serves the three-warpgroup body's layouts (dense, THD, dense-Q and THD-Q paged K/V, sinks, windows, PackGQA) with a
-positive `attn_scale` and no additive bias. For dense queries up to D256 the `KV_CHUNK_SPLIT` knob splits the KV range by
-absolute 512-key chunk for decode parallelism; split and fused plans store the same bits. A graph it cannot serve raises
+positive `attn_scale` and no additive bias. For dense queries, and THD queries over paged K/V, up to D256 the `KV_CHUNK_SPLIT` knob splits the KV range by
+absolute 512-key chunk for decode parallelism; split and fused plans store the same bits. Dense, uniform-length D128 prefill also runs
+on the dedicated D128 body's 128 x 128 tile, again with the same bits. A graph it cannot serve raises
 `cudnnGraphNotSupportedError`
 instead of running a non-invariant plan. The class and its proofs are described in
 [the SM90 support page](../../python/cudnn/sdpa/frost/support/sm90.md#batch-invariant-class) and
@@ -945,6 +946,14 @@ aten contract cannot express:
 - **bottom-right causal alignment** — inference-style diagonals
 - **padded batches** — per-batch actual lengths via `seq_len_q` / `seq_len_kv`
 - **THD / varlen packing** — FlashAttention-style `(T, H, D)` + `cu_seqlens`
+- **paged KV caches** — `block_table` `(B, max_pages)` int32 over K/V page pools
+  `(num_pages, page_size, H_kv, D)` (FlashAttention's layout), with per-sequence
+  KV lengths in `seq_len_kv`; queries are dense BHSD (with `seq_len_q`) or THD
+  (with `cu_seqlens_q`). The declared KV extent is the table's capacity
+  (`max_pages * page_size`). Forward only.
+- **batch invariance** — `batch_invariant=True` selects plans with the
+  `BATCH_INVARIANT` numerical note (a sequence's bytes do not depend on the
+  rest of the batch); the call raises when no plan has it.
 
 The ops build cuDNN pygraph `sdpa` / `sdpa_backward` nodes; the engine Router
 picks the best serving plan (FROST OSS kernels or cuDNN-backend engines) per
@@ -970,6 +979,10 @@ o, lse = torch.ops.cudnn.sdpa_fwd(q, k, v, scale, is_causal=True,
                                   max_seqlen_q=mx, max_seqlen_kv=mx,
                                   return_lse=True)
 o.backward(grad)  # routes through cudnn::sdpa_bwd via register_autograd
+
+# Paged KV cache (decode): one query per sequence, as dense (B, H, 1, D)
+o, _ = torch.ops.cudnn.sdpa_fwd(q_bh1d, k_pages, v_pages, scale, is_causal=True, causal_bottom_right=True,
+                                seq_len_q=ones, seq_len_kv=cache_lens, block_table=block_table)
 
 # Or through the python wrapper (same op underneath). It defaults to
 # return_lse=False; autograd needs the stats, so ask for them explicitly:

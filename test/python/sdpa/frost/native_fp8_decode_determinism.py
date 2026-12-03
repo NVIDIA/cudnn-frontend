@@ -33,6 +33,9 @@ IDS = [
 def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap_ab"):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
+    if torch.cuda.get_device_capability() != (10, 0) and max(d, dv) > 64:
+        pytest.skip("paged swap-AB above D64 is SM100-only")
+
     rng = torch.Generator().manual_seed(83519)
     page, blocks, pool = 16, 33, 47
     # Quantize each source once on CPU; preserve these exact bytes and scalar
