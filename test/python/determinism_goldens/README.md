@@ -1186,6 +1186,29 @@ Other GPU targets, the two SASS checks and the existing L1 time-slicing
 stress were not qualified by these runs. The existing L0 delayed-empty
 observer detector passed without changing its assertions.
 
+### Fixed SM107 D512 backward implementation: THD (2026-12-03)
+
+Engine 20608 now serves THD (packed and at independent per-port ragged
+offsets). `test_sdpa_bwd_sm107_d512_determinism.py::test_thd_origins_replay_batch_and_golden`
+adds two cases: BF16 with token-major Stats and FP16 with head-major Stats,
+D512 GQA (4/2 heads), bottom-right causal, sequences 257/383, 93/129 and
+128/267 (q/kv). Every batch slot sits at its own physical origin with NaN
+gaps in the inputs and a sentinel in the gradient gaps. Each run checks all
+three gradients per sequence against the fp64 reference, untouched gaps and
+unmodified inputs, on fresh poisoned outputs and workspace. The target
+sequence is compared alone (two empty slots), in a batch of three,
+reordered, duplicated, and after scaling only its neighbours' upstream
+gradients; it is replayed eight times.
+
+On a cc 10.7 board (container with cuDNN 9.30, CuTe DSL
+4.8.0a0, CUDA 13.5, Torch 2.15.0a0) both cases and the four existing dense
+cases passed with `CUDNN_DETERMINISM_RECORD` set, then again in a separate
+process with `CUDNN_DETERMINISM_GOLDENS` pointing at the records (6 passed).
+The two new files are under runtime key `0529398308b28801`; no existing
+golden was replaced. As before, this establishes repeatability and batch
+isolation for the tested configurations, not general batch invariance, and
+the graph still declines deterministic mode.
+
 ### Explicit SM100 D512 half backward owners (2026-11-15)
 
 The L0 `sdpa/frost/test_sdpa_bwd_d512_half_grid.py` boundary suite also
