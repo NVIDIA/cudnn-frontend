@@ -2397,7 +2397,6 @@ def _bi_merge(acc, big_m, big_l, chunk_m, chunk_l, o_base):
     ``L = fma(l, a2, L * a1)``, ``acc = fma(O, a2, acc * a1)``. Returns ``(top, L)``."""
     top, a1, a2 = bi_arith.merge_coeffs(big_m, chunk_m)
     big_l = fp_rn.fma(chunk_l, a2, fp_rn.mul(big_l, a1))
-    a1_pair = cutlass.Vector.from_elements((a1, a1), cutlass.Float32)
     a2_pair = cutlass.Vector.from_elements((a2, a2), cutlass.Float32)
     for c in cutlass.range_constexpr(CFG.TILE_O // 16):
         o = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(o_base + cutlass.Int32(c * 16), cutlass.Float32), num=16)

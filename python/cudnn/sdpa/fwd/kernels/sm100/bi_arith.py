@@ -52,7 +52,6 @@ def finalize(big_m, big_l, sink_logit, stats_log2: cutlass.Constexpr[bool]):
     if cutlass.const_expr(sink_logit is not None):
         lse = fp_rn.mul(sink_logit, cutlass.Float32(LOG2_E)) if cutlass.const_expr(stats_log2) else sink_logit
     if big_l > zero:
-        lse2 = zero
         if cutlass.const_expr(sink_logit is None):
             inv = fp_rn.rcp(big_l)
             lse2 = fp_rn.add(big_m, fp_rn.lg2(big_l))
