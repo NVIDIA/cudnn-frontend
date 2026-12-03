@@ -167,7 +167,7 @@ def _declaration(case: Case, fe_dtype, args):
     return graph, (x, dy, dw)
 
 
-def _knobs(config: ConvTileConfig) -> dict:
+def _knobs(config: ConvTileConfig, split_k: int) -> dict:
     k = cudnn.knob_type
     return {
         k.TILE_M: config.cta_tile_m,
@@ -175,15 +175,20 @@ def _knobs(config: ConvTileConfig) -> dict:
         k.TILEK: config.cta_tile_k_bytes,
         k.CTA_GROUP: config.cta_group,
         k.STAGES: 6,
+        k.SPLIT_K_SLC: split_k,
     }
 
 
 def _build_frost(config_name: str, case: Case, fe_dtype, args):
     """Pin the weight-gradient engine to one tile configuration of the catalog."""
+    from cudnn.conv.frost.wgrad_engine import _MAX_REDUCTION_LENGTH
+
     graph, (x, dy, dw) = _declaration(case, fe_dtype, args)
     graph.validate()
     graph.build_operation_graph()
-    graph.create_execution_plan(FROST_CONV_WGRAD_ID_BASE, _knobs(by_name(config_name)))
+    length = case.shape.n * case.spatial[0] * case.spatial[1] * case.spatial[2]
+    split_k = args.split_k if args.split_k is not None else max(1, (length + _MAX_REDUCTION_LENGTH) // _MAX_REDUCTION_LENGTH)
+    graph.create_execution_plan(FROST_CONV_WGRAD_ID_BASE, _knobs(by_name(config_name), split_k))
     graph.select_plan(len(graph.plans) - 1)
     graph.check_support()
     graph.build_plans()
@@ -460,6 +465,7 @@ def _parser() -> argparse.ArgumentParser:
         help="keep the nsys reports under PREFIX, one per shape and tile configuration (default: temporary reports)",
     )
     parser.add_argument("--check-correctness", action="store_true", help="check each FROST config against the cuDNN backend before timing")
+    parser.add_argument("--split-k", type=int, default=None, help="SPLIT_K_SLC knob value (default: 1, or minimum needed when L >= 262144)")
     parser.add_argument("--_nsys-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--_implementation", choices=("frost", "cudnn"), help=argparse.SUPPRESS)
     parser.add_argument("--_tile-config", help=argparse.SUPPRESS)
@@ -586,7 +592,10 @@ def main() -> int:
                 print(f"  [{index:02d}/{len(configs):02d}] profiling {config_name}", flush=True)
                 started = time.monotonic()
                 try:
-                    stats = profile(__file__, "frost", args, shape, nbuf, tile_config=config_name, extra_inner=["--dtype", args.dtype])
+                    extra_inner = ["--dtype", args.dtype]
+                    if args.split_k is not None:
+                        extra_inner.extend(["--split-k", str(args.split_k)])
+                    stats = profile(__file__, "frost", args, shape, nbuf, tile_config=config_name, extra_inner=extra_inner)
                     kernel_ms = sum(item.total_ms for item in stats) / args.iters
                     tflops = _tflops(case.flops, kernel_ms)
                     per_config[config_name][case.name] = {
