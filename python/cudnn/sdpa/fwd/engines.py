@@ -126,6 +126,7 @@ from .kernels.sm107.d128_fp8_swap_ab import contract as _sm107_swap_fp8_owner
 from .kernels.sm107 import mxfp8_contract as _sm107_mxfp8
 from .kernels.sm100.d128_fp8_dual_kv import contract as _small_fp8_dual_kv
 from .kernels.sm100.d128_fp8_swap_ab import contract as _small_fp8_swap_ab
+from .kernels.sm100.small_fp8_contract import in_domain as _sm100_small_fp8_domain
 from .kernels.sm100.d192_f16_multi_q import contract as _d192_half_multi_q
 from .kernels.sm100.d128_f16_single_q import contract as _half_single_q
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
@@ -1328,6 +1329,9 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
     if capabilities.implementation:
         return capabilities.pack_gqa_requires_divisible
     if capabilities.sm_lo != 107:
+        # The SM100 / SM103 FP8 policy row answers for its d64 / d128 per-tensor bodies, which pack the whole group.
+        if capabilities.is_fp8 and not capabilities.is_mxfp8:
+            return not _sm100_small_fp8_domain(facts)
         # The SM100 / SM103 half row lowers a CGA 1 D128 packed set past swap-AB's eight live columns onto the single-Q
         # tile; it answers for its whole-group form on decode-shaped graphs (S_q tokens within one 128-row tile).
         g = facts.h_q // facts.h_kv if facts.h_kv else 0
@@ -4441,6 +4445,7 @@ def _sm100_small_fp8_specs():
         cgas_by_d_shape=(((64, 64), frozenset({1})),),
         split_cgas_by_d_shape=(),
         swap_abs=frozenset(),
+        pack_gqa_requires_divisible=False,
     )
     multi_q = replace(base, implementation=_small_fp8_multi_q.NAME)
     dual_kv = replace(
