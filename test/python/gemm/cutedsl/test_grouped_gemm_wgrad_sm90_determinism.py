@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileContributor: Wentao Guo, Phuong Nguyen
 
-"""Bitwise determinism of the SM90 BF16 grouped GEMM wgrad: one CTA owns each output tile and there is no split-K,
-so neither the counter's claim order nor the other experts may change an expert's dW bytes."""
+"""Bitwise determinism of cudnn.ops.grouped_gemm_wgrad_backward on SM90 (BF16): one CTA owns each output tile and
+there is no split-K, so neither the counter's claim order nor the other experts may change an expert's dW bytes."""
 
 import cutlass
 import pytest
@@ -45,7 +45,7 @@ def run(slices, order=None, schedule=None, **kwargs):
     x = torch.cat([slices[e][1] for e in order]).contiguous()
     counts = torch.tensor([slices[e][0].shape[1] for e in order], dtype=torch.int32, device="cuda")
     with override_schedule(schedule):
-        out = cudnn.grouped_gemm_wgrad_wrapper_sm90(
+        out = cudnn.ops.grouped_gemm_wgrad_backward(
             a_tensor=dy.t(),
             b_tensor=x,
             sfa_tensor=None,
@@ -159,7 +159,7 @@ def test_sm90_wgrad_warm_stress(schedule):
 
     def launch():
         with override_schedule(schedule):
-            return cudnn.grouped_gemm_wgrad_wrapper_sm90(
+            return cudnn.ops.grouped_gemm_wgrad_backward(
                 a_tensor=dy.t(),
                 b_tensor=x,
                 sfa_tensor=None,

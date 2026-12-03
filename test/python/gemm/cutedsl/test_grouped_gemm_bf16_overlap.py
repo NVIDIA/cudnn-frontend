@@ -45,12 +45,13 @@ def _make(op, discrete, seed):
 
 
 def _launch(op, problem, sched, arch="sm100"):
-    """One ``*_{arch}`` wrapper call on the current stream; returns its outputs (fresh buffers)."""
+    """One wrapper call on the current stream (``cudnn.ops.grouped_gemm_wgrad_backward`` for wgrad with ``arch="sm90"``);
+    returns its outputs (fresh buffers)."""
     if op == "wgrad":
         output = torch.empty_like(problem["output"])
         discrete = problem["discrete"]
         ptrs = torch.tensor([expert.data_ptr() for expert in output], dtype=torch.int64, device="cuda") if discrete else None
-        getattr(cudnn, f"grouped_gemm_wgrad_wrapper_{arch}")(
+        (cudnn.ops.grouped_gemm_wgrad_backward if arch == "sm90" else cudnn.grouped_gemm_wgrad_wrapper_sm100)(
             a_tensor=problem["a"],
             b_tensor=problem["b"],
             sfa_tensor=None,

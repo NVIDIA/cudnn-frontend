@@ -7,7 +7,8 @@ The kernels narrow int64 ``padded_offsets`` / ``offsets_tensor`` to Int32 where 
 and the math are those of int32 offsets. Every output of an int64 call must replay bitwise on fresh outputs and equal
 the int32 call's raw bytes on the same operands.
 
-Directions: fprop (BF16 and MXFP8 unfused and GLU, MXFP8 quant) and bprop (BF16 and MXFP8 dGLU and wgrad). Outputs
+Directions: fprop (BF16 and MXFP8 unfused and GLU, MXFP8 quant) and bprop (BF16 and MXFP8 dGLU and wgrad, SM90 BF16
+wgrad through cudnn.ops.grouped_gemm_wgrad_backward). Each case runs on its own architecture and skips elsewhere. Outputs
 accumulated with atomics (the BF16 dGLU dprob without ``deterministic``, the dGLU dbias) are compared numerically.
 Batch invariance is that of the int32 path: the offsets dtype does not change which tiles run or how they reduce.
 """
@@ -24,7 +25,6 @@ from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import make_grouped_gemm_wg
 from gemm.cutedsl.test_grouped_gemm_wrapper_memo import offsets_dtype_case
 
 
-@pytest.fixture(autouse=True)
 def require_sm100():
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
@@ -34,8 +34,18 @@ def require_sm100():
         pytest.skip("SM100 is required")
 
 
+def require_sm90():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    from cudnn.tensor_adapter import has_wgmma
+
+    if not has_wgmma(torch.cuda.get_device_capability()[0]):
+        pytest.skip("SM90 is required")
+
+
 def require_bf16_device():
     """The BF16 tests' device check (test_grouped_gemm_bf16_canonical)."""
+    require_sm100()
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("SM100 is required")
 
@@ -47,6 +57,35 @@ BF16 = {
     "bprop-bf16-dglu": (make_grouped_gemm_dglu_bf16_problem, dglu_call, ("d_row_tensor",), ("dprob_tensor",)),
     "bprop-bf16-wgrad": (make_grouped_gemm_wgrad_bf16_problem, wgrad_call, ("wgrad_tensor",), ()),
 }
+
+
+def sm90_wgrad_case(n):
+    """An SM90 BF16 wgrad problem and its cudnn.ops.grouped_gemm_wgrad_backward call; output N >= 2048 runs pingpong."""
+
+    def make():
+        return make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 0, 768, 512), m=256, n=n, a_major="m", b_major="n")
+
+    def call(problem, layout):
+        import cudnn
+
+        return cudnn.ops.grouped_gemm_wgrad_backward(
+            a_tensor=problem["a"],
+            b_tensor=problem["b"],
+            sfa_tensor=None,
+            sfb_tensor=None,
+            offsets_tensor=problem["offsets"],
+            acc_dtype=torch.float32,
+            wgrad_dtype=problem["output_dtype"],
+        )
+
+    return make, call
+
+
+#: SM90 BF16 calls: (problem, call), dW compared bitwise.
+SM90 = {
+    "bprop-bf16-sm90-wgrad": (*sm90_wgrad_case(384), ("wgrad_tensor",), ()),
+    "bprop-bf16-sm90-wgrad-pingpong": (*sm90_wgrad_case(2304), ("wgrad_tensor",), ()),
+}
 #: Block-scaled wrappers, by their case name in the wrapper memo tests.
 MXFP8 = {"fprop-mxfp8-unfused": "unfused", "fprop-mxfp8-glu": "glu", "fprop-mxfp8-quant": "quant", "bprop-mxfp8-dglu": "dglu", "bprop-mxfp8-wgrad": "wgrad"}
 ATOMIC = ("dbias_tensor",)
@@ -54,9 +93,12 @@ ATOMIC = ("dbias_tensor",)
 
 def case(name):
     """(inputs, offsets key, run(inputs) -> outputs compared bitwise, run(inputs) -> outputs compared numerically)."""
-    if name in BF16:
-        require_bf16_device()
-        make_problem, call, exact, close = BF16[name]
+    if name in BF16 or name in SM90:
+        if name in SM90:
+            require_sm90()
+        else:
+            require_bf16_device()
+        make_problem, call, exact, close = BF16[name] if name in BF16 else SM90[name]
         problem = make_problem()
         return (
             problem,
@@ -64,6 +106,7 @@ def case(name):
             lambda p: {k: v for k, v in call(p, "legacy").items() if k in exact},
             lambda p: {k: v for k, v in call(p, "legacy").items() if k in close},
         )
+    require_sm100()
     _, _, inputs, offsets_key, call, pick = offsets_dtype_case(MXFP8[name])
 
     def exact(p):
@@ -74,7 +117,7 @@ def case(name):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("name", [*BF16, *MXFP8])
+@pytest.mark.parametrize("name", [*BF16, *SM90, *MXFP8])
 def test_int64_offsets_replay_int32_bytes(name):
     inputs, offsets_key, exact, close = case(name)
     int32 = snapshot(exact(inputs))

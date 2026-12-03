@@ -261,7 +261,7 @@ class MoEGroupedGemmWgradBF16KernelSm90:
         mat_a: cute.Tensor,  # (hidden, tokens_sum)
         mat_b: cute.Tensor,  # (tokens_sum, intermediate)
         out: cute.Tensor,  # (experts, hidden, intermediate)
-        offs: cute.Tensor,  # (experts,) cumsum end offsets, int32
+        offs: cute.Tensor,  # (experts,) cumsum end offsets, int32 or int64 (read through the Int32-narrowing helpers)
         workspace: cute.Tensor,  # the scheduler's tile counter
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,

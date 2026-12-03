@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileContributor: Wentao Guo, Phuong Nguyen
 
-"""SM90 (Hopper) BF16 grouped GEMM wgrad: grouped_gemm_wgrad_wrapper_sm90 / GroupedGemmWgradSm90."""
+"""SM90 (Hopper) BF16 grouped GEMM wgrad through cudnn.ops.grouped_gemm_wgrad_backward."""
 
 import cutlass
 import pytest
@@ -41,7 +41,7 @@ def run_wrapper(problem, schedule=None, **overrides):
     )
     kwargs.update(overrides)
     with override_schedule(schedule):
-        return cudnn.grouped_gemm_wgrad_wrapper_sm90(**kwargs)["wgrad_tensor"]
+        return cudnn.ops.grouped_gemm_wgrad_backward(**kwargs)["wgrad_tensor"]
 
 
 # id: (group_k_list, m, n, a_major, b_major, wgrad dtype, mma_tiler_mn, cluster_shape_mn); None takes the SM90 default.
@@ -69,8 +69,11 @@ def test_sm90_wgrad_matches_reference(case):
 
 
 def test_sm90_wgrad_class_api_reuses_compile_across_token_counts():
+    # The private class behind grouped_gemm_wgrad_backward on SM90.
+    from cudnn.gemm.cutedsl.grouped.wgrad.api import _GroupedGemmWgradSm90
+
     sample = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 256), m=256, n=256, a_major="m", b_major="n")
-    op = cudnn.GroupedGemmWgradSm90(
+    op = _GroupedGemmWgradSm90(
         sample_a=sample["a"],
         sample_b=sample["b"],
         sample_sfa=None,
@@ -161,11 +164,15 @@ def test_sm90_wgrad_all_experts_empty(schedule, tokens):
 @pytest.mark.parametrize(
     "overrides,error,match",
     [
-        (dict(accumulate_on_output=True), NotImplementedError, "accumulate_on_output"),
-        (dict(output_mode="discrete"), NotImplementedError, "dense output"),
-        (dict(input_order="tensor_ragged"), NotImplementedError, "Tensor2D"),
-        (dict(mma_tiler_mn=(256, 128)), ValueError, "Unsupported BF16 grouped GEMM wgrad configuration"),
+        (dict(accumulate_on_output=True), ValueError, "accumulate_on_output"),
+        (dict(output_mode="discrete"), ValueError, "output_mode"),
+        (dict(input_order="tensor_ragged"), ValueError, "input_order"),
+        (dict(mma_tiler_mn=(256, 128)), ValueError, "mma_tiler_mn"),
+        (dict(mma_tiler_mn=(256, 256)), ValueError, "mma_tiler_mn"),
         (dict(cluster_shape_mn=(4, 4)), ValueError, "Unsupported BF16 grouped GEMM wgrad configuration"),
+        (dict(sf_fp8_dtype_override="e5m3"), ValueError, "sf_fp8_dtype_override"),
+        (dict(scheduler_counter_tensor="counter"), ValueError, "scheduler_counter_tensor"),
+        (dict(descriptor_workspace="workspace"), ValueError, "descriptor_workspace"),
         (dict(schedule="pingpong", mma_tiler_mn=(128, 256)), ValueError, "pingpong runs only"),
         (dict(schedule="pingpong", mma_tiler_mn=(128, 128)), ValueError, "pingpong runs only"),
         (dict(schedule="pingpong", mma_tiler_mn=(128, 160)), ValueError, "pingpong runs only"),
@@ -178,7 +185,11 @@ def test_sm90_wgrad_all_experts_empty(schedule, tokens):
         "discrete",
         "ragged",
         "tile-m-256",
+        "wide-tile",
         "cluster-16",
+        "sf-fp8-override",
+        "scheduler-counter",
+        "descriptor-workspace",
         "pingpong-128x256",
         "pingpong-128x128",
         "pingpong-128x160",
@@ -192,16 +203,67 @@ def test_sm90_wgrad_rejects_unsupported(overrides, error, match):
     if overrides.get("output_mode") == "discrete":
         ptrs = torch.tensor([t.data_ptr() for t in problem["output"]], dtype=torch.int64, device="cuda")
         overrides = dict(overrides, wgrad_tensor=None, wgrad_ptrs=ptrs)
+    if overrides.get("scheduler_counter_tensor") == "counter":
+        overrides = dict(overrides, atomic_counter_claim=True, scheduler_counter_tensor=torch.zeros(1, dtype=torch.int32, device="cuda"))
+    if overrides.get("descriptor_workspace") == "workspace":
+        overrides = dict(overrides, descriptor_workspace=torch.empty(1024, dtype=torch.uint8, device="cuda"))
     with pytest.raises(error, match=match):
         run_wrapper(problem, **overrides)
 
 
-def test_sm90_wgrad_names_match_sm100_signatures():
+def test_sm90_wgrad_rejects_scale_factors():
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 256), m=256, n=256)
+    scales = torch.ones(1, dtype=torch.uint8, device="cuda")
+    with pytest.raises(ValueError, match="sfa_tensor"):
+        run_wrapper(problem, sfa_tensor=scales, sfb_tensor=scales)
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        (dict(use_pdl=True), "use_pdl"),
+        (dict(launch_pdl_dependents_at_entry=True), "launch_pdl_dependents_at_entry"),
+        (dict(use_pdl=True, pdl_mode="trigger_then_wait_at_exit"), "pdl_mode"),
+        (dict(atomic_counter_claim=True, sample_scheduler_counter="counter"), "sample_scheduler_counter"),
+    ],
+    ids=["use-pdl", "pdl-dependents-at-entry", "pdl-mode", "sample-scheduler-counter"],
+)
+def test_sm90_wgrad_class_rejects_unsupported(overrides, match):
+    # The private class behind grouped_gemm_wgrad_backward names each option the SM90 kernel does not implement.
+    from cudnn.gemm.cutedsl.grouped.wgrad.api import _GroupedGemmWgradSm90
+
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 256), m=256, n=256, a_major="m", b_major="n")
+    if overrides.get("sample_scheduler_counter") == "counter":
+        overrides = dict(overrides, sample_scheduler_counter=torch.zeros(1, dtype=torch.int32, device="cuda"))
+    with pytest.raises(ValueError, match=match):
+        _GroupedGemmWgradSm90(
+            sample_a=problem["a"],
+            sample_b=problem["b"],
+            sample_sfa=None,
+            sample_sfb=None,
+            sample_offsets=problem["offsets"],
+            sample_wgrad=problem["output"],
+            acc_dtype=torch.float32,
+            **overrides,
+        ).check_support()
+
+
+def test_sm90_wgrad_accepts_atomic_counter_claim():
+    # The SM90 kernel always claims tiles from its own atomic counter, so atomic_counter_claim=True runs the same kernel.
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 0, 512), m=256, n=256, a_major="m", b_major="n", initial_value=3.0)
+    actual = run_wrapper(problem, atomic_counter_claim=True)
+    torch.cuda.synchronize()
+    assert_grouped_gemm_wgrad_close(actual, grouped_gemm_wgrad_bf16_reference(problem))
+
+
+def test_sm90_wgrad_backward_matches_sm100_wrapper_signature():
+    # grouped_gemm_wgrad_backward takes grouped_gemm_wgrad_wrapper_sm100's parameters in its order, with its defaults.
     import inspect
 
-    assert inspect.signature(cudnn.grouped_gemm_wgrad_wrapper_sm90) == inspect.signature(cudnn.grouped_gemm_wgrad_wrapper_sm100)
-    for method in ("__init__", "check_support", "compile", "execute"):
-        assert inspect.signature(getattr(cudnn.GroupedGemmWgradSm90, method)) == inspect.signature(getattr(cudnn.GroupedGemmWgradSm100, method))
+    backward = inspect.signature(cudnn.ops.grouped_gemm_wgrad_backward).parameters
+    wrapper = inspect.signature(cudnn.grouped_gemm_wgrad_wrapper_sm100).parameters
+    assert list(backward) == list(wrapper)
+    assert all(backward[name].default == wrapper[name].default and backward[name].kind == wrapper[name].kind for name in backward)
 
 
 def test_sm90_wgrad_rejects_sm100_names():

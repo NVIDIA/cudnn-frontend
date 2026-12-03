@@ -1,9 +1,10 @@
 # Grouped GEMM + WGrad (Unified)
 
 `GroupedGemmWgradSm100` and `grouped_gemm_wgrad_wrapper_sm100` are experimental
-SM100+ APIs for grouped MoE weight gradients, with SM90 counterparts for a BF16 subset
-(see [SM90 (Hopper)](#sm90-hopper)). The same public surface dispatches BF16 inputs
+SM100+ APIs for grouped MoE weight gradients. The same public surface dispatches BF16 inputs
 to the BF16 kernel and preserves the legacy FP4/FP8 block-scaled backend.
+`cudnn.ops.grouped_gemm_wgrad_backward` runs on SM100-or-newer GPUs and, for a BF16
+subset, on SM90 (Hopper); see [Function API](#function-api) and [SM90 (Hopper)](#sm90-hopper).
 
 The CuTe DSL dependencies both APIs need ship with the package:
 
@@ -367,29 +368,59 @@ static contract creates a different cached operator or fails validation.
 BF16 wrapper calls allocate their tensor maps per call, so same-signature
 wrapper calls may overlap on different streams.
 
+## Function API
+
+`cudnn.ops.grouped_gemm_wgrad_backward` takes the arguments of
+`grouped_gemm_wgrad_wrapper_sm100`, in the same order and with the same defaults, and
+returns the same `TupleDict`. It runs on the GPU that holds `a_tensor` and accepts CUDA
+torch tensors only (other inputs raise `ValueError`):
+
+- On SM100-or-newer GPUs it calls `grouped_gemm_wgrad_wrapper_sm100`, so the outputs
+  are the wrapper's bytes for the same call.
+- On SM90 GPUs it runs the Hopper BF16 kernel; see [SM90 (Hopper)](#sm90-hopper).
+- Any other GPU raises `RuntimeError`.
+
+```python
+import cudnn
+
+wgrad = cudnn.ops.grouped_gemm_wgrad_backward(
+    a_tensor=a,
+    b_tensor=b,
+    sfa_tensor=None,
+    sfb_tensor=None,
+    offsets_tensor=offsets,
+    wgrad_tensor=wgrad,
+    acc_dtype=torch.float32,
+    wgrad_dtype=torch.bfloat16,
+)["wgrad_tensor"]
+```
+
 ## SM90 (Hopper)
 
-`GroupedGemmWgradSm90` and `grouped_gemm_wgrad_wrapper_sm90` take exactly the
-arguments of `GroupedGemmWgradSm100` and `grouped_gemm_wgrad_wrapper_sm100` and
-return the same outputs, so a caller switches by name only. They run a Hopper BF16
-kernel (WGMMA and TMA, accumulator in registers) and require an SM90 GPU; the
-`_sm100` names require SM100+ and do not run on SM90. The kernel claims output
-tiles from a global atomic counter on persistent clusters, as SM90 has no cluster
-launch control. It covers the BF16 contract above with these limits:
+On SM90 GPUs `cudnn.ops.grouped_gemm_wgrad_backward` runs a Hopper BF16 kernel (WGMMA
+and TMA, accumulator in registers). `GroupedGemmWgradSm100` and
+`grouped_gemm_wgrad_wrapper_sm100` require SM100+ and do not run on SM90. The kernel
+claims output tiles from a global atomic counter on persistent clusters, as SM90 has no
+cluster launch control. It covers the BF16 contract above with these limits; each
+unsupported argument raises `ValueError` naming the parameter:
 
-- Dense `wgrad_tensor` output only; `output_mode="discrete"` raises `NotImplementedError`.
-- SM90 uses the dynamic scheduler (atomic counter) by default; the static
-  scheduler is not available.
-- `input_order="tensor2d"` only; `"tensor_ragged"` raises `NotImplementedError`.
-- `accumulate_on_output=True` raises `NotImplementedError`.
-- Block-scaled (FP8/FP4) inputs raise `NotImplementedError`.
-- Torch tensors only (no JAX entry).
+- BF16 `a_tensor` / `b_tensor` only: `sfa_tensor`, `sfb_tensor`, `global_scale_a`,
+  `global_scale_b` and `sf_fp8_dtype_override` are not supported.
+- Dense `wgrad_tensor` output only (BF16, FP16 or FP32): `output_mode="discrete"` and
+  `wgrad_ptrs` are not supported.
+- `input_order="tensor2d"` only; `"tensor_ragged"` is not supported.
+- `accumulate_on_output=True` is not supported.
+- `descriptor_workspace` and `scheduler_counter_tensor` are not supported. The kernel
+  always claims tiles from its own per-call counter, so `atomic_counter_claim` is
+  accepted with either value.
+- `offsets_tensor` may be int32 or int64; int64 values must fit in int32.
 - The SM90 kernel picks its warp-group schedule from the problem shape, and
   `mma_tiler_mn=None` (the default) takes that schedule's tile: `(128, 192)`
   for output `N >= 2048`, else `(128, 256)`. SM100 uses `(256, 256)`. The
   `N >= 2048` schedule runs only on a `(128, 192)` tile with a `(2, 1)` cluster
   (given or defaulted); any other tile or cluster runs the default schedule.
-  An explicit SM90 tile has M in `{64, 128}` and N a multiple of 32 up to 256.
+  An explicit SM90 tile has M in `{64, 128}` (256-row 2-CTA and wide tiles are not
+  supported) and N a multiple of 32 up to 256.
   `cluster_shape_mn=None` selects `(2, 1)`; an
   explicit cluster has power-of-two sides and at most 8 CTAs.
 
@@ -398,6 +429,7 @@ Each output tile is computed by one CTA over the expert's whole token range
 
 The APIs reject unsupported dtypes or layouts, malformed/unaligned offsets or
 pointers, mixed devices, forbidden BF16 scale controls, unsupported tiling, use
-before `compile()`, unavailable CUDA, and devices other than SM100+ (SM90 for the `_sm90` names). Support and
+before `compile()`, unavailable CUDA, and devices other than SM100+ (SM90 or SM100+ for
+`cudnn.ops.grouped_gemm_wgrad_backward`). Support and
 validation errors are reported as `ValueError` or `RuntimeError`; callers should
 not rely on this experimental API remaining source-compatible across releases.

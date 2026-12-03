@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unified FE API for grouped GEMM wgrad on SM90 (BF16) and SM100+."""
+"""Unified FE API for grouped GEMM wgrad: ``cudnn.ops.grouped_gemm_wgrad_backward`` (SM90 BF16 and SM100+) and the
+SM100+ class / wrapper ``GroupedGemmWgradSm100`` / ``grouped_gemm_wgrad_wrapper_sm100``."""
 
 from __future__ import annotations
 
 from typing import Any, Literal, Optional, Tuple, overload
-import inspect
 import os
 
 from cuda.bindings import driver as cuda
@@ -24,6 +24,9 @@ from cudnn.tensor_adapter import (
     get_device,
     get_shape,
     get_strides,
+    has_tcgen05,
+    has_wgmma,
+    is_torch_tensor,
 )
 
 from ..backend_utils import (
@@ -198,7 +201,7 @@ class GroupedGemmWgradSm100(APIBase):
                     raise ValueError("pdl_mode and sample_scheduler_counter require the block-scaled WGrad backend")
                 self._implementation = GroupedGemmWgradBf16API(arch=self._ARCH, **kwargs)
             elif self._ARCH == "sm90":
-                raise NotImplementedError("GroupedGemmWgradSm90 supports BF16 operands only (no scale factors)")
+                raise NotImplementedError("The SM90 grouped GEMM wgrad supports BF16 operands only (no scale factors)")
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
                     raise ValueError(_BLOCK_SCALED_JAX_ERROR)
@@ -304,8 +307,11 @@ class GroupedGemmWgradSm100(APIBase):
         self._implementation.execute(**execute_kwargs)
 
 
-class GroupedGemmWgradSm90(GroupedGemmWgradSm100):
-    """:class:`GroupedGemmWgradSm100` on SM90 (Hopper): the same arguments and lifecycle, running the SM90 BF16 kernel."""
+class _GroupedGemmWgradSm90(GroupedGemmWgradSm100):
+    """:class:`GroupedGemmWgradSm100` on SM90 (Hopper): the same arguments and lifecycle, running the SM90 BF16 kernel.
+
+    Private: ``grouped_gemm_wgrad_backward`` is the public entry point on SM90.
+    """
 
     _ARCH = "sm90"
 
@@ -370,7 +376,7 @@ def _grouped_gemm_wgrad_wrapper(
 ) -> TupleDict:
     """Compile and execute grouped GEMM wgrad through the selected backend API."""
     if op_class._ARCH == "sm90" and sfa_tensor is not None:
-        raise NotImplementedError("grouped_gemm_wgrad_wrapper_sm90 supports BF16 operands only (no scale factors)")
+        raise NotImplementedError("The SM90 grouped GEMM wgrad supports BF16 operands only (no scale factors)")
     if sfa_tensor is not None and detect_framework(a_tensor) == "jax":
         from .jax_api import grouped_gemm_wgrad_jax_sm100
 
@@ -634,13 +640,113 @@ def grouped_gemm_wgrad_wrapper_sm100(
     return _grouped_gemm_wgrad_wrapper(GroupedGemmWgradSm100, **locals())
 
 
-def grouped_gemm_wgrad_wrapper_sm90(*args, **kwargs) -> TupleDict:
-    """:func:`grouped_gemm_wgrad_wrapper_sm100` on SM90 (Hopper): the same arguments and outputs, running the SM90 BF16 kernel."""
-    return _grouped_gemm_wgrad_wrapper(GroupedGemmWgradSm90, *args, **kwargs)
+def grouped_gemm_wgrad_backward(
+    a_tensor: torch.Tensor,
+    b_tensor: torch.Tensor,
+    sfa_tensor: Optional[torch.Tensor],
+    sfb_tensor: Optional[torch.Tensor],
+    offsets_tensor: torch.Tensor,
+    output_mode: str = "dense",
+    wgrad_tensor: Optional[torch.Tensor] = None,
+    wgrad_ptrs: Optional[torch.Tensor] = None,
+    global_scale_a: Optional[torch.Tensor] = None,
+    global_scale_b: Optional[torch.Tensor] = None,
+    acc_dtype: Optional[torch.dtype] = None,
+    wgrad_dtype: Optional[torch.dtype] = None,
+    mma_tiler_mn: Optional[Tuple[int, int]] = None,
+    cluster_shape_mn: Optional[Tuple[int, int]] = None,
+    sf_vec_size: int = 16,
+    sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
+    accumulate_on_output: bool = False,
+    input_order: WGradInputOrder | str = WGradInputOrder.Tensor2D,
+    current_stream: Optional[cuda.CUstream] = None,
+    *,
+    descriptor_workspace: Optional[torch.Tensor] = None,
+    atomic_counter_claim: bool = False,
+    scheduler_counter_tensor: Optional[torch.Tensor] = None,
+) -> TupleDict:
+    """Grouped GEMM wgrad (MoE weight gradient): per expert ``dW = A @ B`` over the expert's token range, on SM90 or SM100+.
+
+    The arguments and outputs are those of ``grouped_gemm_wgrad_wrapper_sm100`` (see
+    docs/operations/gemm_fusions/grouped_gemm_wgrad.md), and the call runs on the GPU that holds ``a_tensor``:
+
+    - SM100-class GPUs (tcgen05) run ``grouped_gemm_wgrad_wrapper_sm100``; ``mma_tiler_mn=None`` selects ``(256, 256)``.
+    - SM90 GPUs run the Hopper (WGMMA) BF16 kernel, which claims output tiles from its own atomic counter
+      (``atomic_counter_claim`` is accepted either way). It takes BF16 ``a_tensor`` / ``b_tensor``, a dense
+      ``wgrad_tensor`` (BF16, FP16 or FP32), the ``"tensor2d"`` input order and tiles with M in ``{64, 128}``.
+      Scale-factor and global-scale tensors, ``sf_fp8_dtype_override``, ``output_mode="discrete"`` / ``wgrad_ptrs``,
+      ``accumulate_on_output=True``, ``input_order="tensor_ragged"``, ``descriptor_workspace``,
+      ``scheduler_counter_tensor`` and a 256-row (2-CTA or wide) ``mma_tiler_mn`` raise ``ValueError``.
+
+    Args:
+        a_tensor: CUDA torch tensor, ``(M, tokens)`` operand A.
+        b_tensor: CUDA torch tensor, ``(tokens, N)`` operand B.
+        offsets_tensor: int32 or int64 ``(experts,)`` cumulative token ends.
+
+    Returns:
+        TupleDict with ``wgrad_tensor``.
+
+    Raises:
+        ValueError: ``a_tensor`` is not a CUDA torch tensor, or an argument the GPU's kernel does not support.
+        RuntimeError: the GPU is neither SM90 nor SM100-class.
+    """
+    args = dict(locals())
+    if not is_torch_tensor(a_tensor) or not a_tensor.is_cuda:
+        raise ValueError(f"grouped_gemm_wgrad_backward takes CUDA torch tensors; got a_tensor of type {type(a_tensor).__name__}")
+    from cudnn._device import device_info
+
+    ordinal = a_tensor.device.index
+    major, minor = device_info(ordinal).compute_capability
+    if has_tcgen05(major):
+        return grouped_gemm_wgrad_wrapper_sm100(**args)
+    if has_wgmma(major):
+        _check_sm90_arguments(**args)
+        return _grouped_gemm_wgrad_wrapper(_GroupedGemmWgradSm90, **args)
+    raise RuntimeError(f"grouped_gemm_wgrad_backward requires an SM90 or SM100-class GPU; cuda:{ordinal} is SM{major}{minor}")
 
 
-grouped_gemm_wgrad_wrapper_sm90.__signature__ = inspect.signature(grouped_gemm_wgrad_wrapper_sm100)
+def _check_sm90_arguments(
+    *,
+    sfa_tensor,
+    sfb_tensor,
+    global_scale_a,
+    global_scale_b,
+    sf_fp8_dtype_override,
+    output_mode,
+    wgrad_ptrs,
+    accumulate_on_output,
+    input_order,
+    mma_tiler_mn,
+    descriptor_workspace,
+    scheduler_counter_tensor,
+    **_,
+) -> None:
+    """Reject, by parameter name, what the SM90 wgrad kernel does not implement."""
+    for name, value in (
+        ("sfa_tensor", sfa_tensor),
+        ("sfb_tensor", sfb_tensor),
+        ("global_scale_a", global_scale_a),
+        ("global_scale_b", global_scale_b),
+        ("sf_fp8_dtype_override", sf_fp8_dtype_override),
+    ):
+        if value is not None:
+            raise ValueError(f"{name} is not supported on SM90, which runs the BF16 wgrad only (no block-scaled inputs)")
+    if output_mode != "dense":
+        raise ValueError(f"output_mode={output_mode!r} is not supported on SM90; pass a dense wgrad_tensor")
+    if wgrad_ptrs is not None:
+        raise ValueError("wgrad_ptrs (discrete output) is not supported on SM90; pass a dense wgrad_tensor")
+    if accumulate_on_output:
+        raise ValueError("accumulate_on_output=True is not supported on SM90")
+    if WGradInputOrder(input_order) != WGradInputOrder.Tensor2D:
+        raise ValueError(f"input_order={input_order!r} is not supported on SM90, which takes the tensor2d order only")
+    if mma_tiler_mn is not None and mma_tiler_mn[0] not in (64, 128):
+        raise ValueError(f"mma_tiler_mn={tuple(mma_tiler_mn)} is not supported on SM90; tile M must be 64 or 128 (no 2-CTA or wide tiles)")
+    if descriptor_workspace is not None:
+        raise ValueError("descriptor_workspace is not supported on SM90 (block-scaled WGrad only)")
+    if scheduler_counter_tensor is not None:
+        raise ValueError("scheduler_counter_tensor is not supported on SM90, whose kernel resets its own tile counter per call")
+
 
 grouped_gemm_wgrad_wrapper_sm100.supports_canonical_layouts = True
 grouped_gemm_wgrad_wrapper_sm100.supports_bf16_canonical_layouts = True
-grouped_gemm_wgrad_wrapper_sm90.supports_bf16_canonical_layouts = True
+grouped_gemm_wgrad_backward.supports_bf16_canonical_layouts = True
