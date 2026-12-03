@@ -66,7 +66,7 @@ def run(problem, schedule=None, generate_c=True, **kwargs):
     import cudnn
 
     with override_schedule(schedule):
-        return cudnn.ops.grouped_gemm_forward(
+        args = dict(
             a_tensor=problem["a"],
             padded_offsets=problem["offsets"],
             alpha_tensor=problem["alpha"],
@@ -76,8 +76,9 @@ def run(problem, schedule=None, generate_c=True, **kwargs):
             c_dtype=problem["out_dtype"],
             d_dtype=problem["out_dtype"],
             generate_c=generate_c,
-            **kwargs,
         )
+        # kwargs override the defaults above, so a test can replace any argument (e.g. the rejection cases).
+        return cudnn.ops.grouped_gemm_forward(**{**args, **kwargs})
 
 
 def check(problem, result):
