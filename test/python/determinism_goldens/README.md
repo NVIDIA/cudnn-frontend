@@ -221,6 +221,28 @@ Run the comparison from `test/python` with the checkout installed.
 python -m pytest -n0 -q gemm/batch_invariant/test_quantized_matmul.py::test_quantized_cluster_split_matches_workspace
 ```
 
+### Batch-invariant MXFP8 × MXFP4 weight alignment (2026-12-03)
+
+On SM100 (P2021), PyTorch 2.15.0+cu132, cuDNN 9.26.0 and CuTe DSL 4.8.1
+(CUDA 13.4 compiler), the focused alignment selection below reported **9 passed,
+60 deselected**. At M=8/300, N=128, K=512, weight views at byte offsets 32/64/96
+preserved the aligned call's output bytes and passed an independent FP64 reference.
+Launch recorders verified rejection before launch for tensor views and raw pointers,
+with unchanged output storage. Simulated SM100/SM103 require 32-byte alignment;
+simulated SM107 retains 16-byte alignment. Before the fix, the recorder regression
+reported **4 failed, 2 passed** because SM100/SM103 did not reject a 16-byte offset.
+
+```sh
+python -m pytest -n0 -q gemm/batch_invariant/test_quantized_dispatch.py gemm/batch_invariant/test_quantized_matmul.py -k 'mixed_weight or swizzled_scale'
+python -m pytest -n0 -q gemm/batch_invariant/test_dispatch.py gemm/batch_invariant/test_quantized_dispatch.py
+```
+
+The second selection reported **16 passed** on SM100. SM103 hardware was not run.
+The SM107 run on `fractal-ts2-134-hosted` failed during pytest initialization:
+`cudaGetDeviceCount` reported that GPU fabric was not ready; SM107 numerical
+coverage remains unverified. These checks cover forward binding and output bytes;
+they do not add backward or batch-invariance qualification or alter goldens.
+
 ### MXFP8 dGLU without its column outputs (2026-12-01)
 
 `gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py` launches the MXFP8 dSwiGLU kernel (SM100/SM103:
@@ -1199,6 +1221,31 @@ configurations, not general batch invariance across the engine's domain.
 Other GPU targets, the two SASS checks and the existing L1 time-slicing
 stress were not qualified by these runs. The existing L0 delayed-empty
 observer detector passed without changing its assertions.
+
+### Fixed SM107 D512 backward implementation: THD (2026-12-03)
+
+Engine 20608 now serves THD (packed and at independent per-port ragged
+offsets). `test_sdpa_bwd_sm107_d512_determinism.py` adds
+`test_thd_origins_replay_and_batch_invariance` and `test_thd_origins_golden`
+(the persisted comparison, separate so a runtime without a record skips only
+it), each in two cases: BF16 with token-major Stats and FP16 with head-major Stats,
+D512 GQA (4/2 heads), bottom-right causal, sequences 257/383, 93/129 and
+128/267 (q/kv). Every batch slot sits at its own physical origin with NaN
+gaps in the inputs and a sentinel in the gradient gaps. Each run checks all
+three gradients per sequence against the fp64 reference, untouched gaps and
+unmodified inputs, on fresh poisoned outputs and workspace. The target
+sequence is compared alone (two empty slots), in a batch of three,
+reordered, duplicated, and after scaling only its neighbours' upstream
+gradients; it is replayed eight times.
+
+On a cc 10.7 board (container with cuDNN 9.30, CuTe DSL
+4.8.0a0, CUDA 13.5, Torch 2.15.0a0) both cases and the four existing dense
+cases passed with `CUDNN_DETERMINISM_RECORD` set, then again in a separate
+process with `CUDNN_DETERMINISM_GOLDENS` pointing at the records (6 passed).
+The two new files are under runtime key `0529398308b28801`; no existing
+golden was replaced. As before, this establishes repeatability and batch
+isolation for the tested configurations, not general batch invariance, and
+the graph still declines deterministic mode.
 
 ### Explicit SM100 D512 half backward owners (2026-11-15)
 
