@@ -1013,7 +1013,7 @@ paged-pool rows hold NaN in these checks. Outputs stay within the usual toleranc
 
 The class is defined per GPU architecture and software stack: bytes are not promised across other architectures or
 across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the class. Additive bias is
-unsupported, and the split placement serves dense queries up to D256. Backward graphs do not take the note.
+unsupported, and the split placement serves dense queries, and THD queries over paged K/V, up to D256. Backward graphs do not take the note.
 
 ## SM90 D512-body additive-bias forward
 
