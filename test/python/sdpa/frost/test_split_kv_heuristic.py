@@ -1101,6 +1101,180 @@ def test_sm80_paged_decode_split_model_covers_its_fitted_domain(monkeypatch):
     assert fitted >= H._split_points(caps, facts, 128, 64, 1, 8)[0] > 1
 
 
+def _fp8_paged_d64_decode(device_cc=(10, 0), b=2, h_q=8, h_kv=2, s_q=1, s_kv=65536, window=None, sink=False, page=64, sm=B200_SMS, **kw):
+    """Facts of a paged per-tensor FP8 D64 decode graph, spelled as the swap-AB split study (f12_sm100_fp8_d64_swap_split) timed it."""
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+
+    banded = window is not None or s_q > 1
+    fields = dict(
+        b=b,
+        h_q=h_q,
+        h_kv=h_kv,
+        s_q=s_q,
+        s_kv=s_kv,
+        d_qk=64,
+        d_v=64,
+        dtype=cudnn.data_type.FP8_E4M3,
+        dtype_o=cudnn.data_type.FP8_E4M3,
+        is_fp8=True,
+        causal=banded,
+        bottom_right=banded,
+        window_left=window,
+        has_sink=sink,
+        has_paged_kv=True,
+        page_size=page,
+        padded=True,
+        device_cc=tuple(device_cc),
+        device_sm_count=sm,
+    )
+    fields.update(kw)
+    return ga.SdpaGraphFacts(**fields)
+
+
+def _swap_ab_split(facts):
+    """The split of the first swap-AB plan recommend() proposes (None when it proposes none)."""
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics
+
+    offered = next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids()
+    swap = offered["sdpa_fwd_sm100_d128_fp8_swap_ab"]
+    return next((p.knobs.split_kv for p in heuristics.recommend("A", facts, offered) if p.engine_id == swap), None)
+
+
+def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
+    """Paged per-tensor FP8 D64 decode with S_q x G <= 8 on cc 10.0 / 10.3, window and sink or not, splits with the swap-AB
+    constants; D128, more live rows, THD, a dense cache and another row keep theirs."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics as H
+
+    caps = _row_caps("sdpa_fwd_prefill_sm100_fp8")
+    facts = _fp8_paged_d64_decode()
+
+    def packed(f):
+        return f.h_q // f.h_kv
+
+    inside = (
+        facts,
+        replace(facts, device_cc=(10, 3)),
+        replace(facts, has_sink=True, window_left=128, causal=True, bottom_right=True),
+        replace(facts, h_q=8, h_kv=2, s_q=2, causal=True, bottom_right=True),
+        replace(facts, h_q=16, h_kv=2),
+        replace(facts, h_q=8, h_kv=8),
+    )
+    for f in inside:
+        assert H._split_model_overrides(caps, f, 16, packed(f), 1) == H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
+    outside = (
+        replace(facts, d_qk=128, d_v=128),
+        replace(facts, h_q=16, h_kv=2, s_q=2, causal=True, bottom_right=True),
+        replace(facts, h_q=32, h_kv=2),
+        replace(facts, thd=True),
+        replace(facts, has_paged_kv=False, page_size=0),
+    )
+    for f in outside:
+        assert H._split_model_overrides(caps, f, 16, packed(f), 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
+    # Inside the facts domain, an unpacked GQA candidate resolves to multi-Q and keeps the shared model.
+    for f in (facts, replace(facts, h_q=6, h_kv=2, s_q=2, causal=True, bottom_right=True)):
+        assert H._split_model_overrides(caps, f, 128, 1, 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT, f
+    sm107 = _row_caps("sdpa_fwd_prefill_sm107_fp8")
+    assert H._split_model_overrides(sm107, replace(facts, device_cc=(10, 7)), 16, 4, 1) != H._SM100_FP8_D64_PAGED_SWAP_SPLIT
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+def test_sm100_fp8_paged_swap_route_stays_in_its_split_domain(device_cc):
+    """The automatic paged swap-AB route and its split model share one domain: logical D64 / V64 with the packed S_q x G
+    <= 8. Narrower widths pad to the same tile, and an unpacked GQA candidate can fit eight rows when the packed group does
+    not; both keep the multi-Q route, so no swap-AB plan carries a split the model never priced."""
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics
+
+    offered = next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids()
+    swap = offered["sdpa_fwd_sm100_d128_fp8_swap_ab"]
+    for window in (None, 128):
+        assert heuristics.recommend("A", _fp8_paged_d64_decode(device_cc, window=window), offered)[0].engine_id == swap, window
+        outside = [dict(d_qk=d_qk, d_v=d_v) for d_qk, d_v in ((32, 64), (64, 32), (48, 48), (16, 16))]
+        outside.append(dict(h_q=6, h_kv=2, s_q=4, s_kv=16384, page=16))
+        for kw in outside:
+            plans = heuristics.recommend("A", _fp8_paged_d64_decode(device_cc, window=window, **kw), offered)
+            assert plans and all(p.engine_id != swap for p in plans), (kw, window)
+        for h_q, h_kv in ((8, 2), (8, 8)):
+            facts = _fp8_paged_d64_decode(device_cc, window=window, h_q=h_q, h_kv=h_kv)
+            for p in heuristics.recommend("A", facts, offered):
+                if p.engine_id == swap:
+                    assert p.knobs.pack_gqa or h_q == h_kv, (h_q, h_kv, window, p.knobs)
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+def test_sm100_fp8_paged_swap_split_prices_only_swap_ab_plans(device_cc, monkeypatch):
+    """The swap-AB split constants reach only plans that resolve to the swap-AB body: perturbing them leaves every other
+    plan's split unchanged (an unpacked multi-Q plan on the same facts included) and moves a swap-AB plan's."""
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd import heuristics as H
+
+    offered = next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids()
+    swap = offered["sdpa_fwd_sm100_d128_fp8_swap_ab"]
+    cells = [_fp8_paged_d64_decode(device_cc, h_q=6, h_kv=2, s_q=2, s_kv=16384, page=16, window=w) for w in (None, 128, 1024)]
+    cells.append(_fp8_paged_d64_decode(device_cc))
+
+    def plans():
+        return [[(p.engine_id, p.knobs) for p in H.recommend("A", f, offered)] for f in cells]
+
+    before = plans()
+    monkeypatch.setattr(H, "_SM100_FP8_D64_PAGED_SWAP_SPLIT", dict(H._SM100_FP8_D64_PAGED_SWAP_SPLIT, cta_cost=1000.0, min_tiles=64))
+    after = plans()
+    assert [[k for e, k in c if e != swap] for c in before] == [[k for e, k in c if e != swap] for c in after]
+    assert [k for e, k in before[-1] if e == swap] != [k for e, k in after[-1] if e == swap]
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+def test_sm100_fp8_paged_d64_swap_split_counts_the_window(device_cc):
+    """The swap-AB tile splits the window-clipped KV range of its S_q live tokens, so a windowed graph's split is bounded by
+    those tiles, not the cache's nor a whole Q tile's (MHA included), and a windowed sink graph splits there like any other
+    (the combine folds the sink once)."""
+    from cudnn.sdpa.fwd import heuristics as H
+
+    for sink in (False, True):
+        for window in (128, 1024):
+            for heads in (dict(), dict(h_q=8, h_kv=8, b=8, s_kv=16384, page=16), dict(h_q=8, h_kv=8, b=8, s_q=2, s_kv=16384, page=16)):
+                f = _fp8_paged_d64_decode(device_cc, window=window, sink=sink, **heads)
+                split = _swap_ab_split(f)
+                tiles = H._swa_kv_tiles(f, token_span=f.s_q, tile_n=128)
+                assert split is not None and split * H._SM100_FP8_D64_PAGED_SWAP_SPLIT["min_tiles"] <= max(tiles, 1), (sink, window, heads, split, tiles)
+        assert _swap_ab_split(_fp8_paged_d64_decode(device_cc, window=1024, sink=sink)) > 1, sink
+
+
+# Recorded swap-AB split ladders (study f12_sm100_fp8_d64_swap_split pass B, train grid, B200 and B300 x86_64): every cell's
+# kernel time in us at each split the chooser can return. Bounds sit above the fitted regret (geomean 1.010, worst 1.16).
+_SWAP_SPLIT_LADDERS = "swap_split_ladders_sm100_fp8_d64.json"
+_SWAP_SPLIT_GEOMEAN_BOUND = 1.03
+_SWAP_SPLIT_CELL_BOUND = 1.25
+
+
+def test_sm100_fp8_paged_d64_swap_split_is_near_best_on_recorded_ladders():
+    import json
+    import math
+    from pathlib import Path
+
+    cells = json.loads((Path(__file__).parent / _SWAP_SPLIT_LADDERS).read_text())
+    by_cc, over = {}, []
+    for c in cells:
+        f = _fp8_paged_d64_decode(
+            c["cc"], b=c["b"], h_q=c["h_q"], h_kv=c["h_kv"], s_q=c["s_q"], s_kv=c["s_kv"], window=c["window"], sink=c["sink"], page=c["page"], sm=c["sm"]
+        )
+        split = _swap_ab_split(f)
+        ladder = {int(k): v for k, v in c["us"].items()}
+        assert split in ladder, (c, split)
+        regret = ladder[split] / min(ladder.values())
+        by_cc.setdefault(tuple(c["cc"]), []).append(regret)
+        if regret > _SWAP_SPLIT_CELL_BOUND:
+            over.append((round(regret, 3), split, c))
+    assert not over, over
+    for cc, regrets in by_cc.items():
+        geomean = math.exp(sum(map(math.log, regrets)) / len(regrets))
+        assert geomean <= _SWAP_SPLIT_GEOMEAN_BOUND, (cc, geomean)
+
+
 def test_mxfp8_sink_keeps_the_unsplit_plan():
     from dataclasses import replace
 
