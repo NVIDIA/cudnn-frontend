@@ -1241,7 +1241,9 @@ def _compute_warp_group(
             q_row_safe = cute.math.max(cutlass.Int32(0), cute.math.min(q_row, seqlen_q - cutlass.Int32(1)))
             row_scale = cutlass.Float32(arith.select((q_row < seqlen_q).ir_value(), cutlass.Float32(1.0).ir_value(), cutlass.Float32(0.0).ir_value()))
         else:
-            q_row_safe = q_row
+            # Dense rows past S_q are never consumed, but the tail tile still loads their scalars: lse is the caller's
+            # [B, H, S_q] tensor, so keep the address inside it.
+            q_row_safe = cute.math.max(cutlass.Int32(0), cute.math.min(q_row, seqlen_q - cutlass.Int32(1)))
             row_scale = cutlass.Float32(1.0)
 
         # Per-q-row scalars, hoisted once per tile.  Both arrive RAW: the host
