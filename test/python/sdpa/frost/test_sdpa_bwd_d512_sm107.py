@@ -34,7 +34,6 @@ import torch
 
 import cudnn
 from frost_test_utils import (
-    _SM,
     arch_known_to_the_dsl,
     assert_no_new_spills,
     process_watchdog,
