@@ -121,10 +121,8 @@ class CfgD256:
     # LPT_L2 head grouping are derived from it.
     QH_PER_KH: int = 1
     # Heads packed into one Q tile row-group under PACK_GQA (the kernel's
-    # HEADS_PER_TILE): QH_PER_KH when the group divides TILE_M, else -- the
-    # d128 / d256 f16 kernels only -- its largest divisor that does
-    # (pack_gqa_group_size); QH_PER_KH // PACK_G packed heads then share one KV
-    # head.  1 when unpacked.  Distinct from QH_PER_KH on purpose: conflating
+    # HEADS_PER_TILE): QH_PER_KH whenever it fits TILE_M, leaving TILE_M % QH_PER_KH
+    # dead tail rows.  1 when unpacked.  Distinct from QH_PER_KH on purpose: conflating
     # the pack size with the GQA ratio would mis-mask MTP rows.
     PACK_G: int = 1
 
