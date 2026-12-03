@@ -114,6 +114,7 @@ def test_deterministic_request_takes_the_pair(monkeypatch, cc):
         dict(d=64),
         dict(d=64, hkv=2, left_bound=127),
         dict(d=64, hkv=1, grad_dtypes=(cudnn.data_type.HALF,) * 3),
+        dict(d=64, s=255, skv=128, left_bound=128),
     ):
         assert _mismatch(monkeypatch, cc=cc, deterministic=True, **kw) is None, kw
     for kw in (dict(d=_D), dict(d=64), dict(d=64, left_bound=127)):
@@ -129,10 +130,11 @@ def test_deterministic_request_takes_the_pair(monkeypatch, cc):
         (dict(cc=(12, 0)), "requires SM100"),
         (dict(hkv=3), "GQA"),
         (dict(left_bound=64), "sliding window at d64 only"),
+        (dict(deterministic=True, d=64, s=256, skv=128, left_bound=128), "every query row keeps a key"),
         (dict(bottom_right=True), "bottom-right"),
         (dict(d=64, hkv=1, grad_dtypes=(cudnn.data_type.HALF,) * 3), "FP16 gradients"),
     ],
-    ids=["d256", "sm110", "sm120", "gqa", "window", "bottom-right", "fp16-grouped-d64"],
+    ids=["d256", "sm110", "sm120", "gqa", "window", "deterministic-window-empty-query-tile", "bottom-right", "fp16-grouped-d64"],
 )
 def test_row_declines(monkeypatch, kw, needle):
     reason = _mismatch(monkeypatch, **kw)

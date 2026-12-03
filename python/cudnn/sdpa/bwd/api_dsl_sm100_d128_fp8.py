@@ -147,6 +147,10 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
             not (h > hk and d == 64 and self.grad_dtype == torch.float16) or d128_fp8_on_pair(d, self.window_size_left, self.deterministic),
             "FP16 gradients are not served on the grouped d64 route",
         )
+        require(
+            not d128_fp8_on_pair(d, self.window_size_left, self.deterministic) or self.window_size_left is None or sq <= sk + self.window_size_left,
+            "the pair serves a sliding window while every query row keeps a key (S_q <= S_kv + window_size_left)",
+        )
         for role in ROLES[:9]:
             desc = getattr(self, role + "_desc")
             if role == "stats":

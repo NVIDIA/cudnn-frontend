@@ -2643,6 +2643,9 @@ def _sm100_d128_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) ->
     on_pair = _sm100_q.d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic)
     if facts.d_qk == 64 and facts.h_q != facts.h_kv and facts.dtype_o == cudnn.data_type.HALF and not on_pair:
         return "FP16 gradients are not served on the grouped d64 route"
+    # The pair's dQ consumer waits for a first K stage even when a query tile's window holds no key.
+    if on_pair and facts.window_left is not None and facts.s_q > facts.s_kv + facts.window_left:
+        return "the fp8 pair serves a sliding window while every query row keeps a key (S_q <= S_kv + left offset)"
     return None
 
 
