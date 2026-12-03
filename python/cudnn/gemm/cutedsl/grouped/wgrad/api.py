@@ -610,11 +610,20 @@ grouped_gemm_wgrad_wrapper_sm100.supports_bf16_canonical_layouts = True
 
 
 def _check_backward_gpu(a_tensor) -> None:
-    """Raise unless the operands' GPU (the current GPU for JAX arrays) is SM100+ with tcgen05."""
+    """Raise unless the operands' GPU (the current GPU for traced or multi-device JAX arrays) is SM100+ with tcgen05."""
     if not cuda_is_available():
         raise RuntimeError("CUDA is not available")
-    device = get_device(a_tensor) if detect_framework(a_tensor) == "torch" else None
-    major, minor = get_compute_capability(device.index if device is not None and device.type == "cuda" else None)
+    framework = detect_framework(a_tensor)
+    device = get_device(a_tensor) if framework == "torch" else None
+    device_index = device.index if device is not None and device.type == "cuda" else None
+    if framework == "jax":
+        import jax
+
+        # A traced operand has no placement under jax.jit; check the current GPU for it.
+        devices = () if isinstance(a_tensor, jax.core.Tracer) else a_tensor.devices()
+        if len(devices) == 1 and next(iter(devices)).platform == "gpu":
+            device_index = next(iter(devices)).local_hardware_id
+    major, minor = get_compute_capability(device_index)
     if not has_tcgen05(major):
         raise RuntimeError(f"grouped_gemm_wgrad_backward requires SM100+ with tcgen05 (not cc 12.x), found SM{major * 10 + minor}")
 

@@ -352,6 +352,23 @@ def test_jax_wgrad_rejects_invalid_sf():
         jax.jit(cudnn.grouped_gemm_wgrad_jax_sm100)(**inputs)
 
 
+def test_jax_wgrad_backward_checks_the_operand_gpu(monkeypatch):
+    """An eager array is checked on its own GPU; a traced one, which has no placement, on the current GPU."""
+    skip_unless_sm100()
+    import cudnn
+    from cudnn.gemm.cutedsl.grouped.wgrad import api as wgrad_api
+
+    arrays = wgrad_problem((256,))
+    inputs = {name: jnp.asarray(array) for name, array in arrays.items()}
+    operand_gpu = next(iter(inputs["a_tensor"].devices())).local_hardware_id
+    # The operand's GPU reports SM100 and the current GPU SM90.
+    monkeypatch.setattr(wgrad_api, "get_compute_capability", lambda device_index=None: (10, 0) if device_index == operand_gpu else (9, 0))
+    backward = partial(cudnn.ops.grouped_gemm_wgrad_backward, sf_vec_size=32)
+    assert_outputs(backward(**inputs), cudnn.grouped_gemm_wgrad_wrapper_sm100(**torch_inputs(arrays), sf_vec_size=32))
+    with pytest.raises(RuntimeError, match="grouped_gemm_wgrad_backward requires SM100"):
+        jax.jit(backward)(**inputs)
+
+
 @pytest.mark.parametrize("b_major,fp8_output,with_prob", [("k", False, True), ("n", False, True), ("k", True, False), ("n", True, True)])
 @pytest.mark.parametrize("experts", [1, 4])
 @pytest.mark.parametrize("shared_wrapper", [False, True], ids=["jax_entry", "wrapper"])
