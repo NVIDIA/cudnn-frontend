@@ -5,6 +5,11 @@ SM100+ APIs for grouped MoE weight gradients. The same public surface dispatches
 BF16 inputs to the BF16 kernel and preserves the legacy FP4/FP8 block-scaled
 backend.
 
+`cudnn.ops.grouped_gemm_wgrad_backward` is the public entry, used in the
+examples below. On an SM100-family GPU (tcgen05) it runs
+`grouped_gemm_wgrad_wrapper_sm100`, the existing SM100-only name with the same
+arguments and outputs; other GPUs raise `RuntimeError`.
+
 The CuTe DSL dependencies both APIs need ship with the package:
 
 ```bash
@@ -134,7 +139,7 @@ workspace = torch.empty(
     dtype=torch.uint8,
     device=a_tensor.device,
 )
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=sfa_tensor,
@@ -158,7 +163,7 @@ Dense BF16 output:
 import cudnn
 import torch
 
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=None,
@@ -186,7 +191,7 @@ wgrad_ptrs = torch.tensor(
     device="cuda",
 )
 
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=None,
@@ -239,7 +244,7 @@ For a discrete class instance, replace `sample_wgrad` with
 #### Wrapper
 
 ```python
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=sfa_tensor,
@@ -372,7 +377,7 @@ helper kernel in any mode.
 
 ### Streaming readiness signal (BF16)
 
-`streaming_signal_rows=R` (a keyword of `grouped_gemm_wgrad_wrapper_sm100`,
+`streaming_signal_rows=R` (a keyword of `cudnn.ops.grouped_gemm_wgrad_backward`,
 `GroupedGemmWgradSm100` and the BF16 kernel; 0 by default, which generates the
 same code as without it; else a multiple of the K tile, 64 rows for 16-bit
 inputs) makes the BF16 kernel wait for a producer of the token

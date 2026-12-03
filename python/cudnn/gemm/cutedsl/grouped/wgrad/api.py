@@ -18,11 +18,14 @@ from cudnn.cpp_launcher import cpp_launched
 from cudnn.gemm.cutedsl.grouped.unfused._bf16_api import _validate_pointer_tensor
 from cudnn.tensor_adapter import (
     canonicalize_unit_dim_strides,
+    cuda_is_available,
     detect_framework,
     framework_dtype,
+    get_compute_capability,
     get_device,
     get_shape,
     get_strides,
+    has_tcgen05,
 )
 
 from ..backend_utils import (
@@ -603,3 +606,54 @@ def grouped_gemm_wgrad_wrapper_sm100(
 
 grouped_gemm_wgrad_wrapper_sm100.supports_canonical_layouts = True
 grouped_gemm_wgrad_wrapper_sm100.supports_bf16_canonical_layouts = True
+
+
+def _check_backward_gpu(a_tensor) -> None:
+    """Raise unless the operands' GPU (the current GPU for JAX arrays) is SM100+ with tcgen05."""
+    if not cuda_is_available():
+        raise RuntimeError("CUDA is not available")
+    device = get_device(a_tensor) if detect_framework(a_tensor) == "torch" else None
+    major, minor = get_compute_capability(device.index if device is not None and device.type == "cuda" else None)
+    if not has_tcgen05(major):
+        raise RuntimeError(f"grouped_gemm_wgrad_backward requires SM100+ with tcgen05 (not cc 12.x), found SM{major * 10 + minor}")
+
+
+def grouped_gemm_wgrad_backward(
+    a_tensor: torch.Tensor,
+    b_tensor: torch.Tensor,
+    sfa_tensor: torch.Tensor,
+    sfb_tensor: torch.Tensor,
+    offsets_tensor: torch.Tensor,
+    output_mode: str = "dense",
+    wgrad_tensor: Optional[torch.Tensor] = None,
+    wgrad_ptrs: Optional[torch.Tensor] = None,
+    global_scale_a: Optional[torch.Tensor] = None,
+    global_scale_b: Optional[torch.Tensor] = None,
+    acc_dtype: Optional[torch.dtype] = None,
+    wgrad_dtype: Optional[torch.dtype] = None,
+    mma_tiler_mn: Tuple[int, int] = (256, 256),
+    cluster_shape_mn: Optional[Tuple[int, int]] = None,
+    sf_vec_size: int = 16,
+    sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
+    accumulate_on_output: bool = False,
+    input_order: WGradInputOrder | str = WGradInputOrder.Tensor2D,
+    current_stream: Optional[cuda.CUstream] = None,
+    *,
+    descriptor_workspace: Optional[torch.Tensor] = None,
+    atomic_counter_claim: bool = False,
+    scheduler_counter_tensor: Optional[torch.Tensor] = None,
+    streaming_signal: Optional[torch.Tensor] = None,
+    streaming_signal_rows: int = 0,
+) -> TupleDict:
+    """Grouped GEMM wgrad backward: the public entry, selected by the operands' GPU.
+
+    Takes the arguments of :func:`grouped_gemm_wgrad_wrapper_sm100` and returns the same ``TupleDict``. SM100-family
+    GPUs with tcgen05 run :func:`grouped_gemm_wgrad_wrapper_sm100`; other GPUs raise ``RuntimeError``. See
+    docs/operations/gemm_fusions/grouped_gemm_wgrad.md.
+    """
+    _check_backward_gpu(a_tensor)
+    return grouped_gemm_wgrad_wrapper_sm100(**locals())
+
+
+grouped_gemm_wgrad_backward.supports_canonical_layouts = True
+grouped_gemm_wgrad_backward.supports_bf16_canonical_layouts = True

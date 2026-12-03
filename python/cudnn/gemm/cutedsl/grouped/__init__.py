@@ -105,6 +105,7 @@ __all__ = [
     "grouped_gemm_glu_hadamard_quant_jax_forward",
     "INT64_OFFSETS",
     "DGLU_OPTIONAL_SFD_COL",
+    "BF16_WGRAD_STREAMING_SIGNAL",
 ]
 
 # Lazy: the jax entry points import jax/cutlass.jax, which must not be pulled in

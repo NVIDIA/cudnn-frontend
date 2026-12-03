@@ -778,6 +778,8 @@ def test_canonical_jax_wrappers_without_torch():
         sf_t = jnp.full((256, 8), 127, jnp.uint8)
         out = jax.jit(wgrad)(a, a, sf_t, sf_t, offsets)
         np.testing.assert_array_equal(np.asarray(out['wgrad_tensor']).astype(np.float32), 256)
+        out = jax.jit(partial(cudnn.ops.grouped_gemm_wgrad_backward, sf_vec_size=32))(a, a, sf_t, sf_t, offsets)
+        np.testing.assert_array_equal(np.asarray(out['wgrad_tensor']).astype(np.float32), 256)
         quant = partial(grouped_gemm_quant_wrapper_sm100, sf_vec_size=32, generate_amax=False)
         out = jax.jit(quant)(a, sf, offsets, ones, b_tensor=b, sfb_tensor=sf)
         np.testing.assert_array_equal(np.asarray(out['d_tensor']).astype(np.float32), 256)

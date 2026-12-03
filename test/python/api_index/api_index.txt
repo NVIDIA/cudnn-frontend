@@ -849,6 +849,7 @@ cudnn.gemm.cutedsl.discrete_grouped.discrete_grouped_gemm_dswiglu_wrapper_sm100
 cudnn.gemm.cutedsl.discrete_grouped.discrete_grouped_gemm_swiglu_jax_sm100
 cudnn.gemm.cutedsl.discrete_grouped.discrete_grouped_gemm_swiglu_wrapper_sm100
 cudnn.gemm.cutedsl.grouped
+cudnn.gemm.cutedsl.grouped.BF16_WGRAD_STREAMING_SIGNAL
 cudnn.gemm.cutedsl.grouped.DGLU_OPTIONAL_SFD_COL
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.check_support
@@ -1700,6 +1701,7 @@ cudnn.ops.gqa_attention_backward
 cudnn.ops.gqa_attention_forward
 cudnn.ops.gqa_attention_workspace_size
 cudnn.ops.grouped_gemm_dglu_backward
+cudnn.ops.grouped_gemm_wgrad_backward
 cudnn.ops.hstu_attention_backward
 cudnn.ops.hstu_attention_backward_jax
 cudnn.ops.hstu_attention_forward

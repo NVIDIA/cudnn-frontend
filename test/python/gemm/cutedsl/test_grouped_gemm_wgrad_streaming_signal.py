@@ -163,13 +163,13 @@ def test_preset_signal_matches_plain_launch(config, signal_rows, variant, majors
 
 @pytest.mark.L0
 def test_wrapper_preset_signal_matches_plain_launch():
-    """The wrapper and the class API take the signal: the same bytes as the plain launch."""
+    """The public entry takes the signal: the same bytes as the plain launch."""
     config = L0_CONFIGS[1]
     problem = _problem("mn")
     expected = _plain(problem, config)
     signal = torch.arange(_entries(256), dtype=torch.int32, device="cuda")
     output = torch.full_like(problem["output"], float("nan"))
-    cudnn.grouped_gemm_wgrad_wrapper_sm100(
+    cudnn.ops.grouped_gemm_wgrad_backward(
         a_tensor=problem["a"],
         b_tensor=problem["b"],
         sfa_tensor=None,
@@ -281,7 +281,7 @@ def test_signal_off_compiles_the_plain_kernel(tmp_path):
     assert acquires[1] > acquires[0], f"the signaled kernel has no extra acquire loads: {acquires}"
 
     def call(**options):
-        cudnn.grouped_gemm_wgrad_wrapper_sm100(
+        cudnn.ops.grouped_gemm_wgrad_backward(
             a_tensor=problem["a"],
             b_tensor=problem["b"],
             sfa_tensor=None,
@@ -394,7 +394,7 @@ def test_api_rejects_bad_signal():
     }
     for name, options in bad.items():
         with pytest.raises(ValueError, match="streaming_signal"):
-            cudnn.grouped_gemm_wgrad_wrapper_sm100(**common, **options)
+            cudnn.ops.grouped_gemm_wgrad_backward(**common, **options)
         torch.cuda.synchronize()
 
     fp8 = torch.zeros((256, 512), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
@@ -432,3 +432,32 @@ def test_api_rejects_unsupported_arch(monkeypatch, capability):
     )
     with pytest.raises(RuntimeError, match="SM100"):
         op.check_support()
+
+
+@pytest.mark.L0
+def test_wgrad_backward_keeps_the_wrapper_signature():
+    """cudnn.ops.grouped_gemm_wgrad_backward takes the parameters of grouped_gemm_wgrad_wrapper_sm100."""
+    import inspect
+
+    assert inspect.signature(cudnn.ops.grouped_gemm_wgrad_backward) == inspect.signature(cudnn.grouped_gemm_wgrad_wrapper_sm100)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("capability", [(9, 0), (12, 0)], ids=["sm90", "sm120"])
+def test_wgrad_backward_rejects_other_gpus(monkeypatch, capability):
+    """cudnn.ops.grouped_gemm_wgrad_backward runs on SM100-family GPUs only."""
+    from cudnn.gemm.cutedsl.grouped.wgrad import api as wgrad_api
+
+    monkeypatch.setattr(wgrad_api, "get_compute_capability", lambda device_index=None: capability)
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=GROUPS, m=256, n=256)
+    with pytest.raises(RuntimeError, match="grouped_gemm_wgrad_backward requires SM100"):
+        cudnn.ops.grouped_gemm_wgrad_backward(
+            a_tensor=problem["a"],
+            b_tensor=problem["b"],
+            sfa_tensor=None,
+            sfb_tensor=None,
+            offsets_tensor=problem["offsets"],
+            wgrad_tensor=problem["output"],
+            streaming_signal=torch.full((_entries(256),), -1, dtype=torch.int32, device="cuda"),
+            streaming_signal_rows=256,
+        )
