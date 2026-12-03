@@ -1902,6 +1902,71 @@ def test_a_plan_needing_more_than_the_device_holds_is_skipped(monkeypatch, limit
     assert g.selected_engine.name == ("stub" if limit is None else "hungry")
 
 
+def _sized(name, offset, need):
+    """A stub engine whose plans need ``need`` workspace bytes."""
+
+    class Sized(StubEngine):
+        def build_plan(self, graph, plan, ctx=None):
+            built = super().build_plan(graph, plan, ctx)
+            built.get_workspace_size = lambda: need
+            return built
+
+    Sized.name, Sized.engine_id = name, _FAKE + offset
+    return Sized()
+
+
+def _walk(monkeypatch, *engines, limit=None, pin=None):
+    """Build a graph whose ranked list is ``engines`` in order on a 8192-byte GPU; return the selected engine's name."""
+    from cudnn.engines.base import PlanConfig
+
+    _device_of_bytes(monkeypatch, 8192)
+    _ranking(monkeypatch, lambda graph, engines, backend_plans, modes=None: [PlanConfig(e.engine_id, None) for e in engines])
+    g = pygraph()
+    _offer(monkeypatch, *engines)
+    g.matmul(torch.randn(2, 3), torch.randn(3, 2))
+    g._lowered_graph = _FakeBackend()
+    g._lowered_graph.deselect_workspace_greater_than = lambda limit: None
+    g._cpp_plans_created = g._cpp_bog_done = True
+    if limit is not None:
+        g.deselect_workspace_greater_than(limit)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans()
+    if pin is not None:
+        g.select_plan(_index_of(g, pin))
+    g.check_support()
+    g.build_plans()
+    assert g._is_built
+    return g.selected_engine.name
+
+
+@pytest.mark.parametrize("need,expected", [(4096, "big"), (4097, "small"), (8192, "small")])
+def test_a_plan_over_half_the_gpu_yields_to_a_later_plan(monkeypatch, need, expected):
+    """With no caller limit, a built plan whose workspace exceeds half of its GPU's memory is passed over for a later entry that
+    builds within it; at exactly half it is kept."""
+    assert _walk(monkeypatch, _sized("big", 80, need), _sized("small", 81, 16)) == expected
+
+
+def test_the_deferred_plan_serves_when_no_later_entry_fits(monkeypatch):
+    """The over-share plan is the fallback: later entries that decline or also exceed the share leave it selected."""
+
+    class BuildDeclines(StubEngine):
+        name = "declines"
+        engine_id = _FAKE + 82
+
+        def build_plan(self, graph, plan, ctx=None):
+            raise NotImplementedError("declines: no")
+
+    assert _walk(monkeypatch, _sized("big", 83, 6000), BuildDeclines(), _sized("bigger", 84, 7000)) == "big"
+    assert _walk(monkeypatch, _sized("big", 85, 6000)) == "big"
+
+
+def test_a_caller_limit_or_a_pin_keeps_the_over_share_plan(monkeypatch):
+    """deselect_workspace_greater_than() states what the caller can allocate, and select_plan() is strict: neither is second-guessed."""
+    assert _walk(monkeypatch, _sized("big", 86, 6000), _sized("small", 87, 16), limit=1 << 20) == "big"
+    assert _walk(monkeypatch, _sized("big", 88, 6000), _sized("small", 89, 16), pin="big") == "big"
+
+
 def test_a_cached_plan_is_capped_by_the_gpu_it_was_built_for(monkeypatch):
     """A rebuild reuses a compiled plan on the GPU it was built for, so a smaller GPU made current since does not reject it; a
     caller's limit still applies."""
