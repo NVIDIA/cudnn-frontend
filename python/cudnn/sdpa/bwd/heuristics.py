@@ -122,7 +122,7 @@ def _leads(spec: EngineSpec, facts) -> bool:
             and facts.thd
             and facts.window_left is None
             and (facts.d_qk, facts.d_v) == (128, 128)
-            and not thd_capacity_shaped(facts, D128_CAPACITY_MIN_B.get(facts.device_cc, 8))
+            and not (facts.device_cc in D128_CAPACITY_MIN_B and thd_capacity_shaped(facts, D128_CAPACITY_MIN_B[facts.device_cc]))
         )
     if name == "sdpa_bwd_sm100_d256":
         return _d256_leads(facts)
@@ -231,14 +231,15 @@ parity against the backend (+1.6 % at 16K, noise at 8K) and trail, as on cc 10.0
 
 SM100_D256_BWD_RAGGED_MASKFREE_MAX_S_Q = 4095  # mask-free ragged THD d256 past this length: 0.95-1.10 of the backend
 
-D128_CAPACITY_MIN_B = {(10, 0): 8, (10, 3): 8, (10, 7): 4}
+D128_CAPACITY_MIN_B = {(10, 3): 8}  # parts where the d128 backward's capacity-shaped THD rows are not yet measured against the backend
 SM100_D256_CAPACITY_MIN_B = 4
 
 
 def thd_capacity_shaped(facts, min_b: int) -> bool:
     """A THD graph whose per-sequence extent S_q spans the whole declared token total, over at least ``min_b`` sequences
-    (TransformerEngine's backward declares B a bucket of 32 and S_q the token capacity). The backward's work follows the
-    declared S_q, not the live tokens, so the d128 / d256 lead boxes leave such graphs to the backend."""
+    (TransformerEngine's backward declares B a bucket of 32 and S_q the token capacity). The d256 backward's grids follow
+    B x S_q, not the packed totals, so its lead box leaves such graphs to the backend; the d128 backward sizes its grids by
+    the packed totals, and its box defers only on the parts in ``D128_CAPACITY_MIN_B``."""
     total = facts.max_total_seq_len_q
     return bool(facts.thd and total is not None and facts.s_q >= int(total) and facts.b >= min_b)
 
