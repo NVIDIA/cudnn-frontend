@@ -49,7 +49,8 @@ symbols_to_import = [
 for symbol_name in symbols_to_import:
     globals()[symbol_name] = getattr(_pybind_module, symbol_name)
 
-for _optional_symbol in [
+# Built only when the extension was compiled with them.
+_OPTIONAL_PYBIND_SYMBOLS = (
     "causal_conv1d_forward",
     "causal_conv1d_backward",
     "causal_conv1d_nwh_forward",
@@ -57,6 +58,8 @@ for _optional_symbol in [
     "b2b_causal_conv1d_forward",
     "b2b_causal_conv1d_backward",
     "gnn_agg_op",
+    "gnn_agg_hg_basis_post_forward",
+    "gnn_agg_hg_basis_post_backward",
     "gnn_agg_simple_forward",
     "gnn_agg_simple_backward",
     "gnn_activation_op",
@@ -64,12 +67,15 @@ for _optional_symbol in [
     "gnn_mha_gat_backward",
     "gnn_mha_gat_v2_forward",
     "gnn_mha_gat_v2_backward",
+    "gnn_mha_simple_forward",
+    "gnn_mha_simple_backward",
     "fft_causal_conv1d_forward",
     "fft_causal_conv1d_backward",
     "long_fft_causal_conv1d_get_buffer_sizes",
     "long_fft_causal_conv1d_forward",
     "long_fft_causal_conv1d_backward",
-]:
+)
+for _optional_symbol in _OPTIONAL_PYBIND_SYMBOLS:
     if hasattr(_pybind_module, _optional_symbol):
         globals()[_optional_symbol] = getattr(_pybind_module, _optional_symbol)
 
@@ -323,26 +329,7 @@ from typing import Any
 
 _EAGER_PUBLIC_NAMES = (
     *symbols_to_import,
-    *(
-        symbol
-        for symbol in (
-            "causal_conv1d_forward",
-            "causal_conv1d_backward",
-            "causal_conv1d_nwh_forward",
-            "causal_conv1d_nwh_backward",
-            "b2b_causal_conv1d_forward",
-            "b2b_causal_conv1d_backward",
-            "gnn_agg_op",
-            "gnn_agg_simple_forward",
-            "gnn_agg_simple_backward",
-            "gnn_activation_op",
-            "gnn_mha_gat_forward",
-            "gnn_mha_gat_backward",
-            "gnn_mha_gat_v2_forward",
-            "gnn_mha_gat_v2_backward",
-        )
-        if symbol in globals()
-    ),
+    *(symbol for symbol in _OPTIONAL_PYBIND_SYMBOLS if symbol in globals()),
     "create_handle",
     "destroy_handle",
     "get_stream",
@@ -391,9 +378,12 @@ _MOE_EP_OPTIONAL_IMPORTS = {
     "MoeEpNativeWeightLayout",
     "MoeEpNativeWeightStorageMode",
     "MoeEpTrainingBackwardOutputs",
+    "MoeEpTrainingDiscreteWgradOutputs",
     "MoeEpTrainingForwardOutputs",
     "MoeEpTrainingWgradOperands",
+    "MoeEpTrainingWgradOutputs",
     "MoeEpTuningConfig",
+    "MoeEpWgradLayout",
     "MoeFormat",
     "MoeTensor",
     "pack_backward_weights",
@@ -422,6 +412,8 @@ _OPTIONAL_DEPENDENCY_INSTALL_HINTS = {
     "SwigluFp4Decode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "AttentionPrepareDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
     "RowQuantizeFp4Decode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "RowQuantizeFp8Decode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
+    "RowArgmaxDecode": "Install with 'pip install nvidia-cudnn-frontend[cutedsl]' and install a CUDA-enabled torch build",
 }
 _OPTIONAL_DEPENDENCY_INSTALL_HINTS.update({name: _MOE_EP_INSTALL_HINT for name in _MOE_EP_OPTIONAL_IMPORTS})
 
@@ -462,6 +454,14 @@ _LAZY_OPTIONAL_IMPORTS = {
     # block scale per sixteen elements in the 128 x 4 scale layout -- in one launch, SM100-class parts): a direct-call entry like the
     # steps above (also `cudnn.row_quantize.frost.RowQuantizeFp4Decode`)
     "RowQuantizeFp4Decode": (".row_quantize.frost.row_quantize_fp4_decode", "RowQuantizeFp4Decode"),
+    # the FP8 row quantization decode step (the dynamic FP8 quantization of bf16 rows, each under its own scale -- E4M3 codes, one fp32
+    # scale per row: the row maximum over 448 with a floor -- in one launch, SM100-class parts): a direct-call entry like the steps
+    # above (also `cudnn.row_quantize.frost.RowQuantizeFp8Decode`)
+    "RowQuantizeFp8Decode": (".row_quantize.frost.row_quantize_fp8_decode", "RowQuantizeFp8Decode"),
+    # the row argmax decode step (per row of a bf16 slab the lowest column of the row maximum, or the entry of an id table at that
+    # column, in one launch, SM100-class parts): a direct-call entry like the steps above (also
+    # `cudnn.row_argmax.frost.RowArgmaxDecode`)
+    "RowArgmaxDecode": (".row_argmax.frost.row_argmax_decode", "RowArgmaxDecode"),
     "CompactGqaBackward": (".sdpa.bwd", "CompactGqaBackward"),
     "compact_gqa_backward": (".sdpa.bwd", "compact_gqa_backward"),
     "TailRoPEForward": (".rope", "TailRoPEForward"),
@@ -513,12 +513,18 @@ _LAZY_OPTIONAL_IMPORTS = {
         "MoeEpNativeWeightStorageMode",
     ),
     "MoeEpTrainingBackwardOutputs": (".moe_ep", "MoeEpTrainingBackwardOutputs"),
+    "MoeEpTrainingDiscreteWgradOutputs": (
+        ".moe_ep",
+        "MoeEpTrainingDiscreteWgradOutputs",
+    ),
     "MoeEpTrainingForwardOutputs": (".moe_ep", "MoeEpTrainingForwardOutputs"),
     "MoeEpTrainingWgradOperands": (
         ".moe_ep",
         "MoeEpTrainingWgradOperands",
     ),
+    "MoeEpTrainingWgradOutputs": (".moe_ep", "MoeEpTrainingWgradOutputs"),
     "MoeEpTuningConfig": (".moe_ep", "MoeEpTuningConfig"),
+    "MoeEpWgradLayout": (".moe_ep", "MoeEpWgradLayout"),
     "MoeFormat": (".moe_ep", "MoeFormat"),
     "MoeTensor": (".moe_ep", "MoeTensor"),
     "pack_backward_weights": (".moe_ep", "pack_backward_weights"),
