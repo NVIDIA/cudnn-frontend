@@ -4,6 +4,132 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### BF16 grouped GEMM sReLU forward
+
+Independent forward-slice validation (2026-11-23) at `64729ac5` on GB300
+(SM103, 152 SMs): **85 functional passes** and **7 non-golden determinism
+passes**, including explicit-stream capture and warm stress. This source
+snapshot does not include the BF16 backward implementation. Its source package
+and native extension were verified before testing. Runtime: Torch
+`2.12.0a0+0291f960b6.nv26.04.48445190` with CUDA 13.2, driver API 13050,
+cuDNN 92500, CuTe DSL 4.8.0 with its CUDA 13.4 compiler, tvm-ffi 0.1.16,
+and JAX 0.11.1 with the CUDA 13 plugin.
+
+The six strict golden checks fail because runtime `fa4355032a14e6f5` has no
+committed baseline. They are not byte-comparison passes. The original six
+records remain unchanged; no goldens were recorded. The independent branch's
+block-scaled/workspace regressions report **238 passed, 160 skipped** for
+unsupported configurations; existing JAX regressions report **6 passed**, and
+kernel scanners **34 passed**.
+
+In the combined split at `32255350`, the same forward implementation reports
+**85 functional passes** and **7 non-golden determinism passes** in each of
+these additional lanes: GB300/SM103 with the CUDA 12.9 compiler, and
+GB200/SM100 (152 SMs) with both CUDA 12.9 and CUDA 13.4 compilers. Framework,
+backend and dependency versions match the independent run above. The cu12
+lanes qualify the DSL compiler under a CUDA 13 framework. On GB200, all six
+strict forward golden checks also fail for a missing runtime baseline
+(`ba252fda3f535655`); cu12 did not compare the historical cu13 baselines.
+
+Original-runtime strict validation (2026-11-23) of the forward portion in
+combined revision `35173f66`: **13 passed, 0 failed, 0 skipped**, including
+all six original golden comparisons and seven replay/batch-invariance/stress
+cases. The runtime key is `da1753675488f6a3`: GB300/SM103 with 152 SMs,
+Torch `2.13.0a0+9186a08b2c.nv26.07`, CUDA 13.3, driver API 13030, cuDNN
+92400, CuTe DSL 4.8.0 with the CUDA 13.4 compiler, and tvm-ffi 0.1.12.
+Pytest is 9.1.1; GPU 1 was selected on an exclusive four-GPU node. Both the
+source package and freshly built native extension resolved inside the tested
+snapshot. No golden was recorded or modified. This checks the original
+runtime; the missing baselines for the newer runtimes above remain gaps.
+
+The combined strict run at `35173f66` executed both directions in one process
+(**31 passed**, of which 13 are forward):
+
+```bash
+export CUDA_VISIBLE_DEVICES=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_TEST_NO_ISOLATION=1
+unset CUDNN_DETERMINISM_RECORD
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py gemm/cutedsl/test_grouped_gemm_dsrelu_bf16_determinism.py -m L0
+```
+
+Commands from `test/python`, with recording unset:
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_TEST_NO_ISOLATION=1
+python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16.py -m 'L0 or L1'
+python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py -m L0 -k 'not golden'
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py -m L0 -k golden
+```
+
+Local formatting checks pass. Fern reports zero errors and one
+authentication-related redirect-check warning.
+
+`gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py` checks BF16 C/D replay,
+batch invariance and independent references for plain and clamped sReLU, with
+both `act_input="acc"` and `"saved"`. Six goldens under `da1753675488f6a3`
+pin distinct activation and rounding paths: the four plain and approx-tanh
+records are retained byte for byte from PR #2737, and the two accurate-tanh
+records were re-recorded for the libdevice `tanhf` (see the accurate tanh
+section below). Normal checks never regenerate them.
+
+Historical evidence: PR #2737 run H (`f0a7d2b8`, GB300/SM103, CuTe DSL 4.8.0
+cu13) reported 13 forward determinism passes, including six strict golden
+checks; run I (`3c5c77fe`, cu12 compiler flavor) reported seven non-golden
+passes. These measurements precede the split and are not results for its new
+commits. The measurements above provide the split revision's SM100/SM103
+coverage. BF16 backward is provided by the dependent dSReLU change; this
+forward slice does not claim backward coverage.
+
+### BF16 grouped GEMM sReLU accurate tanh: libdevice `tanhf` (2026-12-02)
+
+`tanh_mode="accurate"` now evaluates `cute.math.tanh` with fast math off, the
+CUDA math library's FP32 `tanhf`, instead of the Cephes-derived PTX polynomial.
+The two forward accurate-tanh goldens under `da1753675488f6a3` change; the four
+forward plain and approx-tanh goldens do not. The backward goldens belong to the
+dependent dSReLU change.
+
+Numerical reason: on GB300 the new `t` equals eager PyTorch's FP32
+`torch.tanh` bit for bit for every FP32 input in [0, 10) (1,092,616,192
+values; both give 1.0 from 10 up), measured with a standalone probe. The Cephes
+polynomial agreed on 98.5% of them. Both are within 1.81 ulp of the correctly
+rounded `tanh`.
+
+Independent reference check: the identity-weight and saved-input L0 tests now
+require the accurate forward `D` to equal the eager PyTorch activation bit for
+bit.
+
+Results at the runtime of `da1753675488f6a3`: GB300/SM103 with 152 SMs, Torch
+`2.13.0a0+9186a08b2c.nv26.07`, CUDA 13.3, driver API 13030, cuDNN 92400, CuTe
+DSL 4.8.0 with its CUDA 13.4 compiler, tvm-ffi 0.1.12.
+
+| Suite | Result |
+| --- | --- |
+| BF16 sReLU and plain grouped GEMM functional (`-m L0`) | 108 passed; 4 skips (two-GPU and missing JAX) |
+| Non-golden forward determinism, including warm stress | 7 passed |
+| Strict forward goldens, previous baseline | 4 passed; 2 failed, exactly the two accurate-tanh records |
+| Strict forward goldens and determinism after the replacement | 13 passed |
+
+On the image's own CuTe DSL (internal 0.3.0, same runtime otherwise) the
+functional suite gives 108 passed with the same 4 skips, and non-golden determinism 7 passed. Its
+runtime key has no committed baseline, so strict goldens were not compared
+there.
+
+Golden update: the six forward records were recorded into a new directory. The
+four plain and approx-tanh records are byte-identical to the committed files.
+The two accurate-tanh records keep identical runtime and input records, and
+only their output `d` hash changed. Only those two files were replaced.
+
+Commands from `test/python`:
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_TEST_NO_ISOLATION=1
+python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16.py gemm/cutedsl/test_grouped_gemm_bf16.py -m L0
+python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py -m L0 -k 'not golden'
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py -m L0 -k golden
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py -m L0 -k golden
+# after replacing the two records, recording unset:
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py -m L0
+```
+
 ### SM107 packed D192/V128 forward
 
 The dedicated D192 two-CTA body matches both existing O and Stats fixtures.
@@ -1790,6 +1916,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 
 | Suite | API | Forward results | Backward results |
 | --- | --- | --- | --- |
+| `gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py` | `grouped_gemm_srelu_wrapper_sm100`, BF16 backend (plain and tanh-clamped; acc/saved) | BF16 C and D | Unsupported in this forward-only slice |
 | `conv/cutedsl/test_conv3d_postops_determinism.py` | Conv3D raw, norm/SiLU, prepared norm/SiLU, residual/spatial pad, C12 causal input, standalone norm/SiLU preparation | Output, cache, residual, padding and exposed workspace bytes | Unsupported (inference only) |
 | `gemm/cutedsl/test_grouped_gemm_wgrad_empty.py` | `grouped_gemm_wgrad_wrapper_sm100`, cold-empty compilation | — | exact-zero overwrite and unchanged accumulated dW bytes; nonempty reuse, mixed empty experts and CUDA Graph replay |
 | `gemm/cutedsl/test_grouped_gemm_dglu_activation.py` | `grouped_gemm_dglu_wrapper_sm100` and `GroupedGemmDgluSm100`, `activation_tensor` with `dgeglu` and `dswiglu` | — | activation and D_row: replay under concurrent work, expert reorder, duplicate and neighbor isolation; dSwiGLU activation byte-equal to the BF16 GLU forward D; dprob numerical only |
