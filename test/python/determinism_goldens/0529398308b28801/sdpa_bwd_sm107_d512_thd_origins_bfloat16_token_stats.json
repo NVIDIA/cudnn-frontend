@@ -1,0 +1,101 @@
+{
+  "inputs": {
+    "do": {
+      "dtype": "torch.bfloat16",
+      "sha256": "975ed3611addb6bf100df0496a3fbe345faa3a645ae396c3381ce8eeb2b59cf9",
+      "shape": [
+        257,
+        4,
+        512
+      ]
+    },
+    "k": {
+      "dtype": "torch.bfloat16",
+      "sha256": "f97c9a7cfcf526e21ba3db157c719eda76a8afd9120259e7dc2fb10e2c1ca252",
+      "shape": [
+        383,
+        2,
+        512
+      ]
+    },
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "bdbe1ee3b28223fa676790b0b101ef733f869aa4df0026bdc2e5cc573bf2053e",
+      "shape": [
+        4,
+        257
+      ]
+    },
+    "o": {
+      "dtype": "torch.bfloat16",
+      "sha256": "6aa4b927856175ca1eacbe3d7f70439a87957679a2b6b6370146b755322ac05c",
+      "shape": [
+        257,
+        4,
+        512
+      ]
+    },
+    "q": {
+      "dtype": "torch.bfloat16",
+      "sha256": "12139c7f3889423f5c3543213fd902045d95dcb4b9a2390b725d28b48a2c2c96",
+      "shape": [
+        257,
+        4,
+        512
+      ]
+    },
+    "v": {
+      "dtype": "torch.bfloat16",
+      "sha256": "f66ad1da5241fffe08902f0253a37ff8c7689aa6d81faec68d70b50850e67592",
+      "shape": [
+        383,
+        2,
+        512
+      ]
+    }
+  },
+  "outputs": {
+    "dk": {
+      "dtype": "torch.bfloat16",
+      "sha256": "b579bc071b6558be02cdbc668dedeec23844f2a40abc74e69e6baf12090ab517",
+      "shape": [
+        383,
+        2,
+        512
+      ]
+    },
+    "dq": {
+      "dtype": "torch.bfloat16",
+      "sha256": "a4830ed54c3c81450dc379e91f4298397ee6b02c409c888987cfa2504f265167",
+      "shape": [
+        257,
+        4,
+        512
+      ]
+    },
+    "dv": {
+      "dtype": "torch.bfloat16",
+      "sha256": "5f5d6851a29700b7aa34bcc1102a755be9ba37bd42fc41f230446cfecb875599",
+      "shape": [
+        383,
+        2,
+        512
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.5",
+    "cuda_driver": 13050,
+    "cudnn": 93000,
+    "cutlass": "4.8.0a0+20260922110000.6df00d3",
+    "gpu": "NVIDIA Graphics Device",
+    "sm": [
+      10,
+      7
+    ],
+    "sm_count": 212,
+    "torch": "2.15.0a0+875d815502.nvinternal.rubin.1.0dev",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}

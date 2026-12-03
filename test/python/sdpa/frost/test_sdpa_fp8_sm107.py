@@ -2713,6 +2713,26 @@ class TestD512Mxfp8Backward:
     test_replay_batch_and_golden = staticmethod(d512_mx_checks.test_replay_batch_and_golden)
 
 
+# Half D512 THD backward on the cc 10.7 row: one case per variant, run on the row's own stage-2 arm.
+import test_sdpa_bwd_sm107_d512_determinism as _d512_half_det
+import test_sdpa_bwd_thd_origins_sm100 as _thd_origins
+import test_sdpa_bwd_thd_sm100 as _thd_bwd
+
+stage2_datapath = _thd_bwd.stage2_datapath  # fixture of the re-exported tests
+
+
+@requires_rubin
+class TestD512HalfThdBackward:
+    test_packed = staticmethod(_thd_bwd.test_graph_thd_self_attention)
+    test_stats_packings = staticmethod(_thd_bwd.test_graph_thd_stats_packings)
+    test_gqa = staticmethod(_thd_bwd.test_graph_thd_gqa)
+    test_bottom_right = staticmethod(_thd_bwd.test_graph_thd_causal_bottom_right)
+    test_head_chunk_claim_reset = staticmethod(_thd_bwd.test_graph_thd_forced_head_chunks_publish_live_and_reseed_the_claim_counter)
+    test_ragged_offsets_rebind_and_replay = staticmethod(_thd_origins.test_origins_rebind_and_replay)
+    test_ragged_offsets_replay_and_batch_invariance = staticmethod(_d512_half_det.test_thd_origins_replay_and_batch_invariance)
+    test_ragged_offsets_golden = staticmethod(_d512_half_det.test_thd_origins_golden)
+
+
 @pytest.mark.L0
 @requires_dsl
 @requires_rubin
