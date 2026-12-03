@@ -125,7 +125,6 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
             self.window_size_left is None or (type(self.window_size_left) is int and self.window_size_left >= 0),
             "sliding window radius must be a nonnegative integer",
         )
-        require(not self.deterministic, "deterministic reductions are not supported")
         require(all(d is None for d in (self.sink_desc, self.dsink_desc, self.bias_desc, self.dbias_desc)), "sink / dSink and bias / dBias are not supported")
         require(self.tile_m is None and self.tile_n is None, "the kernel has fixed tile geometry")
         for role in ROLES[:9]:
@@ -136,7 +135,7 @@ class SdpaBwdDslSm100D128Fp8(SdpaBwdDsl):
         bk, hk, sk, dk = self.k_desc.shape
         require(d == dk and d in (64, 128), "D_QK and D_V must equal 64 or 128")
         require(self.window_size_left is None or d == 64, "a sliding window is served at d64 only")
-        require(sm != 107 or (d == 128 and self.window_size_left is None), "cc 10.7 serves the unwindowed D128 pair only")
+        require(not self.deterministic or (d == 128 and self.window_size_left is None), "deterministic reductions are served by the unwindowed D128 pair only")
         require(b == bk, "Q and KV require equal batch counts")
         require(h >= hk and h % hk == 0, "H_q must be a positive multiple of H_kv")
         try:

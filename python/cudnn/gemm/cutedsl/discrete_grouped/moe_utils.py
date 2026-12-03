@@ -193,15 +193,16 @@ def compute_expert_token_range(
     """
     Compute token offset and count for a given expert from the cumsum offs tensor.
 
-    :param offs: Cumulative sum tensor of token counts per expert, shape (experts,)
+    :param offs: Cumulative sum tensor of token counts per expert, shape (experts,), int32 or int64.
+        Values must fit in int32; int64 values are narrowed to Int32.
     :param expert_idx: Index of the expert
     :return: (token_offset, tokens_i) where token_offset is the start position
              and tokens_i is the number of tokens for this expert
     """
     token_offset = Int32(0)
     if expert_idx > Int32(0):
-        token_offset = offs[expert_idx - 1]
-    tokens_i = offs[expert_idx] - token_offset
+        token_offset = Int32(offs[expert_idx - 1])
+    tokens_i = Int32(offs[expert_idx]) - token_offset
     return token_offset, tokens_i
 
 
