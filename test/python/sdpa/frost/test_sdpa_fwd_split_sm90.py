@@ -279,3 +279,25 @@ def test_partial_pack_graph_binding(group, graph_mode, cudnn_handle):
 @pytest.mark.parametrize("group,splits,sched,mask", [(12, 1, 2, "causal"), (128, 3, 1, "br_window"), (128, 17, 0, "none")])
 def test_partial_pack_multiple_stages(dtype, group, splits, sched, mask):
     test_split_multiple_kv_stages(dtype, sched, True, mask, -0.125, splits, _heads=2 * group)
+
+
+@pytest.mark.parametrize("sq,splits", [(4, 2), (1, 32)], ids=["serial", "decode"])
+def test_split_combine_rows_past_int32_elements(sq, splits, _h=128, _d=512):
+    """The smallest batch whose half partial slab passes 2**31 elements: only the last split is live, so every output row
+    must be that split's row, read past the line."""
+    from cudnn.frost.compiled_cache import positional_entry
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    b = 2**31 // (splits * sq * _h * _d) + 1
+    op = torch.zeros((splits * b, sq, _h, _d), dtype=torch.bfloat16, device="cuda")
+    lp = torch.full((splits * b, _h, sq), -float("inf"), device="cuda")
+    last = slice((splits - 1) * b, splits * b)
+    lp[last] = 0.0
+    pattern = (torch.arange(sq * _h * _d, device="cuda") % 251).view(1, sq, _h, _d) / 8
+    op[last] = pattern + (torch.arange(b, device="cuda") % 7).view(b, 1, 1, 1)
+    o = torch.full((b, sq, _h, _d), float("nan"), dtype=torch.bfloat16, device="cuda")
+    lse = torch.full((b, _h, sq), float("nan"), device="cuda")
+    fn = positional_entry(comb.compile_ptr(dtype_o="bf16", dtype_partial="bf16", has_lse=True))
+    fn(op.data_ptr(), lp.data_ptr(), o.data_ptr(), lse.data_ptr(), (b, _h, sq, _d), splits, o.stride(), lse.stride(), torch.cuda.current_stream().cuda_stream)
+    torch.testing.assert_close(o, op[last], atol=0, rtol=0)
+    torch.testing.assert_close(lse, torch.zeros_like(lse), atol=0, rtol=0)

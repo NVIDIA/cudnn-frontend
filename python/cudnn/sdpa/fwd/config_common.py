@@ -671,7 +671,19 @@ def o_swz_bytes(tile_o: int, bpe_o: int, pack_div: int = 1) -> int:
     return 128 if (tile_o * bpe_o // pack_div) % 128 == 0 else 64
 
 
-def rescale_threshold(dtype_qkv: int) -> float:
+# An E4M3 P cast carries a 2^8 bias (P_CAST_LOG2_SCALE in each FP8 forward body) so the small
+# probabilities of a long peaked row stay above e4m3's subnormal floor instead of rounding to zero.
+E4M3_P_CAST_LOG2_SCALE = 8.0
+
+
+def rescale_threshold(dtype_qkv: int, *, fp8_p: bool = True) -> float:
+    """Lazy-rescale allowance in log2 units: P may reach 2**threshold before the running max moves.
+
+    With the E4M3 P-cast bias the allowance is 0.75 bit, so 2**(8 + 0.75) < 448 (e4m3 max).
+    ``fp8_p=False`` is an E4M3 Q/K kernel whose P@V runs in bf16 (no P cast).
+    """
+    if dtype_qkv == 0 and fp8_p:
+        return 0.75
     return 4.0 if dtype_qkv <= 1 else 8.0
 
 
@@ -711,7 +723,7 @@ def pack_gqa_supported(h_q: int, h_kv: int, tile_m: int = 128, *, partial: bool 
     return p == g or p > 1
 
 
-def _pack_g(params: TemplateParams, tile_m: int, *, partial: bool) -> int:
+def _pack_g(params: TemplateParams, tile_m: int, *, partial: bool, requires_divisible: bool = True) -> int:
     """``Cfg.PACK_G`` for a flavor: the packed group size, validated the way
     ``engines.mismatch`` admits it (full contract, or partial where the kernel
     carries it), so a knob that passed the gate can never reach a kernel that
@@ -719,7 +731,7 @@ def _pack_g(params: TemplateParams, tile_m: int, *, partial: bool) -> int:
     if not params.pack_gqa:
         return 1
     g = int(params.qh_per_kh)
-    p = pack_gqa_group_size(g, tile_m, partial=partial)
+    p = pack_gqa_group_size(g, tile_m, partial=partial, requires_divisible=requires_divisible)
     if p == 0 or (p == 1 and g != 1):
         how = "share a factor with" if partial else "divide"
         raise ValueError(f"qh_per_kh ({g}) must {how} TILE_M ({tile_m}) when PACK_GQA is enabled")

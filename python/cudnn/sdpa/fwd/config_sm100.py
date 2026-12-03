@@ -192,11 +192,11 @@ def supports_d64_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h
 
 
 def supports_dense_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h_q, h_kv, pack_gqa, cga, tile_n):
-    """Dense D128 decode with all live query rows in one eight-column unit."""
+    """Dense D64/D128 decode with all live query rows in one eight-column unit."""
     group = h_q // h_kv if pack_gqa and h_kv else 1
     return (
         device_cc in ((10, 0), (10, 3), (10, 7))
-        and shape == (128, 128)
+        and shape in ((64, 64), (128, 128))
         and not paged
         and not thd
         and 0 < batch_size <= 65535
@@ -259,7 +259,7 @@ def supports_scalar_kv_tail_split(d_shape, *, device_cc, fp8, pertensor):
         return False
     if fp8:
         return d_shape == (128, 128) and pertensor
-    return d_shape in ((64, 64), (128, 128), (192, 128), (256, 256), (512, 512))
+    return d_shape in ((64, 64), (128, 128), (192, 128), (256, 256), (512, 512)) or (device_cc == (10, 7) and d_shape == SM100_NATIVE_D576_SHAPE)
 
 
 def supports_quantized_split_sink(*, device_cc, pertensor, thd, d_shape=None, paged=False):
@@ -1394,7 +1394,7 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         K_SWZ_BYTES=q_swz_bytes(128, b),
         V_SWZ_BYTES=v_swz_bytes(128, params.cta_mma, b_v),
         O_SWZ_BYTES=o_swz_bytes(128, b_o, o_div),
-        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv),
+        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv, fp8_p=not params.pv_bf16),
         TILE_K_HW_BMM1=tile_k_hw_fp8,
         TILE_K_HW_BMM2=16 if params.pv_bf16 else tile_k_hw_fp8,
         # KV stage depth scales with the cluster width, as in cuDNN's own
@@ -1753,7 +1753,7 @@ def make_cfg_d64(params: TemplateParams) -> Tuple[CfgD64, TmaIters]:
         K_SWZ_BYTES=q_swz_bytes(64, b),
         V_SWZ_BYTES=v_swz_bytes(64, params.cta_mma, b_v),
         O_SWZ_BYTES=o_swz_bytes(64, b_o, o_pack_div(dtype_o)),
-        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv),
+        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv, fp8_p=not params.pv_bf16),
         TILE_K_HW_BMM1=tile_k_hw_fp8,
         TILE_K_HW_BMM2=16 if params.pv_bf16 else tile_k_hw_fp8,
         # Deeper KV pipeline than d128's 2. The halved d64 slabs pay for it

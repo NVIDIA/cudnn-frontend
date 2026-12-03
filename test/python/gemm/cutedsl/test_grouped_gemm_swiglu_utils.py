@@ -357,6 +357,7 @@ def allocate_grouped_gemm_input_tensors(
     b_major: str = "k",
     enable_bias: bool = False,
     device: str = "cuda",
+    offsets_dtype: torch.dtype = torch.int32,
 ) -> Dict[str, Any]:
     """Allocate input tensors for grouped GEMM SwiGLU.
 
@@ -368,6 +369,7 @@ def allocate_grouped_gemm_input_tensors(
     """
 
     valid_m, aligned_group_m_list, padded_offsets_tensor = create_mask(group_m_list, m_aligned, permuted_m)
+    padded_offsets_tensor = padded_offsets_tensor.to(offsets_dtype)
 
     tensor_m = permuted_m if permuted_m is not None else valid_m
 

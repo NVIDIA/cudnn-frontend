@@ -12,6 +12,20 @@ Three nested selections of the `L0` matrix for LOCAL runs of the FROST test suit
 
 SMOKE is a subset of FULL, FULL of CI's L0, CI's L0 of NIGHTLY.
 
+The paged THD split capture test runs 58 cases by default. To run all 408 cases on demand from `test/python`:
+
+```bash
+CUDNN_TEST_FULL_PAGED_THD=1 pytest sdpa/frost/test_sdpa_prepared_thd.py::test_paged_thd_split_capture_lengths_and_stats
+```
+
+On SM100, the FROST forward combination test and the dense, ragged, and MXFP8 graph backward sweeps split their original cases between L0 and L1.
+To run all four full sweeps from `test/python`:
+
+```bash
+pytest -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_dsl_sm100.py sdpa/graph/test_mhas_v2.py \
+  -k 'test_dsl_sm100_combo or test_sdpa_random_bwd_L0 or test_sdpa_random_bwd_ragged_L0 or test_sdpa_mxfp8_bwd_L0'
+```
+
 ## How the markers get on the cells
 
 `test/python/conftest.py` applies the two markers at collection from the lists here (`_apply_tier_markers`), so no test file

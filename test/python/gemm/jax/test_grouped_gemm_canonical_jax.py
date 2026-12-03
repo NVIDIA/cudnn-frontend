@@ -770,6 +770,10 @@ def test_canonical_jax_wrappers_without_torch():
         dglu = partial(grouped_gemm_dglu_wrapper_sm100, sfb_tensor=sf, norm_const_tensor=ones, dprob_tensor=None, d_dtype=fp8, sf_vec_size=32)
         out = jax.jit(dglu)(a, c, sf, offsets, ones, ones, prob, b_tensor=b)
         assert np.isfinite(np.asarray(out['dprob_tensor'])).all()
+        import cudnn.ops
+        dglu = partial(cudnn.ops.grouped_gemm_dglu_backward, sfb_tensor=sf, norm_const_tensor=ones, dprob_tensor=None, d_dtype=fp8, sf_vec_size=32)
+        out = jax.jit(dglu)(a, c, sf, offsets, ones, ones, prob, b_tensor=b)
+        assert np.isfinite(np.asarray(out['dprob_tensor'])).all()
         wgrad = partial(grouped_gemm_wgrad_wrapper_sm100, sf_vec_size=32)
         sf_t = jnp.full((256, 8), 127, jnp.uint8)
         out = jax.jit(wgrad)(a, a, sf_t, sf_t, offsets)
