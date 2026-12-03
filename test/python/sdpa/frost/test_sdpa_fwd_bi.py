@@ -147,9 +147,9 @@ def _store(parts, starts, gap):
     return out
 
 
-def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0)):
+def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0)):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages. ``gaps`` puts the
-    Q, K/V and O/Stats sequences at independent, noncompact origins: that many spare tokens before each sequence."""
+    Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
     b = len(segments)
@@ -163,10 +163,10 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     vp[q] = q_store
     paging = {}
     if page is None:
-        starts_kv = _starts(kv_lens, gaps[1])
         kv = {}
         for idx, name, w in ((1, "k", dq), (2, "v", dv)):
-            store = _store([reqs[r][idx][:n] for r, _, n in segments], starts_kv, gaps[1])
+            starts_kv = _starts(kv_lens, gaps[idx])
+            store = _store([reqs[r][idx][:n] for r, _, n in segments], starts_kv, gaps[idx])
             node = g.tensor(dim=[b, H_KV, s_kv, w], stride=[s_kv * H_KV * w, w, H_KV * w, 1], data_type=_io(dtype))
             _ragged(g, node, H_KV * w, starts_kv, vp)
             vp[node] = store
@@ -180,16 +180,15 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, **paging)
-    starts_o = _starts(q_lens, gaps[2])
-    total = starts_o[-1]
-    out = {"o": torch.empty(total, H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(total, H_Q, dtype=torch.float32, device="cuda")}
+    starts_o, starts_st = _starts(q_lens, gaps[3]), _starts(q_lens, gaps[4])
+    out = {"o": torch.empty(starts_o[-1], H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(starts_st[-1], H_Q, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim([b, H_Q, s_q, dv]).set_stride([s_q * H_Q * dv, dv, H_Q * dv, 1])
     _ragged(g, o, H_Q * dv, starts_o, vp)
     st.set_output(True).set_dim([b, H_Q, s_q, 1]).set_stride([s_q * H_Q, 1, H_Q, 1]).set_data_type(cudnn.data_type.FLOAT)
-    _ragged(g, st, H_Q, starts_o, vp)
+    _ragged(g, st, H_Q, starts_st, vp)
     vp[o], vp[st] = out["o"], out["stats"]
-    out["row"] = lambda i, j: (out["o"][starts_o[i] + j], out["stats"][starts_o[i] + j])
-    out["gaps"] = [i for lo, n in zip(starts_o, q_lens) for i in range(lo - gaps[2], lo)]
+    out["row"] = lambda i, j: (out["o"][starts_o[i] + j], out["stats"][starts_st[i] + j])
+    out["gaps"] = {k: [i for lo in starts[:-1] for i in range(lo - gap, lo)] for k, starts, gap in (("o", starts_o, gaps[3]), ("stats", starts_st, gaps[4]))}
     return _Run(g, vp, out, segments, _plans(g))
 
 
@@ -369,19 +368,19 @@ def test_phases_agree_with_sink_and_window(dtype):
 @pytest.mark.parametrize("sink_value", [None, 3.0], ids=["no_sink", "sink"])
 @pytest.mark.parametrize("d", [128, 64])
 def test_thd_independent_origins(d, sink_value, page):
-    """THD ports at independent, noncompact origins (spare tokens before each sequence, a different count per port) store
-    the compact layout's rows under every plan, and leave every gap of O and Stats untouched."""
+    """THD ports at independent, noncompact origins (spare tokens before each sequence, a different count for each of Q, K,
+    V, O and Stats) store the compact layout's rows under every plan, and leave every gap of O and Stats untouched."""
     dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     reference = _thd(reqs, _full(reqs), d, dtype, sink=sink, page=page).launch()
     decode = [(r, q.shape[0] - 1, q.shape[0]) for r, (q, _, _) in enumerate(reqs)]
     for phase, segments in (("prefill", _full(reqs)), ("decode", decode)):
-        run = _thd(reqs, segments, d, dtype, sink=sink, page=page, gaps=(3, 5, 7))
+        run = _thd(reqs, segments, d, dtype, sink=sink, page=page, gaps=(2, 9, 5, 12, 7))
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"{phase}, plan {run.g.get_plan_name_at_index(plan)}")
-            gap = run.out["gaps"]
-            assert run.out["o"][gap].isnan().all() and run.out["stats"][gap].isnan().all(), "a gap row was written"
+            gaps = run.out["gaps"]
+            assert run.out["o"][gaps["o"]].isnan().all() and run.out["stats"][gaps["stats"]].isnan().all(), "a gap row was written"
 
 
 @pytest.mark.L0
