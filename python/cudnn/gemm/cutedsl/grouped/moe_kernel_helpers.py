@@ -1412,6 +1412,27 @@ def streaming_scheduler_state_offset(streaming_signal_capacity: int) -> int:
     return -(-(STREAMING_SIGNAL_OFFSET + 4 * streaming_signal_capacity) // 128) * 128
 
 
+def _state_region_offsets(streaming_signal_capacity: int, local_expert_count: int) -> dict:
+    """Int32 offset of each region of the scheduler state, and the total.  The reset is all zero; a batch record
+    needs none, being written before ``assigned_claim_count`` exposes it."""
+    # A word per expert, then assigned_claim_count; a batch record is 3 words per M-tile; then, per expert,
+    # 1 + the first claim index of its last batch (0: none).
+    expert_last_batch = local_expert_count + 1 + 3 * streaming_signal_capacity
+    return {
+        "expert_assigned_m_tiles": 0,
+        "assigned_claim_count": local_expert_count,
+        "expert_consecutive_m_batch_record": local_expert_count + 1,
+        "expert_last_batch": expert_last_batch,
+        "total": expert_last_batch + local_expert_count,
+    }
+
+
+def streaming_signal_workspace_bytes_after_counter(streaming_signal_capacity: int, local_expert_count: int) -> int:
+    """Workspace bytes past the 4-byte claim counter: ``signal[]``, the padding to a 128-byte
+    line, then the scheduler state (see ``_state_region_offsets``)."""
+    return streaming_scheduler_state_offset(streaming_signal_capacity) - 4 + 4 * _state_region_offsets(streaming_signal_capacity, local_expert_count)["total"]
+
+
 def streaming_signal_workspace_offsets(kernel=None, *, streaming_signal_capacity: Optional[int] = None, num_experts: Optional[int] = None) -> Dict[str, int]:
     """Byte offsets ``counter``/``signal``/``state`` plus ``streaming_signal_capacity`` and ``total_bytes``, for one
     signal-scheduler kernel INSTANCE, or kernel-free (``kernel=None``) from ``streaming_signal_capacity`` and
@@ -1419,8 +1440,6 @@ def streaming_signal_workspace_offsets(kernel=None, *, streaming_signal_capacity
     if kernel is None:
         if streaming_signal_capacity is None or num_experts is None:
             raise ValueError("streaming_signal_workspace_offsets: pass a kernel, or streaming_signal_capacity and num_experts")
-        from .moe_streaming_input_block_tile_scheduler import streaming_signal_workspace_bytes_after_counter
-
         return {
             "counter": 0,
             "signal": STREAMING_SIGNAL_OFFSET,
