@@ -350,8 +350,8 @@ class SM90FusedMultiHeadAttentionForward:
         self.bi_merge = self.bi_chunk_tiles > 0
         # The class's split placement: CTA j runs the absolute chunk j and stores its merged state raw for bi_fixup.
         self.bi_split = batch_invariant and split_kv > 1
-        if self.bi_split and (not self.bi_merge or thd_varlen):
-            raise ValueError("prefill_d512_f16_sm90: the batch-invariant split needs merged chunks (head tile <= 256) and dense queries")
+        if self.bi_split and (not self.bi_merge or (thd_varlen and not page_size)):
+            raise ValueError("prefill_d512_f16_sm90: the batch-invariant split needs merged chunks (head tile <= 256) and dense queries or paged K/V")
         self.qk_steps = (self.QK_TILE if d_qk is None else min(self.QK_TILE, -(-d_qk // 16) * 16)) // 16
         # WG2's O half holds no real column: WG1 runs the walk alone. Merged batch-invariant chunks keep WG2.
         self.wg2_idle = d_v is not None and d_v <= self.HEAD_TILE // 2 and not self.bi_merge
@@ -1156,16 +1156,19 @@ class SM90FusedMultiHeadAttentionForward:
                         bars.mb_tma_q_empty.arrive()
             o_partial = work.o_partial
             plane = cutlass.Int64(work.output_batch) * cutlass.Int64(o_partial.stride[0])
+            # THD: the split's compact [token, head, D] rows, from the sequence's packed prefix, up to its length.
+            row_base = work.lse_offset if cutlass.const_expr(self.thd_varlen) else cutlass.Int32(0)
+            row_limit = work.q_output_limit if cutlass.const_expr(self.thd_varlen) else cutlass.Int32(self.s_q)
             for i in cutlass.range_constexpr(self.o_fragment_slots):
                 row = owned_row(tid, (i // 2) % 2)
                 token = work.q_base + row // self.heads_per_tile
                 column = half * self.PV_HALF + 8 * (i // 4) + 2 * (tid % 4) + i % 2
-                if (token < cutlass.Int32(self.s_q)) & (column < cutlass.Int32(self.d_v)):
+                if (token < row_limit) & (column < cutlass.Int32(self.d_v)):
                     q_head = work.head * self.heads_per_tile + row % self.heads_per_tile
                     offset = (
                         plane
                         + cutlass.Int64(q_head) * cutlass.Int64(o_partial.stride[1])
-                        + cutlass.Int64(token) * cutlass.Int64(o_partial.stride[2])
+                        + cutlass.Int64(row_base + token) * cutlass.Int64(o_partial.stride[2])
                         + cutlass.Int64(column)
                     )
                     o_partial.iterator[offset] = output[i]
@@ -1660,7 +1663,7 @@ class SM90FusedMultiHeadAttentionForward:
                             live = token < work.q_output_limit
                             if cutlass.const_expr(self.thd_origins is not None):
                                 live = live & (cutlass.Int64(work.lse_offset) + cutlass.Int64(token) < cutlass.Int64(lse.shape[2]))
-                            if cutlass.const_expr(self.bi_split):
+                            if cutlass.const_expr(self.bi_split and not self.thd_varlen):
                                 live = token < cutlass.Int32(self.s_q)
                             if live:
                                 q_head = work.head * self.heads_per_tile + subhead
@@ -1680,7 +1683,7 @@ class SM90FusedMultiHeadAttentionForward:
                                 row_offset = cutlass.Int64(q_head) * cutlass.Int64(lse.stride[1]) + cutlass.Int64(token) * cutlass.Int64(lse.stride[2])
                                 if cutlass.const_expr(self.bi_split):
                                     # (ms, L) of the merged state: ms = M * c in the Stats slab, L in the slab after it.
-                                    planes = cutlass.Int64(self.b * self.split_kv) * cutlass.Int64(lse.stride[0])
+                                    planes = cutlass.Int64((1 if self.thd_varlen else self.b) * self.split_kv) * cutlass.Int64(lse.stride[0])
                                     lse.iterator[origin + row_offset] = fp_rn.mul(bi_state.m[row_half], softmax_params.scale_log2)
                                     lse.iterator[origin + planes + row_offset] = bi_state.l[row_half]
                                 else:

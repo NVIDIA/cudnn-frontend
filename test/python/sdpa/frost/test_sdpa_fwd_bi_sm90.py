@@ -467,23 +467,27 @@ def test_unserved_request_raises_instead_of_falling_back(when):
     ids=["bf16-no_sink", "bf16-sink", "fp16-sink"],
 )
 def test_every_plan_matches_the_fused_rows(dtype, sink_value):
-    """Every plan the note offers for dense-Q graphs -- the fused fold and the split placement (KV_CHUNK_SPLIT: one
-    absolute chunk per CTA, then the ordered fixup), packed or not, in any scheduler order -- stores the THD fused rows."""
+    """Every plan the note offers for dense-Q graphs and THD-Q graphs over paged K/V -- the fused fold and the split
+    placement (KV_CHUNK_SPLIT: one absolute chunk per CTA, then the ordered fixup), packed or not, in any scheduler
+    order -- stores the THD fused rows. Each decode form offers a split plan."""
     d = 128
     reqs = _problem(dtype, d)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     reference = _thd(reqs, _full(reqs), d, dtype, sink=sink).launch()
     n = reqs[0][0].shape[0]
-    split_seen = False
+    split_labels = set()
     for label, run in (
         ("paged decode", _dense(reqs, [(0, p, p + 1) for p in (511, 512, 1023, n - 1)] + [(1, 516, 517), (3, 0, 1)], d, dtype, sink=sink, page=64)),
         ("dense prefill", _dense(reqs, _full(reqs), d, dtype, sink=sink)),
+        ("THD-Q paged decode", _thd(reqs, [(0, p, p + 1) for p in (511, 512, 1023, n - 1)] + [(1, 516, 517), (3, 0, 1)], d, dtype, sink=sink, page=64)),
+        ("THD-Q paged multi-token decode", _thd(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, sink=sink, page=8)),
     ):
         for plan in run.plans:
             knobs = run.g.get_engine_and_knobs_at_index(plan)[1]
-            split_seen |= knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+            if knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1:
+                split_labels.add(label)
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert split_seen
+    assert {"paged decode", "THD-Q paged decode", "THD-Q paged multi-token decode"} <= split_labels, split_labels
 
 
 def _unpadded(reqs, r, d, dtype):
