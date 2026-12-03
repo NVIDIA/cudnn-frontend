@@ -1,9 +1,9 @@
 # Grouped GEMM + WGrad (Unified)
 
 `GroupedGemmWgradSm100` and `grouped_gemm_wgrad_wrapper_sm100` are experimental
-SM100+ APIs for grouped MoE weight gradients. The same public surface dispatches
-BF16 inputs to the BF16 kernel and preserves the legacy FP4/FP8 block-scaled
-backend.
+SM100+ APIs for grouped MoE weight gradients, with SM90 counterparts for a BF16 subset
+(see [SM90 (Hopper)](#sm90-hopper)). The same public surface dispatches BF16 inputs
+to the BF16 kernel and preserves the legacy FP4/FP8 block-scaled backend.
 
 The CuTe DSL dependencies both APIs need ship with the package:
 
@@ -367,8 +367,56 @@ static contract creates a different cached operator or fails validation.
 BF16 wrapper calls allocate their tensor maps per call, so same-signature
 wrapper calls may overlap on different streams.
 
+## SM90 (Hopper)
+
+`GroupedGemmWgradSm90` and `grouped_gemm_wgrad_wrapper_sm90` take exactly the
+arguments of `GroupedGemmWgradSm100` and `grouped_gemm_wgrad_wrapper_sm100` and
+return the same outputs, so a caller switches by name only. They run a Hopper BF16
+kernel (WGMMA and TMA, accumulator in registers) and require an SM90 GPU; the
+`_sm100` names require SM100+ and do not run on SM90. The kernel claims output
+tiles from a global atomic counter on persistent clusters, as SM90 has no cluster
+launch control. It covers the BF16 contract above with these limits:
+
+- Dense `wgrad_tensor` output only; `output_mode="discrete"` raises `NotImplementedError`.
+- SM90 uses the dynamic scheduler (atomic counter) by default; the static
+  scheduler is not available.
+- `input_order="tensor2d"` only; `"tensor_ragged"` raises `NotImplementedError`.
+- `accumulate_on_output=True` raises `NotImplementedError`.
+- Block-scaled (FP8/FP4) inputs raise `NotImplementedError`.
+- Torch tensors only (no JAX entry).
+- The SM90 kernel picks its warp-group schedule from the problem shape, and
+  `mma_tiler_mn=None` (the default) takes that schedule's tile: `(128, 192)`
+  for output `N >= 2048`, else `(128, 256)`. SM100 uses `(256, 256)`. The
+  `N >= 2048` schedule runs only on a `(128, 192)` tile with a `(2, 1)` cluster
+  (given or defaulted); any other tile or cluster runs the default schedule.
+  An explicit SM90 tile has M in `{64, 128}` and N a multiple of 32 up to 256.
+  `cluster_shape_mn=None` selects `(2, 1)`; an
+  explicit cluster has power-of-two sides and at most 8 CTAs.
+
+Each output tile is computed by one CTA over the expert's whole token range
+(no split-K), so the result does not depend on the claim order.
+
+The kernel class `MoEGroupedGemmWgradBF16KernelSm90` also takes a producer's
+readiness signal: `streaming_signal_rows=R` (a multiple of the K tile, 64 token
+rows for 16-bit inputs) at construction and `streaming_signal` at the call, a
+contiguous int32 vector of at least `ceil(tokens_sum / R)` entries whose entry
+`i` a producer sets to a value `>= 0` (gpu-scope release) once token rows
+`[i * R, (i + 1) * R)` of A and B are in memory; the caller resets the entries
+to -1. Before its first load of a tile, the TMA warp waits until every entry
+covering the tile's expert rows is set. The producer must be able to run while
+the GEMM waits: give the GEMM fewer clusters than the device holds, or launch it
+as the producer's programmatic dependent with
+`pdl_mode="trigger_then_wait_at_exit"`. A GEMM on every SM that waits for a
+producer launched after it on another stream never finishes. With `use_pdl`
+and a caller's `scheduler_counter`, `pdl_mode="trigger_then_wait_at_exit"` lets
+the kernel's own dependent launch at entry and moves its wait for the grid
+before it to the end, so the GEMM runs beside that grid; the caller guarantees
+the grid writes no input of the GEMM other than the rows the signal covers, and
+does not read or write what the GEMM writes (the output and the
+`scheduler_counter`). The wait does not change the result.
+
 The APIs reject unsupported dtypes or layouts, malformed/unaligned offsets or
 pointers, mixed devices, forbidden BF16 scale controls, unsupported tiling, use
-before `compile()`, unavailable CUDA, and devices below SM100. Support and
+before `compile()`, unavailable CUDA, and devices other than SM100+ (SM90 for the `_sm90` names). Support and
 validation errors are reported as `ValueError` or `RuntimeError`; callers should
 not rely on this experimental API remaining source-compatible across releases.

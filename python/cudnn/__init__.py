@@ -659,6 +659,8 @@ _LAZY_OPTIONAL_IMPORTS = {
         ".gemm.cutedsl.grouped",
         "grouped_gemm_wrapper_sm100",
     ),
+    "GroupedGemmSm90": (".gemm.cutedsl.grouped", "GroupedGemmSm90"),
+    "grouped_gemm_wrapper_sm90": (".gemm.cutedsl.grouped", "grouped_gemm_wrapper_sm90"),
     "grouped_gemm_jax_sm100": (".gemm.cutedsl.grouped", "grouped_gemm_jax_sm100"),
     "grouped_gemm_glu_jax_sm100": (
         ".gemm.cutedsl.grouped",
@@ -731,6 +733,8 @@ _LAZY_OPTIONAL_IMPORTS = {
         ".gemm.cutedsl.grouped",
         "grouped_gemm_glu_wrapper_sm100",
     ),
+    "GroupedGemmGluSm90": (".gemm.cutedsl.grouped", "GroupedGemmGluSm90"),
+    "grouped_gemm_glu_wrapper_sm90": (".gemm.cutedsl.grouped", "grouped_gemm_glu_wrapper_sm90"),
     "GroupedGemmGluHadamardSm100": (
         ".gemm.cutedsl.grouped",
         "GroupedGemmGluHadamardSm100",
@@ -752,6 +756,8 @@ _LAZY_OPTIONAL_IMPORTS = {
         ".gemm.cutedsl.grouped",
         "grouped_gemm_dglu_wrapper_sm100",
     ),
+    "GroupedGemmDgluSm90": (".gemm.cutedsl.grouped", "GroupedGemmDgluSm90"),
+    "grouped_gemm_dglu_wrapper_sm90": (".gemm.cutedsl.grouped", "grouped_gemm_dglu_wrapper_sm90"),
     "GroupedGemmWgradSm100": (".gemm.cutedsl.grouped", "GroupedGemmWgradSm100"),
     "get_grouped_gemm_wgrad_workspace_size_sm100": (
         ".gemm.cutedsl.grouped",
@@ -761,6 +767,8 @@ _LAZY_OPTIONAL_IMPORTS = {
         ".gemm.cutedsl.grouped",
         "grouped_gemm_wgrad_wrapper_sm100",
     ),
+    "GroupedGemmWgradSm90": (".gemm.cutedsl.grouped", "GroupedGemmWgradSm90"),
+    "grouped_gemm_wgrad_wrapper_sm90": (".gemm.cutedsl.grouped", "grouped_gemm_wgrad_wrapper_sm90"),
     "discrete_grouped_gemm": (".gemm.cutedsl.discrete_grouped", None),
     "DiscreteGroupedGemmSwigluSm100": (
         ".gemm.cutedsl.discrete_grouped",

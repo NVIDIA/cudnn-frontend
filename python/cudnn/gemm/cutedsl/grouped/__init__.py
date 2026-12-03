@@ -28,7 +28,9 @@ from .dsrelu.api import (
 
 from .glu.api import (
     GroupedGemmGluSm100,
+    GroupedGemmGluSm90,
     grouped_gemm_glu_wrapper_sm100,
+    grouped_gemm_glu_wrapper_sm90,
 )
 
 from .glu_hadamard.api import (
@@ -43,18 +45,24 @@ from .glu_hadamard_quant.api import (
 
 from .dglu.api import (
     GroupedGemmDgluSm100,
+    GroupedGemmDgluSm90,
     grouped_gemm_dglu_wrapper_sm100,
+    grouped_gemm_dglu_wrapper_sm90,
 )
 
 from .wgrad.api import (
     GroupedGemmWgradSm100,
+    GroupedGemmWgradSm90,
     get_grouped_gemm_wgrad_workspace_size_sm100,
     grouped_gemm_wgrad_wrapper_sm100,
+    grouped_gemm_wgrad_wrapper_sm90,
 )
 
 from .unfused.api import (
     GroupedGemmSm100,
+    GroupedGemmSm90,
     grouped_gemm_wrapper_sm100,
+    grouped_gemm_wrapper_sm90,
 )
 
 from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
@@ -65,6 +73,8 @@ from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 INT64_OFFSETS = True
 #: The MXFP8 dGLU kernels skip the column-quantized D when sfd_col_tensor is None.
 DGLU_OPTIONAL_SFD_COL = True
+#: The SM90 plain grouped GEMM takes streaming_output_notify (N_CHUNK), as the SM100 one does.
+SM90_STREAMING_OUTPUT_NOTIFY = True
 
 __all__ = [
     "PreparedGroupedGemm",
@@ -81,17 +91,25 @@ __all__ = [
     "grouped_gemm_dsrelu_wrapper_sm100",
     "GroupedGemmGluSm100",
     "grouped_gemm_glu_wrapper_sm100",
+    "GroupedGemmGluSm90",
+    "grouped_gemm_glu_wrapper_sm90",
     "GroupedGemmGluHadamardSm100",
     "grouped_gemm_glu_hadamard_wrapper_sm100",
     "GroupedGemmGluHadamardQuantSm100",
     "grouped_gemm_glu_hadamard_quant_wrapper_sm100",
     "GroupedGemmDgluSm100",
     "grouped_gemm_dglu_wrapper_sm100",
+    "GroupedGemmDgluSm90",
+    "grouped_gemm_dglu_wrapper_sm90",
     "GroupedGemmWgradSm100",
+    "GroupedGemmWgradSm90",
     "get_grouped_gemm_wgrad_workspace_size_sm100",
     "grouped_gemm_wgrad_wrapper_sm100",
+    "grouped_gemm_wgrad_wrapper_sm90",
     "GroupedGemmSm100",
     "grouped_gemm_wrapper_sm100",
+    "GroupedGemmSm90",
+    "grouped_gemm_wrapper_sm90",
     "grouped_gemm_jax_sm100",
     "grouped_gemm_glu_jax_sm100",
     "grouped_gemm_dglu_jax_sm100",
