@@ -70,9 +70,11 @@ from cutlass._mlir.dialects import llvm, nvvm
 import cutlass.pipeline as pipeline
 from cutlass.pipeline import Agent, CooperativeGroup, PipelineUserType, make_pipeline_state
 from .moe_kernel_helpers import (
+    _state_region_offsets,
     check_dynamic_sched_cluster_shape,
     streaming_scheduler_state_offset,
     streaming_signal_ptr,
+    streaming_signal_workspace_bytes_after_counter,
 )
 from .moe_utils import ceil_div, reject_pdl_behind_helper
 from cudnn.frost.tile_dsl.consume import ReleaseZero, consume_then_arrive_on_peer
@@ -94,21 +96,6 @@ EXPERT_BATCH_MAX_M_TILES = 16
 OPENER_PUBLISH_BARRIER_ID = 9
 
 
-def _state_region_offsets(streaming_signal_capacity: int, local_expert_count: int) -> dict:
-    """Int32 offset of each region of the scheduler state, and the total.  The reset is all zero; a batch record
-    needs none, being written before ``assigned_claim_count`` exposes it."""
-    # A word per expert, then assigned_claim_count; a batch record is 3 words per M-tile; then, per expert,
-    # 1 + the first claim index of its last batch (0: none).
-    expert_last_batch = local_expert_count + 1 + 3 * streaming_signal_capacity
-    return {
-        "expert_assigned_m_tiles": 0,
-        "assigned_claim_count": local_expert_count,
-        "expert_consecutive_m_batch_record": local_expert_count + 1,
-        "expert_last_batch": expert_last_batch,
-        "total": expert_last_batch + local_expert_count,
-    }
-
-
 def check_linear_tile_idx_range(intermediate, cluster_tile_n: int, streaming_signal_capacity) -> None:
     """Build-time bounds on a linear tile index (M tile * Q_N + N tile): N > 0, and every claim index, END included,
     below 2^31.  The batch opener scores an expert ``EXPERT_BATCH_MAX_M_TILES + 1 + claim index``, so the bound leaves
@@ -120,12 +107,6 @@ def check_linear_tile_idx_range(intermediate, cluster_tile_n: int, streaming_sig
     assert (
         streaming_signal_capacity * n_tiles_per_m_tile < 2**31 - EXPERT_BATCH_MAX_M_TILES - 1
     ), f"streaming_signal_capacity {streaming_signal_capacity} x Q_N {n_tiles_per_m_tile} claim indices overflow the batch opener's int32 score"
-
-
-def streaming_signal_workspace_bytes_after_counter(streaming_signal_capacity: int, local_expert_count: int) -> int:
-    """Workspace bytes past the 4-byte claim counter: ``signal[]``, the padding to a 128-byte
-    line, then the scheduler state (see ``_state_region_offsets``)."""
-    return streaming_scheduler_state_offset(streaming_signal_capacity) - 4 + 4 * _state_region_offsets(streaming_signal_capacity, local_expert_count)["total"]
 
 
 @cute.jit
