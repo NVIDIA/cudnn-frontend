@@ -23,6 +23,7 @@ per sequence.
 from __future__ import annotations
 
 import math
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -589,15 +590,17 @@ def stage2_datapath(request, monkeypatch):
     twin = bool(request.param)
     owner = _SM107_ROW if rubin else "sdpa_bwd_sm100_d512_2x2" if twin else "sdpa_bwd_sm100_d512_role_split"
     monkeypatch.setitem(globals(), "_ENGINE", owner)
-    # The physical-origin suite reuses this fixture with its own graph helper.
-    monkeypatch.setattr(request.module, "_ENGINE", owner)
-    if hasattr(request.module, "_ADAPTER"):
+    # The physical-origin suite reuses this fixture with its own graph helper, and the SM107 CI entry collects tests of
+    # both files: patch the module that defines the test, not the collecting one.
+    test_module = sys.modules[request.function.__module__]
+    monkeypatch.setattr(test_module, "_ENGINE", owner)
+    if hasattr(test_module, "_ADAPTER"):
         from cudnn.sdpa.bwd.kernels.sm100.d512_f16_2x2.host import SdpaBwdDslSm100D512TwoByTwo
         from cudnn.sdpa.bwd.kernels.sm100.d512_f16_role_split.host import SdpaBwdDslSm100D512RoleSplit
         from cudnn.sdpa.bwd.kernels.sm107.d512_f16_2x2.host import SdpaBwdDslSm107D512
 
         adapter = SdpaBwdDslSm107D512 if rubin else SdpaBwdDslSm100D512TwoByTwo if twin else SdpaBwdDslSm100D512RoleSplit
-        monkeypatch.setattr(request.module, "_ADAPTER", adapter)
+        monkeypatch.setattr(test_module, "_ADAPTER", adapter)
     if not rubin:
         monkeypatch.setattr(api_dsl, "STAGE2_2X2", not twin)
     served = []
