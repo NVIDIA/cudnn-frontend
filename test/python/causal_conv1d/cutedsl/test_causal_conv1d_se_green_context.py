@@ -73,6 +73,7 @@ def test_green_schedule_and_changed_offset_capture(green_pair, partition):
     from cudnn._torch_stream import as_torch_stream, stream_context
     from cudnn.causal_conv1d_se import packed
     from cudnn.causal_conv1d_se.runtime import stream_multiprocessors
+    from cudnn.causal_conv1d_se.schedule import backward_schedule
 
     streams, counts, whole = green_pair
     stream = streams[partition]
@@ -82,7 +83,9 @@ def test_green_schedule_and_changed_offset_capture(green_pair, partition):
         assert stream_multiprocessors(args[0].device) == counts[partition]
         route, splits = packed._backward_schedule(args[0], args[1], args[2], None, args[4], None, True)
         assert route == "persistent"
-        assert splits == 2 * counts[partition] // 3
+        # The partition's SM count, not the whole device's, reaches the live resolver.
+        x, weight = args[0], args[1]
+        assert (route, splits) == backward_schedule(x.shape[0], x.shape[1], weight.shape[1], str(x.dtype), True, True, (10, 7), counts[partition])
         _public(args)
     assert stream_multiprocessors(args[0].device) == whole
     torch.cuda.synchronize()
