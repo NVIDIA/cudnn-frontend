@@ -276,7 +276,7 @@ def test_d192_fp8_pair_is_the_first_trailing_fallback(monkeypatch, cc):
 def test_sm100_quantized_bodies_are_offered_by_default_and_bounded_outside_their_box(monkeypatch, dt, cc):
     """The SM100 / SM103 FP8 and MXFP8 bodies are offered by default. Each graph is either led by a body or ranked behind the
     backend and LAST_RESORT, never between them; graphs outside the measured box (unequal lengths, unmeasured gradient
-    dtypes, D192, the FP8 D128 pair on cc 10.7) trail; the FROST opt-in keeps a body first everywhere. Which in-box classes lead is a measured verdict
+    dtypes, D192, deterministic per-tensor FP8, the FP8 D128 pair on cc 10.7) trail; the FROST opt-in keeps a body first everywhere. Which in-box classes lead is a measured verdict
     (studies sm100_fp8_bwd_default_20261201 and, for S off the 128-key tile, sm100_fp8_bwd_offtile_20261201) and is not asserted here."""
     from cudnn.engines.heuristics import is_backend_block, is_last_resort
     from cudnn.engines.manifest import MANIFEST
@@ -306,8 +306,8 @@ def test_sm100_quantized_bodies_are_offered_by_default_and_bounded_outside_their
         assert order(**over) in (lead, trail), over
     wrong_dtype_o = cudnn.data_type.BFLOAT16 if fp8 else cudnn.data_type.HALF
     outside = [dict(h_kv=1, s_kv=512), dict(s_q=4000, s_kv=3968), dict(h_kv=1, dtype_o=wrong_dtype_o), dict(d_qk=192, d_v=128, h_kv=1)]
-    if fp8:
-        outside.append(dict(device_cc=(10, 7), h_kv=1))
+    if fp8:  # deterministic per-tensor FP8 was not in the study
+        outside += [dict(device_cc=(10, 7), h_kv=1), dict(h_kv=1, deterministic=True)]
     for over in outside:
         if over.get("d_qk") == 192 and fp8:
             continue  # no FP8 D192 body admits GQA; test_d192_fp8_pair_is_the_first_trailing_fallback orders the MHA graph

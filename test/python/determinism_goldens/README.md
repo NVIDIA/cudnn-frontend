@@ -177,6 +177,24 @@ Run the comparison from `test/python` with the checkout installed.
 python -m pytest -n0 -q gemm/batch_invariant/test_quantized_matmul.py::test_quantized_cluster_split_matches_workspace
 ```
 
+### MXFP8 dGLU without its column outputs (2026-12-01)
+
+`gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py` launches the MXFP8 dSwiGLU kernel (SM100/SM103:
+`BlockScaledMoEGroupedGemmDgluDbiasKernel` with `deterministic=True`; SM107: `BlockScaledMoEGroupedGemmDgluKernel`)
+with and without `d_col` / `sfd_col_tensor`, on poisoned outputs. Without them, D_row, SFD_row, dprob and h with its
+column scales equal the full launch's bytes, a second launch replays them bitwise, and the poisoned column buffers stay
+untouched. On SM107 dprob is summed with atomics and is compared numerically. Leaving out the column pair does not
+change which tiles run, so batch invariance is that of the full kernel. Routings: uneven, 64 small experts and one big
+expert, each with and without h (L0: three cases).
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py -m "L0 or L1" -q -rs
+```
+
+Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21e7cde` plus this change: **8 passed,
+0 skipped** (L0: 3 column-free cases and 2 one-sided rejections; L1: 3 cases). With `0e21e7cde`'s kernel all 8 fail.
+SM100 and SM107 are unverified.
+
 ### Batch-invariant MXFP8, MXFP4 and NVFP4 quantization (2026-11-26)
 
 The [batch-invariant quantization suite](../quantize/batch_invariant/README.md) passed on SM100 (148 SMs) with cuDNN
@@ -6831,6 +6849,26 @@ synccheck7 and racecheck4 passed, zero diagnostics. The final published tests
 also pass the smallest D32 head envelope boundary separately (1 case).
 Other GPU results are not inferred from this native SM107 qualification.
 
+### Shared single-Q body on SM107 dense-Q paging (2026-12-01)
+
+Dense-Q paged graphs at D <= 128 with CGA1 and N128 now select the shared
+single-Q body (`sdpa_fwd_sm107_shared_single_q`, the SM100 single-Q kernel
+compiled for sm_107a) instead of the native multi-Q body.
+`TestNativeD128DensePaged::test_shared_single_q_replay_batch_and_golden`
+reuses the native dense-paged harness with the shared body attached as the
+graph lowering attaches it: BF16 D128 split4, FP16 Q/O with E4M3 K/V D128
+split2, and FP16 D64 unsplit, each packed, with sink, bottom-right causal
+window 73 and independent K/V tables. Each case passes the independent
+CPU-double reference before the byte checks: 4 replays, reordered and
+duplicated batches (129 requests), and changed-input CUDA capture. Goldens
+were recorded into a new directory and then checked against it.
+
+Runtime: SM107 208 SMs, CUDA driver 13.05, Torch 2.14.1+cu130, cuDNN 9.30.0,
+CuTeDSL 4.8.0 (key `aa97de087283f297`). Record: 3 passed; strict check against
+the recorded directory: 3 passed. `test_sdpa_fwd_native_paged_sm107.py` and
+`test_sdpa_fwd_sm107_half_selection.py`: 172 passed, 17 skipped (goldens of
+other runtimes). Other GPU results are not inferred.
+
 ### Native SM107 half D128 whole-group PackGQA (2026-12-01)
 
 The native multi-Q body packs whole GQA groups that do not divide its 128-row
@@ -11142,6 +11180,30 @@ From `test/python`:
 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 python -m pytest sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py -m "L0 or L1"
 ```
+
+## Deterministic per-tensor FP8 D128 pair, and the SM100 FP8 / MXFP8 bodies on SM107 — 2026-12-01 (PT)
+
+`sdpa_bwd_sm100_d128_fp8_pair` (20622) now serves `use_deterministic_algorithm`. The row routes every deterministic request
+to the pair, and the D64 / window accumulation body (20623) declines it. `test_sdpa_bwd_fp8_sm100.py` adds:
+- `test_deterministic_pair`: the FP8 oracle and three launches with identical gradient and amax bytes, for MHA, causal GQA
+  at an off-tile length and MQA, with E4M3 and BF16 gradients;
+- `test_deterministic_pair_replay_batch_and_golden`: the shared quantized check in `d512_fp8_bwd_checks.py`, now
+  parameterized by the fixture's head dim and engine, run unwindowed. It covers singleton-versus-batch bytes, reordered
+  and duplicated batches including 129 sequences, replays, changed-input CUDA Graph capture, input preservation and a golden.
+
+Each lane recorded into a new directory, then passed again in a separate process with `CUDNN_DETERMINISM_GOLDENS`
+pointing at it. Only new files were added.
+
+| GPU | Runtime key | Recorded and re-checked |
+| --- | --- | --- |
+| cc 10.7, 208 SMs | `2916acaa3402817b` | 3 (E4M3, FP16, BF16 gradients) |
+| B200 (cc 10.0) | `c8aefc970ef3af15` | 3 |
+| B300 (cc 10.3) | `98a778ce33bb9402` | 3 |
+
+All lanes ran torch 2.14.1+cu130, CuTe DSL 4.8.0 and cuDNN 9.30.0. On cc 10.7 the same branch also runs the SM100 FP8 and
+MXFP8 suites for the bodies now admitted there: the FP8 D64 / window accumulation body, and the MXFP8 pair at D64, D128
+and D192/V128. Their D256 cases skip on cc 10.7, where `sdpa_bwd_sm107_mxfp8` serves D256. These are tested-configuration
+results; general batch invariance is not claimed.
 
 ### Canonical grouped GLU with internal 128-row pairing — SM100, 2026-12-02 UTC
 
