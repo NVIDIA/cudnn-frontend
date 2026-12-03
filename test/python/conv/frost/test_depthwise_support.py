@@ -11,10 +11,11 @@ pytestmark = pytest.mark.L0
 
 @pytest.mark.parametrize("suffix", [("bias",), ("residual",), ("relu",)])
 def test_plain_convolution_only(suffix):
-    from cudnn.conv.frost.depthwise_configs import require_supported
+    from cudnn.conv.frost.depthwise_engine import ConvDepthwiseEngine
+    from depthwise_test_utils import graph_for
 
-    with pytest.raises(ValueError, match=suffix[0]):
-        require_supported(facts_for(suffix=suffix))
+    with pytest.raises(NotImplementedError, match="suffix"):
+        ConvDepthwiseEngine().check_support(graph_for(suffix=suffix))
 
 
 @pytest.mark.parametrize(
