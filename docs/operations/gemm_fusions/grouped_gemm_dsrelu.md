@@ -494,7 +494,7 @@ kernel; atomic mode needs neither. The BF16 wrapper allocates its outputs, the z
 | `c_tensor` / `sample_c` | `(valid_m, N, 1)` BF16, `n`-major: the pre-activation the forward saved | required |
 | `b_tensor` / `sample_b` | dense weights: `(N, D, L)` BF16, `k`-major (stride `(D, 1, N * D)`) or `n`-major (stride `(1, N, N * D)`, an `[L, D, N]` FC2 weight) | dense or discrete weights required |
 | `b_ptrs`, `n`, `b_dtype`, `b_major` (wrapper); `num_experts`, `b_shape=(N, D)`, `b_dtype`, `b_major` (class) | discrete weights: a contiguous int64 CUDA tensor of per-expert BF16 pointers; `b_major="n"` for row-major `[D, N]` FC2 weights, `"k"` for `[N, D]` | `b_major="k"` |
-| `padded_offsets` / `sample_padded_offsets` | `(L,)` int32 cumulative row ends | required |
+| `padded_offsets` / `sample_padded_offsets` | `(L,)` int32 or int64 cumulative row ends (torch tensors; values fit in int32) | required |
 | `prob_tensor` / `sample_prob` | `(valid_m, 1, 1)` float32, the forward's `prob` | required |
 | `dprob_tensor` / `sample_dprob` | `(valid_m, 1, 1)` float32, accumulated into | wrapper: allocates zeros; class: required |
 | `sample_d_row` / `d_row_tensor` (class) | `(valid_m, N, 1)` BF16, `n`-major; the wrapper allocates it | required |

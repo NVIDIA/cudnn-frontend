@@ -229,7 +229,7 @@ class GroupedGemmDsreluBf16API(Bf16SreluLaunchMixin, APIBase):
         self._check_dtype(self.b_dtype, cutlass.BFloat16, "b_dtype")
         self._check_dtype(self.c_desc, cutlass.BFloat16, "sample_c")
         self._check_dtype(self.d_row_desc, cutlass.BFloat16, "sample_d_row")
-        self._check_dtype(self.padded_offsets_desc, cutlass.Int32, "sample_padded_offsets")
+        self._check_dtype(self.padded_offsets_desc, [cutlass.Int32, cutlass.Int64], "sample_padded_offsets")
         self._check_dtype(self.prob_desc, cutlass.Float32, "sample_prob")
         self._check_dtype(self.dprob_desc, cutlass.Float32, "sample_dprob")
 
@@ -329,7 +329,7 @@ class GroupedGemmDsreluBf16API(Bf16SreluLaunchMixin, APIBase):
             stride_order=(1, 0, 2),
             assumed_align=16,
         )
-        offsets_fake = cute.runtime.make_fake_tensor(dtype=cutlass.Int32, shape=(e,), stride=(1,), assumed_align=16)
+        offsets_fake = cute.runtime.make_fake_tensor(dtype=self.padded_offsets_desc.dtype, shape=(e,), stride=(1,), assumed_align=16)
 
         if self.weight_mode == MoEWeightMode.DISCRETE:
             b_fake = make_ptr(cutlass.Int64, 16, gmem, assumed_align=8)

@@ -7,7 +7,7 @@ The kernels narrow int64 ``padded_offsets`` / ``offsets_tensor`` to Int32 where 
 and the math are those of int32 offsets. Every output of an int64 call must replay bitwise on fresh outputs and equal
 the int32 call's raw bytes on the same operands.
 
-Directions: fprop (BF16 and MXFP8 unfused and GLU, BF16 sReLU, MXFP8 quant) and bprop (BF16 and MXFP8 dGLU and wgrad). Outputs
+Directions: fprop (BF16 and MXFP8 unfused and GLU, BF16 sReLU, MXFP8 quant) and bprop (BF16 and MXFP8 dGLU and wgrad, BF16 dSReLU). Outputs
 accumulated with atomics (the BF16 dGLU dprob without ``deterministic``, the dGLU dbias) are compared numerically.
 Batch invariance is that of the int32 path: the offsets dtype does not change which tiles run or how they reduce.
 """
@@ -59,11 +59,38 @@ def srelu_bf16_call(problem, layout):
     return {"c_tensor": out["c_tensor"], "d_tensor": out["d_tensor"]}
 
 
+def dsrelu_bf16_problem():
+    """Tanh-clamped BF16 dSReLU operands with discrete N-major weights and an empty expert."""
+    from gemm.cutedsl.test_grouped_gemm_srelu_bf16_utils import make_prob, make_problem, make_z
+
+    problem = make_problem([256, 0, 512], 512, 256, discrete=True, b_major="n", seed=41)
+    problem["z_save"] = make_z(problem["rows"], 512, seed=42)
+    problem["prob"] = make_prob(problem["rows"], seed=43)
+    return problem
+
+
+def dsrelu_bf16_call(problem, layout):
+    from cudnn import grouped_gemm_dsrelu_wrapper_sm100
+    from gemm.cutedsl.test_grouped_gemm_srelu_bf16_utils import b_kwargs
+
+    out = grouped_gemm_dsrelu_wrapper_sm100(
+        a_tensor=problem["a"],
+        c_tensor=problem["z_save"],
+        padded_offsets=problem["offsets"],
+        prob_tensor=problem["prob"],
+        tanh_clamp_scale=16.0,
+        deterministic=True,
+        **b_kwargs(problem),
+    )
+    return {k: out[k] for k in ("d_row_tensor", "d_srelu_tensor", "dprob_tensor")}
+
+
 #: BF16 wrappers: (problem, call(problem, "legacy")), outputs compared bitwise and numerically.
 BF16 = {
     "fprop-bf16-unfused": (make_grouped_gemm_bf16_problem, gemm_call, ("c_tensor", "d_tensor"), ()),
     "fprop-bf16-glu": (make_grouped_gemm_glu_bf16_problem, lambda problem, layout: glu_call(problem, False), ("c_tensor", "d_tensor"), ()),
     "fprop-bf16-srelu": (srelu_bf16_problem, srelu_bf16_call, ("c_tensor", "d_tensor"), ()),
+    "bprop-bf16-dsrelu": (dsrelu_bf16_problem, dsrelu_bf16_call, ("d_row_tensor", "d_srelu_tensor", "dprob_tensor"), ()),
     "bprop-bf16-dglu": (make_grouped_gemm_dglu_bf16_problem, dglu_call, ("d_row_tensor",), ("dprob_tensor",)),
     "bprop-bf16-wgrad": (make_grouped_gemm_wgrad_bf16_problem, wgrad_call, ("wgrad_tensor",), ()),
 }
