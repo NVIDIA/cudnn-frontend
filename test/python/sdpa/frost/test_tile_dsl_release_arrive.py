@@ -260,4 +260,3 @@ def test_leader_reads_the_followers_slab_after_the_arrive(tmp_path, form_name):
         expect_leader = 1000 + 7 * lane + 1
         assert torch.equal(out[:LANES], expect_leader), f"leader read of the follower's slab: {out[:LANES].tolist()}"
         assert torch.equal(out[LANES:], expect_leader), f"follower control row: {out[LANES:].tolist()}"
-
