@@ -366,5 +366,59 @@ cast_dq_thd_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
+def launch_thd_setup(
+    templates,
+    q,
+    k,
+    v,
+    do,
+    dq,
+    dk,
+    dv,
+    meta,
+    origins,
+    maps,
+    q_lens,
+    kv_lens,
+    ro,
+    origin_specs: cutlass.Constexpr,
+    lens_form,
+    batch: cutlass.Constexpr[int],
+    stream,
+    dq_origin: cutlass.Constexpr[bool] = False,
+):
+    """The one-CTA setup launch over the seven template maps ``templates`` (Q, K, V, dO, dQ, dK, dV)."""
+    setup_thd_d128_kernel(
+        *templates, q, k, v, do, dq, dk, dv, meta, origins, maps, q_lens, kv_lens, *ro, origin_specs, lens_form, cutlass.Int32(batch), False, dq_origin
+    ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
+
+
+@cute.jit
 def _map_ptr(maps, batch, n_batch, slot: cutlass.Constexpr[int]):
+    """Sequence ``batch``'s map in array ``slot`` (``MAP_*_THD``) of the setup's map buffer."""
     return (maps.iterator.raw_ptr() + (cutlass.Int64(slot) * n_batch + batch) * TENSOR_MAP_QWORDS).tospace(cutlass.AddressSpace.generic)
+
+
+@cute.jit
+def seq_extents(meta, n_batch, batch):
+    """(compact Q start, S_q, S_kv) of sequence ``batch`` from the setup's ``4B+4`` metadata."""
+    data = cutlass.make_array_view(meta)
+    q_start = cutlass.Int32(data[n_batch + batch])
+    seq_q = cutlass.Int32(data[n_batch + batch + 1]) - q_start
+    seq_k = cutlass.Int32(data[batch])
+    return q_start, seq_q, seq_k
+
+
+@cute.jit
+def stats_row(lse, origins, stats_origin: cutlass.Constexpr[int], batch, q_start, head, row):
+    """LSE of local query ``row`` at the Stats port's origin: token-major ``[T, H]`` or head-major ``[1, H, pitch]``."""
+    token = thd_port_origin(origins, stats_origin, batch, q_start) + cutlass.Int64(row)
+    if cutlass.const_expr(len(lse.shape) == 2):
+        return cutlass.Float32(lse[token, head])
+    return cutlass.Float32(lse[0, head, token])
+
+
+@cute.jit
+def delta_row(delta, head, q_start, row):
+    """Delta of local query ``row`` from the compact ``[1, H, T]`` carrier."""
+    return cutlass.Float32(delta[0, head, cutlass.Int64(q_start) + row])

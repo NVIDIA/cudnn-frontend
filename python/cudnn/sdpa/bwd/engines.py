@@ -2757,7 +2757,7 @@ def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
     import re
 
     from .d128_contract import ACCUMULATION_CCS, validate_accumulation_scale
-    from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.thd_contract import validate_bounds, validate_stats_span
+    from .d128_thd_contract import validate_bounds, validate_stats_span
 
     if (facts.d_qk, facts.d_v) != (192, 128) or facts.h_q != facts.h_kv:
         return "d192 THD requires MHA with exact (192, 128) head dimensions"
@@ -2774,7 +2774,7 @@ def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
         validate_accumulation_scale(192**-0.5 if facts.scale is None else facts.scale)
         if tq is None or tk is None:
             return "d192 THD requires positive declared packed capacities"
-        validate_bounds(b, h, sq, sk, min(b * sq, tq), min(b * sk, tk), tq, tk)
+        validate_bounds(b, h, sq, sk, min(b * sq, tq), min(b * sk, tk), tq, tk, 192, 192)
     except ValueError as error:
         return str(error)
     if facts.stats_t is not None and tuple(facts.stats_t.get_dim()) == (b, h, sq, 1):

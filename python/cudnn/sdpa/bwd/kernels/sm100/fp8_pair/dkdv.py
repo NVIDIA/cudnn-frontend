@@ -26,11 +26,11 @@ from cudnn.frost.tile_dsl.pointwise import (
     opaque_i32_zero,
 )
 from cudnn.frost.tile_dsl.scheduler import Sched, read_clc_payload
-from cudnn.frost.tile_dsl.thd import thd_port_origin
 from cudnn.frost.tile_dsl.tma import st_shared_v4, tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
 
 from cudnn.sdpa.bwd.kernels.sm100.fp8_pair.config_dkdv import make_config
 from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import MAP_DK_THD, MAP_DO_THD, MAP_DV_THD, MAP_K_THD, MAP_Q_THD, MAP_V_THD, _map_ptr
+from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import delta_row, seq_extents, stats_row
 from cudnn.sdpa.bwd.kernels.sm100._fp8_common import (
     FP8,
     HALF_DTYPES,
@@ -126,11 +126,7 @@ class Thd(NamedTuple):
 
 @cute.jit
 def _seq(thd, batch):
-    """(compact Q start, S_q, S_kv) of sequence ``batch``."""
-    data = cutlass.make_array_view(thd.meta)
-    n = thd.origins.shape[1]
-    q_start = cutlass.Int32(data[n + batch])
-    return q_start, cutlass.Int32(data[n + batch + 1]) - q_start, cutlass.Int32(data[batch])
+    return seq_extents(thd.meta, thd.origins.shape[1], batch)
 
 
 @cute.jit
@@ -139,17 +135,6 @@ def _src(desc, thd, batch, slot: cutlass.Constexpr[int], d, row, head):
     if cutlass.const_expr(thd is None):
         return GmemTileTma(desc)(d, row, head, batch)
     return tma_slice_runtime_desc(_map_ptr(thd.maps, batch, thd.origins.shape[1], slot), d, row, head, 0)
-
-
-@cute.jit
-def _thd_lse(lse, thd, batch, q_start, head, idx):
-    token = thd_port_origin(thd.origins, thd.stats_origin, batch, q_start) + cutlass.Int64(idx)
-    val = cutlass.Float32(0.0)
-    if cutlass.const_expr(len(lse.shape) == 2):
-        val = cutlass.Float32(lse[token, head])
-    else:
-        val = cutlass.Float32(lse[0, head, token])
-    return val
 
 
 def _mma_desc(m, n, k, *, atranspose=False, btranspose=False, mx=MX, k_hw=None):
@@ -276,12 +261,12 @@ def _stat_load(lse, delta, row, group, qbase, sq, batch, head, thd=None, q_start
             if cutlass.const_expr(thd is None):
                 val = cutlass.Float32(lse[batch, head, clamped])
             else:
-                val = _thd_lse(lse, thd, batch, q_start, head, clamped)
+                val = stats_row(lse, thd.origins, thd.stats_origin, batch, q_start, head, clamped)
         else:
             if cutlass.const_expr(thd is None):
                 val = cutlass.Float32(delta[batch, head, clamped])
             else:
-                val = cutlass.Float32(delta[0, head, cutlass.Int64(q_start) + cutlass.Int64(clamped)])
+                val = delta_row(delta, head, q_start, clamped)
     return val
 
 

@@ -19,8 +19,8 @@ from cudnn.frost.tile_dsl.scheduler import Sched, read_clc_payload
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
 
 from cudnn.sdpa.bwd.kernels.sm100.fp8_pair.config_dq import make_config
-from cudnn.sdpa.bwd.kernels.sm100.fp8_pair.dkdv import Thd, _commit, _credit, _decode_flat, _mma_desc, _service_regs, _seq, _src, _thd_lse, _wait, _wait_tcgen
-from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import MAP_DO_THD, MAP_DQ_THD, MAP_K_THD, MAP_Q_THD, MAP_V_THD, _map_ptr
+from cudnn.sdpa.bwd.kernels.sm100.fp8_pair.dkdv import Thd, _commit, _credit, _decode_flat, _mma_desc, _service_regs, _seq, _src, _wait, _wait_tcgen
+from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import MAP_DO_THD, MAP_DQ_THD, MAP_K_THD, MAP_Q_THD, MAP_V_THD, _map_ptr, delta_row, stats_row
 from cudnn.sdpa.bwd.kernels.sm100._fp8_common import (
     FP8,
     HALF_DTYPES,
@@ -149,8 +149,8 @@ def _row_stats(lse, delta, batch, head, q, sq, delta_scale, lse_shift, thd=None,
         val = cutlass.Float32(0.0)
         dval = cutlass.Float32(0.0)
         if sq > 0:
-            val = _thd_lse(lse, thd, batch, q_start, head, clamped)
-            dval = cutlass.Float32(delta[0, head, cutlass.Int64(q_start) + cutlass.Int64(clamped)])
+            val = stats_row(lse, thd.origins, thd.stats_origin, batch, q_start, head, clamped)
+            dval = delta_row(delta, head, q_start, clamped)
     stat = -cutlass.Float32(LOG2E) * val + lse_shift
     if val == cutlass.Float32(float("-inf")):
         stat = lse_shift

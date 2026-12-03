@@ -14,10 +14,9 @@ from cuda.bindings import driver
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.template_loader import load_template
 
-from cudnn.frost.tile_dsl.thd import THD_SETUP_THREADS
 from cudnn.sdpa.bwd.d128_contract import ABI_VERSION, WORKSPACE_SLACK
-from cudnn.sdpa.bwd.d128_thd_contract import MAPS_PER_SEQUENCE, ORIGIN_PORTS, _align
-from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import _origin_row, setup_thd_d128_kernel
+from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import _origin_row, launch_thd_setup
+from cudnn.sdpa.bwd.kernels.sm100._prepared_d128_common import _io, thd_carve, thd_lengths, thd_stats_view
 from cudnn.sdpa.bwd.kernels.bprop_chain_common import dot_do_o_host
 from cudnn.sdpa.bwd.kernels.sm100.fp8_pair.helpers import delta_d192_fp8_host as delta_host, delta_thd_host
 from cudnn.sdpa.bwd.kernels.sm100.fp8_pair import contract as pair
@@ -484,42 +483,6 @@ def compile_host_mx(geometry, sf_geoms, regions, out_dtype, causal, sm, ratio=1,
 
 
 # ---------------------------------------------------------------------------------------------------- packed THD (D128 pair)
-def thd_workspace_offsets(batch, heads, t_q):
-    """Byte offsets of the packed pair's carve: compact FP32 delta ``[1, H, rounded(T_q)]``, then the THD metadata, the INT64
-    origins and the per-sequence maps of ``d128_thd_contract`` (the pair writes dQ in place, so no FP32 dQ region)."""
-    rounded = (t_q + 127) // 128 * 128
-    meta = 4 * rounded * heads
-    origins = meta + _align(4 * (4 * batch + 4))
-    maps = origins + _align(8 * len(ORIGIN_PORTS) * batch)
-    return rounded, meta, origins, maps, maps + MAPS_PER_SEQUENCE * batch * 128
-
-
-def thd_workspace_layout(batch, heads, t_q):
-    if any(type(n) is not int or n <= 0 for n in (batch, heads, t_q)):
-        raise ValueError("packed fp8 pair workspace dimensions must be positive integers")
-    rounded, meta, origins, maps, total = thd_workspace_offsets(batch, heads, t_q)
-    if total + WORKSPACE_SLACK > 2**63 - 1:
-        raise ValueError("packed fp8 pair workspace exceeds the signed pointer range")
-    regions = (
-        (0, (1, heads, rounded), (heads * rounded, rounded, 1)),
-        (meta, (4 * batch + 4,), (1,)),
-        (origins, (len(ORIGIN_PORTS), batch), (batch, 1)),
-        (maps, (MAPS_PER_SEQUENCE * batch * 16,), (1,)),
-    )
-    return regions, total + WORKSPACE_SLACK
-
-
-@cute.jit
-def _packed(ptr: cute.Pointer, tokens, heads: cutlass.Constexpr[int], dim: cutlass.Constexpr[int]):
-    return cute.make_tensor(ptr, cute.make_layout((1, tokens, heads, dim), stride=(tokens * heads * dim, heads * dim, dim, 1)))
-
-
-@cute.jit
-def _carve(payload: cutlass.Int64, offset, dtype: cutlass.Constexpr, shape, strides):
-    pointer = cute.make_ptr(dtype, payload + cutlass.Int64(offset), cute.AddressSpace.gmem, assumed_align=256)
-    return cute.make_tensor(pointer, cute.make_layout(shape, stride=strides))
-
-
 @cute.jit
 def host_thd(
     t_q: cutlass.Int64,
@@ -577,13 +540,10 @@ def host_thd(
     delta, then the dK / dV and dQ kernels on 3D (tile, head, sequence) grids.  No host reads, copies or allocation."""
     batch, heads, heads_kv, token_major = config
     dqk, dv_dim = HEAD_DIMS
-    q, k, v = _packed(q_ptr, t_q_phys, heads, dqk), _packed(k_ptr, t_kv_phys, heads_kv, dqk), _packed(v_ptr, t_kv_phys, heads_kv, dv_dim)
-    o, do = _packed(o_ptr, t_q_phys, heads, dv_dim), _packed(do_ptr, t_q_phys, heads, dv_dim)
-    dq, dk, dv = _packed(dq_ptr, t_q_phys, heads, dqk), _packed(dk_ptr, t_kv_phys, heads_kv, dqk), _packed(dv_ptr, t_kv_phys, heads_kv, dv_dim)
-    if cutlass.const_expr(token_major):
-        stats = cute.make_tensor(stats_ptr, cute.make_layout((t_q_phys, heads), stride=(heads, 1)))
-    else:
-        stats = cute.make_tensor(stats_ptr, cute.make_layout((1, heads, stats_head_stride), stride=(heads * stats_head_stride, stats_head_stride, 1)))
+    q, k, v = _io(q_ptr, t_q_phys, heads, dqk), _io(k_ptr, t_kv_phys, heads_kv, dqk), _io(v_ptr, t_kv_phys, heads_kv, dv_dim)
+    o, do = _io(o_ptr, t_q_phys, heads, dv_dim), _io(do_ptr, t_q_phys, heads, dv_dim)
+    dq, dk, dv = _io(dq_ptr, t_q_phys, heads, dqk), _io(dk_ptr, t_kv_phys, heads_kv, dqk), _io(dv_ptr, t_kv_phys, heads_kv, dv_dim)
+    stats = thd_stats_view(stats_ptr, t_q_phys, heads, stats_head_stride, token_major)
     descale_q, descale_k, descale_v = _view(descale_q_ptr, _SCALAR_GEOMETRY), _view(descale_k_ptr, _SCALAR_GEOMETRY), _view(descale_v_ptr, _SCALAR_GEOMETRY)
     descale_s, scale_s = _view(descale_s_ptr, _SCALAR_GEOMETRY), _view(scale_s_ptr, _SCALAR_GEOMETRY)
     descale_o, descale_do, descale_dp = _view(descale_o_ptr, _SCALAR_GEOMETRY), _view(descale_do_ptr, _SCALAR_GEOMETRY), _view(descale_dp_ptr, _SCALAR_GEOMETRY)
@@ -594,21 +554,12 @@ def host_thd(
         _view(scale_dp_ptr, _SCALAR_GEOMETRY),
     )
     amax_dq, amax_dk, amax_dv, amax_dp = _optional_view(amax_dq_ptr), _optional_view(amax_dk_ptr), _optional_view(amax_dv_ptr), _optional_view(amax_dp_ptr)
-    payload = (workspace + cutlass.Int64(255)) & cutlass.Int64(-256)
-    rounded, meta_off, origins_off, maps_off, _ = thd_workspace_offsets(batch, heads, t_q)
-    delta = _carve(payload, cutlass.Int64(0), cutlass.Float32, (1, heads, rounded), (heads * rounded, rounded, 1))
-    meta = _carve(payload, meta_off, cutlass.Int32, (4 * batch + 4,), (1,))
-    origins = _carve(payload, origins_off, cutlass.Int64, (len(ORIGIN_PORTS), batch), (batch, 1))
-    maps = _carve(payload, maps_off, cutlass.Int64, (MAPS_PER_SEQUENCE * batch * 16,), (1,))
-    q_lens = cute.make_tensor(q_lens_ptr, cute.make_layout((batch + 1,), stride=(1,)))
-    kv_lens = cute.make_tensor(kv_lens_ptr, cute.make_layout((batch + 1,), stride=(1,)))
+    _, delta, meta, origins, maps = thd_carve(workspace, batch, heads, t_q, 0)
     ro_ptrs = (ro_q_ptr, ro_k_ptr, ro_v_ptr, ro_o_ptr, ro_do_ptr, ro_dq_ptr, ro_dk_ptr, ro_dv_ptr, ro_stats_ptr)
-    ro = tuple(cute.make_tensor(ptr, cute.make_layout((batch + 1,), stride=(1,))) if cutlass.const_expr(ptr is not None) else None for ptr in ro_ptrs)
+    q_lens, kv_lens, ro = thd_lengths(q_lens_ptr, kv_lens_ptr, ro_ptrs, batch)
     dkdv_module, dq_module = _pair_modules(tuple(SPEC))
     templates = dkdv_module.thd_templates(q, k, v, do, dq, dk, dv)
-    setup_thd_d128_kernel(
-        *templates, q, k, v, do, dq, dk, dv, meta, origins, maps, q_lens, kv_lens, *ro, origin_specs, lens_form, cutlass.Int32(batch), False, True
-    ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
+    launch_thd_setup(templates, q, k, v, do, dq, dk, dv, meta, origins, maps, q_lens, kv_lens, ro, origin_specs, lens_form, batch, stream, dq_origin=True)
     delta_thd_host(
         o,
         do,
