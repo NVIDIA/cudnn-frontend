@@ -1338,15 +1338,15 @@ def test_reject_other_arch_lines(monkeypatch, cc):
     assert reason is not None and f"SM{_SM_RANGE[0]}-{_SM_RANGE[1]}" in reason, reason
 
 
-@pytest.mark.parametrize("dsl_version", ["4.7.0", "0.3.0+internal"])
+@pytest.mark.parametrize("dsl_version", ["4.8.0rc1", "0.3.0+internal"])
 def test_reject_missing_sm107a_dsl_target_before_compile(monkeypatch, dsl_version):
-    """AGENTS.md Rule 7 (review 2026-09-30): a cc 10.7 box on a DSL that does not know ``sm_107a`` (4.7.x is above FROST's floor
-    yet below Rubin's need) gets a TYPED decline at eligibility from every sm107 backward row -- never ``KeyError: 'sm_107a'``
+    """AGENTS.md Rule 7 (review 2026-09-30): a cc 10.7 box on a DSL that does not know ``sm_107a`` (a build at FROST's floor
+    can still lack it) gets a TYPED decline at eligibility from every sm107 backward row -- never ``KeyError: 'sm_107a'``
     out of ``Arch.from_string`` inside the template compile after the plan is ranked (fwd/engines.py has had this gate; the
     bwd copy lacked it).  The SM100 D256 MXFP8 engine, which owns this graph on a cc 10.0 device, is untouched."""
     from cudnn.frost import buffers
 
-    dist = "nvidia-cutlass-dsl" if dsl_version == "4.7.0" else "nvidia-cutlass-dsl-internal"
+    dist = "nvidia-cutlass-dsl" if dsl_version == "4.8.0rc1" else "nvidia-cutlass-dsl-internal"
     monkeypatch.setattr(buffers, "_DSL_STATE", (True, (dist, dsl_version)))
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: False)
     for engine in (_ENGINE, "sdpa_bwd_sm107_d256_f16_4x1", "sdpa_bwd_sm107_fp8"):
@@ -1406,7 +1406,7 @@ def test_reject_tile_knob_requests(monkeypatch):
 
 
 def test_every_other_row_declines_this_graph(monkeypatch):
-    """On a cc 10.7 device the d256 ``sdpa_mxfp8_backward`` graph is served by THIS row alone: the SM100 MXFP8 row (sm 100-106),
+    """On a cc 10.7 device the d256 ``sdpa_mxfp8_backward`` graph is served by THIS row alone: the SM100 MXFP8 row (its pair heads only),
     the half / per-tensor sm107 rows ("serves only") and every other arch's row decline it typed (engine-contract 8b')."""
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS, mismatch
@@ -1418,7 +1418,7 @@ def test_every_other_row_declines_this_graph(monkeypatch):
     verdicts = {s.name: mismatch(s.capabilities, facts) for s in ENGINE_SPECS}
     assert verdicts.pop(_ENGINE) is None
     assert all(v is not None for v in verdicts.values()), verdicts
-    assert "SM100-106" in verdicts["sdpa_bwd_sm100_mxfp8"] or "requires" in verdicts["sdpa_bwd_sm100_mxfp8"], verdicts["sdpa_bwd_sm100_mxfp8"]
+    assert "sdpa_bwd_sm107_mxfp8 serves D256" in verdicts["sdpa_bwd_sm100_mxfp8"], verdicts["sdpa_bwd_sm100_mxfp8"]
 
 
 def test_reject_foreign_quantization_families(monkeypatch):

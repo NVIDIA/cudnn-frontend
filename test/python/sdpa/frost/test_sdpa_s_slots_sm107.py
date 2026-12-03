@@ -13,8 +13,7 @@ second plan with the same record the FIRST module (an in-process A/B compares th
 the sweep seam's value INTO the record.  Two slots is the DEFAULT on the PLAIN TILE_N 64 body only (the served pick at ``s_kv % 128`` in 1..64
 and the public TILE_N 64 knob); on a bias form it is the arm the measurement rejected (one slot), reachable only through the seam, so the
 cells here are the plain body's.  Tiers: CPU contract (the TMEM map gains the slot axis at 2 and is untouched at 1, the typed raises off the
-domain -- TILE_N 128, d128, a quantized dtype, 3 slots -- the pick, two records -> two modules; the one-slot renderings' byte identity to the
-committed records is pinned by the bias / streamed modules), host rendering pins (sm_107a trace-compile: the two-slot default-class renderings
+domain -- TILE_N 128, d128, a quantized dtype, 3 slots -- the pick, two records -> two modules), host rendering pins (sm_107a trace-compile: the two-slot default-class renderings
 differ, keep the register split, no cluster drain, no new spills), GPU (Rubin): the fp64 oracle at 2 slots on the served pick's forms (the
 window / sink / bottom-right / f16 / per-batch-length arms, d64), the ring wrap (n_kv 8), the quiet body at cga2 -- every one bitwise 2 == 1.
 """

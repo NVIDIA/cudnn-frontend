@@ -203,6 +203,22 @@ def _trace(event, nodeid):
         pass  # a diagnostic must never be what breaks the run
 
 
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item, nextitem):
+    # Torchrun ranks must enter collectives together, each on its own GPU.
+    if os.name != "posix" or int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        return (yield)
+    import fcntl
+
+    os.makedirs(_FROST_ROUTING_DIR, exist_ok=True)
+    with open(os.path.join(_FROST_ROUTING_DIR, "gpu.lock"), "a") as lock:
+        mode = fcntl.LOCK_EX if item.get_closest_marker("gpu_exclusive") else fcntl.LOCK_SH
+        fcntl.flock(lock, mode)
+        # Lock before logstart arms the watchdog; include fixture teardown and
+        # the final CUDA synchronization before another worker gets the GPU.
+        return (yield)
+
+
 def pytest_runtest_logstart(nodeid, location):
     _trace("START ", nodeid)
     # faulthandler's watchdog is a C thread that needs no GIL, so it fires even
@@ -439,12 +455,30 @@ def _skip_jax_tests_when_xla_cannot_compile(items):
             item.add_marker(skip)
 
 
+_LEVEL_MARKERS = frozenset(("L0", "L1", "L2", "L3", "L4"))
+# unittest suites run by their own command (see the directory's README), never selected by -m.
+_LEVEL_EXEMPT_DIRS = ("api_index/",)
+
+
+def _require_level_markers(items):
+    # Every -m selection deselects a test without a level, so it would never run.
+    unmarked = [
+        item.nodeid
+        for item in items
+        if not item.nodeid.startswith(_LEVEL_EXEMPT_DIRS) and not any(mark.name in _LEVEL_MARKERS for mark in item.iter_markers())
+    ]
+    if unmarked:
+        shown = "\n  ".join(unmarked[:50]) + (f"\n  ... and {len(unmarked) - 50} more" if len(unmarked) > 50 else "")
+        raise pytest.UsageError(f"{len(unmarked)} test(s) carry no level marker (L0..L4):\n  {shown}")
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     # The tier markers must be ON the items before the built-in mark plugin's impl of this hook deselects by `-m`
     # (`_pytest/mark/__init__.py::deselect_by_mark`).  A plain conftest impl runs first today only because plain impls are
     # called last-registered-first and that impl carries no tryfirst; tryfirst makes the order explicit on every pytest
     # (pinned by test_tiers.py).  The JAX skip markers are order-independent.
+    _require_level_markers(items)
     _apply_tier_markers(config, items)
     _skip_jax_tests_when_xla_cannot_compile(items)
 

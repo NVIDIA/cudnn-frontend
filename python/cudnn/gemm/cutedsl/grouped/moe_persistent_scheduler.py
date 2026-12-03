@@ -702,7 +702,7 @@ class MoEPersistentTileScheduler:
         Create a MoE persistent tile scheduler.
 
         :param params: Scheduler parameters (from host)
-        :param offs: Cumsum tensor of token counts per expert, shape (experts,)
+        :param offs: Cumsum tensor of token counts per expert, shape (experts,), int32 or int64
         :param block_idx: CUDA block index
         :param grid_dim: CUDA grid dimensions
         :param counter_ptr: Pointer to gmem atomic counter (dynamic mode only)
@@ -775,6 +775,7 @@ class MoEPersistentTileScheduler:
             self._current_work_linear_idx = self._fetch_next_cluster_idx(loc=loc, ip=ip)
             work_tile_info = self._get_work_tile_for_linear_idx(self._current_work_linear_idx, loc=loc, ip=ip)
             self._release_cluster_idx(loc=loc, ip=ip)
+            self._wait_last_cluster_release(work_tile_info, loc=loc, ip=ip)
             return work_tile_info
         return self._get_work_tile_for_linear_idx(self._current_work_linear_idx, loc=loc, ip=ip)
 
@@ -788,6 +789,7 @@ class MoEPersistentTileScheduler:
             self._current_work_linear_idx = self._fetch_next_cluster_idx(loc=loc, ip=ip)
             work_tile_info = self._get_work_tile_for_linear_idx(self._current_work_linear_idx, loc=loc, ip=ip)
             self._release_cluster_idx(loc=loc, ip=ip)
+            self._wait_last_cluster_release(work_tile_info, loc=loc, ip=ip)
             return work_tile_info
         else:
             self._current_work_linear_idx += self.num_persistent_clusters
@@ -919,6 +921,21 @@ class MoEPersistentTileScheduler:
 
     @dsl_user_op
     @cute.jit
+    def _wait_last_cluster_release(self, work_tile_info: MoEWorkTileInfo, *, loc=None, ip=None) -> None:
+        """After the last (invalid) claim, hold the leader CTA until every CTA of the cluster has released it.
+
+        Each CTA releases a claim with a remote arrive on the leader's empty barrier.  No producer_acquire follows
+        the last claim, so without this wait the leader can exit first and a peer's arrive targets the shared memory
+        of an exited CTA.
+        """
+        if const_expr(self.cluster_shape_mn[0] * self.cluster_shape_mn[1] > 1):
+            ds = self._dynamic_state
+            if ds.is_leader_cta:
+                if work_tile_info.expert_idx < Int32(0):
+                    self.cluster_pipeline.producer_acquire(ds.producer_state, loc=loc, ip=ip)
+
+    @dsl_user_op
+    @cute.jit
     def _cluster_producer_commit(self, *, loc=None, ip=None) -> None:
         """Fan out one arrive per CTA to the full barrier."""
         ds = self._dynamic_state
@@ -1034,9 +1051,9 @@ class MoEPersistentTileScheduler:
             return cluster_tile_m_cnt * cluster_tile_n_cnt
         else:  # 2Dx3D
             # Variable M (tokens), fixed N
-            tokens_i = self.offs[expert_idx]
+            tokens_i = Int32(self.offs[expert_idx])
             if expert_idx > 0:
-                tokens_i = tokens_i - self.offs[expert_idx - 1]
+                tokens_i = tokens_i - Int32(self.offs[expert_idx - 1])
             cluster_tile_m_cnt = (tokens_i + self.cluster_tile_m - 1) // self.cluster_tile_m
             cluster_tile_n_cnt = (self.intermediate + self.cluster_tile_n - 1) // self.cluster_tile_n
             return cluster_tile_m_cnt * cluster_tile_n_cnt
@@ -1098,9 +1115,9 @@ class MoEPersistentTileScheduler:
             cluster_tile_n_cnt = (self.intermediate + self.cluster_tile_n - 1) // self.cluster_tile_n
         else:  # 2Dx3D
             # Variable M (tokens), fixed N
-            tokens_i = self.offs[expert_idx]
+            tokens_i = Int32(self.offs[expert_idx])
             if expert_idx > 0:
-                tokens_i = tokens_i - self.offs[expert_idx - 1]
+                tokens_i = tokens_i - Int32(self.offs[expert_idx - 1])
             cluster_tile_m_cnt = (tokens_i + self.cluster_tile_m - 1) // self.cluster_tile_m
             cluster_tile_n_cnt = (self.intermediate + self.cluster_tile_n - 1) // self.cluster_tile_n
         return (cluster_tile_m_cnt, cluster_tile_n_cnt)
@@ -1125,7 +1142,7 @@ class MoEPersistentTileScheduler:
             return (self.hidden + self.cta_tile_k - 1) // self.cta_tile_k
         else:  # 2Dx2D
             # K is tokens_i (variable per expert)
-            tokens_i = self.offs[expert_idx]
+            tokens_i = Int32(self.offs[expert_idx])
             if expert_idx > cutlass.Int32(0):
-                tokens_i = tokens_i - self.offs[expert_idx - 1]
+                tokens_i = tokens_i - Int32(self.offs[expert_idx - 1])
             return (tokens_i + self.cta_tile_k - 1) // self.cta_tile_k

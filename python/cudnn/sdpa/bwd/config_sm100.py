@@ -108,7 +108,7 @@ class TemplateParamsDbg(TemplateParams):
     mbarrier wait of the 4x1 keeps its production form but is bracketed by two %clock64 reads, and each warp
     accumulates the clk per barrier id (+ its issue segments) in a 2 KiB SMEM slice that ``_dbg_exit`` writes to the
     buffer as 32 x Int64 at ``(linear block * 8 + warp) * 32`` (layout: the kernel's ``DBG_CLK_*`` constants).  Default
-    0 = zero traced code, pinned PTX-identical by ``renderings/md5_stage2_4x1_sm100a.txt``."""
+    0 = zero traced code: the default rendering is unchanged."""
 
     debug_clk: int = 0
     debug_dump_addr: int = 0
@@ -940,8 +940,7 @@ class TemplateParams2x2(TemplateParams):
     debug_heartbeat: int = 0
     # The kernel's mbarrier wait forms (see CfgBwdD512x2.WAIT_FORM): 0 ships; 1-4 are diagnostic arms for the GPU-sharing hang.
     wait_form: int = 0
-    # ATTRIBUTION lever, default OFF (0 = zero traced code; the default rendering is pinned PTX-identical by
-    # ``renderings/md5_stage2_2x2_sm100a.txt``).  1 (needs ``debug_dump_addr``, excludes the other two debug modes): every
+    # ATTRIBUTION lever, default OFF (0 = zero traced code; the default rendering is unchanged).  1 (needs ``debug_dump_addr``, excludes the other two debug modes): every
     # warp accumulates the %clock64 it spends INSIDE each mbarrier wait, per barrier id, plus the time of its issue segments
     # (STG store drain, compute math / cast store, MMA chunk issue, LDG chunk issue) in a per-warp SMEM slice, and at exit
     # writes the slice -- 32 x Int64: [0] body clk, [1..10] wait clk per DBG_BAR id, [11..15] segments, [16] q tiles,

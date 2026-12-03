@@ -299,6 +299,14 @@ def decode_grid_selected(b: int, h: int, s_q: int, d_v: int, has_sink: bool = Fa
     return not has_sink and int(d_v) % 4 == 0 and lean_grid_blocks(b, h, s_q) <= _DECODE_COMBINE_MAX_LEAN_BLOCKS
 
 
+def _split_row(batch, s, n_batch):
+    """Row ``batch + s * n_batch`` of the split-major partial slabs, as Int64.
+
+    An ``Array`` slice (``view[row, ..., :]``) computes its offset at the index's
+    width, so an Int32 row wraps once ``(B * splits) * S_q * H * D`` reaches 2**31."""
+    return cutlass.Int64(batch + s * n_batch)
+
+
 def _serial_legs(n_splits):
     """``(n_main, n_splits)``: the end of the last full _SERIAL_UNROLL group."""
     return n_splits - n_splits % cutlass.Int32(_SERIAL_UNROLL), n_splits
@@ -332,7 +340,7 @@ def _accumulate_splits(
     op = cutlass.make_array_view(o_partial)
     lp = cutlass.make_array_view(lse_partial)
     for s in cutlass.range(lo, hi, 1, unroll=unroll):
-        lse_row = lp[batch + s * n_batch, head, :]
+        lse_row = lp[_split_row(batch, s, n_batch), head, :]
         lse_s = cutlass.Float32(lse_row[q_row])
         live = lse_s > neg_inf
         e = cute.math.exp(lse_s - m_safe, fastmath=True)
@@ -358,7 +366,7 @@ def _accumulate_splits(
                 e2 = cutlass.Float32(v[2])
                 e3 = cutlass.Float32(v[3])
             else:
-                o_row = op[batch + s * n_batch, q_row, head, :]
+                o_row = op[_split_row(batch, s, n_batch), q_row, head, :]
                 e0 = cutlass.Float32(o_row[d0])
                 if d0 + cutlass.Int32(1) < d_v:
                     e1 = cutlass.Float32(o_row[d0 + cutlass.Int32(1)])
@@ -367,7 +375,7 @@ def _accumulate_splits(
                 if d0 + cutlass.Int32(3) < d_v:
                     e3 = cutlass.Float32(o_row[d0 + cutlass.Int32(3)])
         else:
-            o_row = op[batch + s * n_batch, q_row, head, :]
+            o_row = op[_split_row(batch, s, n_batch), q_row, head, :]
             e0 = cutlass.Float32(o_row[d0])
             if d0 + cutlass.Int32(1) < d_v:
                 e1 = cutlass.Float32(o_row[d0 + cutlass.Int32(1)])
@@ -876,10 +884,10 @@ def _combine_kernel(
             n_main, n_all = _serial_legs(n_splits)
             m = cutlass.Float32(NEG_INF)
             for s in cutlass.range(0, n_main, 1, unroll=_SERIAL_UNROLL):
-                lse_row = lp[batch + s * n_batch, head, :]
+                lse_row = lp[_split_row(batch, s, n_batch), head, :]
                 m = cute.math.max(m, cutlass.Float32(lse_row[q_row]))
             for s in cutlass.range(n_main, n_all, 1, unroll=_SERIAL_TAIL_UNROLL):
-                lse_row = lp[batch + s * n_batch, head, :]
+                lse_row = lp[_split_row(batch, s, n_batch), head, :]
                 m = cute.math.max(m, cutlass.Float32(lse_row[q_row]))
 
             # All splits dead (every row fully masked): emit O := 0 / lse := -inf
@@ -900,13 +908,13 @@ def _combine_kernel(
             # is only approximately zero.  (Observed: d512 with 5 KV tiles over 8
             # splits produced NaN without the guard.)
             for s in cutlass.range(0, n_main, 1, unroll=_SERIAL_UNROLL):
-                lse_row = lp[batch + s * n_batch, head, :]
+                lse_row = lp[_split_row(batch, s, n_batch), head, :]
                 lse_s = cutlass.Float32(lse_row[q_row])
                 live = lse_s > neg_inf
                 e = cute.math.exp(lse_s - m_safe, fastmath=True)
                 den = den + cutlass.Float32(arith.select(live.ir_value(), e.ir_value(), zero.ir_value()))
             for s in cutlass.range(n_main, n_all, 1, unroll=_SERIAL_TAIL_UNROLL):
-                lse_row = lp[batch + s * n_batch, head, :]
+                lse_row = lp[_split_row(batch, s, n_batch), head, :]
                 lse_s = cutlass.Float32(lse_row[q_row])
                 live = lse_s > neg_inf
                 e = cute.math.exp(lse_s - m_safe, fastmath=True)
@@ -1227,7 +1235,7 @@ def _combine_decode_kernel(
         i = c + lane
         if active & (i < n_sub):
             s = warp_in_row + warps_per_row * i
-            m_lane = cute.math.max(m_lane, cutlass.Float32(lp[batch + s * n_batch, head, q_row]))
+            m_lane = cute.math.max(m_lane, cutlass.Float32(lp[_split_row(batch, s, n_batch), head, q_row]))
     m = m_lane
     for bit in cutlass.range_constexpr(5):
         m = cute.math.max(m, cute.arch.shuffle_sync_bfly(m, 1 << bit))
@@ -1263,7 +1271,7 @@ def _combine_decode_kernel(
         i = c + lane
         if active & (i < n_sub):
             s = warp_in_row + warps_per_row * i
-            lse_s = cutlass.Float32(lp[batch + s * n_batch, head, q_row])
+            lse_s = cutlass.Float32(lp[_split_row(batch, s, n_batch), head, q_row])
             e = cute.math.exp(lse_s - m_safe, fastmath=True)
             den_lane = den_lane + cutlass.Float32(arith.select((lse_s > neg_inf).ir_value(), e.ir_value(), zero.ir_value()))
     den = den_lane
@@ -1348,7 +1356,7 @@ def _combine_decode_kernel(
                                 e2 = cutlass.Float32(v[2])
                                 e3 = cutlass.Float32(v[3])
                             else:
-                                o_row = op[batch + s * n_batch, q_row, head, :]
+                                o_row = op[_split_row(batch, s, n_batch), q_row, head, :]
                                 e0 = cutlass.Float32(o_row[d0])
                                 if d0 + cutlass.Int32(1) < d_v:
                                     e1 = cutlass.Float32(o_row[d0 + cutlass.Int32(1)])
@@ -1357,7 +1365,7 @@ def _combine_decode_kernel(
                                 if d0 + cutlass.Int32(3) < d_v:
                                     e3 = cutlass.Float32(o_row[d0 + cutlass.Int32(3)])
                         else:
-                            o_row = op[batch + s * n_batch, q_row, head, :]
+                            o_row = op[_split_row(batch, s, n_batch), q_row, head, :]
                             e0 = cutlass.Float32(o_row[d0])
                             if d0 + cutlass.Int32(1) < d_v:
                                 e1 = cutlass.Float32(o_row[d0 + cutlass.Int32(1)])
@@ -1832,12 +1840,15 @@ def _combine_packed_kernel(
     cu_q: Optional[cute.Tensor] = None,
     origin_offsets=None,
     origin_specs: cutlass.Constexpr = None,
+    origin_caps=None,
 ) -> None:
     """Four packed rows per CTA; each warp reuses split weights across D.
 
     Packed partials have no per-sequence padding or batch coordinate. The
     device total guards their unwritten tail before any partial is read.
     Final O/Stats retain the caller's strides and partial Stats stay in ln.
+    ``origin_caps`` (O, Stats token capacities) drops a final store whose
+    origin-placed row falls outside its bound buffer.
     """
     thread = cute.arch.thread_idx()[0]
     lane = thread % 32
@@ -1866,6 +1877,11 @@ def _combine_packed_kernel(
                 cutlass.Int64(cutlass.make_array_view(origin_offsets[4])[lo]) * cutlass.Int64(origin_specs[4][1]) // cutlass.Int64(origin_specs[4][2])
                 + local_row
             )
+    o_live = o_row >= cutlass.Int64(0)
+    stats_live = stats_row >= cutlass.Int64(0)
+    if cutlass.const_expr(origin_caps is not None):
+        o_live = o_live & (o_row < cutlass.Int64(origin_caps[0]))
+        stats_live = stats_live & (stats_row < cutlass.Int64(origin_caps[1]))
     op = cutlass.make_array_view(o_partial)
     lp = cutlass.make_array_view(lse_partial)
     oo = cutlass.make_array_view(o_out)
@@ -1901,10 +1917,11 @@ def _combine_packed_kernel(
                     inv_den = cutlass.Float32(1.0) / cute.math.max(den, cutlass.Float32(1e-30))
                     inv_den = cutlass.Float32(arith.select(all_dead.ir_value(), cutlass.Float32(0.0).ir_value(), inv_den.ir_value()))
                     values = (a0, a1, a2, a3)
-                    for slot in cutlass.range_constexpr(4):
-                        oo[0, o_row, head, d0 + slot] = (values[slot] * inv_den).to(o_out.element_type)
+                    if o_live:
+                        for slot in cutlass.range_constexpr(4):
+                            oo[0, o_row, head, d0 + slot] = (values[slot] * inv_den).to(o_out.element_type)
                     if cutlass.const_expr(lse_out is not None):
-                        if (lane == 0) & (d_base == 0):
+                        if (lane == 0) & (d_base == 0) & stats_live:
                             value = m_safe + cute.math.log(cute.math.max(den, cutlass.Float32(1e-30)), fastmath=True)
                             value = cutlass.Float32(arith.select(all_dead.ir_value(), neg_inf.ir_value(), value.ir_value()))
                             if cutlass.const_expr(stats_log2):
@@ -1969,10 +1986,10 @@ def _combine_packed_kernel(
                         acc[slot] = acc[slot] + weight * cutlass.Float32(op[split, row, head, d])
         for slot in cutlass.range_constexpr(4):
             d = d_base + lane + slot * 32
-            if d < o_partial.shape[3]:
+            if (d < o_partial.shape[3]) & o_live:
                 oo[0, o_row, head, d] = (acc[slot] * inv_den).to(o_out.element_type)
     if cutlass.const_expr(lse_out is not None):
-        if lane == 0:
+        if (lane == 0) & stats_live:
             value = m_safe + cute.math.log(cute.math.max(den, cutlass.Float32(1e-30)), fastmath=True)
             value = cutlass.Float32(arith.select(all_dead.ir_value(), neg_inf.ir_value(), value.ir_value()))
             if cutlass.const_expr(stats_log2):
@@ -2798,6 +2815,51 @@ def _host_ptr_packed(
     n_batch: cutlass.Int32 = 0,
 ) -> None:
     """Combine compact [split, packed token, head, D] partials (B must be 1)."""
+    _launch_packed(
+        o_partial_ptr,
+        lse_partial_ptr,
+        o_out_ptr,
+        lse_out_ptr,
+        problem_size,
+        n_splits,
+        o_strides,
+        lse_strides,
+        total_q_ptr,
+        stats_log2,
+        stream,
+        sinks_ptr=sinks_ptr,
+        prefetch_group=prefetch_group,
+        cu_q_ptr=cu_q_ptr,
+        origin_ptrs=origin_ptrs,
+        origin_specs=origin_specs,
+        n_batch=n_batch,
+    )
+
+
+def _launch_packed(
+    o_partial_ptr,
+    lse_partial_ptr,
+    o_out_ptr,
+    lse_out_ptr,
+    problem_size,
+    n_splits,
+    o_strides,
+    lse_strides,
+    total_q_ptr,
+    stats_log2,
+    stream,
+    sinks_ptr=None,
+    prefetch_group=0,
+    cu_q_ptr=None,
+    origin_ptrs=None,
+    origin_specs=None,
+    n_batch=0,
+    origin_caps=None,
+) -> None:
+    """Trace the packed combine launch inside a caller's ``cute.jit``.
+
+    ``_host_ptr_packed``'s compiled positional frame stays fixed; in-JIT callers that bound
+    origin-placed final rows by the (O, Stats) token capacities pass ``origin_caps`` here."""
     o_partial, lse_partial, o_out, lse_out = _ptr_operands(
         o_partial_ptr, lse_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides
     )
@@ -2813,7 +2875,7 @@ def _host_ptr_packed(
         if cutlass.const_expr(origin_ptrs is not None)
         else None
     )
-    _combine_packed_kernel(*args, prefetch_group=prefetch_group, cu_q=cu_q, origin_offsets=offsets, origin_specs=origin_specs).launch(
+    _combine_packed_kernel(*args, prefetch_group=prefetch_group, cu_q=cu_q, origin_offsets=offsets, origin_specs=origin_specs, origin_caps=origin_caps).launch(
         grid=grid, block=[THREADS, 1, 1], stream=stream
     )
 

@@ -16,6 +16,7 @@ from typing import Optional
 
 import torch
 
+import cutlass
 import cutlass.cute as cute
 from cuda.bindings import driver as cuda_driver
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
@@ -25,7 +26,6 @@ from cudnn.frost.compiled_cache import compile_cached, template_key
 
 from .kernels import bprop_sm100
 from .kernels.bprop_sm100 import (
-    BF16,
     D,
     DENSE_QUERIES_MAX,
     DP_G,
@@ -35,12 +35,15 @@ from .kernels.bprop_sm100 import (
     F32,
     GQ,
     I32,
+    INDEX_TILE_KEYS,
+    KEY_GROUPS,
     PART_W,
     POS,
     PREP_ROWS,
     QB,
     QR,
     RANGE_PAIRS,
+    SCAN_TILE_W,
     SPARSE_FOLD,
     SPARSE_WINDOW_QUERIES,
     _bitmap_host,
@@ -157,8 +160,9 @@ class LaunchPlan:
         self.pass_tokens = KV_PASS
         self.num_passes = (T + self.pass_tokens - 1) // self.pass_tokens
         assert self.num_passes < POS, f"sequence length {T} needs {self.num_passes} KV passes, the offset rows hold {POS - 1}"
-        # Sparse queries: exactly T - dense_cap of a single sequence, up to T of packed ones (counted on the device).
-        nsq = 0 if not self.has_sparse else (T - dense_cap if seq_mode == SEQ_SINGLE else T)
+        # Sparse queries: exactly T - dense_cap of a single sequence. Packed ones (counted on the device) keep at least
+        # their first DENSE_QUERIES_MAX queries dense, so they hold at most T - DENSE_QUERIES_MAX.
+        nsq = 0 if not self.has_sparse else T - (dense_cap if seq_mode == SEQ_SINGLE else DENSE_QUERIES_MAX)
         self.window_capacity = min(nsq, SPARSE_WINDOW_QUERIES)
         self.query_windows = tuple((lo, min(lo + SPARSE_WINDOW_QUERIES, nsq)) for lo in range(0, nsq, SPARSE_WINDOW_QUERIES))
         # the query-major kernel's item is a query, or a pair of queries with one KV head
@@ -212,6 +216,9 @@ class LaunchPlan:
             ("key_pair_counts", (keys if sp else 0,), torch.int32),
             ("key_slot_offsets", (keys if sp else 0,), torch.int32),
             ("key_query_bits", (keys * QB if sp else 0,), torch.int32),
+            ("key_group_base", (keys * KEY_GROUPS if sp else 0,), torch.int32),
+            # the index scan's ticket, then one look-back state per tile
+            ("scan_state", ((1 + (self.keys_per_range + INDEX_TILE_KEYS - 1) // INDEX_TILE_KEYS) * SCAN_TILE_W if sp else 0,), torch.int32),
             # the tokens of one range, padded to a multiple of the key-major grid
             ("active_keys", ((self.keys_per_range + self.key_ctas + 3) // 4 * 4 if sp else 0,), torch.int32),
             ("slot_queries", ((self.num_pairs + 31) // 16 * 16 if sp else 0,), torch.int32),
@@ -294,7 +301,7 @@ def _fake(dtype, shape, sym, align=16):
 
 
 @lru_cache(maxsize=None)
-def _compile_args(hkv: int, gq: int, rubin: bool, det: int) -> dict:
+def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
     """Storage-free kernel signatures, reused across plans. The shared cache owns the CUDA objects."""
     HQ = gq * hkv
     key_host, dense_host = _sparse_key_host, _dpair_host
@@ -303,8 +310,8 @@ def _compile_args(hkv: int, gq: int, rubin: bool, det: int) -> dict:
 
         key_host, dense_host = bprop_sm107._sparse_key_host, bprop_sm107._dpair_host
     sym_t = cute.sym_int64()
-    f_q = _fake(BF16, (None, HQ, D), sym_t)
-    f_kv = _fake(BF16, (None, hkv, D), sym_t)
+    f_q = _fake(dtype, (None, HQ, D), sym_t)
+    f_kv = _fake(dtype, (None, hkv, D), sym_t)
     f_out = _fake(F32, (None, HQ, D), sym_t)
     f_lse = _fake(F32, (HQ, None), sym_t, align=4)
     f_delta = _fake(F32, (None, HQ), sym_t)
@@ -375,7 +382,7 @@ def _compile_args(hkv: int, gq: int, rubin: bool, det: int) -> dict:
             stream,
         ),
         "bitmap": lambda: (_bitmap_host, f_ids(), f_c(), f_c(), f_c(), f_c(), f_i(), f_i(), f_i(), f_i(), f_dq_acc, I32(1), I32(8), stream),
-        "window": lambda: (_window_host, f_i(), f_i(), f_i(), f_i(), I32(0), I32(1), stream),
+        "window": lambda: (_window_host, f_i(), f_i(), f_i(), f_i(), f_i(), I32(0), I32(1), stream),
         "part": lambda: (
             _part_host,
             f_ids(),
@@ -396,7 +403,7 @@ def _compile_args(hkv: int, gq: int, rubin: bool, det: int) -> dict:
             gq,
             stream,
         ),
-        "scan": lambda: (_scan_host, f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
+        "scan": lambda: (_scan_host, f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "fill": lambda: (_fill_host, f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "query": lambda: (
             _sparse_query_host,
@@ -450,7 +457,7 @@ def _compile_args(hkv: int, gq: int, rubin: bool, det: int) -> dict:
     return {name: build() for name, build in builders.items()}
 
 
-def compile_kernels(plan: LaunchPlan) -> dict:
+def compile_kernels(plan: LaunchPlan, dtype) -> dict:
     """Compile the launch sequence of the plan's path through the device-aware compiled cache.
 
     Every extent is symbolic, so one set of artifacts serves all sequence lengths of a path on one architecture.
@@ -461,6 +468,7 @@ def compile_kernels(plan: LaunchPlan) -> dict:
     else:
         names += ["dense", "fin_sparse" if plan.sum_sparse else "fin"]
     config = {
+        "dtype": dtype,
         "hkv": plan.hkv,
         "gq": plan.gq,
         "arch": plan.arch,
@@ -470,7 +478,7 @@ def compile_kernels(plan: LaunchPlan) -> dict:
     key = template_key(globals(), config, "compile_kernels")
     # only the dense pair kernel has an ordered form
     dense_key = template_key(globals(), {**config, "deterministic": True}, "compile_kernels") if plan.deterministic else key
-    args = _compile_args(plan.hkv, plan.gq, plan.rubin, int(plan.deterministic))
+    args = _compile_args(dtype, plan.hkv, plan.gq, plan.rubin, int(plan.deterministic))
     options = f"--enable-tvm-ffi --gpu-arch=sm_{plan.arch}a"
     return {
         name: compile_cached(*args[name], cache_key=dense_key if name.startswith("dense") else key, symbol=f"qsa_backward_{name}", options=options)
@@ -572,7 +580,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
         KR = plan.keys_per_range
         for qlo, qhi in plan.query_windows:
             queries = s["sparse_queries"][qlo : (qhi + 3) // 4 * 4]
-            fns["window"](s["sparse_count"], window_count, s["key_pair_counts"], s["key_query_bits"], qlo, qhi - qlo, stream)
+            fns["window"](s["sparse_count"], window_count, s["key_pair_counts"], s["key_query_bits"], s["scan_state"], qlo, qhi - qlo, stream)
             fns["part"](
                 ids,
                 counts,
@@ -593,7 +601,10 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
             fns["scan"](
                 window_count,
                 s["key_pair_counts"],
+                s["scan_state"],
                 s["key_slot_offsets"],
+                s["key_group_base"],
+                s["key_query_bits"],
                 s["active_keys"],
                 s["active_count"],
                 KR,
@@ -606,7 +617,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
                 window_count,
                 s["sparse_blocks"],
                 s["sparse_pass_offsets"],
-                s["key_slot_offsets"],
+                s["key_group_base"],
                 s["key_query_bits"],
                 s["sparse_block_slots"],
                 s["slot_queries"],
@@ -675,13 +686,13 @@ def backward(grad_out, q, k, v, out_fp32, lse, sel_blocks, lo, hi, tok_base, blo
     if hkv == 1 and dsl_cuda_major() < 13:
         # the one-KV-head key-major kernel crashes the CUDA 12 DSL compiler
         raise NotImplementedError(
-            "QSA backward with one KV head requires the CUDA 13 build of CuTe DSL: install 'nvidia-cutlass-dsl[cu13]>=4.7.0' with a CUDA 13 compatible driver"
+            "QSA backward with one KV head requires the CUDA 13 build of CuTe DSL: install 'nvidia-cutlass-dsl[cu13]>=4.8.0' with a CUDA 13 compatible driver"
         )
     stream = cuda_driver.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
     ids, counts = _metadata.compact(sel_blocks, lo, hi, block_first, block_last, arch, stream)
     # the sequences come from tok_base on the device. There are at most as many as blocks.
     plan = plan_for(total, q.device, hkv, SEQ_ORIGIN, num_seqs=min(total, block_first.shape[0]), gq=q.shape[1] // hkv, deterministic=deterministic)
-    fns = compile_kernels(plan)
+    fns = compile_kernels(plan, {torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16}[q.dtype])
     workspace = torch.empty(plan.workspace_bytes(), dtype=torch.uint8, device=q.device)
     scratch = plan.carve(WorkspaceCarver(workspace, plan.workspace_bytes(), "qsa_backward"))
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
