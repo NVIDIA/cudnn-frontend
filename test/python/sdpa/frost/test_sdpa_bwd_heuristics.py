@@ -361,10 +361,13 @@ def test_sm120_short_square_split_preserves_other_phases(sq, sk, phase):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("d, cc", [(128, (10, 0)), (128, (10, 3)), (128, (10, 7)), (256, (10, 0))])
-def test_thd_lead_boxes_leave_capacity_shaped_declarations_to_the_backend(d, cc):
+def test_thd_lead_boxes_leave_capacity_shaped_declarations_to_the_backend(monkeypatch, d, cc):
     """A THD graph whose S_q spans the whole declared token total over a bucketed batch (TransformerEngine's backward:
     B = 32, S_q = token capacity) trails the backend in the d128 / d256 lead boxes; the same tokens declared with S_q the
-    longest sequence still lead, however wide the batch, and so does a single sequence spanning the total."""
+    longest sequence still lead, however wide the batch, and so does a single sequence spanning the total. Through
+    propose(), the plan list a framework gets: the backend comes first from the box's minimum batch on, with the FROST
+    plans still offered behind it, and FROST leads one sequence below it."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
     from cudnn.sdpa.bwd import heuristics
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS
 
@@ -378,3 +381,15 @@ def test_thd_lead_boxes_leave_capacity_shaped_declarations_to_the_backend(d, cc)
     assert not leads(32, cap, cap)  # TransformerEngine's declaration
     assert leads(8, 1024, 7 * 1024) and leads(48, 1024, 7 * 1024)  # S_q = the longest sequence
     assert leads(1, cap, cap)  # one sequence spanning the total
+
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    k = heuristics.D128_CAPACITY_MIN_B.get(cc, 8) if d == 128 else heuristics.SM100_D256_CAPACITY_MIN_B
+
+    def order(b):
+        f = _facts(device_cc=cc, d_qk=d, d_v=d, dtype=cudnn.data_type.BFLOAT16, h_q=16, h_kv=4, b=b, s_q=cap, s_kv=cap, thd=True, padded=True)
+        f = dataclasses.replace(f, max_total_seq_len_q=cap, max_total_seq_len_kv=cap)
+        return ["backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost" for p in heuristics.propose("A", f, _OFFERED)]
+
+    at_k, below = order(k), order(k - 1)
+    assert at_k[0] == "backend" and "frost" in at_k, at_k
+    assert below[0] == "frost", below
