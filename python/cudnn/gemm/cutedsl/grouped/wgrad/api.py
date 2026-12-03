@@ -236,6 +236,7 @@ class GroupedGemmWgradSm100(APIBase):
         global_scale_b: None = None,
         current_stream: Optional[cuda.CUstream] = None,
         descriptor_workspace: None = None,
+        streaming_signal: Optional[torch.Tensor] = None,
     ) -> None: ...
 
     # Block-scaled implementation

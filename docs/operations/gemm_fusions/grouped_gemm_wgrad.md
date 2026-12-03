@@ -287,7 +287,7 @@ op.execute(
 By default the SM100 wgrad kernels (BF16, and block-scaled on SM100 and SM107)
 launch a grid of every output tile and rebalance uneven expert token counts with
 cluster launch control (CLC). `atomic_counter_claim=True` (a keyword of
-`grouped_gemm_wgrad_wrapper_sm100` and of
+`cudnn.ops.grouped_gemm_wgrad_backward`, the wrapper and
 `GroupedGemmWgradSm100`) launches persistent clusters instead, which claim output
 tiles from a 4-byte int32 counter in the kernel workspace; a helper kernel resets
 it on the launch stream before every launch. Each output tile is still computed
@@ -378,7 +378,7 @@ helper kernel in any mode.
 ### Streaming readiness signal (BF16)
 
 `streaming_signal_rows=R` (a keyword of `cudnn.ops.grouped_gemm_wgrad_backward`,
-`GroupedGemmWgradSm100` and the BF16 kernel; 0 by default, which generates the
+the wrapper, `GroupedGemmWgradSm100` and the BF16 kernel; 0 by default, which generates the
 same code as without it; else a multiple of the K tile, 64 rows for 16-bit
 inputs) makes the BF16 kernel wait for a producer of the token
 rows, such as an expert-parallel dispatch, instead of for the producer's grid to
