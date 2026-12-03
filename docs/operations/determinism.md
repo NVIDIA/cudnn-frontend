@@ -111,10 +111,11 @@ arbitrary user callbacks.
 | `GdnVerifyFused` (fused GDN MTP-verify step) | fprop (inference step) | BF16 in; FP8 E4M3 and BF16 out; FP32 state | Unsupported | Replay only | Replay only |
 | `cudnn.ops.causal_conv1d_update`, width four | fprop (inference step) | FP16 inputs, output, and state with FP32 accumulation | Supported (GH200, tested configurations) | Unverified | Unsupported |
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
-| `MoeEp.__call__` (expert-parallel MoE inference) | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
-| `MoeEp.training_forward` | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
-| `MoeEp.training_backward` | bprop | MXFP8 compute; FP32 dprob | Unsupported | Unsupported | Unverified |
-| `MoeEp.training_wgrad` | wgrad | MXFP8 operands; BF16 or FP32 dW | Unsupported | Unsupported | Supported (replay, expert invariance and warm stress; no golden) |
+| `MoeEp.__call__` and `MoeEp.training_forward`, `batch_invariant=True` | fprop | MXFP8 E4M3 or E5M2 compute, BF16 combine and main output | Unsupported | Supported on SM100 at EP1 and SM103 at EP1, EP2 and EP4 for the tested configurations | Supported for the tested EP1, EP2 and EP4 configurations |
+| `MoeEp.__call__` (expert-parallel MoE inference), default mode | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
+| `MoeEp.training_forward`, default mode | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
+| `MoeEp.training_backward` | bprop | MXFP8 compute; FP32 dprob | Unsupported | Unverified with the batch-invariant forward | Unverified |
+| `MoeEp.training_wgrad` | wgrad | MXFP8 E4M3 operands; BF16 or FP32 dW | Unsupported | Unsupported | Supported (replay, expert invariance and warm stress; no golden) |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -603,15 +604,23 @@ for replay, batch-invariance, and stress-test results.
   belong to one cc 10.3 runtime and one cc 10.7 runtime: on cc 10.0 the
   status rests on the replay and batch-invariance cells, and the golden
   comparison is not covered there. SM90 and SM120 are declined by type.
-- Expert-parallel MoE (`MoeEp`): no deterministic mode and no determinism
-  suite yet, so SM107 is unverified; SM90, SM100/103 and SM120 are declined by
-  the capability check. Known order-dependent reduction: training backward
-  adds per-tile dprob partials with FP32 atomics. Training forward and
-  backward route tokens in a fixed sequence; inference token communication
-  does not. The functionality tests check that the forward tuning fields write
-  the default tuning's output bytes, and that repeated calls do not
-  accumulate. Neither check qualifies replay or batch invariance.
-  `training_wgrad` is the exception: each output tile is reduced by one CTA
+- Expert-parallel MoE (`MoeEp`) supports matching a token's BF16
+  main output across rollout and training forward when both use
+  `MoeEpConfig(batch_invariant=True)`. Hold the token's activation, logical
+  weights, ordered expert IDs, FP32 routing scores and clamp fixed. Both
+  roles select the same MXFP8 operand format (E4M3 or E5M2), BF16 combine,
+  static scheduling and enough
+  receive capacity for every route. Rollout and training use the same GPU
+  architecture and EP topology. The public forward tests cover BF16 and
+  FP32 activations quantized by the API and prequantized MXFP8 activations.
+  Training's saved tensors are indexed by routed row and have a separate
+  layout contract. [MoE EP](./moe_ep.md)
+
+  Default-mode forward and training backward remain unverified on SM107.
+  Training backward adds per-tile dprob partials with FP32 atomics. The
+  Blackwell SM100/103 forward requires the batch-invariant mode. The
+  capability check declines the expert-parallel API on SM90 and SM120.
+  In `training_wgrad`, each output tile is reduced by one CTA
   over its expert's whole padded segment, with no split-K and no atomics.
   `test_moe_ep_wgrad.py` checks the following on raw bytes, also on a shape
   that spans more than one wave of clusters and up to 16 K tiles per expert:

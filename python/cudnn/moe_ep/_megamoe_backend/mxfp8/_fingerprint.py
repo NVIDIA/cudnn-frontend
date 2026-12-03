@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-FINGERPRINT_SCHEMA_VERSION = 3
+FINGERPRINT_SCHEMA_VERSION = 4
 _KERNEL_IDENTITY_FIELDS = (
     "kernel_name",
     "kernel_source",
@@ -37,7 +37,12 @@ def canonical_json_sha256(value: object) -> str:
 def kernel_identity_sha256(fingerprint: dict[str, Any]) -> str:
     """Hash fields that must match across AOT and in-process JIT paths."""
 
-    return canonical_json_sha256({field: fingerprint.get(field) for field in _KERNEL_IDENTITY_FIELDS})
+    identity = {field: fingerprint.get(field) for field in _KERNEL_IDENTITY_FIELDS}
+    # Older fingerprints describe only Rubin. Blackwell uses the same kernel
+    # class on SM100 and SM103, with different architecture-specific binaries.
+    if "architecture" in fingerprint:
+        identity["architecture"] = fingerprint["architecture"]
+    return canonical_json_sha256(identity)
 
 
 def source_tree_sha256(root: Path) -> str:
@@ -114,6 +119,7 @@ def build_kernel_fingerprint(
     layout = _json_layout_signature(layout_signature)
     fingerprint = {
         "schema_version": FINGERPRINT_SCHEMA_VERSION,
+        "architecture": list(prepared.architecture),
         "kernel_name": str(kernel.name()),
         "kernel_source": "vendored-training-mega",
         "effective_config": effective_config,

@@ -10,6 +10,7 @@ import threading
 import torch
 
 from ..._math import round_up
+from ._compile_common import compile_for_device
 from ._launch import _to_cute
 
 
@@ -47,8 +48,8 @@ class Mxfp8TrainingStager:
             raise ValueError("training staging topk_weights shape mismatch")
         if topk_weights.dtype is not torch.float32 or not topk_weights.is_contiguous():
             raise TypeError("training staging topk_weights must be contiguous FP32")
-        if output.dtype is not torch.float8_e4m3fn or output.ndim != 2 or output.shape[1] != self.hidden or not output.is_contiguous():
-            raise ValueError("training staging output must be contiguous E4M3 " f"(capacity, {self.hidden})")
+        if output.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2) or output.ndim != 2 or output.shape[1] != self.hidden or not output.is_contiguous():
+            raise ValueError("training staging output must be contiguous MXFP8 " f"(capacity, {self.hidden})")
         if token_count > output.shape[0]:
             raise ValueError(f"token count {token_count} exceeds capacity {output.shape[0]}")
         logical_sf_columns = self.hidden // 32
@@ -100,12 +101,12 @@ class Mxfp8TrainingStager:
             output_topk_idx,
             output_topk_weights,
         )
-        routing_in_place = topk_idx.data_ptr() == output_topk_idx.data_ptr() and topk_weights.data_ptr() == output_topk_weights.data_ptr()
         routing_partially_aliased = (topk_idx.data_ptr() == output_topk_idx.data_ptr()) != (topk_weights.data_ptr() == output_topk_weights.data_ptr())
         if routing_partially_aliased:
             raise ValueError("training staging routing inputs must either both alias " "their outputs or neither alias")
-        if not routing_in_place:
-            output_topk_idx.fill_(-1)
+        # The forward and backward kernels read all capacity rows. A shorter
+        # call must invalidate its tail even when the live routes are in place.
+        output_topk_idx[token_count:].fill_(-1)
         if token_count == 0:
             return
 
@@ -114,7 +115,7 @@ class Mxfp8TrainingStager:
 
         stream = torch.cuda.current_stream(source.device)
         args = (
-            _to_cute(source, dynamic_layout=False),
+            _to_cute(source, assumed_align=source.element_size(), dynamic_layout=False),
             _to_cute(topk_idx, assumed_align=4, dynamic_layout=False),
             _to_cute(topk_weights, assumed_align=4, dynamic_layout=False),
             _to_cute(output[:token_count], dynamic_layout=False),
@@ -138,6 +139,7 @@ class Mxfp8TrainingStager:
         key = (
             source.device.index,
             source.dtype,
+            output.dtype,
             token_count,
             self.hidden,
             self.top_k,
@@ -148,12 +150,10 @@ class Mxfp8TrainingStager:
             if compiled is None:
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("MXFP8 training stager must be compiled before " "CUDA graph capture")
-                import cutlass.cute as cute
-
                 from ._training_stage_kernel import Mxfp8TrainingStageKernel
 
                 kernel = Mxfp8TrainingStageKernel(self.hidden, self.top_k)
-                compiled = cute.compile(kernel, *args)
+                compiled = compile_for_device(source.device, kernel, *args)
                 self._compiled[key] = compiled
         compiled(*args)
 

@@ -11,7 +11,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Float32, Int32
 
-from ..cutedsl_src.helpers.constants import Fp32Max, Fp8E4M3RcpLimit
+from ..cutedsl_src.helpers.constants import Fp32Max, Fp8E4M3RcpLimit, Fp8E5M2RcpLimit
 from ..cutedsl_src.helpers.ptx_helpers import cvt_f32_to_fp8_to_f32
 
 
@@ -75,6 +75,7 @@ class Mxfp8TrainingStageKernel:
         block_count: cutlass.Constexpr[int] = hidden // sf_vec
         rounds: cutlass.Constexpr[int] = (block_count + threads - 1) // threads
 
+        rcp_limit = cutlass.const_expr(Fp8E5M2RcpLimit if output.element_type is cutlass.Float8E5M2 else Fp8E4M3RcpLimit)
         for block_round in cutlass.range_constexpr(rounds):
             block = tid + Int32(block_round * threads)
             if block < Int32(block_count):
@@ -95,7 +96,7 @@ class Mxfp8TrainingStageKernel:
 
                 scale_f32 = Float32(
                     cvt_f32_to_fp8_to_f32(
-                        absmax * Float32(Fp8E4M3RcpLimit),
+                        absmax * Float32(rcp_limit),
                         cutlass.Float8E8M0FNU,
                     )
                 )
@@ -114,7 +115,7 @@ class Mxfp8TrainingStageKernel:
                         block * Int32(sf_vec) + Int32(element),
                     ] = (
                         values[element] * reciprocal
-                    ).to(cutlass.Float8E4M3FN)
+                    ).to(output.element_type)
                 output_sf[token, block] = scale
 
         if tid < Int32(self.top_k):

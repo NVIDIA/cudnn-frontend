@@ -27,7 +27,16 @@ class MoeFormat(str, Enum):
 
     BF16 = "bf16"
     MXFP8 = "mxfp8"
+    MXFP8_E5M2 = "mxfp8_e5m2"
     NVFP4 = "nvfp4"
+
+    @property
+    def is_mxfp8(self) -> bool:
+        return self in (MoeFormat.MXFP8, MoeFormat.MXFP8_E5M2)
+
+    @property
+    def mxfp8_dtype(self) -> torch.dtype:
+        return _require_torch_dtype("float8_e5m2" if self is MoeFormat.MXFP8_E5M2 else "float8_e4m3fn")
 
 
 def _parse_format(value: Union[MoeFormat, str]) -> MoeFormat:
@@ -69,7 +78,7 @@ class BlockScaledTensor:
     """Portable data-plus-scale representation for MXFP8 or NVFP4.
 
     ``logical_shape`` describes the dequantized tensor.  For MXFP8, ``data``
-    has that shape and uses E4M3.  For NVFP4, ``data`` is a uint8 tensor with
+    has that shape and uses E4M3 or E5M2.  For NVFP4, ``data`` is a uint8 tensor with
     two E2M1 values per byte along ``axis`` (low nibble first).  ``scale``
     replaces that axis by one scale per block.
     """
@@ -95,7 +104,7 @@ class BlockScaledTensor:
 
     @property
     def block_size(self) -> int:
-        return 32 if self.format is MoeFormat.MXFP8 else 16
+        return 32 if self.format.is_mxfp8 else 16
 
     @property
     def shape(self) -> Tuple[int, ...]:
@@ -118,8 +127,8 @@ class BlockScaledTensor:
         if tuple(self.scale.shape) != scale_shape:
             raise ValueError(f"scale shape must be {scale_shape}, got {tuple(self.scale.shape)}")
 
-        if self.format is MoeFormat.MXFP8:
-            expected_dtype = _require_torch_dtype("float8_e4m3fn")
+        if self.format.is_mxfp8:
+            expected_dtype = self.format.mxfp8_dtype
             expected_scale_dtype = _require_torch_dtype("float8_e8m0fnu")
             data_shape = self.logical_shape
             if self.data.dtype != expected_dtype:
@@ -147,7 +156,7 @@ class BlockScaledTensor:
         scale = self.scale.movedim(self.axis, -1).float()
         expanded_scale = scale.repeat_interleave(self.block_size, dim=-1)[..., :logical_extent]
 
-        if self.format is MoeFormat.MXFP8:
+        if self.format.is_mxfp8:
             values = self.data.movedim(self.axis, -1).float()
         else:
             packed = self.data
@@ -212,7 +221,7 @@ def quantize_blockwise(
 ) -> BlockScaledTensor:
     """Quantize a floating tensor into logical MXFP8 or NVFP4 blocks.
 
-    MXFP8 uses 32-value blocks, E4M3 payloads, and E8M0 scales rounded toward
+    MXFP8 uses 32-value blocks, E4M3 or E5M2 payloads, and E8M0 scales rounded toward
     positive infinity.  NVFP4 uses 16-value blocks, packed E2M1 payloads, and
     E4M3 scales rounded to nearest.
     """
@@ -227,16 +236,16 @@ def quantize_blockwise(
     logical_shape = tuple(tensor.shape)
     moved = tensor.float().movedim(axis, -1)
     logical_extent = moved.shape[-1]
-    block_size = 32 if fmt is MoeFormat.MXFP8 else 16
+    block_size = 32 if fmt.is_mxfp8 else 16
     block_count = _ceil_div(logical_extent, block_size)
     padded_extent = block_count * block_size
     if padded_extent != logical_extent:
         moved = F.pad(moved, (0, padded_extent - logical_extent))
     blocks = moved.reshape(*moved.shape[:-1], block_count, block_size)
 
-    value_limit = 448.0 if fmt is MoeFormat.MXFP8 else 6.0
+    value_limit = torch.finfo(fmt.mxfp8_dtype).max if fmt.is_mxfp8 else 6.0
     scale_float = blocks.abs().amax(dim=-1) / value_limit
-    if fmt is MoeFormat.MXFP8:
+    if fmt.is_mxfp8:
         safe_scale = torch.where(scale_float > 0, scale_float, 1.0)
         scale_float = torch.where(
             scale_float > 0,
@@ -252,8 +261,8 @@ def quantize_blockwise(
     reciprocal = torch.where(scale_for_math > 0, scale_for_math.reciprocal(), 0.0)
     normalized = (blocks * reciprocal.unsqueeze(-1)).clamp(-value_limit, value_limit)
 
-    if fmt is MoeFormat.MXFP8:
-        data_dtype = _require_torch_dtype("float8_e4m3fn")
+    if fmt.is_mxfp8:
+        data_dtype = fmt.mxfp8_dtype
         data = normalized.to(data_dtype).reshape(*moved.shape)[..., :logical_extent]
     else:
         codes = _nearest_e2m1_codes(normalized).reshape(*moved.shape)
@@ -552,7 +561,7 @@ class MoeEpReference:
         self.token_padding_size = token_padding_size
 
         for name, fmt in (("output_format", self.output_format), ("combine_format", self.combine_format)):
-            required_multiple = 32 if fmt is MoeFormat.MXFP8 else 16 if fmt is MoeFormat.NVFP4 else 1
+            required_multiple = 32 if fmt.is_mxfp8 else 16 if fmt is MoeFormat.NVFP4 else 1
             if hidden_size % required_multiple != 0:
                 raise ValueError(f"hidden_size ({hidden_size}) must be divisible by {required_multiple} for {name}={fmt.value}")
 
@@ -731,7 +740,7 @@ class MoeEpReference:
         re-dispatch.
         """
 
-        if self.weight_interleave_size == 32 and (not isinstance(fc1_weight, BlockScaledTensor) or fc1_weight.format is not MoeFormat.MXFP8):
+        if self.weight_interleave_size == 32 and (not isinstance(fc1_weight, BlockScaledTensor) or not fc1_weight.format.is_mxfp8):
             raise ValueError("weight_interleave_size=32 requires an MXFP8 BlockScaledTensor " "for fc1_weight")
         if topk_idx.ndim != 2:
             raise ValueError(f"topk_idx must be 2-D, got shape {tuple(topk_idx.shape)}")

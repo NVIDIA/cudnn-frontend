@@ -1,11 +1,19 @@
 # MegaMoE backend
 
-The private backend provides Rubin SM107 MXFP8 execution for `cudnn.moe_ep`.
+The private backend provides MXFP8 execution for `cudnn.moe_ep` on Rubin and
+Blackwell.
 
 ## Capability
 
-- CUDA Rubin SM107
-- BF16 output with BF16 or MXFP8 combine
+- Rubin SM107 supports BF16 output with BF16 or MXFP8 combine. Its
+  batch-invariant mode requires BF16 combine.
+- Blackwell SM100 and SM103 use the Blackwell MXFP8 forward kernel for both
+  rollout and training with `batch_invariant=True`, BF16 combine and BF16
+  output. Select that mode on every rank in the EP group.
+- The batch-invariant forward kernels accept E4M3 (default) or E5M2
+  operands on all three targets. Select `MoeFormat.MXFP8_E5M2` in
+  `data_path.operand_format` for E5M2 with E8M0 scales. Blackwell training
+  preparation requires the baseline dgrad profile.
 - `hidden_size % 128 == 0`
 - `intermediate_size % 256 == 0`
 - `top_k <= min(32, num_experts)`

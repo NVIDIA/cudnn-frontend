@@ -40,6 +40,7 @@ __all__ = [
     "_grad_output",
     "_join_spawned_with_deadline",
     "_make_forward_case",
+    "_mxfp8_test_device",
     "_naive_reference",
     "_output_as_float",
     "_poison_pre_reduced_for_test",
@@ -122,6 +123,8 @@ def make_distributed_forward_inputs(
     world_size: int,
     device: torch.device,
     hidden: int = 128,
+    *,
+    operand_format: str = "mxfp8",
 ):
     """Build rank-local inputs with one local and one remote route per token."""
 
@@ -136,6 +139,7 @@ def make_distributed_forward_inputs(
     activation = quantize_mxfp8(
         torch.randn(tokens, hidden, generator=generator, device=device),
         axis=1,
+        operand_format=operand_format,
     )
     fc1_weight = quantize_mxfp8(
         torch.randn(
@@ -147,6 +151,7 @@ def make_distributed_forward_inputs(
         )
         / 8,
         axis=1,
+        operand_format=operand_format,
     )
     fc2_weight = quantize_mxfp8(
         torch.randn(
@@ -158,6 +163,7 @@ def make_distributed_forward_inputs(
         )
         / 8,
         axis=1,
+        operand_format=operand_format,
     )
     remote_rank = (rank + 1) % world_size
     topk_idx = torch.tensor(
@@ -394,39 +400,12 @@ def make_training_graph_pattern_weights(
     return forward, backward
 
 
-def quantize_mxfp8(tensor: torch.Tensor, *, axis: int = -1):
-    """Return a public logical MXFP8 tensor (E4M3 payload + E8M0 scales)."""
-
+def quantize_mxfp8(tensor: torch.Tensor, *, axis: int = -1, operand_format: str = "mxfp8"):
+    """Build public MXFP8 inputs using the independent reference quantizer."""
     from cudnn import BlockScaledTensor
 
-    axis = axis % tensor.ndim
-    logical_shape = tuple(tensor.shape)
-    logical_extent = logical_shape[axis]
-    moved = tensor.float().movedim(axis, -1)
-    block_count = (logical_extent + 31) // 32
-    padded_extent = block_count * 32
-    if padded_extent != logical_extent:
-        moved = F.pad(moved, (0, padded_extent - logical_extent))
-
-    blocks = moved.reshape(*moved.shape[:-1], block_count, 32)
-    raw_scale = blocks.abs().amax(dim=-1) / 448.0
-    safe_scale = torch.where(raw_scale > 0, raw_scale, 1.0)
-    power_of_two_scale = torch.where(
-        raw_scale > 0,
-        torch.pow(2.0, torch.ceil(torch.log2(safe_scale))),
-        torch.zeros_like(raw_scale),
-    )
-    scale = power_of_two_scale.to(torch.float8_e8m0fnu)
-    reciprocal = torch.where(scale.float() > 0, scale.float().reciprocal(), 0.0)
-    payload = (blocks * reciprocal.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(*moved.shape)[..., :logical_extent]
-
-    return BlockScaledTensor(
-        data=payload.movedim(-1, axis).contiguous(),
-        scale=scale.movedim(-1, axis).contiguous(),
-        format="mxfp8",
-        logical_shape=logical_shape,
-        axis=axis,
-    )
+    encoded = quantize_blockwise(tensor, operand_format, axis=axis)
+    return BlockScaledTensor(data=encoded.data, scale=encoded.scale, format=encoded.format.value, logical_shape=encoded.logical_shape, axis=encoded.axis)
 
 
 # Training setup
@@ -634,12 +613,13 @@ def _moe_ep_config(**values):
         "sf_padding_size",
     )
     parallel_values = {name: values.pop(name) for name in parallel_names if name in values}
-    for name in ("output_format", "combine_format"):
+    for name in ("output_format", "combine_format", "operand_format"):
         if name in values and not isinstance(values[name], PublicMoeFormat):
             values[name] = PublicMoeFormat(values[name])
     if "fc1_weight_layout" in values and not isinstance(values["fc1_weight_layout"], MoeEpFc1WeightLayout):
         raise TypeError("test configs must use MoeEpFc1WeightLayout directly")
     data_path_names = (
+        "operand_format",
         "output_format",
         "combine_format",
         "apply_topk_in_fc1",
@@ -658,6 +638,7 @@ def _moe_ep_config(**values):
             if not isinstance(tuning, MoeEpTuningConfig):
                 raise TypeError(f"{name} must be a MoeEpTuningConfig")
             tuning_values[name] = tuning
+    batch_invariant = values.pop("batch_invariant", False)
     validation_mode = values.pop("validation_mode", "strict")
     training_weight_storage_mode = values.pop(
         "training_weight_storage_mode",
@@ -674,6 +655,7 @@ def _moe_ep_config(**values):
         model=model,
         parallel=MoeEpParallelConfig(**parallel_values),
         data_path=MoeEpDataPathConfig(**data_path_values),
+        batch_invariant=batch_invariant,
         training_weight_storage_mode=training_weight_storage_mode,
         validation_mode=validation_mode,
         **tuning_values,
@@ -778,26 +760,28 @@ def _reference_forward(args, **overrides):
     return MoeEpReference(**config)(*_reference_args(args))
 
 
+def _mxfp8_test_device(world_size: int, *, architectures: tuple[tuple[int, int], ...]) -> torch.device:
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"MXFP8 forward requires {world_size} CUDA device(s)")
+    capabilities = [torch.cuda.get_device_capability(index) for index in range(world_size)]
+    if capabilities[0] not in architectures or len(set(capabilities)) != 1:
+        pytest.skip(f"MXFP8 test requires a homogeneous EP group with compute capability in {architectures}, got {capabilities}")
+    if world_size > 1:
+        if not dist.is_available() or not dist.is_nccl_available():
+            pytest.skip("multi-GPU MXFP8 forward requires NCCL")
+        try:
+            import nvshmem.core  # noqa: F401
+        except (ImportError, OSError):
+            pytest.skip("multi-GPU MXFP8 forward requires NVSHMEM")
+    return torch.device("cuda", 0)
+
+
 def _sm107_device() -> torch.device:
-    if not torch.cuda.is_available():
-        pytest.skip("Rubin MXFP8 forward requires CUDA")
-    device = torch.device("cuda", 0)
-    if torch.cuda.get_device_capability(device) != (10, 7):
-        pytest.skip("Rubin MXFP8 forward requires exactly SM107 (compute capability 10.7)")
-    return device
+    return _mxfp8_test_device(1, architectures=((10, 7),))
 
 
 def _require_distributed_sm107(world_size: int) -> None:
-    if not dist.is_available() or not dist.is_nccl_available():
-        pytest.skip("multi-GPU Rubin MXFP8 forward requires NCCL")
-    if torch.cuda.device_count() < world_size:
-        pytest.skip(f"multi-GPU Rubin MXFP8 forward requires {world_size} GPUs")
-    if any(torch.cuda.get_device_capability(index) != (10, 7) for index in range(world_size)):
-        pytest.skip("multi-GPU Rubin MXFP8 forward requires exactly SM107 " "(compute capability 10.7) on every rank")
-    try:
-        import nvshmem.core  # noqa: F401
-    except (ImportError, OSError):
-        pytest.skip("multi-GPU Rubin MXFP8 forward requires NVSHMEM")
+    _mxfp8_test_device(world_size, architectures=((10, 7),))
 
 
 def _make_forward_case(
