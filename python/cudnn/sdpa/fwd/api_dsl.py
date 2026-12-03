@@ -4598,8 +4598,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 cta_mma=auto_cga if self.cga is None else params.cta_mma,
             )
             params = canonicalize_d512_mxfp8_lowering(params, s_q=self.s_q_max, s_kv=self.s_k_max)
-        # Read at the resolved width: an omitted cga can resolve to the decode tile above.
-        params = replace(params, pack_g_divisor=self._decode_tile_pack_g_divisor(params.cta_mma))
+        # Read at the resolved width: an omitted cga can resolve to the decode tile above. cc 10.7 reaches this tile through the
+        # shared single-Q owner and an explicit cga1, both qualified on the divisor form only.
+        rubin_divisor = self._device_cc == (10, 7) and bool(params.pack_gqa) and 128 % int(params.qh_per_kh) != 0
+        params = replace(params, pack_g_divisor=rubin_divisor or self._decode_tile_pack_g_divisor(params.cta_mma))
         selected = getattr(self, "_selected_kernel", None)
         if selected is not None:
             # A replayed engine record already names its pipeline. Keep the
