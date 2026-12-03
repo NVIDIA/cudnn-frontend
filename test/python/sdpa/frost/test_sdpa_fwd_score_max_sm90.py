@@ -58,9 +58,10 @@ def _plan(q, k, v, *, backend=False, stats=False, causal=False, scale, sink=None
     g.create_execution_plans([cudnn.heur_mode.A])
     if backend:
         indices = [i for i, plan in enumerate(g.plans) if plan.cpp_index is not None]
+    elif engine_id == 20541:
+        g.create_execution_plan(engine_id, {cudnn.knob_type.TILE_M: 128, cudnn.knob_type.TILE_N: 64})
+        indices = [len(g.plans) - 1]
     else:
-        if engine_id == 20541:
-            g.create_execution_plan(engine_id, {cudnn.knob_type.TILE_M: 128, cudnn.knob_type.TILE_N: 64})
         indices = [i for i, plan in enumerate(g.plans) if plan.engine_id == engine_id]
     assert indices, f"missing {'backend' if backend else engine_id} plan: {g.plans}"
     if pack_gqa:

@@ -501,6 +501,18 @@ def d128_decline(d_qk: int, d_v: int, declared: frozenset[str] = frozenset()) ->
     return None
 
 
+def declares_lengths(facts) -> bool:
+    """Whether the graph declares per-batch lengths (a padding mask, a Q trim, or seq_len / cu_seq_len tensors)."""
+    return bool(
+        facts.seq_q_trim
+        or facts.padded
+        or facts.seq_q_t is not None
+        or facts.cu_seq_q_t is not None
+        or facts.seq_kv_t is not None
+        or facts.cu_seq_kv_t is not None
+    )
+
+
 def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
     """Why the SM90 row's 128 x 128 tile, the dedicated D128 template (#378), cannot run this graph with this packing
     and split, or None: :func:`d128_decline` on the graph's declared features, then the two declines that are the
@@ -517,14 +529,7 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
         sink=facts.has_sink,
         window_left=facts.window_left,
         window_right=(facts.right_bound or 1) if facts.right_band_widening else None,
-        lengths=bool(
-            facts.seq_q_trim
-            or facts.padded
-            or facts.seq_q_t is not None
-            or facts.cu_seq_q_t is not None
-            or facts.seq_kv_t is not None
-            or facts.cu_seq_kv_t is not None
-        ),
+        lengths=declares_lengths(facts),
         pack_gqa=pack_gqa,
         paged=facts.has_paged_kv,
         split_kv=split_kv,
@@ -789,8 +794,11 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if type(params.split_kv) is not int or not 1 <= params.split_kv <= 65535:
         raise ValueError("SM90 split_kv must be an integer in [1, 65535]")
     if params.batch_invariant:
-        if flavor != D512_FLAVOR:
-            raise ValueError(f"{name} has no batch-invariant class; the three-warpgroup body serves it")
+        if flavor == D128_FLAVOR and (params.intra_wg_overlap or params.persistent or params.split_kv != 1):
+            raise ValueError(f"{name} batch-invariant placement runs the one-tile v1 loop, unsplit")
+        if flavor == D128_FLAVOR and (params.seq_q_lens_present or params.seq_kv_lens_present):
+            # Its step masks scores past kv_len but does not clear the V tail, so a NaN there would reach O.
+            raise ValueError(f"{name} batch-invariant placement serves uniform lengths only")
         if params.scale_mode != SCALE_POSITIVE or params.has_bias:
             raise ValueError(f"{name} batch-invariant class requires a positive scale and no bias")
         if params.split_kv != 1 and (bi_chunk_tiles(params) == 0 or params.thd_varlen):
