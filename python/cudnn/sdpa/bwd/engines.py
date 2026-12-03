@@ -345,7 +345,8 @@ class Capabilities:
     rng_dump: bool = False
     score_max: bool = False
     score_sum_exp: bool = False
-    dynamic_scale: bool = False
+    # Device ccs where the row serves a runtime attn_scale (a pass-by-value FP32 scalar read at every execute).
+    dynamic_scale: frozenset = frozenset()
     unfuse_fma: bool = False
     seq_q_trim: bool = False
     right_band_widening: bool = False
@@ -637,7 +638,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         (facts.has_rng_dump, capabilities.rng_dump, "rng_dump"),
         (facts.has_score_max, capabilities.score_max, "score_max"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp"),
-        (facts.dynamic_scale, capabilities.dynamic_scale, "tensor attn_scale"),
+        (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
         (facts.scale == 0.0, capabilities.zero_scale, "attn_scale = 0"),
         (facts.has_unfuse_fma, capabilities.unfuse_fma, "unfuse_fma"),
         (facts.seq_q_trim, capabilities.seq_q_trim, "seq_len_q without padding mask"),
@@ -656,6 +657,10 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
     ):
         if fact and not cap:
             return f"graph uses {label}, which this engine does not support"
+    if facts.dynamic_scale:
+        reason = ga.runtime_scale_decline(facts)
+        if reason is not None:
+            return reason
 
     reason = _thd_offsets_mismatch(capabilities, facts)
     if reason is not None:
@@ -1120,6 +1125,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         dsink=facts.dsink_t if facts.has_dsink else None,
         bias=facts.bias_t if facts.has_bias else None,
         dbias=facts.dbias_t if facts.has_dbias else None,
+        attn_scale=facts.scale_t,
         **{"ragged_" + port: ro for port, (ro, _, _) in _ragged.items()},
     )
 
@@ -1132,7 +1138,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         return SimpleNamespace(
             binding=binding,
             workspace_bytes=total_workspace_bytes,
-            prepared=PreparedBwdLaunch(api._prepared, binding),
+            prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale),
             default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
         )
 
@@ -1222,7 +1228,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
             dsink_tensor=dsink_buf,
             bias_tensor=bias_buf,
             dbias_tensor=dbias_buf,
-            scale_softmax=facts.scale,
+            scale_softmax=(ga.read_runtime_scale_buffer(resolved[id(binding.attn_scale)]) if facts.dynamic_scale else facts.scale),
             # Scratch comes from the CALLER's workspace (never allocated
             # here): the dispatch sized/validated it against workspace_bytes;
             # the adapter's carver re-validates so a direct call cannot
@@ -1471,7 +1477,10 @@ def _sm100_spec() -> EngineSpec:
 
 
 def _sm100_d512_role_split_spec() -> EngineSpec:
-    return explicit_engine(_sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT))
+    # The runtime attn_scale: measured against the backend on cc 10.0 (F16 gate); cc 10.3 after its own gate.
+    return explicit_engine(
+        _sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT), dynamic_scale=frozenset({(10, 0)})
+    )
 
 
 def _sm100_d512_two_by_two_spec() -> EngineSpec:
@@ -1855,7 +1864,7 @@ def _sm107_spec() -> EngineSpec:
 
 
 def _sm107_d256_native_spec() -> EngineSpec:
-    return explicit_engine(_sm107_spec(), _sm107_d256_half.NATIVE, partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE))
+    return explicit_engine(_sm107_spec(), _sm107_d256_half.NATIVE, partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE), dynamic_scale=frozenset({(10, 7)}))
 
 
 def _sm107_d256_two_by_two_spec() -> EngineSpec:
@@ -2371,10 +2380,11 @@ def _sm107_d512_spec() -> EngineSpec:
 
     The SM100 row's envelope: d in (256, 512], multiples of 8 (TMA 16-byte innermost extent at 2 B/elem), any S_q / S_kv (padded
     to 256 / 128 and masked), dense, top-left and bottom-right causal, right-band widening, sliding window (left), MHA / GQA /
-    MQA, BSHD-physical io, contiguous fp32 Stats, bf16 / fp16.  Declined on day one, each asserted by a test
-    (``test_sdpa_bwd_d512_sm107.py``) and flipped only with a board-run accept + tracker line: THD / ragged (the SM100 row
-    serves it; the packed path has not run on cc 10.7), graph ``dense_flex`` layouts, dense padding masks, sink / dSink,
-    bias / dBias, deterministic, decode.
+    MQA, BSHD-physical io, contiguous fp32 Stats, bf16 / fp16; THD / ragged as on the SM100 row (packed and padded: every
+    port's bound ragged offsets become its token origins; declared totals size the blocked workspace), whose THD stage-2 arm
+    the cc 10.7 fork keeps byte-identical.  Declined, each asserted by a test (``test_sdpa_bwd_d512_sm107.py``) and flipped
+    only with a board-run accept + tracker line: graph ``dense_flex`` layouts, dense padding masks, sink / dSink, bias /
+    dBias, deterministic, decode.
 
     Rule 7: the public DSL 4.7.0 lacks ``sm_107a``; the adapter's ``check_support`` declines through
     ``cutedsl_arch_requirement_error`` first.  A prepared launch like the SM100 row (``prepared_sm100.compile_plan``, symbol
@@ -2398,6 +2408,9 @@ def _sm107_d512_spec() -> EngineSpec:
             swa=True,
             right_band_widening=True,
             gqa=True,  # per-Q-head dK/dV partials + the shared dkv_reduce group fold
+            thd=True,
+            thd_declared_totals=True,  # the blocked workspace is sized at build time
+            thd_ragged_offsets=True,  # the SM100 chain's per-port token origins; stage 2's THD arm is the SM100 twin's
             decode=False,  # prefill chain: a 256-row q cluster per stage-2 work item
             layouts=frozenset({"bshd"}),  # broader graph layouts remain unvalidated on cc 10.7
         ),

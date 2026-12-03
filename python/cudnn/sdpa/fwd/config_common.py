@@ -104,6 +104,8 @@ class TemplateParams:
     # pack_gqa_group_size); ``qh_per_kh`` is always the graph's GQA ratio.
     pack_gqa: bool = False
     qh_per_kh: int = 1
+    # The half D128 decode tile packs the whole group; True selects the divisor form instead (decode_tile_packs_whole).
+    pack_g_divisor: bool = False
     # KV split: each Q tile's KV loop range is cut into ``split_kv`` contiguous
     # chunks, each run as its own persistent tile writing a partial (O, LSE)
     # that kernels/sm100/split_combine.py reduces.  1 = off (byte-identical
@@ -383,6 +385,11 @@ class TemplateParams:
     # template-key field: the mask band and the empty-row geometry are traced from it.  Read by the SM100 MXFP8 d128
     # body only (kernels/sm100/d128_mxfp8_multi_q/kernel.py); _validate_params refuses it everywhere else.
     causal_exclude_own_block: int = 0
+    # The batch-invariant class (APPENDED; the graph's BATCH_INVARIANT numerical note): 1 = a row's bits depend only on its own
+    # inputs -- absolute 512-key chunks merged in order, pinned rounding, one exp2 form per head dim. Served by the SM100 half
+    # single-Q body only (kernels/sm100/d128_f16_single_q); _validate_params refuses it elsewhere. 0 renders every record
+    # byte-identically.
+    batch_invariant: int = 0
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -427,6 +434,8 @@ def _validate_params(
         raise ValueError(f"{flavor}: softmax_scale_prefolded is served by the cc 10.7 kernels only (this line applies the scale in-kernel)")
     if k.pv_bf16 and (not fp8 or flavor not in ("d128", "d192")):
         raise ValueError(f"{flavor}: pv_bf16 is an experimental MXFP8 D128/D192 specialization")
+    if k.batch_invariant and not (k.cta_mma == 1 and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv == -1 and flavor in ("d64", "d128")):
+        raise ValueError(f"{flavor}: the batch-invariant class is served by the half single-Q body (D64 / D128, cga1, uniform half K/V)")
     if k.causal_exclude_own_block:
         # The one body that reads the field is the MXFP8 d128 prefill (dense, unpadded, unpaged).
         if k.causal_exclude_own_block != 32:
@@ -679,6 +688,13 @@ def rescale_threshold(dtype_qkv: int, *, fp8_p: bool = True) -> float:
     if dtype_qkv == 0 and fp8_p:
         return 0.75
     return 4.0 if dtype_qkv <= 1 else 8.0
+
+
+def decode_tile_packs_whole(b: int, h_kv: int, windowed: bool, sm_count: int) -> bool:
+    """Whether the SM100 / SM103 half D128 decode tile packs a whole GQA group (else the divisor form, ``pack_g_divisor``).
+    Every graph but a windowed launch below one wave (``b x h_kv < SM count``): there the window bounds a short walk and
+    the divisor form's more, narrower CTAs (their dead softmax warps skipped) lead."""
+    return not (windowed and b * h_kv < sm_count)
 
 
 def pack_gqa_group_size(qh_per_kh: int, tile_m: int = 128, *, partial: bool = False, requires_divisible: bool = True) -> int:

@@ -122,18 +122,18 @@ scale buffers keep the ordinary activated-channel order in either mode.
 `supports_glu_layouts` on the public wrapper/class advertises this option;
 `supports_canonical_layouts` only describes tensor ranks and strides.
 
-`gate_then_up` requires SM100/SM103, Torch tensors, SwiGLU, K-major FC1
-weights, and `N/2` divisible by 128. Both packed expert weights and discrete
-expert pointers are supported. The supported precision contracts are:
+`gate_then_up` requires Torch tensors, SwiGLU, K-major FC1 weights, and
+`N/2` divisible by 128. Both packed expert weights and discrete expert
+pointers are supported. The supported precision contracts are:
 
-| A/B | Input scales | Saved C | D |
-| --- | --- | --- | --- |
-| BF16 | None | BF16 | BF16 |
-| NVFP4 E2M1 | E4M3, `sf_vec_size=16` | BF16 | BF16 |
-| MXFP8 E4M3 | E8M0, `sf_vec_size=32` | BF16 | E4M3 with row/column scales |
+| A/B | Input scales | Saved C | D | GPUs |
+| --- | --- | --- | --- | --- |
+| BF16 | None | BF16 | BF16 | SM100, SM103, SM107 |
+| NVFP4 E2M1 | E4M3, `sf_vec_size=16` | BF16 | BF16 | SM100, SM103 |
+| MXFP8 E4M3 | E8M0, `sf_vec_size=32` | BF16 | E4M3 with row/column scales | SM100, SM103 |
 
 `supports_gate_then_up_precisions` advertises these precision names
-(`"bf16"`, `"nvfp4"`, `"mxfp8"`). JAX, SM107 and other precision/activation
+(`"bf16"`, `"nvfp4"`, `"mxfp8"`). JAX and other precision/activation
 combinations do not acquire canonical branch support from this option.
 The wrapper and public class advertise `preferred_gate_then_up_mma_tiler=(256, 256)`
 for the optimized two-CTA canonical path. Consumers may use this preference for

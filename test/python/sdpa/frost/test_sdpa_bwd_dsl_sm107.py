@@ -263,11 +263,12 @@ def test_capabilities_match_what_is_implemented():
         "rng_dump",
         "score_max",
         "score_sum_exp",
-        "dynamic_scale",
         "unfuse_fma",
         "seq_q_trim",
     ):
         assert not getattr(c, never), never
+    # The runtime attn_scale is read on the host at execute; the stage-2 kernel takes the scale as a runtime argument.
+    assert c.dynamic_scale == frozenset({(10, 7)})
 
 
 # =========================================================================== graph builders

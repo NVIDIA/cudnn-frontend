@@ -73,6 +73,7 @@ class TestHalfForwardOwnerRegressions:
     from sdpa.frost import native_d512_paged_sm107_checks as _wide_paged
     from sdpa.frost import test_sdpa_fwd_d512_2x2_sm107 as _two_by_two
     from sdpa.frost import test_sdpa_single_sequence_setup_sm107 as _single
+    from sdpa.frost import native_d128_dense_paged_determinism as _paged_determinism
     from sdpa.frost import native_d64_paged_thd_determinism as _paged_thd
 
     _d512_role_split = staticmethod(_half._d512_role_split)
@@ -85,6 +86,7 @@ class TestHalfForwardOwnerRegressions:
     test_small_paged_boundaries = staticmethod(_small_paged.test_page_boundaries)
     test_wide_paged_boundaries = staticmethod(_wide_paged.test_boundaries)
     test_single_sequence_batch_bytes = staticmethod(_single.test_single_sequence_batch_bytes)
+    test_d192_whole_group_replay_batch = staticmethod(_paged_determinism.test_d192_whole_group_replay_batch)
     test_wide_thd_batch_and_golden = staticmethod(_paged_thd.test_wide_thd_batch_and_golden)
 
 
@@ -2698,6 +2700,26 @@ class TestD512Mxfp8Backward:
     test_graph_numerics = staticmethod(d512_mx_checks.test_graph_numerics)
     test_declines_unsupported = staticmethod(d512_mx_checks.test_declines_unsupported)
     test_replay_batch_and_golden = staticmethod(d512_mx_checks.test_replay_batch_and_golden)
+
+
+# Half D512 THD backward on the cc 10.7 row: one case per variant, run on the row's own stage-2 arm.
+import test_sdpa_bwd_sm107_d512_determinism as _d512_half_det
+import test_sdpa_bwd_thd_origins_sm100 as _thd_origins
+import test_sdpa_bwd_thd_sm100 as _thd_bwd
+
+stage2_datapath = _thd_bwd.stage2_datapath  # fixture of the re-exported tests
+
+
+@requires_rubin
+class TestD512HalfThdBackward:
+    test_packed = staticmethod(_thd_bwd.test_graph_thd_self_attention)
+    test_stats_packings = staticmethod(_thd_bwd.test_graph_thd_stats_packings)
+    test_gqa = staticmethod(_thd_bwd.test_graph_thd_gqa)
+    test_bottom_right = staticmethod(_thd_bwd.test_graph_thd_causal_bottom_right)
+    test_head_chunk_claim_reset = staticmethod(_thd_bwd.test_graph_thd_forced_head_chunks_publish_live_and_reseed_the_claim_counter)
+    test_ragged_offsets_rebind_and_replay = staticmethod(_thd_origins.test_origins_rebind_and_replay)
+    test_ragged_offsets_replay_and_batch_invariance = staticmethod(_d512_half_det.test_thd_origins_replay_and_batch_invariance)
+    test_ragged_offsets_golden = staticmethod(_d512_half_det.test_thd_origins_golden)
 
 
 @pytest.mark.L0
