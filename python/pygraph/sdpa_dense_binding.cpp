@@ -71,6 +71,8 @@ enum Role : size_t {
     DescaleV,
     ScaleO,
     AmaxO,
+    DescaleS,
+    ScaleS,
     SfQ,
     SfK,
     SfV,
@@ -84,8 +86,8 @@ constexpr std::array<const char *, NumRoles> names = {
     "q",         "k",           "v",          "o",           "lse_tensor",
     "sinks",     "seq_kv_lens", "seq_q_lens", "block_table", "block_table_v",
     "gate",      "ragged_q",    "ragged_o",   "ragged_lse",  "descale_q",
-    "descale_k", "descale_v",   "scale_o",    "amax_o",      "sf_q",
-    "sf_k",      "sf_v",        "sf_o"};
+    "descale_k", "descale_v",   "scale_o",    "amax_o",      "descale_s",
+    "scale_s",   "sf_q",        "sf_k",       "sf_v",        "sf_o"};
 enum Slot : size_t {
     QPtr,
     KPtr,
@@ -338,7 +340,7 @@ class SdpaDenseBinder {
             index_[slot] = static_cast<size_t>(found - order.begin());
         }
         if (quantized_) {
-            for (size_t role = first_scalar_role(); role <= AmaxO; ++role) {
+            for (size_t role = first_scalar_role(); role <= last_scalar_role(); ++role) {
                 const auto name = std::string(names[role]) + "_ptr";
                 auto found      = std::find(order.begin(), order.end(), name);
                 if (found == order.end()) invalid("native dense FP8 host has no argument " + name);
@@ -715,6 +717,11 @@ class SdpaDenseBinder {
     first_scalar_role() const {
         return !mx_scales_ ? DescaleQ : block_output_ && block_has_scale_ ? ScaleO : AmaxO;
     }
+    // Per-tensor FP8 also binds Scale_S / Descale_S (the kernels scale O by their product).
+    size_t
+    last_scalar_role() const {
+        return mx_scales_ ? AmaxO : ScaleS;
+    }
     static int64_t
     storage_span(const NativeOperandView &f) {
         if (f.observed_bytes >= 0) return f.observed_bytes;
@@ -763,8 +770,8 @@ class SdpaDenseBinder {
         if (!workspace || workspace % 16) invalid("prepared FP8 requires an aligned caller workspace");
         const auto scratch = add(workspace, quant_offset_), identity = add(scratch, 4), end = add(identity, 4);
         int64_t initialize_identity = 0;
-        std::array<int64_t, 5> pointers{};
-        for (size_t role = first_scalar_role(); role <= AmaxO; ++role) {
+        std::array<int64_t, 7> pointers{};
+        for (size_t role = first_scalar_role(); role <= last_scalar_role(); ++role) {
             const auto &f = facts[role];
             int64_t ptr;
             if (!f.filled) {
@@ -1009,7 +1016,7 @@ class SdpaDenseBinder {
     int gate_code_       = kDLBfloat;
     int64_t block_bytes_ = 0, output_pack_ = 1;
     size_t block_index_ = 0;
-    std::array<size_t, 5> quant_indices_;
+    std::array<size_t, 7> quant_indices_;
     std::unique_ptr<SdpaMxScaleBinding> mx_scales_;
     py::object packed_layout_, ragged_lse_layout_;
     py::tuple ragged_divs_;
@@ -1052,6 +1059,7 @@ init_sdpa_dense_binding(py::module_ &m) {
         // reduction of such a decode plan on an extension without it).
         .def_prop_ro_static("supports_fused_split_paged", [](py::object) { return true; })
         .def_prop_ro_static("supports_mixed_fp8_kv", [](py::object) { return true; })
+        .def_prop_ro_static("supports_fp8_s_scales", [](py::object) { return true; })
         // The SM90 D128 causal claim counter's binder role (claim_counter spec flag): the adapter keeps a causal plan
         // on its static schedules on an older extension instead of launching a counter kernel whose counter pointer is
         // 0.

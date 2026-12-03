@@ -63,6 +63,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
 )
 from cudnn.sdpa.fwd.config_sm107 import supports_native_small_half_dense_paged
 from cudnn.sdpa.fwd.config_sm107 import SM107_F16_THD_SHAPES as _SM107_F16_THD_SHAPES
+from cudnn.sdpa.fwd import config_sm107 as _config_sm107
 from cudnn.sdpa.fwd.config_sm107 import supports_native_d128_dense_partial_pack, supports_native_d128_narrow_tile, supports_native_d512_dense_pack_split
 from cudnn.sdpa.fwd.config_sm107 import SM107_F16_SMALL_D_SHAPES as _SM107_F16_SMALL_D_SHAPES
 from cudnn.sdpa.fwd.config_sm107 import SM107_SMALL_D_NATIVE_LEGS as _SM107_SMALL_D_NATIVE_LEGS
@@ -78,6 +79,7 @@ from cudnn.sdpa.fwd.config_sm107 import SM107_MXFP8_THD_SHAPES as _SM107_MXFP8_T
 from cudnn.sdpa.fwd.config_sm107 import SM107_EPILOGUE_GATE_SHAPES as _SM107_EPILOGUE_GATE_SHAPES
 from cudnn.sdpa.fwd.config_sm107 import SM107_SCORE_STATS_SHAPES as _SM107_SCORE_STATS_SHAPES
 from cudnn.sdpa.fwd.config_sm107 import SM107_BIAS_D_SHAPES as _SM107_BIAS_D_SHAPES
+from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole
 from cudnn.sdpa.fwd.config_sm100 import SM100_BIAS_D_SHAPES as _SM100_BIAS_D_SHAPES
 from cudnn.sdpa.fwd.config_sm100 import sm100_bias_auto_cga as _sm100_bias_auto_cga
 from cudnn.sdpa.fwd.config_sm100 import sm100_bias_mode_pick as _sm100_bias_mode_pick
@@ -893,9 +895,9 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
     mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512)) if rubin else ((128, 128),)
     if params.dtype_kv != -1 and (fp8 or flavor not in mixed_kv_flavors):
         raise ValueError("independent FP8 KV storage requires SM100 D128 or native SM107 D64/D128/D256/D512 half prefill")
-    if rubin and not fp8 and flavor == (192, 128) and params.paged_kv:
+    if rubin and not fp8 and flavor == (192, 128) and (params.paged_kv or params.cta_mma == 2):
         params = replace(params, d_flavor=192)
-        return load_body("sm107/d128_f16_multi_q/kernel.py", params, f"sdpa_fwd_sm107_{tag}_paged")
+        return load_body("sm107/d192_f16_multi_q/kernel.py", params, f"sdpa_fwd_sm107_{tag}_multi_q")
     if (
         rubin
         and not fp8
@@ -941,7 +943,7 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
         # version-0 descriptor window) -- the dense twin of the single-CTA THD leg above (issue #1472).  THD_VARLEN at cga1
         # is the two-slab paged prefill (above) or the single-Q split (above); never this body.
         return load_body(_SM100_DECODE_KERNEL_FILE, params, f"sdpa_fwd_sm107_{tag}_decode")
-    if rubin and fp8 and pertensor and flavor == (128, 128) and getattr(params, "decode_q_tile", 0):
+    if rubin and fp8 and pertensor and flavor in ((64, 64), (128, 128)) and getattr(params, "decode_q_tile", 0):
         # This shared body has a dense TMA loader and fits the version-0 SMEM
         # descriptor window. Compile it for the actual Rubin target.
         return load_body("sm100/d128_fp8_swap_ab/kernel.py", params, f"sdpa_fwd_sm107_fp8_decode_{tag}")
@@ -2111,6 +2113,33 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             return not causal_covers_tail
         return False
 
+    def _standalone_cga(self, s_q: int) -> Optional[int]:
+        """The cluster width template_params compiles: the request, else on the SM100 / SM103 half D128 flavor the graph
+        heuristics' default (``select_d128_auto_cga``). check_support admits at this width too."""
+        if self.cga is not None or self.flavor != _SM100_DECODE_FLAVOR or self._fp8 or self._device_cc == (10, 7):
+            return self.cga
+        from cudnn.sdpa.fwd.heuristics import select_d128_auto_cga
+
+        g = int(self.q_desc.shape[1]) // int(self.k_desc.shape[1])
+        return select_d128_auto_cga(
+            s_q=s_q,
+            # The kernel's PACK_G: the whole group when it divides the tile, its largest divisor that does (partial PackGQA), 1 unpacked.
+            pack_g=pack_gqa_group_size(g, CfgD128.TILE_M, partial=True) if self.pack_gqa else 1,
+            thd=self.thd,
+            thd_decode_leg=self.thd_decode_leg,
+        )
+
+    def _decode_tile_pack_g_divisor(self, cga: Optional[int] = None) -> bool:
+        """Whether the half D128 decode tile compiles its divisor PackGQA form (``config_common.decode_tile_packs_whole``) at
+        width ``cga`` (default: the requested one).  False for a group that divides the tile, where both forms pack it whole."""
+        cga = self.cga if cga is None else cga
+        b, h_q, h_kv = int(self.q_desc.shape[0]), int(self.q_desc.shape[1]), int(self.k_desc.shape[1])
+        if self._device_cc == (10, 7) or self._fp8 or self.thd or not self.pack_gqa or self.flavor != _SM100_DECODE_FLAVOR or cga != 1:
+            return False
+        if 128 % (h_q // h_kv) == 0:
+            return False
+        return not decode_tile_packs_whole(b, h_kv, self.window_left is not None, _device_sm_count(self.q_desc.device))
+
     def _effective_tile_n(self) -> int:
         """The KV tile width this plan renders: the request, else -- on the Rubin small tiles -- the heuristics' measured pick
         (``config_sm107.sm107_tile_n_pick``: 64 for a bias TOGETHER WITH a kv_mask, for a bias at one or two 128-wide kv tiles and for the
@@ -2459,6 +2488,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, pack_gqa=self.pack_gqa
         ) or (self._device_cc == (10, 7) and self._mixed_fp8_kv and self.flavor == (256, 256) and not self.thd and not self.pack_gqa and self.cga == 2)
 
+    def _rubin_paged_thd_pack_leg(self) -> bool:
+        return _config_sm107.supports_paged_thd_pack_gqa(
+            self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, split_kv=self.split_kv or 1, cga=self.cga
+        )
+
     def _rubin_native_d512_leg(self) -> bool:
         return supports_native_d512_dense_pack_split(self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, cga=self.cga)
 
@@ -2529,11 +2563,13 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             ),
         )
 
-    def _rubin_native_d192_paged_leg(self) -> bool:
-        from cudnn.sdpa.fwd.config_sm107 import supports_native_d192_paged
+    def _rubin_native_d192_multi_q_leg(self) -> bool:
+        from cudnn.sdpa.fwd.config_sm107 import supports_native_d192_multi_q
 
-        return supports_native_d192_paged(
+        return supports_native_d192_multi_q(
             self.flavor,
+            thd=self.thd,
+            pack_gqa=self.pack_gqa,
             device_cc=self._device_cc,
             fp8=self._fp8,
             paged=self.paged,
@@ -3057,18 +3093,20 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and not self.paged
                 and not self.packed_thd_split
                 and not self._rubin_shared_thd_pack_leg()
+                and not self._rubin_native_d192_multi_q_leg()
                 and not self._rubin_native_d64_pack_leg()
                 and not self._rubin_native_d512_leg()
                 and not (self.flavor == _SM100_DECODE_FLAVOR and not self.thd)
                 and not self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv)),
-                "Rubin half PackGQA requires paged KV, the D128 packed split, an unsplit dense or ragged D128 GQA graph without the pre-folded scale, dense D512, or the d256 decode tile (a decode-shaped graph: S_q x G packed rows within its routed envelope)",
+                "Rubin half PackGQA requires paged KV, the D128 packed split, an unsplit dense or ragged D128 GQA graph without the pre-folded scale, dense D192/D512, or the d256 decode tile (a decode-shaped graph: S_q x G packed rows within its routed envelope)",
             )
             self._not_implemented_error_if(
                 self.thd
                 and not self.thd_decode_leg
                 and not self._rubin_native_d64_pack_leg()
-                and not self._rubin_native_d192_paged_leg()
+                and not self._rubin_native_d192_multi_q_leg()
                 and not (self.packed_thd_split and int(d_qk) in (64, 128, 576))
+                and not self._rubin_paged_thd_pack_leg()
                 and not supports_paged_d256_pack_gqa(
                     (int(d_qk), int(d_v)),
                     device_cc=self._device_cc,
@@ -3100,7 +3138,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 (not self._fp8 and self._device_cc != (10, 7) and self.flavor in _SM100_PARTIAL_PACK_GQA_FLAVORS)
                 or self._rubin_native_d512_leg()
                 or self._rubin_native_small_half_dense_paged_leg()
-                or self._rubin_native_d192_paged_leg()
+                or self._rubin_native_d192_multi_q_leg()
                 or self._rubin_native_d64_pack_leg()
                 or self._rubin_shared_thd_pack_leg()
                 or supports_paged_d128_partial_pack_gqa(
@@ -3131,6 +3169,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and not self._fp8
                 and self.flavor == (256, 256)
                 and not self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))
+                and not self._rubin_paged_thd_pack_leg()
                 and not supports_paged_d256_pack_gqa(
                     (int(d_qk), int(d_v)),
                     device_cc=self._device_cc,
@@ -3142,8 +3181,17 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 ),
                 "Rubin half PackGQA at D256 is wired on the decode tile (a decode-shaped dense graph: S_q x G packed rows within its routed envelope) and on the paged half THD prefill (CGA2, unsplit) only; the dense d256 prefill kernel runs unpacked",
             )
+            _width = self._standalone_cga(int(s_qo))
             self._value_error_if(
-                not pack_gqa_supported(int(h_qo), int(h_kv), partial=_partial)
+                not pack_gqa_supported(
+                    int(h_qo),
+                    int(h_kv),
+                    partial=_partial,
+                    # The SM100 / SM103 half D128 decode tile (dense, cga1) packs the whole group whatever its divisibility.
+                    requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", True)
+                    and not (self._device_cc != (10, 7) and not self._fp8 and not self.thd and self.flavor == _SM100_DECODE_FLAVOR and _width == 1)
+                    or self._decode_tile_pack_g_divisor(_width),
+                )
                 and not (self._device_cc == (10, 7) and self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))),
                 f"PackGQA requires h_q/h_kv to {'share a factor with' if _partial else 'divide'} the kernel tile_m; got h_q/h_kv = {int(h_qo)}/{int(h_kv)}",
             )
@@ -3221,6 +3269,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # this check is not cosmetic -- it is precisely the rule-8b' failure the
         # helper exists to prevent, since an explicit cga=1 on the Rubin quantized
         # d192 path would then clear check_support() and die inside compile().
+        if self._device_cc == (10, 7) and self.flavor == (192, 128) and not self._fp8 and not self.thd:
+            supported_cgas = (2,)
         if selected_kernel is not None:
             # This adapter parameter names the MMA group. Wide explicit
             # engines expose the physical cluster and lower its fixed pair.
@@ -3639,7 +3689,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 self._device_cc == (10, 7)
                 and ((self._fp8 and self._pertensor) or (not self._fp8 and not self.thd) or self.flavor not in ((128, 128), (256, 256)))
                 and not self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))
-                and not self._rubin_native_d192_paged_leg()
+                and not self._rubin_native_d192_multi_q_leg()
                 and not self._rubin_native_small_half_dense_paged_leg()
                 and not (self._mixed_fp8_kv and self.flavor == (256, 256))
                 and not self._rubin_native_d512_leg()
@@ -3749,6 +3799,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 self._device_cc == (10, 7)
                 and self.pack_gqa
                 and not _rubin_decode_tile
+                and not self._rubin_native_d192_multi_q_leg()
                 and not self._rubin_native_d512_leg()
                 and not self._rubin_native_small_half_dense_paged_leg()
                 and not self._rubin_native_d64_pack_leg()
@@ -3758,7 +3809,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                     or (self._fp8 and self._pertensor and self.flavor in _SM107_FP8_PACK_GQA_SHAPES)
                     or self._rubin_shared_dense_leg()
                 ),
-                "split_kv > 1 with PackGQA on cc10.7 requires per-tensor FP8 D64/D128/D192x128/D256, half D128 paged queries, a dense D64/D128 half graph, native dense D512 half, or the d256 decode tile",
+                "split_kv > 1 with PackGQA on cc10.7 requires per-tensor FP8 D64/D128/D192x128/D256, half D128 paged queries, a dense D64/D128 half graph, native dense D192/D512 half, or the d256 decode tile",
             )
             self._not_implemented_error_if(
                 self._device_cc == (10, 7)
@@ -3772,7 +3823,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                     or (self._fp8 and self._pertensor and self.flavor in _SM107_FP8_SPLIT_SHAPES)
                     or (self._fp8 and not self._pertensor and self.flavor in _SM107_MXFP8_SPLIT_SHAPES)
                 ),
-                "split_kv > 1 on cc10.7 requires half/per-tensor FP8 D64/D128 or D192/V128, per-tensor FP8 D256, half D256 THD or native dense unpacked prefill, native dense D512 half, or the d256 decode tile",
+                "split_kv > 1 on cc10.7 requires half/per-tensor FP8 D64/D128 or D192/V128, per-tensor FP8 D256, half D256 THD or native dense unpacked prefill, native dense D192/D512 half, or the d256 decode tile",
             )
             # The MXFP8 row serves its native d64 leg dense / unsplit / unpaged
             # (split_d_shapes leaves (64, 64) out); mirror it here.
@@ -3839,9 +3890,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 (self._fp8 and self._pertensor and (int(d_qk), int(d_v)) in _SM107_FP8_THD_SHAPES)
                 or (self._fp8 and not self._pertensor and (int(d_qk), int(d_v)) in _SM107_MXFP8_THD_SHAPES)
                 or (not self._fp8 and (int(d_qk), int(d_v)) in _SM107_F16_THD_SHAPES)
+                or _config_sm107.supports_paged_thd_envelope(self.flavor, device_cc=self._device_cc, fp8=self._fp8, paged=self.paged)
             ),
             f"THD/varlen on the Rubin (SM107) line is per-tensor FP8 {sorted(_SM107_FP8_THD_SHAPES)}, "
-            f"MXFP8 {sorted(_SM107_MXFP8_THD_SHAPES)} or f16/bf16 {sorted(_SM107_F16_THD_SHAPES)} only; "
+            f"MXFP8 {sorted(_SM107_MXFP8_THD_SHAPES)} or f16/bf16 {sorted(_SM107_F16_THD_SHAPES)} (plus D256 envelopes over paged KV) only; "
             f"got (D_QK={d_qk}, D_V={d_v}) on the "
             f"{'MXFP8' if (self._fp8 and not self._pertensor) else 'FP8' if self._fp8 else 'f16/bf16'} path",
         )
@@ -4519,7 +4571,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 s_q=self.s_q_max,
                 s_kv=self.s_k_max,
             )
-            if self._rubin_native_d192_paged_leg():
+            if self._rubin_native_d192_multi_q_leg():
                 params = replace(params, cta_mma=2)
         elif self.flavor == (256, 256):
             if getattr(self, "_selected_kernel", None) is None:
@@ -4550,8 +4602,6 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             if decode_q_tile:
                 params = replace(params, decode_q_tile=decode_q_tile)
         elif self.flavor == (128, 128) and not self._fp8 and self._device_cc != (10, 7) and self.cga is None:
-            from cudnn.sdpa.fwd.heuristics import select_d128_auto_cga
-
             # The standalone tier's default width is the graph heuristics' own
             # (select_d128_auto_cga): cga1 -- the DECODE tile, which
             # _load_sm100_kernel_module selects for TILE_CGA_M=1 -- when one
@@ -4564,17 +4614,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # cc 10.7 keeps cga2 as the STANDALONE default width on this flavor (the graph heuristics, which always pass
             # an explicit cga, pick the shared decode tile there -- issue #1472); an explicit cga=1 is honoured through
             # supported_cgas_for.
-            params = replace(
-                params,
-                cta_mma=select_d128_auto_cga(
-                    s_q=self.s_q_max,
-                    # The kernel's PACK_G: the whole group when it divides the tile,
-                    # its largest divisor that does (partial PackGQA), 1 unpacked.
-                    pack_g=pack_gqa_group_size(int(params.qh_per_kh), CfgD128.TILE_M, partial=True) if self.pack_gqa else 1,
-                    thd=self.thd,
-                    thd_decode_leg=self.thd_decode_leg,
-                ),
-            )
+            params = replace(params, cta_mma=self._standalone_cga(self.s_q_max))
         if self._device_cc != (10, 7) and self.flavor == (512, 512) and self._fp8 and not self._pertensor:
             from cudnn.sdpa.fwd.heuristics import select_d512_auto_knobs
 
@@ -4585,6 +4625,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 cta_mma=auto_cga if self.cga is None else params.cta_mma,
             )
             params = canonicalize_d512_mxfp8_lowering(params, s_q=self.s_q_max, s_kv=self.s_k_max)
+        # Read at the resolved width: an omitted cga can resolve to the decode tile above. cc 10.7 reaches this tile through the
+        # shared single-Q owner and an explicit cga1, both qualified on the divisor form only.
+        rubin_divisor = self._device_cc == (10, 7) and bool(params.pack_gqa) and 128 % int(params.qh_per_kh) != 0
+        params = replace(params, pack_g_divisor=rubin_divisor or self._decode_tile_pack_g_divisor(params.cta_mma))
         selected = getattr(self, "_selected_kernel", None)
         if selected is not None:
             # A replayed engine record already names its pipeline. Keep the
@@ -4651,8 +4695,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 or (
                     self._fp8
                     # SM103's existing producer schedule is faster on the
-                    # measured FP8 decode cells; keep its current lowering.
-                    and self._device_cc == (10, 0)
+                    # measured D128 FP8 decode cells; keep its current lowering
+                    # there. Explicit D64 swap-AB serves SM103 too.
+                    and (self._device_cc == (10, 0) or fp8_d64_decode)
                     # This decode body always puts batch in gridDim.y.
                     and self.batch_size <= 65535
                     and self._pertensor
@@ -5183,8 +5228,13 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         kv_mask_tensor: Optional[torch.Tensor] = None,
         ragged_k: Optional[torch.Tensor] = None,
         ragged_v: Optional[torch.Tensor] = None,
+        descale_s: Optional[torch.Tensor] = None,
+        scale_s: Optional[torch.Tensor] = None,
     ) -> None:
         """Launch the compiled kernel.
+
+        ``descale_s`` / ``scale_s`` (APPENDED, per-tensor FP8): one-element fp32 device scalars; O is scaled by their
+        product, as on the backend engines (1 when omitted). P keeps the kernel's own cast scale.
 
         ``bias_tensor`` / ``kv_mask_tensor`` (APPENDED): the additive bias ``[1|B, 1|H_q, S_q, S_kv]`` and the per-key
         boolean mask ``[1|B, 1, 1, S_kv]`` of a specialization constructed with ``sample_bias`` / ``sample_kv_mask``,
@@ -5368,6 +5418,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 not self.thd_decode_leg or ragged_k is not None or ragged_v is not None,
                 "physical offsets require a compiled THD origin specialization",
             )
+        self._value_error_if(
+            not (self._fp8 and self._pertensor) and (descale_s is not None or scale_s is not None), "descale_s / scale_s apply to per-tensor FP8 only"
+        )
         if getattr(self, "_prepared_fp8", False):
             self._execute_fp8_prepared(
                 q_tensor,
@@ -5378,7 +5431,17 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 sinks,
                 seq_q_lens,
                 seq_kv_lens,
-                dict(descale_q=descale_q, descale_k=descale_k, descale_v=descale_v, scale_o=scale_o, amax_o=amax_o, sf_o=sf_o, gate=gate),
+                dict(
+                    descale_q=descale_q,
+                    descale_k=descale_k,
+                    descale_v=descale_v,
+                    scale_o=scale_o,
+                    amax_o=amax_o,
+                    descale_s=descale_s,
+                    scale_s=scale_s,
+                    sf_o=sf_o,
+                    gate=gate,
+                ),
                 scale_val,
                 workspace,
                 current_stream,
@@ -5561,9 +5624,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 initial_limit = resident * numerator // denominator
                 pack_g = int(cfg.PACK_G) if cfg.PACK_GQA else 1
                 tile = int(self._k_mod.CGA_TILE_M)
-                if pack_g <= 0 or tile % pack_g or self.h_q % pack_g:
+                if pack_g <= 0 or self.h_q % pack_g:
                     raise ValueError("invalid THD packed initial-wave geometry")
-                geometry = (tile // pack_g, self.h_q // pack_g, initial_limit)
+                # A whole group that does not divide the tile leaves dead rows; the binder then bounds units unpacked.
+                geometry = (tile // pack_g, self.h_q // pack_g, initial_limit) if tile % pack_g == 0 else None
             units = env if env <= initial_limit else resident
             wave_envelope = env
             if (
@@ -5919,7 +5983,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
     The tile knob names the template: a 128 x 128 tile the dedicated D128 template, which
     serves exact (128, 128) dense declarations outside ``config_sm90.NOT_SERVED`` and refuses
     the rest; a 64 x 64 tile the D512 body, which serves every head dim up to 512 and every
-    declared feature. The 64 x 64 tile also serves exact paged (576, 512) MLA decode as
+    declared feature. The 64 x 64 tile also serves exact (576, 512) MLA decode as
     specified by config_sm90.head_dims_mismatch. With no tile pinned, an exact (128, 128) declaration D128 serves runs on
     it and every other declaration on the D512 body. The choice is made once, in
     ``check_support``.
@@ -6041,8 +6105,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             flavor
             for flavor in _SM90_FLAVORS
             if flavor in _SM90_KERNEL_FILES and self.tile_m in (None, _SM90_FLAVOR_TILES[flavor][0]) and self.tile_n in (None, _SM90_FLAVOR_TILES[flavor][1])
-            # The batch-invariant class is the three-warpgroup body's 64-key tile.
-            and (not self.batch_invariant or flavor == _SM90_D512_FLAVOR)
+            # The batch-invariant class runs the three-warpgroup body, or the D128 body when its 128 tile is pinned.
+            and (not self.batch_invariant or flavor == _SM90_D512_FLAVOR or self.tile_m == 128)
         )
         selected_kernel = getattr(self, "_selected_kernel", None)
         self.flavor = selected_kernel.flavor if selected_kernel is not None else _sm90_pick_flavor(d_qk, d_v, pool, declared)
@@ -6083,10 +6147,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         reason = _sm90_head_dims_mismatch(
             d_qk,
             d_v,
-            h_q=h_q,
             h_kv=h_kv,
             s_q=s_q,
-            page_size=self.paged_page_size,
             thd=self.thd,
             sink=self.has_sink,
             bias=self.bias_desc is not None,
@@ -6188,15 +6250,21 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         scale_mode = _SM90_SCALE_ZERO if scale == 0 else _SM90_SCALE_NEGATIVE if scale < 0 else _SM90_SCALE_POSITIVE
         if self.batch_invariant:
             # Score-scale overflow is outside the class, so it has no wide path and no sign-specific anchors.
-            self._not_implemented_error_if(self.flavor != _SM90_D512_FLAVOR, "SM90 batch-invariant SDPA runs on the 64 x 64 three-warpgroup body")
+            self._not_implemented_error_if(
+                self.flavor not in (_SM90_D512_FLAVOR, _SM90_D128_FLAVOR), "SM90 batch-invariant SDPA runs on the three-warpgroup or the D128 body"
+            )
             self._not_implemented_error_if(scale_mode != _SM90_SCALE_POSITIVE, "SM90 batch-invariant SDPA requires a positive attn_scale")
             self._not_implemented_error_if(self.bias_desc is not None, "SM90 batch-invariant SDPA does not support an additive bias")
+            self._not_implemented_error_if(
+                self.flavor == _SM90_D128_FLAVOR and (self.seq_q_lens_present or self.seq_kv_lens_present),
+                "SM90 batch-invariant D128 placement serves uniform lengths only; per-batch lengths run on the 64/64 tile",
+            )
             if self.split_kv > 1:
                 # The split placement runs one absolute chunk per CTA: the chunk count, never a tuned split.
                 from cudnn.sdpa.fwd.config_sm90 import BI_CHUNK_TILES, TILE_N as _BI_TILE
 
                 chunks = -(-s_kv // (BI_CHUNK_TILES * _BI_TILE))
-                self._not_implemented_error_if(self.thd, "SM90 batch-invariant split serves dense queries")
+                self._not_implemented_error_if(self.thd and not self.paged_page_size, "SM90 batch-invariant THD split needs paged K/V")
                 self._not_implemented_error_if(max(d_qk, d_v) > 256, "SM90 batch-invariant split needs a head tile of at most 256")
                 self._value_error_if(self.split_kv != chunks, f"SM90 batch-invariant split_kv must be the chunk count ceil(S_kv / 512) = {chunks}")
         sched = self.sched_policy
@@ -6226,6 +6294,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._not_implemented_error_if(max(b * self.split_kv, units) >= 2**31, "SM90 split-KV batch planes and flat grid must fit positive Int32")
         # D128 only, read at call time (the module constants above); causal plans as D128_PERSISTENT_CAUSAL_WALK says.
         persistent, causal_walk = _sm90_d128_persistence(self.flavor, band["causal"])
+        if self.seq_q_lens_present or self.seq_kv_lens_present:
+            # Runtime lengths can make any item empty. The dedicated D128
+            # persistent loop requires KV work in every item; use its existing
+            # one-tile pipeline, which owns and writes empty output rows too.
+            persistent, causal_walk = False, 0
         # A causal record of the walk's rule walks NATURAL unless the caller pinned an order: the stride it may keep
         # then runs a group's Q tiles in one round (D128_PERSISTENT_CAUSAL_WALK's comment). The one-tile record keeps
         # the order above (causal_sched), which a routed plan takes back.
@@ -6249,10 +6322,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             seq_kv_lens_present=self.seq_kv_lens_present,
             page_size=self.paged_page_size,
             # D128 only: the overlap switch, read at call time (module constant above).
-            intra_wg_overlap=self.flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP,
-            # D128 only: the persistent-loop switch and, on a causal plan, its walk.
-            persistent=persistent,
-            causal_walk=causal_walk,
+            intra_wg_overlap=self.flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP and not self.batch_invariant,
+            # D128 only: the persistent-loop switch and, on a causal plan, its walk. The class's D128 placement is the
+            # one-tile v1 loop.
+            persistent=persistent and not self.batch_invariant,
+            causal_walk=0 if self.batch_invariant else causal_walk,
             has_bias=self.bias_desc is not None,
             bias_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
             batch_invariant=self.batch_invariant,
@@ -6386,7 +6460,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         capacity = self.batch_size * self.s_q_max
         if self.max_total_seq_len_q is not None:
             capacity = min(capacity, self.max_total_seq_len_q)
-        return thd_split_workspace(base, self.split_kv, capacity, self.h_q, self.head_dim_v)
+        # A batch-invariant split's Stats region holds its (ms, L) slabs.
+        return thd_split_workspace(base, self.split_kv, capacity, self.h_q, self.head_dim_v, stats_slabs=2 if self.batch_invariant else 1)
 
     def _persistent_ctas(self, device) -> int:
         """The persistent D128 grid cap: the device's SM count. One CTA per SM fits (min_blocks_per_mp=1, 196,704 B of
@@ -7285,8 +7360,13 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         ragged_o: Optional[torch.Tensor] = None,
         ragged_lse: Optional[torch.Tensor] = None,
         bias_tensor: Optional[torch.Tensor] = None,
+        descale_s: Optional[torch.Tensor] = None,
+        scale_s: Optional[torch.Tensor] = None,
     ) -> None:
         """Execute tensors matching the compiled specialization.
+
+        ``descale_s`` / ``scale_s`` (APPENDED, per-tensor FP8): one-element fp32 device scalars; O is scaled by their
+        product, as on the backend engines (1 when omitted). P keeps the kernel's own cast scale.
 
         ``ragged_q/k/v/o/lse`` bind the independent physical offsets of a
         graph-lowered half or per-tensor FP8 THD specialization. The binder checks their declared
@@ -7351,6 +7431,9 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         scale_val = abs(scale_val)
         mxfp8 = self._fp8 and not self._pertensor
         self._value_error_if(
+            not (self._fp8 and self._pertensor) and (descale_s is not None or scale_s is not None), "descale_s / scale_s apply to per-tensor FP8 only"
+        )
+        self._value_error_if(
             mxfp8 and any(t is not None for t in (descale_q, descale_k, descale_v)),
             "SM120 MXFP8 takes block scale factors (sf_q / sf_k / sf_v), not per-tensor descales",
         )
@@ -7361,7 +7444,9 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         if mxfp8:
             quant = dict(sf_q=sf_q, sf_k=sf_k, sf_v=sf_v, amax_o=amax_o, sf_o=sf_o, scale_o=scale_o)
         elif self._fp8:
-            quant = dict(descale_q=descale_q, descale_k=descale_k, descale_v=descale_v, scale_o=scale_o, amax_o=amax_o, sf_o=sf_o)
+            quant = dict(
+                descale_q=descale_q, descale_k=descale_k, descale_v=descale_v, scale_o=scale_o, amax_o=amax_o, sf_o=sf_o, descale_s=descale_s, scale_s=scale_s
+            )
         else:
             quant = {}
         if self._fp8:
@@ -7994,9 +8079,12 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 self._lse_stride = None if self.lse_desc.is_contiguous() else tuple(int(stride) for stride in self.lse_desc.stride)
 
         self._not_implemented_error_if(
-            not self.thd and (self.cu_seq_q_lens or self.cu_seq_kv_lens),
-            "SdpaFwdDslSm80 does not serve dense cu_seq_len graphs",
+            not self.thd and self.paged and (self.cu_seq_q_lens or self.cu_seq_kv_lens),
+            "SdpaFwdDslSm80 does not serve dense cu_seq_len graphs with paged KV",
         )
+        if not self.thd:
+            self.seq_q_lens_present = self.seq_q_lens_present or self.cu_seq_q_lens
+            self.seq_kv_lens_present = self.seq_kv_lens_present or self.cu_seq_kv_lens
         if self.thd:
             self._not_implemented_error_if(
                 self.cu_seq_q_lens and self.seq_q_lens_present,
@@ -8190,6 +8278,8 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
             causal_bottom_right=self.causal_bottom_right,
             has_seq_kv_lens=self.seq_kv_lens_present and not self.thd,
             has_seq_q_lens=self.seq_q_lens_present and not self.thd,
+            cu_seq_q_lens=self.cu_seq_q_lens and not self.thd,
+            cu_seq_kv_lens=self.cu_seq_kv_lens and not self.thd,
             has_sink=self.has_sink,
             stats_log2=self.stats_log2,
             has_bias=self._bias_present,

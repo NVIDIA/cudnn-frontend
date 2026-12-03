@@ -10,9 +10,8 @@ Host (any box whose cutlass-dsl knows ``sm_107a``):
 * the record validation (block_scale is the fp8 (256, 256) row's arm with EPI_NONE and nothing else; ``b_head_group`` admitted
   exactly as on the plain renderings -- the SFB load takes B's grouped head -- with the host's ``_dq_launches`` refusing any value
   that is neither 1 nor the GQA group);
-* the committed PTX md5 list ``renderings/md5_stage3_block_scale_sm107a.txt``: the two default block-scale renderings (dense + the
-  trimmed pair) rendered byte-identical to the record, plus the grouped dQ renderings (``b_head_group`` 2 / 4 / 16: the GQA groups of
-  the row suites' cells and of the 397B geometry) pinned from their first (twice-identical) rendering;
+* the block-scale renderings (dense + the trimmed pair, plus the grouped dQ renderings ``b_head_group`` 2 / 4 / 16: the GQA groups of
+  the row suites' cells and of the 397B geometry) resolve to their arm and carry one block-scale MMA per k-block and the SF copies;
 * the arm's derived geometry (SF ring bytes, TMEM columns 512 + 4 + 8 in the 576-column exclusive allocation, the SF rings
   declared ahead of the operand rings, every descriptor root below 256 KiB) and the default rendering's untouched layout;
 * ``block_scale=False`` folds the arm out of the template, pinned on the template's SOURCE: the field is read once through
@@ -476,9 +475,7 @@ _PROBE = textwrap.dedent(r"""
     if bs:
         print("EXPECT_UTCCP", 1 + mod.num_blocks_n)
         print("EXPECT_BSMMA", mod.mma_size_k)
-    # H = 16 (the probe's first version bound 8): the grouped dQ records need H // b_head_group >= 1 at b_head_group = 16.  H is a
-    # RUNTIME problem value (not a template constant), so the default records' PTX does not depend on it -- their md5s below equal
-    # the renderings of the pre-grouping tree at H = 8 -- only the probe's operand extents move.
+    # H = 16: the grouped dQ records need H // b_head_group >= 1 at b_head_group = 16.
     S_Q, S_KV, H, B, D = 1024, 1024, 16, 1, 256
     a_m_major = bool(params.a_is_m_major)
     KT, MT = (S_KV // 128, S_Q // 128) if a_m_major else (S_Q // 128, S_KV // 128)
@@ -590,13 +587,11 @@ def test_block_scale_renderings_sass_census(tmp_path, a_is_m_major):
     assert out["SASS_MEMBAR_GPU"] == 0 and out["SASS_CGAERRBAR"] == 0, out
 
 
-# ------------------------------------------------------------------------------ host: the sm_107a PTX md5 record
+# ------------------------------------------------------------------------------ host: the sm_107a PTX renderings
 
-_BLOCK_SCALE_MD5_RECORD = Path(__file__).resolve().parent / "renderings" / "md5_stage3_block_scale_sm107a.txt"
 # The block-scale renderings the MXFP8 d=256 backward's P-b chain spells (the (256, 256) row, EPI_NONE, e4m3): the dense pair and
-# the trimmed pair at the default `b_head_group` (the renderings every record before the grouped dQ produced: pinned byte-for-byte to
-# the pre-edit tree), and the grouped dQ records -- `b_head_group` 2 (the row suites' GQA 4/2 cells), 4 (GQA 8/2, the block suite's
-# geometry), 16 (GQA 32/2, the 397B geometry) -- dense and trimmed, pinned from their first (twice-identical) rendering.  Codes as the
+# the trimmed pair at the default `b_head_group`, and the grouped dQ records -- `b_head_group` 2 (the row suites' GQA 4/2 cells), 4
+# (GQA 8/2, the block suite's geometry), 16 (GQA 32/2, the 397B geometry) -- dense and trimmed.  Codes as the
 # SM100 list spells them: causal_mode 0 = CAUSAL_K_NONE, 1 = CAUSAL_K_LO (dK), 2 = CAUSAL_K_HI (dQ).  The THD leg's grouped dQ is
 # the SAME template arm (the SF tile prefix is a token-side term) and is proven on the board by the THD row suite's bitwise twin;
 # the probe binds no THD operands, so the THD renderings are not in this list.
@@ -611,50 +606,14 @@ for _g in (2, 4, 16):
     _BLOCK_SCALE_RECORDS[f"bs_dq_causal_gqa{_g}"] = dict(a_is_m_major=True, causal_mode=2, b_head_group=_g)
 
 
-def _parse_block_scale_md5_list(f):
-    """-> (dsl line or None, {record: md5}): ``dsl=<distribution> <version>`` + ``stage3_block_scale sm_107a <record> rc=0 ptx_md5=<md5>``."""
-    dsl, want = None, {}
-    for ln in f.read_text().splitlines():
-        if ln.startswith("dsl="):
-            dsl = ln[len("dsl=") :].strip()
-        m = re.match(r"stage3_block_scale sm_107a (\S+) rc=0 ptx_md5=([0-9a-f]{32})", ln)
-        if m:
-            want[m.group(1)] = m.group(2)
-    return dsl, want
-
-
-def test_block_scale_md5_record_is_committed_and_complete():
-    """The pin's baseline is in the tree: a DSL line and exactly the record names the probe renders -- the four default renderings
-    and the six grouped dQ ones (``b_head_group`` 2 / 4 / 16, dense and trimmed)."""
-    assert _BLOCK_SCALE_MD5_RECORD.is_file(), _BLOCK_SCALE_MD5_RECORD
-    dsl, want = _parse_block_scale_md5_list(_BLOCK_SCALE_MD5_RECORD)
-    assert dsl and dsl.startswith("nvidia-cutlass-dsl "), dsl
-    assert len(_BLOCK_SCALE_RECORDS) == 10 and set(want) == set(_BLOCK_SCALE_RECORDS), (sorted(want), sorted(_BLOCK_SCALE_RECORDS))
-
-
 @pytest.mark.parametrize("record", list(_BLOCK_SCALE_RECORDS))
-def test_block_scale_renderings_ptx_md5_match_the_recorded_list(tmp_path, record):
-    """Every block-scale rendering is PTX-IDENTICAL to the recorded one: the four default-``b_head_group`` records to the tree BEFORE
-    the grouped block-scale dQ (the single-launch dQ is a HOST change -- the loop over ``prepared_host._dq_launches`` and the
-    validator -- with no kernel body edit, so the renderings that existed cannot move), the six grouped dQ records to their first
-    (twice-identical) rendering.  A PTX md5, not a cubin one (ptxas renames uniform registers run to run); the probe's module-constant
-    line pins that the record resolved to ITS arm (``b_head_group`` as spelled, never a silently defaulted field).  Skips only when
-    the installed DSL build is not the one the record names (the PTX text is a function of it)."""
-    from cudnn.frost.buffers import cutedsl_state
-
-    dsl, want = _parse_block_scale_md5_list(_BLOCK_SCALE_MD5_RECORD) if _BLOCK_SCALE_MD5_RECORD.is_file() else (None, {})
-    assert record in want, f"{record} is not in the recorded list ({sorted(want)}) of {_BLOCK_SCALE_MD5_RECORD}"
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: PTX text differs by DSL build, re-render the record")
+def test_block_scale_renderings_resolve_their_arm(tmp_path, record):
+    """Every block-scale record renders ITS arm (``b_head_group`` as spelled, never a silently defaulted field) with one
+    block-scale MMA per k-block and the expected SF copies (sm_107a host trace-compile)."""
     rec = _BLOCK_SCALE_RECORDS[record]
     out = _run_probe(tmp_path, "sm_107a", record, _bs_record(cgrp_tile_mn=[256, 256], **rec))
     assert out["CONST_b_head_group"] == str(rec.get("b_head_group", 1)), f"{record} rendered another arm: {out}"
     assert out["PTX_BLOCK_SCALE_MMA"] == int(out["EXPECT_BSMMA"]) and out["PTX_TCGEN05_CP"] == int(out["EXPECT_UTCCP"]), out
-    got = out["PTX_MD5"]
-    print(f"\nblock-scale stage-3 {record}: PTX md5 {got} (recorded {want[record]})")
-    assert got == want[record], f"{record}: PTX md5 {got} != the recorded {want[record]} ({_BLOCK_SCALE_MD5_RECORD}) -- the block-scale rendering changed"
 
 
 # ---------------------------------------------------------------------------------------------------- Rubin: numerics

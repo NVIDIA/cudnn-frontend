@@ -91,7 +91,15 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
     supports_canonical_layouts = True
     supports_glu_layouts = GLU_LAYOUTS
     supports_gate_then_up_precisions = ("nvfp4",)
-    supports_gate_then_up_mma_tilers = ((128, 256),)
+    # Ordered (tile, cluster) pairs; the first entry is preferred on each architecture.
+    supports_gate_then_up_launch_configs_by_arch = {
+        (10, 0): (((256, 256), (2, 1)), ((128, 256), (1, 1))),
+        (10, 3): (((256, 256), (2, 1)), ((128, 256), (1, 1))),
+    }
+    supports_gate_then_up_archs = tuple(supports_gate_then_up_launch_configs_by_arch)
+    preferred_gate_then_up_mma_tiler_by_arch = {arch: configs[0][0] for arch, configs in supports_gate_then_up_launch_configs_by_arch.items()}
+    # Cross-architecture inventory only; admission uses the paired map above.
+    supports_gate_then_up_mma_tilers = tuple(dict.fromkeys(tile for configs in supports_gate_then_up_launch_configs_by_arch.values() for tile, _ in configs))
 
     def __init__(
         self,
@@ -380,10 +388,6 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
         )
         if self.glu_layout == "gate_then_up":
             self._value_error_if(
-                self.mma_tiler_mn != (128, 256) or self.cluster_shape_mn != (1, 1),
-                "gate_then_up RHT quant requires mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1)",
-            )
-            self._value_error_if(
                 n % 256 != 0
                 or self.act_func != "swiglu"
                 or self.b_major != "k"
@@ -422,7 +426,14 @@ class GroupedGemmGluHadamardQuantSm100(APIBase):
 
         major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
         compute_capability = major * 10 + minor
-        self._value_error_if(self.glu_layout == "gate_then_up" and compute_capability not in (100, 103), "gate_then_up RHT quant requires SM100/103")
+        if self.glu_layout == "gate_then_up":
+            supported_configs = self.supports_gate_then_up_launch_configs_by_arch.get((major, minor), ())
+            self._value_error_if(not supported_configs, "gate_then_up RHT quant requires SM100/103")
+            self._value_error_if(
+                (self.mma_tiler_mn, self.cluster_shape_mn) not in supported_configs,
+                f"gate_then_up RHT quant on SM{compute_capability} requires tile/cluster from {supported_configs}, "
+                f"got {(self.mma_tiler_mn, self.cluster_shape_mn)}",
+            )
         if not has_tcgen05(major):
             raise RuntimeError(f"GroupedGemmGluHadamardQuantSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{compute_capability}")
 
@@ -1246,5 +1257,11 @@ def grouped_gemm_glu_hadamard_quant_wrapper_sm100(
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_canonical_layouts = True
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_glu_layouts = GLU_LAYOUTS
 grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_precisions = ("nvfp4",)
-
-grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_mma_tilers = ((128, 256),)
+grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_archs = GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_archs
+grouped_gemm_glu_hadamard_quant_wrapper_sm100.preferred_gate_then_up_mma_tiler_by_arch = (
+    GroupedGemmGluHadamardQuantSm100.preferred_gate_then_up_mma_tiler_by_arch
+)
+grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_launch_configs_by_arch = (
+    GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_launch_configs_by_arch
+)
+grouped_gemm_glu_hadamard_quant_wrapper_sm100.supports_gate_then_up_mma_tilers = GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_mma_tilers

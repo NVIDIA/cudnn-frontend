@@ -100,6 +100,7 @@ from cutlass.experimental import primitives as nvvm
 from cutlass.experimental.primitives import vote_sync, VoteSync
 from cutlass.experimental.cuda import tensor_map as tmap
 from cutlass._mlir.dialects import arith
+from cutlass.base_dsl.typing import Pointer
 
 import cutlass
 from cutlass.experimental import primitives as prims
@@ -237,7 +238,6 @@ oBufferElems = CFG.TILE_M * CFG.TILE_O
 # mb_q_empty instead.
 QO_SLAB_ELEMS = max(qBufferElems, oBufferElems)
 
-qTmaTransactionBytes = qBufferElems * CFG.BPE
 kTmaTransactionBytes = kBufferElems * CFG.BPE
 vTmaTransactionBytes = vBufferElems * CFG.BPE
 
@@ -279,6 +279,11 @@ _thd_tma_offsets = _sdpa_h.thd_tma_offsets
 HEADS_PER_TILE = CFG.PACK_G if CFG.PACK_GQA else 1
 TOKENS_PER_TILE = CFG.TILE_M // HEADS_PER_TILE
 PACKED_HEADS_PER_KV = CFG.QH_PER_KH // HEADS_PER_TILE if CFG.PACK_GQA else 1
+# A packed group that does not divide TILE_M leaves dead tail rows: the Q box
+# fills LIVE_Q_ROWS, the tail is zeroed once, and no per-row store reads it.
+LIVE_Q_ROWS = TOKENS_PER_TILE * HEADS_PER_TILE
+CGA_TOKENS = CFG.TILES_Q * TOKENS_PER_TILE * CFG.CTA_MMA
+qTmaTransactionBytes = LIVE_Q_ROWS * CFG.TILE_K * CFG.BPE
 
 # === KV split === (shared mechanics; see d128_f16_multi_q/kernel.py and _common_blackwell)
 _split_h = make_split_helpers(
@@ -590,6 +595,24 @@ def _kernel(
                 mb_kv_copy.init()
             bars.mb_tmem_dealloc.init()
             bars.mb_empty_mainloop.init()
+
+    if cutlass.const_expr(LIVE_Q_ROWS < CFG.TILE_M):
+        zero4 = cutlass.Vector.from_elements(tuple(cutlass.Int32(0) for _ in range(4)), cutlass.Int32)
+        _tail_chunks = (CFG.TILE_M - LIVE_Q_ROWS) * (TMA_QK_GRANU_ELEMS * CFG.BPE // 16)
+        _n_chunks = CFG.TILES_Q * TMA_QK_ITERS * _tail_chunks
+        for it in cutlass.range_constexpr((_n_chunks + CFG.THREADS_PER_CTA - 1) // CFG.THREADS_PER_CTA):
+            chunk = cutlass.Int32(it * CFG.THREADS_PER_CTA) + tidx
+            if chunk < cutlass.Int32(_n_chunks):
+                sub = chunk // cutlass.Int32(_tail_chunks)
+                within = chunk % cutlass.Int32(_tail_chunks)
+                elem_off = (
+                    (sub // cutlass.Int32(TMA_QK_ITERS)) * cutlass.Int32(QO_SLAB_ELEMS)
+                    + (sub % cutlass.Int32(TMA_QK_ITERS)) * cutlass.Int32(CFG.TILE_M * TMA_QK_GRANU_ELEMS)
+                    + cutlass.Int32(LIVE_Q_ROWS * TMA_QK_GRANU_ELEMS)
+                    + within * cutlass.Int32(16 // CFG.BPE)
+                )
+                Pointer(sQ_raw.subview(elem_off).data_ptr(), dtype=cutlass.Int32).store(zero4, alignment=16)
+        nvvm.fence_proxy("async.shared", space="cta")
 
     nvvm.fence_mbarrier_init()
     nvvm.barrier_cta_sync()
@@ -2397,7 +2420,6 @@ def _bi_merge(acc, big_m, big_l, chunk_m, chunk_l, o_base):
     ``L = fma(l, a2, L * a1)``, ``acc = fma(O, a2, acc * a1)``. Returns ``(top, L)``."""
     top, a1, a2 = bi_arith.merge_coeffs(big_m, chunk_m)
     big_l = fp_rn.fma(chunk_l, a2, fp_rn.mul(big_l, a1))
-    a1_pair = cutlass.Vector.from_elements((a1, a1), cutlass.Float32)
     a2_pair = cutlass.Vector.from_elements((a2, a2), cutlass.Float32)
     for c in cutlass.range_constexpr(CFG.TILE_O // 16):
         o = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(o_base + cutlass.Int32(c * 16), cutlass.Float32), num=16)
@@ -2600,6 +2622,11 @@ def _correction_warp_group(
         if cutlass.const_expr(QUAD):
             q_row_id = tid_in_wg % cutlass.Int32(QUAD_ROWS)
         q_row_global = q_super_idx * cutlass.Int32(TOKENS_PER_TILE) + (q_row_id // cutlass.Int32(HEADS_PER_TILE))
+        if cutlass.const_expr(LIVE_Q_ROWS < CFG.TILE_M):
+            # A dead row's row // G names the next tile's first token: move it past every length so no store fires.
+            q_row_global = cutlass.Int32(
+                arith.select((q_row_id < cutlass.Int32(LIVE_Q_ROWS)).ir_value(), q_row_global.ir_value(), cutlass.Int32(1 << 30).ir_value())
+            )
         row_head_idx = head_idx * cutlass.Int32(HEADS_PER_TILE) + (q_row_id % cutlass.Int32(HEADS_PER_TILE))
         LN2 = cutlass.Float32(0.6931471805599453)
         total_max_nat = total_max_scaled * LN2
@@ -2981,9 +3008,8 @@ def _launch(
         l2_promotion=tmap.TensorMapL2Promotion.l2_128b,
     )
 
-    # One CTA covers TILE_M Q rows (SQ*PACK_G packed rows per packed head, QH/PACK_G packed heads).
-    rows_per_cluster = CFG.TILES_Q * CFG.TILE_M * CFG.CTA_MMA
-    q_supers = (SQ * HEADS_PER_TILE + rows_per_cluster - 1) // rows_per_cluster
+    # One CTA covers CGA_TOKENS Q tokens (TILE_M // PACK_G per packed head, QH/PACK_G packed heads).
+    q_supers = (SQ + CGA_TOKENS - 1) // CGA_TOKENS
     # KV split rides the BATCH axis: z = batch + split*B (decoded as b % B, b // B).
     if cutlass.const_expr(CFG.THD_VARLEN):
         # One setup launch builds device-side lengths/scheduling and maps.
@@ -3010,7 +3036,7 @@ def _launch(
                 thd_lens_form,
                 cutlass.Int32(B),
                 cutlass.Int32(QH // HEADS_PER_TILE),
-                cutlass.Int32(CGA_TILE_M // HEADS_PER_TILE),
+                cutlass.Int32(CGA_TOKENS),
                 n_thd_units,
                 paged=PAGED_KV,
                 rank_by_kv=SPLIT_KV > 1 and bool(CFG.BOTTOM_RIGHT) and (CFG.MASK_FLAGS & MASK_SWA) == 0,
@@ -3031,7 +3057,7 @@ def _launch(
                 cutlass.Int32(QH // HEADS_PER_TILE),
                 cutlass.Int32(B),
                 cutlass.Int64(o_tensor.stride[1]),
-                cutlass.Int32(CGA_TILE_M // HEADS_PER_TILE),
+                cutlass.Int32(CGA_TOKENS),
                 n_thd_units,
                 not PAGED_KV,  # clamp_kv: paged pools have no packed KV total to clamp to
                 SPLIT_KV,

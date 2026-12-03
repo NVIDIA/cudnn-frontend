@@ -21,6 +21,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -136,6 +137,7 @@ def test_indexer_decode_declaration_declines_old_dsl_at_check_support_not_at_con
     (Rule 7), and the kernel module stays unimported through both declines."""
     probe = """
 import sys
+from pathlib import Path
 from cudnn.frost import buffers
 buffers._DSL_STATE = (True, ("nvidia-cutlass-dsl", "4.6.2"))
 import torch
@@ -175,6 +177,7 @@ assert "cudnn.frost.tile_dsl" not in sys.modules
 def test_gnn_import_failure_has_optional_dependency_guidance():
     code = """
 import sys
+from pathlib import Path
 sys.modules["torch"] = None
 import cudnn
 try:
@@ -256,6 +259,7 @@ def test_missing_framework_retains_triton_install_hint(name):
     """Preserve the Triton extra hint alongside named framework errors."""
     probe = f"""
 import sys
+from pathlib import Path
 sys.modules["torch"] = None
 import cudnn
 try:
@@ -275,6 +279,7 @@ def test_ops_symbol_reports_install_hint_without_torch():
     probe = """
 import importlib.abc
 import sys
+from pathlib import Path
 
 class BlockTorch(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -308,6 +313,7 @@ def test_norm_symbols_report_install_hint_without_torch(module, symbol):
 import importlib
 import importlib.abc
 import sys
+from pathlib import Path
 
 class BlockTorch(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -337,6 +343,7 @@ def test_d192_f16_kernel_compile_does_not_require_torch(tmp_path):
 import importlib.abc
 import pathlib
 import sys
+from pathlib import Path
 
 class BlockTorch(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -395,10 +402,11 @@ g.validate()
 
 
 @pytest.mark.L0
-def test_classification_and_facts_pull_no_framework():
+@pytest.mark.parametrize("module", ["cudnn.sdpa.graph_analyzer", "cudnn.conv.frost.fprop_heuristics", "cudnn.conv.frost.wgrad_heuristics"])
+def test_classification_and_facts_pull_no_framework(module):
     """The manifest classifies and the analyzer describes; neither lowers."""
     _assert_absent(
-        _imported_by("import cudnn\nfrom cudnn.engines import manifest\nfrom cudnn.sdpa import graph_analyzer"),
+        _imported_by(f"import cudnn\nfrom cudnn.engines import manifest\nimport {module}"),
         "classification + facts",
     )
 
@@ -414,6 +422,100 @@ def test_support_check_pulls_no_framework(module):
     process that merely asks whether an engine applies.
     """
     _assert_absent(_imported_by(f"import cudnn\nimport {module}"), module)
+
+
+_FWD_KERNELS = Path(__file__).resolve().parents[3] / "python" / "cudnn" / "sdpa" / "fwd" / "kernels"
+_FWD_HOSTS = sorted(
+    [".".join(("cudnn.sdpa.fwd.kernels",) + p.relative_to(_FWD_KERNELS).with_suffix("").parts) for p in _FWD_KERNELS.glob("sm*/*/host.py")]
+    + ["cudnn.sdpa.fwd.kernels.sm100.d128_f16_multi_q.config", "cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant.config"]
+)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("module", _FWD_HOSTS)
+def test_kernel_host_import_pulls_no_registry_kernel_or_framework(module):
+    """A kernel folder's host/config is imported by placement and the prepared path; it must not load the engine registry, the
+    DSL, torch, or any kernel module."""
+    loaded = _imported_by(f"import {module}")
+    _assert_absent(loaded, module)
+    registry = {"cudnn.sdpa.fwd.engines", "cudnn.sdpa.fwd.api_dsl", "cudnn.sdpa.fwd.heuristics"}
+    kernels = {m for m in loaded if m.startswith("cudnn.sdpa.fwd.kernels.") and m.endswith(".kernel")}
+    assert not (registry & loaded) and not kernels, sorted((registry & loaded) | kernels)
+    arch = module.split(".")[4]
+    if arch != "sm107":  # the sm107 half hosts still derive their configuration from config_sm107
+        folder = module.rsplit(".", 1)[0]
+        shared = {
+            m
+            for m in loaded
+            if m == f"cudnn.sdpa.fwd.config_{arch}"
+            or (m.endswith((".config", ".host")) and m.startswith("cudnn.sdpa.fwd.kernels.") and not m.startswith(folder + "."))
+        }
+        assert not shared, sorted(shared)
+
+
+@pytest.mark.L0
+def test_importing_cudnn_loads_no_decode_step():
+    loaded = _imported_by("import cudnn")
+    prefixes = ("cudnn.norm", "cudnn.attention_gate", "cudnn.attention_prepare", "cudnn.row_quantize")
+    steps = sorted(m for m in loaded if "projection_decode" in m or "swiglu_decode" in m or m.startswith(prefixes))
+    assert not steps, steps
+
+
+_DECODE_DECLARATIONS = {
+    "projection": """
+import cudnn
+from cudnn.gemm import ProjectionGeometry
+k = cudnn.Fp8ProjectionDecode("cpu", ProjectionGeometry(8192, 2048))
+try:
+    k.compile(1)
+except NotImplementedError:
+    pass
+""",
+    "add_norm_quant": """
+import cudnn
+import cudnn.norm.frost.kernel.add_norm_quant_decode_config, cudnn.norm.frost.add_norm_quant_decode
+cudnn.AddNormQuantDecode("cpu", 5120, 1e-6, add=True, bf16=True, quant="nvfp4", pdl=True)
+try:
+    cudnn.AddNormQuantDecode("cpu", 5120, 1e-6, add=True, bf16=False, quant=None)
+except ValueError:
+    pass
+""",
+    "attention_gate": """
+import cudnn
+cudnn.AttentionGateQuantDecode("cpu", 2048)
+""",
+    "attention_prepare": """
+import cudnn
+import cudnn.attention_prepare.frost.kernel.prepare_decode_config, cudnn.attention_prepare.frost.prepare_decode
+from cudnn.attention_prepare import AttentionPrepareGeometry as G
+k = cudnn.AttentionPrepareDecode("cpu", G(24, 4, 256, 64), 1e-6, positions="3d", mrope_section=(11, 11, 10), page_size=64,
+                                 position_dtype="int64", slot_dtype="int64", pdl=True)
+k.launch_shape_for(3)
+try:
+    cudnn.AttentionPrepareDecode("cpu", G(24, 4, 256, 64), 1e-6, positions="1d", page_size=48, position_dtype="int64", slot_dtype="int64")
+except ValueError:
+    pass
+""",
+    "row_quantize": """
+import cudnn
+import cudnn.row_quantize.frost.kernel.row_quantize_fp4_decode_config, cudnn.row_quantize.frost.row_quantize_fp4_decode
+cudnn.RowQuantizeFp4Decode("cpu", 5120, pdl=True)
+try:
+    cudnn.RowQuantizeFp4Decode("cpu", 5120, pdl_release=True)
+except ValueError:
+    pass
+""",
+}
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("step", sorted(_DECODE_DECLARATIONS))
+def test_decode_step_declaration_and_declines_load_no_kernel(step):
+    """Declaring a decode step and running its declines must not compile or import its kernel module or the DSL."""
+    loaded = _imported_by(_DECODE_DECLARATIONS[step])
+    suffixes = ("fp8_projection_decode_e4m3", "add_norm_quant_decode_f16", "gate_quant_decode_f16", "prepare_decode_f16", "row_quantize_fp4_decode_f16")
+    kernels = sorted(m for m in loaded if m.split(".")[0] in ("cutlass", "nvidia_cutlass_dsl") or m.endswith(suffixes))
+    assert not kernels, kernels
 
 
 @pytest.mark.parametrize("name", ["ops", "experimental", "wrapper", "Graph"])
@@ -463,6 +565,7 @@ def test_nvfp4_conversion_declines_old_dsl_before_kernel_import():
     probe = """
 import importlib
 import sys
+from pathlib import Path
 from cudnn.frost import buffers
 buffers._DSL_STATE = (True, ("nvidia-cutlass-dsl", "4.6.2"))
 try:
@@ -481,6 +584,7 @@ assert "cudnn.ops._nvfp4_block_scale_kernels" not in sys.modules
 def test_torch_sdpa_import_without_jax():
     modules = _modules("""
 import sys
+from pathlib import Path
 sys.modules["jax"] = None
 sys.modules["jaxlib"] = None
 import torch

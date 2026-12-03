@@ -159,7 +159,7 @@ def quantized_graph(case, inputs, out, *, rank_three=False):
     return graph, bindings
 
 
-def build_quantized(case, dtype):
+def build_quantized(case, dtype, *, expected_workspace_bytes=None):
     inputs = case.inputs()
     a, b = inputs[:2]
     out = torch.empty((*a.shape[:-1], b.shape[-1]), device=a.device, dtype=dtype)
@@ -167,7 +167,10 @@ def build_quantized(case, dtype):
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     graph.build()
     assert graph.selected_engine.name == "batch_invariant_gemm"
-    work = torch.empty(graph.get_workspace_size(), dtype=torch.uint8, device=a.device)
+    workspace_bytes = graph.get_workspace_size()
+    if expected_workspace_bytes is not None:
+        assert workspace_bytes == expected_workspace_bytes
+    work = torch.empty(workspace_bytes, dtype=torch.uint8, device=a.device)
 
     def run():
         graph.execute(bindings, work)

@@ -1,0 +1,33 @@
+{
+  "inputs": {
+    "dO": {"dtype": "torch.float8_e5m2", "sha256": "6c1b2f34dee8bbfe471adc09dfe6f08495eafe30e8d0c21a7e30a2d9358fea1b", "shape": [3, 17, 2, 256]},
+    "descale_dO": {"dtype": "torch.float32", "sha256": "a50c4fe393bde2a458935daf4e5413dc0efab26d466fa63ef8fb2457423c3b42", "shape": [1, 1, 1, 1]},
+    "descale_dP": {"dtype": "torch.float32", "sha256": "4082763076bdaee3a85e52eb5893169d45d057397616251e0e699e6403238e66", "shape": [1, 1, 1, 1]},
+    "descale_k": {"dtype": "torch.float32", "sha256": "a50c4fe393bde2a458935daf4e5413dc0efab26d466fa63ef8fb2457423c3b42", "shape": [1, 1, 1, 1]},
+    "descale_o": {"dtype": "torch.float32", "sha256": "e696a8ec6b7f294aa56059125664931f12997987bb52fffefc209d35492adc3c", "shape": [1, 1, 1, 1]},
+    "descale_q": {"dtype": "torch.float32", "sha256": "e696a8ec6b7f294aa56059125664931f12997987bb52fffefc209d35492adc3c", "shape": [1, 1, 1, 1]},
+    "descale_s": {"dtype": "torch.float32", "sha256": "75ce1f4e6c052ea6fec089042a96928fda84ea969c99b35f6894a1819226ac5e", "shape": [1, 1, 1, 1]},
+    "descale_v": {"dtype": "torch.float32", "sha256": "a50c4fe393bde2a458935daf4e5413dc0efab26d466fa63ef8fb2457423c3b42", "shape": [1, 1, 1, 1]},
+    "k": {"dtype": "torch.float8_e5m2", "sha256": "da64a5c8528477acf127f8312012b6e5282e61ef62d556fbba4e8c7bd5636ae8", "shape": [3, 33, 1, 256]},
+    "o": {"dtype": "torch.float8_e5m2", "sha256": "bc73c3d1127bc5ecae6c6c69942cc9d0cfb577adceafa193f49b2aa6f99a266d", "shape": [3, 17, 2, 256]},
+    "q": {"dtype": "torch.float8_e5m2", "sha256": "2b5b43e9a8cce6310956c80e65f0fd4ae57049e5cc8e5200eaae3adbfe94930e", "shape": [3, 17, 2, 256]},
+    "scale_dK": {"dtype": "torch.float32", "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c", "shape": [1, 1, 1, 1]},
+    "scale_dP": {"dtype": "torch.float32", "sha256": "ad286c64373644140ff927b256b8415467b5d27645ff997010b15519d022631b", "shape": [1, 1, 1, 1]},
+    "scale_dQ": {"dtype": "torch.float32", "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c", "shape": [1, 1, 1, 1]},
+    "scale_dV": {"dtype": "torch.float32", "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c", "shape": [1, 1, 1, 1]},
+    "scale_s": {"dtype": "torch.float32", "sha256": "514970ce425bbbe11b969e5cd683f4c1b7722f7f026b45006c53a8031b2fc32e", "shape": [1, 1, 1, 1]},
+    "stats": {"dtype": "torch.float32", "sha256": "0bf26a01e4ba1e81c90bd3ad0954e9b66bf900b4f19783b345e1c171e8076b19", "shape": [3, 2, 17, 1]},
+    "v": {"dtype": "torch.float8_e5m2", "sha256": "e15b4d3e550acb143eee5db2c32dc3a59755f843aa98fbbac13db0952d1c155e", "shape": [3, 33, 1, 256]}
+  },
+  "outputs": {
+    "amax_dK": {"dtype": "torch.float32", "sha256": "aa92f31833558cec71127616da4fb751f8b1841ef5cc162d5f7aa1380e894efd", "shape": [1, 1, 1, 1]},
+    "amax_dP": {"dtype": "torch.float32", "sha256": "db96fcc44b03cb9a4511974f9b569a57361504dbf04783ebedbc097973643f49", "shape": [1, 1, 1, 1]},
+    "amax_dQ": {"dtype": "torch.float32", "sha256": "4e3706707806931f156d93e09850cedfe9d1cfaed8c536ca36a60ab8900ab62c", "shape": [1, 1, 1, 1]},
+    "amax_dV": {"dtype": "torch.float32", "sha256": "e1bd9931ea29aa57a8dd4bbeb1ad13cbba910e85c47c5c83e2034910350e1c22", "shape": [1, 1, 1, 1]},
+    "dK": {"dtype": "torch.bfloat16", "sha256": "cb0b0d3ba24cc57bfe983702e9b287f9cb4535cb975f08b14724591924db4b75", "shape": [3, 33, 1, 256]},
+    "dQ": {"dtype": "torch.bfloat16", "sha256": "c7609102b27508cb55d139691443e7f87aaee9d0eba3f727107b954537eba275", "shape": [3, 17, 2, 256]},
+    "dV": {"dtype": "torch.bfloat16", "sha256": "cfccfd249643d7d632f4703a00413a511991607c320fca9225d3b78dac8b49cb", "shape": [3, 33, 1, 256]}
+  },
+  "runtime": {"cuda": "13.0", "cuda_driver": 13040, "cudnn": 92800, "cutlass": "4.8.0", "gpu": "NVIDIA B200", "sm": [10, 0], "sm_count": 148, "torch": "2.14.1+cu130", "tvm_ffi": "0.1.14.post1"},
+  "schema": 1
+}

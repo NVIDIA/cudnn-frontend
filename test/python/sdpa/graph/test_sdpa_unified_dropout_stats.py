@@ -8,7 +8,8 @@ That combination is the training forward: the backward needs Stats, and it regen
 the dropout mask from the same seed and offset. So the forward's mask has to be the one
 any backward engine will regenerate, whichever forward engine produced O and Stats.
 cuDNN guarantees that for the unified forward from 9.28.0; on older versions the frontend
-declines the combination.
+declines the combination. "Older" is the lower of the runtime backend and the cuDNN headers
+the frontend was built against, the version the frontend's support check reads.
 
 The test therefore checks the unified forward three ways:
   * against a torch reference that applies the mask the engine dumped;
@@ -113,7 +114,7 @@ def test_sdpa_unified_dropout_with_stats(cudnn_handle, shape, dtype, right_bound
         pytest.skip("unified SDPA forward does not serve dropout on this device / cuDNN version")
 
     with_stats = _run_sdpa(cudnn_handle, q, k, v, attn_scale, right_bound, unified, generate_stats=True)
-    if cudnn.backend_version() < UNIFIED_DROPOUT_WITH_STATS_MIN_CUDNN_VER:
+    if min(cudnn.backend_version(), cudnn._pybind_module._compiled_cudnn_version) < UNIFIED_DROPOUT_WITH_STATS_MIN_CUDNN_VER:
         assert with_stats is None, "dropout with generate_stats=True on the unified forward needs cuDNN 9.28.0"
         pytest.skip("dropout with generate_stats=True on the unified forward requires cuDNN 9.28.0")
     assert with_stats is not None, "the unified SDPA forward serves dropout but declined dropout with generate_stats=True"

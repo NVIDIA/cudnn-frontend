@@ -41,8 +41,9 @@ def _fixture(thd=False, d=128, dv=128, split=1, output="bfloat16", carrier="uint
     s.template = [old.get(name) for name in s.order]
     sizes = ((d + 127) // 128 * 512,) * 2 + ((dv + 127) // 128 * 512,)
     s.quant = s.quant._replace(sf_sizes=sizes)
-    for role in prep._QUANT_ROLES[:-1]:
-        facts.pop(role, None)
+    for role in prep._QUANT_ROLES:
+        if role != "amax_o":
+            facts.pop(role, None)
     for i, (role, h, size) in enumerate(zip(("sf_q", "sf_k", "sf_v"), (s.qh, s.kh, s.kh), sizes)):
         count = (2 if i == 0 else 4) if thd else ((s.s_q_max if i == 0 else s.s_k_max) + 127) // 128
         b = 1 if thd else s.b

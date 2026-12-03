@@ -4,9 +4,6 @@
 """Configuration ownership for the isolated half multi-Q implementation."""
 
 from dataclasses import asdict
-from pathlib import Path
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -51,22 +48,6 @@ def test_multi_q_factory_rejects_other_main_implementations(dim, override):
         getattr(own, f"make_cfg_d{dim}")(own.TemplateParams(d_flavor=dim, cta_mma=1, **override))
 
 
-def test_cold_multi_q_configuration_does_not_import_registry_or_legacy_factory():
-    package_root = str(Path(cudnn.__file__).resolve().parent.parent)
-    code = "\n".join(
-        (
-            "import sys",
-            "sys.meta_path[:] = [finder for finder in sys.meta_path if 'editable' not in str(finder).lower()]",
-            f"sys.path.insert(0, {package_root!r})",
-            "import cudnn.sdpa.fwd.kernels.sm100.d128_f16_multi_q.config",
-            "assert 'cudnn.sdpa.fwd.engines' not in sys.modules",
-            "assert 'cudnn.sdpa.fwd.config_sm100' not in sys.modules",
-            "assert 'cudnn.sdpa.fwd.kernels.sm100.d128_f16_multi_q.kernel' not in sys.modules",
-        )
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
-
-
 def test_quadrant_configuration_is_independent_of_single_q_and_legacy(monkeypatch):
     from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import config as single
 
@@ -92,23 +73,6 @@ def test_quadrant_rejects_missing_cooperation_protocol(changes):
     args.update(changes)
     with pytest.raises(ValueError, match="quadrant|decode_quad"):
         quadrant.make_cfg_d64_decode(quadrant.TemplateParams(**args))
-
-
-def test_cold_quadrant_configuration_does_not_import_other_implementations():
-    package_root = str(Path(cudnn.__file__).resolve().parent.parent)
-    code = "\n".join(
-        (
-            "import sys",
-            "sys.meta_path[:] = [finder for finder in sys.meta_path if 'editable' not in str(finder).lower()]",
-            f"sys.path.insert(0, {package_root!r})",
-            "import cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant.config",
-            "assert 'cudnn.sdpa.fwd.engines' not in sys.modules",
-            "assert 'cudnn.sdpa.fwd.config_sm100' not in sys.modules",
-            "assert 'cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.config' not in sys.modules",
-            "assert 'cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant.kernel' not in sys.modules",
-        )
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
 
 
 def half_facts(**changes):
@@ -340,23 +304,6 @@ def test_fixed_multi_q_host_fills_legal_bias_defaults(dim, sk, padded, kv_mask, 
     )
     assert (k.tile_n, k.cga) == (expected_n, expected_cga)
     assert selected.implementation == "sdpa_fwd_sm100_d128_multi_q"
-
-
-@pytest.mark.parametrize("folder", ["d128_f16_multi_q", "d64_f16_quadrant"])
-def test_cold_host_import_does_not_load_registry_or_dsl(folder):
-    package_root = str(Path(cudnn.__file__).resolve().parent.parent)
-    code = "\n".join(
-        (
-            "import sys",
-            "sys.meta_path[:] = [finder for finder in sys.meta_path if 'editable' not in str(finder).lower()]",
-            f"sys.path.insert(0, {package_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm100.{folder}.host",
-            "assert 'cudnn.sdpa.fwd.engines' not in sys.modules",
-            "assert 'cudnn.sdpa.fwd.heuristics' not in sys.modules",
-            "assert 'cutlass' not in sys.modules",
-        )
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
 
 
 @pytest.mark.parametrize("dim", [32, 64, 128])
