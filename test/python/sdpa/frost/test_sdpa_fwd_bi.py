@@ -620,6 +620,28 @@ def test_explicit_chunk_split_respects_the_launch_grid(batch):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the swap-AB decode placement is SM100 / SM103")
+@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("h_q, s_q", [(6, 2), (6, 1), (10, 1), (12, 1)], ids=["g3_s2", "g3_s1", "g5_s1", "g6_s1"])
+def test_every_advertised_decode_plan_builds(d, h_q, s_q):
+    """Every plan the note advertises for a dense-Q paged decode step builds, whatever the GQA group: a group the
+    placement's 16-row tile cannot pack is offered unpacked only."""
+    if d != 128 and d not in EXTRA_DIMS + DECODE_ONLY_DIMS:
+        pytest.skip(f"head dim {d} is outside this arch's class")
+    batch, page, pages = 2, 64, 16
+    g = _graph(torch.float16)
+    q = g.tensor(dim=[batch, h_q, s_q, d], stride=[h_q * s_q * d, s_q * d, d, 1], data_type=cudnn.data_type.HALF)
+    k, v = (g.tensor(dim=[batch * pages, H_KV, page, d], stride=[H_KV * page * d, page * d, d, 1], data_type=cudnn.data_type.HALF) for _ in range(2))
+    tables = [g.tensor(dim=[batch, 1, pages, 1], stride=[pages, pages, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2)]
+    ql, kl = (g.tensor(dim=[batch, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2))
+    paging = dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=pages * page)
+    o, st = _sdpa(g, q, k, v, ql, kl, d, **paging)
+    o.set_output(True).set_dim([batch, h_q, s_q, d]).set_stride([h_q * s_q * d, s_q * d, d, 1])
+    st.set_output(True).set_dim([batch, h_q, s_q, 1]).set_stride([h_q * s_q, s_q, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    assert len(_plans(g)) > 0
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize(
     "dtype, sink_value",
     [(torch.bfloat16, None), (torch.bfloat16, 2.0), (torch.float16, 2.0)],
