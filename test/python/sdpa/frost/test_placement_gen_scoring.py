@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""benchmark/placement_gen scoring: a cell's measured default counts as FROST for forward and backward plan names."""
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+_GEN = Path(__file__).resolve().parents[4] / "benchmark" / "placement_gen" / "gen.py"
+
+
+@pytest.fixture(scope="module")
+def gen():
+    spec = importlib.util.spec_from_file_location("placement_gen_gen", _GEN)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("plan, frost", [("sdpa_fwd_sm80", True), ("sdpa_bwd_sm80", True), ("eng7", False), (None, False)])
+def test_default_plan_direction(gen, plan, frost):
+    assert gen._ran_frost(plan) is frost
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("default_plan", ["sdpa_bwd_sm80", "eng7"])
+def test_changed_cells_follow_the_default(gen, default_plan):
+    """A rule that switches the measured default is a changed cell in both directions; one that keeps it is not."""
+    x = dict(be=2.0, fr=1.0, au=1.0 if default_plan.startswith("sdpa_") else 2.0, dflt=gen._ran_frost(default_plan))
+    keep, switch = ("always", "never") if x["dflt"] else ("never", "always")
+    assert gen._changed([x], (keep, None))[1] == []
+    assert len(gen._changed([x], (switch, None))[1]) == 1
+
+
+@pytest.mark.L0
+def test_emitted_block_keeps_every_fitted_verdict(gen):
+    """An entry placement answers only through another emitted entry (verify falls back to prefill) is kept."""
+    import cudnn
+    from cudnn.sdpa import placement_table as pt
+    from cudnn.sdpa.fwd import placement
+    from cudnn.sdpa.fwd.engines import sm100_legacy_policy_spec
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    row, cells = "sdpa_fwd_prefill_sm80", []
+    for s_q, lead in ((64, True), (16, False)):
+        for s_kv in (2048, 2049):
+            facts = dict(b=4, h_q=32, h_kv=8, s_q=s_q, s_kv=s_kv, d_qk=128, d_v=128, dtype=cudnn.data_type.BFLOAT16, causal=False, bottom_right=False)
+            facts.update(window_left=None, has_sink=False, has_paged_kv=False, page_size=0, padded=False, thd=False, max_total_seq_len_q=None)
+            cells.append((SdpaGraphFacts(**facts, device_cc=(8, 0), device_sm_count=108, has_bias=False, has_dropout=False, right_band_widening=False), lead))
+    block = {pt.class_key(row, f): pt.Entry("always" if lead else "never", None, "synthetic") for f, lead in cells}
+    drop = gen._drop_restating(row, "synthetic", block, cells)
+    saved = dict(pt.TABLE)
+    pt.TABLE.update({k: e for k, e in block.items() if k not in drop})
+    try:
+        assert all((placement.place(sm100_legacy_policy_spec(row), f) == placement.LEAD) == lead for f, lead in cells)
+    finally:
+        pt.TABLE.clear()
+        pt.TABLE.update(saved)

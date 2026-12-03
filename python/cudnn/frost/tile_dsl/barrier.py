@@ -88,6 +88,26 @@ def wait(mb, phase, spin: cutlass.Constexpr[bool] = False):
             pass
 
 
+@cute.jit
+def wait_cluster_acquire(mb, phase):
+    """:func:`wait` (the hint-less spin form) with a CLUSTER-scope acquire: ``mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64``.
+
+    For a barrier whose phase is completed by a PEER CTA's ``st.async ... mbarrier::complete_tx::bytes`` (or any cross-CTA DSMEM write
+    that completes tx bytes): PTX gives the complete-tx operation release semantics at CLUSTER scope, and a ``.acquire.cta`` wait does
+    not include the remote CTA's thread in its synchronizes-with relation, so this CTA's generic ``ld.shared`` of the shipped bytes is
+    formally ordered only by the cluster-scope acquire.  The GDN decode pair (``gdn_decode_fused_f16.py``, ``mb_norm``) runs the
+    ``.acquire.cta`` form bitwise in production, so this closes a formal gap, not an observed one; the shared-expert decode pair's
+    ``mb_kred`` (``moe/frost/kernel/shared_expert_decode_f16.py``) is the first caller.  One-time end-of-kernel waits only: a
+    cluster-scope acquire on a per-iteration path is a per-wait drain (``frost-tile-dsl.md`` section 3).  Same spin shape and labels as
+    :func:`wait` (``spin=True``); no ``predicate=`` (branch around it instead, see :func:`arrive_expect_tx`)."""
+    nvvm.inline_ptx(
+        "{\n\t.reg .pred P1;\n\tLAB_WAIT:\n\t"
+        "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 P1, [{$r0}], {$r1};\n\t"
+        "@P1 bra.uni DONE;\n\tbra.uni LAB_WAIT;\n\tDONE:\n\t}",
+        read_only_args=[mb, cutlass.Int32(phase)],
+    )
+
+
 # wait_poll shape: POLL_TIGHT_ITERS back-to-back test_wait's (~1 us), then a plain TIMER ``nanosleep.u32 POLL_SLEEP_NS``
 # between tests.  The sleep is the timer form (SASS NANOSLEEP), NOT the event-sleep of a parked try_wait (NANOSLEEP.SYNCS) --
 # the warp still never hands itself to the barrier unit.  MEASURED (d512 2x2 backward, B200 2026-10-01): a TIGHT test_wait
@@ -145,6 +165,27 @@ def wait_poll(mb, phase, tight_iters: cutlass.Constexpr[int] = POLL_TIGHT_ITERS,
     loop (its MMA / TMA-LDG waits are short) and keeps 32 / 128.  The timer sleep is SASS NANOSLEEP, never the event-sleep
     NANOSLEEP.SYNCS, so the warp still never parks on the barrier."""
     nvvm.inline_ptx(poll_ptx(tight_iters, sleep_ns), read_only_args=[mb, cutlass.Int32(phase)])
+
+
+def sleep_ptx(units: int) -> str:
+    """The inline-PTX body of :func:`timer_sleep` -- plain Python so a host test can pin the rendering: ``units`` plain TIMER
+    sleeps of one microsecond each, counted in a PTX register (a loop neither compiler can fold)."""
+    units = int(units)
+    if units < 1:
+        raise ValueError(f"timer_sleep: units must be >= 1, got {units}")
+    return "{\n\t.reg .pred P1;\n\t.reg .u32 n;\n\tmov.u32 n, 0;\n\tLAB_SLEEP:\n\tnanosleep.u32 1000;\n\tadd.u32 n, n, 1;\n\t" + (
+        f"setp.lt.u32 P1, n, {units};\n\t@P1 bra LAB_SLEEP;\n\t}}"
+    )
+
+
+@cute.jit
+def timer_sleep(units: cutlass.Constexpr[int]):
+    """Every calling lane sleeps about ``units`` microseconds: ``units`` x ``nanosleep.u32 1000`` (SASS NANOSLEEP, the plain timer
+    form; each sleep lasts between 0 and twice its argument and at most 1 ms, so the total is approximate).  A DELAY FOR
+    STRESS PROBES ONLY -- a role held back in a producer's gap shows whether an order rests on a barrier or on timing: a
+    bounded wait only slows down, an unordered hand-over returns wrong bytes or hangs.  It orders nothing and no served
+    path may call it.  Block-scoped labels: the fixed names are legal at every instantiation."""
+    inline_ptx(sleep_ptx(units), write_only_types=[], read_only_args=[])
 
 
 @cute.jit
@@ -214,10 +255,49 @@ def launch_dependent_grids():
 
 
 @cute.jit
-def mbar_arrive_on_peer(mb, peer_cta_id, pred=None):
+def mbar_arrive_on_peer(mb, peer_cta_id, pred=None, release_cta: cutlass.Constexpr[bool] = False):
+    """One arrive per calling lane on the PEER CTA's copy of ``mb`` (``mapa``; nothing here elects -- the caller counts lanes).
+
+    ``release_cta=False`` (the default; every call site that predates this kwarg compiles to the same cubin as before it existed):
+    ``mbarrier.arrive.relaxed.cluster`` -- RIGHT for a COUNT-ONLY credit whose data an async proxy already ordered (a ``tcgen05_st``
+    completed by ``tcgen05_wait(STORE)``, a TMA ``complete_tx``, a TMA store drained by ``tma_store_wait``) and for a one-shot
+    notification (``mb_tmem_dealloc``).  The default is what those callers COMPILED TO, not a statement that each of them is such a
+    credit: the d512 forwards' per-iteration cross-sub-group ``mb_alpha_xfer_empty`` credit follows the thread's own generic
+    ``alpha_addr.load()`` of the slot it frees and still takes the default -- a read-then-credit shape that is an OPEN family audit,
+    not a verified exemption (the d512 backward's ``mb_s_xfer_empty`` credit is not one: a named barrier performs the four warps' reads
+    before the elected arrive).  Static detector for any caller: name the last generic load of the stage before the arrive; if there
+    is one and nothing between them performs it (a ``bar.sync`` of every reading warp counts, a relaxed arrive does not), the site
+    belongs to the ``release_cta=True`` case below.
+
+    ``release_cta=True``: ``mbarrier.arrive.release.cta.shared::cluster`` -- for a READ-then-credit across CTAs: the credit that
+    lets the PEER refill a stage THIS thread has just read with generic loads (the multicast bias ring's ``_empty``: the peer's next
+    ``.multicast::cluster`` load overwrites that very stage in this CTA's SMEM).  A relaxed arrive does not order the issuing
+    thread's prior ``ld.shared`` before the credit becomes visible, so ptxas may hoist it above an independent load and the refill
+    lands under the read -- the same shape as the ``tcgen05_wait(LOAD)`` arrive-between-loads incident.  The CTA-scope release
+    is the scheduler credit's form (``scheduler.read_tile_id_arrive``: "a relaxed arrive would let the refill race a
+    still-in-flight decode") and CUTLASS's ``consumer_release``; on sm_107a the flip changes NO SASS text and costs nothing: the
+    relaxed and the release form lower to the same ``USYNCS.ARRIVE.TRANS64.RED.*`` instruction whose suffix is the LOWERING SHAPE,
+    not the memory order -- ``.RED.A1T0`` for the predicated inline-PTX credit (the multicast bias ring's four ring credits are the
+    same ``USYNCS.ARRIVE.TRANS64.RED.A1T0`` at the same positions before and after the flip, 3640 instructions identical, 16 cubin
+    bytes = the arrive's ordering bits), ``.RED.ACT0`` for the unpredicated DSL arrive (:func:`arrive_on_leader_release` and the
+    unpredicated arm here; a local arrive is the non-``RED`` ``USYNCS.ARRIVE.TRANS64.ACT0``) -- with no ``CGAERRBAR`` /
+    ``MEMBAR.ALL.GPU`` on either form; every mnemonic is pinned and printed by ``test_tile_dsl_release_arrive.py``.  Never
+    ``.release.cluster`` (a GPU-scope drain per arrive).  The predicated arms are inline PTX with one REGISTER operand (the
+    ``inline_ptx(predicate=)`` hazard needs an immediate operand, which these templates do not have).  Both ``release_cta=True`` arms are
+    pinned by ``test_tile_dsl_release_arrive.py`` (forms ``peer_release`` / ``peer_release_pred``: the PTX form, the SASS no-drain pins, a
+    2-CTA publish-then-read on Rubin); the unpredicated arm has no kernel caller yet -- the pin is what keeps it from rotting unseen."""
     peer_mb = nvvm.mapa(mb, peer_cta_id)
     if cutlass.const_expr(pred is None):
-        nvvm.mbarrier_arrive(peer_mb, scope=nvvm.MemScope.CLUSTER, relaxed=True)
+        if cutlass.const_expr(release_cta):
+            nvvm.mbarrier_arrive(peer_mb, scope=nvvm.MemScope.CTA, relaxed=False)
+        else:
+            nvvm.mbarrier_arrive(peer_mb, scope=nvvm.MemScope.CLUSTER, relaxed=True)
+    elif cutlass.const_expr(release_cta):
+        nvvm.inline_ptx(
+            "mbarrier.arrive.release.cta.shared::cluster.b64 _, [{$r0}];",
+            read_only_args=[peer_mb.ir_value()],
+            predicate=pred,
+        )
     else:
         nvvm.inline_ptx(
             "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [{$r0}];",
@@ -265,7 +345,7 @@ def arrive_on_leader_release(mb, leader_cta_id, cta_group: int):
     SASS (``USYNCS.ARRIVE.TRANS64.RED.ACT0``), so this form is FREE, and the ordering instruction on the path is the
     caller's ``fence_proxy`` (``MEMBAR.ALL.CTA`` + ``FENCE.VIEW.ASYNC.S``) -- keep the fence; 0 stale reads without it is
     margin on that shape, not a licence (PTX memory model).  First consumer:
-    ``sdpa/bwd/kernels/sm107/bprop_d256_mxfp8.py`` (``mb_p_ready``).  Lane ledger: same as :func:`arrive_on_leader` (one
+    ``sdpa/bwd/kernels/sm107/d256_mxfp8/kernel.py`` (``mb_p_ready``).  Lane ledger: same as :func:`arrive_on_leader` (one
     arrive per calling lane -- nothing here elects)."""
     if cutlass.const_expr(cta_group == 1):
         nvvm.mbarrier_arrive(mb)
@@ -421,5 +501,22 @@ class MBarrier:
                 )
             arrive_on_leader(self.smem_ptr, leader_cta_id, cta_group)
 
-    def arrive_on_peer(self, peer_cta_id, pred=None):
-        mbar_arrive_on_peer(self.smem_ptr, peer_cta_id, pred=pred)
+    def arrive_on_peer(self, peer_cta_id, pred=None, release_cta: bool = False):
+        # release_cta=True = the .release.cta cluster arrive of a READ-then-credit across CTAs (see mbar_arrive_on_peer); appended, default off.
+        mbar_arrive_on_peer(self.smem_ptr, peer_cta_id, pred=pred, release_cta=release_cta)
+
+
+@cute.jit
+def named_barrier_sync_unaligned(barrier_id: cutlass.Constexpr[int], thread_count: cutlass.Constexpr[int]):
+    """``barrier.sync id, n`` WITHOUT the aligned-CTA promise: the named barrier of a warp-role SUBSET.
+
+    ``bar.sync`` -- what :func:`named_barrier_fence` emits and what the DSL's named-barrier helpers lower to by default -- is
+    ``barrier.sync.aligned``: it promises that EVERY thread of the CTA executes the same barrier instruction, even with an
+    explicit participant count.  A barrier reached only from a warp-role branch (the producer, MMA, epilogue or reduction
+    warps of a warp-specialized kernel) breaks that promise and is undefined; this is its form (the DSL's own unaligned
+    barrier op).  ``thread_count`` is the number of participating threads -- a positive multiple of 32, the same at every use
+    of ``barrier_id`` -- and ``barrier_id`` one of the CTA's sixteen slots, kept disjoint from the kernel's other named
+    barriers.  Like any barrier it synchronizes the participants and orders their memory accesses; it is not a scheduling
+    fence (:func:`named_barrier_fence`) and it elects nobody.  Numerics tests pass with either form: pin ``barrier.sync`` in
+    the kernel's rendering test and run the kernel under the sanitizer's synchronization check."""
+    nvvm.barrier_cta_sync(barrier_id, thread_count=thread_count)

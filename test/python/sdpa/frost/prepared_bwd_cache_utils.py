@@ -11,6 +11,31 @@ import sys
 import cudnn
 
 
+def run_artifact_child(child, args, *, env, cwd, timeout=300):
+    """Keep the child's stack and captured output when a cold-process check times out."""
+    # The parent watchdog otherwise shows only subprocess.communicate(), hiding
+    # whether the child is importing, compiling, executing or checking numerics.
+    preamble = f"import faulthandler\nfaulthandler.dump_traceback_later({timeout * 0.9!r})\n"
+    try:
+        return subprocess.run(
+            [sys.executable, "-u", "-c", preamble + child, *args],
+            env=env,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        # TimeoutExpired carries bytes even with text=True; retain both streams.
+        def text(value):
+            return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
+
+        raise AssertionError(
+            f"Artifact child timed out after {timeout}s; args={args!r}\n"
+            f"--- child stdout ---\n{text(exc.stdout)}\n--- child stderr / stack ---\n{text(exc.stderr)}"
+        ) from None
+
+
 def check_backward_artifact_reload(arch, route, dtype, cache_dir):
     child = r"""
 import json, sys
@@ -22,11 +47,16 @@ from cudnn.frost import compiled_cache
 tests, package, arch, route, dtype, reload = sys.argv[1:]
 assert Path(cudnn.__file__).resolve() == Path(package).resolve(), cudnn.__file__
 sys.path[:0] = [tests, str(Path(tests).parents[1])]
-if route.endswith("_2x2"):
-    # The SM100 d512 chain's 2x2 stage-2 twin: a module constant read when the plan compiles, flipped before anything builds.
+if arch == "sm100":
     from cudnn.sdpa.bwd import api_dsl
-    api_dsl.STAGE2_2X2 = True
-    route = route[: -len("_2x2")]
+    import test_sdpa_bwd_dsl_sm100 as dense_helper
+    import test_sdpa_bwd_thd_sm100 as thd_helper
+    twin = route.endswith("_2x2")
+    owner = "sdpa_bwd_sm100_d512_2x2" if twin else "sdpa_bwd_sm100_d512_role_split"
+    dense_helper._ENGINE = thd_helper._ENGINE = owner
+    api_dsl.STAGE2_2X2 = not twin
+    if twin:
+        route = route[: -len("_2x2")]
 if reload == "1":
     def forbidden(*a, **kw):
         raise AssertionError("prepared backward plan invoked JIT in the second process")
@@ -49,7 +79,7 @@ if arch == "sm120" and route.startswith("aux_"):
         return original(g, *args, **kwargs)
     with patch.object(cudnn.pygraph, "execute", record):
         grads = helper._run_bwd_graph(q, k, v, o, do, stats, scale=d**-0.5, is_causal=True, bias_gpu=bias, dbias_gpu=dbias, sink_gpu=sink)
-    assert grads[-1] == "sdpa_bwd_sm120"
+    assert grads[-1] == "sdpa_bwd_sm120_f16_fused"
     g, (vp, ws) = calls[-1]
     outputs = [*grads[:4], dbias]
     expected = [dq, dk, dv, aux.dsink, aux.dbias]
@@ -136,13 +166,11 @@ print(json.dumps(compiled_cache.stats()))
     env.pop("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", None)
     results = []
     for reload in (0, 1):
-        result = subprocess.run(
-            [sys.executable, "-c", child, str(Path(__file__).parent), cudnn.__file__, arch, route, dtype, str(reload)],
+        result = run_artifact_child(
+            child,
+            [str(Path(__file__).parent), cudnn.__file__, arch, route, dtype, str(reload)],
             env=env,
             cwd=cache_dir,
-            capture_output=True,
-            text=True,
-            timeout=300,
         )
         assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-5000:]
         results.append(json.loads(result.stdout.strip().splitlines()[-1]))

@@ -10,14 +10,16 @@ This module contains:
 - CPU-side reference and validation utilities
 - Kernel configuration and validation functions
 - Kernel helper functions that don't depend on kernel instance state
+- Streaming signal schedulers: the signal pointer, the signal workspace byte map and its reset
 """
 
 from __future__ import annotations
 
-from typing import Type, Tuple, Union
+from typing import Dict, Optional, Type, Tuple, Union
 
 import cutlass
 import cutlass.cute as cute
+from cudnn._cutlass_helpers.warp_reduce import target_needs_shuffle_amax, warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum
 import cutlass.cute.testing as testing
 from cutlass.cute.nvgpu import cpasync, tcgen05
@@ -634,6 +636,24 @@ def is_valid_layouts(
     return is_valid
 
 
+def is_valid_dynamic_sched_cluster_shape(use_2cta_instrs: bool, cluster_shape_mn: Tuple[int, int]) -> bool:
+    """Cluster shapes the dynamic claim path can exit safely from on SM100: (2, 1) with 2-CTA MMA, or (1, 1).
+
+    Each non-leader CTA releases the broadcast slot with a remote arrive into the leader's shared memory; only the
+    2-CTA TMEM dealloc handshake (or having no peer) keeps the leader resident until that arrive lands.
+    """
+    return tuple(cluster_shape_mn) == ((2, 1) if use_2cta_instrs else (1, 1))
+
+
+def check_dynamic_sched_cluster_shape(use_2cta_instrs: bool, cluster_shape_mn: Tuple[int, int]) -> None:
+    """Raise unless ``is_valid_dynamic_sched_cluster_shape``; the streaming signal schedulers call it."""
+    if not is_valid_dynamic_sched_cluster_shape(use_2cta_instrs, cluster_shape_mn):
+        raise ValueError(
+            f"dynamic tile scheduler: cluster {tuple(cluster_shape_mn)} with {2 if use_2cta_instrs else 1}-CTA MMA could exit "
+            "while a peer CTA still arrives on the leader's shared memory; supported: (2, 1) with 2-CTA MMA, (1, 1) with 1-CTA MMA"
+        )
+
+
 def is_valid_mma_tiler_and_cluster_shape(
     use_2cta_instrs: bool,
     mma_tiler_mn: Tuple[int, int],
@@ -916,16 +936,19 @@ def compute_stages(
     generate_sfd: bool,
     num_epilog_warps: int = 4,
     bias_dtype=None,
+    num_c_stage: Optional[int] = None,
 ) -> Tuple[int, int, int, int, int, int]:
     """Compute the number of pipeline stages for A/B/D operands based on heuristics.
 
     :param num_epilog_warps: Number of epilogue warps (default 4, may differ for DGLU).
     :param bias_dtype: Bias element type (e.g. cutlass.BFloat16) when bias enabled, None otherwise.
+    :param num_c_stage: C stages (None: 2 with ``generate_sfd``, else 1); the smem freed goes to A/B stages.
     :return: (num_acc_stage, num_ab_stage, num_c_stage, num_d_stage, num_tile_stage, num_bias_stage)
     """
     num_acc_stage = 1 if mma_tiler_mnk[1] == 256 else 2
 
-    num_c_stage = 2 if generate_sfd else 1
+    if num_c_stage is None:
+        num_c_stage = 2 if generate_sfd else 1
     num_d_stage = 2 if generate_sfd else 1
 
     num_tile_stage = 2
@@ -1032,10 +1055,13 @@ def compute_stages_wgrad(
     sf_vec_size: int,
     num_smem_capacity: int,
     occupancy: int,
+    num_c_stage: int = 2,
 ) -> Tuple[int, int, int]:
-    """Compute pipeline stages for the grouped GEMM wgrad kernel."""
+    """Compute pipeline stages for the grouped GEMM wgrad kernel.
+
+    ``num_c_stage`` output (TMA reduce) stages are reserved first; the rest of shared memory goes to A/B stages.
+    """
     num_acc_stage = 2
-    num_c_stage = 2
     num_tile_stage = 2
 
     a_smem_layout_stage_one = sm100_utils.make_smem_layout_a(tiled_mma, mma_tiler_mnk, a_dtype, 1)
@@ -1130,21 +1156,8 @@ def get_tma_atom_kind(atom_sm_cnt: cutlass.Int32, mcast: cutlass.Boolean) -> Uni
 
 
 def _target_needs_shuffle_amax():
-    from cutlass.cutlass_dsl import CuTeDSL
-
-    arch = CuTeDSL._get_dsl().get_arch_enum()
-    return (int(arch.major), int(arch.minor)) == (11, 0)
-
-
-@cute.jit
-def warp_amax_with_nan(value):
-    # SM110 cannot assemble redux.f32. Keep the original path on other targets.
-    if cutlass.const_expr(_target_needs_shuffle_amax()):
-        for shift in cutlass.range_constexpr(5):
-            value = cute.arch.fmax(value, cute.arch.shuffle_sync_bfly(value, offset=1 << shift), nan=True)
-    else:
-        value = cute.arch.warp_redux_sync(value=value, kind="fmax", mask_and_clamp=0xFFFFFFFF, nan=True)
-    return value
+    """Preserve the grouped helper's original target-predicate entry point."""
+    return target_needs_shuffle_amax()
 
 
 @cute.jit
@@ -1234,10 +1247,10 @@ def quant_sfd_col(
     fp32_max = cutlass.Float32(3.40282346638528859812e38)
     tidx, _, _ = cute.arch.thread_idx()
     for vi in cutlass.range_constexpr(0, acc_frg.shape[0], 4):
-        max_value0 = cutlass.Float32(cute.arch.warp_redux_sync(value=acc_frg[vi, 0], kind="fmax", mask_and_clamp=0xFFFFFFFF, nan=True))
-        max_value1 = cutlass.Float32(cute.arch.warp_redux_sync(value=acc_frg[vi + 1, 0], kind="fmax", mask_and_clamp=0xFFFFFFFF, nan=True))
-        max_value2 = cutlass.Float32(cute.arch.warp_redux_sync(value=acc_frg[vi + 2, 0], kind="fmax", mask_and_clamp=0xFFFFFFFF, nan=True))
-        max_value3 = cutlass.Float32(cute.arch.warp_redux_sync(value=acc_frg[vi + 3, 0], kind="fmax", mask_and_clamp=0xFFFFFFFF, nan=True))
+        max_value0 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi, 0]))
+        max_value1 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi + 1, 0]))
+        max_value2 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi + 2, 0]))
+        max_value3 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi + 3, 0]))
 
         scale = rcp_limit * norm_const
         max_value0, max_value1 = cute.arch.mul_packed_f32x2((max_value0, max_value1), (scale, scale), rnd="rn", ftz=False)
@@ -1334,3 +1347,75 @@ def epilog_gmem_copy_and_partition(
         gD_for_tma_partition,
     )
     return tma_atom_d, bSG_sD, bSG_gD
+
+
+# ---------------------------------------------------------------------------
+# Streaming signal schedulers: device-side signal pointer, host-side workspace byte map and reset
+# ---------------------------------------------------------------------------
+
+#: Bytes from the claim counter to ``signal[]``.  ``streaming_signal_workspace_offsets`` is the host's
+#: view of the same map.
+STREAMING_SIGNAL_OFFSET = 4
+
+
+@dsl_user_op
+def streaming_signal_ptr(counter_ptr, *, loc=None, ip=None):
+    """Base of ``signal[]`` as an ``Int32`` pointer (``+ t`` advances ``4 * t`` bytes), derived
+    from the claim counter's pointer so the scheduler serializes no second one."""
+    return cute.make_ptr(
+        Int32,
+        counter_ptr.toint() + STREAMING_SIGNAL_OFFSET,
+        AddressSpace.gmem,
+        assumed_align=4,
+    )
+
+
+# ---- The signal workspace byte map: the producer's and this consumer's contract ----
+
+
+def streaming_scheduler_state_offset(streaming_signal_capacity: int) -> int:
+    """Bytes from the claim counter to the scheduler state: past ``signal[]``, rounded up to 128 so the producer-written
+    flags and the scheduler's own words share no 128-byte line."""
+    return -(-(STREAMING_SIGNAL_OFFSET + 4 * streaming_signal_capacity) // 128) * 128
+
+
+def streaming_signal_workspace_offsets(kernel) -> Dict[str, int]:
+    """Byte offsets ``counter``/``signal``/``state`` plus ``streaming_signal_capacity`` and ``total_bytes``,
+    for one signal-scheduler kernel INSTANCE."""
+    desc_workspace_bytes = kernel.get_desc_workspace_bytes()
+    capacity = kernel.streaming_signal_capacity
+    # The state holds 2 words per expert, assigned_claim_count and a 3-word record per M-tile: a kernel that sized
+    # it otherwise overruns the workspace, and the scheduler hangs or faults.
+    state_bytes = kernel.get_workspace_bytes() - (desc_workspace_bytes + streaming_scheduler_state_offset(capacity))
+    assert state_bytes >= 4 * (
+        2 * kernel.expert_cnt + 1 + 3 * capacity
+    ), f"state of {state_bytes} bytes: {kernel.expert_cnt} experts, capacity {capacity} do not fit"
+    return {
+        # The claim counter is the stock dynamic scheduler's own counter word.
+        "counter": desc_workspace_bytes,
+        # One ready flag per tile: signal[t] is t once tile t is complete.  streaming_signal_ptr()
+        # names this same address on the device.
+        "signal": desc_workspace_bytes + STREAMING_SIGNAL_OFFSET,
+        "state": desc_workspace_bytes + streaming_scheduler_state_offset(capacity),
+        "streaming_signal_capacity": capacity,
+        "total_bytes": kernel.get_workspace_bytes(),
+    }
+
+
+def reset_streaming_signal_workspace(workspace, kernel, all_complete: bool = False) -> None:
+    """Make ``workspace`` ready for one launch: claim counter and scheduler state 0, ``signal[]``
+    -1, or ``signal[t] = t`` with ``all_complete`` (every tile ready, as with no producer)."""
+    import torch
+
+    offsets = streaming_signal_workspace_offsets(kernel)
+    # A view of the byte buffer: the offsets are 4-byte aligned because get_desc_workspace_bytes() is.
+    int32_words = workspace.view(torch.int32)
+    counter_word, signal_word = offsets["counter"] // 4, offsets["signal"] // 4
+    int32_words[counter_word : counter_word + 1].fill_(0)
+    int32_words[offsets["state"] // 4 : offsets["total_bytes"] // 4].fill_(0)
+    signal = int32_words[signal_word : signal_word + offsets["streaming_signal_capacity"]]
+    # Never zero-fill signal[]: any value >= 0 reads as complete.
+    if all_complete:
+        signal.copy_(torch.arange(signal.numel(), dtype=torch.int32, device=workspace.device))
+    else:
+        signal.fill_(-1)

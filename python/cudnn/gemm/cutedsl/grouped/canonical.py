@@ -26,6 +26,7 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 
+import cutlass
 import cutlass.cute as cute
 
 # Host side: classify sample tensors and derive the kernel-facing views for the descriptors.
@@ -229,9 +230,38 @@ def kernel_facing_wgrad_sf(tensor, rows, tokens, sf_vec_size):
     return cute.make_tensor(tensor.iterator, cute.make_layout(((rows + 127) // 128 * 128, cols), stride=(cols, 1)))
 
 
+def kernel_facing_fp4(tensor):
+    """Packed FP4 carried as uint8 -> 4-bit elements with twice the innermost extent; other element types pass through.
+
+    The JAX bridge presents uint8 arrays as Int8.
+    """
+    if tensor is None or tensor.element_type not in (cutlass.Uint8, cutlass.Int8):
+        return tensor
+    return cute.make_tensor(cute.recast_ptr(tensor.iterator, dtype=cutlass.Float4E2M1FN), cute.recast_layout(4, 8, tensor.layout))
+
+
 def kernel_facing_prob(tensor):
     """Canonical (m,) -> (m, 1, 1); rank 3 passes through."""
     if tensor is None or cute.rank(tensor) != 1:
         return tensor
     m = tensor.shape[0]
     return cute.make_tensor(tensor.iterator, cute.make_layout((m, 1, 1), stride=(1, m, m)))
+
+
+def kernel_facing_rowwise_sf(tensor, rows, cols, sf_vec_size):
+    """Dense physical SF buffer -> the six-dimensional MMA store view at trace time.
+
+    ``make_flat_sf_fake`` gives dense buffers dynamic strides at every rank;
+    legacy six-dimensional fakes have a static first stride and pass through.
+    This changes only the view, preserving the packed scale byte ordering.
+    """
+    if tensor is None:
+        return tensor
+    if cute.rank(tensor) == 6 and cute.is_static(tensor.stride[0]):
+        return tensor
+    rest_m = (rows + 127) // 128
+    rest_k = (cols + 4 * sf_vec_size - 1) // (4 * sf_vec_size)
+    return cute.make_tensor(
+        tensor.iterator,
+        cute.make_layout((32, 4, rest_m, 4, rest_k, 1), stride=(16, 4, 512 * rest_k, 1, 512, 512 * rest_k * rest_m)),
+    )

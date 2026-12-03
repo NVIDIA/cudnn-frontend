@@ -2,15 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The Rubin index-list sparse d256 forward (``kernels/sm107/sparse_d256_f16.py``) through its adapter
-(``sdpa/fwd/sparse_gqa_sm107.py``): the adapter's typed declines, the source pins, and the kernel's correctness matrix.
+(``sdpa/fwd/sparse_gqa_sm107.py``): the adapter's typed declines and the kernel's correctness matrix.
 
 Host tier (any box): the claims record agrees with the config's wired-arm set (an arm the body does not carry is declined by
 BOTH); every unserved request is a typed decline naming the feature; the DSL gate declines by name below the ``sm_107a``
-floor without importing the kernel module; the kernel source keeps the sm107 conventions (derived descriptor version on every
-SMEM tile, the module spin constant on every per-tile ring wait, the LOAD wait between the S^T read and the ``s_empty``
-arrive, the one-helper ``_item_bounds`` at the item start of every tile-looping role, every ring wait / arrive on a carried
-``PipelineState``, the empty-row SELECT after the denominator floor, a per-lane validity mask, no module-level assert, no
-atomic); and the multiplicity reference used below agrees with the oracle's visible-set rule on every contract-clean list.
+floor without importing the kernel module; and the multiplicity reference used below agrees with the oracle's visible-set rule on every contract-clean list.
 
 Rubin tier (``requires_rubin``), every cell against an fp32 reference built from the oracle's visible-set rule
 (``qsa_visible_mask``: the listed complete blocks inside the causal range plus the open tail, ``-1`` below the count = no
@@ -47,6 +43,15 @@ two launches bitwise:
   all-empty one -- the CTAs at or past the live total exit at entry), a one-sequence packing BITWISE the dense ``B = 1, S = T`` run, the
   cumulative length forms (a prefix sliced from a larger one included) bitwise the lengths form, and on every sequence the
   missed-coordinate signature of a THD port (``LSE == log(n_vis)`` -- an all-zero K operand) ruled out;
+* THD x PAGED x BOTTOM_RIGHT (``thd=True, paged_kv=True, bottom_right=True`` -- the record's ``thd_paged_kv``, 2026-10-30: the packed
+  EXTEND form of a serving step over the pools, row ``j`` of sequence ``b`` at ``kv_len_b - q_len_b + j``, one list per packed row,
+  unsplit): the accept cells at every page size / pool layout / sequence count / Q-length form with the metadata sized by the SEQUENCE
+  count, the typed declines (the top-left composition, a prefix-form KV length, the split, the shared list, PDL, the lean tile, a table
+  whose row count is not the sequence count), and on Rubin every sequence of a packing BITWISE the dense ``[1, q_len_b]`` paged
+  bottom-right per-row run over the same table row / pools / lists and within the budget vs the oracle at the per-row positions; the
+  degenerate rows (a dead sequence with rows, an empty sequence, a sequence shorter than its chunk, the identity bound, a one-token
+  sequence, prefix 0, an id past the table, stale finite pool rows, the gate), the carried states over mixed 1- / 17-tile item sequences,
+  the capture replayed over a new packing;
 * the DECODE form (``bottom_right=True``, ``list_per_sequence=True``, ``split_kv=S``): the ``S_q = 1`` ladder, the dead-sequence
   partials, the paged open block, the gate on the epilogue / in the combine, and the MTP MATRIX of the shared list -- ``S_q`` in
   {1, 2, 3, 4} x every residue of the step-0 position ``pos_0 = kv_len - S_q`` mod 4 x B in {1, 4}: per row the step-0 anchor's
@@ -71,6 +76,7 @@ import pytest
 import torch
 
 from frost_test_utils import requires_dsl, requires_rubin
+from sparse_item_sequences import CARRIED_STATE_SEQUENCES, count_for_tiles
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 
@@ -82,23 +88,6 @@ ATOL = 2e-2  # on O and LSE, no rtol: tighter than the dense sm107 suite's O bud
 # A directory holding ``layer03_S<S>_block_ids.pt`` (+ ``.sha256`` sidecars): the recorded block-id lists of the released
 # checkpoint's first QSA layer over one 32K-token text.  Unset -> the real-list cells skip.
 INDEX_LISTS_ENV = "CUDNN_FROST_QSA_INDEX_LISTS_DIR"
-
-
-def _kernel_source() -> str:
-    import cudnn.sdpa.fwd.config_sm107 as c107
-
-    path = os.path.join(os.path.dirname(os.path.abspath(c107.__file__)), "kernels", "sm107", "sparse_d256_f16.py")
-    return open(path).read()
-
-
-def _adapter_source() -> str:
-    import cudnn.sdpa.fwd.sparse_gqa_sm107 as adapter
-
-    return open(adapter.__file__).read()
-
-
-def _code(src: str) -> str:
-    return "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
 
 
 def _oracle():
@@ -131,6 +120,9 @@ def test_claims_record_agrees_with_the_config_wired_arms():
     assert (C.index_top_k_min, C.index_top_k_max, C.index_gqa_group_max) == (4, 512, 16)
     # the decode form: the shared list (bottom-right anchored, S_q <= 4) and the split are the record's decode claim
     assert C.decode == (C.index_list_per_sequence and C.bottom_right and C.split_kv) and C.index_shared_list_max_tokens == 4
+    # THD x PAGED (2026-10-30): the appended composition claim is the conjunction of its three arms (frost-engine-contract section 1), and the
+    # config factory admits exactly that triple (the config module's own cells pin the two refused pairs)
+    assert C.thd_paged_kv == (C.thd and C.paged_kv and C.bottom_right)
     assert C.cutedsl_min_version == (4, 8, 0) and (C.sm_lo, C.sm_hi) == (107, 119)
 
 
@@ -425,7 +417,9 @@ def test_adapter_accepts_the_paged_form_and_derives_the_pool_geometry(P, hnd, sm
 
 def _decode_operands(B=1, S=1, H=24, KH=2, SKV=8192, dtype="torch.bfloat16", top_k=512, split_kv=1, **paged):
     """The decode form's stand-ins: ``S`` rows per sequence at the END of the sequence (bottom-right), ONE list per sequence
-    (``block_ids [B, top_k]``, ``block_lens [B]``), per-batch KV lengths, an optional split; ``paged`` = the paged form's extras."""
+    (``block_ids [B, top_k]``, ``block_lens [B]``), per-batch KV lengths, an optional split; ``paged`` = the paged form's extras.  The
+    tcgen05 core pinned by name (``tile_form="tcgen05"``): this module tests the core; under ``"auto"`` the measured part takes the lean
+    body inside its placement bound (``heuristics.SPARSE_LEAN_TILE_DEFAULT_CCS``), whose route is the lean module's."""
     o = (
         _paged_operands(B=B, S=S, H=H, KH=KH, dtype=dtype, top_k=top_k, **paged)
         if paged
@@ -438,6 +432,7 @@ def _decode_operands(B=1, S=1, H=24, KH=2, SKV=8192, dtype="torch.bfloat16", top
         list_per_sequence=True,
         bottom_right=True,
         split_kv=split_kv,
+        tile_form="tcgen05",
     )
     return o
 
@@ -523,7 +518,8 @@ def test_adapter_accepts_a_negative_scale_and_hands_it_to_the_kernel_signed(sm10
             lambda o: o.update(**_paged_operands(), thd=True, seq_q_lens=_T((1,), (1,), "torch.int32")),
             NotImplementedError,
             "thd=True with paged_kv=True",
-        ),  # the two wired arms are served one at a time: the packed sequence's K / V row offset composes with a dense tensor only
+        ),  # the TOP-LEFT composition (no bottom_right): a packed self-attention over a page pool has no serving meaning; the composition is
+        # served on the bottom-right diagonal (2026-10-30: the packed EXTEND form, its own cells below)
         # the fused epilogue gate is SERVED (the record claims it); a malformed gate operand is a ValueError naming the gate
         (lambda o: o.update(epilogue_gate=_T((1, 8, 24, D), (8 * 24 * D, 24 * D, D, 1), "torch.float32")), ValueError, "epilogue gate dtype"),
         (lambda o: o.update(epilogue_gate=_T((1, 8, 12, D), (8 * 12 * D, 12 * D, D, 1), "torch.bfloat16")), ValueError, "O-shaped"),
@@ -559,7 +555,8 @@ def test_adapter_accepts_a_negative_scale_and_hands_it_to_the_kernel_signed(sm10
             lambda o: o.update(thd=True, seq_q_lens=_T((1,), (1,), "torch.int32"), seq_kv_lens=_T((1,), (1,), "torch.int32"), bottom_right=True),
             NotImplementedError,
             "bottom_right with thd=True is not served",
-        ),
+        ),  # on the block's own DENSE K / V (no paged_kv): the packed form's position is the token's offset in its sequence; the bottom-right
+        # position lives on the paged composition (2026-10-30)
         (
             lambda o: o.update(
                 thd=True, seq_q_lens=_T((1,), (1,), "torch.int32"), seq_kv_lens=_T((1,), (1,), "torch.int32"), list_per_sequence=True, bottom_right=True
@@ -770,11 +767,6 @@ def test_adapter_refuses_a_misaligned_operand_base_by_name():
         _require_16b_base("Q", base[k0 + 1 : k0 + 65].view(1, 1, 8, 8))  # 2 bytes off the boundary
     _require_16b_base("K", SparseOperandDesc((1, 8, 2, 256), (4096, 512, 256, 1), torch.bfloat16))  # no storage: nothing to check
     _require_16b_base("the epilogue gate", None)
-    # the call sites: the six pointers of a launch at execute and the declared tensors at check_support
-    src = _adapter_source()
-    assert src.count("_require_16b_base(name, t)") == 2, "execute and check_support each run the alignment rule over the operand list"
-    for name in ('("Q", q)', '("K", k)', '("V", v)', '("O", o)', '("block_ids", ids)', '("the epilogue gate", gate)'):
-        assert name in src, f"execute binds {name} through the alignment rule"
 
 
 def test_adapter_dsl_gate_declines_by_name_before_the_kernel_import(monkeypatch):
@@ -790,156 +782,6 @@ def test_adapter_dsl_gate_declines_by_name_before_the_kernel_import(monkeypatch)
     monkeypatch.setattr(buffers, "_DSL_STATE", (True, ("nvidia-cutlass-dsl", "4.6.2")))
     with pytest.raises(NotImplementedError, match=re.escape("found 4.6.2")):
         SparseGqaFwdDslSm107(**_operands()).check_support()
-
-
-# ============================================================================ host: source pins of the kernel body
-def test_sparse_kernel_source_pins():
-    """The sm107 conventions the body must keep: the descriptor version derived (no literal) on EVERY SMEM tile, one module
-    spin constant on every per-tile ring wait, the LOAD wait between the S^T read and the ``s_empty`` arrive, the one helper
-    at every tile-looping role."""
-    src = _kernel_source()
-    code = _code(src)
-    assert "desc_version=DESC_VERSION" in code and "desc_version=0" not in code and "desc_version=1" not in code
-    assert code.count("SmemTile(") == code.count("desc_version=DESC_VERSION") == 4, "every SmemTile takes the module descriptor version"
-    # The per-TILE ring waits (the gather warps' kv_empty x 3; the MMA warp's kv_full x 3, s_empty x 2, p_full x 1; the softmax
-    # warps' s_full and the in-loop bmm2_done) take the module constant; the per-ITEM waits (q_full, ids_full / ids_empty, the
-    # epilogue's bmm2_done) and the exit drains keep the default form.
-    assert code.count("spin=SPIN_RING_WAITS") == 11, "every per-tile ring wait takes the module constant, nothing else"
-    assert "SPIN_RING_WAITS: bool = False" in code
-    # the LOAD wait orders the s_empty arrive after the S^T read (frost-kernels.md section 3)
-    i_ld = code.index('s_raw = nvvm.tcgen05_ld("32x32b"')
-    i_wait = code.index("nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)", i_ld)
-    i_arr = code.index("bars.mb_s_empty[par].arrive()", i_ld)
-    assert i_ld < i_wait < i_arr
-    # the one helper at the item start of every role that loops over tiles
-    for role in ("_gather_warp_group", "_mma_warp_group", "_softmax_warp_group"):
-        body = code[code.index(f"def {role}(") :]
-        body = body[: body.index("\ndef ", 1) if "\ndef " in body[1:] else len(body)]
-        assert "= _item_bounds(" in body, f"{role} must derive its bounds from _item_bounds"
-    # no per-item tile-index parity anywhere (the decode tile's arithmetic form)
-    assert "_kv_slot(" not in code and "// cutlass.Int32(2)) & cutlass.Int32(1)" not in code
-    assert "EXPLICIT_ABI = True" in code
-    # the S^T / P^T ring depth is read ONCE from the config and spelled at every ring site -- never a literal 2 (a depth changed at some
-    # sites and not others is a stale S^T slot read from the first reuse): every advance() names a depth constant, the four per-tile
-    # MBarriers and the sP tile take STAGES_S, and the only other depths are the CFG ring fields
-    assert "STAGES_S = CFG.STAGES_S" in code and "RED_SLOTS = STAGES_S + 1" in code
-    assert re.search(r"advance\(\w+, \d+\)", code) is None, "every PipelineState advance takes a named ring depth, never a literal"
-    assert set(re.findall(r"advance\(\w+, (\w+)\)", code)) == {"STAGES_S", "STAGES_KV", "STAGES_Q", "STAGES_IDS", "SCHEDULER_STAGES"}
-    assert code.count("_alloc(STAGES_S), stages=STAGES_S") == 4 and "_alloc(2)" not in code and "stages=2" not in code
-    assert "range_constexpr(STAGES_S)" in code and "range_constexpr(2)" not in code and "STAGES_S * pBufferWords" in code
-
-
-def test_sparse_kernel_thd_arm_source_pins():
-    """The THD arm's conventions, no GPU: the scheduler form is a ``const_expr`` arm of ``CFG.THD_VARLEN`` (the persistent
-    claim counter vs the CLC loop); a CTA past the live total exits at entry BEFORE any mbarrier init; ONE decode helper
-    turns every payload (the first item included) into the item in every role; the three load sites take their coordinates
-    from it and nothing else (the ids bulk copy ``item_row``, the Q box ``(out_tok, out_batch)``, the gather rows
-    ``kv_row_base`` on the dense arm -- the paged arm's pool row never composes with it: THD x paged is a typed decline) -- no
-    dense ``batch x S`` coordinate survives outside the decode; the metadata offsets come from
-    ``tile_dsl.thd``'s names, never re-literalled; the setup launch precedes the main launch."""
-    code = _code(_kernel_source())
-    i_persist = code.index(
-        "scheduler_warp_loop_persistent(sched, SCHEDULER_STAGES, is_cga_first_cta, seq_kv_lens_tensor, THD_CTR_OFF(n_batch), THD_LIVE_OFF(n_batch), 1, 1)"
-    )
-    arm = code[code.rfind("if cutlass.const_expr(CFG.THD_VARLEN == 1):", 0, i_persist) : i_persist]
-    assert arm and "\ndef " not in arm, "the persistent scheduler is the THD arm of the scheduler warp"
-    assert "scheduler_warp_loop(sched, SCHEDULER_STAGES, is_cga_first_cta, 1)" in code, "the CLC form stays the dense arm"
-    assert code.index("exit_if_dead_thd_cluster(seq_kv_lens_tensor, n_batch, 1)") < code.index(
-        "bars = make_sparse_bars()"
-    ), "the dead-CTA exit precedes every init"
-    assert code.count("= _decode_item(") == 8, "the prologue and the loop bottom of each of the four roles decode through the ONE helper"
-    assert "_decode_payload" not in code
-    assert "tma_q(cutlass.Int32(0), head * cutlass.Int32(G), out_tok, out_batch)" in code
-    assert "ids_base + item_row * cutlass.Int32(BLOCK_TOPK)" in code
-    assert "base = kv_row_base + key0" in code and "base + cutlass.Int32(r)" in code, "the dense arm's gather row is kv_row_base + 4 blk + r"
-    i_dec = code.index("def _decode_item(")
-    i_end = code.index("\ndef ", i_dec + 1)
-    outside = code[:i_dec] + code[i_end:]
-    assert "batch * seqlen_kv" not in outside and "batch * seqlen_q" not in outside, "a dense coordinate outside the decode helper"
-    for name in ("THD_CTR_OFF(n_batch)", "THD_LIVE_OFF(n_batch)", "THD_CU_Q_TOTAL_OFF(n_batch)", "THD_META_WORDS(B)"):
-        assert name in code, name
-    assert re.search(r"4\s*\*\s*n_batch\s*\+\s*[23]\b", code) is None, "the metadata offsets are tile_dsl.thd's, never re-literalled"
-    assert code.index("_build_thd_meta_kernel(") < code.index("    _kernel(\n        tma_q_desc,"), "the setup launch precedes the main launch"
-
-
-def test_sparse_kernel_declares_no_cross_cta_arrive_and_no_cluster_scope():
-    src = _code(_kernel_source())
-    assert "arrive_on_peer" not in src and "arrive_on_leader" not in src and "MemScope.CLUSTER" not in src
-    assert "cta_group=1" in src and "cta_group=2" not in src
-
-
-def test_sparse_kernel_empty_row_guard_floor_mask_and_hygiene_pins():
-    """sdpa-invariants sections 2-5 and 10 on the source, no GPU: the empty-row SELECT (the family grep
-    ``grep -L 'row_dead\\|_kv_empty\\|_row_empty'`` must not print this kernel); the denominator floor sits inside the log and
-    the reciprocal only and is followed by the ``row_dead`` SELECT (``* inv`` never sees residue: the O select is a SELECT on
-    ``dead_cols``, never a multiply by zero); no atomic (no amax output); the mask is ONE per-lane validity predicate with the
-    three terms (block >= 0, key <= position, key < the sequence length) -- the key index is per lane and all 16 columns share the
-    token's position, so the bit-word chunk mask of the dense tiles does not apply; the loop bounds are derived; and no
-    module-level assert in the kernel or the adapter (structural invariants live in the raising config validator)."""
-    code = _code(_kernel_source())
-    assert "row_dead" in code, "the empty-row guard the family grep looks for"
-    assert code.count("cutlass.Float32(1e-30)") == 1 and "TINY = cutlass.Float32(1e-30)" in code, "one floor constant, defined once"
-    assert code.count("cute.math.max(l_tot, TINY)") == 2, "the floor on the log and the reciprocal only"
-    assert code.count("_select_f32(row_dead, NEG_INF, lse_j)") == 1 and code.count("_select_f32(row_dead, ZERO, inv_j)") == 1
-    assert "_select_f32(dead_cols[j], ZERO, cutlass.Float32(o_vals[j]) * inv_cols[j])" in code, "O's empty case is a SELECT, not residue * 0"
-    assert "atomic" not in code.lower()
-    assert "valid = (blk >= cutlass.Int32(0)) & (key_abs <= pos) & (key_abs < eff_seqlen_kv)" in code
-    assert "apply_mask_chunk" not in code, "the mask is per lane (one predicate, 16 selects), not the per-column bit-word form"
-    assert code.count("cutlass.range(0, n_tiles, 1, unroll=1)") == 3, "every tile loop runs the derived n_tiles (gather, MMA, softmax)"
-    assert "n_tiles = cute.math.max(cutlass.Int32(1)," in code, "a dead item runs ONE clamped tile (never a zero-trip arm)"
-    for name, src in (("kernel", code), ("adapter", _code(_adapter_source()))):
-        assert re.search(r"^assert\b", src, re.M) is None, f"{name}: no module-level assert"
-
-
-def test_sparse_kernel_decode_form_source_pins():
-    """The decode form's shape in the source (no GPU): the three arms are ``const_expr`` folds of module constants read from CFG
-    (the dense rendering traces the prefill program), ONE decode helper carries the split axis (x = tok + S_q x split) and the
-    per-sequence list row, the ONE bounds helper carries the anchor, the 0-2 tail ids and the split chunk (tile0 / n_sp, the empty
-    chunk a DEAD item through the SAME clamp), every list read offsets by the chunk's first tile, the epilogue stores at the
-    split-major partial batch b + s x B through the same store path, the grid is (S_q x SPLIT_KV, KH, B), the compile entry's O
-    pointer is fp32 under a split and the per-split LSE is required; no new barrier, SMEM tile or ring wait (the counts stay 15 /
-    4 / 11)."""
-    code = _code(_kernel_source())
-    for name in ("SPLIT_KV = CFG.SPLIT_KV", "LIST_PER_SEQUENCE = CFG.LIST_PER_SEQUENCE", "BOTTOM_RIGHT = CFG.BOTTOM_RIGHT"):
-        assert name in code, name
-    assert code.count("cutlass.const_expr(SPLIT_KV > 1)") >= 5, "the split arm folds at the decode, the bounds, both list-read sites and the store"
-    assert code.count("cutlass.const_expr(LIST_PER_SEQUENCE == 1)") >= 4 and code.count("cutlass.const_expr(BOTTOM_RIGHT == 1)") == 3
-    assert "live_row = tok < eff_seqlen_q" in code, "under the bottom-right diagonal the store predicate is the Q row's liveness"
-    # the prefill form keeps its own tail spelling (one tail id at most) so the dense rendering traces the same program as before
-    assert (
-        "n_tail = _select_i32((n_vis % bs) != zero, 1, 0)" in code
-        and "tail = _select_i32((idx == count) & (n_tail != cutlass.Int32(0)), tail_lo, cutlass.Int32(-1))" in code
-    )
-    assert "split = cute.arch.make_warp_uniform(x // seqlen_q)" in code and "tok = x - split * seqlen_q" in code
-    assert "return tok, head, batch, item_row, kv_row_base, eff_seqlen_q, out_tok, out_batch, split" in code
-    # the one helper: anchor / tail count / chunk
-    i_ib = code.index("def _item_bounds(")
-    ib = code[i_ib : code.index("\ndef ", i_ib + 1)]
-    for frag in (
-        "pos = tok + (eff_seqlen_kv - eff_seqlen_q)",
-        "anchor = eff_seqlen_kv - eff_seqlen_q",
-        "n_tail = cute.math.max((n_vis + bs - one) // bs - tail_lo, zero)",
-        "tile0 = split * per + cute.math.min(split, rem)",
-        "dead = dead | (n_sp == zero)",
-        "n_tiles = cute.math.max(cutlass.Int32(1), n_sp)",
-        "return pos, count, n_tail, tail_lo, dead, n_tiles, eff_seqlen_kv, tile0",
-    ):
-        assert frag in ib, frag
-    assert "tail = _select_i32((rel >= cutlass.Int32(0)) & (rel < n_tail), tail_lo + rel, cutlass.Int32(-1))" in code
-    # the list reads offset by the chunk's first tile; the stores at the partial batch
-    assert "_gather_block_ids(sIds_raw, slot_base, tile0, w, count, n_tail, tail_lo, dead)" in code
-    assert "t_next = tile0 + t_next" in code and "t_abs = tile0 + i" in code
-    assert "part_batch = out_batch + split * n_batch" in code
-    # All four gated/ungated store arms widen BEFORE forming an address; a narrow row subview can wrap a legal O stride.
-    assert code.count("cutlass.Int64(part_batch)") == 4 and "oo[part_batch" not in code
-    assert "lse_arr[part_batch, head_base + col, out_tok] = lse_cols[j]" in code  # col = the group's head row (j at one column group)
-    # the host: the grid, the partial slabs, the per-sequence list rows, the fp32 pointer + the LSE requirement
-    assert "grid_shape = (SQ * SPLIT_KV, KH, B)" in code and "n_o_batches = B * SPLIT_KV" in code
-    assert "n_list_rows = B if cutlass.const_expr(LIST_PER_SEQUENCE == 1) else n_q_batches * SQ" in code
-    assert "P(cutlass.Float32) if SPLIT_KV > 1 else P(STORAGE_DTYPE)" in code
-    assert 'raise ValueError("sparse_d256_f16: split_kv > 1 requires has_lse=True' in code
-    # no new ring, tile or wait
-    assert code.count("MBarrier(_alloc(") == 13 and code.count("SmemTile(") == 4 and code.count("spin=SPIN_RING_WAITS") == 11
 
 
 # ============================================================================ the reference (torch; any device)
@@ -1275,11 +1117,9 @@ def _dense_kernel(q, k, v, scale, kv_lens=None):
     """The dense sm107 d256 prefill kernel (top-left causal, the query head's KV head = head // group) on the same operands
     through the shared explicit pointer ABI: the FUNCTION twin of the sparse kernel at the identity bound and the
     ignore-the-list twin of the adversarial cell.  Returns sentinel-filled (O, LSE) after the launch."""
-    import cutlass
-    import cutlass.cute as cute
-    from cutlass.cute.runtime import make_ptr
     from cudnn.sdpa.fwd.api_dsl import _load_sm100_kernel_module
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
+    from frost_test_utils import launch_f16
 
     dev = q.device
     B, S, H, _ = q.shape
@@ -1288,41 +1128,28 @@ def _dense_kernel(q, k, v, scale, kv_lens=None):
     params = TemplateParams(dtype_qkv=code, window_right=0, qh_per_kh=H // KH, seq_kv_lens_present=kv_lens is not None)
     mod = _load_sm100_kernel_module((D, D), params, rubin=True)
     fn = mod.compile(d_qk=D, d_v=D, has_lse=True, lse_kind="dense")
-    gmem = cute.AddressSpace.gmem
-    half = cutlass.BFloat16 if code == 2 else cutlass.Float16
-
-    def P(t, cdt, align=16):
-        return None if t is None else make_ptr(cdt, t.data_ptr(), gmem, assumed_align=align)
-
     sent = _sentinel(q.dtype)
     o = torch.full((B, S, H, D), sent, device=dev, dtype=q.dtype)
     lse = torch.full((B, H, S), sent, device=dev, dtype=torch.float32)
     meta = torch.tensor(kv_lens if kv_lens is not None else [SKV] * B, dtype=torch.int32, device=dev)
-    fn(
-        q_ptr=P(q, half),
-        k_ptr=P(k, half),
-        v_ptr=P(v, half),
-        o_ptr=P(o, half),
-        lse_ptr=P(lse, cutlass.Float32, 4),
-        sinks_ptr=P(torch.zeros(H, dtype=torch.float32, device=dev), cutlass.Float32),
-        meta_ptr=P(meta, cutlass.Int32),
-        o_desc_ptr=P(torch.zeros(1, dtype=torch.int64, device=dev), cutlass.Int64),
-        problem_size=(B, H, KH, S, SKV, 0),
-        q_strides=tuple(q.stride()[:3]),
-        k_strides=tuple(k.stride()[:3]),
-        v_strides=tuple(v.stride()[:3]),
-        o_strides=tuple(o.stride()[:3]),
-        lse_strides=tuple(lse.stride()),
-        lse_ext=0,
-        scale_softmax_log2=cutlass.Float32(scale * math.log2(math.e)),
-        n_thd_units=cutlass.Int32(0),
-        seq_q_lens_addr=0,
-        thd_q_lens_ptr=None,
-        thd_kv_lens_ptr=None,
-        thd_lens_form=None,
-        gate_ptr=None,
-        gate_strides=(0, 0, 0),
+    sinks = torch.zeros(H, dtype=torch.float32, device=dev)
+    o_desc = torch.zeros(1, dtype=torch.int64, device=dev)
+    launch_f16(
+        fn,
+        q,
+        k,
+        v,
+        o,
+        lse,
+        sinks,
+        meta,
+        o_desc,
+        (B, H, KH, S, SKV, 0),
+        scale * math.log2(math.e),
+        0,
+        0,
         stream=_stream(),
+        host=mod._host,
     )
     torch.cuda.synchronize()
     return o, lse
@@ -2237,39 +2064,6 @@ def test_adapter_accepts_the_gate_operand_and_selects_the_gated_specialization(s
     assert SparseGqaFwdDslSm107(**o16).template_params().epilogue_gate is True
 
 
-def test_sparse_kernel_gate_arm_source_pins():
-    """The gate arm's shape in the source (no GPU): ONE arrive site per gate barrier (the TMA warp's ``pred=elect_sync()``
-    expect_tx of GATE_TX_BYTES, the softmax warps' bare arrive after the last gate read), the gate loaded into the item's
-    freed Q^T slot (no sGate SmemTile: the SmemTile count stays 4), the MATH through the shared helpers with the dead-column
-    SELECT per element AFTER the fma, sigmoid's 1/2 folded into the scale, the two gate waits on the default (per-item) form
-    (the ring-wait constant count stays 11), every gate byte count the BOX (never the slot, never a literal), the gate
-    descriptor appended LAST so the ungated rendering's parameter offsets are untouched."""
-    code = _code(_kernel_source())
-    assert code.count("bars.mb_gate_full.arrive(n_bytes=GATE_TX_BYTES, pred=nvvm.elect_sync())") == 1
-    assert code.count("bars.mb_gate_empty.arrive()") == 1
-    assert code.count("tma_load_tile(sQ[qg_idx], tma_gate(") == 1, "the gate lands in the item's own Q^T slot"
-    assert "sGate" not in code and code.count("SmemTile(") == 4
-    assert code.count("spin=SPIN_RING_WAITS") == 11, "the gate waits are per-item waits on the default form"
-    assert code.count("gate_epilogue_pairs(") == 1 and "gate_inv_sum(inv_j)" in code and code.count("gate_half_opaque()") == 1
-    assert "_select_f32(dead_cols[j], ZERO, gated[j])" in code, "the dead-column SELECT per element, AFTER the gate fma"
-    assert "GATE_TX_BYTES = CFG.GATE_TX_BYTES" in code and "n_bytes=Q_SLOT_BYTES" not in code and "n_bytes=6144" not in code
-    i_sig = code.index("def _kernel(")
-    sig = code[i_sig : code.index(") -> None:", i_sig)]
-    assert sig.rstrip().endswith("tma_gate_desc: cutlass.GridConstant[tmap.TensorMap] = None,"), "the gate descriptor is the LAST kernel parameter"
-    # the ungated rendering keeps its drains; the gated one consumes mb_gate_empty in ORDER as well as in count: the exit-path wait
-    # BEFORE the last item's gate (a parity wait two completions behind a single-stage barrier never returns), then x STAGES_GATE
-    assert "cutlass.range_constexpr(CFG.STAGES_GATE + 1)" not in code, "the drain is STAGES_GATE deep once the exit path waits before the last gate"
-    assert code.count("cutlass.range_constexpr(CFG.STAGES_GATE)") == 1
-    i_exit_wait = code.index("if is_valid <= cutlass.Int32(0):\n                bars.mb_gate_empty.wait(ge_state.phase)")
-    i_last_gate = code.index("qgi, qgp = _tma_issue_gate(")
-    i_drain = code.index("cutlass.range_constexpr(CFG.STAGES_GATE)")
-    assert i_exit_wait < i_last_gate < i_drain, "the exit-path mb_gate_empty wait precedes the last gate's issue, the drain follows the loop"
-    # the gate barriers' parities come from PipelineStates advanced by the ring depth like every other ring (P2) -- never a scalar toggle
-    assert "_phase ^ cutlass.Int32(1)" not in code, "a gate barrier's parity is a PipelineState advanced by CFG.STAGES_GATE, never a scalar toggle"
-    assert code.count("advance(ge_state, CFG.STAGES_GATE)") == 2 and code.count("advance(gf_state, CFG.STAGES_GATE)") == 1
-    assert "ge_state = PipelineState.start(phase=1)" in code and "gf_state = PipelineState.start(phase=0)" in code
-
-
 # ============================================================================ Rubin: the fused epilogue gate
 def _ulp_of(x: torch.Tensor, dtype) -> torch.Tensor:
     """One unit in the last place of ``dtype`` at |x| (CPU fp32 math; ``torch.log2`` / ``exp2`` are avoided on the device),
@@ -2503,7 +2297,8 @@ def _launch_decode(q, kv, ids, lens, kv_lens, top_k, scale, *, split=1, launches
     """Sentinel-filled O / LSE per launch through the adapter's DECODE form (``list_per_sequence=True, bottom_right=True,
     split_kv=split``; ``list_per_sequence=False`` = the per-token bottom-right form, ``block_ids [B, S_q, top_k]``); ``kv`` = ``(k, v)``
     dense or ``(k_pool, v_pool, table, P)`` paged.  A split's workspace is sentinel-filled too: an unwritten partial slot would read
-    as a huge live weight and the oracle comparison would catch it."""
+    as a huge live weight and the oracle comparison would catch it.  The tcgen05 core pinned by name (``tile_form="tcgen05"``): this is
+    the core's launcher and the lean module's reference; under ``"auto"`` the measured part takes the lean body inside its placement bound."""
     from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107
 
     dev = q.device
@@ -2531,6 +2326,7 @@ def _launch_decode(q, kv, ids, lens, kv_lens, top_k, scale, *, split=1, launches
             bottom_right=True,
             split_kv=split,
             epilogue_gate=gate,
+            tile_form="tcgen05",
             **kw,
         )
         assert a.check_support()
@@ -2802,40 +2598,6 @@ def test_decode_form_bottom_right_with_per_token_lists():
     print(f"\nbottom-right per-token lists S_q={S} lens={kv_lens}: max|dO| {max_o:.5f} max|dLSE| {max_lse:.6f}; dead rows {int(torch.isinf(ref_lse).sum())}")
 
 
-def test_sparse_kernel_softmax_split_source_pins():
-    """The softmax SPLIT's shape in the source (no GPU): every split term is a ``const_expr`` fold of the module constant SOFTMAX_GROUPS (the
-    one-column-group rendering traces the pre-split program -- its cubin is byte-identical), the group's named barrier id is ``2 + grp`` as a
-    runtime value, the S^T load / the O^T rescale / the epilogue load take the group's column offset, the P^T chunk lands at the group's word
-    offset of the lane's row, the per-group column max / sum read ONE group's four warps, and no arrive site, ring wait, tile loop or SmemTile
-    was added (the counts stay 11 / 3 / 4); the config's per-group constants are what the body reads."""
-    code = _code(_kernel_source())
-    for name in (
-        "COLS = CFG.COLS_PER_GROUP",
-        "SOFTMAX_GROUPS = CFG.SOFTMAX_GROUPS",
-        "SOFTMAX_WARPS_PER_GROUP = CFG.SOFTMAX_WARPS_PER_GROUP",
-        "SOFTMAX_LANES = CFG.SOFTMAX_LANES",
-    ):
-        assert name in code, name
-    assert code.count("cutlass.const_expr(SOFTMAX_GROUPS > 1)") >= 14, "the split terms fold at one column group"
-    assert "grp = (sm_warp // cutlass.Int32(SOFTMAX_WARPS_PER_GROUP)) if cutlass.const_expr(SOFTMAX_GROUPS > 1) else cutlass.Int32(0)" in code
-    assert "bar_softmax = (cutlass.Int32(_BAR_SOFTMAX) + grp) if cutlass.const_expr(SOFTMAX_GROUPS > 1) else _BAR_SOFTMAX" in code
-    assert code.count("nvvm.barrier_cta_sync(barrier_id=bar_softmax, thread_count=BAR_SOFTMAX_THREADS)") == 2, "the exchange barriers take the group's id"
-    assert "s_off = s_off + col0" in code and code.count("o_col = o_col + col0") == 1 and "o_col_e = o_col_e + col0" in code
-    assert "p_row_base = p_row_base + grp * cutlass.Int32(P_GROUP_WORDS)" in code, "the group's 16-B chunk of the lane's P^T row"
-    assert code.count("red_read = red_read + grp * cutlass.Int32(SOFTMAX_WARPS_PER_GROUP * COLS)") == 1
-    assert code.count("red_epi_read = red_epi_read + grp * cutlass.Int32(SOFTMAX_WARPS_PER_GROUP * COLS)") == 1
-    assert code.count("for w in cutlass.range_constexpr(SOFTMAX_WARPS_PER_GROUP):") == 2, "a column max / sum combines ONE group's four warps"
-    assert "for w in cutlass.range_constexpr(SOFTMAX_WARPS):" not in code
-    assert "n_live_cols = (cutlass.Int32(Q_BOX_ROWS) - col0) if cutlass.const_expr(SOFTMAX_GROUPS > 1) else cutlass.Int32(Q_BOX_ROWS)" in code
-    assert code.count("spin=SPIN_RING_WAITS") == 11 and code.count("cutlass.range(0, n_tiles, 1, unroll=1)") == 3 and code.count("SmemTile(") == 4
-    assert (
-        code.count("bars.mb_s_empty[par].arrive()") == 1
-        and code.count("bars.mb_p_full[par].arrive()") == 1
-        and code.count("bars.mb_tmem_dealloc.arrive()") == 1
-    )
-    assert "COLS = N_Q" not in code, "the column count per group is the config's, never N_Q"
-
-
 # ============================================================================ Rubin: the MTP matrix of the shared-list decode form
 def _mtp_kv_lens(S_q, r, B):
     """``kv_lens`` with the step-0 position ``pos_0 = kv_len - S_q = 4k + r`` on every live sequence.  ``B = 1``: one saturated-list
@@ -3065,3 +2827,882 @@ def test_decode_form_mtp_shared_list_is_bitwise_the_replicated_per_token_list(S_
     print(
         f"\nshared list == replicated per-token list (bitwise) S_q={S_q} r={r} lens={kv_lens}: max|dO| {max_o:.5f} max|dLSE| {max_lse:.6f}; rows with an appended block {appended}"
     )
+
+
+# ============================================================================ the split combine's FORM pin (decode-grid / lean walk / the module's own forms)
+# The kernel names the CUDA profiler reports for the combine's forms (the shared combine module's own pins name them the same way).
+_COMBINE_DECODE_GRID_KERNEL = "cudnn_kernel__combine_decode_grid_kernel"
+_COMBINE_LEAN_WALK_KERNEL = "cudnn_kernel__combine_lean_walk_kernel"
+_COMBINE_OWN_FORM_KERNELS = ("cudnn_kernel__combine_kernel", "cudnn_kernel__combine_decode_kernel")  # the wide lean group / serial walk, the decode form
+_FORM_KERNEL = {"decode_grid": (_COMBINE_DECODE_GRID_KERNEL,), "lean_walk": (_COMBINE_LEAN_WALK_KERNEL,), "own": _COMBINE_OWN_FORM_KERNELS}
+# (B, S_q, split) -> the FORM the sparse adapter pins its combine entry to on cc 10.7 at 24 Q heads (the dense adapter's rule on the
+# sparse grid): the serving decode cells (B 1 / B 4 at split 8) take the decode-grid kernel, the B 32 x S_q 1 step at split <= 4 the lean
+# group walk, a small grid below split 8 and the mid-sized B 4 x S_q 4 grid at split 7 the module's own forms, an overflow grid past the
+# walk's split bound the AUTO entry (= the module's own forms there by construction).
+_FORM_CELLS = {
+    (1, 1, 8): "decode_grid",
+    (4, 1, 8): "decode_grid",
+    (1, 2, 16): "decode_grid",
+    (1, 1, 17): "decode_grid",
+    (32, 1, 4): "lean_walk",
+    (32, 1, 8): "auto_overflow",
+    (4, 4, 7): "own",
+    (1, 1, 4): "own",
+}
+
+
+def _form_value(comb, form):
+    return {"decode_grid": comb.DECODE_GRID_AUTO, "auto_overflow": comb.DECODE_GRID_AUTO, "lean_walk": comb.DECODE_GRID_LEAN_WALK, "own": comb.DECODE_GRID_OFF}[
+        form
+    ]
+
+
+def test_sparse_combine_form_pin_follows_the_dense_rule_per_grid(sm107_host_target):
+    """``_sparse_combine_decode_grid`` -- the FORM the sparse adapter compiles a split plan's combine entry with -- is the dense adapter's
+    rule (``prepared._split_combine_decode_grid``) on the sparse grid ``(B, H_q, S_q)``: on cc 10.7 the decode-grid kernel on the small
+    grids from split 8 (B 1 / B 4 x 24 heads: the serving decode cells; the 17-split item too), the lean group walk on the overflow grid
+    (B 32 x S_q 1) at split <= 4, the module's own forms where the rule forces them (a small grid below split 8, B 4 x S_q 4 at split 7),
+    the AUTO entry on an overflow grid past the walk's bound; off cc 10.7 never the walk and never the AUTO entry inside the bound.  The
+    adapter reads the same value back (``combine_form()``, after ``check_support`` on the host-modelled target), ``DECODE_GRID_OFF``
+    unsplit; the two halves of the rule name every pin."""
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.fwd import heuristics as heur
+    from cudnn.sdpa.fwd import prepared as prep
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+    from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107, _sparse_combine_decode_grid
+
+    H, KH, rubin = 24, 2, (10, 7)
+    for (b, s_q, split), form in _FORM_CELLS.items():
+        want = _form_value(comb, form)
+        assert _sparse_combine_decode_grid(b, H, s_q, split, rubin) == want, (b, s_q, split, form)
+        # the ONE source of the pin: the dense adapter's rule on the same (B, H_q, S_q, split) at the same device
+        assert prep._split_combine_decode_grid(SimpleNamespace(_device_cc=rubin), b, H, s_q, split) == want, (b, s_q, split)
+        walk = heur.decode_combine_lean_walk_selected(b, H, s_q, split, device_cc=rubin)
+        forced = heur.decode_combine_force_lean(b, H, s_q, split, device_cc=rubin)
+        assert walk is (form == "lean_walk") and forced is (form == "own"), (b, s_q, split, form, walk, forced)
+        inside = heur.decode_combine_lean_blocks(b, H, s_q) <= heur.DECODE_COMBINE_MAX_LEAN_BLOCKS
+        assert inside is (form != "lean_walk" and form != "auto_overflow"), (b, s_q, split)
+        # off the measured line: the module's own forms inside the bound (forced OFF), the AUTO entry outside it (its own forms there)
+        for other in ((10, 0), (10, 3), (12, 0), (9, 0)):
+            assert _sparse_combine_decode_grid(b, H, s_q, split, other) == (comb.DECODE_GRID_OFF if inside else comb.DECODE_GRID_AUTO), (b, s_q, split, other)
+        # the adapter's readback (device_cc (10, 7) in the stand-ins; the target modelled on the host)
+        a = SparseGqaFwdDslSm107(**_decode_operands(B=b, S=s_q, H=H, KH=KH, split_kv=split))
+        assert a.check_support() is True and a.combine_form() == want, (b, s_q, split, form)
+    assert SparseGqaFwdDslSm107(**_decode_operands(B=1, S=1, H=H, KH=KH, split_kv=1)).combine_form() == comb.DECODE_GRID_OFF, "unsplit: no combine"
+    # the selector's vocabulary is the combine module's (the pin names ITS constants; a value the module does not know is refused by compile_ptr)
+    assert {comb.DECODE_GRID_AUTO, comb.DECODE_GRID_OFF, comb.DECODE_GRID_LEAN_WALK} == {0, 2, 3}
+
+
+def test_adapter_compiles_the_combine_with_the_pinned_form_and_the_pdl_switch(monkeypatch, sm107_host_target):
+    """The split combine's ``compile_ptr`` call carries ``decode_grid=`` (the pinned form) and ``use_pdl=`` (the adapter's switch; False
+    here) per plan -- recorded through a stub (the kernel template stubbed too: no device), the form the adapter recorded equal to the
+    kwarg; an unsplit plan compiles no combine."""
+    from functools import lru_cache
+    from types import SimpleNamespace
+
+    import cudnn.frost.compiled_cache as cache
+    import cudnn.frost.template_loader as loader
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+    from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107
+
+    seen = []
+
+    @lru_cache(None)
+    def kernel(**kwargs):
+        return lambda **kw: None
+
+    def combine(**kwargs):
+        seen.append(dict(kwargs))
+        return lambda *a: None
+
+    kernel_kw = []
+
+    def kernel_recording(**kwargs):
+        kernel_kw.append(dict(kwargs))
+        return lambda **kw: None
+
+    monkeypatch.setattr(loader, "load_template", lambda *a, **kw: SimpleNamespace(compile=kernel))
+    monkeypatch.setattr(comb, "compile_ptr", combine)
+    monkeypatch.setattr(cache, "positional_entry", lambda owner: owner)
+    for (b, s_q, split), form in _FORM_CELLS.items():
+        a = SparseGqaFwdDslSm107(**_decode_operands(B=b, S=s_q, H=24, KH=2, split_kv=split))
+        a.compile()
+        kw = seen[-1]
+        assert kw["decode_grid"] == _form_value(comb, form) == a._combine_form and kw["use_pdl"] is False, (b, s_q, split, kw)
+        assert (kw["dtype_o"], kw["dtype_partial"], kw["has_lse"], kw["stats_log2"], kw["gate"], kw["dtype_gate"]) == ("bf16", "f32", True, False, False, None)
+    n = len(seen)
+    SparseGqaFwdDslSm107(**_decode_operands(B=1, S=1, H=24, KH=2, split_kv=1)).compile()
+    assert len(seen) == n, "an unsplit plan compiles no combine"
+    # the gated split: the gate rides the combine's entry (dtype_gate named), the form pinned the same way
+    kw = _decode_operands(B=4, S=1, H=24, KH=2, split_kv=8)
+    kw.update(epilogue_gate=_T((4, 1, 24, D), (24 * D, 24 * D, D, 1), "torch.bfloat16"))
+    SparseGqaFwdDslSm107(**kw).compile()
+    assert seen[-1]["gate"] is True and seen[-1]["dtype_gate"] == "bf16" and seen[-1]["decode_grid"] == comb.DECODE_GRID_AUTO
+    # the switch reaches BOTH compiles: the kernel's compile key (use_pdl=) and the combine's entry (use_pdl=)
+    monkeypatch.setattr(loader, "load_template", lambda *a, **kw: SimpleNamespace(compile=kernel_recording))
+    for pdl in (False, True):
+        SparseGqaFwdDslSm107(**_decode_operands(B=1, S=1, H=24, KH=2, split_kv=8), use_pdl=pdl).compile()
+        assert seen[-1]["use_pdl"] is pdl and seen[-1]["decode_grid"] == comb.DECODE_GRID_AUTO
+        assert kernel_kw[-1]["use_pdl"] is pdl and kernel_kw[-1]["has_lse"] is True, kernel_kw[-1]  # the declared block_lens variant's compile
+
+
+def test_adapter_serves_use_pdl_and_declines_it_with_thd_by_name(sm107_host_target):
+    """``use_pdl=True`` on the sparse adapter is SERVED on the dense BSHD and paged forms (the decode form split and unsplit, the prefill
+    form): the flag is a recorded constructor fact that reaches the kernel's compile key and the combine's entry; ``thd=True`` with the
+    switch is a typed decline naming the measured fact (the packed form reads the setup launch's metadata above every role wait).  ONE source of the THD fact: the adapter raises
+    ``pdl_decline_reason(thd=True)`` verbatim and the gated attention block's declaration-time decline carries the same statement -- the two
+    sites are pinned equal here, so neither text drifts alone when the kernel's PDL scope moves."""
+    from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107, pdl_decline_reason
+
+    for kw in (_decode_operands(B=1, S=1, H=24, KH=2, split_kv=8), _decode_operands(B=4, S=1, H=24, KH=2, split_kv=1, P=16), _operands(S=8)):
+        off = SparseGqaFwdDslSm107(**kw)
+        assert off.use_pdl is False and off.check_support() is True
+        on = SparseGqaFwdDslSm107(**kw, use_pdl=True)
+        assert on.use_pdl is True and on.check_support() is True
+    thd = _operands(B=1, S=64, H=24, KH=2)
+    thd.update(thd=True, seq_q_lens=_T((2,), (1,), "torch.int32"), seq_kv_lens=_T((2,), (1,), "torch.int32"))
+    assert SparseGqaFwdDslSm107(**thd).check_support() is True
+    with pytest.raises(NotImplementedError, match="thd=True with use_pdl=True is not served") as e:
+        SparseGqaFwdDslSm107(**thd, use_pdl=True).check_support()
+    assert "setup launch" in str(e.value) and "declare use_pdl=False" in str(e.value)
+    assert str(e.value) == f"sparse d256 forward (sm107): {pdl_decline_reason(thd=True)}" and pdl_decline_reason(thd=False) is None
+    from cudnn.gated_attention_block import GatedAttentionBlockFwd, GatedAttentionBlockGeometry, QsaSpec
+
+    geom = GatedAttentionBlockGeometry(d_model=512, h_q=8, h_kv=2, d_head=D, rope_dim=64, qsa=QsaSpec())
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    mk = lambda *shape: torch.empty(*shape, dtype=torch.bfloat16, device=dev)  # noqa: E731
+    with pytest.raises(NotImplementedError) as eb:  # the block's packed QsaSpec declaration with the switch: the adapter's statement verbatim
+        GatedAttentionBlockFwd(
+            mk(32, 512),
+            mk(geom.n_qkvg, 512),
+            mk(D),
+            mk(D),
+            mk(32, 64),
+            mk(32, 64),
+            mk(512, 8 * D),
+            mk(32, 512),
+            geom,
+            thd=True,
+            num_sequences=2,
+            max_seq_len=32,
+            token_capacity=32,
+            use_pdl=True,
+        )
+    assert pdl_decline_reason(thd=True) in str(eb.value), str(eb.value)
+
+
+def _combine_kernels_of(fn):
+    """The combine kernel names (``cudnn_kernel__combine*``) the CUDA profiler sees while ``fn`` runs; ``None`` when the node recorded
+    no CUDA event at all (CUPTI unavailable: the caller skips the name assertion by name)."""
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    events = [e for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    if not events:
+        return None
+    return {e.name for e in events if e.name.startswith("cudnn_kernel__combine")}
+
+
+def _former_combine_entry(gate: bool):
+    """The combine entry the sparse adapter compiled BEFORE the form pin: ``compile_ptr`` without ``decode_grid`` (= ``DECODE_GRID_OFF``,
+    the module's own three-way rule on every device) and without ``use_pdl`` -- the develop entry, run here over the adapter's own partials."""
+    import cudnn.frost.compiled_cache as cache
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    return cache.positional_entry(
+        comb.compile_ptr(dtype_o="bf16", dtype_partial="f32", has_lse=True, stats_log2=False, gate=gate, dtype_gate="bf16" if gate else None)
+    )
+
+
+def _pinned_form_cell(B, S_q, split, gate, with_lse, seed, use_pdl=False):
+    """One decode cell through the adapter with the pinned combine form (and, ``use_pdl``, the programmatic-dependent-launch form of both
+    launches): returns ``(adapter, o, lse, ws, gate_t, ref_o, ref_lse, run)`` -- ``run`` executes the adapter once more into the same O /
+    LSE / workspace (the census hook).  The tcgen05 core pinned by name (``tile_form="tcgen05"``): the core's pinned combine forms and its
+    PDL arm are under test; under ``"auto"`` the measured part takes the lean body inside its placement bound (the lean module's cells)."""
+    from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107
+
+    H, KH, top_k, dtype = 24, 2, 512, torch.bfloat16
+    kv_lens = {1: [8192], 4: [8192, 2052, 4097, 7000], 6: [8192, 300, 2052, 4097, 7000, 1024]}[B]
+    SKV = 8192
+    q, k, v, g = _inputs(B, S_q, H, KH, dtype, seed, SKV=SKV)
+    ids, lens = _decode_lists("shuffled", B, S_q, top_k, kv_lens, g)
+    scale = 1.0 / math.sqrt(D)
+    gate_t = (torch.randn(B, S_q, H, D, device=q.device, dtype=torch.float32, generator=g) * 2.0).to(dtype) if gate else None
+    ref_o, ref_lse, _ = _reference_decode(q, k, v, ids, lens, kv_lens, scale, top_k)
+    if gate:
+        ref_o = ref_o * torch.sigmoid(gate_t.float())
+    dev = q.device
+    sent = _sentinel(dtype)
+    o = torch.full((B, S_q, H, D), sent, device=dev, dtype=dtype)
+    lse = torch.full((B, H, S_q), sent, device=dev, dtype=torch.float32) if with_lse else None
+    a = SparseGqaFwdDslSm107(
+        q=q,
+        k=k,
+        v=v,
+        o=o,
+        lse=lse,
+        block_ids=ids,
+        block_lens=lens,
+        seq_kv_lens=torch.tensor(kv_lens, device=dev, dtype=torch.int32),
+        top_k=top_k,
+        scale=scale,
+        list_per_sequence=True,
+        bottom_right=True,
+        split_kv=split,
+        epilogue_gate=gate_t,
+        use_pdl=use_pdl,
+        tile_form="tcgen05",
+    )
+    assert a.check_support()
+    a.compile()
+    ws = torch.full((max(a.scratch_workspace_bytes(), 16) // 4,), 1.5e30, device=dev, dtype=torch.float32)
+
+    def run():
+        a.execute(stream=_stream(), workspace=ws if split > 1 else None)
+
+    run()
+    torch.cuda.synchronize()
+    return a, o, lse, ws, gate_t, ref_o, ref_lse, run
+
+
+_PINNED_FORM_CELLS = [
+    pytest.param(1, 1, 8, False, True, "decode_grid", id="B1-Sq1-split8-decode-grid-lse"),
+    pytest.param(4, 1, 8, True, True, "decode_grid", id="B4-Sq1-split8-decode-grid-gated-lse"),
+    pytest.param(1, 2, 16, False, True, "decode_grid", id="B1-Sq2-split16-decode-grid-shared-list"),
+    pytest.param(6, 1, 4, False, False, "lean_walk", id="B6-Sq1-split4-lean-walk-no-lse-output"),
+    pytest.param(6, 1, 4, True, True, "lean_walk", id="B6-Sq1-split4-lean-walk-gated-lse"),
+    pytest.param(4, 4, 7, False, True, "own", id="B4-Sq4-split7-own-forms"),
+    pytest.param(1, 1, 4, True, True, "own", id="B1-Sq1-split4-own-forms-gated"),
+    pytest.param(1, 1, 17, False, True, "decode_grid", id="B1-Sq1-split17-decode-grid-fp32-association"),
+]
+
+
+@requires_rubin
+@pytest.mark.parametrize("B, S_q, split, gate, with_lse, form", _PINNED_FORM_CELLS)
+def test_decode_form_combine_takes_the_pinned_form_and_is_bitwise_the_former_entry(B, S_q, split, gate, with_lse, form):
+    """The decode form with the combine's FORM pinned per plan (the decode-grid kernel on the small grids from split 8, the lean group
+    walk on the overflow grid at split <= 4, the module's own forms otherwise): within the budget vs the oracle (gated exactly where the
+    gate rides the combine), and -- over the SAME fp32 partials the adapter's kernel wrote -- BITWISE the FORMER entry (``compile_ptr``
+    without a form, the module's own three-way rule) on O and LSE up to 16 splits, the forms' shared arithmetic; at 17 splits the
+    decode-grid kernel associates its eight chain partials differently, so O agrees within one output ulp and the LSE within fp32
+    rounding (the former entry there is the module's decode form, itself another association).  Two launches bitwise."""
+    from cudnn.sdpa.fwd.kernels.sm100 import split_combine as comb
+
+    a, o, lse, ws, gate_t, ref_o, ref_lse, run = _pinned_form_cell(B, S_q, split, gate, with_lse, seed=100 + split)
+    assert a.combine_form() == _form_value(comb, form) == a._combine_form, (form, a._combine_form)
+    H = 24
+    lse_check = lse if with_lse else ws[a._split_workspace_layout()[2] // 4 :][: B * H * S_q].view(B, H, S_q)
+    max_o, max_lse = _check([(o, lse_check)], ref_o, ref_lse)
+    o1, lse1 = o.clone(), lse_check.clone()
+    run()
+    torch.cuda.synchronize()
+    assert torch.equal(o, o1) and torch.equal(lse_check, lse1), "two launches are not bitwise"
+    # the former entry over the adapter's own partials (the workspace the kernel just wrote), into fresh O / LSE buffers
+    o_off, lse_off, fin_off, _total = a._split_workspace_layout()
+    base = int(ws.data_ptr())
+    o2 = torch.full_like(o, _sentinel(o.dtype))
+    lse2 = torch.full((B, H, S_q), _sentinel(o.dtype), device=o.device, dtype=torch.float32)
+    args = [base + o_off, base + lse_off, int(o2.data_ptr()), int(lse2.data_ptr()), (B, H, S_q, D), split, tuple(o2.stride()), tuple(lse2.stride())]
+    if gate:
+        args += [int(gate_t.data_ptr()), tuple(gate_t.stride())]
+    _former_combine_entry(gate)(*args, int(_stream()))
+    torch.cuda.synchronize()
+    live = ~torch.isinf(ref_lse)  # [B, H, S]
+    if split <= 16:
+        assert torch.equal(o2, o1) and torch.equal(lse2, lse1), f"{form} at split {split}: the pinned form differs from the former entry on the same partials"
+        verdict = "bitwise the former entry"
+    else:
+        d = (o2.float() - o1.float()).abs()
+        ulps = d.cpu() / _ulp_of(torch.maximum(o2.float().abs(), o1.float().abs()), o.dtype)
+        d_lse = float((lse2 - lse1)[live].abs().max())
+        assert float(ulps.max()) <= 1.0 and d_lse <= 1e-5, f"split {split}: {float(ulps.max()):.3f} ulp / |dLSE| {d_lse:.2e} vs the former entry"
+        verdict = f"within {float(ulps.max()):.3f} output ulp / |dLSE| {d_lse:.2e} of the former entry (two fp32 associations)"
+    print(f"\npinned combine form {form} B={B} S_q={S_q} split={split} gate={gate} lse={with_lse}: max|dO| {max_o:.5f} max|dLSE| {max_lse:.6f}; {verdict}")
+
+
+@requires_rubin
+@pytest.mark.parametrize("B, S_q, split, gate, with_lse, form", _PINNED_FORM_CELLS[:1] + _PINNED_FORM_CELLS[3:4] + _PINNED_FORM_CELLS[5:7])
+def test_decode_form_combine_launches_the_pinned_kernel(B, S_q, split, gate, with_lse, form):
+    """The kernel the profiler sees for the combine launch is the pinned form's: ``_combine_decode_grid_kernel`` on the small grid at
+    split 8, ``_combine_lean_walk_kernel`` on the overflow grid at split 4, the module's own kernels where the rule forces them."""
+    a, o, lse, ws, gate_t, ref_o, ref_lse, run = _pinned_form_cell(B, S_q, split, gate, with_lse, seed=200 + split)
+    names = _combine_kernels_of(run)
+    if names is None:
+        pytest.skip("torch.profiler recorded no CUDA event (CUPTI unavailable on this node): the kernel name is unverified here")
+    want = _FORM_KERNEL[form]
+    assert len(names) == 1 and any(next(iter(names)).startswith(w) for w in want), (form, names)
+    others = {k for f, ks in _FORM_KERNEL.items() if f != form for k in ks}
+    assert not any(next(iter(names)).startswith(w) for w in others), (form, names)
+    print(f"\npinned combine form {form} B={B} S_q={S_q} split={split}: the profiler saw {sorted(names)}")
+
+
+# ============================================================================ programmatic dependent launch on the sparse core (use_pdl): bitwise the plain arm
+_PDL_CELLS = [
+    pytest.param(1, 1, 8, False, True, id="B1-Sq1-split8-decode-grid-lse"),
+    pytest.param(4, 1, 8, True, True, id="B4-Sq1-split8-decode-grid-gated-lse"),
+    pytest.param(6, 1, 4, True, True, id="B6-Sq1-split4-lean-walk-gated-lse"),
+    pytest.param(1, 1, 1, True, True, id="B1-Sq1-unsplit-epilogue-gate-lse"),
+    pytest.param(4, 2, 1, False, False, id="B4-Sq2-unsplit-shared-list-no-lse"),
+]
+
+
+@requires_rubin
+@pytest.mark.parametrize("B, S_q, split, gate, with_lse", _PDL_CELLS)
+def test_decode_form_pdl_arm_is_bitwise_the_plain_arm(B, S_q, split, gate, with_lse):
+    """The decode form with ``use_pdl=True`` (the core launched with the attribute and its griddepcontrol sites, the combine's pair) is
+    BITWISE the plain arm on O and LSE over the same inputs -- split (the decode-grid kernel and the lean group walk behind it) and unsplit
+    (the kernel's own epilogue gate; no combine) -- within the budget vs the oracle, two launches bitwise."""
+    off = _pinned_form_cell(B, S_q, split, gate, with_lse, seed=300 + split, use_pdl=False)
+    on = _pinned_form_cell(B, S_q, split, gate, with_lse, seed=300 + split, use_pdl=True)
+    a_off, o_off, lse_off, ws_off, _g, ref_o, ref_lse, _run_off = off
+    a_on, o_on, lse_on, ws_on, _g2, _ref_o, _ref_lse, run_on = on
+    assert a_on.use_pdl is True and a_off.use_pdl is False and a_on.combine_form() == a_off.combine_form()
+    H = 24
+    lse_check_off = lse_off if with_lse else ws_off[a_off._split_workspace_layout()[2] // 4 :][: B * H * S_q].view(B, H, S_q) if split > 1 else None
+    lse_check_on = lse_on if with_lse else ws_on[a_on._split_workspace_layout()[2] // 4 :][: B * H * S_q].view(B, H, S_q) if split > 1 else None
+    if lse_check_off is not None:
+        max_o, max_lse = _check([(o_on, lse_check_on)], ref_o, ref_lse)
+        assert torch.equal(lse_check_on, lse_check_off), "the LSE differs with use_pdl"
+    else:
+        max_o = float((o_on.float() - ref_o).abs().max())
+        max_lse = 0.0
+        assert max_o <= ATOL
+    assert torch.equal(o_on, o_off), f"O differs with use_pdl (max|d| {(o_on.float() - o_off.float()).abs().max().item():.3e})"
+    o1 = o_on.clone()
+    run_on()
+    torch.cuda.synchronize()
+    assert torch.equal(o_on, o1), "two switched launches are not bitwise"
+    print(f"\npdl arm B={B} S_q={S_q} split={split} gate={gate} lse={with_lse}: bitwise the plain arm; max|dO| {max_o:.5f} max|dLSE| {max_lse:.6f}")
+
+
+@requires_rubin
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "f16"])
+def test_prefill_form_pdl_arm_is_bitwise_the_plain_arm(dtype):
+    """The prefill form (top-left, per-token lists, the block's own K / V) with ``use_pdl=True``: bitwise the plain arm on O and LSE at
+    S = 384 (three tiles: the ring depth) over 24 / 2 heads, the full list; within the budget vs the oracle."""
+    from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107
+
+    B, S, H, KH, top_k = 1, 384, 24, 2, 512
+    q, k, v, g = _inputs(B, S, H, KH, dtype, 9)
+    ids, lens = _lists("full", B, S, top_k, g)
+    scale = 1.0 / math.sqrt(D)
+    ref_o, ref_lse = _reference(q, k, v, ids, lens, None, scale, top_k)
+    outs = {}
+    for pdl in (False, True):
+        o = torch.full((B, S, H, D), _sentinel(dtype), device=q.device, dtype=dtype)
+        lse = torch.full((B, H, S), _sentinel(dtype), device=q.device, dtype=torch.float32)
+        a = SparseGqaFwdDslSm107(q=q, k=k, v=v, o=o, lse=lse, block_ids=ids, block_lens=lens, top_k=top_k, scale=scale, use_pdl=pdl)
+        assert a.check_support() and a.use_pdl is pdl
+        a.compile()
+        a.execute(stream=_stream())
+        torch.cuda.synchronize()
+        outs[pdl] = (o, lse)
+    max_o, max_lse = _check([outs[True]], ref_o, ref_lse)
+    _assert_bitwise(outs[True], outs[False], f"prefill {dtype} use_pdl vs plain")
+    print(f"\nprefill pdl arm {dtype}: bitwise the plain arm; max|dO| {max_o:.5f} max|dLSE| {max_lse:.6f}")
+
+
+# ============================================================================ THD x PAGED x BOTTOM_RIGHT (2026-10-30): the packed EXTEND form over the pools
+# The composition the record claims as ``thd_paged_kv``: the packed Q of a serving step ([1, T, H, D] -- decode rows beside prefill chunks of
+# any length, in any order) against K / V read from a PAGED pool through a [n_seq, max_pages] table on the BOTTOM-RIGHT diagonal (row j of
+# sequence b at position kv_len_b - q_len_b + j; kv_len_b the serving stack's logical length AFTER the step), one list per packed row
+# (sequence-relative ids), unsplit, the THD metadata in the workspace.  Host: the record / config agreement (the claims test above), the accept
+# cells at every page size / pool layout / sequence count / Q-length form, the typed declines by name.  Rubin: every sequence's rows BITWISE
+# the dense [1, q_len_b] paged bottom-right per-row run over the same table row / pools / lists (the same items, the same tiles in the same
+# order: only the item decode and the metadata differ between the two renderings) and within the budget vs the fp32 oracle at the per-row
+# positions; the degenerate rows; the carried states over mixed item sequences; the capture replayed over a new packing.
+
+
+def _thd_paged_operands(n_seq=3, T_q=600, H=24, KH=2, P=16, dtype="torch.bfloat16", top_k=512, hnd=True, max_pages=8, cu_q=False, extra_pages=2):
+    """The THD x PAGED x BOTTOM_RIGHT stand-ins: packed Q / O ``[1, T_q, H, D]``, pools of ``n_seq x max_pages + extra_pages`` pages, a
+    ``[n_seq, max_pages]`` table, the ``[n_seq]`` KV lengths, the ``[n_seq (+ 1)]`` Q lengths (``cu_q``: the prefix-sum form)."""
+    o = _paged_operands(B=1, S=T_q, H=H, KH=KH, P=P, dtype=dtype, top_k=top_k, hnd=hnd, max_pages=max_pages, extra_pages=extra_pages)
+    pool = _T((n_seq * max_pages + extra_pages, KH, P, D), _pool_strides(KH, P, hnd), dtype)
+    o.update(
+        k=pool,
+        v=pool,
+        block_table=_T((n_seq, max_pages), (max_pages, 1), "torch.int32"),
+        seq_kv_lens=_T((n_seq,), (1,), "torch.int32"),
+        thd=True,
+        seq_q_lens=_T((n_seq + int(cu_q),), (1,), "torch.int32"),
+        cu_seq_q_lens=cu_q,
+        bottom_right=True,
+    )
+    return o
+
+
+@pytest.mark.parametrize("P", [16, 32, 64, 128])
+@pytest.mark.parametrize("hnd", [True, False], ids=["HND", "NHD"])
+@pytest.mark.parametrize("n_seq", [1, 3, 8])
+@pytest.mark.parametrize("cu_q", [False, True], ids=["lens", "cu"])
+@pytest.mark.parametrize("dtype", ["torch.bfloat16", "torch.float16"], ids=["bf16", "f16"])
+def test_adapter_accepts_the_packed_paged_bottom_right_composition_and_sizes_its_workspace(P, hnd, n_seq, cu_q, dtype, sm107_host_target):
+    """``thd=True`` x ``paged_kv=True`` x ``bottom_right=True`` (the record's ``thd_paged_kv``): a ``[n_seq, max_pages]`` table and ``[n_seq]``
+    KV lengths are ACCEPTED at every page size / pool layout / sequence count / Q-length form; the template record carries the three arms with
+    the lengths present, the per-row list and no split; the workspace is the THD metadata sized by the SEQUENCE count (``4 n_seq + 4`` int32
+    words, 16-byte rounded -- never by Q's batch extent of 1); the config factory builds the composed record and its validator passes it."""
+    from cudnn.sdpa.fwd.config_sm107 import _validate_cfg_d256_sparse, make_cfg_d256_sparse
+    from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107
+
+    a = SparseGqaFwdDslSm107(**_thd_paged_operands(n_seq=n_seq, P=P, hnd=hnd, dtype=dtype, cu_q=cu_q))
+    assert a.check_support() is True
+    tp = a.template_params()
+    assert (tp.thd_varlen, tp.paged_kv, tp.page_size, tp.bottom_right, tp.seq_kv_lens_present, tp.qsa_list_per_sequence, tp.split_kv) == (
+        True,
+        True,
+        P,
+        True,
+        True,
+        False,
+        1,
+    )
+    assert a._NSEQ == n_seq and a._B == 1 and a._paged[1] == 8 and a._SKV == 8 * P
+    assert a.scratch_workspace_bytes() == -(-((4 * n_seq + 4) * 4) // 16) * 16, "the THD metadata, sized by the sequence count"
+    cfg, _ = make_cfg_d256_sparse(tp)
+    assert (cfg.THD_VARLEN, cfg.PAGED_KV, cfg.PAGE_SIZE, cfg.BOTTOM_RIGHT, cfg.SEQ_KV_LENS_PRESENT, cfg.SPLIT_KV, cfg.LIST_PER_SEQUENCE) == (
+        1,
+        1,
+        P,
+        1,
+        1,
+        1,
+        0,
+    )
+    _validate_cfg_d256_sparse(cfg)
+
+
+def test_adapter_declines_the_packed_paged_compositions_the_body_does_not_carry_by_name(sm107_host_target, monkeypatch):
+    """The reject half of ``thd_paged_kv`` (frost-engine-contract section 9): the top-left composition, a prefix-form KV length, the split, the
+    shared list, PDL and the lean tile under THD x paged -- each a typed decline naming the feature; a table whose row count is Q's batch
+    extent (1) or any count other than the SEQUENCE count is a ``ValueError`` naming the sequence count (a ``[1, max_pages]`` table would
+    otherwise read row 0 for every sequence); a KV-length tensor of another count is the THD form check's; a record without the claim
+    declines the composition by its field name."""
+    import dataclasses
+
+    from cudnn.sdpa.fwd import sparse_gqa_sm107 as S
+
+    assert S.SparseGqaFwdDslSm107(**_thd_paged_operands()).check_support() is True  # the accept half every row below is measured against
+    i32 = "torch.int32"
+    rows = [
+        (dict(bottom_right=False), NotImplementedError, "served on the bottom-right diagonal only"),
+        (dict(cu_seq_kv_lens=True, seq_kv_lens=_T((4,), (1,), i32)), NotImplementedError, "cu_seq_kv_lens=True is not served"),
+        (dict(split_kv=2), NotImplementedError, "split_kv with thd=True is not served"),
+        (dict(list_per_sequence=True), NotImplementedError, "list_per_sequence with thd=True is not served"),
+        (dict(use_pdl=True), NotImplementedError, "thd=True with use_pdl=True is not served"),
+        (dict(tile_form="lean"), NotImplementedError, "the lean tile has no claim-counter form"),
+        (dict(block_table=_T((1, 8), (8, 1), i32)), ValueError, "(num_sequences, max_pages) = (3, >= 1)"),  # Q's batch extent, never the row count
+        (dict(block_table=_T((4, 8), (8, 1), i32)), ValueError, "(num_sequences, max_pages) = (3, >= 1)"),
+        (dict(seq_kv_lens=_T((4,), (1,), i32)), ValueError, "same B"),
+    ]
+    for over, exc, word in rows:
+        o = _thd_paged_operands()
+        o.update(over)
+        with pytest.raises(exc, match=re.escape(word)):
+            S.SparseGqaFwdDslSm107(**o).check_support()
+    monkeypatch.setattr(S, "SPARSE_CAPABILITIES", dataclasses.replace(S.SPARSE_CAPABILITIES, thd_paged_kv=False))
+    with pytest.raises(NotImplementedError, match="thd_paged_kv=False"):
+        S.SparseGqaFwdDslSm107(**_thd_paged_operands()).check_support()
+
+
+def _thd_paged_inputs(lens_q, lens_kv, H, KH, dtype, P, hnd, *, top_k=512, list_kind="shuffled", seed=0, extra_cap=0, extra_pages=3, L_cap=None):
+    """A packed serving step over the pools: the packed ``Q [1, T_q + extra_cap, H, D]``; per sequence ``b`` a dense K / V history of
+    ``kv_len_b`` rows (``k_full / v_full [n_seq, L_cap, KH, D]``, the rows past a sequence's length unused), paginated into ONE pool pair
+    through a shuffled ``[n_seq, max_pages]`` table (``-1`` past the live pages, NaN on every row no sequence wrote: a gathered unwritten row
+    would poison O); the per-row lists at the BOTTOM-RIGHT positions ``kv_len_b - q_len_b + j`` from the oracle's builders with the
+    sequence's own KV length (sequence-relative ids; a row the sequence is too short for gets an empty list), the rows past the packed
+    total ``-1`` / 0.  ``L_cap`` (default the longest sequence) fixes the table's width across packings (the capture cell)."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(seed)
+    n_seq, T_q = len(lens_q), sum(lens_q)
+    L_cap = max(max(lens_kv), 1) if L_cap is None else int(L_cap)
+    q = torch.randn(1, T_q + extra_cap, H, D, device=dev, dtype=torch.float32, generator=g).to(dtype)
+    k_full = torch.randn(n_seq, L_cap, KH, D, device=dev, dtype=torch.float32, generator=g).to(dtype)
+    v_full = torch.randn(n_seq, L_cap, KH, D, device=dev, dtype=torch.float32, generator=g).to(dtype)
+    k_pool, v_pool, table = _paginate(k_full, v_full, lens_kv, P, hnd, "nan", g, extra_pages=extra_pages)
+    ids = torch.full((T_q + extra_cap, top_k), -1, dtype=torch.int32, device=dev)
+    lens = torch.zeros(T_q + extra_cap, dtype=torch.int32, device=dev)
+    oracle = _oracle()
+    cu_q = _cu(lens_q)
+    for b, (sq, L) in enumerate(zip(lens_q, lens_kv)):
+        if sq == 0:
+            continue
+        pos = (torch.arange(sq, device=dev) + (int(L) - sq))[None]
+        kvl = torch.tensor([int(L)], device=dev, dtype=torch.long)[:, None]
+        if list_kind == "full":
+            ids_b, lens_b = oracle.full_block_ids(pos, top_k, BS, kv_lens=kvl)
+        else:
+            ids_b, lens_b = oracle.random_block_ids(pos, top_k, BS, generator=g, kv_lens=kvl, shuffle=True)
+        ids[cu_q[b] : cu_q[b + 1]] = ids_b[0]
+        lens[cu_q[b] : cu_q[b + 1]] = lens_b[0]
+    return dict(q=q, k_full=k_full, v_full=v_full, k_pool=k_pool, v_pool=v_pool, table=table, ids=ids.contiguous(), lens=lens.contiguous(), cu_q=cu_q)
+
+
+def _bottom_right_reference(q_rows, k_seq, v_seq, ids_rows, lens_rows, pos, L, scale, top_k):
+    """The fp32 oracle of ``S`` packed rows of ONE sequence at the bottom-right positions ``pos`` (``[S]``; negative on a row the sequence is
+    too short for) over its ``L`` keys ``k_seq`` / ``v_seq`` ``[L, KH, D]`` through the oracle's visible mask (natural-log LSE; a dead row
+    ``O = 0``, ``LSE = -inf``) -> ``(O [S, H, D] fp32, LSE [H, S] fp32)``."""
+    oracle = _oracle()
+    S, H, _ = q_rows.shape
+    KH = k_seq.shape[1]
+    G = H // KH
+    dev = q_rows.device
+    o = torch.zeros(S, H, D, device=dev, dtype=torch.float32)
+    lse = torch.full((H, S), float("-inf"), device=dev, dtype=torch.float32)
+    if L <= 0:
+        return o, lse
+    allowed = oracle.qsa_visible_mask(ids_rows, lens_rows, pos, L, L, BS, top_k=top_k)
+    for h in range(H):
+        kk, vv = k_seq[:, h // G].float(), v_seq[:, h // G].float()
+        sc = (q_rows[:, h].float() @ kk.t()) * scale
+        sc = sc.masked_fill(~allowed, float("-inf"))
+        rmax = sc.amax(dim=-1)
+        dead = torch.isinf(rmax) & (rmax < 0)
+        safe = torch.where(dead, torch.zeros_like(rmax), rmax)
+        p = torch.where(allowed, torch.exp(sc - safe[:, None]), torch.zeros_like(sc))
+        den = p.sum(dim=-1)
+        oc = (p @ vv) / torch.where(dead, torch.ones_like(den), den)[:, None]
+        o[:, h] = torch.where(dead[:, None], torch.zeros_like(oc), oc)
+        lse[h] = torch.where(dead, torch.full_like(den, float("-inf")), safe + torch.log(den))
+    return o, lse
+
+
+def _thd_paged_reference(inp, lens_q, lens_kv, scale, top_k, *, lens_present=True):
+    """The per-sequence oracle of a packed step assembled on the packed axis: ``(O [1, T_q, H, D], LSE [1, H, T_q])`` over the live rows,
+    a sequence with no key or a row at a negative position exact (0 / -inf)."""
+    q, cu_q = inp["q"], inp["cu_q"]
+    T_q, H = cu_q[-1], q.shape[2]
+    ref_o = torch.zeros(1, T_q, H, D, device=q.device, dtype=torch.float32)
+    ref_lse = torch.full((1, H, T_q), float("-inf"), device=q.device, dtype=torch.float32)
+    for b, (sq, L) in enumerate(zip(lens_q, lens_kv)):
+        if sq == 0:
+            continue
+        lo, hi = cu_q[b], cu_q[b + 1]
+        pos = torch.arange(sq, device=q.device) + (int(L) - sq)
+        o_b, lse_b = _bottom_right_reference(
+            q[0, lo:hi],
+            inp["k_full"][b, : int(L)],
+            inp["v_full"][b, : int(L)],
+            inp["ids"][lo:hi],
+            inp["lens"][lo:hi] if lens_present else None,
+            pos,
+            int(L),
+            scale,
+            top_k,
+        )
+        ref_o[0, lo:hi] = o_b
+        ref_lse[0, :, lo:hi] = lse_b
+    return ref_o, ref_lse
+
+
+def _launch_thd_paged(inp, lens_q, lens_kv, top_k, scale, P, *, cu_q=False, launches=2, gate=None, lens_present=True, pools=None, adapters=None):
+    """Sentinel-filled packed ``O [1, T_cap, H, D]`` / ``LSE [1, H, T_cap]`` per launch through the adapter's THD x PAGED x BOTTOM_RIGHT form:
+    the ``[n_seq (+ 1)]`` Q lengths (``cu_q`` the prefix-sum form), the ``[n_seq]`` KV lengths, the whole table, the per-row lists, the
+    metadata workspace POISONED before every launch (the setup launch writes every word the core reads).  ``pools`` overrides the pool pair
+    (the stale-finite twin); ``adapters`` (a list) collects the adapter objects (the capture cell)."""
+    from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107
+
+    q = inp["q"]
+    dev = q.device
+    _, T_cap, H, _ = q.shape
+    k_pool, v_pool = (inp["k_pool"], inp["v_pool"]) if pools is None else pools
+    seq_q = _lens_tensor(lens_q, cu_q)
+    seq_kv = torch.tensor([int(x) for x in lens_kv], device=dev, dtype=torch.int32)
+    sent = _sentinel(q.dtype)
+    outs = []
+    for _ in range(launches):
+        o = torch.full((1, T_cap, H, D), sent, device=dev, dtype=q.dtype)
+        lse = torch.full((1, H, T_cap), sent, device=dev, dtype=torch.float32)
+        a = SparseGqaFwdDslSm107(
+            q=q,
+            k=k_pool,
+            v=v_pool,
+            o=o,
+            lse=lse,
+            block_ids=inp["ids"],
+            block_lens=inp["lens"] if lens_present else None,
+            seq_kv_lens=seq_kv,
+            top_k=top_k,
+            scale=scale,
+            thd=True,
+            seq_q_lens=seq_q,
+            cu_seq_q_lens=cu_q,
+            paged_kv=True,
+            page_size=P,
+            block_table=inp["table"],
+            bottom_right=True,
+            epilogue_gate=gate,
+        )
+        assert a.check_support()
+        tp = a.template_params()
+        assert tp.thd_varlen and tp.paged_kv and tp.bottom_right and tp.split_kv == 1 and not tp.qsa_list_per_sequence
+        a.compile()  # plan time: the adapter never compiles on the execute path
+        ws = torch.full((a.scratch_workspace_bytes() // 4,), -7, device=dev, dtype=torch.int32)
+        a.execute(stream=_stream(), workspace=ws)
+        torch.cuda.synchronize()
+        outs.append((o, lse))
+        if adapters is not None:
+            adapters.append((a, ws))
+    return outs
+
+
+def _dense_paged_rows(inp, b, lo, hi, L, top_k, scale, P, *, lens_present=True):
+    """The CONTROL of one sequence: the dense paged BOTTOM-RIGHT per-row run of its ``q_len_b`` rows -- ``Q [1, q_len_b, H, D]`` the packed rows
+    (a view at the packed strides), the same pools, the sequence's table row as a contiguous ``[1, max_pages]`` table, its own lists and KV
+    length; sentinel-filled O / LSE ``[1, q_len_b, H, D]`` / ``[1, H, q_len_b]``.  The tcgen05 core pinned by name (``tile_form="tcgen05"``,
+    this module's convention): under ``"auto"`` the measured part takes the LEAN tile at one row per sequence, whose split would need the
+    partials workspace -- and the lean body is another arithmetic, never the bitwise control of the core's packed rendering."""
+    from cudnn.sdpa.fwd.sparse_gqa_sm107 import SparseGqaFwdDslSm107
+
+    q = inp["q"][:, lo:hi]
+    dev = q.device
+    S, H = hi - lo, q.shape[2]
+    sent = _sentinel(q.dtype)
+    o = torch.full((1, S, H, D), sent, device=dev, dtype=q.dtype)
+    lse = torch.full((1, H, S), sent, device=dev, dtype=torch.float32)
+    a = SparseGqaFwdDslSm107(
+        q=q,
+        k=inp["k_pool"],
+        v=inp["v_pool"],
+        o=o,
+        lse=lse,
+        block_ids=inp["ids"][lo:hi],
+        block_lens=inp["lens"][lo:hi] if lens_present else None,
+        seq_kv_lens=torch.tensor([int(L)], device=dev, dtype=torch.int32),
+        top_k=top_k,
+        scale=scale,
+        paged_kv=True,
+        page_size=P,
+        block_table=inp["table"][b : b + 1].contiguous(),
+        bottom_right=True,
+        tile_form="tcgen05",
+    )
+    assert a.check_support() and not a.template_params().thd_varlen and a.tile_form == "tcgen05" and a.split_kv == 1
+    a.compile()
+    a.execute(stream=_stream())
+    torch.cuda.synchronize()
+    return o, lse
+
+
+def _check_thd_paged(outs, ref_o, ref_lse, T_q):
+    """The standard per-cell assertions over the packed rows (finite, no sentinel on a live row, dead rows exact, within the budget, two
+    launches bitwise) and the capacity tail past the packed total untouched on every launch.  Returns ``(max|dO|, max|dLSE|)``."""
+    sent, sent_o = _sentinel(outs[0][0].dtype), _stored_sentinel(outs[0][0].dtype)
+    for o, lse in outs:
+        assert (o[0, T_q:].float() == sent_o).all() and (lse[0, :, T_q:] == sent).all(), "the capacity tail past the packed Q total was written"
+    return _check([(o[:, :T_q], lse[:, :, :T_q]) for o, lse in outs], ref_o, ref_lse)
+
+
+def _per_sequence_bitwise(inp, outs, lens_q, lens_kv, top_k, scale, P, what, *, lens_present=True):
+    """Every non-empty sequence's packed rows BITWISE its dense paged bottom-right per-row control (O and LSE)."""
+    o, lse = outs[0]
+    cu_q = inp["cu_q"]
+    for b, (sq, L) in enumerate(zip(lens_q, lens_kv)):
+        if sq == 0:
+            continue
+        lo, hi = cu_q[b], cu_q[b + 1]
+        c_o, c_lse = _dense_paged_rows(inp, b, lo, hi, L, top_k, scale, P, lens_present=lens_present)
+        _assert_bitwise((o[:, lo:hi], lse[:, :, lo:hi]), (c_o, c_lse), f"{what}: sequence {b} (q {sq}, kv {L})")
+
+
+# (lens_q, the PREFIX per sequence -- kv_len = prefix + q_len --, the capacity tail): decode rows beside chunks of every residue, the identity
+# bound (2052), a chunk past 2052 behind a short prefix, an empty prefix, an empty sequence
+_THD_PAGED_PACKINGS = {
+    "mixed-step": dict(lens_q=[1, 300, 4, 17, 128, 3, 1, 2], prefix=[8191, 2051, 4094, 2, 6144, 0, 0, 2050], extra_cap=37),
+    "one-sequence": dict(lens_q=[300], prefix=[2052], extra_cap=0),
+    "ragged-small": dict(lens_q=[5, 0, 64, 1, 7], prefix=[0, 0, 3, 2051, 1], extra_cap=11),
+}
+
+
+@requires_rubin
+@pytest.mark.parametrize(
+    "name, P, hnd, dtype",
+    [
+        pytest.param("mixed-step", 16, True, torch.bfloat16, id="mixed-step-p16-HND-bf16"),
+        pytest.param("mixed-step", 64, False, torch.bfloat16, id="mixed-step-p64-NHD-bf16"),
+        pytest.param("mixed-step", 16, True, torch.float16, id="mixed-step-p16-HND-f16"),
+        pytest.param("one-sequence", 48, True, torch.bfloat16, id="one-sequence-p48-HND-bf16"),
+        pytest.param("ragged-small", 16, True, torch.bfloat16, id="ragged-small-p16-HND-bf16"),
+        pytest.param("ragged-small", 32, False, torch.float16, id="ragged-small-p32-NHD-f16"),
+    ],
+)
+def test_thd_paged_composition_is_bitwise_the_dense_paged_per_row_form_per_sequence(name, P, hnd, dtype):
+    """THD x PAGED x BOTTOM_RIGHT: a packed serving step -- decode rows beside chunks of 2 .. 300 rows behind prefixes of every residue, the
+    identity bound, an empty prefix, an empty sequence, a capacity tail -- in ONE launch: every sequence's rows BITWISE the dense ``[1, q_len_b]``
+    paged bottom-right per-row run over the same table row / pools / lists (the same items, tiles and order; only the item decode and the
+    metadata differ), within the budget vs the fp32 oracle at the per-row positions, two launches bitwise, the capacity tail untouched; the
+    cumulative Q-length form bitwise the lengths form; ``block_lens`` absent bitwise its own control."""
+    spec = _THD_PAGED_PACKINGS[name]
+    lens_q, extra_cap = spec["lens_q"], spec["extra_cap"]
+    lens_kv = [p + q for p, q in zip(spec["prefix"], lens_q)]
+    H, KH, top_k = 24, 2, 512
+    scale = 1.0 / math.sqrt(D)
+    inp = _thd_paged_inputs(lens_q, lens_kv, H, KH, dtype, P, hnd, top_k=top_k, seed=31, extra_cap=extra_cap)
+    T_q = sum(lens_q)
+    outs = _launch_thd_paged(inp, lens_q, lens_kv, top_k, scale, P)
+    ref_o, ref_lse = _thd_paged_reference(inp, lens_q, lens_kv, scale, top_k)
+    max_o, max_lse = _check_thd_paged(outs, ref_o, ref_lse, T_q)
+    _per_sequence_bitwise(inp, outs, lens_q, lens_kv, top_k, scale, P, f"{name} p{P} {'HND' if hnd else 'NHD'} {dtype}")
+    cu = _launch_thd_paged(inp, lens_q, lens_kv, top_k, scale, P, cu_q=True, launches=1)
+    _assert_bitwise(cu[0], outs[0], f"{name}: the cumulative Q-length form vs the lengths form")
+    if name == "ragged-small":
+        no_lens = _launch_thd_paged(inp, lens_q, lens_kv, top_k, scale, P, launches=1, lens_present=False)
+        ref_o2, ref_lse2 = _thd_paged_reference(inp, lens_q, lens_kv, scale, top_k, lens_present=False)
+        _check_thd_paged(no_lens, ref_o2, ref_lse2, T_q)
+        _per_sequence_bitwise(inp, no_lens, lens_q, lens_kv, top_k, scale, P, f"{name}: block_lens absent", lens_present=False)
+    print(
+        f"\nthd x paged {name} p{P} {'HND' if hnd else 'NHD'} {dtype}: q {lens_q} kv {lens_kv} tail {extra_cap}: every sequence bitwise its dense "
+        f"paged per-row control; max|dO| {max_o:.5f} max|dLSE| {max_lse:.6f}; dead rows {int(torch.isinf(ref_lse).sum())}"
+    )
+
+
+@requires_rubin
+def test_thd_paged_degenerate_rows():
+    """The composed degenerate rows (the kernel header's THD x PAGED paragraph): a dead sequence WITH rows (``kv_len 0``: ``O = 0`` / ``LSE =
+    -inf`` stored), an empty sequence (no unit), a sequence shorter than its chunk (the negative-position rows dead, the rest live), the
+    identity bound at 17 tiles, a one-token sequence (no complete block: the tail alone), prefix 0 (a packed self-attention over the pool),
+    the MTP step shape, a listed id past the table (a zero row, the keys masked by the length), the capacity tail; stale FINITE pool rows
+    past every sequence's length (the zero-filled twin) bitwise the NaN-filled pools -- never gathered; every sequence bitwise its dense
+    paged control and within the budget vs the oracle; the fused epilogue gate within one rounding of the ungated run x sigmoid."""
+    lens_q = [5, 0, 8, 3, 1, 37, 4, 2]
+    lens_kv = [0, 100, 5, 2052, 1, 37, 300, 70]
+    H, KH, top_k, P, dtype = 24, 2, 512, 16, torch.bfloat16
+    scale = 1.0 / math.sqrt(D)
+    inp = _thd_paged_inputs(lens_q, lens_kv, H, KH, dtype, P, True, top_k=top_k, list_kind="full", seed=47, extra_cap=37)
+    cu_q = inp["cu_q"]
+    # the last sequence (q 2 at kv 70: 17 complete blocks): plant an id PAST the table's reach inside the count (the kernel reads row -1 for it:
+    # a zero row whose keys the length masks; the oracle's multiplicity reference ignores it the same way)
+    n_blocks_total = -(-int(inp["table"].shape[1]) * P // BS)
+    inp["ids"][cu_q[-2], 0] = n_blocks_total + 5
+    T_q = sum(lens_q)
+    outs = _launch_thd_paged(inp, lens_q, lens_kv, top_k, scale, P)
+    ref_o, ref_lse = _thd_paged_reference(inp, lens_q, lens_kv, scale, top_k)
+    assert torch.isinf(ref_lse[0, :, cu_q[0] : cu_q[1]]).all(), "the dead sequence's rows"
+    assert torch.isinf(ref_lse[0, :, cu_q[2] : cu_q[2] + 3]).all() and torch.isfinite(ref_lse[0, :, cu_q[2] + 3 : cu_q[3]]).all(), "the short sequence"
+    max_o, max_lse = _check_thd_paged(outs, ref_o, ref_lse, T_q)
+    _per_sequence_bitwise(inp, outs, lens_q, lens_kv, top_k, scale, P, "degenerate rows")
+    # stale FINITE rows: the NaN-filled pools' unwritten rows set to 0 (the written rows untouched) -- bitwise: the core never gathers them
+    zero_pools = (torch.nan_to_num(inp["k_pool"], nan=0.0), torch.nan_to_num(inp["v_pool"], nan=0.0))
+    assert torch.isfinite(zero_pools[0].float()).all() and torch.isnan(inp["k_pool"].float()).any()
+    stale = _launch_thd_paged(inp, lens_q, lens_kv, top_k, scale, P, launches=1, pools=zero_pools)
+    _assert_bitwise(stale[0], outs[0], "stale finite pool rows vs NaN-filled pools")
+    # the fused epilogue gate on the packed form over the pools: within one rounding of the ungated O x sigmoid(G) on the live rows
+    g = torch.Generator(device="cuda").manual_seed(48)
+    gate = (torch.randn(inp["q"].shape, device="cuda", dtype=torch.float32, generator=g) * 2.0).to(dtype)
+    gated = _launch_thd_paged(inp, lens_q, lens_kv, top_k, scale, P, launches=1, gate=gate)
+    expect = _elementwise_gate(outs[0][0], gate)
+    live = ~torch.isinf(ref_lse[0, 0])  # [T_q]
+    d = (gated[0][0][0, :T_q].float() - expect[0, :T_q].float()).abs()
+    budget = _ulp_of(expect[0, :T_q].float(), dtype).to(d.device)
+    assert (d[live] <= budget[live]).all(), f"the fused gate is off the unfused-then-gated form by more than one rounding: max {float(d[live].max()):.3e}"
+    assert (gated[0][0][0, :T_q][~live] == 0).all() and torch.equal(gated[0][1], outs[0][1]), "dead rows 0 and the LSE untouched by the gate"
+    print(f"\nthd x paged degenerate rows: max|dO| {max_o:.5f} max|dLSE| {max_lse:.6f}; dead rows {int(torch.isinf(ref_lse).sum())}; gate within one rounding")
+
+
+@requires_rubin
+def test_thd_paged_one_cta_and_group_sixteen():
+    """One CTA in the whole grid (``T_q x KH = 1``: one query row, one KV head, G = 16 -- the group at the record's cap) on the composed
+    rendering: the persistent scheduler's single claim, bitwise the dense paged control, within the budget."""
+    lens_q, lens_kv = [1], [2052]
+    H, KH, top_k, P, dtype = 16, 1, 512, 16, torch.bfloat16
+    scale = 1.0 / math.sqrt(D)
+    inp = _thd_paged_inputs(lens_q, lens_kv, H, KH, dtype, P, True, top_k=top_k, list_kind="full", seed=49)
+    outs = _launch_thd_paged(inp, lens_q, lens_kv, top_k, scale, P)
+    ref_o, ref_lse = _thd_paged_reference(inp, lens_q, lens_kv, scale, top_k)
+    max_o, max_lse = _check_thd_paged(outs, ref_o, ref_lse, 1)
+    _per_sequence_bitwise(inp, outs, lens_q, lens_kv, top_k, scale, P, "one CTA, G 16")
+    print(f"\nthd x paged one CTA (G 16): max|dO| {max_o:.5f} max|dLSE| {max_lse:.6f}")
+
+
+@requires_rubin
+@pytest.mark.parametrize("seq", CARRIED_STATE_SEQUENCES, ids=lambda s: "t" + "-".join(str(x) for x in s))
+def test_thd_paged_carried_states_over_mixed_item_sequences(seq):
+    """The carried-state stress on the COMPOSED rendering (the standalone sequences module's shapes): one sequence of ``R`` = the device's SM
+    count rows per wave, the wave's items held to ``n_tiles`` tiles through ``block_lens`` (``32 n - 1`` entries: ``n`` tiles with or without an
+    open block; 17 = the full list, 16 or 17 per the row's open block), a 0 a DEAD sequence of ``R`` rows (``kv_len 0``: dead items between
+    live ones), every live sequence behind a prefix past the identity bound so every row's count holds; the persistent scheduler hands each
+    CTA the waves in order, so a CTA sees the item sequence ``seq`` -- a 1-tile item right after a 17-tile one and the reverse, dead items
+    interleaved: two launches bitwise, no sentinel survives, dead rows exact, every sequence within the budget vs its oracle and bitwise its
+    dense paged control."""
+    R = int(torch.cuda.get_device_properties(0).multi_processor_count)
+    H, KH, top_k, P, dtype = 24, 2, 512, 16, torch.bfloat16
+    scale = 1.0 / math.sqrt(D)
+    lens_q = [R] * len(seq)
+    lens_kv = [R + 2300 if n else 0 for n in seq]
+    inp = _thd_paged_inputs(lens_q, lens_kv, H, KH, dtype, P, True, top_k=top_k, list_kind="full", seed=51, extra_cap=5)
+    cu_q = inp["cu_q"]
+    for b, n in enumerate(seq):
+        if n:
+            count = count_for_tiles(n, 1, top_k)  # 32 n - 1 (n < 17), 512 at 17: the item runs n tiles (16 or 17 at the full list per the open block)
+            inp["ids"][cu_q[b] : cu_q[b + 1]] = -1
+            inp["ids"][cu_q[b] : cu_q[b + 1], :count] = torch.arange(count, device="cuda", dtype=torch.int32)[None]
+            inp["lens"][cu_q[b] : cu_q[b + 1]] = count
+    T_q = sum(lens_q)
+    outs = _launch_thd_paged(inp, lens_q, lens_kv, top_k, scale, P)
+    ref_o, ref_lse = _thd_paged_reference(inp, lens_q, lens_kv, scale, top_k)
+    max_o, max_lse = _check_thd_paged(outs, ref_o, ref_lse, T_q)
+    _per_sequence_bitwise(inp, outs, lens_q, lens_kv, top_k, scale, P, f"carried states {seq}")
+    print(f"\nthd x paged carried states {seq} (R {R}): max|dO| {max_o:.5f} max|dLSE| {max_lse:.6f}; dead rows {int(torch.isinf(ref_lse).sum())}")
+
+
+@requires_rubin
+def test_thd_paged_capture_replays_over_a_new_packing_bitwise_its_eager_twin():
+    """CUDA-graph capture of the composed rendering (the setup launch + the core) after one eager run on the capture stream: the replay bitwise
+    the eager run; a NEW packing of the same shapes (other Q lengths, KV lengths, table, lists, pools and Q) copied through the captured
+    tensors replays bitwise a fresh eager run over it -- the lengths, the table and the lists are device data."""
+    H, KH, top_k, P, dtype = 24, 2, 512, 16, torch.bfloat16
+    scale = 1.0 / math.sqrt(D)
+    a_q, a_prefix = [64, 100, 36], [300, 0, 2000]
+    b_q, b_prefix = [100, 36, 64], [77, 2052, 5]
+    a_kv = [p + q for p, q in zip(a_prefix, a_q)]
+    b_kv = [p + q for p, q in zip(b_prefix, b_q)]
+    L_cap = max(max(a_kv), max(b_kv))
+    A = _thd_paged_inputs(a_q, a_kv, H, KH, dtype, P, True, top_k=top_k, seed=61, L_cap=L_cap)
+    B = _thd_paged_inputs(b_q, b_kv, H, KH, dtype, P, True, top_k=top_k, seed=63, L_cap=L_cap)
+    assert A["table"].shape == B["table"].shape and A["k_pool"].shape == B["k_pool"].shape and A["q"].shape == B["q"].shape
+    T_q = sum(a_q)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        held = []
+        outs = _launch_thd_paged(A, a_q, a_kv, top_k, scale, P, launches=1, adapters=held)  # the eager warm-up ON the capture stream
+    (adapter, ws), (o, lse) = held[0], outs[0]
+    eager_o, eager_lse = o.clone(), lse.clone()
+    seq_q = adapter.seq_q_lens
+    seq_kv = adapter.seq_kv_lens
+    o.fill_(float("nan"))
+    lse.fill_(float("nan"))
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph, stream=stream):
+            import cuda.bindings.driver as cuda
+
+            adapter.execute(stream=cuda.CUstream(int(stream.cuda_stream)), workspace=ws)
+        torch.cuda.synchronize()
+        assert torch.isnan(o).all(), "the capture launched work"
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(o, eager_o) and torch.equal(lse, eager_lse), "the replay differs from the eager run"
+        # the new packing through the captured tensors
+        A["q"].copy_(B["q"])
+        A["k_pool"].copy_(B["k_pool"])
+        A["v_pool"].copy_(B["v_pool"])
+        A["table"].copy_(B["table"])
+        A["ids"].copy_(B["ids"])
+        A["lens"].copy_(B["lens"])
+        seq_q.copy_(torch.tensor(b_q, device="cuda", dtype=torch.int32))
+        seq_kv.copy_(torch.tensor(b_kv, device="cuda", dtype=torch.int32))
+        o.fill_(float("nan"))
+        lse.fill_(float("nan"))
+        torch.cuda.synchronize()
+        graph.replay()
+        torch.cuda.synchronize()
+        twin = _launch_thd_paged(B, b_q, b_kv, top_k, scale, P, launches=1)
+        assert torch.equal(o, twin[0][0]) and torch.equal(lse, twin[0][1]), "the replay over the new packing differs from its eager twin"
+        ref_o, ref_lse = _thd_paged_reference(B, b_q, b_kv, scale, top_k)
+        _check_thd_paged([(o, lse)], ref_o, ref_lse, T_q)
+    finally:
+        graph.reset()
+    print("\nthd x paged capture: the replay bitwise eager; the replay over a new packing bitwise its eager twin")

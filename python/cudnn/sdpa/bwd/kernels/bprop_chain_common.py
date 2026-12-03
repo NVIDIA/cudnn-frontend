@@ -37,7 +37,9 @@ by the SM100 and SM107 adapters; a module at THIS level names the shared
 ownership, per the ``kernels/__init__.py`` layout rule.  The ``dot`` /
 ``reduce`` / ``dsink`` bodies are byte-identical to their pre-move form apart
 from the two trailing ``None``-specialized descale operands of the ``dot``
-kernel (``None`` on every half-precision caller: the branch folds out).
+kernel (``None`` on every half-precision caller: the branch folds out), the
+large-grid block decoder and widened delta addressing. Ordinary launch grids
+and each row's reduction order remain unchanged.
 """
 
 from typing import Optional, Type
@@ -47,6 +49,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.experimental import primitives as prims
 
+from cudnn.frost.tile_dsl.thd import thd_port_origin
 from cudnn.frost.tile_dsl.pointwise import atomic_max_f32_bits, fmax_f32, warp_abs_max_f32_shfl
 from cudnn.sdpa.bwd.config_sm120 import ROW_ROUND
 from cudnn.sdpa.bwd.kernels.sm120._common import _COPY_ELEMS, _LOG2E, ceil_div, wide_index
@@ -60,6 +63,16 @@ from cudnn.sdpa.bwd.kernels.sm120._common import _COPY_ELEMS, _LOG2E, ceil_div, 
 # (``sm100/prepared_host.py``); the SM107 host reads them from here.
 DOT_Q_TILE = 128
 DOT_CHUNK_ELEMS = 64
+
+
+def _dot_launch_grid(q_blocks: int, heads: int, batch: int):
+    """Keep existing grids; flatten only when CUDA's y/z limits require it."""
+    if heads <= 65535 and batch <= 65535:
+        return (q_blocks, heads, batch), 0
+    work = q_blocks * heads * batch
+    if work > 2**31 - 1:
+        raise ValueError("backward delta launch exceeds the flat grid.x limit")
+    return (work, 1, 1), q_blocks
 
 
 @cute.kernel
@@ -77,6 +90,11 @@ def dot_do_o_kernel(
     deterministic: cutlass.Constexpr[bool],
     descale_o: Optional[cute.Tensor],  # fp32 [1] device scalar (FP8 O payload); None = half-precision O
     descale_do: Optional[cute.Tensor],  # fp32 [1] device scalar (FP8 dO payload); paired with descale_o
+    thd_meta=None,
+    thd_origins=None,
+    thd_origin_rows: cutlass.Constexpr = (-1, -1),
+    thd_n_batch: cutlass.Int32 = 0,
+    flat_q_blocks: cutlass.Constexpr[int] = 0,
 ):
     if cutlass.const_expr(use_pdl):
         cute.arch.griddepcontrol_launch_dependents()
@@ -89,6 +107,11 @@ def dot_do_o_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     S_Q = o.shape[1]
     H = o.shape[2]
+    if cutlass.const_expr(flat_q_blocks > 0):
+        owner = q_block // flat_q_blocks
+        q_block = q_block % flat_q_blocks
+        head = owner % H
+        batch = owner // H
     S_Q_R = ceil_div(S_Q, ROW_ROUND) * ROW_ROUND
     Q_TILE = q_tile
 
@@ -101,7 +124,12 @@ def dot_do_o_kernel(
     o_batch_stride, o_seq_stride, o_head_stride, _ = o.stride
     do_batch_stride, do_seq_stride, do_head_stride, _ = do.stride
     compact = (S_Q * H * D_V, H * D_V, D_V)
-    io_strided = o.shape[3] != D_V or (o_batch_stride, o_seq_stride, o_head_stride) != compact or (do_batch_stride, do_seq_stride, do_head_stride) != compact
+    io_strided = (
+        thd_meta is not None
+        or o.shape[3] != D_V
+        or (o_batch_stride, o_seq_stride, o_head_stride) != compact
+        or (do_batch_stride, do_seq_stride, do_head_stride) != compact
+    )
     if cutlass.const_expr(io_strided):
         o_base = wide_index(batch, o) * o_batch_stride + wide_index(q_block, o) * Q_TILE * o_seq_stride + wide_index(head, o) * o_head_stride
         do_base = wide_index(batch, do) * do_batch_stride + wide_index(q_block, do) * Q_TILE * do_seq_stride + wide_index(head, do) * do_head_stride
@@ -114,8 +142,18 @@ def dot_do_o_kernel(
         # address at 2^32 elements (B1 S64K H128, B32 S2K H128).  Promote the block indices BEFORE the multiply when
         # the declared span needs Int64 (`wide_index` is the identity below it: smaller shapes render unchanged).
         base = ((wide_index(batch, o) * S_Q + wide_index(q_block, o) * Q_TILE) * H + wide_index(head, o)) * D_V
-    delta_base = (batch * H + head) * S_Q_R + q_block * Q_TILE
+    delta_base = (wide_index(batch, delta) * H + wide_index(head, delta)) * S_Q_R + wide_index(q_block, delta) * Q_TILE
     q_left = S_Q - q_block * Q_TILE
+    if cutlass.const_expr(thd_meta is not None):
+        meta = cutlass.make_array_view(thd_meta)
+        start = cutlass.Int32(meta[thd_n_batch + batch])
+        length = cutlass.Int32(meta[thd_n_batch + batch + 1]) - start
+        o_token = thd_port_origin(thd_origins, thd_origin_rows[0], batch, start)
+        do_token = thd_port_origin(thd_origins, thd_origin_rows[1], batch, start)
+        o_base = (o_token + cutlass.Int64(q_block) * Q_TILE) * cutlass.Int64(o_seq_stride) + cutlass.Int64(head) * o_head_stride
+        do_base = (do_token + cutlass.Int64(q_block) * Q_TILE) * cutlass.Int64(do_seq_stride) + cutlass.Int64(head) * do_head_stride
+        delta_base = cutlass.Int64(head) * cutlass.Int64(delta.stride[1]) + cutlass.Int64(start) + cutlass.Int64(q_block) * Q_TILE
+        q_left = length - q_block * Q_TILE
 
     threads_per_row = chunk_elems // _COPY_ELEMS
     rows_per_pass = 256 // threads_per_row
@@ -138,15 +176,39 @@ def dot_do_o_kernel(
                             for kk in cutlass.range_constexpr(_COPY_ELEMS):
                                 acc = acc + ov[kk].to(cutlass.Float32) * dov[kk].to(cutlass.Float32)
                     else:
-                        ov = (o_ptr + o_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
-                        dov = (do_ptr + do_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
+                        if cutlass.const_expr(
+                            (D_V == 256 and o.element_type == cutlass.BFloat16 and do.element_type == cutlass.BFloat16)
+                            and (o.iterator.alignment >= 16 and do.iterator.alignment >= 16)
+                            and (o_batch_stride % 8 == 0 and o_seq_stride % 8 == 0 and o_head_stride % 8 == 0)
+                            and (do_batch_stride % 8 == 0 and do_seq_stride % 8 == 0 and do_head_stride % 8 == 0)
+                        ):
+                            # Pitched BF16 rows retain 16-byte alignment when
+                            # every physical origin and eight-element lane
+                            # offset does. Keep the original arithmetic order.
+                            ov = (o_ptr + o_off + chunk * chunk_elems).load(alignment=16, count=_COPY_ELEMS)
+                            dov = (do_ptr + do_off + chunk * chunk_elems).load(alignment=16, count=_COPY_ELEMS)
+                        else:
+                            ov = (o_ptr + o_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
+                            dov = (do_ptr + do_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
                         for kk in cutlass.range_constexpr(_COPY_ELEMS):
                             acc = acc + ov[kk].to(cutlass.Float32) * dov[kk].to(cutlass.Float32)
             else:
                 g_off = base + row * row_stride + col0
                 for chunk in cutlass.range_constexpr(n_chunks):
-                    ov = (o_ptr + g_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
-                    dov = (do_ptr + g_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
+                    if cutlass.const_expr(
+                        D_V == 256
+                        and o.element_type == cutlass.BFloat16
+                        and do.element_type == cutlass.BFloat16
+                        and o.iterator.alignment >= 16
+                        and do.iterator.alignment >= 16
+                    ):
+                        # Compact D256 BF16 rows and eight-element lane offsets
+                        # preserve each input's declared 16-byte base alignment.
+                        ov = (o_ptr + g_off + chunk * chunk_elems).load(alignment=16, count=_COPY_ELEMS)
+                        dov = (do_ptr + g_off + chunk * chunk_elems).load(alignment=16, count=_COPY_ELEMS)
+                    else:
+                        ov = (o_ptr + g_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
+                        dov = (do_ptr + g_off + chunk * chunk_elems).load(count=_COPY_ELEMS)
                     for kk in cutlass.range_constexpr(_COPY_ELEMS):
                         acc = acc + ov[kk].to(cutlass.Float32) * dov[kk].to(cutlass.Float32)
         # Allreduce over the threads sharing the row (lane-contiguous).
@@ -162,7 +224,13 @@ def dot_do_o_kernel(
         if cutlass.const_expr(descale_o is not None):
             acc = acc * dsc_o_do
         if tidx % threads_per_row == 0:
-            (delta_ptr + delta_base + row).store(acc)
+            if cutlass.const_expr(thd_meta is not None):
+                # Compact scratch has no padding between sequences. Overshooting
+                # rows must never erase the next sequence's live delta.
+                if row < q_left:
+                    (delta_ptr + delta_base + row).store(acc)
+            else:
+                (delta_ptr + delta_base + row).store(acc)
 
     if cutlass.const_expr(use_pdl):
         cute.arch.griddepcontrol_wait()
@@ -216,8 +284,9 @@ def dot_do_o_host(
     stream: cuda_driver.CUstream,
 ):
     q_blocks = ceil_div(o.shape[1], q_tile)
-    dot_do_o_kernel(o, do, delta, dq_accum, dq_sem, q_tile, D_QK, D_V, chunk_elems, use_pdl, deterministic, None, None).launch(
-        grid=(q_blocks, o.shape[2], o.shape[0]),
+    grid, flat_q_blocks = _dot_launch_grid(q_blocks, o.shape[2], o.shape[0])
+    dot_do_o_kernel(o, do, delta, dq_accum, dq_sem, q_tile, D_QK, D_V, chunk_elems, use_pdl, deterministic, None, None, flat_q_blocks=flat_q_blocks).launch(
+        grid=grid,
         block=(256, 1, 1),
         stream=stream,
         use_pdl=use_pdl,
@@ -241,11 +310,40 @@ def dot_do_o_scaled_host(
     descales).  The dQ accumulator / relay slots of the SM120 chain do not exist
     here, so they are not in the signature."""
     q_blocks = ceil_div(o.shape[1], q_tile)
-    dot_do_o_kernel(o, do, delta, None, None, q_tile, D_V, D_V, chunk_elems, False, False, descale_o, descale_do).launch(
-        grid=(q_blocks, o.shape[2], o.shape[0]),
+    grid, flat_q_blocks = _dot_launch_grid(q_blocks, o.shape[2], o.shape[0])
+    dot_do_o_kernel(o, do, delta, None, None, q_tile, D_V, D_V, chunk_elems, False, False, descale_o, descale_do, flat_q_blocks=flat_q_blocks).launch(
+        grid=grid,
         block=(256, 1, 1),
         stream=stream,
     )
+
+
+@cute.jit
+def dot_do_o_thd_origins_host(
+    o, do, delta, meta, origins, n_batch: cutlass.Constexpr[int], max_sq: cutlass.Constexpr[int], origin_rows: cutlass.Constexpr, D: cutlass.Constexpr, stream
+):
+    """Stream caller O/dO at independent origins into compact delta scratch."""
+    grid, flat_q_blocks = _dot_launch_grid(ceil_div(max_sq, DOT_Q_TILE), o.shape[2], n_batch)
+    dot_do_o_kernel(
+        o,
+        do,
+        delta,
+        None,
+        None,
+        DOT_Q_TILE,
+        D,
+        D,
+        DOT_CHUNK_ELEMS,
+        False,
+        False,
+        None,
+        None,
+        meta,
+        origins,
+        origin_rows,
+        cutlass.Int32(n_batch),
+        flat_q_blocks,
+    ).launch(grid=grid, block=(256, 1, 1), stream=stream)
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +388,12 @@ def _reduce_group_vec(
     for e in cutlass.range_constexpr(VEC):
         acc[e] = cutlass.Float32(0.0)
     for g in cutlass.range_constexpr(group):
-        part = (ws_ptr + ws_base + g * D).load(count=VEC)
+        if cutlass.const_expr(D == 256 and io_dtype == cutlass.BFloat16):
+            # The workspace is aligned; D256 rows and eight-element vectors
+            # preserve 16-byte alignment for both BF16 and FP32 partials.
+            part = (ws_ptr + ws_base + g * D).load(alignment=16, count=VEC)
+        else:
+            part = (ws_ptr + ws_base + g * D).load(count=VEC)
         for e in cutlass.range_constexpr(VEC):
             acc[e] = acc[e] + part[e].to(cutlass.Float32)
     vec = cutlass.Vector.from_elements(tuple(acc[e].to(io_dtype) for e in range(VEC)), io_dtype)
@@ -484,7 +587,9 @@ def dkv_reduce_kernel(
                 wide=wide,
             )
         else:
-            v_in_range = gidx < K_VECS + V_VECS
+            # A dK vector rejected by row_limit still belongs to the dK
+            # interval. It must not become a negative-index dV vector.
+            v_in_range = (gidx >= K_VECS) & (gidx < K_VECS + V_VECS)
             if cutlass.const_expr(row_limit is not None):
                 v_in_range = v_in_range & (cutlass.Int32((((gvec - K_VECS * VEC) // D_V) // H_KV) % S_KV) < _row_limit_value(row_limit))
             if v_in_range:
@@ -779,6 +884,7 @@ def fold_quant_pair_kernel(
     n_items_a: cutlass.Constexpr[int],
     n_ctas_b: cutlass.Constexpr[int],
     n_items_b: cutlass.Constexpr[int],
+    D_b: cutlass.Constexpr[int] = 0,
 ):
     """TWO operand sets in ONE launch -- the fp8 row's dV and dK folds, which used to be two back-to-back launches of
     :func:`fold_quant_kernel`: CTAs ``[0, n_ctas_a)`` walk set A (dV), the rest set B (dK) with their index rebased.  The dispatch
@@ -789,7 +895,20 @@ def fold_quant_pair_kernel(
     if bidx < n_ctas_a:
         _fold_quant_set(ws_a, out_a, descale_a, scale_a, amax_a, D, group, out_dtype, row_limit, bidx, n_ctas_a, n_items_a)
     else:
-        _fold_quant_set(ws_b, out_b, descale_b, scale_b, amax_b, D, group, out_dtype, row_limit, bidx - n_ctas_a, n_ctas_b, n_items_b)
+        _fold_quant_set(
+            ws_b,
+            out_b,
+            descale_b,
+            scale_b,
+            amax_b,
+            D if cutlass.const_expr(D_b == 0) else D_b,
+            group,
+            out_dtype,
+            row_limit,
+            bidx - n_ctas_a,
+            n_ctas_b,
+            n_items_b,
+        )
 
 
 fold_quant_pair_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -843,15 +962,35 @@ def fold_quant_pair_host(
     sm_count: cutlass.Constexpr[int],
     stream: cuda_driver.CUstream,
     row_limit: Optional[cute.Tensor] = None,
+    D_b: cutlass.Constexpr[int] = 0,
 ):
     """Launch :func:`fold_quant_pair_kernel`: set A's persistent CTAs then set B's, one grid (``fold_quant_pair_ctas``: the
     device's cap split in proportion to the sets' items -- the fp8 row's dV + dK folds; the same ``row_limit`` bounds both -- a
-    packed THD chain's live kv total)."""
+    packed THD chain's live kv total). ``D_b`` appends an independent second width; zero retains the first width."""
     items_a = fold_quant_items(out_a.shape, D, fold_quant_vec(ws_a.element_type))
-    items_b = fold_quant_items(out_b.shape, D, fold_quant_vec(ws_b.element_type))
+    second_dim = D if cutlass.const_expr(D_b == 0) else D_b
+    items_b = fold_quant_items(out_b.shape, second_dim, fold_quant_vec(ws_b.element_type))
     ctas_a, ctas_b = fold_quant_pair_ctas(items_a, items_b, sm_count)
     fold_quant_pair_kernel(
-        ws_a, out_a, descale_a, scale_a, amax_a, ws_b, out_b, descale_b, scale_b, amax_b, D, group, out_dtype, row_limit, ctas_a, items_a, ctas_b, items_b
+        ws_a,
+        out_a,
+        descale_a,
+        scale_a,
+        amax_a,
+        ws_b,
+        out_b,
+        descale_b,
+        scale_b,
+        amax_b,
+        D,
+        group,
+        out_dtype,
+        row_limit,
+        ctas_a,
+        items_a,
+        ctas_b,
+        items_b,
+        second_dim,
     ).launch(
         grid=(ctas_a + ctas_b, 1, 1),
         block=(FOLD_QUANT_THREADS, 1, 1),

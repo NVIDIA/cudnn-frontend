@@ -13,6 +13,39 @@ from cudnn.sdpa.fwd.api_dsl import SdpaFwdDsl, SdpaFwdDslSm80, SdpaFwdDslSm100, 
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("fp8", [False, True])
+def test_compile_parameter_names_reused_across_plans_and_refreshed_for_new_entry(monkeypatch, fp8):
+    """New plans share immutable function metadata, but a replaced entry cannot reuse it."""
+    from types import SimpleNamespace
+
+    def compile_entry(*, has_lse):
+        pass
+
+    def replacement(*, has_lse, has_amax):
+        pass
+
+    replacement.__name__ = compile_entry.__name__
+    signature = inspect.signature
+    inspected = []
+
+    def track(entry):
+        inspected.append(entry)
+        return signature(entry)
+
+    monkeypatch.setattr(inspect, "signature", track)
+    km = SimpleNamespace(compile=compile_entry, compile_prepared=compile_entry)
+    for _ in range(2):
+        plan = SimpleNamespace(_k_mod=km, _fp8=fp8)
+        assert SdpaFwdDslSm100._kernel_compile_accepts(plan) == {"has_lse"}
+    assert inspected == [compile_entry]
+
+    setattr(km, "compile_prepared" if fp8 else "compile", replacement)
+    plan._kernel_accepts = None  # compile() resets this when reloading the module
+    assert SdpaFwdDslSm100._kernel_compile_accepts(plan) == {"has_lse", "has_amax"}
+    assert inspected == [compile_entry, replacement]
+
+
+@pytest.mark.L0
 def test_new_constructor_parameters_follow_the_legacy_positional_prefix():
     """New optional operands must not change legacy positional bindings."""
     params = list(inspect.signature(SdpaFwdDsl.__init__).parameters)
@@ -53,7 +86,7 @@ def test_pv_bf16_rejects_unsupported_architectures(monkeypatch, api_cls, device_
 @pytest.mark.L0
 def test_d192_hybrid_elides_pv_scale_factor_storage_and_transactions():
     """The hybrid D192 specialization must compile out unused P/V SF traffic."""
-    kernel = Path(__file__).parents[4] / "python/cudnn/sdpa/fwd/kernels/sm100/prefill_d192_d128_mxfp8.py"
+    kernel = Path(__file__).parents[4] / "python/cudnn/sdpa/fwd/kernels/sm100/d192_mxfp8_multi_q/kernel.py"
     source = kernel.read_text()
 
     assert "sP_SF = sQ_SF" in source
@@ -81,9 +114,31 @@ def test_mxfp8_omitted_scale_o_is_compiled_out_not_a_cached_dummy(monkeypatch):
     assert arguments["sf_o_ptr"] is not None
     assert arguments["scale_o_ptr"] is None
     # Append-only public signature: sample_scale_o closes the block-scale tail; the
-    # ragged-Q decode leg's plan-time facts (defaulted) follow it.
+    # ragged-Q decode leg's plan-time facts (defaulted) follow it, then the Rubin decode
+    # route's width cap and the programmatic-dependent-launch switch (the public tree's
+    # tail), then the score side outputs (sample_score_max / sample_score_sum_exp), then
+    # the Rubin small tiles' resident-block operands and their knobs in landing order, then
+    # the in-launch reduction of a split (cluster_reduce), then the SM90 batch-invariant class's switch -- the newest tail.
     params = list(inspect.signature(SdpaFwdDsl.__init__).parameters)
-    assert params[-3:] == ["sample_scale_o", "ragged_divisors", "ragged_offsets_int64"], params[-4:]
+    i = params.index("sample_scale_o")
+    assert params[i : i + 5] == ["sample_scale_o", "ragged_divisors", "ragged_offsets_int64", "decode_q_tile_max", "use_pdl"], params[i : i + 6]
+    j = params.index("sample_score_max")
+    assert params[j - 1] == "use_pdl" and params[j : j + 2] == ["sample_score_max", "sample_score_sum_exp"], params[j - 1 : j + 2]
+    assert params[j + 2 :] == [
+        "sample_bias",
+        "sample_kv_mask",
+        "n_chunk",
+        "bias_mode",
+        "bias_stages",
+        "padded_tail_form",
+        "dead_subtile_quiet",
+        "bias_max_form",
+        "softmax_wgs",
+        "swap_ab",
+        "causal_exclude_own_block",
+        "cluster_reduce",
+        "batch_invariant",
+    ], params[j + 2 :]
 
 
 def _prepared_mxfp8_compile_arguments(monkeypatch, *, pv_bf16=False):
@@ -133,11 +188,19 @@ def test_block_scaled_o_keyword_reaches_every_lowering_that_advertises_it(api_cl
         params = inspect.signature(fn).parameters
         assert "sf_o" in params, f"{api_cls.__name__}.{fn.__name__} does not accept sf_o"
         assert params["sf_o"].default is None
-    # Append-only public signature: sf_o closes the block-scale tail; the ragged-Q
-    # decode leg's offset operands (defaulted None) follow it.
+    # Append-only public signature: sf_o keeps its position before later operands.
     exec_params = list(inspect.signature(api_cls.execute).parameters)
     tail = exec_params[exec_params.index("sf_o") :]
-    assert tail in (["sf_o"], ["sf_o", "ragged_q", "ragged_o", "ragged_lse"]), tail  # SM100 carries the leg; SM120 does not
+    if api_cls is SdpaFwdDslSm120:
+        # Physical origins follow the existing sf_o / paged-table prefix.
+        assert tail[:8] == ["sf_o", "block_table", "block_table_v", "ragged_q", "ragged_k", "ragged_v", "ragged_o", "ragged_lse"], tail
+        for name in tail[1:8]:
+            assert params[name].default is None
+        assert tail[8:9] == ["bias_tensor"], tail
+        assert params["bias_tensor"].default is None
+    else:
+        # SM100 appends ragged-Q offsets, score side outputs and resident-block operands.
+        assert tail[:8] == ["sf_o", "ragged_q", "ragged_o", "ragged_lse", "score_max_tensor", "score_sum_exp_tensor", "bias_tensor", "kv_mask_tensor"], tail
 
 
 @pytest.mark.L0
@@ -171,3 +234,68 @@ def test_ordinary_paths_do_not_need_the_packed_fp4_dtype(monkeypatch, api_cls, d
         return  # an arch-specific decline of this shape on this box is fine; only the eager lookup is not
     if api_cls is SdpaFwdDslSm100:
         assert supported
+
+
+@pytest.fixture
+def fp8_host_compiler(monkeypatch):
+    import cutlass.cute as cute
+    from cudnn.frost import compiled_cache
+
+    calls = []
+    monkeypatch.setattr(cute, "compile", lambda fn, *args, **kwargs: calls.append((fn, args, kwargs)) or object())
+    monkeypatch.setattr(compiled_cache, "_memo_device", lambda: (0, 0))
+    monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", "1")
+    monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
+    compiled_cache.clear_memo()
+    compiled_cache.reset_stats()
+    yield calls, compiled_cache
+    compiled_cache.clear_memo()
+    compiled_cache.reset_stats()
+
+
+def _compile_fp8_host(kernel, cache_key, amax_prescaled):
+    import cutlass
+    from types import SimpleNamespace
+    from cudnn.sdpa.fwd.kernels._fp8_host import compile_host
+
+    return compile_host(
+        kernel,
+        SimpleNamespace(SPLIT_KV=1, THD_VARLEN=False),
+        cutlass.Float8E4M3FN,
+        cutlass.BFloat16,
+        False,
+        cache_key,
+        128,
+        128,
+        True,
+        "dense",
+        True,
+        amax_prescaled=amax_prescaled,
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("amax_prescaled", [False, True])
+def test_uncacheable_fp8_hosts_do_not_reuse_another_kernel(fp8_host_compiler, amax_prescaled):
+    calls, cache = fp8_host_compiler
+    first_kernel, second_kernel = object(), object()
+    first = _compile_fp8_host(first_kernel, None, amax_prescaled)
+    second = _compile_fp8_host(second_kernel, None, amax_prescaled)
+    repeated = _compile_fp8_host(first_kernel, None, amax_prescaled)
+    assert len(calls) == 3
+    assert len({id(first), id(second), id(repeated)}) == 3
+    assert cache.stats()["bypassed"] == 3 and cache.stats()["memo_hits"] == 0
+    assert not cache._MEMO
+
+
+@pytest.mark.L0
+def test_identified_fp8_hosts_reuse_only_their_amax_variant(fp8_host_compiler):
+    calls, cache = fp8_host_compiler
+    kernel = object()
+    ordinary = _compile_fp8_host(kernel, "fp8-test-digest", False)
+    prescaled = _compile_fp8_host(kernel, "fp8-test-digest", True)
+    assert ordinary is not prescaled
+    assert _compile_fp8_host(kernel, "fp8-test-digest", False) is ordinary
+    assert _compile_fp8_host(kernel, "fp8-test-digest", True) is prescaled
+    assert len(calls) == 2 and cache.stats()["memo_hits"] == 2
+    assert {key[2] for key in cache._MEMO} == {"fp8-test-digest", "fp8-test-digest:amax_prescaled"}

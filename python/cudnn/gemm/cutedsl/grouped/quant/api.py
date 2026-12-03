@@ -20,6 +20,7 @@ from cutlass.cute.runtime import make_fake_stream
 
 from cudnn.api_base import APIBase, TensorDesc, TupleDict, ceil_div, get_device_type, is_power_of_2
 from cudnn.datatypes import _convert_to_cutlass_data_type
+from cudnn.cpp_launcher import cpp_launched, launch, scratch
 from cudnn.tensor_adapter import (
     allocate_byte_workspace,
     cuda_is_available,
@@ -27,6 +28,7 @@ from cudnn.tensor_adapter import (
     detect_framework,
     framework_dtype,
     get_compute_capability,
+    has_tcgen05,
     get_data_ptr,
 )
 
@@ -34,7 +36,15 @@ from .grouped_gemm_quant import (
     BlockScaledMoEGroupedGemmQuantKernel,
 )
 from ..moe_utils import MoEWeightMode
-from ..backend_utils import _torch_stream_context, rubin_single_group_offsets_kwarg, wrapper_operand_meta, block_scaled_sfd_tensors, row_major_layout
+from ..backend_utils import (
+    LAUNCHER_ENV,
+    _torch_stream_context,
+    kernel_stream,
+    rubin_single_group_offsets_kwarg,
+    wrapper_operand_meta,
+    block_scaled_sfd_tensors,
+    row_major_layout,
+)
 from ..canonical import (
     b_nkl,
     check_canonical_contiguous,
@@ -616,8 +626,8 @@ class GroupedGemmQuantSm100(APIBase):
             raise RuntimeError("CUDA is not available")
         major, minor = get_compute_capability()
         compute_capability = major * 10 + minor
-        if compute_capability < 100:
-            raise RuntimeError(f"GroupedGemmQuant requires SM100+ compute capability, but found SM{compute_capability}")
+        if not has_tcgen05(major):
+            raise RuntimeError(f"GroupedGemmQuant requires SM100+ compute capability with tcgen05 (not cc 12.x), but found SM{compute_capability}")
 
         self._is_supported = True
         self._logger.debug("check_support completed successfully")
@@ -950,9 +960,11 @@ class GroupedGemmQuantSm100(APIBase):
             stream: cuda.CUstream,
             scheduler_counter_tensor: Optional[torch.Tensor] = None,
         ) -> None:
+            scratch(self._workspace)
             norm_const_tensor = self._unpad_tensor_to_ndim(norm_const_tensor, 1, "norm_const")
             if self._is_rubin_kernel:
-                _compiled_kernel(
+                launch(
+                    _compiled_kernel,
                     a_tensor,
                     b_tensor,
                     sfb_tensor,
@@ -972,11 +984,12 @@ class GroupedGemmQuantSm100(APIBase):
                     alpha_tensor,
                     bias_tensor,
                     prob_tensor,
-                    stream,
+                    kernel_stream(stream),
                     scheduler_counter_tensor,
                 )
             else:
-                _compiled_kernel(
+                launch(
+                    _compiled_kernel,
                     a_tensor,
                     b_tensor,
                     sfb_tensor,
@@ -996,7 +1009,7 @@ class GroupedGemmQuantSm100(APIBase):
                     row_scale_tensor,
                     bias_tensor,
                     prob_tensor,
-                    stream,
+                    kernel_stream(stream),
                     scheduler_counter_tensor,
                 )
 
@@ -1169,11 +1182,13 @@ class GroupedGemmQuantSm100(APIBase):
             bias_tensor: Optional[torch.Tensor],
             stream: cuda.CUstream,
         ) -> None:
+            scratch(self._workspace)
             norm_const_tensor = self._unpad_tensor_to_ndim(norm_const_tensor, 1, "norm_const")
             b_ptrs_addr = int(get_data_ptr(b_ptrs_device))
             sfb_ptrs_addr = int(get_data_ptr(sfb_ptrs_device))
             if self._is_rubin_kernel:
-                _compiled_kernel(
+                launch(
+                    _compiled_kernel,
                     a_tensor,
                     b_ptrs_addr,
                     sfb_ptrs_addr,
@@ -1193,10 +1208,11 @@ class GroupedGemmQuantSm100(APIBase):
                     alpha_tensor,
                     bias_tensor,
                     prob_tensor,
-                    stream,
+                    kernel_stream(stream),
                 )
             else:
-                _compiled_kernel(
+                launch(
+                    _compiled_kernel,
                     a_tensor,
                     b_ptrs_addr,
                     sfb_ptrs_addr,
@@ -1216,7 +1232,7 @@ class GroupedGemmQuantSm100(APIBase):
                     row_scale_tensor,
                     bias_tensor,
                     prob_tensor,
-                    stream,
+                    kernel_stream(stream),
                 )
 
         self._compiled_kernel = tensor_api
@@ -1460,6 +1476,7 @@ def quant_run(
     return outputs
 
 
+@cpp_launched(env=LAUNCHER_ENV, stream="current_stream")
 def grouped_gemm_quant_wrapper_sm100(
     a_tensor: torch.Tensor,
     sfa_tensor: torch.Tensor,
@@ -1575,6 +1592,51 @@ def grouped_gemm_quant_wrapper_sm100(
                 # Integer indexing
                 d = result[0]  # d_tensor
     """
+    if b_tensor is not None and detect_framework(a_tensor) == "jax":
+        from ..canonical_jax import check_jax_wrapper_options
+        from .jax_api import grouped_gemm_quant_jax_forward
+
+        check_jax_wrapper_options(
+            acc_dtype=acc_dtype,
+            cd_major=cd_major,
+            sf_vec_size=sf_vec_size,
+            vector_f32=vector_f32,
+            m_aligned=m_aligned,
+            current_stream=current_stream,
+            bias_tensor=bias_tensor,
+            b_ptrs=b_ptrs,
+            sfb_ptrs=sfb_ptrs,
+            use_dynamic_sched=use_dynamic_sched,
+            use_single_group_runtime_offsets=use_single_group_runtime_offsets,
+            sf_fp8_dtype_override=sf_fp8_dtype_override,
+            scheduler_counter_tensor=scheduler_counter_tensor,
+            sf_vec_sizes=(16, 32),
+        )
+        for name, rejected in (
+            ("n", n is not None),
+            ("b_dtype", b_dtype is not None),
+            ("row_scale_tensor", row_scale_tensor is not None),
+            ("d_tensor", d_tensor is not None),
+        ):
+            if rejected:
+                raise ValueError(f"{name} is unsupported for the JAX MXFP8 path")
+        return grouped_gemm_quant_jax_forward(
+            a_tensor,
+            b_tensor,
+            sfa_tensor,
+            sfb_tensor,
+            padded_offsets,
+            alpha_tensor,
+            prob_tensor,
+            norm_const_tensor,
+            d_dtype=d_dtype if d_dtype is not None else cutlass.BFloat16,
+            b_major=b_major,
+            mma_tiler_mn=mma_tiler_mn,
+            cluster_shape_mn=cluster_shape_mn,
+            discrete_col_sfd=discrete_col_sfd,
+            sf_vec_size=sf_vec_size,
+            generate_amax=generate_amax,
+        )
     memo_key = (
         type(a_tensor),
         wrapper_operand_meta(a_tensor),
@@ -1852,6 +1914,7 @@ def grouped_gemm_quant_wrapper_sm100(
         )
 
     cache_key += (
+        a_tensor.device,
         wrapper_operand_meta(scheduler_counter_tensor),
         generate_amax,
         is_flat_sf(sfa_tensor),

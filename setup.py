@@ -14,6 +14,10 @@ stable_abi_value = os.environ.get("CUDNN_FRONTEND_PYTHON_STABLE_ABI", "OFF").str
 if stable_abi_value not in ("", "0", "OFF", "NO", "FALSE", "1", "ON", "YES", "TRUE"):
     raise ValueError("CUDNN_FRONTEND_PYTHON_STABLE_ABI must be ON or OFF")
 stable_abi_requested = stable_abi_value in ("1", "ON", "YES", "TRUE")
+free_threaded_value = os.environ.get("CUDNN_FRONTEND_PYTHON_FREE_THREADED", "OFF").strip().upper()
+if free_threaded_value not in ("", "0", "OFF", "NO", "FALSE", "1", "ON", "YES", "TRUE"):
+    raise ValueError("CUDNN_FRONTEND_PYTHON_FREE_THREADED must be ON or OFF")
+free_threaded = free_threaded_value in ("1", "ON", "YES", "TRUE")
 stable_abi = stable_abi_requested and sys.implementation.name == "cpython" and sys.version_info >= (3, 12) and not sysconfig.get_config_var("Py_GIL_DISABLED")
 if stable_abi_requested and not stable_abi:
     raise ValueError(
@@ -33,12 +37,8 @@ class CMakeExtension(Extension):
 
 class CMakeBuild(build_ext):
     def build_extension(self, ext: CMakeExtension) -> None:
-        # Must be in this form due to bug in .resolve() only fixed in Python 3.10+
         ext_fullpath = Path.cwd() / self.get_ext_fullpath(ext.name)
         extdir = ext_fullpath.parent.resolve()
-
-        # Using this requires trailing slash for auto-detection & inclusion of
-        # auxiliary "native" libs
 
         debug = int(os.environ.get("DEBUG", 0)) if self.debug is None else self.debug
         cfg = "Debug" if debug else "Release"
@@ -49,6 +49,7 @@ class CMakeBuild(build_ext):
             f"-DCMAKE_BUILD_TYPE={cfg}",  # not used on MSVC, but no harm
             f"-DCUDNN_FRONTEND_BUILD_PYTHON_BINDINGS=ON",
             f"-DCUDNN_FRONTEND_PYTHON_STABLE_ABI={'ON' if stable_abi else 'OFF'}",
+            f"-DCUDNN_FRONTEND_PYTHON_FREE_THREADED={'ON' if free_threaded else 'OFF'}",
             # There's no need to build cpp samples and tests with python
             f"-DCUDNN_FRONTEND_BUILD_SAMPLES=OFF",
             f"-DCUDNN_FRONTEND_BUILD_TESTS=OFF",
@@ -99,7 +100,7 @@ class CMakeBuild(build_ext):
 
         build_args = []
         if is_windows:
-            build_args += [f"--config Release"]
+            build_args += ["--config", cfg]
         # Set CMAKE_BUILD_PARALLEL_LEVEL to control the parallel build level
         # across all generators.
         if "CMAKE_BUILD_PARALLEL_LEVEL" not in os.environ:

@@ -18,11 +18,18 @@ outputs and routes grad through the (also overridden) aten backward, so vanilla
     with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         F.scaled_dot_product_attention(q, k, v, is_causal=True)
 
-transparently runs on the Python API after ``install()``.
+transparently runs on the Python API after ``install_sdpa_overrides()``.
 
 Conveniently, aten's logsumexp convention for this op is (B, H, S, 1) float32
 (keepdim) — bit-identical in layout to cuDNN's Stats tensor, so tensors cross
 the boundary with no reshape or copy.
+
+``torch_attn::_varlen_attn`` / ``_varlen_attn_out`` / ``_varlen_attn_backward`` are overridden the same way for
+calls that selected cuDNN. Paged KV (``block_table`` + ``seqused_k``) is served forward-only, and a step with one
+query per sequence runs as dense ``(B, H, 1, D)`` queries. A call carrying ``num_splits=1`` is served by
+BATCH_INVARIANT plans or declined. ``SdpaOverrides.varlen_rejection_reasons`` answers eligibility with the predicate
+the override serves by. Torch's public varlen selector does not consult it yet: its built-in cuDNN rules reject every
+``num_splits``, so such a call reaches the provider only through a selector that asks it.
 
 Hybrid fallback to the C++ worker ops (bit-exact with the shadowed native
 kernel): attn_bias, dropout_p > 0, and the padded dense backward (per-batch
@@ -35,14 +42,17 @@ from typing import Optional
 
 import torch
 
+import cudnn
+
 # Importing this module registers torch.ops.cudnn.sdpa_fwd / sdpa_bwd.
 import cudnn.sdpa.fwd.torch_op as _cudnn_ops  # noqa: F401
 
 _lib: Optional[torch.library.Library] = None
 
 # Observability for tests: how many aten calls the bridge served on the
-# python API vs fell back (cpp = C++ worker ops; fa2 = flash varlen kernels).
-calls = {"fwd": 0, "bwd": 0, "fwd_cpp": 0, "bwd_cpp": 0, "fwd_fa2": 0, "bwd_fa2": 0}
+# python API vs fell back (cpp = C++ worker ops; fa2 = flash varlen kernels;
+# torch = varlen calls passed to torch's own op body, see _honoring_backend).
+calls = {"fwd": 0, "bwd": 0, "fwd_cpp": 0, "bwd_cpp": 0, "fwd_fa2": 0, "bwd_fa2": 0, "fwd_torch": 0, "bwd_torch": 0}
 
 
 def _fwd(
@@ -141,6 +151,14 @@ def install() -> None:
 # level up instead: override the `torch_attn::_varlen_attn{,_backward}`
 # custom ops at the CUDA key. Their autograd wiring is untouched; unlike the
 # dead branch we also serve GQA and causal sliding windows.
+#
+# Later torch versions give these ops a `backend` argument (later still
+# followed by return_lse / grad_lse): the backend varlen_attn selected from
+# sdpa_kernel and the SDPA priority order.
+# There the overrides honor it (_honoring_backend): a call runs here only if
+# it selected cuDNN and _varlen_supported admits it. Every other call goes to
+# the kernel the override replaced, torch's own op body, which runs flash or
+# the C++ cuDNN path as selected.
 # ---------------------------------------------------------------------------
 
 
@@ -173,17 +191,60 @@ def _fa_window_right_to_cudnn(is_causal: bool, w: int) -> tuple[bool, int]:
     return is_causal, -1
 
 
-def _varlen_supported(ws, seqused_k=None, block_table=None, num_splits=None) -> bool:
-    """Configs the cudnn python varlen path serves today; everything else falls
-    back to the flash kernels (exactly what the stock op body runs)."""
-    if seqused_k is not None or block_table is not None:
-        # Paged KV stays on flash by design (Phase-1 scope decision): the op's
-        # stock body already serves it correctly.
-        return False
+def _next_pow2(n: int) -> int:
+    return 1 << max(n - 1, 0).bit_length()
+
+
+def _ones(n: int, device) -> torch.Tensor:
+    """Per-sequence query lengths of a decode step (one token each). Made per call on the current stream: a cached
+    tensor would need ordering against its fill on every other stream, and a fake-mode probe would cache a fake."""
+    return torch.ones(n, dtype=torch.int32, device=device)
+
+
+def _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal=False, scale=None, window_size=None, enable_gqa=False, seqused_k=None, block_table=None, num_splits=None, _materialize=True, **_):  # fmt: skip
+    """The ``cudnn::sdpa_fwd`` call that serves a varlen forward, as ``(q, k, v, kwargs, dense_q)``, or a str saying
+    why the python path declines it. Serving and eligibility both use this one predicate.
+
+    ``num_splits=1`` requests batch invariance: the BATCH_INVARIANT note, whose plans may still split the KV range
+    along absolute, batch-independent chunks. Other split counts are a kernel-specific instruction and are declined.
+    Paged calls (``block_table`` + ``seqused_k``) anchor the causal diagonal at each sequence's end, as Flash does.
+    A paged step with one query token per sequence runs as dense ``(B, H, 1, D)`` queries, the decode graph form.
+    ``_materialize=False`` answers the serving question only: no device tensor is made (``seq_len_q`` is None).
+    """
+    ws = _norm_window(window_size)
     if num_splits is not None and num_splits != 1:
-        return False
-    # Both bounds are expressible now: window_left -> diagonal_band_left_bound,
-    # window_right -> diagonal_band_right_bound. Asymmetric bands included.
+        return f"num_splits={num_splits}: only None or 1 (batch invariant) is served"
+    if (seqused_k is None) != (block_table is None):
+        return "seqused_k and block_table are served together (paged KV) or not at all"
+    causal, window_right = _fa_window_right_to_cudnn(is_causal, ws[1])
+    kwargs = dict(
+        attn_scale=scale if scale is not None else query.shape[-1] ** -0.5,
+        is_causal=causal, window_left=_fa_window_left_to_cudnn(ws[0]), window_right=window_right,
+        return_lse=True, batch_invariant=num_splits == 1,
+    )  # fmt: skip
+    if block_table is None:
+        kwargs.update(cu_seqlens_q=cu_seq_q, cu_seqlens_kv=cu_seq_k, max_seqlen_q=max_q, max_seqlen_kv=max_k)
+        return query, key, value, kwargs, False
+    if key.ndim != 4:
+        return "paged K/V must be (num_pages, page_size, H_kv, D) pools"
+    batch = cu_seq_q.numel() - 1
+    # The KV extent declared is the table's capacity, so a decode loop with growing lengths reuses one graph.
+    kwargs.update(
+        causal_bottom_right=causal or window_right >= 0 or kwargs["window_left"] >= 0,
+        seq_len_kv=seqused_k, block_table=block_table,
+    )  # fmt: skip
+    if max_q == 1 and query.shape[0] == batch:
+        heads, dim = query.shape[1], query.shape[2]
+        q = query.view(batch, 1, heads, dim).transpose(1, 2)
+        kwargs.update(seq_len_q=_ones(batch, query.device) if _materialize else None)
+        return q, key, value, kwargs, True
+    # Bucketed so prefill chunks of varying length share a graph per power of two; lengths stay exact on device.
+    kwargs.update(cu_seqlens_q=cu_seq_q, max_seqlen_q=min(_next_pow2(max_q), query.shape[0]))
+    return query, key, value, kwargs, False
+
+
+def _varlen_supported(ws) -> bool:
+    """Backward configs the cudnn python varlen path serves (every window; paged KV has no backward)."""
     return True
 
 
@@ -199,45 +260,47 @@ def _varlen_fwd_flash(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_ca
     return output, softmax_lse, rng_state
 
 
-def _varlen_fwd(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal=False, scale=None, window_size=None, enable_gqa=False, seqused_k=None, block_table=None, num_splits=None,):  # fmt: skip
-    ws = _norm_window(window_size)
-    if not _varlen_supported(ws, seqused_k, block_table, num_splits):
-        return _varlen_fwd_flash(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal, scale, ws, seqused_k, block_table, num_splits)
-    is_causal, window_right = _fa_window_right_to_cudnn(is_causal, ws[1])
+def _lse_h_t(stats: torch.Tensor) -> torch.Tensor:
+    """cuDNN Stats -> the varlen ``(H, T)`` lse: ``(T, H, 1)`` for THD queries, ``(B, H, 1, 1)`` for dense decode."""
+    return stats.reshape(stats.shape[0], stats.shape[1]).t().contiguous()
 
+
+def _varlen_fwd(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal=False, scale=None, window_size=None, enable_gqa=False, seqused_k=None, block_table=None, num_splits=None, return_lse=False,):  # fmt: skip
+    served = _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal, scale, window_size, enable_gqa, seqused_k, block_table, num_splits)  # fmt: skip
+    if isinstance(served, str):
+        ws = _norm_window(window_size)
+        return _varlen_fwd_flash(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal, scale, ws, seqused_k, block_table, num_splits)
+    q, k, v, kwargs, dense_q = served
     calls["fwd"] += 1
-    attn_scale = scale if scale is not None else query.shape[-1] ** -0.5
-    o, stats = torch.ops.cudnn.sdpa_fwd(
-        query, key, value, attn_scale,
-        is_causal=is_causal, window_left=_fa_window_left_to_cudnn(ws[0]), window_right=window_right,
-        cu_seqlens_q=cu_seq_q, cu_seqlens_kv=cu_seq_k,
-        max_seqlen_q=max_q, max_seqlen_kv=max_k, return_lse=True,
-    )  # fmt: skip
-    lse = stats.squeeze(-1).transpose(0, 1).contiguous()  # (T,H,1) -> (H,T) flash convention
+    o, stats = torch.ops.cudnn.sdpa_fwd(q, k, v, **kwargs)
+    if dense_q:
+        o = o.transpose(1, 2).reshape(query.shape[0], query.shape[1], o.shape[-1])
     rng_state = torch.zeros((2,), dtype=torch.uint64, device=query.device)
-    return o, lse, rng_state
+    return o, _lse_h_t(stats), rng_state
 
 
 def _varlen_fwd_out(out, query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal=False, scale=None, window_size=None, enable_gqa=False, seqused_k=None, block_table=None, num_splits=None,):  # fmt: skip
     """torch_attn::_varlen_attn_out — same as fwd but writes into `out`; returns lse."""
-    ws = _norm_window(window_size)
-    if not _varlen_supported(ws, seqused_k, block_table, num_splits):
+    served = _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal, scale, window_size, enable_gqa, seqused_k, block_table, num_splits)  # fmt: skip
+    if isinstance(served, str):
+        ws = _norm_window(window_size)
         calls["fwd_fa2"] += 1
         return torch.ops.aten._flash_attention_forward_no_dropout_inplace(
             out, query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, 0.0, is_causal,
             False, scale=scale, window_size_left=ws[0], window_size_right=ws[1],
             seqused_k=seqused_k, block_table=block_table, num_splits=num_splits,
         )  # fmt: skip
-    o, lse, _rng = _varlen_fwd(
-        query, key, value, cu_seq_q, cu_seq_k, max_q, max_k,
-        is_causal=is_causal, scale=scale, window_size=window_size, enable_gqa=enable_gqa,
-        seqused_k=seqused_k, block_table=block_table, num_splits=num_splits,
-    )  # fmt: skip
-    out.copy_(o)
-    return lse
+    q, k, v, kwargs, dense_q = served
+    calls["fwd"] += 1
+    o_view = out.unflatten(0, (q.shape[0], 1)).transpose(1, 2) if dense_q else out
+    # Below the dispatcher: write O straight into the caller's `out` (no extra O copy).
+    o, stats = _cudnn_ops._sdpa_fwd_impl(q, k, v, **kwargs, _out=o_view)
+    if o.data_ptr() != out.data_ptr():  # `out` not declarable as-is (_out_bindable)
+        o_view.copy_(o)
+    return _lse_h_t(stats)
 
 
-def _varlen_bwd(grad_out, query, key, value, out, lse, cu_seq_q, cu_seq_k, max_q, max_k, is_causal, rng_state, scale=None, window_size=None,):  # fmt: skip
+def _varlen_bwd(grad_out, query, key, value, out, lse, cu_seq_q, cu_seq_k, max_q, max_k, is_causal, rng_state, scale=None, window_size=None, grad_lse=None,):  # fmt: skip
     ws = _norm_window(window_size)
     if not _varlen_supported(ws):
         calls["bwd_fa2"] += 1  # fwd for this config ran flash too (same predicate)
@@ -270,48 +333,157 @@ def _varlen_bwd(grad_out, query, key, value, out, lse, cu_seq_q, cu_seq_k, max_q
     return dq, dk, dv
 
 
+def _serves_varlen_fwd(call) -> bool:
+    return not isinstance(_varlen_fwd_call(**call, _materialize=False), str)
+
+
+def _serves_varlen_bwd(call) -> bool:
+    # A gradient reaching the returned lse is Torch's to accept or reject (only FA4 consumes it).
+    return call.get("grad_lse") is None and _varlen_supported(_norm_window(call.get("window_size")))
+
+
+# (op, implementation, the calls it serves, counter for the calls it passes on)
+_VARLEN_OVERRIDES = (
+    ("_varlen_attn", _varlen_fwd, _serves_varlen_fwd, "fwd_torch"),
+    ("_varlen_attn_out", _varlen_fwd_out, _serves_varlen_fwd, "fwd_torch"),
+    ("_varlen_attn_backward", _varlen_bwd, _serves_varlen_bwd, "bwd_torch"),
+)
+
+
+def _has_backend_arg(op) -> bool:
+    # Not necessarily the last argument: later schemas append return_lse / grad_lse after it.
+    return any(a.name == "backend" for a in op._schema.arguments)
+
+
+def _honoring_backend(op, serve, serves, counter):
+    """Wrap ``serve`` so that it runs only for calls that selected cuDNN and
+    that ``serves`` admits; every other call goes to the kernel being replaced.
+
+    Call before registering the override: it captures the CUDA kernel in
+    effect now (torch's own op body) as the one to pass calls on to.
+    """
+    names = [a.name for a in op._schema.arguments]
+    default = next(a.default_value for a in op._schema.arguments if a.name == "backend")
+    replaced = torch.library.get_kernel(op, "CUDA")
+    cudnn_backend = torch.nn.attention.SDPBackend.CUDNN_ATTENTION.value
+
+    def impl(keyset, *args, **kwargs):
+        # The dispatcher leaves out trailing arguments that equal their
+        # default, `backend` among them when flash is selected.
+        call = dict(zip(names, args), **kwargs)
+        if call.pop("backend", default) == cudnn_backend and serves(call):
+            return serve(**call)
+        calls[counter] += 1
+        return replaced.call_boxed(keyset, *args, **kwargs)
+
+    return impl
+
+
 # ---------------------------------------------------------------------------
-# torch.nn.attention flash-impl registry integration (PyTorch 2.13+)
+# Installing the overrides
 #
-# The same mechanism FA3/FA4 use: activation registers python overrides of
-# existing CUDA kernels; restore drops the Library handles to deregister.
+# install_sdpa_overrides() is the entry point PyTorch calls from
+# torch.nn.attention.enable_cudnn_sdp_python(True); it keeps the returned
+# handle and calls remove() on disable. Each call installs a fresh set of
+# Library registrations, so a handle owns exactly what it installed.
 #
-#     import cudnn.torch  # registers "CUDNN" (no activation)
+# On torch versions without that switch, importing this module instead
+# registers "CUDNN" in torch.nn.attention's flash-impl registry (the
+# mechanism FA3/FA4 use):
+#
+#     import cudnn.torch
 #     torch.nn.attention.activate_flash_attention_impl("CUDNN")
+#
+# Where the switch exists, registering there too would give two switches with
+# separate records of whether cuDNN is on, so the registry is left alone.
 # ---------------------------------------------------------------------------
 
 
-class _RegistryHandle:
+def _varlen_rejection_reasons(needs_backward: bool, call: dict) -> list:
+    query = call["query"]
+    if not query.is_cuda:
+        return ["query must be on CUDA"]
+    if query.dtype not in (torch.float16, torch.bfloat16):
+        return ["query dtype must be float16 or bfloat16"]
+    if needs_backward and (call.get("block_table") is not None or call.get("seqused_k") is not None):
+        return ["seqused_k / block_table are inference-only"]
+    served = _varlen_fwd_call(**call)
+    if isinstance(served, str):
+        return [served]
+    if isinstance(query, torch._subclasses.FakeTensor):
+        return []  # tracing: no plan can be probed; the traced call raises if none exists
+    q, k, v, kwargs, _ = served
+    try:
+        _cudnn_ops._sdpa_fwd_impl(q, k, v, **kwargs, _probe=True)
+    except (cudnn.cudnnGraphNotSupportedError, ValueError) as e:
+        return [f"no cuDNN plan serves this call: {e}"]
+    return []
+
+
+class SdpaOverrides:
+    """Handle to one installation of the overrides; ``remove()`` undoes it."""
+
     def __init__(self, *libs: torch.library.Library):
         self._libs = list(libs)
 
+    def varlen_rejection_reasons(self, *, needs_backward: bool = False, **call) -> list:
+        """Why this provider would not serve a varlen call that selects cuDNN; empty when it serves it.
+
+        ``call`` holds ``torch_attn::_varlen_attn``'s arguments by name (``query`` ... ``num_splits``). It is the
+        hook for a varlen selector that asks the provider in place of its built-in cuDNN rules; Torch's selector
+        does not call it yet. The answer is the predicate the override serves by, and a positive answer means a plan
+        was built (and cached) for the call.
+        """
+        return _varlen_rejection_reasons(needs_backward, call)
+
     def remove(self) -> None:
+        """Deregister the overrides. Calling it again is a no-op."""
         for lib in self._libs:
             lib._destroy()
         self._libs = []
 
 
-def _registry_register() -> _RegistryHandle:
-    import cudnn.sdpa.fwd.torch_op  # noqa: F401 — registers cudnn::sdpa_fwd / sdpa_bwd
+def install_sdpa_overrides() -> SdpaOverrides:
+    """Serve PyTorch's cuDNN SDPA ops from the cuDNN Python API.
 
+    Overrides the CUDA kernels of ``aten::_scaled_dot_product_cudnn_attention``
+    and its backward, and of ``torch_attn::_varlen_attn``,
+    ``_varlen_attn_out`` and ``_varlen_attn_backward``. Where the varlen ops
+    take a ``backend`` argument, their overrides serve only calls that
+    selected cuDNN. A transitional Flash-only out op stays with Torch even
+    when the forward/backward ops already select a backend. This does not
+    widen the public varlen selector's capability rules.
+    Returns the handle that removes the installed overrides.
+    """
     lib = torch.library.Library("aten", "IMPL")
     lib.impl("_scaled_dot_product_cudnn_attention", _fwd, "CUDA")
     lib.impl("_scaled_dot_product_cudnn_attention_backward", _bwd, "CUDA")
     vlib = torch.library.Library("torch_attn", "IMPL")
     from torch.nn.attention import varlen as _varlen_mod  # noqa: F401 — ensure torch_attn ops are defined
 
-    vlib.impl("_varlen_attn", _varlen_fwd, "CUDA")
-    vlib.impl("_varlen_attn_out", _varlen_fwd_out, "CUDA")
-    vlib.impl("_varlen_attn_backward", _varlen_bwd, "CUDA")
-    return _RegistryHandle(lib, vlib)
+    selects_backend = _has_backend_arg(torch.ops.torch_attn._varlen_attn.default)
+    for name, serve, serves, counter in _VARLEN_OVERRIDES:
+        op = getattr(torch.ops.torch_attn, name).default
+        if _has_backend_arg(op):
+            vlib.impl(name, _honoring_backend(op, serve, serves, counter), "CUDA", with_keyset=True)
+        elif name == "_varlen_attn_out" and selects_backend:
+            # Transitional Torch versions select a backend for forward/backward
+            # but their out API is still Flash-only. Keep its original body:
+            # a legacy override here would steal an explicitly selected Flash call.
+            continue
+        else:
+            vlib.impl(name, serve, "CUDA")
+    return SdpaOverrides(lib, vlib)
 
 
 def _register_with_torch() -> None:
+    if hasattr(torch.nn.attention, "enable_cudnn_sdp_python"):
+        return  # torch owns the switch; see above
     try:
         from torch.nn.attention import register_flash_attention_impl
     except ImportError:
         return  # torch < 2.13: use install() directly
-    register_flash_attention_impl("CUDNN", register_fn=_registry_register)
+    register_flash_attention_impl("CUDNN", register_fn=install_sdpa_overrides)
 
 
 _register_with_torch()

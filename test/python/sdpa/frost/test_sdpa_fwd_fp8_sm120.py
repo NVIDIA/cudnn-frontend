@@ -25,6 +25,7 @@ Requires: SM120/SM121 (Blackwell GeForce), cutlass-dsl. Skips otherwise.
 """
 
 import math
+from dataclasses import replace
 from typing import NamedTuple
 
 import pytest
@@ -33,7 +34,7 @@ import torch
 from test_utils import torch_fork_set_rng
 
 from cudnn.sdpa.fwd.engines import engine_name
-from frost_test_utils import make_dense_stats, requires_blackwell_geforce, requires_dsl, select_engine as _select_engine, offers_engine
+from frost_test_utils import make_dense_stats, requires_blackwell_geforce, requires_dsl, select_engine as _select_engine, offers_engine, sm120_owner
 
 pytestmark = [requires_blackwell_geforce, requires_dsl]
 
@@ -137,17 +138,28 @@ def _run(
     block_scaled_o=None,
     sf_o_layout="planes",
     negative_descale_q=False,
+    qkv=None,
+    sched_policy=None,
+    split_kv=None,
+    capture=None,
+    quantized_qkv=None,
 ):
     import cudnn
 
     dev = "cuda"
     D_v = D if D_v is None else D_v
-    Qf = torch.randn(B, H_q, S_q, D, device=dev) * 0.5
-    Kf = torch.randn(B, H_kv, S_kv, D, device=dev) * 0.5
-    Vf = torch.randn(B, H_kv, S_kv, D_v, device=dev) * 0.5
-    Q8, dq = _quant(Qf, io_dtype)
-    K8, dk = _quant(Kf, io_dtype)
-    V8, dv = _quant(Vf, io_dtype)
+    if quantized_qkv is None:
+        if qkv is None:
+            Qf = torch.randn(B, H_q, S_q, D, device=dev) * 0.5
+            Kf = torch.randn(B, H_kv, S_kv, D, device=dev) * 0.5
+            Vf = torch.randn(B, H_kv, S_kv, D_v, device=dev) * 0.5
+        else:
+            Qf, Kf, Vf = qkv
+        Q8, dq = _quant(Qf, io_dtype)
+        K8, dk = _quant(Kf, io_dtype)
+        V8, dv = _quant(Vf, io_dtype)
+    else:
+        (Q8, dq), (K8, dk), (V8, dv) = quantized_qkv
     if negative_descale_q:
         # Same dequantized Q, with a negative descale_q * descale_k on the device.
         Q8, dq = (-Q8.float()).to(io_dtype), -dq
@@ -272,7 +284,23 @@ def _run(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, engine_name(arch="sm120", fp8=True), tiles=tiles, pack_gqa=pack_gqa)
+    if quantized_qkv is None:
+        chosen = _select_engine(g, sm120_owner(engine_name(arch="sm120", fp8=True), D, D_v), tiles=tiles, pack_gqa=pack_gqa, sched_policy=sched_policy)
+    else:
+        # Kernel qualification holds the plan fixed independently of ranked offerings.
+        from cudnn.engines.manifest import family_for
+
+        g.create_execution_plan(
+            family_for(g).offered_ids()[sm120_owner(engine_name(arch="sm120", fp8=True), D, D_v)],
+            {cudnn.knob_type.TILE_M: tiles[0], cudnn.knob_type.TILE_N: tiles[1], cudnn.knob_type.PACK_GQA: int(pack_gqa), cudnn.knob_type.SPLIT_KV: split_kv},
+        )
+        g.select_plan(len(g.plans) - 1)
+        chosen = g.plans[g._plan_index]
+    if split_kv is not None and (chosen.knobs.split_kv or 1) != split_kv:
+        # The ranked plans need not carry this split count: re-plan the engine's own knob set with it.
+        g.create_execution_plan(chosen.engine_id, replace(chosen.knobs, split_kv=split_kv, sched_policy=0))
+        g.select_plan(len(g.plans) - 1)
+    assert split_kv is None or (g.plans[g._plan_index].knobs.split_kv or 1) == split_kv
     g.check_support()
     g.build_plans()
     vp.update({o: Ob, amx_o: amax_o})
@@ -292,6 +320,14 @@ def _run(
         if sync_debug:
             torch.cuda.set_sync_debug_mode(prev_sync_mode)
     torch.cuda.synchronize()
+
+    if capture is not None:
+        assert with_stats and not blk
+        capture.update(
+            run=lambda: g.execute(vp, ws),
+            inputs=dict(q=Qb, k=Kb, v=Vb, dq=dqt, dk=dkt, dv=dvt, ds=dst, ss=sst, so=sot),
+            outputs=dict(o=Ob, stats=lse, amax=amax_o),
+        )
 
     ref_kw = _ref_kwargs(sdpa_kwargs)
     o_ref, lse_ref = _ref(Q8.float() * dq, K8.float() * dk, V8.float() * dv, scale=scale, seq_lens_kv=seq_lens_kv, seq_lens_q=seq_lens_q, sinks=sinks, **ref_kw)
@@ -397,11 +433,119 @@ def test_fp8_sm120_pack_gqa_features(mask, o_dtype):
 @pytest.mark.L1
 @torch_fork_set_rng(seed=3)
 def test_fp8_sm120_pack_gqa_tile64():
-    """Packed at q_tile=64 (G must divide the smaller tile: 8/2 -> G=4)."""
+    """Packed at q_tile=64 with a group that divides it (8/2 -> G=4: 16 tokens in all 64 rows, no dead rows)."""
     out, o_ref, a_o, a_ref, lse, lse_ref = _run(
         2, 8, 2, 24, 192, scale=1.0 / math.sqrt(128), sdpa_kwargs=dict(use_causal_mask=True), tiles=(64, 64), pack_gqa=True
     )
     _check(out, o_ref, a_o, a_ref, lse, lse_ref)
+
+
+# --- PackGQA with tile_q % G != 0: q_tile // G tokens, the rows past them dead
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "h_q,D,tiles",
+    [
+        (24, 128, (128, 128)),  # G=6: 21 tokens in 126 live rows
+        (24, 128, (64, 64)),  # G=6: 10 tokens in 60 live rows; the tile at token 60 crosses key 64
+        (20, 128, (128, 64)),  # G=5: 25 tokens in 125 live rows; the tile at token 50 crosses key 64
+        (28, 256, (128, 64)),  # G=7: 18 tokens in 126 live rows; the tile at token 54 crosses key 64
+        (24, 512, (64, 64)),  # G=6 on the D=512 template; the tile at token 60 crosses key 64
+    ],
+    ids=["g6_128x128", "g6_64x64", "g5_128x64", "g7_d256", "g6_d512"],
+)
+@torch_fork_set_rng(seed=4)
+def test_fp8_sm120_pack_gqa_tile_q_not_divisible(h_q, D, tiles):
+    """A group the tile does not divide packs on the general and D=512 templates. Top-left causal over 70
+    tokens starts packed tiles off the KV grid, so the diagonal can straddle one more KV tile than the token span."""
+    out, o_ref, a_o, a_ref, lse, lse_ref = _run(
+        2, h_q, 4, 70, 280, scale=1.0 / math.sqrt(D), D=D, sdpa_kwargs=dict(use_causal_mask=True), tiles=tiles, pack_gqa=True
+    )
+    _check(out, o_ref, a_o, a_ref, lse, lse_ref)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("o_dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16_out", "e4m3_out"])
+@pytest.mark.parametrize("mask", ["decode", "mtp_causal_br_sink"])
+@torch_fork_set_rng(seed=5)
+def test_fp8_sm120_pack_gqa_tile_q_not_divisible_features(mask, o_dtype):
+    """GQA 6 packed x the heuristics' decode plan (split) and an MTP step with a bottom-right mask and a
+    sink, through both output-dtype epilogues."""
+    kw, sinks, s_q = {}, None, 1
+    if mask == "mtp_causal_br_sink":
+        kw, s_q = dict(use_causal_mask_bottom_right=True), 4
+        sinks = torch.randn(1, 24, 1, 1, dtype=torch.float32, device="cuda")
+    out, o_ref, a_o, a_ref, lse, lse_ref = _run(2, 24, 4, s_q, 4133, scale=1.0 / math.sqrt(128), sdpa_kwargs=kw, sinks=sinks, o_dtype=o_dtype, pack_gqa=True)
+    tol_o = 5e-2
+    if o_dtype == torch.float8_e4m3fn:
+        tol_o = max(tol_o, 3 * (o_ref - o_ref.to(o_dtype).float()).abs().max().item())
+    _check(out, o_ref, a_o, a_ref, lse, lse_ref, tol_o=tol_o)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("o_dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16_out", "e4m3_out"])
+@pytest.mark.parametrize("D,tiles", [(256, (128, 64)), (256, (64, 64)), (512, (64, 64))], ids=["d256_128", "d256_64", "d512"])
+@pytest.mark.parametrize("s_q", [1, 7, 33], ids=["decode", "mtp", "three_tiles"])
+@torch_fork_set_rng(seed=7)
+def test_fp8_sm120_pack_gqa_tile_q_not_divisible_split(s_q, D, tiles, o_dtype):
+    """GQA 6 packed under split 4 on the D=256 and D=512 templates (bottom-right causal past one token): the
+    live rows' partials recombine, and no dead row reaches a partial, the LSE or Amax_O. 33 tokens span two or four
+    packed tiles, so a dead row's token is a real one of the next tile."""
+    kw = dict(use_causal_mask_bottom_right=True) if s_q > 1 else {}
+    out, o_ref, a_o, a_ref, lse, lse_ref = _run(
+        2, 24, 4, s_q, 4133, scale=1.0 / math.sqrt(D), D=D, sdpa_kwargs=kw, tiles=tiles, pack_gqa=True, split_kv=4, o_dtype=o_dtype
+    )
+    tol_o = 5e-2
+    if o_dtype == torch.float8_e4m3fn:
+        tol_o = max(tol_o, 3 * (o_ref - o_ref.to(o_dtype).float()).abs().max().item())
+    _check(out, o_ref, a_o, a_ref, lse, lse_ref, tol_o=tol_o)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("D,tiles", [(128, (64, 64)), (128, (128, 128)), (512, (64, 64))], ids=["64x64", "128x128", "d512"])
+@torch_fork_set_rng(seed=6)
+def test_fp8_sm120_pack_gqa_dead_rows_stay_out_of_amax(D, tiles):
+    """A packed tile's dead rows map onto the next tile's first token, a token below S_q, so Amax_O must skip
+    them. Key 0 carries a large V row the live queries never weight (their Q and its K oppose in column 0),
+    while a dead row's zero Q weights every key alike: its O would exceed every live one."""
+    q = torch.randn(1, 24, 40, D, device="cuda") * 0.5
+    q[..., 0] = 2.0
+    k = torch.randn(1, 4, 256, D, device="cuda") * 0.5
+    k[:, :, 0, 0] = -16.0 * math.sqrt(D)
+    v = torch.randn(1, 4, 256, D, device="cuda") * 0.5
+    v[:, :, 0] = 400.0
+    out, o_ref, a_o, a_ref, lse, lse_ref = _run(1, 24, 4, 40, 256, scale=1.0 / math.sqrt(D), D=D, sdpa_kwargs={}, tiles=tiles, pack_gqa=True, qkv=(q, k, v))
+    assert a_ref < 0.5, "the live rows must not weight key 0"
+    _check(out, o_ref, a_o, a_ref, lse, lse_ref)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("o_dtype", [torch.float16, torch.float8_e4m3fn], ids=["f16_out", "e4m3_out"])
+@pytest.mark.parametrize("D,tiles,s_q", [(128, (128, 128), 30), (512, (64, 64), 20)], ids=["d128", "d512"])
+@torch_fork_set_rng(seed=7)
+def test_fp8_sm120_pack_gqa_dead_rows_never_store(D, tiles, s_q, o_dtype):
+    """A packed tile's dead rows map onto the next tile's first token. Under LPT every head's last Q tile is
+    dispatched before any first one, and 384 of them outlast one wave, so a dead-row store would land after
+    the next tile's live store and overwrite it."""
+    from cudnn.frost.tile_dsl.constants import SCHED_LPT
+
+    out, o_ref, a_o, a_ref, lse, lse_ref = _run(
+        96,
+        24,
+        4,
+        s_q,
+        256,
+        scale=1.0 / math.sqrt(D),
+        D=D,
+        sdpa_kwargs=dict(use_causal_mask=True),
+        tiles=tiles,
+        pack_gqa=True,
+        o_dtype=o_dtype,
+        sched_policy=SCHED_LPT,
+    )
+    tol_o = 5e-2
+    if o_dtype == torch.float8_e4m3fn:
+        tol_o = max(tol_o, 3 * (o_ref - o_ref.to(o_dtype).float()).abs().max().item())
+    _check(out, o_ref, a_o, a_ref, lse, lse_ref, tol_o=tol_o)
 
 
 _MASKS = {
@@ -447,6 +591,57 @@ def test_fp8_sm120_multi_tile_long_seq():
     scale = 1.0 / math.sqrt(128)
     res = _run(1, 4, 4, 1024, 1024, scale=scale, sdpa_kwargs=dict(use_causal_mask=True))
     _check(*res)
+
+
+def _peaked_tail_qkv(S_q, S_kv, D):
+    """Anchor keys at both ends of the cache (logit 1 per unit attn_scale) over S_kv - 2 tail keys at logit 0;
+    V_anchor = e0, V_tail = e1.
+
+    An anchor sits in the first KV tile the kernel visits in either order, so every tail P is cast after the row
+    max reached the anchor. Every value is exact in e4m3, so O[..., 0] / O[..., 1] are the anchor / tail masses.
+    """
+    Qf = torch.zeros(1, 1, S_q, D, device="cuda")
+    Qf[..., 0] = 1.0
+    Kf = torch.zeros(1, 1, S_kv, D, device="cuda")
+    Vf = torch.zeros(1, 1, S_kv, D, device="cuda")
+    Vf[..., 1] = 1.0
+    for anchor in (0, S_kv - 1):
+        Kf[:, :, anchor, 0] = 1.0
+        Vf[:, :, anchor] = 0.0
+        Vf[:, :, anchor, 0] = 1.0
+    return Qf, Kf, Vf
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("D", [128, 512], ids=["d128", "d512"])
+def test_fp8_sm120_peaked_row_keeps_its_tail(D):
+    """A peaked long row keeps the probability mass of keys far below its max.
+
+    attn_scale = 10 puts two anchors 10 nats above 32766 tail keys: each tail P is e^-10 = 4.5e-5 of the row
+    max, and together they carry 0.427 of the mass. P is cast to e4m3 with the kernel's P_CAST_LOG2_SCALE bias;
+    a bias that flushes 4.5e-5 to zero (2^4 does: 7.3e-4 is under half of e4m3's smallest subnormal) loses
+    O[..., 1], while 2^8 lands it on a subnormal within 1%. Unsplit: a split without an anchor would cast its
+    tail against its own max of 0 and hide the flush.
+    """
+    S_q, S_kv = 16, 32768
+    res = _run(1, 1, 1, S_q, S_kv, scale=10.0, sdpa_kwargs={}, D=D, split_kv=1, qkv=_peaked_tail_qkv(S_q, S_kv, D))
+    tail = 1.0 / (1.0 + 2.0 * math.exp(10.0) / (S_kv - 2))
+    assert abs(res.reference[..., 1].mean().item() - tail) < 1e-4, "the reference is the analytic tail mass"
+    _check(*res, tol_o=2e-2)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("D", [128, 512], ids=["d128", "d512"])
+@pytest.mark.parametrize("gain", [2.0, 0.5])
+def test_fp8_sm120_s_scales_scale_o(D, gain):
+    """O and Amax_O scale by scale_s * descale_s, as on the backend engines; a power-of-two product scales O exactly."""
+    kw = dict(scale=1.0 / math.sqrt(D), sdpa_kwargs=dict(use_causal_mask=True), D=D)
+    torch.manual_seed(2024)
+    unit = _run(2, 8, 8, 256, 256, **kw)
+    torch.manual_seed(2024)
+    wild = _run(2, 8, 8, 256, 256, s_descale_gain=gain, **kw)
+    torch.testing.assert_close(wild.output, unit.output * gain, rtol=0, atol=2**-22)
+    assert wild.amax == pytest.approx(unit.amax * gain, rel=1e-6)
 
 
 @pytest.mark.L0
@@ -770,7 +965,7 @@ def _fp8_graph_offers_sm120(io_dtype, o_dtype, D=128, D_v=None, sink=False, layo
         # The op itself may refuse the shape before any engine is consulted;
         # for "this cell must not claim it" that is the same answer.
         return False
-    return offers_engine(g, engine_name(arch="sm120", fp8=True))
+    return offers_engine(g, sm120_owner(engine_name(arch="sm120", fp8=True), D, D_v))
 
 
 @pytest.mark.L0
@@ -915,7 +1110,7 @@ def _run_template_tail(D, D_v, *, mask, S=256):
     if mask == "padded":
         kw["seq_kv_lens_present"] = True
         seq_kv_lens = [S, S - 73]  # batch 1 ends inside a KV tile at an odd offset
-    path = os.path.join(os.path.dirname(os.path.abspath(api_dsl.__file__)), "kernels", "sm120/prefill_fp8.py")
+    path = os.path.join(os.path.dirname(os.path.abspath(api_dsl.__file__)), "kernels", "sm120/fp8_general/kernel.py")
     module = load_template(path, TemplateParams(**kw), tag=f"fp8_tail_d{D}_d{D_v}_{mask}")
     fn = module.compile(compute_capability=torch.cuda.get_device_capability(), b=B, qh=H, kh=H, sq=S, skv=S, d_qk=D, d_v=D_v, has_lse=False)
 
@@ -962,6 +1157,8 @@ def _run_template_tail(D, D_v, *, mask, S=256):
         one.data_ptr(),
         one.data_ptr(),
         amax_o.data_ptr(),
+        None,
+        None,
         None,
         cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream),
     )
@@ -1100,6 +1297,7 @@ def _run_thd_fp8(
     attn_scale=None,
     interleaved=False,
     o_token_pad=0,
+    virtual_stats=False,
 ):
     """Run a ragged FP8 graph on the SM120 engine vs per-sequence references.
 
@@ -1192,7 +1390,7 @@ def _run_thd_fp8(
         scale_s=ssn,
         scale_o=son,
         attn_scale=scale,
-        generate_stats=check_stats,
+        generate_stats=check_stats or virtual_stats,
         use_padding_mask=True,
         seq_len_q=sq_h,
         seq_len_kv=skv_h,
@@ -1283,7 +1481,7 @@ def _run_thd_fp8(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, engine_name(arch="sm120", fp8=True))
+    _select_engine(g, sm120_owner(engine_name(arch="sm120", fp8=True), D, D))
     g.check_support()
     g.build_plans()
     g.execute(vp, torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8))
@@ -1341,6 +1539,14 @@ def _run_thd_fp8(
 def test_fp8_sm120_thd():
     """THD self-attention: packed ragged batch vs per-sequence references."""
     _run_thd_fp8(seq_q_lens=[200, 150], seq_kv_lens=[200, 150], is_causal=True)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=42)
+def test_fp8_sm120_thd_virtual_stats():
+    """FlashInfer requests Stats on FP8 ViT prefill but exposes only O when return_lse=False."""
+    lens = [256] + [0] * 7
+    _run_thd_fp8(seq_q_lens=lens, seq_kv_lens=lens, h_q=16, h_kv=16, D=80, is_causal=False, o_dtype=torch.bfloat16, attn_scale=72**-0.5, virtual_stats=True)
 
 
 @pytest.mark.L0
@@ -1866,3 +2072,37 @@ def test_fp8_sm120_negative_descale_product(scale_sign, D, mask):
     sdpa_kwargs = dict(use_causal_mask=True) if mask == "causal" else {}
     res = _run(1, 2, 1, 17, 65, scale=scale_sign * 0.7 / math.sqrt(D), sdpa_kwargs=sdpa_kwargs, D=D, o_dtype=torch.bfloat16, negative_descale_q=True)
     _check(*res)
+
+
+class TestFp8GeneralPaged:
+    """The FP8 general body over page pools, through the shared paged FP8 harness."""
+
+    from test_sdpa_fwd_paged_sm100 import (
+        test_paged_graph_fp8_matches_reference as _reference,
+        test_paged_graph_fp8_output_dtypes as _outputs,
+        test_paged_graph_fp8_long_kv_heuristic_splits as _long_kv,
+        test_paged_graph_fp8_d64_envelope as _d64,
+        test_paged_graph_fp8_causal_s_q as _causal,
+        test_paged_graph_fp8_sliding_window as _window,
+        test_paged_graph_fp8_sink as _sink,
+        test_paged_graph_fp8_d256_page_boundaries as _d256_pages,
+        test_paged_graph_fp8_d256_persistent_batch_lengths as _d256_persistent,
+    )
+
+    test_reference = staticmethod(_reference)
+    test_output_dtypes = staticmethod(_outputs)
+    test_long_kv_splits = staticmethod(_long_kv)
+    test_d64 = staticmethod(_d64)
+    test_causal = staticmethod(_causal)
+    test_sliding_window = staticmethod(_window)
+    test_sink = staticmethod(_sink)
+    test_d256_page_boundaries = staticmethod(_d256_pages)
+    test_d256_persistent_batch_lengths = staticmethod(_d256_persistent)
+
+    from test_sdpa_fp8_d512_paged_determinism import _PORTABLE_CASES, test_fp8_paged_replay_and_batch_invariance as _determinism
+
+    # The suite's L0 comes from its module mark, which does not travel with the function.
+    @pytest.mark.L0
+    @pytest.mark.parametrize("d,page,split,hnd,in_key,dtype", _PORTABLE_CASES)
+    def test_replay_and_batch_invariance(self, d, page, split, hnd, in_key, dtype):
+        type(self)._determinism(d, page, split, hnd, in_key, dtype)

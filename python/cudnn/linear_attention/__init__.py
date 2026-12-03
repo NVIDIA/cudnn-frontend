@@ -66,12 +66,14 @@ def _collect(ids, *specs):
 
 
 def GdnEngines(ids):
-    """The GDN family, frost first and cuTile second (candidate order, not rank)."""
+    """The GDN family: frost, cuTile, the opt-in CAKE route and the Hopper sm90 path (candidate order, not rank)."""
     return _collect(
         ids,
         ("gdn_frost", "cudnn.linear_attention.frost.gdn_engine", "GdnFrostEngine"),
         ("gdn_cutile", "cudnn.linear_attention.cutile.gdn_engine", "GdnCuTileEngine"),
         ("gdn_summary_frost", "cudnn.linear_attention.frost.gdn_engine", "GdnSummaryFrostEngine"),
+        ("gdn_cake_det", "cudnn.linear_attention.cake.gdn_engine", "GdnCakeDetEngine"),
+        ("gdn_hopper_cuda", "cudnn.linear_attention.hopper.gdn_cuda_engine", "GdnHopperCudaEngine"),
     )
 
 
@@ -79,12 +81,15 @@ def KdaEngines(ids):
     """The KDA family: frost, cuTile, the CAKE C16 training route, and the Hopper sm90 path."""
     return _collect(
         ids,
+        ("kda_cake_det", "cudnn.linear_attention.cake.kda_det_engine", "KdaCakeDetEngine"),
         ("kda_frost", "cudnn.linear_attention.frost.kda_engine", "KdaFrostEngine"),
         ("kda_cutile", "cudnn.linear_attention.cutile.kda_engine", "KdaCuTileEngine"),
         ("kda_summary_frost", "cudnn.linear_attention.frost.kda_engine", "KdaSummaryFrostEngine"),
         ("kda_cake", "cudnn.linear_attention.cake.kda_engine", "KdaCakeEngine"),
         ("kda_hopper", "cudnn.linear_attention.hopper.kda_engine", "KdaHopperEngine"),
         ("kda_hopper_cuda", "cudnn.linear_attention.hopper.cuda_engine", "KdaHopperCudaEngine"),
+        ("kda_summary_hopper_cuda", "cudnn.linear_attention.hopper.summary_engine", "KdaSummaryHopperCudaEngine"),
+        ("kda_summary_hopper_scan", "cudnn.linear_attention.hopper.summary_engine", "KdaSummaryHopperScanEngine"),
     )
 
 

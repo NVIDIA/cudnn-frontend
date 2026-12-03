@@ -27,9 +27,8 @@ assert the decline through the row's own ``mismatch()`` on REAL graphs with a
 faked cc 10.7 device -- including the one shape-conditioned decline this row
 carries and the half row does not: bottom-right causal with ``S_q % 128 != 0``
 (the fp8 body derives the diagonal from its PADDED S_q; ``api_dsl_sm107`` module
-doc), asserted host-side on the row probe AND the adapter backstop, and end to
-end on Rubin.  The two graph-admission cases of the bring-up
-placeholder are kept (Rubin only).  The host-only static and sm_107a SASS pins
+doc), asserted host-side on the row probe AND the adapter backstop.  The two
+graph-admission cases of the bring-up placeholder are kept (Rubin only).  The host-only static and sm_107a SASS pins
 of this row's kernel body live in ``test_sdpa_bwd_dsl_sm107.py`` (both bodies,
 one machinery); the kernel-vs-kernel targets are the pre-port kernel's
 ``fp8_*.pt`` dumps under ``frost_dev/results/bwd_d256_sm107/<ref>/`` (located by
@@ -67,13 +66,13 @@ def _mock_target_for_cross_arch_contracts(monkeypatch):
 
 
 _ENGINE = "sdpa_bwd_sm107_fp8"
-_HALF_ENGINE = "sdpa_bwd_sm107"
+_HALF_ENGINE = "sdpa_bwd_sm107_d256_f16_4x1"
 _FAMILY_NAME = "frost_sdpa_bwd"
 _SLOT = 5  # engines/manifest.py: EngineSlot(5, opt_in=True) -> FROST_SDPA_BWD_ID_BASE + 5
 _ENGINE_ID = 20_605
 _D = 256
 _RUBIN_CC = (10, 7)
-_SM_RANGE = (107, 119)
+_SM_RANGE = (107, 109)
 _FP8 = cudnn.data_type.FP8_E4M3
 _E5M2 = cudnn.data_type.FP8_E5M2
 _BF16 = cudnn.data_type.BFLOAT16
@@ -210,10 +209,13 @@ def _build_graph(*args, **kw):
 
 @requires_rubin
 def test_graph_admits_d256_fp8_backward_on_rubin(monkeypatch):
-    """Classic eager C++ validation (FROST off, the real device query -> cc 10.7):
+    """Classic eager C++ validation (no Python candidate, real device query -> cc 10.7):
     the node no longer raises the ``hidden_dim`` not-supported at d=256."""
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     g = _build_graph()
+    # Disabling opt-in does not remove default Python engines. Pin the classic
+    # validation path, as in the host-side C++ admission matrix.
+    monkeypatch.setattr(g, "_candidate_engines", lambda: [])
     g.validate()
     assert g._lowered_graph is not None, "classic path: the C++ graph validated the node"
 
@@ -241,15 +243,18 @@ def test_graph_declines_cleanly_until_a_row_serves_it():
 # =========================================================================== registration / capabilities (host)
 
 
-def test_engine_is_registered_and_opt_in():
+def test_engine_is_registered_and_offered_by_default():
     from cudnn.engines.engine_ids import FROST_SDPA_BWD_ID_BASE
     from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.bwd.heuristics import TRAIL_ONLY_ROWS
 
     _spec()
     fam = next(f for f in MANIFEST if f.name == _FAMILY_NAME)
     assert _ENGINE in fam.slots, f"{_ENGINE} has no manifest slot (never reuse a retired slot; plan s7 says slot {_SLOT})"
     slot = fam.slots[_ENGINE]
-    assert slot.slot == _SLOT and slot.opt_in, "new engines stay opt-in until they earn arch coverage + benchmarks"
+    # Default since 2026-11-16, behind the backend (cudnn.sdpa.bwd.heuristics.TRAIL_ONLY_ROWS).
+    assert slot.slot == _SLOT and not slot.opt_in
+    assert _ENGINE in TRAIL_ONLY_ROWS
     assert FROST_SDPA_BWD_ID_BASE + slot.slot == _ENGINE_ID
 
 
@@ -261,7 +266,8 @@ def test_engine_name_grammar():
 
     if "fp8" in inspect.signature(engine_name).parameters:
         assert engine_name("sm107", fp8=True) == _ENGINE
-        assert engine_name("sm107") == _HALF_ENGINE
+        assert engine_name("sm107") == "sdpa_bwd_sm107"  # legacy delegated row
+        assert _HALF_ENGINE == "sdpa_bwd_sm107_d256_f16_4x1"
     assert _spec().name == _ENGINE
 
 
@@ -270,7 +276,7 @@ def test_capabilities_match_what_is_implemented():
     The v1 deferrals (plan Q4 / PR-2c) are pinned False: each flips with its accept test here and a tracker line."""
     c = _spec().capabilities
     assert (c.sm_lo, c.sm_hi) == _SM_RANGE
-    assert c.d == frozenset({_D}) and not c.d_envelope and not c.dqk_ge_dv
+    assert c.d == frozenset({128, 192, _D}) and not c.d_envelope and c.dqk_ge_dv
     assert c.is_fp8 and not c.is_mxfp8, "per-tensor FP8 (sdpa_fp8_backward), not block-scale"
     assert c.dtypes == frozenset({_FP8}), "E4M3 only: the body has no E5M2 arm (config_sm107 rejects it)"
     assert _FP8 in c.out_dtypes, "the contract's FP8 gradients (dtype_o is the GRADIENT dtype on the fp8 backward)"
@@ -649,7 +655,8 @@ def _view_bhsd(x_bshd):
 
 
 class _Fp8Run:
-    def __init__(self, outs, amax, refs, ref_amax, ref_bwd, operands, flip_units, keys, descales, grad_dtype):
+    def __init__(self, outs, amax, refs, ref_amax, ref_bwd, operands, flip_units, keys, descales, grad_dtype, input_dtype=_T_E4M3):
+        self.input_dtype = input_dtype
         self.outs, self.amax, self.refs, self.ref_amax = outs, amax, refs, ref_amax
         self.ref_bwd, self.operands, self.flip_units, self.keys, self.descales, self.grad_dtype = ref_bwd, operands, flip_units, keys, descales, grad_dtype
 
@@ -670,7 +677,7 @@ class _Fp8Run:
                 operand=self.operands[name],
                 flip_unit=self.flip_units[name],
                 intermediates=lambda selection: self.ref_bwd(return_intermediates=selection)[8],
-                fp8_dtype=_T_E4M3,
+                fp8_dtype=self.input_dtype,
                 out_dtype=self.grad_dtype,
             )
         for name in ("dQ", "dK", "dV"):
@@ -705,6 +712,11 @@ def _run_fp8(
     request_amax=_AMAX,
     ws_poison=None,
     attn_scale=None,
+    d_v=None,
+    record=None,
+    pin=True,
+    input_dtype=_T_E4M3,
+    deterministic=False,
 ):
     """Quantize unit-normal operands per tensor, run the oracle (forward for O / Stats, then backward with the oracle's
     Stats injected -- the kernel recomputes P from the forward's exact LSE), build the graph with the contract's twelve
@@ -713,54 +725,60 @@ def _run_fp8(
     ``ws_poison`` (a BYTE, 0xFF = NaN in e4m3 / bf16 / fp32) pre-fills the WORKSPACE before every run, so a stage-3 GEMM
     reading a dS tile the main kernel skipped lands NaN in an output (``check`` asserts finite first).  ``left`` without
     ``causal`` is a sliding window alone.  ``attn_scale`` (None = 1/sqrt(d)) declares an EXPLICIT scale on the graph and the
-    oracle alike -- 0.0 included, a valid scale the adapter must preserve."""
+    oracle alike -- 0.0 included, a valid scale the adapter must preserve.  ``d_v`` (None = ``_D``) is the value head
+    dimension of V / O / dO / dV for the rectangular rows.  ``pin=False`` takes the default walk instead of pinning ``_ENGINE``."""
     from sdpa.fp8_ref import compute_ref, compute_ref_backward
     from sdpa.helpers import get_fp8_descale_factor, get_fp8_scale_factor
     from sdpa.ref_cache import cached_reference  # a node-local DISK cache of oracle outputs; off unless CUDNN_TEST_REF_CACHE names a dir
 
+    from cudnn.datatypes import torch_to_cudnn_data_type
+
     hkv = hq if hkv is None else hkv
+    d_v = _D if d_v is None else d_v
     dev = "cuda"
     gen = torch.Generator(device="cpu").manual_seed(seed)
 
-    def draw(bb, s, h):
-        return torch.randn(bb, s, h, _D, generator=gen).to(dev)  # [B, S, H, D] storage
+    def draw(bb, s, h, d=_D):
+        return torch.randn(bb, s, h, d, generator=gen).to(dev)
 
     def quant(x):
-        scale = get_fp8_scale_factor(x.abs().max().item(), _T_E4M3)
-        return (x * scale).to(_T_E4M3), 1.0 / scale
+        scale = get_fp8_scale_factor(x.abs().max().item(), input_dtype)
+        return (x * scale).to(input_dtype), 1.0 / scale
 
-    q32, do32, k32, v32 = draw(b, sq, hq), draw(b, sq, hq), draw(b, skv, hkv), draw(b, skv, hkv)
+    q32, do32, k32, v32 = draw(b, sq, hq), draw(b, sq, hq, d_v), draw(b, skv, hkv), draw(b, skv, hkv, d_v)
     q8, q_ds = quant(q32)
     k8, k_ds = quant(k32)
     v8, v_ds = quant(v32)
     do8, do_ds = quant(do32)
     scale = 1.0 / math.sqrt(_D) if attn_scale is None else float(attn_scale)
-    s_scale = get_fp8_scale_factor(1.0, _T_E4M3)  # P <= 1
+    s_scale = get_fp8_scale_factor(1.0, input_dtype)  # P <= 1
     s_descale = 1.0 / s_scale
     right = 0 if causal else None
     align = (cudnn.diagonal_alignment.BOTTOM_RIGHT if bottom_right else cudnn.diagonal_alignment.TOP_LEFT) if causal else None
     # Everything the oracles depend on that this module's content does not pin: the operands are drawn from `seed` on the CPU
-    # generator and quantized per tensor by the two helpers above, `_D` is the row's head dim, `_T_E4M3` the operand dtype.  The
+    # generator and quantized per tensor by the two helpers above, `_D` is the row's head dim, `input_dtype` the operand dtype.  The
     # RECIPE itself -- this function: the draw order, the quantization call sites, `ref_bwd` -- reaches the disk key as the content
     # of this WHOLE module (sdpa/ref_cache.py hashes the file the oracle callable is defined in and every test-tree file on the call
     # stack at the call), so an edit here is a miss; `quant` scales through sdpa/helpers.py, a listed reference source.
     fwd_key = ("fwd", b, hq, hkv, sq, skv, causal, bottom_right, left, seed, scale)
     _KEY_NAMES = ("b", "hq", "hkv", "sq", "skv", "causal", "bottom_right", "left", "seed", "scale")
-    _disk_key_common = dict(d=_D, in_dtype=str(_T_E4M3))
+    _disk_key_common = dict(d=_D, in_dtype=str(input_dtype)) if d_v == _D else dict(d=_D, d_v=d_v, in_dtype=str(input_dtype))
 
     def _fwd_oracle():
-        return compute_ref(q8, k8, v8, scale, q_ds, k_ds, v_ds, s_scale, s_descale, _T_E4M3, _T_E4M3, left_bound=left, right_bound=right, diag_align=align)
+        return compute_ref(
+            q8, k8, v8, scale, q_ds, k_ds, v_ds, s_scale, s_descale, input_dtype, input_dtype, left_bound=left, right_bound=right, diag_align=align
+        )
 
     o8, stats, o_amax = _oracle_memo(
-        fwd_key,
-        lambda: cached_reference("fp8_row_fwd", dict(zip(_KEY_NAMES, fwd_key[1:]), recipe="compute_ref e4m3 P, e4m3 O", **_disk_key_common), _fwd_oracle),
+        (fwd_key, _D, d_v, input_dtype),
+        lambda: cached_reference("fp8_row_fwd", dict(zip(_KEY_NAMES, fwd_key[1:]), recipe="compute_ref quantized P and O", **_disk_key_common), _fwd_oracle),
     )
     # compute_ref hands O back as a [B, S, H, D]-SHAPED VIEW over B,H,S,D-contiguous memory (its strides are BHSD).  The
     # graph declares O with BSHD strides, so without this the kernel reads O scrambled -> delta wrong on ~all rows (max
     # 5.1 at B1 H2 S512) -> dS off by attn_scale * P * ddelta -> ~4 dQ elements past atol and amax_dP 5.6 % high, while
     # dV (no delta) stays bitwise.  q8 / k8 / v8 / do8 come from `draw(...).to(...)` and are contiguous already.
     o8 = o8.contiguous()
-    o_ds = get_fp8_descale_factor(o_amax, _T_E4M3)
+    o_ds = get_fp8_descale_factor(o_amax, input_dtype)
 
     ds_knob = _ds_dtype_code()
 
@@ -771,7 +789,7 @@ def _run_fp8(
         if quantize_ds is None:
             quantize_ds = ds_knob == DTYPE_E4M3
         return compute_ref_backward(
-            q8, k8, v8, o8, do8, scale, q_ds, k_ds, v_ds, s_scale, s_descale, _T_E4M3, o_ds, do_ds, grad_dtype,
+            q8, k8, v8, o8, do8, scale, q_ds, k_ds, v_ds, s_scale, s_descale, input_dtype, o_ds, do_ds, grad_dtype,
             left_bound=left, right_bound=right, diag_align=align, stats=stats, return_intermediates=return_intermediates,
             quantize_ds=quantize_ds, quantize_grads=quantize_grads,
         )  # fmt: skip
@@ -783,12 +801,12 @@ def _run_fp8(
         return (dq32, dk32, dv32, dp_amax, dq_amax, dk_amax, dv_amax, inter["ds_scaled"].abs().max().item())
 
     dq32, dk32, dv32, dp_amax, dq_amax, dk_amax, dv_amax, ds_scaled_max = _oracle_memo(
-        bwd_key,
+        (bwd_key, _D, d_v, input_dtype),
         lambda: cached_reference(
             "fp8_row_bwd", dict(zip(_KEY_NAMES + ("e4m3_ds",), bwd_key[1:]), recipe="compute_ref_backward fp32 grads", **_disk_key_common), _bwd_oracle
         ),
     )
-    dp_scale = get_fp8_scale_factor(dp_amax, _T_E4M3)
+    dp_scale = get_fp8_scale_factor(dp_amax, input_dtype)
     ds_amax = ds_scaled_max / dp_scale  # the fp32 dS the contract's amax_dP reduces
     grad_scale = {n: get_fp8_scale_factor(a, grad_dtype) for n, a in (("dQ", dq_amax), ("dK", dk_amax), ("dV", dv_amax))}
     # the reference's own quantize_grads=True cast, applied here per gradient dtype: (grad * get_fp8_scale_factor(amax, torch_otype)).to(torch_otype)
@@ -807,7 +825,7 @@ def _run_fp8(
         scale_dV=grad_scale["dV"],
         scale_dP=dp_scale,
     )
-    cudnn_grad = {_T_E4M3: _FP8, torch.bfloat16: _BF16, torch.float16: cudnn.data_type.HALF}[grad_dtype]
+    cudnn_grad = torch_to_cudnn_data_type(grad_dtype)
     g, ts = _graph_and_ports(
         b,
         hq,
@@ -815,21 +833,29 @@ def _run_fp8(
         _D,
         hkv=hkv,
         skv=skv,
+        d_v=d_v,
         causal=causal,
         bottom_right=bottom_right,
         left_bound=left,
         grad_dtypes=(cudnn_grad,) * 3,
+        fp8=torch_to_cudnn_data_type(input_dtype),
+        deterministic=deterministic,
         scale=scale,
         request_amax=request_amax,
     )
     g.validate()
     g.build_operation_graph()
-    g.create_execution_plans([cudnn.heur_mode.A])
-    select_engine(g, _ENGINE)
+    if record is None:
+        g.create_execution_plans([cudnn.heur_mode.A])
+        if pin:
+            select_engine(g, _ENGINE)
+    else:
+        g.create_execution_plan(*record)
+        g.select_plan(0)
     g.check_support()
     g.build_plans()
     ws = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
-    outs_t = {n: torch.empty(sh, device=dev, dtype=grad_dtype) for n, sh in (("dQ", (b, sq, hq, _D)), ("dK", (b, skv, hkv, _D)), ("dV", (b, skv, hkv, _D)))}
+    outs_t = {n: torch.empty(sh, device=dev, dtype=grad_dtype) for n, sh in (("dQ", (b, sq, hq, _D)), ("dK", (b, skv, hkv, _D)), ("dV", (b, skv, hkv, d_v)))}
     amax_t = {n: torch.full((1, 1, 1, 1), float("nan"), device=dev, dtype=torch.float32) for n in ("dQ", "dK", "dV", "dP") if f"amax_{n}" in request_amax}
     pack = {
         ts["q"]: _view_bhsd(q8),
@@ -866,6 +892,7 @@ def _run_fp8(
         keys=dict(dQ=skv, dK=sq, dV=sq),
         descales={n: 1.0 / s for n, s in grad_scale.items()},
         grad_dtype=grad_dtype,
+        input_dtype=input_dtype,
     )
     # The live graph state, for the prepared-launch pins (re-execute, replay, standalone twin).
     run.graph, run.ts, run.pack, run.workspace, run.outs_t, run.amax_t, run.scale = g, ts, pack, ws, outs_t, amax_t, scale
@@ -1147,22 +1174,6 @@ def test_unserved_e5m2_graph_declines_as_not_supported():
     fails to finalize used to fold into (every SDPA harness skips on the typed error and FAILS on anything else)."""
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         g = _build_graph(fp8=_E5M2)
-        g.validate()
-        g.build_operation_graph()
-        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        g.check_support()
-        g.build_plans()
-
-
-@requires_rubin
-@pytest.mark.parametrize("sq,skv", _BR_RAGGED_SQ_SHAPES[:1], ids=_BR_RAGGED_SQ_IDS[:1])
-def test_unserved_bottom_right_ragged_s_q_graph_declines_as_not_supported(sq, skv):
-    """End to end on the device: the row's ``mismatch()`` drops it, no other engine serves a d256 fp8 backward, and the
-    typed ``cudnnGraphNotSupportedError`` surfaces (never a silently shifted diagonal, never a bare RuntimeError)."""
-    if _spec().capabilities.bottom_right_s_q_multiple == 1:
-        pytest.skip("the fp8 row serves a ragged S_q under bottom-right now; test_causal_bottom_right_* cover it")
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
-        g = _build_graph(b=1, h=2, s=sq, skv=skv, causal=True, bottom_right=True)
         g.validate()
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
@@ -1733,6 +1744,8 @@ def _run_fp8_adapter(
     request_amax=_AMAX,
     external_delta=False,
     delta=None,
+    d=_D,
+    d_v=None,
 ):
     """The standalone surface of ``sdpa_bwd_sm107_fp8``: quantize unit-normal operands per tensor, run the fp8 oracle (forward
     for O / Stats, then backward with the oracle's Stats injected) COMPOSING the per-batch kv lengths and the band, build the
@@ -1750,6 +1763,7 @@ def _run_fp8_adapter(
 
     from cudnn.sdpa.bwd.api_dsl_sm107 import SdpaBwdDslSm107Fp8
 
+    d_v = d if d_v is None else d_v
     hkv = hq if hkv is None else hkv
     dense = kv_lens is None
     kv_lens = [skv] * b if dense else [int(n) for n in kv_lens]
@@ -1757,19 +1771,19 @@ def _run_fp8_adapter(
     dev = "cuda"
     gen = torch.Generator(device="cpu").manual_seed(seed)
 
-    def draw(bb, s, h):
-        return torch.randn(bb, s, h, _D, generator=gen).to(dev)  # [B, S, H, D] storage
+    def draw(bb, s, h, width):
+        return torch.randn(bb, s, h, width, generator=gen).to(dev)  # [B, S, H, D] storage
 
     def quant(x):
         scale = get_fp8_scale_factor(x.abs().max().item(), _T_E4M3)
         return (x * scale).to(_T_E4M3), 1.0 / scale
 
-    q32, do32, k32, v32 = draw(b, sq, hq), draw(b, sq, hq), draw(b, skv, hkv), draw(b, skv, hkv)
+    q32, do32, k32, v32 = draw(b, sq, hq, d), draw(b, sq, hq, d_v), draw(b, skv, hkv, d), draw(b, skv, hkv, d_v)
     q8, q_ds = quant(q32)
     k8, k_ds = quant(k32)
     v8, v_ds = quant(v32)
     do8, do_ds = quant(do32)
-    scale = 1.0 / math.sqrt(_D)
+    scale = 1.0 / math.sqrt(d)
     s_scale = get_fp8_scale_factor(1.0, _T_E4M3)
     s_descale = 1.0 / s_scale
     right = 0 if causal else None
@@ -1827,7 +1841,7 @@ def _run_fp8_adapter(
         scale_dP=dp_scale,
     )
     samples = dict(q=_view_bhsd(q8), k=_view_bhsd(k8), v=_view_bhsd(v8), o=_view_bhsd(o8), do=_view_bhsd(do8), stats=stats)
-    outs_t = {n: torch.empty(sh, device=dev, dtype=grad_dtype) for n, sh in (("dQ", (b, sq, hq, _D)), ("dK", (b, skv, hkv, _D)), ("dV", (b, skv, hkv, _D)))}
+    outs_t = {n: torch.empty(sh, device=dev, dtype=grad_dtype) for n, sh in (("dQ", (b, sq, hq, d)), ("dK", (b, skv, hkv, d)), ("dV", (b, skv, hkv, d_v)))}
     samples.update(dq=_view_bhsd(outs_t["dQ"]), dk=_view_bhsd(outs_t["dK"]), dv=_view_bhsd(outs_t["dV"]))
     api = SdpaBwdDslSm107Fp8(
         **{"sample_" + n: t for n, t in samples.items()},
@@ -2281,8 +2295,9 @@ def test_fp8_row_launches_one_setup_and_one_fold_whatever_the_group(hkv):
 # decision -- and one no numerics test can see: the previous form read every partial through 32-bit scalar loads (its vector load
 # had lost the tensor's alignment in the pointer arithmetic) and ran at 41-56 % of the HBM pin, bitwise correct.  Two tripwires:
 # the geometry helpers (one 16-byte load per partial per thread, a persistent grid capped at 8 CTAs of 256 threads per SM) and the
-# SASS of the pair kernel compiled for sm_107a (128-bit loads, no scalar partial reads, no spill, ONE atomicMax site per operand
-# set).  A third pin keeps the fp8 host-compile entries from growing a placeholder default for the device's multiprocessor count.
+# SASS of the pair kernel compiled for sm_107a (128-bit loads, no scalar partial reads, no spill, at most one atomicMax per CTA).
+# The two CTA-uniform arms may share their reduction tail; the runtime check below verifies both sets' outputs independently.
+# A third pin keeps the fp8 host-compile entries from growing a placeholder default for the device's multiprocessor count.
 _FOLD_SASS_PROBE = """
 import glob, os, re, subprocess, sys
 dump, group, cands = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
@@ -2369,8 +2384,9 @@ def test_fp8_prepared_host_compile_takes_the_device_sm_count_without_a_default()
 def test_fp8_fold_pass_sass_reads_128_bit_vectors_and_folds_one_atomic_per_cta(tmp_path):
     """sm_107a SASS of ``fold_quant_pair_kernel`` (fp32 partials, group 16, e4m3 out): every partial read is a 128-bit load (one
     per partial per set body -- the previous form read 258 32-bit scalars per thread and no LDG.128), the only 32-bit loads are
-    the two scale words, no stack spill, the amax tree on FMNMX, and exactly ONE ``REDG.E.MAX`` site per operand set behind the
-    CTA barrier (the per-warp atomic of the previous form was 32768 same-address arrivals per launch at S=8K)."""
+    the two scale words, no stack spill, and the amax tree on FMNMX. The CTA-uniform arms can retain separate atomic/barrier
+    sites or share a tail with the selected amax pointer. Either form performs at most one atomic per CTA (the previous
+    per-warp form was 32768 same-address arrivals per launch at S=8K); static site counts do not count runtime updates."""
     import subprocess
     import sys
 
@@ -2395,5 +2411,285 @@ def test_fp8_fold_pass_sass_reads_128_bit_vectors_and_folds_one_atomic_per_cta(t
     assert stats["LDG64"] == 0 and stats["LDG32"] <= 4, f"scalar / 64-bit global loads beyond the scale words: a partial read lost its alignment ({stats})"
     assert stats["STL"] == 0 and stats["LDL"] == 0, f"the fold pass spills ({stats})"
     assert stats["FMNMX"] > 0, f"the amax tree is compare + select, not FMNMX ({stats})"
-    assert stats["REDMAX"] == 2, f"expected ONE amax atomic site per operand set (2 for the pair), got {stats['REDMAX']}"
-    assert stats["BAR"] >= 2, f"no CTA barrier: the warp maxima are not combined before the atomic ({stats})"
+    assert 1 <= stats["REDMAX"] <= 2, f"expected a shared amax atomic site or one per operand set ({stats})"
+    assert stats["BAR"] >= 1, f"no CTA barrier: the warp maxima are not combined before the atomic ({stats})"
+
+
+@pytest.mark.skipif(_SM is None or _SM < 89, reason="FP8 conversion needs an SM89+ GPU")
+def test_fp8_fold_pair_updates_both_outputs_and_amax():
+    """Distinct operand sets must reach their own outputs and amax words, even when their compiled reduction tails merge."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+    from cudnn.sdpa.bwd.kernels.bprop_chain_common import fold_quant_pair_host
+
+    # Unequal work sizes exercise both CTA ranges, including partially occupied final items.
+    dim, group = 256, 16
+    shapes = ((1, 17, 2, dim), (1, 21, 1, dim))
+    fake_args, args, bases = [], [], []
+    descales, scales = (0.5, 2.0), (2.0, 0.25)
+    for i, shape in enumerate(shapes):
+        ws_shape = (shape[0], shape[1], shape[2] * group, dim)
+        fake_args.extend(
+            [
+                make_fake_compact_tensor(cutlass.Float32, ws_shape, stride_order=(3, 2, 1, 0), assumed_align=16),
+                make_fake_compact_tensor(cutlass.Float8E4M3FN, shape, stride_order=(3, 2, 1, 0), assumed_align=16),
+                *[make_fake_compact_tensor(cutlass.Float32, (1,), stride_order=(0,), assumed_align=16) for _ in range(3)],
+            ]
+        )
+        bases.append(((torch.arange(math.prod(ws_shape), dtype=torch.float32) % 31 - 15 + 4 * i) / 64).reshape(ws_shape))
+        args.extend(
+            [
+                torch.empty(ws_shape, device="cuda"),
+                torch.empty(shape, device="cuda", dtype=torch.float8_e4m3fn),
+                torch.tensor([descales[i]], device="cuda"),
+                torch.tensor([scales[i]], device="cuda"),
+                torch.zeros(1, device="cuda"),
+            ]
+        )
+    arch = f"sm_{_SM}" + ("a" if _SM >= 90 else "")
+    fn = cute.compile(
+        fold_quant_pair_host,
+        *fake_args,
+        dim,
+        group,
+        cutlass.Float8E4M3FN,
+        torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count,
+        make_fake_stream(use_tvm_ffi_env_stream=False),
+        None,
+        options=f"--enable-tvm-ffi --gpu-arch {arch}",
+    )
+    for shift in (0, 1):
+        for i, base in enumerate(bases):
+            args[5 * i].copy_(base + shift * (i + 1))
+            args[5 * i + 1].fill_(float("nan"))
+            args[5 * i + 4].zero_()
+        fn(*args, torch.cuda.current_stream().cuda_stream, None)
+        torch.cuda.synchronize()
+        for i, (base, shape) in enumerate(zip(bases, shapes)):
+            # Dyadic inputs keep the group sum exact in either fp32 or fp64, independent of reduction order.
+            values = (base.double() + shift * (i + 1)).reshape(*shape[:2], shape[2], group, dim).sum(3) * descales[i]
+            expected = (values * scales[i]).to(torch.float8_e4m3fn)
+            assert torch.equal(args[5 * i + 1].view(torch.uint8).cpu(), expected.view(torch.uint8)), f"operand {i}, shift {shift}"
+            assert args[5 * i + 4].item() == values.abs().max().item(), f"amax operand {i}, shift {shift}"
+
+
+@pytest.mark.skipif(_SM is None or _SM < 89, reason="native FP8 output conversion requires SM89+")
+@pytest.mark.parametrize("dims", [(256, 256), (128, 192)], ids=["legacy", "d192"])
+@pytest.mark.parametrize("partial_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("group", [1, 4], ids=["mha", "gqa"])
+@pytest.mark.parametrize("limited", [False, True], ids=["dense", "strided_live_rows"])
+def test_fp8_fold_pair_independent_widths(dims, partial_dtype, group, limited):
+    """Different-width dV/dK folds preserve both outputs, amax, dead rows and token padding through replay/rebinding."""
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings import driver as cuda
+    from cutlass.cute.runtime import from_dlpack
+
+    from cudnn.sdpa.bwd.kernels.bprop_chain_common import fold_quant_pair_host
+
+    b, rows, heads = 2, 129, 2
+    gen = torch.Generator().manual_seed(20261027)
+    compiled = None
+    stream = torch.cuda.Stream()
+    for binding in range(2):
+        partials, stores, outputs, descales, scales, maxima, sources = [], [], [], [], [], [], []
+        for operand, width in enumerate(dims):
+            source = torch.randn(b, rows + 3, heads * group, width, generator=gen).to(partial_dtype)
+            sources.append(source)
+            partials.append(source.cuda())
+            padding = 16 if limited else 0
+            storage = torch.full((b, rows, heads * width + padding), -16, dtype=_T_E4M3, device="cuda")
+            stores.append(storage)
+            outputs.append(storage.as_strided((b, rows, heads, width), (rows * storage.shape[-1], storage.shape[-1], width, 1)))
+            descales.append(torch.tensor([0.5 if operand == 0 else 2.0], device="cuda"))
+            scales.append(torch.tensor([0.75 if operand == 0 else 1.25], device="cuda"))
+            maxima.append(torch.zeros(1, device="cuda"))
+        live = torch.tensor([rows], dtype=torch.int32, device="cuda") if limited else None
+        view = lambda t: None if t is None else from_dlpack(t, assumed_align=16)
+        args = []
+        for index in range(2):
+            args.extend(view(t) for t in (partials[index], outputs[index], descales[index], scales[index], maxima[index]))
+        args.extend(
+            (dims[0], group, cutlass.Float8E4M3FN, torch.cuda.get_device_properties(0).multi_processor_count, cuda.CUstream(stream.cuda_stream), view(live))
+        )
+        # The legacy cell deliberately omits the appended argument, preserving existing call sites.
+        if dims[0] != dims[1]:
+            args.append(dims[1])
+        if compiled is None:
+            compiled = cute.compile(fold_quant_pair_host, *args)
+        runtime_args = args[:10] + args[14:16]  # constexpr geometry is omitted from the compiled invocation.
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            compiled(*runtime_args)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            compiled(*runtime_args)
+        for turn, count in enumerate((93, 0, rows) if limited else (rows,)):
+            for index, width in enumerate(dims):
+                partials[index].copy_(sources[index] if turn % 2 == 0 else -sources[index])
+                partials[index][:, count:].fill_(float("nan"))
+                stores[index].fill_(-16)
+                maxima[index].zero_()
+            if limited:
+                live.fill_(count)
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph.replay()
+            stream.synchronize()
+            for index, width in enumerate(dims):
+                # Independent reference: fixed-order FP32 reduction of the original CPU partials, then descale/scale/quantize.
+                source = (sources[index] if turn % 2 == 0 else -sources[index])[:, :count].float().reshape(b, count, heads, group, width)
+                total = torch.zeros(b, count, heads, width)
+                for member in range(group):
+                    total += source[:, :, :, member]
+                total *= 0.5 if index == 0 else 2.0
+                expected = (total * (0.75 if index == 0 else 1.25)).to(_T_E4M3)
+                actual = outputs[index].float().cpu()
+                torch.testing.assert_close(actual[:, :count], expected.float(), rtol=0, atol=0)
+                assert torch.all(actual[:, count:] == -16), (binding, count, index, "dead row overwritten")
+                assert torch.all(stores[index][:, :, heads * width :].float() == -16), "token padding overwritten"
+                expected_max = total.abs().max().reshape(1) if count else torch.zeros(1)
+                torch.testing.assert_close(maxima[index].cpu(), expected_max, rtol=0, atol=0)
+
+
+@requires_rubin
+@pytest.mark.parametrize("grad_dtype", [_T_E4M3, torch.bfloat16, torch.float16], ids=["e4m3", "bf16", "fp16"])
+@pytest.mark.parametrize("shape", ["mha", "gqa_tail", "padded_band"])
+def test_native_d192_fp8_backward_rebind_and_replay(ds_knob, grad_dtype, shape, monkeypatch):
+    """Native 192/128 gradients and amax match the existing FP8 oracle, including refreshed data on a retained graph."""
+    import cutlass.cute as cute
+
+    kw = dict(d=192, d_v=128, hq=4, grad_dtype=grad_dtype, ws_poison=0xFF)
+    if shape == "mha":
+        kw.update(b=1, hkv=4, sq=256, skv=256, kv_lens=None)
+    elif shape == "gqa_tail":
+        kw.update(b=2, hkv=2, sq=257, skv=383, kv_lens=None, causal=True)
+    else:
+        kw.update(b=3, hkv=2, sq=256, skv=512, kv_lens=(512, 317, 0), causal=True, bottom_right=True, left=129)
+    first = _run_fp8_adapter(seed=17, **kw)
+    first.check()
+    rebound = _run_fp8_adapter(seed=23, **kw)
+    rebound.check()
+
+    def execute():
+        with monkeypatch.context() as patch:
+            patch.setattr(cute, "compile", lambda *a, **k: pytest.fail("execute recompiled"))
+            first.api.execute(
+                **rebound.args,
+                workspace=rebound.ws,
+                seq_kv_lens=rebound.lens,
+                delta_tensor=rebound.delta,
+                **rebound.scalars,
+                **rebound.amax_t,
+            )
+
+    def snapshot(run):
+        return ({name: x.clone() for name, x in run.outs_t.items()}, {name: x.clone() for name, x in run.amax_t.items()})
+
+    def poison():
+        for x in (*rebound.outs_t.values(), *rebound.amax_t.values()):
+            x.fill_(float("nan"))
+        rebound.ws.fill_(0xFF)
+
+    def verify(expected):
+        torch.cuda.synchronize()
+        for actual, refs in ((rebound.outs_t, expected[0]), (rebound.amax_t, expected[1])):
+            for name, ref in refs.items():
+                torch.testing.assert_close(actual[name].float(), ref.float(), atol=0, rtol=0)
+
+    expected = snapshot(rebound)
+    poison()
+    execute()
+    verify(expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        execute()
+    poison()
+    graph.replay()
+    verify(expected)
+    refreshed = _run_fp8_adapter(seed=31, **kw)
+    refreshed.check()
+    for name in ("q_tensor", "k_tensor", "v_tensor", "o_tensor", "do_tensor", "stats_tensor"):
+        rebound.args[name].copy_(refreshed.args[name])
+    for name in rebound.scalars:
+        rebound.scalars[name].copy_(refreshed.scalars[name])
+    poison()
+    graph.replay()
+    verify(snapshot(refreshed))
+
+
+@pytest.mark.parametrize(
+    "dims,accepted", [((192, 128), True), ((256, 256), True), ((128, 128), False), ((192, 192), False), ((256, 128), False), ((256, 192), False)]
+)
+def test_native_d192_fp8_graph_head_pair_domain(monkeypatch, dims, accepted):
+    assert (_decline_reason(monkeypatch, d=dims[0], d_v=dims[1]) is None) == accepted
+
+
+def _check_fp8_graph_rebind_and_zero_do(graph, pack, workspace, ports, handle, live_slices=None):
+    """Rebind every buffer, replay poisoned outputs, then zero dO under the retained capture."""
+    names = ("dQ", "dK", "dV") + _AMAX
+    live_slices = live_slices or {}
+    expected = {name: pack[ports[name]].clone() for name in names}
+    rebound = {port: value.clone() for port, value in pack.items()}
+    for port in pack:
+        assert rebound[port].data_ptr() != pack[port].data_ptr()
+    ws = torch.empty_like(workspace)
+
+    def poison():
+        for name in names:
+            rebound[ports[name]][live_slices.get(name, Ellipsis)].fill_(float("nan"))
+        ws.fill_(0xFF)
+
+    def verify(zero=False):
+        torch.cuda.synchronize()
+        for name in names:
+            ref = expected[name].clone()
+            if zero:
+                ref[live_slices.get(name, Ellipsis)] = 0
+            torch.testing.assert_close(rebound[ports[name]].float(), ref.float(), rtol=0, atol=0)
+
+    old_stream = cudnn.get_stream(handle)
+    try:
+        cudnn.set_stream(handle, torch.cuda.current_stream().cuda_stream)
+        poison()
+        graph.execute(rebound, ws, handle=handle)
+        verify()
+        capture_stream = torch.cuda.Stream()
+        capture_stream.wait_stream(torch.cuda.current_stream())
+        cudnn.set_stream(handle, capture_stream.cuda_stream)
+        captured = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(captured, stream=capture_stream):
+            graph.execute(rebound, ws, handle=handle)
+        torch.cuda.current_stream().wait_stream(capture_stream)
+        poison()
+        captured.replay()
+        verify()
+        rebound[ports["dO"]].zero_()
+        poison()
+        captured.replay()
+        verify(zero=True)
+    finally:
+        cudnn.set_stream(handle, old_stream)
+
+
+@requires_rubin
+@pytest.mark.parametrize("grad_dtype", [_T_E4M3, torch.bfloat16, torch.float16], ids=["e4m3", "bf16", "fp16"])
+def test_native_d192_fp8_graph_rebind_and_replay(ds_knob, grad_dtype, cudnn_handle):
+    direct = _run_fp8_adapter(d=192, d_v=128, b=2, hq=4, hkv=2, sq=257, skv=383, kv_lens=None, causal=True, bottom_right=True, grad_dtype=grad_dtype, seed=17)
+    direct.check()
+    grad = {_T_E4M3: _FP8, torch.bfloat16: _BF16, torch.float16: cudnn.data_type.HALF}[grad_dtype]
+    graph, ports = _graph_and_ports(2, 4, 257, 192, d_v=128, hkv=2, skv=383, causal=True, bottom_right=True, grad_dtypes=(grad,) * 3)
+    graph.validate()
+    graph.build_operation_graph()
+    graph.create_execution_plans([cudnn.heur_mode.A])
+    select_engine(graph, _ENGINE)
+    graph.check_support()
+    graph.build_plans()
+    assert graph._compiled_plans[graph._plan_index]._prepared is not None
+    pack = {ports[name]: direct.args[name.lower() + "_tensor"] for name in ("q", "k", "v", "o", "dO", "stats", "dQ", "dK", "dV")}
+    pack.update({ports[name]: value.view(1, 1, 1, 1) for name, value in direct.scalars.items()})
+    pack.update({ports[name]: value.view(1, 1, 1, 1) for name, value in direct.amax_t.items()})
+    workspace = torch.empty(max(graph.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+    _check_fp8_graph_rebind_and_zero_do(graph, pack, workspace, ports, cudnn_handle)

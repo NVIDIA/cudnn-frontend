@@ -38,11 +38,12 @@ from typing import NamedTuple, Optional
 
 import pytest
 import torch
+import cudnn
 
 from test_utils import torch_fork_set_rng
 
 from cudnn.sdpa.fwd.engines import engine_name
-from frost_test_utils import make_dense_stats, offers_engine, requires_blackwell_geforce, requires_dsl, select_engine as _select_engine
+from frost_test_utils import make_dense_stats, offers_engine, requires_blackwell_geforce, requires_dsl, select_engine as _select_engine, sm120_owner
 from sdpa.fp8 import assert_amax_o
 
 pytestmark = [requires_blackwell_geforce, requires_dsl]
@@ -132,17 +133,16 @@ def _nan_output(shape, dtype):
     return torch.full(shape, float("nan"), device="cuda").to(dtype)
 
 
-def _padded_pitch(x):
-    """A BHSD view over BSHD storage whose head pitch is D + 1 elements: BSHD order, but strides the
-    prepared binder cannot address, so the plan stages compact copies."""
+def _padded_pitch(x, padding=16):
+    """A BHSD view over BSHD storage with a padded physical head pitch."""
     b, h, s, d = x.shape
-    view = torch.full((b, s, h, d + 1), float("nan"), device=x.device).to(x.dtype)[..., :d].transpose(1, 2)
+    view = torch.full((b, s, h, d + padding), float("nan"), device=x.device).to(x.dtype)[..., :d].transpose(1, 2)
     view.copy_(x)
     return view
 
 
 # Storage orders for Q/K/V/O: a BHSD view holding ``x``'s values.
-_LAYOUTS = {"bshd": lambda x: x, "padded_pitch": _padded_pitch, "bhsd": lambda x: x.contiguous()}
+_LAYOUTS = {"bshd": lambda x: x, "padded_pitch": _padded_pitch, "unaligned_pitch": lambda x: _padded_pitch(x, 1), "bhsd": lambda x: x.contiguous()}
 
 
 def _sf_tensor(g, dims):
@@ -257,10 +257,15 @@ def _run(
     layout="bshd",
     sf_o_layout=None,
     scale_o=None,
+    sched_policy=None,
+    qkv=None,
+    capture=None,
+    quantized_qkv=None,
 ):
     """Quantize, build the sdpa_mxfp8 graph, pin the SM120 MXFP8 engine (and ``split_kv``), execute.
     ``layout`` names the storage order (``_LAYOUTS``) of Q/K/V/O. ``sf_o_layout`` ("planes" / "token_major")
-    requests the block-scaled MXFP8 O (E4M3 + UE8M0 per 32 d in ``sf_o``), with the optional global ``scale_o``."""
+    requests the block-scaled MXFP8 O (E4M3 + UE8M0 per 32 d in ``sf_o``), with the optional global ``scale_o``.
+    ``qkv`` (fp32 Q, K, V in [b, h, s, d]) replaces the random draw."""
     import cudnn
 
     dev = "cuda"
@@ -268,7 +273,12 @@ def _run(
     scale = d_qk**-0.5 if scale is None else scale
     sdpa_kwargs = sdpa_kwargs or {}
     fp8 = _FP8[in_key]
-    q_op, k_op, v_op = _draw(B, H_q, H_kv, S_q, S_kv, d_qk, d_v, fp8)
+    if quantized_qkv is not None:
+        q_op, k_op, v_op = quantized_qkv
+    elif qkv is None:
+        q_op, k_op, v_op = _draw(B, H_q, H_kv, S_q, S_kv, d_qk, d_v, fp8)
+    else:
+        q_op, k_op, v_op = (_quantize(t, fp8, columnwise=i == 2) for i, t in enumerate(qkv))
     Qb, Kb, Vb = _bshd(q_op.data), _bshd(k_op.data), _bshd(v_op.data)
     sfq, sfk, sfv = q_op.sf, k_op.sf, v_op.sf
     if poison_pad:
@@ -367,7 +377,18 @@ def _run(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    chosen = _select_engine(g, _ENGINE, tiles=tiles, pack_gqa=pack_gqa)
+    if quantized_qkv is None:
+        chosen = _select_engine(g, sm120_owner(_ENGINE, d_qk, d_v), tiles=tiles, pack_gqa=pack_gqa, sched_policy=sched_policy)
+    else:
+        # Kernel qualification holds the plan fixed independently of ranked offerings.
+        from cudnn.engines.manifest import family_for
+
+        g.create_execution_plan(
+            family_for(g).offered_ids()[sm120_owner(_ENGINE, d_qk, d_v)],
+            {cudnn.knob_type.TILE_M: tiles[0], cudnn.knob_type.TILE_N: tiles[1], cudnn.knob_type.PACK_GQA: int(pack_gqa), cudnn.knob_type.SPLIT_KV: split_kv},
+        )
+        g.select_plan(len(g.plans) - 1)
+        chosen = g.plans[g._plan_index]
     if split_kv is not None and (chosen.knobs.split_kv or 1) != split_kv:
         # The ranked plans need not carry this split count: re-plan the engine's own knob set with it.
         g.create_execution_plan(chosen.engine_id, replace(chosen.knobs, split_kv=split_kv, sched_policy=0))
@@ -388,6 +409,14 @@ def _run(
         if sync_debug:
             torch.cuda.set_sync_debug_mode(prev)
     torch.cuda.synchronize()
+
+    if capture is not None:
+        assert with_stats and sf_o_layout is None
+        capture.update(
+            run=lambda: g.execute(vp, ws),
+            inputs=dict(q=Qb, k=Kb, v=Vb, sfq=sfq, sfk=sfk, sfv=sfv),
+            outputs=dict(o=Ob, stats=lse, amax=amax_buf),
+        )
 
     o_ref, lse_ref = _ref(
         q_op.dequant, k_op.dequant, v_op.dequant, scale=scale, sinks=sinks, seq_lens_q=seq_lens_q, seq_lens_kv=seq_lens_kv, **_ref_kwargs(sdpa_kwargs)
@@ -454,6 +483,34 @@ def test_mxfp8_sm120_o_dtype(out_dt):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("d", [128, 512], ids=["d128", "d512"])
+def test_mxfp8_sm120_peaked_row_keeps_its_tail(d):
+    """A peaked long row keeps the probability mass of keys far below its max.
+
+    Anchor keys at both ends of the cache, 10 nats (attn_scale = 10, unit Q / K) above 32766 keys at logit 0,
+    V_anchor = e0 and V_tail = e1, all exact in e4m3: an anchor sits in the first KV tile visited in either
+    order, each tail P is e^-10 = 4.5e-5 of the row max, and the tail carries 0.427 of the mass. P is cast to
+    e4m3 under the unit block scale with the kernel's P_CAST_LOG2_SCALE bias; a bias that flushes 4.5e-5 to
+    zero (2^4 does) loses O[..., 1], while 2^8 keeps it within 1%. Unsplit: a split without an anchor would
+    cast its tail against its own max of 0 and hide the flush.
+    """
+    S_q, S_kv = 16, 32768
+    q = torch.zeros(1, 1, S_q, d, device="cuda")
+    q[..., 0] = 1.0
+    k = torch.zeros(1, 1, S_kv, d, device="cuda")
+    v = torch.zeros(1, 1, S_kv, d, device="cuda")
+    v[..., 1] = 1.0
+    for anchor in (0, S_kv - 1):
+        k[:, :, anchor, 0] = 1.0
+        v[:, :, anchor] = 0.0
+        v[:, :, anchor, 0] = 1.0
+    res = _run(1, 1, 1, S_q, S_kv, d_qk=d, scale=10.0, split_kv=1, qkv=(q, k, v))
+    tail = 1.0 / (1.0 + 2.0 * math.exp(10.0) / (S_kv - 2))
+    assert abs(res.reference[..., 1].mean().item() - tail) < 1e-4, "the reference is the analytic tail mass"
+    _check(res, d_qk=d)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize(
     "d_qk,d_v",
     [(64, 64), (128, 128), (192, 128), (256, 256), (32, 32), (96, 160), pytest.param(224, 64, marks=pytest.mark.L1)],
@@ -507,6 +564,71 @@ def test_mxfp8_sm120_pack_gqa_envelope_head_dims(d_qk, d_v):
     """PackGQA over zero-padded envelope head dims: the packed Q rows keep their scale rows while the last
     scale block of each side covers the zero-filled columns."""
     _check(_run(2, 8, 2, 40, 300, d_qk=d_qk, d_v=d_v, pack_gqa=True, sdpa_kwargs=_MASKS["causal"]), d_qk)
+
+
+# --- PackGQA with tile_q % G != 0: q_tile // G tokens, the rows past them dead
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "h_q,d,tiles",
+    [
+        (24, 128, (128, 128)),  # G=6: 21 tokens in 126 live rows
+        (24, 128, (64, 64)),  # G=6: 10 tokens in 60 live rows; the tile at token 60 crosses key 64
+        (28, 256, (128, 64)),  # G=7: 18 tokens in 126 live rows; the tile at token 54 crosses key 64
+        (20, 512, (64, 64)),  # G=5 on the D=512 template: 12 tokens in 60 live rows; token 60 crosses key 64
+    ],
+    ids=["g6_128x128", "g6_64x64", "g7_d256", "g5_d512"],
+)
+@torch_fork_set_rng(seed=37)
+def test_mxfp8_sm120_pack_gqa_tile_q_not_divisible(h_q, d, tiles):
+    """A group the tile does not divide packs: each live row's Q scale follows its (token, head), a dead row
+    takes the unit scale and never stores. Top-left causal over 70 tokens starts packed tiles off the KV grid."""
+    _check(_run(2, h_q, 4, 70, 280, d_qk=d, tiles=tiles, pack_gqa=True, sdpa_kwargs=_MASKS["causal"]), d)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("out_dt", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "e4m3"])
+@pytest.mark.parametrize("d,tiles", [(128, None), (256, (128, 64)), (512, (64, 64))], ids=["d128", "d256", "d512"])
+@torch_fork_set_rng(seed=39)
+def test_mxfp8_sm120_pack_gqa_tile_q_not_divisible_split(d, tiles, out_dt):
+    """GQA 6 packed under a pinned split over two (128-row) or four (64-row) Q tiles, D=128, 256 and 512: the
+    live rows' partials recombine."""
+    _check(_run(2, 24, 4, 33, 1536, d_qk=d, tiles=tiles, out_dt=out_dt, pack_gqa=True, split_kv=2, sdpa_kwargs=_MASKS["causal_br"]), d)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d,tiles", [(128, (64, 64)), (512, (64, 64))], ids=["d128", "d512"])
+@torch_fork_set_rng(seed=41)
+def test_mxfp8_sm120_pack_gqa_dead_rows_stay_out_of_amax(monkeypatch, d, tiles):
+    """A packed tile's dead rows map onto the next tile's first token, a token below S_q, so Amax_O must skip
+    them. Key 0 carries a large V row the live queries never weight (their Q and its K oppose in column 0),
+    while a dead row's zero Q weights every key alike: its O would exceed every live one."""
+
+    def draw(B, H_q, H_kv, S_q, S_kv, d_qk, d_v, fp8):
+        q = torch.randn(B, H_q, S_q, d_qk, device="cuda") * 0.5
+        q[..., 0] = 2.0
+        k = torch.randn(B, H_kv, S_kv, d_qk, device="cuda") * 0.5
+        k[:, :, 0, 0] = -16.0 * math.sqrt(d_qk)
+        v = torch.randn(B, H_kv, S_kv, d_v, device="cuda") * 0.5
+        v[:, :, 0] = 400.0
+        return _quantize(q, fp8, columnwise=False), _quantize(k, fp8, columnwise=False), _quantize(v, fp8, columnwise=True)
+
+    monkeypatch.setitem(globals(), "_draw", draw)
+    res = _run(1, 24, 4, 40, 256, d_qk=d, tiles=tiles, pack_gqa=True)
+    assert res.reference.abs().max().item() < 0.5, "the live rows must not weight key 0"
+    _check(res, d)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("out_dt", [torch.float16, torch.float8_e4m3fn], ids=["f16", "e4m3"])
+@pytest.mark.parametrize("d,tiles,s_q", [(128, (128, 128), 30), (512, (64, 64), 20)], ids=["d128", "d512"])
+@torch_fork_set_rng(seed=43)
+def test_mxfp8_sm120_pack_gqa_dead_rows_never_store(d, tiles, s_q, out_dt):
+    """A packed tile's dead rows map onto the next tile's first token. Under LPT every head's last Q tile is
+    dispatched before any first one, and 384 of them outlast one wave, so a dead-row store would land after
+    the next tile's live store and overwrite it."""
+    from cudnn.frost.tile_dsl.constants import SCHED_LPT
+
+    _check(_run(96, 24, 4, s_q, 256, d_qk=d, out_dt=out_dt, tiles=tiles, pack_gqa=True, sched_policy=SCHED_LPT, sdpa_kwargs=_MASKS["causal"]), d)
 
 
 @pytest.mark.L0
@@ -570,11 +692,15 @@ def test_mxfp8_sm120_split_kv_graph_head_dims(d_qk, d_v):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("layout", ["padded_pitch", "bhsd"])
+@pytest.mark.parametrize("layout", ["padded_pitch", "bhsd", "unaligned_pitch"])
 @pytest.mark.parametrize("out_dt", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "e4m3"])
 @torch_fork_set_rng(seed=113)
-def test_mxfp8_sm120_graph_conversion_layout(layout, out_dt):
-    """Q/K/V/O with a D + 1 head pitch, or head-major (BHSD) storage."""
+def test_mxfp8_sm120_graph_native_layout(layout, out_dt):
+    """Aligned padded and BHSD layouts bind natively; byte-unaligned pitches decline."""
+    if layout == "unaligned_pitch":
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=r"q: native dense forward.*16-byte outer-stride alignment"):
+            _run(2, 4, 2, 200, 330, out_dt=out_dt, layout=layout, sdpa_kwargs=_MASKS["causal"])
+        return
     _check(_run(2, 4, 2, 200, 330, out_dt=out_dt, layout=layout, sdpa_kwargs=_MASKS["causal"]))
 
 
@@ -668,11 +794,14 @@ def test_mxfp8_sm120_d512_no_stats():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("layout", ["padded_pitch", "bhsd"])
+@pytest.mark.parametrize("layout", ["padded_pitch", "bhsd", "unaligned_pitch"])
 @torch_fork_set_rng(seed=230)
-def test_mxfp8_sm120_d512_conversion_layout(layout):
-    """Q/K/V/O with a D + 1 head pitch, or head-major (BHSD) storage, through the staged copies around the
-    d512 flavor; an fp8 O exercises the strided copy-back of the quantized output."""
+def test_mxfp8_sm120_d512_native_layout(layout):
+    """D512 writes quantized output through native aligned padded or BHSD strides."""
+    if layout == "unaligned_pitch":
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=r"q: native dense forward.*16-byte outer-stride alignment"):
+            _run(1, 4, 2, 65, 193, d_qk=512, out_dt=torch.float8_e4m3fn, layout=layout, sdpa_kwargs=_MASKS["causal"])
+        return
     _check(_run(1, 4, 2, 65, 193, d_qk=512, out_dt=torch.float8_e4m3fn, layout=layout, sdpa_kwargs=_MASKS["causal"]), d_qk=512)
 
 
@@ -773,7 +902,7 @@ def test_mxfp8_sm120_d512_flavor_routing():
         with pytest.raises(ValueError):
             _api(d_qk, d_v).check_support()
     mod = api_dsl._load_sm120_kernel_module((512, 512), TemplateParams(dtype_qkv=DTYPE_E4M3, q_tile=64, kv_tile=64), fp8=True)
-    assert mod.__file__.replace("\\", "/").endswith("sm120/prefill_d512_mxfp8.py")
+    assert mod.__file__.replace("\\", "/").endswith("sm120/d512_mxfp8_paired/kernel.py")
     with pytest.raises(ValueError, match="head dimensions must both be in"):
         mod.compile(compute_capability=torch.cuda.get_device_capability(), b=1, qh=1, kh=1, sq=128, skv=128, d_qk=256, d_v=256, has_lse=False)
 
@@ -879,7 +1008,7 @@ def _graph_offers(d_qk=128, d_v=128):
     except cudnn.cudnnGraphNotSupportedError:
         # No engine at all serves the graph: for "this engine must not claim it" that is the same answer.
         return False
-    return offers_engine(g, _ENGINE)
+    return offers_engine(g, sm120_owner(_ENGINE, d_qk, d_v))
 
 
 @pytest.mark.L0
@@ -1073,7 +1202,7 @@ def _run_thd(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, _ENGINE, tiles=tiles)
+    _select_engine(g, sm120_owner(_ENGINE, d_qk, d_v), tiles=tiles)
     g.check_support()
     g.build_plans()
     vp.update({o: o_gpu, amax_o: amax})

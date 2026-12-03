@@ -61,7 +61,7 @@ def test_private_selector_is_not_exported_from_frost_package() -> None:
 
 
 def _get_dense_config(M: int, N: int, K: int, channel_bytes: int, sm_count: int = 148) -> ConvTileConfig:
-    from cudnn.conv.frost.templates.sm100_conv import _is_dense_selection_candidate
+    from cudnn.conv.frost.templates.sm100_conv_fprop import _is_dense_selection_candidate
 
     return _get_config(
         M,
@@ -161,17 +161,17 @@ def test_block_scale_k_width_names_are_complete_catalog_entries(cta_k_bytes) -> 
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("cta_k_bytes", (32, 64, 96))
+@pytest.mark.parametrize("cta_k_bytes", (32, 64, 96, 256))
 @requires_dense_cutedsl
 def test_dense_compile_rejects_block_scale_only_k_widths_before_cute_compile(monkeypatch, cta_k_bytes) -> None:
-    from cudnn.conv.frost.templates import sm100_conv
+    from cudnn.conv.frost.templates import sm100_conv_fprop
 
     def unexpected_compile(*args, **kwargs):
         pytest.fail("cute.compile must not be called for an invalid dense tile config")
 
-    monkeypatch.setattr(sm100_conv.cute, "compile", unexpected_compile)
+    monkeypatch.setattr(sm100_conv_fprop.cute, "compile", unexpected_compile)
     with pytest.raises(ValueError, match=rf"{cta_k_bytes}.*CTA K must be 128|CTA K must be 128.*{cta_k_bytes}"):
-        sm100_conv.compile(
+        sm100_conv_fprop.compile(
             ncdhw=(1, 128, 1, 1, 1),
             ktrs=(128, 1, 1, 1),
             tile_config=ConvTileConfig(128, 128, cta_k_bytes, 1),
@@ -181,15 +181,15 @@ def test_dense_compile_rejects_block_scale_only_k_widths_before_cute_compile(mon
 @pytest.mark.L0
 @requires_dense_cutedsl
 def test_dense_compile_rejects_catalog_geometry_incompatible_with_dense_epilogue(monkeypatch) -> None:
-    from cudnn.conv.frost.templates import sm100_conv
+    from cudnn.conv.frost.templates import sm100_conv_fprop
 
     def unexpected_compile(*args, **kwargs):
         pytest.fail("cute.compile must not be called for an invalid dense tile config")
 
-    monkeypatch.setattr(sm100_conv.cute, "compile", unexpected_compile)
+    monkeypatch.setattr(sm100_conv_fprop.cute, "compile", unexpected_compile)
     config = ConvTileConfig(64, 32, 128, 2)
     with pytest.raises(ValueError, match=rf"{config.name}.*M=64 2-CTA requires CTA N divisible by 64"):
-        sm100_conv.compile(
+        sm100_conv_fprop.compile(
             ncdhw=(1, 64, 1, 1, 1),
             ktrs=(128, 1, 1, 1),
             tile_config=config,
@@ -197,7 +197,7 @@ def test_dense_compile_rejects_catalog_geometry_incompatible_with_dense_epilogue
 
 
 def _get_block_scale_config(M: int, N: int, K: int, C: int, sm_count: int = 148) -> ConvTileConfig:
-    from cudnn.conv.frost.templates.sm100_block_scale_conv import _is_block_scale_selection_candidate
+    from cudnn.conv.frost.templates.sm100_block_scale_conv_fprop import _is_block_scale_selection_candidate
 
     return _get_config(
         M,
@@ -262,13 +262,14 @@ def test_block_scale_2cta_96_byte_k_filters_small_n_tiles() -> None:
         (ConvTileConfig(128, 128, 32, 1), 128, "64-byte K tile requires C=128"),
         (ConvTileConfig(128, 128, 128, 1), 192, "96-byte K tile requires C=192"),
         (ConvTileConfig(128, 128, 64, 1), 512, "128-byte K tile requires C divisible by 256"),
+        (ConvTileConfig(128, 128, 256, 1), 512, "128-byte K tile requires C divisible by 256.*CTA K=256"),
         (ConvTileConfig(128, 32, 64, 1), 128, "CTA N>=64"),
         (ConvTileConfig(128, 128, 96, 2), 192, "2-CTA.*CTA N>=192"),
     ),
 )
 @requires_block_scale_cutedsl
 def test_block_scale_explicit_config_validation(config, channels, error) -> None:
-    from cudnn.conv.frost.templates.sm100_block_scale_conv import _validate_block_scale_config
+    from cudnn.conv.frost.templates.sm100_block_scale_conv_fprop import _validate_block_scale_config
 
     with pytest.raises(ValueError, match=rf"{config.name}.*{error}"):
         _validate_block_scale_config(config, channels)
@@ -277,15 +278,15 @@ def test_block_scale_explicit_config_validation(config, channels, error) -> None
 @pytest.mark.L0
 @requires_block_scale_cutedsl
 def test_block_scale_compile_rejects_invalid_explicit_config_before_cute_compile(monkeypatch) -> None:
-    from cudnn.conv.frost.templates import sm100_block_scale_conv
+    from cudnn.conv.frost.templates import sm100_block_scale_conv_fprop
 
     def unexpected_compile(*args, **kwargs):
         pytest.fail("cute.compile must not be called for an invalid block-scale tile config")
 
-    monkeypatch.setattr(sm100_block_scale_conv.cute, "compile", unexpected_compile)
+    monkeypatch.setattr(sm100_block_scale_conv_fprop.cute, "compile", unexpected_compile)
     config = ConvTileConfig(128, 128, 96, 2)
     with pytest.raises(ValueError, match=rf"{config.name}.*CTA N>=192"):
-        sm100_block_scale_conv.compile(
+        sm100_block_scale_conv_fprop.compile(
             ncdhw=(1, 192, 1, 1, 129),
             ktrs=(64, 1, 1, 1),
             tile_config=config,
@@ -297,15 +298,15 @@ def test_block_scale_compile_rejects_invalid_explicit_config_before_cute_compile
 @pytest.mark.parametrize("cta_n", (32, 96, 160, 224))
 @pytest.mark.parametrize("cta_group", (1, 2))
 def test_block_scale_rejects_unaligned_sfb_tiles_before_compile(monkeypatch, cta_n, cta_group) -> None:
-    from cudnn.conv.frost.templates import sm100_block_scale_conv
+    from cudnn.conv.frost.templates import sm100_block_scale_conv_fprop
 
     def unexpected_compile(*args, **kwargs):
         pytest.fail("an unaligned SFB tile must be rejected before compilation")
 
-    monkeypatch.setattr(sm100_block_scale_conv, "_compile_cached", unexpected_compile)
+    monkeypatch.setattr(sm100_block_scale_conv_fprop, "_compile_cached", unexpected_compile)
     config = ConvTileConfig(128, cta_n, 128, cta_group)
     with pytest.raises(ValueError, match=rf"{config.name}.*CTA N.*64"):
-        sm100_block_scale_conv.compile(
+        sm100_block_scale_conv_fprop.compile(
             ncdhw=(1, 1024, 1, 44, 80),
             ktrs=(1024, 3, 3, 3),
             lower_padding_dhw=(2, 1, 1),
@@ -317,7 +318,7 @@ def test_block_scale_rejects_unaligned_sfb_tiles_before_compile(monkeypatch, cta
 @pytest.mark.L0
 @requires_block_scale_cutedsl
 def test_block_scale_sweep_keeps_only_sfb_aligned_tiles() -> None:
-    from cudnn.conv.frost.templates.sm100_block_scale_conv import _block_scale_config_violation
+    from cudnn.conv.frost.templates.sm100_block_scale_conv_fprop import _block_scale_config_violation
 
     # This is the same predicate used by the benchmark's --configs all sweep.
     selected = {config for config in CATALOG if _block_scale_config_violation(config, 1024) is None}
@@ -327,13 +328,13 @@ def test_block_scale_sweep_keeps_only_sfb_aligned_tiles() -> None:
 @pytest.mark.L0
 @requires_block_scale_cutedsl
 def test_block_scale_compile_resolves_config_before_cached_compiler(monkeypatch) -> None:
-    from cudnn.conv.frost.templates import sm100_block_scale_conv
+    from cudnn.conv.frost.templates import sm100_block_scale_conv_fprop
 
-    monkeypatch.setattr(sm100_block_scale_conv, "_compile_cached", lambda *args, **kwargs: kwargs["tile_config"])
+    monkeypatch.setattr(sm100_block_scale_conv_fprop, "_compile_cached", lambda *args, **kwargs: kwargs["tile_config"])
 
-    automatic = sm100_block_scale_conv.compile(ncdhw=(1, 64, 1, 1, 128), ktrs=(64, 1, 1, 1))
+    automatic = sm100_block_scale_conv_fprop.compile(ncdhw=(1, 64, 1, 1, 128), ktrs=(64, 1, 1, 1))
     explicit_config = ConvTileConfig(128, 192, 32, 2)
-    explicit = sm100_block_scale_conv.compile(
+    explicit = sm100_block_scale_conv_fprop.compile(
         ncdhw=(1, 64, 1, 1, 128),
         ktrs=(64, 1, 1, 1),
         tile_config=explicit_config,
@@ -346,19 +347,19 @@ def test_block_scale_compile_resolves_config_before_cached_compiler(monkeypatch)
 @pytest.mark.L0
 @requires_block_scale_cutedsl
 def test_block_scale_compiler_cache_keys_on_resolved_tile_config(monkeypatch) -> None:
-    from cudnn.conv.frost.templates import sm100_block_scale_conv
+    from cudnn.conv.frost.templates import sm100_block_scale_conv_fprop
 
-    sm100_block_scale_conv._compile_cached.cache_clear()
-    monkeypatch.setattr(sm100_block_scale_conv.cute, "compile", lambda kernel, *args, **kwargs: kernel.tile_config)
+    sm100_block_scale_conv_fprop._compile_cached.cache_clear()
+    monkeypatch.setattr(sm100_block_scale_conv_fprop.cute, "compile", lambda kernel, *args, **kwargs: kernel.tile_config)
     config_64 = ConvTileConfig(128, 64, 32, 1)
     config_128 = ConvTileConfig(128, 128, 32, 1)
     try:
-        result_64 = sm100_block_scale_conv.compile(ncdhw=(1, 64, 1, 1, 128), ktrs=(64, 1, 1, 1), tile_config=config_64)
-        result_128 = sm100_block_scale_conv.compile(ncdhw=(1, 64, 1, 1, 128), ktrs=(64, 1, 1, 1), tile_config=config_128)
-        repeated_64 = sm100_block_scale_conv.compile(ncdhw=(1, 64, 1, 1, 128), ktrs=(64, 1, 1, 1), tile_config=config_64)
-        cache_info = sm100_block_scale_conv._compile_cached.cache_info()
+        result_64 = sm100_block_scale_conv_fprop.compile(ncdhw=(1, 64, 1, 1, 128), ktrs=(64, 1, 1, 1), tile_config=config_64)
+        result_128 = sm100_block_scale_conv_fprop.compile(ncdhw=(1, 64, 1, 1, 128), ktrs=(64, 1, 1, 1), tile_config=config_128)
+        repeated_64 = sm100_block_scale_conv_fprop.compile(ncdhw=(1, 64, 1, 1, 128), ktrs=(64, 1, 1, 1), tile_config=config_64)
+        cache_info = sm100_block_scale_conv_fprop._compile_cached.cache_info()
     finally:
-        sm100_block_scale_conv._compile_cached.cache_clear()
+        sm100_block_scale_conv_fprop._compile_cached.cache_clear()
 
     assert (result_64, result_128, repeated_64) == (config_64, config_128, config_64)
     assert cache_info.misses == 2
@@ -368,11 +369,11 @@ def test_block_scale_compiler_cache_keys_on_resolved_tile_config(monkeypatch) ->
 @pytest.mark.L0
 @requires_block_scale_cutedsl
 def test_block_scale_compiler_cache_keys_on_epilogue_attributes(monkeypatch) -> None:
-    from cudnn.conv.frost.templates import sm100_block_scale_conv
+    from cudnn.conv.frost.templates import sm100_block_scale_conv_fprop
 
-    sm100_block_scale_conv._compile_cached.cache_clear()
-    monkeypatch.setattr(sm100_block_scale_conv, "get_epilogue_op", lambda epilogue, attrs: attrs)
-    monkeypatch.setattr(sm100_block_scale_conv.cute, "compile", lambda kernel, *args, **kwargs: args[6])
+    sm100_block_scale_conv_fprop._compile_cached.cache_clear()
+    monkeypatch.setattr(sm100_block_scale_conv_fprop, "get_epilogue_op", lambda epilogue, attrs: attrs)
+    monkeypatch.setattr(sm100_block_scale_conv_fprop.cute, "compile", lambda kernel, *args, **kwargs: args[6])
     config = ConvTileConfig(128, 64, 32, 1)
     compile_kwargs = {
         "ncdhw": (1, 64, 1, 1, 128),
@@ -382,12 +383,12 @@ def test_block_scale_compiler_cache_keys_on_epilogue_attributes(monkeypatch) -> 
     }
     beta_two = (("swish_beta", 2.0),)
     try:
-        default = sm100_block_scale_conv.compile(**compile_kwargs)
-        attributed = sm100_block_scale_conv.compile(**compile_kwargs, epilogue_attrs=beta_two)
-        repeated = sm100_block_scale_conv.compile(**compile_kwargs, epilogue_attrs=beta_two)
-        cache_info = sm100_block_scale_conv._compile_cached.cache_info()
+        default = sm100_block_scale_conv_fprop.compile(**compile_kwargs)
+        attributed = sm100_block_scale_conv_fprop.compile(**compile_kwargs, epilogue_attrs=beta_two)
+        repeated = sm100_block_scale_conv_fprop.compile(**compile_kwargs, epilogue_attrs=beta_two)
+        cache_info = sm100_block_scale_conv_fprop._compile_cached.cache_info()
     finally:
-        sm100_block_scale_conv._compile_cached.cache_clear()
+        sm100_block_scale_conv_fprop._compile_cached.cache_clear()
 
     assert default == ()
     assert attributed == repeated == beta_two
@@ -398,9 +399,9 @@ def test_block_scale_compiler_cache_keys_on_epilogue_attributes(monkeypatch) -> 
 @pytest.mark.L0
 @requires_block_scale_cutedsl
 def test_block_scale_compiler_cache_keys_on_tensor_shapes_not_runtime_geometry(monkeypatch) -> None:
-    from cudnn.conv.frost.templates import sm100_block_scale_conv
+    from cudnn.conv.frost.templates import sm100_block_scale_conv_fprop
 
-    sm100_block_scale_conv._compile_cached.cache_clear()
+    sm100_block_scale_conv_fprop._compile_cached.cache_clear()
     artifacts = []
 
     def record_compile(*args, **kwargs):
@@ -408,25 +409,25 @@ def test_block_scale_compiler_cache_keys_on_tensor_shapes_not_runtime_geometry(m
         artifacts.append(artifact)
         return artifact
 
-    monkeypatch.setattr(sm100_block_scale_conv.cute, "compile", record_compile)
+    monkeypatch.setattr(sm100_block_scale_conv_fprop.cute, "compile", record_compile)
     compile_kwargs = {
         "ncdhw": (1, 64, 1, 1, 128),
         "ktrs": (64, 1, 1, 1),
         "tile_config": ConvTileConfig(128, 64, 32, 1),
     }
     try:
-        upper_padded = sm100_block_scale_conv.compile(
+        upper_padded = sm100_block_scale_conv_fprop.compile(
             **compile_kwargs,
             upper_padding_dhw=(0, 0, 1),
         )
-        lower_padded = sm100_block_scale_conv.compile(
+        lower_padded = sm100_block_scale_conv_fprop.compile(
             **compile_kwargs,
             lower_padding_dhw=(0, 0, 1),
         )
-        unpadded = sm100_block_scale_conv.compile(**compile_kwargs)
-        cache_info = sm100_block_scale_conv._compile_cached.cache_info()
+        unpadded = sm100_block_scale_conv_fprop.compile(**compile_kwargs)
+        cache_info = sm100_block_scale_conv_fprop._compile_cached.cache_info()
     finally:
-        sm100_block_scale_conv._compile_cached.cache_clear()
+        sm100_block_scale_conv_fprop._compile_cached.cache_clear()
 
     assert upper_padded is lower_padded
     assert unpadded is not upper_padded
@@ -440,7 +441,7 @@ def test_block_scale_compiler_cache_keys_on_tensor_shapes_not_runtime_geometry(m
 def test_block_scale_kernel_derives_geometry_from_tile_config() -> None:
     import cutlass
 
-    from cudnn.conv.frost.templates.sm100_block_scale_conv import _Sm100BlockScaledPersistentDenseImplicitGemmKernel
+    from cudnn.conv.frost.templates.sm100_block_scale_conv_fprop import _Sm100BlockScaledPersistentDenseImplicitGemmKernel
 
     config = ConvTileConfig(128, 192, 96, 2)
     kernel = _Sm100BlockScaledPersistentDenseImplicitGemmKernel(cutlass.Float32, 16, config)
@@ -469,10 +470,11 @@ _DENSE_CATALOG = tuple(
 
 
 def _run_bf16_config(tile_config: ConvTileConfig) -> None:
+    import cutlass
     import torch
     from cuda.bindings import driver as cuda
 
-    from cudnn.conv.frost.templates.sm100_conv import compile
+    from cudnn.conv.frost.templates.sm100_conv_fprop import compile
 
     channels = tile_config.cta_tile_k(16)
     image_shape = (1, channels, 2, 8, 10)
@@ -492,6 +494,10 @@ def _run_bf16_config(tile_config: ConvTileConfig) -> None:
         weight_gpu.permute(0, 2, 3, 4, 1),
         output_gpu.permute(0, 2, 3, 4, 1),
         cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        (cutlass.Int32(0),) * 3,
+        (cutlass.Int32(0),) * 3,
+        (cutlass.Int32(1),) * 3,
+        (cutlass.Int32(1),) * 3,
     )
     torch.cuda.synchronize()
 
@@ -524,7 +530,7 @@ def _run_block_scale_bf16_config(tile_config: ConvTileConfig, channels: int, imp
     import torch
     from cuda.bindings import driver as cuda
 
-    from cudnn.conv.frost.templates.sm100_block_scale_conv import compile
+    from cudnn.conv.frost.templates.sm100_block_scale_conv_fprop import compile
 
     if not hasattr(torch, "float4_e2m1fn_x2"):
         pytest.skip("PyTorch lacks native float4_e2m1fn_x2")
@@ -611,3 +617,66 @@ def test_representative_conv_tile_configs(tile_config: ConvTileConfig) -> None:
 @pytest.mark.parametrize("tile_config", _DENSE_CATALOG, ids=lambda config: config.name)
 def test_all_bf16_conv_tile_configs_compile_and_execute(tile_config: ConvTileConfig) -> None:
     _run_bf16_config(tile_config)
+
+
+def _model_two_parts(monkeypatch, template, order):
+    """Two modeled GPUs (ordinals 0 and 1, of the parts in ``order``): the frost build device and capability are patched, the
+    template's context switch is a no-op, and ``cute.compile`` records the build device and options instead of compiling."""
+    import contextlib
+
+    from cudnn.frost import device as frost_device
+
+    current, compiled = [0], []
+    monkeypatch.setattr(frost_device, "current_device", lambda: current[0])
+    monkeypatch.setattr(frost_device, "compute_capability", lambda device: order[device])
+
+    def record(*args, options, **kwargs):
+        compiled.append((current[0], options))
+        return compiled[-1]
+
+    monkeypatch.setattr(template, "device_context", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(template.cute, "compile", record)
+    return current, compiled
+
+
+_PART_ORDERS = pytest.mark.parametrize("order", [((10, 0), (10, 3)), ((10, 3), (10, 0))], ids=["sm100_then_sm103", "sm103_then_sm100"])
+_TARGETS = {(10, 0): "sm_100a", (10, 3): "sm_103a"}
+
+
+@pytest.mark.L0
+@_PART_ORDERS
+@requires_block_scale_cutedsl
+def test_block_scale_compiler_cache_keys_on_the_build_device(monkeypatch, order) -> None:
+    """An SM100 and an SM103 GPU in one process each compile their own artifact for their own target, in either order, and a
+    repeat on either reuses its own: never the other part's launchable."""
+    from cudnn.conv.frost.templates import sm100_block_scale_conv_fprop
+
+    current, compiled = _model_two_parts(monkeypatch, sm100_block_scale_conv_fprop, order)
+    sm100_block_scale_conv_fprop._compile_cached.cache_clear()
+    try:
+        for device in (0, 1, 0, 1):
+            current[0] = device
+            result = sm100_block_scale_conv_fprop.compile(ncdhw=(1, 64, 1, 1, 128), ktrs=(64, 1, 1, 1), tile_config=ConvTileConfig(128, 64, 32, 1))
+            assert result[0] == device
+    finally:
+        sm100_block_scale_conv_fprop._compile_cached.cache_clear()
+    assert compiled == [(device, f"--enable-tvm-ffi --gpu-arch {_TARGETS[order[device]]}") for device in (0, 1)]
+
+
+@pytest.mark.L0
+@_PART_ORDERS
+@requires_dense_cutedsl
+def test_dense_compiler_cache_keys_on_the_build_device(monkeypatch, order) -> None:
+    """The dense template's cache follows the build device and its target the same way."""
+    from cudnn.conv.frost.templates import sm100_conv_fprop
+
+    current, compiled = _model_two_parts(monkeypatch, sm100_conv_fprop, order)
+    monkeypatch.setattr(sm100_conv_fprop.utils, "HardwareInfo", lambda: type("HardwareInfo", (), {"get_max_active_clusters": lambda self, size: 1})())
+    sm100_conv_fprop._compile_cached.cache_clear()
+    try:
+        for device in (0, 1, 0, 1):
+            current[0] = device
+            assert sm100_conv_fprop.compile(ncdhw=(1, 128, 1, 1, 1), ktrs=(128, 1, 1, 1), tile_config=ConvTileConfig(128, 128, 128, 1))[0] == device
+    finally:
+        sm100_conv_fprop._compile_cached.cache_clear()
+    assert compiled == [(device, f"--enable-tvm-ffi --gpu-arch {_TARGETS[order[device]]}") for device in (0, 1)]

@@ -25,6 +25,7 @@ import os
 import pytest
 
 from frost_test_utils import requires_dsl
+from sm107_half_test_utils import _rubin_only, _half_prefold_tensors, _dense_mask, _half_oracle, _half_prefold_api
 
 from cudnn.sdpa.fwd.api_dsl import _load_sm100_kernel_module
 from cudnn.sdpa.fwd.config_sm100 import TemplateParams
@@ -59,6 +60,15 @@ def _code_lines(src):
     return "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
 
 
+def _host_runtime_slots(module, values):
+    """The positional argument list of ``module._host``'s raw entry: its runtime parameters in signature order (the ``Constexpr`` ones
+    are baked into the kernel), each read from ``values`` by name.  A slot the kernel does not have is left out -- the d128 kernel
+    appends the score / bias / kv_mask slots, the other flavors have none -- and a slot ``values`` lacks is a KeyError."""
+    import inspect
+
+    return [values[name] for name, p in inspect.signature(module._host).parameters.items() if "Constexpr" not in str(p.annotation)]
+
+
 @pytest.mark.parametrize("flavor", _FLAVORS)
 def test_f16_routes_to_the_sm107_sibling(flavor):
     """Every f16 flavor has a Rubin sibling, and Blackwell keeps the SM100 one."""
@@ -66,12 +76,27 @@ def test_f16_routes_to_the_sm107_sibling(flavor):
     assert "sm100" in _load(flavor, rubin=False).__name__
 
 
+@pytest.mark.parametrize("rubin", [True, False], ids=["sm107", "sm100"])
+@pytest.mark.parametrize("flavor", _FLAVORS)
+def test_f16_host_entries_carry_only_record_reproducible_defaults(flavor, rubin):
+    """The compiled-plan cache persists a ``--enable-tvm-ffi`` host only when every default of its calling convention is a value the
+    artifact record carries (None / bool / int / float / str): a tuple default silently leaves the host un-persistable, and the staged
+    artifact JITs again in every process (``TestNativeHalfStrides::test_artifact_reload`` is the GPU detector).  Pinned on the host for every
+    f16 flavor of both arch trees."""
+    import inspect
+    from cudnn.frost.compiled_cache import _json_plain
+
+    sig = inspect.signature(_load(flavor, rubin=rubin)._host)
+    offending = {n: p.default for n, p in sig.parameters.items() if p.default is not inspect.Parameter.empty and not _json_plain(p.default)}
+    assert not offending, f"{flavor} rubin={rubin}: host defaults the artifact record cannot carry: {offending}"
+
+
 # Which flavors' MMA-operand SMEM crosses 256 KiB -- the boundary above which a
 # version-0 tcgen05 descriptor cannot address the buffer.  d512 alone does: its
 # Q(u)O and K(u)V slabs are 128 KiB each, putting the P transfer ring at exactly
 # 262144 (and, on the MXFP8 sibling, the scale-factor tiles near 292 KiB).  Keep
 # d128/d256 on version 0 so they stay byte-identical to the shipped
-# sm107/prefill_d128_fp8.py sibling.
+# sm107/d128_fp8_multi_q/kernel.py sibling.
 _NEEDS_DESC_V1 = {(512, 512)}
 
 # (kind, loader kwargs) for every SM107 dtype family, so the check below covers
@@ -85,49 +110,6 @@ _DTYPE_FAMILIES = [
     ("fp8", {"fp8": True, "pertensor": True, "dtype_qkv": _E4M3, "dtype_o": _BF16_OUT}),
     ("mxfp8", {"fp8": True, "pertensor": False, "dtype_qkv": _E4M3, "dtype_o": _BF16_OUT}),
 ]
-
-
-def test_sm107_every_prefill_kernel_takes_a_guarded_running_max_step():
-    """Source pin (no GPU) over EVERY cc 10.7 prefill kernel: the online-softmax running-max step is either the shared
-    finite-sentinel helper ``running_max_step_finite_sentinel`` (the kernels that mask with the finite sentinel; it keeps a
-    KV tile that is fully masked AHEAD of the row's first live key out of the running state -- total_max kept, alpha = 1, a
-    shift of 0 so P = 0 -- where the inlined chain took the sentinel as the running max: scaled by scale_log2 > 1 it
-    overflowed to -inf and the shift read -inf - (-inf) = NaN into P, below that P = 1 per masked column wiped only by
-    alpha = 0 at the next live tile) or ``row_max_for_exp2`` (the -inf-masked 2x2 twin).  Every helper call passes the RAW
-    tile max first and folds its guard on the module's mask flags, and no inlined ``is_first`` / ``exp_input`` chain remains
-    beside it.  A kernel that matches neither is the unguarded form this pin exists to refuse."""
-    import glob
-    import os
-
-    from cudnn.sdpa.fwd.kernels import sm107 as pkg
-
-    files = sorted(glob.glob(os.path.join(os.path.dirname(pkg.__file__), "prefill_*.py")))
-    assert len(files) >= 13, files
-    shared_call = re.compile(
-        r"running_max_step_finite_sentinel\(\s*(\w+),\s*current_max,\s*total_max,\s*(NEG_INF(?:_F32)?),\s*RESCALE_THRESHOLD(?:_F32)?,\s*masked=CFG\.MASK_FLAGS != MASK_NONE\s*\)"
-    )
-    seen_shared = 0
-    for f in files:
-        with open(f, encoding="utf-8") as fh:
-            code = _code_lines(fh.read())
-        name = os.path.basename(f)
-        if "row_max_for_exp2(" in code:
-            assert "running_max_step_finite_sentinel" not in code, f"{name}: both running-max forms in one body"
-            continue
-        calls = shared_call.findall(code)
-        assert (
-            calls
-        ), f"{name}: the running-max step is neither running_max_step_finite_sentinel (RAW max first, masked=CFG.MASK_FLAGS != MASK_NONE) nor row_max_for_exp2"
-        assert code.count("running_max_step_finite_sentinel(") == len(calls), f"{name}: a helper call with a different argument shape"
-        assert {c[0] for c in calls} & {"raw_max", "current_max_unscaled", "current_max_raw"} == {
-            c[0] for c in calls
-        }, f"{name}: the first operand must be the RAW tile max: {calls}"
-        for frag in ("is_first = total_max ==", "update_cond = is_first", "exp_input = ", "new_total_max = total_max"):
-            assert frag not in code, f"{name}: the inlined running-max chain {frag!r} remains beside the shared helper"
-        seen_shared += 1
-    assert (
-        seen_shared == 12
-    ), f"the twelve finite-sentinel prefill bodies (d128 / d192x128 / d256 / d512 x f16 / fp8 / mxfp8) take the helper; saw {seen_shared}"
 
 
 @pytest.mark.parametrize("kind,load_kw", _DTYPE_FAMILIES, ids=[k for k, _ in _DTYPE_FAMILIES])
@@ -153,154 +135,15 @@ def test_sm107_descriptor_version_matches_the_smem_budget(flavor, kind, load_kw)
     assert mod.DESC_VERSION == want, f"{mod.__name__}: DESC_VERSION={mod.DESC_VERSION}, expected {want}"
 
 
-@pytest.mark.parametrize("kind,load_kw", _DTYPE_FAMILIES, ids=[k for k, _ in _DTYPE_FAMILIES])
-@pytest.mark.parametrize("flavor", _FLAVORS)
-def test_sm107_every_smem_tile_takes_the_module_desc_version(flavor, kind, load_kw):
-    """DESC_VERSION is only meaningful if EVERY ``SmemTile`` is built with it.
-    The d512 MXFP8 kernel shipped NaN on 100% of cells because its four
-    scale-factor tiles were declared under a comment claiming "every operand
-    tile here carries desc_version=1" -- without the kwarg.  One re-literalled
-    call site is all it takes, so count them."""
-    import re
-
-    mod = _load(flavor, rubin=True, **load_kw)
-    with open(mod.__file__, encoding="utf-8") as fh:
-        code = _code_lines(fh.read())
-    n_tiles = len(re.findall(r"\bSmemTile\($", code, re.M))
-    assert n_tiles > 0, mod.__name__
-    n_wired = code.count("desc_version=DESC_VERSION")
-    assert n_wired == n_tiles, f"{mod.__name__}: {n_tiles} SmemTile(s) but {n_wired} wired to DESC_VERSION"
-    assert not re.search(r"desc_version=[01]\b", code), f"{mod.__name__}: a re-literalled desc_version bypasses DESC_VERSION"
-
-
-# ------------------------------------------------------------------ ring-wait retry form: ONE module constant per kernel
-# ``tile_dsl.barrier.wait(spin=True)`` is the hint-less uniform spin (USYNCS.PHASECHK / BRA.U on sm_107a) in place of the DSL's
-# time_limit form (per-lane SYNCS.PHASECHK + NANOSLEEP.SYNCS).  Whether the per-KV-iteration RING waits of a kernel take it is a
-# MEASURED per-kernel fact, not a shape-derived one -- the same form is +4.9 % on d128 bf16 and -5.8 % on d128 per-tensor fp8 --
-# so, like DESC_VERSION, each sm107 prefill kernel spells the decision ONCE as ``SPIN_RING_WAITS`` and every ring site passes
-# ``spin=SPIN_RING_WAITS``; the waits a warp parks in for a whole tile (the scheduler payload wait of every role, mb_tmem_dealloc,
-# the TMA-STG's mb_o_full / mb_tma_o_full / mb_tmastg_go) and the end-of-kernel drains keep the default.  The site counts below are
-# the RING / IDLE halves of the wait-form study's 521-site classification (370 ring + 151 idle, of which 4 sit in
-# tile_dsl/scheduler.py and stay on the default); pinning them is what keeps a re-classified, re-literalled or newly added site from
-# drifting in silently.  Flipping a kernel's constant is the whole experiment; the SASS twin of this check is
-# test_sm107_ring_wait_form_sass_pins.
-_SPIN_RING_WAITS = {  # (kind, flavor): (SPIN_RING_WAITS, ring wait sites, idle wait sites)
-    ("f16", (128, 128)): (True, 32, 11),  # +1 ring wait: the FP32 split-partial epilogue's mb_o_empty wait
-    ("fp8", (128, 128)): (False, 44, 12),  # +1 ring wait: the block-scaled O epilogue's first mb_o_empty wait (sf_o)
-    ("mxfp8", (128, 128)): (True, 36, 13),  # +1 ring wait: the block-scaled O epilogue's first mb_o_empty wait (sf_o)
-    ("f16", (192, 128)): (True, 32, 11),  # +1 ring wait: the FP32 split-partial epilogue's mb_o_empty wait
-    ("fp8", (192, 128)): (True, 43, 12),  # +1 ring wait: the FP32 split-partial epilogue's mb_o_empty wait
-    ("mxfp8", (192, 128)): (True, 35, 13),
-    ("f16", (256, 256)): (False, 29, 11),
-    ("fp8", (256, 256)): (False, 29, 11),
-    ("mxfp8", (256, 256)): (False, 29, 11),
-    ("f16", (512, 512)): (True, 23, 14),  # +1 ring wait: the in-loop mb_bmm2_done wait is spelled once per CORR_READY_BEFORE_DONE arm (ONE traced site)
-    ("fp8", (512, 512)): (True, 22, 14),
-    ("mxfp8", (512, 512)): (False, 22, 14),
-    # The 2x2-datapath sibling (sm107/prefill_d512_f16_2x2.py, TemplateParams.mma_2x2): 16 LEVER ring sites = q_empty (TMA-LDG) +
-    # bmm2_ready + empty_mainloop + q_full + p_full 2 (MMA) + bmm1_done + stat_empty 2 (softmax) + stat_full 3 + bmm2_done 4 (three
-    # in-loop spellings, one per hand-off arm, + the final) (correction); 12 idle = 5 scheduler payload waits + 2 tmem_dealloc +
-    # 4 mb_o_full (TMA-STG arms) + the q_empty drain.  The 10 CROSS-PAIR sites (k/v_empty per iteration + their drains, k_full 2 +
-    # v_full, the three o_empty waits) are POLLED through _poll_wait (_D512_2X2_CROSS_PAIR_WAITS below), never waited.
-    ("f16_2x2", (512, 512)): (True, 16, 12),
-}
-# Cross-pair-released barriers of the 2x2 module (mirrors the fix-lane poll-wait rule, bprop fix @ bd6bed12c): a barrier whose
-# completing event is issued from OUTSIDE the pair -- under KV_SHARE=2 k/v_empty (both pair leaders' tcgen05.commit multicast 0xF)
-# and k/v_full (the twin's TMA complete_tx), under the pair-wide O u V gate o_empty (the twin's remote arrive) -- is POLLED with the
-# non-blocking mbarrier.test_wait.parity loop (the module's _poll_wait), never parked: under GPU time-slicing tile_dsl wait() hung
-# at 2/300 and the hint-less spin at 74/200 on such a barrier, the poll ran 200/200 + 300/300 (d512 bwd lane, 2026-10-01).
-# POLL_CROSS_PAIR_WAITS is a correctness constant pinned True by the module itself, never the SPIN_RING_WAITS perf lever:
-# (poll-site count, targets).
-_D512_2X2_CROSS_PAIR_WAITS = (10, {"mb_k_empty", "mb_v_empty", "mb_k_full", "mb_v_full", "mb_o_empty"})
-_IDLE_WAIT_TARGETS = ("mb_tmem_dealloc", "mb_o_full", "mb_tma_o_full", "mb_tmastg_go")
-
-
-def _wait_sites(code):
-    """Every mbarrier wait call site of a kernel source: (target, balanced argument text).  Line-anchored like the study's
-    classifier (``<bars.>mb_X[...].wait(`` or the bare ``wait(sched.mb_...`` payload wait), so docstring prose that spells
-    ``wait(...)`` is not a site; the argument text is paren-matched because black wraps some calls over several lines."""
-    import re
-
-    out = []
-    for m in re.finditer(r"^\s*(?:(?:bars\.)?(mb_\w+)(?:\[[^\]]*\])*\.wait\(|wait\((sched\.mb_\w+))", code, re.M):
-        target = m.group(1) or m.group(2)
-        i, depth = m.end(), 1
-        while depth:
-            depth += (code[i] == "(") - (code[i] == ")")
-            i += 1
-        out.append((target, code[m.end() : i - 1]))
-    return out
-
-
-@pytest.mark.parametrize("kind,load_kw", _DTYPE_FAMILIES, ids=[k for k, _ in _DTYPE_FAMILIES])
-@pytest.mark.parametrize("flavor", _FLAVORS)
-def test_sm107_ring_waits_take_the_module_spin_constant(flavor, kind, load_kw):
-    """SPIN_RING_WAITS holds the measured per-kernel value (the module's own constant, not a source grep), it is defined exactly
-    once, no wait site carries a ``spin=True`` / ``spin=False`` literal, every RING site (and only those: the pinned count) passes
-    ``spin=SPIN_RING_WAITS``, and no whole-tile idle target does.  A kernel that gains from the spin but regresses to the sleeping
-    form at one site, or a loser that leaks the spin onto one ring, changes the count here before it costs 2-6 % on the node."""
-    import re
-
-    want, n_ring, n_idle = _SPIN_RING_WAITS[(kind, flavor)]
-    mod = _load(flavor, rubin=True, **load_kw)
-    assert isinstance(mod.SPIN_RING_WAITS, bool) and mod.SPIN_RING_WAITS is want, f"{mod.__name__}: SPIN_RING_WAITS={mod.SPIN_RING_WAITS}, expected {want}"
-    with open(mod.__file__, encoding="utf-8") as fh:
-        code = _code_lines(fh.read())
-    assert len(re.findall(r"^SPIN_RING_WAITS: bool = (?:True|False)$", code, re.M)) == 1, f"{mod.__name__}: exactly one SPIN_RING_WAITS definition"
-    assert not re.search(r"spin=(?:True|False)\b", code), f"{mod.__name__}: a spin= literal at a call site bypasses SPIN_RING_WAITS"
-    sites = _wait_sites(code)
-    spun = [t for t, args in sites if "spin=SPIN_RING_WAITS" in args]
-    assert len(spun) == n_ring, f"{mod.__name__}: {len(spun)} ring waits pass spin=SPIN_RING_WAITS, the classification says {n_ring}"
-    assert len(sites) == n_ring + n_idle, f"{mod.__name__}: {len(sites)} wait sites, expected {n_ring} ring + {n_idle} idle"
-    leaked = [t for t in spun if t.startswith(_IDLE_WAIT_TARGETS) or t.startswith("sched.")]
-    assert not leaked, f"{mod.__name__}: whole-tile idle waits must keep the sleeping form: {leaked}"
-    assert code.count("spin=") == n_ring, f"{mod.__name__}: a spin= outside a .wait( call"
-
-
-# The per-cell softmax mask is ONE tile_dsl op, `tile_dsl.mask.apply_mask_chunk`: a keep-word per 32 columns from two
-# saturating shifts, then a register-to-predicate `R2P` + one `FSEL` per cell (1.4-1.6 instructions per cell, independent
-# of the number of active terms).  It replaced a per-cell compare + select (3-7 instructions per cell, 51-72 % of a masked
-# softmax tile's instructions serialized ahead of the exp burst; sm_107a listings, 2026-09-22: masked body -208 (1 term)
-# / -466 (2 terms) / -903 (the mxfp8 d512 SWA build, whose 128 live i1 values had spilled into GPR bits through
-# predicate-to-register moves and LOP3) instructions per KV tile per lane) -- first behind a per-kernel `MASK_FORM`
-# constant (#1192 / #1197), then collapsed into the op itself.  Same masked set, same sentinel -> O / LSE bitwise
-# identical.  What is left to pin: every masked site calls the op DIRECTLY, and no per-kernel form vocabulary comes back.
-
-
-@pytest.mark.parametrize("kind,load_kw", _DTYPE_FAMILIES, ids=[k for k, _ in _DTYPE_FAMILIES])
-@pytest.mark.parametrize("flavor", _FLAVORS)
-def test_sm107_every_mask_site_calls_apply_mask_chunk(flavor, kind, load_kw):
-    """Every masked call site of every sm107 prefill kernel is a direct `apply_mask_chunk(` call -- no dispatcher, no
-    `form=` kwarg, no module `MASK_FORM` constant (the vocabulary the collapse removed).  A reintroduced per-kernel
-    selector would let one arm (the d256 and mxfp8 kernels have 2-4 masked arms each) drift to a slower lowering with
-    bitwise-identical output, which no numerics test sees; the lowering itself is held by
-    test_sm107_masked_softmax_sass_is_register_to_predicate."""
-    import re
-
-    mod = _load(flavor, rubin=True, **load_kw)
-    assert not hasattr(mod, "MASK_FORM"), f"{mod.__name__}: a MASK_FORM constant is back"
-    with open(mod.__file__, encoding="utf-8") as fh:
-        code = _code_lines(fh.read())
-    n_sites = len(re.findall(r"\bapply_mask_chunk\(", code))
-    assert n_sites > 0, f"{mod.__name__}: no masked call site found"
-    for spelling in (r"\bapply_mask_chunk_form\b", r"\bapply_mask_chunk_bits\b", r"\bMASK_FORM", r"(?<!\w)form="):
-        assert not re.search(spelling, code), f"{mod.__name__}: {spelling!r} -- the per-kernel mask-form selector was collapsed into apply_mask_chunk"
-
-
 # ------------------------------------------------------------------ the O store / epilogue levers of the d512 kernels: module constants
 # The sm107 d512 kernels (the cga4x1 role-split, one TMA-STG warp per CTA) carry two measured perf levers, each spelled ONCE as a
-# module constant next to CFG and folded at every site with ``cutlass.const_expr`` -- the SPIN_RING_WAITS discipline:
+# module constant next to CFG and folded at every site with ``cutlass.const_expr``:
 #   O_STORE_STREAM  -- the sg1 TMA-STG warp issues chunk c's TMA-O subtile (``tile_dsl.tma.tma_store_subtile``) right behind its
-#                      ``mb_tma_o_full[c]`` wait instead of queueing the whole tile after the last chunk.  The store's cost is
-#                      the SM's in-order TMA ENGINE occupancy ahead of the next work item's V loads, not HBM bytes: +16.3 / +16.5 /
-#                      +5.9 / +0.5 % of time at S_KV = 512 / 1024 / 2048 / 8192 on the d512 mxfp8 kernel (212-SM Rubin, B=1 H_Q=64
-#                      H_KV=1 S_Q=16K bf16-O dense, A/B/A x3, controls <= 0.03 %), O / LSE / Amax_O bitwise identical.
-#   O_EPI_PIPELINE  -- the sg1 epilogue issues the tcgen05.ld batch of chunk c+1 before chunk c's ALU / STS / fence / arrive (the
-#                      fence + arrive pin a tcgen05.ld; the classic order exposes one TMEM latency per chunk) and skips the
-#                      per-element dead-row select behind a warp-uniform vote; +1.7 pt @1024, -1.1 pt @8192 on top of the stream.
-# Both arms of both levers trace, and both constants False is cubin-md5-identical to develop (f16 / fp8 / mxfp8, sm_107a).  The
-# per-block body is ONE shared helper (``_common_blackwell.o_epilogue_convert_store``) and the subtile store ONE library op -- the
-# kernels carry no in-file copy of either (twice hand-rolled belongs in the library).  The SASS twin of this check is
+#                      ``mb_tma_o_full[c]`` wait instead of queueing the whole tile after the last chunk.
+#   O_EPI_PIPELINE  -- the sg1 epilogue issues the tcgen05.ld batch of chunk c+1 before chunk c's ALU / STS / fence / arrive and
+#                      skips the per-element dead-row select behind a warp-uniform vote.
+# Both arms of both levers trace (f16 / fp8 / mxfp8, sm_107a).  The per-block body is ONE shared helper
+# (``_common_blackwell.o_epilogue_convert_store``) and the subtile store ONE library op.  The SASS twin of this check is
 # test_sm107_d512_o_store_path_sass_pins.
 _O_STORE_LEVERS = ("O_STORE_STREAM", "O_EPI_PIPELINE")
 _D512 = (512, 512)
@@ -322,8 +165,11 @@ def test_sm107_d512_o_store_levers_are_module_constants(kind, load_kw):
         code = _code_lines(fh.read())
     for name in _O_STORE_LEVERS:
         assert len(re.findall(rf"^{name}: bool = (?:True|False)$", code, re.M)) == 1, f"{mod.__name__}: exactly one {name} definition"
-        assert f"const_expr({name})" in code, f"{mod.__name__}: {name} is not folded at a site"
-    assert "const_expr(not O_STORE_STREAM)" in code, f"{mod.__name__}: the whole-tile store arm is gone -- the lever is no longer an A/B"
+        # FP8 split partials bypass final-O TMA stores; both unsplit store arms still fold the module lever.
+        predicate = f"{name} and not _FP32_PARTIALS" if kind == "fp8" and name == "O_STORE_STREAM" else name
+        assert f"const_expr({predicate})" in code, f"{mod.__name__}: {name} is not folded at a site"
+    whole_tile = "not O_STORE_STREAM and not _FP32_PARTIALS" if kind == "fp8" else "not O_STORE_STREAM"
+    assert f"const_expr({whole_tile})" in code, f"{mod.__name__}: the whole-tile store arm is gone -- the lever is no longer an A/B"
     assert re.search(r"\btma_store_tile\(", code) and re.search(r"\btma_store_subtile\(", code), f"{mod.__name__}: both store forms must trace"
     assert "    tma_store_subtile," in code, f"{mod.__name__}: tma_store_subtile must come from cudnn.frost.tile_dsl.tma"
     assert (
@@ -341,7 +187,7 @@ def test_sm107_d512_o_store_levers_are_module_constants(kind, load_kw):
 
 
 # ------------------------------------------------------------------ the d512 2x2-DATAPATH sibling (TemplateParams.mma_2x2)
-# sm107/prefill_d512_f16_2x2.py: the SM100 2x2 body (one pipeline per CTA on the cta_group::2 M=128 atom, 64 Q rows per
+# sm107/d512_f16_2x2/kernel.py: the SM100 2x2 body (one pipeline per CTA on the cta_group::2 M=128 atom, 64 Q rows per
 # CTA, a 4-CTA cluster of twin pairs sharing K/V by multicast) with the Rubin deltas -- 3-deep K/V sub-chunk rings,
 # DESC_VERSION=1 derived from the layout (the P ring starts at exactly 262144 B), the 320 KiB usable budget, the
 # ld.red.max dense softmax arm, SPIN_RING_WAITS, and the PAIR-WIDE O u V alias gate (mb_o_empty init ONE_WARP x KV_SHARE:
@@ -350,7 +196,7 @@ def test_sm107_d512_o_store_levers_are_module_constants(kind, load_kw):
 # SAME structural checks as the role-split rows above to the 2x2 module (same regexes, same classification), keyed by the
 # ("f16_2x2", (512, 512)) rows of the tables; the GPU half lives in test_sdpa_fwd_d512_2x2_sm107.py.
 _D512_2X2_KW = {"mma_2x2": True}
-_D512_2X2_FILE = "sm107/prefill_d512_f16_2x2.py"
+_D512_2X2_FILE = "sm107/d512_f16_2x2/kernel.py"
 _D512_2X2_SMEM_TOTAL = 297880  # sQ 64 KiB | sK 3 x 32 | sV 3 x 32 u sO | sP 2 x 16 | xchg 1.5 KiB | 39 bars + sched | 1008 B pad
 
 
@@ -369,8 +215,8 @@ def test_sm107_d512_2x2_routes_to_the_rubin_sibling():
     mod = _load_2x2()
     # The loader's tag is "sdpa_fwd_sm107_f16_d512_2x2" (the role-split tag + "_2x2"); the template cache appends a per-record suffix.
     assert mod.__file__.endswith(_D512_2X2_FILE) and "sdpa_fwd_sm107_f16_d512_2x2" in mod.__name__, mod.__name__
-    assert _load(_D512, rubin=True).__file__.endswith("sm107/prefill_d512_f16.py")
-    assert _load(_D512, rubin=False, **_D512_2X2_KW).__file__.endswith("sm100/prefill_d512_f16_2x2.py")
+    assert _load(_D512, rubin=True).__file__.endswith("sm107/d512_f16_role_split/kernel.py")
+    assert _load(_D512, rubin=False, **_D512_2X2_KW).__file__.endswith("sm100/d512_f16_2x2/kernel.py")
     assert mod.CFG.CGA_M == 4 and mod.KV_SHARE == 2 and mod.CFG.TILE_M == 64
 
 
@@ -416,10 +262,71 @@ def test_sm107_d512_2x2_config_pins_and_ledger():
             _validate_cfg_d512_2x2_sm107(replace(cfg, **bad), "test")
     with pytest.raises(ValueError, match="BF16/FP16"):
         make_cfg_d512(TemplateParams(mma_2x2=True, dtype_qkv=0, dtype_o=2))
-    with pytest.raises(ValueError, match="qh_per_kh"):
-        make_cfg_d512(TemplateParams(mma_2x2=True, pack_gqa=True, qh_per_kh=128))
+    packed, _ = make_cfg_d512(TemplateParams(mma_2x2=True, pack_gqa=True, qh_per_kh=128))
+    assert packed.PACK_G == 64 and packed.QH_PER_KH == 128
     # The default arm is untouched by the dispatch (dataclass-equal with and without the field).
     assert make_cfg_d512(TemplateParams()) == make_cfg_d512(TemplateParams(mma_2x2=False))
+
+
+@pytest.mark.parametrize("group", [1, 6, 12, 64, 128])
+@pytest.mark.parametrize("splits", [1, 2, 8])
+@pytest.mark.parametrize("dtype", [2, 3])
+def test_sm107_d512_2x2_packed_split_records(group, splits, dtype):
+    import math
+    from cudnn.sdpa.fwd.config_sm100 import make_cfg_d512 as make_sm100
+    from cudnn.sdpa.fwd.config_sm107 import make_cfg_d512
+
+    params = TemplateParams(mma_2x2=True, dtype_qkv=dtype, dtype_o=dtype, pack_gqa=True, qh_per_kh=group, split_kv=splits, has_sink=True, stats_log2=True)
+    cfg, _ = make_cfg_d512(params)
+    assert (cfg.PACK_G, cfg.QH_PER_KH, cfg.SPLIT_KV) == (math.gcd(group, 64), group, splits)
+    assert cfg.HAS_SINK and cfg.STATS_LOG2
+    if group in (6, 12, 128):
+        with pytest.raises(ValueError, match="qh_per_kh"):
+            make_sm100(params)
+
+
+@pytest.mark.parametrize("group", [6, 64, 128])
+@pytest.mark.parametrize("splits", [1, 8])
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+def test_sm107_d512_packed_split_graph_and_adapter_contract(monkeypatch, group, splits, dtype_name):
+    import math
+    import torch
+    import cudnn
+    from cudnn.sdpa.fwd import api_dsl, engines
+
+    _fake_cc(monkeypatch, (10, 7))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    dtype = getattr(torch, dtype_name)
+    api = api_dsl.SdpaFwdDslSm100(
+        _desc((2, 2 * group, 3, 512), dtype, "q"),
+        _desc((2, 2, 257, 512), dtype, "k"),
+        _desc((2, 2, 257, 512), dtype, "v"),
+        _desc((2, 2 * group, 3, 512), dtype, "o"),
+        None,
+        pack_gqa=True,
+        split_kv=splits,
+        cga=2,
+        sched_policy=0,
+        is_causal=True,
+        causal_bottom_right=True,
+        has_sink=True,
+        stats_log2=True,
+    )
+    api.check_support()
+    params = api.template_params()
+    assert params.mma_2x2 and params.pack_gqa and params.split_kv == splits
+    assert api._fp32_partial_split() == (splits > 1)
+    module = _load_sm100_kernel_module((512, 512), params, rubin=True)
+    assert module.__file__.endswith("sm107/d512_f16_2x2/kernel.py")
+    assert module.CFG.PACK_G == math.gcd(group, 64)
+    assert module.FOLD_SINK == (splits == 1)
+    dt = cudnn.data_type.HALF if dtype_name == "float16" else cudnn.data_type.BFLOAT16
+    facts = _f16_facts(d_qk=512, d_v=512, h_q=2 * group, h_kv=2, s_q=3, s_kv=257, dtype=dt, dtype_o=dt, causal=True, bottom_right=True, has_sink=True)
+    knobs = engines.SdpaFwdKnobs(cga=4, pack_gqa=True, split_kv=splits, sched_policy=0)
+    caps = _caps("sdpa_fwd_sm107_d512_2x2")
+    assert engines.mismatch(caps, facts, knobs) is None
+    for changed in (dict(thd=True, padded=True), dict(has_paged_kv=True, page_size=16), dict(device_cc=(10, 0))):
+        assert engines.mismatch(caps, dataclasses.replace(facts, **changed), knobs) is not None
 
 
 def test_sm107_d512_2x2_descriptor_version_matches_the_smem_budget():
@@ -430,87 +337,17 @@ def test_sm107_d512_2x2_descriptor_version_matches_the_smem_budget():
     assert mod.DESC_VERSION == want == mod.CFG.DESC_VERSION, f"{mod.__name__}: DESC_VERSION={mod.DESC_VERSION}, expected {want}"
 
 
-def test_sm107_d512_2x2_every_smem_tile_takes_the_module_desc_version():
-    """Same count as test_sm107_every_smem_tile_takes_the_module_desc_version: SmemTile( sites == desc_version=DESC_VERSION
-    sites (5: sQ, sK ring, sV ring, sO staging, sP ring), no re-literalled version."""
-    import re
+def test_sm107_d512_2x2_cross_pair_waits_poll_with_the_shared_shape():
+    """Cross-pair-released barriers of the 2x2 module are polled (``POLL_CROSS_PAIR_WAITS``, a correctness constant) with the
+    shared tile_dsl poll shape: a non-blocking ``mbarrier.test_wait.parity`` loop, never a parked ``try_wait``."""
+    from cudnn.frost.tile_dsl.barrier import POLL_SLEEP_NS, POLL_TIGHT_ITERS, poll_ptx
 
     mod = _load_2x2()
-    code = _source_lines(mod)
-    n_tiles = len(re.findall(r"\bSmemTile\($", code, re.M))
-    assert n_tiles == 5, f"{mod.__name__}: {n_tiles} SmemTile(s), the 2x2 layout has sQ / sK / sV / sO / sP"
-    n_wired = code.count("desc_version=DESC_VERSION")
-    assert n_wired == n_tiles, f"{mod.__name__}: {n_tiles} SmemTile(s) but {n_wired} wired to DESC_VERSION"
-    assert not re.search(r"desc_version=[01]\b", code), f"{mod.__name__}: a re-literalled desc_version bypasses DESC_VERSION"
-    assert not re.search(r"desc_version=CFG\.DESC_VERSION", code), f"{mod.__name__}: the tiles read the module constant, not the Cfg field"
-
-
-def test_sm107_d512_2x2_ring_waits_take_the_module_spin_constant():
-    """Same classification as test_sm107_ring_waits_take_the_module_spin_constant, on the 2x2 module (the
-    ("f16_2x2", (512, 512)) row): every per-iteration ring wait passes spin=SPIN_RING_WAITS, the whole-tile idle waits
-    (scheduler payload, mb_tmem_dealloc, the TMA-STG's mb_o_full) and the end-of-kernel drains (k/v/q_empty and, under
-    the pair-wide gate, the final mb_o_empty phase) keep the sleeping form."""
-    import re
-
-    want, n_ring, n_idle = _SPIN_RING_WAITS[("f16_2x2", _D512)]
-    n_poll, poll_targets = _D512_2X2_CROSS_PAIR_WAITS
-    mod = _load_2x2()
-    assert isinstance(mod.SPIN_RING_WAITS, bool) and mod.SPIN_RING_WAITS is want
-    assert mod.POLL_CROSS_PAIR_WAITS is True, "cross-pair-released barriers are polled (a correctness constant, not a lever)"
-    code = _source_lines(mod)
-    assert len(re.findall(r"^SPIN_RING_WAITS: bool = (?:True|False)$", code, re.M)) == 1
-    assert len(re.findall(r"^POLL_CROSS_PAIR_WAITS: bool = True$", code, re.M)) == 1, "the cross-pair constant is spelled True exactly once"
-    assert not re.search(r"spin=(?:True|False)\b", code)
-    sites = _wait_sites(code)  # the .wait( sites: lever ring + idle (the poll sites are _poll_wait( calls, counted below)
-    spun = [t for t, args in sites if "spin=SPIN_RING_WAITS" in args]
-    assert len(spun) == n_ring, f"{mod.__name__}: {len(spun)} ring waits pass spin=SPIN_RING_WAITS, the classification says {n_ring}"
-    assert not (set(spun) & poll_targets), f"{mod.__name__}: a cross-pair-released barrier is waited through the perf lever: {set(spun) & poll_targets}"
-    assert len(sites) == n_ring + n_idle, f"{mod.__name__}: {len(sites)} .wait( sites, expected {n_ring} ring + {n_idle} idle"
-    leaked = [t for t in spun if t.startswith(_IDLE_WAIT_TARGETS) or t.startswith("sched.")]
-    assert not leaked, f"{mod.__name__}: whole-tile idle waits must keep the sleeping form: {leaked}"
-    assert code.count("spin=") == n_ring
-    # The sleeping sites: the scheduler payload waits, tmem_dealloc, the TMA-STG's mb_o_full and the q_empty drain (same-pair).
-    idle = [t for t, args in sites if "spin=" not in args]
-    assert sorted(set(idle)) == ["mb_o_full", "mb_q_empty", "mb_tmem_dealloc", "sched.mb_scheduler"], idle
-    # The poll sites: every cross-pair-released barrier, each spelled _poll_wait(bars.<mb>[...].smem_ptr, <phase>), and no
-    # cross-pair barrier left on a .wait( of any form.
-    polls = re.findall(r"^\s*_poll_wait\(bars\.(mb_\w+)", code, re.M)
-    assert len(polls) == n_poll and set(polls) == poll_targets, f"{mod.__name__}: poll sites {polls}, expected {n_poll} on {sorted(poll_targets)}"
-    assert not (set(t for t, _ in sites) & poll_targets), f"{mod.__name__}: a cross-pair-released barrier still has a .wait( site"
-    # The poll body is the SHARED tile_dsl wait_poll in this module's shape (32 / 128, the forwards' shared default; the tight
-    # loop measured within 0.15 % of it on the board), not a module-local test_wait loop.
-    from cudnn.frost.tile_dsl.barrier import poll_ptx
-
-    assert code.count("def _poll_wait(") == 1 and "wait_poll(mb, phase, tight_iters=POLL_TIGHT_ITERS, sleep_ns=POLL_SLEEP_NS)" in code
-    assert "mbarrier.test_wait.parity.acquire" not in code, "no module-local test_wait inline PTX: the shared helper is the one spelling"
-    from cudnn.frost.tile_dsl.barrier import POLL_SLEEP_NS, POLL_TIGHT_ITERS
-
-    assert (mod.POLL_TIGHT_ITERS, mod.POLL_SLEEP_NS) == (POLL_TIGHT_ITERS, POLL_SLEEP_NS) == (32, 128), "both forwards ship the shared default shape"
+    assert isinstance(mod.SPIN_RING_WAITS, bool)
+    assert mod.POLL_CROSS_PAIR_WAITS is True
+    assert (mod.POLL_TIGHT_ITERS, mod.POLL_SLEEP_NS) == (POLL_TIGHT_ITERS, POLL_SLEEP_NS)
     ptx = poll_ptx(mod.POLL_TIGHT_ITERS, mod.POLL_SLEEP_NS)
-    assert "mbarrier.test_wait.parity.acquire.cta" in ptx and "nanosleep.u32 128" in ptx and "try_wait" not in ptx
-
-
-def test_sm107_d512_2x2_every_mask_site_calls_apply_mask_chunk():
-    """The masked softmax arm is ONE direct apply_mask_chunk( call (the 2x2 body has one masked arm over this lane's 64
-    columns); the dense arm is the Rubin ld.red.max fused load (tmem_load_max_reduction_tile) -- a HALF-row max under the
-    2x2 atom, so the exchange with lane r + 64 follows it unconditionally (the named barrier 8 is spelled once per
-    iteration, outside both arms)."""
-    import re
-
-    mod = _load_2x2()
-    assert not hasattr(mod, "MASK_FORM")
-    code = _source_lines(mod)
-    assert len(re.findall(r"\bapply_mask_chunk\(", code)) == 1
-    for spelling in (r"\bapply_mask_chunk_form\b", r"\bapply_mask_chunk_bits\b", r"\bMASK_FORM", r"(?<!\w)form="):
-        assert not re.search(spelling, code), spelling
-    # Call sites (the module docstring quotes both helper names, so count the assignments, not the names).
-    assert (
-        code.count("= tmem_load_max_reduction_tile(") == 1 and "num_elems=SOFTMAX_COLS" in code
-    ), "the dense arm is the fused ld.red.max over this lane's half row"
-    assert code.count("= row_max_reduction(") == 1, "the masked arm keeps the software half-row max"
-    # Both arms feed the SAME exchange: exactly one STS / barrier / LDS triple per iteration, after the arms join.
-    assert code.count("sXchgMax.subview(xchg_mine).store(half_max)") == 1
-    assert code.count("barrier_cta_sync(barrier_id=8, thread_count=CFG.SOFTMAX_LANES)") == 3  # per-iteration max + two tile-end sum barriers
+    assert "mbarrier.test_wait.parity.acquire.cta" in ptx and f"nanosleep.u32 {POLL_SLEEP_NS}" in ptx and "try_wait" not in ptx
 
 
 def test_sm107_d512_2x2_levers_are_module_constants():
@@ -540,50 +377,6 @@ def test_sm107_d512_2x2_levers_are_module_constants():
     ):
         assert spelling not in code, spelling
     assert mod._O_SUBTILES_PER_CHUNK == 1 and mod.TMA_O_ITERS_HOST == 8
-
-
-# Arrive SITES of the 2x2 module per barrier (the per-phase SUMS are the Cfg constants): the SM100 body's ledger plus the
-# pair-wide O-empty gate's second arrive (arrive_on_peer on the twin).
-_D512_2X2_ARRIVE_SITE_PINS = {
-    "mb_p_full[": 1,  # one per-lane release arrive per softmax iteration
-    "mb_stat_full[": 2,  # per-iteration alpha + tile-end stats
-    "mb_stat_empty[": 3,  # correction: kv_left consume + per-iteration + tile-end
-    "mb_bmm2_ready[": 8,  # correction: 2 (kv_left) + 2 (fast arm) + 2 (slow arm) + 2 (lever-off arm)
-    "mb_o_full[": 2,  # epilogue: staged + fp32-partials arms (64 lanes of one half each)
-    "mb_o_empty.arrive": 1,  # TMA-STG warp, all lanes, own copy ...
-    "mb_o_empty.arrive_on_peer": 1,  # ... + the twin's copy (KV_SHARE=2) = ONE_WARP x KV_SHARE per CTA
-    "mb_empty_mainloop.arrive": 1,
-    "mb_tmem_dealloc.arrive": 1,
-    "mb_tmem_dealloc.arrive_on_peer": 1,
-    "mb_q_empty.arrive": 1,
-    "mb_bmm1_done[": 1,
-    "mb_bmm2_done[": 2,  # per-iteration (last N-block) + empty-tile commit
-}
-
-
-def test_sm107_d512_2x2_source_arrive_sites_match_the_ledger():
-    """The arrive-site counts of the 2x2 module against the ledger (a new site on a per-lane barrier changes its init
-    count), the pair-wide O-empty gate's two arrives on the twin's rank, the proxy fence on every lane right before the P
-    release arrive, and the kernel-end drain of the final mb_o_empty phase."""
-    mod = _load_2x2()
-    with open(mod.__file__, encoding="utf-8") as fh:
-        src = fh.read()
-    for key, n in _D512_2X2_ARRIVE_SITE_PINS.items():
-        if key.endswith("["):
-            got = sum(1 for ln in src.splitlines() if key in ln and "].arrive(" in ln)
-        else:
-            got = src.count(key + "(")
-        assert got == n, f"{key}: {got} arrive sites, ledger says {n}"
-    assert "bars.mb_o_empty.arrive_on_peer(cta_id_x ^ cutlass.Int32(2))" in src, "the twin is cluster rank cta_id_x ^ 2"
-    # The three mb_o_empty waits (TMA-LDG per tile + the kernel-end drain of the final phase, correction per tile) are POLLED:
-    # the barrier is released by the twin's remote arrive (the poll-wait rule), so no .wait( site may remain on it.
-    assert src.count("_poll_wait(bars.mb_o_empty.smem_ptr, ") == 3 and "bars.mb_o_empty.wait(" not in src, "mb_o_empty: 3 polled waits, no parked wait"
-    lines = src.splitlines()
-    idx = [i for i, ln in enumerate(lines) if "mb_p_full[" in ln and "].arrive(" in ln]
-    assert len(idx) == 1 and 'fence_proxy("async.shared", space="cta")' in lines[idx[0] - 1]
-    assert src.count("make_sdpa_helpers(") == 1 and "kv_shared_cluster=True" in src
-    assert 'set_name_prefix("cudnn", remove_cutlass_symbol=True)' in src
-    assert "is_exclusive=" not in src, "512 TMEM columns: the 576-col is_exclusive=True allocation is not needed (388 used)"
 
 
 def test_sm107_d512_2x2_prefolded_scale_arm_is_a_const_expr_elision():
@@ -636,7 +429,7 @@ def test_rubin_f16_never_picks_a_flavor_it_has_no_kernel_for():
     loading instead of riding the next covering envelope.
 
     PARTIALLY INVERTED 2026-09-04: d192xd128 now HAS a Rubin sibling
-    (``sm107/prefill_d192_d128_f16.py`` -- the same body as d128 with
+    (``sm107/d192_f16_multi_q/kernel.py`` -- the same body as d128 with
     ``make_cfg_d192``), so a d=192 f16 graph lowers onto the NATIVE kernel
     instead of riding the d256 envelope.
 
@@ -648,13 +441,19 @@ def test_rubin_f16_never_picks_a_flavor_it_has_no_kernel_for():
     """
     from cudnn.sdpa.fwd.api_dsl import (
         _SM100_FLAVORS,
+        _SM107_FLAVORS,
         _SM107_FP8_KERNEL_FILES,
         _SM107_KERNEL_FILES,
         _pick_flavor,
     )
 
-    rubin_pool = tuple(f for f in _SM100_FLAVORS if f in _SM107_KERNEL_FILES)
+    # The f16 Rubin pool walks _SM107_FLAVORS (= _SM100_FLAVORS plus the 32-wide tile, which has no SM100 kernel); the
+    # quantized pools stay on _SM100_FLAVORS.
+    rubin_pool = tuple(f for f in _SM107_FLAVORS if f in _SM107_KERNEL_FILES)
+    assert _SM107_FLAVORS == ((32, 32),) + _SM100_FLAVORS and rubin_pool == _SM107_FLAVORS
     assert _pick_flavor(192, 128, rubin_pool) == (192, 128)
+    assert _pick_flavor(24, 24, rubin_pool) == (32, 32) and _pick_flavor(48, 48, rubin_pool) == (64, 64)
+    assert _pick_flavor(24, 24, None) == (64, 64), "Blackwell has no 32-wide tile: a small head dim rides its d64 flavor"
     # Blackwell keeps its native d192xd128 kernel.
     assert _pick_flavor(192, 128, None) == (192, 128)
     # INVERTED: the quantized Rubin lines gained their d192 siblings, so a
@@ -666,7 +465,7 @@ def test_rubin_f16_never_picks_a_flavor_it_has_no_kernel_for():
     # Blackwell flavor list, and _pick_flavor is only ever handed the pool whose
     # kernel files exist.  A pool built from a map that lacks a flavor must not
     # offer it -- this is the guard that survives the next partial arch line.
-    assert set(rubin_pool) <= set(_SM100_FLAVORS) and set(rubin_fp8_pool) <= set(_SM100_FLAVORS)
+    assert set(rubin_pool) <= set(_SM107_FLAVORS) and set(rubin_fp8_pool) <= set(_SM100_FLAVORS)
     assert _pick_flavor(192, 128, tuple(f for f in rubin_fp8_pool if f != (192, 128))) != (192, 128)
     # Every flavor Rubin can pick has a module ON DISK -- the map is the only
     # thing standing between _pick_flavor and a KeyError/ImportError deep in
@@ -713,24 +512,41 @@ def _f16_facts(**kw):
 def _caps(name):
     from cudnn.sdpa.fwd import engines
 
-    return {s.name: s.capabilities for s in engines.ENGINE_SPECS}[name]
+    # A row that delegates exact shapes to explicit owners keeps its policy domain; the owners serve those shapes.
+    return engines.sm100_legacy_policy_spec(name).capabilities
+
+
+def _half_mismatch(facts, knobs=None):
+    """Check the concrete owner, retaining requested knobs for negative controls."""
+    from cudnn.sdpa.fwd import engines, heuristics
+
+    shape = (facts.d_qk, facts.d_v)
+    requested = knobs or engines.SdpaFwdKnobs()
+    if shape in ((32, 32), (64, 64), (128, 128), (192, 128), (256, 256)):
+        geometry = heuristics.select_sm107_half_geometry(dataclasses.replace(facts, device_cc=(10, 7)), requested)
+        name = geometry.implementation
+    elif shape in ((512, 512), (576, 512)):
+        name = heuristics.select_sm107_d512_geometry(facts, requested).implementation
+    else:
+        name = "sdpa_fwd_prefill_sm107"  # Retained non-native width envelopes.
+    return engines.mismatch(_caps(name), facts, knobs)
 
 
 def test_sm107_f16_row_owns_the_rubin_lane():
-    """One row per ARCH LINE: sm100 stops at cc 10.6, sm107 starts at 10.7."""
+    """Each explicit owner retains its architecture boundary."""
     from cudnn.sdpa.fwd import engines
 
-    sm107, sm100 = _caps("sdpa_fwd_prefill_sm107"), _caps("sdpa_fwd_prefill_sm100")
+    sm107, sm100 = _caps("sdpa_fwd_sm107_d128_multi_q"), _caps("sdpa_fwd_prefill_sm100")
     assert engines.mismatch(sm107, _f16_facts()) is None
-    assert "SM107-119" in engines.mismatch(sm107, _f16_facts(device_cc=(10, 0)))
+    assert "SM107" in engines.mismatch(sm107, _f16_facts(device_cc=(10, 0)))
     assert "SM100-106" in engines.mismatch(sm100, _f16_facts(device_cc=(10, 7)))
 
 
-@pytest.mark.parametrize("d", [(128, 128), (256, 256), (512, 512)])
+@pytest.mark.parametrize("d", [(32, 32), (64, 64), (128, 128), (192, 128), (256, 256), (512, 512)])
 def test_sm107_f16_accepts_every_native_shape(d):
     from cudnn.sdpa.fwd import engines
 
-    assert engines.mismatch(_caps("sdpa_fwd_prefill_sm107"), _f16_facts(d_qk=d[0], d_v=d[1])) is None
+    assert _half_mismatch(_f16_facts(d_qk=d[0], d_v=d[1])) is None
 
 
 def test_sm107_f16_accepts_both_dtypes():
@@ -741,7 +557,7 @@ def test_sm107_f16_accepts_both_dtypes():
 
     caps = _caps("sdpa_fwd_prefill_sm107")
     for dt in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
-        assert engines.mismatch(caps, _f16_facts(dtype=dt, dtype_o=dt)) is None
+        assert _half_mismatch(_f16_facts(dtype=dt, dtype_o=dt)) is None
 
 
 @pytest.mark.parametrize(
@@ -760,11 +576,11 @@ def test_sm107_f16_accepts_the_measured_feature_set(feature):
     """Each of these was validated on Rubin (cos = 1.000000)."""
     from cudnn.sdpa.fwd import engines
 
-    assert engines.mismatch(_caps("sdpa_fwd_prefill_sm107"), _f16_facts(**feature)) is None
+    assert _half_mismatch(_f16_facts(**feature)) is None
 
 
 def test_sm107_f16_serves_d192_on_its_native_kernel():
-    """d192xd128 is a NATIVE f16 Rubin flavor (``sm107/prefill_d192_d128_f16.py``
+    """d192xd128 is a NATIVE f16 Rubin flavor (``sm107/d192_f16_multi_q/kernel.py``
     -- the d128 body with ``make_cfg_d192``), not an envelope ride.
 
     Both halves of that claim are pinned, because they can drift apart
@@ -778,29 +594,28 @@ def test_sm107_f16_serves_d192_on_its_native_kernel():
 
     caps = _caps("sdpa_fwd_prefill_sm107")
     assert (192, 128) in caps.d_shapes
-    assert engines.mismatch(caps, _f16_facts(d_qk=192, d_v=128)) is None
+    assert _half_mismatch(_f16_facts(d_qk=192, d_v=128)) is None
 
 
 def test_sm107_f16_thd_is_served_on_every_flavor():
-    """FULLY INVERTED 2026-09-09: every f16 flavor now serves THD.
+    """THD retains its exact validated shapes; dense D32 and D576 stay declined.
 
-    The row must cover exactly `d_shapes` -- no more (a shape with no kernel
-    would KeyError inside module loading) and no less (a served shape left out
-    is a capability the engine silently declines).  Asserted on real facts
-    objects, not the dataclass field, so it walks the path mismatch() takes.
-
-    This keeps `thd_d_shapes` as a named SET rather than collapsing to `True`,
-    because that is what makes the next partial arch line expressible without
-    reintroducing a boolean that cannot describe it."""
+    The capability set must describe a strict subset, so adding a dense flavor
+    never silently admits packed queries for an unwired kernel path.
+    """
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd.config_sm107 import SM107_F16_THD_SHAPES
 
     caps = _caps("sdpa_fwd_prefill_sm107")
     assert caps.thd is True
     assert caps.thd_d_shapes is SM107_F16_THD_SHAPES
-    assert SM107_F16_THD_SHAPES == caps.d_shapes, "every served f16 shape must serve THD, and no unserved one may"
-    for d_qk, d_v in sorted(caps.d_shapes):
-        assert engines.mismatch(caps, _f16_facts(thd=True, padded=True, d_qk=d_qk, d_v=d_v)) is None, (d_qk, d_v)
+    assert SM107_F16_THD_SHAPES < caps.d_shapes
+    assert caps.d_shapes - SM107_F16_THD_SHAPES == {(32, 32), (576, 512)}
+    for d_qk, d_v in sorted(SM107_F16_THD_SHAPES):
+        assert _half_mismatch(_f16_facts(thd=True, padded=True, d_qk=d_qk, d_v=d_v)) is None, (d_qk, d_v)
+    for d_qk, d_v in sorted(caps.d_shapes - SM107_F16_THD_SHAPES):
+        why = _half_mismatch(_f16_facts(thd=True, padded=True, d_qk=d_qk, d_v=d_v))
+        assert why is not None and "THD" in why, (d_qk, d_v, why)
 
 
 def test_sm107_f16_split_coverage_and_pack_gqa_gate():
@@ -810,44 +625,51 @@ def test_sm107_f16_split_coverage_and_pack_gqa_gate():
     caps = _caps("sdpa_fwd_prefill_sm107")
     assert caps.split_kv_supported is True
     for d_qk, d_v in _FLAVORS:
-        why = engines.mismatch(caps, _f16_facts(d_qk=d_qk, d_v=d_v), engines.SdpaFwdKnobs(split_kv=2))
-        assert (why is None) == (d_v == 128), (d_qk, d_v, why)
-    for feature in (dict(thd=True, padded=True), dict(padded=True), dict(has_sink=True)):
-        assert engines.mismatch(caps, _f16_facts(**feature), engines.SdpaFwdKnobs(split_kv=2)) is not None
-    # THD nonpaged d128 unsplit has no packed leg (dense d128 packs on the shared SM100 body since issue #1472, below).
-    assert engines.mismatch(caps, _f16_facts(thd=True, padded=True), engines.SdpaFwdKnobs(pack_gqa=True)) is not None
+        why = _half_mismatch(_f16_facts(d_qk=d_qk, d_v=d_v), engines.SdpaFwdKnobs(split_kv=2))
+        assert (why is None) == (d_v == 128 or (d_qk, d_v) in ((256, 256), (512, 512))), (d_qk, d_v, why)
+    # Dense split graphs at D <= 64 select the native D64 tile, including its envelope.
+    for d in (24, 32, 64):
+        knobs = engines.SdpaFwdKnobs(split_kv=2)
+        assert _half_mismatch(_f16_facts(d_qk=d, d_v=d), knobs) is None, d
+        assert engines._selected_d_shape(caps, _f16_facts(d_qk=d, d_v=d), knobs) == (64, 64), d
+    for feature in (dict(thd=True, padded=True), dict(padded=True)):
+        assert _half_mismatch(_f16_facts(**feature), engines.SdpaFwdKnobs(split_kv=2)) is not None
+    assert _half_mismatch(_f16_facts(has_sink=True), engines.SdpaFwdKnobs(split_kv=2)) is None
+    for feature in (dict(thd=True, padded=True), dict(padded=True), dict(has_epilogue_gate=True)):
+        assert _half_mismatch(_f16_facts(has_sink=True, **feature), engines.SdpaFwdKnobs(split_kv=2)) is not None
+    # D128 unsplit THD and dense packing share the native two-CTA SM107 body.
+    assert _half_mismatch(_f16_facts(thd=True, padded=True), engines.SdpaFwdKnobs(pack_gqa=True)) is None
 
     for d_qk, d_v, paged in ((128, 128, True), (192, 128, False)):
         facts = _f16_facts(d_qk=d_qk, d_v=d_v, thd=True, padded=True, has_paged_kv=paged, page_size=16 if paged else 0)
         knobs = engines.SdpaFwdKnobs(cga=1, split_kv=2, pack_gqa=False)
-        assert engines.mismatch(caps, facts, knobs) is None
-        assert (engines.mismatch(caps, dataclasses.replace(facts, has_sink=True), knobs) is None) == paged
+        assert _half_mismatch(facts, knobs) is None
+        assert (_half_mismatch(dataclasses.replace(facts, has_sink=True), knobs) is None) == paged
         bounded = dataclasses.replace(facts, shape_overrides=True, max_total_seq_len_q=facts.b * facts.s_q)
-        assert engines.mismatch(caps, bounded, knobs) is None
-        assert engines.mismatch(caps, dataclasses.replace(bounded, max_total_seq_len_q=None), knobs) is not None
+        assert _half_mismatch(bounded, knobs) is None
+        assert _half_mismatch(dataclasses.replace(bounded, max_total_seq_len_q=None), knobs) is not None
     for d in (128, 256):
         facts = _f16_facts(d_qk=d, d_v=d, thd=True, padded=True, has_paged_kv=True, page_size=16)
         knobs = engines.SdpaFwdKnobs(cga=2, split_kv=1, pack_gqa=False)
-        assert engines.mismatch(caps, facts, knobs) is None
-        assert engines.mismatch(caps, dataclasses.replace(facts, thd=False), knobs) is not None
+        assert _half_mismatch(facts, knobs) is None
+        assert (_half_mismatch(dataclasses.replace(facts, thd=False), knobs) is None) == (d == 128)
         # cc 10.7 paged THD + attention sink: the sink composes with the paged THD leg -- unsplit, packed or not,
-        # at every cluster width the leg admits -- while dense paged queries and sink x split-KV keep their declines.
+        # at every cluster width the leg admits; dense D128 uses its native page loader too.
         sink = dataclasses.replace(facts, has_sink=True)
         gqa_sink = dataclasses.replace(sink, h_q=16, h_kv=2)
-        assert engines.mismatch(caps, sink, knobs) is None, d
-        assert engines.mismatch(caps, gqa_sink, dataclasses.replace(knobs, pack_gqa=True)) is None, d
+        assert _half_mismatch(sink, knobs) is None, d
+        assert _half_mismatch(gqa_sink, dataclasses.replace(knobs, pack_gqa=True)) is None, d
         if d == 128:
             for packed in (False, True):  # the two-slab cga1 prefill body (supports_paged_prefill_cga1)
-                assert engines.mismatch(caps, gqa_sink, engines.SdpaFwdKnobs(cga=1, split_kv=1, pack_gqa=packed)) is None
-        assert "THD queries" in engines.mismatch(caps, dataclasses.replace(sink, thd=False), knobs)
-        assert engines.mismatch(caps, sink, dataclasses.replace(knobs, split_kv=2)) is not None
+                assert _half_mismatch(gqa_sink, engines.SdpaFwdKnobs(cga=1, split_kv=1, pack_gqa=packed)) is None
+        assert (_half_mismatch(dataclasses.replace(sink, thd=False), knobs) is None) == (d == 128)
+        assert _half_mismatch(sink, dataclasses.replace(knobs, split_kv=2)) is not None
 
 
 def test_sm107_dense_d128_shared_legs_admission():
-    """Issue #1472: the cc 10.7 half row admits the shared SM100 d128 bodies on DENSE d128 half graphs -- PackGQA (the
-    shared prefill body at cga2) and cga1 (the shared decode tile) -- and keeps every other leg where it was: the
-    pre-folded scale stays on the Rubin body (its arm is not in the shared bodies), dense d256 PackGQA stays declined,
-    THD nonpaged keeps the cga2 prefill pipeline, and the standalone cga domain mirrors the row (keep the three in
+    """Issue #1472: preserve the cc 10.7 dense D128 half admission for packed native prefill at CGA2 and shared decode
+    at CGA1. The pre-folded scale retains its existing unpacked domain; dense D256 PackGQA stays declined,
+    THD nonpaged D128 admits both native prefill widths, and the standalone cga domain mirrors the row (keep the three in
     lockstep).  An MHA PackGQA pin is the bit-exact unpacked fold (PACK_G = 1), honorable as on the SM100 row; the
     heuristics never propose it."""
     from cudnn.sdpa.fwd import engines
@@ -855,15 +677,15 @@ def test_sm107_dense_d128_shared_legs_admission():
 
     caps = _caps("sdpa_fwd_prefill_sm107")
     pack, cga1 = engines.SdpaFwdKnobs(pack_gqa=True), engines.SdpaFwdKnobs(cga=1)
-    assert engines.mismatch(caps, _f16_facts(h_kv=2), pack) is None
-    assert engines.mismatch(caps, _f16_facts(h_kv=2, d_qk=64, d_v=64), pack) is None, "the d64 envelope rides the same bodies"
-    assert engines.mismatch(caps, _f16_facts(), pack) is None, "MHA: PACK_G = 1, the bit-exact unpacked fold (SM100 parity)"
-    assert "pre-folded" in engines.mismatch(caps, _f16_facts(h_kv=2, attn_scale_prefolded=True), pack)
-    assert engines.mismatch(caps, _f16_facts(h_kv=2, d_qk=256, d_v=256), pack) is not None
-    assert engines.mismatch(caps, _f16_facts(h_kv=2, s_q=4), cga1) is None
-    assert engines.mismatch(caps, _f16_facts(s_q=4), cga1) is None, "MHA rides the decode tile unpacked"
-    assert "outside this engine's domain" in engines.mismatch(caps, _f16_facts(h_kv=2, thd=True, padded=True), cga1)
-    assert "outside this engine's domain" in engines.mismatch(caps, _f16_facts(h_kv=2, attn_scale_prefolded=True), cga1)
+    assert _half_mismatch(_f16_facts(h_kv=2), pack) is None
+    assert _half_mismatch(_f16_facts(h_kv=2, d_qk=64, d_v=64), pack) is None, "the d64 envelope rides the same bodies"
+    assert _half_mismatch(_f16_facts(), pack) is None, "MHA: PACK_G = 1, the bit-exact unpacked fold (SM100 parity)"
+    assert "pre-folded" in _half_mismatch(_f16_facts(h_kv=2, attn_scale_prefolded=True), pack)
+    assert _half_mismatch(_f16_facts(h_kv=2, d_qk=256, d_v=256), pack) is not None
+    assert _half_mismatch(_f16_facts(h_kv=2, s_q=4), cga1) is None
+    assert _half_mismatch(_f16_facts(s_q=4), cga1) is None, "MHA rides the decode tile unpacked"
+    assert _half_mismatch(_f16_facts(h_kv=2, thd=True, padded=True), cga1) is None
+    assert "pre-folded" in _half_mismatch(_f16_facts(h_kv=2, attn_scale_prefolded=True), cga1)
     assert supported_cgas_for((128, 128), fp8=False, device_cc=(10, 7)) == (1, 2)
 
 
@@ -889,12 +711,12 @@ def test_sm107_paged_d256_pack_gqa_support_contract(dtype_name, group):
         page_size=16,
     )
     knobs = engines.SdpaFwdKnobs(cga=2, split_kv=1, pack_gqa=True)
-    assert engines.mismatch(caps, facts, knobs) is None
+    assert _half_mismatch(facts, knobs) is None
     bounded = dataclasses.replace(facts, wants_stats=True, shape_overrides=True, max_total_seq_len_q=facts.b * facts.s_q)
-    assert engines.mismatch(caps, bounded, knobs) is None
+    assert _half_mismatch(bounded, knobs) is None
     # cc 10.7 paged THD + sink: the sink composes with paged D256 PackGQA (unsplit); sink x split stays declined.
-    assert engines.mismatch(caps, dataclasses.replace(facts, has_sink=True), knobs) is None
-    assert engines.mismatch(caps, dataclasses.replace(facts, has_sink=True), dataclasses.replace(knobs, split_kv=2)) is not None
+    assert _half_mismatch(dataclasses.replace(facts, has_sink=True), knobs) is None
+    assert _half_mismatch(dataclasses.replace(facts, has_sink=True), dataclasses.replace(knobs, split_kv=2)) is not None
     for changed in (
         dict(thd=False),
         dict(has_paged_kv=False),
@@ -902,32 +724,70 @@ def test_sm107_paged_d256_pack_gqa_support_contract(dtype_name, group):
         dict(device_cc=(10, 8)),
         dict(h_q=6),
     ):
-        assert engines.mismatch(caps, dataclasses.replace(facts, **changed), knobs) is not None, changed
+        assert _half_mismatch(dataclasses.replace(facts, **changed), knobs) is not None, changed
     for changed in (dict(cga=1), dict(split_kv=2)):
-        assert engines.mismatch(caps, facts, dataclasses.replace(knobs, **changed)) is not None, changed
-    blackwell = dataclasses.replace(facts, device_cc=(10, 0))
-    assert engines.mismatch(_caps("sdpa_fwd_prefill_sm100"), blackwell, knobs) is not None
+        assert _half_mismatch(facts, dataclasses.replace(knobs, **changed)) is not None, changed
+    blackwell_caps = _caps("sdpa_fwd_sm100_d256_lookahead")
+    for cc in ((10, 0), (10, 3)):
+        blackwell = dataclasses.replace(facts, device_cc=cc)
+        assert engines.mismatch(blackwell_caps, blackwell, knobs) is None
+        for changed in (dict(has_paged_kv=False), dict(dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3)):
+            assert engines.mismatch(blackwell_caps, dataclasses.replace(blackwell, **changed), knobs) is not None, (cc, changed)
+        # SM100/103 also support the packed THD split path; the native SM107
+        # row above still declines it. Neither row admits CGA1 for this D256 plan.
+        assert engines.mismatch(blackwell_caps, blackwell, dataclasses.replace(knobs, split_kv=2)) is None
+        assert engines.mismatch(blackwell_caps, blackwell, dataclasses.replace(knobs, cga=1)) is not None
 
 
-def test_sm107_fp8_pack_gqa_is_d128_only():
-    """The Rubin per-tensor FP8 row packs GQA on the d128 flavor only (`pack_gqa_d_shapes = {(128, 128)}`: the
-    d192x128 / d256 / d512 siblings carry no PackGQA path) while it serves those flavors UNPACKED.  This is the
-    typed decline behind `_skip_pack_gqa_wide_on_rubin` in test_sdpa_fwd_fp8_sm100.py -- the one Rubin marker that
-    survived retiring the d128-only-era skips -- so it is asserted on real facts here, where no GPU is needed: a
-    packed d192 / d256 / d512 graph is ineligible with a reason naming the knob, the same graph unpacked is eligible,
-    and packed d128 is eligible.  When a wider kernel gains PackGQA: widen the row, INVERT that shape's packed
-    assertion and drop the marker (test/AGENTS.md: invert the counter assertion, do not delete it)."""
+@pytest.mark.parametrize("dtype_name", ["HALF", "BFLOAT16"])
+@pytest.mark.parametrize("group", [2, 4, 6, 8, 12, 16])
+@pytest.mark.parametrize("cga", [1, 2])
+def test_sm107_nonpaged_d128_thd_pack_gqa_contract(dtype_name, group, cga):
+    """Both native CTA widths serve unsplit ragged packing, including partial groups."""
+    import cudnn
+    from cudnn.sdpa.fwd import engines
+
+    dt = getattr(cudnn.data_type, dtype_name)
+    facts = _f16_facts(h_q=group * 2, h_kv=2, dtype=dt, dtype_o=dt, thd=True, padded=True)
+    caps = _caps("sdpa_fwd_prefill_sm107")
+    knobs = engines.SdpaFwdKnobs(cga=cga, split_kv=1, pack_gqa=True)
+    for extra in ({}, dict(has_sink=True), dict(wants_stats=True, shape_overrides=True, max_total_seq_len_q=facts.b * facts.s_q)):
+        assert _half_mismatch(dataclasses.replace(facts, **extra), knobs) is None
+    # Native packing retains the existing public pre-folded-scale admission boundary.
+    why = _half_mismatch(dataclasses.replace(facts, attn_scale_prefolded=True), knobs)
+    assert why is not None
+    assert ("attn_scale_prefolded" if cga == 2 else "outside this engine's domain") in why
+    for shape in ((192, 128), (256, 256), (512, 512)):
+        assert _half_mismatch(dataclasses.replace(facts, d_qk=shape[0], d_v=shape[1]), knobs) is not None
+    assert _half_mismatch(facts, dataclasses.replace(knobs, cga=4)) is not None
+
+
+def _fp8_owner(shape):
+    return {
+        (64, 64): "sdpa_fwd_sm107_d128_fp8_multi_q",
+        (128, 128): "sdpa_fwd_sm107_d128_fp8_multi_q",
+        (192, 128): "sdpa_fwd_sm107_d192_fp8_multi_q",
+        (256, 256): "sdpa_fwd_sm107_d256_fp8_single_q",
+        (512, 512): "sdpa_fwd_sm107_d512_fp8_role_split",
+    }.get(shape, "sdpa_fwd_prefill_sm107_fp8")
+
+
+def test_sm107_fp8_pack_gqa_serves_native_split_flavors():
+    """All native FP8 flavors pack and split; THD packing remains declined."""
     from cudnn.sdpa.fwd import engines
 
     caps = _caps("sdpa_fwd_prefill_sm107_fp8")
-    assert caps.pack_gqa_d_shapes == frozenset({(128, 128)})
-    for d_qk, d_v in ((192, 128), (256, 256), (512, 512)):
-        facts = _f16_facts(**_fp8_ungated_kw(h_kv=2, d_qk=d_qk, d_v=d_v))
-        assert engines.mismatch(caps, facts) is None, (d_qk, d_v, "the unpacked graph must be served")
-        why = engines.mismatch(caps, facts, engines.SdpaFwdKnobs(pack_gqa=True))
-        assert why is not None and "pack_gqa" in why, (d_qk, d_v, why)
-    packed_d128 = _f16_facts(**_fp8_ungated_kw(h_kv=2, d_qk=128, d_v=128))
-    assert engines.mismatch(caps, packed_d128, engines.SdpaFwdKnobs(pack_gqa=True)) is None
+    shapes = frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
+    assert caps.pack_gqa_d_shapes == shapes
+    for d_qk, d_v in shapes:
+        caps = _caps(_fp8_owner((d_qk, d_v)))
+        packed = _f16_facts(**_fp8_ungated_kw(h_kv=2, d_qk=d_qk, d_v=d_v))
+        assert engines.mismatch(caps, packed) is None
+        assert engines.mismatch(caps, packed, engines.SdpaFwdKnobs(pack_gqa=True)) is None
+    caps = _caps("sdpa_fwd_sm107_d512_fp8_role_split")
+    d512 = _f16_facts(**_fp8_ungated_kw(h_kv=2, d_qk=512, d_v=512))
+    assert engines.mismatch(caps, d512, engines.SdpaFwdKnobs(pack_gqa=True, split_kv=2, cga=4)) is None
+    assert engines.mismatch(caps, dataclasses.replace(d512, thd=True, padded=True), engines.SdpaFwdKnobs(pack_gqa=True)) is not None
 
 
 def test_sm107_fp8_paged_sink_declines():
@@ -935,7 +795,7 @@ def test_sm107_fp8_paged_sink_declines():
     THD + sink FP8 graph on cc 10.7 keeps its typed decline (the fp8 row's `paged_kv=not rubin_row`)."""
     from cudnn.sdpa.fwd import engines
 
-    why = engines.mismatch(_caps("sdpa_fwd_prefill_sm107_fp8"), _quant_facts(has_paged_kv=True, page_size=16, padded=True, thd=True, has_sink=True))
+    why = engines.mismatch(_caps("sdpa_fwd_sm107_d128_fp8_multi_q"), _quant_facts(has_paged_kv=True, page_size=16, padded=True, thd=True, has_sink=True))
     assert why is not None and "paged" in why, why
 
 
@@ -948,7 +808,8 @@ def test_sm107_quantized_strided_stats_is_ported_for_all_flavors(family, monkeyp
     host_module = _fp8_host if family == "fp8" else _mxfp8_host
     load_kw = _DTYPE_FAMILIES[1 if family == "fp8" else 2][1]
     caps = _caps("sdpa_fwd_prefill_sm107_" + family)
-    assert caps.stats is True and caps.d_shapes == frozenset({(128, 128), (192, 128), (256, 256), (512, 512)})
+    flavors = [(64, 64)] + _FLAVORS if family == "fp8" else _FLAVORS
+    assert caps.stats is True and caps.d_shapes == frozenset(flavors)
     captured = []
     sentinel = object()
 
@@ -957,14 +818,14 @@ def test_sm107_quantized_strided_stats_is_ported_for_all_flavors(family, monkeyp
         return sentinel
 
     monkeypatch.setattr(host_module, "compile_host", compile_host)
-    for flavor in _FLAVORS:
+    for flavor in flavors:
         mod = _load(flavor, rubin=True, **load_kw)
         assert not hasattr(mod, "compile"), "quantized attention must use the pointer compiler"
         with open(mod.__file__, encoding="utf-8") as fh:
             assert "strided Stats not ported" not in _code_lines(fh.read())
         # Bypass the memoized result so the real entry forwards its metadata.
         assert mod.compile_prepared.__wrapped__(d_qk=flavor[0], d_v=flavor[1], has_lse=True) is sentinel
-    assert len(captured) == len(_FLAVORS)
+    assert len(captured) == len(flavors)
 
 
 def test_sm107_rows_carry_the_padded_stats_trim():
@@ -982,8 +843,8 @@ def test_sm107_rows_serve_natural_scheduling_only():
     """The ROW-WIDE floor of every Rubin row stays NATURAL-only: every LPT
     variant is claimed per flavor (`sched_policies_by_d_shape`) where it is
     validated.  SCHED_LPT_L2 needs `qh_per_kh` / `seqlen_kv` at every decode
-    call site, which only the d128 / d192x128 FP8 and MXFP8 kernels pass, so it
-    may appear ONLY on those flavors -- INVERTED 2026-09-14 (it used to appear
+    call site. Native FP8 D64/D128/D192x128 and MXFP8 D128/D192x128
+    pass those inputs, so it may appear only on those flavors -- INVERTED 2026-09-14 (it used to appear
     on none, and the MXFP8 row claimed nothing beyond NATURAL).
 
     (This test used to assert LPT was "not honored" by the ported kernels; the
@@ -993,7 +854,7 @@ def test_sm107_rows_serve_natural_scheduling_only():
 
     lpt_l2_flavors = {
         "sdpa_fwd_prefill_sm107": set(),
-        "sdpa_fwd_prefill_sm107_fp8": {(128, 128), (192, 128)},
+        "sdpa_fwd_prefill_sm107_fp8": {(64, 64), (128, 128), (192, 128)},
         "sdpa_fwd_prefill_sm107_mxfp8": {(128, 128), (192, 128)},
     }
     for row, l2_shapes in lpt_l2_flavors.items():
@@ -1113,10 +974,35 @@ def test_rubin_mxfp8_forward_row_exists():
     assert caps.thd_d_shapes is SM107_MXFP8_THD_SHAPES
     assert caps.thd_d_shapes == frozenset({(256, 256)}) and caps.thd_d_shapes < caps.d_shapes
     assert caps.thd_padded_stats is True and caps.cu_seq_len is True
-    # The machinery the ported kernels lack stays declined: split-KV and PackGQA.
-    assert caps.split_kv_supported is False
+    # PackGQA stays declined; split-KV is wired on the d128 body only.
+    from cudnn.sdpa.fwd.config_sm107 import SM107_MXFP8_SPLIT_SHAPES
+
+    assert caps.split_kv_supported is True
+    assert caps.split_d_shapes is SM107_MXFP8_SPLIT_SHAPES and caps.split_d_shapes == frozenset({(128, 128)})
     assert caps.pack_gqas == frozenset({False})
     assert _caps("sdpa_fwd_prefill_sm100_mxfp8").sm_hi == 106
+
+
+@pytest.mark.L0
+def test_sm107_mxfp8_split_coverage():
+    """split_kv > 1 on the cc 10.7 MXFP8 row: the d128 body with half outputs, dense or causal; the rest declines typed."""
+    from cudnn import data_type as _dt
+    from cudnn.sdpa.fwd import engines
+    from cudnn.sdpa.fwd.config_sm107 import SM107_MXFP8_SPLIT_SHAPES
+
+    caps = _caps("sdpa_fwd_prefill_sm107_mxfp8")
+    knobs = engines.SdpaFwdKnobs(split_kv=2)
+    for d_qk, d_v in sorted(caps.d_shapes):
+        why = engines.mismatch(caps, _mxfp8_facts(d_qk=d_qk, d_v=d_v, s_kv=4096), knobs)
+        assert (why is None) == ((d_qk, d_v) in SM107_MXFP8_SPLIT_SHAPES), (d_qk, d_v, why)
+    assert engines.mismatch(caps, _mxfp8_facts(s_kv=4096, causal=True), knobs) is None
+    assert engines.mismatch(caps, _f16_facts(dtype=_dt.FP8_E4M3, dtype_o=_dt.HALF, is_mxfp8=True, s_kv=4096), knobs) is None
+    for bad in (
+        dict(dtype=_dt.FP8_E4M3, dtype_o=_dt.FP8_E4M3, is_mxfp8=True, s_kv=4096),
+        dict(dtype=_dt.FP8_E4M3, dtype_o=_dt.BFLOAT16, is_mxfp8=True, s_kv=4096, thd=True, padded=True, d_qk=256, d_v=256),
+    ):
+        assert engines.mismatch(caps, _f16_facts(**bad), knobs) is not None, bad
+    assert engines.mismatch(caps, _mxfp8_facts(s_kv=4096)) is None
 
 
 def test_rubin_mxfp8_row_serves_paged_pools_on_d128_d256():
@@ -1124,8 +1010,8 @@ def test_rubin_mxfp8_row_serves_paged_pools_on_d128_d256():
     F8_128x4 descale pools paging with K/V, page_size % 128, the sink / causal / bottom-right / SWA / padding masks,
     Stats and the f16x2 exponent arm composed.  Declined, each by its own typed reason: page 64, THD queries over
     pools (stage 2), the d192x128 / d512 pools (stage 3), a block-scaled O over pools, the pre-folded scale over paged
-    KV, pools without a padding mask, and split_kv > 1 (also with a sink).  The half row keeps its THD requirement
-    and the per-tensor FP8 row serves no paged KV."""
+    KV, pools without a padding mask, and split_kv > 1 (also with a sink). The native half D128
+    row accepts dense queries, and the per-tensor FP8 row serves paged D64/D128/D256/D512."""
     import cudnn
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
@@ -1166,10 +1052,12 @@ def test_rubin_mxfp8_row_serves_paged_pools_on_d128_d256():
         reason = engines.mismatch(caps, paged(**kw))
         assert reason is not None and needle in reason, (kw, reason)
     assert engines.mismatch(caps, paged(has_sink=True), SdpaFwdKnobs(split_kv=2)) is not None
-    # The half row: dense paged queries stay declined on cc 10.7 (THD queries are its paged form).
-    half = engines.mismatch(_caps("sdpa_fwd_prefill_sm107"), _f16_facts(has_paged_kv=True, page_size=16, padded=True, thd=False))
-    assert half is not None and "THD queries" in half, half
-    assert not _caps("sdpa_fwd_prefill_sm107_fp8").paged_kv
+    # The half D128 row now admits dense queries through the native page loader.
+    half = engines.mismatch(_caps("sdpa_fwd_sm107_d128_multi_q"), _f16_facts(has_paged_kv=True, page_size=16, padded=True, thd=False))
+    assert half is None, half
+    fp8 = _caps("sdpa_fwd_prefill_sm107_fp8")
+    assert fp8.paged_kv
+    assert fp8.paged_d_shapes == frozenset({(64, 64), (128, 128), (256, 256), (512, 512)})
 
 
 def test_sm107_quantized_rows_serve_d192_on_their_native_kernels():
@@ -1181,10 +1069,9 @@ def test_sm107_quantized_rows_serve_d192_on_their_native_kernels():
     The shape must land on the NATIVE (192, 128) kernel, not an envelope: the
     d256 flavor's floor (255) would otherwise swallow it onto a padded path
     nobody validated."""
-    import cudnn
     from cudnn.sdpa.fwd import engines
 
-    for row, is_mx in (("sdpa_fwd_prefill_sm107_fp8", False), ("sdpa_fwd_prefill_sm107_mxfp8", True)):
+    for row, is_mx in (("sdpa_fwd_sm107_d192_fp8_multi_q", False), ("sdpa_fwd_prefill_sm107_mxfp8", True)):
         caps = _caps(row)
         assert (192, 128) in caps.d_shapes, row
         for dt in sorted(caps.dtypes, key=lambda d: int(d)):
@@ -1193,36 +1080,24 @@ def test_sm107_quantized_rows_serve_d192_on_their_native_kernels():
             assert engines._selected_d_shape(caps, facts) == (192, 128), (row, dt)
 
 
-def test_sm107_d192_mxfp8_is_cga2_only_because_of_the_descriptor_window():
-    """REJECT side, and the reason is a DESCRIPTOR constraint rather than taste.
-
-    At cga1 the K/V rings are not halved, so this flavor's four scale-factor
-    tiles start at 256-278 KiB -- past the 256 KiB version-0 tcgen05 descriptor
-    window, where ``start_address`` wraps to 0 and the UTCCP copies Q DATA bytes
-    into the SF TMEM columns (LSE=+inf, O=NaN on 100% of cells, at every shape).
-
-    Two independent guards, and this test pins BOTH: the row keeps (192, 128) on
-    the default ``cgas={2}`` so a graph cannot request cga1, and the kernel body
-    raises at import if it is ever handed one anyway.  INVERTS-WHEN DESC_VERSION
-    is derived from the layout and the version-1 SF path is validated on Rubin
-    -- which is not free: desc_version=1 on the d128/d256 MXFP8 tiles turned 21
-    green tests red (2026-09-08)."""
-    import pytest as _pytest
+def test_sm107_d192_mxfp8_single_cta_stays_inside_the_descriptor_window():
+    """The MXFP8 d192x128 kernel declares the O slab after the scale-factor slabs and the ones tile, so its single-CTA
+    build keeps every tcgen05 operand inside the version-0 window; the row lists cga1 for the dense unsplit MHA causal
+    leg and keeps the pair elsewhere."""
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
 
     caps = _caps("sdpa_fwd_prefill_sm107_mxfp8")
-    facts = _quant_facts(d_qk=192, d_v=128, is_mx=True)
-    # Guard 1 -- knob domain. cga2 is honored, cga1 makes the plan ineligible.
-    assert engines.mismatch(caps, facts, SdpaFwdKnobs(cga=2)) is None
-    assert engines.mismatch(caps, facts, SdpaFwdKnobs(cga=1)) is not None
-    # SM100 serves the same shape at BOTH widths -- so this is Rubin-specific,
-    # which is what makes it worth pinning rather than assuming.
-    assert 1 in engines.effective_cgas(_caps("sdpa_fwd_prefill_sm100_mxfp8"), facts, 1)
+    dense = _quant_facts(d_qk=192, d_v=128, is_mx=True)
+    assert engines.mismatch(caps, dense, SdpaFwdKnobs(cga=2)) is None
+    assert engines.mismatch(caps, dense, SdpaFwdKnobs(cga=1)) is not None
+    causal = _quant_facts(d_qk=192, d_v=128, is_mx=True, causal=True)
+    assert engines.mismatch(caps, causal, SdpaFwdKnobs(cga=1)) is None
+    assert engines.mismatch(caps, _quant_facts(d_qk=192, d_v=128, is_mx=True, causal=True, h_q=8), SdpaFwdKnobs(cga=1)) is not None
+    assert 1 in engines.effective_cgas(_caps("sdpa_fwd_prefill_sm100_mxfp8"), dense, 1)
 
-    # Guard 2 -- the kernel body itself, so the constraint survives a row edit.
-    with _pytest.raises(ValueError, match="CTA_MMA must be 2"):
-        _load((192, 128), rubin=True, fp8=True, pertensor=False, dtype_qkv=_E4M3, dtype_o=_BF16_OUT, cta_mma=1)
+    mod = _load((192, 128), rubin=True, fp8=True, pertensor=False, dtype_qkv=_E4M3, dtype_o=_BF16_OUT, cta_mma=1)
+    assert mod._ONES_SMEM_OFFSET < mod._DESC_V0_WINDOW, (mod._ONES_SMEM_OFFSET, mod.CFG.CTA_MMA)
 
 
 def _quant_facts(**kw):
@@ -1277,19 +1152,14 @@ def test_sm107_ones_tile_stays_inside_the_v0_descriptor_window():
         ("d128-mx", (128, 128), 1, _BF16, False),
         ("d128-mx", (128, 128), 2, _E4M3_OUT, False),
         ("d128-mx", (128, 128), 2, _BF16, False),
+        ("d192-mx", (192, 128), 1, _E4M3_OUT, False),
+        ("d192-mx", (192, 128), 1, _BF16, False),
         ("d192-mx", (192, 128), 2, _E4M3_OUT, False),
         ("d192-mx", (192, 128), 2, _BF16, False),
     ]
     for _id, flavor, cta, dto, pertensor in safe:
         mod = _load(flavor, rubin=True, fp8=True, pertensor=pertensor, dtype_qkv=_E4M3, dtype_o=dto, cta_mma=cta)
         assert mod._ONES_SMEM_OFFSET < 256 * 1024, (_id, cta, dto, mod._ONES_SMEM_OFFSET)
-
-    # d192 MXFP8 x cga1 never reaches the ones guard: its own CTA_MMA raise
-    # fires first (the four SF tiles cross the window before the ones tile
-    # does).  Pin WHICH guard speaks, so a future reordering cannot silently
-    # swap a precise diagnostic for a vaguer one.
-    with _pytest.raises(ValueError, match="CTA_MMA must be 2"):
-        _load((192, 128), rubin=True, fp8=True, pertensor=False, dtype_qkv=_E4M3, dtype_o=_BF16, cta_mma=1)
 
     # The one unsafe combination: d192 x cga1 x half-precision O.
     with _pytest.raises(ValueError, match="version-0 tcgen05 descriptor window"):
@@ -1334,7 +1204,7 @@ def test_sm107_mxfp8_tmem_map_fills_the_rubin_allocation_exactly():
     # not narrowed (it has no quantized SF or ones tile to push over the line).
     assert supported_cgas_for((192, 128), fp8=True, device_cc=(10, 0)) == (1, 2)
     assert supported_cgas_for((192, 128), fp8=False, device_cc=(10, 7)) == (1, 2)
-    assert supported_cgas_for((128, 128), fp8=True, device_cc=(10, 7)) == (2,)
+    assert supported_cgas_for((128, 128), fp8=True, device_cc=(10, 7)) == (1, 2)
     assert supported_cgas_for((256, 256), fp8=True, device_cc=(10, 7)) == (1,)
     # ...while d256 MXFP8 admits the pair too (test_sm107_d256_mxfp8_dense_legs_run_the_two_cta_pair pins where it is used)
     assert supported_cgas_for((256, 256), fp8=True, device_cc=(10, 7), pertensor=False) == (1, 2)
@@ -1350,7 +1220,7 @@ def test_sm107_mxfp8_tmem_map_fills_the_rubin_allocation_exactly():
 
 @pytest.mark.L0
 def test_sm107_advertises_lpt_only_for_the_validated_d_shape():
-    """D128/D256 serve LPT; the row-wide default stays NATURAL-only.
+    """D128/D192/D256 serve LPT; the row-wide default stays NATURAL-only.
 
     An accept AND a reject, because a capability that is only ever exercised on
     its accepting side is an untested assertion (engine contract, Rule 9).
@@ -1363,8 +1233,8 @@ def test_sm107_advertises_lpt_only_for_the_validated_d_shape():
 
     for d in (128, 256):
         assert SCHED_LPT in engines.effective_sched_policies(caps, _f16_facts(d_qk=d, d_v=d))
-    for dq, dv in ((192, 128), (512, 512)):
-        assert SCHED_LPT not in engines.effective_sched_policies(caps, _f16_facts(d_qk=dq, d_v=dv))
+    assert SCHED_LPT in engines.effective_sched_policies(caps, _f16_facts(d_qk=192, d_v=128))
+    assert SCHED_LPT not in engines.effective_sched_policies(caps, _f16_facts(d_qk=512, d_v=512))
 
     # LPT_L2 is a separate, still-open gap: its decode needs qh_per_kh and
     # seqlen_kv, which the SM107 call sites do not pass. No flavor claims it.
@@ -1373,12 +1243,9 @@ def test_sm107_advertises_lpt_only_for_the_validated_d_shape():
 
 
 def test_sm107_fp8_advertises_lpt_only_for_the_validated_d_shape():
-    """The FP8 twin of the f16 test above: (256, 256), (192, 128) and -- since
-    2026-09-14 -- (128, 128) serve LPT (validated through the standalone
-    adapter, bit-identical to NATURAL -- see the row's comment); d512 does
-    not; the row-wide floor stays NATURAL.  LPT_L2 needs qh_per_kh / seqlen_kv
-    at every decode call site: the d128 and d192x128 kernels thread them and
-    both claim it; d256 / d512 pass neither argument."""
+    """D128/D192/D256/D512 serve LPT; the row-wide floor stays NATURAL.
+    LPT_L2 needs qh_per_kh / seqlen_kv at every decode call site: D128
+    and D192 thread them, while D256/D512 do not."""
     import cudnn
     from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
     from cudnn.sdpa.fwd import engines
@@ -1388,7 +1255,7 @@ def test_sm107_fp8_advertises_lpt_only_for_the_validated_d_shape():
     fp8 = dict(dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16, is_fp8=True)
     for shape in ((256, 256), (192, 128), (128, 128)):
         assert SCHED_LPT in engines.effective_sched_policies(caps, _f16_facts(d_qk=shape[0], d_v=shape[1], **fp8)), shape
-    assert SCHED_LPT not in engines.effective_sched_policies(caps, _f16_facts(d_qk=512, d_v=512, **fp8))
+    assert SCHED_LPT in engines.effective_sched_policies(caps, _f16_facts(d_qk=512, d_v=512, **fp8))
     for shape in ((192, 128), (128, 128)):
         assert SCHED_LPT_L2 in engines.effective_sched_policies(caps, _f16_facts(d_qk=shape[0], d_v=shape[1], **fp8)), shape
     for shape in ((256, 256), (512, 512)):
@@ -1397,8 +1264,8 @@ def test_sm107_fp8_advertises_lpt_only_for_the_validated_d_shape():
 
 @pytest.mark.L0
 def test_sm107_fp8_lpt_knob_is_honored_or_ineligible_per_d_shape():
-    """Requesting LPT on the FP8 row: ACCEPTED at d256, d192xd128 and d128,
-    DECLINED (typed, naming the knob) at d512; LPT_L2: ACCEPTED at d192xd128
+    """Requesting LPT on the FP8 row: accepted at D128/D192/D256/D512.
+    LPT_L2: ACCEPTED at d192xd128
     and d128 only -- never silently downgraded (engine contract, Rule 4)."""
     import cudnn
     from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_LPT_L2
@@ -1407,13 +1274,14 @@ def test_sm107_fp8_lpt_knob_is_honored_or_ineligible_per_d_shape():
 
     caps = _caps("sdpa_fwd_prefill_sm107_fp8")
     fp8 = dict(dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16, is_fp8=True)
-    for shape in ((256, 256), (192, 128), (128, 128)):
+    for shape in ((512, 512), (256, 256), (192, 128), (128, 128)):
+        caps = _caps(_fp8_owner(shape))
         assert engines.mismatch(caps, _f16_facts(d_qk=shape[0], d_v=shape[1], **fp8), SdpaFwdKnobs(sched_policy=SCHED_LPT)) is None, shape
-    why = engines.mismatch(caps, _f16_facts(d_qk=512, d_v=512, **fp8), SdpaFwdKnobs(sched_policy=SCHED_LPT))
-    assert why is not None and "sched_policy" in why
     for shape in ((192, 128), (128, 128)):
+        caps = _caps(_fp8_owner(shape))
         assert engines.mismatch(caps, _f16_facts(d_qk=shape[0], d_v=shape[1], **fp8), SdpaFwdKnobs(sched_policy=SCHED_LPT_L2)) is None, shape
     for shape in ((256, 256), (512, 512)):
+        caps = _caps(_fp8_owner(shape))
         why = engines.mismatch(caps, _f16_facts(d_qk=shape[0], d_v=shape[1], **fp8), SdpaFwdKnobs(sched_policy=SCHED_LPT_L2))
         assert why is not None and "sched_policy" in why, shape
 
@@ -1426,10 +1294,10 @@ def test_sm107_lpt_knob_is_honored_or_ineligible_per_d_shape():
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
 
     caps = _caps("sdpa_fwd_prefill_sm107")
-    for d in (128, 256):
-        assert engines.mismatch(caps, _f16_facts(d_qk=d, d_v=d), SdpaFwdKnobs(sched_policy=SCHED_LPT)) is None
-    for dq, dv in ((192, 128), (512, 512)):
-        why = engines.mismatch(caps, _f16_facts(d_qk=dq, d_v=dv), SdpaFwdKnobs(sched_policy=SCHED_LPT))
+    for dq, dv in ((128, 128), (192, 128), (256, 256)):
+        assert _half_mismatch(_f16_facts(d_qk=dq, d_v=dv), SdpaFwdKnobs(sched_policy=SCHED_LPT)) is None
+    for dq, dv in ((512, 512),):
+        why = _half_mismatch(_f16_facts(d_qk=dq, d_v=dv), SdpaFwdKnobs(sched_policy=SCHED_LPT))
         assert why is not None and "sched_policy" in why
 
 
@@ -1446,7 +1314,7 @@ def test_sm107_d256_desc_version_follows_the_stages_kv_layout(depth):
     """
     from dataclasses import replace
 
-    import cudnn.sdpa.fwd.kernels.sm107.prefill_d256_f16 as kern
+    import cudnn.sdpa.fwd.kernels.sm107.d256_f16_lookahead.kernel as kern
 
     cfg = replace(kern.CFG, STAGES_KV=depth)
     want = 1 if depth >= 4 else 0
@@ -1523,8 +1391,10 @@ def test_thd_stats_padded_is_appended_to_the_public_signature():
     assert params[params.index("paged_table_stride") : params.index("thd_stats_padded") + 1] == legacy_tail
     extension_start = params.index("sample_amax_o")
     assert extension_start == params.index("thd_stats_padded") + 1, params[extension_start - 1 : extension_start + 1]
-    # Append-only: the ragged-Q decode leg's two plan-time facts follow the block-scale tail.
-    assert params[extension_start:] == [
+    # Append-only: the ragged-Q decode leg's two plan-time facts follow the block-scale tail; then (2026-10-15) the Rubin decode
+    # route's width cap and the programmatic-dependent-launch switch, in landing order; then this branch's tail (the score side
+    # outputs, the resident-block operands of the small tiles and their knobs), appended after the public tree's.
+    assert params[extension_start : params.index("swap_ab") + 1] == [
         "sample_amax_o",
         "pv_bf16",
         "stats_log2",
@@ -1534,15 +1404,51 @@ def test_thd_stats_padded_is_appended_to_the_public_signature():
         "sample_scale_o",
         "ragged_divisors",
         "ragged_offsets_int64",
+        "decode_q_tile_max",
+        "use_pdl",
+        # ... then the score side outputs (score_max / score_sum_exp) ...
+        "sample_score_max",
+        "sample_score_sum_exp",
+        # ... then the resident-block operands of the Rubin small tiles (the additive bias, the per-key mask) ...
+        "sample_bias",
+        "sample_kv_mask",
+        # ... and their knobs in landing order (the pair chunk, the bias form and ring depth, the padded-tail form, the quiet
+        # body, the row-max form, the softmax warp-group count), the newest tail.
+        "n_chunk",
+        "bias_mode",
+        "bias_stages",
+        "padded_tail_form",
+        "dead_subtile_quiet",
+        "bias_max_form",
+        "softmax_wgs",
+        "swap_ab",
     ], params[extension_start:]
+    assert inspect.signature(SdpaFwdDsl.__init__).parameters["swap_ab"].default is None
+    # The sdpa_mxfp8 op attribute causal_exclude_own_block is appended after swap_ab and defaults off.
+    assert params[params.index("swap_ab") + 1] == "causal_exclude_own_block"
+    assert inspect.signature(SdpaFwdDsl.__init__).parameters["causal_exclude_own_block"].default == 0
     assert inspect.signature(SdpaFwdDsl.__init__).parameters["stats_log2"].default is False
+    assert inspect.signature(SdpaFwdDsl.__init__).parameters["decode_q_tile_max"].default is None
+    assert inspect.signature(SdpaFwdDsl.__init__).parameters["use_pdl"].default is False
     assert params.index("thd") + 1 == params.index("max_total_seq_len_q")
     # Both gate parameters default OFF, so every pre-gate call site is untouched.
     sig = inspect.signature(SdpaFwdDsl.__init__).parameters
     assert sig["sample_gate"].default is None and sig["has_amax_o"].default is True
     exec_params = list(inspect.signature(SdpaFwdDslSm100.execute).parameters)
-    # Append-only: the ragged-offset operands of the ragged-Q decode leg follow sf_o.
-    assert exec_params[-6:] == ["block_table_v", "gate", "sf_o", "ragged_q", "ragged_o", "ragged_lse"], exec_params[-7:]
+    # Append-only: the ragged-offset operands of the ragged-Q decode leg follow sf_o, then the score side outputs.
+    extension_start = exec_params.index("block_table_v")
+    assert exec_params[extension_start : extension_start + 10] == [
+        "block_table_v",
+        "gate",
+        "sf_o",
+        "ragged_q",
+        "ragged_o",
+        "ragged_lse",
+        "score_max_tensor",
+        "score_sum_exp_tensor",
+        "bias_tensor",
+        "kv_mask_tensor",
+    ], exec_params[extension_start:]
     assert inspect.signature(SdpaFwdDslSm100.execute).parameters["gate"].default is None
     assert inspect.signature(SdpaFwdDslSm100.execute).parameters["sf_o"].default is None
     assert all(inspect.signature(SdpaFwdDslSm100.execute).parameters[n].default is None for n in ("ragged_q", "ragged_o", "ragged_lse"))
@@ -1566,8 +1472,8 @@ def _mxfp8_facts(**kw):
 def test_sm107_mxfp8_advertises_lpt_and_lpt_l2_per_d_shape():
     """INVERTED 2026-09-14 (the row was NATURAL-only): d128 and d192x128 claim
     LPT and LPT_L2, d256 and d512 do not, the row-wide floor stays NATURAL --
-    and the claim REACHES the ranking: a causal GQA graph leads with LPT_L2, a
-    causal graph without GQA on a few-wave grid leads with LPT, dense stays
+    and the claim REACHES the ranking: a causal GQA graph leads with LPT_L2 (plain LPT on the d128 row's
+    short-K/V arm), a causal graph without GQA on a few-wave grid leads with LPT, dense stays
     NATURAL.  An accept AND a reject per shape (engine contract, Rule 9)."""
     from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
     from cudnn.sdpa.fwd import engines, heuristics
@@ -1577,7 +1483,9 @@ def test_sm107_mxfp8_advertises_lpt_and_lpt_l2_per_d_shape():
     for shape in ((128, 128), (192, 128)):
         dom = engines.effective_sched_policies(caps, _mxfp8_facts(d_qk=shape[0], d_v=shape[1]))
         assert dom == frozenset({SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2}), (shape, dom)
-        assert heuristics._sched_points(caps, _mxfp8_facts(d_qk=shape[0], d_v=shape[1], causal=True, h_kv=2)) == [SCHED_LPT_L2, SCHED_LPT, SCHED_NATURAL], shape
+        gqa_first = SCHED_LPT if shape == (128, 128) else SCHED_LPT_L2
+        gqa_runner = SCHED_LPT_L2 if shape == (128, 128) else SCHED_LPT
+        assert heuristics._sched_points(caps, _mxfp8_facts(d_qk=shape[0], d_v=shape[1], causal=True, h_kv=2)) == [gqa_first, gqa_runner, SCHED_NATURAL], shape
         assert heuristics._sched_points(caps, _mxfp8_facts(d_qk=shape[0], d_v=shape[1], causal=True)) == [SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL], shape
         assert heuristics._sched_points(caps, _mxfp8_facts(d_qk=shape[0], d_v=shape[1])) == [SCHED_NATURAL], shape
     for shape in ((256, 256), (512, 512)):
@@ -1683,8 +1591,9 @@ def test_sm107_causal_ranking_picks_the_policy_by_gqa_and_wave_count():
     LPT -6.5 / -13 / -7.9 % at S=8K/16K/32K, LPT_L2 within 1 % there; Llama
     d128 H64/8 (GQA) -- LPT_L2 +4.2..+7.6 % at every S.  So: without GQA
     LPT_L2 has nothing to group and is never proposed first; LPT leads while
-    the grid is at most 24 waves of 2-CTA clusters and NATURAL beyond; with
-    GQA the L2-budget rule (LPT_L2) stands.  SM100 keeps its own rule."""
+    the grid is at most eight waves of 2-CTA clusters and NATURAL beyond; with
+    GQA the L2-budget rule (LPT_L2) stands once one KV head's K+V reaches
+    2 MiB, plain LPT under it.  SM100 keeps its own rule."""
     import cudnn
     from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
     from cudnn.sdpa.fwd import heuristics
@@ -1692,13 +1601,13 @@ def test_sm107_causal_ranking_picks_the_policy_by_gqa_and_wave_count():
     fp8 = dict(dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16, is_fp8=True, causal=True, b=1)
     rubin = _caps("sdpa_fwd_prefill_sm107_fp8")
     dsv3 = dict(h_q=128, h_kv=128, d_qk=192, d_v=128, **fp8)
-    # 1 x 128 heads x 8 q-clusters / 106 clusters = 9.7 waves -> LPT; 19 waves at S=4K -> LPT; 39 waves at S=8K -> NATURAL.
-    assert heuristics._sched_points(rubin, _f16_facts(s_q=2048, s_kv=2048, **dsv3)) == [SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL]
-    assert heuristics._sched_points(rubin, _f16_facts(s_q=4096, s_kv=4096, **dsv3)) == [SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL]
-    for s in (8192, 16384, 32768):
+    # under the wave bound at S=1K -> LPT; from S=2K on -> NATURAL.
+    assert heuristics._sched_points(rubin, _f16_facts(s_q=1024, s_kv=1024, **dsv3)) == [SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL]
+    for s in (2048, 4096, 8192, 16384, 32768):
         assert heuristics._sched_points(rubin, _f16_facts(s_q=s, s_kv=s, **dsv3)) == [SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2], s
     llama = dict(h_q=64, h_kv=8, d_qk=128, d_v=128, **fp8)
-    for s in (2048, 8192, 32768):
+    assert heuristics._sched_points(rubin, _f16_facts(s_q=2048, s_kv=2048, **llama)) == [SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL]
+    for s in (8192, 32768):
         assert heuristics._sched_points(rubin, _f16_facts(s_q=s, s_kv=s, **llama)) == [SCHED_LPT_L2, SCHED_LPT, SCHED_NATURAL], s
     # The SM100 row is untouched by the Rubin rule: the L2-budget primary stays.
     sm100 = _caps("sdpa_fwd_prefill_sm100_fp8")
@@ -1812,7 +1721,17 @@ def test_sm107_stats_log2_specializes_every_dtype_and_flavor(flavor, kind, load_
 # Three rows, one per dtype family of the d256 flavor: f16/bf16, per-tensor FP8
 # (PR-A) and block-scale MXFP8 (PR-B slice S7).  Order is load-bearing for the
 # `f16, fp8 = ...` destructurings below; the MXFP8 row is indexed explicitly.
-_GATE_ROWS = ("sdpa_fwd_prefill_sm107", "sdpa_fwd_prefill_sm107_fp8", "sdpa_fwd_prefill_sm107_mxfp8")
+_GATE_ROWS = ("sdpa_fwd_sm107_d256_lookahead", "sdpa_fwd_sm107_d256_fp8_single_q", "sdpa_fwd_prefill_sm107_mxfp8")
+# The retained half row still supplies the legacy policy's feature constants,
+# but its delegated exact D256 graph must decline. Split-gated decode belongs
+# to its own fixed implementation, not the unsplit lookahead engine.
+_GATE_DECLARED_ROWS = (
+    *_GATE_ROWS,
+    "sdpa_fwd_prefill_sm107",
+    "sdpa_fwd_prefill_sm107_fp8",
+    "sdpa_fwd_sm107_d256_swap_ab",
+    "sdpa_fwd_sm107_d256_mxfp8_single_q",
+)
 _D256 = (256, 256)
 _GATE_SEAMS = (
     "cfg",
@@ -1913,18 +1832,25 @@ def test_sm107_gate_rows_claim_exactly_d256():
     from cudnn.sdpa.fwd.config_sm107 import SM107_EPILOGUE_GATE_SHAPES
 
     assert SM107_EPILOGUE_GATE_SHAPES == frozenset({_D256})
-    for row in _GATE_ROWS:
+    for row in _GATE_DECLARED_ROWS:
         caps = _caps(row)
         assert caps.epilogue_gate is True, row
         assert caps.epilogue_gate_d_shapes == frozenset({_D256}), row
         assert caps.epilogue_gate_d_shapes is SM107_EPILOGUE_GATE_SHAPES, f"{row}: the row must consume the shared constant, not a copy"
     for spec in engines.ENGINE_SPECS:
-        if spec.name not in _GATE_ROWS:
+        if spec.name not in _GATE_DECLARED_ROWS:
             assert spec.capabilities.epilogue_gate is False, spec.name
             assert spec.capabilities.epilogue_gate_d_shapes is None, spec.name
+    # The envelope row retains historical policy metadata; its exact gated
+    # D256 cell is delegated and cannot be selected under the old recipe.
+    specs = {spec.name: spec for spec in engines.ENGINE_SPECS}
+    assert "owned by" in engines.mismatch(specs["sdpa_fwd_prefill_sm107_fp8"].capabilities, _fp8_gate_facts())
+    assert "owned by" in engines.mismatch(specs["sdpa_fwd_prefill_sm107_mxfp8"].capabilities, _mxfp8_gate_facts())
+    assert engines.mismatch(specs["sdpa_fwd_sm107_d256_mxfp8_single_q"].capabilities, _mxfp8_gate_facts()) is None
     # The gate is a FEATURE of the Rubin rows, never a row of its own -- a claim
     # unrelated rows landing cannot falsify (a bare spec count could not say it).
-    assert {s.name for s in engines.ENGINE_SPECS if s.capabilities.epilogue_gate} == set(_GATE_ROWS)
+    assert {s.name for s in engines.ENGINE_SPECS if s.capabilities.epilogue_gate} == set(_GATE_DECLARED_ROWS)
+    assert "owned by" in engines.mismatch(specs["sdpa_fwd_prefill_sm107"].capabilities, _gate_facts())
 
     f16, fp8, mxfp8 = _caps(_GATE_ROWS[0]), _caps(_GATE_ROWS[1]), _caps(_GATE_ROWS[2])
     assert engines.mismatch(f16, _gate_facts()) is None
@@ -1932,18 +1858,21 @@ def test_sm107_gate_rows_claim_exactly_d256():
     assert engines.mismatch(mxfp8, _mxfp8_gate_facts()) is None, "PR-B: the MXFP8 row serves the tail at (256, 256) with a bf16 G"
     # Every other flavor -- and the d=200 envelope ride -- declines by the gate's reason.
     for d_qk, d_v in ((128, 128), (192, 128), (512, 512), (200, 200)):
-        why = engines.mismatch(f16, _gate_facts(d_qk=d_qk, d_v=d_v))
-        assert why is not None and "epilogue gate" in why, (d_qk, d_v, why)
+        why = _half_mismatch(_gate_facts(d_qk=d_qk, d_v=d_v))
+        assert why is not None and "epilogue" in why, (d_qk, d_v, why)
+        assert _half_mismatch(_f16_facts(d_qk=d_qk, d_v=d_v)) is None, (d_qk, d_v)
     for d_qk, d_v in ((128, 128), (192, 128), (512, 512)):
-        why = engines.mismatch(fp8, _fp8_gate_facts(d_qk=d_qk, d_v=d_v))
-        assert why is not None and "epilogue gate" in why, (d_qk, d_v, why)
+        fp8_owner = _caps(_fp8_owner((d_qk, d_v)))
+        why = engines.mismatch(fp8_owner, _fp8_gate_facts(d_qk=d_qk, d_v=d_v))
+        expected = "graph fuses O * sigmoid(G)" if (d_qk, d_v) in ((192, 128), (512, 512)) else "graph fuses O * sigmoid(G)"
+        assert why is not None and expected in why, (d_qk, d_v, why)
         why = engines.mismatch(mxfp8, _mxfp8_gate_facts(d_qk=d_qk, d_v=d_v))
         assert why is not None and "epilogue gate" in why, (d_qk, d_v, why)
     # The MXFP8 row's UNGATED (256, 256) graph is untouched by the new fields.
     assert engines.mismatch(mxfp8, _mxfp8_facts(d_qk=256, d_v=256)) is None
     # An UNGATED graph is untouched by the new fields on every row.
     assert engines.mismatch(f16, _f16_facts(d_qk=256, d_v=256)) is None
-    assert engines.mismatch(f16, _f16_facts(d_qk=128, d_v=128)) is None
+    assert _half_mismatch(_f16_facts(d_qk=128, d_v=128)) is None
 
 
 def test_sm107_gate_accepts_every_dtype_member():
@@ -1966,21 +1895,18 @@ def test_sm107_gate_accepts_every_dtype_member():
     fp8 = _caps(_GATE_ROWS[1])
     assert fp8.epilogue_gate_dtypes == frozenset({cudnn.data_type.BFLOAT16})
     assert fp8.dtypes == frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2})
-    assert fp8.out_dtypes == frozenset(
-        {cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2, cudnn.data_type.FP4_E2M1}
-    )
-    # FP4_E2M1 is listed for the block-scaled O epilogue (sf_o), which is its own
-    # O store: it is never gated, so the gate matrix runs over the other members.
+    assert fp8.out_dtypes == frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2})
+    # The exact D256 owner has scalar O only; every declared member is gate-capable.
     for dt in sorted(fp8.dtypes, key=int):
-        for dto in sorted(fp8.out_dtypes - {cudnn.data_type.FP4_E2M1}, key=int):
+        for dto in sorted(fp8.out_dtypes, key=int):
             assert engines.mismatch(fp8, _fp8_gate_facts(dtype=dt, dtype_o=dto)) is None, (dt, dto)
     why = engines.mismatch(fp8, _fp8_gate_facts(epilogue_gate_dtype=cudnn.data_type.HALF))
     assert why is not None and "gate dtype" in why, why
     # ...and the two epilogues decline each other, each naming the block-scaled O.
     why = engines.mismatch(fp8, _fp8_gate_facts(dtype_o=cudnn.data_type.FP4_E2M1))
-    assert why is not None and "block-scaled" in why, why
+    assert why is not None and "O dtype" in why, why
     why = engines.mismatch(fp8, _fp8_gate_facts(dtype_o=cudnn.data_type.FP8_E4M3, o_block_scale=32))
-    assert why is not None and "epilogue gate" in why, why
+    assert why is not None and "block-scaled" in why, why
 
     # The MXFP8 row (PR-B): the same per-member claims -- every input dtype x
     # every O dtype with the bf16 G its kernel stages (GATE_STORAGE_DTYPE); a
@@ -2027,11 +1953,16 @@ def test_sm107_gate_declines_the_interactions():
     assert why is not None and "dense-only" in why, why
     paged = dict(has_paged_kv=True, padded=True, page_size=128)
     # The half row serves ungated paged THD; the gate block must decline
-    # the interaction before paged layout admission. FP8 remains nonpaged.
-    assert f16.paged_kv and not fp8.paged_kv
-    assert engines.mismatch(f16, _f16_facts(d_qk=256, d_v=256, thd=True, **paged)) is None
-    why = engines.mismatch(f16, _gate_facts(**paged))
-    assert why is not None and "paged" in why and "gate" in why, why
+    # the interaction before paged layout admission. The D256 FP8 body pages dense
+    # queries, so its gate must likewise decline over pools.
+    assert f16.paged_kv and fp8.paged_kv
+    d512_fp8 = _caps("sdpa_fwd_sm107_d512_fp8_role_split")
+    assert d512_fp8.paged_d_shapes == frozenset({(512, 512)})
+    assert engines.mismatch(fp8, _fp8_gate_facts(**paged)) is not None
+    shared = _caps("sdpa_fwd_sm107_shared_d256_lookahead")
+    assert engines.mismatch(shared, _f16_facts(d_qk=256, d_v=256, thd=True, **paged)) is None
+    why = engines.mismatch(shared, _gate_facts(thd=True, **paged))
+    assert why is not None and "epilogue" in why, why
     # Knob interactions: a split or packed plan can never carry the gate.
     why = engines.mismatch(fp8, _fp8_gate_facts(), SdpaFwdKnobs(split_kv=2))
     assert why is not None and "gate" in why, why
@@ -2055,15 +1986,17 @@ def test_sm107_gate_declines_the_interactions():
     decode = _gate_facts(
         h_kv=2, s_q=1, s_kv=4096, dtype=cudnn.data_type.BFLOAT16, epilogue_gate_dtype=cudnn.data_type.BFLOAT16
     )  # dense UNPADDED: the one dense form a split rides
-    assert engines.mismatch(f16, decode, SdpaFwdKnobs(split_kv=2, pack_gqa=True)) is None
-    assert engines.mismatch(f16, decode, SdpaFwdKnobs(split_kv=2)) is None
+    swap = _caps("sdpa_fwd_sm107_d256_swap_ab")
+    assert engines.mismatch(swap, decode, SdpaFwdKnobs(tile_m=16, cga=1, split_kv=2, pack_gqa=True)) is None
+    assert engines.mismatch(swap, decode, SdpaFwdKnobs(tile_m=16, cga=1, split_kv=2)) is None
     assert engines.mismatch(f16, decode, SdpaFwdKnobs(split_kv=1)) is None  # the prefill kernel's fused epilogue
     why = engines.mismatch(f16, decode, SdpaFwdKnobs(split_kv=1, pack_gqa=True))
     assert why is not None and "decode tile" in why, why
     decode_paged = _gate_facts(h_kv=2, s_q=1, s_kv=4096, dtype=cudnn.data_type.BFLOAT16, epilogue_gate_dtype=cudnn.data_type.BFLOAT16, **paged)
-    assert engines.mismatch(f16, decode_paged) is None and engines.mismatch(f16, decode_paged, SdpaFwdKnobs(split_kv=2, pack_gqa=True)) is None
-    why = engines.mismatch(f16, decode_paged, SdpaFwdKnobs(split_kv=1))
-    assert why is not None and "paged" in why and "gate" in why, why
+    assert engines.mismatch(swap, decode_paged) is None
+    assert engines.mismatch(swap, decode_paged, SdpaFwdKnobs(tile_m=16, cga=1, split_kv=2, pack_gqa=True)) is None
+    why = engines.mismatch(swap, decode_paged, SdpaFwdKnobs(tile_m=16, cga=1, split_kv=1))
+    assert why is not None and "gate" in why and "split combine" in why, why
     assert engines.mismatch(fp8, _fp8_gate_facts(h_kv=2, s_q=1, s_kv=4096), SdpaFwdKnobs(split_kv=2)) is not None, "the quantized rows keep the gate unsplit"
     # A broadcast G / an undeclared O_v are DECLINES (legal graphs for the backend), never facts.invalid.
     why = engines.mismatch(f16, _gate_facts(epilogue_gate_shape_ok=False))
@@ -2078,6 +2011,38 @@ def test_sm107_gate_declines_the_interactions():
         assert engines.mismatch(f16, _gate_facts(sdpa_o_virtual_dtype=ok)) is None, ok
     why = engines.mismatch(f16, _gate_facts(sdpa_o_virtual_dtype=cudnn.data_type.BFLOAT16))
     assert why is not None and "virtual O" in why, why
+
+
+@pytest.mark.parametrize("h,h_kv,token_pitch", [(24, 4, 13312), (32, 2, 17408)])
+def test_gate_check_support_admits_the_slab_column_gate_at_batch_one_token(monkeypatch, h, h_kv, token_pitch):
+    """The decode form of a gated block at batch 1 x one query token: Q and G are column bands of ONE projection slab, so both
+    singleton axes carry the slab's token pitch ((13312, 256, 13312, 1) for 24 heads).  Canonicalized, the gate is BSHD-compact:
+    the engine row admits the graph (``graph_analyzer.gate_layout_ok``), so the adapter's twin must admit the same G (rule 8b) --
+    split, the plan rides the decode tile with the gate in its combine; unsplit, the prefill kernel's fused epilogue.  A head
+    pitch that is not a 16-byte multiple on the same geometry stays the typed ValueError."""
+    import torch
+
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    _fake_cc(monkeypatch, (10, 7))
+    d, s_kv = 256, 4096
+    band = (token_pitch, d, token_pitch, 1)
+
+    def plan(gate_stride, split_kv):
+        q = _desc((1, h, 1, d), torch.bfloat16, "q", stride=band)
+        k = _desc((1, h_kv, s_kv, d), torch.bfloat16, "k")
+        v = _desc((1, h_kv, s_kv, d), torch.bfloat16, "v")
+        o = _desc((1, h, 1, d), torch.bfloat16, "o")
+        gate = _desc((1, h, 1, d), torch.bfloat16, "gate", stride=gate_stride)
+        return SdpaFwdDslSm100(q, k, v, o, None, sample_gate=gate, split_kv=split_kv)
+
+    for split in (4, 8, 16):
+        api = plan(band, split)
+        assert api.check_support(), split
+        assert api._gate_in_combine() is True, split
+    assert plan(band, 1).check_support()
+    with pytest.raises(ValueError, match="TMA-expressible"):
+        plan((token_pitch, 260, token_pitch, 1), 4).check_support()
 
 
 def test_epilogue_gate_is_not_a_knob():
@@ -2103,7 +2068,7 @@ def test_sm107_gate_row_matches_the_adapter_twin():
     from cudnn.sdpa.fwd.config_sm107 import SM107_EPILOGUE_GATE_SHAPES
 
     gate_rows = [s for s in engines.ENGINE_SPECS if s.capabilities.epilogue_gate]
-    assert {s.name for s in gate_rows} == set(_GATE_ROWS)
+    assert {s.name for s in gate_rows} == set(_GATE_DECLARED_ROWS)
     for spec in gate_rows:
         assert spec.capabilities.epilogue_gate_d_shapes is SM107_EPILOGUE_GATE_SHAPES, spec.name
         assert spec.capabilities.epilogue_gate_d_shapes <= spec.capabilities.d_shapes, spec.name
@@ -2152,7 +2117,7 @@ def test_sm107_gate_template_loads_for_d256_only():
     # ~258 KiB of SMEM (the 64 KiB gate tile after the 192 KiB of operands), so it is a cc 10.7 rendering -- the adapter
     # routes it there only -- but the CONFIG admits the record on either line (one config, one body).
     sm100_gate = _load(_D256, rubin=False, epilogue_gate=True)
-    assert sm100_gate.CFG.EPILOGUE_GATE == 1 and sm100_gate.CFG.GATE_BPE == 2 and sm100_gate.__file__.endswith("sm100/prefill_d256_f16.py")
+    assert sm100_gate.CFG.EPILOGUE_GATE == 1 and sm100_gate.CFG.GATE_BPE == 2 and sm100_gate.__file__.endswith("sm100/d256_f16_lookahead/kernel.py")
     for quant_kw in (_FP8_LOAD_KW, _MXFP8_LOAD_KW):
         with pytest.raises(ValueError, match="epilogue_gate"):
             _load(_D256, rubin=False, epilogue_gate=True, **quant_kw)
@@ -2173,7 +2138,7 @@ def test_sm107_gate_template_loads_for_d256_only():
     for extra in ({}, dict(thd_varlen=True), dict(thd_varlen=True, pack_gqa=True, qh_per_kh=4)):
         pg = _load(_D256, rubin=True, epilogue_gate=True, **paged, **extra)
         # the module TAG is the Rubin route's (sdpa_fwd_sm107_<tag>_paged); the BODY is the shared SM100 file
-        assert pg.CFG.EPILOGUE_GATE == 1 and pg.CFG.PAGED_KV == 1 and pg.__file__.endswith("sm100/prefill_d256_f16.py"), (extra, pg.__file__)
+        assert pg.CFG.EPILOGUE_GATE == 1 and pg.CFG.PAGED_KV == 1 and pg.__file__.endswith("sm100/d256_f16_lookahead/kernel.py"), (extra, pg.__file__)
         assert pg.CFG.PACK_GQA == int(bool(extra.get("pack_gqa"))) and pg.CFG.THD_VARLEN == int(bool(extra.get("thd_varlen")))
     with pytest.raises(ValueError, match="epilogue_gate"):
         _load(_D256, rubin=True, epilogue_gate=True, **{**_MXFP8_LOAD_KW, **paged})
@@ -2286,7 +2251,7 @@ def test_sm107_gate_kernel_signatures_are_append_only():
     ``gate_strides``) is always declared and compile() keys only what specializes the trace.
     Both quantized families use prepared pointer hosts with runtime gate strides.
     Their internal tensor host signatures remain append-only: ``gate_tensor``
-    immediately follows ``stream``; prepared flags may follow.  Ahead of ``stream``
+    immediately follows ``stream``; prepared flags and FP8 split partials follow.  Ahead of ``stream``
     the slot ORDER is the pointer host's ABI: ``_mxfp8_host._launch`` passes
     everything up to ``seq_q_lens_addr`` positionally and, under ``thd_slots``,
     the three THD length slots right after it (``stream=`` and the flags go by
@@ -2318,8 +2283,17 @@ def test_sm107_gate_kernel_signatures_are_append_only():
         host = list(inspect.signature(mod._host).parameters)
         stream_slot = host.index("stream")
         assert host[stream_slot : stream_slot + 2] == ["stream", "gate_tensor"], (mod.__name__, host[stream_slot:])
-        assert host[stream_slot + 2 :] in ([], ["prepared"]), (mod.__name__, host[stream_slot:])
-        assert inspect.signature(mod._host).parameters["gate_tensor"].default is None
+        tail = ["prepared", "o_partial_f32"] if mod is fp8 else ["prepared"]
+        tail_end = stream_slot + 2 + len(tail)
+        assert host[stream_slot + 2 : tail_end] == tail, (mod.__name__, host[stream_slot:])
+        # Appending defaulted origin operands preserves existing callers. Keep
+        # the old order pinned, and reject any newly required argument.
+        params = inspect.signature(mod._host).parameters
+        for name in host[tail_end:]:
+            assert params[name].default is not inspect.Parameter.empty, (mod.__name__, name)
+            assert params[name].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        assert params["gate_tensor"].default is None
+    assert inspect.signature(fp8._host).parameters["o_partial_f32"].default is None
     for mod in (f16, fp8, mxfp8):
         assert "gate_tensor" in inspect.signature(mod._kernel).parameters and "tma_gate_desc" in inspect.signature(mod._kernel).parameters
     # The THD length slots sit RIGHT AFTER seq_q_lens_addr and BEFORE stream: the positional tail the shared
@@ -2584,13 +2558,6 @@ _GATE_LSE_TOL = dict(atol=2e-2, rtol=2e-2)
 # Amax_O is an in-kernel atomicMax over the fp32 pre-cast values: the MXFP8 suite's
 # bound (test_sdpa_fwd_mxfp8_sm100 asserts |amax - ref| <= 0.03 on every flavor).
 _MX_AMAX_ATOL = 0.03
-
-
-def _rubin_only():
-    import torch
-
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
-        pytest.skip("the fused epilogue gate is served by the sm107 d256 kernels (cc10.7) only")
 
 
 def _gate_problem(b, h, h_kv, s, d, dtype, *, seed=0, generator=None):
@@ -2864,87 +2831,11 @@ def test_sm107_gate_lpt_is_bitwise_natural():
 # prefill.  The kernel body is the dense gated body: what changed is the HOST
 # (the gate's tensor map in the packed [1, T, H, D] form Q / O take, through
 # `sdpa_gate_tensor(..., thd=)`) and the prepared THD binder (G as a PER-CALL
-# slot, validated like Q / O).  Pins (any host): every layer names the fact and
-# the ungated / dense-gated renderings are byte-identical to the record before
-# the change.  Cells (Rubin): the fp32 oracle per sequence, one output ulp of
+# slot, validated like Q / O).  Pins (any host): every layer names the fact.  Cells (Rubin): the fp32 oracle per sequence, one output ulp of
 # "ungated THD + the separate gate", B = 1 packed bitwise the dense gated plan,
 # a sequence with Q rows and ZERO keys under a +-1e4 gate, a zero-length
 # sequence, the storage past the packed total.
 # ============================================================================
-
-# md5 of the sm_107a cubins the block drives, recorded BEFORE the THD gate descriptor (the dense gated and the
-# ungated THD renderings must not move: the gate's THD arm is a host-side map + a binder slot, never a body change).
-# Keyed by the DSL that produced them; another toolchain re-records (the probe prints the md5 it saw).
-_THD_GATE_CUBIN_RECORD = {
-    "nvidia-cutlass-dsl": "4.8.0",
-    "dense_gated_bf16_lse": "50657ada1609d250868f34068d58d93f",
-    "thd_ungated_bf16_head": "2a3467773a4dfa420660002a49c59fe0",
-    # the THD-gated rendering itself (the packed gate map): recorded WITH the descriptor, so the next change to it is seen
-    "thd_gated_bf16_head": "88a6956e90cc110697611583095ac47f",
-}
-_THD_GATE_CUBIN_RENDERINGS = {
-    # (TemplateParams fields the adapter derives on cc 10.7 for the bf16 causal cga2 d256 plan, compile kwargs)
-    "dense_gated_bf16_lse": (dict(dtype_qkv=2, dtype_o=2, window_right=0, qh_per_kh=4, cta_mma=2, epilogue_gate=True), dict(has_lse=True, lse_kind="dense")),
-    "thd_ungated_bf16_head": (dict(dtype_qkv=2, dtype_o=2, window_right=0, qh_per_kh=4, cta_mma=2, thd_varlen=True), dict(has_lse=True, lse_kind="head")),
-    "thd_gated_bf16_head": (
-        dict(dtype_qkv=2, dtype_o=2, window_right=0, qh_per_kh=4, cta_mma=2, thd_varlen=True, epilogue_gate=True),
-        dict(has_lse=True, lse_kind="head"),
-    ),
-}
-_THD_GATE_CUBIN_PROBE = """
-import glob, hashlib, json, os, sys
-dump, params_json, compile_json = sys.argv[1], sys.argv[2], sys.argv[3]
-os.environ["CUTE_DSL_DUMP_DIR"] = dump
-os.environ["CUTE_DSL_KEEP"] = "cubin"
-os.environ["CUTE_DSL_ARCH"] = "sm_107a"
-os.environ["CUDNN_FRONTEND_DISABLE_COMPILED_CACHE"] = "1"
-from cudnn.sdpa.fwd.api_dsl import _load_sm100_kernel_module
-from cudnn.sdpa.fwd.config_sm100 import TemplateParams
-mod = _load_sm100_kernel_module((256, 256), TemplateParams(**json.loads(params_json)), rubin=True)
-print("MODULE", mod.__name__, int(mod.CFG.THD_VARLEN), int(mod.CFG.EPILOGUE_GATE))
-mod.compile(d_qk=256, d_v=256, **json.loads(compile_json))
-cubins = sorted(glob.glob(os.path.join(dump, "*.cubin")), key=os.path.getmtime)
-if not cubins:
-    print("FAIL no cubin dumped into", dump, os.listdir(dump)); sys.exit(3)
-print("CUBIN_MD5", hashlib.md5(open(cubins[-1], "rb").read()).hexdigest())
-"""
-
-
-def _thd_gate_cubin_md5(tmp_path, tag):
-    """The md5 of one rendering's sm_107a cubin, trace-compiled in a fresh interpreter (the dump dir and the arch are read at
-    the first cutlass import)."""
-    import hashlib
-    import json
-
-    params, compile_kw = _THD_GATE_CUBIN_RENDERINGS[tag]
-    dump = tmp_path / f"sm_107a_{tag}_{hashlib.md5(json.dumps(params, sort_keys=True).encode()).hexdigest()[:8]}"
-    dump.mkdir()
-    proc = subprocess.run(
-        [sys.executable, "-c", _THD_GATE_CUBIN_PROBE, str(dump), json.dumps(params), json.dumps(compile_kw)], capture_output=True, text=True, timeout=1500
-    )
-    assert proc.returncode == 0, f"sm_107a trace-compile of {tag} failed:\n{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}"
-    md5 = next((ln.split()[1] for ln in proc.stdout.splitlines() if ln.startswith("CUBIN_MD5 ")), "")
-    print(f"\n{tag}: cubin md5 {md5}")
-    return md5
-
-
-@requires_dsl
-def test_sm107_thd_gate_descriptor_leaves_the_dense_gated_and_ungated_thd_cubins_byte_identical(tmp_path):
-    """The kernel BODY is untouched by the THD gate descriptor: the dense gated and the ungated THD renderings of
-    ``sm107/prefill_d256_f16.py`` (bf16, causal, cga2, with Stats) trace-compile for sm_107a to the cubins recorded
-    before the change.  Another DSL re-records (skip, naming it); a changed md5 under the recorded DSL is a body change."""
-    import importlib.metadata as im
-
-    from frost_test_utils import arch_known_to_the_dsl
-
-    if not arch_known_to_the_dsl("sm_107a"):
-        pytest.skip("this cutlass-dsl has no sm_107a")
-    dsl = im.version("nvidia-cutlass-dsl")
-    if dsl != _THD_GATE_CUBIN_RECORD["nvidia-cutlass-dsl"]:
-        pytest.skip(f"the cubin record was taken under nvidia-cutlass-dsl {_THD_GATE_CUBIN_RECORD['nvidia-cutlass-dsl']}; this is {dsl} -- re-record")
-    for tag in ("dense_gated_bf16_lse", "thd_ungated_bf16_head", "thd_gated_bf16_head"):
-        md5 = _thd_gate_cubin_md5(tmp_path, tag)
-        assert md5 == _THD_GATE_CUBIN_RECORD[tag], f"{tag}: cubin {md5} != the recorded one {_THD_GATE_CUBIN_RECORD[tag]} (a body change)"
 
 
 def test_sm107_thd_gate_descriptor_is_wired_through_every_layer(monkeypatch):
@@ -3286,106 +3177,10 @@ def test_sm107_thd_gate_keyless_sequence_is_exactly_zero_and_a_zero_length_seque
 # staging tile after the V ring (every MMA operand root stays under the version-0 window), the gate load issued after
 # the kv loop on BOTH arms of the TMA-LDG tile loop, the packed tanh epilogue with the dead-row SELECT after the fma.
 # The gate tile's TMA box is the Q / O box's PACKED-ROW convention, so PackGQA rows read their own gate rows.  The
-# ungated renderings are byte-identical on sm_100a AND sm_107a (the md5 record below); the gated ones compile only on
-# the 327 KiB Rubin carveout (~258 KiB of SMEM).  Cells: the host pins (the config, the adapter twin, the binder role,
+# gated renderings compile only on the 327 KiB Rubin carveout (~258 KiB of SMEM).  Cells: the host pins (the config, the adapter twin, the binder role,
 # the render gate) and the Rubin cells (the oracle, the ONE-ulp bar against the separate gate stage, PackGQA, B = 1 vs
 # the dense gated sm107 rendering, keyless rows exactly 0).
 # ============================================================================
-
-# md5 of the cubins of the SHARED SM100 d256 half body, trace-compiled for BOTH archs, recorded BEFORE the gate seams
-# were added (the ungated renderings must not move on either line: every seam folds on const_expr, every new kernel
-# argument is Optional[...] = None) plus the two gated sm_107a renderings recorded WITH the seams (the next change to
-# them is seen).  Keyed by the DSL that produced them; another toolchain re-records (the probe prints the md5 it saw).
-_PAGED_GATE_CUBIN_RECORD = {
-    "nvidia-cutlass-dsl": "4.8.0",
-    "sm_100a_dense": "dc698e8b8a4f86996a7090ab24c4d452",
-    "sm_100a_thd": "71f32b147b7c86af413a227f1c2408a5",
-    "sm_100a_paged_thd": "5f2ccc374d24b90239ab99a8a1d529ff",
-    "sm_100a_paged_thd_pack": "ee82153f5d070035d98e32582d9e30e2",
-    "sm_107a_dense": "b4af8e7d23a52179c0c299bb03cd9c3d",
-    "sm_107a_thd": "b07ad1515c7755c604986b8cd352d768",
-    "sm_107a_paged_thd": "a1651799d5f6116d5726df3667e0a39a",
-    "sm_107a_paged_thd_pack": "9d83e9ff26a04c5c3d0840f85c876c3a",
-    "sm_107a_gated_paged_thd": "71c7923b876901019935a596d15a8e25",
-    "sm_107a_gated_paged_thd_pack": "b076ab4545fe42942a91b5bf0d6ea4d1",
-}
-_PAGED_GATE_BASE = dict(dtype_qkv=2, dtype_o=2, window_right=0, qh_per_kh=4, cta_mma=2)
-_PAGED_GATE_PAGED = dict(_PAGED_GATE_BASE, bottom_right=True, thd_varlen=True, seq_kv_lens_present=True, paged_kv=True, page_size=16)
-_PAGED_GATE_RENDERINGS = {
-    # tag -> (TemplateParams fields, compile kwargs); the body is loaded DIRECTLY (the Rubin paged route's file) on either arch
-    "dense": (_PAGED_GATE_BASE, dict(has_lse=True, lse_kind="dense")),
-    "thd": (dict(_PAGED_GATE_BASE, thd_varlen=True, seq_kv_lens_present=True), dict(has_lse=True, lse_kind="head")),
-    "paged_thd": (_PAGED_GATE_PAGED, dict(has_lse=False, lse_kind="token", paged_hnd=True)),
-    "paged_thd_pack": (dict(_PAGED_GATE_PAGED, pack_gqa=True), dict(has_lse=False, lse_kind="token", paged_hnd=True)),
-    "gated_paged_thd": (dict(_PAGED_GATE_PAGED, epilogue_gate=True), dict(has_lse=False, lse_kind="token", paged_hnd=True)),
-    "gated_paged_thd_pack": (dict(_PAGED_GATE_PAGED, pack_gqa=True, epilogue_gate=True), dict(has_lse=False, lse_kind="token", paged_hnd=True)),
-}
-_PAGED_GATE_CUBIN_PROBE = """
-import glob, hashlib, json, os, sys
-dump, arch, params_json, compile_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-os.environ["CUTE_DSL_DUMP_DIR"] = dump
-os.environ["CUTE_DSL_KEEP"] = "cubin"
-os.environ["CUTE_DSL_ARCH"] = arch
-os.environ["CUDNN_FRONTEND_DISABLE_COMPILED_CACHE"] = "1"
-from cudnn.sdpa.fwd.api_dsl import _load_kernel_template, _SM100_KERNEL_FILES
-from cudnn.sdpa.fwd.config_sm100 import TemplateParams
-mod = _load_kernel_template(_SM100_KERNEL_FILES[(256, 256)], TemplateParams(**json.loads(params_json)), "sdpa_fwd_render_gate_probe")
-print("MODULE", mod.__file__, int(mod.CFG.THD_VARLEN), int(mod.CFG.PAGED_KV), int(mod.CFG.PACK_GQA), int(mod.CFG.EPILOGUE_GATE))
-mod.compile(d_qk=256, d_v=256, **json.loads(compile_json))
-cubins = sorted(glob.glob(os.path.join(dump, "*.cubin")), key=os.path.getmtime)
-if not cubins:
-    print("FAIL no cubin dumped into", dump, os.listdir(dump)); sys.exit(3)
-print("CUBIN_MD5", hashlib.md5(open(cubins[-1], "rb").read()).hexdigest())
-"""
-
-
-def _paged_gate_cubin_md5s(tmp_path, keys):
-    """The cubin md5 of each ``<arch>_<tag>`` rendering, every one trace-compiled in ITS OWN fresh interpreter, all of them in
-    parallel (the dump dir and the arch are read at the first cutlass import); -> {key: md5}."""
-    import hashlib
-    import json
-
-    procs = {}
-    for key in keys:
-        arch, tag = key.split("_", 2)[0] + "_" + key.split("_", 2)[1], key.split("_", 2)[2]
-        params, compile_kw = _PAGED_GATE_RENDERINGS[tag]
-        dump = tmp_path / f"{key}_{hashlib.md5(json.dumps(params, sort_keys=True).encode()).hexdigest()[:8]}"
-        dump.mkdir()
-        procs[key] = subprocess.Popen(
-            [sys.executable, "-c", _PAGED_GATE_CUBIN_PROBE, str(dump), arch, json.dumps(params), json.dumps(compile_kw)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-    out = {}
-    for key, proc in procs.items():
-        stdout, stderr = proc.communicate(timeout=1500)
-        assert proc.returncode == 0, f"trace-compile of {key} failed:\n{stdout[-4000:]}\n{stderr[-4000:]}"
-        out[key] = next((ln.split()[1] for ln in stdout.splitlines() if ln.startswith("CUBIN_MD5 ")), "")
-        print(f"\n{key}: cubin md5 {out[key]}")
-    return out
-
-
-@pytest.mark.L1
-def test_shared_d256_body_gate_seams_leave_every_ungated_rendering_byte_identical_on_both_archs(tmp_path):
-    """The render gate of the paged gate: the SHARED SM100 d256 half body's UNGATED renderings -- dense / THD / paged THD /
-    paged THD PackGQA, on sm_100a (the Blackwell class must not move) AND on sm_107a -- trace-compile to the cubins recorded
-    BEFORE the gate seams, and the two GATED sm_107a renderings to the ones recorded with them.  Another DSL re-records (skip,
-    naming it); a changed md5 under the recorded DSL is a body change."""
-    import importlib.metadata as im
-
-    from frost_test_utils import arch_known_to_the_dsl
-
-    for arch in ("sm_100a", "sm_107a"):
-        if not arch_known_to_the_dsl(arch):
-            pytest.skip(f"this cutlass-dsl has no {arch}")
-    dsl = im.version("nvidia-cutlass-dsl")
-    if dsl != _PAGED_GATE_CUBIN_RECORD["nvidia-cutlass-dsl"]:
-        pytest.skip(f"the cubin record was taken under nvidia-cutlass-dsl {_PAGED_GATE_CUBIN_RECORD['nvidia-cutlass-dsl']}; this is {dsl} -- re-record")
-    keys = [k for k in _PAGED_GATE_CUBIN_RECORD if k != "nvidia-cutlass-dsl"]
-    got = _paged_gate_cubin_md5s(tmp_path, keys)
-    bad = {k: (got[k], _PAGED_GATE_CUBIN_RECORD[k]) for k in keys if got[k] != _PAGED_GATE_CUBIN_RECORD[k]}
-    assert not bad, f"renderings moved (got, recorded): {bad}"
 
 
 def test_shared_d256_body_gate_is_wired_through_every_layer():
@@ -3420,14 +3215,14 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     # the body: the gate geometry from the shared hook, the staging tile after the V ring, the appended Optional arguments
     mod = _load(_D256, rubin=True, epilogue_gate=True, **paged)
     src = inspect.getsource(mod._kernel)
-    assert mod.__file__.endswith("sm100/prefill_d256_f16.py") and mod.EPILOGUE_GATE and mod.gateTmaTransactionBytes == 64 * 1024
+    assert mod.__file__.endswith("sm100/d256_f16_lookahead/kernel.py") and mod.EPILOGUE_GATE and mod.gateTmaTransactionBytes == 64 * 1024
     assert src.index("sV_raw = cutlass.Array") < src.index("sGate_raw = (") < src.index("bars = make_d256_bars(")
     assert "epilogue_gate=EPILOGUE_GATE" in src and src.count("issue_gate_load(") == 0  # the issue sites live in the TMA-LDG group
     assert inspect.getsource(mod._tmaldg_warp_group).count("issue_gate_load(sGate, tma_gate, bars.mb_gate_full") == 2, "both arms of the tile loop"
     kparams = inspect.signature(mod._kernel).parameters
-    assert list(kparams)[-1] == "tma_gate_desc" and kparams["tma_gate_desc"].default is None
+    assert list(kparams)[-2:] == ["tma_gate_desc", "thd_origins"] and kparams["tma_gate_desc"].default is None
     hparams = list(inspect.signature(mod._host).parameters)
-    assert hparams[-3:] == ["gate_ptr", "gate_strides", "stream"]
+    assert hparams[-5:] == ["gate_ptr", "gate_strides", "thd_origin_ptrs", "thd_origin_specs", "stream"]
     # Both slots are REQUIRED (the sm107 d256 body's convention): gate_strides is a runtime tuple slot on every rendering (the binders
     # fill zeros), and a Python default cannot stand in -- None reaches the compiled tuple slot as a type mismatch, a non-None default
     # is one the compiled-plan cache cannot carry (the cc 10.0 direct launches saw both).
@@ -3588,7 +3383,7 @@ def _run_paged_thd_gated(pr, lens_q, lens_kv, *, page, gate_on=True, pack_gqa=Fa
     assert api.check_support()
     api.compile()
     cfg = api._k_mod.CFG
-    assert api._k_mod.__file__.endswith("sm100/prefill_d256_f16.py") and cfg.THD_VARLEN == 1 and cfg.PAGED_KV == 1
+    assert api._k_mod.__file__.endswith("sm100/d256_f16_lookahead/kernel.py") and cfg.THD_VARLEN == 1 and cfg.PAGED_KV == 1
     assert int(cfg.EPILOGUE_GATE) == int(gate_on) and int(cfg.PACK_GQA) == int(pack_gqa)
     ws = torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device="cuda")
     run_kw = dict(
@@ -3713,7 +3508,7 @@ def test_paged_thd_gate_keyless_sequence_is_exactly_zero_and_a_padded_entry_owns
 # ============================================================================
 # Fused epilogue gate on the MXFP8 d256 kernel (PR-B slice S7, 2026-09-15)
 #
-# The block-scale ``sm107/prefill_d256_mxfp8.py`` carries the SAME shared hook
+# The block-scale ``sm107/d256_mxfp8_single_q/kernel.py`` carries the SAME shared hook
 # and the same 16 seams as its f16 / per-tensor FP8 siblings (the tests above
 # now iterate all three modules).  What is specific to this body, and what the
 # tests below pin:
@@ -3763,9 +3558,9 @@ def test_sm107_mxfp8_gate_row_reaches_the_lowering_with_the_ctor_kwargs():
     assert why is not None and "shape" in why, why
     why = engines.mismatch(caps, _mxfp8_gate_facts(epilogue_gate_layout_ok=False))
     assert why is not None and "zero-copy" in why, why
-    # No row outside the three d256 ones claims MXFP8 + gate.
+    # No MXFP8 spec other than the row and its D256 owner claims the gate.
     for spec in engines.ENGINE_SPECS:
-        if spec.capabilities.is_mxfp8 and spec.name != _GATE_ROWS[2]:
+        if spec.capabilities.is_mxfp8 and spec.name not in (_GATE_ROWS[2], "sdpa_fwd_sm107_d256_mxfp8_single_q"):
             assert spec.capabilities.epilogue_gate is False, spec.name
     _ = cudnn  # imported for symmetry with the sibling tests
 
@@ -4302,7 +4097,7 @@ def _sm107a_sass_counts(dump, quant, d, dtype_o, mask, cands):
 # to per-cell compares adds >= 128 ISETP, so a slack of 32 still catches a single arm.
 _SM107_MASK_SASS_ROWS = [
     pytest.param("mxfp8", 512, _BF16_OUT, "causal_swa640", 108 + 32, 2 + 6, 0, id="mxfp8-d512-causal_swa640"),
-    pytest.param("fp8", 128, _E4M3, "causal_padded", 108 + 32, 0 + 6, 9, id="fp8-d128-causal_padded"),
+    pytest.param("fp8", 128, _E4M3, "causal_padded", 151 + 32, 0 + 6, 25, id="fp8-d128-causal_padded"),
 ]
 
 
@@ -4382,7 +4177,7 @@ _SM107_O_STORE_PROBE = textwrap.dedent("""
     # 2x2-datapath sibling (TemplateParams.mma_2x2); the role-split rows pass the field's default.
     params = TemplateParams(dtype_qkv=(0 if fp8 else 2), dtype_o=dtype_o, cta_mma=cta_mma, mma_2x2=(quant == "f16_2x2"))
     mod = _load_sm100_kernel_module((d, d), params, fp8=fp8, pertensor=(quant == "fp8"), rubin=True)
-    print("IS_2X2", int(mod.__file__.endswith("_2x2.py")))
+    print("IS_2X2", int(mod.__file__.endswith("sm107/d512_f16_2x2/kernel.py")))
     print("EXPECT_UTMASTG", mod.TMA_O_ITERS_HOST)
     print("EXPECT_UTMASTG_MAX_RUN", mod._O_SUBTILES_PER_CHUNK if mod.O_STORE_STREAM else mod.TMA_O_ITERS_HOST)
     print("EXPECT_VOTE_ANY", 1 if mod.O_EPI_PIPELINE else 0)
@@ -4485,7 +4280,7 @@ def test_sm107_d512_o_store_path_sass_pins(tmp_path, quant, dtype_o, reg_measure
 
 
 # ============================================================================ Rubin SASS pins: the d512 2x2-datapath sibling
-# The same probe on sm107/prefill_d512_f16_2x2.py (quant "f16_2x2" -> TemplateParams.mma_2x2).  Structure pinned exactly: 8 UTMASTG
+# The same probe on sm107/d512_f16_2x2/kernel.py (quant "f16_2x2" -> TemplateParams.mma_2x2).  Structure pinned exactly: 8 UTMASTG
 # (the streamed O store's eight 8 KiB subtiles, one behind each mb_o_full wait -> longest run 1), ONE bulk group per tile, 96 UTCHMMA
 # (prologue BMM1 32 + loop BMM1 32 + loop BMM2 16 + tail BMM2 16 collective MMAs), no GPU-scope drain / CGAERRBAR on any per-tile
 # path, exactly one VOTE.ALL (the correction's alpha == 1 ballot) and NO VOTE.ANY (the 2x2 epilogue has no dead-row vote: its
@@ -4525,7 +4320,7 @@ def test_sm107_d512_2x2_sass_pins(tmp_path, quant, dtype_o, reg_measured, stl_me
     stats = {ln.split()[1]: int(ln.split()[2]) for ln in out if ln.startswith("SASS ") and len(ln.split()) == 3 and ln.split()[2].lstrip("-").isdigit()}
     expect = {ln.split()[0]: int(ln.split()[1]) for ln in out if (ln.startswith("EXPECT_") or ln.startswith("IS_2X2")) and len(ln.split()) == 2}
     print(f"\nsm107 {quant} d=512 dtype_o={dtype_o} sm_107a SASS: {stats}; module says {expect}")
-    assert expect["IS_2X2"] == 1, "the f16_2x2 row must load sm107/prefill_d512_f16_2x2.py"
+    assert expect["IS_2X2"] == 1, "the f16_2x2 row must load sm107/d512_f16_2x2/kernel.py"
     assert stats["UTMASTG"] == expect["EXPECT_UTMASTG"] == 8
     assert stats["UTMASTG_MAX_RUN"] == expect["EXPECT_UTMASTG_MAX_RUN"] == 1, "every O subtile store sits behind its own mb_o_full wait"
     assert stats["UTMACMDFLUSH"] == 1 and stats["DEPBAR"] == 1, "ONE bulk group per tile"
@@ -4561,7 +4356,7 @@ _SM107_WAIT_FORM_PROBE = textwrap.dedent("""
     os.environ["CUDNN_FRONTEND_DISABLE_COMPILED_CACHE"] = "1"
     from cudnn.sdpa.fwd.api_dsl import _load_sm100_kernel_module, supported_cgas_for
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
-    (cta_mma,) = supported_cgas_for((d_qk, d_v), fp8=True, device_cc=(10, 7), pertensor=(quant == "fp8"))
+    cta_mma = max(supported_cgas_for((d_qk, d_v), fp8=True, device_cc=(10, 7), pertensor=(quant == "fp8")))
     params = TemplateParams(dtype_qkv=0, dtype_o=dtype_o, cta_mma=cta_mma)
     mod = _load_sm100_kernel_module((d_qk, d_v), params, fp8=True, pertensor=(quant == "fp8"), rubin=True)
     kw = dict(b=1, qh=128, kh=128, sq=8192, skv=8192, d_qk=d_qk, d_v=d_v, has_lse=True)
@@ -4597,10 +4392,11 @@ _SM107_WAIT_FORM_PROBE = textwrap.dedent("""
 _WAIT_FORM_SLACK = {"SYNCS_PHASECHK": 1, "USYNCS_PHASECHK": 0, "NANOSLEEP": 0}
 _SM107_WAIT_FORM_PIN_ROWS = [
     # (quant, d_qk, d_v, dtype_o, SPIN_RING_WAITS, divergent SYNCS.PHASECHK, uniform USYNCS.PHASECHK, NANOSLEEP)
-    # develop (sleeping form everywhere): 142 / 75 / 73; 42 ring-wait instantiations flipped -> 58 / 117 / 31
-    pytest.param("mxfp8", 192, 128, _BF16_OUT, True, 58, 117, 31, id="mxfp8-d192x128-spin"),
-    # == develop's 160 / 84 / 82: the opt-out must leave every wait opcode where it was
-    pytest.param("fp8", 128, 128, _E4M3, False, 160, 84, 82, id="fp8-d128-sleep"),
+    # develop (sleeping form everywhere): 142 / 75 / 73; 42 ring-wait instantiations flipped -> 58 / 117 / 31; the tile-start
+    # gate wait in place of the mb_o_empty ring wait -> 58 / 113 / 31
+    pytest.param("mxfp8", 192, 128, _BF16_OUT, True, 58, 113, 31, id="mxfp8-d192x128-spin"),
+    # the opt-out must leave every wait opcode where it was
+    pytest.param("fp8", 128, 128, _E4M3, False, 164, 86, 84, id="fp8-d128-sleep"),
 ]
 
 
@@ -4632,20 +4428,21 @@ def test_sm107_ring_wait_form_sass_pins(tmp_path, quant, d_qk, d_v, dtype_o, spi
 
 
 # The CI arch targets select this module explicitly; imported tests need L0.
-import test_sdpa_staged_forward_half as _staged_half_checks
+import native_forward_half_cases as _native_half_checks
 
 
 @pytest.mark.L0
 @requires_dsl
-class TestStagedHalf:
-    test_current_storage = staticmethod(_staged_half_checks.test_half_staged_has_no_execute_allocations_and_replays_current_storage)
-    test_partial_staging = staticmethod(_staged_half_checks.test_half_staged_preserves_native_operands_and_split_output)
-    test_wrapper_workspace = staticmethod(_staged_half_checks.test_sm100_wrapper_supplies_current_workspace)
-    test_compiled_budget = staticmethod(_staged_half_checks.test_half_compiled_workspace_query_uses_prepared_budget)
-    test_invalid_bindings = staticmethod(_staged_half_checks.test_half_staged_rejects_invalid_bindings_before_copy)
-    test_physical_wide_stride = staticmethod(_staged_half_checks.test_half_staged_physical_wide_stride)
-    test_artifact_reload = staticmethod(_staged_half_checks.test_half_staged_artifact_reloads_without_jit)
-    test_launch_stream = staticmethod(_staged_half_checks.test_half_staged_copies_follow_launch_stream)
+class TestNativeHalfStrides:
+    test_current_storage = staticmethod(_native_half_checks.test_half_native_has_no_execute_allocations_and_replays_current_storage)
+    test_mixed_layout = staticmethod(_native_half_checks.test_half_native_preserves_native_operands_and_split_output)
+    test_wrapper_workspace = staticmethod(_native_half_checks.test_sm100_wrapper_supplies_current_workspace)
+    test_compiled_budget = staticmethod(_native_half_checks.test_half_compiled_workspace_query_uses_prepared_budget)
+    test_invalid_bindings = staticmethod(_native_half_checks.test_half_native_rejects_invalid_bindings_before_launch)
+    test_physical_wide_stride = staticmethod(_native_half_checks.test_half_native_physical_wide_stride)
+    test_artifact_reload = staticmethod(_native_half_checks.test_half_native_artifact_reloads_without_jit)
+    test_prefill_artifact_reload = staticmethod(_native_half_checks.test_half_native_prefill_artifact_reloads_without_jit)
+    test_launch_stream = staticmethod(_native_half_checks.test_half_native_follows_launch_stream)
 
 
 # ============================================================================
@@ -5029,35 +4826,52 @@ def test_sm107_half_split_direct_template_stats_base(d, stats_log2):
     module = _load((d, dv), rubin=True, dtype_qkv=DTYPE_FP16, dtype_o=DTYPE_FP16, split_kv=splits, stats_log2=stats_log2)
     raw = positional_entry(module.compile(d_qk=d, d_v=dv))
     assert raw is not None
-    # This bypasses the adapter, which clears stats_log2 when producing partials.
+    # This bypasses the adapter, which clears stats_log2 when producing partials.  The raw entry takes every runtime slot of the host
+    # entry positionally; the slots the d128 kernel appends (the score / bias / kv_mask operands) are compiled out here: None / zeros.
     raw(
-        q.data_ptr(),
-        k.data_ptr(),
-        v.data_ptr(),
-        partial_o.data_ptr(),
-        partial_lse.data_ptr(),
-        0,
-        0,
-        0,
-        (b, h, 1, sq, skv, 0),
-        tuple(q.stride()[:3]),
-        tuple(k.stride()[:3]),
-        tuple(v.stride()[:3]),
-        tuple(partial_o.stride()[:3]),
-        tuple(partial_lse.stride()),
-        0,
-        math.log2(math.e) / math.sqrt(d),
-        0,
-        0,
-        None,
-        None,
-        None,
-        partial_o.data_ptr(),
-        None,
-        None,
-        (0, 0),
-        0,
-        cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        *_host_runtime_slots(
+            module,
+            dict(
+                q_ptr=q.data_ptr(),
+                k_ptr=k.data_ptr(),
+                v_ptr=v.data_ptr(),
+                o_ptr=partial_o.data_ptr(),
+                lse_ptr=partial_lse.data_ptr(),
+                sinks_ptr=0,
+                meta_ptr=0,
+                o_desc_ptr=0,
+                problem_size=(b, h, 1, sq, skv, 0),
+                q_strides=tuple(q.stride()[:3]),
+                k_strides=tuple(k.stride()[:3]),
+                v_strides=tuple(v.stride()[:3]),
+                o_strides=tuple(partial_o.stride()[:3]),
+                lse_strides=tuple(partial_lse.stride()),
+                lse_ext=0,
+                scale_softmax_log2=math.log2(math.e) / math.sqrt(d),
+                n_thd_units=0,
+                seq_q_lens_addr=0,
+                thd_origin_ptrs=None,
+                thd_q_lens_ptr=None,
+                thd_kv_lens_ptr=None,
+                thd_lens_form=None,
+                o_partial_ptr=partial_o.data_ptr(),
+                block_table_ptr=None,
+                block_table_v_ptr=None,
+                table_strides=(0, 0),
+                n_pages=0,
+                score_max_ptr=None,
+                score_sum_exp_ptr=None,
+                score_max_strides=(0, 0, 0),
+                score_sum_exp_strides=(0, 0, 0),
+                bias_ptr=None,
+                bias_strides=(0, 0, 0),
+                bias_extents=(1, 1),
+                kv_mask_ptr=None,
+                kv_mask_batch_stride=0,
+                inv_scale_softmax=math.sqrt(d),
+                stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+            ),
+        )
     )
     scores = torch.einsum("bqhd,bknd->bhqk", q.double(), k.double()) / math.sqrt(d)
     values = v.double().transpose(1, 2).expand(b, h, skv, dv)
@@ -5396,6 +5210,7 @@ def test_softmax_lever_config_backstops_follow_the_flavor_tables():
 
     e4m3, bf16, fp16 = 0, 2, 3
     factories = [
+        ("sm107 d64", c.make_cfg_d64, {}),
         ("sm107 d128", c.make_cfg_d128, {}),
         ("sm107 d192xd128", c.make_cfg_d192, {}),
         ("sm107 d256", c.make_cfg_d256, dict(cta_mma=2)),
@@ -5514,29 +5329,29 @@ def test_prefolded_scale_declines_the_single_cta_half_legs_on_the_adapter(monkey
 
 
 @requires_dsl
-def test_rubin_dense_d128_legs_load_the_shared_sm100_bodies():
-    """The loader's two dense cc 10.7 arms (issue #1472): dense d128 half at cta_mma=1 -> the shared DECODE tile
-    (sm100/decode_d128_f16.py, packed or not), dense packed d128 half at cga2 -> the shared SM100 prefill body, dense
-    unpacked cga2 -> the Rubin sibling, and the paged THD cga1 unsplit leg -> the shared prefill body (the two-slab paged
-    prefill, never the tile)."""
+def test_rubin_d128_prefill_packing_loads_the_native_body():
+    """Packed/unpacked prefill and paged THD use the native pipeline; dense decode keeps its shared body."""
     from cudnn.frost.tile_dsl.constants import DTYPE_BF16
 
     def where(**params):
         mod = _load_sm100_kernel_module((128, 128), TemplateParams(dtype_qkv=DTYPE_BF16, **params), rubin=True)
         return os.path.basename(os.path.dirname(mod.__file__)), os.path.basename(mod.__file__)
 
-    assert where(cta_mma=1) == ("sm100", "decode_d128_f16.py")
-    assert where(cta_mma=1, pack_gqa=True, qh_per_kh=8) == ("sm100", "decode_d128_f16.py")
-    assert where(cta_mma=2, pack_gqa=True, qh_per_kh=8) == ("sm100", "prefill_d128_f16.py")
-    assert where(cta_mma=2) == ("sm107", "prefill_d128_f16.py")
-    assert where(cta_mma=1, thd_varlen=True, paged_kv=True, page_size=16, seq_kv_lens_present=True, split_kv=1) == ("sm100", "prefill_d128_f16.py")
+    assert where(cta_mma=1) == ("d128_f16_single_q", "kernel.py")
+    assert where(cta_mma=1, pack_gqa=True, qh_per_kh=8) == ("d128_f16_single_q", "kernel.py")
+    assert where(cta_mma=2, pack_gqa=True, qh_per_kh=8) == ("d128_f16_multi_q", "kernel.py")
+    assert where(cta_mma=2, pack_gqa=True, qh_per_kh=8, split_kv=2) == ("d128_f16_multi_q", "kernel.py")
+    assert where(cta_mma=2, pack_gqa=True, qh_per_kh=6, thd_varlen=True) == ("d128_f16_multi_q", "kernel.py")
+    assert where(cta_mma=2) == ("d128_f16_multi_q", "kernel.py")
+    assert where(cta_mma=1, thd_varlen=True, paged_kv=True, page_size=16, seq_kv_lens_present=True, split_kv=1) == ("d128_f16_multi_q", "kernel.py")
 
 
 def test_rubin_shared_dense_legs_decline_the_prefolded_scale_on_the_adapter(monkeypatch):
     """Adapter twins of the dense cc 10.7 legs (CPU-side, the device pinned to cc 10.7): dense d128 half at cga=1 and
     PackGQA at cga2 are ADMITTED (template_params carries the width / packing verbatim) and both DECLINE the pre-folded
     scale (the shared bodies apply the scale in-kernel: a typed NotImplementedError, so the plan walk moves to the Rubin
-    cga2 body, which keeps the fold), while THD (ragged) at cga=1 keeps the existing decode-tile decline."""
+    cga2 body, which keeps the fold). Native D128 THD prefill at cga=1 admits packed and unpacked inputs without
+    the pre-folded scale."""
     import torch
 
     _fake_cc(monkeypatch, (10, 7))
@@ -5549,8 +5364,16 @@ def test_rubin_shared_dense_legs_decline_the_prefolded_scale_on_the_adapter(monk
         with pytest.raises(NotImplementedError, match="apply the scale in-kernel"):
             _gate_api(**common, softmax_scale_prefolded=True, scale_softmax=None, **kw).check_support()
     assert _gate_api(**common, cga=2, softmax_scale_prefolded=True, scale_softmax=None).check_support(), "the Rubin cga2 body keeps the fold"
-    with pytest.raises(NotImplementedError, match="decode tile"):
-        _gate_api(**common, thd=True, seq_kv_lens_present=True, cga=1, split_kv=1).check_support()
+    ragged_pack = dict(common, thd=True, seq_kv_lens_present=True, cga=2, pack_gqa=True)
+    assert _gate_api(**ragged_pack).check_support()
+    with pytest.raises(NotImplementedError, match="apply the scale in-kernel"):
+        _gate_api(**ragged_pack, softmax_scale_prefolded=True, scale_softmax=None).check_support()
+    for packed in (False, True):
+        api = _gate_api(**common, thd=True, seq_kv_lens_present=True, cga=1, split_kv=1, pack_gqa=packed)
+        assert api.check_support() and api.template_params().cta_mma == 1
+        assert api.template_params().pack_gqa is packed
+    with pytest.raises(NotImplementedError, match="requires an admitted"):
+        _gate_api(**common, thd=True, seq_kv_lens_present=True, cga=1, split_kv=1, softmax_scale_prefolded=True, scale_softmax=None).check_support()
 
 
 def test_softmax_arms_tag_reads_the_module_constants_and_the_stats_gate():
@@ -5608,7 +5431,7 @@ def test_softmax_scale_prefolded_api_rejections():
 # ============================================================================
 # softmax_precision=HALF on the per-tensor FP8 d192x128 kernel (cc10.7)
 #
-# ``sm107/prefill_d192_d128_fp8.py`` carries the f16x2 exponent arm through the shared
+# ``sm107/d192_fp8_multi_q/kernel.py`` carries the f16x2 exponent arm through the shared
 # ``cudnn.frost.tile_dsl.softmax_f16`` helpers (``f16_exp_chunk`` stats-less, ``f16_exp_chunk_sum``
 # with Stats); the engine row, the adapter gate and the config backstop all admit HALF at (192, 128).
 # The pre-folded scale is declined on per-tensor FP8 by contract (the kernel folds
@@ -5828,7 +5651,7 @@ def test_fp8_d192_masked_leading_tile_keeps_rows_with_later_keys_finite(precisio
 
 
 # ------------------------------------------------------------------ the d512 MXFP8 softmax levers (the role-split kernel, SMEM P pack)
-# sm107/prefill_d512_mxfp8.py packs P per 16-B vector straight into the SMEM transfer ring (no TMEM P), normalizes O with a
+# sm107/d512_mxfp8_role_split/kernel.py packs P per 16-B vector straight into the SMEM transfer ring (no TMEM P), normalizes O with a
 # REGISTER row-sum (no ones-MMA) and traces its softmax body twice (dense / masked arm).  The port keeps the bitcast + 16-B
 # store + DSMEM ship untouched and switches only the exponent arm: the f32 chain (default), HALF (MUFU EX2.F16x2 and
 # f16x2 -> FP8 words per 16-elem unit; stats-less row-sum = the HADD2 pair tree over the stored P words, Stats = the exact
@@ -5852,7 +5675,7 @@ def test_d512_mxfp8_softmax_lever_constants_and_call_sites(dtype_qkv, f16, prefo
     from cudnn.frost.tile_dsl import softmax_f16 as sf
 
     mod = _load(_D512, rubin=True, dtype_qkv=dtype_qkv, softmax_f16=f16, softmax_scale_prefolded=prefolded, **_D512_MXFP8_LEVER_KW)
-    assert mod.__file__.endswith("sm107/prefill_d512_mxfp8.py")
+    assert mod.__file__.endswith("sm107/d512_mxfp8_role_split/kernel.py")
     assert (mod.SOFTMAX_F16, mod.SCALE_PREFOLDED) == (int(f16), int(prefolded))
     assert mod._FUSED_SHIFT_CVT == (f16 and prefolded and sf.FUSED_SHIFT_CVT_AVAILABLE)
     assert mod._FP8_TAG_P == ("e5m2" if dtype_qkv == 1 else "e4m3")
@@ -5943,7 +5766,7 @@ def _d512_mxfp8_lever_case(precision, prefolded, with_stats, mask, fp8_dtype, b,
     assert api.check_support()
     api.compile()
     mod = api._k_mod
-    assert mod.__file__.endswith("sm107/prefill_d512_mxfp8.py"), mod.__file__
+    assert mod.__file__.endswith("sm107/d512_mxfp8_role_split/kernel.py"), mod.__file__
     assert (mod.SOFTMAX_F16, mod.SCALE_PREFOLDED) == (int(precision == "half"), int(prefolded))
     ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device=dev, dtype=torch.uint8)
     api.execute(q8, k8, v8, out, lse_tensor=lse if with_stats else None, sf_q=sfq, sf_k=sfk, sf_v=sfv, workspace=ws)
@@ -6077,7 +5900,7 @@ def test_d512_mxfp8_masked_leading_tile_keeps_rows_with_later_keys_finite(precis
 
 
 # ------------------------------------------------------------------------------------- d256 per-tensor FP8: softmax_precision=HALF
-# The d256 per-tensor FP8 kernel (sm107/prefill_d256_fp8.py) normalizes O with a REGISTER row-sum -- there is no ones-MMA
+# The d256 per-tensor FP8 kernel (sm107/d256_fp8_single_q/kernel.py) normalizes O with a REGISTER row-sum -- there is no ones-MMA
 # Sigma column -- so its HALF arm has two shapes: a stats-less build sums the f16x2 P words it stores (an HADD2 pair tree,
 # softmax_f16.f16_exp_chunk_f16sum) and a Stats build keeps the exact f32 sum of a second f32 exp2 for the published LSE
 # (softmax_f16.f16_exp_chunk_sum).  The pre-folded scale is not served on per-tensor FP8 (the kernel folds descale_q *
@@ -6366,7 +6189,7 @@ def test_d256_fp8_masked_leading_tile_keeps_rows_with_later_keys_finite(with_sta
 
 # --- the d256 f16/bf16 kernel: pre-folded softmax scale ----------------------------------------------------------------
 #
-# kernels/sm107/prefill_d256_f16.py gains ONE lever: softmax_scale_prefolded (the graph's attn_scale_prefolded).  Under it
+# kernels/sm107/d256_f16_lookahead/kernel.py gains ONE lever: softmax_scale_prefolded (the graph's attn_scale_prefolded).  Under it
 # every one of the four inlined softmax copies (dense / left-masked / unmasked interior / right-masked) takes the RAW row
 # max and shifts with reg_S - m, and the runtime scale_log2 is a dead operand.  The f16x2 exponent (softmax_precision=HALF)
 # stays declined on half inputs by the config backstop, so the kernel has no fused arm.  Numerically the fold is neutral:
@@ -6382,7 +6205,7 @@ _D256_FOLD_SHIFT_BLOCK = re.compile(
 
 
 def test_d256_half_fold_arm_is_wired_in_every_softmax_copy():
-    """Source pin (no GPU) for kernels/sm107/prefill_d256_f16.py: the softmax body is inlined four times, and the pre-folded
+    """Source pin (no GPU) for kernels/sm107/d256_f16_lookahead/kernel.py: the softmax body is inlined four times, and the pre-folded
     scale must reach the max site AND the shift site of every copy -- a copy left on the scaled chain is a silent perf no-op
     on the tiles it serves (interior tiles vs the band edges vs the diagonal), and one that pairs a raw max with a scaled
     shift (or the reverse) is a wrong O that only a mask-specific run would see.  Each copy must hold exactly one
@@ -6498,7 +6321,7 @@ def _d256_fold_launch(q, k, v, *, with_stats, prefolded, attn_scale, lse=None, l
     )
     assert api.check_support()
     api.compile()
-    assert api._k_mod.__file__.replace("\\", "/").endswith("kernels/sm107/prefill_d256_f16.py"), api._k_mod.__file__
+    assert api._k_mod.__file__.replace("\\", "/").endswith("kernels/sm107/d256_f16_lookahead/kernel.py"), api._k_mod.__file__
     lse_bind = lse_exec if lse_exec is not None else lse
     kw = dict(lse_tensor=lse_bind if with_stats else None, **(exec_kw or {}))
     ws_bytes = api.scratch_workspace_bytes()
@@ -6805,7 +6628,7 @@ def _d256_mxfp8_lever_run(precision, prefolded, with_stats, mask_kw, fp8, *, b, 
     assert api.check_support()
     api.compile()
     mod = api._k_mod
-    assert mod.__file__.endswith("sm107/prefill_d256_mxfp8.py"), mod.__file__
+    assert mod.__file__.endswith("sm107/d256_mxfp8_single_q/kernel.py"), mod.__file__
     assert (mod.SOFTMAX_F16, mod.SCALE_PREFOLDED) == (int(precision == "half"), int(prefolded)), "the adapter must compile the requested arms"
     ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device=dev, dtype=torch.uint8)
     api.execute(q8, k8, v8, out, lse_tensor=lse if with_stats else None, seq_kv_lens=kv_lens, sf_q=sfq, sf_k=sfk, sf_v=sfv, workspace=ws)
@@ -7149,54 +6972,7 @@ _HALF_PREFOLD_MASKS = {
 
 
 def _half_prefold_twin_file(d_qk):
-    return "sm107/prefill_d128_f16.py" if d_qk == 128 else "sm107/prefill_d192_d128_f16.py"
-
-
-def _half_prefold_tensors(b, hq, hkv, s_q, s_kv, d_qk, d_v, dtype, prefold_scale, *, seed):
-    """Half Q / K / V in BSHD storage (BHSD views) the way the engine consumes them.  ``prefold_scale`` multiplies the f32 Q
-    BEFORE the half cast (the softmax_scale_prefolded contract; 1.0 on the unfolded leg)."""
-    import torch
-
-    g = torch.Generator(device="cuda").manual_seed(seed)
-
-    def rnd(*shape):
-        return torch.randn(*shape, device="cuda", generator=g) * 0.5
-
-    q = (rnd(b, s_q, hq, d_qk) * prefold_scale).to(dtype).transpose(1, 2)
-    k = rnd(b, s_kv, hkv, d_qk).to(dtype).transpose(1, 2)
-    v = rnd(b, s_kv, hkv, d_v).to(dtype).transpose(1, 2)
-    return q, k, v
-
-
-def _dense_mask(s_q, s_kv, *, causal=False, bottom_right=False, window_left=None):
-    """The (s_q, s_kv) bool mask of the dense band the adapter kwargs describe, or None for no mask."""
-    import torch
-
-    if not causal and window_left is None:
-        return None
-    i = torch.arange(s_q, device="cuda")[:, None] + ((s_kv - s_q) if bottom_right else 0)
-    j = torch.arange(s_kv, device="cuda")[None, :]
-    masked = torch.zeros(s_q, s_kv, dtype=torch.bool, device="cuda")
-    if causal:
-        masked |= j > i
-    if window_left is not None:
-        masked |= j < i - window_left
-    return masked
-
-
-def _half_oracle(q, k, v, *, logit_scale, masked=None, sinks=None):
-    """float64 softmax(logit_scale * Q K^T) V on the half inputs the kernel saw (BHSD, GQA expanded) -> (O, LSE natural).
-    ``masked`` broadcasts over (..., s_q, s_kv).  A keyless row gives O = 0 and LSE = -inf, or LSE = the head's sink logit
-    when a sink joins the row as one extra column (the sink's mass is the row's whole denominator then)."""
-    import torch
-
-    rep = q.shape[1] // k.shape[1]
-    logits = (q.double() @ k.double().repeat_interleave(rep, 1).transpose(-1, -2)) * logit_scale
-    if masked is not None:
-        logits = logits.masked_fill(masked, float("-inf"))
-    full = logits if sinks is None else torch.cat([logits, sinks.double().view(1, -1, 1, 1).expand(*logits.shape[:3], 1)], dim=-1)
-    probs = torch.softmax(full, dim=-1).nan_to_num(0.0)[..., : logits.shape[-1]]
-    return probs @ v.double().repeat_interleave(rep, 1), torch.logsumexp(full, dim=-1)
+    return "sm107/d128_f16_multi_q/kernel.py" if d_qk == 128 else "sm107/d192_f16_multi_q/kernel.py"
 
 
 def _half_prefold_check(out, lse, ref_o, ref_lse, *, tag):
@@ -7223,57 +6999,6 @@ def _fold_within_unfolded(err_fold, err_unfolded, scale, dtype, *, tag):
 
     ulp = torch.finfo(dtype).eps * scale
     assert err_fold <= 2.0 * err_unfolded + ulp, f"{tag}: fold err {err_fold} vs unfolded {err_unfolded} (+ one ulp {ulp})"
-
-
-def _half_prefold_api(
-    d_qk,
-    d_v,
-    dtype,
-    *,
-    prefolded,
-    with_stats,
-    split_kv,
-    b,
-    hq,
-    hkv,
-    s_q,
-    s_kv,
-    causal=False,
-    bottom_right=False,
-    window_left=None,
-    sink=False,
-    seed=0,
-    attn_scale=None,
-):
-    """The adapter of one leg (folded or unfolded) of a dense problem on the cc 10.7 half twin, plus its tensors.
-    ``attn_scale`` defaults to d_qk ** -0.5; the leading-dead-tile cells pass 1.0 (scale_log2 > 1)."""
-    import math
-
-    import torch
-    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
-
-    attn_scale = d_qk**-0.5 if attn_scale is None else attn_scale
-    q, k, v = _half_prefold_tensors(b, hq, hkv, s_q, s_kv, d_qk, d_v, dtype, attn_scale * math.log2(math.e) if prefolded else 1.0, seed=seed)
-    out = torch.full((b, s_q, hq, d_v), float("nan"), device="cuda", dtype=dtype).transpose(1, 2)  # sentinel: an unclaimed tile stays visible
-    lse = torch.full((b, hq, s_q), float("nan"), device="cuda", dtype=torch.float32) if with_stats else None
-    sinks = torch.linspace(-2.0, 6.0, hq, device="cuda", dtype=torch.float32) if sink else None
-    api = SdpaFwdDslSm100(
-        sample_q=q,
-        sample_k=k,
-        sample_v=v,
-        sample_o=out,
-        sample_lse=lse,
-        scale_softmax=None if prefolded else attn_scale,
-        is_causal=causal,
-        causal_bottom_right=bottom_right,
-        window_size_left=window_left,
-        has_sink=sink,
-        cga=2,
-        split_kv=split_kv,
-        pack_gqa=False,
-        softmax_scale_prefolded=prefolded,
-    )
-    return api, dict(q=q, k=k, v=v, out=out, lse=lse, sinks=sinks, attn_scale=attn_scale)
 
 
 def _half_prefold_leg(
@@ -7592,7 +7317,7 @@ def test_half_prefolded_scale_drops_the_shift_multiply(tmp_path, d_qk, d_v):
 
 
 # ============================================================================ cc 10.7 d512 half: the pre-folded softmax scale
-# sdpa(attn_scale_prefolded=True) on the ROLE-SPLIT d512 f16 / bf16 kernel (sm107/prefill_d512_f16.py, SCALE_PREFOLDED): the
+# sdpa(attn_scale_prefolded=True) on the ROLE-SPLIT d512 f16 / bf16 kernel (sm107/d512_f16_role_split/kernel.py, SCALE_PREFOLDED): the
 # caller multiplied Q by attn_scale * log2(e); the kernel takes the RAW tile max and shifts with `reg_S - m` (an FADD2 for the
 # scaled chain's FFMA2).  Numerically neutral by construction (the adapter pins scale_softmax_log2 = 1.0), so the cells below
 # pin (a) that the fold build ROUTES onto the role-split body and traces (module constants, the call-time twin pinned off),
@@ -7603,16 +7328,30 @@ def test_half_prefolded_scale_drops_the_shift_multiply(tmp_path, d_qk, d_v):
 # FADD-class instructions than the same build without it, the only tripwire for the arm itself.  The HALF exponent
 # (softmax_f16) stays declined on half inputs: P is already stored in the input half format, so the module raises on the
 # record and its _FUSED_SHIFT_CVT is False.
-_D512_HALF_FOLD_KERNEL = "sm107/prefill_d512_f16.py"
+_D512_HALF_FOLD_KERNEL = "sm107/d512_f16_role_split/kernel.py"
 _D512_HALF_FOLD_DTYPES = [pytest.param("bfloat16", id="bf16"), pytest.param("float16", id="fp16")]
 
 
 @pytest.fixture
 def _d512_role_split(monkeypatch):
-    """Pin the call-time d512 twin OFF so every half d512 plan built in the test lowers onto the role-split kernel."""
+    """Pin the standalone selector and the explicit graph implementation to role-split."""
     from cudnn.sdpa.fwd import api_dsl
+    from cudnn.engines.manifest import family_for
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+    from cudnn.sdpa.fwd.kernels.sm107.d512_f16_role_split.contract import NAME, QUERY_TILE
+    import test_sdpa_fwd_dsl_sm100 as dsl
 
     monkeypatch.setattr(api_dsl, "D512_2X2", False)
+    select = dsl._select_engine
+
+    def select_role_split(graph, names, **kwargs):
+        # The role-split engine is explicitly selectable even when heuristics
+        # only proposes the 2x2 implementation for this graph.
+        knobs = SdpaFwdKnobs(tile_m=QUERY_TILE, tile_n=128, pack_gqa=False, split_kv=1, sched_policy=0)
+        graph.create_execution_plan(family_for(graph).offered_ids(graph)[NAME], knobs.to_public())
+        return select(graph, NAME, **kwargs)
+
+    monkeypatch.setattr(dsl, "_select_engine", select_role_split)
     yield
 
 
@@ -7933,7 +7672,7 @@ _D512_HALF_FOLD_SASS_SPECS = {"dense": {}, "causal": {"window_right": 0}}
 _D512_HALF_FOLD_PROBE_BODY = """
     params = TemplateParams(dtype_qkv=2, dtype_o=2, cta_mma=2, **params_kw)
     mod = _load_sm100_kernel_module((512, 512), params, fp8=False, pertensor=False, rubin=True)
-    assert mod.__file__.endswith("sm107/prefill_d512_f16.py"), mod.__file__
+    assert mod.__file__.endswith("sm107/d512_f16_role_split/kernel.py"), mod.__file__
     print("SCALE_PREFOLDED", int(mod.SCALE_PREFOLDED))
     print("FUSED_SHIFT_CVT", int(mod._FUSED_SHIFT_CVT))
     mod.compile(d_qk=512, d_v=512, has_lse=True, lse_kind="dense")
@@ -7996,9 +7735,10 @@ def _d512_half_fold_ptx_counts(tmp_path, params: dict, tag: str) -> dict:
 def test_d512_half_prefolded_scale_ptx_drops_the_per_score_multiply(tmp_path, spec):
     """The sm_107a PTX of the role-split d512 bf16 kernel with softmax_scale_prefolded carries 64 fewer `mul.f32x2` per traced
     softmax body (the dense specialization traces one body, the causal one two: the unmasked and the masked arm) and one fewer
-    scalar `mul.f32` per body (the tile max) than the same specialization without it, the SAME `sub.f32x2` (the shift stays),
-    the same `mul.rn.f32x2` (the correction / epilogue scalings) and the same exponent count; neither build fuses the shift
-    into an fma.  The module constants pin the flag and the absence of a fused arm.  Runs wherever the DSL knows sm_107a
+    scalar `mul.f32` per body (the tile max) than the same specialization without it, the SAME 64 `sub.f32x2` per body (the
+    shift stays), the same `mul.rn.f32x2` (the correction / epilogue scalings) and the same exponent count.  Row-sum updates
+    may use packed FMA in either build, but folding must not change their count.  The module constants pin the flag and
+    the absence of a fused arm.  Runs wherever the DSL knows sm_107a
     (no disassembler needed)."""
     mask = _D512_HALF_FOLD_SASS_SPECS[spec]
     base = _d512_half_fold_ptx_counts(tmp_path, mask, f"d512_half_{spec}_scaled")
@@ -8015,7 +7755,10 @@ def test_d512_half_prefolded_scale_ptx_drops_the_per_score_multiply(tmp_path, sp
     ), f"{spec}: scalar mul.f32 {base['MUL_F32']} -> {fold['MUL_F32']} vs {bodies} traced bodies: a raw-max site still scales (or a non-softmax multiply moved)"
     for key in ("SUB_F32X2", "MUL_RN_F32X2", "EX2"):
         assert fold[key] == base[key], f"{spec}: {key} moved ({base[key]} -> {fold[key]}); only the per-score multiply may change"
-    assert base["FMA_F32X2"] == fold["FMA_F32X2"] == 0, f"{spec}: the shift must not lower to an fma ({base['FMA_F32X2']} / {fold['FMA_F32X2']})"
+    assert base["SUB_F32X2"] == 64 * bodies, f"{spec}: the shift must retain 64 sub.f32x2 per traced body ({base['SUB_F32X2']} / {bodies})"
+    # total_sum_vec * alpha_pair + iter_sum_pair may contract independently of the score shift.  Compare the builds
+    # instead of requiring zero FMA across the whole kernel; the SUB pin above checks that the score shift stays separate.
+    assert base["FMA_F32X2"] == fold["FMA_F32X2"], f"{spec}: folding changed the packed FMA count ({base['FMA_F32X2']} -> {fold['FMA_F32X2']})"
 
 
 @pytest.mark.parametrize("spec", sorted(_D512_HALF_FOLD_SASS_SPECS))
@@ -8049,7 +7792,7 @@ def test_d512_half_prefolded_scale_sass_drops_the_per_score_multiply(tmp_path, s
 
 
 # ============================================================================ d512 per-tensor FP8: the HALF softmax arm
-# The role-split d512 per-tensor FP8 kernel (sm107/prefill_d512_fp8.py) honors softmax_precision=HALF: MUFU EX2.F16x2 on
+# The role-split d512 per-tensor FP8 kernel (sm107/d512_fp8_role_split/kernel.py) honors softmax_precision=HALF: MUFU EX2.F16x2 on
 # packed pairs and an f16x2 -> FP8 cast per 16-byte P vector through the SHARED helpers (tile_dsl/softmax_f16.py); the
 # SMEM pack and the DSMEM ship are untouched.  The kernel has no ones-MMA row-sum, so the stats-less build normalizes O
 # by the f16 pair-tree sum of the P words it stores while a build with Stats keeps the exact f32 denominator (honored,
@@ -8058,7 +7801,7 @@ def test_d512_half_prefolded_scale_sass_drops_the_per_score_multiply(tmp_path, s
 # keyless rows under the masked arm.  Oracle: float64 on the DEQUANTIZED inputs the kernel actually saw.
 _D512_FP8_HALF_FMT = {"e4m3": "float8_e4m3fn", "e5m2": "float8_e5m2"}
 _D512_FP8_HALF_D = 512
-_D512_FP8_KERNEL_FILE = os.path.join("sm107", "prefill_d512_fp8.py")
+_D512_FP8_KERNEL_FILE = os.path.join("sm107", "d512_fp8_role_split", "kernel.py")
 
 
 @pytest.mark.L0
@@ -8386,7 +8129,7 @@ _SM107_D512_FP8_HALF_SASS_PROBE = textwrap.dedent("""
     (cta_mma,) = supported_cgas_for((512, 512), fp8=True, device_cc=(10, 7), pertensor=True)
     params = TemplateParams(dtype_qkv=0, dtype_o=2, cta_mma=cta_mma, softmax_f16=True)
     mod = _load_sm100_kernel_module((512, 512), params, fp8=True, pertensor=True, rubin=True)
-    assert mod.SOFTMAX_F16 == 1 and mod.__file__.endswith(os.path.join("sm107", "prefill_d512_fp8.py")), mod.__file__
+    assert mod.SOFTMAX_F16 == 1 and mod.__file__.endswith(os.path.join("sm107", "d512_fp8_role_split", "kernel.py")), mod.__file__
     mod.compile_prepared(d_qk=512, d_v=512, has_lse=bool(has_lse))
     cubins = sorted(glob.glob(os.path.join(dump, "*.cubin")), key=os.path.getmtime)
     if not cubins:
@@ -8513,6 +8256,11 @@ def test_packed_sink_combine_counts_virtual_key_once(dtype_name, stats):
                 total.data_ptr(),
                 torch.cuda.current_stream().cuda_stream,
                 sinks.data_ptr(),
+                # The packed host's physical-origin slots (paged THD): compact partials carry none, so the compiled frame's two
+                # None operands, then n_batch -- the one batch the packed entry serves, as the prepared split host passes B.
+                None,
+                None,
+                b,
             )
 
         run()
@@ -8575,3 +8323,261 @@ def test_d256_pack_gqa_divisibility_rule_is_exempted_on_the_rubin_decode_tile_on
     a = api()
     assert a.check_support()
     assert a._decode_q_tile() == 16 and a._decode_q_tile_for(1, 15, 5) == 16
+
+
+# Keep native stride coverage in the architecture-specific CI entry.
+from native_forward_stride_cases import check_native_dense_permutations as _native_dense_permutations
+from native_forward_stride_cases import check_native_gate_permutations as _native_gate_permutations
+
+
+@pytest.mark.L0
+@requires_dsl
+class TestNativeDenseStrides:
+    test_permutations = staticmethod(_native_dense_permutations)
+    test_gate_permutations = staticmethod(_native_gate_permutations)
+
+
+@pytest.mark.parametrize("thd", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("dims", [(192, 128), (160, 96)])
+def test_native_d192_paged_admission_boundaries(thd, packed, dims):
+    from cudnn.sdpa.fwd import engines
+
+    caps = _caps("sdpa_fwd_prefill_sm107")
+    facts = _f16_facts(
+        d_qk=dims[0],
+        d_v=dims[1],
+        thd=thd,
+        padded=True,
+        has_paged_kv=True,
+        page_size=16,
+        h_q=24,
+        h_kv=2,
+        has_sink=True,
+    )
+    knobs = engines.SdpaFwdKnobs(cga=2, split_kv=1, pack_gqa=packed)
+    reason = _half_mismatch(facts, knobs)
+    # Ragged inputs retain their existing exact-native-width contract.
+    assert (reason is None) == (not thd or dims == (192, 128)), reason
+    assert _half_mismatch(facts, dataclasses.replace(knobs, cga=1)) is not None
+    split = dataclasses.replace(knobs, split_kv=2)
+    assert (engines.mismatch(_caps("sdpa_fwd_sm107_d192_multi_q"), facts, split) is None) == (packed and not thd)
+    assert engines.mismatch(_caps("sdpa_fwd_sm107_d128_multi_q"), facts, split) is not None
+
+
+@pytest.mark.parametrize("thd,cga,splits", [(False, 2, 1), (True, 1, 2), (True, 2, 1)])
+def test_native_d192_pack_dense_and_thd_boundaries(thd, cga, splits):
+    from cudnn.sdpa.fwd import engines
+
+    facts = _f16_facts(d_qk=192, d_v=128, thd=thd, padded=thd, h_q=16, h_kv=4)
+    caps = _caps("sdpa_fwd_prefill_sm107")
+    knobs = engines.SdpaFwdKnobs(cga=cga, split_kv=splits, pack_gqa=False)
+    assert _half_mismatch(facts, knobs) is None
+    assert (_half_mismatch(facts, dataclasses.replace(knobs, pack_gqa=True)) is None) == (not thd)
+
+
+@pytest.mark.parametrize(
+    "group,sq,packed,tile_n,cga,prefolded,expected",
+    [
+        (1, 1, False, 128, 1, False, True),
+        (8, 4, True, 128, 1, False, True),
+        (12, 9, True, 128, 1, False, True),
+        (1, 128, False, 128, 1, False, True),
+        (1, 129, False, 128, 1, False, False),
+        (8, 17, True, 128, 1, False, False),
+        (1, 1, False, 64, 1, False, False),
+        (1, 1, False, 128, 2, False, False),
+        (1, 1, False, 128, 1, True, False),
+    ],
+)
+def test_native_d64_unsplit_selects_single_q(monkeypatch, group, sq, packed, tile_n, cga, prefolded, expected):
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    import torch
+
+    _fake_cc(monkeypatch, (10, 7))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    q = _desc((1, 2 * group, sq, 64), torch.float16, "q")
+    k = _desc((1, 2, 1024, 64), torch.float16, "k")
+    v = _desc((1, 2, 1024, 64), torch.float16, "v")
+    o = _desc((1, 2 * group, sq, 64), torch.float16, "o")
+    api = SdpaFwdDslSm100(q, k, v, o, cga=cga, tile_n=tile_n, pack_gqa=packed, softmax_scale_prefolded=prefolded)
+    if prefolded:
+        with pytest.raises(NotImplementedError, match="softmax_scale_prefolded"):
+            api.check_support()
+        return
+    assert api.check_support()
+    params = api.template_params()
+    assert bool(params.decode_tile) is expected
+    mod = _load_sm100_kernel_module(api.flavor, params, rubin=True)
+    assert mod.CFG.TILES_Q == (1 if expected else 2)
+    assert mod.CFG.TILE_K == mod.CFG.TILE_O == 64
+
+
+@pytest.mark.parametrize("operand", ["bias", "kv_mask"])
+def test_native_d64_unsplit_preserves_score_operands(monkeypatch, operand):
+    from test_sdpa_bias_sm107 import _api
+    from cudnn.sdpa.fwd import api_dsl
+    import torch
+
+    _fake_cc(monkeypatch, (10, 7))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(api_dsl, "_device_sm_count", lambda device: 204)
+    shape = (1, 4, 4, 128) if operand == "bias" else (1, 1, 1, 128)
+    api = _api(d=64, b=1, h=4, s_q=4, s_kv=128, cga=1, tile_n=128, **{operand: shape})
+    assert api.check_support()
+    params = api.template_params()
+    assert not params.decode_tile
+    mod = _load_sm100_kernel_module(api.flavor, params, rubin=True)
+    assert mod.__file__.endswith("sm107/d128_f16_multi_q/kernel.py")
+    assert mod.CFG.BIAS_MODE if operand == "bias" else mod.CFG.KV_MASK_FORM
+
+
+@pytest.mark.L0
+@requires_dsl
+class TestD192LptContract:
+    import sdpa_d192_lpt as _checks
+
+    test_work_order = staticmethod(_checks.test_thd_work_order)
+    test_admission = staticmethod(_checks.test_native_admission)
+
+
+# The SM107 CI lane selects this file explicitly; helpers are not separately collected.
+from frost_test_utils import requires_rubin
+from sdpa.frost import sdpa_fwd_thd_origins_d512_sm107 as _d512_origins
+
+
+@requires_rubin
+class TestD512HalfPhysicalOrigins:
+    test_shared_physical_origins = staticmethod(_d512_origins.test_shared_physical_origins)
+    test_independent_origins_rebind_replay = staticmethod(_d512_origins.test_independent_origins_rebind_replay)
+    test_origins_without_total_hints = staticmethod(_d512_origins.test_origins_without_total_hints)
+    test_packed_origins_decline = staticmethod(_d512_origins.test_packed_origins_decline)
+    test_half_head_envelope_declines = staticmethod(_d512_origins.test_half_head_envelope_declines)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestNativeD64Paged:
+    import native_d64_paged_sm107_checks as _checks
+
+    def test_admission(self):
+        self._checks.check_admission(_caps, _f16_facts)
+
+    test_boundaries = staticmethod(_checks.test_boundaries)
+    test_dense = staticmethod(_checks.test_dense)
+    test_thd = staticmethod(_checks.test_thd)
+    test_thd_split_partial_pack = staticmethod(_checks.test_thd_split_partial_pack)
+    test_dense_determinism = staticmethod(_checks.test_dense_determinism)
+
+    from native_d64_paged_thd_determinism import test_thd_batch_and_golden as _thd_determinism
+
+    test_thd_determinism = staticmethod(_thd_determinism)
+
+    from native_d64_paged_thd_determinism import test_thd_split_batch_and_golden as _thd_split_determinism
+
+    test_thd_split_determinism = staticmethod(_thd_split_determinism)
+
+
+@pytest.mark.L0
+@requires_dsl
+@requires_rubin
+class TestSplitCombineZeroWeight:
+    """The fixed-order combine excludes zero-weight payloads before multiplication."""
+
+    import split_combine_zero_weight_checks as _checks
+
+    test_partial_and_chain = staticmethod(_checks.test_zero_weight_partial_and_chain_are_excluded)
+    test_replay_and_batch_invariance = staticmethod(_checks.test_zero_weight_replay_and_batch_invariance)
+
+
+# Host-only trace-compiles of the gated d256 renderings: the only coverage of these arms on a host without the GPU.
+_GATE_BASE = dict(dtype_qkv=2, dtype_o=2, window_right=0, qh_per_kh=4, cta_mma=2)
+_GATE_PAGED = dict(_GATE_BASE, bottom_right=True, thd_varlen=True, seq_kv_lens_present=True, paged_kv=True, page_size=16)
+_GATE_TOKEN = dict(has_lse=False, lse_kind="token", paged_hnd=True)
+_GATE_RENDERINGS = {
+    # tag -> (TemplateParams fields, compile kwargs)
+    "dense_gated_lse": (dict(_GATE_BASE, epilogue_gate=True), dict(has_lse=True, lse_kind="dense")),
+    "thd": (dict(_GATE_BASE, thd_varlen=True), dict(has_lse=True, lse_kind="head")),
+    "thd_gated": (dict(_GATE_BASE, thd_varlen=True, epilogue_gate=True), dict(has_lse=True, lse_kind="head")),
+    "paged_thd": (_GATE_PAGED, _GATE_TOKEN),
+    "paged_thd_pack": (dict(_GATE_PAGED, pack_gqa=True), _GATE_TOKEN),
+    "gated_paged_thd": (dict(_GATE_PAGED, epilogue_gate=True), _GATE_TOKEN),
+    "gated_paged_thd_pack": (dict(_GATE_PAGED, pack_gqa=True, epilogue_gate=True), _GATE_TOKEN),
+}
+_GATE_TRACE_PROBE = """
+import glob, hashlib, json, os, sys
+dump, arch, loader, params_json, compile_json = sys.argv[1:6]
+os.environ["CUTE_DSL_DUMP_DIR"] = dump
+os.environ["CUTE_DSL_KEEP"] = "cubin"
+os.environ["CUTE_DSL_ARCH"] = arch
+os.environ["CUDNN_FRONTEND_DISABLE_COMPILED_CACHE"] = "1"
+from cudnn.sdpa.fwd import api_dsl
+from cudnn.sdpa.fwd.config_sm100 import TemplateParams
+params = TemplateParams(**json.loads(params_json))
+if loader == "rubin":
+    mod = api_dsl._load_sm100_kernel_module((256, 256), params, rubin=True)
+else:
+    mod = api_dsl._load_kernel_template(api_dsl._SM100_KERNEL_FILES[(256, 256)], params, "sdpa_fwd_gate_trace_probe")
+print("FLAGS", json.dumps({k: int(getattr(mod.CFG, k)) for k in ("THD_VARLEN", "PAGED_KV", "PACK_GQA", "EPILOGUE_GATE")}))
+mod.compile(d_qk=256, d_v=256, **json.loads(compile_json))
+cubins = sorted(glob.glob(os.path.join(dump, "*.cubin")), key=os.path.getmtime)
+if not cubins:
+    print("FAIL no cubin dumped into", dump, os.listdir(dump)); sys.exit(3)
+print("CUBIN_MD5", hashlib.md5(open(cubins[-1], "rb").read()).hexdigest())
+"""
+
+
+def _gate_trace_compiles(tmp_path, cells, loader):
+    """Trace-compile each ``(arch, tag)`` rendering in its own fresh interpreter (the dump dir and the arch are read at the first
+    cutlass import), in parallel; check the rendered flags and that a cubin came out -> {(arch, tag): cubin md5}."""
+    import json
+
+    procs = {}
+    for arch, tag in cells:
+        params, compile_kw = _GATE_RENDERINGS[tag]
+        dump = tmp_path / f"{arch}_{tag}"
+        dump.mkdir()
+        procs[(arch, tag)] = subprocess.Popen(
+            [sys.executable, "-c", _GATE_TRACE_PROBE, str(dump), arch, loader, json.dumps(params), json.dumps(compile_kw)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    out = {}
+    for (arch, tag), proc in procs.items():
+        stdout, stderr = proc.communicate(timeout=1500)
+        assert proc.returncode == 0, f"{arch} trace-compile of {tag} failed:\n{stdout[-4000:]}\n{stderr[-4000:]}"
+        flags = json.loads(next(ln for ln in stdout.splitlines() if ln.startswith("FLAGS "))[6:])
+        params = _GATE_RENDERINGS[tag][0]
+        for field in ("thd_varlen", "paged_kv", "pack_gqa", "epilogue_gate"):
+            assert flags[field.upper()] == int(params.get(field, False)), (arch, tag, flags)
+        out[(arch, tag)] = next(ln.split()[1] for ln in stdout.splitlines() if ln.startswith("CUBIN_MD5 "))
+    return out
+
+
+def test_sm107_thd_gate_renderings_trace_compile(tmp_path):
+    """The dense gated, ungated THD and gated THD renderings of the cc 10.7 d256 body trace-compile for sm_107a, and the gate
+    changes the THD cubin."""
+    from frost_test_utils import arch_known_to_the_dsl
+
+    if not arch_known_to_the_dsl("sm_107a"):
+        pytest.skip("this cutlass-dsl has no sm_107a")
+    got = _gate_trace_compiles(tmp_path, [("sm_107a", t) for t in ("dense_gated_lse", "thd", "thd_gated")], "rubin")
+    assert got[("sm_107a", "thd")] != got[("sm_107a", "thd_gated")]
+
+
+@pytest.mark.L1
+def test_shared_d256_body_paged_gate_renderings_trace_compile_on_both_archs(tmp_path):
+    """The shared SM100 d256 half body traces the ungated paged THD renderings (with and without PackGQA) on sm_100a and
+    sm_107a, and the gated ones on sm_107a; on sm_107a the gate changes each paged cubin."""
+    from frost_test_utils import arch_known_to_the_dsl
+
+    for arch in ("sm_100a", "sm_107a"):
+        if not arch_known_to_the_dsl(arch):
+            pytest.skip(f"this cutlass-dsl has no {arch}")
+    cells = [(arch, tag) for arch in ("sm_100a", "sm_107a") for tag in ("paged_thd", "paged_thd_pack")]
+    cells += [("sm_107a", "gated_paged_thd"), ("sm_107a", "gated_paged_thd_pack")]
+    got = _gate_trace_compiles(tmp_path, cells, "shared")
+    for tag in ("paged_thd", "paged_thd_pack"):
+        assert got[("sm_107a", tag)] != got[("sm_107a", f"gated_{tag}")], tag

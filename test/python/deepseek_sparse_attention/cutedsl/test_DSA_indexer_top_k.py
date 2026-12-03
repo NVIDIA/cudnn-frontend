@@ -133,6 +133,7 @@ def test_DSA_indexer_top_k_compile_execute(
         )
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("return_val", [True, False])
@@ -293,8 +294,8 @@ def test_DSA_indexer_top_k_sm120_deterministic_smem_limit(monkeypatch, dtype, ma
 @pytest.mark.parametrize("top_k", [129, 2048])
 def test_DSA_indexer_top_k_sm120_native_boundary(dtype, num_cols, top_k):
     """Admission must reach native compilation, execution, and changed-input replay."""
-    if torch.cuda.get_device_capability() != (12, 0):
-        pytest.skip("Native SM120 boundary qualification")
+    if torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("Native SM120 / SM121 boundary qualification")
     DSA = _import_dsa()
     n_rows = 6
     columns = torch.arange(num_cols, device="cuda")
@@ -350,8 +351,8 @@ def test_DSA_indexer_top_k_sm120_native_boundary(dtype, num_cols, top_k):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_DSA_indexer_top_k_sm120_default_spill(dtype):
     """Small row counts must still fit the SM120 shared-memory budget."""
-    if torch.cuda.get_device_capability() != (12, 0):
-        pytest.skip("Native SM120 spill qualification")
+    if torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("Native SM120 / SM121 spill qualification")
     DSA = _import_dsa()
     num_cols, top_k = 131072, 2048
     input_values = torch.randn(3, num_cols, dtype=dtype, device="cuda")
@@ -408,6 +409,42 @@ def test_DSA_indexer_top_k_deterministic_compact_index_storage():
     )
     assert bitonic_boundary.index_type == cutlass.Uint32
     assert bitonic_boundary.index_sentinel == 0xFFFFFFFF
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "rows,num_cols,top_k,expected",
+    [
+        (1, 4096, 64, "bitmap"),  # narrow rows: bitmap at every top_k (the SM100 rule picks bitonic here)
+        (64, 65536, 128, "bitmap"),
+        (64, 131072, 128, "bitonic"),  # wide rows, small top_k
+        (64, 131072, 129, "bitmap"),
+        (512, 262144, 512, "bitonic"),  # large occupancy widens the bitonic band to top_k 512
+        (64, 262144, 512, "bitmap"),
+        (512, 262144, 2048, "bitmap"),
+        (1, 300000, 2048, "bitonic"),  # past the bitmap column limit
+    ],
+)
+def test_DSA_indexer_top_k_sm103_auto_ordering(monkeypatch, rows, num_cols, top_k, expected):
+    """On SM103 the deterministic auto ordering follows the B300 measurements, not the SM100 bitmap limits."""
+    from cudnn.deepseek_sparse_attention.indexer_top_k import indexer_top_k_decode_varlen as kernel_module
+
+    class _Resolved(Exception):
+        pass
+
+    def capture(max_num_cols, deterministic, ordering):
+        raise _Resolved(ordering)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
+    monkeypatch.setattr(kernel_module, "resolve_deterministic_ordering", capture)
+    with pytest.raises(_Resolved) as resolved:
+        kernel_module.compile_topk_kernel(torch.float32, rows, num_cols, top_k, 1, deterministic=True)
+    assert resolved.value.args[0] == expected
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    with pytest.raises(_Resolved) as resolved:
+        kernel_module.compile_topk_kernel(torch.float32, rows, num_cols, top_k, 1, deterministic=True)
+    bitmap_limit = kernel_module._sm100_deterministic_bitmap_max_cols(kernel_module.cutlass.Float32, top_k, rows > 148)
+    assert resolved.value.args[0] == ("bitmap" if kernel_module._bucket_num_cols(num_cols) <= bitmap_limit else "bitonic")
 
 
 @pytest.mark.L0
@@ -659,6 +696,7 @@ def test_DSA_indexer_top_k_wrapper_staging_outlives_the_released_original():
     assert torch.equal(torch.sort(got["indices"], dim=1).values, torch.sort(expected["indices"], dim=1).values)
 
 
+@pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 @pytest.mark.parametrize("dtype,num_cols", [(torch.bfloat16, 17), (torch.float32, 9)], ids=["bf16", "fp32"])
 def test_DSA_indexer_top_k_wrapper_short_misaligned_row(dtype, num_cols):
@@ -802,7 +840,7 @@ def test_DSA_indexer_top_k_deterministic_random_exact(dtype, n_rows, num_cols, t
     input_values = torch.randn(n_rows, num_cols, dtype=dtype, device="cuda")
     seq_lens = torch.full((n_rows,), num_cols, dtype=torch.int32, device="cuda")
 
-    if torch.cuda.get_device_capability() == (12, 0) and num_cols > (16384 if dtype == torch.float32 else 32768):
+    if torch.cuda.get_device_capability() in ((12, 0), (12, 1)) and num_cols > (16384 if dtype == torch.float32 else 32768):
         with pytest.raises(RuntimeError, match="SM120 supports at most"):
             DSA.IndexerTopK(input_values, seq_lens, top_k, return_val=return_val, deterministic=True).check_support()
         return
@@ -1011,3 +1049,103 @@ def test_DSA_indexer_top_k_deterministic_k2048_short_rows_and_graph_replay():
             assert torch.all(torch.isneginf(values[row, valid:]))
     finally:
         graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("return_val,deterministic,tie_break", [(False, False, 1), (True, False, 2), (True, True, 0), (False, True, 2)])
+def test_indexer_top_k_starts(dtype, return_val, deterministic, tie_break):
+    """Compare original column ids and values with a per-interval oracle, including cutoff ties."""
+    dsa = _import_dsa()
+    width, k = 2053, 33
+    starts_list = [1900, 1970, 5, 7, 2030, width]
+    ends_list = [2003, 39, width]
+    next_n = 2
+    starts = torch.tensor(starts_list, dtype=torch.int32, device="cuda").repeat_interleave(2)[::2]
+    ends = torch.tensor(ends_list, dtype=torch.int32, device="cuda")
+    scores = (torch.arange(width, device="cuda") % 11).to(dtype).repeat(len(starts_list), 1)
+    expected = []
+    for r, start in enumerate(starts_list):
+        end = ends_list[r // next_n] - next_n + r % next_n + 1
+        scores[r, :start] = torch.inf
+        scores[r, end:] = torch.inf
+        cols = torch.arange(start, max(start, end), device="cuda")
+        if tie_break == 2:
+            cols = cols.flip(0)
+        chosen = cols[scores[r, cols].argsort(descending=True, stable=True)[:k]]
+        expected.append(chosen.sort().values)
+
+    result = dsa.indexer_top_k_wrapper(scores, ends, k, next_n, return_val, tie_break=tie_break, deterministic=deterministic, starts=starts)
+    for r, cols in enumerate(expected):
+        n = cols.numel()
+        ids = result["indices"][r, :n].long()
+        torch.testing.assert_close(ids if deterministic else ids.sort().values, cols)
+        assert (result["indices"][r, n:] == -1).all()
+        if return_val:
+            torch.testing.assert_close(result["values"][r, :n], scores[r, ids])
+            assert result["values"][r, n:].isneginf().all()
+    if not return_val:
+        assert result["values"] is None
+
+
+@pytest.mark.L0
+def test_indexer_top_k_starts_graph_replay():
+    """Replay a prepared plan with changed lower bounds at the captured address."""
+    dsa = _import_dsa()
+    width, k = 1024, 32
+    scores = -torch.arange(width, device="cuda", dtype=torch.float32).repeat(2, 1)
+    ends = torch.full((2,), width, device="cuda", dtype=torch.int32)
+    starts = torch.zeros_like(ends)
+    op = dsa.IndexerTopK(scores, ends, k, deterministic=True, has_starts=True)
+    op.check_support()
+    op.compile()
+    ids, values, workspace = _allocate_outputs(op, scores)
+    outputs = dict(out_indices=ids, out_values=values, workspace=workspace)
+    with pytest.raises(ValueError, match="starts"):
+        op.execute(scores, ends, **outputs)
+    with pytest.raises(ValueError, match="overlaps starts"):
+        op.execute(scores, ends, starts=ids.flatten()[:2], **outputs)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            op.execute(scores, ends, starts=starts, **outputs)
+        for bounds in ((977, 1019), (width, 51), (977, 1019)):
+            starts.copy_(torch.tensor(bounds, dtype=starts.dtype, device="cuda"))
+            ids.fill_(-7)
+            values.fill_(torch.nan)
+            graph.replay()
+            cols = starts[:, None] + torch.arange(k, device="cuda", dtype=torch.int32)
+            expected = torch.where(cols < width, cols, -1)
+            torch.testing.assert_close(ids, expected)
+            torch.testing.assert_close(values, torch.where(cols < width, -cols.float(), -torch.inf))
+    finally:
+        graph.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_indexer_top_k_starts_batch_invariance_and_compile_cache(monkeypatch, dtype):
+    """Runtime lower bounds and row regrouping reuse one bounded specialization."""
+    from unittest.mock import Mock
+
+    _import_dsa()
+    from cudnn.deepseek_sparse_attention.indexer_top_k import indexer_top_k_decode_varlen as kernel
+    from cudnn.deepseek_sparse_attention.indexer_top_k import api
+
+    monkeypatch.setattr(kernel, "_compile_cache", {})
+    monkeypatch.setattr(api, "_cache_of_IndexerTopKObjects", {})
+    compile_spy = Mock(wraps=kernel.cute.compile)
+    monkeypatch.setattr(kernel.cute, "compile", compile_spy)
+
+    scores = (torch.arange(2053, device="cuda") % 7).to(dtype).repeat(3, 1)
+    ends = torch.tensor([2048, 137, 27], dtype=torch.int32, device="cuda")
+    starts = torch.tensor([1931, 7, 33], dtype=torch.int32, device="cuda")
+    kwargs = dict(top_k=32, deterministic=True)
+    original = api.indexer_top_k_wrapper(scores, ends, starts=starts, **kwargs)
+    for order in ([2, 0, 0], [1]):
+        result = api.indexer_top_k_wrapper(scores[order], ends[order], starts=starts[order], **kwargs)
+        for key in ("indices", "values"):
+            assert torch.equal(result[key].view(torch.uint8), original[key][order].view(torch.uint8))
+    assert compile_spy.call_count == 1
+    api.indexer_top_k_wrapper(scores, ends, **kwargs)
+    assert compile_spy.call_count == 2

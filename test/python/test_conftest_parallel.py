@@ -1,10 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only pins of what test/python/conftest.py does for SEVERAL pytest processes on one tree or one GPU (test/AGENTS.md):
-the per-run FROST routing directory (no two runs share one -- a session a test starts with a worker's environment included; the
-session-start sweep judges a pid only on the host that minted it, so another host's live run on a shared tree is never swept) and the
-shared-GPU switch of the memory gate."""
+"""Parallel pytest routing, memory cleanup and worker isolation contracts."""
 
 import os
 import re
@@ -13,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -265,6 +263,40 @@ def test_the_sweep_never_removes_this_runs_own_directory(top_conftest, monkeypat
 # ---- the memory gate's shared-GPU switch
 
 
+def test_empty_cache_waits_for_other_devices_default_stream(top_conftest, monkeypatch):
+    import torch
+
+    if torch.cuda.device_count() < 2 or not hasattr(torch.cuda, "_sleep"):
+        pytest.skip("needs two CUDA devices and torch.cuda._sleep")
+    current = torch.cuda.current_device()
+    other = (current + 1) % torch.cuda.device_count()
+    pending = torch.cuda.Event()
+    empty_cache = torch.cuda.empty_cache
+
+    def checked_empty_cache():
+        assert pending.query(), "cache cleanup reached another device before its writes finished"
+        empty_cache()
+
+    try:
+        with torch.cuda.device(other), torch.cuda.stream(torch.cuda.default_stream(other)):
+            buffer = torch.zeros(1, device="cuda")
+            torch.cuda._sleep(1)
+            pending.record()
+            pending.synchronize()
+            torch.cuda._sleep(2_000_000_000)
+            buffer.zero_()
+            pending.record()
+            del buffer
+        assert not pending.query(), "the other device must still have pending work"
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda, "empty_cache", checked_empty_cache)
+            top_conftest._torch_empty_cache()
+        assert torch.cuda.current_device() == current
+    finally:
+        # Drain the write even when the guard fails, before fixture cleanup.
+        torch.cuda.synchronize(other)
+
+
 def test_under_xdist_flips_with_the_shared_gpu_switch(top_conftest, monkeypatch):
     monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "1")
     monkeypatch.delenv("CUDNN_TEST_SHARED_GPU", raising=False)
@@ -316,3 +348,57 @@ def test_a_measurement_reaches_the_controllers_summary(workers):
     assert re.search(r"^=+ measured =+$", out, re.M), f"no 'measured' section:\n{out[-3000:]}"
     assert f"  pin {tag}: alpha=crash beta=planned(3) gamma=declined" in out, out[-3000:]  # one line, whitespace collapsed
     assert "CAPTURED STDOUT OF A PASSING TEST" not in out, "the channel exists because this line is NOT in the log"
+
+
+# ---- gpu_exclusive covers the complete pytest protocol
+
+_LOCK_PROBE = """
+import fcntl
+import sys
+with open(sys.argv[1], "a") as lock:
+    try:
+        fcntl.flock(lock, int(sys.argv[2]) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(1)
+"""
+
+
+def _probe_lock(path, mode):
+    return subprocess.run([sys.executable, "-c", _LOCK_PROBE, str(path), str(mode)], capture_output=True, text=True, timeout=10).returncode
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX GPU test locking")
+@pytest.mark.parametrize("exclusive", [False, True], ids=["shared", "exclusive"])
+@pytest.mark.parametrize("body_raises", [False, True], ids=["return", "raise"])
+def test_gpu_exclusive_protocol_blocks_conflicts_and_releases(top_conftest, monkeypatch, tmp_path, exclusive, body_raises):
+    import fcntl
+
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setattr(top_conftest, "_FROST_ROUTING_DIR", str(tmp_path))
+    item = SimpleNamespace(get_closest_marker=lambda name: object() if exclusive else None)
+    protocol = top_conftest.pytest_runtest_protocol(item, None)
+    next(protocol)
+    path = tmp_path / "gpu.lock"
+    try:
+        assert _probe_lock(path, fcntl.LOCK_SH) == int(exclusive)
+        assert _probe_lock(path, fcntl.LOCK_EX) == 1
+    finally:
+        if body_raises:
+            with pytest.raises(RuntimeError, match="test body failed"):
+                protocol.throw(RuntimeError("test body failed"))
+        else:
+            with pytest.raises(StopIteration):
+                protocol.send(None)
+    assert _probe_lock(path, fcntl.LOCK_EX) == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX GPU test locking")
+def test_gpu_exclusive_protocol_keeps_torchrun_ranks_concurrent(top_conftest, monkeypatch, tmp_path):
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setattr(top_conftest, "_FROST_ROUTING_DIR", str(tmp_path))
+    item = SimpleNamespace(get_closest_marker=lambda name: object())
+    protocol = top_conftest.pytest_runtest_protocol(item, None)
+    next(protocol)
+    with pytest.raises(StopIteration):
+        protocol.send(None)
+    assert not (tmp_path / "gpu.lock").exists()

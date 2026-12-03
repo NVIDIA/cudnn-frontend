@@ -49,8 +49,8 @@ virtual O_v would surface as a bare ``ValueError`` out of planning
 (``create_execution_plans`` catches only the typed declines).  The native
 validator turns that into the typed not-supported with the fix in the message.
 Scope: the family's validator runs whenever a python SDPA engine is OFFERED
-(the SM100/SM107/SM120/SM90 f16 forward rows, the SM100 per-tensor FP8 and SM107 MXFP8 forward rows and
-the SM100 d512 backward row by default, the others with
+(the SM100/SM107/SM120/SM90 f16 forward rows, the SM100/SM107/SM120 per-tensor FP8 and SM107/SM120 MXFP8
+forward rows, and the SM100 d512 backward row by default, the others with
 ``CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1``), on EVERY arch with such an engine
 -- not only where a row serves the tail -- so the tail validates natively there
 and the backend's own verdict on it is deferred to planning, as for every
@@ -103,6 +103,13 @@ def _check_dim_stride(node, port: str, t: Any) -> None:
         raise ValueError(f"The stride for {port} is invalid")
     if t.get_stride()[3] != 1:
         raise _not_supported("The stride for the last dimension corresponding to the embedding size per head should be 1 for " + port)
+
+
+def _causal_alignment_error(params: dict) -> Optional[str]:
+    """Reject contradictory legacy and band mask spellings before normalization."""
+    if params.get("use_causal_mask") and getattr(params.get("diagonal_alignment"), "name", None) == "BOTTOM_RIGHT":
+        return "use_causal_mask=True requires diagonal_alignment=TOP_LEFT; " "use use_causal_mask_bottom_right=True for bottom-right causal masking"
+    return None
 
 
 def _diagonal(params: dict) -> tuple:
@@ -203,6 +210,9 @@ def _validate_gate_tail(tail: GateTail) -> None:
 
 def validate_node(node) -> None:
     """Validate one SDPA-family node, raising with classic error semantics."""
+    error = _causal_alignment_error(node.params)
+    if error is not None:
+        raise RuntimeError(error)
     if node.node_type in _FWD_TYPES:
         _validate_forward(node)
     elif node.node_type in _BWD_TYPES:

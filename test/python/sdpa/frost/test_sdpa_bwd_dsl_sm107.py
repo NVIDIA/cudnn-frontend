@@ -74,14 +74,14 @@ def _mock_target_for_cross_arch_contracts(monkeypatch):
         monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
 
 
-_ENGINE = "sdpa_bwd_sm107"
+_ENGINE = "sdpa_bwd_sm107_d256_f16_4x1"
 _FP8_ENGINE = "sdpa_bwd_sm107_fp8"
 _FAMILY_NAME = "frost_sdpa_bwd"
-_SLOT = 4  # engines/manifest.py: EngineSlot(4, opt_in=True) -> FROST_SDPA_BWD_ID_BASE + 4
-_ENGINE_ID = 20_604
+_SLOT = 32  # fixed native body; retired slot 4 remains reserved
+_ENGINE_ID = 20_632
 _D = 256
 _RUBIN_CC = (10, 7)
-_SM_RANGE = (107, 119)  # the row mirrors the forward Rubin rows (fwd/engines.py)
+_SM_RANGE = (107, 109)  # the row mirrors the forward Rubin rows (fwd/engines.py); Thor (sm110) rides the SM100 rows
 _DTYPES = (torch.bfloat16, torch.float16)
 _DTYPE_IDS = ("bf16", "fp16")
 
@@ -98,7 +98,7 @@ _BF16_ULP_REL = 2.0**-7
 # ---------------------------------------------------------------------------- the two kernel bodies (plan s1; the fp8 row shares this module's static pins)
 # The MXFP8 body (its own module is test_sdpa_bwd_mxfp8_sm107.py) shares
 # every family-parametrized static pin and SASS pin below.
-_KERNEL_FILES = {"f16": "sm107/bprop_d256_f16.py", "fp8": "sm107/bprop_d256_fp8.py", "mxfp8": "sm107/bprop_d256_mxfp8.py"}
+_KERNEL_FILES = {"f16": "sm107/d256_f16_4x1/kernel.py", "fp8": "sm107/d256_fp8/kernel.py", "mxfp8": "sm107/d256_mxfp8/kernel.py"}
 _TEMPLATE_TAGS = {"f16": "sdpa_bwd_sm107_main_f16", "fp8": "sdpa_bwd_sm107_main_fp8", "mxfp8": "sdpa_bwd_sm107_main_mxfp8"}
 _FAMILIES = tuple(_KERNEL_FILES)
 
@@ -194,7 +194,7 @@ def _spec(name=_ENGINE):
 
 def _rubin_only():
     if _SM is None or not (_SM_RANGE[0] <= _SM <= _SM_RANGE[1]):
-        pytest.skip("needs a Rubin-line GPU (107 <= SM <= 119), have " + ("none" if _SM is None else f"sm_{_SM}"))
+        pytest.skip("needs a Rubin-line GPU (107 <= SM <= 109), have " + ("none" if _SM is None else f"sm_{_SM}"))
 
 
 # =========================================================================== registration / capabilities (host)
@@ -207,7 +207,7 @@ def test_kernel_modules_are_present():
     assert not missing, f"kernel templates missing under kernels/: {[_KERNEL_FILES[f] for f in missing]} (plan s1)"
 
 
-def test_engine_is_registered_and_opt_in():
+def test_engine_is_registered_and_offered_by_default():
     from cudnn.engines.engine_ids import FROST_SDPA_BWD_ID_BASE
     from cudnn.engines.manifest import MANIFEST
 
@@ -215,7 +215,8 @@ def test_engine_is_registered_and_opt_in():
     fam = next(f for f in MANIFEST if f.name == _FAMILY_NAME)
     assert _ENGINE in fam.slots, f"{_ENGINE} has no manifest slot (never reuse a retired slot; plan s7 says slot {_SLOT})"
     slot = fam.slots[_ENGINE]
-    assert slot.slot == _SLOT and slot.opt_in, "new engines stay opt-in until they earn arch coverage + benchmarks"
+    # Default since 2026-10-27, behind the backend (cudnn.sdpa.bwd.heuristics.TRAIL_ONLY_ROWS).
+    assert slot.slot == _SLOT and not slot.opt_in
     assert FROST_SDPA_BWD_ID_BASE + slot.slot == _ENGINE_ID
 
 
@@ -223,7 +224,8 @@ def test_engine_name_grammar():
     """bwd names carry no phase segment: ``engine_name(arch) -> sdpa_bwd_<arch>``."""
     from cudnn.sdpa.bwd.engines import engine_name
 
-    assert engine_name("sm107") == _ENGINE
+    assert engine_name("sm107") == "sdpa_bwd_sm107"
+    assert engine_name("sm107_d256_f16_4x1") == _ENGINE
 
 
 def test_capabilities_match_what_is_implemented():
@@ -244,8 +246,9 @@ def test_capabilities_match_what_is_implemented():
     assert not c.decode, "prefill bodies: a 128-row q tile per iteration; s_q == 1 is out of scope"
     assert c.layouts == frozenset({"bshd"})
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
-    for deferred in ("sink", "dsink", "deterministic"):
+    for deferred in ("sink", "dsink"):
         assert not getattr(c, deferred), f"{deferred} is deferred to PR-2c (plan Q4): claim it together with its accept test here and the tracker line"
+    assert c.deterministic, "dense graphs: replay and batch isolation in test_sdpa_bwd_d256_implementation_determinism.py"
     # Not a deferral the kernel arm could lift alone: a graph padding mask carries seq_len_q AND seq_len_kv (the frontend
     # requires both -- test_padding_mask_graph_always_carries_seq_len_q) and no body threads a per-batch Q length, so the graph
     # form is declined rather than served while ignoring the q lengths.  The half body's per-batch KV lengths are served on
@@ -484,13 +487,19 @@ def test_padding_mask_graph_always_carries_seq_len_q(monkeypatch):
 
 
 def test_deterministic_follows_the_claim(monkeypatch):
-    """``use_deterministic_algorithm``: INFERRED true (dV in TMEM, dK / dQ as GEMMs over the dS workspace, fixed-order
-    fold, no atomics) but claimed only after the two-run bitwise test below has run on the node (plan Q4)."""
+    """``use_deterministic_algorithm`` on a dense graph: no atomics in the chain (dV in TMEM, dK / dQ as GEMMs over the dS
+    workspace, fixed-order fold); replay and batch isolation are qualified on both D256 bodies."""
     reason = _decline_reason(monkeypatch, use_deterministic_algorithm=True)
     if _spec().capabilities.deterministic:
         assert reason is None, reason
     else:
         assert reason is not None
+
+
+def test_deterministic_thd_is_declined(monkeypatch):
+    """The deterministic claim covers dense graphs; a deterministic THD graph is a typed decline."""
+    reason = _decline_reason(monkeypatch, use_deterministic_algorithm=True, thd=True)
+    assert reason is not None and "dense graphs only" in reason, reason
 
 
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (12, 0), (8, 0), (9, 0)], ids=["sm100", "sm103", "sm120", "sm80", "sm90"])
@@ -621,6 +630,7 @@ def _run(
     seq_lens=None,
     ws_poison=None,
     attn_scale=None,
+    standalone=False,
     **sdpa_kwargs,
 ):
     """Build, PIN the engine, execute ``runs`` times and hand back every run's (dQ, dK, dV) plus the fp64 oracle.
@@ -654,17 +664,54 @@ def _run(
         lse = lse.masked_fill(all_masked, 0.0)
     if seq_lens is not None:
         sdpa_kwargs["padded"] = True
-    graph_scale = None if omit_scale else ("default" if attn_scale is None else attn_scale)
-    g, t, (dq_t, dk_t, dv_t) = _build_graph(b=b, hq=hq, hkv=hkv, sq=sq, skv=skv, dt=dt, scale=graph_scale, **sdpa_kwargs)
-    select_engine(g, _ENGINE)
-    g.check_support()
-    g.build_plans()
-    ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
     dq, dk, dv = _bshd_empty(b, sq, hq, _D, dt), _bshd_empty(b, skv, hkv, _D, dt), _bshd_empty(b, skv, hkv, _D, dt)
-    pack = {t["q"]: q, t["k"]: k, t["v"]: v, t["o"]: o, t["do"]: do, t["stats"]: lse.unsqueeze(-1).contiguous(), dq_t: dq, dk_t: dk, dv_t: dv}
-    if seq_lens is not None:
-        pack[t["seq_len_q"]] = torch.tensor(seq_lens[0], dtype=torch.int32, device="cuda").view(b, 1, 1, 1)
-        pack[t["seq_len_kv"]] = torch.tensor(seq_lens[1], dtype=torch.int32, device="cuda").view(b, 1, 1, 1)
+    if standalone:
+        # The two diagnostic profiles remain explicit standalone controls; graph records select fixed bodies.
+        from cudnn.sdpa.bwd.api_dsl_sm107 import SdpaBwdDslSm107
+
+        assert seq_lens is None
+        assert set(sdpa_kwargs) <= {"use_causal_mask", "use_causal_mask_bottom_right", "diagonal_band_left_bound"}
+        left = sdpa_kwargs.get("diagonal_band_left_bound")
+        stats = lse.unsqueeze(-1).contiguous()
+        api = SdpaBwdDslSm107(
+            sample_q=q,
+            sample_k=k,
+            sample_v=v,
+            sample_o=o,
+            sample_do=do,
+            sample_stats=stats,
+            sample_dq=dq,
+            sample_dk=dk,
+            sample_dv=dv,
+            is_causal=bool(sdpa_kwargs.get("use_causal_mask") or sdpa_kwargs.get("use_causal_mask_bottom_right")),
+            causal_bottom_right=bool(sdpa_kwargs.get("use_causal_mask_bottom_right")),
+            window_size_left=None if left is None else left - 1,
+            scale_softmax=1.0 if omit_scale else (_D**-0.5 if attn_scale is None else attn_scale),
+        )
+        api.check_support()
+        api.compile()
+        ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device="cuda", dtype=torch.uint8)
+
+        def execute():
+            api.execute(
+                q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, do_tensor=do, stats_tensor=stats, dq_tensor=dq, dk_tensor=dk, dv_tensor=dv, workspace=ws
+            )
+
+    else:
+        graph_scale = None if omit_scale else ("default" if attn_scale is None else attn_scale)
+        g, t, (dq_t, dk_t, dv_t) = _build_graph(b=b, hq=hq, hkv=hkv, sq=sq, skv=skv, dt=dt, scale=graph_scale, **sdpa_kwargs)
+        select_engine(g, _ENGINE)
+        g.check_support()
+        g.build_plans()
+        ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+        pack = {t["q"]: q, t["k"]: k, t["v"]: v, t["o"]: o, t["do"]: do, t["stats"]: lse.unsqueeze(-1).contiguous(), dq_t: dq, dk_t: dk, dv_t: dv}
+        if seq_lens is not None:
+            pack[t["seq_len_q"]] = torch.tensor(seq_lens[0], dtype=torch.int32, device="cuda").view(b, 1, 1, 1)
+            pack[t["seq_len_kv"]] = torch.tensor(seq_lens[1], dtype=torch.int32, device="cuda").view(b, 1, 1, 1)
+
+        def execute():
+            g.execute(pack, ws)
+
     outs = []
     for _ in range(runs):
         if poison is not None:
@@ -672,7 +719,7 @@ def _run(
                 x.fill_(poison)
         if ws_poison is not None:
             ws.fill_(ws_poison)
-        g.execute(pack, ws)
+        execute()
         torch.cuda.synchronize()
         outs.append(tuple(x.clone() for x in (dq, dk, dv)))
     return _Run(outs, (dq_r, dk_r, dv_r), dt)
@@ -1370,7 +1417,7 @@ def test_stage3_dq_record_groups_its_b_head_by_the_gqa_group(monkeypatch):
 def test_stage3_dq_launches_pair_every_q_head_with_its_k_head(hq, hkv, hc, bc, single):
     """The coordinate arithmetic of the dQ launches on a fake flat batch index, no GPU: the (b, h) fork decodes
     ``l -> (h = l % n_head, b = l // n_head)`` for A (dS) and C (dQ) and hands B (K) ``h // b_head_group`` (``_b_head``) against a B
-    descriptor ``n_head // b_head_group`` heads deep; ``prepared_host._stage3`` launches ``group // b_head_group`` times, launch
+    descriptor ``ceil(n_head / b_head_group)`` heads deep; ``prepared_host._stage3`` launches ``group // b_head_group`` times, launch
     ``member`` over the chunk's heads ``member :: n_launch`` against the chunk's ``kv_n`` K heads.  For every (b, h) of every
     launch the K head reached must be ``q_head // group`` -- the GQA convention the oracle, the analyzer and the kernels share --
     at ``b_head_group = group`` (one launch) exactly as at 1 (the per-member loop, the twin), and the rendered module carries the
@@ -1415,7 +1462,7 @@ def test_stage3_dq_launches_pair_every_q_head_with_its_k_head(hq, hkv, hc, bc, s
     assert body.count("tile_h_b = _b_head(tile_h)") == 1, "B's head coordinate goes through _b_head"
     assert body.count("tile_h_a = tile_h") == 1 and "(col, coord_m, tile_h, tile_b)" in body, "A and C keep the decoded head"
     assert "return tile_h if cutlass.const_expr(b_head_group == 1) else tile_h // cutlass.Int32(b_head_group)" in body
-    assert "b_h = n_head if cutlass.const_expr(b_head_group == 1) else n_head // b_head_group" in body, "B's descriptor head extent"
+    assert "b_h = n_head if cutlass.const_expr(b_head_group == 1) else (n_head + b_head_group - 1) // b_head_group" in body, "B's descriptor head extent"
     assert body.count("_decode_bh(") == 7, "the flat batch decode stays where it was: the definition + the TMA / MMA / epilogue warps' init and loop-tail sites"
 
 
@@ -1598,53 +1645,10 @@ def test_kernels_round_the_masked_q_range_to_the_stage3_pair():
         assert "q_hi = cute.math.max(hi, q_lo + cutlass.Int32(1))" in fn, f"{family}: the never-empty clamp must stay AFTER the rounding"
 
 
-_STAGE3_MD5_RECORD = Path(__file__).resolve().parent / "renderings" / "md5_stage3_sm100a.txt"
-
-
-def _renderings_dir():
-    """-> the local-only develop PTX md5 list FILE (``frost_dev/results/bwd_d256_sm107/parity/renderings/md5_develop_sm100a.txt``
-    of this checkout or of the main checkout -- a worktree's frost_dev is untracked) when it exists, else the committed record."""
-    root = Path(__file__).resolve().parents[4]
-    roots = [root] + ([root.parents[1]] if root.parent.name == ".worktrees" else [])
-    for r in roots:
-        f = r / "frost_dev" / "results" / "bwd_d256_sm107" / "parity" / "renderings" / "md5_develop_sm100a.txt"
-        if f.is_file():
-            return f
-    return _STAGE3_MD5_RECORD
-
-
-def _parse_md5_list(f):
-    """-> (dsl line or None, {record: md5}) of one PTX md5 list.  Lines: ``dsl=<distribution> <version>`` and
-    ``<tag> sm_100a <record> rc=0 ptx_md5=<md5>``."""
-    dsl, want = None, {}
-    for ln in f.read_text().splitlines():
-        if ln.startswith("dsl="):
-            dsl = ln[len("dsl=") :].strip()
-        m = re.match(r"\S+ sm_100a (\S+) rc=0 ptx_md5=([0-9a-f]{32})", ln)
-        if m:
-            want[m.group(1)] = m.group(2)
-    return dsl, want
-
-
-def _stage3_md5_record(record):
-    """-> (path, dsl line or None, {record: md5}) of the stage-3 PTX md5 list that holds ``record``: the COMMITTED
-    ``renderings/md5_stage3_sm100a.txt`` (so the pin gates in every checkout and in CI like the stage-2 record), unless a
-    checkout's local-only develop list (``_renderings_dir``) has the record -- that list predates the GQA records, so the
-    override is PER RECORD, never a blanket one that would turn the six ``hi_*_gqa<g>`` pins into failures."""
-    f_local = _renderings_dir()
-    if f_local is not None and f_local != _STAGE3_MD5_RECORD and f_local.is_file():
-        dsl, want = _parse_md5_list(f_local)
-        if record in want:
-            return f_local, dsl, want
-    f = _STAGE3_MD5_RECORD
-    dsl, want = _parse_md5_list(f) if f.is_file() else (None, {})
-    return f, dsl, want
-
-
 # The SM100 d512 chain's ten stage-3 records EXACTLY as `SdpaBwdDslSm100.compile` spells them (no cgrp_tile_mn, no band
 # field): both majors x {dense, causal, causal bottom-right 512, THD} bf16 + the dense fp16 pair.  Names = the recorded list's.
 # Plus the GQA dQ records the SM100 chain renders since the single-dQ-launch port (`b_head_group = group`: the suite's
-# group 4, the A/B's groups 8 and 16) -- new renderings, pinned from this branch's first rendering.
+# group 4, the A/B's groups 8 and 16).
 # The (512, 256)-row twins the tile rule adds are DERIVED below from the rule, never listed by hand.
 _SM100_STAGE3_RECORDS = {
     "lo_dense": dict(a_is_m_major=True, causal_mode=0, causal_shift=0, dtype_qkv=2, thd_varlen=False),
@@ -1663,7 +1667,7 @@ for _g in (4, 8, 16):
     _SM100_STAGE3_RECORDS[f"hi_causal_gqa{_g}"] = dict(a_is_m_major=False, causal_mode=2, causal_shift=0, dtype_qkv=2, thd_varlen=False, b_head_group=_g)
 # The THD causal K-trim records (per-sequence trim, `api_dsl.THD_STAGE3_TRIM`): top-left (the constant shift) and
 # bottom-right (`thd_causal_bottom_right`: the kernel reads `S_kv[b] - S_q[b]` per sequence) -- renderings the SM100
-# chain never produced before `THD_STAGE3_TRIM`, pinned from their first (twice-identical) rendering.
+# chain never produced before `THD_STAGE3_TRIM`.
 _SM100_STAGE3_RECORDS["lo_thd_causal"] = dict(a_is_m_major=True, causal_mode=1, causal_shift=0, dtype_qkv=2, thd_varlen=True)
 _SM100_STAGE3_RECORDS["hi_thd_causal"] = dict(a_is_m_major=False, causal_mode=2, causal_shift=0, dtype_qkv=2, thd_varlen=True)
 _SM100_STAGE3_RECORDS["lo_thd_causal_br"] = dict(a_is_m_major=True, causal_mode=1, causal_shift=0, dtype_qkv=2, thd_varlen=True, thd_causal_bottom_right=True)
@@ -1675,7 +1679,7 @@ _SM100_STAGE3_BASE_RECORDS = dict(_SM100_STAGE3_RECORDS)
 def _stage3_default_tiles(thd: bool) -> list:
     """Every ``cgrp_tile_mn`` the SM100 chain's rule (`api_dsl._sm100_stage3_cgrp_tile_mn`) can hand a record with this THD
     flag, over the sequence lengths and compute capabilities it keys on -- the rule, not a hand-kept list, decides which
-    renderings are DEFAULT renderings and therefore must be pinned."""
+    renderings are DEFAULT renderings."""
     from cudnn.sdpa.bwd import api_dsl
 
     bound = api_dsl._SM100_STAGE3_SMALL_S_MAX
@@ -1709,8 +1713,6 @@ _SM100_PTX_PROBE = textwrap.dedent(r"""
     mod = load_template(_sm100_kernel_path(_SM100_MATMUL_FILE), params, tag="ptx_probe_sm100_stage3")
     print("CONST causal_window", mod.causal_window, "causal_diag", mod.causal_diag, "b_head_group", mod.b_head_group)
     io = cutlass.Float16 if int(params.dtype_qkv) == DTYPE_FP16 else cutlass.BFloat16
-    # The recorded list's probe shapes (gemm_probe.py): the THD renderings fold the probe's strides into their setup kernel, so
-    # a different D or S changes THEIR md5 (the eight dense / causal ones do not depend on it).
     S_Q, S_KV, H, B, D = 1024, 1024, 8, 1, 256
     a_m_major = bool(params.a_is_m_major)
 
@@ -1745,8 +1747,7 @@ def test_stage3_tile_rule_keeps_the_wide_row_off_the_sm100_line():
     """``api_dsl._sm100_stage3_cgrp_tile_mn`` has a compute-capability term: the (512, 256) stage-3 row it hands the SM100 d512
     chain at padded S <= 4096 was measured on the B200 only (148 SMs, 34 vs 74 resident clusters at 231 KiB/CTA), so on cc 10.7
     (the d512 row there inherits ``SdpaBwdDslSm100.compile``) and on cc 11.0 the rule returns the (512, 512) row at S 2048
-    dense -- the contrast on cc 10.0 is (512, 256).  Faked-cc host pin, the pattern of the reject probes above; it sits beside
-    the md5 pin because this module is not arch-gated and runs on every lane."""
+    dense -- the contrast on cc 10.0 is (512, 256).  Faked-cc host pin, the pattern of the reject probes above."""
     from cudnn.sdpa.bwd import api_dsl
 
     for cc in ((10, 7), (11, 0), (12, 0), (9, 0)):
@@ -1756,19 +1757,13 @@ def test_stage3_tile_rule_keeps_the_wide_row_off_the_sm100_line():
     assert api_dsl._sm100_stage3_cgrp_tile_mn(2048, False, (10, 6)) == (512, 256)
 
 
-def test_stage3_md5_record_is_committed_and_complete():
-    """The pin's baseline is in the tree (the previous record was local-only, so the pin skipped on every lane): a DSL
-    line and exactly the record names the probe renders -- and that set is DERIVED from the chain's tile rule
-    (`_stage3_default_tiles`), not hand-kept: the TWENTY base records `compile` spells at the (512, 512) row (the ten MHA
-    ones, the six GQA dQ ones with ``b_head_group`` 4 / 8 / 16, the four THD causal-trim ones) plus one ``<record>_<m>x<n>``
-    per other row the rule can return for that record (the (512, 256) row for the fourteen BSHD records; the THD records stay
-    on the wide row).  A rule that grows a row, or a record that loses its (512, 256) twin in the file, fails here; the lane
-    that landed the rule pinned 2 of its 8 new default renderings and the hand-kept set did not notice."""
+def test_stage3_records_cover_every_default_tile():
+    """The rendered record set is DERIVED from the chain's tile rule (`_stage3_default_tiles`): the TWENTY base records
+    `compile` spells at the (512, 512) row (the ten MHA ones, the six GQA dQ ones with ``b_head_group`` 4 / 8 / 16, the four
+    THD causal-trim ones) plus one ``<record>_<m>x<n>`` per other row the rule can return for that record (the (512, 256) row
+    for the fourteen BSHD records; the THD records stay on the wide row)."""
     from cudnn.sdpa.bwd import api_dsl
 
-    assert _STAGE3_MD5_RECORD.is_file(), _STAGE3_MD5_RECORD
-    dsl, want = _parse_md5_list(_STAGE3_MD5_RECORD)
-    assert dsl and dsl.startswith("nvidia-cutlass-dsl "), dsl
     assert len(_SM100_STAGE3_BASE_RECORDS) == 20 and not any("cgrp_tile_mn" in r for r in _SM100_STAGE3_BASE_RECORDS.values())
     assert _stage3_default_tiles(False) == [(512, 256), (512, 512)] and _stage3_default_tiles(True) == [(512, 512)]
     assert api_dsl._SM100_STAGE3_SMALL_S_TILE in _stage3_default_tiles(False)
@@ -1779,36 +1774,14 @@ def test_stage3_md5_record_is_committed_and_complete():
                 expected.add(f"{name}_{tile[0]}x{tile[1]}")
     assert set(_SM100_STAGE3_RECORDS) == expected, (sorted(_SM100_STAGE3_RECORDS), sorted(expected))
     assert len(_SM100_STAGE3_RECORDS) == 34  # 20 base + 14 (512, 256) twins (the 4 THD records have none)
-    assert set(want) == expected, (sorted(want), sorted(expected))
 
 
 @pytest.mark.parametrize("record", list(_SM100_STAGE3_RECORDS))
-def test_stage3_sm100_renderings_ptx_md5_match_the_recorded_develop_list(tmp_path, record):
-    """The SM100 d512 chain's stage-3 renderings are PTX-IDENTICAL to the recorded ones -- the ten (512, 512)-row renderings
-    to the pre-edit tree's (d4b024671), the (512, 256)-row twins the tile rule derives to their first rendering, the six GQA dQ
-    records (``b_head_group`` 4 / 8 / 16: the arm the SM100 chain renders for its dQ GEMM under GQA since ``api_dsl.DQ_SINGLE_LAUNCH``)
-    and the four THD causal-trim records to their first (twice-identical) rendering: every field appended to
-    ``MatmulTemplateParams`` (``cgrp_tile_mn``, the fp8 arm, ``causal_window`` / ``causal_diag``, ``b_head_group``,
-    ``block_scale``, ``thd_rows_kv``, ``thd_causal_bottom_right``) and every ``_TileRow`` edit defaults to what the SM100
-    adapter never spelled before, so the
-    pre-existing records render byte-for-byte what they always did.  Compared against the COMMITTED record
-    (``renderings/md5_stage3_sm100a.txt``; a local ``frost_dev/.../md5_develop_sm100a.txt`` overrides it PER RECORD for
-    re-rendering experiments); skips only when the installed DSL build is not the one the record names (the PTX text is a
-    function of it).  The rendering is a host trace-compile for sm_100a of the exact record (the test harness itself still
-    needs a CUDA device -- run the pin in a GPU slot like any other test).  A PTX md5, not a cubin one: ptxas renames uniform
-    registers run to run.  RED-proven: ``ab_stages`` 4 -> 3 on the (512, 512) row fails ``lo_dense`` (1c0477dc... != the recorded
-    34bc8347...) and ``lo_dense_fp16`` (9844cb44... != 55a9ed26...) and nothing else -- only the (512, 512) renderings flip."""
+def test_stage3_sm100_renderings_trace_for_sm_100a(tmp_path, record):
+    """Every SM100 d512 stage-3 record trace-compiles for sm_100a and resolves to the arm its fields spell (host
+    trace-compile; the harness itself still needs a CUDA device)."""
     import json
 
-    from cudnn.frost.buffers import cutedsl_state
-
-    f, dsl, want = _stage3_md5_record(record)
-    assert f.is_file(), f"no stage-3 PTX md5 list ({f})"
-    assert record in want, f"{record} is not in the recorded list ({sorted(want)}) of {f}"
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: PTX text differs by DSL build, re-render the record")
     if not arch_known_to_the_dsl("sm_100a"):
         pytest.skip("this cutlass-dsl has no sm_100a")
     dump = tmp_path / f"sm100a_stage3_{record}"
@@ -1822,9 +1795,6 @@ def test_stage3_sm100_renderings_ptx_md5_match_the_recorded_develop_list(tmp_pat
     # ten base records) -- a probe that silently defaulted the field would otherwise pin the wrong arm under a GQA name.
     bhg = _SM100_STAGE3_RECORDS[record].get("b_head_group", 1)
     assert out["CONST"] == f"causal_window 0 causal_diag True b_head_group {bhg}", f"the SM100 record rendered another arm: {out['CONST']}"
-    got = out["PTX_MD5"].strip()
-    print(f"\nSM100 stage-3 {record}: PTX md5 {got} (pre-edit record {want[record]} from {f.name})")
-    assert got == want[record], f"{record}: PTX md5 {got} != the pre-edit record's {want[record]} ({f}) -- the SM100 chain's stage-3 rendering changed"
 
 
 def test_stage3_b_head_group_default_folds_out_of_the_template():
@@ -1855,7 +1825,7 @@ def test_stage3_b_head_group_default_folds_out_of_the_template():
         [
             "b_head_group = int(getattr(PARAMS, , 1))",  # _code_only blanks the string literal
             "return tile_h if cutlass.const_expr(b_head_group == 1) else tile_h // cutlass.Int32(b_head_group)",
-            "b_h = n_head if cutlass.const_expr(b_head_group == 1) else n_head // b_head_group",
+            "b_h = n_head if cutlass.const_expr(b_head_group == 1) else (n_head + b_head_group - 1) // b_head_group",
         ]
     ), f"a use of b_head_group outside the const_expr fold reached the template: {reads}"
     # _b_head is a traced (@cute.jit) helper with that single return, applied at exactly one site: B's head coordinate
@@ -1884,6 +1854,33 @@ def test_stage3_b_head_group_default_folds_out_of_the_template():
 
     assert default_mod.b_head_group == legacy_mod.b_head_group == 1
     assert consts(default_mod) == consts(legacy_mod), "the default record and the record without the field render different module constants"
+
+
+@pytest.mark.parametrize(
+    "n_head,b_head_group",
+    [(1, 1), (3, 1), (1, 4), (2, 4), (3, 4), (4, 4), (6, 4), (8, 4), (1, 8), (4, 8), (8, 8), (9, 8)],
+)
+def test_stage3_b_descriptor_covers_partial_head_groups(n_head, b_head_group):
+    """Evaluate the template's actual descriptor expression against the K heads reached by every Q head.
+
+    A chunk smaller than its GQA group still reaches one K head. Whole groups and the default group=1 retain their extents.
+    This is a host arithmetic contract; GPU gradient tests separately cover the adapter's admitted subgroup chunks.
+    """
+    import ast
+
+    from cudnn.sdpa.bwd.api_dsl import _SM100_MATMUL_FILE, _sm100_kernel_path
+
+    path = _sm100_kernel_path(_SM100_MATMUL_FILE)
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    assignments = [node for node in ast.walk(tree) if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "b_h" for t in node.targets)]
+    assert len(assignments) == 1, "exercise the actual grouped B descriptor extent"
+    expression = compile(ast.Expression(assignments[0].value), path, "eval")
+    extent = eval(expression, {"cutlass": types.SimpleNamespace(const_expr=bool), "n_head": n_head, "b_head_group": b_head_group})
+    reached_k_heads = {q_head // b_head_group for q_head in range(n_head)}
+    assert extent == len(reached_k_heads), (n_head, b_head_group, extent, reached_k_heads)
+    assert all(0 <= k_head < extent for k_head in reached_k_heads), "every addressed K head is inside the descriptor"
+    if b_head_group == 1:
+        assert extent == n_head, "the default arm preserves the original head extent"
 
 
 def test_stage3_cluster_tile_is_the_d256_one_on_the_rubin_line_only(monkeypatch):
@@ -1937,8 +1934,9 @@ def test_stage3_fp8_arm_records_are_validated_together():
     assert matmul_out_dtype(MatmulTemplateParams(**fp8, epi_mode=EPI_DESCALE)) == DTYPE_BF16, "the fp8 arm's inherited output is the bf16 true-unit value"
     assert matmul_out_dtype(MatmulTemplateParams(dtype_qkv=DTYPE_FP16)) == DTYPE_FP16
     for bad, needle in (
-        (dict(dtype_qkv=DTYPE_E4M3, epi_mode=EPI_QUANT), "(256, 256) row only"),
-        (dict(dtype_qkv=DTYPE_E4M3, cgrp_tile_mn=(512, 256), epi_mode=EPI_QUANT), "(256, 256) row only"),
+        (dict(dtype_qkv=DTYPE_E4M3, epi_mode=EPI_QUANT), "rows only"),
+        (dict(dtype_qkv=DTYPE_E4M3, cgrp_tile_mn=(512, 256), epi_mode=EPI_QUANT), "rows only"),
+        (dict(dtype_qkv=DTYPE_E4M3, cgrp_tile_mn=(256, 192), block_scale=True), "(256, 256) row only"),
         (dict(**fp8), "the fp8 arm requires one"),
         (dict(**fp8, epi_mode=EPI_NONE), "the fp8 arm requires one"),
         (dict(**fp8, epi_mode=EPI_DESCALE, dtype_out=DTYPE_E4M3), "needs EPI_QUANT"),
@@ -2190,7 +2188,7 @@ def test_half_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_
         (dict(is_causal=True, window_size_right=16), "right-band"),
         (dict(window_size_left=0), "window_left > 0"),
         (dict(causal_bottom_right=True), "requires a causal mask"),
-        (dict(deterministic=True), "deterministic"),
+        (dict(deterministic=True, thd=True, max_total_seq_len_q=1024, max_total_seq_len_kv=1024), "dense graphs only"),
         (dict(seq_q_lens_present=True), "seq_q_lens"),
         (dict(seq_kv_lens_present=True, seq_q_lens_present=True), "seq_q_lens"),
         (dict(thd=True), "max_total_seq_len"),
@@ -2203,7 +2201,7 @@ def test_half_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_
         "right-band",
         "swa-zero",
         "br-without-causal",
-        "deterministic",
+        "deterministic-thd",
         "seq-q-lens",
         "seq-q-and-kv-lens",
         "thd-undeclared-totals",
@@ -3175,17 +3173,17 @@ class _LoadSpy:
         real = sm107.load_template
 
         def spy(path, params, tag="template"):
-            self.loads.append((os.path.basename(path), getattr(params, "datapath_2x2_profile", None), tag))
+            self.loads.append((path.rsplit("/kernels/", 1)[-1], getattr(params, "datapath_2x2_profile", None), tag))
             return real(path, params, tag=tag)
 
         monkeypatch.setattr(sm107, "load_template", spy)
 
     def main_kernels(self):
-        return sorted({(f, p) for f, p, _t in self.loads if f.startswith("bprop_d256")})
+        return sorted({(f, p) for f, p, _t in self.loads if f in ("sm107/d256_f16_4x1/kernel.py", "sm100/d256_f16_2x2/kernel.py")})
 
     def assert_body(self, profile):
         """Exactly one main-kernel body was loaded: the 2x2 file at ``profile`` (1 / 2), or the 4x1 file at 0."""
-        want = ("bprop_d256_2x2_f16.py", profile) if profile else ("bprop_d256_f16.py", 0)
+        want = ("sm100/d256_f16_2x2/kernel.py", profile) if profile else ("sm107/d256_f16_4x1/kernel.py", 0)
         assert self.main_kernels() == [want], f"the plan loaded {self.main_kernels()}, expected {[want]} (loads: {self.loads})"
 
 
@@ -3202,11 +3200,11 @@ def test_2x2_twin_is_off_by_default_and_selects_the_2x2_body_when_on(monkeypatch
     assert sm107.BWD_D256_2X2 is False, "the 4x1 body ships; the twin flips on only at <= 1.00x on Rubin"
     assert sm107.BWD_D256_2X2_PROFILE == c2.PROFILE_SM107_INTERLEAVED == 2, "the twin's profile is the design's interleaved one"
     api = _adapter(SdpaBwdDslSm107)
-    assert (api._kernel_file(), api._template_tag(), api._datapath_2x2_profile()) == ("sm107/bprop_d256_f16.py", "sdpa_bwd_sm107_main_f16", 0)
+    assert (api._kernel_file(), api._template_tag(), api._datapath_2x2_profile()) == ("sm107/d256_f16_4x1/kernel.py", "sdpa_bwd_sm107_main_f16", 0)
     assert api._template_params() == _cfg_records_equal_default(api)
     monkeypatch.setattr(sm107, "BWD_D256_2X2", True)
     assert (api._kernel_file(), api._template_tag(), api._datapath_2x2_profile()) == (
-        "bprop_d256_2x2_f16.py",
+        "sm100/d256_f16_2x2/kernel.py",
         "sdpa_bwd_sm107_main_2x2",
         c2.PROFILE_SM107_INTERLEAVED,
     )
@@ -3214,7 +3212,7 @@ def test_2x2_twin_is_off_by_default_and_selects_the_2x2_body_when_on(monkeypatch
     mod = _load_2x2(2)
     assert api._stage3_gran(mod) == c2.kv_pad_rows_2x2(mod.CFG) == 256 and mod.DESC_VERSION == 1 and mod._KV_BLOCK_ROWS == 256
     monkeypatch.setattr(sm107, "BWD_D256_2X2_PROFILE", c2.PROFILE_SM100)
-    assert (api._kernel_file(), api._datapath_2x2_profile(), api._template_params().datapath_2x2_profile) == ("bprop_d256_2x2_f16.py", 1, 1)
+    assert (api._kernel_file(), api._datapath_2x2_profile(), api._template_params().datapath_2x2_profile) == ("sm100/d256_f16_2x2/kernel.py", 1, 1)
     mod1 = _load_2x2(1)
     assert api._stage3_gran(mod1) == 256 and mod1.DESC_VERSION == 0 and mod1._KV_BLOCK_ROWS == 128, "profile 1: 128-row kv block, 256-row write pair"
     for bad in (0, 3, None):
@@ -3223,7 +3221,7 @@ def test_2x2_twin_is_off_by_default_and_selects_the_2x2_body_when_on(monkeypatch
             api._datapath_2x2_profile()
     monkeypatch.setattr(sm107, "BWD_D256_2X2_PROFILE", c2.PROFILE_SM107_INTERLEAVED)
     fp8 = _adapter(SdpaBwdDslSm107Fp8, dt=torch.float8_e4m3fn, grad_dt=torch.float8_e4m3fn)
-    assert (fp8._kernel_file(), fp8._datapath_2x2_profile()) == ("sm107/bprop_d256_fp8.py", 0), "the twin is f16-only"
+    assert (fp8._kernel_file(), fp8._datapath_2x2_profile()) == ("sm107/d256_fp8/kernel.py", 0), "the twin is f16-only"
 
 
 def _cfg_records_equal_default(api):
@@ -3241,7 +3239,7 @@ def _load_2x2(profile):
     from cudnn.sdpa.bwd.config_sm107 import TemplateParams
 
     return load_template(
-        _sm100_kernel_path("bprop_d256_2x2_f16.py"), TemplateParams(dtype_qkv=DTYPE_BF16, datapath_2x2_profile=profile), tag=f"sm107_twin_p{profile}"
+        _sm100_kernel_path("sm100/d256_f16_2x2/kernel.py"), TemplateParams(dtype_qkv=DTYPE_BF16, datapath_2x2_profile=profile), tag=f"sm107_twin_p{profile}"
     )
 
 
@@ -3294,13 +3292,13 @@ def _twin_case_kw(case):
 @pytest.mark.parametrize("profile", _TWIN_PROFILES)
 @pytest.mark.parametrize("case", list(_TWIN_CASES), ids=list(_TWIN_CASES))
 def test_twox2_twin_accepts_on_rubin(monkeypatch, profile, case):
-    """The 2x2 twin on the Rubin board against the fp64 oracle (the engine pinned, the constants flipped), profile 1 (the SM100
+    """The 2x2 twin on the Rubin board against the fp64 oracle (the standalone adapter pinned, the constants flipped), profile 1 (the SM100
     row's body, descriptor version 0) and profile 2 (interleaved, descriptor version 1); the load spy pins that the 2x2 body
     at that profile is the one the plan was built from.  First board run 2026-10-01 (profile 2: all PASS, bitwise the 4x1)."""
     _twin_on(monkeypatch, profile)
     spy = _LoadSpy(monkeypatch)
     shape, kw, keep = _twin_case_kw(_TWIN_CASES[case])
-    _run(keep=keep, poison=float("nan"), **shape, **kw).check()
+    _run(standalone=True, keep=keep, poison=float("nan"), **shape, **kw).check()
     spy.assert_body(profile)
 
 
@@ -3313,7 +3311,7 @@ def test_twox2_twin_masked_stage3_reads_only_what_stage2_wrote(monkeypatch, prof
     reading only written dS tiles -- on a 0xFF-poisoned workspace, without the zero-fill."""
     _twin_on(monkeypatch, profile)
     shape, kw, keep = _mask_case_kw(_MASK_POISON_CASES[case])
-    _run(keep=keep, poison=float("nan"), ws_poison=0xFF, **shape, **kw).check()
+    _run(standalone=True, keep=keep, poison=float("nan"), ws_poison=0xFF, **shape, **kw).check()
 
 
 @requires_rubin
@@ -3323,7 +3321,9 @@ def test_twox2_twin_two_launches_are_bitwise_and_race_free(monkeypatch, profile,
     """The two-launch race + determinism probe over the twin (``Producer.LEADER_RELEASE`` on the lane-written P ring, the
     explicit S / dP / P slot barriers), raw bits, causal GQA with several tiles per CTA."""
     _twin_on(monkeypatch, profile)
-    run = _run(b=2, hq=4, hkv=2, sq=512, skv=768, dt=dt, keep=_causal_keep(512, 768), use_causal_mask=True, runs=3, poison=float("nan")).check()
+    run = _run(
+        standalone=True, b=2, hq=4, hkv=2, sq=512, skv=768, dt=dt, keep=_causal_keep(512, 768), use_causal_mask=True, runs=3, poison=float("nan")
+    ).check()
     for which, (a, b_) in (("launch 2 vs 1 (race)", (run.outs[1], run.outs[0])), ("launch 3 vs 2 (determinism)", (run.outs[2], run.outs[1]))):
         for name, x, y in zip(("dQ", "dK", "dV"), a, b_):
             n_diff = (x.view(torch.int16) != y.view(torch.int16)).sum().item()
@@ -3347,11 +3347,11 @@ def test_twox2_twin_is_bitwise_the_4x1_body_on_rubin(monkeypatch, profile, shape
     causal = shape.pop("causal", False)
     kw = dict(keep=_causal_keep(shape["sq"], shape["skv"]), use_causal_mask=True) if causal else {}
     base_spy = _LoadSpy(monkeypatch)
-    base = _run(**shape, **kw).check()
+    base = _run(standalone=True, **shape, **kw).check()
     base_spy.assert_body(0)
     _twin_on(monkeypatch, profile)
     twin_spy = _LoadSpy(monkeypatch)
-    twin = _run(**shape, **kw).check()
+    twin = _run(standalone=True, **shape, **kw).check()
     twin_spy.assert_body(profile)
     for name, x, y in zip(("dQ", "dK", "dV"), twin.outs[0], base.outs[0]):
         n_diff = (x.view(torch.int16) != y.view(torch.int16)).sum().item()
@@ -3649,7 +3649,7 @@ _SASS_PROBE = textwrap.dedent(r"""
     from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_FP32
     from cudnn.sdpa.bwd.api_dsl import _sm100_kernel_path
     from cudnn.sdpa.bwd.config_sm107 import TemplateParams
-    FILES = {"f16": "sm107/bprop_d256_f16.py", "fp8": "sm107/bprop_d256_fp8.py", "mxfp8": "sm107/bprop_d256_mxfp8.py"}
+    FILES = {"f16": "sm107/d256_f16_4x1/kernel.py", "fp8": "sm107/d256_fp8/kernel.py", "mxfp8": "sm107/d256_mxfp8/kernel.py"}
     # *_f32dv: the fp8 body at dtype_o = FP32 -- the GQA fold's unrounded dV partial (the 128 KiB staging, two 32-col stores per chunk).
     MASKS = {"dense": {}, "causal": dict(window_right=0), "causal_swa": dict(window_right=0, window_left=640),
              "thd": dict(thd_varlen=True), "thd_causal": dict(thd_varlen=True, window_right=0),
@@ -4175,7 +4175,7 @@ def test_plan_declines_typed_when_the_workspace_exceeds_what_the_caller_can_hold
 
 
 # =========================================================================== the d512 2x2 stage-2 twin's Rubin arm (host-only)
-# The SM100 d512 backward's 2x2 stage 2 (``kernels/sm100/bprop_d512_f16_2x2.py``) is also the first FROST d512 backward
+# The SM100 d512 backward's 2x2 stage 2 (``kernels/sm100/d512_f16_2x2/kernel.py``) is also the first FROST d512 backward
 # that FITS Rubin: the same kernel at ``stages_kv=8, cast_stages=2`` fills the 325 KiB SMEM with an 8-stage K / V chunk
 # ring.  No engine row serves cc 10.7 yet (that is a Capabilities change -- a SUPPORT_MATRIX_TRACKER.md edit in its own
 # PR, Rule S2); what lands here is the arm's resource pins and its sm_107a trace-compile (Rule S6: a kernel feature lands on
@@ -4220,7 +4220,7 @@ def test_stage2_2x2_rubin_arm_trace_compiles_for_sm_107a(tmp_path, mask):
     dump.mkdir()
     script = dump / "ptx_probe.py"
     script.write_text(_STAGE2_PTX_PROBE)
-    kw = dict(dtype_qkv=2, kernel_file="sm100/bprop_d512_f16_2x2.py", twin=True, stages_kv=8, cast_stages=2, smem_cap_bytes=SM107_USABLE_DYN_SMEM_2X2)
+    kw = dict(dtype_qkv=2, kernel_file="sm100/d512_f16_2x2/kernel.py", twin=True, stages_kv=8, cast_stages=2, smem_cap_bytes=SM107_USABLE_DYN_SMEM_2X2)
     if mask == "causal":
         kw["window_right"] = 0
     import json

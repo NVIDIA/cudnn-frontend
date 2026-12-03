@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 import torch
 import torch.utils.checkpoint
-from causal_conv1d.cutedsl.reference import causal_conv1d_bulk_reference
+from causal_conv1d.cutedsl.causal_conv1d_reference import causal_conv1d_bulk_reference
 
 pytestmark = [
     pytest.mark.L1,
@@ -26,7 +26,7 @@ def _require_native_route() -> None:
         pytest.skip(f"CuTe DSL dependencies unavailable: {error}")
     installed, version = cutedsl_state()
     if not installed or cutedsl_too_old(version):
-        pytest.skip("causal_conv1d state requires nvidia-cutlass-dsl>=4.7.0")
+        pytest.skip("causal_conv1d state requires nvidia-cutlass-dsl>=4.8.0")
     capability = torch.cuda.get_device_capability()
     if not is_functional_arch(capability):
         pytest.skip(f"unsupported compute capability {capability}")
@@ -257,3 +257,153 @@ def test_public_packed_bias_backward_under_nonreentrant_checkpoint() -> None:
     assert x.grad is not None
     assert weight.grad is not None
     assert bias.grad is not None
+
+
+@pytest.mark.parametrize(
+    "batch,channels,tokens,offsets",
+    [(2, 264, 1, None), (2, 1, 17, None), (1, 264, 1, (0, 1))],
+    ids=("dense_t1", "dense_d1", "packed_one_token"),
+)
+def test_row_major_input_with_a_size_one_dim_takes_the_native_route(batch, channels, tokens, offsets) -> None:
+    """A row-major ``[B, D, T]`` input is contiguous in its ``[B, T, D]`` transpose when ``T == 1`` or ``D == 1``, so the route
+    admits it, but that transpose carries a free stride on the size-1 dim.  It must run, and match the same values passed
+    through the channel-last allocation bitwise (output, final state and every gradient)."""
+
+    _require_native_route()
+    from cudnn.ops.causal_conv1d import (
+        _get_causal_conv1d_last_route,
+        causal_conv1d,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(20261101 + channels + tokens)
+    num_sequences = len(offsets) - 1 if offsets is not None else batch
+    cu_seqlens = None if offsets is None else torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    values = torch.randn((batch, tokens, channels), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    weight0 = torch.randn((channels, 4), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    bias0 = torch.randn(channels, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    initial0 = torch.randn((num_sequences, channels, 3), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    dy_values = torch.randn((batch, tokens, channels), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    d_final = torch.randn((num_sequences, channels, 3), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+
+    results = {}
+    for layout in ("channel_last", "row_major"):
+        if layout == "channel_last":
+            x = values.clone().transpose(1, 2)
+            dy = dy_values.clone().transpose(1, 2)
+        else:
+            x = values.transpose(1, 2).clone(memory_format=torch.contiguous_format)
+            dy = dy_values.transpose(1, 2).clone(memory_format=torch.contiguous_format)
+            assert x.stride() != values.clone().transpose(1, 2).stride(), "the layouts must differ in stride"
+        x.requires_grad_()
+        weight = weight0.clone().requires_grad_()
+        bias = bias0.clone().requires_grad_()
+        initial = initial0.clone().requires_grad_()
+        y, final = causal_conv1d(x, weight, bias, "silu", cu_seqlens=cu_seqlens, initial_states=initial, return_final_states=True)
+        assert _get_causal_conv1d_last_route() == "native-autograd"
+        torch.autograd.backward((y, final), (dy, d_final))
+        results[layout] = [t.contiguous() for t in (y.detach(), final.detach(), x.grad, weight.grad, bias.grad, initial.grad)]
+
+    for name, a, b in zip(("y", "final", "dx", "dweight", "dbias", "dinitial"), results["channel_last"], results["row_major"]):
+        if name in ("dweight", "dbias"):  # FP32 atomics outside deterministic mode
+            torch.testing.assert_close(b, a, atol=1e-2, rtol=1e-2)
+        else:
+            assert torch.equal(a, b), name
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("deterministic", [False, True], ids=("atomic", "deterministic"))
+def test_packed_sequence_count_reuses_one_plan(monkeypatch, deterministic: bool) -> None:
+    """Packed N varies per microbatch at fixed total_T; one fwd and one bwd plan serve every N.
+
+    Each shared-plan result must also equal a plan compiled for that exact N.
+    """
+
+    _require_native_route()
+    import importlib
+
+    from cudnn.causal_conv1d_bulk_sm100 import api as forward_api
+
+    # ``cudnn.ops`` re-exports the function under the module's name.
+    semantic = importlib.import_module("cudnn.ops.causal_conv1d")
+
+    compiles = {"forward": 0, "training": 0}
+    compile_training = semantic._compile_causal_conv1d_training_backend
+    compile_forward = forward_api.CausalConv1dBulkFwdSm100.compile
+
+    def count_training(*args, **kwargs):
+        compiles["training"] += 1
+        return compile_training(*args, **kwargs)
+
+    def count_forward(self):
+        if self._compiled_kernel is None:
+            compiles["forward"] += 1
+        return compile_forward(self)
+
+    monkeypatch.setattr(semantic, "_compile_causal_conv1d_training_backend", count_training)
+    monkeypatch.setattr(forward_api.CausalConv1dBulkFwdSm100, "compile", count_forward)
+    monkeypatch.setattr(semantic, "_CAUSAL_CONV1D_TRAINING_CACHE", type(semantic._CAUSAL_CONV1D_TRAINING_CACHE)())
+    monkeypatch.setattr(forward_api, "_API_CACHE", type(forward_api._API_CACHE)())
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: deterministic)
+
+    generator = torch.Generator(device="cuda").manual_seed(20261119 + int(deterministic))
+    tokens, channels = 517, 264
+    offsets_by_count = {
+        1: (0, tokens),
+        3: (0, 5, 300, tokens),
+        7: (0, 1, 2, 3, 130, 131, 400, tokens),
+        40: tuple(range(0, 40 * 3, 3)) + (tokens,),
+    }
+    weight0 = torch.randn((channels, 4), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+    bias0 = None if deterministic else torch.randn(channels, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+
+    def run(offsets, x0, dy0, initial0, d_final):
+        cu_seqlens = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+        x = x0.clone().transpose(1, 2).requires_grad_()
+        weight = weight0.clone().requires_grad_()
+        bias = None if bias0 is None else bias0.clone().requires_grad_()
+        initial = initial0.clone().requires_grad_()
+        y, final = semantic.causal_conv1d(x, weight, bias, "silu", cu_seqlens=cu_seqlens, initial_states=initial, return_final_states=True)
+        torch.autograd.backward((y, final), (dy0.transpose(1, 2), d_final))
+        return [t.contiguous() for t in (y.detach(), final.detach(), x.grad, weight.grad, initial.grad)]
+
+    cases = {}
+    for count, offsets in offsets_by_count.items():
+        x0 = torch.randn((1, tokens, channels), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+        dy0 = torch.randn((1, tokens, channels), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+        initial0 = torch.randn((count, channels, 3), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+        d_final = torch.randn((count, channels, 3), device="cuda", dtype=torch.bfloat16, generator=generator) * 0.25
+        cases[count] = (offsets, x0, dy0, initial0, d_final)
+
+    shared = {count: run(*case) for count, case in cases.items()}
+    assert compiles == {"forward": 1, "training": 1}
+
+    for count, case in cases.items():
+        semantic._CAUSAL_CONV1D_TRAINING_CACHE.clear()
+        forward_api._API_CACHE.clear()
+        exact = run(*case)
+        for name, a, b in zip(("y", "final", "dx", "dweight", "dinitial"), shared[count], exact):
+            if name == "dweight" and not deterministic:  # FP32 atomics
+                torch.testing.assert_close(a, b, atol=1e-2, rtol=1e-2)
+            else:
+                assert torch.equal(a, b), (count, name)
+
+        offsets, x0, dy0, initial0, d_final = case
+        cu_seqlens = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+        reference_x = x0.float().requires_grad_()
+        reference_initial = initial0.float().requires_grad_()
+        expected, expected_full_final = causal_conv1d_bulk_reference(
+            reference_x,
+            weight0.float(),
+            bias=None if bias0 is None else bias0.float(),
+            cu_seqlens=cu_seqlens,
+            initial_state=torch.cat((torch.zeros_like(reference_initial[..., :1]), reference_initial), dim=-1),
+        )
+        torch.autograd.backward(
+            (expected, expected_full_final),
+            (dy0.float(), torch.cat((torch.zeros_like(d_final[..., :1]), d_final), dim=-1).float()),
+        )
+        y, final, dx, _, dinitial = shared[count]
+        torch.testing.assert_close(y.transpose(1, 2).float(), expected, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(final.float(), expected_full_final[..., 1:], atol=0, rtol=0)
+        torch.testing.assert_close(dx.transpose(1, 2).float(), reference_x.grad, atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(dinitial.float(), reference_initial.grad, atol=5e-2, rtol=5e-2)

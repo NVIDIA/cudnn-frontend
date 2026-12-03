@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import csv
 import fnmatch
+import getpass
 import os
 import re
 import shlex
@@ -25,9 +26,17 @@ import torch
 from cudnn.conv.frost.tile_config import ConvTileConfig, by_name
 from cudnn.engines.engine_ids import is_backend_engine
 
-_L2_BYTES = 126 * 1024 * 1024  # B200 class
+_L2_BYTES_FALLBACK = 126 * 1024 * 1024  # only when the device cannot report its own L2 size
 _AUTO_POOL_BUDGET_BYTES = 4 * 1024 * 1024 * 1024
 _AUTO_NBUF_CAP = 1024
+
+
+def _l2_bytes() -> int:
+    """L2 size of the benchmark device, so the rotation pool stays larger than that cache."""
+    try:
+        return int(torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size)
+    except (AttributeError, RuntimeError):
+        return _L2_BYTES_FALLBACK
 
 
 @dataclass(frozen=True)
@@ -71,6 +80,15 @@ class BenchmarkResult:
     elapsed_ms: float
     stats: tuple[KernelStats, ...] = ()
     error: str = ""
+
+
+def frost_conv_unsupported_reason() -> Optional[str]:
+    """Why the FROST conv engines cannot serve the current GPU, or ``None``: they
+    compile for SM100 and SM103 only."""
+    major, minor = torch.cuda.get_device_capability()
+    if (major, minor) not in ((10, 0), (10, 3)):
+        return f"FROST conv needs an SM100 or SM103 GPU; found SM{major}{minor}, skipping."
+    return None
 
 
 def select_tile_configs(spec: Optional[str], heuristic_config: str, configs: Sequence[ConvTileConfig]) -> list[str]:
@@ -152,7 +170,7 @@ def resolve_nbuf(spec: str, per_set_bytes: int) -> int:
         except ValueError as exc:
             raise ValueError("--rotate-buffers must be 'auto' or a positive integer") from exc
 
-    nbuf = max(2, -(-int(1.5 * _L2_BYTES) // per_set_bytes))
+    nbuf = max(2, -(-int(1.5 * _l2_bytes()) // per_set_bytes))
     budget = _AUTO_POOL_BUDGET_BYTES
     if torch.cuda.is_available():
         free, _total = torch.cuda.mem_get_info()
@@ -230,18 +248,18 @@ def _report_tag(implementation: str, tile_config: Optional[str]) -> str:
 @contextmanager
 def _report_prefix(script: str, output: Optional[str], implementation: str, tile_config: Optional[str] = None):
     tag = _report_tag(implementation, tile_config)
-    if output is None:
-        stem = os.path.splitext(os.path.basename(script))[0]
-        with tempfile.TemporaryDirectory(prefix=f"{stem}_{tag}_") as workdir:
-            yield os.path.join(workdir, "report")
-        return
+    stem = os.path.splitext(os.path.basename(script))[0]
+    with tempfile.TemporaryDirectory(prefix=f"{stem}_{tag}_") as workdir:
+        if output is None:
+            yield os.path.join(workdir, "report"), workdir
+            return
 
-    base = os.path.abspath(os.path.expanduser(output))
-    if base.endswith(".nsys-rep"):
-        base = base[: -len(".nsys-rep")]
-    report_prefix = f"{base}_{tag}"
-    os.makedirs(os.path.dirname(report_prefix), exist_ok=True)
-    yield report_prefix
+        base = os.path.abspath(os.path.expanduser(output))
+        if base.endswith(".nsys-rep"):
+            base = base[: -len(".nsys-rep")]
+        report_prefix = f"{base}_{tag}"
+        os.makedirs(os.path.dirname(report_prefix), exist_ok=True)
+        yield report_prefix, workdir
 
 
 def profile(
@@ -251,6 +269,7 @@ def profile(
     shape: ConvShape,
     nbuf: int,
     tile_config: Optional[str] = None,
+    extra_inner: Sequence[str] = (),
 ) -> list[KernelStats]:
     nsys = "/usr/local/bin/nsys" if os.path.exists("/usr/local/bin/nsys") else shutil.which("nsys")
     if nsys is None:
@@ -284,8 +303,10 @@ def profile(
         inner += ["--check-correctness"]
     if tile_config is not None:
         inner += ["--_tile-config", tile_config]
+    if extra_inner:
+        inner += list(extra_inner)
 
-    with _report_prefix(script, args.output, implementation, tile_config) as report_prefix:
+    with _report_prefix(script, args.output, implementation, tile_config) as (report_prefix, workdir):
         profile_command = [
             nsys,
             "profile",
@@ -301,7 +322,13 @@ def profile(
         ]
         print(f"  + {shlex.join(profile_command)}", flush=True)
         env = os.environ.copy()
-        env.setdefault("TMPDIR", tempfile.gettempdir())
+        base_tmp = env.get("TMPDIR") or tempfile.gettempdir()
+        user = env.get("USER") or env.get("USERNAME") or getpass.getuser()
+        env.setdefault("CUTE_DSL_CACHE_DIR", os.path.join(base_tmp, user, "cutlass_python_cache"))
+        # Give each nsys invocation its own TMPDIR so its SessionManager teardown
+        # ($TMPDIR/nvidia/nsight_systems) cannot delete another concurrent session's
+        # quadd_session_* directory on a shared filesystem.
+        env["TMPDIR"] = env["TMP"] = env["TEMP"] = workdir
 
         if args.verbose:
             result = subprocess.run(profile_command, stdout=None, stderr=subprocess.PIPE, text=True, env=env)
@@ -363,7 +390,7 @@ def make_parser(description: str, default_shape: str, configs_help: str) -> argp
     parser.add_argument("--_nsys-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--_implementation", choices=("frost", "cudnn"), help=argparse.SUPPRESS)
     parser.add_argument("--_tile-config", help=argparse.SUPPRESS)
-    parser.add_argument("-v", "--verbose", action="store_true", help="If enabled, print more debug messages")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Print worker output, kernel timings, and full failure diagnostics")
     return parser
 
 
@@ -401,6 +428,8 @@ def run_sweep(
     except RuntimeError as exc:
         if not allow_missing_cudnn:
             raise
+        if args.verbose:
+            print(str(exc), file=sys.stderr, flush=True)
         lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
         message = lines[-1] if lines else type(exc).__name__
         print(f"  [native cuDNN baseline unavailable: {message[:160]}]", flush=True)
@@ -415,6 +444,8 @@ def run_sweep(
             if args.verbose:
                 print_kernel_breakdown(config_name, stats, args.iters)
         except RuntimeError as exc:
+            if args.verbose:
+                print(str(exc), file=sys.stderr, flush=True)
             lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
             message = lines[-1] if lines else type(exc).__name__
             result = BenchmarkResult(config_name, float("inf"), error=message[:160])

@@ -6,7 +6,7 @@ import torch
 
 from cudnn.api_base import get_device_type
 from gemm.cutedsl.test_grouped_gemm_canonical_layouts import SF_PHYSICAL_PERMUTE
-from gemm.cutedsl.test_grouped_gemm_wrapper_memo import mxfp8_inputs, glu_block_scaled_call, raw_bytes
+from gemm.cutedsl.test_grouped_gemm_wrapper_memo import install_memo, mxfp8_inputs, glu_block_scaled_call, raw_bytes
 
 pytestmark = pytest.mark.L0
 
@@ -123,6 +123,65 @@ def test_glu_canonical_graph_changed_inputs():
     assert_outputs_equal(result, legacy, 2048)
 
 
+@pytest.mark.parametrize("entry", ["swiglu", "glu"])
+def test_block_scaled_wrapper_cache_separates_devices(monkeypatch, entry):
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from cudnn.gemm.cutedsl.grouped.swiglu import api as swiglu_api
+
+    first = torch.cuda.current_device()
+    other = next((i for i in range(torch.cuda.device_count()) if i != first and torch.cuda.get_device_capability(i)[0] == 10), None)
+    if other is None:
+        pytest.skip("two SM100+ CUDA devices are required")
+    monkeypatch.setattr(swiglu_api, "_cache_of_GroupedGemmSwigluSm100Objects", {})
+    monkeypatch.setattr(glu_api, "_cache_of_GroupedGemmGluSm100Objects", {})
+    monkeypatch.setattr(glu_api, "_glu_wrapper_memo", {})
+    source = natural_inputs(mxfp8_inputs([256] * 4))
+    host = {name: value.cpu() if isinstance(value, torch.Tensor) else value for name, value in source.items()}
+    wrapper = swiglu_api.grouped_gemm_swiglu_wrapper_sm100 if entry == "swiglu" else glu_api.grouped_gemm_glu_wrapper_sm100
+
+    def call(inputs):
+        return wrapper(
+            a_tensor=inputs["a_tensor"],
+            b_tensor=inputs["b_tensor"],
+            sfa_tensor=inputs["sfa_tensor"],
+            sfb_tensor=inputs["sfb_tensor"],
+            padded_offsets=inputs["padded_offsets_tensor"],
+            alpha_tensor=inputs["alpha_tensor"],
+            prob_tensor=inputs["prob_tensor"],
+            norm_const_tensor=inputs["norm_const_tensor"],
+            d_dtype=torch.float8_e4m3fn,
+            sf_vec_size=32,
+        )
+
+    retained = {}
+    graphs = []
+    try:
+        for device in (first, other):
+            with torch.cuda.device(device):
+                inputs = {name: value.to(device=device) if isinstance(value, torch.Tensor) else value for name, value in host.items()}
+                call(inputs)  # Compile once on each device, without clearing the shared caches.
+                stream = torch.cuda.Stream(device=device)
+                stream.wait_stream(torch.cuda.current_stream(device))
+                graph = torch.cuda.CUDAGraph()
+                graphs.append((device, graph))
+                with torch.cuda.graph(graph, stream=stream):
+                    captured = call(inputs)
+                retained[device] = inputs, graph, captured
+
+        for device in (first, other, first):
+            with torch.cuda.device(device):
+                inputs, graph, captured = retained[device]
+                inputs["alpha_tensor"].mul_(0.5)
+                expected = call(inputs)
+                graph.replay()
+                torch.cuda.synchronize()
+                assert_outputs_equal(captured, expected, 1024)
+    finally:
+        for device, graph in graphs:
+            with torch.cuda.device(device):
+                graph.reset()
+
+
 @pytest.mark.parametrize("natural_operand", ["a_tensor", "b_tensor", "sfa_tensor", "sfb_tensor", "prob_tensor"])
 def test_glu_mixed_layouts(natural_operand):
     inputs = mxfp8_inputs([512] * 4)
@@ -170,7 +229,7 @@ def test_glu_canonical_reuses_compilation_for_new_m(monkeypatch, dynamic, flat):
     from cudnn.gemm.cutedsl.grouped.glu import api
 
     monkeypatch.setenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", dynamic)
-    monkeypatch.setattr(api, "_glu_wrapper_memo", {})
+    install_memo(monkeypatch, api, "_glu_wrapper_memo")
     monkeypatch.setattr(api, "_cache_of_GroupedGemmGluSm100Objects", {})
     for m in (1024, 2048, 1024):
         inputs = allocate_grouped_gemm_input_tensors(

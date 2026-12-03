@@ -14,11 +14,12 @@ forward/backward in `../attention_training`):
 
 ## Backends
 
-The configs sweep the two cuDNN frontend paths only:
+The configs sweep three cuDNN frontend paths:
 
 | Backend | What it measures |
 |---|---|
 | `cudnn` | cuDNN frontend graph API, native backend engines only (heur A + FALLBACK; the FROST SDPA engines are deselected by name, since the SM100/SM120 f16 rows are default candidates), contiguous KV |
+| `cudnn_auto` | the same graph with the frontend's **default dispatch**: no engine deselected or pinned, FROST opt-in unset, so graduated FROST rows compete through placement exactly as for a user; the plan the heuristics picked is recorded per case. Compare it with the faster of `cudnn` / `cudnn_oss` (`python -m benchmark.heuristics_regret`) |
 | `cudnn_oss` | the same graph planned with `heur_mode.OPENSOURCE` and `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`: only the frontend's open-source engines (frost python engines + the backend's OSS candidates) may serve it; the winning plan is recorded per case |
 
 Unsupported combinations are recorded (not hidden) and show up as blank slots
@@ -60,8 +61,21 @@ batches. The 9-head video DiT is not head-shardable and runs whole-model
 additionally sweeps the KV-cache dtype (`kv_cache_dtypes`): this corresponds
 to the fp8-KV-cache serving configuration, realized on the cudnn paths as
 the full fp8 attention graph (q/k/v/o e4m3 with unit descales). Sinks
-(`has_sink`) add per-head attention-sink logits (gpt-oss-style; not wired
-into the fp8 graph — those cases record as unsupported).
+(`has_sink`) add per-head attention-sink logits (gpt-oss-style), in the bf16
+and the fp8 graph alike.
+
+**Serving form of the cuDNN call.** `kv_layouts=["dense", "paged"]` runs each
+cudnn leg twice. `dense` is contiguous K/V. `paged` is what a serving stack
+hands cuDNN (FlashInfer's cudnn backend): K/V in an HND page pool behind a
+*shuffled* block table (a live cache is fragmented), per-request
+`seq_len_q/kv` with a padding mask, and THD Q/O (ragged offsets) for a
+prefill. `kv_min_fills=[1.0, 0.25]` adds decode batches whose caches differ in
+length: each request's KV length is drawn (seeded) from
+[0.25 * kv_len, kv_len] (batch > 1 only; the paged cudnn legs and flashinfer).
+FLOPs and bytes are counted at each request's own lengths. The CSV carries
+`kv_layout` and `kv_min_fill`, and the charts give those rows their own
+clusters. `llama`, `qwen35`, `gpt_oss`, `deepseek_v4` and `kimi_k3` enable
+both axes.
 
 MLA models run **absorbed** in generation (`kind="mla_absorbed"`: K reads the
 full record, V a leading slice of the *same* record, so KV bytes are counted
@@ -76,7 +90,12 @@ python -m benchmark.attention_inference.runner --config llama
 python -m benchmark.attention_inference.runner --config kimi_k3 --dry-run
 python -m benchmark.attention_inference.runner --config llama --backend cudnn_oss
 python -m benchmark.attention_inference.runner --config llama --phase generation
+python -m benchmark.attention_inference.runner --config serving_prefill --replot results/serving_prefill/<gpu>/serving_prefill_<ts>.csv
 ```
+
+`--replot` redraws a config's charts from an existing results CSV without
+benchmarking (e.g. after a chart-code change); they land in `--output-dir` or
+the config's output dir.
 
 Results are organized per architecture as `results/<config>/<gpu>/`, each
 holding the CSV plus two charts: `<config>_context.webp` (subplots stacked by
@@ -84,14 +103,37 @@ prefill kind) and `<config>_generation.webp` (subplots stacked by MTP width).
 Every expanded case owns an x slot whether or not it ran, so coverage gaps
 are visible. Architectures are reported in isolation, never merged.
 
+## Resuming a sweep
+
+Pass `--checkpoint` with a new path to write successful results as cases complete.
+After an interruption, add `--resume` to pick up from that checkpoint.
+
+```bash
+python -m benchmark.attention_inference.runner --config llama --backend cudnn --checkpoint llama.sqlite
+python -m benchmark.attention_inference.runner --config llama --backend cudnn --checkpoint llama.sqlite --resume
+```
+
+The checkpoint is a SQLite file and has its own path. The runner retries failed
+or interrupted cases and reuses successful cases with identical options. The final
+CSV and charts include the current selection in sweep order, with one row per
+case. Use the same GPU, benchmark source, software versions, and runtime settings
+when resuming. The runner reports a mismatch before reusing any results.
+
 ## Measurement notes
 
-- Timing is CUDA events around the steady-state call, median of
-  `num_iterations`, after warmup. All host-side planning (graph build,
-  workspace, page tables) happens **outside** the timed region: this measures
-  per-step device cost.
+- TFLOPS counts the QK and PV multiplies over each request's unmasked query/key pairs.
+  Causal chunks and multi-token decode use bottom-right alignment. A causal window
+  of width W includes at most W keys per query, including the diagonal.
+- The default timing is the median of `num_iterations` profiler samples,
+  each summing the matched CUDA kernel durations after an L2 flush. Setup and
+  warmup happen outside the timed region.
+- On the single-case script, `--graph_replay N` captures `N` cuDNN executions
+  in one CUDA graph and uses CUDA events to report median time per execution
+  during warm replay. Results are tagged `[graph-replay xN]`. Compare runs
+  using the same timing mode.
 - Peak-bandwidth table for % SOL lives in `benchmark_single_attention.py`
-  (`PEAK_BW_GBPS`); override with `CUDNN_BENCH_PEAK_BW_GBPS=<GB/s>`.
+  (`PEAK_BW_GBPS`). GH200 uses the CUDA-reported memory clock and bus width for its
+  HBM variant. Set `CUDNN_BENCH_PEAK_BW_GBPS=<GB/s>` to supply a peak explicitly.
 - fp8 KV on the cudnn paths runs the fp8 attention graph (q/k/v e4m3, unit
   descales).
 - cuDNN `sink_token` does not support s_q==1; sink decode rows on cudnn

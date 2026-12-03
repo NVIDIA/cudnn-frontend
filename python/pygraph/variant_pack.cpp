@@ -16,6 +16,7 @@
 #include "variant_pack.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -46,9 +47,13 @@ namespace {
 constexpr int kTypeCacheSlots = 8;
 
 struct TypeCache {
+    py::ft_mutex mutex;
     PyTypeObject *types[kTypeCacheSlots]     = {};
     DLPackExchangeAPI *apis[kTypeCacheSlots] = {};
-    int count                                = 0;
+    // Entries are append-only and never modified or reclaimed after publication.
+    // A release store publishes both arrays; readers acquire the prefix length
+    // once and never inspect slots beyond that immutable prefix.
+    std::atomic<int> count{0};
 };
 
 TypeCache &
@@ -80,11 +85,14 @@ compatible_api(DLPackExchangeAPI *api) {
 // swallowed and the caller falls back to reading the buffer from python.
 DLPackExchangeAPI *
 exchange_api_for(PyObject *obj) {
-    PyTypeObject *type = Py_TYPE(obj);
-    TypeCache &cache   = type_cache();
-    for (int i = 0; i < cache.count; i++) {
+    PyTypeObject *type  = Py_TYPE(obj);
+    TypeCache &cache    = type_cache();
+    const int published = cache.count.load(std::memory_order_acquire);
+    for (int i = 0; i < published; i++) {
         if (cache.types[i] == type) return cache.apis[i];
     }
+    // Attribute lookup and capsule destruction can run Python and re-enter
+    // this function. Never hold the cache mutex across either operation.
     PyObject *capsule      = PyObject_GetAttrString(reinterpret_cast<PyObject *>(type), "__dlpack_c_exchange_api__");
     DLPackExchangeAPI *api = nullptr;
     if (capsule == nullptr) {
@@ -103,11 +111,19 @@ exchange_api_for(PyObject *obj) {
     // type that got collected could be replaced by a different type allocated
     // at the same address, and this would hand out its vtable. The cache never
     // evicts, so this pins at most kTypeCacheSlots types.
-    if (api != nullptr && cache.count < kTypeCacheSlots) {
-        Py_INCREF(reinterpret_cast<PyObject *>(type));
-        cache.types[cache.count] = type;
-        cache.apis[cache.count]  = api;
-        cache.count++;
+    if (api != nullptr) {
+        py::ft_lock_guard lock(cache.mutex);
+        const int count = cache.count.load(std::memory_order_relaxed);
+        // Another thread (or a reentrant lookup) may have published it first.
+        for (int i = 0; i < count; i++) {
+            if (cache.types[i] == type) return cache.apis[i];
+        }
+        if (count < kTypeCacheSlots) {
+            Py_INCREF(reinterpret_cast<PyObject *>(type));
+            cache.types[count] = type;
+            cache.apis[count]  = api;
+            cache.count.store(count + 1, std::memory_order_release);
+        }
     }
     return api;
 }
@@ -242,6 +258,19 @@ void
 in_axis_order_of(std::vector<int64_t> &shape, std::vector<int64_t> &stride, const std::vector<int64_t> &reference) {
     const size_t n = shape.size();
     if (n != stride.size() || n != reference.size()) return;
+    // Stable descending sorts preserve index order at ties. If every pair has
+    // the same inversion in both stride vectors, the permutation is identity.
+    // Bound the quadratic check; larger ranks keep the original sorting path.
+    if (n <= 8) {
+        bool identity = true;
+        for (size_t i = 0; identity && i < n; ++i)
+            for (size_t j = i + 1; j < n; ++j)
+                if ((stride[i] < stride[j]) != (reference[i] < reference[j])) {
+                    identity = false;
+                    break;
+                }
+        if (identity) return;
+    }
     std::vector<size_t> by_stride(n), ref(n);
     for (size_t i = 0; i < n; i++) by_stride[i] = ref[i] = i;
     std::stable_sort(by_stride.begin(), by_stride.end(), [&](size_t a, size_t b) { return stride[a] > stride[b]; });
@@ -456,6 +485,41 @@ class OperandBuffer {
         return new OperandBuffer(out, tensor_.device.device_id);
     }
 
+    // A checked metadata-only view; logical index mapping is proved by the caller.
+    OperandBuffer *
+    metadata_view(const std::vector<int64_t> &shape, const std::vector<int64_t> &strides) const {
+        return make_metadata_view(shape, strides, source_geometry());
+    }
+
+    // Fold only affine leading batch axes. Unlike reshape, this preserves the
+    // matrix strides and gaps between matrices; it never copies or owns storage.
+    OperandBuffer *
+    flatten_batch() const {
+        const auto &shape = operand_.shape;
+        if (shape.size() < 2) throw py::value_error("matrix batch view requires rank >= 2");
+        const auto strides = view_strides();
+        const auto source  = checked_geometry(shape, strides);
+        const size_t row = shape.size() - 2, column = shape.size() - 1;
+        int64_t pitch = 0;
+        bool active   = false;
+        for (size_t i = 0; i < row; ++i)
+            if (shape[i] != 1) {
+                pitch  = strides[i];
+                active = true;
+            }
+        if (!active)
+            pitch = row > 0 ? strides[row - 1]
+                            : std::max(checked_multiply(shape[row], strides[row]),
+                                       checked_multiply(shape[column], strides[column]));
+        int64_t batch = 1;
+        for (size_t i = row; i-- > 0;) {
+            if (shape[i] != 1 && (pitch == 0 || strides[i] != checked_multiply(pitch, batch)))
+                throw py::value_error("matrix batch axes are not affine and cannot be folded without copying");
+            batch = checked_multiply(batch, shape[i]);
+        }
+        return make_metadata_view({batch, shape[row], shape[column]}, {pitch, strides[row], strides[column]}, source);
+    }
+
     // The same memory with its axes relabelled; exact for a strided operand too.
     OperandBuffer *
     permute(const std::vector<int64_t> &axes) const {
@@ -532,6 +596,76 @@ class OperandBuffer {
     }
 
    private:
+    struct ViewGeometry {
+        int64_t volume;
+        int64_t storage_span;
+    };
+
+    static int64_t
+    checked_multiply(int64_t a, int64_t b) {
+        if (a < 0 || b < 0 || (b != 0 && a > std::numeric_limits<int64_t>::max() / b))
+            throw py::value_error("metadata view exceeds positive signed 64-bit geometry");
+        return a * b;
+    }
+
+    static ViewGeometry
+    checked_geometry(const std::vector<int64_t> &shape, const std::vector<int64_t> &strides) {
+        if (shape.empty() || shape.size() != strides.size())
+            throw py::value_error("metadata view requires matching nonempty shape and strides");
+        ViewGeometry result{1, 1};
+        for (size_t i = 0; i < shape.size(); ++i) {
+            if (shape[i] <= 0 || strides[i] < 0)
+                throw py::value_error("metadata view geometry requires positive extents and nonnegative strides");
+            result.volume      = checked_multiply(result.volume, shape[i]);
+            const int64_t term = checked_multiply(shape[i] - 1, strides[i]);
+            if (result.storage_span > std::numeric_limits<int64_t>::max() - term)
+                throw py::value_error("metadata view exceeds signed 64-bit storage span");
+            result.storage_span += term;
+        }
+        return result;
+    }
+
+    std::vector<int64_t>
+    view_strides() const {
+        if (!operand_.stride.empty()) return operand_.stride;
+        std::vector<int64_t> dense(operand_.shape.size());
+        int64_t pitch = 1;
+        for (size_t i = operand_.shape.size(); i-- > 0;) {
+            dense[i] = pitch;
+            if (operand_.shape[i] <= 0) throw py::value_error("metadata view requires positive extents");
+            pitch = checked_multiply(pitch, operand_.shape[i]);
+        }
+        return dense;
+    }
+
+    ViewGeometry
+    source_geometry() const {
+        // The normal pack already has strides; do not copy that vector just
+        // to inspect it. Only compact producer metadata needs dense expansion.
+        if (!operand_.stride.empty()) return checked_geometry(operand_.shape, operand_.stride);
+        return checked_geometry(operand_.shape, view_strides());
+    }
+
+    OperandBuffer *
+    make_metadata_view(const std::vector<int64_t> &shape,
+                       const std::vector<int64_t> &strides,
+                       ViewGeometry source) const {
+        const auto target   = checked_geometry(shape, strides);
+        const int64_t bytes = element_size();
+        if (bytes <= 0) throw py::value_error("metadata view requires a valid element width");
+        if (source.storage_span > std::numeric_limits<int64_t>::max() / bytes ||
+            target.storage_span > std::numeric_limits<int64_t>::max() / bytes)
+            throw py::value_error("metadata view exceeds signed 64-bit byte span");
+        if (target.volume != source.volume || target.storage_span > source.storage_span ||
+            (operand_.observed_bytes >= 0 && target.storage_span > operand_.observed_bytes / bytes))
+            throw py::value_error("metadata view exceeds original operand storage or changes element count");
+        Operand out = operand_;
+        out.shape   = shape;
+        out.stride  = strides;
+        out.ndim    = static_cast<int32_t>(shape.size());
+        return new OperandBuffer(std::move(out), tensor_.device.device_id);
+    }
+
     Operand operand_;  // owns the shape/stride storage the DLTensor points into
     DLTensor tensor_{};
 };
@@ -913,6 +1047,28 @@ class VariantPackNative {
     }
 
     bool
+    all_tma_layout(std::string &offender) const {
+        for (size_t i = 0; i < operands_.size(); i++) {
+            const Operand &operand = operands_[i];
+            if (!operand.filled || operand.ndim < 3) continue;
+            const int64_t bytes = (static_cast<int64_t>(operand.dtype.bits) * operand.dtype.lanes) / 8;
+            if (bytes <= 0 || 16 % bytes != 0) continue;
+            bool aligned    = reinterpret_cast<uintptr_t>(operand.data) % 16 == 0;
+            int64_t compact = 1;
+            for (int d = operand.ndim - 1; aligned && d >= 0; d--) {
+                const int64_t stride = operand.stride.empty() ? compact : operand.stride[d];
+                if (d < operand.ndim - 1 && operand.shape[d] != 1 && stride % (16 / bytes) != 0) aligned = false;
+                compact *= operand.shape[d];
+            }
+            if (!aligned) {
+                offender = std::to_string(i);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool
     operand_contiguous(size_t index) const {
         const Operand &operand = operands_.at(index);
         if (!operand.filled || operand.stride.empty()) return true;
@@ -1131,13 +1287,21 @@ read_native_execution_bindings(py::handle object) {
 // whether it came from the caller or from the workspace, and both are read
 // through the exchange vtable rather than a per-call capsule.
 OperandBuffer *
-make_operand_buffer(int64_t ptr, std::vector<int64_t> shape, int dtype_code, int dtype_bits, int32_t device_id) {
+make_operand_buffer(int64_t ptr,
+                    std::vector<int64_t> shape,
+                    int dtype_code,
+                    int dtype_bits,
+                    int32_t device_id,
+                    std::vector<int64_t> strides) {
+    if (!strides.empty() && strides.size() != shape.size())
+        throw py::value_error("make_operand_buffer: strides must be empty (dense) or one per shape extent");
     Operand operand;
     operand.data   = reinterpret_cast<void *>(ptr);
     operand.ndim   = static_cast<int32_t>(shape.size());
     operand.dtype  = DLDataType{static_cast<uint8_t>(dtype_code), static_cast<uint8_t>(dtype_bits), 1};
     operand.shape  = std::move(shape);
-    operand.filled = true;  // stride left empty: a carve is dense by construction
+    operand.stride = std::move(strides);  // empty: a carve is dense by construction
+    operand.filled = true;
     return new OperandBuffer(std::move(operand), device_id);
 }
 
@@ -1145,7 +1309,7 @@ make_operand_buffer(int64_t ptr, std::vector<int64_t> shape, int dtype_code, int
 // workspace has no uid and no operand, but an engine still bounds-checks its
 // carves against it.
 py::object
-read_buffer_extent(py::handle buffer) {
+read_buffer_extent_with_device(py::handle buffer, DLDevice *device) {
     DLPackExchangeAPI *api = exchange_api_for(buffer.ptr());
     if (api == nullptr || api->dltensor_from_py_object_no_sync == nullptr) return py::none();
     DLTensor t{};
@@ -1156,18 +1320,51 @@ read_buffer_extent(py::handle buffer) {
     int64_t numel = 1;
     for (int d = 0; d < t.ndim; d++) numel *= t.shape[d];
     const int64_t itemsize = (static_cast<int64_t>(t.dtype.bits) * t.dtype.lanes + 7) / 8;
+    if (device) *device = t.device;
     return py::make_tuple(reinterpret_cast<int64_t>(static_cast<char *>(t.data) + t.byte_offset), numel * itemsize);
 }
 
-// The graph owns this provider-independent schema. It owns no Python objects,
-// tensor addresses, stream, or plan: selection and observations remain per call.
+py::object
+read_buffer_extent(py::handle buffer) {
+    return read_buffer_extent_with_device(buffer, nullptr);
+}
+
+// The graph owns this provider-independent schema. It retains no caller
+// buffers, addresses, stream, or plan. Only graph-owned scalar default bytes
+// are copied here; explicit bindings and observations remain per call.
 // Only the most recent metadata snapshot is cached. In-flight packs own their
 // immutable snapshot, so re-entry cannot change an earlier call's overrides.
 class OrderedBindingSchema {
     std::vector<int64_t> uids_;
     DeclaredLayout declared_;
     bool strict_;
+    struct ScalarDefault {
+        size_t slot;
+        int code;
+        int bits;
+        alignas(8) unsigned char value[8]{};
+    };
+    std::vector<ScalarDefault> defaults_;
     std::shared_ptr<const OrderedGeometry> cached_;
+
+    void
+    fill_defaults(VariantPackNative &pack, const std::vector<size_t> &unread = {}) const {
+        for (auto const &value : defaults_) {
+            if (pack.is_filled(value.slot) || std::find(unread.begin(), unread.end(), value.slot) != unread.end())
+                continue;
+            auto const &declared = declared_.slots()[value.slot];
+            pack.set_operand(value.slot,
+                             reinterpret_cast<int64_t>(value.value),
+                             declared.present ? declared.shape : std::vector<int64_t>{1, 1, 1, 1},
+                             declared.present ? declared.stride : std::vector<int64_t>{1, 1, 1, 1},
+                             value.code,
+                             value.bits,
+                             1,
+                             value.bits / 8,
+                             kDLCPU,
+                             0);
+        }
+    }
 
     static py::sequence
     sequence(py::handle object, const char *name) {
@@ -1292,17 +1489,46 @@ class OrderedBindingSchema {
     }
 
    public:
-    OrderedBindingSchema(std::vector<int64_t> uids, const DeclaredLayout &declared, bool strict)
+    OrderedBindingSchema(std::vector<int64_t> uids,
+                         const DeclaredLayout &declared,
+                         bool strict,
+                         const py::dict &defaults)
         : uids_(std::move(uids)), declared_(declared), strict_(strict) {
         if (uids_.size() != declared_.size() || !std::is_sorted(uids_.begin(), uids_.end()) ||
             std::adjacent_find(uids_.begin(), uids_.end()) != uids_.end())
             throw py::value_error("An ordered binding schema needs distinct sorted graph uids and their layout");
+        defaults_.reserve(defaults.size());
+        for (auto item : defaults) {
+            auto uid = py::cast<int64_t>(item.first);
+            // Workspace/replacement targets can have cached values too, but
+            // they are not caller inputs and must remain internal.
+            auto found = std::lower_bound(uids_.begin(), uids_.end(), uid);
+            if (found == uids_.end() || *found != uid) continue;
+            auto scalar = py::cast<py::tuple>(item.second);
+            if (scalar.size() != 3) throw py::value_error("Invalid scalar default metadata");
+            ScalarDefault value{
+                static_cast<size_t>(found - uids_.begin()), py::cast<int>(scalar[0]), py::cast<int>(scalar[1])};
+            auto bytes = py::cast<py::bytes>(scalar[2]);
+            if (value.bits <= 0 || value.bits % 8 || bytes.size() != static_cast<size_t>(value.bits / 8) ||
+                bytes.size() > sizeof(value.value))
+                throw py::value_error("Invalid scalar default width");
+            std::memcpy(value.value, bytes.data(), bytes.size());
+            defaults_.push_back(value);
+        }
+    }
+
+    std::vector<size_t>
+    read_mapping(VariantPackNative &pack, const py::dict &inputs) const {
+        auto unread = pack.read_from(inputs, uids_);
+        fill_defaults(pack, unread);
+        return unread;
     }
 
     std::vector<size_t>
     finish(VariantPackNative &pack, const std::vector<size_t> &from_graph) const {
         if (!pack.ordered_geometry || pack.size() != uids_.size())
             throw py::value_error("Invalid ordered execution pack");
+        fill_defaults(pack);
         if (strict_) {
             auto hole = pack.first_unfilled();
             if (hole >= 0)
@@ -1326,7 +1552,8 @@ class OrderedBindingSchema {
          py::handle workspace,
          py::handle override_uids,
          py::handle shapes,
-         py::handle strides) {
+         py::handle strides,
+         DLDevice *workspace_device = nullptr) {
         auto buffers = sequence(buffers_object, "ordered buffers");
         auto current = geometry(input_uids, override_uids, shapes, strides);
         if (py::len(buffers) != current->input_uids.size())
@@ -1347,7 +1574,8 @@ class OrderedBindingSchema {
         }
         std::vector<size_t> described;
         if (unread.empty()) described = finish(*pack, {});
-        auto extent = workspace.is_none() ? py::cast<py::object>(py::make_tuple(0, 0)) : read_buffer_extent(workspace);
+        auto extent = workspace.is_none() ? py::cast<py::object>(py::make_tuple(0, 0))
+                                          : read_buffer_extent_with_device(workspace, workspace_device);
         return py::make_tuple(py::cast(std::move(pack)), unread, std::move(extent), described);
     }
 };
@@ -1360,9 +1588,16 @@ read_ordered_binding(py::handle schema,
                      py::handle workspace,
                      py::handle override_uids,
                      py::handle override_shapes,
-                     py::handle override_strides) {
-    return py::cast<OrderedBindingSchema &>(schema).read(
-        buffers, tensor_uids, auto_bindings, workspace, override_uids, override_shapes, override_strides);
+                     py::handle override_strides,
+                     DLDevice *workspace_device) {
+    return py::cast<OrderedBindingSchema &>(schema).read(buffers,
+                                                         tensor_uids,
+                                                         auto_bindings,
+                                                         workspace,
+                                                         override_uids,
+                                                         override_shapes,
+                                                         override_strides,
+                                                         workspace_device);
 }
 
 // A workspace carve, planned once: the regions are fixed when the engine
@@ -1465,6 +1700,8 @@ capsule built in python.
                                       }
                                       return self.reshape(std::move(shape));
                                   })
+                             .def("flatten_batch", &OperandBuffer::flatten_batch)
+                             .def("metadata_view", &OperandBuffer::metadata_view)
                              .def("permute",
                                   [](const OperandBuffer &self, py::args axes) {
                                       std::vector<int64_t> order;
@@ -1497,6 +1734,7 @@ capsule built in python.
           py::arg("dtype_code"),
           py::arg("dtype_bits"),
           py::arg("device_id"),
+          py::arg("strides") = std::vector<int64_t>{},
           "A DLPack producer over memory the caller did not supply -- a workspace carve.");
 
     m.def("_read_buffer_sequence", &read_native_buffer_sequence, py::arg("buffers"));
@@ -1549,16 +1787,32 @@ per graph; ``VariantPackNative.describe_from`` compares a whole pack against it.
         .def("__len__", &DeclaredLayout::size);
 
     py::class_<OrderedBindingSchema>(m, "_OrderedBindingSchema")
-        .def(py::init<std::vector<int64_t>, const DeclaredLayout &, bool>())
-        .def("read",
-             &OrderedBindingSchema::read,
-             py::arg("buffers"),
-             py::arg("tensor_uids"),
-             py::arg("auto_bindings"),
-             py::arg("workspace").none(),
-             py::arg("override_uids").none(),
-             py::arg("override_shapes").none(),
-             py::arg("override_strides").none())
+        .def(py::init<std::vector<int64_t>, const DeclaredLayout &, bool, const py::dict &>(),
+             py::arg("uids"),
+             py::arg("declared"),
+             py::arg("strict"),
+             py::arg("defaults") = py::dict())
+        .def("read_mapping", &OrderedBindingSchema::read_mapping)
+        .def(
+            "read",
+            [](OrderedBindingSchema &schema,
+               py::handle buffers,
+               py::handle tensor_uids,
+               const py::dict &auto_bindings,
+               py::handle workspace,
+               py::handle override_uids,
+               py::handle override_shapes,
+               py::handle override_strides) {
+                return schema.read(
+                    buffers, tensor_uids, auto_bindings, workspace, override_uids, override_shapes, override_strides);
+            },
+            py::arg("buffers"),
+            py::arg("tensor_uids"),
+            py::arg("auto_bindings"),
+            py::arg("workspace").none(),
+            py::arg("override_uids").none(),
+            py::arg("override_shapes").none(),
+            py::arg("override_strides").none())
         .def("finish", &OrderedBindingSchema::finish);
 
     py::class_<VariantPackNative>(m, "VariantPackNative", R"(
@@ -1620,9 +1874,15 @@ its parts.
                  bool ok = self.all_contiguous(offender);
                  return py::make_tuple(ok, offender);
              })
-        .def("all_dense_layout", [](const VariantPackNative &self) {
+        .def("all_dense_layout",
+             [](const VariantPackNative &self) {
+                 std::string offender;
+                 bool ok = self.all_dense_layout(offender);
+                 return py::make_tuple(ok, offender);
+             })
+        .def("all_tma_layout", [](const VariantPackNative &self) {
             std::string offender;
-            bool ok = self.all_dense_layout(offender);
+            bool ok = self.all_tma_layout(offender);
             return py::make_tuple(ok, offender);
         });
     init_sdpa_thd_binding(m);

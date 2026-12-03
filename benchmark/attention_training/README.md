@@ -9,6 +9,7 @@ This directory contains benchmarking tools for Scaled Dot Product Attention (SDP
 - `Dockerfile` - Docker container setup for running benchmarks
 - `benchmark_single_sdpa.py` - Single SDPA benchmark script
 - `benchmark_nvfp4_qat_backward.py` - Triton NVFP4 QAT backward benchmark
+- `benchmark_mxfp8_bwd_sm100_d128.py` - Compare SM100 / SM103 D128 MXFP8 backward with the cuDNN backend and FROST SM100 engine.
 - `configs/` - Benchmark configuration files
   - `llama.py` - Llama 3.1 GQA benchmarks (causal + non-causal)
   - `dsv3.py` - DeepSeek V3 MLA benchmarks (asymmetric head dims, causal + non-causal)
@@ -20,6 +21,8 @@ This directory contains benchmarking tools for Scaled Dot Product Attention (SDP
   - `auto_regressive_dit.py` - Autoregressive video DiT (short Q, long cached KV, bf16/mxfp8, no_mask)
   - `kimi_k3.py` - Kimi K3 MLA benchmarks (96 heads, unabsorbed 192/128, NoPE)
   - `deepseek_v4.py` - DeepSeek-V4 shared-K=V MQA benchmarks (head_dim=512, SWA=128)
+  - `context_parallel_a2a.py` - Per-rank THD attention of CP4 all-to-all context parallelism (64 x 8192-token causal batch, 8/2 heads per rank, d128/d256)
+  - `context_parallel_allgather.py` - Per-rank THD attention calls of load-balanced AllGather context parallelism (Q chunk vs gathered KV, bottom-right causal, d256)
 - `runner.py` - Configuration-based benchmark runner
 - `config_types.py` - Data types for benchmark configuration
 - `charts.py` - Chart generation utilities
@@ -68,6 +71,10 @@ python -m benchmark.attention_training.runner --config kimi_k3
 # Run DeepSeek-V4 benchmark suite (shared-K=V MQA, head_dim=512)
 python -m benchmark.attention_training.runner --config deepseek_v4
 
+# Run the context-parallel THD suites (cuDNN legs, equal-length and ragged sequences)
+python -m benchmark.attention_training.runner --config context_parallel_a2a
+python -m benchmark.attention_training.runner --config context_parallel_allgather
+
 # Dry run (show what would be executed)
 python -m benchmark.attention_training.runner --config llama --dry-run
 
@@ -106,7 +113,7 @@ python -m benchmark.attention_training.runner --config llama --dtype bfloat16
        data_types=["bfloat16", "fp8"],
        attn_masks=["top_left", "no_mask"],
        profile_pass="fwd",  # "fwd", "bwd", or "both"
-       num_iterations=10,
+       num_iterations=20,
    )
    ```
 
@@ -126,9 +133,11 @@ python -m benchmark.attention_training.runner --config llama --dtype bfloat16
 | `attn_masks` | Attention masks (`top_left`, `no_mask`) | `["top_left"]` |
 | `profile_pass` | Which pass to profile (`fwd`, `bwd`, `both`) | `"fwd"` |
 | `batch_size` | Batch size | `1` |
-| `num_iterations` | Iterations per benchmark | `10` |
+| `num_iterations` | Iterations per benchmark (the median drops the first 5) | `20` |
 | `deterministic_bwd` | Deterministic modes for backward | `[False]` |
 | `sliding_window_size` | Sliding window attention size (requires `top_left` mask) | `None` |
+| `layout` | `bshd`, or `thd` for packed variable-length sequences (cuDNN legs, bf16/fp16; `batch_size` counts sequences, each `seqlens` entry is the longest) | `"bshd"` |
+| `thd_min_fills` | THD only: shortest sequence as a fraction of the longest, one case per entry (`1.0` = equal lengths) | `[1.0]` |
 
 ### Model Presets
 
@@ -181,7 +190,24 @@ The runner produces (in `benchmark/results/`):
 
 ## Single Benchmark Script
 
-For running individual benchmarks:
+For running individual benchmarks. Unless `--skip_ref` is passed, the script
+imports FlashAttention 4 (`flash_attn.cute`) as its reference and checks
+non-FP8 results against it, so FlashAttention 4 must be installed and must
+support the GPU (the Docker image above provides it). FlashAttention 4 does
+not run on SM8x; add `--skip_ref` there.
+
+For dense BF16/FP16, a backward-only run checks the forward output used to
+prepare backward and the three input gradients. The CSV's `max_diff` is the
+largest absolute difference across the checked tensors and iterations.
+A skipped reference or a failed check produces `NaN` (an empty field in the runner CSV).
+Timing can still succeed when reference validation fails.
+
+FlashAttention counts window radii inclusively, so a width of W uses a
+left radius of W−1 on its native causal diagonal. For a rectangular
+top-left mask, the timed FlashAttention leg uses shifted radii when both
+bounds are representable and reports an unsupported case otherwise.
+The untimed FA4 reference can also reverse the sequence axes to check
+these masks at their original lengths.
 
 ```bash
 # cuDNN Frontend (BF16)
@@ -225,6 +251,22 @@ python benchmark_single_sdpa.py \
     --num_q_heads 64 --num_kv_heads 8 --head_dim 128 \
     --sdpa_backend cudnn_oss --data_type mxfp8_mxfp8 \
     --attn_mask no_mask --profile_pass fwd
+
+# cuDNN OSS FROST engine, MXFP8 causal forward that stops at the completed 32-token
+# V scale block (sdpa_mxfp8 causal_exclude_own_block=32); compare with the same
+# command without the flag. Forward only, d = 128.
+python benchmark_single_sdpa.py \
+    --batch_size 2 --q_seqlen 8192 --kv_seqlen 8192 \
+    --num_q_heads 16 --num_kv_heads 16 --head_dim 128 \
+    --sdpa_backend cudnn_oss --data_type mxfp8 \
+    --attn_mask top_left --profile_pass fwd --causal_exclude_own_block 32
+
+# cuDNN Frontend, packed THD: 64 sequences of 4096-8192 tokens (seeded), causal
+python benchmark_single_sdpa.py \
+    --batch_size 64 --q_seqlen 8192 --kv_seqlen 8192 \
+    --num_q_heads 8 --num_kv_heads 2 --head_dim 128 \
+    --sdpa_backend cudnn_auto --data_type bfloat16 \
+    --attn_mask top_left --layout thd --thd_min_fill 0.5 --fwd_bwd
 
 # FlashAttention 4
 python benchmark_single_sdpa.py \
@@ -334,6 +376,7 @@ runner.save_csv(results, config)
 |---------|-------------|
 | `cudnn` | cuDNN (native, via cuDNN Frontend) |
 | `cudnn_oss` | cuDNN OSS FROST engines (open-source CuTe-DSL kernels, via cuDNN Frontend) |
+| `cudnn_auto` | cuDNN Frontend default dispatch: the plan the heuristics pick (native or FROST), nothing deselected or pinned. Should match the faster of `cudnn` / `cudnn_oss`; see `python -m benchmark.heuristics_regret` |
 | `flash_attention_4` | FlashAttention 4 |
 | `flash_attention_3` | FlashAttention 3 |
 | `pyt_flash_attention` | PyTorch FlashAttention |

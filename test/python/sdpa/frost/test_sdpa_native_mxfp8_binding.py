@@ -3,6 +3,7 @@
 """Opaque MXFP8 scale storage has one native contract for dense and THD."""
 
 import sdpa_binding_reference as binding_reference
+from frost_test_utils import mxfp8_engine_name
 
 import ast
 from pathlib import Path
@@ -35,13 +36,14 @@ def _fixture(thd=False, d=128, dv=128, split=1, output="bfloat16", carrier="uint
     old = dict(zip(s.order, s.template))
     path = Path(prep.__file__).parent / "kernels/_mxfp8_host.py"
     host = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "host")
-    s.order = [a.arg for a in host.args.args if "Constexpr" not in ast.unparse(a.annotation)]
+    s.order = [a.arg for a in host.args.args if a.annotation is None or "Constexpr" not in ast.unparse(a.annotation)]
     s.index = {name: i for i, name in enumerate(s.order)}
     s.template = [old.get(name) for name in s.order]
     sizes = ((d + 127) // 128 * 512,) * 2 + ((dv + 127) // 128 * 512,)
     s.quant = s.quant._replace(sf_sizes=sizes)
-    for role in prep._QUANT_ROLES[:-1]:
-        facts.pop(role, None)
+    for role in prep._QUANT_ROLES:
+        if role != "amax_o":
+            facts.pop(role, None)
     for i, (role, h, size) in enumerate(zip(("sf_q", "sf_k", "sf_v"), (s.qh, s.kh, s.kh), sizes)):
         count = (2 if i == 0 else 4) if thd else ((s.s_q_max if i == 0 else s.s_k_max) + 127) // 128
         b = 1 if thd else s.b
@@ -53,6 +55,16 @@ def _fixture(thd=False, d=128, dv=128, split=1, output="bfloat16", carrier="uint
     roles = (prep._NATIVE_THD_ROLES if thd else prep._NATIVE_DENSE_ROLES) + prep._native_quant_roles(s.quant)
     s.native = (cudnn._pybind_module._SdpaThdBinder if thd else cudnn._pybind_module._SdpaDenseBinder)(s)
     return s, facts, frames, combined, roles
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("scale_count", [2, 3])
+def test_native_mxfp8_rejects_per_tensor_mla_width(scale_count):
+    spec, *_ = _fixture()
+    spec.d_qk, spec.d_v = 576, 512
+    spec.quant = spec.quant._replace(sf_sizes=spec.quant.sf_sizes[:scale_count])
+    with pytest.raises(ValueError, match="supported quantized attention head dimension pair"):
+        cudnn._pybind_module._SdpaDenseBinder(spec)
 
 
 def _execute(s, facts, roles, thd, workspace=0x50000000):
@@ -200,7 +212,7 @@ def test_mxfp8_native_paged_scales_and_replay(d, split, output, monkeypatch):
     g.build_operation_graph()
     # The cc 10.7 row serves the same pool contract on d128 (cga2) / d256 (cga1): separate V table, batch-innermost
     # tables, e4m3 O, Stats, CUDA-graph replay after mutating the SF bytes, native-binder-only execution.
-    name = engine_name(arch="sm107" if rubin else "sm100", mxfp8=True)
+    name = mxfp8_engine_name("sm107" if rubin else "sm100", d, d)
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
     caps = next(s.capabilities for s in ENGINE_SPECS if s.name == name)
     cga = max(dict(caps.cgas_by_d_shape).get((d, d), caps.cgas))

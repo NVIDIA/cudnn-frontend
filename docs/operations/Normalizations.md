@@ -47,8 +47,14 @@ set_compute_data_type(DataType_t value)
     - in_running_var
     - epsilon
     - momentum
+    - peer_stats (optional, list)
     - compute_data_type
     - name
+
+`peer_stats` is an optional list of per-peer statistics tensors for synchronized batch normalization; the frontend
+forwards each tensor to cuDNN's peer-stat descriptor list (`CUDNN_ATTR_OPERATION_NORM_FWD_PEER_STAT_DESCS` for the
+forward, `CUDNN_ATTR_OPERATION_NORM_BWD_PEER_STAT_DESCS` for the backward). See the cuDNN API documentation for the
+expected statistics layout.
 
 ## Batchnorm Finalize
 
@@ -98,6 +104,66 @@ Batchnorm_backward_attributes&
 set_compute_data_type(DataType_t value)
 ```
 Only setting either (saved mean and inverse_variance) or (epsilon) is necessary.
+
+### Python API
+
+- batchnorm_backward
+    - grad
+    - input
+    - scale
+    - mean
+    - inv_variance
+    - peer_stats (optional, list)
+    - compute_data_type
+    - name
+
+`peer_stats` behaves as in [Batchnorm Forward](#batchnorm-forward).
+
+## Batchnorm Inference
+
+The batchnorm inference operation applies precomputed statistics (the forward phase is `NormFwdPhase_t::INFERENCE`):
+
+$$ Y = scale*(X - mean)*inv\_variance + bias $$
+
+It computes no statistics and updates no running statistics.
+
+### C++ API
+
+```
+std::shared_ptr<Tensor_attributes> batchnorm_inference(std::shared_ptr<Tensor_attributes> x,
+                                                       std::shared_ptr<Tensor_attributes> mean,
+                                                       std::shared_ptr<Tensor_attributes> inv_variance,
+                                                       std::shared_ptr<Tensor_attributes> scale,
+                                                       std::shared_ptr<Tensor_attributes> bias,
+                                                       Batchnorm_inference_attributes);
+```
+The return value is `Y`. When they are not set, Y's dims and strides are inferred from X. `mean`, `inv_variance`, `scale` and `bias` are per-channel tensors of shape `[1, C, 1, 1]`.
+
+Batchnorm inference attributes is a lightweight structure with setters:
+```
+Batchnorm_inference_attributes&
+set_name(std::string const&)
+
+Batchnorm_inference_attributes&
+set_compute_data_type(DataType_t value)
+```
+
+### Python API
+
+- batchnorm_inference
+    - input
+    - mean
+    - inv_variance
+    - scale
+    - bias
+    - compute_data_type
+    - name
+
+### Supported graphs
+
+The backend engines serve this node inside the fused training pattern batchnorm inference -> `relu_backward` -> `batchnorm_backward`, which needs cuDNN 8.9.4 or newer. The examples are `samples/cpp/norm/batchnorm.cpp` ("BN_inference DRelu DBN Graph") and `test/python/norm/graph/test_batchnorm.py::test_bn_infer_drelu_dbn`.
+
+A graph that holds only batchnorm inference, or batchnorm inference followed by a forward `relu`, is declined with `cudnnGraphNotSupportedError`. This was measured with cuDNN 9.27 on SM90 and SM103, using fp16 channels-last X and fp32 per-channel tensors.
 
 ## Generate Stats
 
@@ -225,7 +291,7 @@ set_compute_data_type(DataType_t value)
 
 ## RMSNorm Graph API
 
-`Graph::rmsnorm(x, scale, attributes)` (Python: `graph.rmsnorm(norm_forward_phase, input, scale=None, bias=None, epsilon)`)
+`Graph::rmsnorm(x, scale, attributes)` (Python: `graph.rmsnorm(norm_forward_phase, input, scale=None, bias=None, epsilon, adaptive=False)`)
 normalizes `x` by its root mean square and multiplies by `scale`. Training also returns `INV_VARIANCE`. Its dims are `x`'s
 dims, with 1 on every axis where `scale` is not 1. Those are the normalization axes.
 
@@ -241,6 +307,47 @@ Any other shape is refused with `INVALID_VALUE`. Pass a scale of ones, or reshap
 Without it there is no `DSCALE` or `DBIAS`, so `has_dbias(true)` is refused. The `INV_VARIANCE` dims state the
 normalization axes. Verified on Hopper with cuDNN 9.12, 9.14, 9.18, 9.20, 9.24 and 9.27, and on
 Ampere and Blackwell with 9.27; older backends were not qualified.
+
+### Batch-invariant forward
+
+The Python graph API offers the `batch_invariant_rmsnorm` engine on SM100, SM103 and SM107. Request it with the
+`BATCH_INVARIANT` numerical note on both the rollout (`INFERENCE`) and training (`TRAINING`) forward graphs.
+
+```python
+g = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+x = g.tensor(dim=[rows, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
+w = g.tensor(dim=[1, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
+eps = g.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+y, inv_rms = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.TRAINING, input=x, scale=w, bias=None, epsilon=eps)
+y.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+inv_rms.set_output(True).set_data_type(cudnn.data_type.FLOAT)
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+g.build()
+```
+
+On the same architecture and software stack, a row's `Y` and `INV_VARIANCE` depend only on its own values, the
+scale, epsilon, the dtypes and the hidden size. They do not depend on the number of rows, the row's position or the
+other rows. The engine computes in FP32 with round-to-nearest-even and no flush-to-zero, in a summation order fixed
+by the hidden size and the input dtype. `TRAINING` computes the same `Y` as `INFERENCE`. The training backward can
+use the usual `rmsnorm_backward` graph with the saved `INV_VARIANCE` and does not take the note. A long row is
+spread over a thread-block cluster of up to 16 CTAs, and a wide row of a short launch may be too; the cluster size is
+chosen like the rest of the placement and does not change the bits.
+
+The engine accepts FP32, FP16 or BF16 input, scale and output. A row of more than 65536 elements takes at least one
+CTA per 65536 elements, rounded up to a power of two, and a cluster has at most 16 CTAs, or as many as the device
+co-schedules if fewer; a row that needs a larger cluster than the device runs is not supported. The normalized axes
+must be packed and trailing, and the row axes must collapse to one row stride, so rows may be slices of wider rows,
+such as the first 512 elements of rows of 576 (`stride=[576, 1]`); Y may have another row stride than X. As in the C++
+node, an unset Y stride takes the strides of X, and an unset `INV_VARIANCE` stride keeps their order. Rows are accessed
+in granules of the largest power-of-two number of elements that divides the hidden size, up to 16 bytes of the input;
+the row strides must be non-negative multiples of the granule, rows of Y must not overlap, the address ranges of the
+outputs must not overlap those of the inputs, and X, Y and the scale must be aligned to their granule accesses.
+`INV_VARIANCE` must be a packed FP32 tensor and epsilon a pass-by-value FP32 scalar bound at execute. Bias and
+adaptive scales are not supported. Requesting the note on an unsupported graph raises `cudnnGraphNotSupportedError`
+with the engine's reason. To run varying row counts through one graph, build it with `is_override_shape_enabled=True`
+and override the row axes of X, Y and `INV_VARIANCE` at execute.
+See the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/determinism) and the
+[batch-invariant tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/norm/batch_invariant/README.md) for executable graphs.
 
 ## RMSNorm PyTorch API
 
@@ -259,9 +366,9 @@ one normalization row.
 
 The experimental direct Python API `RmsNormSiluPadSm100` combines optional
 bias/residual addition, normalization, SiLU, padding, and history/cache copies
-for C160/C320/C640 BF16 tensors. It does not perform convolution. See
+for C96/C160/C192/C256/C320/C384/C512/C640/C1024 BF16 or FP32 tensors. It does not perform convolution. See
 [fused Conv3D + post-operations](Convolutions.md#cute-dsl-fused-conv3d--post-operations) for
-requirements and the [API reference](../fe-oss-apis/conv3d_postops.md) for the
+requirements and the [API reference](/operations/Convolutions/conv3d_postops) for the
 exact normalization and tensor-layout contracts.
 
 ## Adaptive Layernorm Forward
@@ -334,8 +441,8 @@ set_compute_data_type(DataType_t value)
 ### Python API
 
 - adalayernorm_backward
-    - dy
-    - x
+    - grad
+    - input
     - scale
     - mean
     - inv_variance
@@ -373,6 +480,7 @@ set_compute_data_type(DataType_t value)
 
 - instancenorm
     - norm_forward_phase
+    - adaptive (optional, bool)
     - input
     - scale
     - bias
@@ -380,6 +488,12 @@ set_compute_data_type(DataType_t value)
     - compute_data_type
     - name
 
+`adaptive` is a Python-only flag for adaptive InstanceNorm. The input must be channels-first contiguous
+(`[N, C, L]`, `[N, C, H, W]` or `[N, C, D, H, W]`), and `scale`/optional `bias` must be per sample and channel
+with singleton spatial dimensions -- `[N, C, 1]`, `[N, C, 1, 1]`, `[N, C, 1, 1, 1]`; the statistics have that
+same shape and the reduction runs over the spatial axes. Adaptive InstanceNorm is served by Python engines only
+(`adaptive=False` keeps backend eligibility). For the adaptive LayerNorm/RMSNorm layouts (`[B, S, D]` / `[S, B, D]`
+with `[B, 1, D]` / `[1, B, D]` scale) see the norm guide (`python/cudnn/norm/README.md`).
 
 ## Instancenorm Backward (DIN)
 
@@ -417,5 +531,6 @@ set_compute_data_type(DataType_t value)
     - scale
     - mean
     - inv_variance
+    - adaptive (optional, bool)
     - compute_data_type
     - name

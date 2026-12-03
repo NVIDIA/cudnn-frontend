@@ -43,6 +43,7 @@ def test_signature_matches_consumed_semantics_and_hides_backend_lifecycle():
         "initial_states",
         "return_final_states",
         "final_states_out",
+        "backend",
     )
     for name in (
         "seq_idx",
@@ -50,8 +51,10 @@ def test_signature_matches_consumed_semantics_and_hides_backend_lifecycle():
         "initial_states",
         "return_final_states",
         "final_states_out",
+        "backend",
     ):
         assert signature.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+    assert signature.parameters["backend"].default == "auto"
     for forbidden in (
         "wrapper",
         "sm100",
@@ -98,7 +101,7 @@ def test_ops_surface_adds_only_the_semantic_causal_conv_name():
 
 
 def test_primary_docs_do_not_promote_legacy_or_backend_api_names():
-    docs = Path(__file__).resolve().parents[4] / "docs" / "fe-oss-apis" / "causal_conv1d.md"
+    docs = Path(__file__).resolve().parents[4] / "docs" / "operations" / "causal_conv1d" / "causal_conv1d.md"
     text = docs.read_text()
 
     assert "`cudnn.ops.causal_conv1d`" in text
@@ -476,7 +479,11 @@ def test_training_cache_keys_every_routed_plan_field_but_not_packed_values(monke
     assert dense_key != biased_key
     assert dense_key != packed_a_key
     assert packed_a_key == packed_b_key
-    assert packed_a_key != packed_more_sequences_key
+    # Packed N is a runtime value: varying sequence counts share one plan.
+    assert packed_a_key == packed_more_sequences_key
+    packed_state_key = module._causal_conv1d_training_key(x_btd, weight, None, packed_a, torch.randn(2, 8, 4, dtype=torch.bfloat16))
+    assert packed_state_key == module._causal_conv1d_training_key(x_btd, weight, None, packed_more_sequences, torch.randn(3, 8, 4, dtype=torch.bfloat16))
+    assert packed_state_key != packed_a_key
     assert dense_key != initial_state_key
     assert initial_state_key != final_state_key
     assert dense_key != strided_weight_key

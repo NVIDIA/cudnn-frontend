@@ -21,12 +21,13 @@ import importlib.util
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 pytestmark = pytest.mark.L0
 
-_HEAVY = ("torch", "cutlass", "nvidia_cutlass_dsl")
+_HEAVY = ("torch", "jax", "jaxlib", "cutlass", "nvidia_cutlass_dsl")
 
 
 def _modules(code: str) -> set:
@@ -63,7 +64,9 @@ def test_importing_cudnn_pulls_no_framework():
 
 @pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="the gated attention block requires torch")
 def test_gated_block_declaration_and_execute_preflight_do_not_import_cache_kernel():
-    """Exercise the public constructor in a fresh process, including on the real DSL floor."""
+    """Exercise the public constructor in a fresh process, including on the real DSL floor -- the write-through declared
+    separately and fused with the norm + RoPE (``fuse_prepare=True``): neither kernel module is imported at declaration or
+    at the execute preflight."""
     modules = _modules("""
 import torch
 from cudnn.gated_attention_block import GatedAttentionBlockFwd, GatedAttentionBlockGeometry
@@ -73,8 +76,8 @@ def empty(*shape):
     return torch.empty(shape, dtype=torch.bfloat16, device="cpu")
 args = (empty(1, 16, 32), empty(2560, 32), empty(256), empty(256),
         empty(1, 16, 64), empty(1, 16, 64), empty(32, 1024), empty(1, 16, 32))
-for page_size in (0, 16):
-    block = GatedAttentionBlockFwd(*args, g, paged_kv_page_size=page_size)
+for page_size, fuse_prepare in ((0, False), (16, False), (16, True)):
+    block = GatedAttentionBlockFwd(*args, g, paged_kv_page_size=page_size, fuse_prepare=fuse_prepare)
     cache_args = {}
     if page_size:
         cache_args = dict(k_cache=empty(1, 1, 16, 256), v_cache=empty(1, 1, 16, 256),
@@ -87,13 +90,94 @@ for page_size in (0, 16):
         raise AssertionError("an uncompiled declaration executed")
 """)
     assert "cudnn.gated_attention_block.kernels.cache_write" not in modules
+    assert "cudnn.gated_attention_block.kernels.qsa_prepare" not in modules
     assert "cudnn.frost.tile_dsl" not in modules
+
+
+@pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="the gated attention block requires torch")
+def test_indexer_decode_declaration_under_fuse_prepare_does_not_import_the_prepare_kernel():
+    """The in-block indexer's DECODE step over the pools (``QsaSpec(index_source="indexer")`` with ``kv_source="paged"``), declared on
+    CPU samples with the prepare fusion -- an explicit ``fuse_prepare=True`` and the measured default (``None``) on a part that reads it
+    True -- builds the fused launch's arms record (``QsaPrepareIndexArms``) at DECLARATION.  The record's home is the DSL-free contract
+    module, so neither the prepare kernel module nor the DSL is imported before the stage's ``check_support`` gates the floor (Rule 7):
+    on a sub-floor DSL the constructor must raise the typed version decline, never die inside ``cudnn.frost.tile_dsl``."""
+    modules = _modules("""
+import torch
+import cudnn.gated_attention_block.api as api
+from cudnn.gated_attention_block import GatedAttentionBlockFwd, GatedAttentionBlockGeometry, QsaSpec
+
+g = GatedAttentionBlockGeometry(d_model=512, h_q=8, h_kv=2, d_head=256, rope_dim=64, causal_bottom_right=True,
+                                qsa=QsaSpec(index_source="indexer", index_band=True))
+def empty(*shape, dtype=torch.bfloat16):
+    return torch.empty(shape, dtype=dtype, device="cpu")
+page, n_pages = 16, 4
+args = (empty(1, 1, 512), empty(g.n_qkvg, 512), torch.ones(256, dtype=torch.bfloat16), torch.ones(256, dtype=torch.bfloat16),
+        empty(1, 1, 64), empty(1, 1, 64), empty(512, 8 * 256), empty(1, 1, 512))
+samples = dict(paged_kv_page_size=page, kv_source="paged", sample_k_cache=empty(n_pages, 2, page, 256),
+               sample_v_cache=empty(n_pages, 2, page, 256), sample_block_table=torch.zeros(1, n_pages, dtype=torch.int32),
+               sample_index_kv_cache=empty(n_pages, page // 4, 1, 128), sample_index_state_cache=empty(2, 8, 1, 128),
+               sample_index_state_block_table=torch.zeros(1, 1, dtype=torch.int32))
+explicit = GatedAttentionBlockFwd(*args, g, fuse_prepare=True, **samples)
+assert explicit.fuse_prepare is True and explicit._prepare is not None and explicit._prepare.decode_arms
+api._device_cc_of = lambda device: (10, 7)  # the measured part's reading of the AUTO knob, on a CPU sample
+auto = GatedAttentionBlockFwd(*args, g, **samples)
+assert auto.fuse_prepare is True and auto.fuse_prepare_requested is None and auto._prepare is not None
+""")
+    assert "cudnn.gated_attention_block.kernels.qsa_prepare" not in modules
+    assert "cudnn.gated_attention_block.kernels.qsa_compress" not in modules
+    assert "cudnn.gated_attention_block.kernels.cache_write" not in modules
+    assert "cudnn.frost.tile_dsl" not in modules
+
+
+@pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="the gated attention block requires torch")
+def test_indexer_decode_declaration_declines_old_dsl_at_check_support_not_at_construction():
+    """The same declaration on a DSL below the floor (4.6.2, simulated through the buffers hook as the NVFP4 cell does): it
+    CONSTRUCTS under the prepare fusion, and the fused prepare stage and the indexer stage each decline at ``check_support`` with the
+    typed version error naming the floor and the installed version -- never a ``ModuleNotFoundError`` from inside the DSL at construction
+    (Rule 7), and the kernel module stays unimported through both declines."""
+    probe = """
+import sys
+from pathlib import Path
+from cudnn.frost import buffers
+buffers._DSL_STATE = (True, ("nvidia-cutlass-dsl", "4.6.2"))
+import torch
+import cudnn.gated_attention_block.api as api
+from cudnn.gated_attention_block import GatedAttentionBlockFwd, GatedAttentionBlockGeometry, QsaSpec
+
+g = GatedAttentionBlockGeometry(d_model=512, h_q=8, h_kv=2, d_head=256, rope_dim=64, causal_bottom_right=True,
+                                qsa=QsaSpec(index_source="indexer", index_band=True))
+def empty(*shape, dtype=torch.bfloat16):
+    return torch.empty(shape, dtype=dtype, device="cpu")
+page, n_pages = 16, 4
+args = (empty(1, 1, 512), empty(g.n_qkvg, 512), torch.ones(256, dtype=torch.bfloat16), torch.ones(256, dtype=torch.bfloat16),
+        empty(1, 1, 64), empty(1, 1, 64), empty(512, 8 * 256), empty(1, 1, 512))
+samples = dict(paged_kv_page_size=page, kv_source="paged", sample_k_cache=empty(n_pages, 2, page, 256),
+               sample_v_cache=empty(n_pages, 2, page, 256), sample_block_table=torch.zeros(1, n_pages, dtype=torch.int32),
+               sample_index_kv_cache=empty(n_pages, page // 4, 1, 128), sample_index_state_cache=empty(2, 8, 1, 128),
+               sample_index_state_block_table=torch.zeros(1, 1, dtype=torch.int32))
+api._device_cc_of = lambda device: (10, 7)
+for kw in (dict(fuse_prepare=True), dict()):
+    block = GatedAttentionBlockFwd(*args, g, **samples, **kw)
+    assert block.fuse_prepare is True and block._prepare is not None, kw
+    for stage in (block._prepare, block._indexer_decode):
+        try:
+            stage.check_support()
+        except NotImplementedError as error:
+            assert "4.8.0" in str(error) and "4.6.2" in str(error), (stage.name, str(error))
+        else:
+            raise AssertionError(f"{stage.name} accepted the unsupported DSL 4.6.2")
+assert "cudnn.gated_attention_block.kernels.qsa_prepare" not in sys.modules
+assert "cudnn.frost.tile_dsl" not in sys.modules
+"""
+    run = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
 
 
 @pytest.mark.L0
 def test_gnn_import_failure_has_optional_dependency_guidance():
     code = """
 import sys
+from pathlib import Path
 sys.modules["torch"] = None
 import cudnn
 try:
@@ -113,10 +197,52 @@ def test_importing_cudnn_ops_pulls_no_framework():
     _assert_absent(_imported_by("import cudnn\nimport cudnn.ops"), "import cudnn.ops")
 
 
+@pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="QSA operations require torch")
+@pytest.mark.parametrize("implementation_first", [False, True])
+def test_qsa_public_entries_resolve_after_package_move(implementation_first):
+    """The unreleased QSA APIs have one documented prefix and no DSA/GAB shims."""
+    _modules(f"""
+import importlib
+import inspect
+import cudnn.ops
+
+targets = {{
+    "qsa_forward": "cudnn.QSA.api",
+    "qsa_backward": "cudnn.QSA.api",
+    "qsa_indexed_forward": "cudnn.QSA.indexed",
+    "qsa_indexed_backward": "cudnn.QSA.indexed",
+    "qsa_select_forward": "cudnn.QSA.selection",
+    "qsa_select_decode_forward": "cudnn.QSA.selection",
+    "qsa_select_decode_paged_forward": "cudnn.QSA.selection_paged",
+}}
+for name, module in targets.items():
+    if {implementation_first!r}:
+        implementation = importlib.import_module(module)
+    entry = getattr(cudnn.ops, name)
+    implementation = importlib.import_module(module)
+    assert inspect.isfunction(entry) and entry is getattr(implementation, name), name
+    assert name.endswith(("_forward", "_backward")), name
+    assert getattr(cudnn.ops, name) is entry, name
+
+assert not hasattr(cudnn.ops, "qsa_two_pass_backward")
+for name in ("qsa_indexed_forward", "qsa_indexed_backward",
+             "GqaSparseAttentionBackward", "gqa_sparse_attention_backward_wrapper"):
+    assert not hasattr(cudnn.DSA, name), name
+for module in ("cudnn.deepseek_sparse_attention.qsa_training",
+               "cudnn.deepseek_sparse_attention.gqa_sparse_attention_backward",
+               "cudnn.gated_attention_block.qsa_select",
+               "cudnn.gated_attention_block.qsa_select_paged",
+               "cudnn.QSA.two_pass"):
+    assert importlib.util.find_spec(module) is None, module
+""")
+
+
 @pytest.mark.L0
-@pytest.mark.parametrize("module", ["cudnn.ops.norm", "cudnn.experimental.ops"])
+@pytest.mark.parametrize("module", ["cudnn.ops", "cudnn.ops.norm", "cudnn.experimental.ops"])
 def test_importing_norm_op_packages_pulls_no_framework(module):
-    _assert_absent(_imported_by(f"import cudnn\nimport {module}"), f"import {module}")
+    imported = _imported_by(f"import cudnn\nimport {module}")
+    _assert_absent(imported, f"import {module}")
+    assert "jax" not in imported, f"import {module} imported jax"
 
 
 @pytest.mark.L0
@@ -133,6 +259,7 @@ def test_missing_framework_retains_triton_install_hint(name):
     """Preserve the Triton extra hint alongside named framework errors."""
     probe = f"""
 import sys
+from pathlib import Path
 sys.modules["torch"] = None
 import cudnn
 try:
@@ -152,6 +279,7 @@ def test_ops_symbol_reports_install_hint_without_torch():
     probe = """
 import importlib.abc
 import sys
+from pathlib import Path
 
 class BlockTorch(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -185,6 +313,7 @@ def test_norm_symbols_report_install_hint_without_torch(module, symbol):
 import importlib
 import importlib.abc
 import sys
+from pathlib import Path
 
 class BlockTorch(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -214,6 +343,7 @@ def test_d192_f16_kernel_compile_does_not_require_torch(tmp_path):
 import importlib.abc
 import pathlib
 import sys
+from pathlib import Path
 
 class BlockTorch(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -229,7 +359,7 @@ from cudnn.block_sparse_attention.csrc.utils.kernel_utils import ex2_emulation_2
 from cudnn.frost.template_loader import load_template
 from cudnn.sdpa.fwd.config_sm100 import TemplateParams
 
-path = pathlib.Path(cudnn.__file__).parent / "sdpa/fwd/kernels/sm100/prefill_d192_d128_f16.py"
+path = pathlib.Path(cudnn.__file__).parent / "sdpa/fwd/kernels/sm100/d192_f16_multi_q/kernel.py"
 load_template(str(path), TemplateParams(dtype_qkv=3), tag="d192_f16_no_torch")
 
 class Ex2Probe:
@@ -272,10 +402,11 @@ g.validate()
 
 
 @pytest.mark.L0
-def test_classification_and_facts_pull_no_framework():
+@pytest.mark.parametrize("module", ["cudnn.sdpa.graph_analyzer", "cudnn.conv.frost.fprop_heuristics", "cudnn.conv.frost.wgrad_heuristics"])
+def test_classification_and_facts_pull_no_framework(module):
     """The manifest classifies and the analyzer describes; neither lowers."""
     _assert_absent(
-        _imported_by("import cudnn\nfrom cudnn.engines import manifest\nfrom cudnn.sdpa import graph_analyzer"),
+        _imported_by(f"import cudnn\nfrom cudnn.engines import manifest\nimport {module}"),
         "classification + facts",
     )
 
@@ -291,6 +422,100 @@ def test_support_check_pulls_no_framework(module):
     process that merely asks whether an engine applies.
     """
     _assert_absent(_imported_by(f"import cudnn\nimport {module}"), module)
+
+
+_FWD_KERNELS = Path(__file__).resolve().parents[3] / "python" / "cudnn" / "sdpa" / "fwd" / "kernels"
+_FWD_HOSTS = sorted(
+    [".".join(("cudnn.sdpa.fwd.kernels",) + p.relative_to(_FWD_KERNELS).with_suffix("").parts) for p in _FWD_KERNELS.glob("sm*/*/host.py")]
+    + ["cudnn.sdpa.fwd.kernels.sm100.d128_f16_multi_q.config", "cudnn.sdpa.fwd.kernels.sm100.d64_f16_quadrant.config"]
+)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("module", _FWD_HOSTS)
+def test_kernel_host_import_pulls_no_registry_kernel_or_framework(module):
+    """A kernel folder's host/config is imported by placement and the prepared path; it must not load the engine registry, the
+    DSL, torch, or any kernel module."""
+    loaded = _imported_by(f"import {module}")
+    _assert_absent(loaded, module)
+    registry = {"cudnn.sdpa.fwd.engines", "cudnn.sdpa.fwd.api_dsl", "cudnn.sdpa.fwd.heuristics"}
+    kernels = {m for m in loaded if m.startswith("cudnn.sdpa.fwd.kernels.") and m.endswith(".kernel")}
+    assert not (registry & loaded) and not kernels, sorted((registry & loaded) | kernels)
+    arch = module.split(".")[4]
+    if arch != "sm107":  # the sm107 half hosts still derive their configuration from config_sm107
+        folder = module.rsplit(".", 1)[0]
+        shared = {
+            m
+            for m in loaded
+            if m == f"cudnn.sdpa.fwd.config_{arch}"
+            or (m.endswith((".config", ".host")) and m.startswith("cudnn.sdpa.fwd.kernels.") and not m.startswith(folder + "."))
+        }
+        assert not shared, sorted(shared)
+
+
+@pytest.mark.L0
+def test_importing_cudnn_loads_no_decode_step():
+    loaded = _imported_by("import cudnn")
+    prefixes = ("cudnn.norm", "cudnn.attention_gate", "cudnn.attention_prepare", "cudnn.row_quantize")
+    steps = sorted(m for m in loaded if "projection_decode" in m or "swiglu_decode" in m or m.startswith(prefixes))
+    assert not steps, steps
+
+
+_DECODE_DECLARATIONS = {
+    "projection": """
+import cudnn
+from cudnn.gemm import ProjectionGeometry
+k = cudnn.Fp8ProjectionDecode("cpu", ProjectionGeometry(8192, 2048))
+try:
+    k.compile(1)
+except NotImplementedError:
+    pass
+""",
+    "add_norm_quant": """
+import cudnn
+import cudnn.norm.frost.kernel.add_norm_quant_decode_config, cudnn.norm.frost.add_norm_quant_decode
+cudnn.AddNormQuantDecode("cpu", 5120, 1e-6, add=True, bf16=True, quant="nvfp4", pdl=True)
+try:
+    cudnn.AddNormQuantDecode("cpu", 5120, 1e-6, add=True, bf16=False, quant=None)
+except ValueError:
+    pass
+""",
+    "attention_gate": """
+import cudnn
+cudnn.AttentionGateQuantDecode("cpu", 2048)
+""",
+    "attention_prepare": """
+import cudnn
+import cudnn.attention_prepare.frost.kernel.prepare_decode_config, cudnn.attention_prepare.frost.prepare_decode
+from cudnn.attention_prepare import AttentionPrepareGeometry as G
+k = cudnn.AttentionPrepareDecode("cpu", G(24, 4, 256, 64), 1e-6, positions="3d", mrope_section=(11, 11, 10), page_size=64,
+                                 position_dtype="int64", slot_dtype="int64", pdl=True)
+k.launch_shape_for(3)
+try:
+    cudnn.AttentionPrepareDecode("cpu", G(24, 4, 256, 64), 1e-6, positions="1d", page_size=48, position_dtype="int64", slot_dtype="int64")
+except ValueError:
+    pass
+""",
+    "row_quantize": """
+import cudnn
+import cudnn.row_quantize.frost.kernel.row_quantize_fp4_decode_config, cudnn.row_quantize.frost.row_quantize_fp4_decode
+cudnn.RowQuantizeFp4Decode("cpu", 5120, pdl=True)
+try:
+    cudnn.RowQuantizeFp4Decode("cpu", 5120, pdl_release=True)
+except ValueError:
+    pass
+""",
+}
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("step", sorted(_DECODE_DECLARATIONS))
+def test_decode_step_declaration_and_declines_load_no_kernel(step):
+    """Declaring a decode step and running its declines must not compile or import its kernel module or the DSL."""
+    loaded = _imported_by(_DECODE_DECLARATIONS[step])
+    suffixes = ("fp8_projection_decode_e4m3", "add_norm_quant_decode_f16", "gate_quant_decode_f16", "prepare_decode_f16", "row_quantize_fp4_decode_f16")
+    kernels = sorted(m for m in loaded if m.split(".")[0] in ("cutlass", "nvidia_cutlass_dsl") or m.endswith(suffixes))
+    assert not kernels, kernels
 
 
 @pytest.mark.parametrize("name", ["ops", "experimental", "wrapper", "Graph"])
@@ -336,19 +561,49 @@ assert getattr(cudnn.ops, symbol) is export
 
 
 def test_nvfp4_conversion_declines_old_dsl_before_kernel_import():
-    """The supported package floor must produce an operation-specific decline."""
+    """A DSL below the floor must produce an operation-specific decline."""
     probe = """
 import importlib
 import sys
+from pathlib import Path
 from cudnn.frost import buffers
 buffers._DSL_STATE = (True, ("nvidia-cutlass-dsl", "4.6.2"))
 try:
     importlib.import_module("cudnn.ops.nvfp4")
 except ImportError as exc:
-    assert "4.7.0" in str(exc) and "4.6.2" in str(exc), str(exc)
+    assert "4.8.0" in str(exc) and "4.6.2" in str(exc), str(exc)
 else:
     raise AssertionError("NVFP4 conversion accepted unsupported DSL 4.6.2")
 assert "cudnn.ops._nvfp4_block_scale_kernels" not in sys.modules
 """
     run = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
+
+
+@pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="requires torch")
+def test_torch_sdpa_import_without_jax():
+    modules = _modules("""
+import sys
+from pathlib import Path
+sys.modules["jax"] = None
+sys.modules["jaxlib"] = None
+import torch
+import cudnn
+import cudnn.ops
+assert callable(cudnn.sdpa_torch)
+assert hasattr(torch.ops.cudnn, "sdpa_fwd")
+assert hasattr(torch.ops.cudnn, "sdpa_bwd")
+assert not hasattr(cudnn, "sdpa_jax")
+assert not hasattr(cudnn.ops, "sdpa_jax")
+for name in ("sdpa_forward_jax", "sdpa_backward_jax"):
+    assert name in cudnn.ops.__all__
+    assert not hasattr(cudnn, name)
+    try:
+        getattr(cudnn.ops, name)
+    except ImportError as error:
+        assert "jax" in str(error).lower(), str(error)
+    else:
+        raise AssertionError(f"{name} loaded without JAX")
+""")
+    assert "cudnn.sdpa.jax_runtime" not in modules
+    assert "cudnn.sdpa.jax_api" not in modules

@@ -21,9 +21,11 @@ import ctypes
 from contextlib import nullcontext
 from functools import lru_cache
 import logging
+from math import prod
 import re as _re
 import struct
 import sys
+from typing import Optional, Sequence
 
 from cudnn import _pybind_module
 
@@ -98,6 +100,45 @@ _TYPESTR = {"<f4": "float32", "<f2": "float16", "<f8": "float64", "<i8": "int64"
 _CODE_BITS = {v: k for k, v in DTYPES.items()}
 
 DTYPE_ITEMSIZE = {name: bits // 8 for name, (code, bits) in DTYPES.items()}
+FP4_RUNTIME_DTYPES = frozenset(("code17_4", "float4_e2m1fn_x2"))
+
+
+def ceil_div(value: int, divisor: int) -> int:
+    return (value + divisor - 1) // divisor
+
+
+def reordering_name(tensor) -> Optional[str]:
+    """SF reorder layout name (e.g. ``F8_128x4``) of a tensor, or ``None`` (default)."""
+    reordering = getattr(tensor, "reordering_type", None)
+    name = getattr(reordering, "name", None)
+    if name in (None, "NONE"):
+        return None
+    return name
+
+
+def dense_span(shape, stride) -> int:
+    return 1 + sum((int(extent) - 1) * int(step) for extent, step in zip(shape, stride))
+
+
+def logical_storage_bytes(shape: Sequence[int], bits: int) -> int:
+    """Storage bytes for a compact logical tensor, including sub-byte types."""
+    total_bits = prod(int(extent) for extent in shape) * int(bits)
+    if total_bits % 8:
+        raise ValueError(f"logical shape {tuple(shape)} at {bits} bits per element is not byte-packable")
+    return total_bits // 8
+
+
+def runtime_dtype_names(dtype_name: str, bits: int) -> frozenset[str]:
+    return FP4_RUNTIME_DTYPES if bits == 4 else frozenset((dtype_name,))
+
+
+def operand_storage_bytes(operand) -> int:
+    """Runtime span in bytes without consulting the byte-only shared dtype map."""
+    if operand.dtype in FP4_RUNTIME_DTYPES:
+        # Native DLPack FP4 reports a four-bit element whose C++ element_size()
+        # is zero. Runtime shapes are already packed two logical values/byte.
+        return int(operand.numel())
+    return int(operand.numel()) * int(operand.element_size())
 
 
 def dtype_name(buf) -> str:
@@ -524,14 +565,15 @@ def fill_word_strided_async(ptr: int, shape, strides, elem_bytes: int, word: int
     apply_fill_plan(ptr, plan, word, stream)
 
 
-# The CuTe primitives these engines lower through landed in 4.7.0; older DSLs
-# fail during codegen with errors that name a missing attribute rather than the
-# version, so the check belongs where an engine can still decline.
-CUTEDSL_MIN_VERSION = (4, 7, 0)
+# Matches the pyproject floor. Older DSLs fail during codegen with errors that
+# name a missing attribute rather than the version, so the check belongs where
+# an engine can still decline.
+CUTEDSL_MIN_VERSION = (4, 8, 0)
 
 _RELEASE_INT = _re.compile(r"^(\d+)")  # leading integer of one version component ("2rc1" -> 2)
 
 _DSL_STATE = None
+_DSL_PRIMITIVES = None
 
 
 def cutedsl_state():
@@ -568,10 +610,13 @@ def cutedsl_state():
     return _DSL_STATE
 
 
-def cutedsl_too_old(version):
-    """``(distribution, version)`` is the public wheel, below the floor.
+def cutedsl_too_old(version, floor=CUTEDSL_MIN_VERSION):
+    """``(distribution, version)`` is the public wheel, below ``floor``.
 
-    Absent, unparsable, or an internal RC counts as NOT too old: internal builds
+    ``floor`` is the library floor ``CUTEDSL_MIN_VERSION`` unless a kernel passes
+    its own, higher one (Rule 7: every floor through this one parser, never a
+    second copy of it).  Absent, unparsable, or an internal RC counts as NOT too
+    old: internal builds
     carry their own numbering ("0.3.0+2026...") that the public floor cannot
     judge, and refusing on a string we failed to read would decline on a machine
     that works.
@@ -597,44 +642,106 @@ def cutedsl_too_old(version):
     # A short public version ("4.6") means the omitted components are zero
     # ("4.6.0"), so it compares against the floor instead of slipping past it.
     parts += [0] * (3 - len(parts))
-    return tuple(parts) < CUTEDSL_MIN_VERSION
+    floor_parts = tuple(floor) + (0,) * (3 - len(floor))
+    return tuple(parts) < floor_parts
 
 
-@lru_cache(maxsize=1)
-def _cutedsl_has_sm107():
-    # Only the SM107 support check imports the DSL. A public version alone
+# The parts whose kernels compile for a family-specific target a DSL build may lack.
+_ARCH_TARGETS = {(10, 7): "sm_107a", (11, 0): "sm_110a"}
+
+
+@lru_cache(maxsize=None)
+def _cutedsl_has_target(name):
+    # Only these support checks import the DSL. A public version alone
     # cannot identify target support in the differently numbered internal builds.
     from cutlass.base_dsl import Arch
 
-    return hasattr(Arch, "sm_107a")
+    return hasattr(Arch, name)
+
+
+def _cutedsl_has_sm107():
+    return _cutedsl_has_target("sm_107a")
+
+
+def _cutedsl_has_sm110():
+    return _cutedsl_has_target("sm_110a")
 
 
 def cutedsl_arch_requirement_error(device_cc):
     """Reject a DSL without the target architecture before kernel compilation.
 
     The TARGET half of the public probe :func:`cudnn.frost.cutedsl_runtime_available`: cc 10.7 needs a DSL whose
-    ``Arch`` knows ``sm_107a`` (the public 4.8.0 wheel is the first), so the floor is 4.7.0 everywhere and 4.8.0 on
-    cc 10.7. None when the part is not cc 10.7 or the target is present; otherwise the message names the installed
-    DSL."""
-    if device_cc != (10, 7) or _cutedsl_has_sm107():
+    ``Arch`` knows ``sm_107a``; a build at the version floor can still lack it (an internal RC, a future part). A part below cc 8.0 has no target in any CuTe DSL (its ``Arch`` starts at ``sm_80``; compiling for a
+    Turing part raises ``KeyError: 'sm_75'`` inside the DSL), so it is refused without importing the DSL. None when
+    the target is present; otherwise the message names the part or the installed DSL."""
+    if device_cc is not None and tuple(device_cc) < (8, 0):
+        major, minor = device_cc
+        return f"the CuTe DSL has no target below SM80 (its Arch starts at sm_80); found cc {major}.{minor}"
+    target = None if device_cc is None else _ARCH_TARGETS.get(tuple(device_cc))
+    if target is None or (_cutedsl_has_sm107() if target == "sm_107a" else _cutedsl_has_sm110()):
         return None
     _, version = cutedsl_state()
     found = "unknown version" if version is None else " ".join(version)
-    return f"SM107 requires a CuTe DSL build supporting sm_107a; found {found} without that target"
+    major, minor = device_cc
+    return f"SM{major}{minor} requires a CuTe DSL build supporting {target}; found {found} without that target"
 
 
-def cutedsl_requirement_error(what):
-    """Message naming the installed DSL version when it is below the floor, else None.
+def cutedsl_primitives_error(what):
+    """Message when the DSL is new enough but exports no ``cutlass.experimental.primitives``.
 
+    The kernels that call this import the primitive layer under the name public
+    wheels ship, ``cutlass.experimental.primitives`` (builds that also export
+    ``cutlass.primitives`` alias it to the same module). Clearing the version
+    floor does not imply that module is reachable, and it can be an alias with
+    no directory of its own -- so neither the version nor the filesystem answers
+    this. Only an import does.
+
+    That import executes the cutlass package (~1 s), which is why this is NOT
+    folded into :func:`cutedsl_requirement_error`: callers run it last, once an
+    engine would otherwise accept, where lowering is about to import the DSL
+    anyway. Declining here still beats the alternative, which is an ImportError
+    raised from inside the lowering with the plan already in the ranked list.
+    """
+    global _DSL_PRIMITIVES
+    if _DSL_PRIMITIVES is None:
+        import importlib
+
+        try:
+            importlib.import_module("cutlass.experimental.primitives")
+            _DSL_PRIMITIVES = False
+        except Exception:  # noqa: BLE001 - any failure to reach it is the same answer
+            _DSL_PRIMITIVES = True
+    if not _DSL_PRIMITIVES:
+        return None
+    _, version = cutedsl_state()
+    found = version[1] if version else "unknown"
+    floor = ".".join(str(x) for x in CUTEDSL_MIN_VERSION)
+    return (
+        f"{what} lowers through the CuTe DSL primitive layer (cutlass.experimental.primitives), "
+        f"which the installed nvidia-cutlass-dsl ({found}) does not export. "
+        f"Install a build that provides it (>= {floor})."
+    )
+
+
+def cutedsl_requirement_error(what, floor=CUTEDSL_MIN_VERSION, *, require_installed: bool = False):
+    """Message naming the installed DSL version when it is below ``floor``, else None.
+
+    ``floor`` is the library floor unless a kernel passes its own, higher one.
     Route checks and the lazy-import wrappers use it so a too-old DSL reads as a
-    version problem, not as a missing dependency: pyproject's floor is the
-    downstream floor (4.6.2), below this one (see AGENTS.md Rule 7).
+    version problem, not as a missing dependency, even when an environment
+    bypasses the package dependency floor (see AGENTS.md Rule 7). When
+    ``require_installed=True``, also return an actionable message when the DSL
+    package is absent.
     """
     installed, version = cutedsl_state()
-    if not installed or not cutedsl_too_old(version):
+    if not installed:
+        if require_installed:
+            return f"{what} requires the cutedsl extra (nvidia-cutlass-dsl), which is not installed"
         return None
-    floor = ".".join(str(x) for x in CUTEDSL_MIN_VERSION)
-    return f"{what} requires nvidia-cutlass-dsl >= {floor}; found {version[1]}. " f"Upgrade with: pip install -U 'nvidia-cutlass-dsl>={floor}'"
+    floor_text = ".".join(str(x) for x in floor)
+    if cutedsl_too_old(version, floor):
+        return f"{what} requires nvidia-cutlass-dsl >= {floor_text}; found {version[1]}. " f"Upgrade with: pip install -U 'nvidia-cutlass-dsl>={floor_text}'"
+    return None
 
 
 def current_device_id():
@@ -652,8 +759,6 @@ def current_device_id():
     except Exception:  # noqa: BLE001 — fall through to the driver
         pass
     try:
-        import ctypes
-
         lib = ctypes.CDLL("libcuda.so.1")
         if lib.cuInit(0) != 0:
             return None
@@ -682,8 +787,6 @@ def _sm_via_cuda_bindings():
 
 def _sm_via_driver():
     """The same query through libcuda directly — no python package needed."""
-    import ctypes
-
     lib = ctypes.CDLL("libcuda.so.1")
     if lib.cuInit(0) != 0:
         return None

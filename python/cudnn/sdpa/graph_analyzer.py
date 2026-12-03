@@ -25,7 +25,10 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 import cudnn
+from cudnn._device import device_info
 from cudnn._sdpa_tail import GateTail, match_gate_tail
+from cudnn.sdpa import band
+from cudnn.sdpa.layout import dense_layout_ok
 
 _LOG = logging.getLogger(__name__)
 
@@ -41,10 +44,13 @@ _TORCH_FROM_CUDNN = {
     cudnn.data_type.FP8_E5M2: "float8_e5m2",
     cudnn.data_type.FLOAT: "float32",
     cudnn.data_type.INT32: "int32",
+    cudnn.data_type.INT64: "int64",
     # Block-scaled O of the per-tensor FP8 forward: two E2M1 per byte, and the
     # UE8M0 scale factors of its MXFP8 output.
     cudnn.data_type.FP4_E2M1: "float4_e2m1fn_x2",
     cudnn.data_type.FP8_E8M0: "float8_e8m0fnu",
+    # The per-key boolean mask (the python-only ``kv_mask`` sdpa input): one byte per key.
+    cudnn.data_type.BOOLEAN: "bool",
 }
 _KNOWN_DTYPES = frozenset(_TORCH_FROM_CUDNN)
 
@@ -80,51 +86,25 @@ def to_torch_dtype(dt):
 _REQ_STRIDE_ORDER = (3, 1, 2, 0)
 
 
-def _device_props():
-    """The current device as cuDNN describes it, or None without a device.
+def _device_fact(name: str):
+    """``name`` of the GPU the facts describe -- the build scope's (the graph handle's) device,
+    else the current one -- or None without a visible device."""
+    from cudnn.frost.device import current_device
 
-    cudnn.create_device_properties() is the backend's OWN device descriptor —
-    the same object the C++ deviceless-AoT path serializes and replays. Reading
-    it here instead of torch.cuda keeps the facts path framework-neutral, and
-    is the step that makes a deviceless python engine possible at all: facts
-    computed from a serialized descriptor need no live device.
-
-    Cached per device id: the descriptor costs a backend call and the device
-    does not change under a process.
-    """
-    import json
-
-    from cudnn.frost.buffers import current_device_id
-
-    dev = current_device_id()
-    if dev is None:
+    try:
+        return getattr(device_info(current_device()), name)
+    except (NotImplementedError, RuntimeError, ValueError):
         return None
-    cached = _DEVICE_PROPS_CACHE.get(dev)
-    if cached is None:
-        try:
-            cached = json.loads(cudnn.create_device_properties(dev).serialize())
-        except Exception:  # noqa: BLE001 — no device / older backend: facts stay device-less
-            cached = {}
-        _DEVICE_PROPS_CACHE[dev] = cached
-    return cached or None
-
-
-_DEVICE_PROPS_CACHE: dict = {}
 
 
 def _device_cc() -> Optional[tuple]:
-    """Compute capability of the current CUDA device, or None without CUDA."""
-    props = _device_props()
-    if not props or "deviceVer" not in props:
-        return None
-    ver = int(props["deviceVer"])  # 1000 == SM 10.0
-    return (ver // 100, (ver % 100) // 10)
+    """Compute capability of the device the facts describe, or None without CUDA."""
+    return _device_fact("compute_capability")
 
 
 def _device_sm_count() -> Optional[int]:
-    """SM count of the current CUDA device, or None without CUDA."""
-    props = _device_props()
-    return int(props["multiProcessorCount"]) if props and "multiProcessorCount" in props else None
+    """SM count of the device the facts describe, or None without CUDA."""
+    return _device_fact("sm_count")
 
 
 def _stride_order(dim: tuple, stride: tuple) -> tuple:
@@ -179,36 +159,6 @@ def packed_layout_ok(dim: tuple, stride: tuple) -> bool:
     return act == exp
 
 
-def dense_layout_ok(dim: tuple, stride: tuple) -> bool:
-    """Relaxed DENSE layout soundness for a rank-4 (B, H, S, D) tensor: the
-    real requirement of the SM100 DSL lowering, which normalizes any such
-    layout to the kernel's canonical BSHD-compact buffers (zero-copy when the
-    tensor already is BSHD-compact, one gather/scatter copy otherwise) — so
-    the B/H/S physical stride ORDER is free, and strides may be padded
-    (oversized) arbitrarily. What must hold:
-
-      * head dim (axis 3) innermost-contiguous: stride 1 (size-1 wildcarded);
-      * no zero stride on a size>1 dim — a broadcast view aliases distinct
-        logical elements onto one address, which is ill-defined for the O
-        write-back and rejected uniformly;
-      * non-overlapping: visiting dims by ascending stride, each stride must
-        cover the span of every dim below it (dense == equality; padded is
-        larger; SMALLER than dense would alias, so it is rejected).
-
-    Size-1 dims are wildcards: any stride, 0 and garbage included (cuDNN's
-    own harnesses corrupt them deliberately).
-    """
-    if dim[3] != 1 and stride[3] != 1:
-        return False
-    active = sorted((int(st), int(sz)) for st, sz in zip(stride, dim) if sz != 1)
-    span = 1
-    for st, sz in active:
-        if st < span:  # st == 0 (broadcast) or overlapping / sub-dense
-            return False
-        span = st * sz
-    return True
-
-
 # Element widths of the facts vocabulary, for the 16-byte TMA stride rule below.
 # An unmapped dtype gets the STRICTEST width (1 B -> strides must be multiples
 # of 16 elements); the row's dtype check declines such a G before layout anyway.
@@ -223,28 +173,12 @@ _ELEM_BYTES = {
 
 
 def gate_layout_ok(dim: tuple, stride: tuple, elem_bytes: int) -> bool:
-    """Whether a rank-4 logical (B, H, S, D) tensor is one the fused-gate kernels
-    can TMA-load ZERO-COPY: BSHD-compact, or a declared BSHD layout TMA can
-    express. Uses the shared ``config_sm100.bshd_zero_copy_stride`` predicate,
-    distinguishing compact from inexpressible geometry so the row declines
-    what the adapter would reject:
-
-      * head dim innermost-contiguous (stride 1);
-      * every stepped batch, seq and head stride is a 16-byte multiple;
-      * the declaration COVERS the tensor (head >= d, seq >= h*head,
-        batch >= s*seq) -- an overlapping declaration aliases distinct rows.
-
-    Stricter than ``bshd_layout_ok`` + ``dense_layout_ok`` on purpose: size-1
-    dims are NOT wildcarded, because the adapter's TensorDesc keeps the IR's
-    unit-dim strides verbatim and its cover check reads them.  Unlike Q/K/V/O,
-    G has no normalisation-copy fallback in the lowering.
-    """
+    """Whether a dense gate has native TMA geometry, including B/H/S permutations."""
     if len(dim) != 4 or len(stride) != 4:
         return False
-    from cudnn.sdpa.fwd.config_sm100 import bshd_compact, bshd_zero_copy_stride
+    from cudnn.sdpa.fwd.config_sm100 import dense_bind_strides
 
-    dim, stride = tuple(int(x) for x in dim), tuple(int(x) for x in stride)
-    return bshd_compact(dim, stride) or bshd_zero_copy_stride(dim, stride, max(1, int(elem_bytes))) is not None
+    return dense_bind_strides(tuple(int(x) for x in dim), tuple(int(x) for x in stride), max(1, int(elem_bytes))) is not None
 
 
 @dataclass(frozen=True)
@@ -351,7 +285,10 @@ class SdpaGraphFacts:
     seq_q_trim: bool = False  # seq_len_q given without a padding mask
 
     padded: bool = False  # per-batch KV lengths present (padding mask or THD)
-    thd: bool = False  # ragged (THD) Q/K/V
+    thd: bool = False  # Q has ragged offsets (THD queries)
+    # Nonpaged Q/K/V do not all use the same ragged-offset form. Some backend
+    # engines support this; FROST rows currently require all dense or all ragged.
+    mixed_qkv_ragged: bool = False
     # Caller-declared packed token totals (sdpa(max_total_seq_len_q/kv=...)).
     # Ragged graphs describe extents as (B, H, S_max, D) plus device ragged
     # offsets, so the packed total is not otherwise expressible; when supplied
@@ -394,6 +331,20 @@ class SdpaGraphFacts:
     block_mask_t: Any = None
     score_max_t: Any = None
     score_sum_exp_t: Any = None
+    # The additive bias's geometry, DESCRIBED for the rows that TMA-load it (the Rubin resident row-block): its rank-4
+    # dims (every legal bias is ``[1|B, 1|H_q, S_q, S_kv]`` -- anything else is ``invalid``), its element strides and
+    # its cudnn.data_type.  () / None without a bias.
+    bias_dim: tuple = ()
+    bias_stride: tuple = ()
+    bias_dtype: Optional[Any] = None
+    # The per-key boolean mask (the python-only ``kv_mask`` input of ``sdpa``: ``[1|B, 1, 1, S_kv]``, broadcast over the
+    # heads and the query rows; a key whose entry is False is masked like a padded one).  Described here, judged by the
+    # rows that fold it into their mask word (``Capabilities.kv_mask``).
+    has_kv_mask: bool = False
+    kv_mask_t: Any = None
+    kv_mask_dim: tuple = ()
+    kv_mask_stride: tuple = ()
+    kv_mask_dtype: Optional[Any] = None
     # Backward-only refs.
     do_t: Any = None
     dq_t: Any = None
@@ -440,9 +391,10 @@ class SdpaGraphFacts:
     descale_k_t: Any = None
     descale_v_t: Any = None
     scale_o_t: Any = None
-    # cuDNN's Scale_S/Descale_S: they quantize P, the softmax OUTPUT. SM120
-    # applies them; SM100 converts P unscaled (exact for a reciprocal pair) and
-    # declines a non-reciprocal one (api_dsl._require_reciprocal_s_scales).
+    # cuDNN's Scale_S/Descale_S: they quantize P, the softmax OUTPUT, so O carries
+    # their product. The FROST per-tensor FP8 rows scale O by scale_s * descale_s on
+    # device; P keeps each kernel's own power-of-two cast bias (P_CAST_LOG2_SCALE),
+    # which cancels exactly. MXFP8 graphs have no S scales.
     descale_s_t: Any = None
     scale_s_t: Any = None
     amax_s_t: Any = None
@@ -458,6 +410,12 @@ class SdpaGraphFacts:
     # on the raw QK^T.  A fact the capability rows gate on
     # (attn_scale_prefolded_d_shapes); attn_scale must be unset alongside it.
     attn_scale_prefolded: bool = False
+    # The GRAPH's python-only op attribute sdpa_mxfp8(causal_exclude_own_block=B):
+    # the causal bound tightened to keys j < B * floor(i / B), so every V scale
+    # block the kernel reads is fully visible to the query.  0 = off (plain
+    # causal).  A fact the capability rows gate on
+    # (causal_exclude_own_block_d_shapes); requires top-left causal, no window.
+    causal_exclude_own_block: int = 0
 
     # Epilogue gate: the three-node tail ``sdpa(virtual O_v) -> sigmoid(G) ->
     # mul(O_v, s)`` (cudnn._sdpa_tail.match_gate_tail).  A FACT, not a verdict:
@@ -495,6 +453,25 @@ class SdpaGraphFacts:
     # caller replays execute under a CUDA graph (pygraph(is_cuda_graph_replay_expected=True)):
     # per-execute host costs are paid once at capture, so heuristics may lead with the GPU-time optimum
     cuda_graph_replay: bool = False
+    # Independent KV storage on a plain sdpa forward. Keep uniform_dtype's
+    # existing meaning for every other row and for backward.
+    kv_dtype: Optional[Any] = None  # shared K/V dtype; None when they differ
+    uniform_qo_dtype: bool = True  # actual O dtype equals Q
+    paged_pool_counts: tuple[int, int] = (0, 0)  # independent K/V physical page capacities
+    # The graph requests the BATCH_INVARIANT numerical note: only a batch-invariant row may serve it.
+    batch_invariant: bool = False
+
+    @property
+    def band(self) -> "band.BandFacts":
+        """This graph's mask band, in the canonical model (cudnn.sdpa.band).
+
+        A VIEW, not a second source: the raw resolved fields above stay the
+        facts every other consumer reads (heuristics, lowerings, configs) and
+        :meth:`cudnn.sdpa.band.BandFacts.from_sdpa_facts` is the one place they
+        are normalized into (left bound, right mode, anchor).  Engines decide
+        support by comparing this against their row's ``Capabilities.band``.
+        """
+        return band.BandFacts.from_sdpa_facts(self)
 
 
 _SDPA_NODE_TYPES = (
@@ -683,8 +660,8 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         _, h_kv, page_size, _ = k_dim
         if k_dim[3] != d_qk:
             return _invalid(f"paged K container head dim must equal Q's (q_dim={q_dim}, k_dim={k_dim})")
-        if v_dim[:3] != k_dim[:3]:
-            return _invalid(f"paged K/V containers must share [num_pages, H_kv, page_size] (k_dim={k_dim}, v_dim={v_dim})")
+        if v_dim[1:3] != k_dim[1:3] or k_dim[0] <= 0 or v_dim[0] <= 0:
+            return _invalid(f"paged K/V containers must share [H_kv, page_size] and have positive pool capacities (k_dim={k_dim}, v_dim={v_dim})")
         tables = [t for t in (table_k, table_v) if t is not None]
         for t in tables:
             td = tuple(t.get_dim())
@@ -701,8 +678,6 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         s_kv = int(declared_max) if declared_max is not None else max_pages * page_size
         if s_kv > max_pages * page_size:
             return _invalid(f"paged_attention_max_seq_len_kv ({s_kv}) exceeds what the block table addresses ({max_pages} pages x {page_size})")
-        if (k_stride[1] > k_stride[2]) != (v_stride[1] > v_stride[2]):
-            return _invalid("paged K and V containers must share an in-page layout (both HND or both NHD)")
         table_k = table_k if table_k is not None else table_v
         table_v = table_v if table_v is not None else table_k
     else:
@@ -727,6 +702,28 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         return _invalid("B/H/S/D must all be > 0")
     if h_q % h_kv != 0:
         return _invalid("H_q must be divisible by H_kv (GQA / MQA)")
+
+    # Additive bias: the forward's shape contract is ``[1|B, 1|H_q, S_q, S_kv]`` (the four broadcast forms the operation
+    # documents) -- a bias of another rank or with a score extent that is not (S_q, S_kv) is malformed for EVERY engine,
+    # so it is ``invalid`` here (not a per-row decline); the broadcast dims, strides and dtype are facts the rows judge.
+    bias = rec.get("bias")
+    bias_dim = tuple(int(x) for x in bias.get_dim()) if bias is not None else ()
+    bias_stride = tuple(int(x) for x in bias.get_stride()) if bias is not None else ()
+    bias_dtype = bias.get_data_type() if bias is not None else None
+    if bias is not None and not is_backward:
+        if len(bias_dim) != 4 or len(bias_stride) != 4:
+            return _invalid(f"bias must be rank-4 (1|B, 1|H_q, S_q, S_kv); got dims {bias_dim}")
+        if bias_dim[2:] != (s_q, s_kv) or bias_dim[0] not in (1, b) or bias_dim[1] not in (1, h_q):
+            return _invalid(f"bias dims {bias_dim} must be (1|B, 1|H_q, S_q, S_kv) = (1|{b}, 1|{h_q}, {s_q}, {s_kv})")
+    # Per-key boolean mask (python-only input): rank-4 like every graph tensor, (1|B, 1, 1, S_kv); malformed for everyone
+    # otherwise (no engine can read a mask whose key extent is not S_kv).
+    kv_mask = rec.get("kv_mask")
+    kv_mask_dim = tuple(int(x) for x in kv_mask.get_dim()) if kv_mask is not None else ()
+    kv_mask_stride = tuple(int(x) for x in kv_mask.get_stride()) if kv_mask is not None else ()
+    kv_mask_dtype = kv_mask.get_data_type() if kv_mask is not None else None
+    if kv_mask is not None:
+        if len(kv_mask_dim) != 4 or len(kv_mask_stride) != 4 or kv_mask_dim[1:3] != (1, 1) or kv_mask_dim[3] != s_kv or kv_mask_dim[0] not in (1, b):
+            return _invalid(f"kv_mask dims {kv_mask_dim} must be (1|B, 1, 1, S_kv) = (1|{b}, 1, 1, {s_kv})")
 
     # Epilogue gate (the sdpa -> sigmoid(G) -> mul tail).  G is described, never
     # judged: its shape / dtype / layout become facts the gate-claiming rows
@@ -833,8 +830,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         return _invalid("sdpa_fp8_backward requires " + " / ".join(_FP8_BWD_SCALARS))
 
     def _real_output(t):
-        """The op RETURNS its amax ports unconditionally; only a real
-        (non-virtual, set_output(True)) tensor is a requested output."""
+        """A returned optional port is observable only when marked as a graph output."""
         return t if (t is not None and not getattr(t, "is_virtual", True)) else None
 
     _quant_bwd = is_mxfp8_bwd or is_fp8_bwd
@@ -848,6 +844,11 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     binding_rejects_conflicts = not (is_backward and not is_fp8_bwd and not is_mxfp8_bwd)
     use_causal = bool(rec.get("use_causal_mask", False))
     use_causal_br = bool(rec.get("use_causal_mask_bottom_right", False))
+    from cudnn._sdpa_validate import _causal_alignment_error
+
+    alignment_error = _causal_alignment_error(rec)
+    if alignment_error is not None:
+        return _invalid(alignment_error)
     # Left window (== length; window offset is length-1). The op family uses several
     # spellings for the same knob: sdpa / sdpa_backward → sliding_window_length or
     # diagonal_band_left_bound; sdpa_mxfp8 → diagonal_band_left_bound; sdpa_fp8 →
@@ -893,7 +894,9 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     # invalid here (invalid means malformed-for-everyone; the backend accepts
     # it with its own precedence) — an engine that serves the cu form must
     # decline the ambiguous combination itself.
-    thd = getattr(q, "ragged_offset", None) is not None
+    ragged_qkv = tuple(getattr(t, "ragged_offset", None) is not None for t in (q, k, v))
+    thd = ragged_qkv[0]
+    mixed_qkv_ragged = not paged and any(ragged_qkv) and not all(ragged_qkv)
     use_padding_mask = bool(rec.get("use_padding_mask", False))
     seq_len_kv = rec.get("seq_len_kv")
     seq_len_q = rec.get("seq_len_q")
@@ -903,8 +906,9 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     if thd:
         # Paged KV: the pools are addressed through the block tables, so only
         # Q (and O) are ragged — chunked prefill over a paged cache.
-        if not paged and (getattr(k, "ragged_offset", None) is None or getattr(v, "ragged_offset", None) is None):
-            return _invalid("THD (ragged) requires ragged Q, K, and V")
+        # Mixed dense/ragged Q/K/V is provider-specific support, not a malformed
+        # graph. Preserve its facts for backend correctness guards; FROST's
+        # capability matcher declines it independently.
         if not q_lens_given or not kv_lens_given:
             return _invalid("THD (ragged) requires seq_len_q/cu_seq_len_q and seq_len_kv/cu_seq_len_kv")
         padded = True
@@ -949,6 +953,9 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
             wants_stats = False
         if wants_stats and stats is None:
             return _invalid("generate_stats=True but no Stats tensor was returned")
+        # The recognized forward graphs have no consumer of Stats. A virtual Stats
+        # (e.g. FlashInfer FP8 prefill with return_lse=False) needs no external store.
+        wants_stats = wants_stats and _real_output(stats) is not None
 
     attn_scale = rec.get("attn_scale")
     dynamic_scale = attn_scale is not None and not isinstance(attn_scale, (int, float))
@@ -966,6 +973,8 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         d_v=d_v,
         dtype=q_dtype,
         uniform_dtype=uniform,
+        kv_dtype=k.get_data_type() if k.get_data_type() == v.get_data_type() else None,
+        uniform_qo_dtype=q_dtype == o_dtype,
         uniform_out_dtype=uniform_out,
         bshd_layout=bshd,
         packed_layout=packed,
@@ -986,8 +995,14 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         has_dsink=rec.get("dSink_token") is not None,
         has_bias=rec.get("bias") is not None,
         has_dropout=rec.get("dropout") is not None,
-        has_score_mod=rec.get("fn") is not None,
+        # The callback's kwarg is ``score_mod`` on sdpa() / sdpa_backward() (plus
+        # ``score_mod_bprop`` on the backward) and ``fn`` on sdpa_fp8(); every
+        # spelling makes the graph FROST-ineligible (no row sets score_mod=True).
+        # Reading only ``fn`` let the SM100 prefill row serve TransformerEngine's
+        # flex-attention graphs and silently drop the user's score modifier.
+        has_score_mod=any(rec.get(key) is not None for key in ("score_mod", "score_mod_bprop", "fn")),
         has_paged_kv=paged,
+        paged_pool_counts=(int(k_dim[0]), int(v_dim[0])) if paged else (0, 0),
         page_size=page_size,
         paged_k_table_t=table_k,
         paged_v_table_t=table_v,
@@ -1002,6 +1017,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         seq_q_trim=seq_q_trim,
         padded=padded,
         thd=thd,
+        mixed_qkv_ragged=mixed_qkv_ragged,
         max_total_seq_len_q=rec.get("max_total_seq_len_q"),
         max_total_seq_len_kv=rec.get("max_total_seq_len_kv"),
         has_cu_seq_len=has_cu_seq_len,
@@ -1016,6 +1032,14 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         o_t=o,
         stats_t=(stats if (wants_stats or is_backward) else None),
         bias_t=rec.get("bias"),
+        bias_dim=bias_dim,
+        bias_stride=bias_stride,
+        bias_dtype=bias_dtype,
+        has_kv_mask=kv_mask is not None,
+        kv_mask_t=kv_mask,
+        kv_mask_dim=kv_mask_dim,
+        kv_mask_stride=kv_mask_stride,
+        kv_mask_dtype=kv_mask_dtype,
         block_mask_t=rec.get("block_mask"),
         score_max_t=rec.get("score_max"),
         score_sum_exp_t=rec.get("score_sum_exp"),
@@ -1091,6 +1115,35 @@ def _as_bool_flag(value):
     return None
 
 
+def _own_block_fact(node, facts: SdpaGraphFacts) -> SdpaGraphFacts:
+    """``sdpa_mxfp8(causal_exclude_own_block=B)``: the python-only op attribute that tightens
+    the causal bound to keys ``j < B * floor(i / B)``.  Validates the request (a malformed
+    one is ``invalid``); whether an engine serves it is the rows' call (mismatch)."""
+    raw = node.params.get("causal_exclude_own_block")
+    if raw is None or (isinstance(raw, numbers.Integral) and not isinstance(raw, bool) and int(raw) == 0):
+        return facts  # 0 = plain causal, as in the kernel's TemplateParams
+    if isinstance(raw, bool) or not isinstance(raw, numbers.Integral) or int(raw) <= 0 or int(raw) & (int(raw) - 1):
+        return replace(facts, invalid=f"cudnn.sdpa_mxfp8: causal_exclude_own_block must be a positive power-of-two block size; got {raw!r}")
+    if not facts.is_mxfp8:
+        # Only sdpa_mxfp8 declares it (python_only_attrs): on another op it would be forwarded to the C++ binding.
+        return replace(facts, invalid="causal_exclude_own_block is an sdpa_mxfp8 op attribute (the MXFP8 V scale block); other SDPA ops do not take it")
+    if facts.is_backward:
+        # The backward recomputes P from the forward's O / Stats; no backward engine carries the bound.
+        return replace(facts, invalid="cudnn.sdpa_mxfp8_backward: causal_exclude_own_block is a forward-only op attribute; leave it unset")
+    # The bound is defined on top of the plain causal diagonal: query i, key j, both zero-based
+    # from the first token.  A widened band, a left window or an offset diagonal has no such block.
+    if not facts.causal or facts.right_band_widening or facts.window_left is not None:
+        return replace(
+            facts,
+            invalid="cudnn.sdpa_mxfp8: causal_exclude_own_block requires a causal mask (use_causal_mask=True or diagonal_band_right_bound=0) without a sliding window",
+        )
+    if facts.bottom_right and facts.s_q != facts.s_kv:
+        return replace(
+            facts, invalid="cudnn.sdpa_mxfp8: causal_exclude_own_block requires a top-left causal diagonal (S_q == S_kv under bottom-right alignment)"
+        )
+    return replace(facts, causal_exclude_own_block=int(raw))
+
+
 def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
     """Facts for a single-SDPA graph -- optionally followed by the epilogue-gate
     tail ``O * sigmoid(G)`` -- or None if the graph is anything else.
@@ -1108,6 +1161,11 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
         facts = replace(facts, shape_overrides=True)
     if getattr(graph, "is_cuda_graph_replay_expected", False):
         facts = replace(facts, cuda_graph_replay=True)
+    if getattr(graph, "_requires_batch_invariant", False):
+        facts = replace(facts, batch_invariant=True)
+    if facts.invalid is not None:
+        return facts
+    facts = _own_block_fact(node, facts)
     if facts.invalid is not None:
         return facts
     # sdpa(..., softmax_precision=...) is a python-only op attribute (see
@@ -1190,6 +1248,8 @@ class SdpaBinding:
     block_mask: Any = None
     score_max: Any = None
     score_sum_exp: Any = None
+    # The per-key boolean mask (python-only ``kv_mask`` input): a bound operand of the rows that fold it.
+    kv_mask: Any = None
     do: Any = None
     dq: Any = None
     dk: Any = None
@@ -1282,6 +1342,7 @@ class SdpaBinding:
                 self.block_mask,
                 self.score_max,
                 self.score_sum_exp,
+                self.kv_mask,
                 self.do,
                 self.dq,
                 self.dk,

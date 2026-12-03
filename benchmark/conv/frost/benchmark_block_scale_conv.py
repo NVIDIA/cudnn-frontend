@@ -43,6 +43,7 @@ import torch
 from cudnn.conv.frost.tile_config import CATALOG, _get_config, by_name
 
 from benchmark_utils import (
+    frost_conv_unsupported_reason,
     ConvShape,
     build_cudnn_plan,
     channels_last_stride,
@@ -172,7 +173,7 @@ def _build_frost_kernel(
 ):
     import cutlass
 
-    from cudnn.conv.frost.templates.sm100_block_scale_conv import compile
+    from cudnn.conv.frost.templates.sm100_block_scale_conv_fprop import compile
 
     return compile(
         ncdhw=(shape.n, shape.c, shape.d, shape.h, shape.w),
@@ -339,6 +340,10 @@ def main() -> int:
     if not torch.cuda.is_available():
         print("No CUDA device is available.", file=sys.stderr)
         return 1
+    reason = frost_conv_unsupported_reason()
+    if reason is not None:
+        print(reason, file=sys.stderr)
+        return 1
     validate_args(args)
 
     shape = args.shape
@@ -352,7 +357,7 @@ def main() -> int:
     if args._nsys_worker:
         return _worker(args, shape, spatial, nbuf)
 
-    from cudnn.conv.frost.templates.sm100_block_scale_conv import (
+    from cudnn.conv.frost.templates.sm100_block_scale_conv_fprop import (
         _block_scale_config_violation,
         _block_scale_k_bytes,
         _is_block_scale_selection_candidate,

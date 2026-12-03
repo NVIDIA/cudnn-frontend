@@ -34,13 +34,25 @@ import pytest
 import torch
 
 from test_utils import torch_fork_set_rng
+from mxfp8_test_reference import _cdiv, _quantize, _quantize_seq, _ref
 
 from cudnn.sdpa.fwd.config_sm107 import SM107_MXFP8_THD_SHAPES
 from cudnn.sdpa.fwd.engines import engine_name
-from frost_test_utils import _SM, assert_no_new_spills, make_dense_stats, requires_blackwell, requires_dsl, requires_rubin, run_sass_probe, sass_probe_source
+from frost_test_utils import (
+    _SM,
+    assert_no_new_spills,
+    make_dense_stats,
+    requires_blackwell,
+    requires_dsl,
+    requires_pre_rubin_blackwell,
+    requires_rubin,
+    run_sass_probe,
+    sass_probe_source,
+)
 
 
 from frost_test_utils import select_engine as _select_engine  # noqa: F401
+from frost_test_utils import mxfp8_engine_names
 
 # Rubin (cc10.7) now has MXFP8 lowerings of its own, so this suite is no longer
 # pre-Rubin only.  ONE engine per arch line: pin the row that serves the device
@@ -55,7 +67,7 @@ _ARCH = "sm107" if _SM == 107 else "sm100"
 # the test cannot run.  Flip the condition to False when the gap closes.
 #
 # INVERTED 2026-09-09: the d192xd128 MXFP8 gap CLOSED
-# (sm107/prefill_d192_d128_mxfp8.py), so every DENSE d192 case below now runs on
+# (sm107/d192_mxfp8_multi_q/kernel.py), so every DENSE d192 case below now runs on
 # Rubin.  It runs at cga2 there and only cga2 -- at cga1 that flavor's four
 # scale-factor tiles start past the 256 KiB version-0 tcgen05 descriptor window
 # -- which the row expresses by leaving (192, 128) on its default cgas={2}, so
@@ -104,11 +116,6 @@ _BLOCK = 32
 _BLOCK_SCALED_O = {"nvfp4": 16, "mxfp8": 32}
 
 
-class _ReferenceWithStats(NamedTuple):
-    output: torch.Tensor
-    stats: torch.Tensor
-
-
 class _RunResult(NamedTuple):
     output: torch.Tensor
     reference: torch.Tensor
@@ -123,93 +130,22 @@ class _RunWithStatsResult(NamedTuple):
     reference_stats: torch.Tensor
 
 
-def _cdiv(a, b):
-    return (a + b - 1) // b
+def _poison_sf_padding(sfk, sfv, l, s, skp, dsc, ssc, dvp, which="kv"):
+    """Overwrite the K / V scale bytes that belong to no key with E8M0 NaN (0xFF): K's rows ``s..skp`` of the
+    128-row atom padding and V's fully padded 32-key blocks (``ceil(s / 32)..ssc``).  ``which`` selects the
+    tensors ("k", "v" or "kv").  The tensors are the quantizer's swizzled uint8 scale planes (``[l * skp, dsc]``
+    rowwise, ``[l * ssc, dvp]`` columnwise); the same F8_128x4 reorder applied to a selection mask finds their
+    physical bytes."""
+    from sdpa.mxfp8_quant import swizzle_sf_columnwise, swizzle_sf_rowwise
 
-
-def _quantize(t, b, h, s, d, fp8, *, columnwise):
-    """MXFP8-quantize [b,h,s,d] fp32 → (fp8_data[b,h,s,d], swizzled SF, per-elem dequant
-    scale[b,h,s,d], (scale_padded, dblock_padded)). columnwise=True scales along S (V),
-    else along D (Q/K). Torch-only (sdpa.mxfp8_quant), TE-equivalent semantics."""
-    from sdpa.mxfp8_quant import quantize_to_mxfp8
-
-    d_scale_pad = _cdiv(_cdiv(d, _BLOCK), 4) * 4
-    d_pad = d_scale_pad * _BLOCK
-    s_scale_pad = _cdiv(_cdiv(s, _BLOCK), 4) * 4
-    s_pad = s_scale_pad * _BLOCK
-    data_d, dq_d, swz_d, data_s, dq_s, swz_s = quantize_to_mxfp8(t, b, h, s, d, _BLOCK, fp8, with_ref=True)
-    if columnwise:
-        dq = dq_s.reshape(b, h, s, d)
-        return data_s, swz_s, dq, (s_scale_pad, d_pad)
-    dq = dq_d.reshape(b, h, s, d)
-    return data_d, swz_d, dq, (s_pad, d_scale_pad)
-
-
-def _ref(
-    qd,
-    kd,
-    vd,
-    *,
-    scale,
-    is_causal=False,
-    bottom_right=False,
-    swa_window=None,
-    right_bound=0,
-    sinks=None,
-    seq_lens_q=None,
-    seq_lens_kv=None,
-    return_stats=False,
-):
-    """fp32 reference matching the kernel's mask + sink semantics (BHSD; GQA-aware)."""
-    b, h_q, s_q, _ = qd.shape
-    _, h_kv, s_kv, _ = vd.shape
-    dev = qd.device
-    g = h_q // h_kv
-    k_e = kd.repeat_interleave(g, dim=1)
-    v_e = vd.repeat_interleave(g, dim=1)
-    scores = torch.matmul(qd, k_e.transpose(-1, -2)) * scale
-    i = torch.arange(s_q, device=dev).view(1, 1, s_q, 1)
-    j = torch.arange(s_kv, device=dev).view(1, 1, 1, s_kv)
-    masked = torch.zeros(1, 1, s_q, s_kv, dtype=torch.bool, device=dev)
-    # Bottom-right anchors the diagonal at each batch's corner (seq_len_q[b], seq_len_kv[b]),
-    # not at the padded (S_q, S_kv): a shorter Q keeps its rows aligned with the END of its KV.
-    diag = 0
-    if bottom_right:
-        slq_d = torch.as_tensor(seq_lens_q if seq_lens_q is not None else [s_q] * b, device=dev, dtype=torch.long).view(b, 1, 1, 1)
-        slk_d = torch.as_tensor(seq_lens_kv if seq_lens_kv is not None else [s_kv] * b, device=dev, dtype=torch.long).view(b, 1, 1, 1)
-        diag = slk_d - slq_d
-    if is_causal:
-        lim = i + diag
-        masked = masked | (j > lim + right_bound)
-    if swa_window is not None:
-        swa_base = i + diag
-        masked = masked | (j < swa_base - swa_window)
-    if seq_lens_kv is not None:
-        # Per-batch KV padding: columns j >= seq_len_kv[b] are padding -> masked.
-        slk = torch.as_tensor(seq_lens_kv, device=dev, dtype=torch.long).view(b, 1, 1, 1)
-        masked = masked | (j >= slk)
-    scores = scores.masked_fill(masked, float("-inf"))
-
-    def finalize(o, lse=None):
-        if seq_lens_q is not None:
-            slq = torch.as_tensor(seq_lens_q, device=dev, dtype=torch.long).view(b, 1, 1, 1)
-            valid_q = i < slq
-            o = torch.where(valid_q, o, torch.zeros_like(o))
-            if lse is not None:
-                lse = torch.where(valid_q.squeeze(-1), lse, torch.full_like(lse, float("-inf")))
-        return _ReferenceWithStats(o, lse) if lse is not None else o
-
-    if sinks is not None:
-        col = sinks.view(1, h_q, 1, 1).float().expand(b, h_q, s_q, 1).to(dev)
-        ext = torch.cat([scores, col], dim=-1)
-        probs = torch.softmax(ext, dim=-1)
-        o = torch.matmul(probs[..., :s_kv], v_e)
-        return finalize(o, torch.logsumexp(ext, dim=-1) if return_stats else None)
-    row_has_kv = torch.isfinite(scores).any(dim=-1, keepdim=True)
-    probs = torch.softmax(scores, dim=-1)
-    probs = torch.where(row_has_kv, probs, torch.zeros_like(probs))
-    o = torch.matmul(probs, v_e)
-    return finalize(o, torch.logsumexp(scores, dim=-1) if return_stats else None)
+    if "k" in which:
+        rows = torch.zeros(l, skp, dsc, dtype=torch.uint8, device=sfk.device)
+        rows[:, s:, :] = 1
+        sfk[swizzle_sf_rowwise(rows.reshape(l * skp, dsc)) == 1] = 0xFF
+    if "v" in which:
+        blocks = torch.zeros(l, ssc, dvp, dtype=torch.uint8, device=sfv.device)
+        blocks[:, _cdiv(s, _BLOCK) :, :] = 1
+        sfv[swizzle_sf_columnwise(blocks.reshape(l * ssc, dvp)) == 1] = 0xFF
 
 
 class _BlockScaledRunResult(NamedTuple):
@@ -248,6 +184,8 @@ def _run(
     scale_o=None,
     capture_first: bool = False,
     negate_q: bool = False,
+    poison_sf_padding: bool = False,
+    qkv_float=None,
 ):
     """Quantize, build the sdpa_mxfp8 graph, route to the frost engine, execute.
 
@@ -272,16 +210,21 @@ def _run(
 
     dev = "cuda"
     fp8 = _FP8[in_key]
-    Qf = torch.randn(B, H_q, S, d_qk, device=dev) * 0.5
+    if qkv_float is None:
+        Qf = torch.randn(B, H_q, S, d_qk, device=dev) * 0.5
+        Kf = torch.randn(B, H_kv, S, d_qk, device=dev) * 0.5
+        Vf = torch.randn(B, H_kv, S, d_v, device=dev) * 0.5
+    else:
+        Qf, Kf, Vf = qkv_float
     if negate_q:
         Qf = -Qf
-    Kf = torch.randn(B, H_kv, S, d_qk, device=dev) * 0.5
     if k_tile_growth != 1.0:
         Kf = Kf * (k_tile_growth ** (torch.arange(S, device=dev) // 128).float()).view(1, 1, S, 1)
-    Vf = torch.randn(B, H_kv, S, d_v, device=dev) * 0.5
     Q8, sfq, dqq, (sqp, dsc) = _quantize(Qf, B, H_q, S, d_qk, fp8, columnwise=False)
     K8, sfk, dqk, (skp, _) = _quantize(Kf, B, H_kv, S, d_qk, fp8, columnwise=False)
     V8, sfv, dqv, (ssc, dvp) = _quantize(Vf, B, H_kv, S, d_v, fp8, columnwise=True)
+    if poison_sf_padding:
+        _poison_sf_padding(sfk, sfv, B * H_kv, S, skp, dsc, ssc, dvp, which=poison_sf_padding if isinstance(poison_sf_padding, str) else "kv")
 
     def bshd(x8):
         return x8.permute(0, 2, 1, 3).contiguous().transpose(1, 2)
@@ -383,7 +326,7 @@ def _run(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, engine_name(arch=_ARCH, mxfp8=True))
+    _select_engine(g, mxfp8_engine_names(_ARCH))
     g.check_support()
     g.build_plans()
     if not stats:
@@ -475,6 +418,8 @@ def _ref_from_sdpa(sdpa_kwargs):
     lb = sdpa_kwargs.get("diagonal_band_left_bound")
     if lb is not None:
         out["swa_window"] = lb - 1  # cuDNN length - 1
+    if sdpa_kwargs.get("causal_exclude_own_block"):
+        out["exclude_own_block"] = sdpa_kwargs["causal_exclude_own_block"]
     return out
 
 
@@ -606,6 +551,48 @@ def test_mxfp8_qk_bf16_pv_direct_experiment(h_q, h_kv, d_qk, d_v):
         rtol=0.0,
         atol=_half_atol("e4m3", d_qk),
     )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d_qk,d_v", [(128, 128), (192, 128)], ids=["d128", "d192_d128"])
+@torch_fork_set_rng(seed=61)
+def test_mxfp8_qk_bf16_pv_direct_ragged_kv_tail(d_qk, d_v):
+    """The direct BF16-PV build over a dense, mask-free S = 300 (two KV tiles, a 44-key tail) with K's padding scale
+    bytes set to E8M0 NaN, more Q units than SMs; the build has no V scale slab."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    if torch.cuda.get_device_capability() == (10, 7):
+        pytest.skip("SM107 serves per-tensor FP8 d128, not block-scaled MXFP8")
+
+    b, h, s = 2, 80, 300
+    dev = "cuda"
+    scale = d_qk**-0.5
+    qf = torch.randn(b, h, s, d_qk, device=dev) * 0.5
+    kf = torch.randn(b, h, s, d_qk, device=dev) * 0.5
+    v = (torch.randn(b, h, s, d_v, device=dev) * 0.5).to(torch.bfloat16)
+    q, sf_q, dq, _ = _quantize(qf, b, h, s, d_qk, torch.float8_e4m3fn, columnwise=False)
+    k, sf_k, dk, (skp, dsc) = _quantize(kf, b, h, s, d_qk, torch.float8_e4m3fn, columnwise=False)
+    _poison_sf_padding(sf_k, None, b * h, s, skp, dsc, 0, 0, which="k")
+    o = torch.empty(b, h, s, d_v, device=dev, dtype=torch.bfloat16)
+
+    api = SdpaFwdDslSm100(
+        sample_q=q,
+        sample_k=k,
+        sample_v=v,
+        sample_o=o,
+        is_causal=False,
+        scale_softmax=scale,
+        dtype_o=torch.bfloat16,
+        split_kv=1,
+        pv_bf16=True,
+    )
+    assert api.check_support()
+    api.compile()
+    workspace = torch.empty(api.scratch_workspace_bytes(), dtype=torch.uint8, device=dev)
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, sf_q=sf_q, sf_k=sf_k, workspace=workspace)
+    torch.cuda.synchronize()
+    o_ref = _ref(q.float() * dq, k.float() * dk, v.float(), scale=scale)
+    _check(o, o_ref, torch.bfloat16, "e4m3", d_qk=d_qk)
 
 
 @pytest.mark.L0
@@ -1504,7 +1491,7 @@ def _run_rect(B, H, S_q, S_kv, in_key, out_dt, *, scale, sdpa_kwargs, d_qk=128, 
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, engine_name(arch=_ARCH, mxfp8=True))
+    _select_engine(g, mxfp8_engine_names(_ARCH))
     g.check_support()
     g.build_plans()
     g.execute(
@@ -1542,6 +1529,40 @@ def test_mxfp8_dense_padding(in_key, causal):
     assert abs(amax.item() - o_ref.abs().max().item()) <= 0.03
 
 
+_RAGGED_TAIL_FLAVORS = [
+    pytest.param(64, 64, id="d64", marks=pytest.mark.skipif(_SM == 107, reason="the Rubin MXFP8 row has no d64 flavor")),
+    pytest.param(128, 128, id="d128"),
+    pytest.param(192, 128, id="d192_d128"),
+    pytest.param(256, 256, id="d256"),
+    pytest.param(512, 512, id="d512"),
+]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d_qk,d_v", _RAGGED_TAIL_FLAVORS)
+@pytest.mark.parametrize("S", [180, 1060], ids=["s180", "s1060"])
+@torch_fork_set_rng(seed=0)
+def test_mxfp8_dense_ragged_kv_tail(d_qk, d_v, S):
+    """A dense, mask-free S_kv off the 128-key tile runs through the KV-tail mask (skv_tail_via_padding) and matches
+    the reference with the K / V scale bytes of the tail tile's padding poisoned (E8M0 NaN) on cc 10.0 / 10.3.
+    S=180: two KV tiles, the tail keeps one partial 32-key block; S=1060: nine tiles, a 36-key tail."""
+    scale = 1.0 / math.sqrt(d_qk)
+    O, O_ref, amax = _run(2, 4, 4, S, "e4m3", torch.float16, scale=scale, sdpa_kwargs={}, d_qk=d_qk, d_v=d_v, poison_sf_padding=_SM in (100, 103))
+    _check(O, O_ref, torch.float16, "e4m3", d_qk=d_qk)
+    assert abs(amax.item() - O_ref.abs().max().item()) <= 0.03
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("in_key", _INS)
+@torch_fork_set_rng(seed=0)
+def test_mxfp8_dense_ragged_kv_tail_s2100(in_key):
+    """Dense d128 MXFP8 attention over S_q = S_kv = 2100 (16 full KV tiles + 52 keys) with a bf16 output, both FP8
+    input types, the tail tile's padding scale bytes poisoned."""
+    O, O_ref, amax = _run(1, 4, 4, 2100, in_key, torch.bfloat16, scale=1.0 / math.sqrt(128), sdpa_kwargs={}, poison_sf_padding=_SM in (100, 103))
+    _check(O, O_ref, torch.bfloat16, in_key)
+    assert abs(amax.item() - O_ref.abs().max().item()) <= 0.03
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("scale", [1.0, 1.0 / 16], ids=["scale1", "scale16"])
 @pytest.mark.parametrize("d_qk, d_v", [(128, 128), (192, 128), (256, 256), (512, 512)], ids=["d128", "d192x128", "d256", "d512"])
@@ -1575,33 +1596,6 @@ def test_masked_leading_tile_with_live_keys_behind_it(d_qk, d_v, scale):
     _check(O, O_ref, torch.float16, "e5m2", d_qk=d_qk)
 
 
-def _quantize_seq(t_1hsd, h, s, d, fp8, *, columnwise):
-    """Per-sequence MXFP8 quantization for the THD packing.
-
-    Returns (fp8_data [1,h,s,d], per-elem dequant scale [1,h,s,d], SF tiles
-    [h, n_tiles, SF_SMEM] uint8) where n_tiles = ceil(s/128): the quantizer's
-    F8_128x4 atom padding rounds the S extent up to a multiple of 128, i.e.
-    exactly the kernel's per-sequence-TILE-padded SF layout."""
-    from sdpa.mxfp8_quant import quantize_to_mxfp8
-
-    if s == 0:
-        # Zero-length sequence: no tokens, no SF tiles.
-        empty = t_1hsd.new_zeros((1, h, 0, d))
-        d_scale = _cdiv(_cdiv(d, _BLOCK), 4) * 4
-        return empty.to(fp8), empty.float(), torch.zeros((h, 0, 128 * d_scale), dtype=torch.uint8, device=t_1hsd.device)
-    data_d, dq_d, swz_d, data_s, dq_s, swz_s = quantize_to_mxfp8(t_1hsd, 1, h, s, d, _BLOCK, fp8, with_ref=True)
-    n_tiles = _cdiv(s, 128)
-    if columnwise:
-        # Columnwise F8_128x4 is plane-major for D > 128. THD's packed
-        # contract keeps every sequence tile contiguous, so transpose
-        # [ceil(D/128), H, tile, 512] into [H, tile, ceil(D/128), 512] before
-        # sequences are concatenated in cu_seqlens order.
-        planes = _cdiv(d, 128)
-        sf = swz_s.view(torch.uint8).reshape(planes, h, n_tiles, 512).permute(1, 2, 0, 3).contiguous().reshape(h, n_tiles, -1)
-        return data_s, dq_s.reshape(1, h, s, d), sf
-    return data_d, dq_d.reshape(1, h, s, d), swz_d.view(torch.uint8).reshape(h, n_tiles, -1)
-
-
 def _run_thd(
     seq_lens_q,
     seq_lens_kv,
@@ -1624,6 +1618,7 @@ def _run_thd(
     o_fill=0.0,
     stats_layout="token",
     with_lse_ref=False,
+    reference_fn=None,
 ):
     """THD/varlen: packed [T,H,D] Q/K/V/O + ragged offsets + per-batch lengths
     (or their cu prefix-sum form) + PACKED per-sequence-TILE-padded SF.
@@ -1816,8 +1811,8 @@ def _run_thd(
         else:
             if stats_layout == "head":
                 # Ragged Stats, packed HEAD-major: [h, head_stride] storage, the head stride a token capacity that
-                # covers the packed total (rounded up to 64 like the backward suite declares it); the kernel adds
-                # cu_q[b] itself, the ragged offsets keep the declaration a packed one (SDPA Rule S1).
+                # covers the packed total (rounded up to 64 like the backward suite declares it).
+                # Each sequence's physical element origin advances by one per token in this layout.
                 head_stride = max(64, _cdiv(T_q, 64) * 64)
                 stats_stor = torch.zeros(H_q * head_stride, dtype=torch.float32, device=dev)
                 stats_t.set_dim((B, H_q, S_max_q, 1)).set_stride((H_q * head_stride, head_stride, 1, 1))
@@ -1826,7 +1821,8 @@ def _run_thd(
                 # Ragged Stats, packed token-major TH1 ([t, h]; offsets = cu_q * h_q).
                 stats_stor = torch.zeros(B * S_max_q * H_q, dtype=torch.float32, device=dev)
                 stats_t.set_dim((B, H_q, S_max_q, 1)).set_stride((S_max_q * H_q, 1, H_q, 1))
-            stats_ro_t = (ro_q.flatten() // d_qk).view(B + 1, 1, 1, 1).contiguous()
+            stats_token_stride = 1 if stats_layout == "head" else H_q
+            stats_ro_t = (torch.tensor(cu_q, dtype=torch.int64, device=dev) * stats_token_stride).view(B + 1, 1, 1, 1)
             stats_ro = g.tensor_like(stats_ro_t, name="stats_ro")
             stats_t.set_ragged_offset(stats_ro)
             vp[stats_ro] = stats_ro_t
@@ -1835,7 +1831,7 @@ def _run_thd(
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
-    _select_engine(g, engine_name(arch=_ARCH, mxfp8=True))
+    _select_engine(g, mxfp8_engine_names(_ARCH))
     g.check_support()
     g.build_plans()
     vp.update({o: o_gpu, amax_o: amax})
@@ -1864,7 +1860,7 @@ def _run_thd(
         )
         if sink is not None:
             ref_kw["sinks"] = sink.flatten()
-        ob = _ref(qd, kd, vd, scale=scale, return_stats=with_lse_ref, **ref_kw)
+        ob = (reference_fn or _ref)(qd, kd, vd, scale=scale, return_stats=with_lse_ref, **ref_kw)
         if with_lse_ref:
             ob, lse_b = ob
             lse_ref[cu_q[b] : cu_q[b + 1]] = lse_b.squeeze(0).T
@@ -1940,7 +1936,51 @@ def test_mxfp8_thd_multi_unit_per_cta(monkeypatch, in_key, d_qk, d_v):
     monkeypatch.setenv("FROST_THD_CLUSTERS", "4")
     scale = 1.0 / math.sqrt(d_qk)
     lens = [1024, 768, 512, 256]
-    o_out, o_ref, amax, _ = _run_thd(lens, lens, 8, 8, in_key, torch.float16, scale=scale, causal=True, d_qk=d_qk, d_v=d_v)
+
+    def rounded_probability_reference(q, k, v, *, scale, return_stats, is_causal, bottom_right, swa_window):
+        from sdpa.fp8_ref import compute_ref
+
+        assert is_causal and not bottom_right and swa_window is None and not return_stats
+        # The SM100 D512 body rounds its unnormalized P to the input FP8 type
+        # before PV. The full-precision P reference can exceed the unchanged
+        # output tolerance even for a causal row with only three live keys.
+        # The shared oracle uses 128-key blocks and a four-bit rescale threshold;
+        # reciprocal scale factors leave its effective P scale at one.
+        import cudnn
+
+        output, _, _ = compute_ref(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            scale,
+            1.0,
+            1.0,
+            1.0,
+            16.0,
+            1.0 / 16,
+            _FP8[in_key],
+            torch.float16,
+            right_bound=0,
+            diag_align=cudnn.diagonal_alignment.TOP_LEFT,
+            rescale_threshold=4.0,
+            dtype=torch.float64,
+            quantize_o=False,
+        )
+        return output.transpose(1, 2)
+
+    o_out, o_ref, amax, _ = _run_thd(
+        lens,
+        lens,
+        8,
+        8,
+        in_key,
+        torch.float16,
+        scale=scale,
+        causal=True,
+        d_qk=d_qk,
+        d_v=d_v,
+        reference_fn=rounded_probability_reference if d_qk == d_v == 512 and _ARCH == "sm100" else None,
+    )
     _check(o_out, o_ref, torch.float16, in_key)
     assert abs(amax.item() - o_ref.abs().max().item()) <= 0.03
 
@@ -2625,7 +2665,7 @@ def test_mxfp8_block_scaled_output_declines_wide_flavor():
 
 # ============================================================================ sm100 d128 MXFP8: the exp2 MUFU / FMA split and the Amax_O fold, pinned on the SASS per arch
 # Both are invisible to every numerics test (O to the bf16 rounding, LSE within 6e-6, Amax_O exact before and after) and
-# worth +10.9 % at S=16K on B200 (`sm100/prefill_d128_mxfp8.py`, the `_E2E_*` block).  The only tripwire is the SASS, so
+# worth +10.9 % at S=16K on B200 (`sm100/d128_mxfp8_multi_q/kernel.py`, the `_E2E_*` block).  The only tripwire is the SASS, so
 # these pins compile the kernel here for the target arch (`CUTE_DSL_ARCH` needs no matching device -- the module-level
 # `requires_blackwell` is what confines them to the Blackwell-line lanes) and count the instructions.  Two arms, one per
 # cc the sm100 rows serve: sm_100a with the cc 10.0 record the adapter builds (exp2_fma_split=True: the split is ON) and
@@ -2731,38 +2771,22 @@ def test_sm103_d128_mxfp8_exp2_split_is_folded_out_sass_pins(tmp_path):
     assert_no_new_spills(stats, _SM103_D128_MXFP8_SASS_PINS)
 
 
-# ============================================================================ sm100 MXFP8: the scheduler credit arrive's lowering is a PER-SPECIALIZATION constant (PREDICATED_CREDIT_ARRIVE = CFG.MASK_FLAGS != 0)
-# PR #1169 turned `tile_dsl.scheduler.read_tile_id_arrive` into ONE predicated arrive per warp.  On B200 that re-lowering is a
-# kernel-wide ptxas reschedule whose sign is per kernel AND per mask specialization (A/B/A x3, CUPTI medians, O / Stats / Amax_O
-# bit-identical): +3.1 % on per-tensor fp8 d128, +1.3 % on bf16 d192x128, neutral on bf16 d128 and fp8 d192x128; on the two MXFP8
-# prefill kernels the BRANCH form wins the UNMASKED specialization (stacked on this branch's exp2 split: d128 +8.14 % at B=1
-# H=24/8 S=16K dense, d192x128 +6.84 % at H=128 S=8K dense) and LOSES the d128 kernel's causal one (-5.13 % at the same shape,
-# top_left, under the LPT plan the heuristics propose; -0.84 % with NATURAL pinned).  So those two spell
-# `PREDICATED_CREDIT_ARRIVE: bool = CFG.MASK_FLAGS != 0` once -- the same compile-time bits that select the dense vs the masked
-# softmax arms -- and pass it at EVERY `read_tile_id_arrive` site: the branch form on the dense specialization (its sm_100a cubin
-# is the pre-#1169 one), develop's predicated form wherever a mask arm (causal / SWA / padded) is compiled in (that cubin is
-# develop's).  No other sm100 kernel passes the kwarg.  Three tripwires: the source scan (this exact expression, defined once,
-# every site passes it, no literal, no leak into a sibling); the module VALUE under a dense, a causal and a padded
-# TemplateParams; and the sm_100a SASS of BOTH d128 specializations -- the branch form costs one BSSY reconverge and `cga_size`
-# (= 2) per-lane SYNCS.ARRIVE per site against the predicated form's 0 and 1, so the 7 sites read BSSY 15 on the dense cubin
-# (8 with the predicated form) and BSSY 8 on the causal one (15 with the branch form), MEASURED 2026-09-22 on the
-# trace-compiled cubins: one site taking the other form moves both counts by one.  SYNCS.ARRIVE is a WHOLE-KERNEL total, so
-# the pipeline's own arrives sit under it: the streamed O store and the phantom-step handshakes (gap-2pct branch) moved it from
-# 55 / 56 to 62 / 75 (dense / causal, re-pinned 2026-10-12) with BSSY unchanged -- the branch-vs-predicated check lives in BSSY
-# plus the 7-per-form SYNCS.ARRIVE delta, not in the absolute count.  Exact pins, like the sm107 wait-form pins: deterministic
-# for a given DSL + ptxas, re-pinned deliberately on a toolchain or protocol move.
+# Credit lowering is a per-specialization compile-time choice. The leader-only
+# protocol changes the dense codegen tradeoff from the historical broadcast
+# measurements. Check that each site consumes its module's choice, separately
+# from the whole-kernel SASS checks below. Do not pin a performance winner in
+# this source contract: the choice may be retuned without changing semantics.
 _CREDIT_ARRIVE_SITES = {
     (128, 128): 6,
     (192, 128): 7,
 }  # read_tile_id_arrive call sites per sm100 MXFP8 kernel: 5 warp roles + the softmax (d128: one site at the loop top for every mask arm; d192x128: one per mask arm)
-_SM100_MXFP8_OPTED_OUT = ("prefill_d128_mxfp8.py", "prefill_d192_d128_mxfp8.py")  # the ONLY sm100 kernels that pass predicated=
-_PREDICATED_CREDIT_ARRIVE_DEF = "PREDICATED_CREDIT_ARRIVE: bool = CFG.MASK_FLAGS != 0"  # the one spelling both kernels carry: derived, never a literal
-# The module value each mask specialization must resolve to, keyed by the TemplateParams fields that select it.
-_CREDIT_ARRIVE_SPECIALIZATIONS = {"dense": ({}, False), "causal": ({"window_right": 0}, True), "padded": ({"seq_kv_lens_present": True}, True)}
+_SM100_MXFP8_OPTED_OUT = ("d128_mxfp8_multi_q/kernel.py", "d192_mxfp8_multi_q/kernel.py")  # the ONLY sm100 kernels that pass predicated=
+# Representative graph masks for exercising the module constant and bindings.
+_CREDIT_ARRIVE_SPECIALIZATIONS = {"dense": {}, "causal": {"window_right": 0}, "padded": {"seq_kv_lens_present": True}}
 # d128 sm_100a pins per specialization: (TemplateParams fields on top of _CC100_D128_MXFP8_PARAMS, the exact opcode counts).
 _SM100_D128_MXFP8_CREDIT_ARRIVE_SASS_PINS = {
-    "dense": ({}, {"BSSY": 15, "SYNCS_ARRIVE": 62}),  # the branch form; the predicated form reads 8 / 55 here (7 fewer of each)
-    "causal": ({"window_right": 0}, {"BSSY": 8, "SYNCS_ARRIVE": 75}),  # the predicated form; the branch form reads 15 / 82 here (7 more of each)
+    "dense": ({}, {"BSSY": 8, "SYNCS_ARRIVE": 55}),  # one predicated arrival per credit site
+    "causal": ({"window_right": 0}, {"BSSY": 8, "SYNCS_ARRIVE": 75}),  # the predicated form; other pipeline arrivals are unchanged
 }
 
 
@@ -2795,35 +2819,31 @@ def _sm100_kernel_dir():
 @pytest.mark.L0
 @pytest.mark.parametrize("flavor", sorted(_CREDIT_ARRIVE_SITES), ids=lambda f: f"d{f[0]}" if f[0] == f[1] else f"d{f[0]}x{f[1]}")
 def test_sm100_mxfp8_credit_arrive_takes_the_module_constant(flavor):
-    """The kernel's ``PREDICATED_CREDIT_ARRIVE`` is the mask-derived expression ``CFG.MASK_FLAGS != 0`` (the module's own value,
-    checked under a dense, a causal and a padded TemplateParams: False on the unmasked specialization, True wherever a mask arm
-    is compiled in), defined exactly once and never as a literal, no call site carries a ``predicated=True`` / ``False``
-    literal, and EVERY ``read_tile_id_arrive`` site -- the pinned count -- passes ``predicated=PREDICATED_CREDIT_ARRIVE``.  One
-    site dropping the kwarg re-lowers that warp role to the predicated arrive on the dense specialization and hands the
-    -5.5 % / -6.3 % back; a literal ``False`` re-lowers the causal specialization to the branch form and hands its -5.1 % back --
-    both with O / Stats / Amax_O bit-identical, so only this scan (and the SASS pins below) sees it."""
+    """Each credit site consumes the module's compile-time lowering choice.
+
+    Inspect the actual imported helper as well as the constant and call sites;
+    the helper's lane/primitive test separately checks argument consumption.
+    """
     from cudnn.frost.tile_dsl.constants import MASK_NONE
+    from cudnn.frost.tile_dsl.scheduler import read_tile_id_arrive_on_leader
     from cudnn.sdpa.fwd.api_dsl import _load_sm100_kernel_module, supported_cgas_for
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
 
     cta_mma = max(supported_cgas_for(flavor, fp8=True, device_cc=(10, 0), pertensor=False))
     mods = {}
-    for name, (extra, want) in _CREDIT_ARRIVE_SPECIALIZATIONS.items():
+    for name, extra in _CREDIT_ARRIVE_SPECIALIZATIONS.items():
         mod = _load_sm100_kernel_module(flavor, TemplateParams(dtype_qkv=0, dtype_o=2, cta_mma=cta_mma, **extra), fp8=True, pertensor=False, rubin=False)
         assert (mod.CFG.MASK_FLAGS == MASK_NONE) == (
             name == "dense"
         ), f"{mod.__name__} [{name}]: MASK_FLAGS={mod.CFG.MASK_FLAGS}, the probe params select the wrong specialization"
-        assert (
-            isinstance(mod.PREDICATED_CREDIT_ARRIVE, bool) and mod.PREDICATED_CREDIT_ARRIVE is want
-        ), f"{mod.__name__} [{name}, MASK_FLAGS={mod.CFG.MASK_FLAGS}]: PREDICATED_CREDIT_ARRIVE={mod.PREDICATED_CREDIT_ARRIVE!r}, want {want}"
+        assert isinstance(mod.PREDICATED_CREDIT_ARRIVE, bool), f"{mod.__name__} [{name}]: credit lowering must be a compile-time bool"
+        assert mod.read_tile_id_arrive is read_tile_id_arrive_on_leader, "dense CLC must use the leader credit helper"
         mods[name] = mod
     assert len({m.__file__ for m in mods.values()}) == 1, "the three specializations must come from one kernel file"
     with open(mods["dense"].__file__, encoding="utf-8") as fh:
         code = _code_lines(fh.read())
     defs = re.findall(r"^PREDICATED_CREDIT_ARRIVE\b.*$", code, re.M)
-    assert defs == [
-        _PREDICATED_CREDIT_ARRIVE_DEF
-    ], f"{mods['dense'].__name__}: PREDICATED_CREDIT_ARRIVE must be defined exactly once as `{_PREDICATED_CREDIT_ARRIVE_DEF}`, found {defs}"
+    assert len(defs) == 1, f"{mods['dense'].__name__}: credit lowering must be defined once, found {defs}"
     assert not re.search(
         r"predicated=(?:True|False)\b", code
     ), f"{mods['dense'].__name__}: a predicated= literal at a call site bypasses PREDICATED_CREDIT_ARRIVE"
@@ -2843,7 +2863,7 @@ def test_sm100_only_the_mxfp8_kernels_opt_out_of_the_predicated_credit_arrive():
     ``kernels/sm100/``.  Widening the opt-out to a third kernel is a MEASURED, per-specialization decision that adds its file to
     ``_SM100_MXFP8_OPTED_OUT`` (and a row to ``_CREDIT_ARRIVE_SITES``), never a copy-paste."""
     kdir = _sm100_kernel_dir()
-    files = sorted(p.name for p in kdir.glob("*.py") if p.name != "__init__.py")
+    files = sorted(p.relative_to(kdir).as_posix() for p in kdir.rglob("*.py") if p.name != "__init__.py")
     assert set(_SM100_MXFP8_OPTED_OUT) <= set(files), f"opted-out kernels missing from {kdir}: {files}"
     leaked = {}
     for name in files:
@@ -2859,19 +2879,16 @@ def test_sm100_only_the_mxfp8_kernels_opt_out_of_the_predicated_credit_arrive():
 @pytest.mark.L0
 @pytest.mark.parametrize("specialization", sorted(_SM100_D128_MXFP8_CREDIT_ARRIVE_SASS_PINS))
 def test_sm100_d128_mxfp8_credit_arrive_sass_pins(tmp_path, specialization):
-    """On the sm_100a cubin at the production geometry the credit arrives lower to the form the specialization selects: the
-    DENSE cubin carries the BRANCH form (BSSY == 15, per-lane SYNCS.ARRIVE == 62 exactly; the predicated form reads 8 / 55)
-    and the CAUSAL cubin (`window_right=0`, the same shape) develop's PREDICATED form (BSSY == 8, SYNCS.ARRIVE == 75; the branch
-    form reads 15 / 82), while the exp2 split stays where the sibling pin holds it -- MUFU.EX2 == 194 on the dense cubin
-    (derived from the module) and 2 x 194 == 388 on the causal one, whose warpgroups each trace the softmax body twice (the
-    unmasked segment's and the masked one's, shared by the left- and right-masked segments).  The dense case reads the SAME
-    cubin as test_sm100_d128_mxfp8_exp2_split_and_amax_fold_sass_pins (memoized probe); the causal one is a second compile."""
+    """Pin the leader-only credit protocol's measured instruction counts.
+
+    Each credit site emits one leader arrival. The source/primitive
+    tests separately check that each specialization's lowering choice is used;
+    this cubin check also retains the independent exp2 split invariant.
+    """
     extra, pins = _SM100_D128_MXFP8_CREDIT_ARRIVE_SASS_PINS[specialization]
     stats, expect = _d128_mxfp8_sass_probe(tmp_path, "sm_100a", {**_CC100_D128_MXFP8_PARAMS, **extra})
     for key, want in pins.items():
-        assert (
-            stats[key] == want
-        ), f"[{specialization}] {key} {stats[key]} != {want}: a credit-arrive site lowered to the other form (or PREDICATED_CREDIT_ARRIVE no longer follows CFG.MASK_FLAGS): {stats}"
+        assert stats[key] == want, f"[{specialization}] {key} {stats[key]} != {want}: the measured leader-only credit rendering changed: {stats}"
     bodies = 1 if specialization == "dense" else 2
     assert (
         stats["MUFU_EX2"] == bodies * expect["EXPECT_MUFU_EX2"] == bodies * 194
@@ -3040,20 +3057,20 @@ class TestPreparedPvBf16:
     test_explicit_no_amax = staticmethod(_prepared_pv_bf16_checks.test_pv_bf16_no_amax_flag_with_sample_descriptor)
 
 
-# Retain staged conversion coverage in the explicitly selected architecture CI entry.
-import test_sdpa_staged_forward_mxfp8 as _staged_mxfp8_checks
+# Retain native stride coverage in the explicitly selected architecture CI entry.
+import native_forward_mxfp8_cases as _native_mxfp8_checks
 
 
 @pytest.mark.L0
-class TestStagedMxfp8:
-    test_pointer_rebind = staticmethod(_staged_mxfp8_checks.test_mxfp8_staged_uses_pointer_host_and_current_scales)
-    test_fp8_output = staticmethod(_staged_mxfp8_checks.test_mxfp8_staged_fp8_output_without_optional_outputs)
-    test_invalid_scales = staticmethod(_staged_mxfp8_checks.test_mxfp8_staged_sf_rejects_before_copy)
-    test_wide_stride = staticmethod(_staged_mxfp8_checks.test_mxfp8_staged_physical_wide_batch_stride)
-    test_pv_bf16 = staticmethod(_staged_mxfp8_checks.test_staged_pv_bf16_keeps_v_width_and_omits_sf_v)
-    test_artifact_reload = staticmethod(_staged_mxfp8_checks.test_mxfp8_staged_artifact_reloads_without_jit)
-    test_block_output = staticmethod(_staged_mxfp8_checks.test_mxfp8_staged_block_output_matches_native_graph)
-    test_compile_cli = staticmethod(_staged_mxfp8_checks.test_mxfp8_compile_cli_uses_prepared_entry)
+class TestNativeMxfp8Strides:
+    test_pointer_rebind = staticmethod(_native_mxfp8_checks.test_mxfp8_native_uses_pointer_host_and_current_scales)
+    test_fp8_output = staticmethod(_native_mxfp8_checks.test_mxfp8_native_fp8_output_without_optional_outputs)
+    test_invalid_scales = staticmethod(_native_mxfp8_checks.test_mxfp8_native_sf_rejects_before_launch)
+    test_wide_stride = staticmethod(_native_mxfp8_checks.test_mxfp8_native_physical_wide_batch_stride)
+    test_pv_bf16 = staticmethod(_native_mxfp8_checks.test_native_pv_bf16_keeps_v_width_and_omits_sf_v)
+    test_artifact_reload = staticmethod(_native_mxfp8_checks.test_mxfp8_native_artifact_reloads_without_jit)
+    test_block_output = staticmethod(_native_mxfp8_checks.test_mxfp8_native_block_output_matches_native_graph)
+    test_compile_cli = staticmethod(_native_mxfp8_checks.test_mxfp8_compile_cli_uses_prepared_entry)
 
 
 @_skip_thd_mxfp8_d128_on_rubin
@@ -3075,7 +3092,16 @@ def test_mxfp8_thd_batched_setup(batch, cu_lens):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d_qk,d_v", [(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)])
+@pytest.mark.parametrize(
+    "d_qk,d_v",
+    [
+        pytest.param(64, 64, marks=pytest.mark.skipif(_SM == 107, reason="the Rubin MXFP8 line has no D64 body")),
+        (128, 128),
+        (192, 128),
+        (256, 256),
+        (512, 512),
+    ],
+)
 @pytest.mark.parametrize("mask", ["none", "causal"])
 def test_mxfp8_negative_attn_scale(d_qk, d_v, mask):
     """A negative attn_scale negates S in the block-scaled BMM1 (a_negate) and runs at |scale| (#1435). Block
@@ -3089,3 +3115,26 @@ def test_mxfp8_negative_attn_scale(d_qk, d_v, mask):
     assert not o_neg.isnan().any()
     assert torch.equal(o_neg, o_pos)
     assert torch.equal(a_neg, a_pos)
+
+
+@pytest.mark.L0
+@requires_pre_rubin_blackwell
+class TestPhysicalOrigins:
+    """Collect native D128/D512 origin contracts in the architecture CI entry."""
+
+    from sdpa.frost import sdpa_fwd_thd_origins_mxfp8_sm100 as _origins
+
+    test_shared_physical_origins = staticmethod(_origins.test_shared_physical_origins)
+    test_independent_origins_rebind_replay = staticmethod(_origins.test_independent_origins_rebind_replay)
+    test_origins_without_total_hints = staticmethod(_origins.test_origins_without_total_hints)
+    test_origin_golden = staticmethod(_origins.test_origin_golden)
+
+
+@pytest.mark.L0
+@requires_pre_rubin_blackwell
+class TestMidwidthPhysicalOrigins:
+    """Exercise independent origins on the D192/V128 and D256 native bodies."""
+
+    from sdpa.frost.sdpa_midwidth_quantized_origins import origin_checks as _checks
+
+    test_independent_origins_rebind_replay, test_origins_without_total_hints, test_origin_golden = _checks("mxfp8")

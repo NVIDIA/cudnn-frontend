@@ -18,19 +18,32 @@ from cudnn.sdpa.fwd import prepared as prep
 pytestmark = [pytest.mark.L0]
 
 
-def _fixture(dtype="bfloat16", paged=False, hnd=False, lse=True, lengths=True, d=128, sq=1):
+def _parts(cc):
+    """The parts a GPU case declared for ``cc`` runs on. The SM100 cases (the (10, 0) default) run on SM103 too, which serves the same sm100
+    bodies compiled for sm_103a; test_sdpa_native_arch_binding.py names its other cc 10.3 and cc 10.7 cases explicitly."""
+    return ((10, 0), (10, 3)) if cc == (10, 0) else (cc,)
+
+
+def _parts_label(cc):
+    return " or ".join(f"SM{major}{minor}" for major, minor in _parts(cc))
+
+
+def _fixture(dtype="bfloat16", paged=False, hnd=False, lse=True, lengths=True, d=128, sq=1, v_hnd=None, d_v=None):
+    d_v = d if d_v is None else d_v
     s = prep.DenseLaunchSpec()
-    s.b, s.qh, s.kh, s.d_qk, s.d_v = 4, 8, 2, d, d
+    s.b, s.qh, s.kh, s.d_qk, s.d_v = 4, 8, 2, d, d_v
     s.s_q_max, s.s_k_max, s.page_size, s.tile_n = sq, 128, 16, 128
     s.paged, s.paged_hnd, s.has_lse, s.has_sink = paged, hnd, lse, False
+    s.paged_v_hnd = hnd if v_hnd is None else v_hnd
     s.seq_kv_present, s.seq_q_present = lengths, lengths
     s.device_index, s.split, s.window_right = 0, 1, 0
     s.ragged = s.fp32_partial = s.shape_fixed = s.lpt_grid_fixed = s.kv_tail_native = s.causal = s.causal_bottom_right = False
     s.gate_expect = s.quant = s.combine = None
     s.expect = dict.fromkeys(("q", "k", "v", "o"), dtype)
-    host_path = Path(prep.__file__).parent / f"kernels/sm100/decode_d{256 if d == 256 else 128}_f16.py"
+    host_name = "d512_f16_2x2/kernel.py" if d > 512 else "d256_f16_swap_ab/kernel.py" if d == 256 else "d128_f16_single_q/kernel.py"
+    host_path = Path(prep.__file__).parent / "kernels/sm100" / host_name
     host = next(n for n in ast.parse(host_path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "_host")
-    s.order = [arg.arg for arg in host.args.args if "Constexpr" not in ast.unparse(arg.annotation)]
+    s.order = [arg.arg for arg in host.args.args if arg.annotation is None or "Constexpr" not in ast.unparse(arg.annotation)]
     s.index = {name: i for i, name in enumerate(s.order)}
     s.template = [None] * len(s.order)
     s.template[s.index["seq_q_lens_addr"]] = 0
@@ -39,10 +52,12 @@ def _fixture(dtype="bfloat16", paged=False, hnd=False, lse=True, lengths=True, d
     s.fn = lambda *frame: frames.append(frame)
     facts = {}
     for i, (role, h, seq) in enumerate((("q", 8, sq), ("k", 2, 128), ("v", 2, 128), ("o", 8, sq))):
-        shape, strides = (4, h, seq, d), (seq * h * d, d, h * d, 1)
+        width = d if role in ("q", "k") else d_v
+        shape, strides = (4, h, seq, width), (seq * h * width, width, h * width, 1)
         if paged and role in ("k", "v"):
-            shape = (32, h, 16, d)
-            strides = (16 * h * d, 16 * d, d, 1) if hnd else (16 * h * d, d, h * d, 1)
+            shape = (32, h, 16, width)
+            pool_hnd = s.paged_v_hnd if role == "v" else hnd
+            strides = (16 * h * width, 16 * width, width, 1) if pool_hnd else (16 * h * width, width, h * width, 1)
         span = sum((n - 1) * st for n, st in zip(shape, strides)) + 1
         facts[role] = prep.BufferFacts(0x1000 * (i + 1), dtype, (2, 0), span, shape, strides)
     if lengths:
@@ -77,12 +92,12 @@ def _equal(s, facts, stream=17):
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
-@pytest.mark.parametrize("paged,hnd", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("paged,hnd,v_hnd", [(False, False, False), (True, False, False), (True, True, True), (True, False, True), (True, True, False)])
 @pytest.mark.parametrize("lse", [False, True])
 @pytest.mark.parametrize("lengths", [False, True])
 @pytest.mark.parametrize("d,sq", [(64, 1), (128, 1), (256, 1), (256, 4)])
-def test_native_dense_matches_python_and_rebinds(dtype, paged, hnd, lse, lengths, d, sq):
-    s, facts, _ = _fixture(dtype, paged, hnd, lse, lengths, d=d, sq=sq)
+def test_native_dense_matches_python_and_rebinds(dtype, paged, hnd, lse, lengths, d, sq, v_hnd):
+    s, facts, _ = _fixture(dtype, paged, hnd, lse, lengths, d=d, sq=sq, v_hnd=v_hnd)
     first = _equal(s, facts)
     changed = {name: f._replace(ptr=f.ptr + 0x100000) for name, f in facts.items()}
     second = _equal(s, changed, stream=23)
@@ -331,8 +346,8 @@ def test_native_dense_graph_fresh_bindings_and_changed_replay(
 ):
     import torch
 
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != cc:
-        pytest.skip(f"native dense test requires SM{cc[0]}{cc[1]}")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _parts(cc):
+        pytest.skip(f"native dense test requires {_parts_label(cc)}")
     from frost_test_utils import _dsl_installed
     from test_sdpa_fwd_decode_d128_sm100 import _SM100_ID, _gather_kv, _ref
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
@@ -416,12 +431,53 @@ def test_native_dense_graph_fresh_bindings_and_changed_replay(
     stats.set_uid(101).set_output(True).set_dim(lse.shape).set_stride(lse.stride()).set_data_type(cudnn.data_type.FLOAT)
     graph.validate()
     graph.build_operation_graph()
-    # Manifest slot 15 is the distinct Rubin half engine.
+    # Legacy rows below are replaced by the explicit body owners where split.
     engine_id = 20505 if cc[0] == 12 else (20515 if cc == (10, 7) else _SM100_ID)
     if cc[0] == 12:
+        from cudnn.engines.manifest import MANIFEST
+        from frost_test_utils import sm120_half_owner
+
         tile_m, tile_n, cga = 64, 32 if d > 256 else 64, 1
+        # Native tiles and their padded envelopes have explicit owners.
+        engine_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[sm120_half_owner(d, d_v, tile_m)]
     else:
         tile_m, tile_n, cga = 128, 128, 2 if prefill or d == 256 else 1
+    if cc in ((10, 0), (10, 3)):
+        from cudnn.sdpa.fwd.kernels.sm100.half_flavor_contract import padded_shape
+
+        physical_shape = padded_shape(SimpleNamespace(d_qk=d, d_v=d_v))
+        if physical_shape == (192, 128):
+            engine_id = 20531
+        elif physical_shape in ((32, 32), (64, 64), (128, 128)):
+            # Preserve this fixture's native prefill/single-Q ABI. Short D64
+            # packed rows use the separate quadrant body.
+            engine_id = 20535 if prefill else 20532
+            if not prefill and physical_shape[0] <= 64 and sq * (h // kh) <= 32:
+                # The quadrant body admits 32 live rows in a physical M128 tile.
+                engine_id, tile_m = 20536, 128
+            elif not prefill and physical_shape == (128, 128) and paged and sq * (h // kh) <= 8:
+                engine_id, tile_m = 20520, 16
+        elif physical_shape == (256, 256):
+            # Pin the same body this fixture exercised before the row split.
+            # Its short packed Q rows used swap-AB even with the old CGA2 knob.
+            engine_id, tile_m, cga = (20519, 128, 2) if prefill else (20520, 16, 1)
+        elif physical_shape == (512, 512):
+            # Preserve this native-binder fixture's original role-split ABI.
+            engine_id, tile_m, cga = 20521, 128, 4
+    elif cc == (10, 7):
+        from cudnn.sdpa.fwd.kernels.sm107.half_flavor_contract import padded_shape
+
+        physical_shape = padded_shape(SimpleNamespace(d_qk=d, d_v=d_v))
+        # These callers exercise native multi-Q / role-split prefill, including
+        # split-KV. Keep the same host ABI after the legacy Rubin row delegates.
+        engine_id, cga = {
+            (32, 32): (20559, 1),
+            (64, 64): (20559, 2),
+            (128, 128): (20559, 2),
+            (192, 128): (20556, 2),
+            (256, 256): (20557, 2),
+            (512, 512): (20554, 4),
+        }[physical_shape]
     graph.create_execution_plan(engine_id, SdpaFwdKnobs(sched_policy=0, tile_m=tile_m, tile_n=tile_n, cga=cga, pack_gqa=cc != (10, 7), split_kv=splits))
     graph.build_plan_at_index(0)
     launch = graph._compiled_plans[graph._plan_index]._prepared
@@ -600,6 +656,12 @@ def test_native_dense_graph_fresh_bindings_and_changed_replay(
     del owners
 
 
+@pytest.mark.parametrize("d,d_v,sq,prefill", [(40, 56, 1, False), (80, 112, 1, False), (176, 112, 129, True), (224, 224, 4, False), (384, 320, 129, True)])
+@pytest.mark.parametrize("dtype_name", ["bfloat16", "float16"])
+def test_native_dense_envelope_owners_rebind_and_replay(d, d_v, sq, prefill, dtype_name, monkeypatch, request):
+    test_native_dense_graph_fresh_bindings_and_changed_replay(False, d, sq, dtype_name, monkeypatch, request, d_v=d_v, prefill=prefill)
+
+
 def test_native_dense_unknown_storage_contract_is_preserved():
     s, facts, _ = _fixture(paged=True)
     _equal(s, {name: f._replace(span=-1, device=(-1, -1)) for name, f in facts.items()})
@@ -609,8 +671,8 @@ def test_native_dense_unknown_storage_contract_is_preserved():
 def test_native_decode_standalone_rebinds_scale_and_capture(d, sq, monkeypatch, splits=1, stats_mode="ln", d_v=None, prefill=False, has_sink=False, cc=(10, 0)):
     import torch
 
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != cc:
-        pytest.skip(f"native standalone test requires SM{cc[0]}{cc[1]}")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _parts(cc):
+        pytest.skip(f"native standalone test requires {_parts_label(cc)}")
     from frost_test_utils import _dsl_installed
 
     if not _dsl_installed():
@@ -761,3 +823,19 @@ def test_native_decode_standalone_rebinds_scale_and_capture(d, sq, monkeypatch, 
 @pytest.mark.parametrize("d", [64, 256])
 def test_native_decode_new_flavors_keep_int64_table_stride(d, monkeypatch, request):
     test_native_dense_graph_fresh_bindings_and_changed_replay(True, d, 1, "bfloat16", monkeypatch, request, wide_tables=True)
+
+
+@pytest.mark.parametrize("paged,hnd,v_hnd", [(False, False, False), (True, False, True), (True, True, False)])
+@pytest.mark.parametrize("d,d_v", [(576, 512), (576, 504), (568, 512), (520, 264)])
+def test_native_d576_dense_binding(paged, hnd, v_hnd, d, d_v):
+    # The binder preserves accepted native widths; architecture-specific
+    # kernel eligibility is validated by the graph and adapter suites.
+    spec, facts, frames = _fixture(d=d, d_v=d_v, paged=paged, hnd=hnd, v_hnd=v_hnd)
+    _equal(spec, facts)
+    assert not frames
+
+
+@pytest.mark.parametrize("d,d_v", [(576, 576), (584, 512), (576, 256), (575, 512), (576, 510)])
+def test_native_d576_binding_rejects_outside_envelope(d, d_v):
+    with pytest.raises(ValueError, match="supported half attention head dimension pair"):
+        _fixture(d=d, d_v=d_v)

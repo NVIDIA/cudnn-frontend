@@ -21,6 +21,7 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
+from cudnn._cutlass_helpers.warp_reduce import warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes, OperandMajorMode
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import CollectorOp
@@ -1290,12 +1291,7 @@ class BlockScaledMoEGroupedGemmDgluKernel:
     @cute.jit
     def amax_reduction_per_warp_and_cta(self, amax_fp32, warp_idx, amax_smem, amax_gmem) -> None:
         # Warp-level reduction using wrapper function
-        warp_amax = cute.arch.warp_redux_sync(
-            value=amax_fp32,
-            kind="fmax",
-            mask_and_clamp=0xFFFFFFFF,
-            nan=True,
-        )
+        warp_amax = warp_amax_with_nan(amax_fp32)
         # Each epilogue warp's lane 0 writes warp amax to shared memory
         lane_idx = cute.arch.thread_idx()[0] % 32
         if lane_idx == 0:
@@ -1502,38 +1498,10 @@ class BlockScaledMoEGroupedGemmDgluKernel:
         tidx, _, _ = cute.arch.thread_idx()
 
         for vi in cutlass.range_constexpr(0, acc_frg.shape[0], 4):
-            max_value0 = cutlass.Float32(
-                cute.arch.warp_redux_sync(
-                    value=acc_frg[vi, 0],
-                    kind="fmax",
-                    mask_and_clamp=0xFFFFFFFF,
-                    nan=True,
-                )
-            )
-            max_value1 = cutlass.Float32(
-                cute.arch.warp_redux_sync(
-                    value=acc_frg[vi + 1, 0],
-                    kind="fmax",
-                    mask_and_clamp=0xFFFFFFFF,
-                    nan=True,
-                )
-            )
-            max_value2 = cutlass.Float32(
-                cute.arch.warp_redux_sync(
-                    value=acc_frg[vi + 2, 0],
-                    kind="fmax",
-                    mask_and_clamp=0xFFFFFFFF,
-                    nan=True,
-                )
-            )
-            max_value3 = cutlass.Float32(
-                cute.arch.warp_redux_sync(
-                    value=acc_frg[vi + 3, 0],
-                    kind="fmax",
-                    mask_and_clamp=0xFFFFFFFF,
-                    nan=True,
-                )
-            )
+            max_value0 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi, 0]))
+            max_value1 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi + 1, 0]))
+            max_value2 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi + 2, 0]))
+            max_value3 = cutlass.Float32(warp_amax_with_nan(acc_frg[vi + 3, 0]))
 
             scale = rcp_limit * norm_const
             max_value0, max_value1 = cute.arch.mul_packed_f32x2(
@@ -2193,7 +2161,7 @@ class BlockScaledMoEGroupedGemmDgluKernel:
             runtime_padded_offsets = cute.make_rmem_tensor((1,), cutlass.Int32)
             runtime_padded_offsets[0] = cutlass.Int32(cute.size(mA_mkl.shape[0]))
             padded_offsets = runtime_padded_offsets
-        total_tokens = padded_offsets[self.expert_cnt - 1]
+        total_tokens = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         #
         # Prefetch tma desc
@@ -3915,7 +3883,8 @@ class BlockScaledMoEGroupedGemmDgluKernel:
         num_acc_stage = 1 if (mma_tiler_mnk[1] == 256 or (enable_breuse and mma_tiler_mnk[1] == 192)) else 2
 
         # Default C/D stages
-        num_c_stage = 4 if a_dtype.width == 8 else (4 if store_d_directly else 2)
+        # 4 C stages for FP4 too: the epilogue stores overlap the next subtile instead of waiting for a free stage
+        num_c_stage = 4
         num_d_stage = 2 if a_dtype.width == 8 else (0 if store_d_directly else 2)
 
         # Default Tile info stages

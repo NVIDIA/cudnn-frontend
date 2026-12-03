@@ -61,6 +61,36 @@ def _time_region_ms(fn):
     return start.elapsed_time(end)
 
 
+_replay_handle = None
+
+
+def _time_graph_replay_ms(fn, n):
+    """Device milliseconds per call of fn(): n calls captured into one CUDA graph, its replay timed with CUDA events."""
+    global _replay_handle
+    if _replay_handle is None:
+        _replay_handle = cudnn.create_handle()
+    cudnn.set_stream(handle=_replay_handle, stream=torch.cuda.current_stream().cuda_stream)
+    fn()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        cudnn.set_stream(handle=_replay_handle, stream=torch.cuda.current_stream().cuda_stream)
+        for _ in range(n):
+            fn()
+    cudnn.set_stream(handle=_replay_handle, stream=torch.cuda.current_stream().cuda_stream)
+    for _ in range(3):
+        g.replay()
+    torch.cuda.synchronize()
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    g.replay()
+    end.record()
+    torch.cuda.synchronize()
+    ms = start.elapsed_time(end) / n
+    g.reset()
+    return ms
+
+
 def _run_forward_once():
     """One forward execution, used by both the profiled and the event-timed path.
 
@@ -69,7 +99,10 @@ def _run_forward_once():
     """
     global output
     if is_cudnn_fe:
-        graph_fwd.execute(variant_pack_fwd, workspace)
+        if _replay_handle is not None:
+            graph_fwd.execute(variant_pack_fwd, workspace, handle=_replay_handle)
+        else:
+            graph_fwd.execute(variant_pack_fwd, workspace)
     else:
         output = sdpa_function(query, key, value)
 
@@ -301,6 +334,12 @@ def parse_args():
         type=int,
         help="Number of warmup iterations to run before measuring performance",
     )
+    parser.add_argument(
+        "--graph_replay",
+        default=0,
+        type=int,
+        help="Opt-in: time N executes captured in one CUDA graph by replaying it; rows are tagged [graph-replay xN]. cuDNN legs only.",
+    )
     parser.add_argument("--verbose", action="store_true", help="Verbose output")
     parser.add_argument(
         "--fa4_num_splits",
@@ -349,6 +388,7 @@ def parse_args():
             "flash_attention_4",
             "cudnn",
             "cudnn_oss",
+            "cudnn_auto",
         ],
     )
     parser.add_argument("--format_output", action="store_true", help="Format output to be used in benchmark")
@@ -368,6 +408,29 @@ def parse_args():
         default=None,
         type=int,
         help="Sliding window attention size (number of tokens to look back from diagonal)",
+    )
+    parser.add_argument(
+        "--layout",
+        default="bshd",
+        choices=["bshd", "thd"],
+        help="thd: packed variable-length (ragged) Q/K/V/O/Stats with per-sequence lengths and a padding mask; "
+        "cudnn / cudnn_oss / cudnn_auto at bfloat16 / float16 only. --batch_size is the sequence count, "
+        "--q_seqlen / --kv_seqlen the longest sequence",
+    )
+    parser.add_argument(
+        "--thd_min_fill",
+        default=1.0,
+        type=float,
+        help="thd only: each sequence's Q length is drawn (seeded) from [min_fill * q_seqlen, q_seqlen], its KV length "
+        "scaled by kv_seqlen / q_seqlen; sequences are packed back to back. 1.0 = equal-length sequences",
+    )
+    parser.add_argument(
+        "--causal_exclude_own_block",
+        default=0,
+        type=int,
+        help="mxfp8 top_left forward only: the sdpa_mxfp8 op attribute of the same name, which limits query i to keys "
+        "j < B * floor(i / B) (B = 32, the V scale block). 0 = plain causal. TFLOPS still count the plain causal mask, "
+        "so they compare directly with a plain causal run",
     )
     return parser.parse_args()
 
@@ -392,6 +455,8 @@ def run_benchmark(
     sliding_window_size: Optional[int] = None,
     verbose: bool = False,
     fa4_num_splits: Optional[int] = None,
+    layout: str = "bshd",
+    thd_min_fill: float = 1.0,
 ) -> Dict[str, Any]:
     """
     Run a single SDPA benchmark.
@@ -418,12 +483,14 @@ def run_benchmark(
         deterministic_bwd: Use deterministic backward algorithm
         sliding_window_size: Sliding window attention size (None = no sliding window)
         verbose: Print verbose output
+        layout: "bshd" (dense) or "thd" (packed variable-length; cuDNN legs only)
+        thd_min_fill: THD only; shortest sequence as a fraction of the longest (1.0 = equal lengths)
 
     Returns:
         Dict with keys:
             - time_ms: Median time of the requested pass in milliseconds
             - tflops: TFLOPS for the requested pass
-            - max_diff: Maximum difference vs reference
+            - max_diff: Maximum absolute difference across checked tensors, or NaN if validation was skipped or failed
             - gpu_name: GPU name string
             - cudnn_version: cuDNN version (if available)
 
@@ -485,6 +552,8 @@ def run_benchmark(
         cmd.append("--verbose")
     if fa4_num_splits is not None:
         cmd.extend(["--fa4_num_splits", str(fa4_num_splits)])
+    if layout != "bshd":
+        cmd.extend(["--layout", layout, "--thd_min_fill", str(thd_min_fill)])
 
     # Run benchmark
     result = subprocess.run(
@@ -543,9 +612,10 @@ def run_benchmark(
             pass
 
     return {
+        "backend_detail": ",".join(parts[15:]) or None,
         "time_ms": time_ms,
         "tflops": tflops,
-        "max_diff": float(parts[12]) if len(parts) > 12 else 0.0,
+        "max_diff": float(parts[12]) if len(parts) > 12 else float("nan"),
         "gpu_name": gpu_name,
         "cudnn_version": cudnn_version,
         "cudnn_backend_version": cudnn_backend_version,
@@ -575,9 +645,13 @@ else:
     # numbers always come from the native cuDNN backend, even if the caller's
     # environment has FROST enabled globally. The env var is read live by the
     # engine manifest, so setting it here (before any graph is built) suffices.
-    is_cudnn_fe = args.sdpa_backend in ("cudnn", "cudnn_oss")
+    # `cudnn_auto` measures the frontend's default dispatch: opt-in unset, nothing deselected or pinned, so the plan
+    # the heuristics rank first for a user is what runs.
+    is_cudnn_fe = args.sdpa_backend in ("cudnn", "cudnn_oss", "cudnn_auto")
     if args.sdpa_backend == "cudnn_oss":
         os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "1"
+    elif args.sdpa_backend == "cudnn_auto":
+        os.environ.pop("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", None)
     elif is_cudnn_fe:
         os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "0"
 
@@ -620,6 +694,8 @@ else:
     else:
         raise ValueError(f"Invalid data type: {args.data_type}")
 
+    if args.sliding_window_size is not None and args.sliding_window_size < 1:
+        raise ValueError("Sliding window size must be positive")
     if args.sliding_window_size is not None and args.attn_mask not in ("top_left", "bottom_right"):
         raise ValueError("Sliding window attention requires attn_mask='top_left' or 'bottom_right' (causal)")
 
@@ -655,11 +731,52 @@ else:
     if o_block_scale and (head_dim_qk != 128 or head_dim_vo != 128):
         exit_unsupported("block-scaled O is served by the d128 fp8 / mxfp8 kernel flavors only")
     enable_gqa = num_q_heads != num_kv_heads
+    if args.causal_exclude_own_block:
+        if args.data_type != "mxfp8" or args.attn_mask != "top_left" or args.sliding_window_size is not None:
+            raise ValueError("--causal_exclude_own_block requires --data_type mxfp8 --attn_mask top_left without a sliding window")
+        if run_bwd:
+            exit_unsupported("--causal_exclude_own_block is a forward-only op attribute (no backward engine carries the bound)")
     if args.data_type == "mxfp8":
         if not is_cudnn_fe:
-            raise ValueError("mxfp8 is only supported with the 'cudnn'/'cudnn_oss' backends")
+            raise ValueError("mxfp8 is only supported with the 'cudnn'/'cudnn_oss'/'cudnn_auto' backends")
         if not HAS_CUTLASS:
             raise RuntimeError("CUTLASS is required for mxfp8 but is not installed")
+
+    # THD reuses the BSHD capacity buffers: ragged offsets pack each sequence into their front, Stats is token-major.
+    thd = args.layout == "thd"
+    thd_buffers = {}
+    if thd:
+        if not is_cudnn_fe or args.data_type not in ("bfloat16", "float16"):
+            exit_unsupported("--layout thd is wired for the cudnn / cudnn_oss / cudnn_auto legs at bfloat16 / float16 only")
+        args.skip_ref = True  # the reference path is dense
+        _lo = max(1, math.ceil(args.thd_min_fill * q_seqlen))
+        thd_q_lens = torch.randint(_lo, q_seqlen + 1, (batch_size,), generator=torch.Generator().manual_seed(0))
+        thd_kv_lens = torch.clamp((thd_q_lens * kv_seqlen + q_seqlen - 1) // q_seqlen, max=kv_seqlen)
+
+        # Tightly packed: offsets = prefix(lengths). The FROST THD rows derive sequence bases that way and do not read
+        # the bound offsets yet (issue #737), so padded THD would time wrong results on them.
+        def _token_offsets(lens):
+            return torch.cat([torch.zeros(1, dtype=torch.int64), torch.cumsum(lens, 0)])
+
+        _tok_q, _tok_kv = _token_offsets(thd_q_lens), _token_offsets(thd_kv_lens)
+        # Packed token totals, declared on the graph as Transformer Engine does for THD.
+        thd_totals = dict(max_total_seq_len_q=int(_tok_q[-1]), max_total_seq_len_kv=int(_tok_kv[-1]))
+        thd_buffers = {
+            "seq_len_q": thd_q_lens.to(torch.int32),
+            "seq_len_kv": thd_kv_lens.to(torch.int32),
+            "q": _tok_q * num_q_heads * head_dim_qk,
+            "k": _tok_kv * num_kv_heads * head_dim_qk,
+            "v": _tok_kv * num_kv_heads * head_dim_vo,
+            "o": _tok_q * num_q_heads * head_dim_vo,
+            "stats": _tok_q * num_q_heads,
+        }
+        thd_buffers = {name: t.view(-1, 1, 1, 1).to(device) for name, t in thd_buffers.items()}
+
+    def _new_stats():
+        if thd:
+            return torch.empty(batch_size, q_seqlen, num_q_heads, 1, dtype=torch.float32, device=device).transpose(1, 2)
+        return torch.empty(batch_size, num_q_heads, q_seqlen, 1, dtype=torch.float32, device=device)
+
     # if args.sdpa_backend in ["flash_attention", "flash_attention_3", "pyt_flash_attention"]:
     #     assert args.attn_mask != "top_left", "Flash Attention does not support top left causal mask"
 
@@ -790,11 +907,15 @@ else:
             dQuery = torch.empty_like(query)
             dKey = torch.empty_like(key)
             dValue = torch.empty_like(value)
+
         # dO in O's memory format (BSHD-physical): torch.randn(output.shape) would
         # allocate BHSD-contiguous and hand every backward a gradient laid out
         # differently from the activations.
-        dOutput = torch.randn(batch_size, q_seqlen, num_q_heads, head_dim_vo, dtype=randn_dtype, device=device).to(target_dtype).transpose(1, 2)
-        stats = torch.empty(batch_size, num_q_heads, q_seqlen, 1, dtype=torch.float32, device=device)
+        def new_cudnn_doutput():
+            return torch.randn(batch_size, q_seqlen, num_q_heads, head_dim_vo, dtype=randn_dtype, device=device).to(target_dtype).transpose(1, 2)
+
+        dOutput = new_cudnn_doutput()
+        stats = _new_stats()
         if is_dropout:
             dropout_seed = torch.full((1, 1, 1, 1), 123456, dtype=torch.int64, device="cuda")
             dropout_offset = torch.full((1, 1, 1, 1), 789, dtype=torch.int64, device="cuda")
@@ -899,12 +1020,19 @@ else:
                 diagonal_band_right_bound=right_bound,
                 generate_stats=True,
                 **({"sf_o": sf_o_fwd} if o_block_scale else {}),
+                **({"causal_exclude_own_block": args.causal_exclude_own_block} if args.causal_exclude_own_block else {}),
                 **({"scale_o": scale_o_fwd} if scale_o_fwd is not None else {}),
             )
         else:
             q_fwd = graph_fwd.tensor_like(query)
             k_fwd = graph_fwd.tensor_like(key)
             v_fwd = graph_fwd.tensor_like(value)
+            thd_kwargs = {}
+            if thd:
+                thd_fwd = {name: graph_fwd.tensor_like(t) for name, t in thd_buffers.items()}
+                for t, name in ((q_fwd, "q"), (k_fwd, "k"), (v_fwd, "v")):
+                    t.set_ragged_offset(thd_fwd[name])
+                thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_fwd["seq_len_q"], seq_len_kv=thd_fwd["seq_len_kv"], **thd_totals)
             o_fwd, stats_fwd = graph_fwd.sdpa(
                 q=q_fwd,
                 k=k_fwd,
@@ -916,6 +1044,7 @@ else:
                 diagonal_band_left_bound=left_bound,
                 diagonal_band_right_bound=right_bound,
                 dropout=dropout_tuple if is_dropout else None,
+                **thd_kwargs,
             )
 
         if run_bwd:
@@ -961,6 +1090,10 @@ else:
             else:
                 o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride())
                 (stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT) if not is_infer else None)
+
+        if thd:
+            o_fwd.set_ragged_offset(thd_fwd["o"])
+            stats_fwd.set_ragged_offset(thd_fwd["stats"])
 
         if args.data_type == "fp8":
             amax_o_fwd.set_output(True).set_dim(amax_o_gpu.size()).set_stride(amax_o_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
@@ -1091,13 +1224,6 @@ else:
                     use_deterministic_algorithm=args.deterministic_bwd,
                 )
             elif args.data_type == "mxfp8":
-                if left_bound is not None:
-                    # No band on this call (the FROST MXFP8 backward row serves causal only): the graph below is PLAIN
-                    # causal, and `bwd_sliding_window` below rates it on causal pairs -- never window pairs for a graph
-                    # that carries no window.
-                    print(
-                        f"[WARN] mxfp8 backward: --sliding_window_size {left_bound} is not applied to the backward graph (plain causal); its TFLOPS count causal pairs"
-                    )
                 # MXFP8 backward requires transposed tensor views and scale factors
                 # Q, K, V in FP8_E4M3
                 q_bwd = graph_bwd.tensor_like(query)
@@ -1202,6 +1328,7 @@ else:
                     attn_scale=attn_scale,
                     use_causal_mask=(args.attn_mask == "top_left"),
                     use_causal_mask_bottom_right=(args.attn_mask == "bottom_right"),
+                    left_bound=left_bound,
                     diagonal_alignment=diagonal_align,
                     use_deterministic_algorithm=args.deterministic_bwd,
                 )
@@ -1211,6 +1338,12 @@ else:
                 v_bwd = graph_bwd.tensor_like(value)
                 o_bwd = graph_bwd.tensor_like(output)
                 dO_bwd = graph_bwd.tensor_like(dOutput)
+                thd_kwargs = {}
+                if thd:
+                    thd_bwd = {name: graph_bwd.tensor_like(t) for name, t in thd_buffers.items()}
+                    for t, name in ((q_bwd, "q"), (k_bwd, "k"), (v_bwd, "v"), (o_bwd, "o"), (dO_bwd, "o"), (stats_bwd, "stats")):
+                        t.set_ragged_offset(thd_bwd[name])
+                    thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_bwd["seq_len_q"], seq_len_kv=thd_bwd["seq_len_kv"], **thd_totals)
 
                 dQ_bwd, dK_bwd, dV_bwd = graph_bwd.sdpa_backward(
                     q=q_bwd,
@@ -1225,6 +1358,7 @@ else:
                     diagonal_band_right_bound=right_bound,
                     dropout=dropout_tuple if is_dropout else None,
                     use_deterministic_algorithm=args.deterministic_bwd,
+                    **thd_kwargs,
                 )
 
             if args.data_type == "fp8":
@@ -1240,20 +1374,17 @@ else:
                 dQ_bwd.set_output(True).set_dim(dQuery.size()).set_stride(dQuery.stride()).set_data_type(cudnn.data_type.BFLOAT16)
                 dK_bwd.set_output(True).set_dim(dKey.size()).set_stride(dKey.stride()).set_data_type(cudnn.data_type.BFLOAT16)
                 dV_bwd.set_output(True).set_dim(dValue.size()).set_stride(dValue.stride()).set_data_type(cudnn.data_type.BFLOAT16)
-                # The gradients are half precision, so the amax_dQ/dK/dV outputs
-                # carry no information a consumer needs; the FROST MXFP8 backward
-                # engine does not produce them and declines a graph that asks.
-                # Leave them virtual under cudnn_oss (dims are still required by
-                # validate()); the native backend path keeps requesting them.
-                mxfp8_amax_requested = args.sdpa_backend != "cudnn_oss"
+                # amax_dQ/dK/dV stay virtual on every leg, as Transformer Engine builds this graph (the gradients
+                # are half precision); validate() still needs their dims.
                 for _amax_t, _amax_gpu in ((amax_dQ_bwd, amax_dQ_gpu), (amax_dK_bwd, amax_dK_gpu), (amax_dV_bwd, amax_dV_gpu)):
                     _amax_t.set_dim(_amax_gpu.size()).set_stride(_amax_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
-                    if mxfp8_amax_requested:
-                        _amax_t.set_output(True)
             else:
                 dQ_bwd.set_output(True).set_dim(dQuery.size()).set_stride(dQuery.stride())
                 dK_bwd.set_output(True).set_dim(dKey.size()).set_stride(dKey.stride())
                 dV_bwd.set_output(True).set_dim(dValue.size()).set_stride(dValue.stride())
+                if thd:
+                    for t, name in ((dQ_bwd, "q"), (dK_bwd, "k"), (dV_bwd, "v")):
+                        t.set_ragged_offset(thd_bwd[name])
 
             graph_bwd.validate()
             graph_bwd.build_operation_graph()
@@ -1366,10 +1497,6 @@ else:
                     dK_bwd: dKey,
                     dV_bwd: dValue,
                 }
-                if mxfp8_amax_requested:
-                    variant_pack_bwd[amax_dQ_bwd] = amax_dQ_gpu
-                    variant_pack_bwd[amax_dK_bwd] = amax_dK_gpu
-                    variant_pack_bwd[amax_dV_bwd] = amax_dV_gpu
                 workspace = torch.empty(
                     max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
                     device="cuda",
@@ -1445,6 +1572,10 @@ else:
                 if not is_infer:
                     variant_pack_fwd[stats_fwd] = stats
                 workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
+        if thd:
+            variant_pack_fwd.update({thd_fwd[name]: t for name, t in thd_buffers.items()})
+            if run_bwd:
+                variant_pack_bwd.update({thd_bwd[name]: t for name, t in thd_buffers.items()})
         if is_dropout:
             variant_pack_fwd[seed_fwd] = dropout_seed
             variant_pack_fwd[offset_fwd] = dropout_offset
@@ -1467,41 +1598,57 @@ else:
                 is_causal=args.attn_mask in ("top_left", "bottom_right"),
             )
 
+    # FlashAttention centers both window radii on its bottom-right diagonal.
+    flash_causal = args.attn_mask != "no_mask"
+    width = args.sliding_window_size
+    flash_window = (width - 1, 0) if width is not None else (None, None)
+    reverse_reference = False
+    if args.attn_mask == "top_left" and q_seqlen != kv_seqlen:
+        shift = q_seqlen - kv_seqlen
+        flash_causal = False
+        # Relative to bottom-right, top-left has right radius shift and left radius W - 1 - shift.
+        if shift >= 0 and (width is None or width > shift):
+            flash_window = (None if width is None else width - 1 - shift, shift)
+        else:
+            if args.sdpa_backend.startswith("flash_attention"):
+                exit_unsupported(f"{args.sdpa_backend} cannot express this rectangular top-left mask with native window radii")
+            # For the untimed reference, reverse Q and KV. The top-left band
+            # becomes a bottom-right band pointing toward increasing key indices.
+            reverse_reference = True
+            flash_window = (0, None if width is None else width - 1)
+    # FA2 and FA3 require integer radii. FA4 uses None for an unbounded side.
+    flash_window_int = tuple(-1 if radius is None else radius for radius in flash_window)
+
     if args.sdpa_backend == "flash_attention":
         import flash_attn
         from flash_attn import flash_attn_func
 
         # Flash Attention Native
         def flash_attention_sdpa(query, key, value):
-            # flash-attn 2.7+ requires ints here: (-1, -1) is its no-window
-            # sentinel; passing None fails the SymInt cast in the op schema.
-            window_size = (args.sliding_window_size, 0) if args.sliding_window_size else (-1, -1)
             return flash_attn_func(
                 query,
                 key,
                 value,
-                causal=args.attn_mask != "no_mask",
-                window_size=window_size,
+                causal=flash_causal,
+                window_size=flash_window_int,
                 deterministic=args.deterministic_bwd,
             )
 
     if args.sdpa_backend == "flash_attention_3":
-        import flash_attn_interface
+        from flash_attn_interface import flash_attn_func as fa3_func
 
         def flash_attention_3_sdpa(query, key, value):
-            window_size = (args.sliding_window_size, 0) if args.sliding_window_size else (None, None)
-            output, _ = flash_attn_interface.flash_attn_func(
+            return fa3_func(
                 query,
                 key,
                 value,
-                causal=args.attn_mask != "no_mask",
-                window_size=window_size,
+                causal=flash_causal,
+                window_size=flash_window_int,
                 deterministic=args.deterministic_bwd,
             )
-            return output
 
     if args.sdpa_backend == "flash_attention_4" or (not args.skip_ref):
-        import flash_attn.cute.interface as flash_attn_interface
+        from flash_attn.cute.interface import flash_attn_func as fa4_func
 
         # flash_attn_func's own default is num_splits=1 (never split KV); 0 engages
         # FA4's split-KV heuristic. Always pass the resolved value explicitly.
@@ -1512,20 +1659,21 @@ else:
             fa4_num_splits = 1
 
         def flash_attention_4_sdpa(query, key, value):
-            window_size = (args.sliding_window_size, 0) if args.sliding_window_size else (None, None)
+            if reverse_reference:
+                query, key, value = (t.flip([1]) for t in (query, key, value))
             kwargs = dict(
-                causal=args.attn_mask != "no_mask",
-                window_size=window_size,
+                causal=flash_causal,
+                window_size=flash_window,
                 deterministic=args.deterministic_bwd,
                 num_splits=fa4_num_splits,
             )
-            output, _ = flash_attn_interface.flash_attn_func(
+            output, _ = fa4_func(
                 query,
                 key,
                 value,
                 **kwargs,
             )
-            return output
+            return output.flip([1]) if reverse_reference else output
 
     def get_sdpa_function(backend):
         if backend == "pyt_math":
@@ -1542,14 +1690,14 @@ else:
             return flash_attention_3_sdpa
         elif backend == "flash_attention_4":
             return flash_attention_4_sdpa
-        elif backend in ("cudnn", "cudnn_oss"):
+        elif backend in ("cudnn", "cudnn_oss", "cudnn_auto"):
             return None  # Will be set up separately
         else:
             raise ValueError(f"Invalid backend: {backend}")
 
     # Util function for addressing different qkv formats for each backend
     def preprocess_qkv(query, key, value, backend):
-        if backend.startswith("pyt_") or backend in ("cudnn", "cudnn_oss"):
+        if backend.startswith("pyt_") or backend in ("cudnn", "cudnn_oss", "cudnn_auto"):
             return query, key, value
         elif backend.startswith("flash_attention"):
             query = torch.swapaxes(query, 1, 2)
@@ -1561,7 +1709,7 @@ else:
 
     # Util function addressing different qkvo formats for each backend
     def postprocess_qkvo(query, key, value, output, backend):
-        if backend.startswith("pyt_") or backend in ("cudnn", "cudnn_oss"):
+        if backend.startswith("pyt_") or backend in ("cudnn", "cudnn_oss", "cudnn_auto"):
             return query, key, value, output
         elif backend.startswith("flash_attention"):
             output = torch.swapaxes(output, 1, 2)
@@ -1573,7 +1721,7 @@ else:
             raise ValueError(f"Invalid backend: {backend}")
 
     def postprocess_dqdkdvdo(dQuery, dKey, dValue, dOutput, backend):
-        if backend.startswith("pyt_") or backend in ("cudnn", "cudnn_oss"):
+        if backend.startswith("pyt_") or backend in ("cudnn", "cudnn_oss", "cudnn_auto"):
             return dQuery, dKey, dValue, dOutput
         elif backend.startswith("flash_attention"):
             dQuery = torch.swapaxes(dQuery, 1, 2)
@@ -1583,6 +1731,21 @@ else:
             return dQuery, dKey, dValue, dOutput
         else:
             raise ValueError(f"Invalid backend: {backend}")
+
+    def check_reference(query, key, value, output, gradients, d_output):
+        # The measured tensors are in BHSD after postprocessing. FA4 takes and returns BSHD.
+        ref_inputs = preprocess_qkv(query, key, value, "flash_attention_4")
+        output_ref = flash_attention_4_sdpa(*ref_inputs).transpose(1, 2)
+        comparisons = [(output, output_ref, 1e-2)]
+        if gradients:
+            ref_grads = torch.autograd.grad(output_ref, (query, key, value), d_output)
+            comparisons.extend((actual, expected, 2e-2) for actual, expected in zip(gradients, ref_grads))
+
+        max_diffs = []
+        for actual, expected, tol in comparisons:
+            torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
+            max_diffs.append((actual.detach() - expected.detach()).abs().max())
+        return torch.stack(max_diffs).max().item()
 
     # Util functions for calculating flops and tflops/s achieved
     def flops(
@@ -1598,17 +1761,24 @@ else:
     ):
         assert mode in ["fwd", "bwd", "fwd_bwd"]
 
-        if attn_mask == "no_mask":
-            num_nonmasked_elems = q_seqlen * kv_seqlen
-        elif attn_mask in ("top_left", "bottom_right"):
-            num_nonmasked_elems = count_causal_nonmasked_elems(q_seqlen, kv_seqlen, attn_mask, sliding_window_size)
-        else:
+        @functools.lru_cache(maxsize=None)
+        def nonmasked_elems(s_q, s_kv):
+            if attn_mask == "no_mask":
+                return s_q * s_kv
+            if attn_mask in ("top_left", "bottom_right"):
+                return count_causal_nonmasked_elems(s_q, s_kv, attn_mask, sliding_window_size)
             raise ValueError(f"Unknown attn_mask: {attn_mask}")
+
+        # THD counts each sequence at its own lengths.
+        if thd:
+            num_nonmasked_elems = sum(nonmasked_elems(int(s_q), int(s_kv)) for s_q, s_kv in zip(thd_q_lens, thd_kv_lens))
+        else:
+            num_nonmasked_elems = batch_size * nonmasked_elems(q_seqlen, kv_seqlen)
         # BMM FLOPs: 2 * M * N * K.
-        # Here, M*N = num_nonmasked_elems per head; add batch_size * num_q_heads multiplier.
+        # Here, M*N = num_nonmasked_elems per head, summed over the batch; add the num_q_heads multiplier.
         # Forward: 2 BMMs => (1 x head_dim_qk) + (1 x head_dim_vo)
         # Backward: 5 BMMs => (3 x head_dim_qk) + (2 x head_dim_vo)
-        base = batch_size * num_q_heads * num_nonmasked_elems * 2
+        base = num_q_heads * num_nonmasked_elems * 2
         if mode == "fwd":
             result = base * (head_dim_qk + head_dim_vo)
         elif mode == "bwd":
@@ -1663,7 +1833,7 @@ else:
 
     forward_times = []
     backward_times = []
-    forward_diffs = []
+    reference_diffs = []
 
     total_iters = num_iters + dry_run_iters
 
@@ -1709,9 +1879,8 @@ else:
             amax_dP_gpu = torch.zeros(1, 1, 1, 1, dtype=torch.float, device=device)
 
         query, key, value = preprocess_qkv(query, key, value, args.sdpa_backend)
-        dOutput = torch.randn(*query.shape[:-1], head_dim_vo, dtype=randn_dtype, device=device).to(target_dtype)
-
         if is_cudnn_fe:
+            dOutput = new_cudnn_doutput()
             if args.data_type == "mxfp8":
                 if o_block_scale == 16:
                     # FP4 O: the packed byte container (two E2M1 per byte).
@@ -1731,12 +1900,14 @@ else:
                 dQuery = torch.empty_like(query)
                 dKey = torch.empty_like(key)
                 dValue = torch.empty_like(value)
-            stats = torch.empty(batch_size, num_q_heads, q_seqlen, 1, dtype=torch.float32, device=device)
+            stats = _new_stats()
             if is_dropout:
                 dropout_seed = torch.full((1, 1, 1, 1), 123456, dtype=torch.int64, device="cuda")
                 dropout_offset = torch.full((1, 1, 1, 1), 789, dtype=torch.int64, device="cuda")
 
-            # Only variant pack and workspace need to be updated for each iteration.
+            # Rebind the new tensors, but reuse the workspace allocated for these
+            # fixed graph plans. Replacing it here temporarily keeps two full
+            # workspaces alive and can OOM before an otherwise fitting launch.
             if run_bwd:
                 if args.data_type == "fp8":
                     variant_pack_fwd = {
@@ -1843,11 +2014,6 @@ else:
                         dK_bwd: dKey,
                         dV_bwd: dValue,
                     }
-                workspace = torch.empty(
-                    max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
-                    device="cuda",
-                    dtype=torch.uint8,
-                )
             else:
                 if args.data_type == "fp8":
                     variant_pack_fwd = {
@@ -1891,19 +2057,27 @@ else:
                     }
                     if not is_infer:
                         variant_pack_fwd[stats_fwd] = stats
-                workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
-
+            if thd:
+                variant_pack_fwd.update({thd_fwd[name]: t for name, t in thd_buffers.items()})
+                if run_bwd:
+                    variant_pack_bwd.update({thd_bwd[name]: t for name, t in thd_buffers.items()})
             if is_dropout:
                 variant_pack_fwd[seed_fwd] = dropout_seed
                 variant_pack_fwd[offset_fwd] = dropout_offset
                 if run_bwd:
                     variant_pack_bwd[seed_bwd] = dropout_seed
                     variant_pack_bwd[offset_bwd] = dropout_offset
+        else:
+            dOutput = torch.randn(*query.shape[:-1], head_dim_vo, dtype=randn_dtype, device=device).to(target_dtype)
 
         l2_flush_buffer.zero_()
 
         # Run kernel with profiler for forward if requested, else run unprofiled to prep for backward
-        if run_fwd and _EVENT_TIMING:
+        if run_fwd and args.graph_replay > 0 and is_cudnn_fe:
+            fwd_time = _time_graph_replay_ms(_run_forward_once, args.graph_replay)
+            if i >= dry_run_iters:
+                forward_times.append(fwd_time)
+        elif run_fwd and _EVENT_TIMING:
             # CUPTI already known unavailable -> ONE execution, timed with events.
             fwd_time = _time_region_ms(_run_forward_once)
             if i >= dry_run_iters:
@@ -1929,6 +2103,7 @@ else:
                 or item.key.startswith("kernel_cutlass")
                 or "pytorch_flash::" in item.key
                 or "flash::" in item.key
+                or "flashinfer::" in item.key
                 or "at::native::" in item.key
                 or "cutlass3x" in item.key
                 or "(anonymous namespace)::" in item.key
@@ -2005,12 +2180,17 @@ else:
                 or item.key.startswith("kernel_cutlass")
                 or "pytorch_flash::" in item.key
                 or "flash::" in item.key
+                or "flashinfer::" in item.key
                 or "at::native::" in item.key
                 or "cutlass3x" in item.key
                 or "(anonymous namespace)::" in item.key
                 or item.key.startswith("fmha_")
             ]
-            if len(matched_kernels) >= 1:
+            if args.graph_replay > 0 and is_cudnn_fe:
+                bwd_time = _time_graph_replay_ms(lambda: graph_bwd.execute(variant_pack_bwd, workspace, handle=_replay_handle), args.graph_replay)
+                if i >= dry_run_iters:
+                    backward_times.append(bwd_time)
+            elif len(matched_kernels) >= 1:
                 # device_time_total, NOT device_time: key_averages() aggregates by
                 # kernel name and device_time is the per-occurrence MEAN, so a
                 # kernel launched n times per pass was being counted once.
@@ -2033,21 +2213,9 @@ else:
             value,
             output,
         ) = postprocess_qkvo(query, key, value, output, args.sdpa_backend)
-        if args.data_type not in ("fp8", "mxfp8") and not args.skip_ref and run_fwd:
+        if args.data_type not in ("fp8", "mxfp8") and not args.skip_ref:
             try:
-                output_ref = flash_attention_4_sdpa(query, key, value)
-                if run_bwd:
-                    query.retain_grad()
-                    key.retain_grad()
-                    value.retain_grad()
-                    output_ref.backward(dOutput)
-
-                    torch.testing.assert_close(dQuery, query.grad, rtol=2e-2, atol=2e-2)
-                    torch.testing.assert_close(dKey, key.grad, rtol=2e-2, atol=2e-2)
-                    torch.testing.assert_close(dValue, value.grad, rtol=2e-2, atol=2e-2)
-
-                torch.testing.assert_close(output, output_ref, rtol=1e-2, atol=1e-2)
-                forward_diffs.append(torch.max(torch.abs(output.detach() - output_ref.detach())).item())
+                reference_diffs.append(check_reference(query, key, value, output, (dQuery, dKey, dValue) if run_bwd else (), dOutput))
             except Exception as e:
                 if first_error:
                     print(
@@ -2055,9 +2223,7 @@ else:
                     )
                     print(f"[WARN] See error message: {e}")
                     first_error = False
-                forward_diffs.append(0.0)
-        else:
-            forward_diffs.append(0.0)
+                reference_diffs.append(float("nan"))
 
         if is_cudnn_fe:
             del query, key, value, output, dQuery, dKey, dValue, dOutput, stats
@@ -2088,10 +2254,7 @@ else:
     bwd_median_time = (
         np.median(np.array(backward_times[5:])) if len(backward_times) > 5 else (np.median(np.array(backward_times)) if len(backward_times) > 0 else 0.0)
     )
-    # The backward FLOP count follows the GRAPH that ran: the mxfp8 backward carries no band (its build above warns), so a
-    # `--sliding_window_size` run of it is a plain-causal graph rated on causal pairs; the fp8 and half backward graphs
-    # pass `left_bound`, so the window counts there.
-    bwd_sliding_window = None if args.data_type == "mxfp8" else args.sliding_window_size
+    bwd_sliding_window = args.sliding_window_size
     bwd_tflops = 0.0
     if run_bwd and bwd_median_time > 0:
         bwd_tflops = tflops_per_sec(
@@ -2153,11 +2316,23 @@ else:
     bwd_sol_str = _sol(bwd_tflops)
 
     if args.format_output:
+        # A failed check on any iteration invalidates the aggregate, including during timing warmup.
+        max_diff = np.max(reference_diffs) if reference_diffs else float("nan")
+        # Trailing field: the plan the measured pass ran (cuDNN legs; may itself contain commas, so it goes last).
+        _plan = ""
+        if is_cudnn_fe:
+            _g = graph_fwd if run_fwd else graph_bwd
+            try:
+                _plan = _g.get_plan_name_at_index(_g._plan_index)
+            except Exception:
+                _plan = "unknown"
+        if args.graph_replay > 0 and is_cudnn_fe:
+            _plan = f"{_plan} [graph-replay x{args.graph_replay}]"
         print(
-            f"{args.case_tag},{args.sdpa_backend},{args.batch_size},{args.q_seqlen},{args.kv_seqlen},{args.num_q_heads},{args.num_kv_heads},{head_dim_qk},{fwd_median_time:.3f},{bwd_median_time:.3f},{fwd_tflops:.0f},{bwd_tflops:.0f},{(np.max(np.array(forward_diffs[5:])) if len(forward_diffs) > 5 else (np.max(np.array(forward_diffs)) if len(forward_diffs) > 0 else 0.0)):.6f},{num_iters},{f'{_peak_mma_tflops:.0f}' if _peak_mma_tflops else ''}"
+            f"{args.case_tag},{args.sdpa_backend},{args.batch_size},{args.q_seqlen},{args.kv_seqlen},{args.num_q_heads},{args.num_kv_heads},{head_dim_qk},{fwd_median_time:.3f},{bwd_median_time:.3f},{fwd_tflops:.0f},{bwd_tflops:.0f},{max_diff},{num_iters},{f'{_peak_mma_tflops:.0f}' if _peak_mma_tflops else ''},{_plan}"
         )
     else:
-        _tt = " [cuda-events]" if _EVENT_TIMING else ""
+        _tt = f" [graph-replay x{args.graph_replay}]" if (args.graph_replay > 0 and is_cudnn_fe) else (" [cuda-events]" if _EVENT_TIMING else "")
         if run_fwd and run_bwd:
             print(
                 f"{args.sdpa_backend}{_tt}:: Median (fwd, bwd) Execution Times: {fwd_median_time:.3f} ms ({fwd_tflops:.0f} TFLOPS{fwd_sol_str}), {bwd_median_time:.3f} ms ({bwd_tflops:.0f} TFLOPS{bwd_sol_str})"
