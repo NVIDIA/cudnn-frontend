@@ -345,7 +345,8 @@ class Capabilities:
     rng_dump: bool = False
     score_max: bool = False
     score_sum_exp: bool = False
-    dynamic_scale: bool = False
+    # Device ccs where the row serves a runtime attn_scale (a pass-by-value FP32 scalar read at every execute).
+    dynamic_scale: frozenset = frozenset()
     unfuse_fma: bool = False
     seq_q_trim: bool = False
     right_band_widening: bool = False
@@ -483,6 +484,14 @@ class Capabilities:
                 "spellings must state the same claim (clear the flags or widen the band) -- conflicting declarations "
                 "are never silently resolved"
             )
+
+
+def _thd_offsets_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> Optional[str]:
+    """A THD graph always binds ragged offsets, and whether they equal prefix(lengths) is runtime data. A row that addresses
+    sequences at the length prefixes would silently mis-address a padded layout (cu_seqlens_padded), so it declines THD."""
+    if facts.thd and capabilities.thd and not capabilities.thd_ragged_offsets:
+        return "THD graphs bind ragged offsets (possibly padded), which this row does not read; it addresses sequences at the length prefixes"
+    return None
 
 
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", requested: Any = None) -> Optional[str]:
@@ -629,7 +638,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         (facts.has_rng_dump, capabilities.rng_dump, "rng_dump"),
         (facts.has_score_max, capabilities.score_max, "score_max"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp"),
-        (facts.dynamic_scale, capabilities.dynamic_scale, "tensor attn_scale"),
+        (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
         (facts.scale == 0.0, capabilities.zero_scale, "attn_scale = 0"),
         (facts.has_unfuse_fma, capabilities.unfuse_fma, "unfuse_fma"),
         (facts.seq_q_trim, capabilities.seq_q_trim, "seq_len_q without padding mask"),
@@ -648,7 +657,14 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
     ):
         if fact and not cap:
             return f"graph uses {label}, which this engine does not support"
+    if facts.dynamic_scale:
+        reason = ga.runtime_scale_decline(facts)
+        if reason is not None:
+            return reason
 
+    reason = _thd_offsets_mismatch(capabilities, facts)
+    if reason is not None:
+        return reason
     if facts.thd and capabilities.thd:
         if capabilities.thd_declared_totals and any(t is None or int(t) <= 0 for t in (facts.max_total_seq_len_q, facts.max_total_seq_len_kv)):
             return (
@@ -1103,6 +1119,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         dsink=facts.dsink_t if facts.has_dsink else None,
         bias=facts.bias_t if facts.has_bias else None,
         dbias=facts.dbias_t if facts.has_dbias else None,
+        attn_scale=facts.scale_t,
         **{"ragged_" + port: ro for port, (ro, _, _) in _ragged.items()},
     )
 
@@ -1115,7 +1132,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         return SimpleNamespace(
             binding=binding,
             workspace_bytes=total_workspace_bytes,
-            prepared=PreparedBwdLaunch(api._prepared, binding),
+            prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale),
             default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
         )
 
@@ -1205,7 +1222,7 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
             dsink_tensor=dsink_buf,
             bias_tensor=bias_buf,
             dbias_tensor=dbias_buf,
-            scale_softmax=facts.scale,
+            scale_softmax=(ga.read_runtime_scale_buffer(resolved[id(binding.attn_scale)]) if facts.dynamic_scale else facts.scale),
             # Scratch comes from the CALLER's workspace (never allocated
             # here): the dispatch sized/validated it against workspace_bytes;
             # the adapter's carver re-validates so a direct call cannot
@@ -1454,7 +1471,10 @@ def _sm100_spec() -> EngineSpec:
 
 
 def _sm100_d512_role_split_spec() -> EngineSpec:
-    return explicit_engine(_sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT))
+    # The runtime attn_scale: measured against the backend on cc 10.0 (F16 gate); cc 10.3 after its own gate.
+    return explicit_engine(
+        _sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT), dynamic_scale=frozenset({(10, 0)})
+    )
 
 
 def _sm100_d512_two_by_two_spec() -> EngineSpec:
@@ -1765,7 +1785,9 @@ def _sm107_spec() -> EngineSpec:
     the gradients are PACKED ``[1, T, H, D]`` (packed BSHD rows; a padded token
     stride is served as declared), the per-sequence ``seq_len_q/kv`` arrive as
     ``(B,)`` tensors (the backward node has no ``cu_seq_len_*`` port) and a setup
-    launch builds the metadata on device -- no host cumsum.  The dS workspace is
+    launch builds the metadata on device -- no host cumsum.  Each port's bound ragged
+    offsets are its sequences' physical origins (padded THD is served; the lengths still
+    come from ``seq_len_q/kv``).  The dS workspace is
     BLOCKED over packed KV tokens (each sequence owns a 256-row-aligned block, the
     kernel's kv block, so no store needs a skip predicate; q columns uniform at the
     padded q envelope), the kernel reads the packed operands through descriptors
@@ -1822,9 +1844,11 @@ def _sm107_spec() -> EngineSpec:
             # rows (no workspace zero-fill) with per-sequence clipped output descriptors, GQA via per-Q-head partials over the
             # packed kv axis and one dQ launch per head chunk.  Requires the declared totals (the blocked workspace is sized at
             # build time) and packed BSHD rows; the fp8 and MXFP8 rows carry the same leg (the MXFP8 row over packed
-            # per-sequence-tile-padded scale factors).
+            # per-sequence-tile-padded scale factors).  Every port reads its bound ragged offsets (padded THD): the body
+            # addresses each sequence through per-port maps at its own origin.
             thd=True,
             thd_declared_totals=True,
+            thd_ragged_offsets=True,
             decode=False,  # prefill bodies: a 128-row q tile per iteration
             layouts=frozenset({"bshd"}),
             deterministic=True,  # dense only: _sm107_half_mismatch declines a deterministic THD graph
@@ -1834,7 +1858,7 @@ def _sm107_spec() -> EngineSpec:
 
 
 def _sm107_d256_native_spec() -> EngineSpec:
-    return explicit_engine(_sm107_spec(), _sm107_d256_half.NATIVE, partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE))
+    return explicit_engine(_sm107_spec(), _sm107_d256_half.NATIVE, partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE), dynamic_scale=frozenset({(10, 7)}))
 
 
 def _sm107_d256_two_by_two_spec() -> EngineSpec:
@@ -1844,6 +1868,7 @@ def _sm107_d256_two_by_two_spec() -> EngineSpec:
         partial(lower_dsl_bwd, api_type=_SM107_D256_2X2),
         thd=False,
         thd_declared_totals=False,
+        thd_ragged_offsets=False,
     )
 
 

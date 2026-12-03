@@ -872,3 +872,15 @@ def ptx_kernel_md5s(text: str) -> dict:
         assert not variants or (name in D128_THD_SHARED_KERNELS and len(variants) == 1), f"unexpected multiple entries named {name} in one module"
         variants.append((symbol, text[m.start() : end]))
     return {name: hashlib.md5("".join(region for _, region in sorted(variants)).encode()).hexdigest() for name, variants in regions.items()}
+
+
+@pytest.fixture
+def packed_offsets_rows(monkeypatch):
+    """Let the prefix-only THD backward rows (``thd`` without ``thd_ragged_offsets``) be offered THD graphs.
+
+    In production those rows decline THD graphs: they address sequences at the length prefixes, so a padded layout would be
+    mis-addressed. A suite that drives their lowering with PACKED offsets (offsets == prefix(lengths)) turns the gate off here.
+    """
+    from cudnn.sdpa.bwd import engines
+
+    monkeypatch.setattr(engines, "_thd_offsets_mismatch", lambda capabilities, facts: None)
