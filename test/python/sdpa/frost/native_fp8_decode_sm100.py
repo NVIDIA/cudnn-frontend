@@ -372,6 +372,7 @@ def test_native_fp8_decode_config():
         (128, 3, 4, 1, 1, None, torch.float8_e4m3fn),
         (128, 10, 8, 2, 1, None, torch.bfloat16),
         (128, 6, 4, 2, 4, None, torch.bfloat16),
+        (128, 6, 44, 2, 2, None, torch.bfloat16),  # several Q tiles: a dead lane names the next tile's live row
         (64, 5, 8, 1, 4, None, torch.float8_e4m3fn),
         (128, 5, 1, 1, 4, 1, torch.bfloat16),
     ],
