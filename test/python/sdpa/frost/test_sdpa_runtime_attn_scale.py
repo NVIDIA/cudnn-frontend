@@ -173,7 +173,7 @@ def test_runtime_scale_changes_between_executes(direction, engine, sm, d):
     ws = _build(g, engine)
     for scale, huge in [(scale, False) for scale in _scales(d)] + [(0.0, True)]:
         if huge:
-            # Raw logits +-2^100 (alternating keys): at scale 0 every unmasked key still gets equal weight.
+            # Raw logits +-2^100 (+ on even tokens, - on odd): at scale 0 every unmasked key still gets equal weight.
             case.q[..., 0] = 2.0**50
             case.k[..., 0] = torch.where(torch.arange(case.T, device="cuda")[:, None] % 2 == 0, 2.0**50, -(2.0**50))
         ref = case.reference(scale)
