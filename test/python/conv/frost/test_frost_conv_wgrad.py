@@ -156,12 +156,29 @@ def test_frost_wgrad_rejections(monkeypatch, change, match):
     with pytest.raises(NotImplementedError, match=match):
         engine.FrostConvWgradEngine().check_support(graph)
     if match == "262144":
+        from cudnn.conv.frost.templates import sm100_split_k_conv_wgrad
+
+        compiled = []
+        monkeypatch.setattr(sm100_split_k_conv_wgrad, "compile", lambda *a, **kw: compiled.append((a, kw)) or "artifact")
         below_limit, _ = declaration(xshape=(1, 128, 1, 1, 262143), wshape=(128, 128, 1, 1, 1))
         engine.FrostConvWgradEngine().check_support(below_limit)
         unsplit_over_limit, _ = declaration(xshape=(1, 128, 16, 128, 128), wshape=(128, 128, 1, 1, 1))
         engine.FrostConvWgradEngine().check_support(unsplit_over_limit)
         with pytest.raises(NotImplementedError, match="262144"):
             engine.FrostConvWgradEngine().build_plan(unsplit_over_limit, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 1}))
+        for whole_tile_over_limit in (
+            declaration(xshape=(1, 128, 1, 2, 262143), wshape=(128, 128, 1, 1, 1))[0],
+            declaration(xshape=(1, 128, 1, 1, 524161), wshape=(128, 128, 1, 1, 1))[0],
+            declaration(xshape=(1, 128, 1, 1, 524224), wshape=(128, 128, 1, 1, 1))[0],
+        ):
+            with pytest.raises(NotImplementedError, match=r"got 262144 \(N\*Z\*P\*Q=524\d+, split_k_slices=2\)"):
+                engine.FrostConvWgradEngine().build_plan(whole_tile_over_limit, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2}))
+        assert not compiled
+        tilek64_ok, _ = declaration(xshape=(1, 128, 1, 1, 524224), wshape=(128, 128, 1, 1, 1))
+        engine.FrostConvWgradEngine().build_plan(tilek64_ok, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2, cudnn.knob_type.TILEK: 64}))
+        tilek128_ok, _ = declaration(xshape=(1, 128, 1, 1, 524160), wshape=(128, 128, 1, 1, 1))
+        engine.FrostConvWgradEngine().build_plan(tilek128_ok, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2}))
+        assert len(compiled) == 2
         short_reduction, _ = declaration(xshape=(1, 128, 1, 8, 8), wshape=(128, 128, 1, 1, 1))
         with pytest.raises(NotImplementedError, match="exceeds reduction tiles"):
             engine.FrostConvWgradEngine().build_plan(short_reduction, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2}))
@@ -386,6 +403,35 @@ def test_frost_wgrad_binding_rejection(monkeypatch, role, field):
             ExecutionContext(stream=None if field == "stream" else 0, workspace=SimpleNamespace(__dlpack_device__=lambda: (2, 0 if field != "stream" else 1))),
         )
     assert not calls
+    if role == 0 and field == "stream":
+        ws = torch.empty(split_plan.get_workspace_size(), dtype=torch.uint8, device="cuda")
+        local_device = ws.device.index
+        wrong_device = local_device + 1
+        monkeypatch.setattr(engine, "current_device", lambda: wrong_device)
+        foreign_plan = engine._SplitKWgradPlan(lambda *a: calls.append(a), analysis, wrong_device, 2)
+        foreign_pack = SimpleNamespace(
+            index_of=lambda uid: indices[uid],
+            operands=lambda i: operands,
+            workspace=ws.data_ptr(),
+            workspace_bytes=split_plan.get_workspace_size(),
+            device=wrong_device,
+        )
+        for raw_or_cai in (ws.data_ptr(), SimpleNamespace(__cuda_array_interface__=ws.__cuda_array_interface__)):
+            with pytest.raises(ValueError, match=rf"workspace must be on cuda:{wrong_device}, got cuda:{local_device}"):
+                foreign_plan.execute(graph, foreign_pack, ExecutionContext(stream=0, workspace=raw_or_cai))
+            assert not calls
+        monkeypatch.setattr(engine, "current_device", lambda: local_device)
+        local_plan = engine._SplitKWgradPlan(lambda *a: calls.append(a), analysis, local_device, 2)
+        local_pack = SimpleNamespace(
+            index_of=lambda uid: indices[uid],
+            operands=lambda i: operands,
+            workspace=ws.data_ptr(),
+            workspace_bytes=split_plan.get_workspace_size(),
+            device=local_device,
+        )
+        for raw_or_cai in (ws.data_ptr(), SimpleNamespace(__cuda_array_interface__=ws.__cuda_array_interface__)):
+            local_plan.execute(graph, local_pack, ExecutionContext(stream=0, workspace=raw_or_cai))
+        assert len(calls) == 2
 
 
 @requires_dense_cutedsl

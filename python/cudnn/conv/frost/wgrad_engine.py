@@ -1,17 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shape-generic convolution weight gradient (unsplit and split-K) for SM100/SM103."""
+"""Shape-generic convolution weight gradient for SM100/SM103."""
 
 from math import prod
 
 import cudnn
 import cutlass
+from cutlass.testing import CantImplementError
 from cuda.bindings import driver as cuda
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 from cudnn.frost.buffers import DTYPE_ITEMSIZE, ceil_div as _ceil_div, reordering_name as _reordering_name
 from cudnn.frost.device import current_device
-from cudnn.frost.workspace import Workspace, align_up
+from cudnn.frost.workspace import Workspace, align_up, check_workspace_device
 from .checks import (
     DENSE_CUTEDSL_MIN_VERSION,
     _check_cutedsl,
@@ -24,12 +25,13 @@ from .checks import (
     _check_fp32_compute_type,
     _check_output_shapes,
 )
+from .tile_config import ConvTileConfig
+from .templates.epilogue import get_epilogue_op
 from .graph_analyzer import analyze_wgrad
 from .utils import _tuple_param, _ZERO, _ONE, _channels_last_3d_stride, _storage_dtype_name, _CUTLASS_STORAGE_DTYPES
 from .wgrad_heuristics import _MAX_SPLIT_K
 
 _MAX_REDUCTION_LENGTH = 262_144
-_MISSING_DEVICE = object()
 
 
 def fixed_knobs():
@@ -83,14 +85,8 @@ class _SplitKWgradPlan(_WgradPlan):
 
     def execute(self, graph, pack, ctx):
         operands = self._validate_operands(pack)
-        device = getattr(ctx.workspace, "__dlpack_device__", None)
-        if device is None:
-            observed = getattr(ctx.workspace, "device", _MISSING_DEVICE)
-            if observed is not _MISSING_DEVICE and (getattr(observed, "type", None) != "cuda" or getattr(observed, "index", None) != self._device):
-                raise ValueError(f"frost_conv_wgrad: workspace must be on CUDA device {self._device}")
-        elif tuple(device()) != (2, self._device):
-            raise ValueError(f"frost_conv_wgrad: workspace must be on CUDA device {self._device}")
         workspace = Workspace.over(pack, self._workspace_bytes, "frost_conv_wgrad")
+        check_workspace_device(ctx.workspace, pack.workspace, self._device, "frost_conv_wgrad")
         start = pack.workspace
         end = start + self._workspace_bytes
         for role, operand, shape, dtype in zip(("X", "dY", "dW"), operands, self._shapes, self._dtypes):
@@ -138,8 +134,6 @@ class FrostConvWgradEngine(BaseEngine):
                 raise NotImplementedError("frost_conv_wgrad requires an FP32 intermediate for a unary epilogue")
             if a.epilogue_node.compute_data_type not in (None, cudnn.data_type.FLOAT):
                 raise NotImplementedError("frost_conv_wgrad requires FP32 epilogue compute")
-        from .templates.epilogue import get_epilogue_op
-        from cutlass.testing import CantImplementError
 
         try:
             get_epilogue_op(a.epilogue, a.epilogue_attrs)
@@ -194,7 +188,17 @@ class FrostConvWgradEngine(BaseEngine):
         a, length = self.check_support(graph)
         k = cudnn.knob_type
         split_k_slices = knobs[k.SPLIT_K_SLC]
-        slice_length = _ceil_div(length, split_k_slices)
+        ab_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(a.image.data_type)]
+        output_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(a.weight.data_type)]
+        # Load compiler primitives only after the DSL version/support gate.
+
+        config = ConvTileConfig(knobs[k.TILE_M], knobs[k.TILE_N], knobs[k.TILEK], knobs[k.CTA_GROUP])
+        tile_k = config.cta_tile_k(ab_dtype.width)
+        reduction_tiles = _ceil_div(length, tile_k)
+        if split_k_slices > reduction_tiles:
+            raise NotImplementedError(f"frost_conv_wgrad: split_k_slices={split_k_slices} exceeds reduction tiles {reduction_tiles}")
+        tiles_per_split, tiles_rem = divmod(reduction_tiles, split_k_slices)
+        slice_length = min(length, (tiles_per_split + min(1, tiles_rem)) * tile_k)
         if slice_length >= _MAX_REDUCTION_LENGTH:
             raise NotImplementedError(
                 f"frost_conv_wgrad requires per-slice reduction length < {_MAX_REDUCTION_LENGTH}; "
@@ -203,15 +207,6 @@ class FrostConvWgradEngine(BaseEngine):
         trs = prod(a.weight.dim[2:])
         if split_k_slices * trs * ((a.weight.dim[0] + 63) // 64) * ((a.image.dim[1] + 31) // 32) >= 2**31:
             raise NotImplementedError("frost_conv_wgrad exceeds Int32 reduction/scheduler bounds")
-        ab_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(a.image.data_type)]
-        output_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(a.weight.data_type)]
-        # Load compiler primitives only after the DSL version/support gate.
-        from .tile_config import ConvTileConfig
-
-        config = ConvTileConfig(knobs[k.TILE_M], knobs[k.TILE_N], knobs[k.TILEK], knobs[k.CTA_GROUP])
-        reduction_tiles = _ceil_div(length, config.cta_tile_k(ab_dtype.width))
-        if split_k_slices > reduction_tiles:
-            raise NotImplementedError(f"frost_conv_wgrad: split_k_slices={split_k_slices} exceeds reduction tiles {reduction_tiles}")
         if split_k_slices == 1:
             from .templates.sm100_conv_wgrad import compile
 
