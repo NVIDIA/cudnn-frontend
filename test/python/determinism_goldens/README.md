@@ -1743,7 +1743,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `sdpa/frost/test_sdpa_fwd_sm90_owned_determinism.py` | fixed SM90 dedicated D128 and three-WG D512 bodies, FP16/BF16 | O, Stats; claim counter in stress | none (forward-only qualification) |
 | `sdpa/frost/test_sdpa_mxfp8_own_block_determinism.py` | `pygraph.sdpa_mxfp8(causal_exclude_own_block=32)` (SM100/SM103 MXFP8 D128 FROST kernel) | BF16 O, FP32 Stats | — (the option is forward-only) |
 | `sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py` | `sdpa_mxfp8_backward` on the `sdpa_bwd_sm100_d128_mxfp8` row (SM100 / SM103, D128) | — (backward only) | BF16 dQ, dK, dV; FP32 amax_dQ / dK / dV when requested |
-| `sdpa/frost/test_sdpa_bwd_sm90.py` | `pygraph.sdpa_backward` through the opt-in `sdpa_bwd_sm90` row (the Hopper dense D64 / D128 key-owner chain with the ordered dQ relay) | — (backward-only engine row) | dQ, dK, dV |
+| `sdpa/frost/test_sdpa_bwd_sm90.py` | `pygraph.sdpa_backward` through the opt-in `sdpa_bwd_sm90` row (the Hopper dense D64 / D128 / D192-V128 key-owner chain with the ordered dQ relay) | — (backward-only engine row) | dQ, dK, dV |
 
 ### SM90 D128 template forward (issue #378): validation, 2026-11-13 (UTC)
 
@@ -3125,6 +3125,31 @@ CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 compute-sanitizer --tool racecheck --kerne
   python -c "import torch; from test_sdpa_bwd_sm90 import _case; _case(torch.bfloat16, 64, True, 1, 3, 1, 65, 257)"
 CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 compute-sanitizer --tool racecheck --kernel-name kns=bprop_sm90 \
   python -c "import torch; from test_sdpa_bwd_sm90 import _case; _case(torch.float16, 128, True, 1, 3, 1, 65, 257)"
+```
+
+### SM90 D192-V128 backward chain — validation, 2026-12-03 (UTC)
+
+`sdpa/frost/test_sdpa_bwd_sm90.py` adds `(D_QK, D_V) = (192, 128)` to the same
+row. The FP64 reference gate runs seven D192-V128 shape cells per dtype
+(unmasked, causal, tail lengths, one query, GQA 4-of-2 and MQA 8-of-1) and one
+bottom-right GQA cell. Repeatability: repeated executions with a poisoned
+workspace are compared as bytes on a 192-CTA causal grid (beyond one wave of
+the 132 SMs). Batch invariance: reordered, duplicated and uniform batches and
+the sequence declared alone are compared as bytes for BF16 causal GQA and FP16
+unmasked MHA. No runtime golden is recorded, as for D64 / D128.
+
+Measured on an H200 (cc 9.0, 132 SMs) with Torch 2.14.1+cu130, CUDA 13.0,
+cuDNN 9.28.1.4 and `nvidia-cutlass-dsl` 4.8.0: with
+`test_tile_dsl_wgmma_sm90.py`, 123 passed and 1 skipped (the ptxas-version
+skip of the wgmma trace-compile check) in 139 s. compute-sanitizer racecheck
+on `_case(torch.bfloat16, (192, 128), True, 1, 3, 1, 65, 257)` and
+`_case(torch.float16, (192, 128), False, 1, 4, 2, 200, 300)` reported 0
+hazards. Commands, from `test/python/sdpa/frost`:
+
+```bash
+CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -q -m "L0 or L1" test_sdpa_bwd_sm90.py test_tile_dsl_wgmma_sm90.py
+CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 compute-sanitizer --tool racecheck --kernel-name kns=bprop_sm90 \
+  python -c "import torch; from test_sdpa_bwd_sm90 import _case; _case(torch.bfloat16, (192, 128), True, 1, 3, 1, 65, 257)"
 ```
 
 ### SM90 bottom-right causal backward — validation, 2026-11-18 (UTC)

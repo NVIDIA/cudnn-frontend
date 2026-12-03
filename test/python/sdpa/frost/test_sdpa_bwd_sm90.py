@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Hopper dense d64 / d128 backward: the key-owner kernel with the ordered dQ relay, its selection, workspace, numerics and replay."""
+"""Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the ordered dQ relay, its selection, workspace, numerics
+and replay."""
 
 from types import SimpleNamespace
 
@@ -12,23 +13,26 @@ from test_sdpa_bwd_dsl_sm107 import _bshd_empty, _build_graph, _causal_keep, _ch
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 _ENGINE = "sdpa_bwd_sm90"
+_WIDE = (192, 128)
 requires_hopper = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="requires SM90 (cc 9.0)")
 
 
 def test_geometry():
+    from cudnn.frost.template_loader import load_template
     from cudnn.sdpa.bwd.kernels.sm90 import bprop_f16 as kernel
 
-    assert (kernel.HEAD_DIM, kernel.RATIO, kernel.STAGES, kernel.THREADS) == (128, 1, 3, 384)
-    assert kernel.SMEM_BYTES <= 227 * 1024 and kernel.SMEM_BYTES % 1024 == 0
-    assert (
-        kernel.BARS
-        == 2 * kernel.RESIDENT_BYTES + kernel.STAGES * 2 * kernel.STEP_BYTES + 2 * kernel.DS_BYTES + kernel.DQS_BYTES + kernel.STAGES * kernel.STATS_BYTES
-    )
-    assert kernel.PRODUCER_REGS * 128 + kernel.CONSUMER_REGS * 256 <= 65536
-    with pytest.raises(ValueError):
-        from cudnn.frost.template_loader import load_template
-
-        load_template(kernel.__file__, (96, 1), tag="test_sm90_bad_head_dim")
+    assert (kernel.DQK, kernel.DV, kernel.RATIO, kernel.STAGES, kernel.THREADS) == (128, 128, 1, 3, 384)
+    wide = load_template(kernel.__file__, (*_WIDE, 1), tag="test_sm90_wide_geometry")
+    assert (wide.DQK, wide.DV, wide.STAGES, wide.SPLIT, wide.DS_BUFS, wide.DQ_WIDTH) == (192, 128, 2, 2, 1, 64)
+    for k in (kernel, wide):
+        assert k.SMEM_BYTES <= 227 * 1024 and k.SMEM_BYTES % 1024 == 0
+        assert k.BARS == k.RESIDENT_K_BYTES + k.RESIDENT_V_BYTES + k.STAGES * k.STAGE_BYTES + k.DS_BUFS * k.DS_BYTES + k.DQS_BYTES + k.STAGES * k.STATS_BYTES
+        assert k.PRODUCER_REGS * 128 + k.CONSUMER_REGS * 256 <= 65536
+        # the epilogue stages both warpgroups' dV and dK in the ring
+        assert 2 * k.STAGE_BYTES <= k.STAGES * k.STAGE_BYTES
+    for bad in ((96, 1), (192, 192, 1), (128, 64, 1)):
+        with pytest.raises(ValueError):
+            load_template(kernel.__file__, bad, tag=f"test_sm90_bad_head_dim_{len(bad)}_{bad[0]}_{bad[1]}")
 
 
 def test_engine_row_and_placement(monkeypatch):
@@ -40,7 +44,8 @@ def test_engine_row_and_placement(monkeypatch):
     caps = spec.capabilities
     assert (
         (caps.sm_lo, caps.sm_hi) == (90, 90)
-        and caps.d == frozenset({64, 128})
+        and caps.d == frozenset({64, 128, 192})
+        and caps.dqk_ge_dv
         and caps.deterministic
         and caps.gqa
         and caps.causal
@@ -67,25 +72,33 @@ def test_declaration_declines_grid_limits(b, hq, hkv):
         return SdpaGraphFacts(**{**base, **over})
 
     version = ("nvidia-cutlass-dsl", "4.8.0")
+    assert "(D_QK, D_V)" in _sm90_declaration_mismatch(facts(d_qk=128, d_v=64, b=1, h_q=1, h_kv=1), version)
+    assert _sm90_declaration_mismatch(facts(d_qk=192, d_v=128, b=1, h_q=1, h_kv=1), version) is None
     assert "S_q <= S_kv" in _sm90_declaration_mismatch(facts(bottom_right=True, s_q=3, s_kv=2), version)
     assert "65535" in _sm90_declaration_mismatch(facts(), version)
     assert _sm90_declaration_mismatch(facts(b=min(b, 65535), h_q=min(hq, 65535), h_kv=min(hkv, 65535)), version) is None
 
 
+def _dims(d):
+    """``d`` is one head width or a (D_QK, D_V) pair."""
+    return (d, d) if isinstance(d, int) else d
+
+
 def _tensors(dt, d, causal, b, hq, hkv, sq, sk, seed=729, bottom_right=False):
     gen = torch.Generator(device="cpu").manual_seed(seed)
+    dqk, dv = _dims(d)
 
-    def draw(s, h):
-        return torch.randn(b, s, h, d, generator=gen).to(device="cuda", dtype=dt).permute(0, 2, 1, 3)
+    def draw(s, h, width):
+        return torch.randn(b, s, h, width, generator=gen).to(device="cuda", dtype=dt).permute(0, 2, 1, 3)
 
-    q, k, v, do = draw(sq, hq), draw(sk, hkv), draw(sk, hkv), draw(sq, hq)
+    q, k, v, do = draw(sq, hq, dqk), draw(sk, hkv, dqk), draw(sk, hkv, dv), draw(sq, hq, dv)
     keep = _causal_keep(sq, sk, bottom_right=bottom_right) if causal else None
     o64, lse, _, *expected = _reference64(q, k, v, do, keep, group=hq // hkv)
-    tensors = dict(q=q, k=k, v=v, do=do, o=_bshd_empty(b, sq, hq, d, dt).copy_(o64), stats=lse.float().unsqueeze(-1).contiguous())
+    tensors = dict(q=q, k=k, v=v, do=do, o=_bshd_empty(b, sq, hq, dv, dt).copy_(o64), stats=lse.float().unsqueeze(-1).contiguous())
     tensors.update(
-        dq=_bshd_empty(b, sq, hq, d, dt, fill=float("nan")),
-        dk=_bshd_empty(b, sk, hkv, d, dt, fill=float("nan")),
-        dv=_bshd_empty(b, sk, hkv, d, dt, fill=float("nan")),
+        dq=_bshd_empty(b, sq, hq, dqk, dt, fill=float("nan")),
+        dk=_bshd_empty(b, sk, hkv, dqk, dt, fill=float("nan")),
+        dv=_bshd_empty(b, sk, hkv, dv, dt, fill=float("nan")),
     )
     return tensors, expected, keep
 
@@ -95,13 +108,15 @@ def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, botto
     from cudnn.sdpa.bwd.d128_contract import relay_workspace_layout
 
     tensors, expected, keep = _tensors(dt, d, causal, b, hq, hkv, sq, sk, seed, bottom_right)
+    dqk, dv = _dims(d)
     graph, refs, outputs = _build_graph(
         b=b,
         hq=hq,
         hkv=hkv,
         sq=sq,
         skv=sk,
-        d=d,
+        d=dqk,
+        d_v=dv,
         dt=dt,
         use_causal_mask=causal and not bottom_right,
         use_causal_mask_bottom_right=bottom_right,
@@ -113,7 +128,7 @@ def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, botto
     graph.build_plans()
     prepared = graph._compiled_plans[graph._plan_index]._prepared
     assert prepared.spec.artifact.implementation == "relay"
-    required = relay_workspace_layout(b, hq, sq, d)[1]
+    required = relay_workspace_layout(b, hq, sq, dqk)[1]
     assert graph.get_workspace_size() == required == prepared.spec.workspace_bytes
     refs.update(zip(("dq", "dk", "dv"), outputs))
     pack = {refs[n]: value for n, value in tensors.items()}
@@ -151,6 +166,13 @@ def _check_case(case):
         (64, True, 3, 3, 1024, 1024),
         (64, True, 4, 2, 257, 385),
         (64, False, 6, 2, 193, 257),
+        (_WIDE, False, 3, 3, 512, 512),
+        (_WIDE, True, 3, 3, 512, 512),
+        (_WIDE, False, 3, 3, 257, 193),
+        (_WIDE, True, 3, 3, 257, 385),
+        (_WIDE, True, 2, 2, 1, 2),
+        (_WIDE, False, 4, 2, 384, 256),
+        (_WIDE, True, 8, 1, 333, 333),
     ],
     ids=[
         "d128-dense",
@@ -164,6 +186,13 @@ def _check_case(case):
         "d64-causal",
         "d64-4of2-causal",
         "d64-6of2-tail",
+        "d192x128-dense",
+        "d192x128-causal",
+        "d192x128-dense-tail",
+        "d192x128-causal-tail",
+        "d192x128-one-query",
+        "d192x128-4of2",
+        "d192x128-mqa8-causal",
     ],
 )
 def test_chain_matches_fp64(dt, d, causal, hq, hkv, sq, sk):
@@ -174,8 +203,8 @@ def test_chain_matches_fp64(dt, d, causal, hq, hkv, sq, sk):
 @pytest.mark.parametrize("dt", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize(
     "d,hq,hkv,sq,sk",
-    [(64, 4, 2, 65, 65), (128, 2, 2, 129, 192), (64, 8, 1, 193, 258), (128, 4, 2, 1, 513)],
-    ids=["square-control", "diagonal-before-q-tile", "diagonal-after-q-tile", "single-query-multiple-key-tiles"],
+    [(64, 4, 2, 65, 65), (128, 2, 2, 129, 192), (64, 8, 1, 193, 258), (128, 4, 2, 1, 513), (_WIDE, 4, 2, 129, 450)],
+    ids=["square-control", "diagonal-before-q-tile", "diagonal-after-q-tile", "single-query-multiple-key-tiles", "d192x128-gqa"],
 )
 def test_bottom_right_matches_fp64(dt, d, hq, hkv, sq, sk):
     _case(dt, d, True, 2, hq, hkv, sq, sk, bottom_right=True)
@@ -228,8 +257,9 @@ def test_both_requests_take_the_chain_bitwise(deterministic, bottom_right):
         (torch.bfloat16, 128, False, 2, 4, 4, 512, 4096, False),
         (torch.float16, 64, True, 3, 8, 4, 1536, 1536, False),
         (torch.bfloat16, 64, True, 2, 8, 4, 129, 2177, True),
+        (torch.bfloat16, _WIDE, True, 2, 8, 8, 1536, 1536, False),
     ],
-    ids=["d128-dense-256cta", "d64-causal-144cta", "d64-bottom-right-gqa-144cta"],
+    ids=["d128-dense-256cta", "d64-causal-144cta", "d64-bottom-right-gqa-144cta", "d192x128-causal-192cta"],
 )
 def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, sk, bottom_right):
     assert (sk + 127) // 128 * hkv * b > torch.cuda.get_device_properties(0).multi_processor_count
@@ -256,8 +286,19 @@ def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, 
         (torch.float16, 128, False, 4, 2, False),
         (torch.float16, 64, True, 4, 2, True),
         (torch.bfloat16, 128, True, 4, 2, True),
+        (torch.bfloat16, _WIDE, True, 4, 2, False),
+        (torch.float16, _WIDE, False, 4, 4, False),
     ],
-    ids=["bf16-d128-causal-gqa", "fp16-d64-dense-mha", "bf16-d64-causal-mha", "fp16-d128-dense-gqa", "fp16-d64-bottom-right", "bf16-d128-bottom-right"],
+    ids=[
+        "bf16-d128-causal-gqa",
+        "fp16-d64-dense-mha",
+        "bf16-d64-causal-mha",
+        "fp16-d128-dense-gqa",
+        "fp16-d64-bottom-right",
+        "bf16-d128-bottom-right",
+        "bf16-d192x128-causal-gqa",
+        "fp16-d192x128-dense-mha",
+    ],
 )
 def test_batch_invariance(dt, d, causal, hq, hkv, bottom_right):
     b, sq, sk = 3, 320, 449 if bottom_right else 257
@@ -278,13 +319,15 @@ def test_batch_invariance(dt, d, causal, hq, hkv, bottom_right):
         for name, expected in grads.items():
             assert torch.equal(bits(case.tensors[name]), bits(expected[order])), f"{name} depends on the batch order {order}"
     # the same sequence declared alone
+    dqk, dv = _dims(d)
     graph, refs, outputs = _build_graph(
         b=1,
         hq=hq,
         hkv=hkv,
         sq=sq,
         skv=sk,
-        d=d,
+        d=dqk,
+        d_v=dv,
         dt=dt,
         use_causal_mask=causal and not bottom_right,
         use_causal_mask_bottom_right=bottom_right,
@@ -295,7 +338,7 @@ def test_batch_invariance(dt, d, causal, hq, hkv, bottom_right):
     graph.check_support()
     graph.build_plans()
     refs.update(zip(("dq", "dk", "dv"), outputs))
-    single = {name: _bshd_empty(1, grads[name].shape[2], grads[name].shape[1], d, dt, fill=float("nan")) for name in grads}
+    single = {name: _bshd_empty(1, grads[name].shape[2], grads[name].shape[1], grads[name].shape[3], dt, fill=float("nan")) for name in grads}
     pack = {refs[name]: inputs[name][1:2].clone() for name in inputs}
     pack.update({refs[name]: single[name] for name in single})
     graph.execute(pack, torch.empty(graph.get_workspace_size(), dtype=torch.uint8, device="cuda"))
@@ -352,7 +395,7 @@ def _adapter(b, hq, hkv, s, d, **kw):
         (dict(window_size_left=128), "sliding"),
         (dict(causal_bottom_right=True, is_causal=False), "bottom-right"),
         (dict(hkv=3), "integral head ratio"),
-        (dict(d=256), "64 or 128"),
+        (dict(d=256), "D_QK, D_V"),
         (dict(scale_softmax=-0.125), "positive"),
         (dict(b=65536, hq=1, hkv=1, s=2, d=64), "65535"),
         (dict(hq=65536, hkv=65536, s=2, d=64), "65535"),
