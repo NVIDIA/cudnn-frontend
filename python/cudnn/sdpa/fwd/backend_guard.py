@@ -193,10 +193,10 @@ def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
 # Q / O are dense while K / V are ragged (packed, int32 offsets). The backend decides raggedness from Q alone, so the graph
 # takes the static grid while K and V load through the ragged path. Measured with 24 / 64 sequences, 32 / 8 heads,
 # KV 900-4096, against a per-sequence fp64 reference: up to 26 of 64 sequences wrong per run, max |O - ref| up to 0.15, on
-# cuDNN 9.28.1 and later versions up to the current development build (fewer per run on the newest); some of these plans
-# also stall instead of returning (engine 10 on 9.28.1, engine 3 on 9.29, cc 10.0 / 10.3). d128 is wrong on every listed
-# engine, d64 on engine 3 (cc 10.3). The all-ragged graph, MHA and S_q = 2 are right. Engine 8 (composite: engine 1)
-# serves this graph. int64 offsets are declined by the backend for this graph.
+# cuDNN 9.28.1 and later versions up to the current development build (fewer per run on the newest); on cc 10.0 / 10.3
+# some of these plans also stall instead of returning (engine 10 on 9.28.1 and the current development build, engine 3 on
+# 9.29). d128 is wrong on every listed engine, d64 on engine 3 (cc 10.3). The all-ragged graph, MHA and S_q = 2 are
+# right. Engine 8 (composite: engine 1) serves this graph. int64 offsets are declined by the backend for this graph.
 MIXED_RAGGED_DECODE_WRONG_O_ENGINES = {(10, 0): (10, 3), (10, 3): (10, 3), (10, 7): (18, 10, 16, 3)}
 # First backend version shown to return the right O, or None while every measured build is wrong. A measurement, re-taken
 # by test_sdpa_backend_guard.py::test_mixed_ragged_decode_engine_guard_is_current on a cc 10.x device.
