@@ -79,6 +79,7 @@ from cudnn.sdpa.fwd.config_sm107 import SM107_MXFP8_THD_SHAPES as _SM107_MXFP8_T
 from cudnn.sdpa.fwd.config_sm107 import SM107_EPILOGUE_GATE_SHAPES as _SM107_EPILOGUE_GATE_SHAPES
 from cudnn.sdpa.fwd.config_sm107 import SM107_SCORE_STATS_SHAPES as _SM107_SCORE_STATS_SHAPES
 from cudnn.sdpa.fwd.config_sm107 import SM107_BIAS_D_SHAPES as _SM107_BIAS_D_SHAPES
+from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole
 from cudnn.sdpa.fwd.config_sm100 import SM100_BIAS_D_SHAPES as _SM100_BIAS_D_SHAPES
 from cudnn.sdpa.fwd.config_sm100 import sm100_bias_auto_cga as _sm100_bias_auto_cga
 from cudnn.sdpa.fwd.config_sm100 import sm100_bias_mode_pick as _sm100_bias_mode_pick
@@ -2106,6 +2107,33 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             return not causal_covers_tail
         return False
 
+    def _standalone_cga(self, s_q: int) -> Optional[int]:
+        """The cluster width template_params compiles: the request, else on the SM100 / SM103 half D128 flavor the graph
+        heuristics' default (``select_d128_auto_cga``). check_support admits at this width too."""
+        if self.cga is not None or self.flavor != _SM100_DECODE_FLAVOR or self._fp8 or self._device_cc == (10, 7):
+            return self.cga
+        from cudnn.sdpa.fwd.heuristics import select_d128_auto_cga
+
+        g = int(self.q_desc.shape[1]) // int(self.k_desc.shape[1])
+        return select_d128_auto_cga(
+            s_q=s_q,
+            # The kernel's PACK_G: the whole group when it divides the tile, its largest divisor that does (partial PackGQA), 1 unpacked.
+            pack_g=pack_gqa_group_size(g, CfgD128.TILE_M, partial=True) if self.pack_gqa else 1,
+            thd=self.thd,
+            thd_decode_leg=self.thd_decode_leg,
+        )
+
+    def _decode_tile_pack_g_divisor(self, cga: Optional[int] = None) -> bool:
+        """Whether the half D128 decode tile compiles its divisor PackGQA form (``config_common.decode_tile_packs_whole``) at
+        width ``cga`` (default: the requested one).  False for a group that divides the tile, where both forms pack it whole."""
+        cga = self.cga if cga is None else cga
+        b, h_q, h_kv = int(self.q_desc.shape[0]), int(self.q_desc.shape[1]), int(self.k_desc.shape[1])
+        if self._device_cc == (10, 7) or self._fp8 or self.thd or not self.pack_gqa or self.flavor != _SM100_DECODE_FLAVOR or cga != 1:
+            return False
+        if 128 % (h_q // h_kv) == 0:
+            return False
+        return not decode_tile_packs_whole(b, h_kv, self.window_left is not None, _device_sm_count(self.q_desc.device))
+
     def _effective_tile_n(self) -> int:
         """The KV tile width this plan renders: the request, else -- on the Rubin small tiles -- the heuristics' measured pick
         (``config_sm107.sm107_tile_n_pick``: 64 for a bias TOGETHER WITH a kv_mask, for a bias at one or two 128-wide kv tiles and for the
@@ -3127,12 +3155,16 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 ),
                 "Rubin half PackGQA at D256 is wired on the decode tile (a decode-shaped dense graph: S_q x G packed rows within its routed envelope) and on the paged half THD prefill (CGA2, unsplit) only; the dense d256 prefill kernel runs unpacked",
             )
+            _width = self._standalone_cga(int(s_qo))
             self._value_error_if(
                 not pack_gqa_supported(
                     int(h_qo),
                     int(h_kv),
                     partial=_partial,
-                    requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", True),
+                    # The SM100 / SM103 half D128 decode tile (dense, cga1) packs the whole group whatever its divisibility.
+                    requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", True)
+                    and not (self._device_cc != (10, 7) and not self._fp8 and not self.thd and self.flavor == _SM100_DECODE_FLAVOR and _width == 1)
+                    or self._decode_tile_pack_g_divisor(_width),
                 )
                 and not (self._device_cc == (10, 7) and self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))),
                 f"PackGQA requires h_q/h_kv to {'share a factor with' if _partial else 'divide'} the kernel tile_m; got h_q/h_kv = {int(h_qo)}/{int(h_kv)}",
@@ -4543,8 +4575,6 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             if decode_q_tile:
                 params = replace(params, decode_q_tile=decode_q_tile)
         elif self.flavor == (128, 128) and not self._fp8 and self._device_cc != (10, 7) and self.cga is None:
-            from cudnn.sdpa.fwd.heuristics import select_d128_auto_cga
-
             # The standalone tier's default width is the graph heuristics' own
             # (select_d128_auto_cga): cga1 -- the DECODE tile, which
             # _load_sm100_kernel_module selects for TILE_CGA_M=1 -- when one
@@ -4557,17 +4587,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # cc 10.7 keeps cga2 as the STANDALONE default width on this flavor (the graph heuristics, which always pass
             # an explicit cga, pick the shared decode tile there -- issue #1472); an explicit cga=1 is honoured through
             # supported_cgas_for.
-            params = replace(
-                params,
-                cta_mma=select_d128_auto_cga(
-                    s_q=self.s_q_max,
-                    # The kernel's PACK_G: the whole group when it divides the tile,
-                    # its largest divisor that does (partial PackGQA), 1 unpacked.
-                    pack_g=pack_gqa_group_size(int(params.qh_per_kh), CfgD128.TILE_M, partial=True) if self.pack_gqa else 1,
-                    thd=self.thd,
-                    thd_decode_leg=self.thd_decode_leg,
-                ),
-            )
+            params = replace(params, cta_mma=self._standalone_cga(self.s_q_max))
         if self._device_cc != (10, 7) and self.flavor == (512, 512) and self._fp8 and not self._pertensor:
             from cudnn.sdpa.fwd.heuristics import select_d512_auto_knobs
 
@@ -4578,6 +4598,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 cta_mma=auto_cga if self.cga is None else params.cta_mma,
             )
             params = canonicalize_d512_mxfp8_lowering(params, s_q=self.s_q_max, s_kv=self.s_k_max)
+        # Read at the resolved width: an omitted cga can resolve to the decode tile above. cc 10.7 reaches this tile through the
+        # shared single-Q owner and an explicit cga1, both qualified on the divisor form only.
+        rubin_divisor = self._device_cc == (10, 7) and bool(params.pack_gqa) and 128 % int(params.qh_per_kh) != 0
+        params = replace(params, pack_g_divisor=rubin_divisor or self._decode_tile_pack_g_divisor(params.cta_mma))
         selected = getattr(self, "_selected_kernel", None)
         if selected is not None:
             # A replayed engine record already names its pipeline. Keep the

@@ -75,6 +75,7 @@ from .moe_kernel_helpers import (
 )
 from .moe_utils import ceil_div
 from cudnn.frost.tile_dsl.consume import ReleaseZero, consume_then_arrive_on_peer
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from .moe_persistent_scheduler import (
     atomic_add_i32,
     MoEWorkTileInfo,
@@ -560,9 +561,9 @@ class MoEStreamingInputBlockSignalTileScheduler:
             for m_tile_offset in cutlass.range_constexpr(EXPERT_BATCH_MAX_M_TILES):
                 if m_tile_offset < lane_m_tiles:
                     self._set_expert_consecutive_m_batch_record(first_m_tile_order + m_tile_offset, (batch_claim_idx, first_m_tile, lane_m_tiles))
-        # A 32-thread named barrier (bar.sync, a synchronizing operation of the PTX memory model, unlike bar.warp.sync)
+        # A 32-thread named barrier (barrier.sync, a synchronizing operation of the PTX memory model, unlike bar.warp.sync)
         # orders every lane's stores above before the elected lane's release below.
-        cute.arch.barrier(barrier_id=OPENER_PUBLISH_BARRIER_ID, number_of_threads=cute.arch.WARP_SIZE)
+        named_barrier_sync_unaligned(OPENER_PUBLISH_BARRIER_ID, cute.arch.WARP_SIZE)
         with cute.arch.elect_one():
             # Published LAST, and that order is load-bearing: the release is what hands the
             # records to the claimers and ``expert_assigned_m_tiles[]`` to the next opener.
