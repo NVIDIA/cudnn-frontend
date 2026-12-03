@@ -9,9 +9,36 @@ import torch
 
 from determinism_utils import assert_bitwise, assert_golden, assert_replays
 from .matmul import native_matmul
-from .quantized_matmul import FORMATS, TENSOR_SCALE, build_quantized, make_case
+from .quantized_matmul import FORMATS, TENSOR_SCALE, build_quantized, make_case, quantized_graph
 
 pytestmark = pytest.mark.L0
+
+
+@pytest.mark.parametrize("m", [8, 300])
+def test_mixed_weight_aligned_views_preserve_output_bits(gemm_device, m):
+    import cudnn
+
+    case = make_case("mxfp8_mxfp4", gemm_device, m=m, n=128, k=512)
+    inputs = case.inputs()
+    out = torch.empty((m, 128), device=gemm_device, dtype=torch.bfloat16)
+    graph, bindings = quantized_graph(case, inputs, out)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    graph.build()
+    assert graph.selected_engine.name == "batch_invariant_gemm"
+    workspace = torch.empty(graph.get_workspace_size(), device=gemm_device, dtype=torch.uint8)
+    graph.execute(bindings, workspace)
+    expected = out.clone()
+    x, w = case.decoded()
+    torch.testing.assert_close(expected, ((x @ w.T) * case.alpha).to(out.dtype), rtol=0.008, atol=0.002)
+    weight_desc = next(t for t, value in bindings.items() if value is inputs[1])
+    storage = torch.empty(case.weight.numel() + 128, device=gemm_device, dtype=torch.uint8)
+    assert storage.data_ptr() % 32 == 0
+    offsets = (16, 32, 48, 64, 96) if torch.cuda.get_device_capability(gemm_device) == (10, 7) else (32, 64, 96)
+    for offset in offsets:
+        weight = storage[offset : offset + case.weight.numel()].view_as(case.weight)
+        weight.copy_(case.weight)
+        graph.execute({**bindings, weight_desc: weight.T}, workspace)
+        assert_bitwise({"out": out}, {"out": expected}, f"weight byte offset {offset}")
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
