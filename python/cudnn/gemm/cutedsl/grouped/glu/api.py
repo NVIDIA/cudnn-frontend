@@ -290,7 +290,12 @@ class GroupedGemmGluSm100(APIBase):
             )
             self.backend = backend
             if backend is GroupedGemmBackend.BF16:
-                reject_streaming_options(_glu_streaming_options(kwargs), "by the BF16 GLU backend")
+                streaming_options = _glu_streaming_options(kwargs)
+                if self._ARCH == "sm90":
+                    # The SM90 kernel takes the input signal; compact SFA rows are block-scaled only.
+                    reject_streaming_options({"compact_sfa_sf_warp": True} if "compact_sfa_sf_warp" in streaming_options else {}, "on SM90")
+                else:
+                    reject_streaming_options(streaming_options, "by the BF16 GLU backend")
                 if kwargs["sample_scheduler_counter"] is not None:
                     raise ValueError("scheduler_counter_tensor requires the block-scaled backend")
                 self._value_error_if(
@@ -320,6 +325,7 @@ class GroupedGemmGluSm100(APIBase):
                     b_major=kwargs["b_major"],
                     use_dynamic_sched=kwargs["use_dynamic_sched"],
                     arch=self._ARCH,
+                    **streaming_options,
                 )
             elif self._ARCH == "sm90":
                 raise NotImplementedError("The SM90 grouped GEMM GLU supports BF16 operands only (no scale factors)")
@@ -1212,6 +1218,14 @@ def _glu_tensor_signature(tensor: Optional[torch.Tensor], *, dynamic_m: bool = F
     )
 
 
+def _glu_bf16_execute(api, framework: str, streaming_signal_workspace, **kwargs) -> None:
+    """The BF16 launch: on the caller's signal workspace with streaming_signal_capacity (SM90), else on per-call scratch."""
+    if streaming_signal_workspace is not None:
+        api.execute(_workspace=streaming_signal_workspace, **kwargs)
+    else:
+        execute_with_wrapper_workspace(api, framework, **kwargs)
+
+
 def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None) -> TupleDict:
     framework = detect_framework(call.a_tensor)
     a_shape = get_shape(call.a_tensor)
@@ -1260,6 +1274,7 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
         call.use_dynamic_sched,
         # The SM90 schedule is a function of the shapes and tile in this key plus the forced one.
         schedule_override(),
+        tuple(sorted(_glu_streaming_options(call).items())),
         workspace_bytes,
         ((get_device(call.a_tensor).type, get_device(call.a_tensor).index)),
         overlap_margin,
@@ -1299,6 +1314,7 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
             b_major=call.b_major,
             use_dynamic_sched=call.use_dynamic_sched,
             generate_c=call.generate_c,
+            **_glu_streaming_options(call),
         )
         if not api.check_support():
             raise RuntimeError("Unsupported BF16 configuration")
@@ -1308,9 +1324,10 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
     if memo_key is not None:
         _glu_wrapper_memo[memo_key] = (api, framework, valid_m, n_full, n_out, call.c_dtype, call.d_dtype)
 
-    execute_with_wrapper_workspace(
+    _glu_bf16_execute(
         api,
         framework,
+        call.streaming_signal_workspace,
         a_tensor=call.a_tensor,
         c_tensor=c_tensor,
         d_tensor=d_tensor,
@@ -1519,9 +1536,10 @@ def _grouped_gemm_glu_wrapper(
         canonical = len(get_shape(a_tensor)) == 2
         c_out = _glu_allocate_output(framework, *row_major_layout(valid_m, n_full, canonical), memo_c_dtype, a_tensor.device)
         d_out = _glu_allocate_output(framework, *row_major_layout(valid_m, n_out, canonical), memo_d_dtype, a_tensor.device)
-        execute_with_wrapper_workspace(
+        _glu_bf16_execute(
             api,
             framework,
+            streaming_signal_workspace,
             a_tensor=a_tensor,
             c_tensor=c_out,
             d_tensor=d_out,
@@ -1641,7 +1659,8 @@ def _grouped_gemm_glu_wrapper(
         backend is GroupedGemmBackend.BLOCK_SCALED and b_tensor is not None and use_dynamic_sched,
     )
     if backend is GroupedGemmBackend.BF16:
-        reject_streaming_options(streaming_options, "by the BF16 GLU backend")
+        if op_class._ARCH != "sm90":  # the SM90 BF16 kernel takes the input signal (section 4d of the contract)
+            reject_streaming_options(streaming_options, "by the BF16 GLU backend")
         return _grouped_gemm_glu_bf16_call(call, memo_key)
     if framework == "jax":
         raise ValueError(_JAX_BLOCK_SCALED_ERROR)
@@ -1800,6 +1819,11 @@ def grouped_gemm_glu_forward(
     - SM90 GPUs run the Hopper (WGMMA) BF16 kernel with the dynamic scheduler; ``mma_tiler_mn=None`` lets it pick the
       tile with its warp-group schedule. Arguments it does not implement raise ``ValueError`` naming the parameter.
 
+    The streaming input keywords are those of ``grouped_gemm_glu_wrapper_sm100`` (docs/operations/moe/
+    streaming_signal_contract.md, sections 4c and 4d), with the same caller-owned ``streaming_signal_workspace``. On SM90
+    the BF16 kernel takes ``streaming_signal_capacity``, ``device_layout``, ``use_pdl`` and
+    ``launch_pdl_dependents_at_entry`` (CTA tile M 128, cluster (2, 1)); ``compact_sfa_sf_warp`` raises ``ValueError``.
+
     Args:
         a_tensor: CUDA torch tensor, ``(M, K)`` activations with 256-row padded expert segments.
         padded_offsets: int32 or int64 ``(experts,)`` cumulative padded row ends.
@@ -1868,9 +1892,8 @@ def _check_sm90_glu_arguments(args: dict) -> None:
         raise ValueError("use_single_group_runtime_offsets=True is not supported on SM90")
     if args["scheduler_counter_tensor"] is not None:
         raise ValueError("scheduler_counter_tensor is not supported on SM90, whose kernel keeps its own tile counter")
-    for name in ("streaming_signal_capacity", "streaming_signal_workspace", "device_layout", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp"):
-        if args[name] not in (None, False):
-            raise ValueError(f"{name} is not supported on SM90")
+    if args["compact_sfa_sf_warp"]:
+        raise ValueError("compact_sfa_sf_warp (compact block-scaled SFA rows) is not supported on SM90, which runs BF16 operands only")
 
 
 grouped_gemm_glu_wrapper_sm100.supports_glu_layouts = GLU_LAYOUTS

@@ -19,7 +19,8 @@ Kernels:
 - dGLU backward on SM100, input direction (section 4a): `MoEGroupedGemmDgluDbiasBf16Kernel` (BF16) and
   `BlockScaledMoEGroupedGemmDgluDbiasKernel` (MXFP8).
 - BF16 on SM90 (Hopper), input direction (section 4d): `MoEGroupedGemmBf16KernelSm90` (`unfused/`),
-  `MoEGroupedGemmGluBf16KernelSm90` (`glu/`) and `MoEGroupedGemmDgluBf16KernelSm90` (`dglu/`).
+  `MoEGroupedGemmGluBf16KernelSm90` (`glu/`) and `MoEGroupedGemmDgluBf16KernelSm90` (`dglu/`), through
+  `cudnn.ops.grouped_gemm_forward`, `cudnn.ops.grouped_gemm_glu_forward` and `cudnn.ops.grouped_gemm_dglu_backward`.
 
 The GLU-forward, dGLU-backward and quant-forward wrappers (`grouped_gemm_glu_wrapper_sm100`,
 `grouped_gemm_dglu_wrapper_sm100`, `grouped_gemm_quant_wrapper_sm100`) take the SM100 options as keyword arguments
@@ -313,15 +314,40 @@ out = grouped_gemm_glu_wrapper_sm100(
 ### 4d. SM90 (Hopper) BF16 kernels, input direction
 
 The SM90 plain, GLU and dGLU kernels take the input direction with sections 1 and 2 unchanged (the dGLU without
-`device_layout`, as on SM100):
+`device_layout`, as on SM100). They are reached through the `cudnn.ops` functions that run them on SM90, which take the
+keywords, the caller-owned workspace and its checks of section 4c:
+
+| Function (SM90 kernel) | Keywords (defaults) |
+|---|---|
+| `cudnn.ops.grouped_gemm_forward` (`MoEGroupedGemmBf16KernelSm90`) | `streaming_signal_capacity=None`, `streaming_signal_workspace=None`, `device_layout=False`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False` |
+| `cudnn.ops.grouped_gemm_glu_forward` (`MoEGroupedGemmGluBf16KernelSm90`) | Those of `grouped_gemm_glu_wrapper_sm100`; `compact_sfa_sf_warp=True` raises `ValueError` |
+| `cudnn.ops.grouped_gemm_dglu_backward` (`MoEGroupedGemmDgluBf16KernelSm90`) | Those of `grouped_gemm_dglu_wrapper_sm100`; `compact_sfa_sf_warp=True` raises `ValueError` |
 
 | Item | Contract |
 |---|---|
 | options | `streaming_signal_capacity`, `use_pdl` and `launch_pdl_dependents_at_entry`; the plain and GLU kernels also `device_layout`. |
-| M tile t | A rows `[256 t, 256 (t + 1))`: the two CTA tiles (M 128) of a (2, 1) cluster, which multicasts B. |
+| workspace | As in section 4c: caller-owned, `total_bytes` of the kernel-free `streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)` (the SM90 kernels have no descriptor bytes, so the claim counter is at byte 0), reset by the caller before every call; a missing, short or stray workspace raises `ValueError` before any launch. |
+| M tile t | A rows `[256 t, 256 (t + 1))`: the two CTA tiles (M 128) of a (2, 1) cluster, which multicasts B. CTA tile M 128 and cluster (2, 1) are required; other tiles and clusters raise `ValueError`. |
 | schedules | Cooperative (both MMA warp groups on one tile) and pingpong (128x192 tile, each warp group on alternate tiles of the scheduler's sequence) for the plain and GLU kernels; the dGLU is cooperative. |
 | GEMM | The scheduler warp's claim acquires `signal[t]`; the TMA warp issues `fence.proxy.async.global` before each tile's loads. Every CTA passes a cluster barrier before it exits. |
-| other | Dense weights, `padded_offsets` in global memory, `use_dynamic_sched=True`. |
+| `use_pdl` | Only with `streaming_signal_capacity`: without it the claim counter reset is the launch right before the GEMM (`ValueError`, section 5). The dGLU then accumulates dprob with atomics (`deterministic=True` with a `dprob_tensor` is rejected), as in section 4c. |
+| SM100 | `grouped_gemm_forward` runs `grouped_gemm_wrapper_sm100`, which takes none of these keywords: on SM100-class GPUs each raises `ValueError`. The GLU and dGLU functions pass them to their SM100 wrappers unchanged. |
+| other | Dense weights, `padded_offsets` in global memory, `use_dynamic_sched=True` (the SM90 default). |
+
+```python
+import cudnn
+from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import reset_streaming_signal_workspace, streaming_signal_workspace_offsets
+
+capacity = a.shape[0] // 256
+offsets = streaming_signal_workspace_offsets(streaming_signal_capacity=capacity, num_experts=E)
+workspace = torch.empty(offsets["total_bytes"], dtype=torch.uint8, device=a.device)
+reset_streaming_signal_workspace(workspace, streaming_signal_capacity=capacity, num_experts=E)  # before every call
+# ... enqueue the producer (it writes A and signal[t] = t), then the GEMM:
+out = cudnn.ops.grouped_gemm_glu_forward(
+    a, None, padded_offsets, alpha, b_tensor=b, prob_tensor=prob, generate_c=True,
+    streaming_signal_capacity=capacity, streaming_signal_workspace=workspace,
+)
+```
 
 ## 5. Programmatic dependent launch (PDL) options
 
@@ -364,8 +390,9 @@ __global__ void consume_chunks(const int* signal, const T* d, int chunk_count) {
 
 ### Single-GPU self-test
 
-Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py` (BF16 kernels) and
-`test_grouped_gemm_blockscaled_streaming_signal.py` (the block-scaled and dGLU GEMMs, through the wrappers of section 4c):
+Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py` (BF16 kernels),
+`test_grouped_gemm_blockscaled_streaming_signal.py` (the block-scaled and dGLU GEMMs, through the wrappers of section 4c)
+and `test_grouped_gemm_sm90_streaming_signal.py` (the SM90 kernels, through the `cudnn.ops` functions of section 4d):
 
 - **Same bits:** compare against the stock dynamic scheduler, bit for bit. Call `reset_streaming_signal_workspace(...,
   all_complete=True)` so every M tile is ready, and compare `C` and `D` with a launch built with `use_dynamic_sched=True`
@@ -393,8 +420,8 @@ Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py` (B
 - Covered today: the BF16 plain and GLU grouped GEMM forward kernels (sections 1-3); on SM100 the input direction on the
   block-scaled GLU forward kernel and the BF16 and MXFP8 dGLU kernels (section 4a), and `N_CHUNK` on the block-scaled
   quant forward kernel with BF16 D (section 4b), and both through the GLU, dGLU and quant wrappers (section 4c); on SM90
-  the input direction on the BF16 plain, GLU and dGLU kernels (section 4d). The Rubin (SM107) kernels and other recipes are
-  not wired up yet.
+  the input direction on the BF16 plain, GLU and dGLU kernels, through the `cudnn.ops` grouped GEMM functions (section
+  4d). The Rubin (SM107) kernels and other recipes are not wired up yet.
 
 ## Acknowledgements
 

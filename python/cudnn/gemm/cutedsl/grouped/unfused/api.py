@@ -34,8 +34,9 @@ from cudnn.tensor_adapter import (
 
 from ._bf16_api import GroupedGemmBf16API, _validate_pointer_tensor
 from .moe_grouped_gemm_sm90 import schedule_override
-from ..backend_utils import LAUNCHER_ENV, execute_with_wrapper_workspace, row_major_layout
+from ..backend_utils import LAUNCHER_ENV, execute_with_wrapper_workspace, reject_streaming_options, row_major_layout, streaming_kernel_options
 from ..canonical import b_nkl, check_canonical_contiguous
+from ..moe_kernel_helpers import check_streaming_signal_workspace
 from ..moe_utils import MoEWeightMode
 
 __all__ = ["GroupedGemmBf16API"]
@@ -155,10 +156,28 @@ class GroupedGemmSm100(APIBase):
 class _GroupedGemmSm90(GroupedGemmSm100):
     """:class:`GroupedGemmSm100` on SM90 (Hopper): the same arguments and lifecycle, running the SM90 kernel.
 
-    Private: ``grouped_gemm_forward`` is the public entry point on SM90.
+    Private: ``grouped_gemm_forward`` is the public entry point on SM90. Also takes the SM90 kernel's streaming input
+    options (docs/operations/moe/streaming_signal_contract.md, section 4d).
     """
 
     _ARCH = "sm90"
+
+    def __init__(
+        self,
+        *args,
+        streaming_signal_capacity: Optional[int] = None,
+        device_layout: bool = False,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
+        **kwargs,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._pending_init_kwargs.update(
+            streaming_signal_capacity=streaming_signal_capacity,
+            device_layout=device_layout,
+            use_pdl=use_pdl,
+            launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+        )
 
 
 _cache_of_GroupedGemmSm100Objects: dict[tuple, GroupedGemmSm100] = {}
@@ -339,6 +358,14 @@ def _normalize_call(
     return is_dense, tensor_m, n, experts
 
 
+def _execute(op, framework: str, streaming_signal_workspace, **kwargs) -> None:
+    """``op.execute(**kwargs)`` on the caller's streaming signal workspace, or on per-call wrapper scratch without one."""
+    if streaming_signal_workspace is not None:
+        op.execute(_workspace=streaming_signal_workspace, **kwargs)
+    else:
+        execute_with_wrapper_workspace(op, framework, **kwargs)
+
+
 def _grouped_gemm_wrapper(
     op_class: type,
     a_tensor: torch.Tensor,
@@ -364,7 +391,21 @@ def _grouped_gemm_wrapper(
     generate_c: bool = False,
     use_dynamic_sched: bool = False,
     current_stream: Optional[cuda.CUstream] = None,
+    streaming_signal_capacity: Optional[int] = None,
+    streaming_signal_workspace: Optional[torch.Tensor] = None,
+    device_layout: bool = False,
+    use_pdl: bool = False,
+    launch_pdl_dependents_at_entry: bool = False,
 ) -> TupleDict:
+    check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
+    streaming_options = streaming_kernel_options(
+        streaming_signal_capacity=streaming_signal_capacity,
+        device_layout=device_layout,
+        use_pdl=use_pdl,
+        launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+    )
+    if op_class._ARCH != "sm90":
+        reject_streaming_options(streaming_options, "by grouped_gemm_wrapper_sm100")
     # Hot-loop memo. Everything between here and op.execute() is derivation -- resolving
     # dtypes, deriving (m, n, experts), and rebuilding the op cache key -- and it is a
     # pure function of the operands' metadata plus the scalar config, both of which are
@@ -399,15 +440,18 @@ def _grouped_gemm_wrapper(
         use_dynamic_sched,
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         schedule_override(),
+        tuple(sorted(streaming_options.items())),
+        streaming_signal_workspace is not None,
     )
     memo = _wrapper_memo.get(_memo_key)
     if memo is not None:
         op, framework, expected_shape, expected_stride, memo_c_dtype, memo_d_dtype, is_dense = memo
         internal_c = c_tensor if c_tensor is not None else _allocate_output(framework, expected_shape, expected_stride, memo_c_dtype, a_tensor.device)
         d_out = d_tensor if d_tensor is not None else _allocate_output(framework, expected_shape, expected_stride, memo_d_dtype, a_tensor.device)
-        execute_with_wrapper_workspace(
+        _execute(
             op,
             framework,
+            streaming_signal_workspace,
             a_tensor=a_tensor,
             c_tensor=internal_c,
             d_tensor=d_out,
@@ -515,6 +559,7 @@ def _grouped_gemm_wrapper(
         workspace_signature,
         # The SM90 schedule is a function of the shapes and tile above plus the forced one.
         schedule_override(),
+        tuple(sorted(streaming_options.items())),
     )
 
     op = _cache_of_GroupedGemmSm100Objects.get(cache_key)
@@ -539,6 +584,7 @@ def _grouped_gemm_wrapper(
             generate_c=generate_c,
             b_major=b_major,
             use_dynamic_sched=use_dynamic_sched,
+            **streaming_options,
         )
         assert op.check_support(), "Unsupported configuration"
         op.compile()
@@ -546,9 +592,10 @@ def _grouped_gemm_wrapper(
 
     _wrapper_memo[_memo_key] = (op, framework, expected_shape, expected_stride, c_dtype, d_dtype, is_dense)
 
-    execute_with_wrapper_workspace(
+    _execute(
         op,
         framework,
+        streaming_signal_workspace,
         a_tensor=a_tensor,
         c_tensor=internal_c,
         d_tensor=d_tensor,
@@ -620,6 +667,11 @@ def grouped_gemm_forward(
     generate_c: bool = False,
     use_dynamic_sched: Optional[bool] = None,
     current_stream: Optional[cuda.CUstream] = None,
+    streaming_signal_capacity: Optional[int] = None,
+    streaming_signal_workspace: Optional[torch.Tensor] = None,
+    device_layout: bool = False,
+    use_pdl: bool = False,
+    launch_pdl_dependents_at_entry: bool = False,
 ) -> TupleDict:
     """BF16 MoE grouped GEMM: per expert ``C = alpha * A @ B`` and ``D = prob * C``, on SM90 or SM100+.
 
@@ -632,11 +684,24 @@ def grouped_gemm_forward(
       ``"k"`` for the forward GEMM, ``"n"`` for the input gradient), BF16 or FP16 C/D, tiles with M in ``{64, 128}``,
       and no ``b_ptrs``, ``bias_tensor``, ``vector_f32=True`` or ``use_dynamic_sched=False``; those raise ``ValueError``.
 
+    Streaming input (SM90 only; see docs/operations/moe/streaming_signal_contract.md, sections 4c and 4d): with
+    ``streaming_signal_capacity`` a concurrent producer releases A one 256-row M tile at a time through ``signal[]`` in
+    ``streaming_signal_workspace``, a caller-owned CUDA uint8 buffer of
+    ``streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)["total_bytes"]`` bytes that the
+    caller resets before every call (``reset_streaming_signal_workspace``); the call never allocates or resets it. It
+    needs a CTA tile M of 128 and cluster (2, 1). ``device_layout`` lets the producer also write ``padded_offsets`` (the
+    view ``layout[1:]``). ``use_pdl`` launches the GEMM as the programmatic dependent of the kernel before it (only with
+    ``streaming_signal_capacity``: otherwise the claim counter reset is that kernel); ``launch_pdl_dependents_at_entry``
+    lets the GEMM's own dependent launch at entry. The defaults leave the call and its compiled kernel unchanged. On
+    SM100-class GPUs, where ``grouped_gemm_wrapper_sm100`` runs, these options raise ``ValueError``.
+
     Args:
         a_tensor: CUDA torch tensor, ``(M, K)`` BF16 activations with 256-row padded expert segments.
         padded_offsets: int32 or int64 ``(experts,)`` cumulative padded row ends.
         use_dynamic_sched: ``True`` for the dynamic (atomic-counter) scheduler, ``False`` for the static one, ``None``
             for the architecture's default (static on SM100+, dynamic on SM90).
+        streaming_signal_capacity: ``signal[]`` entries (one per 256-row M tile of A), or ``None`` for no producer.
+        streaming_signal_workspace: The caller-owned signal workspace; required exactly with ``streaming_signal_capacity``.
 
     Returns:
         TupleDict with ``d_tensor`` and ``c_tensor`` (``None`` unless ``generate_c``).
@@ -653,6 +718,9 @@ def grouped_gemm_forward(
     ordinal = a_tensor.device.index
     major, minor = device_info(ordinal).compute_capability
     if has_tcgen05(major):
+        for name in _STREAMING_ARGUMENTS:
+            if args.pop(name) not in (None, False):
+                raise ValueError(f"{name} is not supported by grouped_gemm_forward on SM100-class GPUs; it is an SM90 option")
         args["use_dynamic_sched"] = bool(use_dynamic_sched)
         return grouped_gemm_wrapper_sm100(**args)
     if has_wgmma(major):
@@ -660,6 +728,10 @@ def grouped_gemm_forward(
         args["use_dynamic_sched"] = True
         return _grouped_gemm_wrapper(_GroupedGemmSm90, **args)
     raise RuntimeError(f"grouped_gemm_forward requires an SM90 or SM100-class GPU; cuda:{ordinal} is SM{major}{minor}")
+
+
+#: The streaming input options ``grouped_gemm_forward`` passes to the SM90 kernel (appended to its signature).
+_STREAMING_ARGUMENTS = ("streaming_signal_capacity", "streaming_signal_workspace", "device_layout", "use_pdl", "launch_pdl_dependents_at_entry")
 
 
 def _check_sm90_arguments(b_ptrs, bias_tensor, c_dtype, d_dtype, vector_f32, use_dynamic_sched) -> None:

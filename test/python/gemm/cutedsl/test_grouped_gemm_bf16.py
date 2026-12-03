@@ -92,6 +92,36 @@ def test_grouped_gemm_forward_matches_sm100_wrapper(discrete, dynamic):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize(
+    "option, value",
+    [
+        ("streaming_signal_capacity", 4),
+        ("streaming_signal_workspace", "workspace"),
+        ("device_layout", True),
+        ("use_pdl", True),
+        ("launch_pdl_dependents_at_entry", True),
+    ],
+)
+def test_grouped_gemm_forward_rejects_sm90_streaming_options(option, value):
+    """The streaming input keywords of cudnn.ops.grouped_gemm_forward drive the SM90 kernel; on SM100, where the call
+    runs grouped_gemm_wrapper_sm100, each raises ValueError naming it."""
+    import cudnn
+
+    problem = make_grouped_gemm_bf16_problem(discrete=False)
+    if value == "workspace":
+        value = torch.zeros(1024, device="cuda", dtype=torch.uint8)
+    with pytest.raises(ValueError, match=option):
+        cudnn.ops.grouped_gemm_forward(
+            a_tensor=problem["a"],
+            padded_offsets=problem["offsets"],
+            alpha_tensor=problem["alpha"],
+            b_tensor=problem["b"],
+            prob_tensor=problem["prob"],
+            **{option: value},
+        )
+
+
+@pytest.mark.L0
 def test_grouped_gemm_bf16_wrapper_one_cta_cluster_dynamic_sched():
     """Dynamic scheduler with a one-CTA cluster: each CTA claims its own tiles from the counter.
 

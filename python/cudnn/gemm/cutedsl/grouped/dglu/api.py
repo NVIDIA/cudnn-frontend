@@ -1955,6 +1955,11 @@ def grouped_gemm_dglu_backward(
     the default and an SM100 tile, selects the SM90 default tile (128, 256), and arguments the SM90 kernel does not
     implement raise ``ValueError`` naming the parameter. Other GPUs raise ``RuntimeError``; a CPU tensor raises
     ``ValueError``. See docs/operations/gemm_fusions/grouped_gemm_dglu.md.
+
+    The streaming input keywords are those of :func:`grouped_gemm_dglu_wrapper_sm100`
+    (docs/operations/moe/streaming_signal_contract.md, sections 4c and 4d), with the same caller-owned
+    ``streaming_signal_workspace``. On SM90 the BF16 kernel takes ``streaming_signal_capacity``, ``use_pdl`` and
+    ``launch_pdl_dependents_at_entry`` (CTA tile M 128, cluster (2, 1)); ``compact_sfa_sf_warp`` raises ``ValueError``.
     """
     args = dict(locals())
     major, minor = _backward_capability(a_tensor)
@@ -2005,9 +2010,8 @@ def _check_sm90_dglu_arguments(args: dict) -> None:
         raise ValueError("vector_f32=True is not supported on SM90")
     if args["use_single_group_runtime_offsets"]:
         raise ValueError("use_single_group_runtime_offsets=True is not supported on SM90")
-    for name in ("streaming_signal_capacity", "streaming_signal_workspace", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp"):
-        if args[name] not in (None, False):
-            raise ValueError(f"{name} is not supported on SM90")
+    if args["compact_sfa_sf_warp"]:
+        raise ValueError("compact_sfa_sf_warp (compact block-scaled SFA rows) is not supported on SM90, which runs BF16 operands only")
 
 
 grouped_gemm_dglu_backward.supports_canonical_layouts = True

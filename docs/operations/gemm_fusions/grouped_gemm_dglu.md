@@ -261,6 +261,19 @@ parameter:
   BF16 operands only for `gate_then_up` (`supports_gate_then_up_precisions` on
   the function lists the SM100 precisions).
 
+### Streaming input on SM90
+
+`cudnn.ops.grouped_gemm_dglu_backward` also runs the SM90 kernel as the consumer of a concurrent producer
+that writes dY (`a_tensor`) one 256-row M tile at a time (for example an expert-parallel dispatch).
+On SM90 it takes `streaming_signal_capacity`, `use_pdl` and
+`launch_pdl_dependents_at_entry`; `compact_sfa_sf_warp=True` raises `ValueError`. With `use_pdl`,
+`deterministic=True` with a `dprob_tensor` raises `ValueError` and dprob is atomic, as on SM100.
+It takes them with the caller-owned `streaming_signal_workspace`
+(`streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)["total_bytes"]`
+bytes, reset by the caller before every call), on a CTA tile with M 128 and a `(2, 1)`
+cluster; see [the streaming signal contract](../moe/streaming_signal_contract.md),
+section 4d. The defaults leave the call and its compiled kernel unchanged.
+
 ### gate_then_up on SM90
 
 With `glu_layout="gate_then_up"`, the saved C and D hold the gate branch in

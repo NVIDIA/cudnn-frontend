@@ -3,20 +3,25 @@
 
 """Shared by the streaming signal tests of the SM90 BF16 grouped GEMM kernels: the plain and GLU forward kernels
 (cooperative 128x256 and pingpong 128x192) and the dGLU (cooperative 128x256), all at cluster (2, 1), so one ``signal[]``
-entry is a 256-row M tile.  Kernel construction, problems, buffers, launch arguments and one compile cache per pytest
-process.
+entry is a 256-row M tile.  Every GEMM is called through its public ``cudnn.ops`` function
+(``grouped_gemm_forward``, ``grouped_gemm_glu_forward``, ``grouped_gemm_dglu_backward``) with the streaming keywords.
 
 - "plain": A [rows, K] x B [E, N, K] -> C, D = prob * C.
 - "glu": the same with a fused SwiGLU, N = 2 * FFN interleaved gate / up columns, D [rows, FFN].
-- "dglu": dY [rows, K] x W2 [E, FFN, K] with the saved C [rows, 2 FFN] -> D [rows, 2 FFN] and dprob, one slot per
-  (row, N tile) (``deterministic=True``), so every output is independent of the tile order.
+- "dglu": dY [rows, K] x W2 [E, FFN, K] with the saved C [rows, 2 FFN] -> D [rows, 2 FFN] and dprob [rows]
+  (``deterministic=True``: reduced from one slot per (row, N tile), so it is independent of the tile order; with
+  ``use_pdl``, which rejects deterministic dprob, accumulated atomically).
+
+The signal workspace is caller-owned: sized by ``streaming_signal_workspace_offsets`` and reset by
+``reset_streaming_signal_workspace``, both kernel-free.
 """
 
 import pytest
 import torch
 
-from gemm.cutedsl._streaming_signal import BIG_EXPERT, MANY_EXPERTS_64, ROWS_ALIGNMENT, as_mkl, frozen, spin_before_pdl_launch
+from gemm.cutedsl._streaming_signal import BIG_EXPERT, MANY_EXPERTS_64, ROWS_ALIGNMENT
 from gemm.cutedsl._streaming_signal import make_problem as make_base_problem
+from gemm.cutedsl._streaming_signal_blockscaled import ATOMIC_DPROB_TOLERANCE, cluster_cap, cu_stream, raw
 
 HIDDEN = 512
 FFN = 512
@@ -71,8 +76,7 @@ def kernel_class(kind):
 
 
 def make_kernel(kind, experts, schedule="cooperative", **options):
-    """The stock dynamic-scheduler kernel, or with ``streaming_signal_capacity`` (and the other options) the signal
-    consumer; cluster (2, 1)."""
+    """A kernel object (constructor checks only; the GEMMs run through ``Gemm``), cluster (2, 1)."""
     import cutlass
     from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
 
@@ -89,15 +93,11 @@ def make_kernel(kind, experts, schedule="cooperative", **options):
     )
     if kind == "dglu":
         assert not pingpong, "the SM90 dGLU has the cooperative schedule only"
-        kernel = kernel_class(kind)(**common, act_func="dswiglu", deterministic=True, **options)
-    elif kind == "glu":
-        kernel = kernel_class(kind)(**common, generate_c=True, enable_bias=False, act_func="swiglu", pingpong=pingpong, **options)
-    else:
-        kernel = kernel_class(kind)(**common, generate_c=True, enable_bias=False, pingpong=pingpong, **options)
-    # Every constructor argument, so a compile is reused only for an identically built kernel.
-    kernel.test_kind = kind
-    kernel.test_compile_key = (kind, schedule, frozen({**common, **options}))
-    return kernel
+        return kernel_class(kind)(**{**common, "act_func": "dswiglu", "deterministic": True, **options})
+    extra = dict(generate_c=True, enable_bias=False, pingpong=pingpong)
+    if kind == "glu":
+        extra["act_func"] = "swiglu"
+    return kernel_class(kind)(**{**common, **extra, **options})
 
 
 def signal_options(kind, capacity, variant):
@@ -137,117 +137,124 @@ def valid_rows(problem):
     return int(problem["offsets"][-1].item())
 
 
-def dprob_slots():
-    """The dGLU's dprob slots per row: one per 256-column N tile of FFN."""
-    return -(-FFN // SCHEDULES["cooperative"][0][1])
+class Gemm:
+    """One ``cudnn.ops`` call configuration of ``kind`` and ``schedule``.  ``options`` are the streaming keywords (and any
+    other keyword of the function: the rejection tests; they override the defaults); ``clusters`` caps the persistent
+    grid; ``deterministic`` (the dGLU) defaults to True, and to False with ``use_pdl``, whose dprob is then accumulated
+    atomically into the caller's zeroed buffer."""
 
+    def __init__(self, kind, experts, schedule="cooperative", clusters=None, **options):
+        self.kind, self.experts, self.schedule, self.clusters = kind, experts, schedule, clusters
+        self.use_pdl = bool(options.get("use_pdl"))
+        if kind == "dglu":
+            options.setdefault("deterministic", not self.use_pdl)
+            self.deterministic = options["deterministic"]
+        else:
+            self.deterministic = True
+        self.options = options
+        self.capacity = options.get("streaming_signal_capacity")
+        self.device_layout = bool(options.get("device_layout"))
 
-def new_buffers(kernel, problem):
-    """The kernel's outputs, poisoned (NaN; dprob slots 0, as the kernel adds into them), and a zeroed workspace."""
-    rows, kind = problem["rows"], problem["kind"]
-    workspace = torch.zeros(max(kernel.get_workspace_bytes(), 1), device="cuda", dtype=torch.uint8)
-    if kind == "dglu":
-        d = torch.full((rows, 2 * FFN), float("nan"), device="cuda", dtype=torch.bfloat16)
-        dprob = torch.zeros((rows, dprob_slots(), 1), device="cuda", dtype=torch.float32)
-        return {"d": d, "dprob": dprob, "workspace": workspace}
-    n = problem["n"]
-    c = torch.full((rows, n), float("nan"), device="cuda", dtype=torch.bfloat16)
-    d = torch.full((rows, n // 2 if kind == "glu" else n), float("nan"), device="cuda", dtype=torch.bfloat16)
-    return {"c": c, "d": d, "workspace": workspace}
+    @property
+    def signal(self):
+        return self.capacity is not None
 
+    def offsets(self):
+        """The kernel-free byte map of this configuration's signal workspace."""
+        from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import streaming_signal_workspace_offsets
 
-def outputs(problem, buffers):
-    """Every output over the experts' rows (rows past the last expert are not written)."""
-    rows = valid_rows(problem)
-    names = ("d", "dprob") if problem["kind"] == "dglu" else ("c", "d")
-    return {name: buffers[name][:rows] for name in names}
+        return streaming_signal_workspace_offsets(streaming_signal_capacity=self.capacity, num_experts=self.experts)
 
+    def new_workspace(self):
+        """A zeroed caller-owned signal workspace, or None without the input signal."""
+        return torch.zeros(self.offsets()["total_bytes"], device="cuda", dtype=torch.uint8) if self.signal else None
 
-def kernel_args(problem, buffers):
-    """The kernel's arguments; index 5 (the B major mode) is a compile-time constant, not passed at launch."""
-    import cutlass
-    from cutlass.cute.nvgpu import OperandMajorMode
-    from cutlass.cute.runtime import from_dlpack
+    def reset(self, workspace, all_complete=False):
+        """The input signal's reset: claim counter and scheduler state 0, every M tile not ready (or ready)."""
+        from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import reset_streaming_signal_workspace
 
-    def tensor(x):
-        return from_dlpack(x, assumed_align=16)
+        reset_streaming_signal_workspace(workspace, all_complete=all_complete, streaming_signal_capacity=self.capacity, num_experts=self.experts)
 
-    n, k = problem["n"], problem["k"]
-    head = [
-        tensor(as_mkl(problem["a"])),
-        tensor(problem["b"].permute(1, 2, 0)),
-        cutlass.Int32(n),
-        cutlass.Int32(k),
-        cutlass.Int64(k),
-        OperandMajorMode.K,
-        from_dlpack(buffers["workspace"], assumed_align=128).iterator,
-    ]
-    offsets = from_dlpack(problem["offsets"], assumed_align=4)
-    if problem["kind"] == "dglu":
-        tail = [tensor(as_mkl(problem["c"])), tensor(as_mkl(buffers["d"])), offsets, tensor(problem["alpha"]), tensor(problem["beta"])]
-        return head + tail + [tensor(problem["prob"]), from_dlpack(buffers["dprob"], assumed_align=4), cutlass.Float32(0.0), None]
-    tail = [tensor(as_mkl(buffers["c"])), tensor(as_mkl(buffers["d"])), offsets, tensor(problem["alpha"])]
-    prob = tensor(problem["prob"])
-    return head + tail + ([prob, None] if problem["kind"] == "glu" else [None, prob])
-
-
-def launch_args(args):
-    return [x for i, x in enumerate(args) if i != 5]
-
-
-# One compile per (kernel construction, argument layout, max_active_clusters) in this process.
-COMPILED = {}
-
-
-def compile_once(kernel, problem, buffers, max_active_clusters=None):
-    import cuda.bindings.driver as cuda
-    import cutlass.cute as cute
-    from cutlass.utils import HardwareInfo
-
-    if max_active_clusters is None:
-        max_active_clusters = HardwareInfo().get_max_active_clusters(2)
-    tensors = [problem["a"], problem["b"], problem["offsets"], problem["alpha"], problem["prob"]] + list(buffers.values())
-    tensors += [problem[name] for name in ("c", "beta") if problem["kind"] == "dglu"]
-    key = (kernel.test_compile_key, max_active_clusters, tuple((tuple(x.shape), tuple(x.stride()), str(x.dtype)) for x in tensors))
-    compiled = COMPILED.get(key)
-    if compiled is None:
-        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-        compiled = COMPILED[key] = cute.compile(kernel, *kernel_args(problem, buffers), max_active_clusters, stream)
-    return compiled
-
-
-class Launcher:
-    """One compile of ``kernel`` for a problem shape, launched any number of times on fresh poisoned buffers."""
-
-    def __init__(self, kernel, problem, max_active_clusters=None):
-        self.kernel = kernel
-        self._compiled = compile_once(kernel, problem, self.buffers(problem), max_active_clusters)
-
-    def buffers(self, problem):
-        return new_buffers(self.kernel, problem)
-
-    def launch(self, problem, buffers, stream=None):
-        """Enqueue the GEMM on ``stream`` (default: current) over ``buffers``."""
-        import cuda.bindings.driver as cuda
+    def call(self, problem, workspace=None, stream=None, c=None, d=None, dprob=None):
+        """One call on ``stream`` (default: current); returns the function's outputs.  ``c`` / ``d``: preallocated plain
+        GEMM outputs.  With ``use_pdl`` the GEMM is the programmatic dependent of the launch before it, which must not be
+        the workspace reset or a zero fill: a short spin kernel goes first, as the producer does in the contract's order
+        (reset, producer, GEMM)."""
+        import cudnn
+        from gemm.cutedsl.test_grouped_gemm_sm90 import override_schedule
 
         stream = stream or torch.cuda.current_stream()
-        spin_before_pdl_launch(self.kernel, stream)
-        self._compiled(*launch_args(kernel_args(problem, buffers)), cuda.CUstream(stream.cuda_stream))
+        kind = self.kind
+        kwargs = dict(
+            a_tensor=problem["a"],
+            padded_offsets=problem["layout"][1:] if self.device_layout else problem["offsets"],
+            alpha_tensor=problem["alpha"],
+            b_tensor=problem["b"],
+            prob_tensor=problem["prob"].view(-1),
+            mma_tiler_mn=SCHEDULES[self.schedule][0],
+            cluster_shape_mn=(2, 1),
+            current_stream=cu_stream(stream),
+        )
+        if kind == "plain":
+            function = cudnn.ops.grouped_gemm_forward
+            kwargs.update(c_dtype=torch.bfloat16, d_dtype=torch.bfloat16, generate_c=True, c_tensor=c, d_tensor=d)
+        elif kind == "glu":
+            function = cudnn.ops.grouped_gemm_glu_forward
+            kwargs.update(sfa_tensor=None, c_dtype=torch.bfloat16, d_dtype=torch.bfloat16, generate_c=True, act_func="swiglu")
+        else:
+            function = cudnn.ops.grouped_gemm_dglu_backward
+            kwargs.update(sfa_tensor=None, c_tensor=problem["c"], beta_tensor=problem["beta"], d_dtype=torch.bfloat16, act_func="dswiglu")
+        # The configuration's keywords last: they override the defaults above (the rejection tests).
+        kwargs = {**kwargs, **self.options}
+        if workspace is not None:
+            kwargs["streaming_signal_workspace"] = workspace
+        with torch.cuda.stream(stream), cluster_cap(self.clusters, 2), override_schedule(self.schedule):
+            if kind == "dglu" and "dprob_tensor" not in kwargs:
+                kwargs["dprob_tensor"] = torch.zeros(problem["rows"], device="cuda", dtype=torch.float32) if dprob is None else dprob
+            if self.use_pdl:
+                torch.cuda._sleep(1000)
+            return function(**kwargs)
+
+    def outputs(self, problem, result):
+        """The outputs by name, over the experts' rows (rows past the last expert are not written)."""
+        rows = valid_rows(problem)
+        if self.kind == "dglu":
+            named = {"d": result["d_row_tensor"], "dprob": result["dprob_tensor"].view(-1)}
+        else:
+            named = {"c": result["c_tensor"], "d": result["d_tensor"]}
+        return {name: value[:rows] for name, value in named.items()}
 
     def __call__(self, problem, prepare_workspace=None):
-        """Fresh buffers, ``prepare_workspace(workspace)``, one launch; returns the outputs over the experts' rows."""
-        buffers = self.buffers(problem)
+        """A fresh workspace, ``prepare_workspace(workspace)`` (for the input signal by default: every M tile ready), one
+        call; returns the outputs over the experts' rows."""
+        workspace = self.new_workspace()
+        if prepare_workspace is None and self.signal:
+            prepare_workspace = lambda ws: self.reset(ws, all_complete=True)  # noqa: E731
         if prepare_workspace is not None:
-            prepare_workspace(buffers["workspace"])
-        self.launch(problem, buffers)
-        return outputs(problem, buffers)
+            prepare_workspace(workspace)
+        return self.outputs(problem, self.call(problem, workspace))
 
 
-def signal_view(kernel, workspace):
-    """``signal[]`` inside the kernel's workspace."""
-    from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import streaming_signal_workspace_offsets
+def exact(gemm, outputs):
+    """The outputs compared byte for byte: all, except an atomically accumulated dprob."""
+    return {name: value for name, value in outputs.items() if gemm.deterministic or name != "dprob"}
 
-    offsets = streaming_signal_workspace_offsets(kernel)
+
+def assert_same_bytes(got, want, label="", gemm=None):
+    """Raw-byte equal outputs (``gemm`` given: its atomic dprob within ATOMIC_DPROB_TOLERANCE instead)."""
+    for name, expected in want.items():
+        actual = got[name]
+        assert actual.shape == expected.shape, f"{label} {name}: shape {tuple(actual.shape)} vs {tuple(expected.shape)}"
+        if gemm is not None and not gemm.deterministic and name == "dprob":
+            scale = expected.abs().max().item()
+            torch.testing.assert_close(actual, expected, atol=ATOMIC_DPROB_TOLERANCE * scale, rtol=ATOMIC_DPROB_TOLERANCE)
+            continue
+        assert torch.equal(raw(actual.contiguous()), raw(expected.contiguous())), f"{label} {name}: bytes differ"
+
+
+def signal_view(gemm, workspace):
+    """``signal[]`` (one int32 per 256-row M tile) as a view of ``workspace`` (kernel-free offsets)."""
+    offsets = gemm.offsets()
     word = offsets["signal"] // 4
     return workspace.view(torch.int32)[word : word + offsets["streaming_signal_capacity"]]
 
@@ -261,28 +268,27 @@ def release_order(order, capacity):
     return torch.randperm(capacity, generator=torch.Generator().manual_seed(capacity)).tolist()
 
 
-def run_with_producer(launcher, problem, final_a, orders, final_layout=None):
-    """Per release order: the GEMM starts while every signal[] entry reads not-ready and A holds NaN (and, with
+def run_with_producer(gemm, problem, final_a, orders, final_layout=None):
+    """Per release order: the GEMM is called while every signal[] entry reads not-ready and A holds NaN (and, with
     ``final_layout``, the layout reads -1); a producer on another stream (launched first, after a sleep) writes the
     layout, then A one M tile at a time in that order, each followed by its signal[] entry.  Reading any tile early
     carries NaN into the outputs.  Returns {order: outputs}."""
-    from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import reset_streaming_signal_workspace
-
-    kernel = launcher.kernel
-    # One launch with every M tile ready loads the module: under lazy loading a first launch waits for running work.
-    launcher(problem, lambda workspace: reset_streaming_signal_workspace(workspace, kernel, all_complete=True))
+    # One call with every M tile ready compiles and loads the module: under lazy loading a first launch waits for
+    # running work.
+    gemm(problem)
     torch.cuda.synchronize()
     gemm_stream, producer_stream = torch.cuda.Stream(), torch.cuda.Stream()
     results = {}
     for order in orders:
-        buffers = launcher.buffers(problem)
-        signal = signal_view(kernel, buffers["workspace"])
+        workspace = gemm.new_workspace()
+        signal = signal_view(gemm, workspace)
         problem["a"].fill_(float("nan"))
         if final_layout is not None:
             problem["layout"].fill_(-1)
         gemm_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(gemm_stream):
-            reset_streaming_signal_workspace(buffers["workspace"], kernel)
+            gemm.reset(workspace)
+            dprob = torch.zeros(problem["rows"], device="cuda", dtype=torch.float32) if gemm.kind == "dglu" else None
         producer_stream.wait_stream(gemm_stream)
         # Producer launches go before the GEMM's, so no host launch waits for the spinning GEMM.
         with torch.cuda.stream(producer_stream):
@@ -293,17 +299,10 @@ def run_with_producer(launcher, problem, final_a, orders, final_layout=None):
                 rows_of_tile = slice(tile * ROWS_ALIGNMENT, (tile + 1) * ROWS_ALIGNMENT)
                 problem["a"][rows_of_tile].copy_(final_a[rows_of_tile])
                 signal[tile].fill_(tile)
-        launcher.launch(problem, buffers, gemm_stream)
+        result = gemm.call(problem, workspace, gemm_stream, dprob=dprob)
         torch.cuda.synchronize()
-        results[order] = outputs(problem, buffers)
+        results[order] = {name: value.clone() for name, value in gemm.outputs(problem, result).items()}
     problem["a"].copy_(final_a)
     if final_layout is not None:
         problem["layout"].copy_(final_layout)
     return results
-
-
-def assert_same_bytes(got, want, label=""):
-    for name, expected in want.items():
-        actual = got[name]
-        assert actual.shape == expected.shape, f"{label} {name}: shape {tuple(actual.shape)} vs {tuple(expected.shape)}"
-        assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)), f"{label} {name}: bytes differ"

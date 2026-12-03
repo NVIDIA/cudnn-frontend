@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Bitwise determinism of the streaming input signal of the SM90 BF16 grouped GEMM kernels (plain and GLU forward,
-cooperative and pingpong; dGLU backward with ``deterministic=True``, cooperative).
+cooperative and pingpong; dGLU backward with ``deterministic=True``, cooperative), through
+``cudnn.ops.grouped_gemm_forward``, ``cudnn.ops.grouped_gemm_glu_forward`` and ``cudnn.ops.grouped_gemm_dglu_backward``.
 
 ``streaming_signal_capacity`` (with or without ``device_layout`` and PDL) changes which cluster runs
 a tile and when, never the tile math, so every output must be raw-byte equal across replays, producer release orders,
 neighboring experts and the stock dynamic scheduler.
 
-Directions: forward (plain, GLU) and backward (dGLU: D and the per-N-tile dprob slots).
+Directions: forward (plain, GLU) and backward (dGLU: D and dprob, reduced from the per-N-tile slots).  The dGLU with
+``use_pdl`` rejects deterministic dprob: its dprob is accumulated atomically, so it is left out of the byte comparison
+and checked against the stock dprob within ``ATOMIC_DPROB_TOLERANCE``.
 
 Every category (replay, release order, batch invariance) runs at L0 on each kernel and schedule at least once; L1 adds the
 remaining combinations.
@@ -19,9 +22,9 @@ import torch
 
 from determinism_utils import assert_bitwise, assert_replays, snapshot
 from gemm.cutedsl import _streaming_signal_sm90 as sig
-from gemm.cutedsl._streaming_signal import ROWS_ALIGNMENT, padded, signal_ready
+from gemm.cutedsl._streaming_signal import ROWS_ALIGNMENT, padded
 from gemm.cutedsl._streaming_signal_sm90 import require_sm90  # noqa: F401  (autouse fixture)
-from gemm.cutedsl._streaming_signal_sm90 import Launcher, capacity_of, levels, make_kernel, make_problem, signal_options
+from gemm.cutedsl._streaming_signal_sm90 import Gemm, assert_same_bytes, capacity_of, exact, levels, make_problem, signal_options
 
 REPLAYS = 3
 
@@ -50,11 +53,12 @@ def test_signal_replays_match_dynamic(kind, schedule, variant, routing):
     """Replays on fresh buffers beside concurrent work give the same bytes, which equal the stock dynamic scheduler's."""
     tokens = sig.ROUTINGS[routing]
     problem = make_problem(kind, tokens, seed=len(routing))
-    expected = snapshot(Launcher(make_kernel(kind, len(tokens), schedule), problem)(problem))
-    kernel = make_kernel(kind, len(tokens), schedule, **signal_options(kind, capacity_of(problem), variant))
-    launcher = Launcher(kernel, problem)
-    replayed = assert_replays(lambda: launcher(problem, signal_ready(kernel)), repeats=REPLAYS)
-    assert_bitwise(replayed, expected, "signal vs stock")
+    stock = Gemm(kind, len(tokens), schedule)(problem)
+    gemm = Gemm(kind, len(tokens), schedule, **signal_options(kind, capacity_of(problem), variant))
+    replayed = assert_replays(lambda: exact(gemm, gemm(problem)), repeats=REPLAYS)
+    assert_bitwise(replayed, snapshot(exact(gemm, stock)), "signal vs stock")
+    if not gemm.deterministic:
+        assert_same_bytes(gemm(problem), stock, "signal vs stock (atomic dprob)", gemm)
 
 
 ORDER_L0 = {("plain", "pingpong"), ("glu", "cooperative"), ("dglu", "cooperative")}
@@ -66,11 +70,10 @@ def test_producer_release_order_invariance(kind, schedule):
     tiles in order, in reverse and in a seeded random order.  Every order gives the stock scheduler's bytes."""
     tokens = sig.ROUTINGS["many_experts_64"]
     problem = make_problem(kind, tokens, seed=7)
-    expected = snapshot(Launcher(make_kernel(kind, len(tokens), schedule), problem)(problem))
-    kernel = make_kernel(kind, len(tokens), schedule, streaming_signal_capacity=capacity_of(problem))
+    expected = snapshot(Gemm(kind, len(tokens), schedule)(problem))
     # A few clusters only, so the producer kernels find free SMs while the GEMM waits.
-    launcher = Launcher(kernel, problem, max_active_clusters=4)
-    results = sig.run_with_producer(launcher, problem, problem["a"].clone(), ("in_order", "reverse", "random"))
+    gemm = Gemm(kind, len(tokens), schedule, clusters=4, streaming_signal_capacity=capacity_of(problem))
+    results = sig.run_with_producer(gemm, problem, problem["a"].clone(), ("in_order", "reverse", "random"))
     for order, got in results.items():
         assert_bitwise(snapshot(got), expected, f"{order} release vs stock")
 
@@ -152,12 +155,11 @@ def test_target_expert_batch_invariance(kind, schedule, mode):
     bank = expert_bank(kind)
     problems = {name: pack(kind, bank, packing) for name, packing in PACKINGS.items()}
     alone, alone_rows = problems["alone"]
-    stock = Launcher(make_kernel(kind, SLOTS, schedule), alone)(alone)
-    expected = snapshot({name: value[alone_rows[0]] for name, value in stock.items()})
-    kernel = make_kernel(kind, SLOTS, schedule, **signal_options(kind, BATCH_CAPACITY, mode))
-    launcher = Launcher(kernel, alone)
+    stock = Gemm(kind, SLOTS, schedule)(alone)
+    gemm = Gemm(kind, SLOTS, schedule, **signal_options(kind, BATCH_CAPACITY, mode))
+    expected = snapshot({name: value[alone_rows[0]] for name, value in exact(gemm, stock).items()})
     for name, (problem, target_rows) in problems.items():
-        out = launcher(problem, signal_ready(kernel))
+        out = gemm(problem)
         for copy, rows in enumerate(target_rows):
-            got = snapshot({key: value[rows] for key, value in out.items()})
+            got = snapshot({key: value[rows] for key, value in exact(gemm, out).items()})
             assert_bitwise(got, expected, f"target in {name} (copy {copy})")

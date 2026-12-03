@@ -1814,6 +1814,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py` | `grouped_gemm_dglu_wrapper_sm100`, BF16 kernel with `deterministic=True` | — | dprob and D_row: replay under concurrent work (both activations, dense/discrete, static/dynamic scheduler, ragged and empty experts), expert reorder, duplicate and neighbor isolation in both GLU orders; launch-stream ordering; D_row equal to the atomic path |
 | `gemm/cutedsl/test_grouped_gemm_streaming_signal_determinism.py` | `MoEGroupedGemmBf16Kernel`, `MoEGroupedGemmGluBiasBf16Kernel` with `streaming_signal_capacity` (host / device layout, PDL) or `streaming_output_notify=N_CHUNK` | BF16 C and D over the experts' rows | Unsupported (forward-only kernels) |
 | `gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` | Through the wrappers (SM100): `grouped_gemm_quant_wrapper_sm100`, MXFP8, with `streaming_output_notify=N_CHUNK`; `grouped_gemm_glu_wrapper_sm100`, MXFP8 SwiGLU, with `streaming_signal_capacity` (host / device layout, PDL trigger; stock or compact SFA); `grouped_gemm_dglu_wrapper_sm100`, BF16 and MXFP8 dSwiGLU (`deterministic=True`), with `streaming_signal_capacity` (PDL trigger; MXFP8: stock or compact SFA) | BF16 D (FC2); BF16 C and D (FC1) over the experts' rows | dGLU: D (BF16, or E4M3 with its row and column scales) and dprob over the experts' rows: replay, producer release order, batch invariance, claim-slot warm stress; with `use_pdl` dprob is atomic (within 1e-5 of stock, not byte-compared) |
+| `gemm/cutedsl/test_grouped_gemm_sm90_streaming_signal_determinism.py` | Through the `cudnn.ops` functions (SM90): `grouped_gemm_forward` (plain) and `grouped_gemm_glu_forward` (SwiGLU), cooperative and pingpong, with `streaming_signal_capacity` (host / device layout, PDL options); `grouped_gemm_dglu_backward` (dSwiGLU, `deterministic=True`, cooperative) with `streaming_signal_capacity` (PDL options) | BF16 C and D over the experts' rows | dGLU: D and dprob over the experts' rows: replay, producer release order, batch invariance; with `use_pdl` dprob is atomic (within 1e-5 of stock, not byte-compared) |
 | `TestKDA` | `kimi_delta_attention` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `hopper/test_kda_sm90_local_precision.py` | `kimi_delta_attention`, pinned `kda_hopper_cuda` | output, FP32 final state | BF16 dQ/dK/dV; FP32 dG/dBeta/dInitialState |
 | `causal_conv1d/cutedsl/test_causal_conv1d_update_determinism.py` | `cudnn.ops.causal_conv1d_update`, FP16 width-four decode | FP16 output and mutated state | Unsupported (inference only) |
@@ -3876,6 +3877,29 @@ kernel-level harness and were not rerun on the wrapper harness. Measured on NVID
 ```bash
 python -m pytest gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py -m L0 -q -rs
 python -m pytest gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal.py -m "L0 or L1" -q -rs
+```
+
+### SM90 grouped GEMM streaming signal - H100, 2026-12-03
+
+`gemm/cutedsl/test_grouped_gemm_sm90_streaming_signal_determinism.py` covers the streaming input signal of the SM90 BF16
+grouped GEMM kernels (dense weights, cluster (2, 1), CTA tile M 128): the plain and GLU forward kernels in the
+cooperative (128 x 256) and pingpong (128 x 192) schedules, and the dGLU backward kernel (cooperative,
+`deterministic=True`). The signal changes only which cluster runs a tile and when, so every case compares raw bytes with
+the stock dynamic scheduler: replay on fresh buffers beside concurrent work, producer release order (in order, reverse,
+seeded random) with A NaN until a producer stream writes each M tile, and batch invariance of a 700-row target expert
+(alone, with neighbors, behind empty experts, among 1/255/257-row experts, reordered, duplicated). No golden is recorded:
+the claim is byte equality with the stock scheduler on the same runtime.
+
+The file first ran with the kernels launched directly: on H100 (80GB HBM3), PyTorch 2.14.0+cu130, CuTe DSL 4.8.0, it
+passed 35 of 35 at `-m "L0 or L1"`. It now calls every GEMM through `cudnn.ops.grouped_gemm_forward`,
+`cudnn.ops.grouped_gemm_glu_forward` and `cudnn.ops.grouped_gemm_dglu_backward` with the streaming keywords and a
+caller-owned workspace sized and reset by the kernel-free helpers. With `use_pdl` the dGLU cannot use
+`deterministic=True` (the call rejects its slot zero fill ahead of a PDL GEMM), so its dprob is atomic, left out of the
+byte comparison and checked within 1e-5 of the stock dprob; D stays byte-equal. The rerun through the `cudnn.ops`
+functions on H100 is pending. From `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest gemm/cutedsl/test_grouped_gemm_sm90_streaming_signal_determinism.py -m "L0 or L1" -q -rs
 ```
 
 ### Grouped GEMM streaming signal options — SM100, 2026-11-20

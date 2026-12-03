@@ -172,6 +172,18 @@ parameter:
   explicit cluster has power-of-two sides, at most 8 CTAs, and a cluster M tile
   (`tile_m * cluster_m`) that divides 256.
 
+### Streaming input on SM90
+
+`cudnn.ops.grouped_gemm_glu_forward` also runs the SM90 kernel as the consumer of a concurrent producer
+that writes A one 256-row M tile at a time (for example an expert-parallel dispatch).
+On SM90 it takes `streaming_signal_capacity`, `device_layout`, `use_pdl` and
+`launch_pdl_dependents_at_entry`; `compact_sfa_sf_warp=True` raises `ValueError`.
+It takes them with the caller-owned `streaming_signal_workspace`
+(`streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)["total_bytes"]`
+bytes, reset by the caller before every call), on a CTA tile with M 128 and a `(2, 1)`
+cluster; see [the streaming signal contract](../moe/streaming_signal_contract.md),
+section 4d. The defaults leave the call and its compiled kernel unchanged.
+
 ### gate_then_up on SM90
 
 With `glu_layout="gate_then_up"`, B holds the gate weights in rows `[0, N/2)` and
