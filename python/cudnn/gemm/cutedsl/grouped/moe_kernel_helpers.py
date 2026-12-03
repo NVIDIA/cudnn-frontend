@@ -316,6 +316,19 @@ def atomic_add_float32(
     return Float32(llvm.bitcast(T.f32(), old_value, loc=loc, ip=ip))
 
 
+@dsl_user_op
+def warp_role_barrier_sync(barrier, *, loc=None, ip=None) -> None:
+    """Unaligned ``barrier.sync`` on a ``pipeline.NamedBarrier`` reached from a warp-role branch. Unlike
+    ``named_barrier_sync_unaligned``, the barrier id may be a runtime value (a pingpong warp group's own barrier)."""
+    nvvm.barrier_cta_sync(
+        Int32(barrier.barrier_id).ir_value(loc=loc, ip=ip),
+        thread_count=Int32(barrier.num_threads).ir_value(loc=loc, ip=ip),
+        aligned=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
 def cvt_f32x4_to_f8x4_pack_i32(fp32x4, fp8_type, loc=None, ip=None):
     fp32x4 = fp32x4.load()
     src_vec4 = fp32x4.ir_value(loc=loc, ip=ip) if hasattr(fp32x4, "ir_value") else fp32x4

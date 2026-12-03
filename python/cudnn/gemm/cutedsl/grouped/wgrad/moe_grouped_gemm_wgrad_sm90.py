@@ -45,9 +45,11 @@ from ..moe_persistent_scheduler import (
 )
 from ..moe_utils import MoEWeightMode, TensormapWorkspace, WGradInputOrder
 from ..moe_sched_extension import WgradGemmSchedExtension
+from ..moe_kernel_helpers import warp_role_barrier_sync
 from ..moe_streaming_input_block_tile_scheduler import _spin_until_at_least
 from ..unfused.moe_grouped_gemm_sm90 import apply_schedule_override, pingpong_config_error
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 #: ``pdl_mode`` values; the first is the default.
 PDL_MODES = ("wait_at_start", "trigger_then_wait_at_exit")
@@ -612,7 +614,7 @@ class MoEGroupedGemmWgradBF16KernelSm90:
                     sInfo[(2, sched_producer_state.index)] = work_tile_info.tile_n_idx
                     sInfo[(3, sched_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
-                self.sched_sync_barrier.arrive_and_wait()
+                named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
                 sched_pipeline.producer_commit(sched_producer_state)
                 sched_producer_state.advance()
                 work_tile_info = scheduler.advance_to_next_work()
@@ -624,7 +626,7 @@ class MoEGroupedGemmWgradBF16KernelSm90:
                 sInfo[(2, sched_producer_state.index)] = work_tile_info.tile_n_idx
                 sInfo[(3, sched_producer_state.index)] = work_tile_info.k_tile_cnt
             cute.arch.fence_proxy("async.shared", space="cta")
-            self.sched_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
             sched_pipeline.producer_commit(sched_producer_state)
             sched_producer_state.advance()
             sched_pipeline.producer_tail(sched_producer_state)
@@ -788,22 +790,22 @@ class MoEGroupedGemmWgradBF16KernelSm90:
                 epilog_barrier = pipeline.NamedBarrier(barrier_id=2 + 2 * group, num_threads=self.num_threads_per_warp_group)
                 # Group 1 hands group 0 the first math and epilogue turns.
                 if group == 1:
-                    mma_next.arrive()
-                    epi_next.arrive()
+                    mma_next.arrive_unaligned()
+                    epi_next.arrive_unaligned()
                 tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
                 tile_parity = cutlass.Int32(0)
                 while work_tile_info.is_valid_tile:
                     k_tile_cnt = work_tile_info.k_tile_cnt
                     if tile_parity == group:
-                        mma_turn.arrive_and_wait()
+                        warp_role_barrier_sync(mma_turn)
                         ab_read_state, ab_release_state = self._mainloop(
                             tiled_mma, accumulators, tCrA, tCrB, ab_pipeline, ab_read_state, ab_release_state, k_tile_cnt, mma_next
                         )
-                        epi_turn.arrive_and_wait()
+                        warp_role_barrier_sync(epi_turn)
                         num_prev_subtiles = self._epilogue(
                             *epi_args, work_tile_info, epilog_barrier, warp_idx, group * 4, group * self.num_c_stage, num_prev_subtiles
                         )
-                        epi_next.arrive()
+                        epi_next.arrive_unaligned()
                     else:
                         # The peer's tile: step over its A/B stages.
                         ab_read_state.advance(k_tile_cnt)
@@ -819,8 +821,8 @@ class MoEGroupedGemmWgradBF16KernelSm90:
                     sched_consumer_state.advance()
                 # The group the sentinel's turn falls to takes the peer's last arrive on both order barriers.
                 if tile_parity == group:
-                    mma_turn.arrive_and_wait()
-                    epi_turn.arrive_and_wait()
+                    warp_role_barrier_sync(mma_turn)
+                    warp_role_barrier_sync(epi_turn)
             c_pipeline.producer_tail()
 
         # Every CTA stays until each peer's remote arrive on its dynamic-claim barriers has landed.
@@ -867,7 +869,7 @@ class MoEGroupedGemmWgradBF16KernelSm90:
             ab_read_state.advance()
         if cutlass.const_expr(mma_next is not None):
             # Every WGMMA of the tile is issued: the peer group may start its mainloop.
-            mma_next.arrive()
+            mma_next.arrive_unaligned()
         warpgroup.wait_group(0)
         if k_tile_cnt > 0:
             ab_pipeline.consumer_release(ab_release_state)
@@ -915,10 +917,10 @@ class MoEGroupedGemmWgradBF16KernelSm90:
             num_prev_subtiles = num_prev_subtiles + 1
             cute.copy(tiled_copy_r2s, tRS_rC_out, tRS_sC[(None, None, None, c_buffer)])
             cute.arch.fence_proxy("async.shared", space="cta")
-            epilog_barrier.arrive_and_wait()
+            warp_role_barrier_sync(epilog_barrier)
             if warp_idx == store_warp_idx:
                 cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, subtile_layout.get_hier_coord(subtile_idx))])
                 c_pipeline.producer_commit()
                 c_pipeline.producer_acquire()
-            epilog_barrier.arrive_and_wait()
+            warp_role_barrier_sync(epilog_barrier)
         return num_prev_subtiles

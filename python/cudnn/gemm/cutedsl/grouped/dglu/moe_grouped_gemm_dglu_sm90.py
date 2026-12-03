@@ -42,6 +42,7 @@ from ..moe_kernel_helpers import atomic_add_float32, compute_grid, fmax, fmin, s
 from ..moe_streaming_input_block_tile_scheduler import MoEInputBlockSignalSchedulerParams, StreamingInputSignalMixin
 from ..unfused.moe_grouped_gemm_sm90 import _widen_for_cluster, check_register_split
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 
 class MoEGroupedGemmDgluBf16KernelSm90(StreamingInputSignalMixin):
@@ -631,7 +632,7 @@ class MoEGroupedGemmDgluBf16KernelSm90(StreamingInputSignalMixin):
         tRS_rD_out.store(tRS_rD.load().to(self.d_dtype))
         cute.copy(tiled_copy_r2s, tRS_rD_out, tRS_sD[(None, None, None, d_buffer)])
         cute.arch.fence_proxy("async.shared", space="cta")
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
         if warp_idx == self.epi_store_warp_id:
             if cutlass.const_expr(gate_then_up_coord is not None):
                 cute.copy(tma_atom_d, bSG_sD[(None, d_buffer)], bSG_gD[(None, self._cd_coord(*gate_then_up_coord))])
@@ -639,7 +640,7 @@ class MoEGroupedGemmDgluBf16KernelSm90(StreamingInputSignalMixin):
                 cute.copy(tma_atom_d, bSG_sD[(None, d_buffer)], bSG_gD[(None, gmem_coord)])
             d_pipeline.producer_commit()
             d_pipeline.producer_acquire()
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
     def _gate_then_up_epi(self, real, epi_tile, work_tile_info):
         """gate_then_up: C or D (gate | up, 2 N columns) from the tile's gate origin (row tile_m * 128, column
@@ -828,7 +829,7 @@ class MoEGroupedGemmDgluBf16KernelSm90(StreamingInputSignalMixin):
                     sInfo[(2, tile_info_producer_state.index)] = work_tile_info.tile_n_idx
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
-                self.sched_sync_barrier.arrive_and_wait()
+                named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
                 work_tile_info = scheduler.advance_to_next_work()
@@ -840,7 +841,7 @@ class MoEGroupedGemmDgluBf16KernelSm90(StreamingInputSignalMixin):
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            self.sched_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)

@@ -399,3 +399,102 @@ def test_sm90_rejects_sm100_names():
             b_tensor=problem["weights"],
             prob_tensor=problem["prob"],
         )
+
+
+BARRIER_PROBE = """
+import collections
+import json
+import re
+import sys
+
+import cutlass.cute as cute
+import torch
+
+from gemm.cutedsl import _streaming_signal_sm90 as ss
+from gemm.cutedsl.test_grouped_gemm_glu_sm90 import make_problem as make_glu_problem, run_dglu, run_glu
+from gemm.cutedsl.test_grouped_gemm_sm90 import make_problem, run
+from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import make_grouped_gemm_wgrad_bf16_problem
+from gemm.cutedsl.test_grouped_gemm_wgrad_sm90 import run_wrapper
+
+operation, schedule = sys.argv[1:]
+found = {"aligned": collections.Counter(), "unaligned": collections.Counter()}
+compile_ = cute.compile
+
+
+def count_barriers(*args, **kwargs):
+    compiled = compile_(*args, **kwargs)
+    # Only the GEMM kernel; the occupancy query compiles a probe kernel too.
+    if hasattr(args[0], "threads_per_cta"):
+        found["cta_threads"] = args[0].threads_per_cta
+        pattern = r"^\\s*(?:@!?%\\w+\\s+)?(bar|barrier)(?:\\.cta)?\\.(sync|arrive)(\\.aligned)?\\s+([^;]*);"
+        for op, kind, aligned, operands in re.findall(pattern, compiled.__ptx__, re.M):
+            found["aligned" if op == "bar" or aligned else "unaligned"][kind + ":" + re.sub(r"\\s", "", operands)] += 1
+    return compiled
+
+
+cute.compile = count_barriers
+if operation == "gemm":
+    run(make_problem((256, 512), n=384, k=256), schedule=schedule)
+elif operation == "glu":
+    run_glu(make_glu_problem((256, 512), n=768, k=256), schedule=schedule)
+elif operation == "dglu":
+    run_dglu(make_glu_problem((256, 512), n=512, k=256))
+elif operation == "wgrad":
+    p = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 512), m=256, n=384, a_major="m", b_major="n")
+    run_wrapper(p, schedule=schedule)
+else:
+    kind = operation.removesuffix("_signal")
+    p = ss.make_problem(kind, ss.ROUTINGS["uneven"])
+    kernel = ss.make_kernel(kind, 4, schedule, streaming_signal_capacity=ss.capacity_of(p))
+    ss.compile_once(kernel, p, ss.new_buffers(kernel, p))
+torch.cuda.synchronize()
+print(json.dumps(found))
+"""
+
+# Named barriers each cooperative kernel reaches only from warp-role branches: {barrier id: participating threads}.
+ROLE_BARRIERS = {
+    "gemm": {2: 256, 4: 32},
+    "glu": {2: 256, 4: 32},
+    "dglu": {2: 256, 4: 32},
+    "wgrad": {2: 256, 3: 32},
+    # The streaming signal scheduler's batch opener adds barrier 9 on the scheduler warp.
+    "plain_signal": {2: 256, 4: 32, 9: 32},
+    "glu_signal": {2: 256, 4: 32, 9: 32},
+    "dglu_signal": {2: 256, 4: 32, 9: 32},
+}
+
+
+@pytest.mark.parametrize(
+    "operation, schedule",
+    [(operation, schedule) for operation in ("gemm", "glu", "wgrad", "plain_signal", "glu_signal") for schedule in ("cooperative", "pingpong")]
+    + [("dglu", "cooperative"), ("dglu_signal", "cooperative")],
+)
+def test_warp_role_barriers_are_subset_barriers(operation, schedule, tmp_path):
+    """A named barrier reached from a warp-role branch is the unaligned ``barrier.sync`` / ``barrier.arrive``; the
+    aligned ``bar.sync`` appears only for the whole CTA.
+
+    Compiled in a fresh process, so no cache skips the compile."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    env = dict(
+        os.environ,
+        CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
+        CUTE_DSL_DISABLE_FILE_CACHING="1",
+        CUTE_DSL_KEEP_PTX="1",
+        CUTE_DSL_DUMP_DIR=str(tmp_path),
+        PYTHONPATH=os.pathsep.join(sys.path),
+    )
+    proc = subprocess.run([sys.executable, "-c", BARRIER_PROBE, operation, schedule], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    found = json.loads(proc.stdout.strip().splitlines()[-1])
+    cta_threads = found["cta_threads"]
+    assert all(key.split(",")[1:] in ([], [str(cta_threads)]) for key in found["aligned"]), found
+    unaligned = [(key.split(":")[0], *key.split(":")[1].split(",")) for key in found["unaligned"]]
+    if schedule == "pingpong":
+        # The turn and per-warp-group epilogue barriers have a register id.
+        assert {kind for kind, barrier_id, _ in unaligned if barrier_id.startswith("%")} == {"sync", "arrive"}, found
+    else:
+        assert {int(barrier_id): int(threads) for _, barrier_id, threads in unaligned} == ROLE_BARRIERS[operation], found
