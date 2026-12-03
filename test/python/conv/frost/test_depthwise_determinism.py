@@ -16,8 +16,6 @@ import torch
 from depthwise_test_utils import assignments, bindings, build_depthwise, check, graph_for
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
 
-pytestmark = pytest.mark.L0
-
 CONFIGS = list(assignments())
 VARIANTS = [CONFIGS[i] for i in (0, 24, 48, 52)]
 DTYPES = [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16]
@@ -79,10 +77,24 @@ def _replay(monkeypatch, handle, knobs, dtype, **geometry):
     return graph, {"x": x, "w": w}, output, reference
 
 
+@pytest.mark.L1
 @pytest.mark.parametrize("knobs", CONFIGS, ids=config_id)
 @pytest.mark.parametrize("dtype", DTYPES, ids=["fprop-fp16", "fprop-bf16"])
 def test_every_config_replays(monkeypatch, cudnn_handle, depthwise_runtime, knobs, dtype):
     _replay(monkeypatch, cudnn_handle, knobs, dtype, n=2, c=32, h=9, w=11)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", DTYPES, ids=["fprop-fp16", "fprop-bf16"])
+def test_variants_are_byte_equal(monkeypatch, cudnn_handle, depthwise_runtime, dtype):
+    graph = _plan(monkeypatch, cudnn_handle, VARIANTS[0], dtype=dtype, n=2, c=32, h=9, w=11)
+    pack, reference = bindings(graph)
+    x, w, _ = pack.values()
+    expected = snapshot(_run(graph, cudnn_handle, x, w, reference))
+    for knobs in VARIANTS[1:]:
+        graph = _plan(monkeypatch, cudnn_handle, knobs, dtype=dtype, n=2, c=32, h=9, w=11)
+        actual = snapshot(_run(graph, cudnn_handle, x, w, reference))
+        assert_bitwise(actual, expected, "depthwise variant equality")
 
 
 def _batch_checks(monkeypatch, handle, knobs, dtype, geometry, c=32):
@@ -121,6 +133,7 @@ def _batch_checks(monkeypatch, handle, knobs, dtype, geometry, c=32):
 @pytest.mark.parametrize("knobs", [*VARIANTS, None], ids=config_id)
 @pytest.mark.parametrize("dtype", DTYPES, ids=["fprop-fp16", "fprop-bf16"])
 @pytest.mark.parametrize("geometry", GEOMETRIES, ids=["r3-s1-p1", "r3-s2-p0", "r5-s1-p2", "r5-s2-p1"])
+@pytest.mark.L0
 def test_batch_invariance(monkeypatch, cudnn_handle, depthwise_runtime, knobs, dtype, geometry):
     _batch_checks(monkeypatch, cudnn_handle, knobs, dtype, geometry)
 
@@ -128,12 +141,14 @@ def test_batch_invariance(monkeypatch, cudnn_handle, depthwise_runtime, knobs, d
 @pytest.mark.parametrize("knobs", [VARIANTS[-1], None], ids=config_id)
 @pytest.mark.parametrize("dtype", DTYPES, ids=["fprop-fp16", "fprop-bf16"])
 @pytest.mark.parametrize("c", [33, 34], ids=["c33", "c34"])
+@pytest.mark.L0
 def test_channel_tails_batch_invariance(monkeypatch, cudnn_handle, depthwise_runtime, knobs, dtype, c):
     _batch_checks(monkeypatch, cudnn_handle, knobs, dtype, (5, 2, 1), c=c)
 
 
 @pytest.mark.parametrize("knobs", VARIANTS, ids=config_id)
 @pytest.mark.parametrize("dtype", DTYPES, ids=["fprop-fp16", "fprop-bf16"])
+@pytest.mark.L0
 def test_many_scheduling_waves(monkeypatch, cudnn_handle, depthwise_runtime, knobs, dtype):
     _, inputs, output, reference = _replay(monkeypatch, cudnn_handle, knobs, dtype, n=32, c=64, h=65, w=67)
     k = cudnn.knob_type
@@ -152,6 +167,7 @@ def test_many_scheduling_waves(monkeypatch, cudnn_handle, depthwise_runtime, kno
 
 @pytest.mark.parametrize("knobs", VARIANTS, ids=config_id)
 @pytest.mark.parametrize("dtype", DTYPES, ids=["fprop-fp16", "fprop-bf16"])
+@pytest.mark.L0
 def test_golden(monkeypatch, cudnn_handle, depthwise_runtime, knobs, dtype):
     _, inputs, output, _ = _replay(monkeypatch, cudnn_handle, knobs, dtype, n=2, c=32, h=9, w=11)
     variant = knobs[cudnn.knob_type.KERNEL_CFG]
@@ -159,6 +175,7 @@ def test_golden(monkeypatch, cudnn_handle, depthwise_runtime, knobs, dtype):
     assert_golden(f"conv-depthwise-{variant}-{name}", inputs, output)
 
 
+@pytest.mark.L0
 def test_hopper_explicit_refusal():
     if torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("actual Hopper refusal is measured only on SM90")

@@ -514,6 +514,8 @@ for replay, batch-invariance, and stress-test results.
   SM103 qualification uses Torch 2.16.0.dev20261118+cu132 and CuTe DSL 4.8.0
   with its CUDA 13.4 compiler on the previous backend only. Fresh SM103
   qualification on cuDNN 9.29.0.41 and stable Torch remains unverified.
+  L0 checks compare all four variants on identical input bytes; L1 replays
+  every legal configuration. Golden and batch-invariance checks remain L0.
   These statuses concern the selected depthwise engine, not fallback plans.
 - Linear attention: select the FROST plan with `batch_invariant=True`.
   Initial/final state and state gradients use FP32.

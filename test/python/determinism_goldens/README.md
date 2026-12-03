@@ -1473,18 +1473,20 @@ pass, then compare them in a separate process with `CUDNN_DETERMINISM_GOLDENS`.
 `conv/frost/test_depthwise_determinism.py` pins `conv_depthwise` through the
 graph plan API. There is no determinism switch. The only result is Y; X and W
 must remain byte-identical. There are no saved statistics or workspace, and
-backward/dgrad/wgrad are unsupported. Every case is L0, including stress cases.
+backward/dgrad/wgrad are unsupported. The exhaustive replay sweep is L1;
+cross-variant equality, batch invariance, stress and golden checks are L0.
 
 | Check | Parameters | Collected cases |
 | --- | --- | ---: |
-| Replay | 53 retained knob assignments × FP16/BF16; N2 C32 H9 W11; eight executions with fresh outputs and side-stream work | 106 |
+| Replay (L1) | 53 retained knob assignments × FP16/BF16; N2 C32 H9 W11; eight executions with fresh outputs and side-stream work | 106 |
+| Cross-variant equality (L0) | All four variants on the same X/W bytes × FP16/BF16; N2 C32 H9 W11 | 2 |
 | Batch invariance and neighbor isolation | Four implementation variants plus automatic selection × FP16/BF16 × 3x3/5x5, stride 1/2; N1/2/4/32, reversed/duplicated targets and changed neighbors | 40 |
 | Channel tails | Scalar and automatic selection × FP16/BF16 × C33/34; 5x5, stride 2 | 8 |
 | Multiple scheduling waves | Four variants × FP16/BF16; N32 C64 H65 W67, eight replays and comparison with N1 | 8 |
 | Golden regression | Four variants × FP16/BF16; N2 C32 H9 W11; eight replays and the independent reference before hash comparison | 8 |
 | Hopper refusal | Actual SM90 rejects the engine explicitly | 1 |
 
-The 171 collected cases are distinct from replay executions. Numerical checks
+The suite defines 67 L0 cases and 106 L1 cases, distinct from replay executions. Numerical checks
 use an independent FP32 spatial accumulation at the existing depthwise
 tolerances. Replay and batch comparisons require raw-byte equality, including
 signed zero; all outputs must be finite. Batch layouts preserve the inputs'
@@ -1496,10 +1498,10 @@ separately; no missing engine plan may fall back to cuDNN.
 Run from `test/python` with the qualified CUDA 13 CuTe DSL runtime:
 
 ```bash
-python -m pytest conv/frost/test_depthwise_determinism.py -m L0 --collect-only -q
+python -m pytest conv/frost/test_depthwise_determinism.py -m "L0 or L1" --collect-only -q
 CUBLAS_WORKSPACE_CONFIG=:4096:8 \
 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
-  python -m pytest conv/frost/test_depthwise_determinism.py -m L0 -v -ra
+  python -m pytest conv/frost/test_depthwise_determinism.py -m "L0 or L1" -v -ra
 ```
 
 Measured on 2026-11-09 against develop `98b076fb` plus the depthwise engine
