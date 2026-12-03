@@ -1189,8 +1189,10 @@ observer detector passed without changing its assertions.
 ### Fixed SM107 D512 backward implementation: THD (2026-12-03)
 
 Engine 20608 now serves THD (packed and at independent per-port ragged
-offsets). `test_sdpa_bwd_sm107_d512_determinism.py::test_thd_origins_replay_batch_and_golden`
-adds two cases: BF16 with token-major Stats and FP16 with head-major Stats,
+offsets). `test_sdpa_bwd_sm107_d512_determinism.py` adds
+`test_thd_origins_replay_and_batch_invariance` and `test_thd_origins_golden`
+(the persisted comparison, separate so a runtime without a record skips only
+it), each in two cases: BF16 with token-major Stats and FP16 with head-major Stats,
 D512 GQA (4/2 heads), bottom-right causal, sequences 257/383, 93/129 and
 128/267 (q/kv). Every batch slot sits at its own physical origin with NaN
 gaps in the inputs and a sentinel in the gradient gaps. Each run checks all

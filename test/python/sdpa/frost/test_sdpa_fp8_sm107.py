@@ -2718,7 +2718,8 @@ class TestD512HalfThdBackward:
     test_bottom_right = staticmethod(_thd_bwd.test_graph_thd_causal_bottom_right)
     test_head_chunk_claim_reset = staticmethod(_thd_bwd.test_graph_thd_forced_head_chunks_publish_live_and_reseed_the_claim_counter)
     test_ragged_offsets_rebind_and_replay = staticmethod(_thd_origins.test_origins_rebind_and_replay)
-    test_ragged_offsets_replay_batch_and_golden = staticmethod(_d512_half_det.test_thd_origins_replay_batch_and_golden)
+    test_ragged_offsets_replay_and_batch_invariance = staticmethod(_d512_half_det.test_thd_origins_replay_and_batch_invariance)
+    test_ragged_offsets_golden = staticmethod(_d512_half_det.test_thd_origins_golden)
 
 
 @pytest.mark.L0

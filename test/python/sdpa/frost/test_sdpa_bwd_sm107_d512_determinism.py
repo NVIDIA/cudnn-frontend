@@ -86,11 +86,14 @@ _THD_GAP = 17  # rows of poison between consecutive physical origins
 _THD_CAP = {"q": 1000, "kv": 1500}
 
 
-@pytest.mark.parametrize("dtype_name,token_major", [("bfloat16", True), ("float16", False)], ids=["bf16-token-stats", "fp16-head-stats"])
-def test_thd_origins_replay_batch_and_golden(dtype_name, token_major):
-    """Sequence 0 alone (two empty slots), packed with its neighbours, reordered, duplicated, and beside changed neighbours:
-    its dQ / dK / dV bytes never move.  Every slot sits at its own physical origin with poisoned gaps, every launch gets
-    fresh poisoned outputs and workspace, and each run is held to the per-sequence fp64 reference and to untouched gaps."""
+_THD_CASES = pytest.mark.parametrize("dtype_name,token_major", [("bfloat16", True), ("float16", False)], ids=["bf16-token-stats", "fp16-head-stats"])
+
+
+def _thd_origins(dtype_name, token_major, batches):
+    """Sequence 0's dQ / dK / dV bytes alone (two empty slots), replayed; with ``batches``, also packed with its
+    neighbours, reordered, duplicated, and beside changed neighbours, where they must not move.  Every slot sits at its
+    own physical origin with poisoned gaps, every launch gets fresh poisoned outputs and workspace, and each run is held
+    to the per-sequence fp64 reference and to untouched gaps.  Returns (sequence 0's inputs, its gradients alone)."""
     from types import SimpleNamespace as NS
 
     import torch
@@ -98,7 +101,7 @@ def test_thd_origins_replay_batch_and_golden(dtype_name, token_major):
     import test_sdpa_bwd_thd_d256_sm100 as thd
     import test_sdpa_bwd_thd_sm107 as checks
     from cudnn.sdpa.bwd.prepared_sm107 import THD_ORIGIN_PORTS
-    from determinism_utils import assert_bitwise, assert_golden, assert_replays
+    from determinism_utils import assert_bitwise, assert_replays
 
     dtype = getattr(torch, dtype_name)
     h, hkv, d = 4, 2, 512
@@ -187,9 +190,24 @@ def test_thd_origins_replay_batch_and_golden(dtype_name, token_major):
         return {name.split("@")[0]: value for name, value in actual.items()}
 
     alone = target(assert_replays(lambda: run([0, None, None])))
-    for slots in ([0, 1, 2], [2, 0, 1], [0, 0, 2]):
-        actual = run(slots)
-        for position in (i for i, s in enumerate(slots) if s == 0):
-            assert_bitwise({k.split("@")[0]: v for k, v in actual.items() if k.endswith(f"@{position}")}, alone, f"slots {slots} position {position}")
-    assert_bitwise(target(run([0, 1, 2], scale_neighbors=1.5)), alone, "neighbor isolation")
-    assert_golden(f"sdpa_bwd_sm107_d512_thd_origins_{dtype_name}_{'token' if token_major else 'head'}_stats", {k: v for k, v in seqs[0].items()}, alone)
+    if batches:
+        for slots in ([0, 1, 2], [2, 0, 1], [0, 0, 2]):
+            actual = run(slots)
+            for position in (i for i, s in enumerate(slots) if s == 0):
+                assert_bitwise({k.split("@")[0]: v for k, v in actual.items() if k.endswith(f"@{position}")}, alone, f"slots {slots} position {position}")
+        assert_bitwise(target(run([0, 1, 2], scale_neighbors=1.5)), alone, "neighbor isolation")
+    return dict(seqs[0]), alone
+
+
+@_THD_CASES
+def test_thd_origins_replay_and_batch_invariance(dtype_name, token_major):
+    _thd_origins(dtype_name, token_major, batches=True)
+
+
+@_THD_CASES
+def test_thd_origins_golden(dtype_name, token_major):
+    """Separate from the invariance case: a runtime with no committed record skips only this comparison."""
+    from determinism_utils import assert_golden
+
+    inputs, alone = _thd_origins(dtype_name, token_major, batches=False)
+    assert_golden(f"sdpa_bwd_sm107_d512_thd_origins_{dtype_name}_{'token' if token_major else 'head'}_stats", inputs, alone)
