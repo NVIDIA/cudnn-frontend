@@ -1075,7 +1075,7 @@ def test_dsrelu_bf16_facade_defers_validation_to_check_support(caplog):
     import numpy as np
 
     from cudnn import GroupedGemmDsreluSm100
-    from cudnn.api_base import _reset_experimental_api_warning_registry
+    from cudnn._experimental_warnings import _reset_experimental_api_warning_registry
 
     problem = make_problem([256, 256], 64, 64, b_major="n", seed=251)
     rows = problem["rows"]
@@ -1614,8 +1614,6 @@ import cudnn.gemm.cutedsl.grouped as grouped
 from cudnn.frost import buffers
 
 BF16_KERNEL_MODULES = (
-    "cudnn.frost.tile_dsl.barrier",
-    "cudnn.frost.tile_dsl.consume",
     "cudnn.gemm.cutedsl.grouped.srelu.moe_grouped_gemm_srelu",
     "cudnn.gemm.cutedsl.grouped.srelu._bf16_api",
     "cudnn.gemm.cutedsl.grouped.dsrelu.moe_grouped_gemm_dsrelu",
