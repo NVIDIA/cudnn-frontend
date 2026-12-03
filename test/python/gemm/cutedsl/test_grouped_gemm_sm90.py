@@ -383,16 +383,24 @@ def test_sm90_schedule_heuristic(n, k, tile, cluster, glu_c, expected):
 
 
 def test_sm90_forward_matches_sm100_wrapper_signature():
-    # grouped_gemm_forward takes grouped_gemm_wrapper_sm100's parameters in its order; only the scheduler default
-    # differs (None: the architecture's default).
+    # grouped_gemm_forward takes grouped_gemm_wrapper_sm100's parameters in its order, then the SM90 streaming input
+    # keywords appended at the end; only the scheduler default differs (None: the architecture's default).
     import inspect
 
     import cudnn
 
     forward = inspect.signature(cudnn.ops.grouped_gemm_forward).parameters
     wrapper = inspect.signature(cudnn.grouped_gemm_wrapper_sm100).parameters
-    assert list(forward) == list(wrapper)
-    assert [name for name in forward if forward[name].default != wrapper[name].default] == ["use_dynamic_sched"]
+    streaming = {
+        "streaming_signal_capacity": None,
+        "streaming_signal_workspace": None,
+        "device_layout": False,
+        "use_pdl": False,
+        "launch_pdl_dependents_at_entry": False,
+    }
+    assert list(forward) == list(wrapper) + list(streaming)
+    assert {name: forward[name].default for name in streaming} == streaming
+    assert [name for name in wrapper if forward[name].default != wrapper[name].default] == ["use_dynamic_sched"]
     assert forward["use_dynamic_sched"].default is None
 
 

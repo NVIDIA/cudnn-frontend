@@ -137,6 +137,13 @@ def valid_rows(problem):
     return int(problem["offsets"][-1].item())
 
 
+def aligned_offsets(problem):
+    """``padded_offsets`` for a call without ``device_layout``: a copy of the view ``layout[1:]`` (4 bytes past the
+    layout's start) in its own allocation, because the functions compile ``padded_offsets`` 16-byte aligned (only
+    ``device_layout`` takes the 4-byte aligned view)."""
+    return problem["offsets"].clone()
+
+
 class Gemm:
     """One ``cudnn.ops`` call configuration of ``kind`` and ``schedule``.  ``options`` are the streaming keywords (and any
     other keyword of the function: the rejection tests; they override the defaults); ``clusters`` caps the persistent
@@ -187,7 +194,6 @@ class Gemm:
         kind = self.kind
         kwargs = dict(
             a_tensor=problem["a"],
-            padded_offsets=problem["layout"][1:] if self.device_layout else problem["offsets"],
             alpha_tensor=problem["alpha"],
             b_tensor=problem["b"],
             prob_tensor=problem["prob"].view(-1),
@@ -209,6 +215,9 @@ class Gemm:
         if workspace is not None:
             kwargs["streaming_signal_workspace"] = workspace
         with torch.cuda.stream(stream), cluster_cap(self.clusters, 2), override_schedule(self.schedule):
+            if "padded_offsets" not in kwargs:
+                # The copy is made on the GEMM's stream, ahead of it (and of the spin kernel below).
+                kwargs["padded_offsets"] = problem["layout"][1:] if self.device_layout else aligned_offsets(problem)
             if kind == "dglu" and "dprob_tensor" not in kwargs:
                 kwargs["dprob_tensor"] = torch.zeros(problem["rows"], device="cuda", dtype=torch.float32) if dprob is None else dprob
             if self.use_pdl:
