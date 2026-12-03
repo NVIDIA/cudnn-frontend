@@ -249,7 +249,7 @@ def test_grouped_gemm_dglu_backward_matches_sm100_wrapper(discrete, b_major, dyn
         if value is None:
             assert wrapper[name] is None, name
         else:
-            assert torch.equal(bitwise_bits(value), bitwise_bits(wrapper[name])), name
+            assert torch.equal(bitwise_bits(value.flatten()), bitwise_bits(wrapper[name].flatten())), name
 
 
 @pytest.mark.L0

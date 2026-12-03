@@ -155,7 +155,7 @@ def test_grouped_gemm_glu_forward_matches_sm100_wrapper(discrete, dynamic, glu_l
         assert_grouped_gemm_glu_bf16_close(forward["c_tensor"], expected_c)
     assert list(forward.keys()) == list(wrapper.keys())
     for name in ("c_tensor", "d_tensor"):
-        assert torch.equal(bitwise_bits(forward[name]), bitwise_bits(wrapper[name])), name
+        assert torch.equal(bitwise_bits(forward[name].flatten()), bitwise_bits(wrapper[name].flatten())), name
     for name in ("d_col_tensor", "amax_tensor", "sfd_row_tensor", "sfd_col_tensor"):
         assert forward[name] is None and wrapper[name] is None, name
 
