@@ -18,8 +18,6 @@ from cudnn.tensor_adapter import has_wgmma
 from determinism_utils import assert_bitwise, assert_replays, snapshot
 from gemm.cutedsl.test_grouped_gemm_glu_sm90 import check_dglu, check_glu, make_problem, run_dglu, run_glu, to_gate_then_up
 
-pytestmark = pytest.mark.L0
-
 OPS = ["glu", "dglu"]
 
 
@@ -73,6 +71,7 @@ def rows_of(result, segments, index):
     return {name: value[begin : begin + segments[index][0]] for name, value in result.items()}
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("op", OPS)
 def test_sm90_glu_replay_fresh_buffers_with_concurrent_work(op):
     # Enough tiles to cross many dynamic claims; assert_replays' second-stream noise shifts the claim order.
@@ -84,6 +83,7 @@ def test_sm90_glu_replay_fresh_buffers_with_concurrent_work(op):
     assert_bitwise(inputs(), original, "input bytes")
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("op", OPS)
 def test_sm90_glu_batch_invariance(op):
     target = (512, 11)
@@ -101,6 +101,7 @@ def test_sm90_glu_batch_invariance(op):
     assert_bitwise(rows_of(changed, [(768, 4), target, (256, 6)], 1), expected, "changed neighbors")
 
 
+@pytest.mark.L1
 @pytest.mark.parametrize("op", OPS)
 def test_sm90_glu_warm_stress(op):
     import cutlass
@@ -141,6 +142,7 @@ TILE_INFO_STRESS = {
 }
 
 
+@pytest.mark.L1
 @pytest.mark.parametrize("case", list(TILE_INFO_STRESS))
 def test_sm90_glu_tile_info_warm_stress(case):
     import cutlass
@@ -177,12 +179,14 @@ def test_sm90_glu_tile_info_warm_stress(case):
 PINGPONG = dict(schedule="pingpong", generate_c=False)
 
 
+@pytest.mark.L0
 def test_sm90_glu_pingpong_replay_fresh_buffers_with_concurrent_work():
     problem = make_problem((1024, 0, 768, 256, 2048), n=2304, k=1536, seed=7)
     check("glu", problem, **PINGPONG)
     assert_replays(lambda: outputs("glu", problem, **PINGPONG), repeats=8)
 
 
+@pytest.mark.L0
 def test_sm90_glu_pingpong_batch_invariance():
     target = (512, 11)
     expected = snapshot(outputs("glu", segment_problem([target]), **PINGPONG))
@@ -207,6 +211,7 @@ def interleaved_bytes(op, result):
     return {name: value if (op == "glu" and name == "d") else inverse(value.view(value.shape[0], -1)) for name, value in result.items()}
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("case", list(GATE_THEN_UP))
 def test_sm90_glu_gate_then_up_replay_fresh_buffers_with_concurrent_work(case):
     # Replays under second-stream noise are bitwise equal, and equal to interleaved_32's bytes in branch order.
@@ -219,6 +224,7 @@ def test_sm90_glu_gate_then_up_replay_fresh_buffers_with_concurrent_work(case):
     assert_bitwise(interleaved_bytes(op, {name: value[:rows] for name, value in replayed.items()}), expected, "gate_then_up vs interleaved_32")
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("case", list(GATE_THEN_UP))
 def test_sm90_glu_gate_then_up_batch_invariance(case):
     op, kwargs = GATE_THEN_UP[case]
