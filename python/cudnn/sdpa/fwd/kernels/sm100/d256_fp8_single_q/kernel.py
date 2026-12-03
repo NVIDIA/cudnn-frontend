@@ -2899,13 +2899,17 @@ def _correction_warp_group(
             # staging and no TMA.  The staged path's barrier traffic still has
             # to happen: it consumes mb_o_empty once and publishes every
             # mb_o_full chunk, and the store warp waits on all of them.
+            _partial_live = q_row_global < seqlen_q
+            if cutlass.const_expr(LIVE_Q_ROWS < CFG.TILE_M):
+                # A dead lane's row names the next tile's first token; its partial would overwrite that live row.
+                _partial_live = _partial_live & (tid_in_wg < cutlass.Int32(LIVE_Q_ROWS))
             _store_fp32_partial_tile(
                 o_partial_f32,
                 tmem_base_epi,
                 LAYOUT.O_OFF,
                 inv_sum,
                 row_dead,
-                q_row_global < seqlen_q,
+                _partial_live,
                 _partial_batch(batch_idx, split_idx, n_batch),
                 q_row_global,
                 row_head_idx,
