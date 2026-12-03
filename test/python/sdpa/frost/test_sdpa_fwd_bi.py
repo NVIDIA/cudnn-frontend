@@ -790,14 +790,16 @@ def test_keyless_paged_decode_row_stores_the_sink(d):
     if d != 128 and d not in DECODE_PLAN_DIMS:
         pytest.skip(f"head dim {d} has no decode-only placement on this arch")
     dtype, b = torch.bfloat16, 2
-    reqs = _problem(dtype, d)
+    # Long enough to cross a chunk at every head dim (2048 keys at D256), so the note offers a split plan.
+    n = _lengths_for(d)[0]
+    reqs = _problem(dtype, d, _lengths_for(d))
     sink = torch.tensor([float("-inf"), 0.9375] * (H_Q // 2), device="cuda").view(1, H_Q, 1, 1)
     g, vp = _graph(dtype), {}
     q = torch.randn(b, H_Q, 1, d, generator=torch.Generator(device="cuda").manual_seed(5), device="cuda").to(dtype)
     qi, si = g.tensor_like(q), g.tensor_like(sink)
     vp.update({qi: q, si: sink})
-    kv, paging = _paged_kv(g, reqs, [(0, 0, 0), (0, 0, 1100)], d, dtype, 64, vp)
-    ql, kl = _lengths(g, [1, 1], vp), _lengths(g, [0, 1100], vp)
+    kv, paging = _paged_kv(g, reqs, [(0, 0, 0), (0, 0, n)], d, dtype, 64, vp)
+    ql, kl = _lengths(g, [1, 1], vp), _lengths(g, [0, n], vp)
     o, st = g.sdpa(
         q=qi,
         k=kv["k"],
