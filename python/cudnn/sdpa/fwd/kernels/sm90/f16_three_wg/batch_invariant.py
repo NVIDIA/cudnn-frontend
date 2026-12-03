@@ -25,8 +25,9 @@ CHUNK_KEYS = 512
 
 
 def split_domain(facts) -> bool:
-    """Whether the split placement (KV_CHUNK_SPLIT) serves the graph: dense queries and merged chunks."""
-    return not facts.thd and max(facts.d_qk, facts.d_v) <= 256
+    """Whether the split placement (KV_CHUNK_SPLIT) serves the graph: merged chunks, and dense queries or THD queries
+    over paged K/V."""
+    return (not facts.thd or facts.has_paged_kv) and max(facts.d_qk, facts.d_v) <= 256
 
 
 def d128_domain(facts) -> bool:
@@ -76,7 +77,7 @@ def mismatch(facts, knobs):
             return "the batch-invariant class runs one-CTA clusters"
         if knobs.kv_chunk_split:
             if not split_domain(facts):
-                return "KV_CHUNK_SPLIT serves dense queries at head dims up to 256"
+                return "KV_CHUNK_SPLIT serves dense queries, or THD queries over paged K/V, at head dims up to 256"
             if knobs.split_kv not in (None, chunk_count(facts)):
                 return "KV_CHUNK_SPLIT runs one CTA per absolute 512-key chunk; SPLIT_KV is that count, never tuned"
         elif (knobs.split_kv or 1) != 1:
