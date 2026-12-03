@@ -80,9 +80,9 @@ def _plan(q, k, v, *, backend=False, stats=False, causal=False, scale, sink=None
     return run, outputs
 
 
-def _inputs(dtype, *, sq=128, sk=192):
+def _inputs(dtype, *, sq=128, sk=192, d_qk=192, d_v=128):
     gen = torch.Generator(device="cuda").manual_seed(847)
-    return tuple(torch.randn(2, s, 4, d, dtype=dtype, device="cuda", generator=gen).transpose(1, 2) for s, d in ((sq, 192), (sk, 192), (sk, 128)))
+    return tuple(torch.randn(2, s, 4, d, dtype=dtype, device="cuda", generator=gen).transpose(1, 2) for s, d in ((sq, d_qk), (sk, d_qk), (sk, d_v)))
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -159,9 +159,9 @@ def test_exact_head_width_uses_three_wg_score_store(width):
     torch.testing.assert_close(out["score_max"], ref.float(), rtol=1e-5, atol=1e-4)
 
 
-@pytest.mark.parametrize("packed", [False, True], ids=["broadcast_bias", "packed_gqa"])
-def test_mla_score_max_composition(packed):
-    q, k, v = _inputs(torch.float16, sq=67, sk=128)
+@pytest.mark.parametrize(("packed", "d_qk", "d_v"), [(False, 192, 128), (True, 192, 128), (False, 64, 64)], ids=["mla_bias", "mla_packed_gqa", "d64_bias"])
+def test_score_max_composition(packed, d_qk, d_v):
+    q, k, v = _inputs(torch.float16, sq=67, sk=128, d_qk=d_qk, d_v=d_v)
     scale = -0.125
     bias = None
     if packed:

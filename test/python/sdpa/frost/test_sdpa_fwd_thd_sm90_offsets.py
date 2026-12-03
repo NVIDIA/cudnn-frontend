@@ -206,7 +206,7 @@ def _check(lens_q, lens_kv, packed, stor, geom, mask, stats=None, skip=()):
             qb = packed["q"][cu_q : cu_q + nq].permute(1, 0, 2).unsqueeze(0)
             kb = packed["k"][cu_k : cu_k + nkv].permute(1, 0, 2).unsqueeze(0)
             vb = packed["v"][cu_k : cu_k + nkv].permute(1, 0, 2).unsqueeze(0)
-            ref, lse_ref = _ref_sdpa_full(qb, kb, vb, scale=1.0 / math.sqrt(_D), return_stats=True, **_mask_ref_kwargs(mask))
+            ref, lse_ref = _ref_sdpa_full(qb, kb, vb, scale=1.0 / math.sqrt(qb.size(-1)), return_stats=True, **_mask_ref_kwargs(mask))
             got = stor["o"][o_starts[i] : o_starts[i] + nq].permute(1, 0, 2).unsqueeze(0)
             torch.testing.assert_close(got, ref, atol=5e-2, rtol=3e-2, msg=f"sequence {i}")
             if stats is not None:
@@ -351,12 +351,17 @@ def test_sm90_thd_cuda_graph_replay_reads_new_offsets():
         graph.reset()
 
 
-@pytest.mark.parametrize(("packing", "dtype", "scale"), [("token_major", torch.bfloat16, 0.125), ("head_major", torch.float16, -0.125)])
-def test_sm90_thd_mla_score_max_replay(packing, dtype, scale):
+@pytest.mark.parametrize(
+    ("packing", "dtype", "scale", "heads"),
+    [("token_major", torch.bfloat16, 0.125, 2), ("head_major", torch.float16, -0.125, 2), ("token_major", torch.bfloat16, 0.125, 128)],
+)
+def test_sm90_thd_mla_score_max_replay(packing, dtype, scale, heads):
     # Different Q/O/max origins exercise the packed row port independently of output storage.
     q_lengths, kv_lengths = [71, 37, 5], [85, 23, 0]
     pads = {"q": [2, 0, 1], "k": [5, 3, 0], "v": [0, 7, 0], "o": [6, 2, 0], "stats": [9, 3, 0]}
-    _, stor, geom, h = _run_padded_full(q_lengths, kv_lengths, pads, dtype=dtype, stats=packing, score_max=True, scale=scale, slack=24, handles=True)
+    _, stor, geom, h = _run_padded_full(
+        q_lengths, kv_lengths, pads, h_q=heads, h_kv=heads, dtype=dtype, stats=packing, score_max=True, scale=scale, slack=24, handles=True
+    )
     maxima = stor["stats"] if packing == "token_major" else stor["stats"].T
 
     def check(q_lens, kv_lens, starts):
@@ -396,18 +401,16 @@ def test_sm90_thd_mla_score_max_replay(packing, dtype, scale):
         graph.reset()
 
 
-@pytest.mark.parametrize("heads", [3, 32])
+@pytest.mark.parametrize("heads", [3, 32, 128])
 def test_sm90_packed_mla_causal_tile_order(heads):
     from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_NATURAL
 
     # Unequal lengths, partial tiles and a zero-Q sequence. Padded gaps also catch writes by idle CTAs.
     args = ([89, 0, 131], [97, 5, 80], {"q": [0, 8, 2], "o": [4, 2, 11], "stats": [2, 12, 1]})
 
-    def outputs(policy):
-        _, storage, _ = _run_padded(*args, h_q=heads, h_kv=heads, mask="causal", stats="token_major", score_max=True, sched_policy=policy)
-        return storage["o"], storage["stats"]
-
-    natural = outputs(SCHED_NATURAL)
-    lpt = outputs(SCHED_LPT)
-    for expected, actual in zip(natural, lpt):
-        assert torch.equal(expected, actual)
+    options = dict(h_q=heads, h_kv=heads, mask="causal", stats="token_major", score_max=True)
+    packed, natural, geom = _run_padded(*args, **options, sched_policy=SCHED_NATURAL)
+    _check(args[0], args[1], packed, natural, geom, "causal")
+    _, lpt, _ = _run_padded(*args, **options, sched_policy=SCHED_LPT)
+    for port in ("o", "stats"):
+        assert torch.equal(natural[port], lpt[port])
