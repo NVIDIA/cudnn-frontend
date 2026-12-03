@@ -23,16 +23,20 @@ def compare_outputs(actual, expected, precision, cfg, *, canonicalize=False, dis
     # versus deterministic reference bound, not a relaxed payload tolerance.
     torch.testing.assert_close(actual["dprob_tensor"], expected["dprob_tensor"], rtol=1e-5, atol=1e-5)
     if precision == "mxfp8":
-        shared.assert_bytes(actual["d_col_tensor"], convert(expected["d_col_tensor"]))
         m, n = sum(cfg["group_m_list"]), 2 * cfg["n"]
         shared.assert_bytes(
             shared.logical_scales(actual["sfd_row_tensor"], m, n),
             convert(shared.logical_scales(expected["sfd_row_tensor"], m, n), block=1),
         )
-        shared.assert_bytes(
-            shared.column_scales(actual["sfd_col_tensor"], n, cfg["group_m_list"], discrete_col),
-            convert(shared.column_scales(expected["sfd_col_tensor"], n, cfg["group_m_list"], discrete_col), axis=0),
-        )
+        if actual["d_col_tensor"] is None:
+            assert actual["sfd_col_tensor"] is None
+            assert expected["d_col_tensor"] is None and expected["sfd_col_tensor"] is None
+        else:
+            shared.assert_bytes(actual["d_col_tensor"], convert(expected["d_col_tensor"]))
+            shared.assert_bytes(
+                shared.column_scales(actual["sfd_col_tensor"], n, cfg["group_m_list"], discrete_col),
+                convert(shared.column_scales(expected["sfd_col_tensor"], n, cfg["group_m_list"], discrete_col), axis=0),
+            )
     else:
         shared.assert_bytes(actual["amax_tensor"], expected["amax_tensor"])
 
@@ -76,21 +80,46 @@ def test_rubin_expert_column_scales(discrete):
     compare_outputs(actual, legacy, "mxfp8", cfg, canonicalize=True, discrete_col=True)
 
 
-@pytest.mark.parametrize("precision", ["mxfp8", "nvfp4", "nvfp4_ue5m3"])
-def test_rubin_changed_input_graph(precision):
+@pytest.mark.parametrize("canonical", [False, True], ids=["interleaved_32", "gate_then_up"])
+@pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
+@pytest.mark.parametrize("discrete_col_sfd", [False, True], ids=["global_col_scales", "expert_col_scales"])
+@pytest.mark.parametrize("n", [128, 256])
+def test_rubin_optional_column_outputs(canonical, discrete, discrete_col_sfd, n):
+    torch.manual_seed(401)
+    cfg, inputs = shared.problem(n=n)
+    options = dict(discrete=discrete, discrete_col_sfd=discrete_col_sfd, deterministic=False)
+    legacy = shared.run(cfg, inputs, canonical=False, **options)
+    shared.check_ref_grouped_gemm_dswiglu(inputs, legacy, {**cfg, "discrete_col_sfd": discrete_col_sfd})
+    if canonical:
+        inputs = {**inputs, "c_tensor": shared.unpair(inputs["c_tensor"]).squeeze(-1).contiguous()}
+    full = shared.run(cfg, inputs, canonical=canonical, **options)
+    compare_outputs(full, legacy, "mxfp8", cfg, canonicalize=canonical, discrete_col=discrete_col_sfd)
+    full = {key: value.clone() if value is not None else None for key, value in full.items()}
+    expected = {**full, "d_col_tensor": None, "sfd_col_tensor": None}
+    for _ in range(2):
+        row_only = shared.run(cfg, inputs, canonical=canonical, generate_d_col=False, **options)
+        compare_outputs(row_only, expected, "mxfp8", cfg)
+    # Switching back must retain the column layout after the row-only plan.
+    restored = shared.run(cfg, inputs, canonical=canonical, **options)
+    compare_outputs(restored, full, "mxfp8", cfg, discrete_col=discrete_col_sfd)
+
+
+@pytest.mark.parametrize("precision,generate_d_col", [("mxfp8", True), ("mxfp8", False), ("nvfp4", True), ("nvfp4_ue5m3", True)])
+def test_rubin_changed_input_graph(precision, generate_d_col):
     cfg, inputs = shared.problem(n=128, group_m=(256,), precision=precision)
     inputs["c_tensor"] = shared.unpair(inputs["c_tensor"]).squeeze(-1).contiguous()
     dprob = torch.zeros_like(inputs["prob_tensor"], dtype=torch.float32)
-    shared.run(cfg, inputs, canonical=True, deterministic=False, dprob=dprob)
+    options = dict(canonical=True, deterministic=False, generate_d_col=generate_d_col)
+    shared.run(cfg, inputs, dprob=dprob, **options)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         dprob.zero_()
-        captured = shared.run(cfg, inputs, canonical=True, deterministic=False, dprob=dprob)
+        captured = shared.run(cfg, inputs, dprob=dprob, **options)
     for value in (0.5, -0.25, 0.5):
         inputs["c_tensor"].fill_(value)
         graph.replay()
         saved = {key: tensor.clone() if tensor is not None else None for key, tensor in captured.items()}
-        expected = shared.run(cfg, inputs, canonical=True, deterministic=False)
+        expected = shared.run(cfg, inputs, **options)
         compare_outputs(saved, expected, precision, cfg)
 
 

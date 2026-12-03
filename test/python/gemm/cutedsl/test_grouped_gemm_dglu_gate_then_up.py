@@ -104,7 +104,7 @@ def problem(n=256, group_m=(256, 0, 512), b_major="k", precision="mxfp8"):
     return cfg, inputs
 
 
-def run(cfg, inputs, *, canonical, discrete=False, discrete_col_sfd=False, dbias=False, dprob=None, deterministic=None):
+def run(cfg, inputs, *, canonical, discrete=False, discrete_col_sfd=False, dbias=False, dprob=None, deterministic=None, generate_d_col=True):
     from cudnn import grouped_gemm_dglu_wrapper_sm100
 
     b, sfb = inputs["b_tensor"], inputs["sfb_tensor"]
@@ -138,6 +138,7 @@ def run(cfg, inputs, *, canonical, discrete=False, discrete_col_sfd=False, dbias
         b_major=cfg["b_major"],
         discrete_col_sfd=discrete_col_sfd,
         generate_dbias=dbias,
+        generate_d_col=generate_d_col,
         deterministic=not dbias if deterministic is None else deterministic,
         use_dynamic_sched=True,
         glu_layout="gate_then_up" if canonical else "interleaved_32",
