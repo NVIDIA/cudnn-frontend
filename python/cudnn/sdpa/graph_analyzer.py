@@ -1296,6 +1296,11 @@ class SdpaBinding:
     ragged_dq: Any = None
     ragged_dk: Any = None
     ragged_dv: Any = None
+    # The MXFP8 backward's four extra ragged payloads (``d128_thd_contract.MXFP8_EXTRA_ORIGIN_PORTS``).
+    ragged_q_T: Any = None
+    ragged_k_T: Any = None
+    ragged_do_T: Any = None
+    ragged_do_f16: Any = None
 
     # Built once on first use and reused. Rebuilding it per execute cost ~1.3 us
     # per bound operand: three passes over the bound list and five dict
@@ -1379,6 +1384,10 @@ class SdpaBinding:
                 self.ragged_dq,
                 self.ragged_dk,
                 self.ragged_dv,
+                self.ragged_q_T,
+                self.ragged_k_T,
+                self.ragged_do_T,
+                self.ragged_do_f16,
             )
             if t is not None
         ]

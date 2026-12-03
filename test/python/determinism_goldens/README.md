@@ -10924,7 +10924,9 @@ The per-tensor FP8 row `sdpa_bwd_sm107_fp8` (20605) follows on its own branch: `
 `test_graph_thd_fp8_padded_origins` (NaN / 448 gaps in every port; MHA/GQA; unmasked and causal) and
 `test_graph_thd_fp8_origins_rebind`. The packed run is checked against the fp8 oracle, and the padded run must give
 each sequence the same dQ / dK / dV bytes and amax values, with every output gap row unwritten. The bf16-dS diagnostic
-twin declines bound offsets.
+twin declines bound offsets. The MXFP8 row `sdpa_bwd_sm107_mxfp8` (20606, block-scaled P-b chain) adds the same pair in
+`test_sdpa_bwd_thd_mxfp8_sm107.py` (`test_graph_thd_mxfp8_padded_origins`, `test_graph_thd_mxfp8_origins_rebind`) over its
+thirteen ragged ports. The scale factors stay packed per sequence tile, and the P-c bf16-dS twin declines bound offsets.
 
 From `test/python`:
 
@@ -10932,4 +10934,5 @@ From `test/python`:
 python -m pytest sdpa/frost/test_sdpa_bwd_thd_sm107.py -m L0 \
   -k "independent_origins or rebind_and_replay or change_addresses_only"
 python -m pytest sdpa/frost/test_sdpa_bwd_thd_fp8_sm107.py -m L0 -k "padded_origins or origins_rebind"
+python -m pytest sdpa/frost/test_sdpa_bwd_thd_mxfp8_sm107.py -m L0 -k "padded_origins or origins_rebind"
 ```
