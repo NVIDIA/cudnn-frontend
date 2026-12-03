@@ -1149,12 +1149,11 @@ def test_knob_request_pack_gqa_on_mha_is_identity():
     assert _sm100_half_owner(g) in _eligible(g, engines.SdpaFwdKnobs(pack_gqa=True))
 
 
-def test_knob_request_pack_gqa_no_pow2_group_rejects_engine():
-    # GQA ratios 3 and 5 share no factor with tile_m (128): nothing can be
-    # packed, so an explicit pack_gqa=True is not honorable (never degraded).
-    g = _mk_gqa_graph(6, 2)
-    assert not _eligible(g, engines.SdpaFwdKnobs(pack_gqa=True))
-    assert not _eligible(_mk_gqa_graph(10, 2), engines.SdpaFwdKnobs(pack_gqa=True))
+def test_knob_request_pack_gqa_no_pow2_group_packs_whole_on_the_single_q_tile_only():
+    # GQA ratios 3 and 5 share no factor with tile_m (128): only the D128 single-Q
+    # decode tile packs them, whole (dead tail rows); every other owner declines.
+    for h_q, h_kv in ((6, 2), (10, 2)):
+        assert _eligible(_mk_gqa_graph(h_q, h_kv), engines.SdpaFwdKnobs(pack_gqa=True)) == {"sdpa_fwd_sm100_d128_single_q"}
 
 
 def test_knob_request_pack_gqa_partial_group_on_wired_flavors_only():
@@ -1195,6 +1194,9 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     # The SM90 batch-invariant class runs the three-WG body, so it packs as that row does.
     sm90_bi = "sdpa_fwd_sm90_bi"
     assert by_name[sm90_bi].pack_gqa_partial_d_shapes == by_name[native_sm90].pack_gqa_partial_d_shapes
+    # The SM100 class runs the single-Q body, so it packs as that row does.
+    sm100_bi = "sdpa_fwd_sm100_bi"
+    assert by_name[sm100_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_single_q"].pack_gqa_partial_d_shapes
     native_sm120 = engines.engine_name(arch="sm120")
     assert by_name[native_sm120].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
     assert by_name["sdpa_fwd_sm120_d512_paired"].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
@@ -1227,6 +1229,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             "sdpa_fwd_sm107_d512_2x2",
             native_sm90,
             sm90_bi,
+            sm100_bi,
             native_sm120,
             "sdpa_fwd_sm120_d512_paired",
             *small_half_owners,

@@ -186,7 +186,7 @@ def test_adapter_signatures_append_the_score_kwargs():
 
     ctor = inspect.signature(SdpaFwdDsl.__init__).parameters
     # ... followed by the resident-block operands of the Rubin small tiles (sample_bias / sample_kv_mask) and their knobs,
-    # then the in-launch reduction of a split (cluster_reduce), then the SM90 batch-invariant class's switch.
+    # then the in-launch reduction of a split (cluster_reduce), then the batch-invariant classes' switch.
     j = list(ctor).index("sample_score_max")
     assert list(ctor)[j:] == [
         "sample_score_max",
