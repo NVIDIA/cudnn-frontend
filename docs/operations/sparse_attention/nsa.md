@@ -43,11 +43,11 @@ Each component can be used independently or combined for the full NSA pipeline.
 
 ## Installation
 
-Install the cuDNN Frontend package; except on Windows ARM64, the CuTe DSL runtime
-it JITs through is a required dependency and comes with it:
+Install the cuDNN Frontend package with the `cutedsl` extra, which brings the CuTe DSL
+runtime it JITs through (not on Windows ARM64):
 
 ```bash
-pip install nvidia-cudnn-frontend
+pip install nvidia-cudnn-frontend[cutedsl]
 ```
 
 On Windows ARM64, the CuTe DSL and TVM-FFI runtime dependencies are excluded

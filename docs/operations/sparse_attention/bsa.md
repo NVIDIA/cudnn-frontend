@@ -27,10 +27,10 @@ BSA is implemented with Python CuTe DSL/JIT kernels.
 
 ## Installation
 
-Except on Windows ARM64, the CuTe DSL runtime is a required dependency, so the base install is enough:
+The CuTe DSL runtime comes with the `cutedsl` extra (not on Windows ARM64):
 
 ```bash
-pip install nvidia-cudnn-frontend
+pip install nvidia-cudnn-frontend[cutedsl]
 ```
 
 On Windows ARM64, the CuTe DSL and TVM-FFI runtime dependencies are excluded from the base installation, so the base install does not enable BSA there.

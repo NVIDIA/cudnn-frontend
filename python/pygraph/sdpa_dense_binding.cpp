@@ -5,6 +5,7 @@
 // predicates on a cache miss; every invocation checks fresh storage observations.
 #include "variant_pack.h"
 #include "sdpa_mxfp8_binding.h"
+#include "../extension_package.h"
 #include "cudnn_frontend.h"
 #include <memory>
 
@@ -178,7 +179,7 @@ class SdpaDenseBinder {
             quant_offset_ = py::cast<int64_t>(quant.attr("scratch_offset"));
             add(quant_offset_, 8);
             has_amax_  = py::cast<bool>(quant.attr("has_amax"));
-            fill_word_ = py::module_::import_("cudnn.frost.buffers").attr("fill_word_async");
+            fill_word_ = import_package("frost.buffers").attr("fill_word_async");
         }
         if (integer("split") < 1) invalid("native dense binding requires split >= 1");
         // Admitted split plans produce sink-free partials; combine folds it once.
@@ -349,7 +350,7 @@ class SdpaDenseBinder {
                 block_index_ = static_cast<size_t>(found - order.begin());
             }
         }
-        auto prep          = py::module_::import_("cudnn.sdpa.fwd.prepared");
+        auto prep          = import_package("sdpa.fwd.prepared");
         dense_layout_      = prep.attr("_dense_role_layout");
         pool_layout_       = prep.attr("_paged_pool_layout");
         table_layout_      = prep.attr("_paged_table_layout");

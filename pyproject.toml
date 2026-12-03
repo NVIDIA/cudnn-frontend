@@ -48,11 +48,9 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 
-dependencies = [
-    # These runtimes do not ship Windows ARM64 packages.
-    "nvidia-cutlass-dsl[cu13]>=4.8.0; sys_platform != 'win32' or platform_machine != 'ARM64'",
-    "apache-tvm-ffi>=0.1.11; sys_platform != 'win32' or platform_machine != 'ARM64'",
-]
+# The graph API and the cuDNN backend engines need only the native extension. The CuTeDSL runtime is the
+# `cutedsl` extra: `import cudnn` never imports it, and FROST engines decline when it is missing.
+dependencies = []
 
 [project.urls]
 "Homepage" = "https://github.com/NVIDIA/cudnn-frontend"
@@ -64,15 +62,10 @@ dependencies = [
 
 [project.optional-dependencies]
 cutedsl = [
-    # nvidia-cutlass-dsl and apache-tvm-ffi moved to the required [project]
-    # dependencies above; this extra is what is left of the old CuTeDSL group.
-    # Naming cuda-python here is belt-and-braces rather than load-bearing: the
-    # required nvidia-cutlass-dsl pulls nvidia-cutlass-dsl-libs-base, which itself
-    # requires cuda-python>=12.8, so a plain `pip install nvidia-cudnn-frontend`
-    # already has it. Keeping it spelled out pins the dependency to this package
-    # instead of to a transitive detail of the DSL's packaging, and keeps
-    # `pip install nvidia-cudnn-frontend[cutedsl]` resolving for everyone who
-    # still writes it that way.
+    # The CuTeDSL runtime of the FROST engines and the frontend-only OSS kernels. These runtimes do not
+    # ship Windows ARM64 packages.
+    "nvidia-cutlass-dsl[cu13]>=4.8.0; sys_platform != 'win32' or platform_machine != 'ARM64'",
+    "apache-tvm-ffi>=0.1.11; sys_platform != 'win32' or platform_machine != 'ARM64'",
     "cuda-python",
 ]
 comm = [

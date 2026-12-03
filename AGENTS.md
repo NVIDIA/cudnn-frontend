@@ -43,14 +43,14 @@ The C++ build uses `-Werror` (`/WX` on MSVC) with `-Wall -Wextra -Wpedantic` —
 Python (editable; compiles the nanobind extension via CMake):
 
 ```bash
-pip install -e .              # graph API + the OSS CuTeDSL kernels (nvidia-cutlass-dsl, cuda-python, tvm-ffi; framework-neutral)
-                              # ".[cutedsl]" still resolves -- it now holds only cuda-python, which the DSL pulls in anyway
+pip install -e .              # graph API + cuDNN backend engines (no CuTeDSL; FROST engines decline)
+pip install -e ".[cutedsl]"   # + the FROST engines and OSS CuTeDSL kernels (nvidia-cutlass-dsl, cuda-python, tvm-ffi; framework-neutral)
 pip install -e ".[cutile]"    # + the cuTile linear-attention engines (cuda-tile; needs a system tileiras)
 pip install --group torch      # + torch for the CuTeDSL APIs (torch, torch-c-dlpack-ext)
 pip install --group jax        # + jax for the CuTeDSL APIs (jax >= 0.9.1; XLA entry points via cutlass.jax)
 ```
 
-`setup.py` honors env vars: `CUDNN_PATH`, `CUDA_PATH` / `CUDAToolkit_ROOT`, `DEBUG=1` (debug build), `CMAKE_BUILD_PARALLEL_LEVEL`, `CMAKE_GENERATOR`.
+`setup.py` honors env vars: `CUDNN_PATH`, `CUDA_PATH` / `CUDAToolkit_ROOT`, `DEBUG=1` (debug build), `CMAKE_BUILD_PARALLEL_LEVEL`, `CMAKE_GENERATOR`, `CUDNN_FRONTEND_PYTHON_NB_DOMAIN` (nanobind domain of the extension; set it for a vendored copy, see below).
 
 **Editable installs pin one checkout — a worktree or second clone is silently not under test.** `pip install -e .` installs a `sys.meta_path` finder whose `MAPPING` hard-codes the absolute path of the checkout it was installed from; meta-path finders run before `sys.path`, so `PYTHONPATH` cannot shadow it. Before trusting any measurement from a worktree or second clone, confirm the import actually resolves there: `python -c "import cudnn; print(cudnn.__file__)"`. If a deliberately destructive probe changes nothing, suspect the import path before the code.
 
@@ -89,7 +89,7 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 - `include/` is header-only: no `.cpp` files, no new required dependencies. Vendored third-party code lives in `include/cudnn_frontend/thirdparty/`.
 - Docs moves: check `/cudnn/<route>` and `/cudnn/latest/<route>` redirects against the navigation slugs. Shared Markdown pages need explicit GitHub links alongside Fern site links; see [docs/README.md](docs/README.md).
 - Every new frontend-only Python API needs: public functions, lazy export in `python/cudnn/ops/__init__.py`, docs under `docs/operations/<family>/`, and pytest coverage under `test/python/<op>/cutedsl/`. The checklist in [python/cudnn/AGENTS.md](python/cudnn/AGENTS.md) and the `cutedsl-kernel-integration` skill are canonical.
-- Frontend-only OSS APIs are experimental; keep the lazy-import boundary intact (no eager `torch`/`cutlass` imports at `cudnn` import time). CuTeDSL is a required dependency now, but a tensor framework is not, and `import cudnn` still has to stay cheap.
+- Frontend-only OSS APIs are experimental; keep the lazy-import boundary intact (no eager `torch`/`cutlass` imports at `cudnn` import time). CuTeDSL is the `cutedsl` extra and a tensor framework is not a dependency at all: `import cudnn` must work without either and stay cheap.
 - The `nvidia-cutlass-dsl` floor must not exceed the lowest version any downstream pins exactly or caps: vLLM, SGLang, FlashInfer, TransformerEngine, Megatron-LM, and PyTorch's `torch/_native/cutedsl_utils.py` allowlist (4.8.0 as of 2026-11, set by vLLM/SGLang `==4.8.0`). Re-check them before raising it. Every backend/kernel gates the DSL version at runtime and declines with an error that names the version — never assume the installed DSL satisfies your kernel. [python/cudnn/AGENTS.md](python/cudnn/AGENTS.md) **Rule 7** is canonical; cite it in review.
 - Version lives in three places that must stay in sync: `CMakeLists.txt` (`project(... VERSION ...)`), `include/cudnn_frontend_version.h`, `python/cudnn/__init__.py` (`__version__`).
 - Runtime debugging: set `CUDNN_FRONTEND_LOG_INFO=1` and `CUDNN_FRONTEND_LOG_FILE=stderr` for FE logs; backend logs via `CUDNN_LOGLEVEL_DBG=3 CUDNN_LOGDEST_DBG=stderr`.
@@ -100,6 +100,8 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 - Never delete an existing log or diagnostic statement in a cleanup/refactor — several were added after repeated hard-to-repro failures and are the only tripwire for a recurrence (review on PR #280). If one looks redundant, ask before removing.
 - Every new source file needs the repo's SPDX/license header (flagged in review on PR #747) — enforced by the `spdx-license-header` pre-commit hook.
 - Changing any FROST SDPA `Capabilities` field that affects graph eligibility, or adding/retiring an `EngineSpec`, updates the affected architecture section under [python/cudnn/sdpa/frost/support/](python/cudnn/sdpa/frost/support/README.md) in the same commit. Use its template and SM90 example for sections not yet migrated; mark unchecked scopes pending. The old `SUPPORT_MATRIX_TRACKER.md` is historical reference. A change confined to knob domains (`tile_ms`, `sched_policies`, ...) is exempt; a support-preserving refactor still updates moved source links and engine identities. [python/cudnn/sdpa/AGENTS.md](python/cudnn/sdpa/AGENTS.md) **Rule S2** is canonical for the exact scope; cite it in review.
+- **Vendoring.** `scripts/export_vendored_subset.py` copies the modules a downstream project imports into another package root and renames the torch operator namespace and the on-disk cache directories, so the copy can share a process with an installed `nvidia-cudnn-frontend`. It recognizes only these spellings: `cudnn` imports; module paths as whole string literals (`"cudnn.engines.manifest"`) or relative names; operators as `"cudnn::op"`, `torch.library.Library("cudnn", ...)` or `torch.ops.cudnn`; cache directory names as literals starting with `cudnn_frontend`. Detector: `test/python/core/test_vendored_subset.py`.
+- The native extension never names its package. C++ imports and process-wide registrations (tvm-ffi global functions) go through `import_package()` / `extension_package()` in `python/extension_package.h`, so a vendored copy built with its own `CUDNN_FRONTEND_PYTHON_NB_DOMAIN` loads only itself. Detector: `test_copy_serves_sdpa_without_the_original_package`.
 
 ## Code, comments and tests
 

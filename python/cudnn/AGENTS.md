@@ -8,7 +8,7 @@ The `cudnn` Python package: nanobind-backed graph API plus pure-Python **fronten
 - Never add an eager `import torch` / `import cutlass` to `__init__.py` or anything it imports transitively. Kernel modules import them at top level, so they must be reachable only through the lazy table.
 - A function may share a name with its implementation module; Python installs an imported submodule on its parent, bypassing module `__getattr__`. Check direct-submodule, sibling-symbol and public-symbol import orders in fresh interpreters. Detector: `test_ops_callable_exports_survive_import_order` in `test/python/core/test_import_boundaries.py`.
 - FROST GEMM shared compiler/codegen helpers publish explicit export mappings onto the selected family module. Shared executors use bounded generic runtime interfaces; family subclasses bind `TileConfig` and `GemmBinding`. Keep concrete type imports in family modules; no wildcard family imports back into shared modules. Check facade-first and direct-family-first imports in fresh processes under both `CUDNN_FRONTEND_GEMM_ARCH_FAMILY=sm100|sm120`.
-- Reuse the required CuTeDSL dependencies (`pyproject.toml` `[project] dependencies`) unless a kernel needs a new package. The `[cutedsl]` extra holds only `cuda-python`.
+- Reuse the CuTeDSL dependencies of the `[cutedsl]` extra (`pyproject.toml` `[project.optional-dependencies]`) unless a kernel needs a new package. The base install has no Python dependencies: a path the cuDNN backend engines serve must not import `cutlass` or `tvm_ffi`.
 
 ## Hard rules
 

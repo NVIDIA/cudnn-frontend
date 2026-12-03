@@ -19,6 +19,7 @@ process it stays, so an in-process assertion would pass for the wrong reason.
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -607,3 +608,45 @@ for name in ("sdpa_forward_jax", "sdpa_backward_jax"):
 """)
     assert "cudnn.sdpa.jax_runtime" not in modules
     assert "cudnn.sdpa.jax_api" not in modules
+
+
+_NO_CUTEDSL = """
+import sys
+class _NoCuteDsl:
+    # The base install, without the cutedsl extra: cutlass and tvm_ffi are not installed.
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("cutlass", "tvm_ffi"):
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+sys.meta_path.insert(0, _NoCuteDsl())
+"""
+
+
+@pytest.mark.L0
+def test_torch_provider_serves_without_the_cutedsl_runtime():
+    """The cuDNN backend engines serve PyTorch's SDPA without the cutedsl extra; FROST declines instead of failing."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0):
+        pytest.skip("needs an SM90+ GPU")
+    import cudnn
+
+    probe = _NO_CUTEDSL + """
+import json, torch, torch.nn.functional as F
+from torch.nn.attention import sdpa_kernel, SDPBackend
+import cudnn.torch as provider
+handle = provider.install_sdpa_overrides()
+torch.manual_seed(0)
+q, k, v = (torch.randn(2, 4, 256, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(3))
+with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+    out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+out.sum().backward()
+ref = F.scaled_dot_product_attention(*(t.detach().float() for t in (q, k, v)), is_causal=True)
+handle.remove()
+print("@@" + json.dumps({"calls": provider.calls, "err": (out.float() - ref).abs().max().item(), "cutlass": "cutlass" in sys.modules}))
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(Path(cudnn.__file__).parents[1]), os.environ.get("PYTHONPATH", "")]))
+    run = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env)
+    assert run.returncode == 0, run.stderr[-2000:]
+    result = json.loads(next(ln for ln in run.stdout.splitlines() if ln.startswith("@@"))[2:])
+    assert result["calls"]["fwd"] == 1 and result["calls"]["bwd"] == 1, result
+    assert result["err"] < 2e-2, result
+    assert not result["cutlass"]

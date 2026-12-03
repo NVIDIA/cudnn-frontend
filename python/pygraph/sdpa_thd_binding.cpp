@@ -6,6 +6,7 @@
 // native pack's observed storage/device and effective geometry are kept separate.
 #include "variant_pack.h"
 #include "sdpa_mxfp8_binding.h"
+#include "../extension_package.h"
 #include <memory>
 
 #include <algorithm>
@@ -235,7 +236,7 @@ class SdpaThdBinder {
             quant_offset_ = py::cast<int64_t>(quant.attr("scratch_offset"));
             add(quant_offset_, 8);
             has_amax_    = py::cast<bool>(quant.attr("has_amax"));
-            auto buffers = py::module_::import_("cudnn.frost.buffers");
+            auto buffers = import_package("frost.buffers");
             fill_word_   = buffers.attr("fill_word_async");
             zero_word_   = buffers.attr("memset_zero_async");
         }
@@ -281,7 +282,7 @@ class SdpaThdBinder {
             multiply(lse_span_, 4);
             lse_fill_plan_ = spec.attr("lse_fill_plan");
             if (lse_fill_plan_.is_none()) invalid("padded Stats strides must not overlap");
-            seed_stats_ = py::module_::import_("cudnn.frost.buffers").attr("apply_fill_plan");
+            seed_stats_ = import_package("frost.buffers").attr("apply_fill_plan");
             neg_inf_    = spec.attr("neg_inf");
         }
         if (py::hasattr(spec, "split_workspace") && !spec.attr("split_workspace").is_none()) {
