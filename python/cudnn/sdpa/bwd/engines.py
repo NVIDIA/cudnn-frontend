@@ -486,6 +486,14 @@ class Capabilities:
             )
 
 
+def _thd_offsets_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> Optional[str]:
+    """A THD graph always binds ragged offsets, and whether they equal prefix(lengths) is runtime data. A row that addresses
+    sequences at the length prefixes would silently mis-address a padded layout (cu_seqlens_padded), so it declines THD."""
+    if facts.thd and capabilities.thd and not capabilities.thd_ragged_offsets:
+        return "THD graphs bind ragged offsets (possibly padded), which this row does not read; it addresses sequences at the length prefixes"
+    return None
+
+
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", requested: Any = None) -> Optional[str]:
     """First reason this engine is not a candidate for these facts and tuning
     knobs, or ``None`` when lowering should perform the final feasibility check.
@@ -654,6 +662,9 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         if reason is not None:
             return reason
 
+    reason = _thd_offsets_mismatch(capabilities, facts)
+    if reason is not None:
+        return reason
     if facts.thd and capabilities.thd:
         if capabilities.thd_declared_totals and any(t is None or int(t) <= 0 for t in (facts.max_total_seq_len_q, facts.max_total_seq_len_kv)):
             return (
@@ -1774,7 +1785,9 @@ def _sm107_spec() -> EngineSpec:
     the gradients are PACKED ``[1, T, H, D]`` (packed BSHD rows; a padded token
     stride is served as declared), the per-sequence ``seq_len_q/kv`` arrive as
     ``(B,)`` tensors (the backward node has no ``cu_seq_len_*`` port) and a setup
-    launch builds the metadata on device -- no host cumsum.  The dS workspace is
+    launch builds the metadata on device -- no host cumsum.  Each port's bound ragged
+    offsets are its sequences' physical origins (padded THD is served; the lengths still
+    come from ``seq_len_q/kv``).  The dS workspace is
     BLOCKED over packed KV tokens (each sequence owns a 256-row-aligned block, the
     kernel's kv block, so no store needs a skip predicate; q columns uniform at the
     padded q envelope), the kernel reads the packed operands through descriptors
@@ -1831,9 +1844,11 @@ def _sm107_spec() -> EngineSpec:
             # rows (no workspace zero-fill) with per-sequence clipped output descriptors, GQA via per-Q-head partials over the
             # packed kv axis and one dQ launch per head chunk.  Requires the declared totals (the blocked workspace is sized at
             # build time) and packed BSHD rows; the fp8 and MXFP8 rows carry the same leg (the MXFP8 row over packed
-            # per-sequence-tile-padded scale factors).
+            # per-sequence-tile-padded scale factors).  Every port reads its bound ragged offsets (padded THD): the body
+            # addresses each sequence through per-port maps at its own origin.
             thd=True,
             thd_declared_totals=True,
+            thd_ragged_offsets=True,
             decode=False,  # prefill bodies: a 128-row q tile per iteration
             layouts=frozenset({"bshd"}),
             deterministic=True,  # dense only: _sm107_half_mismatch declines a deterministic THD graph
@@ -1853,6 +1868,7 @@ def _sm107_d256_two_by_two_spec() -> EngineSpec:
         partial(lower_dsl_bwd, api_type=_SM107_D256_2X2),
         thd=False,
         thd_declared_totals=False,
+        thd_ragged_offsets=False,
     )
 
 

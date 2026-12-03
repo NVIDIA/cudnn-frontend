@@ -11513,3 +11513,28 @@ Sanitizers use `CUDNN_TEST_NO_ISOLATION=1`, `--report-api-errors no`,
 `--target-processes all`, `--error-exitcode 99`, and pytest `-m L0 -k
 'interleave128_boundaries or default_and_advertised_geometry' -s` on the
 ordinary GLU, H+amax layout and H+quant gate-order suites.
+
+## SM107 D256 half backward over bound THD ragged offsets — 2026-12-02 (PT)
+
+`sdpa_bwd_sm107_d256_f16_4x1` (20632) now reads every port's bound ragged offsets, so padded THD layouts
+(`cu_seqlens_padded`) are served instead of declined. `test_sdpa_bwd_thd_sm107.py` adds, for this engine:
+
+- `test_graph_independent_origins`: each port at its own physical origin with NaN / 1e4 gaps, checked against the FP64
+  reference with every gap byte unchanged (MHA/GQA; unmasked, top-left, bottom-right, window);
+- `test_origins_rebind_and_replay`: new origins on a prepared plan, standalone and through a CUDA Graph replay;
+- `test_graph_origins_change_addresses_only`: the same sequences at shifted origins give byte-identical dQ/dK/dV per
+  sequence, and a neighbor's changed dO leaves the other sequences' bytes unchanged while the changed sequence's differ.
+
+On cc 10.7 (torch 2.15.0a0, CUDA 13.5, cuDNN 9.30.0, CuTe DSL 4.8.0a0) the origin cases failed on the parent revision (gap
+bytes overwritten, or the standalone row declined) and passed with this change. The dense
+`test_sdpa_bwd_d256_implementation_determinism.py` cases were recorded into fresh directories from the parent revision and
+from this change on that runtime: the 20 records (20610, 20629, 20632, 20633) are byte-identical, so the dense lowering is
+unchanged. This runtime has no committed baseline, and no golden was added or replaced. Deterministic mode still declines
+THD graphs on this row. General batch invariance is not claimed.
+
+From `test/python`:
+
+```bash
+python -m pytest sdpa/frost/test_sdpa_bwd_thd_sm107.py -m L0 \
+  -k "independent_origins or rebind_and_replay or change_addresses_only"
+```
