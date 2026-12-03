@@ -2128,6 +2128,7 @@ cudnn.tensor_reordering.value
 cudnn.torch
 cudnn.torch.SdpaOverrides
 cudnn.torch.SdpaOverrides.remove
+cudnn.torch.SdpaOverrides.varlen_rejection_reasons
 cudnn.torch.calls
 cudnn.torch.install
 cudnn.torch.install_sdpa_overrides
