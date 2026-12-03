@@ -14,9 +14,14 @@ D256_MXFP8 = "sdpa_bwd_sm100_d256_mxfp8"
 MXFP8_PAIR_HEADS = ((64, 64), (128, 128), (192, 128))
 
 
+def d128_fp8_on_pair(d, window_left, deterministic):
+    """Unwindowed D128 runs the pair, and so does every deterministic graph: the accumulation body's dQ is atomic."""
+    return (window_left is None and d == 128) or bool(deterministic)
+
+
 def select_d128_fp8(facts):
-    """prepared_sm100_d128_fp8.compile_plan: unwindowed D128 runs the pair; everything else the accumulation body."""
-    return D128_FP8_PAIR if facts.window_left is None and facts.d_qk == 128 else D128_FP8_ACCUMULATION
+    """prepared_sm100_d128_fp8.compile_plan: :func:`d128_fp8_on_pair` graphs run the pair; everything else the accumulation body."""
+    return D128_FP8_PAIR if d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic) else D128_FP8_ACCUMULATION
 
 
 def select_mxfp8(facts):

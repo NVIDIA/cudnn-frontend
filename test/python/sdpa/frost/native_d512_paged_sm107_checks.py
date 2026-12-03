@@ -127,8 +127,8 @@ def test_admission_and_config_boundaries():
                     facts = _f16_facts(d_qk=512, d_v=512, thd=thd, padded=True, has_paged_kv=True, page_size=16)
                     knobs = engines.SdpaFwdKnobs(cga=cga, pack_gqa=pack, split_kv=split)
                     why = engines.mismatch(caps, facts, knobs)
-                    # THD queries over pools ride the same body, unpacked and unsplit.
-                    assert (why is None) == (cga == 4 and (not thd or (not pack and split == 1))), (thd, knobs, why)
+                    # THD queries over pools ride the same body, packed or unpacked, unsplit.
+                    assert (why is None) == (cga == 4 and (not thd or split == 1)), (thd, knobs, why)
     params = config_sm100.TemplateParams(dtype_qkv=2, dtype_o=2, cta_mma=2, mma_2x2=True, paged_kv=True, page_size=16, seq_kv_lens_present=True)
     cfg, _ = config_sm107.make_cfg_d512_2x2(params)
     assert cfg.PAGED_KV and cfg.PAGE_SIZE == 16 and cfg.KV_SHARE == 2
