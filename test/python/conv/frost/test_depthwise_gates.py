@@ -30,12 +30,12 @@ def test_decline_before_import(monkeypatch, scenario, reason, entry):
 
     class NoKernel(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname, path=None, target=None):
-            if fullname.startswith("cudnn.conv.cutedsl.depthwise"):
+            if fullname.startswith("cudnn.conv.frost.depthwise"):
                 raise AssertionError("kernel imported before refusal: " + fullname)
 
     # Remove only module-cache entries, then restore them at fixture teardown.
     for name in list(sys.modules):
-        if name.startswith("cudnn.conv.cutedsl.depthwise"):
+        if name.startswith("cudnn.conv.frost.depthwise"):
             monkeypatch.delitem(sys.modules, name)
     monkeypatch.setattr(sys, "meta_path", [NoKernel(), *sys.meta_path])
     cc = (10, 0)

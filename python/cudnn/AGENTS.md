@@ -311,12 +311,8 @@ Follow the `cutedsl-kernel-integration` skill (`skills/cutedsl-kernel-integratio
 
 Use `conv/frost/fprop_heuristics.py` entry points and upstream dense analysis; keep
 only the private 2D reader in `conv/frost/family_analyzer.py`. Dense and 2D
-analysis do not share cache identity or cross-reader exception isolation. Keep
-host configuration and
-admission in the family module under `conv/frost/`, and device code under
-`conv/cutedsl/<family>/`. Reuse `ConvFamilyEngine` and `FamilySelector`; register
-an append-only manifest slot with `opt_in=True` explicitly. The shared graph
-grammar is broader than any one kernel: decline unsupported suffixes, layouts,
+analysis do not share cache identity or cross-reader exception isolation. Reuse `ConvFamilyEngine` and `FamilySelector`; register
+an append-only manifest slot with `opt_in=True` explicitly. Decline unsupported suffixes, layouts,
 precision, multiplier and padding before importing the kernel or compiling it.
 
 Use existing public knob meanings and complete replay records. Automatic

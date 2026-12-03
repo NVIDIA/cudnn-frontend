@@ -17,7 +17,7 @@ def compile_depthwise(facts, config):
     from cudnn.frost.compiled_cache import compile_cached
 
     name = ("depthwise_half_reuse", "depthwise_half_reuse", "depthwise_fast", "depthwise_scalar")[config.variant]
-    module = importlib.import_module("cudnn.conv.cutedsl.depthwise." + name)
+    module = importlib.import_module("cudnn.conv.frost.depthwise." + name)
     n, c, hi, wi = facts.image.dim
     _, _, ho, wo = facts.output.dim
     shape = (n, hi, wi, c, c, ho, wo, *facts.weight.dim[2:], *facts.stride, *facts.pre_padding, c, False, False, False)
