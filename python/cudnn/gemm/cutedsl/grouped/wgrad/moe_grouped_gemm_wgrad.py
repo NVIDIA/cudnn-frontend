@@ -80,8 +80,8 @@ class MoEGroupedGemmWgradBF16Kernel:
     :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream, so this kernel's setup
         (shared memory, barriers, scheduler state) overlaps that kernel's tail; every thread waits for that grid before
         its first global memory access. When the call launches the helper kernel (TensorRagged inputs, discrete output,
-        ``atomic_counter_claim``), the helper is launched the same way and waits at its start, so the chain is
-        previous kernel -> helper -> this kernel.
+        ``atomic_counter_claim`` without a caller's ``scheduler_counter``), the helper is launched the same way and waits
+        at its start, so the chain is previous kernel -> helper -> this kernel.
     :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
     """
 
@@ -191,6 +191,8 @@ class MoEGroupedGemmWgradBF16Kernel:
         self.atomic_counter_claim = atomic_counter_claim
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
+        # Set per trace by __call__: the helper resets the workspace counter only without a caller's scheduler_counter.
+        self._caller_counter = False
 
         self.cta_group = tcgen05.CtaGroup.TWO if use_2cta_instrs else tcgen05.CtaGroup.ONE
 
@@ -225,6 +227,27 @@ class MoEGroupedGemmWgradBF16Kernel:
     def get_workspace_bytes(self) -> int:
         # atomic_counter_claim: the scheduler's int32 tile counter follows the TMA descriptors.
         return self.get_desc_workspace_bytes() + (4 if self.atomic_counter_claim else 0)
+
+    def _check_scheduler_counter(self, scheduler_counter) -> bool:
+        """Trace time: whether the call claims from a caller's ``scheduler_counter``."""
+        if scheduler_counter is None:
+            return False
+        if not self.atomic_counter_claim:
+            raise ValueError("scheduler_counter requires atomic_counter_claim")
+        if scheduler_counter.element_type != cutlass.Int32:
+            raise ValueError("scheduler_counter must be int32")
+        # Every claim, the final empty one included, adds to its one element; a dynamic shape cannot be checked here.
+        elements = cute.size(scheduler_counter.shape)
+        if not cute.is_static(elements) or elements != 1:
+            raise ValueError("scheduler_counter must have one element")
+        return True
+
+    @cute.jit
+    def _claim_counter_ptr(self, workspace_ptr, scheduler_counter_ptr):
+        """The counter the clusters claim from: the caller's, else the workspace's."""
+        if cutlass.const_expr(scheduler_counter_ptr is not None):
+            return scheduler_counter_ptr
+        return self._get_sched_counter_ptr(workspace_ptr)
 
     @cute.jit
     def _get_sched_counter_ptr(self, workspace_ptr):
@@ -342,7 +365,9 @@ class MoEGroupedGemmWgradBF16Kernel:
         stream: cuda.CUstream,
         # Discrete-only: template tensor for a single expert's output (M, N) or (M, N, 1)
         out_single_expert: Optional[cute.Tensor] = None,
+        scheduler_counter: Optional[cute.Tensor] = None,
     ) -> None:
+        self._caller_counter = self._check_scheduler_counter(scheduler_counter)
 
         # =================================================================
         # Step 1: Transform to GEMM domain (2Dx2D)
@@ -452,7 +477,7 @@ class MoEGroupedGemmWgradBF16Kernel:
         # Step 6: Launch helper kernel when descriptors are needed
         # =================================================================
         # Builds A/B (TensorRagged only) + C (Discrete weight_mode only), and
-        # resets the atomic_counter_claim tile counter (block 0).
+        # resets the atomic_counter_claim workspace tile counter (block 0).
         # The WgradTensormapConstructor
         # is created inside the kernel body from the raw params — it has too
         # many Constexpr fields for MLIR serialization as a kernel argument.
@@ -474,7 +499,9 @@ class MoEGroupedGemmWgradBF16Kernel:
             b_op_helper = None
 
         needs_descriptors = self.input_order == WGradInputOrder.TensorRagged or self.weight_mode == MoEWeightMode.DISCRETE
-        if cutlass.const_expr(needs_descriptors or self.atomic_counter_claim):
+        # A caller's scheduler_counter leaves the helper no counter to reset.
+        needs_counter_reset = self.atomic_counter_claim and not self._caller_counter
+        if cutlass.const_expr(needs_descriptors or needs_counter_reset):
             self.helper_kernel(
                 offs,
                 workspace.iterator,
@@ -557,6 +584,7 @@ class MoEGroupedGemmWgradBF16Kernel:
             self.b_smem_layout_staged,
             self.c_smem_layout_staged,
             self.epi_tile,
+            scheduler_counter.iterator if cutlass.const_expr(scheduler_counter is not None) else None,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -630,7 +658,8 @@ class MoEGroupedGemmWgradBF16Kernel:
             )
             expert_idx = cute.arch.block_idx()[0]
             ctor.construct_and_write(expert_idx)
-        if cutlass.const_expr(self.atomic_counter_claim):
+        # A caller's scheduler_counter is never reset here: launches sharing it split one tile list.
+        if cutlass.const_expr(self.atomic_counter_claim and not self._caller_counter):
             if cute.arch.block_idx()[0] == cutlass.Int32(0):
                 counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
                 counter[0] = cutlass.Int32(0)
@@ -662,6 +691,7 @@ class MoEGroupedGemmWgradBF16Kernel:
         b_smem_layout_staged: cute.ComposedLayout,
         c_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
+        scheduler_counter_ptr=None,
     ):
         """GPU device kernel for MoE BF16 wgrad with CLC or atomic-counter scheduling."""
 
@@ -755,7 +785,7 @@ class MoEGroupedGemmWgradBF16Kernel:
             offs,
             cute.arch.block_idx(),
             cute.arch.grid_dim(),
-            counter_ptr=self._get_sched_counter_ptr(workspace_ptr) if cutlass.const_expr(self.atomic_counter_claim) else None,
+            counter_ptr=self._claim_counter_ptr(workspace_ptr, scheduler_counter_ptr) if cutlass.const_expr(self.atomic_counter_claim) else None,
             sched_storage=sched_storage,
         )
         scheduler.internal_init()
@@ -804,8 +834,8 @@ class MoEGroupedGemmWgradBF16Kernel:
         # Cluster wait
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
         # use_pdl: the setup above touches no global memory; the kernel before this one on the stream (the helper
-        # kernel, or the producer of A, B, the offsets or the output) may still be running, so every thread waits for
-        # it here. The helper itself waited for the producer, so this covers both.
+        # kernel, or the producer of A, B, the offsets, the output or the scheduler_counter) may still be running, so
+        # every thread waits for it here. The helper itself waited for the producer, so this covers both.
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
