@@ -149,10 +149,11 @@ def test_dsrelu_bf16_identity_weights_match_native(clamp_scale, tanh_mode, width
 
     The plain squared-ReLU dZ and the recomputed forward d_srelu use the native rounding points and
     operation order, so they equal the eager backward bit for bit. With the explicit
-    tanh_mode="accurate" the clamped ones may differ by one BF16 ulp on a small fraction of the
-    elements (FP32 Cephes tanh instead of libdevice tanhf, and dZ multiplies in the order
-    (dH * p) * 2c * (1 - t^2)). MUFU tanh.approx (the default) is held to the error criterion: dZ and
-    d_srelu not less accurate than native against the FP32 reference, with the measured ratio reported.
+    tanh_mode="accurate" the tanh is libdevice tanhf, the FP32 tanh eager PyTorch evaluates, so the
+    clamped d_srelu equals the eager forward bit for bit; the clamped dZ may differ by one BF16 ulp on a
+    small fraction of the elements, since it multiplies in the order (dH * p) * 2c * (1 - t^2). MUFU
+    tanh.approx (the default) is held to the error criterion: dZ and d_srelu not less accurate than
+    native against the FP32 reference, with the measured ratio reported.
     dprob is within the FP32 summation bound of the exact sum in either reduction mode, with the
     approx per-term allowance for tanh.approx.
     """
@@ -172,7 +173,7 @@ def test_dsrelu_bf16_identity_weights_match_native(clamp_scale, tanh_mode, width
         assert_bitwise_equal("d_srelu (plain)", out["d_srelu_tensor"][:routed, :, 0], h_native)
     elif tanh_mode == "accurate":
         assert_near_native("dZ (clamped accurate)", out["d_row_tensor"][:routed, :, 0], dz_native)
-        assert_near_native("d_srelu (clamped accurate)", out["d_srelu_tensor"][:routed, :, 0], h_native)
+        assert_bitwise_equal("d_srelu (clamped accurate)", out["d_srelu_tensor"][:routed, :, 0], h_native)
     else:
         native = native_backward(problem, z_save, prob, clamp_scale)
         assert_not_worse_than_native("dZ", out["d_row_tensor"], reference["dz"], native["dz"], routed=routed, report_ratio=report)
@@ -355,6 +356,38 @@ def test_dsrelu_bf16_dynamic_scheduler_matches_static():
     routed = problem["routed"]
     for key in ("d_row_tensor", "d_srelu_tensor", "dprob_tensor"):
         assert_bitwise_equal(f"{key} dynamic vs static", dynamic[key][:routed], static[key][:routed])
+
+
+@pytest.mark.L0
+def test_dsrelu_bf16_raster_bands_match_short_side_first(monkeypatch):
+    """Banded tile order only reorders whole tiles. With two-row bands over three N tiles the 5- and 3-row experts end in
+    a partial band and the 1-row expert keeps short side first; dZ, H and the deterministic dprob are bitwise those of
+    short-side-first order, every routed row is written, and dZ is not less accurate than native."""
+    from cudnn.gemm.cutedsl.grouped.dsrelu.moe_grouped_gemm_dsrelu import MoEGroupedGemmDsreluBf16Kernel
+
+    problem = make_problem([1280, 0, 768, 256], 640, 192, b_major="n", seed=96)
+    rows, n, routed = problem["rows"], problem["n"], problem["routed"]
+    z_save = make_z(rows, n, seed=97)
+    prob = make_prob(rows, seed=98)
+    outs = {}
+    for group in (0, 2):
+        monkeypatch.setattr(MoEGroupedGemmDsreluBf16Kernel, "RASTER_GROUP", group)
+        d_row, d_srelu = bf16_rows(rows, n, fill=float("nan")), bf16_rows(rows, n, fill=float("nan"))
+        dprob = torch.zeros((rows, 1, 1), dtype=torch.float32, device="cuda")
+        slots = dprob_slots(rows, n)
+        api = dsrelu_api(
+            problem, z_save, prob, d_row, dprob, d_srelu=d_srelu, dprob_workspace=slots, deterministic=True, tanh_clamp_scale=CLAMP_SCALE, tanh_mode="accurate"
+        )
+        assert api.check_support()
+        api.compile()
+        dsrelu_execute(api, problem, z_save, prob, d_row, dprob, d_srelu=d_srelu, dprob_workspace=slots, workspace=ws(api))
+        outs[group] = (d_row, d_srelu, dprob)
+    for name, short_side, banded in zip(("dZ", "H", "dprob"), outs[0], outs[2]):
+        assert not torch.isnan(banded[:routed]).any(), f"{name}: a routed tile was not written"
+        assert_bitwise_equal(f"{name} banded vs short side first", banded[:routed], short_side[:routed])
+    reference = reference_backward(problem, z_save, prob, CLAMP_SCALE)
+    native = native_backward(problem, z_save, prob, CLAMP_SCALE)
+    assert_not_worse_than_native("dZ", outs[2][0], reference["dz"], native["dz"], routed=routed)
 
 
 @pytest.mark.L0

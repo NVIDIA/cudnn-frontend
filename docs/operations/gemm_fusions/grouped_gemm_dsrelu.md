@@ -353,8 +353,8 @@ These are the block-scaled backend's tensors; the BF16 backend's are listed in
   - Must match the forward pass that produced `C`, like `tanh_clamp_scale`: the backward recomputes
     `t` and `D_srelu` from `C`
   - With `tanh_clamp_scale` set, `"approx"` is MUFU `tanh.approx.f32` (capped at 1) on both
-    backends, and `"accurate"` is the BF16 backend's Cephes-style FP32 `tanh`; the block-scaled
-    backend raises `ValueError` for it
+    backends, and `"accurate"` is the BF16 backend's FP32 `tanhf` from the CUDA math library; the
+    block-scaled backend raises `ValueError` for it
   - Without `tanh_clamp_scale` no `tanh` is evaluated, and both backends ignore the value
   - A NaN in `C` propagates on the BF16 backend in every mode; the block-scaled kernel maps it to
     +0, clamped or not

@@ -27,8 +27,8 @@ Per expert ``e`` and padded routed row ``m``::
 
 ``A`` is the gradient ``G`` of the FC2 output, ``B_e`` the FC2 weight viewed as ``(N, K)`` and
 ``Z_save`` (operand ``c``) the BF16 pre-activation the forward kernel wrote. ``t`` comes from the
-forward kernel's device helper :func:`clamped_srelu_t_f32` (same inline PTX: NaN-propagating relu,
-multiply by ``fp32(1/s)``, Cephes tanh or ``tanh.approx`` capped at 1) and ``c``, ``A`` and
+forward kernel's device helper :func:`clamped_srelu_t_f32` (the same instructions: NaN-propagating
+relu, multiply by ``fp32(1/s)``, then libdevice ``tanhf`` or ``tanh.approx`` capped at 1) and ``c``, ``A`` and
 ``p * A`` are explicit ``mul.rn.f32``, the instruction sequence of the forward ``H``. So ``H_rc``
 equals the forward ``H`` bit for bit when the forward ran with act_input == "saved", and the
 derivative uses the same ``t`` as the forward.
@@ -92,6 +92,7 @@ from ..moe_persistent_scheduler import (
     MoEPersistentTileScheduler,
     MoESchedulerParams,
     MoEWorkTileInfo,
+    resolve_raster_group,
 )
 from ..moe_sched_extension import (
     ContiguousGroupedGemmSchedExtension,
@@ -156,8 +157,8 @@ class MoEGroupedGemmDsreluBf16Kernel:
         as to the forward kernel: the PTX immediates ``fp32(s)`` and ``fp32(1/s)`` are derived from
         it the same way.
         ``None`` selects the plain squared-ReLU (``tanh_mode`` is then unused).
-    :param tanh_mode: ``"approx"`` (MUFU tanh.approx.f32 capped at 1) or ``"accurate"`` (the
-        forward kernel's Cephes PTX tanh), as in the forward kernel. No default: the API passes its own.
+    :param tanh_mode: ``"approx"`` (MUFU tanh.approx.f32 capped at 1) or ``"accurate"`` (libdevice
+        ``tanhf`` through ``cute.math.tanh``), as in the forward kernel. No default: the API passes its own.
     :param generate_h: Also write ``H_rc = bf16(p * A)``.
     :param weight_mode: ``MoEWeightMode.DISCRETE`` (per-expert pointer array) or ``DENSE``
         ([E, D, N] tensor).
@@ -490,6 +491,10 @@ class MoEGroupedGemmDsreluBf16Kernel:
 
     helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
+    # Rows (cluster tiles) per raster band: None picks it per compiled GEMM (resolve_raster_group) and 0 keeps short side
+    # first everywhere. Tests and experiments override it.
+    RASTER_GROUP: Optional[int] = None
+
     @cute.jit
     def __call__(
         self,
@@ -602,6 +607,7 @@ class MoEGroupedGemmDsreluBf16Kernel:
             cta_tile_shape_mnk=self.cta_tile_shape_mnk,
             cluster_shape_mn=self.cluster_shape_mn,
             use_dynamic_sched=self.use_dynamic_sched,
+            raster_group=resolve_raster_group(self.RASTER_GROUP, cute.size(a.shape, mode=[1]), self.use_dynamic_sched),
         )
         self.sched_params, grid = compute_grid(sched_params, max_active_clusters, self.use_2cta_instrs)
 
