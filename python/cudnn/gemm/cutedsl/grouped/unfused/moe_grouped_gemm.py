@@ -31,6 +31,7 @@ from ..moe_persistent_scheduler import (
     MoEPersistentTileScheduler,
     MoESchedulerParams,
     MoEWorkTileInfo,
+    resolve_raster_group,
 )
 from ..moe_utils import (
     MoEWeightMode,
@@ -481,6 +482,10 @@ class MoEGroupedGemmBf16Kernel:
     # __call__
     # ------------------------------------------------------------------
 
+    # Rows (cluster tiles) per raster band: None picks it per compiled GEMM (resolve_raster_group) and 0 keeps short side
+    # first everywhere. Tests and experiments override it.
+    RASTER_GROUP: Optional[int] = None
+
     @cute.jit
     def __call__(
         self,
@@ -645,6 +650,7 @@ class MoEGroupedGemmBf16Kernel:
                 cta_tile_shape_mnk=self.cta_tile_shape_mnk,
                 cluster_shape_mn=self.cluster_shape_mn,
                 use_dynamic_sched=self.use_dynamic_sched,
+                raster_group=resolve_raster_group(self.RASTER_GROUP, cute.size(a.shape, mode=[1]), self.use_dynamic_sched),
             )
         self.sched_params, grid = compute_grid(sched_params, max_active_clusters, self.use_2cta_instrs)
         self.buffer_align_bytes = 1024

@@ -574,6 +574,10 @@ _RELEASE_INT = _re.compile(r"^(\d+)")  # leading integer of one version componen
 
 _DSL_STATE = None
 _DSL_PRIMITIVES = None
+# The public wheel first: when the loaded files cannot be attributed, its version is the floor that is checked.
+_DSL_DISTS = ("nvidia-cutlass-dsl", "nvidia-cutlass-dsl-internal")
+_OWNER_PROBES = 16  # recorded files hashed at most to attribute the loaded cutlass package to one distribution
+_OWNER_PROBE_BYTES = 1 << 20  # only small files are hashed for that
 
 
 def cutedsl_state():
@@ -587,8 +591,12 @@ def cutedsl_state():
 
     ``version`` is ``(distribution, version)`` or None: the public wheel is
     nvidia-cutlass-dsl, internal RCs ship as nvidia-cutlass-dsl-internal, and
-    the two number themselves differently. Presence is what gates; the pair only
-    refines the message and feeds :func:`cutedsl_too_old`.
+    the two number themselves differently. When both are installed, the one
+    whose recorded files are the ``cutlass`` package on disk is reported
+    (:func:`_loaded_dsl_owner`); when the records cannot tell them apart the
+    public one is reported first, so an ambiguous install is held to the public
+    floor. Presence is what gates; the pair only refines the message and feeds
+    :func:`cutedsl_too_old`.
     """
     global _DSL_STATE
     if _DSL_STATE is None:
@@ -596,11 +604,13 @@ def cutedsl_state():
         import importlib.util
 
         try:
-            installed = importlib.util.find_spec("cutlass") is not None
+            spec = importlib.util.find_spec("cutlass")
         except (ImportError, ValueError):
-            installed = False
+            spec = None
+        installed = spec is not None
+        owner = _loaded_dsl_owner(spec.origin) if installed else None
         version = None
-        for dist in ("nvidia-cutlass-dsl", "nvidia-cutlass-dsl-internal"):
+        for dist in (owner,) if owner else _DSL_DISTS:
             try:
                 version = (dist, importlib.metadata.version(dist))
                 break
@@ -608,6 +618,77 @@ def cutedsl_state():
                 pass
         _DSL_STATE = (installed, version)
     return _DSL_STATE
+
+
+def _sha256_record_digest(path) -> str:
+    """The RECORD form of a file's sha256: unpadded urlsafe base64."""
+    import base64
+    import hashlib
+
+    with open(path, "rb") as f:
+        return base64.urlsafe_b64encode(hashlib.sha256(f.read()).digest()).rstrip(b"=").decode()
+
+
+def _dsl_record(dist, package):
+    """``{real path: (sha256, size)}`` of ``dist``'s RECORD entries inside the directory ``package``; {} if unreadable."""
+    import importlib.metadata
+    import os
+
+    out, real_dirs = {}, {}
+    try:
+        files = importlib.metadata.distribution(dist).files or ()
+        for entry in files:
+            if entry.hash is None or entry.hash.mode != "sha256":
+                continue
+            located = str(entry.locate())
+            parent = os.path.dirname(located)
+            if parent not in real_dirs:  # one realpath per directory, not per file: the DSL records thousands
+                real_dirs[parent] = os.path.realpath(parent)
+            path = os.path.join(real_dirs[parent], os.path.basename(located))
+            if path.startswith(package + os.sep):
+                out[path] = (entry.hash.value, getattr(entry, "size", None) or 0)
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        return {}
+    return out
+
+
+def _loaded_dsl_owner(origin):
+    """The distribution in ``_DSL_DISTS`` whose recorded files are the ``cutlass`` package at ``origin``, or None.
+
+    An internal build installed over the public wheel shares its directory and leaves the public metadata (e.g.
+    nvidia-cutlass-dsl 4.6.0) behind, so the version that names the code ``import cutlass`` runs is that of the
+    distribution whose recorded hashes match the files on disk. A file names its owner only where the two records
+    differ, so the initializer decides when its bytes differ; otherwise up to ``_OWNER_PROBES`` other small files that
+    both record with different bytes are hashed, and every one of them must name the same distribution. A namespace
+    package (no initializer), identical or unreadable records, or files matching neither record give None, and the
+    caller keeps the public-first order: an ambiguous install is held to the public version floor.
+    """
+    import os
+
+    if not isinstance(origin, str) or not os.path.isfile(origin):
+        return None
+    try:
+        init = os.path.realpath(origin)
+        package = os.path.dirname(init)
+        records = {dist: _dsl_record(dist, package) for dist in _DSL_DISTS}
+        listing = [dist for dist in _DSL_DISTS if init in records[dist]]
+        if len(listing) == 1:  # only one distribution installed this package: it owns it while the bytes are its own
+            return listing[0] if _sha256_record_digest(init) == records[listing[0]][init][0] else None
+        if not listing:
+            return None
+        public, internal = (records[dist] for dist in _DSL_DISTS)
+        telling = [p for p in public.keys() & internal.keys() if public[p][0] != internal[p][0] and max(public[p][1], internal[p][1]) <= _OWNER_PROBE_BYTES]
+        telling.sort(key=lambda p: (p != init, public[p][1], p))
+        owners = set()
+        for path in telling[:_OWNER_PROBES]:
+            digest = _sha256_record_digest(path)
+            matched = [dist for dist in _DSL_DISTS if digest == records[dist][path][0]]
+            if not matched:
+                return None
+            owners.update(matched)
+        return owners.pop() if len(owners) == 1 else None
+    except (OSError, ValueError):
+        return None
 
 
 def cutedsl_too_old(version, floor=CUTEDSL_MIN_VERSION):
