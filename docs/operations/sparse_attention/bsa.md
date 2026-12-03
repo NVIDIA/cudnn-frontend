@@ -337,6 +337,47 @@ installations provide CuTe DSL 4.8.0 or newer.
 Its internal Q/K/V quantizer is also implemented in CuTe DSL and is
 loaded lazily, so importing `cudnn` does not eagerly import it.
 
+## NVFP4 Q/K + Sage FP8 P/V forward (SM100/SM103 blk128)
+
+`block_sparse_attention_nvfp4_forward` is a forward-only API for SM100 and SM103
+using native `sparse_block_size=128`, MHA, and `D=128`. It accepts contiguous
+BF16 Q, K, and V tensors in `BHSD` layout, performs NVFP4 Q/K and Sage FP8 V
+quantization internally with private CuTe DSL kernels, and returns
+`TupleDict(o_tensor=o)` as contiguous BF16 `BHSD`:
+
+```python
+from cudnn.ops import block_sparse_attention_nvfp4_forward
+
+out = block_sparse_attention_nvfp4_forward(
+    q,
+    k,
+    v,
+    q2k_block_index,
+    block_sparse_num=4,
+    block_sizes=block_sizes,
+    q2k_block_nums=q2k_block_nums,
+    sparse_block_size=128,
+)["o_tensor"]
+```
+
+Quantization and architecture contract:
+
+- **Q and K (NVFP4)**: each token row is partitioned into 16-element head-dim
+  groups with one E4M3 scale factor (`min(amax / 6, 448)`) packed directly into
+  SM100 `tcgen05` `BlockScaledBasicChunk` layout (`[B, H, ceil(S / 128), 1024]`)
+  and packed E2M1 values (`[B, H, S, 64]`). K is centered by its per-`(batch, head)`
+  token mean before quantization, using a fixed-order deterministic reduction.
+- **P and V (Sage FP8)**: identical to the SM100/SM103 FP8 blk128 kernel—fused
+  rounded-P denominator normalization and per-`(head, channel)` E4M3 V scaling
+  shared across the batch and key sequence.
+- **Metadata and shapes**: accepts arbitrary positive Q/KV lengths (including
+  physical tails), fixed odd or even `block_sparse_num`, variable
+  `q2k_block_nums` (including empty zero rows), `block_sizes` of rank 1, 2, or
+  3 with entries in `[0, 128]`, and optional `kv_splits=1..256`.
+- **Requirements**: compute capability 10.0 or 10.3 and
+  `nvidia-cutlass-dsl >= 4.8.0`. The private quantizer module is lazily
+  imported on call, so `import cudnn` stays lightweight.
+
 ## Backward
 
 Backward is an explicit API rather than a registered PyTorch autograd
@@ -637,6 +678,7 @@ independent top-k selections, run slower than the base kernel.
 | SM100/SM103 | 64 (explicit) | BF16 | QK=128, V=128 | MHA |
 | SM100/SM103 | 64 | BF16 / FP8 E4M3 | QK=128, V=128 | MHA |
 | SM100/SM103 | 128 (explicit) | BF16 / FP8 E4M3 | QK=128, V=128 | MHA |
+| SM100/SM103 | 128 | BF16 / NVFP4 QK + FP8 PV | QK=128, V=128 | MHA |
 | SM100/SM103 | 128, `kpage=True` | BF16 | QK=128, V=128 | MHA, GQA, MQA |
 | SM100/SM103 | 64, `kpage=True` | BF16 | QK=128, V=128 | MHA |
 | SM90 | 64, `kpage=True` | BF16 | QK=128, V=128 | MHA |

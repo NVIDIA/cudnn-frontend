@@ -152,6 +152,7 @@ arbitrary user callbacks.
 | `DSA.dense_indexer_backward_wrapper` | bprop | BF16 Q/K/weights; BF16 or FP32 dK | Unverified | Not guaranteed | Not guaranteed |
 | `block_sparse_attention_forward` (blk64, `sparse_block_size=64`) | fprop | BF16 | Supported | Supported (cc 10.3 verified; cc 10.0 unverified) | Unverified |
 | `block_sparse_attention_forward` (blk64, `sparse_block_size=64`) | fprop | FP16 | Supported | Unsupported (the SM100/SM103 blk64 forward serves BF16 only) | Unverified |
+| `block_sparse_attention_nvfp4_forward` (blk128, `sparse_block_size=128`) | fprop | BF16 I/O (NVFP4 Q/K + Sage FP8 P/V) | Unsupported | Replay only (cc 10.3 verified; cc 10.0 unverified; quantized attention kernel is batch-invariant when payloads/scales are fixed) | Unsupported |
 | `block_sparse_attention_backward` (blk64, `sparse_block_size=64`; the default route and, on SM90, the `metadata=` route of `block_sparse_attention_backward_metadata`) | bprop | BF16 | Not guaranteed | Not guaranteed (cc 10.3 measured; cc 10.0 unverified; the prepared route is SM90-only) | Unverified |
 | `pygraph.custom_reduction` with `reduction_modifiers.argmax/argmin` (Torch finite-value rule; index output) | fprop | FP16, BF16, FP32 values; INT32 indices | Unverified | Supported (SM100, tested configurations); SM103 unverified | Unverified |
 | `pygraph.custom_reduction` with a direct FLOAT ADD body (sum output) | fprop | FP32 | Unverified | Supported (SM100, tested configurations); SM103 unverified | Unverified |
@@ -906,8 +907,13 @@ for replay, batch-invariance, and stress-test results.
   SM90: with prepared metadata (`block_sparse_attention_backward_metadata`,
   SM90 only) the single-group, whole-block route builds its CSR once and its dK
   and dV replay bitwise while dQ still differs; this does not raise the row's
-  status. GQA/MQA, head dimensions 64 and 96, BSHD, the blk128 paths, KPage and
-  FP8 are outside these rows.
+  status. `block_sparse_attention_nvfp4_forward` (SM100/SM103 blk128, forward
+  only) uses deterministic fixed-order K-mean and V-amax reductions and replays
+  bitwise on fixed inputs (verified on cc 10.3; cc 10.0 unverified), but its
+  public BF16 wrapper is Replay only because the Sage V scale is reduced across
+  the batch; with fixed quantized payloads and scales the underlying attention
+  kernel is bitwise batch-invariant. GQA/MQA, head dimensions 64 and 96, BSHD,
+  the other blk128 paths, KPage and FP8 are outside these rows.
 - Use a compatible CuTe DSL runtime, including `sm_107a` support for SM107.
 
 Linear-attention backends other than FROST and SM90 `gdn_hopper_cuda`, FP16 indexer inputs, MXFP4, paged indexer,

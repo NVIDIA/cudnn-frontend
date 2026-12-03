@@ -474,6 +474,74 @@ def block_sparse_attention_fp8_forward(
     return TupleDict(o_tensor=out)
 
 
+def block_sparse_attention_nvfp4_forward(
+    q_tensor: torch.Tensor,
+    k_tensor: torch.Tensor,
+    v_tensor: torch.Tensor,
+    q2k_block_index: torch.Tensor,
+    block_sparse_num: Optional[int] = None,
+    block_sizes: Optional[torch.Tensor] = None,
+    q2k_block_nums: Optional[torch.Tensor] = None,
+    *,
+    softmax_scale: Optional[float] = None,
+    sparse_block_size: int = 128,
+    kv_splits: int = 1,
+) -> TupleDict:
+    """Run SM100/SM103 NVFP4 Q/K + Sage FP8 P/V block-sparse attention with native blk128.
+
+    Q and K are quantized to block-scaled NVFP4 (E2M1 with one E4M3 scale per 16 head-dim elements;
+    K is centered by its per-(batch, head) token mean). P and V use Sage FP8 (E4M3 with per-channel
+    V scales shared across batch and sequence).
+    """
+    batch, heads, seqlen_q, seqlen_k = _validate_sage_inputs(q_tensor, k_tensor, v_tensor)
+    if softmax_scale is not None and (
+        isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float)) or not math.isfinite(softmax_scale) or softmax_scale <= 0.0
+    ):
+        raise ValueError(f"NVFP4 BSA softmax_scale must be a positive finite host scalar, got {softmax_scale}")
+    if type(sparse_block_size) is not int or sparse_block_size != 128:
+        raise ValueError("NVFP4 BSA currently supports only sparse_block_size=128")
+    if type(kv_splits) is not int or not 1 <= kv_splits <= 256:
+        raise ValueError("kv_splits must be an integer in [1, 256]")
+    arch = _device_arch(q_tensor)
+    if arch not in {100, 103}:
+        raise NotImplementedError(f"NVFP4 block sparse attention requires SM100 or SM103, found SM{arch}")
+
+    expected_prefix = (batch, heads, (seqlen_q + sparse_block_size - 1) // sparse_block_size)
+    _validate_sparse_metadata(
+        q2k_block_index,
+        q2k_block_nums,
+        block_sizes,
+        expected_prefix=expected_prefix,
+        num_kv_blocks=(seqlen_k + sparse_block_size - 1) // sparse_block_size,
+        device=q_tensor.device,
+        allowed_block_size_ranks=(1, 2, 3),
+    )
+    if block_sparse_num is None:
+        block_sparse_num = int(q2k_block_index.shape[-1])
+    if q2k_block_nums is None:
+        _validate_fixed_block_count(
+            block_sparse_num,
+            q2k_block_index.shape[-1],
+            require_even=False,
+        )
+
+    with torch.cuda.device(q_tensor.device):
+        from . import _interface
+
+        out = _interface.bsa_nvfp4_blk128_fwd(
+            q_tensor,
+            k_tensor,
+            v_tensor,
+            q2k_block_index,
+            block_sparse_num,
+            softmax_scale,
+            block_sizes=block_sizes,
+            q2k_block_nums=q2k_block_nums,
+            kv_splits=kv_splits,
+        )
+    return TupleDict(o_tensor=out)
+
+
 def block_sparse_attention_backward(
     do_tensor: torch.Tensor,
     q_tensor: torch.Tensor,
@@ -779,6 +847,7 @@ def kpage_prepare_layout(
 __all__ = [
     "block_sparse_attention_forward",
     "block_sparse_attention_fp8_forward",
+    "block_sparse_attention_nvfp4_forward",
     "block_sparse_attention_backward",
     "block_sparse_attention_backward_metadata",
     "kpage_prepare_layout",

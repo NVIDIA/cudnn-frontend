@@ -2397,6 +2397,169 @@ def _bsa_attn_fwd_sm100_fp8_blk128(
 _bsa_attn_fwd_sm100_fp8_blk128.compile_cache = {}
 
 
+def _require_sm100_nvfp4_blk128_cutedsl() -> None:
+    if _cutlass_dsl_version() < (4, 8, 0):
+        raise RuntimeError(f"SM100 NVFP4 blk128 requires nvidia-cutlass-dsl>=4.8.0; found {cutlass.__version__}")
+
+
+def _bsa_attn_fwd_sm100_nvfp4_blk128(
+    q_fp4: torch.Tensor,
+    k_fp4: torch.Tensor,
+    v_fp8: torch.Tensor,
+    q_sf: torch.Tensor,
+    k_sf: torch.Tensor,
+    v_scale: torch.Tensor,
+    block_index: torch.Tensor,
+    topk: int,
+    softmax_scale: Optional[float],
+    block_sizes: Optional[torch.Tensor],
+    block_nums: Optional[torch.Tensor],
+    kv_splits: int = 1,
+) -> torch.Tensor:
+    _require_sm100_nvfp4_blk128_cutedsl()
+    assert type(kv_splits) is int and 1 <= kv_splits <= 256, "kv_splits must be an integer in [1, 256]"
+    assert q_fp4.ndim == k_fp4.ndim == v_fp8.ndim == 4
+    batch, heads, sq, q_packed_dim = q_fp4.shape
+    assert batch > 0 and heads > 0 and sq > 0 and q_packed_dim == 64
+    assert k_fp4.shape[:2] == (batch, heads) and k_fp4.shape[-1] == 64 and k_fp4.shape[2] > 0
+    sk = k_fp4.shape[2]
+    assert v_fp8.shape == (batch, heads, sk, 128)
+    assert q_fp4.dtype == k_fp4.dtype == torch.uint8
+    assert v_fp8.dtype == torch.float8_e4m3fn
+    assert q_fp4.is_cuda and k_fp4.device == v_fp8.device == q_fp4.device
+    with torch.cuda.device(q_fp4.device):
+        q_fp4, k_fp4, v_fp8 = q_fp4.contiguous(), k_fp4.contiguous(), v_fp8.contiguous()
+        arch = _get_device_arch_for_device(q_fp4.device.index)
+        assert arch in (100, 103), "NVFP4 blk128 requires SM100/SM103"
+        q_blocks, kv_blocks = _ceil_div_int(sq, 128), _ceil_div_int(sk, 128)
+        assert q_sf.dtype == k_sf.dtype == torch.float8_e4m3fn
+        assert q_sf.device == k_sf.device == q_fp4.device
+        q_sf = (q_sf if q_sf.shape == (batch, heads, q_blocks, 1024) else q_sf.reshape(batch, heads, q_blocks, 1024)).contiguous()
+        k_sf = (k_sf if k_sf.shape == (batch, heads, kv_blocks, 1024) else k_sf.reshape(batch, heads, kv_blocks, 1024)).contiguous()
+        assert v_scale.dtype == torch.float32 and v_scale.device == q_fp4.device
+        v_scale = (v_scale if v_scale.shape == (heads, 128) else v_scale.reshape(heads, 128)).contiguous()
+        assert block_index.ndim == 4 and block_index.shape[:3] == (batch, heads, q_blocks)
+        assert block_index.dtype == torch.int32 and block_index.device == q_fp4.device
+        assert block_index.shape[-1] >= 1
+        block_index = block_index.contiguous()
+        has_block_nums = block_nums is not None and block_nums.numel() > 0
+        if has_block_nums:
+            assert block_nums.dtype == torch.int32 and block_nums.device == q_fp4.device
+            assert block_nums.shape == (batch, heads, q_blocks)
+            block_nums = block_nums.contiguous()
+        else:
+            block_nums = None
+            assert 1 <= int(topk) <= block_index.shape[-1]
+
+        block_sizes_mode = 0
+        if block_sizes is not None and block_sizes.numel() > 0:
+            assert block_sizes.dtype == torch.int32 and block_sizes.device == q_fp4.device
+            shapes = {1: (kv_blocks,), 2: (batch, kv_blocks), 3: (batch, heads, kv_blocks)}
+            assert block_sizes.ndim in shapes and block_sizes.shape == shapes[block_sizes.ndim]
+            block_sizes_mode = block_sizes.ndim
+            block_sizes = block_sizes.contiguous()
+        else:
+            block_sizes = None
+
+        softmax_scale = 128**-0.5 if softmax_scale is None else float(softmax_scale)
+        out = torch.empty(
+            (batch, heads * kv_splits, sq, 128),
+            device=q_fp4.device,
+            dtype=torch.float32 if kv_splits > 1 else torch.bfloat16,
+        )
+        lse = torch.empty((batch, heads * kv_splits, sq), device=q_fp4.device, dtype=torch.float32) if kv_splits > 1 else None
+        cache_key = (arch, q_fp4.device.index, has_block_nums, block_sizes_mode, kv_splits)
+        stream = cuda.CUstream(torch.cuda.current_stream(q_fp4.device).cuda_stream)
+        if cache_key not in _bsa_attn_fwd_sm100_nvfp4_blk128.compile_cache:
+            from .csrc.fwd.sm100_blk128.bsa_fwd_sm100_nvfp4 import BlockSparseAttnForwardNvfp4Sm100Blk128
+
+            kernel = BlockSparseAttnForwardNvfp4Sm100Blk128(
+                128,
+                allow_empty_block_nums=has_block_nums,
+                has_block_sizes=block_sizes_mode != 0,
+                block_sizes_mode=block_sizes_mode,
+                num_splits=kv_splits,
+            )
+            q_c, k_c, v_c, o_c = [_to_cute_tensor_with_dynamic_modes(t, dynamic_modes=(0, 1, 2)) for t in (q_fp4, k_fp4, v_fp8, out)]
+            q_sf_c, k_sf_c = [_to_cute_tensor_with_dynamic_modes(t, dynamic_modes=(0, 1, 2)) for t in (q_sf, k_sf)]
+
+            def metadata(t):
+                return _to_cute_tensor_with_dynamic_modes(t, dynamic_modes=tuple(range(t.ndim)), assumed_align=4) if t is not None else None
+
+            _bsa_attn_fwd_sm100_nvfp4_blk128.compile_cache[cache_key] = cute.compile(
+                kernel,
+                q_c,
+                k_c,
+                v_c,
+                o_c,
+                metadata(lse),
+                metadata(v_scale),
+                q_sf_c,
+                k_sf_c,
+                softmax_scale,
+                metadata(block_index),
+                metadata(block_sizes),
+                int(topk),
+                metadata(block_nums),
+                stream,
+                options="--enable-tvm-ffi --opt-level 2",
+            )
+        with torch.cuda.nvtx.range("bsa_attn_fwd_sm100_nvfp4_blk128_kernel"):
+            _bsa_attn_fwd_sm100_nvfp4_blk128.compile_cache[cache_key](
+                q_fp4,
+                k_fp4,
+                v_fp8,
+                out,
+                lse,
+                v_scale,
+                q_sf,
+                k_sf,
+                softmax_scale,
+                block_index,
+                block_sizes,
+                int(topk),
+                block_nums,
+                stream,
+            )
+        if kv_splits > 1:
+            out, _ = _combine_blk64_kv_bucketed_partials(q_fp4, out, lse, kv_splits, output_dtype=torch.bfloat16)
+        return out
+
+
+_bsa_attn_fwd_sm100_nvfp4_blk128.compile_cache = {}
+
+
+def bsa_nvfp4_blk128_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q2k_block_index: torch.Tensor,
+    block_sparse_num: int,
+    softmax_scale: Optional[float] = None,
+    *,
+    block_sizes: Optional[torch.Tensor] = None,
+    q2k_block_nums: Optional[torch.Tensor] = None,
+    kv_splits: int = 1,
+) -> torch.Tensor:
+    """Quantize BF16 BHSD inputs to NVFP4 Q/K + Sage FP8 V and launch SM100/SM103 blk128 BSA."""
+    _require_sm100_nvfp4_blk128_cutedsl()
+    arch = _get_device_arch_for_device(q.device.index)
+    if arch not in (100, 103):
+        raise NotImplementedError(f"NVFP4 blk128 BSA requires SM100 or SM103; found SM{arch}")
+    from cudnn.block_sparse_attention._nvfp4_quant import _quantize_nvfp4_qk_sage_v_bhsd
+
+    quantized = _quantize_nvfp4_qk_sage_v_bhsd(q, k, v)
+    return _bsa_attn_fwd_sm100_nvfp4_blk128(
+        *quantized,
+        q2k_block_index,
+        block_sparse_num,
+        softmax_scale,
+        block_sizes,
+        q2k_block_nums,
+        kv_splits,
+    )
+
+
 def bsa_fp8_blk128_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
