@@ -750,6 +750,8 @@ else:
             # MXFP8 THD needs per-sequence 128-row scale-factor tiles, and the backend's THD MXFP8 forward is known to
             # return NaN or hang (see exec_sdpa_mxfp8_thd in test/python/sdpa/mxfp8.py), so it is not wired here.
             exit_unsupported("--layout thd is wired for the cudnn / cudnn_oss / cudnn_auto legs at bfloat16 / float16 / fp8 only")
+        if o_block_scale:
+            exit_unsupported("--layout thd does not serve a block-scaled O (fp8_nvfp4 / fp8_mxfp8); the forward engines decline it")
         args.skip_ref = True  # the reference path is dense
         _lo = max(1, math.ceil(args.thd_min_fill * q_seqlen))
         thd_q_lens = torch.randint(_lo, q_seqlen + 1, (batch_size,), generator=torch.Generator().manual_seed(0))
