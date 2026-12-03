@@ -125,3 +125,68 @@ def test_missing_third_party_module_is_not_blamed_on_the_dsl(dsl_state):
     assert "found 4.6.2" in cudnn._optional_dependency_message("GemmSreluSm100", dsl_failure)
     missing_cutlass = ModuleNotFoundError("No module named 'cutlass.experimental'", name="cutlass.experimental")
     assert "found 4.6.2" in cudnn._optional_dependency_message("GemmSreluSm100", missing_cutlass)
+
+
+class _FakeHash:
+    def __init__(self, value):
+        self.mode, self.value = "sha256", value
+
+
+class _FakeEntry:
+    def __init__(self, relative, root, digest):
+        self._relative, self._root, self.hash = relative, root, _FakeHash(digest)
+
+    def __str__(self):
+        return self._relative
+
+    def locate(self):
+        return self._root / self._relative
+
+
+@pytest.mark.parametrize("internal_on_disk", [True, False], ids=["internal-over-public", "public-over-internal"])
+def test_both_dsl_distributions_report_the_one_on_disk(monkeypatch, tmp_path, internal_on_disk):
+    """An internal build installed over the public wheel (the Ultra image: nvidia-cutlass-dsl 4.6.0 metadata, the
+    internal 0.3.0+20260719 files) shares its directory; the gate reports the distribution whose recorded hash matches
+    the cutlass/__init__.py that ``import cutlass`` loads, so a 4.8-floor kernel is not refused on stale metadata."""
+    import base64
+    import hashlib
+    import importlib.metadata
+    import importlib.util
+    import types
+
+    relative = "nvidia_cutlass_dsl/dsl_packages/cutlass/__init__.py"
+    init = tmp_path / relative
+    init.parent.mkdir(parents=True)
+    init.write_bytes(b"__version__ = 'internal'\n" if internal_on_disk else b"__version__ = 'public'\n")
+
+    def digest(data):
+        return base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+
+    records = {
+        "nvidia-cutlass-dsl-internal": [_FakeEntry(relative, tmp_path, digest(b"__version__ = 'internal'\n"))],
+        "nvidia-cutlass-dsl": [],
+    }
+    versions = {"nvidia-cutlass-dsl": "4.6.0", "nvidia-cutlass-dsl-internal": "0.3.0+20260719043000.ce0cac0"}
+
+    def distribution(name):
+        if name not in records:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return types.SimpleNamespace(files=records[name])
+
+    def version(name):
+        if name not in versions:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return versions[name]
+
+    monkeypatch.setattr(importlib.metadata, "distribution", distribution)
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: types.SimpleNamespace(origin=str(init)))
+    monkeypatch.setattr(buffers, "_DSL_STATE", None)
+    installed, found = buffers.cutedsl_state()
+    assert installed
+    if internal_on_disk:
+        assert found == ("nvidia-cutlass-dsl-internal", versions["nvidia-cutlass-dsl-internal"])
+        assert buffers.cutedsl_requirement_error("x", floor=(4, 8, 0)) is None
+    else:
+        assert found == ("nvidia-cutlass-dsl", "4.6.0")
+        assert "found 4.6.0" in buffers.cutedsl_requirement_error("x", floor=(4, 8, 0))

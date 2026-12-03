@@ -33,7 +33,6 @@ from gemm.cutedsl.test_grouped_gemm_srelu_bf16_utils import (
     allocator_state,
     approx_tanh,
     assert_bitwise_equal,
-    assert_near_native,
     assert_not_worse_than_native,
     assert_release_rendering,
     assert_values_equal,
@@ -129,12 +128,12 @@ IDENTITY_CELLS = [
 def test_srelu_bf16_identity_weights_match_native(clamp_scale, tanh_mode, width, discrete, act_input):
     """With B_e = I the FP32 accumulator is A exactly, so the kernel reduces to its epilogue.
 
-    C must be A bit for bit in every mode. The plain squared-ReLU uses the native rounding points and
-    operation order, so D must equal the eager activation bit for bit. The explicit
-    tanh_mode="accurate" is an FP32 Cephes tanh rather than libdevice tanhf, so the clamped D may differ
-    from native by one BF16 ulp on a small fraction of the elements. MUFU tanh.approx (the default) is
-    held to the error criterion instead: D not less accurate than the native activation against the
-    FP32 activation of A, with its measured ratio reported. N = 1856 has a partial last N tile.
+    C must be A bit for bit in every mode. The plain squared-ReLU and the explicit tanh_mode="accurate"
+    use the native rounding points and operation order, and the accurate tanh is libdevice tanhf, the
+    FP32 tanh eager PyTorch evaluates, so D must equal the eager activation bit for bit. MUFU
+    tanh.approx (the default) is held to the error criterion instead: D not less accurate than the
+    native activation against the FP32 activation of A, with its measured ratio reported. N = 1856 has
+    a partial last N tile.
     """
     counts = [256, 0, 512]
     problem = make_problem(counts, width, width, discrete=discrete, identity=True, seed=7, a_scale=8.0)
@@ -146,7 +145,7 @@ def test_srelu_bf16_identity_weights_match_native(clamp_scale, tanh_mode, width,
     if clamp_scale is None:
         assert_bitwise_equal("D (plain)", d[:routed, :, 0], native)
     elif tanh_mode == "accurate":
-        assert_near_native("D (clamped accurate)", d[:routed, :, 0], native)
+        assert_bitwise_equal("D (clamped accurate)", d[:routed, :, 0], native)
     else:
         reference = srelu_fp32(problem["a"][:routed, :, 0].float(), clamp_scale) * prob[:routed, :, 0]
         assert_not_worse_than_native("D", d[:routed], reference, native, routed=routed, report_ratio=approx_tanh(clamp_scale, tanh_mode))
@@ -177,16 +176,14 @@ def test_srelu_bf16_against_reference(clamp_scale, tanh_mode, discrete, act_inpu
 @pytest.mark.parametrize("clamp_scale, tanh_mode", ACTIVATIONS)
 def test_srelu_bf16_saved_input_reproduces_activation_of_c(clamp_scale, tanh_mode):
     """act_input="saved" evaluates the activation at bf16(acc), the C tensor the backward reloads:
-    D equals the eager activation of C bit for bit (plain), within one BF16 ulp on a small fraction
-    (accurate tanh), and is not less accurate than it against the FP32 activation of C (approx)."""
+    D equals the eager activation of C bit for bit (plain and accurate tanh) and is not less accurate
+    than it against the FP32 activation of C (approx)."""
     problem = make_problem([256, 512], 256, 256, seed=21, a_scale=8.0)
     prob = make_prob(problem["rows"], seed=22)
     c, d = run_srelu(problem, prob, clamp_scale=clamp_scale, tanh_mode=tanh_mode, act_input="saved")
     native = eager_forward(c[:, :, 0], prob[:, :, 0], clamp_scale)
-    if clamp_scale is None:
+    if clamp_scale is None or tanh_mode == "accurate":
         assert_bitwise_equal("D vs eager(C)", d[:, :, 0], native)
-    elif tanh_mode == "accurate":
-        assert_near_native("D vs eager(C)", d[:, :, 0], native)
     else:
         reference = srelu_fp32(c[:, :, 0].float(), clamp_scale) * prob[:, :, 0]
         report = approx_tanh(clamp_scale, tanh_mode)
@@ -232,6 +229,50 @@ def test_srelu_bf16_dynamic_scheduler_matches_static():
     dynamic = run_srelu(problem, prob, clamp_scale=CLAMP_SCALE, use_dynamic_sched=True)
     for name, a, b in zip(("C", "D"), static, dynamic):
         assert_bitwise_equal(f"{name} dynamic vs static", a[: problem["routed"]], b[: problem["routed"]])
+
+
+@pytest.mark.L0
+def test_moe_raster_group_is_admissible_and_narrows_with_k():
+    """The per-GEMM band width: an explicit override wins, the static scheduler and a run-time K keep the default, and
+    under the dynamic scheduler the band is a positive row count that never widens as K grows."""
+    from cudnn.gemm.cutedsl.grouped.moe_persistent_scheduler import MOE_RASTER_GROUP, resolve_raster_group
+
+    ks = [256 * i for i in range(1, 161)]
+    for override in (0, 2, MOE_RASTER_GROUP):
+        assert all(resolve_raster_group(override, k, dyn) == override for k in ks for dyn in (False, True))
+    assert all(resolve_raster_group(None, k, False) == MOE_RASTER_GROUP for k in ks)
+    assert resolve_raster_group(None, None, True) == MOE_RASTER_GROUP
+    dynamic = [resolve_raster_group(None, k, True) for k in ks]
+    assert all(0 < g <= MOE_RASTER_GROUP for g in dynamic)
+    assert all(a >= b for a, b in zip(dynamic, dynamic[1:]))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("use_dynamic_sched", [False, True], ids=["static", "dynamic"])
+def test_srelu_bf16_raster_bands_match_short_side_first(use_dynamic_sched, monkeypatch):
+    """Banded tile order only reorders whole tiles. With two-row bands over three N tiles the 5- and 3-row experts end in
+    a partial band and the 1-row expert keeps short side first; C and D are bitwise those of short-side-first order,
+    every routed row is written, and D is not less accurate than native."""
+    from cudnn.gemm.cutedsl.grouped.srelu.moe_grouped_gemm_srelu import MoEGroupedGemmSreluBf16Kernel
+
+    problem = make_problem([1280, 0, 768, 256], 640, 192, seed=81, a_scale=8.0)
+    prob = make_prob(problem["rows"], seed=82)
+    rows, routed = problem["rows"], problem["routed"]
+    outs = {}
+    for group in (0, 2):
+        monkeypatch.setattr(MoEGroupedGemmSreluBf16Kernel, "RASTER_GROUP", group)
+        c, d = bf16_rows(rows, 640, fill=float("nan")), bf16_rows(rows, 640, fill=float("nan"))
+        api = srelu_api(problem, prob, c, d, tanh_clamp_scale=CLAMP_SCALE, tanh_mode="accurate", use_dynamic_sched=use_dynamic_sched)
+        assert api.check_support()
+        api.compile()
+        srelu_execute(api, problem, prob, c, d, workspace=ws(api))
+        outs[group] = (c, d)
+    for name, short_side, banded in zip(("C", "D"), outs[0], outs[2]):
+        assert not torch.isnan(banded[:routed]).any(), f"{name}: a routed tile was not written"
+        assert_bitwise_equal(f"{name} banded vs short side first", banded[:routed], short_side[:routed])
+    _, h_ref = reference_forward(problem, prob, CLAMP_SCALE)
+    _, h_nat = native_forward(problem, prob, CLAMP_SCALE)
+    assert_not_worse_than_native("D", outs[2][1], h_ref, h_nat, routed=routed)
 
 
 @pytest.mark.L0

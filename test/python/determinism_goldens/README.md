@@ -65,9 +65,11 @@ authentication-related redirect-check warning.
 
 `gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py` checks BF16 C/D replay,
 batch invariance and independent references for plain and clamped sReLU, with
-both `act_input="acc"` and `"saved"`. Six existing goldens under
-`da1753675488f6a3` are retained byte for byte from PR #2737; they pin distinct
-activation and rounding paths. Normal checks never regenerate them.
+both `act_input="acc"` and `"saved"`. Six goldens under `da1753675488f6a3`
+pin distinct activation and rounding paths: the four plain and approx-tanh
+records are retained byte for byte from PR #2737, and the two accurate-tanh
+records were re-recorded for the libdevice `tanhf` (see the accurate tanh
+section below). Normal checks never regenerate them.
 
 Historical evidence: PR #2737 run H (`f0a7d2b8`, GB300/SM103, CuTe DSL 4.8.0
 cu13) reported 13 forward determinism passes, including six strict golden
@@ -76,6 +78,57 @@ passes. These measurements precede the split and are not results for its new
 commits. The measurements above provide the split revision's SM100/SM103
 coverage. BF16 backward is provided by the dependent dSReLU change; this
 forward slice does not claim backward coverage.
+
+### BF16 grouped GEMM sReLU accurate tanh: libdevice `tanhf` (2026-12-02)
+
+`tanh_mode="accurate"` now evaluates `cute.math.tanh` with fast math off, the
+CUDA math library's FP32 `tanhf`, instead of the Cephes-derived PTX polynomial.
+The two forward accurate-tanh goldens under `da1753675488f6a3` change; the four
+forward plain and approx-tanh goldens do not. The backward goldens belong to the
+dependent dSReLU change.
+
+Numerical reason: on GB300 the new `t` equals eager PyTorch's FP32
+`torch.tanh` bit for bit for every FP32 input in [0, 10) (1,092,616,192
+values; both give 1.0 from 10 up), measured with a standalone probe. The Cephes
+polynomial agreed on 98.5% of them. Both are within 1.81 ulp of the correctly
+rounded `tanh`.
+
+Independent reference check: the identity-weight and saved-input L0 tests now
+require the accurate forward `D` to equal the eager PyTorch activation bit for
+bit.
+
+Results at the runtime of `da1753675488f6a3`: GB300/SM103 with 152 SMs, Torch
+`2.13.0a0+9186a08b2c.nv26.07`, CUDA 13.3, driver API 13030, cuDNN 92400, CuTe
+DSL 4.8.0 with its CUDA 13.4 compiler, tvm-ffi 0.1.12.
+
+| Suite | Result |
+| --- | --- |
+| BF16 sReLU and plain grouped GEMM functional (`-m L0`) | 108 passed; 4 skips (two-GPU and missing JAX) |
+| Non-golden forward determinism, including warm stress | 7 passed |
+| Strict forward goldens, previous baseline | 4 passed; 2 failed, exactly the two accurate-tanh records |
+| Strict forward goldens and determinism after the replacement | 13 passed |
+
+On the image's own CuTe DSL (internal 0.3.0, same runtime otherwise) the
+functional suite gives 108 passed with the same 4 skips, and non-golden determinism 7 passed. Its
+runtime key has no committed baseline, so strict goldens were not compared
+there.
+
+Golden update: the six forward records were recorded into a new directory. The
+four plain and approx-tanh records are byte-identical to the committed files.
+The two accurate-tanh records keep identical runtime and input records, and
+only their output `d` hash changed. Only those two files were replaced.
+
+Commands from `test/python`:
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_TEST_NO_ISOLATION=1
+python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16.py gemm/cutedsl/test_grouped_gemm_bf16.py -m L0
+python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py -m L0 -k 'not golden'
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py -m L0 -k golden
+CUDNN_DETERMINISM_RECORD=<new directory> python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py -m L0 -k golden
+# after replacing the two records, recording unset:
+CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest gemm/cutedsl/test_grouped_gemm_srelu_bf16_determinism.py -m L0
+```
 
 ### GH200 block-sparse attention and causal convolution goldens (2026-11-19)
 

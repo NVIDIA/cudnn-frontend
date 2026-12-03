@@ -546,7 +546,9 @@ def cutedsl_state():
 
     ``version`` is ``(distribution, version)`` or None: the public wheel is
     nvidia-cutlass-dsl, internal RCs ship as nvidia-cutlass-dsl-internal, and
-    the two number themselves differently. Presence is what gates; the pair only
+    the two number themselves differently. When both are installed, the internal
+    one is reported if the ``cutlass`` package on disk is the one it installed
+    (:func:`_dist_installed_file`). Presence is what gates; the pair only
     refines the message and feeds :func:`cutedsl_too_old`.
     """
     global _DSL_STATE
@@ -555,11 +557,15 @@ def cutedsl_state():
         import importlib.util
 
         try:
-            installed = importlib.util.find_spec("cutlass") is not None
+            spec = importlib.util.find_spec("cutlass")
         except (ImportError, ValueError):
-            installed = False
+            spec = None
+        installed = spec is not None
+        dists = ("nvidia-cutlass-dsl", "nvidia-cutlass-dsl-internal")
+        if installed and _dist_installed_file(spec.origin, "nvidia-cutlass-dsl-internal"):
+            dists = ("nvidia-cutlass-dsl-internal",)
         version = None
-        for dist in ("nvidia-cutlass-dsl", "nvidia-cutlass-dsl-internal"):
+        for dist in dists:
             try:
                 version = (dist, importlib.metadata.version(dist))
                 break
@@ -567,6 +573,34 @@ def cutedsl_state():
                 pass
         _DSL_STATE = (installed, version)
     return _DSL_STATE
+
+
+def _dist_installed_file(path, dist) -> bool:
+    """``dist``'s RECORD lists ``path`` with the hash of the file now on disk.
+
+    An internal build installed over the public wheel shares its directory and leaves the public metadata (e.g.
+    nvidia-cutlass-dsl 4.6.0) behind, so the version that names the code ``import cutlass`` runs is that of the
+    distribution whose recorded hash still matches. Anything unreadable answers False (the public-first order).
+    """
+    import base64
+    import hashlib
+    import importlib.metadata
+    import os
+
+    try:
+        files = importlib.metadata.distribution(dist).files or ()
+        target = os.path.realpath(path)
+        for entry in files:
+            if entry.hash is None or entry.hash.mode != "sha256" or not str(entry).replace("\\", "/").endswith("cutlass/__init__.py"):
+                continue
+            if os.path.realpath(entry.locate()) != target:
+                continue
+            with open(target, "rb") as f:
+                digest = base64.urlsafe_b64encode(hashlib.sha256(f.read()).digest()).rstrip(b"=").decode()
+            return digest == entry.hash.value
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        return False
+    return False
 
 
 def cutedsl_too_old(version, floor=CUTEDSL_MIN_VERSION):

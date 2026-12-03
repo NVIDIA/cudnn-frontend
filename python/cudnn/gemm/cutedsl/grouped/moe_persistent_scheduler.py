@@ -221,6 +221,29 @@ class MoEWorkTileInfo:
 # =============================================================================
 
 
+# Rows (cluster tiles) per raster band for the kernels that opt in (MoESchedulerParams.raster_group).
+MOE_RASTER_GROUP = 16
+# Under the dynamic scheduler, a GEMM whose K exceeds MOE_RASTER_WIDE_K walks narrower bands: with A and B panels that
+# wide, 8-row bands read less from DRAM than 16-row ones. The static scheduler keeps MOE_RASTER_GROUP at every K, since
+# narrower bands do not speed it up.
+MOE_RASTER_WIDE_K = 4096
+MOE_RASTER_GROUP_WIDE_K = 8
+
+
+def resolve_raster_group(raster_group: Optional[int], k, use_dynamic_sched: bool) -> int:
+    """Rows per raster band for one compiled 2Dx3D GEMM with reduction extent ``k``.
+
+    An explicit ``raster_group`` wins (0 keeps short side first everywhere). Otherwise the band follows the scheduler and
+    K: MOE_RASTER_GROUP_WIDE_K for the dynamic scheduler once ``k`` exceeds MOE_RASTER_WIDE_K, else MOE_RASTER_GROUP.
+    ``k`` is the compile-time K; a K known only at run time (anything but a Python int) keeps MOE_RASTER_GROUP.
+    """
+    if raster_group is not None:
+        return raster_group
+    if use_dynamic_sched and isinstance(k, int) and k > MOE_RASTER_WIDE_K:
+        return MOE_RASTER_GROUP_WIDE_K
+    return MOE_RASTER_GROUP
+
+
 class MoESchedulerParams:
     """
     Parameters for MoE tile scheduler.
@@ -248,8 +271,14 @@ class MoESchedulerParams:
         cta_tile_shape_mnk: Tuple[int, int, int],  # (tile_m, tile_n, tile_k)
         cluster_shape_mn: Tuple[int, int],  # (cluster_m, cluster_n)
         use_dynamic_sched: bool = False,
+        raster_group: int = 0,
     ):
         self.scenario = scenario
+        # Codegen-time tile order within an expert (2Dx3D only): 0 keeps "short side first"; G > 0 walks experts with
+        # more than G tile rows and columns in bands of G rows, rows fastest (see _decompose_local_idx).
+        if raster_group < 0:
+            raise ValueError(f"raster_group must be >= 0, got {raster_group}")
+        self.raster_group = int(raster_group)
         e, i, h = expert_shape
         self.expert_cnt = e if isinstance(e, Int32) else Int32(e)
         self.intermediate = i if isinstance(i, Int32) else Int32(i)
@@ -295,6 +324,7 @@ class MoESchedulerParams:
             cta_tile_shape_mnk=self.cta_tile_shape_mnk,
             cluster_shape_mn=self.cluster_shape_mn,
             use_dynamic_sched=self.use_dynamic_sched,
+            raster_group=self.raster_group,
         )
 
     @staticmethod
@@ -1040,6 +1070,11 @@ class MoEPersistentTileScheduler:
         Uses "short side first" strategy: the shorter dimension changes faster.
         This maximizes overlap between adjacent clusters for better L2 cache utilization.
 
+        With ``params.raster_group`` G > 0 (2Dx3D) and more than G cluster-tile rows and columns in the
+        expert, the tiles are walked in bands of G rows instead, rows fastest: the band's G A panels stay
+        in L2 while each B panel is read once per band. Short side first sweeps the whole short side
+        (more than G panels) between reuses, which spills L2 once both operands are tens of MB.
+
         For example, if m_cnt=2, n_cnt=8:
         - N is longer, so M changes faster: local_idx = n_idx * m_cnt + m_idx
         - Linearization order: (0,0), (1,0), (0,1), (1,1), (0,2), (1,2), ...
@@ -1054,7 +1089,27 @@ class MoEPersistentTileScheduler:
         #   local_idx = n_idx * m_cnt + m_idx
         # If n_cnt < m_cnt: n is shorter, n changes faster
         #   local_idx = m_idx * n_cnt + n_idx
-        if cluster_tile_m_cnt <= cluster_tile_n_cnt:
+        use_bands = False
+        if const_expr(self.params.raster_group > 0 and self.scenario == "2Dx3D"):
+            # Bands pay off only when they are narrower than short side first's sweep: both sides longer than G.
+            short_side = cluster_tile_m_cnt
+            if cluster_tile_n_cnt < short_side:
+                short_side = cluster_tile_n_cnt
+            use_bands = short_side > Int32(self.params.raster_group)
+        if use_bands:
+            # Bands of G cluster-tile rows: band b covers rows [b*G, b*G + rows_b) over every N tile, rows fastest.
+            # Only the last band can be shorter and every band before it is full, so band b starts at b*G*n_cnt.
+            group = Int32(self.params.raster_group)
+            band_tiles = group * cluster_tile_n_cnt
+            band = local_idx // band_tiles
+            in_band = local_idx - band * band_tiles
+            first_m = band * group
+            rows = cluster_tile_m_cnt - first_m
+            if rows > group:
+                rows = group
+            cluster_tile_m_idx = first_m + in_band % rows
+            cluster_tile_n_idx = in_band // rows
+        elif cluster_tile_m_cnt <= cluster_tile_n_cnt:
             # M is shorter or equal, M changes faster
             cluster_tile_m_idx = local_idx % cluster_tile_m_cnt
             cluster_tile_n_idx = local_idx // cluster_tile_m_cnt

@@ -44,7 +44,7 @@
     },
     "d": {
       "dtype": "torch.bfloat16",
-      "sha256": "6f2aead702fdb8a7bd4a21f1d8e62202b40bbaed8309a9afa26a9a56ec7b4896",
+      "sha256": "f2ef933c4349c7c101948adf5bcfd7103bcf29a93911ec0896ecc7cd1c5b7b0e",
       "shape": [
         512,
         320

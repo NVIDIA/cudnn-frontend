@@ -65,9 +65,10 @@ def resolve_bf16_srelu_options(tanh_clamp_scale: Optional[float], tanh_mode: str
     """Validate the activation options of the BF16 kernels and return ``(clamp_scale, tanh_mode)`` as
     the kernels take them.
 
-    With a clamp scale, ``"approx"`` selects MUFU ``tanh.approx.f32`` and ``"accurate"`` the Cephes
-    FP32 tanh. The plain squared-ReLU (``tanh_clamp_scale=None``) evaluates no tanh: its mode is
-    still validated, then normalized to ``"approx"`` so that both values build the same kernel.
+    With a clamp scale, ``"approx"`` selects MUFU ``tanh.approx.f32`` and ``"accurate"`` the CUDA
+    math library's FP32 ``tanhf``. The plain squared-ReLU (``tanh_clamp_scale=None``) evaluates no
+    tanh: its mode is still validated, then normalized to ``"approx"`` so that both values build the
+    same kernel.
     """
     if tanh_clamp_scale is not None:
         if isinstance(tanh_clamp_scale, bool):
