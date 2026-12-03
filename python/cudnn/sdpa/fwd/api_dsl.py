@@ -987,6 +987,10 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
 
             if d512_mxfp8_retains_p(make_cfg_d512_mxfp8(params)[0], params.split_kv):
                 filename, tag = _SM100_MXFP8_D512_RETAINED_P_KERNEL_FILE, f"{tag}_retained_p"
+    elif getattr(params, "batch_invariant", 0):
+        # The batch-invariant class runs the single-Q body in every layout, THD included.
+        filename = _SM100_DECODE_KERNEL_FILE
+        tag = f"sdpa_fwd_sm100_{tag}_bi"
     elif flavor == (192, 128) and params.cta_mma == 1 and params.thd_varlen and not params.paged_kv:
         params = replace(params, single_q_head_dim=192)
         filename = _SM100_DECODE_KERNEL_FILE
@@ -1378,8 +1382,8 @@ class SdpaFwdDsl(APIBase):
         if cluster_reduce and not isinstance(self, SdpaFwdDslSm100):
             raise NotImplementedError("CLUSTER_K_REDUCE is a form of the SM100 D256 swap-AB split decode tile")
         self.cluster_reduce = bool(cluster_reduce)
-        if batch_invariant and not isinstance(self, SdpaFwdDslSm90):
-            raise NotImplementedError("the batch-invariant SDPA forward class is served by the SM90 three-warpgroup body")
+        if batch_invariant and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100)):
+            raise NotImplementedError("the batch-invariant SDPA forward class is served by the SM90 three-warpgroup and SM100 single-Q bodies")
         self.batch_invariant = bool(batch_invariant)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
@@ -2674,6 +2678,22 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self._check_tensor_shape(self.v_desc, (b, h_kv, s_kv, d_v), name="V")
         self._check_tensor_shape(self.q_desc, (b, h_qo, s_qo, d_qk), name="Q")
         self._check_tensor_shape(self.o_desc, (b, h_qo, s_qo, d_v), name="O")
+        if self.batch_invariant:
+            from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+
+            selected = getattr(self, "_selected_kernel", None)
+            self._not_implemented_error_if(
+                selected is None or selected.implementation != _sm100_bi.NAME, "SM100 batch-invariant SDPA runs the single-Q class body"
+            )
+            self._not_implemented_error_if(self.thd and self.split_kv > 1, "SM100 batch-invariant THD queries run the fused fold")
+            self._not_implemented_error_if(
+                not (self.scale_softmax is None or self.scale_softmax > 0), "SM100 batch-invariant SDPA requires a positive attn_scale"
+            )
+            self._not_implemented_error_if(self.bias_desc is not None, "SM100 batch-invariant SDPA does not support an additive bias")
+            if self.split_kv > 1:
+                # The split placement runs one absolute chunk per CTA: the chunk count, never a tuned split.
+                chunks = -(-s_kv // _sm100_bi.CHUNK_KEYS)
+                self._value_error_if(self.split_kv != chunks, f"SM100 batch-invariant split_kv must be the chunk count ceil(S_kv / 512) = {chunks}")
 
         for label, val in (
             ("B", b),
@@ -2710,6 +2730,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and (int(d_qk), int(d_v)) == _SM100_DECODE_FLAVOR
             and not self.thd_stats_padded
             and not self.cu_seq_kv_lens
+            # The batch-invariant class runs THD fused on its single-Q leg.
+            and not self.batch_invariant
         )
 
         # Q/K/V dtype: half (BF16/FP16, DTYPE_O == input) or FP8 (E4M3/E5M2 → MXFP8,
@@ -3284,6 +3306,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 or paged_prefill_cga1
                 or self._rubin_native_thd_prefill_leg()
                 or self._sm100_nonpaged_thd_single_cta_leg()
+                or self.batch_invariant
             ),
             "cga=1 on the d128 half flavor requires an admitted one-query/split THD decode leg, paged prefill, "
             "native Rubin nonpaged exact D128 unsplit prefill, or the SM100 nonpaged half prefill body with one query head per KV head "
@@ -5113,10 +5136,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             frame = bind_dense(spec, facts, current_stream, stream_int)
         if scale_softmax_log2 != spec.template[spec.index["scale_softmax_log2"]]:
             frame[spec.index["scale_softmax_log2"]] = scale_softmax_log2
-        if "inv_scale_softmax" in spec.index and scale_softmax_log2 != 0.0:
+        if "inv_scale_softmax" in spec.index:
             # 1 / softmax_scale for the pre-scale bias add (the bias arm reads it; the slot exists on every host that
             # carries the arm): derived from this call's scale like scale_softmax_log2, so a per-call scale stays consistent.
-            inv_scale = math.log2(math.e) / scale_softmax_log2
+            # A runtime 0 runs at scale 1 over a zero Q (runtime_scale_arg), so its bias enters at 1.
+            inv_scale = math.log2(math.e) / scale_softmax_log2 if scale_softmax_log2 != 0.0 else 1.0
             if inv_scale != spec.template[spec.index["inv_scale_softmax"]]:
                 frame[spec.index["inv_scale_softmax"]] = inv_scale
         spec.fn(*frame)
@@ -5165,6 +5189,19 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # Dense padded-Q lens bind directly as their own kernel parameter
         # (no combine buffer since the seq_len_q-as-parameter change) — no scratch.
         return 0
+
+    @property
+    def runtime_scale_sign(self) -> bool:
+        """Whether this plan takes an execute-time attn_scale of any sign: its kernel derives the sign (RUNTIME_SCALE_SIGN)
+        and the plan was compiled for a positive scale (a negate_scores plan keeps the sign it was compiled for)."""
+        return bool(getattr(getattr(self, "_k_mod", None), "RUNTIME_SCALE_SIGN", False)) and not self._score_negated
+
+    def runtime_scale_arg(self, scale: float) -> float:
+        """The kernel's ``scale_softmax_log2`` for an execute-time attn_scale: signed (the kernel negates S in BMM1 for a
+        negative scale; at 0 the kernel zero-fills Q and runs at scale 1, so S = 0 exactly)."""
+        if not self.runtime_scale_sign:
+            raise ValueError("cudnn.sdpa: this plan's kernel takes a static attn_scale only")
+        return float(scale) * math.log2(math.e)
 
     def execute(
         self,
@@ -5292,10 +5329,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             "softmax_scale_prefolded: an execute-time scale_softmax is not applied -- Q already carries attn_scale * log2(e)",
         )
         scale_val = self.scale_softmax if scale_softmax is None else float(scale_softmax)
-        self._value_error_if(scale_val == 0, _ZERO_SCALE_UNSUPPORTED)
-        self._value_error_if((scale_val < 0) != self._score_negated, "attn_scale sign must match the compiled plan's (#1435)")
-        scale_val = abs(scale_val)
-        scale_softmax_log2 = scale_val * math.log2(math.e)
+        if self.runtime_scale_sign:
+            scale_softmax_log2 = self.runtime_scale_arg(scale_val)
+        else:
+            self._value_error_if(scale_val == 0, _ZERO_SCALE_UNSUPPORTED)
+            self._value_error_if((scale_val < 0) != self._score_negated, "attn_scale sign must match the compiled plan's (#1435)")
+            scale_softmax_log2 = abs(scale_val) * math.log2(math.e)
 
         self._value_error_if(
             self.has_sink and sinks is None,

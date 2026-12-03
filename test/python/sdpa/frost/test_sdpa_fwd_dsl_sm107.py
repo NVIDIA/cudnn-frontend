@@ -392,7 +392,9 @@ def test_sm107_d512_2x2_prefolded_scale_arm_is_a_const_expr_elision():
     definition = "SCALE_PREFOLDED = int(PARAMS.softmax_scale_prefolded)"
     assert code.count(definition) == 1, "one PARAMS-derived definition"
     body = code.split(definition, 1)[1]
-    assert body.count("SCALE_PREFOLDED") == body.count("cutlass.const_expr(SCALE_PREFOLDED)") == 2, "exactly the two folded sites, no runtime read"
+    assert body.count("cutlass.const_expr(SCALE_PREFOLDED)") == 2, "exactly the two folded sites"
+    # The third read skips the runtime-scale sign derivation under the fold (the scale argument is dead there).
+    assert body.count("SCALE_PREFOLDED") == 3 and body.count("cutlass.const_expr(not SCALE_PREFOLDED)") == 1, "no runtime read"
     assert body.count("        current_max = current_max_raw\n") == 1 and body.count("current_max = current_max_raw * scale_log2") == 1
     assert body.count("cute.math.exp2(reg_S - total_max_safe, fastmath=True)") == 1
     assert body.count("cute.math.exp2(reg_S * scale_log2 - total_max_safe, fastmath=True)") == 1
