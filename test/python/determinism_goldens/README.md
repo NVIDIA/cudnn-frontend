@@ -920,7 +920,7 @@ Each case keeps the FP64 reference, four-launch replay, packed-origin byte
 comparisons across reordered, duplicated and removed sequences (up to 129
 sequences), and the capacity-tail and input-mutation checks.
 `test_sdpa_fwd_paged_thd_origins.py` (`rubin_d512_2x2*`,
-`rubin_d192x192_lookahead*`, `rubin_d256_lookahead`) covers independent
+`d192x192_paged_lookahead*`, `rubin_d256_lookahead`) covers independent
 Q/O/Stats physical origins with gaps, rebinding and CUDA Graph replay.
 
 On SM107 (204 SMs), Torch 2.14.1+cu130, cuDNN 9.30.0.17, CuTe DSL
@@ -932,6 +932,25 @@ recorded or replaced. On SM100/SM103 the same lookahead body now lowers paged
 THD at D256 envelopes with physical origins as well (GitHub #3037):
 `d192x192_paged_lookahead*` failed on SM100 with origins unwired and passes
 with them (3 passed with the native D256 control, P2021 function check).
+
+### SM107 packed paged THD on the D512 2x2 and shared D256 lookahead (2026-12-02)
+
+The same two harnesses now also run packed query heads over page pools:
+`TestPagedThdWide` adds `bfloat16-512-None-True` (D512 2x2, 8/2 heads) and
+`float16-192-2-True` (shared lookahead at D192/V192), with the FP64 O and Stats
+reference, sink, window, four-launch replay and the reordered / duplicated /
+removed batch byte comparisons. `test_sdpa_fwd_paged_thd_origins.py` adds
+`rubin_d512_2x2_packed` and `test_rubin_d192x192_lookahead_packed_origins`
+(48/6 heads): NaN-poisoned Q gaps, Q/O/Stats offsets that are not prefix sums,
+poisoned O/Stats backing, rebinding and CUDA Graph replay.
+
+On SM107 (Rubin, 208 SMs), Torch 2.14.1+cu130, cuDNN 9.30.0.17, CuTe DSL
+4.8.0: the packed batch cases passed their reference, replay and
+batch checks and skipped only the golden comparison (no golden is recorded for
+this runtime). The origins file passed 18 and skipped 15. The first run of the
+packed D512 cases failed the Stats reference (the 2x2 THD Stats store indexed
+the packed head tile); after the fix both suites pass. No golden was recorded
+or replaced.
 
 ### D256 nonpaged split physical origins (2026-11-16)
 

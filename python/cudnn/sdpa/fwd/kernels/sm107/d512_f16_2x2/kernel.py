@@ -2285,12 +2285,12 @@ def _correction_warp_group(
                     _stats_base = thd_port_origin(thd_origins, 4, batch_idx, _cu_q_b) if cutlass.const_expr(thd_origins is not None) else _cu_q_b
                     lse_arr = cutlass.make_array_view(lse_tensor)
                     if cutlass.const_expr(len(lse_tensor.shape) == 2):
-                        lse_arr[_stats_base + q_row_global, head_idx] = lse  # token-major packed (T, H)
+                        lse_arr[_stats_base + q_row_global, row_head_idx] = lse  # token-major packed (T, H)
                     else:
                         if cutlass.const_expr(len(lse_tensor.shape) == 4):
-                            lse_arr[batch_idx, head_idx, q_row_global, 0] = lse  # per-batch padded Stats
+                            lse_arr[batch_idx, row_head_idx, q_row_global, 0] = lse  # per-batch padded Stats
                         else:
-                            lse_arr[cutlass.Int32(0), head_idx, _stats_base + q_row_global] = lse  # head-major packed
+                            lse_arr[cutlass.Int32(0), row_head_idx, _stats_base + q_row_global] = lse  # head-major packed
             else:
                 if q_row_global < seqlen_q:
                     lse_arr = cutlass.make_array_view(lse_tensor)
