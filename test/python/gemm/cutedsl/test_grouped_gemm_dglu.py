@@ -103,6 +103,7 @@ def test_grouped_gemm_dglu_blockscaled_discrete_records_pointer_streams(monkeypa
     api._has_dbias = False
     api.a_desc = Mock(device=torch.device("cuda:0"))
     api.weight_mode = None
+    api.d_col_desc = Mock()
     api._compiled_kernel = Mock()
     api.scratch_workspace_bytes = lambda: 128  # the workspace contract (R2) is stubbed: this test is about pointer streams
 
