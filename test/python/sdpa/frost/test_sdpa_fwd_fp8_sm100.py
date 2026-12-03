@@ -2600,7 +2600,7 @@ class TestNativeFp8DecodeDeterminism:
 @pytest.mark.L0
 @requires_pre_rubin_blackwell
 class TestNativeFp8WholeGroupPack:
-    """Whole-group PackGQA on the paged D64/D128 FP8 bodies, which ship on SM100 and SM103 (paged swap-AB cases stay SM100-only per case)."""
+    """Whole-group PackGQA on the paged D64/D128/D256 FP8 bodies, which ship on SM100 and SM103 (paged swap-AB cases stay SM100-only per case)."""
 
     from sdpa.frost import native_fp8_decode_sm100 as _decode
     from sdpa.frost import native_fp8_decode_determinism as _determinism
