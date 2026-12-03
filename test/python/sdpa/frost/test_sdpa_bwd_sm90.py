@@ -200,6 +200,15 @@ def test_chain_matches_fp64(dt, d, causal, hq, hkv, sq, sk):
 
 
 @requires_hopper
+@pytest.mark.parametrize("sq", [128, 129, 133])
+def test_d192_cast_at_the_scratch_row_boundary(sq):
+    """D192 casts five 24-lane rows per block, so the grid runs past the last row; one head and batch put the scratch's end there.
+    Run it under compute-sanitizer memcheck with PYTORCH_NO_CUDA_MEMORY_CACHING=1 (the scratch's end is then an allocation's end) to see
+    an out-of-range read; the fp64 gate checks the rows it does store."""
+    _case(torch.bfloat16, _WIDE, True, 1, 1, 1, sq, sq)
+
+
+@requires_hopper
 @pytest.mark.parametrize("dt", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize(
     "d,hq,hkv,sq,sk",
