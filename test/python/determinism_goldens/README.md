@@ -401,6 +401,12 @@ The warm-stress cases are L1: they run the warm-stress helper's unsafe positive 
 - compute-sanitizer: racecheck and synccheck 0 errors; memcheck 0 device
   errors (exit 99 on 28 host API messages: cuda-python requests CUDA 13030 > driver 13020).
 
+The SM90 GLU and dGLU entry points are now `cudnn.ops.grouped_gemm_glu_forward` and
+`cudnn.ops.grouped_gemm_dglu_backward`. The GLU and dGLU records below were measured when they
+were named `grouped_gemm_glu_wrapper_sm90` and `grouped_gemm_dglu_wrapper_sm90` (same kernels
+and arguments); the rerun under the new names is pending, and so are the int64 `padded_offsets`
+cases for SM90 GLU and dGLU.
+
 GLU and dGLU have no golden record either. `test_sm90_glu_pingpong_with_c` and
 `test_sm90_glu_pingpong_matches_cooperative_and_fp16` check that the GLU pingpong schedule gives
 the cooperative bytes. Warm stress at the same setup: 0 wrong of 3000 warm + 3000 poisoned
@@ -11051,7 +11057,9 @@ launches. SM103 and SM107 were not run, only compiled: ptxas 13.4.92 reports
 
 ### Grouped BF16 dGLU deterministic dprob - SM90 kernel, 2026-11-23 UTC
 
-The SM90 (Hopper) BF16 dGLU kernel takes the same `deterministic=True` flag:
+The SM90 (Hopper) BF16 dGLU kernel, now reached through `cudnn.ops.grouped_gemm_dglu_backward`
+on SM90 (measured below as `grouped_gemm_dglu_wrapper_sm90`; the rerun under the new name is
+pending), takes the same `deterministic=True` flag:
 each (token, N-tile) partial goes to its own FP32 slot, with one slot per
 SM90 N tile (128 or 256 columns, rounded up to whole clusters along N). The
 wrapper zero-fills the slots and sums them on the launch stream, as on SM100.

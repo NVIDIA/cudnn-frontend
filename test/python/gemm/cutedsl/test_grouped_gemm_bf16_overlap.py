@@ -50,7 +50,8 @@ def _make(op, discrete, seed):
 
 
 def _launch(op, problem, sched, arch="sm100", generate_c=True):
-    """One ``*_{arch}`` wrapper call on the current stream; returns its outputs (fresh buffers)."""
+    """One call on the current stream (the ``*_{arch}`` wrapper; on SM90 the GLU / dGLU ``cudnn.ops`` function); returns
+    its outputs (fresh buffers)."""
     if op == "wgrad":
         output = torch.empty_like(problem["output"])
         discrete = problem["discrete"]
@@ -70,7 +71,7 @@ def _launch(op, problem, sched, arch="sm100", generate_c=True):
         )
         return {"wgrad": output}
     if op == "dglu":
-        result = getattr(cudnn, f"grouped_gemm_dglu_wrapper_{arch}")(
+        result = (cudnn.ops.grouped_gemm_dglu_backward if arch == "sm90" else cudnn.grouped_gemm_dglu_wrapper_sm100)(
             a_tensor=problem["a"],
             c_tensor=problem["c"],
             sfa_tensor=None,
@@ -103,7 +104,7 @@ def _launch(op, problem, sched, arch="sm100", generate_c=True):
     else:
         kwargs.update(b_tensor=problem["b_storage"], b_major="k")
     if op == "glu":
-        result = getattr(cudnn, f"grouped_gemm_glu_wrapper_{arch}")(sfa_tensor=None, **kwargs)
+        result = (cudnn.ops.grouped_gemm_glu_forward if arch == "sm90" else cudnn.grouped_gemm_glu_wrapper_sm100)(sfa_tensor=None, **kwargs)
     else:
         result = getattr(cudnn, f"grouped_gemm_wrapper_{arch}")(**kwargs)
     return {"c": result["c_tensor"], "d": result["d_tensor"]} if generate_c else {"d": result["d_tensor"]}

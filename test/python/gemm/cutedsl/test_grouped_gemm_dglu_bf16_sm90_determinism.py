@@ -206,7 +206,7 @@ def test_sm90_deterministic_empty_experts():
 
 def test_sm90_deterministic_rejects_dbias():
     problem = make_problem((256,), n=512, k=256)
-    with pytest.raises(NotImplementedError, match="dbias"):
+    with pytest.raises(ValueError, match="dbias"):
         run_dglu(problem, deterministic=True, generate_dbias=True)
 
 
@@ -224,8 +224,8 @@ def test_sm90_deterministic_rejects_jax():
     jax.block_until_ready(arrays["a"])
     import cudnn
 
-    with pytest.raises(NotImplementedError, match="torch tensors"):
-        cudnn.grouped_gemm_dglu_wrapper_sm90(
+    with pytest.raises(ValueError, match="torch tensors"):
+        cudnn.ops.grouped_gemm_dglu_backward(
             a_tensor=arrays["a"],
             c_tensor=arrays["c"],
             sfa_tensor=None,

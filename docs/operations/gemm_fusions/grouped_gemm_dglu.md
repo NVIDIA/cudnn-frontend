@@ -5,7 +5,9 @@
 `cudnn.ops.grouped_gemm_dglu_backward` is the public entry, used in the
 examples below. On an SM100-family GPU (tcgen05) it runs
 `grouped_gemm_dglu_wrapper_sm100`, the existing SM100-only name with the same
-arguments and outputs; other GPUs raise `RuntimeError`.
+arguments and outputs. On SM90 it runs the Hopper BF16 kernel on CUDA torch
+tensors; see [SM90 (Hopper)](#sm90-hopper). Other GPUs raise `RuntimeError`, and
+a CPU tensor raises `ValueError`.
 
 ## JAX support
 
@@ -227,31 +229,37 @@ assert out["activation_tensor"] is activation
 
 ## SM90 (Hopper)
 
-`GroupedGemmDgluSm90` and `grouped_gemm_dglu_wrapper_sm90` take exactly the
-arguments of `GroupedGemmDgluSm100` and `grouped_gemm_dglu_wrapper_sm100` and
-return the same outputs, so a caller switches by name only. They run a Hopper
-kernel for the BF16 contract (WGMMA and TMA, accumulator in registers, a C-load
-warp) and require an SM90 GPU; the `_sm100` names require SM100+ and do not run on
-SM90. Limits:
+On SM90 GPUs `cudnn.ops.grouped_gemm_dglu_backward` runs a Hopper kernel for the
+BF16 contract (WGMMA and TMA, accumulator in registers, a C-load warp) with the
+same arguments and outputs. `GroupedGemmDgluSm100` and
+`grouped_gemm_dglu_wrapper_sm100` require SM100+ and do not run on SM90. Each
+argument the SM90 kernel does not implement raises `ValueError` naming the
+parameter:
 
 - `act_func` is `"dswiglu"` or `"dgeglu"`, with `glu_layout="interleaved_32"` or
   `glu_layout="gate_then_up"`; `geglu_alpha`, the clamps, `linear_offset` and
   `round_dgrad_to_input_dtype` behave as on SM100.
+- CUDA torch tensors only (no JAX), with BF16 A and B: `sfa_tensor`, `sfb_tensor`,
+  `sfb_ptrs`, `norm_const_tensor`, `sf_vec_size`, `sf_fp8_dtype_override`,
+  `discrete_col_sfd`, `epilogue_op`, `generate_h=True` and `generate_d_col=False`
+  (block-scaled inputs and outputs) are not supported.
 - Dense `B` (`b_major="k"` or `"n"`) only; discrete `b_ptrs`,
-  `generate_dbias=True` and `activation_tensor` raise `NotImplementedError`.
-- `C` and `D` are BF16 or FP16; FP32 raises `NotImplementedError`.
+  `generate_dbias=True` and `activation_tensor` are not supported.
+- `C` and `D` are BF16 or FP16; an FP32 `c_tensor` or `d_dtype` is not supported.
+- `vector_f32=True` and `use_single_group_runtime_offsets=True` are not supported.
 - `dprob` is an atomic per-row sum over N tiles, as on SM100; zero it before each
   call. `deterministic=True` makes it bit-exact with one slot per SM90 N tile (see
-  [Deterministic dprob](#deterministic-dprob)). Torch tensors only (no JAX entry);
-  block-scaled inputs raise `NotImplementedError`.
-- SM90 uses the dynamic scheduler (atomic counter) by default; the static
-  scheduler is not available, so `use_dynamic_sched=False` is accepted and ignored.
-- `mma_tiler_mn=None` (the default) selects `(128, 256)` for the `_sm90` names and
-  `(256, 256)` for the `_sm100` names. An explicit SM90 tile is `(128, 128)` or `(128, 256)`.
+  [Deterministic dprob](#deterministic-dprob)).
+- SM90 runs the dynamic scheduler (atomic counter) only; `use_dynamic_sched` is
+  not read there.
+- `mma_tiler_mn=(256, 256)` (the default, an SM100 tile) or `None` selects the SM90
+  default tile `(128, 256)`. An explicit SM90 tile is `(128, 128)` or `(128, 256)`.
   `cluster_shape_mn=None` selects `(2, 1)`; an explicit cluster has power-of-two
   sides, at most 8 CTAs, and `128 * cluster_m` dividing 256.
-- `supports_glu_layouts` is `("interleaved_32", "gate_then_up")` and
-  `supports_gate_then_up_precisions` is `("bf16",)` on the `_sm90` names.
+- `padded_offsets` may be int32 or int64; int64 values must fit in int32.
+- The SM90 kernel takes `glu_layout` `"interleaved_32"` or `"gate_then_up"` and
+  BF16 operands only for `gate_then_up` (`supports_gate_then_up_precisions` on
+  the function lists the SM100 precisions).
 
 ### gate_then_up on SM90
 
@@ -875,7 +883,7 @@ launch stream; `use_dynamic_sched` stays supported and the other outputs are unc
 Cost per call: a zeroed `valid_m x ceil(N / 256)` fp32 workspace (default tile and cluster) and a
 two-op reduction. Supported for the SM100 block-scaled kernel and for the SM100-family BF16 kernel
 (dSwiGLU or dGeGLU, either `glu_layout`), each with dense or discrete weights, torch tensors and
-no dbias; other configurations raise when the flag is set. The SM90 BF16 kernel (`_sm90` names) is supported with
+no dbias; other configurations raise when the flag is set. The SM90 BF16 kernel (`cudnn.ops.grouped_gemm_dglu_backward` on SM90) is supported with
 the same limits as its other SM90 options; its workspace is `valid_m x ceil(N / tile_n)` with tile N
 128 or 256, rounded up to whole clusters along N. The BF16 kernels sum a tile's subtiles
 in a fixed order already, so only the slots change. On SM100, at the DeepSeek-V3, Qwen3.5-397B and

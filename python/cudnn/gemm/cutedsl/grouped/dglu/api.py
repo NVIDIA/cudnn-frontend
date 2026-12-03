@@ -39,7 +39,6 @@ from ..moe_utils import MoEWeightMode
 from ..glu_layout import GLU_LAYOUTS, validate_glu_layout
 from cuda.bindings import driver as cuda
 import logging
-import inspect
 import os
 from typing import TYPE_CHECKING, Any, Literal, Tuple, Optional, overload
 
@@ -222,7 +221,7 @@ class GroupedGemmDgluSm100(APIBase):
         sample_amax: Optional[torch.Tensor] = None,
         sample_norm_const: Optional[torch.Tensor] = None,
         acc_dtype: Optional[torch.dtype] = None,
-        mma_tiler_mn: Optional[Tuple[int, int]] = None,
+        mma_tiler_mn: Tuple[int, int] = (256, 256),
         cluster_shape_mn: Optional[Tuple[int, int]] = None,
         sf_vec_size: int = 16,
         sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
@@ -327,7 +326,7 @@ class GroupedGemmDgluSm100(APIBase):
                     arch=self._ARCH,
                 )
             elif self._ARCH == "sm90":
-                raise NotImplementedError("GroupedGemmDgluSm90 supports BF16 operands only (no scale factors)")
+                raise NotImplementedError("The SM90 grouped GEMM dGLU supports BF16 operands only (no scale factors)")
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
                     raise ValueError(_JAX_BLOCK_SCALED_ERROR)
@@ -1225,9 +1224,9 @@ def _normalize_dglu_call(
     capability = major * 10 + minor
     if call.arch == "sm90":
         if backend is not GroupedGemmBackend.BF16:
-            raise NotImplementedError("grouped_gemm_dglu_wrapper_sm90 supports BF16 operands only (no scale factors)")
+            raise NotImplementedError("The SM90 grouped GEMM dGLU supports BF16 operands only (no scale factors)")
         if not has_wgmma(major):
-            raise RuntimeError(f"GroupedGemmDgluSm90 requires SM90 (WGMMA), found SM{capability}")
+            raise RuntimeError(f"The SM90 grouped GEMM dGLU requires SM90 (WGMMA), found SM{capability}")
     elif not has_tcgen05(major):
         raise RuntimeError(f"GroupedGemmDgluSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{capability}")
     return normalized, backend
@@ -1348,7 +1347,7 @@ def _grouped_gemm_dglu_bf16_call(call: DgluCall, memo_key: Optional[tuple] = Non
     if cache_key in _cache_of_GroupedGemmDgluSm100Objects:
         api = _cache_of_GroupedGemmDgluSm100Objects[cache_key]
     else:
-        api = (GroupedGemmDgluSm90 if call.arch == "sm90" else GroupedGemmDgluSm100)(
+        api = (_GroupedGemmDgluSm90 if call.arch == "sm90" else GroupedGemmDgluSm100)(
             sample_a=call.a_tensor,
             sample_c=call.c_tensor,
             sample_d_row=d_row_tensor,
@@ -1493,7 +1492,7 @@ def _grouped_gemm_dglu_wrapper(
         from .jax_api import grouped_gemm_dglu_jax_sm100
 
         if op_class._ARCH == "sm90":
-            raise NotImplementedError("grouped_gemm_dglu_wrapper_sm90 supports torch tensors only")
+            raise NotImplementedError("The SM90 grouped GEMM dGLU supports torch tensors only")
         check_jax_wrapper_options(
             acc_dtype=acc_dtype,
             cd_major=cd_major,
@@ -1694,7 +1693,7 @@ def _grouped_gemm_dglu_wrapper(
 
     framework = detect_framework(a_tensor)
     if framework not in ("torch", "jax"):
-        raise ValueError(f"Unsupported tensor framework '{framework}' for grouped_gemm_dglu_wrapper_{op_class._ARCH}; pass torch tensors or JAX arrays")
+        raise ValueError(f"Unsupported tensor framework '{framework}' for grouped_gemm_dglu_wrapper_sm100; pass torch tensors or JAX arrays")
     if framework == "jax" and b_tensor is not None:
         raise ValueError(_JAX_DENSE_B_ERROR)
     normalized, backend = _normalize_dglu_call(call)
@@ -1729,7 +1728,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     acc_dtype: Optional[torch.dtype] = None,
     d_dtype: Optional[torch.dtype] = None,
     cd_major: str = "n",
-    mma_tiler_mn: Optional[Tuple[int, int]] = None,
+    mma_tiler_mn: Tuple[int, int] = (256, 256),
     cluster_shape_mn: Optional[Tuple[int, int]] = None,
     sf_vec_size: int = 16,
     sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
@@ -1756,8 +1755,8 @@ def grouped_gemm_dglu_wrapper_sm100(
 ) -> TupleDict:
     """Dispatch grouped GEMM dGLU once from an immutable normalized call.
 
-    ``deterministic=True`` makes ``dprob`` bit-identical run to run (SM100 block-scaled kernel or
-    SM100/SM90 BF16 kernel, torch, no dbias). See docs/operations/gemm_fusions/grouped_gemm_dglu.md.
+    ``deterministic=True`` makes ``dprob`` bit-identical run to run (SM100 block-scaled or BF16
+    kernel, torch, no dbias). See docs/operations/gemm_fusions/grouped_gemm_dglu.md.
     ``glu_layout="gate_then_up"`` consumes canonical C and returns canonical
     gate/up halves in D, dbias and both D scale buffers. It is independent of
     the natural-rank tensor convention advertised by ``supports_canonical_layouts``.
@@ -1769,25 +1768,17 @@ def grouped_gemm_dglu_wrapper_sm100(
     return _grouped_gemm_dglu_wrapper(GroupedGemmDgluSm100, **locals())
 
 
-class GroupedGemmDgluSm90(GroupedGemmDgluSm100):
+class _GroupedGemmDgluSm90(GroupedGemmDgluSm100):
     """:class:`GroupedGemmDgluSm100` on SM90 (Hopper): the same arguments and lifecycle, running the SM90 BF16 dGLU kernel
-    (``glu_layout`` "interleaved_32" or "gate_then_up")."""
+    (``glu_layout`` "interleaved_32" or "gate_then_up").
+
+    Private: ``cudnn.ops.grouped_gemm_dglu_backward`` is the public entry point on SM90.
+    """
 
     _ARCH = "sm90"
     supports_glu_layouts = GLU_LAYOUTS
     supports_gate_then_up_precisions = ("bf16",)
 
-
-def grouped_gemm_dglu_wrapper_sm90(*args, **kwargs) -> TupleDict:
-    """:func:`grouped_gemm_dglu_wrapper_sm100` on SM90 (Hopper): the same arguments and outputs, running the SM90 BF16 dGLU
-    kernel."""
-    return _grouped_gemm_dglu_wrapper(GroupedGemmDgluSm90, *args, **kwargs)
-
-
-grouped_gemm_dglu_wrapper_sm90.__signature__ = inspect.signature(grouped_gemm_dglu_wrapper_sm100)
-grouped_gemm_dglu_wrapper_sm90.supports_bf16_canonical_layouts = True
-grouped_gemm_dglu_wrapper_sm90.supports_glu_layouts = GroupedGemmDgluSm90.supports_glu_layouts
-grouped_gemm_dglu_wrapper_sm90.supports_gate_then_up_precisions = GroupedGemmDgluSm90.supports_gate_then_up_precisions
 
 grouped_gemm_dglu_wrapper_sm100.supports_canonical_layouts = True
 grouped_gemm_dglu_wrapper_sm100.supports_bf16_canonical_layouts = True
@@ -1796,14 +1787,18 @@ grouped_gemm_dglu_wrapper_sm100.supports_glu_layouts = GLU_LAYOUTS
 grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")
 
 
-def _check_backward_gpu(a_tensor) -> None:
-    """Raise unless the operands' GPU (the current GPU for JAX arrays) is SM100+ with tcgen05."""
+def _backward_capability(a_tensor) -> Tuple[int, int]:
+    """(major, minor) of the operands' GPU (the current GPU for JAX arrays); ValueError for a CPU torch tensor or a
+    framework other than torch and JAX."""
+    framework = detect_framework(a_tensor)
+    if framework not in ("torch", "jax"):
+        raise ValueError(f"grouped_gemm_dglu_backward takes CUDA torch tensors or JAX arrays; got a_tensor of type {type(a_tensor).__name__}")
+    device = get_device(a_tensor) if framework == "torch" else None
+    if device is not None and device.type != "cuda":
+        raise ValueError(f"grouped_gemm_dglu_backward takes CUDA tensors; a_tensor is on {device}")
     if not cuda_is_available():
         raise RuntimeError("CUDA is not available")
-    device = get_device(a_tensor) if detect_framework(a_tensor) == "torch" else None
-    major, minor = get_compute_capability(device.index if device is not None and device.type == "cuda" else None)
-    if not has_tcgen05(major):
-        raise RuntimeError(f"grouped_gemm_dglu_backward requires SM100+ with tcgen05 (not cc 12.x), found SM{major * 10 + minor}")
+    return get_compute_capability(device.index if device is not None else None)
 
 
 def grouped_gemm_dglu_backward(
@@ -1855,11 +1850,61 @@ def grouped_gemm_dglu_backward(
     """Grouped GEMM dGLU backward: the public entry, selected by the operands' GPU.
 
     Takes the arguments of :func:`grouped_gemm_dglu_wrapper_sm100` and returns the same ``TupleDict``. SM100-family
-    GPUs with tcgen05 run :func:`grouped_gemm_dglu_wrapper_sm100`; other GPUs raise ``RuntimeError``. See
-    docs/operations/gemm_fusions/grouped_gemm_dglu.md.
+    GPUs with tcgen05 run :func:`grouped_gemm_dglu_wrapper_sm100`. SM90 GPUs run the Hopper (WGMMA) BF16 dGLU kernel on
+    CUDA torch tensors with the dynamic scheduler (``use_dynamic_sched`` is not read there); ``mma_tiler_mn=(256, 256)``,
+    the default and an SM100 tile, selects the SM90 default tile (128, 256), and arguments the SM90 kernel does not
+    implement raise ``ValueError`` naming the parameter. Other GPUs raise ``RuntimeError``; a CPU tensor raises
+    ``ValueError``. See docs/operations/gemm_fusions/grouped_gemm_dglu.md.
     """
-    _check_backward_gpu(a_tensor)
-    return grouped_gemm_dglu_wrapper_sm100(**locals())
+    args = dict(locals())
+    major, minor = _backward_capability(a_tensor)
+    if has_tcgen05(major):
+        return grouped_gemm_dglu_wrapper_sm100(**args)
+    if has_wgmma(major):
+        _check_sm90_dglu_arguments(args)
+        if args["mma_tiler_mn"] is not None and tuple(args["mma_tiler_mn"]) == (256, 256):
+            args["mma_tiler_mn"] = None
+        args["use_dynamic_sched"] = True
+        return _grouped_gemm_dglu_wrapper(_GroupedGemmDgluSm90, **args)
+    raise RuntimeError(f"grouped_gemm_dglu_backward requires an SM90 or SM100-class GPU (tcgen05, not cc 12.x), found SM{major * 10 + minor}")
+
+
+def _check_sm90_dglu_arguments(args: dict) -> None:
+    """Reject, by parameter name, what the SM90 BF16 dGLU kernel does not implement."""
+    if detect_framework(args["a_tensor"]) != "torch":
+        raise ValueError("grouped_gemm_dglu_backward takes CUDA torch tensors on SM90; got a_tensor of type " f"{type(args['a_tensor']).__name__}")
+    for name in ("sfa_tensor", "sfb_tensor", "sfb_ptrs", "norm_const_tensor", "sf_fp8_dtype_override"):
+        if args[name] is not None:
+            raise ValueError(f"{name} (block-scaled inputs) is not supported on SM90, which runs BF16 operands only")
+    for name in ("a_tensor", "b_tensor"):
+        if args[name] is not None and _convert_to_cutlass_data_type(args[name].dtype) is not cutlass.BFloat16:
+            raise ValueError(f"{name} dtype {args[name].dtype} is not supported on SM90, which runs BF16 operands only")
+    block_scaled_options = (
+        ("sf_vec_size", args["sf_vec_size"] != 16),
+        ("discrete_col_sfd", args["discrete_col_sfd"]),
+        ("epilogue_op", args["epilogue_op"] not in (None, "none", "identity")),
+        ("generate_h", args["generate_h"]),
+        ("generate_d_col", not args["generate_d_col"]),
+    )
+    for name, given in block_scaled_options:
+        if given:
+            raise ValueError(f"{name}={args[name]!r} (block-scaled outputs) is not supported on SM90, which runs BF16 operands only")
+    if args["b_ptrs"] is not None:
+        raise ValueError("b_ptrs (discrete weights) is not supported on SM90; pass dense b_tensor")
+    if args["generate_dbias"]:
+        raise ValueError("generate_dbias=True is not supported on SM90")
+    if args["activation_tensor"] is not None:
+        raise ValueError("activation_tensor is not supported on SM90")
+    if args["act_func"] not in ("dswiglu", "dgeglu"):
+        raise ValueError(f"act_func={args['act_func']!r} is not supported on SM90; use 'dswiglu' or 'dgeglu'")
+    if args["d_dtype"] is not None and _convert_to_cutlass_data_type(args["d_dtype"]) is cutlass.Float32:
+        raise ValueError("d_dtype=float32 is not supported on SM90; use bfloat16 or float16")
+    if _convert_to_cutlass_data_type(args["c_tensor"].dtype) is cutlass.Float32:
+        raise ValueError("c_tensor dtype float32 is not supported on SM90; use bfloat16 or float16")
+    if args["vector_f32"]:
+        raise ValueError("vector_f32=True is not supported on SM90")
+    if args["use_single_group_runtime_offsets"]:
+        raise ValueError("use_single_group_runtime_offsets=True is not supported on SM90")
 
 
 grouped_gemm_dglu_backward.supports_canonical_layouts = True

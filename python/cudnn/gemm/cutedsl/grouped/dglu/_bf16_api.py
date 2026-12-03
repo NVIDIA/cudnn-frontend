@@ -167,7 +167,7 @@ class GroupedGemmDgluBf16API(APIBase):
         self.b_shape = tuple(b_shape) if b_shape is not None else None
         self.b_dtype = _convert_to_cutlass_data_type(b_dtype) if b_dtype is not None else self.b_desc.dtype
         self.acc_dtype = _convert_to_cutlass_data_type(acc_dtype)
-        # arch="sm90" (GroupedGemmDgluSm90) runs the Hopper kernel: a (128, 256) tile, a (2, 1) cluster by default and the
+        # arch="sm90" (_GroupedGemmDgluSm90) runs the Hopper kernel: a (128, 256) tile, a (2, 1) cluster by default and the
         # dynamic scheduler always.
         self._is_sm90 = arch == "sm90"
         self.mma_tiler_mn = tuple(mma_tiler_mn or ((128, 256) if self._is_sm90 else (256, 256)))
@@ -426,7 +426,7 @@ class GroupedGemmDgluBf16API(APIBase):
                 raise ValueError("gate_then_up BF16 dGLU requires each gate/up branch N divisible by 128")
         if self._is_sm90:
             if not has_wgmma(major):
-                raise RuntimeError(f"GroupedGemmDgluSm90 requires SM90 (WGMMA), found SM{capability}")
+                raise RuntimeError(f"The SM90 grouped GEMM dGLU requires SM90 (WGMMA), found SM{capability}")
         elif not has_tcgen05(major):
             raise RuntimeError(f"GroupedGemmDgluSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{capability}")
         self._is_supported = True

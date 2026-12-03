@@ -2,6 +2,35 @@
 
 **This is an experimental API and subject to change.**
 
+`cudnn.ops.grouped_gemm_glu_forward` is the public entry. It takes the
+arguments of `grouped_gemm_glu_wrapper_sm100` in the same order, returns the
+same `TupleDict`, and runs on the GPU that holds `a_tensor` (CUDA torch tensors
+only; other inputs raise `ValueError`):
+
+- On an SM100-family GPU (tcgen05) it calls `grouped_gemm_glu_wrapper_sm100`, so
+  the outputs are the wrapper's bytes for the same call.
+- On SM90 it runs the Hopper BF16 kernel; see [SM90 (Hopper)](#sm90-hopper).
+- Any other GPU raises `RuntimeError`.
+
+`mma_tiler_mn` and `use_dynamic_sched` default to `None`, the architecture's
+default: `(256, 256)` and the static scheduler on SM100, the schedule's tile and
+the dynamic scheduler on SM90.
+
+```python
+import cudnn
+
+out = cudnn.ops.grouped_gemm_glu_forward(
+    a_tensor=a,
+    sfa_tensor=None,
+    padded_offsets=padded_offsets,
+    alpha_tensor=alpha,
+    b_tensor=b,
+    prob_tensor=prob,
+    generate_c=True,
+)
+c, d = out["c_tensor"], out["d_tensor"]
+```
+
 ## JAX support
 
 **Canonical MXFP8 (block-scaled, dense weights):** the `jax.jit`-compatible entry point `grouped_gemm_glu_jax_sm100` takes the canonical operands as keywords. They are `b_tensor` `(experts, n, k)`, already MMA-packed E8M0 `sfa_tensor`/`sfb_tensor` bytes (physical or flat), and an explicit `norm_const_tensor`, along with A `(m, k)`, prob `(m,)` fp32/bf16, alpha, an FP8 `d_dtype`, and `act_func` `"swiglu"`, `"geglu"`, or `"situglu"`. It returns a `TupleDict` with the eager wrapper's keys. It runs the Rubin GLU kernel on SM107 and the SM100 kernel otherwise. The activation scalars are compile-time constants of the traced call. `discrete_col_sfd=True` packs column scales by expert, and C is returned only with `generate_c=True`. Outputs are not initialized, so rows at or past `padded_offsets[-1]` are unspecified, as in the Torch path. `grouped_gemm_glu_wrapper_sm100` dispatches JAX inputs with dense `b_tensor` and `sfa_tensor` to it; set `sf_vec_size=32` and an FP8 `d_dtype`. Bias, discrete weights, dynamic scheduling, `b_major="n"`, and `sf_fp8_dtype_override` raise `ValueError`.
@@ -113,26 +142,29 @@ always `None`; `c_tensor` is `None` unless `generate_c=True`.
 
 ## SM90 (Hopper)
 
-`GroupedGemmGluSm90` and `grouped_gemm_glu_wrapper_sm90` take exactly the
-arguments of `GroupedGemmGluSm100` and `grouped_gemm_glu_wrapper_sm100` and return
-the same outputs, so a caller switches by name only. They run a Hopper kernel for
-the BF16 contract (WGMMA and TMA, accumulator in registers) and require an SM90
-GPU; the `_sm100` names require SM100+ and do not run on SM90. Limits:
+On SM90 GPUs `cudnn.ops.grouped_gemm_glu_forward` runs a Hopper kernel for the
+BF16 contract (WGMMA and TMA, accumulator in registers). `GroupedGemmGluSm100`
+and `grouped_gemm_glu_wrapper_sm100` require SM100+ and do not run on SM90. Each
+argument the SM90 kernel does not implement raises `ValueError` naming the
+parameter:
 
 - `act_func` is `"swiglu"` or `"geglu"`, with `glu_layout="interleaved_32"` or
   `glu_layout="gate_then_up"` (see [gate_then_up on SM90](#gate_then_up-on-sm90)).
-- Dense K-major `B` only; discrete `b_ptrs` and `bias` raise `NotImplementedError`.
-- `C` and `D` are BF16 or FP16; FP32 raises `NotImplementedError`.
-- Torch tensors only (no JAX entry); block-scaled inputs raise `NotImplementedError`.
-- `supports_glu_layouts` is `("interleaved_32", "gate_then_up")`,
-  `supports_gate_then_up_precisions` is `("bf16",)` and
-  `preferred_gate_then_up_mma_tiler` is `None` on the `_sm90` names.
-- SM90 uses the dynamic scheduler (atomic counter) by default; the static
-  scheduler is not available, so `use_dynamic_sched=False` is accepted and ignored.
+- BF16 A and B only: `sfa_tensor`, `sfb_tensor`, `sfb_ptrs`, `norm_const_tensor`,
+  `sf_vec_size`, `sf_fp8_dtype_override` and `discrete_col_sfd` (block-scaled
+  inputs) are not supported.
+- Dense K-major `B` only (`b_tensor`, `b_major="k"`); discrete `b_ptrs` and
+  `bias_tensor` are not supported.
+- `C` and `D` are BF16 or FP16; `c_dtype` / `d_dtype` FP32 is not supported.
+- `vector_f32=True`, `use_single_group_runtime_offsets=True` and
+  `scheduler_counter_tensor` are not supported.
+- SM90 runs the dynamic scheduler (atomic counter) only: `use_dynamic_sched=None`
+  (the default) or `True` selects it, and `False` is not supported.
+- `padded_offsets` may be int32 or int64; int64 values must fit in int32.
 - The SM90 kernel picks its warp-group schedule from the problem shape, and
   `mma_tiler_mn=None` (the default) takes that schedule's tile: `(128, 256)`,
   or `(128, 192)` for short K (`K <= 3072`, pre-activation `N >= 2048`), with
-  or without `generate_c`. SM100 uses `(256, 256)`. The short-K schedule runs
+  or without `generate_c`. The short-K schedule runs
   only on a `(128, 192)` tile with a `(2, 1)` cluster (given or defaulted); any
   other tile or cluster runs the default schedule.
   An explicit SM90 tile has M in `{64, 128}` and N a multiple of 64 up to 256.
