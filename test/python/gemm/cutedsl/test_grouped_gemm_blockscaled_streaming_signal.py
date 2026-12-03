@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Streaming signal options of the SM100 block-scaled grouped GEMM kernels: N_CHUNK output notify on the MXFP8 quant
-kernel (FC2); the input signal on the MXFP8 SwiGLU kernel (FC1), with stock SF atoms or ``compact_sfa_sf_warp``, and on
-the BF16 and MXFP8 dSwiGLU kernels.
+"""Streaming signal options of the SM100 block-scaled grouped GEMMs, through their wrappers: N_CHUNK output notify on
+the MXFP8 quant GEMM (FC2, ``grouped_gemm_quant_wrapper_sm100``); the input signal on the MXFP8 SwiGLU GEMM (FC1,
+``grouped_gemm_glu_wrapper_sm100``), with stock SF atoms or ``compact_sfa_sf_warp``, and on the BF16 and MXFP8 dSwiGLU
+GEMMs (``grouped_gemm_dglu_wrapper_sm100``).
 
 The options reorder tiles, wait and count; they never change the tile math, so every output must be raw-byte equal to
 the stock dynamic scheduler's.  Input direction: the producer writes A (dY) and its scales, then releases ``signal[t] =
@@ -12,7 +13,8 @@ early carries NaN into D.  Output direction: a concurrent consumer copies each N
 chunk published before its rows are in global memory carries the NaN prefill into that copy.
 
 Replays, producer release orders, batch invariance and claim-slot warm stress are in the determinism file.  L0 keeps
-one case per behaviour; the remaining shapes, routings and cluster shapes are L1.
+one case per behaviour; the remaining shapes, routings and cluster shapes are L1.  The wrappers' checks of the
+caller-owned workspace and of the option combinations they reject are at the end.
 """
 
 import pytest
@@ -48,12 +50,12 @@ def test_mxfp8_output_notify_publishes_every_chunk(clusters_beside_consumer, one
     n, chunk = OUTPUT_CHUNKS[n_and_chunk]
     tokens = bs.ROUTINGS[routing]
     problem = bs.make_problem("quant", tokens, n, seed=3)
-    stock, _ = bs.Launcher(bs.stock_kernel("quant", len(tokens), one_cta), problem)(problem)
-    kernel = bs.notify_kernel(len(tokens), n, chunk, one_cta, clusters_beside_consumer)
-    out, workspace = bs.Launcher(kernel, problem)(problem)
+    stock, _ = bs.stock("quant", len(tokens), one_cta)(problem)
+    gemm = bs.notify_gemm(len(tokens), n, chunk, one_cta, clusters_beside_consumer)
+    out, workspace = gemm(problem)
     torch.cuda.synchronize()
     bs.assert_same_bytes(out, stock, "N_CHUNK")
-    assert bs.chunk_signal(kernel, workspace).tolist() == list(range(len(range(0, n, chunk))))
+    assert bs.chunk_signal(gemm, workspace).tolist() == list(range(len(range(0, n, chunk))))
 
 
 @pytest.mark.L0
@@ -62,7 +64,7 @@ def test_mxfp8_output_notify_matches_float_reference():
     dequantized E4M3 codes and E8M0 scales (partial last chunk, an empty expert, a one-row expert)."""
     tokens = bs.ROUTINGS["uneven"]
     problem = bs.make_problem("quant", tokens, 768, seed=3)
-    out, _ = bs.Launcher(bs.notify_kernel(len(tokens), 768, 512), problem)(problem)
+    out, _ = bs.notify_gemm(len(tokens), 768, 512)(problem)
     torch.testing.assert_close(out["d"].float(), bs.quant_reference(problem)[: bs.valid_rows(problem)], atol=2e-2, rtol=2e-2)
 
 
@@ -95,23 +97,33 @@ def test_mxfp8_output_notify_consumer_reads_each_published_chunk(topology, clust
     n, chunk = 1024, 256
     tokens = bs.ROUTINGS["many_experts_64"]
     problem = bs.make_problem("quant", tokens, n, seed=5)
-    stock, _ = bs.Launcher(bs.stock_kernel("quant", len(tokens), one_cta), problem)(problem)
+    stock, _ = bs.stock("quant", len(tokens), one_cta)(problem)
     caller_reset = topology == "caller_reset"
-    kernel = bs.notify_kernel(len(tokens), n, chunk, one_cta, clusters_beside_consumer, caller_reset=caller_reset, use_pdl=not caller_reset)
     clusters = HardwareInfo().get_max_active_clusters(1 if one_cta else 2)
-    launcher = bs.Launcher(kernel, problem, max_active_clusters=clusters if topology == "full_grid" else clusters - SPARE_CLUSTERS)
+    gemm = bs.notify_gemm(
+        len(tokens),
+        n,
+        chunk,
+        one_cta,
+        clusters_beside_consumer,
+        caller_reset=caller_reset,
+        clusters=None if topology == "full_grid" else clusters - SPARE_CLUSTERS,
+        use_pdl=not caller_reset,
+    )
     rows = bs.valid_rows(problem)
     words, begins = bs.chunk_words(rows, n, chunk)
     stream = torch.cuda.Stream()
     for attempt in range(2):
-        d, workspace = launcher.buffers(problem)
-        signal = bs.chunk_signal(kernel, workspace)
+        # D is the caller's NaN-filled buffer (d_tensor), so a chunk copied before its rows were stored differs.
+        d = torch.full((problem["rows"], n), float("nan"), device="cuda", dtype=torch.bfloat16)
+        workspace = gemm.new_workspace()
+        signal = bs.chunk_signal(gemm, workspace)
         consume, copied = bs.chunk_consumer(signal, d, words, begins, use_pdl=True)
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             if caller_reset:
                 signal.fill_(-1)
-            launcher.launch(problem, (d, workspace), stream)
+            gemm.call(problem, workspace, stream, d=d)
             consume(stream)
         torch.cuda.synchronize()
         bs.assert_same_bytes({"d": d[:rows]}, stock, f"attempt {attempt}")
@@ -123,30 +135,20 @@ def test_mxfp8_output_notify_consumer_reads_each_published_chunk(topology, clust
 
 @pytest.mark.L0
 def test_mxfp8_output_notify_rejects_invalid():
-    """N_CHUNK counts BF16 D's bulk stores only: SFD, a static scheduler, discrete weights and other cluster shapes are
-    rejected at construction; amax and an FP8 D at trace time."""
-    import cutlass.cute as cute
-    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
-    from cutlass.cute.runtime import from_dlpack
-
-    with pytest.raises(ValueError, match="use_dynamic_sched"):
-        bs.notify_kernel(4, 1024, 256, use_dynamic_sched=False)
-    with pytest.raises(ValueError, match="BF16 D"):
-        bs.notify_kernel(4, 1024, 256, generate_sfd=True)
-    with pytest.raises(ValueError, match="dense weights"):
-        bs.notify_kernel(4, 1024, 256, weight_mode=MoEWeightMode.DISCRETE)
-    with pytest.raises(ValueError, match="cluster"):
-        bs.notify_kernel(4, 1024, 256, cluster_shape_mn=(4, 1))
+    """N_CHUNK counts BF16 D's bulk stores only: a static scheduler, an E4M3 D with its SFD, discrete weights and other
+    cluster shapes are rejected at construction, and the wrapper rejects amax."""
     problem = bs.make_problem("quant", [256, 256, 0, 0])
-    kernel = bs.notify_kernel(4, 1024, 256)
-    d, workspace = bs.new_buffers(kernel, problem)
-    args = bs.kernel_args(kernel, problem, d, workspace)
-    amax = from_dlpack(torch.zeros(4, 1, device="cuda"), assumed_align=16)
-    with pytest.raises(Exception, match="no scheduler_counter, amax or SFD"):
-        cute.compile(kernel, *args[: bs.AMAX_ARG], amax, *args[bs.AMAX_ARG + 1 :], 4, bs.cu_stream())
-    d_fp8 = torch.zeros(problem["rows"], problem["n"], device="cuda", dtype=torch.uint8).view(torch.float8_e4m3fn)
-    with pytest.raises(Exception, match="requires BF16 D"):
-        cute.compile(kernel, *bs.kernel_args(kernel, problem, d_fp8, workspace), 4, bs.cu_stream())
+    discrete = bs.discrete_weights(problem)
+    for options, message in (
+        (dict(use_dynamic_sched=False), "use_dynamic_sched"),
+        (dict(d_dtype=torch.float8_e4m3fn, norm_const_tensor=torch.ones(1, device="cuda")), "BF16 D"),
+        (discrete, "dense weights"),
+        (dict(cluster_shape_mn=(4, 1)), "cluster"),
+        (dict(generate_amax=True), "generate_amax=False"),
+    ):
+        gemm = bs.notify_gemm(4, 1024, 256, **options)
+        with pytest.raises(ValueError, match=message):
+            gemm.call(problem, gemm.new_workspace())
 
 
 NO_ROWS_CASES = [("quant", "cluster21"), ("glu", "trigger"), ("quant", "cluster11"), ("glu", "signal")]
@@ -157,20 +159,21 @@ def test_with_no_rows_exits(kind, variant):
     """A GEMM with no rows exits; N_CHUNK publishes nothing (signal[] keeps its reset value)."""
     problem = bs.make_problem(kind, [0, 0, 0, 0])
     if kind == "quant":
-        kernel = bs.notify_kernel(4, 1024, 256, variant == "cluster11")
+        gemm = bs.notify_gemm(4, 1024, 256, variant == "cluster11")
     else:
-        kernel = bs.make_kernel(kind, 4, **bs.variant_options(kind, problem, variant))
-    _, workspace = bs.Launcher(kernel, problem)(problem)
+        gemm = bs.Gemm(kind, 4, **bs.variant_options(kind, problem, variant))
+    _, workspace = gemm(problem)
     torch.cuda.synchronize()
     if kind == "quant":
-        assert bs.chunk_signal(kernel, workspace).tolist() == [-1] * 4
+        assert bs.chunk_signal(gemm, workspace).tolist() == [-1] * 4
 
 
 # ---- The input signal (FC1 GLU, dGLU) ----
 
 # (kind, variant, routing) beside the replay determinism cases (64 experts, a 5000-row expert): the uneven routing (an
 # empty and a one-row expert), the compact SF warp on the stock dynamic scheduler, the entry trigger alone, and
-# 64 small experts on the signal scheduler (batch openings that publish several batches).
+# 64 small experts on the signal scheduler (batch openings that publish several batches).  The dGLU's trigger variants
+# (use_pdl) accumulate dprob atomically.
 MATCH_CASES = [
     ("glu", "signal", "uneven"),
     ("glu", "trigger", "uneven"),
@@ -209,15 +212,16 @@ MATCH_L0 = [
 
 @pytest.mark.parametrize("kind, variant, routing", bs.levels(MATCH_CASES, MATCH_L0, lambda kind, variant, routing: f"{bs.KIND_IDS[kind]}-{variant}-{routing}"))
 def test_signal_matches_dynamic(kind, variant, routing):
-    """Every M tile ready at launch: the outputs equal the stock dynamic scheduler's bytes."""
+    """Every M tile ready at launch: the outputs equal the stock dynamic scheduler's bytes (an atomic dprob within
+    ``ATOMIC_DPROB_TOLERANCE``)."""
     tokens = bs.ROUTINGS[routing]
     problem = bs.make_problem(kind, tokens, seed=len(routing))
-    expected, _ = bs.Launcher(bs.stock_kernel(kind, len(tokens)), problem)(problem)
-    kernel = bs.make_kernel(kind, len(tokens), **bs.variant_options(kind, problem, variant))
-    got, _ = bs.Launcher(kernel, problem)(problem)
+    expected, _ = bs.stock(kind, len(tokens))(problem)
+    gemm = bs.Gemm(kind, len(tokens), **bs.variant_options(kind, problem, variant))
+    got, _ = gemm(problem)
     torch.cuda.synchronize()
-    bs.assert_same_bytes(got, expected, f"{kind} {variant}")
-    assert not torch.isnan(got["d"].float()).any()
+    bs.assert_same_bytes(got, expected, f"{kind} {variant}", gemm)
+    assert not bs.has_nan(got)
 
 
 POISON_CASES = [
@@ -234,14 +238,14 @@ POISON_CASES = [
 @pytest.mark.L0
 @pytest.mark.parametrize("kind, late, compact", POISON_CASES, ids=[f"{bs.KIND_IDS[k]}-late_{late}{'-compact' * c}" for k, late, c in POISON_CASES])
 def test_poison_reaches_d(kind, late, compact):
-    """The detector works: with A (dY) codes, SFA atoms or compact SFA rows poisoned, the stock scheduler's D holds NaN,
-    so the producer tests see an early read of any of them."""
+    """The detector works: with A (dY) codes, SFA atoms or compact SFA rows poisoned, the stock scheduler's D (or its
+    scales) holds NaN, so the producer tests see an early read of any of them."""
     tokens = bs.ROUTINGS["uneven"]
     problem = bs.make_problem(kind, tokens, seed=1)
     bs.poison_inputs(problem, late)
-    out, _ = bs.Launcher(bs.make_kernel(kind, len(tokens), use_dynamic_sched=True, compact_sfa_sf_warp=compact), problem)(problem)
+    out, _ = bs.Gemm(kind, len(tokens), compact_sfa_sf_warp=compact)(problem)
     torch.cuda.synchronize()
-    assert torch.isnan(out["d"].float()).any(), f"poisoned {late} left D finite"
+    assert bs.has_nan({name: out[name] for name in ("d", "sfd_row") if name in out}), f"poisoned {late} left D finite"
 
 
 @pytest.mark.L1
@@ -254,22 +258,22 @@ def test_signal_waits_for_producer_big_expert(kind):
         bs.assert_same_bytes(got, expected, f"{order} release")
 
 
-def rejected(kind, compact):
-    """(options, exception, message) of the rejected input-signal constructions of ``kind``."""
-    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
-
+def rejected(kind, compact, problem):
+    """(wrapper keywords, exception, message) of the rejected input-signal calls of ``kind``."""
     if compact:
-        one_cta = dict(use_2cta_instrs=False, mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1))
-        options = [one_cta] + ([dict(sf_vec_size=16), dict(glu_layout="gate_then_up")] if kind == "glu" else [])
-        return [(dict(use_dynamic_sched=True, compact_sfa_sf_warp=True, **extra), ValueError, "compact_sfa_sf_warp") for extra in options]
-    signal = dict(use_dynamic_sched=True, streaming_signal_capacity=4)
+        one_cta = dict(mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1))
+        options = [one_cta] + ([dict(glu_layout="gate_then_up", d_dtype=torch.float8_e4m3fn)] if kind == "glu" else [])
+        return [(dict(compact_sfa_sf_warp=True, **extra), ValueError, "compact_sfa_sf_warp") for extra in options]
+    signal = dict(streaming_signal_capacity=4)
+    discrete = bs.discrete_weights(problem)
     cases = [
-        (dict(streaming_signal_capacity=4), ValueError, "use_dynamic_sched"),
-        (dict(signal, weight_mode=MoEWeightMode.DISCRETE), ValueError, "dense weights"),
-        (dict(signal, cluster_shape_mn=(4, 1)), ValueError, "cluster"),
+        (dict(signal, use_dynamic_sched=False), ValueError, "use_dynamic_sched"),
+        (dict(signal, **discrete), ValueError, "dense weights"),
     ]
+    if kind != "dglu_bf16":  # the BF16 dGLU wrapper takes no (4, 1) cluster with any option
+        cases.append((dict(signal, cluster_shape_mn=(4, 1)), ValueError, "cluster"))
     if kind == "glu":
-        return cases + [(dict(use_dynamic_sched=True, device_layout=True), ValueError, "device_layout")]
+        return cases + [(dict(device_layout=True), ValueError, "device_layout")]
     # The forward GLU's device layout is not a dGLU option.
     return cases + [(dict(signal, device_layout=True), TypeError, "device_layout")]
 
@@ -280,44 +284,121 @@ REJECT_CASES = [("glu", False), ("glu", True), ("dglu_bf16", False), ("dglu", Fa
 @pytest.mark.L0
 @pytest.mark.parametrize("kind, compact", REJECT_CASES, ids=[f"{bs.KIND_IDS[k]}{'-compact' * c}" for k, c in REJECT_CASES])
 def test_input_signal_rejects_invalid(kind, compact):
-    for options, error, message in rejected(kind, compact):
+    problem = bs.make_problem(kind, [256, 256, 0, 0])
+    for options, error, message in rejected(kind, compact, problem):
+        gemm = bs.Gemm(kind, 4, **options)
+        workspace = gemm.new_workspace()
+        if workspace is not None:
+            gemm.reset(workspace, all_complete=True)
         with pytest.raises(error, match=message):
-            bs.make_kernel(kind, 4, **options)
+            gemm.call(problem, workspace)
     if kind == "glu" and compact:
         # K = 384 is a whole number of SF atoms but not of the SF warp's 4-K-tile loads.
-        import cutlass.cute as cute
-
         problem = bs.make_problem("glu", [256, 0, 0, 0], k=384)
-        kernel = bs.make_kernel("glu", 4, use_dynamic_sched=True, compact_sfa_sf_warp=True)
         with pytest.raises(Exception, match="K % 512"):
-            cute.compile(kernel, *bs.kernel_args(kernel, problem, *bs.new_buffers(kernel, problem)), 4, bs.cu_stream())
+            bs.Gemm("glu", 4, compact_sfa_sf_warp=True).call(problem)
 
 
 @pytest.mark.L0
 def test_pdl_rejected_behind_helper_kernel():
     """use_pdl relaxes the dependency on the launch right before the GEMM, which waits for it only at exit.  When that
-    launch is the GEMM's own helper_kernel (discrete B descriptors, dynamic claim counter reset) the kernel would read
-    them unsynchronized: rejected at construction where the constructor can tell, else (the GLU and quant kernels, whose
-    helper also depends on ``scheduler_counter``) at trace time.  The input signal and the quant kernel's own N_CHUNK
+    launch is the GEMM's own helper_kernel (discrete B descriptors, dynamic claim counter reset) the GEMM would read
+    them unsynchronized: rejected at construction where the constructor can tell, else (the GLU and quant GEMMs, whose
+    helper also depends on ``scheduler_counter``) at trace time.  The input signal and the quant GEMM's own N_CHUNK
     reset keep use_pdl."""
-    import cutlass.cute as cute
-    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
-
-    discrete = dict(use_dynamic_sched=True, weight_mode=MoEWeightMode.DISCRETE, use_pdl=True)
     for kind in ("glu", "dglu_bf16", "dglu", "quant"):
-        with pytest.raises(ValueError, match="helper_kernel"):
-            bs.make_kernel(kind, 4, **discrete)
-    for kind in ("dglu_bf16", "dglu"):
-        with pytest.raises(ValueError, match="helper_kernel"):
-            bs.make_kernel(kind, 4, use_dynamic_sched=True, use_pdl=True)
-        bs.make_kernel(kind, 4, use_dynamic_sched=True, streaming_signal_capacity=4, use_pdl=True)
-    with pytest.raises(ValueError, match="helper_kernel"):
-        bs.notify_kernel(4, 1024, 256, caller_reset=True, use_pdl=True)
-    bs.notify_kernel(4, 1024, 256, use_pdl=True)
-    bs.make_kernel("glu", 4, use_dynamic_sched=True, streaming_signal_capacity=4, use_pdl=True)
-    # The dynamic scheduler with no scheduler_counter: the helper resets the claim counter, known only at trace time.
-    for kind in ("glu", "quant"):
         problem = bs.make_problem(kind, [256, 256, 0, 0])
-        kernel = bs.make_kernel(kind, 4, use_dynamic_sched=True, use_pdl=True)
+        discrete = bs.discrete_weights(problem)
         with pytest.raises(ValueError, match="helper_kernel"):
-            cute.compile(kernel, *bs.kernel_args(kernel, problem, *bs.new_buffers(kernel, problem)), 4, bs.cu_stream())
+            bs.Gemm(kind, 4, use_pdl=True, **discrete).call(problem)
+        if kind != "quant":
+            # The dynamic scheduler with no scheduler_counter: the helper resets the claim counter.
+            with pytest.raises(ValueError, match="helper_kernel"):
+                bs.Gemm(kind, 4, use_pdl=True).call(problem)
+            out, _ = bs.Gemm(kind, 4, streaming_signal_capacity=problem["rows"] // bs.ROWS_ALIGNMENT, use_pdl=True)(problem)
+            assert not bs.has_nan({"d": out["d"]})
+        problem = bs.make_problem("quant", [256, 256, 0, 0])
+    with pytest.raises(ValueError, match="helper_kernel"):
+        bs.Gemm("quant", 4, use_pdl=True).call(problem)
+    gemm = bs.notify_gemm(4, 1024, 256, caller_reset=True, use_pdl=True)
+    with pytest.raises(ValueError, match="helper_kernel"):
+        gemm.call(problem, gemm.new_workspace())
+    out, _ = bs.notify_gemm(4, 1024, 256, use_pdl=True)(problem)
+    assert not bs.has_nan(out)
+
+
+# ---- The wrappers' checks of the caller-owned workspace and of the option combinations ----
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("kind", ["glu", "dglu_bf16", "dglu", "quant"], ids=bs.KIND_IDS.get)
+def test_wrapper_checks_streaming_signal_workspace(kind):
+    """The caller owns the signal workspace and the wrapper only checks it: required with its option and refused
+    without it; a CUDA uint8 tensor, contiguous, at least the kernel-free helper's ``total_bytes`` and 128-byte
+    aligned.  Never allocated, so a wrong one is a ValueError before any launch."""
+    problem = bs.make_problem(kind, [256, 256, 0, 0], **({"n": 1024} if kind == "quant" else {}))
+    if kind == "quant":
+        gemm, option = bs.notify_gemm(4, 1024, 256), "streaming_output_notify"
+    else:
+        gemm, option = bs.Gemm(kind, 4, streaming_signal_capacity=problem["rows"] // bs.ROWS_ALIGNMENT), "streaming_signal_capacity"
+    nbytes = gemm.workspace_bytes()
+    good = torch.zeros(nbytes + 128, device="cuda", dtype=torch.uint8)
+    for workspace, message in (
+        (None, f"{option} requires a caller-owned streaming_signal_workspace"),
+        (good.cpu(), "CUDA uint8"),
+        (good.view(torch.int32), "CUDA uint8"),
+        (torch.zeros(nbytes, 2, device="cuda", dtype=torch.uint8)[:, 0], "contiguous"),
+        (good[: nbytes - 4], f"needs {nbytes}"),
+        (good[1 : nbytes + 1], "128-byte aligned"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            gemm.call(problem, workspace)
+    with pytest.raises(ValueError, match=f"without {option}"):
+        bs.stock(kind, 4).call(problem, good)
+    # The workspace is the caller's: a call reads and writes it, never resizes or replaces it.
+    if kind != "quant":
+        gemm.reset(good, all_complete=True)
+    gemm.call(problem, good)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.L0
+def test_wrappers_reject_unsupported_streaming_options():
+    """What the wrappers reject before compiling: use_pdl with anything they would enqueue ahead of the GEMM (the quant
+    amax, the dGLU dbias and deterministic dprob slots), N_CHUNK with amax, and every option on the BF16 GLU backend
+    (NotImplementedError)."""
+    from cudnn import grouped_gemm_glu_wrapper_sm100
+
+    problem = bs.make_problem("quant", [256, 256, 0, 0])
+    with pytest.raises(ValueError, match="generate_amax=False"):
+        bs.Gemm("quant", 4, use_pdl=True, generate_amax=True).call(problem)
+    problem = bs.make_problem("dglu", [256, 256, 0, 0])
+    with pytest.raises(ValueError, match="generate_dbias"):
+        bs.Gemm("dglu", 4, use_pdl=True, generate_dbias=True).call(problem)
+    with pytest.raises(ValueError, match="deterministic dprob"):
+        bs.Gemm("dglu", 4, use_pdl=True, deterministic=True).call(problem)
+    # The BF16 GLU backend takes no streaming option.
+    bf16_problem = bs.bf16.make_problem([256, 256, 0, 0], 1024, bs.HIDDEN)
+    capacity = bf16_problem["rows"] // bs.ROWS_ALIGNMENT
+    from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import streaming_signal_workspace_offsets
+
+    workspace = torch.zeros(
+        streaming_signal_workspace_offsets(streaming_signal_capacity=capacity, num_experts=4)["total_bytes"], device="cuda", dtype=torch.uint8
+    )
+    common = dict(
+        a_tensor=bf16_problem["a"],
+        sfa_tensor=None,
+        padded_offsets=bf16_problem["offsets"].clone(),
+        alpha_tensor=bf16_problem["alpha"],
+        b_tensor=bf16_problem["b"],
+        prob_tensor=bf16_problem["prob"].view(-1),
+        use_dynamic_sched=True,
+    )
+    for options in (
+        dict(streaming_signal_capacity=capacity, streaming_signal_workspace=workspace),
+        dict(use_pdl=True),
+        dict(launch_pdl_dependents_at_entry=True),
+        dict(device_layout=True),
+    ):
+        with pytest.raises(NotImplementedError, match="BF16 GLU backend"):
+            grouped_gemm_glu_wrapper_sm100(**common, **options)
