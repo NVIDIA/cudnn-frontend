@@ -832,7 +832,7 @@ def test_every_combine_call_site_matches_the_compiled_arity(kind, stats):
         for role in ("q", "k", "v"):
             spec.expect[role] = "float8_e4m3fn"
             facts[role] = facts[role]._replace(dtype="float8_e4m3fn")
-        for i, role in enumerate(("descale_q", "descale_k", "descale_v", "scale_o", "amax_o")):
+        for i, role in enumerate(prep._QUANT_ROLES):
             facts[role] = prep.BufferFacts(0x60000 + i * 0x1000, "float32", (2, 0), 1, (1,), (1,))
             spec.index[role + "_ptr"] = len(spec.template)
             spec.template.append(None)

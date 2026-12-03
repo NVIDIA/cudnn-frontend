@@ -929,6 +929,7 @@ def build_uncut_backward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the uncut backward launch over the buffers of one plan.  The placeholders
     repeat the marks of the standalone builds so every kernel compiles as it does there; the recompute or the bprop
@@ -994,7 +995,7 @@ def build_uncut_backward(
             else None
         ),
     )
-    if key not in uncut_backward_cache:
+    if compile_host is not None or key not in uncut_backward_cache:
         recompute_cfg, bprop_cfg = build_configs(
             io_dtype,
             get_dtype(state_in.dtype) if state_in is not None else cutlass.Float32,
@@ -1246,7 +1247,7 @@ def build_uncut_backward(
                     leading_dim=3
                 ),
             ]
-        uncut_backward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_backward_host,
             int(b_t),
             io_dtype,
@@ -1309,6 +1310,9 @@ def build_uncut_backward(
             symbol="frost_la_kda_uncut_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_backward_cache[key] = compiled
+        return compiled
     return uncut_backward_cache[key]
 
 
@@ -1701,6 +1705,7 @@ def build_uncut_summary_backward(
     tail_chain_rows=0,
     tail_scalars=(),
     tail_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the uncut backward summary launch over the buffers of one plan."""
     DK, DV = q.shape[2], do.shape[2]
@@ -1736,7 +1741,7 @@ def build_uncut_summary_backward(
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
     )
-    if key not in uncut_summary_backward_cache:
+    if compile_host is not None or key not in uncut_summary_backward_cache:
         flags = dict(
             l2norm=use_qk_l2norm,
             safe_gate=safe_gate,
@@ -1811,7 +1816,7 @@ def build_uncut_summary_backward(
             ]
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        uncut_summary_backward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_summary_backward_host,
             io_dtype,
             int(b_t),
@@ -1845,6 +1850,9 @@ def build_uncut_summary_backward(
             symbol="frost_la_kda_uncut_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_summary_backward_cache[key] = compiled
+        return compiled
     return uncut_summary_backward_cache[key]
 
 
