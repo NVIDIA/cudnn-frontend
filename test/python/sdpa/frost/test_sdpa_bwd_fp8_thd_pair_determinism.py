@@ -6,8 +6,8 @@ Outputs: dQ / dK / dV over the live packed rows and the four amax scalars.  Raw-
 invariance (a sequence alone, packed with neighbours, reordered, duplicated, with changed neighbours; ragged lengths with 0,
 1 and off-tile tails), changed-input CUDA Graph replay, input preservation and strict goldens.  The independent numerical
 reference is the per-sequence dense-pair oracle in ``test_sdpa_bwd_fp8_thd_pair_sm100.py``.  The pair has no reduction across
-CTAs (each kernel owns its output tiles; the amax folds are maxima), so the graphs run without ``use_deterministic_algorithm``,
-which the row does not claim.
+CTAs (each kernel owns its output tiles; the amax folds are maxima); every graph here sets ``use_deterministic_algorithm``,
+the public deterministic mode, which the row serves on the pair for packed graphs.
 """
 
 import pytest
@@ -27,6 +27,11 @@ CONFIGS = [
 ]
 LENGTHS = [0, 1, 127, 128, 129, 300, 517]
 ENVELOPE = 600  # one declared S_max for every packing (the graph validator refuses an S_max of 1)
+
+
+def Packed(*args, **kwargs):
+    """A packed batch whose graphs request deterministic mode."""
+    return thd.Packed(*args, deterministic=True, **kwargs)
 
 
 def live_outputs(batch, outs, amax):
@@ -49,7 +54,7 @@ def per_sequence(batch, outs):
 
 @pytest.mark.parametrize("d,hq,hkv,causal,left,grad", CONFIGS)
 def test_replay_and_input_preservation(d, hq, hkv, causal, left, grad):
-    batch = thd.Packed(LENGTHS, LENGTHS, hq, hkv, d, causal, grad, gap=3, left=left)
+    batch = Packed(LENGTHS, LENGTHS, hq, hkv, d, causal, grad, gap=3, left=left)
     inputs = {n: t.clone() for n, t in batch.data.items()}
     graph = batch.graph()
 
@@ -65,14 +70,14 @@ def test_replay_and_input_preservation(d, hq, hkv, causal, left, grad):
 @pytest.mark.parametrize("d,hq,hkv,causal,left,grad", CONFIGS)
 def test_batch_invariance(d, hq, hkv, causal, left, grad):
     """Each sequence keeps its bytes alone, packed, reordered, duplicated, with removed or changed neighbours and other gaps."""
-    base = thd.Packed(LENGTHS, LENGTHS, hq, hkv, d, causal, grad, left=left, seed=11)
+    base = Packed(LENGTHS, LENGTHS, hq, hkv, d, causal, grad, left=left, seed=11)
     sequences = [{n: t.clone() for n, t in base.sequence(i).items()} for i in range(len(LENGTHS))]
-    other = thd.Packed(LENGTHS, LENGTHS, hq, hkv, d, causal, grad, left=left, seed=12)
+    other = Packed(LENGTHS, LENGTHS, hq, hkv, d, causal, grad, left=left, seed=12)
     changed = [{n: t.clone() for n, t in other.sequence(i).items()} for i in range(len(LENGTHS))]
 
     def packed(order, gap, data=None):
         data = data or {}
-        batch = thd.Packed(
+        batch = Packed(
             [LENGTHS[i] for i in order], [LENGTHS[i] for i in order], hq, hkv, d, causal, grad, gap, left, sequences=[data.get(i, sequences[i]) for i in order]
         )
         return per_sequence(batch, execute(batch, batch.graph(envelope=ENVELOPE))[0])
@@ -93,9 +98,9 @@ def test_batch_invariance(d, hq, hkv, causal, left, grad):
 @pytest.mark.parametrize("d,hq,hkv,causal,left,grad", CONFIGS)
 def test_changed_input_cuda_graph(d, hq, hkv, causal, left, grad):
     """A captured execute reads the payloads, Stats, lengths and offsets present at replay time."""
-    first = thd.Packed(LENGTHS, LENGTHS, hq, hkv, d, causal, grad, gap=2, left=left, seed=21)
+    first = Packed(LENGTHS, LENGTHS, hq, hkv, d, causal, grad, gap=2, left=left, seed=21)
     order = [6, 5, 4, 3, 2, 1, 0]
-    second = thd.Packed([LENGTHS[i] for i in order], [LENGTHS[i] for i in order], hq, hkv, d, causal, grad, gap=2, left=left, seed=22)
+    second = Packed([LENGTHS[i] for i in order], [LENGTHS[i] for i in order], hq, hkv, d, causal, grad, gap=2, left=left, seed=22)
     eager = live_outputs(second, *execute(second, second.graph()))
     outs, amax = thd.replay_rebound(first, second)
     replayed = live_outputs(second, outs, {n: torch.tensor([v], device="cuda") for n, v in amax.items()})
@@ -105,7 +110,7 @@ def test_changed_input_cuda_graph(d, hq, hkv, causal, left, grad):
 @pytest.mark.parametrize("d,hq,hkv,causal,left,grad", CONFIGS)
 def test_golden(d, hq, hkv, causal, left, grad):
     """Strict per-runtime goldens (``CUDNN_DETERMINISM_RECORD=<dir>`` records them; a runtime without one skips)."""
-    batch = thd.Packed([1, 129, 300], [1, 129, 300], hq, hkv, d, causal, grad, left=left, seed=31)
+    batch = Packed([1, 129, 300], [1, 129, 300], hq, hkv, d, causal, grad, left=left, seed=31)
     graph = batch.graph()
     expected = assert_replays(lambda: live_outputs(batch, *execute(batch, graph)), repeats=2)
     name = f"sdpa_bwd_fp8_thd_pair_d{d}_h{hq}x{hkv}_{'causal' if causal else 'dense'}_w{left or 0}_{str(grad).split('.')[-1]}_sm{_SM}"

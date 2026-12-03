@@ -8,7 +8,7 @@ This report holds test coverage, measured results, and failure diagnostics.
 
 Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and
 the four FP32 amax scalars. The pair has no cross-CTA reduction (each kernel owns its output tiles; the amax folds are
-maxima), and the row does not claim `use_deterministic_algorithm`, so the graphs run without it.
+maxima). Every graph in the suite sets `use_deterministic_algorithm`, which the row serves on the pair for packed graphs.
 
 | Check | Measured result (P2021, cc 10.0, 68 SMs) |
 | --- | --- |

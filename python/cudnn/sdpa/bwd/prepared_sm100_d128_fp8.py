@@ -163,7 +163,6 @@ def check_support_thd(api):
     require(
         api.window_size_left is None or (type(api.window_size_left) is int and api.window_size_left >= 0), "sliding window radius must be a nonnegative integer"
     )
-    require(not api.deterministic, "deterministic reductions are not claimed")
     require(all(d is None for d in (api.sink_desc, api.dsink_desc, api.bias_desc, api.dbias_desc)), "sink / dSink and bias / dBias are not supported")
     require(api.tile_m is None and api.tile_n is None, "the kernel has fixed tile geometry")
     for role in ROLES[:9]:

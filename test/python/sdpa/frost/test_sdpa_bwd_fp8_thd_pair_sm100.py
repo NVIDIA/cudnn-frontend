@@ -59,7 +59,7 @@ def _bshd(h, s, d):
     return (s * h * d, d, h * d, 1)
 
 
-def build_graph(b, hq, hkv, sq, skv, d, causal, grad, left=None, thd=None, engine=ENGINE, offsets=("int64", 1)):
+def build_graph(b, hq, hkv, sq, skv, d, causal, grad, left=None, thd=None, engine=ENGINE, offsets=("int64", 1), deterministic=False):
     """``sdpa_fp8_backward`` with all four amax outputs, pinned to ``engine``; ``thd = (t_q, t_kv)`` makes every port ragged
     (``offsets`` = (dtype, multiplier) of the Q/K/V/O/dO/dQ/dK/dV offsets; token-major ragged Stats with INT64 element offsets)
     with the declared packed capacities."""
@@ -75,6 +75,8 @@ def build_graph(b, hq, hkv, sq, skv, d, causal, grad, left=None, thd=None, engin
     for name in SCALARS:
         ts[name] = g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, name=name)
     kw = dict(use_causal_mask=causal, attn_scale=1.0 / math.sqrt(d))
+    if deterministic:
+        kw["use_deterministic_algorithm"] = True
     if left is not None:
         kw["left_bound"] = left
     if thd:
@@ -177,7 +179,8 @@ def dense_pair(inputs, d, causal, left, grad, ratio):
 class Packed:
     """A packed batch: per-sequence payloads at ragged origins with ``gap`` NaN-poisoned tokens before every sequence."""
 
-    def __init__(self, lens_q, lens_kv, hq, hkv, d, causal, grad, gap=0, left=None, seed=0, sequences=None, offsets=("int64", 1)):
+    def __init__(self, lens_q, lens_kv, hq, hkv, d, causal, grad, gap=0, left=None, seed=0, sequences=None, offsets=("int64", 1), deterministic=False):
+        self.deterministic = deterministic
         self.lens_q, self.lens_kv, self.hq, self.hkv, self.d, self.causal, self.grad, self.gap, self.left = lens_q, lens_kv, hq, hkv, d, causal, grad, gap, left
         self.offsets = offsets
         b = len(lens_q)
@@ -220,7 +223,20 @@ class Packed:
         """The pinned THD graph; ``envelope`` overrides the declared S_max (the lengths stay runtime data below it)."""
         t = capacity or (self.t_q, self.t_kv)
         sq, skv = (envelope, envelope) if envelope else (max(self.lens_q), max(self.lens_kv))
-        return build_graph(len(self.lens_q), self.hq, self.hkv, sq, skv, self.d, self.causal, self.grad_cudnn, self.left, thd=t, offsets=self.offsets)
+        return build_graph(
+            len(self.lens_q),
+            self.hq,
+            self.hkv,
+            sq,
+            skv,
+            self.d,
+            self.causal,
+            self.grad_cudnn,
+            self.left,
+            thd=t,
+            offsets=self.offsets,
+            deterministic=self.deterministic,
+        )
 
     def bind(self, ts, outs, amax):
         """The variant pack over this batch's buffers."""
@@ -300,6 +316,13 @@ class Packed:
 @pytest.mark.parametrize("hq,hkv", [(8, 2), (4, 4)], ids=["gqa8_2", "mha4"])
 def test_thd_matches_dense_per_sequence(hq, hkv, causal):
     Packed(LENS, LENS, hq, hkv, 128, causal, torch.bfloat16).check()
+
+
+@pytest.mark.parametrize("d,left", [(128, None), pytest.param(64, 128, marks=requires_sm100_103)], ids=["d128", "d64-window128"])
+def test_thd_deterministic_request_runs_the_pair(d, left):
+    """``use_deterministic_algorithm`` on a packed graph: the pair is offered, passes check_support, builds, matches the
+    per-sequence dense oracle and replays bitwise (it has no reduction across CTAs)."""
+    Packed(LENS, LENS, 8, 2, d, True, torch.bfloat16, gap=3, left=left, deterministic=True).check(runs=2)
 
 
 @pytest.mark.parametrize("hq,hkv", [(8, 2), (4, 4)], ids=["gqa8_2", "mha4"])
