@@ -245,6 +245,9 @@ def frost_kda_regenerate_prologue(
         )
 
 
+frost_kda_regenerate_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)
+
+
 @cute.jit
 def uncut_backward_host(
     b_t: cutlass.Constexpr[int],

@@ -74,7 +74,6 @@ Warp assignments (16 warps = 512 threads):
 import dataclasses
 from dataclasses import dataclass
 import functools
-import os
 from typing import NamedTuple, Optional, Type
 
 import cuda.bindings.driver as cuda_driver
@@ -198,18 +197,26 @@ def make_bars(cfg) -> KdaBpropSummaryBars:
         mb_dy_acc_ready=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=MMA, producer=Producer.MMA_COMMIT),
         mb_du_input_ready=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=CG1, producer=Producer.THREAD),
         mb_neg_beta_dy_input_ready=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=CG1, producer=Producer.THREAD),
-        mb_k_decay_inv_ready=MBarrier(alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=CG0, producer=Producer.THREAD),
+        mb_k_decay_inv_ready=MBarrier(
+            alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=CG0, producer=Producer.THREAD
+        ),
         mb_q_decay_ready=MBarrier(alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=CG0, producer=Producer.THREAD),
         mb_decay_done=MBarrier(alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=MMA, producer=Producer.MMA_COMMIT),
-        mb_decay_scale_ready=MBarrier(alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=CG0, producer=Producer.THREAD),
-        mb_decay_scale_done=MBarrier(alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=CG1, producer=Producer.THREAD),
+        mb_decay_scale_ready=MBarrier(
+            alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=CG0, producer=Producer.THREAD
+        ),
+        mb_decay_scale_done=MBarrier(
+            alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=CG1, producer=Producer.THREAD
+        ),
         mb_t_inv_ready=MBarrier(
             alloc(cfg.smem_intermediate_stages), try_wait=TW, spin=SP, stages=cfg.smem_intermediate_stages, init_count=WARP, producer=Producer.THREAD
         ),
         mb_t_inv_done=MBarrier(
             alloc(cfg.smem_intermediate_stages), try_wait=TW, spin=SP, stages=cfg.smem_intermediate_stages, init_count=MMA, producer=Producer.MMA_COMMIT
         ),
-        mb_a_ready=MBarrier(alloc(cfg.smem_intermediate_stages), try_wait=TW, spin=SP, stages=cfg.smem_intermediate_stages, init_count=WARP, producer=Producer.THREAD),
+        mb_a_ready=MBarrier(
+            alloc(cfg.smem_intermediate_stages), try_wait=TW, spin=SP, stages=cfg.smem_intermediate_stages, init_count=WARP, producer=Producer.THREAD
+        ),
         mb_a_done=MBarrier(
             alloc(cfg.smem_intermediate_stages), try_wait=TW, spin=SP, stages=cfg.smem_intermediate_stages, init_count=MMA, producer=Producer.MMA_COMMIT
         ),
@@ -639,7 +646,6 @@ def tcgen05_mma_warp(
     )
 
     dstate_input_index = PipelineState.start(phase=0)
-    dstate_scaled_index = PipelineState.start(phase=0)
     du_input_index = PipelineState.start(phase=0)
     neg_beta_dy_index = PipelineState.start(phase=0)
 
@@ -2345,14 +2351,14 @@ def build_cfg(
         d_v=d_v,
     )
     cfg.threads_per_cta = 16 * cfg.threads_per_warp
-    cfg.num_regs_compute_group_0 = int(os.environ.get("KDA_BSUM_R0", "128"))
-    cfg.num_regs_compute_group_1 = int(os.environ.get("KDA_BSUM_R1", "200"))
-    cfg.num_regs_other = int(os.environ.get("KDA_BSUM_RO", "56"))
-    cfg.smem_raw_stages = int(os.environ.get("KDA_BSUM_RAW", "4"))
-    cfg.smem_decay_stages = int(os.environ.get("KDA_BSUM_DEC", "4"))
-    cfg.smem_intermediate_stages = int(os.environ.get("KDA_BSUM_INT", "4"))
-    cfg.smem_beta_stages = int(os.environ.get("KDA_BSUM_BETA", "8"))
-    cfg.spin_waits = bool(int(os.environ.get("KDA_BSUM_SPIN", "1")))
+    cfg.num_regs_compute_group_0 = 128
+    cfg.num_regs_compute_group_1 = 200
+    cfg.num_regs_other = 56
+    cfg.smem_raw_stages = 4
+    cfg.smem_decay_stages = 4
+    cfg.smem_intermediate_stages = 4
+    cfg.smem_beta_stages = 8
+    cfg.spin_waits = True
     cfg.cg0_threads = len(cfg.compute_group_0_warp_ids) * cfg.threads_per_warp
     cfg.tmem_user_threads = (1 + len(cfg.compute_group_1_warp_ids)) * cfg.threads_per_warp
 

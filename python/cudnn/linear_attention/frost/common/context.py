@@ -156,14 +156,15 @@ def forward_apply_context(
     use_qk_l2norm,
     tinv_rows=None,
     has_preceding=False,
+    save_piece_states=False,
 ):
-    """Forward context for backward of the same tokens.
+    """The forward's context over ``total`` k rows of ``num_seqs`` sequences, for the backward of the same tokens.
 
-    Retains piece transitions ``state_m`` (and piece entry states ``state_x`` in
-    recompute mode) across all chained dispatch families:
-      - Primary chain (S3-S5)
-      - Wave-split tail chain (S2)
-      - Ragged straggler chain (S7)
+    When ``save_piece_states`` is enabled (KDA opt-in), also retains piece entry
+    states ``state_x`` in recompute mode (``cadence_tokens == 0``) and tail /
+    ragged transition & entry-state buffers for chained dispatch families.
+    Existing callers (GDN, GDN2) default to ``save_piece_states=False`` and keep
+    only the base ``state_m`` transition tables.
     """
     expand_num = max(1, int(num_householder))
     q_rows = int(total) // expand_num
@@ -179,11 +180,11 @@ def forward_apply_context(
     )
     has_rows = bool(normalized_rows and use_qk_l2norm and (expand_num == 1 or int(d_v) == 64))
     has_tables = pieces > 0
-    has_states = has_tables and int(cadence_tokens or 0) == 0
+    has_states = bool(save_piece_states) and has_tables and int(cadence_tokens or 0) == 0
 
     tail_choice = None
     ragged_p = 0
-    if not has_tables and not bool(batch_invariant):
+    if bool(save_piece_states) and not has_tables and not bool(batch_invariant):
         tail_choice = tail_mod.choose_tail(
             num_seqs=int(num_seqs),
             heads_out=int(h_o),
@@ -199,14 +200,12 @@ def forward_apply_context(
         if int(num_seqs) * int(h_o) < int(num_sm) and not has_preceding:
             ragged_p = piece_chain.ragged_pieces(heads_out=int(h_o), num_sm=int(num_sm), total_tokens=q_rows)
 
-    has_tail_tables = tail_choice is not None and not tail_choice.dv_split
+    has_tail_tables = bool(save_piece_states) and tail_choice is not None and not tail_choice.dv_split
     has_tail_states = has_tail_tables and int(cadence_tokens or 0) == 0
     tail_key = (
-        (tail_choice.num_seqs, tail_choice.pieces, tail_choice.unit_chunks, tail_choice.batch_base, tail_choice.first_head_lo)
-        if has_tail_tables
-        else None
+        (tail_choice.num_seqs, tail_choice.pieces, tail_choice.unit_chunks, tail_choice.batch_base, tail_choice.first_head_lo) if has_tail_tables else None
     )
-    has_ragged_tables = ragged_p > 0
+    has_ragged_tables = bool(save_piece_states) and ragged_p > 0
     has_ragged_states = has_ragged_tables and int(cadence_tokens or 0) == 0
     ragged_key = (int(ragged_p), int(unit_chunks)) if has_ragged_tables else None
 

@@ -311,18 +311,15 @@ class CompiledKda:
                 batch_invariant=self.batch_invariant,
                 use_qk_l2norm=self.use_qk_l2norm,
                 has_preceding=has_preceding,
+                save_piece_states=True,
             )
             self.context_size = self.context.size
             self.has_context = self.context_size > 0
         self.output_piece_transitions = self.output_context and self.context.has_tables
         self.output_piece_states = self.output_piece_transitions and self.context.has_states
-        self.output_tail_transitions = (
-            self.output_context and self.tail is not None and not self.tail.dv_split and self.context.has_tail_tables
-        )
+        self.output_tail_transitions = self.output_context and self.tail is not None and not self.tail.dv_split and self.context.has_tail_tables
         self.output_tail_states = self.output_tail_transitions and self.context.has_tail_states
-        self.output_ragged_transitions = (
-            self.output_context and bool(self.ragged_pieces) and self.context.has_ragged_tables
-        )
+        self.output_ragged_transitions = self.output_context and bool(self.ragged_pieces) and self.context.has_ragged_tables
         self.output_ragged_states = self.output_ragged_transitions and self.context.has_ragged_states
 
         from .common.host import get_dtype
@@ -783,9 +780,7 @@ class CompiledKda:
             fold_buffers=fold_buffers,
             ragged_enable=region.get("ragged_enable") if self.ragged_pieces else None,
             ragged_buffers=(
-                self.ragged_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None))
-                if self.ragged_pieces
-                else ()
+                self.ragged_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None)) if self.ragged_pieces else ()
             ),
         )
         tail = self.tail
@@ -1013,6 +1008,7 @@ class CompiledKdaBwd:
                 batch_invariant=self.batch_invariant,
                 use_qk_l2norm=self.use_qk_l2norm,
                 has_preceding=has_preceding,
+                save_piece_states=True,
             )
         elif self.has_context:
             self.context = backward_context(
@@ -1042,12 +1038,7 @@ class CompiledKdaBwd:
         )
         self.has_piece_tables = same_cut and self.chain and not self.context_from_forward
         self.has_piece_states = (
-            same_cut
-            and self.chain
-            and not self.has_state_checkpoints
-            and self.context_from_forward
-            and self.context.has_states
-            and not final_state_grad
+            same_cut and self.chain and not self.has_state_checkpoints and self.context_from_forward and self.context.has_states and not final_state_grad
         )
         self.fused_h_m = self.chain and not self.has_state_checkpoints and not self.has_piece_states
         self.has_piece_transitions = same_cut and self.chain and not self.fused_h_m and not (self.context_from_forward and final_state_grad)
@@ -1075,8 +1066,7 @@ class CompiledKdaBwd:
             and self.context_from_forward
             and self.tail is not None
             and self.context.has_tail_tables
-            and (self.tail.num_seqs, self.tail.pieces, self.tail.unit_chunks, self.tail.batch_base, self.tail.first_head_lo)
-            == self.context.tail_key
+            and (self.tail.num_seqs, self.tail.pieces, self.tail.unit_chunks, self.tail.batch_base, self.tail.first_head_lo) == self.context.tail_key
             and not final_state_grad
         )
         self.has_tail_states = same_tail_cut and not self.has_state_checkpoints and self.context.has_tail_states
@@ -1682,9 +1672,7 @@ class CompiledKdaBwd:
                 ragged_enable=region.get("ragged_enable") if self.ragged_pieces else None,
                 ragged_scalars=self.ragged_scalars if self.ragged_pieces else (),
                 ragged_buffers=(
-                    self.ragged_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None))
-                    if self.ragged_pieces
-                    else ()
+                    self.ragged_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None)) if self.ragged_pieces else ()
                 ),
             )
             schedule = dict(

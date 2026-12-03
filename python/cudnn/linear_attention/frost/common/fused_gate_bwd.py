@@ -184,6 +184,9 @@ def fused_channel_gate_bwd_sum(
             mDA[h] = col.to(mDA.element_type)
 
 
+fused_channel_gate_bwd_sum.set_name_prefix("cudnn", remove_cutlass_symbol=False)
+
+
 @cute.jit
 def fused_channel_gate_bwd_sum_launch(
     d_k: cutlass.Constexpr[int],
