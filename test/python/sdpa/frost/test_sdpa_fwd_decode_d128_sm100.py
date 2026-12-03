@@ -193,6 +193,9 @@ def test_standalone_window_pack_form_reads_the_resolved_width():
     assert auto.pack_g_divisor and explicit.pack_g_divisor, "a windowed launch below one wave runs the divisor form at either spelling"
     assert not params(1, 12, 2, 1, None).pack_g_divisor, "unwindowed: the whole group"
     assert not params(1, 16, 2, 1, 63).pack_g_divisor and not params(1, 16, 2, None, 63).pack_g_divisor, "G = 8 divides the tile"
+    # Admission reads the resolved width too: an unwindowed odd group with cga omitted packs whole, as with cga1.
+    odd = params(1, 6, 2, None, None)
+    assert odd.cta_mma == 1 and odd.pack_gqa and not odd.pack_g_divisor
 
 
 @pytest.mark.L0
