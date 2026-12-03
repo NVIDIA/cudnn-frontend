@@ -1035,10 +1035,6 @@ def _load_sm90_kernel_module(flavor: tuple[int, int], params: Sm90TemplateParams
 
 # SM100/SM107/SM120 fold attn_scale into exp2 after an unscaled, -inf-masked running max: 0 * -inf (#1435).
 _ZERO_SCALE_UNSUPPORTED = "attn_scale = 0 is not supported on this kernel (#1435)"
-# A runtime attn_scale of 0 runs at this positive stand-in on the kernels that take a signed runtime scale: exp2((S - m) *
-# 2^-100 * log2 e) rounds to exactly 1 for |S - m| < 2^74 and a masked -inf stays -inf, which is attention at scale 0
-# without the 0 * -inf of a literal zero (#1435).
-_ZERO_SCALE_STANDIN = 2.0**-100
 
 
 def _thd_binder_serves_the_gate() -> bool:
@@ -5093,10 +5089,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             frame = bind_dense(spec, facts, current_stream, stream_int)
         if scale_softmax_log2 != spec.template[spec.index["scale_softmax_log2"]]:
             frame[spec.index["scale_softmax_log2"]] = scale_softmax_log2
-        if "inv_scale_softmax" in spec.index and scale_softmax_log2 != 0.0:
+        if "inv_scale_softmax" in spec.index:
             # 1 / softmax_scale for the pre-scale bias add (the bias arm reads it; the slot exists on every host that
             # carries the arm): derived from this call's scale like scale_softmax_log2, so a per-call scale stays consistent.
-            inv_scale = math.log2(math.e) / scale_softmax_log2
+            # A runtime 0 runs at scale 1 over a zero Q (runtime_scale_arg), so its bias enters at 1.
+            inv_scale = math.log2(math.e) / scale_softmax_log2 if scale_softmax_log2 != 0.0 else 1.0
             if inv_scale != spec.template[spec.index["inv_scale_softmax"]]:
                 frame[spec.index["inv_scale_softmax"]] = inv_scale
         spec.fn(*frame)
@@ -5154,10 +5151,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
     def runtime_scale_arg(self, scale: float) -> float:
         """The kernel's ``scale_softmax_log2`` for an execute-time attn_scale: signed (the kernel negates S in BMM1 for a
-        negative scale), with 0 run at _ZERO_SCALE_STANDIN."""
+        negative scale; at 0 the kernel zero-fills Q and runs at scale 1, so S = 0 exactly)."""
         if not self.runtime_scale_sign:
             raise ValueError("cudnn.sdpa: this plan's kernel takes a static attn_scale only")
-        return (_ZERO_SCALE_STANDIN if scale == 0 else float(scale)) * math.log2(math.e)
+        return float(scale) * math.log2(math.e)
 
     def execute(
         self,

@@ -215,7 +215,9 @@ from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile
 
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
+    runtime_scale_log2_magnitude,
     runtime_scale_magnitude,
+    runtime_scale_q_col,
     runtime_scale_negate_bit,
     sdpa_operand_tensors,
     sdpa_score_tensor,
@@ -991,7 +993,7 @@ def _kernel(
             sub_tile_id=0,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
-            scale_log2=runtime_scale_magnitude(scale_softmax_log2),
+            scale_log2=runtime_scale_log2_magnitude(scale_softmax_log2),
             tmem_ptr_i32=tmem_ptr_i32,
             sQ=sQ,
             bars=bars,
@@ -1019,7 +1021,7 @@ def _kernel(
             sub_tile_id=1,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
-            scale_log2=runtime_scale_magnitude(scale_softmax_log2),
+            scale_log2=runtime_scale_log2_magnitude(scale_softmax_log2),
             tmem_ptr_i32=tmem_ptr_i32,
             sQ=sQ,
             bars=bars,
@@ -1120,6 +1122,7 @@ def _kernel(
         _tmaldg_warp_group(
             thd_origins=thd_origins,
             tma_q_desc=tma_q_desc,
+            q_col=runtime_scale_q_col(scale_softmax_log2),
             tma_k_desc=tma_k_desc,
             tma_v_desc=tma_v_desc,
             sQ=sQ,
@@ -1352,6 +1355,7 @@ def _tmaldg_warp_group(
     tma_q_desc,
     tma_k_desc,
     tma_v_desc,
+    q_col,
     sQ,
     sK,
     sV,
@@ -1549,7 +1553,7 @@ def _tmaldg_warp_group(
             tma_load_tile(
                 sQ[0],
                 tma_q(
-                    cutlass.Int32(0),
+                    q_col,
                     q_head_idx,
                     q_row_base + cutlass.Int32(0 * TOKENS_PER_TILE) + q_seq_off,
                     tma_batch,
@@ -1635,7 +1639,7 @@ def _tmaldg_warp_group(
             tma_load_tile(
                 sQ[1],
                 tma_q(
-                    cutlass.Int32(0),
+                    q_col,
                     q_head_idx,
                     q_row_base + cutlass.Int32(1 * TOKENS_PER_TILE) + q_seq_off,
                     tma_batch,

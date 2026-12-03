@@ -508,7 +508,7 @@ def test_dsl_sm100_omitted_attn_scale_is_no_scaling(d):
 def test_dsl_sm100_zero_attn_scale():
     """An explicit scale_softmax = 0.0 is a zero scale, not the 1/sqrt(d) default the adapter used to substitute. A plan is
     not compiled for it (0 * -inf on masked scores, #1435); a positive plan whose kernel takes a signed runtime scale serves
-    it at execute (attention at scale 0, run at a positive stand-in)."""
+    it at execute. Every valid key gets equal weight even when the raw logits are +-2^100."""
     _require_dsl()
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
@@ -524,6 +524,14 @@ def test_dsl_sm100_zero_attn_scale():
     api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
     torch.cuda.synchronize()
     torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=0.0), atol=5e-2, rtol=3e-2)
+    # Logits +-2^100 over two equal halves of the keys, V +1 / -1 on them: at scale 0, O is exactly 0.
+    half = (torch.arange(s, device="cuda") < s // 2)[None, None, :]
+    q[..., 0] = 2.0**50
+    k[..., 0] = torch.where(half, 2.0**50, -(2.0**50))
+    v.copy_(torch.where(half, 1.0, -1.0)[..., None].expand_as(v))
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
+    torch.cuda.synchronize()
+    assert torch.equal(o, torch.zeros_like(o))
 
 
 @pytest.mark.L0

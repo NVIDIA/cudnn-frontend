@@ -4,8 +4,8 @@
 
 The graph declares attn_scale as a pass-by-value FP32 (1, 1, 1, 1) tensor, the form TransformerEngine binds, over THD
 (packed ragged) Q/K/V/O with per-sequence lengths. One built plan runs with scales that change between executes,
-including a negative scale and zero. Each output is checked against an FP32 reference, and each nonzero value also
-byte for byte against the plan of a graph that declares the same value statically.
+including a negative scale and zero, the last zero with raw logits of +-2^100. Each output is checked against an FP32
+reference, and each nonzero value also byte for byte against the plan of a graph that declares the same value statically.
 """
 
 import pytest
@@ -171,14 +171,18 @@ def test_runtime_scale_changes_between_executes(direction, engine, sm, d):
     stats = (torch.empty_like(case.q), torch.empty(case.T, HQ, 1, dtype=torch.float32, device="cuda")) if direction == "bwd" else None
     g, pack, out, scale_t = case.graph(None, stats)
     ws = _build(g, engine)
-    for scale in _scales(d):
+    for scale, huge in [(scale, False) for scale in _scales(d)] + [(0.0, True)]:
+        if huge:
+            # Raw logits +-2^100 (alternating keys): at scale 0 every unmasked key still gets equal weight.
+            case.q[..., 0] = 2.0**50
+            case.k[..., 0] = torch.where(torch.arange(case.T, device="cuda")[:, None] % 2 == 0, 2.0**50, -(2.0**50))
         ref = case.reference(scale)
         if direction == "bwd":
             stats[0].copy_(ref["o"].to(torch.bfloat16))
             stats[1].copy_(ref["lse"].unsqueeze(-1))
         pack[scale_t] = torch.tensor([scale], dtype=torch.float32)
         got = _run(g, pack, out, ws)
-        _check(got, ref, f"{engine} scale {scale:+.4f}")
+        _check(got, ref, f"{engine} scale {scale:+.4f}{' (logits 2^100)' if huge else ''}")
         if scale != 0.0:
             gs, ps, os_, _ = case.graph(scale, stats)
             got_static = _run(gs, ps, os_, _build(gs, engine))

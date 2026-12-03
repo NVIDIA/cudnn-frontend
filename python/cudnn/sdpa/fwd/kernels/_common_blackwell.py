@@ -1860,3 +1860,22 @@ def runtime_scale_magnitude(value):
     if value < cutlass.Float32(0.0):
         out = -value
     return out
+
+
+@cute.jit
+def runtime_scale_log2_magnitude(scale_log2):
+    """|scale_log2| for a signed runtime scale. A zero scale runs at log2(e) (natural scale 1) over the zero Q tile that
+    runtime_scale_q_col loads: S = 0 exactly, so this is attention at scale 0 with masks, bias and sinks unchanged (#1435)."""
+    out = runtime_scale_magnitude(scale_log2)
+    if scale_log2 == cutlass.Float32(0.0):
+        out = cutlass.Float32(1.4426950408889634)
+    return out
+
+
+@cute.jit
+def runtime_scale_q_col(scale_log2):
+    """The d coordinate of the Q tile loads: 0, or past any head dim for a zero runtime scale so that TMA zero-fills Q."""
+    col = cutlass.Int32(0)
+    if scale_log2 == cutlass.Float32(0.0):
+        col = cutlass.Int32(1 << 20)
+    return col

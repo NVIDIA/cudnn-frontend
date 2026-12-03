@@ -88,7 +88,9 @@ OUT_STORAGE_DTYPE = STORAGE_DTYPE
 
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
+    runtime_scale_log2_magnitude,
     runtime_scale_magnitude,
+    runtime_scale_q_col,
     runtime_scale_negate_bit,
     sdpa_operand_tensors,
     make_split_helpers,
@@ -500,7 +502,7 @@ def _kernel(
             softmax_exchange=softmax_exchange,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
-            scale_log2=runtime_scale_magnitude(scale_softmax_log2),
+            scale_log2=runtime_scale_log2_magnitude(scale_softmax_log2),
             tmem_ptr_i32=tmem_ptr_i32,
             bars=bars,
             sched=sched,
@@ -523,7 +525,7 @@ def _kernel(
             nvvm.setmaxregister(CFG.CORRECTION_REGS, nvvm.SetMaxRegisterAction.DECREASE)
         _correction_warp_group(
             softmax_exchange=softmax_exchange,
-            scale_log2=runtime_scale_magnitude(scale_softmax_log2),
+            scale_log2=runtime_scale_log2_magnitude(scale_softmax_log2),
             thd_origins=thd_origins,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
@@ -601,6 +603,7 @@ def _kernel(
         _tmaldg_warp_group(
             thd_origins=thd_origins,
             tma_q_desc=tma_q_desc,
+            q_col=runtime_scale_q_col(scale_softmax_log2),
             tma_k_desc=tma_k_desc,
             tma_v_desc=tma_v_desc,
             sQ=sQ,
@@ -717,6 +720,7 @@ def _tmaldg_warp_group(
     tma_q_desc,
     tma_k_desc,
     tma_v_desc,
+    q_col,
     sQ,
     sK,
     sV,
@@ -882,7 +886,7 @@ def _tmaldg_warp_group(
                 bars.mb_q_full.arrive(n_bytes=qTmaTransactionBytes, pred=nvvm.elect_sync())
             tma_load_tile(
                 sQ[0],
-                tma_q(cutlass.Int32(0), q_head_idx, q_row_base + q_seq_off, tma_batch),
+                tma_q(q_col, q_head_idx, q_row_base + q_seq_off, tma_batch),
                 bars.mb_q_full.smem_ptr,
                 cta_group=CFG.CTA_MMA,
                 mcast_mask=tma_mcast_mask,

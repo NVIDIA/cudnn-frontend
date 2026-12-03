@@ -1864,7 +1864,7 @@ def _with_scale(spec, frame, scale_log2):
         return frame
     frame[spec.index["scale_softmax_log2"]] = scale_log2
     if "inv_scale_softmax" in spec.index:
-        frame[spec.index["inv_scale_softmax"]] = math.log2(math.e) / scale_log2
+        frame[spec.index["inv_scale_softmax"]] = math.log2(math.e) / scale_log2 if scale_log2 != 0.0 else 1.0
     return frame
 
 
