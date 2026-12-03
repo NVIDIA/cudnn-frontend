@@ -33,7 +33,22 @@ def _graph(raw, constant, record=None):
 
 @pytest.mark.parametrize("mode", ["raw", "mapping", "ordered"])
 @pytest.mark.parametrize("serialized", [False, True], ids=["fresh", "serialized"])
-@pytest.mark.parametrize("constant", [False, True], ids=["runtime", "constant"])
+@pytest.mark.parametrize(
+    "constant",
+    [
+        pytest.param(False, id="runtime"),
+        pytest.param(
+            True,
+            id="constant",
+            marks=pytest.mark.xfail(
+                cudnn.backend_version() < 92900,
+                raises=AssertionError,
+                strict=False,
+                reason="Compile-time pointwise constants can produce incorrect output (#3075)",
+            ),
+        ),
+    ],
+)
 def test_scalar_binding_precedence_and_capture(mode, serialized, constant):
     raw = mode == "raw"
     g, x_uid, alpha_uid, y_uid = _graph(raw, constant)

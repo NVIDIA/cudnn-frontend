@@ -21,6 +21,10 @@ class TestNativeD128DensePaged:
     test_replay_batch_and_golden = staticmethod(_determinism)
     test_whole_group_replay_batch_and_golden = staticmethod(_whole_group)
 
+    from native_d128_dense_paged_determinism import test_shared_single_q_replay_batch_and_golden as _shared_determinism
+
+    test_shared_single_q_replay_batch_and_golden = staticmethod(_shared_determinism)
+
 
 @pytest.mark.L0
 @requires_dsl
