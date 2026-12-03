@@ -66,7 +66,7 @@ def test_rs_asm_numbers_outputs_tied_inputs_a_and_b(n):
     assert max(used) == 2 * slots + 4 and not used & set(range(slots, n)), sorted(used)[-6:]
 
 
-@pytest.mark.parametrize("n", (0, 32, 192, 512))
+@pytest.mark.parametrize("n", (0, 32, 96, 192, 512))
 def test_rs_asm_refuses_other_n(n):
     from cudnn.frost.tile_dsl.wgmma import _rs_asm
 
@@ -87,8 +87,8 @@ _PROBE_SRC = textwrap.dedent('''
     from cudnn.frost.tile_dsl.wgmma import wgmma_m64nNk16_f32
     from cudnn.sdpa.fwd.kernels.sm90._common_hopper import mma_pv, mma_qk, wgmma_descriptor
 
-    # form -> (C slots, register A): SS n64 / n128 / n256, RS n128 / n256.
-    FORMS = {0: (32, False), 1: (64, False), 2: (128, False), 3: (64, True), 4: (128, True)}
+    # form -> (C slots, register A): SS n64 / n128 / n256, RS n128 / n256, SS n96.
+    FORMS = {0: (32, False), 1: (64, False), 2: (128, False), 3: (64, True), 4: (128, True), 6: (48, False)}
     D128_STEP = 5
 
 
@@ -148,7 +148,7 @@ _PROBE_SRC = textwrap.dedent('''
             print("FAIL expected one ptx in", dump, ptxs); sys.exit(3)
         ptx = open(ptxs[0]).read()
         print("PTX_PATH", ptxs[0])
-        for n in (64, 128, 256):
+        for n in (64, 96, 128, 256):
             head = f"wgmma.mma_async.sync.aligned.m64n{n}k16.f32.bf16.bf16"
             print("PTX", f"N{n}", ptx.count(head))
             # RS: the A operand is a brace list right after the C list; SS: a descriptor register.
@@ -166,6 +166,7 @@ _EXPECT = {
     3: {"N128": 1, "RS128": 1},
     4: {"N256": 1, "RS256": 1},
     5: {"N128": 16, "RS128": 8},
+    6: {"N96": 1},
 }
 
 
@@ -175,7 +176,7 @@ def _ptxas():
     return next((c for c in cands if c and os.path.isfile(c) and os.access(c, os.X_OK)), None)
 
 
-@pytest.mark.parametrize("form", sorted(_EXPECT), ids=["ss_n64", "ss_n128", "ss_n256", "rs_n128", "rs_n256", "d128_qk_issue_only_then_rs_pv"])
+@pytest.mark.parametrize("form", sorted(_EXPECT), ids=["ss_n64", "ss_n128", "ss_n256", "rs_n128", "rs_n256", "d128_qk_issue_only_then_rs_pv", "ss_n96"])
 def test_sm90a_trace_compile_lowers_each_form(tmp_path, form):
     if not arch_known_to_the_dsl("sm_90a"):
         pytest.skip("this cutlass-dsl has no sm_90a")
@@ -188,7 +189,7 @@ def test_sm90a_trace_compile_lowers_each_form(tmp_path, form):
     assert proc.returncode == 0, f"sm_90a trace-compile of form {form} failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
     lines = proc.stdout.splitlines()
     ptx = {ln.split()[1]: int(ln.split()[2]) for ln in lines if ln.startswith("PTX ")}
-    want = {key: 0 for key in ("N64", "N128", "N256", "RS64", "RS128", "RS256")} | _EXPECT[form]
+    want = {key: 0 for key in ("N64", "N96", "N128", "N256", "RS64", "RS96", "RS128", "RS256")} | _EXPECT[form]
     assert {key: ptx[key] for key in want} == want, ptx
     if form == 5:
         assert ptx["COMMIT"] == 2 and ptx["WAIT0"] == 2 and ptx["WAIT_ANY"] == 2, f"issue-only mma_qk must add no wait of its own: {ptx}"
