@@ -246,6 +246,35 @@ def test_native_fp8_decode_features(feature, monkeypatch):
     _assert_decode(loaded[-1], envelope=d != dv or d not in (64, 128))
 
 
+@pytest.mark.parametrize("split", [1, 4])
+@pytest.mark.parametrize("sq,group", [(1, 8), (2, 4)])
+def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, monkeypatch):
+    """Paged D64 decode with every live row in one eight-column unit takes the swap-AB tile without a swap-AB request,
+    on cc 10.0 and cc 10.3, with a sink and a window together (the split walks the window-clipped range)."""
+    loaded = _observe_loader(monkeypatch)
+    paged._run_graph_fp8(
+        3,
+        2 * group,
+        2,
+        64,
+        16,
+        33,
+        [513, 77, 0],
+        False,
+        in_key="e4m3",
+        out_dt=torch.bfloat16,
+        s_q=sq,
+        q_lens=[sq, 1, 0],
+        causal="bottom_right",
+        window_left=73,
+        sinks=torch.linspace(-12, 12, 2 * group, device="cuda").view(1, -1, 1, 1),
+        explicit_pack=True,
+        explicit_split=split,
+        explicit_cga=1,
+    )
+    _assert_decode(loaded[-1])
+
+
 @pytest.mark.parametrize("sq,group,cga,d", [(1, 16, 1, 128), (9, 1, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64)])
 def test_native_fp8_decode_route_boundaries(sq, group, cga, d, monkeypatch):
     loaded = _observe_loader(monkeypatch)
