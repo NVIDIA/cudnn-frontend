@@ -4,7 +4,7 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
-### SM100 packed THD FP8 pair backward (2026-12-03)
+### SM100 packed THD FP8 pair backward (2026-12-02 PT)
 
 Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and
 the four FP32 amax scalars. The pair has no cross-CTA reduction (each kernel owns its output tiles; the amax folds are
@@ -16,7 +16,7 @@ maxima), and the row does not claim `use_deterministic_algorithm`, so the graphs
 | Lengths 0, 1, 127, 128, 129, 300, 517 alone, packed, reordered, with removed, duplicated and changed neighbours, other gaps, one declared envelope | Each sequence matched its alone bytes |
 | CUDA Graph captured on one batch, replayed after writing a reordered batch (payloads, Stats, lengths, offsets) into its buffers | Matched an eager execute bytewise |
 | Independent reference ([oracle suite](../sdpa/frost/test_sdpa_bwd_fp8_thd_pair_sm100.py)) | Every sequence bitwise equal to the dense pair on that sequence alone; amax equal to the max over the dense runs; the D64 dense pair within 5 % relative L2 of the dense accumulation engine |
-| Strict goldens | Recorded and compared on the P2021 runtime only (not committed); no committed goldens yet |
+| Strict goldens | Recorded into a new directory on B200, B300 and cc 10.7, then compared in a separate process; only the new files were added |
 
 Configurations: D128 GQA 8/2 causal BF16, D128 MHA 4/4 unmasked E4M3, D64 GQA 8/2 causal with a 128-key window FP16. On
 the P2021 (cuDNN 9.30.0, CuTe DSL 4.8.0, PyTorch 2.14.1+cu130) 9 cases passed and the 3 golden cases skipped with no
@@ -25,9 +25,12 @@ coverage gap remains.
 
 | GPU | Runtime | Result |
 | --- | --- | --- |
-| B200 (SM100) | | pending |
-| B300 (SM103) | | pending |
-| cc 10.7 | | pending (unwindowed D128 only) |
+| B200 (SM100, 148 SMs) | `c8aefc970ef3af15` | 12 passed recording, 12 passed re-checking (3 goldens) |
+| B300 (SM103) | `98a778ce33bb9402` | 12 passed recording, 12 passed re-checking (3 goldens) |
+| cc 10.7 (208 SMs) | `aa97de087283f297` | 8 passed, 4 skipped (the D64 / windowed THD pair is not served on cc 10.7) recording and re-checking (2 goldens) |
+
+All three lanes ran cuDNN 9.30.0 nightly, CuTe DSL 4.8.0 and PyTorch 2.14.1+cu130. These are tested-configuration results;
+general batch invariance is not claimed.
 
 From `test/python`:
 
