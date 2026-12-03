@@ -450,6 +450,9 @@ class Capabilities:
     delegated: frozenset[str] = frozenset()
     # cc codes outside [sm_lo, sm_hi] the row also serves (Thor on the SM100-line rows, cc 8.6 / 8.9 on the SM80 row).
     sm_extra: frozenset[int] = frozenset()
+    # A ``bias`` row that reads the bias through its declared strides: ``(1|B, 1|H_q, S_q, S_kv)``, a stride-0 batch /
+    # head / query axis broadcasting.  False = the compact ``(1|B, H_q, S_q, S_kv)`` bias.
+    bias_strided: bool = False
 
     def __post_init__(self) -> None:
         """Single normalization layer: legacy mask flags -> canonical band set."""
@@ -546,6 +549,11 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
     if cutedsl_too_old(version):
         want = ".".join(str(v) for v in CUTEDSL_MIN_VERSION)
         return f"requires nvidia-cutlass-dsl >= {want}; found {version[1]}"
+    from cudnn.frost.device import dsl_target_error
+
+    target_error = dsl_target_error()
+    if target_error is not None:
+        return target_error
     # AGENTS.md Rule 7, the ARCH half (fwd/engines.py has the same line): the floor (4.7.0) is below what the Rubin rows need
     # (a DSL that knows sm_107a, >= 4.8.0).  Said HERE so a cc 10.7 box on a 4.7.x DSL gets a typed decline at eligibility
     # instead of `KeyError: 'sm_107a'` out of Arch.from_string inside the template compile, after the plan is already ranked --
@@ -790,6 +798,15 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         if bias_like_t is None:
             continue
         dim = tuple(bias_like_t.get_dim())
+        if capabilities.bias_strided and label == "bias":
+            stride = tuple(bias_like_t.get_stride())
+            if len(dim) != 4 or dim[0] not in (1, facts.b) or dim[1] not in (1, facts.h_q) or dim[2:] != (facts.s_q, facts.s_kv):
+                return f"bias must be (1|B, 1|H_q, S_q, S_kv) = (1|{facts.b}, 1|{facts.h_q}, {facts.s_q}, {facts.s_kv}); got {dim}"
+            if any(st < 0 for st in stride) or (facts.s_kv > 1 and stride[3] == 0):
+                return f"bias strides must be non-negative with a stepping key axis; got {stride}"
+            if bias_like_t.get_data_type() not in (facts.dtype, cudnn.data_type.FLOAT):
+                return f"bias must be fp32 or match the io dtype {facts.dtype}; got {bias_like_t.get_data_type()}"
+            continue
         if dim not in ((1, facts.h_q, facts.s_q, facts.s_kv), (facts.b, facts.h_q, facts.s_q, facts.s_kv)):
             return f"{label} must be (1|B, H_q, S_q, S_kv) = (1|{facts.b}, {facts.h_q}, {facts.s_q}, {facts.s_kv}); got {dim}"
         expect_bias_stride = (facts.h_q * facts.s_q * facts.s_kv, facts.s_q * facts.s_kv, facts.s_kv, 1)
@@ -926,7 +943,10 @@ def build(spec: EngineSpec, graph, knobs: Optional[SdpaBwdKnobs] = None):
     facts, reason = analyze_for(spec, graph, knobs)
     if reason is not None:
         raise ValueError(reason)
-    return spec.lower(spec, facts, knobs)
+    from cudnn._experimental_warnings import lowering_graph_plan
+
+    with lowering_graph_plan():
+        return spec.lower(spec, facts, knobs)
 
 
 def _thd_ctor_facts(facts: "ga.SdpaGraphFacts", stats_geom) -> dict:
@@ -2273,13 +2293,11 @@ def _d192_dense_bounds_mismatch(facts: "ga.SdpaGraphFacts", version, *, input_by
 
 
 def _sm100_d256_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
-    """The native pairs, plus dense head pairs below (256, 256) that compute on its geometry (``_sm100_d256_envelope``)."""
+    """The native pairs, plus the head pairs below (256, 256) that compute on its geometry (``_sm100_d256_envelope``)."""
     if _native_d256_head_mismatch(facts, version) is None:
         return None
     if not _sm100_d256_envelope(facts.d_qk, facts.d_v):
-        return "D256 backward serves (192, 128), and D_V in {192, 256} with D_V <= D_QK <= 256 and D_QK a multiple of 8"
-    if facts.thd:
-        return "the D256 head-pair envelope is dense BSHD only; THD serves the exact (256, 256) and (192, 128) pairs"
+        return "D256 backward serves D_V <= D_QK <= 256 in multiples of 8"
     return None
 
 
@@ -2316,12 +2334,15 @@ def _sm100_d256_spec() -> EngineSpec:
 
     Packed THD accepts independent per-port physical origins and both packed Stats layouts, with declared token capacities.
     Exact ``d_qk == d_v == 256``, plus dense and THD ``(d_qk, d_v) == (192, 128)`` through native 192/128 stage-2 geometry,
-    plus dense BSHD pairs with ``d_v`` in {192, 256} and ``d_v <= d_qk <= 256`` (``d_qk`` a multiple of 8) on the (256, 256)
-    geometry (``_sm100_d256_envelope``).
+    plus every other dense or THD pair with ``d_v <= d_qk <= 256`` (both multiples of 8) on the (256, 256) geometry
+    (``_sm100_d256_envelope``); such a pair lists after the rows native to it (``heuristics._lists_last``).
     Tensor maps retain each operand's actual width; delta and GQA fold use the value width. Any S_q / S_kv (padded to 128 / 256 and masked), dense, top-left and bottom-right causal,
-    sliding window (left), MHA / GQA / MQA, BSHD-physical io, contiguous fp32 Stats, bf16 / fp16.  Declined, each asserted
-    by a test (``test_sdpa_bwd_d256_sm100.py``): dense padding masks, sink / dSink, bias / dBias, right-band widening,
-    decode shapes and ``dense_flex``. Dense and THD deterministic requests use the same fixed-order chain.  ``sm_hi = 106``: 107+ is the native Rubin
+    sliding window (left), MHA / GQA / MQA, contiguous fp32 Stats, bf16 / fp16.  Dense io takes any nonoverlapping B/H/S
+    stride order with 16-byte pitches (``dense_flex``), port by port; packed THD io stays BSHD rows.  A dense additive
+    bias ``(1|B, 1|H_q, S_q, S_kv)`` in the io dtype or fp32 is read through its declared strides (``bias_strided``): one
+    value per key row when the query axis broadcasts, one per cell otherwise.  Declined, each
+    asserted by a test (``test_sdpa_bwd_d256_sm100.py``): dense padding masks, sink / dSink, dBias, right-band
+    widening and decode shapes. Dense and THD deterministic requests use the same fixed-order chain.  ``sm_hi = 106``: 107+ is the native Rubin
     row's.  The native competitor on this box is cuDNN backend ENGINE 5 (``eng5_k14=3_k24=2_k27=0_k38=0_k40=3_k41=2``, the
     FORT flash_bprop 128x128x256 cga2x1x1 chain) -- opt_in, and every test / benchmark pins the FROST plan by name.
     """
@@ -2333,7 +2354,7 @@ def _sm100_d256_spec() -> EngineSpec:
             sm_lo=100,
             sm_hi=106,
             sm_extra=frozenset({_THOR}),
-            d=frozenset({128, *range(192, 257, 8)}),
+            d=frozenset(range(8, 257, 8)),
             dqk_ge_dv=True,
             declaration_check=_sm100_d256_launch_mismatch,
             d_envelope=False,
@@ -2347,7 +2368,9 @@ def _sm100_d256_spec() -> EngineSpec:
             thd_declared_totals=True,
             thd_ragged_offsets=True,
             decode=False,  # prefill body: a 128-row q tile per iteration
-            layouts=frozenset({"bshd"}),
+            layouts=frozenset({"bshd", "dense_flex"}),
+            bias=True,
+            bias_strided=True,
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM100_D256),
     )

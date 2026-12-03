@@ -3222,14 +3222,17 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     assert "epilogue_gate=EPILOGUE_GATE" in src and src.count("issue_gate_load(") == 0  # the issue sites live in the TMA-LDG group
     assert inspect.getsource(mod._tmaldg_warp_group).count("issue_gate_load(sGate, tma_gate, bars.mb_gate_full") == 2, "both arms of the tile loop"
     kparams = inspect.signature(mod._kernel).parameters
-    assert list(kparams)[-2:] == ["tma_gate_desc", "thd_origins"] and kparams["tma_gate_desc"].default is None
+    # the gate descriptor and the origins, then the bias / kv_mask operands appended after them
+    assert list(kparams)[-5:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor"]
+    assert kparams["tma_gate_desc"].default is None
     hparams = list(inspect.signature(mod._host).parameters)
     assert hparams[-5:] == ["gate_ptr", "gate_strides", "thd_origin_ptrs", "thd_origin_specs", "stream"]
     # Both slots are REQUIRED (the sm107 d256 body's convention): gate_strides is a runtime tuple slot on every rendering (the binders
     # fill zeros), and a Python default cannot stand in -- None reaches the compiled tuple slot as a type mismatch, a non-None default
     # is one the compiled-plan cache cannot carry (the cc 10.0 direct launches saw both).
     assert all(inspect.signature(mod._host).parameters[n].default is inspect.Parameter.empty for n in ("gate_ptr", "gate_strides"))
-    assert "thd=bool(CFG.THD_VARLEN)" in inspect.getsource(mod._host) and "HEADS_PER_TILE, _GG.tma_granu_elems)" in inspect.getsource(mod._host)
+    host_src = inspect.getsource(mod._host_chain)  # the body both host entries share
+    assert "thd=bool(CFG.THD_VARLEN)" in host_src and "HEADS_PER_TILE, _GG.tma_granu_elems)" in host_src
     # the binders' role and the adapter's tripwire
     assert getattr(_pybind_module._SdpaThdBinder, "supports_paged_epilogue_gate", False) is True
     assert getattr(_pybind_module._SdpaDenseBinder, "supports_paged_epilogue_gate", False) is True
