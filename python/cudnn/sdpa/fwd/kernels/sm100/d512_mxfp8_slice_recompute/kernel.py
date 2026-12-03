@@ -10,6 +10,7 @@ outperforms the validated two-CTA M128 design. Exact top-left SWA of one KV
 tile runs the retained-P body (sm100/d512_mxfp8_retained_p) instead.
 """
 
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax
 
 from cudnn.frost.compiled_cache import template_key as _template_key
@@ -96,6 +97,17 @@ elif CFG.DTYPE_QKV == 1:
     P_STORAGE_DTYPE = cutlass.Float8E5M2
 else:
     raise ValueError(f"prefill_sdpa_d512_mxfp8: unsupported DTYPE_QKV={CFG.DTYPE_QKV}")
+
+# E4M3 P is cast as P * 2**P_CAST_LOG2_SCALE (config_common.E4M3_P_CAST_LOG2_SCALE) so a long row's
+# small probabilities stay above the subnormal floor. The bias lowers the safe max (the exp offset),
+# so total_sum carries the same factor and O_acc / total_sum cancels it; the published (safe max,
+# sum) pair, and with it the LSE and the sink fold, is unchanged.
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 0.0
+
+
+def _p_cast_offset(row_max):
+    return row_max - cutlass.Float32(P_CAST_LOG2_SCALE) if P_CAST_LOG2_SCALE else row_max
+
 
 MMA_KIND = nvvm.MMABlockScaleKind.MXF8F6F4
 SCALE_VEC_SIZE = nvvm.Tcgen05MMAScaleVecSize.BLOCK32
@@ -2286,7 +2298,7 @@ def _softmax_warp_group(
                     current_max = current_max_unscaled * scale_log2
                     update_cond = (current_max - total_max) > RESCALE_THRESHOLD
                     total_max = cutlass.Float32(arith.select(update_cond.ir_value(), current_max.ir_value(), total_max.ir_value()))
-                    new_total_max_safe = total_max
+                    new_total_max_safe = _p_cast_offset(total_max)
                     alpha = cute.math.exp2(
                         cute.math.min(total_max_safe - new_total_max_safe, cutlass.Float32(0.0)),
                         fastmath=True,
@@ -2445,7 +2457,7 @@ def _softmax_warp_group(
                 # Canonical 0-substitution at point of use, on BOTH alpha operands;
                 # min(., 0) guards the dead->alive drop of the safe max (total_sum
                 # is still 0 there).  total_max_safe starts at -inf: iter-0 alpha = 0.
-                new_total_max_safe = row_max_for_exp2(total_max)
+                new_total_max_safe = _p_cast_offset(row_max_for_exp2(total_max))
                 alpha = cute.math.exp2(cute.math.min(total_max_safe - new_total_max_safe, cutlass.Float32(0.0)), fastmath=True)
                 total_max_safe = new_total_max_safe
                 if cutlass.const_expr(CFG.FUSED_CORR_SPLIT_P):
@@ -2563,7 +2575,7 @@ def _softmax_warp_group(
                 total_max = cutlass.Float32(arith.select(update_cond.ir_value(), current_max.ir_value(), total_max.ir_value()))
                 # Every row in this interior tile is live, so the updated
                 # total_max is finite even if all preceding edge tiles were dead.
-                new_total_max_safe = total_max
+                new_total_max_safe = _p_cast_offset(total_max)
                 alpha = cute.math.exp2(cute.math.min(total_max_safe - new_total_max_safe, cutlass.Float32(0.0)), fastmath=True)
                 total_max_safe = new_total_max_safe
                 if cutlass.const_expr(CFG.FUSED_CORR_SPLIT_P):
@@ -2702,7 +2714,7 @@ def _softmax_warp_group(
                     # Canonical 0-substitution at point of use, on BOTH alpha operands;
                     # min(., 0) guards the dead->alive drop of the safe max (total_sum
                     # is still 0 there).  total_max_safe starts at -inf: iter-0 alpha = 0.
-                    new_total_max_safe = row_max_for_exp2(total_max)
+                    new_total_max_safe = _p_cast_offset(row_max_for_exp2(total_max))
                     alpha = cute.math.exp2(cute.math.min(total_max_safe - new_total_max_safe, cutlass.Float32(0.0)), fastmath=True)
                     total_max_safe = new_total_max_safe
                     if cutlass.const_expr(CFG.FUSED_CORR_SPLIT_P):

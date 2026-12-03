@@ -41,3 +41,10 @@ repos:
         entry: '^\s*(?:#|//|\*|/\*)\s*SPDX-License-Identifier:\s*\S+'
         args: [--negate]
         types_or: [c++, c, cuda, python]
+    -   id: python-source-invariants
+        name: python source invariants
+        description: "Source-level invariants of python/cudnn: kernel name prefixes, device 0, binding oracles, tile-library kernels, barrier phases, gemm template parity (rules listed in the script docstring)"
+        language: python
+        entry: python scripts/check_python_invariants.py
+        files: '^python/cudnn/'
+        types: [python]

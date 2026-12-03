@@ -1,19 +1,17 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Dense D512 per-tensor FP8 backward with fixed gradient ownership."""
+"""Dense large-head per-tensor FP8 backward with fixed gradient ownership."""
 
 import math
 import torch
 
 from .api_dsl_sm100_d192_fp8 import SdpaBwdDslSm100D192Fp8, _GRAD_DTYPES
 from .d128_contract import ACCUMULATION, validate_accumulation_scale, validate_dense_bounds
-from .d512_fp8_contract import environment_error, launch_error
-
-D_QK = D_V = 512
+from .d512_fp8_contract import environment_error, fp8_format_error, launch_error
 
 
 class SdpaBwdDslD512Fp8(SdpaBwdDslSm100D192Fp8):
-    """D512 MHA/GQA, unmasked or top-left causal, with optional left window."""
+    """D256/D512 MHA/GQA, unmasked or top-left causal, with optional left window."""
 
     _NAME = "sdpa_bwd_d512_fp8"
 
@@ -46,17 +44,19 @@ class SdpaBwdDslD512Fp8(SdpaBwdDslSm100D192Fp8):
             require(desc.device == self.q_desc.device, f"{role} must reside on {self.q_desc.device}")
         b, h, sq, d = self.q_desc.shape
         bk, hk, sk, dk = self.k_desc.shape
-        require(d == D_QK and dk == D_QK and self.v_desc.shape[3] == D_V, "D_QK and D_V must equal 512")
+        require(dk == d and self.v_desc.shape[3] == d, "D_QK and D_V must match")
         require(b == bk and h >= hk and h % hk == 0, "Q/KV require equal batches and an integral positive head ratio")
         try:
             validate_dense_bounds(b, h, sq, sk, self.window_size_left)
-            validate_accumulation_scale(D_QK**-0.5 if self.scale_softmax is None else self.scale_softmax)
+            validate_accumulation_scale(d**-0.5 if self.scale_softmax is None else self.scale_softmax)
         except ValueError as error:
             require(False, str(error))
         self.dtype = self.q_desc.dtype
-        require(self.dtype == torch.float8_e4m3fn, "Q must be an E4M3 payload")
+        require(self.dtype in (torch.float8_e4m3fn, torch.float8_e5m2), "Q must be an FP8 payload")
         self.grad_dtype = self.dq_desc.dtype
-        require(self.grad_dtype in _GRAD_DTYPES, f"dQ/dK/dV dtype {self.grad_dtype} not in {_GRAD_DTYPES}")
+        require(self.grad_dtype in (*_GRAD_DTYPES, torch.float8_e5m2), f"unsupported gradient dtype {self.grad_dtype}")
+        error = fp8_format_error(cc, d, torch.float8_e5m2 in (self.dtype, self.grad_dtype))
+        require(error is None, error)
         require(self.dk_desc.dtype == self.grad_dtype and self.dv_desc.dtype == self.grad_dtype, "dQ/dK/dV must share one dtype")
         for role in ROLES[:9]:
             desc = getattr(self, role + "_desc")
@@ -66,19 +66,16 @@ class SdpaBwdDslD512Fp8(SdpaBwdDslSm100D192Fp8):
                 continue
             kv_side = role in ("k", "v", "dk", "dv")
             s, heads = (sk, hk) if kv_side else (sq, h)
-            width = D_V if role in ("v", "o", "do", "dv") else D_QK
-            expected = (b, heads, s, width)
+            expected = (b, heads, s, d)
             want = self.grad_dtype if role in ("dq", "dk", "dv") else self.dtype
             require(tuple(desc.shape) == expected and desc.dtype == want, f"{role} must have shape {expected} and dtype {want}")
-            require(
-                _same_geometry((desc.shape, desc.stride), (expected, (s * heads * width, width, heads * width, 1))), f"{role} must use compact BSHD storage"
-            )
+            require(_same_geometry((desc.shape, desc.stride), (expected, (s * heads * d, d, heads * d, 1))), f"{role} must use compact BSHD storage")
         self.batch_size, self.h_q, self.h_kv = b, h, hk
         self.s_q_max, self.s_k_max = sq, sk
-        self.head_dim_qk, self.head_dim_v = D_QK, D_V
-        self.scale_softmax = D_QK**-0.5 if self.scale_softmax is None else float(self.scale_softmax)
+        self.head_dim_qk, self.head_dim_v = d, d
+        self.scale_softmax = d**-0.5 if self.scale_softmax is None else float(self.scale_softmax)
         require(math.isfinite(self.scale_softmax) and self.scale_softmax > 0, "attn_scale must be finite and positive")
-        error = launch_error(b, h, hk, sq, sk)
+        error = launch_error(b, h, hk, sq, sk, d)
         require(error is None, error)
         self._implementation = ACCUMULATION
         self._is_supported = True

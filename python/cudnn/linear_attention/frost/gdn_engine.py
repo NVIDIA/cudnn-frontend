@@ -566,6 +566,7 @@ class CompiledGdn:
             if not self.has_k_normalized:
                 regions.append(("k_n", layout.add(total * HK * K * 2), self.io_name, (total, HK, K)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1315,6 +1316,7 @@ class CompiledGdnBwd:
         self.recompute_orders = self.needs_recompute and not self.coarse_checkpoints
         self.bwd_orders = not self.recompute_orders
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1815,6 +1817,9 @@ class GdnSummaryFrostEngine(BaseEngine):
             raise NotImplementedError(f"GdnSummaryFrostEngine: k head dim must be 64 or 128, got {facts.d_qk}")
         if facts.d_v not in (64, 128):
             raise NotImplementedError(f"GdnSummaryFrostEngine: v head dim must be 64 or 128, got {facts.d_v}")
+        checkpoint = facts.checkpoint_every_n_tokens
+        if checkpoint and checkpoint % 64 != 0:
+            raise NotImplementedError(f"GdnSummaryFrostEngine: checkpoint_every_n_tokens must be a positive multiple of 64 (got {checkpoint})")
         summary_support_gates("GdnSummaryFrostEngine", facts, graph)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
@@ -2021,6 +2026,7 @@ class CompiledGdnSummary:
         if self.use_qk_l2norm and not self.has_k_normalized:
             regions.append(("k_n", layout.add(total * HK * K * 2), self.io_name, (total, HK, K)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -2416,6 +2422,7 @@ class CompiledGdnSummaryBwd:
             words = tensormap_workspace_bytes(tail_recompute_module, self.tail_pieces_total, self.num_householder) // 8
             regions.append(("tail_recompute_tensormaps_m", layout.add(words * 8, align=128), "int64", (words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 

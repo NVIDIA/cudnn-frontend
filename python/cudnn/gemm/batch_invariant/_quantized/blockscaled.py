@@ -21,6 +21,7 @@ from cutlass import Float32, Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as nvvm
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.tensor_utils import LayoutEnum
 from cutlass.utils.blackwell_helpers import get_smem_store_op, get_tmem_load_op
@@ -799,7 +800,7 @@ def blockscaled_mma_fold(
             stage = (None, None, None, None, handle.index)
             cute.copy(tiled_copy_sfa, tCsSFA_s2t[stage], tCtSFA_s2t)  # this block's scale factors -> TMEM
             cute.copy(tiled_copy_sfb, tCsSFB_s2t[stage], tCtSFB_s2t)
-            for j in lowering.inner_steps():  # the lowering's issue order inside a block
+            for j in cutlass.range_constexpr(lowering.inner):
                 acc_on = lowering.accumulate(k_tile, j)  # off on the fold's first step only
                 if cutlass.const_expr(st.breuse):
                     for h, mma_h in (
@@ -1035,7 +1036,10 @@ def blockscaled_cluster_epilogue_loop(
                 if warp_idx == EPILOGUE_WARPS[0]:
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(mbar, (C - 1) * slot_elems * 4)
-                cute.arch.mbarrier_wait(mbar, 0)
+                # Acquire the peer CTAs' st.async writes before reading their mailbox slots.
+                while not nvvm.mbarrier_try_wait_parity(mbar, Int32(0), scope=nvvm.MBarrierScope.CLUSTER, order=nvvm.MemOrder.RELAXED):
+                    pass
+                nvvm.fence_sync_restrict(nvvm.MemOrder.ACQUIRE)
                 # the chunk fold, in chunk order from +0 (the fixup's fold): P_c from the mailbox slot of rank c, own
                 # registers at c = rank
                 for i in cutlass.range_constexpr(vpt):

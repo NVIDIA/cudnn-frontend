@@ -48,12 +48,11 @@ def test_engine_row_and_placement(monkeypatch):
         and not caps.swa
         and not caps.thd
     )
-    assert _ENGINE not in TRAIL_ONLY_ROWS
+    # Offered by default behind the backend (TRAIL_ONLY_ROWS): it serves a graph only when no backend plan builds.
+    assert _ENGINE in TRAIL_ONLY_ROWS
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd")
-    assert family.slots[_ENGINE].opt_in
+    assert not family.slots[_ENGINE].opt_in
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
-    assert _ENGINE not in family.offered_ids()
-    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     assert _ENGINE in family.offered_ids()
 
 

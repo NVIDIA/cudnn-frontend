@@ -53,7 +53,8 @@ def test_native_exact_identity_and_cluster(width, cga, dtype):
 @pytest.mark.parametrize("width", [64, 128])
 @pytest.mark.parametrize("mode", ["A", "FALLBACK"])
 def test_native_candidates_keep_legacy_order_and_resolve_d64_default(width, mode):
-    f = facts(d_qk=width, d_v=width, h_q=2, h_kv=2, s_q=1)
+    # S_q = 16 leaves the swap-AB decode domain, so every set resolves to the native body.
+    f = facts(d_qk=width, d_v=width, h_q=2, h_kv=2, s_q=16)
     policy = engines.sm100_legacy_policy_spec(native.LEGACY_ROW)
     old = heuristics._knob_sets(policy, f) if mode == "A" else [heuristics._fallback_knobs(policy, f)]
     expected = []
@@ -98,7 +99,6 @@ def test_swap_record_reuses_f20_with_its_own_rubin_domain(pack, group, sq):
     "changes",
     [
         {"device_cc": (10, 0)},
-        {"d_qk": 64, "d_v": 64},
         {"s_q": 9},
         {"thd": True, "padded": True},
         {"has_paged_kv": True, "page_size": 16},
@@ -108,6 +108,16 @@ def test_swap_record_reuses_f20_with_its_own_rubin_domain(pack, group, sq):
 )
 def test_swap_rejects_non_decode_domains(changes):
     assert engines.mismatch(SPECS[swap.NAME].capabilities, facts(s_q=1, **changes) if "s_q" not in changes else facts(**changes)) is not None
+
+
+@pytest.mark.parametrize("width", [64, 128])
+def test_decode_defaults_to_swap_unless_swap_ab_is_zero(width):
+    f = facts(d_qk=width, d_v=width, h_q=16, h_kv=2, s_q=1)
+    knobs = engines.SdpaFwdKnobs(pack_gqa=True, split_kv=1)
+    assert heuristics.select_sm107_small_fp8_geometry(f, knobs) == swap.Geometry(d_flavor=width)
+    assert isinstance(heuristics.select_sm107_small_fp8_geometry(f, replace(knobs, swap_ab=0)), native.Geometry)
+    assert isinstance(heuristics.select_sm107_small_fp8_geometry(f, replace(knobs, sched_policy=heuristics.SCHED_LPT_L2)), native.Geometry)
+    assert isinstance(heuristics.select_sm107_small_fp8_geometry(replace(f, softmax_precision=cudnn.data_type.HALF), knobs), native.Geometry)
 
 
 @pytest.mark.parametrize("owner", [native, swap])

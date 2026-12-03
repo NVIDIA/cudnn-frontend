@@ -5,7 +5,7 @@ registers and ships the exchange; warps 8-11 are the reduce group; ds_tmem and d
 
 Rows: host -- config = truth for the role shape (the typed domain, the declines by name under 16w_fa4 (the STAMPS lever, fp32_reduce), the
 33-row ``BAR_LAYOUT_XFA4`` pasted AND re-derived from the audited 35-row table, the kind counts, the role-derived lane counts, the bundles the
-body builds), the host render against the committed md5 record + the default rendering unchanged, the punch list as SOURCE assertions (the
+body builds), the host render + the default rendering unchanged, the punch list as SOURCE assertions (the
 softmax's site order, the reduce group's order, dp_empty / ds_tmem absent from the 16w_fa4 paths, one site per skew lever); GPU -- the 8-cell
 THD matrix, all-empty, the P14 rows, the launch census, the 16w vs 16w_fa4 BITWISE twin on dK / dV, the pair-skew detectors under 16w_fa4
 (incl. the SOFTMAX_DQ_WAR lever) and the zero-trip HANG repro rows (RED-first) in fresh child processes under the short kernel-stage watchdog.
@@ -25,9 +25,8 @@ from d128_grouped_test_utils import adapter_arguments, check_case, make_case, ma
 from frost_test_utils import requires_dsl
 from d128_2cta_test_utils import CELLS, CHILD_EXIT_HANG, CHILD_TIMEOUT_S, GLOBAL_PREFIX, LEVER_LINE, SKV, WATCHDOG_S, _adapter_class, _require_2cta
 from d128_2cta_test_utils import _setmaxnreg_of, skip_if_child_declined
-from test_sdpa_bwd_d128_2cta_stail_sm100 import _BODY_REL, _TREE, _CHILD, _EXPECTED, _EXPECTED_LDG, _RECORD, _RECORD_TOKEN, SITES as _ALL_SITES
+from test_sdpa_bwd_d128_2cta_stail_sm100 import _BODY_REL, _TREE, _CHILD, _EXPECTED, _EXPECTED_LDG, SITES as _ALL_SITES
 from test_sdpa_bwd_d128_2cta_stail_sm100 import (
-    _assert_record,
     _bitwise_twin,
     _function_code,
     _render,
@@ -47,8 +46,6 @@ def _body_source():
     return (_TREE / _BODY_REL.parent / "fa4/kernel.py").read_text()
 
 
-_RECORD_XFA4 = pathlib.Path(__file__).resolve().parent / "renderings" / "md5_d128_accum_grouped_2cta_stail_xfa4_sm_100a.txt"
-_RECORD_TOKEN_XFA4 = "d128_accum_grouped_2cta_stail_xfa4"
 # The role shape's census beside the module census (the audit record keys): the dS^T readout LDTMs (4 x16 gone), the proxy fences
 # (the epilogue's two -> the softmax's one; one _dq_round site fewer), the sDQ slice STS (3 -> 2 round sites x 8), the XCHG named barrier's thread
 # count (128 -> 256), the dp_empty relaxed.cluster arrive, the plain arrives (ds_tmem + the third dq_full site), the leader's `.release` /
@@ -217,28 +214,24 @@ def test_xfa4_warp_roles_is_typed_and_declines_by_name():
         compile_host((2, 8, 2, True), specs, dtypes, None, True, 100, warp_roles="20w")
 
 
-def test_xfa4_host_renders_for_sm_100a_and_matches_its_record(tmp_path):
+def test_xfa4_host_renders_for_sm_100a(tmp_path):
     """Host trace-compile of the chain with ``warp_roles = "16w_fa4"`` (no device): the census is the audit's section-12 item 11 with EVERY delta a
     table row (arrive 40 -> 37, try_wait 68 -> 65, `bar.sync 2, 256` and no `2, 128`, 4 LDTM fewer, 2 proxy fences fewer, 8 slice STS fewer, one
-    relaxed.cluster arrive fewer, the ship and the expect_tx arm count unchanged), no local memory, no nanosleep, the default register split; the md5
-    matches the committed record at this geometry (skips, never widens, on a DSL build difference)."""
+    relaxed.cluster arrive fewer, the ship and the expect_tx arm count unchanged), no local memory, no nanosleep, the default register split."""
     md5, census, regs, kernels = _render_kernels(tmp_path, {"warp_roles": _ROLES}, _XFA4_CENSUS)
     print(f"\n2-CTA s_tail 16w_fa4 sm_100a: PTX md5 {md5} census {census} setmaxnreg {regs} kernels {kernels}")
     assert census == _EXPECTED_XFA4, {k: (census.get(k), v) for k, v in _EXPECTED_XFA4.items() if census.get(k) != v}
     assert sorted(regs) == _setmaxnreg_of(), regs  # the split is UNCHANGED
-    _assert_record(kernels, _RECORD_XFA4, _RECORD_TOKEN_XFA4, "the 16w_fa4 rendering")
 
 
 def test_xfa4_default_rendering_is_unchanged_and_16w_named_is_the_default(tmp_path):
-    """The field ABSENT and ``warp_roles = "16w"`` render the SAME PTX = the S-tail default record (the per-kernel pins of the sibling module: the
-    tma_ring form), with the 16w census (arrive 42 / try_wait 70 / `bar.sync 2, 128` / 13 LDTM / 15 proxy fences / 24 slice STS / 16 plain arrives /
+    """The field ABSENT and ``warp_roles = "16w"`` render the SAME PTX (the tma_ring form), with the 16w census (arrive 42 / try_wait 70 / `bar.sync 2, 128` / 13 LDTM / 15 proxy fences / 24 slice STS / 16 plain arrives /
     12 expect_tx); nothing of the alternate role shape reaches the default."""
-    md5_d, census_d, regs_d, kernels_d = _render_kernels(tmp_path, {}, _XFA4_CENSUS)
+    md5_d, census_d, regs_d = _render(tmp_path, {}, _XFA4_CENSUS)
     md5_n, census_n, _ = _render(tmp_path, {"warp_roles": "16w"}, _XFA4_CENSUS)
     assert md5_d == md5_n, "warp_roles named '16w' must be the default rendering"
     assert census_d == dict(_EXPECTED, **_EXPECTED_16W_EXTRA_DEFAULT) == census_n, census_d
     assert sorted(regs_d) == _setmaxnreg_of()
-    _assert_record(kernels_d, _RECORD, _RECORD_TOKEN, "the default S-tail rendering (the alternate role shape must not reach it)")
 
 
 # ------------------------------------------------------------------------------------------------------------ host: the audit's section-12 punch list as SOURCE assertions

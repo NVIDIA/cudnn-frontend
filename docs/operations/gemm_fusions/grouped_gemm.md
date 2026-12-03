@@ -39,11 +39,21 @@ experts:
 | `A` | `(M, K, 1)` | `(K, 1, M*K)`, BF16 |
 | dense `B` | `(N, K, L)` | `(K, 1, N*K)`, BF16 |
 | discrete `b_ptrs` | `(L,)` | contiguous CUDA int64 pointers to `(N, K)` BF16 matrices |
-| `padded_offsets` | `(L,)` | `(1,)`, CUDA int32 cumulative ends |
+| `padded_offsets` | `(L,)` | `(1,)`, CUDA int32 or int64 cumulative ends (values fit in int32) |
 | `alpha` | `(L,)` | `(1,)`, CUDA FP32 |
 | `prob` | `(M, 1, 1)` | `(1, 1, 1)`, CUDA FP32 |
 | optional `bias` | `(N, L)` | `(1, N)`, BF16/FP16/FP32 |
 | `C`, `D` | `(M, N, 1)` | `(N, 1, M*N)`, BF16/FP16/FP32 |
+
+`cudnn.gemm.cutedsl.grouped.INT64_OFFSETS` is `True` where the grouped GEMM class APIs and
+wrapper functions take int64 `padded_offsets` as well as int32 with torch tensors; read it with
+`getattr(module, "INT64_OFFSETS", False)`. It does not cover JAX arrays: through the
+`*_jax_sm100` and `*_jax_forward` entry points or a wrapper function, they take int32 offsets
+only, so JAX callers keep casting, e.g. `padded_offsets.astype(jnp.int32)`.
+The kernels read int64 offsets as int32, so every value must fit in int32. Valid offsets
+do (they lie in `(0, M]`); the host does not read them to check, as that would sync.
+`CUDNN_FE_GROUPED_GEMM_VALIDATE_DEVICE_VALUES=1` turns on the blocking debug check of
+the values. The wrapper functions compile one kernel per offsets dtype.
 
 `M` and every cumulative offset must be 256-aligned. Dense weights are
 K-major. Discrete mode accepts `b_major="k"` (physical stride `(K,1)`)
@@ -210,3 +220,13 @@ SM100+ and do not run on SM90. The SM90 names cover the forward GEMM
   their existing FP4/FP8 block-scaled backends. For BF16 on those fused APIs,
   scale-factor controls are `None`; see their operation pages for the exact
   dispatch and return contracts.
+
+## C++ launcher
+
+`grouped_gemm_wrapper_sm100` and the GLU, dGLU, quant and WGrad wrappers run through
+the [C++ launcher](../../utilities/cpp_launcher.md): once a call with the same
+arguments (tensor dtypes, shapes and strides, other argument values) has run 16
+times, a call allocates its outputs and launches its kernels from C++ without
+running the wrapper's Python. Outputs match the wrapper's own. Calls that pass
+per-expert pointers (`b_ptrs`, `wgrad_ptrs`) keep running the wrapper.
+`CUDNN_FRONTEND_CPP_LAUNCHER=0` turns this off.

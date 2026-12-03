@@ -22,6 +22,7 @@ from cutlass.cute.runtime import make_fake_stream, make_ptr
 from cudnn.api_base import APIBase, TensorDesc
 from cudnn._torch_stream import as_torch_stream
 from cudnn.datatypes import _convert_to_cutlass_data_type
+from cudnn.cpp_launcher import launch
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace, align_up
 from ._workspace import validate_workspace_aliases
@@ -41,7 +42,7 @@ from cudnn.tensor_adapter import (
     is_torch_tensor,
 )
 
-from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values
+from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream
 from ..canonical import canonical_b_fake, canonical_mx_fake, canonical_prob_fake, live_kernel_view, normalize_b, normalize_mx, normalize_prob, validate_once
 from ..moe_utils import MoEWeightMode
 from .moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
@@ -319,7 +320,7 @@ class GroupedGemmDgluBf16API(APIBase):
         self._check_dtype(self.b_dtype, cutlass.BFloat16, "b_dtype")
         self._check_dtype(self.c_desc, _output_dtypes(), "sample_c")
         self._check_dtype(self.d_row_desc, _output_dtypes(), "sample_d_row")
-        self._check_dtype(self.padded_offsets_desc, cutlass.Int32, "sample_padded_offsets")
+        self._check_dtype(self.padded_offsets_desc, [cutlass.Int32, cutlass.Int64], "sample_padded_offsets")
         self._check_dtype(self.alpha_desc, cutlass.Float32, "sample_alpha")
         self._check_dtype(self.beta_desc, cutlass.Float32, "sample_beta")
         self._check_dtype(self.prob_desc, cutlass.Float32, "sample_prob")
@@ -417,8 +418,8 @@ class GroupedGemmDgluBf16API(APIBase):
             if self.c_desc.shape[1] % 256 != 0:
                 raise ValueError("gate_then_up BF16 dGLU requires each gate/up branch N divisible by 128")
         elif self.glu_layout == "gate_then_up":
-            if (major, minor) not in ((10, 0), (10, 3)) or self._framework != "torch":
-                raise NotImplementedError("gate_then_up BF16 dGLU requires torch tensors on SM100/103")
+            if (major, minor) not in ((10, 0), (10, 3), (10, 7)) or self._framework != "torch":
+                raise NotImplementedError("gate_then_up BF16 dGLU requires torch tensors on SM100/103/107")
             if self.act_func != "dswiglu" or self.c_desc.dtype != cutlass.BFloat16 or self.d_row_desc.dtype != cutlass.BFloat16:
                 raise NotImplementedError("gate_then_up BF16 dGLU requires dswiglu with BF16 C/D")
             if self.c_desc.shape[1] % 256 != 0:
@@ -566,7 +567,8 @@ class GroupedGemmDgluBf16API(APIBase):
             activation_tensor=None,
         ) -> None:
             b_arg = b_tensor if self.weight_mode == MoEWeightMode.DENSE else int(get_data_ptr(b_ptrs))
-            raw_compiled(
+            launch(
+                raw_compiled,
                 a_tensor,
                 b_arg,
                 cached_n,
@@ -582,7 +584,7 @@ class GroupedGemmDgluBf16API(APIBase):
                 dprob_tensor,
                 cutlass.Float32(linear_offset),
                 dbias_tensor,
-                stream,
+                kernel_stream(stream),
                 activation_tensor,
             )
 

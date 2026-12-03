@@ -14,8 +14,7 @@ value verbatim): the template-module cache keys on the record alone.  Q in TMEM 
 bias-only 64-wide body; the bias + kv_mask 64-wide body at D 64 without per-row lengths) and NOT a public knob: off the rule it is reachable
 only through the private seam, so the cells here are the three defaults' and the knob-less chain.  Tiers: CPU contract (the field, the pick
 per class, the adapter handing the rule the plan's geometry, the TMEM map gains the Q slots at 1 and is untouched at 0, the typed raises off
-the domain -- d128, a quantized dtype, cga2, the 64-row tile, three warp groups -- two records -> two modules; the SMEM-Q renderings' byte
-identity to the committed records is pinned by the bias / streamed modules), host rendering pins (sm_107a trace-compile: the TMEM-Q
+the domain -- d128, a quantized dtype, cga2, the 64-row tile, three warp groups -- two records -> two modules), host rendering pins (sm_107a trace-compile: the TMEM-Q
 renderings of the shipped classes differ, carry ``TILES_Q x Q_COLS / 4`` UTCCP instructions and the same number of MMA instructions, keep
 the register split, no cluster drain, no new spills), GPU (Rubin): the fp64 oracle at ``q_in_tmem`` 1 on the plain 128-wide body and the
 d64 both-forms body, the knob-less plan's pick, each bitwise the SMEM-Q kernel.

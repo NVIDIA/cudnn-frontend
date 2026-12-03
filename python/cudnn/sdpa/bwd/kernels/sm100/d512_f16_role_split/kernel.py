@@ -224,8 +224,7 @@ LOG2E = 1.4426950408889634
 
 # ---------------------------------------------------------------------------
 # ATTRIBUTION lever (``TemplateParamsDbg.debug_clk`` / ``debug_dump_addr``; default
-# OFF = zero traced code -- the shipped rendering is pinned PTX-identical by
-# ``renderings/md5_stage2_4x1_sm100a.txt``).  Armed: every mbarrier wait keeps
+# OFF = zero traced code -- the shipped rendering is unchanged).  Armed: every mbarrier wait keeps
 # its production form but is bracketed by two %clock64 reads, and the elected
 # lane accumulates the delta per barrier id in this warp's SMEM slice, together
 # with the clock of its issue segments; ``_dbg_exit`` writes the slice to the
