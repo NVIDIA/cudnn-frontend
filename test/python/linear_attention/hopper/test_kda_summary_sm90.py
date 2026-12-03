@@ -120,28 +120,30 @@ def outputs(values):
 
 
 @pytest.mark.parametrize("backward", [False, True], ids=["fwd-bf16-K128", "bwd-bf16-K128"])
-def test_summary_determinism(backward):
+@pytest.mark.parametrize("seeded", [True, False], ids=["seeded", "unseeded"])
+def test_summary_determinism(backward, seeded):
     target = make_case(lengths=(33,), heads=2)
     before = {name: value.clone() for name, value in target.items()}
     expected = assert_replays(
-        lambda: outputs(run({name: value.clone() for name, value in target.items()}, backward, seeded=True, batch_invariant=True)), repeats=4
+        lambda: outputs(run({name: value.clone() for name, value in target.items()}, backward, seeded=seeded, batch_invariant=True)), repeats=4
     )
-    reference_values = reference(target, backward, seeded=True)
+    reference_values = reference(target, backward, seeded=seeded)
     for got, ref in zip(expected.values(), reference_values):
         torch.testing.assert_close(got.double(), ref, atol=2e-6, rtol=3e-5)
     # Move and duplicate the same sequence, including an empty neighbor and
     # enough rows/heads to schedule many independent CTAs. Only neighbors vary.
-    for order in ((0, 1, 2, 0), (2, 0, 1, 0), tuple([1] * 20 + [0, 2, 0])):
-        cases = [target, make_case((17,), seed=121), make_case((0,), seed=717)]
+    for neighbor_seed, order in enumerate(((0, 1, 2, 0), (2, 0, 1, 0), tuple([1] * 20 + [0, 2, 0])), start=121):
+        cases = [target, make_case((17,), seed=neighbor_seed), make_case((0,), seed=717)]
         packed = {key: torch.cat([cases[i][key] for i in order]) for key in target if key != "cu"}
         lengths = [cases[i]["k"].shape[0] for i in order]
         packed["cu"] = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device="cuda", dtype=torch.int32)
-        got = snapshot(outputs(run(packed, backward, seeded=True, batch_invariant=True)))
+        got = snapshot(outputs(run(packed, backward, seeded=seeded, batch_invariant=True)))
         for n, i in enumerate(order):
             if i == 0:
                 assert_bitwise({name: value[n : n + 1] for name, value in got.items()}, expected, "batch packing")
     assert_bitwise(target, before, "input mutation")
-    assert_golden(f"kda_summary_sm90_{'bwd' if backward else 'fwd'}_bf16", target, expected)
+    suffix = "" if seeded else "_unseeded"
+    assert_golden(f"kda_summary_sm90_{'bwd' if backward else 'fwd'}_bf16{suffix}", target, expected)
 
 
 def make_graph(x, backward=False, transition=True, seeded=True):

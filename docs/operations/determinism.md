@@ -424,6 +424,8 @@ for replay, batch-invariance, and stress-test results.
   kernel at execution. Rebinding any token input to padded rows selects the
   generic kernel; both paths produce byte-identical state and transition
   outputs in the SM90 rebind test, including strided output buffers.
+  Packed unseeded forward and reverse summaries also reproduce each sequence's
+  standalone bytes when it is reordered or duplicated among changed and empty neighbors.
   Both H/G and transition are covered. These non-differentiable summary APIs
   do not provide dQ/dK/dV/dG/dBeta or a backward context; this qualification
   does not establish determinism of the ordinary SM90 KDA apply kernels.
