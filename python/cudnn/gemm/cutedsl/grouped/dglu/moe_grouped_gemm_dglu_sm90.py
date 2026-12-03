@@ -38,7 +38,7 @@ from ..glu_layout import validate_glu_layout
 from ..moe_utils import MoEWeightMode, compute_expert_token_range, rewrite_tensor_shape
 from ..moe_sched_extension import ContiguousGroupedGemmSchedExtension
 from ..moe_kernel_helpers import atomic_add_float32, compute_grid, fmax, fmin, sigmoid_f32
-from ..unfused.moe_grouped_gemm_sm90 import _widen_for_cluster, check_register_split
+from ..unfused.moe_grouped_gemm_sm90 import _widen_for_cluster, check_register_split, subset_barrier_sync
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
 
 
@@ -618,7 +618,7 @@ class MoEGroupedGemmDgluBf16KernelSm90:
         tRS_rD_out.store(tRS_rD.load().to(self.d_dtype))
         cute.copy(tiled_copy_r2s, tRS_rD_out, tRS_sD[(None, None, None, d_buffer)])
         cute.arch.fence_proxy("async.shared", space="cta")
-        self.epilog_sync_barrier.arrive_and_wait()
+        subset_barrier_sync(self.epilog_sync_barrier)
         if warp_idx == self.epi_store_warp_id:
             if cutlass.const_expr(gate_then_up_coord is not None):
                 cute.copy(tma_atom_d, bSG_sD[(None, d_buffer)], bSG_gD[(None, self._cd_coord(*gate_then_up_coord))])
@@ -626,7 +626,7 @@ class MoEGroupedGemmDgluBf16KernelSm90:
                 cute.copy(tma_atom_d, bSG_sD[(None, d_buffer)], bSG_gD[(None, gmem_coord)])
             d_pipeline.producer_commit()
             d_pipeline.producer_acquire()
-        self.epilog_sync_barrier.arrive_and_wait()
+        subset_barrier_sync(self.epilog_sync_barrier)
 
     def _gate_then_up_epi(self, real, epi_tile, work_tile_info):
         """gate_then_up: C or D (gate | up, 2 N columns) from the tile's gate origin (row tile_m * 128, column
@@ -707,7 +707,7 @@ class MoEGroupedGemmDgluBf16KernelSm90:
             cpasync.prefetch_descriptor(tma_atom_d)
             cpasync.prefetch_descriptor(tma_atom_c)
 
-        total_token = padded_offsets[self.expert_cnt - 1]
+        total_token = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         block_in_cluster_coord_vmnk = cluster_layout_vmnk.get_flat_coord(cta_rank_in_cluster)
@@ -821,7 +821,7 @@ class MoEGroupedGemmDgluBf16KernelSm90:
                     sInfo[(2, tile_info_producer_state.index)] = work_tile_info.tile_n_idx
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
-                self.sched_sync_barrier.arrive_and_wait()
+                subset_barrier_sync(self.sched_sync_barrier)
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
                 work_tile_info = scheduler.advance_to_next_work()
@@ -833,7 +833,7 @@ class MoEGroupedGemmDgluBf16KernelSm90:
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            self.sched_sync_barrier.arrive_and_wait()
+            subset_barrier_sync(self.sched_sync_barrier)
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
