@@ -2667,7 +2667,7 @@ def _paged_thd_capture_cases():
 
 @requires_blackwell
 @requires_dsl
-@pytest.mark.parametrize("geometry,stats_layout,stats_log2,splits,page,dtype,hnd", _paged_thd_capture_cases())
+@pytest.mark.parametrize("geometry,stats_layout,stats_log2,splits,page,dtype,hnd", list(_paged_thd_capture_cases()))
 def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, stats_layout, stats_log2, splits):
     """Explicit paged split/packing preserves O/Stats under changed lengths and retained captures."""
     import inspect
