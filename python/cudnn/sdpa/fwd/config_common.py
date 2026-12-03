@@ -104,6 +104,8 @@ class TemplateParams:
     # pack_gqa_group_size); ``qh_per_kh`` is always the graph's GQA ratio.
     pack_gqa: bool = False
     qh_per_kh: int = 1
+    # The half D128 decode tile packs the whole group; True selects the divisor form instead (decode_tile_packs_whole).
+    pack_g_divisor: bool = False
     # KV split: each Q tile's KV loop range is cut into ``split_kv`` contiguous
     # chunks, each run as its own persistent tile writing a partial (O, LSE)
     # that kernels/sm100/split_combine.py reduces.  1 = off (byte-identical
@@ -679,6 +681,13 @@ def rescale_threshold(dtype_qkv: int, *, fp8_p: bool = True) -> float:
     if dtype_qkv == 0 and fp8_p:
         return 0.75
     return 4.0 if dtype_qkv <= 1 else 8.0
+
+
+def decode_tile_packs_whole(b: int, h_kv: int, windowed: bool, sm_count: int) -> bool:
+    """Whether the SM100 / SM103 half D128 decode tile packs a whole GQA group (else the divisor form, ``pack_g_divisor``).
+    Every graph but a windowed launch below one wave (``b x h_kv < SM count``): there the window bounds a short walk and
+    the divisor form's more, narrower CTAs (their dead softmax warps skipped) lead."""
+    return not (windowed and b * h_kv < sm_count)
 
 
 def pack_gqa_group_size(qh_per_kh: int, tile_m: int = 128, *, partial: bool = False, requires_divisible: bool = True) -> int:

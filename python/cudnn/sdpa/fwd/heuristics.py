@@ -2576,6 +2576,9 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
     if g <= 1 or tile_m % g == 0:
         return False
     if caps.sm_lo != 107:
+        if not caps.is_fp8:
+            # The SM100 half row and its single-Q owner: decode-shaped graphs only (S_q tokens within one tile).
+            return facts.s_q > tile_m // g
         # The SM100 FP8 bodies leave the choice to the packed-win test on the D128 flavor (the measured one) for decode-shaped
         # graphs (S_q tokens within one cluster's packed rows), except where the split model would split a windowed packed
         # launch: it counts the whole cache, not the window the kernel walks.

@@ -8581,3 +8581,42 @@ def test_shared_d256_body_paged_gate_renderings_trace_compile_on_both_archs(tmp_
     got = _gate_trace_compiles(tmp_path, cells, "shared")
     for tag in ("paged_thd", "paged_thd_pack"):
         assert got[("sm_107a", tag)] != got[("sm_107a", f"gated_{tag}")], tag
+
+
+@pytest.mark.parametrize("owner", ["standalone", "shared_single_q"])
+def test_dense_paged_decode_tile_keeps_the_divisor_pack(monkeypatch, owner):
+    """Dense paged half D128 at CGA 1 loads the SM100 single-Q decode tile here (the shared single-Q owner, or the
+    standalone width), qualified on its divisor PackGQA form: G = 6 packs 2, and G = 8 packs whole."""
+    import torch
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.config import make_cfg_d128_decode
+    from cudnn.sdpa.fwd.kernels.sm107 import shared_half_contract
+
+    _fake_cc(monkeypatch, (10, 7))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+
+    def pack(h_q, h_kv):
+        pool = _desc((64, h_kv, 16, 128), torch.bfloat16, "k")
+        api = SdpaFwdDslSm100(
+            _desc((1, h_q, 4, 128), torch.bfloat16, "q"),
+            pool,
+            dataclasses.replace(pool, name="v"),
+            _desc((1, h_q, 4, 128), torch.bfloat16, "o"),
+            None,
+            seq_kv_lens_present=True,
+            paged_page_size=16,
+            paged_max_seq_len_kv=1024,
+            cga=1,
+            split_kv=2,
+            pack_gqa=True,
+        )
+        if owner == "shared_single_q":
+            api._selected_kernel = shared_half_contract.Geometry(shared_half_contract.SINGLE_Q, 128)
+        assert api.check_support()
+        params = api.template_params()
+        return params.pack_g_divisor, make_cfg_d128_decode(params)[0].PACK_G
+
+    assert pack(12, 2) == (True, 2)
+    assert pack(16, 2) == (False, 8)
