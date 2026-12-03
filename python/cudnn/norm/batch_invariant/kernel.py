@@ -3,18 +3,22 @@
 
 """CuTe DSL kernel computing the batch-invariant RMSNorm class under one placement.
 
-Thread ``t`` of a row holds the lanes ``t + i * T`` (``i < K``) of the class and
-loads their granules ``t + i * T + j * L`` (``j < granules per lane``): for a
-fixed ``(i, j)`` the threads of a row read consecutive granules, one access of
-``V`` elements each. Each slot folds its granules with ``fma.rn`` in ascending
-``j`` and element order, reduces its butterfly group with warp shuffles, and the
-group sums are folded in ascending group order through shared memory. Every
-arithmetic step uses an explicit ``.rn`` operation without flush-to-zero, so the
-compiler cannot contract or reassociate it.
+Thread ``t`` of a row holds the lanes ``o + t + i * T`` (``i < K``) of the class and
+loads their granules ``o + t + i * T + j * L`` (``j < granules per lane``), where
+``o`` is 0, or ``c * L / C`` in CTA ``c`` of a cluster of ``C`` CTAs that holds the
+row: for a fixed ``(i, j)`` the threads of a row read consecutive granules, one
+access of ``V`` elements each. Each slot folds its granules with ``fma.rn`` in
+ascending ``j`` and element order, reduces its butterfly group with warp
+shuffles, and the group sums are folded in the class order through shared
+memory. In a cluster, each CTA first pushes its group sums into every CTA of the
+cluster with ``st.async``, completing transaction bytes on the receiver's
+mbarrier, so every CTA folds all of them. Every arithmetic step uses an explicit
+``.rn`` operation without flush-to-zero, so the compiler cannot contract or
+reassociate it.
 
-The CTA walks row groups of ``rows_per_cta`` rows persistently. Every thread
-runs the same number of iterations and takes part in every shuffle and barrier;
-rows past the end load a clamped row and store nothing. A staged placement
+The CTA (or cluster) walks row groups of ``rows_per_cta`` rows persistently. Every
+thread runs the same number of iterations and takes part in every shuffle and
+barrier; rows past the end load a clamped row and store nothing. A staged placement
 copies each thread's granules of the current and the next ``stages - 1`` row
 groups into shared memory with ``cp.async`` and reads back only what it copied
 itself, so the copies need no barrier.
@@ -40,7 +44,7 @@ from cudnn.frost.device import device_context
 
 from ._knobs import Knobs
 from ._schedule import select_schedule
-from ._spec import ELEMENT_BYTES, VECTOR_BYTES, RmsNormClass
+from ._spec import ELEMENT_BYTES, GROUPS_PER_BLOCK, VECTOR_BYTES, RmsNormClass
 
 RN = RoundingMode.NEAREST_EVEN
 _ELEMENT = {"bf16": cutlass.BFloat16, "fp16": cutlass.Float16, "fp32": cutlass.Float32}
@@ -68,10 +72,26 @@ class KernelConfig:
     with_rstd: bool
     stages: int
     x_regs: bool
+    cluster: int
 
     @property
     def cta_threads(self) -> int:
         return self.threads_per_row * self.rows_per_cta
+
+    @property
+    def cta_lanes(self) -> int:
+        """Lanes of one CTA: the CTAs of a cluster hold consecutive blocks of the class's lanes."""
+        return self.lanes // self.cluster
+
+    @property
+    def blocks(self) -> int:
+        """Blocks of ``GROUPS_PER_BLOCK`` group sums in the fold."""
+        return -(-self.groups // GROUPS_PER_BLOCK)
+
+    @property
+    def staged_elements(self) -> int:
+        """Elements of one row a CTA stages, granule ``t + i * T + j * cta_lanes`` of the CTA's lanes at that index."""
+        return self.hidden if self.cluster == 1 else self.granules_per_lane * self.cta_lanes * self.vector
 
     @property
     def ragged(self) -> bool:
@@ -117,6 +137,7 @@ def make_config(cls: RmsNormClass, knobs: Knobs, w_dtype: str, out_dtype: str, w
         with_rstd=with_rstd,
         stages=knobs.stages,
         x_regs=knobs.x_regs,
+        cluster=knobs.cluster,
     )
 
 
@@ -153,7 +174,7 @@ def _load_words(ptr, offset, count: cutlass.Constexpr, out, out_base: cutlass.Co
 
 
 @cute.jit
-def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, x_stride, gi, rows, r_in, t):
+def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, x_stride, gi, rows, r_in, t, lo):
     """Start copying the granules this thread owns of row group ``gi`` into buffer ``buf``, as one commit group.
 
     Every thread commits a group, possibly empty, so ``cp.async.wait_group`` counts alike in all threads.
@@ -161,23 +182,26 @@ def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, x_stride, gi, rows, r_
     """
     R: cutlass.Constexpr = cfg.rows_per_cta
     T: cutlass.Constexpr = cfg.threads_per_row
-    L: cutlass.Constexpr = cfg.lanes
+    CL: cutlass.Constexpr = cfg.cta_lanes
     V: cutlass.Constexpr = cfg.vector
     # cp.async.cg copies 16 bytes only; smaller granules go through L1.
     modifier: cutlass.Constexpr = "cg" if cfg.x_align == VECTOR_BYTES else "ca"
     if gi * R < rows:
         x_base = Int64(cutlass.min(gi * R + r_in, rows - 1)) * x_stride
-        s_base = (buf * R + r_in) * cfg.hidden
+        s_base = (buf * R + r_in) * cfg.staged_elements
         for i in cutlass.range_constexpr(cfg.lanes_per_thread):
             for j in cutlass.range_constexpr(cfg.granules_per_lane):
-                g = t + (i * T + j * L)
+                lg = t + (i * T + j * CL)
+                g = lg
+                if cutlass.const_expr(cfg.cluster > 1):
+                    g = lo + t + (i * T + j * cfg.lanes)
                 if cutlass.const_expr(cfg.ragged and j == cfg.granules_per_lane - 1):
                     # A lane without this granule copies nothing: a thread writes only the granules it reads, so a
                     # single buffer can be refilled while other threads still read their part of it.
                     if g < cfg.granules:
-                        nvvm.cp_async_shared_global(xbuf.iterator + (s_base + g * V), x_ptr + (x_base + Int64(g * V)), cfg.x_align, modifier)
+                        nvvm.cp_async_shared_global(xbuf.iterator + (s_base + lg * V), x_ptr + (x_base + Int64(g * V)), cfg.x_align, modifier)
                 else:
-                    nvvm.cp_async_shared_global(xbuf.iterator + (s_base + g * V), x_ptr + (x_base + Int64(g * V)), cfg.x_align, modifier)
+                    nvvm.cp_async_shared_global(xbuf.iterator + (s_base + lg * V), x_ptr + (x_base + Int64(g * V)), cfg.x_align, modifier)
     cute.arch.cp_async_commit_group()
 
 
@@ -190,30 +214,72 @@ def _fold_granule(cfg: cutlass.Constexpr, x_src, x_base, g, xs, slot: cutlass.Co
 
 
 @cute.jit
-def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps):
+def _group_slot(cfg: cutlass.Constexpr, group):
+    """Where the fold reads the sum of ``group``: block by block, or interleaved by block (``group % 32`` major) so that
+    lane ``b`` folds block ``b`` from consecutive words."""
+    slot = group
+    if cutlass.const_expr(cfg.blocks > 1):
+        slot = (group % GROUPS_PER_BLOCK) * cfg.blocks + group // GROUPS_PER_BLOCK
+    return slot
+
+
+@cute.jit
+def _fold_groups(cfg: cutlass.Constexpr, red, base, lane):
+    """The class fold of the group sums at ``red[base:]`` (laid out by :func:`_group_slot`); every lane gets the total."""
+    total = red[base]
+    if cutlass.const_expr(cfg.blocks == 1):
+        for k in cutlass.range_constexpr(1, cfg.groups):
+            total = cute.math.add(total, red[base + k], rounding=RN)
+    else:
+        # Lane b (mod blocks) folds block b; the block sums are then gathered and folded in block order in every lane.
+        b = lane % cfg.blocks
+        block = red[base + b]
+        for k in cutlass.range_constexpr(1, GROUPS_PER_BLOCK):
+            block = cute.math.add(block, red[base + k * cfg.blocks + b], rounding=RN)
+        total = nvvm.shfl_sync(_FULL, block, 0, 0x1F, nvvm.Shfl.IDX)
+        for k in cutlass.range_constexpr(1, cfg.blocks):
+            total = cute.math.add(total, nvvm.shfl_sync(_FULL, block, k, 0x1F, nvvm.Shfl.IDX), rounding=RN)
+    return total
+
+
+@cute.jit
+def _wait_cluster(mbar, phase):
+    """Wait for ``phase`` of ``mbar``, which the cluster's ``st.async`` complete, with an acquire at cluster scope."""
+    while not nvvm.mbarrier_try_wait_parity(mbar, phase, scope=nvvm.MBarrierScope.CLUSTER, order=nvvm.MemOrder.RELAXED):
+        pass
+    nvvm.fence_sync_restrict(nvvm.MemOrder.ACQUIRE)
+
+
+@cute.jit
+def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb, phase):
     """Reduce and store the row group whose rows this thread's row is read from ``x_src + x_base``; ``rbuf`` picks
-    the group-sum buffer."""
+    the group-sum buffer, whose mbarrier completes ``phase`` in a cluster."""
     T: cutlass.Constexpr = cfg.threads_per_row
     K: cutlass.Constexpr = cfg.lanes_per_thread
     J: cutlass.Constexpr = cfg.granules_per_lane
     V: cutlass.Constexpr = cfg.vector
-    L: cutlass.Constexpr = cfg.lanes
+    CL: cutlass.Constexpr = cfg.cta_lanes
     R: cutlass.Constexpr = cfg.rows_per_cta
     XR: cutlass.Constexpr = cfg.x_regs
     WPG: cutlass.Constexpr = V * ELEMENT_BYTES[cfg.w_dtype] // cfg.w_word
     hidden = Float32(cfg.hidden)
     g = Int32(0)
-    # Lane folds: granules in ascending order, elements in ascending order, fma.rn from +0.
+    # Lane folds: granules in ascending order, elements in ascending order, fma.rn from +0. A staged row is read at the
+    # CTA's local granule index, a row in global memory at the class granule index.
     for i in cutlass.range_constexpr(K):
         acc[i] = Float32(0.0)
         for j in cutlass.range_constexpr(J):
-            g = t + (i * T + j * L)
+            lg = t + (i * T + j * CL)
+            g = lg
+            if cutlass.const_expr(cfg.cluster > 1):
+                g = lo + t + (i * T + j * cfg.lanes)
+            gx = lg if cutlass.const_expr(cfg.stages > 0) else g
             slot: cutlass.Constexpr = (i * J + j) * V if XR else 0
             if cutlass.const_expr(cfg.ragged and j == J - 1):
                 if g < cfg.granules:
-                    _fold_granule(cfg, x_src, x_base, g, xs, slot, acc, i)
+                    _fold_granule(cfg, x_src, x_base, gx, xs, slot, acc, i)
             else:
-                _fold_granule(cfg, x_src, x_base, g, xs, slot, acc, i)
+                _fold_granule(cfg, x_src, x_base, gx, xs, slot, acc, i)
 
     # Butterfly inside each group, offsets ascending. Every lane ends with the group sum.
     for i in cutlass.range_constexpr(K):
@@ -225,7 +291,7 @@ def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, 
         acc[i] = v
 
     total = acc[0]
-    if cutlass.const_expr(cfg.groups > 1):
+    if cutlass.const_expr(cfg.groups > 1 and cfg.cluster == 1):
         # Slot i of the row's warp w holds group w + i * (T // 32).
         base = (rbuf * R + r_in) * cfg.groups
         if lane == 0:
@@ -235,6 +301,23 @@ def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, 
         total = red[base]
         for k in cutlass.range_constexpr(1, cfg.groups):
             total = cute.math.add(total, red[base + k], rounding=RN)
+    if cutlass.const_expr(cfg.cluster > 1):
+        base = rbuf * cfg.groups
+        mbar = mb.iterator + rbuf
+        # Every thread stored its part of the previous row group, made from its reads of the group sums, before this
+        # barrier; a peer refills this buffer only after this CTA's next push, so it finds those reads done.
+        cute.arch.sync_threads()
+        if t == 0:
+            cute.arch.mbarrier_arrive_and_expect_tx(mbar, cfg.groups * 4)
+        # Lane d of each warp pushes the warp's group sums into CTA d's buffer; slot i of warp w holds group
+        # lo / 32 + w + i * (T // 32).
+        if lane < cfg.cluster:
+            for i in cutlass.range_constexpr(K):
+                group = lo // 32 + t // 32 + i * (T // 32)
+                word = cutlass.Vector.from_elements((acc[i],), Float32).bitcast(Int32)[0]
+                cute.arch.store_async_dsmem(red.iterator + (base + _group_slot(cfg, group)), word, mbar, lane)
+        _wait_cluster(mbar, phase)
+        total = _fold_groups(cfg, red, base, lane)
 
     mean = cute.math.div(total, hidden, rounding=RN)
     rstd = cute.math.div(Float32(1.0), cute.math.sqrt(cute.math.add(mean, eps, rounding=RN), rounding=RN), rounding=RN)
@@ -242,21 +325,29 @@ def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, 
     if row < rows:
         if cutlass.const_expr(cfg.with_rstd):
             if t == 0:
-                rstd_out[row] = rstd
+                if cutlass.const_expr(cfg.cluster > 1):
+                    if lo == 0:
+                        rstd_out[row] = rstd
+                else:
+                    rstd_out[row] = rstd
         y_base = Int64(row) * y_stride
         for i in cutlass.range_constexpr(K):
             for j in cutlass.range_constexpr(J):
-                g = t + (i * T + j * L)
+                lg = t + (i * T + j * CL)
+                g = lg
+                if cutlass.const_expr(cfg.cluster > 1):
+                    g = lo + t + (i * T + j * cfg.lanes)
+                gx = lg if cutlass.const_expr(cfg.stages > 0) else g
                 slot: cutlass.Constexpr = (i * J + j) * V if XR else 0
                 wslot: cutlass.Constexpr = (i * J + j) * WPG
                 if cutlass.const_expr(cfg.ragged and j == J - 1):
                     if g < cfg.granules:
                         if cutlass.const_expr(not XR):
-                            _load_floats(x_src, x_base + g * V, V, cfg.in_dtype, xs, 0)
+                            _load_floats(x_src, x_base + gx * V, V, cfg.in_dtype, xs, 0)
                         _store_row_granule(cfg, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
                 else:
                     if cutlass.const_expr(not XR):
-                        _load_floats(x_src, x_base + g * V, V, cfg.in_dtype, xs, 0)
+                        _load_floats(x_src, x_base + gx * V, V, cfg.in_dtype, xs, 0)
                     _store_row_granule(cfg, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
 
 
@@ -279,6 +370,7 @@ def _rmsnorm_kernel(
     V: cutlass.Constexpr = cfg.vector
     L: cutlass.Constexpr = cfg.lanes
     R: cutlass.Constexpr = cfg.rows_per_cta
+    C: cutlass.Constexpr = cfg.cluster
     S: cutlass.Constexpr = K * J * V
 
     tid, _, _ = cute.arch.thread_idx()
@@ -304,7 +396,25 @@ def _rmsnorm_kernel(
     xbuf = None
     if cutlass.const_expr(STG > 0):
         # STG row-group buffers: the next STG - 1 row groups stream in while this one is reduced and stored.
-        xbuf = smem.allocate_tensor(in_word, cute.make_layout(STG * R * cfg.hidden), byte_alignment=16)
+        xbuf = smem.allocate_tensor(in_word, cute.make_layout(STG * R * cfg.staged_elements), byte_alignment=16)
+
+    # A cluster of C CTAs holds one row: CTA c takes the class lanes from lo = c * L / C and walks the row groups of its
+    # cluster. Both group-sum buffers get an mbarrier that the peers' pushes complete; every peer's mbarriers are
+    # initialised before any CTA of the cluster pushes.
+    lo = 0
+    gi = bid
+    mb = None
+    if cutlass.const_expr(C > 1):
+        lo = nvvm.cluster_ctarank() * cfg.cta_lanes
+        gi = bid // C
+        mb = smem.allocate_tensor(Int64, cute.make_layout(2), byte_alignment=8)
+        if tid == 0:
+            cute.arch.mbarrier_init(mb.iterator, 1)
+            cute.arch.mbarrier_init(mb.iterator + 1, 1)
+        cute.arch.mbarrier_init_fence()
+        cute.arch.sync_threads()
+        cute.arch.cluster_arrive_relaxed(aligned=True)
+        cute.arch.cluster_wait()
 
     # With x_regs the row's widened values stay in registers between the two passes; otherwise the store pass
     # reads each granule back from the staged buffer, which keeps the row out of the register file.
@@ -319,38 +429,47 @@ def _rmsnorm_kernel(
     for i in cutlass.range_constexpr(K):
         for j in cutlass.range_constexpr(J):
             g = t + (i * T + j * L)
+            if cutlass.const_expr(C > 1):
+                g = lo + g
             if cutlass.const_expr(cfg.ragged and j == J - 1):
                 g = cutlass.min(g, cfg.granules - 1)  # a lane without this granule stores nothing for it
             _load_words(w_words, Int64(g * WPG), WPG, ww, (i * J + j) * WPG)
     x_stride = cute.assume(x_ld, divby=V)
     y_stride = cute.assume(y_ld, divby=V)
 
-    _walk_row_groups(cfg, x_ptr, x_stride, xbuf, bid, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps)
+    _walk_row_groups(cfg, x_ptr, x_stride, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb)
+    if cutlass.const_expr(C > 1):
+        # No CTA exits while a peer's push into it may still be in flight.
+        cute.arch.cluster_arrive_relaxed(aligned=True)
+        cute.arch.cluster_wait()
 
 
 _rmsnorm_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
-def _walk_row_groups(cfg: cutlass.Constexpr, x_ptr, x_stride, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps):
-    """The CTA's row groups ``gi, gi + grid, ...``, each staged ``stages - 1`` groups ahead."""
+def _walk_row_groups(cfg: cutlass.Constexpr, x_ptr, x_stride, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb):
+    """The CTA's (or cluster's) row groups ``gi, gi + grid, ...``, each staged ``stages - 1`` groups ahead."""
     R: cutlass.Constexpr = cfg.rows_per_cta
     STG: cutlass.Constexpr = cfg.stages
     it = Int32(0)  # row groups this CTA has finished
     if cutlass.const_expr(STG > 0):
         for s in cutlass.range_constexpr(STG - 1):
-            _stage_rows(cfg, xbuf, Int32(s), x_ptr, x_stride, gi + s * grid, rows, r_in, t)
+            _stage_rows(cfg, xbuf, Int32(s), x_ptr, x_stride, gi + s * grid, rows, r_in, t, lo)
     while gi * R < rows:
         row = gi * R + r_in
         x_base = Int64(cutlass.min(row, rows - 1)) * x_stride
         x_src = x_ptr
         if cutlass.const_expr(STG > 0):
             # The buffer refilled here was read by this thread one iteration ago.
-            _stage_rows(cfg, xbuf, (it + (STG - 1)) % STG, x_ptr, x_stride, gi + (STG - 1) * grid, rows, r_in, t)
+            _stage_rows(cfg, xbuf, (it + (STG - 1)) % STG, x_ptr, x_stride, gi + (STG - 1) * grid, rows, r_in, t, lo)
             cute.arch.cp_async_wait_group(STG - 1)  # this thread's copies of the current row group have landed
             x_src = xbuf.iterator
-            x_base = ((it % STG) * R + r_in) * cfg.hidden
-        _row_group(cfg, x_src, x_base, row, rows, it % 2, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps)
+            x_base = ((it % STG) * R + r_in) * cfg.staged_elements
+        phase = 0
+        if cutlass.const_expr(cfg.cluster > 1):
+            phase = (it // 2) % 2  # each buffer's mbarrier completes every second row group
+        _row_group(cfg, x_src, x_base, row, rows, it % 2, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb, phase)
         gi = gi + grid
         it = it + 1
 
@@ -397,7 +516,12 @@ def _launch(
     grid: Int32,
     stream: cuda.CUstream,
 ):
-    _rmsnorm_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, x_ld, y_ld, eps, grid).launch(grid=(grid, 1, 1), block=(cfg.cta_threads, 1, 1), stream=stream)
+    kernel = _rmsnorm_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, x_ld, y_ld, eps, grid)
+    if cutlass.const_expr(cfg.cluster > 1):
+        # ``grid`` counts clusters.
+        kernel.launch(grid=(grid * cfg.cluster, 1, 1), block=(cfg.cta_threads, 1, 1), cluster=(cfg.cluster, 1, 1), stream=stream)
+    else:
+        kernel.launch(grid=(grid, 1, 1), block=(cfg.cta_threads, 1, 1), stream=stream)
 
 
 @dataclass(frozen=True)

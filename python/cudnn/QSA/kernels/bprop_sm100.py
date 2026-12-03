@@ -1796,7 +1796,7 @@ def _prep_host(
 # positions in the packed buffer. A sequence's first nd queries run on the dense key-tile kernel, the rest on the
 # query-major / key-major pair. seq_start gives every token its sequence, sparse_queries lists the sparse
 # queries of all sequences in order, seq_sparse_base[d] is the first entry of sequence d and sparse_count their total.
-SCAN_T = 1024  # the largest CTA, so one CTA scans a whole range's keys or all sequences with a serial per-thread prefix
+SCAN_T = 1024  # the largest CTA, so one CTA scans all sequences with a serial per-thread prefix
 
 
 @cute.jit
@@ -2086,11 +2086,19 @@ def _seq_fill_host(
 
 @cute.kernel
 def qsa_bwd_window_kernel(
-    total_count: cute.Tensor, window_count: cute.Tensor, key_counts: cute.Tensor, key_query_bits: cute.Tensor, offset: I32, capacity: I32
+    total_count: cute.Tensor,
+    window_count: cute.Tensor,
+    key_counts: cute.Tensor,
+    key_query_bits: cute.Tensor,
+    scan_state: cute.Tensor,
+    offset: I32,
+    capacity: I32,
 ):
     # The window's query count is rebuilt on the device for every call and replay, and the key counts of the inverted
     # index start from zero. So do the query bits, which only the keys the previous window counted hold.
     tid = cute.arch.block_idx()[0] * 256 + cute.arch.thread_idx()[0]
+    if tid < cute.size(scan_state):
+        scan_state[tid] = I32(0)
     if tid < cute.size(key_counts):
         if (offset == 0) | (key_counts[tid] != 0):
             row = key_query_bits.iterator.raw_ptr() + tid * QB
@@ -2116,11 +2124,12 @@ def _window_host(
     window_count: cute.Tensor,
     key_counts: cute.Tensor,
     key_query_bits: cute.Tensor,
+    scan_state: cute.Tensor,
     offset: I32,
     capacity: I32,
     stream: cuda_driver.CUstream,
 ):
-    qsa_bwd_window_kernel(total_count, window_count, key_counts, key_query_bits, offset, capacity).launch(
+    qsa_bwd_window_kernel(total_count, window_count, key_counts, key_query_bits, scan_state, offset, capacity).launch(
         grid=(cute.ceil_div(cute.size(key_counts), 256), 1, 1), block=(256, 1, 1), stream=stream
     )
 
@@ -2282,88 +2291,197 @@ def _part_host(
     ).launch(grid=((nsq_cap + 7) // 8, 1, 1), block=(256, 1, 1), stream=stream)
 
 
+INDEX_TILE_KEYS = 256
+INDEX_THREADS = 512  # the first INDEX_TILE_KEYS threads scan a key each, all of them build group bases
+INDEX_GROUP_ITEMS = INDEX_TILE_KEYS * 2 // (INDEX_THREADS // 16)  # per half warp, sized for two ranges
+KEY_GROUPS = QB // 4  # 16-byte groups of a key's query bits
+SCAN_TILE_W = 8  # int32 words of a tile's look-back state: flag, the tile's three sums, their inclusive prefixes
+
+
+@cute.jit
+def _zero_scan_slots(sp, tidx):
+    # _cta_scan2 uses slots 0-63 and _cta_scan 64-95. Each sums all 32 warp slots, but this CTA has only 16 warps, so
+    # all 96 start at zero.
+    if tidx < 96:
+        (sp + tidx).store(I32(0))
+    prims.barrier_cta_sync(0)
+
+
+LOOK_BACK_TILES_PER_LANE = 4
+
+
+@cute.jit
+def _look_back(p_tiles, t, lane):
+    # Decoupled look-back, nearest tiles first. The flags are polled relaxed, then one acquire fence orders the reads of
+    # the published sums.
+    b0 = I32(0)
+    b1 = I32(0)
+    bl = I32(0)
+    hi = t
+    while hi > 0:
+        us = []
+        first = []
+        for k in cutlass.range_constexpr(LOOK_BACK_TILES_PER_LANE):
+            u = hi - 1 - (k * 32 + lane)
+            f = I32(2)
+            if u >= 0:
+                f = prims.load_ext(p_tiles + u * SCAN_TILE_W, order=prims.MemOrder.RELAXED, scope=prims.MemScope.GPU)
+            us.append(u)
+            first.append(f)
+        fs = []
+        for k in cutlass.range_constexpr(LOOK_BACK_TILES_PER_LANE):
+            f = first[k]
+            while f == 0:
+                f = prims.load_ext(p_tiles + us[k] * SCAN_TILE_W, order=prims.MemOrder.RELAXED, scope=prims.MemScope.GPU)
+            fs.append(f)
+        prims.fence_acq_rel(prims.MemScope.GPU)
+        x0 = I32(0)
+        x1 = I32(0)
+        xl = I32(0)
+        found = I32(0)
+        for k in cutlass.range_constexpr(LOOK_BACK_TILES_PER_LANE):
+            bal = prims.vote_sync(0xFFFFFFFF, fs[k] == 2, prims.VoteSync.BALLOT)
+            stop = cute.arch.popc((bal & -bal) - 1)
+            if (found == 0) & (lane <= stop) & (us[k] >= 0):
+                q = p_tiles + us[k] * SCAN_TILE_W
+                if fs[k] == 2:
+                    q = q + 4
+                v = q.load(count=4, alignment=16)
+                x0 = x0 + v[1]
+                x1 = x1 + v[2]
+                xl = xl + v[3]
+            if bal != 0:
+                found = I32(1)
+        b0 = b0 + cute.arch.warp_reduction_sum(x0)
+        b1 = b1 + cute.arch.warp_reduction_sum(x1)
+        bl = bl + cute.arch.warp_reduction_sum(xl)
+        hi = hi - 32 * LOOK_BACK_TILES_PER_LANE
+        if found != 0:
+            hi = I32(0)
+    return b0, b1, bl
+
+
 @cute.kernel
 def qsa_bwd_index_scan_kernel(
     g_window_count: cute.Tensor,
     g_key_pair_counts: cute.Tensor,
+    g_scan_state: cute.Tensor,
     g_key_slot_offsets: cute.Tensor,
+    g_key_group_base: cute.Tensor,
+    g_key_query_bits: cute.Tensor,
     g_active_keys: cute.Tensor,
     g_active_count: cute.Tensor,
     KR: I32,
     NR: I32,
     nctas: I32,
 ):
-    # one CTA per range over tiles of 8 * SCAN_T keys, a thread holding 8 consecutive keys (two 16-byte vectors, so
-    # a warp's loads coalesce): slot offsets = the range's slot base + exclusive scan of its key counts. Range 0's CTA
-    # also compacts the tokens holding a record in either range into the key-major kernel's item list, padded with
-    # the never-selected token KR - 1 to a multiple of that kernel's grid (active_count[0], and [1] with two ranges).
+    # One pass, a CTA per tile of keys in ticket order, the tile's base from a decoupled look-back. The last tile pads
+    # the key-major item list with the never-selected token KR - 1 to a multiple of that kernel's grid.
     tidx, _, _ = cute.arch.thread_idx()
-    r, _, _ = cute.arch.block_idx()
-    sm = cutlass.Array(I32, 64, space=cutlass.AddressSpace.smem, alignment=16)
+    bid, _, _ = cute.arch.block_idx()
+    nt, _, _ = cute.arch.grid_dim()
+    lane = tidx % 32
+    # 96 warp slots of the two scans, then the ticket and the three look-back bases
+    sm = cutlass.Array(I32, 100, space=cutlass.AddressSpace.smem, alignment=16)
     sp = sm.data_ptr()
-    p_key_pair_counts = g_key_pair_counts.iterator.raw_ptr()
-    p_key_slot_offsets = g_key_slot_offsets.iterator.raw_ptr()
-    p_active = g_active_keys.iterator.raw_ptr()
-    zero4 = cutlass.Vector.from_elements([I32(0)] * 4, I32)
-    kb = r * KR
-    ko = (NR - 1 - r) * KR  # the other range, or this one again when it is alone
-    pos = I32(0)
-    if g_window_count.iterator.raw_ptr().load() > 0:
-        acc = r * RANGE_PAIRS
-        for t0 in cutlass.range(0, KR, 8 * SCAN_T, unroll=1):
-            e = t0 + 8 * tidx
-            inr = e < KR
-            ca = zero4
-            cb = zero4
-            ua = zero4
-            ub = zero4
-            if inr:
-                ca = (p_key_pair_counts + (kb + e)).load(count=4, alignment=16)
-                cb = (p_key_pair_counts + (kb + e + 4)).load(count=4, alignment=16)
-                ua = (p_key_pair_counts + (ko + e)).load(count=4, alignment=16)
-                ub = (p_key_pair_counts + (ko + e + 4)).load(count=4, alignment=16)
-            s = ca[0] + ca[1] + ca[2] + ca[3] + cb[0] + cb[1] + cb[2] + cb[3]
-            live = I32(0)
-            for u in cutlass.range_constexpr(4):
-                if (ca[u] | ua[u]) > 0:
-                    live = live + 1
-                if (cb[u] | ub[u]) > 0:
-                    live = live + 1
-            off, tot_s, lpos, tot_l = _cta_scan2(sp, tidx, s, live)
-            if inr:
-                a = acc + off
-                p = pos + lpos
-                offs = []
-                for u in cutlass.range_constexpr(4):
-                    offs.append(a)
-                    a = a + ca[u]
-                    if (ca[u] | ua[u]) > 0:
-                        if r == 0:
-                            (p_active + p).store(e + u)
-                        p = p + 1
-                (p_key_slot_offsets + (kb + e)).store(cutlass.Vector.from_elements(offs, I32), alignment=16)
-                offs = []
-                for u in cutlass.range_constexpr(4):
-                    offs.append(a)
-                    a = a + cb[u]
-                    if (cb[u] | ub[u]) > 0:
-                        if r == 0:
-                            (p_active + p).store(e + 4 + u)
-                        p = p + 1
-                (p_key_slot_offsets + (kb + e + 4)).store(cutlass.Vector.from_elements(offs, I32), alignment=16)
-            acc = acc + tot_s
-            pos = pos + tot_l
-    if r == 0:
-        padded = (pos + nctas - 1) // nctas * nctas
-        if tidx < padded - pos:
-            (p_active + (pos + tidx)).store(KR - 1)
+    if g_window_count.iterator.raw_ptr().load() == 0:
+        if (bid == 0) & (tidx == 0):
+            g_active_count.iterator.raw_ptr().store(I32(0))
+            (g_active_count.iterator.raw_ptr() + 1).store(I32(0))
+    else:
+        p_state = g_scan_state.iterator.raw_ptr()
+        p_tiles = p_state + SCAN_TILE_W
         if tidx == 0:
-            p_count = g_active_count.iterator.raw_ptr()
-            p_count.store(padded)
-            second = I32(0)
+            # a ticket, unlike the block index, is only drawn by a running CTA, so the tiles a CTA waits on are
+            # resident
+            (sp + 96).store(prims.atomicrmw("add", p_state, I32(1), mem_order=prims.MemOrder.RELAXED, syncscope=prims.MemScope.GPU))
+        _zero_scan_slots(sp, tidx)
+        t = (sp + 96).load()
+        p_counts = g_key_pair_counts.iterator.raw_ptr()
+        p_key_slot_offsets = g_key_slot_offsets.iterator.raw_ptr()
+        p_active = g_active_keys.iterator.raw_ptr()
+        tok = t * INDEX_TILE_KEYS + tidx
+        c0 = I32(0)
+        c1 = I32(0)
+        if (tok < KR) & (tidx < INDEX_TILE_KEYS):
+            c0 = (p_counts + tok).load()
             if NR == 2:
-                second = padded
-            (p_count + 1).store(second)
+                c1 = (p_counts + (KR + tok)).load()
+        live = I32(0)
+        if (c0 | c1) > 0:
+            live = I32(1)
+        o0, a0, o1, a1 = _cta_scan2(sp, tidx, c0, c1)
+        lpos, al = _cta_scan(sp + 64, tidx, live)
+        p_tile = p_tiles + t * SCAN_TILE_W
+        if tidx == 0:
+            (p_tile + 1).store(a0)
+            (p_tile + 2).store(a1)
+            (p_tile + 3).store(al)
+            _publish(p_tile, I32(1))
+        # key_group_base: a counted key's slot of its first query in each group of 128 query bits. The in-group
+        # prefixes are computed before the look-back so the two overlap.
+        g = lane % 16
+        hw = tidx // 16
+        p_bits = g_key_query_bits.iterator.raw_ptr()
+        keys = []
+        rels = []
+        for j in cutlass.range_constexpr(INDEX_GROUP_ITEMS):
+            i = hw + j * (INDEX_THREADS // 16)
+            k_tok = t * INDEX_TILE_KEYS + i % INDEX_TILE_KEYS
+            key = (i // INDEX_TILE_KEYS) * KR + k_tok
+            cnt = I32(0)
+            if (i < INDEX_TILE_KEYS * NR) & (k_tok < KR):
+                cnt = (p_counts + key).load()
+            bits_set = I32(0)
+            if cnt > 0:
+                bits = (p_bits + (key * QB + g * 4)).load(count=4, alignment=16)
+                bits_set = cute.arch.popc(bits[0]) + cute.arch.popc(bits[1]) + cute.arch.popc(bits[2]) + cute.arch.popc(bits[3])
+            incl = bits_set
+            for offset in (1, 2, 4, 8):
+                prior = cute.arch.shuffle_sync_up(incl, offset)
+                if g >= offset:
+                    incl = incl + prior
+            rel = I32(-1)
+            if cnt > 0:
+                rel = incl - bits_set
+            keys.append(key)
+            rels.append(rel)
+        if tidx < 32:
+            b0, b1, bl = _look_back(p_tiles, t, lane)
+            if tidx == 0:
+                (p_tile + 4).store(cutlass.Vector.from_elements([I32(0), b0 + a0, b1 + a1, bl + al], I32), alignment=16)
+                _publish(p_tile, I32(2))
+                (sp + 97).store(b0)
+                (sp + 98).store(b1)
+                (sp + 99).store(bl)
+        prims.barrier_cta_sync(0)
+        b0 = (sp + 97).load()
+        b1 = (sp + 98).load()
+        bl = (sp + 99).load()
+        if (tok < KR) & (tidx < INDEX_TILE_KEYS):
+            (p_key_slot_offsets + tok).store(b0 + o0)
+            if NR == 2:
+                (p_key_slot_offsets + (KR + tok)).store(RANGE_PAIRS + b1 + o1)
+            if live > 0:
+                (p_active + (bl + lpos)).store(tok)
+        # the offsets above are visible to the whole CTA
+        prims.barrier_cta_sync(0)
+        p_group = g_key_group_base.iterator.raw_ptr()
+        for j in cutlass.range_constexpr(INDEX_GROUP_ITEMS):
+            if rels[j] >= 0:
+                (p_group + (keys[j] * KEY_GROUPS + g)).store((p_key_slot_offsets + keys[j]).load() + rels[j])
+        if t == nt - 1:
+            pos = bl + al
+            padded = (pos + nctas - 1) // nctas * nctas
+            for i in cutlass.range(tidx, padded - pos, INDEX_THREADS, unroll=1):
+                (p_active + (pos + i)).store(KR - 1)
+            if tidx == 0:
+                p_count = g_active_count.iterator.raw_ptr()
+                p_count.store(padded)
+                second = I32(0)
+                if NR == 2:
+                    second = padded
+                (p_count + 1).store(second)
 
 
 qsa_bwd_index_scan_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -2373,7 +2491,10 @@ qsa_bwd_index_scan_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 def _scan_host(
     window_count: cute.Tensor,
     key_pair_counts: cute.Tensor,
+    scan_state: cute.Tensor,
     key_slot_offsets: cute.Tensor,
+    key_group_base: cute.Tensor,
+    key_query_bits: cute.Tensor,
     active_keys: cute.Tensor,
     active_count: cute.Tensor,
     KR: I32,
@@ -2381,9 +2502,9 @@ def _scan_host(
     nctas: I32,
     stream: cuda_driver.CUstream,
 ):
-    qsa_bwd_index_scan_kernel(window_count, key_pair_counts, key_slot_offsets, active_keys, active_count, KR, NR, nctas).launch(
-        grid=(NR, 1, 1), block=(SCAN_T, 1, 1), stream=stream
-    )
+    qsa_bwd_index_scan_kernel(
+        window_count, key_pair_counts, scan_state, key_slot_offsets, key_group_base, key_query_bits, active_keys, active_count, KR, NR, nctas
+    ).launch(grid=((KR + INDEX_TILE_KEYS - 1) // INDEX_TILE_KEYS, 1, 1), block=(INDEX_THREADS, 1, 1), stream=stream)
 
 
 @cute.kernel
@@ -2392,7 +2513,7 @@ def qsa_bwd_index_fill_kernel(
     g_sparse_count: cute.Tensor,
     g_sparse_blocks: cute.Tensor,
     g_sparse_pass_offsets: cute.Tensor,
-    g_key_slot_offsets: cute.Tensor,
+    g_key_group_base: cute.Tensor,
     g_key_query_bits: cute.Tensor,
     g_sparse_block_slots: cute.Tensor,
     g_slot_queries: cute.Tensor,
@@ -2407,7 +2528,7 @@ def qsa_bwd_index_fill_kernel(
     j = bid * 8 + tidx // 32
     p_sparse_blocks = g_sparse_blocks.iterator.raw_ptr()
     p_sparse_pass_offsets = g_sparse_pass_offsets.iterator.raw_ptr()
-    p_key_slot_offsets = g_key_slot_offsets.iterator.raw_ptr()
+    p_key_group_base = g_key_group_base.iterator.raw_ptr()
     p_key_query_bits = g_key_query_bits.iterator.raw_ptr()
     p_sparse_block_slots = g_sparse_block_slots.iterator.raw_ptr()
     p_slot_queries = g_slot_queries.iterator.raw_ptr()
@@ -2419,18 +2540,17 @@ def qsa_bwd_index_fill_kernel(
         tot = (p_sparse_pass_offsets + (j * POS + NP)).load()
         for L in cutlass.range(lane, tot, 32, unroll=1):
             key = kb + (p_sparse_blocks + (j * PART_W + L)).load()
-            row = p_key_query_bits + key * QB
-            pos = (p_key_slot_offsets + key).load()
-            for w4 in cutlass.range(0, jw // 4 + 1, unroll=1):
-                bits = (row + w4 * 4).load(count=4, alignment=16)
-                for e in cutlass.range_constexpr(4):
-                    word = w4 * 4 + e
-                    mask = I32(-1)
-                    if word == jw:
-                        mask = below
-                    if word > jw:
-                        mask = I32(0)
-                    pos = pos + cute.arch.popc(bits[e] & mask)
+            w4 = jw // 4
+            pos = (p_key_group_base + (key * KEY_GROUPS + w4)).load()
+            bits = (p_key_query_bits + (key * QB + w4 * 4)).load(count=4, alignment=16)
+            for e in cutlass.range_constexpr(4):
+                word = w4 * 4 + e
+                mask = I32(-1)
+                if word == jw:
+                    mask = below
+                if word > jw:
+                    mask = I32(0)
+                pos = pos + cute.arch.popc(bits[e] & mask)
             (p_sparse_block_slots + (j * PART_W + L)).store(pos)
             (p_slot_queries + pos).store(qi)
 
@@ -2444,7 +2564,7 @@ def _fill_host(
     sparse_count: cute.Tensor,
     sparse_blocks: cute.Tensor,
     sparse_pass_offsets: cute.Tensor,
-    key_slot_offsets: cute.Tensor,
+    key_group_base: cute.Tensor,
     key_query_bits: cute.Tensor,
     sparse_block_slots: cute.Tensor,
     slot_queries: cute.Tensor,
@@ -2454,7 +2574,7 @@ def _fill_host(
     stream: cuda_driver.CUstream,
 ):
     qsa_bwd_index_fill_kernel(
-        sparse_queries, sparse_count, sparse_blocks, sparse_pass_offsets, key_slot_offsets, key_query_bits, sparse_block_slots, slot_queries, NP, KR
+        sparse_queries, sparse_count, sparse_blocks, sparse_pass_offsets, key_group_base, key_query_bits, sparse_block_slots, slot_queries, NP, KR
     ).launch(grid=((nsq_cap + 7) // 8, 1, 1), block=(256, 1, 1), stream=stream)
 
 

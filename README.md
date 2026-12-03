@@ -15,6 +15,8 @@ It provides a **header-only C++ API** and a **Python interface** (with native Py
 
 ## 🚀 Latest news:
 
+Joshua Park et al. describe the Blackwell kernels in [cuDNN Linear Attention: Optimized Mamba-2, GDN, GDP, KDA, and GDN-2 Kernels for NVIDIA GPUs](https://arxiv.org/abs/2611.36424) (2026).
+
 We will begin open-sourcing kernels based on customer needs, with the goal to educate developers and enable them to customize as needed.
 
 We are now shipping **OSS kernels**, allowing you to inspect, modify, and contribute to the core logic. Check out our latest implementations:

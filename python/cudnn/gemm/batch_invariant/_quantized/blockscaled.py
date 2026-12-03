@@ -21,6 +21,7 @@ from cutlass import Float32, Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as nvvm
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.tensor_utils import LayoutEnum
 from cutlass.utils.blackwell_helpers import get_smem_store_op, get_tmem_load_op
@@ -1035,7 +1036,10 @@ def blockscaled_cluster_epilogue_loop(
                 if warp_idx == EPILOGUE_WARPS[0]:
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(mbar, (C - 1) * slot_elems * 4)
-                cute.arch.mbarrier_wait(mbar, 0)
+                # Acquire the peer CTAs' st.async writes before reading their mailbox slots.
+                while not nvvm.mbarrier_try_wait_parity(mbar, Int32(0), scope=nvvm.MBarrierScope.CLUSTER, order=nvvm.MemOrder.RELAXED):
+                    pass
+                nvvm.fence_sync_restrict(nvvm.MemOrder.ACQUIRE)
                 # the chunk fold, in chunk order from +0 (the fixup's fold): P_c from the mailbox slot of rank c, own
                 # registers at c = rank
                 for i in cutlass.range_constexpr(vpt):

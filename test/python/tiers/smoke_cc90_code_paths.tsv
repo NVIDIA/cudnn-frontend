@@ -29,6 +29,8 @@ sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_partial_pack_replay[12-128]	
 sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_graph_reference_replay_and_batch_invariance[dtype0-1]	f16 three_wg | paged MLA 576/512 FP16 packed bottom-right unsplit
 sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_graph_reference_replay_and_batch_invariance[dtype1-3]	f16 three_wg | paged MLA 576/512 BF16 packed bottom-right split
 sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_probability_ring_refill	f16 three_wg | paged MLA two-slot P ring refill
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_head_groups_pages_and_dense_kv[paged]	f16 three_wg | MLA 576/512 BF16 G12 partial pack, page 32, split
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_head_groups_pages_and_dense_kv[dense]	f16 three_wg | MLA 576/512 BF16 dense K/V, default plan
 sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[8-dims0-none-False-1-67-0-4-fp16]	f16 three_wg | paged 128/128
 sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[16-dims1-br_swa-True-3-5-1-4-bf16]	f16 three_wg | paged packed split BR-SWA
 sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[32-dims2-band-False-1-65-2-4-fp16]	f16 three_wg | paged band 256/256
