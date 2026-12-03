@@ -323,6 +323,12 @@ elif operation == "wgrad":
         mma_tiler_mn=(128, 128),
         cluster_shape_mn=(1, 1),
     )
+elif operation == "dglu_signal":
+    # The BF16 dGLU's input signal through the wrapper, every M tile ready (the wrapper builds the kernel).
+    from gemm.cutedsl import _streaming_signal_blockscaled as bs
+
+    p = bs.make_problem("dglu_bf16", [700, 0, 256, 1])
+    bs.Gemm("dglu_bf16", 4, **bs.variant_options("dglu_bf16", p, "signal"))(p)
 else:
     glu = operation == "glu_signal"
     p = ss.make_problem([700, 0, 256, 1], 1024 if glu else 512, 512)
@@ -340,13 +346,14 @@ ROLE_BARRIERS = {
     # The streaming signal scheduler's batch opener adds barrier 9 on the scheduler warp.
     "gemm_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     "glu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
+    "dglu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
 }
 
 
 @pytest.mark.parametrize(
     "operation, glu_layout",
     [("glu", "interleaved_32"), ("glu", "gate_then_up"), ("dglu", "interleaved_32"), ("dglu", "gate_then_up")]
-    + [(operation, "interleaved_32") for operation in ("gemm", "wgrad", "gemm_signal", "glu_signal")],
+    + [(operation, "interleaved_32") for operation in ("gemm", "wgrad", "gemm_signal", "glu_signal", "dglu_signal")],
 )
 def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path):
     """A named barrier reached from a warp-role branch is the unaligned ``barrier.sync``; the aligned ``bar.sync``
@@ -358,6 +365,10 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path)
     import subprocess
     import sys
 
+    if operation == "dglu_signal":
+        from gemm.cutedsl._streaming_signal_blockscaled import require_kind
+
+        require_kind("dglu_bf16")
     env = dict(
         os.environ,
         CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",

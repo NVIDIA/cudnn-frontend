@@ -22,7 +22,8 @@ from __future__ import annotations
 from .moe_blockscaled_grouped_gemm_dglu_dbias import BlockScaledMoEGroupedGemmDgluDbiasKernel
 from ..moe_utils import MoEWeightMode
 from ..glu_layout import GLU_LAYOUTS, validate_glu_layout
-from ..backend_utils import kernel_stream, rubin_single_group_offsets_kwarg
+from ..backend_utils import kernel_stream, reject_streaming_options, rubin_single_group_offsets_kwarg, streaming_kernel_options, streaming_needs_static_shapes
+from ..moe_kernel_helpers import check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..canonical import (
     b_nkl,
     canonical_b_fake,
@@ -102,6 +103,10 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         api.execute(...)
     """
 
+    #: Bytes of the caller's streaming signal workspace with ``streaming_signal_capacity``; None without it (also for
+    #: instances that skip ``__init__``).
+    streaming_workspace_bytes: Optional[int] = None
+
     supports_glu_layouts = GLU_LAYOUTS
     # The optional h output's descriptors (set by __init__ when requested).
     h_desc = None
@@ -156,8 +161,17 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         glu_layout: str = "interleaved_32",
         sample_h: Optional[torch.Tensor] = None,
         sample_sfh_col: Optional[torch.Tensor] = None,
+        streaming_signal_capacity: Optional[int] = None,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
+        compact_sfa_sf_warp: bool = False,
     ):
         """Initialize the GroupedGemmDgluSm100 API.
+
+        ``streaming_signal_capacity``, ``use_pdl``, ``launch_pdl_dependents_at_entry`` and ``compact_sfa_sf_warp`` are the
+        SM100 streaming input options (dense weights, ``use_dynamic_sched``); see
+        docs/operations/moe/streaming_signal_contract.md (sections 4a and 4c). With ``streaming_signal_capacity`` the
+        ``execute`` workspace is the caller's signal workspace, which the caller resets before every call.
 
         :param sample_a: Sample A tensor (valid_m, k, 1)
         :param sample_c: Sample C tensor -- forward activations (valid_m, n, 1)
@@ -361,6 +375,19 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         self._interpret_uint8_as_fp4x2 = True
         self._has_dbias = self.dbias_desc is not None
         self._kernel = _get_rubin_kernel() if self._is_rubin_kernel else BlockScaledMoEGroupedGemmDgluDbiasKernel
+        self.streaming_options = streaming_kernel_options(
+            streaming_signal_capacity=streaming_signal_capacity,
+            use_pdl=use_pdl,
+            launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+            compact_sfa_sf_warp=compact_sfa_sf_warp,
+        )
+        if self._is_rubin_kernel:
+            reject_streaming_options(self.streaming_options, "on Rubin (SM107)")
+        self.streaming_workspace_bytes = (
+            None
+            if streaming_signal_capacity is None
+            else streaming_signal_workspace_offsets(streaming_signal_capacity=streaming_signal_capacity, num_experts=self.expert_cnt)["total_bytes"]
+        )
 
         self.num_cluster_overlap_margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
         self._logger.debug(f"setting num_cluster_overlap_margin: {self.num_cluster_overlap_margin}")
@@ -385,6 +412,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
                 use_dynamic_sched=self.use_dynamic_sched,
                 **({"situ_beta1": self.situ_beta1, "glu_layout": self.glu_layout} if not self._is_rubin_kernel else {}),
                 **({"deterministic": True} if self._deterministic else {}),
+                **self.streaming_options,
                 **rubin_single_group_offsets_kwarg(self._is_rubin_kernel, self.use_single_group_runtime_offsets),
                 # Only the Rubin kernel accepts sf_fp8_dtype_override, and check_support
                 # rejects "e5m3" unless _is_rubin_kernel -- the same flag that selected
@@ -398,7 +426,12 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         """Caller-provided scratch (TMA descriptor slots + scheduler counter) ``execute()`` carves (recipe R2)."""
         self._ensure_support_checked()
         if not hasattr(self, "_scratch_nbytes"):
-            self._scratch_nbytes = max(align_up(self._kernel_instance().get_workspace_bytes(), 128), 128)
+            # With streaming_signal_capacity the workspace is the caller's signal workspace, exactly the kernel's bytes.
+            self._scratch_nbytes = (
+                self.streaming_workspace_bytes
+                if self.streaming_workspace_bytes is not None
+                else max(align_up(self._kernel_instance().get_workspace_bytes(), 128), 128)
+            )
         return self._scratch_nbytes
 
     @staticmethod
@@ -932,7 +965,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
 
     def _compile_dense(self, gemm_dglu, max_active_clusters, fake_stream) -> None:
         """Compile for dense (contiguous) weight mode."""
-        use_full_dynamic = os.environ.get("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0"
+        # The streaming options check N or K at build time (signal capacity, compact SFA rows).
+        use_full_dynamic = os.environ.get("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0" and not streaming_needs_static_shapes(self.streaming_options)
 
         fake_workspace_ptr = self._fake_workspace_ptr()
 
@@ -1560,6 +1594,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
                 dbias_tensor is None,
                 "dbias_tensor is required when GroupedGemmDgluSm100 is configured with sample_dbias",
             )
+        if self.streaming_workspace_bytes is not None:
+            check_streaming_signal_workspace(workspace, self.streaming_workspace_bytes, a_tensor, "streaming_signal_capacity")
         nbytes = self.scratch_workspace_bytes()
         ws_view = Workspace(workspace, nbytes, type(self).__name__, device=self.a_desc.device.index).take(nbytes, "uint8")
         validate_workspace_aliases(

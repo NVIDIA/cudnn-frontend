@@ -1813,7 +1813,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_determinism.py` | `grouped_gemm_glu_hadamard_quant_wrapper_sm100` | C, D, columnwise RHT data and GEMM-blocked scales | Unsupported (forward-only fusion) |
 | `gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py` | `grouped_gemm_dglu_wrapper_sm100`, BF16 kernel with `deterministic=True` | — | dprob and D_row: replay under concurrent work (both activations, dense/discrete, static/dynamic scheduler, ragged and empty experts), expert reorder, duplicate and neighbor isolation in both GLU orders; launch-stream ordering; D_row equal to the atomic path |
 | `gemm/cutedsl/test_grouped_gemm_streaming_signal_determinism.py` | `MoEGroupedGemmBf16Kernel`, `MoEGroupedGemmGluBiasBf16Kernel` with `streaming_signal_capacity` (host / device layout, PDL) or `streaming_output_notify=N_CHUNK` | BF16 C and D over the experts' rows | Unsupported (forward-only kernels) |
-| `gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` | `BlockScaledMoEGroupedGemmQuantKernel` (SM100), MXFP8, with `streaming_output_notify=N_CHUNK`; `BlockScaledMoEGroupedGemmGluBiasKernel` (SM100), MXFP8 SwiGLU, with `streaming_signal_capacity` (host / device layout, PDL trigger; stock or compact SFA); the dSwiGLU kernels `MoEGroupedGemmDgluDbiasBf16Kernel` and `BlockScaledMoEGroupedGemmDgluDbiasKernel` (SM100, `deterministic=True`) with `streaming_signal_capacity` (PDL entry trigger; MXFP8: stock or compact SFA) | BF16 D (FC2); BF16 C and D (FC1) over the experts' rows | dGLU: BF16 D and the FP32 dprob slots over the experts' rows: replay, producer release order, batch invariance, claim-slot warm stress |
+| `gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` | Through the wrappers (SM100): `grouped_gemm_quant_wrapper_sm100`, MXFP8, with `streaming_output_notify=N_CHUNK`; `grouped_gemm_glu_wrapper_sm100`, MXFP8 SwiGLU, with `streaming_signal_capacity` (host / device layout, PDL trigger; stock or compact SFA); `grouped_gemm_dglu_wrapper_sm100`, BF16 and MXFP8 dSwiGLU (`deterministic=True`), with `streaming_signal_capacity` (PDL trigger; MXFP8: stock or compact SFA) | BF16 D (FC2); BF16 C and D (FC1) over the experts' rows | dGLU: D (BF16, or E4M3 with its row and column scales) and dprob over the experts' rows: replay, producer release order, batch invariance, claim-slot warm stress; with `use_pdl` dprob is atomic (within 1e-5 of stock, not byte-compared) |
 | `TestKDA` | `kimi_delta_attention` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `hopper/test_kda_sm90_local_precision.py` | `kimi_delta_attention`, pinned `kda_hopper_cuda` | output, FP32 final state | BF16 dQ/dK/dV; FP32 dG/dBeta/dInitialState |
 | `causal_conv1d/cutedsl/test_causal_conv1d_update_determinism.py` | `cudnn.ops.causal_conv1d_update`, FP16 width-four decode | FP16 output and mutated state | Unsupported (inference only) |
@@ -3816,9 +3816,11 @@ kernels, including the stock dynamic scheduler. From `test/python`:
 ```bash
 python -m pytest gemm/cutedsl/test_grouped_gemm_streaming_signal_determinism.py -m "L0 or L1" -q -rs
 python -m pytest gemm/cutedsl/test_grouped_gemm_streaming_signal.py -m "L0 or L1" -q -rs
+```
+
 ### Block-scaled grouped GEMM streaming signal — SM100, 2026-11-24
 
-`gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` holds 37 L0 cases for the streaming signal
+`gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` holds 31 L0 and 6 L1 cases for the streaming signal
 options of the SM100 block-scaled kernels (dense weights, dynamic scheduler, E4M3/E8M0 inputs quantized once and reused
 unchanged): `streaming_output_notify=N_CHUNK` on the MXFP8 quant kernel (FC2, BF16 D, cluster (2, 1) with the 256 x 256
 2-CTA tile and (1, 1) with the 128 x 256 1-CTA tile), and `streaming_signal_capacity` on the MXFP8 SwiGLU kernel (FC1,
@@ -3838,7 +3840,7 @@ scheduler:
   random order (64 experts).
 - Batch invariance (6): a 700-row target expert alone, with neighbors, behind empty experts, among 1/255/257-row
   experts, reordered and duplicated: FC2 at both cluster shapes, the GLU under host and device layout, both dGLUs.
-- Claim-slot warm stress (6, consume-then-arrive slot release; the compact cases also cover the SF warp's tile_info slot): 0 wrong of 500 warm
+- Claim-slot warm stress (6, L1: they run the warm-stress helper's unsafe positive control; consume-then-arrive slot release; the compact cases also cover the SF warp's tile_info slot): 0 wrong of 500 warm
   and 0 of 500 poisoned launches each.
 
 `test_grouped_gemm_blockscaled_streaming_signal.py` holds the functional cases: every N_CHUNK chunk published with stock
@@ -3856,7 +3858,20 @@ the BF16 dGLU's).
 
 Measured on NVIDIA GB200 (cc 10.0), PyTorch 2.14.1+cu130, CuTe DSL 4.8.0, with this change's `python/` tree: both files
 at `-m "L0 or L1"` collected 86 and **86 passed** (49 + 37), 0 skipped. SM103 is unverified; the SM107 (Rubin) kernels
-are not wired. From `test/python`:
+are not wired.
+
+**Update 2026-12-03: through the wrappers.** Both files now launch every GEMM through `grouped_gemm_quant_wrapper_sm100`,
+`grouped_gemm_glu_wrapper_sm100` and `grouped_gemm_dglu_wrapper_sm100` with the streaming keywords and a caller-owned
+workspace sized and reset by the kernel-free helpers; only the N_CHUNK chunk consumer is a test kernel. The cases,
+levels and claims above are unchanged, with these differences: the MXFP8 dGLU writes an E4M3 D, compared with its row
+and column scales; the dGLU trigger variants (`use_pdl`) cannot use `deterministic=True` (the wrapper rejects its slot
+zero fill ahead of a PDL GEMM), so their dprob is atomic, left out of the byte comparison and checked within 1e-5 of the
+stock dprob (relative, and absolute against its largest magnitude), D still byte-equal; the warm stress copies the
+GLU and dGLU wrapper outputs into the listed buffers and refills the wrapper's own outputs with the sentinel. The
+functional file adds wrapper-level checks of the caller-owned workspace (`ValueError`) and of the rejected option
+combinations (`NotImplementedError` on the BF16 GLU backend). The red checks above were measured on the earlier
+kernel-level harness and were not rerun on the wrapper harness. Measured on NVIDIA GB200 (cc 10.0), PyTorch
+2.14.1+cu130, CuTe DSL 4.8.0: both files at `-m "L0 or L1"` **98 passed** (61 + 37), 0 skipped. From `test/python`:
 
 ```bash
 python -m pytest gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py -m L0 -q -rs
