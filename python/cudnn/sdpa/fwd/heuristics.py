@@ -93,6 +93,7 @@ from cudnn.sdpa.fwd.config_sm107 import (
     sm107_tile_n_pick,
     supports_native_d64_pack,
 )
+from cudnn.sdpa.fwd import config_sm107 as _config_sm107
 from cudnn.sdpa.fwd.config_sm100 import sm100_bias_auto_cga, sm100_tile_n_pick
 from cudnn.sdpa.fwd.config_sm120 import (
     D512_FLAVOR,
@@ -2478,11 +2479,12 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
     # The flavor the PACKED leg lands on, as mismatch() selects it: a dense-only small tile (Rubin d32 / d64) walks to d128.
     packed = SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga)
     packed_shape = _selected_d_shape(caps, facts, packed)
+    rubin_paged_thd_pack = _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
     return (
         True in caps.pack_gqas
         and (caps.pack_gqa_d_shapes is None or packed_shape in caps.pack_gqa_d_shapes)
-        and not (caps.sm_lo == 107 and half and packed_shape == (256, 256) and not rubin_decode_tile and not rubin_paged_thd_d256)
-        and not (facts.thd and not _thd_decode_leg(caps, facts) and (facts.d_qk, facts.d_v) not in caps.thd_pack_gqa_d_shapes)
+        and not (caps.sm_lo == 107 and half and packed_shape == (256, 256) and not rubin_decode_tile and not rubin_paged_thd_d256 and not rubin_paged_thd_pack)
+        and not (facts.thd and not _thd_decode_leg(caps, facts) and (facts.d_qk, facts.d_v) not in caps.thd_pack_gqa_d_shapes and not rubin_paged_thd_pack)
         and not (facts.has_epilogue_gate and not rubin_decode_tile)
         and facts.h_q != facts.h_kv
         and (
@@ -2491,6 +2493,18 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
                 facts.h_q, facts.h_kv, tile_m, partial=pack_gqa_partial(caps, facts), requires_divisible=_requires_divisible(caps, facts, packed)
             )
         )
+    )
+
+
+def _rubin_paged_thd_pack(facts, packed_shape, split_kv: Optional[int], cga: Optional[int] = None) -> bool:
+    return _config_sm107.supports_paged_thd_pack_gqa(
+        packed_shape,
+        device_cc=facts.device_cc,
+        fp8=facts.is_fp8 or facts.is_mxfp8,
+        thd=facts.thd,
+        paged=facts.has_paged_kv,
+        split_kv=split_kv or 1,
+        cga=cga,
     )
 
 
@@ -2592,7 +2606,13 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         # Keep the default bounded to the measured GQA4/GQA8 family; other
         # supported groups remain explicit tuning candidates. This also
         # covers a long declared envelope replayed with short live lengths.
-        return (True, False) if _prefer_thd_pack_gqa(caps, facts) else (False, True)
+        # Rubin paged THD on the D512 2x2 and the shared lookahead's envelope widths (measured: D512, D192/V192): packing
+        # shares each K/V page across the group and keeps a short-Q graph from launching one mostly-empty tile per head.
+        # Other envelope widths, exact D256 included, keep their order (unmeasured as a default).
+        packed_shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga))
+        measured = (facts.d_qk, facts.d_v) in ((192, 192), (512, 512)) and _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
+        prefer = _prefer_thd_pack_gqa(caps, facts) or measured
+        return (True, False) if prefer else (False, True)
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
         # SM90 runs one CTA per (Q tile, head, batch) and each walks the whole KV
@@ -4330,6 +4350,11 @@ def _recommend_batch_invariant(kind, facts, offered):
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
                 splits = [False, True]
+        # The D128 body's 128 x 128 placement leads a long D128 prefill: its tile is the faster prefill body.
+        if _sm90_bi.d128_domain(facts) and facts.s_q >= 128:
+            knobs = SdpaFwdKnobs(sched_policy=scheds[0], tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1)
+            if mismatch(spec.capabilities, facts, knobs) is None:
+                out.append(PlanConfig(engine_id, knobs))
         for split in splits:
             for pack in packs:
                 for sched in scheds:

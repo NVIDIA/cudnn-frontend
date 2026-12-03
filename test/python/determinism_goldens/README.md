@@ -29,13 +29,14 @@ every (request, token) row was compared with the THD full prefill.
 
 | Check | Measured result |
 | --- | --- |
-| Dense padded prefill, THD-Q prefill over paged K/V (page 16, permuted tables, NaN in every unused pool row), chunked THD prefill (cuts at 300, 512, 700), dense-Q paged decode at positions 0, 63, 64, 511, 512, 1023, 1099, THD-Q paged multi-token decode (page 8), THD decode | All rows matched bytewise; FP16 and BF16 at D128, BF16 at D64, D256, D512, and BF16 D128 with sinks and a 200-key left window |
-| Every plan the note offers (PackGQA, scheduler order), a repeat, CUDA Graph replay | Matched bytewise |
+| Dense padded prefill, THD-Q prefill over paged K/V (page 16, permuted tables, NaN in every unused pool row), chunked THD prefill (cuts at 300, 512, 700), dense-Q paged decode at positions 0, 63, 64, 511, 512, 1023, 1099, THD-Q paged multi-token decode (page 8), THD decode | All rows matched bytewise; FP16 and BF16 at D64, D128, (192, 128), D256 and D512, and at D128 with sinks and a 200-key left window (H100; the FP16 head-dim, sink/window and split cases also on H200) |
+| Every plan the note offers (PackGQA, scheduler order, fused or `KV_CHUNK_SPLIT` split, with and without a sink; FP16 and BF16), a repeat, CUDA Graph replay | Matched bytewise |
+| Dense unpadded prefill (requests of 1100 and 517 tokens, FP16 and BF16 D128), every plan the note offers, including the D128 body's 128 x 128 placement | Matched the THD rows bytewise |
 | Permuted (3, 0, 2, 1), isolated (1), duplicated (0, 0, 2) and mixed (2, 1, 1, 3, 0) batches | Matched bytewise |
 | FP64 reference | max abs O error below 2e-2 (BF16) / 4e-3 (FP16), Stats below 1e-4 |
 | Note dispatch and timing | Only engine 20571 offered; the note before planning, after the heuristics or after a non-BI plan was built and run selects the same plan and the same bytes (the built non-BI plan is invalidated); a negative `attn_scale` or an additive bias raises `cudnnGraphNotSupportedError` before or after a non-BI plan was built, never running a non-BI plan |
 
-From `test/python`, the following passed all 11 cases (7 L0, 4 L1).
+From `test/python`, the following passed all 22 cases (12 L0, 10 L1) on H200; the 15 cases before the FP16 extension also passed on H100.
 
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi_sm90.py
@@ -919,7 +920,7 @@ Each case keeps the FP64 reference, four-launch replay, packed-origin byte
 comparisons across reordered, duplicated and removed sequences (up to 129
 sequences), and the capacity-tail and input-mutation checks.
 `test_sdpa_fwd_paged_thd_origins.py` (`rubin_d512_2x2*`,
-`rubin_d192x192_lookahead*`, `rubin_d256_lookahead`) covers independent
+`d192x192_paged_lookahead*`, `rubin_d256_lookahead`) covers independent
 Q/O/Stats physical origins with gaps, rebinding and CUDA Graph replay.
 
 On SM107 (204 SMs), Torch 2.14.1+cu130, cuDNN 9.30.0.17, CuTe DSL
@@ -931,6 +932,25 @@ recorded or replaced. On SM100/SM103 the same lookahead body now lowers paged
 THD at D256 envelopes with physical origins as well (GitHub #3037):
 `d192x192_paged_lookahead*` failed on SM100 with origins unwired and passes
 with them (3 passed with the native D256 control, P2021 function check).
+
+### SM107 packed paged THD on the D512 2x2 and shared D256 lookahead (2026-12-02)
+
+The same two harnesses now also run packed query heads over page pools:
+`TestPagedThdWide` adds `bfloat16-512-None-True` (D512 2x2, 8/2 heads) and
+`float16-192-2-True` (shared lookahead at D192/V192), with the FP64 O and Stats
+reference, sink, window, four-launch replay and the reordered / duplicated /
+removed batch byte comparisons. `test_sdpa_fwd_paged_thd_origins.py` adds
+`rubin_d512_2x2_packed` and `test_rubin_d192x192_lookahead_packed_origins`
+(48/6 heads): NaN-poisoned Q gaps, Q/O/Stats offsets that are not prefix sums,
+poisoned O/Stats backing, rebinding and CUDA Graph replay.
+
+On SM107 (Rubin, 208 SMs), Torch 2.14.1+cu130, cuDNN 9.30.0.17, CuTe DSL
+4.8.0: the packed batch cases passed their reference, replay and
+batch checks and skipped only the golden comparison (no golden is recorded for
+this runtime). The origins file passed 18 and skipped 15. The first run of the
+packed D512 cases failed the Stats reference (the 2x2 THD Stats store indexed
+the packed head tile); after the fix both suites pass. No golden was recorded
+or replaced.
 
 ### D256 nonpaged split physical origins (2026-11-16)
 
@@ -11225,6 +11245,29 @@ All lanes ran torch 2.14.1+cu130, CuTe DSL 4.8.0 and cuDNN 9.30.0. On cc 10.7 th
 MXFP8 suites for the bodies now admitted there: the FP8 D64 / window accumulation body, and the MXFP8 pair at D64, D128
 and D192/V128. Their D256 cases skip on cc 10.7, where `sdpa_bwd_sm107_mxfp8` serves D256. These are tested-configuration
 results; general batch invariance is not claimed.
+
+## Deterministic per-tensor FP8 D64 pair, with and without a sliding window — 2026-12-02 (PT)
+
+`sdpa_bwd_sm100_d128_fp8_pair` (20622) now serves every deterministic request of the D64 / D128 FP8 row, D64 and the D64
+sliding window included. The pair writes E4M3 dV at D_V 64 through the 64-byte swizzle that dK already used at D_QK 64.
+`test_sdpa_bwd_fp8_sm100.py` adds:
+- `test_deterministic_pair`: D64 with a window (MHA, and GQA at an off-tile length) and unwindowed D64, with E4M3 and BF16
+  gradients: the FP8 oracle and three launches with identical gradient and amax bytes;
+- `test_deterministic_pair_replay_batch_and_golden[d64-window-*]`: the shared quantized check at D64 with a left window of
+  9 keys, covering singleton-versus-batch bytes, reordered and duplicated batches including 129 sequences, replays,
+  changed-input CUDA Graph capture, input preservation and a golden.
+
+Each lane recorded into a new directory, then passed again in a separate process with `CUDNN_DETERMINISM_GOLDENS`
+pointing at it. Only the D64 files were added. The D128 records of the same run are byte-identical to the committed ones.
+
+| GPU | Runtime key | Recorded and re-checked |
+| --- | --- | --- |
+| cc 10.7, 208 SMs | `2916acaa3402817b` | 3 (E4M3, FP16, BF16 gradients) |
+| B200 (cc 10.0) | `c8aefc970ef3af15` | 3 |
+| B300 (cc 10.3) | `98a778ce33bb9402` | 3 |
+
+All lanes ran torch 2.14.1+cu130, CuTe DSL 4.8.0 and cuDNN 9.30.0. The SM100 FP8 and MXFP8 suites at L0 and L1 also
+passed on each lane. These are tested-configuration results; general batch invariance is not claimed.
 
 ### Canonical grouped GLU with internal 128-row pairing — SM100, 2026-12-02 UTC
 

@@ -145,7 +145,16 @@ def test_thd_split_batch_and_golden(dtype_name, packed, split_kv):
     test_thd_batch_and_golden(dtype_name, 1, packed, 128, split_kv=split_kv)
 
 
-@pytest.mark.parametrize("dtype_name,d,cga", [("bfloat16", 512, None), ("float16", 512, None), ("bfloat16", 192, 2)])
-def test_wide_thd_batch_and_golden(dtype_name, d, cga):
-    """THD queries over page pools on the D512 2x2 body and the shared lookahead at the D192/V192 envelope."""
-    test_thd_batch_and_golden(dtype_name, cga, False, 128, d=d)
+@pytest.mark.parametrize(
+    "dtype_name,d,cga,packed",
+    [
+        ("bfloat16", 512, None, False),
+        ("float16", 512, None, False),
+        ("bfloat16", 192, 2, False),
+        ("bfloat16", 512, None, True),
+        ("float16", 192, 2, True),
+    ],
+)
+def test_wide_thd_batch_and_golden(dtype_name, d, cga, packed):
+    """THD queries over page pools on the D512 2x2 body and the shared lookahead at the D192/V192 envelope, packed or not."""
+    test_thd_batch_and_golden(dtype_name, cga, packed, 128, d=d)
