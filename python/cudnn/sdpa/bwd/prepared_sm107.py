@@ -373,6 +373,10 @@ def check_thd_origins(api):
     if "stats" in spec and not api._thd_lse_token_major:
         pitch = api._thd_lse_head_stride or tq
         fail(pitch < tq, f"{api._NAME}: Stats head stride must cover physical capacity")
+    if "stats" in spec:
+        # The SM107 bodies index the physical Stats row in Int32 (like their packed row): decline a span past it.
+        span = tq * api.h_q if api._thd_lse_token_major else api.h_q * (api._thd_lse_head_stride or tq)
+        fail(span > 2**31 - 1, f"{api._NAME}: the physical Stats span ({span} elements) exceeds the Int32 range of the Stats reads")
     api._thd_origins, api._thd_origin_dtypes = tuple(origins), tuple(dtypes)
 
 
