@@ -1698,6 +1698,8 @@ _SM100_MXFP8_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128), (256, 256))
 def _sm100_mxfp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     if (facts.d_qk, facts.d_v) not in _SM100_MXFP8_HEAD_PAIRS:
         return f"the mxfp8 row serves (D_QK, D_V) in {_SM100_MXFP8_HEAD_PAIRS}; graph has ({facts.d_qk}, {facts.d_v})"
+    if tuple(facts.device_cc) == (10, 7) and (facts.d_qk, facts.d_v) not in _sm100_q.MXFP8_PAIR_HEADS:
+        return "on cc 10.7 the mxfp8 row serves the kernel pair heads; sdpa_bwd_sm107_mxfp8 serves D256"
     if facts.window_left is not None and facts.d_qk == 256:
         return "the mxfp8 row serves a sliding window on the kernel pair route (D_QK 64, 128, 192) only"
     # A window without the causal mask is the row's band claim (``window_right``), not a declaration check.
@@ -1734,7 +1736,7 @@ def _sm100_mxfp8_spec() -> EngineSpec:
         name="sdpa_bwd_sm100_mxfp8",
         capabilities=Capabilities(
             sm_lo=100,
-            sm_hi=106,  # no sm107 MXFP8 lowering (matches the forward MXFP8 row)
+            sm_hi=107,  # cc 10.7: the kernel pair heads only (_sm100_mxfp8_declaration_mismatch)
             d=frozenset({64, 128, 192, 256}),
             dqk_ge_dv=True,
             d_envelope=False,
@@ -2310,7 +2312,7 @@ def _sm100_d256_spec() -> EngineSpec:
     Tensor maps retain each operand's actual width; delta and GQA fold use the value width. Any S_q / S_kv (padded to 128 / 256 and masked), dense, top-left and bottom-right causal,
     sliding window (left), MHA / GQA / MQA, BSHD-physical io, contiguous fp32 Stats, bf16 / fp16.  Declined, each asserted
     by a test (``test_sdpa_bwd_d256_sm100.py``): dense padding masks, sink / dSink, bias / dBias, right-band widening,
-    decode shapes and ``dense_flex``. Dense and THD deterministic requests use the same fixed-order chain.  ``sm_hi = 106`` like the SM100 MXFP8 row: 107+ is the native Rubin
+    decode shapes and ``dense_flex``. Dense and THD deterministic requests use the same fixed-order chain.  ``sm_hi = 106``: 107+ is the native Rubin
     row's.  The native competitor on this box is cuDNN backend ENGINE 5 (``eng5_k14=3_k24=2_k27=0_k38=0_k40=3_k41=2``, the
     FORT flash_bprop 128x128x256 cga2x1x1 chain) -- opt_in, and every test / benchmark pins the FROST plan by name.
     """
@@ -2686,8 +2688,12 @@ def _sm90_spec() -> EngineSpec:
 def _sm100_d128_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     if facts.window_left is not None and facts.d_qk != 64:
         return "the fp8 d128 row serves a sliding window at d64 only"
-    if facts.d_qk == 64 and facts.h_q != facts.h_kv and facts.dtype_o == cudnn.data_type.HALF:
+    on_pair = _sm100_q.d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic)
+    if facts.d_qk == 64 and facts.h_q != facts.h_kv and facts.dtype_o == cudnn.data_type.HALF and not on_pair:
         return "FP16 gradients are not served on the grouped d64 route"
+    # The pair's dQ consumer waits for a first K stage even when a query tile's window holds no key.
+    if on_pair and facts.window_left is not None and facts.s_q > facts.s_kv + facts.window_left:
+        return "the fp8 pair serves a sliding window while every query row keeps a key (S_q <= S_kv + left offset)"
     return None
 
 
@@ -2696,7 +2702,7 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
         name="sdpa_bwd_sm100_d128_fp8",
         capabilities=Capabilities(
             sm_lo=100,
-            sm_hi=106,
+            sm_hi=107,
             d=frozenset({64, 128}),
             dtypes=frozenset({cudnn.data_type.FP8_E4M3}),
             is_fp8=True,
@@ -2707,6 +2713,7 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
             swa=True,
             compact_bshd=True,
             layouts=frozenset({"bshd"}),
+            deterministic=True,  # the pair only: the accumulation body declines it
             declaration_check=_sm100_d128_fp8_declaration_mismatch,
             select_implementation=_sm100_q.select_d128_fp8,
             delegated=frozenset({_sm100_q.D128_FP8_PAIR, _sm100_q.D128_FP8_ACCUMULATION}),
@@ -2716,12 +2723,12 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
 
 
 def _sm100_d128_fp8_pair_spec() -> EngineSpec:
-    """The D128 FP8 row's unwindowed D128 graphs on the FP8 dK/dV + dQ pair, also on cc 10.7 (the pair compiles per device;
-    the row's accumulation body stays SM100 / SM103)."""
+    """The D128 FP8 row's unwindowed D128 graphs, and every deterministic one (D64 and windowed included), on the FP8
+    dK/dV + dQ pair; each kernel owns its output tiles and the amax folds are maxima, so a deterministic request is served."""
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), d=frozenset({128}), sm_hi=_RUBIN[1])
+    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_PAIR, partial(lower, lower_impl=lower_impl), sm_hi=_RUBIN[1])
 
 
 def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:
@@ -2729,7 +2736,7 @@ def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:
     from .kernels.sm100.d128_fp8_accumulation.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_ACCUMULATION, partial(lower, lower_impl=lower_impl))
+    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_ACCUMULATION, partial(lower, lower_impl=lower_impl), deterministic=False)
 
 
 def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:

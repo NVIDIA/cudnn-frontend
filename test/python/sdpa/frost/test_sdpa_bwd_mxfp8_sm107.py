@@ -1406,7 +1406,7 @@ def test_reject_tile_knob_requests(monkeypatch):
 
 
 def test_every_other_row_declines_this_graph(monkeypatch):
-    """On a cc 10.7 device the d256 ``sdpa_mxfp8_backward`` graph is served by THIS row alone: the SM100 MXFP8 row (sm 100-106),
+    """On a cc 10.7 device the d256 ``sdpa_mxfp8_backward`` graph is served by THIS row alone: the SM100 MXFP8 row (its pair heads only),
     the half / per-tensor sm107 rows ("serves only") and every other arch's row decline it typed (engine-contract 8b')."""
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS, mismatch
@@ -1418,7 +1418,7 @@ def test_every_other_row_declines_this_graph(monkeypatch):
     verdicts = {s.name: mismatch(s.capabilities, facts) for s in ENGINE_SPECS}
     assert verdicts.pop(_ENGINE) is None
     assert all(v is not None for v in verdicts.values()), verdicts
-    assert "SM100-106" in verdicts["sdpa_bwd_sm100_mxfp8"] or "requires" in verdicts["sdpa_bwd_sm100_mxfp8"], verdicts["sdpa_bwd_sm100_mxfp8"]
+    assert "sdpa_bwd_sm107_mxfp8 serves D256" in verdicts["sdpa_bwd_sm100_mxfp8"], verdicts["sdpa_bwd_sm100_mxfp8"]
 
 
 def test_reject_foreign_quantization_families(monkeypatch):

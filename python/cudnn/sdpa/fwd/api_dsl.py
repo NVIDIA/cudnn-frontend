@@ -1891,12 +1891,17 @@ class SdpaFwdDsl(APIBase):
         on the recombined value, rather than once per split.  fp32 where the
         kernel can store its accumulator registers straight to the workspace
         (see :meth:`_fp32_partial_split`), half elsewhere."""
-        if self._fp32_partial_split():
+        if self._fp32_partial_split() or self._bi_split():
+            # A batch-invariant split types its O port FP32 itself (no separate partial slot).
             return torch.float32
         # A quantized O has no half counterpart to inherit, so pick f16 -- its
         # 10-bit mantissa carries the partials more precisely than bf16's 7, and
         # the range that would favour bf16 is what scale_o already handles.
         return torch.bfloat16 if self._o_dtype() == torch.bfloat16 else torch.float16
+
+    def _bi_split(self) -> bool:
+        """A batch-invariant split plan: raw FP32 O partials and an (ms, L) Stats region twice the split-major planes."""
+        return bool(getattr(self, "batch_invariant", False)) and self.split_kv > 1
 
     def _fp32_partial_split(self) -> bool:
         """Whether this launch's partials are fp32.
@@ -1961,7 +1966,7 @@ class SdpaFwdDsl(APIBase):
 
     def _split_workspace_bytes(self):
         rows = self.split_kv * self.batch_size * self.s_q_max * self.h_q
-        return ws_align(rows * self.head_dim_v * self._o_itemsize()) + ws_align(rows * 4)
+        return ws_align(rows * self.head_dim_v * self._o_itemsize()) + ws_align(rows * 4 * (2 if self._bi_split() else 1))
 
     def _split_partials(self, workspace, device, current_stream=None):
         """The split-major (O, LSE) partial buffers, carved from the caller's
@@ -1975,7 +1980,7 @@ class SdpaFwdDsl(APIBase):
         those launches."""
         rows = self.split_kv * self.batch_size
         o_shape = (rows, self.s_q_max, self.h_q, self.head_dim_v)
-        lse_shape = (rows, self.h_q, self.s_q_max)
+        lse_shape = (rows * (2 if self._bi_split() else 1), self.h_q, self.s_q_max)
         # NOT o_like.dtype: a quantized O is stored narrower than its partials,
         # which stay wide (fp32 on SM100, half on SM120) so the reduction runs
         # wider than the final cast.
@@ -1988,7 +1993,7 @@ class SdpaFwdDsl(APIBase):
                 )
         carver = WorkspaceCarver(workspace, self.scratch_workspace_bytes(), f"{type(self).__name__} (KV split)")
         o_part = carver.take(rows * self.s_q_max * self.h_q * self.head_dim_v, o_dtype).view(o_shape)
-        lse_part = carver.take(rows * self.h_q * self.s_q_max, torch.float32).view(lse_shape)
+        lse_part = carver.take(lse_shape[0] * self.h_q * self.s_q_max, torch.float32).view(lse_shape)
         return o_part, lse_part
 
     @abstractmethod
@@ -2448,6 +2453,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         return supports_native_d256_dense_split(
             self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, pack_gqa=self.pack_gqa
         ) or (self._device_cc == (10, 7) and self._mixed_fp8_kv and self.flavor == (256, 256) and not self.thd and not self.pack_gqa and self.cga == 2)
+
+    def _rubin_paged_thd_pack_leg(self) -> bool:
+        return _config_sm107.supports_paged_thd_pack_gqa(
+            self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, split_kv=self.split_kv or 1, cga=self.cga
+        )
 
     def _rubin_native_d512_leg(self) -> bool:
         return supports_native_d512_dense_pack_split(self.flavor, device_cc=self._device_cc, fp8=self._fp8, thd=self.thd, paged=self.paged, cga=self.cga)
@@ -3042,6 +3052,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and not self._rubin_native_d64_pack_leg()
                 and not self._rubin_native_d192_multi_q_leg()
                 and not (self.packed_thd_split and int(d_qk) in (64, 128, 576))
+                and not self._rubin_paged_thd_pack_leg()
                 and not supports_paged_d256_pack_gqa(
                     (int(d_qk), int(d_v)),
                     device_cc=self._device_cc,
@@ -3104,6 +3115,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 and not self._fp8
                 and self.flavor == (256, 256)
                 and not self._decode_q_tile_for(int(s_qo), int(h_qo), int(h_kv))
+                and not self._rubin_paged_thd_pack_leg()
                 and not supports_paged_d256_pack_gqa(
                     (int(d_qk), int(d_v)),
                     device_cc=self._device_cc,
@@ -5163,8 +5175,13 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         kv_mask_tensor: Optional[torch.Tensor] = None,
         ragged_k: Optional[torch.Tensor] = None,
         ragged_v: Optional[torch.Tensor] = None,
+        descale_s: Optional[torch.Tensor] = None,
+        scale_s: Optional[torch.Tensor] = None,
     ) -> None:
         """Launch the compiled kernel.
+
+        ``descale_s`` / ``scale_s`` (APPENDED, per-tensor FP8): one-element fp32 device scalars; O is scaled by their
+        product, as on the backend engines (1 when omitted). P keeps the kernel's own cast scale.
 
         ``bias_tensor`` / ``kv_mask_tensor`` (APPENDED): the additive bias ``[1|B, 1|H_q, S_q, S_kv]`` and the per-key
         boolean mask ``[1|B, 1, 1, S_kv]`` of a specialization constructed with ``sample_bias`` / ``sample_kv_mask``,
@@ -5348,6 +5365,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 not self.thd_decode_leg or ragged_k is not None or ragged_v is not None,
                 "physical offsets require a compiled THD origin specialization",
             )
+        self._value_error_if(
+            not (self._fp8 and self._pertensor) and (descale_s is not None or scale_s is not None), "descale_s / scale_s apply to per-tensor FP8 only"
+        )
         if getattr(self, "_prepared_fp8", False):
             self._execute_fp8_prepared(
                 q_tensor,
@@ -5358,7 +5378,17 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 sinks,
                 seq_q_lens,
                 seq_kv_lens,
-                dict(descale_q=descale_q, descale_k=descale_k, descale_v=descale_v, scale_o=scale_o, amax_o=amax_o, sf_o=sf_o, gate=gate),
+                dict(
+                    descale_q=descale_q,
+                    descale_k=descale_k,
+                    descale_v=descale_v,
+                    scale_o=scale_o,
+                    amax_o=amax_o,
+                    descale_s=descale_s,
+                    scale_s=scale_s,
+                    sf_o=sf_o,
+                    gate=gate,
+                ),
                 scale_val,
                 workspace,
                 current_stream,
@@ -6014,8 +6044,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             flavor
             for flavor in _SM90_FLAVORS
             if flavor in _SM90_KERNEL_FILES and self.tile_m in (None, _SM90_FLAVOR_TILES[flavor][0]) and self.tile_n in (None, _SM90_FLAVOR_TILES[flavor][1])
-            # The batch-invariant class is the three-warpgroup body's 64-key tile.
-            and (not self.batch_invariant or flavor == _SM90_D512_FLAVOR)
+            # The batch-invariant class runs the three-warpgroup body, or the D128 body when its 128 tile is pinned.
+            and (not self.batch_invariant or flavor == _SM90_D512_FLAVOR or self.tile_m == 128)
         )
         selected_kernel = getattr(self, "_selected_kernel", None)
         self.flavor = selected_kernel.flavor if selected_kernel is not None else _sm90_pick_flavor(d_qk, d_v, pool, declared)
@@ -6159,10 +6189,23 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         scale_mode = _SM90_SCALE_ZERO if scale == 0 else _SM90_SCALE_NEGATIVE if scale < 0 else _SM90_SCALE_POSITIVE
         if self.batch_invariant:
             # Score-scale overflow is outside the class, so it has no wide path and no sign-specific anchors.
-            self._not_implemented_error_if(self.flavor != _SM90_D512_FLAVOR, "SM90 batch-invariant SDPA runs on the 64 x 64 three-warpgroup body")
+            self._not_implemented_error_if(
+                self.flavor not in (_SM90_D512_FLAVOR, _SM90_D128_FLAVOR), "SM90 batch-invariant SDPA runs on the three-warpgroup or the D128 body"
+            )
             self._not_implemented_error_if(scale_mode != _SM90_SCALE_POSITIVE, "SM90 batch-invariant SDPA requires a positive attn_scale")
             self._not_implemented_error_if(self.bias_desc is not None, "SM90 batch-invariant SDPA does not support an additive bias")
-            self._not_implemented_error_if(self.split_kv > 1, "SM90 batch-invariant SDPA is unsplit")
+            self._not_implemented_error_if(
+                self.flavor == _SM90_D128_FLAVOR and (self.seq_q_lens_present or self.seq_kv_lens_present),
+                "SM90 batch-invariant D128 placement serves uniform lengths only; per-batch lengths run on the 64/64 tile",
+            )
+            if self.split_kv > 1:
+                # The split placement runs one absolute chunk per CTA: the chunk count, never a tuned split.
+                from cudnn.sdpa.fwd.config_sm90 import BI_CHUNK_TILES, TILE_N as _BI_TILE
+
+                chunks = -(-s_kv // (BI_CHUNK_TILES * _BI_TILE))
+                self._not_implemented_error_if(self.thd, "SM90 batch-invariant split serves dense queries")
+                self._not_implemented_error_if(max(d_qk, d_v) > 256, "SM90 batch-invariant split needs a head tile of at most 256")
+                self._value_error_if(self.split_kv != chunks, f"SM90 batch-invariant split_kv must be the chunk count ceil(S_kv / 512) = {chunks}")
         sched = self.sched_policy
         if sched is None:
             # The shared heuristic's first candidate and the sibling adapters' rule.
@@ -6218,10 +6261,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             seq_kv_lens_present=self.seq_kv_lens_present,
             page_size=self.paged_page_size,
             # D128 only: the overlap switch, read at call time (module constant above).
-            intra_wg_overlap=self.flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP,
-            # D128 only: the persistent-loop switch and, on a causal plan, its walk.
-            persistent=persistent,
-            causal_walk=causal_walk,
+            intra_wg_overlap=self.flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP and not self.batch_invariant,
+            # D128 only: the persistent-loop switch and, on a causal plan, its walk. The class's D128 placement is the
+            # one-tile v1 loop.
+            persistent=persistent and not self.batch_invariant,
+            causal_walk=0 if self.batch_invariant else causal_walk,
             has_bias=self.bias_desc is not None,
             bias_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
             batch_invariant=self.batch_invariant,
@@ -7254,8 +7298,13 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         ragged_o: Optional[torch.Tensor] = None,
         ragged_lse: Optional[torch.Tensor] = None,
         bias_tensor: Optional[torch.Tensor] = None,
+        descale_s: Optional[torch.Tensor] = None,
+        scale_s: Optional[torch.Tensor] = None,
     ) -> None:
         """Execute tensors matching the compiled specialization.
+
+        ``descale_s`` / ``scale_s`` (APPENDED, per-tensor FP8): one-element fp32 device scalars; O is scaled by their
+        product, as on the backend engines (1 when omitted). P keeps the kernel's own cast scale.
 
         ``ragged_q/k/v/o/lse`` bind the independent physical offsets of a
         graph-lowered half or per-tensor FP8 THD specialization. The binder checks their declared
@@ -7320,6 +7369,9 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         scale_val = abs(scale_val)
         mxfp8 = self._fp8 and not self._pertensor
         self._value_error_if(
+            not (self._fp8 and self._pertensor) and (descale_s is not None or scale_s is not None), "descale_s / scale_s apply to per-tensor FP8 only"
+        )
+        self._value_error_if(
             mxfp8 and any(t is not None for t in (descale_q, descale_k, descale_v)),
             "SM120 MXFP8 takes block scale factors (sf_q / sf_k / sf_v), not per-tensor descales",
         )
@@ -7330,7 +7382,9 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         if mxfp8:
             quant = dict(sf_q=sf_q, sf_k=sf_k, sf_v=sf_v, amax_o=amax_o, sf_o=sf_o, scale_o=scale_o)
         elif self._fp8:
-            quant = dict(descale_q=descale_q, descale_k=descale_k, descale_v=descale_v, scale_o=scale_o, amax_o=amax_o, sf_o=sf_o)
+            quant = dict(
+                descale_q=descale_q, descale_k=descale_k, descale_v=descale_v, scale_o=scale_o, amax_o=amax_o, sf_o=sf_o, descale_s=descale_s, scale_s=scale_s
+            )
         else:
             quant = {}
         if self._fp8:

@@ -484,7 +484,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "batch_invariant_rmsnorm": EngineSlot(2, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
         },
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
-        validator=("cudnn.norm.affine", "validate_graph"),
+        validator=("cudnn._norm_validate", "validate_graph"),
     ),
     EngineFamily(
         FROST_NORM_BWD_ID_BASE,
@@ -493,7 +493,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "FrostNormBwdEngines",
         slots={"norm_bprop_sm100": EngineSlot(0), "norm_bprop_sm90": EngineSlot(1, opt_in=True)},
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
-        validator=("cudnn.norm.affine", "validate_graph"),
+        validator=("cudnn._norm_validate", "validate_graph"),
     ),
 )
 

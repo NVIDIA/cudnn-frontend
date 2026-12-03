@@ -73,6 +73,7 @@ class TestHalfForwardOwnerRegressions:
     from sdpa.frost import native_d512_paged_sm107_checks as _wide_paged
     from sdpa.frost import test_sdpa_fwd_d512_2x2_sm107 as _two_by_two
     from sdpa.frost import test_sdpa_single_sequence_setup_sm107 as _single
+    from sdpa.frost import native_d64_paged_thd_determinism as _paged_thd
 
     _d512_role_split = staticmethod(_half._d512_role_split)
     test_role_split_reference = staticmethod(_half.test_d512_half_prefolded_scale_matches_the_oracle)
@@ -84,6 +85,7 @@ class TestHalfForwardOwnerRegressions:
     test_small_paged_boundaries = staticmethod(_small_paged.test_page_boundaries)
     test_wide_paged_boundaries = staticmethod(_wide_paged.test_boundaries)
     test_single_sequence_batch_bytes = staticmethod(_single.test_single_sequence_batch_bytes)
+    test_wide_thd_batch_and_golden = staticmethod(_paged_thd.test_wide_thd_batch_and_golden)
 
 
 @requires_rubin
@@ -101,6 +103,15 @@ class TestSparseDecodeForwardRegressions:
     test_wide_tile_no_spill = staticmethod(_decode.test_sm107_decode_wide_tile_renderings_carry_no_spill)
     test_column_groups = staticmethod(_decode.test_decode_kernel_four_column_groups)
     test_source_twin = staticmethod(_decode.test_sm107_decode_body_matches_the_sm100_body)
+
+
+@requires_rubin
+class TestE4M3PeakedRowTailMass:
+    """Keep the E4M3 peaked-row tail-mass regression in the SM107 CI selection."""
+
+    from sdpa.frost import test_sdpa_fwd_fp8_peaked_row as _peaked
+
+    test_keeps_tail_mass = staticmethod(_peaked.test_e4m3_peaked_row_keeps_tail_mass)
 
 
 @requires_rubin

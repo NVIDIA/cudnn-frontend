@@ -64,6 +64,7 @@ from cudnn.frost.tile_dsl.constants import (
 # The engine-contract record is deliberately SHARED: one lowering builds it, and
 # an arch-specific copy would let the two drift in ways the loader cannot see.
 from cudnn.sdpa.fwd.config_sm100 import TemplateParams, dense_bind_strides
+from cudnn.sdpa.fwd.config_common import rescale_threshold  # noqa: F401 -- re-exported to the sm107 kernel configs
 
 # The d512 2x2-DATAPATH record is shared with the SM100 line too (CfgD512X2 + its arch-neutral geometry checks); this
 # module adds only the Rubin arch facts to it (3-deep sub-chunk rings, DESC_VERSION derived from the layout, the 320 KiB
@@ -339,6 +340,15 @@ def supports_paged_thd_envelope(d_shape, *, device_cc, fp8, paged):
 
     The graph rows' THD width clause and the standalone adapter's gate both read this (rule 8b')."""
     return device_cc == (10, 7) and not fp8 and paged and d_shape == (256, 256)
+
+
+def supports_paged_thd_pack_gqa(d_shape, *, device_cc, fp8, thd, paged, split_kv, cga=None):
+    """Unsplit half THD over page pools packs query heads on the D512 2x2 body and the shared D256 lookahead (CGA2).
+
+    ``d_shape`` is the selected flavor, so the D256 envelopes (D192/V192) pack too; ``cga`` None = some plan. The 2x2's
+    physical cluster is checked by its owner, so only the lookahead's CGA is bounded here. The row's THD pack clause,
+    the heuristics' eligibility and the standalone adapter's gate all read this (rule 8b')."""
+    return device_cc == (10, 7) and not fp8 and thd and paged and split_kv == 1 and (d_shape == (512, 512) or (d_shape == (256, 256) and cga in (None, 2)))
 
 
 # MXFP8 flavor names whose kernel body carries the FROST THD contract (the 14-arg
@@ -1594,12 +1604,6 @@ def tile_k_hw(dtype_qkv: int) -> int:
     wrong on SM10x.
     """
     return 64 if dtype_qkv <= _DTYPE_E5M2 else 16
-
-
-def rescale_threshold(dtype_qkv: int) -> float:
-    """4.0 for FP8/MXFP8 (low precision, rescale aggressively); 8.0 for
-    BF16/FP16 (defer rescale to amortize the alpha == 1 fast path)."""
-    return 4.0 if dtype_qkv <= _DTYPE_E5M2 else 8.0
 
 
 # 14-bit ``start_address`` of a version-0 tcgen05 SMEM descriptor: every
