@@ -345,17 +345,18 @@ def _case_inputs(case, dtype, *, kv_mask_p=None, table=None):
 
 def _spy_loaded_records(monkeypatch):
     """Record the ``TemplateParams`` of every kernel module the adapter loads (the record the EXECUTED plan carries; a memoised load still
-    passes through the spy): the compiled record is not on the graph's public surface, so a knob-less cell reads its form here."""
+    passes through the spy): the compiled record is not on the graph's public surface, so a knob-less cell reads its form here.
+    Spies ``load_template``, which both the ordered body dispatch and a fixed implementation entry (``selected_kernel``) reach."""
     from cudnn.sdpa.fwd import api_dsl
 
     seen = []
-    real = api_dsl._load_sm100_kernel_module
+    real = api_dsl.load_template
 
-    def spy(flavor, params, *a, **kw):
+    def spy(path, params, *a, **kw):
         seen.append(params)
-        return real(flavor, params, *a, **kw)
+        return real(path, params, *a, **kw)
 
-    monkeypatch.setattr(api_dsl, "_load_sm100_kernel_module", spy)
+    monkeypatch.setattr(api_dsl, "load_template", spy)
     return seen
 
 

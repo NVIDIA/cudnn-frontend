@@ -642,6 +642,7 @@ def build_chain_backward(
     checkpoint_head_divisor=1,
     state_head_divisor=1,
     state_wave_counts=None,
+    compile_host=None,
 ):
     """Compile (cached per static config) the chain backward launch over the buffers of one plan; ``pieces``, ``heads_out``
     and ``num_seqs`` are launch arguments.  The placeholders repeat the marks of the standalone modules' builds so every
@@ -713,7 +714,7 @@ def build_chain_backward(
         int(checkpoint_head_divisor),
         int(state_head_divisor),
     )
-    if key not in chain_backward_cache:
+    if compile_host is not None or key not in chain_backward_cache:
         summary_cfg, transition_cfg, series_cfg, bwd_summary_cfg, bprop_cfg = build_configs(
             io_dtype,
             get_dtype(state_x.dtype) if series and not coarse else cutlass.Float32,
@@ -773,7 +774,7 @@ def build_chain_backward(
                     leading_dim=3
                 ),
             ]
-        chain_backward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_backward_host,
             int(unit_chunks),
             int(b_t),
@@ -881,6 +882,9 @@ def build_chain_backward(
             symbol="frost_la_kda_chain_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_backward_cache[key] = compiled
+        return compiled
     return chain_backward_cache[key]
 
 
@@ -1313,6 +1317,7 @@ def build_chain_summary_backward(
     stream,
     tail=False,
     tail_enable=None,
+    compile_host=None,
 ):
     """Compile (cached per static config) the backward summary chain launch over the buffers of one plan; ``pieces``,
     ``heads_out`` and ``num_seqs`` are launch arguments."""
@@ -1359,7 +1364,7 @@ def build_chain_summary_backward(
         bool(tail),
         tail_enable is not None,
     )
-    if key not in chain_summary_backward_cache:
+    if compile_host is not None or key not in chain_summary_backward_cache:
         transition_cfg = kda_recompute_f16.build_cfg(
             io_dtype,
             get_dtype(state_m.dtype),
@@ -1396,7 +1401,7 @@ def build_chain_summary_backward(
         )
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        chain_summary_backward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_summary_backward_host,
             int(unit_chunks),
             int(b_t),
@@ -1453,6 +1458,9 @@ def build_chain_summary_backward(
             symbol="frost_la_kda_chain_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_summary_backward_cache[key] = compiled
+        return compiled
     return chain_summary_backward_cache[key]
 
 
