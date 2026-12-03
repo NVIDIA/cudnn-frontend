@@ -404,6 +404,7 @@ def build_chain_forward(
     fold_buffers=(None,) * 4,
     state_head_divisor=1,
     state_wave_counts=None,
+    compile_host=None,
 ):
     """Compile a forward chain for static dtypes, dimensions, gates, output presence and head divisor.
 
@@ -463,7 +464,7 @@ def build_chain_forward(
         (int(fold_rows), tuple(str(buffer.dtype) if buffer is not None else None for buffer in fold_buffers)),
         int(state_head_divisor),
     )
-    if key not in chain_forward_cache:
+    if compile_host is not None or key not in chain_forward_cache:
         summary_cfg, prefill_cfg = build_configs(
             io_dtype,
             state_dtype,
@@ -507,7 +508,7 @@ def build_chain_forward(
                     leading_dim=3
                 ),
             ]
-        chain_forward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_forward_host,
             int(unit_chunks),
             int(b_t),
@@ -574,6 +575,9 @@ def build_chain_forward(
             symbol="frost_la_kda_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_forward_cache[key] = compiled
+        return compiled
     return chain_forward_cache[key]
 
 
@@ -870,6 +874,7 @@ def build_chain_summary(
     stream,
     tail=False,
     tail_enable=None,
+    compile_host=None,
 ):
     """Compile (cached per static config) the summary chain launch over the buffers of one plan; ``pieces``, ``heads_out``
     and ``num_seqs`` are launch arguments."""
@@ -916,7 +921,7 @@ def build_chain_summary(
         bool(tail),
         tail_enable is not None,
     )
-    if key not in chain_summary_cache:
+    if compile_host is not None or key not in chain_summary_cache:
         summary_cfg = kda_summary_f16.build_cfg(
             io_dtype,
             gate_dtype,
@@ -933,7 +938,7 @@ def build_chain_summary(
         )
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        chain_summary_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_summary_host,
             int(unit_chunks),
             int(b_t),
@@ -984,6 +989,9 @@ def build_chain_summary(
             symbol="frost_la_kda_chain_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_summary_cache[key] = compiled
+        return compiled
     return chain_summary_cache[key]
 
 

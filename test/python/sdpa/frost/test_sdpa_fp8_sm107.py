@@ -106,6 +106,15 @@ class TestSparseDecodeForwardRegressions:
 
 
 @requires_rubin
+class TestE4M3PeakedRowTailMass:
+    """Keep the E4M3 peaked-row tail-mass regression in the SM107 CI selection."""
+
+    from sdpa.frost import test_sdpa_fwd_fp8_peaked_row as _peaked
+
+    test_keeps_tail_mass = staticmethod(_peaked.test_e4m3_peaked_row_keeps_tail_mass)
+
+
+@requires_rubin
 class TestD256HalfSplitOrigins:
     """Keep the shared half D256 origin regression in the selected SM107 CI entry."""
 

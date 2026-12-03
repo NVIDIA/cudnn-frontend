@@ -64,6 +64,7 @@ from cudnn.frost.tile_dsl.constants import (
 # The engine-contract record is deliberately SHARED: one lowering builds it, and
 # an arch-specific copy would let the two drift in ways the loader cannot see.
 from cudnn.sdpa.fwd.config_sm100 import TemplateParams, dense_bind_strides
+from cudnn.sdpa.fwd.config_common import rescale_threshold  # noqa: F401 -- re-exported to the sm107 kernel configs
 
 # The d512 2x2-DATAPATH record is shared with the SM100 line too (CfgD512X2 + its arch-neutral geometry checks); this
 # module adds only the Rubin arch facts to it (3-deep sub-chunk rings, DESC_VERSION derived from the layout, the 320 KiB
@@ -1603,12 +1604,6 @@ def tile_k_hw(dtype_qkv: int) -> int:
     wrong on SM10x.
     """
     return 64 if dtype_qkv <= _DTYPE_E5M2 else 16
-
-
-def rescale_threshold(dtype_qkv: int) -> float:
-    """4.0 for FP8/MXFP8 (low precision, rescale aggressively); 8.0 for
-    BF16/FP16 (defer rescale to amortize the alpha == 1 fast path)."""
-    return 4.0 if dtype_qkv <= _DTYPE_E5M2 else 8.0
 
 
 # 14-bit ``start_address`` of a version-0 tcgen05 SMEM descriptor: every
