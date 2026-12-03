@@ -812,6 +812,33 @@ in a fixed order already, so only the slots change. On SM100, at the DeepSeek-V3
 Qwen3-2.4T FC2 shapes (EP4 and EP8, 8192 tokens), the flag adds 8-10 us (0.4-1.6%) of GPU time and
 10-19 us (0.6-2.0%) back to back.
 
+### Streaming input (SM100)
+
+The wrapper can run as the consumer of a concurrent backward dispatch that writes dY (`a_tensor`) and, for MXFP8, its
+scales while the GEMM already runs. Keywords, appended at the end of the signature (defaults leave the call and its
+compiled kernel unchanged):
+
+- `streaming_signal_capacity=None`: the producer releases dY one 256-row M tile at a time through `signal[]` in
+  `streaming_signal_workspace`.
+- `streaming_signal_workspace=None`: the caller-owned contiguous CUDA uint8 workspace, 128-byte aligned, of at least
+  `streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)["total_bytes"]` bytes
+  (`cudnn.gemm.cutedsl.grouped.moe_kernel_helpers`). Reset it before every call with
+  `reset_streaming_signal_workspace(workspace, streaming_signal_capacity=, num_experts=)`; the wrapper never allocates or
+  resets it, and a missing, wrong or unexpected workspace raises `ValueError`.
+- `use_pdl=False`: launch the GEMM as the programmatic dependent of the kernel before it on the stream. The wrapper then
+  enqueues nothing ahead of the GEMM: no amax is allocated, and `generate_dbias` and `deterministic=True` with a
+  `dprob_tensor` raise `ValueError` (their zero fills would run right before the GEMM). dprob is accumulated with
+  atomics into the caller's zeroed `dprob_tensor`.
+- `launch_pdl_dependents_at_entry=False`: let the GEMM's own dependent launch at its entry.
+- `compact_sfa_sf_warp=False` (MXFP8 only): take `sfa_tensor` as compact E8M0 rows `[M, K / 32]` (`K % 512 == 0`).
+
+They apply to the SM100 BF16 and MXFP8 kernels with dense weights and `use_dynamic_sched=True`, join the compile-cache
+and memo keys, and raise `NotImplementedError` on Rubin (SM107) and with JAX arrays. Without `use_pdl`,
+`deterministic=True` keeps dprob bitwise independent of the producer's release order. The contract is in the
+[streaming signal contract](../moe/streaming_signal_contract.md) (sections 1, 4a and 4c). Tests:
+`test/python/gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal.py` and
+`test_grouped_gemm_blockscaled_streaming_signal_determinism.py`.
+
 ### Wrapper Return Values
 
 Returns a `TupleDict` (dictionary + tuple unpacking):
