@@ -255,7 +255,8 @@ Indexing and memory:
 Barriers and synchronization:
 - **A named barrier reached from a warp-role branch is a subset barrier.** `pipeline.NamedBarrier` defaults to the aligned-CTA form; lower `barrier_cta_arrive` and `barrier_cta_sync` with `aligned=False` (split-phase protocols, TMEM alloc/dealloc gates). Do not call `TmemAllocator.wait_for_alloc()` there (it rebuilds an aligned barrier). In inline PTX, `bar.sync` is `barrier.sync.aligned`; use `barrier.sync`. Spell subset barriers via `tile_dsl.barrier.named_barrier_sync_unaligned`. Run `compute-sanitizer --tool synccheck` and inspect PTX. Detector: `test_rendering_pins_the_convention` in `test/python/gemm/frost/swiglu_decode/test_swiglu_fp4_decode.py` (five `barrier.sync`, three `bar.sync`).
 - A nonblocking barrier arrival must complete before the same warp reuses that barrier; use a separate barrier for tile completion when consumers can outrun producers. Detector: `test_canonical_jax_glu_hadamard_quant_delayed_act`.
-- An `empty` mailbox acknowledgement must order prior reads before the producer overwrites (write-after-read, even for read-only consumers); `bar.warp.sync` is insufficient. Keep the MoE scheduler's release arrives. Detector: `test_moe_block_scale_mailbox_acknowledgements_order_prior_reads` in `gemm/frost/test_template_epilogue_parity.py`. Rule 11 is the general form.
+- An `empty` mailbox acknowledgement must order prior reads before the producer overwrites (write-after-read, even for read-only consumers); `bar.warp.sync` is insufficient. Keep the MoE scheduler's release arrives. Detector: the `mailbox-release` rule of `scripts/check_python_invariants.py` (pre-commit hook `python-source-invariants`). Rule 11 is the general form.
+- **A singleton tiled output dimension can lose an out-of-range CTA coordinate.** For discrete fixed-N GLU, CuTe may compact `RestN=1` to stride zero: excess cluster-N CTAs then alias valid C/D TMA stores instead of receiving an out-of-bounds coordinate. Predicate output stores and amax on the logical tile bound, while all CTAs keep participating in pipelines/barriers; retain explicit SF bounds. Detector: `test_gate_then_up_interleave128_feature_matrix` with F128 and cluster-N 2/4, both branch layouts.
 - **TMA-store epilogue buffer reuse.** Every `PipelineTmaStore.producer_commit()` needs a `producer_acquire()` in the issuing thread before the buffer is rewritten (after commit before the barrier, or before the next write). `producer_tail()` waits only at exit; another store's acquire can mask a missing one, so check every configuration that drops it (#2350). Detectors: `gemm/cutedsl/test_tma_store_buffer_reuse.py` (host-only), `gemm/cutedsl/test_grouped_gemm_glu.py::test_rubin_mxfp8_glu_without_c_matches_with_c`.
 - **`griddepcontrol.launch_dependents` behind warp-role branches fires at the first role reaching it.** Name the role in "released at the end" and document the consumer's obligation to issue its own wait. Detector: `test_dependent_that_waits_reads_the_eager_bytes` (SwiGLU FP4 decode); rendering pin counts one `launch_dependents`.
 
@@ -291,6 +292,11 @@ Performance claims:
 ## The public function contract
 
 Public functions (`cudnn.ops.<op>_<direction>(...)` / `..._jax(...)`, see `docs/operations/api_conventions.md`) allocate outputs and return them in a stable documented order. PyTorch functions return a **`TupleDict`**; JAX functions return a plain tuple or dict (`jax.jit` rejects `TupleDict`).
+
+`linear_attention/frost/jax_launch.py` records each FROST plan's host and
+constexpr arguments through the builder's `compile_host` hook and binds XLA
+buffers through the same plan. Keep recordings local to the plan so concurrent
+traces each retain their own launch arguments.
 
 JAX: tracers do not reveal buffer placement. A default device may supply tuning properties only if launch and scratch sizes stay valid on every supported execution device. Pin the compiler architecture and query shared-memory limits for the build device; unrelated GPUs must not affect eligibility. Cache launchers by full configuration including device. Tests use `jax.default_device` without hiding other GPUs and reuse jitted functions on non-default devices with changed inputs and gradients (`test/python/norm/jax/test_norm_jax.py`).
 

@@ -172,6 +172,7 @@ def _capture_replay(g, vp, ws, cudnn_handle, mutate, check):
         (D128, torch.float16, False, (2, 4), "causal"),
         (D128, torch.bfloat16, False, (2, 1), "none"),
         (D128, torch.bfloat16, False, (1, 4), "causal"),
+        (D128, torch.bfloat16, False, (2, 4), "padded"),
     ],
     ids=lambda v: v if isinstance(v, str) else None,
 )

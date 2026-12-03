@@ -16,8 +16,8 @@ The output epilogue reuses the exchange storage in two rounds.
 
 The quantization contract matches the SM120 per-tensor FP8 engine: Q/K/V are
 already quantized, device descales are applied in-kernel, and P receives a
-fixed 2**8 cast bias whose inverse is folded into O. Reciprocal Scale_S and
-Descale_S do not enter the stateless execution ABI. Output may be FP16, BF16,
+fixed 2**8 cast bias whose inverse is folded into O. Scale_S * Descale_S
+scales O, as on the backend engines. Output may be FP16, BF16,
 E4M3, or E5M2; LSE is fp32 and Amax_O measures the scaled pre-cast output.
 Each runtime head dimension is a multiple of 16; TMA zero-fills to 512.
 Q/K/V/O bind declared BSHD strides natively, compact or padded in 16-byte
@@ -35,7 +35,7 @@ import cuda.bindings.driver as cuda_driver
 import cutlass
 import cutlass.experimental.cuda as cuda
 import cutlass.cute as cute
-from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax, _scale_or_one
+from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax, _scale_or_one, _s_gain
 
 from cutlass.experimental import primitives as prims
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16
@@ -87,8 +87,8 @@ PREPARED_KV_TAIL_NATIVE = True
 # module. A direct import uses dense e4m3 defaults.
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams(dtype_qkv=DTYPE_E4M3))
 
-# P -> fp8 cast bias (BAKED constant — NOT cuDNN's Scale_S; that pair is
-# accepted and ignored). P is quantized as P * 2**P_CAST_LOG2_SCALE via the
+# P -> fp8 cast bias (BAKED constant — NOT cuDNN's Scale_S, which only
+# scales O here). P is quantized as P * 2**P_CAST_LOG2_SCALE via the
 # exp2 bias: the online softmax adopts every new row max, so P <= 1 and the
 # cast peaks at 2^8 = 256, below the e4m3 maximum of 448. P is relative to the
 # row max, not normalized, so in a peaked long row the other keys sit far below
@@ -763,7 +763,7 @@ class SM120FusedMultiHeadAttentionForward:
                 # P stays in registers at the C-fragment coordinates; mma_pv
                 # redistributes it to the k32 A layout with shfl. The cast
                 # carries the baked 2^P_CAST_LOG2_SCALE bias only; graph
-                # Scale_S/Descale_S never reach the kernel.
+                # Scale_S/Descale_S scale O, not P.
                 p_regs[k_frag * 2 + row_half] = fp32_to_fp8x2(p0, p1, dtype=self.in_dtype)
 
             # Reduce tile_sum across the four lanes that own one Q row.
@@ -1705,6 +1705,8 @@ class SM120FusedMultiHeadAttentionForward:
         scale_o_t: Optional[cute.Tensor],
         thd_origins=None,
         thd_origin_specs: cutlass.Constexpr = None,
+        descale_s_t: Optional[cute.Tensor] = None,
+        scale_s_t: Optional[cute.Tensor] = None,
     ) -> None:
         """SM120 FMHA prefill kernel.
 
@@ -1738,6 +1740,8 @@ class SM120FusedMultiHeadAttentionForward:
         :param descale_v_t: ``(1,)`` fp32 device descale of V.
         :param scale_o_t: ``(1,)`` fp32 device Scale_O, applied before the O cast.
         """
+        # Scale_S * Descale_S scale O, as on the backend engines; P keeps its own cast bias.
+        o_scale_fused = o_scale_fused * _s_gain(scale_s_t, descale_s_t)
         if cutlass.const_expr(self.split_kv > 1 and amax_o is not None):
             _initialize_split_amax(amax_o)
         descale_q = cutlass.Float32(cutlass.make_array_view(descale_q_t)[0])
@@ -1936,6 +1940,8 @@ class SM120FusedMultiHeadAttentionForward:
         prepared: cutlass.Constexpr[bool] = False,
         thd_origins=None,
         thd_origin_specs: cutlass.Constexpr = None,
+        descale_s_t: Optional[cute.Tensor] = None,
+        scale_s_t: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch the SM120 cutlass FMHA kernel.
 
@@ -2188,6 +2194,8 @@ class SM120FusedMultiHeadAttentionForward:
             scale_o_t,
             thd_origins=thd_origins,
             thd_origin_specs=thd_origin_specs,
+            descale_s_t=descale_s_t,
+            scale_s_t=scale_s_t,
         ).launch(
             grid=grid,
             block=(self.threads_per_cta, 1, 1),

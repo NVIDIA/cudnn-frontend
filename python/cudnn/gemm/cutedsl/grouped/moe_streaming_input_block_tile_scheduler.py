@@ -128,12 +128,13 @@ def streaming_signal_workspace_bytes_after_counter(streaming_signal_capacity: in
 
 
 @cute.jit
-def _spin_until_at_least(ptr, floor: Int32) -> Int32:
+def _spin_until_at_least(ptr, floor: Int32, dtype: cutlass.Constexpr = Int32) -> Int32:
     """Block, without bound, until ``*ptr >= floor`` and return it, acquiring the writer's earlier stores.
+    ``dtype`` is the pointee type (Int64 for int64 padded_offsets); the value is narrowed to Int32.
     One load point in the loop: a load ahead of it would make the compiler duplicate the loop."""
     value = Int32(floor - 1)
     while value < floor:
-        value = cute.arch.load(ptr.llvm_ptr, Int32, sem="acquire", scope="gpu")
+        value = Int32(cute.arch.load(ptr.llvm_ptr, dtype, sem="acquire", scope="gpu"))
     return value
 
 
@@ -362,7 +363,7 @@ class MoEStreamingInputBlockSignalTileScheduler:
         layout_entries = self.expert_freq_offsets.iterator + (-1)
         for j in cutlass.range_constexpr(ceil_div(layout_entry_count, cute.arch.WARP_SIZE)):
             layout_entry_idx = cutlass.min(lane_idx + j * cute.arch.WARP_SIZE, layout_entry_count - 1)
-            _spin_until_at_least(layout_entries + layout_entry_idx, 0)
+            _spin_until_at_least(layout_entries + layout_entry_idx, 0, self.expert_freq_offsets.element_type)
         cute.arch.sync_warp()
 
     def _state_region_ptr(self, region: cutlass.Constexpr):
@@ -401,7 +402,7 @@ class MoEStreamingInputBlockSignalTileScheduler:
     def _expert_end_m_tile(self, expert: Int32) -> Int32:
         """One past the last M tile of ``expert``: the offsets are padded to whole M tiles and each one is where its
         expert ENDS, so an expert starts where the one before it ends.  A slot is one M tile (see ``__init__``)."""
-        return self.expert_freq_offsets[expert] // const_expr(self.slot_rows)
+        return Int32(self.expert_freq_offsets[expert]) // const_expr(self.slot_rows)
 
     @cute.jit
     def _expert_first_m_tile(self, expert: Int32) -> Int32:

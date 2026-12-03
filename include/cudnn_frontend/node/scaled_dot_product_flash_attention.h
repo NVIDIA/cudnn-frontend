@@ -44,18 +44,6 @@ promote_1d_index_tensor_to_4d(std::shared_ptr<Tensor_attributes> const& tensor) 
     }
 }
 
-// Byte span of a workspace tensor packed (ragged) over the token axis: the sequence axis is
-// bounded by max_total_seq_len instead of dim[2], every other axis contributes its own extent.
-// Sizing from stride[2] alone under-allocates any layout whose per-token footprint is not
-// stride[2] -- e.g. head-major [h, t] stats, where stride[2] == 1.
-inline int64_t
-ragged_workspace_size(int64_t max_total_seq_len,
-                      std::vector<int64_t> const& dim,
-                      std::vector<int64_t> const& stride,
-                      int64_t elem_size) {
-    return ((max_total_seq_len - 1) * stride[2] + (dim[1] - 1) * stride[1] + (dim[3] - 1) * stride[3] + 1) * elem_size;
-}
-
 namespace attn::score_modifiers {
 
 // clang-format off
@@ -202,6 +190,16 @@ class SDPANodeBase : public NodeCRTP<DerivedT> {
         auto const& descale_q = descale_q_it->second;
         return (descale_q->get_data_type() == DataType_t::FP8_E8M0 &&
                 descale_q->get_reordering_type() == TensorReordering_t::F8_128x4);
+    }
+
+    // A bottom-right band with no left bound masks nothing when Q holds at most one row per sequence (Q's row dim
+    // bounds every sequence's rows in the padded, ragged and paged layouts alike). The expansion leaves it out:
+    // with it, the backend picks a decode plan up to ~50x slower than for the unmasked graph (GitHub #3024).
+    bool
+    band_masks_nothing() const {
+        return attributes.inputs.at(input_names::Q)->get_dim()[2] == 1 && !attributes.left_bound.has_value() &&
+               attributes.diagonal_alignment == DiagonalAlignment_t::BOTTOM_RIGHT &&
+               attributes.right_bound.has_value() && attributes.right_bound.value() >= 0;
     }
 
     // Helper function to infer KV sequence length
@@ -989,7 +987,7 @@ class CompositeSDPANode : public SDPANodeBase<CompositeSDPANode> {
         }
 
         // Apply (bottom-right) causal masking (with right bound) and/or set the left bound
-        if (attributes.left_bound.has_value() || attributes.right_bound.has_value()) {
+        if ((attributes.left_bound.has_value() || attributes.right_bound.has_value()) && !band_masks_nothing()) {
             auto graph_                  = std::make_shared<Graph>();
             std::shared_ptr<INode> node_ = std::static_pointer_cast<INode>(graph_);
             node_->context               = this->context;
@@ -1241,6 +1239,19 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
     int64_t softmax_sum_size = 0;
     std::shared_ptr<Tensor_attributes> alibi_slopes;
     int64_t alibi_slopes_size = 0;
+
+    // Byte span of a workspace tensor packed (ragged) over the token axis: the sequence axis is
+    // bounded by max_total_seq_len instead of dim[2], every other axis contributes its own extent.
+    // Sizing from stride[2] alone under-allocates any layout whose per-token footprint is not
+    // stride[2] -- e.g. head-major [h, t] stats, where stride[2] == 1.
+    static int64_t
+    ragged_workspace_size(int64_t max_total_seq_len,
+                          std::vector<int64_t> const& dim,
+                          std::vector<int64_t> const& stride,
+                          int64_t elem_size) {
+        return ((max_total_seq_len - 1) * stride[2] + (dim[1] - 1) * stride[1] + (dim[3] - 1) * stride[3] + 1) *
+               elem_size;
+    }
 
     mutable bool has_workaround_padding_mask         = false;  // Will be edited in pre_validate_node()
     mutable int32_t s_q_for_workaround_padding_mask  = 0;      // Will be edited in pre_validate_node()
@@ -2561,7 +2572,7 @@ class UnifiedSDPANode : public SDPANodeBase<UnifiedSDPANode> {
         }
 
         // Optional casual masking
-        if (attributes.left_bound.has_value() || attributes.right_bound.has_value()) {
+        if ((attributes.left_bound.has_value() || attributes.right_bound.has_value()) && !band_masks_nothing()) {
             if (!subgraph) init_subgraph();
 
             auto s_q         = attributes.inputs[input_names::Q]->get_dim()[2];

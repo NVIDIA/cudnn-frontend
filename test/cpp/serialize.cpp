@@ -248,6 +248,37 @@ TEST_CASE("Plan metadata validates sibling UID and workspace representations", "
     REQUIRE_THROWS_AS(md::parse(duplicate), std::exception);
 }
 
+TEST_CASE("Plan metadata reads caller-bindable runtime scalars", "[serialize][plan_metadata][host][scalar]") {
+    namespace fe = cudnn_frontend;
+    namespace md = fe::graph::plan_serialization_detail;
+    json base{{"cudnn_backend_data", "opaque"},
+              {"variant_pack_uids", json::array({1, 4, 7})},
+              {"fe_workspace_size", 0},
+              {"variant_pack_replacements", json::array()},
+              {"behavior_notes", json::array({json::array()})}};
+    base["pass_by_values"] = {{"4", fe::graph::Tensor_attributes(0.125F).get_pass_by_value().value()},
+                              {"7", fe::graph::Tensor_attributes(2.0F).get_pass_by_value().value()}};
+    // A payload written before the field existed has unknown ownership, unlike an empty list.
+    auto const legacy = md::parse(base);
+    REQUIRE_FALSE(legacy.runtime_scalars_recorded);
+    REQUIRE(legacy.runtime_scalars.empty());
+    auto none                   = base;
+    none["runtime_scalar_uids"] = json::array();
+    auto const graph_owned      = md::parse(none);
+    REQUIRE(graph_owned.runtime_scalars_recorded);
+    REQUIRE(graph_owned.runtime_scalars.empty());
+    auto declared                   = base;
+    declared["runtime_scalar_uids"] = json::array({7});
+    REQUIRE(md::parse(declared).runtime_scalars_recorded);
+    REQUIRE(md::parse(declared).runtime_scalars == std::unordered_set<int64_t>{7});
+    for (auto value : {json::array({1}), json::array({7, 7}), json::array({1.5}), json(7)}) {
+        auto bad                   = base;
+        bad["runtime_scalar_uids"] = value;
+        INFO(value.dump());
+        REQUIRE_THROWS_AS(md::parse(bad), std::exception);
+    }
+}
+
 TEST_CASE("Plan metadata resolves ragged offset records before validation", "[serialize][plan_metadata][ragged]") {
     namespace fe = cudnn_frontend;
     namespace md = fe::graph::plan_serialization_detail;

@@ -64,7 +64,8 @@ experts, BF16 uses:
 - dense `B`: `(N, K, L)`, K-major stride `(K, 1, N*K)`, BF16;
 - discrete `b_ptrs`: contiguous CUDA int64 pointers to expert `(N, K)` BF16
   matrices, with `n=N`, `b_dtype=torch.bfloat16`, and `b_major="k"` or `"n"`;
-- `padded_offsets`: `(L,)`, stride `(1,)`, int32 cumulative 256-aligned ends;
+- `padded_offsets`: `(L,)`, stride `(1,)`, int32 or int64 cumulative 256-aligned ends
+  (values fit in int32);
 - `alpha`: `(L,)`, FP32; `prob`: `(M, 1, 1)`, stride `(1, 1, 1)`, FP32;
 - optional bias: `(N, L)`, stride `(1, N)`, BF16/FP16/FP32;
 - `C`: `(M, N, 1)`, stride `(N, 1, M*N)`;
@@ -143,27 +144,25 @@ Specialized GLU + Hadamard kernels have their own supported tile metadata.
 This is a separate constraint from the existing token alignment: expert
 token counts still follow the 256-row padded-offset contract.
 
-The existing GEMM uses a nested TMA view to address canonical weights as
-32-channel gate/up pairs. Scale-factor loads pair complete 128-row scale
-atoms, then rearrange their four-byte quarters in shared memory before the
-scale transfer to tensor memory. The one-CTA kernel performs this work in
-the MMA warp. In the two-CTA kernel, each CTA waits for its own scale-factor
-TMA loads and reorders the scales with a dedicated warp. The peer publishes
-these shared-memory writes with a shared-restricted release fence and a
-relaxed cluster barrier arrival; the consuming warp uses a matching cluster
-acquire. This avoids ordering unrelated global-memory work at every K stage.
-The existing GEMM pipeline still controls stage reuse and waits for A, B and
-SFA separately, so a completed scale reorder cannot release a stage early.
-BF16 needs only the operand/output views. Bias loads and saved-C stores
-use the matching view. No persistent weight permutation or additional global
-repacking kernel is required. Pair this forward option with
+For canonical block-scaled weights, nested TMA views load 128 gate channels
+followed by 128 up channels. Weight-scale loads pair complete 128-row
+F8_128x4 atoms, preserving their internal swizzle. The existing AB pipeline
+covers A, B, SFA and SFB completion; no SFB permutation, dedicated reorder
+warp or separate cross-CTA scale handshake is needed. The epilogue pairs the
+two accumulator halves and waits until overlapping TMEM columns have been
+consumed before releasing them. Both 1CTA and 2CTA configurations retain
+this behavior without new alignment or padding requirements.
+
+BF16 keeps its existing operand/output views. Bias loads and saved-C stores
+retain their canonical address mapping; no persistent weight permutation or
+additional global repacking kernel is required. Pair this forward option with
 `glu_layout="gate_then_up"` in [dGLU](grouped_gemm_dglu.md), which consumes C
 and writes FC1 gradients in the same canonical order.
 
 The remaining block-scaled examples use the default interleaved layout unless
 they explicitly select `gate_then_up`.
 
-#### Measured canonical-layout cost
+#### Historical canonical-layout cost (interleave32 inside the kernel)
 
 On GB200 SM100 (2026-11-10 UTC), a balanced DeepSeek-V3 MoE workload with
 H=7168, F=2048, 256 experts, top-8, EP8/TP1 and one 4096-token microbatch per
@@ -171,7 +170,8 @@ EP rank has 32 local groups, each with M=1024. FC1 has `(M,N,K)=(1024,4096,7168)
 FC2 dgrad plus dSwiGLU has `(1024,2048,7168)`. Total local rows are 32768.
 No token or channel padding is added for this shape.
 
-The following captured-device measurements include the descriptor fence fix
+These historical measurements predate the interleave128 scale-load simplification
+and do not measure the current canonical kernel. The captured-device measurements include the descriptor fence fix
 described below and use preallocated outputs, saved BF16 C and identical
 logical payloads/scales. All rows use `(256,256)` tiles and `(2,1)` clusters
 in both layouts. Each comparison has 24 paired repetitions of 30-call graph
@@ -209,7 +209,7 @@ Profiling isolated the earlier threefold two-CTA slowdown to scale-factor
 synchronization, rather than the canonical B TMA view. With uniform scale
 factors, a diagnostic that omitted only their reorder matched interleaved32
 time. Local scale-load completion and the shared-restricted publication
-sequence above remove the expensive cross-CTA notification and broad release
+sequence used in that implementation removed the expensive cross-CTA notification and broad release
 ordering while retaining the required memory-ordering guarantees.
 
 The default interleaved32 arithmetic and layout are preserved. The forward
@@ -649,7 +649,7 @@ Providing both or neither raises `ValueError`.
 - **Scale factor tensors**: Same as contiguous swiglu (SFA, SFB, SFD_row, SFD_col)
   - SFB (discrete mode): use `sfb_ptrs` (1-D int64 device tensor of per-expert SFB pointers)
 
-- **Group offsets**: `padded_offsets` -- shape `(L,)`, dtype `int32`
+- **Group offsets**: `padded_offsets` -- shape `(L,)`, dtype `int32` or `int64` (values fit in int32)
 
 - **Scaling tensors**: `alpha` shape `(L,)`, `prob` shape `(valid_m, 1, 1)`, `amax` shape `(L, 1)`, `norm_const` shape `(1,)`
 
