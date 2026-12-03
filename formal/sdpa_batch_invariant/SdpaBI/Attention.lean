@@ -8,7 +8,9 @@
 /-!
 # The SM90 batch-invariant SDPA forward class
 
-The class computed by `python/cudnn/sdpa/fwd/kernels/sm90/f16_three_wg/kernel.py` under `batch_invariant`
+The classes computed by `python/cudnn/sdpa/fwd/kernels/sm90/f16_three_wg/kernel.py` under `batch_invariant` and by
+`python/cudnn/sdpa/fwd/kernels/sm100/d128_f16_single_q/kernel.py` under `BI` (`sm90Class`, `sm100Class`; the SM100 form
+differs in the walk order, the lazy max in scaled units and the exp2 columns, see `tileStep`)
 (`online_softmax_bi`, `bi_merge_state`, `bi_normalize`). The model is per logical row: the row's identity (its query token
 and head, hence its own K and V) is the leaf index of every score and value term, so the theorems quantify over every row.
 A causal row at position `p` sees the keys `[lo, p + 1)` (`lo` from the optional window); a non-causal row sees `[0, kvLen)`.
@@ -30,7 +32,7 @@ Per row and output column `d`, with `c = scale * log2(e)` and `nc = -c`:
 
 Tile and chunk boundaries are absolute, so the term of a token depends only on its position and window (causal) or its
 request's key count (non-causal), and on its row: never on the batch, the layout (dense, ragged, paged), the query length or
-the placement knobs. Not modelled, and covered by bitwise GPU tests (`test/python/sdpa/frost/test_sdpa_fwd_bi_sm90.py`):
+the placement knobs. Not modelled, and covered by bitwise GPU tests (`test/python/sdpa/frost/test_sdpa_fwd_bi.py`):
 the plumbing (TMA, barriers, the P and factor hand-offs between warpgroups), the instruction semantics (`score`, `pv`,
 `ex2`, `lg2`), the exact operations whose association the model fixes canonically (`fmax`; the commutativity of `add`, see
 `Butterfly`), the null steps (a tile with no visible key for a row, exact up to the sign of a zero that the epilogue's
@@ -49,6 +51,10 @@ inductive ATerm where
   | rcp (a : ATerm)
   | fmax (a b : ATerm)
   | ex2 (a : ATerm)
+  | ex2e (a : ATerm)
+  | fmin (a b : ATerm)
+  | safe (a : ATerm)
+  | lazyMax (m cur : ATerm)
   | lg2 (a : ATerm)
   | cvt (a : ATerm)
   | nil
@@ -87,6 +93,9 @@ structure Params where
   d : Nat
   causal : Bool
   kvLen : Nat
+  asc : Bool
+  lazy : Bool
+  e2e : Bool
 
 def loOf (p : Nat) (win : Int) : Nat := if win < 0 then 0 else ((p : Int) - win).toNat
 def loMode (causal : Bool) (p : Nat) (win : Int) : Nat := if causal then loOf p win else 0
@@ -101,10 +110,13 @@ structure Core where
   L : Nat
   row : Nat
   d : Nat
+  asc : Bool
+  lazy : Bool
+  e2e : Bool
 
 def Params.lo (P : Params) : Nat := loMode P.causal P.p P.win
 def Params.L (P : Params) : Nat := LMode P.causal P.p P.kvLen
-def Params.core (P : Params) : Core := ⟨P.tbits, P.cpt, P.sumOrder, P.lo, P.L, P.row, P.d⟩
+def Params.core (P : Params) : Core := ⟨P.tbits, P.cpt, P.sumOrder, P.lo, P.L, P.row, P.d, P.asc, P.lazy, P.e2e⟩
 
 def Core.T (G : Core) : Nat := 2 ^ G.tbits
 
@@ -148,17 +160,32 @@ def slice : List ATerm → ATerm
 def pvFold (o0 : ATerm) (pcast : List ATerm) (k0 d : Nat) : ATerm :=
   (List.range (pcast.length / 16)).foldl (fun acc j => .pv acc (slice ((pcast.drop (16 * j)).take 16)) (k0 + 16 * j) d) o0
 
-/-- `online_softmax_bi` on a present tile `t`. -/
+def neg (a : ATerm) : ATerm := .mul a (.const "-1.0")
+
+/-- The exp2 of tile column `i`: under `e2e`, the last 4 of every 16 columns run the FMA-pipe polynomial (`ex2e`). -/
+def ex2Col (e2e : Bool) (i : Nat) (a : ATerm) : ATerm := if e2e = true ∧ i % 16 ≥ 12 then .ex2e a else .ex2 a
+
+/-- The tile step on a present tile `t`. SM90 (`online_softmax_bi`): the exact max in raw score units. SM100 (`lazy`,
+`kernels/sm100/d128_f16_single_q/kernel.py` under `BI`): the max in scaled units, updated only past the rescale
+threshold (`lazyMax`), with its 0-substituted form (`safe`) in the exponents. -/
 def tileStep (G : Core) (st : State) (t : Nat) : State :=
   let keys := (List.range G.T).map (fun i => t * G.T + i)
   let scores : List (Option ATerm) := keys.map (fun k => if G.visible k then some (.score G.row k) else none)
   let mT := (ptree ATerm.fmax G.tbits scores).getD (.const "-inf")
-  let mNew := ATerm.fmax st.m mT
-  let alpha := ATerm.ex2 (.add (.mul st.m c) (.mul mNew nc))
-  let nms := ATerm.mul mNew nc
-  let probs : List ATerm := scores.map (fun s => match s with | some s => .ex2 (.fma s c nms) | none => zero)
-  let rT := (ptree ATerm.add G.tbits (G.sumOrder.map (fun i => some (probs.getD i zero)))).getD zero
-  ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (probs.map ATerm.cvt) (t * G.T) G.d⟩
+  if G.lazy then
+    let mNew := ATerm.lazyMax st.m (.mul mT c)
+    let alpha := ATerm.ex2 (.fmin (.add (.safe st.m) (neg (.safe mNew))) zero)
+    let probs : List ATerm :=
+      (List.range G.T).map (fun i => match scores.getD i none with | some s => ex2Col G.e2e i (.fma s c (neg (.safe mNew))) | none => zero)
+    let rT := (ptree ATerm.add G.tbits (G.sumOrder.map (fun i => some (probs.getD i zero)))).getD zero
+    ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (probs.map ATerm.cvt) (t * G.T) G.d⟩
+  else
+    let mNew := ATerm.fmax st.m mT
+    let alpha := ATerm.ex2 (.add (.mul st.m c) (.mul mNew nc))
+    let nms := ATerm.mul mNew nc
+    let probs : List ATerm := scores.map (fun s => match s with | some s => .ex2 (.fma s c nms) | none => zero)
+    let rT := (ptree ATerm.add G.tbits (G.sumOrder.map (fun i => some (probs.getD i zero)))).getD zero
+    ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (probs.map ATerm.cvt) (t * G.T) G.d⟩
 
 /-- `bi_merge_state` / `bi_merge_output`: the running state `a` with the finished chunk `b`. -/
 def merge (a b : State) : State :=
@@ -168,11 +195,23 @@ def merge (a b : State) : State :=
   let a2 := ATerm.ex2 (.add (.mul b.m c) nms)
   ⟨m, .fma b.l a2 (.mul a.l a1), .fma b.o a2 (.mul a.o a1)⟩
 
-/-- A chunk: its present tiles in descending order from the init state. -/
-def chunkState (G : Core) (j : Nat) : State := (G.tilesOfChunk j).reverse.foldl (tileStep G) initState
+/-- The merge with the max in scaled units (`kernel._bi_merge`, `bi_fixup` folding ascending). -/
+def mergeScaled (a b : State) : State :=
+  let m := ATerm.fmax a.m b.m
+  let a1 := ATerm.ex2 (.add a.m (neg m))
+  let a2 := ATerm.ex2 (.add b.m (neg m))
+  ⟨m, .fma b.l a2 (.mul a.l a1), .fma b.o a2 (.mul a.o a1)⟩
 
-/-- The fused row: its present chunks merged in descending order from the init state. -/
-def fused (G : Core) : State := G.presentChunks.reverse.foldl (fun acc j => merge acc (chunkState G j)) initState
+def Core.merge (G : Core) : State → State → State := if G.lazy then mergeScaled else SdpaBI.merge
+
+/-- The walk order of tiles in a chunk and of chunks in a row: SM90 descending, SM100 ascending. -/
+def Core.order (G : Core) (xs : List Nat) : List Nat := if G.asc then xs else xs.reverse
+
+/-- A chunk: its present tiles in the walk order from the init state. -/
+def chunkState (G : Core) (j : Nat) : State := (G.order (G.tilesOfChunk j)).foldl (tileStep G) initState
+
+/-- The fused row: its present chunks merged in the walk order from the init state. -/
+def fused (G : Core) : State := (G.order G.presentChunks).foldl (fun acc j => G.merge acc (chunkState G j)) initState
 
 def epilogue (st : State) : ATerm := .cvt (.add (.mul st.o (.rcp st.l)) zero)
 
@@ -184,11 +223,14 @@ def ln2 : ATerm := .const "ln2"
 def log2e : ATerm := .const "log2e"
 def sink : ATerm := .sym "sink"
 
-def lse2Of (st : State) : ATerm := .add (.mul st.m c) (.lg2 st.l)
-def lseEOf (st : State) : ATerm := .mul (lse2Of st) ln2
+/-- The final max in scaled units: SM90 stores raw scores (`mul(m, c)`), the SM100 class scaled ones. -/
+def scaledMax (lazy : Bool) (m : ATerm) : ATerm := if lazy then m else .mul m c
 
-def lse2 (P : Params) : ATerm := lse2Of (fused P.core)
-def lseE (P : Params) : ATerm := lseEOf (fused P.core)
+def lse2Of (lazy : Bool) (st : State) : ATerm := .add (scaledMax lazy st.m) (.lg2 st.l)
+def lseEOf (lazy : Bool) (st : State) : ATerm := .mul (lse2Of lazy st) ln2
+
+def lse2 (P : Params) : ATerm := lse2Of P.lazy (fused P.core)
+def lseE (P : Params) : ATerm := lseEOf P.lazy (fused P.core)
 
 /-- The sink merge of a final state: `t = fmax(mul(m, c), s2)`, `a = ex2(ms - t)`, `l' = fma(l, a, ex2(s2 - t))`. -/
 structure SinkState where
@@ -198,8 +240,8 @@ structure SinkState where
   o : ATerm
   deriving DecidableEq, Repr
 
-def sinkMerge (st : State) : SinkState :=
-  let ms := ATerm.mul st.m c
+def sinkMerge (lazy : Bool) (st : State) : SinkState :=
+  let ms := scaledMax lazy st.m
   let s2 := ATerm.mul sink log2e
   let top := ATerm.fmax ms s2
   let a := ATerm.ex2 (.add ms (.mul top (.const "-1.0")))
@@ -208,8 +250,8 @@ def sinkMerge (st : State) : SinkState :=
 def epilogueSink (s : SinkState) : ATerm := .cvt (.add (.mul s.o (.mul s.a (.rcp s.l))) zero)
 def lse2SinkOf (s : SinkState) : ATerm := .add s.top (.lg2 s.l)
 
-def outputSink (P : Params) : ATerm := epilogueSink (sinkMerge (fused P.core))
-def lse2Sink (P : Params) : ATerm := lse2SinkOf (sinkMerge (fused P.core))
+def outputSink (P : Params) : ATerm := epilogueSink (sinkMerge P.lazy (fused P.core))
+def lse2Sink (P : Params) : ATerm := lse2SinkOf (sinkMerge P.lazy (fused P.core))
 
 /-! ## The visible range: mask mode and position only -/
 
@@ -238,10 +280,10 @@ theorem tiles_absolute (P Q : Params) (j : Nat) (hp : P.p = Q.p) (hw : P.win = Q
 /-- Slot `j` of the workspace holds chunk `j`'s state, whatever CTA `σ` computed it on. -/
 def workspace (P : Params) (_σ : Nat → Nat) (j : Nat) : State := chunkState P.core j
 
-/-- The fixup merges the present slots in the fused order (descending) from the init state. -/
-def fixup (ws : Nat → State) (js : List Nat) : State := js.reverse.foldl (fun acc j => merge acc (ws j)) initState
+/-- The fixup merges the present slots in the fused walk order from the init state. -/
+def fixup (G : Core) (ws : Nat → State) (js : List Nat) : State := (G.order js).foldl (fun acc j => G.merge acc (ws j)) initState
 
-def splitKernel (P : Params) (σ : Nat → Nat) : ATerm := epilogue (fixup (workspace P σ) P.presentChunks)
+def splitKernel (P : Params) (σ : Nat → Nat) : ATerm := epilogue (fixup P.core (workspace P σ) P.presentChunks)
 
 /-- **The split placement computes the fused class** for every assignment of chunks to CTAs. -/
 theorem splitKernel_eq_fused (P : Params) (σ : Nat → Nat) : splitKernel P σ = output P := rfl
@@ -254,6 +296,12 @@ theorem merge_not_assoc :
     let d : State := ⟨.sym "md", .sym "ld", .sym "od"⟩
     merge (merge a b) d ≠ merge a (merge b d) := by decide
 
+theorem mergeScaled_not_assoc :
+    let a : State := ⟨.sym "ma", .sym "la", .sym "oa"⟩
+    let b : State := ⟨.sym "mb", .sym "lb", .sym "ob"⟩
+    let d : State := ⟨.sym "md", .sym "ld", .sym "od"⟩
+    mergeScaled (mergeScaled a b) d ≠ mergeScaled a (mergeScaled b d) := by decide
+
 /-! ## The launch model -/
 
 /-- A row of a launch: the token's absolute position, its request's key count, its head and its row id. -/
@@ -264,15 +312,20 @@ structure Row where
   row : Nat
   deriving DecidableEq, Repr
 
-/-- The class data of a launch: tile bits, tiles per chunk, the row-sum order, the window and the mask mode. -/
+/-- The class data of a launch: tile bits, tiles per chunk, the row-sum order, the window, the mask mode, the walk
+order, the max-update form and the exp2 form. -/
 structure Class where
   tbits : Nat
   cpt : Nat
   sumOrder : List Nat
   win : Int
   causal : Bool
+  asc : Bool
+  lazy : Bool
+  e2e : Bool
 
-def Class.params (K : Class) (d : Nat) (r : Row) : Params := ⟨K.tbits, K.cpt, K.sumOrder, r.p, K.win, r.row, d, K.causal, r.kvLen⟩
+def Class.params (K : Class) (d : Nat) (r : Row) : Params :=
+  ⟨K.tbits, K.cpt, K.sumOrder, r.p, K.win, r.row, d, K.causal, r.kvLen, K.asc, K.lazy, K.e2e⟩
 
 def rowOutput (K : Class) (d : Nat) (r : Row) : ATerm := output (K.params d r)
 def rowLse (K : Class) (r : Row) : ATerm := lse2 (K.params 0 r)
@@ -364,9 +417,27 @@ def sm90SumOrder : List Nat :=
 /-- The classes `three_wg` computes: 64-key tiles, 8 tiles per 512-key chunk up to a 256-column head tile, and one chunk
 per row for the D512/D576 storage. -/
 def sm90Class (headTile : Nat) (win : Int) (causal : Bool) : Class :=
-  ⟨6, if headTile ≤ 256 then 8 else 0, sm90SumOrder, win, causal⟩
+  ⟨6, if headTile ≤ 256 then 8 else 0, sm90SumOrder, win, causal, false, false, false⟩
 
 theorem sm90SumOrder_perm : sm90SumOrder.length = 64 ∧ sm90SumOrder.Nodup ∧ ∀ k ∈ sm90SumOrder, k < 64 := by
+  native_decide
+
+/-! ## The SM100 / SM103 instance -/
+
+def bitrev5 (j : Nat) : Nat := 16 * (j % 2) + 8 * (j / 2 % 2) + 4 * (j / 4 % 2) + 2 * (j / 8 % 2) + j / 16 % 2
+
+/-- The row-sum leaf order of the SM100 128-key tile (`pointwise.row_sum_sigma`): per 32-key block, keys `k` and `k + 16`
+first, then `+8`, `+4`, `+2`, `+1` (a warp butterfly over keys with xor masks 16..1), then the blocks pairwise. That is the
+adjacent-pairs tree over each block's keys in bit-reversed order, blocks ascending. -/
+def sm100SumOrder : List Nat :=
+  (List.range 128).map (fun s => 32 * (s / 32) + bitrev5 (s % 32))
+
+/-- The classes the single-Q body computes under `BI`: 128-key tiles, 4 tiles per 512-key chunk, ascending, the lazy
+max, `ex2` on every column (the FMA-pipe columns, `e2e`, are off on SM100 / SM103). -/
+def sm100Class (win : Int) (causal : Bool) : Class :=
+  ⟨7, 4, sm100SumOrder, win, causal, true, true, false⟩
+
+theorem sm100SumOrder_perm : sm100SumOrder.length = 128 ∧ sm100SumOrder.Nodup ∧ ∀ k ∈ sm100SumOrder, k < 128 := by
   native_decide
 
 end SdpaBI
