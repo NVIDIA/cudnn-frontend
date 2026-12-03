@@ -226,6 +226,13 @@ def _nwh_center_only(dtype, width, silu, shape):
     return CuTeDSL._get_dsl().get_arch_enum().major == 9 and dtype.width == 16 and width == 7 and not silu and shape[1] <= 256 and shape[2] >= 768
 
 
+def _bounds_token_tile(shape, rows):
+    """Admit the token-tile bound where it was measured: SM10x with every token tile full."""
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    return CuTeDSL._get_dsl().get_arch_enum().major == 10 and shape[1] >= rows and shape[1] % rows == 0
+
+
 @cute.kernel
 def causal_conv1d_bwd_nwc_fused(
     x: cute.Tensor,
@@ -241,7 +248,13 @@ def causal_conv1d_bwd_nwc_fused(
 ):
     """Recompute SiLU in registers and amortize parameter atomics across sequence chunks."""
     channel = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
-    first = cute.arch.block_idx()[1] * rows
+    token_tile = cute.arch.block_idx()[1]
+    if cutlass.const_expr(_bounds_token_tile(x.shape, rows)):
+        # The grid has shape[1] // rows blocks along y, so the remainder leaves the tile unchanged.
+        # It tells the compiler that bound: every token this block touches is then provably in
+        # range, and the range check and branch around most loads and stores below fold away.
+        token_tile = token_tile % (x.shape[1] // rows)
+    first = token_tile * rows
     batch = cute.arch.block_idx()[2]
     compute = dw.element_type
     weights = cute.make_rmem_tensor((width,), compute)

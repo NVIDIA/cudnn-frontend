@@ -130,7 +130,7 @@ def test_public_persistent_nondefault_graph_changed_offsets():
         graph.reset()
 
 
-@pytest.mark.parametrize("dense_shape", [(2, 32, 256), (8, 8192, 2048)])
+@pytest.mark.parametrize("dense_shape", [(2, 32, 256), (2, 96, 264), (8, 8192, 2048)])
 @pytest.mark.usefixtures("dense_arch")
 def test_public_dense_gradients_and_dispatch(dense_shape):
     from cudnn.causal_conv1d_se.dense import _persistent_shape
