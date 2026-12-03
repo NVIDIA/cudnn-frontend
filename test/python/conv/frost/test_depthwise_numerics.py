@@ -18,10 +18,11 @@ def depthwise_lane():
         pytest.skip(str(exc))
     if cc not in ((10, 0), (10, 3), (10, 7)):
         pytest.skip(f"depthwise requires SM100/103/107, got {cc}")
-    from cutlass.base_dsl.version_info import CUDA_VERSION
+    from cudnn.conv.frost.depthwise_engine import dsl_compiler_error
 
-    if CUDA_VERSION.major != 13:
-        pytest.skip(f"depthwise requires the CUDA 13 DSL compiler, got {CUDA_VERSION}")
+    error = dsl_compiler_error(cc)
+    if error:
+        pytest.skip(error)
 
 
 def run_case(monkeypatch, cudnn_handle, knobs, dtype, geometry, patterns):

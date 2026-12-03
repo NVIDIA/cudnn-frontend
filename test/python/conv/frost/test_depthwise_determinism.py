@@ -41,10 +41,11 @@ def depthwise_runtime(cudnn_handle):
         _require_runtime("conv_depthwise", cc)
     except NotImplementedError as exc:
         pytest.skip(str(exc))
-    from cutlass.base_dsl.version_info import CUDA_VERSION
+    from cudnn.conv.frost.depthwise_engine import dsl_compiler_error
 
-    if CUDA_VERSION.major != 13:
-        pytest.skip(f"depthwise requires the CUDA 13 DSL compiler, got {CUDA_VERSION}")
+    error = dsl_compiler_error(cc)
+    if error:
+        pytest.skip(error)
     previous = cudnn.get_stream(cudnn_handle)
     try:
         cudnn.set_stream(cudnn_handle, torch.cuda.current_stream().cuda_stream)

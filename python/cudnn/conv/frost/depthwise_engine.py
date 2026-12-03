@@ -6,13 +6,26 @@
 from .engine_base import ConvFamilyEngine
 from .depthwise_configs import SELECTOR, require_supported
 
+DSL_COMPILER_FLOORS = {(10, 7): (13, 4)}
 
-def compiler_major():
+
+def dsl_compiler_version():
     # The shared version/target gate runs first. This imports compiler metadata,
     # never a kernel; framework/toolkit versions do not identify the DSL flavor.
     from cutlass.base_dsl.version_info import CUDA_VERSION
 
-    return CUDA_VERSION.major
+    return (int(CUDA_VERSION.major), int(CUDA_VERSION.minor))
+
+
+def dsl_compiler_error(device_cc):
+    compiler = dsl_compiler_version()
+    floor = DSL_COMPILER_FLOORS.get(tuple(device_cc), (13, 0))
+    if compiler[0] == 13 and compiler >= floor:
+        return None
+    return (
+        f"conv_depthwise on compute capability {device_cc[0]}.{device_cc[1]} requires the CUDA 13 CuTe DSL compiler "
+        f"at version {floor[0]}.{floor[1]} or newer; found CUDA {compiler[0]}.{compiler[1]}"
+    )
 
 
 class ConvDepthwiseEngine(ConvFamilyEngine):
@@ -22,9 +35,9 @@ class ConvDepthwiseEngine(ConvFamilyEngine):
 
     def _support(self, graph, device):
         facts = super()._support(graph, device)
-        major = compiler_major()
-        if major != 13:
-            raise NotImplementedError(f"{self.name}: requires the CUDA 13 CuTe DSL compiler; found CUDA {major}")
+        error = dsl_compiler_error(facts.device_cc)
+        if error:
+            raise NotImplementedError(error)
         try:
             require_supported(facts)
         except ValueError as exc:
