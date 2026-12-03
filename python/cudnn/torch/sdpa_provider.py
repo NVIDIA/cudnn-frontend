@@ -143,8 +143,9 @@ def install() -> None:
 # custom ops at the CUDA key. Their autograd wiring is untouched; unlike the
 # dead branch we also serve GQA and causal sliding windows.
 #
-# Later torch versions give these ops a trailing `backend` argument: the
-# backend varlen_attn selected from sdpa_kernel and the SDPA priority order.
+# Later torch versions give these ops a `backend` argument (later still
+# followed by return_lse / grad_lse): the backend varlen_attn selected from
+# sdpa_kernel and the SDPA priority order.
 # There the overrides honor it (_honoring_backend): a call runs here only if
 # it selected cuDNN and _varlen_supported admits it. Every other call goes to
 # the kernel the override replaced, torch's own op body, which runs flash or
@@ -207,7 +208,7 @@ def _varlen_fwd_flash(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_ca
     return output, softmax_lse, rng_state
 
 
-def _varlen_fwd(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal=False, scale=None, window_size=None, enable_gqa=False, seqused_k=None, block_table=None, num_splits=None,):  # fmt: skip
+def _varlen_fwd(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal=False, scale=None, window_size=None, enable_gqa=False, seqused_k=None, block_table=None, num_splits=None, return_lse=False,):  # fmt: skip
     ws = _norm_window(window_size)
     if not _varlen_supported(ws, seqused_k, block_table, num_splits):
         return _varlen_fwd_flash(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_causal, scale, ws, seqused_k, block_table, num_splits)
@@ -251,7 +252,7 @@ def _varlen_fwd_out(out, query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is
     return stats.squeeze(-1).transpose(0, 1).contiguous()  # (T,H,1) -> (H,T) flash convention
 
 
-def _varlen_bwd(grad_out, query, key, value, out, lse, cu_seq_q, cu_seq_k, max_q, max_k, is_causal, rng_state, scale=None, window_size=None,):  # fmt: skip
+def _varlen_bwd(grad_out, query, key, value, out, lse, cu_seq_q, cu_seq_k, max_q, max_k, is_causal, rng_state, scale=None, window_size=None, grad_lse=None,):  # fmt: skip
     ws = _norm_window(window_size)
     if not _varlen_supported(ws):
         calls["bwd_fa2"] += 1  # fwd for this config ran flash too (same predicate)
@@ -290,7 +291,8 @@ def _serves_varlen_fwd(call) -> bool:
 
 
 def _serves_varlen_bwd(call) -> bool:
-    return _varlen_supported(_norm_window(call.get("window_size")))
+    # A gradient reaching the returned lse is Torch's to accept or reject (only FA4 consumes it).
+    return call.get("grad_lse") is None and _varlen_supported(_norm_window(call.get("window_size")))
 
 
 # (op, implementation, the calls it serves, counter for the calls it passes on)
@@ -302,8 +304,8 @@ _VARLEN_OVERRIDES = (
 
 
 def _has_backend_arg(op) -> bool:
-    args = op._schema.arguments
-    return bool(args) and args[-1].name == "backend"
+    # Not necessarily the last argument: later schemas append return_lse / grad_lse after it.
+    return any(a.name == "backend" for a in op._schema.arguments)
 
 
 def _honoring_backend(op, serve, serves, counter):
@@ -314,7 +316,7 @@ def _honoring_backend(op, serve, serves, counter):
     effect now (torch's own op body) as the one to pass calls on to.
     """
     names = [a.name for a in op._schema.arguments]
-    default = op._schema.arguments[-1].default_value
+    default = next(a.default_value for a in op._schema.arguments if a.name == "backend")
     replaced = torch.library.get_kernel(op, "CUDA")
     cudnn_backend = torch.nn.attention.SDPBackend.CUDNN_ATTENTION.value
 

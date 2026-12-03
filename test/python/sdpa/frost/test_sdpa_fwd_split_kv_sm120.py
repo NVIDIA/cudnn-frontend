@@ -581,7 +581,8 @@ def test_sm120_direct_template_stats_base(fp8, q_tile, splits, stats_log2):
     if fp8:
         amax = torch.zeros(1, device="cuda", dtype=torch.int32)
         unit_scale = torch.ones(1, device="cuda")
-        args += [unit_scale.data_ptr()] * 4 + [amax.data_ptr(), None]
+        # descale_q/k/v, scale_o, amax_o, descale_s, scale_s, sf_o.
+        args += [unit_scale.data_ptr()] * 4 + [amax.data_ptr()] + [unit_scale.data_ptr()] * 2 + [None]
     # Dense half and FP8 hosts retain both optional THD-origin ABI slots.
     args += [None, None]
     raw = positional_entry(kernel)
