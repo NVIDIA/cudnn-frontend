@@ -75,7 +75,7 @@ def test_prefix_only_thd_rows_decline_thd_graphs(row, monkeypatch):
 def test_every_offered_plan_serves_padded_thd(fill):
     """End to end, whatever plan the graph is offered must be right on a padded layout whose gaps are poisoned."""
     case = padded(base._thd_case((130, 40, 33), (130, 40, 33), 4, 256, torch.bfloat16, hkv=2), [5, 0, 9], fill)
-    wrong, index = [], 0
+    wrong, index, executed = [], 0, 0
     while True:
         g, vp, (dq_t, dk_t, dv_t) = base._build_thd_bwd_graph(case, hkv=2, stats_layout="token_major")
         g.validate()
@@ -95,9 +95,12 @@ def test_every_offered_plan_serves_padded_thd(fill):
         vp.update({dq_t: dq, dk_t: dk, dv_t: dv})
         ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
         g.execute(vp, ws)
+        executed += 1
         torch.cuda.synchronize()
         try:
             base._check(case, dq, dk, dv, hkv=2)
         except AssertionError as exc:
             wrong.append(f"{name}: {str(exc)[:120]}")
-    assert index > 0 and not wrong, wrong
+    # A graph that no plan serves would pass vacuously: at least one offered plan must have run and been checked.
+    assert executed > 0, f"no offered plan executed (of {index})"
+    assert not wrong, wrong

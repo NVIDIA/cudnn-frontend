@@ -88,8 +88,9 @@ def _packed(shape):
     return strides
 
 
-def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=False):
-    """A built graph and ``run(rows=None) -> {"y", ["rstd"]}`` over freshly allocated, packed outputs.
+def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=False, y_strides=None):
+    """A built graph and ``run(rows=None) -> {"y", ["rstd"]}`` over freshly allocated outputs: Y packed, or at
+    ``y_strides`` when given, and a packed inverse RMS.
 
     With ``override`` the graph is built for ``x`` and ``run(rows)`` normalizes the leading ``rows`` rows of a 2-D
     ``x`` through execute-time shape overrides of X, Y and the inverse RMS.
@@ -107,8 +108,8 @@ def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=
     phase = cudnn.norm_forward_phase.TRAINING if training else cudnn.norm_forward_phase.INFERENCE
     y, inv = graph.rmsnorm(name="rmsnorm", norm_forward_phase=phase, input=xt, scale=wt, bias=None, epsilon=et)
     out_dtype = out_dtype or x.dtype
-    y_strides = _packed(x.shape)
-    y.set_output(True).set_data_type(out_dtype).set_dim(list(x.shape)).set_stride(y_strides)
+    y_strides = list(y_strides) if y_strides is not None else None
+    y.set_output(True).set_data_type(out_dtype).set_dim(list(x.shape)).set_stride(y_strides or _packed(x.shape))
     stats_shape = (*x.shape[:-1], 1)
     if inv is not None:
         inv.set_output(True).set_data_type(torch.float32).set_dim(list(stats_shape)).set_stride(_packed(stats_shape))
@@ -125,9 +126,9 @@ def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=
             overrides = dict(
                 override_uids=[t.get_uid() for t in ports],
                 override_shapes=[list(shape), list(shape)] + ([list(stats)] if inv is not None else []),
-                override_strides=[list(x.stride()), _packed(shape)] + ([_packed(stats)] if inv is not None else []),
+                override_strides=[list(x.stride()), y_strides or _packed(shape)] + ([_packed(stats)] if inv is not None else []),
             )
-        out = {"y": torch.empty_strided(shape, _packed(shape), dtype=out_dtype, device=x.device).fill_(float("nan"))}
+        out = {"y": torch.empty_strided(shape, y_strides or _packed(shape), dtype=out_dtype, device=x.device).fill_(float("nan"))}
         pack = {xt: x if rows is None else x[:rows], wt: scale, et: eps_cpu, y: out["y"]}
         if inv is not None:
             out["rstd"] = torch.full(stats, float("nan"), dtype=torch.float32, device=x.device)
