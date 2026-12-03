@@ -125,6 +125,7 @@ from .kernels.sm107.d128_fp8_swap_ab import contract as _sm107_swap_fp8_owner
 from .kernels.sm107 import mxfp8_contract as _sm107_mxfp8
 from .kernels.sm100.d128_fp8_dual_kv import contract as _small_fp8_dual_kv
 from .kernels.sm100.d128_fp8_swap_ab import contract as _small_fp8_swap_ab
+from .kernels.sm100.small_fp8_contract import in_domain as _sm100_small_fp8_domain
 from .kernels.sm100.d192_f16_multi_q import contract as _d192_half_multi_q
 from .kernels.sm100.d128_f16_single_q import contract as _half_single_q
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
@@ -1318,8 +1319,11 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
     its packed d32-d256 set resolves to, so candidate generation and the study
     keys follow the owner's packing contract.
     """
-    if not capabilities.pack_gqa_requires_divisible or capabilities.implementation or capabilities.sm_lo != 107:
+    if not capabilities.pack_gqa_requires_divisible or capabilities.implementation:
         return capabilities.pack_gqa_requires_divisible
+    if capabilities.sm_lo != 107:
+        # The SM100 / SM103 FP8 policy row answers for its d64 / d128 per-tensor bodies, which pack the whole group.
+        return not (capabilities.is_fp8 and not capabilities.is_mxfp8 and _sm100_small_fp8_domain(facts))
     if capabilities.is_fp8 or capabilities.is_mxfp8 or not _sm107_shared_half.in_domain(facts):
         return True
     try:
@@ -2546,6 +2550,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                     cga=knobs.cga,
                     split_kv=knobs.split_kv or 1,
                 )
+                and not _config_sm107.supports_paged_thd_pack_gqa(
+                    _selected_d_shape(capabilities, facts, knobs),
+                    device_cc=facts.device_cc,
+                    fp8=facts.is_fp8 or facts.is_mxfp8,
+                    thd=facts.thd,
+                    paged=facts.has_paged_kv,
+                    split_kv=knobs.split_kv or 1,
+                    cga=knobs.cga,
+                )
             ):
                 return "Rubin half PackGQA at D256 is wired on the decode tile (a decode-shaped dense graph: S_q x G packed rows within its routed envelope) and on the paged half THD prefill (CGA2, unsplit) only; the dense d256 prefill kernel runs unpacked"
         if knobs.pack_gqa:
@@ -2563,6 +2576,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                     split_kv=knobs.split_kv or 1,
                 )
                 and not decode_tile
+                and not _config_sm107.supports_paged_thd_pack_gqa(
+                    _selected_d_shape(capabilities, facts, knobs),
+                    device_cc=facts.device_cc,
+                    fp8=facts.is_fp8 or facts.is_mxfp8,
+                    thd=facts.thd,
+                    paged=facts.has_paged_kv,
+                    split_kv=knobs.split_kv or 1,
+                    cga=knobs.cga,
+                )
             ):
                 return "SM107 D256 PackGQA requires exact paged half THD with CGA2 and no split, or the d256 decode tile (a decode-shaped dense graph: S_q x G packed rows within its routed envelope)"
             if (
@@ -2580,6 +2602,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                     split_kv=knobs.split_kv or 1,
                 )
                 and (facts.d_qk, facts.d_v) not in capabilities.thd_pack_gqa_d_shapes
+                and not _config_sm107.supports_paged_thd_pack_gqa(
+                    _selected_d_shape(capabilities, facts, knobs),
+                    device_cc=facts.device_cc,
+                    fp8=facts.is_fp8 or facts.is_mxfp8,
+                    thd=facts.thd,
+                    paged=facts.has_paged_kv,
+                    split_kv=knobs.split_kv or 1,
+                    cga=knobs.cga,
+                )
             ):
                 return "PackGQA is not supported for this THD/ragged flavor (except the decode tile's ragged-Q leg)"
             if capabilities.is_mxfp8 and facts.o_block_scale:
@@ -4388,6 +4419,7 @@ def _sm100_small_fp8_specs():
         cgas_by_d_shape=(((64, 64), frozenset({1})),),
         split_cgas_by_d_shape=(),
         swap_abs=frozenset(),
+        pack_gqa_requires_divisible=False,
     )
     multi_q = replace(base, implementation=_small_fp8_multi_q.NAME)
     dual_kv = replace(
@@ -5593,6 +5625,22 @@ def lower_dsl_prefill(
         api._thd_origin_specs = graph_origin_specs(facts)
         if lowering_row_name == "sdpa_fwd_prefill_sm90" and all(origin is None for origin in api._thd_origin_specs):
             api._thd_origin_specs = None  # no port binds offsets: the packed layout and its B + 3 maps
+    if (
+        facts.thd
+        and getattr(api, "pack_gqa", False)
+        and getattr(api, "_thd_origin_specs", None) is None
+        and _config_sm107.supports_paged_thd_pack_gqa(
+            getattr(api, "flavor", None),
+            device_cc=facts.device_cc,
+            fp8=facts.is_fp8 or facts.is_mxfp8,
+            thd=True,
+            paged=facts.has_paged_kv,
+            split_kv=getattr(api, "split_kv", None) or 1,
+            cga=getattr(api, "cga", None),
+        )
+    ):
+        # Packing over page pools addresses Q/O/Stats only through the physical origins; never fall back to prefix(lengths).
+        raise NotImplementedError("packed THD over page pools on SM107 lowers only with physical Q/O/Stats origins")
     if facts.shape_overrides:
         reason = _prepared_decline_reason(spec.capabilities, facts, getattr(api, "split_kv", 1))
         if reason is not None:
@@ -6215,6 +6263,9 @@ def _sm90_specs():
         three_wg,
         implementation=_sm90_bi_owner.NAME,
         split_d_shapes=frozenset(shape for shape in three_wg.d_shapes if max(shape) <= 256),
+        # 64: the three-WG body; 128: the D128 body's placement (the owner keeps it to that body's domain).
+        tile_ms=frozenset({64, 128}),
+        tile_ns=frozenset({64, 128}),
         bias=False,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,

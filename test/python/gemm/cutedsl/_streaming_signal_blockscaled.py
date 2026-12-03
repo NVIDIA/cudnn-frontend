@@ -312,7 +312,7 @@ class Gemm:
 
     def outputs(self, problem, result):
         """The outputs by name, over the experts' rows (the MXFP8 dGLU's scales unswizzled to row-major, the column
-        scales transposed to one row per 32 rows of D)."""
+        scales transposed to one row per 32 rows of D; without the column outputs, d_col and sfd_col are left out)."""
         rows = valid_rows(problem)
         kind = self.kind
         if kind == "quant":
@@ -323,11 +323,9 @@ class Gemm:
             named = {"d": result["d_row_tensor"], "dprob": result["dprob_tensor"].view(-1)}
             if kind == "dglu":
                 m, two_n = result["d_row_tensor"].shape
-                named.update(
-                    d_col=result["d_col_tensor"],
-                    sfd_row=unswizzle_sf(result["sfd_row_tensor"], m, two_n // SF_VEC_SIZE),
-                    sfd_col=unswizzle_sf(result["sfd_col_tensor"], two_n, m // SF_VEC_SIZE).t(),
-                )
+                named["sfd_row"] = unswizzle_sf(result["sfd_row_tensor"], m, two_n // SF_VEC_SIZE)
+                if result["sfd_col_tensor"] is not None:  # generate_d_col=False leaves out D col and its scales
+                    named.update(d_col=result["d_col_tensor"], sfd_col=unswizzle_sf(result["sfd_col_tensor"], two_n, m // SF_VEC_SIZE).t())
         return select_rows(named, slice(0, rows))
 
     def __call__(self, problem, prepare_workspace=None):

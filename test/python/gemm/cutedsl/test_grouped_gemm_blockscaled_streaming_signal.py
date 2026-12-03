@@ -224,6 +224,25 @@ def test_signal_matches_dynamic(kind, variant, routing):
     assert not bs.has_nan(got)
 
 
+@pytest.mark.L0
+def test_dglu_signal_without_column_outputs():
+    """The MXFP8 dGLU input signal with ``generate_d_col=False`` (the kernel gets ``sfd_col_tensor=None``): no
+    column-quantized D or scales, and the row outputs equal the stock scheduler's bytes with the column outputs."""
+    tokens = bs.ROUTINGS["uneven"]
+    problem = bs.make_problem("dglu", tokens, seed=2)
+    expected, _ = bs.stock("dglu", len(tokens))(problem)
+    gemm = bs.Gemm("dglu", len(tokens), generate_d_col=False, **bs.variant_options("dglu", problem, "signal"))
+    workspace = gemm.new_workspace()
+    gemm.reset(workspace, all_complete=True)
+    result = gemm.call(problem, workspace)
+    torch.cuda.synchronize()
+    assert result["d_col_tensor"] is None and result["sfd_col_tensor"] is None
+    got = gemm.outputs(problem, result)
+    assert set(got) == set(expected) - {"d_col", "sfd_col"}
+    bs.assert_same_bytes(got, {name: expected[name] for name in got}, "dglu signal without column outputs", gemm)
+    assert not bs.has_nan(got)
+
+
 POISON_CASES = [
     ("glu", "a", False),
     ("glu", "sfa", False),

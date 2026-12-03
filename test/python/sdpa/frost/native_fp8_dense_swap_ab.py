@@ -461,7 +461,11 @@ def test_domain(cc):
         assert engines.effective_swap_abs(caps, replace(facts, **change), knobs) == frozenset(), change
     for change in (dict(cga=2), dict(cga=None), dict(tile_n=64)):
         assert engines.effective_swap_abs(caps, facts, replace(knobs, **change)) == frozenset(), change
-    assert actual_mismatch(replace(facts, h_q=6), knobs) is not None, "G3 remains outside common packing contract"
+    whole_group = actual_mismatch(replace(facts, h_q=6), knobs)
+    if cc == (10, 7):
+        assert whole_group is not None, "the cc 10.7 owner keeps the dividing-group packing contract"
+    else:
+        assert whole_group is None, whole_group  # G3 packs whole: three live columns of eight
     assert actual_mismatch(replace(facts, padded=True), knobs) is not None, "D128 padded splits retain their common decline"
 
 

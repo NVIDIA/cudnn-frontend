@@ -2582,20 +2582,39 @@ class TestNativeFp8Decode:
     test_d64_public_choice = staticmethod(_decode.test_d64_swap_ab_public_choice)
     test_d64_knob_declines = staticmethod(_decode.test_d64_swap_ab_declines_unsupported)
 
-    test_packed_g3_decline = staticmethod(_decode.test_native_fp8_decode_keeps_packed_g3_decline)
     test_optional_outputs = staticmethod(_decode.test_native_fp8_decode_optional_outputs)
     test_direct_partial_log_base = staticmethod(_decode.test_native_fp8_decode_direct_partial_log_base)
     test_score_release = staticmethod(_decode.test_native_fp8_decode_score_release)
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM != 100, reason="native FP8 decode lowering is selected on SM100")
+@pytest.mark.skipif(_SM not in (100, 103), reason="paged D64 swap-AB serves SM100 and SM103")
+class TestNativeFp8D64PagedDecode:
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+
+    test_sink_window = staticmethod(_decode.test_d64_paged_decode_takes_swap_ab_with_sink_and_window)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="native FP8 decode lowering is selected on SM100 (D64 also SM103)")
 class TestNativeFp8DecodeDeterminism:
     from sdpa.frost import native_fp8_decode_determinism as _decode
 
     test_replay_batch = staticmethod(_decode.test_replay_batch)
     test_golden = staticmethod(_decode.test_golden)
     test_warm_refill = staticmethod(_decode.test_warm_refill)
+
+
+@pytest.mark.L0
+@requires_pre_rubin_blackwell
+class TestNativeFp8WholeGroupPack:
+    """Whole-group PackGQA on the paged D64/D128 FP8 bodies, which ship on SM100 and SM103 (paged swap-AB cases stay SM100-only per case)."""
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_whole_group_pack = staticmethod(_decode.test_native_fp8_whole_group_pack)
+    test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
 
 
 @pytest.mark.L0

@@ -117,7 +117,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         sample_a: torch.Tensor,
         sample_c: torch.Tensor,
         sample_d_row: torch.Tensor,
-        sample_d_col: torch.Tensor,
+        sample_d_col: Optional[torch.Tensor],
         sample_sfa: torch.Tensor,
         sample_padded_offsets: torch.Tensor,
         sample_alpha: torch.Tensor,
@@ -176,7 +176,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         :param sample_a: Sample A tensor (valid_m, k, 1)
         :param sample_c: Sample C tensor -- forward activations (valid_m, n, 1)
         :param sample_d_row: Sample D row output tensor (valid_m, n*2, 1)
-        :param sample_d_col: Sample D col output tensor (valid_m, n*2, 1)
+        :param sample_d_col: Sample D col output tensor (valid_m, n*2, 1); None with ``sample_sfd_col`` None (MXFP8 D) skips D col and SFD col
         :param sample_sfa: Sample scale factor A tensor
         :param sample_padded_offsets: End offset for each expert after padding
         :param sample_alpha: Per-group alpha scaling factors
@@ -498,8 +498,11 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         self._logger.debug("Entering check_support")
 
         # ---- SFD group validation ----
-        all_none = all(x is None for x in [self.sfd_row_desc, self.sfd_col_desc, self.norm_const_desc])
-        all_provided = all(x is not None for x in [self.sfd_row_desc, self.sfd_col_desc, self.norm_const_desc])
+        # Without sample_d_col the column pair (D_col, SFD_col) is left out of the group.
+        self._value_error_if(self.d_col_desc is None and self.sfd_col_desc is not None, "sample_d_col and sample_sfd_col: give both or neither")
+        sfd_group = [self.sfd_row_desc, self.norm_const_desc] + ([self.sfd_col_desc] if self.d_col_desc is not None else [])
+        all_none = all(x is None for x in sfd_group)
+        all_provided = all(x is not None for x in sfd_group)
         self._value_error_if(
             not (all_none or all_provided),
             "sfd_row_desc, sfd_col_desc, and norm_const_desc must be all None or all not None",
@@ -775,6 +778,10 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
                 "sfd_row/sfd_col/norm_const were provided, but this configuration does not generate SFD outputs; " "the tensors will be ignored by the kernel",
             )
         self.generate_sfd = kernel_generate_sfd
+        self._value_error_if(
+            self.d_col_desc is None and not self.generate_sfd,
+            "sample_d_col may be None only with an MXFP8 D (FP8 A/B and D with E8M0 scales)",
+        )
         if self.discrete_col_sfd and not self.generate_sfd:
             self._logger.warning("discrete_col_sfd is True but generate_sfd is False, discrete_col_sfd will be ignored")
             self.discrete_col_sfd = False
@@ -982,10 +989,14 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
                 shape=(valid_m, *self.d_row_desc.shape[1:]),
                 stride_order=self.d_row_desc.stride_order,
             )
-            d_col_cute_fake = self._make_fake_cute_compact_tensor(
-                dtype=self.d_col_desc.dtype,
-                shape=(valid_m, *self.d_col_desc.shape[1:]),
-                stride_order=self.d_col_desc.stride_order,
+            d_col_cute_fake = (
+                self._make_fake_cute_compact_tensor(
+                    dtype=self.d_col_desc.dtype,
+                    shape=(valid_m, *self.d_col_desc.shape[1:]),
+                    stride_order=self.d_col_desc.stride_order,
+                )
+                if self.d_col_desc is not None
+                else None
             )
 
             tensor_m_128 = cute.sym_int()
@@ -1082,12 +1093,16 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
                 divisibility=8 if self._is_f16(self.d_row_desc.dtype) else 16,
             )
 
-            d_col_cute_fake = self._make_fake_cute_compact_tensor(
-                dtype=self.d_col_desc.dtype,
-                shape=(valid_m, n_out_sym, 1),
-                stride_order=self.d_col_desc.stride_order,
-                dynamic_mode=self.d_col_desc.stride_order[0],
-                divisibility=8 if self._is_f16(self.d_col_desc.dtype) else 16,
+            d_col_cute_fake = (
+                self._make_fake_cute_compact_tensor(
+                    dtype=self.d_col_desc.dtype,
+                    shape=(valid_m, n_out_sym, 1),
+                    stride_order=self.d_col_desc.stride_order,
+                    dynamic_mode=self.d_col_desc.stride_order[0],
+                    divisibility=8 if self._is_f16(self.d_col_desc.dtype) else 16,
+                )
+                if self.d_col_desc is not None
+                else None
             )
 
             tensor_m_128 = cute.sym_int()
@@ -1298,10 +1313,14 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             shape=(valid_m, *self.d_row_desc.shape[1:]),
             stride_order=self.d_row_desc.stride_order,
         )
-        d_col_tensor = self._make_fake_cute_compact_tensor(
-            dtype=self.d_col_desc.dtype,
-            shape=(valid_m, *self.d_col_desc.shape[1:]),
-            stride_order=self.d_col_desc.stride_order,
+        d_col_tensor = (
+            self._make_fake_cute_compact_tensor(
+                dtype=self.d_col_desc.dtype,
+                shape=(valid_m, *self.d_col_desc.shape[1:]),
+                stride_order=self.d_col_desc.stride_order,
+            )
+            if self.d_col_desc is not None
+            else None
         )
 
         tensor_m_128 = cute.sym_int()
@@ -1489,7 +1508,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         a_tensor: torch.Tensor,
         c_tensor: torch.Tensor,
         d_row_tensor: torch.Tensor,
-        d_col_tensor: torch.Tensor,
+        d_col_tensor: Optional[torch.Tensor],
         sfa_tensor: torch.Tensor,
         padded_offsets: torch.Tensor,
         alpha_tensor: torch.Tensor,
@@ -1522,7 +1541,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         :param a_tensor: Input A tensor (gradient input)
         :param c_tensor: Forward activations input
         :param d_row_tensor: Output D row tensor
-        :param d_col_tensor: Output D column tensor
+        :param d_col_tensor: Output D column tensor; given exactly when ``sample_d_col`` was
         :param sfa_tensor: Scale factor A
         :param padded_offsets: End offset per expert after padding
         :param alpha_tensor: Per-group alpha scaling factors
@@ -1549,6 +1568,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             raise ValueError("h_tensor / sfh_col_tensor presence must match sample_h / sample_sfh_col at construction")
         if h_tensor is not None:
             self._check_h_buffers(a_tensor, c_tensor, h_tensor, sfh_col_tensor)
+        if (d_col_tensor is None) != (self.d_col_desc is None):
+            raise ValueError("d_col_tensor presence must match sample_d_col at construction")
         if self.glu_layout == "gate_then_up":
             n_weight = (
                 b_nkl(b_tensor, self.b_major)[0]
