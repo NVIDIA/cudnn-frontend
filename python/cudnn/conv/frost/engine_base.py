@@ -13,10 +13,10 @@ allocation or cuDNN handle. Nothing is registered by importing this module.
 from __future__ import annotations
 
 from dataclasses import replace
-from math import prod
 
 import cudnn
 
+from cudnn.datatypes import _cudnn_to_frost_dtype_name
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 from cudnn.frost import buffers
 from cudnn.frost.device import compute_capability, current_device
@@ -68,6 +68,15 @@ def _prepare_graph(graph):
         graph._facts.pop(analyze, None)
 
 
+def _binding_metadata(tensor):
+    dtype = _cudnn_to_frost_dtype_name(tensor.data_type)
+    itemsize = buffers.DTYPE_ITEMSIZE.get(dtype)
+    if itemsize is None:
+        raise NotImplementedError(f"{tensor.name}: unsupported binding dtype {tensor.data_type}")
+    span = itemsize * (1 + sum((extent - 1) * stride for extent, stride in zip(tensor.dim, tensor.stride)))
+    return dtype, itemsize, span
+
+
 class ConvFamilyEngine(BaseEngine):
     """Base for later convolution families; has no production variants or id."""
 
@@ -90,6 +99,8 @@ class ConvFamilyEngine(BaseEngine):
         if not isinstance(analysis, Conv2dAnalysis):
             raise NotImplementedError(f"{self.name}: requires a rank-4 convolution")
         facts = analysis.require_2d()
+        for tensor in facts.bindings:
+            _binding_metadata(tensor)
         if facts.device_cc != cc:
             # An execute-supplied handle can select a different build target.
             # Reuse the declaration facts, resolving only this target field.
@@ -149,6 +160,7 @@ class ConvFamilyPlan(CompiledPlan):
         self._owner, self._launch, self.facts, self.config = owner, launch, facts, config
         self._device = device
         self._workspace_bytes, self._workspace_align = workspace_bytes, workspace_align
+        self._bindings = tuple((tensor, *_binding_metadata(tensor)) for tensor in facts.bindings)
 
     def get_workspace_size(self):
         return self._workspace_bytes
@@ -162,16 +174,16 @@ class ConvFamilyPlan(CompiledPlan):
         # Resolve the CURRENT pack, never keep buffers/pointers/observations on
         # a plan: concurrent callers and fresh ordered packs can differ.
         indices = []
-        for tensor in self.facts.bindings:
+        for tensor, dtype, itemsize, span in self._bindings:
             try:
                 slot = variant_pack.index_of(tensor.uid)
             except KeyError:
                 raise ValueError(f"{self._owner}: missing binding for {tensor.name}") from None
             ptr = variant_pack.native.pointer(slot)
-            if not ptr or ptr % 2:
-                raise ValueError(f"{self._owner}: {tensor.name} requires a nonnull 2-byte aligned pointer")
+            if not ptr or ptr % itemsize:
+                raise ValueError(f"{self._owner}: {tensor.name} requires a nonnull {itemsize}-byte aligned pointer")
             observed = variant_pack.observed_bytes(slot)
-            if observed >= 0 and observed < prod(tensor.dim) * 2:
+            if observed >= 0 and observed < span:
                 raise ValueError(f"{self._owner}: {tensor.name} storage is smaller than its declaration")
             kind, device = variant_pack.observed_device(slot)
             if kind == -1:
@@ -181,14 +193,12 @@ class ConvFamilyPlan(CompiledPlan):
             if self._workspace_bytes and variant_pack.workspace:
                 # Compare the scratch actually carved by this plan, not whole
                 # allocation identities: disjoint slices may share an owner.
-                span = 2 * (1 + sum((extent - 1) * stride for extent, stride in zip(tensor.dim, tensor.stride)))
                 scratch = variant_pack.workspace
                 if ptr < scratch + self._workspace_bytes and scratch < ptr + span:
                     raise ValueError(f"{self._owner}: workspace overlaps {tensor.name}")
             indices.append(slot)
         operands = variant_pack.operands(indices)
-        for tensor, operand in zip(self.facts.bindings, operands):
-            expected_dtype = "float16" if tensor.data_type == cudnn.data_type.HALF else "bfloat16"
+        for (tensor, expected_dtype, _, _), operand in zip(self._bindings, operands):
             strides = tuple(operand.stride())
             strides_match = len(strides) == len(tensor.stride) and all(
                 extent == 1 or actual == declared for extent, actual, declared in zip(tensor.dim, strides, tensor.stride)
