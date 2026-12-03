@@ -104,7 +104,7 @@ inline void
 skip_if_membound_arch_unsupported() {
     if (cudnnGetVersion() < 92900) {
         if (!is_blackwell_computing_arch()) {
-            SKIP("Before cuDNN 9.29.0, the TensorIR MemBound Fusion engine requires data center Blackwell (compute capability 10.x).");
+            SKIP("Before cuDNN 9.29.0, the TensorIR MemBound Fusion engine requires compute capability 10.x.");
         }
     } else if (get_compute_capability() < 80) {
         SKIP("The TensorIR MemBound Fusion engine requires SM80 or newer.");
