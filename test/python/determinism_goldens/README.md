@@ -292,6 +292,31 @@ Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21
 0 skipped** (L0: 3 column-free cases and 2 one-sided rejections; L1: 3 cases). With `0e21e7cde`'s kernel all 8 fail.
 SM100 and SM107 are unverified.
 
+### MXFP8 GLU on SM107 without its column outputs (2026-12-03)
+
+Two tests in `gemm/cutedsl/test_grouped_gemm_glu.py` launch the SM107 MXFP8 SwiGLU kernel
+(`BlockScaledMoEGroupedGemmGluKernel`) with `d_col` and `sfd_col_tensor` None, on poisoned outputs:
+
+- `test_rubin_mxfp8_glu_without_column_outputs` (dense weights, 2-CTA 256x256, dynamic scheduler, both
+  `discrete_col_sfd` settings): C, D_row and SFD_row equal the bytes of the launch with the column outputs, and the
+  poisoned column D stays untouched. Giving only one of the pair is rejected. Routing: four experts with 256, 100,
+  512 and 300 rows.
+- `test_rubin_mxfp8_glu_without_column_outputs_partial_n_cluster` (discrete weights, 128x256 tiles, one N tile under
+  an N cluster of 2, static and dynamic schedulers): C, D_row, SFD_row and amax equal the bytes of an N cluster of 1
+  on each of three launches, and the column D and SFD stay untouched. Routing: three experts with 256, 0 and 700 rows.
+
+Leaving out the column pair does not change which tiles run, so batch invariance is expected to be that of the full
+kernel; it is not tested.
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu.py -m L0 -q -rs -k without_column_outputs
+```
+
+Measured on VR (SM107), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, cuDNN 9.28, on `e874598ac` plus this change:
+**4 passed, 0 skipped**, and compute-sanitizer racecheck reports no hazard. With only the kernel hunk of `5e7344de8`
+(the store guard for excess N-cluster CTAs) reverted, both partial-N cases fail with `launch 0: c_tensor differs`: the
+excess CTA overwrites the live tile's C. SM100 and SM103 do not run this kernel.
+
 ### Batch-invariant MXFP8, MXFP4 and NVFP4 quantization (2026-11-26)
 
 The [batch-invariant quantization suite](../quantize/batch_invariant/README.md) passed on SM100 (148 SMs) with cuDNN
