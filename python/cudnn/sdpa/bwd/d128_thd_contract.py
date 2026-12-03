@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Declaration-only workspace and pointer contracts for packed d128 backward."""
 
+from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
+
 from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK, validate_accumulation_scale
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 IMPLEMENTATION = "accumulation_thd"
 ORIGIN_PORTS = ("q", "k", "v", "o", "do", "dq", "dk", "dv", "stats")
 RAGGED_ROLES = tuple("ragged_" + port for port in ORIGIN_PORTS)
@@ -22,7 +24,7 @@ def workspace_offsets(batch, heads, t_q):
     rounded = (t_q + 127) // 128 * 128
     delta = 4 * rounded * heads * 128
     meta = delta + 4 * rounded * heads
-    origins = meta + _align(4 * (4 * batch + 4))
+    origins = meta + _align(4 * THD_WORK_META_WORDS(batch))
     maps = origins + _align(8 * len(ORIGIN_PORTS) * batch)
     total = maps + MAPS_PER_SEQUENCE * batch * 128
     return rounded, delta, meta, origins, maps, total
@@ -38,7 +40,7 @@ def workspace_layout(batch, heads, t_q):
     regions = (
         (0, (1, rounded, heads, 128), (rounded * heads * 128, heads * 128, 128, 1)),
         (delta, (1, heads, rounded), (heads * rounded, rounded, 1)),
-        (meta, (4 * batch + 4,), (1,)),
+        (meta, (THD_WORK_META_WORDS(batch),), (1,)),
         (origins, (len(ORIGIN_PORTS), batch), (batch, 1)),
         (maps, (MAPS_PER_SEQUENCE * batch * 16,), (1,)),
     )

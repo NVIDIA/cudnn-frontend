@@ -537,6 +537,20 @@ def thd_decode_unit(
 
 
 @cute.jit
+def thd_token_batch(meta, cu0, n_batch, token):
+    """The sequence holding packed token ``token`` of the prefix at ``cu0`` (``B + 1`` words): a binary search, ``n_batch`` past the
+    live total. Zero-length sequences are never returned."""
+    lo, hi = cutlass.Int32(0), n_batch
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if cutlass.Int32(meta[cu0 + mid + 1]) <= token:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@cute.jit
 def thd_decode_unit_prefix(
     meta,
     n_batch: cutlass.Int32,

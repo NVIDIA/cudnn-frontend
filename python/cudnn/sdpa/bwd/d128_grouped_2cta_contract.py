@@ -21,13 +21,14 @@ hold); the THD rendering of the setup kernel is byte-identical (the dense operan
 from dataclasses import dataclass
 from typing import Optional
 
+from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
 from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.geometry import CFG
 from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK
 from .d128_grouped_contract import PARTIAL_ITEMSIZE
 from .d128_grouped_contract import validate_thd_bounds as _validate_grouped_thd_bounds
 from .d128_thd_contract import ORIGIN_PORTS
 
-ABI_VERSION = 2  # 2: the ``stats_form = "tma_ring"`` workspace form (the padded pre-scaled stats region + the padded row offsets; header section 14)
+ABI_VERSION = 3  # 3: THD_WORK_META_WORDS metadata (the main kernel's unit prefix);  2: the ``stats_form = "tma_ring"`` workspace form (the padded pre-scaled stats region + the padded row offsets; header section 14)
 THD = "accumulation_grouped_thd_2cta"
 DENSE = "accumulation_grouped_dense_2cta"  # the dense compact-BSHD twin: the THD chain under the setup kernel's dense arm (module docstring)
 # --- the LAYOUT FORM of the chain: a typed internal selector derived from the declaration (``thd`` -> "thd", else "dense"), threaded by NAME
@@ -244,7 +245,10 @@ def validate_thd_bounds(batch, heads, kv_heads, sq, skv, tq, tkv, tq_phys, tkv_p
     _validate_grouped_thd_bounds(batch, heads, kv_heads, sq, skv, tq, tkv, tq_phys, tkv_phys)
     if max(sq, skv) > CFG.INT32_ROUNDING_BOUND:
         raise ValueError("sequence envelope exceeds safe Int32 pair-unit rounding")
-    if batch * heads * ((skv + UNIT_ROWS - 1) // UNIT_ROWS) * CFG.CGA_M > 2**31 - 1:
+    if (
+        batch * heads * ((skv + UNIT_ROWS - 1) // UNIT_ROWS) * CFG.CGA_M > 2**31 - 1
+        or ((tkv + UNIT_ROWS - 1) // UNIT_ROWS + batch) * heads * CFG.CGA_M > 2**31 - 1
+    ):
         raise ValueError("pair launch envelope exceeds the grid or Int32 work-id range")
 
 
@@ -269,7 +273,7 @@ def thd_workspace_offsets(batch, heads, tq, tkv, stats_ring=False):
     else:
         rowoff = None
         meta = delta + 4 * rounded_q * heads
-    origins = meta + _align(4 * (4 * batch + 4))
+    origins = meta + _align(4 * THD_WORK_META_WORDS(batch))
     maps = origins + _align(8 * len(ORIGIN_PORTS) * batch)
     prefix_end = maps + MAPS_PER_SEQUENCE * batch * 128
     rounded_k = (tkv + 127) // 128 * 128
@@ -296,7 +300,7 @@ def thd_workspace_layout(batch, heads, tq, tkv, stats_ring=False):
     regions = (
         (0, (1, rounded_q, heads, 128), (rounded_q * heads * 128, heads * 128, 128, 1)),
         *stats_regions,
-        (meta, (4 * batch + 4,), (1,)),
+        (meta, (THD_WORK_META_WORDS(batch),), (1,)),
         (origins, (len(ORIGIN_PORTS), batch), (batch, 1)),
         (maps, (MAPS_PER_SEQUENCE * batch * 16,), (1,)),
         (dk, kv_shape, kv_strides),
