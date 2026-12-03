@@ -1310,7 +1310,8 @@ def test_fp8_short_window_walk_unsplit_rule_covers_only_the_small_head_bodies(d,
 
 # SM100 / SM103 per-tensor FP8 paged decode (page 16, bf16 O, bottom-right causal): the timed plans of a cell, keyed
 # (body, pack_gqa, split_kv, cga, sched_policy), in us of CUDA-graph replay (cuDNN 9.30, 148 SMs; swap-AB ignores sched).
-# One cell per chooser: the window-clipped split model, the short-walk unsplit rule, NATURAL under a window, swap-AB residency.
+# One cell per chooser: the window-clipped split model, the short-walk unsplit rule, NATURAL under a window, swap-AB residency,
+# the windowed split's units cutoff, and the B200 unpacked swap-AB lead.
 _FP8_DECODE_NEAR_BEST = 1.10
 _FP8_DECODE_CELLS = (
     ((10, 3), dict(d=64, h_q=16, h_kv=2, window=2048, b=1, s_q=4, s_kv=131072),
@@ -1329,10 +1330,19 @@ _FP8_DECODE_CELLS = (
       ("dual_kv", 1, 8, 1, 0): 110.5, ("swap_ab", 1, 4, 1, 0): 112.9, ("dual_kv", 1, 64, 1, 0): 114.2, ("dual_kv", 1, 2, 1, 0): 189.4,
       ("swap_ab", 1, 2, 1, 0): 215.9, ("swap_ab", 0, 16, 1, 0): 233.5, ("swap_ab", 0, 4, 1, 0): 272.8, ("dual_kv", 1, 1, 1, 0): 335.2,
       ("dual_kv", 1, 1, 1, 2): 342.6, ("swap_ab", 1, 1, 1, 0): 444.7, ("swap_ab", 0, 1, 1, 0): 497.3, ("multi_q", 1, 1, 2, 0): 633.5}),
+    ((10, 3), dict(d=128, h_q=8, h_kv=2, window=1152, b=24, s_q=1, s_kv=131072),
+     {("dual_kv", 1, 1, 1, 0): 12.4, ("dual_kv", 1, 2, 1, 0): 14.5, ("dual_kv", 1, 4, 1, 0): 18.6, ("dual_kv", 1, 8, 1, 0): 20.6,
+      ("dual_kv", 1, 16, 1, 0): 26.8}),
+    ((10, 0), dict(d=128, h_q=8, h_kv=2, window=1408, b=4, s_q=3, s_kv=131072),
+     {("swap_ab", 0, 4, 1, 0): 10.4, ("swap_ab", 0, 8, 1, 0): 10.4, ("dual_kv", 1, 8, 1, 0): 12.4, ("dual_kv", 1, 4, 1, 0): 14.4,
+      ("swap_ab", 0, 2, 1, 0): 14.4, ("dual_kv", 1, 16, 1, 0): 14.9, ("dual_kv", 1, 2, 1, 0): 15.0, ("swap_ab", 0, 1, 1, 0): 16.3,
+      ("dual_kv", 1, 1, 1, 0): 16.5}),
 )  # fmt: skip
 
 
-@pytest.mark.parametrize("device_cc, shape, timings", _FP8_DECODE_CELLS, ids=["window_clip", "short_walk", "natural", "swap_ab"])
+@pytest.mark.parametrize(
+    "device_cc, shape, timings", _FP8_DECODE_CELLS, ids=["window_clip", "short_walk", "natural", "swap_ab", "window_units", "unpacked_swap_ab"]
+)
 def test_fp8_decode_first_plan_is_near_best(device_cc, shape, timings):
     """The first FROST plan of a recorded FP8 decode cell is one of its timed plans and within _FP8_DECODE_NEAR_BEST of the best."""
     import cudnn
@@ -1469,3 +1479,52 @@ def test_planned_split_is_deterministic(_chains, monkeypatch):
         for f, engine, knobs in filter(None, chain):
             again = heuristics.recommend("A", dataclasses.replace(f), offered)[0]
             assert (again.engine_id, again.knobs) == (engine, knobs)
+
+
+# B300 (cc 10.3, 148 SMs, cuDNN 9.30) CUDA-graph replay medians in us of the per-tensor FP8 d128 paged decode plans at KV
+# 131072, page 16, bottom-right causal, bf16 O: (group, h_kv, b, s_q) -> one time per _SM103_FP8_DECODE_PLANS entry.
+_SM103_FP8_DECODE_PLANS = ((0, 1, 1), (0, 4, 1), (0, 16, 1), (0, 64, 1), (1, 1, 1), (1, 1, 2), (1, 4, 1), (1, 16, 1), (1, 64, 1))  # (pack_gqa, split_kv, cga)
+_SM103_FP8_DECODE_TIMES = {
+    (5, 8, 1, 1): (569.18, 298.63, 198.49, 205.09, 570.23, 932.13, 155.0, 58.72, 65.92),
+    (6, 1, 1, 4): (569.63, 147.68, 47.29, 48.0, 567.01, 926.24, 151.69, 46.93, 24.74),
+    (10, 8, 32, 4): (10764.33, 10545.02, 10802.43, 11750.63, 1499.06, 4070.51, 1510.4, 1546.95, 1701.0),
+    (3, 1, 128, 1): (1831.57, 1756.72, 1763.33, 1864.54, 700.63, 2010.6, 732.8, 704.53, 743.56),
+    (8, 8, 32, 4): (8520.05, 8530.6, 8735.8, 9425.86, 1496.47, 4057.8, 1527.0, 1522.06, 1653.21),
+    (4, 1, 1, 13): (569.66, 147.75, 47.23, 37.01, 568.17, 929.09, 149.7, 47.2, 25.0),
+}
+
+
+@pytest.mark.parametrize("cell", sorted(_SM103_FP8_DECODE_TIMES))
+def test_sm103_fp8_decode_first_plan_is_near_best(cell):
+    """The FP8 row's first plan, over groups that divide the tile and groups that pack whole, is within 10% of the best
+    recorded plan."""
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import sm100_legacy_policy_spec
+    from cudnn.sdpa.fwd.heuristics import _knob_sets
+
+    group, h_kv, b, s_q = cell
+    facts = ga.SdpaGraphFacts(
+        b=b,
+        h_q=group * h_kv,
+        h_kv=h_kv,
+        s_q=s_q,
+        s_kv=131072,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.FP8_E4M3,
+        dtype_o=cudnn.data_type.BFLOAT16,
+        is_fp8=True,
+        causal=True,
+        bottom_right=True,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_sm_count=148,
+        device_cc=(10, 3),
+    )
+    first = _knob_sets(sm100_legacy_policy_spec("sdpa_fwd_prefill_sm100_fp8"), facts)[0]
+    times = dict(zip(_SM103_FP8_DECODE_PLANS, _SM103_FP8_DECODE_TIMES[cell]))
+    plan = (int(bool(first.pack_gqa)), first.split_kv or 1, first.cga or 1)
+    assert plan in times, f"first plan {plan} was not timed"
+    assert times[plan] <= 1.10 * min(times.values()), (plan, times[plan], min(times.values()))

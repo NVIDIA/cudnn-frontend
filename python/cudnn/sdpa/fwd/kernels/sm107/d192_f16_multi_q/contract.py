@@ -8,6 +8,8 @@ from ..half_flavor_contract import padded_shape
 NAME = "sdpa_fwd_sm107_d192_multi_q"
 TEMPLATE_NAME = "prefill_d192_d128_f16"
 KERNEL_FILE = "sm107/d192_f16_multi_q/kernel.py"
+# PackGQA packs the whole group when it fits the 128-row tile; the last 128 % G rows stay dead.
+PACK_GQA_REQUIRES_DIVISIBLE = False
 
 
 def mismatch(facts, knobs):

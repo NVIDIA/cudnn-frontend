@@ -60,7 +60,7 @@ every (request, token) row was compared with the THD full prefill.
 | Check | Measured result |
 | --- | --- |
 | Dense padded prefill, THD-Q prefill over paged K/V (page 16, permuted tables, NaN in every unused pool row), chunked THD prefill (cuts at 300, 512, 700), dense-Q paged decode at positions 0, 63, 64, 511, 512, 1023, 1099, THD-Q paged multi-token decode (page 8), THD decode | All rows matched bytewise; FP16 and BF16 at D64, D128, (192, 128), D256 and D512, and at D128 with sinks and a 200-key left window (H100; the FP16 head-dim, sink/window and split cases also on H200) |
-| Every plan the note offers (PackGQA, scheduler order, fused or `KV_CHUNK_SPLIT` split, with and without a sink; FP16 and BF16), a repeat, CUDA Graph replay | Matched bytewise |
+| Every plan the note offers (PackGQA, scheduler order, fused or `KV_CHUNK_SPLIT` split, with and without a sink; FP16 and BF16), a repeat, CUDA Graph replay; dense-Q paged decode, THD-Q paged decode and THD-Q paged multi-token decode each ran a split plan | Matched bytewise |
 | Dense unpadded prefill (requests of 1100 and 517 tokens, FP16 and BF16 D128), every plan the note offers, including the D128 body's 128 x 128 placement | Matched the THD rows bytewise |
 | Permuted (3, 0, 2, 1), isolated (1), duplicated (0, 0, 2) and mixed (2, 1, 1, 3, 0) batches | Matched bytewise |
 | FP64 reference | max abs O error below 2e-2 (BF16) / 4e-3 (FP16), Stats below 1e-4 |
@@ -3742,6 +3742,30 @@ the strict 48 and the three sanitizer passes. The ordinary candidate-generator
 failure is a separate integration blocker; these explicit-plan results do
 not claim it is fixed. Existing measurements below are retained, not rerun
 as part of this addition.
+
+### Grouped GEMM streaming signal options - SM107, 2026-12-01
+
+The same two suites ran on NVIDIA VR NVL72 (cc 10.7), PyTorch 2.15.0a0, CUDA
+13.5, cuDNN backend 9.28.0, CuTe DSL 4.8.0. The BF16 grouped GEMM kernels now
+size their A/B stages for the compile target's shared memory: 9 stages on
+SM107 instead of 6. One GPU ran each command:
+
+- `test_grouped_gemm_streaming_signal_determinism.py`: **17 passed** (10 L0,
+  7 L1), 0 failed, 0 skipped.
+- `test_grouped_gemm_streaming_signal.py`: **77 passed** at L1 and **15
+  passed** at L0, 0 failed. The L0 count includes the stage-sizing check for
+  both kernels, which fails on the previous 6-stage kernels.
+- The previous 6-stage kernels also passed both suites' L0 cases on SM107
+  (13 and 10).
+
+Racecheck reported 0 hazards on one signal input case and one `N_CHUNK`
+case. Synccheck reports a divergent barrier in both the 6- and 9-stage
+kernels, including the stock dynamic scheduler. From `test/python`:
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_streaming_signal_determinism.py -m "L0 or L1" -q -rs
+python -m pytest gemm/cutedsl/test_grouped_gemm_streaming_signal.py -m "L0 or L1" -q -rs
+```
 
 ### Grouped GEMM streaming signal options — SM100, 2026-11-20
 
@@ -11228,6 +11252,28 @@ From `test/python`:
 ```bash
 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 python -m pytest sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py -m "L0 or L1"
+```
+
+## SM100/SM103 per-tensor FP8 whole-group PackGQA (2026-12-01)
+
+Suites: `sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8WholeGroupPack::test_whole_group_replay_batch`
+(dual-KV G6 S_q 4 split 4; multi-Q D64 G10 S_q 8), `TestNativeFp8WholeGroupPack::test_whole_group_pack` and
+`test_sdpa_fwd_small_fp8_explicit_engines.py::test_dense_whole_group_fixed_record`. A group that does not divide
+the 128-row tile packs whole; the dead tail rows must leave every live row's bytes unchanged. The determinism cases
+check repeat replay, batch reordering, duplication and a 513-row batch by raw bytes, plus retained capture with
+changed V and restored inputs; the other two check O, Stats and amax against an FP64 / float reference and replay
+by raw bytes. No goldens are recorded for these cases.
+
+Environment: an SM100 part (cc 10.0, 68 SMs), cuDNN 9.29, CUDA 13.2, CuTeDSL 4.8.0. Result: the new cases
+pass (2 determinism, 5 paged, 4 dense). The SM100 FP8 L0 entries (`test_sdpa_fwd_fp8_sm100.py`,
+`test_sdpa_fwd_small_fp8_explicit_engines.py`, `test_sdpa_prepared_fp8.py`): **1027 passed, 50 skipped, 1 failed**;
+the failure (`test_fp8_d192_d128_thd_features`) fails identically on the parent. On cc 10.3 (B300, cuDNN 9.30, the
+`TestNativeFp8WholeGroupPack` class and the dense whole-group records): **10 passed, 1 skipped** (the paged swap-AB case,
+SM100-only by contract).
+
+```bash
+pytest sdpa/frost/test_sdpa_fwd_fp8_sm100.py sdpa/frost/test_sdpa_fwd_small_fp8_explicit_engines.py \
+  sdpa/frost/test_sdpa_prepared_fp8.py -m L0 -q
 ```
 
 ## Deterministic per-tensor FP8 D128 pair, and the SM100 FP8 / MXFP8 bodies on SM107 — 2026-12-01 (PT)
