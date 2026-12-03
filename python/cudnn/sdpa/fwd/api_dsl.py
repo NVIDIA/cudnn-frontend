@@ -1035,6 +1035,10 @@ def _load_sm90_kernel_module(flavor: tuple[int, int], params: Sm90TemplateParams
 
 # SM100/SM107/SM120 fold attn_scale into exp2 after an unscaled, -inf-masked running max: 0 * -inf (#1435).
 _ZERO_SCALE_UNSUPPORTED = "attn_scale = 0 is not supported on this kernel (#1435)"
+# A runtime attn_scale of 0 runs at this positive stand-in on the kernels that take a signed runtime scale: exp2((S - m) *
+# 2^-100 * log2 e) rounds to exactly 1 for |S - m| < 2^74 and a masked -inf stays -inf, which is attention at scale 0
+# without the 0 * -inf of a literal zero (#1435).
+_ZERO_SCALE_STANDIN = 2.0**-100
 
 
 def _thd_binder_serves_the_gate() -> bool:
@@ -5142,6 +5146,19 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # (no combine buffer since the seq_len_q-as-parameter change) — no scratch.
         return 0
 
+    @property
+    def runtime_scale_sign(self) -> bool:
+        """Whether this plan takes an execute-time attn_scale of any sign: its kernel derives the sign (RUNTIME_SCALE_SIGN)
+        and the plan was compiled for a positive scale (a negate_scores plan keeps the sign it was compiled for)."""
+        return bool(getattr(getattr(self, "_k_mod", None), "RUNTIME_SCALE_SIGN", False)) and not self._score_negated
+
+    def runtime_scale_arg(self, scale: float) -> float:
+        """The kernel's ``scale_softmax_log2`` for an execute-time attn_scale: signed (the kernel negates S in BMM1 for a
+        negative scale), with 0 run at _ZERO_SCALE_STANDIN."""
+        if not self.runtime_scale_sign:
+            raise ValueError("cudnn.sdpa: this plan's kernel takes a static attn_scale only")
+        return (_ZERO_SCALE_STANDIN if scale == 0 else float(scale)) * math.log2(math.e)
+
     def execute(
         self,
         q_tensor: torch.Tensor,
@@ -5268,10 +5285,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             "softmax_scale_prefolded: an execute-time scale_softmax is not applied -- Q already carries attn_scale * log2(e)",
         )
         scale_val = self.scale_softmax if scale_softmax is None else float(scale_softmax)
-        self._value_error_if(scale_val == 0, _ZERO_SCALE_UNSUPPORTED)
-        self._value_error_if((scale_val < 0) != self._score_negated, "attn_scale sign must match the compiled plan's (#1435)")
-        scale_val = abs(scale_val)
-        scale_softmax_log2 = scale_val * math.log2(math.e)
+        if self.runtime_scale_sign:
+            scale_softmax_log2 = self.runtime_scale_arg(scale_val)
+        else:
+            self._value_error_if(scale_val == 0, _ZERO_SCALE_UNSUPPORTED)
+            self._value_error_if((scale_val < 0) != self._score_negated, "attn_scale sign must match the compiled plan's (#1435)")
+            scale_softmax_log2 = abs(scale_val) * math.log2(math.e)
 
         self._value_error_if(
             self.has_sink and sinks is None,

@@ -4402,17 +4402,23 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
     same selected geometry.
     """
     policy = sm100_legacy_policy_spec() if policy is None else policy
-    if mismatch(policy.capabilities, facts) is not None:
+    # A runtime attn_scale is each implementation's admission (checked below on the real facts); the policy only generates knobs.
+    policy_facts = replace(facts, dynamic_scale=False, scale_t=None) if facts.dynamic_scale else facts
+    if mismatch(policy.capabilities, policy_facts) is not None:
         return []
-    sets = _knob_sets(policy, facts) if kind == "A" else [_fallback_knobs(policy, facts)]
+    sets = _knob_sets(policy, policy_facts) if kind == "A" else [_fallback_knobs(policy, policy_facts)]
     by_name = {s.name: s for s in ENGINE_SPECS}
     out = []
     for knobs in sets:
-        if mismatch(policy.capabilities, facts, knobs) is not None:
-            if knobs.split_kv != 1 or launch_grid_mismatch(policy.capabilities, facts, knobs) is None:
+        if mismatch(policy.capabilities, policy_facts, knobs) is not None:
+            if knobs.split_kv != 1 or launch_grid_mismatch(policy.capabilities, policy_facts, knobs) is None:
                 continue
             knobs = next(
-                (lpt for lpt in (replace(knobs, sched_policy=p) for p in (SCHED_LPT, SCHED_LPT_L2)) if mismatch(policy.capabilities, facts, lpt) is None),
+                (
+                    lpt
+                    for lpt in (replace(knobs, sched_policy=p) for p in (SCHED_LPT, SCHED_LPT_L2))
+                    if mismatch(policy.capabilities, policy_facts, lpt) is None
+                ),
                 None,
             )
             if knobs is None:

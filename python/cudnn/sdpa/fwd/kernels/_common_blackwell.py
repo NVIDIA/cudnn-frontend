@@ -1841,3 +1841,22 @@ def sdpa_score_tensor(score_ptr, problem_size, score_strides):
     B, QH, _, SQ, _, _ = problem_size
     s0, s1, s2 = score_strides
     return cute.make_tensor(score_ptr, cute.make_layout((B, QH, SQ), stride=(s0, s1, s2)))
+
+
+@cute.jit
+def runtime_scale_negate_bit(scale_log2):
+    """tcgen05 a_negate (bit 13) for a negative runtime scale: BMM1 negates S and the kernel runs at |scale|, as a plan
+    compiled with negate_scores does. XORed into the BMM1 instruction descriptor, so a positive scale leaves it as compiled."""
+    bit = cutlass.Int32(0)
+    if scale_log2 < cutlass.Float32(0.0):
+        bit = cutlass.Int32(1 << 13)
+    return bit
+
+
+@cute.jit
+def runtime_scale_magnitude(value):
+    """|value| for a signed runtime scale argument (see runtime_scale_negate_bit)."""
+    out = value
+    if value < cutlass.Float32(0.0):
+        out = -value
+    return out

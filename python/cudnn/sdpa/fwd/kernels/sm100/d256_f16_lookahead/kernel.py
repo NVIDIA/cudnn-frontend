@@ -88,6 +88,8 @@ OUT_STORAGE_DTYPE = STORAGE_DTYPE
 
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
+    runtime_scale_magnitude,
+    runtime_scale_negate_bit,
     sdpa_operand_tensors,
     make_split_helpers,
     store_fp32_partial_tile as _store_fp32_partial_tile,
@@ -292,6 +294,10 @@ gateTmaTransactionBytes = _GG.tx_bytes
 SMEM_LAYOUT_GATE = _GG.layout_enum
 
 
+# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
+RUNTIME_SCALE_SIGN = True
+
+
 @cute.kernel
 def _kernel(
     tma_q_desc: cutlass.GridConstant[tmap.TensorMap],
@@ -481,6 +487,10 @@ def _kernel(
     tma_mcast_mask = (cutlass.Int16(1) << cta_in_pair) if cutlass.const_expr(CFG.CTA_MMA == 2) else cutlass.Int16(0)
     is_leader = cta_in_pair == cutlass.Int32(0)
 
+    # A runtime attn_scale may be negative: BMM1 negates S for it and every per-score constant runs at |scale|.
+    qk_negate_bit = runtime_scale_negate_bit(scale_softmax_log2)
+    scale_softmax_log2 = runtime_scale_magnitude(scale_softmax_log2)
+
     # Service roles form one warpgroup and must release at one common
     # instruction before branching into MMA, load, store and scheduler.
     if warp_idx >= CFG.MMA_WARP_ID:
@@ -559,6 +569,7 @@ def _kernel(
                     mcast_mask=mcast_mask,
                     cta_in_pair=cta_in_pair,
                     qh_per_kh=qh_per_kh,
+                    qk_negate_bit=qk_negate_bit,
                 )
             else:
                 _mma_warp_quiet(tmem_ptr_i32, bars)
@@ -580,6 +591,7 @@ def _kernel(
                 mcast_mask=mcast_mask,
                 cta_in_pair=cta_in_pair,
                 qh_per_kh=qh_per_kh,
+                qk_negate_bit=qk_negate_bit,
             )
 
     elif warp_idx == CFG.TMALDG_WARP_ID:
@@ -1132,6 +1144,7 @@ def _mma_warp_group(
     mcast_mask,
     cta_in_pair,
     qh_per_kh,
+    qk_negate_bit=None,
 ):
     tmem_alloc(tmem_ptr_i32, LAYOUT.TOTAL_COLS, CTA_GROUP_KIND)
     nvvm.barrier_cta_arrive(1, 32 * (CFG.SOFTMAX_WARPGROUPS * CFG.SOFTMAX_WG_WARPS + 1))
@@ -1148,6 +1161,8 @@ def _mma_warp_group(
         k_dim=1,
         a_negate=int(PARAMS.negate_scores),
     )
+    if cutlass.const_expr(qk_negate_bit is not None):
+        idesc_qk = idesc_qk ^ qk_negate_bit
     idesc_pv = prims.Tcgen05InstrDesc.build(
         c_dtype=cutlass.Float32,
         a_dtype=STORAGE_DTYPE,
