@@ -39,7 +39,8 @@ from cutlass import Float32, Int32, Int64
 from cutlass.cute.math import RoundingMode
 from cutlass.memory import SmemAllocator
 
-from cudnn.frost.compiled_cache import compile_cached
+from cudnn._cutlass_compat import fast_divmod_create_divisor
+from cudnn.frost.compiled_cache import compile_cached, positional_entry
 from cudnn.frost.device import device_context
 
 from ._knobs import Knobs
@@ -73,6 +74,8 @@ class KernelConfig:
     stages: int
     x_regs: bool
     cluster: int
+    row_rank: int = 1
+    rstd_strided: bool = False
 
     @property
     def cta_threads(self) -> int:
@@ -119,7 +122,15 @@ class KernelConfig:
         return min(4, self.vector * ELEMENT_BYTES[self.w_dtype])
 
 
-def make_config(cls: RmsNormClass, knobs: Knobs, w_dtype: str, out_dtype: str, with_rstd: bool) -> KernelConfig:
+def make_config(
+    cls: RmsNormClass,
+    knobs: Knobs,
+    w_dtype: str,
+    out_dtype: str,
+    with_rstd: bool,
+    row_rank: int = 1,
+    rstd_strided: bool = False,
+) -> KernelConfig:
     return KernelConfig(
         hidden=cls.hidden,
         vector=cls.vector,
@@ -138,6 +149,8 @@ def make_config(cls: RmsNormClass, knobs: Knobs, w_dtype: str, out_dtype: str, w
         stages=knobs.stages,
         x_regs=knobs.x_regs,
         cluster=knobs.cluster,
+        row_rank=row_rank,
+        rstd_strided=bool(rstd_strided and with_rstd),
     )
 
 
@@ -174,7 +187,71 @@ def _load_words(ptr, offset, count: cutlass.Constexpr, out, out_base: cutlass.Co
 
 
 @cute.jit
-def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, x_stride, gi, rows, r_in, t, lo):
+def _row_offset(cfg: cutlass.Constexpr, idx, divs, strides):
+    """Element offset of row ``idx`` across ``cfg.row_rank`` row axes (innermost first)."""
+    if cutlass.const_expr(cfg.row_rank == 1):
+        return Int64(idx) * strides
+    rem = Int32(idx)
+    off = Int64(0)
+    for k in cutlass.range_constexpr(cfg.row_rank - 1):
+        rem, coord = divmod(rem, divs[k])
+        off = off + Int64(coord) * strides[k]
+    return off + Int64(rem) * strides[cfg.row_rank - 1]
+
+
+@cute.jit
+def _row_offsets_xyr(cfg: cutlass.Constexpr, idx, divs, x_strides, y_strides, rstd_strides):
+    """Element offsets of row ``idx`` for X, Y and (when strided) rstd in one divmod pass."""
+    rem = Int32(idx)
+    x_off = Int64(0)
+    y_off = Int64(0)
+    r_off = Int64(0)
+    for k in cutlass.range_constexpr(cfg.row_rank - 1):
+        rem, coord = divmod(rem, divs[k])
+        c64 = Int64(coord)
+        x_off = x_off + c64 * x_strides[k]
+        y_off = y_off + c64 * y_strides[k]
+        if cutlass.const_expr(cfg.rstd_strided):
+            r_off = r_off + c64 * rstd_strides[k]
+    r64 = Int64(rem)
+    x_off = x_off + r64 * x_strides[cfg.row_rank - 1]
+    y_off = y_off + r64 * y_strides[cfg.row_rank - 1]
+    if cutlass.const_expr(cfg.rstd_strided):
+        r_off = r_off + r64 * rstd_strides[cfg.row_rank - 1]
+    return x_off, y_off, r_off
+
+
+@cute.jit
+def _row_offsets_yr(cfg: cutlass.Constexpr, idx, divs, y_strides, rstd_strides):
+    """Element offsets of row ``idx`` for Y and (when strided) rstd in one divmod pass."""
+    rem = Int32(idx)
+    y_off = Int64(0)
+    r_off = Int64(0)
+    for k in cutlass.range_constexpr(cfg.row_rank - 1):
+        rem, coord = divmod(rem, divs[k])
+        c64 = Int64(coord)
+        y_off = y_off + c64 * y_strides[k]
+        if cutlass.const_expr(cfg.rstd_strided):
+            r_off = r_off + c64 * rstd_strides[k]
+    r64 = Int64(rem)
+    y_off = y_off + r64 * y_strides[cfg.row_rank - 1]
+    if cutlass.const_expr(cfg.rstd_strided):
+        r_off = r_off + r64 * rstd_strides[cfg.row_rank - 1]
+    return y_off, r_off
+
+
+@cute.jit
+def _store_rstd(cfg: cutlass.Constexpr, rstd_out, row, rstd_off, rstd):
+    """Write one inverse-RMS value at ``row`` (packed) or ``rstd_off`` (strided)."""
+    if cutlass.const_expr(cfg.rstd_strided):
+        one = cute.make_tensor(rstd_out + rstd_off, cute.make_layout(1))
+        one[0] = rstd
+    else:
+        rstd_out[row] = rstd
+
+
+@cute.jit
+def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, divs, x_strides, gi, rows, r_in, t, lo):
     """Start copying the granules this thread owns of row group ``gi`` into buffer ``buf``, as one commit group.
 
     Every thread commits a group, possibly empty, so ``cp.async.wait_group`` counts alike in all threads.
@@ -187,7 +264,7 @@ def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, x_stride, gi, rows, r_
     # cp.async.cg copies 16 bytes only; smaller granules go through L1.
     modifier: cutlass.Constexpr = "cg" if cfg.x_align == VECTOR_BYTES else "ca"
     if gi * R < rows:
-        x_base = Int64(cutlass.min(gi * R + r_in, rows - 1)) * x_stride
+        x_base = _row_offset(cfg, cutlass.min(gi * R + r_in, rows - 1), divs, x_strides)
         s_base = (buf * R + r_in) * cfg.staged_elements
         for i in cutlass.range_constexpr(cfg.lanes_per_thread):
             for j in cutlass.range_constexpr(cfg.granules_per_lane):
@@ -251,7 +328,32 @@ def _wait_cluster(mbar, phase):
 
 
 @cute.jit
-def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb, phase):
+def _row_group(
+    cfg: cutlass.Constexpr,
+    x_src,
+    x_base,
+    y_base_pre,
+    rstd_off_pre,
+    row,
+    rows,
+    rbuf,
+    t,
+    lane,
+    r_in,
+    xs,
+    acc,
+    ww,
+    red,
+    y_ptr,
+    divs,
+    y_strides,
+    rstd_out,
+    rstd_strides,
+    eps,
+    lo,
+    mb,
+    phase,
+):
     """Reduce and store the row group whose rows this thread's row is read from ``x_src + x_base``; ``rbuf`` picks
     the group-sum buffer, whose mbarrier completes ``phase`` in a cluster."""
     T: cutlass.Constexpr = cfg.threads_per_row
@@ -323,14 +425,21 @@ def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, 
     rstd = cute.math.div(Float32(1.0), cute.math.sqrt(cute.math.add(mean, eps, rounding=RN), rounding=RN), rounding=RN)
 
     if row < rows:
+        y_base = y_base_pre
+        rstd_off = rstd_off_pre
+        if cutlass.const_expr(cfg.row_rank == 1):
+            y_base = Int64(row) * y_strides
+            if cutlass.const_expr(cfg.rstd_strided):
+                rstd_off = Int64(row) * rstd_strides
+        elif cutlass.const_expr(cfg.stages > 0):
+            y_base, rstd_off = _row_offsets_yr(cfg, row, divs, y_strides, rstd_strides)
         if cutlass.const_expr(cfg.with_rstd):
             if t == 0:
                 if cutlass.const_expr(cfg.cluster > 1):
                     if lo == 0:
-                        rstd_out[row] = rstd
+                        _store_rstd(cfg, rstd_out, row, rstd_off, rstd)
                 else:
-                    rstd_out[row] = rstd
-        y_base = Int64(row) * y_stride
+                    _store_rstd(cfg, rstd_out, row, rstd_off, rstd)
         for i in cutlass.range_constexpr(K):
             for j in cutlass.range_constexpr(J):
                 lg = t + (i * T + j * CL)
@@ -359,8 +468,10 @@ def _rmsnorm_kernel(
     y_addr: Int64,
     rstd_addr: Int64,
     rows: Int32,
-    x_ld: Int64,
-    y_ld: Int64,
+    divs,
+    x_strides,
+    y_strides,
+    rstd_strides,
     eps: Float32,
     grid: Int32,
 ):
@@ -385,7 +496,8 @@ def _rmsnorm_kernel(
     y_ptr = cute.make_ptr(out_word, y_addr, cute.AddressSpace.gmem, assumed_align=cfg.y_align)
     rstd_out = None
     if cutlass.const_expr(cfg.with_rstd):
-        rstd_out = cute.make_tensor(cute.make_ptr(Float32, rstd_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((rows,)))
+        rstd_ptr = cute.make_ptr(Float32, rstd_addr, cute.AddressSpace.gmem, assumed_align=4)
+        rstd_out = rstd_ptr if cutlass.const_expr(cfg.rstd_strided) else cute.make_tensor(rstd_ptr, cute.make_layout((rows,)))
 
     smem = SmemAllocator()
     red = None
@@ -434,10 +546,14 @@ def _rmsnorm_kernel(
             if cutlass.const_expr(cfg.ragged and j == J - 1):
                 g = cutlass.min(g, cfg.granules - 1)  # a lane without this granule stores nothing for it
             _load_words(w_words, Int64(g * WPG), WPG, ww, (i * J + j) * WPG)
-    x_stride = cute.assume(x_ld, divby=V)
-    y_stride = cute.assume(y_ld, divby=V)
+    if cutlass.const_expr(cfg.row_rank == 1):
+        x_strides = cute.assume(x_strides, divby=V)
+        y_strides = cute.assume(y_strides, divby=V)
+    else:
+        x_strides = tuple(cute.assume(x_strides[k], divby=V) for k in range(cfg.row_rank))
+        y_strides = tuple(cute.assume(y_strides[k], divby=V) for k in range(cfg.row_rank))
 
-    _walk_row_groups(cfg, x_ptr, x_stride, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb)
+    _walk_row_groups(cfg, x_ptr, divs, x_strides, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_strides, rstd_out, rstd_strides, eps, lo, mb)
     if cutlass.const_expr(C > 1):
         # No CTA exits while a peer's push into it may still be in flight.
         cute.arch.cluster_arrive_relaxed(aligned=True)
@@ -448,28 +564,61 @@ _rmsnorm_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
-def _walk_row_groups(cfg: cutlass.Constexpr, x_ptr, x_stride, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb):
+def _walk_row_groups(
+    cfg: cutlass.Constexpr, x_ptr, divs, x_strides, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_strides, rstd_out, rstd_strides, eps, lo, mb
+):
     """The CTA's (or cluster's) row groups ``gi, gi + grid, ...``, each staged ``stages - 1`` groups ahead."""
     R: cutlass.Constexpr = cfg.rows_per_cta
     STG: cutlass.Constexpr = cfg.stages
     it = Int32(0)  # row groups this CTA has finished
     if cutlass.const_expr(STG > 0):
         for s in cutlass.range_constexpr(STG - 1):
-            _stage_rows(cfg, xbuf, Int32(s), x_ptr, x_stride, gi + s * grid, rows, r_in, t, lo)
+            _stage_rows(cfg, xbuf, Int32(s), x_ptr, divs, x_strides, gi + s * grid, rows, r_in, t, lo)
     while gi * R < rows:
         row = gi * R + r_in
-        x_base = Int64(cutlass.min(row, rows - 1)) * x_stride
-        x_src = x_ptr
+        y_base_pre = Int64(0)
+        rstd_off_pre = Int64(0)
         if cutlass.const_expr(STG > 0):
             # The buffer refilled here was read by this thread one iteration ago.
-            _stage_rows(cfg, xbuf, (it + (STG - 1)) % STG, x_ptr, x_stride, gi + (STG - 1) * grid, rows, r_in, t, lo)
+            _stage_rows(cfg, xbuf, (it + (STG - 1)) % STG, x_ptr, divs, x_strides, gi + (STG - 1) * grid, rows, r_in, t, lo)
             cute.arch.cp_async_wait_group(STG - 1)  # this thread's copies of the current row group have landed
             x_src = xbuf.iterator
             x_base = ((it % STG) * R + r_in) * cfg.staged_elements
+        elif cutlass.const_expr(cfg.row_rank == 1):
+            x_src = x_ptr
+            x_base = Int64(cutlass.min(row, rows - 1)) * x_strides
+        else:
+            x_src = x_ptr
+            x_base, y_base_pre, rstd_off_pre = _row_offsets_xyr(cfg, cutlass.min(row, rows - 1), divs, x_strides, y_strides, rstd_strides)
         phase = 0
         if cutlass.const_expr(cfg.cluster > 1):
             phase = (it // 2) % 2  # each buffer's mbarrier completes every second row group
-        _row_group(cfg, x_src, x_base, row, rows, it % 2, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb, phase)
+        _row_group(
+            cfg,
+            x_src,
+            x_base,
+            y_base_pre,
+            rstd_off_pre,
+            row,
+            rows,
+            it % 2,
+            t,
+            lane,
+            r_in,
+            xs,
+            acc,
+            ww,
+            red,
+            y_ptr,
+            divs,
+            y_strides,
+            rstd_out,
+            rstd_strides,
+            eps,
+            lo,
+            mb,
+            phase,
+        )
         gi = gi + grid
         it = it + 1
 
@@ -503,6 +652,30 @@ def _store_row_granule(cfg: cutlass.Constexpr, xs, ww, slot: cutlass.Constexpr, 
 
 
 @cute.jit
+def _launch_kernel(
+    cfg: cutlass.Constexpr,
+    x_addr,
+    w_addr,
+    y_addr,
+    rstd_addr,
+    rows,
+    divs,
+    x_strides,
+    y_strides,
+    rstd_strides,
+    eps,
+    grid,
+    stream,
+):
+    kernel = _rmsnorm_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, divs, x_strides, y_strides, rstd_strides, eps, grid)
+    if cutlass.const_expr(cfg.cluster > 1):
+        # ``grid`` counts clusters.
+        kernel.launch(grid=(grid * cfg.cluster, 1, 1), block=(cfg.cta_threads, 1, 1), cluster=(cfg.cluster, 1, 1), stream=stream)
+    else:
+        kernel.launch(grid=(grid, 1, 1), block=(cfg.cta_threads, 1, 1), stream=stream)
+
+
+@cute.jit
 def _launch(
     cfg: cutlass.Constexpr,
     x_addr: Int64,
@@ -516,12 +689,64 @@ def _launch(
     grid: Int32,
     stream: cuda.CUstream,
 ):
-    kernel = _rmsnorm_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, x_ld, y_ld, eps, grid)
-    if cutlass.const_expr(cfg.cluster > 1):
-        # ``grid`` counts clusters.
-        kernel.launch(grid=(grid * cfg.cluster, 1, 1), block=(cfg.cta_threads, 1, 1), cluster=(cfg.cluster, 1, 1), stream=stream)
-    else:
-        kernel.launch(grid=(grid, 1, 1), block=(cfg.cta_threads, 1, 1), stream=stream)
+    _launch_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, None, x_ld, y_ld, None, eps, grid, stream)
+
+
+@cute.jit
+def _launch_rstd_strided(
+    cfg: cutlass.Constexpr,
+    x_addr: Int64,
+    w_addr: Int64,
+    y_addr: Int64,
+    rstd_addr: Int64,
+    rows: Int32,
+    x_ld: Int64,
+    y_ld: Int64,
+    rstd_ld: Int64,
+    eps: Float32,
+    grid: Int32,
+    stream: cuda.CUstream,
+):
+    _launch_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, None, x_ld, y_ld, rstd_ld, eps, grid, stream)
+
+
+@cute.jit
+def _launch_nd(
+    cfg: cutlass.Constexpr,
+    x_addr: Int64,
+    w_addr: Int64,
+    y_addr: Int64,
+    rstd_addr: Int64,
+    rows: Int32,
+    dims,
+    x_strides,
+    y_strides,
+    eps: Float32,
+    grid: Int32,
+    stream: cuda.CUstream,
+):
+    divs = tuple(fast_divmod_create_divisor(dims[k]) for k in range(cfg.row_rank - 1))
+    _launch_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, divs, x_strides, y_strides, None, eps, grid, stream)
+
+
+@cute.jit
+def _launch_nd_rstd_strided(
+    cfg: cutlass.Constexpr,
+    x_addr: Int64,
+    w_addr: Int64,
+    y_addr: Int64,
+    rstd_addr: Int64,
+    rows: Int32,
+    dims,
+    x_strides,
+    y_strides,
+    rstd_strides,
+    eps: Float32,
+    grid: Int32,
+    stream: cuda.CUstream,
+):
+    divs = tuple(fast_divmod_create_divisor(dims[k]) for k in range(cfg.row_rank - 1))
+    _launch_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, divs, x_strides, y_strides, rstd_strides, eps, grid, stream)
 
 
 @dataclass(frozen=True)
@@ -530,28 +755,70 @@ class Compiled:
 
     launch: object
     config: KernelConfig
+    entry: object = None
 
-    def execute(self, x: int, w: int, y: int, rstd: int, rows: int, x_ld: int, y_ld: int, eps: float, grid: int, stream) -> None:
-        self.launch(x, w, y, rstd or 0, rows, x_ld, y_ld, eps, grid, cuda.CUstream(stream))
+    def execute(self, x: int, w: int, y: int, rstd: int, rows: int, x_ld: int, y_ld: int, eps: float, grid: int, stream, rstd_ld: int = 1) -> None:
+        if self.config.rstd_strided:
+            if self.entry is not None:
+                self.entry(x, w, y, rstd or 0, rows, x_ld, y_ld, rstd_ld, eps, grid, int(stream))
+            else:
+                self.launch(x, w, y, rstd or 0, rows, x_ld, y_ld, rstd_ld, eps, grid, cuda.CUstream(stream))
+        elif self.entry is not None:
+            self.entry(x, w, y, rstd or 0, rows, x_ld, y_ld, eps, grid, int(stream))
+        else:
+            self.launch(x, w, y, rstd or 0, rows, x_ld, y_ld, eps, grid, cuda.CUstream(stream))
+
+    def execute_nd(
+        self,
+        x: int,
+        w: int,
+        y: int,
+        rstd: int,
+        rows: int,
+        dims: tuple[int, ...],
+        x_strides: tuple[int, ...],
+        y_strides: tuple[int, ...],
+        eps: float,
+        grid: int,
+        stream,
+        rstd_strides: tuple[int, ...] = (),
+    ) -> None:
+        if self.config.rstd_strided:
+            if self.entry is not None:
+                self.entry(x, w, y, rstd or 0, rows, dims, x_strides, y_strides, rstd_strides, eps, grid, int(stream))
+            else:
+                self.launch(x, w, y, rstd or 0, rows, dims, x_strides, y_strides, rstd_strides, eps, grid, cuda.CUstream(stream))
+        elif self.entry is not None:
+            self.entry(x, w, y, rstd or 0, rows, dims, x_strides, y_strides, eps, grid, int(stream))
+        else:
+            self.launch(x, w, y, rstd or 0, rows, dims, x_strides, y_strides, eps, grid, cuda.CUstream(stream))
 
 
 def compile_config(cfg: KernelConfig, device: int) -> Compiled:
+    fake_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False)
+    if cfg.row_rank == 1:
+        fn = _launch_rstd_strided if cfg.rstd_strided else _launch
+        stride_args = (Int64(cfg.hidden), Int64(cfg.hidden), Int64(1)) if cfg.rstd_strided else (Int64(cfg.hidden), Int64(cfg.hidden))
+    else:
+        fn = _launch_nd_rstd_strided if cfg.rstd_strided else _launch_nd
+        dims = (Int32(1),) * (cfg.row_rank - 1)
+        row_strides = (Int64(cfg.hidden),) * cfg.row_rank
+        stride_args = (dims, row_strides, row_strides, (Int64(1),) * cfg.row_rank) if cfg.rstd_strided else (dims, row_strides, row_strides)
     with device_context(device):
         launch = compile_cached(
-            _launch,
+            fn,
             cfg,
             *([Int64(0)] * 4),
             Int32(1),
-            Int64(cfg.hidden),
-            Int64(cfg.hidden),
+            *stride_args,
             Float32(0.0),
             Int32(1),
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
-            cache_key=f"batch_invariant_rmsnorm_v1_{cfg}",
+            fake_stream,
+            cache_key=f"batch_invariant_rmsnorm_v2_{cfg}",
             symbol="batch_invariant_rmsnorm",
             options="--enable-tvm-ffi",
         )
-    return Compiled(launch, cfg)
+    return Compiled(launch, cfg, positional_entry(launch))
 
 
 def build(rows: int, hidden: int, in_dtype: str, w_dtype: str, out_dtype: str, with_rstd: bool, device: int, knobs: Knobs | None = None):

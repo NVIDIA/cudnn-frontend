@@ -336,16 +336,20 @@ chosen like the rest of the placement and does not change the bits.
 The engine accepts FP32, FP16 or BF16 input, scale and output. A row of more than 65536 elements takes at least one
 CTA per 65536 elements, rounded up to a power of two, and a cluster has at most 16 CTAs, or as many as the device
 co-schedules if fewer; a row that needs a larger cluster than the device runs is not supported. The normalized axes
-must be packed and trailing, and the row axes must collapse to one row stride, so rows may be slices of wider rows,
-such as the first 512 elements of rows of 576 (`stride=[576, 1]`); Y may have another row stride than X. As in the C++
-node, an unset Y stride takes the strides of X, and an unset `INV_VARIANCE` stride keeps their order. Rows are accessed
-in granules of the largest power-of-two number of elements that divides the hidden size, up to 16 bytes of the input;
-the row strides must be non-negative multiples of the granule, rows of Y must not overlap, the address ranges of the
-outputs must not overlap those of the inputs, and X, Y and the scale must be aligned to their granule accesses.
-`INV_VARIANCE` must be a packed FP32 tensor and epsilon a pass-by-value FP32 scalar bound at execute. Bias and
-adaptive scales are not supported. Requesting the note on an unsupported graph raises `cudnnGraphNotSupportedError`
-with the engine's reason. To run varying row counts through one graph, build it with `is_override_shape_enabled=True`
-and override the row axes of X, Y and `INV_VARIANCE` at execute.
+(identified by `scale`, with shorter-rank scales left-padded with leading 1s) may sit at any positions of X, Y and
+`scale`, provided they are packed in the same element order across all three tensors. The remaining row axes may carry
+arbitrary non-negative strides, including single-stride slices (`stride=[576, 1]`), multi-stride views such as 3-D
+QK-norm sliced from a packed QKV buffer (`dim=[T, H, D]`, `stride=[(H_q + 2*H_kv)*D, D, 1]`), and non-trailing
+contiguous-reduction layouts (`dim=[d1, d2, d3, d4, d5]`, `stride=[s1, s2, s3, 1, s5]`); contiguous row axes coalesce
+automatically, and Y may use different row strides than X. As in the C++ node, an unset Y stride takes the strides of
+X, and an unset `INV_VARIANCE` stride keeps their order. Rows are accessed in granules of the largest power-of-two
+number of elements that divides the hidden size, up to 16 bytes of the input; the row strides of X and Y must be
+non-negative multiples of the granule, rows of Y and of `INV_VARIANCE` must not overlap, the address ranges of the
+outputs must not overlap each other or the inputs, and X, Y and the scale must be aligned to their granule accesses.
+`INV_VARIANCE` must be an FP32 tensor (packed or strided along the row axes) and epsilon a pass-by-value FP32 scalar
+bound at execute. Bias and adaptive scales are not supported. Requesting the note on an unsupported graph raises
+`cudnnGraphNotSupportedError` with the engine's reason. To run varying row shapes or strides through one graph, build
+it with `is_override_shape_enabled=True` and override the row axes of X, Y and `INV_VARIANCE` at execute.
 See the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/determinism) and the
 [batch-invariant tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/norm/batch_invariant/README.md) for executable graphs.
 
