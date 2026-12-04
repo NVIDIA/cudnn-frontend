@@ -5,6 +5,7 @@
 import cutlass
 import cutlass.cute as cute
 
+from cudnn.frost.tile_dsl.constants import THD_WORK_META_WORDS
 from cudnn.sdpa.bwd.d128_thd_contract import MAPS_PER_SEQUENCE, ORIGIN_PORTS, workspace_offsets
 
 
@@ -58,7 +59,7 @@ def thd_carve(workspace, batch: cutlass.Constexpr[int], heads: cutlass.Constexpr
             payload, cutlass.Int64(0), cutlass.Float32, (1, rounded, heads, dq_width), (rounded * heads * dq_width, heads * dq_width, dq_width, 1)
         )
     delta = _scratch(payload, delta_off, cutlass.Float32, (1, heads, rounded), (heads * rounded, rounded, 1))
-    meta = _scratch(payload, meta_off, cutlass.Int32, (4 * batch + 4,), (1,))
+    meta = _scratch(payload, meta_off, cutlass.Int32, (THD_WORK_META_WORDS(batch),), (1,))
     origins = _scratch(payload, origins_off, cutlass.Int64, (len(ORIGIN_PORTS), batch), (batch, 1))
     maps = _scratch(payload, maps_off, cutlass.Int64, (MAPS_PER_SEQUENCE * batch * 16,), (1,))
     return dq_accum, delta, meta, origins, maps

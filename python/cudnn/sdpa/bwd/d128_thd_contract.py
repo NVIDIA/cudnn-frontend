@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Declaration-only workspace and pointer contracts for the packed SM100 backward bodies (d128 / d192 half, the FP8 pair)."""
 
+from cudnn.frost.tile_dsl.constants import THD_WORK_META_WORDS
+
 from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK, validate_accumulation_scale
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 IMPLEMENTATION = "accumulation_thd"
 ORIGIN_PORTS = ("q", "k", "v", "o", "do", "dq", "dk", "dv", "stats")
 RAGGED_ROLES = tuple("ragged_" + port for port in ORIGIN_PORTS)
@@ -28,7 +30,7 @@ def workspace_offsets(batch, heads, t_q, dq_width=128):
     rounded = (t_q + 127) // 128 * 128
     delta = 4 * rounded * heads * dq_width
     meta = delta + 4 * rounded * heads
-    origins = meta + _align(4 * (4 * batch + 4))
+    origins = meta + _align(4 * THD_WORK_META_WORDS(batch))
     maps = origins + _align(8 * len(ORIGIN_PORTS) * batch)
     total = maps + MAPS_PER_SEQUENCE * batch * 128
     return rounded, delta, meta, origins, maps, total
@@ -44,7 +46,7 @@ def workspace_layout(batch, heads, t_q, dq_width=128):
     dq = ((0, (1, rounded, heads, dq_width), (rounded * heads * dq_width, heads * dq_width, dq_width, 1)),) if dq_width else ()
     regions = dq + (
         (delta, (1, heads, rounded), (heads * rounded, rounded, 1)),
-        (meta, (4 * batch + 4,), (1,)),
+        (meta, (THD_WORK_META_WORDS(batch),), (1,)),
         (origins, (len(ORIGIN_PORTS), batch), (batch, 1)),
         (maps, (MAPS_PER_SEQUENCE * batch * 16,), (1,)),
     )
@@ -72,6 +74,8 @@ def validate_bounds(batch, heads, max_sq, max_skv, t_q, t_kv, t_q_phys, t_kv_phy
         raise ValueError("THD launch envelope exceeds the grid or Int32 work-id range")
     if max(t_q, t_kv) > 2**31 - 1:
         raise ValueError("THD compact packed capacity exceeds the Int32 prefix ABI")
+    if ((t_kv + 127) // 128 + batch) * heads > 2**31 - 1:
+        raise ValueError("THD launch units exceed the grid or Int32 work-id range")
     if max(t_q_phys, t_kv_phys) > 2**32 - 1:
         raise ValueError("THD physical token capacity exceeds the tensor-map dimension range")
     if max(t_q_phys, t_kv_phys) * heads * width * 2 >= 2**40:

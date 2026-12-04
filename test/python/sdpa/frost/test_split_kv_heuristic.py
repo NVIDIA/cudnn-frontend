@@ -355,8 +355,10 @@ def test_split_domains_match_the_wired_lowerings():
     assert advertising == {
         "sdpa_fwd_prefill_sm80",
         "sdpa_fwd_sm90_f16_three_wg",
-        # The batch-invariant class: KV_CHUNK_SPLIT forwards the absolute-chunk count and launches bi_fixup.
+        # The batch-invariant classes: KV_CHUNK_SPLIT forwards the absolute-chunk count and launches bi_fixup.
         "sdpa_fwd_sm90_bi",
+        "sdpa_fwd_sm100_bi",
+        "sdpa_fwd_sm100_bi_swap",
         "sdpa_fwd_prefill_sm100",
         "sdpa_fwd_sm100_d128_multi_q",
         "sdpa_fwd_sm100_d64_quadrant",
@@ -1479,3 +1481,52 @@ def test_planned_split_is_deterministic(_chains, monkeypatch):
         for f, engine, knobs in filter(None, chain):
             again = heuristics.recommend("A", dataclasses.replace(f), offered)[0]
             assert (again.engine_id, again.knobs) == (engine, knobs)
+
+
+# B300 (cc 10.3, 148 SMs, cuDNN 9.30) CUDA-graph replay medians in us of the per-tensor FP8 d128 paged decode plans at KV
+# 131072, page 16, bottom-right causal, bf16 O: (group, h_kv, b, s_q) -> one time per _SM103_FP8_DECODE_PLANS entry.
+_SM103_FP8_DECODE_PLANS = ((0, 1, 1), (0, 4, 1), (0, 16, 1), (0, 64, 1), (1, 1, 1), (1, 1, 2), (1, 4, 1), (1, 16, 1), (1, 64, 1))  # (pack_gqa, split_kv, cga)
+_SM103_FP8_DECODE_TIMES = {
+    (5, 8, 1, 1): (569.18, 298.63, 198.49, 205.09, 570.23, 932.13, 155.0, 58.72, 65.92),
+    (6, 1, 1, 4): (569.63, 147.68, 47.29, 48.0, 567.01, 926.24, 151.69, 46.93, 24.74),
+    (10, 8, 32, 4): (10764.33, 10545.02, 10802.43, 11750.63, 1499.06, 4070.51, 1510.4, 1546.95, 1701.0),
+    (3, 1, 128, 1): (1831.57, 1756.72, 1763.33, 1864.54, 700.63, 2010.6, 732.8, 704.53, 743.56),
+    (8, 8, 32, 4): (8520.05, 8530.6, 8735.8, 9425.86, 1496.47, 4057.8, 1527.0, 1522.06, 1653.21),
+    (4, 1, 1, 13): (569.66, 147.75, 47.23, 37.01, 568.17, 929.09, 149.7, 47.2, 25.0),
+}
+
+
+@pytest.mark.parametrize("cell", sorted(_SM103_FP8_DECODE_TIMES))
+def test_sm103_fp8_decode_first_plan_is_near_best(cell):
+    """The FP8 row's first plan, over groups that divide the tile and groups that pack whole, is within 10% of the best
+    recorded plan."""
+    import cudnn
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import sm100_legacy_policy_spec
+    from cudnn.sdpa.fwd.heuristics import _knob_sets
+
+    group, h_kv, b, s_q = cell
+    facts = ga.SdpaGraphFacts(
+        b=b,
+        h_q=group * h_kv,
+        h_kv=h_kv,
+        s_q=s_q,
+        s_kv=131072,
+        d_qk=128,
+        d_v=128,
+        dtype=cudnn.data_type.FP8_E4M3,
+        dtype_o=cudnn.data_type.BFLOAT16,
+        is_fp8=True,
+        causal=True,
+        bottom_right=True,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        device_sm_count=148,
+        device_cc=(10, 3),
+    )
+    first = _knob_sets(sm100_legacy_policy_spec("sdpa_fwd_prefill_sm100_fp8"), facts)[0]
+    times = dict(zip(_SM103_FP8_DECODE_PLANS, _SM103_FP8_DECODE_TIMES[cell]))
+    plan = (int(bool(first.pack_gqa)), first.split_kv or 1, first.cga or 1)
+    assert plan in times, f"first plan {plan} was not timed"
+    assert times[plan] <= 1.10 * min(times.values()), (plan, times[plan], min(times.values()))

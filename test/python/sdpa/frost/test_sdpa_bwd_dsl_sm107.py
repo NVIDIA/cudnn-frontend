@@ -263,11 +263,12 @@ def test_capabilities_match_what_is_implemented():
         "rng_dump",
         "score_max",
         "score_sum_exp",
-        "dynamic_scale",
         "unfuse_fma",
         "seq_q_trim",
     ):
         assert not getattr(c, never), never
+    # The runtime attn_scale is read on the host at execute; the stage-2 kernel takes the scale as a runtime argument.
+    assert c.dynamic_scale == frozenset({(10, 7)})
 
 
 # =========================================================================== graph builders
@@ -438,7 +439,7 @@ def test_reject_sink(monkeypatch):
 
 def test_thd_reads_ragged_offsets(monkeypatch):
     """The row reads every port's bound ragged offsets, so a THD graph is offered whether its layout is packed or padded
-    (the padded numerics are ``test_sdpa_bwd_thd_sm107.py``'s independent-origin cases)."""
+    (the padded numerics are ``test_sdpa_bwd_thd_origins_sm107.py``)."""
     reason = _decline_reason(monkeypatch, thd=True)
     assert reason is None or "ragged offsets" not in reason, reason
 
@@ -4237,3 +4238,27 @@ def test_stage2_2x2_rubin_arm_trace_compiles_for_sm_107a(tmp_path, mask):
     out = dict(ln.split(maxsplit=1) for ln in proc.stdout.splitlines() if ln.startswith(("PTX_MD5", "CLUSTER_Q_ROWS", "DESC_VERSION", "N_CHUNKS")))
     assert out["DESC_VERSION"] == "0" and out["CLUSTER_Q_ROWS"] == "256" and out["N_CHUNKS"] == "8", out
     print(f"\nRubin 2x2 stage-2 {mask}: PTX md5 {out['PTX_MD5']}")
+
+
+@pytest.mark.parametrize("token_major", [True, False], ids=["token-major", "head-major"])
+def test_physical_stats_span_past_int32_is_declined(token_major):
+    """Host pin (no kernel): with offsets bound on Stats alone the physical Stats capacity is independent of the compact query total,
+    and the SM107 bodies read the Stats row in Int32, so a declared Stats span past INT32_MAX is declined at plan construction."""
+    from cudnn.sdpa.bwd.api_dsl_sm107 import SdpaBwdDslSm107
+
+    h, big = 2, 2**30 + 1
+    kw = dict(thd=True, max_total_seq_len_q=big if token_major else 512, max_total_seq_len_kv=512, thd_stats_token_major=token_major)
+    if not token_major:
+        kw["thd_stats_head_stride"] = big
+    api = _adapter(SdpaBwdDslSm107, b=2, hq=h, **kw, thd_ragged_offsets={"stats": (torch.int64, 1)})
+    with pytest.raises(ValueError, match="Stats span"):
+        api.check_support()
+    within = dict(kw, max_total_seq_len_q=512, thd_stats_head_stride=None if token_major else 512)
+    if token_major:
+        within.pop("thd_stats_head_stride")
+    reason = None
+    try:
+        _adapter(SdpaBwdDslSm107, b=2, hq=h, **within, thd_ragged_offsets={"stats": (torch.int64, 1)}).check_support()
+    except (ValueError, NotImplementedError) as exc:
+        reason = str(exc)
+    assert reason is None or "Stats span" not in reason, reason
