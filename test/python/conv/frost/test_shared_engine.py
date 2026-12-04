@@ -22,7 +22,7 @@ def shared_engine_lane():
     from cudnn.conv.frost.engine_base import _require_runtime, current_device, compute_capability
 
     engine = fixture_engine()
-    # Gate deployment requirements only. A broken analyzer or selector on a
+    # Gate deployment requirements only. A failing analyzer or selector on a
     # supported lane must fail the tests rather than turn them all into skips.
     try:
         _require_runtime(engine.name)

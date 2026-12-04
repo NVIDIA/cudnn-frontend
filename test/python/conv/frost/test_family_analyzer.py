@@ -53,16 +53,16 @@ def test_unexpected_2d_reader_failure_warns_with_traceback(monkeypatch, caplog):
     import logging
     from cudnn.conv.frost import family_analyzer
 
-    def broken_reader(graph):
+    def failing_reader(graph):
         raise RuntimeError("injected reader defect")
 
-    monkeypatch.setattr(family_analyzer, "_analyze_2d", broken_reader)
+    monkeypatch.setattr(family_analyzer, "_analyze_2d", failing_reader)
     with caplog.at_level(logging.WARNING, logger="cudnn.conv.frost.family_analyzer"):
         result = facts(make_graph())
     records = [r for r in caplog.records if r.name == "cudnn.conv.frost.family_analyzer"]
     assert len(records) == 1, "unexpected reader exceptions must emit one WARNING"
     assert records[0].levelno == logging.WARNING and records[0].exc_info[0] is RuntimeError
-    assert "broken_reader" in records[0].getMessage() and "injected reader defect" in records[0].getMessage()
+    assert "failing_reader" in records[0].getMessage() and "injected reader defect" in records[0].getMessage()
     assert result.conv2d is None and "injected reader defect" in result.reason
 
 
