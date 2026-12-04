@@ -9,7 +9,8 @@ streaming keywords; only the chunk consumer is a test kernel.
 Kinds (K = 512, cluster (2, 1) with the 2-CTA 256 x 256 tile unless ``one_cta``, dense weights, dynamic scheduler):
 
 - "quant": the MXFP8 MoE quant GEMM (FC2), A [rows, K] x B [E, N, K] -> BF16 D [rows, N]; N_CHUNK output notify.
-- "glu": the MXFP8 SwiGLU GEMM (FC1), N = gate and up -> BF16 C [rows, N] and D [rows, N / 2]; the input signal.
+- "glu": the MXFP8 SwiGLU GEMM (FC1), N = gate and up -> BF16 C [rows, N] and D [rows, N / 2] (on SM107 an E4M3 D with
+  its row scales, ``glu_d_dtype``); the input signal.
 - "dglu_bf16", "dglu": the BF16 and MXFP8 dSwiGLU GEMMs, dY [rows, K] x W2 [E, N, K] with the saved C [rows, 2N] ->
   D [rows, 2N] (BF16; the MXFP8 one E4M3 row and column quantized, with their E8M0 scales) and dprob [rows]
   (``deterministic=True``: reduced from per-N-tile slots); the input signal.
@@ -230,6 +231,12 @@ def e8m0(x):
     return x.view(torch.float8_e8m0fnu)
 
 
+def glu_d_dtype(problem):
+    """The GLU's D: BF16, except E4M3 for MXFP8 on SM107, where compact SFA rows need an FP8 D (with a 16-bit D the SFD
+    outputs the MXFP8 recipe writes leave too few A/B stages), so every SM107 MXFP8 GLU case uses one."""
+    return torch.float8_e4m3fn if is_rubin() and problem["recipe"] == "mxfp8" else torch.bfloat16
+
+
 def scales(problem, x):
     """The scale bytes ``x`` of ``problem`` as its recipe's scale type (MXFP8: E8M0; NVFP4: E4M3)."""
     return x.view(torch.float8_e4m3fn) if problem.get("recipe") == "nvfp4" else e8m0(x)
@@ -321,8 +328,8 @@ class Gemm:
         )
         if kind != "dglu_bf16":
             kwargs.update(sfa_tensor=scales(problem, problem["a_exp"] if self.compact else problem["sfa"]), sf_vec_size=SF_VEC_SIZES[problem["recipe"]])
-        if kind in ("glu", "dglu"):
-            # The block-scaled GLU and dGLU always quantize D (the BF16 D of the GLU too, whose SFD is not compared).
+        if kind in ("glu", "dglu") and problem["recipe"] == "mxfp8":
+            # The MXFP8 GLU and dGLU always quantize D (the BF16 D of the GLU too, whose SFD is not compared).
             kwargs["norm_const_tensor"] = torch.ones(1, device="cuda", dtype=torch.float32)
         if "b_ptrs" not in self.options:
             kwargs["b_tensor"] = problem["b"]
@@ -333,7 +340,7 @@ class Gemm:
             kwargs.update(d_dtype=torch.bfloat16, d_tensor=d, generate_amax=False)
         elif kind == "glu":
             wrapper = grouped_gemm_glu_wrapper_sm100
-            kwargs.update(c_dtype=torch.bfloat16, d_dtype=torch.bfloat16, generate_c=True, act_func="swiglu")
+            kwargs.update(c_dtype=torch.bfloat16, d_dtype=glu_d_dtype(problem), generate_c=True, act_func="swiglu")
         else:
             wrapper = grouped_gemm_dglu_wrapper_sm100
             kwargs.update(
@@ -362,6 +369,9 @@ class Gemm:
             named = {"d": result["d_tensor"]}
         elif kind == "glu":
             named = {"c": result["c_tensor"], "d": result["d_tensor"]}
+            if glu_d_dtype(problem) != torch.bfloat16:
+                m, n_out = result["d_tensor"].shape[:2]
+                named["sfd_row"] = unswizzle_sf(result["sfd_row_tensor"], m, n_out // SF_VEC_SIZE)
         else:
             named = {"d": result["d_row_tensor"], "dprob": result["dprob_tensor"].view(-1)}
             if kind == "dglu" and problem["recipe"] == "mxfp8":
@@ -449,7 +459,6 @@ def pack(bank, packing):
         if name in bank:
             value = torch.zeros((BATCH_ROWS if name in ROW_KEYS else SLOTS, *bank[name].shape[1:]), device="cuda", dtype=bank[name].dtype)
             packed[name] = value.fill_(127) if name.endswith("_exp") else value.fill_(1) if value.dtype == torch.float32 else value
-    packed["recipe"] = bank["recipe"]
     layout = torch.zeros(SLOTS + 1, device="cuda", dtype=torch.int32)
     begin, target_rows = 0, []
     for slot, key in enumerate(packing):
@@ -465,7 +474,7 @@ def pack(bank, packing):
                 target_rows.append(slice(begin, end))
             begin = end
         layout[slot + 1] = begin
-    packed["layout"] = layout
+    packed.update(layout=layout, recipe=bank["recipe"])
     return complete(packed), target_rows
 
 

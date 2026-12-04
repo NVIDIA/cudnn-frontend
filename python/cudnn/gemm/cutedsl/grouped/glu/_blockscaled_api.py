@@ -697,6 +697,16 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         )
         self._not_implemented_error_if(self._has_bias and self.mma_tiler_mn[1] != 256, "Bias fusion currently requires mma_tiler_mn[1] == 256")
         self._not_implemented_error_if(self.c_desc is None and self._is_rubin_kernel, "sample_c=None (no C output) requires SM100/103")
+        # The Rubin GLU's compact MXFP8 SFA runs a 128-deep K tile in boxes of 4 K tiles and needs 6 A/B stages; with the
+        # SFD outputs the MXFP8 recipe writes, a 16-bit D's epilogue stages leave fewer (an FP8 D leaves enough).
+        self._value_error_if(
+            self._is_rubin_kernel
+            and self.streaming_options.get("compact_sfa_sf_warp")
+            and self.generate_sfd
+            and self.sf_vec_size == 32
+            and self.d_dtype in (torch.bfloat16, torch.float16),
+            "compact_sfa_sf_warp: on SM107 the MXFP8 GLU takes compact SFA rows only with an FP8 D (E4M3 or E5M2); " f"got {self.d_dtype}",
+        )
 
         # ---- SM100+ check ----
         if not torch.cuda.is_available():

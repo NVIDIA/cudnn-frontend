@@ -845,7 +845,8 @@ and its compiled kernel unchanged):
   allocated, so nothing is enqueued between that kernel and the GEMM.
 - `launch_pdl_dependents_at_entry=False`: let the GEMM's own dependent launch at its entry.
 - `compact_sfa_sf_warp=False`: take `sfa_tensor` as compact E8M0 rows `[M, K / 32]` (MXFP8, `K % 512 == 0`); on SM107
-  also compact E4M3 rows `[M, K / 16]` (NVFP4).
+  also compact E4M3 rows `[M, K / 16]` (NVFP4), and MXFP8 rows only with an FP8 `d_dtype` (a 16-bit D raises
+  `ValueError`: its epilogue and the SFD outputs leave too few A/B stages).
 
 They need dense weights and `use_dynamic_sched=True`, join the compile-cache and memo keys, and raise
 `NotImplementedError` on the BF16 backend and with JAX arrays. On SM107 they run the Rubin GLU kernel, with the same
