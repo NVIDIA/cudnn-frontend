@@ -433,6 +433,7 @@ def grouped_gemm_wgrad_wrapper_sm100(
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         atomic_counter_claim,
         wrapper_operand_meta(scheduler_counter_tensor),
+        streaming_signal is not None,
         streaming_signal_rows,
     )
     memo = _wgrad_wrapper_memo.get(memo_key)
