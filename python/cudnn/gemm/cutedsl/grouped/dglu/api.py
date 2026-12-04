@@ -150,6 +150,8 @@ class GroupedGemmDgluSm100(APIBase):
 
     supports_glu_layouts = GLU_LAYOUTS
     supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")
+    supports_gate_then_up_archs = ((10, 0), (10, 3), (10, 7))
+    supports_gate_then_up_sf_fp8_dtype_overrides = ("e5m3",)
 
     # BF16 implementation
     @overload
@@ -1459,7 +1461,7 @@ def grouped_gemm_dglu_wrapper_sm100(
 ) -> TupleDict:
     """Dispatch grouped GEMM dGLU once from an immutable normalized call.
 
-    ``deterministic=True`` makes ``dprob`` bit-identical run to run (SM100 block-scaled or BF16
+    ``deterministic=True`` makes ``dprob`` bit-identical run to run (SM100 or SM107 block-scaled, or BF16
     kernel, torch, no dbias). See docs/operations/gemm_fusions/grouped_gemm_dglu.md.
     ``glu_layout="gate_then_up"`` consumes canonical C and returns canonical
     gate/up halves in D, dbias and both D scale buffers. It is independent of
@@ -1695,6 +1697,8 @@ def grouped_gemm_dglu_wrapper_sm100(
 grouped_gemm_dglu_wrapper_sm100.supports_canonical_layouts = True
 grouped_gemm_dglu_wrapper_sm100.supports_bf16_canonical_layouts = True
 grouped_gemm_dglu_wrapper_sm100.supports_glu_layouts = GLU_LAYOUTS
+grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_archs = GroupedGemmDgluSm100.supports_gate_then_up_archs
+grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_sf_fp8_dtype_overrides = GroupedGemmDgluSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 
 grouped_gemm_dglu_wrapper_sm100.supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")
 
