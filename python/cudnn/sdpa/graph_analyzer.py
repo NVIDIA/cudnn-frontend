@@ -1331,6 +1331,11 @@ class SdpaBinding:
     ragged_dv: Any = None
     # A runtime attn_scale (pass-by-value FP32 scalar): a bound operand of the plans that read it at execute.
     attn_scale: Any = None
+    # The MXFP8 backward's four extra ragged payloads (``d128_thd_contract.MXFP8_EXTRA_ORIGIN_PORTS``).
+    ragged_q_T: Any = None
+    ragged_k_T: Any = None
+    ragged_do_T: Any = None
+    ragged_do_f16: Any = None
 
     # Built once on first use and reused. Rebuilding it per execute cost ~1.3 us
     # per bound operand: three passes over the bound list and five dict
@@ -1415,6 +1420,10 @@ class SdpaBinding:
                 self.ragged_dk,
                 self.ragged_dv,
                 self.attn_scale,
+                self.ragged_q_T,
+                self.ragged_k_T,
+                self.ragged_do_T,
+                self.ragged_do_f16,
             )
             if t is not None
         ]

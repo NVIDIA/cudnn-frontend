@@ -11625,6 +11625,24 @@ Environment: an SM100 part (cc 10.0, 68 SMs), cuDNN 9.29, CUDA 13.2, CuTeDSL 4.8
 pytest sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py -m L0 -q
 ```
 
+## SM107 per-tensor FP8 whole-group PackGQA (2026-12-03)
+
+Suites: `sdpa/frost/test_sdpa_fp8_sm107.py::TestNativeFp8WholeGroupPack::test_whole_group_replay_batch`
+(multi-Q D128 CGA 2 G6 S_q 4 split 4; multi-Q D64 G10 S_q 8) and `TestNativeFp8WholeGroupPack::test_whole_group_pack`,
+the SM100 checks from the section below parametrized by architecture. On cc 10.7 the multi-Q body is the only paged
+owner, so the dual-KV and paged swap-AB cases skip, and D128 runs two-CTA clusters only. The determinism cases check
+repeat replay, batch reordering, duplication and a 513-row batch by raw bytes, plus retained capture with changed V
+and restored inputs; the pack cases check O, Stats and amax against an FP64 reference and replay by raw bytes. No
+goldens are recorded for these cases.
+
+Environment: one GR100 (cc 10.7, 212 SMs), the FlashInfer Rubin image (torch 2.15.0a0, CUDA 13.5, cuDNN 9.27.0).
+Result: 10 passed, 4 skipped (the dual-KV, paged swap-AB and CGA 1 D128 cases above). The same selection on an SM100
+part (cc 10.0): 13 passed.
+
+```bash
+pytest sdpa/frost/test_sdpa_fp8_sm107.py -m L0 -q -k WholeGroup
+```
+
 ## SM100/SM103 per-tensor FP8 whole-group PackGQA (2026-12-01)
 
 Suites: `sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8WholeGroupPack::test_whole_group_replay_batch`
@@ -11907,7 +11925,9 @@ The per-tensor FP8 row `sdpa_bwd_sm107_fp8` (20605) follows on its own branch: `
 `test_graph_thd_fp8_padded_origins` (NaN / 448 gaps in every port; MHA/GQA; unmasked and causal) and
 `test_graph_thd_fp8_origins_rebind`. The packed run is checked against the fp8 oracle, and the padded run must give
 each sequence the same dQ / dK / dV bytes and amax values, with every output gap row unwritten. The bf16-dS diagnostic
-twin declines bound offsets.
+twin declines bound offsets. The MXFP8 row `sdpa_bwd_sm107_mxfp8` (20606, block-scaled P-b chain) adds the same pair in
+`test_sdpa_bwd_thd_mxfp8_sm107.py` (`test_graph_thd_mxfp8_padded_origins`, `test_graph_thd_mxfp8_origins_rebind`) over its
+thirteen ragged ports. The scale factors stay packed per sequence tile, and the P-c bf16-dS twin declines bound offsets.
 
 From `test/python`:
 
@@ -11915,4 +11935,5 @@ From `test/python`:
 python -m pytest sdpa/frost/test_sdpa_bwd_thd_sm107.py -m L0 \
   -k "independent_origins or rebind_and_replay or change_addresses_only"
 python -m pytest sdpa/frost/test_sdpa_bwd_thd_fp8_sm107.py -m L0 -k "padded_origins or origins_rebind"
+python -m pytest sdpa/frost/test_sdpa_bwd_thd_mxfp8_sm107.py -m L0 -k "padded_origins or origins_rebind"
 ```
