@@ -1,5 +1,4 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: MIT
 
 """
@@ -868,12 +867,11 @@ def _mixed_fp8_issue(
         tma_load_tile(src, tma(cutlass.Int32(0), kv_head_idx, dense_row, tma_batch), copy_bar.smem_ptr, cta_group=1, acquire=False)
 
 
-# Conversion warps fed by a raw FP8 staging buffer that the load warp's TMA fills ahead of them, after FlashInfer
-# flashinfer/attention/batch_invariant/blocks/convert.py @ f5eb6dffe (#9290); the design is reused, not the code.
 @cute.jit
 def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bars):
     """Converter warpgroup (mixed FP8 K/V): widens raw slot K, then raw slot V, into the half ring stage they belong to,
-    in the load warp's order; each warp takes every fourth 256-element group of a slab.
+    in the load warp's order; each warp takes every fourth 256-element group of a slab. The design, a converter
+    warpgroup fed by a raw staging buffer, follows FlashInfer #9290 (``flashinfer/attention/batch_invariant/blocks/convert.py``).
 
     Per slot: wait raw full, then the stage's empty credit; widen; fence the generic writes for the MMA's async reads;
     release the raw slot and arrive on the stage's full barrier (one arrive per thread). A raw K slot that completes with
