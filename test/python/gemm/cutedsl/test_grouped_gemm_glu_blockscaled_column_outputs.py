@@ -17,12 +17,39 @@ from gemm.cutedsl._streaming_signal_blockscaled import require_sm10x  # noqa: F4
 
 #: E4M3 NaN codes and E8M0 NaN scales: an output the kernel should write but does not stays poisoned.
 NAN_CODE, NAN_SCALE = 0x7F, 0xFF
+#: Position of the compile-time b_major_mode in the kernel's arguments.
+B_MAJOR_ARG = 6
 
 
 @pytest.fixture
 def require_sm100():
     if bs.is_rubin():
         pytest.skip("the SM100 kernels")
+
+
+def make_kernel(experts, **options):
+    """The MXFP8 SwiGLU kernel with SFD (K-major dense weights, 2-CTA 256 x 256, cluster (2, 1), dynamic scheduler);
+    ``options`` are further construction arguments (the streaming ones, discrete_col_sfd)."""
+    import cutlass
+    from cudnn.gemm.cutedsl.grouped.glu.moe_blockscaled_grouped_gemm_glu_bias import BlockScaledMoEGroupedGemmGluBiasKernel
+    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
+
+    construction = dict(
+        sf_vec_size=bs.SF_VEC_SIZE,
+        acc_dtype=cutlass.Float32,
+        use_2cta_instrs=True,
+        mma_tiler_mn=(256, 256),
+        cluster_shape_mn=(2, 1),
+        vectorized_f32=True,
+        expert_cnt=experts,
+        weight_mode=MoEWeightMode.DENSE,
+        generate_sfd=True,
+        discrete_col_sfd=False,
+        act_func="swiglu",
+        use_dynamic_sched=True,
+    )
+    construction.update(options)
+    return BlockScaledMoEGroupedGemmGluBiasKernel(**construction)
 
 
 def glu_buffers(problem, kernel):
@@ -47,7 +74,7 @@ def glu_buffers(problem, kernel):
     )
 
 
-def glu_args(kernel, problem, buf, col):
+def glu_args(problem, buf, col, compact):
     import cutlass
     from cutlass.cute.nvgpu import OperandMajorMode
     from cutlass.cute.runtime import from_dlpack
@@ -65,7 +92,7 @@ def glu_args(kernel, problem, buf, col):
     head = [tensor(problem["a"]), tensor(problem["b"]), e8m0(problem["sfb"])]
     head += [cutlass.Int32(n), cutlass.Int32(k), cutlass.Int64(k), OperandMajorMode.K, from_dlpack(buf["workspace"], assumed_align=128).iterator]
     offsets, alpha, prob = from_dlpack(problem["offsets"], assumed_align=4), tensor(problem["alpha"]), tensor(problem["prob"])
-    sfa = e8m0(problem["a_exp"] if kernel.test_compact else problem["sfa"])
+    sfa = e8m0(problem["a_exp"] if compact else problem["sfa"])
     d_col = e4m3(buf["d_col"]) if col else None
     sfd_col = e8m0(buf["sfd_col"]) if col else None
     # (c, d, d_col, sfa, sfd_row, sfd_col, amax, norm_const, offsets, alpha, prob, bias)
@@ -77,26 +104,28 @@ COMPILED = {}
 
 def run_glu(problem, col=True, kernel=None, **options):
     """One launch with E4M3 D and SFD (and the column pair unless ``col`` is False); returns the outputs by name.
+    ``options`` are the kernel's construction arguments.
 
-    With ``kernel``, that instance is compiled for this call (no compile cache), to check state across its compiles.
+    With ``kernel`` (built from ``options``), that instance is compiled for this call (no compile cache), to check state
+    across its compiles.
     """
     import cutlass.cute as cute
     from cutlass.utils import HardwareInfo
 
     fresh = kernel is None
     if fresh:
-        kernel = bs.make_kernel("glu", len(problem["layout"]) - 1, generate_sfd=True, **options)
+        kernel = make_kernel(len(problem["layout"]) - 1, **options)
     buf = glu_buffers(problem, kernel)
-    args = glu_args(kernel, problem, buf, col)
-    clusters = HardwareInfo().get_max_active_clusters(kernel.test_cluster_size)
-    key = (kernel.test_compile_key, col, problem["rows"], problem["n"])
+    args = glu_args(problem, buf, col, bool(options.get("compact_sfa_sf_warp")))
+    clusters = HardwareInfo().get_max_active_clusters(2)
+    key = (tuple(sorted(options.items())), col, problem["rows"], problem["n"])
     if not fresh:
         key = (key, object())
     if key not in COMPILED:
         COMPILED[key] = cute.compile(kernel, *args, clusters, bs.cu_stream())
-    if kernel.test_signal:
+    if options.get("streaming_signal_capacity"):
         signal_ready(kernel)(buf["workspace"])
-    COMPILED[key](*[x for i, x in enumerate(args) if i != bs.b_major_arg(kernel)], bs.cu_stream())
+    COMPILED[key](*[x for i, x in enumerate(args) if i != B_MAJOR_ARG], bs.cu_stream())
     torch.cuda.synchronize()
     rows = bs.valid_rows(problem)
     names = ["d", "sfd_row", "c"] + (["d_col", "sfd_col"] if col else [])
@@ -135,8 +164,8 @@ def test_glu_discrete_col_sfd_survives_both_compile_orders(first_col, require_sm
     problem = bs.make_problem("glu", bs.ROUTINGS["uneven"], seed=5)
     options = dict(bs.variant_options("glu", problem, "dynamic"), discrete_col_sfd=True)
     want = {col: run_glu(problem, col=col, **options) for col in (True, False)}
-    kernel = bs.make_kernel("glu", len(problem["layout"]) - 1, generate_sfd=True, **options)
+    kernel = make_kernel(len(problem["layout"]) - 1, **options)
     for col in (first_col, not first_col):
-        got = run_glu(problem, col=col, kernel=kernel)
+        got = run_glu(problem, col=col, kernel=kernel, **options)
         assert_equal_bytes(got, want[col], f"discrete_col_sfd, column outputs {col}, first {first_col}")
         assert kernel.discrete_col_sfd and kernel.use_discrete_col_sfd == col
