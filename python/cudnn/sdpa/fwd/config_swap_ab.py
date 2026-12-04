@@ -66,9 +66,13 @@ class CfgD256Decode:
     TOTAL_WARPS: int = 6
     THREADS_PER_CTA: int = 6 * 32
 
-    # The SM100 batch-invariant class's decode placement (TemplateParams.batch_invariant): BI = 1, the absolute chunk in
-    # tiles and the class's rescale threshold.
-    BI: int = 0
+
+@dataclass(frozen=True)
+class CfgD256DecodeBI(CfgD256Decode):
+    """The SM100 batch-invariant class's decode placement (TemplateParams.batch_invariant): the absolute chunk in tiles
+    and the class's rescale threshold. A subclass, so the records that extend CfgD256Decode keep their own fields."""
+
+    BI: int = 1
     BI_CHUNK_TILES: int = 0
     BI_THRESHOLD: float = 0.0
 
@@ -116,7 +120,7 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
 
     if head_dim not in (128, 256) or params.decode_q_tile != 16 or not params.paged_kv or getattr(params, "decode_live_columns", 0) != 8:
         raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 16-row tile, eight live columns over paged K/V")
-    return dict(BI=1, BI_CHUNK_TILES=CHUNK_TILES, BI_THRESHOLD=rescale_threshold(params.dtype_qkv))
+    return dict(BI_CHUNK_TILES=CHUNK_TILES, BI_THRESHOLD=rescale_threshold(params.dtype_qkv))
 
 
 def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D256_DECODE_Q_TILES) -> Tuple[CfgD256Decode, TmaIters]:
@@ -163,7 +167,8 @@ def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D25
     decode_head_dim = getattr(params, "decode_head_dim", 256)
     if decode_head_dim not in (128, 256):
         raise ValueError("swap-AB decode: head-dimension envelope must be 128 or 256")
-    cfg = CfgD256Decode(
+    bi = _bi_fields(params, decode_head_dim)
+    cfg = (CfgD256DecodeBI if bi else CfgD256Decode)(
         TILE_K=decode_head_dim,
         TILE_O=decode_head_dim,
         N_Q=int(params.decode_q_tile),
@@ -190,7 +195,7 @@ def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D25
         QH_PER_KH=int(params.qh_per_kh),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
-        **_bi_fields(params, decode_head_dim),
+        **bi,
     )
     _validate_cfg_d256_decode(cfg, q_tiles)
     return cfg, _tma_iters(cfg)
