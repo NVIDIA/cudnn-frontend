@@ -6,6 +6,8 @@ This directory contains benchmarking tools for linear attention operations (GDN/
 
 ## Contents
 
+- [Packed KDA context parallelism](../../docs/operations/linear_attention/kda_cp.md) — four-rank latency and accuracy harnesses.
+
 - `Dockerfile` - Docker container setup for running benchmarks
 - `benchmark_single_linear_attention.py` - Single linear attention benchmark script
 - `plot_results.py` - Renders the charts under `results/` from a sweep CSV

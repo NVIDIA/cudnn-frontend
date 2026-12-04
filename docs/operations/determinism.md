@@ -1577,3 +1577,7 @@ forward/backward calls on SM90 and SM100. This case has no bias. General batch
 invariance, dBias determinism, FP16 byte determinism, concurrency, golden hashes,
 and other GPUs (including SM103) remain unverified.
 This does not establish determinism for frontend kernel plans.
+
+### Packed distributed KDA on SM100
+
+The explicit [KDA CP wrapper](linear_attention/kda_cp.md) selects its communication strategy from CPU document boundaries during preparation. The four-rank L0 replay covers BF16 activations, FP32 log gates and beta, K=V=128 and checkpoint interval 16. It compares output and all five gradients byte-for-byte between automatic and explicit selection of the same strategy. The separate correctness harness checks against FP64. Changing strategies or the partition can change floating-point association. Batch-invariance, cross-device replay and CUDA Graph capture with distributed communication are unverified.

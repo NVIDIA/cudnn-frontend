@@ -1,0 +1,39 @@
+# Explicit KDA context parallelism on SM100
+
+Split a token-packed THD stream into equal contiguous slabs across an NCCL group. Group rank order is token order. Every member supplies the same global CPU document offsets and options, calls prepare collectively, and issues forward and backward in matching order. Set the process's current CUDA device before preparing the plan. Keep inputs unmodified until their backward completes.
+
+```python
+import torch
+from cudnn.linear_attention.kimi_cp import prepare_kda_cp, kda_cp_forward, kda_cp_backward
+
+# group is an initialized NCCL process group; lengths are global, positive integers.
+bounds = torch.tensor([0, *lengths], dtype=torch.int64).cumsum(0)
+plan = prepare_kda_cp(bounds, group, strategy="auto")
+out, saved = kda_cp_forward(q, k, v, log_gates, beta, plan=plan, checkpoint_every_n_tokens=16)
+dq, dk, dv, dg, dbeta = kda_cp_backward(dout, saved)
+plan.close()
+```
+
+Q/K/V are half precision, with 128-wide heads. Log gates have shape `[T, Hout, 128]`, activated beta has shape `[T, Hout]`, and the output has shape `[T, Hout, 128]`, with `Hout = max(Hq, Hv)`. Each rank supplies its local tokens. Reuse a plan for a fixed layout. Each forward returns its own saved state and supports a later explicit backward. Call `close()` after the last backward. The measured configuration uses BF16 Q/K/V, FP32 gates and beta, and a checkpoint every 16 tokens.
+
+| Preparation option | Work and communication |
+| --- | --- |
+| Default | Gather one boundary summary per rank and direction. |
+| `pieces_per_rank=2` | Add a chunk-aligned cut within each slab, run parallel per-piece summaries, gather them and fold within each document. Save each local transition for backward. |
+| `strategy="doc_boundary"` | Run wholly local documents together. A document's first rank sends its ordinary forward final state, its last rank sends the ordinary backward initial-state gradient. Only interior ranks compute independent summaries. |
+| `strategy="auto"` | Use two-piece gathering if any document touches three or more ranks, or either end of a crossing document occupies more than half a slab. Otherwise use neighbor exchange. Inspect `plan.strategy` after preparation. |
+
+For a fragment with forward update `H`, reverse update `G` and stored transition `M`, the exit state is `X_out = X_in @ M + H`. Backward applies the transpose of the same linear map, `D_in = D_out @ M.T + G`. Interior ranks can send the composed state or gradient before finishing their token scan. The saved transition stays on its own rank. Neighbor exchange sends one FP32 state per crossed edge in each direction, or 4 MiB per message at 64 heads. The two-piece route overlaps work on long fragments where neighbor dependencies would serialize ranks.
+
+The selector runs once on CPU using document lengths. Its threshold is calibrated for the four-rank training shape below. Identical inputs and execution order are required across the group for communication matching, and all ranks must provide compatible head geometry and dtypes. The explicit wrapper is intended for eager distributed execution.
+
+## Reproduce the comparison
+
+From `benchmark/linear_attention`, run the following commands on four SM100 GPUs. Replace `five` with a case listed by `--help`. The ten packed layouts cover 5–500 documents. `single` is an additional control.
+
+```bash
+torchrun --standalone --nproc-per-node=4 benchmark_kimi_cp_boundary.py --auto --case five --output timing.json
+torchrun --standalone --nproc-per-node=4 check_kimi_cp_boundary.py --auto --small --case five --output accuracy.json
+```
+
+The default benchmark uses 1,048,576 global tokens, 64 heads and K=V=128. It alternates measurement order across three rounds of 30 forward-plus-backward steps per strategy, with three warmups per round and strategy. Take the maximum elapsed CUDA-event time across ranks at each step before computing quantiles. Omit `--auto` to force neighbor exchange against the same two-piece baseline. The correctness harness compares every output and gradient, checks independent FP64 recurrences, and exercises reverse-order backward across CUDA streams.

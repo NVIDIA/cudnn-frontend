@@ -1,0 +1,189 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""KDA over contiguous document fragments. Only a live document crosses an adjacent CP edge."""
+
+from dataclasses import dataclass
+
+import torch
+import torch.distributed as dist
+
+
+def document_runs(layout):
+    """Return token-ordered runs. All wholly local documents share one packed call."""
+    bounds = layout.offsets
+    left, right = bool(layout.preceding), bool(layout.following)
+    if left and right and len(bounds) == 2:
+        return [("middle", bounds)]
+    runs = []
+    if left:
+        runs.append(("end", bounds[:2]))
+    local = bounds[int(left) : len(bounds) - int(right)]
+    if len(local) > 1:
+        runs.append(("local", local))
+    if right:
+        runs.append(("start", bounds[-2:]))
+    return runs
+
+
+@dataclass
+class Run:
+    role: str
+    tokens: slice
+    cu: torch.Tensor
+
+
+class BoundaryExchange:
+    def __init__(self, plan, device):
+        self.runs = [
+            Run(role, slice(b[0], b[-1]), torch.tensor([x - b[0] for x in b], device=device, dtype=torch.int32)) for role, b in document_runs(plan.layout)
+        ]
+        self.by_role = {r.role: r for r in self.runs}
+        self.device = device
+        rank = dist.get_rank(plan.group)
+        self.links = {}
+        # Use the existing CP group. Creating overlapping NCCL groups here would require participation outside this plan.
+        for direction, needed in ((-1, plan.layout.preceding), (1, plan.layout.following)):
+            if needed:
+                peer = plan.ranks[rank + direction]
+                self.links[direction] = (peer, plan.group, torch.cuda.Stream(device=device))
+        self.forward_summary_tokens = 0
+        self.backward_summary_tokens = 0
+
+    def receive(self, direction, inputs, plan):
+        if direction not in self.links:
+            return None, None
+        _, k, v, g, _ = inputs
+        peer, group, stream = self.links[direction]
+        # Allocate on the consumer stream; NCCL gates the read/write lifetime through Work.
+        state = torch.empty((1, g.shape[1], v.shape[2], k.shape[2]), device=self.device, dtype=torch.float32)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            work = dist.irecv(state, src=peer, group=group)
+            state.record_stream(stream)
+        plan.received_bytes += state.nbytes
+        return state, work
+
+    def send(self, direction, state, plan):
+        peer, group, stream = self.links[direction]
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            work = dist.isend(state, dst=peer, group=group)
+            state.record_stream(stream)
+        plan.sent_bytes += state.nbytes
+        return work
+
+    def compose(self, update, transition, seed, reverse):
+        from .frost.common.piece_chain import build_state_chain, run_state_chain
+
+        _, heads, v, k = update.shape
+        chain = build_state_chain(
+            heads_out=heads,
+            dim_v=v,
+            dim_k=k,
+            pieces=1,
+            reverse=reverse,
+            transpose=reverse,
+            has_seed=True,
+            has_tail=True,
+            emit_summary=False,
+            emit_states=False,
+            device=self.device.index,
+            opt_level=2,
+        )
+        tail = torch.empty_like(update)
+        run_state_chain(chain, 1, update, transition, None, seed, tail, None, torch.cuda.current_stream(self.device).cuda_stream)
+        return tail
+
+    def forward(self, inputs, plan, scale, cadence):
+        from . import ops
+        from .kimi_cp import Saved
+        from .ops.kda import run_kda_fwd
+
+        seed, recv = self.receive(-1, inputs, plan)
+        q, _, v, g, _ = inputs
+        output = q.new_empty((len(q), g.shape[1], v.shape[-1]))
+        frames = {}
+        m = send = None
+        for role in ("start", "local", "middle", "end"):
+            run = self.by_role.get(role)
+            if run is None:
+                continue
+            q, k, v, g, beta = (x[run.tokens] for x in inputs)
+            if role == "middle":
+                h, m = ops.kimi_delta_attention_summary(k, v, g, beta, run.cu, plan_name="kda_summary_frost")
+                self.forward_summary_tokens += len(k)
+            incoming = None
+            if role in ("middle", "end"):
+                recv.wait()
+                incoming = seed
+            if role == "middle":
+                send = self.send(1, self.compose(h, m, seed, False), plan)
+            result = run_kda_fwd(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                run.cu,
+                scale,
+                plan_name="kda_frost",
+                initial_state=incoming,
+                output_final_state=role == "start",
+                checkpoint_every_n_tokens=cadence,
+                output_buffer=output[run.tokens],
+            )
+            if role == "start":
+                send = self.send(1, result[1], plan)
+            frames[role] = (incoming, result[2] if cadence else None)
+        if send is not None:
+            send.wait()
+        return output, Saved(inputs, plan, None, None, scale, cadence, torch.cuda.current_stream(self.device), piece_transitions=m, boundary_frames=frames)
+
+    def backward(self, dout, saved):
+        from . import ops
+        from .ops.kda import _run_kda_bwd_into
+
+        plan = saved.plan
+        end, recv = self.receive(1, saved.inputs, plan)
+        grads = tuple(x.new_empty(x.shape) for x in saved.inputs)
+        send = None
+        for role in ("end", "local", "middle", "start"):
+            run = self.by_role.get(role)
+            if run is None:
+                continue
+            q, k, v, g, beta = (x[run.tokens] for x in saved.inputs)
+            dy = dout[run.tokens]
+            seed, checkpoints = saved.boundary_frames[role]
+            if role == "middle":
+                grad = ops.kimi_delta_attention_summary_bwd(
+                    q, k, g, beta, dy, run.cu, scale=saved.scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=saved.cadence
+                )
+                self.backward_summary_tokens += len(q)
+            terminal = None
+            if role in ("start", "middle"):
+                recv.wait()
+                terminal = end
+            if role == "middle":
+                send = self.send(-1, self.compose(grad, saved.piece_transitions, end, True), plan)
+            result = _run_kda_bwd_into(
+                tuple(x[run.tokens] for x in grads),
+                dy,
+                q,
+                k,
+                v,
+                g,
+                beta,
+                run.cu,
+                saved.scale,
+                initial_state=seed,
+                plan_name="kda_frost",
+                d_final_state=terminal,
+                state_checkpoints=checkpoints,
+                checkpoint_every_n_tokens=saved.cadence,
+            )
+            if role == "end":
+                send = self.send(-1, result[5], plan)
+        if send is not None:
+            send.wait()
+        return grads
