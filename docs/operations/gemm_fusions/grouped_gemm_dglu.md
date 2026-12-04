@@ -443,8 +443,8 @@ h = prob * silu(beta * gate) * (beta * up)
 ```
 
 - `h`: FP8 codes in D's dtype (E4M3 for MXFP8), shape `(valid_m, N, 1)`
-  (or `(valid_m, N)` with canonical layouts), N-major. Each 32-row block of
-  a column is scaled by one E8M0 scale.
+  (or `(valid_m, N)` with canonical layouts), N-major, with a 32-byte aligned
+  data pointer. Each 32-row block of a column is scaled by one E8M0 scale.
 - `sfh_col`: the column scales, a contiguous 1-D E8M0 buffer of
   `valid_m * N / 32` bytes, per expert in the block-scaled MMA scale-factor
   layout of an `N x rows` operand (the layout the FC2 weight gradient reads).

@@ -442,6 +442,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         self._value_error_if(tuple(h_tensor.shape) != h_shape, f"h_tensor must have shape {h_shape}, got {tuple(h_tensor.shape)}")
         self._value_error_if(not h_tensor.is_contiguous(), f"h_tensor must be dense and n-major, got stride {tuple(h_tensor.stride())}")
         self._value_error_if(h_tensor.dtype != self.h_desc.dtype, f"h_tensor must have dtype {self.h_desc.dtype}, got {h_tensor.dtype}")
+        # The kernel writes h with 32-byte vector stores.
+        self._value_error_if(h_tensor.data_ptr() % 32 != 0, "h_tensor must have a 32-byte aligned data pointer")
         sfh_shape = (rows * n // 32,)
         self._value_error_if(tuple(sfh_col_tensor.shape) != sfh_shape, f"sfh_col_tensor must have shape {sfh_shape}, got {tuple(sfh_col_tensor.shape)}")
         self._value_error_if(not sfh_col_tensor.is_contiguous(), f"sfh_col_tensor must be contiguous, got stride {tuple(sfh_col_tensor.stride())}")
@@ -1540,7 +1542,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         :param current_stream: CUDA stream
         :param workspace: Device buffer of at least ``scratch_workspace_bytes()`` bytes,
             128-byte aligned, that the launch carves (recipe R2). Required.
-        :param h_tensor: h output; given exactly when ``sample_h`` was
+        :param h_tensor: h output, 32-byte aligned; given exactly when ``sample_h`` was
         :param sfh_col_tensor: Column scales of h; given exactly when ``sample_sfh_col`` was
         """
         self._logger.debug("Entering execute")

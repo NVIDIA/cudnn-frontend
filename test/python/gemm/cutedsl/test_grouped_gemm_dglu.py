@@ -3064,11 +3064,13 @@ def test_grouped_gemm_dglu_h_rejections(request):
     h, sfh = tensors["h_tensor"], tensors["sfh_col_tensor"]
     h_strided = torch.empty((rows, 2 * n, *h.shape[2:]), dtype=h.dtype, device=h.device)[:, :n]
     sfh_strided = torch.empty(2 * sfh.numel(), dtype=sfh.dtype, device=sfh.device)[::2]
+    h_misaligned = torch.empty(h.numel() + 16, dtype=h.dtype, device=h.device)[16:].view(h.shape)
     for match, overrides in [
         ("h_tensor must have shape", {"h_tensor": h[:1]}),
         ("h_tensor must have shape", {"h_tensor": h[:, : n // 2]}),
         ("h_tensor must be dense", {"h_tensor": h_strided}),
         ("h_tensor must have dtype", {"h_tensor": h.view(torch.float8_e5m2)}),
+        ("h_tensor must have a 32-byte aligned", {"h_tensor": h_misaligned}),
         ("sfh_col_tensor must have shape", {"sfh_col_tensor": sfh[:1]}),
         ("sfh_col_tensor must be contiguous", {"sfh_col_tensor": sfh_strided}),
         ("sfh_col_tensor must have dtype", {"sfh_col_tensor": sfh.view(torch.uint8)}),
