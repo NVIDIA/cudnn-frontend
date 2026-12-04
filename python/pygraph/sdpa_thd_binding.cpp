@@ -922,8 +922,11 @@ class SdpaThdBinder {
             hs = decl[3];
             es = decl[4];
         } else if (f.shape.size() == 4) {
-            if (f.shape[0] != b || f.shape[1] != h || f.shape[3] != d)
-                invalid(std::string(name) + ": effective shape must be (B, H, S, D) for this plan");
+            // A single physical [1,H,T,D] carrier holds all sequences in packed storage.
+            // The length vectors determine the logical batch; the span bounds its token capacity.
+            if ((f.shape[0] != b && f.shape[0] != 1) || f.shape[1] != h || f.shape[3] != d)
+                invalid(std::string(name) +
+                        ": effective shape must be (B, H, S, D) or packed (1, H, T, D) for this plan");
             ts = stride(f, 2);
             hs = stride(f, 1);
             es = stride(f, 3);

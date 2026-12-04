@@ -17,7 +17,7 @@ def in_domain(facts):
         facts.device_cc == (9, 0)
         and not (facts.invalid or facts.is_backward or facts.is_fp8 or facts.is_mxfp8)
         and facts.dtype in (data_type.HALF, data_type.BFLOAT16)
-        and ((facts.d_qk, facts.d_v) != (64, 64) or facts.has_paged_kv or facts.has_sink or facts.window_left is not None)
+        and ((facts.d_qk, facts.d_v) != (64, 64) or facts.has_score_max or facts.has_paged_kv or facts.has_sink or facts.window_left is not None)
     )
 
 
@@ -32,6 +32,7 @@ class Geometry:
     cga: int = 1
     flavor: tuple = (512, 512)
     native_d64: bool = False
+    packed_score_max: bool = False
 
     def canonical_knobs(self, knobs):
         return replace(
@@ -70,8 +71,8 @@ class Geometry:
 
 def mismatch(facts, knobs):
     if not in_domain(facts):
-        return "requires SM90 FP16/BF16 forward and paged KV, a sink or a window at exact D64"
-    if (facts.d_qk, facts.d_v) == (64, 64):
+        return "requires SM90 FP16/BF16 forward and paged KV, score_max, a sink or a window at exact D64"
+    if (facts.d_qk, facts.d_v) == (64, 64) and not facts.has_score_max:
         from cudnn.sdpa.fwd.placement import DECODE_SHAPED_MAX_S_Q
 
         # Unpacked, unsplit paged D64 also serves prefill.

@@ -77,17 +77,26 @@ enum Role : size_t {
     SfK,
     SfV,
     SfO,
+    ScoreMax,
     NumRoles
 };
+constexpr size_t BlockNumRoles                     = ScoreMax;
 constexpr size_t MxNumRoles                        = SfO;
 constexpr size_t PerTensorNumRoles                 = SfQ;
 constexpr size_t HalfNumRoles                      = DescaleQ;
-constexpr std::array<const char *, NumRoles> names = {
-    "q",         "k",           "v",          "o",           "lse_tensor",
-    "sinks",     "seq_kv_lens", "seq_q_lens", "block_table", "block_table_v",
-    "gate",      "ragged_q",    "ragged_o",   "ragged_lse",  "descale_q",
-    "descale_k", "descale_v",   "scale_o",    "amax_o",      "descale_s",
-    "scale_s",   "sf_q",        "sf_k",       "sf_v",        "sf_o"};
+constexpr std::array<const char *, NumRoles> names = {"q",           "k",
+                                                      "v",           "o",
+                                                      "lse_tensor",  "sinks",
+                                                      "seq_kv_lens", "seq_q_lens",
+                                                      "block_table", "block_table_v",
+                                                      "gate",        "ragged_q",
+                                                      "ragged_o",    "ragged_lse",
+                                                      "descale_q",   "descale_k",
+                                                      "descale_v",   "scale_o",
+                                                      "amax_o",      "descale_s",
+                                                      "scale_s",     "sf_q",
+                                                      "sf_k",        "sf_v",
+                                                      "sf_o",        "score_max_tensor"};
 enum Slot : size_t {
     QPtr,
     KPtr,
@@ -119,6 +128,8 @@ enum Slot : size_t {
     FinalLSEPtr,
     FinalOStrides,
     FinalLSEStrides,
+    ScoreMaxPtr,
+    ScoreMaxStrides,
     NumSlots
 };
 constexpr std::array<const char *, NumSlots> slot_names = {"q_ptr",           "k_ptr",
@@ -135,7 +146,8 @@ constexpr std::array<const char *, NumSlots> slot_names = {"q_ptr",           "k
                                                            "stream",          "ragged_q_addr",
                                                            "gate_ptr",        "gate_strides",
                                                            "final_o_ptr",     "final_lse_ptr",
-                                                           "final_o_strides", "final_lse_strides"};
+                                                           "final_o_strides", "final_lse_strides",
+                                                           "score_max_ptr",   "score_max_strides"};
 struct BoundGeometry {
     int64_t extent0 = 0, extent1 = 0, need = 0;
     py::tuple bound;
@@ -196,26 +208,29 @@ class SdpaDenseBinder {
         ragged_q_lens_ = py::hasattr(spec, "ragged_q_lens") ? integer("ragged_q_lens") : 0;
         if (ragged_q_lens_ < 0 || ragged_q_lens_ > 2 || (ragged_q_lens_ && !ragged_))
             invalid("ragged Q lengths require a ragged decode plan");
-        split_        = integer("split");
-        fused_split_  = py::hasattr(spec, "fused_split") && flag("fused_split");
-        b_            = integer("b");
-        qh_           = integer("qh");
-        kh_           = integer("kh");
-        d_qk_         = dq;
-        d_v_          = dv;
-        sq_           = integer("s_q_max");
-        sk_           = integer("s_k_max");
-        device_       = integer("device_index");
-        page_size_    = integer("page_size");
-        tile_n_       = integer("tile_n");
-        window_right_ = integer("window_right");
-        paged_        = flag("paged");
-        hnd_          = flag("paged_hnd");
-        v_hnd_        = py::hasattr(spec, "paged_v_hnd") ? flag("paged_v_hnd") : hnd_;
-        has_lse_      = flag("has_lse");
-        has_sink_     = flag("has_sink");
-        seq_kv_       = flag("seq_kv_present");
-        seq_q_        = flag("seq_q_present");
+        split_         = integer("split");
+        fused_split_   = py::hasattr(spec, "fused_split") && flag("fused_split");
+        b_             = integer("b");
+        qh_            = integer("qh");
+        kh_            = integer("kh");
+        d_qk_          = dq;
+        d_v_           = dv;
+        sq_            = integer("s_q_max");
+        sk_            = integer("s_k_max");
+        device_        = integer("device_index");
+        page_size_     = integer("page_size");
+        tile_n_        = integer("tile_n");
+        window_right_  = integer("window_right");
+        paged_         = flag("paged");
+        hnd_           = flag("paged_hnd");
+        v_hnd_         = py::hasattr(spec, "paged_v_hnd") ? flag("paged_v_hnd") : hnd_;
+        has_lse_       = flag("has_lse");
+        has_score_max_ = py::hasattr(spec, "has_score_max") && flag("has_score_max");
+        if (has_score_max_ && (quantized_ || ragged_ || paged_ || split_ != 1))
+            invalid("score_max requires an unsplit, dense half plan");
+        has_sink_ = flag("has_sink");
+        seq_kv_   = flag("seq_kv_present");
+        seq_q_    = flag("seq_q_present");
         if (ragged_q_lens_ && !seq_q_) invalid("ragged Q lengths require the Q-length operand");
         // A split sink over padded query lengths: the combine folds the sink and needs the per-batch Q lengths to
         // keep the padded rows dead (O := 0 / LSE := -inf), so its frame carries their address after the sink's.
@@ -330,6 +345,7 @@ class SdpaDenseBinder {
             if (found == order.end() && slot != VTableStrides && !(slot == PartialOPtr && !fp32_partial_) &&
                 !(paged_slot && !paged_) && !(slot == RaggedQPtr && !ragged_) &&
                 !((slot == GatePtr || slot == GateStrides) && !has_gate_) &&
+                !((slot == ScoreMaxPtr || slot == ScoreMaxStrides) && !has_score_max_) &&
                 !(slot >= FinalOPtr && slot <= FinalLSEStrides && !fused_split_))
                 invalid(std::string("native dense host has no argument ") + slot_names[slot]);
             index_[slot] = static_cast<size_t>(found - order.begin());
@@ -379,9 +395,9 @@ class SdpaDenseBinder {
     }
     BoundLaunch
     bind_launch(const py::handle &pack, const std::vector<int64_t> &indices, py::object stream, int64_t workspace) {
-        if (indices.size() != (block_output_ ? NumRoles
+        if (indices.size() != (block_output_ ? BlockNumRoles
                                : mx_scales_  ? MxNumRoles
-                                             : (quantized_ ? PerTensorNumRoles : HalfNumRoles)))
+                                             : (quantized_ ? PerTensorNumRoles : HalfNumRoles + has_score_max_)))
             invalid("native dense binding has the wrong number of role indices");
         auto facts = read_native_operand_views(pack, indices);
         if (block_output_ && output_pack_ == 2 && facts[O].filled && facts[O].dtype.code == kDLFloat4_e2m1fn &&
@@ -491,6 +507,16 @@ class SdpaDenseBinder {
                     " for this artifact unless per-batch KV lengths are present or the causal mask covers the KV tail "
                     "(the compiled specialization does not mask a partial last tile)");
         put(frame, ProblemSize, py::make_tuple(b, qh_, kh_, sq, sk, q_cap));
+        if (has_score_max_) {
+            // The extra half-precision role follows that family's existing prefix. Quantized roles keep their ABI.
+            const auto &maximum = facts[HalfNumRoles];
+            operand(maximum, ScoreMax, kDLFloat, 32, 4);
+            if (!maximum.pointer) invalid("score_max_tensor must have a non-null address");
+            auto rows = layout(maximum, ScoreMax, b, sq);
+            check_span(maximum, rows.need, ScoreMax);
+            put(frame, ScoreMaxPtr, py::int_(maximum.pointer));
+            put(frame, ScoreMaxStrides, rows.bound);
+        }
         if (!ragged_ && has_lse_) {
             operand(facts[LSE], LSE, kDLFloat, 32, 4);
             auto lse = layout(facts[LSE], LSE, b, sq);
@@ -876,8 +902,9 @@ class SdpaDenseBinder {
             result.bound   = py::make_tuple(0, head, token);
             if (result.extent0 && has_total_q_ && head < total_q_)
                 invalid("head-major ragged Stats head stride must cover the declared packed Q total");
-        } else if (role == LSE) {
-            auto value   = py::cast<py::tuple>(lse_layout_(shape_tuple, stride_tuple, b, sq, qh_));
+        } else if (role == LSE || role == ScoreMax) {
+            auto value = py::cast<py::tuple>(
+                lse_layout_(shape_tuple, stride_tuple, b, sq, qh_, role == LSE ? "lse_tensor" : names[role]));
             result.bound = py::cast<py::tuple>(value[0]);
             result.need  = py::cast<int64_t>(value[1]);
         } else if (role == KTable || role == VTable) {
@@ -1009,8 +1036,8 @@ class SdpaDenseBinder {
     int offset_bits_ = 32;
     bool ragged_, has_total_q_ = false, ragged_lse_head_major_ = false;
     int64_t ragged_q_lens_ = 0;
-    bool paged_, hnd_, v_hnd_, has_lse_, has_sink_, seq_kv_, seq_q_, shape_fixed_, lpt_fixed_, tail_native_, causal_,
-        bottom_right_, fp32_partial_, dense_flex_, bi_split_ = false;
+    bool paged_, hnd_, v_hnd_, has_lse_, has_score_max_, has_sink_, seq_kv_, seq_q_, shape_fixed_, lpt_fixed_,
+        tail_native_, causal_, bottom_right_, fp32_partial_, dense_flex_, bi_split_ = false;
     bool combine_q_lens_ = false;
     bool fused_split_    = false;
 };
@@ -1037,6 +1064,7 @@ init_sdpa_dense_binding(py::module_ &m) {
         // reduction of such a decode plan on an extension without it).
         .def_prop_ro_static("supports_fused_split_paged", [](py::object) { return true; })
         .def_prop_ro_static("supports_mixed_fp8_kv", [](py::object) { return true; })
+        .def_prop_ro_static("supports_score_max", [](py::object) { return true; })
         .def_prop_ro_static("supports_fp8_s_scales", [](py::object) { return true; })
         // The SM90 D128 causal claim counter's binder role (claim_counter spec flag): the adapter keeps a causal plan
         // on its static schedules on an older extension instead of launching a counter kernel whose counter pointer is

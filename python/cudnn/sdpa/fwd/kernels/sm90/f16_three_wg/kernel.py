@@ -64,7 +64,7 @@ from cudnn.frost.tile_dsl.handles import GmemTileTmaSlice, SmemTile
 from cudnn.frost.tile_dsl.mask import compute_kv_loop_bounds
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16, opaque_f32_zero
 from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
-from cudnn.frost.tile_dsl.scheduler import SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_tile_coords, lpt_tile_coords
+from cudnn.frost.tile_dsl.scheduler import SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_tile_coords, lpt_tile_coords
 from cudnn.frost.tile_dsl.thd import TENSOR_MAP_QWORDS, THD_MAPS_OFF, thd_port_origin
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
 from cudnn.sdpa.fwd.config_sm100 import pack_gqa_group_size
@@ -104,6 +104,9 @@ from cudnn.sdpa.fwd.kernels.sm90._common_hopper import (
 
 from cudnn.sdpa.fwd.kernels.sm90 import bi_class
 from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import contract as _template_contract
+
+# Both dense side operands use the same prepared host entry.
+_host_score_max = _host_bias
 
 # Public metadata consumed by the shared loader after dynamic module loading.
 TEMPLATE_NAME = _template_contract.TEMPLATE_NAME
@@ -174,14 +177,12 @@ class SM90FusedMultiHeadAttentionForward:
     Q_TILE = TILE_M
     KV_TILE = TILE_N
     QK_TILE = PARAMS.head_tile
-    HEAD_TILE = min(QK_TILE, 512)
+    HEAD_TILE = 128 if QK_TILE == 192 else min(QK_TILE, 512)
     PV_HALF = HEAD_TILE // 2
     # Two probability slots leave room for the additional Q and K slabs.
-    P_STAGES = 2 if QK_TILE > HEAD_TILE else 3
-    # K/V ring depth, bounded by shared memory: 4 x 32 KiB of K+V at a 128-column tile, 2 x 64 KiB at 256.
-    KV_STAGES = 4 if QK_TILE <= 128 else 2 if QK_TILE <= 256 else 1
-    # setmaxnreg budgets per warpgroup: 128 * (24 + 240 + 240) fits the SM's 65,536.
-    REG_BUDGETS = (24, 240, 240)
+    P_STAGES = 2 if QK_TILE == 576 else 3
+    # Native MLA keeps one K/V stage to fit two resident CTAs.
+    KV_STAGES = 4 if QK_TILE <= 128 else 2 if QK_TILE == 256 else 1
 
     def __init__(
         self,
@@ -209,9 +210,11 @@ class SM90FusedMultiHeadAttentionForward:
         batch_invariant: bool = False,
         d_qk: int | None = None,
         d_v: int | None = None,
+        two_ctas: bool = False,
     ):
         """Initialize the SM90 D512 FMHA prefill kernel configuration.
 
+        :param two_ctas: Request two CTAs/SM and the corresponding register partition for packed MLA.
         :param page_size: Dense-Q paged KV specialization; zero means ordinary
             dense or THD KV. Page sizes divide 64 or are multiples of 64, with
             an eight-row minimum for complete SW128 atoms.
@@ -226,8 +229,8 @@ class SM90FusedMultiHeadAttentionForward:
             SMEM region.
         :param is_causal: Apply the causal upper bound to QK (``MASK_CAUSAL``).
         :param sched_policy: CTA order over the (Q tile, head, batch) tiles.
-            ``SCHED_NATURAL`` launches the 3-D grid; ``SCHED_LPT`` and ``SCHED_LPT_L2``
-            launch one axis that ``kernel`` unflattens.
+            Dense LPT policies decode a flat grid. THD uses its bound 3-D grid for
+            natural order and for the plain LPT order of causal packed MLA with score_max.
         :param bottom_right: Anchor the diagonal at ``delta = kv_len - q_len`` instead
             of 0.
         :param window_size_left: Sliding-window offset ``W``: key ``k`` is visible from
@@ -365,7 +368,11 @@ class SM90FusedMultiHeadAttentionForward:
         # Ids 4 and 5 order each compute warpgroup's V-tail zeroing before its PV.
         self.bar_v_tail_base = 4
 
-        self.threads_per_cta = len(self.REG_BUDGETS) * cute.arch.THREADS_PER_WARPGROUP
+        # At two CTAs/SM each role starts with 80 registers/thread. The producer
+        # releases 56 to the QK/softmax warpgroup; the second PV warpgroup keeps 80.
+        self.reg_budgets = (24, 136, 80) if two_ctas else (24, 240, 240)
+        self.min_blocks_per_mp = 2 if two_ctas else 0
+        self.threads_per_cta = len(self.reg_budgets) * cute.arch.THREADS_PER_WARPGROUP
 
         self._setup_attributes()
 
@@ -1183,7 +1190,7 @@ class SM90FusedMultiHeadAttentionForward:
                 output[i] = fp_rn.add(fp_rn.mul(output[i], row_sum_inv[(i // 2) % 2]), cutlass.Float32(0.0))
         else:
             rescale_output(output, row_sum_inv)
-        # The O store stays on the compute warpgroups: WG0 runs at REG_BUDGETS[0]
+        # The O store stays on the compute warpgroups: WG0 runs at its producer budget of 24
         # registers, and there is no fourth warpgroup.
         if cutlass.const_expr(half == 0):
             if work.iterations > 0:
@@ -1249,6 +1256,7 @@ class SM90FusedMultiHeadAttentionForward:
         sBias_raw=None,
         sMerge_xfer_raw=None,
         o_partial=None,
+        score_max=None,
     ):
         """Resolve one (Q tile, head, batch) work tile and run this thread's role on it.
 
@@ -1391,10 +1399,10 @@ class SM90FusedMultiHeadAttentionForward:
             o_partial=o_partial,
         )
         if wg == 0:
-            prims.setmaxregister(self.REG_BUDGETS[0], prims.SetMaxRegisterAction.DECREASE)
+            prims.setmaxregister(self.reg_budgets[0], prims.SetMaxRegisterAction.DECREASE)
             self.tmaldg_warp_group(sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, work)
         elif wg == 1:
-            prims.setmaxregister(self.REG_BUDGETS[1], prims.SetMaxRegisterAction.INCREASE)
+            prims.setmaxregister(self.reg_budgets[1], prims.SetMaxRegisterAction.INCREASE)
             # The compute warpgroups start at threads 128 and 256, so every helper's
             # warpgroup-local index is the global one modulo the warpgroup.
             local_tid = cute.arch.thread_idx()[0] % cute.arch.THREADS_PER_WARPGROUP
@@ -1673,24 +1681,40 @@ class SM90FusedMultiHeadAttentionForward:
                                     origin = cutlass.Int64(work.lse_offset) * cutlass.Int64(lse.stride[2])
                                     if cutlass.const_expr(self.thd_split):
                                         origin = origin + cutlass.Int64(work.output_batch) * cutlass.Int64(lse.stride[0])
-                                # Base-2 Stats fold at the store: finalization without
-                                # KV work writes a sink logit or -inf without
-                                # normalizing. -inf stays -inf.
-                                lse_out = row_lse_values[row_half]
-                                # A batch-invariant row's Stats are already in the plan's base (bi_normalize).
-                                if cutlass.const_expr(self.stats_log2 and not self.bi):
-                                    lse_out = lse_out * cutlass.Float32(LOG2_E)
                                 row_offset = cutlass.Int64(q_head) * cutlass.Int64(lse.stride[1]) + cutlass.Int64(token) * cutlass.Int64(lse.stride[2])
                                 if cutlass.const_expr(self.bi_split):
                                     # (ms, L) of the merged state: ms = M * c in the Stats slab, L in the slab after it.
                                     planes = cutlass.Int64((1 if self.thd_varlen else self.b) * self.split_kv) * cutlass.Int64(lse.stride[0])
                                     lse.iterator[origin + row_offset] = fp_rn.mul(bi_state.m[row_half], softmax_params.scale_log2)
                                     lse.iterator[origin + planes + row_offset] = bi_state.l[row_half]
+                                elif cutlass.const_expr(PARAMS.packed_score_max):
+                                    peak = anchor[row_half]
+                                    maximum = peak * softmax_params.scale if peak != sentinel else cutlass.Float32(-cutlass.Float32.inf)
+                                    if cutlass.const_expr(self.fold_sink):
+                                        maximum = cute.arch.fmax(maximum, sinks[q_head])
+                                    lse.iterator[origin + row_offset] = maximum
                                 else:
+                                    lse_out = row_lse_values[row_half]
+                                    if cutlass.const_expr(self.stats_log2 and not self.bi):
+                                        lse_out = lse_out * cutlass.Float32(LOG2_E)
                                     lse.iterator[origin + row_offset] = lse_out
+                if cutlass.const_expr(score_max is not None):
+                    # WG1 holds the sign-aware extremum over all KV tiles. With bias the anchor is already in natural units.
+                    if local_tid % 4 == 0:
+                        for row_half in cutlass.range_constexpr(2):
+                            row = owned_row(local_tid, row_half)
+                            token = work.q_base + row // self.heads_per_tile
+                            if token < work.q_output_limit:
+                                head_idx = work.head * self.heads_per_tile + row % self.heads_per_tile
+                                peak = anchor[row_half]
+                                maximum = peak * softmax_params.scale if peak != sentinel else cutlass.Float32(-cutlass.Float32.inf)
+                                if cutlass.const_expr(self.fold_sink):
+                                    if token < work.q_len:
+                                        maximum = cute.arch.fmax(maximum, sinks[head_idx])
+                                score_max[cutlass.Int64(work.batch), cutlass.Int64(head_idx), cutlass.Int64(token)] = maximum
                 self.epilogue(bars, work, tma_o_desc, sO, bi_state.o if cutlass.const_expr(self.bi_merge) else output, row_sum_inv_values, local_tid, half=0)
         else:
-            prims.setmaxregister(self.REG_BUDGETS[2], prims.SetMaxRegisterAction.INCREASE)
+            prims.setmaxregister(self.reg_budgets[2], prims.SetMaxRegisterAction.INCREASE)
             # The WG1 arm's warpgroup-local index and predicate.
             local_tid = cute.arch.thread_idx()[0] % cute.arch.THREADS_PER_WARPGROUP
             if work.q_base < work.q_output_limit:
@@ -1770,6 +1794,7 @@ class SM90FusedMultiHeadAttentionForward:
         block_table_v=None,
         bias=None,
         o_partial=None,
+        score_max=None,
     ):
         """Run one work tile per CTA: allocate, decode, then run the three roles.
 
@@ -1928,8 +1953,7 @@ class SM90FusedMultiHeadAttentionForward:
                 bars.mb_inv_sum_xfer_full.init()
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync()
-        # One (Q tile, head, batch) work tile per CTA; the LPT policies unflatten the
-        # single grid axis they launch.
+        # One (Q tile, head, batch) work tile per CTA.
         tile, head, batch = cute.arch.block_idx()
         if cutlass.const_expr(self.sched_policy == SCHED_LPT_L2):
             # A block holds a power of two of whole KV groups -- one KV head and the
@@ -1951,6 +1975,13 @@ class SM90FusedMultiHeadAttentionForward:
                 row_bytes,
                 l2_bytes,
             )
+        elif cutlass.const_expr(self.thd_varlen and self.sched_policy == SCHED_LPT):
+            # The prepared THD launch binds a 3-D grid. Use its actual Q extent, which can differ
+            # from the declaration. Flatten in 64 bits: each grid axis fits int32, their product need not.
+            q_tiles = cute.arch.grid_dim()[0]
+            ordinal = (cutlass.Int64(batch) * self.heads + head) * q_tiles + tile
+            row, head_idx, batch_idx = lpt_tile_coords(ordinal, cutlass.Int64(self.heads), cutlass.Int64(self.b), q_tiles)
+            tile, head, batch = cutlass.Int32(row), cutlass.Int32(head_idx), cutlass.Int32(batch_idx)
         elif cutlass.const_expr(self.sched_policy != SCHED_NATURAL):
             tile, head, batch = lpt_tile_coords(tile, cutlass.Int32(self.heads), cutlass.Int32(self.b), cutlass.Int32(self.q_tiles))
         elif cutlass.const_expr(self.thd_split):
@@ -1988,6 +2019,7 @@ class SM90FusedMultiHeadAttentionForward:
             sBias_raw,
             sMerge_xfer_raw,
             o_partial,
+            score_max,
         )
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -2017,6 +2049,7 @@ class SM90FusedMultiHeadAttentionForward:
         block_table: Optional[cute.Tensor] = None,
         block_table_v: Optional[cute.Tensor] = None,
         bias: Optional[cute.Tensor] = None,
+        score_max: Optional[cute.Tensor] = None,
     ) -> None:
         """Build the port maps, run the THD setup when packed, and launch the kernel.
 
@@ -2051,6 +2084,7 @@ class SM90FusedMultiHeadAttentionForward:
             ``None`` for a port without them; likewise ``thd_ro_k`` .. ``thd_ro_lse``.
             Each THD view's token extent is then that port's own capacity.
         :param stream: CUDA stream of the THD setup launch and the attention launch.
+        :param score_max: Optional dense FP32 row maximum in natural units, indexed by batch, query head and query token.
         :param bias: ``has_bias`` only: the ``(B_b, H_b, S_q, S_kv)`` additive bias, B_b and
             H_b each 1 or the full extent, its key dim contiguous. ``None`` otherwise.
         """
@@ -2078,7 +2112,7 @@ class SM90FusedMultiHeadAttentionForward:
             tma_o_desc = tma_q_desc
         o_partial = o if cutlass.const_expr(self.bi_split) else None
         # The LPT policies launch the same tiles on one axis, which kernel unflattens.
-        # THD is NATURAL, over ceil(thd_max_sq / tokens_per_tile) tiles.
+        # THD retains its rectangular grid for both natural and LPT order.
         grid = (self.q_tiles, self.heads, self.b)
         if cutlass.const_expr(self.sched_policy != SCHED_NATURAL or self.split_kv > 1):
             grid = (self.q_tiles * self.heads * self.b, 1, self.split_kv)
@@ -2207,10 +2241,6 @@ class SM90FusedMultiHeadAttentionForward:
                 block_table_v,
                 *((None, o_partial) if cutlass.const_expr(self.bi_split) else ()),
             ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream)
-        elif cutlass.const_expr(self.has_bias):
-            self.kernel(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, read_q_lens, read_kv_lens, scale, None, None, bias).launch(
-                grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream
-            )
         else:
             self.kernel(
                 tma_q_desc,
@@ -2222,8 +2252,10 @@ class SM90FusedMultiHeadAttentionForward:
                 read_q_lens,
                 read_kv_lens,
                 scale,
-                *((None, None, None, o_partial) if cutlass.const_expr(self.bi_split) else ()),
-            ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream)
+                bias=bias,
+                o_partial=o_partial,
+                score_max=score_max,
+            ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream, min_blocks_per_mp=self.min_blocks_per_mp)
 
 
 SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_f16_three_wg", remove_cutlass_symbol=True)
@@ -2274,16 +2306,21 @@ def compile(  # noqa: A001
     if reason is not None:
         raise ValueError(f"prefill_d512_f16_sm90: {reason}")
     d_qk, d_v = int(d_qk), int(d_v)
+    if PARAMS.head_tile == 192 and (d_qk, d_v) != (192, 128):
+        raise ValueError("SM90 192-column storage requires D_QK=192 and D_V=128")
     if max(d_qk, d_v) > PARAMS.head_tile:
         raise ValueError("SM90 declared dimensions exceed the specialized head tile")
+    # Small packed problems cannot fill a second resident CTA and benefit from
+    # the larger per-thread budget. Key only the choice, never the exact THD extent.
+    two_ctas = PARAMS.packed_score_max and h_q * ((s_q + TILE_M - 1) // TILE_M) >= 256
     if PARAMS.thd_varlen:
         # A paged plan keeps S_kv: the page-table capacity bounds the KV walk.
         s_q, s_kv = 0, s_kv if PARAMS.page_size else 0
-    return _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, target=target, d_qk=d_qk, d_v=d_v)
+    return _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, target=target, d_qk=d_qk, d_v=d_v, two_ctas=two_ctas)
 
 
 @lru_cache(maxsize=None)
-def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, *, target, d_qk, d_v):
+def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, *, target, d_qk, d_v, two_ctas):
     """Build the compiled launcher for :func:`compile`.
 
     ``compiled_cache`` persists it across processes.
@@ -2293,6 +2330,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
     _cache_key = _template_key(globals(), locals(), "compile")
     kernel = SM90FusedMultiHeadAttentionForward(
         (b, h_q, h_kv, s_q, s_kv),
+        two_ctas=two_ctas,
         in_dtype=STORAGE_DTYPE,
         out_dtype=STORAGE_DTYPE,
         is_causal=PARAMS.causal,
@@ -2355,4 +2393,5 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         target,
         bias_dtype=kernel.bias_dtype,
         split_host=_host_thd_split if kernel.thd_split else None,
+        has_score_max=PARAMS.has_score_max,
     )

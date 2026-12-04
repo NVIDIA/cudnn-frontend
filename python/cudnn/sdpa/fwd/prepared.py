@@ -274,6 +274,8 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
     host = km._host_prepared if (getattr(api, "_prepared_fp8", False) or getattr(api, "_prepared_mxfp8", False)) else km._host
     if getattr(api, "bias_desc", None) is not None and hasattr(km, "_host_bias"):
         host = km._host_bias
+    if getattr(api, "score_max_desc", None) is not None and hasattr(km, "_host_score_max"):
+        host = km._host_score_max
     if getattr(api, "packed_thd_split", False):
         host = km._host_thd_split
     raw = positional_entry(compiled)
@@ -1125,17 +1127,19 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.template = t
     # Every admitted dense template, including staged compact cores, owns
     # the native contract. The constructor validates its complete host ABI.
-    # One exception: the score side outputs and the resident-block arms (bias / kv_mask) bind through the python frame
-    # (``bind_dense`` below) -- the native binder's slot vocabulary predates their host slots (it copies the template's
-    # None / zero slots untouched), so a plan that requests them keeps ``native`` None and ``bind_dense`` fills the
-    # pointer / stride slots per call.
-    if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask:
+    from cudnn import _pybind_module
+
+    # The SM90 host can bind its FP32 maximum through the ordered native frame. Keep the Python binder for
+    # older extensions and the bias, sum-exp and kv-mask hosts.
+    native_max = s.has_score_max and hasattr(km, "_host_score_max") and getattr(_pybind_module._SdpaDenseBinder, "supports_score_max", False)
+    if (s.has_score_max and not native_max) or s.has_score_sum_exp or s.has_bias or s.has_kv_mask:
         if s.claim_counter:
             raise NotImplementedError(f"{km.__name__}: a work-item claim counter binds through the native dense binder only")
         s.native = None
         return s
-    from cudnn import _pybind_module
-
+    if native_max:
+        s.native_roles += ("score_max",)
+        s.native_indices = tuple(range(len(s.native_roles)))
     if s.claim_counter and not getattr(_pybind_module._SdpaDenseBinder, "supports_claim_counter", False):
         raise NotImplementedError(f"{km.__name__}: this extension's native dense binder has no work-item claim counter role")
     _require_s_scale_roles(s.quant, _pybind_module._SdpaDenseBinder)

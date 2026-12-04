@@ -5,6 +5,7 @@
 
 from dataclasses import dataclass, replace
 from cudnn import data_type
+from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, MLA_PREFILL_SHAPE, flavor_tiles
 
 NAME = "sdpa_fwd_sm90_d128_multi_q"
 TEMPLATE_NAME = "prefill_d128_f16"
@@ -15,7 +16,7 @@ LEGACY_ROW = "sdpa_fwd_prefill_sm90"
 def in_domain(facts):
     return (
         facts.device_cc == (9, 0)
-        and (facts.d_qk, facts.d_v) == (128, 128)
+        and ((facts.d_qk, facts.d_v) == (128, 128) or ((facts.d_qk, facts.d_v) == MLA_PREFILL_SHAPE and facts.has_score_max))
         and not (facts.invalid or facts.is_backward or facts.is_fp8 or facts.is_mxfp8)
         and facts.dtype in (data_type.HALF, data_type.BFLOAT16)
     )
@@ -33,11 +34,15 @@ class Geometry:
     flavor: tuple = (128, 128)
     native_d64: bool = False
 
+    @classmethod
+    def for_shape(cls, d_qk, d_v):
+        return cls(kv_tile=flavor_tiles(D128_FLAVOR, (d_qk, d_v))[1])
+
     def canonical_knobs(self, knobs):
         return replace(
             knobs,
             tile_m=128,
-            tile_n=128,
+            tile_n=self.kv_tile,
             cga=1,
             pack_gqa=False if knobs.pack_gqa is None else knobs.pack_gqa,
             split_kv=1 if knobs.split_kv is None else knobs.split_kv,
@@ -71,10 +76,11 @@ class Geometry:
 
 def mismatch(facts, knobs):
     if not in_domain(facts):
-        return "requires exact D128/V128 FP16/BF16 on SM90"
+        return "requires SM90 FP16/BF16 with exact D128/V128, or D192/V128 with score_max"
     if knobs is not None:
-        if knobs.tile_m not in (None, 128) or knobs.tile_n not in (None, 128):
-            return "SM90 sdpa_fwd_sm90_d128_multi_q requires TILE_M=TILE_N=128"
+        tile_m, tile_n = flavor_tiles(D128_FLAVOR, (facts.d_qk, facts.d_v))
+        if knobs.tile_m not in (None, tile_m) or knobs.tile_n not in (None, tile_n):
+            return f"SM90 {NAME} requires TILE_M={tile_m}, TILE_N={tile_n}"
         if knobs.cga not in (None, 1):
             return "SM90 sdpa_fwd_sm90_d128_multi_q requires one-CTA clusters"
     return None

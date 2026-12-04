@@ -4,8 +4,8 @@
 """Kernel-facing configuration for the FROST SM90 SDPA forward templates.
 
 Two templates ship: the dedicated D128 template (``sm90/d128_f16_multi_q/kernel.py``,
-issue #378), a 128 x 128 tile for the exact (128, 128) dense declarations it
-serves, and the D512 body (``sm90/f16_three_wg/kernel.py``, with its native
+issue #378), a 128 x 128 tile at (128, 128) and a 128 x 64 tile for dense (192, 128)
+MLA with score_max, and the D512 body (``sm90/f16_three_wg/kernel.py``, with its native
 128/256/512-column storage and the exact dense D64 body beside it) on a 64 x 64
 tile for every head dim up to 512 and every declared feature. A pinned tile
 names the template; with none pinned ``pick_flavor`` chooses once, from the head
@@ -35,6 +35,7 @@ SCALE_NEGATIVE = -1
 # extents, with zero-filled loads and clipped stores at head tails. Eight elements
 # satisfy the TMA 16-byte global-stride rule for both half types.
 D_TILE = 512
+MLA_PREFILL_SHAPE = (192, 128)
 MLA_DECODE_SHAPE = (576, 512)
 D_ALIGN = 8
 # Sequence tile geometry shared by the native head widths.
@@ -69,6 +70,7 @@ D128_NOT_SERVED = {
     "paged": "paged KV",
     "split_kv": "split-KV",
     "sink": "attention sinks",
+    "score_max": "score_max output",
     "window_left": "a sliding window",
     "window_right": "a widened right band",
     "pack_gqa": "PackGQA",
@@ -374,7 +376,18 @@ def d128_claim_coords(item: int, q_tiles: int, heads: int) -> tuple[int, int, in
 
 
 def declared_features(
-    *, thd=False, sink=False, window_left=None, window_right=None, lengths=False, pack_gqa=False, paged=False, split_kv=1, bias_fp32=False
+    *,
+    thd=False,
+    sink=False,
+    window_left=None,
+    window_right=None,
+    lengths=False,
+    pack_gqa=False,
+    paged=False,
+    split_kv=1,
+    bias_fp32=False,
+    score_max=False,
+    bias=False,
 ) -> frozenset[str]:
     """The features one declaration names, in the vocabulary of ``NOT_SERVED``.
 
@@ -389,11 +402,13 @@ def declared_features(
         ("paged", paged),
         ("split_kv", split_kv != 1),
         ("sink", sink),
+        ("score_max", score_max),
         ("window_left", window_left is not None),
         ("window_right", bool(window_right)),
         ("lengths", lengths),
         ("pack_gqa", pack_gqa),
         ("bias_fp32", bias_fp32),
+        ("bias", bias),
     )
     return frozenset(feature for feature, on in named if on)
 
@@ -442,6 +457,13 @@ def head_dims_mismatch(d_qk, d_v, *, h_kv=0, s_q=0, thd=False, sink=False, bias=
     return None
 
 
+def flavor_tiles(flavor, shape):
+    """Query rows and keys per CTA. MLA keeps the three-WG kernel's 64-key softmax reduction order."""
+    if flavor == D128_FLAVOR and shape == MLA_PREFILL_SHAPE:
+        return (128, TILE_N)
+    return FLAVOR_TILES[flavor]
+
+
 def pick_flavor(d_qk: int, d_v: int, flavors: tuple[tuple[int, int], ...] = (D512_FLAVOR,), declared: frozenset[str] = frozenset()) -> tuple[int, int]:
     """The template that serves a ``(d_qk, d_v)`` declaration naming ``declared``, among ``flavors``.
 
@@ -454,6 +476,8 @@ def pick_flavor(d_qk: int, d_v: int, flavors: tuple[tuple[int, int], ...] = (D51
     SM100 line); the default pool is D512 alone, so every declaration selects D512.
     ``declared`` is ``declared_features`` of the declaration.
     """
+    if (d_qk, d_v) == MLA_PREFILL_SHAPE and D128_FLAVOR in flavors and declared == {"score_max"}:
+        return D128_FLAVOR
     for flavor in FLAVORS:
         if flavor == D512_FLAVOR or flavor not in flavors or declared & NOT_SERVED.get(flavor, {}).keys():
             continue
@@ -467,6 +491,8 @@ def d128_decline(d_qk: int, d_v: int, declared: frozenset[str] = frozenset()) ->
     declaration naming ``declared``, or None: the refusal a pinned 128 tile meets where
     ``pick_flavor`` keeps the declaration on the D512 body. The head dims first (exactly
     (128, 128), ``FLAVOR_FLOORS``), then the first ``NOT_SERVED`` feature in table order."""
+    if (d_qk, d_v) == MLA_PREFILL_SHAPE:
+        return None if declared == {"score_max"} else "SM90 row-split MLA requires dense score_max without bias, lengths, sinks, packing, split KV or a window"
     if pick_flavor(d_qk, d_v, FLAVORS) != D128_FLAVOR:
         return f"SM90's 128 x 128 tile (the D128 template) serves exact (128, 128) head dims; graph has D_QK={d_qk}/D_V={d_v}"
     for feature, label in D128_NOT_SERVED.items():
@@ -499,6 +525,7 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
 
     declared = declared_features(
         thd=facts.thd,
+        score_max=facts.has_score_max,
         sink=facts.has_sink,
         window_left=facts.window_left,
         window_right=(facts.right_bound or 1) if facts.right_band_widening else None,
@@ -506,6 +533,7 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
         pack_gqa=pack_gqa,
         paged=facts.has_paged_kv,
         split_kv=split_kv,
+        bias=facts.has_bias,
         bias_fp32=bool(facts.has_bias and facts.bias_t is not None and facts.bias_t.get_data_type() == cudnn.data_type.FLOAT),
     )
     why = d128_decline(facts.d_qk, facts.d_v, declared)
@@ -622,6 +650,8 @@ class TemplateParams:
     # chunks (bi_chunk_tiles). D512/D576 storage has no room for the merged accumulator, so its class folds every tile
     # into one chunk. Positive scale only; score-scale overflow is outside the class.
     batch_invariant: bool = False
+    has_score_max: bool = False
+    packed_score_max: bool = False  # the three-WG THD row port writes the scaled maximum instead of LSE
 
 
 # Tiles per merged chunk of the batch-invariant class: 512 keys.
@@ -679,6 +709,7 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         declared = declared_features(
             thd=params.thd_varlen,
             sink=params.has_sink,
+            score_max=params.has_score_max,
             window_left=params.window_left,
             window_right=params.window_right,
             lengths=params.seq_q_lens_present or params.seq_kv_lens_present,
@@ -687,6 +718,10 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             split_kv=params.split_kv,
             bias_fp32=params.bias_fp32,
         )
+        if params.head_tile == MLA_PREFILL_SHAPE[0]:
+            if declared != {"score_max"} or params.has_bias or params.persistent:
+                raise ValueError("SM90 row-split MLA requires dense score_max without bias or persistence")
+            declared = declared - {"score_max"}
         if params.persistent and (params.seq_q_lens_present or params.seq_kv_lens_present):
             raise ValueError("SM90 D128 per-batch lengths require one work tile per CTA")
         for feature, label in D128_NOT_SERVED.items():
@@ -729,12 +764,27 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError("SM90 paged KV requires device KV lengths")
         if params.thd_origins is not None and (params.thd_origins[1] is not None or params.thd_origins[2] is not None):
             raise ValueError("SM90 paged K/V origins are described by the page tables, not THD offsets")
-    if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512, 576):
-        raise ValueError("SM90 head_tile must be 128, 256, 512 or 576")
+    if type(params.head_tile) is not int or params.head_tile not in (128, 192, 256, 512, 576):
+        raise ValueError("SM90 head_tile must be 128, 192, 256, 512 or 576")
+    if params.packed_score_max and (
+        flavor != D512_FLAVOR
+        or params.head_tile != MLA_PREFILL_SHAPE[0]
+        or not params.thd_varlen
+        or not params.has_lse
+        or params.page_size
+        or params.split_kv != 1
+        or params.batch_invariant
+        or params.has_score_max
+    ):
+        raise ValueError("packed_score_max requires the unsplit, nonpaged D192/V128 THD row port")
+    if params.head_tile == MLA_PREFILL_SHAPE[0] and not (params.has_score_max or params.packed_score_max):
+        raise ValueError("SM90 native D192/V128 requires score_max")
     if params.head_tile == 576 and (flavor != D512_FLAVOR or params.thd_varlen):
         raise ValueError("SM90 D576 requires dense Q and the three-warpgroup D512 body")
     if params.bias_fp32 and not params.has_bias:
         raise ValueError(f"{name} bias_fp32 names the dtype of a bias the specialization does not bind")
+    if params.has_score_max and (params.thd_varlen or params.page_size or params.split_kv != 1 or params.batch_invariant):
+        raise ValueError(f"{name} score_max requires dense, nonpaged, unsplit attention without the batch-invariant numerical note")
     if params.has_bias and (params.thd_varlen or params.page_size or params.split_kv != 1 or params.pack_gqa):
         raise ValueError(f"{name} additive bias is dense, nonpaged, unsplit and unpacked")
     if params.bias_fp32 and params.head_tile == 512:
@@ -763,8 +813,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
     if params.sched_policy not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2):
         raise ValueError(f"{name} supports only NATURAL/LPT/LPT_L2 single-tile scheduling")
-    if params.thd_varlen and params.sched_policy != SCHED_NATURAL:
-        raise ValueError(f"{name} THD uses the natural single-tile work decoder")
+    if params.thd_varlen and params.sched_policy != SCHED_NATURAL and not (params.packed_score_max and params.causal and params.sched_policy == SCHED_LPT):
+        raise ValueError(f"{name} THD uses the natural single-tile work decoder; causal packed MLA score_max also supports LPT")
     if params.scale_mode not in (SCALE_POSITIVE, SCALE_ZERO, SCALE_NEGATIVE):
         raise ValueError(f"{name} scale mode must be positive, zero, or negative")
     if params.thd_varlen:

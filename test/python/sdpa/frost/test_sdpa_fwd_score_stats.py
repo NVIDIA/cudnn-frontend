@@ -23,7 +23,7 @@ strided layouts, and the bitwise identity of O / Stats with the outputs off -- e
 
 import inspect
 import math
-from dataclasses import fields
+from dataclasses import fields, replace
 
 import pytest
 import torch
@@ -71,7 +71,7 @@ def _caps(name):
 
 def test_rows_claim_exactly_the_wired_flavors():
     """The two f16/bf16 rows claim the outputs through the config constants (rule 8b': ONE definition for the row and the
-    adapter); every other forward row declines them (quantized kernels, SM80 / SM90 / SM120 carry no store)."""
+    adapter); every other forward row declines them (quantized kernels, SM80 / SM120 carry no store; SM90 three-WG serves score_max alone)."""
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd.config_sm100 import SM100_SCORE_STATS_SHAPES
     from cudnn.sdpa.fwd.config_sm107 import SM107_SCORE_STATS_SHAPES
@@ -87,8 +87,132 @@ def test_rows_claim_exactly_the_wired_flavors():
         assert caps.score_max and caps.score_sum_exp, name
         assert caps.score_stats_d_shapes is shapes, name
     for spec in engines.ENGINE_SPECS:
-        if spec.name not in (*_ROWS, "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107"):
+        assert spec.capabilities.packed_score_max_d_shapes == ({(192, 128)} if spec.name == "sdpa_fwd_sm90_f16_three_wg" else set())
+        if spec.name == "sdpa_fwd_sm90_f16_three_wg":
+            assert spec.capabilities.score_max and not spec.capabilities.score_sum_exp
+        elif spec.name == "sdpa_fwd_sm90_d128_multi_q":
+            assert spec.capabilities.score_max and not spec.capabilities.score_sum_exp
+            assert spec.capabilities.score_stats_d_shapes == {(192, 128)}
+        elif spec.name not in (*_ROWS, "sdpa_fwd_prefill_sm100", "sdpa_fwd_prefill_sm107"):
             assert not spec.capabilities.score_max and not spec.capabilities.score_sum_exp, spec.name
+
+
+def test_sm90_mla_score_max_transports_row_split_geometry(monkeypatch):
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract as rows
+
+    facts = _facts(device_cc=(9, 0), b=1, h_q=128, h_kv=128, s_q=8192, s_kv=8192, d_qk=192, has_score_sum_exp=False)
+    geometry = rows.Geometry.for_shape(facts.d_qk, facts.d_v)
+    monkeypatch.setattr(heuristics, "select_sm90_geometry", lambda *_: geometry)
+    plans = heuristics.recommend("A", facts, {rows.NAME: 20541})
+    assert plans
+    for plan in plans:
+        assert (plan.engine_id, plan.knobs.tile_m, plan.knobs.tile_n) == (20541, 128, 64)
+        assert engines.mismatch(_caps(rows.NAME), facts, plan.knobs) is None
+
+
+def test_sm90_packed_mla_scheduler_domain():
+    from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_NATURAL
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.contract import NAME
+
+    caps = _caps(NAME)
+    facts = _facts(device_cc=(9, 0), thd=True, causal=True, h_q=4, h_kv=4, s_q=8192, s_kv=8192, d_qk=192, has_score_sum_exp=False)
+    for change in ({}, {"s_q": 128}, {"h_q": 128, "h_kv": 128}, {"window_left": 64}):
+        case = replace(facts, **change)
+        domain = engines.effective_sched_policies(caps, case)
+        assert {SCHED_NATURAL, SCHED_LPT} <= domain
+        policies = heuristics._sched_points(caps, case)
+        assert policies and set(policies) <= domain
+    for change in ({"causal": False}, {"has_score_max": False}, {"d_qk": 128}):
+        assert engines.effective_sched_policies(caps, replace(facts, **change)) == {SCHED_NATURAL}
+
+
+@pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128)])
+def test_sm90_score_max_selects_unsplit_three_wg(dims):
+    from cudnn.sdpa.fwd import engines, heuristics
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.contract import NAME
+
+    facts = _facts(device_cc=(9, 0), d_qk=dims[0], d_v=dims[1], has_score_sum_exp=False)
+    caps = _caps(NAME)
+    plans = heuristics.recommend("A", facts, {NAME: 20540})
+    assert plans and all(plan.engine_id == 20540 and (plan.knobs.split_kv or 1) == 1 for plan in plans)
+    for change in ({"has_paged_kv": True}, {"has_score_sum_exp": True}):
+        assert engines.mismatch(caps, replace(facts, **change)) is not None
+    assert engines.mismatch(caps, facts, engines.SdpaFwdKnobs(split_kv=2)) is not None
+
+
+@pytest.mark.parametrize("params", [{"thd_varlen": True}, {"page_size": 64, "seq_kv_lens_present": True}, {"split_kv": 2}, {"batch_invariant": True}])
+def test_sm90_score_max_template_declines_unsupported_modes(params):
+    from cudnn.sdpa.fwd.config_sm90 import TemplateParams, validate_params
+
+    with pytest.raises(ValueError, match="score_max requires"):
+        validate_params(TemplateParams(has_score_max=True, **params))
+
+
+@pytest.mark.parametrize("dims", [(128, 128), (192, 128)])
+def test_sm90_packed_score_max_head_dimensions(dims):
+    from types import SimpleNamespace
+
+    import cudnn
+    from cudnn.sdpa.fwd import engines
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg.contract import NAME
+
+    facts = _facts(device_cc=(9, 0), d_qk=dims[0], d_v=dims[1], thd=True, has_score_sum_exp=False)
+    maximum = SimpleNamespace(
+        get_dim=lambda: (facts.b, facts.h_q, facts.s_q, 1),
+        get_stride=lambda: (facts.s_q * facts.h_q, 1, facts.h_q, 1),
+        get_data_type=lambda: cudnn.data_type.FLOAT,
+        ragged_offset=SimpleNamespace(get_data_type=lambda: cudnn.data_type.INT32),
+        get_ragged_offset_multiplier=lambda: 1,
+    )
+    reason = engines.mismatch(_caps(NAME), replace(facts, score_max_t=maximum))
+    if dims == (192, 128):
+        assert reason is None
+    else:
+        assert "dense graphs only at these head dimensions" in reason
+
+
+@pytest.mark.parametrize("change", [{"thd_varlen": False}, {"has_lse": False}, {"split_kv": 2}, {"head_tile": 256}, {"has_score_max": True}])
+def test_sm90_packed_mla_max_requires_its_row_port(change):
+    from cudnn.sdpa.fwd.config_sm90 import TemplateParams, validate_params
+
+    params = TemplateParams(thd_varlen=True, seq_kv_lens_present=True, has_lse=True, packed_score_max=True, head_tile=192)
+    validate_params(params)
+    with pytest.raises(ValueError, match="packed_score_max requires"):
+        validate_params(replace(params, **change))
+
+
+def test_sm90_packed_mla_compile_key_buckets_query_work(monkeypatch):
+    from cudnn.sdpa.fwd.api_dsl import _load_sm90_kernel_module
+    from cudnn.sdpa.fwd.config_sm90 import D512_FLAVOR, TemplateParams
+
+    params = TemplateParams(thd_varlen=True, seq_kv_lens_present=True, has_lse=True, packed_score_max=True, head_tile=192)
+    module = _load_sm90_kernel_module(D512_FLAVOR, params)
+    monkeypatch.setattr(module, "_compile", lambda *args, **kwargs: (args, kwargs))
+
+    def key(sq):
+        qk, vo = (0, 192, 4 * 192, 1), (0, 128, 4 * 128, 1)
+        return module.compile(2, 4, 4, sq, sq, qk, qk, vo, vo, (0, 1, 4), d_qk=192, d_v=128)
+
+    small, large = key(2048), key(8192)
+    assert small == key(1024) and large == key(8193)
+    assert small[0] == large[0] and small[0][3:5] == (0, 0)
+    assert small[1]["two_ctas"] is False and large[1]["two_ctas"] is True
+
+
+def test_sm90_native_mla_template_requires_score_max():
+    from cudnn.sdpa.fwd.config_sm90 import TemplateParams, validate_params
+
+    with pytest.raises(ValueError, match="native D192/V128 requires score_max"):
+        validate_params(TemplateParams(head_tile=192))
+
+
+def test_sm90_score_max_rejected_by_native_d64():
+    from cudnn.sdpa.fwd.kernels.sm90.d64_f16_one_wg.config import TemplateParams, validate_params
+
+    with pytest.raises(ValueError, match="score_max"):
+        validate_params(TemplateParams(has_score_max=True))
 
 
 @pytest.mark.parametrize("row", list(_ROWS))
@@ -145,7 +269,6 @@ def test_mismatch_accepts_and_rejects(row):
     assert engines.effective_cgas(caps, _facts(device_cc=cc, s_q=128)) == frozenset({2})
     assert engines.effective_cgas(caps, _facts(device_cc=cc, s_q=128, has_score_max=False, has_score_sum_exp=False)) >= frozenset({2})
     # The flags are the row's whole claim: a row without them declines the ports before any of the above.
-    from dataclasses import replace
 
     off = replace(caps, score_max=False, score_sum_exp=False)
     assert "score_max output" in engines.mismatch(off, _facts(device_cc=cc))

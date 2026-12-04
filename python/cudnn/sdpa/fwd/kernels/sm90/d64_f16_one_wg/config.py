@@ -39,5 +39,7 @@ def validate_params(params):
     )
     if why is not None:
         raise ValueError(why)
+    if params.has_score_max:
+        raise ValueError("native SM90 D64 does not support score_max")
     if params.page_size:
         raise ValueError("native SM90 D64 does not support paged KV")

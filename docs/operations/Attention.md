@@ -521,9 +521,16 @@ under test.
 
 Under `CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1` the FROST f16/bf16 forward engines serve both ports on their d128 prefill flavor
 (SM100 / SM103 and SM107: dense, unsplit, unpaged plans of the 2-CTA tile; the outputs are stored by the kernel's epilogue
-next to `stats`, with `O` bitwise unchanged and `stats` within one fp32 rounding of the plan without them), and decline every
-other selection so the cuDNN backend serves it. Unlike the backend's composite softmax, which outputs `stats` alone or the
-pair alone, these engines serve any combination of the three. See
+next to `stats`, with `O` bitwise unchanged and `stats` within one fp32 rounding of the plan without them).
+Unlike the backend's composite softmax, which outputs `stats` alone or the pair alone, these engines serve any combination of the three.
+
+On SM90 the three-warpgroup engine (20540) serves `score_max` with or without `stats` on dense, unsplit,
+unpaged FP16/BF16 graphs, including MLA prefill with `Dqk=192` and `Dv=128`.
+For packed THD MLA of the same head dimensions, engine 20540 accepts `score_max` as its single row statistic
+(`generate_stats=False`). Declare its own ragged offsets and either token-major or head-major FP32 storage.
+One plan processes all sequences using their runtime lengths and writes only live query rows.
+For dense MLA, engine 20541 also serves full and causal attention with `score_max` and optional `stats`.
+It assigns 128 query rows to a CTA and retains the 64-key softmax reduction order. Both engines use the same graph call. See
 `python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`.
 
 #### Limitations

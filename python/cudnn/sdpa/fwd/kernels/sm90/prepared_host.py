@@ -132,23 +132,30 @@ def host_bias(
     table_strides: Tuple[cutlass.Int64, cutlass.Int64],
     table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]],
     n_pages: cutlass.Int32,
-    bias_ptr: cute.Pointer,
+    bias_ptr: Optional[cute.Pointer],
     bias_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
     bias_extents: Tuple[cutlass.Int32, cutlass.Int32],
+    score_max_ptr: Optional[cute.Pointer],
+    score_max_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
     kernel: cutlass.Constexpr,
     d_qk: cutlass.Constexpr[int],
     d_v: cutlass.Constexpr[int],
     lse_head_major: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ):
-    """:func:`host` for a ``has_bias`` tile: the same slots plus the additive bias.
+    """:func:`host` for a ``has_bias`` tile: the same slots plus optional additive bias and row maximum.
 
     ``bias_ptr`` addresses the ``[1|B, 1|H_q, S_q, S_kv]`` bias, ``bias_strides`` its
     (batch, head, row) element strides (0 on a broadcast axis) and ``bias_extents`` its
     (batch, head) extents, as the prepared binder's ``_bias_role`` validated them. Keys are
-    contiguous."""
+    contiguous. The optional FP32 score maximum uses its own B/H/S strides."""
     _, _, _, sq, skv, _ = problem_size
-    bias = cute.make_tensor(bias_ptr, cute.make_layout((bias_extents[0], bias_extents[1], sq, skv), stride=(*bias_strides, 1)))
+    maximum = None
+    if cutlass.const_expr(score_max_ptr is not None):
+        maximum = cute.make_tensor(score_max_ptr, cute.make_layout((kernel.b, kernel.h_q, sq), stride=score_max_strides))
+    bias = None
+    if cutlass.const_expr(bias_ptr is not None):
+        bias = cute.make_tensor(bias_ptr, cute.make_layout((bias_extents[0], bias_extents[1], sq, skv), stride=(*bias_strides, 1)))
     _launch(
         q_ptr,
         k_ptr,
@@ -185,6 +192,7 @@ def host_bias(
         lse_head_major,
         stream,
         bias,
+        score_max=maximum,
     )
 
 
@@ -225,6 +233,7 @@ def _launch(
     stream: cuda_driver.CUstream,
     bias,
     split_partials: cutlass.Constexpr[bool] = False,
+    score_max=None,
 ):
     """Build the kernel's views and launch it; traced inside :func:`host` or :func:`host_bias`."""
     # Dense extents and the THD batch are fixed by this tile's scheduler. Packed
@@ -279,17 +288,35 @@ def _launch(
         table = cute.make_tensor(block_table_ptr, cute.make_layout(table_shape, stride=table_strides))
         table_v = cute.make_tensor(block_table_v_ptr, cute.make_layout(table_shape, stride=table_v_strides))
         kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream, table, table_v)
-    elif cutlass.const_expr(bias is not None):
-        kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream, None, None, bias)
+    elif cutlass.const_expr(bias is not None or score_max is not None):
+        kernel(
+            q,
+            k,
+            v,
+            o,
+            lse,
+            sinks,
+            q_lens,
+            kv_lens,
+            scale_softmax,
+            thd_max_sq,
+            thd_q_lens,
+            thd_kv_lens,
+            thd_lens_form,
+            *offsets,
+            stream,
+            bias=bias,
+            score_max=score_max,
+        )
     else:
         kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream)
 
 
-def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, target, bias_dtype=None, split_host=None):
+def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, target, bias_dtype=None, split_host=None, has_score_max=False):
     """Compile/cache the pointer ABI with Int64 strides and an explicit CUDA stream.
 
     ``bias_dtype`` (appended) is the element type of a ``has_bias`` tile's bias, which compiles :func:`host_bias`;
-    None, every other tile, compiles :func:`host`. ``split_host`` (appended) is a THD split template's own entry
+    a dense score maximum also selects that entry. ``split_host`` (appended) is a THD split template's own entry
     (three-WG only), compiled over this host's slots plus the partials; a bias tile has no THD split."""
 
     def ptr(dtype, align=16):
@@ -298,18 +325,23 @@ def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, t
 
     strides = (cutlass.Int64(0),) * 3
     thd_split = split_host is not None
-    if thd_split and bias_dtype is not None:
-        raise ValueError("SM90 THD split has no additive bias")
-    # A bias tile compiles host_bias, whose bias slots follow n_pages; the bias needs only
-    # element alignment (the binder still checks its 16-byte pitches).
-    bias_slots = ()
-    if bias_dtype is not None:
-        bias_slots = (ptr(bias_dtype, bias_dtype.width // 8), strides, (cutlass.Int32(1), cutlass.Int32(1)))
+    if thd_split and (bias_dtype is not None or has_score_max):
+        raise ValueError("SM90 THD split has no additive bias or score_max")
+    # Dense side operands follow n_pages. The bias needs element alignment; its binder checks the pitches.
+    side_slots = ()
+    if bias_dtype is not None or has_score_max:
+        side_slots = (
+            ptr(bias_dtype, bias_dtype.width // 8) if bias_dtype is not None else None,
+            strides,
+            (cutlass.Int32(1), cutlass.Int32(1)),
+            ptr(cutlass.Float32, 4) if has_score_max else None,
+            strides,
+        )
     # A THD split's partial slots follow n_pages too.
     # A batch-invariant split's partial O is its raw FP32 merged state.
     split_slots = (ptr(cutlass.Float32 if getattr(kernel, "bi_split", False) else dtype), ptr(cutlass.Float32), strides) if thd_split else ()
     return compile_cached(
-        split_host if thd_split else host_bias if bias_dtype is not None else host,
+        split_host if thd_split else host_bias if side_slots else host,
         ptr(dtype),
         ptr(dtype),
         ptr(dtype),
@@ -346,7 +378,7 @@ def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, t
         (cutlass.Int64(0),) * 2,
         (cutlass.Int64(0),) * 2 if kernel.page_size else None,
         cutlass.Int32(0),
-        *bias_slots,
+        *side_slots,
         *split_slots,
         kernel,
         d_qk,
