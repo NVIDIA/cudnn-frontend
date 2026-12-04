@@ -224,6 +224,8 @@ torch 2.14 changed `clamp`'s backward exactly on the limit. State the kernel's c
 
 Keep `--dump-kernel-launches` out of the pass/fail sanitizer run: some builds count dump records in `ERROR SUMMARY`. Verify with a valid-memory control and a known-bad canary. Run racecheck for scratch reuse (sparse metadata, cross-warp reductions, paged rings, V-scale tails).
 
+A read past a caller tensor's end usually lands in a neighbouring allocation and faults only intermittently under CI's memory churn. For a regression test that faults on every run without the sanitizer, place the operand with `frost_test_utils.tensor_ending_at_unmapped_page` (`test_dense_tail_tile_reads_stats_in_bounds`). Run the sanitizer with `--report-api-errors no`, or cuda-python's `cuGetProcAddress` probes use up `--print-limit` before the kernel errors print.
+
 ## Determinism and batch invariance
 
 - The shared comparator checks bytes, names, shapes and dtypes. Clone each result before the next launch. Keep these suites in L0, including stress cases.
