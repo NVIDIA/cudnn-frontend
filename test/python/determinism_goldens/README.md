@@ -1847,7 +1847,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_determinism.py` | `grouped_gemm_glu_hadamard_quant_wrapper_sm100` | C, D, columnwise RHT data and GEMM-blocked scales | Unsupported (forward-only fusion) |
 | `gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py` | `grouped_gemm_dglu_wrapper_sm100`, BF16 kernel with `deterministic=True` | — | dprob and D_row: replay under concurrent work (both activations, dense/discrete, static/dynamic scheduler, ragged and empty experts), expert reorder, duplicate and neighbor isolation in both GLU orders; launch-stream ordering; D_row equal to the atomic path |
 | `gemm/cutedsl/test_grouped_gemm_streaming_signal_determinism.py` | `MoEGroupedGemmBf16Kernel`, `MoEGroupedGemmGluBiasBf16Kernel` with `streaming_signal_capacity` (host / device layout, PDL) or `streaming_output_notify=N_CHUNK` | BF16 C and D over the experts' rows | Unsupported (forward-only kernels) |
-| `gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` | Through the wrappers (SM100; on SM107 the GLU and MXFP8 dGLU run the Rubin twins, the GLU also NVFP4): `grouped_gemm_quant_wrapper_sm100`, MXFP8, with `streaming_output_notify=N_CHUNK`; `grouped_gemm_glu_wrapper_sm100`, MXFP8 SwiGLU, with `streaming_signal_capacity` (host / device layout, PDL trigger; stock or compact SFA); `grouped_gemm_dglu_wrapper_sm100`, BF16 and MXFP8 dSwiGLU (`deterministic=True`), with `streaming_signal_capacity` (PDL trigger; MXFP8: stock or compact SFA) | BF16 D (FC2); BF16 C and D (FC1) over the experts' rows | dGLU: D (BF16, or E4M3 with its row and column scales) and dprob over the experts' rows: replay, producer release order, batch invariance, claim-slot warm stress; with `use_pdl` and on Rubin dprob is atomic (within 1e-5 of stock, not byte-compared) |
+| `gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py` | Through the wrappers (SM100; on SM107 the GLU and MXFP8 dGLU run the Rubin twins, the GLU also NVFP4): `grouped_gemm_quant_wrapper_sm100`, MXFP8, with `streaming_output_notify=N_CHUNK`; `grouped_gemm_glu_wrapper_sm100`, MXFP8 SwiGLU, with `streaming_signal_capacity` (host / device layout, PDL trigger; stock or compact SFA); `grouped_gemm_dglu_wrapper_sm100`, BF16 and MXFP8 dSwiGLU (`deterministic=True`), with `streaming_signal_capacity` (PDL trigger; MXFP8: stock or compact SFA) | BF16 D (FC2); BF16 C and D (FC1) over the experts' rows | dGLU: D (BF16, or E4M3 with its row and column scales) and dprob over the experts' rows: replay, producer release order, batch invariance, claim-slot warm stress; with `use_pdl` dprob is atomic (within 1e-5 of stock, not byte-compared) |
 | `TestKDA` | `kimi_delta_attention` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `hopper/test_kda_sm90_local_precision.py` | `kimi_delta_attention`, pinned `kda_hopper_cuda` | output, FP32 final state | BF16 dQ/dK/dV; FP32 dG/dBeta/dInitialState |
 | `causal_conv1d/cutedsl/test_causal_conv1d_update_determinism.py` | `cudnn.ops.causal_conv1d_update`, FP16 width-four decode | FP16 output and mutated state | Unsupported (inference only) |
@@ -3907,10 +3907,10 @@ kernel-level harness and were not rerun on the wrapper harness. Measured on NVID
 2.14.1+cu130, CuTe DSL 4.8.0: both files at `-m "L0 or L1"` **98 passed** (61 + 37), 0 skipped.
 
 On SM107 the same wrappers run the Rubin twins for the GLU and MXFP8 dGLU cases (stock SF atoms or compact SFA rows;
-the "nvfp4_" variants run the NVFP4 recipe on the Rubin GLU; the `N_CHUNK` cases skip there). The Rubin dGLU's dprob is
-an FP32 atomic sum in tile arrival order, not deterministic even across stock replays, so the files compare D bit for
-bit and dprob within the atomic tolerance above there. The functional file also checks that the SFA layout bit reaches
-D (a negative control) and the options the SM107 wrappers reject. SM107 needs a Rubin run.
+the "nvfp4_" variants run the NVFP4 recipe on the Rubin GLU; the `N_CHUNK` cases skip there). The Rubin dGLU takes
+`deterministic=True` (one dprob slot per N tile), so dprob is compared as on SM100. The functional file also checks
+that the SFA layout bit reaches D (a negative control) and the options the SM107 wrappers reject. SM107 needs a Rubin
+run.
 
 From `test/python`:
 

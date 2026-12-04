@@ -13,8 +13,7 @@ so it is left out of the byte comparison and checked against the stock dprob wit
 
 On SM107 the GLU and MXFP8 dGLU cases run the Rubin twins through the same wrappers (stock SF atoms, or the compact rows
 in the 128-lane SFA TMEM layout), and the "nvfp4_" variants the NVFP4 recipe on the Rubin GLU; the N_CHUNK cases skip.
-The Rubin dGLU adds its FP32 dprob partials with atomics in tile arrival order, so its dprob is not deterministic, not
-even across replays of the stock scheduler: there D is compared bit for bit and dprob within ``ATOMIC_DPROB_TOLERANCE``.
+The Rubin dGLU takes ``deterministic=True`` as the SM100 one does, so its dprob slots are compared byte for byte too.
 
 Directions: FC2 and FC1 are forward kernels, whose backward is unsupported by contract, not untested; the dGLU is FC1's
 backward.  Inputs are quantized once and reused unchanged across every replay, packing and release order.
@@ -151,8 +150,7 @@ WARM_CASES += [("glu", "nvfp4_compact_signal")]
 def test_claim_slot_release_warm_stress(kind, variant):
     """The claim slot each cluster broadcasts, and with the SF warp its tile_info slot, are released only after every
     lane read them (consume-then-arrive slot release): back-to-back and shared-memory-poisoned launches of a 5000-row
-    expert on 4 clusters (many claims per cluster), every byte against stock (an atomic dprob, the Rubin dGLU's, is left
-    out)."""
+    expert on 4 clusters (many claims per cluster), every byte against stock."""
     from warm_stress import SENTINEL_BYTE, StressCase, assert_warm_stress
 
     clusters, tokens = 4, bs.ROUTINGS["big_expert"]

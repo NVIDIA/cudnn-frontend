@@ -15,9 +15,9 @@ Kinds (K = 512, cluster (2, 1) with the 2-CTA 256 x 256 tile unless ``one_cta``,
   (``deterministic=True``: reduced from per-N-tile slots); the input signal.
 
 On SM107 the same wrappers run the Rubin twins of "glu" and "dglu" (with ``compact_sfa_sf_warp`` they read the compact
-rows in the 128-lane SFA TMEM layout, no SF warp); "quant" skips there (no N_CHUNK yet).  The Rubin dGLU has no
-``deterministic``: it adds the FP32 dprob partials with atomics in tile arrival order, so its dprob is compared within
-``ATOMIC_DPROB_TOLERANCE``, as with ``use_pdl``.
+rows in the 128-lane SFA TMEM layout, no SF warp); "quant" skips there (no N_CHUNK yet).  The Rubin dGLU takes
+``deterministic=True`` too (one dprob slot per N tile), so dprob is compared byte for byte on both, except with
+``use_pdl`` (atomic, within ``ATOMIC_DPROB_TOLERANCE``).
 
 MXFP8 operands are E4M3 codes with E8M0 exponents, kept row-major (``a_exp``, ``b_exp``) and as the swizzled SF atoms
 (``sfa``, ``sfb``, the wrappers' flat scale buffers); with ``compact_sfa_sf_warp`` the wrapper takes ``a_exp``.  A
@@ -252,8 +252,7 @@ def discrete_weights(problem):
 class Gemm:
     """One wrapper configuration of ``kind``.  ``options`` are the wrapper's streaming keywords (and any other wrapper
     keyword: the rejection tests); ``clusters`` caps the persistent grid; ``deterministic`` (the dGLU) defaults to True,
-    and to False with ``use_pdl`` and on the Rubin MXFP8 dGLU, whose dprob is then accumulated atomically into the caller's
-    zeroed buffer.  The recipe is the problem's.  ``require=False`` builds a GEMM this GPU does not take (the rejection
+    and to False with ``use_pdl``, whose dprob is then accumulated atomically into the caller's zeroed buffer.  The recipe is the problem's.  ``require=False`` builds a GEMM this GPU does not take (the rejection
     tests)."""
 
     def __init__(self, kind, experts, one_cta=False, clusters=None, require=True, **options):
@@ -262,7 +261,7 @@ class Gemm:
         self.kind, self.experts, self.one_cta, self.clusters = kind, experts, one_cta, clusters
         self.use_pdl = bool(options.get("use_pdl"))
         if kind.startswith("dglu"):
-            options.setdefault("deterministic", not self.use_pdl and not (kind == "dglu" and is_rubin()))
+            options.setdefault("deterministic", not self.use_pdl)
             self.deterministic = options["deterministic"]
         else:
             self.deterministic = True

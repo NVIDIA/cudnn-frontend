@@ -1535,8 +1535,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     ``deterministic=True`` with a ``dprob_tensor`` (dprob is accumulated atomically into the
     caller's zeroed buffer). ``launch_pdl_dependents_at_entry`` lets the GEMM's own dependent
     launch at entry. ``compact_sfa_sf_warp`` (MXFP8) takes ``sfa_tensor`` as compact E8M0
-    rows [M, K / 32]. On SM107 the dGLU has no ``deterministic=True``: dprob is accumulated
-    atomically. The defaults leave the call and its compiled kernel unchanged.
+    rows [M, K / 32]. The defaults leave the call and its compiled kernel unchanged.
     """
     check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
     streaming_options = streaming_kernel_options(

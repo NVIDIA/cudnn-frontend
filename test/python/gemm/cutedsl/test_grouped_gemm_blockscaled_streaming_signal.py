@@ -5,9 +5,8 @@
 the MXFP8 quant GEMM (FC2, ``grouped_gemm_quant_wrapper_sm100``); the input signal on the MXFP8 SwiGLU GEMM (FC1,
 ``grouped_gemm_glu_wrapper_sm100``), with stock SF atoms or ``compact_sfa_sf_warp``, and on the BF16 and MXFP8 dSwiGLU
 GEMMs (``grouped_gemm_dglu_wrapper_sm100``).  On SM107 the GLU and MXFP8 dGLU cases run the Rubin twins through the same
-wrappers (stock SF atoms, or the compact rows in the 128-lane SFA TMEM layout; the N_CHUNK cases skip there), whose dGLU
-dprob is an FP32 atomic sum compared within ``ATOMIC_DPROB_TOLERANCE``.  The "nvfp4_" variants run the NVFP4 recipe on
-the Rubin GLU only.
+wrappers (stock SF atoms, or the compact rows in the 128-lane SFA TMEM layout; the N_CHUNK cases skip there).  The
+"nvfp4_" variants run the NVFP4 recipe on the Rubin GLU only.
 
 The options reorder tiles, wait and count; they never change the tile math, so every output must be raw-byte equal to
 the stock dynamic scheduler's.  Input direction: the producer writes A (dY) and its scales, then releases ``signal[t] =
@@ -492,8 +491,8 @@ def test_wrappers_reject_unsupported_streaming_options():
 @pytest.mark.L0
 def test_rubin_wrapper_streaming_options():
     """The SM107 (Rubin) wrappers take the input signal on the GLU and dGLU twins and reject, naming them, the options a
-    twin does not take: N_CHUNK and its PDL options on the quant GEMM, and on the dGLU deterministic dprob (its dprob is
-    an atomic sum).  The option table is checked on any GPU, the wrapper calls on SM107."""
+    twin does not take: N_CHUNK and its PDL options on the quant GEMM.  The option table is checked on any GPU, the
+    wrapper calls on SM107."""
     from cudnn.gemm.cutedsl.grouped.backend_utils import RUBIN_STREAMING_OPTION_NAMES, reject_rubin_streaming_options
 
     glu = {name: True for name in RUBIN_STREAMING_OPTION_NAMES["glu"]}
@@ -511,9 +510,3 @@ def test_rubin_wrapper_streaming_options():
         gemm.call(problem, gemm.new_workspace())
     with pytest.raises(NotImplementedError, match="use_pdl"):
         bs.Gemm("quant", 4, require=False, use_pdl=True, generate_amax=False).call(problem)
-    problem = bs.make_problem("dglu", [256, 256, 0, 0])
-    gemm = bs.Gemm("dglu", 4, streaming_signal_capacity=problem["rows"] // bs.ROWS_ALIGNMENT, deterministic=True)
-    workspace = gemm.new_workspace()
-    gemm.reset(workspace, all_complete=True)
-    with pytest.raises(NotImplementedError, match="deterministic"):
-        gemm.call(problem, workspace)
