@@ -4501,9 +4501,9 @@ def _recommend_batch_invariant(kind, facts, offered):
     """Plans of the batch-invariant rows, which alone serve a BATCH_INVARIANT graph.
 
     The class fixes every rounded operation, so each set below computes the same bits: only the placements vary --
-    PackGQA (row-local), the scheduler order and KV_CHUNK_SPLIT. Short GQA queries lead packed, longer ones unpacked; a
+    PackGQA (row-local), the scheduler order and KV_CHUNK_SPLIT. GQA queries lead packed (on SM90 only short ones); a
     causal dense graph leads with its load-balancing order; the split placement (one absolute chunk per CTA, then the
-    ordered fixup) leads when the fused grid fills at most half the SMs.
+    ordered fixup) leads when the fused grid fills at most half the SMs and a unit holds at most 128 query rows.
     """
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
@@ -4526,7 +4526,8 @@ def _recommend_batch_invariant(kind, facts, offered):
         owner, tile_m, tile_n, split_domain = owners[spec.name]
         packs = [False]
         if facts.h_q > facts.h_kv and not (facts.thd and not facts.has_paged_kv):
-            packs = [True, False] if facts.s_q < 64 else [False, True]
+            # SM100 prefill leads packed too: the packed tile fills more rows per CTA.
+            packs = [True, False] if facts.s_q < 64 or owner is not _sm90_bi else [False, True]
         scheds = [SCHED_NATURAL]
         # A causal prefill leads with its load-balancing order; a decode-shaped query (one tile of rows) has no imbalance
         # to balance and keeps the natural order.
@@ -4541,7 +4542,9 @@ def _recommend_batch_invariant(kind, facts, offered):
             # The swap-AB placement packs a KV head's whole group into one unit; the 128-row bodies pack a divisor of the tile.
             pack_g = (facts.h_q // facts.h_kv if spec.name == _sm100_bi_swap.NAME else gcd(facts.h_q // facts.h_kv, tile_m)) if packs[0] else 1
             units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // tile_m)
-            if 2 * units <= (facts.device_sm_count or 132):
+            # A unit of more than 128 query rows (prefill) never leads split: the partial round trip costs more than
+            # the grid it adds.
+            if facts.s_q * pack_g <= 128 and 2 * units <= (facts.device_sm_count or 132):
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
                 splits = [False, True]
@@ -4565,15 +4568,15 @@ def _recommend_batch_invariant(kind, facts, offered):
                     if mismatch(spec.capabilities, facts, knobs) is None:
                         out.append(PlanConfig(engine_id, knobs))
     # The swap-AB placement exponentiates and merges only the live rows. It leads when a KV head's packed rows fit one
-    # unit and either the grid is small (its split leads), the single-Q body is exp-bound (D64 on cc 10.0), or the
-    # alternative is D256's lookahead pair, whose 128-row tiles a decode step leaves almost empty at any batch. A full
-    # grid at D128, or on cc 10.3, hides the single-Q body's dead rows behind its K/V traffic.
+    # unit and either the grid is small (its split leads), the head dim is 128 or 256 (the single-Q body and the
+    # lookahead pair leave most of their 128-row tiles empty on a decode step), or the single-Q body is exp-bound (D64 on
+    # cc 10.0). At D64 on cc 10.3 neither placement leads across batches.
     swap_id = offered.get(_sm100_bi_swap.NAME)
     lead = next((plan for plan in out if plan.engine_id == swap_id), None)
     swap_leads = (
         lead is not None
         and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
-        and (lead.knobs.kv_chunk_split or (facts.d_qk == 64 and tuple(facts.device_cc or ()) == (10, 0)) or facts.d_qk == 256)
+        and (lead.knobs.kv_chunk_split or facts.d_qk in (128, 256) or (facts.d_qk == 64 and tuple(facts.device_cc or ()) == (10, 0)))
     )
     out.sort(key=lambda plan: (plan.engine_id == swap_id) != swap_leads)
     return out if kind == "A" else out[:1]
