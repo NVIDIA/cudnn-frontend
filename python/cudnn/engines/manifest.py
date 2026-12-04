@@ -394,6 +394,9 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm107_d512_mxfp8_role_split": EngineSlot(68),
             # The batch-invariant class: offered only to a graph that requests the BATCH_INVARIANT numerical note.
             "sdpa_fwd_sm90_bi": EngineSlot(71, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm100_bi": EngineSlot(72, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm100_bi_swap": EngineSlot(73, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm100_bi_lookahead": EngineSlot(74, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         heuristics=("cudnn.sdpa.fwd.heuristics", "propose"),
@@ -484,7 +487,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "batch_invariant_rmsnorm": EngineSlot(2, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
         },
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
-        validator=("cudnn.norm.affine", "validate_graph"),
+        validator=("cudnn._norm_validate", "validate_graph"),
     ),
     EngineFamily(
         FROST_NORM_BWD_ID_BASE,
@@ -493,7 +496,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "FrostNormBwdEngines",
         slots={"norm_bprop_sm100": EngineSlot(0), "norm_bprop_sm90": EngineSlot(1, opt_in=True)},
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
-        validator=("cudnn.norm.affine", "validate_graph"),
+        validator=("cudnn._norm_validate", "validate_graph"),
     ),
 )
 

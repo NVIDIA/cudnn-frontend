@@ -142,7 +142,10 @@ def test_configuration_defaults_are_independent(owner, record, monkeypatch):
     own = getattr(module, record)
     expected = asdict(getattr(legacy, record)())
     assert own.__bases__ == (object,)
-    assert asdict(own()) == expected
+    defaults = asdict(own())
+    assert {key: defaults[key] for key in expected} == expected
+    # Fields the implementation added after the split (e.g. the batch-invariant trio) default to off.
+    assert not any(defaults[key] for key in defaults.keys() - expected.keys()), defaults
     monkeypatch.setattr(getattr(legacy, record), "STAGES_KV", 999)
     assert own.STAGES_KV == expected["STAGES_KV"]
 

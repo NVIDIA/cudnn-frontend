@@ -23,7 +23,8 @@ from .d128_grouped_contract import (
 )
 from .d128_thd_contract import KV_PORTS, ORIGIN_PORTS, Q_PORTS, validate_stats_span
 from .prepared_sm100_d128 import _GuardedAccumulationEntry
-from .prepared_sm100_d128_thd import THD_ATTRIBUTES, THD_ROLES, _GuardedEntry, diag_delete_dq_reduce_add
+from .prepared_sm100_d128_thd import THD_ATTRIBUTES, THD_ROLES, diag_delete_dq_reduce_add
+from .thd_plan import GuardedFrame
 
 
 def dkv_accum(api):
@@ -246,7 +247,7 @@ def compile_plan(api):
         raise NotImplementedError("grouped d128 requires a positional tvm-ffi entry")
     if api.thd:
         prefix = (api._thd_t_q, api._thd_t_kv, api._thd_t_q_phys, api._thd_t_kv_phys, api.s_q_max, api.s_k_max, api._thd_head_pitch)
-        fn = _GuardedEntry(partial(fn, *prefix), operands, required)
+        fn = GuardedFrame(partial(fn, *prefix), operands, required)
     else:
         fn = _GuardedAccumulationEntry(fn, operands, required)
     owner = SimpleNamespace(

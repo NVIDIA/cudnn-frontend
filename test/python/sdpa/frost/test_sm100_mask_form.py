@@ -39,7 +39,7 @@ _E4M3, _BF16 = 0, 2
 _KERNELS = {
     ("f16", (128, 128)): ("d128_f16_multi_q/kernel.py", 3),  # + the resident-block bias / kv_mask arms' two sites (pre-masked tail, masked body)
     ("f16", (192, 128)): ("d192_f16_multi_q/kernel.py", 5),
-    ("f16", (256, 256)): ("d256_f16_lookahead/kernel.py", 3),  # fused correction masks its P1 slice independently
+    ("f16", (256, 256)): ("d256_f16_lookahead/kernel.py", 5),  # fused correction masks its P1 slice independently; + the BI fold's two S halves
     ("f16", (512, 512)): ("d512_f16_role_split/kernel.py", 1),
     ("fp8", (128, 128)): ("d128_fp8_multi_q/kernel.py", 1),
     ("fp8", (192, 128)): ("d192_fp8_multi_q/kernel.py", 2),

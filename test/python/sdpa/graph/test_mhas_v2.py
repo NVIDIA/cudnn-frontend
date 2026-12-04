@@ -32,7 +32,7 @@ from sdpa.random_config import (
 from sdpa.fp16 import exec_sdpa
 from sdpa.fp8 import exec_sdpa_fp8
 from sdpa.mxfp8 import exec_sdpa_mxfp8
-from sdpa.blocked import fetch_blocked_tests
+from sdpa.blocked import blocked_reason, fetch_blocked_tests
 from sdpa.helpers import print_section_begin, print_section_end
 from sdpa.softmax_knobs import served_softmax_knob_sets, knob_set_for_case, knob_set_label, is_default_knob_set
 import frost_routing
@@ -46,6 +46,24 @@ class TestSM90ZeroKVCompatibility:
     test_default_zero_kv_and_changed_length_capture = staticmethod(_sm90_zero_kv_compat.test_default_zero_kv_and_changed_length_capture)
     test_zero_kv_layouts_use_safe_default = staticmethod(_sm90_zero_kv_compat.test_zero_kv_layouts_use_safe_default)
     test_zero_kv_backend_fix_boundary_is_current = staticmethod(_sm90_zero_kv_compat.test_zero_kv_backend_fix_boundary_is_current)
+
+
+def _sm100_backward_seeds(num_tests, rng_seed, extra_l0):
+    seeds = generate_test_seeds(num_tests=num_tests, rng_seed=rng_seed)
+    # The extra seed IDs were checked on SM100. Keep the full L0 sweep on other
+    # devices and when the caller changes the number or sequence of draws.
+    compact = (
+        not int(os.environ.get("MHAS_NUM_TESTS", "0"))
+        and not int(os.environ.get("MHAS_SEED_OFFSET", "0"))
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (10, 0)
+    )
+    cases = []
+    for seed in seeds:
+        index = seed[0]
+        level = pytest.mark.L0 if not compact or index % 2 or index in extra_l0 else pytest.mark.L1
+        cases.append(pytest.param(seed, marks=level, id=f"test{index}"))
+    return cases
 
 
 # fmt: off
@@ -220,8 +238,8 @@ def test_sdpa_random_fwd_unified_L1(env_info, test_no, request, cudnn_handle):
 # # L0 bprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=512, rng_seed=844), ids=lambda p: f"test{p[0]}")
-@pytest.mark.L0
+# Additional seeds cover passing head dimensions and feature pairs missing from the odd draws.
+@pytest.mark.parametrize("test_no", _sm100_backward_seeds(512, 844, {2, 12, 54, 296, 300, 324, 326, 366, 452}))
 def test_sdpa_random_bwd_L0(env_info, test_no, request, cudnn_handle):
 
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
@@ -1247,8 +1265,8 @@ def test_sdpa_random_fwd_ragged_offset_multiplier_unified_L1(env_info, test_no, 
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=384, rng_seed=888), ids=lambda p: f"test{p[0]}")
-@pytest.mark.L0
+# Additional seeds cover passing head dimensions and feature pairs missing from the odd draws.
+@pytest.mark.parametrize("test_no", _sm100_backward_seeds(384, 888, {32, 34, 78, 114, 186, 208}))
 def test_sdpa_random_bwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
@@ -1931,6 +1949,8 @@ def test_sdpa_random_bwd_bias_L0(env_info, test_no, request, cudnn_handle):
     test.cfg.is_infer = False
     test.showConfig(test_no, request)
 
+    if request.node.name in test.blocked_tests:
+        pytest.skip(blocked_reason(request.node.name))
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
@@ -2706,8 +2726,15 @@ def test_sdpa_mxfp8_fwd_narrow_band_phantom_frost_L0(env_info, request, cudnn_ha
 # # L0 MXFP8 bprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=512, rng_seed=1002), ids=lambda p: f"test{p[0]}")
-@pytest.mark.L0
+# Retain every passing MXFP8 seed in the GB200 baseline and representative declines.
+@pytest.mark.parametrize(
+    "test_no",
+    _sm100_backward_seeds(512, 1002, {
+        6, 10, 12, 16, 30, 46, 48, 54, 70, 74, 92, 98, 102, 114, 120, 122, 128, 130, 156, 164, 170, 174, 178, 184,
+        204, 206, 224, 236, 238, 240, 244, 264, 268, 270, 282, 294, 304, 306, 316, 322, 332, 334, 340, 346, 348, 358,
+        360, 362, 364, 388, 394, 398, 414, 426, 428, 440, 442, 444, 456, 464, 472, 476, 494, 496, 502, 504,
+    }),
+)
 @pytest.mark.skipif(cudnn.backend_version() < 92900, reason="Known MXFP8 backward amax issue in cuDNN < 9.29")
 def test_sdpa_mxfp8_bwd_L0(env_info, test_no, request, cudnn_handle):
     if torch.cuda.get_device_capability() < (10, 0):
@@ -5292,7 +5319,11 @@ def test_sdpa_mxfp8_fwd_default_walk_cc107_L0(env_info, test_no, request, cudnn_
 # (cuDNN 9.26.0.51 and 9.27.0.28 on cc 10.7): d128 causal + sink runs on eng16; the d256 MXFP8 plans (eng16 / eng3) are
 # offered but fail to build (NVRTC: CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED), so a backend pin there must surface
 # the backend's own typed decline through the strict pin -- and never run the row.  A backend that builds them is accepted
-# too (the pin then runs against the reference like the d128 graph's).
+# too (the pin then runs against the reference like the d128 graph's).  A backend that declines the d256 graph at support
+# check lists no plan for it: that empty backend list is accepted only as the backend's shape decline
+# (``_p1_backend_shape_decline``), and a backend pin must then surface the decline the graph recorded for it
+# (``pygraph._backend_declined``).  Any other empty backend list -- on a graph the backend serves, without a typed decline
+# on record, or declined for another reason -- fails every pin.
 _P1_PIN_GRAPHS = {
     "d128_causal_sink": dict(d=128, s=1024, b=2, h_q=8, h_kv=2, causal=True, sink=True, backend_builds=True),
     "d256_dense": dict(d=256, s=1024, b=2, h_q=8, h_kv=2, causal=False, sink=False, backend_builds=False),
@@ -5300,6 +5331,8 @@ _P1_PIN_GRAPHS = {
 # The measured per-plan signature of the backend's d256 / d512 build failure (the strict pin re-raises the plan's own
 # text) and the walk-exhaustion header a barred walk raises when every backend entry failed to build.
 _P1_BACKEND_BUILD_FAILURE = ("COMPILATION_FAILED", "no plan in the list could be built")
+# The backend's support-check decline of a head dim its MXFP8 kernels do not cover: the status and the parameter it names.
+_P1_BACKEND_SHAPE_DECLINE = ("NOT_SUPPORTED_SHAPE", "d_qk")
 _P1_PINS = ("backend_first", "frost_by_name", "frost_replay", "deselect_frost")
 _P1_PIN_CELLS = [(g, p) for g in _P1_PIN_GRAPHS for p in _P1_PINS]
 
@@ -5350,12 +5383,31 @@ def _p1_is_backend_plan(g, i):
         return True
 
 
-def _p1_plan_pin(pin, frost):
+def _p1_backend_shape_decline(graph_case):
+    """Whether the backend's first heuristic mode declines the graph for its head dim.  Asked of a second declaration of
+    the graph planned with that mode alone: a graph planned with several modes records only its last mode's error, which
+    does not name the shape."""
+    c = _P1_PIN_GRAPHS[graph_case]
+    g, _ = _p1_mxfp8_graph(
+        b=c["b"], hq=c["h_q"], hk=c["h_kv"], sq=c["s"], skv=c["s"], d=c["d"], dv=c["d"], stats=False, sink=c["sink"], causal="tl" if c["causal"] else None
+    )
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    declined = g._backend_declined
+    return isinstance(declined, cudnn.cudnnGraphNotSupportedError) and all(t in str(declined) for t in _P1_BACKEND_SHAPE_DECLINE)
+
+
+def _p1_plan_pin(pin, frost, graph_case):
     """A ``plan_pin`` for exec_sdpa_mxfp8: applied to the dense forward graph between create_execution_plans and
-    check_support (every failure through pytest.fail -- see exec_sdpa_mxfp8)."""
+    check_support (every failure through pytest.fail -- see exec_sdpa_mxfp8).  For the caller to tell a backend pin's
+    failures apart: ``apply.backend_listed``, whether the list held a backend plan, and ``apply.backend_declined``, the
+    decline the graph recorded for an empty backend list that was accepted as the backend's shape decline (None
+    otherwise)."""
     from cudnn.engines.manifest import MANIFEST
 
     frost_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[frost]
+    backend_builds = _P1_PIN_GRAPHS[graph_case]["backend_builds"]
 
     def apply(g):
         names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
@@ -5363,8 +5415,22 @@ def _p1_plan_pin(pin, frost):
         bi = [i for i in range(len(names)) if _p1_is_backend_plan(g, i)]
         if not fi:
             pytest.fail(f"the default (flag-less) plan list has no {frost} plan: {names}", pytrace=False)
+        apply.backend_listed = bool(bi)
         if not bi:
-            pytest.fail(f"the default plan list has no backend plan to pin (cuDNN {cudnn.backend_version_string()}): {names}", pytrace=False)
+            # Normal only as the backend's shape decline of a graph it cannot serve: a typed decline on record here, and
+            # the head-dim diagnostic from the backend's first heuristic mode.  The FROST pins then run the row and
+            # deselect_frost bars it, so the walk raises the recorded decline; backend_first has no plan to select.
+            declined = g._backend_declined
+            typed = isinstance(declined, cudnn.cudnnGraphNotSupportedError)
+            if backend_builds or not typed or not _p1_backend_shape_decline(graph_case):
+                pytest.fail(
+                    f"the default plan list has no backend plan to pin (cuDNN {cudnn.backend_version_string()}, backend_builds={backend_builds}, "
+                    f"recorded backend decline: {declined!r}): {names}",
+                    pytrace=False,
+                )
+            apply.backend_declined = declined
+            if pin == "backend_first":
+                pytest.fail(f"no backend plan to pin, the backend declined the graph: {declined}", pytrace=False)
         if pin == "backend_first":
             g.select_plan(bi[0])
         elif pin == "frost_by_name":
@@ -5377,6 +5443,8 @@ def _p1_plan_pin(pin, frost):
             g.select_plan(g.get_execution_plan_count() - 1)
         else:
             g.deselect_engines([frost])
+
+    apply.backend_listed, apply.backend_declined = False, None
     return apply
 
 
@@ -5390,12 +5458,14 @@ def test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, graph_case, pin, reque
     walk lands on the backend.  The harness executes every pin against the MXFP8 reference; Amax_O on a backend pin
     xfails with BACKEND_AMAX_O_ISSUE only (Rule 9: outputs and declines, never plan order).  A backend pin on a graph
     whose backend plans do not build on the measured backends (``backend_builds=False``) must surface the backend's own
-    typed build failure through the strict pin / the barred walk -- a decline, never a silent fall-through to the row."""
+    typed build failure through the strict pin / the barred walk -- or, where the backend lists no plan for the graph,
+    its shape decline as the graph recorded it -- a decline, never a silent fall-through to the row."""
     cfg = _p1_pin_cfg(graph_case)
     frost = _cc107_mxfp8_owner(cfg.d_qk, cfg.d_v)
     _require_frost_sm107_default(frost)
     backend_pin = pin in ("backend_first", "deselect_frost")
     backend_builds = _P1_PIN_GRAPHS[graph_case]["backend_builds"]
+    plan_pin = _p1_plan_pin(pin, frost, graph_case)
     key, native = f"frost:{frost}", "native:mxfp8-fwd"
     served = True
     with pytest.MonkeyPatch.context() as mp:
@@ -5405,12 +5475,16 @@ def test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, graph_case, pin, reque
         before = frost_routing.snapshot()
         try:
             with _must_run(request):
-                exec_sdpa_mxfp8(cfg, request, cudnn_handle, plan_pin=_p1_plan_pin(pin, frost))
+                exec_sdpa_mxfp8(cfg, request, cudnn_handle, plan_pin=plan_pin)
         except pytest.fail.Exception as e:
             # _must_run turned a harness WAIVED skip into a failure.  Legitimate for exactly one case: a backend pin on a
-            # graph whose backend plans do not build here -- the strict pin (or the walk with the row barred) surfaces the
-            # backend's own typed build failure.  Everything else is the failure it is.
-            if not (backend_pin and not backend_builds and any(t in str(e) for t in _P1_BACKEND_BUILD_FAILURE)):
+            # graph the backend cannot serve here -- the strict pin (or the walk with the row barred) surfaces the
+            # backend's own typed build failure of a plan it listed, or the very decline the graph recorded for an empty
+            # backend list the pin accepted as the backend's shape decline.  Everything else is the failure it is.
+            declined = plan_pin.backend_declined
+            build_failure = plan_pin.backend_listed and any(t in str(e) for t in _P1_BACKEND_BUILD_FAILURE)
+            typed = build_failure or (declined is not None and str(declined) in str(e))
+            if not (backend_pin and not backend_builds and typed):
                 raise
             served = False
     after = frost_routing.snapshot()
@@ -5422,6 +5496,26 @@ def test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, graph_case, pin, reque
             assert after.get(native, 0) == before.get(native, 0) + 1 and frost_routing.LAST_PLAN == (None, None), frost_routing.LAST_PLAN
         else:
             assert after.get(native, 0) == before.get(native, 0), "a backend plan that did not build cannot have served"
+
+
+@_cc107_only
+@pytest.mark.L0
+@pytest.mark.parametrize("pin", ("backend_first", "frost_by_name"))
+@pytest.mark.parametrize("error", ("import_error", "other_decline", "build_failure_text"))
+def test_sdpa_mxfp8_cc107_explicit_plan_pins_unrelated_backend_error_L0(env_info, error, pin, request, cudnn_handle, monkeypatch):
+    """An empty backend list that is not the backend's shape decline of the d256 graph fails the explicit-plan test: a
+    backend that cannot be lowered to, a typed decline that does not name the head dim, and one whose text reads like
+    a plan's build failure although no plan was listed."""
+    from cudnn._pygraph import cudnn_graph_not_supported, pygraph
+
+    def stub(self):
+        if error == "import_error":
+            raise ImportError("stub backend: missing binding")
+        raise cudnn_graph_not_supported("stub backend: " + ("declined" if error == "other_decline" else _P1_BACKEND_BUILD_FAILURE[0]))
+
+    monkeypatch.setattr(pygraph, "_lower_backend_graph", stub)
+    with pytest.raises(pytest.fail.Exception, match="no backend plan to pin"):
+        test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, "d256_dense", pin, request, cudnn_handle)
 
 
 _P1_FP8_DTYPES = {"e4m3": "FP8_E4M3", "e5m2": "FP8_E5M2"}

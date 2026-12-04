@@ -39,6 +39,8 @@ sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_partial_pack_replay[12-128]
 sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_graph_reference_replay_and_batch_invariance[dtype0-1]
 sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_graph_reference_replay_and_batch_invariance[dtype1-3]
 sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_probability_ring_refill
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_head_groups_pages_and_dense_kv[paged]
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_head_groups_pages_and_dense_kv[dense]
 sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[8-dims0-none-False-1-67-0-4-fp16]
 sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[16-dims1-br_swa-True-3-5-1-4-bf16]
 sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[32-dims2-band-False-1-65-2-4-fp16]
