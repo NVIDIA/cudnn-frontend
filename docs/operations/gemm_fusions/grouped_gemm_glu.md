@@ -210,12 +210,18 @@ supported precision contracts are:
 | A/B | Input scales | Saved C | D | GPUs |
 | --- | --- | --- | --- | --- |
 | BF16 | None | BF16 | BF16 | SM100, SM103, SM107 |
-| NVFP4 E2M1 | E4M3, `sf_vec_size=16` | BF16 | BF16 | SM100, SM103 |
-| MXFP8 E4M3 | E8M0, `sf_vec_size=32` | BF16 | E4M3 with row/column scales | SM100, SM103 |
+| NVFP4 E2M1 | E4M3, `sf_vec_size=16` | BF16 | BF16 | SM100, SM103, SM107 |
+| NVFP4 E2M1 | UE5M3, `sf_vec_size=16`, `sf_fp8_dtype_override="e5m3"` | BF16 | BF16 | SM107 |
+| MXFP8 E4M3 | E8M0, `sf_vec_size=32` | BF16 | E4M3 with row/column scales | SM100, SM103, SM107 |
 
 `supports_gate_then_up_precisions` advertises these precision names
 (`"bf16"`, `"nvfp4"`, `"mxfp8"`). JAX and other precision/activation
 combinations do not acquire canonical branch support from this option.
+On SM107, block-scaled canonical GLU requires tile N=256 and does not support
+M512/B-reuse. UE5M3 is advertised separately by
+`supports_gate_then_up_sf_fp8_dtype_overrides=("e5m3",)`. Its SFA/SFB tensors
+use E4M3 carrier storage containing actual UE5M3 bytes; the override does not
+convert E4M3 values. The existing MMA-packed scale layout is unchanged.
 The wrapper and public class advertise `preferred_gate_then_up_mma_tiler=(256, 256)`
 for the optimized two-CTA canonical path. Consumers may use this preference for
 regular block-scaled GLU, while keeping `(128, 256)` as a fallback with older
@@ -233,6 +239,19 @@ warp or separate cross-CTA scale handshake is needed. The epilogue pairs the
 two accumulator halves and waits until overlapping TMEM columns have been
 consumed before releasing them. Both 1CTA and 2CTA configurations retain
 this behavior without new alignment or padding requirements.
+
+On SM107 the canonical block-scaled path uses two disjoint accumulator
+stages when they fit beside the scale columns in the existing 576-column
+TMEM allocation. The 256-column tile uses 512 accumulator columns and 48
+scale columns, avoiding the early-release dependency of overlapping
+accumulators. This is internal to the kernel; callers keep
+`glu_layout="gate_then_up"` and do not select an interleave128 layout.
+
+Rubin's no-C class specialization remains explicitly rejected. The expanded
+SM107 tests also retain narrow expected-failure records for pre-existing
+partial-N-cluster cases with F=128 and discrete weights, reproduced on the
+pre-interleave128 implementation and legacy layout. These cases are not
+qualified by the default `(256,256)/(2,1)` validation.
 
 BF16 keeps its existing operand/output views. Bias loads and saved-C stores
 retain their canonical address mapping; no persistent weight permutation or

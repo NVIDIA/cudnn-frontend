@@ -857,7 +857,9 @@ cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.execute
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.scratch_workspace_bytes
+cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_gate_then_up_archs
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_gate_then_up_precisions
+cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_glu_layouts
 cudnn.gemm.cutedsl.grouped.GroupedGemmDsreluSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmDsreluSm100.check_support
@@ -884,11 +886,13 @@ cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_u
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_launch_configs_by_arch
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_mma_tilers
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_precisions
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_glu_layouts
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.execute
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_gate_then_up_archs
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_gate_then_up_mma_tilers
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_gate_then_up_precisions
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_glu_layouts
@@ -897,7 +901,9 @@ cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.execute
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.preferred_gate_then_up_mma_tiler
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_gate_then_up_archs
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_gate_then_up_precisions
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_glu_layouts
 cudnn.gemm.cutedsl.grouped.GroupedGemmQuantSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmQuantSm100.check_support
