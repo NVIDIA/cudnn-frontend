@@ -4,7 +4,10 @@
 """Streaming signal options of the SM100 block-scaled grouped GEMMs, through their wrappers: N_CHUNK output notify on
 the MXFP8 quant GEMM (FC2, ``grouped_gemm_quant_wrapper_sm100``); the input signal on the MXFP8 SwiGLU GEMM (FC1,
 ``grouped_gemm_glu_wrapper_sm100``), with stock SF atoms or ``compact_sfa_sf_warp``, and on the BF16 and MXFP8 dSwiGLU
-GEMMs (``grouped_gemm_dglu_wrapper_sm100``).
+GEMMs (``grouped_gemm_dglu_wrapper_sm100``).  On SM107 the GLU and MXFP8 dGLU cases run the Rubin twins through the same
+wrappers (stock SF atoms, or the compact rows in the 128-lane SFA TMEM layout; the N_CHUNK cases skip there), whose dGLU
+dprob is an FP32 atomic sum compared within ``ATOMIC_DPROB_TOLERANCE``.  The "nvfp4_" variants run the NVFP4 recipe on
+the Rubin GLU only.
 
 The options reorder tiles, wait and count; they never change the tile math, so every output must be raw-byte equal to
 the stock dynamic scheduler's.  Input direction: the producer writes A (dY) and its scales, then releases ``signal[t] =
@@ -196,6 +199,11 @@ MATCH_CASES = [
     ("dglu_bf16", "signal", "small_experts_64"),
     ("dglu", "signal", "small_experts_64"),
     ("dglu", "compact_signal", "small_experts_64"),
+    ("glu", "nvfp4_signal", "uneven"),
+    ("glu", "nvfp4_compact", "uneven"),
+    ("glu", "nvfp4_compact", "big_expert"),
+    ("glu", "nvfp4_compact_trigger", "uneven"),
+    ("glu", "nvfp4_compact_signal", "small_experts_64"),
 ]
 MATCH_L0 = [
     ("glu", "trigger", "uneven"),
@@ -207,6 +215,7 @@ MATCH_L0 = [
     ("glu", "signal", "small_experts_64"),
     ("dglu_bf16", "signal", "small_experts_64"),
     ("dglu", "signal", "small_experts_64"),
+    ("glu", "nvfp4_compact", "uneven"),
 ]
 
 
@@ -215,13 +224,56 @@ def test_signal_matches_dynamic(kind, variant, routing):
     """Every M tile ready at launch: the outputs equal the stock dynamic scheduler's bytes (an atomic dprob within
     ``ATOMIC_DPROB_TOLERANCE``)."""
     tokens = bs.ROUTINGS[routing]
-    problem = bs.make_problem(kind, tokens, seed=len(routing))
+    problem = bs.make_problem(kind, tokens, seed=len(routing), recipe=bs.variant_recipe(variant))
     expected, _ = bs.stock(kind, len(tokens))(problem)
     gemm = bs.Gemm(kind, len(tokens), **bs.variant_options(kind, problem, variant))
     got, _ = gemm(problem)
     torch.cuda.synchronize()
     bs.assert_same_bytes(got, expected, f"{kind} {variant}", gemm)
     assert not bs.has_nan(got)
+
+
+# (kind, variant, K): several compact SFA boxes per tile (SM107; MXFP8: 4 K tiles of 128 per box; NVFP4: 2 K tiles of
+# 256), so boxes are handed to the MMA within a tile as well as across tiles; on SM100 the SF warp's longer K loop.
+LONG_K_CASES = [("glu", "compact", 1536), ("dglu", "compact_signal", 2048), ("glu", "nvfp4_compact_signal", 2560)]
+
+
+@pytest.mark.parametrize("kind, variant, k", bs.levels(LONG_K_CASES, LONG_K_CASES, lambda kind, variant, k: f"{bs.KIND_IDS[kind]}-{variant}-k{k}"))
+def test_compact_sfa_long_k_matches_dynamic(kind, variant, k):
+    """Compact SFA over 12 to 16 K tiles: the outputs equal the stock dynamic scheduler's bytes."""
+    tokens = bs.ROUTINGS["uneven"]
+    problem = bs.make_problem(kind, tokens, k=k, seed=k, recipe=bs.variant_recipe(variant))
+    expected, _ = bs.stock(kind, len(tokens))(problem)
+    gemm = bs.Gemm(kind, len(tokens), **bs.variant_options(kind, problem, variant))
+    got, _ = gemm(problem)
+    torch.cuda.synchronize()
+    bs.assert_same_bytes(got, expected, f"{kind} {variant} K = {k}", gemm)
+    assert not bs.has_nan(got)
+
+
+@pytest.mark.L0
+def test_compact_sfa_tmem_layout_bit_reaches_d(monkeypatch):
+    """SM107 negative control: the compact rows sit in TMEM in the 128-lane SFA layout, which the MMA reads only with the
+    instruction descriptor's SFA layout bit (26) set.  The same GEMM with that bit cleared reads them as the stock
+    layout, and its D differs from the stock bytes, so the byte comparisons above see a wrong SFA layout.  NVFP4 only:
+    with the bit cleared the MXFP8 kernel faults (misaligned shared address) instead of returning a D.  The wrapper's
+    caches are swapped for empty ones, so the cleared-bit GEMM is compiled here and never reused."""
+    import cutlass
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from cudnn.gemm.cutedsl.grouped.glu.moe_blockscaled_grouped_gemm_glu_rubin import BlockScaledMoEGroupedGemmGluKernel
+
+    if not bs.is_rubin():
+        pytest.skip("the 128-lane SFA TMEM layout is SM107's")
+    tokens = bs.ROUTINGS["uneven"]
+    problem = bs.make_problem("glu", tokens, seed=5, recipe="nvfp4")
+    expected, _ = bs.stock("glu", len(tokens))(problem)
+    layout_bit_set = BlockScaledMoEGroupedGemmGluKernel._compact_sfa_idesc
+    monkeypatch.setattr(BlockScaledMoEGroupedGemmGluKernel, "_compact_sfa_idesc", lambda self: cutlass.Int32(layout_bit_set(self)) & ~(1 << 26))
+    monkeypatch.setattr(glu_api, "_cache_of_GroupedGemmGluSm100Objects", {})
+    monkeypatch.setattr(glu_api, "_glu_wrapper_memo", {})
+    got, _ = bs.Gemm("glu", len(tokens), compact_sfa_sf_warp=True)(problem)
+    torch.cuda.synchronize()
+    assert not torch.equal(got["d"].view(torch.int16), expected["d"].view(torch.int16)), "nvfp4: D is the stock bytes without the SFA layout bit"
 
 
 @pytest.mark.L0
@@ -244,23 +296,30 @@ def test_dglu_signal_without_column_outputs():
 
 
 POISON_CASES = [
-    ("glu", "a", False),
-    ("glu", "sfa", False),
-    ("glu", "sfa", True),
-    ("dglu_bf16", "a", False),
-    ("dglu", "a", False),
-    ("dglu", "sfa", False),
-    ("dglu", "sfa", True),
+    ("glu", "a", False, "mxfp8"),
+    ("glu", "sfa", False, "mxfp8"),
+    ("glu", "sfa", True, "mxfp8"),
+    ("dglu_bf16", "a", False, "mxfp8"),
+    ("dglu", "a", False, "mxfp8"),
+    ("dglu", "sfa", False, "mxfp8"),
+    ("dglu", "sfa", True, "mxfp8"),
+    ("glu", "sfa", False, "nvfp4"),
+    ("glu", "sfa", True, "nvfp4"),
 ]
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("kind, late, compact", POISON_CASES, ids=[f"{bs.KIND_IDS[k]}-late_{late}{'-compact' * c}" for k, late, c in POISON_CASES])
-def test_poison_reaches_d(kind, late, compact):
+@pytest.mark.parametrize(
+    "kind, late, compact, recipe",
+    POISON_CASES,
+    ids=[f"{bs.KIND_IDS[k]}-late_{late}{'-compact' * c}{'-nvfp4' * (r == 'nvfp4')}" for k, late, c, r in POISON_CASES],
+)
+def test_poison_reaches_d(kind, late, compact, recipe):
     """The detector works: with A (dY) codes, SFA atoms or compact SFA rows poisoned, the stock scheduler's D (or its
-    scales) holds NaN, so the producer tests see an early read of any of them."""
+    scales) holds NaN, so the producer tests see an early read of any of them.  NVFP4 codes have no NaN, so there the
+    scales carry it."""
     tokens = bs.ROUTINGS["uneven"]
-    problem = bs.make_problem(kind, tokens, seed=1)
+    problem = bs.make_problem(kind, tokens, seed=1, recipe=recipe)
     bs.poison_inputs(problem, late)
     out, _ = bs.Gemm(kind, len(tokens), compact_sfa_sf_warp=compact)(problem)
     torch.cuda.synchronize()
@@ -281,7 +340,11 @@ def rejected(kind, compact, problem):
     """(wrapper keywords, exception, message) of the rejected input-signal calls of ``kind``."""
     if compact:
         one_cta = dict(mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1))
-        options = [one_cta] + ([dict(glu_layout="gate_then_up", d_dtype=torch.float8_e4m3fn)] if kind == "glu" else [])
+        if bs.is_rubin():
+            # The Rubin GLU also takes NVFP4 and has no gate_then_up layout; the Rubin dGLU is MXFP8 only.
+            options = [one_cta] + ([dict(sf_vec_size=16)] if kind == "dglu" else [])
+        else:
+            options = [one_cta] + ([dict(glu_layout="gate_then_up", d_dtype=torch.float8_e4m3fn)] if kind == "glu" else [])
         return [(dict(compact_sfa_sf_warp=True, **extra), ValueError, "compact_sfa_sf_warp") for extra in options]
     signal = dict(streaming_signal_capacity=4)
     discrete = bs.discrete_weights(problem)
@@ -312,7 +375,7 @@ def test_input_signal_rejects_invalid(kind, compact):
         with pytest.raises(error, match=message):
             gemm.call(problem, workspace)
     if kind == "glu" and compact:
-        # K = 384 is a whole number of SF atoms but not of the SF warp's 4-K-tile loads.
+        # K = 384 is a whole number of SF atoms but not of the SF warp's 4-K-tile loads (on SM107: of the 512-deep boxes).
         problem = bs.make_problem("glu", [256, 0, 0, 0], k=384)
         with pytest.raises(Exception, match="K % 512"):
             bs.Gemm("glu", 4, compact_sfa_sf_warp=True).call(problem)
@@ -324,8 +387,8 @@ def test_pdl_rejected_behind_helper_kernel():
     launch is the GEMM's own helper_kernel (discrete B descriptors, dynamic claim counter reset) the GEMM would read
     them unsynchronized: rejected at construction where the constructor can tell, else (the GLU and quant GEMMs, whose
     helper also depends on ``scheduler_counter``) at trace time.  The input signal and the quant GEMM's own N_CHUNK
-    reset keep use_pdl."""
-    for kind in ("glu", "dglu_bf16", "dglu", "quant"):
+    reset keep use_pdl.  On SM107 the GLU and dGLU are the Rubin twins; the quant GEMM takes no N_CHUNK there."""
+    for kind in ("glu", "dglu_bf16", "dglu") if bs.is_rubin() else ("glu", "dglu_bf16", "dglu", "quant"):
         problem = bs.make_problem(kind, [256, 256, 0, 0])
         discrete = bs.discrete_weights(problem)
         with pytest.raises(ValueError, match="helper_kernel"):
@@ -336,7 +399,9 @@ def test_pdl_rejected_behind_helper_kernel():
                 bs.Gemm(kind, 4, use_pdl=True).call(problem)
             out, _ = bs.Gemm(kind, 4, streaming_signal_capacity=problem["rows"] // bs.ROWS_ALIGNMENT, use_pdl=True)(problem)
             assert not bs.has_nan({"d": out["d"]})
-        problem = bs.make_problem("quant", [256, 256, 0, 0])
+    if bs.is_rubin():
+        return
+    problem = bs.make_problem("quant", [256, 256, 0, 0])
     with pytest.raises(ValueError, match="helper_kernel"):
         bs.Gemm("quant", 4, use_pdl=True).call(problem)
     gemm = bs.notify_gemm(4, 1024, 256, caller_reset=True, use_pdl=True)
@@ -388,9 +453,10 @@ def test_wrappers_reject_unsupported_streaming_options():
     (NotImplementedError)."""
     from cudnn import grouped_gemm_glu_wrapper_sm100
 
-    problem = bs.make_problem("quant", [256, 256, 0, 0])
-    with pytest.raises(ValueError, match="generate_amax=False"):
-        bs.Gemm("quant", 4, use_pdl=True, generate_amax=True).call(problem)
+    if not bs.is_rubin():
+        problem = bs.make_problem("quant", [256, 256, 0, 0])
+        with pytest.raises(ValueError, match="generate_amax=False"):
+            bs.Gemm("quant", 4, use_pdl=True, generate_amax=True).call(problem)
     problem = bs.make_problem("dglu", [256, 256, 0, 0])
     with pytest.raises(ValueError, match="generate_dbias"):
         bs.Gemm("dglu", 4, use_pdl=True, generate_dbias=True).call(problem)
@@ -421,3 +487,33 @@ def test_wrappers_reject_unsupported_streaming_options():
     ):
         with pytest.raises(NotImplementedError, match="BF16 GLU backend"):
             grouped_gemm_glu_wrapper_sm100(**common, **options)
+
+
+@pytest.mark.L0
+def test_rubin_wrapper_streaming_options():
+    """The SM107 (Rubin) wrappers take the input signal on the GLU and dGLU twins and reject, naming them, the options a
+    twin does not take: N_CHUNK and its PDL options on the quant GEMM, and on the dGLU deterministic dprob (its dprob is
+    an atomic sum).  The option table is checked on any GPU, the wrapper calls on SM107."""
+    from cudnn.gemm.cutedsl.grouped.backend_utils import RUBIN_STREAMING_OPTION_NAMES, reject_rubin_streaming_options
+
+    glu = {name: True for name in RUBIN_STREAMING_OPTION_NAMES["glu"]}
+    reject_rubin_streaming_options(glu, "glu")
+    reject_rubin_streaming_options({name: glu[name] for name in RUBIN_STREAMING_OPTION_NAMES["dglu"]}, "dglu")
+    with pytest.raises(NotImplementedError, match="device_layout: the streaming options are not supported on Rubin"):
+        reject_rubin_streaming_options(dict(streaming_signal_capacity=4, device_layout=True), "dglu")
+    with pytest.raises(NotImplementedError, match="streaming_output_notify, use_pdl: the streaming options are not supported on Rubin"):
+        reject_rubin_streaming_options(dict(streaming_output_notify=object(), use_pdl=True), "quant")
+    if not bs.is_rubin():
+        return
+    problem = bs.make_problem("quant", [256, 256, 0, 0])
+    gemm = bs.notify_gemm(4, 1024, 256, require=False)
+    with pytest.raises(NotImplementedError, match="streaming_output_notify"):
+        gemm.call(problem, gemm.new_workspace())
+    with pytest.raises(NotImplementedError, match="use_pdl"):
+        bs.Gemm("quant", 4, require=False, use_pdl=True, generate_amax=False).call(problem)
+    problem = bs.make_problem("dglu", [256, 256, 0, 0])
+    gemm = bs.Gemm("dglu", 4, streaming_signal_capacity=problem["rows"] // bs.ROWS_ALIGNMENT, deterministic=True)
+    workspace = gemm.new_workspace()
+    gemm.reset(workspace, all_complete=True)
+    with pytest.raises(NotImplementedError, match="deterministic"):
+        gemm.call(problem, workspace)

@@ -837,7 +837,7 @@ in a fixed order already, so only the slots change. On SM100, at the DeepSeek-V3
 Qwen3-2.4T FC2 shapes (EP4 and EP8, 8192 tokens), the flag adds 8-10 us (0.4-1.6%) of GPU time and
 10-19 us (0.6-2.0%) back to back.
 
-### Streaming input (SM100)
+### Streaming input (SM100 and SM107)
 
 The wrapper can run as the consumer of a concurrent backward dispatch that writes dY (`a_tensor`) and, for MXFP8, its
 scales while the GEMM already runs. Keywords, appended at the end of the signature (defaults leave the call and its
@@ -857,9 +857,11 @@ compiled kernel unchanged):
 - `launch_pdl_dependents_at_entry=False`: let the GEMM's own dependent launch at its entry.
 - `compact_sfa_sf_warp=False` (MXFP8 only): take `sfa_tensor` as compact E8M0 rows `[M, K / 32]` (`K % 512 == 0`).
 
-They apply to the SM100 BF16 and MXFP8 kernels with dense weights and `use_dynamic_sched=True`, join the compile-cache
-and memo keys, and raise `NotImplementedError` on Rubin (SM107) and with JAX arrays. Without `use_pdl`,
-`deterministic=True` keeps dprob bitwise independent of the producer's release order. They combine with
+They apply to the SM100 BF16 and MXFP8 kernels and the SM107 (Rubin) block-scaled kernel with dense weights and
+`use_dynamic_sched=True`, join the compile-cache and memo keys, and raise `NotImplementedError` with JAX arrays. On
+SM100, without `use_pdl`, `deterministic=True` keeps dprob bitwise independent of the producer's release order. The
+Rubin kernel has no `deterministic=True` (`NotImplementedError`): it accumulates dprob with atomics in tile arrival
+order, so its dprob is not bitwise reproducible. They combine with
 `generate_d_col=False`, which leaves out the column-quantized D and its scales as without them. The contract is in the
 [streaming signal contract](../moe/streaming_signal_contract.md) (sections 1, 4a and 4c). Tests:
 `test/python/gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal.py` and

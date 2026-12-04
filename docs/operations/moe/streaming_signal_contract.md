@@ -22,8 +22,8 @@ Kernels:
   dGLU twin `BlockScaledMoEGroupedGemmDgluKernel`. The Rubin quant kernel does not take `N_CHUNK` yet.
 
 The GLU-forward, dGLU-backward and quant-forward wrappers (`grouped_gemm_glu_wrapper_sm100`,
-`grouped_gemm_dglu_wrapper_sm100`, `grouped_gemm_quant_wrapper_sm100`) take the SM100 options as keyword arguments
-(section 4c); the Rubin twins are not wired to them yet.
+`grouped_gemm_dglu_wrapper_sm100`, `grouped_gemm_quant_wrapper_sm100`) take the options as keyword arguments
+(section 4c), on SM107 for the Rubin GLU and dGLU twins too.
 
 Both directions need `use_dynamic_sched=True`. Every option is off by default; with the defaults the generated code is the
 same as without this feature.
@@ -293,8 +293,9 @@ holds unchanged, with these limits. The Rubin (SM107) quant kernel does not take
 
 ### 4c. Through the wrappers
 
-The GLU-forward, dGLU-backward and quant-forward wrappers take the SM100 options of sections 4a and 4b as keyword
-arguments appended at the end of their signatures. The defaults leave the call, its compiled kernel and its generated
+The GLU-forward, dGLU-backward and quant-forward wrappers take the options of sections 4a and 4b as keyword arguments
+appended at the end of their signatures: on SM100 every option, on SM107 (Rubin) the input-direction options of the GLU
+and dGLU twins (section 4a). The defaults leave the call, its compiled kernel and its generated
 code unchanged.
 
 | Wrapper | Keywords (defaults) |
@@ -305,7 +306,8 @@ code unchanged.
 
 | Item | Contract |
 |---|---|
-| backends | SM100 block-scaled GLU (FC1 forward), BF16 and MXFP8 dGLU (backward), block-scaled quant (FC2 forward); dense weights, `use_dynamic_sched=True`. The BF16 GLU backend, the Rubin (SM107) kernels and JAX arrays raise `NotImplementedError` when any option is set. Prepared calls (`prepare_grouped_gemm`) reject them too. |
+| backends | SM100 block-scaled GLU (FC1 forward), BF16 and MXFP8 dGLU (backward), block-scaled quant (FC2 forward); SM107 block-scaled GLU and dGLU (the Rubin twins); dense weights, `use_dynamic_sched=True`. The BF16 GLU backend, the SM107 quant wrapper (no `N_CHUNK` yet) and JAX arrays raise `NotImplementedError` naming the options set. Prepared calls (`prepare_grouped_gemm`) reject them too. |
+| SM107 | The Rubin twins' limits of section 4a hold: `compact_sfa_sf_warp` takes MXFP8 or NVFP4 rows on the GLU and MXFP8 rows on the dGLU (otherwise `ValueError` naming the option), and the Rubin GLU writes C (`generate_c=True`; without C it raises `NotImplementedError` with or without the options). The Rubin dGLU has no `deterministic=True` (`NotImplementedError`): dprob is accumulated with atomics. |
 | workspace | **Caller-owned.** With `streaming_signal_capacity` (or an enabled `streaming_output_notify`) pass `streaming_signal_workspace`: a contiguous CUDA `torch.uint8` tensor on the operands' device, 128-byte aligned, of at least `total_bytes` from the kernel-free `streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)` (quant: `streaming_output_notify_offsets(streaming_output_notify=)`). The wrapper never allocates, resets or keeps it; a wrong one raises `ValueError` before any launch, as does a workspace passed without its option. The caller resets it before every call (`reset_streaming_signal_workspace(..., streaming_signal_capacity=, num_experts=)`); the N_CHUNK `signal[]` resets itself unless `caller_reset` (section 3). Use one workspace per GEMM in flight. |
 | `signal[]` | A view of the workspace at the offsets above, handed to the producer (input) or the consumer (N_CHUNK) zero-copy. |
 | `device_layout` (GLU) | `padded_offsets` may be the view `layout[1:]` of the producer's `layout` buffer (4-byte aligned; section 2). |
@@ -401,7 +403,7 @@ Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py` (B
 - Covered today: the BF16 plain and GLU grouped GEMM forward kernels (sections 1-3); the input direction on the
   block-scaled GLU forward kernel and the BF16 and MXFP8 dGLU kernels, SM100 and the Rubin twins (section 4a);
   `N_CHUNK` on the SM100 block-scaled quant forward kernel with BF16 D (section 4b; not the Rubin quant kernel yet); and
-  the SM100 options through the GLU, dGLU and quant wrappers (section 4c). Other recipes are not wired up yet.
+  all of them through the GLU, dGLU and quant wrappers (section 4c). Other recipes are not wired up yet.
 
 ## Acknowledgements
 

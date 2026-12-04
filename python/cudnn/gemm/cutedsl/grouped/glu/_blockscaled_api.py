@@ -37,7 +37,7 @@ from ..canonical import (
 )
 from ..moe_utils import MoEWeightMode
 from ..moe_kernel_helpers import check_streaming_signal_workspace, streaming_signal_workspace_offsets
-from ..backend_utils import reject_streaming_options, streaming_kernel_options, streaming_needs_static_shapes
+from ..backend_utils import reject_rubin_streaming_options, streaming_kernel_options, streaming_needs_static_shapes
 from ..scheduler_counter import validate_scheduler_counter
 from cuda.bindings import driver as cuda
 import math
@@ -190,7 +190,8 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         :param b_major: Major dimension for B tensor, one of "k" or "n"
         :param use_dynamic_sched: Enable dynamic tile scheduling for load balancing
         :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry, compact_sfa_sf_warp:
-            the SM100 streaming input options (dense weights, ``use_dynamic_sched``); see
+            the streaming input options of the SM100 kernel and its SM107 (Rubin) twin (dense weights,
+            ``use_dynamic_sched``; compact SFA rows: MXFP8, and on SM107 also NVFP4); see
             docs/operations/moe/streaming_signal_contract.md (sections 4a and 4c). With ``streaming_signal_capacity``
             ``execute`` takes the caller-owned ``streaming_signal_workspace``.
         """
@@ -311,7 +312,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             compact_sfa_sf_warp=compact_sfa_sf_warp,
         )
         if self._is_rubin_kernel:
-            reject_streaming_options(self.streaming_options, "on Rubin (SM107)")
+            reject_rubin_streaming_options(self.streaming_options, "glu")
         self.streaming_workspace_bytes = (
             None
             if streaming_signal_capacity is None

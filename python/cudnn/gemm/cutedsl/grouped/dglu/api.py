@@ -1523,7 +1523,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     ``generate_d_col=False`` (block-scaled MXFP8 D) skips the column-quantized D: ``d_col_tensor`` and
     ``sfd_col_tensor`` are None and the other outputs are unchanged.
 
-    Streaming input (SM100, BF16 or MXFP8, dense weights, use_dynamic_sched=True; see
+    Streaming input (SM100 BF16 or block-scaled, SM107 block-scaled; dense weights, use_dynamic_sched=True; see
     docs/operations/moe/streaming_signal_contract.md, section 4c): ``streaming_signal_capacity``
     lets a concurrent backward dispatch release dY (``a_tensor``) and its scales one 256-row M
     tile at a time through ``signal[]`` in ``streaming_signal_workspace``, a caller-owned CUDA
@@ -1535,7 +1535,8 @@ def grouped_gemm_dglu_wrapper_sm100(
     ``deterministic=True`` with a ``dprob_tensor`` (dprob is accumulated atomically into the
     caller's zeroed buffer). ``launch_pdl_dependents_at_entry`` lets the GEMM's own dependent
     launch at entry. ``compact_sfa_sf_warp`` (MXFP8) takes ``sfa_tensor`` as compact E8M0
-    rows [M, K / 32]. The defaults leave the call and its compiled kernel unchanged.
+    rows [M, K / 32]. On SM107 the dGLU has no ``deterministic=True``: dprob is accumulated
+    atomically. The defaults leave the call and its compiled kernel unchanged.
     """
     check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
     streaming_options = streaming_kernel_options(

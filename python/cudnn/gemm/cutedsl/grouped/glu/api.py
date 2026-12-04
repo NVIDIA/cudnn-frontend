@@ -1383,7 +1383,7 @@ def grouped_gemm_glu_wrapper_sm100(
     for dense dynamic scheduling. Initialize it to zero on the execution stream
     before each call; use distinct counters for overlapping invocations and GEMMs.
 
-    Streaming input (SM100 block-scaled, dense weights, use_dynamic_sched=True; see
+    Streaming input (block-scaled on SM100 and SM107, dense weights, use_dynamic_sched=True; see
     docs/operations/moe/streaming_signal_contract.md, section 4c):
     streaming_signal_capacity lets a concurrent producer release A and SFA one 256-row
     M tile at a time through signal[] in streaming_signal_workspace, a caller-owned
@@ -1395,7 +1395,8 @@ def grouped_gemm_glu_wrapper_sm100(
     (no amax is allocated, so nothing is enqueued ahead of the GEMM);
     launch_pdl_dependents_at_entry lets the GEMM's own dependent launch at entry.
     compact_sfa_sf_warp takes sfa_tensor as compact E8M0 rows [M, K / 32] (MXFP8,
-    K % 512 == 0). The defaults leave the call and its compiled kernel unchanged.
+    K % 512 == 0; on SM107 also NVFP4 E4M3 rows [M, K / 16]). The defaults leave the
+    call and its compiled kernel unchanged.
     """
     check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
     validate_glu_layout(glu_layout)

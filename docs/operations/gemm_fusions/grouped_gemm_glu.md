@@ -827,7 +827,7 @@ work to write the zero. A standalone `counter.zero_()` still adds a launch.
 Detect support with
 `grouped_gemm_glu_wrapper_sm100.supports_external_scheduler_counter`.
 
-### Streaming input (SM100)
+### Streaming input (SM100 and SM107)
 
 The block-scaled wrapper can run as the consumer of a concurrent producer, for example an expert-parallel dispatch that
 writes A and SFA while the GEMM already runs. Keywords, appended at the end of the signature (defaults leave the call
@@ -844,9 +844,11 @@ and its compiled kernel unchanged):
 - `use_pdl=False`: launch the GEMM as the programmatic dependent of the kernel before it on the stream. No amax is
   allocated, so nothing is enqueued between that kernel and the GEMM.
 - `launch_pdl_dependents_at_entry=False`: let the GEMM's own dependent launch at its entry.
-- `compact_sfa_sf_warp=False`: take `sfa_tensor` as compact E8M0 rows `[M, K / 32]` (MXFP8, `K % 512 == 0`).
+- `compact_sfa_sf_warp=False`: take `sfa_tensor` as compact E8M0 rows `[M, K / 32]` (MXFP8, `K % 512 == 0`); on SM107
+  also compact E4M3 rows `[M, K / 16]` (NVFP4).
 
 They need dense weights and `use_dynamic_sched=True`, join the compile-cache and memo keys, and raise
-`NotImplementedError` on the BF16 backend, on Rubin (SM107) and with JAX arrays. The signal semantics, memory ordering
+`NotImplementedError` on the BF16 backend and with JAX arrays. On SM107 they run the Rubin GLU kernel, with the same
+keywords and workspace; it needs C (`generate_c=True`) and cluster (2, 1) with the 256-row 2-CTA tile. The signal semantics, memory ordering
 and liveness rules are in the [streaming signal contract](../moe/streaming_signal_contract.md) (sections 1, 2, 4a and
 4c). Tests: `test/python/gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal.py`.

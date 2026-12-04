@@ -313,3 +313,19 @@ def reject_streaming_options(options: dict, where: str) -> None:
     """``NotImplementedError`` when any streaming option is set on a path that does not take them (``where``)."""
     if options:
         raise NotImplementedError(f"{', '.join(sorted(options))}: the streaming options are not supported {where}")
+
+
+#: The streaming options each SM107 (Rubin) twin takes through its wrapper: the input signal on the block-scaled GLU and
+#: dGLU (the kernels check the rest: compact SFA rows are MXFP8 or NVFP4 on the GLU, MXFP8 on the dGLU; dense weights,
+#: cluster (2, 1) with the 2-CTA MMA).  The Rubin quant kernel takes none: no N_CHUNK output notify yet.
+RUBIN_STREAMING_OPTION_NAMES = {
+    "glu": ("streaming_signal_capacity", "device_layout", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp"),
+    "dglu": ("streaming_signal_capacity", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp"),
+    "quant": (),
+}
+
+
+def reject_rubin_streaming_options(options: dict, kind: str) -> None:
+    """``NotImplementedError`` naming each streaming option set in ``options`` that the SM107 (Rubin) twin of ``kind``
+    ("glu", "dglu" or "quant") does not take."""
+    reject_streaming_options({name: value for name, value in options.items() if name not in RUBIN_STREAMING_OPTION_NAMES[kind]}, "on Rubin (SM107)")
