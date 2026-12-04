@@ -64,22 +64,9 @@ from cudnn.sdpa.bwd.kernels.bprop_chain_common import (
     fold_quant_pair_host,
 )
 from cudnn.sdpa.bwd.kernels.bprop_thd_reduce import dkv_reduce_thd_origins_host
-from cudnn.sdpa.bwd.d128_contract import WORKSPACE_ALIGNMENT
-from cudnn.sdpa.bwd.kernels.sm120.prepared_host import _view
+from cudnn.sdpa.bwd.kernels.sm120.prepared_host import _scratch_aligned as _scratch, _view
 from cudnn.sdpa.bwd.kernels import thd_helpers as _thd_helpers
 from cudnn.sdpa.bwd.kernels.thd_helpers import thd_bwd_setup_host
-
-
-@cute.jit
-def _scratch(workspace: cute.Pointer, region: cutlass.Constexpr, dtype: cutlass.Constexpr):
-    """A region view at its offset from the caller's workspace rounded up to ``WORKSPACE_ALIGNMENT``.  The caller's buffer only
-    needs 16-B alignment; the THD regions hold TMA tensor maps (64-B alignment), and the advertised size carries the rounding
-    slack (``api_dsl_sm107.SdpaBwdDslSm107.scratch_workspace_bytes``)."""
-    offset, shape, strides = region
-    base = (workspace.toint() + cutlass.Int64(WORKSPACE_ALIGNMENT - 1)) & cutlass.Int64(-WORKSPACE_ALIGNMENT)
-    ptr = cute.make_ptr(dtype, base + cutlass.Int64(offset), cute.AddressSpace.gmem, assumed_align=16)
-    return _view(ptr, (shape, strides))
-
 
 _THREADS = 256
 _D = 256  # d_qk = d_v of both rows (the bodies hardcode the tile)
