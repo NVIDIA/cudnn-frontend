@@ -139,11 +139,13 @@ def complete(problem):
     return problem
 
 
-def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0, recipe="mxfp8"):
+def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0, recipe="mxfp8", require=True):
     """Expert-major rows padded to ROWS_ALIGNMENT (padding rows hold data too): A [rows, k], B [experts, n, k], alpha,
     prob [rows, 1, 1]; the scale bytes ``a_exp`` [rows, sf_cols(k)] and ``b_exp`` [experts, n, sf_cols(k)] (MXFP8: E8M0
-    exponents; NVFP4: E4M3 scales); the dGLU's C [rows, 2n] and beta [experts]."""
-    require_recipe(kind, recipe)
+    exponents; NVFP4: E4M3 scales); the dGLU's C [rows, 2n] and beta [experts].  ``require=False`` builds a recipe this
+    GPU's GEMM does not take with the streaming options (the rejection tests)."""
+    if require:
+        require_recipe(kind, recipe)
     n = n or N[kind]
     experts = len(tokens_per_expert)
     if kind == "dglu_bf16":

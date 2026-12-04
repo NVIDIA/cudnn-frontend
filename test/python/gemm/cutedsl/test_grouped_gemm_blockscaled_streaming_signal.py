@@ -341,8 +341,8 @@ def rejected(kind, compact, problem):
         one_cta = dict(mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1))
         if bs.is_rubin():
             # The Rubin GLU also takes NVFP4 and has no gate_then_up layout, but takes MXFP8 rows only with an FP8 D; the
-            # Rubin dGLU is MXFP8 only.
-            options = [one_cta] + ([dict(sf_vec_size=16)] if kind == "dglu" else [dict(d_dtype=torch.bfloat16)])
+            # Rubin dGLU is MXFP8 only (``test_input_signal_rejects_invalid`` adds an NVFP4 dGLU problem).
+            options = [one_cta] + ([] if kind == "dglu" else [dict(d_dtype=torch.bfloat16)])
         else:
             options = [one_cta] + ([dict(glu_layout="gate_then_up", d_dtype=torch.float8_e4m3fn)] if kind == "glu" else [])
         return [(dict(compact_sfa_sf_warp=True, **extra), ValueError, "compact_sfa_sf_warp") for extra in options]
@@ -380,6 +380,10 @@ def test_input_signal_rejects_invalid(kind, compact):
         problem = bs.make_problem("glu", [256, 0, 0, 0], k=384, recipe="nvfp4" if bs.is_rubin() else "mxfp8")
         with pytest.raises(Exception, match="K % 512"):
             bs.Gemm("glu", 4, compact_sfa_sf_warp=True).call(problem)
+    if kind == "dglu" and compact and bs.is_rubin():
+        problem = bs.make_problem("dglu", [256, 256, 0, 0], recipe="nvfp4", require=False)
+        with pytest.raises(ValueError, match="compact_sfa_sf_warp"):
+            bs.Gemm("dglu", 4, compact_sfa_sf_warp=True).call(problem)
 
 
 @pytest.mark.L0
