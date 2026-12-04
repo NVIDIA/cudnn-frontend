@@ -692,16 +692,18 @@ def test_every_advertised_decode_plan_builds(d, h_q, s_q):
 
 @pytest.mark.L0
 @pytest.mark.parametrize(
-    "dtype, sink_value",
-    [(torch.bfloat16, None), (torch.bfloat16, 2.0), (torch.float16, 2.0)],
-    ids=["bf16-no_sink", "bf16-sink", "fp16-sink"],
+    "dtype, sink_value, kv_dtype",
+    [(torch.bfloat16, None, None), (torch.bfloat16, 2.0, None), (torch.float16, 2.0, None), (torch.bfloat16, 2.0, torch.float8_e4m3fn)],
+    ids=["bf16-no_sink", "bf16-sink", "fp16-sink", "bf16-sink-e4m3_kv"],
 )
-def test_every_plan_matches_the_fused_rows(dtype, sink_value):
+def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
     """Every plan the note offers for dense-Q graphs and THD-Q graphs over paged K/V -- the fused fold and the split
     placement (KV_CHUNK_SPLIT: one absolute chunk per CTA, then the ordered fixup), packed or not, in any scheduler
     order -- stores the THD fused rows. Each decode form offers a split plan."""
     d = 128
-    reqs = _problem(dtype, d)
+    if kv_dtype is not None and d not in FP8_KV_DIMS:
+        pytest.skip("the class takes FP8 K/V on SM100 / SM103")
+    reqs = _problem(dtype, d, kv_dtype=kv_dtype)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     reference = _layout()(reqs, _full(reqs), d, dtype, sink=sink).launch()
     n = reqs[0][0].shape[0]
@@ -718,6 +720,32 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value):
                 split_labels.add(label)
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
     assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+def test_fp8_kv_raw_slots_under_warm_stress():
+    """FP8 K/V: the converter warps hand each raw slot back to the load warp's TMA right after widening it (AGENTS.md
+    Rule 11). A paged prefill that refills both slots many times per CTA stores the same O and Stats bytes across warm
+    launches and launches behind a shared-memory poison."""
+    import warm_stress
+
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d, kv_dtype=torch.float8_e4m3fn)
+    run = _dense(reqs, _full(reqs), d, dtype, page=64)
+    run.g.select_plan(0)
+    run.g.build_plans()
+    run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    # Causal prefill: query tile t of a request reads K/V tiles [0, t]; each read refills the K slot and the V slot once.
+    refills = sum(t + 1 for q, _, _ in reqs for t in range(-(-q.shape[0] // 128)))
+    case = warm_stress.StressCase(
+        name="BI FP8 K/V raw slots (paged prefill, page 64)",
+        launch=lambda: run.g.execute(run.vp, run.ws),
+        outputs={"o": run.out["o"], "stats": run.out["stats"]},
+        thread_blocks=torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count,
+        refills_per_launch=refills,
+    )
+    warm_stress.assert_warm_stress(case)
 
 
 @pytest.mark.L0
