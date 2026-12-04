@@ -144,7 +144,7 @@ always `None`; `c_tensor` is `None` unless `generate_c=True`.
 
 On SM90 GPUs `cudnn.ops.grouped_gemm_glu_forward` runs a Hopper kernel for the
 BF16 contract (WGMMA and TMA, accumulator in registers). `GroupedGemmGluSm100`
-and `grouped_gemm_glu_wrapper_sm100` require SM100+ and do not run on SM90. Each
+and `grouped_gemm_glu_wrapper_sm100` require an SM100-class GPU and do not run on SM90. Each
 argument the SM90 kernel does not implement raises `ValueError` naming the
 parameter:
 

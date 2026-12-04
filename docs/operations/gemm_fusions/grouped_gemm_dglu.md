@@ -232,7 +232,7 @@ assert out["activation_tensor"] is activation
 On SM90 GPUs `cudnn.ops.grouped_gemm_dglu_backward` runs a Hopper kernel for the
 BF16 contract (WGMMA and TMA, accumulator in registers, a C-load warp) with the
 same arguments and outputs. `GroupedGemmDgluSm100` and
-`grouped_gemm_dglu_wrapper_sm100` require SM100+ and do not run on SM90. Each
+`grouped_gemm_dglu_wrapper_sm100` require an SM100-class GPU and do not run on SM90. Each
 argument the SM90 kernel does not implement raises `ValueError` naming the
 parameter:
 
