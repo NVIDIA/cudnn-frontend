@@ -4,6 +4,41 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### Batch-invariant paged and ragged attention (2026-12-04)
+
+The [batch-invariant attention suite](../sdpa/batch_invariant/README.md) passed on SM100 (cc 10.0, 148 SMs, driver 590.47)
+with cuDNN backend 9.20.0, CuTe DSL 4.8.1 (cu13 flavor, CUDA 13.4 compiler), PyTorch 2.13.0+cu130 and TVM-FFI 0.1.16, and
+FlashInfer at 4240c662f91c for the parity cases. Under `-m "L0 or L1"` it ran 59 passed and 6 skipped; the six skips were the
+golden cases before their baseline was recorded. After recording, the strict golden check passed 6 of 6.
+
+- **Agreement and invariance:** decode, paged prefill and ragged prefill store the same output and LSE bytes for every token.
+  This holds for:
+  - D64, D128 and D256, page sizes 1, 16 and 128, NHD and HND;
+  - the causal class with and without a window, the non-causal class and multi-token decode;
+  - custom masks, the LSE (base 2 / e, NH / HN) and sink members;
+  - BF16, FP8 E4M3 / E5M2, token-head-scaled E4M3 / E5M2 and NVFP4 (linear and 4-token-swizzled V scales) KV.
+- **Batch changes:** a token keeps its bytes alone, reordered, duplicated, next to other requests, among 64 decode requests,
+  in a plan of unsplit units in a 16-byte workspace, in chunked prefill and in token-by-token decode.
+- **Replays:** six replays with fresh outputs under concurrent GPU work match.
+- **CUDA graphs:** CUDA-graph replays of `cuda_graph=True` decode and prefill plans match an eager plan of each replanned batch:
+  BF16, E4M3 decode, and masked prefill. The batches include null requests and slots without rows.
+- **Reference:** outputs match an fp64 reference within `max(2e-2, 2^-8 max|V|)` absolute and `2e-2` relative.
+- **FlashInfer parity:** outputs and LSE equal FlashInfer's `batch_invariant=True` wrappers byte for byte for BF16 D64 / D128 /
+  D256 (decode, paged and ragged prefill), sinks with a window, non-causal, custom masks, and E4M3, token-head E4M3 and
+  NVFP4 KV.
+- **Warm stress:** the row body (prefill, 32 K / V stage refills per launch) and the decode body (16 refills) ran 600 warm and
+  600 shared-memory-poisoned launches each with 0 wrong. The unsafe-ring control failed 200 of 200 launches on this GPU.
+  Both kernels are persistent (128 thread blocks, 0.86 per SM), below the control's three thread blocks per SM, so the
+  bound is weak for this geometry.
+- **Not run:** SM103 and SM107 hardware execution is unverified, and nothing ran under a sanitizer.
+
+```sh
+cd test/python
+PYTHONPATH=<flashinfer source> python -m pytest -n 12 -q -rs -m "L0 or L1" sdpa/batch_invariant/
+CUDNN_DETERMINISM_GOLDENS="$PWD/sdpa/batch_invariant/goldens" \
+    python -m pytest -n 6 -q -rs sdpa/batch_invariant/test_bi_attention_determinism.py -k golden
+```
+
 ### SM107 packed D192/V128 forward
 
 The dedicated D192 two-CTA body matches both existing O and Stats fixtures.
