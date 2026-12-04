@@ -38,6 +38,7 @@ this module, which registers the ops; ``torch`` is not imported before then).
 
 import logging
 import threading
+from collections import OrderedDict
 from enum import IntEnum
 from typing import Dict, Optional, Tuple
 
@@ -45,6 +46,8 @@ import torch
 
 import cudnn
 from cudnn.sdpa.varlen_metadata import prepare_varlen_metadata
+
+from . import seq_bucket
 
 __all__ = ["sdpa"]
 
@@ -60,11 +63,12 @@ _TORCH_DTYPE_TO_CUDNN = {
 # by a lock; built plans are immutable, so cached-graph EXECUTION stays
 # lock-free (each thread executes with its own handle).
 _tls = threading.local()
-_graph_cache: Dict[tuple, tuple] = {}
+_graph_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
 _graph_cache_lock = threading.Lock()
-# Bounded: one entry per distinct (shape, stride, flags) config. FIFO eviction
+# Bounded: one entry per distinct (shape, stride, flags) config. LRU eviction
 # keeps pathological shape-churn workloads from accumulating plans without
-# bound (each holds device workspace-size metadata and backend plans).
+# bound (each holds device workspace-size metadata and backend plans) and keeps
+# the hot buckets of a length-churning workload resident.
 _GRAPH_CACHE_MAX = 128
 
 
@@ -113,9 +117,13 @@ _unsupported: Dict[tuple, str] = {}
 
 
 def _cached_graph(key, build):
-    """Graph-cache lookup with serialized builds and bounded (FIFO) size."""
+    """Graph-cache lookup with serialized builds and bounded (LRU) size."""
     hit = _graph_cache.get(key)
     if hit is not None:
+        try:
+            _graph_cache.move_to_end(key)
+        except KeyError:  # evicted by a concurrent builder between get and touch; the plan we hold stays valid
+            pass
         return hit
     with _graph_cache_lock:
         hit = _graph_cache.get(key)  # racing builder may have won
@@ -130,7 +138,7 @@ def _cached_graph(key, build):
                     _unsupported.pop(next(iter(_unsupported)))
                 raise
             while len(_graph_cache) > _GRAPH_CACHE_MAX:
-                _graph_cache.pop(next(iter(_graph_cache)))
+                _graph_cache.popitem(last=False)
     return hit
 
 
@@ -648,7 +656,66 @@ def _sdpa_fwd_impl(
     return o, stats
 
 
-_lib.impl("sdpa_fwd", _sdpa_fwd_impl, "CUDA")
+def _sdpa_fwd_op(
+    q,
+    k,
+    v,
+    attn_scale,
+    is_causal=False,
+    causal_bottom_right=False,
+    window_left=-1,
+    window_right=-1,
+    sinks=None,
+    seq_len_q=None,
+    seq_len_kv=None,
+    cu_seqlens_q=None,
+    cu_seqlens_kv=None,
+    max_seqlen_q=0,
+    max_seqlen_kv=0,
+    return_lse=True,
+    block_table=None,
+    batch_invariant=False,
+):
+    """CUDA kernel of ``cudnn::sdpa_fwd``: the exact-shape impl, bucketed once the lengths churn (see ``seq_bucket``)."""
+    kwargs = dict(
+        is_causal=is_causal,
+        causal_bottom_right=causal_bottom_right,
+        window_left=window_left,
+        window_right=window_right,
+        sinks=sinks,
+        seq_len_q=seq_len_q,
+        seq_len_kv=seq_len_kv,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_kv=cu_seqlens_kv,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_kv=max_seqlen_kv,
+        return_lse=return_lse,
+        block_table=block_table,
+        batch_invariant=batch_invariant,
+    )
+    if cu_seqlens_q is None and block_table is None:
+        flags = (is_causal, causal_bottom_right, window_left, window_right, sinks is not None, seq_len_q is not None, return_lse)
+        sizes = seq_bucket.plan(q, k, v, flags, "fwd")
+        if sizes is not None:
+            try:
+                return _sdpa_fwd_bucketed(q, k, v, attn_scale, sizes, kwargs)
+            except cudnn.cudnnGraphNotSupportedError:
+                pass  # no plan serves the padded shape: run the exact one
+    return _sdpa_fwd_impl(q, k, v, attn_scale, **kwargs)
+
+
+def _sdpa_fwd_bucketed(q, k, v, attn_scale, sizes, kwargs):
+    b_q, b_kv = sizes
+    B, S_q, S_kv = q.shape[0], q.shape[2], k.shape[2]
+    kwargs = dict(kwargs)
+    if not (seq_bucket.is_exact(kwargs["is_causal"], kwargs["causal_bottom_right"], kwargs["window_right"]) or kwargs["seq_len_q"] is not None):
+        kwargs["seq_len_q"], kwargs["seq_len_kv"] = seq_bucket.length_operands(B, S_q, S_kv, q.device)
+    o, stats = _sdpa_fwd_impl(seq_bucket.pad_seq(q, b_q), seq_bucket.pad_seq(k, b_kv), seq_bucket.pad_seq(v, b_kv), attn_scale, **kwargs)
+    o = seq_bucket.unpad_seq(o, S_q, like=q, shape=(B, q.shape[1], S_q, v.shape[3]))
+    return o, (seq_bucket.unpad_seq(stats, S_q, like=stats) if kwargs["return_lse"] else stats)
+
+
+_lib.impl("sdpa_fwd", _sdpa_fwd_op, "CUDA")
 
 
 @torch.library.register_fake("cudnn::sdpa_fwd")
@@ -1149,7 +1216,64 @@ def _sdpa_bwd_impl(
     return dq, dk, dv
 
 
-_lib.impl("sdpa_bwd", _sdpa_bwd_impl, "CUDA")
+def _sdpa_bwd_op(
+    grad_out,
+    q,
+    k,
+    v,
+    o,
+    lse,
+    attn_scale,
+    is_causal=False,
+    causal_bottom_right=False,
+    window_left=-1,
+    window_right=-1,
+    sinks=None,
+    cu_seqlens_q=None,
+    cu_seqlens_kv=None,
+    max_seqlen_q=0,
+    max_seqlen_kv=0,
+    is_deterministic=False,
+):
+    """CUDA kernel of ``cudnn::sdpa_bwd``: bucketed (top-left causal only, no length operands exist) once lengths churn."""
+    kwargs = dict(
+        is_causal=is_causal,
+        causal_bottom_right=causal_bottom_right,
+        window_left=window_left,
+        window_right=window_right,
+        sinks=sinks,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_kv=cu_seqlens_kv,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_kv=max_seqlen_kv,
+        is_deterministic=is_deterministic,
+    )
+    if cu_seqlens_q is None and sinks is None and seq_bucket.is_exact(is_causal, causal_bottom_right, window_right):
+        sizes = seq_bucket.plan(q, k, v, (is_causal, window_left, is_deterministic), "bwd")
+        if sizes is not None:
+            try:
+                b_q, b_kv = sizes
+                dq, dk, dv = _sdpa_bwd_impl(
+                    seq_bucket.pad_seq(grad_out, b_q),
+                    seq_bucket.pad_seq(q, b_q),
+                    seq_bucket.pad_seq(k, b_kv),
+                    seq_bucket.pad_seq(v, b_kv),
+                    seq_bucket.pad_seq(o, b_q),
+                    seq_bucket.pad_seq(lse, b_q),
+                    attn_scale,
+                    **kwargs,
+                )
+                return (
+                    seq_bucket.unpad_seq(dq, q.shape[2], like=q, shape=q.shape),
+                    seq_bucket.unpad_seq(dk, k.shape[2], like=k, shape=k.shape),
+                    seq_bucket.unpad_seq(dv, v.shape[2], like=v, shape=v.shape),
+                )
+            except cudnn.cudnnGraphNotSupportedError:
+                pass
+    return _sdpa_bwd_impl(grad_out, q, k, v, o, lse, attn_scale, **kwargs)
+
+
+_lib.impl("sdpa_bwd", _sdpa_bwd_op, "CUDA")
 
 
 @torch.library.register_fake("cudnn::sdpa_bwd")
