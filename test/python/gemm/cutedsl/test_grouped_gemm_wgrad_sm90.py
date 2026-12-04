@@ -182,11 +182,13 @@ def test_sm90_wgrad_all_experts_empty(schedule, tokens):
         (dict(output_mode="discrete"), ValueError, "output_mode"),
         (dict(input_order="tensor_ragged"), ValueError, "input_order"),
         (dict(mma_tiler_mn=(256, 128)), ValueError, "mma_tiler_mn"),
-        (dict(mma_tiler_mn=(256, 256)), ValueError, "mma_tiler_mn"),
+        (dict(sf_vec_size=32), ValueError, "sf_vec_size"),
         (dict(cluster_shape_mn=(4, 4)), ValueError, "Unsupported BF16 grouped GEMM wgrad configuration"),
         (dict(sf_fp8_dtype_override="e5m3"), ValueError, "sf_fp8_dtype_override"),
         (dict(scheduler_counter_tensor="counter"), ValueError, "scheduler_counter_tensor"),
         (dict(descriptor_workspace="workspace"), ValueError, "descriptor_workspace"),
+        (dict(streaming_signal="signal", streaming_signal_rows=256), ValueError, "streaming_signal is not supported"),
+        (dict(streaming_signal_rows=256), ValueError, "streaming_signal_rows"),
         (dict(schedule="pingpong", mma_tiler_mn=(128, 256)), ValueError, "pingpong runs only"),
         (dict(schedule="pingpong", mma_tiler_mn=(128, 128)), ValueError, "pingpong runs only"),
         (dict(schedule="pingpong", mma_tiler_mn=(128, 160)), ValueError, "pingpong runs only"),
@@ -199,11 +201,13 @@ def test_sm90_wgrad_all_experts_empty(schedule, tokens):
         "discrete",
         "ragged",
         "tile-m-256",
-        "wide-tile",
+        "sf-vec-size",
         "cluster-16",
         "sf-fp8-override",
         "scheduler-counter",
         "descriptor-workspace",
+        "streaming-signal",
+        "streaming-signal-rows",
         "pingpong-128x256",
         "pingpong-128x128",
         "pingpong-128x160",
@@ -221,8 +225,21 @@ def test_sm90_wgrad_rejects_unsupported(overrides, error, match):
         overrides = dict(overrides, atomic_counter_claim=True, scheduler_counter_tensor=torch.zeros(1, dtype=torch.int32, device="cuda"))
     if overrides.get("descriptor_workspace") == "workspace":
         overrides = dict(overrides, descriptor_workspace=torch.empty(1024, dtype=torch.uint8, device="cuda"))
+    if overrides.get("streaming_signal") == "signal":
+        overrides = dict(overrides, streaming_signal=torch.full((2,), -1, dtype=torch.int32, device="cuda"))
     with pytest.raises(error, match=match):
         run_wrapper(problem, **overrides)
+
+
+def test_sm90_wgrad_sm100_default_tile_selects_the_sm90_tile():
+    # mma_tiler_mn=(256, 256), the default and an SM100 tile, runs the SM90 default tile: the bytes of mma_tiler_mn=None.
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 0, 512), m=256, n=384, a_major="m", b_major="n", initial_value=3.0)
+    expected = run_wrapper(problem, mma_tiler_mn=None).clone()
+    problem["output"].fill_(3.0)
+    actual = run_wrapper(problem, mma_tiler_mn=(256, 256))
+    torch.cuda.synchronize()
+    assert torch.equal(actual, expected)
+    assert_grouped_gemm_wgrad_close(actual, grouped_gemm_wgrad_bf16_reference(problem))
 
 
 def test_sm90_wgrad_rejects_scale_factors():
@@ -239,8 +256,9 @@ def test_sm90_wgrad_rejects_scale_factors():
         (dict(launch_pdl_dependents_at_entry=True), "launch_pdl_dependents_at_entry"),
         (dict(use_pdl=True, pdl_mode="trigger_then_wait_at_exit"), "pdl_mode"),
         (dict(atomic_counter_claim=True, sample_scheduler_counter="counter"), "sample_scheduler_counter"),
+        (dict(streaming_signal_rows=256), "streaming_signal_rows"),
     ],
-    ids=["use-pdl", "pdl-dependents-at-entry", "pdl-mode", "sample-scheduler-counter"],
+    ids=["use-pdl", "pdl-dependents-at-entry", "pdl-mode", "sample-scheduler-counter", "streaming-signal-rows"],
 )
 def test_sm90_wgrad_class_rejects_unsupported(overrides, match):
     # The private class behind grouped_gemm_wgrad_backward names each option the SM90 kernel does not implement.

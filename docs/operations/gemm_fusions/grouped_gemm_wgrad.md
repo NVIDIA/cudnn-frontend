@@ -6,6 +6,12 @@ to the BF16 kernel and preserves the legacy FP4/FP8 block-scaled backend.
 `cudnn.ops.grouped_gemm_wgrad_backward` runs on SM100-or-newer GPUs and, for a BF16
 subset, on SM90 (Hopper); see [Function API](#function-api) and [SM90 (Hopper)](#sm90-hopper).
 
+`cudnn.ops.grouped_gemm_wgrad_backward` is the public entry, used in the
+examples below. On an SM100-family GPU (tcgen05) it runs
+`grouped_gemm_wgrad_wrapper_sm100`, the existing SM100-only name with the same
+arguments and outputs; on SM90 it runs a BF16 Hopper kernel for CUDA torch tensors; other
+GPUs raise `RuntimeError`.
+
 The CuTe DSL dependencies both APIs need ship with the package:
 
 ```bash
@@ -135,7 +141,7 @@ workspace = torch.empty(
     dtype=torch.uint8,
     device=a_tensor.device,
 )
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=sfa_tensor,
@@ -159,7 +165,7 @@ Dense BF16 output:
 import cudnn
 import torch
 
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=None,
@@ -187,7 +193,7 @@ wgrad_ptrs = torch.tensor(
     device="cuda",
 )
 
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=None,
@@ -240,7 +246,7 @@ For a discrete class instance, replace `sample_wgrad` with
 #### Wrapper
 
 ```python
-result = cudnn.grouped_gemm_wgrad_wrapper_sm100(
+result = cudnn.ops.grouped_gemm_wgrad_backward(
     a_tensor=a_tensor,
     b_tensor=b_tensor,
     sfa_tensor=sfa_tensor,
@@ -283,7 +289,7 @@ op.execute(
 By default the SM100 wgrad kernels (BF16, and block-scaled on SM100 and SM107)
 launch a grid of every output tile and rebalance uneven expert token counts with
 cluster launch control (CLC). `atomic_counter_claim=True` (a keyword of
-`grouped_gemm_wgrad_wrapper_sm100` and of
+`cudnn.ops.grouped_gemm_wgrad_backward`, the wrapper and
 `GroupedGemmWgradSm100`) launches persistent clusters instead, which claim output
 tiles from a 4-byte int32 counter in the kernel workspace; a helper kernel resets
 it on the launch stream before every launch. Each output tile is still computed
@@ -360,6 +366,40 @@ producers: the producers of A and B, then the first launch
 the grid from the device; the kernel classes take `max_active_clusters` per
 launch.
 
+`MoEGroupedGemmWgradBF16Kernel` also takes `pdl_mode`. The default,
+`"wait_at_start"`, is the `use_pdl` wait above. `"trigger_then_wait_at_exit"`
+(with `use_pdl`, without `launch_pdl_dependents_at_entry`) lets the kernel's own
+dependent launch at entry and moves the wait to the kernel's end, so the GEMM
+runs beside the grid before it. That grid must write no input of the GEMM other
+than the rows a `streaming_signal` covers. The call must launch no helper kernel:
+Tensor2D input, dense output, and with `atomic_counter_claim` a caller's
+`scheduler_counter`; otherwise the kernel raises `ValueError`. With a caller's
+`scheduler_counter`, Tensor2D input and dense output, the BF16 call launches no
+helper kernel in any mode.
+
+### Streaming readiness signal (BF16)
+
+`streaming_signal_rows=R` (a keyword of `cudnn.ops.grouped_gemm_wgrad_backward`,
+the wrapper, `GroupedGemmWgradSm100` and the BF16 kernel; 0 by default, which generates the
+same code as without it; else a multiple of the K tile, 64 rows for 16-bit
+inputs) makes the BF16 kernel wait for a producer of the token
+rows, such as an expert-parallel dispatch, instead of for the producer's grid to
+end. The call then takes `streaming_signal`, a contiguous int32 vector of at
+least `ceil(tokens_sum / R)` entries:
+
+- Entry `i` covers token rows `[i * R, (i + 1) * R)` of A and B. The producer
+  writes those rows, then stores a value `>= 0` with a gpu-scope release. The
+  caller resets every entry to -1 before the producer starts.
+- Before its first load of a tile, the TMA warp acquires every entry covering
+  the tile's expert rows, so a tile starts once its expert's rows are in memory.
+- The producer must be able to run while the GEMM waits: give the GEMM fewer
+  clusters than the device holds (`atomic_counter_claim`), or launch it as the
+  producer's programmatic dependent with `pdl_mode="trigger_then_wait_at_exit"`.
+- The wait does not change the result: the output is the same bytes as without
+  the signal. It is available on the SM100-class BF16 kernel (SM100, SM103,
+  SM107) only; `cudnn.gemm.cutedsl.grouped.BF16_WGRAD_STREAMING_SIGNAL` reports
+  it. The block-scaled backend raises `ValueError`.
+
 The BF16 kernel uses dynamic persistent scheduling. The token dimension is
 compiled dynamically, and the wrapper cache abstracts the token-sized axes of A
 and B while retaining static dimensions, layouts, dtypes, output descriptors,
@@ -372,13 +412,15 @@ wrapper calls may overlap on different streams.
 
 `cudnn.ops.grouped_gemm_wgrad_backward` takes the arguments of
 `grouped_gemm_wgrad_wrapper_sm100`, in the same order and with the same defaults, and
-returns the same `TupleDict`. It runs on the GPU that holds `a_tensor` and accepts CUDA
-torch tensors only (other inputs raise `ValueError`):
+returns the same `TupleDict`. A call on torch tensors runs on the GPU that holds
+`a_tensor` and restores the caller's current device; a JAX array is checked on its own
+GPU (the current GPU when traced):
 
 - On SM100-or-newer GPUs it calls `grouped_gemm_wgrad_wrapper_sm100`, so the outputs
   are the wrapper's bytes for the same call.
-- On SM90 GPUs it runs the Hopper BF16 kernel; see [SM90 (Hopper)](#sm90-hopper).
-- Any other GPU raises `RuntimeError`.
+- On SM90 GPUs it runs the Hopper BF16 kernel on CUDA torch tensors; see
+  [SM90 (Hopper)](#sm90-hopper).
+- Any other GPU, and JAX arrays on SM90, raise `RuntimeError`.
 
 ```python
 import cudnn
@@ -405,7 +447,8 @@ cluster launch control. It covers the BF16 contract above with these limits; eac
 unsupported argument raises `ValueError` naming the parameter:
 
 - BF16 `a_tensor` / `b_tensor` only: `sfa_tensor`, `sfb_tensor`, `global_scale_a`,
-  `global_scale_b` and `sf_fp8_dtype_override` are not supported.
+  `global_scale_b`, `sf_fp8_dtype_override` and an `sf_vec_size` other than 16 are not
+  supported.
 - Dense `wgrad_tensor` output only (BF16, FP16 or FP32): `output_mode="discrete"` and
   `wgrad_ptrs` are not supported.
 - `input_order="tensor2d"` only; `"tensor_ragged"` is not supported.
@@ -413,13 +456,15 @@ unsupported argument raises `ValueError` naming the parameter:
 - `descriptor_workspace` and `scheduler_counter_tensor` are not supported. The kernel
   always claims tiles from its own per-call counter, so `atomic_counter_claim` is
   accepted with either value.
+- `streaming_signal` and `streaming_signal_rows` are not supported: the SM90 kernel
+  has no readiness wait.
 - `offsets_tensor` may be int32 or int64; int64 values must fit in int32.
 - The SM90 kernel picks its warp-group schedule from the problem shape, and
-  `mma_tiler_mn=None` (the default) takes that schedule's tile: `(128, 192)`
-  for output `N >= 2048`, else `(128, 256)`. SM100 uses `(256, 256)`. The
+  `mma_tiler_mn=None` or `(256, 256)` (the default, an SM100 tile) takes that
+  schedule's tile: `(128, 192)` for output `N >= 2048`, else `(128, 256)`. The
   `N >= 2048` schedule runs only on a `(128, 192)` tile with a `(2, 1)` cluster
   (given or defaulted); any other tile or cluster runs the default schedule.
-  An explicit SM90 tile has M in `{64, 128}` (256-row 2-CTA and wide tiles are not
+  Any other SM90 tile has M in `{64, 128}` (other 256-row 2-CTA and wide tiles are not
   supported) and N a multiple of 32 up to 256.
   `cluster_shape_mn=None` selects `(2, 1)`; an
   explicit cluster has power-of-two sides and at most 8 CTAs.
