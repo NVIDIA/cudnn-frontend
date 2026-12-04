@@ -6,6 +6,7 @@
 #include "variant_pack.h"
 #include "sdpa_mxfp8_binding.h"
 #include "cudnn_frontend.h"
+#include "sdpa_memset_d32.h"
 #include <memory>
 
 #include <algorithm>
@@ -25,16 +26,6 @@ namespace {
 // TemplateParams.causal_claim): one Int32 at the caller's workspace base, zeroed on the launch stream before every
 // launch. The bytes the plan reserves for it (api_dsl scratch_workspace_bytes, config_sm90.D128_CLAIM_WORKSPACE_BYTES).
 constexpr int64_t kClaimWorkspaceBytes = 128;
-// cuMemsetD32Async, resolved once through the runtime as cudnn_frontend_shim.h resolves its driver entry points, so
-// the binder never links libcuda and never calls back into Python for the reset (an earlier counter did: cuda-python's
-// memset through cudnn.frost.buffers cost most of its 12.4 us per call). Null when the entry point is unavailable.
-using PfnMemsetD32Async = CUresult (*)(CUdeviceptr, unsigned int, size_t, CUstream);
-PfnMemsetD32Async
-memset_d32_async() {
-    static const auto fn =
-        reinterpret_cast<PfnMemsetD32Async>(cudnn_frontend::detail::get_driver_entry_point("cuMemsetD32Async"));
-    return fn;
-}
 [[noreturn]] void
 invalid(const std::string &message) {
     throw py::value_error(("cudnn.sdpa: " + message).c_str());
@@ -317,11 +308,15 @@ class SdpaDenseBinder {
         // A persistent SM90 D128 causal plan claims its work items from an Int32 counter: word 0 of the caller's
         // workspace, bound as the meta pointer and zeroed on the launch stream before every launch.
         claim_counter_ = py::hasattr(spec, "claim_counter") && flag("claim_counter");
-        // The batch-invariant D256 prefill's per-SM merged-O scratch: the whole caller workspace, bound in
-        // o_partial_ptr.
-        bi_om_bytes_ = py::hasattr(spec, "bi_om_bytes") ? integer("bi_om_bytes") : 0;
+        // The batch-invariant D256 prefill's merged-O scratch: the whole caller workspace, bound in o_partial_ptr. Its
+        // leading bi_om_lock_words Int32 slot locks are zeroed on the launch stream before every launch.
+        bi_om_bytes_      = py::hasattr(spec, "bi_om_bytes") ? integer("bi_om_bytes") : 0;
+        bi_om_lock_words_ = py::hasattr(spec, "bi_om_lock_words") ? integer("bi_om_lock_words") : 0;
         if (bi_om_bytes_ < 0 || bi_om_bytes_ % 16 || (bi_om_bytes_ && (split_ != 1 || quantized_ || claim_counter_)))
             invalid("a merged-O scratch needs an unsplit half plan without a claim counter");
+        if (bi_om_bytes_ ? (bi_om_lock_words_ <= 0 || multiply(bi_om_lock_words_, 4) >= bi_om_bytes_)
+                         : bi_om_lock_words_ != 0)
+            invalid("a merged-O scratch needs its slot locks inside it");
         if (claim_counter_ && (split_ != 1 || quantized_ || paged_ || ragged_ || seq_kv_ || has_gate_ || block_output_))
             invalid("a work-item claim counter needs a dense unsplit half plan without KV lengths, paging or a gate");
         auto order = py::cast<std::vector<std::string>>(spec.attr("order"));
@@ -638,7 +633,8 @@ class SdpaDenseBinder {
             frame = py::tuple(args);
         }
         if (bound.identity) fill_word_(bound.identity, 1, 0x3f800000, py::int_(stream));
-        if (claim_counter_) reset_claim_counter(workspace, stream);
+        if (claim_counter_) reset_words(workspace, 1, stream, "the work-item claim counter");
+        if (bi_om_bytes_) reset_words(workspace, bi_om_lock_words_, stream, "the merged-O scratch's slot locks");
         auto result = py::steal<py::object>(PyObject_CallObject(fn_.ptr(), frame.ptr()));
         if (!result) throw py::python_error();
         if (split_ > 1 && !fused_split_) {
@@ -700,17 +696,18 @@ class SdpaDenseBinder {
 
    private:
     void
-    reset_claim_counter(int64_t workspace, const py::object &stream) const {
-        // The claim counter starts at zero for this launch, on its stream; under capture this is a memset node, so
-        // every replay zeroes it again. Never left to the kernel: the caller's workspace is uninitialized at first use
-        // and other plans write it between launches.
+    reset_words(int64_t workspace, int64_t words, const py::object &stream, const std::string &what) const {
+        // The words start at zero for this launch, on its stream. Never left to the kernel: the caller's workspace is
+        // uninitialized at first use and other plans write it between launches.
         const auto fn = memset_d32_async();
-        if (!fn) invalid("the work-item claim counter's reset needs the CUDA driver entry point cuMemsetD32Async");
+        if (!fn) invalid("resetting " + what + " needs the CUDA driver entry point cuMemsetD32Async");
         const int64_t handle = stream.is_none() ? 0 : py::cast<int64_t>(py::int_(stream));
-        const auto status =
-            fn(static_cast<CUdeviceptr>(workspace), 0u, 1, reinterpret_cast<CUstream>(static_cast<intptr_t>(handle)));
+        const auto status    = fn(static_cast<CUdeviceptr>(workspace),
+                               0u,
+                               static_cast<size_t>(words),
+                               reinterpret_cast<CUstream>(static_cast<intptr_t>(handle)));
         if (status != CUDA_SUCCESS)
-            invalid("cuMemsetD32Async failed resetting the work-item claim counter (CUresult " +
+            invalid("cuMemsetD32Async failed resetting " + what + " (CUresult " +
                     std::to_string(static_cast<int>(status)) + ")");
     }
     size_t
@@ -1009,8 +1006,9 @@ class SdpaDenseBinder {
     py::object fn_, owner_, dense_layout_, pool_layout_, table_layout_, lse_layout_;
     py::object combine_fn_, combine_owner_, fill_word_;
     bool quantized_ = false, has_amax_ = false, pv_bf16_ = false, claim_counter_ = false;
-    int64_t bi_om_bytes_  = 0;
-    int64_t quant_offset_ = 0;
+    int64_t bi_om_bytes_      = 0;
+    int64_t bi_om_lock_words_ = 0;
+    int64_t quant_offset_     = 0;
     bool block_output_ = false, block_has_scale_ = false;
     bool has_gate_       = false;
     int gate_code_       = kDLBfloat;
@@ -1066,6 +1064,8 @@ init_sdpa_dense_binding(py::module_ &m) {
         .def_prop_ro_static("supports_claim_counter", [](py::object) { return true; })
         // The batch-invariant D256 prefill's merged-O scratch (bi_om_bytes spec attribute) in o_partial_ptr.
         .def_prop_ro_static("supports_bi_om_scratch", [](py::object) { return true; })
+        // ... and the reset of its leading slot locks (bi_om_lock_words) before every launch.
+        .def_prop_ro_static("supports_bi_om_locks", [](py::object) { return true; })
         .def_prop_ro("ordered_workspace_bytes", &SdpaDenseBinder::ordered_workspace_bytes)
         .def("bind", &SdpaDenseBinder::bind, py::arg("pack"), py::arg("indices"), py::arg("stream"))
         .def("bind_split",

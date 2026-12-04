@@ -6,6 +6,7 @@
 // native pack's observed storage/device and effective geometry are kept separate.
 #include "variant_pack.h"
 #include "sdpa_mxfp8_binding.h"
+#include "sdpa_memset_d32.h"
 #include <memory>
 
 #include <algorithm>
@@ -409,12 +410,19 @@ class SdpaThdBinder {
             }
         }
         if (order.size() != template_.size()) invalid("native THD host argument template has the wrong size");
-        // The batch-invariant D256 prefill's per-SM merged-O scratch, at this workspace offset, bound in o_partial_ptr.
-        bi_om_offset_ = py::hasattr(spec, "bi_om_offset") ? integer(spec, "bi_om_offset") : -1;
+        // The batch-invariant D256 prefill's merged-O scratch, at this workspace offset, bound in o_partial_ptr. Its
+        // leading bi_om_lock_words Int32 slot locks are zeroed on the launch stream before every launch.
+        bi_om_offset_     = py::hasattr(spec, "bi_om_offset") ? integer(spec, "bi_om_offset") : -1;
+        bi_om_lock_words_ = py::hasattr(spec, "bi_om_lock_words") ? integer(spec, "bi_om_lock_words") : 0;
         if (bi_om_offset_ >= 0 &&
             (splits_ > 1 || bi_om_offset_ % 16 || bi_om_offset_ < add(off_o_desc_, multiply(add(b_, 3), 128)) ||
              (scratch_bytes_ >= 0 && bi_om_offset_ >= scratch_bytes_)))
             invalid("a merged-O scratch needs an unsplit plan and a region after the THD metadata");
+        if (bi_om_offset_ >= 0
+                ? (bi_om_lock_words_ <= 0 ||
+                   (scratch_bytes_ >= 0 && add(bi_om_offset_, multiply(bi_om_lock_words_, 4)) >= scratch_bytes_))
+                : bi_om_lock_words_ != 0)
+            invalid("a merged-O scratch needs its slot locks inside it");
         for (size_t slot = 0; slot < NumHostSlots; ++slot) {
             if (slot == OriginPtrs && !has_origins_) continue;
             if (slot == OriginCaps) {
@@ -487,6 +495,8 @@ class SdpaThdBinder {
          py::object stream,
          py::object scale,
          int64_t gate_index) const {
+        if (bi_om_offset_ >= 0)
+            invalid("a plan with a merged-O scratch binds through execute (its slot locks are reset there)");
         return bind_launch(pack, indices, workspace, std::move(stream), std::move(scale), gate_index).frame;
     }
 
@@ -755,6 +765,7 @@ class SdpaThdBinder {
             if (quantized_) zero_word_(bound.amax, 4, py::int_(stream));
             return false;
         }
+        if (bi_om_offset_ >= 0) reset_bi_om_locks(add(workspace, bi_om_offset_), stream);
         // Retain the official Python tvm-ffi entry: it owns error conversion and
         // the stable tuple/stream ABI. No private TVM object layouts or new build
         // dependency. Observation and validation stay entirely native above.
@@ -766,6 +777,23 @@ class SdpaThdBinder {
     int64_t
     ordered_workspace_bytes() const {
         return scratch_bytes_;
+    }
+
+    void
+    reset_bi_om_locks(int64_t locks, const py::object &stream) const {
+        // Every slot starts free for this launch, on its stream. Never left to the kernel: the caller's workspace is
+        // uninitialized at first use and other plans write it between launches.
+        const auto fn = memset_d32_async();
+        if (!fn)
+            invalid("resetting the merged-O scratch's slot locks needs the CUDA driver entry point cuMemsetD32Async");
+        const int64_t handle = stream.is_none() ? 0 : py::cast<int64_t>(py::int_(stream));
+        const auto status    = fn(static_cast<CUdeviceptr>(locks),
+                               0u,
+                               static_cast<size_t>(bi_om_lock_words_),
+                               reinterpret_cast<CUstream>(static_cast<intptr_t>(handle)));
+        if (status != CUDA_SUCCESS)
+            invalid("cuMemsetD32Async failed resetting the merged-O scratch's slot locks (CUresult " +
+                    std::to_string(static_cast<int>(status)) + ")");
     }
 
     py::object
@@ -1087,7 +1115,8 @@ class SdpaThdBinder {
     int64_t quant_offset_  = 0;
     bool quantized_ = false, has_amax_ = false;
     int64_t b_, qh_, kh_, device_, lens_form_, off_o_desc_, total_q_, total_kv_, lse_head_stride_;
-    int64_t bi_om_offset_ = -1;
+    int64_t bi_om_offset_     = -1;
+    int64_t bi_om_lock_words_ = 0;
     int64_t cga_tile_m_, units_, page_size_, workspace_alignment_;
     int64_t wave_envelope_ = 0, resident_units_ = 0, initial_wave_limit_ = 0;
     int64_t unit_rows_, unit_heads_;
@@ -1120,6 +1149,8 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_physical_origins", [](py::object) { return true; })
         // The batch-invariant D256 prefill's merged-O scratch (bi_om_offset spec attribute) in o_partial_ptr.
         .def_prop_ro_static("supports_bi_om_scratch", [](py::object) { return true; })
+        // ... and the reset of its leading slot locks (bi_om_lock_words) before every launch.
+        .def_prop_ro_static("supports_bi_om_locks", [](py::object) { return true; })
         .def_prop_ro_static("supports_physical_origin_caps", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_fp8_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_fp8_origin_maps", [](py::object) { return true; })

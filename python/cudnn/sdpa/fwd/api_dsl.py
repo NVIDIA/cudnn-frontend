@@ -5602,11 +5602,22 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
         return None, base + self._bi_om_bytes()
 
-    def _bi_om_bytes(self) -> int:
-        """The batch-invariant D256 prefill's per-SM merged-O scratch: one TILE_M x D fp32 slot per SM; 0 elsewhere."""
+    def _bi_om_slots(self) -> int:
         selected = getattr(self, "_selected_kernel", None)
-        slots = int(getattr(selected, "om_slots", 0)) if self.batch_invariant else 0
-        return ws_align(slots * 128 * self.head_dim_v * 4)
+        return int(getattr(selected, "om_slots", 0)) if self.batch_invariant else 0
+
+    def _bi_om_lock_words(self) -> int:
+        """The leading lock words of the batch-invariant merged-O scratch, which the binder zeroes before each launch."""
+        from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.config import bi_lock_words
+
+        slots = self._bi_om_slots()
+        return bi_lock_words(slots) if slots else 0
+
+    def _bi_om_bytes(self) -> int:
+        """The batch-invariant D256 prefill's merged-O scratch: the slot locks, then one TILE_M x D fp32 slot per slot a
+        CTA can claim (one per SM: one CTA per SM is resident); 0 elsewhere."""
+        slots = self._bi_om_slots()
+        return ws_align(4 * self._bi_om_lock_words() + slots * 128 * self.head_dim_v * 4)
 
     def _thd_plan(self):
         """The THD launch's per-plan constants — the operands' declared strides
@@ -5705,6 +5716,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             scratch_bytes=self.scratch_workspace_bytes(),
             split_workspace=self._thd_workspace_layout()[0],
             bi_om_offset=self._thd_workspace_layout()[1] - self._bi_om_bytes() if self._bi_om_bytes() else -1,
+            bi_om_lock_words=self._bi_om_lock_words(),
             total_q=None if self.max_total_seq_len_q is None else max(int(self.max_total_seq_len_q), 0),
             total_kv=None if self.max_total_seq_len_kv is None else max(int(self.max_total_seq_len_kv), 0),
         )

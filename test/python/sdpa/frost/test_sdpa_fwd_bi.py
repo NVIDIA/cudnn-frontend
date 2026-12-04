@@ -126,6 +126,7 @@ class _Run:
             self.ws = torch.empty(max(self.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
         self.out["o"].fill_(float("nan"))
         self.out["stats"].fill_(float("nan"))
+        # 255 everywhere: also the D256 merged-O scratch's slot locks, which the binder must reset before the launch.
         self.ws.fill_(255)
         self.g.execute(self.vp, self.ws)
         torch.cuda.synchronize()
