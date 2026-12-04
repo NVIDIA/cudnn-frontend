@@ -19,11 +19,14 @@ one case per behaviour; the remaining shapes, routings and cluster shapes are L1
 caller-owned workspace and of the option combinations they reject are at the end.
 """
 
+import os
+
 import pytest
 import torch
 
 from gemm.cutedsl import _streaming_signal_blockscaled as bs
 from gemm.cutedsl._streaming_signal_blockscaled import require_sm10x  # noqa: F401  (autouse fixture)
+from gemm.cutedsl.test_grouped_gemm_streaming_signal import skip_unless_sm10x
 
 # ---- N_CHUNK output notify (FC2) ----
 
@@ -737,12 +740,32 @@ def test_block_scaled_glu_on_the_current_gpu_is_detected(operand_gpu_not_current
         assert [rubin_kernel(kernel) for kernel in gpus.kernels] == [False]
 
 
+def skip_unless_gpu_1_compiles():
+    """Skip unless GPU 1 is SM10x and CuTe DSL compiles for it with GPU 0 current: GPUs 0 and 1 have the same compute
+    capability, or CUTE_DSL_ARCH names GPU 1's architecture.  CuTe DSL's default compile target and its occupancy query
+    follow the process's default target, not the operands' GPU, so on a host with GPUs of different architectures the
+    call fails with CUDA_ERROR_NO_BINARY_FOR_GPU unless CUTE_DSL_ARCH is set."""
+    skip_unless_sm10x(1)
+    major, minor = torch.cuda.get_device_capability(1)
+    target = f"sm_{major}{minor}a"
+    arch = os.environ.get("CUTE_DSL_ARCH")
+    if arch is None and torch.cuda.get_device_capability(0) != (major, minor):
+        pytest.skip(f"GPUs 0 and 1 have different architectures: set CUTE_DSL_ARCH={target} (GPU 1's) to run")
+    if arch is not None and arch != target:
+        pytest.skip(f"CUTE_DSL_ARCH={arch} is not GPU 1's architecture: set CUTE_DSL_ARCH={target} to run")
+
+
 @pytest.mark.L1
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
 @pytest.mark.parametrize("kind", ["glu", "dglu"])
+# The module's autouse check reads the current GPU (GPU 0); this test launches on GPU 1 and checks that GPU itself.
+@pytest.mark.parametrize("require_sm10x", [pytest.param(None, id="gpu1")])
 def test_block_scaled_glu_on_another_gpu(kind):
     """Operands on GPU 1 while GPU 0 is current give the bytes of the same call with GPU 1 current, on GPU 1, and GPU 0
-    stays current."""
+    stays current.  Runs with two or more GPUs when GPU 1 is SM10x and either GPUs 0 and 1 have the same compute
+    capability or CUTE_DSL_ARCH names GPU 1's architecture (e.g. CUTE_DSL_ARCH=sm_100a); otherwise it skips (see
+    skip_unless_gpu_1_compiles)."""
+    skip_unless_gpu_1_compiles()
     with torch.cuda.device(1):
         problem, compact = operand_gpu_case(kind, tuple(torch.cuda.get_device_capability()))
         wrapper, kwargs = operand_gpu_call(kind, problem, compact)

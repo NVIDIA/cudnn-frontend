@@ -49,6 +49,14 @@ limits, and linear offset on both Blackwell and Rubin. The corresponding
 configuration, with the parameter values included in the backward compiled-kernel
 cache key.
 
+With Torch tensors, the kernel is selected, compiled and launched for the GPU
+that holds the operands, even when another GPU is current, and the caller's
+current device is restored on return. On a host with GPUs of different
+architectures, CuTe DSL's default compile target and its occupancy query follow
+the process's default target, not the operands' GPU, and the call can fail
+with `CUDA_ERROR_NO_BINARY_FOR_GPU`. In that case set `CUTE_DSL_ARCH` to the
+operands' architecture (for example `CUTE_DSL_ARCH=sm_100a`) in that process.
+
 ## BF16 contract
 
 Pass `sfa_tensor=None`, `sfb_tensor=None` (or `sfb_ptrs=None`), and
