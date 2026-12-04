@@ -3285,8 +3285,8 @@ def compile(  # noqa: A001
     _cache_key = _template_key(globals(), locals(), "compile")
     if ragged_i64 and not RAGGED_Q:
         raise ValueError("ragged_i64 is a RAGGED_Q specialization")
-    if MIXED_FP8_KV and (d_qk, d_v) != (128, 128):
-        raise ValueError("independent FP8 KV storage requires exact D128 head dimensions")
+    if MIXED_FP8_KV and (d_qk, d_v) not in (((128, 128), (64, 64)) if BI else ((128, 128),)):
+        raise ValueError("independent FP8 KV storage requires exact D128 head dimensions (D64 or D128 in the batch-invariant class)")
     if not (0 < d_qk <= CFG.TILE_K and 0 < d_v <= CFG.TILE_O):
         raise ValueError(f"d128 envelope: need 0 < d_qk <= {CFG.TILE_K} and 0 < d_v <= {CFG.TILE_O}; got ({d_qk}, {d_v})")
     if (d_qk * CFG.BPE) % 16 != 0 or (d_v * CFG.BPE_O) % 16 != 0:

@@ -31,6 +31,8 @@ BI, THD_Q, EXTRA_DIMS, THD_SPLIT = _CLASSES.get(_SM, (None, False, (), False))
 THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if THD_SPLIT else set()
 # Head dims whose paged decode is also checked across every plan and batch composition (the swap-AB placement's own width).
 DECODE_PLAN_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
+# Head dims whose class takes FP8 K/V (widened exactly into the half KV ring; the caller folds the scales).
+FP8_KV_DIMS = {100: (64, 128), 103: (64, 128)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
 # D256 folds 2048-key chunks: its requests cross them (and the merged-O scratch's merges).
@@ -41,8 +43,16 @@ def _lengths_for(d):
     return LENGTHS_D256 if d == 256 else LENGTHS
 
 
+_CUDNN_DTYPES = {
+    torch.bfloat16: cudnn.data_type.BFLOAT16,
+    torch.float16: cudnn.data_type.HALF,
+    torch.float8_e4m3fn: cudnn.data_type.FP8_E4M3,
+    torch.float8_e5m2: cudnn.data_type.FP8_E5M2,
+}
+
+
 def _io(dtype):
-    return cudnn.data_type.BFLOAT16 if dtype == torch.bfloat16 else cudnn.data_type.HALF
+    return _CUDNN_DTYPES[dtype]
 
 
 def _dims(d):
@@ -50,13 +60,15 @@ def _dims(d):
     return (d, d) if isinstance(d, int) else d
 
 
-def _problem(dtype, d, lengths=LENGTHS, seed=1234):
+def _problem(dtype, d, lengths=LENGTHS, seed=1234, kv_dtype=None):
+    """Per request (Q, K, V); K and V are stored as ``kv_dtype`` (default: ``dtype``)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
     dq, dv = _dims(d)
+    kv_dtype = kv_dtype or dtype
     reqs = []
     for n in lengths:
-        q, k, v = (torch.randn(n, h, w, generator=gen, device="cuda", dtype=torch.float32).to(dtype) for h, w in ((H_Q, dq), (H_KV, dq), (H_KV, dv)))
-        reqs.append((q, k, v))
+        q, k, v = (torch.randn(n, h, w, generator=gen, device="cuda", dtype=torch.float32) for h, w in ((H_Q, dq), (H_KV, dq), (H_KV, dv)))
+        reqs.append((q.to(dtype), k.to(kv_dtype), v.to(kv_dtype)))
     return reqs
 
 
@@ -174,7 +186,7 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
         for idx, name, w in ((1, "k", dq), (2, "v", dv)):
             starts_kv = _starts(kv_lens, gaps[idx])
             store = _store([reqs[r][idx][:n] for r, _, n in segments], starts_kv, gaps[idx])
-            node = g.tensor(dim=[b, H_KV, s_kv, w], stride=[s_kv * H_KV * w, w, H_KV * w, 1], data_type=_io(dtype))
+            node = g.tensor(dim=[b, H_KV, s_kv, w], stride=[s_kv * H_KV * w, w, H_KV * w, 1], data_type=_io(store.dtype))
             _ragged(g, node, H_KV * w, starts_kv, vp)
             vp[node] = store
             kv[name] = node
@@ -206,7 +218,7 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
     max_pages = max(-(-kv // page) for _, _, kv in segments)
     count = sum(-(-kv // page) for _, _, kv in segments) + 3
     order = torch.randperm(count, generator=gen).tolist()
-    pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=dtype, device="cuda") for w in _dims(d)]
+    pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda") for w, idx in zip(_dims(d), (1, 2))]
     table = torch.full((len(segments), 1, max_pages, 1), count - 1, dtype=torch.int32)
     used = 0
     for i, (r, _, kv) in enumerate(segments):
@@ -247,7 +259,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
     if page is None:
         kv = {}
         for idx, name, w in ((1, "k", dq), (2, "v", dv)):
-            store = torch.full((b, H_KV, s_kv, w), float("nan"), dtype=dtype, device="cuda")
+            store = torch.full((b, H_KV, s_kv, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda")
             for i, (r, _, n) in enumerate(segments):
                 store[i, :, :n] = reqs[r][idx][:n].transpose(0, 1)
             kv[name] = g.tensor_like(store)
@@ -311,8 +323,8 @@ def _layout():
     return _thd if THD_Q else _dense
 
 
-def _check_phases(dtype, d, sink_value=None, window=None):
-    reqs = _problem(dtype, d, lengths=_lengths_for(d))
+def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
+    reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     kw = dict(sink=sink, window=window)
     reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
@@ -352,6 +364,25 @@ def _check_phases(dtype, d, sink_value=None, window=None):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_phases_agree_d128(dtype):
     _check_phases(dtype, 128)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("d", [128, 64])
+def test_phases_agree_fp8_kv(d, dtype, kv_dtype):
+    if d not in FP8_KV_DIMS:
+        pytest.skip(f"head dim {d} takes no FP8 K/V on this arch")
+    _check_phases(dtype, d, kv_dtype=kv_dtype)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"])
+@pytest.mark.parametrize("d", [64, 128])
+def test_phases_agree_fp8_kv_with_sink_and_window(d, kv_dtype):
+    if d not in FP8_KV_DIMS:
+        pytest.skip(f"head dim {d} takes no FP8 K/V on this arch")
+    _check_phases(torch.bfloat16, d, sink_value=3.0, window=200, kv_dtype=kv_dtype)
 
 
 @pytest.mark.L1
@@ -394,9 +425,12 @@ def test_thd_independent_origins(d, sink_value, page):
 
 
 @pytest.mark.L0
-def test_batch_composition_plans_and_replay():
+@pytest.mark.parametrize("kv_dtype", [None, torch.float8_e4m3fn], ids=["half_kv", "e4m3_kv"])
+def test_batch_composition_plans_and_replay(kv_dtype):
     dtype, d = torch.bfloat16, 128
-    reqs = _problem(dtype, d)
+    if kv_dtype is not None and d not in FP8_KV_DIMS:
+        pytest.skip("this arch's class takes no FP8 K/V")
+    reqs = _problem(dtype, d, kv_dtype=kv_dtype)
     base = _layout()(reqs, _full(reqs), d, dtype)
     reference = base.launch()
     # Repeats, every offered plan (the class's placements), and CUDA graph replay.
@@ -566,12 +600,13 @@ def test_unserved_request_raises_instead_of_falling_back(when):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's admission")
-@pytest.mark.parametrize("case", ["d96", "fp8_kv", "runtime_scale_d256"])
+@pytest.mark.parametrize("case", ["d96", "fp8_kv_d256", "runtime_scale_d256"])
 def test_note_declines_what_the_class_does_not_serve(case):
-    """The class serves exact head dims with half K/V and a positive build-time scale: a D96 graph, BF16 Q over FP8 K/V
-    and a runtime (pass-by-value) attn_scale, whose sign is unknown at build, get no plan from the note."""
-    d = {"d96": 96, "runtime_scale_d256": 256}.get(case, 128)
-    io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case == "fp8_kv" else cudnn.data_type.BFLOAT16
+    """The class serves exact head dims with a positive build-time scale, and FP8 K/V only on its single-Q row body: a D96
+    graph, BF16 Q over FP8 K/V at D256 and a runtime (pass-by-value) attn_scale, whose sign is unknown at build, get no
+    plan from the note."""
+    d = {"d96": 96}.get(case, 256)
+    io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case == "fp8_kv_d256" else cudnn.data_type.BFLOAT16
     g = _graph(torch.bfloat16)
     q = g.tensor(dim=[2, H_Q, 256, d], stride=[256 * H_Q * d, d, H_Q * d, 1], data_type=io)
     k, v = (g.tensor(dim=[2, H_KV, 256, d], stride=[256 * H_KV * d, d, H_KV * d, 1], data_type=kv) for _ in range(2))

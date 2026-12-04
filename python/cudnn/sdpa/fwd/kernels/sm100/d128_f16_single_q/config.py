@@ -233,8 +233,8 @@ def _bi_fields(params: TemplateParams, d: int) -> dict:
         return {}
     from .batch_invariant import CHUNK_TILES, e2e_for
 
-    if d not in (64, 128) or params.ragged_q or params.dtype_kv != -1 or (params.thd_varlen and params.split_kv > 1):
-        raise ValueError("single-Q batch-invariant: D64 / D128 over uniform half K/V; THD queries run fused")
+    if d not in (64, 128) or params.ragged_q or params.dtype_kv not in (-1, 0, 1) or (params.thd_varlen and params.split_kv > 1):
+        raise ValueError("single-Q batch-invariant: D64 / D128 over half or FP8 K/V; THD queries run fused")
     # 240 (softmax) + 224 + 40 (the service warps) = 504: the launch's 168 registers x 3 warpgroups.
     return dict(BI=1, BI_CHUNK_TILES=CHUNK_TILES, BI_E2E=int(e2e_for(d)), CORRECTION_REGS=224)
 
