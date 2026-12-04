@@ -49,7 +49,6 @@ def _compile_quant(x, row, sf, col, csf, transpose=False):
         None if t is None else make_fake_tensor(dtype.get(t.dtype, cutlass.Uint8), tuple(t.shape), tuple(t.stride()), assumed_align=16)
         for t in (x, row, sf, col, csf)
     ]
-    n = x.shape[-1]
     e5m2 = row.dtype == torch.float8_e5m2
     key = repr(([(tuple(t.shape), tuple(t.stride()), t.dtype) if t is not None else None for t in (x, row, sf, col, csf)]))
     return compile_cached(mxfp8, *args, e5m2, fake_stream(), cache_key="norm_block_scale_test:" + key, options="--enable-tvm-ffi")
