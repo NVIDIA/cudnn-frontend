@@ -139,6 +139,17 @@ class TestD128Fp8PhysicalOrigins:
 
 
 @requires_rubin
+class TestNativeFp8WholeGroupPack:
+    """Whole-group PackGQA on the paged D64 / D128 per-tensor FP8 multi-Q body: dead tail rows write nothing."""
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_whole_group_pack = staticmethod(_decode.test_native_fp8_whole_group_pack)
+    test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
+
+
+@requires_rubin
 class TestD192Fp8PhysicalOrigins:
     """Native rank-4 maps keep physical offsets separate from logical lengths."""
 
