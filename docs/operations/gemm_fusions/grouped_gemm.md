@@ -1,9 +1,10 @@
 # Grouped GEMM (SM100 and SM90 BF16)
 
 **This is an experimental API and subject to change.** `cudnn.ops.grouped_gemm_forward`
-runs on SM90 (Hopper) and on SM100-or-newer GPUs; on SM90 it covers the subset in
-[SM90 (Hopper)](#sm90-hopper). `GroupedGemmSm100` and `grouped_gemm_wrapper_sm100`
-require an NVIDIA SM100-or-newer GPU. The CuTe DSL dependencies ship with the package:
+runs on SM90 (Hopper) and on SM100-class GPUs with tcgen05 (compute capability 10.0 and
+up, except 12.x); on SM90 it covers the subset in [SM90 (Hopper)](#sm90-hopper).
+`GroupedGemmSm100` and `grouped_gemm_wrapper_sm100` require an NVIDIA SM100-class GPU
+with tcgen05. The CuTe DSL dependencies ship with the package:
 
 ```bash
 pip install nvidia-cudnn-frontend
@@ -96,13 +97,13 @@ Internal workspaces are allocated in the caller's framework allocator (torch cac
 below, in the same order, and returns the same `TupleDict`. It runs on the GPU that
 holds `a_tensor` and accepts torch tensors only (other inputs raise `ValueError`):
 
-- On SM100-or-newer GPUs it calls `grouped_gemm_wrapper_sm100`, so the outputs are
+- On SM100-class GPUs (tcgen05) it calls `grouped_gemm_wrapper_sm100`, so the outputs are
   the wrapper's bytes for the same call.
 - On SM90 GPUs it runs the Hopper kernel; see [SM90 (Hopper)](#sm90-hopper).
 - Any other GPU raises `RuntimeError`.
 
 `use_dynamic_sched` defaults to `None`, the architecture's default scheduler: static
-on SM100-or-newer, dynamic on SM90.
+on SM100-class GPUs, dynamic on SM90.
 
 ```python
 import cudnn
@@ -203,7 +204,7 @@ For a discrete class instance, replace `sample_b` with
 
 On SM90 GPUs `cudnn.ops.grouped_gemm_forward` runs a Hopper kernel (WGMMA and TMA,
 accumulator in registers). `GroupedGemmSm100` and `grouped_gemm_wrapper_sm100`
-require SM100+ and do not run on SM90. On SM90 the function covers the forward GEMM
+require an SM100-class GPU and do not run on SM90. On SM90 the function covers the forward GEMM
 (`b_major="k"`) and the input-gradient GEMM over the forward weights
 (`b_major="n"`), with these limits; each unsupported argument raises `ValueError`
 naming the parameter:
@@ -253,8 +254,8 @@ section 4d. The defaults leave the call and its compiled kernel unchanged.
   same-signature wrapper calls may overlap on different streams.
 - Dense and discrete weight arguments are mutually exclusive. Invalid shapes,
   strides, dtypes, devices, alignment, offsets, pointer entries, output
-  descriptors, tiles/clusters, or a target other than SM100+ (SM90 or SM100+ for
-  `cudnn.ops.grouped_gemm_forward`) raise `ValueError` or
+  descriptors, tiles/clusters, or a target other than an SM100-class GPU (SM90 or
+  SM100-class for `cudnn.ops.grouped_gemm_forward`) raise `ValueError` or
   `RuntimeError` before launch.
 - Fused GLU, dGLU, and WGrad APIs select BF16 from BF16 operands while keeping
   their existing FP4/FP8 block-scaled backends. For BF16 on those fused APIs,
