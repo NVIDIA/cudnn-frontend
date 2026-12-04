@@ -1350,11 +1350,12 @@ def test_sdpa_te_thd_head_dims_L1(dtype, d_qk, d_v, h_q, h_kv, mask, train, requ
 @pytest.mark.L1
 @pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
 @pytest.mark.parametrize("padded,bucketed", [(False, False), (True, False), (False, True)], ids=["packed", "padded", "bucketed"])
+@pytest.mark.parametrize("scale", ["const", "runtime"])
 @pytest.mark.parametrize("d", [128, 256, 512])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
-def test_sdpa_te_thd_offsets_x_capacity_L1(dtype, d, padded, bucketed, train, request, cudnn_handle, monkeypatch):
+def test_sdpa_te_thd_offsets_x_capacity_L1(dtype, d, scale, padded, bucketed, train, request, cudnn_handle, monkeypatch):
     """Padded offsets and bucketed capacity one at a time, so a failure names the contract that broke."""
-    cfg = _te_cfg(dtype=dtype, layout="thd", d_qk=d, d_v=d, h_q=8, h_kv=4, mask="causal", scale="const", train=train, padded=padded, bucketed=bucketed)
+    cfg = _te_cfg(dtype=dtype, layout="thd", d_qk=d, d_v=d, h_q=8, h_kv=4, mask="causal", scale=scale, train=train, padded=padded, bucketed=bucketed)
     _run_te_case(cfg, request, cudnn_handle, monkeypatch)
 
 

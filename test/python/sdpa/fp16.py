@@ -1336,44 +1336,127 @@ def _run_recipe(cfg, request, cudnn_handle, recipe, name):
 
 
 class KnownIssue(NamedTuple):
-    """A tracked defect of one plan family, matched on the plan name, the failure text and the graph.
-
-    strict: the defect is deterministic for every graph `applies` accepts, so matching plans that serve such a graph
-    with none of them wrong mean the defect no longer reproduces and the entry must go (pytest's strict XPASS). Entries
-    whose trigger depends on data, backend version or arch-specific plan offering are not strict."""
+    """A tracked defect, matched on the plan name and the failure text. `applies(cfg, cc)` predicts exactly the cases
+    the defect breaks on this arch, so the table is strict both ways: a failure it does not predict fails the case,
+    and a case it predicts that no longer fails also fails (remove the entry; pytest's strict XPASS)."""
 
     ref: str
     plan: str
     failure: str
     applies: Callable
-    strict: bool
 
 
 def _nonpositive_scale(cfg):
     return cfg.attn_scale_value is not None and cfg.attn_scale_value <= 0
 
 
+def _thd_bwd(cfg, d=None):
+    return not cfg.is_infer and cfg.is_ragged and (d is None or cfg.d_qk in d)
+
+
+def _tail_row_underflows(cfg):
+    """True when a sequence whose length is not a multiple of 64 ends on a q row whose every score is far past fp32
+    exp underflow (inject_negative_score_rows places such rows at random)."""
+    if not any(n % 64 for n in cfg.seq_len_q):
+        return False
+    allocs, _, _, _ = allocate_tensors(cfg, torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed))
+    try:
+        q, k = allocs[TensorUid.q][0], allocs[TensorUid.k][0]
+        origins = cfg.ragged_origin_rows or {}
+        starts_q = origins.get("q") or [sum(cfg.seq_len_q[:b]) for b in range(len(cfg.seq_len_q))]
+        starts_k = origins.get("k") or [sum(cfg.seq_len_kv[:b]) for b in range(len(cfg.seq_len_kv))]
+        scale, group = softmax_scales(cfg)[1], cfg.h_q // cfg.h_k
+        for b, (n_q, n_kv) in enumerate(zip(cfg.seq_len_q, cfg.seq_len_kv)):
+            if n_q % 64 == 0 or n_q == 0 or n_kv == 0:
+                continue
+            last = q[starts_q[b] + n_q - 1].float()
+            keys = k[starts_k[b] : starts_k[b] + n_kv].float()
+            for h in range(cfg.h_q):
+                if torch.logsumexp(keys[:, h // group] @ last[h] * scale, 0).item() < -88.0:
+                    return True
+        return False
+    finally:
+        cleanup_tensors(allocs)
+
+
+_SM10X = ((10, 0), (10, 3))
+
+
+def _capacity_above_buffers(cfg):
+    return _thd_bwd(cfg) and cfg.declared_token_slack > 0
+
+
 KNOWN_ISSUES = [
-    # cuDNN backend: runtime-compiled fwd/bwd engines return NaN for attn_scale <= 0 (eng8 is correct).
-    KnownIssue("NVBug 7197634", r"^eng(5|6|7|9|10)_", r"mismatches", _nonpositive_scale, strict=False),
-    # The bound THD offsets are ignored by this forward leg at head_dim 64.
+    # cuDNN backend: runtime-compiled engines return NaN for attn_scale <= 0 (eng8 is correct). No backend
+    # engine serves the d512 backward these graphs use, so that cell never reaches it.
+    KnownIssue("NVBug 7197634", r"^eng9_", r"mismatches", lambda cfg, cc: cc == (9, 0) and _nonpositive_scale(cfg) and cfg.is_infer and not cfg.is_ragged),
+    KnownIssue(
+        "NVBug 7197634",
+        r"^eng(5|7|10)_",
+        r"mismatches",
+        lambda cfg, cc: cc in _SM10X and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
+    ),
+    KnownIssue(
+        "NVBug 7197634",
+        r"^eng(10|17|18)_",
+        r"mismatches",
+        lambda cfg, cc: cc == (10, 7) and _nonpositive_scale(cfg) and (cfg.is_infer or cfg.d_qk <= 256),
+    ),
+    # This forward leg ignores the bound THD offsets at head_dim 64.
     KnownIssue(
         "#3092",
         r"^sdpa_fwd_sm100_d128_multi_q",
         r"mismatches",
-        lambda cfg: cfg.is_infer and cfg.is_ragged and bool(cfg.ragged_origin_rows) and cfg.d_qk == 64,
-        strict=True,
+        lambda cfg, cc: cc == (10, 0) and cfg.is_infer and cfg.is_ragged and bool(cfg.ragged_origin_rows) and cfg.d_qk == 64,
     ),
-    # NaN dK/dV block when the last row of a sequence underflows and its length is not a multiple of 64.
-    KnownIssue("#3169", r"^sdpa_bwd_sm1\d\d_d512_", r"mismatches", lambda cfg: not cfg.is_infer and cfg.is_ragged, strict=False),
+    # NaN dK/dV block when a sequence ends on an underflowing row and its length is not a multiple of 64. The
+    # interleaved layouts decline at d512 backward, and cc 10.7 has no d512 backward for a runtime scale.
+    KnownIssue(
+        "#3169",
+        r"^sdpa_bwd_sm1\d\d_d512(_|$)",
+        r"mismatches",
+        lambda cfg, cc: (cc in _SM10X or (cc == (10, 7) and not cfg.runtime_attn_scale))
+        and _thd_bwd(cfg, (512,))
+        and cfg.te_layout == "thd"
+        and not cfg.declared_token_slack
+        and _tail_row_underflows(cfg),
+    ),
     # A declared capacity above the bound buffers fails at execute instead of serving or declining.
-    KnownIssue("#3088", r"^sdpa_bwd_sm100_d512_", r"backing storage is too small", lambda cfg: cfg.declared_token_slack > 0, strict=False),
-    KnownIssue("#3171", r"^sdpa_bwd_sm(80|89|100)(_|$)", r"backing storage is too small", lambda cfg: cfg.declared_token_slack > 0, strict=False),
+    KnownIssue(
+        "#3088",
+        r"^sdpa_bwd_sm100_d512_",
+        r"backing storage is too small",
+        lambda cfg, cc: cc in _SM10X and _capacity_above_buffers(cfg) and cfg.d_qk == 512 and cfg.te_layout == "thd",
+    ),
+    KnownIssue(
+        "#3171",
+        r"^sdpa_bwd_sm(80|89)(_|$)",
+        r"backing storage is too small",
+        lambda cfg, cc: cc in ((8, 0), (8, 9)) and _capacity_above_buffers(cfg) and cfg.d_qk <= 256 and not cfg.runtime_attn_scale,
+    ),
+    KnownIssue(
+        "#3171",
+        r"^sdpa_bwd_sm120_f16_two_subgroup",
+        r"backing storage is too small",
+        lambda cfg, cc: cc == (12, 0) and _capacity_above_buffers(cfg) and not cfg.runtime_attn_scale,
+    ),
+    KnownIssue(
+        "#3171",
+        r"^sdpa_bwd_sm100_d(128|256)",
+        r"backing storage is too small",
+        lambda cfg, cc: (cc in _SM10X or cc == (10, 7))
+        and _capacity_above_buffers(cfg)
+        and not cfg.ragged_origin_rows
+        and not cfg.runtime_attn_scale
+        and ((cfg.d_qk == 128 and cfg.data_type == torch.bfloat16) or (cfg.d_qk == 256 and cc in _SM10X)),
+    ),
+    KnownIssue(
+        "#3171",
+        r"^sdpa_bwd_sm107_d(256|512)",
+        r"backing storage is too small",
+        lambda cfg, cc: cc == (10, 7) and _capacity_above_buffers(cfg) and (cfg.d_qk == 256 or (cfg.d_qk == 512 and not cfg.runtime_attn_scale)),
+    ),
 ]
-
-
-def _known_issue(cfg, name, why):
-    return next((k for k in KNOWN_ISSUES if re.search(k.plan, name) and re.search(k.failure, why) and k.applies(cfg)), None)
 
 
 def exec_sdpa_every_plan(cfg, request, cudnn_handle):
@@ -1396,14 +1479,15 @@ def exec_sdpa_every_plan(cfg, request, cudnn_handle):
         else:
             wrong.append((name, outcome))
     print(f"@@@@ every plan: served={served} declined={len(declined)} wrong={wrong}")
-    known = {name: _known_issue(cfg, name, why) for name, why in wrong}
+    cc = torch.cuda.get_device_capability()
+    expected = [k for k in KNOWN_ISSUES if k.applies(cfg, cc)]
+    known = {name: next((k for k in expected if re.search(k.plan, name) and re.search(k.failure, why)), None) for name, why in wrong}
     unknown = [(name, why) for name, why in wrong if known[name] is None]
     if unknown:
         pytest.fail(f"plans that mis-serve the graph: {unknown}", pytrace=False)
-    hit = set(known.values())
-    fixed = sorted({k.ref for k in KNOWN_ISSUES if k.strict and k not in hit and k.applies(cfg) for name in served if re.search(k.plan, name)})
+    fixed = sorted({k.ref for k in expected if k not in known.values()})
     if fixed:
-        pytest.fail(f"known issues no longer reproduce, remove their KNOWN_ISSUES entries: {fixed}", pytrace=False)
+        pytest.fail(f"known issues no longer reproduce here, update their KNOWN_ISSUES entries: {fixed}", pytrace=False)
     if wrong:
         refs = sorted({k.ref for k in known.values()})
         pytest.xfail(f"known issues {refs}: {wrong}")
