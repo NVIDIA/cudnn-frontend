@@ -223,6 +223,24 @@ numel_of(const std::vector<int64_t> &shape) {
     return n;
 }
 
+// Whether two layouts address the same elements in another axis order: equal (extent, stride) pairs over the
+// non-singleton axes, as multisets.
+bool
+same_axes_permuted(const std::vector<int64_t> &shape,
+                   const std::vector<int64_t> &stride,
+                   const std::vector<int64_t> &want_shape,
+                   const std::vector<int64_t> &want_stride) {
+    auto axes = [](const std::vector<int64_t> &n, const std::vector<int64_t> &st) {
+        std::vector<std::pair<int64_t, int64_t>> out;
+        for (size_t d = 0; d < n.size() && d < st.size(); d++)
+            if (n[d] != 1) out.emplace_back(n[d], st[d]);
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    if (stride.size() != shape.size() || want_stride.size() != want_shape.size()) return false;
+    return axes(shape, stride) == axes(want_shape, want_stride);
+}
+
 std::vector<int64_t>
 dense_stride_of(const std::vector<int64_t> &shape) {
     std::vector<int64_t> dense(shape.size(), 1);
@@ -997,6 +1015,17 @@ class VariantPackNative {
             }
             if (operand.shape == want.shape) {
                 if (own_bytes == want.slot_bytes && want.dtype.bits > 0) operand.dtype = want.dtype;
+                continue;
+            }
+            // A strided view of the declared elements in another axis order (K and V bound as (B, S, H, D) slices of
+            // one interleaved buffer for a (B, H, S, D) declaration) is the declaration: the graph names the axes.
+            if (own_bytes == want.slot_bytes && !operand.stride.empty() &&
+                same_axes_permuted(operand.shape, operand.stride, want.shape, want.stride)) {
+                operand.ndim   = static_cast<int32_t>(want.shape.size());
+                operand.shape  = want.shape;
+                operand.stride = want.stride;
+                if (want.dtype.bits > 0) operand.dtype = want.dtype;
+                described.push_back(i);
                 continue;
             }
             const int64_t own_span =

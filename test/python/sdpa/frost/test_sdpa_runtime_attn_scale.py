@@ -6,6 +6,9 @@ The graph declares attn_scale as a pass-by-value FP32 (1, 1, 1, 1) tensor, the f
 (packed ragged) Q/K/V/O with per-sequence lengths. One built plan runs with scales that change between executes,
 including a negative scale and zero, the last zero with raw logits of +-2^100. Each output is checked against an FP32
 reference, and each nonzero value also byte for byte against the plan of a graph that declares the same value statically.
+
+The dense forward rows TransformerEngine reaches also run over its packed QKV layouts, whose Q / K / V it binds as
+strided slices of one buffer, under a static and a runtime scale.
 """
 
 import pytest
@@ -207,3 +210,95 @@ def test_device_resident_runtime_scale_is_declined():
     g.build_operation_graph()
     facts = ga.analyze(g)
     assert facts.dynamic_scale and ga.runtime_scale_decline(facts) is not None
+
+
+# TransformerEngine's packed QKV layouts: the slices of one buffer it binds AS THEY ARE, (B, S, H, D) or (S, B, H, D)
+# shaped, for a graph that declares (B, H, S, D) with their strides. Each spells (q, k, v) as (buffer, slot) pairs.
+PACKED_LAYOUTS = {
+    "bshd_bs2hd": ("bshd", "bs2hd", "bs2hd"),
+    "sbhd_sb2hd": ("sbhd", "sb2hd", "sb2hd"),
+    "bs3hd": ("bs3hd",) * 3,
+    "sb3hd": ("sb3hd",) * 3,
+    "sbh3d": ("sbh3d",) * 3,
+}
+PACKED_ROWS = (
+    # (engine, device ccs serving it, ccs where it also takes a runtime scale, head dim)
+    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), (100,), 64),
+    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), (100,), 96),
+    ("sdpa_fwd_sm100_d128_multi_q", (100, 103), (100,), 128),
+    ("sdpa_fwd_sm100_d256_lookahead", (100, 103), (100,), 256),
+    ("sdpa_fwd_sm100_d512_2x2", (100, 103), (100, 103), 512),
+    ("sdpa_fwd_sm107_d512_2x2", (107,), (107,), 512),
+)
+
+
+def _packed_operands(layout, b, s, h, d):
+    """Bound (q, k, v, o) tensors in TransformerEngine's storage shapes, and their (B, H, S, D) views."""
+    bufs, bound = {}, []
+    for role, form in zip("qkv", PACKED_LAYOUTS[layout]):
+        slot = "qkv".index(role) - (1 if form.endswith("2hd") else 0)
+        if form in ("bshd", "sbhd"):
+            t = torch.randn(*((b, s) if form == "bshd" else (s, b)), h, d, device="cuda", dtype=torch.bfloat16)
+        else:
+            n = 2 if form.endswith("2hd") else 3
+            if form not in bufs:
+                lead = (b, s) if form.startswith("bs") else (s, b)
+                inner = (h, n, d) if form == "sbh3d" else (n, h, d)
+                bufs[form] = torch.randn(*lead, *inner, device="cuda", dtype=torch.bfloat16)
+            t = bufs[form][:, :, :, slot] if form == "sbh3d" else bufs[form][:, :, slot]
+        bound.append(t)
+    sb = PACKED_LAYOUTS[layout][0].startswith("sb")
+    bound.append(torch.empty(s, b, h, d, device="cuda", dtype=torch.bfloat16) if sb else torch.empty(b, s, h, d, device="cuda", dtype=torch.bfloat16))
+    views = [t.permute(1, 2, 0, 3) if sb else t.permute(0, 2, 1, 3) for t in bound]
+    return bound, views
+
+
+def _check_packed_layout(layout, engine, sms, runtime_sms, d, runtime):
+    if _SM not in sms or (runtime and _SM not in runtime_sms):
+        pytest.skip(f"{engine}: serves sm_{sms}, a runtime scale on sm_{runtime_sms}; have sm_{_SM}")
+    torch.manual_seed(0)
+    b, s, h = 2, 256, 4
+    (q, k, v, o), views = _packed_operands(layout, b, s, h, d)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    tq, tk, tv = (g.tensor(name=n, dim=list(t.shape), stride=list(t.stride()), data_type=cudnn.data_type.BFLOAT16) for n, t in zip("qkv", views))
+    pack = {tq: q, tk: k, tv: v}
+    scale = d**-0.5
+    if runtime:
+        attn_scale = g.tensor(name="attn_scale", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+        pack[attn_scale] = torch.full((1, 1, 1, 1), scale, dtype=torch.float32)
+    else:
+        attn_scale = scale
+    out, _ = g.sdpa(q=tq, k=tk, v=tv, attn_scale=attn_scale, generate_stats=False, use_causal_mask=True)
+    out.set_output(True).set_dim(list(views[3].shape)).set_stride(list(views[3].stride()))
+    pack[out] = o
+    ws = _build(g, engine)
+    o.fill_(float("nan"))
+    g.execute(pack, ws)
+    torch.cuda.synchronize()
+    ref = torch.nn.functional.scaled_dot_product_attention(*(t.float() for t in views[:3]), is_causal=True, scale=scale)
+    err = (views[3].float() - ref).abs().max().item()
+    assert torch.isfinite(views[3]).all() and err <= 0.02 * ref.abs().max().item() + 2e-3, f"{engine} {layout}: max error {err:.3e}"
+
+
+_PACKED_IDS = [f"{row[0]}-d{row[3]}" for row in PACKED_ROWS]
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize("runtime", [False, True], ids=["static", "runtime"])
+@pytest.mark.parametrize("row", PACKED_ROWS, ids=_PACKED_IDS)
+@pytest.mark.parametrize("layout", ["bshd_bs2hd", "sbh3d"])
+def test_packed_qkv_views_bind_as_declared(layout, row, runtime):
+    """Q / K / V bound as the strided slices of TransformerEngine's packed buffers serve as the declared (B, H, S, D)
+    views, as on the backend, under a static and a runtime scale."""
+    _check_packed_layout(layout, *row, runtime)
+
+
+@requires_dsl
+@pytest.mark.L1
+@pytest.mark.parametrize("runtime", [False, True], ids=["static", "runtime"])
+@pytest.mark.parametrize("row", PACKED_ROWS, ids=_PACKED_IDS)
+@pytest.mark.parametrize("layout", ["sbhd_sb2hd", "bs3hd", "sb3hd"])
+def test_packed_qkv_views_bind_as_declared_other_layouts(layout, row, runtime):
+    """The other packed layouts of :func:`test_packed_qkv_views_bind_as_declared`."""
+    _check_packed_layout(layout, *row, runtime)
