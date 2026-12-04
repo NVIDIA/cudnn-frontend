@@ -36,7 +36,7 @@ from ..canonical import (
     normalize_prob,
 )
 from ..moe_utils import MoEWeightMode
-from ..moe_kernel_helpers import check_streaming_signal_workspace, streaming_signal_workspace_offsets
+from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..backend_utils import reject_rubin_streaming_options, streaming_kernel_options, streaming_needs_static_shapes
 from ..scheduler_counter import validate_scheduler_counter
 from cuda.bindings import driver as cuda
@@ -318,6 +318,8 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             if streaming_signal_capacity is None
             else streaming_signal_workspace_offsets(streaming_signal_capacity=streaming_signal_capacity, num_experts=self.expert_cnt)["total_bytes"]
         )
+        check_streaming_signal_capacity(streaming_signal_capacity, sample_a)
+        self.streaming_signal_capacity = streaming_signal_capacity
 
         self.num_cluster_overlap_margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
         self._logger.debug(f"setting num_cluster_overlap_margin: {self.num_cluster_overlap_margin}")
@@ -1445,6 +1447,8 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             caller resets it before every call (``reset_streaming_signal_workspace``). Never allocated or reset here.
         """
         check_streaming_signal_workspace(streaming_signal_workspace, self.streaming_workspace_bytes, a_tensor, "streaming_signal_capacity")
+        # A cached plan may be executed with a larger A than its sample: check the capacity against this call's rows.
+        check_streaming_signal_capacity(self.streaming_signal_capacity, a_tensor)
         if (scheduler_counter_tensor is None) != (self.scheduler_counter_desc is None):
             raise ValueError("scheduler_counter_tensor presence must match sample_scheduler_counter at compilation")
         validate_scheduler_counter(scheduler_counter_tensor, a_tensor)

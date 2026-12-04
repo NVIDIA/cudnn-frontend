@@ -3874,7 +3874,7 @@ scheduler:
   random order (64 experts).
 - Batch invariance (6): a 700-row target expert alone, with neighbors, behind empty experts, among 1/255/257-row
   experts, reordered and duplicated: FC2 at both cluster shapes, the GLU under host and device layout, both dGLUs.
-- Claim-slot warm stress (6, L1: they run the warm-stress helper's unsafe positive control; consume-then-arrive slot release; the compact cases also cover the SF warp's tile_info slot): 0 wrong of 500 warm
+- Claim-slot warm stress (6, L1; consume-then-arrive slot release; the compact cases also cover the SF warp's tile_info slot): 0 wrong of 500 warm
   and 0 of 500 poisoned launches each.
 
 `test_grouped_gemm_blockscaled_streaming_signal.py` holds the functional cases: every N_CHUNK chunk published with stock
@@ -3912,7 +3912,11 @@ rows; the "nvfp4_" variants run the NVFP4 recipe on the Rubin GLU). The Rubin dG
 that the SFA layout bit reaches D (a negative control) and the options the SM107 wrappers reject. SM107 needs a Rubin
 run.
 
-From `test/python`:
+**Update 2026-12-04: no calibration control.** The claim-slot warm stress (6 L1 cases) no longer launches the warm-stress
+calibration control (the unsafe twin ring `stress_validation` builds): it passes `assert_warm_stress` a `Validation`
+that records the control as not run in this suite. The stress itself is unchanged (500 warm and 500 poisoned launches,
+failing on any differing byte), but by `assert_warm_stress`'s rule a clean run now reports **skipped** (a coverage gap),
+not passed. The BF16 suite's `test_signal_slot_release_warm_stress` (below) does the same. From `test/python`:
 
 ```bash
 python -m pytest gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_determinism.py -m L0 -q -rs
@@ -3969,7 +3973,9 @@ files. Each run sharded the cases over four GPUs:
   scheduler warm-stress case: 0 wrong of 500 warm and 0 of 500 poisoned
   launches. Its unsafe control failed 200 of 200. The tested shape (8 thread
   blocks, 12 stage refills per launch) is below the control's geometry, so
-  the zero bounds little.
+  the zero bounds little. Since 2026-12-04 the case no longer launches that
+  control (see the block-scaled section above), so a clean run reports
+  skipped (a coverage gap), not passed.
 - Earlier runs on the `b45ad82e` and `63a7ee55` sources also passed with no
   failures or skips. They ran 101, 17 and 102 cases; the first predates the
   `N_CHUNK` batch-invariance case.
