@@ -352,10 +352,10 @@ class GroupedGemmDgluSm100(APIBase):
                     sample_activation=kwargs["sample_activation"],
                     glu_layout=kwargs["glu_layout"],
                     _deterministic=kwargs["_deterministic"],
-                    arch=self._ARCH,
                     streaming_signal_capacity=kwargs["streaming_signal_capacity"],
                     use_pdl=kwargs["use_pdl"],
                     launch_pdl_dependents_at_entry=kwargs["launch_pdl_dependents_at_entry"],
+                    arch=self._ARCH,
                 )
             elif self._ARCH == "sm90":
                 raise NotImplementedError("The SM90 grouped GEMM dGLU supports BF16 operands only (no scale factors)")

@@ -96,10 +96,10 @@ class GroupedGemmDgluBf16API(APIBase):
         sample_activation: Optional[torch.Tensor] = None,
         glu_layout: str = "interleaved_32",
         _deterministic: bool = False,
-        arch: str = "sm100",
         streaming_signal_capacity: Optional[int] = None,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        arch: str = "sm100",
     ) -> None:
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
