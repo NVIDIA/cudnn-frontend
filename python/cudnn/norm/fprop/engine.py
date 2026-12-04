@@ -43,7 +43,7 @@ class _FrostNormPlan(CompiledPlan):
         # Both the kernel launches and the output copies follow torch's current
         # stream, so the handle's stream has to be made current for the whole
         # call -- see on_stream().
-        ws = Workspace(getattr(ctx, "workspace", None)) if self._ws_bytes else None
+        ws = Workspace(getattr(ctx, "workspace", None), device=self._device) if self._ws_bytes else None
         with on_stream(getattr(ctx, "stream", None), self._device):
             self._run(variant_pack, ws)
 

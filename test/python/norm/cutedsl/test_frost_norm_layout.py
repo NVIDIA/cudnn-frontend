@@ -527,4 +527,3 @@ def test_batchnorm_nchw_tmem_cache_executes(monkeypatch):
     # The cooperative launch may fall back to one block per SM. This checks
     # the TMEM tier's numerics, not allocation sharing between resident CTAs.
     measured("norm_nchw_tmem_occupancy", f"selected occupancies {sorted(set(nf._OCC.values()))}; allocation sharing unverified")
-

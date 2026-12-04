@@ -692,7 +692,7 @@ def cutedsl_compiler_version():
         from cutlass.base_dsl.version_info import CUDA_VERSION
 
         return int(CUDA_VERSION.major), int(CUDA_VERSION.minor)
-    except Exception:  # noqa: BLE001 - internal builds may not report a compiler version
+    except (ImportError, AttributeError):  # internal builds may not report a compiler version
         return None
 
 
