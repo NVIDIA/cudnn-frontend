@@ -363,7 +363,7 @@ def frost_qsa_fprop_dense(
                 vals = tOrO.load() * rcp
                 tOrO.store(vals)
                 if row < t_total:
-                    ooff = (Int64(row) * n_heads + head) * HEAD_DIM + c * TILE_N
+                    ooff = cute.assume((Int64(row) * n_heads + head) * HEAD_DIM + c * TILE_N, divby=TILE_N)
                     g32 = cute.make_tensor(mO32F.iterator + ooff, cute.make_layout(TILE_N))
                     cute.autovec_copy(tOrO, g32)
                     tOb = cute.make_rmem_tensor(tOrO_shape, mma_dtype)
