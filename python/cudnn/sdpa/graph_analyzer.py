@@ -420,6 +420,10 @@ class SdpaGraphFacts:
     # causal).  A fact the capability rows gate on
     # (causal_exclude_own_block_d_shapes); requires top-left causal, no window.
     causal_exclude_own_block: int = 0
+    # The GRAPH's python-only op attribute sdpa_mxfp8_backward(delta_mode=...): "stale" (the default) is
+    # delta = rowsum(dO * O); "matched" is delta = sum_j P dP / sum_j P from the backward's own quantized operands
+    # (Delta-Matching, arXiv 2609.37852).  A fact the capability rows gate on (Capabilities.delta_matched).
+    delta_mode: str = "stale"
 
     # Epilogue gate: the three-node tail ``sdpa(virtual O_v) -> sigmoid(G) ->
     # mul(O_v, s)`` (cudnn._sdpa_tail.match_gate_tail).  A FACT, not a verdict:
@@ -1153,6 +1157,18 @@ def _own_block_fact(node, facts: SdpaGraphFacts) -> SdpaGraphFacts:
     return replace(facts, causal_exclude_own_block=int(raw))
 
 
+def _delta_mode_fact(node, facts: SdpaGraphFacts) -> SdpaGraphFacts:
+    """``sdpa_mxfp8_backward(delta_mode="stale" | "matched")``: the python-only op attribute that picks how the
+    backward forms the softmax correction delta.  Validates the request; whether an engine serves "matched" is
+    the rows' call (mismatch)."""
+    raw = node.params.get("delta_mode")
+    if raw is None:
+        return facts
+    if raw not in ("stale", "matched"):
+        return replace(facts, invalid=f"cudnn.sdpa_mxfp8_backward: delta_mode must be 'stale' or 'matched'; got {raw!r}")
+    return replace(facts, delta_mode=raw)
+
+
 def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
     """Facts for a single-SDPA graph -- optionally followed by the epilogue-gate
     tail ``O * sigmoid(G)`` -- or None if the graph is anything else.
@@ -1175,6 +1191,7 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
     if facts.invalid is not None:
         return facts
     facts = _own_block_fact(node, facts)
+    facts = _delta_mode_fact(node, facts)
     if facts.invalid is not None:
         return facts
     # sdpa(..., softmax_precision=...) is a python-only op attribute (see

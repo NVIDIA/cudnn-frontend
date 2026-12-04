@@ -153,6 +153,9 @@ SMEM_P_FIELDS = (
     ("dq_staged", 8, 8),
     ("sched_full", 8, 2 * 8),
     ("sched_empty", 8, 2 * 8),
+    ("p0_full", 8, 8),  # pass 0 (delta_mode="matched"): row partials of warps cq 1..3 stored / reduced by warps cq 0
+    ("p0_free", 8, 8),
+    ("p0red", 16, 3 * 128 * 16),  # pass 0: (sum P, sum P * dP) of key block cq (1..3) for each of the tile's 128 rows
     ("tmem_base", 4, 4),
 )
 SMEM_P_OFF, SMEM_P_SIZE = struct_layout(SMEM_P_FIELDS)
@@ -172,6 +175,7 @@ class Geometry:
     neg_log2_scale: float  # float32 value of -log2(attn_scale)
     amax: bool
     causal: bool
+    matched: bool = False  # delta_mode="matched": the chain runs pass 0 (dq_kernel's delta-only specialisation) after prep
 
     @property
     def nhq(self) -> int:
@@ -255,13 +259,14 @@ class Geometry:
         return self.nb
 
 
-def geometry(seq: int, b: int, h_q: int, h_kv: int, scale: float, amax: bool, causal: bool) -> Geometry:
+def geometry(seq: int, b: int, h_q: int, h_kv: int, scale: float, amax: bool, causal: bool, matched: bool = False) -> Geometry:
     s32 = f32(scale)
-    return Geometry(int(seq), int(b), int(h_q), int(h_kv), s32, f32(-math.log2(float(scale))), bool(amax), bool(causal))
+    return Geometry(int(seq), int(b), int(h_q), int(h_kv), s32, f32(-math.log2(float(scale))), bool(amax), bool(causal), bool(matched))
 
 
 def workspace_bytes(g: Geometry) -> int:
-    """delta, -LSE term, -delta term, LSE copy (``rows`` fp32 each), then the dQ unit counter (64 words)."""
+    """delta, -LSE term, -delta term, LSE copy (``rows`` fp32 each), then the dQ unit counter (64 words; word 0 is the dQ
+    kernel's, word 1 pass 0's)."""
     return (4 * g.rows + 64) * 4
 
 

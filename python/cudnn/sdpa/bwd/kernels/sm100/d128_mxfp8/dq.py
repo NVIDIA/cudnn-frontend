@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Persistent dQ kernel of the SM100 / SM103 D128 MXFP8 backward chain (two-CTA clusters)."""
+"""Persistent dQ kernel of the SM100 / SM103 D128 MXFP8 backward chain (two-CTA clusters).
+
+``p0=True`` compiles the delta-only specialisation used by ``sdpa_mxfp8_backward(delta_mode="matched")`` ("pass 0"): the
+same units, S / dP tiles and probabilities, but instead of quantizing dS and accumulating dQ each unit reduces
+(sum_j P, sum_j P dP) per query row in a fixed order and stores delta = sum_j P dP / sum_j P (and the -delta term dK/dV
+reads) to the workspace. The matched delta is the Delta-Matching correction of Tang, Kang, Cai, Han and Xiong,
+arXiv 2609.37852 (https://arxiv.org/abs/2609.37852); this implementation is written for this kernel, not taken from theirs.
+"""
 
 import cutlass
 import cutlass.cute as cute
@@ -11,11 +18,13 @@ from cutlass.experimental.cuda import tensor_map as tmap
 from cudnn.frost.tile_dsl import barrier
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arrive_on_peer, release_zero
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16
+from cudnn.frost.tile_dsl.tma import st_global
 from cudnn.frost.tile_dsl.tmem import tmem_alloc
 from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.common import (
     _G,
     _abs_ftz,
     _add2,
+    _add_ftz,
     _atom_of,
     _bulk_g2s,
     _bulk_g2s_mc,
@@ -30,6 +39,8 @@ from cudnn.sdpa.bwd.kernels.sm100.d128_mxfp8.common import (
     _lds_u32,
     _lds_u32_ordered,
     _mask_above_if,
+    _mul_ftz,
+    _select_f32,
     _max3abs,
     _max_ftz,
     _mbar_arrive,
@@ -136,6 +147,22 @@ def _unit_nkt(g, p):
     if cutlass.const_expr(g.causal):
         return Int32(_umin(_unit_pair(g, p) * 2 + 2, g.nb))
     return Int32(g.p_nkt)
+
+
+@cute.jit
+def _probs8(sv, b0, c1, nlb):
+    """P * attn_scale = 2^(s * C1 + nLb) of eight consecutive scores: one definition for the dS path and for pass 0
+    (delta_mode="matched"), so the delta is formed from the probabilities dS is."""
+    score01 = _fma2((sv[b0], sv[b0 + 1]), (c1, c1), (nlb, nlb))
+    score23 = _fma2((sv[b0 + 2], sv[b0 + 3]), (c1, c1), (nlb, nlb))
+    score45 = _fma2((sv[b0 + 4], sv[b0 + 5]), (c1, c1), (nlb, nlb))
+    score67 = _fma2((sv[b0 + 6], sv[b0 + 7]), (c1, c1), (nlb, nlb))
+    return (
+        (cute.arch.exp2(score01[0]), cute.arch.exp2(score01[1])),
+        (cute.arch.exp2(score23[0]), cute.arch.exp2(score23[1])),
+        (cute.arch.exp2(score45[0]), cute.arch.exp2(score45[1])),
+        (cute.arch.exp2(score67[0]), cute.arch.exp2(score67[1])),
+    )
 
 
 @cute.jit
@@ -248,6 +275,8 @@ def dq_kernel(
     amax_dq: Int64,
     g: cutlass.Constexpr,
     rz_arg: Int32,  # the release-zero (Rule 11): the host passes the literal 0; its only use is release_zero()
+    ndelta: Int64,  # pass 0 only: the -delta rows dK/dV reads
+    P0: cutlass.Constexpr[bool],  # pass 0: delta-only specialisation (see the module docstring)
 ):
     NHQ, GRP, NB, P_UPH, P_NUNITS, P_NKT, SEQ, S_ALLOC = g.nhq, g.grp, g.nb, g.p_uph, g.p_nunits, g.p_nkt, g.seq, g.s_alloc
     TAIL, CAUSAL, AMAX = g.tail, g.causal, g.amax
@@ -280,6 +309,8 @@ def dq_kernel(
         # every lane of the softmax warps (Q / dO / rows read) + the MMA warp's sf copy commit
         prims.mbarrier_init(_mbar_ptr(_a(sm, "st_empty")), _G.NSMX_B * 32 + 1)
         prims.mbarrier_init(_mbar_ptr(_a(sm, "q_ready")), _G.NSMX_B)
+        prims.mbarrier_init(_mbar_ptr(_a(sm, "p0_full")), _G.NSMX_B * 32)  # pass 0: every softmax thread's row partial
+        prims.mbarrier_init(_mbar_ptr(_a(sm, "p0_free")), 128)  # pass 0: the 128 reducing lanes (warps cq 0)
         prims.mbarrier_init(_mbar_ptr(_a(sm, "dq_staged")), _G.NSMX_B)  # softmax warps: unit's bf16 dQ tile written into the staging buffer
         for i in cutlass.range_constexpr(2):
             prims.mbarrier_init(_mbar_ptr(_a(sm, "sched_full", i, 8)), 1)
@@ -294,6 +325,9 @@ def dq_kernel(
     _tc_fence_after()
     if _lds_u32(_a(sm, "tmem_base")) != 0:
         _trap()
+    if cutlass.const_expr(P0):
+        cute.arch.griddepcontrol_wait()  # prep's counters / LSE terms: pass 0 is launched with PDL behind prep
+        cute.arch.griddepcontrol_launch_dependents()
 
     if warp == 2:
         # ------------------------------------------------------------ unit warp: scheduler (rank 0) + Q/dO staging
@@ -314,8 +348,9 @@ def dq_kernel(
             k = Int32(0)
             while p >= 0:
                 _mbar_wait_if(Uint32(k > 0), _a(sm, "st_empty"), Uint32(k - 1) & Uint32(1))  # unit k-1 copied out of staging
-                if k >= 2:
-                    _store_dq(g, sm, dq_map, crank, k - 2, pm2)
+                if cutlass.const_expr(not P0):
+                    if k >= 2:
+                        _store_dq(g, sm, dq_map, crank, k - 2, pm2)
                 qh, qs0 = _unit_head(g, p), _unit_s0(g, p, crank)
                 if cutlass.const_expr(TAIL):  # an empty block's scale atom: any valid one
                     qsf = _select_u32(Uint32(qs0 >= SEQ), Uint32((NB - 1) * 128), qs0)
@@ -342,10 +377,11 @@ def dq_kernel(
                     _release_unit(sm, k + 1, p, rz)
                 k = k + 1
             # k units in all: the last two dQ tiles are still to be stored
-            if k >= 2:
-                _store_dq(g, sm, dq_map, crank, k - 2, pm2)
-            if k >= 1:
-                _store_dq(g, sm, dq_map, crank, k - 1, pm1)
+            if cutlass.const_expr(not P0):
+                if k >= 2:
+                    _store_dq(g, sm, dq_map, crank, k - 2, pm2)
+                if k >= 1:
+                    _store_dq(g, sm, dq_map, crank, k - 1, pm1)
             cute.arch.cp_async_bulk_wait_group(0, read=False)
     elif warp == 0:
         # ------------------------------------------------------------ K / V / Kt ring producer (both CTAs, multicast)
@@ -369,13 +405,14 @@ def dq_kernel(
                         _tma_rows_mc(g, _a(sm, "kv", s, 2 * B_TILE) + Uint32(B_TILE), v_map, 0, kvh, k0, fb, 3)
                         _bulk_g2s_mc(_a(sm, "sfkv", s, 1024), sfk + ra, 512, fb, 3)
                         _bulk_g2s_mc(_a(sm, "sfkv", s, 1024) + Uint32(512), sfv + ra, 512, fb, 3)
-                    s2 = t % Uint32(P_KT)  # Kt (+ scales): multicast by rank 1
-                    _mbar_wait_if(Uint32(t >= P_KT), _a(sm, "kt_empty", s2, 8), ((t // Uint32(P_KT)) - Uint32(1)) & Uint32(1))
-                    fb2 = _a(sm, "kt_full", s2, 8)
-                    _mbar_expect_tx(fb2, B_TILE + 512)
-                    if crank == 1:
-                        _tma_rows_mc(g, _a(sm, "kt", s2, B_TILE), kt_map, 0, kvh, k0, fb2, 3)
-                        _bulk_g2s_mc(_a(sm, "sfkt", s2, 512), sfkt + ra, 512, fb2, 3)
+                    if cutlass.const_expr(not P0):
+                        s2 = t % Uint32(P_KT)  # Kt (+ scales): multicast by rank 1
+                        _mbar_wait_if(Uint32(t >= P_KT), _a(sm, "kt_empty", s2, 8), ((t // Uint32(P_KT)) - Uint32(1)) & Uint32(1))
+                        fb2 = _a(sm, "kt_full", s2, 8)
+                        _mbar_expect_tx(fb2, B_TILE + 512)
+                        if crank == 1:
+                            _tma_rows_mc(g, _a(sm, "kt", s2, B_TILE), kt_map, 0, kvh, k0, fb2, 3)
+                            _bulk_g2s_mc(_a(sm, "sfkt", s2, 512), sfkt + ra, 512, fb2, 3)
                     t = t + 1
                 k = k + 1
                 p = _read_unit(sm, k)
@@ -430,29 +467,30 @@ def dq_kernel(
                         _tcw_commit(_a(sm, "st_empty"))
                     _fire_sdp(sm, tmu, kv_lo + s1 * Uint32(KVS))
                     _tcw_commit_mc(_a(sm, "kv_empty", s1, 8), 3)  # K/V slot free once S/dP(t+1) are done
-                barrier.wait(_mbar_ptr(_a(sm, "kt_full", u, 8)), (t // Uint32(P_KT)) & Uint32(1), spin=True)
-                _tc_fence_after()
-                _tcw_cp_sf(tmu + _G.TB_SFKT, sfkt0 + u * Uint32(512))  # in-order behind dQ(t-1)
-                barrier.wait(_mbar_ptr(_a(sm, "p_full")), t & Uint32(1), spin=True)
-                _tc_fence_after()
-                if (Uint32(j == 0) & Uint32(k > 0)) != 0:
-                    barrier.wait(_mbar_ptr(_a(sm, "dq_free")), Uint32(k - 1) & Uint32(1), spin=True)  # the epilogue of unit k-1 has read the accumulator
+                if cutlass.const_expr(not P0):
+                    barrier.wait(_mbar_ptr(_a(sm, "kt_full", u, 8)), (t // Uint32(P_KT)) & Uint32(1), spin=True)
                     _tc_fence_after()
-                kt_lo = kt_lo0 + u * Uint32(TIL)
-                for ks in cutlass.range_constexpr(4):
-                    _tcw_mma(
-                        tmu + _G.TB_DQ,
-                        tmu + (_G.TB_DS + ks * 8),
-                        _dsc(kt_lo + Uint32(ks * 256)),
-                        _G.idesc_mx(128, 128, 1, 1, ks),
-                        tmu + (_G.TB_SFDS + 2 * ks),
-                        tmu + _G.TB_SFKT,
-                        1 if ks > 0 else Uint32(j > 0),
-                    )
-                _tcw_commit(_a(sm, "p_empty"))
-                _tcw_commit_mc(_a(sm, "kt_empty", u, 8), 3)
-                if last != 0:
-                    _tcw_commit(_a(sm, "done"))
+                    _tcw_cp_sf(tmu + _G.TB_SFKT, sfkt0 + u * Uint32(512))  # in-order behind dQ(t-1)
+                    barrier.wait(_mbar_ptr(_a(sm, "p_full")), t & Uint32(1), spin=True)
+                    _tc_fence_after()
+                    if (Uint32(j == 0) & Uint32(k > 0)) != 0:
+                        barrier.wait(_mbar_ptr(_a(sm, "dq_free")), Uint32(k - 1) & Uint32(1), spin=True)  # the epilogue of unit k-1 has read the accumulator
+                        _tc_fence_after()
+                    kt_lo = kt_lo0 + u * Uint32(TIL)
+                    for ks in cutlass.range_constexpr(4):
+                        _tcw_mma(
+                            tmu + _G.TB_DQ,
+                            tmu + (_G.TB_DS + ks * 8),
+                            _dsc(kt_lo + Uint32(ks * 256)),
+                            _G.idesc_mx(128, 128, 1, 1, ks),
+                            tmu + (_G.TB_SFDS + 2 * ks),
+                            tmu + _G.TB_SFKT,
+                            1 if ks > 0 else Uint32(j > 0),
+                        )
+                    _tcw_commit(_a(sm, "p_empty"))
+                    _tcw_commit_mc(_a(sm, "kt_empty", u, 8), 3)
+                    if last != 0:
+                        _tcw_commit(_a(sm, "done"))
                 t = t + Uint32(1)
             p = pn
             if p >= 0:
@@ -487,6 +525,8 @@ def dq_kernel(
             ndl = _neg_ftz(dlv)
             nkt = _unit_nkt(g, p)
             qb = _unit_pair(g, p) * Uint32(2) + crank  # causal: this rank's query block
+            sp = Float32(0.0)  # pass 0: sum of P and of P * dP over this thread's keys of the unit
+            spd = Float32(0.0)
             for j in cutlass.range(nkt):
                 barrier.wait(_mbar_ptr(_a(sm, "s_full")), t & Uint32(1), spin=True)
                 _tc_fence_after()
@@ -509,73 +549,103 @@ def dq_kernel(
                     sw = _mask_above_if(Uint32(j == P_NKT - 1), sw, valid - 1)
                 sv = [Uint32(x).bitcast(Float32) for x in sw]
                 dv = [Uint32(x).bitcast(Float32) for x in dw_in]
-                m0 = Float32(0.0)
-                m1 = Float32(0.0)
-                for b0 in cutlass.range_constexpr(0, 32, 8):
-                    score01 = _fma2((sv[b0], sv[b0 + 1]), (c1, c1), (nlb, nlb))
-                    score23 = _fma2((sv[b0 + 2], sv[b0 + 3]), (c1, c1), (nlb, nlb))
-                    score45 = _fma2((sv[b0 + 4], sv[b0 + 5]), (c1, c1), (nlb, nlb))
-                    score67 = _fma2((sv[b0 + 6], sv[b0 + 7]), (c1, c1), (nlb, nlb))
-                    prob01 = (cute.arch.exp2(score01[0]), cute.arch.exp2(score01[1]))
-                    prob23 = (cute.arch.exp2(score23[0]), cute.arch.exp2(score23[1]))
-                    prob45 = (cute.arch.exp2(score45[0]), cute.arch.exp2(score45[1]))
-                    prob67 = (cute.arch.exp2(score67[0]), cute.arch.exp2(score67[1]))
-                    grad01 = _mul2(prob01, _add2((dv[b0], dv[b0 + 1]), (ndl, ndl)))
-                    grad23 = _mul2(prob23, _add2((dv[b0 + 2], dv[b0 + 3]), (ndl, ndl)))
-                    grad45 = _mul2(prob45, _add2((dv[b0 + 4], dv[b0 + 5]), (ndl, ndl)))
-                    grad67 = _mul2(prob67, _add2((dv[b0 + 6], dv[b0 + 7]), (ndl, ndl)))
-                    dv[b0], dv[b0 + 1] = grad01
-                    dv[b0 + 2], dv[b0 + 3] = grad23
-                    dv[b0 + 4], dv[b0 + 5] = grad45
-                    dv[b0 + 6], dv[b0 + 7] = grad67
-                    m0 = _max3abs(m0, grad01[0], grad01[1])
-                    m1 = _max3abs(m1, grad23[0], grad23[1])
-                    m0 = _max3abs(m0, grad45[0], grad45[1])
-                    m1 = _max3abs(m1, grad67[0], grad67[1])
-                e, rcp = _e8m0_ceil(_max_ftz(m0, m1))
-                rc = (rcp, rcp)
-                dw = []
-                for b0 in cutlass.range_constexpr(0, 32, 8):
-                    quant01 = _mul2((dv[b0], dv[b0 + 1]), rc)
-                    quant23 = _mul2((dv[b0 + 2], dv[b0 + 3]), rc)
-                    quant45 = _mul2((dv[b0 + 4], dv[b0 + 5]), rc)
-                    quant67 = _mul2((dv[b0 + 6], dv[b0 + 7]), rc)
-                    dw.append(_pack_e4m3x4(quant01[0], quant01[1], quant23[0], quant23[1]))
-                    dw.append(_pack_e4m3x4(quant45[0], quant45[1], quant67[0], quant67[1]))
-                _mbar_wait_if(Uint32(t > 0), _a(sm, "p_empty"), (t - Uint32(1)) & Uint32(1))
-                _tc_fence_after()
-                _tm_st8(trow + Uint32(_G.TB_DS) + cq * Uint32(8), dw)
-                _tm_st1(tsfds, e)
-                _tm_wait_st()
-                _tc_fence_before()
-                _mbar_arrive(_a(sm, "p_full"))
+                if cutlass.const_expr(P0):
+                    for b0 in cutlass.range_constexpr(0, 32, 8):
+                        pr = _probs8(sv, b0, c1, nlb)
+                        for i in cutlass.range_constexpr(4):
+                            sp = _add_ftz(sp, pr[i][0])
+                            sp = _add_ftz(sp, pr[i][1])
+                            spd = _fma_ftz(pr[i][0], dv[b0 + 2 * i], spd)
+                            spd = _fma_ftz(pr[i][1], dv[b0 + 2 * i + 1], spd)
+                else:
+                    m0 = Float32(0.0)
+                    m1 = Float32(0.0)
+                    for b0 in cutlass.range_constexpr(0, 32, 8):
+                        prob01, prob23, prob45, prob67 = _probs8(sv, b0, c1, nlb)
+                        grad01 = _mul2(prob01, _add2((dv[b0], dv[b0 + 1]), (ndl, ndl)))
+                        grad23 = _mul2(prob23, _add2((dv[b0 + 2], dv[b0 + 3]), (ndl, ndl)))
+                        grad45 = _mul2(prob45, _add2((dv[b0 + 4], dv[b0 + 5]), (ndl, ndl)))
+                        grad67 = _mul2(prob67, _add2((dv[b0 + 6], dv[b0 + 7]), (ndl, ndl)))
+                        dv[b0], dv[b0 + 1] = grad01
+                        dv[b0 + 2], dv[b0 + 3] = grad23
+                        dv[b0 + 4], dv[b0 + 5] = grad45
+                        dv[b0 + 6], dv[b0 + 7] = grad67
+                        m0 = _max3abs(m0, grad01[0], grad01[1])
+                        m1 = _max3abs(m1, grad23[0], grad23[1])
+                        m0 = _max3abs(m0, grad45[0], grad45[1])
+                        m1 = _max3abs(m1, grad67[0], grad67[1])
+                    e, rcp = _e8m0_ceil(_max_ftz(m0, m1))
+                    rc = (rcp, rcp)
+                    dw = []
+                    for b0 in cutlass.range_constexpr(0, 32, 8):
+                        quant01 = _mul2((dv[b0], dv[b0 + 1]), rc)
+                        quant23 = _mul2((dv[b0 + 2], dv[b0 + 3]), rc)
+                        quant45 = _mul2((dv[b0 + 4], dv[b0 + 5]), rc)
+                        quant67 = _mul2((dv[b0 + 6], dv[b0 + 7]), rc)
+                        dw.append(_pack_e4m3x4(quant01[0], quant01[1], quant23[0], quant23[1]))
+                        dw.append(_pack_e4m3x4(quant45[0], quant45[1], quant67[0], quant67[1]))
+                    _mbar_wait_if(Uint32(t > 0), _a(sm, "p_empty"), (t - Uint32(1)) & Uint32(1))
+                    _tc_fence_after()
+                    _tm_st8(trow + Uint32(_G.TB_DS) + cq * Uint32(8), dw)
+                    _tm_st1(tsfds, e)
+                    _tm_wait_st()
+                    _tc_fence_before()
+                    _mbar_arrive(_a(sm, "p_full"))
                 t = t + Uint32(1)
-            # epilogue of unit k: read the accumulator, release it, convert, and hand the bf16 tile to the unit warp
-            # (TMA store) through the staging buffer (free: the next unit was copied out of it at k's last tile)
-            barrier.wait(_mbar_ptr(_a(sm, "done")), Uint32(k) & Uint32(1), spin=True)
-            _tc_fence_after()
-            acc = [Uint32(x).bitcast(Float32) for x in _tm_ld32(trow + Uint32(_G.TB_DQ) + cq * Uint32(32))]
-            _tm_wait_ld()
-            _tc_fence_before()
-            cute.arch.sync_warp()
-            _mbar_arrive_if(is_l0, _a(sm, "dq_free"))
-            if cutlass.const_expr(AMAX):
-                for i in cutlass.range_constexpr(32):
-                    amq = _max_ftz(amq, _abs_ftz(acc[i]))
-            pk = [fp32_to_fp16(acc[2 * i], acc[2 * i + 1], dtype=cutlass.BFloat16) for i in range(16)]
-            hb = _a(sm, "stq") + (cq >> 1) * Uint32(B_TILE) + r * Uint32(128)
-            for i in cutlass.range_constexpr(4):
-                c = (cq & Uint32(1)) * Uint32(4) + Uint32(i)
-                _sts128(hb + ((c ^ (r & Uint32(7))) << 4), pk[4 * i], pk[4 * i + 1], pk[4 * i + 2], pk[4 * i + 3])
-            cute.arch.fence_proxy("async.shared", space="cta")
-            cute.arch.sync_warp()
-            _mbar_arrive_if(is_l0, _a(sm, "dq_staged"))
+            if cutlass.const_expr(P0):
+                # pass 0 epilogue of unit k: the four 32-key warps of a row (cq 0..3) hold partial sums; warps cq 1..3 store
+                # theirs, warps cq 0 add them in the fixed order cq 0, 1, 2, 3 and store delta and -delta * scale / 256
+                _mbar_wait_if(Uint32(k > 0), _a(sm, "p0_free"), Uint32(k - 1) & Uint32(1))
+                if cq != Uint32(0):
+                    _sts128(
+                        _a(sm, "p0red") + ((cq - Uint32(1)) * Uint32(128) + r) * Uint32(16),
+                        Float32(sp).bitcast(Uint32),
+                        Float32(spd).bitcast(Uint32),
+                        Uint32(0),
+                        Uint32(0),
+                    )
+                _mbar_arrive(_a(sm, "p0_full"))
+                if cq == Uint32(0):
+                    barrier.wait(_mbar_ptr(_a(sm, "p0_full")), Uint32(k) & Uint32(1), spin=True)
+                    ws1 = _lds128(_a(sm, "p0red") + r * Uint32(16))
+                    ws2 = _lds128(_a(sm, "p0red") + (Uint32(128) + r) * Uint32(16))
+                    ws3 = _lds128(_a(sm, "p0red") + (Uint32(256) + r) * Uint32(16))
+                    tp = _add_ftz(_add_ftz(_add_ftz(sp, Uint32(ws1[0]).bitcast(Float32)), Uint32(ws2[0]).bitcast(Float32)), Uint32(ws3[0]).bitcast(Float32))
+                    tpd = _add_ftz(_add_ftz(_add_ftz(spd, Uint32(ws1[1]).bitcast(Float32)), Uint32(ws2[1]).bitcast(Float32)), Uint32(ws3[1]).bitcast(Float32))
+                    consume_then_arrive(_mbar_ptr(_a(sm, "p0_free")), (ws1, ws2, ws3), rz)
+                    # rows without a visible key (query rows >= S of a tail build: LSE copy +inf, P = 0) get delta = 0
+                    ok = Uint32(tp > Float32(0.0))
+                    dl = _select_f32(ok, tpd / _select_f32(ok, tp, Float32(1.0)), Float32(0.0))
+                    wrow = (_wsrow(g, _unit_head(g, p), _unit_s0(g, p, crank)) + Int64(r)) * Int64(4)
+                    st_global(delta + wrow, Float32(dl), Float32)
+                    st_global(ndelta + wrow, Float32(_mul_ftz(dl, Float32(g.ndelta_scale))), Float32)
+            else:
+                # epilogue of unit k: read the accumulator, release it, convert, and hand the bf16 tile to the unit warp
+                # (TMA store) through the staging buffer (free: the next unit was copied out of it at k's last tile)
+                barrier.wait(_mbar_ptr(_a(sm, "done")), Uint32(k) & Uint32(1), spin=True)
+                _tc_fence_after()
+                acc = [Uint32(x).bitcast(Float32) for x in _tm_ld32(trow + Uint32(_G.TB_DQ) + cq * Uint32(32))]
+                _tm_wait_ld()
+                _tc_fence_before()
+                cute.arch.sync_warp()
+                _mbar_arrive_if(is_l0, _a(sm, "dq_free"))
+                if cutlass.const_expr(AMAX):
+                    for i in cutlass.range_constexpr(32):
+                        amq = _max_ftz(amq, _abs_ftz(acc[i]))
+                pk = [fp32_to_fp16(acc[2 * i], acc[2 * i + 1], dtype=cutlass.BFloat16) for i in range(16)]
+                hb = _a(sm, "stq") + (cq >> 1) * Uint32(B_TILE) + r * Uint32(128)
+                for i in cutlass.range_constexpr(4):
+                    c = (cq & Uint32(1)) * Uint32(4) + Uint32(i)
+                    _sts128(hb + ((c ^ (r & Uint32(7))) << 4), pk[4 * i], pk[4 * i + 1], pk[4 * i + 2], pk[4 * i + 3])
+                cute.arch.fence_proxy("async.shared", space="cta")
+                cute.arch.sync_warp()
+                _mbar_arrive_if(is_l0, _a(sm, "dq_staged"))
             p = pn
             if p >= 0:
                 pn = _read_unit(sm, k + 2)
                 _release_unit(sm, k + 2, pn, rz, pred=(lane == Uint32(0)))
             k = k + 1
-        if cutlass.const_expr(AMAX):
+        if cutlass.const_expr(AMAX and not P0):
             m = amq
             for off in cutlass.range_constexpr(5):
                 m = _max_ftz(m, prims.shfl_sync(thread_mask=0xFFFFFFFF, val=m, offset=16 >> off, mask_and_clamp=0x1F, kind=prims.Shfl.BFLY))

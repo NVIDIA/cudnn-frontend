@@ -322,6 +322,9 @@ class Capabilities:
     # half-precision gradients and do not produce these; a graph requesting
     # one (set_output(True)) is declined rather than left with garbage.
     amax_dgrad: bool = False
+    # MXFP8 backward: ``sdpa_mxfp8_backward(delta_mode="matched")`` (delta formed from the backward's own quantized
+    # operands by an extra pass).  Numerics-changing, so a row without the pass declines a graph that asks for it.
+    delta_matched: bool = False
 
     # optional features a backward graph may request
     gqa: bool = False  # h_q != h_kv
@@ -560,6 +563,8 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
             else "per-tensor FP8 (sdpa_fp8_backward)" if capabilities.is_fp8 else "half (fp16/bf16) sdpa_backward"
         )
         return f"this engine serves only {quant} graphs"
+    if facts.delta_mode == "matched" and not capabilities.delta_matched:
+        return "delta_mode='matched' is not wired in this engine's kernels"
     if capabilities.dqk_ge_dv and not capabilities.independent_head_dims:
         if facts.d_qk < facts.d_v:
             return f"D_QK must be >= D_V; graph has D_QK={facts.d_qk}/D_V={facts.d_v}"
@@ -1585,6 +1590,8 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
         # declines THD at eligibility, the SM107 one serves it).
         **_thd_ctor_facts(facts, stats_geom),
         **({"amax_requested": tuple(name for name, tensor in amaxes.items() if tensor is not None)} if spec.capabilities.amax_dgrad else {}),
+        # forwarded only when asked for: the row's delta_matched claim gated it, so only an adapter declaring it sees it
+        **({"delta_mode": facts.delta_mode} if facts.delta_mode == "matched" else {}),
     )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
     api.compile()
@@ -1671,6 +1678,7 @@ def _sm100_d128_mxfp8_spec() -> EngineSpec:
             out_dtypes=frozenset({cudnn.data_type.BFLOAT16}),
             is_mxfp8=True,
             amax_dgrad=True,
+            delta_matched=True,
             gqa=True,
             causal=True,
             bottom_right=True,  # S_q == S_kv only (declaration check): the bottom-right diagonal is the top-left one

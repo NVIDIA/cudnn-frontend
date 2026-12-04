@@ -54,20 +54,27 @@ def chain_host(q: Int64, k: Int64, v: Int64, o: Int64, do: Int64, stats: Int64, 
     tdk = _rows_map(dk, cutlass.BFloat16, 2, 64, tmap.TensorMapL2Promotion.none, g.nhkv, g)
     tdv = _rows_map(dv, cutlass.BFloat16, 2, 64, tmap.TensorMapL2Promotion.none, g.nhkv, g)
     tdq = _rows_map(dq, cutlass.BFloat16, 2, 64, tmap.TensorMapL2Promotion.none, g.nhq, g)
+    if cutlass.const_expr(g.matched):
+        # pass 0 (delta_mode="matched"): the dQ kernel's delta-only specialisation overwrites prep's delta / -delta rows with
+        # sum_j P dP / sum_j P of this backward's own quantized operands before dK/dV and dQ read them
+        lse0 = ws + Int64(12 * rows) if cutlass.const_expr(g.tail) else stats
+        dq_kernel(
+            tk, tv, tkt, tq, tdo, tdq, sf_q, sf_do, sf_k, sf_v, sf_k_t, lse0, ws, ws + Int64(16 * rows + 4), amax_dq, g, Int32(0), ws + Int64(8 * rows), True
+        ).launch(grid=(dq_clusters * 2, 1, 1), block=(_G.P_NTHREADS, 1, 1), cluster=(2, 1, 1), smem=_G.SMEM_P, stream=stream, use_pdl=True)
     dkdv_kernel(tq, tdo, tdot, tqt, tdk, tdv, k, v, sf_q, sf_do, sf_do_t, sf_q_t, sf_k, sf_v, ws + Int64(4 * rows), ws + Int64(8 * rows),
                 amax_dk, amax_dv, g, ks, cl).launch(grid=(kv_grid, 1, 1), block=(_G.A_NTHREADS, 1, 1), cluster=(cl, 1, 1), smem=_G.SMEM_A,
                                                     stream=stream, use_pdl=True)  # fmt: skip
     lse = ws + Int64(12 * rows) if cutlass.const_expr(g.tail) else stats
-    dq_kernel(tk, tv, tkt, tq, tdo, tdq, sf_q, sf_do, sf_k, sf_v, sf_k_t, lse, ws, ws + Int64(16 * rows), amax_dq, g, Int32(0)).launch(
-        grid=(dq_clusters * 2, 1, 1), block=(_G.P_NTHREADS, 1, 1), cluster=(2, 1, 1), smem=_G.SMEM_P, stream=stream, use_pdl=True
-    )
+    dq_kernel(
+        tk, tv, tkt, tq, tdo, tdq, sf_q, sf_do, sf_k, sf_v, sf_k_t, lse, ws, ws + Int64(16 * rows), amax_dq, g, Int32(0), ws + Int64(8 * rows), False
+    ).launch(grid=(dq_clusters * 2, 1, 1), block=(_G.P_NTHREADS, 1, 1), cluster=(2, 1, 1), smem=_G.SMEM_P, stream=stream, use_pdl=True)
 
 
 # ptxas -O2: at -O3 ptxas allocates this PTX into 96 registers (the cap with 18 warps per CTA) with ~200 bytes of
 # spills in the dK/dV softmax and MMA loops and runs more than 10 % slower; -O2 compiles every kernel of the chain
 # without spills (measured on B300).
 CHAIN_OPTIONS = "--enable-tvm-ffi --gpu-arch sm_{sm}a --ptxas-options=-O2"  # sm: 100 or 103, the device the plan targets
-CHAIN_ABI = 1  # part of the cache key: bump when chain_host's arguments change
+CHAIN_ABI = 2  # part of the cache key: bump when chain_host's arguments change
 
 
 def compile_chain(g, ks: int, cl: int, sm: int = 103):
