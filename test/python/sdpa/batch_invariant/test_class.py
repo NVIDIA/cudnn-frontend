@@ -96,6 +96,25 @@ def test_batch_past_one_planning_round():
     assert_rows_equal(ref, {key: rows[key] for key in ref}, "base requests among 1100+ Q tiles")
 
 
+@pytest.mark.parametrize(
+    "D",
+    [pytest.param(128, marks=pytest.mark.L0), pytest.param(64, marks=pytest.mark.L1), pytest.param(256, marks=pytest.mark.L1)],
+)
+def test_decode_bodies_store_the_same_bits(D, monkeypatch):
+    """A decode batch (one and two query tokens, at most eight rows per unit) stores the same bytes through the row body,
+    the swap-AB body and its gather placement over small pages: the bodies are placements."""
+    from cudnn.sdpa.batch_invariant import launch
+
+    page = launch.GATHER_PAGE_MAX[D]
+    p = Problem(D, 8, 2, [(1, 3000), (2, 700), (1, 1), (2, 513)], seed=7)
+    rows = {}
+    for body in (launch.BODY_ROW, launch.BODY_SWAPS, launch.BODY_GATHER):
+        monkeypatch.setattr(launch, "body_of", lambda shape, body=body: body)
+        rows[body] = dense(p, page=page, sinks=True).launch(p)
+    assert_rows_equal(rows[launch.BODY_ROW], rows[launch.BODY_SWAPS], "swap-AB body")
+    assert_rows_equal(rows[launch.BODY_ROW], rows[launch.BODY_GATHER], "gather placement")
+
+
 @pytest.mark.L0
 def test_stats_base_and_sinks():
     """Base-2 Stats are a placement of the same row (O unchanged); with sinks every member stays within the FP64 bound."""

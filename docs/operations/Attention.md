@@ -702,7 +702,8 @@ token. The engine serves BF16 Q/K/V/O at D64, D128 and D256 (GQA groups 1 to 128
 ragged or paged K/V (one or two page tables, page sizes 1 to 128), every port at its own origins, bottom-right causal
 masks with an optional left window or no mask, per-sequence lengths, sinks, and Stats in base e or base 2, with a
 positive float `attn_scale`. It takes no knobs: each execute plans its work on the device from the lengths, offsets and
-page tables in the bound buffers, so a captured CUDA graph replays over new lengths. A row without a key stores O = +0
+page tables in the bound buffers, so a captured CUDA graph replays over new lengths. Decode-sized graphs (at most eight
+rows per KV head and Q tile) run the class's swap-AB body; every body stores the same bits. A row without a key stores O = +0
 and Stats = -inf, or the sink logit. A graph it cannot serve raises `cudnnGraphNotSupportedError`. See
 [the SM100 support page](../../python/cudnn/sdpa/frost/support/sm100.md#batch-invariant-class) and
 [determinism](determinism.md#sm100--sm103--sm107-batch-invariant-sdpa-forward).

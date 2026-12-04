@@ -276,14 +276,14 @@ class StaticPlan:
         mask_mode: str = MASK_CAUSAL,
     ):
         """``mask_mode`` (keyword-only; ``spec.MASK_MODES``): what a row sees, a compile-time constant of the body
-        (``compile.kernel_name``); the causal mode's code is unchanged. Causal rows see ``[0, p]``, or ``[max(0, p -
+        (``launch.row_body_name``); the causal mode's code is unchanged. Causal rows see ``[0, p]``, or ``[max(0, p -
         window_left), p]`` with a window; ``"non_causal"`` rows see every key of the request, ``[0, kv_len)`` (the causal masking
         code at the request's last position, no window). ``"key_set"``, the explicit-key-set class: the softmax reads
         every row's visible keys of a tile as bits (the key-set words of the request's row-visibility block, ``plan.F_VIS``). Under
         every mode whose keys are data (``keys_are_data``) the correction stores ``+0`` for a row without a visible key and the
         in-kernel chunk fold takes the present chunks from the partials.
         ``hw_rowmax``: the softmax takes a tile's row maximum from the TMEM load itself (``tcgen05.ld.red``, the parts that
-        have it) instead of the register tree -- the same exact maximum; part of the kernel's identity (``compile.kernel_name``)."""
+        have it) instead of the register tree -- the same exact maximum; part of the kernel's identity (``launch.row_body_name``)."""
         self.hw_rowmax = hw_rowmax
         self.mask_mode = check_mask_mode(mask_mode)
         self.keys_are_data = keys_are_data(mask_mode)
@@ -335,7 +335,7 @@ class StaticPlan:
         assert not q2 or (n_wg == 2 and D in (64, 128)), (q2, n_wg, D)
         self.q2 = q2
         # the shared-memory capacity the smem plan is checked against (the execution device's, ``arch_smem_cap``): the paired
-        # placement at D = 128 fits 328 KB parts only, so the capacity is part of the kernel's identity (compile.kernel_name)
+        # placement at D = 128 fits 328 KB parts only, so the capacity is part of the kernel's identity (launch.row_body_name)
         assert cap, "the shared-memory capacity of the execution device (arch_smem_cap) is required"
         self.cap = cap
         # ragged: the K / V of every request packed along the token dimension, viewed as ONE page of total_kv tokens; the producer's

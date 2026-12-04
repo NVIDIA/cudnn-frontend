@@ -64,6 +64,30 @@ def test_paged_decode(D):
     assert_rows_equal(flashinfer_rows(p, "decode", page=16), dense(p, page=16, stats_log2=True).launch(p), "dense decode over paged K/V")
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_paged_decode_small_pages(D):
+    """Pages small enough for the swap-AB body's gather placement."""
+    from cudnn.sdpa.batch_invariant.launch import GATHER_PAGE_MAX
+
+    _flashinfer()
+    Hq, Hkv, lens = _DECODE[D]
+    p = Problem(D, Hq, Hkv, lens, seed=20 + D)
+    page = GATHER_PAGE_MAX[D]
+    assert_rows_equal(flashinfer_rows(p, "decode", page=page), dense(p, page=page, stats_log2=True).launch(p), f"dense decode, {page}-key pages")
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_thd_decode(D):
+    """THD queries of one and two tokens per request (the swap-AB body) over paged and ragged K/V."""
+    _flashinfer()
+    Hq, Hkv, _ = _DECODE[D]
+    p = Problem(D, Hq, Hkv, [(1, 900), (2, 3000), (1, 1)] if Hq // Hkv <= 4 else [(1, 900), (1, 3000), (1, 1)], seed=30 + D)
+    assert_rows_equal(flashinfer_rows(p, "paged", page=16), thd(p, page=16, stats_log2=True).launch(p), "THD decode over paged K/V")
+    assert_rows_equal(flashinfer_rows(p, "ragged"), thd(p, stats_log2=True).launch(p), "THD decode over ragged K/V")
+
+
 @pytest.mark.L1
 @pytest.mark.parametrize("D", [64, 128, 256])
 @pytest.mark.parametrize(

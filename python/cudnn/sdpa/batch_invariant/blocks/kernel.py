@@ -216,14 +216,14 @@ class AttentionKernel:
         mask_mode: str = MASK_CAUSAL,
         sinks: bool = False,
         fixed: bool = False,
-        pdl: bool = False,
+        tables_pdl: bool = False,
     ):
         self.mask_mode = mask_mode  # what a row sees (compile-time; spec.MASK_MODES)
         self.sinks = sinks  # the sink step where a row is completed: a kernel of its own
         self.fixed = fixed  # a fixed launch: the unit count and the walking CTAs are read from the counts table
         # launched as a programmatic dependent of the kernel that writes the tables (a fixed launch's planner): the prologue
         # runs while that grid does, and every table read waits for it
-        self.pdl = pdl
+        self.tables_pdl = tables_pdl
         self.D, self.g, self.page, self.kv_slots, self.n_wg, self.q2, self.ragged = (
             D,
             g,
@@ -350,7 +350,7 @@ class AttentionKernel:
             cluster=[1, 1, 1],
             stream=stream,
             min_blocks_per_mp=1,
-            use_pdl=self.pdl,
+            use_pdl=self.tables_pdl,
         )
 
     # ------------------------------------------------------------------ device
@@ -412,7 +412,7 @@ class AttentionKernel:
         grid_size, _, _ = cute.arch.grid_dim()
         first = bidx
         walk = grid_size
-        if cutlass.const_expr(self.fixed and not self.pdl):
+        if cutlass.const_expr(self.fixed and not self.tables_pdl):
             # a fixed launch: the plan's unit count, from its counts table. A CTA beyond it walks no unit (no TMA load, no
             # global store). The walk is the launch grid's (the row body's plans have no grid of their own), so nothing
             # else stays live through the unit walk
@@ -554,7 +554,7 @@ class AttentionKernel:
         tSrK = qks_thr_mma.make_fragment_B(sK)  # (MMA, MMA_N, MMA_K, SLOT): one ring slot of K
         tOrV = pv_thr_mma.make_fragment_B(sV)  # (MMA, MMA_N, MMA_K, SLOT): one ring slot of V (K = slot_keys)
         pipeline_init_wait()
-        if cutlass.const_expr(self.pdl):
+        if cutlass.const_expr(self.tables_pdl):
             # the tables (and the counts) are complete and visible once the grid that writes them is; no operand or table is
             # read before this
             cute.arch.griddepcontrol_wait()

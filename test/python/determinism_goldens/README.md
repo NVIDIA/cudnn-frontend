@@ -86,7 +86,8 @@ engine replaces them.
 | Page sizes 1 to 128, NHD and HND pages, one or two page tables, ragged and dense K/V, THD ports at independent int32 / int64 origins with spare tokens between sequences, dense BHSD ports | Matched bytewise; no gap row written |
 | Chunked prefill (cuts at 300, 512, 1099), rows without a key (a request without keys, a causal request with fewer keys than query tokens), a launch whose split plan exceeds its partials budget, replays over new lengths | Matched bytewise; empty rows store O = +0 and Stats = -inf or the sink logit |
 | A batch's requests inside a batch of more than 1,024 Q tiles (the device planner takes it in several rounds) | Matched bytewise |
-| FlashInfer parity at planner extremes (not in the suite: FlashInfer 2464c35d8 on the same requests): 1,024 Q tiles in one round, 1,120 and 1,088 ragged Q tiles over several rounds (D64 / D128, causal, windowed with sinks, non-causal), D256 decode of 1,100 requests of 100 to 1,500 keys (every multi-chunk tile split), D128 decode of 16 x 32K keys (8,192 split units) | 22 of 22 matched bytewise |
+| Decode batches of one and two query tokens through the row body, the swap-AB body and its gather placement (each forced), D64 / D128 / D256; FlashInfer decode at 2- and 4-key pages (the gather placement) and THD decode over paged and ragged K/V | Matched bytewise |
+| FlashInfer parity at planner extremes (not in the suite: FlashInfer 2464c35d8 on the same requests): 1,024 Q tiles in one round, 1,120 and 1,088 ragged Q tiles over several rounds (D64 / D128, causal, windowed with sinks, non-causal), D256 decode of 1,100 requests of 100 to 1,500 keys (every multi-chunk tile split), D128 decode of 16 x 32K keys (8,192 split units); swap-AB shapes: THD decode over 4- to 16-key pages and ragged K/V, dense decode over 1- to 128-key pages, D64 / D128 / D256 | 66 of 66 matched bytewise |
 | FP64 reference | max abs O error below 2e-2, Stats below 1e-4 |
 
 ```bash
@@ -94,8 +95,9 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/sdpa/batch_invar
     python -m pytest -n0 -q -rs -m 'L0 or L1' sdpa/batch_invariant/ sdpa/frost/test_sdpa_fwd_bi.py
 ```
 
-With FlashInfer at the port's commit importable (for the parity cases): 84 passed, 12 skipped. The skips are FP16, D512
-and D192 / V128, which are outside the class, and the SM90 class's D128 body-placement cases.
+With FlashInfer at the port's commit importable (for the parity cases): 93 passed, 13 skipped. The skips are FP16, D512
+and D192 / V128, which are outside the class, the SM90 class's D128 body-placement cases and its `KV_CHUNK_SPLIT` fold
+check (this class plans its splits on the device).
 
 SM103 and SM107 are unverified.
 

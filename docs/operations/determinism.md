@@ -1055,7 +1055,8 @@ unsupported, and the split placement serves dense queries, and THD queries over 
 batch-invariant attention class. A row's O and Stats keep their bytes across the dense padded, THD ragged, dense-Q paged
 and THD-Q paged layouts (one or two page tables, NHD or HND pages, page sizes 1 to 128, every port at its own origins),
 full prefill, chunked prefill, decode and multi-token decode of the same token, permuted, isolated and duplicated
-batches, any SM count, the launch's capacity, repeated launches and CUDA Graph replay, including replays over new
+batches, any SM count, the launch's capacity, the attention body (the row body, or the swap-AB body and its gather
+placement for units of at most eight rows), repeated launches and CUDA Graph replay, including replays over new
 lengths, for BF16 at D64, D128 and D256, with request lengths that cross the class's 512-key chunks, sinks and a left
 window. They equal the bytes of FlashInfer's `batch_invariant=True` paged decode, paged prefill and ragged prefill wrappers
 on the same requests. Unused paged-pool rows hold NaN in these checks. Outputs stay within the usual tolerance of an FP64

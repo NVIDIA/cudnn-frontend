@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 #
-# The capacities and the launch sequence are adapted from FlashInfer's flashinfer/attention/batch_invariant/engine.py
-# (2464c35d8): ``FixedLaunch``, ``default_config``, ``hw_row_max_enabled`` and ``_run_attention_validated``; the
-# row body's kernel name from flashinfer/attention/batch_invariant/blocks/compile.py.
+# The capacities, the body choice and the launch sequence are adapted from FlashInfer's
+# flashinfer/attention/batch_invariant/engine.py (2464c35d8): ``FixedLaunch``, ``default_config``, ``hw_row_max_enabled``,
+# ``SWAPS_MAX_ROWS``, ``GATHER_PAGE_MAX`` and ``_run_attention_validated``; the kernel names from
+# flashinfer/attention/batch_invariant/blocks/compile.py and swaps/compile.py.
 
 """The fixed launch of the batch-invariant attention class behind a graph.
 
@@ -15,8 +16,9 @@ offsets and page tables on the device. :class:`FixedGraphLaunch` therefore fixes
 
 1. the planner (``device_plan.DevicePlan``), which writes the batch's plan and every request's origins into the tables
    and the null rows into the outputs;
-2. the attention kernel (the row body, ``blocks``), which walks the planned units and reads its unit count from the
-   counts table;
+2. the attention kernel, which walks the planned units and reads its unit count from the counts table: the swap-AB
+   body (``swaps``) when every unit has at most ``SWAPS_MAX_ROWS`` live rows -- in its gather placement over a pool of
+   small pages --, else the row body (``blocks``); a placement chosen at build (:func:`body_of`);
 3. the split-KV fixup (``fixup``), which folds the split groups the attention kernel left to it.
 
 No host memory is read, no device memory is allocated and nothing is synchronized: the workspace is the caller's
@@ -61,6 +63,16 @@ PARTIALS_BYTES_MAX = 256 << 20
 HW_ROW_MAX_MAX_D = 128
 #: CTAs of the planner launch that write null rows (beside the planning CTA).
 NULL_ROW_CTAS_MAX = 64
+#: Units of at most this many live rows run the swap-AB body (FlashInfer's ``SWAPS_MAX_ROWS``: keys on the MMA M axis, the
+#: rows on an 8-wide N); wider units keep the row body. A placement: every body stores the same bits.
+SWAPS_MAX_ROWS = 8
+#: Head dims the swap-AB body implements.
+SWAPS_DIMS = (64, 128, 256)
+#: Per head dim: a paged pool of at most this many keys per page runs the swap-AB body's gather placement (FlashInfer's
+#: ``GATHER_PAGE_MAX``: gather warps copy V and part of K through the page table beside the K boxes).
+GATHER_PAGE_MAX = {64: 2, 128: 4, 256: 4}
+#: The attention kernel of a launch: the row body, the swap-AB body, or the swap-AB body's gather placement.
+BODY_ROW, BODY_SWAPS, BODY_GATHER = "row", "swaps", "gather"
 _ALIGN = 256
 
 
@@ -72,6 +84,23 @@ def hw_row_max_enabled(cc, D: int) -> bool:
 
 def _align(n: int) -> int:
     return -(-n // _ALIGN) * _ALIGN
+
+
+def rows_per_unit(shape: "LaunchShape") -> int:
+    """The live rows of a launch's widest unit: one Q tile's tokens (at most the query tokens of one request) times the group."""
+    per_request = max(0, min(shape.max_q_per_request, shape.max_rows))
+    return max(1, min(shape.tpt, per_request) * shape.g)
+
+
+def body_of(shape: "LaunchShape") -> str:
+    """The attention kernel of a launch, fixed at build like FlashInfer's ``FixedLaunch``: the swap-AB body when every unit of
+    every batch has at most ``SWAPS_MAX_ROWS`` live rows (a decode-shaped graph), in its gather placement over a paged pool of
+    small pages, else the row body."""
+    if shape.D not in SWAPS_DIMS or rows_per_unit(shape) > SWAPS_MAX_ROWS:
+        return BODY_ROW
+    if not shape.ragged_kv and shape.page <= GATHER_PAGE_MAX[shape.D]:
+        return BODY_GATHER
+    return BODY_SWAPS
 
 
 @dataclass(frozen=True)
@@ -125,12 +154,14 @@ class Capacities:
         tiles = -(-shape.max_rows // tpt) + shape.batch - 1 if shape.max_rows else 0
         tiles = min(tiles, shape.batch * -(-per_request // tpt))
         fused_units = shape.Hkv * tiles
-        self.rows_max = max(1, min(tpt, per_request) * g)
+        self.rows_max = rows_per_unit(shape)
+        self.body = body_of(shape)
+        swaps = self.body != BODY_ROW
         # the largest split plan of the declared extents (device_plan.DevicePlan.split): every split tile has one unit per
         # chunk and one partial row per row and chunk; narrow tiles (at most INKERNEL_MAX_ROWS rows) split while the batch
         # has fewer than 2 x SM tiles (every narrow tile when O_m is off TMEM), wide ones below SM / WIDE_SPLIT_SM_FRACTION
         chunks = max(1, -(-shape.max_kv // chunk_len(shape.D)) if shape.max_kv else 1)
-        narrow_tiles = min(fused_units, 2 * sm - 1) if om_in_tmem(shape.D) else fused_units
+        narrow_tiles = min(fused_units, 2 * sm - 1) if om_in_tmem(shape.D) or swaps else fused_units
         wide_tiles = min(fused_units, (sm - 1) // WIDE_SPLIT_SM_FRACTION) if self.rows_max > INKERNEL_MAX_ROWS else 0
         split_units = max(narrow_tiles, wide_tiles) * chunks
         split_rows = max(narrow_tiles * min(INKERNEL_MAX_ROWS, self.rows_max), wide_tiles * self.rows_max) * chunks
@@ -146,7 +177,8 @@ class Capacities:
             self.fixup_grid_y = max(1, min(self.fixup_cap, max(1, FIXUP_BLOCKS_PER_SM * sm // row_blocks)))
         # the split partials, bounded by PARTIALS_BYTES_MAX
         self.row_budget = max(1, min(split_rows, PARTIALS_BYTES_MAX // (4 * ws_row(shape.D))))
-        self.scratch_floats = self.grid * om_scratch_blocks(shape.D) * 128 * shape.D if om_scratch_blocks(shape.D) else 1
+        # O_m off TMEM (the row body at D = 256): a per-CTA scratch; the swap-AB body keeps O_m in TMEM
+        self.scratch_floats = self.grid * om_scratch_blocks(shape.D) * 128 * shape.D if om_scratch_blocks(shape.D) and not swaps else 1
         self.null_ctas = max(1, min(shape.batch, NULL_ROW_CTAS_MAX))
         # the planner's unit sort: a unit's KV tile count (at most max_kv's), shifted to fit SORT_BUCKETS buckets
         max_key = -(-max(0, shape.max_kv) // TILE_KEYS)
@@ -207,12 +239,14 @@ def _vec(dtype, addr, n, align):
     return cute.make_tensor(cute.make_ptr(dtype, addr, cute.AddressSpace.gmem, assumed_align=align), cute.make_layout((n,), stride=(1,)))
 
 
-class RowBodyEntry:
-    """The row body behind raw device addresses: the tensors of its operands, built in the trace with the shapes,
-    strides, divisibilities and alignments the body's TMA and stores assume, then the body's own ``__call__``."""
+class BodyEntry:
+    """The attention kernel (the row body, or with ``swaps`` the swap-AB body) behind raw device addresses: the tensors of
+    its operands, built in the trace with the shapes, strides, divisibilities and alignments the body's TMA and stores
+    assume, then the body's own ``__call__``. Both bodies read the same tables; the swap-AB body keeps O_m in TMEM (no
+    scratch) and takes K's page-table rows from the descriptors (no K ``kv_indptr``)."""
 
-    def __init__(self, body, D: int, page: int, ragged: bool):
-        self.body, self.D, self.page, self.ragged = body, D, page, ragged
+    def __init__(self, body, D: int, page: int, ragged: bool, swaps: bool = False):
+        self.body, self.D, self.page, self.ragged, self.swaps = body, D, page, ragged, swaps
 
     @cute.jit
     def __call__(
@@ -285,42 +319,82 @@ class RowBodyEntry:
         mV = cute.make_tensor(
             cute.make_ptr(BFloat16, v_addr, cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((D, v_page, Hkv, num_pages), stride=strides)
         )
-        self.body(
-            mQ,
-            mK,
-            mV,
-            _vec(Uint8, unused_addr, Int32(1), 1),
-            _vec(Uint8, unused_addr, Int32(1), 1),
-            row_tensor(BFloat16, o_addr, 16, Hq, o_hs, o_ts, o_tokens, D),
-            row_tensor(Float32, lse_addr, 4, Hq, l_hs, l_ts, l_tokens, None),
-            _vec(Float32, sink_addr, sink_n, 4),
-            _vec(Float32, ws_addr, ws_n, 16),
-            _vec(Float32, scratch_addr, scratch_n, 16),
-            cute.make_tensor(
-                cute.make_ptr(Int32, groups_addr, cute.AddressSpace.gmem, assumed_align=4),
-                cute.make_layout((groups_n, GROUP_FIELDS), stride=(GROUP_FIELDS, 1)),
-            ),
-            _vec(Int32, counters_addr, counters_n, 4),
-            cute.make_tensor(
-                cute.make_ptr(Int32, desc_addr, cute.AddressSpace.gmem, assumed_align=16),
-                cute.make_layout((desc_n, DESC_FIELDS), stride=(DESC_FIELDS, 1)),
-            ),
-            _vec(Int32, indptr_addr, indptr_n, 4),
-            _vec(Int32, indptr_v_addr, indptr_n, 4),
-            _vec(Int32, k_indices_addr, indices_n, 4),
-            _vec(Int32, v_indices_addr, indices_n, 4),
-            _vec(Int32, obase_addr, batch, 4),
-            _vec(Int32, lbase_addr, batch, 4),
-            c,
-            nc,
-            Float32(1.0),
-            window_left,
-            Int32(0),
-            _vec(Int32, counts_addr, Int32(COUNT_FIELDS), 4),
-            grid,
-            lse_mode,
-            stream,
+        mO = row_tensor(BFloat16, o_addr, 16, Hq, o_hs, o_ts, o_tokens, D)
+        mLse = row_tensor(Float32, lse_addr, 4, Hq, l_hs, l_ts, l_tokens, None)
+        mSink = _vec(Float32, sink_addr, sink_n, 4)
+        mWs = _vec(Float32, ws_addr, ws_n, 16)
+        mGroups = cute.make_tensor(
+            cute.make_ptr(Int32, groups_addr, cute.AddressSpace.gmem, assumed_align=4),
+            cute.make_layout((groups_n, GROUP_FIELDS), stride=(GROUP_FIELDS, 1)),
         )
+        mCounters = _vec(Int32, counters_addr, counters_n, 4)
+        mDesc = cute.make_tensor(
+            cute.make_ptr(Int32, desc_addr, cute.AddressSpace.gmem, assumed_align=16),
+            cute.make_layout((desc_n, DESC_FIELDS), stride=(DESC_FIELDS, 1)),
+        )
+        mKvIndptrV = _vec(Int32, indptr_v_addr, indptr_n, 4)
+        mKIndices = _vec(Int32, k_indices_addr, indices_n, 4)
+        mVIndices = _vec(Int32, v_indices_addr, indices_n, 4)
+        mObase = _vec(Int32, obase_addr, batch, 4)
+        mLbase = _vec(Int32, lbase_addr, batch, 4)
+        mCounts = _vec(Int32, counts_addr, Int32(COUNT_FIELDS), 4)
+        if cutlass.const_expr(self.swaps):
+            self.body(
+                mQ,
+                mK,
+                mV,
+                mO,
+                mLse,
+                mSink,
+                mWs,
+                mGroups,
+                mCounters,
+                mDesc,
+                mKIndices,
+                mKvIndptrV,
+                mVIndices,
+                mObase,
+                mLbase,
+                c,
+                nc,
+                window_left,
+                Int32(0),
+                mCounts,
+                grid,
+                lse_mode,
+                stream,
+            )
+        else:
+            self.body(
+                mQ,
+                mK,
+                mV,
+                _vec(Uint8, unused_addr, Int32(1), 1),
+                _vec(Uint8, unused_addr, Int32(1), 1),
+                mO,
+                mLse,
+                mSink,
+                mWs,
+                _vec(Float32, scratch_addr, scratch_n, 16),
+                mGroups,
+                mCounters,
+                mDesc,
+                _vec(Int32, indptr_addr, indptr_n, 4),
+                mKvIndptrV,
+                mKIndices,
+                mVIndices,
+                mObase,
+                mLbase,
+                c,
+                nc,
+                Float32(1.0),
+                window_left,
+                Int32(0),
+                mCounts,
+                grid,
+                lse_mode,
+                stream,
+            )
 
 
 class FixupEntry:
@@ -403,17 +477,7 @@ def row_body_name(D: int, g: int, page: int, kv_slots: int, ragged: bool, hw_row
     )
 
 
-@functools.cache
-def compiled_row_body(D: int, g: int, page: int, ragged: bool, hw_rowmax: bool, cap: int, mask_mode: str, sinks: bool, device: int):
-    """The row body of a fixed launch for CUDA ordinal ``device`` (FlashInfer's default ring, one softmax warpgroup),
-    behind :class:`RowBodyEntry`."""
-    from .blocks.kernel import AttentionKernel
-
-    slots = DEFAULT_RING[D]
-    name = row_body_name(D, g, page, slots, ragged, hw_rowmax, cap, mask_mode, sinks)
-    body = AttentionKernel(D, g, page, slots, 1, False, ragged, hw_rowmax, cap, mask_mode=mask_mode, sinks=sinks, fixed=True, pdl=True)
-    entry = RowBodyEntry(body, D, page, ragged)
-
+def _compile_body(entry: BodyEntry, name: str, device: int):
     def compile_fn():
         i32, i64, f32 = Int32(0), Int64(0), Float32(0.0)
         args = (
@@ -428,6 +492,47 @@ def compiled_row_body(D: int, g: int, page: int, ragged: bool, hw_rowmax: bool, 
         return jit.compile_kernel(entry, *args, cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False), name=name, device=device)
 
     return jit.build_and_load(name, compile_fn, device)
+
+
+@functools.cache
+def compiled_row_body(D: int, g: int, page: int, ragged: bool, hw_rowmax: bool, cap: int, mask_mode: str, sinks: bool, device: int):
+    """The row body of a fixed launch for CUDA ordinal ``device`` (FlashInfer's default ring, one softmax warpgroup),
+    behind :class:`BodyEntry`."""
+    from .blocks.kernel import AttentionKernel
+
+    slots = DEFAULT_RING[D]
+    body = AttentionKernel(D, g, page, slots, 1, False, ragged, hw_rowmax, cap, mask_mode=mask_mode, sinks=sinks, fixed=True, tables_pdl=True)
+    return _compile_body(BodyEntry(body, D, page, ragged), row_body_name(D, g, page, slots, ragged, hw_rowmax, cap, mask_mode, sinks), device)
+
+
+def swaps_body_name(D: int, g: int, page: int, n_pad: int, ragged: bool, cap: int, mask_mode: str, sinks: bool, gather: bool) -> str:
+    """The swap-AB body's kernel name (FlashInfer's ``swaps.compile.kernel_name`` of a fixed launch's body), with ``_pdl`` for
+    its launch as the planner's programmatic dependent."""
+    from .blocks.operands import run_pages, split_pages
+    from .swaps.operands import check_swaps_mask_mode
+
+    return jit.sanitize_symbol_name(
+        f"attn_swaps_d{D}_g{g}_p{page}_n{n_pad}"
+        + ("_rg" if ragged else "")
+        + ("_ga" if gather else "")
+        + ("_sp" if split_pages(page, ragged) and not gather else "")
+        + ("r" if run_pages(page, ragged) and not gather else "")
+        + (f"_c{cap >> 10}" if cap else "")
+        + MASK_SUFFIX[check_swaps_mask_mode(mask_mode)]
+        + ("_sink" if sinks else "")
+        + "_cg_pdl"
+    )
+
+
+@functools.cache
+def compiled_swaps_body(D: int, g: int, page: int, n_pad: int, ragged: bool, cap: int, mask_mode: str, sinks: bool, gather: bool, device: int):
+    """The swap-AB body (``gather``: its gather placement) of a fixed launch for CUDA ordinal ``device``, behind
+    :class:`BodyEntry`."""
+    from .swaps.kernel import SwapsKernel
+
+    body = SwapsKernel(D, g, page, n_pad, ragged, cap, mask_mode=mask_mode, sinks=sinks, fixed=True, gather=gather, tables_pdl=True)
+    name = swaps_body_name(D, g, page, n_pad, ragged, cap, mask_mode, sinks, gather)
+    return _compile_body(BodyEntry(body, D, page, ragged, swaps=True), name, device)
 
 
 @functools.cache
@@ -458,6 +563,7 @@ def compiled_planner(
     off64: tuple,
     smem_scratch: bool,
     threads: int,
+    swaps: bool,
     device: int,
 ):
     """The planner kernel (``device_plan.DevicePlan``) for CUDA ordinal ``device``."""
@@ -470,8 +576,9 @@ def compiled_planner(
         + "".join("8" if wide else "4" for wide in off64)
         + ("_smem" if smem_scratch else "_gmem")
         + f"_t{threads}"
+        + ("_swaps" if swaps else "")
     )
-    planner = DevicePlan(D, g, causal, kv_kind, has_seq_q, has_seq_kv, sinks, off64, smem_scratch, threads)
+    planner = DevicePlan(D, g, causal, kv_kind, has_seq_q, has_seq_kv, sinks, off64, smem_scratch, threads, swaps)
 
     def compile_fn():
         i32, i64 = Int32(0), Int64(0)
@@ -567,8 +674,15 @@ class FixedGraphLaunch:
         self.layout = WorkspaceLayout(shape, self.caps)
         self.c, self.window_left, self.lse_mode = c, window_left, lse_mode
         cap = arch_smem_cap(device)
-        hwm = hw_row_max_enabled(shape.cc, shape.D)
-        self.row_body = compiled_row_body(shape.D, shape.g, shape.page, shape.ragged_kv, hwm, cap, shape.mask_mode, shape.sinks, device)
+        if self.caps.body == BODY_ROW:
+            hwm = hw_row_max_enabled(shape.cc, shape.D)
+            self.attention = compiled_row_body(shape.D, shape.g, shape.page, shape.ragged_kv, hwm, cap, shape.mask_mode, shape.sinks, device)
+        else:
+            from .swaps.operands import n_pad_for
+
+            n_pad = n_pad_for(self.caps.rows_max)
+            gather = self.caps.body == BODY_GATHER
+            self.attention = compiled_swaps_body(shape.D, shape.g, shape.page, n_pad, shape.ragged_kv, cap, shape.mask_mode, shape.sinks, gather, device)
         self.fixup = compiled_fixup(shape.D, shape.g, shape.mask_mode, shape.sinks, device) if self.caps.fixup_cap else None
         kv_kind = KV_TOKENS if shape.ragged_kv else KV_PAGED
         self.planner = compiled_planner(
@@ -582,6 +696,7 @@ class FixedGraphLaunch:
             tuple(off64),
             shape.batch <= SMEM_REQUESTS,
             THREADS_SMALL if self.caps.group_cap <= THREADS_SMALL else THREADS,  # every Q tile in one batch
+            self.caps.body != BODY_ROW,
             device,
         )
 
@@ -648,7 +763,7 @@ class FixedGraphLaunch:
         if ops.total_q == 0:
             return
         ws_floats = max(1, lay.sizes["partials"] // 4)
-        self.row_body(
+        self.attention(
             ops.q,
             ops.q_head_stride,
             ops.q_tok_stride,

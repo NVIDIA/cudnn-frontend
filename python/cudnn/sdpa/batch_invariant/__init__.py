@@ -11,7 +11,7 @@ plan or the SM count -- so prefill, chunked prefill, decode and multi-token deco
 with FlashInfer's batch-invariant paged decode, paged prefill and ragged prefill wrappers.
 
 Modules: the specification (``spec``, ``mma_fold``) over FlashInfer's canonical reduction engine (``canon``) and
-floating-point interface (``fp_interface``), the table layout (``plan``), the kernel bodies (``blocks``: the row body),
+floating-point interface (``fp_interface``), the table layout (``plan``), the kernel bodies (``blocks``: the row body; ``swaps``: the swap-AB body of decode-sized units),
 the split-KV fixup (``fixup``), the LSE member (``lse``), the device-side planner (``device_plan``), the fixed launch
 (``launch``), the graph matcher (``_match``), the CuTe DSL gate (``dsl``) and the engine (``engine``). Light imports
 only: the CuTe DSL modules load when a plan is built.

@@ -74,6 +74,7 @@ from .plan import (
     G_REQ,
     G_ROWS,
     G_SLOT,
+    GRID_LONG_TILES,
     GROUP_FIELDS,
     INKERNEL_MAX_CHUNKS,
     INKERNEL_MAX_CHUNKS_OF,
@@ -82,6 +83,7 @@ from .plan import (
     N_GROUPS,
     N_UNITS,
     N_WALK,
+    STREAM_SAT_FRACTION,
     WIDE_SPLIT_SM_FRACTION,
     om_in_tmem,
 )
@@ -263,8 +265,8 @@ class DevicePlan:
     """The planner kernel of one fixed launch: head dim ``D``, group size ``g``, the mask mode (causal or not), the KV
     layout (``kv_kind``), whether the batch carries per-request lengths, whether the null rows get the sink member's
     values, per port of :data:`PORTS` whether its ragged offsets are int64, whether the per-request scratch lives in
-    shared memory (``smem_scratch``: the batch has at most :data:`SMEM_REQUESTS` request slots), and the CTA's
-    ``threads``."""
+    shared memory (``smem_scratch``: the batch has at most :data:`SMEM_REQUESTS` request slots), the CTA's
+    ``threads``, and whether the launch runs the swap-AB body (``swaps``)."""
 
     def __init__(
         self,
@@ -278,18 +280,23 @@ class DevicePlan:
         off64: tuple,
         smem_scratch: bool,
         threads: int = THREADS,
+        swaps: bool = False,
     ):
         assert kv_kind in (KV_PAGED, KV_TOKENS) and len(off64) == len(PORTS) and threads in (THREADS, THREADS_SMALL)
         self.D, self.g, self.causal, self.kv_kind = D, g, causal, kv_kind
         self.has_seq_q, self.has_seq_kv, self.sinks = has_seq_q, has_seq_kv, sinks
         self.smem_scratch = smem_scratch
         self.threads, self.warps = threads, threads // 32
+        # the swap-AB body's plans (every unit at most SWAPS_MAX_ROWS rows): O_m in TMEM at every head dim, and the swap-AB
+        # unit-kind rule (``split``) and walk (``walk``)
+        self.swaps = swaps
+        self.sat_permille = round(1000 * STREAM_SAT_FRACTION[D]) if swaps else 0
         self.off64 = dict(zip(PORTS, off64))
         self.T = TILE_KEYS
         self.C = chunk_len(D)
         self.tpc = self.C // self.T
         self.tpt = 128 // g
-        self.om_tmem = om_in_tmem(D)
+        self.om_tmem = om_in_tmem(D) or swaps
         self.inkernel_max_chunks = INKERNEL_MAX_CHUNKS if self.om_tmem else INKERNEL_MAX_CHUNKS_OF[D]
 
     @cute.jit
@@ -481,8 +488,17 @@ class DevicePlan:
 
     @cute.jit
     def split(self, rows: Int32, n: Int32, n_tiles: Int32, sm_count: Int32) -> Int32:
-        """``build_array_plan``'s unit kind of a Q tile with ``rows`` live rows over ``n`` chunks (``merge="auto"``, no
-        Swaps batch): 1 for one unit per chunk and a split group, 0 for one unit over every chunk."""
+        """``build_array_plan``'s unit kind of a Q tile with ``rows`` live rows over ``n`` chunks (``merge="auto"``): 1 for
+        one unit per chunk and a split group, 0 for one unit over every chunk. A swap-AB batch splits every multi-chunk
+        tile while its fused units would not reach the HBM rate (fewer tiles than ``STREAM_SAT_FRACTION`` of the SMs): a
+        threshold in place of ``swaps_decide``'s cost model, which makes the same choice on decode batches of equal
+        lengths on the parts it was not grid-fitted on."""
+        if cutlass.const_expr(self.swaps):
+            out = Int32(0)
+            if n > 1:
+                if n_tiles * 1000 < self.sat_permille * sm_count:
+                    out = Int32(1)
+            return out
         narrow = Int32(0)
         if rows <= INKERNEL_MAX_ROWS:
             narrow = Int32(1)
@@ -515,6 +531,27 @@ class DevicePlan:
         if rows <= INKERNEL_MAX_ROWS:
             if n <= self.inkernel_max_chunks:
                 out = Int32(1)
+        return out
+
+    @cute.jit
+    def walk(self, units: Int32, groups: Int32, max_tiles: Int32, grid: Int32) -> Int32:
+        """The CTAs that walk the plan's units. The row body walks the whole launch grid. A fused swap-AB plan takes the
+        grid that spreads its units over the full grid's wave count (``swaps_decide``'s even-waves grid) when its units are
+        long (``GRID_LONG_TILES`` tiles) or the full grid's last wave is under a third full."""
+        full = cutlass.max(Int32(1), cutlass.min(units, grid))
+        out = full
+        if cutlass.const_expr(self.swaps):
+            if groups == 0:
+                if units > grid:
+                    waves = (units + grid - 1) // grid
+                    even = (units + waves - 1) // waves
+                    thin_tail = Int32(0)
+                    if 3 * (units - (waves - 1) * grid) < grid:
+                        thin_tail = Int32(1)
+                    if max_tiles >= GRID_LONG_TILES:
+                        out = even
+                    if thin_tail == 1:
+                        out = even
         return out
 
     @cute.jit
@@ -597,6 +634,9 @@ class DevicePlan:
         s_stage[tidx, _ST_GI] = s_carry[1] + g_before
         s_stage[tidx, _ST_FI] = s_carry[2] + f_before
         s_stage[tidx, _ST_SLOT] = s_carry[3] + w_before
+        if cutlass.const_expr(self.swaps):
+            if t < n_tiles:
+                cute.arch.atomic_max(s_carry.iterator + 5, thi - tlo, scope="cta")
         cute.arch.sync_threads()
         if tidx == 0:
             s_carry[0] = s_carry[0] + u_total
@@ -855,6 +895,7 @@ class DevicePlan:
             if tidx == 0:
                 for f in cutlass.range_constexpr(4):
                     s_carry[f] = Int32(0)  # units, groups, fixup groups, partial rows before the batch
+                s_carry[5] = Int32(0)  # the longest tile (KV tiles) of the swap-AB walk
             cute.arch.sync_threads()
             for base in cutlass.range(0, n_tiles, self.threads):
                 self.stage(base, *stage_args)
@@ -924,7 +965,7 @@ class DevicePlan:
             # phase 4: per batch, every tile's sorted slots, then the unit descriptors one per thread at their slot snaked
             # over the launch's waves (consecutive waves of `waves` units alternate direction: build_array_plan's order);
             # a single batch of tiles is still staged from phase 3
-            waves = cutlass.max(Int32(1), cutlass.min(total_units, grid))
+            waves = self.walk(total_units, n_groups, s_carry[5], grid)
             if tidx == 0:
                 for f in cutlass.range_constexpr(4):
                     s_carry[f] = Int32(0)

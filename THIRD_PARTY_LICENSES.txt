@@ -399,8 +399,8 @@ revision. The fixture selects the device to which the generated inputs are copie
 
 The batch-invariant attention class in python/cudnn/sdpa/batch_invariant/ adapts Apache-2.0
 sources from FlashInfer at commit 2464c35d8c61b499b2e96d4259d9387379415539: the specification,
-table layout, LSE member, split-KV fixup and row body from flashinfer/attention/batch_invariant/
-(spec.py, plan.py, lse.py, fixup.py, blocks/), the bf16 K-fold of
+table layout, LSE member, split-KV fixup, row body and swap-AB body from
+flashinfer/attention/batch_invariant/ (spec.py, plan.py, lse.py, fixup.py, blocks/, swaps/), the bf16 K-fold of
 flashinfer/gemm/batch_invariant/spec.py, the fixed-launch sizing and launch sequence of
 flashinfer/attention/batch_invariant/engine.py, its own copy of the canonical reduction
 engine (canon.py, from flashinfer/batch_invariant/canon.py) and the exact, symbolic and CuTe
