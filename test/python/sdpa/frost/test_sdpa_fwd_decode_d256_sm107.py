@@ -432,7 +432,7 @@ def test_sm107_decode_ring_waits_take_the_module_spin_constant():
 
 def test_sm107_decode_config_twin_backstops():
     """config_sm107.make_cfg_d256_decode: the SM100 record's predicates plus the Rubin ones --
-    the gate / pre-folded scale / other-template records are refused by name, the Rubin prefill
+    the gate / pre-folded scale / other-template / SM100 batch-invariant records are refused by name, the Rubin prefill
     factory refuses a decode record (the loader routes on it first), and both tile widths build."""
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
     from cudnn.sdpa.fwd.config_sm107 import d256_decode_desc_version, make_cfg_d256, make_cfg_d256_decode
@@ -443,6 +443,7 @@ def test_sm107_decode_config_twin_backstops():
         (dict(softmax_scale_prefolded=True), "softmax_scale_prefolded is not wired on the decode tile"),
         (dict(mma_2x2=True), "select other templates"),
         (dict(decode_tile=True), "select other templates"),
+        (dict(batch_invariant=1, paged_kv=True, page_size=64), "no BI arithmetic"),
         (dict(thd_varlen=True), "THD"),
         (dict(pack_gqa=True, qh_per_kh=32), "fit the Q tile"),
         (dict(paged_kv=True, page_size=48), "page_size must be a positive multiple of 8"),

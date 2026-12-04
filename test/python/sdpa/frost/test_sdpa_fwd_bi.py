@@ -22,17 +22,23 @@ from frost_test_utils import _SM, requires_dsl
 # placement serves THD queries over paged K/V.
 _CLASSES = {
     90: ("sdpa_fwd_sm90_bi", True, (64, 256, 512, (192, 128)), True),
-    100: ("sdpa_fwd_sm100_bi", True, (64,), False),
-    103: ("sdpa_fwd_sm100_bi", True, (64,), False),
+    100: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
+    103: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
 }
 pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100 or SM103")]
 
 BI, THD_Q, EXTRA_DIMS, THD_SPLIT = _CLASSES.get(_SM, (None, False, (), False))
 THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if THD_SPLIT else set()
-# Head dims the class serves for paged decode only (its swap-AB placement; no prefill placement yet).
-DECODE_ONLY_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
+# Head dims whose paged decode is also checked across every plan and batch composition (the swap-AB placement's own width).
+DECODE_PLAN_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
+# D256 folds 2048-key chunks: its requests cross them (and the merged-O scratch's merges).
+LENGTHS_D256 = (4500, 2100, 64, 1)
+
+
+def _lengths_for(d):
+    return LENGTHS_D256 if d == 256 else LENGTHS
 
 
 def _io(dtype):
@@ -120,6 +126,7 @@ class _Run:
             self.ws = torch.empty(max(self.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
         self.out["o"].fill_(float("nan"))
         self.out["stats"].fill_(float("nan"))
+        # 255 everywhere: also the D256 merged-O scratch's slot locks, which the binder must reset before the launch.
         self.ws.fill_(255)
         self.g.execute(self.vp, self.ws)
         torch.cuda.synchronize()
@@ -305,7 +312,7 @@ def _layout():
 
 
 def _check_phases(dtype, d, sink_value=None, window=None):
-    reqs = _problem(dtype, d)
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     kw = dict(sink=sink, window=window)
     reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
@@ -317,7 +324,7 @@ def _check_phases(dtype, d, sink_value=None, window=None):
     long_r = 0
     n = reqs[long_r][0].shape[0]
     chunked = [(long_r, 0, 300), (long_r, 300, 512), (long_r, 512, 700), (long_r, 700, n)]
-    decode = [(long_r, p, p + 1) for p in (0, 63, 64, 511, 512, 1023, n - 1)] + [(1, 516, 517)]
+    decode = [(long_r, p, p + 1) for p in sorted({0, 63, 64, 511, 512, 1023, 2047, 2048, 4095, n - 1} & set(range(n)))] + [(1, 516, 517)]
     mtp = [(long_r, 1020, 1025), (1, 513, 517), (2, 60, 64)]
     phases = {
         "dense prefill, batch reversed": _dense(reqs, _full(reqs)[::-1], d, dtype, **kw),
@@ -357,9 +364,12 @@ def test_phases_agree_head_dims(d, dtype):
 
 
 @pytest.mark.L1
+@pytest.mark.parametrize("d", [128, 256])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-def test_phases_agree_with_sink_and_window(dtype):
-    _check_phases(dtype, 128, sink_value=3.0, window=200)
+def test_phases_agree_with_sink_and_window(dtype, d):
+    if d != 128 and d not in EXTRA_DIMS:
+        pytest.skip(f"head dim {d} is outside this arch's class")
+    _check_phases(dtype, d, sink_value=3.0, window=200)
 
 
 @pytest.mark.L0
@@ -411,15 +421,15 @@ def test_batch_composition_plans_and_replay():
 
 @pytest.mark.L0
 @pytest.mark.parametrize("d", [256])
-def test_decode_only_head_dims(d):
-    """A decode-only head dim keeps each row's bits across every offered plan (fused and split), batch order,
-    sub-batches and duplicates, and stays within the usual tolerance of FP64."""
-    if d not in DECODE_ONLY_DIMS:
-        pytest.skip(f"head dim {d} has no decode-only placement on this arch")
+def test_decode_head_dims_every_plan(d):
+    """Paged decode keeps each row's bits across every offered plan (fused and split), batch order, sub-batches and
+    duplicates, and stays within the usual tolerance of FP64."""
+    if d not in DECODE_PLAN_DIMS:
+        pytest.skip(f"head dim {d} is not checked here on this arch")
     dtype = torch.bfloat16
-    reqs = _problem(dtype, d)
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
-    decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, n - 1)] + [(1, 516, 517), (2, 63, 64), (3, 0, 1)]
+    decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, 2047, 2048, n - 1)] + [(1, 516, 517), (1, 2099, 2100), (2, 63, 64), (3, 0, 1)]
     base = _dense(reqs, decode, d, dtype, page=64)
     reference = base.launch()
     exact = _reference(reqs, d)
@@ -556,15 +566,19 @@ def test_unserved_request_raises_instead_of_falling_back(when):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's admission")
-@pytest.mark.parametrize("case", ["d96", "fp8_kv"])
+@pytest.mark.parametrize("case", ["d96", "fp8_kv", "runtime_scale_d256"])
 def test_note_declines_what_the_class_does_not_serve(case):
-    """The class serves exact D64 / D128 with half K/V: a D96 graph and BF16 Q over FP8 K/V get no plan from the note."""
-    d = 96 if case == "d96" else 128
+    """The class serves exact head dims with half K/V and a positive build-time scale: a D96 graph, BF16 Q over FP8 K/V
+    and a runtime (pass-by-value) attn_scale, whose sign is unknown at build, get no plan from the note."""
+    d = {"d96": 96, "runtime_scale_d256": 256}.get(case, 128)
     io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case == "fp8_kv" else cudnn.data_type.BFLOAT16
     g = _graph(torch.bfloat16)
     q = g.tensor(dim=[2, H_Q, 256, d], stride=[256 * H_Q * d, d, H_Q * d, 1], data_type=io)
     k, v = (g.tensor(dim=[2, H_KV, 256, d], stride=[256 * H_KV * d, d, H_KV * d, 1], data_type=kv) for _ in range(2))
-    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5, use_causal_mask=True)
+    scale = d**-0.5
+    if case == "runtime_scale_d256":
+        scale = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True)
     o.set_output(True).set_dim([2, H_Q, 256, d]).set_stride([256 * H_Q * d, d, H_Q * d, 1]).set_data_type(io)
     st.set_output(True).set_dim([2, H_Q, 256, 1]).set_stride([256 * H_Q, 256, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
     g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
@@ -626,7 +640,7 @@ def test_explicit_chunk_split_respects_the_launch_grid(batch):
 def test_every_advertised_decode_plan_builds(d, h_q, s_q):
     """Every plan the note advertises for a dense-Q paged decode step builds, whatever the GQA group: a group the
     placement's 16-row tile cannot pack is offered unpacked only."""
-    if d != 128 and d not in EXTRA_DIMS + DECODE_ONLY_DIMS:
+    if d != 128 and d not in EXTRA_DIMS + DECODE_PLAN_DIMS:
         pytest.skip(f"head dim {d} is outside this arch's class")
     batch, page, pages = 2, 64, 16
     g = _graph(torch.float16)
@@ -829,17 +843,19 @@ def test_keyless_row_stores_the_sink():
 def test_keyless_paged_decode_row_stores_the_sink(d):
     """Paged decode, where every class offers fused and split plans: a keyless row stores O = +0 and the sink logit as
     Stats under every plan, and every plan stores the same bits."""
-    if d != 128 and d not in DECODE_ONLY_DIMS:
+    if d != 128 and d not in DECODE_PLAN_DIMS:
         pytest.skip(f"head dim {d} has no decode-only placement on this arch")
     dtype, b = torch.bfloat16, 2
-    reqs = _problem(dtype, d)
+    # Long enough to cross a chunk at every head dim (2048 keys at D256), so the note offers a split plan.
+    n = _lengths_for(d)[0]
+    reqs = _problem(dtype, d, _lengths_for(d))
     sink = torch.tensor([float("-inf"), 0.9375] * (H_Q // 2), device="cuda").view(1, H_Q, 1, 1)
     g, vp = _graph(dtype), {}
     q = torch.randn(b, H_Q, 1, d, generator=torch.Generator(device="cuda").manual_seed(5), device="cuda").to(dtype)
     qi, si = g.tensor_like(q), g.tensor_like(sink)
     vp.update({qi: q, si: sink})
-    kv, paging = _paged_kv(g, reqs, [(0, 0, 0), (0, 0, 1100)], d, dtype, 64, vp)
-    ql, kl = _lengths(g, [1, 1], vp), _lengths(g, [0, 1100], vp)
+    kv, paging = _paged_kv(g, reqs, [(0, 0, 0), (0, 0, n)], d, dtype, 64, vp)
+    ql, kl = _lengths(g, [1, 1], vp), _lengths(g, [0, n], vp)
     o, st = g.sdpa(
         q=qi,
         k=kv["k"],

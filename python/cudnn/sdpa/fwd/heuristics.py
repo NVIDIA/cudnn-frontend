@@ -4513,12 +4513,14 @@ def _recommend_batch_invariant(kind, facts, offered):
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
     from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
     from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap
+    from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead
 
     # Per class owner: (tile rows, tile keys, the split placement's domain).
     owners = {
         _sm90_bi.NAME: (_sm90_bi, 64, 64, _sm90_bi.split_domain),
         _sm100_bi.NAME: (_sm100_bi, 128, 128, _sm100_bi.split_domain),
         _sm100_bi_swap.NAME: (_sm100_bi_swap, _sm100_bi_swap.QUERY_TILE, 128, _sm100_bi_swap.split_domain),
+        _sm100_bi_lookahead.NAME: (_sm100_bi_lookahead, _sm100_bi_lookahead.QUERY_TILE, 128, _sm100_bi_lookahead.split_domain),
     }
     out = []
     for spec in ENGINE_SPECS:
@@ -4543,9 +4545,17 @@ def _recommend_batch_invariant(kind, facts, offered):
             g = facts.h_q // facts.h_kv
             pack_g = 1
             if packs[0]:
-                # The SM90 body's launched group (whole on its MTP band); a whole group leaves tile_m % G dead rows.
-                pack_g = sm90_pack_group(g, sm90_packs_whole_group(facts), tile_m) if owner is _sm90_bi else gcd(g, tile_m)
-            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q // (tile_m // pack_g))
+                # The launched group: the swap-AB placement packs a KV head's whole group into one unit, the SM90 body its
+                # launched group (whole on its MTP band), the 128-row bodies a divisor of the tile.
+                if spec.name == _sm100_bi_swap.NAME:
+                    pack_g = g
+                elif owner is _sm90_bi:
+                    pack_g = sm90_pack_group(g, sm90_packs_whole_group(facts), tile_m)
+                else:
+                    pack_g = gcd(g, tile_m)
+            # A whole SM90 group leaves tile_m % G dead rows per tile.
+            live_rows = tile_m - tile_m % pack_g if owner is _sm90_bi else tile_m
+            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // live_rows)
             if 2 * units <= (facts.device_sm_count or 132):
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
@@ -4562,7 +4572,7 @@ def _recommend_batch_invariant(kind, facts, offered):
                         sched_policy=sched,
                         tile_m=tile_m,
                         tile_n=tile_n,
-                        cga=1,
+                        cga=2 if spec.name == _sm100_bi_lookahead.NAME else 1,
                         pack_gqa=pack,
                         split_kv=chunks if split else 1,
                         kv_chunk_split=split or None,
@@ -4570,14 +4580,15 @@ def _recommend_batch_invariant(kind, facts, offered):
                     if mismatch(spec.capabilities, facts, knobs) is None:
                         out.append(PlanConfig(engine_id, knobs))
     # The swap-AB placement exponentiates and merges only the live rows. It leads when a KV head's packed rows fit one
-    # unit and either the grid is small (its split leads) or the single-Q body is exp-bound (D64 on cc 10.0); a full grid
-    # at D128, or on cc 10.3, hides the single-Q body's dead rows behind its K/V traffic.
+    # unit and either the grid is small (its split leads), the single-Q body is exp-bound (D64 on cc 10.0), or the
+    # alternative is D256's lookahead pair, whose 128-row tiles a decode step leaves almost empty at any batch. A full
+    # grid at D128, or on cc 10.3, hides the single-Q body's dead rows behind its K/V traffic.
     swap_id = offered.get(_sm100_bi_swap.NAME)
     lead = next((plan for plan in out if plan.engine_id == swap_id), None)
     swap_leads = (
         lead is not None
         and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
-        and (lead.knobs.kv_chunk_split or (facts.d_qk == 64 and tuple(facts.device_cc or ()) == (10, 0)))
+        and (lead.knobs.kv_chunk_split or (facts.d_qk == 64 and tuple(facts.device_cc or ()) == (10, 0)) or facts.d_qk == 256)
     )
     out.sort(key=lambda plan: (plan.engine_id == swap_id) != swap_leads)
     return out if kind == "A" else out[:1]
