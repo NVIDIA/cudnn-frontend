@@ -808,12 +808,16 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
             f"{self._NAME}: d_qk = d_v = {_SM107_D} exactly; got {self.head_dim_qk} / {self.head_dim_v}",
         )
 
+    def _thd_origins_supported(self) -> bool:
+        """Whether this body reads each port's bound THD ragged offsets (independent physical origins)."""
+        return self._THD_ORIGINS_SUPPORTED or self._native_half_d192()
+
     # --- capability backstop ---------------------------------------------------------
     def check_support(self) -> bool:
         """Re-check what the Capabilities row promised (backstops, never the gate)."""
         n = self._NAME
         self._value_error_if(
-            bool(self._thd_ro_spec) and (not self.thd or not (self._THD_ORIGINS_SUPPORTED or self._native_half_d192())),
+            bool(self._thd_ro_spec) and (not self.thd or not self._thd_origins_supported()),
             f"{n}: independent THD origins are not implemented on this row",
         )
         if self._thd_ro_spec:
@@ -1358,7 +1362,11 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
     _PER_BATCH_KV_LENS = True
     # The fp8 body carries the half body's THD leg in e4m3 (module doc, "THD / varlen on the fp8 row").
     _THD_SUPPORTED = True
-    _THD_ORIGINS_SUPPORTED = False
+    _THD_ORIGINS_SUPPORTED = True
+
+    def _thd_origins_supported(self) -> bool:
+        # The shipped e4m3-dS chain reads every port's bound offsets; the bf16-dS twin casts compact operands only.
+        return self._ds_fp8
 
     def __init__(
         self,
@@ -1584,6 +1592,7 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
         amax_dV: Optional[torch.Tensor] = None,
         amax_dP: Optional[torch.Tensor] = None,
         delta_tensor: Optional[torch.Tensor] = None,
+        thd_ragged_offsets=None,
     ) -> None:
         """The standalone twin of the graph plan over the ``sdpa_fp8_backward`` operand set: the
         twelve scalars are 1-element fp32 DEVICE tensors (read in-kernel), an amax tensor is
@@ -1593,9 +1602,12 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
         FINITE -- device data, not validated here); ``delta_tensor`` (appended) exactly when it
         was built with ``external_delta=True``: fp32 contiguous ``external_delta_shape`` in TRUE
         units (module doc; under THD the PACKED head-major ``[1, H_q, ceil128(T_q)]``).  Under THD
-        both length tensors are required in place of the per-batch kv lengths."""
+        both length tensors are required in place of the per-batch kv lengths.  ``thd_ragged_offsets`` (port -> offset tensor)
+        binds exactly the ports the plan declared."""
         self._refuse_unclaimed(seq_q_lens, seq_kv_lens, sink_tensor, dsink_tensor, bias_tensor, dbias_tensor)
         self._check_external_delta(delta_tensor)
+        offsets = dict(thd_ragged_offsets or {})
+        self._value_error_if(set(offsets) != set(self._thd_ro_spec), f"{self._NAME}: bind exactly the declared THD ragged-offset ports")
         given = dict(
             descale_q=descale_q,
             descale_k=descale_k,
@@ -1625,6 +1637,8 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
             # The THD spec's slots 9 / 10 are the two length tensors, then the scalars and the amax, then the delta LAST (slot 27,
             # `prepared_sm107.ROLES_FP8_THD`): bound exactly when the plan was built with external_delta, None-specialized otherwise.
             tensors += (seq_q_lens, seq_kv_lens) + quant + (delta_tensor,)
+            if self._thd_ro_spec:
+                tensors += tuple(offsets.get(port) for port in _prepared.THD_ORIGIN_PORTS)
         else:
             # The dense spec's two appended slots (25 / 26) follow the scalars and the amax (`prepared_sm107.ROLES_FP8`).
             tensors += quant + (seq_kv_lens, delta_tensor)
