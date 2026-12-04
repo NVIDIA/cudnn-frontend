@@ -8,12 +8,14 @@ from cutlass.experimental import primitives as nvvm
 
 from cudnn.frost.tile_dsl.barrier import PipelineState, advance
 from cudnn.frost.tile_dsl.handles import tma_slice_runtime_desc
-from cudnn.frost.tile_dsl.thd import TENSOR_MAP_QWORDS, thd_port_origin
 from cudnn.frost.tile_dsl.tma import tma_tensormap_acquire, tma_reduce_add_subtile
 from cudnn.frost.tile_dsl.mma import mma_ss
 from cudnn.frost.tile_dsl.scheduler import Sched, read_clc_payload
 from cudnn.frost.tile_dsl.tma import tma_load_subtiles, tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
 
+from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import MAP_DK_THD as MAP_DK, MAP_DO_THD as MAP_DO, MAP_DQ_THD as MAP_DQ, MAP_DV_THD as MAP_DV
+from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import MAP_K_THD as MAP_K, MAP_Q_THD as MAP_Q, MAP_V_THD as MAP_V
+from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import _map_ptr, delta_row, seq_extents, stats_row
 from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.config import CFG
 from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.common import (
     _view,
@@ -36,8 +38,6 @@ from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.common import (
     _scheduler_loop,
 )
 
-MAP_Q, MAP_K, MAP_V, MAP_DO, MAP_DQ, MAP_DK, MAP_DV = range(7)
-
 LOG2E = 1.4426950408889634
 DQ_ROWS_PER_WARP = 16
 
@@ -51,10 +51,7 @@ def _next_tile(sched, bars, state):
 
 @cute.jit
 def _bounds(block, meta, batch, n_batch, causal: cutlass.Constexpr[bool]):
-    data = cutlass.make_array_view(meta)
-    q_start = cutlass.Int32(data[n_batch + batch])
-    seq_q = cutlass.Int32(data[n_batch + batch + 1]) - q_start
-    seq_k = cutlass.Int32(data[batch])
+    q_start, seq_q, seq_k = seq_extents(meta, n_batch, batch)
     lo = block * (CFG.M // CFG.N) if cutlass.const_expr(causal) else cutlass.Int32(0)
     hi = (seq_q + CFG.N - 1) // CFG.N
     if block * CFG.M >= seq_k:
@@ -69,13 +66,9 @@ def _stat_load(lse, delta, row, group, qbase, sq, batch, head, q_start, origins,
     if row < CFG.N and qbase + row < sq:
         local_row = qbase + row
         if group == 0:
-            token = thd_port_origin(origins, stats_origin, batch, q_start) + cutlass.Int64(local_row)
-            if cutlass.const_expr(len(lse.shape) == 2):
-                val = cutlass.Float32(lse[token, head])
-            else:
-                val = cutlass.Float32(lse[0, head, token])
+            val = stats_row(lse, origins, stats_origin, batch, q_start, head, local_row)
         else:
-            val = cutlass.Float32(delta[0, head, cutlass.Int64(q_start) + local_row])
+            val = delta_row(delta, head, q_start, local_row)
     return val
 
 
@@ -396,11 +389,6 @@ def _store_loop(
         bars.dvk_empty.arrive()
         bars.k_empty.arrive()
         block, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state)
-
-
-@cute.jit
-def _map_ptr(maps, batch, n_batch, slot: cutlass.Constexpr[int]):
-    return (maps.iterator.raw_ptr() + (cutlass.Int64(slot) * n_batch + batch) * TENSOR_MAP_QWORDS).tospace(cutlass.AddressSpace.generic)
 
 
 @cute.kernel
