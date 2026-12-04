@@ -47,10 +47,12 @@ SM100 f16/bf16 row (B200; SM103 runs the same thresholds, not re-measured there)
 - ``s_q == 1``, d64 / d128 / d192: the backend decode engine is ahead (1.04-2.4x) -> TRAIL.
 - prefill, d512 and its d320-d448 envelope: 0.32-0.65 on every cell from a 2k cache; below that FROST
   still wins from ``b * h_q * s_q >= 4096`` query rows (0.39-0.88; 2048 rows lose 1.14-1.24).
-- nonpaged THD prefill, exact d512, BF16, self-attention (Q and KV share one declaration), GQA groups up to 8 and a
-  declared extent from 256, on B200 / B300 / Rubin (cc 10.0 / 10.3 / 10.7): FROST's d512 2x2 body ran 0.21-0.91 of the
-  backend on every cell measured, over TransformerEngine's capacity-shaped declaration and a tight one, causal (either
-  corner) or mask-free (issue #3143). Shorter THD queries, wider groups, windows and sinks are unmeasured and keep TRAIL.
+- nonpaged THD prefill, exact d512, BF16, self-attention (Q and KV share one declaration), GQA groups up to 8, a
+  declared extent from 256 and a declared batch up to 2 on B200 / B300 (cc 10.0 / 10.3) or 16 on Rubin (cc 10.7):
+  FROST's d512 2x2 body ran 0.29-1.01 of the backend in GPU time (0.31-0.93 on Rubin), over TransformerEngine's
+  capacity-shaped declaration and a tight one, causal (either corner) or mask-free, live lengths 8 tokens and up. A
+  larger batch loses on short sequences the host cannot see (up to 1.33 at batch 3-8 on B300, 1.24 at 64 on Rubin) and
+  keeps TRAIL, as do shorter THD queries, wider groups, windows and sinks (issue #3143).
 - chunked prefill (``s_q < s_kv``), d64-d256, by launch size in 128-row Q tiles
   ``b * h_q * ceil(s_q / 128)``: ``<= 128`` tiles win from a 4k cache (0.30-0.89); 256+ tiles lose
   1.02-1.07 for d64/d128. d256 chunks win at any launch size (0.90-0.99, 2 of ~45 cells 1.00-1.04).
@@ -661,7 +663,7 @@ SQ1_D512_UNSPLIT_MIN_UNITS = 16  # s_q == 1, d512, S_kv off the KV tile (no spli
 SQ1_D576_MIN_WORK = 2**20  # the #1933 hand floor; see the D576 arm in _place_sm100_f16
 D512_PREFILL_MIN_Q_ROWS = 4096  # d512 prefill below a 2k cache: b * h_q * s_q from which FROST wins (0.39-0.88); 2048 rows lose 1.14-1.24
 # nonpaged d512 THD prefill (module docstring): the measured box
-D512_THD_PREFILL_CCS = frozenset({(10, 0), (10, 3), (10, 7)})
+D512_THD_PREFILL_MAX_BATCH = {(10, 0): 2, (10, 3): 2, (10, 7): 16}  # by device cc; the declared b bounds the padded envelope
 D512_THD_PREFILL_MIN_S_Q = 256
 D512_THD_PREFILL_MAX_GROUP = 8
 # chunked prefill (a chunk attending to a longer cache), by launch size in 128-row Q tiles (b * h_q * ceil(s_q / 128)):
@@ -908,7 +910,7 @@ def _d512_thd_prefill(facts) -> bool:
         and facts.h_q // facts.h_kv <= D512_THD_PREFILL_MAX_GROUP
         and facts.window_left is None
         and not (facts.has_sink or facts.right_band_widening or facts.has_epilogue_gate or facts.has_bias or facts.has_dropout)
-        and facts.device_cc in D512_THD_PREFILL_CCS
+        and facts.b <= D512_THD_PREFILL_MAX_BATCH.get(facts.device_cc, 0)
     )
 
 

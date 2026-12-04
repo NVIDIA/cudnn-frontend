@@ -279,6 +279,7 @@ def test_paged_prefill_placement_stays_inside_configured_domain(monkeypatch, out
         {"window_left": 128},
         {"has_sink": True},
         {"device_cc": (12, 0)},
+        {"b": 3},
     ],
 )
 def test_d512_thd_prefill_placement_stays_inside_configured_domain(monkeypatch, row, cc, outside):
@@ -288,7 +289,7 @@ def test_d512_thd_prefill_placement_stays_inside_configured_domain(monkeypatch, 
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     monkeypatch.setattr(placement_table, "TABLE", {})
-    monkeypatch.setattr(placement, "D512_THD_PREFILL_CCS", frozenset({cc}), raising=False)
+    monkeypatch.setattr(placement, "D512_THD_PREFILL_MAX_BATCH", {cc: 2}, raising=False)
     monkeypatch.setattr(placement, "D512_THD_PREFILL_MIN_S_Q", 64, raising=False)
     monkeypatch.setattr(placement, "D512_THD_PREFILL_MAX_GROUP", 2, raising=False)
     spec = next(spec for spec in ENGINE_SPECS if spec.name == row)

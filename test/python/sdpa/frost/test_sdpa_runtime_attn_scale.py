@@ -231,5 +231,8 @@ def test_cc103_runtime_scale_admission_follows_the_gate(engine, d, admitted):
     facts = copy.copy(ga.analyze(g))
     object.__setattr__(facts, "device_cc", (10, 3))
     spec = next(s for s in ENGINE_SPECS if s.name == engine)
-    reason = mismatch(spec.capabilities, facts) or ""
-    assert ("attn_scale" in reason) != admitted, f"{engine} on cc 10.3: {reason!r}"
+    reason = mismatch(spec.capabilities, facts)
+    if admitted:
+        assert reason is None, f"{engine} on cc 10.3: {reason!r}"
+    else:
+        assert "attn_scale" in (reason or ""), f"{engine} on cc 10.3: {reason!r}"
