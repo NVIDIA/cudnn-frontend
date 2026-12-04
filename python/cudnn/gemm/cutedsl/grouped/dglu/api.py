@@ -1466,7 +1466,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     ``glu_layout="gate_then_up"`` consumes canonical C and returns canonical
     gate/up halves in D, dbias and both D scale buffers. It is independent of
     the natural-rank tensor convention advertised by ``supports_canonical_layouts``.
-    ``generate_h=True`` (block-scaled MXFP8 dSwiGLU, SM100/103) also returns ``h_tensor`` and
+    ``generate_h=True`` (block-scaled MXFP8 dSwiGLU, SM100/103/107) also returns ``h_tensor`` and
     ``sfh_col_tensor``, the forward activation h column-quantized for the FC2 weight gradient.
     ``generate_d_col=False`` (block-scaled MXFP8 D) skips the column-quantized D: ``d_col_tensor`` and
     ``sfd_col_tensor`` are None and the other outputs are unchanged.
