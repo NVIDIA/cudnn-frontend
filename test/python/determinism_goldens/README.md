@@ -157,6 +157,50 @@ Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21
 rejected). On SM100 the 9 replay and int32 equality cases pass (independent review run, same kernels and tests). On
 Rubin (SM107) the file passes. SM100 dtype rejections are unverified.
 
+### Batch-invariant residual add + RMSNorm forward (2026-12-02)
+
+The graph is `h = x + residual`, a graph output, then `rmsnorm(h)`, under the `BATCH_INVARIANT` note. All 227 L0 cases
+of the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), 81 of them new for the residual add, passed
+on SM100 (148 SMs, driver 590.47) with goldens compared strictly. The run used cuDNN 9.28.1, CuTe DSL 4.8.1,
+PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3. The 8 L1 cases (every placement of three QK-norm classes) passed
+too. SM103 and SM107 were not run.
+
+With the sum written during the reduction and the residual placements of the heuristic (2026-12-04), the 227 L0 and 8
+L1 cases passed again on SM100 (B100, 148 SMs, driver 620.70) with the known-bytes goldens deselected, and the 8
+known-bytes cases passed with goldens compared strictly on the runtime that recorded them. Plain RMSNorm kernels
+compile to the same PTX and its placements are unchanged.
+
+Coverage:
+
+- Inference and training forward over BF16, FP16 and FP32 addends with BF16, FP16 and FP32 weights, at the hidden sizes
+  of the RMSNorm cases: 128 (sub-warp), 2048, 4096, 4800 (unequal lane loads), 5120, 8192, granules of 8, 4 and 2
+  bytes (100, 1002, 2049, 7 and 4097) and 131072 (a cluster).
+- Each case matched the exact CPU model byte for byte: the sum is `add.rn` rounded to the input dtype, and Y and the
+  inverse RMS are those of the class over the sum. The sum also equalled `torch.add`, Y was within dtype tolerance
+  of an FP64 reference over the sum. For BF16 4096 and FP32 2049 the fused graph matched `torch.add` followed by the
+  RMSNorm graph byte for byte. Inputs included signed zeros, subnormals and a wide exponent range.
+- Replays used fresh outputs and side-stream work. A row matched its bytes after reordering, duplication and
+  truncation of the batch and after changed neighbour rows (both addends). Training matched inference.
+- Writing in place (the sum over the residual and Y over X) gave the bytes of fresh outputs for BF16 4096, FP16 4097,
+  FP32 2048 and BF16 131072, for X sliced from wider rows, and for X read as 8 heads of 128 of a fused projection.
+  Plain RMSNorm with Y over X did too. An output over an input at another address or element size, and an output
+  over another output, were rejected.
+- The placements that stage both rows matched the model, sum included, at their scheduled grid and at grids of 1
+  and 7: the first placement of each cluster size, staging depth, register choice and rows-per-CTA count at H=4096,
+  128, 100, 1002 and 4097 (BF16) and 2049 (FP32); the first and last placement of each cluster size at H=65536 and
+  131072; and rows of several tokens and heads (8 heads of 128) with the residual and the sum as head views, which
+  left the rest of the sum's projection untouched.
+- One graph built with overrides ran a row count for each placement it can pick, at H=4096 (up to 24576 rows,
+  several waves) and H=65536 (clusters), for inference and training, through overrides of X, the residual, the sum,
+  Y and the inverse RMS. Each matched the model and a graph built for that count byte for byte.
+- A virtual sum, a broadcast residual and addends of different dtypes were declined.
+- The four new [goldens](../norm/batch_invariant/goldens/) (H=4096 and 131072, inference and training) passed strict
+  comparison. They hold the same X and scale bytes as the RMSNorm goldens and exist for this runtime only.
+
+The PTX of residual kernels (BF16, FP16 and FP32; direct, staged and cluster placements) holds only round-to-nearest
+floating-point operations (`add.rn`, including its mixed-precision `.f32.bf16` and `.f32.f16` forms, `fma.rn`,
+`mul.rn`, `div.rn` and `sqrt.rn`) and `cvt.rn` conversions, with no `.ftz` or `.approx`.
+
 ### Batch-invariant RMSNorm forward (2026-12-02)
 
 All 146 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
