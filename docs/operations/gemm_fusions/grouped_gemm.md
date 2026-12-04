@@ -232,7 +232,7 @@ naming the parameter:
 `cudnn.ops.grouped_gemm_forward` also runs the SM90 kernel as the consumer of a concurrent producer
 that writes A one 256-row M tile at a time (for example an expert-parallel dispatch).
 On SM90 it takes `streaming_signal_capacity`, `device_layout`, `use_pdl` and
-`launch_pdl_dependents_at_entry`, appended to its signature; on SM100-or-newer GPUs, where
+`launch_pdl_dependents_at_entry`, appended to its signature; on SM100-class GPUs, where
 `grouped_gemm_wrapper_sm100` runs, each raises `ValueError`.
 It takes them with the caller-owned `streaming_signal_workspace`
 (`streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)["total_bytes"]`
