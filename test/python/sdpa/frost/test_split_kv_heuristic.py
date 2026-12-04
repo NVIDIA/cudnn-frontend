@@ -334,6 +334,21 @@ def test_bi_d128_d256_decode_leads_with_the_swap_placement(device_cc, group, bat
     assert plans and plans[0][0] == "sdpa_fwd_sm100_bi_swap", plans[:2]
 
 
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("s_kv", [2048, 32768])
+def test_bi_d128_unsplit_partial_wave_leads_by_cache_length(device_cc, s_kv):
+    """An unsplit D128 decode grid smaller than the SM count leads with the single-Q body over a long cache and with the
+    swap-AB placement over a short one; a full grid keeps the swap-AB lead."""
+    from cudnn.sdpa.fwd.heuristics import BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
+
+    partial = _bi_plans(b=32, h_q=16, s_kv=s_kv, d_qk=128, d_v=128, device_cc=device_cc)
+    assert not partial[0][1].kv_chunk_split, partial[:2]
+    long_cache = s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
+    assert (partial[0][0] == "sdpa_fwd_sm100_bi") == long_cache, partial[:2]
+    full = _bi_plans(b=64, h_q=16, s_kv=s_kv, d_qk=128, d_v=128, device_cc=device_cc)
+    assert full[0][0] == "sdpa_fwd_sm100_bi_swap", full[:2]
+
+
 @pytest.mark.parametrize("group", [4, 6, 8])
 @pytest.mark.parametrize("batch", [1, 4, 16, 100])
 def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):

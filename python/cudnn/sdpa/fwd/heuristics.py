@@ -4490,6 +4490,8 @@ def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
 # The largest split workspace an automatic full-grid alternative may need: a caller that times every listed plan must be
 # able to allocate each one.
 BI_SPLIT_ALTERNATIVE_BYTES = 1 << 30
+# The longest cache over which an unsplit D128 swap-AB grid smaller than the SM count still leads the single-Q body.
+BI_SWAP_D128_PARTIAL_WAVE_MAX_KV = 4096
 
 
 def bi_split_partial_bytes(facts, chunks: int) -> int:
@@ -4570,13 +4572,21 @@ def _recommend_batch_invariant(kind, facts, offered):
     # The swap-AB placement exponentiates and merges only the live rows. It leads when a KV head's packed rows fit one
     # unit and either the grid is small (its split leads), the head dim is 128 or 256 (the single-Q body and the
     # lookahead pair leave most of their 128-row tiles empty on a decode step), or the single-Q body is exp-bound (D64 on
-    # cc 10.0). At D64 on cc 10.3 neither placement leads across batches.
+    # cc 10.0). At D64 on cc 10.3 neither placement leads across batches. An unsplit D128 grid of fewer units than SMs
+    # over a long cache is the exception: each unit streams its whole cache alone, and the single-Q body streams it faster.
     swap_id = offered.get(_sm100_bi_swap.NAME)
     lead = next((plan for plan in out if plan.engine_id == swap_id), None)
+    swap_units = facts.b * (facts.h_kv if lead is not None and lead.knobs.pack_gqa else facts.h_q)
+    d128_long_partial_wave = facts.d_qk == 128 and swap_units < (facts.device_sm_count or 132) and facts.s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
     swap_leads = (
         lead is not None
         and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
-        and (lead.knobs.kv_chunk_split or facts.d_qk in (128, 256) or (facts.d_qk == 64 and tuple(facts.device_cc or ()) == (10, 0)))
+        and (
+            lead.knobs.kv_chunk_split
+            or (facts.d_qk == 128 and not d128_long_partial_wave)
+            or facts.d_qk == 256
+            or (facts.d_qk == 64 and tuple(facts.device_cc or ()) == (10, 0))
+        )
     )
     out.sort(key=lambda plan: (plan.engine_id == swap_id) != swap_leads)
     return out if kind == "A" else out[:1]
