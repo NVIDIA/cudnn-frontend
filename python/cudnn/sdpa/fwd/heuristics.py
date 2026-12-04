@@ -4539,7 +4539,10 @@ def _recommend_batch_invariant(kind, facts, offered):
         splits = [False]
         if chunks > 1:
             # The swap-AB placement packs a KV head's whole group into one unit; the 128-row bodies pack a divisor of the tile.
-            pack_g = (facts.h_q // facts.h_kv if spec.name == _sm100_bi_swap.NAME else gcd(facts.h_q // facts.h_kv, tile_m)) if packs[0] else 1
+            # Units count packed only when the engine serves the packed plan (the swap-AB body declines more live rows than
+            # it holds, e.g. a multi-token step at a wide group); otherwise the plans run the unpacked grid.
+            packed = packs[0] and mismatch(spec.capabilities, facts, SdpaFwdKnobs(pack_gqa=True)) is None
+            pack_g = (facts.h_q // facts.h_kv if spec.name == _sm100_bi_swap.NAME else gcd(facts.h_q // facts.h_kv, tile_m)) if packed else 1
             units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // tile_m)
             if 2 * units <= (facts.device_sm_count or 132):
                 splits = [True, False]

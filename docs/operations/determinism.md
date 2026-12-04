@@ -1065,7 +1065,7 @@ prefill, chunked prefill, decode and multi-token decode of the same token, permu
 every plan the note offers (PackGQA, scheduler order, the fused fold or the `KV_CHUNK_SPLIT` split placement with its
 ordered fixup), any SM count the planner reads, repeated launches and CUDA Graph replay, for FP16 and BF16 at D64 and
 D128 (512-key chunks) and D256 (2048-key chunks), with request lengths that cross the chunks, sinks and a left window;
-D256 paged decode rows also keep their bytes across every plan, batch order, sub-batches and duplicates. Unused paged-pool rows hold
+D256 paged decode rows also keep their bytes across every plan, batch order, sub-batches and duplicates. Paged decode and multi-token decode over pages of 1, 2 and 4 keys store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph replay. Unused paged-pool rows hold
 NaN in these checks. A B200 (cc 10.0) and a B300 (cc 10.3) store the same bytes. Outputs stay within the usual
 tolerance of an FP64 reference.
 
