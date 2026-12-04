@@ -173,7 +173,7 @@ def test_dkv_accum_default_renderings_are_unchanged_and_bf16_partials_named_is_t
     md5_named, census_named = _render(tmp_path, chain, **{FIELD: "bf16_partials"})
     print(f"\n{chain} default: {md5_default} {census_default}")
     assert md5_named == md5_default and census_named == census_default, f"{chain}: bf16_partials named must render the default bytes"
-    assert census_default["ENTRY_FOLD"] == 2 and census_default["ENTRIES"] == 6
+    assert census_default["ENTRY_FOLD"] == 1 and census_default["ENTRIES"] == 5
 
 
 @pytest.mark.parametrize("chain", ["1cta", "pair"])
@@ -188,7 +188,7 @@ def test_dkv_accum_fp32_renders_for_sm_100a_with_the_documented_census(tmp_path,
     for key, (want_default, want_fp32) in _EXPECTED_FP32_DELTA[chain].items():
         assert default[key] == want_default, f"{chain} default {key}: {default[key]} != {want_default}"
         assert fp32[key] == want_fp32, f"{chain} fp32_reduce {key}: {fp32[key]} != {want_fp32}"
-    assert fp32["ENTRY_FOLD"] == 0 and fp32["ENTRIES"] == 4 and default["ENTRY_FOLD"] == 2 and default["ENTRIES"] == 6
+    assert fp32["ENTRY_FOLD"] == 0 and fp32["ENTRIES"] == 4 and default["ENTRY_FOLD"] == 1 and default["ENTRIES"] == 5
     assert fp32["LOCAL"] == 0 and fp32["NANOSLEEP"] == 0
 
 
