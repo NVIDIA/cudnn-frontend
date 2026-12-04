@@ -1483,10 +1483,10 @@ cross-variant equality, batch invariance, stress and golden checks are L0.
 | Batch invariance and neighbor isolation | Four implementation variants plus automatic selection × FP16/BF16 × 3x3/5x5, stride 1/2; N1/2/4/32, reversed/duplicated targets and changed neighbors | 40 |
 | Channel tails | Scalar and automatic selection × FP16/BF16 × C33/34; 5x5, stride 2 | 8 |
 | Multiple scheduling waves | Four variants × FP16/BF16; N32 C64 H65 W67, eight replays and comparison with N1 | 8 |
-| Golden regression | Four variants × FP16/BF16; N2 C32 H9 W11; eight replays and the independent reference before hash comparison | 8 |
+| Golden regression | One variant × FP16/BF16; N2 C32 H9 W11; eight replays and the independent reference before hash comparison | 2 |
 | Hopper refusal | Actual SM90 rejects the engine explicitly | 1 |
 
-The suite defines 67 L0 cases and 106 L1 cases, distinct from replay executions. Numerical checks
+The suite defines 61 L0 cases and 106 L1 cases, distinct from replay executions. Numerical checks
 use an independent FP32 spatial accumulation at the existing depthwise
 tolerances. Replay and batch comparisons require raw-byte equality, including
 signed zero; all outputs must be finite. Batch layouts preserve the inputs'
@@ -1494,6 +1494,12 @@ exact values, with compact channels-last storage and fresh NaN-poisoned outputs.
 The stress cases assert that their launch has more than twice the GPU's SM
 count in CTAs. Fixed configurations and automatic selection are tested
 separately; no missing engine plan may fall back to cuDNN.
+
+Variant 0 retains the golden baseline for each dtype. The L0 cross-variant
+check compares every variant on the same input bytes. The unused variant
+1/2/3 golden records were removed after confirming that their complete
+records match variant 0 within each runtime and dtype; the retained records
+are unchanged.
 
 Run from `test/python` with the qualified CUDA 13 CuTe DSL runtime:
 

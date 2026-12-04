@@ -165,7 +165,7 @@ def test_many_scheduling_waves(monkeypatch, cudnn_handle, depthwise_runtime, kno
     assert_bitwise(actual, {"y": output["y"][:1]}, "many-wave batch invariance")
 
 
-@pytest.mark.parametrize("knobs", VARIANTS, ids=config_id)
+@pytest.mark.parametrize("knobs", [VARIANTS[0]], ids=config_id)
 @pytest.mark.parametrize("dtype", DTYPES, ids=["fprop-fp16", "fprop-bf16"])
 @pytest.mark.L0
 def test_golden(monkeypatch, cudnn_handle, depthwise_runtime, knobs, dtype):
