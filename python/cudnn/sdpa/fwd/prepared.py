@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
 from cudnn.datatypes import _DLPACK_FP4_CODE_BITS
 from cudnn.frost import buffers as _buffers
 from cudnn.frost.compiled_cache import positional_entry
+from cudnn.sdpa.graph_analyzer import read_runtime_scale
 from cudnn.sdpa.fwd.config_sm100 import paged_pool_layout as _paged_pool_layout
 
 _ALIGN_TMA = 16
@@ -597,7 +598,12 @@ def _paged_table_layout(shape, strides):
 class PreparedThdLaunch:
     """The graph plan's THD f16 launch: the spec plus this graph's operand uids."""
 
-    def __init__(self, spec: ThdLaunchSpec, binding, *, stats_stride_override=False):
+    def __init__(self, spec: ThdLaunchSpec, binding, *, stats_stride_override=False, runtime_scale=None):
+        # runtime_scale: the adapter's conversion of a runtime attn_scale (read from the pack at every execute) to the
+        # kernel's scale argument; None for a plan with a static scale.
+        self._runtime_scale = runtime_scale
+        self._scale_uid = binding.attn_scale.get_uid() if runtime_scale is not None else None
+        self._scale_index = None
         if stats_stride_override and spec.has_lse and spec.lse_head_major and not spec.lse_padded and spec.quant is None:
             # Keep the standalone adapter's declared-stride contract immutable.
             # Only override-enabled graph plans bind an effective HN stride.
@@ -652,11 +658,19 @@ class PreparedThdLaunch:
 
             native_roles += ROLES
         self._native_indices = tuple(roles.get(role, -1) for role in native_roles)
+        if self._scale_uid is not None:
+            self._scale_index = index_of(self._scale_uid)
+
+    @property
+    def reads_runtime_scale(self) -> bool:
+        """Whether execute reads a runtime attn_scale from the pack (the plan then skips the ordered native lane)."""
+        return self._runtime_scale is not None
 
     def execute(self, pack, workspace_ptr: int, stream, stream_int: int) -> None:
         if self._native_indices is None:
             self._prepare_indices(pack.index_of)
-        self.spec.native.execute(pack.native, self._native_indices, workspace_ptr, stream)
+        scale = None if self._runtime_scale is None else self._runtime_scale(read_runtime_scale(pack, self._scale_index))
+        self.spec.native.execute(pack.native, self._native_indices, workspace_ptr, stream, scale)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -1762,8 +1776,12 @@ def _ragged_lse_layout(shape, strides, heads, head_major_decl):
 class PreparedDenseLaunch:
     """The graph plan's dense f16 launch: the spec plus this graph's operand uids."""
 
-    def __init__(self, spec: DenseLaunchSpec, binding, *, seq_kv_src=None, seq_q_src=None, gate_src=None):
+    def __init__(self, spec: DenseLaunchSpec, binding, *, seq_kv_src=None, seq_q_src=None, gate_src=None, runtime_scale=None):
         self.spec = spec
+        # runtime_scale: as on PreparedThdLaunch.
+        self._runtime_scale = runtime_scale
+        self._scale_uid = binding.attn_scale.get_uid() if runtime_scale is not None else None
+        self._scale_index = None
         uids = {"q": binding.q.get_uid(), "k": binding.k.get_uid(), "v": binding.v.get_uid(), "o": binding.o.get_uid()}
         if binding.stats is not None:
             uids["lse"] = binding.stats.get_uid()
@@ -1817,17 +1835,25 @@ class PreparedDenseLaunch:
         roles = dict(zip(self._roles, self._indices))
         self._native_indices = tuple(roles.get(role, -1) for role in self.spec.native_roles)
         self._combine_gate_index = roles.get("combine_gate")
+        if self._scale_uid is not None:
+            self._scale_index = index_of(self._scale_uid)
         return self._indices
+
+    @property
+    def reads_runtime_scale(self) -> bool:
+        """Whether execute reads a runtime attn_scale from the pack (the plan then skips the ordered native lane)."""
+        return self._runtime_scale is not None
 
     def execute(self, pack, workspace_ptr: int, stream, stream_int: int) -> None:
         indices = self._indices
         if indices is None:
             indices = self._prepare_indices(pack.index_of)
+        scale = None if self._runtime_scale is None else self._runtime_scale(read_runtime_scale(pack, self._scale_index))
         if self._combine_gate_index is not None:
             # One native crossing for G's facts, bound to the gated combine for this launch (no sync, no allocation).
             self.spec.combine.gate.bind(facts_of_roles(pack, [self._combine_gate_index])[0])
         if self.spec.native is not None:
-            self.spec.native.execute(pack.native, self._native_indices, stream, workspace=workspace_ptr)
+            self.spec.native.execute(pack.native, self._native_indices, stream, scale, workspace=workspace_ptr)
             return
         # The plans without a native binder (the score side outputs, the bias / kv_mask arms -- build_dense_spec leaves
         # ``native`` None for exactly those; always dense half plans, never quantized) bind through the python frame from
@@ -1838,11 +1864,21 @@ class PreparedDenseLaunch:
             if bound is None:
                 return  # ragged-Q leg: no addressable token / empty producer -> no launch
             frame, combine_args = bound
-            self.spec.fn(*frame)
+            self.spec.fn(*_with_scale(self.spec, frame, scale))
             if not self.spec.fused_split:
                 self.spec.combine.fn(*combine_args)
         else:
-            self.spec.fn(*bind_dense(self.spec, facts, stream, stream_int))
+            self.spec.fn(*_with_scale(self.spec, bind_dense(self.spec, facts, stream, stream_int), scale))
+
+
+def _with_scale(spec, frame, scale_log2):
+    """The frame with an execute-time scale (the adapter's runtime_scale_arg units) and its 1 / scale for the bias arms."""
+    if scale_log2 is None:
+        return frame
+    frame[spec.index["scale_softmax_log2"]] = scale_log2
+    if "inv_scale_softmax" in spec.index:
+        frame[spec.index["inv_scale_softmax"]] = math.log2(math.e) / scale_log2 if scale_log2 != 0.0 else 1.0
+    return frame
 
 
 _NATIVE_DENSE_ROLES = (

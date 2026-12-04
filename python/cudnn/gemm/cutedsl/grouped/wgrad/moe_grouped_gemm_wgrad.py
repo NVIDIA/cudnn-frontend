@@ -58,6 +58,23 @@ from ..moe_kernel_helpers import (
 )
 from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
+#: ``pdl_mode`` values; the first is the default.
+PDL_MODES = ("wait_at_start", "trigger_then_wait_at_exit")
+
+
+@cute.jit
+def _wait_rows_ready(signal, row_begin, row_end, rows_per_entry: cutlass.Constexpr) -> None:
+    """From one warp, before its TMA loads of token rows ``[row_begin, row_end)``: wait until every ``signal`` entry
+    covering them is set (lane l takes entries l, l + 32, ...), then order the acquires before the async-proxy loads."""
+    first = row_begin // rows_per_entry
+    end = (row_end + rows_per_entry - 1) // rows_per_entry
+    for entry in cutlass.range(first + cute.arch.lane_idx(), end, cute.arch.WARP_SIZE, unroll=1):
+        value = cutlass.Int32(-1)
+        while value < 0:
+            value = cute.arch.load((signal + entry).llvm_ptr, cutlass.Int32, sem="acquire", scope="gpu")
+    cute.arch.sync_warp()
+    cute.arch.fence_proxy("async.global")
+
 
 class MoEGroupedGemmWgradBF16Kernel:
     """BF16 grouped GEMM kernel for MoE weight gradient (2Dx2D).
@@ -84,6 +101,18 @@ class MoEGroupedGemmWgradBF16Kernel:
         ``atomic_counter_claim`` without a caller's ``scheduler_counter``), the helper is launched the same way and waits
         at its start, so the chain is previous kernel -> helper -> this kernel.
     :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
+    :param pdl_mode: Where the kernel waits for the grid before it on the stream. ``"wait_at_start"`` (default) is the
+        ``use_pdl`` wait above. ``"trigger_then_wait_at_exit"`` (needs ``use_pdl``, no
+        ``launch_pdl_dependents_at_entry``) lets the kernel's own dependent launch at entry and waits at exit, so the
+        GEMM runs beside that grid: the caller guarantees that grid writes no input of this GEMM, other than the token
+        rows ``streaming_signal`` covers. The call must launch no helper kernel.
+    :param streaming_signal_rows: Token rows each entry of ``streaming_signal`` covers, a multiple of the K tile (64 for
+        16-bit inputs); 0 (default) for no signal.
+        With it, ``__call__`` takes ``streaming_signal``, a unit-stride rank-1 tensor of at least
+        ``ceil(tokens_sum / streaming_signal_rows)`` int32 entries (the caller checks a dynamic extent) a producer sets
+        to a value ``>= 0`` (with a gpu-scope release) once token rows ``[i * streaming_signal_rows, (i + 1) *
+        streaming_signal_rows)`` of ``mat_a`` and ``mat_b`` are in memory; the caller resets them to -1. Before its
+        first load of a tile, the TMA warp waits until every entry covering the tile's expert rows is set.
     """
 
     FIX_PAD_SIZE = 256
@@ -180,7 +209,18 @@ class MoEGroupedGemmWgradBF16Kernel:
         atomic_counter_claim: bool = False,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        pdl_mode: str = "wait_at_start",
+        streaming_signal_rows: int = 0,
     ):
+        if pdl_mode not in PDL_MODES:
+            raise ValueError(f"pdl_mode must be one of {PDL_MODES}, got {pdl_mode!r}")
+        wait_at_exit = pdl_mode == "trigger_then_wait_at_exit"
+        if wait_at_exit and (not use_pdl or launch_pdl_dependents_at_entry):
+            raise ValueError(f"pdl_mode={pdl_mode!r} requires use_pdl and sets the trigger itself (no launch_pdl_dependents_at_entry)")
+        if wait_at_exit and (input_order != WGradInputOrder.Tensor2D or weight_mode != MoEWeightMode.DENSE):
+            raise ValueError(f"pdl_mode={pdl_mode!r}: the kernel reads the descriptors its helper kernel writes; use Tensor2D input and dense output")
+        if not isinstance(streaming_signal_rows, int) or streaming_signal_rows < 0:
+            raise ValueError(f"streaming_signal_rows must be a non-negative int, got {streaming_signal_rows!r}")
         self.expert_cnt = expert_cnt
         self.acc_dtype = acc_dtype
         self.use_2cta_instrs = use_2cta_instrs
@@ -192,6 +232,11 @@ class MoEGroupedGemmWgradBF16Kernel:
         self.atomic_counter_claim = atomic_counter_claim
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
+        self.pdl_mode = pdl_mode
+        self.streaming_signal_rows = streaming_signal_rows
+        self._trigger_at_entry = launch_pdl_dependents_at_entry or wait_at_exit
+        self._wait_at_start = use_pdl and not wait_at_exit
+        self._wait_at_exit = wait_at_exit
         # Set per trace by __call__: the helper resets the workspace counter only without a caller's scheduler_counter.
         self._caller_counter = False
 
@@ -243,6 +288,21 @@ class MoEGroupedGemmWgradBF16Kernel:
         if not cute.is_static(elements) or elements != 1:
             raise ValueError("scheduler_counter must have one element")
         return True
+
+    def _check_streaming_signal(self, streaming_signal, tokens_sum) -> None:
+        """Trace time: ``streaming_signal`` goes with ``streaming_signal_rows``, one int32 word per entry."""
+        if (streaming_signal is not None) != (self.streaming_signal_rows > 0):
+            raise ValueError("streaming_signal goes with streaming_signal_rows > 0")
+        if streaming_signal is None:
+            return
+        if streaming_signal.element_type != cutlass.Int32:
+            raise ValueError("streaming_signal must be int32")
+        # The wait reads entry i at word i.
+        if cute.rank(streaming_signal.layout) != 1 or not cute.is_static(streaming_signal.stride[0]) or streaming_signal.stride[0] != 1:
+            raise ValueError("streaming_signal must be a rank-1 tensor of unit stride")
+        entries = streaming_signal.shape[0]
+        if cute.is_static(entries) and cute.is_static(tokens_sum) and entries * self.streaming_signal_rows < tokens_sum:
+            raise ValueError(f"streaming_signal needs {-(-tokens_sum // self.streaming_signal_rows)} entries for {tokens_sum} token rows, got {entries}")
 
     @cute.jit
     def _claim_counter_ptr(self, workspace_ptr, scheduler_counter_ptr):
@@ -368,8 +428,10 @@ class MoEGroupedGemmWgradBF16Kernel:
         # Discrete-only: template tensor for a single expert's output (M, N) or (M, N, 1)
         out_single_expert: Optional[cute.Tensor] = None,
         scheduler_counter: Optional[cute.Tensor] = None,
+        streaming_signal: Optional[cute.Tensor] = None,  # streaming_signal_rows: int32 readiness entries
     ) -> None:
         self._caller_counter = self._check_scheduler_counter(scheduler_counter)
+        self._check_streaming_signal(streaming_signal, mat_a.shape[1])
 
         # =================================================================
         # Step 1: Transform to GEMM domain (2Dx2D)
@@ -438,6 +500,8 @@ class MoEGroupedGemmWgradBF16Kernel:
         # Step 3: Setup kernel attributes
         # =================================================================
         self._setup_attributes()
+        if cutlass.const_expr(self.streaming_signal_rows % self.mma_tiler[2] != 0):
+            raise ValueError(f"streaming_signal_rows must be a multiple of the K tile ({self.mma_tiler[2]} token rows), got {self.streaming_signal_rows}")
         tiled_mma = self._create_tiled_mma()
 
         # =================================================================
@@ -503,6 +567,11 @@ class MoEGroupedGemmWgradBF16Kernel:
         needs_descriptors = self.input_order == WGradInputOrder.TensorRagged or self.weight_mode == MoEWeightMode.DISCRETE
         # A caller's scheduler_counter leaves the helper no counter to reset.
         needs_counter_reset = self.atomic_counter_claim and not self._caller_counter
+        if cutlass.const_expr((needs_descriptors or needs_counter_reset) and self._wait_at_exit):
+            raise ValueError(
+                "pdl_mode='trigger_then_wait_at_exit' with atomic_counter_claim needs a caller's scheduler_counter: "
+                "the GEMM would claim before its counter reset ends"
+            )
         if cutlass.const_expr(needs_descriptors or needs_counter_reset):
             self.helper_kernel(
                 offs,
@@ -587,6 +656,7 @@ class MoEGroupedGemmWgradBF16Kernel:
             self.c_smem_layout_staged,
             self.epi_tile,
             scheduler_counter.iterator if cutlass.const_expr(scheduler_counter is not None) else None,
+            streaming_signal.iterator if cutlass.const_expr(streaming_signal is not None) else None,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -694,6 +764,7 @@ class MoEGroupedGemmWgradBF16Kernel:
         c_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
         scheduler_counter_ptr=None,
+        streaming_signal_ptr=None,
     ):
         """GPU device kernel for MoE BF16 wgrad with CLC or atomic-counter scheduling."""
 
@@ -707,7 +778,7 @@ class MoEGroupedGemmWgradBF16Kernel:
         cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         block_in_cluster_coord_vmnk = cluster_layout_vmnk.get_flat_coord(cta_rank_in_cluster)
         tidx, _, _ = cute.arch.thread_idx()
-        if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
+        if cutlass.const_expr(self._trigger_at_entry):
             cute.arch.griddepcontrol_launch_dependents()
 
         # =================================================================
@@ -838,7 +909,8 @@ class MoEGroupedGemmWgradBF16Kernel:
         # use_pdl: the setup above touches no global memory; the kernel before this one on the stream (the helper
         # kernel, or the producer of A, B, the offsets, the output or the scheduler_counter) may still be running, so
         # every thread waits for it here. The helper itself waited for the producer, so this covers both.
-        if cutlass.const_expr(self.use_pdl):
+        # pdl_mode='trigger_then_wait_at_exit' moves this wait to the kernel's end.
+        if cutlass.const_expr(self._wait_at_start):
             cute.arch.griddepcontrol_wait()
 
         # =================================================================
@@ -975,6 +1047,10 @@ class MoEGroupedGemmWgradBF16Kernel:
                 mma_tile_m = work_tile_info.tile_m_idx // cute.size(tiled_mma.thr_id.shape)
                 tAgA_slice = tAgA[(None, mma_tile_m, None, 0)]
                 tBgB_slice = tBgB[(None, work_tile_info.tile_n_idx, None, 0)]
+
+                if cutlass.const_expr(streaming_signal_ptr is not None):
+                    if k_tile_cnt > 0:
+                        _wait_rows_ready(streaming_signal_ptr, ext.token_offset, ext.token_offset + ext.tokens_i, self.streaming_signal_rows)
 
                 ab_producer.reset()
                 peek_ab_empty_status = ab_producer.try_acquire()
@@ -1243,5 +1319,10 @@ class MoEGroupedGemmWgradBF16Kernel:
             tmem.relinquish_alloc_permit()
             named_barrier_sync_unaligned(epilog_sync_barrier.barrier_id, epilog_sync_barrier.num_threads)
             tmem.free(acc_tmem_ptr)
+
+        # pdl_mode='trigger_then_wait_at_exit': every thread waits for the grid before this one last, so this grid ends
+        # after it.
+        if cutlass.const_expr(self._wait_at_exit):
+            cute.arch.griddepcontrol_wait()
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
