@@ -152,12 +152,12 @@ Rubin (SM107) the file passes. SM100 dtype rejections are unverified.
 
 ### Batch-invariant RMSNorm forward (2026-12-02)
 
-All 121 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
-driver 590.47), goldens compared strictly. The 117 non-golden L0 cases and the 5 L1 cases (every placement of five
-classes beyond one CTA) passed on a B200 (SM100, 148 SMs, driver 615.71.10), a B300 (SM103, 148 SMs, driver
-615.71.10) and SM107 (208 and 216 SMs, driver 620.62). The goldens recorded for each runtime hold the same input and
-output bytes and match the committed files. The runs used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch 2.13.0+cu130 and
-TVM-FFI 0.1.13.post3, on `f2cf441c` with this change.
+All 146 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
+driver 590.47), goldens compared strictly. The 142 non-golden L0 cases and the 8 L1 cases (every placement of five
+classes beyond one CTA and of three QK-norm layouts) passed on a B200 (SM100, 148 SMs, driver 615.71.10), a B300
+(SM103, 148 SMs, driver 615.71.10) and SM107 (208 and 216 SMs, driver 620.62). The goldens recorded for each runtime
+hold the same input and output bytes and match the committed files. The runs used cuDNN 9.28.1, CuTe DSL 4.8.1,
+PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3, on `94818f0a` and `3e26ec47` with this change.
 
 Coverage:
 
@@ -187,8 +187,16 @@ Coverage:
   Y strided. They kept their bytes over replays, reordered, duplicated and truncated rows, and changed neighbour rows.
   Row counts run through overrides matched graphs built for them. An X resized after the node was created ran at the
   dims it gives the outputs, and a built graph validated again kept its layout immutable. Overlapping, unaligned or
-  negative row strides, row axes that do not collapse to one stride, and an inverse RMS with ragged offsets, storage
-  reordering or pass by value were rejected.
+  negative row strides, and an inverse RMS with ragged offsets, storage reordering or pass by value were rejected.
+- The query and key heads of a fused QKV projection, read through a token stride and a head stride, matched the model
+  and the same rows packed byte for byte, for inference and training: BF16 8 x 128 and 2 x 128, FP16 8 x 64 and FP32
+  2 x 128, with Y packed, strided into another fused buffer or heads-major. They kept their bytes over replays,
+  reordered, duplicated and truncated tokens, and changed neighbour rows, including the other heads of the projection.
+- Every placement of the 128-element class with 8 heads per token, and the cluster placements of H=65536 with 2 heads,
+  matched the model at its scheduled grid and at grids of 1 and 7 and wrote nothing outside the rows of Y (every
+  placement of three QK-norm layouts at L1). Token counts run through overrides matched graphs built for them, also
+  from a view declared for one token; an override changing the rows per token was rejected, as were overlapping or
+  unaligned head strides, rows that need more than two strides, and rows that X and Y split at different axes.
 - A cluster exchanging group sums with two CTAs per SM, each group-sum buffer refilled 28 times per launch, kept the
   model's bytes over the warm and poisoned launches of `warm_stress.assert_warm_stress`; the unsafe ring of its
   positive control failed 200 of 200 launches at cluster size 4.
@@ -307,6 +315,31 @@ Run from `test/python`:
 CUDNN_DETERMINISM_GOLDENS="$PWD/quantize/batch_invariant/goldens" \
     python -m pytest -n0 -q -rs -m L0 quantize/batch_invariant/
 ```
+
+### Rubin canonical GLU integration (2026-11-26)
+
+On NVIDIA VR NVL72 (SM107), the canonical GLU branch, Hadamard, Hadamard+quant,
+and Rubin dGLU suites passed 143 cases. The Hadamard determinism suite passed
+another 23 cases, including deliberately asymmetric CTA arrival, stage reuse,
+and warm/shared-memory-poisoned replay. The environment was PyTorch
+2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, CuTe DSL 4.8.0, cuDNN 9.26.1,
+and driver 620.70.10. These results use FE changes based on `7de9d76a174c`.
+
+The numerical suites use independent references as well as cross-layout
+comparisons. They cover BF16, MXFP8 E4M3/E8M0 and NVFP4 E2M1/E4M3;
+saved pre-activation, output data/scales, dense/discrete weights, empty experts,
+and changed-input CUDA graph replay. Canonical block-scaled GLU/dGLU use
+N tiles of 256 without Rubin's M512 B-reuse specialization. Canonical
+Hadamard+quant is restricted to 256x256 tiles and a 2x1 cluster. UE5M3 and
+deterministic atomic dprob/dbias are not enabled by this change.
+
+The warm-stress cells performed 3,000 warm and 3,000 poisoned launches per
+tested configuration without mismatches. Their cold reference checks replay
+stability, not independent mathematical correctness; independent references
+are supplied by the separate numerical suites. The stress geometry has one
+thread block per SM, so this does not establish arbitrary scheduling or
+batch-invariance guarantees. No new golden files were generated. Blackwell
+regression execution and SM103 execution were not performed in this run.
 
 ### Quantized batch-invariant matmul (2026-11-24)
 
@@ -1928,7 +1961,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `sdpa/frost/test_sdpa_fwd_sm90_owned_determinism.py` | fixed SM90 dedicated D128 and three-WG D512 bodies, FP16/BF16 | O, Stats; claim counter in stress | none (forward-only qualification) |
 | `sdpa/frost/test_sdpa_mxfp8_own_block_determinism.py` | `pygraph.sdpa_mxfp8(causal_exclude_own_block=32)` (SM100/SM103 MXFP8 D128 FROST kernel) | BF16 O, FP32 Stats | — (the option is forward-only) |
 | `sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py` | `sdpa_mxfp8_backward` on the `sdpa_bwd_sm100_d128_mxfp8` row (SM100 / SM103, D128) | — (backward only) | BF16 dQ, dK, dV; FP32 amax_dQ / dK / dV when requested |
-| `sdpa/frost/test_sdpa_bwd_sm90.py` | `pygraph.sdpa_backward` through the opt-in `sdpa_bwd_sm90` row (the Hopper dense D64 / D128 key-owner chain with the ordered dQ relay) | — (backward-only engine row) | dQ, dK, dV |
+| `sdpa/frost/test_sdpa_bwd_sm90.py` | `pygraph.sdpa_backward` through the opt-in `sdpa_bwd_sm90` row (the Hopper dense D64 / D128 / D192-V128 key-owner chain with the ordered dQ relay) | — (backward-only engine row) | dQ, dK, dV |
 
 ### SM90 D128 template forward (issue #378): validation, 2026-11-13 (UTC)
 
@@ -3310,6 +3343,31 @@ CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 compute-sanitizer --tool racecheck --kerne
   python -c "import torch; from test_sdpa_bwd_sm90 import _case; _case(torch.bfloat16, 64, True, 1, 3, 1, 65, 257)"
 CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 compute-sanitizer --tool racecheck --kernel-name kns=bprop_sm90 \
   python -c "import torch; from test_sdpa_bwd_sm90 import _case; _case(torch.float16, 128, True, 1, 3, 1, 65, 257)"
+```
+
+### SM90 D192-V128 backward chain — validation, 2026-12-03 (UTC)
+
+`sdpa/frost/test_sdpa_bwd_sm90.py` adds `(D_QK, D_V) = (192, 128)` to the same
+row. The FP64 reference gate runs seven D192-V128 shape cells per dtype
+(unmasked, causal, tail lengths, one query, GQA 4-of-2 and MQA 8-of-1) and one
+bottom-right GQA cell. Repeatability: repeated executions with a poisoned
+workspace are compared as bytes on a 192-CTA causal grid (beyond one wave of
+the 132 SMs). Batch invariance: reordered, duplicated and uniform batches and
+the sequence declared alone are compared as bytes for BF16 causal GQA and FP16
+unmasked MHA. No runtime golden is recorded, as for D64 / D128.
+
+Measured on an H200 (cc 9.0, 132 SMs) with Torch 2.14.1+cu130, CUDA 13.0,
+cuDNN 9.28.1.4 and `nvidia-cutlass-dsl` 4.8.0: with
+`test_tile_dsl_wgmma_sm90.py`, 123 passed and 1 skipped (the ptxas-version
+skip of the wgmma trace-compile check) in 139 s. compute-sanitizer racecheck
+on `_case(torch.bfloat16, (192, 128), True, 1, 3, 1, 65, 257)` and
+`_case(torch.float16, (192, 128), False, 1, 4, 2, 200, 300)` reported 0
+hazards. Commands, from `test/python/sdpa/frost`:
+
+```bash
+CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -q -m "L0 or L1" test_sdpa_bwd_sm90.py test_tile_dsl_wgmma_sm90.py
+CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 compute-sanitizer --tool racecheck --kernel-name kns=bprop_sm90 \
+  python -c "import torch; from test_sdpa_bwd_sm90 import _case; _case(torch.bfloat16, (192, 128), True, 1, 3, 1, 65, 257)"
 ```
 
 ### SM90 bottom-right causal backward — validation, 2026-11-18 (UTC)
@@ -11341,6 +11399,71 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 python -m pytest sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py -m L0 -q -rs
 ```
 
+
+### Rubin canonical GLU with UE5M3 scales
+
+The SM107 UE5M3 extension is covered by the existing branch-layout suites:
+
+```bash
+python -m pytest \
+  test/python/gemm/cutedsl/test_grouped_gemm_glu_branch_layout.py \
+  test/python/gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up_rubin.py \
+  test/python/gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_gate_then_up.py \
+  -k ue5m3 -q
+```
+
+On Rubin with CUDA 13.4 and CuTe DSL 4.8.0, this selection passed 36 cases;
+the three complete suites passed 166 cases. UE5M3 coverage includes dense
+and discrete weights, independent scale decoding, cross-layout comparisons,
+replay, changed-input graphs, empty experts, K tails, and RHT output scales.
+Payload and scale replay retain exact byte comparisons. Atomic dprob/dbias
+are checked numerically, not claimed bitwise deterministic. This earlier run
+did not qualify new tiles, M512/B-reuse, other activations, or deterministic
+dprob on SM107. The following section records the deterministic follow-up.
+No new golden bytes are introduced.
+
+### SM107 canonical dGLU deterministic dprob - 2026-12-03
+
+After integrating the upstream deterministic dprob implementation, source
+`2264a799232685903847a40b9b28222e5517da47` was tested on NVIDIA VR NVL72
+(SM107), Torch `2.14.0a0+b2c75dd062.nv26.09`, CUDA 13.4, cuDNN 9.26.1 and
+CuTe DSL 4.8.0. Import checks confirmed the candidate FE package/kernel and
+the pinned TE Python/native build `fcaf8e9be2531ffaca66830c340adf5fc3c7c7cb`.
+
+The Rubin suite now checks deterministic dprob for MXFP8 and NVFP4 with
+E4M3/UE5M3 scales, dense/discrete weights, static/dynamic scheduling,
+N=128/384, and expert M=[256,0,512]. All 24 parameter combinations pass the
+independent numerical reference, cross-layout dprob byte comparison and
+three repeated launches. Changed-input graph tests also cover deterministic
+mode, including row-only MXFP8 outputs. Deterministic dbias remains rejected.
+The reference now returns the declared `-inf` amax identity for empty experts;
+an initial run exposed `torch.amax(empty)` in the reference, before output
+comparison. No kernel fix, tolerance relaxation, skip or xfail was used for
+that reference correction.
+
+Commands, from `test/python`:
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up.py \
+  gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up_rubin.py \
+  gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py \
+  gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py -m "L0 or L1" -q -ra
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu.py -k deterministic -q -ra
+```
+
+The dGLU selection passes **111 cases with 40 skips**; the upstream
+deterministic selection passes **7 cases**. Forward GLU passes 143/72
+(passed/skipped), Hadamard layout/quant/determinism 186/104, and
+offsets/empty-wgrad/layout contracts 79/0. Total: **526 passed, 216 skipped,
+zero failures or xfails**. The pinned TE `test_grouped_mlp.py` selection
+`-k "canonical or glu_layout"` passes **124 cases**, including 23 UE5M3 cases.
+All 24 new deterministic dprob cases execute; none is skipped.
+
+This follow-up establishes numerical correctness and replay for these SM107
+configurations, not general batch invariance, distributed training,
+performance, sanitizer behavior or renewed SM100/103 qualification.
+No golden files were recorded or replaced.
+
 ## Paged per-tensor FP8 D64/D128/D256 forward — SM107 and SM120, 2026-11-30 (UTC)
 
 `test_sdpa_fp8_d512_paged_determinism.py::test_fp8_paged_replay_and_batch_invariance`
@@ -11612,6 +11735,85 @@ Sanitizers use `CUDNN_TEST_NO_ISOLATION=1`, `--report-api-errors no`,
 `--target-processes all`, `--error-exitcode 99`, and pytest `-m L0 -k
 'interleave128_boundaries or default_and_advertised_geometry' -s` on the
 ordinary GLU, H+amax layout and H+quant gate-order suites.
+
+### SM107 canonical dGLU optional column outputs - 2026-12-03
+
+Rebasing onto `556667643` retains optional MXFP8 D_col/SFD_col generation
+alongside canonical scale addressing. Column-only setup, conversion and
+stores are conditional; row payloads and scales remain required. The tested
+FE source is `e5a1701d8` on VR NVL72 (SM107), PyTorch
+2.14.0a0+b2c75dd062.nv26.09, CUDA 13.4, cuDNN 9.26.1 and CUTLASS DSL 4.8.0.
+
+The dGLU selection passes **78 tests with 41 skips, zero failures**. Its 16
+new optional-column cases cover both branch layouts, dense/discrete weights,
+global/expert-local column scales, F=128/256 and an empty expert. The full
+output has an independent mathematical reference; row-only payload/scale
+bytes match it, including repeated calls and switching back to full output.
+A seventeenth case captures row-only canonical MXFP8 and replays changed
+activations. Atomic dprob keeps its existing numerical tolerance rather
+than a bitwise guarantee. All 17 new cases pass; none is skipped.
+
+Run from `test/python` with `python -m pytest -m "L0 or L1" -q -ra` and:
+
+- `gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up.py`
+- `gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up_rubin.py`
+- `gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py`
+- `gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py`
+
+The 41 skips are existing Blackwell-only deterministic/auxiliary-output
+cases and unavailable JAX. TE `fcaf8e9be` with this FE passes the targeted
+`tests/pytorch/test_grouped_mlp.py -k "canonical or glu_layout"` selection:
+**124 passed**, including **23 UE5M3** cases, with no skips or failures.
+The accompanying FE GLU, Hadamard and offsets/empty-wgrad/layout-contract
+regressions pass 143, 186 and 79 cases respectively. Together with dGLU,
+the FE selection reports **486 passed, 217 skipped**, with no failures,
+xfails or xpasses; the allocation completes with exit code 0.
+This run does not qualify Blackwell, distributed training, sanitizers or
+performance. No golden bytes or numerical tolerances change.
+
+### SM107 discrete GLU singleton N-tile stores - 2026-12-03
+
+The ordinary block-scaled GLU epilogue now excludes excess cluster-N CTAs
+from C/D/D_col global stores and amax contributions without skipping their
+pipeline/barrier participation. Existing scale-store bounds remain intact.
+No supported shape, tile, branch layout or output dtype is removed.
+
+On SM107 (VR NVL72, 212 SMs), CUDA 13.4, cuDNN 9.26.1, CUTLASS DSL 4.8.0
+and PyTorch 2.14.0a0+b2c75dd062.nv26.09, the branch-layout suite passes
+**143 tests**, with **72 skips** for the existing unsupported SM107 no-C
+specialization, **zero failures and zero expected failures**. This removes
+the three former partial-N xfail marks without weakening tolerances.
+
+The 16 new L0 cases in `test_discrete_single_n_tile_multicast_replay` cover
+both GLU layouts, static/dynamic scheduling, MXFP8 K=528 at tile/cluster
+(128,256)/(1,2), NVFP4 K=544 at (128,256)/(1,2) and (256,256)/(2,4), and
+NVFP4/UE5M3 at (256,256)/(2,4). All use F=128, discrete weights, bias,
+probability and expert counts (256,0,768). Each replays a retained graph five
+times for each of three input states, including changed activations and
+probabilities. Independent decoded-input FP64 references check saved C and
+D (both dequantization orientations for MXFP8); all live payload, scale and
+amax bytes also match the corresponding cluster-N=1 result. No goldens changed.
+
+A separate causal control compares the original kernel, a C-store-only guard,
+and the full guard on identical inputs. Across three dtype/tile configurations,
+two layouts, F=128/F=384 and ten repetitions (120 launches per variant), the
+original has 50 saved-C failures, all at F=128. The C-only guard has no C
+failures but retains 20 MXFP8 D-reference failures. The full guard has zero
+C or D-reference failures. This separates output-store protection from GLU
+weight/scale ordering; it is not a hardware-address trace or sanitizer result.
+
+Command, from `test/python`:
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu_branch_layout.py -m "L0 or L1" -q -ra
+```
+
+The existing dGLU regression also passes 50 tests with 38 existing skips.
+The unchanged Hadamard layout/quant/determinism suites pass 186 tests with
+104 skips, and offsets/empty-wgrad/layout-contract suites pass 79 tests.
+Together these FE suites pass 458 tests with 214 existing skips and no failures.
+This follow-up does not qualify SM100/103, distributed training, performance,
+or sanitizer behavior, and does not expand general batch-invariance claims.
 
 ## SM107 D256 half backward over bound THD ragged offsets — 2026-12-02 (PT)
 
