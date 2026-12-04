@@ -552,32 +552,49 @@ def bf16_glu_kwargs(problem):
     )
 
 
-def cached_plan(kind, capacity):
-    """The API object the wrapper compiled and cached for ``kind`` with ``capacity``: what a repeat call executes.  The
-    GLU and dGLU caches are shared by both backends, so the backend is matched before the capacity: a BF16 GLU plan has
-    no ``streaming_signal_capacity``."""
-    from cudnn.gemm.cutedsl.grouped.backend_utils import GroupedGemmBackend
+def record_executed_plans(monkeypatch, kind):
+    """From now on, record the implementation object each ``kind`` wrapper call executes: the plan the call compiled, or
+    the one it took from its cache.  Returns the list the records are appended to."""
+    if kind == "glu":
+        from cudnn.gemm.cutedsl.grouped.glu._blockscaled_api import GroupedGemmGluBlockScaledAPI as implementation
+    elif kind == "dglu_bf16":
+        from cudnn.gemm.cutedsl.grouped.dglu._bf16_api import GroupedGemmDgluBf16API as implementation
+    else:
+        from cudnn.gemm.cutedsl.grouped.dglu._blockscaled_api import GroupedGemmDgluBlockScaledAPI as implementation
+    executed, execute = [], implementation.execute
+
+    def recording_execute(self, *args, **kwargs):
+        executed.append(self)
+        return execute(self, *args, **kwargs)
+
+    monkeypatch.setattr(implementation, "execute", recording_execute)
+    return executed
+
+
+def cached_plan(kind, implementation):
+    """The API object the ``kind`` wrapper cached around ``implementation``: what a repeat call of that geometry executes.
+    Found by identity, since several cached plans can share the backend and ``streaming_signal_capacity``."""
     from cudnn.gemm.cutedsl.grouped.dglu.api import _cache_of_GroupedGemmDgluSm100Objects
     from cudnn.gemm.cutedsl.grouped.glu.api import _cache_of_GroupedGemmGluSm100Objects
 
     cache = _cache_of_GroupedGemmGluSm100Objects if kind == "glu" else _cache_of_GroupedGemmDgluSm100Objects
-    plans = [
-        api
-        for api in cache.values()
-        if (api.backend is GroupedGemmBackend.BF16) == (kind == "dglu_bf16") and api._implementation.streaming_signal_capacity == capacity
-    ]
-    assert plans, f"no cached {kind} plan with streaming_signal_capacity={capacity}"
-    return plans[-1]
+    plans = [api for api in cache.values() if api._implementation is implementation]
+    assert len(plans) == 1, f"{len(plans)} cached {kind} plans execute the recorded implementation"
+    return plans[0]
+
+
+# The capacity test's second geometry: another D width, with the same backend and capacity as the first.
+OTHER_N = {"glu": 512, "dglu_bf16": 1024, "dglu": 1024}
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("kind", ["glu", "dglu_bf16", "dglu"], ids=bs.KIND_IDS.get)
-def test_streaming_signal_capacity_covers_allocated_rows(kind):
+def test_streaming_signal_capacity_covers_allocated_rows(kind, monkeypatch):
     """The capacity covers A's allocated rows: at least ceil(a_tensor rows / 256) ``signal[]`` entries, from A's M
     extent, not the routed rows (``padded_offsets[-1]``).  One entry short is a ValueError before any launch, even with
     its matching workspace (whose bytes follow the declared capacity, so the workspace check alone passes): through the
-    wrapper, and through a cached plan executed with a larger A than it was compiled for.  The exact value is accepted.
-    The rejections launch nothing, so no GPU wait can hang."""
+    wrapper, and through the cached plan a call executed, run with a larger A than it was compiled for.  The exact value
+    is accepted.  The rejections launch nothing, so no GPU wait can hang."""
     from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import check_streaming_signal_capacity
 
     for rows, required in ((512, 2), (513, 3)):
@@ -596,13 +613,26 @@ def test_streaming_signal_capacity_covers_allocated_rows(kind):
     with pytest.raises(ValueError, match=f"streaming_signal_capacity={capacity - 1} does not cover a_tensor's {problem['rows']} allocated rows"):
         short.call(routed, short.new_workspace())
 
+    executed = record_executed_plans(monkeypatch, kind)
     exact = bs.Gemm(kind, 4, streaming_signal_capacity=capacity)
-    out, workspace = exact(problem)
-    torch.cuda.synchronize()
-    assert not bs.has_nan({"d": out["d"]})
 
+    def run(p):
+        """One wrapper call on ``p``; returns its workspace and the implementation it executed."""
+        executed.clear()
+        out, workspace = exact(p)
+        torch.cuda.synchronize()
+        assert not bs.has_nan({"d": out["d"]})
+        assert len(executed) == 1, f"{len(executed)} {kind} implementations executed"
+        return workspace, executed[0]
+
+    _, used = run(problem)
+    # Another plan of the same backend and capacity (a different D width), then the first geometry again: the repeat
+    # call reuses the first plan, which is the one checked below, not the plan cached last.
+    _, other = run(bs.make_problem(kind, [256, 256, 0, 0], n=OTHER_N[kind]))
+    assert other is not used
     if kind == "glu":
-        # The GLU cache also holds BF16 GLU plans (another test's, or this one): the lookup must skip them.
+        # The GLU cache also holds BF16 GLU plans (another test's, or this one), which have no capacity: the lookup
+        # must skip them.
         from cudnn import grouped_gemm_glu_wrapper_sm100
         from cudnn.gemm.cutedsl.grouped.backend_utils import GroupedGemmBackend
         from cudnn.gemm.cutedsl.grouped.glu.api import _cache_of_GroupedGemmGluSm100Objects
@@ -610,9 +640,11 @@ def test_streaming_signal_capacity_covers_allocated_rows(kind):
         grouped_gemm_glu_wrapper_sm100(**bf16_glu_kwargs(bs.bf16.make_problem([256, 256, 0, 0], 1024, bs.HIDDEN)))
         torch.cuda.synchronize()
         assert any(api.backend is GroupedGemmBackend.BF16 for api in _cache_of_GroupedGemmGluSm100Objects.values())
+    workspace, repeat = run(problem)
+    assert repeat is used
 
-    # The cached plan, executed with 256 more rows of A and the workspace of its own (now one short) capacity.
-    plan = cached_plan(kind, capacity)
+    # That plan, executed with 256 more rows of A and the workspace of its own (now one short) capacity.
+    plan = cached_plan(kind, used)
     a = torch.cat([problem["a"], problem["a"][: bs.ROWS_ALIGNMENT]])
     message = f"streaming_signal_capacity={capacity} does not cover a_tensor's {a.shape[0]} allocated rows"
     with pytest.raises(ValueError, match=message):
