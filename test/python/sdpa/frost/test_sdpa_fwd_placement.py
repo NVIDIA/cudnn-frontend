@@ -264,6 +264,40 @@ def test_paged_prefill_placement_stays_inside_configured_domain(monkeypatch, out
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("row,cc", [(_SM100, (10, 0)), ("sdpa_fwd_prefill_sm107", (10, 7))])
+@pytest.mark.parametrize(
+    "outside",
+    [
+        None,
+        {"has_paged_kv": True},
+        {"mixed_qkv_ragged": True},
+        {"dtype": cudnn.data_type.HALF},
+        {"d_qk": 256, "d_v": 256},
+        {"s_q": 63, "s_kv": 63},
+        {"s_kv": 512},
+        {"h_q": 12},
+        {"window_left": 128},
+        {"has_sink": True},
+        {"device_cc": (12, 0)},
+    ],
+)
+def test_d512_thd_prefill_placement_stays_inside_configured_domain(monkeypatch, row, cc, outside):
+    """Synthetic d512 THD prefill bounds check isolation, not measured winners: the generated table is emptied so only the
+    hand-written rule decides, and the box is moved off its measured values."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    monkeypatch.setattr(placement_table, "TABLE", {})
+    monkeypatch.setattr(placement, "D512_THD_PREFILL_CCS", frozenset({cc}), raising=False)
+    monkeypatch.setattr(placement, "D512_THD_PREFILL_MIN_S_Q", 64, raising=False)
+    monkeypatch.setattr(placement, "D512_THD_PREFILL_MAX_GROUP", 2, raising=False)
+    spec = next(spec for spec in ENGINE_SPECS if spec.name == row)
+    values = dict(b=2, h_q=4, h_kv=2, s_q=64, s_kv=64, d_qk=512, d_v=512, thd=True, padded=True, causal=False, bottom_right=False, device_cc=cc)
+    values.update(outside or {})
+    assert placement.place(spec, _facts(**values)) == (placement.TRAIL if outside else placement.LEAD)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
 @pytest.mark.parametrize(
     "chooser,decision",
