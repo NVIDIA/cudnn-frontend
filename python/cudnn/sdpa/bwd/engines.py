@@ -2283,19 +2283,8 @@ def _sm100_d256_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
     return None
 
 
-def _thd_gradient_views_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
-    """The d128-contract launch refuses gradient views whose extents overlap another operand at execute; interleaved dK/dV
-    slices of one ``[T, 2, H, D]`` buffer are such views, so decline them here."""
-    if not facts.thd:
-        return None
-    for name, dim, stride in facts.port_layouts:
-        if name.lower() in ("dq", "dk", "dv") and int(stride[2]) != int(dim[1]) * int(dim[3]):
-            return f"{name} must be compact packed rows under THD (token stride H * D); got stride {tuple(stride)}"
-    return None
-
-
 def _sm100_d256_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
-    return _sm100_d256_head_mismatch(facts, version) or _thd_gradient_views_mismatch(facts) or _sm107_chunk_launch_mismatch(facts, version)
+    return _sm100_d256_head_mismatch(facts, version) or _sm107_chunk_launch_mismatch(facts, version)
 
 
 def _sm100_d192_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
