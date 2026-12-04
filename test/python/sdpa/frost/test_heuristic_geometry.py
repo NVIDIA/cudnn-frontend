@@ -775,7 +775,8 @@ def test_paged_split_empty_declared_capacity_has_no_division():
     ],
 )
 def test_split_chooser_receives_the_row_cost_profile(monkeypatch, row, device_cc, sm_count, dtype):
-    """SM120 half hands its own split floor/coefficient to the shared chooser; FP8 and other rows keep the defaults."""
+    """SM120 half hands its own split floor/coefficient to the shared chooser; the SM100 half row's d128 decode (this S_q 4 graph) its
+    decode constants (test_sm100_decode_split_uses_its_own_constants); FP8 keeps the defaults."""
     spec = next(s for s in ENGINE_SPECS if s.name == row)
     seen = []
     real = heur.choose_split_kv
@@ -798,9 +799,12 @@ def test_split_chooser_receives_the_row_cost_profile(monkeypatch, row, device_cc
     )
     assert seen
     sm120 = row == "sdpa_fwd_prefill_sm120"
+    sm100_decode = row == "sdpa_fwd_prefill_sm100"
+    assert not sm100_decode or any("combine_launch" in kw for kw in seen)
     for kw in seen:
         assert kw.get("min_tiles") == (heur._SM120_SPLIT_KV_MIN_TILES if sm120 else None)
-        assert kw.get("combine_floor") == (heur._SM120_SPLIT_KV_COMBINE_FLOOR if sm120 else None)
+        floor = heur._SM100_DECODE_SPLIT["combine_floor"] if "combine_launch" in kw else None
+        assert kw.get("combine_floor") == (heur._SM120_SPLIT_KV_COMBINE_FLOOR if sm120 else floor)
 
 
 @requires_dsl
@@ -831,6 +835,59 @@ def test_sm90_decode_split_uses_its_own_constants(monkeypatch, s_q, causal, wind
     assert seen or not sm90
     for kw in seen:
         assert (kw.get("cta_cost"), kw.get("combine_cost"), kw.get("combine_floor")) == want
+
+
+@requires_dsl
+@pytest.mark.parametrize(
+    "s_q,causal,window,sink,d,cc,own",
+    [
+        (1, False, None, False, 128, (10, 0), True),  # a single-row graph's facts drop its no-op causal mask
+        (2, True, None, False, 128, (10, 0), True),
+        (8, True, None, False, 128, (10, 0), True),
+        (2, True, None, False, 128, (10, 3), False),
+        (2, True, None, False, 128, (10, 0, 152), False),  # a Grace-Blackwell board (152 SMs)
+        (16, True, None, False, 128, (10, 0), False),
+        (2, True, 128, False, 128, (10, 0), False),
+        (2, True, None, True, 128, (10, 0), False),
+        (2, True, None, False, 64, (10, 0), False),
+        (2, True, None, False, 128, (10, 7), False),
+    ],
+)
+def test_sm100_decode_split_uses_its_own_constants(monkeypatch, s_q, causal, window, sink, d, cc, own):
+    """cc 10.0 half d128 decode at cga1 (S_q <= 8, no window or sink) hands the chooser its own constants and the combine-launch
+    term, through either row that lowers onto the single-Q tile; the rest keeps the shared ones."""
+    from cudnn.sdpa.fwd.engines import _sm100_d192_half_specs, _sm100_spec
+
+    for spec in (_sm100_spec(), _sm100_d192_half_specs()[1]):
+        _check_sm100_decode_split_constants(monkeypatch, spec, s_q, causal, window, sink, d, cc, own)
+
+
+def _check_sm100_decode_split_constants(monkeypatch, spec, s_q, causal, window, sink, d, cc, own):
+    sm_count = cc[2] if len(cc) > 2 else 148
+    cc = cc[:2]
+    seen = []
+    real = heur.choose_split_kv
+    monkeypatch.setattr(heur, "choose_split_kv", lambda **kw: seen.append(kw) or real(**kw))
+    facts = _facts(b=16, h_q=32, h_kv=4, s_q=s_q, s_kv=16384, d_qk=d, d_v=d, causal=causal, bottom_right=True, window_left=window, has_sink=sink)
+    heur._knob_sets(spec, replace(facts, device_cc=cc, device_sm_count=sm_count))
+    want = dict(heur._SM100_DECODE_SPLIT) if own else {}
+    assert seen or not own
+    for kw in seen:
+        assert {k: kw[k] for k in ("cta_cost", "combine_floor", "combine_launch") if k in kw} == want
+
+
+@pytest.mark.parametrize("q_tiles,heads_q,batch", [(1, 2, 32), (1, 8, 8), (1, 4, 128), (1, 1, 1), (2, 8, 64)])
+@pytest.mark.parametrize("kv_tiles", [4, 8, 32, 128, 512])
+def test_combine_launch_never_raises_the_split(q_tiles, heads_q, batch, kv_tiles):
+    """A per-launch combine price makes every split dearer by the same amount and unsplit no dearer, so the choice can only fall."""
+    picks = [
+        heur.choose_split_kv(
+            q_tiles=q_tiles, heads_q=heads_q, batch=batch, kv_tiles=kv_tiles, sm_count=148, combine_rows=2 * heads_q * 16 * batch, combine_launch=x
+        )
+        for x in (0.0, 1.0, 3.0, 10.0, 1e9)
+    ]
+    assert all(a >= b for a, b in zip(picks, picks[1:]))
+    assert picks[-1] == 1
 
 
 @requires_dsl
