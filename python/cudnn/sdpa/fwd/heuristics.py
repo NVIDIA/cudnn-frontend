@@ -315,6 +315,15 @@ _SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT = 2**32
 _SM90_PAGED_THD_CTAS_PER_SM = 3
 SM90_PAGED_THD_DECODE_MAX_S_Q = 16
 SM90_PAGED_THD_DECODE_UNSPLIT_WAVES = 2
+# cc 10.0 half d128 decode on the single-Q tile, S_q <= 8, causal, no window or sink (_sm100_half_decode_split): the shared model
+# takes its own constants plus combine_launch, the KV tiles a split pays once for its combine being a second kernel. Without that term a
+# short launch over a short cache split where one kernel is faster (b 32 32/2 S_q 2 over 1024 keys on B200: 16.1 us at split 2, 14.1
+# unsplit). Fitted on a forced split ladder (study sm100_d128_decode_split_cal_20261202, B200): regret 1.037 -> 1.011 on 102 train
+# cells and 1.048 -> 1.014 on 47 holdout cells; no changed cell past 1.040 / 1.037 of the previous choice.
+_SM100_DECODE_SPLIT = dict(cta_cost=12.0, combine_floor=0.2, combine_launch=3.0)
+_SM100_DECODE_SPLIT_MAX_S_Q = 8
+# The SM count of the part the calibration timed (B200). Grace-Blackwell boards (152 SMs) keep the shared constants until timed there.
+_SM100_DECODE_SPLIT_SM_COUNT = 148
 # SM80 half d256 decode on the short-d256 tile (64-row Q tile, 32-key KV tiles), paged at S_q <= 16 and dense single-row: the wave
 # model mis-splits it in both directions, so it takes a direct rule (_sm80_d256_decode_split_choice): the largest power-of-two split
 # that keeps >= 8 KV tiles per split and <= 16 waves of CTAs. Dense S_q 2-16 keeps the shared model: its S_q 16 cells conflict with
@@ -411,6 +420,7 @@ def choose_split_kv(
     cta_cost: Optional[float] = None,
     combine_cost: Optional[float] = None,
     ctas_per_sm: int = 1,
+    combine_launch: float = 0.0,
 ) -> int:
     """How many KV chunks to cut each Q tile into; 1 = do not split.
 
@@ -489,6 +499,8 @@ def choose_split_kv(
     many CTAs of the main kernel one SM runs at once in that fit: a wave holds
     ``sm_count * ctas_per_sm`` of them (_SM80_PAGED_DECODE_SPLIT). The combine's
     waves still count one block per SM.
+    ``combine_launch`` is what any split pays once for its combine being a second
+    kernel, in KV tiles (_SM100_DECODE_SPLIT); 0 leaves the fitted machines as they were.
 
     Returns 1 when there is nothing to split or nothing beats not splitting.
     ``candidates`` defaults to :func:`split_kv_candidates` for the device.
@@ -526,7 +538,7 @@ def choose_split_kv(
         base_ctas = launch.q_tiles * launch.heads_q * batch * launch.ctas_per_tile
         waves = _ceil_div(base_ctas * split, sm_count * max(1, ctas_per_sm))
         # No combine runs unsplit: the single-pass kernel writes O itself.
-        combine = split * per_partial if split > 1 else 0.0
+        combine = split * per_partial + combine_launch if split > 1 else 0.0
         cost = waves * (_ceil_div(launch.kv_tiles, split) + cta_cost) + combine
         if serial_combine and split > 1:
             cost += split * serial_combine_cost
@@ -2995,7 +3007,30 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
             combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR,
             ctas_per_sm=_SM90_PAGED_THD_CTAS_PER_SM if facts.thd else 1,
         )
+    if _sm100_half_decode_split(caps, facts, cga):
+        return dict(_SM100_DECODE_SPLIT)
     return {}
+
+
+def _sm100_half_decode_split(caps: Capabilities, facts, cga: Optional[int]) -> bool:
+    """cc 10.0 half d128 decode at cga1 (the single-Q decode tile, whichever row lowers onto it) on the timed part's SM count, causal
+    (or single-row), no window or sink, S_q <= 8, not THD: the domain of _SM100_DECODE_SPLIT. cc 10.3 and Grace-Blackwell boards keep the
+    shared constants."""
+    return (
+        caps.sm_lo == 100
+        and cga in (None, 1)
+        and not (caps.is_fp8 or caps.is_mxfp8)
+        and tuple(facts.device_cc or ()) == (10, 0)
+        and facts.device_sm_count == _SM100_DECODE_SPLIT_SM_COUNT
+        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+        and not (facts.is_fp8 or facts.is_mxfp8)
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.window_left is None
+        and (facts.causal or facts.s_q == 1)
+        and not facts.has_sink
+        and not facts.thd
+        and facts.s_q <= _SM100_DECODE_SPLIT_MAX_S_Q
+    )
 
 
 def _sm80_paged_decode_split(caps: Capabilities, facts) -> bool:

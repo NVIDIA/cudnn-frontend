@@ -59,6 +59,7 @@ from cudnn.sdpa.bwd.kernels.bprop_chain_common import (
     dot_do_o_host,
     dot_do_o_thd_origins_host,
     dot_do_o_scaled_host,
+    dot_do_o_scaled_thd_origins_host,
     fold_quant_host,
     fold_quant_pair_host,
 )
@@ -79,6 +80,7 @@ R_DELTA, R_DS, R_SEQ_KV, R_DESC, R_Q_PAD, R_DO_PAD, R_LSE_PAD, R_K_PAD, R_V_PAD 
 R_DV_PART, R_DK_PART, R_DK_FOLD, R_DV_FOLD = 9, 10, 11, 12  # half row
 R_F16_THD_ORIGINS = 13
 R_FP8_DV_PART, R_FP8_DK_PART, R_DQ_WS, R_Q_BF16, R_K_BF16, R_AMAX_SCRATCH = 9, 10, 11, 12, 13, 14  # fp8 row
+R_FP8_THD_ORIGINS = 15
 # MXFP8 row (both dS chains): 0..8 shared, then the dO_T staging copy, the five zero-filled SF pad slabs (Q side: rows / groups past
 # S_q_real; kv side: rows past S_kv_real up to the kernel's 256-row pad), the two dequantized bf16 stage-3 operands (the bf16-dS
 # chain's; None under the block-scaled default), the partials.
@@ -93,7 +95,7 @@ R_MX_DS_DQ, R_MX_SF_DS_DK, R_MX_SF_DS_DQ, R_MX_SF_QT_PAD, R_MX_SF_KT_PAD = 21, 2
 # staging copies of the five SF tensors whose pad bytes are read reuse the ``sf_*_pad`` slots above at the plan's SF tile capacity.
 R_MX_SF_META = 26
 N_REGIONS_F16 = 13
-N_REGIONS_FP8 = 15
+N_REGIONS_FP8 = 16
 N_REGIONS_MXFP8 = 27
 # The F8_128x4 atom geometry is the config's (``config_sm107.SF_ATOM_BYTES`` = 512 B per 128-row x 4-group atom, ``SF_ATOM_ROWS``
 # = 128, ``MX_BLOCK`` = 32), never re-literaled here.  Atoms per 128-row tile of one (b, h): the columnwise SF tensor has one atom per
@@ -524,7 +526,9 @@ def _matmul(
         cutlass.Int64(x)
         for x in (m_grid, b.shape[0], a.shape[1], heads, batches, *a.stride, *b.stride, *output.stride, b.shape[1], a.shape[0], output.shape[0])
     )
-    if cutlass.const_expr(thd_origins is not None):
+    if cutlass.const_expr(thd_origins is not None and epi is not None):
+        entry(problem, a, b, output, meta, desc, stream, epi[0], epi[1], epi[2], epi[3], thd_origins=thd_origins, thd_origin_rows=thd_origin_rows)
+    elif cutlass.const_expr(thd_origins is not None):
         entry(problem, a, b, output, meta, desc, stream, thd_origins=thd_origins, thd_origin_rows=thd_origin_rows)
     elif cutlass.const_expr(sf is not None and sf_meta is not None):
         entry(problem, a, b, output, meta, desc, stream, None, None, None, None, sf[0], sf[1], sf_meta)
@@ -1801,7 +1805,7 @@ def host_fp8(
 
 
 @cute.jit
-def host_fp8_thd(
+def _host_fp8_thd_chain(
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -1844,6 +1848,8 @@ def host_fp8_thd(
     grad_dtype: cutlass.Constexpr,
     sm_count: cutlass.Constexpr,
     stream: driver.CUstream,
+    origin_ptrs=None,
+    origin_specs: cutlass.Constexpr = None,
 ):
     """The fp8 row's THD / varlen chain (``SdpaBwdDslSm107Fp8(thd=True)``): PACKED ``[1, T, H, D]`` e4m3 operands at the plan's
     token capacities, a kv-BLOCKED dS workspace (e4m3, or bf16 on the twin), the per-sequence lengths from the caller's two length
@@ -1904,7 +1910,33 @@ def host_fp8_thd(
     meta = _scratch(workspace, regions[R_SEQ_KV], cutlass.Int32)  # the metadata words + the main kernel's tensor maps
     desc3 = _scratch(workspace, regions[R_DESC], cutlass.Int64)  # stage 3's (B + 1) descriptors, patched per GEMM launch
     ds_full = _scratch(workspace, regions[R_DS], ds_dtype)  # [1, hc, R_kv_cap, S_q_pad]
-    thd_bwd_setup_host(meta, q_lens, kv_lens, lens_form, hc, b, _THD_KV_BLOCK, _THD_KV_BLOCK, units, stream, kv_blocked=True)
+    # Physical origins (ragged offsets bound per port): materialized by the setup launch into an Int64 [9, B] region; every stage
+    # below then reads or writes each port at its own origin.  The bf16-dS twin keeps compact operands only.
+    origins = _scratch(workspace, regions[R_FP8_THD_ORIGINS], cutlass.Int64) if cutlass.const_expr(origin_specs is not None) else None
+    offsets = (
+        tuple(_view(ptr, ((b + 1,), (1,))) if cutlass.const_expr(ptr is not None) else None for ptr in origin_ptrs)
+        if cutlass.const_expr(origin_specs is not None)
+        else None
+    )
+    origin_rows = tuple(spec[0] if spec is not None else -1 for spec in origin_specs) if cutlass.const_expr(origin_specs is not None) else (-1,) * 9
+    if cutlass.const_expr(origins is not None and not ds_fp8):
+        raise TypeError("the fp8 row's bf16-dS twin does not read THD ragged offsets")
+    thd_bwd_setup_host(
+        meta,
+        q_lens,
+        kv_lens,
+        lens_form,
+        hc,
+        b,
+        _THD_KV_BLOCK,
+        _THD_KV_BLOCK,
+        units,
+        stream,
+        kv_blocked=True,
+        org_t=origins,
+        origin_offsets=offsets,
+        origin_specs=origin_specs,
+    )
     if cutlass.const_expr(zero_ws):
         n16 = hc * rcap * sqp * bpe_ds // 16
         _zero_bytes(ds_full, n16).launch(grid=(min((n16 + _THREADS - 1) // _THREADS, 4096), 1, 1), block=(_THREADS, 1, 1), stream=stream)
@@ -1927,7 +1959,10 @@ def host_fp8_thd(
     # STAGE 1: delta in TRUE units over the packed O / dO (one streaming pass; rows past the packed capacity read as 0) -- unless the
     # caller computed it (external_delta: bound AS IS, in TRUE units; the kernel multiplies by attn_scale * descale_s only).
     if cutlass.const_expr(not external_delta):
-        dot_do_o_scaled_host(o, do, delta, descale_o, descale_do, DOT_Q_TILE, d_v, DOT_CHUNK_ELEMS, stream)
+        if cutlass.const_expr(origins is not None):
+            dot_do_o_scaled_thd_origins_host(o, do, delta, descale_o, descale_do, meta, origins, b, sq_env, (origin_rows[3], origin_rows[4]), d_v, stream)
+        else:
+            dot_do_o_scaled_host(o, do, delta, descale_o, descale_do, DOT_Q_TILE, d_v, DOT_CHUNK_ELEMS, stream)
 
     ds = _extent(ds_full, (1, hc, rcap, sqp))
     grid_m_kv = -(-skv_env // _THD_KV_BLOCK) * _THD_KV_BLOCK  # the kv envelope's M tiles (dK); dQ's is the padded q envelope (sqp)
@@ -1942,43 +1977,134 @@ def host_fp8_thd(
         for ci in range(h // hc):
             hb = ci * hc
             # STAGE 2: packed operands, the kv-blocked workspace, this launch's heads; the metadata + maps buffer in the lengths slot.
-            main(
-                q,
-                do,
-                k,
-                v,
-                dv_part,
-                ds_full,
-                stats,
-                delta,
-                descale_q,
-                descale_k,
-                descale_v,
-                descale_do,
-                descale_s,
-                scale_s,
-                scale_dv,
-                scale_dp,
-                amax_dv_kernel,
-                amax_dp,
-                problem,
-                scale,
-                scale_log2,
-                hb,
-                cutlass.Int32(skv_env),
-                cutlass.Int32(sq_env),
-                meta,
-                stream,
-            )
+            if cutlass.const_expr(origins is not None):
+                main(
+                    q,
+                    do,
+                    k,
+                    v,
+                    dv_part,
+                    ds_full,
+                    stats,
+                    delta,
+                    descale_q,
+                    descale_k,
+                    descale_v,
+                    descale_do,
+                    descale_s,
+                    scale_s,
+                    scale_dv,
+                    scale_dp,
+                    amax_dv_kernel,
+                    amax_dp,
+                    problem,
+                    scale,
+                    scale_log2,
+                    hb,
+                    cutlass.Int32(skv_env),
+                    cutlass.Int32(sq_env),
+                    meta,
+                    stream,
+                    thd_origins=origins,
+                    thd_origin_rows=origin_rows,
+                )
+            else:
+                main(
+                    q,
+                    do,
+                    k,
+                    v,
+                    dv_part,
+                    ds_full,
+                    stats,
+                    delta,
+                    descale_q,
+                    descale_k,
+                    descale_v,
+                    descale_do,
+                    descale_s,
+                    scale_s,
+                    scale_dv,
+                    scale_dp,
+                    amax_dv_kernel,
+                    amax_dp,
+                    problem,
+                    scale,
+                    scale_log2,
+                    hb,
+                    cutlass.Int32(skv_env),
+                    cutlass.Int32(sq_env),
+                    meta,
+                    stream,
+                )
             # STAGE 3: the THD arm of the fp8 K64 renderings over the chunk's blocked workspace; every sequence through its own descriptor.
-            _stage3_thd(mm_dk, mm_dq, ds, q, k, dk_tgt, dq, hb, hc, group, b, meta, desc3, stream, grid_m_kv, sqp, dq_bhg, dk_epi, dq_epi)
+            _stage3_thd(
+                mm_dk,
+                mm_dq,
+                ds,
+                q,
+                k,
+                dk_tgt,
+                dq,
+                hb,
+                hc,
+                group,
+                b,
+                meta,
+                desc3,
+                stream,
+                grid_m_kv,
+                sqp,
+                dq_bhg,
+                dk_epi,
+                dq_epi,
+                thd_origins=origins,
+                thd_origin_rows=origin_rows,
+            )
         # STAGE 4: dV always folds + quantizes here; dK under GQA (with dV in ONE launch) -- both bounded at the live kv total.
+        # Under physical origins each packed kv row lands at the dV / dK port's own origin.
+        org_meta = meta if cutlass.const_expr(origins is not None) else None
         if cutlass.const_expr(group > 1):
             fold_quant_pair_host(
-                dv_part, dv, None, scale_dv, amax_dv, dk_tgt, dk, None, scale_dk, amax_dk, d_v, group, grad_dtype, sm_count, stream, live_kv, D_b=d
+                dv_part,
+                dv,
+                None,
+                scale_dv,
+                amax_dv,
+                dk_tgt,
+                dk,
+                None,
+                scale_dk,
+                amax_dk,
+                d_v,
+                group,
+                grad_dtype,
+                sm_count,
+                stream,
+                live_kv,
+                D_b=d,
+                out_meta=org_meta,
+                out_origins=origins,
+                out_origin_row_a=origin_rows[7],
+                out_origin_row_b=origin_rows[6],
             )
         else:
-            fold_quant_host(dv_part, dv, None, scale_dv, amax_dv, d_v, group, grad_dtype, sm_count, stream, live_kv)
+            fold_quant_host(
+                dv_part,
+                dv,
+                None,
+                scale_dv,
+                amax_dv,
+                d_v,
+                group,
+                grad_dtype,
+                sm_count,
+                stream,
+                live_kv,
+                out_meta=org_meta,
+                out_origins=origins,
+                out_origin_row=origin_rows[7],
+            )
     else:
         dk_part = _scratch(workspace, regions[R_FP8_DK_PART], cutlass.BFloat16)  # [1, T_kv_cap, H, D] stage 3's per-Q-head dS . Q8
         dq_ws = _scratch(workspace, regions[R_DQ_WS], cutlass.BFloat16)  # [1, T_q_cap, H, D] stage 3's dS^T . K8 (descale_k pending)
@@ -2026,6 +2152,202 @@ def host_fp8_thd(
             dv_part, dv, None, scale_dv, amax_dv, dk_part, dk, descale_q, scale_dk, amax_dk, d_v, group, grad_dtype, sm_count, stream, live_kv, D_b=d
         )
         fold_quant_host(dq_ws, dq, descale_k, scale_dq, amax_dq, d, 1, grad_dtype, sm_count, stream, live_q)
+
+
+@cute.jit
+def host_fp8_thd(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    do_ptr: cute.Pointer,
+    stats_ptr: cute.Pointer,
+    dq_ptr: cute.Pointer,
+    dk_ptr: cute.Pointer,
+    dv_ptr: cute.Pointer,
+    seq_q_ptr: cute.Pointer,
+    seq_kv_ptr: cute.Pointer,
+    descale_q_ptr: cute.Pointer,
+    descale_k_ptr: cute.Pointer,
+    descale_v_ptr: cute.Pointer,
+    descale_s_ptr: cute.Pointer,
+    scale_s_ptr: cute.Pointer,
+    descale_o_ptr: cute.Pointer,
+    descale_do_ptr: cute.Pointer,
+    descale_dp_ptr: cute.Pointer,
+    scale_dq_ptr: cute.Pointer,
+    scale_dk_ptr: cute.Pointer,
+    scale_dv_ptr: cute.Pointer,
+    scale_dp_ptr: cute.Pointer,
+    amax_dq_ptr: Optional[cute.Pointer],
+    amax_dk_ptr: Optional[cute.Pointer],
+    amax_dv_ptr: Optional[cute.Pointer],
+    amax_dp_ptr: Optional[cute.Pointer],
+    delta_ptr: Optional[cute.Pointer],
+    workspace: cute.Pointer,
+    scale_log2: cutlass.Float32,
+    scale: cutlass.Float32,
+    lens_form: cutlass.Int32,
+    main: cutlass.Constexpr,
+    mm_dk: cutlass.Constexpr,
+    mm_dq: cutlass.Constexpr,
+    config: cutlass.Constexpr,
+    geometry: cutlass.Constexpr,
+    regions: cutlass.Constexpr,
+    dtype: cutlass.Constexpr,
+    grad_dtype: cutlass.Constexpr,
+    sm_count: cutlass.Constexpr,
+    stream: driver.CUstream,
+):
+    """Compact THD exported frame; physical origins use :func:`host_fp8_thd_origins`."""
+    _host_fp8_thd_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        do_ptr,
+        stats_ptr,
+        dq_ptr,
+        dk_ptr,
+        dv_ptr,
+        seq_q_ptr,
+        seq_kv_ptr,
+        descale_q_ptr,
+        descale_k_ptr,
+        descale_v_ptr,
+        descale_s_ptr,
+        scale_s_ptr,
+        descale_o_ptr,
+        descale_do_ptr,
+        descale_dp_ptr,
+        scale_dq_ptr,
+        scale_dk_ptr,
+        scale_dv_ptr,
+        scale_dp_ptr,
+        amax_dq_ptr,
+        amax_dk_ptr,
+        amax_dv_ptr,
+        amax_dp_ptr,
+        delta_ptr,
+        workspace,
+        scale_log2,
+        scale,
+        lens_form,
+        main,
+        mm_dk,
+        mm_dq,
+        config,
+        geometry,
+        regions,
+        dtype,
+        grad_dtype,
+        sm_count,
+        stream,
+    )
+
+
+@cute.jit
+def host_fp8_thd_origins(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    do_ptr: cute.Pointer,
+    stats_ptr: cute.Pointer,
+    dq_ptr: cute.Pointer,
+    dk_ptr: cute.Pointer,
+    dv_ptr: cute.Pointer,
+    seq_q_ptr: cute.Pointer,
+    seq_kv_ptr: cute.Pointer,
+    descale_q_ptr: cute.Pointer,
+    descale_k_ptr: cute.Pointer,
+    descale_v_ptr: cute.Pointer,
+    descale_s_ptr: cute.Pointer,
+    scale_s_ptr: cute.Pointer,
+    descale_o_ptr: cute.Pointer,
+    descale_do_ptr: cute.Pointer,
+    descale_dp_ptr: cute.Pointer,
+    scale_dq_ptr: cute.Pointer,
+    scale_dk_ptr: cute.Pointer,
+    scale_dv_ptr: cute.Pointer,
+    scale_dp_ptr: cute.Pointer,
+    amax_dq_ptr: Optional[cute.Pointer],
+    amax_dk_ptr: Optional[cute.Pointer],
+    amax_dv_ptr: Optional[cute.Pointer],
+    amax_dp_ptr: Optional[cute.Pointer],
+    delta_ptr: Optional[cute.Pointer],
+    ro_q_ptr: Optional[cute.Pointer],
+    ro_k_ptr: Optional[cute.Pointer],
+    ro_v_ptr: Optional[cute.Pointer],
+    ro_o_ptr: Optional[cute.Pointer],
+    ro_do_ptr: Optional[cute.Pointer],
+    ro_dq_ptr: Optional[cute.Pointer],
+    ro_dk_ptr: Optional[cute.Pointer],
+    ro_dv_ptr: Optional[cute.Pointer],
+    ro_stats_ptr: Optional[cute.Pointer],
+    workspace: cute.Pointer,
+    scale_log2: cutlass.Float32,
+    scale: cutlass.Float32,
+    lens_form: cutlass.Int32,
+    main: cutlass.Constexpr,
+    mm_dk: cutlass.Constexpr,
+    mm_dq: cutlass.Constexpr,
+    config: cutlass.Constexpr,
+    geometry: cutlass.Constexpr,
+    regions: cutlass.Constexpr,
+    dtype: cutlass.Constexpr,
+    grad_dtype: cutlass.Constexpr,
+    sm_count: cutlass.Constexpr,
+    origin_specs: cutlass.Constexpr,
+    stream: driver.CUstream,
+):
+    """THD frame with nine independent runtime ragged-offset ports (the shipped e4m3-dS chain)."""
+    _host_fp8_thd_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        do_ptr,
+        stats_ptr,
+        dq_ptr,
+        dk_ptr,
+        dv_ptr,
+        seq_q_ptr,
+        seq_kv_ptr,
+        descale_q_ptr,
+        descale_k_ptr,
+        descale_v_ptr,
+        descale_s_ptr,
+        scale_s_ptr,
+        descale_o_ptr,
+        descale_do_ptr,
+        descale_dp_ptr,
+        scale_dq_ptr,
+        scale_dk_ptr,
+        scale_dv_ptr,
+        scale_dp_ptr,
+        amax_dq_ptr,
+        amax_dk_ptr,
+        amax_dv_ptr,
+        amax_dp_ptr,
+        delta_ptr,
+        workspace,
+        scale_log2,
+        scale,
+        lens_form,
+        main,
+        mm_dk,
+        mm_dq,
+        config,
+        geometry,
+        regions,
+        dtype,
+        grad_dtype,
+        sm_count,
+        stream,
+        (ro_q_ptr, ro_k_ptr, ro_v_ptr, ro_o_ptr, ro_do_ptr, ro_dq_ptr, ro_dk_ptr, ro_dv_ptr, ro_stats_ptr),
+        origin_specs,
+    )
 
 
 # --- the MXFP8 row (the block-scaled P-b chain, the default, and the bf16-dS P-c twin) ----------------------------------------
@@ -2767,7 +3089,23 @@ def compile_host_fp8(
     )
 
 
-def compile_host_fp8_thd(main, mm_dk, mm_dq, config, geometry, regions, grad_dtype, amax_requested, sm, cache_key, *, sm_count, external_delta=False):
+def compile_host_fp8_thd(
+    main,
+    mm_dk,
+    mm_dq,
+    config,
+    geometry,
+    regions,
+    grad_dtype,
+    amax_requested,
+    sm,
+    cache_key,
+    *,
+    sm_count,
+    external_delta=False,
+    origin_specs=None,
+    origin_dtypes=None,
+):
     """The fp8 row's THD artifact (:func:`host_fp8_thd`): the nine packed tensor operands, the two ``[B]`` / ``[B+1]`` int32 length
     operands, the twelve scalars, the requested amax, the appended delta slot (``external_delta``, default False: the caller's PACKED
     ``[1, H, ceil128(T_q)]`` fp32 TRUE-unit delta, None-specialized otherwise; the slot stays in the positional ABI either way), the
@@ -2783,8 +3121,14 @@ def compile_host_fp8_thd(main, mm_dk, mm_dq, config, geometry, regions, grad_dty
     args += [_ptr(cutlass.Float32, 4) for _ in range(12)]
     args += [_ptr(cutlass.Float32, 4) if requested else None for requested in amax_requested]
     args += [_ptr(cutlass.Float32, 16) if external_delta else None]
+    entry = host_fp8_thd
+    tail = []
+    if origin_specs is not None:
+        entry = host_fp8_thd_origins
+        args += [None if name is None else _ptr(cutlass.Int64 if name == "int64" else cutlass.Int32, 8 if name == "int64" else 4) for name in origin_dtypes]
+        tail = [origin_specs]
     return compile_cached(
-        host_fp8_thd,
+        entry,
         *args,
         _ptr(cutlass.Uint8),
         cutlass.Float32(1),
@@ -2799,6 +3143,7 @@ def compile_host_fp8_thd(main, mm_dk, mm_dq, config, geometry, regions, grad_dty
         fp8,
         grad_dtype,
         sm_count,
+        *tail,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options=f"--enable-tvm-ffi --gpu-arch sm_{sm}a",
         cache_key=cache_key,

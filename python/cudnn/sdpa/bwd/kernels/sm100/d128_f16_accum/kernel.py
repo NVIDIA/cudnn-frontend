@@ -16,7 +16,7 @@ from cudnn.frost.tile_dsl.mask import apply_mask_words, band_mask_words
 from cudnn.frost.tile_dsl.mma import mma_ss, mma_ts_step
 from cudnn.frost.tile_dsl.pointwise import ffma2, fmul2, fp32_to_fp16
 from cudnn.frost.tile_dsl.scheduler import Sched, read_clc_payload
-from cudnn.frost.tile_dsl.thd import THD_SETUP_THREADS, thd_port_origin
+from cudnn.frost.tile_dsl.thd import THD_SETUP_THREADS, THD_WORK_PREFIX_OFF, thd_decode_unit_prefix, thd_port_origin
 from cudnn.frost.tile_dsl.tma import (
     tma_load_subtiles,
     tma_load_tile,
@@ -853,14 +853,15 @@ def host_thd(
     origin_specs: cutlass.Constexpr,
     lens_form,
     batch: cutlass.Constexpr[int],
-    max_sq,
-    max_skv,
+    t_q,
+    t_kv,
     scale,
     causal: cutlass.Constexpr[bool],
     stream,
     diag_delete_dq_reduce_add: cutlass.Constexpr[bool] = False,
 ):
-    """Four declared native launches; no host reads, tensor copies or allocation."""
+    """Four declared native launches; no host reads, tensor copies or allocation. Grids follow the declared packed totals ``t_q`` /
+    ``t_kv``, not batch x the per-sequence envelope."""
     setup_thd_d128_kernel(
         _tensor_map_thd(q, CFG_ACCUM_D128.HEAD_BOX),
         _tensor_map_thd(k, CFG_ACCUM_D128.HEAD_BOX),
@@ -885,10 +886,11 @@ def host_thd(
         origin_specs,
         lens_form,
         cutlass.Int32(batch),
+        work_heads=q.shape[2],
     ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
-    q_grid = cute.math.max((max_sq + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
+    q_grid = cute.math.max((t_q + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
     delta_zero_thd_d128_kernel(o, do, delta, dq_accum, meta, origins, cutlass.Int32(batch), origin_specs).launch(
-        grid=(q_grid, batch, q.shape[2]),
+        grid=(q_grid, 1, q.shape[2]),
         block=(THREADS, 1, 1),
         stream=stream,
     )
@@ -900,7 +902,7 @@ def host_thd(
         origins,
         cutlass.Int32(batch),
         q.shape[2],
-        max_skv,
+        t_kv,
         _origin_row(origin_specs, 8),
         scale,
         causal,
@@ -909,7 +911,7 @@ def host_thd(
         diag_delete_dq_reduce_add,
     )
     cast_dq_thd_d128_kernel(dq_accum, dq, meta, origins, cutlass.Int32(batch), _origin_row(origin_specs, 5), q.element_type).launch(
-        grid=(q_grid, batch, q.shape[2]),
+        grid=(q_grid, 1, q.shape[2]),
         block=(THREADS, 1, 1),
         stream=stream,
     )
@@ -1045,11 +1047,37 @@ def _credit_thd(bar):
         bar.arrive()
 
 
+# A KV block past every sequence (block * M stays in Int32): its owner gets lo == hi == 0 and stores nothing.
+DEAD_KV_BLOCK_THD = (2**31 - 1) // CFG_ACCUM_D128.M
+
+
 @cute.jit
-def _next_tile_thd(sched, bars, state):
+def _unit_thd(uid, meta, n_batch, n_heads: cutlass.Constexpr[int]):
+    """(KV block, head, batch) of flat unit ``uid`` over the setup launch's KV-block x head work prefix: sequences in order, heads, then
+    the sequence's KV blocks (the CLC order of a (block, head, batch) grid). A unit past the live total is a dead block of sequence 0."""
+    tile, batch, head = thd_decode_unit_prefix(
+        cutlass.make_array_view(meta),
+        n_batch,
+        cutlass.Int32(uid),
+        cutlass.Int32(n_heads),
+        cutlass.Int32(CFG_ACCUM_D128.M),
+        False,
+        cu0=2 * n_batch + 1,
+        prefix0=THD_WORK_PREFIX_OFF(n_batch),
+    )
+    block = tile
+    if batch == n_batch:
+        block = cutlass.Int32(DEAD_KV_BLOCK_THD)
+        batch = cutlass.Int32(0)
+    return block, head, batch
+
+
+@cute.jit
+def _next_tile_thd(sched, bars, state, meta, n_batch, n_heads: cutlass.Constexpr[int]):
     _wait_thd(bars.sched_full[state.idx], state.phase)
-    x, yz, valid = read_clc_payload(sched, state.idx * 8, warp_broadcast=True)
-    return x, yz & 0xFFFF, (yz >> 16) & 0xFFFF, valid, advance(state, CFG_ACCUM_D128.SCHED_STAGES)
+    x, _, valid = read_clc_payload(sched, state.idx * 8, warp_broadcast=True)
+    block, head, batch = _unit_thd(x, meta, n_batch, n_heads)
+    return block, head, batch, valid, advance(state, CFG_ACCUM_D128.SCHED_STAGES)
 
 
 def _tensor_map_thd(tensor, box):
@@ -1164,6 +1192,7 @@ def _softmax_loop_thd(
     scale,
     causal: cutlass.Constexpr[bool],
     dtype: cutlass.Constexpr,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     nvvm.setmaxregister(CFG_ACCUM_D128.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
     tid = cute.arch.thread_idx()[0]
@@ -1194,7 +1223,7 @@ def _softmax_loop_thd(
             state = advance(state, 1)
         if cutlass.const_expr(causal):
             _credit_thd(bars.sched_empty[sched_state.idx])
-        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state)
+        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state, meta, n_batch, n_heads)
 
 
 @cute.jit
@@ -1279,6 +1308,7 @@ def _epilogue_loop_thd(
     causal: cutlass.Constexpr[bool],
     dtype: cutlass.Constexpr,
     dkv_fp32: cutlass.Constexpr[bool] = False,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     nvvm.setmaxregister(CFG_ACCUM_D128.EPILOGUE_REGS, nvvm.SetMaxRegisterAction.INCREASE)
     row = cute.arch.thread_idx()[0] % CFG_ACCUM_D128.M
@@ -1337,7 +1367,7 @@ def _epilogue_loop_thd(
             _native_epilogue_thd(slab, tmem_base, bars, row, lo < hi, empty_state.phase, dtype, False)
             _native_epilogue_thd(slab, tmem_base, bars, row, lo < hi, empty_state.phase, dtype, True)
         empty_state = advance(empty_state, 1)
-        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state)
+        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state, meta, n_batch, n_heads)
 
 
 @cute.jit
@@ -1361,6 +1391,7 @@ def _mma_loop_thd(
     n_batch,
     causal: cutlass.Constexpr[bool],
     dtype: cutlass.Constexpr,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     nvvm.setmaxregister(CFG_ACCUM_D128.SERVICE_REGS, nvvm.SetMaxRegisterAction.DECREASE)
     score = _mma_desc_thd(dtype)
@@ -1429,7 +1460,7 @@ def _mma_loop_thd(
             kv_state = advance(kv_state, 1)
         else:
             _commit(bars.dq_done)
-        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state)
+        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state, meta, n_batch, n_heads)
 
 
 @cute.jit
@@ -1445,6 +1476,7 @@ def _load_loop_thd(
     n_batch,
     causal: cutlass.Constexpr[bool],
     dtype: cutlass.Constexpr,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     nvvm.setmaxregister(CFG_ACCUM_D128.SERVICE_REGS, nvvm.SetMaxRegisterAction.DECREASE)
     q_state = PipelineState.start(phase=1)
@@ -1504,7 +1536,7 @@ def _load_loop_thd(
                 )
             q_state = advance(q_state, CFG_ACCUM_D128.Q_STAGES)
             do_state = advance(do_state, 1)
-        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state)
+        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state, meta, n_batch, n_heads)
 
 
 @cute.jit
@@ -1523,6 +1555,7 @@ def _store_loop_thd(
     diag_delete_dq_reduce_add: cutlass.Constexpr[bool] = False,
     dkv_fp32: cutlass.Constexpr[bool] = False,
     ratio: cutlass.Constexpr[int] = 1,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     nvvm.setmaxregister(CFG_ACCUM_D128.SERVICE_REGS, nvvm.SetMaxRegisterAction.DECREASE)
     dq_state = PipelineState.start()
@@ -1606,7 +1639,7 @@ def _store_loop_thd(
         tma_store_commit()
         tma_store_wait(0)
         bars.dvk_empty.arrive()
-        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state)
+        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state, meta, n_batch, n_heads)
 
 
 @cute.jit
@@ -1639,10 +1672,12 @@ def bprop_d128_accum_thd_kernel(
     causal: cutlass.Constexpr[bool],
     dtype: cutlass.Constexpr,
     diag_delete_dq_reduce_add: cutlass.Constexpr[bool] = False,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
+    """Flat grid over the KV-block x head units (:func:`_unit_thd`); CLC hands out the rest."""
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     x, y, z = cute.arch.block_idx()
-    block, head, batch = x, y, z
+    block, head, batch = _unit_thd(x, meta, n_batch, n_heads)
     slab = cutlass.Array(cutlass.Uint8, CFG_ACCUM_D128.SMEM_BYTES, alignment=1024, space=cutlass.AddressSpace.smem)
     bars = _bars_thd(slab)
     tmem_slot = _view(slab, CFG_ACCUM_D128.TMEM_HANDLE, cutlass.Int32, 1, alignment=4)
@@ -1661,15 +1696,17 @@ def bprop_d128_accum_thd_kernel(
     nvvm.barrier_cta_sync()
     tmem_base = tmem_slot.load()
     if warp < 8:
-        _softmax_loop_thd(slab, bars, sched, tmem_base, lse, delta, origins, stats_origin, block, head, batch, meta, n_batch, scale, causal, dtype)
+        _softmax_loop_thd(
+            slab, bars, sched, tmem_base, lse, delta, origins, stats_origin, block, head, batch, meta, n_batch, scale, causal, dtype, n_heads=n_heads
+        )
     elif warp < 12:
-        _epilogue_loop_thd(slab, bars, sched, tmem_base, block, head, batch, meta, n_batch, causal, dtype)
+        _epilogue_loop_thd(slab, bars, sched, tmem_base, block, head, batch, meta, n_batch, causal, dtype, n_heads=n_heads)
     elif warp == 12:
-        _mma_loop_thd(slab, bars, sched, tmem_base, block, head, batch, meta, n_batch, causal, dtype)
+        _mma_loop_thd(slab, bars, sched, tmem_base, block, head, batch, meta, n_batch, causal, dtype, n_heads=n_heads)
     elif warp == 13:
-        _load_loop_thd(slab, bars, sched, maps, block, head, batch, meta, n_batch, causal, dtype)
+        _load_loop_thd(slab, bars, sched, maps, block, head, batch, meta, n_batch, causal, dtype, n_heads=n_heads)
     elif warp == 14:
-        _store_loop_thd(slab, bars, sched, maps, block, head, batch, meta, n_batch, causal, dtype, diag_delete_dq_reduce_add)
+        _store_loop_thd(slab, bars, sched, maps, block, head, batch, meta, n_batch, causal, dtype, diag_delete_dq_reduce_add, n_heads=n_heads)
     else:
         _scheduler_loop_thd(bars, sched)
     nvvm.barrier_cta_sync()
@@ -1690,7 +1727,7 @@ def host_accum_thd(
     origins,
     n_batch,
     nheads,
-    max_skv,
+    t_kv,
     stats_origin: cutlass.Constexpr[int],
     scale,
     causal: cutlass.Constexpr[bool],
@@ -1698,10 +1735,10 @@ def host_accum_thd(
     stream,
     diag_delete_dq_reduce_add: cutlass.Constexpr[bool] = False,
 ):
-    """Launch the native THD body on a host-declared KV envelope, never live totals."""
-    nk = cute.math.max((max_skv + CFG_ACCUM_D128.M - 1) // CFG_ACCUM_D128.M, cutlass.Int32(1))
-    bprop_d128_accum_thd_kernel(maps, lse, delta, meta, origins, n_batch, stats_origin, scale, causal, dtype, diag_delete_dq_reduce_add).launch(
-        grid=(nk, nheads, n_batch), block=(CFG_ACCUM_D128.THREADS, 1, 1), stream=stream, min_blocks_per_mp=1
+    """Launch the native THD body over KV-block units bounded by the declared packed KV total ``t_kv`` (sum_b ceil(S_b / M) <= ceil(T_kv / M) + B - 1), never live totals."""
+    nk = (t_kv + CFG_ACCUM_D128.M - 1) // CFG_ACCUM_D128.M + n_batch - 1
+    bprop_d128_accum_thd_kernel(maps, lse, delta, meta, origins, n_batch, stats_origin, scale, causal, dtype, diag_delete_dq_reduce_add, n_heads=nheads).launch(
+        grid=(nk * nheads, 1, 1), block=(CFG_ACCUM_D128.THREADS, 1, 1), stream=stream, min_blocks_per_mp=1
     )
 
 
@@ -1765,6 +1802,8 @@ def host_grouped_thd(
     batch: cutlass.Constexpr[int],
     max_sq,
     max_skv,
+    t_q,
+    t_kv,
     scale,
     causal: cutlass.Constexpr[bool],
     stream,
@@ -1808,18 +1847,19 @@ def host_grouped_thd(
         lens_form,
         cutlass.Int32(batch),
         partial_dkv=True,
+        work_heads=q.shape[2],
     ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
-    q_grid = cute.math.max((max_sq + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
+    q_grid = cute.math.max((t_q + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
     if cutlass.const_expr(dkv_fp32):
         # the row extent covers the q rows (Delta, dQ zero) AND the kv rows (the fp32 dK / dV zero fill / convert); z = Hq, kv heads = the first Hkv
-        kv_grid = cute.math.max((max_skv + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
+        kv_grid = cute.math.max((t_kv + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
         rows_grid = cute.math.max(q_grid, kv_grid)
         delta_zero_thd_d128_kernel(o, do, delta, dq_accum, meta, origins, cutlass.Int32(batch), origin_specs, dk_acc, dv_acc).launch(
-            grid=(rows_grid, batch, q.shape[2]), block=(THREADS, 1, 1), stream=stream
+            grid=(rows_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream
         )
     else:
         delta_zero_thd_d128_kernel(o, do, delta, dq_accum, meta, origins, cutlass.Int32(batch), origin_specs).launch(
-            grid=(q_grid, batch, q.shape[2]), block=(THREADS, 1, 1), stream=stream
+            grid=(q_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream
         )
     main_thd_host(
         maps,
@@ -1829,7 +1869,7 @@ def host_grouped_thd(
         origins,
         cutlass.Int32(batch),
         q.shape[2],
-        max_skv,
+        t_kv,
         _origin_row(origin_specs, 8),
         scale,
         causal,
@@ -1854,10 +1894,10 @@ def host_grouped_thd(
             dv,
             _origin_row(origin_specs, 6),
             _origin_row(origin_specs, 7),
-        ).launch(grid=(rows_grid, batch, q.shape[2]), block=(THREADS, 1, 1), stream=stream)
+        ).launch(grid=(rows_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream)
     else:
         cast_dq_thd_d128_kernel(dq_accum, dq, meta, origins, cutlass.Int32(batch), _origin_row(origin_specs, 5), q.element_type).launch(
-            grid=(q_grid, batch, q.shape[2]), block=(THREADS, 1, 1), stream=stream
+            grid=(q_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream
         )
         dkv_reduce_thd_origins_host(
             dk_part,
@@ -1874,6 +1914,7 @@ def host_grouped_thd(
             q.shape[2] // k.shape[2],
             q.element_type,
             stream,
+            t_kv=t_kv,
         )
 
 
@@ -1962,7 +2003,19 @@ def _load_dense(
 
 @cute.jit
 def _load_thd(
-    slab, bars, sched, maps, block, head, batch, meta, n_batch, causal: cutlass.Constexpr[bool], dtype: cutlass.Constexpr, ratio: cutlass.Constexpr[int]
+    slab,
+    bars,
+    sched,
+    maps,
+    block,
+    head,
+    batch,
+    meta,
+    n_batch,
+    causal: cutlass.Constexpr[bool],
+    dtype: cutlass.Constexpr,
+    ratio: cutlass.Constexpr[int],
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     nvvm.setmaxregister(CFG_ACCUM_D128.SERVICE_REGS, nvvm.SetMaxRegisterAction.DECREASE)
     q_state = PipelineState.start(phase=1)
@@ -2022,7 +2075,7 @@ def _load_thd(
                 )
             q_state = advance(q_state, CFG_ACCUM_D128.Q_STAGES)
             do_state = advance(do_state, 1)
-        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state)
+        block, head, batch, valid, sched_state = _next_tile_thd(sched, bars, sched_state, meta, n_batch, n_heads)
 
 
 @cute.kernel
@@ -2108,10 +2161,12 @@ def bprop_d128_accum_grouped_thd_kernel(
     ratio: cutlass.Constexpr[int],
     diag_delete_dq_reduce_add: cutlass.Constexpr[bool] = False,
     dkv_fp32: cutlass.Constexpr[bool] = False,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
+    """Flat grid over the KV-block x Q-head units (:func:`_unit_thd`); CLC hands out the rest."""
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     x, y, z = cute.arch.block_idx()
-    block, head, batch = (x, y, z)
+    block, head, batch = _unit_thd(x, meta, n_batch, n_heads)
     slab = cutlass.Array(cutlass.Uint8, CFG_ACCUM_D128.SMEM_BYTES, alignment=1024, space=cutlass.AddressSpace.smem)
     bars = _bars_thd(slab)
     tmem_slot = _view(slab, CFG_ACCUM_D128.TMEM_HANDLE, cutlass.Int32, 1, alignment=4)
@@ -2129,15 +2184,17 @@ def bprop_d128_accum_grouped_thd_kernel(
     nvvm.barrier_cta_sync()
     tmem_base = tmem_slot.load()
     if warp < 8:
-        _softmax_loop_thd(slab, bars, sched, tmem_base, lse, delta, origins, stats_origin, block, head, batch, meta, n_batch, scale, causal, dtype)
+        _softmax_loop_thd(
+            slab, bars, sched, tmem_base, lse, delta, origins, stats_origin, block, head, batch, meta, n_batch, scale, causal, dtype, n_heads=n_heads
+        )
     elif warp < 12:
-        _epilogue_loop_thd(slab, bars, sched, tmem_base, block, head, batch, meta, n_batch, causal, dtype, dkv_fp32)
+        _epilogue_loop_thd(slab, bars, sched, tmem_base, block, head, batch, meta, n_batch, causal, dtype, dkv_fp32, n_heads=n_heads)
     elif warp == 12:
-        _mma_loop_thd(slab, bars, sched, tmem_base, block, head, batch, meta, n_batch, causal, dtype)
+        _mma_loop_thd(slab, bars, sched, tmem_base, block, head, batch, meta, n_batch, causal, dtype, n_heads=n_heads)
     elif warp == 13:
-        _load_thd(slab, bars, sched, maps, block, head, batch, meta, n_batch, causal, dtype, ratio)
+        _load_thd(slab, bars, sched, maps, block, head, batch, meta, n_batch, causal, dtype, ratio, n_heads=n_heads)
     elif warp == 14:
-        _store_loop_thd(slab, bars, sched, maps, block, head, batch, meta, n_batch, causal, dtype, diag_delete_dq_reduce_add, dkv_fp32, ratio)
+        _store_loop_thd(slab, bars, sched, maps, block, head, batch, meta, n_batch, causal, dtype, diag_delete_dq_reduce_add, dkv_fp32, ratio, n_heads=n_heads)
     else:
         _scheduler_loop_thd(bars, sched)
     nvvm.barrier_cta_sync()
@@ -2208,7 +2265,7 @@ def main_thd_host(
     origins,
     n_batch,
     nheads,
-    max_skv,
+    t_kv,
     stats_origin: cutlass.Constexpr[int],
     scale,
     causal: cutlass.Constexpr[bool],
@@ -2218,8 +2275,8 @@ def main_thd_host(
     diag_delete_dq_reduce_add: cutlass.Constexpr[bool] = False,
     dkv_fp32: cutlass.Constexpr[bool] = False,
 ):
-    """One owner per Q head and declared KV-envelope tile; no host length read."""
-    nk = cute.math.max((max_skv + CFG_ACCUM_D128.M - 1) // CFG_ACCUM_D128.M, cutlass.Int32(1))
+    """One owner per Q head and live KV block, over units bounded by the declared packed KV total ``t_kv``; no host length read."""
+    nk = (t_kv + CFG_ACCUM_D128.M - 1) // CFG_ACCUM_D128.M + n_batch - 1
     bprop_d128_accum_grouped_thd_kernel(
         maps,
         lse,
@@ -2234,4 +2291,5 @@ def main_thd_host(
         ratio,
         diag_delete_dq_reduce_add,
         dkv_fp32,
-    ).launch(grid=(nk, nheads, n_batch), block=(CFG_ACCUM_D128.THREADS, 1, 1), stream=stream, min_blocks_per_mp=1)
+        n_heads=nheads,
+    ).launch(grid=(nk * nheads, 1, 1), block=(CFG_ACCUM_D128.THREADS, 1, 1), stream=stream, min_blocks_per_mp=1)

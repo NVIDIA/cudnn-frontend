@@ -326,6 +326,12 @@ elif operation == "wgrad":
         mma_tiler_mn=(128, 128),
         cluster_shape_mn=(1, 1),
     )
+elif operation == "dglu_signal":
+    # The BF16 dGLU's input signal through the wrapper, every M tile ready (the wrapper builds the kernel).
+    from gemm.cutedsl import _streaming_signal_blockscaled as bs
+
+    p = bs.make_problem("dglu_bf16", [700, 0, 256, 1])
+    bs.Gemm("dglu_bf16", 4, **bs.variant_options("dglu_bf16", p, "signal"))(p)
 elif operation in ("wgrad_wide_counter", "wgrad_wide_counter_pdl", "wgrad_ready_signal"):
     p = make_grouped_gemm_wgrad_bf16_problem(m=256, n=512)
     if operation == "wgrad_ready_signal":
@@ -373,6 +379,7 @@ ROLE_BARRIERS = {
     # The streaming signal scheduler's batch opener adds barrier 9 on the scheduler warp.
     "gemm_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     "glu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
+    "dglu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     "wgrad_wide_counter": {1: 256, 2: 288},
     "wgrad_wide_counter_pdl": {1: 256, 2: 288},
     # The readiness wait adds no named barrier.
@@ -385,7 +392,16 @@ ROLE_BARRIERS = {
     [("glu", "interleaved_32"), ("glu", "gate_then_up"), ("dglu", "interleaved_32"), ("dglu", "gate_then_up")]
     + [
         (operation, "interleaved_32")
-        for operation in ("gemm", "wgrad", "gemm_signal", "glu_signal", "wgrad_wide_counter", "wgrad_wide_counter_pdl", "wgrad_ready_signal")
+        for operation in (
+            "gemm",
+            "wgrad",
+            "gemm_signal",
+            "glu_signal",
+            "dglu_signal",
+            "wgrad_wide_counter",
+            "wgrad_wide_counter_pdl",
+            "wgrad_ready_signal",
+        )
     ],
 )
 def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path):
@@ -398,6 +414,10 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path)
     import subprocess
     import sys
 
+    if operation == "dglu_signal":
+        from gemm.cutedsl._streaming_signal_blockscaled import require_kind
+
+        require_kind("dglu_bf16")
     env = dict(
         os.environ,
         CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
