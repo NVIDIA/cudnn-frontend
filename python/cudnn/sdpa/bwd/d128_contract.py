@@ -80,7 +80,7 @@ def dense_part_admitted(cc) -> bool:
 
 
 # The parts the deterministic kernel pair is measured on; elsewhere a deterministic dense MHA request keeps the recompute body.
-PAIR_CCS = ((10, 0), (10, 3))
+PAIR_CCS = ((10, 0), (10, 3), (10, 7))
 D192_FP8_CCS = ACCUMULATION_CCS
 
 

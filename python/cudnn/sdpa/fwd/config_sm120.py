@@ -380,9 +380,7 @@ def validate_params(
         if params.page_size % 8 or params.page_size < 8:
             raise ValueError("SM120 paged KV requires a positive page size divisible by 8")
         if params.thd_varlen or (params.split_kv != 1 and not (decode_tile or allow_paged_split)):
-            raise NotImplementedError("SM120 paged KV serves dense queries; split KV requires a decode or D512/D576 tile")
-        if params.dtype_qkv not in (DTYPE_BF16, DTYPE_FP16):
-            raise NotImplementedError("SM120 paged KV serves FP16/BF16 only")
+            raise NotImplementedError("SM120 paged KV serves dense queries; split KV requires a decode, D512/D576 or FP8 general tile")
 
     if params.dtype_qkv not in allowed_dtypes:
         raise ValueError(f"SM120 SDPA: dtype_qkv must be one of {allowed_dtypes}; got {params.dtype_qkv}")

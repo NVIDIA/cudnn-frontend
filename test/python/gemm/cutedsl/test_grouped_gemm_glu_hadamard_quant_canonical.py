@@ -29,8 +29,8 @@ def require_blackwell():
         pytest.skip("Natural-rank GLU/RHT/quant qualification requires SM100/103")
 
 
-def natural_kwargs(problem, mode, discrete=False, layout="gate_then_up"):
-    kwargs, owners = kwargs_for(problem, mode, discrete, layout)
+def natural_kwargs(problem, mode, discrete=False, layout="gate_then_up", tile_m=None):
+    kwargs, owners = kwargs_for(problem, mode, discrete, layout, tile_m)
     kwargs["a_tensor"] = kwargs["a_tensor"].squeeze(-1)
     kwargs["prob_tensor"] = kwargs["prob_tensor"].reshape(-1)
     # These are views of the same physical MMA-packed bytes, not scale repacks.
@@ -60,31 +60,36 @@ def legacy_outputs(out):
     return result
 
 
-def run_natural(problem, mode, discrete=False, layout="gate_then_up"):
+def run_natural(problem, mode, discrete=False, layout="gate_then_up", tile_m=None):
     from cudnn import grouped_gemm_glu_hadamard_quant_wrapper_sm100 as call
 
-    kwargs, owners = natural_kwargs(problem, mode, discrete, layout)
+    kwargs, owners = natural_kwargs(problem, mode, discrete, layout, tile_m)
     result = call(**kwargs)
     torch.cuda.synchronize()
     return result
 
 
 MODES = ["row_bf16", "row_fp4", "col_fp4"]
+LAUNCHES = [
+    pytest.param("gate_then_up", None, id="canonical-default-2cta"),
+    pytest.param("gate_then_up", 128, id="canonical-explicit-1cta"),
+    pytest.param("interleaved_32", None, id="interleaved-default-2cta"),
+]
 
 
-@pytest.mark.parametrize("layout", ["gate_then_up", "interleaved_32"])
+@pytest.mark.parametrize("layout,tile_m", LAUNCHES)
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
 @pytest.mark.parametrize("f", [128, 1024])
-def test_natural_rank_reference_legacy_replay(layout, mode, discrete, f):
+def test_natural_rank_reference_legacy_replay(layout, tile_m, mode, discrete, f):
     from cudnn import grouped_gemm_glu_hadamard_quant_wrapper_sm100 as call
 
     assert call.supports_canonical_layouts
     problem = make_problem(f=f, precision="nvfp4")
     original = snapshot_inputs(problem)
-    kwargs, owners = kwargs_for(problem, mode, discrete, layout)
+    kwargs, owners = kwargs_for(problem, mode, discrete, layout, tile_m)
     old = call(**kwargs)
-    natural = run_natural(problem, mode, discrete, layout)
+    natural = run_natural(problem, mode, discrete, layout, tile_m)
     decoded = legacy_outputs(natural)
     assert_bitwise(live_bits(decoded), live_bits(old), "natural / kernel-facing tensor ranks")
     if layout == "interleaved_32":
@@ -93,24 +98,25 @@ def test_natural_rank_reference_legacy_replay(layout, mode, discrete, f):
     expected = {name: value.clone() for name, value in live_bits(natural).items()}
     noise = torch.ones(1024 * 1024, device="cuda")
     stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
     for _ in range(3):
         with torch.cuda.stream(stream):
             noise.mul_(1.001).add_(0.001)
         fresh = make_problem(f=f, precision="nvfp4")
-        actual = run_natural(fresh, mode, discrete, layout)
+        actual = run_natural(fresh, mode, discrete, layout, tile_m)
         assert_bitwise(live_bits(actual), expected, "fresh allocations / stream noise")
     torch.cuda.current_stream().wait_stream(stream)
     assert_bitwise(snapshot_inputs(problem), original, "inputs preserved")
 
 
-@pytest.mark.parametrize("layout", ["gate_then_up", "interleaved_32"])
+@pytest.mark.parametrize("layout,tile_m", LAUNCHES)
 @pytest.mark.parametrize("mode", MODES)
-def test_natural_rank_batch_invariance(layout, mode):
+def test_natural_rank_batch_invariance(layout, tile_m, mode):
     problem = make_problem(f=128, counts=(256, 512, 256), precision="nvfp4")
-    expected = expert_outputs(legacy_outputs(run_natural(select_experts(problem, (0,)), mode, layout=layout)), 0, 256, 128)
+    expected = expert_outputs(legacy_outputs(run_natural(select_experts(problem, (0,)), mode, layout=layout, tile_m=tile_m)), 0, 256, 128)
     for selected in ((0, 1, 2), (2, 0, 1), (0, 0, 2), (0, 2)):
         packed = select_experts(problem, selected)
-        out = legacy_outputs(run_natural(packed, mode, layout=layout))
+        out = legacy_outputs(run_natural(packed, mode, layout=layout, tile_m=tile_m))
         start = 0
         for index, count in zip(selected, packed[-1]):
             if index == 0:
@@ -119,29 +125,32 @@ def test_natural_rank_batch_invariance(layout, mode):
     changed = select_experts(problem, (0, 1, 2))
     changed[1][1:].view(torch.uint8).zero_()
     changed[0]["a_tensor"][256:].view(torch.uint8).zero_()
-    out = legacy_outputs(run_natural(changed, mode, layout=layout))
+    out = legacy_outputs(run_natural(changed, mode, layout=layout, tile_m=tile_m))
     assert_bitwise(expert_outputs(out, 0, 256, 128), expected, "changed neighbors")
 
 
-@pytest.mark.parametrize("layout", ["gate_then_up", "interleaved_32"])
+@pytest.mark.parametrize("layout,tile_m", LAUNCHES)
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("discrete", [False, True])
-def test_natural_rank_graph_changed_inputs(layout, mode, discrete):
+def test_natural_rank_graph_changed_inputs(layout, tile_m, mode, discrete):
     from cudnn import grouped_gemm_glu_hadamard_quant_wrapper_sm100 as call
 
-    kwargs, owners = natural_kwargs(make_problem(f=128, precision="nvfp4"), mode, discrete, layout)
+    kwargs, owners = natural_kwargs(make_problem(f=128, precision="nvfp4"), mode, discrete, layout, tile_m)
     call(**kwargs)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = call(**kwargs)
-    targets = (kwargs["a_tensor"], kwargs["sfa_tensor"], *owners)
-    for target in targets:
-        target.view(torch.uint8).bitwise_xor_(1)
-        expected = call(**kwargs)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert_bitwise(live_bits(captured), live_bits(expected), "changed graph input / packed scales")
+    try:
+        with torch.cuda.graph(graph):
+            captured = call(**kwargs)
+        targets = (kwargs["a_tensor"], kwargs["sfa_tensor"], *owners)
+        for target in targets:
+            target.view(torch.uint8).bitwise_xor_(1)
+            expected = {name: value.clone() for name, value in live_bits(call(**kwargs)).items()}
+            graph.replay()
+            torch.cuda.synchronize()
+            assert_bitwise(live_bits(captured), expected, "changed graph input / packed scales")
+    finally:
+        graph.reset()
 
 
 @pytest.mark.parametrize("layout", ["gate_then_up", "interleaved_32"])
@@ -197,8 +206,6 @@ def test_natural_rank_prepared_outputs_without_host_views(layout, mode, monkeypa
         sample_rht_colwise=out["rht_colwise_tensor"],
         sample_sfrht_colwise=out["sfrht_colwise_tensor"],
         glu_layout=layout,
-        mma_tiler_mn=kwargs["mma_tiler_mn"],
-        cluster_shape_mn=kwargs["cluster_shape_mn"],
         use_dynamic_sched=True,
     )
     assert api.supports_canonical_layouts

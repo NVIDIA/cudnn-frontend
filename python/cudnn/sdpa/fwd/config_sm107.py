@@ -64,6 +64,7 @@ from cudnn.frost.tile_dsl.constants import (
 # The engine-contract record is deliberately SHARED: one lowering builds it, and
 # an arch-specific copy would let the two drift in ways the loader cannot see.
 from cudnn.sdpa.fwd.config_sm100 import TemplateParams, dense_bind_strides
+from cudnn.sdpa.fwd.config_common import rescale_threshold  # noqa: F401 -- re-exported to the sm107 kernel configs
 
 # The d512 2x2-DATAPATH record is shared with the SM100 line too (CfgD512X2 + its arch-neutral geometry checks); this
 # module adds only the Rubin arch facts to it (3-deep sub-chunk rings, DESC_VERSION derived from the layout, the 320 KiB
@@ -315,7 +316,7 @@ def supports_fp8_padded_split(d_shape, *, device_cc, pertensor, thd, paged):
 # `_validate_params` already receives, so adding a ported flavor is one entry.
 _F16_THD_FLAVORS = frozenset({"sm107 d64", "sm107 d128", "sm107 d192xd128", "sm107 d192xd128 paged", "sm107 d256", "sm107 d512"})
 
-# Paged KV (TemplateParams.paged_kv / page_size) on the Rubin line uses native half D128, per-tensor FP8 D512 and MXFP8 D128/D256
+# Paged KV (TemplateParams.paged_kv / page_size) on the Rubin line uses native half D128, per-tensor FP8 D64-D256 and D512, and MXFP8 D128/D256
 # K/V TMA-LDG sites. Half D256 prefill and the single-Q THD split retain their shared bodies. The page id is the TMA
 # batch coordinate; MXFP8 also indexes its SF descriptor by the page and tile-in-page. _validate_params declines
 # every other flavor, and each unwired MXFP8 kernel file refuses paged_kv at module scope as well. MXFP8 pages hold
@@ -332,6 +333,23 @@ _PAGED_KV_FLAVORS_SM107 = frozenset({"sm107 d64", "sm107 d128", "sm107 d192xd128
 # (engine row + standalone adapter gate; contract rule 8b').  Must stay in step
 # with _F16_THD_FLAVORS, which is the same fact keyed by config-flavor name.
 SM107_F16_THD_SHAPES = frozenset({(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)})
+
+
+def supports_paged_thd_envelope(d_shape, *, device_cc, fp8, paged):
+    """Half THD over page pools also rides every D256 envelope (the shared SM100 lookahead body pages them).
+
+    The graph rows' THD width clause and the standalone adapter's gate both read this (rule 8b')."""
+    return device_cc == (10, 7) and not fp8 and paged and d_shape == (256, 256)
+
+
+def supports_paged_thd_pack_gqa(d_shape, *, device_cc, fp8, thd, paged, split_kv, cga=None):
+    """Unsplit half THD over page pools packs query heads on the D512 2x2 body and the shared D256 lookahead (CGA2).
+
+    ``d_shape`` is the selected flavor, so the D256 envelopes (D192/V192) pack too; ``cga`` None = some plan. The 2x2's
+    physical cluster is checked by its owner, so only the lookahead's CGA is bounded here. The row's THD pack clause,
+    the heuristics' eligibility and the standalone adapter's gate all read this (rule 8b')."""
+    return device_cc == (10, 7) and not fp8 and thd and paged and split_kv == 1 and (d_shape == (512, 512) or (d_shape == (256, 256) and cga in (None, 2)))
+
 
 # MXFP8 flavor names whose kernel body carries the FROST THD contract (the 14-arg
 # build_thd_meta_o_descs_kernel setup launch, the 4B+4 metadata, the persistent
@@ -401,9 +419,9 @@ SM107_SMALL_D_NATIVE_LEGS = {(32, 32): frozenset(), (64, 64): frozenset({"THD", 
 SM107_SMALL_D_CGAS = {(32, 32): frozenset({1}), (64, 64): frozenset({1, 2})}
 
 
-def supports_native_d192_paged(d_shape, *, device_cc, fp8, paged, cga=None, split_kv=1):
-    """Native half D192/V128 page-pool loader, dense or ragged Q."""
-    return device_cc == (10, 7) and d_shape == (192, 128) and not fp8 and paged and cga in (None, 2) and split_kv == 1
+def supports_native_d192_multi_q(d_shape, *, device_cc, fp8, paged, thd, pack_gqa, cga=None, split_kv=1):
+    """Two-CTA half D192/V128 packing and paging domain."""
+    return device_cc == (10, 7) and d_shape == (192, 128) and not fp8 and cga in (None, 2) and ((paged and split_kv == 1) or (pack_gqa and not thd))
 
 
 def supports_native_d64_pack(d_shape, *, device_cc, fp8, paged, split_kv=1, cga=None, thd=False):
@@ -484,8 +502,8 @@ def supports_native_d256_dense_split(d_shape, *, device_cc, fp8, thd, paged, pac
 
 
 def supports_native_d512_dense_pack_split(d_shape, *, device_cc, fp8, thd, paged, cga):
-    """Dense half D512/D576 uses the native 2x2 body for packed and split plans."""
-    return device_cc == (10, 7) and not fp8 and not thd and d_shape in ((512, 512), (576, 512)) and cga in (None, 2)
+    """Dense-Q half D512/D576, and THD Q over paged K/V, use the native 2x2 body for packed, split and paged plans."""
+    return device_cc == (10, 7) and not fp8 and (not thd or paged) and d_shape in ((512, 512), (576, 512)) and cga in (None, 2)
 
 
 def sm107_small_tile_leg(
@@ -1588,12 +1606,6 @@ def tile_k_hw(dtype_qkv: int) -> int:
     return 64 if dtype_qkv <= _DTYPE_E5M2 else 16
 
 
-def rescale_threshold(dtype_qkv: int) -> float:
-    """4.0 for FP8/MXFP8 (low precision, rescale aggressively); 8.0 for
-    BF16/FP16 (defer rescale to amortize the alpha == 1 fast path)."""
-    return 4.0 if dtype_qkv <= _DTYPE_E5M2 else 8.0
-
-
 # 14-bit ``start_address`` of a version-0 tcgen05 SMEM descriptor: every
 # descriptor-fed slab (MMA operand or UTCCP scale-factor source) of a module
 # that pins DESC_VERSION=0 must START under this, or it wraps to offset 0 and
@@ -1755,11 +1767,14 @@ def _validate_params(flavor: str, k: TemplateParams, *, split_wired: bool = Fals
             )
     # Paged KV: the two MXFP8 flavors whose TMA-LDG warp walks the block tables (_PAGED_KV_FLAVORS_SM107); every
     # other Rubin flavor refuses here, before its module body could trace dense K/V descriptors over a page pool.
-    # Dense queries only (THD queries over pools are the stage-2 port: the quantized THD setup clamps the K/V
-    # descriptors to a packed total), unsplit and unpacked, and a page is a whole number of 128-row F8_128x4 SF atom
-    # sets (the SF pools page with K/V; a 64-row page cannot hold one).
+    # Dense queries only, except the half D512 2x2 body (the quantized THD setup clamps the K/V descriptors to a
+    # packed total), unsplit and unpacked, and a page is a whole number of 128-row F8_128x4 SF atom sets (the SF
+    # pools page with K/V; a 64-row page cannot hold one).
     if k.paged_kv:
-        if flavor not in _PAGED_KV_FLAVORS_SM107 and not (flavor == "sm107 d256" and k.dtype_kv in (_DTYPE_E4M3, _DTYPE_E5M2)):
+        fp8_qkv = k.dtype_qkv in (_DTYPE_E4M3, _DTYPE_E5M2)
+        if fp8_qkv and k.thd_varlen and flavor in ("sm107 d64", "sm107 d128", "sm107 d256"):
+            raise ValueError(f"{flavor}: paged per-tensor FP8 KV requires dense Q")
+        if flavor not in _PAGED_KV_FLAVORS_SM107 and not (flavor == "sm107 d256" and (fp8_qkv or k.dtype_kv in (_DTYPE_E4M3, _DTYPE_E5M2))):
             raise ValueError(
                 f"{flavor}: paged_kv is not wired on this Rubin flavor (the cc 10.7 PAGED_KV specialization lives in "
                 "sm107/d128_f16_multi_q/kernel.py, sm107/d128_mxfp8_multi_q/kernel.py, sm107/d256_mxfp8_single_q/kernel.py and per-tensor "
@@ -1769,18 +1784,21 @@ def _validate_params(flavor: str, k: TemplateParams, *, split_wired: bool = Fals
             raise ValueError(f"{flavor}: paged_kv requires seq_kv_lens_present (the per-batch KV length bounds the block-table walk)")
         if flavor == "sm107 d512":
             half_2x2 = k.dtype_qkv in (_DTYPE_BF16, _DTYPE_FP16) and k.mma_2x2 and k.cta_mma == 2
-            if (k.dtype_qkv not in (_DTYPE_E4M3, _DTYPE_E5M2) and not half_2x2) or k.thd_varlen:
-                raise ValueError(f"{flavor}: paged KV requires dense Q, with per-tensor FP8 or native two-CTA half 2x2 inputs")
+            if k.dtype_qkv not in (_DTYPE_E4M3, _DTYPE_E5M2) and not half_2x2:
+                raise ValueError(f"{flavor}: paged KV requires per-tensor FP8 or native two-CTA half 2x2 inputs")
+            if k.thd_varlen and not half_2x2:
+                raise ValueError(f"{flavor}: THD Q over paged KV requires the native two-CTA half 2x2 body; per-tensor FP8 pools need dense Q")
             p = k.page_size
             if p < 8 or p % 8 or (p < 128 and 128 % p) or (p > 128 and p % 128):
                 raise ValueError(f"{flavor}: page_size must be a multiple of 8 dividing 128, or a multiple of 128; got {p}")
-        elif flavor == "sm107 d256" and k.dtype_kv != -1:
+        elif flavor == "sm107 d256" and (k.dtype_kv != -1 or fp8_qkv):
             p = k.page_size
             if p < 8 or p % 8 or (p < 128 and 128 % p) or (p > 128 and p % 128):
                 raise ValueError(f"{flavor}: page_size must be a multiple of 8 dividing 128, or a multiple of 128; got {p}")
         elif flavor in ("sm107 d64", "sm107 d128", "sm107 d192xd128 paged"):
             expected_d = {"sm107 d64": 64, "sm107 d128": 128, "sm107 d192xd128 paged": 192}[flavor]
-            if k.dtype_qkv not in (_DTYPE_BF16, _DTYPE_FP16) or k.d_flavor != expected_d:
+            fp8_small = fp8_qkv and flavor != "sm107 d192xd128 paged"
+            if not fp8_small and (k.dtype_qkv not in (_DTYPE_BF16, _DTYPE_FP16) or k.d_flavor != expected_d):
                 raise ValueError(f"{flavor}: native paged half prefill requires half inputs and d_flavor={expected_d}")
             p = k.page_size
             if p < 8 or p % 8 or (p < 128 and 128 % p) or (p > 128 and p % 128):
@@ -2224,7 +2242,7 @@ def _validate_q_in_tmem(cfg, flavor: str) -> None:
     _validate_q_in_tmem_shared(cfg, flavor, arch=SM107_ARCH)
 
 
-def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, tile_o: int, mxfp8: bool):
+def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, tile_o: int, mxfp8: bool, pack_requires_divisible: bool = True):
     # Per-tensor FP8 D64/D128/D192, half D64/D128/D192 and MXFP8 D128 share FP32 split partials.
     if mxfp8:
         split_shapes = SM107_MXFP8_SPLIT_SHAPES
@@ -2430,7 +2448,7 @@ def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, t
         HAS_SINK=has_sink,
         STATS_LOG2=int(params.stats_log2),
         PACK_GQA=int(params.pack_gqa),
-        PACK_G=_pack_g(params, tile_m, partial=params.dtype_qkv > _DTYPE_E5M2),
+        PACK_G=_pack_g(params, tile_m, partial=params.dtype_qkv > _DTYPE_E5M2, requires_divisible=pack_requires_divisible or params.dtype_qkv <= _DTYPE_E5M2),
         QH_PER_KH=params.qh_per_kh,
         SPLIT_KV=params.split_kv or 1,
         SEQ_KV_LENS_PRESENT=1 if params.thd_varlen else int(params.seq_kv_lens_present),
@@ -2527,11 +2545,10 @@ def make_cfg_d192(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
 
 
 def make_cfg_d192_paged(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
-    """Paged half D192/V128 in the shared native prefill body.
+    """Unsplit paged half D192/V128 configuration.
 
     Two CTAs keep Q/O and both K/V stages within 240 KiB, below the
-    version-0 descriptor window. The older nonpaged D192 body cannot read
-    page tables and retains its separate factory and admission boundary.
+    version-0 descriptor window.
     """
     if not params.paged_kv or params.cta_mma != 2 or (params.split_kv or 1) != 1:
         raise ValueError("sm107 d192xd128 paged: requires paged KV, two CTAs and no split")
