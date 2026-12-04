@@ -312,3 +312,32 @@ def test_packed_qkv_views_bind_as_declared_when_heads_equal_sequence_length(layo
     """With H == S a (B, S, H, D) slice has the shape of its (B, H, S, D) declaration; the declaration still names the
     axes."""
     _check_packed_layout(layout, *row, runtime, b=1, s=256, h=256)
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "engine, d, admitted",
+    [("sdpa_fwd_sm100_d128_multi_q", 128, False), ("sdpa_fwd_sm100_d256_lookahead", 256, False), ("sdpa_fwd_sm100_d512_2x2", 512, True)],
+)
+def test_cc103_runtime_scale_admission_follows_the_gate(engine, d, admitted):
+    """On cc 10.3 the SM100 forward rows admit the runtime scale only where their cc 10.3 gate passed. Decided from the graph
+    facts with the device cc set to 10.3, so a part without cc 10.3 checks it too."""
+    import copy
+
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch
+
+    if _SM not in (100, 103, 107):
+        pytest.skip("the runtime scale rows are SM100 / SM103 / SM107")
+    g, *_ = _Thd(d, False).graph(None, None)
+    g.validate()
+    g.build_operation_graph()
+    facts = copy.copy(ga.analyze(g))
+    object.__setattr__(facts, "device_cc", (10, 3))
+    spec = next(s for s in ENGINE_SPECS if s.name == engine)
+    reason = mismatch(spec.capabilities, facts)
+    if admitted:
+        assert reason is None, f"{engine} on cc 10.3: {reason!r}"
+    else:
+        assert "attn_scale" in (reason or ""), f"{engine} on cc 10.3: {reason!r}"
