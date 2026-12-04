@@ -94,7 +94,7 @@ from cudnn.sdpa.fwd.config_sm107 import (
     supports_native_d64_pack,
 )
 from cudnn.sdpa.fwd import config_sm107 as _config_sm107
-from cudnn.sdpa.fwd.config_sm100 import sm100_bias_auto_cga, sm100_tile_n_pick
+from cudnn.sdpa.fwd.config_sm100 import SM100_BIAS_D_SHAPES, sm100_bias_auto_cga, sm100_tile_n_pick
 from cudnn.sdpa.fwd.config_sm120 import (
     D512_FLAVOR,
     DECODE_Q_TILES as _SM120_DECODE_Q_TILES,
@@ -2188,7 +2188,7 @@ def _auto_sched_cga(spec: EngineSpec, facts, *, split_kv: int, sched_policy: int
         bias_cga = sm107_bias_auto_cga(selected_shape[0], facts.s_kv, domain, pair=_pair) if selected_shape in bias_shapes else None
         if bias_cga is not None:
             return sched_policy, bias_cga
-    if caps.sm_lo == 100 and selected_shape is not None and facts.has_bias and caps.bias_d_shapes is not None and selected_shape in caps.bias_d_shapes:
+    if caps.sm_lo == 100 and selected_shape is not None and facts.has_bias and caps.bias_d_shapes is not None and selected_shape in SM100_BIAS_D_SHAPES:
         # The SM100 twin of the rule above at the SM100 budget (config_sm100.sm100_bias_auto_cga -- the arithmetic the row's
         # _bias_arm_decline and the adapter's _resident_arm_cga read, rule 8b'): the NARROWEST width whose resident block holds S_kv --
         # a D 64 bias graph lands on cga2 (its cga1 holds no block at 227 KiB), the 32-wide tile on its cga1.  No width holding it
@@ -2282,6 +2282,9 @@ def _auto_sched_cga(spec: EngineSpec, facts, *, split_kv: int, sched_policy: int
         return sched_policy, 1
     if selected_shape == (128, 128) and caps.sm_lo == 107 and (caps.is_fp8 or caps.is_mxfp8) and domain == frozenset({1, 2}):
         return sched_policy, 1
+    if selected_shape == (128, 128) and domain == frozenset({1, 2}) and caps.sm_lo == 100 and (facts.has_bias or facts.has_kv_mask):
+        # The masked softmax body of the 128-wide tile lives on the two-CTA multi-Q pipeline, at any Q row count.
+        return sched_policy, 2
     if selected_shape == (128, 128) and domain == frozenset({1, 2}) and not (facts.is_fp8 or facts.is_mxfp8):
         # The f16 SM100 and cc 10.7 rows: cga1 = the decode tile when one of its 128-row
         # tiles covers the head's Q rows, else the cga2 prefill pipeline.
@@ -4132,7 +4135,9 @@ def _fallback_knobs(spec: EngineSpec, facts) -> SdpaFwdKnobs:
     )
 
 
-def select_sm100_d256_geometry_for_shape(s_q, pack_g, *, batch=None, h_q=None, s_kv=None, windowed=False, thd=False, prefolded=False, gated=False):
+def select_sm100_d256_geometry_for_shape(
+    s_q, pack_g, *, batch=None, h_q=None, s_kv=None, windowed=False, thd=False, prefolded=False, gated=False, kv_masked=False
+):
     """The sole SM100 half D256 implementation/Q-tile performance choice.
 
     Both the graph candidate generator and standalone auto use this result.
@@ -4142,7 +4147,8 @@ def select_sm100_d256_geometry_for_shape(s_q, pack_g, *, batch=None, h_q=None, s
     from .config_sm100 import decode_d256_q_tile, d256_wide_decode_launch
     from .kernels.sm100.d256_f16_contract import D256Geometry, LOOKAHEAD, SWAP_AB
 
-    if not (thd or prefolded or gated):
+    # A per-key kv_mask rides the lookahead body's masked softmax at any Q row count.
+    if not (thd or prefolded or gated or kv_masked):
         wide = batch is not None and h_q is not None and s_kv is not None and d256_wide_decode_launch(batch, h_q // pack_g, s_kv, windowed)
         q_tile = decode_d256_q_tile(s_q, pack_g, wide_launch=wide)
         if q_tile:
@@ -4161,6 +4167,7 @@ def select_sm100_d256_geometry(facts, pack_gqa=False, *, pack_g=None):
         thd=facts.thd,
         prefolded=facts.attn_scale_prefolded,
         gated=facts.has_epilogue_gate,
+        kv_masked=facts.has_kv_mask or facts.has_bias,
     )
 
 
@@ -4349,9 +4356,9 @@ def select_sm100_small_half_geometry(facts, knobs):
     split = knobs.split_kv or 1
     multi_q = resolve_sm100_half_multi_q_geometry(facts, knobs, d_flavor=flavor[0])
     cga = multi_q.cga
-    # Optional score outputs need the multi-Q epilogue. An omitted CGA must
-    # keep that legal default instead of selecting a body without the stores.
-    if knobs.cga is None and flavor == (128, 128) and not (facts.has_score_max or facts.has_score_sum_exp):
+    # Optional score outputs, a bias and a kv_mask need the multi-Q body. An omitted
+    # CGA must keep that legal default instead of selecting a body without them.
+    if knobs.cga is None and flavor == (128, 128) and not (facts.has_score_max or facts.has_score_sum_exp or facts.has_bias or facts.has_kv_mask):
         # The adapter enables ragged decode only for an explicit CGA1 request.
         # An omitted width retains the THD prefill default, even if the graph
         # would qualify for a separately requested split decode plan.

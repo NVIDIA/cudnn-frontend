@@ -25,6 +25,7 @@ from cudnn.datatypes import _DLPACK_FP4_CODE_BITS
 from cudnn.frost import buffers as _buffers
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.graph_analyzer import read_runtime_scale
+from cudnn.sdpa.fwd.config_d128_family import BIAS_MODE_GMEM
 from cudnn.sdpa.fwd.config_sm100 import paged_pool_layout as _paged_pool_layout
 
 _ALIGN_TMA = 16
@@ -276,6 +277,8 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
     host = km._host_prepared if (getattr(api, "_prepared_fp8", False) or getattr(api, "_prepared_mxfp8", False)) else km._host
     if getattr(api, "bias_desc", None) is not None and hasattr(km, "_host_bias"):
         host = km._host_bias
+    if getattr(api, "kv_mask_desc", None) is not None and hasattr(km, "_host_kv_mask"):
+        host = km._host_kv_mask
     if getattr(api, "packed_thd_split", False):
         host = km._host_thd_split
     raw = positional_entry(compiled)
@@ -807,6 +810,7 @@ class DenseLaunchSpec:
         # per-key boolean mask likewise.  The python frame is the only binder of either (no native slot).
         "has_bias",
         "bias_expect",
+        "bias_granules",
         "has_kv_mask",
         "kv_mask_expect",
         "seq_kv_present",
@@ -944,6 +948,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     _bias_desc = getattr(api, "bias_desc", None)
     s.has_bias = _bias_desc is not None
     s.bias_expect = str(_bias_desc.dtype).split(".")[-1] if _bias_desc is not None else None
+    # A bias the kernel reads from global memory as 16-byte granules (no staged block): its key extent is whole granules.
+    s.bias_granules = _bias_desc is not None and getattr(api, "_resident_arm_bias_mode", lambda: 0)() == BIAS_MODE_GMEM
     _kv_mask_desc = getattr(api, "kv_mask_desc", None)
     s.has_kv_mask = _kv_mask_desc is not None
     # The kv_mask's declared dtype: a byte mask (bool / int8 / uint8 -> the bit word) or the ADDITIVE vector's io / fp32 dtype.
@@ -1361,6 +1367,8 @@ def _bias_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b
         raise ValueError(f"cudnn.sdpa: bias must be (1|{b}, 1|{spec.qh}, {s_q}, {s_kv}); got {shape}")
     if st[3] != 1:
         raise ValueError(f"cudnn.sdpa: bias must have its key dim contiguous (stride 1); got strides {st}")
+    if getattr(spec, "bias_granules", False) and s_kv % (_ALIGN_TMA // 2):
+        raise ValueError(f"cudnn.sdpa: this specialization reads the bias as 16-byte granules: S_kv % {_ALIGN_TMA // 2} == 0; got S_kv {s_kv}")
     elem = _buffers.DTYPE_ITEMSIZE[spec.bias_expect]
     live = [(n, s) for n, s in zip(shape[:3], st[:3]) if n > 1]
     if any((s * elem) % _ALIGN_TMA for _, s in live) or f.ptr % _ALIGN_TMA:

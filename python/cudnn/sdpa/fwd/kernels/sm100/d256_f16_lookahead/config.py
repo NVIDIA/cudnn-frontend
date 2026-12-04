@@ -21,6 +21,7 @@ from cudnn.frost.tile_dsl.constants import (
     MASK_SWA,
     SCHED_NATURAL,
 )
+from cudnn.sdpa.fwd.config_d128_family import BIAS_MODE_GMEM, BIAS_MODE_NONE, KV_MASK_FORMS
 from cudnn.sdpa.fwd.config_common import (
     TemplateParams,
     TmaIters,
@@ -163,6 +164,11 @@ class CfgD256:
     BI_CHUNK_TILES: int = 0
     BI_OM_SLOTS: int = 0
 
+    # The per-key kv_mask form (0 none, 1 the bit word, 2 / 3 the additive io-dtype / fp32 vector). Append-only.
+    KV_MASK_FORM: int = 0
+    # The bias form (0 none, 4 read per lane from GMEM). Append-only.
+    BIAS_MODE: int = 0
+
 
 def d256_gate_smem_bytes(cfg: CfgD256) -> int:
     """The SMEM the GATED d256 half rendering allocates, from the SAME constants its arrays are declared with:
@@ -269,10 +275,21 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         raise ValueError("d256 lookahead: f16/bf16 inputs only")
     if params.cta_mma != 2:
         raise ValueError(f"d256: BF16/FP16 requires cta_mma=2; got {params.cta_mma}")
+    # The per-key kv_mask and the bias read from GMEM: the masked softmax body on every kv tile, nothing staged in SMEM.
+    kv_mask_form = int(getattr(params, "kv_mask_form", 0))
+    if kv_mask_form not in KV_MASK_FORMS:
+        raise ValueError(f"d256: kv_mask_form must be 0 / 1 (bit word) / 2 / 3 (additive io-dtype / fp32 vector); got {kv_mask_form}")
+    bias_mode = int(getattr(params, "bias_mode", 0))
+    if bias_mode not in (BIAS_MODE_NONE, BIAS_MODE_GMEM):
+        raise ValueError("d256: a staged additive bias is not served by this body; its operands leave the block no room")
+    if (kv_mask_form or bias_mode) and (params.thd_varlen or params.split_kv != 1 or params.pack_gqa or params.paged_kv or params.epilogue_gate):
+        raise ValueError("d256: the bias / per-key kv_mask serve dense, unsplit, unpaged, non-PackGQA, ungated graphs")
     mask_flags = _mask_flags_from(params)
     plain_top_left_causal = (mask_flags & ~MASK_PADDED) == MASK_CAUSAL and not params.bottom_right and not params.window_left and not params.window_right
     fused = (
         params.dtype_qkv == DTYPE_BF16
+        and not kv_mask_form
+        and not bias_mode
         and mask_flags == MASK_CAUSAL
         and plain_top_left_causal
         and not params.thd_varlen
@@ -299,6 +316,8 @@ def make_cfg_d256(params: TemplateParams) -> Tuple[CfgD256, TmaIters]:
         TILE_K_HW_BMM1=tile_k_hw(params.dtype_qkv),
         TILE_K_HW_BMM2=tile_k_hw(params.dtype_qkv),
         HALF_FUSED_CORR_SPLIT_P=int(fused),
+        KV_MASK_FORM=kv_mask_form,
+        BIAS_MODE=bias_mode,
         MMA_REGS=producer_regs,
         TMALDG_REGS=producer_regs,
         TMASTG_REGS=producer_regs,
