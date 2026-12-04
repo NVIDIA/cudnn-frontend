@@ -28,22 +28,31 @@ Both the wrapper and class accept an append-only `glu_layout` option. The
 existing `"interleaved_32"` default keeps its 256x256 two-CTA geometry.
 `"gate_then_up"` accepts conventional `[gate | up]` weights, matching bias
 and saved C, without a persistent weight repack. It uses the existing kernel
-with a nested TMA view and a local scale-quarter permutation before MMA.
+with nested TMA views that pair complete gate/up scale atoms without a
+scale-quarter permutation before MMA.
 D, RHT and their scale tensors retain their natural post-activation feature order.
 
-The canonical branch option currently requires Torch on SM100/SM103,
-`act_func="swiglu"`, NVFP4 E2M1 operands with E4M3 scales, `sf_vec_size=16`,
+The canonical branch option currently requires Torch on SM100/SM103/SM107,
+`act_func="swiglu"`, NVFP4 E2M1 operands with E4M3 or SM107-only UE5M3 scales, `sf_vec_size=16`,
 K-major weights, BF16 saved C, and `N/2` divisible by 128. Omitting tile and
 cluster arguments selects `mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 1)`.
 The explicit one-CTA configuration
-`mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1)` remains supported.
+`mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1)` remains supported on SM100/SM103.
 Canonical B loads use internal G128/U128 pairs. SFB loads the matching whole
 128-row atoms with their existing scale swizzle, so no scale reorder warp is
 required. Bias and saved-C retain their canonical storage mapping.
+SM107 uses two disjoint accumulator stages within its existing TMEM
+allocation, so canonical epilogues do not need the overlapping-buffer
+early-release protocol. The shared H+amax implementation uses the SM107
+allocator only for that architecture's canonical path; Blackwell retains
+its existing allocation and pipeline.
 Both dense and discrete expert weights are supported. The existing output
 modes remain available: BF16 or NVFP4 D, BF16/NVFP4 rowwise RHT, and NVFP4
 colwise RHT. Expert token offsets still require 256-row alignment.
-JAX, Rubin and UE5M3 input-scale overrides do not gain this branch option.
+JAX does not gain this branch option. For UE5M3, set
+`sf_fp8_dtype_override="e5m3"` and provide UE5M3-encoded bytes in E4M3 carrier
+tensors. Quantized output scales also use UE5M3; their MMA-packed physical
+layout is unchanged. This override does not convert E4M3 input values.
 
 Capability metadata is explicit: `supports_glu_layouts`,
 `supports_gate_then_up_precisions`, and
@@ -52,6 +61,7 @@ Capability metadata is explicit: `supports_glu_layouts`,
 `supports_gate_then_up_archs`, `preferred_gate_then_up_mma_tiler_by_arch`, and
 the cross-architecture inventory `supports_gate_then_up_mma_tilers` are derived
 from that map. Callers can omit launch geometry for either GLU layout.
+`supports_gate_then_up_sf_fp8_dtype_overrides=("e5m3",)` applies on SM107 only.
 These branch-order capabilities are separate from tensor rank/stride support.
 
 ### Natural tensor ranks (Torch)
@@ -405,8 +415,8 @@ result = grouped_gemm_glu_hadamard_quant_wrapper_sm100(
 
 - `act_func`: `"swiglu"`, `"geglu"`, or `"srelu"`
 - `cd_major`: must be `"n"`
-- `mma_tiler_mn`: defaults to `(256, 256)` for either GLU layout; `"gate_then_up"` also accepts explicit `(128, 256)`
-- `cluster_shape_mn`: when omitted, `(2, 1)` for the 256-row tile or `(1, 1)` for the 128-row tile. For `"gate_then_up"`, these are the supported tile/cluster pairs. For `"interleaved_32"`, the 2-CTA tiler requires the first dimension to be `2` and the second to be a positive power of two no larger than `4`.
+- `mma_tiler_mn`: defaults to `(256, 256)` for either GLU layout; `"gate_then_up"` also accepts explicit `(128, 256)` on SM100/SM103
+- `cluster_shape_mn`: when omitted, `(2, 1)` for the 256-row tile or `(1, 1)` for the 128-row tile. For `"gate_then_up"`, these are the supported tile/cluster pairs on SM100/SM103; SM107 requires `(256,256)/(2,1)`. For `"interleaved_32"`, the 2-CTA tiler requires the first dimension to be `2` and the second to be a positive power of two no larger than `4`.
 - `sf_vec_size`: must be `16`
 - `sf_fp8_dtype_override`: `None` uses the scale format implied by `SFA`/`SFB` dtype. `"e5m3"` reinterprets `torch.float8_e4m3fn` SFA/SFB storage as UE5M3 input scale factors; this is Rubin-only and does not convert tensor contents.
 - `m_aligned`: must be `256`
