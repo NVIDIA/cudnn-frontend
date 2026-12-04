@@ -2705,6 +2705,10 @@ def _sm90_spec() -> EngineSpec:
 
 
 def _sm100_d128_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    if facts.thd:
+        from .prepared_sm100_d128_fp8 import thd_declaration_error
+
+        return thd_declaration_error(facts.device_cc, facts.d_qk, facts.window_left, facts.causal, facts.dtype_o == cudnn.data_type.FP8_E4M3)
     if facts.window_left is not None and facts.d_qk != 64:
         return "the fp8 d128 row serves a sliding window at d64 only"
     on_pair = _sm100_q.d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic)
@@ -2731,6 +2735,10 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
             causal=True,
             swa=True,
             compact_bshd=True,
+            # Packed THD runs on the pair only (the accumulation body narrows it away).
+            thd=True,
+            thd_declared_totals=True,
+            thd_ragged_offsets=True,
             layouts=frozenset({"bshd"}),
             deterministic=True,  # the pair only: the accumulation body declines it
             declaration_check=_sm100_d128_fp8_declaration_mismatch,
@@ -2742,8 +2750,9 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
 
 
 def _sm100_d128_fp8_pair_spec() -> EngineSpec:
-    """The D128 FP8 row's unwindowed D128 graphs, and every deterministic one (D64 and windowed included), on the FP8
-    dK/dV + dQ pair; each kernel owns its output tiles and the amax folds are maxima, so a deterministic request is served."""
+    """The D128 FP8 row's unwindowed D128 graphs, every deterministic one (D64 and windowed included) and every packed THD
+    one, on the FP8 dK/dV + dQ pair; each kernel owns its output tiles and the amax folds are maxima, so a deterministic
+    request is served."""
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
@@ -2755,7 +2764,15 @@ def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:
     from .kernels.sm100.d128_fp8_accumulation.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_ACCUMULATION, partial(lower, lower_impl=lower_impl), deterministic=False)
+    return explicit_engine(
+        _sm100_d128_fp8_spec(),
+        _sm100_q.D128_FP8_ACCUMULATION,
+        partial(lower, lower_impl=lower_impl),
+        deterministic=False,
+        thd=False,
+        thd_declared_totals=False,
+        thd_ragged_offsets=False,
+    )
 
 
 def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2765,7 +2782,7 @@ def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
     import re
 
     from .d128_contract import ACCUMULATION_CCS, validate_accumulation_scale
-    from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.thd_contract import validate_bounds, validate_stats_span
+    from .d128_thd_contract import validate_bounds, validate_stats_span
 
     if (facts.d_qk, facts.d_v) != (192, 128) or facts.h_q != facts.h_kv:
         return "d192 THD requires MHA with exact (192, 128) head dimensions"
@@ -2782,7 +2799,7 @@ def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
         validate_accumulation_scale(192**-0.5 if facts.scale is None else facts.scale)
         if tq is None or tk is None:
             return "d192 THD requires positive declared packed capacities"
-        validate_bounds(b, h, sq, sk, min(b * sq, tq), min(b * sk, tk), tq, tk)
+        validate_bounds(b, h, sq, sk, min(b * sq, tq), min(b * sk, tk), tq, tk, 192, 192)
     except ValueError as error:
         return str(error)
     if facts.stats_t is not None and tuple(facts.stats_t.get_dim()) == (b, h, sq, 1):
