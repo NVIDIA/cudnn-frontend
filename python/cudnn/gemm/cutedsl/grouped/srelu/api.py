@@ -421,6 +421,7 @@ def grouped_gemm_srelu_wrapper_sm100(
     current_stream: Optional[cuda.CUstream] = None,
     tanh_mode: str = "approx",
     act_input: str = "acc",
+    generate_c: bool = True,
 ) -> TupleDict:
     """Convenience wrapper for grouped GEMM SReLU operation.
 
@@ -481,6 +482,9 @@ def grouped_gemm_srelu_wrapper_sm100(
         act_input: BF16 only. ``"acc"`` (default) takes the activation from the FP32 accumulator,
             ``"saved"`` from ``bf16(acc)`` (the returned ``c_tensor``), so that a backward which
             recomputes the activation from ``c_tensor`` reproduces ``d_tensor`` bit for bit.
+        generate_c: BF16 only. ``False`` neither allocates nor writes ``c_tensor`` (returned as ``None``),
+            for a forward whose pre-activation no backward reads, such as the no-grad pass of a
+            recomputed MLP. ``d_tensor`` is unchanged. The block-scaled backend requires ``True``.
 
     Returns:
         TupleDict: A dictionary-like object containing output tensors that can also be unpacked as a tuple.
@@ -556,7 +560,10 @@ def grouped_gemm_srelu_wrapper_sm100(
             tanh_mode=tanh_mode,
             act_input=act_input,
             current_stream=current_stream,
+            generate_c=generate_c,
         )
+    if not generate_c:
+        raise ValueError("grouped_gemm_srelu_wrapper_sm100: generate_c=False supports the BF16 backend only")
     _check_block_scaled_activation_options("grouped_gemm_srelu_sm100", tanh_clamp_scale, tanh_mode, act_input)
     return _grouped_gemm_srelu_block_scaled_call(
         a_tensor=a_tensor,
@@ -1041,6 +1048,7 @@ def _grouped_gemm_srelu_bf16_call(
     tanh_mode,
     act_input,
     current_stream,
+    generate_c=True,
 ) -> TupleDict:
     """BF16 path of grouped_gemm_srelu_wrapper_sm100."""
     from cudnn.gemm.cutedsl.grouped.unfused._bf16_api import _validate_pointer_tensor
@@ -1098,7 +1106,7 @@ def _grouped_gemm_srelu_bf16_call(
     # Allocated on the launch stream: the caching allocator hands out blocks on the strength of the
     # allocating stream's ordering, which says nothing about a kernel writing them on another one.
     with _torch_stream_context(current_stream, device):
-        c_tensor = torch.empty_strided((valid_m, n_out, 1), (n_out, 1, valid_m * n_out), dtype=torch.bfloat16, device=device)
+        c_tensor = torch.empty_strided((valid_m, n_out, 1), (n_out, 1, valid_m * n_out), dtype=torch.bfloat16, device=device) if generate_c else None
         d_tensor = torch.empty_strided((valid_m, n_out, 1), (n_out, 1, valid_m * n_out), dtype=torch.bfloat16, device=device)
     outputs = TupleDict(
         c_tensor=c_tensor,
@@ -1134,6 +1142,7 @@ def _grouped_gemm_srelu_bf16_call(
         None if tanh_clamp_scale is None else tanh_mode,
         act_input,
         int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0")),
+        generate_c,
     )
     api = _cache_of_GroupedGemmSreluSm100Objects.get(cache_key)
     if api is None:

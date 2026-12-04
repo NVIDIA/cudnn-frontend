@@ -142,7 +142,7 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
     def __init__(
         self,
         sample_a: torch.Tensor,
-        sample_c: torch.Tensor,
+        sample_c: Optional[torch.Tensor],
         sample_d: torch.Tensor,
         sample_padded_offsets: torch.Tensor,
         sample_prob: torch.Tensor,
@@ -179,7 +179,9 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
 
         self._init_launch_state()
         self.a_desc = self._make_tensor_desc(sample_a, name="sample_a", canonical=True)
-        self.c_desc = self._make_tensor_desc(sample_c, name="sample_c", canonical=True)
+        # sample_c=None: no C output. The kernel then takes D's descriptor in C's place and never stores it.
+        self.generate_c = sample_c is not None
+        self.c_desc = self._make_tensor_desc(sample_c if self.generate_c else sample_d, name="sample_c", canonical=True)
         self.d_desc = self._make_tensor_desc(sample_d, name="sample_d", canonical=True)
         self.padded_offsets_desc = self._make_tensor_desc(sample_padded_offsets, name="sample_padded_offsets", canonical=True)
         self.prob_desc = self._make_tensor_desc(sample_prob, name="sample_prob", canonical=True)
@@ -332,6 +334,7 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
                 tanh_mode=self.tanh_mode,
                 weight_mode=self.weight_mode,
                 use_dynamic_sched=self.use_dynamic_sched,
+                generate_c=self.generate_c,
             )
         return self._kernel_obj
 
@@ -476,7 +479,7 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
     def execute(
         self,
         a_tensor: torch.Tensor,
-        c_tensor: torch.Tensor,
+        c_tensor: Optional[torch.Tensor],
         d_tensor: torch.Tensor,
         padded_offsets: torch.Tensor,
         prob_tensor: torch.Tensor,
@@ -504,6 +507,10 @@ class GroupedGemmSreluBf16API(Bf16SreluLaunchMixin, APIBase):
         if prob_tensor is None:
             raise ValueError("prob_tensor is required")
 
+        if (c_tensor is None) == self.generate_c:
+            raise ValueError("c_tensor must be given exactly when the API was built with sample_c")
+        if c_tensor is None:
+            c_tensor = d_tensor  # descriptor stand-in; the kernel compiled without the C store never writes it
         operands = (a_tensor, c_tensor, d_tensor, padded_offsets, prob_tensor, b_tensor, b_ptrs)
         validate_once(self._validated_signatures, self.validate_live_operands, operands)
 
