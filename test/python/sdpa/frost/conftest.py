@@ -15,6 +15,16 @@ def _frost_opt_in(monkeypatch):
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
 
 
+@pytest.fixture(autouse=True)
+def _lift_d512_bwd_thd_guard(request, monkeypatch):
+    """The d512 backward rows decline THD at support (a measured defect). The suite keeps running their kernel path; a
+    test marked ``d512_thd_guard`` checks the public decline and runs with the guard in place."""
+    if request.node.get_closest_marker("d512_thd_guard") is None:
+        from cudnn.sdpa.bwd import engines
+
+        monkeypatch.setattr(engines, "_THD_GUARDS_LIFTED", True)
+
+
 def pytest_collection_modifyitems(config, items):
     """The d512 2x2 twin arm (``d512_arm`` in test_sdpa_fwd_dsl_sm100.py) changes only what a d512 plan lowers to:
     drop the ``two_by_two`` cell of every callspec whose id names another flavor, so `-k "d512 or dsv4"` lists each

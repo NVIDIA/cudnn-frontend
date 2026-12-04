@@ -22,12 +22,12 @@ CASES = (
     ("fwd", "sdpa_fwd_sm100_d256_lookahead", (100,), 256),
     ("fwd", "sdpa_fwd_sm100_d512_2x2", (100, 103), 512),
     ("fwd", "sdpa_fwd_sm107_d512_2x2", (107,), 512),
-    ("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512),
+    pytest.param("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512, marks=pytest.mark.d512_thd_guard),
     ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256),
 )
 
 
-# Rows that decline a runtime scale over THD (this file's graphs are THD) until their THD bindings land.
+# Rows that decline THD (this file's graphs are THD) until the d512 backward defect is fixed.
 _DECLINES_THD = {("bwd", "sdpa_bwd_sm100_d512_role_split")}
 
 
@@ -164,10 +164,10 @@ def _check(got, ref, case):
         assert torch.isfinite(value).all() and err <= bound, f"{case} {name}: max error {err:.3e} > {bound:.3e}"
 
 
-def _assert_declined(case, engine):
+def _assert_declined(case, engine, scale=None):
     """The public graph entry offers no plan of ``engine`` for this graph: it raises, or the offered plans exclude it."""
     stats = (torch.empty_like(case.q), torch.empty(case.T, HQ, 1, dtype=torch.float32, device="cuda"))
-    g, _, _, _ = case.graph(None, stats)
+    g, _, _, _ = case.graph(scale, stats)
     g.validate()
     g.build_operation_graph()
     try:
@@ -175,12 +175,12 @@ def _assert_declined(case, engine):
     except cudnn.cudnnGraphNotSupportedError:
         return
     names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
-    assert not any(engine in name for name in names), f"{engine} must decline a THD runtime attn_scale; offered {names}"
+    assert not any(engine in name for name in names), f"{engine} must decline THD; offered {names}"
 
 
 @requires_dsl
 @pytest.mark.L0
-@pytest.mark.parametrize("direction, engine, sms, d", CASES, ids=[c[1] for c in CASES])
+@pytest.mark.parametrize("direction, engine, sms, d", CASES, ids=[(c.values if hasattr(c, "values") else c)[1] for c in CASES])
 def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
     if _SM not in sms:
         pytest.skip(f"{engine}: the runtime scale is admitted on sm_{sms}; have sm_{_SM}")
@@ -211,6 +211,19 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
                 assert torch.equal(
                     got[name].view(torch.uint8), got_static[name].view(torch.uint8)
                 ), f"{engine} scale {scale}: {name} differs from the static plan"
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.d512_thd_guard
+@pytest.mark.parametrize("engine", ["sdpa_bwd_sm100_d512_role_split", "sdpa_bwd_sm100_d512_2x2"])
+@pytest.mark.parametrize("static", [False, True], ids=["runtime_scale", "static_scale"])
+def test_d512_bwd_declines_thd(engine, static):
+    """The d512 backward rows decline THD, with a static or a runtime scale (a (sequence, kv-head) dK/dV block can be NaN)."""
+    if _SM not in (100, 103):
+        pytest.skip("the d512 backward rows are cc 10.0 / 10.3")
+    case = _Thd(512, True)
+    _assert_declined(case, engine, scale=512**-0.5 if static else None)
 
 
 @requires_dsl

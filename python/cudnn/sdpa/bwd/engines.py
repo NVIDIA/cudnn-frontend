@@ -347,8 +347,8 @@ class Capabilities:
     score_sum_exp: bool = False
     # Device ccs where the row serves a runtime attn_scale (a pass-by-value FP32 scalar read at every execute).
     dynamic_scale: frozenset = frozenset()
-    # A THD graph with a runtime attn_scale: a row that serves the scale may still decline it over THD.
-    dynamic_scale_thd: bool = True
+    # Non-empty: the row declines every THD graph with this reason (a measured defect no graph fact predicts).
+    thd_decline_reason: str = ""
     unfuse_fma: bool = False
     seq_q_trim: bool = False
     right_band_widening: bool = False
@@ -496,6 +496,10 @@ def _thd_offsets_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
     return None
 
 
+# Tests that exercise a guarded row's kernel path set this; the public contract keeps the decline.
+_THD_GUARDS_LIFTED = False
+
+
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", requested: Any = None) -> Optional[str]:
     """First reason this engine is not a candidate for these facts and tuning
     knobs, or ``None`` when lowering should perform the final feasibility check.
@@ -522,6 +526,8 @@ def legal_implementations(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
 def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", requested: Any) -> Optional[str]:
     if facts.invalid:
         return facts.invalid
+    if facts.thd and capabilities.thd_decline_reason and not _THD_GUARDS_LIFTED:
+        return capabilities.thd_decline_reason
     if facts.mixed_qkv_ragged:
         return "nonpaged FROST SDPA requires Q, K, and V to be all dense or all ragged"
     if not facts.is_backward:
@@ -641,7 +647,6 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         (facts.has_score_max, capabilities.score_max, "score_max"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp"),
         (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
-        (facts.dynamic_scale and facts.thd, capabilities.dynamic_scale_thd, "tensor attn_scale over THD"),
         (facts.scale == 0.0, capabilities.zero_scale, "attn_scale = 0"),
         (facts.has_unfuse_fma, capabilities.unfuse_fma, "unfuse_fma"),
         (facts.seq_q_trim, capabilities.seq_q_trim, "seq_len_q without padding mask"),
@@ -1473,6 +1478,12 @@ def _sm100_spec() -> EngineSpec:
     )
 
 
+_D512_THD_DECLINE = (
+    "THD: a dK/dV block of a (sequence, kv-head) can come back NaN for some per-sequence length combinations (offsets are device data, "
+    "so plan time cannot tell); declined until fixed, the backend serves"
+)
+
+
 def _sm100_d512_role_split_spec() -> EngineSpec:
     # The runtime attn_scale: the backend has no plan for these graphs on cc 10.0 / 10.3.
     return explicit_engine(
@@ -1480,13 +1491,14 @@ def _sm100_d512_role_split_spec() -> EngineSpec:
         _sm100_d512_half.ROLE_SPLIT,
         partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT),
         dynamic_scale=frozenset({(10, 0), (10, 3)}),
-        # THD declines until the bucketed max_total_seq_len and packed K/V bindings land: TE falls back to the backend.
-        dynamic_scale_thd=False,
+        thd_decline_reason=_D512_THD_DECLINE,
     )
 
 
 def _sm100_d512_two_by_two_spec() -> EngineSpec:
-    return explicit_engine(_sm100_spec(), _sm100_d512_half.TWO_BY_TWO, partial(lower_dsl_bwd, api_type=_SM100_D512_TWO_BY_TWO))
+    return explicit_engine(
+        _sm100_spec(), _sm100_d512_half.TWO_BY_TWO, partial(lower_dsl_bwd, api_type=_SM100_D512_TWO_BY_TWO), thd_decline_reason=_D512_THD_DECLINE
+    )
 
 
 def engine_name(arch: str = "sm120", fp8: bool = False, mxfp8: bool = False) -> str:
