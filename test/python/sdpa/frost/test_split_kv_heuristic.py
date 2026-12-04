@@ -379,12 +379,15 @@ def test_bi_split_alternatives_fit_the_workspace_bound(s, batch):
             assert bi_split_partial_bytes(facts, plan.knobs.split_kv) <= BI_SPLIT_ALTERNATIVE_BYTES, plan
 
 
-@pytest.mark.parametrize("s_q", [8, 32])
-@pytest.mark.parametrize("h_q", [20, 24], ids=["g5", "g6"])
-def test_bi_packed_plans_follow_the_launched_group(h_q, s_q):
+@pytest.mark.parametrize(
+    "h_q,s_q,b",
+    [(20, 8, 8), (20, 32, 8), (24, 8, 8), (24, 32, 8), (44, 11, 6)],
+    ids=["g5_q8", "g5_q32", "g6_q8", "g6_q32", "g11_q11_live_rows"],
+)
+def test_bi_packed_plans_follow_the_launched_group(h_q, s_q, b):
     """The SM90 batch-invariant class admits and sizes a packed plan by the group the three-WG body launches: the whole
     non-dividing group on its MTP band, gcd(G, 64) above it. Its split placement leads exactly when that packed grid
-    fills at most half the SMs."""
+    fills at most half the SMs; a tile holds 64 // G whole groups of query rows (G = 11, S_q = 11: three tiles, not two)."""
     from cudnn import data_type
     from cudnn.engines.manifest import MANIFEST
     from cudnn.sdpa import graph_analyzer as ga
@@ -395,7 +398,7 @@ def test_bi_packed_plans_follow_the_launched_group(h_q, s_q):
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
     offered = {name: family.engine_id + slot.slot for name, slot in family.slots.items()}
     facts = ga.SdpaGraphFacts(
-        b=8, h_q=h_q, h_kv=4, s_q=s_q, s_kv=2048, d_qk=128, d_v=128, dtype=data_type.BFLOAT16, causal=True, bottom_right=True,
+        b=b, h_q=h_q, h_kv=4, s_q=s_q, s_kv=2048, d_qk=128, d_v=128, dtype=data_type.BFLOAT16, causal=True, bottom_right=True,
         wants_stats=True, batch_invariant=True, device_cc=(9, 0), device_sm_count=132,
     )  # fmt: skip
     whole = sm90_packs_whole_group(facts)
