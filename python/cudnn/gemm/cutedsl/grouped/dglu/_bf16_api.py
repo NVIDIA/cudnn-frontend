@@ -313,7 +313,7 @@ class GroupedGemmDgluBf16API(APIBase):
         self._check_dtype(self.b_dtype, cutlass.BFloat16, "b_dtype")
         self._check_dtype(self.c_desc, _output_dtypes(), "sample_c")
         self._check_dtype(self.d_row_desc, _output_dtypes(), "sample_d_row")
-        self._check_dtype(self.padded_offsets_desc, cutlass.Int32, "sample_padded_offsets")
+        self._check_dtype(self.padded_offsets_desc, [cutlass.Int32, cutlass.Int64], "sample_padded_offsets")
         self._check_dtype(self.alpha_desc, cutlass.Float32, "sample_alpha")
         self._check_dtype(self.beta_desc, cutlass.Float32, "sample_beta")
         self._check_dtype(self.prob_desc, cutlass.Float32, "sample_prob")
@@ -399,8 +399,8 @@ class GroupedGemmDgluBf16API(APIBase):
         major, minor = get_compute_capability()
         capability = major * 10 + minor
         if self.glu_layout == "gate_then_up":
-            if (major, minor) not in ((10, 0), (10, 3)) or self._framework != "torch":
-                raise NotImplementedError("gate_then_up BF16 dGLU requires torch tensors on SM100/103")
+            if (major, minor) not in ((10, 0), (10, 3), (10, 7)) or self._framework != "torch":
+                raise NotImplementedError("gate_then_up BF16 dGLU requires torch tensors on SM100/103/107")
             if self.act_func != "dswiglu" or self.c_desc.dtype != cutlass.BFloat16 or self.d_row_desc.dtype != cutlass.BFloat16:
                 raise NotImplementedError("gate_then_up BF16 dGLU requires dswiglu with BF16 C/D")
             if self.c_desc.shape[1] % 256 != 0:

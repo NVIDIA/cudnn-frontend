@@ -30,6 +30,10 @@ def in_domain(facts):
     )
 
 
+def pack_gqa_requires_divisible(implementation):
+    return getattr(_CONTRACTS[implementation], "PACK_GQA_REQUIRES_DIVISIBLE", True)
+
+
 def kv_padded(facts):
     """The adapter's scalar tail mask also counts as padding for bias geometry."""
     return facts.padded or (facts.s_kv % 128 != 0 and not band.BandFacts.from_sdpa_facts(facts).covers_kv_tail(facts.s_q, facts.s_kv))
@@ -64,6 +68,10 @@ class Geometry:
     @property
     def kernel_file(self):
         return self._contract.KERNEL_FILE
+
+    @property
+    def pack_gqa_requires_divisible(self):
+        return getattr(self._contract, "PACK_GQA_REQUIRES_DIVISIBLE", True)
 
     @property
     def cta_group(self):

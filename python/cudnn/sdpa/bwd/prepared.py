@@ -13,6 +13,7 @@ import math
 
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.fwd.prepared import _native_pack_from_facts, facts_of_roles
+from cudnn.sdpa.graph_analyzer import read_runtime_scale
 
 ROLES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_q", "seq_kv", "sink", "dsink", "bias", "dbias")
 ATTRIBUTES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_len_q", "seq_len_kv", "sink_token", "dsink", "bias", "dbias")
@@ -221,8 +222,11 @@ def execute(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry=None
 
 
 class PreparedBwdLaunch:
-    def __init__(self, spec, binding):
+    def __init__(self, spec, binding, *, runtime_scale=False):
         self.spec = spec
+        # A runtime attn_scale: read from the pack at every execute and handed to the binder in natural units.
+        self._scale_uid = binding.attn_scale.get_uid() if runtime_scale else None
+        self._scale_index = None
         # A role listed in ``BwdLaunchSpec.standalone_only_roles`` is ABSENT on the graph path (framed as None by ``bind``):
         # the sm107 half row's ``delta`` slot (``prepared_sm107.EXTERNAL_DELTA_ROLE``), which no graph declares.  Every
         # other role is a ``SdpaBinding`` attribute, read strictly.
@@ -238,14 +242,25 @@ class PreparedBwdLaunch:
 
             self._native = _pybind_module._SdpaBwdBinder(spec, self._geometry)
 
+    @property
+    def reads_runtime_scale(self) -> bool:
+        """Whether execute reads a runtime attn_scale from the pack."""
+        return self._scale_uid is not None
+
     def execute(self, pack, workspace_ptr, stream, stream_int):
         if self._indices is None:
             self._indices = [pack.index_of(uid) for uid in self._uids]
+            if self._scale_uid is not None:
+                self._scale_index = pack.index_of(self._scale_uid)
+        scale = None if self._scale_uid is None else read_runtime_scale(pack, self._scale_index)
         if self._native is not None:
             if self._native_indices is None:
                 indices = dict(zip(self._roles, self._indices))
                 self._native_indices = tuple(indices.get(role, -1) for role in self.spec.roles[: len(self.spec.operands)])
-            self._native.execute(pack.native, self._native_indices, workspace_ptr, stream_int, tuple(pack.overridden))
+            if scale is None:
+                self._native.execute(pack.native, self._native_indices, workspace_ptr, stream_int, tuple(pack.overridden))
+            else:
+                self.spec.fn(*self._native.bind(pack.native, self._native_indices, workspace_ptr, stream_int, tuple(pack.overridden), scale))
             return
         facts = dict(zip(self._roles, facts_of_roles(pack, self._indices)))
         # Graph bindings are raw storage under the declared layout, including
@@ -255,4 +270,4 @@ class PreparedBwdLaunch:
         if pack.overridden:
             overridden = {role for role, index in zip(self._roles, self._indices) if index in pack.overridden}
             geometry = tuple(g if role in overridden else None for role, g in zip(self.spec.roles, self._geometry))
-        execute(self.spec, facts, workspace_ptr, stream_int, geometry=geometry, raw_storage=True)
+        execute(self.spec, facts, workspace_ptr, stream_int, scale=scale, geometry=geometry, raw_storage=True)

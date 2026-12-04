@@ -131,7 +131,7 @@ def test_capabilities_match_what_is_implemented():
     assert c.dtypes == frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16})
     assert not c.is_fp8 and not c.is_mxfp8 and c.out_dtypes == frozenset()
     assert c.causal and c.bottom_right and c.swa and c.gqa and c.right_band_widening
-    assert not c.thd and not c.thd_declared_totals and not c.cu_seq_len, "THD starts declined: the packed path has not run on cc 10.7"
+    assert c.thd and c.thd_declared_totals and c.thd_ragged_offsets and not c.cu_seq_len, "THD: packed and padded (bound offsets), declared totals"
     assert not c.bias and not c.dbias and not c.decode
     assert c.layouts == frozenset({"bshd"}), "dense_flex staging is the SM100 row's claim, unvalidated on cc 10.7"
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
@@ -291,10 +291,9 @@ def test_reject_sink(monkeypatch):
     assert _decline_reason(monkeypatch, sink=True) is not None
 
 
-def test_reject_thd(monkeypatch):
-    """THD is the SM100 row's claim; this row starts without it (flip with a board-run accept + the tracker line)."""
-    reason = _decline_reason(monkeypatch, thd=True)
-    assert reason is not None and "THD" in reason, reason
+def test_accept_thd(monkeypatch):
+    """THD with bound ragged offsets and declared totals (the SM100 chain's packed path; numerics in test_sdpa_bwd_thd_sm100.py)."""
+    assert _decline_reason(monkeypatch, thd=True) is None
 
 
 def test_reject_decode_shaped(monkeypatch):

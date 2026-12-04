@@ -13,7 +13,8 @@ from __future__ import annotations
 import sdpa_binding_reference as binding_reference
 
 import math
-from itertools import accumulate
+import os
+from itertools import accumulate, product
 
 from frost_test_utils import half_engine_names, _is_plan_for
 
@@ -2598,67 +2599,75 @@ def test_thd_lpt_paged_capture_changes_full_and_prefix_lengths(hnd, dtype, page,
             graph.reset()
 
 
+def _paged_thd_capture_cases():
+    # Pin one PR case per row so edits to the table do not rotate existing coverage.
+    rows = [
+        ("d128_split_mixed", "HN", True, 3, 16, torch.float16, False),
+        ("d128_split_boundary33", "HN", True, 3, 128, torch.float16, True),
+        ("d128_mha_split_boundary65", "NH", False, 4, 128, torch.float16, False),
+        ("d128_split_mixed_gqa", "NH", False, 2, 16, torch.float16, True),
+        ("d256_split_mixed", "HN", True, 3, 128, torch.float16, False),
+        ("sink_d128_split", "NH", False, 4, 16, torch.float16, True),
+        ("sink_d128_split_b1_gqa", "HN", True, 8, 16, torch.bfloat16, False),
+        ("sink_d128_gqa16_split_gqa", "NH", False, 3, 128, torch.bfloat16, True),
+        ("sink_d128_mha_split", "NH", True, 3, 16, torch.float16, False),
+        ("d128_split", "NH", False, 4, 16, torch.float16, False),
+        ("d128_split", "HN", False, 4, 128, torch.float16, False),
+        ("d128_split", "NH", True, 4, 16, torch.bfloat16, False),
+        ("d128_split", "HN", True, 4, 128, torch.bfloat16, False),
+        ("d128_split", "NH", False, 3, 128, torch.bfloat16, True),
+        ("d128_split", "HN", False, 3, 16, torch.bfloat16, True),
+        ("d128_split", "NH", True, 3, 16, torch.float16, True),
+        ("d128_split", "HN", True, 3, 128, torch.float16, True),
+        ("d128_split_gqa", "NH", False, 2, 128, torch.bfloat16, True),
+        ("d128_split_gqa", "HN", True, 3, 128, torch.bfloat16, False),
+        ("d128_prefill_b1_default_cga_gqa", "HN", True, 1, 128, torch.float16, True),
+        ("d128_prefill_default_cga_mixed_gqa", "HN", True, 1, 16, torch.float16, False),
+        ("d128_prefill_default_cga_mixed_gqa8_gqa", "NH", False, 1, 16, torch.float16, True),
+        ("d128_prefill_default_cga_mha", "HN", False, 1, 128, torch.bfloat16, True),
+        ("d128_prefill_b1_gqa16_gqa", "HN", True, 1, 128, torch.bfloat16, False),
+        ("d128_prefill_gqa", "padded", False, 1, 16, torch.bfloat16, False),
+        ("d128_split_b1", "HN", False, 4, 16, torch.bfloat16, True),
+        ("d128_split_b1_gqa", "NH", True, 3, 128, torch.float16, False),
+        ("d128_gqa8_split_gqa", "HN", True, 3, 16, torch.bfloat16, False),
+        ("d128_gqa16_split_gqa", "NH", False, 3, 16, torch.float16, True),
+        ("d128_gqa16_split_gqa", "HN", True, 4, 16, torch.float16, False),
+        ("d128_mha_split", "NH", False, 3, 16, torch.bfloat16, True),
+        ("d64_split", "NH", False, 4, 128, torch.bfloat16, False),
+        ("d64_split", "HN", True, 3, 128, torch.float16, True),
+        ("d64_split_default_cga", "HN", True, 3, 16, torch.bfloat16, True),
+        ("d64_split_default_cga_gqa", "NH", False, 3, 128, torch.float16, False),
+        ("d64_split_b1", "NH", True, 3, 16, torch.float16, False),
+        ("d64_split_b1", "HN", False, 4, 128, torch.bfloat16, True),
+        ("d64_split_gqa", "NH", False, 4, 128, torch.bfloat16, False),
+        ("d64_split_gqa", "HN", True, 3, 128, torch.float16, True),
+        ("d64_split_b1_gqa", "NH", True, 3, 16, torch.bfloat16, False),
+        ("d64_split_b1_gqa", "HN", False, 8, 16, torch.float16, True),
+        ("d256_split", "NH", False, 4, 16, torch.float16, False),
+        ("d256_split", "HN", True, 3, 128, torch.bfloat16, True),
+        ("d256_split_default_cga", "HN", True, 3, 16, torch.bfloat16, True),
+        ("d256_split_b1", "HN", False, 4, 16, torch.float16, True),
+        ("d256_split_b1", "NH", True, 3, 16, torch.bfloat16, False),
+        ("d256_packed_gqa", "NH", False, 1, 128, torch.float16, True),
+        ("d256_gqa8_packed_gqa", "HN", True, 1, 16, torch.bfloat16, True),
+        ("d256_gqa8_packed_b1_gqa", "NH", True, 1, 16, torch.bfloat16, False),
+        ("d256_packed_b1_gqa", "HN", False, 1, 128, torch.float16, False),
+        ("d256_packed_gqa", "padded", False, 1, 128, torch.bfloat16, False),
+    ]
+    full_matrix = os.environ.get("CUDNN_TEST_FULL_PAGED_THD") == "1"
+    for geometry, stats_layout, stats_log2, splits, page, dtype, hnd in rows:
+        variants = [(page, dtype, hnd)]
+        if full_matrix or geometry == "d128_split_mixed":
+            variants = product((16, 128), (torch.float16, torch.bfloat16), (False, True))
+        for page, dtype, hnd in variants:
+            dtype_id = 0 if dtype == torch.float16 else 1
+            case_id = f"{geometry}-{stats_layout}-{stats_log2}-{splits}-{page}-dtype{dtype_id}-{hnd}"
+            yield pytest.param(geometry, stats_layout, stats_log2, splits, page, dtype, hnd, id=case_id)
+
+
 @requires_blackwell
 @requires_dsl
-@pytest.mark.parametrize("hnd", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("page", [16, 128])
-@pytest.mark.parametrize(
-    "geometry,stats_layout,stats_log2,splits",
-    [
-        ("d128_split_mixed", "HN", True, 3),
-        ("d128_split_boundary33", "HN", True, 3),
-        ("d128_mha_split_boundary65", "NH", False, 4),
-        ("d128_split_mixed_gqa", "NH", False, 2),
-        ("d256_split_mixed", "HN", True, 3),
-        ("sink_d128_split", "NH", False, 4),
-        ("sink_d128_split_b1_gqa", "HN", True, 8),
-        ("sink_d128_gqa16_split_gqa", "NH", False, 3),
-        ("sink_d128_mha_split", "NH", True, 3),
-        ("d128_split", "NH", False, 4),
-        ("d128_split", "HN", False, 4),
-        ("d128_split", "NH", True, 4),
-        ("d128_split", "HN", True, 4),
-        ("d128_split", "NH", False, 3),
-        ("d128_split", "HN", False, 3),
-        ("d128_split", "NH", True, 3),
-        ("d128_split", "HN", True, 3),
-        ("d128_split_gqa", "NH", False, 2),
-        ("d128_split_gqa", "HN", True, 3),
-        ("d128_prefill_b1_default_cga_gqa", "HN", True, 1),
-        ("d128_prefill_default_cga_mixed_gqa", "HN", True, 1),
-        ("d128_prefill_default_cga_mixed_gqa8_gqa", "NH", False, 1),
-        ("d128_prefill_default_cga_mha", "HN", False, 1),
-        ("d128_prefill_b1_gqa16_gqa", "HN", True, 1),
-        ("d128_prefill_gqa", "padded", False, 1),
-        ("d128_split_b1", "HN", False, 4),
-        ("d128_split_b1_gqa", "NH", True, 3),
-        ("d128_gqa8_split_gqa", "HN", True, 3),
-        ("d128_gqa16_split_gqa", "NH", False, 3),
-        ("d128_gqa16_split_gqa", "HN", True, 4),
-        ("d128_mha_split", "NH", False, 3),
-        ("d64_split", "NH", False, 4),
-        ("d64_split", "HN", True, 3),
-        ("d64_split_default_cga", "HN", True, 3),
-        ("d64_split_default_cga_gqa", "NH", False, 3),
-        ("d64_split_b1", "NH", True, 3),
-        ("d64_split_b1", "HN", False, 4),
-        ("d64_split_gqa", "NH", False, 4),
-        ("d64_split_gqa", "HN", True, 3),
-        ("d64_split_b1_gqa", "NH", True, 3),
-        ("d64_split_b1_gqa", "HN", False, 8),
-        ("d256_split", "NH", False, 4),
-        ("d256_split", "HN", True, 3),
-        ("d256_split_default_cga", "HN", True, 3),
-        ("d256_split_b1", "HN", False, 4),
-        ("d256_split_b1", "NH", True, 3),
-        ("d256_packed_gqa", "NH", False, 1),
-        ("d256_gqa8_packed_gqa", "HN", True, 1),
-        ("d256_gqa8_packed_b1_gqa", "NH", True, 1),
-        ("d256_packed_b1_gqa", "HN", False, 1),
-        ("d256_packed_gqa", "padded", False, 1),
-    ],
-)
+@pytest.mark.parametrize("geometry,stats_layout,stats_log2,splits,page,dtype,hnd", list(_paged_thd_capture_cases()))
 def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, stats_layout, stats_log2, splits):
     """Explicit paged split/packing preserves O/Stats under changed lengths and retained captures."""
     import inspect

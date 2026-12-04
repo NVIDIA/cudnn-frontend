@@ -253,7 +253,9 @@ def _launch(
         strides = lse_strides
         if cutlass.const_expr(kernel.thd_varlen and not split_partials):
             strides = (0, cutlass.Int64(kernel.thd_lse_head_stride), 1) if lse_head_major else (0, 1, kernel.h_q)
-        lse = cute.make_tensor(lse_ptr, cute.make_layout((batch * kernel.split_kv, kernel.h_q, caps[4]), stride=strides))
+        # A batch-invariant split's Stats slab holds (ms, L): twice the split-major planes.
+        planes = batch * kernel.split_kv * (2 if cutlass.const_expr(getattr(kernel, "bi_split", False)) else 1)
+        lse = cute.make_tensor(lse_ptr, cute.make_layout((planes, kernel.h_q, caps[4]), stride=strides))
     sinks = None
     if cutlass.const_expr(kernel.has_sink):
         sinks = cute.make_tensor(sinks_ptr, cute.make_layout((kernel.h_q,), stride=(1,)))
@@ -304,13 +306,15 @@ def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, t
     if bias_dtype is not None:
         bias_slots = (ptr(bias_dtype, bias_dtype.width // 8), strides, (cutlass.Int32(1), cutlass.Int32(1)))
     # A THD split's partial slots follow n_pages too.
-    split_slots = (ptr(dtype), ptr(cutlass.Float32), strides) if thd_split else ()
+    # A batch-invariant split's partial O is its raw FP32 merged state.
+    split_slots = (ptr(cutlass.Float32 if getattr(kernel, "bi_split", False) else dtype), ptr(cutlass.Float32), strides) if thd_split else ()
     return compile_cached(
         split_host if thd_split else host_bias if bias_dtype is not None else host,
         ptr(dtype),
         ptr(dtype),
         ptr(dtype),
-        ptr(dtype),
+        # A batch-invariant split stores its raw FP32 O partials (three_wg's bi_split).
+        ptr(cutlass.Float32) if getattr(kernel, "bi_split", False) and not thd_split else ptr(dtype),
         ptr(cutlass.Float32, 4) if has_lse else None,
         ptr(cutlass.Float32, 4),
         ptr(cutlass.Int32, 4),
