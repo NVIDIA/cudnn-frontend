@@ -33,7 +33,15 @@ import pytest
 import torch
 
 import cudnn
-from frost_test_utils import _SM, arch_known_to_the_dsl, assert_no_new_spills, process_watchdog, requires_dsl, requires_rubin, select_engine
+from frost_test_utils import (
+    arch_known_to_the_dsl,
+    assert_no_new_spills,
+    process_watchdog,
+    requires_dsl,
+    requires_rubin,
+    select_engine,
+    tensor_ending_at_unmapped_page,
+)
 from test_sdpa_bwd_dsl_sm100 import _STAGE2_PTX_PROBE, _stage2_sass_probe
 from test_sdpa_bwd_dsl_sm107 import (
     _TOL,
@@ -599,6 +607,7 @@ def _run(b=2, hq=2, hkv=None, sq=512, skv=512, d=_D, dt=torch.bfloat16, keep=Non
     # For the launch-count pins: one more execute of the SAME plan over the same pack; ``outputs`` are the live dQ / dK / dV.
     run.execute = lambda: g.execute(pack, ws)
     run.outputs = (dq, dk, dv)
+    run.pack, run.stats = pack, t["stats"]
     return run
 
 
@@ -612,6 +621,21 @@ def watchdog(request):
 @pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
 def test_dense(dt, watchdog):
     _run(dt=dt).check()
+
+
+@requires_rubin
+@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
+def test_dense_tail_tile_reads_stats_in_bounds(dt, watchdog):
+    """S_q = 129 leaves a partial last Q tile; Stats ends at an unmapped page, so any read past its last row faults."""
+    run = _run(dt=dt, sq=129, skv=143)
+    run.check()
+    with tensor_ending_at_unmapped_page(run.pack[run.stats]) as stats:
+        run.pack[run.stats] = stats
+        for x in run.outputs:
+            x.fill_(float("nan"))
+        run.execute()
+    for got, want in zip(run.outputs, run.outs[0]):
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
 @requires_rubin

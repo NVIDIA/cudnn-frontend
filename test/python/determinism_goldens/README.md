@@ -74,13 +74,20 @@ pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 
 ### SM100 / SM103 batch-invariant SDPA forward
 
-Engine 20572 (`sdpa_fwd_sm100_bi`) passed the same suite on a cc 10.0 part (183 GB, PyTorch 2.14.1+cu130, cuDNN
+Engines 20572 (`sdpa_fwd_sm100_bi`) and 20573 (`sdpa_fwd_sm100_bi_swap`, its swap-AB decode placement, compared
+row for row with 20572 in the paged-decode phases and the every-plan check) passed the same suite on a cc 10.0 part (183 GB, PyTorch 2.14.1+cu130, cuDNN
 9.24.0, CuTe DSL 4.8.0): the phase matrix above with the dense padded prefill as the reference layout (THD-Q, dense-Q
 paged and chunked layouts compared with it), every offered plan including the split placement, permuted / isolated /
 duplicated batches, CUDA Graph replay, SM counts 1, 8 and 1000 in the planner, the note-timing and no-fallback checks,
-FP16 and BF16 at D128, BF16 at D64 and with sinks and a 200-key left window. A byte hash of O and Stats over 16
+FP16 and BF16 at D128, BF16 at D64 and with sinks and a 200-key left window, and BF16 D256 paged decode on 20573
+(`test_decode_only_head_dims`: every plan, batch order, sub-batches, duplicates, FP64 tolerance). A byte hash of O and Stats over 16
 configurations (FP16 / BF16, D64 / D128, with and without a sink, dense prefill and paged decode) matched between a
 B200 (cc 10.0) and a B300 (cc 10.3).
+
+On SM103, the full suite at `6d97555` (engine 20572 alone, before 20573) passed on a B300 SXM6 AC (cc 10.3, 148 SMs,
+driver 615.71.10, PyTorch 2.14.1+cu130, cuDNN 9.29.0, CuTe DSL 4.8.0): **30 passed, 9 skipped**. This run includes the
+THD independent-origins cases, the declines for D96 and FP8 K/V, and the explicit chunk-split launch-grid check. Engine 20573 was
+not run on SM103.
 
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
@@ -11645,6 +11652,24 @@ Environment: an SM100 part (cc 10.0, 68 SMs), cuDNN 9.29, CUDA 13.2, CuTeDSL 4.8
 
 ```bash
 pytest sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py -m L0 -q
+```
+
+## SM107 per-tensor FP8 whole-group PackGQA (2026-12-03)
+
+Suites: `sdpa/frost/test_sdpa_fp8_sm107.py::TestNativeFp8WholeGroupPack::test_whole_group_replay_batch`
+(multi-Q D128 CGA 2 G6 S_q 4 split 4; multi-Q D64 G10 S_q 8) and `TestNativeFp8WholeGroupPack::test_whole_group_pack`,
+the SM100 checks from the section below parametrized by architecture. On cc 10.7 the multi-Q body is the only paged
+owner, so the dual-KV and paged swap-AB cases skip, and D128 runs two-CTA clusters only. The determinism cases check
+repeat replay, batch reordering, duplication and a 513-row batch by raw bytes, plus retained capture with changed V
+and restored inputs; the pack cases check O, Stats and amax against an FP64 reference and replay by raw bytes. No
+goldens are recorded for these cases.
+
+Environment: one GR100 (cc 10.7, 212 SMs), the FlashInfer Rubin image (torch 2.15.0a0, CUDA 13.5, cuDNN 9.27.0).
+Result: 10 passed, 4 skipped (the dual-KV, paged swap-AB and CGA 1 D128 cases above). The same selection on an SM100
+part (cc 10.0): 13 passed.
+
+```bash
+pytest sdpa/frost/test_sdpa_fp8_sm107.py -m L0 -q -k WholeGroup
 ```
 
 ## SM100/SM103 per-tensor FP8 whole-group PackGQA (2026-12-01)

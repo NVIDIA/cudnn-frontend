@@ -29,6 +29,8 @@ pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requ
 
 BI, THD_Q, EXTRA_DIMS, THD_SPLIT = _CLASSES.get(_SM, (None, False, (), False))
 THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if THD_SPLIT else set()
+# Head dims the class serves for paged decode only (its swap-AB placement; no prefill placement yet).
+DECODE_ONLY_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
 
@@ -145,9 +147,9 @@ def _store(parts, starts, gap):
     return out
 
 
-def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0)):
+def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0)):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages. ``gaps`` puts the
-    Q, K/V and O/Stats sequences at independent, noncompact origins: that many spare tokens before each sequence."""
+    Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
     b = len(segments)
@@ -161,10 +163,10 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     vp[q] = q_store
     paging = {}
     if page is None:
-        starts_kv = _starts(kv_lens, gaps[1])
         kv = {}
         for idx, name, w in ((1, "k", dq), (2, "v", dv)):
-            store = _store([reqs[r][idx][:n] for r, _, n in segments], starts_kv, gaps[1])
+            starts_kv = _starts(kv_lens, gaps[idx])
+            store = _store([reqs[r][idx][:n] for r, _, n in segments], starts_kv, gaps[idx])
             node = g.tensor(dim=[b, H_KV, s_kv, w], stride=[s_kv * H_KV * w, w, H_KV * w, 1], data_type=_io(dtype))
             _ragged(g, node, H_KV * w, starts_kv, vp)
             vp[node] = store
@@ -178,16 +180,15 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, **paging)
-    starts_o = _starts(q_lens, gaps[2])
-    total = starts_o[-1]
-    out = {"o": torch.empty(total, H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(total, H_Q, dtype=torch.float32, device="cuda")}
+    starts_o, starts_st = _starts(q_lens, gaps[3]), _starts(q_lens, gaps[4])
+    out = {"o": torch.empty(starts_o[-1], H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(starts_st[-1], H_Q, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim([b, H_Q, s_q, dv]).set_stride([s_q * H_Q * dv, dv, H_Q * dv, 1])
     _ragged(g, o, H_Q * dv, starts_o, vp)
     st.set_output(True).set_dim([b, H_Q, s_q, 1]).set_stride([s_q * H_Q, 1, H_Q, 1]).set_data_type(cudnn.data_type.FLOAT)
-    _ragged(g, st, H_Q, starts_o, vp)
+    _ragged(g, st, H_Q, starts_st, vp)
     vp[o], vp[st] = out["o"], out["stats"]
-    out["row"] = lambda i, j: (out["o"][starts_o[i] + j], out["stats"][starts_o[i] + j])
-    out["gaps"] = [i for lo, n in zip(starts_o, q_lens) for i in range(lo - gaps[2], lo)]
+    out["row"] = lambda i, j: (out["o"][starts_o[i] + j], out["stats"][starts_st[i] + j])
+    out["gaps"] = {k: [i for lo in starts[:-1] for i in range(lo - gap, lo)] for k, starts, gap in (("o", starts_o, gaps[3]), ("stats", starts_st, gaps[4]))}
     return _Run(g, vp, out, segments, _plans(g))
 
 
@@ -367,19 +368,19 @@ def test_phases_agree_with_sink_and_window(dtype):
 @pytest.mark.parametrize("sink_value", [None, 3.0], ids=["no_sink", "sink"])
 @pytest.mark.parametrize("d", [128, 64])
 def test_thd_independent_origins(d, sink_value, page):
-    """THD ports at independent, noncompact origins (spare tokens before each sequence, a different count per port) store
-    the compact layout's rows under every plan, and leave every gap of O and Stats untouched."""
+    """THD ports at independent, noncompact origins (spare tokens before each sequence, a different count for each of Q, K,
+    V, O and Stats) store the compact layout's rows under every plan, and leave every gap of O and Stats untouched."""
     dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     reference = _thd(reqs, _full(reqs), d, dtype, sink=sink, page=page).launch()
     decode = [(r, q.shape[0] - 1, q.shape[0]) for r, (q, _, _) in enumerate(reqs)]
     for phase, segments in (("prefill", _full(reqs)), ("decode", decode)):
-        run = _thd(reqs, segments, d, dtype, sink=sink, page=page, gaps=(3, 5, 7))
+        run = _thd(reqs, segments, d, dtype, sink=sink, page=page, gaps=(2, 9, 5, 12, 7))
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"{phase}, plan {run.g.get_plan_name_at_index(plan)}")
-            gap = run.out["gaps"]
-            assert run.out["o"][gap].isnan().all() and run.out["stats"][gap].isnan().all(), "a gap row was written"
+            gaps = run.out["gaps"]
+            assert run.out["o"][gaps["o"]].isnan().all() and run.out["stats"][gaps["stats"]].isnan().all(), "a gap row was written"
 
 
 @pytest.mark.L0
@@ -406,6 +407,31 @@ def test_batch_composition_plans_and_replay():
     for order in ([3, 0, 2, 1], [1], [0, 0, 2], [2, 1, 1, 3, 0]):
         segments = [(r, 0, reqs[r][0].shape[0]) for r in order]
         _assert_rows_equal(reference, _layout()(reqs, segments, d, dtype).launch(), f"batch order {order}")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [256])
+def test_decode_only_head_dims(d):
+    """A decode-only head dim keeps each row's bits across every offered plan (fused and split), batch order,
+    sub-batches and duplicates, and stays within the usual tolerance of FP64."""
+    if d not in DECODE_ONLY_DIMS:
+        pytest.skip(f"head dim {d} has no decode-only placement on this arch")
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d)
+    n = reqs[0][0].shape[0]
+    decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, n - 1)] + [(1, 516, 517), (2, 63, 64), (3, 0, 1)]
+    base = _dense(reqs, decode, d, dtype, page=64)
+    reference = base.launch()
+    exact = _reference(reqs, d)
+    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
+    assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    split_seen = False
+    for plan in base.plans:
+        split_seen |= base.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+        _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
+    assert split_seen
+    for order in (decode[::-1], decode[5:6], decode + decode[:3]):
+        _assert_rows_equal(reference, _dense(reqs, order, d, dtype, page=64).launch(), f"segments {order}")
 
 
 @pytest.mark.L0
@@ -594,6 +620,28 @@ def test_explicit_chunk_split_respects_the_launch_grid(batch):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the swap-AB decode placement is SM100 / SM103")
+@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("h_q, s_q", [(6, 2), (6, 1), (10, 1), (12, 1)], ids=["g3_s2", "g3_s1", "g5_s1", "g6_s1"])
+def test_every_advertised_decode_plan_builds(d, h_q, s_q):
+    """Every plan the note advertises for a dense-Q paged decode step builds, whatever the GQA group: a group the
+    placement's 16-row tile cannot pack is offered unpacked only."""
+    if d != 128 and d not in EXTRA_DIMS + DECODE_ONLY_DIMS:
+        pytest.skip(f"head dim {d} is outside this arch's class")
+    batch, page, pages = 2, 64, 16
+    g = _graph(torch.float16)
+    q = g.tensor(dim=[batch, h_q, s_q, d], stride=[h_q * s_q * d, s_q * d, d, 1], data_type=cudnn.data_type.HALF)
+    k, v = (g.tensor(dim=[batch * pages, H_KV, page, d], stride=[H_KV * page * d, page * d, d, 1], data_type=cudnn.data_type.HALF) for _ in range(2))
+    tables = [g.tensor(dim=[batch, 1, pages, 1], stride=[pages, pages, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2)]
+    ql, kl = (g.tensor(dim=[batch, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2))
+    paging = dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=pages * page)
+    o, st = _sdpa(g, q, k, v, ql, kl, d, **paging)
+    o.set_output(True).set_dim([batch, h_q, s_q, d]).set_stride([h_q * s_q * d, s_q * d, d, 1])
+    st.set_output(True).set_dim([batch, h_q, s_q, 1]).set_stride([h_q * s_q, s_q, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    assert len(_plans(g)) > 0
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize(
     "dtype, sink_value",
     [(torch.bfloat16, None), (torch.bfloat16, 2.0), (torch.float16, 2.0)],
@@ -664,6 +712,23 @@ def test_sm_count_does_not_change_bits(monkeypatch):
     for sm_count in (1, 8, 1000):
         monkeypatch.setattr(graph_analyzer, "_device_sm_count", lambda n=sm_count: n)
         _assert_rows_equal(reference, _dense(reqs, segments, d, dtype, page=64).launch(), f"SM count {sm_count}")
+
+
+@pytest.mark.L1
+def test_split_fold_matches_fused_past_one_fold_segment():
+    """A decode step over 137 absolute chunks: the split plans' ordered fixup (folded in segments of slots) stores the
+    fused fold's rows."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d, lengths=(70000,), seed=9)
+    run = _dense(reqs, [(0, 69999, 70000)], d, dtype, page=64)
+    by_split = {}
+    for plan in run.plans:
+        split = run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+        by_split.setdefault(split, []).append(run.launch(plan))
+    assert by_split.get(True) and by_split.get(False)
+    reference = by_split[False][0]
+    for rows in by_split[True] + by_split[False][1:]:
+        _assert_rows_equal(reference, rows, "split vs fused over 137 chunks")
 
 
 def _unpadded(reqs, r, d, dtype):
@@ -760,10 +825,13 @@ def test_keyless_row_stores_the_sink():
 
 
 @pytest.mark.L0
-def test_keyless_paged_decode_row_stores_the_sink():
+@pytest.mark.parametrize("d", [128, 256])
+def test_keyless_paged_decode_row_stores_the_sink(d):
     """Paged decode, where every class offers fused and split plans: a keyless row stores O = +0 and the sink logit as
     Stats under every plan, and every plan stores the same bits."""
-    dtype, d, b = torch.bfloat16, 128, 2
+    if d != 128 and d not in DECODE_ONLY_DIMS:
+        pytest.skip(f"head dim {d} has no decode-only placement on this arch")
+    dtype, b = torch.bfloat16, 2
     reqs = _problem(dtype, d)
     sink = torch.tensor([float("-inf"), 0.9375] * (H_Q // 2), device="cuda").view(1, H_Q, 1, 1)
     g, vp = _graph(dtype), {}

@@ -128,9 +128,11 @@ from .kernels.sm107 import mxfp8_contract as _sm107_mxfp8
 from .kernels.sm100.d128_fp8_dual_kv import contract as _small_fp8_dual_kv
 from .kernels.sm100.d128_fp8_swap_ab import contract as _small_fp8_swap_ab
 from .kernels.sm100.small_fp8_contract import in_domain as _sm100_small_fp8_domain
+from .kernels.sm107.small_fp8_contract import in_domain as _sm107_small_fp8_domain
 from .kernels.sm100.d192_f16_multi_q import contract as _d192_half_multi_q
 from .kernels.sm100.d128_f16_single_q import contract as _half_single_q
 from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi_owner
+from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
 from .kernels.sm100.d64_f16_quadrant import contract as _half_quadrant
 
@@ -1362,7 +1364,10 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
             and facts.s_q <= 128 // g
             and _single_q_packs_whole(facts)
         )
-    if capabilities.is_fp8 or capabilities.is_mxfp8 or not _sm107_shared_half.in_domain(facts):
+    if capabilities.is_fp8 and not capabilities.is_mxfp8:
+        # The Rubin FP8 policy row answers for its d64 / d128 per-tensor bodies, which pack the whole group.
+        return not _sm107_small_fp8_domain(facts)
+    if capabilities.is_mxfp8 or not _sm107_shared_half.in_domain(facts):
         return True
     try:
         geometry = select_sm107_half_geometry(facts, replace(knobs or SdpaFwdKnobs(), pack_gqa=True))
@@ -1466,10 +1471,11 @@ def effective_tile_ns(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
         selected == (64, 64)
         and facts.thd
         and not (facts.is_fp8 or facts.is_mxfp8)
-        and (capabilities.sm_lo == 100 or (knobs is not None and (knobs.split_kv or 1) > 1))
+        and (capabilities.sm_lo == 100 or (capabilities.sm_lo != 90 and knobs is not None and (knobs.split_kv or 1) > 1))
     ):
         # Native SM100 D64 THD and the shared split body use N128. The N64
         # small-tile factory serves dense, unpacked inputs on SM100 only.
+        # SM90's three-WG split body keeps the row's N64.
         return frozenset({128})
     if capabilities.sm_lo == 107 and facts.is_fp8 and not facts.is_mxfp8:
         # Explicit per-tensor widths do not inherit the half-precision resident-arm
@@ -2056,7 +2062,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "KV_CHUNK_SPLIT=1 (one absolute KV chunk per CTA) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:
         # The launch checks below must see the split count lower() launches: the graph's absolute chunk count.
-        for owner in (_sm90_bi_owner, _sm100_bi_owner):
+        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):
             if capabilities.implementation == owner.NAME and owner.split_domain(facts):
                 knobs = replace(knobs, split_kv=owner.chunk_count(facts))
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
@@ -2748,7 +2754,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             if facts.batch_invariant
             else "a batch-invariant row serves only graphs that request the BATCH_INVARIANT numerical note"
         )
-    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_bi_owner, _sm100_bi_owner):
+    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):
         if capabilities.implementation == owner.NAME:
             reason = owner.mismatch(facts, knobs)
             if reason is not None:
@@ -3724,6 +3730,20 @@ def _sm100_d256_specs():
         # (d256_f16_swap_ab.contract.cluster_reduce_decline, read by mismatch()).
         cluster_reduces=frozenset({False, True}),
     )
+    # The swap-AB decode placement of the SM100 batch-invariant class: exact D64 / D128 (both on the 128-wide envelope) or
+    # D256 over paged K/V, dense queries, at most eight live rows; _sm100_bi_swap_owner.mismatch holds the rest.
+    bi_shapes = frozenset({(64, 64), (128, 128), (256, 256)})
+    bi_swap = replace(
+        swap_ab,
+        implementation=_sm100_bi_swap_owner.NAME,
+        d_shapes=bi_shapes,
+        paged_d_shapes=bi_shapes,
+        split_d_shapes=bi_shapes,
+        tile_ms=frozenset({16}),
+        cluster_reduces=frozenset({False}),
+        zero_scale=False,  # the class needs a positive scale
+        batch_invariant=True,
+    )
     return (
         EngineSpec(
             _D256_LOOKAHEAD,
@@ -3732,6 +3752,7 @@ def _sm100_d256_specs():
             packed_hn_stats_override=lookahead_host.PACKED_HN_STATS_OVERRIDE,
         ),
         EngineSpec(_D256_SWAP_AB, swap_ab, lower_swap_ab),
+        EngineSpec(_sm100_bi_swap_owner.NAME, bi_swap, partial(_sm100_bi_swap_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs)),
     )
 
 
@@ -4712,6 +4733,7 @@ def _sm107_small_fp8_specs():
         epilogue_gate=False,
         epilogue_gate_d_shapes=None,
         epilogue_gate_dtypes=None,
+        pack_gqa_requires_divisible=False,
     )
     swap = replace(
         base,

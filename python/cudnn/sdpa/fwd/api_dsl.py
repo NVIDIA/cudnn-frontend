@@ -989,16 +989,18 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
 
             if d512_mxfp8_retains_p(make_cfg_d512_mxfp8(params)[0], params.split_kv):
                 filename, tag = _SM100_MXFP8_D512_RETAINED_P_KERNEL_FILE, f"{tag}_retained_p"
-    elif getattr(params, "batch_invariant", 0):
-        # The batch-invariant class runs the single-Q body in every layout, THD included.
+    elif getattr(params, "batch_invariant", 0) and not getattr(params, "decode_q_tile", 0):
+        # The batch-invariant class runs the single-Q body in every layout, THD included; its decode placement
+        # (decode_q_tile) rides the swap-AB route below.
         filename = _SM100_DECODE_KERNEL_FILE
         tag = f"sdpa_fwd_sm100_{tag}_bi"
     elif flavor == (192, 128) and params.cta_mma == 1 and params.thd_varlen and not params.paged_kv:
         params = replace(params, single_q_head_dim=192)
         filename = _SM100_DECODE_KERNEL_FILE
         tag = f"sdpa_fwd_sm100_{tag}_single_q"
-    elif flavor == (128, 128) and getattr(params, "decode_q_tile", 0):
-        # Native D128 geometry and live-column softmax in the swap-AB body.
+    elif (flavor == (128, 128) or getattr(params, "batch_invariant", 0)) and getattr(params, "decode_q_tile", 0):
+        # Native D128 geometry and live-column softmax in the swap-AB body (the batch-invariant class's D64 decode rides
+        # the same 128-wide envelope).
         filename = _SM100_DECODE_KERNEL_FILES[(256, 256)]
         tag = f"sdpa_fwd_sm100_decode_{tag}"
     elif getattr(params, "decode_tile", False) or (flavor == _SM100_DECODE_FLAVOR and params.cta_mma == 1 and (not params.thd_varlen or params.split_kv > 1)):
@@ -2685,7 +2687,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
             selected = getattr(self, "_selected_kernel", None)
             self._not_implemented_error_if(
-                selected is None or selected.implementation != _sm100_bi.NAME, "SM100 batch-invariant SDPA runs the single-Q class body"
+                selected is None or not (selected.implementation == _sm100_bi.NAME or getattr(selected, "bi", False)),
+                "SM100 batch-invariant SDPA runs the class's single-Q or swap-AB placement",
             )
             self._not_implemented_error_if(self.thd and self.split_kv > 1, "SM100 batch-invariant THD queries run the fused fold")
             self._not_implemented_error_if(
