@@ -87,8 +87,13 @@ def test_grouped_kv_cp_backward_summary():
     torch.cuda.set_device(device)
     own_group = not dist.is_initialized()
     if own_group:
-        init = {} if "RANK" in os.environ else dict(store=dist.HashStore(), rank=0, world_size=1)
-        dist.init_process_group("nccl", device_id=device, **init)
+        if "RANK" in os.environ:
+            store, rank, size = next(dist.rendezvous("env://"))
+            # Other distributed tests can reuse torchrun's store in the same process.
+            store = dist.PrefixStore("test_grouped_kv_cp_backward_summary", store)
+        else:
+            store, rank, size = dist.HashStore(), 0, 1
+        dist.init_process_group("nccl", store=store, rank=rank, world_size=size, device_id=device)
     try:
         size, rank = dist.get_world_size(), dist.get_rank()
         case = make_case(
