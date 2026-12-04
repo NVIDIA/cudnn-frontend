@@ -33,7 +33,7 @@ THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if T
 DECODE_PLAN_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
-# D256 folds 2048-key chunks: its requests cross them (and the merged-O scratch's merges).
+# D256 requests cross many chunks, and so the merged-O scratch's merges.
 LENGTHS_D256 = (4500, 2100, 64, 1)
 
 
