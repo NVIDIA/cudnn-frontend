@@ -15,9 +15,8 @@ Implementations:
 
 With ``--residual`` every implementation computes ``residual = x + residual; x = rmsnorm(residual)``
 in place, as ``flashinfer.norm.fused_add_rmsnorm`` does: the cuDNN graphs add ``x`` and ``residual``
-and bind the sum to the residual's buffer and Y to ``x``'s, ``flashinfer`` is ``fused_add_rmsnorm``
-with ``enable_pdl=False``, and ``cudnn_bi_unfused`` is ``torch.add`` followed by the batch-invariant
-RMSNorm of the sum.
+and bind the sum to the residual's buffer and Y to ``x``'s, and ``flashinfer`` is ``fused_add_rmsnorm``
+with ``enable_pdl=False``.
 
 All implementations of one hidden size share the weight and the rows; each row count takes the
 leading rows. Every call is captured ``--calls`` times into one CUDA graph, which is replayed
@@ -40,18 +39,18 @@ import cudnn
 _TORCH = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
 
-def _graph(x, w, out, eps, note):
+def _graph(x, w, out, eps, batch_invariant):
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     xt = graph.tensor_like(x)
     wt = graph.tensor_like(w.view(1, -1))
     et = graph.tensor_like(torch.full((1, 1), eps, dtype=torch.float32), name="epsilon")
     y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=xt, scale=wt, bias=None, epsilon=et)
     y.set_output(True).set_data_type(out.dtype)
-    if note:
+    if batch_invariant:
         graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     graph.build([cudnn.heur_mode.A])
     engine = graph.selected_engine.name if graph.selected_engine is not None else "backend"
-    if note and engine != "batch_invariant_rmsnorm":
+    if batch_invariant and engine != "batch_invariant_rmsnorm":
         raise RuntimeError(f"BATCH_INVARIANT selected {engine!r}")
     workspace = torch.empty(graph.get_workspace_size(), device=x.device, dtype=torch.uint8)
     bindings = {xt: x, wt: w.view(1, -1), et: torch.full((1, 1), eps, dtype=torch.float32), y: out}
@@ -64,7 +63,7 @@ def _flashinfer(x, w, out, eps):
     return "flashinfer", partial(flashinfer.norm.rmsnorm, x, w, eps, out=out, enable_pdl=False)
 
 
-def _add_graph(x, residual, w, eps, note):
+def _add_graph(x, residual, w, eps, batch_invariant):
     """``residual = x + residual; x = rmsnorm(residual)`` in place, as one graph."""
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     xt, rt = graph.tensor_like(x), graph.tensor_like(residual)
@@ -74,11 +73,11 @@ def _add_graph(x, residual, w, eps, note):
     total.set_output(True).set_data_type(x.dtype)
     y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=total, scale=wt, bias=None, epsilon=et)
     y.set_output(True).set_data_type(x.dtype)
-    if note:
+    if batch_invariant:
         graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     graph.build([cudnn.heur_mode.A])
     engine = graph.selected_engine.name if graph.selected_engine is not None else "backend"
-    if note and engine != "batch_invariant_rmsnorm":
+    if batch_invariant and engine != "batch_invariant_rmsnorm":
         raise RuntimeError(f"BATCH_INVARIANT selected {engine!r}")
     workspace = torch.empty(graph.get_workspace_size(), device=x.device, dtype=torch.uint8)
     bindings = {xt: x, rt: residual, wt: w.view(1, -1), et: torch.full((1, 1), eps, dtype=torch.float32), total: residual, y: x}
@@ -89,16 +88,6 @@ def _flashinfer_add(x, residual, w, eps):
     import flashinfer
 
     return "flashinfer", partial(flashinfer.norm.fused_add_rmsnorm, x, residual, w, eps, enable_pdl=False)
-
-
-def _unfused_add(x, residual, w, eps):
-    engine, norm = _graph(residual, w, x, eps, note=True)
-
-    def call():
-        torch.add(x, residual, out=residual)
-        norm()
-
-    return f"torch.add+{engine}", call
 
 
 def _capture(call, calls):
@@ -126,7 +115,7 @@ def _check_rows(x, w, out, eps):
     """Run a sample of rows as a batch of their own and compare the bytes with the full batch's."""
     rows = torch.linspace(0, x.shape[0] - 1, min(x.shape[0], 16)).long().unique().to(x.device)
     alone, alone_out = x[rows].contiguous(), torch.empty((len(rows), x.shape[1]), dtype=out.dtype, device=out.device)
-    _graph(alone, w, alone_out, eps, note=True)[1]()
+    _graph(alone, w, alone_out, eps, batch_invariant=True)[1]()
     torch.cuda.synchronize()
     if not torch.equal(alone_out.view(torch.uint8), out[rows].contiguous().view(torch.uint8)):
         raise RuntimeError("cudnn_bi is not batch invariant: rows run as their own batch differ from the full batch")
@@ -138,7 +127,7 @@ def _check_add_rows(x, residual, w, eps):
     full = (x.clone(), residual.clone())
     alone = (x[rows].contiguous(), residual[rows].contiguous())
     for pair in (full, alone):
-        _add_graph(*pair, w, eps, note=True)[1]()
+        _add_graph(*pair, w, eps, batch_invariant=True)[1]()
     torch.cuda.synchronize()
     for got, ref in zip(alone, full):
         if not torch.equal(got.view(torch.uint8), ref[rows].contiguous().view(torch.uint8)):
@@ -152,7 +141,7 @@ def main():
     parser.add_argument("--dtype", choices=sorted(_TORCH), default="bf16")
     parser.add_argument("--eps", type=float, default=1e-6)
     parser.add_argument("--residual", action="store_true", help="add a residual into the input first, in place")
-    parser.add_argument("--impls", nargs="+", choices=["cudnn_bi", "cudnn_bi_unfused", "cudnn_frost", "flashinfer"])
+    parser.add_argument("--impls", nargs="+", choices=["cudnn_bi", "cudnn_frost", "flashinfer"])
     parser.add_argument("--calls", type=int, default=20, help="calls per captured graph")
     parser.add_argument("--replays", type=int, default=20, help="graph replays per round")
     parser.add_argument("--rounds", type=int, default=7)
@@ -161,21 +150,18 @@ def main():
 
     if args.residual:
         makers = {
-            "cudnn_bi": lambda *a: _add_graph(*a, note=True),
-            "cudnn_bi_unfused": _unfused_add,
-            "cudnn_frost": lambda *a: _add_graph(*a, note=False),
+            "cudnn_bi": lambda *a: _add_graph(*a, batch_invariant=True),
+            "cudnn_frost": lambda *a: _add_graph(*a, batch_invariant=False),
             "flashinfer": _flashinfer_add,
         }
     else:
         makers = {
-            "cudnn_bi": lambda *a: _graph(*a, note=True),
-            "cudnn_frost": lambda *a: _graph(*a, note=False),
+            "cudnn_bi": lambda *a: _graph(*a, batch_invariant=True),
+            "cudnn_frost": lambda *a: _graph(*a, batch_invariant=False),
             "flashinfer": _flashinfer,
         }
     if args.impls is None:
         args.impls = list(makers)
-    elif not set(args.impls) <= set(makers):
-        parser.error(f"--impls {sorted(set(args.impls) - set(makers))} need --residual")
     order = list(dict.fromkeys(args.impls))
     if order[0] != "cudnn_bi":
         order = ["cudnn_bi"] + [name for name in order if name != "cudnn_bi"]
