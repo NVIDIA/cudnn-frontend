@@ -192,6 +192,33 @@ def _nhwc_stride(dim):
     return stride
 
 
+def _stride_order_like(reference_stride, dim):
+    """Packed strides for ``dim`` with the axes ordered as ``reference_stride`` orders them; axes beyond the reference
+    come last. Mirrors the C++ ``generate_stride_order_preserving_format`` followed by ``generate_stride``."""
+    rank = {axis: r for r, axis in enumerate(sorted(range(len(reference_stride)), key=lambda i: reference_stride[i]))}
+    stride = [0] * len(dim)
+    product = 1
+    for axis in sorted(range(len(dim)), key=lambda i: rank.get(i, i)):
+        stride[axis] = product
+        product *= dim[axis]
+    return stride
+
+
+def _infer_rmsnorm_strides(node):
+    """Mirror ``RMSNormNode::infer_properties_node`` for strides the caller did not set: Y takes X's strides and the
+    saved inverse RMS keeps X's stride order. A lowered graph gets the same from the backend; a graph its family
+    validates natively is never lowered, so its IR must carry them itself."""
+    x = node.inputs.get("input")
+    if x is None or not x.stride:
+        return
+    y = node.outputs.get("Y")
+    if y is not None and not y.stride_assigned and len(y.dim) == len(x.stride):
+        y.stride = list(x.stride)
+    inv = node.outputs.get("inv_var")
+    if inv is not None and inv.dim and not inv.stride_assigned:
+        inv.stride = _stride_order_like(x.stride, inv.dim)
+
+
 def _python_plan_deserialize_args(args: tuple, kwargs: Dict[str, Any]):
     """``(handle, data, enforce_precompiled)`` when a deserialize call carries a python-engine
     plan blob, else None. Mirrors the two classic overloads: ``(data)`` and
@@ -361,6 +388,7 @@ class pygraph:
         self._slot_of_uid = None  # uid -> slot of that order, built with the layout
         self._ordered_binding_schema = None  # native, bounded metadata cache; never retains caller buffers
         self._ordered_binding_uids = None
+        self._unrecorded_scalar_uids = frozenset()  # built with the schema
         self._selected_engine_cache = None  # (plan config, engine); see selected_engine
 
     # =========================================================================
@@ -1025,8 +1053,9 @@ class pygraph:
                 if spec_entry:
                     _, spec = spec_entry
                     infer = spec.get("infer", {})
-                    # builder-time dims of a "reinfer" port are provisional: they depend on a sibling the caller may set later
-                    reinfer = spec.get("reinfer", ())
+                    # builder-time dims of a "reinfer" port are provisional: they depend on a sibling the caller may set later;
+                    # a frozen graph keeps the layout its lowering or plan was built for
+                    reinfer = () if self._frozen else spec.get("reinfer", ())
                     for oport, out_t in node.outputs.items():
                         if out_t is not None and (not out_t.dim or (oport in reinfer and not out_t.dim_assigned)):
                             try:
@@ -1038,6 +1067,8 @@ class pygraph:
                                 out_t.dim = list(d)
                                 if not (reinferred and out_t.stride_assigned):  # a re-inferred port keeps the caller's stride
                                     out_t.stride = _row_major_stride(out_t.dim)
+                if node.node_type == NodeType.RMSNORM and not self._frozen:
+                    _infer_rmsnorm_strides(node)
                 node.validate()
         except ValueError:
             # Inference can reject shapes before the family validator runs
@@ -1689,6 +1720,12 @@ class pygraph:
             self._candidates = None
             self._facts.clear()
             self._backend_entries = None
+            # validate() lowered the graph for the backend before the note was requested. If its family now validates
+            # it natively, drop that lowering so that build_operation_graph() does not finalize it on the backend.
+            if self._lowered_graph is not None and not self._cpp_bog_done and not self._planning_done:
+                validator = self._python_native_validator()
+                if validator is not None and validator(self):
+                    self._reset_lowered_state()
             if self._planning_done:
                 from .engines.heuristics import rank
 
@@ -2113,11 +2150,27 @@ class pygraph:
             self._plan_index, self._is_built = selected_index, True
             return
         if self._backend_declined is not None and not failures:
+            # Under the BATCH_INVARIANT note the backend is guarded off and the engines that serve the note declined at
+            # planning, so their reasons are the answer.
+            declines = self._batch_invariant_declines()
+            if declines:
+                raise cudnn_graph_not_supported(f"{self._backend_declined}, and they declined: {declines}")
             raise _detached_exception(self._backend_declined)  # nothing else ran: the backend's failure IS the answer
         # The recorded backend decline too: a list with no backend entry (the backend declined, or a family guard kept
         # it out) whose python plans all failed to build would otherwise read as if the backend had never been asked.
         why = f"\n  the backend declined: {self._backend_declined}" if self._backend_declined is not None else ""
         raise cudnn_graph_not_supported("no plan in the list could be built:\n  " + "\n  ".join(failures or ["the plan list is empty"]) + why)
+
+    def _batch_invariant_declines(self) -> str:
+        """Why the engines that serve the BATCH_INVARIANT note decline this graph, when the note is requested."""
+        if not self._requires_batch_invariant:
+            return ""
+        from .engines.heuristics import decline_reasons
+
+        engines = [e for e in self._candidate_engines() if cudnn.numerical_note.BATCH_INVARIANT in e.numerical_notes]
+        with self._planning_scope():  # the engines check the device in scope, as they did at planning
+            declined, _ = decline_reasons(engines, self)
+        return "; ".join(msg if msg.startswith(name) else f"{name}: {msg}" for name, msg in declined.items())
 
     def _build_plan_at(self, index: int, *args, ctx: Any = None, **kwargs) -> None:
         """Build one entry — the single place the two sides diverge.
@@ -2610,6 +2663,8 @@ class pygraph:
             schema = self._prepare_ordered_binding_schema()
             if schema is None:
                 raise ValueError("The graph has no operand layout for ordered execution")
+            if self._unrecorded_scalar_uids:
+                self._reject_unrecorded_scalar_keys(tensor_uids)
             result = self._lowered_graph._execute_ordered(
                 schema,
                 tensor_dict,
@@ -2708,6 +2763,8 @@ class pygraph:
             if order is not None:
                 self._ordered_binding_uids = tuple(order)
                 defaults = self._lowered_graph._get_variant_pack_scalar_defaults() if self._lowered_graph is not None else {}
+                # A plan loaded without runtime_scalar_uids cannot tell which scalar a caller key binds; reject those keys.
+                self._unrecorded_scalar_uids = frozenset(self._lowered_graph._get_unrecorded_scalar_uids() if self._lowered_graph is not None else ())
                 self._ordered_binding_schema = _pybind_module._OrderedBindingSchema(
                     order, self._declared_layout(order), self._lowered_graph is not None, defaults
                 )
@@ -2762,8 +2819,18 @@ class pygraph:
         schema = self._prepare_ordered_binding_schema()
         if schema is None:
             raise ValueError("The graph has no operand layout for ordered execution")
+        if self._unrecorded_scalar_uids:
+            self._reject_unrecorded_scalar_keys(tensor_uids)
         result = schema.read(buffers, tensor_uids, self._data_bindings, workspace, override_uids, override_shapes, override_strides)
         return self._finish_ordered(schema, result, workspace, override_uids)
+
+    def _reject_unrecorded_scalar_keys(self, uids):
+        bound = self._unrecorded_scalar_uids.intersection(uids)
+        if bound:
+            raise ValueError(
+                f"scalar uid {min(bound)} is bound, but this plan was serialized without runtime_scalar_uids and cannot tell a runtime scalar "
+                "from a graph-owned one; rebuild and re-serialize the graph to override it"
+            )
 
     def _finish_ordered(self, schema, result, workspace, override_uids):
         native, unread, extent, described = result
@@ -2800,6 +2867,8 @@ class pygraph:
         # is the slots whose producer publishes no exchange vtable; those are
         # described here without taking the rest down with them.
         unread = self._prepare_ordered_binding_schema().read_mapping(native, uid_to_data)
+        if self._unrecorded_scalar_uids:
+            self._reject_unrecorded_scalar_keys(uid_to_data)
         # The backend's layout is exactly the slots it REQUIRES, so a hole is the
         # caller's mistake. A python-only graph's layout is every wired port,
         # including optional ones, where a hole means "not requested".
@@ -3090,6 +3159,7 @@ class pygraph:
         self._slot_of_uid = None
         self._ordered_binding_schema = None
         self._ordered_binding_uids = None
+        self._unrecorded_scalar_uids = frozenset()
 
     def _lower_to_cpp(self) -> Any:
         """Lower Python graph to C++ (the internal ``_pybind_module.backend_graph``)."""
@@ -3716,6 +3786,7 @@ _STRUCTURED_OPS = {
         outputs=("Y", "inv_var"),
         maybe={"inv_var": _training_phase},
         infer={"Y": _like("input"), "inv_var": _rmsnorm_stats},
+        reinfer=("Y", "inv_var"),
     ),
     "rmsnorm_backward": dict(
         node_type=NodeType.RMSNORM_BWD,

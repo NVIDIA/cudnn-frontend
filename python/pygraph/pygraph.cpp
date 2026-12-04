@@ -839,6 +839,11 @@ PyGraph::get_variant_pack_scalar_defaults() {
     return result;
 }
 
+std::vector<int64_t>
+PyGraph::get_unrecorded_scalar_uids() const {
+    return graph->get_unrecorded_scalar_uids();
+}
+
 void
 PyGraph::prepare_variant_pack_template() {
     auto status = graph->prepare_variant_pack_template();
@@ -1589,6 +1594,7 @@ init_pygraph_submodule(py::module_& m) {
         .def("_prepare_variant_pack_template", &PyGraph::prepare_variant_pack_template)
         .def("_get_variant_pack_uids_sorted", &PyGraph::get_variant_pack_uids_sorted)
         .def("_get_variant_pack_scalar_defaults", &PyGraph::get_variant_pack_scalar_defaults)
+        .def("_get_unrecorded_scalar_uids", &PyGraph::get_unrecorded_scalar_uids)
         .def("_execute_with_raw_ptrs",
              &PyGraph::execute_with_raw_ptrs,
              py::arg("user_ptrs_array"),

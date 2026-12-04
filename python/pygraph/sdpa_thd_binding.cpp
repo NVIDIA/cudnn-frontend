@@ -105,6 +105,8 @@ enum Role : size_t {
     DescaleV,
     ScaleO,
     AmaxO,
+    DescaleS,
+    ScaleS,
     SfQ,
     SfK,
     SfV,
@@ -127,6 +129,8 @@ constexpr std::array<const char *, NumRoles> names = {"q",
                                                       "descale_v",
                                                       "scale_o",
                                                       "amax_o",
+                                                      "descale_s",
+                                                      "scale_s",
                                                       "sf_q",
                                                       "sf_k",
                                                       "sf_v"};
@@ -292,9 +296,12 @@ class SdpaThdBinder {
                 cga_tile_m_ == 128 && split_dv == 128 && (split_dq == 128 || (!paged_ && split_dq == 192));
             const bool d256_split = cga_tile_m_ == 256 && split_dq == 256 && split_dv == 256;
             const bool d576_split = cga_tile_m_ == 128 && split_dq == 576 && split_dv == 512;
-            if ((has_sink_ && !(d576_split || (paged_ && d128_split && split_dq == 128))) || splits_ <= 1 ||
-                split_capacity_ <= 0 || split_capacity_ > INT32_MAX || off_partial_o_ < 0 || off_partial_lse_ < 0 ||
-                off_partial_o_ % 16 || off_partial_lse_ % 16 || !(d64_split || d128_split || d256_split || d576_split))
+            // SM90 three-WG paged split: 64-row tiles, any admitted head pair through D512; the combine folds sinks.
+            const bool sm90_split = cga_tile_m_ == 64 && paged_ && split_dq <= 512 && split_dv <= 512;
+            if ((has_sink_ && !(d576_split || sm90_split || (paged_ && d128_split && split_dq == 128))) ||
+                splits_ <= 1 || split_capacity_ <= 0 || split_capacity_ > INT32_MAX || off_partial_o_ < 0 ||
+                off_partial_lse_ < 0 || off_partial_o_ % 16 || off_partial_lse_ % 16 ||
+                !(d64_split || d128_split || d256_split || d576_split || sm90_split))
                 invalid("invalid prepared packed split geometry");
             const int64_t partial_rows = multiply(multiply(splits_, split_capacity_), qh_);
             if (off_partial_o_ < add(off_o_desc_, multiply(add(b_, 3), 128)) ||
@@ -361,11 +368,14 @@ class SdpaThdBinder {
                                     integer(spec, "d_v") == 256 && splits_ > 1;
             const bool d576_split = !quantized_ && cga_tile_m_ == 128 && integer(spec, "d_qk") == 576 &&
                                     integer(spec, "d_v") == 512 && splits_ > 1;
+            const bool sm90_split = !quantized_ && paged_ && cga_tile_m_ == 64 && splits_ > 1;
             if ((quantized_ && !nonpaged_fp8_origin_caps && mx_scales_ && paged_) ||
-                (splits_ != 1 && !d64_split && !d128_split && !d192_split && !d256_split && !d576_split) || has_gate_)
+                (splits_ != 1 && !d64_split && !d128_split && !d192_split && !d256_split && !d576_split &&
+                 !sm90_split) ||
+                has_gate_)
                 invalid(
                     "physical THD origins require ungated half unsplit/D64/D128 split/nonpaged D192 split/D256 "
-                    "split/native D576 "
+                    "split/native D576 split/SM90 paged "
                     "split or unsplit "
                     "per-tensor FP8/nonpaged MXFP8 map or FP8/MXFP8 per-port-capacity pointer-origin plans");
             auto specs = py::cast<py::tuple>(spec.attr("origin_specs"));
@@ -431,7 +441,7 @@ class SdpaThdBinder {
             if (has_v_table_strides_) table_v_strides_index_ = static_cast<size_t>(found - order.begin());
         }
         if (quantized_) {
-            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= AmaxO; ++role) {
+            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= last_scalar_role(); ++role) {
                 const auto name  = std::string(names[role]) + "_ptr";
                 const auto found = std::find(order.begin(), order.end(), name);
                 if (found == order.end()) invalid("native THD FP8 host has no argument " + name);
@@ -793,12 +803,17 @@ class SdpaThdBinder {
     }
 
    private:
+    // Per-tensor FP8 also binds Scale_S / Descale_S (the kernels scale O by their product).
+    size_t
+    last_scalar_role() const {
+        return mx_scales_ ? AmaxO : ScaleS;
+    }
     void
     bind_quantized_scalars(const std::vector<NativeOperandView> &facts, BoundLaunch &bound, int64_t workspace) const {
         if (!workspace || workspace % 16) invalid("prepared FP8 requires an aligned caller workspace");
         const auto scratch = add(workspace, quant_offset_), identity = add(scratch, 4), end = add(identity, 4);
-        std::array<int64_t, 5> pointers{};
-        for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= AmaxO; ++role) {
+        std::array<int64_t, 7> pointers{};
+        for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= last_scalar_role(); ++role) {
             const auto &f = facts[role];
             int64_t ptr;
             if (!f.filled) {
@@ -851,7 +866,7 @@ class SdpaThdBinder {
         if (!bound.frame.is_none()) {
             py::list frame(bound.frame);
             if (mx_scales_) mx_scales_->bind(facts, SfQ, &frame, true, false, b_, 0, 0, 0);
-            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= AmaxO; ++role)
+            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= last_scalar_role(); ++role)
                 frame[quant_indices_[role - DescaleQ]] = py::int_(pointers[role - DescaleQ]);
             bound.frame = py::tuple(frame);
         }
@@ -1055,7 +1070,7 @@ class SdpaThdBinder {
     bool has_gate_ = false;
     int gate_code_ = kDLBfloat;
     std::array<int64_t, 6> gate_decl_{};
-    std::array<size_t, 5> quant_indices_;
+    std::array<size_t, 7> quant_indices_;
     bool has_v_table_strides_     = false;
     size_t table_v_strides_index_ = 0;
     std::unique_ptr<SdpaMxScaleBinding> mx_scales_;
@@ -1103,6 +1118,7 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_native_d576_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_fp8_physical_origins", [](py::object) { return true; })
+        .def_prop_ro_static("supports_fp8_s_scales", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_split_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_d128_split_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_d192_split_physical_origins", [](py::object) { return true; })
@@ -1110,6 +1126,7 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_initial_wave_geometry", [](py::object) { return true; })
         .def_prop_ro_static("supports_stats_stride_override", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_packed_split", [](py::object) { return true; })
+        .def_prop_ro_static("supports_sm90_paged_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_split_sink", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_d64_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_d64_split_physical_origins", [](py::object) { return true; })

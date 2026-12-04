@@ -42,8 +42,10 @@ def test_d64_three_wg_decode_boundaries():
 
 @pytest.mark.parametrize("sq", [1, 16, 65, 129])
 @pytest.mark.parametrize("causal", [False, True])
-def test_native_candidates_keep_public_records_and_placement(sq, causal):
-    f = facts(s_q=sq, causal=causal)
+@pytest.mark.parametrize("cache", [{}, dict(b=1, h_q=8, s_kv=32768, device_sm_count=132)], ids=["short", "long"])
+def test_native_candidates_keep_public_records_and_placement(sq, causal, cache):
+    # The long cache is where the split model asks for a split the one-WG body cannot run.
+    f = facts(s_q=sq, causal=causal, **cache)
     plans = heuristics.recommend("A", f, OFFERED)
     old = engines.sm100_legacy_policy_spec(native.LEGACY_ROW)
     expected = [k for k in heuristics._knob_sets(old, f) if engines.mismatch(old.capabilities, f, k) is None]

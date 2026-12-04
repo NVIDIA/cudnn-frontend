@@ -173,7 +173,7 @@ def _build_frost_kernel(
 ):
     import cutlass
 
-    from cudnn.conv.frost.templates.sm100_block_scale_conv import compile
+    from cudnn.conv.frost.templates.sm100_block_scale_conv_fprop import compile
 
     return compile(
         ncdhw=(shape.n, shape.c, shape.d, shape.h, shape.w),
@@ -357,7 +357,7 @@ def main() -> int:
     if args._nsys_worker:
         return _worker(args, shape, spatial, nbuf)
 
-    from cudnn.conv.frost.templates.sm100_block_scale_conv import (
+    from cudnn.conv.frost.templates.sm100_block_scale_conv_fprop import (
         _block_scale_config_violation,
         _block_scale_k_bytes,
         _is_block_scale_selection_candidate,

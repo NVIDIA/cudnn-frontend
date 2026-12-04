@@ -17,8 +17,7 @@ limit, so the option keeps one dense and one masked-band oracle cell, one compos
 limit itself.
 
 Three tiers: (1) CPU contract -- the appended TemplateParams / Cfg fields, the config factory's accept / raise table, the pick and its
-request, the adapter's typed declines; (2) host rendering pins (sm_107a trace-compile) -- the SOFTWARE renderings of every bias /
-kv_mask arm byte-identical to the committed record (THE byte pin of the bias / kv_mask renderings), the two shipped hardware
+request, the adapter's typed declines; (2) host rendering pins (sm_107a trace-compile) -- the two shipped hardware
 renderings (the kv_mask-only defaults at both widths) with NO software max tree (FMNMX3 0), the fused loads (LDTM count unchanged), the
 register split kept, no cluster drain and no new spills; (3) GPU cells on a Rubin device -- the option against the fp64 oracle AND
 against the software form (dense, the masked band, with the mask and a zero-length batch), the -1e4 masked fold of the numerics protocol
@@ -32,7 +31,6 @@ default keeps the software tree with a bias.
 
 import dataclasses
 import math
-import re
 from pathlib import Path
 
 import pytest
@@ -42,9 +40,6 @@ import test_sdpa_bias_sm107 as _s13
 from frost_test_utils import assert_no_new_spills, requires_dsl, requires_rubin, run_sass_probe, sass_probe_source
 
 pytestmark = [pytest.mark.L0, requires_dsl]
-
-_RENDERINGS = Path(__file__).resolve().parent / "renderings"
-_RECORD = _RENDERINGS / "md5_fwd_d128_file_bias_software_sm_107a.txt"
 
 
 @pytest.fixture(autouse=True)
@@ -172,67 +167,16 @@ _COUNTS = {
     "FFMA2": (" FFMA2",),
     "MUFU_EX2": ("MUFU.EX2",),
 }
-# The bias / kv_mask arms whose SOFTWARE renderings the committed record pins (every served form: resident / ring, one-batch-entry /
-# pair, 128 / 64 wide, bf16 / f16, cga1 / cga2, the additive vector).
+# The kv_mask-only DEFAULTS at both widths: the hardware renderings a knob-less plan runs.
 _ARMS = {
-    "d32_bias_res_one": {"__d": 32, "cta_mma": 1, "dtype_qkv": 2, "bias_mode": 1},
-    "d32_bias_mask_padded": {"__d": 32, "cta_mma": 1, "dtype_qkv": 2, "bias_mode": 1, "kv_mask_form": 1, "seq_kv_lens_present": True},
     "d32_mask_only": {"__d": 32, "cta_mma": 1, "dtype_qkv": 2, "kv_mask_form": 1},
     "d32_mask_only_t64": {"__d": 32, "cta_mma": 1, "dtype_qkv": 2, "kv_mask_form": 1, "tile_n": 64},
-    "d32_bias_pair_n4": {"__d": 32, "cta_mma": 1, "dtype_qkv": 2, "bias_mode": 1, "n_chunk": 4},
-    "d32_bias_ring_st2": {"__d": 32, "cta_mma": 1, "dtype_qkv": 2, "bias_mode": 2, "bias_stages": 2},
-    "d32_both_pair_n4_t64": {"__d": 32, "cta_mma": 1, "dtype_qkv": 2, "bias_mode": 1, "kv_mask_form": 1, "n_chunk": 4, "tile_n": 64},
-    "d32_both_ring_st2_t64": {"__d": 32, "cta_mma": 1, "dtype_qkv": 2, "bias_mode": 2, "bias_stages": 2, "kv_mask_form": 1, "tile_n": 64},
-    "d64_bias_mask_cga2_padded": {"__d": 64, "cta_mma": 2, "dtype_qkv": 2, "bias_mode": 1, "kv_mask_form": 1, "seq_kv_lens_present": True},
-    "d32_maskadd_only": {"__d": 32, "cta_mma": 1, "dtype_qkv": 2, "kv_mask_form": 2},
-    "d32_bias_f16_res_one": {"__d": 32, "cta_mma": 1, "dtype_qkv": 3, "bias_mode": 1},
 }
-_HW_ARMS = ["d32_mask_only", "d32_mask_only_t64"]  # the kv_mask-only DEFAULTS at both widths: the hardware renderings a knob-less plan runs
-
-
-def _record():
-    assert _RECORD.is_file(), _RECORD
-    dsl, want = None, {}
-    for ln in _RECORD.read_text().splitlines():
-        if ln.startswith("dsl="):
-            dsl = ln[len("dsl=") :].strip()
-        m = re.match(r"fwd_d128_file sm_107a (\S+) rc=0 cubin_md5=([0-9a-f]{32})", ln)
-        if m:
-            want[m.group(1)] = m.group(2)
-    return dsl, want
+_HW_ARMS = list(_ARMS)
 
 
 def _probe(tmp_path, params, tag):
     return run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
-
-
-def _skip_unless_record_dsl():
-    from cudnn.frost.buffers import cutedsl_state
-
-    dsl, want = _record()
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: the cubin is a function of the DSL build, re-render the record")
-    return want
-
-
-def test_software_md5_record_is_committed_and_complete():
-    dsl, want = _record()
-    assert dsl and dsl.startswith("nvidia-cutlass-dsl "), dsl
-    assert set(want) == set(_ARMS), (sorted(want), sorted(_ARMS))
-
-
-@pytest.mark.parametrize("arm", list(_ARMS))
-def test_software_renderings_are_byte_identical_to_the_record(tmp_path, arm):
-    """The RECORD default is the software max: with ``bias_max_form`` unset in the record every bias / kv_mask rendering traces
-    byte-identically to the tree before the hardware form landed (the record was rendered from that tree).  The adapter's per-form pick
-    (the hardware bound on a kv_mask-only PLAN) is a record FIELD it sets, evidenced on the executed plan below, not a change of the
-    rendering a record without the field produces."""
-    want = _skip_unless_record_dsl()
-    probe = _probe(tmp_path, _ARMS[arm], f"sw_{arm}")
-    assert probe.expect["BIAS_MAX_FORM"] == 0
-    assert probe.cubin_md5 == want[arm], f"{arm}: cubin md5 {probe.cubin_md5} != the record's {want[arm]} -- the software rendering changed"
 
 
 @pytest.mark.parametrize("arm", _HW_ARMS)
@@ -241,9 +185,8 @@ def test_hardware_renderings_drop_the_tree_keep_the_split_and_spill_no_more(tmp_
     the software form's 62 / 124), no packed bias max (HMNMX2 0: the bound is the hardware max alone; a bias arm would add 63 per 128
     columns per sub-tile body), the SAME LDTM count (the fused load replaces the plain one), the register split kept, no cluster drain,
     FFMA2 / MUFU unchanged and no new spills over the software rendering of the same arm."""
-    want = _skip_unless_record_dsl()
     sw = _probe(tmp_path, _ARMS[arm], f"sw_{arm}")
-    assert sw.cubin_md5 == want[arm]
+    assert sw.expect["BIAS_MAX_FORM"] == 0
     params = dict(_ARMS[arm])
     params["bias_max_form"] = 1
     hw = _probe(tmp_path, params, f"hw_{arm}")

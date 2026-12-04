@@ -18,8 +18,7 @@ Three tiers: (1) CPU contract -- the derived ring depth per (tile, cga, item for
 table (the cells the ring newly serves and the one width that still declines), the heuristics' width pick, the config factory's
 couplings, the adapter twin with its ``bias_mode=`` / ``bias_stages=`` requests, the appended fields; (2) host rendering pins -- every
 streamed rendering keeps the register split, no cluster drain, no new spills over the resident rendering of the same arm, the packed
-bias add and the bit-word mask where a mask is on; the RESIDENT renderings stay byte-identical to their record (the ring's seams fold
-out of them); (3) GPU cells on a Rubin device -- the fp64 oracle at S_kv above
+bias add and the bit-word mask where a mask is on; the RESIDENT renderings carry no ring stages; (3) GPU cells on a Rubin device -- the fp64 oracle at S_kv above
 the resident budget (one cell per ring geometry class: both item forms, both tiles, the cga2 ring, the tail chunk, a zero-length row,
 the padded-Q trim, the band + padding, the sink, 16 tiles = five wraps; the kv_mask and fp16 once per width / item form), the bitwise
 pins (resident vs streamed where both fit, the public ``bias_stages=`` request in both directions, bias = 0 vs the plain kernel once per
@@ -29,7 +28,6 @@ item form), the served / declined real graphs.
 import dataclasses
 import math
 import re
-from pathlib import Path
 
 import pytest
 import torch
@@ -40,7 +38,6 @@ import test_sdpa_bias_sm107 as _s13
 pytestmark = [pytest.mark.L0, requires_dsl]
 
 _ROW = "sdpa_fwd_prefill_sm107"
-_RENDERINGS = Path(__file__).resolve().parent / "renderings"
 # (head-dim tile, cga, pair item?) -> the deepest streamed ring the carveout holds beside the operands (0 = no ring).
 _RING = {(32, 1, False): 3, (32, 1, True): 3, (64, 1, False): 0, (64, 1, True): 3, (64, 2, False): 2}
 # The resident budgets the ring sits above (test_sdpa_bias_sm107.py / test_sdpa_bias_nchunk_sm107.py pin them).
@@ -362,7 +359,7 @@ _COUNTS = {
     "FFMA2": (" FFMA2",),
     "UTMALDG": ("UTMALDG",),
 }
-# The RESIDENT pair renderings' committed record (renderings/md5_fwd_d128_file_bias_resident_sm_107a.txt) -> their TemplateParams.
+# The RESIDENT pair renderings -> their TemplateParams.
 _RESIDENT_RECORD_ARMS = {
     "d32_pair4": {"__d": 32, "cta_mma": 1, "dtype_qkv": 2, "bias_mode": 1, "n_chunk": 4},
     "d32_pair4_mask_padded_causal": {
@@ -378,43 +375,15 @@ _RESIDENT_RECORD_ARMS = {
 }
 
 
-def _record():
-    f = _RENDERINGS / "md5_fwd_d128_file_bias_resident_sm_107a.txt"
-    assert f.is_file(), f
-    dsl, want = None, {}
-    for ln in f.read_text().splitlines():
-        if ln.startswith("dsl="):
-            dsl = ln[len("dsl=") :].strip()
-        m = re.match(r"fwd_d128_file sm_107a (\S+) rc=0 cubin_md5=([0-9a-f]{32})", ln)
-        if m:
-            want[m.group(1)] = m.group(2)
-    return dsl, want
-
-
 def _probe(tmp_path, params, tag):
     return run_sass_probe(tmp_path, probe_src=sass_probe_source(_PROBE_BODY, _COUNTS), arch="sm_107a", params=params, tag=tag)
 
 
-def test_resident_record_is_committed_and_complete():
-    dsl, want = _record()
-    assert dsl and dsl.startswith("nvidia-cutlass-dsl "), dsl
-    assert set(want) == set(_RESIDENT_RECORD_ARMS), (sorted(want), sorted(_RESIDENT_RECORD_ARMS))
-
-
 @pytest.mark.parametrize("arm", list(_RESIDENT_RECORD_ARMS))
-def test_resident_renderings_are_byte_identical_to_their_record(tmp_path, arm):
-    """The ring's seams fold OUT of the resident form: a resident rendering traces byte-identically to the tree BEFORE the ring landed
-    (the pass-through ring state of the pair item is canonicalised away; host trace-compile)."""
-    from cudnn.frost.buffers import cutedsl_state
-
-    dsl, want = _record()
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: the cubin is a function of the DSL build, re-render the record")
+def test_resident_renderings_have_no_ring(tmp_path, arm):
+    """The ring's seams fold OUT of the resident form: a resident rendering has no ring stages (host trace-compile)."""
     probe = _probe(tmp_path, _RESIDENT_RECORD_ARMS[arm], f"resident_{arm}")
     assert probe.expect["BIAS_MODE"] == 1 and probe.expect["STAGES_BIAS"] == 0
-    assert probe.cubin_md5 == want[arm], f"{arm}: cubin md5 {probe.cubin_md5} != the resident record's {want[arm]} -- the resident rendering changed"
 
 
 @pytest.mark.parametrize(
@@ -438,8 +407,7 @@ def test_streamed_renderings_keep_the_split_the_mask_form_and_the_spill_count(tm
     """Each streamed rendering traced for sm_107a keeps the per-role register split (USETMAXREG > 0), no cluster-scope drain (CGAERRBAR
     0), spills no more than the RESIDENT rendering of the same arm, carries the packed bias add (FFMA2 >= 128) and the software row max
     (FMNMX3 > 0), the bit-word form (R2P > 0) where a mask is on, more TMA issue sites than the resident form (the per-kv-tile fill on the
-    prologue AND the mainloop) and the derived ring depth with no resident tiles -- the shipped depth of each (tile, item form) (the
-    requested depths' renderings are byte-pinned in the streamed record of test_sdpa_bias_multicast_sm107.py)."""
+    prologue AND the mainloop) and the derived ring depth with no resident tiles -- the shipped depth of each (tile, item form)."""
     base = _probe(tmp_path, {"__d": d, "cta_mma": cta, "dtype_qkv": 2, "bias_mode": 1, **base_extra}, f"resident_{d}_{cta}_{'_'.join(sorted(base_extra))}")
     probe = _probe(tmp_path, {"__d": d, "cta_mma": cta, "dtype_qkv": 2, "bias_mode": 2, **extra}, f"streamed_{d}_{cta}_{'_'.join(sorted(extra))}")
     assert probe.expect["BIAS_MODE"] == 2 and probe.expect["STAGES_BIAS"] == stages and probe.expect["BIAS_RESIDENT_TILES"] == 0

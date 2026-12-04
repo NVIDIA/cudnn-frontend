@@ -29,14 +29,15 @@ def require_sm100():
 
 @pytest.mark.L0
 @pytest.mark.parametrize("discrete", [False, True], ids=["bf16-dense", "bf16-discrete"])
-def test_grouped_gemm_bf16_wrapper(discrete):
+@pytest.mark.parametrize("offsets_dtype", [torch.int32, torch.int64], ids=["offsets-int32", "offsets-int64"])
+def test_grouped_gemm_bf16_wrapper(discrete, offsets_dtype):
     from cudnn import grouped_gemm_wrapper_sm100
 
     problem = make_grouped_gemm_bf16_problem(discrete=discrete, enable_bias=True)
     expected_c, expected_d = grouped_gemm_bf16_reference(problem)
     kwargs = dict(
         a_tensor=problem["a"],
-        padded_offsets=problem["offsets"],
+        padded_offsets=problem["offsets"].to(offsets_dtype),
         alpha_tensor=problem["alpha"],
         bias_tensor=problem["bias"],
         prob_tensor=problem["prob"],

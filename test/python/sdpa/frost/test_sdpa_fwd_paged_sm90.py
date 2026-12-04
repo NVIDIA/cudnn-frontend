@@ -111,7 +111,8 @@ def test_paged_admission_and_optional_stats():
     facts, caps = analyze(graph), _sm90_spec().capabilities
     for page in (8, 16, 32, 64, 128, 192, 256):
         assert mismatch(caps, replace(facts, page_size=page), SdpaFwdKnobs(tile_m=64, tile_n=64)) is None
-    assert "dense Q" in mismatch(caps, replace(facts, thd=True))
+    # THD queries over the pools are admitted; this dense graph's per-batch Stats remain a THD decline of their own.
+    assert "dense Q" not in (mismatch(caps, replace(facts, thd=True), SdpaFwdKnobs(tile_m=64, tile_n=64)) or "")
     assert "page_size" in mismatch(caps, replace(facts, page_size=24))
     options = dict(paged_page_size=16, paged_max_seq_len_kv=48, seq_kv_lens_present=True, seq_q_lens_present=True)
 
@@ -119,7 +120,6 @@ def test_paged_admission_and_optional_stats():
         return SdpaFwdDslSm90(bufs["q"], bufs["k"], bufs["v"], bufs["o"], **(options | changes))
 
     for changes, kind, message in (
-        ({"thd": True}, NotImplementedError, "dense Q"),
         ({"paged_page_size": 24}, NotImplementedError, "page size"),
         ({"seq_kv_lens_present": False}, NotImplementedError, "KV lengths"),
         ({"paged_max_seq_len_kv": None}, ValueError, "paged_max_seq_len_kv"),
@@ -176,6 +176,43 @@ def test_standalone_page_head_boundaries(dims, dtype):
         block_table_v=bufs["vt"],
     )
     paging._check(bufs, page)
+
+
+@pytest.mark.parametrize("sq,dims,split", [(4, (64, 64), 1), (8, (64, 64), 3), (5, (128, 128), 1)], ids=["d64-q4", "d64-q8-split3", "d128-q5"])
+def test_long_cache_decode_trimmed_rows(sq, dims, split):
+    """Paged PackGQA decode over caches of ten and seven 64-key tiles, past the K/V ring's slots.
+
+    Request 0 fills every declared Q row of an incomplete packed tile, so its interior tiles run unmasked;
+    request 1 keeps one row and its trimmed rows, whose Q is NaN, must stay empty while its KV is live. Rows
+    past each request's length in its last live page are NaN.
+    """
+    torch.manual_seed(29)
+    b, kh, h, page = 2, 2, 16, 16
+    d_qk, d_v = dims
+    lengths = (600, 437)
+    pages = -(-max(lengths) // page)
+    used = [-(-n // page) for n in lengths]
+    capacity = sum(used) + 2
+    bufs = {"q": torch.randn(b, sq, h, d_qk, device="cuda", dtype=torch.bfloat16).transpose(1, 2) * 0.3}
+    bufs["k"] = torch.randn(capacity, kh, page, d_qk, device="cuda", dtype=torch.bfloat16) * 0.3
+    bufs["v"] = torch.randn(capacity, kh, page, d_v, device="cuda", dtype=torch.bfloat16) * 0.3
+    for name in ("kt", "vt"):
+        ids = torch.randperm(capacity, device="cuda", dtype=torch.int32)
+        table = torch.full((b, 1, pages, 1), -1, device="cuda", dtype=torch.int32)
+        table[0, 0, : used[0], 0] = ids[: used[0]]
+        table[1, 0, : used[1], 0] = ids[used[0] : used[0] + used[1]]
+        bufs[name] = table
+    for batch, n in enumerate(lengths):
+        bufs["k"][int(bufs["kt"][batch, 0, used[batch] - 1, 0]), :, n % page :].fill_(float("nan"))
+        bufs["v"][int(bufs["vt"][batch, 0, used[batch] - 1, 0]), :, n % page :].fill_(float("nan"))
+    bufs["ql"] = torch.tensor([sq, 1], device="cuda", dtype=torch.int32).view(b, 1, 1, 1)
+    bufs["q"][1, :, 1:].fill_(float("nan"))
+    bufs["kl"] = torch.tensor(lengths, device="cuda", dtype=torch.int32).view(b, 1, 1, 1)
+    bufs["o"] = torch.full((b, sq, h, d_v), 123.0, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    bufs["stats"] = torch.full((b, h, sq), 777.0, device="cuda")
+    graph, nodes, ws = paging._build_graph(bufs, page, "br", True, False, 64, 64, split, 0, True)
+    graph.execute({nodes[name]: tensor for name, tensor in bufs.items()}, ws)
+    paging._check(bufs, page, mask="br")
 
 
 @pytest.mark.parametrize("h,kh", [(24, 2), (128, 1)])

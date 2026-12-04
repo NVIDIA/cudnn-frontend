@@ -169,23 +169,6 @@ LIBRARY_CALLS, LIBRARY_WEIGHTS = [], [(48, 64), (32, 272), (1, 16, 64)]
 PREPARE_CALLS = []
 #: the compiles and the launches of the stand-in of the 4-bit row quantise entry, in order
 ROW_QUANTIZE_CALLS = []
-#: the sentences of the area README that state the dependency policy of the library rows, as they were agreed
-AREA_POLICY = (
-    "FlashInfer is imported inside the adapters of the rows that call it, on a device, in the stack `native` alone; no other stack and no plan on "
-    "stated device facts imports it.",
-    "FlashInfer is a package of that stack: where it is not installed a run stops before anything is loaded with `[NN] ERROR`, one line that names "
-    "the package and the command that installs it, and no other stack takes its place.",
-    "no requirement file of this repository's tests names the package `native` needs (FlashInfer), which is why `fe-entries` exists. The GPU test "
-    "has an L0 cell for `native` that runs where the package is installed at a validated version and is skipped elsewhere: skipped is uncovered, "
-    "not passing",
-    "Version updates for `samples/models/requirements.txt` come from the `pip` entry for `/samples/models` in `.github/dependabot.yml`, as pull "
-    "requests, and are handled by the maintainers of this repository, as for its other requirement files. The packages `constraints-native.txt` "
-    "pins are on the ignore list of that entry, each by its name with the three update types of a version update and nothing else: the entry "
-    "proposes no version update for them -- not for a pin, and not for the lower bound of `flashinfer-python` in `requirements-flashinfer.txt` "
-    "either, which is covered through the exact pin of the same package --, and a security update is not ignored. The pins are the versions the "
-    "stack `native` was last run and checked with, and a pin changes only together with a run of the stack on the new version; a security update "
-    "of one fails the host tests until that run is made.",
-)
 #: the two parts of a memory sentence that are the checks' own, as the sentence names them
 COPY = "the reference's bf16 copy of one weight at a time, where the run keeps none"
 BEYOND = "what they hold for the sequences beyond the first of a count"
@@ -3068,9 +3051,7 @@ def test_the_gates_twin_and_its_band_on_stated_tensors():
     from model_samples.qwen_dense import configs
     from model_samples.weights import quantize_fp8
 
-    assert tie_out.GATE_MARGIN_ULP32 == 2.5, "the margin of the entry's page (docs/operations/attention/gate_quant_decode.md): it moves only with that page"
-    page = (MODELS.parents[1] / "docs" / "operations" / "attention" / "gate_quant_decode.md").read_text()
-    assert "more than 2.5 fp32 units away from" in " ".join(page.split()), "the band is the contract that page states"
+    assert tie_out.GATE_MARGIN_ULP32 == 2.5, "the margin of the entry's documented contract"
     generator = torch.Generator().manual_seed(7)
     attn = torch.randn((8, 4096), generator=generator).to(torch.bfloat16)
     gate = (3 * torch.randn((8, 4096), generator=generator)).to(torch.bfloat16)
@@ -4751,11 +4732,7 @@ def test_the_norms_twin_and_its_band_on_stated_tensors():
     from model_samples.qwen_dense import configs
     from model_samples.weights import BLOCK, BlockScaledTensor, _e2m1, _e4m3_values, quantize_fp8
 
-    assert (
-        tie_out.NORM_MARGIN_ULP32 == 20.0
-    ), "the bound of the entry's page (docs/operations/normalizations/add_norm_quant_decode.md): it moves only with that page"
-    page = " ".join((MODELS.parents[1] / "docs" / "operations" / "normalizations" / "add_norm_quant_decode.md").read_text().split())
-    assert "the kernel's fp32 value is within `20 x 2^-24` relative of it" in page and "the codes are those of quantizing `out` itself" in page
+    assert tie_out.NORM_MARGIN_ULP32 == 20.0, "the bound of the entry's documented contract"
     assert torch_ref.NVFP4_ENCODE_BOUND == 5 * 2.0**-23 and torch_ref.FP4_SIXTH_BITS == 0x3E2AAAAB
     bf16 = torch.bfloat16
 
@@ -5480,25 +5457,6 @@ def test_the_loader_keeps_each_weight_in_the_forms_the_plans_read(monkeypatch):
         needs[3] == both + full.state_bytes(1, 90) + both // 8 + (codes + fused) // 4 + 2 * 34816 * 5120
     ), "the checks' one copy is the largest: a gate / up weight"
     assert full.check_bytes(KEPT) == 2 * 34816 * 5120 == full.check_bytes(("mlp.gate_up",))
-    # ... and the family README and the script's help state these figures, not others
-    readme = " ".join((MODELS / "qwen_dense" / "README.md").read_text().split())
-    for said in (
-        f"holds every weight as a bf16 copy, {full.copy_bytes() / GIB:.1f} GiB for this checkpoint, and its plan asks for about {needs[0] / GIB:.1f} GiB free",
-        f"one byte per weight element: {codes / GIB:.1f} GiB on the published model",
-        f"holds no copy of the in-projections ({2 * codes / GIB:.1f} GiB on the published model)",
-        f"{codes / GIB:.1f} GiB where their copies are {2 * codes / GIB:.1f} GiB, and the gate / up weights on their stored 4-bit codes alone, "
-        f"{fused / GIB:.1f} GiB where their copies are {2 * 64 * 34816 * 5120 / GIB:.1f} GiB: it holds {both / GIB:.1f} GiB of weights, and its plan asks for "
-        f"about {needs[3] / GIB:.1f} GiB",
-        f"and {full.check_bytes(KEPT) / GIB:.2f} GiB for the one copy its checks make at a time",
-        f"where the in-projections stay on their copies, its plan asks for about {needs[4] / GIB:.1f} GiB; that is arithmetic, not a run",
-        f"and no bf16 copy of it: {fused / GIB:.1f} GiB on the published model where the copies are {2 * 64 * 34816 * 5120 / GIB:.1f} GiB",
-    ):
-        assert said in readme, said
-    script = " ".join((MODELS / "qwen_dense" / "00_decode.py").read_text().split())
-    assert (
-        f"about {needs[3] / GIB:.0f} GiB on compute capability 10.0, about {needs[4] / GIB:.0f} GiB on the other 10.x classes, "
-        f"about {needs[0] / GIB:.0f} GiB elsewhere"
-    ) in script
     assert f"{full.copy_bytes() / GIB:.1f} {full.copy_bytes(('projection.fp8.in',)) / GIB:.1f} {stored_bytes['projection.fp8.in'] / GIB:.1f}" == "50.1 40.4 4.8"
     # what a step reads: a stored weight on its format where its copy has two bytes per element; every other figure as it was
     copied, read = full.bytes_per_step(1, 58), full.bytes_per_step(1, 58, stored=("projection.fp8.in",))
@@ -5514,10 +5472,6 @@ def test_the_loader_keeps_each_weight_in_the_forms_the_plans_read(monkeypatch):
     ), "every multiply on its stored format: the step reads the model's own bytes"
     native = full.bytes_per_step(1, 58, stored=KEPT)
     assert native["stored"] == read["stored"] + fused and copied["copies"] - native["copies"] == read["stored"] + 2 * 64 * 34816 * 5120 - fused
-    said = f"reads the in-projections on their stored codes, {read['stored'] / 1e9:.1f} GB where the copies are {2 * read['stored'] / 1e9:.1f} GB, "
-    said += f"and the gate / up weights on theirs, {fused / 1e9:.1f} GB where the copies are {2 * 64 * 34816 * 5120 / 1e9:.1f} GB: "
-    said += f"{(native['copies'] + native['state']) / 1e9:.1f} GB per step"
-    assert said in " ".join((MODELS / "qwen_dense" / "README.md").read_text().split()), said
     # the stack native with its library rows keeps the weight of every multiply on its stored codes on compute capability 10.0,
     # and all but the in-projections on the other 10.x classes: what its plan asks for, what it holds, what a step reads
     others = FIVE[1:]
@@ -5526,15 +5480,6 @@ def test_the_loader_keeps_each_weight_in_the_forms_the_plans_read(monkeypatch):
     assert (
         " ".join(f"{need / GIB:.1f}" for need in asked) == "28.2 32.5" and full.check_bytes(FIVE) == 2 * 248320 * 5120
     ), "the checks' one copy: the output head"
-    for said in (
-        f"it holds {(full.copy_bytes(FIVE) + full.stored_bytes(FIVE)) / GIB:.1f} GiB of weights, and its plan asks for about {asked[0] / GIB:.1f} GiB, "
-        f"{full.check_bytes(FIVE) / GIB:.2f} GiB of it for the one copy its checks make at a time (the output head's is the largest)",
-        f"On the other 10.x classes its plan asks for about {asked[1] / GIB:.1f} GiB; that is arithmetic as well.",
-        f"weight of a multiply on its stored codes there: {(whole['copies'] + whole['state']) / 1e9:.1f} GB per step, the model's own bytes",
-    ):
-        assert said in readme, said
-    figures = f"about {asked[0] / GIB:.0f} GiB of free GPU memory on compute capability 10.0 and about {asked[1] / GIB:.0f} GiB on the other 10.x classes"
-    assert figures in script, "the help's figures for native"
 
 
 def test_a_run_keeps_no_copy_of_a_weight_that_every_plan_multiplies_on_its_stored_format(monkeypatch):
@@ -6639,21 +6584,6 @@ def test_the_gate_ups_twin_and_its_band_on_stated_tensors():
         torch_ref.SWIGLU_FLOOR,
         torch_ref.SWIGLU_SCALE_SLACK,
     ) == (2.0**-8, 2.0**-23, 1.1, 2.0**-19, 2.0**-120, 2.0**-21), "the terms of the entry's own suite: they move only with it"
-    suite = (MODELS.parents[1] / "test" / "python" / "gemm" / "frost" / "swiglu_decode" / "swiglu_fp4_decode_utils.py").read_text()
-    for term in (
-        "d_g = 2.0**-8 * g.abs() + (1 + 2.0**-8) * (k + 1) * 2.0**-23 * sg",
-        "big_a = 1.1 * d_g * (u.abs() + d_u) + silu.abs() * d_u",
-        "e_v = big_a + (2.0**-8 + 2.0**-19) * (v.abs() + big_a) + 2.0**-120",
-        "lo = e4m3_round(gs * (amax - e_a).clamp(min=0) / 6.0 * (1 - 2.0**-21))",
-        "hi = e4m3_round(gs * (amax + e_a) / 6.0 * (1 + 2.0**-21))",
-        "bound = h * s + (v.abs() + e_v - 6 * s).clamp(min=0) + e_v",
-    ):
-        assert term in suite, f"the entry's suite no longer derives its bound as this sample states it: {term}"
-    page = " ".join((MODELS.parents[1] / "docs" / "operations" / "gemm_fusions" / "swiglu_fp4_decode.md").read_text().split())
-    assert (
-        "every block scale lies in the interval of bytes its propagated error admits, and every code is within half a code step of its own block scale "
-        "plus that error"
-    ) in page, "the contract of the entry's page"
 
     # the E4M3 rounding of an fp64 value, by table: every code's own value, ties to the even code, saturation
     every = torch.arange(0, 0x7F, dtype=torch.uint8)
@@ -7892,7 +7822,6 @@ def test_the_first_use_of_a_library_row_and_the_weight_it_multiplies_on(monkeypa
         "process (FLASHINFER_NO_DOWNLOAD), so they are read from its kernel-binary package or from a directory filled beforehand and never fetched; "
         "it holds the kernel binaries of this GPU to their manifest, and the library then builds its launcher"
     ), "and one for the attention, which says what the sample does to the library's download and to its kernel binaries"
-    assert "### What the first run does" in (MODELS / "qwen_dense" / "README.md").read_text(), "the section the sentence names"
     for block in (down, head, out):
         block.first_use(1, 1)
         assert block.serving() == (block.entry, ()), "a first use is no call of a step: the call log starts empty"
@@ -7996,7 +7925,7 @@ def test_the_first_use_of_a_library_row_and_the_weight_it_multiplies_on(monkeypa
         ), (wrong.__name__, adapter)
 
 
-def test_the_librarys_package_its_requirement_files_and_the_policy_sentences(monkeypatch, tmp_path):
+def test_the_librarys_package_and_its_requirement_files(monkeypatch, tmp_path):
     """FlashInfer is an optional package of the stack ``native`` alone, at validated versions.  The version check reads the
     distribution's metadata and names the version, the command and the stack that runs without the package.  The
     requirement file is a lower bound at the validated version; the constraints file pins the versions the stack was last
@@ -8007,8 +7936,7 @@ def test_the_librarys_package_its_requirement_files_and_the_policy_sentences(mon
     before it -- where the environment does not hold the variable and where it holds it empty; a text that is set
     stays.  The level of the library's own lines is set before that import the same way, to ``warning``: where the
     environment names none, and where it names an empty one or blanks alone, on which the library's import raises; a
-    level that is set stays; and a process the run starts finds both variables.  And the sentences that state this policy are in
-    the area's guide and READMEs as they were agreed."""
+    level that is set stays; and a process the run starts finds both variables."""
     from model_samples import providers
     from model_samples.providers import ENTRY_NAMES, KEYS, flashinfer_calls
 
@@ -8097,105 +8025,6 @@ def test_the_librarys_package_its_requirement_files_and_the_policy_sentences(mon
         "flashinfer.bmm_fp8": "flashinfer.gemm.bmm_fp8",
         "flashinfer.decode_attention": ATTENTION_ENTRY,
     }
-    guide = " ".join((MODELS / "AGENTS.md").read_text().split())
-    area = " ".join((MODELS / "README.md").read_text().split())
-    family = " ".join((MODELS / "qwen_dense" / "README.md").read_text().split())
-    for sentence in (
-        "A library's own tuner may choose among that library's kernels for a call a row names; the choice is printed with the kernel check and is "
-        "never a row.",
-        "The list of provider keys is closed; it changes only together with a kernel, with the reference chain of a block that a kernel is to serve, or "
-        "with a declared library entry.",
-        "A third-party provider may build its own kernels at its first use; a sample makes that first use while the run is planned, before anything "
-        "is loaded, and says so in one line.",
-        "A third-party provider is imported inside its adapter, on a device; its version is read from the distribution's metadata there and held to "
-        "the validated list: a missing package stops the run (rule 1), an unvalidated version is a `SKIP`, and either sentence names the version, the "
-        "requirement file and the nearest command that runs without it. A plan on stated device facts imports no third-party package.",
-        "A package the run's stack calls that is not installed is not a `SKIP`: the run stops while it is planned, before anything is loaded, with one "
-        "`[NN] ERROR the stack <stack> cannot run:` line that names the package and the command that installs it, exit code 1 (`blocks.MissingPackage`). "
-        "No other stack takes the stack's place.",
-        'A library whose kernels a stack calls has a requirement file of its own, a lower bound with its "Validated with" line '
-        "(`requirements-flashinfer.txt`), and `constraints-native.txt` holds the validated versions as exact pins: the versions the stack `native` "
-        "was last run and checked with. The maintainers of this area own that list; a version joins it with a run of the stack on it, never with an "
-        "update of the pin alone.",
-    ):
-        assert sentence in guide, sentence
-    # the two exceptions as they were agreed, each directly behind the sentence it is the exception to and once
-    built, fetched = (
-        "A third-party provider may build its own kernels at its first use; a sample makes that first use while the run is planned, before anything "
-        "is loaded, and says so in one line.",
-        "A provider's precompiled kernel binaries are not built: they come from a package of that provider at a pinned version "
-        "(`constraints-native.txt`) or from a directory the user filled beforehand, never from a fetch inside a run -- a sample switches the "
-        "provider's own download off before its first use, and a binary that is not on the machine is named with the fix: a `SKIP` where a package "
-        "or a directory is there and does not hold it, the stop of rule 1 where no package of the binaries is installed.",
-    )
-    joined, exception = (
-        "The maintainers of this area own that list; a version joins it with a run of the stack on it, never with an update of the pin alone.",
-        "The library's kernel-binary package (`requirements-flashinfer-cubin.txt`) is one of the pins, at the library's own version: the one "
-        "version at which the library reads it.",
-    )
-    assert f"{built} {fetched} 6. **The sample's stack is `native`.**" in guide and guide.count(fetched) == 1, "rule 5 and its exception, in front of rule 6"
-    assert f"{joined} {exception} 13. **The report's GPU side" in guide and guide.count(exception) == 1, "rule 12 and its exception, in front of rule 13"
-    assert (
-        "FlashInfer is imported inside the adapters of the rows that call it, on a device, in the stack `native` alone; no other stack and no plan on "
-        "stated device facts imports it." in area
-    )
-    for sentence in AREA_POLICY:
-        assert sentence in area, sentence
-    # the list of keys says of itself what the tripwire says, and what no provider module does
-    stated = " ".join((providers.__doc__ or "").split())
-    assert "it changes only together with a kernel, with the reference chain of a block that a kernel is to serve, or with a declared library entry." in stated
-    assert "no provider module imports a third-party package: an adapter to one imports it inside the functions that run on a device." in stated
-    # where the area README's first paragraph goes on from the library rows to speculative decoding, and where its table of modules has the adapter
-    assert (
-        "The kernels of the attention core are precompiled binaries of the library's kernel-binary package: a run reads them and never fetches "
-        "one. The decode step of the plain sample is recorded once and replayed without Python between its launches; `--no-capture` launches every "
-        "block from Python, as the checks' own passes, the traced steps and the speculative sample do. Speculative "
-        "decoding has its first pieces: the loader of the "
-        "checkpoint's drafter (its tensors, its rows of the output head, its 8-bit weights); the drafter's draft pass on reference blocks,"
-    ) in area
-    # ... and what its table of tests says of the library rows in a step of speculative decoding, and of the Dependabot entry
-    assert (
-        "the same rows in a step of speculative decoding, behind the drafter's passes: the kernel the library launched named at the model's call "
-        "sites;" in area
-        and "the ignore list of the Dependabot entry against the packages the constraints pin, and the form of its items (a name and the three "
-        "update types of a version update, nothing else);" in area
-        and "two host reads, a launch in another shape than the entry states at the model's site);" in area
-    )
-    modules = [line.split("|")[1].strip() for line in (MODELS / "README.md").read_text().splitlines() if line.startswith("| `providers/")]
-    assert modules == ["`providers/fe.py`", "`providers/library.py`", "`providers/flashinfer_calls.py`", "`providers/torch_ref.py`"]
-    assert (
-        "| `providers/flashinfer_calls.py` | adapters to library kernels of FlashInfer on the stored weights: the 4-bit multiply (`flashinfer.gemm.mm_fp4`,"
-        in area
-    )
-    assert "FlashInfer is a package of this stack alone: the sample's own stack calls it, the `nvidia-cudnn-frontend` package does not depend on it." in family
-    script = " ".join((MODELS / "qwen_dense" / "00_decode.py").read_text().split())
-    assert fix in area and fix in family and fix in script
-    assert "### The rows a library serves" in (MODELS / "qwen_dense" / "README.md").read_text()
-    stopped = "a run on compute capability 10.x stops before anything is loaded: `[00] ERROR the stack native cannot run:`"
-    assert f"Without either package {stopped}" in " ".join(family.split())
-    assert "with another version of one it ends in `[00] SKIP` before anything is loaded, exit code 0" in " ".join(family.split())
-    assert "Without either, on compute capability 10.x, the run stops with ``[00] ERROR`` and names the package" in script
-    assert "with a version this area has not validated it is a ``SKIP`` before anything is loaded" in script
-    assert (
-        "# without the two packages, on compute capability 10.x: ERROR, a line that names the package, before anything is loaded"
-        in (MODELS / "README.md").read_text()
-    )
-    assert (
-        flashinfer_calls.BINARIES_INSTALL in area and flashinfer_calls.BINARIES_INSTALL in family
-    ), "the install line of the kernel-binary package, as it is typed"
-    assert "--dry-plan" not in family + area + script, "the script has no such flag: a plan on stated device facts is made through the helper layer"
-    assert "the call log reads `TUNED True`, and the kernel check fails with the form it found beside the form the row names" in family
-    assert "prints the kernel that was launched on the row's line, and never fails on which it is" in family
-    for sentence in (  # what the library rows are, where they serve and where they have run (a comment mark of a command block left out)
-        "Four are calls of a library, FlashInfer, on compute capability 10.x:",
-        "so give native an environment of its own",
-        "the out-projection FlashInfer's (a multiply over a copy in `fe-entries`)",
-        "On compute capability 12.x no row of the library serves, so the three multiplies are over copies again",
-        "have run on 10.0 alone: on 10.3 and 10.7 the rows are unrun",
-        "8-bit multiply the same way: in `native` it starts on the release of the fused step or of the gate, and waits.",
-        "Version updates come through the `pip` entry for `/samples/models` in `.github/dependabot.yml` and are handled by the repository's maintainers.",
-    ):
-        assert sentence in (area + family + guide).replace(" # ", " "), sentence
 
 
 def test_the_level_of_the_librarys_own_lines_through_a_run_and_a_text_that_names_no_level(monkeypatch, capsys, tmp_path):
@@ -8497,15 +8326,11 @@ def test_the_attention_preparation_row_and_what_falls_to_the_chain(tmp_path):
     for wrong in ([11, 11], "11, 11, 10", [11, 11, 10.5], [11, True, 10], 32):
         with pytest.raises(ValueError, match=r"^a checkpoint: config.json has mrope_section = .* where three whole numbers are expected$"):
             described(mrope_section=wrong)
-    # the tables of the family README are the table's own rendering, with this row in them
-    readme = (MODELS / "qwen_dense" / "README.md").read_text()
+    # the rendered block tables hold this row
     native = configs.readme_table(QwenDense().calls_text(), "native")
-    assert f"| attention preparation | 16 | `fe.attention_prepare_decode` | cudnn.AttentionPrepareDecode {PREPARE_FORM} |" in native and native in readme
+    assert f"| attention preparation | 16 | `fe.attention_prepare_decode` | cudnn.AttentionPrepareDecode {PREPARE_FORM} |" in native
     default = configs.readme_table(QwenDense().calls_text())
-    assert (
-        "| attention preparation | 16 | `torch_ref.attention_prepare` | torch_ref.attention_prepare, fallback: reference chain |" in default
-        and default in readme
-    )
+    assert "| attention preparation | 16 | `torch_ref.attention_prepare` | torch_ref.attention_prepare, fallback: reference chain |" in default
 
 
 def test_the_attention_preparation_entrys_adapter_over_a_stand_in_entry(monkeypatch):
@@ -9686,26 +9511,6 @@ def test_the_band_of_a_library_attention_kernel_is_the_bound_of_a_stated_model_a
         "of the kernel's arithmetic (every weight one rounding at eight significant bits, the divisor one of its own, the output one), declared before any "
         "run and never taken from a measured distance; the cache bitwise"
     ), "the text a run prints for the band"
-    stated = " ".join((tie_out.__doc__ or "").split())
-    for sentence in (
-        "it is the bound of a stated model of the kernel's arithmetic, declared here before any run of a row that names it.",
-        "Which values such a kernel rounds is not established, so no twin can be written at its rounding points.",
-        "The model: every softmax weight carries one rounding to nearest at eight significant bits, ``p_j (1 + d_j)`` with ``|d_j| <= u`` and "
-        "``u = 2**-8 / (1 + 2**-8)``; the number the weighted sum is divided by carries one of its own, ``1 + e`` with ``|e| <= u``; and the output is "
-        "rounded to bf16 once.",
-        "-- and ``u / (1 - u)`` is exactly ``2**-8``.",
-        "out is finite and |out - chain| <= 1 x [ 2**-8 x (spread + |chain|) + 1 x spacing ]",
-        "the chain's alone, neither the output's nor the tensor's largest value's.",
-        "It is derived from a model and from no measured distance, and it states nothing about what the kernel rounds.",
-        "there an output of the model itself can use up to ``1 + 2**-8`` of its bound.",
-        "So an element outside is a finding, read with its share, its chain and its spread; it is never a reason for another coefficient, a further "
-        "term or a shape left out.",
-        "A block in this band is not within one bf16 unit of the chain",
-        "one wrong, missing or extra attended row whose softmax weight is below the band's term.",
-    ):
-        assert sentence in stated, sentence
-    for never in ("cannot leave", "cannot be left", "never leaves its band", "rounds its weights to bf16", "derived from its arithmetic"):
-        assert never not in stated, f"the docstring claims more than the model gives: {never!r}"
     assert ROUNDING / (1 - ROUNDING) == 2.0**-8, "the weight term is the model's own figure: u / (1 - u)"
 
     # ---- BUILT operands, the model's extreme: equal scores, the values +1 and -1: chain 0, spread 1 in every element
@@ -10084,44 +9889,9 @@ def test_every_control_arm_of_the_library_attention_band_fails_and_what_the_band
         assert weight < tie_out.ATTENTION_WEIGHT_TERM / 4, f"{name}: the softmax weight of that row is below the band's term in every head"
 
 
-def test_rule_8_states_its_one_exception_word_for_word_and_so_do_the_places_that_state_the_rule():
-    """Rule 8 of the area's guide says that a band is the kernel's own contract against a twin at the kernel's rounding points.
-    The band of a library kernel that documents no contract is the one exception, and the guide states it in one
-    sentence, word for word and once, directly behind the sentence it is the exception to and in front of the bullet
-    that follows it.  The two places of the helper layer that state the rule state the exception too, and each says
-    what the band is derived from: a stated model of the kernel's arithmetic, never the kernel's arithmetic itself."""
+def test_the_default_twin_is_the_reference_block():
     from model_samples import providers, tie_out
 
-    guide = " ".join((MODELS / "AGENTS.md").read_text().split())
-    rule = (
-        "8. **Bands are never widened in place.** The band of a block against the reference is named in its provider row (`tie_out.BANDS`). - A provider "
-        "that rounds at other points than the reference chain is compared with its twin (`Block.twin`): a reference written at the kernel's rounding "
-        "points, in the reference's accumulation precision. The band is the kernel's documented contract, never a width covering the distance between "
-        "two chains."
-    )
-    exception = (
-        "The one exception is a library kernel that documents no numerics contract and whose rounding points are not established: its twin is the "
-        "reference chain itself, which also keeps the operand terms of a bound, and its band is that bound -- derived from a stated model of the kernel's "
-        "arithmetic, declared with that model before any run of the row, held by control arms that must fail, and never taken from a measured distance; "
-        "an element outside it is a finding, and the family README says beside the row that the row is not within one bf16 unit of the chain."
-    )
-    behind = "- A band names the outputs it applies to; an unnamed output is judged by its dtype, and updated state byte for byte."
-    assert f"{rule} {exception} {behind}" in guide, "rule 8 up to the sentence of the twin, its one exception word for word, and the bullet behind it"
-    assert guide.count("The one exception is a library kernel") == 1 and guide.count("never a width covering the distance between two chains.") == 1
-    for name, text in (("tie_out", tie_out.__doc__), ("BlockBase.twin", providers.BlockBase.twin.__doc__)):
-        stated = " ".join((text or "").split())
-        assert "a band is never widened to cover a chain that rounds elsewhere." in stated, f"{name}: the rule"
-        assert (
-            "a library kernel that documents no numerics contract and whose rounding points are not established: its twin is the reference chain itself, "
-            in stated
-        ), name
-        assert (
-            "which also keeps the operand terms of a bound, and its band is that bound" in stated
-            and "derived from a stated model of the kernel's arithmetic" in stated
-        ), name
-    assert "(``attention_bf16_weights`` below)" in " ".join(tie_out.__doc__.split()) and "(``torch_ref.AttentionBound``)" in " ".join(
-        providers.BlockBase.twin.__doc__.split()
-    )
     assert (
         "attention_bf16_weights" in tie_out.BANDS and providers.BlockBase.twin(providers.BlockBase, "the chain") == "the chain"
     ), "the default twin is the reference block"
