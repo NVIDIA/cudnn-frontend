@@ -23,16 +23,24 @@ import math
 import pytest
 import torch
 
-from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
+from frost_test_utils import requires_bwd_engine_row, requires_dsl
 
 import cudnn
 
 # Levels are per test (pytest accumulates function and module markers, so a
 # module-wide L0 would keep an L1 test inside `-m L0`): every test is L0 except
 # the long-sequence case.
-pytestmark = [requires_pre_rubin_blackwell, requires_dsl]
+pytestmark = [requires_bwd_engine_row("sdpa_bwd_sm100_mxfp8"), requires_dsl]
 
 _ENGINE = "sdpa_bwd_sm100_mxfp8"
+
+
+def _skip_d256_on_rubin(d=None):
+    """On cc 10.7 the row serves the kernel pair heads; ``sdpa_bwd_sm107_mxfp8`` serves D256 there."""
+    if (_D if d is None else d) == 256 and torch.cuda.get_device_capability() == (10, 7):
+        pytest.skip("cc 10.7: D256 MXFP8 backward is sdpa_bwd_sm107_mxfp8's")
+
+
 _D = 256
 _BLOCK = 32
 # dQ/dK carry the online-quantized dS (one E4M3 rounding the reference models
@@ -214,12 +222,15 @@ def _run(
     repeat_outputs=0,
     d=None,
     dv=None,
+    pin=True,
+    first=None,
     **sdpa_kwargs,
 ):
-    """Quantize random operands, build the graph, pin the engine, execute, and
-    compare dQ/dK/dV against the MXFP8 backward reference (``dv`` = D_V, default D_QK)."""
+    """Quantize random operands, build the graph, pin the engine (``pin=False``: take the default walk), execute,
+    and compare dQ/dK/dV against the MXFP8 backward reference (``dv`` = D_V, default D_QK)."""
     from sdpa.mxfp8_ref import compute_ref, compute_ref_backward
 
+    _skip_d256_on_rubin(d)
     torch.manual_seed(seed)
     hkv = hq if hkv is None else hkv
     d, dev = (_D if d is None else d), "cuda"
@@ -278,9 +289,12 @@ def _run(
         sdpa_kwargs["use_causal_mask"] = True
     g, t, (dq_t, dk_t, dv_t, *_amax) = _build_graph(b, hq, hkv, sq, skv, d, dv=dv, out_dt=out_dt, scale=None if omit_scale else scale, **sdpa_kwargs)
     g.create_execution_plans([cudnn.heur_mode.A])
-    idx = _plan_index(g)
-    assert idx is not None, f"{_ENGINE} not offered; plans = {[g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]}"
-    g.select_plan(idx)
+    if first is not None:
+        assert _plan_index(g, first) == 0, g.get_plan_name_at_index(0)
+    if pin:
+        idx = _plan_index(g)
+        assert idx is not None, f"{_ENGINE} not offered; plans = {[g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]}"
+        g.select_plan(idx)
     g.check_support()
     g.build_plans()
     ws = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
@@ -425,10 +439,71 @@ def test_decode_shaped():
 
 
 @pytest.mark.L0
-def test_deterministic_flag():
+@pytest.mark.parametrize("d,dv", [(256, 256), (128, 128), (192, 128), (64, 64)], ids=["d256", "d128", "d192x128", "d64"])
+def test_deterministic_flag(d, dv):
     """Both kernels own their output tiles (no atomics), so the row honors
     use_deterministic_algorithm; the result must be bitwise stable."""
-    _run(use_deterministic_algorithm=True)
+    _run(d=d, dv=dv, use_deterministic_algorithm=True)
+
+
+@pytest.mark.L0
+def test_fp16_delta_product_does_not_overflow(monkeypatch):
+    """O * dO = 256 * 256 overflows FP16, so the delta preprocessing must widen before the product (review on #2637). One query
+    sees one key (top-left causal, S_q 1): with Q = K = 0 and V = dO = 256, dQ = dK = 0 and dV = 256 at that key, 0 elsewhere.
+    The opt-in flag offers the chain; the backend declines D256, so the walk selects it."""
+    from sdpa.mxfp8_ref import compute_ref
+
+    _skip_d256_on_rubin()
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    b, h, sq, skv, d, dev = 1, 2, 1, 128, _D, "cuda"
+    scale, out_dt = 1.0 / math.sqrt(d), torch.float16
+    q, k = torch.zeros(b, h, sq, d, device=dev), torch.zeros(b, h, skv, d, device=dev)
+    v, dO = torch.full((b, h, skv, d), 256.0, device=dev), torch.full((b, h, sq, d), 256.0, device=dev)
+    Q, K, V, DO = (_quantize(x, b, h, s, d) for x, s in ((q, sq), (k, skv), (v, skv), (dO, sq)))
+    o_ref, stats = compute_ref(
+        Q["row"], K["row"], V["col"], Q["sf_row_ref"], K["sf_row_ref"], V["sf_col_ref"], scale,
+        output_type=out_dt, right_bound=0, diag_align=cudnn.diagonal_alignment.TOP_LEFT,
+    )  # fmt: skip
+    g, t, (dq_t, dk_t, dv_t, *_amax) = _build_graph(b, h, h, sq, skv, out_dt=out_dt, scale=scale, use_causal_mask=True)
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.check_support()
+    g.build_plans()
+    assert g.selected_engine is not None and g.selected_engine.name == "sdpa_bwd_sm100_d256_mxfp8", g.selected_engine
+    grads = [_to_bshd(torch.full(shape, float("nan"), device=dev, dtype=out_dt)) for shape in ((b, h, sq, d), (b, h, skv, d), (b, h, skv, d))]
+    pack = {
+        t[n]: x for n, x in (("q", Q["row"]), ("q_T", Q["col"]), ("k", K["row"]), ("k_T", K["col"]), ("v", V["row"]), ("dO", DO["row"]), ("dO_T", DO["col"]))
+    }
+    pack.update({t[n]: s for n, s in (("sf_q", Q["sf_row"]), ("sf_q_T", Q["sf_col"]), ("sf_k", K["sf_row"]), ("sf_k_T", K["sf_col"]))})
+    pack.update({t["sf_v"]: V["sf_row"], t["sf_dO"]: DO["sf_row"], t["sf_dO_T"]: DO["sf_col"], t["stats"]: stats.contiguous()})
+    pack.update({t["o_f16"]: _to_bshd(o_ref.to(out_dt)), t["dO_f16"]: _to_bshd(dO.to(out_dt)), dq_t: grads[0], dk_t: grads[1], dv_t: grads[2]})
+    g.execute(pack, torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8))
+    torch.cuda.synchronize()
+    dq, dk, dv = (x.float() for x in grads)
+    assert torch.isfinite(dq).all() and torch.isfinite(dk).all() and torch.isfinite(dv).all()
+    assert dq.abs().max().item() == 0 and dk.abs().max().item() == 0
+    assert torch.equal(dv[:, :, 0], torch.full_like(dv[:, :, 0], 256.0)) and dv[:, :, 1:].abs().max().item() == 0
+
+
+@pytest.mark.L0
+def test_default_planning_serves_d256(monkeypatch):
+    """Flag unset, nothing pinned: the backend declines D256 (9.24 through 9.30), so the walk reaches the trailing
+    D256 chain (20625) and its gradients pass the reference."""
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    run = _run(hq=8, hkv=2, sq=257, skv=256, causal=True, pin=False)
+    engine = run.graph.selected_engine
+    assert engine is not None and engine.name == "sdpa_bwd_sm100_d256_mxfp8", engine
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d,dv", [(128, 128), (192, 128)], ids=["d128", "d192"])
+def test_default_planning_keeps_backend_widths_on_the_backend(monkeypatch, d, dv):
+    """Control for the D256 case: where the backend plans, default planning still selects it."""
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    g, *_ = _build_graph(1, 2, 2, 256, 256, d=d, dv=dv, scale=d**-0.5)
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.check_support()
+    g.build_plans()
+    assert g.selected_engine is None, g.selected_engine.name
 
 
 @pytest.mark.L0
@@ -516,6 +591,24 @@ def test_causal_gqa_d192x128():
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(
+    torch.cuda.is_available() and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="the default walk leads with the pair inside the cc 10.0 / 10.3 lead box only",
+)
+@pytest.mark.parametrize("d,hq,hkv,left", [(128, 8, 2, None), (64, 4, 2, 127)], ids=["d128-gqa-causal", "d64-window"])
+def test_default_walk_replays_bitwise(monkeypatch, d, hq, hkv, left):
+    """With the FROST opt-in unset, the default walk runs these graphs on the pair (heuristics._sm100_quantized_leads);
+    dQ / dK / dV must replay bitwise."""
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    kw = {} if left is None else dict(left_bound=left)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        _run(d=d, hq=hq, hkv=hkv, sq=1024, skv=1024, causal=True, pin=False, first=_ENGINE, repeat_outputs=8, **kw)
+    stream.synchronize()
+
+
+@pytest.mark.L0
 def test_causal_empty_kv_tiles_d192x128():
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -553,6 +646,7 @@ def test_long_causal():
 def test_workspace_accounts_for_repack_buffers():
     """The SF repack buffers are carved from the caller's workspace; the plan
     must ask for them (a too-small request would corrupt memory, not fail)."""
+    _skip_d256_on_rubin()
     b, hq, sq = 1, 2, 256
     g, _t, _outs = _build_graph(b, hq, hq, sq, sq, scale=1.0 / math.sqrt(_D))
     g.create_execution_plans([cudnn.heur_mode.A])
@@ -605,6 +699,7 @@ def _decline_reason(**kw):
 @pytest.mark.L0
 def test_accepts_the_claimed_dense_graph():
     """Sanity for the reject tests: the plain graph IS served."""
+    _skip_d256_on_rubin()
     assert _decline_reason() is None
 
 
@@ -711,6 +806,7 @@ def test_reject_foreign_tiles():
 def test_half_row_declines_mxfp8_graph():
     """The half-precision d512 row must not claim an MXFP8 backward (it used to
     hard-decline every quantized graph; now the family match does it)."""
+    _skip_d256_on_rubin()
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS, mismatch
 
@@ -741,7 +837,7 @@ def test_capabilities_match_what_is_implemented():
     assert not (c.bias or c.dbias or c.sink or c.dsink or c.amax_dgrad)
     assert c.layouts == frozenset({"bshd"})
     assert c.tile_ms == frozenset({128}) and c.tile_ns == frozenset({128})
-    assert c.sm_lo == 100 and c.sm_hi == 106
+    assert c.sm_lo == 100 and c.sm_hi == 107
 
 
 @pytest.mark.L0
@@ -778,6 +874,7 @@ class TestD512Mxfp8Backward:
     test_graph_numerics = staticmethod(d512_mx_checks.test_graph_numerics)
     test_declines_unsupported = staticmethod(d512_mx_checks.test_declines_unsupported)
     test_replay_batch_and_golden = staticmethod(d512_mx_checks.test_replay_batch_and_golden)
+    test_default_planning_serves_d512 = staticmethod(d512_mx_checks.test_default_planning_serves_d512)
 
 
 @pytest.mark.L0
@@ -809,3 +906,22 @@ def test_delta_workspace_padding_does_not_feed_dkdv(d, sq, causal):
                     torch.testing.assert_close(actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0)
     finally:
         replay.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "cc,d,dv,served", [((10, 7), 128, 128, True), ((10, 7), 192, 128, True), ((10, 7), 64, 64, True), ((10, 7), 256, 256, False), ((10, 0), 256, 256, True)]
+)
+def test_cc107_serves_the_pair_heads_only(monkeypatch, cc, d, dv, served):
+    """On cc 10.7 the row takes the kernel pair heads; D256 stays with the native ``sdpa_bwd_sm107_mxfp8`` row."""
+    from cudnn.frost import buffers
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.bwd import engines
+
+    monkeypatch.setattr(ga, "_device_cc", lambda: cc)
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    reason = _decline_reason(d=d, dv=dv)
+    assert (reason is None) == served, reason
+    if not served:
+        assert "sdpa_bwd_sm107_mxfp8" in reason

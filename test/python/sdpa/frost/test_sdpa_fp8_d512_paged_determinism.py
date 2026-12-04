@@ -142,6 +142,23 @@ def test_fp8_small_paged_golden(d, page, cga, split, hnd, in_key, dtype):
     assert_golden(f"sdpa-fp8-d{d}-paged-page{page}-cga{cga}-{in_key}-{dtype}-split{split}", inputs, actual)
 
 
+# Arch-neutral cases (no CGA pin) shared with the cc 10.7 and SM120 entries: decode-shaped S_q 4, page sizes
+# around the tile, both pool layouts, FP8 and half O, unsplit and split.
+_PORTABLE_CASES = [
+    pytest.param(64, 16, 4, False, "e4m3", torch.bfloat16, id="fwd-d64-page16-split4-e4m3-bf16-NHD"),
+    pytest.param(128, 16, 1, True, "e4m3", torch.float8_e4m3fn, id="fwd-d128-page16-split1-e4m3-e4m3-HND"),
+    pytest.param(128, 128, 2, False, "e5m2", torch.float16, id="fwd-d128-page128-split2-e5m2-f16-NHD"),
+    pytest.param(192, 16, 2, True, "e4m3", torch.bfloat16, id="fwd-d192-page16-split2-e4m3-bf16-HND"),
+    pytest.param(256, 8, 1, False, "e5m2", torch.float8_e5m2, id="fwd-d256-page8-split1-e5m2-e5m2-NHD"),
+]
+
+
+@pytest.mark.parametrize("d,page,split,hnd,in_key,dtype", _PORTABLE_CASES)
+def test_fp8_paged_replay_and_batch_invariance(d, page, split, hnd, in_key, dtype):
+    run, _ = _runner(d=d, page=page, split=split, hnd=hnd, in_key=in_key, dtype=dtype)
+    _check_replay_and_batch_invariance(run)
+
+
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group("gpu_exclusive")
 def test_fp8_paged_loader_warm_stress():

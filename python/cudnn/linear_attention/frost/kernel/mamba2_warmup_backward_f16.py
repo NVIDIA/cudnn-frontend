@@ -31,6 +31,7 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
 import cutlass.experimental.cuda.tensor_map as tma
+from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
@@ -625,6 +626,7 @@ def build_warmup_backward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the warmup or uncut backward launch over the buffers of one plan."""
     _HQ, DK = q.shape[1], q.shape[2]
@@ -686,7 +688,7 @@ def build_warmup_backward(
             else None
         ),
     )
-    if key not in warmup_backward_cache:
+    if compile_host is not None or key not in warmup_backward_cache:
         bprop_cfg = mamba2_bprop_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -863,7 +865,7 @@ def build_warmup_backward(
                 ),
                 from_dlpack(DeviceView(256, fold_shape, dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        warmup_backward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             warmup_backward_host,
             facts.split,
             facts.b_t,
@@ -931,8 +933,10 @@ def build_warmup_backward(
             symbol="frost_la_mamba2_warmup_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
-    compiled = warmup_backward_cache[key]
-    return compiled, facts
+        if compile_host is None:
+            warmup_backward_cache[key] = compiled
+        return compiled, facts
+    return warmup_backward_cache[key], facts
 
 
 def run_warmup_backward(
@@ -980,7 +984,8 @@ def run_warmup_backward(
     ragged_buffers=(),
 ) -> None:
     """Replay the warmup or uncut backward: one crossing into the DSL for the table, prologue and bprop launches."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         facts.n_heads_out,
         facts.n_tiles,
         facts.ideal_chunks,
@@ -1767,6 +1772,7 @@ def build_regenerate_backward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the regenerate backward launch (table, one prologue, recompute, bprop) over
     the buffers of one plan; ``seed_checkpoints`` (io or fp32 rows ``seed_every_n_tokens`` apart) makes the recompute run
@@ -1836,7 +1842,7 @@ def build_regenerate_backward(
             else None
         ),
     )
-    if key not in regenerate_backward_cache:
+    if compile_host is not None or key not in regenerate_backward_cache:
         recompute_cfg = mamba2_recompute_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -2038,7 +2044,7 @@ def build_regenerate_backward(
                 ),
                 from_dlpack(DeviceView(256, fold_shape, dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        regenerate_backward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             regenerate_backward_host,
             facts.split,
             facts.b_t,
@@ -2117,6 +2123,9 @@ def build_regenerate_backward(
             symbol="frost_la_mamba2_regenerate_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            regenerate_backward_cache[key] = compiled
+        return compiled, facts
     return regenerate_backward_cache[key], facts
 
 
@@ -2174,7 +2183,8 @@ def run_regenerate_backward(
     ragged_buffers=(),
 ) -> None:
     """Replay the regenerate backward: one crossing into the DSL for the table, prologue, recompute and bprop launches."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         facts.n_heads_out,
         facts.n_tiles,
         facts.ideal_chunks,
@@ -2394,6 +2404,7 @@ def build_summary_backward(
     tail_chain_rows=0,
     tail_scalars=(),
     tail_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the backward summary launch over the buffers of one plan."""
     _HQ, DK = q.shape[1], q.shape[2]
@@ -2424,7 +2435,7 @@ def build_summary_backward(
             else None
         ),
     )
-    if key not in summary_backward_cache:
+    if compile_host is not None or key not in summary_backward_cache:
         summary_cfg = mamba2_bprop_summary_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -2472,7 +2483,7 @@ def build_summary_backward(
                 from_dlpack(buffers["dstate_in"], assumed_align=4).mark_layout_dynamic(leading_dim=3) if buffers["dstate_in"] is not None else None,
                 from_dlpack(buffers["dstate0"], assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        summary_backward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             summary_backward_host,
             int(b_t),
             io_dtype,
@@ -2501,6 +2512,9 @@ def build_summary_backward(
             symbol="frost_la_mamba2_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            summary_backward_cache[key] = compiled
+        return compiled
     return summary_backward_cache[key]
 
 
@@ -2529,7 +2543,8 @@ def run_summary_backward(
     tail_buffers=(),
 ) -> None:
     """Replay the backward summary: one crossing into the DSL for the prologue and kernel launches."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         float(dt_min),
         float(dt_max),
         q,

@@ -71,6 +71,8 @@ enum Role : size_t {
     DescaleV,
     ScaleO,
     AmaxO,
+    DescaleS,
+    ScaleS,
     SfQ,
     SfK,
     SfV,
@@ -84,8 +86,8 @@ constexpr std::array<const char *, NumRoles> names = {
     "q",         "k",           "v",          "o",           "lse_tensor",
     "sinks",     "seq_kv_lens", "seq_q_lens", "block_table", "block_table_v",
     "gate",      "ragged_q",    "ragged_o",   "ragged_lse",  "descale_q",
-    "descale_k", "descale_v",   "scale_o",    "amax_o",      "sf_q",
-    "sf_k",      "sf_v",        "sf_o"};
+    "descale_k", "descale_v",   "scale_o",    "amax_o",      "descale_s",
+    "scale_s",   "sf_q",        "sf_k",       "sf_v",        "sf_o"};
 enum Slot : size_t {
     QPtr,
     KPtr,
@@ -172,7 +174,7 @@ class SdpaDenseBinder {
                     flag("paged") || flag("ragged"))
                     invalid("native block-scaled output requires a non-paged unsplit dense plan");
             }
-            if (py::len(py::object(quant.attr("sf_sizes")))) mx_scales_ = std::make_unique<SdpaMxScaleBinding>(spec);
+            if (sf_count != 0) mx_scales_ = std::make_unique<SdpaMxScaleBinding>(spec);
             quant_offset_ = py::cast<int64_t>(quant.attr("scratch_offset"));
             add(quant_offset_, 8);
             has_amax_  = py::cast<bool>(quant.attr("has_amax"));
@@ -182,10 +184,14 @@ class SdpaDenseBinder {
         // Admitted split plans produce sink-free partials; combine folds it once.
         const auto dq = integer("d_qk"), dv = integer("d_v");
         const bool native_d576 =
-            !quantized_ && dq > 512 && dq <= 576 && dv > 256 && dv <= 512 && dq % 8 == 0 && dv % 8 == 0;
+            (!quantized_ && dq > 512 && dq <= 576 && dv > 256 && dv <= 512 && dq % 8 == 0 && dv % 8 == 0) ||
+            (quantized_ && !mx_scales_ && !block_output_ && dq == 576 && dv == 512);
         if (!native_d576 && (dq <= 0 || dv <= 0 || dq > 512 || dv > 512 || dq % 8 || dv % 8))
-            invalid("native dense binding requires a supported half attention head dimension pair");
-        fp32_partial_  = flag("fp32_partial");
+            invalid(quantized_ ? "native dense binding requires a supported quantized attention head dimension pair"
+                               : "native dense binding requires a supported half attention head dimension pair");
+        fp32_partial_ = flag("fp32_partial");
+        // A batch-invariant split: FP32 partials on the O port itself and a Stats region of two slabs (ms, L).
+        bi_split_      = py::hasattr(spec, "bi_split") && flag("bi_split");
         ragged_        = flag("ragged");
         ragged_q_lens_ = py::hasattr(spec, "ragged_q_lens") ? integer("ragged_q_lens") : 0;
         if (ragged_q_lens_ < 0 || ragged_q_lens_ > 2 || (ragged_q_lens_ && !ragged_))
@@ -225,9 +231,12 @@ class SdpaDenseBinder {
         tail_native_  = flag("kv_tail_native");
         causal_       = flag("causal");
         bottom_right_ = flag("causal_bottom_right");
-        if (fused_split_ && (split_ < 2 || !fp32_partial_ || quantized_ || ragged_ || paged_ || has_sink_ || seq_q_ ||
-                             seq_kv_ || !spec.attr("gate_expect").is_none()))
-            invalid("native fused split requires dense FP32 partials without lengths, a sink, or a gate");
+        // The fused split folds the FP32 partials inside the tile launch. Paged pools and per-batch KV / Q lengths
+        // only change what a chunk reads or which rows it marks dead, so they bind as in the two-launch form; a
+        // sink, a ragged-Q leg and a gate are folded by the separate combine and keep refusing the fused frame.
+        if (fused_split_ &&
+            (split_ < 2 || !fp32_partial_ || quantized_ || ragged_ || has_sink_ || !spec.attr("gate_expect").is_none()))
+            invalid("native fused split requires FP32 partials without a sink, ragged Q, or a gate");
         if (b_ <= 0 || qh_ <= 0 || kh_ <= 0 || sq_ <= 0 || sk_ <= 0 || device_ < 0 || tile_n_ <= 0 ||
             (paged_ && page_size_ <= 0))
             invalid("invalid native dense plan geometry");
@@ -253,11 +262,11 @@ class SdpaDenseBinder {
             if (combine.is_none()) invalid("native split binding requires a combine artifact");
             const auto partial_dtype = py::cast<std::string>(expect["o"]);
             const auto output_dtype  = py::cast<std::string>(combine.attr("output_dtype"));
-            if (fp32_partial_ ? partial_dtype != "float32"
-                              : ((!quantized_ && partial_dtype != output_dtype) ||
-                                 (partial_dtype != "float16" && partial_dtype != "bfloat16")))
+            if ((fp32_partial_ || bi_split_) ? partial_dtype != "float32"
+                                             : ((!quantized_ && partial_dtype != output_dtype) ||
+                                                (partial_dtype != "float16" && partial_dtype != "bfloat16")))
                 invalid("native split binding requires matching half or FP32 partials");
-            const int64_t partial_bytes = fp32_partial_ ? 4 : 2;
+            const int64_t partial_bytes = (fp32_partial_ || bi_split_) ? 4 : 2;
             combine_fn_                 = combine.attr("fn");
             combine_owner_              = combine.attr("owner");
             has_lse_                    = py::cast<bool>(combine.attr("has_stats"));
@@ -269,7 +278,7 @@ class SdpaDenseBinder {
             const auto rows      = multiply(multiply(split_, b_), multiply(qh_, sq_));
             if (lse_offset_ < multiply(multiply(rows, d_v_), partial_bytes) || lse_offset_ % 16)
                 invalid("invalid native split workspace layout");
-            workspace_bytes_ = add(lse_offset_, multiply(rows, 4));
+            workspace_bytes_ = add(lse_offset_, multiply(rows, bi_split_ ? 8 : 4));
         }
         // Plain sdpa may retain half Q/O while the compiled kernel reads FP8 K/V.
         // Cache each port's declared type; runtime binding still checks it exactly.
@@ -326,7 +335,7 @@ class SdpaDenseBinder {
             index_[slot] = static_cast<size_t>(found - order.begin());
         }
         if (quantized_) {
-            for (size_t role = first_scalar_role(); role <= AmaxO; ++role) {
+            for (size_t role = first_scalar_role(); role <= last_scalar_role(); ++role) {
                 const auto name = std::string(names[role]) + "_ptr";
                 auto found      = std::find(order.begin(), order.end(), name);
                 if (found == order.end()) invalid("native dense FP8 host has no argument " + name);
@@ -687,6 +696,11 @@ class SdpaDenseBinder {
     first_scalar_role() const {
         return !mx_scales_ ? DescaleQ : block_output_ && block_has_scale_ ? ScaleO : AmaxO;
     }
+    // Per-tensor FP8 also binds Scale_S / Descale_S (the kernels scale O by their product).
+    size_t
+    last_scalar_role() const {
+        return mx_scales_ ? AmaxO : ScaleS;
+    }
     static int64_t
     storage_span(const NativeOperandView &f) {
         if (f.observed_bytes >= 0) return f.observed_bytes;
@@ -735,8 +749,8 @@ class SdpaDenseBinder {
         if (!workspace || workspace % 16) invalid("prepared FP8 requires an aligned caller workspace");
         const auto scratch = add(workspace, quant_offset_), identity = add(scratch, 4), end = add(identity, 4);
         int64_t initialize_identity = 0;
-        std::array<int64_t, 5> pointers{};
-        for (size_t role = first_scalar_role(); role <= AmaxO; ++role) {
+        std::array<int64_t, 7> pointers{};
+        for (size_t role = first_scalar_role(); role <= last_scalar_role(); ++role) {
             const auto &f = facts[role];
             int64_t ptr;
             if (!f.filled) {
@@ -980,7 +994,7 @@ class SdpaDenseBinder {
     int gate_code_       = kDLBfloat;
     int64_t block_bytes_ = 0, output_pack_ = 1;
     size_t block_index_ = 0;
-    std::array<size_t, 5> quant_indices_;
+    std::array<size_t, 7> quant_indices_;
     std::unique_ptr<SdpaMxScaleBinding> mx_scales_;
     py::object packed_layout_, ragged_lse_layout_;
     py::tuple ragged_divs_;
@@ -996,7 +1010,7 @@ class SdpaDenseBinder {
     bool ragged_, has_total_q_ = false, ragged_lse_head_major_ = false;
     int64_t ragged_q_lens_ = 0;
     bool paged_, hnd_, v_hnd_, has_lse_, has_sink_, seq_kv_, seq_q_, shape_fixed_, lpt_fixed_, tail_native_, causal_,
-        bottom_right_, fp32_partial_, dense_flex_;
+        bottom_right_, fp32_partial_, dense_flex_, bi_split_ = false;
     bool combine_q_lens_ = false;
     bool fused_split_    = false;
 };
@@ -1015,10 +1029,15 @@ init_sdpa_dense_binding(py::module_ &m) {
         .def_prop_ro_static("supports_combine_q_lens", [](py::object) { return true; })
         .def_prop_ro_static("supports_ragged_q_lens", [](py::object) { return true; })
         .def_prop_ro_static("supports_quantized_split_sink", [](py::object) { return true; })
+        .def_prop_ro_static("supports_fp8_d576", [](py::object) { return true; })
         .def_prop_ro_static("supports_native_d576", [](py::object) { return true; })
         .def_prop_ro_static("supports_d576_envelope", [](py::object) { return true; })
         .def_prop_ro_static("supports_fused_split", [](py::object) { return true; })
+        // The fused split over paged pools and per-batch KV / Q lengths (the Python side declines the in-launch
+        // reduction of such a decode plan on an extension without it).
+        .def_prop_ro_static("supports_fused_split_paged", [](py::object) { return true; })
         .def_prop_ro_static("supports_mixed_fp8_kv", [](py::object) { return true; })
+        .def_prop_ro_static("supports_fp8_s_scales", [](py::object) { return true; })
         // The SM90 D128 causal claim counter's binder role (claim_counter spec flag): the adapter keeps a causal plan
         // on its static schedules on an older extension instead of launching a counter kernel whose counter pointer is
         // 0.

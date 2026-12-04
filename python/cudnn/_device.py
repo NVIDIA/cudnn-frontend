@@ -184,7 +184,7 @@ class DeviceInfo:
 
     Exposes both forms of compute capability that callers consume — the
     ``(major, minor)`` tuple and the packed ``sm_version`` int — plus the SM
-    count, the opt-in / oversized per-CTA SMEM ceilings, the L2 size and the name.
+    count, the per-SM and opt-in / oversized per-CTA SMEM ceilings, the L2 size, the memory size and the name.
     """
 
     def __init__(self, ordinal: int):
@@ -216,6 +216,13 @@ class DeviceInfo:
         return int(_ck(*drv.cuDeviceGetAttribute(drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, _device_handle(self.ordinal))))
 
     @functools.cached_property
+    def shared_memory_per_multiprocessor(self) -> int:
+        drv = _driver()
+        return int(
+            _ck(*drv.cuDeviceGetAttribute(drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR, _device_handle(self.ordinal)))
+        )
+
+    @functools.cached_property
     def oversized_shared_memory_per_block(self) -> int:
         """Per-CTA SMEM ceiling in the *oversized* carveout (327 KiB vs the 227 KiB
         opt-in limit on SM 10.7), which the part gives by shrinking L1 to 8 kB —
@@ -242,6 +249,12 @@ class DeviceInfo:
     def l2_cache_bytes(self) -> int:
         drv = _driver()
         return int(_ck(*drv.cuDeviceGetAttribute(drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, _device_handle(self.ordinal))))
+
+    @functools.cached_property
+    def total_memory(self) -> int:
+        """Device memory in bytes, the ceiling of any one allocation on this GPU."""
+        drv = _driver()
+        return int(_ck(*drv.cuDeviceTotalMem(_device_handle(self.ordinal))))
 
     @functools.cached_property
     def device_name(self) -> str:

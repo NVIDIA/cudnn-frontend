@@ -29,6 +29,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
+from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
 from cudnn.frost.compiled_cache import compile_cached
 
@@ -564,6 +565,7 @@ def build_uncut_forward(
     ragged_chain_rows=0,
     ragged_enable=None,
     ragged_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags and bound, the d_v split, state and checkpoint
     presence, device) the uncut forward launch over the buffers of one plan.  The placeholders repeat the marks of the
@@ -620,7 +622,7 @@ def build_uncut_forward(
         fold_rows,
         (int(ragged_pieces), int(ragged_unit_chunks), int(ragged_chain_rows)),
     )
-    if key not in uncut_forward_cache:
+    if compile_host is not None or key not in uncut_forward_cache:
         prefill_module = gdn2_prep_prefill_f16 if prep else gdn2_prefill_f16
         prefill_cfg = prefill_module.build_cfg(
             io_dtype,
@@ -847,7 +849,7 @@ def build_uncut_forward(
                     leading_dim=3
                 ),
             ]
-        uncut_forward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_forward_host,
             int(b_t),
             int(num_sm),
@@ -896,6 +898,9 @@ def build_uncut_forward(
             symbol="frost_la_gdn2_uncut_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_forward_cache[key] = compiled
+        return compiled
     return uncut_forward_cache[key]
 
 
@@ -947,7 +952,8 @@ def run_uncut_forward(
 ) -> None:
     """Replay the uncut forward: one crossing into the DSL for the prologue and prefill launches.  The plan validated the
     contract at build, so nothing here raises."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         int(checkpoint_every_n_tokens),
         float(scale),
         int(work_items.shape[0]) if item_limit is None else int(item_limit),
@@ -1233,6 +1239,7 @@ def build_uncut_summary(
     tail_chain_rows=0,
     tail_scalars=(),
     tail_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the uncut summary launch over the buffers of one plan."""
     DK, DV = k.shape[2], v.shape[2]
@@ -1268,7 +1275,7 @@ def build_uncut_summary(
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
     )
-    if key not in uncut_summary_cache:
+    if compile_host is not None or key not in uncut_summary_cache:
         flags = dict(
             l2norm=use_qk_l2norm,
             safe_gate=safe_gate,
@@ -1345,7 +1352,7 @@ def build_uncut_summary(
             ]
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        uncut_summary_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_summary_host,
             io_dtype,
             int(b_t),
@@ -1377,6 +1384,9 @@ def build_uncut_summary(
             symbol="frost_la_gdn2_uncut_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_summary_cache[key] = compiled
+        return compiled
     return uncut_summary_cache[key]
 
 
@@ -1405,7 +1415,8 @@ def run_uncut_summary(
     tail_buffers=(),
 ) -> None:
     """Replay the uncut summary: one crossing into the DSL."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         k,
         v,
         gate,

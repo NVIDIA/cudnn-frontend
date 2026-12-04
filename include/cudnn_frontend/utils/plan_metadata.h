@@ -127,8 +127,11 @@ binding_read_bytes(Tensor_attributes const &tensor) {
 struct PlanMetadata {
     std::unordered_set<uid_t> uids;
     std::unordered_map<uid_t, Tensor_attributes::pass_by_values_t> scalars;
+    std::unordered_set<uid_t> runtime_scalars;  // caller-bindable subset of scalars
+    bool runtime_scalars_recorded = false;      // false: older payload, ownership unknown
     Workspace workspace;
     std::unordered_map<uid_t, std::pair<int64_t, int64_t>> aligned;
+    std::unordered_set<uid_t> ragged_aligned;
     Replacements replacements;
     std::unordered_map<uid_t, std::shared_ptr<Tensor_attributes>> tensors;
     std::vector<std::pair<std::shared_ptr<Tensor_attributes>, char>> dumps;
@@ -354,11 +357,46 @@ parse(json const &j) {
         }
     }
 
+    if (j.contains("ragged_aligned_operands")) {
+        auto const &values = j.at("ragged_aligned_operands");
+        require(values.is_array(), "Serialized ragged aligned operands must be a UID array");
+        for (auto const &value : values) {
+            auto const key = integer(value);
+            require(result.aligned.count(key) != 0, "Serialized ragged alignment has no aligned operand");
+            require(result.ragged_aligned.insert(key).second, "Serialized ragged alignment UID is repeated");
+        }
+    }
+    for (auto const &[key, alignment] : result.aligned) {
+        (void)alignment;
+        auto const tensor = result.tensors.find(key);
+        if (tensor == result.tensors.end()) continue;
+        bool const ragged = tensor->second->get_ragged_offset() != nullptr;
+        if (j.contains("ragged_aligned_operands")) {
+            require((result.ragged_aligned.count(key) != 0) == ragged,
+                    "Serialized ragged alignment disagrees with tensor addressing");
+        } else if (ragged) {
+            // Legacy structured blobs already contain enough information. Opaque
+            // legacy blobs keep their existing dense-stride validation.
+            result.ragged_aligned.insert(key);
+        }
+    }
+
     // Legacy tensor records may have reconstructed scalar owners after the top-level maps were read.
     for (auto const &[key, value] : result.scalars) {
         (void)value;
         require(result.workspace.count(key) == 0 && destinations.count(key) == 0,
                 "Serialized scalar UID has another binding owner");
+    }
+
+    if (j.contains("runtime_scalar_uids")) {
+        result.runtime_scalars_recorded = true;
+        auto const &values              = j.at("runtime_scalar_uids");
+        require(values.is_array(), "Serialized runtime_scalar_uids must be an integer array");
+        for (auto const &value : values) {
+            auto const key = integer(value);
+            require(result.scalars.count(key) != 0, "Serialized runtime scalar UID has no scalar value");
+            require(result.runtime_scalars.insert(key).second, "Serialized runtime scalar UID is repeated");
+        }
     }
 
     if (j.contains("tensors_to_dump")) {

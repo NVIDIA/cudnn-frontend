@@ -29,6 +29,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
+from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
 from cudnn.frost.compiled_cache import compile_cached
 
@@ -451,6 +452,7 @@ def build_warmup_forward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the warmup or uncut forward launch over the buffers of one plan."""
     _HQ, DK = q.shape[1], q.shape[2]
@@ -512,7 +514,7 @@ def build_warmup_forward(
             else None
         ),
     )
-    if key not in warmup_forward_cache:
+    if compile_host is not None or key not in warmup_forward_cache:
         prefill_cfg = mamba2_prefill_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -672,7 +674,7 @@ def build_warmup_forward(
                 ),
                 from_dlpack(DeviceView(256, fold_shape, dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        warmup_forward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             warmup_forward_host,
             facts.split,
             facts.b_t,
@@ -735,8 +737,10 @@ def build_warmup_forward(
             symbol="frost_la_mamba2_warmup_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
-    compiled = warmup_forward_cache[key]
-    return compiled, facts
+        if compile_host is None:
+            warmup_forward_cache[key] = compiled
+        return compiled, facts
+    return warmup_forward_cache[key], facts
 
 
 def run_warmup_forward(
@@ -780,7 +784,8 @@ def run_warmup_forward(
     ragged_buffers=(),
 ) -> None:
     """Replay the warmup or uncut forward: one crossing into the DSL for the table, prologue and prefill launches."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         facts.n_heads_out,
         facts.n_tiles,
         facts.ideal_chunks,
@@ -1059,6 +1064,7 @@ def build_recompute(
     tail_chain_rows=0,
     tail_scalars=(),
     tail_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the recompute launch (the state chain alone) over the buffers of one plan."""
     _HK, DK = k.shape[1], k.shape[2]
@@ -1108,7 +1114,7 @@ def build_recompute(
             else None
         ),
     )
-    if key not in recompute_cache:
+    if compile_host is not None or key not in recompute_cache:
         recompute_cfg = mamba2_recompute_f16.build_cfg(
             io_dtype,
             state_dtype,
@@ -1192,7 +1198,7 @@ def build_recompute(
                 from_dlpack(buffers["seed"], assumed_align=4).mark_layout_dynamic(leading_dim=3) if buffers["seed"] is not None else None,
                 from_dlpack(buffers["final_state"], assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        recompute_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             recompute_host,
             facts.split,
             facts.b_t,
@@ -1246,8 +1252,10 @@ def build_recompute(
             symbol="frost_la_mamba2_recompute_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
-    compiled = recompute_cache[key]
-    return compiled, facts
+        if compile_host is None:
+            recompute_cache[key] = compiled
+        return compiled, facts
+    return recompute_cache[key], facts
 
 
 def run_recompute(
@@ -1282,7 +1290,8 @@ def run_recompute(
     tail_buffers=(),
 ) -> None:
     """Replay the recompute: one crossing into the DSL for the table, prologue and kernel launches."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         facts.n_heads_out,
         facts.n_tiles,
         facts.ideal_chunks,

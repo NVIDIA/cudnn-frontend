@@ -41,6 +41,7 @@ import torch
 
 import cudnn
 from frost_test_utils import cuda_launch_counts, requires_dsl, requires_rubin, requires_sm80, select_engine
+from frost_test_utils import packed_offsets_rows  # noqa: F401
 from test_sdpa_bwd_dsl_sm107 import _adapter
 from test_sdpa_bwd_fp8_sm107 import _AMAX, _AMAX_DS_TOL, _DS_KNOBS, _FP8_GRAD_TOL, _SCALARS, _ds_dtype_code, ds_knob  # noqa: F401  (ds_knob: fixture by import)
 from test_sdpa_bwd_thd_sm107 import (
@@ -58,7 +59,7 @@ from test_sdpa_bwd_thd_sm107 import test_stage3_thd_band_arithmetic as _band_ari
 
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_FP32
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.usefixtures("packed_offsets_rows")]
 
 _ENGINE = "sdpa_bwd_sm107_fp8"
 _D = 256

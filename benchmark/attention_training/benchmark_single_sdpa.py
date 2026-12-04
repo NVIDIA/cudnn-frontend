@@ -414,7 +414,7 @@ def parse_args():
         default="bshd",
         choices=["bshd", "thd"],
         help="thd: packed variable-length (ragged) Q/K/V/O/Stats with per-sequence lengths and a padding mask; "
-        "cudnn / cudnn_oss / cudnn_auto at bfloat16 / float16 only. --batch_size is the sequence count, "
+        "cudnn / cudnn_oss / cudnn_auto at bfloat16 / float16 / fp8 only. --batch_size is the sequence count, "
         "--q_seqlen / --kv_seqlen the longest sequence",
     )
     parser.add_argument(
@@ -746,8 +746,12 @@ else:
     thd = args.layout == "thd"
     thd_buffers = {}
     if thd:
-        if not is_cudnn_fe or args.data_type not in ("bfloat16", "float16"):
-            exit_unsupported("--layout thd is wired for the cudnn / cudnn_oss / cudnn_auto legs at bfloat16 / float16 only")
+        if not is_cudnn_fe or args.data_type not in ("bfloat16", "float16", "fp8"):
+            # MXFP8 THD needs per-sequence 128-row scale-factor tiles, and the backend's THD MXFP8 forward is known to
+            # return NaN or hang (see exec_sdpa_mxfp8_thd in test/python/sdpa/mxfp8.py), so it is not wired here.
+            exit_unsupported("--layout thd is wired for the cudnn / cudnn_oss / cudnn_auto legs at bfloat16 / float16 / fp8 only")
+        if o_block_scale:
+            exit_unsupported("--layout thd does not serve a block-scaled O (fp8_nvfp4 / fp8_mxfp8); the forward engines decline it")
         args.skip_ref = True  # the reference path is dense
         _lo = max(1, math.ceil(args.thd_min_fill * q_seqlen))
         thd_q_lens = torch.randint(_lo, q_seqlen + 1, (batch_size,), generator=torch.Generator().manual_seed(0))
@@ -907,10 +911,14 @@ else:
             dQuery = torch.empty_like(query)
             dKey = torch.empty_like(key)
             dValue = torch.empty_like(value)
+
         # dO in O's memory format (BSHD-physical): torch.randn(output.shape) would
         # allocate BHSD-contiguous and hand every backward a gradient laid out
         # differently from the activations.
-        dOutput = torch.randn(batch_size, q_seqlen, num_q_heads, head_dim_vo, dtype=randn_dtype, device=device).to(target_dtype).transpose(1, 2)
+        def new_cudnn_doutput():
+            return torch.randn(batch_size, q_seqlen, num_q_heads, head_dim_vo, dtype=randn_dtype, device=device).to(target_dtype).transpose(1, 2)
+
+        dOutput = new_cudnn_doutput()
         stats = _new_stats()
         if is_dropout:
             dropout_seed = torch.full((1, 1, 1, 1), 123456, dtype=torch.int64, device="cuda")
@@ -937,6 +945,12 @@ else:
             q_fwd = graph_fwd.tensor_like(query).set_data_type(cudnn.data_type.FP8_E4M3)
             k_fwd = graph_fwd.tensor_like(key).set_data_type(cudnn.data_type.FP8_E4M3)
             v_fwd = graph_fwd.tensor_like(value).set_data_type(cudnn.data_type.FP8_E4M3)
+            thd_kwargs = {}
+            if thd:
+                thd_fwd = {name: graph_fwd.tensor_like(t) for name, t in thd_buffers.items()}
+                for t, name in ((q_fwd, "q"), (k_fwd, "k"), (v_fwd, "v")):
+                    t.set_ragged_offset(thd_fwd[name])
+                thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_fwd["seq_len_q"], seq_len_kv=thd_fwd["seq_len_kv"], **thd_totals)
 
             descale_q_fwd = graph_fwd.tensor_like(descale_q_gpu)
             descale_k_fwd = graph_fwd.tensor_like(descale_k_gpu)
@@ -970,6 +984,7 @@ else:
                 right_bound=right_bound,
                 # dropout=dropout_tuple if is_dropout else None,
                 **({"sf_o": sf_o_fwd} if o_block_scale else {}),
+                **thd_kwargs,
             )
         elif args.data_type == "mxfp8":
             q_fwd = graph_fwd.tensor_like(query)
@@ -1180,6 +1195,12 @@ else:
                 scale_dK_bwd = graph_bwd.tensor_like(scale_dK_gpu)
                 scale_dV_bwd = graph_bwd.tensor_like(scale_dV_gpu)
                 scale_dP_bwd = graph_bwd.tensor_like(scale_dP_gpu)
+                thd_kwargs = {}
+                if thd:
+                    thd_bwd = {name: graph_bwd.tensor_like(t) for name, t in thd_buffers.items()}
+                    for t, name in ((q_bwd, "q"), (k_bwd, "k"), (v_bwd, "v"), (o_bwd, "o"), (dO_bwd, "o"), (stats_bwd, "stats")):
+                        t.set_ragged_offset(thd_bwd[name])
+                    thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_bwd["seq_len_q"], seq_len_kv=thd_bwd["seq_len_kv"], **thd_totals)
 
                 (
                     dQ_bwd,
@@ -1218,6 +1239,7 @@ else:
                     left_bound=left_bound,
                     dropout=dropout_tuple if is_dropout else None,
                     use_deterministic_algorithm=args.deterministic_bwd,
+                    **thd_kwargs,
                 )
             elif args.data_type == "mxfp8":
                 # MXFP8 backward requires transposed tensor views and scale factors
@@ -1365,21 +1387,18 @@ else:
                 amax_dK_bwd.set_output(True).set_dim(amax_dK_gpu.size()).set_stride(amax_dK_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
                 amax_dV_bwd.set_output(True).set_dim(amax_dV_gpu.size()).set_stride(amax_dV_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
                 amax_dP_bwd.set_output(True).set_dim(amax_dP_gpu.size()).set_stride(amax_dP_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
+                if thd:
+                    for t, name in ((dQ_bwd, "q"), (dK_bwd, "k"), (dV_bwd, "v")):
+                        t.set_ragged_offset(thd_bwd[name])
             elif args.data_type == "mxfp8":
                 # MXFP8 backward outputs in BFLOAT16
                 dQ_bwd.set_output(True).set_dim(dQuery.size()).set_stride(dQuery.stride()).set_data_type(cudnn.data_type.BFLOAT16)
                 dK_bwd.set_output(True).set_dim(dKey.size()).set_stride(dKey.stride()).set_data_type(cudnn.data_type.BFLOAT16)
                 dV_bwd.set_output(True).set_dim(dValue.size()).set_stride(dValue.stride()).set_data_type(cudnn.data_type.BFLOAT16)
-                # The gradients are half precision, so the amax_dQ/dK/dV outputs
-                # carry no information a consumer needs; the FROST MXFP8 backward
-                # engine does not produce them and declines a graph that asks.
-                # Leave them virtual under cudnn_oss (dims are still required by
-                # validate()); the native backend path keeps requesting them.
-                mxfp8_amax_requested = args.sdpa_backend != "cudnn_oss"
+                # amax_dQ/dK/dV stay virtual on every leg, as Transformer Engine builds this graph (the gradients
+                # are half precision); validate() still needs their dims.
                 for _amax_t, _amax_gpu in ((amax_dQ_bwd, amax_dQ_gpu), (amax_dK_bwd, amax_dK_gpu), (amax_dV_bwd, amax_dV_gpu)):
                     _amax_t.set_dim(_amax_gpu.size()).set_stride(_amax_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
-                    if mxfp8_amax_requested:
-                        _amax_t.set_output(True)
             else:
                 dQ_bwd.set_output(True).set_dim(dQuery.size()).set_stride(dQuery.stride())
                 dK_bwd.set_output(True).set_dim(dKey.size()).set_stride(dKey.stride())
@@ -1499,10 +1518,6 @@ else:
                     dK_bwd: dKey,
                     dV_bwd: dValue,
                 }
-                if mxfp8_amax_requested:
-                    variant_pack_bwd[amax_dQ_bwd] = amax_dQ_gpu
-                    variant_pack_bwd[amax_dK_bwd] = amax_dK_gpu
-                    variant_pack_bwd[amax_dV_bwd] = amax_dV_gpu
                 workspace = torch.empty(
                     max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
                     device="cuda",
@@ -1885,9 +1900,8 @@ else:
             amax_dP_gpu = torch.zeros(1, 1, 1, 1, dtype=torch.float, device=device)
 
         query, key, value = preprocess_qkv(query, key, value, args.sdpa_backend)
-        dOutput = torch.randn(*query.shape[:-1], head_dim_vo, dtype=randn_dtype, device=device).to(target_dtype)
-
         if is_cudnn_fe:
+            dOutput = new_cudnn_doutput()
             if args.data_type == "mxfp8":
                 if o_block_scale == 16:
                     # FP4 O: the packed byte container (two E2M1 per byte).
@@ -2074,6 +2088,8 @@ else:
                 if run_bwd:
                     variant_pack_bwd[seed_bwd] = dropout_seed
                     variant_pack_bwd[offset_bwd] = dropout_offset
+        else:
+            dOutput = torch.randn(*query.shape[:-1], head_dim_vo, dtype=randn_dtype, device=device).to(target_dtype)
 
         l2_flush_buffer.zero_()
 

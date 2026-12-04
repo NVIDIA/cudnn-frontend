@@ -116,6 +116,97 @@ def test_a_kernel_with_many_arguments_is_recorded():
     assert type(recording).__name__ == "_Recording"
 
 
+def test_float_arguments_are_replayed_bit_for_bit():
+    """A kernel's float arguments reach a replay with their bits, the infinities and NaN that JSON cannot carry included."""
+    import math
+    import struct
+
+    import tvm_ffi
+
+    from cudnn.cpp_launcher import launch, cpp_launched
+
+    values = (math.inf, -math.inf, math.nan, -0.0, 0.1, 5e-324)
+    bits = [struct.pack("d", v) for v in values]
+    seen = []
+    sink = tvm_ffi.convert(lambda *got: seen.append([struct.pack("d", v) for v in got]))
+
+    @cpp_launched
+    def api(x):
+        launch(sink, *values)
+        return x
+
+    x = torch.zeros(8, device="cuda")
+    for _ in range(4):
+        assert api(x) is x
+    assert seen == [bits] * 4
+    (recording,) = api.recordings.values()
+    assert type(recording).__name__ == "_Recording"
+
+
+class OddFloat(float):
+    """A float whose truth value and repr say nothing of its value."""
+
+    def __bool__(self):
+        raise ValueError("no truth value")
+
+    def __repr__(self):
+        return "odd"
+
+
+@pytest.mark.parametrize("number", ["float", "numpy.float32", "numpy.float64", "OddFloat"])
+def test_a_negative_zero_argument_is_not_the_recorded_zero(number):
+    """0.0 and -0.0 compare equal and are different kernel arguments: each has its own recording, whatever the float's type."""
+    import struct
+
+    import numpy
+    import tvm_ffi
+
+    from cudnn.cpp_launcher import launch, cpp_launched
+
+    number = {"float": float, "numpy.float32": numpy.float32, "numpy.float64": numpy.float64, "OddFloat": OddFloat}[number]
+    seen = []
+    sink = tvm_ffi.convert(lambda got: seen.append(struct.pack("d", got)))
+
+    @cpp_launched
+    def api(x, scale):
+        launch(sink, float(scale))
+        return x
+
+    x = torch.zeros(8, device="cuda")
+    scales = [number(v) for v in (0.0, 0.0, 0.0, -0.0, -0.0, -0.0, 1.0, 1.0, 2.0, 2.0)]
+    for scale in scales:
+        assert api(x, scale) is x
+    assert seen == [struct.pack("d", scale) for scale in scales]
+    assert [type(r).__name__ for r in api.recordings.values()] == ["_Recording"] * 4
+
+
+def test_a_number_that_gives_no_double_is_keyed_by_its_value():
+    import struct
+
+    import numpy
+    import tvm_ffi
+
+    from cudnn.cpp_launcher import launch, cpp_launched
+
+    class NoDouble(numpy.float32):
+        def __float__(self):
+            raise TypeError("no double")
+
+    seen = []
+    sink = tvm_ffi.convert(lambda got: seen.append(struct.pack("d", got)))
+
+    @cpp_launched
+    def api(x, scale):
+        launch(sink, scale.item())
+        return x
+
+    x = torch.zeros(8, device="cuda")
+    for value in (0.5, 0.5, 0.5, 0.25, 0.25):
+        assert api(x, NoDouble(value)) is x
+    assert seen == [struct.pack("d", value) for value in (0.5, 0.5, 0.5, 0.25, 0.25)]
+    assert [type(r).__name__ for r in api.recordings.values()] == ["_Recording"] * 2
+
+
 def test_a_recorded_function_called_inside_a_recording_runs_its_python():
     """A function with a recording of its own, called while another call is recorded, runs its Python: a replay's launches
     are made in C++, where the outer recording would not see them."""
@@ -428,6 +519,37 @@ def test_equal_values_of_other_types_are_other_signatures():
     assert len(keys) == 6
 
 
+def test_a_sequence_argument_is_keyed_by_its_values_and_their_types():
+    from cudnn.cpp_launcher import _key
+
+    x = torch.ones(8, device="cuda")
+    sequences = ((256, 256), (256, 128), (256.0, 256.0), (True, 256), [256, 256], (256, (1, 2)), (256, (1, 2.0)))
+    assert len({_key([x, sequence], (), None) for sequence in sequences}) == len(sequences)
+    assert _key([x, (256, 256)], (), None) == _key([x, (256, 256)], (), None)
+    with pytest.raises(TypeError):
+        _key([x, (256, x)], (), None)
+
+
+def test_the_recordings_used_last_are_kept(monkeypatch):
+    from cudnn import cpp_launcher
+
+    monkeypatch.setattr(cpp_launcher, "MAX_RECORDINGS", 2)
+    calls = []
+    api = make_api(calls)
+    first, second, third = (torch.randn(n, device="cuda") for n in (256, 512, 768))
+    for x in (first, second):
+        for _ in range(3):
+            api(x, alpha=1.0)
+    api(first, alpha=1.0)
+    for _ in range(3):
+        api(third, alpha=1.0)
+    recorded = len(calls)
+    api(first, alpha=1.0)
+    assert len(calls) == recorded  # still replayed: the signature dropped was the one used least recently
+    api(second, alpha=1.0)
+    assert len(calls) == recorded + 1
+
+
 def test_verify_mode_checks_every_call(monkeypatch):
     """In verify mode a call is recorded and replayed on copies of its arguments, and has to come out the same."""
     import itertools
@@ -469,6 +591,32 @@ def test_verify_mode_checks_every_call(monkeypatch):
     assert cpp_launcher.VERIFIED["matched"] == matched + 2
 
 
+def test_verify_mode_takes_a_nan_argument_as_unchanged(monkeypatch):
+    """A NaN is not equal to itself, and it is the same argument in the call and in its replay."""
+    import math
+
+    import numpy
+    import tvm_ffi
+
+    from cudnn import cpp_launcher
+    from cudnn.cpp_launcher import launch, cpp_launched
+
+    monkeypatch.setattr(cpp_launcher, "VERIFY", True)
+    monkeypatch.setattr(cpp_launcher, "VERIFIED", cpp_launcher.VERIFIED.copy())
+    sink = tvm_ffi.convert(lambda got: None)
+
+    @cpp_launched
+    def api(x, scale):
+        launch(sink, float(scale))
+        return x
+
+    matched = cpp_launcher.VERIFIED["matched"]
+    x = torch.zeros(8, device="cuda")
+    for nan in (math.nan, float("nan"), numpy.float32("nan"), numpy.float64("nan")):
+        assert api(x, nan) is x
+    assert cpp_launcher.VERIFIED["matched"] == matched + 4
+
+
 def test_a_call_keys_the_same_however_its_arguments_are_passed():
     from cuda.bindings import driver as cuda
 
@@ -497,9 +645,29 @@ def test_a_shape_that_does_not_repeat_is_only_counted(monkeypatch):
     from cudnn import cpp_launcher
 
     monkeypatch.setattr(cpp_launcher, "HOT_CALLS", 16)
-    monkeypatch.setattr(cpp_launcher, "_key", lambda *a: pytest.fail("a shape seen fewer than 8 times was keyed"))
+    monkeypatch.setattr(cpp_launcher, "signature", lambda *a: pytest.fail("a shape seen fewer than 8 times was keyed"))
     calls = []
     api = make_api(calls)
     for n in range(256, 256 + 3000):
         api(torch.zeros(n, device="cuda"), alpha=1.0)
     assert len(calls) == 3000 and not api.recordings
+
+
+@pytest.mark.parametrize("mode", ["1", "verify"])
+def test_a_call_without_torch_runs_the_function(mode):
+    """A process that cannot import torch (a JAX-only one) gets the function's own call."""
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import sys\n"
+        "sys.modules['torch'] = None\n"
+        "from cudnn import cpp_launcher\n"
+        "api = cpp_launcher.cpp_launched(lambda x, alpha=1.0: x * alpha)\n"
+        "n = 2 * cpp_launcher.HOT_CALLS\n"
+        "assert [api(3, alpha=2.0) for _ in range(n)] == [6.0] * n\n"
+    )
+    env = {**os.environ, "CUDNN_FRONTEND_CPP_LAUNCHER": mode}
+    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -58,7 +58,7 @@ _SLOT = 7  # engines/manifest.py: EngineSlot(7) -> FROST_SDPA_BWD_ID_BASE + 7 (s
 _ENGINE_ID = 20_607
 _D = 256
 _SM100_CC = (10, 0)
-_SM_RANGE = (100, 106)  # the SM100 MXFP8 row's range; 107+ is the native Rubin row's
+_SM_RANGE = (100, 106)  # 107+ is the native Rubin row's
 _DTYPES = (torch.bfloat16, torch.float16)
 _DTYPE_IDS = ("bf16", "fp16")
 _KERNEL_FILE = "sm100/d256_f16_2x2/kernel.py"
@@ -119,7 +119,7 @@ def test_engine_is_registered_and_offered_by_default():
 def test_capabilities_match_what_is_implemented():
     """The row claims exactly what the accept tests run; every deferral is pinned False with its reject test."""
     c = _spec().capabilities
-    assert (c.sm_lo, c.sm_hi) == _SM_RANGE, "SM100 / SM103 (cc 10.0-10.6); the native Rubin row owns 107+"
+    assert (c.sm_lo, c.sm_hi) == _SM_RANGE and c.sm_extra == frozenset({110}), "SM100 / SM103 (cc 10.0-10.6) plus Thor; the native Rubin row owns 107-109"
     assert c.d == frozenset({128, *range(192, 257, 8)}) and not c.d_envelope and c.dqk_ge_dv
     assert c.declaration_check is not None, "only D256, D192x128 and the dense D_V in {192, 256} envelope pairs are qualified"
     assert c.dtypes == frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16})
@@ -295,7 +295,7 @@ def test_deterministic_follows_the_claim(monkeypatch):
     assert (_decline_reason(monkeypatch, use_deterministic_algorithm=True) is None) == claimed
 
 
-@pytest.mark.parametrize("cc", [(10, 7), (11, 0), (12, 0), (8, 0), (9, 0)], ids=["sm107", "sm110", "sm120", "sm80", "sm90"])
+@pytest.mark.parametrize("cc", [(10, 7), (11, 5), (12, 0), (8, 0), (9, 0)], ids=["sm107", "sm115", "sm120", "sm80", "sm90"])
 def test_reject_other_arch_lines(monkeypatch, cc):
     reason = _decline_reason(monkeypatch, cc=cc)
     assert reason is not None and "SM100-106" in reason, reason

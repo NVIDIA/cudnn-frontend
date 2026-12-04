@@ -4,6 +4,8 @@
 """Fit placement-table entries from a frozen study and score them on its holdout.
 
     python benchmark/placement_gen/gen.py <study.json> [--emit]
+    python benchmark/placement_gen/gen.py <study.json> --constrained [--two-feature] [--rules-out RULES.json] [--emit]
+    python benchmark/placement_gen/gen.py <study.json> --score RULES.json <holdout.jsonl ...>
 
 A study JSON names the row, device, dtype, harness adapter, head pair and the train / holdout JSONL files written by the
 study drivers (one record per (case, leg) with ``ms``, ``plan``, ``case``). Each case is turned into graph facts and
@@ -13,9 +15,21 @@ exactly the class a graph looks up.
 Per class, every scalar in ``placement_table.FEATURES`` is fit monotonically: ``always`` (FROST never loses beyond the
 margin), ``never`` (it never wins), or a threshold halfway between the last training loss and the first win past it, in
 the direction that keeps more wins. The feature with the lowest training regret is kept and recorded in the entry; the
-frozen holdout, run once at the frozen head, remains the independent qualification. A class whose
+frozen holdout, run once at the frozen head, remains the independent qualification. ``--emit`` leaves out an entry that placement
+without it, with the rest of the study's block installed, already answers the same way on every train cell of the study (the hand
+rules, a transfer or the verify fallback), so the table holds only entries that change a verdict; on / off-tile twins are left out
+together or kept together. A class whose
 wins and losses interleave so that neither direction keeps a win is reported as NON-MONOTONE and gets no entry: split
 the class (add a key field) rather than fitting around it.
+
+``--constrained`` fits under the holdout criterion instead (AGENTS.md S12). It needs the measured default leg (``cudnn_auto``).
+A rule's changed cells are those whose verdict differs from the default; it is feasible when they run at geomean <= 1.0 and
+worst <= 1.05 against that leg. The feasible rule with the lowest training regret wins (ties: fewer changed cells, then
+``cost``). With ``--two-feature``, a single-feature rule may also carry a second condition, ``ge`` on KV or query tokens
+(``Entry.also``); a single-feature rule wins a tie. No feasible rule means no entry. ``--score`` scores frozen rules on a
+holdout once: per class, changed cells at geomean <= 1.0 and worst <= 1.10; a twin (on / off the KV tile) passes when both
+sides pass with at least one changed cell, and is printed with a second verdict that tolerates a vacuous side (no changed cell:
+the side keeps its existing entry) as long as no side fails (AGENTS.md S12).
 """
 
 from __future__ import annotations
@@ -37,9 +51,10 @@ _DTYPES = {"bf16": cudnn.data_type.BFLOAT16, "f16": cudnn.data_type.HALF}
 def _facts_inference(c, s):
     """Inference harness: q tokens per request, dense or paged KV, head pair and mask (case fields, else the study default).
     ``mask`` "none" is a non-causal context; any other value is the harness's causal band, bottom-right (a square reads the
-    same from either corner)."""
+    same from either corner). A single-row decode carries no band unless windowed, as the harness builds it: its bottom-right
+    band would cover the KV tail and admit a split the executed graph cannot take off the tile."""
     paged = c.get("layout", s.get("layout", "dense")) == "paged"
-    causal = c.get("mask", "causal") != "none"
+    causal = c.get("mask", "causal") != "none" and (c["q"] > 1 or c.get("window") is not None)
     return SdpaGraphFacts(
         b=c["b"],
         h_q=c["hq"],
@@ -59,6 +74,50 @@ def _facts_inference(c, s):
         thd=bool(c.get("thd", False)),
         max_total_seq_len_q=None,
         device_cc=tuple(s["device_cc"]),
+        has_bias=False,
+        has_dropout=False,
+        right_band_widening=False,
+    )
+
+
+def _facts_inference_context(c, s):
+    """Inference harness, context phase over paged KV (``layout`` "paged"): THD Q / O with the harness's own per-request lengths
+    and declared total (``request_lens``, ``--cudnn_total_q``), and K / V in its head-major page pool. Case fields follow the
+    harness's flags (``q``, ``kv``, ``page``, ``qfill``, ``fill``, ``total_q``)."""
+    from argparse import Namespace
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from benchmark.attention_inference.benchmark_single_attention import request_lens
+
+    if c.get("layout", s.get("layout")) != "paged" or c.get("phase", "context") != "context":
+        raise ValueError("inference_context reads the harness's paged context phase only")
+    d_qk, d_v, page = c.get("d_qk", c.get("dqk", s.get("d_qk"))), c.get("d_v", c.get("dv", s.get("d_v"))), c.get("page", 64)
+    args = Namespace(batch_size=c["b"], q_tokens=c["q"], kv_len=c["kv"], phase="context", kv_min_fill=c.get("fill", 1.0), q_min_fill=c.get("qfill", 1.0))
+    q_lens, _ = request_lens(args)
+    causal = c.get("causal", True)
+    return SdpaGraphFacts(
+        b=c["b"],
+        h_q=c["hq"],
+        h_kv=c["hkv"],
+        s_q=c["q"],
+        s_kv=c["kv"],
+        d_qk=d_qk,
+        d_v=d_v,
+        dtype=_DTYPES[s["dtype"]],
+        causal=causal,
+        bottom_right=causal,
+        window_left=c.get("window"),
+        has_sink=bool(c.get("sink")),
+        has_paged_kv=True,
+        page_size=page,
+        k_t=SimpleNamespace(get_stride=lambda: (page * d_qk * c["hkv"], page * d_qk, d_qk, 1)),
+        padded=True,
+        thd=True,
+        max_total_seq_len_q=int(q_lens.sum()) if c.get("total_q", "exact") == "exact" else None,
+        device_cc=tuple(s["device_cc"]),
+        device_sm_count=s.get("device_sm_count"),
         has_bias=False,
         has_dropout=False,
         right_band_widening=False,
@@ -89,6 +148,7 @@ def _facts_training(c, s):
         has_bias=False,
         has_dropout=False,
         right_band_widening=False,
+        deterministic=bool(c.get("det", False)),
     )
 
 
@@ -105,7 +165,7 @@ def _facts_recorded(c, s):
     return SdpaGraphFacts(**kw)
 
 
-ADAPTERS = {"inference": _facts_inference, "training": _facts_training, "recorded": _facts_recorded}
+ADAPTERS = {"inference": _facts_inference, "inference_context": _facts_inference_context, "training": _facts_training, "recorded": _facts_recorded}
 
 
 def load(paths):
@@ -153,13 +213,178 @@ def fit(points, margin):
     return min([split, *flat], key=regret)
 
 
+def _ran_frost(plan):
+    """FROST plan names carry the direction: sdpa_fwd* for inference / forward cells, sdpa_bwd* for backward ones."""
+    return any(t in (plan or "") for t in ("sdpa_fwd", "sdpa_bwd"))
+
+
+def _cells(paths, s):
+    """Per class key, the cells with all three legs timed: facts, backend / FROST / measured-default ms, and whether the default
+    ran FROST."""
+    to_facts = ADAPTERS[s["adapter"]]
+    by = collections.defaultdict(list)
+    for d in load(paths):
+        if "cudnn_auto" not in d:
+            continue
+        f = to_facts(d["cudnn"]["case"], s)
+        key = pt.class_key(s["row"], f)
+        if key is not None:
+            x = dict(be=d["cudnn"]["ms"], fr=d["cudnn_oss"]["ms"], au=d["cudnn_auto"]["ms"], dflt=_ran_frost(d["cudnn_auto"].get("plan")), f=f)
+            x.update({k: round(fn(f), 6) for k, fn in pt.FEATURES.items()})
+            by[key].append(x)
+    return by
+
+
+def _geo(v):
+    return math.exp(sum(map(math.log, v)) / len(v)) if v else 1.0
+
+
+def _leads(x, rule):
+    """rule: (direction, threshold, feature[, direction, threshold, feature]); the second triple must also hold."""
+    if rule[0] in ("always", "never"):
+        return rule[0] == "always"
+    hold = lambda d, t, feat: x[feat] >= t if d == "ge" else x[feat] <= t  # noqa: E731
+    return hold(*rule[:3]) and (len(rule) < 6 or hold(*rule[3:]))
+
+
+def _changed(xs, rule):
+    regret = _geo([(x["fr"] if _leads(x, rule) else x["be"]) / min(x["be"], x["fr"]) for x in xs])
+    return regret, [(x["fr"] if _leads(x, rule) else x["be"]) / x["au"] for x in xs if _leads(x, rule) != x["dflt"]]
+
+
+def constrained_fit(xs, two_feature=False):
+    """The lowest-train-regret feasible rule of one class (module docstring), or None."""
+
+    def cuts(feat):
+        v = sorted({x[feat] for x in xs})
+        return [round((a + b) / 2, 3) for a, b in zip(v, v[1:])]
+
+    singles = [("always", None, None), ("never", None, None)]
+    singles += [(d, t, feat) for feat in pt.FEATURES for t in cuts(feat) for d in ("le", "ge")]
+    pairs = []
+    if two_feature:
+        pairs = [r + ("ge", t2, f2) for r in singles[2:] for f2 in ("kv", "q") if f2 != r[2] for t2 in cuts(f2)]
+    best = None
+    for i, rule in enumerate(singles + pairs):
+        regret, ch = _changed(xs, rule)
+        if ch and (_geo(ch) > 1.0 or max(ch) > 1.05):
+            continue
+        rank = (round(regret, 6), i >= len(singles), len(ch), rule[2] != "cost")
+        if best is None or rank < best[0]:
+            best = (rank, rule)
+    return None if best is None else best[1]
+
+
+def _drop_restating(row, study, block, cells):
+    """The keys of ``block`` (the study's {key: Entry}) to leave out. With the block installed in place of the study's entries,
+    each on / off-tile twin pair is removed in turn and stays out only if every train cell (``cells``: [(facts, fitted lead)])
+    keeps its verdict, so an entry another class falls back to (verify to prefill) stays."""
+    from cudnn.sdpa.fwd import placement
+    from cudnn.sdpa.fwd.engines import sm100_legacy_policy_spec
+
+    if row.startswith("sdpa_bwd"):
+        from cudnn.sdpa.bwd import heuristics as bwd
+        from cudnn.sdpa.bwd.engines import ENGINE_SPECS
+
+        spec = next(x for x in ENGINE_SPECS if x.name == row)
+        off = lambda: sum(bool(bwd._leads(spec, f)) != lead for f, lead in cells)  # noqa: E731
+    else:
+        spec = sm100_legacy_policy_spec(row)
+        off = lambda: sum((placement.place(spec, f) == placement.LEAD) != lead for f, lead in cells)  # noqa: E731
+    saved, drop = dict(pt.TABLE), set()
+    pt.TABLE.clear()
+    pt.TABLE.update({k: e for k, e in saved.items() if e.study != study})
+    pt.TABLE.update(block)
+    try:
+        for key in sorted(block, key=str):
+            pair = {key, key[:-1] + (not key[-1],)}
+            if pair & drop or any(k in pt.TABLE and k not in block for k in pair):
+                continue
+            pair &= set(block)
+            for k in pair:
+                del pt.TABLE[k]
+            if off():
+                pt.TABLE.update({k: block[k] for k in pair})
+            else:
+                drop |= pair
+                print(*(f"  {k[3:]}  placement answers it without an entry: no entry" for k in sorted(pair, key=str)), sep="\n")
+        print(f"  emitted block: {off()} of {len(cells)} train cells off their fitted verdict")
+    finally:
+        pt.TABLE.clear()
+        pt.TABLE.update(saved)
+    return drop
+
+
+def _entry(key, rule, study):
+    direction, t, feat = rule[:3]
+    args = [repr(direction), repr(t), repr(study)]
+    if feat not in (None, "cost") or len(rule) == 6:
+        args.append(repr(feat or "cost"))
+    if len(rule) == 6:
+        args.append(repr(tuple(rule[3:])))
+    return f"    {key!r}: Entry({', '.join(args)}),"
+
+
+def constrained_main(args, s):
+    if args.score:
+        rules = {tuple(tuple(v) if isinstance(v, list) else v for v in json.loads(k)): tuple(r) for k, r in json.load(open(args.score)).items()}
+        verdicts = {}
+        for key, xs in sorted(_cells(args.paths, s).items(), key=lambda kv: str(kv[0])):
+            rule = rules.get(key[3:])
+            if rule is None:
+                continue
+            _, ch = _changed(xs, rule)
+            passed = bool(ch) and _geo(ch) <= 1.0 and max(ch) <= 1.10
+            verdicts[key[3:]] = "PASS" if passed else ("VACUOUS" if not ch else "FAIL")
+            print(f"  {key[3:]}  n={len(xs)}  {rule}  changed {len(ch)} geo {_geo(ch):.3f} worst {max(ch, default=1.0):.3f}  {verdicts[key[3:]]}")
+        twins = collections.defaultdict(list)
+        for tail, v in verdicts.items():
+            twins[tail[:-1]].append(v)
+        for tail, v in sorted(twins.items(), key=str):
+            strict = "PASS" if v == ["PASS", "PASS"] else "FAIL"
+            # A vacuous side's change is untested, not refuted: it keeps its existing entry and does not block its twin.
+            tolerant = "PASS" if "FAIL" not in v and "PASS" in v else "FAIL"
+            print(f"  twin {tail}  {strict}  (vacuous side tolerated: {tolerant})")
+        return 0
+    rules = {}
+    for key, xs in sorted(_cells(s["train"], s).items(), key=lambda kv: str(kv[0])):
+        rule = constrained_fit(xs, args.two_feature)
+        default = _geo([x["au"] / min(x["be"], x["fr"]) for x in xs])
+        if rule is None:
+            print(f"  {key[3:]}  n={len(xs)}  NO FEASIBLE RULE (default regret {default:.3f}): no entry")
+            continue
+        regret, ch = _changed(xs, rule)
+        print(
+            f"  {key[3:]}  n={len(xs)}  {rule}  regret {regret:.3f} (default {default:.3f})  changed {len(ch)} geo {_geo(ch):.3f} worst {max(ch, default=1.0):.3f}"
+        )
+        rules[key] = rule
+    if args.rules_out:
+        json.dump({json.dumps(list(k[3:])): list(r) for k, r in rules.items()}, open(args.rules_out, "w"), indent=1)
+    if args.emit:
+        cells = _cells(s["train"], s)
+        block = {k: pt.Entry(r[0], r[1], s["id"], r[2] or "cost", tuple(r[3:]) if len(r) == 6 else None) for k, r in rules.items()}
+        drop = _drop_restating(s["row"], s["id"], block, [(x["f"], _leads(x, r)) for k, r in rules.items() for x in cells[k]])
+        print(f"\n    # study {s['id']}")
+        for key, rule in rules.items():
+            if key not in drop:
+                print(_entry(key, rule, s["id"]))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("study")
+    ap.add_argument("paths", nargs="*", help="--score: the holdout JSONL files")
     ap.add_argument("--margin", type=float, default=0.03, help="|ratio - 1| within this is neutral")
     ap.add_argument("--emit", action="store_true", help="print the TABLE block for cudnn/sdpa/placement_table.py")
+    ap.add_argument("--constrained", action="store_true", help="fit under the holdout criterion against the measured default leg")
+    ap.add_argument("--two-feature", action="store_true", help="--constrained: also try a second condition on KV or query tokens")
+    ap.add_argument("--rules-out", help="--constrained: write the fitted rules (JSON) for --score")
+    ap.add_argument("--score", help="score these frozen rules (JSON) on the holdout files given as paths")
     args = ap.parse_args()
     s = json.load(open(args.study))
+    if args.constrained or args.score:
+        return constrained_main(args, s)
     to_facts = ADAPTERS[s["adapter"]]
     train, hold = load(s["train"]), load(s["holdout"])
 
@@ -234,9 +459,18 @@ def main():
     if bad:
         print("NON-MONOTONE classes (split the key; no entry emitted):", *bad, sep="\n  ")
     if args.emit:
+
+        def rule_leads(k, f):
+            direction, t = table[k]
+            w = None if t is None else pt.FEATURES[feature_of[k]](f)
+            return direction == "always" or (direction == "ge" and w >= t) or (direction == "le" and w <= t)
+
+        fitted = {k: (d, t) for k, (d, t) in table.items() if d != "non-monotone"}
+        block = {k: pt.Entry(d, t, s["id"], "cost" if t is None else feature_of[k]) for k, (d, t) in fitted.items()}
+        drop = _drop_restating(s["row"], s["id"], block, [(f, rule_leads(k, f)) for k in fitted for f, *_ in by[k]])
         print(f"\n    # study {s['id']}")
         for k, (direction, t) in sorted(table.items(), key=lambda kv: str(kv[0])):
-            if direction != "non-monotone":
+            if direction != "non-monotone" and k not in drop:
                 feat = "" if t is None or feature_of[k] == "cost" else f", {feature_of[k]!r}"
                 print(f"    {k!r}: Entry({direction!r}, {t!r}, {s['id']!r}{feat}),")
     return 1 if bad else 0

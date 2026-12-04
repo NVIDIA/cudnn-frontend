@@ -41,8 +41,9 @@ def _fixture(thd=False, d=128, dv=128, split=1, output="bfloat16", carrier="uint
     s.template = [old.get(name) for name in s.order]
     sizes = ((d + 127) // 128 * 512,) * 2 + ((dv + 127) // 128 * 512,)
     s.quant = s.quant._replace(sf_sizes=sizes)
-    for role in prep._QUANT_ROLES[:-1]:
-        facts.pop(role, None)
+    for role in prep._QUANT_ROLES:
+        if role != "amax_o":
+            facts.pop(role, None)
     for i, (role, h, size) in enumerate(zip(("sf_q", "sf_k", "sf_v"), (s.qh, s.kh, s.kh), sizes)):
         count = (2 if i == 0 else 4) if thd else ((s.s_q_max if i == 0 else s.s_k_max) + 127) // 128
         b = 1 if thd else s.b
@@ -54,6 +55,16 @@ def _fixture(thd=False, d=128, dv=128, split=1, output="bfloat16", carrier="uint
     roles = (prep._NATIVE_THD_ROLES if thd else prep._NATIVE_DENSE_ROLES) + prep._native_quant_roles(s.quant)
     s.native = (cudnn._pybind_module._SdpaThdBinder if thd else cudnn._pybind_module._SdpaDenseBinder)(s)
     return s, facts, frames, combined, roles
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("scale_count", [2, 3])
+def test_native_mxfp8_rejects_per_tensor_mla_width(scale_count):
+    spec, *_ = _fixture()
+    spec.d_qk, spec.d_v = 576, 512
+    spec.quant = spec.quant._replace(sf_sizes=spec.quant.sf_sizes[:scale_count])
+    with pytest.raises(ValueError, match="supported quantized attention head dimension pair"):
+        cudnn._pybind_module._SdpaDenseBinder(spec)
 
 
 def _execute(s, facts, roles, thd, workspace=0x50000000):

@@ -1,0 +1,107 @@
+{
+  "inputs": {
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "735c2f7fed9c2615955432b37531d375c706a230081298d43eea5adc390c595a",
+      "shape": [
+        89,
+        2,
+        16,
+        128
+      ]
+    },
+    "kl": {
+      "dtype": "torch.int32",
+      "sha256": "2c16cb7f013a2dd92408437990be5f9af6e851340b4b69e43535e6b4710e2b31",
+      "shape": [
+        5
+      ]
+    },
+    "kt": {
+      "dtype": "torch.int32",
+      "sha256": "8df290b04be41f0d8f833279e13354e0843c791dbf9524dcf017de9a915e6d8a",
+      "shape": [
+        5,
+        17
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "d8cd9770790e8255a291b761083753f72631b6ded7895e0e4455801db9638265",
+      "shape": [
+        5,
+        20,
+        17,
+        128
+      ]
+    },
+    "ql": {
+      "dtype": "torch.int32",
+      "sha256": "a974b3d9980e87cdea80a0339e1a73ac63607aa603167ae94ad97b028e8def33",
+      "shape": [
+        5
+      ]
+    },
+    "sink": {
+      "dtype": "torch.float32",
+      "sha256": "23f403449ee5cfc7eb95c0921cffd163cca5bcaa30f2173e792985aa9b17b714",
+      "shape": [
+        20
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "741e6b789b7f3a9358b20b1184164e61be39db188a4da06993b9ea321cfbd455",
+      "shape": [
+        89,
+        2,
+        16,
+        128
+      ]
+    },
+    "vt": {
+      "dtype": "torch.int32",
+      "sha256": "7d0861aadbe8f44b8eb8019bc5028669547c2ba01e1760383ce6b0c14b64cfc9",
+      "shape": [
+        5,
+        17
+      ]
+    }
+  },
+  "outputs": {
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "085a173b7cebe35db213888bcfcee4b39e3241058119f3111064ede1425f396a",
+      "shape": [
+        3,
+        20,
+        17
+      ]
+    },
+    "o": {
+      "dtype": "torch.float16",
+      "sha256": "f83f425e67aa0b5f0298043f4af11a4ef0788698ea31a63a2f0219f342273dff",
+      "shape": [
+        3,
+        20,
+        17,
+        128
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13050,
+    "cudnn": 92400,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA Graphics Device",
+    "sm": [
+      10,
+      7
+    ],
+    "sm_count": 204,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.16"
+  },
+  "schema": 1
+}

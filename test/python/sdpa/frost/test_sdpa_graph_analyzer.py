@@ -73,6 +73,9 @@ DTYPE = cudnn.data_type.HALF
 def _fake_sm100(monkeypatch):
     """Fake an SM100 device so the device-family gate passes without a real GPU."""
     monkeypatch.setattr(ga, "_device_cc", lambda: (10, 0))
+    # Keep all device facts synthetic: an unmocked SM-count probe initializes
+    # the CUDA driver on CPU hosts, once for every candidate and graph.
+    monkeypatch.setattr(ga, "_device_sm_count", lambda: 148)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 0))
@@ -163,6 +166,42 @@ def test_omitted_attn_scale_is_no_scaling(attn_scale, expected):
     _finish_output(o, dims, strides)
     facts = _facts(g)
     assert facts.scale == expected and not facts.dynamic_scale
+
+
+@pytest.mark.parametrize("by_value", [True, False], ids=["pass_by_value", "device"])
+def test_tensor_attn_scale_is_runtime(by_value):
+    """A tensor attn_scale is a runtime scale: the facts keep the tensor, and only the pass-by-value FP32 scalar (read on the
+    host at execute, the form TransformerEngine binds) is servable without a device sync."""
+    g = _mk_graph()
+    q, k, v, dims, strides = _mk_qkv(g)
+    scale = g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=by_value, name="scale")
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=scale, is_inference=True)
+    _finish_output(o, dims, strides)
+    facts = _facts(g)
+    assert facts.dynamic_scale and facts.scale is None and facts.scale_t is scale
+    reason = ga.runtime_scale_decline(facts)
+    assert (reason is None) == by_value, reason
+
+
+def test_constant_attn_scale_is_static():
+    """A graph constant (tensor_scalar) embeds its value: a static scale like a literal."""
+    g = _mk_graph()
+    q, k, v, dims, strides = _mk_qkv(g)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=g.tensor_scalar(0.125, cudnn.data_type.FLOAT), is_inference=True)
+    _finish_output(o, dims, strides)
+    facts = _facts(g)
+    assert facts.scale == 0.125 and not facts.dynamic_scale and facts.scale_t is None
+
+
+def test_runtime_scale_buffer_is_host_only():
+    """The tensor-resolved lane reads a host scalar and refuses a device buffer rather than syncing on it."""
+    assert ga.read_runtime_scale_buffer(torch.tensor([0.25], dtype=torch.float32)) == 0.25
+    assert ga.read_runtime_scale_buffer(-0.5) == -0.5
+    with pytest.raises(ValueError, match="attn_scale"):
+        ga.read_runtime_scale_buffer(float("nan"))
+    if torch.cuda.device_count():
+        with pytest.raises(ValueError, match="attn_scale"):
+            ga.read_runtime_scale_buffer(torch.ones(1, device="cuda"))
 
 
 @pytest.mark.parametrize("attn_scale", [0.1, 0.0], ids=["nonzero", "zero"])
@@ -317,6 +356,11 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
             assert engines._prepared_decline_reason(spec.capabilities, replace(paged, d_qk=dims[0], d_v=dims[1]), 1) is not None
     for change in (dict(thd=True), dict(is_fp8=True), dict(is_mxfp8=True)):
         assert engines._prepared_decline_reason(spec.capabilities, replace(paged, **change), 1) is not None, change
+    if d <= 256:
+        # Per-tensor FP8 pools bind on the FP8 row's general tiles, not on a half row.
+        fp8_caps = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == engines.engine_name(arch="sm120", fp8=True))
+        assert engines._prepared_decline_reason(fp8_caps, replace(paged, is_fp8=True, dtype=cudnn.data_type.FP8_E4M3), 1) is None
+        assert engines._prepared_decline_reason(fp8_caps, replace(paged, is_fp8=True, dtype=cudnn.data_type.FP8_E4M3, thd=True), 1) is not None
     assert engines._prepared_decline_reason(spec.capabilities, replace(facts, is_mxfp8=True), 1) is not None
 
 
@@ -406,14 +450,21 @@ def test_prepared_fp8_override_capability_envelope(dtype_o, feature, d_qk, d_v, 
         table = graph.tensor(dim=(B, 1, 8, 1), stride=(8, 8, 1, 1), data_type=cudnn.data_type.INT32)
         changed.update(paged_k_table_t=table, paged_v_table_t=table)
     reason = engines._prepared_decline_reason(caps, replace(facts, **changed), 2 if feature == "split" else 1)
-    if feature in ("supported", "split", "head_dim", "sm107") or (arch == "sm100" and feature == "paged"):
+    if feature in ("supported", "split", "head_dim", "sm107", "paged"):
         assert reason is None
     else:
         assert reason is not None
-        if arch == "sm120" and feature == "paged":
-            assert "SM120 paged KV requires FP16/BF16" in reason
+        assert "prepared" in reason
+    if arch == "sm120" and feature == "paged":
+        # The prepared binder represents the tables at every width; the general FP8 tiles page through D256 and the D512 tile does not.
+        paged = replace(facts, **changed, padded=True, page_size=16, device_cc=(12, 0))
+        if (d_qk, d_v) == (512, 512):
+            d512 = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm120_d512_fp8_paired")
+            assert "paged" in engines.mismatch(d512, paged)
         else:
-            assert "prepared" in reason
+            general = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm120_fp8_general")
+            reason = engines.mismatch(general, paged)
+            assert reason is None or "paged" not in reason, reason
 
 
 @pytest.mark.parametrize("d,dv", [(64, 64), (112, 96), (384, 320)])
@@ -859,17 +910,17 @@ def test_resolve_padding_mask_with_seq_len_kv():
     assert _sm100_half_owner(g) in _eligible(g)
 
 
-def test_resolve_generate_stats():
+@pytest.mark.parametrize("materialize", [True, False])
+def test_resolve_generate_stats(materialize):
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
     o, stats = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=True)
     _finish_output(o, dims, strides)
-    if stats is not None:
-        stats.set_output(True).set_dim((B, H, S, 1)).set_stride((H * S, S, 1, 1))
-        stats.set_data_type(cudnn.data_type.FLOAT)
+    if materialize:
+        stats.set_output(True).set_dim((B, H, S, 1)).set_stride((H * S, S, 1, 1)).set_data_type(cudnn.data_type.FLOAT)
     cfg = _facts(g)
-    assert cfg.wants_stats is True
-    assert cfg.stats_t is not None
+    assert cfg.wants_stats is materialize
+    assert cfg.stats_t is (stats if materialize else None)
 
 
 def test_probe_rejects_bottom_right_swa_only():
@@ -1134,12 +1185,11 @@ def test_knob_request_pack_gqa_on_mha_is_identity():
     assert _sm100_half_owner(g) in _eligible(g, engines.SdpaFwdKnobs(pack_gqa=True))
 
 
-def test_knob_request_pack_gqa_no_pow2_group_rejects_engine():
-    # GQA ratios 3 and 5 share no factor with tile_m (128): nothing can be
-    # packed, so an explicit pack_gqa=True is not honorable (never degraded).
-    g = _mk_gqa_graph(6, 2)
-    assert not _eligible(g, engines.SdpaFwdKnobs(pack_gqa=True))
-    assert not _eligible(_mk_gqa_graph(10, 2), engines.SdpaFwdKnobs(pack_gqa=True))
+def test_knob_request_pack_gqa_no_pow2_group_packs_whole_on_the_single_q_tile_only():
+    # GQA ratios 3 and 5 share no factor with tile_m (128): only the D128 single-Q
+    # decode tile packs them, whole (dead tail rows); every other owner declines.
+    for h_q, h_kv in ((6, 2), (10, 2)):
+        assert _eligible(_mk_gqa_graph(h_q, h_kv), engines.SdpaFwdKnobs(pack_gqa=True)) == {"sdpa_fwd_sm100_d128_single_q"}
 
 
 def test_knob_request_pack_gqa_partial_group_on_wired_flavors_only():
@@ -1166,7 +1216,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     # the two together so the gate cannot drift: the f16 SM100 row declares
     # exactly the adapter's flavors. Native SM107 admits D64, paged D192/V128, D512 and D576/V512;
     # native SM107 D128 uses a shared route predicate because dense CGA1 still
-    # requires whole groups. Native SM90 D128/D256/D512 admit gcd-based subgroups.
+    # requires whole groups. Native SM90 D128/D256/D512 and exact paged D576/V512 admit gcd-based subgroups.
     # SM120 wide half flavors admit larger groups as subgroups; quantized gates are unchanged.
     from cudnn.sdpa.fwd.api_dsl import _SM100_PARTIAL_PACK_GQA_FLAVORS
 
@@ -1176,7 +1226,13 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     native_sm107 = engines.engine_name(arch="sm107")
     assert by_name[native_sm107].pack_gqa_partial_d_shapes == frozenset({(64, 64), (192, 128), (512, 512), (576, 512)})
     native_sm90 = "sdpa_fwd_sm90_f16_three_wg"
-    assert by_name[native_sm90].pack_gqa_partial_d_shapes == frozenset({(128, 128), (256, 256), (512, 512)})
+    assert by_name[native_sm90].pack_gqa_partial_d_shapes == frozenset({(128, 128), (256, 256), (512, 512), (576, 512)})
+    # The SM90 batch-invariant class runs the three-WG body, so it packs as that row does.
+    sm90_bi = "sdpa_fwd_sm90_bi"
+    assert by_name[sm90_bi].pack_gqa_partial_d_shapes == by_name[native_sm90].pack_gqa_partial_d_shapes
+    # The SM100 class runs the single-Q body, so it packs as that row does.
+    sm100_bi = "sdpa_fwd_sm100_bi"
+    assert by_name[sm100_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_single_q"].pack_gqa_partial_d_shapes
     native_sm120 = engines.engine_name(arch="sm120")
     assert by_name[native_sm120].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
     assert by_name["sdpa_fwd_sm120_d512_paired"].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
@@ -1208,6 +1264,8 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             native_sm107,
             "sdpa_fwd_sm107_d512_2x2",
             native_sm90,
+            sm90_bi,
+            sm100_bi,
             native_sm120,
             "sdpa_fwd_sm120_d512_paired",
             *small_half_owners,
@@ -1325,6 +1383,8 @@ def test_capabilities_positional_prefix_is_append_only():
     assert names[: len(legacy_order)] == list(legacy_order), names
     caps = engines.Capabilities(*[legacy_value(n) for n in legacy_order])
     assert caps.thd_padded_stats is True
+    assert caps.dense_cu_seq_len is False
+    assert names.index("dense_cu_seq_len") > names.index("cluster_reduces")
     assert caps.pack_gqa_partial_d_shapes is None
     assert caps.paged_d_shapes is None
     assert caps.thd_pack_gqa_d_shapes == frozenset()
@@ -1728,18 +1788,19 @@ def test_thd_pack_gqa_admission_agrees_with_adapter(monkeypatch, cc, dtype, h_q,
         (6, 2, 1, 128, True),
         (12, 2, 1, 128, True),
         (24, None, 1, 128, True),
-        (3, 2, 1, 128, False),
-        (6, 1, 1, 128, False),
+        (3, 2, 1, 128, True),
+        (6, 1, 1, 128, True),
         (6, 1, 2, 128, False),
         (6, 2, 2, 128, False),
         (6, 2, 1, 256, False),
     ],
 )
 def test_sm107_paged_partial_pack_admission_agrees_with_adapter(monkeypatch, dtype, group, cga, split, dim, accepted):
-    """Both entry points admit the same paged partial-group domain before compilation."""
+    """The graph checker and the adapter carrying the route's Rubin body admit the same paged packed-group domain."""
     from cudnn.api_base import TensorDesc
     from cudnn.frost import buffers
-    from cudnn.sdpa.fwd import api_dsl, config_sm100
+    from cudnn.sdpa.fwd import api_dsl
+    from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q import config as multi_q
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 7))
@@ -1764,7 +1825,8 @@ def test_sm107_paged_partial_pack_admission_agrees_with_adapter(monkeypatch, dty
     caps = next(
         s.capabilities for s in engines.ENGINE_SPECS if s.name == ("sdpa_fwd_sm107_d128_multi_q" if dim == 128 else "sdpa_fwd_sm107_shared_d256_lookahead")
     )
-    reason = engines.mismatch(caps, facts, engines.SdpaFwdKnobs(cga=cga, split_kv=split, pack_gqa=True))
+    knobs = engines.SdpaFwdKnobs(cga=cga, split_kv=split, pack_gqa=True)
+    reason = engines.mismatch(caps, facts, knobs)
     assert (reason is None) == accepted, reason
 
     def desc(heads, tokens):
@@ -1786,14 +1848,84 @@ def test_sm107_paged_partial_pack_admission_agrees_with_adapter(monkeypatch, dty
         paged_page_size=16,
         paged_max_seq_len_kv=640,
     )
+    if dim == 128:
+        # The graph route attaches the Rubin body before admission; a bare adapter compiles the shared SM100 body.
+        api._selected_kernel = engines.select_sm107_half_geometry(facts, knobs)
     if accepted:
         assert api.check_support()
-        cfg, _ = config_sm100.make_cfg_d128(api.template_params())
-        assert cfg.PACK_G == math.gcd(group, 128)
+        cfg, _ = multi_q.make_cfg_d128(api.template_params())
+        assert cfg.PACK_G == group
         assert cfg.PACK_GQA and cfg.PAGED_KV and cfg.THD_VARLEN
     else:
         with pytest.raises((ValueError, NotImplementedError), match="PackGQA|split"):
             api.check_support()
+
+
+@pytest.mark.parametrize("group,cga", [(5, 2), (96, 2), (10, 1)])
+def test_sm107_whole_group_policy_matches_selected_config(monkeypatch, group, cga):
+    """The Rubin half policy row models the pack the selected multi-Q config launches: the same group at every S_q, offered
+    by default while S_q fits one cluster's tokens (``TILE_M // PACK_G`` per slab, as the kernel's grid counts them)."""
+    from cudnn.api_base import TensorDesc
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd import api_dsl
+    from cudnn.sdpa.fwd.heuristics import _pack_gqa_eligible, _pack_gqa_group, _requires_divisible, _split_launch
+    from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q import config as multi_q
+
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 7))
+
+    def facts(s_q, thd):
+        io = cudnn.data_type.BFLOAT16
+        return ga.SdpaGraphFacts(
+            b=3 if thd else 2,
+            h_q=group,
+            h_kv=1,
+            s_q=s_q,
+            s_kv=640 if thd else 4096,
+            d_qk=128,
+            d_v=128,
+            dtype=io,
+            dtype_o=io,
+            causal=True,
+            thd=thd,
+            has_paged_kv=True,
+            padded=True,
+            page_size=16,
+            device_cc=(10, 7),
+        )
+
+    def desc(heads, tokens):
+        return TensorDesc(torch.bfloat16, (3, heads, tokens, 128), (tokens * heads * 128, 128, heads * 128, 1), (3, 1, 2, 0), "cuda:0")
+
+    api = api_dsl.SdpaFwdDslSm100(
+        desc(group, 513),
+        desc(1, 16),
+        desc(1, 16),
+        desc(group, 513),
+        is_causal=True,
+        seq_kv_lens_present=True,
+        cu_seq_q_lens=True,
+        thd=True,
+        cga=cga,
+        split_kv=1,
+        pack_gqa=True,
+        paged_page_size=16,
+        paged_max_seq_len_kv=640,
+    )
+    api._selected_kernel = engines.select_sm107_half_geometry(facts(513, True), engines.SdpaFwdKnobs(cga=cga, split_kv=1, pack_gqa=True))
+    assert api.check_support()
+    cfg, _ = multi_q.make_cfg_d128(api.template_params())
+    tokens = cfg.TILES_Q * (cfg.TILE_M // cfg.PACK_G) * cfg.CTA_MMA
+    row = engines.sm100_legacy_policy_spec("sdpa_fwd_prefill_sm107").capabilities
+    for s_q in (tokens, tokens + 1):
+        decode = facts(s_q, False)
+        assert _pack_gqa_group(row, decode, 128, True, 1) == cfg.PACK_G == group, s_q
+        assert _requires_divisible(row, decode, engines.SdpaFwdKnobs(cga=cga, split_kv=1)) == (s_q > tokens), s_q
+        if math.gcd(group, 128) == 1:
+            assert _pack_gqa_eligible(row, decode, 128, 1, cga) == (s_q == tokens), s_q
+        if cga == 2:
+            # At cga1 the split cost keeps the 128-row tile its constants were fitted with, for every group.
+            assert _split_launch(row, decode, 128, 128, cga, group).q_tiles == (1 if s_q == tokens else 2), s_q
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -2907,7 +3039,7 @@ def test_paged_quantized_rows_mismatch_reasons():
     rubin_small = spec["sdpa_fwd_sm107_d128_fp8_multi_q"].capabilities
     small_envelope = paged_facts(is_fp8=True, device_cc=(10, 7), d_qk=96, d_v=96)
     assert "owned by" in engines.mismatch(legacy_fp8_rubin, small_envelope)
-    assert "paged" in engines.mismatch(rubin_small, small_envelope)
+    assert engines.mismatch(rubin_small, small_envelope) is None  # the D128 multi-Q body pages its envelopes
     assert engines.mismatch(rubin_small, paged_facts(is_fp8=True, device_cc=(10, 7), d_qk=96, d_v=96, has_paged_kv=False)) is None
     assert "D512/V512 per-tensor FP8 envelope" in engines.mismatch(fp8_rubin, paged_facts(is_fp8=True, device_cc=(10, 7)))
     rubin_d512 = paged_facts(is_fp8=True, device_cc=(10, 7), d_qk=512, d_v=512)
@@ -2924,7 +3056,7 @@ def test_paged_quantized_rows_mismatch_reasons():
     assert "dense-only" in engines.mismatch(fp8, paged_facts(is_fp8=True, thd=True, d_qk=64, d_v=64))
     fp8_d512 = spec["sdpa_fwd_sm100_d512_fp8_role_split"].capabilities
     assert "native per-tensor D128/D256" in engines.mismatch(fp8_d512, paged_facts(is_fp8=True, thd=True, d_qk=512, d_v=512))
-    # D192/V192 selects the D256 envelope; D192/V128 selects the unpaged D192 flavor.
+    # D192/V192 selects the D256 envelope. D192/V128 has its own dense-query paged owner.
     d256_facts = paged_facts(is_fp8=True, d_qk=256, d_v=256)
     assert engines.mismatch(fp8_d256, d256_facts) is None
     assert "owned by the explicit implementation engines" in engines.mismatch(legacy_fp8, d256_facts)
@@ -2934,7 +3066,8 @@ def test_paged_quantized_rows_mismatch_reasons():
     fp8_d192 = spec["sdpa_fwd_sm100_d192_fp8_multi_q"].capabilities
     d192_facts = paged_facts(is_fp8=True, d_qk=192, d_v=128)
     assert "owned by the explicit implementation engines" in engines.mismatch(legacy_fp8, d192_facts)
-    assert "paged attention" in engines.mismatch(fp8_d192, d192_facts)
+    assert engines.mismatch(fp8_d192, d192_facts) is None
+    assert "native per-tensor D128/D256" in engines.mismatch(fp8_d192, paged_facts(is_fp8=True, d_qk=192, d_v=128, thd=True))
     for d in (64, 128):
         sink_facts = paged_facts(is_fp8=True, has_sink=True, d_qk=d, d_v=d)
         assert engines.mismatch(fp8, sink_facts) is None
@@ -3695,16 +3828,16 @@ def test_fp8_bwd_dtype_facts():
     assert (facts.h_q, facts.h_kv) == (H, H // 4)
 
 
-@pytest.mark.parametrize("cc", [(10, 7), (10, 0), (12, 0), (8, 0)], ids=["sm107", "sm100", "sm120", "sm80"])
+@pytest.mark.parametrize("cc", [(10, 7), (10, 0), (10, 3), (12, 0), (8, 0)], ids=["sm107", "sm100", "sm103", "sm120", "sm80"])
 def test_fp8_bwd_every_other_row_declines_by_message(monkeypatch, cc):
-    """The native Rubin and SM120 rows serve D256 per-tensor FP8 backward;
+    """SM100/103, SM107 and SM120 each serve D256 per-tensor FP8 backward;
     every other backward row and every forward row declines with a reason.
     A row in the device's SM range reaches the quantization-family gate.
     """
     monkeypatch.setattr(ga, "_device_cc", lambda: cc)
     g, _ = _mk_fp8_bwd_graph(use_causal_mask=True)
     facts = _facts(g)
-    served = {(10, 7): {"sdpa_bwd_sm107_fp8"}, (12, 0): {"sdpa_bwd_sm120_fp8"}}.get(cc, set())
+    served = {(10, 0): {"sdpa_bwd_d512_fp8"}, (10, 3): {"sdpa_bwd_d512_fp8"}, (10, 7): {"sdpa_bwd_sm107_fp8"}, (12, 0): {"sdpa_bwd_sm120_fp8"}}.get(cc, set())
     assert _bwd_eligible(g) == served and not _eligible(g)
     sm = cc[0] * 10 + cc[1]
     for spec in bwd_engines.ENGINE_SPECS:

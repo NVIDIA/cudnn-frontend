@@ -49,6 +49,7 @@ import torch
 
 import cudnn
 from frost_test_utils import cuda_launch_counts, cuda_launch_names, requires_dsl, requires_rubin, requires_sm80, select_engine
+from frost_test_utils import packed_offsets_rows  # noqa: F401
 from test_sdpa_bwd_mxfp8_sm107 import (  # noqa: F401  (ds_policy: fixture by import)
     _BF16_GRAD_TOL,
     _GRAD_TOL,
@@ -76,7 +77,7 @@ from test_sdpa_bwd_thd_sm107 import (
     _spec_without_compiling,
 )
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.usefixtures("packed_offsets_rows")]
 
 _ENGINE = "sdpa_bwd_sm107_mxfp8"
 _D = 256

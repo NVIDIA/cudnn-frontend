@@ -19,12 +19,15 @@ variant-pack resolution and TensorDesc construction.
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import math
 import numbers
 from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 import cudnn
+from cudnn._device import device_info
 from cudnn._sdpa_tail import GateTail, match_gate_tail
 from cudnn.sdpa import band
 from cudnn.sdpa.layout import dense_layout_ok
@@ -85,51 +88,25 @@ def to_torch_dtype(dt):
 _REQ_STRIDE_ORDER = (3, 1, 2, 0)
 
 
-def _device_props():
-    """The current device as cuDNN describes it, or None without a device.
+def _device_fact(name: str):
+    """``name`` of the GPU the facts describe -- the build scope's (the graph handle's) device,
+    else the current one -- or None without a visible device."""
+    from cudnn.frost.device import current_device
 
-    cudnn.create_device_properties() is the backend's OWN device descriptor —
-    the same object the C++ deviceless-AoT path serializes and replays. Reading
-    it here instead of torch.cuda keeps the facts path framework-neutral, and
-    is the step that makes a deviceless python engine possible at all: facts
-    computed from a serialized descriptor need no live device.
-
-    Cached per device id: the descriptor costs a backend call and the device
-    does not change under a process.
-    """
-    import json
-
-    from cudnn.frost.buffers import current_device_id
-
-    dev = current_device_id()
-    if dev is None:
+    try:
+        return getattr(device_info(current_device()), name)
+    except (NotImplementedError, RuntimeError, ValueError):
         return None
-    cached = _DEVICE_PROPS_CACHE.get(dev)
-    if cached is None:
-        try:
-            cached = json.loads(cudnn.create_device_properties(dev).serialize())
-        except Exception:  # noqa: BLE001 — no device / older backend: facts stay device-less
-            cached = {}
-        _DEVICE_PROPS_CACHE[dev] = cached
-    return cached or None
-
-
-_DEVICE_PROPS_CACHE: dict = {}
 
 
 def _device_cc() -> Optional[tuple]:
-    """Compute capability of the current CUDA device, or None without CUDA."""
-    props = _device_props()
-    if not props or "deviceVer" not in props:
-        return None
-    ver = int(props["deviceVer"])  # 1000 == SM 10.0
-    return (ver // 100, (ver % 100) // 10)
+    """Compute capability of the device the facts describe, or None without CUDA."""
+    return _device_fact("compute_capability")
 
 
 def _device_sm_count() -> Optional[int]:
-    """SM count of the current CUDA device, or None without CUDA."""
-    props = _device_props()
-    return int(props["multiProcessorCount"]) if props and "multiProcessorCount" in props else None
+    """SM count of the device the facts describe, or None without CUDA."""
+    return _device_fact("sm_count")
 
 
 def _stride_order(dim: tuple, stride: tuple) -> tuple:
@@ -341,6 +318,8 @@ class SdpaGraphFacts:
     o_t: Any = None
     stats_t: Any = None
     sink_t: Any = None
+    # The attn_scale tensor of a runtime-scale graph (dynamic_scale); None for a static scale.
+    scale_t: Any = None
     seq_kv_t: Any = None
     seq_q_t: Any = None
     # Paged KV block tables, (B, 1, max_pages, 1) int32; when the graph declares
@@ -416,11 +395,10 @@ class SdpaGraphFacts:
     descale_k_t: Any = None
     descale_v_t: Any = None
     scale_o_t: Any = None
-    # cuDNN's Scale_S/Descale_S: they quantize P, the softmax OUTPUT. The FROST
-    # per-tensor FP8 and MXFP8 rows never read them: each kernel casts P with its
-    # own fixed power-of-two bias (P_CAST_LOG2_SCALE) and cancels it exactly, which
-    # equals the graph for the reciprocal pair the docs prescribe. A non-reciprocal
-    # pair is device data, so it is not detected at plan time.
+    # cuDNN's Scale_S/Descale_S: they quantize P, the softmax OUTPUT, so O carries
+    # their product. The FROST per-tensor FP8 rows scale O by scale_s * descale_s on
+    # device; P keeps each kernel's own power-of-two cast bias (P_CAST_LOG2_SCALE),
+    # which cancels exactly. MXFP8 graphs have no S scales.
     descale_s_t: Any = None
     scale_s_t: Any = None
     amax_s_t: Any = None
@@ -484,6 +462,8 @@ class SdpaGraphFacts:
     kv_dtype: Optional[Any] = None  # shared K/V dtype; None when they differ
     uniform_qo_dtype: bool = True  # actual O dtype equals Q
     paged_pool_counts: tuple[int, int] = (0, 0)  # independent K/V physical page capacities
+    # The graph requests the BATCH_INVARIANT numerical note: only a batch-invariant row may serve it.
+    batch_invariant: bool = False
 
     @property
     def band(self) -> "band.BandFacts":
@@ -854,8 +834,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         return _invalid("sdpa_fp8_backward requires " + " / ".join(_FP8_BWD_SCALARS))
 
     def _real_output(t):
-        """The op RETURNS its amax ports unconditionally; only a real
-        (non-virtual, set_output(True)) tensor is a requested output."""
+        """A returned optional port is observable only when marked as a graph output."""
         return t if (t is not None and not getattr(t, "is_virtual", True)) else None
 
     _quant_bwd = is_mxfp8_bwd or is_fp8_bwd
@@ -869,6 +848,11 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     binding_rejects_conflicts = not (is_backward and not is_fp8_bwd and not is_mxfp8_bwd)
     use_causal = bool(rec.get("use_causal_mask", False))
     use_causal_br = bool(rec.get("use_causal_mask_bottom_right", False))
+    from cudnn._sdpa_validate import _causal_alignment_error
+
+    alignment_error = _causal_alignment_error(rec)
+    if alignment_error is not None:
+        return _invalid(alignment_error)
     # Left window (== length; window offset is length-1). The op family uses several
     # spellings for the same knob: sdpa / sdpa_backward → sliding_window_length or
     # diagonal_band_left_bound; sdpa_mxfp8 → diagonal_band_left_bound; sdpa_fp8 →
@@ -973,8 +957,15 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
             wants_stats = False
         if wants_stats and stats is None:
             return _invalid("generate_stats=True but no Stats tensor was returned")
+        # The recognized forward graphs have no consumer of Stats. A virtual Stats
+        # (e.g. FlashInfer FP8 prefill with return_lse=False) needs no external store.
+        wants_stats = wants_stats and _real_output(stats) is not None
 
     attn_scale = rec.get("attn_scale")
+    # A graph constant (tensor_scalar) embeds its value: a static scale like a literal.
+    embedded = getattr(attn_scale, "pass_by_value", None)
+    if attn_scale is not None and not isinstance(attn_scale, (int, float)) and isinstance(embedded, (int, float)):
+        attn_scale = float(embedded)
     dynamic_scale = attn_scale is not None and not isinstance(attn_scale, (int, float))
     # An omitted attn_scale is no scaling (1.0), as the backend lowers it. None reaching an adapter selects its
     # direct-API default (1/sqrt(d)), so a static graph scale is never None.
@@ -1087,6 +1078,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         scale_dv_t=(rec.get("scale_dV") if is_fp8_bwd else None),
         scale_dp_t=(rec.get("scale_dP") if is_fp8_bwd else None),
         sink_t=sink_token,
+        scale_t=attn_scale if dynamic_scale else None,
         seq_kv_t=seq_len_kv,
         seq_q_t=seq_len_q,
         cu_seq_q_t=cu_seq_q,
@@ -1178,6 +1170,8 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
         facts = replace(facts, shape_overrides=True)
     if getattr(graph, "is_cuda_graph_replay_expected", False):
         facts = replace(facts, cuda_graph_replay=True)
+    if getattr(graph, "_requires_batch_invariant", False):
+        facts = replace(facts, batch_invariant=True)
     if facts.invalid is not None:
         return facts
     facts = _own_block_fact(node, facts)
@@ -1226,6 +1220,31 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
 # ---------------------------------------------------------------------------
 # Graph-side runtime helpers shared by SDPA engines
 # ---------------------------------------------------------------------------
+
+
+def runtime_scale_decline(facts: SdpaGraphFacts) -> Optional[str]:
+    """Why a runtime attn_scale cannot be served by an engine that reads it on the host at execute, or None.
+
+    Only a pass-by-value FP32 (1, 1, 1, 1) scalar is read: its value is in host memory at execute, so no device sync."""
+    t = facts.scale_t
+    if t is None:
+        return None
+    by_value = t.get_is_pass_by_value() if hasattr(t, "get_is_pass_by_value") else getattr(t, "is_pass_by_value", False)
+    if not by_value or t.get_data_type() != cudnn.data_type.FLOAT or any(int(d) != 1 for d in t.get_dim()):
+        return "a tensor attn_scale is served only as a pass-by-value FP32 (1, 1, 1, 1) scalar (a device-resident scale would need a host sync)"
+    return None
+
+
+def read_runtime_scale(pack, index: int) -> float:
+    """The host FP32 attn_scale bound at slot ``index`` of a normalized VariantPack, read without a device sync."""
+    ptr = pack.native.pointer(index)
+    kind, _ = pack.observed_device(index)
+    if not ptr or kind not in (-1, 1) or 0 <= pack.observed_bytes(index) < 4:
+        raise ValueError("cudnn.sdpa: attn_scale must be bound as a host FP32 scalar (pass-by-value)")
+    value = ctypes.c_float.from_address(ptr).value
+    if not math.isfinite(value):
+        raise ValueError(f"cudnn.sdpa: attn_scale must be finite; got {value}")
+    return value
 
 
 @dataclass
@@ -1310,6 +1329,8 @@ class SdpaBinding:
     ragged_dq: Any = None
     ragged_dk: Any = None
     ragged_dv: Any = None
+    # A runtime attn_scale (pass-by-value FP32 scalar): a bound operand of the plans that read it at execute.
+    attn_scale: Any = None
 
     # Built once on first use and reused. Rebuilding it per execute cost ~1.3 us
     # per bound operand: three passes over the bound list and five dict
@@ -1393,6 +1414,7 @@ class SdpaBinding:
                 self.ragged_dq,
                 self.ragged_dk,
                 self.ragged_dv,
+                self.attn_scale,
             )
             if t is not None
         ]
@@ -1445,6 +1467,21 @@ def _safe_uid(t: Any) -> Optional[int]:
     except Exception:  # noqa: BLE001
         return None
     return uid if isinstance(uid, int) and uid >= 0 else None
+
+
+def read_runtime_scale_buffer(buf) -> float:
+    """The host FP32 attn_scale handed to a tensor-resolved plan (a CPU tensor, a host number or a host address), without a sync."""
+    if isinstance(buf, int) and not isinstance(buf, bool):
+        value = ctypes.c_float.from_address(buf).value  # a variant-pack int is an address
+    elif isinstance(buf, numbers.Real):
+        value = float(buf)
+    elif getattr(getattr(buf, "device", None), "type", "cpu") != "cpu":
+        raise ValueError("cudnn.sdpa: attn_scale must be bound as a host FP32 scalar (pass-by-value); got a device buffer")
+    else:
+        value = float(buf.reshape(-1)[0]) if hasattr(buf, "reshape") else float(buf)
+    if not math.isfinite(value):
+        raise ValueError(f"cudnn.sdpa: attn_scale must be finite; got {value}")
+    return value
 
 
 def resolve_variant_pack(variant_pack: dict, binding: SdpaBinding) -> dict:

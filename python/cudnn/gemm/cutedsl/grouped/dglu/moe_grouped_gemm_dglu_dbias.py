@@ -32,6 +32,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass._mlir.dialects import vector
 
 from ..canonical import kernel_facing_b, kernel_facing_mx, kernel_facing_prob
+from ..glu_layout import interleaved_glu_view, validate_glu_layout
 from ..moe_persistent_scheduler import (
     MoEPersistentTileScheduler,
     MoESchedulerParams,
@@ -54,6 +55,7 @@ from ..moe_kernel_helpers import (
     can_implement_bf16_grouped_gemm,
     compute_grid,
 )
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 
 def atomic_add_bf16x2(ptr, val_fp32_lo, val_fp32_hi, *, loc=None, ip=None):
@@ -137,6 +139,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         glu_clamp_max: float = 7.0,
         glu_clamp_min: float = -7.0,
         round_dgrad_to_input_dtype: bool = False,
+        glu_layout: str = "interleaved_32",
+        deterministic: bool = False,
     ):
         # Validate FIX_PAD_SIZE compatibility with tile size
         mma_tile_m = mma_tiler_mn[0]
@@ -151,6 +155,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         if act_func not in ["dswiglu", "dgeglu"]:
             raise ValueError(f"Invalid activation function: {act_func}")
 
+        self.glu_layout = validate_glu_layout(glu_layout)
         self.expert_cnt = expert_cnt
         self.acc_dtype: Type[cutlass.Numeric] = acc_dtype
         self.use_2cta_instrs = use_2cta_instrs
@@ -202,7 +207,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             barrier_id=4,
             num_threads=self.threads_per_warp,
         )
-        self.num_smem_capacity = get_smem_capacity_in_bytes("sm_100")
+        # The compile target's capacity: SM107 fits more A/B stages than SM100/SM103.
+        self.num_smem_capacity = get_smem_capacity_in_bytes()
 
         self.vectorized_f32 = vectorized_f32
         self.use_dynamic_sched = use_dynamic_sched
@@ -217,6 +223,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         self.glu_clamp_max = glu_clamp_max
         self.glu_clamp_min = glu_clamp_min
         self.round_dgrad_to_input_dtype = round_dgrad_to_input_dtype
+        # dprob is (valid_m, n_slots, 1), one slot per N-tile, which the caller reduces in a fixed order.
+        self.deterministic = deterministic
 
     def _setup_attributes(self):
         """Set up input-dependent BF16 GEMM attributes."""
@@ -469,8 +477,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         self.d_dtype: Type[cutlass.Numeric] = d.element_type
         self.generate_activation = activation is not None
         if cutlass.const_expr(self.generate_activation):
-            if cutlass.const_expr(self.act_func != "dgeglu" or self.c_dtype != cutlass.BFloat16 or self.d_dtype != cutlass.BFloat16):
-                raise ValueError("activation output requires BF16 C/D and dgeglu")
+            if cutlass.const_expr(self.c_dtype != cutlass.BFloat16 or self.d_dtype != cutlass.BFloat16):
+                raise ValueError("activation output requires BF16 C/D")
             if cutlass.const_expr(activation.element_type != cutlass.BFloat16):
                 raise ValueError("activation output must be BF16")
         self.a_major_mode = LayoutEnum.from_tensor(a).mma_major_mode()
@@ -548,6 +556,10 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         a_copy_size = cute.size_in_bytes(self.a_dtype, a_smem_layout)
         b_copy_size = cute.size_in_bytes(self.b_dtype, b_smem_layout)
         self.num_tma_load_bytes = (a_copy_size + b_copy_size) * atom_thr_size
+
+        if cutlass.const_expr(self.glu_layout == "gate_then_up"):
+            c = interleaved_glu_view(c, axis=1)
+            d = interleaved_glu_view(d, axis=1)
 
         # Setup TMA load for C
         c_smem_layout = cute.slice_(self.c_smem_layout_staged, (None, None, 0))
@@ -732,7 +744,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             sDbias[(n, lane_idx, warp_local)] = d1_vec[n]
             sDbias[(epi_n + n, lane_idx, warp_local)] = d2_vec[n]
 
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
         col_a = 2 * lane_idx if lane_idx < 16 else epi_n + 2 * (lane_idx - 16)
         col_b = col_a + 1
@@ -761,18 +773,21 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                 sum_b = sum_b + rDst_b[i]
 
         n_offset = (n_base_d1 + 2 * lane_idx) if lane_idx < 16 else (n_base_d2 + 2 * (lane_idx - 16))
+        valid_n_offset = n_offset < dbias_n_total
+        if cutlass.const_expr(self.glu_layout == "gate_then_up"):
+            n_offset = (n_offset // 64) * 32 + n_offset % 32 + ((n_offset // 32) % 2) * (dbias_n_total // 2)
 
         if cutlass.const_expr(self.dbias_cross_warp_reduce):
             reduce_base = sDbias.iterator
             copy_64bit_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32, num_bits_per_copy=64)
 
-            self.epilog_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
             rSrc_partial = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
             rSrc_partial[0] = sum_a
             rSrc_partial[1] = sum_b
             sDst_partial = cute.make_tensor(reduce_base + warp_local * 64 + lane_idx * 2, cute.make_layout((2,)))
             cute.copy_atom_call(copy_64bit_atom, rSrc_partial, sDst_partial)
-            self.epilog_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
             if warp_idx == self.epilog_warp_id[0]:
                 cta_sum_a = cutlass.Float32(0.0)
@@ -783,11 +798,11 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                     cute.copy_atom_call(copy_64bit_atom, sSrc_w, rDst_w)
                     cta_sum_a = cta_sum_a + rDst_w[0]
                     cta_sum_b = cta_sum_b + rDst_w[1]
-                if n_offset < dbias_n_total:
+                if valid_n_offset:
                     gmem_ptr = dbias_gmem_2d[(expert_idx, n_offset, None)].iterator.llvm_ptr
                     atomic_add_bf16x2(gmem_ptr, cta_sum_a, cta_sum_b)
         else:
-            if n_offset < dbias_n_total:
+            if valid_n_offset:
                 gmem_ptr = dbias_gmem_2d[(expert_idx, n_offset, None)].iterator.llvm_ptr
                 atomic_add_bf16x2(gmem_ptr, sum_a, sum_b)
 
@@ -801,6 +816,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         beta_val: Float32,
         square_alpha: Float32,
         dprob_swiglu: Optional[cute.Tensor] = None,
+        activation_vec: Optional[cute.Tensor] = None,
     ):
         LOG2_E = cutlass.Float32(1.4426950408889634)
         if cutlass.const_expr(self.vectorized_f32):
@@ -863,6 +879,10 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                     rnd="rn",
                     ftz=False,
                 )
+                if cutlass.const_expr(activation_vec is not None):
+                    # The forward GLU order: (silu(gate) * up) * prob.
+                    primal = cute.arch.mul_packed_f32x2(swish, ab2_vec_acc_type, rnd="rn", ftz=False)
+                    activation_vec[i], activation_vec[i + 1] = cute.arch.mul_packed_f32x2(primal, (mProb, mProb), rnd="rn", ftz=False)
                 # calculate dprob
                 if cutlass.const_expr(self.generate_dprob):
                     (
@@ -944,7 +964,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             d2_vec = d2_vec.load()
             if cutlass.const_expr(self.generate_dprob):
                 dprob_swiglu = dprob_swiglu.load()
-            return d1_vec, d2_vec, dprob_swiglu
+            primal = activation_vec.load() if cutlass.const_expr(activation_vec is not None) else None
+            return d1_vec, d2_vec, dprob_swiglu, primal
         else:
             acc_vec = acc_vec.load()
             ab1_vec_load = ab1_vec_load.load()
@@ -972,7 +993,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             # calculate dswiglu
             d1_vec = acc_vec * mProb * ab2_vec_load * sig * (1 + ab1_vec_load * (1 - sig))
             d2_vec = acc_vec * mProb * swish
-            return d1_vec, d2_vec, dprob_swiglu
+            primal = ab2_vec_load * swish * mProb if cutlass.const_expr(activation_vec is not None) else None
+            return d1_vec, d2_vec, dprob_swiglu, primal
 
     @cute.jit
     def dgeglu(
@@ -1208,7 +1230,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
         warp_idx = tidx // 32
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
 
-        total_tokens = padded_offsets[self.expert_cnt - 1]
+        total_tokens = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         #
         # Prefetch tma desc
@@ -1399,7 +1421,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
 
-                self.sched_sync_barrier.arrive_and_wait()
+                named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
 
@@ -1413,7 +1435,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            self.sched_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -1551,7 +1573,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1660,7 +1682,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1750,7 +1772,10 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                 #
                 real_d, _ = epi_ext.get_gmem_tensor("d", mD_mnl, padded_offsets, epi_work_tile_info)
                 if cutlass.const_expr(self.generate_activation):
-                    real_activation, _ = epi_ext.get_gmem_tensor("d", mActivation, padded_offsets, epi_work_tile_info)
+                    # The activation takes SIMT stores from a memory tensor: offset it to this tile's first row in 64 bits,
+                    # since row x N passes 2^31 elements at large M (a 32-bit expert or tile offset would wrap).
+                    activation_row = cutlass.Int64(epi_ext.token_offset) + cutlass.Int64(epi_work_tile_info.tile_m_idx) * 128
+                    real_activation = cute.domain_offset((activation_row, 0, 0), mActivation)
                     activation_subtile = (cute.make_layout(128), cute.make_layout(self.mma_tiler[1]))
                     g_activation = cute.local_tile(real_activation, activation_subtile, (None, None, None))
                     t_activation = cute.filter_zeros(tiled_copy_t2r.get_slice(epi_tidx).partition_D(g_activation))
@@ -1853,10 +1878,12 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                     # Apply alpha, act, and prob
                     #
                     square_alpha = alpha_val * alpha_val
+                    activation_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32) if cutlass.const_expr(self.generate_activation) else None
                     if cutlass.const_expr(self.act_func == "dswiglu"):
-                        d1_vec, d2_vec, dprob_swiglu = self.dswiglu(acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, dprob_swiglu)
+                        d1_vec, d2_vec, dprob_swiglu, primal = self.dswiglu(
+                            acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, dprob_swiglu, activation_vec
+                        )
                     elif cutlass.const_expr(self.act_func == "dgeglu"):
-                        activation_vec = cute.make_rmem_tensor(acc_vec.shape, cutlass.Float32) if cutlass.const_expr(self.generate_activation) else None
                         d1_vec, d2_vec, dprob_swiglu, primal = self.dgeglu(
                             acc_vec, ab1_vec_load, ab2_vec_load, mProb, beta_val, square_alpha, linear_offset, dprob_swiglu, activation_vec
                         )
@@ -1891,7 +1918,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                         r_activation.store(primal.to(cutlass.BFloat16))
                         activation_n = epi_work_tile_info.tile_n_idx * self.mma_tiler[1] + real_subtile_idx * self.epi_tile[1]
                         if activation_n < cute.size(real_activation, mode=[1]):
-                            dst = t_activation[(None, 0, real_subtile_idx, epi_work_tile_info.tile_m_idx, epi_work_tile_info.tile_n_idx, 0)]
+                            dst = t_activation[(None, 0, real_subtile_idx, 0, epi_work_tile_info.tile_n_idx, 0)]
                             self.store_global_memory_256b(dst, r_activation)
 
                     #
@@ -1923,7 +1950,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                     # Store D
                     #
                     if cutlass.const_expr(self.store_d_directly):
-                        self.epilog_sync_barrier.arrive_and_wait()
+                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                         d_idx_mn = (
                             epi_work_tile_info.tile_m_idx,
                             epi_work_tile_info.tile_n_idx,
@@ -1964,7 +1991,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                     else:
                         if warp_idx == self.epilog_warp_id[0]:
                             d_pipeline.producer_acquire()
-                        self.epilog_sync_barrier.arrive_and_wait()
+                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                         d1_buffer = num_prev_subtiles % self.num_d_stage
                         num_prev_subtiles = num_prev_subtiles + 1
                         cute.copy(
@@ -1980,7 +2007,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                             tRS_sD[(None, None, None, d2_buffer)],
                         )
                         cute.arch.fence_proxy("async.shared", space="cta")
-                        self.epilog_sync_barrier.arrive_and_wait()
+                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                         if warp_idx == self.epilog_warp_id[0]:
                             cute.copy(
                                 tma_atom_d,
@@ -1993,7 +2020,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
                                 bSG_gD[(None, 2 * real_subtile_idx + 1)],
                             )
                             d_pipeline.producer_commit()
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
                 #
                 # Async arrive accumulator buffer empty
@@ -2015,8 +2042,13 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
 
                 if cutlass.const_expr(self.generate_dprob):
                     real_dprob, _ = epi_ext.get_gmem_tensor("dprob", dprob, padded_offsets, epi_work_tile_info)
+                    if cutlass.const_expr(self.deterministic):
+                        # One writer per (token, tile_n) slot; the atomic is uncontended, kept for one store path.
+                        dprob_slot = real_dprob[(mPosition, epi_work_tile_info.tile_n_idx, None)]
+                    else:
+                        dprob_slot = real_dprob[(mPosition, None, None)]
                     _ = atomic_add_float32(
-                        ptr=real_dprob[(mPosition, None, None)].iterator.llvm_ptr,
+                        ptr=dprob_slot.iterator.llvm_ptr,
                         value=dProbVal,
                     )
 
@@ -2024,7 +2056,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel:
             # Dealloc the tensor memory buffer
             #
             tmem.relinquish_alloc_permit()
-            self.epilog_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
             tmem.free(tmem_ptr)
             #
             # Wait for D store complete

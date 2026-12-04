@@ -159,6 +159,7 @@ def chain_backward_head_host(
     l2norm_k: Optional[cute.Tensor] = None,
     l2norm_inv_q: Optional[cute.Tensor] = None,
     l2norm_inv_k: Optional[cute.Tensor] = None,
+    l2norm_eps: cutlass.Float32 = l2norm.L2_NORM_EPS,
     gate_blocks: cutlass.Int32 = 0,
     gate_bwd_dgate: Optional[cute.Tensor] = None,
     gate_bwd_gate: Optional[cute.Tensor] = None,
@@ -250,6 +251,7 @@ def chain_backward_head_host(
             l2norm_k_slots,
             l2norm_k_expand_num,
             stream,
+            l2norm_eps,
         )
     cu_full = None
     if cutlass.const_expr(tail):
@@ -898,11 +900,14 @@ def build_chain_backward(
     gate_blocks=0,
     post_buffers=(None,) * 16,
     m_count=None,
+    l2norm_eps=l2norm.L2_NORM_EPS,
+    compile_host=None,
 ):
     """Compile (cached per static config) the chain backward launch over the buffers of one plan;
-    ``pieces``, ``heads_out`` and ``num_seqs`` are launch arguments.  The placeholders repeat the marks of the standalone
-    modules' builds so every kernel compiles as it does there.  ``has_chunk_factors`` / ``has_piece_transitions`` / ``has_piece_state_grads``: the T pass,
-    the transition arm and the leaf summary are skipped, their buffers the context's."""
+    ``pieces``, ``heads_out``, ``num_seqs`` and ``l2norm_eps`` (the q/k normalize's additive epsilon) are launch arguments.
+    The placeholders repeat the marks of the standalone modules' builds so every kernel compiles as it does there.
+    ``has_chunk_factors`` / ``has_piece_transitions`` / ``has_piece_state_grads``: the T pass, the transition arm and the leaf
+    summary are skipped, their buffers the context's."""
     DK = q.shape[2]
     DV = v.shape[-1]
     HO = gate.shape[1]
@@ -980,7 +985,7 @@ def build_chain_backward(
         l2norm_k_expand_num,
         m_count is not None,
     )
-    if key not in chain_backward_cache:
+    if compile_host is not None or key not in chain_backward_cache:
         tinv_cfg, summary_cfg, transition_cfg, series_cfg, bwd_summary_cfg, bprop_cfg = build_configs(
             bprop_module,
             io_dtype,
@@ -1048,7 +1053,7 @@ def build_chain_backward(
             from_dlpack(buffer, assumed_align=4).mark_layout_dynamic(leading_dim=len(buffer.shape) - 1) if buffer is not None else None
             for buffer in post_buffers
         ]
-        chain_backward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_backward_head_host,
             int(unit_chunks),
             int(b_t),
@@ -1161,6 +1166,7 @@ def build_chain_backward(
             l2norm_k_slots,
             l2norm_k_expand_num,
             *l2norm_placeholders,
+            float(l2norm_eps),
             cutlass.Int32(int(gate_blocks)),
             *post_placeholders,
             from_dlpack(m_count, assumed_align=4).mark_layout_dynamic() if m_count is not None else None,
@@ -1168,6 +1174,9 @@ def build_chain_backward(
             symbol="frost_la_gdn_chain_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_backward_cache[key] = compiled
+        return compiled
     return chain_backward_cache[key]
 
 
@@ -1251,6 +1260,7 @@ def run_chain_backward(
     gate_blocks=0,
     post_buffers=(None,) * 16,
     m_count=None,
+    l2norm_eps=l2norm.L2_NORM_EPS,
 ) -> None:
     """Replay the chain backward: one crossing into the DSL for its launches (the passes the summary's intermediates replace compiled out).  The
     plan validated the contract at build, so nothing here raises."""
@@ -1329,6 +1339,7 @@ def run_chain_backward(
         scheduler_summary,
         scheduler_bwd,
         *lead_buffers,
+        float(l2norm_eps),
         int(gate_blocks),
         *post_buffers,
         m_count,
@@ -1433,6 +1444,7 @@ def chain_summary_backward_host(
     l2norm_k: Optional[cute.Tensor] = None,
     l2norm_inv_q: Optional[cute.Tensor] = None,
     l2norm_inv_k: Optional[cute.Tensor] = None,
+    l2norm_eps: cutlass.Float32 = l2norm.L2_NORM_EPS,
 ) -> None:
     """The chain of the backward summary node."""
     if cutlass.const_expr(l2norm_q is not None):
@@ -1458,6 +1470,7 @@ def chain_summary_backward_host(
             l2norm_k_slots,
             l2norm_k_expand_num,
             stream,
+            l2norm_eps,
         )
     cu_full = None
     if cutlass.const_expr(tail):
@@ -1654,9 +1667,11 @@ def build_chain_summary_backward(
     tail=False,
     tail_enable=None,
     l2norm_buffers=(None,) * 4,
+    l2norm_eps=l2norm.L2_NORM_EPS,
+    compile_host=None,
 ):
     """Compile (cached per static config) the backward summary chain launch over the buffers of one plan; ``pieces``,
-    ``heads_out`` and ``num_seqs`` are launch arguments."""
+    ``heads_out``, ``num_seqs`` and ``l2norm_eps`` (the q/k normalize's additive epsilon) are launch arguments."""
     DK = q.shape[2]
     DV = do.shape[2]
     HO = gate.shape[1]
@@ -1710,7 +1725,7 @@ def build_chain_summary_backward(
         l2norm_k_slots,
         l2norm_k_expand_num,
     )
-    if key not in chain_summary_backward_cache:
+    if compile_host is not None or key not in chain_summary_backward_cache:
         tinv_cfg = gdn_tinv_f16.build_cfg(
             io_dtype,
             num_sm=num_sm,
@@ -1756,7 +1771,7 @@ def build_chain_summary_backward(
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
         state_m_placeholder = from_dlpack(state_m, assumed_align=16)
         state_m_placeholder.mark_layout_dynamic().mark_compact_shape_dynamic(mode=3, stride_order=(0, 1, 2, 3), divisibility=DK)
-        chain_summary_backward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_summary_backward_host,
             int(unit_chunks),
             int(b_t),
@@ -1821,10 +1836,14 @@ def build_chain_summary_backward(
                 from_dlpack(buffer, assumed_align=16).mark_layout_dynamic(leading_dim=len(buffer.shape) - 1) if buffer is not None else None
                 for buffer in l2norm_buffers
             ),
+            float(l2norm_eps),
             cache_key=repr((__name__, key)),
             symbol="frost_la_gdn_chain_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_summary_backward_cache[key] = compiled
+        return compiled
     return chain_summary_backward_cache[key]
 
 
@@ -1869,10 +1888,12 @@ def run_chain_summary_backward(
     first_head_lo=0,
     tail_enable=None,
     l2norm_buffers=(None,) * 4,
+    l2norm_eps=l2norm.L2_NORM_EPS,
 ) -> None:
     """Replay the backward summary chain: one crossing into the DSL for its launches."""
     buffers = locals()
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         int(pieces),
         int(heads_out),
         int(num_seqs),
@@ -1883,4 +1904,5 @@ def run_chain_summary_backward(
         cuda.CUstream(int(stream)),
         tail_enable,
         *l2norm_buffers,
+        float(l2norm_eps),
     )

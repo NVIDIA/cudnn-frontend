@@ -30,10 +30,22 @@ def test_exact_d64_legacy_recipe_declines_and_has_one_owner(is_paged):
     assert engines.mismatch(SPECS[other.NAME].capabilities, f) is not None
 
 
+def test_d64_three_wg_decode_boundaries():
+    caps = SPECS[paged.NAME].capabilities
+    knobs = engines.SdpaFwdKnobs(pack_gqa=True, split_kv=3)
+    for changes in (dict(has_sink=True), dict(window_left=16), dict(has_paged_kv=True, padded=True, page_size=16)):
+        f = facts(s_q=16, h_q=8, causal=True, bottom_right=True, **changes)
+        assert engines.mismatch(caps, f, knobs) is None
+    for changes in (dict(s_q=17, has_sink=True), dict(s_q=1), dict(s_q=1, has_sink=True, h_q=12), dict(s_q=1, has_sink=True, h_q=1)):
+        assert engines.mismatch(caps, facts(**changes), knobs) is not None
+
+
 @pytest.mark.parametrize("sq", [1, 16, 65, 129])
 @pytest.mark.parametrize("causal", [False, True])
-def test_native_candidates_keep_public_records_and_placement(sq, causal):
-    f = facts(s_q=sq, causal=causal)
+@pytest.mark.parametrize("cache", [{}, dict(b=1, h_q=8, s_kv=32768, device_sm_count=132)], ids=["short", "long"])
+def test_native_candidates_keep_public_records_and_placement(sq, causal, cache):
+    # The long cache is where the split model asks for a split the one-WG body cannot run.
+    f = facts(s_q=sq, causal=causal, **cache)
     plans = heuristics.recommend("A", f, OFFERED)
     old = engines.sm100_legacy_policy_spec(native.LEGACY_ROW)
     expected = [k for k in heuristics._knob_sets(old, f) if engines.mismatch(old.capabilities, f, k) is None]

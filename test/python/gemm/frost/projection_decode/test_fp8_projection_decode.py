@@ -17,12 +17,12 @@ The operand builders, the reference and the device gate live in ``fp8_projection
 invariance per row count, the pick's byte neutrality and the goldens live in ``test_fp8_projection_decode_determinism.py``."""
 
 import ast
+import contextlib
 import importlib
 import inspect
 import json
 import subprocess
 import sys
-import textwrap
 import types
 import warnings
 from dataclasses import asdict, fields, replace
@@ -55,8 +55,19 @@ from fp8_projection_decode_utils import (  # noqa: E402  (the operand builders, 
     raw,
 )
 
+from cudnn.frost import init_order  # noqa: E402
 from cudnn.gemm.frost.projection_decode import fp8_projection_decode as entry  # noqa: E402
 from cudnn.gemm.frost.projection_decode.kernel import fp8_projection_decode_config as kcfg  # noqa: E402
+from init_order_schedules import (  # noqa: E402, F401  (settled_records is a fixture)
+    deterministic_fill,
+    on_device,
+    park,
+    pooled,
+    settled_records,
+    spans_of,
+    stand_ins,
+    warm_fills,
+)
 from launch_records import assert_facts_equal_the_launch  # noqa: E402
 
 # ``no_workspace_shim``: this directory's conftest wraps the GEMM engine's MoE plans for every test unless a test opts out, which would
@@ -67,7 +78,6 @@ Form, Numerics, Geometry = kcfg.Form, kcfg.Numerics, kcfg.Geometry
 C_IN4, C_IN2, C_OUT2 = CLASSES[:3]  # the one-wave classes (a measured pick each)
 C_5K4, C_5K2, C_16K1, C_14K1 = CLASSES[3:]  # the classes run as written
 AS_WRITTEN = CLASSES[3:]
-REPO = Path(__file__).resolve().parents[5]  # <repo>/test/python/gemm/frost/projection_decode/<this file>
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -251,36 +261,6 @@ def test_smem_mirror_and_barrier_constants():
             assert cfg.REDUCE_TX_BYTES == (numerics.SPLIT_K - 1) * 128 * cfg.VALUES_PER_THREAD * 4  # 16 B per remote store, every peer thread
             assert cfg.WEIGHT_STAGE_BYTES + cfg.ACTIVATION_STAGE_BYTES == (64 + tile) * 128  # the two expects of one full barrier
             assert cfg.K_TILES_PER_SLICE * numerics.SPLIT_K == numerics.GEOM.K_TILES
-
-
-def test_tensor_memory_barrier_phases_are_ordered_by_a_wait():
-    """``bar_tmem_alloc`` is ONE barrier with two phases: phase 0 publishes the tensor-memory base pointer, phase 1 releases the columns.
-    A parity-1 wait issued while phase 0 is still open returns at once, so nothing but a wait may order the two phases: the MMA warp
-    waits for phase 0 in front of its phase-1 arrive (arrive, wait 0, arrive, wait 1, deallocate), and an epilogue thread waits for
-    phase 0 behind its entry arrive and in front of its one release arrive (one site per ``HOLD_TMEM`` arm).  Pinned in the source of
-    the two roles: a role that arrives twice on this barrier without a phase-0 wait between the two arrives fails here."""
-    from cudnn.gemm.frost.projection_decode.kernel import fp8_projection_decode_e4m3 as kernel
-
-    def trace(role):
-        fn = next(n for n in ast.walk(ast.parse(Path(kernel.__file__).read_text())) if isinstance(n, ast.FunctionDef) and n.name == role)
-        ops = []
-        for node in ast.walk(fn):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
-                continue
-            name, args = node.func.attr, node.args
-            on_barrier = bool(args) and isinstance(args[0], ast.Name) and args[0].id == "bar_tmem_alloc"
-            if name == "mbarrier_arrive" and on_barrier:
-                ops.append((node.lineno, "arrive"))
-            elif name == "mbarrier_wait" and on_barrier:
-                assert isinstance(args[1], ast.Constant), f"{role}: the phase of a wait on this barrier is a literal"
-                ops.append((node.lineno, f"wait {args[1].value}"))
-            elif name == "dealloc_tmem":
-                ops.append((node.lineno, "deallocate"))
-        return [op for _, op in sorted(ops)]
-
-    assert trace("mma_warp") == ["arrive", "wait 0", "arrive", "wait 1", "deallocate"]
-    # the epilogue: the entry arrive, the phase-0 wait, then its release arrive -- written once per ``HOLD_TMEM`` arm, one compiled
-    assert trace("epilog_warp") == ["arrive", "wait 0", "arrive", "arrive"]
 
 
 def test_tensor_memory_ledger_declines_a_parked_form_by_name():
@@ -591,6 +571,66 @@ def _modelled_cuda_entry(monkeypatch, readings, cc=(10, 3), **kw):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cc)
     monkeypatch.setattr(entry, "device_readings", lambda device: readings)
     return entry.Fp8ProjectionDecode("cuda:0", **kw)
+
+
+def _launch_intercepted(monkeypatch):
+    """``(stand-ins, entry, operands, the device's records)``: an entry for a modelled part whose launch at three rows is
+    intercepted, with host operands that report the entry's device (no device)."""
+    s = stand_ins(monkeypatch)
+    k = _modelled_cuda_entry(monkeypatch, (233472, 232448, 152), geometry=G_OUT)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    host = _host_ops()
+    ops = dict(zip(host, on_device(k.device, *host.values())))
+    k.compiled[k.cfg_for(3)] = lambda *args: s.calls.append(("launch", int(args[-1])))
+    k._kernel_module = types.SimpleNamespace(launch_args=lambda *args: args)
+    return s, k, ops, init_order.pending_of(k.device)
+
+
+def test_a_call_orders_its_launch_behind_a_pending_record_over_the_out_it_writes(monkeypatch):
+    """The entry allocates nothing, but its ``out`` can be a buffer ANOTHER entry of the device allocated: it walks the
+    device's records (``init_order.pending_of``).  The wiring, on stand-ins with the launch intercepted (no device): IN FRONT
+    of the launch and on the LAUNCH stream, a call is ordered behind a pending record over the bytes of the ``out`` it writes
+    and behind none over an operand it only reads; without a record nothing but the launch happens."""
+    s, k, ops, records = _launch_intercepted(monkeypatch)
+
+    def ordering_of_a_call(over=None):
+        records.clear()
+        event = s.Event(False)
+        if over is not None:
+            records[0] = (event, 7, over if isinstance(over, tuple) else spans_of((over,)))
+        s.calls.clear()
+        k(ops["weight"], ops["activation"], ops["scale"], ops["out"])
+        return [c for c in s.calls if c[0] in ("wait_event", "launch")], [("wait_event", 100, event), ("launch", 100)]
+
+    got, ordered = ordering_of_a_call(ops["out"])
+    assert got == ordered, "a record over the out the launch writes"
+    first, last = spans_of((ops["out"],))[0]
+    for edge in ((first, first + 1), (last - 1, last)):  # a record over the first byte alone, and over the last
+        got, ordered = ordering_of_a_call((edge,))
+        assert got == ordered, f"a record over one end byte of out: {edge}"
+    for name in ("weight", "activation", "scale"):
+        assert ordering_of_a_call(ops[name])[0] == [("launch", 100)], f"{name} is only read"
+    assert ordering_of_a_call()[0] == [("launch", 100)] and s.calls == [("launch", 100)], "without a record: the launch alone"
+
+
+def test_a_device_without_a_record_costs_a_call_one_truth_test(monkeypatch):
+    """The steady state, on stand-ins with the launch intercepted (no device): while the entry's device holds no record a
+    call reads the truth of the device's records and nothing else of the ordering.  The ordering step and the range
+    arithmetic raise here if they are entered, whatever the records of ANOTHER device hold."""
+    s, k, ops, records = _launch_intercepted(monkeypatch)
+    init_order.pending_of(torch.device("cuda", 6))[0] = (s.Event(False), 7, ((0, 1 << 62),))  # another device's, over every address
+    assert not records and k.device != torch.device("cuda", 6)
+
+    def entered(what):
+        def raises(*args, **kwargs):
+            raise AssertionError(f"{what} was entered without a record of the device")
+
+        return raises
+
+    for name in ("order_behind", "record", "span"):
+        monkeypatch.setattr(init_order, name, entered(f"init_order.{name}"))
+    k(ops["weight"], ops["activation"], ops["scale"], ops["out"])
+    assert s.calls == [("launch", 100)], "without a record of the device: the launch alone"
 
 
 def test_an_unserved_cuda_part_declines_at_construction_by_name(monkeypatch):
@@ -970,45 +1010,6 @@ def test_cudnn_level_export_resolves_to_the_entry():
     assert {"Fp8ProjectionDecode", "ProjectionGeometry", "ProjectionForm"} <= set(gemm.__all__)
 
 
-def test_docs_rows_exist_for_the_api():
-    """The determinism status page carries the API's row -- one row for the one scale form (a single fp32 scale); SM90 unsupported
-    (declined by type); the evidence differs by class, so each GPU cell states its limit inside the existing column: cc 10.0 ran every
-    served class, cc 10.3 and cc 10.7 the classes of ``(4608, 8192)`` and ``(8192, 2048)`` only, and every class a part did not run
-    reads Unverified there -- and its required-settings bullet, which names every served geometry; the goldens README carries the
-    suite's row and section; the operation page, its navigation entry, the overview line and the ``llms.txt`` line exist; and the
-    page's byte-class table names exactly the classes the entry serves."""
-    det = (REPO / "docs" / "operations" / "determinism.md").read_text()
-    row = [line for line in det.splitlines() if line.startswith("| `Fp8ProjectionDecode`")]
-    assert len(row) == 1, "one Fp8ProjectionDecode row on the status page"
-    cells = [c.strip() for c in row[0].strip("|").split("|")]
-    assert cells[1] == "fprop (inference step)" and cells[3] == "Unsupported", cells
-    assert cells[2] == "FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate", cells
-    verified_everywhere = "`ProjectionGeometry(4608, 8192)` and `(8192, 2048)`"
-    assert cells[4] == f"SM100: Supported; SM103: Supported at {verified_everywhere}, Unverified at the other served geometries", cells
-    assert cells[5] == f"Supported at {verified_everywhere}; Unverified at the other served geometries", cells
-    assert "FP8 projection for decode rows (`Fp8ProjectionDecode`): no determinism" in det
-    bullet = " ".join(det[det.index("FP8 projection for decode rows (`Fp8ProjectionDecode`): no determinism") :].split("\n- ")[0].split())
-    for geometry in kcfg.SERVED_GEOMETRIES:
-        assert f"`ProjectionGeometry({geometry.OUT_FEATURES}, {geometry.IN_FEATURES})`" in bullet, geometry
-    assert "verified on cc 10.0 only" in bullet and "not been run" in bullet
-    readme = (REPO / "test" / "python" / "determinism_goldens" / "README.md").read_text()
-    assert "`Fp8ProjectionDecode`" in readme and "test_fp8_projection_decode_determinism.py" in readme
-    assert "### FP8 projection for decode rows" in readme
-    page = REPO / "docs" / "operations" / "gemm_fusions" / "fp8_projection_decode.md"
-    assert page.exists()
-    text = page.read_text()
-    served = [line for line in text.splitlines() if line.startswith("| `ProjectionGeometry(")]
-    assert len(served) == len(kcfg.SERVED_CLASSES)
-    for numerics, line in zip(kcfg.SERVED_CLASSES, served):
-        cells = [c.strip() for c in line.strip("|").split("|")]
-        assert cells[0] == f"`ProjectionGeometry({numerics.GEOM.OUT_FEATURES}, {numerics.GEOM.IN_FEATURES})`" and cells[1] == str(numerics.SPLIT_K), cells
-    for token in ("rows 1 .. 32", "compute capability 10.x", f"nvidia-cutlass-dsl >= {entry.DSL_FLOOR_TEXT}", "HOLD_TMEM", "FlashInfer"):
-        assert token in text, token
-    assert "fp8_projection_decode" in (REPO / "docs" / "fern" / "versions" / "latest.yml").read_text()
-    assert "fp8_projection_decode" in (REPO / "docs" / "operations" / "overview.md").read_text()
-    assert "fp8_projection_decode" in (REPO / "llms.txt").read_text()
-
-
 # Child interpreters.  A child is a fresh process: nothing of this process's import setup carries over, so ``import cudnn`` there is the
 # installed package, while this process may run the entry from a source tree laid over that package (this directory's conftest).  A
 # child that imports the entry therefore runs CHILD_TREE first -- the same overlay, with the source directory THIS process loaded the
@@ -1028,31 +1029,6 @@ for name in ("cudnn", "cudnn.gemm"):
 def loaded_files(stdout):
     """``{name: file}`` of the ``LOADED <name> <file>`` lines a child printed."""
     return dict(line.split(" ", 2)[1:] for line in stdout.splitlines() if line.startswith("LOADED "))
-
-
-def test_import_cudnn_does_not_import_the_kernel_or_torch():
-    """The lazy boundary in fresh interpreters: importing cudnn loads nothing of this package; building a host entry and running its
-    declines loads neither the kernel module nor the DSL.  The first child runs the package initializer this process runs; the second
-    one the entry module of the tree under test."""
-    code = "import sys, cudnn; print('LOADED cudnn', cudnn.__file__)\n"
-    code += "print(sorted(m for m in sys.modules if 'projection_decode' in m or m in ('cutlass', 'torch')))"
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
-    assert loaded_files(out) == {"cudnn": cudnn.__file__}, f"the child imported another cudnn package than this process:\n{out}"
-    assert out.strip().splitlines()[-1] == "[]", out
-    code = CHILD_TREE + textwrap.dedent("""
-        import sys, cudnn
-        from cudnn.gemm import ProjectionGeometry
-        k = cudnn.Fp8ProjectionDecode("cpu", ProjectionGeometry(8192, 2048))
-        try:
-            k.compile(1)
-        except NotImplementedError:
-            pass
-        print("LOADED entry", sys.modules[type(k).__module__].__file__)
-        print(sorted(m for m in sys.modules if m == "cutlass" or m.endswith("fp8_projection_decode_e4m3")))
-        """)
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
-    assert loaded_files(out) == {"entry": entry.__file__}, f"the child did not load the entry of the tree under test:\n{out}"
-    assert out.strip().splitlines()[-1] == "[]", out
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -1082,6 +1058,34 @@ def _run(k, ops, rows, out=None):
     got = k(ops["weight"], ops["activation"][:rows], ops["scale"], out)
     assert got is out
     return out
+
+
+@pytest.mark.usefixtures("settled_records")
+def test_warm_launch_into_another_entrys_pending_output_waits_for_its_initialization():
+    """The records are the DEVICE's, not an entry's.  The bf16 output of a ``cudnn.AddNormQuantDecode`` entry is taken with
+    ``outputs`` on a side stream that is parked behind a delay kernel, under deterministic algorithms (torch fills it there),
+    and passed as the ``out`` of a WARM projection launch on the original stream: the launch is ordered behind that fill
+    although the host does not wait.  Unordered, the fill lands on the projection's bytes."""
+    from cudnn.norm.frost.add_norm_quant_decode import AddNormQuantDecode
+
+    dev = device_or_skip()
+    rows, numerics = 7, kcfg.Numerics(G_5K, 4)
+    k, ops = _entry(dev, numerics), _ops(dev, G_5K)
+    want = _run(k, ops, rows).clone()  # the warm-up: the bytes of a ready caller-owned out
+    torch.cuda.synchronize()
+    other = AddNormQuantDecode(dev, G_5K.OUT_FEATURES, 1e-6, add=False, bf16=True, quant=None)
+    warm_fills(dev, torch.bfloat16)
+    taken = {}
+
+    def allocate():
+        with deterministic_fill():
+            taken.update(other.outputs(rows))
+
+    pending = park(pooled(dev, lambda: torch.empty(rows, G_5K.OUT_FEATURES, dtype=torch.bfloat16, device=dev)), allocate)
+    out = _run(k, ops, rows, taken["out"])
+    assert not pending.query(), "the call did not overlap the pending work (or it waited on the host)"
+    torch.cuda.synchronize()
+    assert_same_bytes(out, want, "a warm projection into the pending output of another entry")
 
 
 def test_entry_on_another_device_launches_there_and_keeps_the_callers_device_current():

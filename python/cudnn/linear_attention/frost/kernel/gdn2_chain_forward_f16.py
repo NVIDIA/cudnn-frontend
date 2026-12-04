@@ -32,6 +32,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
+from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
 
 from cudnn.frost.compiled_cache import compile_cached
@@ -395,6 +396,7 @@ def build_chain_forward(
     lead_buffers=(None,) * 4,
     state_head_divisor=1,
     state_wave_counts=None,
+    compile_host=None,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags and bound, beta guard, checkpoint and final-state
     presence, seed dtype, chain rows, device) the chain forward launch over the buffers of one plan; ``pieces``,
@@ -455,7 +457,7 @@ def build_chain_forward(
         fold_rows,
         int(state_head_divisor),
     )
-    if key not in chain_forward_cache:
+    if compile_host is not None or key not in chain_forward_cache:
         summary_cfg = gdn2_summary_f16.build_cfg(
             io_dtype,
             gate_dtype,
@@ -509,7 +511,7 @@ def build_chain_forward(
                 ),
                 from_dlpack(DeviceView(256, (1, HO, DV, DK), dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        chain_forward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_forward_host,
             int(unit_chunks),
             int(b_t),
@@ -578,6 +580,9 @@ def build_chain_forward(
             symbol="frost_la_gdn2_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_forward_cache[key] = compiled
+        return compiled
     return chain_forward_cache[key]
 
 
@@ -630,7 +635,8 @@ def run_chain_forward(
     """Replay the chain forward: one crossing into the DSL for the four launches.  The plan validated the contract at build,
     so nothing here raises."""
     buffers = locals()
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         int(pieces),
         int(heads_out),
         int(num_seqs),
@@ -884,6 +890,7 @@ def build_chain_summary(
     stream,
     tail=False,
     tail_enable=None,
+    compile_host=None,
 ):
     """Compile (cached per static config) the summary chain launch over the buffers of one plan; ``pieces``, ``heads_out``
     and ``num_seqs`` are launch arguments."""
@@ -932,7 +939,7 @@ def build_chain_summary(
         bool(tail),
         tail_enable is not None,
     )
-    if key not in chain_summary_cache:
+    if compile_host is not None or key not in chain_summary_cache:
         summary_cfg = gdn2_summary_f16.build_cfg(
             io_dtype,
             gate_dtype,
@@ -950,7 +957,7 @@ def build_chain_summary(
         )
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        chain_summary_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_summary_host,
             int(unit_chunks),
             int(b_t),
@@ -1002,6 +1009,9 @@ def build_chain_summary(
             symbol="frost_la_gdn2_chain_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_summary_cache[key] = compiled
+        return compiled
     return chain_summary_cache[key]
 
 
@@ -1041,7 +1051,8 @@ def run_chain_summary(
 ) -> None:
     """Replay the summary chain: one crossing into the DSL for the three launches."""
     buffers = locals()
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         int(pieces),
         int(heads_out),
         int(num_seqs),

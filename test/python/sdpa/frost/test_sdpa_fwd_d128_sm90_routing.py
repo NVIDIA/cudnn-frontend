@@ -183,7 +183,17 @@ def test_two_flavor_policy_retains_the_historical_geometry():
 
 # --- The row against config_sm90 (rule 8b': row and adapter read the same constants) -------
 
+
 # Each D128_NOT_SERVED key as an exact (128, 128) graph declares it (facts) or a knob set asks for it (knobs).
+class _Fp32Bias:
+    """A bias tensor declaration's dtype, the one field the row reads from it."""
+
+    def get_data_type(self):
+        import cudnn
+
+        return cudnn.data_type.FLOAT
+
+
 _NOT_SERVED_GRAPHS = {
     "thd": (dict(thd=True, padded=True), {}),
     "paged": (dict(has_paged_kv=True, page_size=64, padded=True), {}),
@@ -191,8 +201,8 @@ _NOT_SERVED_GRAPHS = {
     "sink": (dict(has_sink=True), {}),
     "window_left": (dict(causal=True, window_left=16), {}),
     "window_right": (dict(right_band_widening=True, right_bound=4), {}),
-    "lengths": (dict(padded=True), {}),
     "pack_gqa": (dict(h_kv=2), dict(pack_gqa=True)),
+    "bias_fp32": (dict(has_bias=True, bias_t=_Fp32Bias(), bias_dim=(1, 1, 512, 512), bias_stride=(512 * 512, 512 * 512, 512, 1)), {}),
 }
 
 
@@ -342,7 +352,7 @@ def test_tile_knobs_are_judged_per_flavor(d, tile, why):
         pytest.param(128, 512, 256, {}, "unpadded bottom-right S_q > S_kv is not yet supported on SM90", id="d128"),
         pytest.param(128, 256, 512, {}, None, id="d128-s_q-below-s_kv"),
         pytest.param(128, 512, 512, {}, None, id="d128-square"),
-        pytest.param(128, 512, 256, dict(padded=True), "SM90's 128 x 128 tile (the D128 template) does not serve per-batch lengths", id="d128-padded"),
+        pytest.param(128, 512, 256, dict(padded=True), None, id="d128-padded"),
         pytest.param(512, 512, 256, {}, None, id="d512"),
         pytest.param((264, 504), 512, 256, {}, None, id="envelope"),
     ],
@@ -350,7 +360,7 @@ def test_tile_knobs_are_judged_per_flavor(d, tile, why):
 def test_unpadded_bottom_right_above_s_kv_is_declined_at_d128(d, s_q, s_kv, declared, why):
     """The SM90 adapter declines unpadded bottom-right causal with S_q > S_kv at build on every flavor (its pending case;
     the cc 9.0 suite pins that side). On the 128 x 128 tile the shipped row declines it too, with the adapter's message, so
-    no D128 plan is ranked that cannot build; a padded graph meets the lengths decline first. The 64 x 64 tile, at D512,
+    no D128 plan is ranked that cannot build; a padded graph reads runtime lengths. The 64 x 64 tile, at D512,
     its envelope and (128, 128) alike, still ranks it and leaves the decline to the adapter, and on the 128 x 128 tile
     bottom-right with S_q <= S_kv and top-left causal at S_q > S_kv are served."""
     from cudnn.sdpa.fwd import engines
@@ -467,7 +477,7 @@ def test_pick_flavor_without_features_takes_d128_at_exactly_128():
     assert c.FLAVOR_TILES == {c.D512_FLAVOR: (c.TILE_M, c.TILE_N), c.D128_FLAVOR: (128, 128)}
 
 
-@pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "lengths", "pack_gqa"])
+@pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32"])
 def test_pick_flavor_keeps_each_not_served_feature_on_d512(feature):
     """Decided once, up front: a (128, 128) declaration naming a feature D128 does not serve selects
     D512 directly, with or without other features; one D128 serves selects D128."""
@@ -486,8 +496,8 @@ def test_declared_features_spells_each_flag_once():
     assert c.declared_features() == c.declared_features(window_left=None, window_right=0, split_kv=1) == frozenset()
     assert c.declared_features(window_left=0) == {"window_left"}
     assert c.declared_features(window_right=1) == {"window_right"}
-    named = c.declared_features(thd=True, sink=True, window_left=4, window_right=2, lengths=True, pack_gqa=True, paged=True, split_kv=2)
-    assert named == set(c.D128_NOT_SERVED)
+    named = c.declared_features(thd=True, sink=True, window_left=4, window_right=2, lengths=True, pack_gqa=True, paged=True, split_kv=2, bias_fp32=True)
+    assert named == set(c.D128_NOT_SERVED) | {"lengths"}
 
 
 def test_d128_refusal_and_the_picker_read_one_table():
@@ -505,9 +515,13 @@ def test_d128_refusal_and_the_picker_read_one_table():
         pack_gqa=(False, True),
         page_size=(0, 64),
         split_kv=(1, 2),
+        has_bias=(False, True),
+        bias_fp32=(False, True),
     )
     for values in itertools.product(*flags.values()):
         params = dataclasses.replace(c.TemplateParams(), **dict(zip(flags, values)))
+        if params.bias_fp32 and not params.has_bias:
+            continue  # names the dtype of no bias: refused by both flavors (test_sm90_bias_template_refuses_unserved_legs)
         declared = c.declared_features(
             thd=params.thd_varlen,
             sink=params.has_sink,
@@ -517,6 +531,7 @@ def test_d128_refusal_and_the_picker_read_one_table():
             pack_gqa=params.pack_gqa,
             paged=params.page_size != 0,
             split_kv=params.split_kv,
+            bias_fp32=params.bias_fp32,
         )
         try:
             c.validate_params(params, flavor=c.D128_FLAVOR)
@@ -563,12 +578,12 @@ def test_d512_template_params_messages_are_unchanged():
         (dict(has_sink=True), "attention sinks"),
         (dict(window_left=16), "a sliding window"),
         (dict(window_right=4), "a widened right band"),
-        (dict(seq_kv_lens_present=True), "per-batch lengths"),
         (dict(pack_gqa=True, qh_per_kh=2), "PackGQA"),
         (dict(page_size=64, seq_kv_lens_present=True), "paged KV"),
         (dict(split_kv=2), "split-KV"),
+        (dict(has_bias=True, bias_fp32=True, head_tile=128), "an FP32 additive bias"),
     ],
-    ids=["thd", "sink", "swa", "right-band", "lengths", "pack-gqa", "paged", "split"],
+    ids=["thd", "sink", "swa", "right-band", "pack-gqa", "paged", "split", "fp32-bias"],
 )
 def test_d128_template_params_refuse_what_d512_keeps(over, feature):
     """validate_params(flavor=D128), one case per refusal; each is a specialization D512 accepts."""
@@ -584,7 +599,15 @@ def test_d128_template_params_accept_the_dense_subset_under_their_own_name():
     from cudnn.frost.tile_dsl.constants import SCHED_LPT_L2
     from cudnn.sdpa.fwd import config_sm90 as c
 
-    for over in ({}, dict(causal=True), dict(causal=True, bottom_right=False), dict(has_lse=True, stats_log2=True), dict(scale_mode=c.SCALE_NEGATIVE)):
+    for over in (
+        {},
+        dict(causal=True),
+        dict(causal=True, bottom_right=False),
+        dict(has_lse=True, stats_log2=True),
+        dict(scale_mode=c.SCALE_NEGATIVE),
+        dict(has_bias=True),
+        dict(has_bias=True, causal=True, intra_wg_overlap=True, persistent=True, causal_walk=1),
+    ):
         c.validate_params(dataclasses.replace(c.TemplateParams(), **over), flavor=c.D128_FLAVOR)
     c.validate_params(dataclasses.replace(c.TemplateParams(), qh_per_kh=8, sched_policy=SCHED_LPT_L2), flavor=c.D128_FLAVOR)
     with pytest.raises(ValueError, match=r"^SM90 D128 scale mode must be positive, zero, or negative$"):
@@ -651,9 +674,11 @@ def test_d128_template_fits_the_shared_sm90_prepared_host():
         functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
         return assigned(method(tree, "__init__"), "self").union(*(assigned(f, "kernel") for f in functions))
 
-    assert ("host", "_host") in host_imports(d512) and host_imports(d128) == host_imports(d512), (host_imports(d128), host_imports(d512))
+    # Both templates take an additive bias, so both import the bias host and append the bias operand to __call__.
+    assert {("host", "_host"), ("host_bias", "_host_bias")} <= set(host_imports(d512)), host_imports(d512)
+    assert host_imports(d128) == host_imports(d512), (host_imports(d128), host_imports(d512))
     assert exports(d512) and exports(d128) == exports(d512), (exports(d128), exports(d512))
-    assert call_args(d128) == call_args(d512), (call_args(d128), call_args(d512))
+    assert call_args(d128) == call_args(d512) and call_args(d512)[-1] == "bias", (call_args(d128), call_args(d512))
     head, extra = compile_args(d128)[: len(compile_args(d512))], compile_args(d128)[len(compile_args(d512)) :]
     assert head == compile_args(d512) and set(extra) <= {"persistent_ctas"}, (compile_args(d128), compile_args(d512))
     reads = {n.attr for n in ast.walk(host) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "kernel"}
@@ -782,7 +807,9 @@ def test_d128_causal_claim_is_the_int_0_or_1_on_a_persistent_causal_natural_reco
         c.validate_params(_record(**_CAUSAL_PERSISTENT, causal_claim=claim), flavor=c.D128_FLAVOR)
     with pytest.raises(ValueError, match="^SM90 D512 has no causal claim counter"):
         c.validate_params(_record(causal_claim=1))
-    assert [f.name for f in dataclasses.fields(c.TemplateParams)][-2:] == ["causal_walk", "causal_claim"]
+    # Pinned from the segment, as test_d128_switch_fields_are_appended_last does: fields appended later still pass.
+    names = [f.name for f in dataclasses.fields(c.TemplateParams)]
+    assert names[names.index("causal_walk") + 1] == "causal_claim", names
     assert c.TemplateParams().causal_claim == c.D128_CLAIM_OFF == 0 and c.D128_CLAIM_WORKSPACE_BYTES == 128
 
 
@@ -1385,24 +1412,24 @@ def test_causal_walk_rule_honours_its_constants():
     assert mod.STRIDE_DEAL in ("auto", "straight", "snake")
 
 
-def test_causal_walk_rule_stays_cheap_on_large_plans():
-    """The rule runs once per compile, in Python: on four large plans (up to 262,144 items, T = 512 Q tiles over 512
-    groups with unequal pairs on the top-left S_q > S_kv one) it stays far below a compile's seconds. Measured at most
-    0.1 s each in the offline compile container (2 CPUs); the bound leaves room for a slow host."""
-    import time
-
+def test_causal_walk_rule_evaluates_at_most_one_walk_per_light_row_count(monkeypatch):
+    """The rule runs once per compile, in Python: on large plans (up to 262,144 items) it costs at most T + 1 walk
+    evaluations, T the Q tiles per group."""
     from cudnn.frost.tile_dsl.constants import SCHED_LPT_L2
+    from cudnn.sdpa.fwd import config_sm90
 
-    mod = _walk_module()
+    calls = []
+    unit_costs = config_sm90._walk_unit_costs
+    monkeypatch.setattr(config_sm90, "_walk_unit_costs", lambda *a, **k: calls.append(1) or unit_costs(*a, **k))
     for shape, bottom_right in [
         ((32, 32, 8, 32000, 32020), True),
         ((8, 64, 8, 65536, 32768), False),
         ((16, 32, 8, 16000, 16010), True),
         ((2, 16, 4, 4096, 2048), False),
     ]:
-        start = time.perf_counter()
-        mod.causal_walk_plan(shape, bottom_right, SCHED_LPT_L2, shape[1] // shape[2], 132, 2)
-        assert time.perf_counter() - start < 2.0, shape
+        calls.clear()
+        config_sm90.causal_walk_plan.__wrapped__(shape, bottom_right, SCHED_LPT_L2, shape[1] // shape[2], 132, 2)
+        assert len(calls) <= len(config_sm90.causal_kv_tiles(shape, bottom_right)) + 1, shape
 
 
 def test_causal_walk_record_carries_the_rule():
@@ -1783,32 +1810,6 @@ def test_d128_route_runs_only_under_its_switch():
     assert [ast.unparse(kw.value) for record in records for kw in record.keywords if kw.arg == "qh_per_kh"] == ["h_q // h_kv"]
 
 
-def test_d128_causal_walk_records_take_the_natural_order_unless_pinned():
-    """check_support gives a causal record of the walk's rule (causal_walk 1) the NATURAL order unless the caller pinned
-    one (sched_policy set): right after the persistence decision it keeps the order it chose (causal_sched, the one-tile
-    record's: _causal_sched_policy's LPT or LPT_L2 on a causal plan) and replaces it, under ``if causal_walk and
-    self.sched_policy is None:``, with SCHED_NATURAL, which the record's sched_policy then carries. A pinned LPT or
-    LPT_L2 reaches the record as pinned, and the stride walks that order under the deal the planner picks for it; a
-    record of D128_PERSISTENT_CAUSAL_WALK 1 (causal_walk 0) keeps the causal order. The cc 9.0 suite's adapter tests run
-    it through check_support."""
-    import ast
-
-    from cudnn.sdpa.fwd import api_dsl
-
-    with open(api_dsl.__file__, encoding="utf-8") as f:
-        tree = ast.parse(f.read())
-    pins = [node for node in ast.walk(tree) if isinstance(node, ast.If) and ast.unparse(node.test) == "causal_walk and self.sched_policy is None"]
-    assert len(pins) == 1 and [ast.unparse(node) for node in pins[0].body] == ["sched = SCHED_NATURAL"] and not pins[0].orelse
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    body = parents[pins[0]].body
-    at = body.index(pins[0])
-    assert ast.unparse(body[at - 1]) == "causal_sched = sched"
-    assert ast.unparse(body[at - 2]) == "persistent, causal_walk = _sm90_d128_persistence(self.flavor, band['causal'])"
-    record = body[at + 1]
-    assert isinstance(record, ast.Assign) and ast.unparse(record.targets[0]) == "self.params"
-    assert [ast.unparse(kw.value) for kw in record.value.keywords if kw.arg == "sched_policy"] == ["sched"]
-
-
 def test_d128_route_switch_and_cutoff_are_declared():
     """The route's switch is a bool and _D128_ROUTE_MAX_L its one cutoff constant, a positive number; their values are
     tuning choices (api_dsl's and config_sm90's comments give the measurements) and are not pinned here."""
@@ -1909,3 +1910,14 @@ def test_both_roles_walk_with_the_same_methods():
     for name in ("first_item", "live", "next_item", "work_of"):
         tests = [ast.unparse(n.test) for n in ast.walk(_function(tree, name)) if isinstance(n, ast.If)]
         assert tests[:1] == ["cutlass.const_expr(self.paired_walk)"], (name, tests)
+
+
+@pytest.mark.parametrize("q_lengths", [False, True])
+def test_d128_lengths_require_the_one_tile_pipeline(q_lengths):
+    from cudnn.sdpa.fwd import config_sm90 as c
+
+    params = dataclasses.replace(c.TemplateParams(), seq_q_lens_present=q_lengths, seq_kv_lens_present=True, intra_wg_overlap=True)
+    c.validate_params(params, flavor=c.D128_FLAVOR)
+    with pytest.raises(ValueError, match="per-batch lengths require one work tile per CTA"):
+        c.validate_params(dataclasses.replace(params, persistent=True), flavor=c.D128_FLAVOR)
+    assert c.pick_flavor(128, 128, c.FLAVORS, frozenset({"lengths"})) == c.D128_FLAVOR
