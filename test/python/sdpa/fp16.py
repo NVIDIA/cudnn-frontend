@@ -3,6 +3,8 @@
 
 import cudnn
 import math
+import re
+from typing import Callable, NamedTuple
 import pytest
 import torch
 from enum import IntEnum
@@ -19,6 +21,7 @@ from .helpers import (
     prefix_sum,
     convert_packed_to_uniform,
     convert_uniform_to_packed,
+    ragged_live_rows,
     create_container_and_page_table,
     inject_negative_score_rows,
     time_execution,
@@ -69,6 +72,7 @@ class TensorUid(IntEnum):
     dK_rot = 35
     cu_seq_len_q = 36
     cu_seq_len_kv = 37
+    attn_scale = 38
 
 def validate_config(cfg):
     if not all((x > 0 and type(x) == int) for x in (cfg.batches, cfg.d_qk, cfg.d_v, cfg.s_q, cfg.s_kv, cfg.h_q, cfg.h_k, cfg.h_v)):
@@ -170,7 +174,27 @@ def softmax_scales(cfg):
     the attention the kernel's pre-folded arm computes."""
     if getattr(cfg, "attn_scale_prefolded", False):
         return None, LN2
-    return ATTN_SCALE, ATTN_SCALE
+    scale = ATTN_SCALE if getattr(cfg, "attn_scale_value", None) is None else float(cfg.attn_scale_value)
+    return scale, scale
+
+
+def graph_attn_scale(cfg, graph, scale):
+    """The attn_scale argument of the sdpa op: the constant, or under ``cfg.runtime_attn_scale`` a pass-by-value
+    tensor (TE's declaration) whose value create_*_graph binds in the variant pack."""
+    if scale is None or not getattr(cfg, "runtime_attn_scale", False):
+        return scale
+    return graph.tensor(uid=int(TensorUid.attn_scale), dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+
+
+def _bind_attn_scale(cfg, variant_pack, scale):
+    if scale is not None and getattr(cfg, "runtime_attn_scale", False):
+        variant_pack[int(TensorUid.attn_scale)] = torch.tensor([scale], dtype=torch.float32)
+
+
+def declared_totals(cfg, max_t_q, max_t_kv):
+    """max_total_seq_len_q/kv as declared: the buffer capacity plus ``cfg.declared_token_slack`` (TE's bucket)."""
+    slack = getattr(cfg, "declared_token_slack", 0) or 0
+    return max_t_q + slack, max_t_kv + slack
 
 
 def _lever_kwargs(cfg):
@@ -527,7 +551,9 @@ def create_forward_graph(cfg, tensors, cudnn_handle, plan=True, plan_hook=None):
     if cfg.with_sink_token:
         sink_token = graph.tensor(uid=int(TensorUid.sink_token), dim=(1, cfg.h_q, 1, 1), stride=(cfg.h_q, 1, 1, 1), data_type=cudnn.data_type.FLOAT)
 
-    attn_scale, _ = softmax_scales(cfg)
+    attn_scale_value, _ = softmax_scales(cfg)
+    attn_scale = graph_attn_scale(cfg, graph, attn_scale_value)
+    declared_q, declared_kv = declared_totals(cfg, cfg.total_q, cfg.total_kv) if cfg.is_ragged else (None, None)
 
     # RoPE pre-processing: apply RoPE to Q and K if enabled. q_rot/k_rot are real outputs
     # (user-bound), not workspace.
@@ -571,8 +597,8 @@ def create_forward_graph(cfg, tensors, cudnn_handle, plan=True, plan_hook=None):
         # Declared packed token totals (first-class total_q/total_kv). The
         # backward graph always declares them; forward declaration is opt-in
         # so it can be fuzzed on/off.
-        max_total_seq_len_q=cfg.total_q if (cfg.is_ragged and cfg.declare_total_seq_len) else None,
-        max_total_seq_len_kv=cfg.total_kv if (cfg.is_ragged and cfg.declare_total_seq_len) else None,
+        max_total_seq_len_q=declared_q if (cfg.is_ragged and cfg.declare_total_seq_len) else None,
+        max_total_seq_len_kv=declared_kv if (cfg.is_ragged and cfg.declare_total_seq_len) else None,
         stats_use_log2=cfg.with_stats_log2,
         **_lever_kwargs(cfg),
     )
@@ -654,11 +680,13 @@ def create_forward_graph(cfg, tensors, cudnn_handle, plan=True, plan_hook=None):
         int(TensorUid.k_rot): tensors.get(TensorUid.k_rot),
     }
     variant_pack = {k: v for k, v in variant_pack.items() if v is not None}
+    _bind_attn_scale(cfg, variant_pack, attn_scale_value)
 
     return graph, variant_pack
 
 
-def create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv):
+def create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv, plan=True):
+    """Declare the backward graph and its variant pack; ``plan=False`` returns it un-planned (see create_forward_graph)."""
     cudnn_dtype = convert_to_cudnn_type(cfg.data_type)
     stream = torch.cuda.current_stream().cuda_stream
     cudnn.set_stream(handle=cudnn_handle, stream=stream)
@@ -708,7 +736,10 @@ def create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv):
 
     # The backward consumes the forward's Q as allocated: under the pre-folded contract that is the
     # folded Q, so the backward (no lever attributes -- they are forward-only) scales with ln 2.
-    _, attn_scale = softmax_scales(cfg)
+    _, attn_scale_value = softmax_scales(cfg)
+    attn_scale = graph_attn_scale(cfg, graph, attn_scale_value)
+    if cfg.is_ragged:
+        max_t_q, max_t_kv = declared_totals(cfg, max_t_q, max_t_kv)
 
     dQ, dK, dV = graph.sdpa_backward(
         name="sdpa_backward",
@@ -765,19 +796,20 @@ def create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv):
             for tensor in (v, o, dV, dO):
                 tensor.set_ragged_offset_multiplier(cfg.d_v)
 
-    try:
-        graph.validate()
-        graph.build_operation_graph()
-        graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        graph.check_support()
-        graph.build_plans()
-        note_frost_routing(graph, label="fp16-bwd")
-    except cudnn.cudnnGraphNotSupportedError as e:
-        print(f"@@@@ Overall result: WAIVED, not supported backward graph. {e}")
-        pytest.skip("not supported backward graph")
-    except Exception as e:
-        print(f"@@@@ Overall result: FAILED, unexpected '{e.__class__.__name__}' exception during backward graph build. {e}")
-        pytest.fail("unexpected exception during backward graph build", pytrace=False)
+    if plan:
+        try:
+            graph.validate()
+            graph.build_operation_graph()
+            graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            graph.check_support()
+            graph.build_plans()
+            note_frost_routing(graph, label="fp16-bwd")
+        except cudnn.cudnnGraphNotSupportedError as e:
+            print(f"@@@@ Overall result: WAIVED, not supported backward graph. {e}")
+            pytest.skip("not supported backward graph")
+        except Exception as e:
+            print(f"@@@@ Overall result: FAILED, unexpected '{e.__class__.__name__}' exception during backward graph build. {e}")
+            pytest.fail("unexpected exception during backward graph build", pytrace=False)
 
     variant_pack = {
         int(TensorUid.q): tensors.get(TensorUid.q),
@@ -810,6 +842,7 @@ def create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv):
         int(TensorUid.dK_rot): tensors.get(TensorUid.dK_rot),
     }
     variant_pack = {k: v for k, v in variant_pack.items() if v is not None}
+    _bind_attn_scale(cfg, variant_pack, attn_scale_value)
 
     return graph, variant_pack
 
@@ -1004,7 +1037,7 @@ def compute_and_compare_reference(cfg, allocs, tensors, diffs):
         # rounded o_ref shifts D, which injected negative-score rows amplify into dK/dQ.
         o_bwd_ref = o_gpu.detach().float()
         if cfg.is_ragged:
-            o_bwd_ref = convert_packed_to_uniform(o_bwd_ref, seq_len_q_ref, cfg.s_q)
+            o_bwd_ref = convert_packed_to_uniform(o_bwd_ref, seq_len_q_ref, cfg.s_q, origins=origins.get("o"))
         bwd_ret = compute_ref_backward(
             q_ref, k_ref, v_ref, o_bwd_ref, dO_ref,
             attn_scale=attn_scale,
@@ -1162,3 +1195,218 @@ def exec_sdpa(cfg, request, cudnn_handle, tensor_initializer=None, tensor_checke
     if not perf:
         compute_and_compare_reference(cfg, allocs, tensors, request.config.getoption("--diffs"))
     cleanup_tensors(allocs)
+
+
+# Knob sets every offered engine is pinned to by exec_sdpa_every_plan, on top of the heuristic list. A set outside an
+# engine's domain is a typed decline, so one grid serves every row.
+FWD_KNOB_GRID = [{}] + [
+    {cudnn.knob_type.TILE_CGA_M: cga, cudnn.knob_type.SPLIT_KV: split, cudnn.knob_type.PACK_GQA: pack}
+    for cga in (1, 2) for split in (1, 3) for pack in (0, 1)
+]
+BWD_KNOB_GRID = [{}] + [{cudnn.knob_type.TILE_M: tile_m} for tile_m in (16, 32, 64, 128)]
+
+
+def _plan_label(graph):
+    try:
+        return graph.get_plan_name_at_index(graph._plan_index)
+    except Exception:  # noqa: BLE001  a label only
+        return "?"
+
+
+def _declare_graph_under_test(cfg, tensors, cudnn_handle, max_t_q, max_t_kv):
+    """The un-planned graph under test (the forward for inference, else the backward), its pack and knob grid."""
+    if cfg.is_infer:
+        return (*create_forward_graph(cfg, tensors, cudnn_handle, plan=False), FWD_KNOB_GRID)
+    return (*create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv, plan=False), BWD_KNOB_GRID)
+
+
+def _apply_recipe(graph, recipe):
+    """Select one plan: ("heur", index) in the heuristic list, or ("pin", engine_id, knobs) appended explicitly."""
+    if recipe[0] == "heur":
+        graph.select_plan(recipe[1])
+    else:
+        graph.create_execution_plan(recipe[1], recipe[2])
+        graph.select_plan(graph.get_execution_plan_count() - 1)
+
+
+def _probe_plans(cfg, cudnn_handle):
+    """Every distinct plan offered for the graph under test whose check_support passes: the heuristic list, then every
+    engine the graph's family offers under each knob set of the grid. Returns (recipes, declined, wrong)."""
+    from cudnn.engines.manifest import family_for
+
+    declines = (NotImplementedError, cudnn.cudnnGraphNotSupportedError)
+    rng_data_gen = torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed)
+    allocs, tensors, max_t_q, max_t_kv = allocate_tensors(cfg, rng_data_gen)
+    try:
+        graph, _, grid = _declare_graph_under_test(cfg, tensors, cudnn_handle, max_t_q, max_t_kv)
+        try:
+            graph.validate()
+            graph.build_operation_graph()
+            graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        except declines as e:
+            return [], [f"graph: {type(e).__name__}: {str(e)[:160]}"], []
+        family = family_for(graph)
+        recipes = [("heur", i) for i in range(graph.get_execution_plan_count())]
+        recipes += [("pin", eid, knobs) for eid in (family.offered_ids(graph).values() if family else ()) for knobs in grid]
+        served, seen, declined, wrong = [], set(), [], []
+        for recipe in recipes:
+            try:
+                _apply_recipe(graph, recipe)
+                name = _plan_label(graph)
+                if name in seen:
+                    continue
+                seen.add(name)
+                graph.check_support()
+            except declines as e:
+                declined.append(f"{type(e).__name__}: {str(e)[:120]}")
+                continue
+            except Exception as e:  # noqa: BLE001  an untyped failure is reported, not skipped
+                wrong.append((recipe, f"check_support raised untyped {type(e).__name__}: {str(e)[:200]}"))
+                continue
+            served.append((recipe, name))
+        return served, declined, wrong
+    finally:
+        cleanup_tensors(allocs)
+
+
+def _fill_forward_from_reference(cfg, tensors):
+    """Write the reference O and Stats into their buffers, at each port's physical rows, so a backward plan under test
+    consumes a correct forward whatever forward plan the default walk would pick (the forward has its own cases)."""
+    origins = cfg.ragged_origin_rows or {}
+    lens_q = torch.tensor(cfg.seq_len_q, dtype=torch.int32, device="cuda") if cfg.is_padding else None
+    lens_kv = torch.tensor(cfg.seq_len_kv, dtype=torch.int32, device="cuda") if cfg.is_padding else None
+    q, k, v = (tensors[uid].float() for uid in (TensorUid.q, TensorUid.k, TensorUid.v))
+    if cfg.is_ragged:
+        q = convert_packed_to_uniform(q, lens_q, cfg.s_q, origins=origins.get("q"))
+    if kv_packed(cfg):
+        k = convert_packed_to_uniform(k, lens_kv, cfg.s_kv, origins=origins.get("k"))
+        v = convert_packed_to_uniform(v, lens_kv, cfg.s_kv, origins=origins.get("v"))
+    sink = tensors.get(TensorUid.sink_token)
+    o_ref, stats_ref, _, _ = compute_ref(
+        q, k, v, attn_scale=softmax_scales(cfg)[1], padding=(lens_q, lens_kv) if cfg.is_padding else None,
+        left_bound=cfg.left_bound, right_bound=cfg.right_bound, diag_align=cfg.diag_align,
+        sink_token=sink.float() if sink is not None else None, torch_type=cfg.data_type,
+    )
+    o, stats = tensors[TensorUid.o], tensors[TensorUid.stats]
+    if cfg.is_ragged:
+        live_q = ragged_live_rows(cfg.seq_len_q, o.shape[0], origins.get("o"), device="cuda")
+        o[live_q] = convert_uniform_to_packed(o_ref, lens_q, o.shape[0], origins=origins.get("o"))[live_q].to(o.dtype)
+        live_s = ragged_live_rows(cfg.seq_len_q, stats.shape[0], origins.get("stats"), device="cuda")
+        stats[live_s] = convert_uniform_to_packed(stats_ref, lens_q, stats.shape[0], origins=origins.get("stats"))[live_s]
+    else:
+        o.copy_(o_ref.to(o.dtype))
+        stats.copy_(stats_ref)
+
+
+def _run_recipe(cfg, request, cudnn_handle, recipe, name):
+    """Build and run one plan that passed check_support; return a failure description or None. At build_plans only
+    NotImplementedError declines (a python plan whose check_support passed and that then raises
+    cudnnGraphNotSupportedError is the contract break); a backend plan may still decline at finalize."""
+    from cudnn.engines.engine_ids import is_python_engine
+
+    rng_data_gen = torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed)
+    allocs, tensors, max_t_q, max_t_kv = allocate_tensors(cfg, rng_data_gen)
+    try:
+        graph, pack, _ = _declare_graph_under_test(cfg, tensors, cudnn_handle, max_t_q, max_t_kv)
+        graph.validate()
+        graph.build_operation_graph()
+        graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        _apply_recipe(graph, recipe)
+        graph.check_support()
+        try:
+            graph.build_plans()
+        except NotImplementedError:
+            return "declined"
+        except cudnn.cudnnGraphNotSupportedError as e:
+            if not is_python_engine(graph.get_engine_and_knobs_at_index(graph._plan_index)[0]):
+                return "declined"
+            return f"check_support passed, build_plans declined: {str(e)[:200]}"
+        if not cfg.is_infer:
+            _fill_forward_from_reference(cfg, tensors)
+        print(f"@@@@ every plan: running {name}", flush=True)
+        execute_graph(graph, pack, allocs, tensors, cudnn_handle, request, label="Forward" if cfg.is_infer else "Backward")
+        compute_and_compare_reference(cfg, allocs, tensors, request.config.getoption("--diffs"))
+        return None
+    except (pytest.fail.Exception, AssertionError) as e:
+        return str(e)[:200]
+    except Exception as e:  # noqa: BLE001  an untyped failure is a wrong plan
+        return f"untyped {type(e).__name__}: {str(e)[:200]}"
+    finally:
+        cleanup_tensors(allocs)
+
+
+class KnownIssue(NamedTuple):
+    """A tracked defect of one plan family, matched on the plan name, the failure text and the graph.
+
+    strict: the defect is deterministic for every graph `applies` accepts, so matching plans that serve such a graph
+    with none of them wrong mean the defect no longer reproduces and the entry must go (pytest's strict XPASS). Entries
+    whose trigger depends on data, backend version or arch-specific plan offering are not strict."""
+
+    ref: str
+    plan: str
+    failure: str
+    applies: Callable
+    strict: bool
+
+
+def _nonpositive_scale(cfg):
+    return cfg.attn_scale_value is not None and cfg.attn_scale_value <= 0
+
+
+KNOWN_ISSUES = [
+    # cuDNN backend: runtime-compiled fwd/bwd engines return NaN for attn_scale <= 0 (eng8 is correct).
+    KnownIssue("NVBug 7197634", r"^eng(5|6|7|9|10)_", r"mismatches", _nonpositive_scale, strict=False),
+    # The bound THD offsets are ignored by this forward leg at head_dim 64.
+    KnownIssue(
+        "#3092",
+        r"^sdpa_fwd_sm100_d128_multi_q",
+        r"mismatches",
+        lambda cfg: cfg.is_infer and cfg.is_ragged and bool(cfg.ragged_origin_rows) and cfg.d_qk == 64,
+        strict=True,
+    ),
+    # NaN dK/dV block when the last row of a sequence underflows and its length is not a multiple of 64.
+    KnownIssue("#3169", r"^sdpa_bwd_sm1\d\d_d512_", r"mismatches", lambda cfg: not cfg.is_infer and cfg.is_ragged, strict=False),
+    # A declared capacity above the bound buffers fails at execute instead of serving or declining.
+    KnownIssue("#3088", r"^sdpa_bwd_sm100_d512_", r"backing storage is too small", lambda cfg: cfg.declared_token_slack > 0, strict=False),
+    KnownIssue("#3171", r"^sdpa_bwd_sm(80|89|100)(_|$)", r"backing storage is too small", lambda cfg: cfg.declared_token_slack > 0, strict=False),
+]
+
+
+def _known_issue(cfg, name, why):
+    return next((k for k in KNOWN_ISSUES if re.search(k.plan, name) and re.search(k.failure, why) and k.applies(cfg)), None)
+
+
+def exec_sdpa_every_plan(cfg, request, cudnn_handle):
+    """exec_sdpa over EVERY plan offered for the graph under test, not the first that builds: a wrong row behind a
+    non-default plan is still a reachable row (autotuners and pins select it). Callers enable the opt-in FROST
+    engines. Declines are fine; the case fails if any plan computes wrong values, writes outside the live rows or
+    fails untyped, and is WAIVED when no plan serves it."""
+    if request.config.option.dryrun:
+        pytest.skip("dry run mode")
+    validate_config(cfg)
+    candidates, declined, wrong = _probe_plans(cfg, cudnn_handle)
+    wrong = [(str(recipe), why) for recipe, why in wrong]
+    served = []
+    for recipe, name in candidates:
+        outcome = _run_recipe(cfg, request, cudnn_handle, recipe, name)
+        if outcome is None:
+            served.append(name)
+        elif outcome == "declined":
+            declined.append(name)
+        else:
+            wrong.append((name, outcome))
+    print(f"@@@@ every plan: served={served} declined={len(declined)} wrong={wrong}")
+    known = {name: _known_issue(cfg, name, why) for name, why in wrong}
+    unknown = [(name, why) for name, why in wrong if known[name] is None]
+    if unknown:
+        pytest.fail(f"plans that mis-serve the graph: {unknown}", pytrace=False)
+    hit = set(known.values())
+    fixed = sorted({k.ref for k in KNOWN_ISSUES if k.strict and k not in hit and k.applies(cfg) for name in served if re.search(k.plan, name)})
+    if fixed:
+        pytest.fail(f"known issues no longer reproduce, remove their KNOWN_ISSUES entries: {fixed}", pytrace=False)
+    if wrong:
+        refs = sorted({k.ref for k in known.values()})
+        pytest.xfail(f"known issues {refs}: {wrong}")
+    if not served:
+        reasons = sorted({str(reason)[:100] for reason in declined})
+        pytest.skip(f"no plan serves the graph ({len(declined)} declined): {reasons[:6]}")
