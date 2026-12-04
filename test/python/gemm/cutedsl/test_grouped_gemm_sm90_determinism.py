@@ -17,6 +17,10 @@ from gemm.cutedsl.test_grouped_gemm_sm90 import check, make_problem, run
 DIRECTIONS = ["fwd", "dgrad"]
 SCHEDULES = ["cooperative", "pingpong"]
 
+# The warm stresses here do not launch the warm-stress helper's calibration control (a deliberately unsafe kernel). Any
+# differing byte still fails; a clean run is reported as a skip (a coverage gap) whose text carries the stress counts.
+NO_CONTROL = "the calibration control is not run in this suite"
+
 
 @pytest.fixture(autouse=True)
 def require_sm90():
@@ -84,7 +88,7 @@ def test_sm90_batch_invariance(direction):
 @pytest.mark.parametrize("direction", DIRECTIONS)
 def test_sm90_warm_stress(direction):
     import cutlass
-    from warm_stress import StressCase, assert_warm_stress
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     # K=4096 refills every A/B stage many times within a tile; 8 experts span several persistent tiles per CTA.
     problem = make_problem((512,) * 8, n=2048, k=4096, direction=direction, seed=13)
@@ -96,16 +100,16 @@ def test_sm90_warm_stress(direction):
         with torch.cuda.graph(graph):
             captured = run(problem)
         clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(2)
-        report = assert_warm_stress(
+        assert_warm_stress(
             StressCase(
                 f"SM90 grouped GEMM {direction} M=8x512 N=2048 K=4096",
                 launch=graph.replay,
                 outputs={"c": captured["c_tensor"], "d": captured["d_tensor"]},
                 thread_blocks=2 * clusters,
                 refills_per_launch=4096 // 64,
-            )
+            ),
+            validation=Validation(False, NO_CONTROL),
         )
-        print(report.text())
     finally:
         graph.reset()
 
@@ -124,7 +128,7 @@ TILE_INFO_STRESS = {
 @pytest.mark.parametrize("direction", DIRECTIONS)
 def test_sm90_tile_info_warm_stress(direction, schedule):
     import cutlass
-    from warm_stress import StressCase, assert_warm_stress
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     kwargs = dict(TILE_INFO_STRESS[schedule], schedule=schedule)
     problem = make_problem((256,) * 64, n=3072, k=64, direction=direction, seed=17)
@@ -137,16 +141,16 @@ def test_sm90_tile_info_warm_stress(direction, schedule):
     try:
         with torch.cuda.graph(graph):
             captured = run(problem, **kwargs)
-        report = assert_warm_stress(
+        assert_warm_stress(
             StressCase(
                 f"SM90 grouped GEMM {direction} {schedule} tile-info M=64x256 N=3072 K=64 ({tiles} tiles)",
                 launch=graph.replay,
                 outputs={"c": captured["c_tensor"], "d": captured["d_tensor"]},
                 thread_blocks=2 * clusters,
                 refills_per_launch=-(-tiles // (2 * clusters)),  # tile-info fills per CTA
-            )
+            ),
+            validation=Validation(False, NO_CONTROL),
         )
-        print(report.text())
     finally:
         graph.reset()
 
