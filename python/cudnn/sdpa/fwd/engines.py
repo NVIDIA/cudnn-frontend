@@ -4091,6 +4091,11 @@ def _sm107_bi_spec():
         d_shapes=bi_shapes,
         d_pad_multiple=0,  # exact D64 and D128, no envelope
         mixed_fp8_kv_d_shapes=frozenset(),
+        # The shared body's bias / KV-mask arms are excluded by its own owner, keyed on its name; the class has neither.
+        bias=False,
+        kv_mask=False,
+        score_max=False,
+        score_sum_exp=False,
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
         pack_gqa_d_shapes=bi_shapes,
