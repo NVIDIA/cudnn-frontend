@@ -894,7 +894,7 @@ partial goes to its own fp32 slot, and the slots are summed in a fixed order int
 launch stream; `use_dynamic_sched` stays supported and the other outputs are unchanged.
 
 Cost per call: a zeroed `valid_m x ceil(N / 256)` fp32 workspace (default tile and cluster) and a
-two-op reduction. Supported for the SM100 block-scaled kernel and for the SM100-family BF16 kernel
+two-op reduction. Supported for the SM100 and SM107 block-scaled kernels and for the SM100-family BF16 kernel
 (dSwiGLU or dGeGLU, either `glu_layout`), each with dense or discrete weights, torch tensors and
 no dbias; other configurations raise when the flag is set. The SM90 BF16 kernel (`cudnn.ops.grouped_gemm_dglu_backward` on SM90) is supported with
 the same limits as its other SM90 options; its workspace is `valid_m x ceil(N / tile_n)` with tile N

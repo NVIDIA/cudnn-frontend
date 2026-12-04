@@ -31,6 +31,7 @@ _LAZY_EXPORTS = {
     "gemm_glu_forward_jax": ("cudnn.gemm.cutedsl.dense.swiglu.jax_api", "gemm_glu_forward_jax"),
     "grouped_gemm_glu_forward": ("cudnn.gemm.cutedsl.grouped.glu.api", "grouped_gemm_glu_forward"),
     "grouped_gemm_dglu_backward": ("cudnn.gemm.cutedsl.grouped.dglu.api", "grouped_gemm_dglu_backward"),
+    "grouped_gemm_wgrad_backward": ("cudnn.gemm.cutedsl.grouped.wgrad.api", "grouped_gemm_wgrad_backward"),
     "swiglu_quantize_forward": ("cudnn.gemm.cake.gated_act_mxfp8", "swiglu_quantize_forward"),
     "swiglu_quantize_backward": ("cudnn.gemm.cake.gated_act_mxfp8", "swiglu_quantize_backward"),
     "gated_rmsnorm_forward": ("cudnn.norm.cake.gated_rmsnorm", "gated_rmsnorm_forward"),
