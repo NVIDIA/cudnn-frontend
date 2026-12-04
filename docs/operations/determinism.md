@@ -1251,7 +1251,8 @@ one writer, and there are no gradient atomics. When two CTAs split a key
 block's query walk, their FP32 partials are added in a fixed order through
 cluster shared memory. The optional `amax_dQ`, `amax_dK` and `amax_dV` are
 order-free maxima of the FP32 values before the BF16 cast. Every plan is
-bitwise repeatable. The walk split is the plan's only rounding-relevant choice.
+bitwise repeatable, including with `delta_mode="matched"`, whose extra pass reduces its four
+key-warp partials in a fixed order and has no atomics. The walk split is the plan's only rounding-relevant choice.
 Under `use_deterministic_algorithm` it is decided per batch element, so results
 are batch invariant. Without the request it is decided over the whole batch,
 which is faster at large B but is Replay only.

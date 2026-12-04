@@ -29,9 +29,10 @@ def _bhsd_compact(desc) -> bool:
 class SdpaBwdDslSm100D128Mxfp8(SdpaBwdDslSm100Mxfp8):
     """D = 128 block-scale MXFP8 backward on SM100 / SM103 (see the module docstring)."""
 
-    def __init__(self, *args, amax_requested=(), **kwargs) -> None:
+    def __init__(self, *args, amax_requested=(), delta_mode: str = "stale", **kwargs) -> None:
         # names among amax_dQ / amax_dK / amax_dV the graph made real outputs (the sibling rows' spelling)
         self.amax_requested = frozenset(amax_requested)
+        self.delta_mode = delta_mode  # "matched": the chain runs pass 0 (delta from this backward's own quantized operands)
         super().__init__(*args, **kwargs)
 
     def check_support(self) -> bool:
@@ -100,6 +101,7 @@ class SdpaBwdDslSm100D128Mxfp8(SdpaBwdDslSm100Mxfp8):
             float(self.scale_softmax),
             bool(self.amax_requested),
             bool(self.is_causal),
+            self.delta_mode == "matched",
         )
 
     def scratch_workspace_bytes(self) -> int:

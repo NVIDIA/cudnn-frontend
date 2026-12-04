@@ -55,6 +55,8 @@ def prep_kernel(
     counter = ws + Int64(16 * rows)
     if (bidx | tidx) == 0:
         st_global(counter, Uint32(Uint32(0)), Uint32)
+        if cutlass.const_expr(g.matched):
+            st_global(counter + Int64(4), Uint32(Uint32(0)), Uint32)  # pass 0's unit counter
         if cutlass.const_expr(g.amax):
             st_global(amax_dq, Uint32(Uint32(0)), Uint32)  # max-reduced by dK/dV and dQ after their PDL waits
             st_global(amax_dk, Uint32(Uint32(0)), Uint32)

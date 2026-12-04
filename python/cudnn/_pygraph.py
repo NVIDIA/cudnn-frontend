@@ -4999,8 +4999,10 @@ _CAPTURED_OPS = {
     ),
     "sdpa_mxfp8_backward": dict(
         node_type=NodeType.SDPA_MXFP8_BWD,
-        # forward-only, see "sdpa_backward" and "sdpa_mxfp8"
-        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "causal_exclude_own_block"),
+        # forward-only, see "sdpa_backward" and "sdpa_mxfp8"; ``delta_mode`` ("stale" | "matched") is this op's own
+        # numerics-changing attribute: "matched" forms the softmax-backward row correction from the backward's own
+        # quantized operands (see graph_analyzer._delta_mode_fact); an explicit value is a SET value (python engines only)
+        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "causal_exclude_own_block", "delta_mode"),
         pos=(
             "q",
             "q_T",
