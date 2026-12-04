@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Declaration-only workspace and pointer contracts for packed d128 backward."""
 
-from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
+from cudnn.frost.tile_dsl.constants import THD_WORK_META_WORDS
 
 from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK, validate_accumulation_scale
 

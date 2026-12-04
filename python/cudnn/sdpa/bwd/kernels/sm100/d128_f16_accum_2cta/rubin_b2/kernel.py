@@ -14,7 +14,7 @@ from cudnn.frost.tile_dsl.mask import MASK_WORD_COLS, apply_mask_words, band_mas
 from cudnn.frost.tile_dsl.mma import desc_opaque, mma_ss, mma_ts_step
 from cudnn.frost.tile_dsl.pointwise import ffma2, fmul2, fp32_to_fp16, opaque_i32
 from cudnn.frost.tile_dsl.scheduler import Sched, read_clc_payload, read_tile_id_arrive_on_leader, scheduler_warp_loop
-from cudnn.frost.tile_dsl.thd import THD_WORK_PREFIX_OFF, thd_decode_unit_prefix, thd_port_origin
+from cudnn.frost.tile_dsl.thd import THD_WORK_PREFIX_OFF, thd_decode_unit_prefix
 from cudnn.frost.tile_dsl.tma import (
     bulk_copy,
     cp_async_bulk_shared_cluster_shared_cta,

@@ -37,7 +37,7 @@ from cutlass._mlir.dialects import arith
 
 # The backward layout's word count is defined DSL-free in ``constants`` (host sizing imports it before the DSL version
 # gate has run -- see there) and re-exported here with the offsets it closes.
-from cudnn.frost.tile_dsl.constants import THD_BWD_META_WORDS
+from cudnn.frost.tile_dsl.constants import THD_BWD_META_WORDS, THD_WORK_META_WORDS
 
 # int64 words per 128-byte TMA descriptor.
 TENSOR_MAP_QWORDS = 128 // 8
@@ -49,7 +49,6 @@ THD_META_WORDS = lambda b: 4 * b + 4  # noqa: E731
 # Optional forward extension: tile-work prefixes in batch-remap order.
 # Existing metadata offsets, including the live count and counter, stay fixed.
 THD_WORK_PREFIX_OFF = lambda b: 4 * b + 4  # noqa: E731
-THD_WORK_META_WORDS = lambda b: 5 * b + 5  # noqa: E731
 THD_BATCH_OF_WORK_META_WORDS = lambda n: (n - 5) // 5  # noqa: E731   B from a THD_WORK_META_WORDS(B)-word metadata tensor (never from 4B+4)
 THD_CU_K_TOTAL_OFF = lambda b: 3 * b + 1  # noqa: E731   cu_k[B]: the live packed kv total (cu_q occupies [B, 2B], cu_k [2B+1, 3B+1])
 THD_CU_Q_TOTAL_OFF = lambda b: 2 * b  # noqa: E731   cu_q[B]: the live packed q total (the last word of cu_q; a packed dQ fold's row limit)

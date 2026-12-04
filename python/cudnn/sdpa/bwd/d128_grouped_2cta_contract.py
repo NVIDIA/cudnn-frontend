@@ -21,7 +21,7 @@ hold); the THD rendering of the setup kernel is byte-identical (the dense operan
 from dataclasses import dataclass
 from typing import Optional
 
-from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
+from cudnn.frost.tile_dsl.constants import THD_WORK_META_WORDS
 from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.geometry import CFG
 from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK
 from .d128_grouped_contract import PARTIAL_ITEMSIZE
