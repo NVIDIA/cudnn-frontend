@@ -156,6 +156,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         tanh_clamp_scale: Optional[float] = None,
         rht_sign_mask: int = 0,
         glu_layout: str = "interleaved_32",
+        num_tmem_alloc_cols: Optional[int] = None,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -238,7 +239,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         # than SM100, and the hard-coded "sm_100" budget left A/B stages unused there.
         self.num_smem_capacity = get_smem_capacity_in_bytes("sm_107" if is_sm107_device() else "sm_100")
         SM100_TMEM_CAPACITY_COLUMNS = 512
-        self.num_tmem_alloc_cols = SM100_TMEM_CAPACITY_COLUMNS
+        self.num_tmem_alloc_cols = SM100_TMEM_CAPACITY_COLUMNS if num_tmem_alloc_cols is None else num_tmem_alloc_cols
 
         self.vectorized_f32 = vectorized_f32
 
@@ -440,6 +441,9 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
         self.num_sf_tmem_cols = self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
         self.num_rht_tmem_cols = HADAMARD_SIZE if self.use_tmem_post_rht_amax else 0
         self.num_reserved_tmem_cols = self.num_sf_tmem_cols + self.num_rht_tmem_cols
+        if self.glu_layout == "gate_then_up" and 2 * self.cta_tile_shape_mnk[1] + self.num_reserved_tmem_cols <= self.num_tmem_alloc_cols:
+            self.num_acc_stage = 2
+            self.overlapping_accum = False
         self.num_accumulator_tmem_cols = (
             self.cta_tile_shape_mnk[1] * self.num_acc_stage if not self.overlapping_accum else self.cta_tile_shape_mnk[1] * 2 - self.num_reserved_tmem_cols
         )
@@ -1545,6 +1549,7 @@ class BlockScaledMoEGroupedGemmGluHadamardKernel:
             allocator_warp_id=self.epilog_act_warp_id[0],
             is_two_cta=use_2cta_instrs,
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar_ptr.ptr,
+            arch="sm_107" if self.num_tmem_alloc_cols > 512 else "sm_100",
         )
 
         # Cluster arrive after barrier init
