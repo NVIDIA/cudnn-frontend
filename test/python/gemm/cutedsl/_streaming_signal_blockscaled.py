@@ -1,31 +1,42 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared by the streaming signal tests of the SM100 block-scaled grouped GEMM kernels and their SM107 (Rubin) twins, on
-top of #2810's BF16 helper: problems, kernels, one compile cache per process, the N_CHUNK consumer and the fake input
-producer.
+"""Shared by the streaming signal tests of the SM100 block-scaled grouped GEMMs, on top of #2810's BF16 helper: problems,
+the wrapper calls, the N_CHUNK consumer and the fake input producer.  Every GEMM is launched through its public wrapper
+(``grouped_gemm_quant_wrapper_sm100``, ``grouped_gemm_glu_wrapper_sm100``, ``grouped_gemm_dglu_wrapper_sm100``) with the
+streaming keywords; only the chunk consumer is a test kernel.
 
-Kernel kinds (K = 512, cluster (2, 1) with the 2-CTA 256 x 256 tile unless ``one_cta``, dense weights):
+Kinds (K = 512, cluster (2, 1) with the 2-CTA 256 x 256 tile unless ``one_cta``, dense weights, dynamic scheduler):
 
-- "quant": the MXFP8 MoE quant kernel (FC2), A [rows, K] x B [E, N, K] -> BF16 D [rows, N]; N_CHUNK output notify.
-- "glu": the MXFP8 SwiGLU kernel (FC1), N = gate and up -> BF16 C [rows, N] and D [rows, N / 2]; the input signal.
-- "dglu_bf16", "dglu": the BF16 and MXFP8 dSwiGLU kernels, dY [rows, K] x W2 [E, N, K] with the saved C [rows, 2N] ->
-  BF16 D [rows, 2N] and dprob (``deterministic=True``: one FP32 slot per 256-wide N tile); the input signal.
+- "quant": the MXFP8 MoE quant GEMM (FC2), A [rows, K] x B [E, N, K] -> BF16 D [rows, N]; N_CHUNK output notify.
+- "glu": the MXFP8 SwiGLU GEMM (FC1), N = gate and up -> BF16 C [rows, N] and D [rows, N / 2] (on SM107 an E4M3 D with
+  its row scales, ``glu_d_dtype``); the input signal.
+- "dglu_bf16", "dglu": the BF16 and MXFP8 dSwiGLU GEMMs, dY [rows, K] x W2 [E, N, K] with the saved C [rows, 2N] ->
+  D [rows, 2N] (BF16; the MXFP8 one E4M3 row and column quantized, with their E8M0 scales) and dprob [rows]
+  (``deterministic=True``: reduced from per-N-tile slots); the input signal.
 
-On SM107 "quant", "glu" and "dglu" build the Rubin twins; with ``compact_sfa_sf_warp`` they read the compact rows in the 128-lane
-SFA TMEM layout (no SF warp).  The Rubin dGLU has no ``deterministic``: it adds the FP32 dprob partials with atomics in
-tile arrival order, so its dprob (``dprob_atomic``) is compared with a tolerance.
+On SM107 the same wrappers run the Rubin twins of "quant", "glu" and "dglu" (with ``compact_sfa_sf_warp`` the GLU and
+dGLU read the compact rows in the 128-lane SFA TMEM layout, no SF warp).  The Rubin dGLU takes
+``deterministic=True`` too (one dprob slot per N tile), so dprob is compared byte for byte on both, except with
+``use_pdl`` (atomic, within ``ATOMIC_DPROB_TOLERANCE``).
 
 MXFP8 operands are E4M3 codes with E8M0 exponents, kept row-major (``a_exp``, ``b_exp``) and as the swizzled SF atoms
-the kernels read (``sfa``, ``sfb``); with ``compact_sfa_sf_warp`` the kernel reads ``a_exp`` itself.  A variant with
-the "nvfp4_" prefix runs the NVFP4 recipe instead (the Rubin GLU only): E2M1 codes with E4M3 scales in the same fields.
+(``sfa``, ``sfb``, the wrappers' flat scale buffers); with ``compact_sfa_sf_warp`` the wrapper takes ``a_exp``.  A
+problem of the "nvfp4" recipe (variants with the "nvfp4_" prefix; the Rubin GLU only) holds E2M1 codes with E4M3 scales
+in the same fields.
+
+The signal workspace is caller-owned: sized by ``streaming_signal_workspace_offsets`` (or for N_CHUNK
+``streaming_output_notify_offsets``) and reset by ``reset_streaming_signal_workspace``, all kernel-free.
 """
+
+import contextlib
+import os
 
 import pytest
 import torch
 
 from gemm.cutedsl import _streaming_signal as bf16
-from gemm.cutedsl._streaming_signal import ROWS_ALIGNMENT, frozen, padded, signal_ready, spin_before_pdl_launch
+from gemm.cutedsl._streaming_signal import ROWS_ALIGNMENT, padded
 from gemm.cutedsl.test_grouped_gemm_streaming_signal import levels, release_order, require_sm10x  # noqa: F401  (re-exported)
 
 HIDDEN = 512
@@ -39,7 +50,7 @@ SF_ATOM_COLS = 4
 POISON = 0xFF
 #: The default N of each kind: the GLU's gate and up, the dGLU's W2 rows.
 N = {"quant": 1024, "glu": 1024, "dglu_bf16": 512, "dglu": 512}
-#: Parameter ids: direction, recipe, kernel.
+#: Parameter ids: direction, recipe, GEMM.
 KIND_IDS = {"quant": "fprop-mxfp8-fc2", "glu": "fprop-mxfp8-glu", "dglu_bf16": "bprop-bf16-dglu", "dglu": "bprop-mxfp8-dglu"}
 # More than 32 experts take the batch opener several lane rounds; an expert of more than 16 M tiles needs several batches;
 # with many small experts one opening publishes several batches.
@@ -49,87 +60,21 @@ ROUTINGS = {
     "small_experts_64": bf16.SMALL_EXPERTS_64,
     "big_expert": bf16.BIG_EXPERT,
 }
+#: dprob accumulated with atomics (the dGLU with ``use_pdl``, which rejects ``deterministic=True``): the summation order
+#: varies, so it is compared within this tolerance (relative, and absolute against dprob's largest magnitude: rows whose
+#: partial sums cancel keep only the absolute rounding error) instead of byte for byte.
+ATOMIC_DPROB_TOLERANCE = 1e-5
 
 
 def is_rubin():
     return tuple(torch.cuda.get_device_capability()) == (10, 7)
 
 
-def require_kernel(kind, recipe="mxfp8"):
-    """Skip what this GPU's kernel of ``kind`` does not take: NVFP4 runs on the Rubin GLU only."""
+def require_recipe(kind, recipe):
+    """Skip a recipe this GPU's GEMM of ``kind`` does not take through the streaming options: NVFP4 on the Rubin GLU
+    only."""
     if recipe == "nvfp4" and not (kind == "glu" and is_rubin()):
         pytest.skip("NVFP4 streaming signal cases: the SM107 (Rubin) GLU only")
-
-
-def kernel_class(kind, rubin):
-    if kind == "quant" and rubin:
-        from cudnn.gemm.cutedsl.grouped.quant.moe_blockscaled_grouped_gemm_quant_rubin import BlockScaledMoEGroupedGemmQuantKernel as cls
-    elif kind == "quant":
-        from cudnn.gemm.cutedsl.grouped.quant.grouped_gemm_quant import BlockScaledMoEGroupedGemmQuantKernel as cls
-    elif kind == "glu" and rubin:
-        from cudnn.gemm.cutedsl.grouped.glu.moe_blockscaled_grouped_gemm_glu_rubin import BlockScaledMoEGroupedGemmGluKernel as cls
-    elif kind == "glu":
-        from cudnn.gemm.cutedsl.grouped.glu.moe_blockscaled_grouped_gemm_glu_bias import BlockScaledMoEGroupedGemmGluBiasKernel as cls
-    elif kind == "dglu_bf16":
-        from cudnn.gemm.cutedsl.grouped.dglu.moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel as cls
-    elif rubin:
-        from cudnn.gemm.cutedsl.grouped.dglu.moe_blockscaled_grouped_gemm_dglu_rubin import BlockScaledMoEGroupedGemmDgluKernel as cls
-    else:
-        from cudnn.gemm.cutedsl.grouped.dglu.moe_blockscaled_grouped_gemm_dglu_dbias import BlockScaledMoEGroupedGemmDgluDbiasKernel as cls
-    return cls
-
-
-def make_kernel(kind, experts, one_cta=False, recipe="mxfp8", **options):
-    """The kernel of ``kind``; an option naming a construction argument overrides it (the rejection tests)."""
-    import cutlass
-    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
-
-    require_kernel(kind, recipe)
-    rubin = kind in ("quant", "glu", "dglu") and is_rubin()
-    common = dict(
-        acc_dtype=cutlass.Float32,
-        use_2cta_instrs=not one_cta,
-        mma_tiler_mn=(128, 256) if one_cta else (256, 256),
-        cluster_shape_mn=(1, 1) if one_cta else (2, 1),
-        vectorized_f32=True,
-        expert_cnt=experts,
-        weight_mode=MoEWeightMode.DENSE,
-    )
-    if kind != "dglu_bf16":
-        common.update(sf_vec_size=SF_VEC_SIZES[recipe], discrete_col_sfd=False)
-    if kind in ("quant", "glu"):
-        common["generate_sfd"] = False
-    if kind == "quant":
-        common["enable_bias"] = False
-        if rubin:
-            common["generate_c"] = False
-    if kind == "glu":
-        common["act_func"] = "swiglu"
-        if rubin:
-            options["generate_c"] = True
-    if kind.startswith("dglu"):
-        common["act_func"] = "dswiglu"
-        if not rubin:
-            options.setdefault("deterministic", True)
-    # compact_sfa_sf_warp is passed only when on: the BF16 kernels have no such argument.
-    if not options.get("compact_sfa_sf_warp"):
-        options.pop("compact_sfa_sf_warp", None)
-    common.update({name: options.pop(name) for name in list(options) if name in common})
-    kernel = kernel_class(kind, rubin)(**common, **options)
-    kernel.test_kind, kernel.test_rubin, kernel.test_cluster_size = kind, rubin, 1 if one_cta else 2
-    kernel.test_compact = bool(options.get("compact_sfa_sf_warp"))
-    kernel.test_signal = bool(options.get("streaming_signal_capacity"))
-    kernel.test_device_layout = bool(options.get("device_layout"))
-    kernel.test_deterministic = bool(options.get("deterministic"))
-    kernel.test_compile_key = (type(kernel).__qualname__, frozen({**common, **options}))
-    return kernel
-
-
-def trigger_options(kind):
-    """The PDL trigger at entry; the GLU also with its device layout."""
-    if kind == "glu":
-        return dict(device_layout=True, use_pdl=True, launch_pdl_dependents_at_entry=True)
-    return dict(use_pdl=True, launch_pdl_dependents_at_entry=True)
 
 
 def variant_recipe(variant):
@@ -137,36 +82,19 @@ def variant_recipe(variant):
     return "nvfp4" if variant.startswith("nvfp4_") else "mxfp8"
 
 
-def variant_options(kind, problem, variant):
-    """Options of an input-signal ``variant``: "signal" (one flag per M tile), "trigger" (the signal and
-    ``trigger_options``), "entry" (the entry trigger alone, on the stock dynamic scheduler: without use_pdl,
-    which helper_kernel would be the primary of); a "compact" prefix adds ``compact_sfa_sf_warp`` ("compact" alone: on
-    the stock dynamic scheduler), before which an "nvfp4_" prefix selects the NVFP4 recipe."""
-    options = dict(use_dynamic_sched=True, recipe=variant_recipe(variant))
-    variant = variant.removeprefix("nvfp4_")
-    if variant.startswith("compact"):
-        options["compact_sfa_sf_warp"] = True
-    if variant.endswith(("signal", "trigger")):
-        options["streaming_signal_capacity"] = problem["rows"] // ROWS_ALIGNMENT
-    if variant.endswith("trigger"):
-        options.update(trigger_options(kind))
-    if variant.endswith("entry"):
-        options["launch_pdl_dependents_at_entry"] = True
-    return options
-
-
-def stock_kernel(kind, experts, one_cta=False, recipe="mxfp8"):
-    return make_kernel(kind, experts, one_cta, recipe, use_dynamic_sched=True)
-
-
 # ---- Problems ----
 
 
 def swizzle_sf(scales):
-    """Row-major scales [rows, cols] (rows % 128 == 0, cols % 4 == 0) -> the flat SF-atom bytes the kernel reads:
+    """Row-major scales [rows, cols] (rows % 128 == 0, cols % 4 == 0) -> the flat SF-atom bytes the GEMMs read:
     128-row blocks outermost, then 4-column atoms, each atom 32 x (4 x 4) bytes."""
     rows, cols = scales.shape
     return scales.view(rows // 128, 4, 32, cols // 4, 4).permute(0, 3, 2, 1, 4).contiguous().view(-1)
+
+
+def unswizzle_sf(atoms, rows, cols):
+    """The inverse of ``swizzle_sf``: flat SF-atom bytes -> row-major scales [rows, cols]."""
+    return atoms.view(torch.uint8).reshape(rows // 128, cols // 4, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(rows, cols)
 
 
 def sf_cols(k, sf_vec_size=SF_VEC_SIZE):
@@ -193,26 +121,29 @@ def nvfp4_codes(rows, k, generator):
 
 
 def complete(problem):
-    """The derived fields: offsets (``layout[1:]``, inclusive row ends), sizes and the swizzled SF atoms."""
+    """The derived fields: offsets (inclusive row ends, a 16-byte aligned copy of ``layout[1:]``), sizes and the swizzled
+    SF atoms."""
     experts, n, k = problem["b"].shape
     if problem.get("recipe") == "nvfp4":
         k *= 2  # two E2M1 codes per byte
-    problem.update(offsets=problem["layout"][1:], rows=problem["a"].shape[0], n=n, k=k)
+    problem.update(offsets=problem["layout"][1:].clone(), rows=problem["a"].shape[0], n=n, k=k)
     if "a_exp" in problem:
         problem["sfa"] = swizzle_sf(problem["a_exp"])
         problem["sfb"] = torch.cat([swizzle_sf(problem["b_exp"][e]) for e in range(experts)])
     return problem
 
 
-def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0, recipe="mxfp8"):
+def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0, recipe="mxfp8", require=True):
     """Expert-major rows padded to ROWS_ALIGNMENT (padding rows hold data too): A [rows, k], B [experts, n, k], alpha,
     prob [rows, 1, 1]; the scale bytes ``a_exp`` [rows, sf_cols(k)] and ``b_exp`` [experts, n, sf_cols(k)] (MXFP8: E8M0
-    exponents; NVFP4: E4M3 scales); the dGLU's C [rows, 2n] and beta [experts]."""
+    exponents; NVFP4: E4M3 scales); the dGLU's C [rows, 2n] and beta [experts].  ``require=False`` builds a recipe this
+    GPU's GEMM does not take with the streaming options (the rejection tests)."""
+    if require:
+        require_recipe(kind, recipe)
     n = n or N[kind]
     experts = len(tokens_per_expert)
     if kind == "dglu_bf16":
         problem = bf16.make_problem(tokens_per_expert, n, k, seed=seed)
-        problem["recipe"] = recipe
     else:
         generator = torch.Generator(device="cuda").manual_seed(seed)
         rows = max(sum(padded(tokens) for tokens in tokens_per_expert), ROWS_ALIGNMENT)
@@ -223,7 +154,8 @@ def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0, recipe="mxfp
         layout[1:] = torch.tensor([padded(tokens) for tokens in tokens_per_expert], device="cuda", dtype=torch.int64).cumsum(0).to(torch.int32)
         alpha = torch.rand(experts, generator=generator, device="cuda") + 0.5
         prob = torch.rand(rows, 1, 1, generator=generator, device="cuda")
-        problem = dict(a=a, a_exp=a_exp, b=b.view(experts, n, -1), b_exp=b_exp.view(experts, n, -1), layout=layout, alpha=alpha, prob=prob, recipe=recipe)
+        problem = dict(a=a, a_exp=a_exp, b=b.view(experts, n, -1), b_exp=b_exp.view(experts, n, -1), layout=layout, alpha=alpha, prob=prob)
+    problem["recipe"] = recipe
     if kind.startswith("dglu"):
         generator = torch.Generator(device="cuda").manual_seed(seed + 1000)
         problem["c"] = (torch.randn(problem["a"].shape[0], 2 * n, generator=generator, device="cuda") * 2).to(torch.bfloat16)
@@ -235,97 +167,32 @@ def valid_rows(problem):
     return int(problem["offsets"][-1].item())
 
 
-# ---- Launches ----
+# ---- The wrapper calls ----
 
 
-def new_buffers(kernel, problem):
-    """NaN-filled BF16 outputs, a zeroed dprob and a zeroed workspace."""
-    rows, n, kind = problem["rows"], problem["n"], kernel.test_kind
-    workspace = torch.zeros(max(kernel.get_workspace_bytes(), 1), device="cuda", dtype=torch.uint8)
-
-    def nan(cols):
-        return torch.full((rows, cols), float("nan"), device="cuda", dtype=torch.bfloat16)
-
-    if kind == "quant":
-        return nan(n), workspace
+def trigger_options(kind):
+    """The PDL trigger at entry; the GLU also with its device layout."""
     if kind == "glu":
-        return nan(n), nan(n // 2), workspace
-    dprob = torch.zeros(rows, n // 256 if kernel.test_deterministic else 1, device="cuda", dtype=torch.float32)
-    return nan(2 * n), dprob, workspace
+        return dict(device_layout=True, use_pdl=True, launch_pdl_dependents_at_entry=True)
+    return dict(use_pdl=True, launch_pdl_dependents_at_entry=True)
 
 
-OUTPUTS = {"quant": ("d",), "glu": ("c", "d"), "dglu_bf16": ("d", "dprob"), "dglu": ("d", "dprob")}
-
-
-def outputs(kernel, problem, buffers):
-    """The output buffers by name, over the experts' rows (the Rubin dGLU's dprob as ``dprob_atomic``)."""
-    rows, names = valid_rows(problem), OUTPUTS[kernel.test_kind]
-    if kernel.test_rubin and kernel.test_kind == "dglu":
-        names = ("d", "dprob_atomic")
-    return {name: value[:rows] for name, value in zip(names, buffers)}
-
-
-def exact(out):
-    """The outputs a kernel promises bit for bit: all but an atomic sum."""
-    return {name: value for name, value in out.items() if not name.endswith("_atomic")}
-
-
-def assert_same_bytes(got, want, label=""):
-    """Raw-byte equal outputs; an atomic sum within FP32 reassociation of ``want``."""
-    for name in exact(want):
-        assert torch.equal(got[name].view(torch.int16), want[name].view(torch.int16)), f"{label}: {name} differs from the stock scheduler"
-    for name in set(want) - set(exact(want)):
-        # The rounding is relative to the partials, not to the sum: a token whose large partials cancel can differ by a
-        # few ulp of the largest partial (Rubin: 0.016-0.047 at |dprob| up to 2.7e5).  So the absolute tolerance scales
-        # with the output, 8 FP32 eps of max |want|, plus a small relative one.
-        atol = 8 * torch.finfo(torch.float32).eps * max(want[name].abs().max().item(), 1.0)
-        torch.testing.assert_close(got[name], want[name], rtol=1e-5, atol=atol, msg=lambda m: f"{label}: {name}: {m}")
-
-
-#: Index of the amax tensor among the SM100 quant kernel's arguments (the Rubin twin takes C first: one more).
-AMAX_ARG = 13
-
-
-def kernel_args(kernel, problem, *buffers):
-    """The kernel's arguments before max_active_clusters; ``b_major_arg(kernel)`` is a compile-time constant."""
-    import cutlass
-    from cutlass.cute.nvgpu import OperandMajorMode
-    from cutlass.cute.runtime import from_dlpack
-
-    def tensor(x):
-        return from_dlpack(x, assumed_align=16)
-
-    def sf(x):
-        """The scale bytes as the recipe's scale type (MXFP8: E8M0; NVFP4: E4M3)."""
-        return tensor(x.view(torch.float8_e4m3fn if problem.get("recipe") == "nvfp4" else torch.float8_e8m0fnu))
-
-    kind, n, k = kernel.test_kind, problem["n"], problem["k"]
-    head = [tensor(problem["a"]), tensor(problem["b"].permute(1, 2, 0) if kind.startswith("dglu") else problem["b"])]
-    head += [] if kind == "dglu_bf16" else [sf(problem["sfb"])]
-    head += [cutlass.Int32(n), cutlass.Int32(k), cutlass.Int64(k), OperandMajorMode.K, from_dlpack(buffers[-1], assumed_align=128).iterator]
-    offsets, alpha, prob = from_dlpack(problem["offsets"], assumed_align=4), tensor(problem["alpha"]), tensor(problem["prob"])
-    d = tensor(buffers[1] if kind == "glu" else buffers[0])
-    if kind == "dglu_bf16":
-        # (c, d, padded_offsets, alpha, beta, prob, dprob, linear_offset, dbias)
-        return head + [tensor(problem["c"]), d, offsets, alpha, tensor(problem["beta"]), prob, tensor(buffers[1].unsqueeze(-1)), cutlass.Float32(0.0), None]
-    sfa = sf(problem["a_exp"] if kernel.test_compact else problem["sfa"])
-    if kind == "quant" and kernel.test_rubin:
-        # (c, d, d_col, sfa, sfd_row, sfd_col, amax, norm_const, offsets, alpha, bias, prob); C is not stored
-        return head + [d, d, d, sfa, None, None, None, None, offsets, alpha, None, prob]
-    if kind == "quant":
-        # (d, d_col, sfa, sfd_row, sfd_col, amax, norm_const, offsets, alpha, row_scale, bias, prob)
-        return head + [d, d, sfa, None, None, None, None, offsets, alpha, None, None, prob]
-    if kind == "glu":
-        # (c, d, d_col, sfa, sfd_row, sfd_col, amax, norm_const, offsets, alpha, prob, bias)
-        return head + [tensor(buffers[0]), d, d, sfa, None, None, None, None, offsets, alpha, prob, None]
-    # (c, d, d_col, sfa, sfd_row, sfd_col, amax, norm_const, padded_offsets, alpha, beta, prob, dprob, dbias)
-    tail = [tensor(problem["c"]), d, d, sfa, None, None, None, None, offsets, alpha, tensor(problem["beta"]), prob, tensor(buffers[1].unsqueeze(-1))]
-    # The Rubin dGLU also takes linear_offset before dbias.
-    return head + tail + ([cutlass.Float32(0.0), None] if kernel.test_rubin else [None])
-
-
-def b_major_arg(kernel):
-    return 5 if kernel.test_kind == "dglu_bf16" else 6
+def variant_options(kind, problem, variant):
+    """Wrapper keywords of an input-signal ``variant``: "signal" (one flag per M tile), "trigger" (the signal and
+    ``trigger_options``), "entry" (the entry trigger alone, on the stock dynamic scheduler: without use_pdl, which the
+    scheduler counter reset would be the primary of); a "compact" prefix adds ``compact_sfa_sf_warp`` ("compact" alone: on
+    the stock dynamic scheduler), before which an "nvfp4_" prefix names the recipe (``variant_recipe``, the problem's)."""
+    options = {}
+    variant = variant.removeprefix("nvfp4_")
+    if variant.startswith("compact"):
+        options["compact_sfa_sf_warp"] = True
+    if variant.endswith(("signal", "trigger")):
+        options["streaming_signal_capacity"] = problem["rows"] // ROWS_ALIGNMENT
+    if variant.endswith("trigger"):
+        options.update(trigger_options(kind))
+    if variant.endswith("entry"):
+        options["launch_pdl_dependents_at_entry"] = True
+    return options
 
 
 def cu_stream(stream=None):
@@ -334,50 +201,234 @@ def cu_stream(stream=None):
     return cuda.CUstream((stream or torch.cuda.current_stream()).cuda_stream)
 
 
-COMPILED = {}
+@contextlib.contextmanager
+def cluster_cap(clusters, cluster_size):
+    """At most ``clusters`` persistent clusters for the wrapper calls inside (the wrappers' cluster overlap margin, part
+    of their cache keys); None leaves the full grid."""
+    if clusters is None:
+        yield
+        return
+    from cutlass.utils import HardwareInfo
+
+    margin = HardwareInfo().get_max_active_clusters(cluster_size) - clusters
+    assert margin >= 0, f"{clusters} clusters exceed the grid"
+    saved = os.environ.get("CUDNNFE_CLUSTER_OVERLAP_MARGIN")
+    os.environ["CUDNNFE_CLUSTER_OVERLAP_MARGIN"] = str(margin)
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("CUDNNFE_CLUSTER_OVERLAP_MARGIN")
+        else:
+            os.environ["CUDNNFE_CLUSTER_OVERLAP_MARGIN"] = saved
 
 
-class Launcher:
-    """One compile of ``kernel`` per construction and argument layout in this process (tensors pass static layouts),
-    launched on fresh NaN-filled outputs and a zeroed workspace."""
+def e8m0(x):
+    return x.view(torch.float8_e8m0fnu)
 
-    def __init__(self, kernel, problem, max_active_clusters=None):
-        import cutlass.cute as cute
-        from cutlass.utils import HardwareInfo
 
-        self.kernel = kernel
-        if max_active_clusters is None:
-            max_active_clusters = HardwareInfo().get_max_active_clusters(kernel.test_cluster_size)
-        buffers = self.buffers(problem)
-        tensors = [value for _, value in sorted(problem.items()) if isinstance(value, torch.Tensor)] + list(buffers)
-        key = (kernel.test_compile_key, max_active_clusters, tuple((tuple(x.shape), tuple(x.stride()), str(x.dtype)) for x in tensors))
-        if key not in COMPILED:
-            COMPILED[key] = cute.compile(kernel, *kernel_args(kernel, problem, *buffers), max_active_clusters, cu_stream())
-        self._compiled = COMPILED[key]
+def glu_d_dtype(problem):
+    """The GLU's D: BF16, except E4M3 for MXFP8 on SM107, where compact SFA rows need an FP8 D (with a 16-bit D the SFD
+    outputs the MXFP8 recipe writes leave too few A/B stages), so every SM107 MXFP8 GLU case uses one."""
+    return torch.float8_e4m3fn if is_rubin() and problem["recipe"] == "mxfp8" else torch.bfloat16
 
-    def buffers(self, problem):
-        return new_buffers(self.kernel, problem)
 
-    def launch(self, problem, buffers, stream=None):
-        skip = b_major_arg(self.kernel)
-        spin_before_pdl_launch(self.kernel, stream or torch.cuda.current_stream())
-        self._compiled(*[x for i, x in enumerate(kernel_args(self.kernel, problem, *buffers)) if i != skip], cu_stream(stream))
+def scales(problem, x):
+    """The scale bytes ``x`` of ``problem`` as its recipe's scale type (MXFP8: E8M0; NVFP4: E4M3)."""
+    return x.view(torch.float8_e4m3fn) if problem.get("recipe") == "nvfp4" else e8m0(x)
+
+
+def discrete_weights(problem):
+    """Wrapper keywords of per-expert B (and SFB) pointer tables for discrete weights; ``problem`` keeps the pointed-to
+    copies alive."""
+    experts, n, _ = problem["b"].shape
+    weights = [problem["b"][e].contiguous() for e in range(experts)]
+    options = dict(b_ptrs=torch.tensor([w.data_ptr() for w in weights], device="cuda", dtype=torch.int64), n=n, b_dtype=problem["b"].dtype)
+    if "sfb" in problem:
+        expert_scales = list(scales(problem, problem["sfb"]).chunk(experts))
+        weights += expert_scales
+        options["sfb_ptrs"] = torch.tensor([s.data_ptr() for s in expert_scales], device="cuda", dtype=torch.int64)
+    problem["discrete_weights"] = weights
+    return options
+
+
+class Gemm:
+    """One wrapper configuration of ``kind``.  ``options`` are the wrapper's streaming keywords (and any other wrapper
+    keyword: the rejection tests); ``clusters`` caps the persistent grid; ``deterministic`` (the dGLU) defaults to True,
+    and to False with ``use_pdl``, whose dprob is then accumulated atomically into the caller's zeroed buffer.  The recipe is the problem's."""
+
+    def __init__(self, kind, experts, one_cta=False, clusters=None, **options):
+        self.kind, self.experts, self.one_cta, self.clusters = kind, experts, one_cta, clusters
+        self.use_pdl = bool(options.get("use_pdl"))
+        if kind.startswith("dglu"):
+            options.setdefault("deterministic", not self.use_pdl)
+            self.deterministic = options["deterministic"]
+        else:
+            self.deterministic = True
+        self.options = options
+        self.capacity = options.get("streaming_signal_capacity")
+        self.notify = options.get("streaming_output_notify")
+        self.device_layout = bool(options.get("device_layout"))
+        self.compact = bool(options.get("compact_sfa_sf_warp"))
+
+    @property
+    def signal(self):
+        return self.capacity is not None
+
+    @property
+    def cluster_size(self):
+        return 1 if self.one_cta else 2
+
+    def workspace_bytes(self):
+        """The caller-owned workspace a streaming option needs (kernel-free helpers), or None."""
+        from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import streaming_output_notify_offsets, streaming_signal_workspace_offsets
+
+        if self.signal:
+            return streaming_signal_workspace_offsets(streaming_signal_capacity=self.capacity, num_experts=self.experts)["total_bytes"]
+        if self.notify is not None:
+            return streaming_output_notify_offsets(streaming_output_notify=self.notify)["total_bytes"]
+        return None
+
+    def new_workspace(self):
+        nbytes = self.workspace_bytes()
+        return None if nbytes is None else torch.zeros(nbytes, device="cuda", dtype=torch.uint8)
+
+    def reset(self, workspace, all_complete=False):
+        """The input signal's reset: claim counter and scheduler state 0, every M tile not ready (or ready)."""
+        from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import reset_streaming_signal_workspace
+
+        reset_streaming_signal_workspace(workspace, all_complete=all_complete, streaming_signal_capacity=self.capacity, num_experts=self.experts)
+
+    def call(self, problem, workspace=None, stream=None, d=None, dprob=None):
+        """One wrapper call on ``stream`` (default: current); returns the wrapper's outputs.  With ``use_pdl`` the GEMM
+        is the programmatic dependent of the launch before it, which must not be the workspace reset or a zero fill: a
+        short spin kernel goes first, as the producer does in the contract's order (reset, producer, GEMM)."""
+        from cudnn import grouped_gemm_dglu_wrapper_sm100, grouped_gemm_glu_wrapper_sm100, grouped_gemm_quant_wrapper_sm100
+
+        stream = stream or torch.cuda.current_stream()
+        kind = self.kind
+        kwargs = dict(
+            a_tensor=problem["a"],
+            sfa_tensor=None,
+            padded_offsets=problem["layout"][1:] if self.device_layout else problem["offsets"],
+            alpha_tensor=problem["alpha"],
+            prob_tensor=problem["prob"].view(-1),
+            mma_tiler_mn=(128, 256) if self.one_cta else (256, 256),
+            cluster_shape_mn=(1, 1) if self.one_cta else (2, 1),
+            vector_f32=True,
+            use_dynamic_sched=True,
+            current_stream=cu_stream(stream),
+        )
+        if kind != "dglu_bf16":
+            kwargs.update(sfa_tensor=scales(problem, problem["a_exp"] if self.compact else problem["sfa"]), sf_vec_size=SF_VEC_SIZES[problem["recipe"]])
+        if kind in ("glu", "dglu") and problem["recipe"] == "mxfp8":
+            # The MXFP8 GLU and dGLU always quantize D (the BF16 D of the GLU too, whose SFD is not compared).
+            kwargs["norm_const_tensor"] = torch.ones(1, device="cuda", dtype=torch.float32)
+        if "b_ptrs" not in self.options:
+            kwargs["b_tensor"] = problem["b"]
+            if "sfb" in problem:
+                kwargs["sfb_tensor"] = scales(problem, problem["sfb"])
+        if kind == "quant":
+            wrapper = grouped_gemm_quant_wrapper_sm100
+            kwargs.update(d_dtype=torch.bfloat16, d_tensor=d, generate_amax=False)
+        elif kind == "glu":
+            wrapper = grouped_gemm_glu_wrapper_sm100
+            kwargs.update(c_dtype=torch.bfloat16, d_dtype=glu_d_dtype(problem), generate_c=True, act_func="swiglu")
+        else:
+            wrapper = grouped_gemm_dglu_wrapper_sm100
+            kwargs.update(
+                c_tensor=problem["c"],
+                beta_tensor=problem["beta"],
+                d_dtype=torch.float8_e4m3fn if kind == "dglu" and problem["recipe"] == "mxfp8" else torch.bfloat16,
+                act_func="dswiglu",
+            )
+        # The configuration's keywords last: they override the defaults above (the rejection tests).
+        kwargs.update(self.options)
+        if workspace is not None:
+            kwargs["streaming_signal_workspace"] = workspace
+        with torch.cuda.stream(stream), cluster_cap(self.clusters, self.cluster_size):
+            if kind.startswith("dglu"):
+                kwargs["dprob_tensor"] = torch.zeros(problem["rows"], device="cuda", dtype=torch.float32) if dprob is None else dprob
+            if self.use_pdl:
+                torch.cuda._sleep(1000)
+            return wrapper(**kwargs)
+
+    def outputs(self, problem, result):
+        """The outputs by name, over the experts' rows (the MXFP8 dGLU's scales unswizzled to row-major, the column
+        scales transposed to one row per 32 rows of D; without the column outputs, d_col and sfd_col are left out)."""
+        rows = valid_rows(problem)
+        kind = self.kind
+        if kind == "quant":
+            named = {"d": result["d_tensor"]}
+        elif kind == "glu":
+            named = {"c": result["c_tensor"], "d": result["d_tensor"]}
+            if glu_d_dtype(problem) != torch.bfloat16:
+                m, n_out = result["d_tensor"].shape[:2]
+                named["sfd_row"] = unswizzle_sf(result["sfd_row_tensor"], m, n_out // SF_VEC_SIZE)
+        else:
+            named = {"d": result["d_row_tensor"], "dprob": result["dprob_tensor"].view(-1)}
+            if kind == "dglu" and problem["recipe"] == "mxfp8":
+                m, two_n = result["d_row_tensor"].shape
+                named["sfd_row"] = unswizzle_sf(result["sfd_row_tensor"], m, two_n // SF_VEC_SIZE)
+                if result["sfd_col_tensor"] is not None:  # generate_d_col=False leaves out D col and its scales
+                    named.update(d_col=result["d_col_tensor"], sfd_col=unswizzle_sf(result["sfd_col_tensor"], two_n, m // SF_VEC_SIZE).t())
+        return select_rows(named, slice(0, rows))
 
     def __call__(self, problem, prepare_workspace=None):
-        """Fresh buffers, ``prepare_workspace(workspace)`` (for a signal kernel by default: every M tile ready), one
-        launch; returns (outputs over the experts' rows, workspace)."""
-        buffers = self.buffers(problem)
-        prepare_workspace = prepare_workspace or (signal_ready(self.kernel) if self.kernel.test_signal else None)
+        """A fresh workspace, ``prepare_workspace(workspace)`` (for the input signal by default: every M tile ready), one
+        call; returns (outputs over the experts' rows, workspace)."""
+        workspace = self.new_workspace()
+        if prepare_workspace is None and self.signal:
+            prepare_workspace = lambda ws: self.reset(ws, all_complete=True)  # noqa: E731
         if prepare_workspace is not None:
-            prepare_workspace(buffers[-1])
-        self.launch(problem, buffers)
-        return outputs(self.kernel, problem, buffers), buffers[-1]
+            prepare_workspace(workspace)
+        return self.outputs(problem, self.call(problem, workspace)), workspace
+
+
+def stock(kind, experts, one_cta=False):
+    """The stock dynamic scheduler, no streaming option (the dGLU with deterministic dprob)."""
+    return Gemm(kind, experts, one_cta)
+
+
+def select_rows(outputs, rows):
+    """``outputs`` over the row slice ``rows`` (aligned to 32 rows: the column scales hold one row per 32 rows of D)."""
+    return {name: value[slice(rows.start // SF_VEC_SIZE, rows.stop // SF_VEC_SIZE)] if name == "sfd_col" else value[rows] for name, value in outputs.items()}
+
+
+def raw(value):
+    return value.view(torch.uint8) if value.element_size() == 1 else value.view(torch.int16) if value.element_size() == 2 else value.view(torch.int32)
+
+
+def exact(gemm, outputs):
+    """The outputs compared byte for byte: all, except an atomically accumulated dprob."""
+    return {name: value for name, value in outputs.items() if gemm.deterministic or name != "dprob"}
+
+
+def assert_same_bytes(got, want, label="", gemm=None):
+    """Raw-byte equal outputs (``gemm`` given: its atomic dprob within ATOMIC_DPROB_TOLERANCE instead)."""
+    for name in want:
+        if gemm is not None and not gemm.deterministic and name == "dprob":
+            scale = want[name].abs().max().item()
+            torch.testing.assert_close(got[name], want[name], atol=ATOMIC_DPROB_TOLERANCE * scale, rtol=ATOMIC_DPROB_TOLERANCE)
+            continue
+        assert torch.equal(raw(got[name]), raw(want[name])), f"{label}: {name} differs from the stock scheduler"
+
+
+def has_nan(outputs):
+    """A NaN in any output: a float NaN, or the E8M0 NaN scale."""
+    for name, value in outputs.items():
+        if name.startswith("sfd"):
+            if (value.view(torch.uint8) == 0xFF).any():
+                return True
+        elif torch.isnan(value.float()).any():
+            return True
+    return False
 
 
 # ---- Batch invariance (the determinism suite) ----
 
 # One target expert keeps its rows, codes, scales, B, alpha, prob (and the dGLU's C and beta) while its neighbors change.
-# Four expert slots each (empty slots pad the count), so one compiled kernel serves every packing.
+# Four expert slots each (empty slots pad the count), so one compiled GEMM serves every packing.
 BANK_TOKENS = {"target": 700, "n300": 300, "n513": 513, "r1": 1, "r255": 255, "r257": 257}
 PACKINGS = {
     "alone": ["target", None, None, None],
@@ -416,28 +467,32 @@ def pack(bank, packing):
                 target_rows.append(slice(begin, end))
             begin = end
         layout[slot + 1] = begin
-    packed["layout"] = layout
+    packed.update(layout=layout, recipe=bank["recipe"])
     return complete(packed), target_rows
 
 
 # ---- N_CHUNK output notify (FC2) ----
 
 
-def notify_kernel(experts, n, chunk, one_cta=False, clusters_beside_consumer=1, caller_reset=False, **options):
-    """The quant kernel with N_CHUNK output notify over D's ``n`` columns in chunks of ``chunk``; ``options`` override
-    the dynamic scheduler and the dependent launch at entry (the rejection tests)."""
+def notify_config(d_cols, chunk, clusters_beside_consumer=1, caller_reset=False):
     from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import (
         StreamingOutputNotifyConfig,
         StreamingOutputNotifyMode,
         streaming_output_notify_capacity,
     )
 
-    capacity = streaming_output_notify_capacity(chunk, n)
-    notify = StreamingOutputNotifyConfig(
+    capacity = streaming_output_notify_capacity(chunk, d_cols)
+    return StreamingOutputNotifyConfig(
         StreamingOutputNotifyMode.N_CHUNK, chunk, capacity, caller_reset=caller_reset, clusters_beside_consumer=clusters_beside_consumer
     )
-    options = {"use_dynamic_sched": True, "launch_pdl_dependents_at_entry": True, **options}
-    return make_kernel("quant", experts, one_cta, streaming_output_notify=notify, **options)
+
+
+def notify_gemm(experts, d_cols, chunk, one_cta=False, clusters_beside_consumer=1, caller_reset=False, clusters=None, **options):
+    """The quant GEMM with N_CHUNK output notify over D's ``d_cols`` columns in chunks of ``chunk``; ``options`` override
+    the wrapper keywords (the dependent launch at entry by default; the rejection tests)."""
+    options = {"launch_pdl_dependents_at_entry": True, **options}
+    notify = notify_config(d_cols, chunk, clusters_beside_consumer, caller_reset)
+    return Gemm("quant", experts, one_cta, clusters, streaming_output_notify=notify, **options)
 
 
 def cluster_id(one_cta):
@@ -461,11 +516,11 @@ def quant_reference(problem):
     return out * problem["prob"][:, 0, :]
 
 
-def chunk_signal(kernel, workspace):
-    """The kernel's ``signal[]``, one int32 per N chunk, as a view of ``workspace``."""
-    from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import streaming_output_notify_offsets
+def chunk_signal(gemm, workspace):
+    """The N_CHUNK ``signal[]``, one int32 per N chunk, as a view of ``workspace`` (kernel-free offsets)."""
+    from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import streaming_output_notify_offsets
 
-    offsets = streaming_output_notify_offsets(kernel)
+    offsets = streaming_output_notify_offsets(streaming_output_notify=gemm.notify)
     return workspace[offsets["signal"] : offsets["signal"] + 4 * offsets["capacity"]].view(torch.int32)
 
 
@@ -571,10 +626,11 @@ def missing_chunks(late):
 # ---- The fake input producer: signal[] -> the GEMM ----
 
 
-def signal_view(kernel, workspace):
+def signal_view(gemm, workspace):
+    """The input signal's ``signal[]`` (one int32 per 256-row M tile) as a view of ``workspace`` (kernel-free offsets)."""
     from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import streaming_signal_workspace_offsets
 
-    offsets = streaming_signal_workspace_offsets(kernel)
+    offsets = streaming_signal_workspace_offsets(streaming_signal_capacity=gemm.capacity, num_experts=gemm.experts)
     word = offsets["signal"] // 4
     return workspace.view(torch.int32)[word : word + offsets["streaming_signal_capacity"]]
 
@@ -594,7 +650,7 @@ def poison_inputs(problem, late):
 def produce_tiles(problem, final, late, signal, order):
     """The fake producer, enqueued on the current stream: per M tile in ``order``, write the late operands' rows and SFA
     bytes (``[t * 256 * Kc, (t + 1) * 256 * Kc)`` of the atoms, and the compact rows), then ``signal[t] = t``."""
-    sf_bytes = ROWS_ALIGNMENT * sf_cols(problem["k"], SF_VEC_SIZES[problem.get("recipe", "mxfp8")])
+    sf_bytes = ROWS_ALIGNMENT * sf_cols(problem["k"], SF_VEC_SIZES[problem["recipe"]])
     for tile in order:
         rows = slice(tile * ROWS_ALIGNMENT, (tile + 1) * ROWS_ALIGNMENT)
         if late in ("a", "both"):
@@ -607,41 +663,39 @@ def produce_tiles(problem, final, late, signal, order):
 
 
 def producer_case(kind, variant, routing):
-    """The signal GEMM launched last on its stream with every M tile not ready, A (dY) and its scales poisoned and, with
+    """The signal GEMM called last on its stream with every M tile not ready, A (dY) and its scales poisoned and, with
     ``device_layout``, the layout -1; a producer stream writes them tile by tile in order, in reverse and in a seeded
-    random order.  Returns (kernel, the stock scheduler's outputs, {order: outputs})."""
-    from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import reset_streaming_signal_workspace
-
+    random order.  Returns (gemm, the stock scheduler's outputs, {order: outputs})."""
     tokens = ROUTINGS[routing]
     problem = make_problem(kind, tokens, seed=7, recipe=variant_recipe(variant))
-    expected, _ = Launcher(stock_kernel(kind, len(tokens), recipe=problem["recipe"]), problem)(problem)
-    kernel = make_kernel(kind, len(tokens), **variant_options(kind, problem, variant))
-    capacity, late = problem["rows"] // ROWS_ALIGNMENT, "a" if kind == "dglu_bf16" else "both"
+    expected, _ = stock(kind, len(tokens))(problem)
     # A few clusters only, so the producer finds free SMs while the GEMM waits.
-    launcher = Launcher(kernel, problem, max_active_clusters=4)
-    launcher(problem)  # loads the module: under lazy loading a first launch waits for running work
+    gemm = Gemm(kind, len(tokens), clusters=4, **variant_options(kind, problem, variant))
+    capacity, late = problem["rows"] // ROWS_ALIGNMENT, "a" if kind == "dglu_bf16" else "both"
+    gemm(problem)  # compiles and loads the module: under lazy loading a first launch waits for running work
     torch.cuda.synchronize()
     final_layout = problem["layout"].clone()
     gemm_stream, producer_stream = torch.cuda.Stream(), torch.cuda.Stream()
     results = {}
     for order in ("in_order", "reverse", "random"):
-        buffers = launcher.buffers(problem)
+        workspace = gemm.new_workspace()
         final = poison_inputs(problem, late)
-        if kernel.test_device_layout:
+        if gemm.device_layout:
             problem["layout"].fill_(-1)
-        signal = signal_view(kernel, buffers[-1])
+        signal = signal_view(gemm, workspace)
         gemm_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(gemm_stream):
-            reset_streaming_signal_workspace(buffers[-1], kernel)
+            gemm.reset(workspace)
+            dprob = torch.zeros(problem["rows"], device="cuda", dtype=torch.float32) if kind.startswith("dglu") else None
         producer_stream.wait_stream(gemm_stream)
         # Producer work goes before the GEMM's launch, so no host launch waits for the spinning GEMM; the sleep makes the
         # GEMM wait first.
         with torch.cuda.stream(producer_stream):
             torch.cuda._sleep(20_000_000)
-            if kernel.test_device_layout:
+            if gemm.device_layout:
                 problem["layout"].copy_(final_layout)
             produce_tiles(problem, final, late, signal, release_order(order, capacity))
-        launcher.launch(problem, buffers, gemm_stream)
+        result = gemm.call(problem, workspace, gemm_stream, dprob=dprob)
         torch.cuda.synchronize()
-        results[order] = {name: value.clone() for name, value in outputs(kernel, problem, buffers).items()}
-    return kernel, expected, results
+        results[order] = {name: value.clone() for name, value in gemm.outputs(problem, result).items()}
+    return gemm, expected, results

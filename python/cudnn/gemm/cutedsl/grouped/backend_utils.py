@@ -283,3 +283,49 @@ def rubin_single_group_offsets_kwarg(is_rubin_kernel, use_single_group_runtime_o
     single constructor-argument policy.
     """
     return {"use_single_group_runtime_offsets": use_single_group_runtime_offsets}
+
+
+STREAMING_OPTION_NAMES = (
+    "streaming_signal_capacity",
+    "streaming_output_notify",
+    "device_layout",
+    "use_pdl",
+    "launch_pdl_dependents_at_entry",
+    "compact_sfa_sf_warp",
+)
+
+
+def streaming_kernel_options(**options) -> dict:
+    """The streaming options that are set, as kernel keyword arguments: unset ones (None, False) are not passed, so
+    with the defaults the kernel and its generated code are those of a call without the options."""
+    unknown = set(options) - set(STREAMING_OPTION_NAMES)
+    assert not unknown, f"unknown streaming options {sorted(unknown)}"
+    return {name: value for name, value in options.items() if value is not None and value is not False}
+
+
+def streaming_needs_static_shapes(options: dict) -> bool:
+    """The options that check N or K at build time (the signal capacity's tile count, the N_CHUNK capacity, the compact
+    SFA row loads) compile without dynamic M/N/K/L shapes."""
+    return any(options.get(name) for name in ("streaming_signal_capacity", "streaming_output_notify", "compact_sfa_sf_warp"))
+
+
+def reject_streaming_options(options: dict, where: str) -> None:
+    """``NotImplementedError`` when any streaming option is set on a path that does not take them (``where``)."""
+    if options:
+        raise NotImplementedError(f"{', '.join(sorted(options))}: the streaming options are not supported {where}")
+
+
+#: The streaming options each SM107 (Rubin) twin takes through its wrapper: the input signal on the block-scaled GLU and
+#: dGLU, N_CHUNK output notify on the quant GEMM (the kernels check the rest: compact SFA rows are MXFP8 or NVFP4 on the
+#: GLU, MXFP8 on the dGLU; dense weights; the cluster shape).
+RUBIN_STREAMING_OPTION_NAMES = {
+    "glu": ("streaming_signal_capacity", "device_layout", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp"),
+    "dglu": ("streaming_signal_capacity", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp"),
+    "quant": ("streaming_output_notify", "use_pdl", "launch_pdl_dependents_at_entry"),
+}
+
+
+def reject_rubin_streaming_options(options: dict, kind: str) -> None:
+    """``NotImplementedError`` naming each streaming option set in ``options`` that the SM107 (Rubin) twin of ``kind``
+    ("glu", "dglu" or "quant") does not take."""
+    reject_streaming_options({name: value for name, value in options.items() if name not in RUBIN_STREAMING_OPTION_NAMES[kind]}, "on Rubin (SM107)")

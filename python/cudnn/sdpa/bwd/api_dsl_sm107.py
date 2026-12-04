@@ -679,8 +679,10 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
     # dS workspace, per-sequence lengths and the device claim counter from the metadata buffer -- ``sm107/d256_f16_4x1/kernel.py``
     # "THD / varlen"; the fp8 and MXFP8 bodies carry the same leg -- the MXFP8 one over packed per-sequence-tile-padded scale factors).
     _THD_SUPPORTED = True
-    _THD_ORIGINS_SUPPORTED = False
-    _DETERMINISTIC_SUPPORTED = False
+    # The half body reads each port's bound ragged offsets (independent physical origins); the quantized rows do not yet.
+    _THD_ORIGINS_SUPPORTED = True
+    _DETERMINISTIC_SUPPORTED = True
+    _DETERMINISTIC_THD = False
 
     def __init__(
         self,
@@ -912,6 +914,10 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
         self._value_error_if(
             self.deterministic and not (self._DETERMINISTIC_SUPPORTED or self._native_half_d192()),
             f"{n}: use_deterministic_algorithm is not claimed yet (the chain has no atomics; the two-run bitwise test decides)",
+        )
+        self._value_error_if(
+            self.deterministic and self.thd and not (self._DETERMINISTIC_THD or self._native_half_d192()),
+            f"{n}: use_deterministic_algorithm is served on dense graphs only",
         )
         self._value_error_if(self.sink_desc is not None or self.dsink_desc is not None, f"{n}: sink / dSink are not implemented")
         self._value_error_if(self.bias_desc is not None or self.dbias_desc is not None, f"{n}: bias / dBias are not implemented")
@@ -1342,6 +1348,8 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
     ``amax_dQ / dK / dV / dP`` out.  See the module doc for where each scalar is applied.
     """
 
+    _DETERMINISTIC_SUPPORTED = False
+
     _FAMILY = _cfg.FAMILY_FP8
     _NAME = "sdpa_bwd_sm107_fp8"
     _BATCH_CHUNKING = False  # the fp8 body has no batch_base: the whole batch is in-grid
@@ -1350,6 +1358,7 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
     _PER_BATCH_KV_LENS = True
     # The fp8 body carries the half body's THD leg in e4m3 (module doc, "THD / varlen on the fp8 row").
     _THD_SUPPORTED = True
+    _THD_ORIGINS_SUPPORTED = False
 
     def __init__(
         self,
@@ -1640,6 +1649,8 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
     of the fused scaled cvt that assembles -- the ``cvt.u8.u32`` immediate of the 16-pack), so any other value is a typed decline, not a parameter.
     """
 
+    _DETERMINISTIC_SUPPORTED = False
+
     _FAMILY = _cfg.FAMILY_MXFP8
     _NAME = "sdpa_bwd_sm107_mxfp8"
     _BATCH_CHUNKING = False  # the MXFP8 body (the fp8 body's pipeline) has no batch_base: the whole batch is in-grid
@@ -1649,6 +1660,7 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
     # the MXFP8 row"): the five hazard SF tensors are re-staged with their pad bytes zeroed per execute, the packed tile counts are
     # per-call facts of the bound buffers.
     _THD_SUPPORTED = True
+    _THD_ORIGINS_SUPPORTED = False
 
     def __init__(
         self,

@@ -1,0 +1,111 @@
+{
+  "inputs": {
+    "do": {
+      "dtype": "torch.float16",
+      "sha256": "0c7419404fcbc082277eb79215917d1ddb383bfdd23379ae925b9f750ce8cd48",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    },
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "64c6d4ff96e08245001ef2e5956dd651d7b37dd82eaac0c39996a8a5d4d5d245",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    },
+    "o": {
+      "dtype": "torch.float16",
+      "sha256": "7e3cdf53054396777ac01d8739f71a6c60d4358643ccdd042f0e9d422f471313",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "63ce124d0a1da2e55d737f5a4fa9e50b2f4ce8d5beba479286ae939a054a373f",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    },
+    "stats": {
+      "dtype": "torch.float32",
+      "sha256": "2011ced5e40e746eeb43bd641c397fbacb2bb4d3781b448c1c38b00b7aa0c124",
+      "shape": [
+        1,
+        4,
+        257,
+        1
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "3e1cdbae6eca4e5aeb71df87498e482f076309a0c07f488d13476f5de73d094b",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    }
+  },
+  "outputs": {
+    "dk": {
+      "dtype": "torch.float16",
+      "sha256": "c8bbf20fca2481bb7db5853df6baf97ccb196350821cb271a17d1f8a27eab585",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    },
+    "dq": {
+      "dtype": "torch.float16",
+      "sha256": "3e1e532ee10011c502347f531766a557197a2d4d5ec43324265eb4e0bc882292",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    },
+    "dv": {
+      "dtype": "torch.float16",
+      "sha256": "a70a9d2b7397695acc590523ed18f1eccbafe464fbcbd8ccaa56a518e6030887",
+      "shape": [
+        1,
+        4,
+        257,
+        128
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13040,
+    "cudnn": 93000,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA B200",
+    "sm": [
+      10,
+      0
+    ],
+    "sm_count": 148,
+    "torch": "2.14.1+cu130",
+    "tvm_ffi": "0.1.14.post1"
+  },
+  "schema": 1
+}
