@@ -150,6 +150,21 @@ reached the golden step and skipped there, because no golden is recorded for tha
 python -m pytest -n0 -m L0 sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py -k whole
 ```
 
+The batch-invariant class (engine 20571) runs the same whole-group pack:
+
+| Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
+|---|---|---|---|---|
+| 20571, dense Q and THD Q over paged KV, multi-token decode, G5 and G6 packed whole | BF16 | O and natural-log FP32 Stats | Covered by the class suite | Byte-identical to the THD fused prefill rows under every offered plan |
+
+`test_whole_group_pack_matches_the_fused_rows` runs 4- to 16-token decode segments, some of which cross a tile edge.
+It covers every plan the note offers: packed or unpacked, fused or split by absolute chunk. It compares each row
+byte for byte with the THD fused prefill rows, which matched an FP64 reference. On H100 NVL (cuDNN 9.29.0, CuTe DSL
+4.8.0, Torch 2.14.1+cu130), G5 and G6 both passed. From `test/python`, run
+
+```bash
+python -m pytest -n0 -m L0 sdpa/frost/test_sdpa_fwd_bi.py -k whole_group
+```
+
 ### Grouped GEMM int64 offsets (2026-12-01)
 
 `gemm/cutedsl/test_grouped_gemm_offsets_dtype_determinism.py` checks that int64 `padded_offsets` / `offsets_tensor`
