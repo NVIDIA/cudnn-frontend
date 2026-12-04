@@ -956,23 +956,35 @@ def _length_bindings(facts: "ga.SdpaGraphFacts") -> dict:
     return {"seq_len_kv": facts.seq_kv_t if facts.padded else None, "seq_len_q": facts.seq_q_t if facts.padded else None}
 
 
-def _ragged_ports(facts) -> dict:
-    """Per port: the IR tensor's bound ragged-offset tensor, its torch dtype and its multiplier."""
+# The analyzer fact holding each origin port's IR tensor (``d128_thd_contract.ORIGIN_PORTS_MXFP8`` order).
+_ORIGIN_PORT_FACTS = {
+    "q": "q_t",
+    "k": "k_t",
+    "v": "v_t",
+    "o": "o_t",
+    "do": "do_t",
+    "dq": "dq_t",
+    "dk": "dk_t",
+    "dv": "dv_t",
+    "stats": "stats_t",
+    "q_T": "q_T_t",
+    "k_T": "k_T_t",
+    "do_T": "dO_T_t",
+    "do_f16": "dO_f16_t",
+}
+
+
+def _ragged_ports(facts, ports=None) -> dict:
+    """Per port of ``ports`` (default the nine-row origin table): the IR tensor's bound ragged-offset tensor, its torch dtype and its
+    multiplier."""
     import torch
+
+    from .d128_thd_contract import ORIGIN_PORTS
 
     dtypes = {cudnn.data_type.INT32: torch.int32, cudnn.data_type.INT64: torch.int64}
     ragged = {}
-    for port, t in (
-        ("q", facts.q_t),
-        ("k", facts.k_t),
-        ("v", facts.v_t),
-        ("o", facts.o_t),
-        ("do", facts.do_t),
-        ("dq", facts.dq_t),
-        ("dk", facts.dk_t),
-        ("dv", facts.dv_t),
-        ("stats", facts.stats_t),
-    ):
+    for port in ports or ORIGIN_PORTS:
+        t = getattr(facts, _ORIGIN_PORT_FACTS[port], None)
         ro = getattr(t, "ragged_offset", None) if t is not None else None
         if ro is not None:
             if ro.get_data_type() not in dtypes:
@@ -1544,6 +1556,9 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
     amaxes = dict(amax_dQ=facts.amax_dq_t, amax_dK=facts.amax_dk_t, amax_dV=facts.amax_dv_t)
     fp8, half = facts.dtype, facts.dtype_o
     stats_geom = (tuple(facts.stats_t.get_dim()), tuple(facts.stats_t.get_stride()))
+    from .d128_thd_contract import ORIGIN_PORTS_MXFP8
+
+    ragged = _ragged_ports(facts, ORIGIN_PORTS_MXFP8) if facts.thd and spec.capabilities.thd_ragged_offsets else {}
     api = _mxfp8_adapter(api_type)(
         sample_q=_port_desc("q", fp8, facts.q_t),
         sample_k=_port_desc("k", fp8, facts.k_t),
@@ -1585,6 +1600,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
         # declines THD at eligibility, the SM107 one serves it).
         **_thd_ctor_facts(facts, stats_geom),
         **({"amax_requested": tuple(name for name, tensor in amaxes.items() if tensor is not None)} if spec.capabilities.amax_dgrad else {}),
+        **({"thd_ragged_offsets": {port: (dtype, mult) for port, (_, dtype, mult) in ragged.items()}} if ragged else {}),
     )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
     api.compile()
@@ -1614,6 +1630,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
         sf_dO=facts.sf_dO_t,
         sf_dO_T=facts.sf_dO_T_t,
         **amaxes,
+        **{"ragged_" + port: ro for port, (ro, _, _) in ragged.items()},
     )
 
     from types import SimpleNamespace
@@ -2166,6 +2183,9 @@ def _sm107_mxfp8_spec() -> EngineSpec:
             # workspace and the SF staging copies are sized at build time.
             thd=True,
             thd_declared_totals=True,
+            # The block-scaled chain reads every port's bound ragged offsets (padded THD): payload maps per sequence, the delta,
+            # stage-3 GEMMs and the GQA fold at each port's origin; the scale factors stay packed per sequence tile.
+            thd_ragged_offsets=True,
             decode=False,
             deterministic=False,
             layouts=frozenset({"bshd"}),
