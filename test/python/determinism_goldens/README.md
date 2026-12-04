@@ -165,6 +165,11 @@ on SM100 (148 SMs, driver 590.47) with goldens compared strictly. The run used c
 PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3. The 8 L1 cases (every placement of three QK-norm classes) passed
 too. SM103 and SM107 were not run.
 
+With the sum written during the reduction and the residual placements of the heuristic (2026-12-04), the 227 L0 and 8
+L1 cases passed again on SM100 (B100, 148 SMs, driver 620.70) with the known-bytes goldens deselected, and the 8
+known-bytes cases passed with goldens compared strictly on the runtime that recorded them. Plain RMSNorm kernels
+compile to the same PTX and its placements are unchanged.
+
 Coverage:
 
 - Inference and training forward over BF16, FP16 and FP32 addends with BF16, FP16 and FP32 weights, at the hidden sizes
