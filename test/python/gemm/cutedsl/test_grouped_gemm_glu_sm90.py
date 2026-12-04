@@ -20,9 +20,26 @@ BLOCK = 32  # interleaved_32: accumulator column block 2q is gate, block 2q + 1 
 
 
 @pytest.fixture(autouse=True)
-def require_sm90():
+def require_sm90(request):
+    if "operand_gpu_not_current" in request.fixturenames:
+        return  # reports both GPUs' capabilities itself and builds no kernel: any GPU runs it
     if not torch.cuda.is_available() or not has_wgmma(torch.cuda.get_device_capability()[0]):
         pytest.skip("SM90 is required")
+
+
+@pytest.fixture
+def operand_gpu_not_current(monkeypatch):
+    """Operands on an SM90 GPU while an SM100 GPU is current (see test_utils.OperandGpuNotCurrent)."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    from test_utils import OperandGpuNotCurrent
+    from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
+    from cudnn.gemm.cutedsl.grouped.dglu._bf16_api import GroupedGemmDgluBf16API
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from cudnn.gemm.cutedsl.grouped.glu._bf16_api import GroupedGemmGluBf16API
+
+    classes, modules = [GroupedGemmGluBf16API, GroupedGemmDgluBf16API], [glu_api, dglu_api]
+    return lambda operand, current: OperandGpuNotCurrent(monkeypatch, operand, current, classes, modules)
 
 
 def split_gate_up(x):
@@ -698,3 +715,32 @@ def test_sm90_glu_rejects_sm100_names():
             dprob_tensor=torch.zeros_like(problem["prob"]),
             b_tensor=problem["weights"],
         )
+
+
+@pytest.mark.parametrize("operand,current", [((9, 0), (10, 0)), ((10, 0), (9, 0))], ids=["sm90-operands", "sm100-operands"])
+@pytest.mark.parametrize("op", ["glu", "dglu"])
+def test_glu_ops_run_on_the_operand_gpu(operand_gpu_not_current, op, operand, current):
+    """The architecture, support checks, compile, default stream and launch follow a_tensor's GPU, not the current one;
+    the caller's current device is restored."""
+    problem = make_problem((256, 512), n=256, k=128)
+    gpus = operand_gpu_not_current(operand, current)
+    run_glu(problem) if op == "glu" else run_dglu(problem)
+    assert torch.cuda.current_device() == gpus.other
+    assert gpus.events == gpus.expected_events()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+@pytest.mark.parametrize("op", ["glu", "dglu"])
+def test_glu_ops_on_another_gpu(op):
+    """Operands on GPU 1 while GPU 0 is current give the bytes of the same call with GPU 1 current."""
+    run, names = (run_glu, ("c_tensor", "d_tensor")) if op == "glu" else (run_dglu, ("d_row_tensor",))
+    with torch.cuda.device(1):
+        problem = make_problem((256, 512), n=256, k=128)
+        expected = run(problem)
+    torch.cuda.set_device(0)
+    actual = run(problem)
+    assert torch.cuda.current_device() == 0
+    torch.cuda.synchronize(1)
+    for name in names:
+        assert actual[name].device == problem["a"].device
+        assert torch.equal(actual[name].view(torch.int16), expected[name].view(torch.int16)), name

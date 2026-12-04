@@ -20,6 +20,7 @@ Discrete mode
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from contextlib import nullcontext
 import math
 
 from ..backend_utils import (
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
 
 import cutlass
 
+from cudnn._torch_stream import device_context
 from cudnn.api_base import APIBase, TupleDict, ceil_div, get_device_type
 from cudnn.datatypes import _convert_to_cutlass_data_type
 from cudnn.cpp_launcher import cpp_launched
@@ -1963,14 +1965,17 @@ def grouped_gemm_dglu_backward(
     """
     args = dict(locals())
     major, minor = _backward_capability(a_tensor)
-    if has_tcgen05(major):
-        return grouped_gemm_dglu_wrapper_sm100(**args)
-    if has_wgmma(major):
-        _check_sm90_dglu_arguments(args)
-        if args["mma_tiler_mn"] is not None and tuple(args["mma_tiler_mn"]) == (256, 256):
-            args["mma_tiler_mn"] = None
-        args["use_dynamic_sched"] = True
-        return _grouped_gemm_dglu_wrapper(_GroupedGemmDgluSm90, **args)
+    # Support checks, compile, the default stream and the launch follow a torch operand's GPU; the caller's device is
+    # restored. JAX arrays keep the current device.
+    with device_context(a_tensor.device.index) if detect_framework(a_tensor) == "torch" else nullcontext():
+        if has_tcgen05(major):
+            return grouped_gemm_dglu_wrapper_sm100(**args)
+        if has_wgmma(major):
+            _check_sm90_dglu_arguments(args)
+            if args["mma_tiler_mn"] is not None and tuple(args["mma_tiler_mn"]) == (256, 256):
+                args["mma_tiler_mn"] = None
+            args["use_dynamic_sched"] = True
+            return _grouped_gemm_dglu_wrapper(_GroupedGemmDgluSm90, **args)
     raise RuntimeError(f"grouped_gemm_dglu_backward requires an SM90 or SM100-class GPU (tcgen05, not cc 12.x), found SM{major * 10 + minor}")
 
 
