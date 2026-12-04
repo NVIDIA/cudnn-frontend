@@ -2573,7 +2573,8 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
     if not caps.pack_gqa_requires_divisible or pack_gqa_requires_divisible(caps, facts, knobs):
         return caps.pack_gqa_requires_divisible
     g = facts.h_q // facts.h_kv if facts.h_kv else 0
-    if g <= 1 or tile_m % g == 0:
+    if g <= 1 or tile_m % g == 0 or caps.sm_lo == 90:
+        # SM90: the owner's decode / MTP band (config_sm90.packs_whole_group) is the preference too.
         return False
     if caps.sm_lo != 107:
         if not caps.is_fp8:
@@ -2623,9 +2624,11 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
         # SM90 runs one CTA per (Q tile, head, batch) and each walks the whole KV
-        # range, so cost is the CTA COUNT: pack when it needs fewer grid tiles.
+        # range, so cost is the CTA COUNT: pack when it needs fewer grid tiles. A
+        # packed tile holds tile_q // g whole tokens (a whole group that does not
+        # divide the tile leaves its tail rows dead).
         g = _pack_gqa_group(caps, facts, tile_m, True)
-        wins = _ceil_div(facts.s_q * g, tile_q) < _ceil_div(facts.s_q, tile_q) * g
+        wins = 0 < g <= tile_q and _ceil_div(facts.s_q, tile_q // g) < _ceil_div(facts.s_q, tile_q) * g
     else:
         wins = _pack_gqa_wins(facts, tile_q)
         if wins and not _requires_divisible(caps, facts, SdpaFwdKnobs(cga=cga, split_kv=split_kv)):

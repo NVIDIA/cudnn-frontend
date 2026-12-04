@@ -12,21 +12,33 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason
 
 
 @pytest.mark.parametrize(
-    "dtype_name,d,packed,split_kv,page",
+    "dtype_name,d,packed,split_kv,page,h,sq",
     [
-        ("float16", 128, False, 1, 16),
-        ("bfloat16", 128, True, 1, 64),
-        ("float16", 128, True, 7, 16),
-        ("bfloat16", 256, True, 3, 8),
-        ("bfloat16", 64, True, 16, 16),
+        ("float16", 128, False, 1, 16, 8, 33),
+        ("bfloat16", 128, True, 1, 64, 8, 33),
+        ("float16", 128, True, 7, 16, 8, 33),
+        ("bfloat16", 256, True, 3, 8, 8, 33),
+        ("bfloat16", 64, True, 16, 16, 8, 33),
+        # Whole non-dividing groups (an MTP envelope): G6 holds ten tokens per tile, so a 16-token sequence spans two
+        # tiles and a dead row names the next tile's first live token; G5 packs no divisor at all.
+        ("bfloat16", 128, True, 1, 16, 12, 16),
+        ("float16", 128, True, 3, 16, 10, 16),
     ],
-    ids=["fp16-d128-unpacked", "bf16-d128-packed", "fp16-d128-packed-split7", "bf16-d256-packed-split3", "bf16-d64-packed-split16"],
+    ids=[
+        "fp16-d128-unpacked",
+        "bf16-d128-packed",
+        "fp16-d128-packed-split7",
+        "bf16-d256-packed-split3",
+        "bf16-d64-packed-split16",
+        "bf16-d128-whole-g6",
+        "fp16-d128-whole-g5-split3",
+    ],
 )
-def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page):
+def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
 
     dtype = getattr(torch, dtype_name)
-    h, kh, sq, blocks = 8, 2, 33, 1024 // page
+    kh, blocks = 2, 1024 // page
     pool = 5 * blocks + 9
     rng = torch.Generator().manual_seed(90661)
     q = (torch.randn(5, h, sq, d, generator=rng) * 0.3).to(dtype).cuda()
@@ -35,7 +47,7 @@ def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page):
     kt = torch.stack([torch.randperm(pool, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
     vt = torch.stack([torch.randperm(pool, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
     # Ragged Q over partial pages, an empty sequence, a one-key sequence and a long cache that crosses split spans.
-    qlens, klens = [33, 9, 0, 1, 16], [1024, 1, 0, 65, 1000]
+    qlens, klens = [min(n, sq) for n in (33, 9, 0, 1, 16)], [1024, 1, 0, 65, 1000]
     sink = torch.linspace(-0.5, 0.5, h, device="cuda")
     inputs = dict(q=q, k=k, v=v, kt=kt, vt=vt, sink=sink)
     before = snapshot(inputs)
@@ -81,6 +93,7 @@ def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page):
             api.compile()
             assert api._k_mod.__file__.endswith("sm90/f16_three_wg/kernel.py")
             assert api._k_mod.PARAMS.page_size == page and api._k_mod.PARAMS.thd_varlen and api._k_mod.PARAMS.split_kv == split_kv
+            assert api._k_mod.PARAMS.pack_whole == (packed and 64 % (h // kh) != 0)
             plans[b] = api
         api = plans[b]
         ws = torch.empty(max(1, api.scratch_workspace_bytes()), dtype=torch.uint8, device="cuda")
@@ -127,5 +140,5 @@ def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page):
     q[1].copy_(neighbour)
     before = snapshot(inputs)
     actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
-    tag = f"-split{split_kv}" if split_kv > 1 else ""
+    tag = (f"-split{split_kv}" if split_kv > 1 else "") + (f"-h{h}" if h != 8 else "")
     assert_golden(f"sdpa-sm90-half-d{d}-thd-paged-{dtype_name}-pack{int(packed)}-page{page}{tag}", inputs, actual)

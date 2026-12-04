@@ -1329,6 +1329,12 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
         # The single-Q body packs the whole group on its D128 flavor (dead tail rows) but for windowed launches below one
         # wave; D64 keeps the divisor rule.
         return not (64 < max(facts.d_qk, facts.d_v) <= 128 and _single_q_packs_whole(facts))
+    if capabilities.sm_lo == 90 and capabilities.implementation in ("", _sm90_three_wg_owner.NAME):
+        # The three-WG body (and the SM90 policy row, which packs only through it) packs a whole non-dividing group on
+        # decode / MTP graphs, gcd(G, 64) above.
+        from .config_sm90 import packs_whole_group
+
+        return not (facts.h_kv > 0 and facts.h_q % facts.h_kv == 0 and packs_whole_group(facts.h_q // facts.h_kv, facts.s_q))
     if capabilities.implementation:
         return capabilities.pack_gqa_requires_divisible
     if capabilities.sm_lo != 107:
