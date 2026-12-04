@@ -347,6 +347,8 @@ class Capabilities:
     score_sum_exp: bool = False
     # Device ccs where the row serves a runtime attn_scale (a pass-by-value FP32 scalar read at every execute).
     dynamic_scale: frozenset = frozenset()
+    # A THD graph with a runtime attn_scale: a row that serves the scale may still decline it over THD.
+    dynamic_scale_thd: bool = True
     unfuse_fma: bool = False
     seq_q_trim: bool = False
     right_band_widening: bool = False
@@ -639,6 +641,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         (facts.has_score_max, capabilities.score_max, "score_max"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp"),
         (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
+        (facts.dynamic_scale and facts.thd, capabilities.dynamic_scale_thd, "tensor attn_scale over THD"),
         (facts.scale == 0.0, capabilities.zero_scale, "attn_scale = 0"),
         (facts.has_unfuse_fma, capabilities.unfuse_fma, "unfuse_fma"),
         (facts.seq_q_trim, capabilities.seq_q_trim, "seq_len_q without padding mask"),
@@ -1473,7 +1476,12 @@ def _sm100_spec() -> EngineSpec:
 def _sm100_d512_role_split_spec() -> EngineSpec:
     # The runtime attn_scale: the backend has no plan for these graphs on cc 10.0 / 10.3.
     return explicit_engine(
-        _sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT), dynamic_scale=frozenset({(10, 0), (10, 3)})
+        _sm100_spec(),
+        _sm100_d512_half.ROLE_SPLIT,
+        partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT),
+        dynamic_scale=frozenset({(10, 0), (10, 3)}),
+        # THD declines until the bucketed max_total_seq_len and packed K/V bindings land: TE falls back to the backend.
+        dynamic_scale_thd=False,
     )
 
 

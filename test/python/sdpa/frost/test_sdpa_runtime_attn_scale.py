@@ -27,6 +27,10 @@ CASES = (
 )
 
 
+# Rows that decline a runtime scale over THD (this file's graphs are THD) until their THD bindings land.
+_DECLINES_THD = {("bwd", "sdpa_bwd_sm100_d512_role_split")}
+
+
 def _scales(d):
     base = d**-0.5
     return (base, 2 * base, -base, 0.0)
@@ -160,6 +164,20 @@ def _check(got, ref, case):
         assert torch.isfinite(value).all() and err <= bound, f"{case} {name}: max error {err:.3e} > {bound:.3e}"
 
 
+def _assert_declined(case, engine):
+    """The public graph entry offers no plan of ``engine`` for this graph: it raises, or the offered plans exclude it."""
+    stats = (torch.empty_like(case.q), torch.empty(case.T, HQ, 1, dtype=torch.float32, device="cuda"))
+    g, _, _, _ = case.graph(None, stats)
+    g.validate()
+    g.build_operation_graph()
+    try:
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    except cudnn.cudnnGraphNotSupportedError:
+        return
+    names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
+    assert not any(engine in name for name in names), f"{engine} must decline a THD runtime attn_scale; offered {names}"
+
+
 @requires_dsl
 @pytest.mark.L0
 @pytest.mark.parametrize("direction, engine, sms, d", CASES, ids=[c[1] for c in CASES])
@@ -167,6 +185,9 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
     if _SM not in sms:
         pytest.skip(f"{engine}: the runtime scale is admitted on sm_{sms}; have sm_{_SM}")
     case = _Thd(d, direction == "bwd")
+    if (direction, engine) in _DECLINES_THD:
+        _assert_declined(case, engine)
+        return
     # A backward reads the forward's O and Stats: refilled from the reference at every scale below.
     stats = (torch.empty_like(case.q), torch.empty(case.T, HQ, 1, dtype=torch.float32, device="cuda")) if direction == "bwd" else None
     g, pack, out, scale_t = case.graph(None, stats)
