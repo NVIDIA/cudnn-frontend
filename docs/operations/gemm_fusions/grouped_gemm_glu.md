@@ -761,7 +761,7 @@ Providing both or neither raises `ValueError`.
   - `TILE_N = 256`; dense block-scaled weights on SM100 also accept `TILE_N = 128`
 - `cluster_shape_mn`: Thread Block cluster shape. Default: `(2, 1)` when `TILE_M=256`, `(1, 1)` otherwise
 - `sf_vec_size`: Scale factor vector size. `{16, 32}`. Default: `16`
-- `vector_f32`: Enable packed f32 operations. Default: `False`
+- `vector_f32`: Enable packed f32x2 operations in the epilogue. Default: `None`, which selects `True` on the block-scaled backend and `False` on BF16
 - `m_aligned`: Must be `256` (FIX_PAD_SIZE). Default: `256`
 - `discrete_col_sfd`: Generate discrete col-major scale factors. Default: `False`
 - `act_func`: Activation function. `"swiglu"` (default), `"geglu"`, or block-scaled `"situglu"`
@@ -926,3 +926,27 @@ internal counter-initialization launch, allowing existing caller preparation
 work to write the zero. A standalone `counter.zero_()` still adds a launch.
 Detect support with
 `grouped_gemm_glu_wrapper_sm100.supports_external_scheduler_counter`.
+
+### Streaming input (SM100)
+
+The block-scaled wrapper can run as the consumer of a concurrent producer, for example an expert-parallel dispatch that
+writes A and SFA while the GEMM already runs. Keywords, appended at the end of the signature (defaults leave the call
+and its compiled kernel unchanged):
+
+- `streaming_signal_capacity=None`: the producer releases A and SFA one 256-row M tile at a time through `signal[]` in
+  `streaming_signal_workspace`.
+- `streaming_signal_workspace=None`: the caller-owned contiguous CUDA uint8 workspace, 128-byte aligned, of at least
+  `streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)["total_bytes"]` bytes
+  (`cudnn.gemm.cutedsl.grouped.moe_kernel_helpers`). Reset it before every call with
+  `reset_streaming_signal_workspace(workspace, streaming_signal_capacity=, num_experts=)`; the wrapper never allocates or
+  resets it, and a missing, wrong or unexpected workspace raises `ValueError`.
+- `device_layout=False`: the producer also writes the expert layout; `padded_offsets` is the view `layout[1:]`.
+- `use_pdl=False`: launch the GEMM as the programmatic dependent of the kernel before it on the stream. No amax is
+  allocated, so nothing is enqueued between that kernel and the GEMM.
+- `launch_pdl_dependents_at_entry=False`: let the GEMM's own dependent launch at its entry.
+- `compact_sfa_sf_warp=False`: take `sfa_tensor` as compact E8M0 rows `[M, K / 32]` (MXFP8, `K % 512 == 0`).
+
+They need dense weights and `use_dynamic_sched=True`, join the compile-cache and memo keys, and raise
+`NotImplementedError` on the BF16 backend, on Rubin (SM107) and with JAX arrays. The signal semantics, memory ordering
+and liveness rules are in the [streaming signal contract](../moe/streaming_signal_contract.md) (sections 1, 2, 4a and
+4c). Tests: `test/python/gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal.py`.
