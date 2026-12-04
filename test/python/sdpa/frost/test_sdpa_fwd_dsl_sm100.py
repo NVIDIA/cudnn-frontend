@@ -522,7 +522,7 @@ def test_dsl_sm100_zero_attn_scale():
     assert api.check_support()
     api.compile()
     if not api.runtime_scale_sign:
-        # Rubin loads its own body, which takes a static attn_scale only: an execute-time zero is a ValueError.
+        # Rubin loads its own body, whose attn_scale sign is fixed at compile time: an execute-time zero is a ValueError.
         assert torch.cuda.get_device_capability() == (10, 7)
         with pytest.raises(ValueError, match="#1435"):
             api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
