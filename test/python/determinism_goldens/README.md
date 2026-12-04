@@ -4,6 +4,55 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### Flex Attention partitioned max logits (2026-12-03)
+
+The public `flex_attn_func` suite uses deterministic backward on FP16 and BF16
+BSHD inputs with `Sq=133`, `Sk=259`, two heads, and head dimension 64.
+Each sample has one Q cut and either one or two K cuts. Four cases per GPU
+compare raw bytes for O, FP32 LSE and maxima, dQ, dK, and dV across eight
+replays under concurrent GPU work. Batch checks isolate and reorder samples,
+then duplicate the two samples into a batch of 128. The statistic combines by
+elementwise maximum across subbatches. Independent FP64 masked attention
+covers all six outputs before recording or checking golden hashes.
+
+The runtime was PyTorch `2.15.0a0+fd23299d96.nv26.11`, CUDA 13.5, cuDNN
+9.28.0, and CuTe DSL 4.8.1 on H100 80GB, B200, and B300 SXM6. Four new
+records per device cover single and multiple K cuts for each dtype. The
+final runs checked the recorded hashes on each GPU.
+
+| GPU | Initial suite passed | Expanded suite passed | Skipped in each run | Strict golden cases passed in each run |
+| --- | ---: | ---: | ---: | ---: |
+| H100 (SM90) | 30 | 32 | 20 | 4 |
+| B200 (SM100) | 46 | 48 | 4 | 4 |
+| B300 (SM103) | 46 | 48 | 4 | 4 |
+
+The expanded suite adds two variable-length PackGQA cases that compare against
+FP64 with repeated K cuts and Q cuts inside a warp. The optimized Blackwell
+forward passed on B200 and B300 with the original golden hashes. The H100 run
+exercised the existing Hopper forward with the same expanded suite.
+
+Hopper skips the Blackwell-specific kernel variants. The Blackwell runs skip
+HD256 with PackGQA. The L1 cases also check variable-length THD,
+nonconsecutive sparse K tiles, empty intervals and updated cuts during CUDA
+Graph replay. Reproduce from `test/python` with the matching runtime.
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n 0 -o addopts= -q --disable-warnings \
+  flex_attention/cutedsl/test_flex_attention_max_logit.py \
+  flex_attention/cutedsl/test_flex_attention_splits_determinism.py
+```
+
+#### Single K cut inside a score tile
+
+B200 and B300 SXM6 each passed 50 cases, including all four existing
+FP16/BF16 forward and backward goldens. Each GPU skipped the four HD256
+PackGQA cases. Both runs used the runtime and command above. Two new BF16
+cases check a full tile and a partially masked tile against FP64.
+Increasing and decreasing scores expose
+the exact boundary column for eleven K cuts in the second 128-column tile,
+including the columns on either side of each internal 32-column boundary.
+
 ### SM107 packed D192/V128 forward
 
 The dedicated D192 two-CTA body matches both existing O and Stats fixtures.

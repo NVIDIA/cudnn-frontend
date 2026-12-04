@@ -9,7 +9,7 @@ from cudnn.flex_attention.autograd import FlexAttnFunc
 from cudnn.flex_attention.execution import FlexAttentionBwd, FlexAttentionFwd
 from cudnn.flex_attention.plan.builder import create_mask_plan
 from cudnn.flex_attention.plan.mask_plan import MaskPlan
-from cudnn.flex_attention.plan.validation import validate_call_options
+from cudnn.flex_attention.plan.validation import TensorSplits, normalize_max_logit_splits, validate_call_options
 
 
 def _validate_plan(mask_plan: MaskPlan) -> None:
@@ -27,6 +27,7 @@ def flex_attn_func(
     deterministic: bool = False,
     return_lse: bool = False,
     return_max_logit: bool = False,
+    max_logit_splits: TensorSplits | None = None,
 ):
     """Run fixed-length BSHD or variable-length THD interval-mask attention.
 
@@ -43,9 +44,16 @@ def flex_attn_func(
         softmax_scale: Score scale, or ``None`` for ``1 / sqrt(Dqk)``.
         deterministic: Select the deterministic backward path when supported.
         return_lse: Return FP32 log-sum-exp alongside the output.
-        return_max_logit: Append the non-differentiable FP32 ``[Hq]`` maximum
-            scaled logit over all batches and visible query/key positions.
-            Requires non-negative softmax_scale; fully masked heads return -inf.
+        return_max_logit: Append the non-differentiable FP32 maximum scaled logit per
+            query head over all samples and visible query/key positions. Its shape
+            is ``[Hq]`` by default. Requires non-negative softmax_scale. Fully
+            masked heads return -inf.
+        max_logit_splits: Optional (Q, K) cut points in sample-local token coordinates.
+            Each axis is None or a contiguous int32 tensor on the Q device
+            shaped [P] (shared) or [B, P] (per sample). Cuts must be
+            nonnegative and nondecreasing. A cut belongs to the next segment.
+            With return_max_logit, returns FP32 maxima shaped [Pq+1, Pk+1, Hq].
+            An empty or fully masked region returns -inf.
 
     Returns:
         ``out`` or ``(out, lse)`` when ``return_lse=True``. Fixed output/LSE
@@ -63,6 +71,7 @@ def flex_attn_func(
         return_max_logit=return_max_logit,
     )
     mask_plan._validate_runtime(q, k, v)
+    splits = normalize_max_logit_splits(max_logit_splits, batch_size=mask_plan.metadata.batch_size, device=q.device, enabled=return_max_logit)
     result = FlexAttnFunc.apply(
         q,
         k,
@@ -72,6 +81,7 @@ def flex_attn_func(
         deterministic,
         return_lse,
         return_max_logit,
+        splits,
     )
     if return_lse and return_max_logit:
         return result

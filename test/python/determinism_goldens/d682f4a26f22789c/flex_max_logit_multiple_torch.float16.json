@@ -1,0 +1,144 @@
+{
+  "inputs": {
+    "dlse": {
+      "dtype": "torch.float32",
+      "sha256": "7a77e09ec31c124a303cc4e2ff2fba7a6e09a28dc020fe6eca27a771b4e4cc24",
+      "shape": [
+        2,
+        2,
+        133
+      ]
+    },
+    "dout": {
+      "dtype": "torch.float16",
+      "sha256": "61b70e0dddafbe5e2b10a71afa0b4476778dfc802b306ad78afe574e86ded399",
+      "shape": [
+        2,
+        133,
+        2,
+        64
+      ]
+    },
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "a60ffefda1de765547535d909ef58bad68e0773ad8887de6a791ac57d58a98f6",
+      "shape": [
+        2,
+        259,
+        2,
+        64
+      ]
+    },
+    "kcuts": {
+      "dtype": "torch.int32",
+      "sha256": "69731d381438d80902cfb7fcc09ffeab0859655f6cf45fa376326434654768d1",
+      "shape": [
+        2,
+        2
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "4bf974fe8aecc446b872d8b21b560416ac8315a83a19330806fdfba2215e94b3",
+      "shape": [
+        2,
+        133,
+        2,
+        64
+      ]
+    },
+    "qcut": {
+      "dtype": "torch.int32",
+      "sha256": "c4cb21ff826b3b2f17a10f27e3f368f016faddf4329f6286e310bc96d9295335",
+      "shape": [
+        2,
+        1
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "114fac554d9ea6b52cdb5bae2dd47e358bebf10b3b7b8b484bf6672f1d06b45a",
+      "shape": [
+        2,
+        259,
+        2,
+        64
+      ]
+    }
+  },
+  "outputs": {
+    "dk": {
+      "dtype": "torch.float16",
+      "sha256": "1a4f2d2bb4d3a7fd846b286225fe9e35c997f0b8d17fc503185e64d33b3dcb84",
+      "shape": [
+        2,
+        259,
+        2,
+        64
+      ]
+    },
+    "dq": {
+      "dtype": "torch.float16",
+      "sha256": "0234ba930807497621e85c9b5a38e9c923737f8f694b629aac1906918ff9d7e8",
+      "shape": [
+        2,
+        133,
+        2,
+        64
+      ]
+    },
+    "dv": {
+      "dtype": "torch.float16",
+      "sha256": "410fe38277ba1fe430fa94bab3498fc05e15d68d6622ccf943b240dbd24521d5",
+      "shape": [
+        2,
+        259,
+        2,
+        64
+      ]
+    },
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "18dc3d73a0c06ecf2bc1dd10968832ab0067e6e6c807a6c988170e75a9af89b3",
+      "shape": [
+        2,
+        2,
+        133
+      ]
+    },
+    "maxima": {
+      "dtype": "torch.float32",
+      "sha256": "7f73dd7a9d67f0ba958083b87bcebd25805177d9b8b87f71e24b865686a6892b",
+      "shape": [
+        2,
+        3,
+        2
+      ]
+    },
+    "out": {
+      "dtype": "torch.float16",
+      "sha256": "4724c2e2227a1151f64ceb1d91ab80f77390767051bc1870518bb59c80d2cc2b",
+      "shape": [
+        2,
+        133,
+        2,
+        64
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.5",
+    "cuda_driver": 13050,
+    "cudnn": 92800,
+    "cutlass": "4.8.1",
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "sm": [
+      9,
+      0
+    ],
+    "sm_count": 132,
+    "torch": "2.15.0a0+fd23299d96.nv26.11",
+    "tvm_ffi": "0.1.15.post2"
+  },
+  "schema": 1
+}

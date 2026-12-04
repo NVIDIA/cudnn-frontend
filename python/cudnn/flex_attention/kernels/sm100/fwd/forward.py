@@ -28,6 +28,7 @@ import cuda.bindings.driver as cuda
 
 import cudnn.flex_attention.kernels.common.pipeline as pipeline_custom
 from cudnn.flex_attention.kernels.common import device_utils as utils
+from cudnn.flex_attention.kernels.common.max_logit import finish_row_regions, init_row_regions, update_row_regions
 from cudnn.flex_attention.plan.kernels.packed_mask import (
     create_mask_payload_pipeline,
     softmax_arbitrary_forward_sm100,
@@ -232,6 +233,7 @@ class _FlexAttentionForwardSm100Base:
         mCuSeqlensQ: Optional[cute.Tensor] = None,
         mCuSeqlensK: Optional[cute.Tensor] = None,
         blocksparse_tensors: BlockSparseTensors = None,
+        regions=None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -503,6 +505,7 @@ class _FlexAttentionForwardSm100Base:
             mO,
             mLSE,
             mMaxLogit,
+            regions,
             tma_atom_Q,
             tma_atom_K,
             tma_atom_V,
@@ -537,6 +540,7 @@ class _FlexAttentionForwardSm100Base:
         mO: cute.Tensor,
         mLSE: Optional[cute.Tensor],
         mMaxLogit: Optional[cute.Tensor],
+        regions,
         tma_atom_Q: Optional[cute.CopyAtom],
         tma_atom_K: Optional[cute.CopyAtom],
         tma_atom_V: Optional[cute.CopyAtom],
@@ -921,6 +925,8 @@ class _FlexAttentionForwardSm100Base:
                 sScale=sScale,
                 mLSE=mLSE,
                 mMaxLogit=mMaxLogit,
+                regions=regions,
+                softmax_scale=softmax_scale,
                 pipeline_s_p_o=pipeline_s_p_o,
                 pipeline_p_lastsplit=pipeline_p_lastsplit,
                 pipeline_sm_stats=pipeline_sm_stats,
@@ -1131,6 +1137,8 @@ class _FlexAttentionForwardSm100Base:
         sScale: cute.Tensor,
         mLSE: Optional[cute.Tensor],
         mMaxLogit: Optional[cute.Tensor],
+        regions,
+        softmax_scale: Float32,
         pipeline_s_p_o: pipeline.PipelineAsync,
         pipeline_p_lastsplit: pipeline.PipelineAsync,
         pipeline_sm_stats: pipeline.PipelineAsync,
@@ -1194,7 +1202,7 @@ class _FlexAttentionForwardSm100Base:
             max_offset = 0
             softmax_scale_log2_eff = softmax_scale_log2
             # Track the true maximum instead of retaining an older normalization reference.
-            rescale_threshold = 0.0 if const_expr(mMaxLogit is not None) else 8.0
+            rescale_threshold = 0.0 if const_expr(mMaxLogit is not None or regions is not None) else 8.0
             softmax = SoftmaxSm100.create(
                 softmax_scale_log2_eff,
                 rescale_threshold=rescale_threshold,
@@ -1202,9 +1210,17 @@ class _FlexAttentionForwardSm100Base:
             )
             softmax.reset()
 
+            region_state = None
+            if const_expr(regions is not None):
+                q_stage = 0 if const_expr(self.n_direction_qstage1) else stage
+                row = ((m_block * self.q_stage + q_stage) * self.cta_group_size + thr_mma_qk.thr_idx) * self.m_block_size + tidx
+                ratio = self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
+                region_state = init_row_regions(regions, self.register_bins, batch_idx, row // ratio, head_idx * ratio + row % ratio, seqlen.seqlen_q, ratio)
             softmax_step = partial(
                 self.softmax_step,
                 softmax=softmax,
+                region_state=region_state,
+                softmax_scale=softmax_scale,
                 thr_mma_qk=thr_mma_qk,
                 pipeline_s_p_o=pipeline_s_p_o,
                 pipeline_p_lastsplit=pipeline_p_lastsplit,
@@ -1245,6 +1261,7 @@ class _FlexAttentionForwardSm100Base:
                         self.cta_tiler[0] * self.cta_group_size,
                         self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
                         SM100_FWD_MASK_PAYLOAD_WORDS,
+                        need_indices=const_expr(regions is not None),
                         pipeline_mask=(pipeline_mask_s0 if const_expr(stage == 0) else pipeline_mask_s1),
                         mask_consumer_state=mask_consumer_state,
                         sMask=sMask[None, None, stage],
@@ -1270,6 +1287,7 @@ class _FlexAttentionForwardSm100Base:
                         self.cta_tiler[0] * self.cta_group_size,
                         self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
                         SM100_FWD_MASK_PAYLOAD_WORDS,
+                        need_indices=const_expr(regions is not None),
                     )
             else:
                 (
@@ -1292,7 +1310,10 @@ class _FlexAttentionForwardSm100Base:
                     self.cta_tiler[0] * self.cta_group_size,
                     self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
                     SM100_FWD_MASK_PAYLOAD_WORDS,
+                    need_indices=const_expr(regions is not None),
                 )
+            if const_expr(region_state is not None):
+                finish_row_regions(region_state, softmax_scale)
             if not empty_tile:
                 sScale[tidx + stage * self.m_block_size] = softmax.row_sum[0]
                 if const_expr(mLSE is not None or mMaxLogit is not None or self.n_direction_qstage1):
@@ -1324,6 +1345,9 @@ class _FlexAttentionForwardSm100Base:
         tStP_r2t: cute.Tensor,
         sScale: cute.Tensor,
         stage: int | Int32,
+        region_state,
+        softmax_scale,
+        n_block=None,
         mask_fn: Optional[Callable] = None,
         is_first: bool = False,
     ) -> Tuple[cute.Int32, cute.Int32]:
@@ -1355,7 +1379,8 @@ class _FlexAttentionForwardSm100Base:
         # Wait for Si
         pipeline_s_p_o.consumer_wait_w_index_phase(stage, mma_si_consumer_phase)
         tSrS_t2r = cute.make_rmem_tensor(thr_tmem_load.partition_D(tScS).shape, self.qk_acc_dtype)
-        hw_row_max = Float32(-Float32.inf)
+        tSrS_red = None
+        tile_max = Float32(-Float32.inf)
         if const_expr(self.use_ldred_rowmax and mask_fn is None):
             # ld.red returns each x32 tile's max in an extra register.
             tSrS_red = cute.make_rmem_tensor(((1, 1), *tSrS_t2r.shape[1:]), self.qk_acc_dtype)
@@ -1365,14 +1390,17 @@ class _FlexAttentionForwardSm100Base:
                 (tSrS_t2r, tSrS_red),
             )
             for i in cutlass.range_constexpr(cute.size(tSrS_red.shape)):
-                hw_row_max = cute.arch.fmax(hw_row_max, tSrS_red[i])
+                tile_max = cute.arch.fmax(tile_max, tSrS_red[i])
         else:
             cute.copy(thr_tmem_load, tStS_t2r, tSrS_t2r)
         if const_expr(mask_fn is not None):
             mask_fn(tSrS_t2r)
         # Masked iterations reduce over post-mask values in software.
         if const_expr(self.use_ldred_rowmax and mask_fn is None):
-            row_max, acc_scale = softmax.update_row_max_precomputed(hw_row_max, is_first)
+            row_max, acc_scale = softmax.update_row_max_precomputed(tile_max, is_first)
+        elif const_expr(region_state is not None):
+            tile_max = softmax._compute_row_max(tSrS_t2r.load())
+            row_max, acc_scale = softmax.update_row_max(tSrS_t2r.load(), is_first, tile_max=tile_max)
         else:
             row_max, acc_scale = softmax.update_row_max(tSrS_t2r.load(), is_first)
 
@@ -1382,6 +1410,9 @@ class _FlexAttentionForwardSm100Base:
         # Notify correction wg that row_max is ready
         sm_stats_barrier.arrive_w_index(index=stage * 4 + warp_idx)
 
+        if const_expr(region_state is not None):
+            k_start = n_block * self.n_block_size
+            update_row_regions(region_state, tSrS_t2r, thr_tmem_load.partition_D(tScS), k_start, self.n_block_size, k_start, tile_max, softmax_scale, tSrS_red)
         softmax.scale_subtract_rowmax(tSrS_t2r, row_max)
         tSrP_r2t_f32 = cute.make_rmem_tensor(thr_tmem_store.partition_S(cute.make_identity_tensor(tScP_shape)).shape, Float32)
         tSrP_r2t = cute.make_tensor(cute.recast_ptr(tSrP_r2t_f32.iterator, dtype=self.q_dtype), tSrS_t2r.layout)

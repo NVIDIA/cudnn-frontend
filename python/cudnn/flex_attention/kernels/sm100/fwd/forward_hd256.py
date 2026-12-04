@@ -17,7 +17,14 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 from cutlass.utils import ClcDynamicPersistentTileScheduler
 from cudnn._cutlass_compat import LayoutEnum, OperandMajorMode, SmemAllocator, TmemAllocator
-from cudnn.flex_attention.kernels.common.max_logit import init_max_logit, store_max_logit, update_max_logit
+from cudnn.flex_attention.kernels.common.max_logit import (
+    finish_row_regions,
+    init_max_logit,
+    init_row_regions,
+    store_max_logit,
+    update_max_logit,
+    update_row_regions,
+)
 from cudnn.flex_attention._compat import copy_utils
 
 import cuda.bindings.driver as cuda
@@ -212,6 +219,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         mCuSeqlensQ: Optional[cute.Tensor] = None,
         mCuSeqlensK: Optional[cute.Tensor] = None,
         blocksparse_tensors: BlockSparseTensors = None,
+        regions=None,
         stream: cuda.CUstream = None,
     ):
         assert blocksparse_tensors is not None, "SM100 hd256 arbitrary forward requires a compact Q2K plan"
@@ -532,6 +540,7 @@ class BlackwellFusedMultiHeadAttentionForward:
             sequence_desc_qk,
             lse,
             max_logit_tensor,
+            regions,
             scale_softmax_log2,
             scale_softmax,
             scale_output,
@@ -569,6 +578,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         mSequenceDescK: Optional[cute.Tensor],
         mLSE: Optional[cute.Tensor],
         mMaxLogit: Optional[cute.Tensor],
+        regions,
         scale_softmax_log2: Float32,
         scale_softmax: Float32,
         scale_output: Float32,
@@ -1166,6 +1176,10 @@ class BlackwellFusedMultiHeadAttentionForward:
                     if cutlass.const_expr(mSequenceDescK is not None):
                         cuseqlen_k = mSequenceDescK[batch_coord, Int32(1)]
 
+                    region_state = None
+                    if cutlass.const_expr(regions is not None):
+                        q_idx = curr_block_coord[0] * self.cta_tiler[0] + cute.arch.thread_idx()[0] % (self.threads_per_warp * len(self.softmax_warp_ids))
+                        region_state = init_row_regions(regions, self.register_bins, batch_coord, q_idx, curr_block_coord[2][0], seqlen_q)
                     row_max = -Float32.inf
                     row_max_prev = -Float32.inf
                     row_sum = 0.0
@@ -1209,6 +1223,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                                 row_sum,
                                 scale_softmax_log2,
                             ),
+                            (region_state, col_block * self.qk_mma_tiler[1], scale_softmax),
                             (tStS, tScS_iter),
                             (mma_s_consumer, p_mma_producer, s_corr_producer),
                         )
@@ -1239,6 +1254,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                                     row_sum,
                                     scale_softmax_log2,
                                 ),
+                                (region_state, col_block * self.qk_mma_tiler[1], scale_softmax),
                                 (tStS, tScS_iter),
                                 (mma_s_consumer, p_mma_producer, s_corr_producer),
                             )
@@ -1260,10 +1276,13 @@ class BlackwellFusedMultiHeadAttentionForward:
                                     row_sum,
                                     scale_softmax_log2,
                                 ),
+                                (region_state, col_block * self.qk_mma_tiler[1], scale_softmax),
                                 (tStS, tScS_iter),
                                 (mma_s_consumer, p_mma_producer, s_corr_producer),
                             )
                             row_max_prev = row_max
+                    if cutlass.const_expr(region_state is not None):
+                        finish_row_regions(region_state, scale_softmax)
                     sum_producer = self.store_sum_max(
                         row_max,
                         mLSE,
@@ -1414,6 +1433,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         self,
         mask_args: Tuple,
         value_args: Tuple,
+        region_args: Tuple,
         tensor_args: Tuple,
         pipeline_args: Tuple,
     ) -> Tuple[Float32, Float32, pipeline.PipelineConsumer, pipeline.PipelineProducer]:
@@ -1474,8 +1494,14 @@ class BlackwellFusedMultiHeadAttentionForward:
                     r_bitmask,
                     self.mask_payload_valid_words,
                 )
+        region_state, k_start, scale = region_args
         old_row_max = row_max
-        row_max = tTMEM_LOADrS.load().reduce(cute.ReductionOp.MAX, row_max, 0)
+        if cutlass.const_expr(region_state is not None and not empty_dummy):
+            tile_max = tTMEM_LOADrS.load().reduce(cute.ReductionOp.MAX, -Float32.inf, 0)
+            row_max = cute.arch.fmax(row_max, tile_max)
+            update_row_regions(region_state, tTMEM_LOADrS, tTMEM_LOADcS, k_start, self.qk_mma_tiler[1], Int32(0), tile_max, scale)
+        else:
+            row_max = tTMEM_LOADrS.load().reduce(cute.ReductionOp.MAX, row_max, 0)
         row_max_safe = row_max
         if row_max == -cutlass.Float32.inf:
             row_max_safe = 0.0

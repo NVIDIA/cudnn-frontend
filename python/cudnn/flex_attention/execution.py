@@ -23,7 +23,7 @@ from cudnn.flex_attention.dispatch import (
     _prepare_flex_attn_fwd,
 )
 from cudnn.flex_attention.plan.mask_plan import MaskPlan, validate_arbitrary_attention_plan
-from cudnn.flex_attention.plan.validation import validate_call_options
+from cudnn.flex_attention.plan.validation import TensorSplits, max_logit_shape, normalize_max_logit_splits, validate_call_options
 from cudnn.flex_attention.runtime.dsl_utils import _is_aligned_layout
 
 _CACHE_CAPACITY = 64
@@ -219,6 +219,7 @@ class FlexAttentionFwd(APIBase):
         *,
         sm90_use_smem_mask_pipeline: bool = True,
         sample_max_logit: Optional[torch.Tensor] = None,
+        sample_max_logit_splits: TensorSplits | None = None,
     ) -> None:
         super().__init__()
         _validate_plan(sample_mask_plan)
@@ -234,6 +235,10 @@ class FlexAttentionFwd(APIBase):
         self._sample_v = sample_v
         self._sample_o = sample_o
         self._sample_lse = sample_lse
+        self._sample_splits = normalize_max_logit_splits(
+            sample_max_logit_splits, batch_size=sample_mask_plan.metadata.batch_size, device=sample_q.device, enabled=sample_max_logit is not None
+        )
+        self._split_signature = None if self._sample_splits is None else tuple(_tensor_signature(t) for t in self._sample_splits)
         self._sample_max_logit = sample_max_logit
         self._sample_mask_plan = sample_mask_plan
         self._sm90_use_smem_mask_pipeline = sm90_use_smem_mask_pipeline
@@ -268,13 +273,14 @@ class FlexAttentionFwd(APIBase):
         _validate_runtime_tensor(self._sample_max_logit, self.max_logit_desc, "max_logit", align_bytes=4)
         dispatch = self._prepare(self._sample_q, self._sample_k, self._sample_v, self._sample_mask_plan)
         if self._sample_max_logit is not None:
+            expected = max_logit_shape(self._sample_splits, dispatch.num_q_heads)
             if (
-                tuple(self._sample_max_logit.shape) != (dispatch.num_q_heads,)
+                tuple(self._sample_max_logit.shape) != expected
                 or self._sample_max_logit.dtype != torch.float32
                 or not self._sample_max_logit.is_contiguous()
                 or self._sample_max_logit.device != self._sample_q.device
             ):
-                raise ValueError(f"max_logit must be contiguous, have shape ({dispatch.num_q_heads},), dtype torch.float32, and be on {self._sample_q.device}")
+                raise ValueError(f"max_logit must be contiguous, have shape {expected}, dtype torch.float32, and be on {self._sample_q.device}")
         if dispatch.total_q == 0 or dispatch.total_k == 0:
             raise ValueError("FlexAttentionFwd APIBase requires non-empty sample tensors")
         if tuple(self._sample_o.shape) != dispatch.output_shape or self._sample_o.dtype != self._sample_q.dtype:
@@ -305,8 +311,10 @@ class FlexAttentionFwd(APIBase):
             cu_k,
             scheduler,
             max_logit=self._sample_max_logit,
+            splits=self._sample_splits,
         )
         self._sample_q = self._sample_k = self._sample_v = None
+        self._sample_splits = None
         self._sample_o = self._sample_lse = self._sample_max_logit = self._sample_mask_plan = None
 
     def execute(
@@ -322,6 +330,7 @@ class FlexAttentionFwd(APIBase):
         softmax_scale: Optional[float] = None,
         current_stream: Optional[cuda.CUstream | torch.cuda.Stream] = None,
         max_logit_tensor: Optional[torch.Tensor] = None,
+        max_logit_splits: TensorSplits | None = None,
     ) -> None:
         if self._compiled_kernel is None:
             raise RuntimeError("FlexAttentionFwd kernel is not compiled")
@@ -331,6 +340,11 @@ class FlexAttentionFwd(APIBase):
         _validate_runtime_tensor(lse_tensor, self.lse_desc, "lse", align_bytes=4)
         _validate_runtime_tensor(max_logit_tensor, self.max_logit_desc, "max_logit", align_bytes=4)
         mask_plan._validate_runtime(q_tensor, k_tensor, v_tensor)
+        splits = normalize_max_logit_splits(
+            max_logit_splits, batch_size=mask_plan.metadata.batch_size, device=q_tensor.device, enabled=max_logit_tensor is not None
+        )
+        if (None if splits is None else tuple(_tensor_signature(t) for t in splits)) != self._split_signature:
+            raise ValueError("max_logit_splits must match the compiled descriptors")
         dispatch = self._prepare(q_tensor, k_tensor, v_tensor, mask_plan)
         if dispatch.compile_key != self._dispatch_compile_key:
             raise ValueError("runtime tensors or MaskPlan do not match the compiled Flex Attention forward configuration")
@@ -353,9 +367,10 @@ class FlexAttentionFwd(APIBase):
                 cu_k,
                 scheduler,
                 max_logit=max_logit_tensor,
+                splits=splits,
             )
         _record_streams(
-            (q_tensor, k_tensor, v_tensor, o_tensor, lse_tensor, max_logit_tensor, workspace, *_plan_tensors(mask_plan)),
+            (q_tensor, k_tensor, v_tensor, o_tensor, lse_tensor, max_logit_tensor, *(splits or ()), workspace, *_plan_tensors(mask_plan)),
             current_stream,
             q_tensor.device,
         )
@@ -571,6 +586,7 @@ def _flex_attention_forward(
     return_lse: bool = False,
     stream: Optional[cuda.CUstream | torch.cuda.Stream] = None,
     return_max_logit: bool = False,
+    max_logit_splits: TensorSplits | None = None,
 ) -> TupleDict:
     """Allocate outputs and execute reusable-plan Flex Attention forward."""
 
@@ -592,7 +608,9 @@ def _flex_attention_forward(
     with torch.cuda.device(q_tensor.device), _stream_context(stream, q_tensor.device):
         o_tensor = torch.empty(output_shape, dtype=q_tensor.dtype, device=q_tensor.device)
         lse_tensor = torch.empty(lse_shape, dtype=torch.float32, device=q_tensor.device) if needs_lse else None
-        max_logit_tensor = torch.empty((metadata.num_q_heads,), dtype=torch.float32, device=q_tensor.device) if return_max_logit else None
+        max_logit_tensor = (
+            torch.empty(max_logit_shape(max_logit_splits, metadata.num_q_heads), dtype=torch.float32, device=q_tensor.device) if return_max_logit else None
+        )
     if metadata.total_q == 0 or metadata.total_k == 0:
         with torch.cuda.device(q_tensor.device), _stream_context(stream, q_tensor.device):
             if max_logit_tensor is not None:
@@ -609,11 +627,14 @@ def _flex_attention_forward(
         _tensor_signature(o_tensor),
         _tensor_signature(lse_tensor),
         _tensor_signature(max_logit_tensor),
+        None if max_logit_splits is None else tuple(_tensor_signature(t) for t in max_logit_splits),
         _plan_signature(mask_plan),
     )
     api = _cache_get(_FWD_CACHE, key)
     if api is None:
-        api = FlexAttentionFwd(q_tensor, k_tensor, v_tensor, o_tensor, mask_plan, lse_tensor, sample_max_logit=max_logit_tensor)
+        api = FlexAttentionFwd(
+            q_tensor, k_tensor, v_tensor, o_tensor, mask_plan, lse_tensor, sample_max_logit=max_logit_tensor, sample_max_logit_splits=max_logit_splits
+        )
         api.check_support()
         api.compile()
         _cache_put(_FWD_CACHE, key, api)
@@ -630,6 +651,7 @@ def _flex_attention_forward(
         softmax_scale=softmax_scale,
         current_stream=stream,
         max_logit_tensor=max_logit_tensor,
+        max_logit_splits=max_logit_splits,
     )
     return TupleDict(o_tensor=o_tensor, lse_tensor=lse_tensor, max_logit_tensor=max_logit_tensor)
 

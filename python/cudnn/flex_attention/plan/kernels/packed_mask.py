@@ -627,6 +627,8 @@ def consume_arbitrary_forward(
     pipeline_mask=None,
     mask_consumer_state=None,
     sMask: Optional[cute.Tensor] = None,
+    partial_indices=None,
+    full_indices=None,
 ):
     """Consume partial/full CSR loops with K/V overlap."""
     processed_any = partial_block_cnt + full_block_cnt > Int32(0)
@@ -647,6 +649,7 @@ def consume_arbitrary_forward(
                 )
                 kv_consumer_state = process_first_half_block(
                     kv_consumer_state=kv_consumer_state,
+                    n_block=partial_indices[partial_list_idx] if const_expr(partial_indices is not None) else None,
                     mask_fn=partial(
                         apply_arbitrary_forward_mask,
                         mask_payloads=mask_payloads,
@@ -661,6 +664,7 @@ def consume_arbitrary_forward(
             else:
                 kv_consumer_state = process_first_half_block(
                     kv_consumer_state=kv_consumer_state,
+                    n_block=partial_indices[partial_list_idx] if const_expr(partial_indices is not None) else None,
                     mask_fn=partial(
                         apply_arbitrary_forward_mask,
                         mask_payloads=mask_payloads,
@@ -692,6 +696,7 @@ def consume_arbitrary_forward(
                     kv_consumer_state = mma_one_n_block(
                         kv_consumer_state,
                         mma_pv_fn=partial(mma_pv_fn, zero_init=not O_should_accumulate),
+                        n_block=partial_indices[partial_list_idx] if const_expr(partial_indices is not None) else None,
                         mask_fn=partial(
                             apply_arbitrary_forward_mask,
                             mask_payloads=mask_payloads,
@@ -706,6 +711,7 @@ def consume_arbitrary_forward(
                     kv_consumer_state = mma_one_n_block(
                         kv_consumer_state,
                         mma_pv_fn=partial(mma_pv_fn, zero_init=not O_should_accumulate),
+                        n_block=partial_indices[partial_list_idx] if const_expr(partial_indices is not None) else None,
                         mask_fn=partial(
                             apply_arbitrary_forward_mask,
                             mask_payloads=mask_payloads,
@@ -726,16 +732,18 @@ def consume_arbitrary_forward(
         else:
             kv_consumer_state = process_first_half_block(
                 kv_consumer_state=kv_consumer_state,
+                n_block=full_indices[full_block_cnt - 1] if const_expr(full_indices is not None) else None,
                 mask_fn=None,
                 mask_prefetch_fn=None,
                 is_first_block=True,
             )
             full_start = Int32(1)
 
-        for _ in cutlass.range(full_start, full_block_cnt, unroll=1):
+        for iteration in cutlass.range(full_start, full_block_cnt, unroll=1):
             kv_consumer_state = mma_one_n_block(
                 kv_consumer_state,
                 mma_pv_fn=partial(mma_pv_fn, zero_init=not O_should_accumulate),
+                n_block=full_indices[full_block_cnt - 1 - iteration] if const_expr(full_indices is not None) else None,
                 mask_fn=None,
                 mask_prefetch_fn=None,
             )
@@ -833,23 +841,30 @@ def consume_block_sparse_loads(
     pipeline_mask=None,
     mask_consumer_state=None,
     sMask: Optional[cute.Tensor] = None,
+    need_indices: cutlass.Constexpr = False,
 ):
     """Consume one arbitrary-mask plan row on the SM90 MMA warp group."""
     mask_payloads = blocksparse_tensors.mask_block_masks
     assert mask_payloads is not None
-    (
-        curr_mask_block_cnt,
-        curr_full_block_cnt,
-        mask_payload_base,
-    ) = get_curr_arbitrary_block_counts_fwd_sm90(
-        batch_idx,
-        head_idx,
-        m_block,
-        blocksparse_tensors,
-        seqlen_info,
-        tile_m,
-        qhead_per_kvhead,
-    )
+    partial_indices, full_indices = None, None
+    if const_expr(need_indices):
+        curr_mask_block_cnt, partial_indices, curr_full_block_cnt, full_indices, mask_payload_base = get_curr_arbitrary_blocksparse_tensors(
+            batch_idx, head_idx, m_block, blocksparse_tensors, seqlen_info, tile_m, qhead_per_kvhead
+        )
+    else:
+        (
+            curr_mask_block_cnt,
+            curr_full_block_cnt,
+            mask_payload_base,
+        ) = get_curr_arbitrary_block_counts_fwd_sm90(
+            batch_idx,
+            head_idx,
+            m_block,
+            blocksparse_tensors,
+            seqlen_info,
+            tile_m,
+            qhead_per_kvhead,
+        )
     payload_group_idx = _sm90_fwd_mask_payload_group_idx(
         consumer_tidx,
         qhead_per_kvhead,
@@ -869,6 +884,8 @@ def consume_block_sparse_loads(
         pipeline_mask,
         mask_consumer_state,
         sMask,
+        partial_indices,
+        full_indices,
     )
     if const_expr(pipeline_mask is not None):
         return kv_consumer_state, O_should_accumulate, processed_any, mask_consumer_state
@@ -1345,15 +1362,16 @@ def softmax_arbitrary_forward_sm100(
     sparse_tile_m: cutlass.Constexpr[int],
     qhead_per_kvhead: cutlass.Constexpr[int],
     payload_words: cutlass.Constexpr[int],
+    need_indices: cutlass.Constexpr = False,
 ):
     """Consume one compact Q2K row with a TMEM-native mask payload."""
 
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
     (
         partial_count,
-        _,
+        partial_indices,
         full_count,
-        _,
+        full_indices,
         payload_base,
     ) = get_curr_arbitrary_blocksparse_tensors(
         batch_idx,
@@ -1391,6 +1409,7 @@ def softmax_arbitrary_forward_sm100(
                 mma_si_consumer_phase,
                 si_corr_producer_phase,
                 is_first=True,
+                n_block=partial_indices[partial_ordinal] if const_expr(need_indices) else None,
                 mask_fn=partial(
                     apply_loaded_arbitrary_forward_mask,
                     r_bitmask=r_bitmask,
@@ -1412,6 +1431,7 @@ def softmax_arbitrary_forward_sm100(
                 ) = softmax_step(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
+                    n_block=partial_indices[partial_ordinal] if const_expr(need_indices) else None,
                     mask_fn=partial(
                         apply_loaded_arbitrary_forward_mask,
                         r_bitmask=r_bitmask,
@@ -1427,6 +1447,7 @@ def softmax_arbitrary_forward_sm100(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
                     is_first=True,
+                    n_block=full_indices[full_count - 1] if const_expr(need_indices) else None,
                     mask_fn=None,
                 )
             else:
@@ -1436,15 +1457,17 @@ def softmax_arbitrary_forward_sm100(
                 ) = softmax_step(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
+                    n_block=full_indices[full_count - 1] if const_expr(need_indices) else None,
                     mask_fn=None,
                 )
-            for _ in cutlass.range(1, full_count, unroll=1):
+            for offset in cutlass.range(1, full_count, unroll=1):
                 (
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
                 ) = softmax_step(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
+                    n_block=full_indices[full_count - 1 - offset] if const_expr(need_indices) else None,
                     mask_fn=None,
                 )
 
@@ -1475,15 +1498,16 @@ def softmax_arbitrary_forward_qstage1_n_direction_sm100(
     pipeline_mask=None,
     mask_consumer_state=None,
     sMask: Optional[cute.Tensor] = None,
+    need_indices: cutlass.Constexpr = False,
 ):
     """Consume one parity stream while preserving partial-then-full order."""
 
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
     (
         partial_count,
-        _,
+        partial_indices,
         full_count,
-        _,
+        full_indices,
         payload_base,
     ) = get_curr_arbitrary_blocksparse_tensors(
         batch_idx,
@@ -1523,6 +1547,7 @@ def softmax_arbitrary_forward_qstage1_n_direction_sm100(
                 mma_si_consumer_phase,
                 si_corr_producer_phase,
                 is_first=True,
+                n_block=partial_indices[partial_ordinal] if const_expr(need_indices) else None,
                 mask_fn=partial(
                     apply_loaded_arbitrary_forward_mask,
                     r_bitmask=r_bitmask,
@@ -1551,6 +1576,7 @@ def softmax_arbitrary_forward_qstage1_n_direction_sm100(
                 mma_si_consumer_phase, si_corr_producer_phase = softmax_step(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
+                    n_block=partial_indices[partial_ordinal] if const_expr(need_indices) else None,
                     mask_fn=partial(
                         apply_loaded_arbitrary_forward_mask,
                         r_bitmask=r_bitmask,
@@ -1564,16 +1590,18 @@ def softmax_arbitrary_forward_qstage1_n_direction_sm100(
                 mma_si_consumer_phase,
                 si_corr_producer_phase,
                 is_first=True,
+                n_block=full_indices[full_count - 1 - full_start] if const_expr(need_indices) else None,
                 mask_fn=None,
             )
             full_start += Int32(2)
 
         if full_start < full_count:
             full_stream_count = (full_count - full_start + Int32(1)) // Int32(2)
-            for _ in cutlass.range(full_stream_count, unroll=1):
+            for i in cutlass.range(full_stream_count, unroll=1):
                 mma_si_consumer_phase, si_corr_producer_phase = softmax_step(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
+                    n_block=full_indices[full_count - 1 - full_start - 2 * i] if const_expr(need_indices) else None,
                     mask_fn=None,
                 )
     else:

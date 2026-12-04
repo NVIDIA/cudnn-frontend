@@ -114,6 +114,36 @@ out, lse, max_logit = flex_attn_func(
 )
 ```
 
+### Maxima by query and key interval
+
+Pass `max_logit_splits=(q_splits, k_splits)` with `return_max_logit=True` to
+obtain an FP32 tensor shaped `[Pq + 1, Pk + 1, Hq]`, where `Pq` and `Pk` are
+the respective numbers of cuts. A shared boundary on both axes gives one
+statistic for each of the four query/key combinations.
+
+```python
+cut = torch.tensor([128], device=q.device, dtype=torch.int32)
+out, maxima = flex_attn_func(
+    q, k, v, mask_plan=plan, return_max_logit=True,
+    max_logit_splits=(cut, cut),
+)
+# maxima[1, 0, h] covers queries at positions >= 128 and keys at positions < 128.
+```
+
+Each axis accepts `None` or a contiguous CUDA INT32 tensor on the Q device.
+A tensor shaped `[P]` shares cuts across samples, and `[B, P]` specifies cuts
+per sample. An axis with `None` or `P = 0` has one interval. Axes can have
+different cuts. For example, two Q cuts and one K cut yield `[3, 2, Hq]`.
+The caller supplies nonnegative, nondecreasing INT32 positions
+relative to the start of each sample, including packed THD. An index equal to
+a cut belongs to the following interval. Repeated cuts and cuts beyond the
+sample length can yield empty intervals. Each cell reduces over all batches
+and visible pairs for that query head. Empty cells return `-inf`. Scaling
+and differentiation follow the global statistic. The attention mask and
+softmax normalization span are independent of the cuts. Omitting the pair
+returns the usual `[Hq]` statistic. With an explicit pair, reducing the first
+two axes recovers the global maximum.
+
 ## Variable-length THD API
 
 Variable-length Q/K/V are flattened across samples. Sequence geometry is
@@ -203,6 +233,13 @@ reduces into it, including during CUDA graph replay. `execute()` requires no
 additional allocation for this output. The statistic uses the kernel's row
 maxima and CTA-local/global atomic reductions; enabling it specializes the
 kernel and may affect performance.
+
+For partitioned maxima, also provide `sample_max_logit_splits=(q_cuts, k_cuts)`
+at construction and `max_logit_splits=(q_cuts, k_cuts)` at execution, with a
+contiguous FP32 output of the partitioned shape. The explicit interface accepts
+CUDA tensors or `None` on each axis. Cut values are runtime inputs. Reuse the
+compiled instance with matching descriptors and update cut buffers in place
+before CUDA Graph replay, ordered on the execution stream.
 
 Most PyTorch users should use `flex_attn_func`. Framework integrations can use
 `FlexAttentionFwd` and `FlexAttentionBwd` directly. Constructors capture sample
