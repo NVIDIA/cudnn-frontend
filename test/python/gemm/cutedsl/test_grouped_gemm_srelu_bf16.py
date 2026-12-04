@@ -232,6 +232,19 @@ def test_srelu_bf16_dynamic_scheduler_matches_static():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("act_input", ["acc", "saved"])
+@pytest.mark.parametrize("discrete", [False, True], ids=["dense", "discrete"])
+def test_srelu_bf16_without_c_output_keeps_d(discrete, act_input):
+    """generate_c=False returns no C and the same D bit for bit: the activation never reads the stored C."""
+    problem = make_problem([256, 0, 768, 512], 384, 256, seed=61, a_scale=8.0, discrete=discrete)
+    prob = make_prob(problem["rows"], seed=62)
+    _, d_ref = run_srelu(problem, prob, clamp_scale=CLAMP_SCALE, act_input=act_input, use_dynamic_sched=True)
+    c, d = run_srelu(problem, prob, clamp_scale=CLAMP_SCALE, act_input=act_input, use_dynamic_sched=True, generate_c=False)
+    assert c is None
+    assert_bitwise_equal("D without C", d[: problem["routed"]], d_ref[: problem["routed"]])
+
+
+@pytest.mark.L0
 def test_moe_raster_group_is_admissible_and_narrows_with_k():
     """The per-GEMM band width: an explicit override wins, the static scheduler and a run-time K keep the default, and
     under the dynamic scheduler the band is a positive row count that never widens as K grows."""

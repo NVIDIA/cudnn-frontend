@@ -392,6 +392,7 @@ class MoEGroupedGemmSreluBf16Kernel:
         tanh_mode: str,
         weight_mode: MoEWeightMode = MoEWeightMode.DISCRETE,
         use_dynamic_sched: bool = False,
+        generate_c: bool = True,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -445,6 +446,9 @@ class MoEGroupedGemmSreluBf16Kernel:
         self.clamp_scale = _scale_key(clamp_scale)
         self.act_input = act_input
         self.tanh_mode = tanh_mode
+        # False skips the C (Z_save) store: a forward that no backward reads (recompute's no-grad pass).
+        # The C descriptor is still built, from the D tensor the caller passes in its place.
+        self.generate_c = generate_c
 
     def _setup_attributes(self):
         """Set up configurations that depend on the GEMM inputs.
@@ -1445,19 +1449,20 @@ class MoEGroupedGemmSreluBf16Kernel:
                     num_prev_subtiles = num_prev_subtiles + 1
 
                     #
-                    # C = Z_save = bf16_rn(Z_acc)
-                    #
-                    acc_vec_c = tiled_copy_r2s.retile(tTR_rAcc).load()
-                    tRS_rC.store(acc_vec_c.to(self.c_dtype))
-                    cute.copy(tiled_copy_r2s, tRS_rC, tRS_sC[(None, None, None, epi_buffer)])
-                    # Fence and barrier to make sure shared memory store is visible to TMA store
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
-                    if warp_idx == self.epilog_warp_id[0]:
-                        cute.copy(tma_atom_c, bSG_sC[(None, epi_buffer)], bSG_gC[(None, subtile_idx)])
-                        c_pipeline.producer_commit()
-                        c_pipeline.producer_acquire()
-                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+                    if cutlass.const_expr(self.generate_c):
+                        # C = Z_save = bf16_rn(Z_acc)
+                        #
+                        acc_vec_c = tiled_copy_r2s.retile(tTR_rAcc).load()
+                        tRS_rC.store(acc_vec_c.to(self.c_dtype))
+                        cute.copy(tiled_copy_r2s, tRS_rC, tRS_sC[(None, None, None, epi_buffer)])
+                        # Fence and barrier to make sure shared memory store is visible to TMA store
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+                        if warp_idx == self.epilog_warp_id[0]:
+                            cute.copy(tma_atom_c, bSG_sC[(None, epi_buffer)], bSG_gC[(None, subtile_idx)])
+                            c_pipeline.producer_commit()
+                            c_pipeline.producer_acquire()
+                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
                     #
                     # D = H = bf16_rn(A(z_in) * p), elementwise in FP32

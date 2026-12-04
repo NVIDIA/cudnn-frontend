@@ -337,6 +337,11 @@ These are the block-scaled backend's tensors; the BF16 backend's are listed in
   - BF16 only: `"acc"` (default) takes the activation from the FP32 accumulator, `"saved"` from
     the stored BF16 `C`; see [BF16 backend](#bf16-backend)
   - The block-scaled backend accepts only `"acc"`
+- `generate_c: bool` (wrapper only, default `True`)
+  - BF16 only: `False` neither allocates nor writes `C`, and the wrapper returns
+    `c_tensor=None`; `D` is unchanged. Use it for a forward whose pre-activation no backward
+    reads, such as the no-grad pass of a recomputed MLP
+  - The block-scaled backend requires `True`
 - CUDA stream (`current_stream` in class API, `current_stream` in wrapper)
 
 ### Wrapper return values
@@ -425,7 +430,7 @@ The plain squared-ReLU evaluates no `tanh`: it accepts either value of `tanh_mod
 kernel for both. A NaN pre-activation propagates to `D` in every mode, since the relu is a
 NaN-propagating `max`; the block-scaled kernel maps it to +0 instead.
 
-`C` is always written. With `act_input="saved"` the forward evaluates the activation at exactly
+`C` is written unless the wrapper is called with `generate_c=False`; `D` is the same either way. With `act_input="saved"` the forward evaluates the activation at exactly
 that saved BF16 value. With `act_input="acc"` (default), `D` comes from the unrounded
 FP32 accumulator and is slightly more accurate. The plain squared-ReLU with `act_input="saved"` is
 bit for bit `r = torch.relu(c.float()); ((r * r) * prob).to(torch.bfloat16)` of the returned `C`:
