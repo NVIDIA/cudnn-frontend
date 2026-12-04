@@ -308,6 +308,40 @@ def test_split_kv_tail_rule_exempts_paged_but_not_dense_padded():
     assert why is not None and "split_kv" in why, why
 
 
+def _bi_plans(**kw):
+    """The BATCH_INVARIANT note's plans for an SM100 dense-Q paged decode step, as (engine name, knobs)."""
+    from cudnn import data_type
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.heuristics import recommend
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
+    offered = {name: family.engine_id + slot.slot for name, slot in family.slots.items()}
+    names = {engine_id: name for name, engine_id in offered.items()}
+    facts = dict(s_q=1, s_kv=9600, h_kv=4, dtype=data_type.BFLOAT16, causal=True, bottom_right=True, has_paged_kv=True, page_size=128)
+    facts.update(padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS, **kw)
+    return [(names[p.engine_id], p.knobs) for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)]
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("group", [4, 6, 8])
+@pytest.mark.parametrize("batch", [1, 4, 16, 100])
+def test_bi_d256_decode_leads_with_the_swap_placement(device_cc, group, batch):
+    """A D256 decode step whose packed rows fit one swap-AB unit never leads with the lookahead pair, whose 128-row
+    tiles it would leave almost empty."""
+    plans = _bi_plans(b=batch, h_q=4 * group, d_qk=256, d_v=256, device_cc=device_cc)
+    assert plans and plans[0][0] == "sdpa_fwd_sm100_bi_swap", plans[:2]
+
+
+@pytest.mark.parametrize("group", [4, 6, 8])
+@pytest.mark.parametrize("batch", [1, 4, 16, 100])
+def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):
+    """The swap-AB placement packs a KV head's whole group into one unit, so its split leads exactly when those units
+    fill at most half the SMs."""
+    plans = [(name, k) for name, k in _bi_plans(b=batch, h_q=4 * group, d_qk=256, d_v=256, device_cc=(10, 0)) if name == "sdpa_fwd_sm100_bi_swap"]
+    assert bool(plans[0][1].kv_chunk_split) == (2 * batch * 4 <= B200_SMS), plans[:2]
+
+
 @requires_dsl
 def test_bi_fixup_compile_reaches_the_device_aware_cache(monkeypatch):
     """Two plans with the same fixup specialization (as on two devices) each reach compiled_cache, which keys the

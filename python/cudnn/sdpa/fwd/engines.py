@@ -133,6 +133,7 @@ from .kernels.sm100.d192_f16_multi_q import contract as _d192_half_multi_q
 from .kernels.sm100.d128_f16_single_q import contract as _half_single_q
 from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi_owner
 from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap_owner
+from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
 from .kernels.sm100.d64_f16_quadrant import contract as _half_quadrant
 
@@ -2741,7 +2742,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             if facts.batch_invariant
             else "a batch-invariant row serves only graphs that request the BATCH_INVARIANT numerical note"
         )
-    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):
+    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner, _sm100_bi_lookahead_owner):
         if capabilities.implementation == owner.NAME:
             reason = owner.mismatch(facts, knobs)
             if reason is not None:
@@ -3731,6 +3732,17 @@ def _sm100_d256_specs():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
     )
+    # The class's D256 prefill placement: the lookahead pair over dense, THD or paged layouts, fused only;
+    # _sm100_bi_lookahead_owner.mismatch holds the rest.
+    bi_lookahead = replace(
+        lookahead,
+        implementation=_sm100_bi_lookahead_owner.NAME,
+        split_kv_supported=False,
+        split_d_shapes=frozenset(),
+        zero_scale=False,  # the class needs a positive scale
+        dynamic_scale=frozenset(),  # nor a runtime one: its sign is unknown at build
+        batch_invariant=True,
+    )
     return (
         EngineSpec(
             _D256_LOOKAHEAD,
@@ -3740,6 +3752,12 @@ def _sm100_d256_specs():
         ),
         EngineSpec(_D256_SWAP_AB, swap_ab, lower_swap_ab),
         EngineSpec(_sm100_bi_swap_owner.NAME, bi_swap, partial(_sm100_bi_swap_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs)),
+        EngineSpec(
+            _sm100_bi_lookahead_owner.NAME,
+            bi_lookahead,
+            partial(_sm100_bi_lookahead_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
+            packed_hn_stats_override=lookahead_host.PACKED_HN_STATS_OVERRIDE,
+        ),
     )
 
 

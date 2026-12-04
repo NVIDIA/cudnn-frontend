@@ -4,6 +4,43 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 packed THD FP8 pair backward (2026-12-02 PT)
+
+Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and
+the four FP32 amax scalars. The pair has no cross-CTA reduction (each kernel owns its output tiles; the amax folds are
+maxima). Every graph in the suite sets `use_deterministic_algorithm`, which the row serves on the pair for packed graphs.
+
+| Check | Measured result (P2021, cc 10.0, 68 SMs) |
+| --- | --- |
+| Eight replays with fresh outputs under concurrent work; inputs (including NaN-poisoned gaps) unchanged | Matched bytewise |
+| Lengths 0, 1, 127, 128, 129, 300, 517 alone, packed, reordered, with removed, duplicated and changed neighbours, other gaps, one declared envelope | Each sequence matched its alone bytes |
+| CUDA Graph captured on one batch, replayed after writing a reordered batch (payloads, Stats, lengths, offsets) into its buffers | Matched an eager execute bytewise |
+| Independent reference ([oracle suite](../sdpa/frost/test_sdpa_bwd_fp8_thd_pair_sm100.py)) | Every sequence bitwise equal to the dense pair on that sequence alone; amax equal to the max over the dense runs; the D64 dense pair within 5 % relative L2 of the dense accumulation engine |
+| Strict goldens | Recorded into a new directory on B200, B300 and cc 10.7, then compared in a separate process; only the new files were added |
+
+Configurations: D128 GQA 8/2 causal BF16, D128 MHA 4/4 unmasked E4M3, D64 GQA 8/2 causal with a 128-key window FP16. On
+the P2021 (cuDNN 9.30.0, CuTe DSL 4.8.0, PyTorch 2.14.1+cu130) 9 cases passed and the 3 golden cases skipped with no
+golden for this runtime. The kernels refill shared-memory stages within a launch; no `warm_stress` case was added, so that
+coverage gap remains.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| B200 (SM100, 148 SMs) | `c8aefc970ef3af15` | 12 passed recording, 12 passed re-checking (3 goldens) |
+| B300 (SM103) | `98a778ce33bb9402` | 12 passed recording, 12 passed re-checking (3 goldens) |
+| cc 10.7 (208 SMs) | `aa97de087283f297` | 8 passed, 4 skipped (the D64 / windowed THD pair is not served on cc 10.7) recording and re-checking (2 goldens) |
+
+All three lanes ran cuDNN 9.30.0 nightly, CuTe DSL 4.8.0 and PyTorch 2.14.1+cu130. These are tested-configuration results;
+general batch invariance is not claimed.
+
+From `test/python`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
+  python -m pytest -n0 -q -rs -m L0 sdpa/frost/test_sdpa_bwd_fp8_thd_pair_determinism.py
+```
+
+Record goldens with `CUDNN_DETERMINISM_RECORD=<dir>` in place of `CUDNN_DETERMINISM_GOLDENS`.
+
 ### SM107 packed D192/V128 forward
 
 The dedicated D192 two-CTA body matches both existing O and Stats fixtures.
@@ -79,15 +116,19 @@ row for row with 20572 in the paged-decode phases and the every-plan check) pass
 9.24.0, CuTe DSL 4.8.0): the phase matrix above with the dense padded prefill as the reference layout (THD-Q, dense-Q
 paged and chunked layouts compared with it), every offered plan including the split placement, permuted / isolated /
 duplicated batches, CUDA Graph replay, SM counts 1, 8 and 1000 in the planner, the note-timing and no-fallback checks,
-FP16 and BF16 at D128, BF16 at D64 and with sinks and a 200-key left window, and BF16 D256 paged decode on 20573
-(`test_decode_only_head_dims`: every plan, batch order, sub-batches, duplicates, FP64 tolerance). A byte hash of O and Stats over 16
+FP16 and BF16 at D128, BF16 at D64 and with sinks and a 200-key left window, and BF16 D256 on 20573 / 20574 (the
+phase matrix and sinks with a window over 2048-key chunks; `test_decode_head_dims_every_plan`: every decode plan, batch
+order, sub-batches, duplicates, FP64 tolerance). A byte hash of O and Stats over 16
 configurations (FP16 / BF16, D64 / D128, with and without a sink, dense prefill and paged decode) matched between a
 B200 (cc 10.0) and a B300 (cc 10.3).
 
 On SM103, the full suite at `6d97555` (engine 20572 alone, before 20573) passed on a B300 SXM6 AC (cc 10.3, 148 SMs,
 driver 615.71.10, PyTorch 2.14.1+cu130, cuDNN 9.29.0, CuTe DSL 4.8.0): **30 passed, 9 skipped**. This run includes the
-THD independent-origins cases, the declines for D96 and FP8 K/V, and the explicit chunk-split launch-grid check. Engine 20573 was
-not run on SM103.
+THD independent-origins cases, the declines for D96 and FP8 K/V, and the explicit chunk-split launch-grid check. At
+`b942708` (with engine 20573), the BI suite with `test_sdpa_fwd_decode_d128_sm100.py` and
+`test_sdpa_fwd_decode_live_columns_determinism.py` passed on the same B300 model: **220 passed, 13 skipped**. At `931913a`
+(with engine 20574, D256 prefill), the BI suite with `test_sdpa_fwd_decode_d128_sm100.py` passed on a B300 SXM6 AC
+(driver 620.70.10): **213 passed, 7 skipped**.
 
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py

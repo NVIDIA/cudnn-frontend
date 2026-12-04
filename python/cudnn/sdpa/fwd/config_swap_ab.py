@@ -116,11 +116,11 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
     if not params.batch_invariant:
         return {}
     from cudnn.sdpa.fwd.config_common import rescale_threshold
-    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import CHUNK_TILES
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
 
     if head_dim not in (128, 256) or params.decode_q_tile != 16 or not params.paged_kv or getattr(params, "decode_live_columns", 0) != 8:
         raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 16-row tile, eight live columns over paged K/V")
-    return dict(BI_CHUNK_TILES=CHUNK_TILES, BI_THRESHOLD=rescale_threshold(params.dtype_qkv))
+    return dict(BI_CHUNK_TILES=chunk_tiles(head_dim), BI_THRESHOLD=rescale_threshold(params.dtype_qkv))
 
 
 def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D256_DECODE_Q_TILES) -> Tuple[CfgD256Decode, TmaIters]:
