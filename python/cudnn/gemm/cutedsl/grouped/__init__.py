@@ -65,6 +65,8 @@ from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 INT64_OFFSETS = True
 #: The MXFP8 dGLU kernels skip the column-quantized D when sfd_col_tensor is None.
 DGLU_OPTIONAL_SFD_COL = True
+#: The SM100-class BF16 wgrad kernel (SM100, SM103, SM107; not the SM90 one) takes streaming_signal and pdl_mode.
+BF16_WGRAD_STREAMING_SIGNAL = True
 
 __all__ = [
     "PreparedGroupedGemm",
@@ -103,6 +105,7 @@ __all__ = [
     "grouped_gemm_glu_hadamard_quant_jax_forward",
     "INT64_OFFSETS",
     "DGLU_OPTIONAL_SFD_COL",
+    "BF16_WGRAD_STREAMING_SIGNAL",
 ]
 
 # Lazy: the jax entry points import jax/cutlass.jax, which must not be pulled in
