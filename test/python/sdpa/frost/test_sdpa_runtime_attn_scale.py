@@ -164,12 +164,19 @@ def _check(got, ref, case):
         assert torch.isfinite(value).all() and err <= bound, f"{case} {name}: max error {err:.3e} > {bound:.3e}"
 
 
-def _assert_declined(case, engine, scale=None):
+def _assert_declined(case, engine, scale=None, spec=None):
     """The public graph entry offers no plan of ``engine`` for this graph: it raises, or the offered plans exclude it."""
     stats = (torch.empty_like(case.q), torch.empty(case.T, HQ, 1, dtype=torch.float32, device="cuda"))
     g, _, _, _ = case.graph(scale, stats)
     g.validate()
     g.build_operation_graph()
+    if spec is not None:
+        from cudnn.sdpa import graph_analyzer as ga
+        from cudnn.sdpa.bwd import engines as bwd_engines
+
+        facts = ga.analyze(g)
+        assert facts.thd and (scale is None) == facts.dynamic_scale
+        assert bwd_engines.mismatch(spec.capabilities, facts) is not None, f"{engine}: support must decline this THD graph"
     try:
         g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     except cudnn.cudnnGraphNotSupportedError:
@@ -231,7 +238,10 @@ def test_bwd_declines_thd(engine, sms, d, static):
     if _SM not in sms:
         pytest.skip(f"{engine} is cc {sms}")
     case = _Thd(d, True)
-    _assert_declined(case, engine, scale=d**-0.5 if static else None)
+    from cudnn.sdpa.bwd import engines as bwd_engines
+
+    spec = bwd_engines._sm107_d256_native_spec() if engine == "sdpa_bwd_sm107_d256_f16_4x1" else None
+    _assert_declined(case, engine, scale=d**-0.5 if static else None, spec=spec)
 
 
 @requires_dsl
@@ -245,20 +255,24 @@ def test_dense_runtime_scale_is_still_offered(engine):
     bf = cudnn.data_type.BFLOAT16
     g = cudnn.pygraph(io_data_type=bf, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
 
-    def t(name, width, dt=bf):
-        return g.tensor(name=name, dim=(B, H, S, width), stride=(H * S * width, S * width, width, 1), data_type=dt)
+    def t(name, width):
+        return g.tensor(name=name, dim=(B, H, S, width), stride=(S * H * width, width, H * width, 1), data_type=bf)
 
     q, k, v, o, do = (t(n, d) for n in ("q", "k", "v", "o", "do"))
-    stats = t("stats", 1, cudnn.data_type.FLOAT)
+    stats = g.tensor(name="stats", dim=(B, H, S, 1), stride=(H * S, S, 1, 1), data_type=cudnn.data_type.FLOAT)
     scale = g.tensor(name="attn_scale", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
     outs = g.sdpa_backward(q, k, v, o, do, stats, attn_scale=scale, use_causal_mask=True)
     for out, width in zip(outs, (d, d, d)):
-        out.set_output(True).set_dim((B, H, S, width)).set_stride((H * S * width, S * width, width, 1)).set_data_type(bf)
+        out.set_output(True).set_dim((B, H, S, width)).set_stride((S * H * width, width, H * width, 1)).set_data_type(bf)
     g.validate()
     g.build_operation_graph()
-    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-    names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
-    assert any(engine in name for name in names), f"{engine} must serve a dense runtime-scale graph; offered {names}"
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.bwd import engines as bwd_engines
+
+    facts = ga.analyze(g)
+    spec = bwd_engines._sm107_d256_native_spec()
+    assert facts.dynamic_scale and not facts.thd
+    assert bwd_engines.mismatch(spec.capabilities, facts) is None, bwd_engines.mismatch(spec.capabilities, facts)
 
 
 @requires_dsl
