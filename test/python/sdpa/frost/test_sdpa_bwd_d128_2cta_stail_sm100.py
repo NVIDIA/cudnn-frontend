@@ -516,9 +516,9 @@ def test_2cta_stail_config_is_the_truth():
         "store",
     }
     assert (
-        cfgmod.dbg_clk_records(2, 8, 512) == 2 * 2 * 8 * 2
-        and cfgmod.dbg_clk_bytes(2, 8, 512) == 64 * cfgmod.DBG_CLK_RING.BYTES
-        and cfgmod.dbg_clk_bytes(2, 8, 512, "ldg") == 64 * cfgmod.DBG_CLK.BYTES
+        cfgmod.dbg_clk_records(2, 8, 512) == (512 // 256 + 2 - 1) * 2 * 8
+        and cfgmod.dbg_clk_bytes(2, 8, 512) == 48 * cfgmod.DBG_CLK_RING.BYTES
+        and cfgmod.dbg_clk_bytes(2, 8, 512, "ldg") == 48 * cfgmod.DBG_CLK.BYTES
         and cfgmod.dbg_clk_region_offset(1000) == 1024
     )
     cfgmod.validate_config()
