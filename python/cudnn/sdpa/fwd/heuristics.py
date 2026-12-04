@@ -121,6 +121,7 @@ from cudnn.sdpa.fwd.engines import (
     paged_thd_split_domain,
     packed_thd_split,
     thd_split_domain,
+    sm90_paged_thd_domain,
     _selected_d_shape,
     _synth_kv_padding,
     _thd_decode_leg,
@@ -309,6 +310,11 @@ _SM90_DECODE_SPLIT_D_SHAPES = frozenset({(64, 64), (128, 128), (192, 128), (192,
 # SM90 split partials (B * H_Q * S_q * split rows of D_V) at 2^32 elements or more fault with an illegal address; the planner keeps
 # its split below that until the kernel fix lands.
 _SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT = 2**32
+# SM90 paged THD prefill on the three-WG body (sm90_paged_thd_split_20261130) takes the same constants with this many CTAs resident per
+# SM: the body is latency-bound (one K/V stage), so its best splits measured past one wave of single CTAs.
+_SM90_PAGED_THD_CTAS_PER_SM = 3
+SM90_PAGED_THD_DECODE_MAX_S_Q = 16
+SM90_PAGED_THD_DECODE_UNSPLIT_WAVES = 2
 # cc 10.0 half d128 decode on the single-Q tile, S_q <= 8, causal, no window or sink (_sm100_half_decode_split): the shared model
 # takes its own constants plus combine_launch, the KV tiles a split pays once for its combine being a second kernel. Without that term a
 # short launch over a short cache split where one kernel is faster (b 32 32/2 S_q 2 over 1024 keys on B200: 16.1 us at split 2, 14.1
@@ -2509,12 +2515,19 @@ def _pack_gqa_eligible(caps: Capabilities, facts, tile_m: int, split_kv: Optiona
     # The flavor the PACKED leg lands on, as mismatch() selects it: a dense-only small tile (Rubin d32 / d64) walks to d128.
     packed = SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga)
     packed_shape = _selected_d_shape(caps, facts, packed)
+    sm90_paged_thd = _sm90_paged_thd_split(caps, facts)
     rubin_paged_thd_pack = _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
     return (
         True in caps.pack_gqas
-        and (caps.pack_gqa_d_shapes is None or packed_shape in caps.pack_gqa_d_shapes)
+        and (caps.pack_gqa_d_shapes is None or packed_shape in caps.pack_gqa_d_shapes or sm90_paged_thd)
         and not (caps.sm_lo == 107 and half and packed_shape == (256, 256) and not rubin_decode_tile and not rubin_paged_thd_d256 and not rubin_paged_thd_pack)
-        and not (facts.thd and not _thd_decode_leg(caps, facts) and (facts.d_qk, facts.d_v) not in caps.thd_pack_gqa_d_shapes and not rubin_paged_thd_pack)
+        and not (
+            facts.thd
+            and not _thd_decode_leg(caps, facts)
+            and not sm90_paged_thd
+            and (facts.d_qk, facts.d_v) not in caps.thd_pack_gqa_d_shapes
+            and not rubin_paged_thd_pack
+        )
         and not (facts.has_epilogue_gate and not rubin_decode_tile)
         and facts.h_q != facts.h_kv
         and (
@@ -2572,8 +2585,27 @@ def _sm107_paged_half(caps: Capabilities, facts) -> bool:
     return caps.sm_lo == 107 and facts.has_paged_kv and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
 
 
+def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
+    """SM90 paged THD graphs that take the SM90 split model: causal prefill on the timed groups (sm90_paged_thd_split_20261130), and
+    decode / MTP (S_q <= 16) of any group, causal or mask-free (sm90_paged_thd_decode_20261201). Neither study timed windows (left or
+    right), sinks, bias or kv_mask."""
+    if not (sm90_paged_thd_domain(caps, facts) and facts.d_qk == facts.d_v and facts.d_qk in (64, 128, 256) and facts.h_kv > 0 and facts.h_q % facts.h_kv == 0):
+        return False
+    if facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask:
+        return False
+    return (facts.causal and facts.h_q // facts.h_kv in (4, 8, 16)) or facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q
+
+
+def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
+    """The SM90 paged THD split domain packs every group the 64-row Q tile divides (packed 0.22-0.99 of unpacked on F1K's rows)."""
+    group = facts.h_q // facts.h_kv if facts.h_kv > 0 else 1
+    return _sm90_paged_thd_split(caps, facts) and group > 1 and 64 % group == 0
+
+
 def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     """The measured native-half THD causal family, separate from decode."""
+    if caps.sm_lo == 90:
+        return _sm90_paged_thd_packed(caps, facts)
     native_half = _sm100_f16(caps, facts) or _sm107_paged_half(caps, facts)
     return (
         native_half
@@ -2985,8 +3017,13 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
         return dict(_SM80_PAGED_DECODE_SPLIT)
     if _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga):
         return dict(_SM100_FP8_D64_PAGED_SWAP_SPLIT)
-    if _sm90_decode_split(caps, facts):
-        return dict(cta_cost=_SM90_SPLIT_KV_CTA_COST, combine_cost=_SM90_SPLIT_KV_COMBINE_COST, combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR)
+    if _sm90_decode_split(caps, facts) or _sm90_paged_thd_split(caps, facts):
+        return dict(
+            cta_cost=_SM90_SPLIT_KV_CTA_COST,
+            combine_cost=_SM90_SPLIT_KV_COMBINE_COST,
+            combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR,
+            ctas_per_sm=_SM90_PAGED_THD_CTAS_PER_SM if facts.thd else 1,
+        )
     if _sm100_half_decode_split(caps, facts, cga):
         return dict(_SM100_DECODE_SPLIT)
     return {}
@@ -3153,7 +3190,11 @@ def _split_points(
     # own, so it has to consult the same set or it hands back a knob the
     # lowering will reject (d64 wires no split; see config_sm100.CfgD64).
     # Read on the flavor the SPLIT leg lands on (a dense-only small tile walks to d128), as mismatch() does.
-    if caps.split_d_shapes is not None and _selected_d_shape(caps, facts, SdpaFwdKnobs(split_kv=2, pack_gqa=pack_g > 1, cga=cga)) not in caps.split_d_shapes:
+    if (
+        caps.split_d_shapes is not None
+        and _selected_d_shape(caps, facts, SdpaFwdKnobs(split_kv=2, pack_gqa=pack_g > 1, cga=cga)) not in caps.split_d_shapes
+        and not _sm90_paged_thd_split(caps, facts)
+    ):
         return [no_split]
     # Paged KV is padded by construction and the split composes with the
     # per-batch lengths (it IS the decode lever there) — see mismatch().
@@ -3162,7 +3203,7 @@ def _split_points(
     # A windowed FP8 sink graph keeps the unsplit plan (its splits are unmeasured), except on the paged D64 swap-AB tile,
     # whose split was fitted under a window; MXFP8 keeps it too, and a gated graph's split (the gate rides its combine) carries no sink.
     if (
-        (facts.thd and not ragged_decode)
+        (facts.thd and not ragged_decode and not _sm90_paged_thd_split(caps, facts))
         or (
             facts.has_sink
             and (
@@ -3321,6 +3362,11 @@ def _split_points(
         )
 
     split = _sm80_d256_decode_split_choice(facts, tile_m, tile_n, pack_g, sm_count) if _sm80_d256_decode_split(caps, facts, tile_m) else _choose(physical=True)
+    if _sm90_paged_thd_split(caps, facts) and facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q:
+        # SM90 THD-Q decode / MTP whose unsplit launch already fills this many waves ran fastest unsplit on every timed row.
+        launch = _split_launch(caps, facts, tile_m, tile_n, cga, pack_g)
+        if launch.q_tiles * launch.heads_q * facts.b >= SM90_PAGED_THD_DECODE_UNSPLIT_WAVES * sm_count:
+            split = no_split
     if _sm80_window_decode(caps, facts):
         split = min(split, _sm80_window_split_cap(facts, tile_m, tile_n, pack_g))
     if _window_split_decode(caps, facts):
@@ -3678,15 +3724,15 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     GQA16 and KV lengths through 32K with the same physical-grid score and
     bounded partial workspace, excluding splits with more waves than partitions.
     SM100/103 D64 / D256 GQA prefixes take :func:`sm100_paged_packed_split_choice` (packed); Rubin D64 GQA prefixes take the Rubin
-    budget below inside ``SM107_PAGED_D64_SPLIT_*``. On cc 10.3 the D128 envelope also
-    admits pages 32 / 64, s_q from 16, S_kv to 131072 and b to 16 (``SM100_PAGED_D128_WIDE_*``).
+    budget below inside ``SM107_PAGED_D64_SPLIT_*``. On cc 10.3 and cc 10.7 the D128 envelope also
+    admits pages 32 / 64 / 128 and s_q from 16 (``SM100_PAGED_D128_WIDE_*``); cc 10.3 also S_kv to 131072 and b to 16.
     """
     sm100_splits = sm100_paged_packed_split_choice(caps, facts)
     if sm100_splits > 1:
         return sm100_splits, True
     if (facts.d_qk, facts.d_v) == (256, 256):
         return _paged_d256_thd_split_choice(caps, facts), False
-    wide = caps.sm_lo == 100 and facts.device_cc in SM100_PAGED_D128_WIDE_CCS
+    wide = (caps.sm_lo == 100 and facts.device_cc in SM100_PAGED_D128_WIDE_CCS) or caps.sm_lo == 107
     d128 = (
         paged_thd_split_domain(caps, facts)
         and (facts.d_qk, facts.d_v) == (128, 128)

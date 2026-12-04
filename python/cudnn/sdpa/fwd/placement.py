@@ -950,6 +950,13 @@ def place(spec, facts, knobs=None) -> str:
 
     if _sm107_divisor_lead(spec, facts):
         return LEAD
+    from .kernels.sm90.f16_three_wg import contract as sm90_three_wg
+
+    if spec.name in (sm90_three_wg.LEGACY_ROW, sm90_three_wg.NAME):
+        decode = _sm90_paged_thd_decode(spec.capabilities, facts)
+        if decode is not None:
+            return decode
+
     # Studies for an explicit implementation take precedence over inherited
     # placement, including a measured TRAIL and non-default legal variants.
     measured = placement_table.lookup(spec.name, facts)
@@ -1806,6 +1813,25 @@ def _sm90_bias_lead(facts) -> bool:
     )
 
 
+def _sm90_paged_thd_decode(caps: Capabilities, facts) -> Optional[str]:
+    """SM90 THD-Q paged decode / MTP in the split domain, ahead of the table: its paged classes were measured on padded Q, where the
+    backend's decode plan is fast; on THD Q the backend reads the cache unsplit (study sm90_paged_thd_decode_20261201). Single-row
+    graphs of an unpackable group, and past one wave of unsplit CTAs single-row and unpacked graphs, trail. ``None`` outside the domain."""
+    from .heuristics import SM90_PAGED_THD_DECODE_MAX_S_Q, _split_launch, _sm90_paged_thd_packed, _sm90_paged_thd_split
+
+    if not (_sm90_paged_thd_split(caps, facts) and facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q):
+        return None
+    group = facts.h_q // facts.h_kv
+    packed = _sm90_paged_thd_packed(caps, facts)
+    if facts.s_q == 1 and group > 1 and not packed:
+        # Unpacked GQA re-reads each KV head once per query head.
+        return TRAIL
+    launch = _split_launch(caps, facts, 64, 64, 1, group if packed else 1)
+    if (facts.s_q == 1 or not packed) and launch.q_tiles * launch.heads_q * facts.b > (facts.device_sm_count or 0):
+        return TRAIL
+    return LEAD
+
+
 def _place_sm90_f16(caps: Capabilities, facts) -> str:
     if _sm90_bias_lead(facts):
         return LEAD
@@ -1815,6 +1841,17 @@ def _place_sm90_f16(caps: Capabilities, facts) -> str:
         key = placement_table.class_key("sdpa_fwd_prefill_sm90", facts)
         if key is not None and key[:2] + ("bf16",) + key[3:] in SM90_D128_HAND_RULE_CLASSES:
             return _place_sm90_d128(facts)
+    from .heuristics import _split_launch, _sm90_paged_thd_split
+
+    if _sm90_paged_thd_split(caps, facts):
+        # Packed and split by the SM90 model (study sm90_paged_thd_split_20261130). Past 64 query rows D64 (on the D128 storage tile)
+        # trails at every split; D128 leads there up to 128 query rows while its packed 64-row tiles fill less than one wave.
+        if facts.s_q > 64 and facts.d_qk != 256:
+            launch = _split_launch(caps, facts, 64, 64, 1, facts.h_q // facts.h_kv)
+            under_one_wave = launch.q_tiles * launch.heads_q * facts.b < (facts.device_sm_count or 0)
+            if facts.d_qk == 64 or facts.s_q > 128 or not under_one_wave:
+                return TRAIL
+        return LEAD
     if (facts.d_qk, facts.d_v) == (576, 512) and sm90_wide_head_mismatch(facts) is None:
         # MLA decode on engine 20540 (studies sm90_mla_decode_20261201, sm90_mla_heads_20261201).
         return LEAD
