@@ -4574,7 +4574,13 @@ def _recommend_batch_invariant(kind, facts, offered):
     swap_id = offered.get(_sm100_bi_swap.NAME)
     quad_id = offered.get(_sm100_bi_quad.NAME)
     lead = next((plan for plan in out if plan.engine_id == swap_id), None)
-    quad_leads = any(plan.engine_id == quad_id for plan in out)
+
+    # Only a quadrant plan that keeps the GQA group leads: unpacked, it streams each KV head once per query head, which
+    # loses to the packed single-Q plan once the group's rows pass the quadrant's 32.
+    def quad_grouped(plan):
+        return plan.engine_id == quad_id and (facts.h_q == facts.h_kv or bool(plan.knobs.pack_gqa))
+
+    quad_leads = any(quad_grouped(plan) for plan in out)
     swap_leads = (
         not quad_leads
         and lead is not None
@@ -4584,7 +4590,7 @@ def _recommend_batch_invariant(kind, facts, offered):
 
     def rank(plan):
         if plan.engine_id == quad_id:
-            return 0 if quad_leads else 3
+            return 0 if quad_grouped(plan) else 3
         if plan.engine_id == swap_id:
             return 1 if swap_leads else 3
         return 2

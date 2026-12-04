@@ -454,7 +454,7 @@ def test_decode_head_dims_every_plan(d):
 @pytest.mark.parametrize("page", [64, None], ids=["paged", "dense"])
 def test_d64_quadrant_placement_stores_the_single_q_rows(page):
     """The quadrant placement stores the single-Q placement's rows bit for bit -- one- and four-token steps, fused and
-    split, packed or not -- and a packed unit past 32 live rows is not offered it."""
+    split, packed or not -- and a packed unit past 32 live rows is not offered it, nor led by its unpacked form."""
     if _SM not in (100, 103):
         pytest.skip("the quadrant placement is the SM100 / SM103 class's")
     dtype, d = torch.bfloat16, 64
@@ -467,11 +467,17 @@ def test_d64_quadrant_placement_stores_the_single_q_rows(page):
     reference = run.launch(single[0])
     for plan, name in names.items():
         _assert_rows_equal(reference, run.launch(plan), f"plan {name}")
-    # Nine tokens of a four-head group are 36 packed rows.
-    wide = _dense(reqs, [(0, n - 9, n)], d, dtype, page=page)
+    # The lead on both sides of 32 packed rows. Eight tokens of a four-head group fill the quadrants and lead packed. Nine
+    # tokens (36 rows) are not offered a packed quadrant plan, and the unpacked one must not lead the packed single-Q plan.
+    full = _dense(reqs, [(0, n - 8, n), (1, 509, 517)], d, dtype, page=page)
+    lead = full.g.get_plan_name_at_index(full.plans[0])
+    assert lead.startswith(QUAD) and "PACK_GQA=1" in lead, lead
+    wide = _dense(reqs, [(0, n - 9, n), (1, 508, 517)], d, dtype, page=page)
     for plan in wide.plans:
         name = wide.g.get_plan_name_at_index(plan)
         assert not (name.startswith(QUAD) and "PACK_GQA=1" in name), name
+    lead = wide.g.get_plan_name_at_index(wide.plans[0])
+    assert not lead.startswith(QUAD) and "PACK_GQA=1" in lead, lead
 
 
 @pytest.mark.L0
