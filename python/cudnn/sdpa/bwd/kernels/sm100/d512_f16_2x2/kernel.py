@@ -1570,6 +1570,10 @@ def _compute_warp_group(
         else:
             lse_q_log2e = lse_tensor[batch_g, head_g, q_row_safe] * cutlass.Float32(LOG2E)
             scaled_do_dot_q = do_dot_tensor[batch_g, head_g, q_row_safe] * attn_scale_in
+        if cutlass.const_expr(_PADDED):
+            # A padded lane reads the clamped row's LSE, so exp2(score - LSE) can overflow to inf and inf * row_scale(0) is NaN,
+            # which reaches dK/dV through the gradient GEMMs. An infinite LSE gives the lane exactly S = 0.
+            lse_q_log2e = cutlass.Float32(arith.select((q_row < seqlen_q).ir_value(), lse_q_log2e.ir_value(), cutlass.Float32(float("inf")).ir_value()))
 
         kv_left, kv_unmasked_lo, kv_unmasked_hi, kv_right = _kv_tile_bounds(q_block, cta_id_x, seqlen_q, seqlen_kv, n_kv)
 
