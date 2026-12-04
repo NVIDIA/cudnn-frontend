@@ -160,9 +160,8 @@ def test_memo_key_covers_every_wrapper_parameter():
     import cudnn.gemm.cutedsl as cutedsl
 
     # GLU forwards linear_offset at runtime; block-scaled dGLU specializes on it.
-    # current_stream is per-call state, not a cache dimension. streaming_signal is a per-call
-    # tensor; streaming_signal_rows, which is in the key, decides whether it is passed.
-    NOT_CACHE_DIMENSIONS = {"current_stream", "streaming_signal"}
+    # current_stream is per-call state, not a cache dimension.
+    NOT_CACHE_DIMENSIONS = {"current_stream"}
 
     checked = []
     for module_info in pkgutil.walk_packages(cutedsl.__path__, cutedsl.__name__ + "."):
@@ -186,6 +185,9 @@ def test_memo_key_covers_every_wrapper_parameter():
             params = set(inspect.signature(func).parameters) - NOT_CACHE_DIMENSIONS
             if name != "grouped_gemm_dglu_wrapper_sm100":
                 params.discard("linear_offset")
+            # WGrad's streaming_signal is a per-call tensor; streaming_signal_rows, which is in the key, decides whether it is passed.
+            if name == "grouped_gemm_wgrad_wrapper_sm100":
+                params.discard("streaming_signal")
             missing = sorted(p for p in params if not re.search(rf"\b{p}\b", key_source))
             assert not missing, f"{name} parameters missing from its memo key: {missing}"
             checked.append(name)
