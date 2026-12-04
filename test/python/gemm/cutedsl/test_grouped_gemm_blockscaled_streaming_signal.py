@@ -435,15 +435,7 @@ def test_wrappers_reject_unsupported_streaming_options():
     workspace = torch.zeros(
         streaming_signal_workspace_offsets(streaming_signal_capacity=capacity, num_experts=4)["total_bytes"], device="cuda", dtype=torch.uint8
     )
-    common = dict(
-        a_tensor=bf16_problem["a"],
-        sfa_tensor=None,
-        padded_offsets=bf16_problem["offsets"].clone(),
-        alpha_tensor=bf16_problem["alpha"],
-        b_tensor=bf16_problem["b"],
-        prob_tensor=bf16_problem["prob"].view(-1),
-        use_dynamic_sched=True,
-    )
+    common = bf16_glu_kwargs(bf16_problem)
     for options in (
         dict(streaming_signal_capacity=capacity, streaming_signal_workspace=workspace),
         dict(use_pdl=True),
@@ -454,8 +446,23 @@ def test_wrappers_reject_unsupported_streaming_options():
             grouped_gemm_glu_wrapper_sm100(**common, **options)
 
 
+def bf16_glu_kwargs(problem):
+    """The BF16 GLU wrapper's keywords for a ``bs.bf16`` problem."""
+    return dict(
+        a_tensor=problem["a"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"].clone(),
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["b"],
+        prob_tensor=problem["prob"].view(-1),
+        use_dynamic_sched=True,
+    )
+
+
 def cached_plan(kind, capacity):
-    """The API object the wrapper compiled and cached for ``kind`` with ``capacity``: what a repeat call executes."""
+    """The API object the wrapper compiled and cached for ``kind`` with ``capacity``: what a repeat call executes.  The
+    GLU and dGLU caches are shared by both backends, so the backend is matched before the capacity: a BF16 GLU plan has
+    no ``streaming_signal_capacity``."""
     from cudnn.gemm.cutedsl.grouped.backend_utils import GroupedGemmBackend
     from cudnn.gemm.cutedsl.grouped.dglu.api import _cache_of_GroupedGemmDgluSm100Objects
     from cudnn.gemm.cutedsl.grouped.glu.api import _cache_of_GroupedGemmGluSm100Objects
@@ -464,7 +471,7 @@ def cached_plan(kind, capacity):
     plans = [
         api
         for api in cache.values()
-        if api._implementation.streaming_signal_capacity == capacity and (api.backend is GroupedGemmBackend.BF16) == (kind == "dglu_bf16")
+        if (api.backend is GroupedGemmBackend.BF16) == (kind == "dglu_bf16") and api._implementation.streaming_signal_capacity == capacity
     ]
     assert plans, f"no cached {kind} plan with streaming_signal_capacity={capacity}"
     return plans[-1]
@@ -500,6 +507,16 @@ def test_streaming_signal_capacity_covers_allocated_rows(kind):
     out, workspace = exact(problem)
     torch.cuda.synchronize()
     assert not bs.has_nan({"d": out["d"]})
+
+    if kind == "glu":
+        # The GLU cache also holds BF16 GLU plans (another test's, or this one): the lookup must skip them.
+        from cudnn import grouped_gemm_glu_wrapper_sm100
+        from cudnn.gemm.cutedsl.grouped.backend_utils import GroupedGemmBackend
+        from cudnn.gemm.cutedsl.grouped.glu.api import _cache_of_GroupedGemmGluSm100Objects
+
+        grouped_gemm_glu_wrapper_sm100(**bf16_glu_kwargs(bs.bf16.make_problem([256, 256, 0, 0], 1024, bs.HIDDEN)))
+        torch.cuda.synchronize()
+        assert any(api.backend is GroupedGemmBackend.BF16 for api in _cache_of_GroupedGemmGluSm100Objects.values())
 
     # The cached plan, executed with 256 more rows of A and the workspace of its own (now one short) capacity.
     plan = cached_plan(kind, capacity)
