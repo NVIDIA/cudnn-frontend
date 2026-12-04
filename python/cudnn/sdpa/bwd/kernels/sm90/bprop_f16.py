@@ -28,6 +28,7 @@ from cutlass.experimental.cuda import tensor_map as tmap
 
 from cudnn.frost.tile_dsl.barrier import MBarrier, PipelineState, Producer, advance
 from cudnn.frost.tile_dsl.handles import GmemTileTma, SmemTile
+from cudnn.frost.tile_dsl.pointwise import opaque_f32_zero
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_reduce_add_subtile, tma_store_commit, tma_store_tile, tma_store_wait
 from cudnn.frost.tile_dsl.wgmma import wgmma_m64nNk16_f32, wgmma_smem_desc
 from cudnn.sdpa.fwd.kernels.sm90._common_hopper import store_fragment
@@ -495,8 +496,11 @@ def _consumer(
     start, count, tiles = _walk(kv_tile, sq, diagonal_offset)
     dv_acc = cutlass.Array(cutlass.Float32, D // 2, alignment=16)
     dk_acc = cutlass.Array(cutlass.Float32, D // 2, alignment=16)
-    dv_acc.store(_zeros(D // 2))
-    dk_acc.store(_zeros(D // 2))
+    # With a literal 0.0, cutlass-dsl 4.9 materializes these zeros in the kernel prologue, ahead of the warp-role branch and
+    # setmaxnreg; ptxas then spills them and the accumulators live on the stack for the whole loop.
+    zero = opaque_f32_zero()
+    dv_acc.store(cutlass.Vector.from_elements(tuple(zero for _ in range(D // 2)), cutlass.Float32))
+    dk_acc.store(cutlass.Vector.from_elements(tuple(zero for _ in range(D // 2)), cutlass.Float32))
     kv_row0 = kv_tile * OWNED_ROWS + w * 64
     if count > 0:
         _wait(bars.a_full, cutlass.Int32(0))
