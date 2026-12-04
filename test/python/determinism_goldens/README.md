@@ -11308,9 +11308,53 @@ the three complete suites passed 166 cases. UE5M3 coverage includes dense
 and discrete weights, independent scale decoding, cross-layout comparisons,
 replay, changed-input graphs, empty experts, K tails, and RHT output scales.
 Payload and scale replay retain exact byte comparisons. Atomic dprob/dbias
-are checked numerically, not claimed bitwise deterministic. This does not
-qualify new tiles, M512/B-reuse, other activations, or deterministic dprob
-on SM107. No new golden bytes are introduced.
+are checked numerically, not claimed bitwise deterministic. This earlier run
+did not qualify new tiles, M512/B-reuse, other activations, or deterministic
+dprob on SM107. The following section records the deterministic follow-up.
+No new golden bytes are introduced.
+
+### SM107 canonical dGLU deterministic dprob - 2026-12-03
+
+After integrating the upstream deterministic dprob implementation, source
+`2264a799232685903847a40b9b28222e5517da47` was tested on NVIDIA VR NVL72
+(SM107), Torch `2.14.0a0+b2c75dd062.nv26.09`, CUDA 13.4, cuDNN 9.26.1 and
+CuTe DSL 4.8.0. Import checks confirmed the candidate FE package/kernel and
+the pinned TE Python/native build `fcaf8e9be2531ffaca66830c340adf5fc3c7c7cb`.
+
+The Rubin suite now checks deterministic dprob for MXFP8 and NVFP4 with
+E4M3/UE5M3 scales, dense/discrete weights, static/dynamic scheduling,
+N=128/384, and expert M=[256,0,512]. All 24 parameter combinations pass the
+independent numerical reference, cross-layout dprob byte comparison and
+three repeated launches. Changed-input graph tests also cover deterministic
+mode, including row-only MXFP8 outputs. Deterministic dbias remains rejected.
+The reference now returns the declared `-inf` amax identity for empty experts;
+an initial run exposed `torch.amax(empty)` in the reference, before output
+comparison. No kernel fix, tolerance relaxation, skip or xfail was used for
+that reference correction.
+
+Commands, from `test/python`:
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up.py \
+  gemm/cutedsl/test_grouped_gemm_dglu_gate_then_up_rubin.py \
+  gemm/cutedsl/test_grouped_gemm_dglu_bf16_determinism.py \
+  gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py -m "L0 or L1" -q -ra
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu.py -k deterministic -q -ra
+```
+
+The dGLU selection passes **111 cases with 40 skips**; the upstream
+deterministic selection passes **7 cases**. Forward GLU passes 143/72
+(passed/skipped), Hadamard layout/quant/determinism 186/104, and
+offsets/empty-wgrad/layout contracts 79/0. Total: **526 passed, 216 skipped,
+zero failures or xfails**. The pinned TE `test_grouped_mlp.py` selection
+`-k "canonical or glu_layout"` passes **124 cases**, including 23 UE5M3 cases.
+All 24 new deterministic dprob cases execute; none is skipped.
+
+This follow-up establishes numerical correctness and replay for these SM107
+configurations, not general batch invariance, distributed training,
+performance, sanitizer behavior or renewed SM100/103 qualification.
+No golden files were recorded or replaced.
+
 ## Paged per-tensor FP8 D64/D128/D256 forward — SM107 and SM120, 2026-11-30 (UTC)
 
 `test_sdpa_fp8_d512_paged_determinism.py::test_fp8_paged_replay_and_batch_invariance`
