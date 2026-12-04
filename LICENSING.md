@@ -27,6 +27,10 @@ batch-invariant quantizers, the reduction engine and the floating-point interfac
 quantizers in `test/python/quantize/batch_invariant/lean/` and its case generator adapt FlashInfer's as well. They retain the
 upstream Apache-2.0 license and attribution; entry 12 identifies the sources.
 
+The batch-invariant attention class in `python/cudnn/sdpa/batch_invariant/` adapts FlashInfer's batch-invariant
+attention kernels, specification, fixup and fixed-launch sizing, with its own copy of the reduction engine and the
+floating-point interface. It retains the upstream Apache-2.0 license and attribution; entry 12 identifies the sources.
+
 ## Apache-2.0 modifications to existing licensed code
 
 The OSS warning cleanup licenses its NVIDIA modifications under Apache-2.0,

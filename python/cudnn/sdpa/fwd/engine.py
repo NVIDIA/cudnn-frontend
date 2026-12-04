@@ -148,4 +148,13 @@ def FrostSdpaFwdEngines(ids) -> List[FrostSdpaFwdEngine]:
     for spec in ENGINE_SPECS:
         if spec.name in ids:
             engines.append(FrostSdpaFwdEngine(spec, ids[spec.name]))
+    from ..batch_invariant._match import NAME as BATCH_INVARIANT_CLASS
+
+    if BATCH_INVARIANT_CLASS in ids:
+        # the SM100 / SM103 / SM107 batch-invariant class: an engine of its own kernels, not an EngineSpec row
+        from ..batch_invariant.engine import BatchInvariantSdpaEngine
+
+        engine = BatchInvariantSdpaEngine()
+        engine.engine_id = ids[BATCH_INVARIANT_CLASS]
+        engines.append(engine)
     return engines

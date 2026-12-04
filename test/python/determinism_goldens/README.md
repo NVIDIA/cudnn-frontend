@@ -72,26 +72,32 @@ From `test/python`, the following passed all 22 cases (12 L0, 10 L1) on H200; th
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
 
-### SM100 / SM103 batch-invariant SDPA forward
+### SM100 / SM103 / SM107 batch-invariant SDPA forward
 
-Engines 20572 (`sdpa_fwd_sm100_bi`) and 20573 (`sdpa_fwd_sm100_bi_swap`, its swap-AB decode placement, compared
-row for row with 20572 in the paged-decode phases and the every-plan check) passed the same suite on a cc 10.0 part (183 GB, PyTorch 2.14.1+cu130, cuDNN
-9.24.0, CuTe DSL 4.8.0): the phase matrix above with the dense padded prefill as the reference layout (THD-Q, dense-Q
-paged and chunked layouts compared with it), every offered plan including the split placement, permuted / isolated /
-duplicated batches, CUDA Graph replay, SM counts 1, 8 and 1000 in the planner, the note-timing and no-fallback checks,
-FP16 and BF16 at D128, BF16 at D64 and with sinks and a 200-key left window, and BF16 D256 paged decode on 20573
-(`test_decode_only_head_dims`: every plan, batch order, sub-batches, duplicates, FP64 tolerance). A byte hash of O and Stats over 16
-configurations (FP16 / BF16, D64 / D128, with and without a sink, dense prefill and paged decode) matched between a
-B200 (cc 10.0) and a B300 (cc 10.3).
+Engine 20579 (`sdpa_fwd_sm100_bi_class`, FlashInfer's batch-invariant attention class) kept O and FP32 Stats bytewise
+across every phase, layout, batch and launch on a cc 10.0 part (148 SMs, PyTorch 2.13.0+cu130, cuDNN 9.28.1, CuTe DSL
+4.8.1, TVM-FFI 0.1.13.post3). Engines 20572 and 20573, the earlier SM100 / SM103 class and its swap-AB decode placement, are retired; this
+engine replaces them.
 
-On SM103, the full suite at `6d97555` (engine 20572 alone, before 20573) passed on a B300 SXM6 AC (cc 10.3, 148 SMs,
-driver 615.71.10, PyTorch 2.14.1+cu130, cuDNN 9.29.0, CuTe DSL 4.8.0): **30 passed, 9 skipped**. This run includes the
-THD independent-origins cases, the declines for D96 and FP8 K/V, and the explicit chunk-split launch-grid check. Engine 20573 was
-not run on SM103.
+| Check | Measured result |
+| --- | --- |
+| The note's suite above (`test_sdpa_fwd_bi.py`): the phase matrix with THD prefill as the reference layout, THD ports at independent origins, permuted / isolated / duplicated batches, CUDA Graph replay, SM counts 1, 8 and 1000, note timing, no fallback, keyless rows, fresh-process plan restore; BF16 at D64, D128 and D256, with sinks and a 200-key left window | All rows matched bytewise |
+| FlashInfer `batch_invariant=True` paged prefill, ragged prefill and paged decode (FlashInfer 2464c35d8) on the same requests, D64 / D128 / D256, causal and non-causal, sinks, a 200-key window | Matched bytewise, O and base-2 LSE |
+| Page sizes 1 to 128, NHD and HND pages, one or two page tables, ragged and dense K/V, THD ports at independent int32 / int64 origins with spare tokens between sequences, dense BHSD ports | Matched bytewise; no gap row written |
+| Chunked prefill (cuts at 300, 512, 1099), rows without a key (a request without keys, a causal request with fewer keys than query tokens), a launch whose split plan exceeds its partials budget, replays over new lengths | Matched bytewise; empty rows store O = +0 and Stats = -inf or the sink logit |
+| A batch's requests inside a batch of more than 1,024 Q tiles (the device planner takes it in several rounds) | Matched bytewise |
+| FlashInfer parity at planner extremes (not in the suite: FlashInfer 2464c35d8 on the same requests): 1,024 Q tiles in one round, 1,120 and 1,088 ragged Q tiles over several rounds (D64 / D128, causal, windowed with sinks, non-causal), D256 decode of 1,100 requests of 100 to 1,500 keys (every multi-chunk tile split), D128 decode of 16 x 32K keys (8,192 split units) | 22 of 22 matched bytewise |
+| FP64 reference | max abs O error below 2e-2, Stats below 1e-4 |
 
 ```bash
-pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/sdpa/batch_invariant/goldens" \
+    python -m pytest -n0 -q -rs -m 'L0 or L1' sdpa/batch_invariant/ sdpa/frost/test_sdpa_fwd_bi.py
 ```
+
+With FlashInfer at the port's commit importable (for the parity cases): 84 passed, 12 skipped. The skips are FP16, D512
+and D192 / V128, which are outside the class, and the SM90 class's D128 body-placement cases.
+
+SM103 and SM107 are unverified.
 
 ### SM90 paged MLA decode forward
 

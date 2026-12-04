@@ -692,6 +692,21 @@ instead of running a non-invariant plan. The class and its proofs are described 
 [the SM90 support page](../../python/cudnn/sdpa/frost/support/sm90.md#batch-invariant-class) and
 [determinism](determinism.md#sm90-batch-invariant-sdpa-forward).
 
+#### Batch-invariant forward (SM100 / SM103 / SM107)
+
+On Blackwell (cc 10.0, 10.3 and 10.7) the same note selects `sdpa_fwd_sm100_bi_class`, FlashInfer's batch-invariant
+attention class, and the backend is not consulted. A token's O and Stats bits depend only on its own Q, K, V, position,
+window and head, and equal those of FlashInfer's `batch_invariant=True` paged decode, paged prefill and ragged prefill
+wrappers: a rollout through FlashInfer and a training forward through this graph store the same bits for the same
+token. The engine serves BF16 Q/K/V/O at D64, D128 and D256 (GQA groups 1 to 128): dense or THD queries over dense,
+ragged or paged K/V (one or two page tables, page sizes 1 to 128), every port at its own origins, bottom-right causal
+masks with an optional left window or no mask, per-sequence lengths, sinks, and Stats in base e or base 2, with a
+positive float `attn_scale`. It takes no knobs: each execute plans its work on the device from the lengths, offsets and
+page tables in the bound buffers, so a captured CUDA graph replays over new lengths. A row without a key stores O = +0
+and Stats = -inf, or the sink logit. A graph it cannot serve raises `cudnnGraphNotSupportedError`. See
+[the SM100 support page](../../python/cudnn/sdpa/frost/support/sm100.md#batch-invariant-class) and
+[determinism](determinism.md#sm100--sm103--sm107-batch-invariant-sdpa-forward).
+
 ### SDPA FP16/BF16 Backward
 
 This operation computes gradient tensors for scaled dot product attention (SDPA) using the FlashAttention-2 algorithm as described in the paper [FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning](https://arxiv.org/abs/2307.08691). You are required to pass the stats tensor from the forward operation to the backward operation as input.

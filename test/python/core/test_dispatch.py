@@ -1148,14 +1148,17 @@ def test_every_engine_spec_has_a_manifest_slot():
     Only families whose engines are enumerable without a device are checked;
     the point is that the two lists cannot drift apart unnoticed."""
     from cudnn.engines import manifest
+    from cudnn.sdpa.batch_invariant._match import NAME as SDPA_BATCH_INVARIANT_CLASS
 
+    # Slots the family factory builds from an engine of its own rather than from an EngineSpec row.
+    factory_built = {"frost_sdpa_fwd": {SDPA_BATCH_INVARIANT_CLASS}, "frost_sdpa_bwd": set()}
     for family, spec_names in (
         (_family("frost_sdpa_fwd"), _spec_names("cudnn.sdpa.fwd.engines")),
         (_family("frost_sdpa_bwd"), _spec_names("cudnn.sdpa.bwd.engines")),
     ):
         missing = spec_names - set(family.slots)
         assert not missing, f"{family.name}: specs with no manifest slot: {sorted(missing)}"
-        stale = set(family.slots) - spec_names
+        stale = set(family.slots) - spec_names - factory_built[family.name]
         assert not stale, f"{family.name}: slots naming no spec: {sorted(stale)} (never reuse a slot; leave it retired)"
 
     slots = [s.slot for f in manifest.MANIFEST for s in f.slots.values()]

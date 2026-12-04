@@ -130,8 +130,6 @@ from .kernels.sm100.d128_fp8_swap_ab import contract as _small_fp8_swap_ab
 from .kernels.sm100.small_fp8_contract import in_domain as _sm100_small_fp8_domain
 from .kernels.sm100.d192_f16_multi_q import contract as _d192_half_multi_q
 from .kernels.sm100.d128_f16_single_q import contract as _half_single_q
-from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi_owner
-from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
 from .kernels.sm100.d64_f16_quadrant import contract as _half_quadrant
 
@@ -2044,7 +2042,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "KV_CHUNK_SPLIT=1 (one absolute KV chunk per CTA) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:
         # The launch checks below must see the split count lower() launches: the graph's absolute chunk count.
-        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):
+        for owner in (_sm90_bi_owner,):
             if capabilities.implementation == owner.NAME and owner.split_domain(facts):
                 knobs = replace(knobs, split_kv=owner.chunk_count(facts))
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
@@ -2736,7 +2734,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             if facts.batch_invariant
             else "a batch-invariant row serves only graphs that request the BATCH_INVARIANT numerical note"
         )
-    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):
+    for owner in (_sm90_d64_owner, _sm90_three_wg_owner, _sm90_d128_owner, _sm90_bi_owner):
         if capabilities.implementation == owner.NAME:
             reason = owner.mismatch(facts, knobs)
             if reason is not None:
@@ -3534,29 +3532,7 @@ def _sm100_d192_half_specs():
         )
         for caps, host in ((multi_q, multi_q_host), (single_q, single_q_host))
     )
-    # The SM100 / SM103 batch-invariant class: the single-Q body at D64 / D128, dense, padded or THD queries over dense or
-    # paged K/V, unbiased; _sm100_bi_owner.mismatch holds the rest.
-    bi_shapes = frozenset({(64, 64), (128, 128)})
-    bi = replace(
-        single_q,
-        implementation=_sm100_bi_owner.NAME,
-        d_shapes=bi_shapes,
-        d_pad_multiple=0,  # exact D64 and D128, no envelope
-        mixed_fp8_kv_d_shapes=frozenset(),
-        paged_d_shapes=bi_shapes,
-        split_d_shapes=bi_shapes,
-        pack_gqa_d_shapes=bi_shapes,
-        thd_pack_gqa_d_shapes=bi_shapes,
-        zero_scale=False,  # the class needs a positive scale
-        batch_invariant=True,
-    )
-    bi_spec = EngineSpec(
-        _sm100_bi_owner.NAME,
-        bi,
-        partial(_sm100_bi_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
-        packed_hn_stats_override=single_q_host.PACKED_HN_STATS_OVERRIDE,
-    )
-    return specs + (bi_spec,)
+    return specs
 
 
 def _resolve_sm100_multi_q_geometry(facts, knobs, *, d_flavor):
@@ -3712,20 +3688,6 @@ def _sm100_d256_specs():
         # (d256_f16_swap_ab.contract.cluster_reduce_decline, read by mismatch()).
         cluster_reduces=frozenset({False, True}),
     )
-    # The swap-AB decode placement of the SM100 batch-invariant class: exact D64 / D128 (both on the 128-wide envelope) or
-    # D256 over paged K/V, dense queries, at most eight live rows; _sm100_bi_swap_owner.mismatch holds the rest.
-    bi_shapes = frozenset({(64, 64), (128, 128), (256, 256)})
-    bi_swap = replace(
-        swap_ab,
-        implementation=_sm100_bi_swap_owner.NAME,
-        d_shapes=bi_shapes,
-        paged_d_shapes=bi_shapes,
-        split_d_shapes=bi_shapes,
-        tile_ms=frozenset({16}),
-        cluster_reduces=frozenset({False}),
-        zero_scale=False,  # the class needs a positive scale
-        batch_invariant=True,
-    )
     return (
         EngineSpec(
             _D256_LOOKAHEAD,
@@ -3734,7 +3696,6 @@ def _sm100_d256_specs():
             packed_hn_stats_override=lookahead_host.PACKED_HN_STATS_OVERRIDE,
         ),
         EngineSpec(_D256_SWAP_AB, swap_ab, lower_swap_ab),
-        EngineSpec(_sm100_bi_swap_owner.NAME, bi_swap, partial(_sm100_bi_swap_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs)),
     )
 
 
@@ -5706,12 +5667,6 @@ def lower_dsl_prefill(
             # port's offsets: its setup launch builds per-sequence K/V/O maps at the origins.
             facts.thd
             and lowering_row_name == "sdpa_fwd_prefill_sm90"
-        )
-        or (
-            # The SM100 batch-invariant class lowers every THD graph to the fused one-CTA single-Q leg, which reads each
-            # port's origins whatever its head grouping, sink or window.
-            facts.thd
-            and getattr(selected_kernel, "implementation", None) == _sm100_bi_owner.NAME
         )
     ):
         from .thd_origins import graph_origin_specs

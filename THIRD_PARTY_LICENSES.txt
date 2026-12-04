@@ -397,6 +397,17 @@ The BF16 input generator in test/python/gemm/batch_invariant/test_flashinfer_int
 adapts adv_bf16 from tests/gemm/test_batch_invariant_mm_bf16.py at the same
 revision. The fixture selects the device to which the generated inputs are copied.
 
+The batch-invariant attention class in python/cudnn/sdpa/batch_invariant/ adapts Apache-2.0
+sources from FlashInfer at commit 2464c35d8c61b499b2e96d4259d9387379415539: the specification,
+table layout, LSE member, split-KV fixup and row body from flashinfer/attention/batch_invariant/
+(spec.py, plan.py, lse.py, fixup.py, blocks/), the bf16 K-fold of
+flashinfer/gemm/batch_invariant/spec.py, the fixed-launch sizing and launch sequence of
+flashinfer/attention/batch_invariant/engine.py, its own copy of the canonical reduction
+engine (canon.py, from flashinfer/batch_invariant/canon.py) and the exact, symbolic and CuTe
+floating-point interfaces (fp_interface/, from flashinfer/batch_invariant/fp_interface/). Each adapted file keeps its upstream notice. The
+cuDNN Frontend port plans each launch on the device, binds graph tensors at their own origins and
+compiles through its own compiler interface; it replaces FlashInfer's wrappers and host planner.
+
 The FP8 split-K projection kernel for decode rows in
 python/cudnn/gemm/frost/projection_decode/kernel/fp8_projection_decode_e4m3.py
 is derived from FlashInfer's cluster split-K dense GEMM kernel

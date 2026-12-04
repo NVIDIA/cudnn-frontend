@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103) through the public graph API.
+"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103 / SM107) through the public graph API.
 
 One token-level problem -- requests whose lengths cross the class's 512-key chunks -- runs through every graph form
 that requests the ``BATCH_INVARIANT`` numerical note. A segment ``(request, q_lo, kv_len)`` runs the request's query
@@ -18,19 +18,29 @@ import torch
 import cudnn
 from frost_test_utils import _SM, requires_dsl
 
-# Per arch: the class's engine, whether it serves THD queries, its head dims besides 128, and whether its split
-# placement serves THD queries over paged K/V.
+# Per arch: the class's engine, whether it serves THD queries, its head dims besides 128, whether its split placement
+# serves THD queries over paged K/V, and its dtypes. SM100 / SM103 / SM107 run one class (its own engine), which plans its
+# placements on the device per execute: one plan per graph, no KV_CHUNK_SPLIT knob.
+_SM100_CLASS = ("sdpa_fwd_sm100_bi_class", True, (64, 256), False, (torch.bfloat16,))
 _CLASSES = {
-    90: ("sdpa_fwd_sm90_bi", True, (64, 256, 512, (192, 128)), True),
-    100: ("sdpa_fwd_sm100_bi", True, (64,), False),
-    103: ("sdpa_fwd_sm100_bi", True, (64,), False),
+    90: ("sdpa_fwd_sm90_bi", True, (64, 256, 512, (192, 128)), True, (torch.bfloat16, torch.float16)),
+    100: _SM100_CLASS,
+    103: _SM100_CLASS,
+    107: _SM100_CLASS,
 }
-pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100 or SM103")]
+pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100, SM103 or SM107")]
 
-BI, THD_Q, EXTRA_DIMS, THD_SPLIT = _CLASSES.get(_SM, (None, False, (), False))
+BI, THD_Q, EXTRA_DIMS, THD_SPLIT, DTYPES = _CLASSES.get(_SM, (None, False, (), False, ()))
+#: Whether the class's plans include the KV_CHUNK_SPLIT placement (the SM90 class's knob).
+CHUNK_SPLIT_PLANS = _SM == 90
+
+
+def _require_dtype(dtype):
+    if dtype not in DTYPES:
+        pytest.skip(f"{dtype} is outside this arch's class")
+
+
 THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if THD_SPLIT else set()
-# Head dims the class serves for paged decode only (its swap-AB placement; no prefill placement yet).
-DECODE_ONLY_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
 
@@ -344,6 +354,7 @@ def _check_phases(dtype, d, sink_value=None, window=None):
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_phases_agree_d128(dtype):
+    _require_dtype(dtype)
     _check_phases(dtype, 128)
 
 
@@ -351,6 +362,7 @@ def test_phases_agree_d128(dtype):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("d", [64, 256, 512, (192, 128)], ids=["64", "256", "512", "192x128"])
 def test_phases_agree_head_dims(d, dtype):
+    _require_dtype(dtype)
     if d not in EXTRA_DIMS:
         pytest.skip(f"head dim {d} is outside this arch's class")
     _check_phases(dtype, d)
@@ -359,6 +371,7 @@ def test_phases_agree_head_dims(d, dtype):
 @pytest.mark.L1
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_phases_agree_with_sink_and_window(dtype):
+    _require_dtype(dtype)
     _check_phases(dtype, 128, sink_value=3.0, window=200)
 
 
@@ -407,31 +420,6 @@ def test_batch_composition_plans_and_replay():
     for order in ([3, 0, 2, 1], [1], [0, 0, 2], [2, 1, 1, 3, 0]):
         segments = [(r, 0, reqs[r][0].shape[0]) for r in order]
         _assert_rows_equal(reference, _layout()(reqs, segments, d, dtype).launch(), f"batch order {order}")
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize("d", [256])
-def test_decode_only_head_dims(d):
-    """A decode-only head dim keeps each row's bits across every offered plan (fused and split), batch order,
-    sub-batches and duplicates, and stays within the usual tolerance of FP64."""
-    if d not in DECODE_ONLY_DIMS:
-        pytest.skip(f"head dim {d} has no decode-only placement on this arch")
-    dtype = torch.bfloat16
-    reqs = _problem(dtype, d)
-    n = reqs[0][0].shape[0]
-    decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, n - 1)] + [(1, 516, 517), (2, 63, 64), (3, 0, 1)]
-    base = _dense(reqs, decode, d, dtype, page=64)
-    reference = base.launch()
-    exact = _reference(reqs, d)
-    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
-    assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
-    split_seen = False
-    for plan in base.plans:
-        split_seen |= base.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
-        _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
-    assert split_seen
-    for order in (decode[::-1], decode[5:6], decode + decode[:3]):
-        _assert_rows_equal(reference, _dense(reqs, order, d, dtype, page=64).launch(), f"segments {order}")
 
 
 @pytest.mark.L0
@@ -555,10 +543,10 @@ def test_unserved_request_raises_instead_of_falling_back(when):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's admission")
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's admission")
 @pytest.mark.parametrize("case", ["d96", "fp8_kv"])
 def test_note_declines_what_the_class_does_not_serve(case):
-    """The class serves exact D64 / D128 with half K/V: a D96 graph and BF16 Q over FP8 K/V get no plan from the note."""
+    """The class serves D64 / D128 / D256 with bf16 K/V: a D96 graph and BF16 Q over FP8 K/V get no plan from the note."""
     d = 96 if case == "d96" else 128
     io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case == "fp8_kv" else cudnn.data_type.BFLOAT16
     g = _graph(torch.bfloat16)
@@ -576,72 +564,6 @@ def test_note_declines_what_the_class_does_not_serve(case):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's split launch")
-@pytest.mark.parametrize("batch", [1000, 1024])
-def test_explicit_chunk_split_respects_the_launch_grid(batch):
-    """KV_CHUNK_SPLIT=1 alone (no SPLIT_KV) is checked at the chunk count it launches: a natural-order paged decode over
-    65 chunks fits gridDim.z at batch 1000 (65,000 planes) and is declined at batch 1024 (66,560)."""
-    from cudnn.engines.manifest import family_for
-
-    d, page, pages = 128, 64, 520
-    g = _graph(torch.bfloat16)
-    q = g.tensor(dim=[batch, H_Q, 1, d], stride=[H_Q * d, d, H_Q * d, 1], data_type=cudnn.data_type.BFLOAT16)
-    k, v = (g.tensor(dim=[4, H_KV, page, d], stride=[H_KV * page * d, page * d, d, 1], data_type=cudnn.data_type.BFLOAT16) for _ in range(2))
-    tables = [g.tensor(dim=[batch, 1, pages, 1], stride=[pages, pages, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2)]
-    ql, kl = (g.tensor(dim=[batch, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2))
-    o, st = g.sdpa(
-        q=q,
-        k=k,
-        v=v,
-        generate_stats=True,
-        attn_scale=d**-0.5,
-        use_padding_mask=True,
-        seq_len_q=ql,
-        seq_len_kv=kl,
-        paged_attention_k_table=tables[0],
-        paged_attention_v_table=tables[1],
-        paged_attention_max_seq_len_kv=pages * page,
-    )
-    o.set_output(True).set_dim([batch, H_Q, 1, d]).set_stride([H_Q * d, d, H_Q * d, 1])
-    st.set_output(True).set_dim([batch, H_Q, 1, 1]).set_stride([H_Q, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
-    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
-    g.validate()
-    g.build_operation_graph()
-    knobs = {cudnn.knob_type.KV_CHUNK_SPLIT: 1, cudnn.knob_type.SCHED_POLICY: 0}
-    engine = family_for(g).offered_ids(g)[BI]
-    # A pinned record is admitted when its plan builds.
-    g.create_execution_plan(engine, knobs)
-    g.check_support()
-    if batch * 65 <= 65535:
-        g.build_plans()
-        return
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="gridDim"):
-        g.build_plans()
-
-
-@pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103), reason="the swap-AB decode placement is SM100 / SM103")
-@pytest.mark.parametrize("d", [64, 128, 256])
-@pytest.mark.parametrize("h_q, s_q", [(6, 2), (6, 1), (10, 1), (12, 1)], ids=["g3_s2", "g3_s1", "g5_s1", "g6_s1"])
-def test_every_advertised_decode_plan_builds(d, h_q, s_q):
-    """Every plan the note advertises for a dense-Q paged decode step builds, whatever the GQA group: a group the
-    placement's 16-row tile cannot pack is offered unpacked only."""
-    if d != 128 and d not in EXTRA_DIMS + DECODE_ONLY_DIMS:
-        pytest.skip(f"head dim {d} is outside this arch's class")
-    batch, page, pages = 2, 64, 16
-    g = _graph(torch.float16)
-    q = g.tensor(dim=[batch, h_q, s_q, d], stride=[h_q * s_q * d, s_q * d, d, 1], data_type=cudnn.data_type.HALF)
-    k, v = (g.tensor(dim=[batch * pages, H_KV, page, d], stride=[H_KV * page * d, page * d, d, 1], data_type=cudnn.data_type.HALF) for _ in range(2))
-    tables = [g.tensor(dim=[batch, 1, pages, 1], stride=[pages, pages, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2)]
-    ql, kl = (g.tensor(dim=[batch, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2))
-    paging = dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=pages * page)
-    o, st = _sdpa(g, q, k, v, ql, kl, d, **paging)
-    o.set_output(True).set_dim([batch, h_q, s_q, d]).set_stride([h_q * s_q * d, s_q * d, d, 1])
-    st.set_output(True).set_dim([batch, h_q, s_q, 1]).set_stride([h_q * s_q, s_q, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
-    assert len(_plans(g)) > 0
-
-
-@pytest.mark.L0
 @pytest.mark.parametrize(
     "dtype, sink_value",
     [(torch.bfloat16, None), (torch.bfloat16, 2.0), (torch.float16, 2.0)],
@@ -650,7 +572,8 @@ def test_every_advertised_decode_plan_builds(d, h_q, s_q):
 def test_every_plan_matches_the_fused_rows(dtype, sink_value):
     """Every plan the note offers for dense-Q graphs and THD-Q graphs over paged K/V -- the fused fold and the split
     placement (KV_CHUNK_SPLIT: one absolute chunk per CTA, then the ordered fixup), packed or not, in any scheduler
-    order -- stores the THD fused rows. Each decode form offers a split plan."""
+    order -- stores the THD fused rows. Where the class has the knob, each decode form offers a split plan."""
+    _require_dtype(dtype)
     d = 128
     reqs = _problem(dtype, d)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
@@ -668,7 +591,8 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value):
             if knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1:
                 split_labels.add(label)
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
+    if CHUNK_SPLIT_PLANS:
+        assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
 
 
 @pytest.mark.L0
@@ -689,6 +613,8 @@ def test_sm_count_does_not_change_bits(monkeypatch):
 def test_split_fold_matches_fused_past_one_fold_segment():
     """A decode step over 137 absolute chunks: the split plans' ordered fixup (folded in segments of slots) stores the
     fused fold's rows."""
+    if not CHUNK_SPLIT_PLANS:
+        pytest.skip("this arch's class plans its splits on the device: one plan, no KV_CHUNK_SPLIT knob")
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d, lengths=(70000,), seed=9)
     run = _dense(reqs, [(0, 69999, 70000)], d, dtype, page=64)
@@ -796,13 +722,10 @@ def test_keyless_row_stores_the_sink():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d", [128, 256])
-def test_keyless_paged_decode_row_stores_the_sink(d):
-    """Paged decode, where every class offers fused and split plans: a keyless row stores O = +0 and the sink logit as
-    Stats under every plan, and every plan stores the same bits."""
-    if d != 128 and d not in DECODE_ONLY_DIMS:
-        pytest.skip(f"head dim {d} has no decode-only placement on this arch")
-    dtype, b = torch.bfloat16, 2
+def test_keyless_paged_decode_row_stores_the_sink():
+    """Paged decode: a keyless row stores O = +0 and the sink logit as Stats under every plan the note offers (fused and
+    split where the class has the KV_CHUNK_SPLIT knob), and every plan stores the same bits."""
+    dtype, d, b = torch.bfloat16, 128, 2
     reqs = _problem(dtype, d)
     sink = torch.tensor([float("-inf"), 0.9375] * (H_Q // 2), device="cuda").view(1, H_Q, 1, 1)
     g, vp = _graph(dtype), {}
@@ -829,7 +752,7 @@ def test_keyless_paged_decode_row_stores_the_sink(d):
     vp[o], vp[st] = out["o"], out["stats"]
     run = _Run(g, vp, out, [], _plans(g))
     splits = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for plan in run.plans}
-    assert splits == {0, 1}, splits
+    assert splits == ({0, 1} if CHUNK_SPLIT_PLANS else {0}), splits
     first = None
     for plan in run.plans:
         run.launch(plan)
@@ -900,7 +823,7 @@ def test_every_plan_restores_precompiled_in_a_fresh_process(tmp_path):
     """Every plan the note offers, the split placement's ordered fixup included, serializes with all its kernels: a fresh
     process with an empty compiled cache restores it with compilation refused and stores the same bits."""
     produced = _serdes_child(tmp_path / "producer_cache", "produce", tmp_path)
-    assert any(p["split"] for p in produced.values()), produced
+    assert any(p["split"] for p in produced.values()) or not CHUNK_SPLIT_PLANS, produced
     restored = _serdes_child(tmp_path / "consumer_cache", "consume", tmp_path, *produced)
     for i, plan in produced.items():
         assert restored[i]["digest"] == plan["digest"], plan["name"]
