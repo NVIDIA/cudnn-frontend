@@ -384,6 +384,16 @@ def test_unmasked_baseline_is_accepted_by_every_row():
         assert _probe(kind)(spec.capabilities, facts) is None, spec.name
 
 
+def test_every_row_declines_when_the_dsl_targets_another_part(monkeypatch):
+    """The DSL compiles for CUDA device 0: on a host whose device 0 is another part, no row lists for the current device."""
+    from cudnn.frost import device
+
+    reason = "CuTe DSL compiles for CUDA device 0"
+    monkeypatch.setattr(device, "dsl_target_error", lambda: reason)
+    for kind, spec in _rows():
+        assert _probe(kind)(spec.capabilities, legal_facts(kind, spec.capabilities, **band_unmasked())) == reason, spec.name
+
+
 def test_band_support_rejects_unknown_or_empty_axis_claims():
     with pytest.raises(ValueError):
         band.BandSupport(right=frozenset({"sometimes"}))
