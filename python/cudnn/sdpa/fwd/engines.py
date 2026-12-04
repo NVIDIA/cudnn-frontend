@@ -4089,6 +4089,8 @@ def _sm107_bi_spec():
         shared,
         implementation=_sm107_bi_owner.NAME,
         d_shapes=bi_shapes,
+        d_pad_multiple=0,  # exact D64 and D128, no envelope
+        mixed_fp8_kv_d_shapes=frozenset(),
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
         pack_gqa_d_shapes=bi_shapes,

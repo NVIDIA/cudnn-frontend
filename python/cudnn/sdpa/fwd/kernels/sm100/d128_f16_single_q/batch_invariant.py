@@ -94,6 +94,13 @@ def class_mismatch(facts, knobs):
     """The class's rules on a graph its architecture serves; shared with the Rubin row, which runs this body too."""
     if max(facts.d_qk, facts.d_v) > 128:
         return "the SM100 batch-invariant class serves head dims up to 128"
+    # The row's capabilities say the same; the Rubin row derives from a body whose own exclusions key on its name.
+    if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128)):
+        return "the SM100 batch-invariant class serves exact D64 and D128, no padded envelope"
+    if not facts.uniform_dtype:
+        return "the batch-invariant class takes Q, K, V and O of one half type (no mixed FP8 K/V)"
+    if facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp:
+        return "the batch-invariant class has no additive bias, KV mask or score side outputs"
     if facts.softmax_precision is not None and facts.softmax_precision != data_type.FLOAT:
         return "the batch-invariant class computes the softmax in FP32"
     # An omitted scale is 1/sqrt(d_qk).

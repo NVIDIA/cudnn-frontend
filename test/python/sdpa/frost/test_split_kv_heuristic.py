@@ -323,6 +323,33 @@ def _bi_plans(**kw):
     return [(names[p.engine_id], p.knobs) for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)]
 
 
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3), (10, 7)])
+def test_bi_class_admits_the_same_graphs_on_every_blackwell_arch(device_cc):
+    """The SM100 class and its Rubin row admit exact D64 / D128 half graphs and decline additive bias, a KV mask, score side
+    outputs, padded head dims and mixed FP8 K/V alike (the Rubin row derives from a body whose exclusions key on its name)."""
+    from cudnn import data_type
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.heuristics import recommend
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
+    offered = {name: family.engine_id + slot.slot for name, slot in family.slots.items()}
+    names = {engine_id: name for name, engine_id in offered.items()}
+    bi = "sdpa_fwd_sm107_bi" if device_cc == (10, 7) else "sdpa_fwd_sm100_bi"
+
+    def plans(**kw):
+        facts = dict(b=2, h_q=8, h_kv=2, s_q=128, s_kv=128, d_qk=64, d_v=64, dtype=data_type.BFLOAT16, causal=True, bottom_right=True)
+        facts.update(wants_stats=True, batch_invariant=True, device_cc=device_cc, device_sm_count=148, **kw)
+        return {names[p.engine_id] for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)}
+
+    assert plans() == {bi} and plans(d_qk=128, d_v=128) == {bi}
+    assert plans(has_bias=True) == set()
+    assert plans(has_kv_mask=True) == set()
+    assert plans(has_score_max=True) == set()
+    assert plans(d_qk=96, d_v=96) == set()
+    assert plans(d_qk=128, d_v=128, kv_dtype=data_type.FP8_E4M3, uniform_dtype=False) == set()
+
+
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("group", [4, 6, 8])
 @pytest.mark.parametrize("batch", [1, 4, 16, 100])
