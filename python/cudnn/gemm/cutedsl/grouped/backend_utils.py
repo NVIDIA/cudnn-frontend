@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 from contextlib import contextmanager, nullcontext
 from enum import Enum
@@ -10,6 +11,7 @@ from typing import Iterator, Optional, Sequence, Tuple
 
 from cuda.bindings import driver as cuda
 
+from cudnn._torch_stream import device_context
 from cudnn.api_base import ceil_div
 from cudnn.tensor_adapter import default_stream, get_device, get_shape, get_strides, is_torch_tensor
 
@@ -216,6 +218,42 @@ def wrapper_operand_meta(tensor):
         return tensor
     device = get_device(tensor)
     return (get_shape(tensor), get_strides(tensor), tensor.dtype, device.type, device.index)
+
+
+def operand_device_index(tensor) -> Optional[int]:
+    """CUDA ordinal of a torch operand; None for anything else (JAX arrays, None), which keeps the current device."""
+    if is_torch_tensor(tensor) and tensor.is_cuda:
+        return tensor.device.index
+    return None
+
+
+def operand_device_scope(index: Optional[int]):
+    """Make GPU ``index`` current for the block and restore the caller's device after; a no-op for None."""
+    return nullcontext() if index is None else device_context(index)
+
+
+def on_operand_device(method):
+    """An API method that runs with its operands' GPU (``self._device_index``, see ``operand_device_index``) current:
+    the architecture it reads (Rubin twin or SM100 kernel), its support checks, its compile and its default stream are
+    that GPU's, not the caller's current one, whose device is restored on return."""
+
+    @functools.wraps(method)
+    def run(self, *args, **kwargs):
+        with operand_device_scope(getattr(self, "_device_index", None)):
+            return method(self, *args, **kwargs)
+
+    return run
+
+
+def wrapper_on_operand_device(wrapper):
+    """A wrapper that runs with its torch ``a_tensor``'s GPU current (see ``on_operand_device``)."""
+
+    @functools.wraps(wrapper)
+    def run(*args, **kwargs):
+        with operand_device_scope(operand_device_index(args[0] if args else kwargs.get("a_tensor"))):
+            return wrapper(*args, **kwargs)
+
+    return run
 
 
 def row_major_layout(rows, cols, canonical):
