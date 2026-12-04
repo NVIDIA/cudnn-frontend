@@ -799,6 +799,19 @@ class Graph : public ICudnn, public INode {
         return update_cuda_graph(handle, tensor_uid_to_pointer_map, workspace, cudnn_cuda_graph);
     }
 
+    // Rejects a node of the wrong type before a type-specific CUDA call on it. A graph that populate_cuda_graph() did
+    // not record is then refused without leaving a CUDA runtime error pending on the calling thread.
+    error_t
+    expect_cuda_graph_node_type_(cudaGraphNode_t node, cudaGraphNodeType expected) const {
+        cudaGraphNodeType type;
+        _CUDNN_CHECK_CUDA_ERROR(detail::cuda_graph_node_get_type(node, &type));
+        RETURN_CUDNN_FRONTEND_ERROR_IF(type != expected,
+                                       error_code_t::INVALID_VALUE,
+                                       "cudnn_cuda_graph does not have the node layout that populate_cuda_graph() "
+                                       "records.");
+        return {error_code_t::OK, ""};
+    }
+
     error_t
     update_cuda_graph(cudnnHandle_t handle,
                       std::unordered_map<Tensor_attributes::uid_t, void *> &caller_uid_to_device_ptrs,
@@ -853,6 +866,7 @@ class Graph : public ICudnn, public INode {
 
             // 0 means memcpy
             if (operation_type == 0) {
+                CHECK_CUDNN_FRONTEND_ERROR(expect_cuda_graph_node_type_(current_node, cudaGraphNodeTypeMemcpy));
                 float const *source = host_copy_source_(uid);
                 RETURN_CUDNN_FRONTEND_ERROR_IF(source == nullptr,
                                                error_code_t::INVALID_VALUE,
@@ -866,6 +880,7 @@ class Graph : public ICudnn, public INode {
             }
             // 1 means memset
             else if (operation_type == 1) {
+                CHECK_CUDNN_FRONTEND_ERROR(expect_cuda_graph_node_type_(current_node, cudaGraphNodeTypeMemset));
                 // offset from workspace
                 void *device_ptr    = static_cast<char *>(workspace) + offset;
                 int64_t memset_size = static_cast<int64_t>(vec_data[0]);
@@ -914,6 +929,7 @@ class Graph : public ICudnn, public INode {
         ///////////////////
         //// BE GRAPH ////
         ///////////////////
+        CHECK_CUDNN_FRONTEND_ERROR(expect_cuda_graph_node_type_(current_node, cudaGraphNodeTypeGraph));
         cudaGraph_t backend_cuda_graph;
         _CUDNN_CHECK_CUDA_ERROR(detail::cuda_graph_child_graph_node_get_graph(current_node, &backend_cuda_graph));
 
