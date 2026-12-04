@@ -62,6 +62,9 @@ def _fold_ascending(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexp
     lane, warp = tid % 32, tid // 32
     big_m, big_l = neg_inf, zero
     loaded_o = cutlass.Array(cutlass.Float32, GROUP_ASCENDING * cols, alignment=4)
+    # Each segment folds only through its last live slot (L > 0): an empty slot after it merges as an exact identity (a1 = 1,
+    # a2 = 0), and a split sized by a graph's capacity carries whole segments of them.
+    s_last = cutlass.Array(cutlass.Int32, THREADS // 32, alignment=16, space=cutlass.AddressSpace.smem)
     for seg in cutlass.range((n_splits + THREADS - 1) // THREADS, unroll=1):
         base = seg * THREADS
         k = base + tid
@@ -69,6 +72,13 @@ def _fold_ascending(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexp
         if k < n_splits:
             plane = batch + k * b_count
             m_k, l_k = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
+        last = cutlass.Int32(-1)
+        if l_k != zero:
+            last = tid
+        for off in cutlass.range_constexpr(5):
+            last = cute.math.max(
+                last, cutlass.Int32(nvvm.shfl_sync(thread_mask=0xFFFFFFFF, val=last, offset=16 >> off, mask_and_clamp=0x1F, kind=nvvm.Shfl.BFLY))
+            )
         # Inclusive prefix max over the segment (warp scan, then the earlier warps' totals), then the carried max.
         x = m_k
         for off in cutlass.range_constexpr(5):
@@ -77,6 +87,7 @@ def _fold_ascending(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexp
                 x = cute.arch.fmax(x, y)
         if lane == 31:
             s_warp[warp] = x
+            s_last[warp] = last
         cute.arch.barrier()
         for w in cutlass.range_constexpr(THREADS // 32):
             if w < warp:
@@ -94,9 +105,9 @@ def _fold_ascending(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexp
             a2 = fp_rn.ex2(fp_rn.add(m_k, -top))
         s_a1[tid], s_a2[tid], s_l[tid] = a1, a2, l_k
         cute.arch.barrier()
-        count = n_splits - base
-        if count > THREADS:
-            count = cutlass.Int32(THREADS)
+        count = cutlass.Int32(0)
+        for w in cutlass.range_constexpr(THREADS // 32):
+            count = cute.math.max(count, s_last[w] + 1)
         for g in cutlass.range((count + GROUP_ASCENDING - 1) // GROUP_ASCENDING, unroll=1):
             for kk in cutlass.range_constexpr(GROUP_ASCENDING):
                 idx = g * GROUP_ASCENDING + kk
@@ -115,7 +126,8 @@ def _fold_ascending(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexp
                         d = tid + i * THREADS
                         if d < d_v:
                             acc[i] = fp_rn.fma(loaded_o[kk * cols + i], f2, fp_rn.mul(acc[i], f1))
-        big_m = s_top[count - 1]
+        if count > 0:
+            big_m = s_top[count - 1]
         cute.arch.barrier()
     return big_m, big_l
 
