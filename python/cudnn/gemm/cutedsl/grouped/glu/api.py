@@ -43,6 +43,7 @@ from typing import Any, Literal, Tuple, Optional, overload
 
 import cutlass
 
+from cudnn._torch_stream import device_context
 from cudnn.api_base import APIBase, TupleDict, ceil_div, get_device_type
 from cudnn.datatypes import _convert_to_cutlass_data_type
 from cudnn.cpp_launcher import cpp_launched
@@ -1713,14 +1714,16 @@ def grouped_gemm_glu_forward(
     """
     args = dict(locals())
     major, minor = _operand_capability(a_tensor, "grouped_gemm_glu_forward")
-    if has_tcgen05(major):
-        args["mma_tiler_mn"] = (256, 256) if mma_tiler_mn is None else mma_tiler_mn
-        args["use_dynamic_sched"] = bool(use_dynamic_sched)
-        return grouped_gemm_glu_wrapper_sm100(**args)
-    if has_wgmma(major):
-        _check_sm90_glu_arguments(args)
-        args["use_dynamic_sched"] = True
-        return _grouped_gemm_glu_wrapper(_GroupedGemmGluSm90, **args)
+    # Support checks, compile, the default stream and the launch follow the operand's GPU; the caller's device is restored.
+    with device_context(a_tensor.device.index):
+        if has_tcgen05(major):
+            args["mma_tiler_mn"] = (256, 256) if mma_tiler_mn is None else mma_tiler_mn
+            args["use_dynamic_sched"] = bool(use_dynamic_sched)
+            return grouped_gemm_glu_wrapper_sm100(**args)
+        if has_wgmma(major):
+            _check_sm90_glu_arguments(args)
+            args["use_dynamic_sched"] = True
+            return _grouped_gemm_glu_wrapper(_GroupedGemmGluSm90, **args)
     raise RuntimeError(f"grouped_gemm_glu_forward requires an SM90 or SM100-class GPU; {a_tensor.device} is SM{major}{minor}")
 
 
