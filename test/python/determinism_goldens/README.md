@@ -4112,8 +4112,8 @@ and source-hash checks confirmed the tested checkout. Results:
   representability assertions. Inputs and numerical tolerances are unchanged.
 
 The warm-stress case uses M=[1024,0,2048], N=2048, K=4096, crossing the staged
-input ring and reusing epilogue buffers. The unsafe control failed 200/200
-launches. The actual kernel had **0 mismatches in 3000 warm and 3000 poisoned
+input ring and reusing epilogue buffers. In that run the unsafe control, which
+the suite no longer launches, failed 200/200 launches. The actual kernel had **0 mismatches in 3000 warm and 3000 poisoned
 launches**. These are cold-reference stability checks; the independent numerical
 reference runs separately, not as an exact-byte stress reference. The kernel
 launches 152 blocks (one per SM), below the control's three blocks per SM.
@@ -10996,8 +10996,9 @@ python -m pytest -v -m L0 gemm/cutedsl/test_grouped_gemm_glu_hadamard_quant_gate
   this overlaps the 19-case result.
 - Three warm-stress cases use grouped M=[1024,0,2048], N=2048, K=4096,
   five input stages and persistent scheduling. Each completed 3,000 warm
-  and 3,000 poisoned launches with zero differing bytes. The helper's unsafe
-  ring control failed 200/200 launches. The target uses 152 resident CTAs
+  and 3,000 poisoned launches with zero differing bytes. In that run the
+  helper's unsafe ring control, which the suite no longer launches, failed
+  200/200 launches. The target uses 152 resident CTAs
   (one per SM), versus 456 for the control; these bounded measurements do
   not exhaust possible schedules. Cold-launch byte references supplement
   the independent FP64 GEMM/SwiGLU and explicit H16 numerical checks.
@@ -11749,10 +11750,19 @@ or tolerance is regenerated to accept the new internal layout.
 
 Warm stress uses 3000 warm and 3000 poisoned launches per configuration:
 ordinary MXFP8 1CTA / NVFP4 2CTA, both H+amax Hadamard locations, and
-H+quant row-BF16/row-FP4/column-FP4. Each arm has zero mismatches; unsafe
-controls fail 200/200. The persistent kernels launch one block per SM,
+H+quant row-BF16/row-FP4/column-FP4. Each arm has zero mismatches; in that run
+the unsafe controls, which these suites no longer launch, failed 200/200. The persistent kernels launch one block per SM,
 below the control's three blocks per SM; this is not a proof of race freedom
 or multi-resident-block coverage. H+amax also passes delayed-producer tests.
+
+**Update 2026-12-04: no calibration control at L0.** The `gemm/cutedsl` L0 selection no longer launches the
+warm-stress calibration control (the unsafe twin ring `stress_validation` builds). The L0 warm-stress cases of
+`test_grouped_gemm_glu_branch_layout.py`, `test_grouped_gemm_glu_hadamard_layout.py`,
+`test_grouped_gemm_glu_hadamard_determinism.py`, `test_grouped_gemm_glu_hadamard_quant_determinism.py`,
+`test_grouped_gemm_glu_hadamard_quant_gate_then_up.py` and `test_grouped_gemm_wgrad_atomic_counter.py` pass
+`assert_warm_stress` a `Validation` that records the control as not run in this suite. The stress itself is unchanged
+and fails on any differing byte, but by `assert_warm_stress`'s rule a clean run now reports **skipped** (a coverage
+gap), not passed, with "the calibration control is not run in this suite" in the skip text (`-rs`).
 
 On the final source, Compute Sanitizer synccheck and memcheck each report
 **6 passed, zero errors** across ordinary GLU, H+amax and default H+quant

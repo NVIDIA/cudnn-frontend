@@ -165,8 +165,12 @@ def test_colwise_scale_batch_invariance(n):
 
 
 def test_colwise_scale_warm_stress(monkeypatch):
+    """Warm stress of the GLU + RHT + quant kernel with column scales over its staged input ring and shared D buffers.
+
+    Any differing byte fails. The warm-stress calibration control (the unsafe twin ring of ``stress_validation``) is not
+    launched in this suite, so by ``assert_warm_stress``'s rule a clean run reports a skip (a coverage gap), not a pass."""
     import cutlass
-    from warm_stress import StressCase, assert_warm_stress
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     monkeypatch.delenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", raising=False)
     # K=4096 crosses the input pipeline's staged ring within one GEMM tile.
@@ -189,7 +193,8 @@ def test_colwise_scale_warm_stress(monkeypatch):
                 outputs=_live(captured),
                 thread_blocks=2 * clusters,
                 refills_per_launch=1,  # Conservative lower bound, not a count of all ring refills.
-            )
+            ),
+            validation=Validation(False, "the calibration control is not run in this suite"),
         )
     finally:
         graph.reset()

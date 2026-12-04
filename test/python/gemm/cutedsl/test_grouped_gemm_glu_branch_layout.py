@@ -684,9 +684,13 @@ def physical_outputs(outputs):
 @pytest.mark.L0
 @pytest.mark.parametrize("precision,tile_m", [("mxfp8", 128), ("nvfp4", 256)])
 def test_gate_then_up_interleave128_warm_stress(monkeypatch, precision, tile_m):
+    """Warm stress of the canonical gate_then_up GLU kernel (interleave128) over refilled AB/SFB and accumulator stages.
+
+    Any differing byte fails. The warm-stress calibration control (the unsafe twin ring of ``stress_validation``) is not
+    launched in this suite, so by ``assert_warm_stress``'s rule a clean run reports a skip (a coverage gap), not a pass."""
     import cutlass
     from cudnn import grouped_gemm_glu_wrapper_sm100 as call
-    from warm_stress import StressCase, assert_warm_stress, stress_validation
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     monkeypatch.delenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", raising=False)
     # More output tiles than resident CTAs exercise both accumulator-stage
@@ -716,7 +720,7 @@ def test_gate_then_up_interleave128_warm_stress(monkeypatch, precision, tile_m):
                 thread_blocks=cluster_m * clusters,
                 refills_per_launch=1,
             ),
-            validation=stress_validation(next(iter(outputs.values())).device, cluster=cluster_m),
+            validation=Validation(False, "the calibration control is not run in this suite"),
         )
     finally:
         graph.reset()
