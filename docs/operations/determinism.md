@@ -84,6 +84,8 @@ arbitrary user callbacks.
 | `graph.conv_wgrad` pinned to `frost_conv_wgrad` | wgrad | Matching FP16/BF16/FP32 (TF32)/FP8 E4M3/E5M2 inputs; independently any of those five dW types; FP32 accumulation | Unsupported | SM100: Replay only (fixed configuration); SM103: Unverified | Unsupported |
 | Cake `dsa_det_forward` / `dsa_det_backward` | fprop, bprop | BF16 | Unsupported | Unverified (SM100 repeatability and isolated-row bounds cases tested; general batch invariance and SM103 unverified) | Unverified |
 | `grouped_gemm_glu_wrapper_sm100`, `glu_layout="gate_then_up"` | fprop | BF16, NVFP4 E2M1/E4M3, MXFP8 E4M3/E8M0; additionally NVFP4/UE5M3 on SM107; BF16 saved C | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Numerical and replay checks passed; general batch invariance unverified |
+| `grouped_gemm_wrapper_sm90`, dense `B` (`b_major="k"` forward, `b_major="n"` input gradient) | fprop, bprop (dgrad) | BF16 A/B; BF16/FP16 C/D | Supported (H100, tested configurations), including the internal pingpong schedule (128x192 tile, (2, 1) cluster; GLU without C) | Unverified | Unverified |
+| `grouped_gemm_glu_wrapper_sm100`, `glu_layout="gate_then_up"` | fprop | BF16, NVFP4 E2M1/E4M3, MXFP8 E4M3/E8M0; BF16 saved C | Unsupported | Supported (SM100, tested configurations); SM103 unverified | BF16 unverified; NVFP4 and MXFP8 unsupported |
 | `cudnn.ops.gemm_glu_forward`, `act_func="swiglu"` / `"geglu"` | fprop | BF16, FP8 E4M3; block-scaled MXFP8 E4M3/E8M0 and NVFP4 E2M1/E4M3; FP32 or BF16 AB12, BF16 C | Unsupported | Supported (SM100, tested configurations; FP4-input amax reduces over the whole launch, so it is repeatable but not per-batch-element); SM103 unverified | Unverified |
 | `grouped_gemm_wgrad_wrapper_sm100`, empty-expert output contract | wgrad | NVFP4 E2M1/E4M3, MXFP8 E4M3/E8M0; BF16 or FP32 dW | Unsupported | Supported for empty experts (SM100); general nonempty determinism and SM103 unverified | Unverified |
 | `grouped_gemm_dglu_wrapper_sm100`, `glu_layout="gate_then_up"` | bprop | BF16, NVFP4 E2M1/E4M3, MXFP8 E4M3/E8M0; additionally NVFP4/UE5M3 on SM107; BF16 saved C | Unsupported | Supported with reduction limits below (SM100); SM103 unverified | Numerical and replay checks passed, including block-scaled dprob with `deterministic=True` and no dbias; atomic dprob/dbias not deterministic; general batch invariance unverified |
@@ -112,8 +114,8 @@ arbitrary user callbacks.
 | `cudnn.ops.causal_conv1d_update`, width four | fprop (inference step) | FP16 inputs, output, and state with FP32 accumulation | Supported (GH200, tested configurations) | Unverified | Unsupported |
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
 | `MoeEp.__call__` (expert-parallel MoE inference) | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
-| `MoeEp.training_forward` | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
-| `MoeEp.training_backward` | bprop | MXFP8 compute; FP32 dprob | Unsupported | Unsupported | Unverified |
+| `MoeEp.training_forward` | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified |
+| `MoeEp.training_backward` | bprop | MXFP8 compute; FP32 dprob | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified |
 | `MoeEp.training_wgrad` | wgrad | MXFP8 operands; BF16 or FP32 dW | Unsupported | Unsupported | Supported (replay, expert invariance and warm stress; no golden) |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
@@ -131,6 +133,7 @@ arbitrary user callbacks.
 | `dense_indexer_kl_forward`, `use_kf=True` | fprop / bprop | BF16 inputs/gradients; FP32 loss and saved gradients | Unsupported | SM100: Not guaranteed; SM103: Not guaranteed | Unsupported |
 | `qsa_forward` | fprop | BF16, FP16 | Unverified | Replay only | Replay only |
 | `qsa_backward`, `qsa_indexed_backward` | bprop | BF16, FP16 | Unverified | Replay only | Replay only |
+| `qsa_indexed_forward`, `qsa_indexed_backward` with K/V longer than Q | fprop, bprop | BF16, FP16 | Unsupported | SM100: Unverified; SM103: Replay only | Unsupported |
 | `CSA.csa_compressor_forward_wrapper` | fprop | BF16 output; FP32 APE | Unverified | Replay only | Unverified |
 | `CSA.csa_compressor_backward_wrapper` (`deterministic=True`) | bprop | BF16 dKV/dScore; FP32 dAPE | Unverified | Supported | Unverified |
 | `CSA.csa_compressor_backward_wrapper` (default atomic dAPE) | bprop | BF16 dKV/dScore; FP32 dAPE | Not guaranteed | Not guaranteed | Not guaranteed |
@@ -629,10 +632,11 @@ for replay, batch-invariance, and stress-test results.
   status rests on the replay and batch-invariance cells, and the golden
   comparison is not covered there. SM90 and SM120 are declined by type.
 - Expert-parallel MoE (`MoeEp`): no deterministic mode and no determinism
-  suite yet, so SM107 is unverified; SM90, SM100/103 and SM120 are declined by
-  the capability check. Known order-dependent reduction: training backward
-  adds per-tile dprob partials with FP32 atomics. Training forward and
-  backward route tokens in a fixed sequence; inference token communication
+  suite yet, so SM107, and SM100 for training forward and backward, are
+  unverified. SM90, SM103 and SM120, and SM100 inference and `training_wgrad`,
+  are declined by the capability check. Known order-dependent reduction:
+  training backward adds per-tile dprob partials with FP32 atomics. Training
+  forward and backward route tokens in a fixed sequence; inference token communication
   does not. The functionality tests check that the forward tuning fields write
   the default tuning's output bytes, and that repeated calls do not
   accumulate. Neither check qualifies replay or batch invariance.
@@ -870,7 +874,8 @@ for replay, batch-invariance, and stress-test results.
   query ranges and KV passes are positions in the packed buffer), with
   `max_seq_len` and with the GPU's SM count. Every
   document must use one four-token block grid, and a row must not repeat a
-  block.
+  block. With K/V longer than Q the bytes also follow the first query's key
+  position.
 - Dense indexer backward exposes no determinism switch.
 - CSA compressor forward and dKV/dScore use fixed orders. Complete backward
   determinism requires `deterministic=True`, caller-owned workspace on the class API,

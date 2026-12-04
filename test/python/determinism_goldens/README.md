@@ -429,17 +429,21 @@ pytest moe_ep/test_moe_ep_wgrad.py -m "L0 or L1" -q -rs
 ### MoeEp forward and backward: no determinism suite (2026-11-23)
 
 `MoeEp.__call__`, `MoeEp.training_forward` and `MoeEp.training_backward`
-(the Rubin SM107 MXFP8 MegaMoE kernels behind `cudnn.moe_ep`) have no
-determinism suite. The status page lists them as unverified on SM107. The gap
-covers these kernel paths:
+(the Rubin SM107 MXFP8 MegaMoE kernels behind `cudnn.moe_ep`, and the
+Blackwell SM100 training kernels) have no determinism suite. The status page
+lists them as unverified on SM107, and the two training entries as unverified
+on SM100. The gap covers these kernel paths:
 
 - Forward: `scheduling="static"` (the default), `"atomic"` and
   `"phase_interleave"`; `fc2_bulk_store` off, `"auto"` and explicit stage
   counts; `mixed_cga`. Each combines with the `epi_warps`, `standalone_warps`
-  and `reuse_dispatch_warps` token-back modes.
+  and `reuse_dispatch_warps` token-back modes. On SM100 the training forward
+  kernel declines `"phase_interleave"` and `mixed_cga`, and stages FC2 bulk
+  stores only for an MXFP8 combine.
 - Backward: the `dgrad_optimization` profiles `baseline`, `rolling` (M16
-  traversal, scaled FP8 conversion) and `ds3_ep4_pattern` (rank input dedup,
-  asynchronous token-in flags).
+  traversal and scaled FP8 conversion on SM107; M1 traversal and the portable
+  FP8 conversion on SM100) and `ds3_ep4_pattern` (rank input dedup,
+  asynchronous token-in flags; on SM100 only for the DS3 EP4 workload).
 
 Known order-dependent operations: training backward adds per-tile dprob
 partials with FP32 atomics, and inference does not fix the order of token
@@ -452,6 +456,42 @@ check each tuned forward output against an independent reference, and against
 the default tuning's output bytes over repeated calls. These checks do not
 cover replay under concurrent work, batch invariance, warm stress or goldens,
 and no golden files are recorded.
+
+### H100 SM90 BF16 grouped GEMM determinism (2026-11-22)
+
+Forward and dgrad have no golden record. Replay, batch invariance and warm stress cover both
+directions and both warp-group schedules; `test_sm90_pingpong_matches_cooperative` checks that
+pingpong (128x192 tile, (2, 1) cluster) gives the cooperative bytes for forward and dgrad.
+
+Runtime: NVIDIA H100 80GB HBM3 (SM90, 132 SMs, x86-64 host), PyTorch 2.14.0+cu130,
+CUDA 13.0, driver API 13020, cuDNN 92400, CuTe DSL 4.8.0, tvm-ffi 0.1.16,
+compute-sanitizer 2026.1.1.0; source built from the commit under test.
+
+```
+G=gemm/cutedsl
+F=$(ls $G/test_grouped_gemm*sm90*.py)
+CUBLAS_WORKSPACE_CONFIG=:4096:8 pytest -m L0 $F
+CUBLAS_WORKSPACE_CONFIG=:4096:8 pytest -rs -m L1 $G/test_grouped_gemm_sm90_determinism.py -k warm_stress
+```
+
+The warm-stress cases are L1. They do not launch the warm-stress helper's calibration
+control (a deliberately unsafe kernel): any differing byte fails, and a clean run is
+reported as skipped (a coverage gap, not a pass) with the stress counts and
+"the calibration control is not run in this suite" in the skip text (`-rs`).
+
+
+- L0: 113 passed, 0 skipped. D is scaled once per row by `alpha * prob`,
+  at most one bf16 ulp from `(acc * alpha) * prob`.
+- Replay: 8 fresh-buffer launches against concurrent second-stream work. Batch invariance:
+  alone, packed, reordered, duplicated, changed neighbors. Pingpong also: bytes equal to
+  cooperative 128x192, claim-order invariance down to one persistent cluster.
+- Warm stress (L1; M = 8 x 512, N = 2048, K = 4096, 132 CTAs): 0 wrong of 3000 warm + 3000
+  poisoned launches for forward and dgrad; in this 2026-11-22 run the unsafe control,
+  which the suite no longer launches, failed 200 of 200.
+  The tile-info case (`test_sm90_tile_info_warm_stress`: K = 64; about 12 (cooperative)
+  or 16 (pingpong) tiles per CTA) covers the tile-info slot release sites.
+- compute-sanitizer: racecheck and synccheck 0 errors; memcheck 0 device
+  errors (exit 99 on 28 host API messages: cuda-python requests CUDA 13030 > driver 13020).
 
 ### SM90 dedicated D128 additive-bias forward (issue #378) (2026-11-23)
 
@@ -1881,6 +1921,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `linear_attention/hopper/test_gdn_sm90_cuda_determinism.py` | `gated_delta_net` on SM90, `plan_name="gdn_hopper_cuda"` | output, final state | dQ, dK, dV, dG, dBeta, dInitialState |
 | `TestQSA` | `qsa_forward`, `qsa_backward` | BF16 output, FP32 output, LSE | dQ, dK, dV |
 | `TestQSABackwardEngine` | `qsa_backward`, `qsa_indexed_backward` | — | dQ, dK, dV |
+| `TestQSAIndexedQueriesBehindKeys` | `qsa_indexed_forward`, `qsa_indexed_backward` with K/V longer than Q | output, FP32 output, LSE | dQ, dK, dV |
 | CSA compressor focused cases | `CSA.csa_compressor_forward_wrapper`, `CSA.csa_compressor_backward_wrapper` | BF16 pooled output, including exact-zero capacity rows | BF16 dKV/dScore, FP32 dAPE |
 | `TestDSA` | `sparse_attention_forward_wrapper`, `sparse_attention_backward_wrapper` | output, max logits, LSE, optional indexer LSE | dQ, dKV, dSink |
 | `TestDSADeterministicDKV` | `sparse_attention_backward_wrapper` dKV layouts (`deterministic_dkv_mode`, SM100/SM103) | output, max logits, LSE (H128 D576: reference inputs) | dQ, dKV, dSink |
@@ -5913,10 +5954,10 @@ assemble for `sm_100a`, `sm_103a`, `sm_107a` and `sm_120a` with the CUDA 13.4 co
 sdpa/frost/test_tile_dsl_rowwise.py core/frost/test_init_order.py core/frost/test_frost_kernel_name_prefix.py
 core/test_import_boundaries.py -m L0 -q -ra` on that host under 4.8.0 with CUDA 13.4: 209 passed, 148 skipped (the device cases).
 
-### QSA: 42 cases
+### QSA: 48 cases
 
-QSA uses BF16 Q/K/V with head dimension 256. The saved FP32 output and LSE
-must match even when the BF16 output rounds to the same value.
+QSA uses BF16 Q/K/V with head dimension 256 unless a row names FP16. The saved
+FP32 output and LSE must match even when the BF16 output rounds to the same value.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
@@ -5930,11 +5971,36 @@ must match even when the BF16 output rounds to the same value.
 | `test_neighbor_isolation` | L0 | fprop/bprop; change neighboring values, masks, and upstream gradients; the backward keeps the packed layout | 2 |
 | `test_zero_upstream_gradient_bprop` | L0 | Eight executions with zero dO; all gradients must be zero | 1 |
 | `TestQSABackwardEngine::test_replay` | L0 | bitmap and indexed entries with `deterministic=True`; multi-tile dense, sparse record windows, packed sparse; four executions and reference | 7 |
+| `TestQSAIndexedQueriesBehindKeys::test_replay` | L0 | queries that are the last rows of a longer K/V, forward and `deterministic=True` backward: Q0 off the four-row grid (12:1, 6:1), a shard inside a packed document on the dense path (BF16, FP16) and on the sparse record windows (12:1, 24:2); four executions, input mutation check and reference | 6 |
 
 Head parameters have explicit IDs such as `q24-kv2`. A failure such as
 `test_dispatch_boundary[total513-fprop]` identifies the routing boundary and
 direction without a separate lookup table. A test stops at its first mismatch;
 later checks in that case are not claimed as passes.
+
+### Indexed QSA with K/V longer than Q (2026-12-03)
+
+`TestQSAIndexedQueriesBehindKeys` replays `qsa_indexed_forward` and `qsa_indexed_backward(deterministic=True)` with the
+queries as the last rows of a longer K/V. Every output and gradient kept its bytes over four executions, the inputs
+were unchanged, and the FP32 reference held.
+
+Measured on B300 (SM103, 148 SMs), driver 595.112.07, CUDA 13.0, PyTorch 2.13.0, cuDNN 9.22.0 and CuTe DSL 4.8.0, on
+`43c72ed6` plus this change:
+
+```bash
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS=<baselines recorded on 43c72ed6> \
+  python -m pytest QSA/cutedsl -m L0 -q -rs
+```
+
+**235 passed, 75 skipped**. The skips are 57 SM107-only forward cases, 6 SM107 backward cases and the 12 retained
+`skip until fix` cases (PR #2266). The passes include the six new replay cases and the ten
+`test_queries_behind_keys_match_padded_rows_and_reference` cases. `TestQSA::test_golden` matched the baselines that
+`43c72ed6` recorded on the same host. Indexed calls with as many queries as K/V rows (single and packed, dense and
+sparse, general and `causal_topk` selection, 12:1, 6:1 and 24:2 heads, FP16; 8 cases) returned the same out,
+out_fp32, LSE and deterministic dQ/dK/dV bytes before and after the change. On `43c72ed6` alone the 16 new cases
+fail, because K/V longer than Q is rejected, and so do the new K/V row checks of `test_indexed_contract_rejection`.
+SM100 is unverified. SM107 rejects K/V longer than Q.
 
 ### DSA: 101 cases
 
@@ -11466,6 +11532,24 @@ SM100-only by contract).
 ```bash
 pytest sdpa/frost/test_sdpa_fwd_fp8_sm100.py sdpa/frost/test_sdpa_fwd_small_fp8_explicit_engines.py \
   sdpa/frost/test_sdpa_prepared_fp8.py -m L0 -q
+```
+
+## SM100/SM103 per-tensor FP8 D256 whole-group PackGQA (2026-12-02)
+
+Suite: `sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8WholeGroupPack`, D256 cases. The D256 single-Q body
+packs a group that does not divide its 128-row tile. `test_whole_group_replay_batch[d256-g6-q4-split2]` checks
+repeat replay, batch reordering, duplication and a 513-row batch by raw bytes, plus retained capture with changed V
+and restored inputs. `test_whole_group_pack` (D256 G6 / G10, S_q 1 / 4 / 8, splits 1 / 2 / 4) checks O, Stats and
+amax against an FP64 reference and replay by raw bytes; Stats are held to 0.01, the tolerance of this body's own
+suites. No goldens are recorded for these cases.
+
+Environment: B200 (cc 10.0), cuDNN 9.30, CUDA 13.2, CuTeDSL 4.8.0, on the branch merged with develop. Result: the SM100
+FP8 L0 entries plus the placement, near-best, heuristics, split and graph-analyzer L0 suites: **2406 passed, 46 skipped,
+0 failed**. The whole-group class alone on an SM100 part (cc 10.0, 68 SMs, cuDNN 9.29): **11 passed**. cc 10.3 is not
+run for these cases (B300 was used for timing only).
+
+```bash
+pytest sdpa/frost/test_sdpa_fwd_fp8_sm100.py -m L0 -q -k WholeGroupPack
 ```
 
 ## Deterministic per-tensor FP8 D128 pair, and the SM100 FP8 / MXFP8 bodies on SM107 — 2026-12-01 (PT)
