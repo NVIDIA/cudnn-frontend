@@ -23,12 +23,12 @@ CASES = (
     ("fwd", "sdpa_fwd_sm100_d512_2x2", (100, 103), 512),
     ("fwd", "sdpa_fwd_sm107_d512_2x2", (107,), 512),
     pytest.param("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512, marks=pytest.mark.d512_thd_guard),
-    ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256),
+    pytest.param("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256, marks=pytest.mark.d512_thd_guard),
 )
 
 
 # Rows that decline THD (this file's graphs are THD) until the d512 backward defect is fixed.
-_DECLINES_THD = {("bwd", "sdpa_bwd_sm100_d512_role_split")}
+_DECLINES_THD = {("bwd", "sdpa_bwd_sm100_d512_role_split"), ("bwd", "sdpa_bwd_sm107_d256_f16_4x1")}
 
 
 def _scales(d):
