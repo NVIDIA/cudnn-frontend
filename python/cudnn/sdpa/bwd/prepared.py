@@ -178,7 +178,14 @@ def _bind_python(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry
         if op.packed_tile_bytes and name in packed_tiles:
             extent = packed_tiles[name] * op.packed_tile_bytes
         else:
-            extent = (f.numel if op.allowed_numels and f.shape and not raw_storage else op.span if op.min_span < 0 else op.min_span) * op.itemsize
+            if op.allowed_numels and f.shape and not raw_storage:
+                live = f.numel
+            elif 0 <= op.min_span < op.span:
+                # Bound below its declared capacity: it occupies the storage it was bound with (admission needs min_span only).
+                live = max(op.min_span, min(op.span, observed_span)) if observed_span >= 0 else op.span
+            else:
+                live = op.span
+            extent = live * op.itemsize
         if spec.workspace_bytes > 0 and workspace_ptr < f.ptr + extent and f.ptr < workspace_ptr + spec.workspace_bytes:
             raise ValueError(f"{spec.name}: caller workspace overlaps {name}")
         frame.append(f.ptr)

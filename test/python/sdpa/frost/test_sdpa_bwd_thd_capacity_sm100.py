@@ -20,7 +20,7 @@ pytestmark = [pytest.mark.L0, requires_pre_rubin_blackwell, requires_dsl]
 _D = 512
 
 
-def _execute(case, *, hkv, declared=None):
+def _execute(case, *, hkv, declared=None, workspace_inside_q=None):
     kw = {} if declared is None else dict(max_total_seq_len_q=declared, max_total_seq_len_kv=declared)
     g, vp, (dq_t, dk_t, dv_t) = base._build_thd_bwd_graph(case, hkv=hkv, stats_layout="token_major", **kw)
     g.validate()
@@ -32,6 +32,9 @@ def _execute(case, *, hkv, declared=None):
     dq, dk, dv = torch.zeros_like(case.q), torch.zeros_like(case.k), torch.zeros_like(case.v)
     vp.update({dq_t: dq, dk_t: dk, dv_t: dv})
     ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+    if workspace_inside_q is not None:
+        # The workspace starts 4 KiB into Q's live storage: past the first element, inside the bound buffer.
+        ws = workspace_inside_q[4096 : 4096 + ws.numel()]
     g.execute(vp, ws)
     torch.cuda.synchronize()
     return dq, dk, dv
@@ -61,3 +64,14 @@ def test_padded_gaps_never_reach_the_results():
             rows += [dq[0, q0 : q0 + case.lens_q[i]], dk[0, k0 : k0 + case.lens_kv[i]], dv[0, k0 : k0 + case.lens_kv[i]]]
         live.append(torch.cat([r.reshape(-1).view(torch.int16) for r in rows]))
     assert all(torch.equal(live[0], other) for other in live[1:])
+
+
+def test_workspace_inside_a_bound_buffer_is_rejected():
+    """A ragged-origin port is admitted on one element but occupies the storage it was bound with."""
+    case = base._thd_case((600, 400, 233), (600, 400, 233), 8, _D, torch.bfloat16, hkv=4)
+    big = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
+    q = big[: case.q.numel() * case.q.element_size()].view(case.q.dtype).view(case.q.shape)
+    q.copy_(case.q)
+    case.q = q
+    with pytest.raises((ValueError, RuntimeError), match="overlap"):
+        _execute(case, hkv=4, declared=2048, workspace_inside_q=big)

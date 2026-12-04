@@ -236,7 +236,10 @@ class SdpaBwdBinder : private FixedSdpaOperands {
                                    : op.required;
             if (f.observed_bytes >= 0 && f.observed_bytes < bytes)
                 invalid(op.name + " backing storage is too small for the bound length form");
-            const auto operand_end = end(f.pointer, bytes);
+            // The live extent: a port bound below its declared capacity (``required`` < ``bytes``) occupies the storage
+            // it was bound with, not the one element its admission needs.
+            const auto live_bytes  = op.required < op.bytes ? std::max(bytes, bound_extent(op, f)) : bytes;
+            const auto operand_end = end(f.pointer, live_bytes);
             if (workspace_bytes_ > 0 && workspace < operand_end && f.pointer < workspace_end)
                 invalid("caller workspace overlaps " + op.name);
             frame.append(py::int_(f.pointer));

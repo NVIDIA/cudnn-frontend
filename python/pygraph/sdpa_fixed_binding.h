@@ -88,10 +88,12 @@ class FixedSdpaOperands {
             } else {
                 invalid("native fixed binding does not support " + op.dtype);
             }
-            op.bytes            = multiply(nanobind::cast<int64_t>(value.attr("span")), op.bits / 8);
-            const auto min_span = nanobind::cast<int64_t>(value.attr("min_span"));
-            op.required         = min_span < 0 ? op.bytes : multiply(min_span, op.bits / 8);
-            op.alignment        = nanobind::cast<int64_t>(value.attr("alignment"));
+            op.bytes = multiply(nanobind::cast<int64_t>(value.attr("span")), op.bits / 8);
+            // Optional: an operand type without the attribute (the SM80 forward) requires its full span.
+            const auto min_span =
+                nanobind::hasattr(value, "min_span") ? nanobind::cast<int64_t>(value.attr("min_span")) : int64_t(-1);
+            op.required  = min_span < 0 ? op.bytes : multiply(min_span, op.bits / 8);
+            op.alignment = nanobind::cast<int64_t>(value.attr("alignment"));
             if (op.alignment <= 0) invalid("invalid operand alignment");
         }
         if (!declared.is_none()) {
