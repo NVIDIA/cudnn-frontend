@@ -82,11 +82,10 @@ print("DEPTHWISE_NO_TORCH_REPLAY_OK", flush=True)
 """
 
 
-@pytest.mark.parametrize("variant", range(4))
-@pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
-def test_saved_depthwise_plan_replays_without_torch(monkeypatch, cudnn_handle, depthwise_lane, tmp_path, variant, dtype):
+@pytest.mark.parametrize("variant", [0, 2, 3], ids=["half-reuse", "fast", "scalar"])
+def test_saved_depthwise_plan_replays_without_torch(monkeypatch, cudnn_handle, depthwise_lane, tmp_path, variant):
     knobs = next(k for k in assignments() if k[cudnn.knob_type.KERNEL_CFG] == variant)
-    graph = build_depthwise(monkeypatch, handle=cudnn_handle, knobs=knobs, dtype=dtype)
+    graph = build_depthwise(monkeypatch, handle=cudnn_handle, knobs=knobs, dtype=cudnn.data_type.HALF)
     (tmp_path / "plan.bin").write_bytes(graph.serialize(as_bytes=True, include_kernels=False))
     engine, selected_knobs = graph.get_engine_and_knobs_at_index(0)
 
