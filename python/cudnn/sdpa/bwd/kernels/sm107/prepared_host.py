@@ -94,9 +94,10 @@ R_MX_DS_DQ, R_MX_SF_DS_DK, R_MX_SF_DS_DQ, R_MX_SF_QT_PAD, R_MX_SF_KT_PAD = 21, 2
 # (``config_sm100.STAGE3_THD_SF_*``), a region of its own next to the shared THD metadata (None dense).  The THD chain's packed
 # staging copies of the five SF tensors whose pad bytes are read reuse the ``sf_*_pad`` slots above at the plan's SF tile capacity.
 R_MX_SF_META = 26
+R_MX_THD_ORIGINS = 27  # MXFP8 THD under bound ragged offsets: the Int64 [13, B] origins (``d128_thd_contract.ORIGIN_PORTS_MXFP8``)
 N_REGIONS_F16 = 13
 N_REGIONS_FP8 = 16
-N_REGIONS_MXFP8 = 27
+N_REGIONS_MXFP8 = 28
 # The F8_128x4 atom geometry is the config's (``config_sm107.SF_ATOM_BYTES`` = 512 B per 128-row x 4-group atom, ``SF_ATOM_ROWS``
 # = 128, ``MX_BLOCK`` = 32), never re-literaled here.  Atoms per 128-row tile of one (b, h): the columnwise SF tensor has one atom per
 # D-PLANE (``_D // SF_ATOM_ROWS``), the rowwise one per 4-group d-chunk (``(_D // MX_BLOCK) // 4``) -- the two coincide (both = D / 128)
@@ -526,7 +527,11 @@ def _matmul(
         cutlass.Int64(x)
         for x in (m_grid, b.shape[0], a.shape[1], heads, batches, *a.stride, *b.stride, *output.stride, b.shape[1], a.shape[0], output.shape[0])
     )
-    if cutlass.const_expr(thd_origins is not None and epi is not None):
+    if cutlass.const_expr(thd_origins is not None and sf is not None):
+        entry(
+            problem, a, b, output, meta, desc, stream, None, None, None, None, sf[0], sf[1], sf_meta, thd_origins=thd_origins, thd_origin_rows=thd_origin_rows
+        )
+    elif cutlass.const_expr(thd_origins is not None and epi is not None):
         entry(problem, a, b, output, meta, desc, stream, epi[0], epi[1], epi[2], epi[3], thd_origins=thd_origins, thd_origin_rows=thd_origin_rows)
     elif cutlass.const_expr(thd_origins is not None):
         entry(problem, a, b, output, meta, desc, stream, thd_origins=thd_origins, thd_origin_rows=thd_origin_rows)
@@ -1031,6 +1036,8 @@ def _stage3_block_scale_thd(
     grid_m_kv: cutlass.Constexpr,
     grid_m_q: cutlass.Constexpr,
     dq_b_head_group: cutlass.Constexpr = 1,
+    thd_origins=None,
+    thd_origin_rows: cutlass.Constexpr = (-1,) * 13,
 ):
     """The THD twin of :func:`_stage3_block_scale` (the block-scale arm's THD leg): dK = ds_dk . q_T and dQ = ds_dq^T . k_T over the
     kv-BLOCKED e4m3 payloads ``ds_dk`` / ``ds_dq`` (``[1, hc, R_kv_cap, S_q_pad]``, the chunk's views) and their atoms ``sf_ds_dk``
@@ -1065,6 +1072,9 @@ def _stage3_block_scale_thd(
         (_permuted(sf_ds_dk, (4, 3, 2, 1, 0)), sfq_c),
         grid_m=grid_m_kv,
         sf_meta=sf_meta,
+        # B = q_T (row 9), C = dK (row 6; the packed partials under GQA).
+        thd_origins=thd_origins,
+        thd_origin_rows=(thd_origin_rows[9], -1 if group > 1 else thd_origin_rows[6]),
     )
     kv_n = hc // group
     n_launch = _dq_launches(group, dq_b_head_group)
@@ -1091,6 +1101,9 @@ def _stage3_block_scale_thd(
             (_permuted(sfa_g, (4, 3, 2, 1, 0)), sfk_c),
             grid_m=grid_m_q,
             sf_meta=sf_meta,
+            # B = k_T (row 10), C = dQ (row 5).
+            thd_origins=thd_origins,
+            thd_origin_rows=(thd_origin_rows[10], thd_origin_rows[5]),
         )
 
 
@@ -2644,7 +2657,7 @@ def host_mxfp8(
 
 
 @cute.jit
-def host_mxfp8_thd(
+def _host_mxfp8_thd_chain(
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -2683,6 +2696,8 @@ def host_mxfp8_thd(
     stage_sf_pads: cutlass.Constexpr,
     stream: driver.CUstream,
     ds_sf_policy: cutlass.Constexpr = DS_SF_POLICY_DEFAULT,
+    origin_ptrs=None,
+    origin_specs: cutlass.Constexpr = None,
 ):
     """The MXFP8 row's THD / varlen chain (``SdpaBwdDslSm107Mxfp8(thd=True)``) under the dS policy ``ds_sf_policy``: PACKED
     ``[1, T, H, D]`` e4m3 payloads (q / k / v / dO and the transposed-quantization q_T / k_T / dO_T) and bf16 ``o_f16`` / ``dO_f16`` at
@@ -2757,7 +2772,35 @@ def host_mxfp8_thd(
     sf_meta = _scratch(workspace, regions[R_MX_SF_META], cutlass.Int32)  # [cu_sf_q(B+1) | cu_sf_k(B+1)]
     desc3 = _scratch(workspace, regions[R_DESC], cutlass.Int64)  # stage 3's (B + 1) descriptors, patched per GEMM launch
     ds_full = _scratch(workspace, regions[R_DS], ds_dtype)  # [1, hc, R_kv_cap, S_q_pad]: P-c's bf16 dS, P-b's ds_dk payload
-    thd_bwd_setup_host(meta, q_lens, kv_lens, lens_form, hc, b, _THD_KV_BLOCK, _THD_KV_BLOCK, units, stream, kv_blocked=True, sf_meta_t=sf_meta)
+    # Physical origins (ragged offsets bound per port; ``d128_thd_contract.ORIGIN_PORTS_MXFP8`` rows): materialized by the setup
+    # launch, then every payload / half port is read and every gradient written at its own origin.  The SF blobs stay packed per
+    # sequence tile (from the lengths).  The bf16-dS twin (P-c) stages compact dequantized copies and declines them.
+    origins = _scratch(workspace, regions[R_MX_THD_ORIGINS], cutlass.Int64) if cutlass.const_expr(origin_specs is not None) else None
+    offsets = (
+        tuple(_view(ptr, ((b + 1,), (1,))) if cutlass.const_expr(ptr is not None) else None for ptr in origin_ptrs)
+        if cutlass.const_expr(origin_specs is not None)
+        else None
+    )
+    origin_rows = tuple(spec[0] if spec is not None else -1 for spec in origin_specs) if cutlass.const_expr(origin_specs is not None) else (-1,) * 13
+    if cutlass.const_expr(origins is not None and not p_b):
+        raise TypeError("the MXFP8 row's bf16-dS twin (P-c) does not read THD ragged offsets")
+    thd_bwd_setup_host(
+        meta,
+        q_lens,
+        kv_lens,
+        lens_form,
+        hc,
+        b,
+        _THD_KV_BLOCK,
+        _THD_KV_BLOCK,
+        units,
+        stream,
+        kv_blocked=True,
+        sf_meta_t=sf_meta,
+        org_t=origins,
+        origin_offsets=offsets,
+        origin_specs=origin_specs,
+    )
     if cutlass.const_expr(zero_ws):
         n16 = hc * rcap * sqp * bpe_ds // 16
         _zero_bytes(ds_full, n16).launch(grid=(min((n16 + _THREADS - 1) // _THREADS, 4096), 1, 1), block=(_THREADS, 1, 1), stream=stream)
@@ -2777,7 +2820,10 @@ def host_mxfp8_thd(
     # STAGE 1: delta in TRUE units over the packed half-precision O / dO (one streaming pass; zeros past the packed capacity) -- unless
     # the caller computed it (external_delta: the same layout, the same finite-pad obligation, now the caller's).
     if cutlass.const_expr(not external_delta):
-        dot_do_o_host(o_f16, do_f16, delta, None, None, DOT_Q_TILE, d, d, DOT_CHUNK_ELEMS, False, False, stream)
+        if cutlass.const_expr(origins is not None):
+            dot_do_o_thd_origins_host(o_f16, do_f16, delta, meta, origins, b, sq_env, (origin_rows[3], origin_rows[12]), d, stream)
+        else:
+            dot_do_o_host(o_f16, do_f16, delta, None, None, DOT_Q_TILE, d, d, DOT_CHUNK_ELEMS, False, False, stream)
 
     if cutlass.const_expr(p_b):
         # P-b: the second payload and the two atom tensors over the kv-BLOCKED rows; zeroed with the first under ``zero_ws``.
@@ -2853,6 +2899,9 @@ def host_mxfp8_thd(
                 sf_meta_tensor=sf_meta,
                 sf_tiles_q=sf_tiles_q,
                 sf_tiles_kv=sf_tiles_kv,
+                thd_origins=origins,
+                # dV lands in the caller's dV at MHA (row 7), in the packed per-Q-head partials under GQA.
+                thd_origin_rows=origin_rows[:7] + ((-1 if group > 1 else origin_rows[7]),) + origin_rows[8:],
                 stream=stream,
             )
             # STAGE 3: the block-scale arm's THD leg over the chunk's blocked payloads + atoms; every sequence through its own descriptor;
@@ -2881,6 +2930,8 @@ def host_mxfp8_thd(
                 grid_m_kv,
                 sqp,
                 dq_b_head_group=dq_bhg,
+                thd_origins=origins,
+                thd_origin_rows=origin_rows,
             )
         else:
             main(
@@ -2921,10 +2972,211 @@ def host_mxfp8_thd(
     # partials past the live total were never written (per-sequence clipped stores), so an unbounded fold would copy the poisoned
     # workspace into the caller's dK / dV capacity tail.
     if cutlass.const_expr(group > 1):
-        dkv_reduce_bounded_host(dk_tgt, dv_k, dk, dv, d, d, group, half, False, live_kv, stream)
+        if cutlass.const_expr(origins is not None):
+            dkv_reduce_thd_origins_host(dk_tgt, dv_k, dk, dv, meta, origins, b, skv_env, origin_rows[6], origin_rows[7], d, group, half, stream)
+        else:
+            dkv_reduce_bounded_host(dk_tgt, dv_k, dk, dv, d, d, group, half, False, live_kv, stream)
 
 
 # --- compilation -----------------------------------------------------------------------------------------------------------
+
+
+@cute.jit
+def host_mxfp8_thd(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    do_ptr: cute.Pointer,
+    stats_ptr: cute.Pointer,
+    dq_ptr: cute.Pointer,
+    dk_ptr: cute.Pointer,
+    dv_ptr: cute.Pointer,
+    seq_q_ptr: cute.Pointer,
+    seq_kv_ptr: cute.Pointer,
+    q_T_ptr: cute.Pointer,
+    k_T_ptr: cute.Pointer,
+    do_T_ptr: cute.Pointer,
+    do_f16_ptr: cute.Pointer,
+    sf_q_ptr: cute.Pointer,
+    sf_q_T_ptr: cute.Pointer,
+    sf_k_ptr: cute.Pointer,
+    sf_k_T_ptr: cute.Pointer,
+    sf_v_ptr: cute.Pointer,
+    sf_do_ptr: cute.Pointer,
+    sf_do_T_ptr: cute.Pointer,
+    delta_ptr: Optional[cute.Pointer],
+    workspace: cute.Pointer,
+    scale_log2: cutlass.Float32,
+    scale: cutlass.Float32,
+    lens_form: cutlass.Int32,
+    sf_tiles_q: cutlass.Int32,
+    sf_tiles_kv: cutlass.Int32,
+    main: cutlass.Constexpr,
+    mm_dk: cutlass.Constexpr,
+    mm_dq: cutlass.Constexpr,
+    config: cutlass.Constexpr,
+    geometry: cutlass.Constexpr,
+    regions: cutlass.Constexpr,
+    stage_sf_pads: cutlass.Constexpr,
+    stream: driver.CUstream,
+    ds_sf_policy: cutlass.Constexpr = DS_SF_POLICY_DEFAULT,
+):
+    """Compact THD exported frame; physical origins use :func:`host_mxfp8_thd_origins`."""
+    _host_mxfp8_thd_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        do_ptr,
+        stats_ptr,
+        dq_ptr,
+        dk_ptr,
+        dv_ptr,
+        seq_q_ptr,
+        seq_kv_ptr,
+        q_T_ptr,
+        k_T_ptr,
+        do_T_ptr,
+        do_f16_ptr,
+        sf_q_ptr,
+        sf_q_T_ptr,
+        sf_k_ptr,
+        sf_k_T_ptr,
+        sf_v_ptr,
+        sf_do_ptr,
+        sf_do_T_ptr,
+        delta_ptr,
+        workspace,
+        scale_log2,
+        scale,
+        lens_form,
+        sf_tiles_q,
+        sf_tiles_kv,
+        main,
+        mm_dk,
+        mm_dq,
+        config,
+        geometry,
+        regions,
+        stage_sf_pads,
+        stream,
+        ds_sf_policy=ds_sf_policy,
+    )
+
+
+@cute.jit
+def host_mxfp8_thd_origins(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    do_ptr: cute.Pointer,
+    stats_ptr: cute.Pointer,
+    dq_ptr: cute.Pointer,
+    dk_ptr: cute.Pointer,
+    dv_ptr: cute.Pointer,
+    seq_q_ptr: cute.Pointer,
+    seq_kv_ptr: cute.Pointer,
+    q_T_ptr: cute.Pointer,
+    k_T_ptr: cute.Pointer,
+    do_T_ptr: cute.Pointer,
+    do_f16_ptr: cute.Pointer,
+    sf_q_ptr: cute.Pointer,
+    sf_q_T_ptr: cute.Pointer,
+    sf_k_ptr: cute.Pointer,
+    sf_k_T_ptr: cute.Pointer,
+    sf_v_ptr: cute.Pointer,
+    sf_do_ptr: cute.Pointer,
+    sf_do_T_ptr: cute.Pointer,
+    delta_ptr: Optional[cute.Pointer],
+    ro_q_ptr: Optional[cute.Pointer],
+    ro_k_ptr: Optional[cute.Pointer],
+    ro_v_ptr: Optional[cute.Pointer],
+    ro_o_ptr: Optional[cute.Pointer],
+    ro_do_ptr: Optional[cute.Pointer],
+    ro_dq_ptr: Optional[cute.Pointer],
+    ro_dk_ptr: Optional[cute.Pointer],
+    ro_dv_ptr: Optional[cute.Pointer],
+    ro_stats_ptr: Optional[cute.Pointer],
+    ro_q_T_ptr: Optional[cute.Pointer],
+    ro_k_T_ptr: Optional[cute.Pointer],
+    ro_do_T_ptr: Optional[cute.Pointer],
+    ro_do_f16_ptr: Optional[cute.Pointer],
+    workspace: cute.Pointer,
+    scale_log2: cutlass.Float32,
+    scale: cutlass.Float32,
+    lens_form: cutlass.Int32,
+    sf_tiles_q: cutlass.Int32,
+    sf_tiles_kv: cutlass.Int32,
+    main: cutlass.Constexpr,
+    mm_dk: cutlass.Constexpr,
+    mm_dq: cutlass.Constexpr,
+    config: cutlass.Constexpr,
+    geometry: cutlass.Constexpr,
+    regions: cutlass.Constexpr,
+    stage_sf_pads: cutlass.Constexpr,
+    origin_specs: cutlass.Constexpr,
+    stream: driver.CUstream,
+    ds_sf_policy: cutlass.Constexpr = DS_SF_POLICY_DEFAULT,
+):
+    """THD frame with thirteen independent runtime ragged-offset ports (``ORIGIN_PORTS_MXFP8``; the block-scaled P-b chain)."""
+    _host_mxfp8_thd_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        do_ptr,
+        stats_ptr,
+        dq_ptr,
+        dk_ptr,
+        dv_ptr,
+        seq_q_ptr,
+        seq_kv_ptr,
+        q_T_ptr,
+        k_T_ptr,
+        do_T_ptr,
+        do_f16_ptr,
+        sf_q_ptr,
+        sf_q_T_ptr,
+        sf_k_ptr,
+        sf_k_T_ptr,
+        sf_v_ptr,
+        sf_do_ptr,
+        sf_do_T_ptr,
+        delta_ptr,
+        workspace,
+        scale_log2,
+        scale,
+        lens_form,
+        sf_tiles_q,
+        sf_tiles_kv,
+        main,
+        mm_dk,
+        mm_dq,
+        config,
+        geometry,
+        regions,
+        stage_sf_pads,
+        stream,
+        ds_sf_policy=ds_sf_policy,
+        origin_ptrs=(
+            ro_q_ptr,
+            ro_k_ptr,
+            ro_v_ptr,
+            ro_o_ptr,
+            ro_do_ptr,
+            ro_dq_ptr,
+            ro_dk_ptr,
+            ro_dv_ptr,
+            ro_stats_ptr,
+            ro_q_T_ptr,
+            ro_k_T_ptr,
+            ro_do_T_ptr,
+            ro_do_f16_ptr,
+        ),
+        origin_specs=origin_specs,
+    )
 
 
 def _check_target(sm: int, lo: int = 107) -> None:
@@ -3203,7 +3455,19 @@ def compile_host_mxfp8(
 
 
 def compile_host_mxfp8_thd(
-    main, mm_dk, mm_dq, config, geometry, regions, sm, cache_key, stage_sf_pads=True, ds_sf_policy=DS_SF_POLICY_DEFAULT, external_delta=False
+    main,
+    mm_dk,
+    mm_dq,
+    config,
+    geometry,
+    regions,
+    sm,
+    cache_key,
+    stage_sf_pads=True,
+    ds_sf_policy=DS_SF_POLICY_DEFAULT,
+    external_delta=False,
+    origin_specs=None,
+    origin_dtypes=None,
 ):
     """The MXFP8 row's THD artifact (:func:`host_mxfp8_thd`): the nine packed tensor operands, the two ``[B]`` / ``[B+1]`` int32 length
     operands, the four packed payloads, the seven PACKED scale-factor blobs, the appended delta slot (``external_delta``, default
@@ -3221,8 +3485,14 @@ def compile_host_mxfp8_thd(
     args += [_ptr(fp8), _ptr(fp8), _ptr(fp8), _ptr(half)]
     args += [_ptr(cutlass.Uint8) for _ in range(7)]
     args += [_ptr(cutlass.Float32, 16) if external_delta else None]
+    entry = host_mxfp8_thd
+    tail = []
+    if origin_specs is not None:
+        entry = host_mxfp8_thd_origins
+        args += [None if name is None else _ptr(cutlass.Int64 if name == "int64" else cutlass.Int32, 8 if name == "int64" else 4) for name in origin_dtypes]
+        tail = [origin_specs]
     return compile_cached(
-        host_mxfp8_thd,
+        entry,
         *args,
         _ptr(cutlass.Uint8),
         cutlass.Float32(1),
@@ -3237,6 +3507,7 @@ def compile_host_mxfp8_thd(
         geometry,
         regions,
         bool(stage_sf_pads),
+        *tail,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         int(ds_sf_policy),
         options=f"--enable-tvm-ffi --gpu-arch sm_{sm}a",
