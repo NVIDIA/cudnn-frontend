@@ -199,11 +199,12 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, capacity=1):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
-    segment's length NaN."""
+    segment's length NaN. ``capacity`` widens the table and paged_attention_max_seq_len_kv past the longest segment, as a
+    CUDA-graph caller sizes them by its pool."""
     gen = torch.Generator().manual_seed(77)
-    max_pages = max(-(-kv // page) for _, _, kv in segments)
+    max_pages = max(-(-kv // page) for _, _, kv in segments) * capacity
     count = sum(-(-kv // page) for _, _, kv in segments) + 3
     order = torch.randperm(count, generator=gen).tolist()
     pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=dtype, device="cuda") for w in _dims(d)]
@@ -230,7 +231,7 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
     return nodes, dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=max_pages * page)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
+def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, capacity=1):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
@@ -253,7 +254,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
             kv[name] = g.tensor_like(store)
             vp[kv[name]] = store
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, capacity)
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -442,6 +443,23 @@ def test_decode_head_dims_every_plan(d):
     assert split_seen
     for order in (decode[::-1], decode[5:6], decode + decode[:3]):
         _assert_rows_equal(reference, _dense(reqs, order, d, dtype, page=64).launch(), f"segments {order}")
+
+
+@pytest.mark.L0
+def test_decode_bits_do_not_depend_on_the_table_capacity():
+    """A CUDA-graph caller sizes the block table and paged_attention_max_seq_len_kv by its pool, so a split plan runs
+    chunks no request reaches. Every plan keeps the rows of the tightly sized graph."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    n = reqs[0][0].shape[0]
+    decode = [(0, n - 1, n), (1, 516, 517), (3, 0, 1)]
+    reference = _dense(reqs, decode, d, dtype, page=64).launch()
+    wide = _dense(reqs, decode, d, dtype, page=64, capacity=8)
+    split_seen = False
+    for plan in wide.plans:
+        split_seen |= wide.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+        _assert_rows_equal(reference, wide.launch(plan), f"capacity 8, plan {wide.g.get_plan_name_at_index(plan)}")
+    assert split_seen
 
 
 @pytest.mark.L0
