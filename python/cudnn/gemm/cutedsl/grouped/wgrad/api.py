@@ -13,6 +13,7 @@ from cuda.bindings import driver as cuda
 
 import cutlass
 
+from cudnn._torch_stream import device_context
 from cudnn.api_base import APIBase, TupleDict, get_device_type
 from cudnn.datatypes import _convert_to_cutlass_data_type
 from cudnn.cpp_launcher import cpp_launched
@@ -697,11 +698,13 @@ def grouped_gemm_wgrad_backward(
 
     ordinal = a_tensor.device.index
     major, minor = device_info(ordinal).compute_capability
-    if has_tcgen05(major):
-        return grouped_gemm_wgrad_wrapper_sm100(**args)
-    if has_wgmma(major):
-        _check_sm90_arguments(**args)
-        return _grouped_gemm_wgrad_wrapper(_GroupedGemmWgradSm90, **args)
+    # Support checks, compile, the default stream and the launch follow the operand's GPU; the caller's device is restored.
+    with device_context(ordinal):
+        if has_tcgen05(major):
+            return grouped_gemm_wgrad_wrapper_sm100(**args)
+        if has_wgmma(major):
+            _check_sm90_arguments(**args)
+            return _grouped_gemm_wgrad_wrapper(_GroupedGemmWgradSm90, **args)
     raise RuntimeError(f"grouped_gemm_wgrad_backward requires an SM90 or SM100-class GPU; cuda:{ordinal} is SM{major}{minor}")
 
 

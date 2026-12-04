@@ -22,9 +22,23 @@ pytestmark = pytest.mark.L0
 
 
 @pytest.fixture(autouse=True)
-def require_sm90():
+def require_sm90(request):
+    if "operand_gpu_not_current" in request.fixturenames:
+        return  # reports both GPUs' capabilities itself and builds no kernel: any GPU runs it
     if not torch.cuda.is_available() or not has_wgmma(torch.cuda.get_device_capability()[0]):
         pytest.skip("The SM90 grouped GEMM wgrad needs a cc 9.0 device")
+
+
+@pytest.fixture
+def operand_gpu_not_current(monkeypatch):
+    """Operands on an SM90 GPU while an SM100 GPU is current (see test_utils.OperandGpuNotCurrent)."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    from test_utils import OperandGpuNotCurrent
+    from cudnn.gemm.cutedsl.grouped.wgrad import api
+    from cudnn.gemm.cutedsl.grouped.wgrad._bf16_api import GroupedGemmWgradBf16API
+
+    return lambda operand, current: OperandGpuNotCurrent(monkeypatch, operand, current, [GroupedGemmWgradBf16API], [api])
 
 
 def run_wrapper(problem, schedule=None, **overrides):
@@ -279,3 +293,29 @@ def test_sm90_wgrad_rejects_sm100_names():
             acc_dtype=torch.float32,
             wgrad_dtype=problem["output_dtype"],
         )
+
+
+@pytest.mark.parametrize("operand,current", [((9, 0), (10, 0)), ((10, 0), (9, 0))], ids=["sm90-operands", "sm100-operands"])
+def test_wgrad_runs_on_the_operand_gpu(operand_gpu_not_current, operand, current):
+    """The architecture, support checks, compile, default stream and launch follow a_tensor's GPU, not the current one;
+    the caller's current device is restored."""
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 512), m=256, n=256, a_major="m", b_major="n")
+    gpus = operand_gpu_not_current(operand, current)
+    run_wrapper(problem)
+    assert torch.cuda.current_device() == gpus.other
+    assert gpus.events == gpus.expected_events()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_wgrad_on_another_gpu():
+    """Operands on GPU 1 while GPU 0 is current give the bytes of the same call with GPU 1 current."""
+    with torch.cuda.device(1):
+        problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 512), m=256, n=256, a_major="m", b_major="n", initial_value=3.0)
+        expected = run_wrapper(problem).clone()
+        problem["output"].fill_(3.0)
+    torch.cuda.set_device(0)
+    actual = run_wrapper(problem)
+    assert torch.cuda.current_device() == 0
+    torch.cuda.synchronize(1)
+    assert actual.device == problem["a"].device
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
