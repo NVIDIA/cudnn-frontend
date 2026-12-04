@@ -433,8 +433,7 @@ def cached_plan(kind, capacity):
     plans = [
         api
         for api in cache.values()
-        if api._implementation.streaming_options.get("streaming_signal_capacity") == capacity
-        and (api.backend is GroupedGemmBackend.BF16) == (kind == "dglu_bf16")
+        if api._implementation.streaming_signal_capacity == capacity and (api.backend is GroupedGemmBackend.BF16) == (kind == "dglu_bf16")
     ]
     assert plans, f"no cached {kind} plan with streaming_signal_capacity={capacity}"
     return plans[-1]

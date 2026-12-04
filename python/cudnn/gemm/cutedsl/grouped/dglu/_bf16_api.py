@@ -59,6 +59,8 @@ class GroupedGemmDgluBf16API(APIBase):
     #: Bytes of the caller's streaming signal workspace with ``streaming_signal_capacity``; None without it (also for
     #: instances that skip ``__init__``).
     streaming_workspace_bytes: Optional[int] = None
+    #: The declared ``streaming_signal_capacity`` (None without it, also for instances that skip ``__init__``).
+    streaming_signal_capacity: Optional[int] = None
 
     supports_glu_layouts = GLU_LAYOUTS
 
@@ -202,6 +204,7 @@ class GroupedGemmDgluBf16API(APIBase):
             else streaming_signal_workspace_offsets(streaming_signal_capacity=streaming_signal_capacity, num_experts=self.expert_cnt)["total_bytes"]
         )
         check_streaming_signal_capacity(streaming_signal_capacity, sample_a)
+        self.streaming_signal_capacity = streaming_signal_capacity
         self._live_b_ptrs = None
         self.num_cluster_overlap_margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
 
@@ -708,7 +711,7 @@ class GroupedGemmDgluBf16API(APIBase):
         """``workspace``: caller-owned, 128-byte-aligned, contiguous device buffer of at least
         ``scratch_workspace_bytes()`` bytes (torch tensor or any DLPack buffer); never allocated here."""
         # A cached plan may be executed with a larger A than its sample: check the capacity against this call's rows.
-        check_streaming_signal_capacity(self.streaming_options.get("streaming_signal_capacity"), a_tensor)
+        check_streaming_signal_capacity(self.streaming_signal_capacity, a_tensor)
         if current_stream is None:
             # torch inputs stay ordered with the caller's current torch stream;
             # other frameworks (e.g. JAX) default to the CUDA legacy default stream.
