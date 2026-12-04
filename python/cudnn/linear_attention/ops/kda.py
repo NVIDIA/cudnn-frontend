@@ -1689,7 +1689,7 @@ def kimi_delta_attention(
             ``context`` with ``context_from_forward=True``.
 
     Returns:
-        ``(o, final_state)`` with ``o`` shaped like ``v``, or
+        ``(o, final_state)`` with ``o`` shaped ``[total_tokens, HO, V]``, or
         ``(o, final_state, state_checkpoints)`` when ``checkpoint_every_n_tokens > 0``, or
         ``(o, final_state, state_checkpoints, composed_initial_state)`` when
         ``preceding_state_update`` is given (the composed state is fp32

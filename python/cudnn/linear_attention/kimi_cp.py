@@ -176,8 +176,10 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     """Run explicit THD forward and return (output, per-invocation saved state).
 
     Tested with BF16 Q/K/V, FP32 log gates and activated beta, equal 128-wide
-    heads, and checkpoint cadence 16. Inputs remain live and unmodified through
-    backward. Each process issues calls on its current CUDA stream in group order.
+    heads, and checkpoint cadence 16. The smaller of Hq and Hv must divide the
+    larger. Hk must equal either count, and output and dO have max(Hq, Hv) heads.
+    Inputs remain live and unmodified through backward. Each process issues calls
+    on its current CUDA stream in group order.
     """
     from . import ops
 

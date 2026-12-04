@@ -14,7 +14,7 @@ dq, dk, dv, dg, dbeta = kda_cp_backward(dout, saved)
 plan.close()
 ```
 
-Q/K/V are half precision, with 128-wide heads. Log gates have shape `[T, Hout, 128]`, activated beta has shape `[T, Hout]`, and the output has shape `[T, Hout, 128]`, with `Hout = max(Hq, Hv)`. Each rank supplies its local tokens. Backward materializes a contiguous upstream gradient for broadcast or non-unit inner strides. Reuse a plan for a fixed layout. Each forward returns its own saved state and supports a later explicit backward. Call `close()` after the last backward. The measured configuration uses BF16 Q/K/V, FP32 gates and beta, and a checkpoint every 16 tokens.
+Q/K/V are half precision, with 128-wide heads. For grouped heads, the larger of `Hq` and `Hv` must be a multiple of the smaller, and `Hk` must equal either `Hq` or `Hv`. The upstream gradient has the same head count as the output. Log gates have shape `[T, Hout, 128]`, activated beta has shape `[T, Hout]`, and the output has shape `[T, Hout, 128]`, with `Hout = max(Hq, Hv)`. Each rank supplies its local tokens. Backward materializes a contiguous upstream gradient for broadcast or non-unit inner strides. Reuse a plan for a fixed layout. Each forward returns its own saved state and supports a later explicit backward. Call `close()` after the last backward. The measured configuration uses BF16 Q/K/V, FP32 gates and beta, and a checkpoint every 16 tokens.
 
 | Preparation option | Work and communication |
 | --- | --- |
