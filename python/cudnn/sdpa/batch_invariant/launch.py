@@ -21,6 +21,10 @@ offsets and page tables on the device. :class:`FixedGraphLaunch` therefore fixes
    small pages --, else the row body (``blocks``); a placement chosen at build (:func:`body_of`);
 3. the split-KV fixup (``fixup``), which folds the split groups the attention kernel left to it.
 
+Each launches as a programmatic dependent of the kernel before it on the stream -- the planner of the caller's
+preceding kernel, as FlashInfer launches its attention kernel -- so its launch overlaps that kernel's tail; each waits
+for that grid before it reads what the grid writes.
+
 No host memory is read, no device memory is allocated and nothing is synchronized: the workspace is the caller's
 (:attr:`FixedGraphLaunch.workspace_bytes`) and every launch takes raw device addresses. The tables are placements, so
 the bits of every row are those of FlashInfer's batch-invariant wrappers on the same inputs.

@@ -7,7 +7,9 @@ A graph's sequence lengths, ragged offsets and page tables live on the device, a
 (python/cudnn/AGENTS.md Rules 3 and 8). This kernel writes the tables the class's kernels read under a fixed launch --
 the counts, the unit descriptors, the split groups, the fixup groups, the zeroed in-kernel fold counters, the request
 offsets ``kv_indptr`` and every request's output and Stats origins -- into the caller's workspace, ahead of the attention
-kernel on the same stream.
+kernel on the same stream. It launches as a programmatic dependent of the stream's preceding kernel and waits for that
+grid before it reads or writes global memory: the preceding kernel may write the lengths, or (the previous execute's
+kernels) still read the tables.
 
 The tables are placements: every unit decomposition, kind, order and capacity computes the same bits (R3), so this
 planner is free to differ from the host planner's choices. It computes ``plan.build_array_plan``'s unit-kind rule over
@@ -451,7 +453,7 @@ class DevicePlan:
             l_ts,
             sink_addr,
             lse_mode,
-        ).launch(grid=[1 + null_ctas, 1, 1], block=[self.threads, 1, 1], stream=stream)
+        ).launch(grid=[1 + null_ctas, 1, 1], block=[self.threads, 1, 1], stream=stream, use_pdl=True)
 
     # ------------------------------------------------------------------ per-request lengths and origins
     @cute.jit
@@ -845,6 +847,9 @@ class DevicePlan:
         bidx, _, _ = cute.arch.block_idx()
         nblocks, _, _ = cute.arch.grid_dim()
         lens = (seq_q_addr, seq_q_stride, seq_kv_addr, seq_kv_stride, S_q, S_kv)
+        # every global access of this grid follows the stream's preceding grid, and so does the attention kernel's launch
+        # (its CTAs would hold the SMs the preceding grid's last CTAs need)
+        cute.arch.griddepcontrol_wait()
         # the attention kernel (a programmatic dependent) may be scheduled now: its prologue overlaps this grid, and it
         # waits for the whole grid before it reads a table
         cute.arch.griddepcontrol_launch_dependents()
