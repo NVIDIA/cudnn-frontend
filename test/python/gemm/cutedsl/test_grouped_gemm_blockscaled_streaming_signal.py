@@ -421,3 +421,61 @@ def test_wrappers_reject_unsupported_streaming_options():
     ):
         with pytest.raises(NotImplementedError, match="BF16 GLU backend"):
             grouped_gemm_glu_wrapper_sm100(**common, **options)
+
+
+def cached_plan(kind, capacity):
+    """The API object the wrapper compiled and cached for ``kind`` with ``capacity``: what a repeat call executes."""
+    from cudnn.gemm.cutedsl.grouped.backend_utils import GroupedGemmBackend
+    from cudnn.gemm.cutedsl.grouped.dglu.api import _cache_of_GroupedGemmDgluSm100Objects
+    from cudnn.gemm.cutedsl.grouped.glu.api import _cache_of_GroupedGemmGluSm100Objects
+
+    cache = _cache_of_GroupedGemmGluSm100Objects if kind == "glu" else _cache_of_GroupedGemmDgluSm100Objects
+    plans = [
+        api
+        for api in cache.values()
+        if api._implementation.streaming_signal_capacity == capacity and (api.backend is GroupedGemmBackend.BF16) == (kind == "dglu_bf16")
+    ]
+    assert plans, f"no cached {kind} plan with streaming_signal_capacity={capacity}"
+    return plans[-1]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("kind", ["glu", "dglu_bf16", "dglu"], ids=bs.KIND_IDS.get)
+def test_streaming_signal_capacity_covers_allocated_rows(kind):
+    """The capacity covers A's allocated rows: at least ceil(a_tensor rows / 256) ``signal[]`` entries, from A's M
+    extent, not the routed rows (``padded_offsets[-1]``).  One entry short is a ValueError before any launch, even with
+    its matching workspace (whose bytes follow the declared capacity, so the workspace check alone passes): through the
+    wrapper, and through a cached plan executed with a larger A than it was compiled for.  The exact value is accepted.
+    The rejections launch nothing, so no GPU wait can hang."""
+    from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import check_streaming_signal_capacity
+
+    for rows, required in ((512, 2), (513, 3)):
+        a = torch.empty(rows, 0)
+        for capacity in (None, required, required + 1):
+            check_streaming_signal_capacity(capacity, a)
+        for capacity in (required - 1, float(required), True):
+            with pytest.raises(ValueError, match=f"cover a_tensor's {rows} allocated rows"):
+                check_streaming_signal_capacity(capacity, a)
+
+    # 512 allocated rows, 256 of them routed: the routed rows' capacity (1) is one entry short.
+    problem = bs.make_problem(kind, [256, 256, 0, 0])
+    capacity = -(-problem["rows"] // bs.ROWS_ALIGNMENT)
+    routed = dict(problem, offsets=torch.full_like(problem["offsets"], bs.ROWS_ALIGNMENT))
+    short = bs.Gemm(kind, 4, streaming_signal_capacity=capacity - 1)
+    with pytest.raises(ValueError, match=f"streaming_signal_capacity={capacity - 1} does not cover a_tensor's {problem['rows']} allocated rows"):
+        short.call(routed, short.new_workspace())
+
+    exact = bs.Gemm(kind, 4, streaming_signal_capacity=capacity)
+    out, workspace = exact(problem)
+    torch.cuda.synchronize()
+    assert not bs.has_nan({"d": out["d"]})
+
+    # The cached plan, executed with 256 more rows of A and the workspace of its own (now one short) capacity.
+    plan = cached_plan(kind, capacity)
+    a = torch.cat([problem["a"], problem["a"][: bs.ROWS_ALIGNMENT]])
+    message = f"streaming_signal_capacity={capacity} does not cover a_tensor's {a.shape[0]} allocated rows"
+    with pytest.raises(ValueError, match=message):
+        if kind == "glu":
+            plan.execute(a, None, None, None, problem["offsets"], problem["alpha"], streaming_signal_workspace=workspace)
+        else:
+            plan.execute(a, problem["c"], None, None, None, problem["offsets"], problem["alpha"], problem["beta"], None, None, workspace=workspace)

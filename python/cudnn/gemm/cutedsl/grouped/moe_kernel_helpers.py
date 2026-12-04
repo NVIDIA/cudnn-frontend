@@ -1359,6 +1359,10 @@ def epilog_gmem_copy_and_partition(
 #: view of the same map.
 STREAMING_SIGNAL_OFFSET = 4
 
+#: Rows of A behind one ``signal[]`` entry: the cluster tile M of every signal-scheduler kernel, the producer's row
+#: alignment.
+STREAMING_SIGNAL_M_TILE = 256
+
 
 @dsl_user_op
 def streaming_signal_ptr(counter_ptr, *, loc=None, ip=None):
@@ -1537,3 +1541,19 @@ def check_streaming_signal_workspace(workspace, required_bytes: Optional[int], o
         raise ValueError(f"streaming_signal_workspace holds {workspace.numel()} bytes, {option} needs {required_bytes}")
     if workspace.data_ptr() % 128:
         raise ValueError("streaming_signal_workspace must be 128-byte aligned")
+
+
+def check_streaming_signal_capacity(streaming_signal_capacity: Optional[int], a_tensor) -> None:
+    """Wrapper-side check that ``streaming_signal_capacity`` covers A's allocated rows: at least
+    ``ceil(rows / STREAMING_SIGNAL_M_TILE)`` entries (the streaming signal contract, section 2).  The kernel enumerates
+    M tiles up to the final padded offset, which may reach A's last row, so a smaller capacity would let its ``signal[]``
+    reads and per-tile scheduler records run past the workspace regions sized from the capacity.  No-op without it."""
+    if streaming_signal_capacity is None:
+        return
+    rows = int(a_tensor.shape[0])
+    required = -(-rows // STREAMING_SIGNAL_M_TILE)
+    if isinstance(streaming_signal_capacity, bool) or not isinstance(streaming_signal_capacity, int) or streaming_signal_capacity < required:
+        raise ValueError(
+            f"streaming_signal_capacity={streaming_signal_capacity!r} does not cover a_tensor's {rows} allocated rows: it must be an "
+            f"int of at least ceil({rows} / {STREAMING_SIGNAL_M_TILE}) = {required}"
+        )
