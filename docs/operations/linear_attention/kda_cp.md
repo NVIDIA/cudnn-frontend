@@ -4,7 +4,7 @@ Split a token-packed THD stream into equal contiguous slabs across an NCCL group
 
 ```python
 import torch
-from cudnn.linear_attention.kimi_cp import prepare_kda_cp, kda_cp_forward, kda_cp_backward
+from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
 
 # group is an initialized NCCL process group; lengths are global, positive integers.
 bounds = torch.tensor([0, *lengths], dtype=torch.int64).cumsum(0)
@@ -14,18 +14,18 @@ dq, dk, dv, dg, dbeta = kda_cp_backward(dout, saved)
 plan.close()
 ```
 
-Q/K/V are half precision, with 128-wide heads. Log gates have shape `[T, Hout, 128]`, activated beta has shape `[T, Hout]`, and the output has shape `[T, Hout, 128]`, with `Hout = max(Hq, Hv)`. Each rank supplies its local tokens. Reuse a plan for a fixed layout. Each forward returns its own saved state and supports a later explicit backward. Call `close()` after the last backward. The measured configuration uses BF16 Q/K/V, FP32 gates and beta, and a checkpoint every 16 tokens.
+Q/K/V are half precision, with 128-wide heads. Log gates have shape `[T, Hout, 128]`, activated beta has shape `[T, Hout]`, and the output has shape `[T, Hout, 128]`, with `Hout = max(Hq, Hv)`. Each rank supplies its local tokens. Backward materializes a contiguous upstream gradient for broadcast or non-unit inner strides. Reuse a plan for a fixed layout. Each forward returns its own saved state and supports a later explicit backward. Call `close()` after the last backward. The measured configuration uses BF16 Q/K/V, FP32 gates and beta, and a checkpoint every 16 tokens.
 
 | Preparation option | Work and communication |
 | --- | --- |
 | Default | Gather one boundary summary per rank and direction. |
-| `pieces_per_rank=2` | Add a chunk-aligned cut within each slab, run parallel per-piece summaries, gather them and fold within each document. Save each local transition for backward. |
+| `pieces_per_rank=2` | Add a chunk-aligned cut within each slab, run parallel per-piece summaries, gather them and fold within each document. Save each local transition for backward. If rank padding would make a matrix gather larger per head than a local activation slab, process crossing documents separately and keep local documents off the wire. |
 | `strategy="doc_boundary"` | Run wholly local documents together. A document's first rank sends its ordinary forward final state, its last rank sends the ordinary backward initial-state gradient. Only interior ranks compute independent summaries. |
 | `strategy="auto"` | Use two-piece gathering if any document touches three or more ranks, or either end of a crossing document occupies more than half a slab. Otherwise use neighbor exchange. Inspect `plan.strategy` after preparation. |
 
 For a fragment with forward update `H`, reverse update `G` and stored transition `M`, the exit state is `X_out = X_in @ M + H`. Backward applies the transpose of the same linear map, `D_in = D_out @ M.T + G`. Interior ranks can send the composed state or gradient before finishing their token scan. The saved transition stays on its own rank. Neighbor exchange sends one FP32 state per crossed edge in each direction, or 4 MiB per message at 64 heads. The two-piece route overlaps work on long fragments where neighbor dependencies would serialize ranks.
 
-The selector runs once on CPU using document lengths. Its threshold is calibrated for the four-rank training shape below. Identical inputs and execution order are required across the group for communication matching, and all ranks must provide compatible head geometry and dtypes. The explicit wrapper is intended for eager distributed execution.
+The selector runs once on CPU using document lengths. Its threshold is calibrated for the four-rank training shape below. Each rank supplies different local tokens with the same head geometry and dtypes. All ranks must agree on the global offsets, plan options and execution order so that messages match. The explicit wrapper is intended for eager distributed execution.
 
 ## Reproduce the comparison
 

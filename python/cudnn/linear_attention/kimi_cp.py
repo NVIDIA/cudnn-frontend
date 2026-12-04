@@ -52,6 +52,7 @@ class Plan:
     strategy: str
     ready: object = None
     offset_tensors: tuple = ()
+    compact_pieces: object = None
     piece_exchange: object = None
     doc_boundary: object = None
     sent_bytes: int = 0
@@ -115,7 +116,11 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, engine="frost", transport
     if plan.doc_boundary is not None:
         plan.offset_tensors += tuple(run.cu for run in plan.doc_boundary.runs)
     if plan.piece_exchange is not None:
-        plan.offset_tensors += (plan.piece_exchange.cu,)
+        plan.compact_pieces = plan.piece_exchange.compact
+        if plan.compact_pieces is not None:
+            plan.offset_tensors += tuple(b.cu for b in plan.compact_pieces.blocks if b.cu is not None)
+        else:
+            plan.offset_tensors += (plan.piece_exchange.cu,)
     plan.ready = torch.cuda.current_stream(cu.device).record_event()
     return plan
 
@@ -130,7 +135,7 @@ class Saved:
     cadence: int
     stream: torch.cuda.Stream
     piece_transitions: torch.Tensor | None = None
-    boundary_frames: dict | None = None
+    frames: dict | None = None
 
 
 def _rank_boundary(plan, inputs, reverse, scale, cadence, dout=None):
@@ -200,6 +205,8 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
         offsets.record_stream(current)
     if plan.doc_boundary is not None:
         return plan.doc_boundary.forward(tensors, plan, scale, cadence)
+    if plan.compact_pieces is not None:
+        return plan.compact_pieces.apply(tensors, plan, scale, cadence)
     if plan.piece_exchange is not None:
         out, seed, ckpt, transitions = plan.piece_exchange.forward(tensors, plan, scale, cadence)
         return out, Saved(tensors, plan, seed, ckpt, scale, cadence, torch.cuda.current_stream(plan.cu.device), transitions)
@@ -222,17 +229,21 @@ def kda_cp_backward(dO, saved):
         or dO.shape != (saved.inputs[0].shape[0], saved.inputs[3].shape[1], saved.inputs[2].shape[-1])
     ):
         raise ValueError("dO must match the local KDA output")
+    if 0 in dO.stride() or dO.stride(-1) != 1:
+        dO = dO.contiguous()
     current = torch.cuda.current_stream(plan.cu.device)
     if current != saved.stream:
         current.wait_stream(saved.stream)
         for tensor in (*plan.offset_tensors, *saved.inputs, saved.seed, saved.checkpoints, saved.piece_transitions):
             if tensor is not None:
                 tensor.record_stream(current)
-        for frame in (saved.boundary_frames or {}).values():
+        for frame in (saved.frames or {}).values():
             for tensor in frame:
                 if tensor is not None:
                     tensor.record_stream(current)
-    if saved.boundary_frames is not None:
+    if plan.compact_pieces is not None:
+        return plan.compact_pieces.apply(saved.inputs, plan, saved.scale, saved.cadence, dO, saved)
+    if plan.doc_boundary is not None:
         return plan.doc_boundary.backward(dO, saved)
     if saved.piece_transitions is not None:
         return plan.piece_exchange.backward(dO, saved)

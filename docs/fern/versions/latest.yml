@@ -156,6 +156,9 @@ navigation:
           - page: FLA Integration Shims
             path: ../../operations/linear_attention/fla.md
             slug: fla
+          - page: Packed KDA Context Parallelism
+            path: ../../operations/linear_attention/kda_cp.md
+            slug: kda_cp
           - page: Linear Attention in JAX
             path: ../../operations/linear_attention/linear_attention_jax.md
             slug: linear_attention_jax

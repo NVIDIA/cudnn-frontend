@@ -86,10 +86,14 @@ def test_auto_distributed_replay():
     import os
 
     import torch.distributed as dist
-    from cudnn.linear_attention.kimi_cp import prepare_kda_cp, kda_cp_forward, kda_cp_backward
+    import cudnn
+    from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
+    from cudnn.linear_attention.ops import kimi_delta_attention
 
     if os.environ.get("WORLD_SIZE") != "4" or "LOCAL_RANK" not in os.environ:
         pytest.skip("requires a four-rank torchrun launch")
+    if not torch.cuda.is_available() or not dist.is_nccl_available():
+        pytest.skip("requires CUDA and NCCL")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     own_group = not dist.is_initialized()
@@ -100,15 +104,67 @@ def test_auto_distributed_replay():
         q, k = (torch.nn.functional.normalize(torch.randn(64, 2, 128, device=device), dim=-1).bfloat16() for _ in range(2))
         v, dy = torch.randn_like(q), torch.randn_like(q)
         g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(64, 2, device=device)
+        # Exercise the ordinary pinned KDA on each local shard before posting P2P.
+        # A mixed group collectively skips if any process has no compatible plan.
+        supported = torch.ones((), dtype=torch.int32, device=device)
+        try:
+            kimi_delta_attention(q, k, v, g, beta, torch.tensor([0, 64], device=device, dtype=torch.int32), plan_name="kda_frost")
+        except cudnn.cudnnGraphNotSupportedError:
+            supported.zero_()
+        dist.all_reduce(supported, op=dist.ReduceOp.MIN)
+        if not supported.item():
+            pytest.skip("a participating rank has no compatible FROST KDA plan")
         for bounds, explicit in (([0, 48, 80, 128, 192, 256], {"strategy": "doc_boundary"}), ([0, 256], {"pieces_per_rank": 2})):
             results = []
-            for options in (explicit, {"strategy": "auto"}):
+            for options in (explicit, {"strategy": "auto"}, {}):
                 plan = prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options)
                 o, frame = kda_cp_forward(q, k, v, g, beta, plan=plan)
                 results.append((o, *kda_cp_backward(dy, frame)))
                 plan.close()
-            for x, y in zip(*results, strict=True):
-                assert torch.isfinite(x).all() and torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+            identical = all(torch.isfinite(x).all() and torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(*results[:2], strict=True))
+            # Rank summaries use a different association from the chosen automatic strategy.
+            accurate = all(
+                (x.float() - y.float()).norm() <= limit * x.float().norm().clamp_min(1e-12)
+                for x, y, limit in zip(results[0], results[2], [0.02] + [0.05] * 5, strict=True)
+            )
+            passed = torch.tensor(int(identical and accurate), device=device)
+            dist.all_reduce(passed, op=dist.ReduceOp.MIN)
+            assert passed.item(), "nonfinite or unequal output on a CP rank"
+        # Move and duplicate one identical 16-token document, changing all its neighbors.
+        for options in ({}, {"pieces_per_rank": 2}, {"strategy": "doc_boundary"}):
+            reference = None
+            for order in ((0,), (1, 0, 2, 0), (0, 3, 0, 1)):
+                data = tuple(torch.cat([x[j * 16 : (j + 1) * 16] for j in order]) for x in (q, k, v, g, beta, dy))
+                bounds = torch.arange(0, 4 * len(data[0]) + 1, 16)
+                plan = prepare_kda_cp(bounds, dist.group.WORLD, **options)
+                passed = torch.ones((), dtype=torch.int32, device=device)
+                for _ in range(2):
+                    out, frame = kda_cp_forward(*data[:5], plan=plan)
+                    # A sum-like, zero-stride gradient and a dense gradient must agree.
+                    upstream = data[-1].new_ones(()).expand_as(out)
+                    values = (out, *kda_cp_backward(upstream if _ == 0 else upstream.contiguous(), frame))
+                    if reference is None:
+                        reference = tuple(x[:16].clone() for x in values)
+                    for j, item in enumerate(order):
+                        if item == 0:
+                            for expected, actual in zip(reference, values, strict=True):
+                                passed &= (expected.view(torch.uint8) == actual[j * 16 : (j + 1) * 16].view(torch.uint8)).all()
+                plan.close()
+                dist.all_reduce(passed, op=dist.ReduceOp.MIN)
+                assert passed.item(), "target document changed across packing, replay or upstream gradient strides"
     finally:
         if own_group:
             dist.destroy_process_group()
+
+
+@pytest.mark.L0
+def test_fragmented_piece_wire_capacity():
+    from cudnn.linear_attention._kimi_cp_pieces import PieceExchange
+
+    n = 16384
+    bounds = [*range(n), *range(2 * n + 1, 4 * n + 1)]
+    for rank in range(4):
+        exchange = PieceExchange(bounds, 4, rank, 2, torch.device("cpu")).compact
+        crossing = [b for b in exchange.blocks if b.scan is not None and len(b.scan.counts) > 1]
+        assert len(crossing) == 1 and crossing[0].scan.counts == [1, 2, 1, 0]
+        assert sum(b.tokens.stop - b.tokens.start for b in exchange.blocks) == n

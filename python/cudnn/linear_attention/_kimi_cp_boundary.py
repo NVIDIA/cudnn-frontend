@@ -138,7 +138,7 @@ class BoundaryExchange:
             frames[role] = (incoming, result[2] if cadence else None)
         if send is not None:
             send.wait()
-        return output, Saved(inputs, plan, None, None, scale, cadence, torch.cuda.current_stream(self.device), piece_transitions=m, boundary_frames=frames)
+        return output, Saved(inputs, plan, None, None, scale, cadence, torch.cuda.current_stream(self.device), piece_transitions=m, frames=frames)
 
     def backward(self, dout, saved):
         from . import ops
@@ -154,7 +154,7 @@ class BoundaryExchange:
                 continue
             q, k, v, g, beta = (x[run.tokens] for x in saved.inputs)
             dy = dout[run.tokens]
-            seed, checkpoints = saved.boundary_frames[role]
+            seed, checkpoints = saved.frames[role]
             if role == "middle":
                 grad = ops.kimi_delta_attention_summary_bwd(
                     q, k, g, beta, dy, run.cu, scale=saved.scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=saved.cadence

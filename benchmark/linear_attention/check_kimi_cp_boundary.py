@@ -42,7 +42,7 @@ def same_bytes(expected, actual):
 
 
 def check_frames(xs, dy, plan, a):
-    xs2 = (*xs[:2], -xs[2], *xs[3:])
+    xs2 = (*xs[:2], -xs[2], 0.5 * xs[3], xs[4])
     dy2 = -dy
     b = apply(xs2, dy2, plan)
     o1, s1 = kda_cp_forward(*xs, plan=plan)

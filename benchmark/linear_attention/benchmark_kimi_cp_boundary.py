@@ -32,7 +32,7 @@ def offsets(case, n):
         return list(accumulate([0, *divide(4 * n - 2 * (n // 64), 6), n // 64, n // 64]))
     if case == "three128":
         # A single document from the end of rank 0 to the start of rank 2.
-        return list(accumulate([0, *divide(3 * n // 4, 32), 3 * n // 2, *divide(7 * n // 4, 95)]))
+        return list(accumulate([0, *divide(3 * n // 4, 32), 3 * n // 2, *divide(4 * n - 3 * n // 4 - 3 * n // 2, 95)]))
     count = int("".join(x for x in case if x.isdigit()))
     if case in ("mixed96", "short256"):
         # Fixed permutation interleaves the long minority among short documents.
@@ -79,6 +79,8 @@ def make_plan(bounds, mode):
 def step(xs, dy, plan):
     _, s = kda_cp_forward(*xs, plan=plan)
     kda_cp_backward(dy, s)
+    if plan.compact_pieces is not None:
+        return sum(m.nbytes for _, _, m in s.frames.values() if m is not None)
     return 0 if s.piece_transitions is None else s.piece_transitions.nbytes
 
 
@@ -94,15 +96,20 @@ def main():
     p.add_argument("--local-control", action="store_true", help="Time ordinary local packed KDA on a boundary-aligned layout")
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args()
+    if a.auto and a.local_control:
+        p.error("--auto and --local-control are mutually exclusive")
+    if min(a.steps, a.repeats, a.heads, a.tokens) < 1 or a.tokens % 4:
+        p.error("steps, repeats, heads and tokens must be positive, with tokens divisible by four")
+    if int(os.environ.get("WORLD_SIZE", "0")) != 4:
+        p.error("launch with four ranks using torchrun")
+    n = a.tokens // 4
+    bounds = offsets(a.case, n)
+    if any(hi <= lo for lo, hi in zip(bounds, bounds[1:])) or bounds[-1] != a.tokens:
+        p.error("token count is too small or incompatible with this case's document layout")
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", device_id=torch.device("cuda", rank))
-    assert dist.get_world_size() == 4 and a.tokens % 4 == 0
-    n = a.tokens // 4
-    bounds = offsets(a.case, n)
     candidate = "auto" if a.auto else "boundary"
-    if a.auto and a.local_control:
-        p.error("--auto and --local-control are mutually exclusive")
     plans = {mode: make_plan(bounds, mode) for mode in ("pieces", candidate)}
     xs, dy = make_inputs(n, a.heads, rank)
     rows = []
@@ -133,7 +140,7 @@ def main():
             torch.cuda.reset_peak_memory_stats()
             times = []
             sent, recv = plan.sent_bytes, plan.received_bytes
-            edge = plan.doc_boundary
+            edge = plan.doc_boundary or plan.compact_pieces
             f = edge.forward_summary_tokens if edge else 0
             b = edge.backward_summary_tokens if edge else 0
             for i in range(a.steps):
