@@ -160,8 +160,9 @@ def test_memo_key_covers_every_wrapper_parameter():
     import cudnn.gemm.cutedsl as cutedsl
 
     # GLU forwards linear_offset at runtime; block-scaled dGLU specializes on it.
-    # current_stream is per-call state, not a cache dimension.
-    NOT_CACHE_DIMENSIONS = {"current_stream"}
+    # current_stream is per-call state, not a cache dimension. streaming_signal is a per-call
+    # tensor; streaming_signal_rows, which is in the key, decides whether it is passed.
+    NOT_CACHE_DIMENSIONS = {"current_stream", "streaming_signal"}
 
     checked = []
     for module_info in pkgutil.walk_packages(cutedsl.__path__, cutedsl.__name__ + "."):
