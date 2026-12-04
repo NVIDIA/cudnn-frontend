@@ -50,12 +50,12 @@ def _kernel_hosts(spec):
         fmt = "mxfp8" if spec[3] else "fp8"
         module = load_template(str(here.parent.parent / (mxfp8 if spec[3] else fp8).KERNEL_FILE), spec, tag=f"sdpa_bwd_sm120_{fmt}")
         return module.dkdv_host, module.dq_host
-    if tuple(spec[:2]) == (512, 512):
+    if tuple(spec[:2]) == (512, 512) or (tuple(spec[:2]) == (256, 256) and not spec[3]):
         from cudnn.sdpa.bwd.kernels.sm100.d512_fp8 import contract as d512_fp8
         from cudnn.sdpa.bwd.kernels.sm100.d512_mxfp8 import contract as d512_mxfp8
 
         fmt = "mxfp8" if spec[3] else "fp8"
-        module = load_template(str(here.parent.parent / (d512_mxfp8 if spec[3] else d512_fp8).KERNEL_FILE), spec, tag=f"sdpa_bwd_d512_{fmt}_w{spec[4]}")
+        module = load_template(str(here.parent.parent / (d512_mxfp8 if spec[3] else d512_fp8).KERNEL_FILE), spec, tag=f"sdpa_bwd_d{spec[0]}_{fmt}_w{spec[4]}")
         return module.dkdv_host, module.dq_host
     tag = f"sdpa_bwd_d{spec[0]}x{spec[1]}_{'mxfp8' if spec[3] else 'fp8'}{'_fma' if spec[2] else ''}_w{spec[4]}{'_k64_l2' + str(spec[6]) + ('_pdl' if spec[7] else '') if _sm107_line(spec) else ''}"
     dkdv = load_template(str(here.parent.parent / pair.DKDV_FILE), spec, tag=f"{tag}_dkdv").host
@@ -266,14 +266,16 @@ def host(
     )
 
 
-def compile_host(geometry, regions, grad_dtype, causal, sm, amax_requested, dqk=192, dv=128, ratio=1, window=0):
+def compile_host(geometry, regions, grad_dtype, causal, sm, amax_requested, dqk=192, dv=128, ratio=1, window=0, input_dtype=cutlass.Float8E4M3FN):
     """Compile from declarations only; addresses and scale remain runtime slots."""
     spec = _spec(dqk, dv, sm, False, window)
+    if input_dtype == cutlass.Float8E5M2:
+        spec += ("e5m2",)
     if spec != SPEC:
-        return _specialized(spec).compile_host(geometry, regions, grad_dtype, causal, sm, amax_requested, dqk, dv, ratio, window)
+        return _specialized(spec).compile_host(geometry, regions, grad_dtype, causal, sm, amax_requested, dqk, dv, ratio, window, input_dtype)
     _bind()
     head_dims = spec[:2]
-    types = [cutlass.Float8E4M3FN] * 5 + [cutlass.Float32] + [grad_dtype] * 3
+    types = [input_dtype] * 5 + [cutlass.Float32] + [grad_dtype] * 3
     args = [cute.runtime.make_ptr(t, 16, cute.AddressSpace.gmem, assumed_align=4 if i == 5 else 16) for i, t in enumerate(types)]
     args += [cute.runtime.make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4) for _ in FP8_SCALARS]
     args += [cute.runtime.make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4) if requested else None for requested in amax_requested]
@@ -292,6 +294,7 @@ def compile_host(geometry, regions, grad_dtype, causal, sm, amax_requested, dqk=
             (
                 "sdpa_bwd_sm100_d192_fp8",
                 ABI_VERSION,
+                str(input_dtype),
                 geometry,
                 regions,
                 str(grad_dtype),

@@ -35,8 +35,9 @@ request's key count (non-causal), and on its row: never on the batch, the layout
 the placement knobs. Not modelled, and covered by bitwise GPU tests (`test/python/sdpa/frost/test_sdpa_fwd_bi.py`):
 the plumbing (TMA, barriers, the P and factor hand-offs between warpgroups), the instruction semantics (`score`, `pv`,
 `ex2`, `lg2`), the exact operations whose association the model fixes canonically (`fmax`; the commutativity of `add`, see
-`Butterfly`) and the null steps (a tile with no visible key for a row, exact up to the sign of a zero that the epilogue's
-`add +0` erases).
+`Butterfly`), the null steps (a tile with no visible key for a row, exact up to the sign of a zero that the epilogue's
+`add +0` erases) and the zero-mass finalization (a row with no visible key stores `O = +0` and Stats `-inf`, or the sink
+logit in the plan's base: a select on the row's own state).
 -/
 namespace SdpaBI
 
@@ -201,7 +202,7 @@ def mergeScaled (a b : State) : State :=
   let a2 := ATerm.ex2 (.add b.m (neg m))
   ⟨m, .fma b.l a2 (.mul a.l a1), .fma b.o a2 (.mul a.o a1)⟩
 
-def Core.merge (G : Core) : State → State → State := if G.lazy then mergeScaled else merge
+def Core.merge (G : Core) : State → State → State := if G.lazy then mergeScaled else SdpaBI.merge
 
 /-- The walk order of tiles in a chunk and of chunks in a row: SM90 descending, SM100 ascending. -/
 def Core.order (G : Core) (xs : List Nat) : List Nat := if G.asc then xs else xs.reverse
@@ -435,6 +436,10 @@ def sm100SumOrder : List Nat :=
 max, `ex2` on every column (the FMA-pipe columns, `e2e`, are off on SM100 / SM103). -/
 def sm100Class (win : Int) (causal : Bool) : Class :=
   ⟨7, 4, sm100SumOrder, win, causal, true, true, false⟩
+
+/-- The SM100 class at D256: the same steps over 16-tile (2048-key) chunks. -/
+def sm100D256Class (win : Int) (causal : Bool) : Class :=
+  ⟨7, 16, sm100SumOrder, win, causal, true, true, false⟩
 
 theorem sm100SumOrder_perm : sm100SumOrder.length = 128 ∧ sm100SumOrder.Nodup ∧ ∀ k ∈ sm100SumOrder, k < 128 := by
   native_decide

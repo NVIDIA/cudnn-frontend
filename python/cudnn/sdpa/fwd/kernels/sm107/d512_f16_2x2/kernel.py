@@ -200,6 +200,10 @@ from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import apply_mask_chunk, MASK_NONE
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
+    runtime_scale_log2_magnitude,
+    runtime_scale_magnitude,
+    runtime_scale_q_col,
+    runtime_scale_negate_bit,
     sdpa_operand_tensors,
     store_fp32_partial_tile_coalesced,
     make_split_helpers,
@@ -439,6 +443,10 @@ def _poll_wait(mb, phase):
     wait_poll(mb, phase, tight_iters=POLL_TIGHT_ITERS, sleep_ns=POLL_SLEEP_NS)
 
 
+# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
+RUNTIME_SCALE_SIGN = True
+
+
 @cute.kernel
 def _kernel(
     tma_q_desc: cutlass.GridConstant[tmap.TensorMap],
@@ -620,6 +628,15 @@ def _kernel(
     cga_arrive()
     cga_wait()
 
+    # A runtime attn_scale may be negative: BMM1 negates S for it and every per-score constant runs at |scale|. Under
+    # SCALE_PREFOLDED the argument is dead (Q carries the scale), so it decides nothing.
+    qk_negate_bit = None
+    q_col = cutlass.Int32(0)
+    if cutlass.const_expr(not SCALE_PREFOLDED):
+        qk_negate_bit = runtime_scale_negate_bit(scale_softmax_log2)
+        q_col = runtime_scale_q_col(scale_softmax_log2)
+        scale_softmax_log2 = runtime_scale_log2_magnitude(scale_softmax_log2)
+
     # Service roles form one warpgroup and must release at one common
     # instruction before branching into MMA, load, store and scheduler.
     if warp_idx >= CFG.MMA_WARP_ID:
@@ -691,6 +708,7 @@ def _kernel(
                 kv_empty_mask=kv_empty_mask,
                 cta_id_x=cta_id_x,
                 qh_per_kh=qh_per_kh,
+                qk_negate_bit=qk_negate_bit,
             )
         else:
             _mma_warp_quiet(tmem_ptr_i32, bars)
@@ -702,6 +720,7 @@ def _kernel(
         _tmaldg_warp_group(
             thd_origins=thd_origins,
             tma_q_desc=tma_q_desc,
+            q_col=q_col,
             tma_k_desc=tma_k_desc,
             tma_v_desc=tma_v_desc,
             sQ=sQ,
@@ -1061,6 +1080,7 @@ def _tmaldg_warp_group(
     tma_q_desc,
     tma_k_desc,
     tma_v_desc,
+    q_col,
     sQ,
     sK,
     sV,
@@ -1098,7 +1118,7 @@ def _tmaldg_warp_group(
         tma_q = lambda d, h, r, b: origin_tma_slice(o_desc_words, 1, n_batch, b, d, h, r)  # noqa: E731
     else:
         tma_q = GmemTileTma(tma_q_desc)
-    if cutlass.const_expr(thd_origins is not None):
+    if cutlass.const_expr(thd_origins is not None and not PAGED_KV):
         tma_k = lambda d, h, r, b: origin_tma_slice(o_desc_words, 2, n_batch, b, d, h, r)  # noqa: E731
         tma_v = lambda d, h, r, b: origin_tma_slice(o_desc_words, 3, n_batch, b, d, h, r)  # noqa: E731
     elif cutlass.const_expr(CFG.THD_VARLEN and not PAGED_KV):
@@ -1123,6 +1143,9 @@ def _tmaldg_warp_group(
     kv_head_idx = cute.arch.make_warp_uniform((head_idx * cutlass.Int32(HEADS_PER_TILE)) // qh_per_kh)
     q_row_base = cute.arch.make_warp_uniform(q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE))
     q_seq_off, kv_seq_off, tma_batch = _thd_tma_offsets(seq_kv_lens_tensor, batch_idx, n_batch)
+    if cutlass.const_expr(PAGED_KV):
+        # Paged rows are page-relative through the block table; THD Q keeps its packed offset.
+        kv_seq_off = cutlass.Int32(0)
 
     if cutlass.const_expr(CFG.MASK_FLAGS == 0 and SPLIT_KV == 1):
         kv_left = cutlass.Int32(0)
@@ -1155,8 +1178,9 @@ def _tmaldg_warp_group(
         if cutlass.const_expr(thd_origins is not None):
             # Acquire the current sequence's maps in each consuming loader.
             tma_tensormap_acquire(origin_map_ptr(o_desc_words, 1, n_batch, batch_idx))
-            tma_tensormap_acquire(origin_map_ptr(o_desc_words, 2, n_batch, batch_idx))
-            tma_tensormap_acquire(origin_map_ptr(o_desc_words, 3, n_batch, batch_idx))
+            if cutlass.const_expr(not PAGED_KV):
+                tma_tensormap_acquire(origin_map_ptr(o_desc_words, 2, n_batch, batch_idx))
+                tma_tensormap_acquire(origin_map_ptr(o_desc_words, 3, n_batch, batch_idx))
             q_seq_off, kv_seq_off, tma_batch = cutlass.Int32(0), cutlass.Int32(0), batch_idx
         n_pages_b = cutlass.Int32(0)
         if cutlass.const_expr(PAGED_KV):
@@ -1174,7 +1198,7 @@ def _tmaldg_warp_group(
             bars.mb_q_full.arrive(n_bytes=qTmaTransactionBytes, pred=is_leader & nvvm.elect_sync())
             tma_load_tile(
                 sQ[0],
-                tma_q(cutlass.Int32(0), q_head_idx, q_row_base + q_seq_off, tma_batch),
+                tma_q(q_col, q_head_idx, q_row_base + q_seq_off, tma_batch),
                 bars.mb_q_full.smem_ptr,
                 cta_group=CFG.CTA_MMA,
                 mcast_mask=q_mcast_mask,
@@ -1290,6 +1314,8 @@ def _tmaldg_warp_group(
         kv_head_idx = cute.arch.make_warp_uniform((head_idx * cutlass.Int32(HEADS_PER_TILE)) // qh_per_kh)
         q_row_base = cute.arch.make_warp_uniform(q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE))
         q_seq_off, kv_seq_off, tma_batch = _thd_tma_offsets(seq_kv_lens_tensor, batch_idx, n_batch)
+        if cutlass.const_expr(PAGED_KV):
+            kv_seq_off = cutlass.Int32(0)
         is_valid_tile = nxt_v & cutlass.Int32(1)
         sched_state = advance(sched_state, CFG.SCHEDULER_STAGES)
         if cutlass.const_expr(CFG.MASK_FLAGS == 0 and SPLIT_KV > 1):
@@ -1473,6 +1499,7 @@ def _mma_warp_group(
     kv_empty_mask,
     cta_id_x,
     qh_per_kh,
+    qk_negate_bit=None,
 ):
     tmem_alloc(tmem_ptr_i32, LAYOUT.TOTAL_COLS, CTA_GROUP_KIND)
     nvvm.barrier_cta_arrive(1, 32 * (CFG.SOFTMAX_WG_WARPS + 1))
@@ -1488,6 +1515,8 @@ def _mma_warp_group(
         m_dim=CFG.TILE_M * CFG.CTA_MMA,
         a_negate=int(PARAMS.negate_scores),
     )
+    if cutlass.const_expr(qk_negate_bit is not None):
+        idesc_qk = idesc_qk ^ qk_negate_bit
     idesc_pv = prims.Tcgen05InstrDesc.build(
         c_dtype=cutlass.Float32,
         a_dtype=STORAGE_DTYPE,
@@ -2279,12 +2308,12 @@ def _correction_warp_group(
                     _stats_base = thd_port_origin(thd_origins, 4, batch_idx, _cu_q_b) if cutlass.const_expr(thd_origins is not None) else _cu_q_b
                     lse_arr = cutlass.make_array_view(lse_tensor)
                     if cutlass.const_expr(len(lse_tensor.shape) == 2):
-                        lse_arr[_stats_base + q_row_global, head_idx] = lse  # token-major packed (T, H)
+                        lse_arr[_stats_base + q_row_global, row_head_idx] = lse  # token-major packed (T, H)
                     else:
                         if cutlass.const_expr(len(lse_tensor.shape) == 4):
-                            lse_arr[batch_idx, head_idx, q_row_global, 0] = lse  # per-batch padded Stats
+                            lse_arr[batch_idx, row_head_idx, q_row_global, 0] = lse  # per-batch padded Stats
                         else:
-                            lse_arr[cutlass.Int32(0), head_idx, _stats_base + q_row_global] = lse  # head-major packed
+                            lse_arr[cutlass.Int32(0), row_head_idx, _stats_base + q_row_global] = lse  # head-major packed
             else:
                 if q_row_global < seqlen_q:
                     lse_arr = cutlass.make_array_view(lse_tensor)
@@ -2461,6 +2490,7 @@ def _host(
                 cutlass.Int32(QH // HEADS_PER_TILE),
                 cutlass.Int32(CGA_TILE_M // HEADS_PER_TILE),
                 n_thd_units,
+                paged=PAGED_KV,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         else:
             _build_thd_meta_o_descs_kernel(
@@ -2478,6 +2508,7 @@ def _host(
                 cutlass.Int64(o_tensor.stride[1]),
                 cutlass.Int32(CGA_TILE_M),
                 n_thd_units,  # persistent cluster count; also seeds the claim counter
+                clamp_kv=not PAGED_KV,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         grid_shape = (n_thd_units * cutlass.Int32(CFG.CGA_M), cutlass.Int32(1), cutlass.Int32(1))
     else:
@@ -2538,8 +2569,8 @@ def compile(  # noqa: A001
     if MIXED_FP8_KV and (d_qk, d_v) != (512, 512):
         raise ValueError("native mixed D512 requires exact D512/V512")
     if thd_origin_specs is not None:
-        if not CFG.THD_VARLEN or PAGED_KV or SPLIT_KV != 1 or MIXED_FP8_KV:
-            raise ValueError("physical origins require native unsplit nonpaged THD")
+        if not CFG.THD_VARLEN or SPLIT_KV != 1 or MIXED_FP8_KV:
+            raise ValueError("physical origins require native unsplit THD")
         if len(thd_origin_specs) != 5:
             raise ValueError("physical THD origins require five port declarations")
     _cache_key = _template_key(globals(), locals(), "compile")

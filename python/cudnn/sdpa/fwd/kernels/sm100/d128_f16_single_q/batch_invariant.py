@@ -8,7 +8,8 @@ its own Q, K, V, position, the head dims, the mask and the dtype: never on the b
 paged or dense layout, the SM count or the plan's placement knobs. Per row, with ``c = scale * log2(e)`` and the state in
 scaled units:
 
-- absolute 128-key tiles, folded in ascending order inside absolute 512-key chunks (``CHUNK_TILES`` tiles) from
+- absolute 128-key tiles, folded in ascending order inside absolute chunks (``chunk_tiles(d)`` tiles: 512 keys at D64 /
+  D128, 2048 at D256) from
   ``(-inf, 0, +0)``; the chunks are merged in ascending order (``kernel._bi_merge``, ``bi_fixup``);
 - the tile step: ``m := mul(rowmax, c)`` when it exceeds the running max by more than the rescale threshold (8), else
   the running max stays; ``alpha = ex2(min(m_safe_old - m_safe, 0))``; ``p = ex2(fma(s, c, -m_safe))``;
@@ -29,6 +30,16 @@ NAME = "sdpa_fwd_sm100_bi"
 TILE_KEYS = 128
 CHUNK_TILES = 4
 CHUNK_KEYS = CHUNK_TILES * TILE_KEYS
+# D256 folds longer chunks: its prefill merges every finished chunk through the merged-O scratch (the CTA pair's TMEM is
+# full), so a chunk pays that round trip once per D256_CHUNK_TILES tiles.
+D256_CHUNK_TILES = 16
+
+
+def chunk_tiles(d: int) -> int:
+    """The class's absolute chunk length in 128-key tiles at head dim ``d``."""
+    return D256_CHUNK_TILES if d > 128 else CHUNK_TILES
+
+
 # The FMA-pipe exp2 on a quarter of each row's columns at D64 (pointwise.exp2_mixed). Off: it speeds the B200 up but
 # slows the B300 down, and the class must compute the same bits on both.
 E2E_D64 = False
@@ -49,7 +60,17 @@ def chunk_count(facts) -> int:
     s_kv = facts.s_kv
     if facts.has_paged_kv and facts.page_size:
         s_kv = -(-s_kv // facts.page_size) * facts.page_size
-    return max(1, -(-s_kv // CHUNK_KEYS))
+    return max(1, -(-s_kv // (chunk_tiles(facts.d_qk) * TILE_KEYS)))
+
+
+def _thd_pack_builds(facts) -> bool:
+    """Whether the build admits THD PackGQA on this class's fused one-CTA single-Q body: only the paged D128 prefill form
+    (api_dsl's THD PackGQA check; the body's D64 form packs THD only under a split, which THD never takes here)."""
+    from cudnn.sdpa.fwd.config_sm100 import supports_paged_prefill_cga1
+
+    return supports_paged_prefill_cga1(
+        (facts.d_qk, facts.d_v), device_cc=facts.device_cc, fp8=False, thd=True, paged=facts.has_paged_kv, split_kv=1, max_q=facts.s_q
+    )
 
 
 def in_domain(facts):
@@ -83,6 +104,8 @@ def class_mismatch(facts, knobs):
             return "the batch-invariant class is the 128 x 128 tile"
         if knobs.cga not in (None, 1):
             return "the batch-invariant class runs one-CTA clusters"
+        if knobs.pack_gqa and facts.thd and not _thd_pack_builds(facts):
+            return "THD PackGQA on the fused single-Q body needs paged D128 with S_q > 1 on SM100"
         if knobs.kv_chunk_split:
             if facts.thd:
                 return "KV_CHUNK_SPLIT serves dense or padded queries"

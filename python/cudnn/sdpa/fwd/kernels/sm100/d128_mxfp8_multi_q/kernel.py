@@ -54,7 +54,7 @@ import cuda.bindings.driver as _cuda_driver  # noqa: F401
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
-from cudnn.sdpa.fwd.config_common import TemplateParams
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE, TemplateParams
 from cudnn.sdpa.fwd.kernels.sm100.d128_mxfp8_multi_q.config import make_cfg_d64, make_cfg_d128
 
 # The template loader (api_dsl._load_kernel_module) injects FROST_TEMPLATE_PARAMS
@@ -221,16 +221,14 @@ else:
 V_STORAGE_DTYPE = cutlass.BFloat16 if CFG.PV_BF16 else STORAGE_DTYPE
 
 P_STORAGE_DTYPE = cutlass.BFloat16 if CFG.PV_BF16 else STORAGE_DTYPE
-# P -> fp8 cast bias (BAKED constant — MXFP8's block SFs cover Q/K/V inputs,
-# not P). P is quantized as P * 2**P_CAST_LOG2_SCALE: the lazy-rescale skip
-# bounds P by 2**RESCALE_THRESHOLD (4.0 for fp8 dtypes), so the cast peaks at
-# 2^(4+4) = 256 < 448 (e4m3 max) — no saturation — while flat-row entries
-# (P ~ 1/S) sit four binades above e4m3's subnormal cliff. The bias rides the
-# exp2 argument, so total_sum accumulates in the SAME 2^4-scaled units and
-# the O normalization (O_acc / total_sum) cancels it exactly; only the LSE
-# subtracts the constant (and the sink denominator term is scaled to match).
-# Invariant: RESCALE_THRESHOLD + P_CAST_LOG2_SCALE <= log2(448).
-P_CAST_LOG2_SCALE = 0.0 if CFG.PV_BF16 else 4.0
+# P -> fp8 cast bias (internal; MXFP8's block SFs cover Q/K/V, not P). P is quantized as
+# P * 2**P_CAST_LOG2_SCALE. The lazy-rescale skip bounds P by 2**RESCALE_THRESHOLD
+# (config_common.rescale_threshold), so the cast peaks at 2^(8 + 0.75) < 448 for E4M3 and
+# 2^(4 + 4) for E5M2, while P down to 2^-17 (E4M3) of the row max stays above the subnormal
+# floor. The bias rides the exp2 argument, so total_sum accumulates in the same scaled units
+# and O_acc / total_sum cancels it; only the LSE subtracts it and the sink term is scaled to
+# match. Invariant: RESCALE_THRESHOLD + P_CAST_LOG2_SCALE <= log2(448). A BF16 P is unbiased.
+P_CAST_LOG2_SCALE = 0.0 if CFG.PV_BF16 else (E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 4.0)
 
 MMA_KIND = nvvm.MMABlockScaleKind.MXF8F6F4
 SCALE_VEC_SIZE = nvvm.Tcgen05MMAScaleVecSize.BLOCK32

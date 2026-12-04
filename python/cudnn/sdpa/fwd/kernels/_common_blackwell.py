@@ -1084,7 +1084,7 @@ def make_sdpa_helpers(
     # f16).  A Cfg without PACK_G packs the whole group.
     _pack_g = int(getattr(CFG, "PACK_G", 0)) or int(getattr(CFG, "QH_PER_KH", 1))
     _packed_heads_per_kv = max(1, int(getattr(CFG, "QH_PER_KH", 1)) // _pack_g) if CFG.PACK_GQA else 1
-    thd_token_tile_m = cga_tile_m // (_pack_g if CFG.PACK_GQA else 1)
+    thd_token_tile_m = q_tiles_live * (CFG.TILE_M // _pack_g) * _q_supers_per_cluster if CFG.PACK_GQA else cga_tile_m
 
     @cute.jit
     def _lpt_linear(block_id):
@@ -1193,10 +1193,10 @@ def make_sdpa_helpers(
 
     @cute.jit
     def _bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, qh_per_kh: int = 1):
-        # Token capacity of one CGA super-tile: TILES_Q * TILE_M rows hold
-        # rows / p tokens when packing (CFG.PACK_GQA; ``qh_per_kh`` is the
+        # Token capacity of one CGA super-tile: each of the TILES_Q tiles holds
+        # TILE_M // p tokens when packing (CFG.PACK_GQA; ``qh_per_kh`` is the
         # caller's packed group p = HEADS_PER_TILE), else one token per row.
-        tokens_per_super = (q_tiles_live * CFG.TILE_M) // qh_per_kh if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
+        tokens_per_super = q_tiles_live * (CFG.TILE_M // qh_per_kh) if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
         cga_base_super = q_super_idx - cta_in_pair
         q_row_coord = cga_base_super * cutlass.Int32(tokens_per_super)
         return compute_kv_loop_bounds(
@@ -1206,7 +1206,7 @@ def make_sdpa_helpers(
             CFG.WINDOW_LEFT,
             CFG.MASK_FLAGS,
             CFG.TILE_N,
-            cga_tile_m // qh_per_kh if CFG.PACK_GQA else cga_tile_m,
+            q_tiles_live * (CFG.TILE_M // qh_per_kh) * _q_supers_per_cluster if CFG.PACK_GQA else cga_tile_m,
             bottom_right=bool(CFG.BOTTOM_RIGHT),
             window_right=int(CFG.WINDOW_RIGHT),
         )
@@ -1236,7 +1236,7 @@ def make_sdpa_helpers(
         """
         b = _bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, qh_per_kh)
         if cutlass.const_expr(int(getattr(CFG, "SEQ_Q_LENS_PRESENT", 0)) == 1):
-            tokens_per_super = (q_tiles_live * CFG.TILE_M) // qh_per_kh if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
+            tokens_per_super = q_tiles_live * (CFG.TILE_M // qh_per_kh) if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
             cga_base_super = q_super_idx - cta_in_pair
             q_row_coord = cga_base_super * cutlass.Int32(tokens_per_super)
             arr = cute.make_tensor(cute.make_ptr(cutlass.Int32, seq_q_lens_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(1 << 24))
@@ -1851,3 +1851,41 @@ def sdpa_score_tensor(score_ptr, problem_size, score_strides):
     B, QH, _, SQ, _, _ = problem_size
     s0, s1, s2 = score_strides
     return cute.make_tensor(score_ptr, cute.make_layout((B, QH, SQ), stride=(s0, s1, s2)))
+
+
+@cute.jit
+def runtime_scale_negate_bit(scale_log2):
+    """tcgen05 a_negate (bit 13) for a negative runtime scale: BMM1 negates S and the kernel runs at |scale|, as a plan
+    compiled with negate_scores does. XORed into the BMM1 instruction descriptor, so a positive scale leaves it as compiled."""
+    bit = cutlass.Int32(0)
+    if scale_log2 < cutlass.Float32(0.0):
+        bit = cutlass.Int32(1 << 13)
+    return bit
+
+
+@cute.jit
+def runtime_scale_magnitude(value):
+    """|value| for a signed runtime scale argument (see runtime_scale_negate_bit)."""
+    out = value
+    if value < cutlass.Float32(0.0):
+        out = -value
+    return out
+
+
+@cute.jit
+def runtime_scale_log2_magnitude(scale_log2):
+    """|scale_log2| for a signed runtime scale. A zero scale runs at log2(e) (natural scale 1) over the zero Q tile that
+    runtime_scale_q_col loads: S = 0 exactly, so this is attention at scale 0 with masks, bias and sinks unchanged (#1435)."""
+    out = runtime_scale_magnitude(scale_log2)
+    if scale_log2 == cutlass.Float32(0.0):
+        out = cutlass.Float32(1.4426950408889634)
+    return out
+
+
+@cute.jit
+def runtime_scale_q_col(scale_log2):
+    """The d coordinate of the Q tile loads: 0, or past any head dim for a zero runtime scale so that TMA zero-fills Q."""
+    col = cutlass.Int32(0)
+    if scale_log2 == cutlass.Float32(0.0):
+        col = cutlass.Int32(1 << 20)
+    return col

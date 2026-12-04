@@ -396,6 +396,101 @@ def fp8_host(
     descale_v_ptr: cute.Pointer,
     scale_o_ptr: Optional[cute.Pointer],
     amax_o_ptr: cute.Pointer,
+    descale_s_ptr: cute.Pointer,
+    scale_s_ptr: cute.Pointer,
+    sf_o_ptr: Optional[cute.Pointer],
+    has_amax: cutlass.Constexpr[bool],
+    sfo_geometry: cutlass.Constexpr,
+    kernel: cutlass.Constexpr,
+    qh: cutlass.Constexpr[int],
+    kh: cutlass.Constexpr[int],
+    d_qk: cutlass.Constexpr[int],
+    d_v: cutlass.Constexpr[int],
+    persistent_ctas: cutlass.Constexpr[int],
+    thd_max_sq: cutlass.Constexpr[int],
+    thd_origin_ptrs,
+    thd_origin_caps,
+    thd_origin_specs: cutlass.Constexpr,
+    stream: cuda_driver.CUstream,
+):
+    """The dense FP8 entry. Its runtime slots end with ``stream``, the positional ABI the THD launcher checks
+    (``prepared._positional_order``); paged pools go through ``fp8_paged_host``."""
+    _fp8_launch(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        lse_ptr,
+        sinks_ptr,
+        meta_ptr,
+        o_desc_ptr,
+        problem_size,
+        q_strides,
+        k_strides,
+        v_strides,
+        o_strides,
+        lse_strides,
+        lse_ext,
+        scale_softmax_log2,
+        seq_q_lens_addr,
+        thd_q_lens_ptr,
+        thd_kv_lens_ptr,
+        thd_lens_form,
+        n_thd_units,
+        descale_q_ptr,
+        descale_k_ptr,
+        descale_v_ptr,
+        scale_o_ptr,
+        amax_o_ptr,
+        descale_s_ptr,
+        scale_s_ptr,
+        sf_o_ptr,
+        has_amax,
+        sfo_geometry,
+        kernel,
+        qh,
+        kh,
+        d_qk,
+        d_v,
+        persistent_ctas,
+        thd_max_sq,
+        thd_origin_ptrs,
+        thd_origin_caps,
+        thd_origin_specs,
+        stream,
+    )
+
+
+@cute.jit
+def _fp8_launch(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    lse_ptr: Optional[cute.Pointer],
+    sinks_ptr: cute.Pointer,
+    meta_ptr: cute.Pointer,
+    o_desc_ptr: cute.Pointer,
+    problem_size: Tuple[int, int, int, int, int, int],
+    q_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    k_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    v_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_ext: cutlass.Int64,
+    scale_softmax_log2: cutlass.Float32,
+    seq_q_lens_addr: cutlass.Int64,
+    thd_q_lens_ptr: Optional[cute.Pointer],
+    thd_kv_lens_ptr: Optional[cute.Pointer],
+    thd_lens_form: Optional[cutlass.Int32],
+    n_thd_units: cutlass.Int32,
+    descale_q_ptr: cute.Pointer,
+    descale_k_ptr: cute.Pointer,
+    descale_v_ptr: cute.Pointer,
+    scale_o_ptr: Optional[cute.Pointer],
+    amax_o_ptr: cute.Pointer,
+    descale_s_ptr: cute.Pointer,
+    scale_s_ptr: cute.Pointer,
     sf_o_ptr: Optional[cute.Pointer],
     has_amax: cutlass.Constexpr[bool],
     sfo_geometry: cutlass.Constexpr,
@@ -449,7 +544,7 @@ def fp8_host(
     amax_i32 = cute.make_ptr(cutlass.Int32, amax_o_ptr.toint(), cute.AddressSpace.gmem, assumed_align=4)
     if cutlass.const_expr(kernel.split_kv == 1 and has_amax):
         _reset_amax_kernel(amax_o_ptr).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
-    kwargs = dict(prepared=True)
+    kwargs = dict(prepared=True, descale_s_t=scalar(descale_s_ptr), scale_s_t=scalar(scale_s_ptr))
     if cutlass.const_expr(thd_origin_specs is not None):
         origins = tuple(None if ptr is None else cute.make_tensor(ptr, cute.make_layout((problem_size[0] + 1,), stride=(1,))) for ptr in thd_origin_ptrs)
         kwargs.update(thd_origins=origins, thd_origin_specs=thd_origin_specs)
@@ -524,6 +619,8 @@ def fp8_paged_host(
     descale_v_ptr: cute.Pointer,
     scale_o_ptr: Optional[cute.Pointer],
     amax_o_ptr: cute.Pointer,
+    descale_s_ptr: cute.Pointer,
+    scale_s_ptr: cute.Pointer,
     sf_o_ptr: Optional[cute.Pointer],
     has_amax: cutlass.Constexpr[bool],
     sfo_geometry: cutlass.Constexpr,
@@ -547,7 +644,7 @@ def fp8_paged_host(
     v_pool = _bshd(v_ptr, n_pages, kernel.page_size, kh, d_v, v_strides, False)
     table = cute.make_tensor(block_table_ptr, cute.make_layout((b, n_blocks), stride=table_strides))
     table_v = cute.make_tensor(block_table_v_ptr, cute.make_layout((b, n_blocks), stride=table_v_strides))
-    fp8_host(
+    _fp8_launch(
         q_ptr,
         k_ptr,
         v_ptr,
@@ -574,6 +671,8 @@ def fp8_paged_host(
         descale_v_ptr,
         scale_o_ptr,
         amax_o_ptr,
+        descale_s_ptr,
+        scale_s_ptr,
         sf_o_ptr,
         has_amax,
         sfo_geometry,
@@ -661,6 +760,8 @@ def compile_host(
             (ptr(cutlass.Float32, 4),) * 3
             + (
                 None if scale_o_in_combine else ptr(cutlass.Float32, 4),
+                ptr(cutlass.Float32, 4),
+                ptr(cutlass.Float32, 4),
                 ptr(cutlass.Float32, 4),
                 ptr(cutlass.Int8) if sfo_geometry is not None else None,
                 has_amax,

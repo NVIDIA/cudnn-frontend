@@ -64,7 +64,7 @@ import cuda.bindings.driver as cuda_driver
 import cutlass
 import cutlass.experimental.cuda as cuda
 import cutlass.cute as cute
-from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax, _scale_or_one
+from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax, _scale_or_one, _s_gain
 
 from cutlass.experimental import primitives as prims
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16, DTYPE_O_MXFP8, DTYPE_O_NVFP4, O_BLOCK_SCALE_BY_DTYPE
@@ -116,8 +116,8 @@ PREPARED_KV_TAIL_NATIVE = True
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams(dtype_qkv=DTYPE_E4M3))
 _host_prepared = fp8_paged_host if PARAMS.page_size else fp8_host
 
-# P -> fp8 cast bias (BAKED constant — NOT cuDNN's Scale_S; that pair is
-# accepted and ignored). P is quantized as P * 2**P_CAST_LOG2_SCALE via the
+# P -> fp8 cast bias (BAKED constant — NOT cuDNN's Scale_S, which only
+# scales O here). P is quantized as P * 2**P_CAST_LOG2_SCALE via the
 # exp2 bias: the online softmax adopts every new row max, so P <= 1 and the
 # cast peaks at 2^8 = 256, below the e4m3 maximum of 448. P is relative to the
 # row max, not normalized, so in a peaked long row the other keys sit far below
@@ -787,7 +787,7 @@ class SM120FusedMultiHeadAttentionForward:
                 # P stays in registers at the C-fragment coordinates; mma_pv
                 # redistributes it to the k32 A layout with shfl. The cast
                 # carries the baked 2^P_CAST_LOG2_SCALE bias only; graph
-                # Scale_S/Descale_S never reach the kernel.
+                # Scale_S/Descale_S scale O, not P.
                 p_regs[k_frag * 2 + row_half] = fp32_to_fp8x2(p0, p1, dtype=self.in_dtype)
 
             # Reduce tile_sum across the four lanes that own one Q row.
@@ -1743,8 +1743,8 @@ class SM120FusedMultiHeadAttentionForward:
         n_q_tiles: cutlass.Int32,
         # 1-element fp32 DEVICE scales (Rule 3): loaded and folded in-kernel —
         # the scalar args arrive as attn_scale*log2(e) / 1.0 and no host
-        # readback exists anywhere. descale_s/scale_s are NOT taken: P is
-        # cast unscaled (unsupported knobs on this cell, like SM100).
+        # readback exists anywhere. descale_s_t / scale_s_t (keyword
+        # arguments) scale O by their product.
         descale_q_t: cute.Tensor,
         descale_k_t: cute.Tensor,
         descale_v_t: cute.Tensor,
@@ -1758,6 +1758,8 @@ class SM120FusedMultiHeadAttentionForward:
         thd_origin_specs: cutlass.Constexpr = None,
         block_table: Optional[cute.Tensor] = None,
         block_table_v: Optional[cute.Tensor] = None,
+        descale_s_t: Optional[cute.Tensor] = None,
+        scale_s_t: Optional[cute.Tensor] = None,
     ) -> None:
         """SM120 per-tensor FP8 FMHA prefill kernel.
 
@@ -1781,12 +1783,13 @@ class SM120FusedMultiHeadAttentionForward:
         :param softmax_scale_log2: ``softmax_scale * log2(e)`` — descale_q *
             descale_k folds in IN-KERNEL from the device scale tensors.
         :param o_scale_fused: base ``1.0`` — descale_v * scale_o folds in
-            IN-KERNEL from the device scale tensors. descale_s/scale_s are
-            unsupported on this cell (P is cast unscaled, like SM100).
+            IN-KERNEL from the device scale tensors, times scale_s * descale_s.
         :param descale_q_t: 1-element fp32 DEVICE tensors (with descale_k_t /
             descale_v_t / scale_o_t): loaded and folded in-kernel — Rule 3,
             no host readback.
         """
+        # Scale_S * Descale_S scale O, as on the backend engines; P keeps its own cast bias.
+        o_scale_fused = o_scale_fused * _s_gain(scale_s_t, descale_s_t)
         # A prepared block-output plan fixes the SF atom geometry. Keeping these
         # Int64 values constant lets the compiler simplify byte addressing
         # without narrowing large physical plane strides.
@@ -2029,6 +2032,8 @@ class SM120FusedMultiHeadAttentionForward:
         v_pool: Optional[cute.Tensor] = None,
         block_table: Optional[cute.Tensor] = None,
         block_table_v: Optional[cute.Tensor] = None,
+        descale_s_t: Optional[cute.Tensor] = None,
+        scale_s_t: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch the SM120 per-tensor FP8 FMHA kernel.
 
@@ -2048,8 +2053,7 @@ class SM120FusedMultiHeadAttentionForward:
         :param amax_o: 1-element Int32 amax buffer (pre-zeroed; dummy ok).
         :param softmax_scale_log2: ``softmax_scale * log2(e)`` (bases only —
             the kernel folds the device scale tensors in).
-        :param o_scale_fused: base ``1.0`` (see above). descale_s/scale_s are
-            unsupported on this cell (P is cast unscaled, like SM100).
+        :param o_scale_fused: base ``1.0`` (see above).
         :param descale_q_t: 1-element fp32 DEVICE scale tensors (with
             descale_k_t / descale_v_t / scale_o_t) — Rule 3, no host readback.
         :param thd_max_sq: THD only: the PLAN-TIME declared S_q envelope,
@@ -2259,6 +2263,8 @@ class SM120FusedMultiHeadAttentionForward:
             thd_origin_specs=thd_origin_specs,
             block_table=block_table,
             block_table_v=block_table_v,
+            descale_s_t=descale_s_t,
+            scale_s_t=scale_s_t,
         ).launch(
             grid=grid,
             block=(self.threads_per_cta, 1, 1),

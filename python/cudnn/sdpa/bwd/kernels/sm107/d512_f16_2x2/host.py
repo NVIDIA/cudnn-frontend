@@ -16,10 +16,10 @@ reference), and the deeper ring is the design's reason for a cc 10.7 row at all.
 
 What stays the SM100 row's, by construction: the head-chunk budget and the workspace carve, the stage-3 renderings
 (``mm_lo`` / ``mm_hi`` at ``causal_gran = CLUSTER_Q_ROWS = 256``) and the causal zero-fill, ``scratch_workspace_bytes``,
-the standalone ``execute``.  What this row declines on day one, each flipped together with a board-run accept test and a
-tracker line (the ``sdpa_bwd_sm107`` growth pattern): THD / ragged (the SM100 row serves it; the cc 10.7 board has not run
-it -- and the packed path's multi-chunk correctness is open, Track B item B0) and graph ``dense_flex`` layouts (BSHD-physical graph IO only). The standalone adapter
-shares the SM100 native aligned-stride contract.
+the standalone ``execute``, and the THD path (packed and padded: the blocked workspace, the setup launch and the token
+origins; the fork's THD stage-2 arm is the SM100 twin's).  What this row declines, each flipped together with a board-run
+accept test and a tracker line (the ``sdpa_bwd_sm107`` growth pattern): graph ``dense_flex`` layouts (BSHD-physical graph
+IO only). The standalone adapter shares the SM100 native aligned-stride contract.
 
 Rule 7: the public DSL 4.7.0 lacks ``sm_107a``; :meth:`check_support` declines through ``cutedsl_arch_requirement_error``
 with the installed version BEFORE the SM100 backstops run.  That gate knows cc 10.7 (the one part of the line that exists
@@ -46,17 +46,14 @@ class SdpaBwdDslSm107D512(SdpaBwdDslSm100):
 
     # --- capability backstop -------------------------------------------------
     def check_support(self) -> bool:
-        """Rule 7 first (a DSL without ``sm_107a`` declines by version, never inside the DSL), then this row's day-one
-        declines, then the SM100 chain's backstops."""
+        """Rule 7 first (a DSL without ``sm_107a`` declines by version, never inside the DSL), then the SM100 chain's
+        backstops."""
         from cudnn.frost.buffers import cutedsl_arch_requirement_error
         from cudnn.frost.device import compute_capability, resolve_device
 
         error = cutedsl_arch_requirement_error(compute_capability(resolve_device(self.q_desc.device)))
         if error:
             raise NotImplementedError(error)
-        n = self._NAME
-        # Day-one declines (plan A4): each flips together with its board-run accept test and tracker line.
-        self._value_error_if(self.thd, f"{n}: THD / ragged is not implemented on this row yet (the SM100 row's packed path has not run on cc 10.7)")
         return super().check_support()
 
     # --- stage-2 template selection -------------------------------------------
