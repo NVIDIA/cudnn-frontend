@@ -17,13 +17,13 @@ from frost_test_utils import _SM, requires_dsl, select_engine
 LENGTHS = (130, 67)  # ragged, off the 128-key tile
 HQ, HKV = 4, 2
 CASES = (
-    # (direction, engine, device cc, head dim)
-    ("fwd", "sdpa_fwd_sm100_d128_multi_q", 100, 128),
-    ("fwd", "sdpa_fwd_sm100_d256_lookahead", 100, 256),
-    ("fwd", "sdpa_fwd_sm100_d512_2x2", 100, 512),
-    ("fwd", "sdpa_fwd_sm107_d512_2x2", 107, 512),
-    ("bwd", "sdpa_bwd_sm100_d512_role_split", 100, 512),
-    ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", 107, 256),
+    # (direction, engine, device ccs, head dim)
+    ("fwd", "sdpa_fwd_sm100_d128_multi_q", (100,), 128),
+    ("fwd", "sdpa_fwd_sm100_d256_lookahead", (100,), 256),
+    ("fwd", "sdpa_fwd_sm100_d512_2x2", (100, 103), 512),
+    ("fwd", "sdpa_fwd_sm107_d512_2x2", (107,), 512),
+    ("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512),
+    ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256),
 )
 
 
@@ -162,10 +162,10 @@ def _check(got, ref, case):
 
 @requires_dsl
 @pytest.mark.L0
-@pytest.mark.parametrize("direction, engine, sm, d", CASES, ids=[c[1] for c in CASES])
-def test_runtime_scale_changes_between_executes(direction, engine, sm, d):
-    if _SM != sm:
-        pytest.skip(f"{engine}: the runtime scale is admitted on sm_{sm}; have sm_{_SM}")
+@pytest.mark.parametrize("direction, engine, sms, d", CASES, ids=[c[1] for c in CASES])
+def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
+    if _SM not in sms:
+        pytest.skip(f"{engine}: the runtime scale is admitted on sm_{sms}; have sm_{_SM}")
     case = _Thd(d, direction == "bwd")
     # A backward reads the forward's O and Stats: refilled from the reference at every scale below.
     stats = (torch.empty_like(case.q), torch.empty(case.T, HQ, 1, dtype=torch.float32, device="cuda")) if direction == "bwd" else None
@@ -198,8 +198,8 @@ def test_device_resident_runtime_scale_is_declined():
     """A tensor attn_scale bound on the device would need a host sync to read: no FROST row admits it."""
     from cudnn.sdpa import graph_analyzer as ga
 
-    if _SM not in (100, 107):
-        pytest.skip("the runtime scale rows are SM100 / SM107")
+    if _SM not in (100, 103, 107):
+        pytest.skip("the runtime scale rows are SM100 / SM103 / SM107")
     case = _Thd(128, False)
     g, pack, out, scale_t = case.graph(None, None)
     scale_t.set_is_pass_by_value(False)
