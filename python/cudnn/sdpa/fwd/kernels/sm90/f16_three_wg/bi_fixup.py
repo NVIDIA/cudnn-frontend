@@ -27,6 +27,7 @@ from typing import Optional, Tuple
 import cuda.bindings.driver as _cuda_driver
 import cutlass
 import cutlass.cute as cute
+from cutlass.experimental import primitives as nvvm
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
 from cudnn.frost.tile_dsl import fp_rn
@@ -40,8 +41,83 @@ FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes() + Path(bi_class
 THREADS = 128
 # Partial slots loaded together before they are folded in order (the SM100 class's ascending form loads more).
 GROUP = 8
+# The ascending fold's O prefetch depth (its factors come from a parallel pass, see _fold_ascending).
 GROUP_ASCENDING = 32
 _ELEM = {"f16": cutlass.Float16, "bf16": cutlass.BFloat16}
+
+
+@cute.jit
+def _fold_ascending(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexpr[int], token, head, batch, tid, d_v, b_count, planes):
+    """The ascending fold (the SM100 class) in segments of THREADS slots, with the sequential fold's exact bits.
+
+    The fold's running max is a prefix max, exact and associative, so a scan computes it; each slot's factors
+    ``a1 = ex2(M_prev - M)`` and ``a2 = ex2(m - M)`` then depend only on known values and are computed in parallel. Only
+    the ``l`` and O chains, ``fma(x, a2, mul(acc, a1))`` per slot in chunk order, stay sequential. Returns ``(M, L)``."""
+    neg_inf, zero = cutlass.Float32(-cutlass.Float32.inf), cutlass.Float32(0.0)
+    s_l = cutlass.Array(cutlass.Float32, THREADS, alignment=16, space=cutlass.AddressSpace.smem)
+    s_top = cutlass.Array(cutlass.Float32, THREADS, alignment=16, space=cutlass.AddressSpace.smem)
+    s_a1 = cutlass.Array(cutlass.Float32, THREADS, alignment=16, space=cutlass.AddressSpace.smem)
+    s_a2 = cutlass.Array(cutlass.Float32, THREADS, alignment=16, space=cutlass.AddressSpace.smem)
+    s_warp = cutlass.Array(cutlass.Float32, THREADS // 32, alignment=16, space=cutlass.AddressSpace.smem)
+    lane, warp = tid % 32, tid // 32
+    big_m, big_l = neg_inf, zero
+    loaded_o = cutlass.Array(cutlass.Float32, GROUP_ASCENDING * cols, alignment=4)
+    for seg in cutlass.range((n_splits + THREADS - 1) // THREADS, unroll=1):
+        base = seg * THREADS
+        k = base + tid
+        m_k, l_k = neg_inf, zero
+        if k < n_splits:
+            plane = batch + k * b_count
+            m_k, l_k = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
+        # Inclusive prefix max over the segment (warp scan, then the earlier warps' totals), then the carried max.
+        x = m_k
+        for off in cutlass.range_constexpr(5):
+            y = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, x, 1 << off, 0, kind=nvvm.Shfl.UP))
+            if lane >= (1 << off):
+                x = cute.arch.fmax(x, y)
+        if lane == 31:
+            s_warp[warp] = x
+        cute.arch.barrier()
+        for w in cutlass.range_constexpr(THREADS // 32):
+            if w < warp:
+                x = cute.arch.fmax(x, s_warp[w])
+        top = cute.arch.fmax(big_m, x)
+        s_top[tid] = top
+        cute.arch.barrier()
+        prev = big_m
+        if tid > 0:
+            prev = s_top[tid - 1]
+        a1, a2 = zero, zero
+        if prev != neg_inf:
+            a1 = fp_rn.ex2(fp_rn.add(prev, -top))
+        if m_k != neg_inf:
+            a2 = fp_rn.ex2(fp_rn.add(m_k, -top))
+        s_a1[tid], s_a2[tid], s_l[tid] = a1, a2, l_k
+        cute.arch.barrier()
+        count = n_splits - base
+        if count > THREADS:
+            count = cutlass.Int32(THREADS)
+        for g in cutlass.range((count + GROUP_ASCENDING - 1) // GROUP_ASCENDING, unroll=1):
+            for kk in cutlass.range_constexpr(GROUP_ASCENDING):
+                idx = g * GROUP_ASCENDING + kk
+                if idx < count:
+                    plane = batch + (base + idx) * b_count
+                    for i in cutlass.range_constexpr(cols):
+                        d = tid + i * THREADS
+                        if d < d_v:
+                            loaded_o[kk * cols + i] = o_partial[plane, token, head, d]
+            for kk in cutlass.range_constexpr(GROUP_ASCENDING):
+                idx = g * GROUP_ASCENDING + kk
+                if idx < count:
+                    f1, f2 = s_a1[idx], s_a2[idx]
+                    big_l = fp_rn.fma(s_l[idx], f2, fp_rn.mul(big_l, f1))
+                    for i in cutlass.range_constexpr(cols):
+                        d = tid + i * THREADS
+                        if d < d_v:
+                            acc[i] = fp_rn.fma(loaded_o[kk * cols + i], f2, fp_rn.mul(acc[i], f1))
+        big_m = s_top[count - 1]
+        cute.arch.barrier()
+    return big_m, big_l
 
 
 @cute.kernel
@@ -66,31 +142,33 @@ def _fixup_kernel(
     acc = cutlass.Array(cutlass.Float32, cols, alignment=4)
     for i in cutlass.range_constexpr(cols):
         acc[i] = zero
-    # The SM100 class folds up to 256 chunks per row on a launch of few rows: a deeper prefetch hides more load latency.
-    G = GROUP_ASCENDING if cutlass.const_expr(ascending) else GROUP
-    # Slots load G at a time so their latencies overlap; the fold below still visits them one by one in the walk's
-    # chunk order, so the bits are the sequential fold's.
-    loaded_m = cutlass.Array(cutlass.Float32, G, alignment=4)
-    loaded_l = cutlass.Array(cutlass.Float32, G, alignment=4)
-    loaded_o = cutlass.Array(cutlass.Float32, G * cols, alignment=4)
-    for group in cutlass.range((n_splits + G - 1) // G, unroll=1):
-        for k in cutlass.range_constexpr(G):
-            chunk = group * G + k if cutlass.const_expr(ascending) else n_splits - 1 - group * G - k
-            loaded_m[k], loaded_l[k] = neg_inf, zero
-            if (chunk >= 0) & (chunk < n_splits):
-                plane = batch + chunk * b_count
-                loaded_m[k], loaded_l[k] = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
-                for i in cutlass.range_constexpr(cols):
-                    d = tid + i * THREADS
-                    if d < d_v:
-                        loaded_o[k * cols + i] = o_partial[plane, token, head, d]
-        for k in cutlass.range_constexpr(G):
-            if group * G + k < n_splits:
-                big_m, big_l, a1, a2 = bi_class.merge(big_m, big_l, loaded_m[k], loaded_l[k], one, -one)
-                for i in cutlass.range_constexpr(cols):
-                    d = tid + i * THREADS
-                    if d < d_v:
-                        acc[i] = fp_rn.fma(loaded_o[k * cols + i], a2, fp_rn.mul(acc[i], a1))
+    if cutlass.const_expr(ascending):
+        big_m, big_l = _fold_ascending(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes)
+    else:
+        G = GROUP
+        # Slots load G at a time so their latencies overlap; the fold below still visits them one by one in the walk's
+        # chunk order, so the bits are the sequential fold's.
+        loaded_m = cutlass.Array(cutlass.Float32, G, alignment=4)
+        loaded_l = cutlass.Array(cutlass.Float32, G, alignment=4)
+        loaded_o = cutlass.Array(cutlass.Float32, G * cols, alignment=4)
+        for group in cutlass.range((n_splits + G - 1) // G, unroll=1):
+            for k in cutlass.range_constexpr(G):
+                chunk = n_splits - 1 - group * G - k
+                loaded_m[k], loaded_l[k] = neg_inf, zero
+                if (chunk >= 0) & (chunk < n_splits):
+                    plane = batch + chunk * b_count
+                    loaded_m[k], loaded_l[k] = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
+                    for i in cutlass.range_constexpr(cols):
+                        d = tid + i * THREADS
+                        if d < d_v:
+                            loaded_o[k * cols + i] = o_partial[plane, token, head, d]
+            for k in cutlass.range_constexpr(G):
+                if group * G + k < n_splits:
+                    big_m, big_l, a1, a2 = bi_class.merge(big_m, big_l, loaded_m[k], loaded_l[k], one, -one)
+                    for i in cutlass.range_constexpr(cols):
+                        d = tid + i * THREADS
+                        if d < d_v:
+                            acc[i] = fp_rn.fma(loaded_o[k * cols + i], a2, fp_rn.mul(acc[i], a1))
     inv, lse = bi_class.normalize(big_m, big_l, one, sinks[head] if cutlass.const_expr(sinks is not None) else None, stats_log2=stats_log2)
     if cutlass.const_expr(q_lens is not None):
         # A padded query row keeps O = 0 and Stats = -inf whatever the sink, as the fused kernel stores it.

@@ -808,6 +808,9 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
             f"{self._NAME}: d_qk = d_v = {_SM107_D} exactly; got {self.head_dim_qk} / {self.head_dim_v}",
         )
 
+    # The row's origin table (row i of the materialized origins = port i); the MXFP8 row appends its four extra payloads.
+    _THD_ORIGIN_PORTS = _prepared.THD_ORIGIN_PORTS
+
     def _thd_origins_supported(self) -> bool:
         """Whether this body reads each port's bound THD ragged offsets (independent physical origins)."""
         return self._THD_ORIGINS_SUPPORTED or self._native_half_d192()
@@ -821,7 +824,7 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
             f"{n}: independent THD origins are not implemented on this row",
         )
         if self._thd_ro_spec:
-            _prepared.check_thd_origins(self)
+            _prepared.check_thd_origins(self, self._THD_ORIGIN_PORTS)
 
         self._check_head_dims()
         self._value_error_if(self.h_kv < 1 or self.h_q % self.h_kv != 0, f"{n}: h_q ({self.h_q}) must be a multiple of h_kv ({self.h_kv})")
@@ -989,7 +992,7 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
                 ("desc_words", ((2 * b + 1 if self._native_half_d192() else 2 * b if self._thd_ro_spec else b + 1) * 16,), torch.int64),
             ]
             if self._thd_ro_spec:
-                plan.append(("thd_origins", (9, b), torch.int64))
+                plan.append(("thd_origins", (len(self._THD_ORIGIN_PORTS), b), torch.int64))
             return plan + self._thd_family_scratch_shapes(tq, tkv, gqa)
         plan = []
         if not self.external_delta:
@@ -1674,7 +1677,12 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
     # the MXFP8 row"): the five hazard SF tensors are re-staged with their pad bytes zeroed per execute, the packed tile counts are
     # per-call facts of the bound buffers.
     _THD_SUPPORTED = True
-    _THD_ORIGINS_SUPPORTED = False
+    _THD_ORIGINS_SUPPORTED = True
+    _THD_ORIGIN_PORTS = _prepared.THD_ORIGIN_PORTS_MXFP8
+
+    def _thd_origins_supported(self) -> bool:
+        # The block-scaled P-b chain reads every port's bound offsets; the bf16-dS twin (P-c) stages compact dequantized copies.
+        return self._ds_policy == _cfg.DS_SF_P_B
 
     def __init__(
         self,
@@ -1998,8 +2006,9 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
     def _thd_map_slots(self, b: int) -> int:
         """The MXFP8 THD main kernel writes TEN packed-total-clamped input maps (the five payload descriptors of the other bodies plus
         the five scale-factor maps Q-SF / K-SF / V-SF / dO-SF / dO_T-SF, their tile extent clamped to the live SF tile total) and one
-        clipped dV descriptor per sequence: ``10 + B`` slots (``sm107/d256_mxfp8/kernel.py`` ``THD_MAP_SLOTS``)."""
-        return 10 + b
+        clipped dV descriptor per sequence: ``10 + B`` slots; under bound ragged offsets the five payload maps are also per sequence,
+        ``10 + 6 B`` (``sm107/d256_mxfp8/kernel.py`` ``THD_MAP_SLOTS``)."""
+        return 10 + (6 if self._thd_ro_spec else 1) * b
 
     def _thd_family_scratch_shapes(self, tq: int, tkv: int, gqa: bool):
         """The MXFP8 row's THD regions over the PACKED token capacities: the per-sequence SF TILE prefixes ``sf_meta``
@@ -2120,6 +2129,7 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
         sf_do: Optional[torch.Tensor] = None,
         sf_do_T: Optional[torch.Tensor] = None,
         delta_tensor: Optional[torch.Tensor] = None,
+        thd_ragged_offsets=None,
     ) -> None:
         """The standalone twin of the graph plan over the ``sdpa_mxfp8_backward`` operand set: ``o_tensor`` is ``o_f16``,
         ``do_tensor`` the rowwise e4m3 dO; the SF tensors are the F8_128x4 uint8 blobs (byte count checked, dims free).
@@ -2132,6 +2142,8 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
         capacity -- each a typed ``ValueError`` at bind)."""
         self._refuse_unclaimed(seq_q_lens, seq_kv_lens, sink_tensor, dsink_tensor, bias_tensor, dbias_tensor)
         self._check_external_delta(delta_tensor)
+        offsets = dict(thd_ragged_offsets or {})
+        self._value_error_if(set(offsets) != set(self._thd_ro_spec), f"{self._NAME}: bind exactly the declared THD ragged-offset ports")
         extras = dict(
             q_T=q_T_tensor,
             k_T=k_T_tensor,
@@ -2153,6 +2165,8 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
             # The THD spec's slots 9 / 10 are the two length tensors, then the payloads and the packed SF blobs, then the delta LAST
             # (slot 22, `prepared_sm107.ROLES_MXFP8_THD`): bound exactly when the plan was built with external_delta.
             tensors += (seq_q_lens, seq_kv_lens) + tuple(extras[name] for name in _prepared.MXFP8_PAYLOADS + _prepared.MXFP8_SF) + (delta_tensor,)
+            if self._thd_ro_spec:
+                tensors += tuple(offsets.get(port) for port in self._THD_ORIGIN_PORTS)
         else:
             tensors += tuple(extras[name] for name in _prepared.MXFP8_PAYLOADS + _prepared.MXFP8_SF)
             # The two appended slots (20 / 21): the per-batch kv lengths, then the delta (`prepared_sm107.ROLES_MXFP8`).
