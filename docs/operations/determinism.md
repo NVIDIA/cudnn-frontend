@@ -105,7 +105,7 @@ arbitrary user callbacks.
 | `MoeEp.__call__` (expert-parallel MoE inference) | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
 | `MoeEp.training_forward` | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
 | `MoeEp.training_backward` | bprop | MXFP8 compute; FP32 dprob | Unsupported | Unsupported | Unverified |
-| `MoeEp.training_wgrad` | wgrad | MXFP8 operands; BF16 or FP32 dW | Unsupported | Unsupported | Supported (replay, expert invariance and warm stress; no golden) |
+| `MoeEp.training_wgrad` | wgrad | MXFP8 operands; BF16 or FP32 dW | Unsupported | Unsupported | Unverified for the current vendored snapshot; the previous snapshot passed replay, expert invariance and warm stress |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -570,8 +570,8 @@ for replay, batch-invariance, and stress-test results.
   belong to one cc 10.3 runtime and one cc 10.7 runtime: on cc 10.0 the
   status rests on the replay and batch-invariance cells, and the golden
   comparison is not covered there. SM90 and SM120 are declined by type.
-- Expert-parallel MoE (`MoeEp`): no deterministic mode and no determinism
-  suite yet, so SM107 is unverified; SM90, SM100/103 and SM120 are declined by
+- Expert-parallel MoE (`MoeEp`): no public deterministic mode. The current
+  vendored snapshot still needs SM107 execution checks; SM90, SM100/103 and SM120 are declined by
   the capability check. Known order-dependent reduction: training backward
   adds per-tile dprob partials with FP32 atomics. Training forward and
   backward route tokens in a fixed sequence; inference token communication
@@ -591,7 +591,12 @@ for replay, batch-invariance, and stress-test results.
 
   `accumulate=True` adds to the destination once per element, so its bytes
   also depend on the destination's prior contents. The bytes equal the
-  grouped WGrad API's on the same operands. No golden is recorded.
+  grouped WGrad API's on the same operands in the previously verified snapshot.
+  The forward routing-tail replay cells in `test_moe_ep_determinism.py` cover
+  fresh outputs under concurrent work and preservation of the quantized
+  inputs. They do not establish batch invariance or backward determinism.
+  These cells and the WGrad suite are unverified on the current snapshot.
+  No golden is recorded.
 - Attention gate + quantize decode step (`AttentionGateQuantDecode`): no
   determinism switch and no numerics knob. The kernel has no reduction, so a
   row's bytes are a function of its own operand values and of the scale: a

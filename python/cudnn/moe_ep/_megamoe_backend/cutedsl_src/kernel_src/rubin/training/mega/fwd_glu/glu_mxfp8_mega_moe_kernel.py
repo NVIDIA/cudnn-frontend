@@ -18,6 +18,7 @@ from ......helpers.topk_reduce import TopkReduce
 from ......helpers.utils import ceil_div, round_up
 from ......quant_def import CombineFormat, QuantKind
 from ......communication.nvlink_domain.token_comm_deterministic import TokenCommDeterministic
+from ......helpers.training_fwd_batch_invariant import validate_training_fwd_batch_invariant
 from .....schedulers.non_clc_mixed_cga import NonClcMixedCgaConfig
 from ......helpers.discrete_weight import (
     WeightStorageMode,
@@ -64,6 +65,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             "max_recv_size_per_rank": int,
             "data_token_capacity": OptionalRequirement(int),
             "gate_up_clamp": Optional[float],
+            "batch_invariant": OptionalRequirement(bool),
         }
 
     @classmethod
@@ -120,6 +122,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             f"redtopk{int(self.reduce_topk_in_kernel)}_"
             f"weight{self.weight_storage_mode}"
             + ("" if self.gate_up_interleaved else "_gusplit")
+            + (f"_bi_v1_colq{int(self.enable_col_quant)}" if self.batch_invariant else "")
         )
 
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
@@ -139,7 +142,9 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
             )
             return make_fake_compact_tensor(dtype, extents, stride_order=stride_order, assumed_align=alignment)
 
-        tokens = self.max_tokens_per_rank
+        # These fake extents determine the dynamic axes' divisibility. The BI router also
+        # accepts a shorter dense input, including a single token in a larger workspace.
+        tokens = 1 if self.batch_invariant else self.max_tokens_per_rank
         aux_shapes = self.get_aux_output_shapes()
         hidden = self.hidden_size
         intermediate_gateup = self.intermediate_gateup_size
@@ -297,8 +302,16 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         enable_col_quant: bool = False,
         weight_storage_mode: WeightStorageMode = "contiguous",
         gate_up_interleaved: bool = True,
+        batch_invariant: bool = False,
+        is_inference: bool = False,
     ) -> "Sm107MegaMoEMxfp8GluKernel":
-        """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature."""
+        """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature.
+
+        ``is_inference=True`` disables ``generate_c`` and ``enable_col_quant``.
+        """
+        if is_inference:
+            generate_c = False
+            enable_col_quant = False
         if static_expert_shape is None:
             raise NotImplementedError("Sm107MegaMoEMxfp8GluKernel requires a static_expert_shape.")
         if hidden != static_expert_shape[2]:
@@ -325,6 +338,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                     else {}
                 ),
                 "gate_up_clamp": gate_up_clamp,
+                "batch_invariant": batch_invariant,
             }
         )
         impl_desc = ImplDesc(
@@ -374,6 +388,9 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
+        self.batch_invariant = problem_desc.get("batch_invariant", False)
+        if self.batch_invariant:
+            validate_training_fwd_batch_invariant(problem_desc, impl_desc)
 
         # -- Extract descriptors into locals matching the legacy param names so the body below
         #    is unchanged; derive the base-class flat inputs (static_expert_shape, ab_dtype). --
@@ -575,6 +592,7 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
                 "quant_kind": str(quant_kind),
                 "combine_format": combine_format,
                 "apply_topk_at_fc1": True,
+                "batch_invariant": self.batch_invariant,
             }
         )
         tc_impl_desc = ImplDesc(
@@ -609,7 +627,9 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         self._sched_smem_bytes = self.sched_smem_ws.total_bytes
 
         # --- Post-kernel top-k reduction (skipped under in-kernel REDG reduce). ---
-        self._topk_reduce = None if fc2_in_kernel_topk_reduce else TopkReduce(hidden, num_topk, combine_format)
+        self._topk_reduce = TopkReduce(
+            hidden, num_topk, combine_format, num_experts=self.num_total_experts if self.batch_invariant else None
+        )
 
         # --- Device workspace (next model): fc1 pool/output + token_comm regions. ---
         self._mega_device_workspace = self._build_megamoe_device_workspace()
@@ -1007,7 +1027,9 @@ class Sm107MegaMoEMxfp8GluKernel(Sm107Mxfp8GluFc12Kernel, KernelClass):
         # Top-k weights were already applied before FC1 quantization, so the
         # post-kernel reduction is a plain dequantized sum.
         if cutlass.const_expr(not self.reduce_topk_in_kernel):
-            self._topk_reduce(pre_reduced, pre_reduced_sf, output_activation, None, stream)
+            # A masked slot has no FC2 writer. Its staging row may still contain a previous call's value.
+            indices = topk_indices if cutlass.const_expr(self.batch_invariant) else None
+            self._topk_reduce(pre_reduced, pre_reduced_sf, output_activation, None, stream, topk_indices=indices)
 
         # Post-kernel token-axis MXFP8 requantization of the preserved dispatch-local
         # FC1 activation pool, stored by the tail snapshot of per-expert token counts.

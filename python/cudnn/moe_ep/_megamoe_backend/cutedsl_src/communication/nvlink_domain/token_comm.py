@@ -242,11 +242,9 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             value = getattr(self, field_name)
             if value <= 0:
                 raise ValueError(f"{field_name} must be positive, got {value}.")
-        if self.max_tokens_per_rank > TokenSrcMetadata.MAX_TOKENS:
-            raise ValueError(
-                f"TokenSrcMetadata keeps the token index in {TokenSrcMetadata.TOKEN_BITS} bits; "
-                f"max_tokens_per_rank must be <= {TokenSrcMetadata.MAX_TOKENS}, got {self.max_tokens_per_rank}."
-            )
+        TokenSrcMetadata.validate_routing_capacity(
+            world_size=self.world_size, topk=self.topk, max_tokens_per_rank=self.max_tokens_per_rank
+        )
         if self.expert_count % self.world_size != 0:
             raise ValueError(
                 f"expert_count must be divisible by world_size, got {self.expert_count} and {self.world_size}."
@@ -1176,7 +1174,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         for register_idx in cutlass.range_constexpr(elements_per_thread):
             if cutlass.const_expr(topk_indices.dtype.width == 64):
                 expert_registers[register_idx] = raw_indices_i32[2 * register_idx]
-            token_idx, _ = self._router_value_coordinate(register_idx, topk_indices.dtype)
+            token_idx, topk_slot = self._router_value_coordinate(register_idx, topk_indices.dtype)
             if cutlass.const_expr(self.adaptive_route_experts > 0):
                 # Expert ids: count the live rows' picks and route each through the layer's tables; any other
                 # id becomes -1, which the slot test below drops.
@@ -1191,6 +1189,9 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                         token_idx,
                         self._router_local_rank,
                     )
+                    if cutlass.const_expr(self.dropped_pick_cells is not None):
+                        if expert_registers_u32[register_idx] >= cutlass.Uint32(self.expert_count):
+                            self._zero_dropped_pick_cells(self._device_workspace, token_idx * Int32(self.topk) + topk_slot)
                 else:
                     expert_registers[register_idx] = Int32(-1)
                 is_invalid = expert_registers_u32[register_idx] >= cutlass.Uint32(self.expert_count)
@@ -1383,6 +1384,9 @@ class TokenCommNonDeterministic(KernelComponent):
     grid_sync_barrier_id: ClassVar[int] = 10
     standalone_size_barrier_id: ClassVar[int] = 11
     token_in_size_barrier_id: ClassVar[int] = 12
+    supported_token_back_modes: ClassVar[tuple] = ("epi_warps", "standalone_warps", "reuse_dispatch_warps")
+    # Modes whose combine runs on the four warps above the dispatch warps.
+    standalone_combine_modes: ClassVar[tuple] = ("standalone_warps",)
 
     fc1_ready_region = "nvlink.token_comm.fc1_ready"
     fc1_activation_region = "nvlink.token_comm.fc1_activation"
@@ -1526,7 +1530,23 @@ class TokenCommNonDeterministic(KernelComponent):
         self._token_in_stage_chunk_count = 2 if self.token_in_stage_split else 1
 
         self._validate_configuration()
-        self._router = _MetadataPushRouter(problem_desc, impl_desc)
+        self._router = self._make_router(problem_desc, impl_desc)
+        # A router of a subclass may not implement the route (the dedup router refuses the key).
+        adaptive = isinstance(self._router, AdaptiveRouteMixin) and self._router.adaptive_route_experts > 0
+        if adaptive and not self.reduce_topk_in_kernel:
+            quantized = self.combine_format.is_quantized
+            cell_bytes = self.hidden_size * self.combine_format.act_dtype.width // 8
+            sf_bytes = self.combine_sf_hidden_padded * self.combine_format.scale_dtype.width // 8 if quantized else 0
+            if cell_bytes <= 0 or cell_bytes % 8 != 0 or (quantized and (sf_bytes <= 0 or sf_bytes % 8 != 0)):
+                raise ValueError(
+                    f"Adaptive route combine cells must be positive multiples of 8 bytes, got cell={cell_bytes}, sf={sf_bytes}."
+                )
+            self._router.dropped_pick_cells = (
+                self.pre_reduced_activation_region,
+                cell_bytes,
+                self.pre_reduced_activation_sf_region if quantized else None,
+                sf_bytes,
+            )
         self._nvlink_barrier = NvlinkBarrier(world_size=self.world_size, barrier_id=self.grid_sync_barrier_id)
         self._device_workspace = None
         self._token_comm_args = None
@@ -1538,6 +1558,10 @@ class TokenCommNonDeterministic(KernelComponent):
         self._combine_warp_idx = None
         self._dispatch_worker_idx = None
         self._combine_worker_idx = None
+
+    def _make_router(self, problem_desc: ProblemDesc, impl_desc: ImplDesc):
+        """The metadata router of this component; subclasses with their own record layout override it."""
+        return _MetadataPushRouter(problem_desc, impl_desc)
 
     @property
     def dispatch_stage_depth(self) -> int:
@@ -1587,7 +1611,7 @@ class TokenCommNonDeterministic(KernelComponent):
             raise NotImplementedError("TokenComm supports at most 16384 global experts.")
         if self.topk > self.expert_count:
             raise ValueError(f"topk must not exceed expert_count, got {self.topk} and {self.expert_count}.")
-        if self.token_back_mode not in ("epi_warps", "standalone_warps", "reuse_dispatch_warps"):
+        if self.token_back_mode not in self.supported_token_back_modes:
             raise ValueError(f"Unsupported token_back_mode {self.token_back_mode!r}.")
         if self.token_back_schedule_mode not in ("static", "atomic_counter"):
             raise ValueError(
@@ -2872,7 +2896,7 @@ class TokenCommNonDeterministic(KernelComponent):
         )
         token_in_size_barrier.arrive_and_wait()
         iket.range_pop()
-        if cutlass.const_expr(not self.cta_specialized and self.token_back_mode == "standalone_warps"):
+        if cutlass.const_expr(not self.cta_specialized and self.token_back_mode in self.standalone_combine_modes):
             sizes_ready_barrier = pipeline.NamedBarrier(
                 barrier_id=self.standalone_size_barrier_id,
                 num_threads=2 * self.transfer_thread_count,
@@ -2890,6 +2914,14 @@ class TokenCommNonDeterministic(KernelComponent):
                 global_warp_idx,
                 global_warp_count,
             )
+            if cutlass.const_expr(self.token_back_enabled and self.token_back_mode != "standalone_warps"):
+                # The staged loop drained every group, so its stages are free for the combine laid over them.
+                iket.range_push("token_in.transfer_barrier")
+                pipeline.NamedBarrier(
+                    barrier_id=self.transfer_lifetime_barrier_id,
+                    num_threads=dispatch_thread_count,
+                ).arrive_and_wait()
+                iket.range_pop()
             return
 
         token_in_mbarriers = smem_workspace.ptr(self.token_in_mbarrier_region, smem_base)

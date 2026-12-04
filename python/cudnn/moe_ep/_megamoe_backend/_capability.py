@@ -22,8 +22,8 @@ from .._types import BlockScaledTensor, MoeFormat
 # per-rank token capacities when the kernel is constructed.
 _MAX_TOKENS_PER_RANK = 1 << 16
 # The same record packs the source rank into 8 bits without masking, so a
-# larger expert-parallel group would silently misroute; nothing in the vendored
-# training path checks this bound.
+# larger expert-parallel group would silently misroute. Repeat the vendored
+# router's bound here before workspace allocation and runtime collectives.
 _MAX_EP_SIZE = 1 << 8
 # The vendored FC2 bulk-store epilogue checks these only when the kernel is
 # compiled (after workspace allocation): bulk stores need whole FC2 CTA tiles

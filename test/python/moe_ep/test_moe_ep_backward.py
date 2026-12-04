@@ -953,6 +953,8 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(forward_tuning):
     )
 
     assert forward.kernel.token_back_mode == forward_tuning.get("token_back_mode", "epi_warps")
+    assert forward.kernel.batch_invariant is False
+    assert forward.kernel.token_comm._router.batch_invariant is False
     assert backward.kernel.token_back_mode == "epi_warps"
     for prepared in (forward, backward):
         kernel = prepared.kernel
