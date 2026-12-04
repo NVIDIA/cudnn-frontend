@@ -61,8 +61,11 @@ def test_declared_dtype_controls_binding_validation(monkeypatch, dtype, name, wi
 def test_unmapped_binding_dtype_declines_at_support(monkeypatch):
     from cudnn.conv.frost import engine_base
     from cudnn.conv.frost.family_analyzer import Conv2dAnalysis
+    from cudnn.frost import device
     from shared_engine_utils import fixture_engine, make_graph
 
+    monkeypatch.setattr(engine_base, "compute_capability", lambda ordinal: (10, 0))
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 0))
     graph = make_graph(image=(1, 1, 7, 9), weight=(1, 1, 1, 1), padding=(0, 0))
     facts = graph._facts_for(engine_base.analyze).require_2d()
     facts = replace(facts, image=replace(facts.image, data_type=None))

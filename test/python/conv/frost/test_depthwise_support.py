@@ -10,10 +10,14 @@ pytestmark = pytest.mark.L0
 
 
 @pytest.mark.parametrize("suffix", [("bias",), ("residual",), ("relu",)])
-def test_plain_convolution_only(suffix):
+def test_plain_convolution_only(monkeypatch, suffix):
+    from cudnn.conv.frost import engine_base
     from cudnn.conv.frost.depthwise_engine import ConvDepthwiseEngine
+    from cudnn.frost import device
     from depthwise_test_utils import graph_for
 
+    monkeypatch.setattr(engine_base, "compute_capability", lambda ordinal: (10, 0))
+    monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 0))
     with pytest.raises(NotImplementedError, match="suffix"):
         ConvDepthwiseEngine().check_support(graph_for(suffix=suffix))
 
