@@ -382,8 +382,10 @@ def test_signal_schedulers_take_int64_offsets(variant):
 @pytest.mark.L0
 def test_signal_slot_release_warm_stress():
     """The claim slot each cluster broadcasts is released only after every lane read it (consume-then-arrive slot release):
-    back-to-back and shared-memory-poisoned launches of a shape with many claims per cluster, every byte against stock."""
-    from warm_stress import StressCase, assert_warm_stress
+    back-to-back and shared-memory-poisoned launches of a shape with many claims per cluster, every byte against stock.
+    Any differing byte fails.  The warm-stress calibration control (the unsafe twin ring of ``stress_validation``) is not
+    launched in this suite, so by ``assert_warm_stress``'s rule a clean run reports a skip (a coverage gap), not a pass."""
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     routing = ROUTINGS["big_expert"]
     problem = make_problem(routing, FFN, HIDDEN, seed=13)
@@ -403,6 +405,7 @@ def test_signal_slot_release_warm_stress():
             reference={"c": stock_c, "d": stock_d},
             reset=lambda: reset_workspace(workspace),
         ),
+        validation=Validation(False, "the calibration control (the unsafe twin ring) is not run in this suite"),
         warm=500,
         poisoned=500,
         budget_s=30.0,

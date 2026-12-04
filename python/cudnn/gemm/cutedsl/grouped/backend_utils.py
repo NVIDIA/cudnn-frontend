@@ -283,3 +283,33 @@ def rubin_single_group_offsets_kwarg(is_rubin_kernel, use_single_group_runtime_o
     single constructor-argument policy.
     """
     return {"use_single_group_runtime_offsets": use_single_group_runtime_offsets}
+
+
+STREAMING_OPTION_NAMES = (
+    "streaming_signal_capacity",
+    "streaming_output_notify",
+    "device_layout",
+    "use_pdl",
+    "launch_pdl_dependents_at_entry",
+    "compact_sfa_sf_warp",
+)
+
+
+def streaming_kernel_options(**options) -> dict:
+    """The streaming options that are set, as kernel keyword arguments: unset ones (None, False) are not passed, so
+    with the defaults the kernel and its generated code are those of a call without the options."""
+    unknown = set(options) - set(STREAMING_OPTION_NAMES)
+    assert not unknown, f"unknown streaming options {sorted(unknown)}"
+    return {name: value for name, value in options.items() if value is not None and value is not False}
+
+
+def streaming_needs_static_shapes(options: dict) -> bool:
+    """The options that check N or K at build time (the signal capacity's tile count, the N_CHUNK capacity, the compact
+    SFA row loads) compile without dynamic M/N/K/L shapes."""
+    return any(options.get(name) for name in ("streaming_signal_capacity", "streaming_output_notify", "compact_sfa_sf_warp"))
+
+
+def reject_streaming_options(options: dict, where: str) -> None:
+    """``NotImplementedError`` when any streaming option is set on a path that does not take them (``where``)."""
+    if options:
+        raise NotImplementedError(f"{', '.join(sorted(options))}: the streaming options are not supported {where}")
