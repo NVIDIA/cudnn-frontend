@@ -4,6 +4,20 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### FROST FP8 D128 prefill: replay and batch invariance (2026-12-03)
+
+`sdpa/frost/test_sdpa_fp8_d128_prefill_determinism.py` passed on a B300 (SM103, 148 SMs): E4M3 Q/K/V with FP16 O and no
+stats, H=8 and S=4096 (256 q-tile pairs, more than one wave), dense and top-left causal. Replays used fresh outputs and
+side-stream work. A sequence alone matched its bytes inside batches of 3 and 4 at three slot positions, where every batch
+row is a permutation of the same data so the per-tensor quantization is unchanged. cuDNN 9.27.0.42, CuTe DSL 4.8.0.
+SM100 and SM107 not run. No golden bytes: the cases compare executions of one build.
+
+Run from `test/python`:
+
+```sh
+python -m pytest -q sdpa/frost/test_sdpa_fp8_d128_prefill_determinism.py
+```
+
 ### SM107 packed D192/V128 forward
 
 The dedicated D192 two-CTA body matches both existing O and Stats fixtures.
