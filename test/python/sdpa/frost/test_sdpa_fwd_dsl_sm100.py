@@ -587,7 +587,8 @@ def test_dsl_sm100_decode_negative_attn_scale(d, s_q):
 @pytest.mark.L0
 def test_dsl_sm100_execute_scale_sign():
     """A positive plan whose kernel takes a signed runtime scale serves an execute-time scale of either sign; a plan
-    compiled for a negative scale (negate_scores) keeps that sign and refuses a positive one."""
+    compiled for a negative scale (negate_scores) keeps that sign and refuses a positive one, and so does a positive plan
+    whose kernel fixes the sign at compile time (the Rubin D128 body)."""
     _require_dsl()
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
@@ -598,11 +599,12 @@ def test_dsl_sm100_execute_scale_sign():
         api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, scale_softmax=planned)
         assert api.check_support()
         api.compile()
-        if planned > 0:
+        if planned > 0 and api.runtime_scale_sign:
             api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=other)
             torch.cuda.synchronize()
             torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=other), atol=5e-2, rtol=3e-2)
         else:
+            assert planned < 0 or torch.cuda.get_device_capability() == (10, 7)
             with pytest.raises(ValueError, match="sign"):
                 api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=other)
         api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=2 * planned)
