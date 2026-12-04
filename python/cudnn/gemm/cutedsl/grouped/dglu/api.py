@@ -20,7 +20,6 @@ Discrete mode
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from contextlib import nullcontext
 import math
 
 from ..backend_utils import (
