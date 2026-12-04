@@ -435,7 +435,8 @@ directions and both warp-group schedules; `test_sm90_pingpong_matches_cooperativ
 pingpong (128x192 tile, (2, 1) cluster) gives the cooperative bytes for forward and dgrad.
 
 Wgrad has no golden record either. Warm stress at the same setup (L1, as for forward and dgrad:
-`pytest -m L1 $G/test_grouped_gemm_wgrad_sm90_determinism.py -k warm_stress`): 0 wrong of 3000
+`pytest -rs -m L1 $G/test_grouped_gemm_wgrad_sm90_determinism.py -k warm_stress`; no calibration
+control is launched, so a clean run reports a skip): 0 wrong of 3000
 warm and 3000 poisoned wgrad launches. The tile-info case `test_sm90_wgrad_warm_stress` (K = 64, 256 tokens per
 expert) covers wgrad's tile-info slot release sites. The SM90 wgrad entry point is now
 `cudnn.ops.grouped_gemm_wgrad_backward`; the wgrad record above was measured when it was named

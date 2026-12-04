@@ -147,6 +147,10 @@ def test_sm90_wgrad_pingpong_expert_batch_invariance():
 # 512 x 1536 dW per expert give 1536 (cooperative 128x256) or 2048 (pingpong 128x192) tiles, about 12 or 16 per CTA on
 # H100, so the scheduler warp waits on an empty slot at nearly every release, and a refill that overtook a pending load
 # would show.
+# The warm stress does not launch the warm-stress helper's calibration control (a deliberately unsafe kernel). Any differing
+# byte still fails; a clean run is reported as a skip (a coverage gap) whose text carries the stress counts.
+NO_CONTROL = "the calibration control is not run in this suite"
+
 WARM_STRESS = {
     "cooperative": dict(mma_tiler_mn=(128, 256), cluster_shape_mn=(2, 1)),
     "pingpong": dict(mma_tiler_mn=(128, 192), cluster_shape_mn=(2, 1)),
@@ -156,7 +160,7 @@ WARM_STRESS = {
 @pytest.mark.L1
 @pytest.mark.parametrize("schedule", list(WARM_STRESS))
 def test_sm90_wgrad_warm_stress(schedule):
-    from warm_stress import StressCase, assert_warm_stress
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     experts, tokens, m, n = 64, 256, 512, 1536
     generator = torch.Generator(device="cuda").manual_seed(29)
@@ -187,15 +191,15 @@ def test_sm90_wgrad_warm_stress(schedule):
     try:
         with torch.cuda.graph(graph):
             captured = launch()
-        report = assert_warm_stress(
+        assert_warm_stress(
             StressCase(
                 f"SM90 grouped GEMM wgrad {schedule} tile-info E=64 K=256 dW 512x1536 ({tiles} tiles)",
                 launch=graph.replay,
                 outputs={"wgrad": captured},
                 thread_blocks=2 * clusters,
                 refills_per_launch=-(-tiles // (2 * clusters)),  # tile-info fills per CTA
-            )
+            ),
+            validation=Validation(False, NO_CONTROL),
         )
-        print(report.text())
     finally:
         graph.reset()
