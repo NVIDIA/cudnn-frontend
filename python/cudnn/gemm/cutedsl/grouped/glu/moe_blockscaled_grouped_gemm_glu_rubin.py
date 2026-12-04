@@ -38,12 +38,14 @@ from ..moe_persistent_scheduler import (
     MoEWorkTileInfo,
 )
 from ..canonical import kernel_facing_b, kernel_facing_mx, kernel_facing_prob
+from ..glu_layout import interleaved_glu_view, paired_glu_sfb_view, validate_glu_layout
 from ..moe_utils import (
     compute_expert_token_range,
     MoEWeightMode,
     TensormapWorkspace,
     reject_pdl_behind_helper,
     store_tma_desc,
+    tensormap_ptr_for_copy,
 )
 from ..moe_sched_extension import (
     DiscreteWeightScaledGemmSchedExtension,
@@ -243,6 +245,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
+        glu_layout: str = "interleaved_32",
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM GLU kernel.
 
@@ -328,6 +331,10 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             raise ValueError("compact_sfa_sf_warp requires no B-reuse (mma_tiler_mn[0] == 256)")
         self.compact_sfa_sf_warp = compact_sfa_sf_warp
 
+        self.glu_layout = validate_glu_layout(glu_layout)
+        if self.glu_layout == "gate_then_up":
+            if mma_tiler_mn[1] != 256 or enable_breuse:
+                raise ValueError("gate_then_up requires tile_N=256 and no B-reuse")
         self.sf_vec_size = sf_vec_size
         self.expert_cnt = expert_cnt
         self.sf_dtype_override: Optional[Type[cutlass.Numeric]] = cutlass.FloatNV8E5M3FNU if sf_fp8_dtype_override == "e5m3" else None
@@ -599,6 +606,15 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             self.num_c_stage,
         )
 
+        if self.glu_layout == "gate_then_up":
+            # Each canonical gate/up chunk contains only 32 contiguous elements.
+            # The default 64-column C epilogue chooses a 128B swizzle for BF16,
+            # which a 64B-wide TMA box cannot use. Keep the same C tile/storage
+            # size, but select the atom using the contiguous branch chunk.
+            c_atom_kind = sm100_utils.get_smem_layout_atom_epi(self.c_layout, self.c_dtype, (self.epi_tile_c[0], 32))
+            c_atom = sm100_utils.make_smem_layout_atom(c_atom_kind, self.c_dtype)
+            self.c_smem_layout_staged = cute.tile_to_shape(c_atom, (*self.epi_tile_c, self.num_c_stage), order=(0, 1, 2))
+
         self.d_smem_layout_staged = sm100_utils.make_smem_layout_epi(
             self.d_dtype,
             self.d_layout,
@@ -619,6 +635,10 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         self.num_sfa_tmem_cols = (self.cta_tile_shape_mnk[0] // sf_atom_mn) * mma_inst_tile_k * sf_pack_factor
         self.num_sfb_tmem_cols = (self.cta_tile_shape_mnk_sfb[1] // sf_atom_mn) * mma_inst_tile_k * sf_pack_factor
         self.num_sf_tmem_cols = self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
+        if self.glu_layout == "gate_then_up" and 2 * self.cta_tile_shape_mnk[1] + self.num_sf_tmem_cols <= self.num_tmem_alloc_cols:
+            # Rubin can keep both accumulators disjoint from the scale columns.
+            self.num_acc_stage = 2
+            self.overlapping_accum = False
         if self.enable_breuse:
             self.num_accumulator_tmem_cols = self.cta_tile_shape_mnk[1] * self.num_acc_stage * 2
         elif self.overlapping_accum:
@@ -632,8 +652,9 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             self.num_accumulator_tmem_stride = self.num_accumulator_tmem_cols
 
         self.epi_tile_n_required = 2 * cute.size(self.epi_tile[1])
-        # Only when overlapping_accum is enabled, we need to release accumulator buffer early in epilogue
-        self.iter_acc_early_release_in_epilogue = ((self.num_sf_tmem_cols + self.epi_tile_n_required - 1) // self.epi_tile_n_required - 1) * 2
+        # Each canonical pair consumes only one slice at either overlap edge.
+        release_columns = cute.size(self.epi_tile[1]) if self.glu_layout == "gate_then_up" else self.epi_tile_n_required
+        self.iter_acc_early_release_in_epilogue = ((self.num_sf_tmem_cols + release_columns - 1) // release_columns - 1) * 2
 
         # Bias SMEM layout: (tile_N, num_stages) double-buffered
         if self.enable_bias:
@@ -698,7 +719,6 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
             b_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma_arg.thr_id)
             sfb_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, tiled_mma_arg.thr_id)
-
             b_ptr_tensor = cute.make_tensor(
                 cute.make_ptr(cutlass.Int64, ptrs_b.toint(), AddressSpace.gmem, assumed_align=8), cute.make_layout((self.expert_cnt,))
             )
@@ -721,6 +741,8 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                 b_ptr,
                 cute.make_layout((n, k, cutlass.Int32(1)), stride=(stride_n, stride_k, c0)),
             )
+            if cutlass.const_expr(self.glu_layout == "gate_then_up"):
+                b_tensor_i = interleaved_glu_view(b_tensor_i, 0, block_size=128)
             tma_atom_b, _ = cute.nvgpu.make_tiled_tma_atom_B(
                 b_tma_op_arg,
                 b_tensor_i,
@@ -737,6 +759,8 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             sfb_ptr = cute.make_ptr(self.sf_dtype, sfb_ptr_val, AddressSpace.gmem)
             sfb_layout = blockscaled_utils.tile_atom_to_shape_SF((n, k, cutlass.Int32(1)), self.sf_vec_size)
             sfb_tensor_i = cute.make_tensor(sfb_ptr, sfb_layout)
+            if cutlass.const_expr(self.glu_layout == "gate_then_up"):
+                sfb_tensor_i = paired_glu_sfb_view(sfb_tensor_i)
             tma_atom_sfb, _ = cute.nvgpu.make_tiled_tma_atom_B(
                 sfb_tma_op_arg,
                 sfb_tensor_i,
@@ -974,6 +998,13 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             self.cluster_layout_vmnk.shape,
         )
 
+        if cutlass.const_expr(self.glu_layout == "gate_then_up"):
+            b = interleaved_glu_view(b, 0, block_size=128)
+            sfb = paired_glu_sfb_view(sfb)
+            c = interleaved_glu_view(c, 1)
+            if cutlass.const_expr(self.enable_bias):
+                bias = interleaved_glu_view(bias, 0)
+
         # Setup TMA load for B
         b_op = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma.thr_id)
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
@@ -1022,7 +1053,6 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         sfa_copy_size = 0 if cutlass.const_expr(self.compact_sfa_sf_warp) else cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
         sfb_copy_size = cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
         self.num_tma_load_bytes = (a_copy_size + b_copy_size + sfa_copy_size + sfb_copy_size) * atom_thr_size
-
         # Setup TMA store for C
         c_smem_layout = cute.slice_(self.c_smem_layout_staged, (None, None, 0))
         tma_atom_c, tma_tensor_c = cpasync.make_tiled_tma_atom(
@@ -1078,7 +1108,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
 
         # ---- Grid computation via MoE scheduler ----
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DENSE):
-            b_n, b_k, b_l = cute.shape(b)
+            b_n, b_k = cute.size(b, mode=[0]), cute.size(b, mode=[1])
             sched_expert_shape = (self.expert_cnt, b_n, b_k)
         else:
             sched_expert_shape = (self.expert_cnt, n, k)
@@ -1325,6 +1355,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         c_pipeline,
         prev_subtile_idx,
         real_subtile_idx,
+        is_valid_output_tile,
     ) -> None:
         c_buffer = prev_subtile_idx % self.num_c_stage
         tTR_rC.store(tTR_rAcc.load().to(self.c_dtype))
@@ -1344,11 +1375,12 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         self.epilog_sync_barrier.arrive_and_wait()
         # TMA store smem to global memory
         if warp_idx == self.epilog_warp_id[0]:
-            cute.copy(
-                tma_atom_c,
-                bSG_sC[(None, c_buffer)],
-                bSG_gC[(None, real_subtile_idx)],
-            )
+            if is_valid_output_tile:
+                cute.copy(
+                    tma_atom_c,
+                    bSG_sC[(None, c_buffer)],
+                    bSG_gC[(None, real_subtile_idx)],
+                )
             # Fence and barrier to make sure shared memory store is visible to TMA store
             c_pipeline.producer_commit()
             c_pipeline.producer_acquire()
@@ -2017,7 +2049,18 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                 real_sfa = real_a
                 if cutlass.const_expr(not self.compact_sfa_sf_warp):
                     real_sfa, _ = ext.get_gmem_tensor("sfa", mSFA_mkl, padded_offsets, work_tile_info)
-                real_sfb, desc_ptr_sfb = ext.get_gmem_tensor("sfb", mSFB_nkl, padded_offsets, work_tile_info)
+                if cutlass.const_expr(self.glu_layout == "gate_then_up"):
+                    # The generic extension rebuilds the standard SF shape and
+                    # would discard the paired atom hierarchy. Only the expert
+                    # origin changes; local_tile below always selects L=0.
+                    real_sfb = mSFB_nkl
+                    desc_ptr_sfb = None
+                    if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+                        desc_ptr_sfb = tensormap_ptr_for_copy(ext.tensormap_ctor.get_desc_ptr("sfb", work_tile_info.expert_idx))
+                    else:
+                        real_sfb = cute.domain_offset((0, 0, work_tile_info.expert_idx), real_sfb)
+                else:
+                    real_sfb, desc_ptr_sfb = ext.get_gmem_tensor("sfb", mSFB_nkl, padded_offsets, work_tile_info)
 
                 # N=192: reshape SFB gmem layout to nested ((2,2),y) form for
                 # correct TMEM mapping (matches the SFB TMEM pointer offset at
@@ -2187,7 +2230,6 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                             tma_bar_ptr=tma_bar,
                             mcast_mask=sfa_full_mcast_mask,
                         )
-                    # TMA load SFB (discrete, per-expert desc from workspace)
                     cute.copy(
                         tma_atom_sfb,
                         tBgSFB_k,
@@ -2514,7 +2556,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                 tBs_sBias = thr_bias_g2s.partition_D(sBias)
 
                 # Predicate tensor for bias cp.async
-                bias_n_total = mBias_nl.shape[0]
+                bias_n_total = cute.size(mBias_nl, mode=[0])
                 tBpBias = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Boolean)
 
                 # Get first tile info from pipeline
@@ -2721,6 +2763,13 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                     cutlass.Int32(0),
                 )
 
+                # A static singleton output-tile axis can discard its N coordinate.
+                # Excess cluster-N CTAs must keep participating in every pipeline,
+                # but must not overwrite the valid tile's outputs.
+                is_valid_output_tile = cutlass.Boolean(True)
+                if cutlass.const_expr(self.cluster_shape_mn[1] > 1):
+                    is_valid_output_tile = epi_work_tile_info.tile_n_idx * self.cta_tile_shape_mnk_d[1] < cute.size(mD_mnl.shape[1])
+
                 expert_idx = epi_work_tile_info.expert_idx
                 alpha_val = alpha[expert_idx]
                 epi_ext.update_expert_info(padded_offsets, epi_work_tile_info.expert_idx)
@@ -2909,8 +2958,12 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                         #
                         # Load accumulator from tensor memory buffer to register
                         #
-                        tTR_tAcc_mn_gate = tTR_tAcc_h[(None, None, None, real_subtile_idx * 2)]
-                        tTR_tAcc_mn_up = tTR_tAcc_h[(None, None, None, real_subtile_idx * 2 + 1)]
+                        if cutlass.const_expr(self.glu_layout == "gate_then_up"):
+                            tTR_tAcc_mn_gate = tTR_tAcc_h[(None, None, None, real_subtile_idx)]
+                            tTR_tAcc_mn_up = tTR_tAcc_h[(None, None, None, real_subtile_idx + subtile_cnt // 2)]
+                        else:
+                            tTR_tAcc_mn_gate = tTR_tAcc_h[(None, None, None, real_subtile_idx * 2)]
+                            tTR_tAcc_mn_up = tTR_tAcc_h[(None, None, None, real_subtile_idx * 2 + 1)]
 
                         cute.copy(tiled_copy_t2r, tTR_tAcc_mn_gate, tTR_rAcc_gate)
                         cute.copy(tiled_copy_t2r, tTR_tAcc_mn_up, tTR_rAcc_up)
@@ -2918,7 +2971,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                         #
                         # Async arrive accumulator buffer empty ealier when overlapping_accum is enabled
                         #
-                        if cutlass.const_expr(self.overlapping_accum):
+                        if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "interleaved_32"):
                             if subtile_idx == self.iter_acc_early_release_in_epilogue:
                                 # Fence for TMEM load
                                 cute.arch.fence_view_async_tmem_load()
@@ -3003,7 +3056,15 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                                 c_pipeline,
                                 num_prev_subtiles,
                                 real_subtile_idx,
+                                is_valid_output_tile,
                             )
+                            if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "gate_then_up"):
+                                if subtile_idx == self.iter_acc_early_release_in_epilogue:
+                                    # C stores consume both fragments before TMEM reuse.
+                                    cute.arch.fence_view_async_tmem_load()
+                                    with cute.arch.elect_one():
+                                        acc_pipeline.consumer_release(acc_consumer_state)
+                                    acc_consumer_state.advance()
 
                         if cutlass.const_expr(self.act_func == "geglu"):
                             for i in cutlass.range_constexpr(cute.size(tTR_rAcc_up)):
@@ -3025,7 +3086,8 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                         # Generate amax
                         #
                         if cutlass.const_expr(self.generate_amax):
-                            thread_tile_amax = amax_reduction_per_thread(tCompute, thread_tile_amax)
+                            if is_valid_output_tile:
+                                thread_tile_amax = amax_reduction_per_thread(tCompute, thread_tile_amax)
 
                         if cutlass.const_expr(self.generate_sfd):
                             tCompute_col = cute.make_rmem_tensor(tCompute.layout, tCompute.element_type)
@@ -3122,21 +3184,29 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                         # Fence and barrier to make sure shared memory store is visible to TMA store
                         cute.arch.fence_proxy("async.shared", space="cta")
                         self.epilog_sync_barrier.arrive_and_wait()
+                        if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "gate_then_up" and not self.generate_c):
+                            if subtile_idx == self.iter_acc_early_release_in_epilogue:
+                                # D stores consume both fragments when C is omitted.
+                                cute.arch.fence_view_async_tmem_load()
+                                with cute.arch.elect_one():
+                                    acc_pipeline.consumer_release(acc_consumer_state)
+                                acc_consumer_state.advance()
                         #
                         # TMA store D to global memory
                         #
                         if warp_idx == self.epilog_warp_id[0]:
-                            cute.copy(
-                                tma_atom_d,
-                                bSG_sD[(None, d_buffer)],
-                                _bSG_gD_h[(None, real_subtile_idx)],
-                            )
-                            if cutlass.const_expr(self.generate_sfd):
+                            if is_valid_output_tile:
                                 cute.copy(
-                                    tma_atom_d_col,
-                                    bSG_sD_col[(None, d_buffer)],
-                                    _bSG_gD_col_h[(None, real_subtile_idx)],
+                                    tma_atom_d,
+                                    bSG_sD[(None, d_buffer)],
+                                    _bSG_gD_h[(None, real_subtile_idx)],
                                 )
+                                if cutlass.const_expr(self.generate_sfd):
+                                    cute.copy(
+                                        tma_atom_d_col,
+                                        bSG_sD_col[(None, d_buffer)],
+                                        _bSG_gD_col_h[(None, real_subtile_idx)],
+                                    )
                             # Fence and barrier to make sure shared memory store is visible to TMA store
                             d_pipeline.producer_commit()
                             # The next subtile overwrites sD/sD_col[(n + 1) % num_d_stage]: wait until the TMA store that
