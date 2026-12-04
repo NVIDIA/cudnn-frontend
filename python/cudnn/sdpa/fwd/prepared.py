@@ -1728,7 +1728,8 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         o_ptr, o_strides = o.ptr, (*o.strides, 1)
         lse_ptr, lse_strides = _dense_lse(spec, facts.get("lse"), batch, spec.s_q_max, required=combine.has_stats)
     if spec.quant is None:
-        workspace_end = workspace_ptr + combine.lse_offset + combine.lse.numel * 4
+        # A batch-invariant split reserves two FP32 Stats planes (m, l) per partial row, as the native binder does.
+        workspace_end = workspace_ptr + combine.lse_offset + combine.lse.numel * (8 if getattr(spec, "bi_split", False) else 4)
         for name, fact in facts.items():
             if fact is None or fact.numel == 0:
                 continue
