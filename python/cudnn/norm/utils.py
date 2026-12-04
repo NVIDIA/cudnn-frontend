@@ -269,16 +269,20 @@ class Workspace:
 
     __slots__ = ("_buf", "_off", "peak")
 
-    def __init__(self, buf=None):
+    def __init__(self, buf=None, device=None):
+        """``device`` is the plan's GPU; the direct API (None) checks against the current one."""
         import torch
 
         if buf is not None:
-            if not isinstance(buf, torch.Tensor) or not buf.is_cuda or buf.dtype != torch.uint8:
-                raise ValueError("cudnn.norm: workspace must be a CUDA uint8 torch.Tensor")
-            if buf.device.index != torch.cuda.current_device():
-                raise ValueError("cudnn.norm: workspace must be on the current CUDA device")
-            if buf.ndim != 1 or not buf.is_contiguous() or buf.data_ptr() % 16:
-                raise ValueError("cudnn.norm: workspace must be flat, contiguous, and 16-byte aligned")
+            if not isinstance(buf, torch.Tensor) or not buf.is_cuda:
+                raise ValueError("cudnn.norm: workspace must be a CUDA torch.Tensor")
+            expected = torch.cuda.current_device() if device is None else int(device)
+            if buf.device.index != expected:
+                raise ValueError(f"cudnn.norm: workspace is on cuda:{buf.device.index}; the norm runs on cuda:{expected}")
+            if not buf.is_contiguous() or buf.data_ptr() % 16:
+                raise ValueError("cudnn.norm: workspace must be contiguous and 16-byte aligned")
+            # The graph API's workspace is untyped bytes, whatever element type the caller allocated.
+            buf = buf.reshape(-1).view(torch.uint8)
         self._buf = buf if buf is not None and buf.numel() else None
         self._off = 0
         self.peak = 0  # high-water mark, so a test can check the reported size covers it

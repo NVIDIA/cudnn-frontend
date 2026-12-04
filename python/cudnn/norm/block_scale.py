@@ -110,6 +110,7 @@ def lower(f):
     import cutlass
     from cutlass.cute.runtime import from_dlpack, make_fake_tensor
     from cudnn.frost.compiled_cache import compile_cached
+    from cudnn.frost.device import current_device
     from .block_scale_kernels import mxfp8, nvfp4
     from .utils import cur_stream, fake_stream
 
@@ -143,7 +144,7 @@ def lower(f):
         for i, (t, dims, stride) in enumerate(zip(tensors, shapes, strides))
     ]
     e5m2 = row.get_data_type() == cudnn.data_type.FP8_E5M2
-    device = torch.cuda.current_device()
+    device = current_device()  # the graph's build device, which the plan executes on
     with torch.cuda.device(device):
         norm = affine.lower(f, staged_output=True)
         key = repr((source_dtype, shapes, strides, e5m2, fp4))
@@ -154,6 +155,7 @@ def lower(f):
     roles.update(row=row, row_sf=row_sf, col=col, col_sf=col_sf, epsilon=f.eps_t, one=f.scale_one_t)
     binding = NormBinding(roles)
     scratch_bytes = prod(shape) * (4 if source_dtype == torch.float32 else 2)
+    fp4_storage = tuple(d for d in (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None)) if d is not None)
 
     def execute(variant_pack, ws=None):
         resolved = resolve_variant_pack(variant_pack, binding)
@@ -166,7 +168,7 @@ def lower(f):
             or scratch.numel() < scratch_bytes
             or scratch.data_ptr() % 16
         ):
-            raise ValueError("cudnn.norm: block scaling requires the reported aligned CUDA uint8 workspace")
+            raise ValueError(f"cudnn.norm: block scaling requires a {scratch_bytes}-byte workspace; size it with graph.get_workspace_size()")
         views = []
         output_dtypes = (
             source_dtype,
@@ -192,7 +194,9 @@ def lower(f):
                         and all(d == 1 or actual == declared for d, actual, declared in zip(buf.shape, buf.stride(), t.get_stride()))
                     )
                 )
-                if not layout_ok or buf.device != torch.device("cuda", device) or buf.dtype not in (expected_dtype, torch.uint8):
+                # Bytes always bind; packed FP4 also binds as torch's float4_e2m1fn_x2, as the graph API spells it.
+                storage = fp4_storage if packed else (expected_dtype, torch.uint8)
+                if not layout_ok or buf.device != torch.device("cuda", device) or buf.dtype not in storage:
                     raise ValueError("cudnn.norm: quantized storage does not match its declared dtype, device, shape, or strides")
             views.append((buf if i == 0 else buf.view(torch.uint8)).as_strided(dims, stride))
         # Reject every output/input/workspace overlap before norm clears dparams

@@ -127,14 +127,7 @@ def validate_graph(graph):
     from .graph_analyzer import analyze, _norm_node
 
     f = analyze(graph)
-    if f is None or f.invalid:
-        return False
-    if f.quantize_nodes:
-        from .block_scale import mismatch as block_scale_mismatch
-
-        if block_scale_mismatch(f) is not None:
-            return False
-    elif not f.extended_affine or mismatch(f) is not None:
+    if f is None or f.invalid or not f.extended_affine or mismatch(f) is not None:
         return False
     if f.phase == "fprop":
         phase = _norm_node(graph).params.get("norm_forward_phase")
@@ -150,6 +143,7 @@ def lower(f, *, staged_output=False):
 
     from .affine_kernels import forward, backward
     from .config_sm100 import TemplateParams, make_cfg
+    from cudnn.frost.device import current_device
     from .dtypes import DTYPE_TO_CUTLASS, torch_dtype_to_str
     from .utils import cur_stream, fake_stream
 
@@ -161,7 +155,7 @@ def lower(f, *, staged_output=False):
     roles = _roles(f)
     if f.phase == "fprop":
         roles = {name: t if t is not None and (not t.get_is_virtual() or (staged_output and name == "y")) else None for name, t in roles.items()}
-    device = torch.cuda.current_device()
+    device = current_device()  # the graph's build device, which the plan executes on
     params = TemplateParams(variant=f.variant, io_dtype=torch_dtype_to_str(f.dtype), has_beta=f.has_beta)
     cfg = make_cfg(params, d, staged_rows=1 if f.phase == "fprop" else 2)
     round_type = DTYPE_TO_CUTLASS[torch_dtype_to_str(_DTYPE_FROM_CUDNN[f.scale_add_dtype])] if f.zero_centered_gamma else None

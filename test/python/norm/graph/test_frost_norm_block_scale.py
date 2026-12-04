@@ -705,36 +705,52 @@ def test_frost_norm_block_scale_forward_declines(cudnn_handle, monkeypatch, case
     assert expected in engine._decline_reason(g, None)
 
 
-@pytest.mark.parametrize("invalid", ["dtype", "rank", "stride", "alignment", "device"])
+@pytest.mark.parametrize("storage", ["uint8", "float32", "matrix"])
+def test_norm_workspace_binds_any_cuda_tensor_as_bytes(storage):
+    """The graph API's workspace is untyped: its capacity is bytes, whatever the element type or rank."""
+    from cudnn.norm.utils import Workspace
+
+    buf = torch.empty(64, dtype=torch.uint8, device="cuda")
+    buf = {"uint8": buf, "float32": buf.view(torch.float32), "matrix": buf.view(torch.int16).reshape(4, 8)}[storage]
+    ws = Workspace(buf, device=buf.device.index)
+    assert ws.take(16, torch.float32).data_ptr() == buf.data_ptr()
+    assert ws.take(1, torch.uint8) is None
+
+
+@pytest.mark.parametrize("invalid", ["stride", "alignment", "plan_device", "current_device"])
 def test_norm_workspace_rejects_invalid_cuda_storage(monkeypatch, invalid):
     from cudnn.norm.utils import Workspace
 
     buf = torch.empty(64, dtype=torch.uint8, device="cuda")
-    assert Workspace(buf).take(4, torch.float32).data_ptr() == buf.data_ptr()
-    if invalid == "dtype":
-        buf = buf.view(torch.float32)
-    elif invalid == "rank":
-        buf = buf.reshape(8, 8)
-    elif invalid == "stride":
+    device = None
+    if invalid == "stride":
         buf = buf[::2]
     elif invalid == "alignment":
         buf = buf[1:]
+    elif invalid == "plan_device":
+        device = buf.device.index + 1  # the plan was built for another GPU
     else:
         monkeypatch.setattr(torch.cuda, "current_device", lambda: buf.device.index + 1)
-    with pytest.raises(ValueError, match="workspace must"):
-        Workspace(buf)
+    with pytest.raises(ValueError, match="workspace (must|is on)"):
+        Workspace(buf, device=device)
 
 
-@pytest.mark.parametrize("format", ["e4m3", "e5m2", "nvfp4"])
+@pytest.mark.parametrize("format", ["e4m3", "e5m2", "nvfp4", "nvfp4_x2"])
 def test_norm_block_scale_default_fp32_intermediate(cudnn_handle, format):
-    """The shared graph contract retains FP32 between norm and quantization."""
+    """The shared graph contract retains FP32 between norm and quantization.
+
+    ``nvfp4_x2`` binds the packed payload as torch's ``float4_e2m1fn_x2``, which
+    every backend and FROST plan must accept alike."""
+    if format == "nvfp4_x2" and not hasattr(torch, "float4_e2m1fn_x2"):
+        pytest.skip("PyTorch lacks native float4_e2m1fn_x2")
     torch.manual_seed(83)
+    fp4 = format.startswith("nvfp4")
     shape = (2, 32, 96, 1)
     x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
     gamma = torch.zeros((1, 1, 96, 1), device="cuda")
     beta = torch.ones_like(gamma)
-    block_size = 16 if format == "nvfp4" else 32
-    maximum, midpoint = {"e4m3": (448.0, 1.0625), "e5m2": (57344.0, 1.125), "nvfp4": (6.0, 1.25)}[format]
+    block_size = 16 if fp4 else 32
+    maximum, midpoint = {"e4m3": (448.0, 1.0625), "e5m2": (57344.0, 1.125), "nvfp4": (6.0, 1.25)}["nvfp4" if fp4 else format]
     beta[..., ::block_size, 0] = maximum
     beta[..., 1::block_size, 0] = midpoint + 0.001
     g = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT, handle=cudnn_handle)
@@ -745,7 +761,6 @@ def test_norm_block_scale_default_fp32_intermediate(cudnn_handle, format):
         vp[tensor] = value
         return tensor
 
-    fp4 = format == "nvfp4"
     y, mean, rstd = g.layernorm(
         input=inp(x),
         scale=inp(gamma),
@@ -771,7 +786,7 @@ def test_norm_block_scale_default_fp32_intermediate(cudnn_handle, format):
         q.set_output(True).set_dim(shape).set_stride(x.stride()).set_data_type(cudnn.data_type.FP4_E2M1 if fp4 else dtype)
         sf_dtype = torch.float8_e4m3fn if fp4 else torch.float8_e8m0fnu
         s.set_output(True).set_dim(dims).set_stride(scale.stride()).set_data_type(sf_dtype)
-        vp[q] = payload if fp4 else payload.view(dtype)
+        vp[q] = payload.view(torch.float4_e2m1fn_x2) if format == "nvfp4_x2" else payload if fp4 else payload.view(dtype)
         vp[s] = scale.view(sf_dtype)
         outputs.append((payload, scale))
     g.validate()

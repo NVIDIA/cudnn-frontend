@@ -39,8 +39,20 @@ def _fake_devices(monkeypatch, current):
     from cudnn.frost import device
 
     table = {
-        0: SimpleNamespace(compute_capability=(10, 0), sm_count=148, shared_memory_per_block_optin=232448, shared_memory_per_multiprocessor=233472, oversized_shared_memory_per_block=0),
-        1: SimpleNamespace(compute_capability=(10, 7), sm_count=108, shared_memory_per_block_optin=101376, shared_memory_per_multiprocessor=335872, oversized_shared_memory_per_block=334848),
+        0: SimpleNamespace(
+            compute_capability=(10, 0),
+            sm_count=148,
+            shared_memory_per_block_optin=232448,
+            shared_memory_per_multiprocessor=233472,
+            oversized_shared_memory_per_block=0,
+        ),
+        1: SimpleNamespace(
+            compute_capability=(10, 7),
+            sm_count=108,
+            shared_memory_per_block_optin=101376,
+            shared_memory_per_multiprocessor=335872,
+            oversized_shared_memory_per_block=334848,
+        ),
     }
     monkeypatch.setattr(cudnn._device, "device_info", table.__getitem__)
     monkeypatch.setattr(device, "device_info", table.__getitem__)
@@ -157,7 +169,7 @@ def test_norm_workspace_rejects_non_cuda_storage(storage):
     from cudnn.norm.utils import Workspace
 
     buf = object() if storage == "object" else torch.empty(32, dtype=torch.uint8 if storage == "cpu_bytes" else torch.float32)
-    with pytest.raises(ValueError, match="CUDA uint8 torch.Tensor"):
+    with pytest.raises(ValueError, match="CUDA torch.Tensor"):
         Workspace(buf)
     assert Workspace().take(16, torch.float32) is None
 

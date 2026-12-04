@@ -293,8 +293,10 @@ shines for tiled/tensor-core loads, less so for flat reduction rows.
 Norm block scaling uses torch tensors for graph operands and workspace. MXFP8
 payloads and scales accept their declared float8 dtype or uint8 storage with the
 same logical shape and element strides. Byte outputs may start at any byte offset;
-the norm intermediate uses the aligned CUDA uint8 workspace reported by the plan.
-Singleton strides do not affect addressing. NVFP4 payload storage is packed uint8.
+the norm intermediate is staged in the plan's workspace, which may be any contiguous,
+16-byte-aligned CUDA tensor on the plan's device holding `get_workspace_size()` bytes.
+Singleton strides do not affect addressing. NVFP4 payload storage is packed uint8 or
+`torch.float4_e2m1fn_x2`.
 
 Block-scale plans follow preferred backend candidates until comparative performance
 is qualified; fallback backend candidates may follow FROST.
