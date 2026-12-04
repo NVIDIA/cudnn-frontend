@@ -238,9 +238,9 @@ preserves the existing contract below.
 
 This option requires Torch tensors, dSwiGLU, BF16 saved C, and N divisible
 by 128. It supports BF16 inputs with BF16 outputs on SM100, SM103 and SM107;
-NVFP4 E2M1 inputs with E4M3 block-16 scales and BF16 outputs on SM100 and
-SM103; and MXFP8 E4M3 inputs with E8M0 block-32 scales and E4M3 row/column
-outputs on SM100 and SM103. Both packed and
+NVFP4 E2M1 inputs with E4M3 block-16 scales and BF16 outputs on SM100, SM103
+and SM107; and MXFP8 E4M3 inputs with E8M0 block-32 scales and E4M3 row/column
+outputs on SM100, SM103 and SM107. Both packed and
 discrete FC2 weights are supported, subject to the existing weight-major
 restrictions, as is global/per-expert MXFP8 column-scale storage.
 `supports_gate_then_up_precisions` advertises the supported precision names
@@ -248,6 +248,13 @@ restrictions, as is global/per-expert MXFP8 column-scale storage.
 support from this option. The existing 256-row token-padding
 requirement remains. `supports_glu_layouts` advertises branch-order support;
 `supports_canonical_layouts` describes only tensor ranks and strides.
+On SM107, NVFP4 also accepts UE5M3 block-16 input scales with
+`sf_fp8_dtype_override="e5m3"`, advertised by
+`supports_gate_then_up_sf_fp8_dtype_overrides=("e5m3",)`. Scale tensors must
+contain UE5M3 bytes in E4M3 carrier storage, not E4M3-encoded values.
+Block-scaled canonical dGLU requires tile N=256 without M512/B-reuse.
+SM107 also supports `deterministic=True` for block-scaled dprob without dbias,
+including `glu_layout="gate_then_up"`; deterministic dbias remains unsupported.
 
 The existing epilogue reads C and stores gradient payloads through nested
 TMA views, then maps scale and bias stores to their canonical addresses.
