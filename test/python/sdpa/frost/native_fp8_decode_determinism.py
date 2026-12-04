@@ -39,7 +39,7 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
     if arch == "sm107" and d == 128 and cga != 2:
         pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
 
-    if arch == "sm100" and torch.cuda.get_device_capability() != (10, 0) and max(d, dv) > 64:
+    if arch == "sm100" and body == "swap_ab" and torch.cuda.get_device_capability() != (10, 0) and max(d, dv) > 64:
         pytest.skip("paged swap-AB above D64 is SM100-only")
 
     rng = torch.Generator().manual_seed(83519)
