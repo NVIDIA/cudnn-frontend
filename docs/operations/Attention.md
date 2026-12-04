@@ -499,6 +499,20 @@ $S_{kv}$ -- neither form stages anything in shared memory; the same tiles take t
 to the sequence lengths listed in the support matrix, and the heuristics then pick the narrowest cluster width whose block
 holds the sequence); binding it on any other configuration makes the graph unsupported rather than silently unmasked.
 
+#### Per-row key mask (`key_mask`, batch-invariant class only)
+
+`key_mask` is an optional int32 input of shape $(B, 1, S_q, W)$, one row of keep bits per query token shared by every head,
+contiguous along $W$: row $(b, s)$ sees key $k$ iff bit $k \bmod 32$ of word $\lfloor k / 32 \rfloor$ is set. The bits are
+ANDed with the padding mask, the diagonal band and causal masking, so a bit past `seq_len_kv` or past the causal edge is
+ignored. $W$ covers the KV walk in whole 128-key tiles: $W \ge 4 \lceil S_{kv} / 128 \rceil$, where paged K/V count the
+block table's capacity (`max_pages * page_size`). One mask expresses a speculative-decoding tree, an explicit key set or a set
+of key ranges. A query with no visible key follows the empty-row convention (`O = 0`, `stats = −inf`, or the sink logit).
+
+The mask never narrows the KV walk: a row walks the tiles its causal and padding bounds give it, so a mask equal to the
+causal pattern stores the causal graph's bits. The cuDNN backend has no field for `key_mask`; the SM100 / SM103
+batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572 and 20573) serves it over dense or padded queries, and
+any other graph that binds it is unsupported rather than silently unmasked.
+
 #### Score side outputs (`score_max`, `score_sum_exp`)
 
 The two optional ports expose the operands the softmax statistics are built from, per query row and in natural units:

@@ -1814,7 +1814,6 @@ def _host_key_mask(
     )
 
 
-
 EXPLICIT_ABI = True  # pointer/int host entry; the adapter builds the argument list itself
 LSE_KINDS = ("dense",)  # the decode tile never serves THD
 # The in-launch reduction of this body is the plan's CLUSTER_K_REDUCE knob: an adapter never turns it on by itself.
