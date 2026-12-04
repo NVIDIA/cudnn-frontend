@@ -482,6 +482,19 @@ BLOCKSCALED_KERNELS = {
 }
 
 
+def role_barrier_pairs(operands):
+    """Every distinct (barrier id, participating threads) pair of the ``barrier.sync id, threads`` operand strings."""
+    return {tuple(int(value) for value in operand.split(",")) for operand in operands}
+
+
+def test_role_barrier_pairs_keep_every_count():
+    """Two participant counts on one barrier id are both kept, so they cannot pass for the expected pair."""
+    expected = set(ROLE_BARRIERS["glu"].items())
+    assert role_barrier_pairs(["2,128", "3,160", "4,32"]) == expected
+    assert role_barrier_pairs(["2,128", "3,128", "3,160", "4,32"]) != expected
+    assert role_barrier_pairs(["2,128", "3,160", "4,32", "4,64"]) != expected
+
+
 @pytest.mark.parametrize(
     "operation, glu_layout, arch",
     [
@@ -538,7 +551,6 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, arch, tmp
     found = json.loads(proc.stdout.strip().splitlines()[-1])
     cta_threads = found["cta_threads"]
     assert all(operands.split(",")[1:] in ([], [str(cta_threads)]) for operands in found["aligned"]), found
-    unaligned = {int(barrier_id): int(threads) for barrier_id, threads in (operands.split(",") for operands in found["unaligned"])}
-    assert unaligned == ROLE_BARRIERS[kind], found
+    assert role_barrier_pairs(found["unaligned"]) == set(ROLE_BARRIERS[kind].items()), found
     if arch is not None:
         assert found["kernel"] == BLOCKSCALED_KERNELS[kind][arch == "sm_107a"], found
