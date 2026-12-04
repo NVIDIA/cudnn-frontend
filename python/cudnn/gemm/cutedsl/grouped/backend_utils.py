@@ -11,7 +11,7 @@ from typing import Iterator, Optional, Sequence, Tuple
 from cuda.bindings import driver as cuda
 
 from cudnn.api_base import ceil_div
-from cudnn.tensor_adapter import get_device, get_shape, get_strides, is_torch_tensor
+from cudnn.tensor_adapter import default_stream, get_device, get_shape, get_strides, is_torch_tensor
 
 
 class GroupedGemmBackend(str, Enum):
@@ -26,6 +26,8 @@ class GroupedGemmBackend(str, Enum):
 # on by default; never memoized.
 DEBUG_VALIDATE_DEVICE_VALUES_ENV = "CUDNN_FE_GROUPED_GEMM_VALIDATE_DEVICE_VALUES"
 DEBUG_VALIDATE_DEVICE_VALUES = os.getenv(DEBUG_VALIDATE_DEVICE_VALUES_ENV, "0") == "1"
+# Read by the wrappers on every call, so part of every C++ launcher key (cudnn.cpp_launcher.cpp_launched(env=...)).
+LAUNCHER_ENV = ("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL")
 
 
 def _check_not_capturing(stream, what: str) -> None:
@@ -120,6 +122,12 @@ def debug_validate_pointer_values(ptrs, name: str, *, stream) -> None:
         raise ValueError(f"{name} entries must be non-null and 16-byte aligned")
 
 
+def kernel_stream(stream):
+    """``stream`` for a kernel launch: an int handle as a ``CUstream``. The C++ launcher binds a ``CUstream`` kernel argument
+    to each call's stream but records a plain int as a constant (it cannot tell a stream handle from an int argument)."""
+    return cuda.CUstream(stream) if isinstance(stream, int) else stream
+
+
 @contextmanager
 def _torch_stream_context(current_stream: Optional[cuda.CUstream], device: torch.device) -> Iterator[None]:
     """Run PyTorch work on the CUDA stream used for the kernel launch.
@@ -179,6 +187,20 @@ def _jax_wrapper_workspace(nbytes: int, device, current_stream: cuda.CUstream):
         # Free is enqueued even when validation/launch raises; no host wait or GC
         # finalizer, and no mutable "latest workspace" on the cached plan.
         _ck(*cuda.cuMemFreeAsync(ptr, current_stream))
+
+
+def execute_with_wrapper_workspace(op, framework: str, **kwargs) -> None:
+    """``op.execute(**kwargs)`` with the plan's kernel scratch allocated per call on the launch stream.
+
+    The cached plan's own workspace would be shared by overlapping same-signature calls; the
+    BF16 implementations take this buffer as their private ``_workspace``. Plans without
+    ``_scratch_nbytes`` (or with 0) allocate nothing and get ``_workspace=None``.
+    """
+    nbytes = getattr(op._implementation, "_scratch_nbytes", 0)
+    current_stream = kwargs.get("current_stream")
+    launch_stream = current_stream if current_stream is not None or framework == "torch" else default_stream(framework)
+    with wrapper_workspace(framework, nbytes, kwargs["a_tensor"].device, launch_stream) as workspace:
+        op.execute(_workspace=workspace, **kwargs)
 
 
 def wrapper_operand_meta(tensor):
@@ -261,3 +283,33 @@ def rubin_single_group_offsets_kwarg(is_rubin_kernel, use_single_group_runtime_o
     single constructor-argument policy.
     """
     return {"use_single_group_runtime_offsets": use_single_group_runtime_offsets}
+
+
+STREAMING_OPTION_NAMES = (
+    "streaming_signal_capacity",
+    "streaming_output_notify",
+    "device_layout",
+    "use_pdl",
+    "launch_pdl_dependents_at_entry",
+    "compact_sfa_sf_warp",
+)
+
+
+def streaming_kernel_options(**options) -> dict:
+    """The streaming options that are set, as kernel keyword arguments: unset ones (None, False) are not passed, so
+    with the defaults the kernel and its generated code are those of a call without the options."""
+    unknown = set(options) - set(STREAMING_OPTION_NAMES)
+    assert not unknown, f"unknown streaming options {sorted(unknown)}"
+    return {name: value for name, value in options.items() if value is not None and value is not False}
+
+
+def streaming_needs_static_shapes(options: dict) -> bool:
+    """The options that check N or K at build time (the signal capacity's tile count, the N_CHUNK capacity, the compact
+    SFA row loads) compile without dynamic M/N/K/L shapes."""
+    return any(options.get(name) for name in ("streaming_signal_capacity", "streaming_output_notify", "compact_sfa_sf_warp"))
+
+
+def reject_streaming_options(options: dict, where: str) -> None:
+    """``NotImplementedError`` when any streaming option is set on a path that does not take them (``where``)."""
+    if options:
+        raise NotImplementedError(f"{', '.join(sorted(options))}: the streaming options are not supported {where}")

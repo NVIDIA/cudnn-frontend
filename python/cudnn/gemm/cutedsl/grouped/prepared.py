@@ -162,6 +162,11 @@ def prepare_grouped_gemm(kind, *, reuse_row_outputs=False, **kwargs):
     bound = inspect.signature(wrapper).bind(**kwargs)
     bound.apply_defaults()
     values = bound.arguments
+    from .backend_utils import STREAMING_OPTION_NAMES, reject_streaming_options, streaming_kernel_options
+
+    reject_streaming_options(streaming_kernel_options(**{name: values[name] for name in STREAMING_OPTION_NAMES if name in values}), "by prepared calls")
+    if values.get("streaming_signal_workspace") is not None:
+        raise ValueError("streaming_signal_workspace is not supported by prepared calls")
     a, b, sfa, sfb = (values[name] for name in ("a_tensor", "b_tensor", "sfa_tensor", "sfb_tensor"))
     if b is None or values["b_ptrs"] is not None or values["b_major"] != "k" or a.ndim != 2 or b.ndim != 3:
         raise ValueError("Prepared calls require canonical dense A/B")

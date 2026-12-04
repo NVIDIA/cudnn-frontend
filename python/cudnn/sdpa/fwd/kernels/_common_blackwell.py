@@ -877,6 +877,10 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         rest = (linear % per_split) * cga + (raw % cga)
         return rest, split
 
+    # The batch-invariant class splits by ABSOLUTE chunk (Cfg.BI_CHUNK_TILES tiles): split j walks tiles
+    # [CT*j, CT*j + CT) of the masked range, so a chunk's state never depends on the range the mask left.
+    BI_CHUNK_TILES = int(getattr(CFG, "BI_CHUNK_TILES", 0))
+
     @cute.jit
     def _split_chunk(left, right, split_idx):
         """Cut ``[left, right)`` into SPLIT_KV near-equal chunks.
@@ -888,6 +892,10 @@ def make_split_helpers(CFG, *, bounds_for_tile, dispatch_decode_initial, dispatc
         writes O := 0 / LSE := -inf, exactly the identity of the combine's
         log-sum-exp, so no special case is needed downstream.
         """
+        if cutlass.const_expr(BI_CHUNK_TILES > 0):
+            lo = cute.math.max(left, split_idx * cutlass.Int32(BI_CHUNK_TILES))
+            hi = cute.math.min(right, (split_idx + cutlass.Int32(1)) * cutlass.Int32(BI_CHUNK_TILES))
+            return lo, cute.math.max(lo, hi)
         n_tiles = right - left
         per = n_tiles // cutlass.Int32(SPLIT_KV)
         rem = n_tiles % cutlass.Int32(SPLIT_KV)
@@ -1076,7 +1084,7 @@ def make_sdpa_helpers(
     # f16).  A Cfg without PACK_G packs the whole group.
     _pack_g = int(getattr(CFG, "PACK_G", 0)) or int(getattr(CFG, "QH_PER_KH", 1))
     _packed_heads_per_kv = max(1, int(getattr(CFG, "QH_PER_KH", 1)) // _pack_g) if CFG.PACK_GQA else 1
-    thd_token_tile_m = cga_tile_m // (_pack_g if CFG.PACK_GQA else 1)
+    thd_token_tile_m = q_tiles_live * (CFG.TILE_M // _pack_g) * _q_supers_per_cluster if CFG.PACK_GQA else cga_tile_m
 
     @cute.jit
     def _lpt_linear(block_id):
@@ -1185,10 +1193,10 @@ def make_sdpa_helpers(
 
     @cute.jit
     def _bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, qh_per_kh: int = 1):
-        # Token capacity of one CGA super-tile: TILES_Q * TILE_M rows hold
-        # rows / p tokens when packing (CFG.PACK_GQA; ``qh_per_kh`` is the
+        # Token capacity of one CGA super-tile: each of the TILES_Q tiles holds
+        # TILE_M // p tokens when packing (CFG.PACK_GQA; ``qh_per_kh`` is the
         # caller's packed group p = HEADS_PER_TILE), else one token per row.
-        tokens_per_super = (q_tiles_live * CFG.TILE_M) // qh_per_kh if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
+        tokens_per_super = q_tiles_live * (CFG.TILE_M // qh_per_kh) if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
         cga_base_super = q_super_idx - cta_in_pair
         q_row_coord = cga_base_super * cutlass.Int32(tokens_per_super)
         return compute_kv_loop_bounds(
@@ -1198,7 +1206,7 @@ def make_sdpa_helpers(
             CFG.WINDOW_LEFT,
             CFG.MASK_FLAGS,
             CFG.TILE_N,
-            cga_tile_m // qh_per_kh if CFG.PACK_GQA else cga_tile_m,
+            q_tiles_live * (CFG.TILE_M // qh_per_kh) * _q_supers_per_cluster if CFG.PACK_GQA else cga_tile_m,
             bottom_right=bool(CFG.BOTTOM_RIGHT),
             window_right=int(CFG.WINDOW_RIGHT),
         )
@@ -1228,7 +1236,7 @@ def make_sdpa_helpers(
         """
         b = _bounds_for_tile(q_super_idx, seqlen_q, seqlen_kv, cta_in_pair, qh_per_kh)
         if cutlass.const_expr(int(getattr(CFG, "SEQ_Q_LENS_PRESENT", 0)) == 1):
-            tokens_per_super = (q_tiles_live * CFG.TILE_M) // qh_per_kh if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
+            tokens_per_super = q_tiles_live * (CFG.TILE_M // qh_per_kh) if CFG.PACK_GQA else q_tiles_live * CFG.TILE_M
             cga_base_super = q_super_idx - cta_in_pair
             q_row_coord = cga_base_super * cutlass.Int32(tokens_per_super)
             arr = cute.make_tensor(cute.make_ptr(cutlass.Int32, seq_q_lens_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(1 << 24))
@@ -1741,6 +1749,7 @@ def sdpa_operand_tensors(
     n_pages=0,
     o_pack=1,
     table_v_strides=None,
+    stats_planes=1,
 ) -> SdpaOperandTensors:
     """Pointer + stride prologue shared by every SM100 / SM107 prefill host (called while the
     host traces, so the branches below are static).
@@ -1749,7 +1758,8 @@ def sdpa_operand_tensors(
     max_pages*page_size. Strides are the caller's (batch, seq, head) element strides; paged K/V are
     (n_pages, page_size, KH, D) pools with (page, row, head) strides. ``lse_kind``: "dense"
     (B*split_kv, QH, SQ) in ``lse_strides``; "token" (SQ, QH) packed; "head" (1, QH, lse_ext);
-    "padded" (B, QH, lse_ext, 1) in ``lse_strides``. ``lse_ptr`` None compiles the store out."""
+    "padded" (B, QH, lse_ext, 1) in ``lse_strides``. ``lse_ptr`` None compiles the store out. ``stats_planes`` multiplies
+    the dense planes (2: a batch-invariant split's (m, l) slabs)."""
     B, QH, KH, SQ, SKV, _ = problem_size
     q = _bshd(q_ptr, B, SQ, QH, d_qk, q_strides, thd)
     packed_split = thd and split_kv > 1
@@ -1771,7 +1781,7 @@ def sdpa_operand_tensors(
         lse = cute.make_tensor(lse_ptr, cute.make_layout((B, QH, lse_ext, 1), stride=(l0, l1, l2, 1)))
     else:
         l0, l1, l2 = lse_strides
-        lse = cute.make_tensor(lse_ptr, cute.make_layout((split_kv if packed_split else B * split_kv, QH, SQ), stride=(l0, l1, l2)))
+        lse = cute.make_tensor(lse_ptr, cute.make_layout(((split_kv if packed_split else B * split_kv) * stats_planes, QH, SQ), stride=(l0, l1, l2)))
     sinks = _vec(sinks_ptr, QH)
     if thd:
         # [seq_kv(B) | cu_q(B+1) | cu_k(B+1) | remap(B) | live | ctr | unit prefix(B+1)] and (B + 3) O/K/V descriptor slots
@@ -1841,3 +1851,41 @@ def sdpa_score_tensor(score_ptr, problem_size, score_strides):
     B, QH, _, SQ, _, _ = problem_size
     s0, s1, s2 = score_strides
     return cute.make_tensor(score_ptr, cute.make_layout((B, QH, SQ), stride=(s0, s1, s2)))
+
+
+@cute.jit
+def runtime_scale_negate_bit(scale_log2):
+    """tcgen05 a_negate (bit 13) for a negative runtime scale: BMM1 negates S and the kernel runs at |scale|, as a plan
+    compiled with negate_scores does. XORed into the BMM1 instruction descriptor, so a positive scale leaves it as compiled."""
+    bit = cutlass.Int32(0)
+    if scale_log2 < cutlass.Float32(0.0):
+        bit = cutlass.Int32(1 << 13)
+    return bit
+
+
+@cute.jit
+def runtime_scale_magnitude(value):
+    """|value| for a signed runtime scale argument (see runtime_scale_negate_bit)."""
+    out = value
+    if value < cutlass.Float32(0.0):
+        out = -value
+    return out
+
+
+@cute.jit
+def runtime_scale_log2_magnitude(scale_log2):
+    """|scale_log2| for a signed runtime scale. A zero scale runs at log2(e) (natural scale 1) over the zero Q tile that
+    runtime_scale_q_col loads: S = 0 exactly, so this is attention at scale 0 with masks, bias and sinks unchanged (#1435)."""
+    out = runtime_scale_magnitude(scale_log2)
+    if scale_log2 == cutlass.Float32(0.0):
+        out = cutlass.Float32(1.4426950408889634)
+    return out
+
+
+@cute.jit
+def runtime_scale_q_col(scale_log2):
+    """The d coordinate of the Q tile loads: 0, or past any head dim for a zero runtime scale so that TMA zero-fills Q."""
+    col = cutlass.Int32(0)
+    if scale_log2 == cutlass.Float32(0.0):
+        col = cutlass.Int32(1 << 20)
+    return col

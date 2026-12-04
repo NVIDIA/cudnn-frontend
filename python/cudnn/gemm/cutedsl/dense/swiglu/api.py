@@ -29,6 +29,19 @@ from cudnn.tensor_adapter import (
 import os
 
 
+def check_act_func(act_func: str) -> None:
+    if act_func == "situglu":
+        raise NotImplementedError("dense GEMM GLU does not support act_func='situglu'; it is implemented for the block-scaled grouped GEMM GLU only")
+    if act_func not in ("swiglu", "geglu"):
+        raise ValueError(f"act_func must be 'swiglu' or 'geglu', got {act_func}")
+
+
+def resolve_linear_offset(act_func: str, linear_offset: Optional[float]) -> float:
+    if linear_offset is None:
+        return 1.0 if act_func == "geglu" else 0.0
+    return linear_offset
+
+
 class GemmSwigluSm100(APIBase):
     """Persistent GEMM + SwiGLU for SM100.
 
@@ -57,6 +70,7 @@ class GemmSwigluSm100(APIBase):
         sf_vec_size: int = 16,
         vector_f32: bool = False,
         ab12_stages: int = 4,
+        act_func: str = "swiglu",
     ):
         super().__init__()
 
@@ -84,6 +98,7 @@ class GemmSwigluSm100(APIBase):
         self.sf_vec_size = sf_vec_size
         self.vector_f32 = vector_f32
         self.ab12_stages = ab12_stages
+        self.act_func = act_func
         self.num_cluster_overlap_margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
         self._logger.debug(f"setting num_cluster_overlap_margin: {self.num_cluster_overlap_margin}")
 
@@ -103,6 +118,7 @@ class GemmSwigluSm100(APIBase):
 
     def check_support(self) -> bool:
         self._logger.debug("Entering check_support")
+        check_act_func(self.act_func)
 
         self._logger.debug("Checking tensor shapes, strides, and dtypes")
         m, k, l = self.a_desc.shape
@@ -294,6 +310,11 @@ class GemmSwigluSm100(APIBase):
             extra_error_msg="A and B must have the same dtype",
         )
 
+        self._not_implemented_error_if(
+            self.act_func == "geglu" and self.acc_dtype is not cutlass.Float32,
+            f"act_func='geglu' requires float32 acc_dtype, got {self.acc_dtype}",
+        )
+
         self._logger.debug("Checking MMA tile shape and cluster shape")
 
         self._value_error_if(
@@ -394,6 +415,7 @@ class GemmSwigluSm100(APIBase):
                 use_2cta_instrs=(self.mma_tiler_mn[0] == 256),
                 mma_tiler_mn=self.mma_tiler_mn,
                 cluster_shape_mn=self.cluster_shape_mn,
+                act_func=self.act_func,
             )
         elif self._kernel is Sm100BlockScaledPersistentDenseGemmKernel:
             gemm_swiglu = self._kernel(
@@ -402,6 +424,7 @@ class GemmSwigluSm100(APIBase):
                 cluster_shape_mn=self.cluster_shape_mn,
                 vector_f32=self.vector_f32,
                 ab12_stages=self.ab12_stages,
+                act_func=self.act_func,
             )
         else:
             raise NotImplementedError(f"Unreachable: invalid kernel type {self._kernel}")
@@ -425,6 +448,10 @@ class GemmSwigluSm100(APIBase):
                 ab12=self._make_fake_cute_tensor_from_desc(self.ab12_desc),
                 c=self._make_fake_cute_tensor_from_desc(self.c_desc),
                 alpha=self.alpha,
+                linear_offset=0.0,
+                geglu_alpha=1.702,
+                glu_clamp_max=7.0,
+                glu_clamp_min=-7.0,
                 max_active_clusters=max_active_clusters,
                 stream=fake_stream,
                 options="--enable-tvm-ffi",
@@ -442,6 +469,10 @@ class GemmSwigluSm100(APIBase):
             sfc_tensor=self._make_fake_cute_tensor_from_desc(self.sfc_desc, assumed_align=16),
             norm_const_tensor=self._make_fake_cute_tensor_from_desc(self.norm_const_desc, assumed_align=16),
             alpha=self.alpha,
+            linear_offset=0.0,
+            geglu_alpha=1.702,
+            glu_clamp_max=7.0,
+            glu_clamp_min=-7.0,
             max_active_clusters=max_active_clusters,
             stream=fake_stream,
             options="--enable-tvm-ffi",
@@ -464,6 +495,10 @@ class GemmSwigluSm100(APIBase):
                 ab12_tensor: Any,
                 c_tensor: Any,
                 alpha: float,
+                linear_offset: float,
+                geglu_alpha: float,
+                glu_clamp_max: float,
+                glu_clamp_min: float,
                 stream: cuda.CUstream,
             ) -> None:
                 _compiled_kernel(
@@ -473,6 +508,10 @@ class GemmSwigluSm100(APIBase):
                     c_tensor,
                     alpha,
                     stream,
+                    linear_offset,
+                    geglu_alpha,
+                    glu_clamp_max,
+                    glu_clamp_min,
                 )
 
             self._compiled_kernel = tensor_api
@@ -489,6 +528,10 @@ class GemmSwigluSm100(APIBase):
                 sfc_tensor: Optional[Any],
                 norm_const_tensor: Optional[Any],
                 alpha: float,
+                linear_offset: float,
+                geglu_alpha: float,
+                glu_clamp_max: float,
+                glu_clamp_min: float,
                 stream: cuda.CUstream,
             ) -> None:
                 amax_tensor = self._unpad_tensor_to_ndim(amax_tensor, 1, "amax")
@@ -505,6 +548,10 @@ class GemmSwigluSm100(APIBase):
                     norm_const_tensor,
                     alpha,
                     stream,
+                    linear_offset,
+                    geglu_alpha,
+                    glu_clamp_max,
+                    glu_clamp_min,
                 )
 
             self._compiled_kernel = tensor_api
@@ -524,8 +571,13 @@ class GemmSwigluSm100(APIBase):
         norm_const_tensor: Optional[Any] = None,
         alpha: float = 1.0,
         current_stream: Optional[cuda.CUstream] = None,
+        linear_offset: Optional[float] = None,
+        geglu_alpha: float = 1.702,
+        glu_clamp_max: float = 7.0,
+        glu_clamp_min: float = -7.0,
     ) -> None:
         self._logger.debug("Entering execute")
+        linear_offset = resolve_linear_offset(self.act_func, linear_offset)
         if current_stream is None:
             # torch inputs stay ordered with the caller's current torch stream;
             # other frameworks (e.g. JAX) default to the CUDA legacy default stream.
@@ -544,6 +596,10 @@ class GemmSwigluSm100(APIBase):
                 ab12_tensor=ab12_tensor,
                 c_tensor=c_tensor,
                 alpha=alpha,
+                linear_offset=linear_offset,
+                geglu_alpha=geglu_alpha,
+                glu_clamp_max=glu_clamp_max,
+                glu_clamp_min=glu_clamp_min,
                 stream=current_stream,
             )
         elif self._kernel is Sm100BlockScaledPersistentDenseGemmKernel:
@@ -558,6 +614,10 @@ class GemmSwigluSm100(APIBase):
                 sfc_tensor=sfc_tensor,
                 norm_const_tensor=norm_const_tensor,
                 alpha=alpha,
+                linear_offset=linear_offset,
+                geglu_alpha=geglu_alpha,
+                glu_clamp_max=glu_clamp_max,
+                glu_clamp_min=glu_clamp_min,
                 stream=current_stream,
             )
         else:
@@ -572,7 +632,7 @@ _logger = logging.getLogger(__name__)
 _cache_of_GemmSwigluSm100Objects = {}
 
 
-def gemm_swiglu_wrapper_sm100(
+def gemm_glu_forward(
     a_tensor: Any,
     b_tensor: Any,
     alpha: float = 1.0,
@@ -590,8 +650,38 @@ def gemm_swiglu_wrapper_sm100(
     vector_f32: bool = False,
     ab12_stages: int = 4,
     stream: Optional[cuda.CUstream] = None,
+    act_func: str = "swiglu",
+    linear_offset: Optional[float] = None,
+    geglu_alpha: float = 1.702,
+    glu_clamp_max: float = 7.0,
+    glu_clamp_min: float = -7.0,
 ) -> TupleDict:
+    """Dense GEMM fused with a GLU activation on SM100+.
 
+    Computes ``AB12 = alpha * A @ B^T`` and ``C = act(up, gate)``, where ``up`` and
+    ``gate`` are the alternating 32-column blocks of AB12. A is (M, K, L), B is
+    (N, K, L); torch tensors or JAX arrays. Passing ``sfa_tensor``/``sfb_tensor``
+    selects the block-scaled (MXFP8/NVFP4) kernel.
+
+    Args:
+        act_func: ``"swiglu"`` (``up * gate * sigmoid(gate)``) or ``"geglu"``.
+            ``"situglu"`` is not supported by the dense kernels.
+        linear_offset: GeGLU offset on the up branch. ``None`` picks ``1.0`` for
+            ``"geglu"`` and ``0.0`` for ``"swiglu"``. Ignored for ``"swiglu"``.
+        geglu_alpha: GeGLU pre-sigmoid scale. The activation is
+            ``(clamp(up, glu_clamp_min, glu_clamp_max) + linear_offset)
+            * gate_clamped * sigmoid(geglu_alpha * gate_clamped)`` with
+            ``gate_clamped = min(gate, glu_clamp_max)``. Ignored for ``"swiglu"``.
+        glu_clamp_max: GeGLU upper clamp on gate and up. Ignored for ``"swiglu"``.
+        glu_clamp_min: GeGLU lower clamp on up only. Ignored for ``"swiglu"``.
+
+    ``linear_offset``, ``geglu_alpha`` and the clamps are runtime parameters and
+    not part of the kernel cache key. AB12 always holds the unclamped GEMM output.
+
+    Returns:
+        TupleDict ``(ab12_tensor, c_tensor, sfc_tensor, amax_tensor)``.
+    """
+    check_act_func(act_func)
     _logger.debug("gemm_swiglu_wrapper_sm100: Creating empty output tensors ab12 and c")
     framework = detect_framework(a_tensor)
     ab12_dtype = _convert_to_cutlass_data_type(ab12_dtype)
@@ -702,6 +792,7 @@ def gemm_swiglu_wrapper_sm100(
         sf_vec_size,
         vector_f32,
         ab12_stages,
+        act_func,
     )
     if cache_key in _cache_of_GemmSwigluSm100Objects:
         _logger.debug("gemm_swiglu_wrapper_sm100: Using previously cached GemmSwigluSm100 object")
@@ -718,6 +809,10 @@ def gemm_swiglu_wrapper_sm100(
             norm_const_tensor=norm_const_tensor,
             alpha=alpha,
             current_stream=stream,
+            linear_offset=linear_offset,
+            geglu_alpha=geglu_alpha,
+            glu_clamp_max=glu_clamp_max,
+            glu_clamp_min=glu_clamp_min,
         )
     else:
         _logger.debug("gemm_swiglu_wrapper_sm100: No previously cached GemmSwigluSm100 object found, creating new GemmSwigluSm100 object")
@@ -738,6 +833,7 @@ def gemm_swiglu_wrapper_sm100(
             sf_vec_size=sf_vec_size,
             vector_f32=vector_f32,
             ab12_stages=ab12_stages,
+            act_func=act_func,
         )
         assert gemm_swiglu.check_support(), "Unsupported testcase"
         gemm_swiglu.compile()
@@ -753,6 +849,10 @@ def gemm_swiglu_wrapper_sm100(
             norm_const_tensor=norm_const_tensor,
             alpha=alpha,
             current_stream=stream,
+            linear_offset=linear_offset,
+            geglu_alpha=geglu_alpha,
+            glu_clamp_max=glu_clamp_max,
+            glu_clamp_min=glu_clamp_min,
         )
         _cache_of_GemmSwigluSm100Objects[cache_key] = gemm_swiglu
 
@@ -762,3 +862,6 @@ def gemm_swiglu_wrapper_sm100(
         sfc_tensor=sfc_tensor,
         amax_tensor=amax_tensor,
     )
+
+
+gemm_swiglu_wrapper_sm100 = gemm_glu_forward

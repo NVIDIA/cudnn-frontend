@@ -49,7 +49,8 @@ symbols_to_import = [
 for symbol_name in symbols_to_import:
     globals()[symbol_name] = getattr(_pybind_module, symbol_name)
 
-for _optional_symbol in [
+# Built only when the extension was compiled with them.
+_OPTIONAL_PYBIND_SYMBOLS = (
     "causal_conv1d_forward",
     "causal_conv1d_backward",
     "causal_conv1d_nwh_forward",
@@ -57,6 +58,8 @@ for _optional_symbol in [
     "b2b_causal_conv1d_forward",
     "b2b_causal_conv1d_backward",
     "gnn_agg_op",
+    "gnn_agg_hg_basis_post_forward",
+    "gnn_agg_hg_basis_post_backward",
     "gnn_agg_simple_forward",
     "gnn_agg_simple_backward",
     "gnn_activation_op",
@@ -64,12 +67,15 @@ for _optional_symbol in [
     "gnn_mha_gat_backward",
     "gnn_mha_gat_v2_forward",
     "gnn_mha_gat_v2_backward",
+    "gnn_mha_simple_forward",
+    "gnn_mha_simple_backward",
     "fft_causal_conv1d_forward",
     "fft_causal_conv1d_backward",
     "long_fft_causal_conv1d_get_buffer_sizes",
     "long_fft_causal_conv1d_forward",
     "long_fft_causal_conv1d_backward",
-]:
+)
+for _optional_symbol in _OPTIONAL_PYBIND_SYMBOLS:
     if hasattr(_pybind_module, _optional_symbol):
         globals()[_optional_symbol] = getattr(_pybind_module, _optional_symbol)
 
@@ -170,7 +176,7 @@ def destroy_handle(handle):
 
 from .datatypes import _library_type, _is_torch_tensor
 
-__version__ = "1.34.0"
+__version__ = "1.35.0"
 # Keep in sync with the JAX dependency minimum in pyproject.toml.
 CUTEDSL_MIN_JAX_VERSION = (0, 9, 1)
 CUTEDSL_MIN_JAX_VERSION_STR = ".".join(map(str, CUTEDSL_MIN_JAX_VERSION))
@@ -323,26 +329,7 @@ from typing import Any
 
 _EAGER_PUBLIC_NAMES = (
     *symbols_to_import,
-    *(
-        symbol
-        for symbol in (
-            "causal_conv1d_forward",
-            "causal_conv1d_backward",
-            "causal_conv1d_nwh_forward",
-            "causal_conv1d_nwh_backward",
-            "b2b_causal_conv1d_forward",
-            "b2b_causal_conv1d_backward",
-            "gnn_agg_op",
-            "gnn_agg_simple_forward",
-            "gnn_agg_simple_backward",
-            "gnn_activation_op",
-            "gnn_mha_gat_forward",
-            "gnn_mha_gat_backward",
-            "gnn_mha_gat_v2_forward",
-            "gnn_mha_gat_v2_backward",
-        )
-        if symbol in globals()
-    ),
+    *(symbol for symbol in _OPTIONAL_PYBIND_SYMBOLS if symbol in globals()),
     "create_handle",
     "destroy_handle",
     "get_stream",
@@ -391,9 +378,12 @@ _MOE_EP_OPTIONAL_IMPORTS = {
     "MoeEpNativeWeightLayout",
     "MoeEpNativeWeightStorageMode",
     "MoeEpTrainingBackwardOutputs",
+    "MoeEpTrainingDiscreteWgradOutputs",
     "MoeEpTrainingForwardOutputs",
     "MoeEpTrainingWgradOperands",
+    "MoeEpTrainingWgradOutputs",
     "MoeEpTuningConfig",
+    "MoeEpWgradLayout",
     "MoeFormat",
     "MoeTensor",
     "pack_backward_weights",
@@ -523,12 +513,18 @@ _LAZY_OPTIONAL_IMPORTS = {
         "MoeEpNativeWeightStorageMode",
     ),
     "MoeEpTrainingBackwardOutputs": (".moe_ep", "MoeEpTrainingBackwardOutputs"),
+    "MoeEpTrainingDiscreteWgradOutputs": (
+        ".moe_ep",
+        "MoeEpTrainingDiscreteWgradOutputs",
+    ),
     "MoeEpTrainingForwardOutputs": (".moe_ep", "MoeEpTrainingForwardOutputs"),
     "MoeEpTrainingWgradOperands": (
         ".moe_ep",
         "MoeEpTrainingWgradOperands",
     ),
+    "MoeEpTrainingWgradOutputs": (".moe_ep", "MoeEpTrainingWgradOutputs"),
     "MoeEpTuningConfig": (".moe_ep", "MoeEpTuningConfig"),
+    "MoeEpWgradLayout": (".moe_ep", "MoeEpWgradLayout"),
     "MoeFormat": (".moe_ep", "MoeFormat"),
     "MoeTensor": (".moe_ep", "MoeTensor"),
     "pack_backward_weights": (".moe_ep", "pack_backward_weights"),
@@ -663,6 +659,8 @@ _LAZY_OPTIONAL_IMPORTS = {
         ".gemm.cutedsl.grouped",
         "grouped_gemm_wrapper_sm100",
     ),
+    "GroupedGemmSm90": (".gemm.cutedsl.grouped", "GroupedGemmSm90"),
+    "grouped_gemm_wrapper_sm90": (".gemm.cutedsl.grouped", "grouped_gemm_wrapper_sm90"),
     "grouped_gemm_jax_sm100": (".gemm.cutedsl.grouped", "grouped_gemm_jax_sm100"),
     "grouped_gemm_glu_jax_sm100": (
         ".gemm.cutedsl.grouped",

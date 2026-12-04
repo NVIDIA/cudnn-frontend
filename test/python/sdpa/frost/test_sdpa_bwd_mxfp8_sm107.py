@@ -1338,15 +1338,15 @@ def test_reject_other_arch_lines(monkeypatch, cc):
     assert reason is not None and f"SM{_SM_RANGE[0]}-{_SM_RANGE[1]}" in reason, reason
 
 
-@pytest.mark.parametrize("dsl_version", ["4.7.0", "0.3.0+internal"])
+@pytest.mark.parametrize("dsl_version", ["4.8.0rc1", "0.3.0+internal"])
 def test_reject_missing_sm107a_dsl_target_before_compile(monkeypatch, dsl_version):
-    """AGENTS.md Rule 7 (review 2026-09-30): a cc 10.7 box on a DSL that does not know ``sm_107a`` (4.7.x is above FROST's floor
-    yet below Rubin's need) gets a TYPED decline at eligibility from every sm107 backward row -- never ``KeyError: 'sm_107a'``
+    """AGENTS.md Rule 7 (review 2026-09-30): a cc 10.7 box on a DSL that does not know ``sm_107a`` (a build at FROST's floor
+    can still lack it) gets a TYPED decline at eligibility from every sm107 backward row -- never ``KeyError: 'sm_107a'``
     out of ``Arch.from_string`` inside the template compile after the plan is ranked (fwd/engines.py has had this gate; the
     bwd copy lacked it).  The SM100 D256 MXFP8 engine, which owns this graph on a cc 10.0 device, is untouched."""
     from cudnn.frost import buffers
 
-    dist = "nvidia-cutlass-dsl" if dsl_version == "4.7.0" else "nvidia-cutlass-dsl-internal"
+    dist = "nvidia-cutlass-dsl" if dsl_version == "4.8.0rc1" else "nvidia-cutlass-dsl-internal"
     monkeypatch.setattr(buffers, "_DSL_STATE", (True, (dist, dsl_version)))
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: False)
     for engine in (_ENGINE, "sdpa_bwd_sm107_d256_f16_4x1", "sdpa_bwd_sm107_fp8"):
@@ -1406,7 +1406,7 @@ def test_reject_tile_knob_requests(monkeypatch):
 
 
 def test_every_other_row_declines_this_graph(monkeypatch):
-    """On a cc 10.7 device the d256 ``sdpa_mxfp8_backward`` graph is served by THIS row alone: the SM100 MXFP8 row (sm 100-106),
+    """On a cc 10.7 device the d256 ``sdpa_mxfp8_backward`` graph is served by THIS row alone: the SM100 MXFP8 row (its pair heads only),
     the half / per-tensor sm107 rows ("serves only") and every other arch's row decline it typed (engine-contract 8b')."""
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS, mismatch
@@ -1418,7 +1418,7 @@ def test_every_other_row_declines_this_graph(monkeypatch):
     verdicts = {s.name: mismatch(s.capabilities, facts) for s in ENGINE_SPECS}
     assert verdicts.pop(_ENGINE) is None
     assert all(v is not None for v in verdicts.values()), verdicts
-    assert "SM100-106" in verdicts["sdpa_bwd_sm100_mxfp8"] or "requires" in verdicts["sdpa_bwd_sm100_mxfp8"], verdicts["sdpa_bwd_sm100_mxfp8"]
+    assert "sdpa_bwd_sm107_mxfp8 serves D256" in verdicts["sdpa_bwd_sm100_mxfp8"], verdicts["sdpa_bwd_sm100_mxfp8"]
 
 
 def test_reject_foreign_quantization_families(monkeypatch):
@@ -3122,7 +3122,7 @@ def test_mxfp8_gqa_dk_partials_are_fp32_on_the_block_scale_chain_and_dv_bf16(mon
     assert dk_m.dtype_out == -1 and matmul_out_dtype(dk_m) == DTYPE_BF16, "MHA: the caller's bf16 dK, the same rendering as before"
     # the host: the dtype of the R_MX_DK_PART view is DERIVED from (policy, group) on both arms, and no compile entry grew a flag
     code = _code_only(open(ph.__file__, encoding="utf-8").read())
-    for name in ("host_mxfp8", "host_mxfp8_thd"):
+    for name in ("host_mxfp8", "_host_mxfp8_thd_chain"):
         body = _def_body(code, name)
         assert (
             "dk_part_dtype = cutlass.Float32 if (p_b and group > 1) else half" in body
@@ -3136,6 +3136,7 @@ def test_mxfp8_gqa_dk_partials_are_fp32_on_the_block_scale_chain_and_dv_bf16(mon
     ]  # fmt: skip
     assert list(inspect.signature(ph.compile_host_mxfp8_thd).parameters) == [
         "main", "mm_dk", "mm_dq", "config", "geometry", "regions", "sm", "cache_key", "stage_sf_pads", "ds_sf_policy", "external_delta",
+        "origin_specs", "origin_dtypes",
     ]  # fmt: skip
 
 

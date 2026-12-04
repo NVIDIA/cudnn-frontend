@@ -49,6 +49,8 @@ def host(
     descale_v_ptr: cute.Pointer,
     scale_o_ptr: Optional[cute.Pointer],
     amax_o_ptr: cute.Pointer,
+    descale_s_ptr: cute.Pointer,
+    scale_s_ptr: cute.Pointer,
     sf_o_ptr: Optional[cute.Pointer],
     gate_ptr: Optional[cute.Pointer],
     gate_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
@@ -140,7 +142,7 @@ def host(
     # memset creates an extra engine dependency before the attention kernel.
     if cutlass.const_expr(split_kv == 1 and (has_amax or not optional_amax)):
         _reset_amax_kernel(amax_o_ptr).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
-    kernel_kwargs = dict(prepared=True)
+    kernel_kwargs = dict(prepared=True, descale_s_t=scalar(descale_s_ptr), scale_s_t=scalar(scale_s_ptr))
     if cutlass.const_expr(thd_origin_specs is not None):
         kernel_kwargs.update(thd_origin_ptrs=thd_origin_ptrs, thd_origin_specs=thd_origin_specs)
     if cutlass.const_expr(epilogue_gate):
@@ -251,6 +253,8 @@ def compile_host(
         P(cutlass.Float32, 4),
         P(cutlass.Float32, 4),
         None if scale_o_in_combine else P(cutlass.Float32, 4),
+        P(cutlass.Float32, 4),
+        P(cutlass.Float32, 4),
         P(cutlass.Float32, 4),
         P(cutlass.Int8) if sfo_geometry is not None else None,
         P(cutlass.BFloat16) if getattr(cfg, "EPILOGUE_GATE", False) else None,
