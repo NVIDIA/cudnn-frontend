@@ -68,7 +68,7 @@ return the byte offsets `counter`, `signal` and `state`, the `streaming_signal_c
 | Quantity | Rule |
 |---|---|
 | M tile | The cluster tile M: 256 rows for the 2-CTA 256×256 tile with cluster (2, 1). It must equal the producer's row alignment: each expert's padded row count is a multiple of it, so no M tile spans two experts. |
-| `streaming_signal_capacity` | `>= ceil(allocated receive rows / M)`. Derive it from the receive buffer's **allocated** rows, not the routed rows. |
+| `streaming_signal_capacity` | `>= ceil(allocated receive rows / M)`. Derive it from the receive buffer's **allocated** rows, not the routed rows. The allocated rows are A's M extent (`a_tensor.shape[0]`), not `padded_offsets[-1]`. The GLU and dGLU wrappers, and their API classes at construction (sample A) and at every `execute` (that call's A), raise `ValueError` before any launch when it is smaller than `ceil(a_tensor rows / 256)`. |
 | `padded_offsets` | **Inclusive** cumulative sum of padded rows per local expert: `offs[e]` is expert e's one-past-last row and `offs[E-1]` is the total. An exclusive "start" array passed by mistake shifts every expert by one and looks plausible. |
 | A rows | `<= (2^31 - 1) * M`, since `t` is int32. |
 | linear tile indices | `capacity × ceil(N / cluster tile N) < 2^31`, checked at build time. N must be known at build time (dense B). |

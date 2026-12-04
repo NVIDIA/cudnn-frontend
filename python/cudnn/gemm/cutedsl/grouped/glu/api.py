@@ -38,7 +38,7 @@ from ..backend_utils import (
 from ..canonical import b_nkl, check_canonical_contiguous, check_packed_sf, is_canonical_b, is_flat_sf
 from ..moe_utils import MoEWeightMode
 from ..scheduler_counter import validate_scheduler_counter
-from ..moe_kernel_helpers import check_streaming_signal_workspace
+from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace
 from ..glu_layout import GLU_LAYOUTS, validate_glu_layout
 from cuda.bindings import driver as cuda
 import logging
@@ -1398,6 +1398,7 @@ def grouped_gemm_glu_wrapper_sm100(
     K % 512 == 0). The defaults leave the call and its compiled kernel unchanged.
     """
     check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
+    check_streaming_signal_capacity(streaming_signal_capacity, a_tensor)
     validate_glu_layout(glu_layout)
     if glu_layout != "interleaved_32" and detect_framework(a_tensor) != "torch":
         raise NotImplementedError("gate_then_up GLU currently supports torch inputs only")
