@@ -1179,6 +1179,15 @@ def _ref_thd_sequence(q_seq, k_pool, v_pool, pages, L, hnd, scale, causal_window
     return torch.einsum("hql,lhd->qhd", torch.softmax(s, -1), v)
 
 
+@pytest.fixture(autouse=True)
+def _lift_thd_offsets_unread_decline(monkeypatch):
+    """The public graph declines the padded-THD legs that never read the bound offsets (test_sdpa_fwd_thd_padded_audit.py owns
+    that contract). These cases use tight layouts and exercise the kernel path itself, so the decline is lifted here."""
+    from cudnn.sdpa.fwd import engines as _fwd_engines
+
+    monkeypatch.setattr(_fwd_engines, "_thd_offsets_unread", lambda *args, **kwargs: False)
+
+
 def _run_thd_graph(dims, hnd, *, q_lens, kv_lens, H=8, KH=2, P=16, max_pages=20, causal_window=None, pack_gqa=None, v_hnd=None, arch="sm100"):
     """Ragged Q/O (packed [T, H, D] storage + ragged offsets, per-sequence
     ``seq_len_q``) attending K/V page pools through block tables, optionally under
