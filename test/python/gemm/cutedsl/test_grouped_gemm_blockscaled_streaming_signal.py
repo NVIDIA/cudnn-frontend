@@ -600,3 +600,161 @@ def test_streaming_signal_capacity_covers_allocated_rows(kind):
             plan.execute(a, None, None, None, problem["offsets"], problem["alpha"], streaming_signal_workspace=workspace)
         else:
             plan.execute(a, problem["c"], None, None, None, problem["offsets"], problem["alpha"], problem["beta"], None, None, workspace=workspace)
+
+
+# ---- The operands' GPU, not the current one ----
+
+#: (operand GPU, current GPU) capabilities: SM107 operands with an SM100 current, and the reverse.
+OPERAND_GPUS = {"sm107-operands": ((10, 7), (10, 0)), "sm100-operands": ((10, 0), (10, 7))}
+
+
+class CompiledOnly(Exception):
+    """Raised by the recorded compile when a test stops before the launch."""
+
+
+@pytest.fixture
+def operand_gpu_not_current(monkeypatch):
+    """Operands on one GPU while a GPU of another architecture is current (test_utils.OperandGpuNotCurrent: the real
+    GPU holds the operands, a fake second ordinal is current).  The block-scaled GLU and dGLU compiles also build the
+    kernel object, whose constructor checks the kernel options, and record its class in ``gpus.kernels``; with
+    ``stop=True`` the compile then raises CompiledOnly (nothing is launched)."""
+    from test_utils import OperandGpuNotCurrent
+    from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
+    from cudnn.gemm.cutedsl.grouped.dglu._blockscaled_api import GroupedGemmDgluBlockScaledAPI
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from cudnn.gemm.cutedsl.grouped.glu._blockscaled_api import GroupedGemmGluBlockScaledAPI
+
+    def install(operand, current, stop=False):
+        classes = [GroupedGemmGluBlockScaledAPI, GroupedGemmDgluBlockScaledAPI]
+        gpus = OperandGpuNotCurrent(monkeypatch, operand, current, classes, [glu_api, dglu_api])
+        gpus.kernels = []
+        for api_class in classes:
+
+            def compile(api, recorded=api_class.compile):
+                api._kernel_instance()
+                gpus.kernels.append(api._kernel)
+                if stop:
+                    raise CompiledOnly
+                recorded(api)
+
+            monkeypatch.setattr(api_class, "compile", compile)
+        return gpus
+
+    return install
+
+
+def operand_gpu_call(kind, problem, compact):
+    """The wrapper and its keywords for ``problem`` (``bs.Gemm.call``'s, without a stream: current_stream=None takes
+    the default stream; the dGLU deterministic)."""
+    from cudnn import grouped_gemm_dglu_wrapper_sm100, grouped_gemm_glu_wrapper_sm100
+
+    device = problem["a"].device
+    kwargs = dict(
+        a_tensor=problem["a"],
+        sfa_tensor=bs.scales(problem, problem["a_exp"] if compact else problem["sfa"]),
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        prob_tensor=problem["prob"].view(-1),
+        b_tensor=problem["b"],
+        sfb_tensor=bs.scales(problem, problem["sfb"]),
+        sf_vec_size=bs.SF_VEC_SIZES[problem["recipe"]],
+        mma_tiler_mn=(256, 256),
+        cluster_shape_mn=(2, 1),
+        vector_f32=True,
+        use_dynamic_sched=True,
+        compact_sfa_sf_warp=compact,
+    )
+    if problem["recipe"] == "mxfp8":
+        kwargs["norm_const_tensor"] = torch.ones(1, device=device, dtype=torch.float32)
+    if kind == "glu":
+        kwargs.update(c_dtype=torch.bfloat16, d_dtype=torch.bfloat16, generate_c=True, act_func="swiglu")
+        return grouped_gemm_glu_wrapper_sm100, kwargs
+    kwargs.update(
+        c_tensor=problem["c"],
+        beta_tensor=problem["beta"],
+        dprob_tensor=torch.zeros(problem["rows"], device=device, dtype=torch.float32),
+        d_dtype=torch.float8_e4m3fn,
+        act_func="dswiglu",
+        deterministic=True,
+    )
+    return grouped_gemm_dglu_wrapper_sm100, kwargs
+
+
+def operand_gpu_case(kind, operand):
+    """(problem, compact) of a case: the GLU with compact SFA rows (NVFP4 on SM107 operands: the Rubin GLU only; MXFP8
+    on SM100), the dGLU with MXFP8 and stock SF atoms."""
+    if kind == "glu":
+        return bs.make_problem("glu", [256, 0], recipe="nvfp4" if operand == (10, 7) else "mxfp8", require=False), True
+    return bs.make_problem("dglu", [256, 0]), False
+
+
+def rubin_kernel(kernel):
+    return kernel.__module__.endswith("_rubin")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("entry", ["wrapper", "api"])
+@pytest.mark.parametrize("gpus_id", list(OPERAND_GPUS))
+@pytest.mark.parametrize("kind", ["glu", "dglu"])
+def test_block_scaled_glu_runs_on_the_operand_gpu(operand_gpu_not_current, kind, gpus_id, entry):
+    """The kernel (Rubin twin or SM100), support checks, compile and default stream follow a_tensor's GPU, not the
+    current one, and the caller's current device is restored: SM107 operands take the Rubin GLU with compact NVFP4 SFA
+    rows (which the SM100 kernel rejects) and the Rubin dGLU while an SM100 GPU is current, and the reverse.  "wrapper"
+    calls the wrapper; "api" runs the wrapper's body without the wrapper's own device scope, so the public API classes
+    (GroupedGemmGluSm100 / GroupedGemmDgluSm100) and their block-scaled implementations carry the device themselves."""
+    import inspect
+
+    operand, current = OPERAND_GPUS[gpus_id]
+    problem, compact = operand_gpu_case(kind, operand)
+    wrapper, kwargs = operand_gpu_call(kind, problem, compact)
+    run = wrapper if entry == "wrapper" else inspect.unwrap(wrapper)
+    gpus = operand_gpu_not_current(operand, current)
+    run(**kwargs)
+    assert torch.cuda.current_device() == gpus.other
+    assert [rubin_kernel(kernel) for kernel in gpus.kernels] == [operand == (10, 7)]
+    assert gpus.events == gpus.expected_events()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("kind", ["glu", "dglu"])
+def test_block_scaled_glu_on_the_current_gpu_is_detected(operand_gpu_not_current, monkeypatch, kind):
+    """The check above detects a kernel chosen on the current GPU: with the operand-device scope turned off, SM107
+    operands with an SM100 GPU current get the SM100 kernels, whose constructor rejects compact NVFP4 SFA rows."""
+    from cudnn.gemm.cutedsl.grouped import backend_utils
+    from contextlib import nullcontext
+
+    problem, compact = operand_gpu_case(kind, (10, 7))
+    wrapper, kwargs = operand_gpu_call(kind, problem, compact)
+    monkeypatch.setattr(backend_utils, "device_context", lambda device: nullcontext())
+    gpus = operand_gpu_not_current((10, 7), (10, 0), stop=True)
+    if kind == "glu":
+        with pytest.raises(ValueError, match="compact_sfa_sf_warp requires"):
+            wrapper(**kwargs)
+        assert gpus.kernels == []
+    else:
+        with pytest.raises(CompiledOnly):
+            wrapper(**kwargs)
+        assert [rubin_kernel(kernel) for kernel in gpus.kernels] == [False]
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+@pytest.mark.parametrize("kind", ["glu", "dglu"])
+def test_block_scaled_glu_on_another_gpu(kind):
+    """Operands on GPU 1 while GPU 0 is current give the bytes of the same call with GPU 1 current, on GPU 1, and GPU 0
+    stays current."""
+    with torch.cuda.device(1):
+        problem, compact = operand_gpu_case(kind, tuple(torch.cuda.get_device_capability()))
+        wrapper, kwargs = operand_gpu_call(kind, problem, compact)
+        expected = wrapper(**kwargs)
+    names = ("c_tensor", "d_tensor") if kind == "glu" else ("d_row_tensor", "dprob_tensor")
+    with torch.cuda.device(0):
+        if kind == "dglu":
+            kwargs["dprob_tensor"] = torch.zeros_like(kwargs["dprob_tensor"])
+        actual = wrapper(**kwargs)
+        assert torch.cuda.current_device() == 0
+    torch.cuda.synchronize(1)
+    rows = bs.valid_rows(problem)
+    for name in names:
+        assert actual[name].device == problem["a"].device, name
+        assert torch.equal(bs.raw(actual[name][:rows]), bs.raw(expected[name][:rows])), name

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from ..glu_layout import validate_glu_layout
 from .moe_blockscaled_grouped_gemm_glu_bias import BlockScaledMoEGroupedGemmGluBiasKernel
-from ..backend_utils import kernel_stream, rubin_single_group_offsets_kwarg
+from ..backend_utils import kernel_stream, on_operand_device, operand_device_index, operand_device_scope, rubin_single_group_offsets_kwarg
 from ..canonical import (
     canonical_b_fake,
     canonical_mx_fake,
@@ -206,7 +206,10 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
 
         if acc_dtype is None:
             acc_dtype = torch.float32
-        super().__init__()
+        # The architecture (Rubin twin or SM100 kernel) and every later device read follow sample_a's GPU.
+        self._device_index = operand_device_index(sample_a)
+        with operand_device_scope(self._device_index):
+            super().__init__()
 
         self._warn_experimental_api()
         self._logger.debug("Entering __init__")
@@ -334,6 +337,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
     #  check_support
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def check_support(self) -> bool:
         """Check if the kernel configuration is supported.
 
@@ -741,25 +745,9 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         self._logger.debug("check_support completed successfully")
         return True
 
-    # --------------------------------------------------------------------- #
-    #  compile
-    # --------------------------------------------------------------------- #
-
-    def compile(self) -> None:
-        """Compile the kernel."""
-        import torch
-
-        self._logger.debug("Entering compile")
-        self._ensure_support_checked()
-        if self._compiled_kernel is not None:
-            self._logger.debug("Kernel already compiled; skipping recompilation")
-            return
-        if self.a_desc.shape[0] == 0:
-            self._logger.debug("sample valid_m is zero, skipping kernel compilation")
-            return
-
-        # ---- Instantiate the unified kernel ----
-        gemm_glu = self._kernel(
+    def _kernel_instance(self):
+        """The unified kernel for this configuration; its constructor checks the kernel options."""
+        return self._kernel(
             sf_vec_size=self.sf_vec_size,
             acc_dtype=_convert_to_cutlass_data_type(self.acc_dtype),
             use_2cta_instrs=self.use_2cta_instrs,
@@ -782,6 +770,26 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             # that internal-only type is never named outside the Rubin module.
             **({"sf_fp8_dtype_override": self.sf_fp8_dtype_override} if self.sf_fp8_dtype_override == "e5m3" else {}),
         )
+
+    # --------------------------------------------------------------------- #
+    #  compile
+    # --------------------------------------------------------------------- #
+
+    @on_operand_device
+    def compile(self) -> None:
+        """Compile the kernel."""
+        import torch
+
+        self._logger.debug("Entering compile")
+        self._ensure_support_checked()
+        if self._compiled_kernel is not None:
+            self._logger.debug("Kernel already compiled; skipping recompilation")
+            return
+        if self.a_desc.shape[0] == 0:
+            self._logger.debug("sample valid_m is zero, skipping kernel compilation")
+            return
+
+        gemm_glu = self._kernel_instance()
 
         hardware_info = cutlass.utils.HardwareInfo()
         max_active_clusters = hardware_info.get_max_active_clusters(self.cluster_shape_mn[0] * self.cluster_shape_mn[1])
@@ -1360,6 +1368,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
     #  execute
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def execute(
         self,
         a_tensor: torch.Tensor,

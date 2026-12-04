@@ -24,6 +24,9 @@ from ..moe_utils import MoEWeightMode
 from ..glu_layout import GLU_LAYOUTS, validate_glu_layout
 from ..backend_utils import (
     kernel_stream,
+    on_operand_device,
+    operand_device_index,
+    operand_device_scope,
     reject_rubin_streaming_options,
     rubin_single_group_offsets_kwarg,
     streaming_kernel_options,
@@ -251,7 +254,10 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
 
         if acc_dtype is None:
             acc_dtype = torch.float32
-        super().__init__()
+        # The architecture (Rubin twin or SM100 kernel) and every later device read follow sample_a's GPU.
+        self._device_index = operand_device_index(sample_a)
+        with operand_device_scope(self._device_index):
+            super().__init__()
 
         self._warn_experimental_api()
         self._logger.debug("Entering __init__")
@@ -433,6 +439,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             )
         return self._kernel_obj
 
+    @on_operand_device
     def scratch_workspace_bytes(self) -> int:
         """Caller-provided scratch (TMA descriptor slots + scheduler counter) ``execute()`` carves (recipe R2)."""
         self._ensure_support_checked()
@@ -499,6 +506,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
     #  check_support
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def check_support(self) -> bool:
         """Check if the kernel configuration is supported.
 
@@ -943,6 +951,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
     #  compile
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def compile(self) -> None:
         """Compile the kernel."""
         self._logger.debug("Entering compile")
@@ -1514,6 +1523,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
     #  execute
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def execute(
         self,
         a_tensor: torch.Tensor,

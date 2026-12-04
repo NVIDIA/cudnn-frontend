@@ -31,9 +31,12 @@ from ..backend_utils import (
     select_grouped_gemm_backend,
     wrapper_operand_meta,
     execute_with_wrapper_workspace,
+    on_operand_device,
+    operand_device_index,
     reject_streaming_options,
     streaming_kernel_options,
     streaming_needs_static_shapes,
+    wrapper_on_operand_device,
 )
 from ..canonical import b_nkl, check_canonical_contiguous, check_packed_sf, is_canonical_b, is_flat_sf
 from ..moe_utils import MoEWeightMode
@@ -252,7 +255,9 @@ class GroupedGemmGluSm100(APIBase):
         if acc_dtype is None:
             self._pending_init_kwargs["acc_dtype"] = cutlass.Float32
         self._implementation = None
+        self._device_index = operand_device_index(sample_a)
 
+    @on_operand_device
     def check_support(self) -> bool:
         if self._implementation is None:
             kwargs = self._pending_init_kwargs
@@ -327,6 +332,7 @@ class GroupedGemmGluSm100(APIBase):
             self._pending_init_kwargs = None
         return supported
 
+    @on_operand_device
     def compile(self) -> None:
         if self._implementation is None:
             self.check_support()
@@ -378,6 +384,7 @@ class GroupedGemmGluSm100(APIBase):
         norm_const_tensor: Optional[torch.Tensor] = None,
     ) -> None: ...
 
+    @on_operand_device
     def execute(
         self,
         a_tensor: torch.Tensor,
@@ -1320,6 +1327,7 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
 
 
 @cpp_launched(env=LAUNCHER_ENV, stream="current_stream")
+@wrapper_on_operand_device
 def grouped_gemm_glu_wrapper_sm100(
     a_tensor: torch.Tensor,
     sfa_tensor: Optional[torch.Tensor],
