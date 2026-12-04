@@ -27,7 +27,7 @@ import textwrap
 
 import pytest
 
-from frost_test_utils import requires_blackwell, requires_dsl
+from frost_test_utils import _SM, requires_blackwell, requires_dsl
 
 pytestmark = [pytest.mark.L0]
 
@@ -94,12 +94,28 @@ _CHILD = textwrap.dedent(r"""
     ot, _ = g.sdpa(q=qt, k=kt, v=vt, attn_scale=1 / math.sqrt(d), generate_stats=False, use_causal_mask_bottom_right=True)
     ot.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride())).set_data_type(cudnn.data_type.BFLOAT16)
     g.validate(); g.build_operation_graph(); g.create_execution_plans([cudnn.heur_mode.A])
-    first = next(i for i in range(len(g.plans)) if is_python_engine(g.plans[i].engine_id))
-    engine, knobs = g.get_engine_and_knobs_at_index(first)
-    pub = dict(knobs); pub.update({K.SPLIT_KV: split, K.TILE_CGA_M: cga, K.PACK_GQA: 0, K.SCHED_POLICY: 0})
-    g.create_execution_plan(engine, pub)
-    idx = g.get_execution_plan_count() - 1
-    g.select_plan(idx); g.check_support(); g.build_plans()
+    from cudnn.engines.base import decline_types
+    # The first ranked python engine whose contract admits this split and cluster; an engine may decline the forced knobs.
+    idx, tried = None, set()
+    for i in [i for i in range(len(g.plans)) if is_python_engine(g.plans[i].engine_id)]:
+        engine, knobs = g.get_engine_and_knobs_at_index(i)
+        if engine in tried:
+            continue
+        tried.add(engine)
+        pub = dict(knobs); pub.update({K.SPLIT_KV: split, K.TILE_CGA_M: cga, K.PACK_GQA: 0, K.SCHED_POLICY: 0})
+        g.create_execution_plan(engine, pub)
+        j = g.get_execution_plan_count() - 1
+        g.select_plan(j)
+        try:
+            g.check_support(); g.build_plans()
+        except decline_types() as exc:
+            print("declined", g.get_plan_name_at_index(j), exc, flush=True)
+            continue
+        idx = j
+        break
+    if idx is None:
+        print("NO_SPLIT_CGA2_PLAN", flush=True)
+        sys.exit(0)
     print("plan", g.get_plan_name_at_index(idx), flush=True)
     ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
     for i in range(n_exec):
@@ -129,6 +145,10 @@ def test_square_causal_split_kv_cga2_completes_every_launch(tmp_path):
         out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         pytest.fail(f"HANG: the split-KV cga2 bottom-right-causal child did not finish within {budget_s:.0f} s (the #1532 signature).\n{out[-3000:]}")
     assert proc.returncode == 0, f"child failed rc={proc.returncode}\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
+    if "NO_SPLIT_CGA2_PLAN" in proc.stdout:
+        # The #1532 body is the SM100 single-Q one; the Rubin shared body runs at its own fixed cluster.
+        assert 107 <= _SM <= 109, proc.stdout[-2000:]
+        pytest.skip("no Rubin engine admits split-KV at TILE_CGA_M=2 for this graph")
     assert proc.stdout.count(" ok") == 20 and "OK" in proc.stdout, proc.stdout[-2000:]
 
 
