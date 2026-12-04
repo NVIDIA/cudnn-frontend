@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Declaration-only workspace and pointer contracts for packed d128 backward."""
 
-from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK, validate_accumulation_scale
+from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK, validate_accumulation_scale, validate_signed_scale
 
 ABI_VERSION = 1
 IMPLEMENTATION = "accumulation_thd"
@@ -55,9 +55,10 @@ def validate_stats_span(heads, row_capacity):
         raise ValueError("packed FP32 Stats span exceeds the signed pointer range")
 
 
-def validate_launch(pointers, spans, workspace, workspace_bytes, scale):
-    """Validate all pointer relationships before setup can write any scratch."""
-    validate_accumulation_scale(scale)
+def validate_launch(pointers, spans, workspace, workspace_bytes, scale, *, signed_scale=False):
+    """Validate the scale and all pointer relationships before setup can write any scratch. ``signed_scale``: the body serves
+    any finite attn_scale, zero and negative included."""
+    (validate_signed_scale if signed_scale else validate_accumulation_scale)(scale)
     if len(pointers) != 20 or len(spans) != 20:
         raise ValueError("d128 THD requires nine tensors, two lengths and nine optional offset slots")
     if workspace <= 0 or workspace % 16 or workspace + workspace_bytes > 2**63 - 1:

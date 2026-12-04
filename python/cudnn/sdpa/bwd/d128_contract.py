@@ -57,6 +57,16 @@ def validate_accumulation_scale(scale):
         raise ValueError("dense d128 accumulation requires scale and scale*log2(e) finite and positive in FP32") from None
 
 
+def validate_signed_scale(scale):
+    """Check the FP32 scales of a body that serves any sign of attn_scale, zero included."""
+    try:
+        rounded = _float32(scale)
+        if not math.isfinite(scale) or not math.isfinite(rounded) or not math.isfinite(_float32(rounded * _float32(1.4426950408889634))):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError, struct.error):
+        raise ValueError("attn_scale requires scale and scale*log2(e) finite in FP32") from None
+
+
 # The parts the accumulation chain (dense, THD and grouped) is admitted on, BY NAME: GB200 (cc 10.0, the measured part), GB300 (cc 10.3,
 # admitted 2026-10-28: the same tcgen05 / cta_group::2 / TMEM / CLC feature set) and Rubin (cc 10.7, admitted 2026-11-03: the same bodies,
 # unchanged).  The compile target follows the device in every prepared host (``--gpu-arch sm_{sm}a`` with ``sm = cc[0] * 10 + cc[1]``), so

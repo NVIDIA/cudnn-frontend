@@ -396,7 +396,8 @@ class _ThdOriginEntry:
         spans = tuple(n + (4 if i == 9 and form & 1 or i == 10 and form & 2 else 0) for i, n in enumerate(self.spans))
         from .d128_thd_contract import validate_launch
 
-        validate_launch(frame[:11] + frame[12:21], spans[:11] + spans[12:21], frame[21], self.workspace_bytes, frame[22])
+        # The D256 body selects P to zero on masked cells after the exp2 and applies the scale linearly: any finite sign is served.
+        validate_launch(frame[:11] + frame[12:21], spans[:11] + spans[12:21], frame[21], self.workspace_bytes, frame[22], signed_scale=True)
         if spans[11]:
             lo, hi = frame[11], frame[11] + spans[11]
             for i in (6, 7, 8):

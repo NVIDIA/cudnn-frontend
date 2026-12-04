@@ -508,7 +508,8 @@ def test_dsl_sm100_omitted_attn_scale_is_no_scaling(d):
 def test_dsl_sm100_zero_attn_scale():
     """An explicit scale_softmax = 0.0 is a zero scale, not the 1/sqrt(d) default the adapter used to substitute. A plan is
     not compiled for it (0 * -inf on masked scores, #1435); a positive plan whose kernel takes a signed runtime scale serves
-    it at execute. Every valid key gets equal weight even when the raw logits are +-2^100."""
+    it at execute, and one whose kernel does not (the Rubin body) raises ValueError. Every valid key gets equal weight even
+    when the raw logits are +-2^100."""
     _require_dsl()
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
@@ -520,7 +521,12 @@ def test_dsl_sm100_zero_attn_scale():
     api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, scale_softmax=d**-0.5)
     assert api.check_support()
     api.compile()
-    assert api.runtime_scale_sign
+    if not api.runtime_scale_sign:
+        # Rubin loads its own body, which takes a static attn_scale only: an execute-time zero is a ValueError.
+        assert torch.cuda.get_device_capability() == (10, 7)
+        with pytest.raises(ValueError, match="#1435"):
+            api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
+        return
     api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
     torch.cuda.synchronize()
     torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=0.0), atol=5e-2, rtol=3e-2)
