@@ -2016,10 +2016,16 @@ def test_dsl_sm100_pack_gqa_knob_contract():
 @pytest.mark.parametrize("d", _FLAVORS, ids=_FLAVOR_IDS)
 @pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
 @torch_fork_set_rng(seed=0)
-def test_dsl_sm100_thd(dtype, d):
-    """THD/varlen self-attention, per-sequence causal; two packed sequences of unequal length."""
+def test_dsl_sm100_thd(dtype, d, monkeypatch):
+    """THD/varlen self-attention, per-sequence causal; two packed sequences of unequal length (tight offsets).
+
+    The public graph declines the legs that never read the bound offsets (a padded layout would be mis-addressed; the audit
+    in test_sdpa_fwd_thd_padded_audit.py owns that contract); this tight layout keeps running their kernel path."""
     _require_dsl()
     import cudnn
+    from cudnn.sdpa.fwd import engines as _fwd_engines
+
+    monkeypatch.setattr(_fwd_engines, "_thd_offsets_unread", lambda *args, **kwargs: False)
 
     dev = "cuda"
     H = 8

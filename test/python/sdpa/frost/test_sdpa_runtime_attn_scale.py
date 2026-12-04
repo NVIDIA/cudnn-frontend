@@ -216,14 +216,49 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
 @requires_dsl
 @pytest.mark.L0
 @pytest.mark.d512_thd_guard
-@pytest.mark.parametrize("engine", ["sdpa_bwd_sm100_d512_role_split", "sdpa_bwd_sm100_d512_2x2"])
+@pytest.mark.parametrize(
+    "engine, sms, d",
+    [
+        ("sdpa_bwd_sm100_d512_role_split", (100, 103), 512),
+        ("sdpa_bwd_sm100_d512_2x2", (100, 103), 512),
+        ("sdpa_bwd_sm107_d256_f16_4x1", (107,), 256),
+    ],
+)
 @pytest.mark.parametrize("static", [False, True], ids=["runtime_scale", "static_scale"])
-def test_d512_bwd_declines_thd(engine, static):
-    """The d512 backward rows decline THD, with a static or a runtime scale (a (sequence, kv-head) dK/dV block can be NaN)."""
-    if _SM not in (100, 103):
-        pytest.skip("the d512 backward rows are cc 10.0 / 10.3")
-    case = _Thd(512, True)
-    _assert_declined(case, engine, scale=512**-0.5 if static else None)
+def test_bwd_declines_thd(engine, sms, d, static):
+    """These backward rows decline THD with a static or a runtime scale: d512 can return a NaN (sequence, kv-head) dK/dV
+    block, and the sm107 d256 4x1 rejects a bucketed max_total_seq_len at execute."""
+    if _SM not in sms:
+        pytest.skip(f"{engine} is cc {sms}")
+    case = _Thd(d, True)
+    _assert_declined(case, engine, scale=d**-0.5 if static else None)
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize("engine", ["sdpa_bwd_sm107_d256_f16_4x1"])
+def test_dense_runtime_scale_is_still_offered(engine):
+    """Control for the THD decline: the same row still serves a dense backward graph with a runtime attn_scale."""
+    if _SM != 107:
+        pytest.skip(f"{engine} is cc 10.7")
+    B, H, S, d = 2, 4, 128, 256
+    bf = cudnn.data_type.BFLOAT16
+    g = cudnn.pygraph(io_data_type=bf, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+
+    def t(name, width, dt=bf):
+        return g.tensor(name=name, dim=(B, H, S, width), stride=(H * S * width, S * width, width, 1), data_type=dt)
+
+    q, k, v, o, do = (t(n, d) for n in ("q", "k", "v", "o", "do"))
+    stats = t("stats", 1, cudnn.data_type.FLOAT)
+    scale = g.tensor(name="attn_scale", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+    outs = g.sdpa_backward(q, k, v, o, do, stats, attn_scale=scale, use_causal_mask=True)
+    for out, width in zip(outs, (d, d, d)):
+        out.set_output(True).set_dim((B, H, S, width)).set_stride((H * S * width, S * width, width, 1)).set_data_type(bf)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
+    assert any(engine in name for name in names), f"{engine} must serve a dense runtime-scale graph; offered {names}"
 
 
 @requires_dsl

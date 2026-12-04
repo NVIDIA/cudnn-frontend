@@ -349,8 +349,6 @@ class Capabilities:
     dynamic_scale: frozenset = frozenset()
     # Non-empty: the row declines every THD graph with this reason (a measured defect no graph fact predicts).
     thd_decline_reason: str = ""
-    # Non-empty: the row declines a THD graph that also carries a runtime attn_scale, with this reason.
-    thd_dynamic_scale_decline_reason: str = ""
     unfuse_fma: bool = False
     seq_q_trim: bool = False
     right_band_widening: bool = False
@@ -528,14 +526,12 @@ def legal_implementations(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
 def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", requested: Any) -> Optional[str]:
     if facts.invalid:
         return facts.invalid
-    if facts.thd and capabilities.thd_decline_reason and not _THD_GUARDS_LIFTED:
-        return capabilities.thd_decline_reason
-    if facts.thd and facts.dynamic_scale and capabilities.thd_dynamic_scale_decline_reason and not _THD_GUARDS_LIFTED:
-        return capabilities.thd_dynamic_scale_decline_reason
     if facts.mixed_qkv_ragged:
         return "nonpaged FROST SDPA requires Q, K, and V to be all dense or all ragged"
     if not facts.is_backward:
         return "this engine serves sdpa_backward() graphs only"
+    if facts.thd and capabilities.thd_decline_reason and not _THD_GUARDS_LIFTED:
+        return capabilities.thd_decline_reason
     if requested is not None:
         if not isinstance(requested, SdpaBwdKnobs):
             return f"knob request is a {type(requested).__name__}, not SdpaBwdKnobs — wrong operation's vocabulary"
@@ -1887,9 +1883,9 @@ def _sm107_d256_native_spec() -> EngineSpec:
         _sm107_d256_half.NATIVE,
         partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE),
         dynamic_scale=frozenset({(10, 7)}),
-        thd_dynamic_scale_decline_reason=(
-            "THD with a runtime attn_scale: a bucketed max_total_seq_len above the bound buffers is rejected at execute "
-            "('backing storage is too small'); declined until the ragged-origin contract covers this row, the backend serves"
+        thd_decline_reason=(
+            "THD: a bucketed max_total_seq_len above the bound buffers is rejected at execute ('backing storage is too small'), "
+            "with a static or a runtime attn_scale; declined until the ragged-origin contract covers this row, the backend serves"
         ),
     )
 
