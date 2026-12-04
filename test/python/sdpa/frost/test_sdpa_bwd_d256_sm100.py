@@ -945,6 +945,7 @@ def test_head_subgroups_rebind_stream_replay_and_launch_count(monkeypatch):
 )
 def test_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_at_build(kw):
     from cudnn.sdpa.bwd.api_dsl_sm100_d256 import SdpaBwdDslSm100D256
+    from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
     from cudnn.sdpa.fwd.api_dsl import ws_align
 
     api = _adapter(SdpaBwdDslSm100D256, **kw)
@@ -952,7 +953,7 @@ def test_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_at_bu
     plan = api._scratch_plan()
     names = [n for n, _n, _d in plan]
     assert names[:4] == ["delta", "ds_ws", "seq_kv", "desc_words"]
-    assert api.scratch_workspace_bytes() == sum(ws_align(n * d.itemsize) for _, n, d in plan) > 0
+    assert api.scratch_workspace_bytes() == sum(ws_align(n * d.itemsize) for _, n, d in plan) + WORKSPACE_SLACK > 0
     assert ("q_pad" in names) == (api.s_q_max % 128 != 0) and ("k_pad" in names) == (
         api.s_k_max % 256 != 0
     ), "S_q padded to the q tile, S_kv to the kv WRITE PAIR"

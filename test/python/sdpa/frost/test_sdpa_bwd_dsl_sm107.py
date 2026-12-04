@@ -2171,6 +2171,7 @@ def test_half_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_
     """The adapter's check_support admits every graph the row claims, and its workspace is a pure function of the
     compile geometry: the carve plan's aligned sum, identical on every call, every planned buffer 128-B aligned."""
     from cudnn.sdpa.bwd.api_dsl_sm107 import SdpaBwdDslSm107
+    from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
     from cudnn.sdpa.fwd.api_dsl import ws_align
 
     api = _adapter(SdpaBwdDslSm107, **kw)
@@ -2179,7 +2180,7 @@ def test_half_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_
     names = [n for n, _n, _d in plan]
     assert names[:4] == ["delta", "ds_ws", "seq_kv", "desc_words"] and len(set(names)) == len(names)
     total = api.scratch_workspace_bytes()
-    assert total == api.scratch_workspace_bytes() == sum(ws_align(n * d.itemsize) for _, n, d in plan) > 0
+    assert total == api.scratch_workspace_bytes() == sum(ws_align(n * d.itemsize) for _, n, d in plan) + WORKSPACE_SLACK > 0
     assert ("q_pad" in names) == (api.s_q_max % 128 != 0) and ("k_pad" in names) == (api.s_k_max % 256 != 0)
     assert ("dk_part" in names) == (api.h_q != api.h_kv)
     from cudnn.sdpa.bwd.api_dsl_sm107 import _SM107_WS_BUDGET_BYTES
