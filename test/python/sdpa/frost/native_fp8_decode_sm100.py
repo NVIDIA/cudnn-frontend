@@ -373,6 +373,10 @@ def test_native_fp8_decode_config():
         (128, 10, 8, 2, 1, None, torch.bfloat16),
         (64, 5, 8, 1, 4, None, torch.float8_e4m3fn),
         (128, 5, 1, 1, 4, 1, torch.bfloat16),
+        (256, 6, 4, 1, 4, None, torch.bfloat16),
+        (256, 6, 1, 1, 1, None, torch.float8_e4m3fn),
+        (256, 10, 8, 1, 2, None, torch.bfloat16),
+        (256, 6, 44, 1, 2, None, torch.bfloat16),  # three Q tiles: a dead lane names the next tile's live row
     ],
 )
 def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, monkeypatch):
@@ -398,7 +402,7 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
         explicit_split=split,
         explicit_pack=True,
         explicit_cga=cga,
-        explicit_swap_ab=swap or 0,
+        explicit_swap_ab=None if d == 256 else swap or 0,
         v_table_layout="strided",
         q_lens=[sq, max(0, sq - 1), sq],
         return_case=True,
@@ -408,7 +412,8 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
     if swap:
         _assert_decode(mod)
     else:
-        assert mod.__file__.endswith(f"sm100/d128_fp8_{'multi_q' if cga == 2 or d == 64 else 'dual_kv'}/kernel.py"), mod.__file__
+        body = "d256_fp8_single_q" if d == 256 else f"d128_fp8_{'multi_q' if cga == 2 or d == 64 else 'dual_kv'}"
+        assert mod.__file__.endswith(f"sm100/{body}/kernel.py"), mod.__file__
         assert mod.LIVE_Q_ROWS == (128 // group) * group
     torch.cuda.synchronize()
     q = buf["q"].cpu().double()
@@ -434,7 +439,8 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
     assert torch.isfinite(got).all()
     assert (got - ref).abs().max().item() <= tolerance
     assert abs(buf["amax_o"].item() - amax) <= 0.03
-    torch.testing.assert_close(buf["lse"].cpu().double().reshape_as(logs), logs, atol=6e-4, rtol=0)
+    # The D256 body's polynomial exp2 (ex2_emulation_2) biases its row sums; its suites hold Stats to 0.01 (sdpa_fp8_d256_padding).
+    torch.testing.assert_close(buf["lse"].cpu().double().reshape_as(logs), logs, atol=0.01 if d == 256 else 6e-4, rtol=0)
     expected = {name: buf[name].clone() for name in ("o", "lse", "amax_o")}
     capture = torch.cuda.CUDAGraph()
     try:
