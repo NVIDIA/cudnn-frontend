@@ -87,7 +87,7 @@ def _ln_bwd_kernel(
     if cutlass.const_expr(nslots > 0):
         slot_base = cutlass.Int64(r % nslots) * M
     if cutlass.const_expr(per_row):
-        gamma_base = cutlass.Int64(r)
+        gamma_base = cutlass.Int64(r % affine[0])
     elif cutlass.const_expr(affine is not None):
         gamma_base = cutlass.Int64((r // affine[1]) % affine[0]) * M
     staged: cutlass.Constexpr = stage_mode != STAGE_NONE
@@ -183,12 +183,18 @@ def _ln_bwd_kernel(
 
     s_dxhat, s_dxhat_xhat = block_reduce_sum2(s_dxhat, s_dxhat_xhat, tid, red, bt)
     if cutlass.const_expr(per_row):
-        # One CTA owns this sample/channel, so write its spatial reductions
-        # directly. Multiplying afterward also handles zero effective gamma.
+        # Adaptive affine owns one slot per row; shared InstanceNorm affine
+        # accumulates rows with the same channel. Apply gamma after reducing
+        # so a zero effective gamma still produces parameter gradients.
         if tid == 0:
-            mDGamma[gamma_base] = s_dxhat_xhat
-            if cutlass.const_expr(has_beta):
-                mDBeta[gamma_base] = s_dxhat
+            if cutlass.const_expr(affine[1] > 1):
+                cute.arch.atomic_add(mDGamma.iterator + gamma_base, s_dxhat_xhat)
+                if cutlass.const_expr(has_beta):
+                    cute.arch.atomic_add(mDBeta.iterator + gamma_base, s_dxhat)
+            else:
+                mDGamma[gamma_base] = s_dxhat_xhat
+                if cutlass.const_expr(has_beta):
+                    mDBeta[gamma_base] = s_dxhat
         row_gamma = affine_gamma(mGamma[gamma_base], affine)
         s_dxhat = s_dxhat * row_gamma
         s_dxhat_xhat = s_dxhat_xhat * row_gamma

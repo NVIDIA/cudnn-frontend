@@ -65,7 +65,7 @@ def _ln_fwd_kernel(
     gamma_step: cutlass.Constexpr = 0 if per_row else 1
     gamma_base = cutlass.Int64(0)
     if cutlass.const_expr(per_row):
-        gamma_base = cutlass.Int64(r)
+        gamma_base = cutlass.Int64(r % affine[0])
     elif cutlass.const_expr(affine is not None):
         gamma_base = cutlass.Int64((r // affine[1]) % affine[0]) * M
     staged: cutlass.Constexpr = stage_mode != STAGE_NONE

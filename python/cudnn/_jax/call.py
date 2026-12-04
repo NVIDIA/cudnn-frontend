@@ -121,8 +121,10 @@ def call(
         use_static_tensors=use_static_tensors,
         **kwargs,
     )
-    if not initialized_outputs:
+    if not initialized_outputs and not input_output_aliases:
         return invoke(fn, output_shape_dtype=output_shape_dtype, input_spec=input_spec, output_spec=output_spec, input_output_aliases=input_output_aliases)
+
+    initialized_outputs = dict(initialized_outputs or {})
 
     single_output = hasattr(output_shape_dtype, "shape") and hasattr(output_shape_dtype, "dtype")
     if single_output:

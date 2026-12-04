@@ -118,6 +118,9 @@ _LAZY_EXPORTS = {
     "hstu_lmsd_backward_jax": ("cudnn.hstu.hstu_lmsd.jax_api", "hstu_lmsd_backward"),
     "layer_norm_forward_jax": ("cudnn.norm.jax_api", "layer_norm_forward_jax"),
     "rms_norm_forward_jax": ("cudnn.norm.jax_api", "rms_norm_forward_jax"),
+    "group_norm_forward_jax": ("cudnn.norm.jax_api", "group_norm_forward_jax"),
+    "instance_norm_forward_jax": ("cudnn.norm.jax_api", "instance_norm_forward_jax"),
+    "batch_norm_forward_jax": ("cudnn.norm.jax_batchnorm", "batch_norm_forward_jax"),
 }
 
 # Op families are subpackages; they resolve lazily like the ops above.

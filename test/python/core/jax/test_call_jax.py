@@ -160,6 +160,29 @@ def test_explicit_alias_with_initialized_output():
     np.testing.assert_array_equal(z, x + 3)
 
 
+@cute.kernel
+def update_pair(x, z):
+    i = cute.arch.thread_idx()[0]
+    value = x[i]
+    x[i] = value + 3
+    z[i] = z[i] + value
+
+
+def test_explicit_alias_without_initialized_output():
+    @cute.jit
+    def launch(stream, x, z):
+        update_pair(x, z).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+
+    spec = jax.ShapeDtypeStruct((32,), jnp.float32)
+    run = jax.jit(call(launch, output_shape_dtype=(spec, spec), input_output_aliases={0: 0, 1: 1}))
+    x, z = jnp.arange(32, dtype=jnp.float32), jnp.ones(32)
+    y, updated = run(x, z)
+    np.testing.assert_array_equal(y, np.arange(32) + 3)
+    np.testing.assert_array_equal(updated, np.arange(32) + 1)
+    np.testing.assert_array_equal(x, np.arange(32))
+    np.testing.assert_array_equal(z, np.ones(32))
+
+
 @cute.jit
 def optional_pair(stream, missing_input, x, leading, y, middle, z, trailing):
     if cutlass.const_expr(missing_input is not None or leading is not None or middle is not None or trailing is not None):
