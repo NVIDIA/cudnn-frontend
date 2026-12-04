@@ -285,7 +285,7 @@ ordinary inputs that must be complete before the GEMM starts.
 The SM100 block-scaled quant kernel `BlockScaledMoEGroupedGemmQuantKernel` takes the output direction with the same
 options as the BF16 plain kernel: `streaming_output_notify`, `use_pdl` and `launch_pdl_dependents_at_entry`. Section 3
 holds unchanged, with these limits. The Rubin (SM107) quant twin (`quant/moe_blockscaled_grouped_gemm_quant_rubin.py`)
-takes the same options with the same contract and rejects `generate_c` with them.
+takes the same options with the same contract.
 
 | Item | Contract |
 |---|---|

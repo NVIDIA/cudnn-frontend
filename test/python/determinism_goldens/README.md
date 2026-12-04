@@ -3909,8 +3909,11 @@ kernel-level harness and were not rerun on the wrapper harness. Measured on NVID
 On SM107 the same wrappers run the Rubin twins for the quant, GLU and MXFP8 dGLU cases (stock SF atoms or compact SFA
 rows; the "nvfp4_" variants run the NVFP4 recipe on the Rubin GLU). The Rubin dGLU takes
 `deterministic=True` (one dprob slot per N tile), so dprob is compared as on SM100. The functional file also checks
-that the SFA layout bit reaches D (a negative control) and the options the SM107 wrappers reject. SM107 needs a Rubin
-run.
+that the SFA layout bit reaches D (a negative control) and the options the SM107 wrappers reject. Measured on NVIDIA
+VR NVL72 (cc 10.7), PyTorch 2.15.0a0, CUDA 13.5, CuTe DSL 4.8.0, both files at `-m "L0 or L1"`: the
+functional file **77 passed**, 0 skipped; the determinism file **36 passed**, 7 skipped. The 7 skips are the claim-slot
+warm stress (on SM107 the NVFP4 GLU adds a seventh case), a coverage gap for every kind, the quant `N_CHUNK` case
+included (see the update below); each ran its warm and poisoned launches with 0 wrong.
 
 **Update 2026-12-04: no calibration control.** The claim-slot warm stress (6 L1 cases) no longer launches the warm-stress
 calibration control (the unsafe twin ring `stress_validation` builds): it passes `assert_warm_stress` a `Validation`
