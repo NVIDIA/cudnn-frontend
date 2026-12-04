@@ -451,7 +451,7 @@ class SdpaDenseBinder {
                 invalid("a split launch runs the declared query extent and at most the declared batch");
             // Quantized scalars and a combine gate are bound at the declared shape.
             if (split_ > 1 && b != b_ && (quantized_ || combine_gate_))
-                invalid("this split plan (quantized or gate-in-combine) runs exactly the declared batch");
+                invalid("a split launch of a quantized or gate-in-combine plan runs exactly the declared batch");
             if (o.extent0 != b || o.extent1 != sq)
                 invalid(split_ > 1 ? "split output must match q's batch and the declared query extent"
                                    : "o must match q batch and sequence extents");

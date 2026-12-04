@@ -915,7 +915,7 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         batch = int(q.shape[0])
         # Quantized scalars and a combine gate are bound at the declared shape.
         if batch != spec.b and (spec.quant is not None or combine.gate is not None):
-            raise ValueError(f"cudnn.sdpa: this split plan (quantized or gate-in-combine) runs exactly the declared batch {spec.b}")
+            raise ValueError(f"cudnn.sdpa: a split launch of a quantized or gate-in-combine plan runs exactly the declared batch {spec.b}")
         o = _dense_role(spec, facts, "o", spec.qh, spec.d_v, spec.s_q_max, combine.output_dtype, tma=False)
         if (o.b, o.s) != (batch, spec.s_q_max):
             raise ValueError("cudnn.sdpa: split output must match q's batch and the declared S_q")
