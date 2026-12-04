@@ -1689,7 +1689,7 @@ def grouped_gemm_glu_forward(
     scheduler_counter_tensor: Optional[torch.Tensor] = None,
     glu_layout: str = "interleaved_32",
 ) -> TupleDict:
-    """MoE grouped GEMM fused with a GLU (SwiGLU / GeGLU) epilogue, on SM90 or SM100+.
+    """MoE grouped GEMM fused with a GLU (SwiGLU / GeGLU) epilogue, on SM90 or SM100-class (tcgen05) GPUs.
 
     The arguments and outputs are those of ``grouped_gemm_glu_wrapper_sm100`` (see
     docs/operations/gemm_fusions/grouped_gemm_glu.md), and the call runs on the GPU that holds ``a_tensor``:
@@ -1704,7 +1704,7 @@ def grouped_gemm_glu_forward(
         padded_offsets: int32 or int64 ``(experts,)`` cumulative padded row ends.
         mma_tiler_mn: The CTA tile, or ``None`` for the architecture's default.
         use_dynamic_sched: ``True`` for the dynamic (atomic-counter) scheduler, ``False`` for the static one, ``None``
-            for the architecture's default (static on SM100+, dynamic on SM90).
+            for the architecture's default (static on SM100-class GPUs, dynamic on SM90).
 
     Returns:
         TupleDict with ``c_tensor`` (``None`` unless ``generate_c``), ``d_tensor``, ``d_col_tensor``, ``amax_tensor``,
