@@ -358,6 +358,7 @@ def test_split_domains_match_the_wired_lowerings():
         # The batch-invariant classes: KV_CHUNK_SPLIT forwards the absolute-chunk count and launches bi_fixup.
         "sdpa_fwd_sm90_bi",
         "sdpa_fwd_sm100_bi",
+        "sdpa_fwd_sm100_bi_swap",
         "sdpa_fwd_prefill_sm100",
         "sdpa_fwd_sm100_d128_multi_q",
         "sdpa_fwd_sm100_d64_quadrant",

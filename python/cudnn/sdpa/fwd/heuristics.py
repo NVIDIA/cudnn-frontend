@@ -4445,11 +4445,13 @@ def _recommend_batch_invariant(kind, facts, offered):
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
     from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+    from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap
 
     # Per class owner: (tile rows, tile keys, the split placement's domain).
     owners = {
         _sm90_bi.NAME: (_sm90_bi, 64, 64, _sm90_bi.split_domain),
         _sm100_bi.NAME: (_sm100_bi, 128, 128, _sm100_bi.split_domain),
+        _sm100_bi_swap.NAME: (_sm100_bi_swap, _sm100_bi_swap.QUERY_TILE, 128, _sm100_bi_swap.split_domain),
     }
     out = []
     for spec in ENGINE_SPECS:
@@ -4496,6 +4498,17 @@ def _recommend_batch_invariant(kind, facts, offered):
                     )
                     if mismatch(spec.capabilities, facts, knobs) is None:
                         out.append(PlanConfig(engine_id, knobs))
+    # The swap-AB placement exponentiates and merges only the live rows. It leads when a KV head's packed rows fit one
+    # unit and either the grid is small (its split leads) or the single-Q body is exp-bound (D64 on cc 10.0); a full grid
+    # at D128, or on cc 10.3, hides the single-Q body's dead rows behind its K/V traffic.
+    swap_id = offered.get(_sm100_bi_swap.NAME)
+    lead = next((plan for plan in out if plan.engine_id == swap_id), None)
+    swap_leads = (
+        lead is not None
+        and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
+        and (lead.knobs.kv_chunk_split or (facts.d_qk == 64 and tuple(facts.device_cc or ()) == (10, 0)))
+    )
+    out.sort(key=lambda plan: (plan.engine_id == swap_id) != swap_leads)
     return out if kind == "A" else out[:1]
 
 
