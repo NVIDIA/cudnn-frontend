@@ -32,6 +32,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.utils as utils
 import cutlass.pipeline as pipeline
@@ -62,7 +63,6 @@ from ..moe_sched_extension import (
 from ..moe_kernel_helpers import (
     compute_stages_wgrad,
 )
-from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 
 def _using_internal_cutlass_dsl() -> bool:

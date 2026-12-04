@@ -23,6 +23,7 @@ import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_helpers.warp_reduce import warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu import OperandMajorMode
 import cutlass.utils as utils
@@ -57,7 +58,6 @@ from ..moe_kernel_helpers import (
     epilog_gmem_copy_and_partition,
     get_dtype_rcp_limits,
 )
-from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 
 class BlockScaledMoEGroupedGemmQuantKernel:

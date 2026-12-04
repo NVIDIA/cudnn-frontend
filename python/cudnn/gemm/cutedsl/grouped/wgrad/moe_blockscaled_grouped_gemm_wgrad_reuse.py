@@ -23,6 +23,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
@@ -37,7 +38,6 @@ from ..canonical import kernel_facing_wgrad_sf
 from ..moe_persistent_scheduler import MoEPersistentTileScheduler, MoESchedulerParams, MoEWorkTileInfo
 from ..moe_utils import compute_expert_token_range
 from .moe_blockscaled_grouped_gemm_wgrad_dense import BlockScaledMoEGroupedGemmWgradDenseKernel
-from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 
 class BlockScaledMoEGroupedGemmWgradReuseKernel(BlockScaledMoEGroupedGemmWgradDenseKernel):

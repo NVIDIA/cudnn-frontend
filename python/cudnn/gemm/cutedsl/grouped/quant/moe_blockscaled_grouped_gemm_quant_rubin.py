@@ -24,6 +24,7 @@ import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_helpers.warp_reduce import warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes, OperandMajorMode
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
@@ -64,7 +65,6 @@ from ..moe_kernel_helpers import (
     is_valid_tensor_alignment,
     FIX_PAD_SIZE,
 )
-from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 
 class EpilogueType(Enum):
