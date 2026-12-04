@@ -26,6 +26,7 @@ from cudnn.flex_attention._compat import sm90_utils
 from cudnn.flex_attention._compat.cute_dsl_utils import ParamsBase
 
 from cudnn.flex_attention.kernels.common import device_utils as utils
+from cudnn.flex_attention.kernels.common.max_logit import accumulate_regions, flush_region_pair
 from cudnn.flex_attention.kernels.common import pipeline as pipeline_custom
 from cudnn.flex_attention.kernels.common.pack_gqa import make_packgqa_tiled_tma_atom, pack_gqa_layout
 from cudnn.flex_attention.kernels.common.seqlen_info import SeqlenInfoQK
@@ -126,6 +127,7 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
         blocksparse_tensors: BlockSparseTensors = None,
         scheduler_tile_counter: Optional[cute.Tensor] = None,
         scheduler_num_sms: Int32 = 132,
+        regions=None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -247,6 +249,7 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
             tma_tensor_O,
             mLSE,
             mMaxLogit,
+            regions,
             mCuSeqlensQ,
             mCuSeqlensK,
             tma_atom_Q,
@@ -282,6 +285,7 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
         mO: cute.Tensor,
         mLSE: Optional[cute.Tensor],
         mMaxLogit: Optional[cute.Tensor],
+        regions,
         mCuSeqlensQ: Optional[cute.Tensor],
         mCuSeqlensK: Optional[cute.Tensor],
         tma_atom_Q: Optional[cute.CopyAtom],
@@ -454,6 +458,7 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
                 mO,
                 mLSE,
                 mMaxLogit,
+                regions,
                 sQ,
                 sK,
                 sVt,
@@ -591,6 +596,7 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
         mO: cute.Tensor,
         mLSE: Optional[cute.Tensor],
         mMaxLogit: Optional[cute.Tensor],
+        regions,
         sQ: cute.Tensor,
         sK: cute.Tensor,
         sVt: cute.Tensor,
@@ -658,7 +664,7 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
             scores_scale=scores_scale,
         )
 
-        process_first_half_block = partial(
+        process_first_half_block_all = partial(
             self.first_half_block,
             mma_qk_fn=mma_qk_fn,
             pipeline_k=pipeline_k,
@@ -681,7 +687,16 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
             m_block, head_idx, batch_idx, _ = work_tile.tile_idx
             seqlen = SeqlenInfoCls(batch_idx)
 
-            mma_one_n_block = partial(mma_one_n_block_all, softmax=softmax)
+            region_args = None
+            pairs = None
+            if const_expr(regions is not None):
+                coords = layout_utils.reshape_acc_to_mn(tiled_mma_qk.get_slice(tidx).partition_C(cute.make_identity_tensor((self.tile_m, self.tile_n))))
+                if const_expr(self.single_k_split):
+                    pairs = cute.make_rmem_tensor((cute.size(coords, mode=[0]), 2), Float32)
+                    pairs.fill(-Float32.inf)
+                region_args = (regions, coords, batch_idx, m_block * self.tile_m, head_idx, seqlen.seqlen_q, softmax_scale, pairs)
+            mma_one_n_block = partial(mma_one_n_block_all, softmax=softmax, region_args=region_args)
+            process_first_half_block = partial(process_first_half_block_all, region_args=region_args)
             pipeline_q.consumer_wait_w_index_phase(0, q_consumer_phase)
             if const_expr(self.use_smem_mask_pipeline):
                 kv_consumer_state, _, processed_any, mask_consumer_state = consume_block_sparse_loads(
@@ -699,6 +714,7 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
                     tidx,
                     self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
                     payload_words=self.mask_payload_words,
+                    need_indices=const_expr(regions is not None),
                     pipeline_mask=pipeline_mask,
                     mask_consumer_state=mask_consumer_state,
                     sMask=sMask,
@@ -719,10 +735,20 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
                     tidx,
                     self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
                     payload_words=self.mask_payload_words,
+                    need_indices=const_expr(regions is not None),
                 )
 
             pipeline_q.consumer_release_w_index(0)
 
+            if const_expr(pairs is not None):
+                # Only one lane owns each completed pair after the quad reduction.
+                ratio = self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
+                for r in cutlass.range_constexpr(cute.size(pairs, mode=[0])):
+                    for side in cutlass.range_constexpr(2):
+                        pairs[r, side] = cute.arch.warp_reduction_max(pairs[r, side], threads_in_group=4)
+                    if coords[0][1] == 0:
+                        row = m_block * self.tile_m + coords[r, 0][0]
+                        flush_region_pair(regions, pairs[r, None], batch_idx, row // ratio, head_idx * ratio + row % ratio, seqlen.seqlen_q, softmax_scale)
             if not processed_any:
                 softmax.reset()
                 acc_O.fill(0.0)
@@ -759,6 +785,19 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
             work_tile = next_work_tile
 
     @cute.jit
+    def accumulate_score_regions(self, args, acc_S, n_block):
+        regions, coords, batch, q_base, head, q_len, scale, pairs = args
+        scores = layout_utils.reshape_acc_to_mn(acc_S)
+        ratio = self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
+        start = n_block * self.tile_n
+        for r in cutlass.range_constexpr(cute.size(scores, mode=[0])):
+            row = q_base + coords[r, 0][0]
+            pair = pairs[r, None] if const_expr(pairs is not None) else None
+            accumulate_regions(
+                regions, scores[r, None], coords[r, None], batch, row // ratio, head * ratio + row % ratio, q_len, start, self.tile_n, start, scale, pair
+            )
+
+    @cute.jit
     def first_half_block(
         self,
         mma_qk_fn: Callable,
@@ -772,6 +811,8 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
         mask_fn: Callable = None,
         is_first_block: bool = False,
         mask_prefetch_fn: Optional[Callable] = None,
+        region_args=None,
+        n_block=None,
     ):
         """Process the first half block of the overlapped K/V pipeline."""
 
@@ -793,6 +834,8 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
         elif const_expr(mask_fn is not None):
             mask_fn(acc_S)
 
+        if const_expr(region_args is not None):
+            self.accumulate_score_regions(region_args, acc_S, n_block)
         row_scale = softmax.online_softmax(acc_S, is_first=is_first_block)
         tOrP_acc = layout_utils.reshape_acc_to_frgA(acc_S)
         tOrP_cur = tOrP if const_expr(self.mma_pv_is_rs) else cute.make_rmem_tensor_like(tOrP_acc, self.dtype)
@@ -851,6 +894,8 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
         mask_fn: Optional[Callable] = None,
         check_inf: cutlass.Constexpr = True,
         mask_prefetch_fn: Optional[Callable] = None,
+        region_args=None,
+        n_block=None,
     ):
         smem_pipe_read_v = smem_pipe_read.clone()
         smem_pipe_read.advance()
@@ -874,6 +919,8 @@ class FlexAttentionForwardSm90(FlexAttentionForwardBase):
                 mask_fn(acc_S=acc_S, r_bitmask=r_bitmask)
             else:
                 mask_fn(acc_S=acc_S)
+        if const_expr(region_args is not None):
+            self.accumulate_score_regions(region_args, acc_S, n_block)
         row_scale = softmax.online_softmax(acc_S, check_inf=check_inf)
         warpgroup.wait_group(0)
         pipeline_v.consumer_release(smem_pipe_read_v)

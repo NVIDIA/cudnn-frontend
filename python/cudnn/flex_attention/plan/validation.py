@@ -192,6 +192,42 @@ def validate_create_mask_plan_inputs(
     )
 
 
+TensorSplits = tuple[torch.Tensor | None, torch.Tensor | None]
+
+
+def normalize_max_logit_splits(splits: TensorSplits | None, *, batch_size, device, enabled) -> TensorSplits | None:
+    """Check tensor descriptors without reading device data. Empty axes have one segment."""
+    if splits is None:
+        return None
+    if not enabled:
+        raise ValueError("max_logit_splits requires max_logit output")
+    if not isinstance(splits, tuple) or len(splits) != 2:
+        raise TypeError("max_logit_splits must be a (q_splits, k_splits) pair")
+
+    def axis(value, name):
+        if value is None:
+            return None
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(f"{name} must be a CUDA int32 tensor or None")
+        if value.ndim not in (1, 2) or (value.ndim == 2 and value.shape[0] != batch_size):
+            raise ValueError(f"{name} must have shape [P] or [B, P]")
+        if value.device != device or value.dtype != torch.int32 or not value.is_contiguous():
+            raise ValueError(f"{name} must be contiguous int32 on {device}")
+        if value.shape[-1] == 0:
+            return None
+        # PyTorch ignores singleton strides for contiguity; CuTe requires a unit trailing stride.
+        strides = (1,) if value.ndim == 1 else (value.shape[1], 1)
+        return value if value.stride() == strides else value.as_strided(value.shape, strides)
+
+    return axis(splits[0], "q_splits"), axis(splits[1], "k_splits")
+
+
+def max_logit_shape(splits: TensorSplits | None, heads: int) -> tuple[int, ...]:
+    if splits is None:
+        return (heads,)
+    return (*(1 if axis is None else axis.shape[-1] + 1 for axis in splits), heads)
+
+
 def validate_call_options(*, softmax_scale: float | None, deterministic: bool, return_lse: bool, return_max_logit: bool = False) -> None:
     if softmax_scale is not None:
         if not isinstance(softmax_scale, (float, int)) or not math.isfinite(softmax_scale):

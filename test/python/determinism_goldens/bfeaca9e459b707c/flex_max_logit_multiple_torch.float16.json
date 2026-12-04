@@ -1,0 +1,144 @@
+{
+  "inputs": {
+    "dlse": {
+      "dtype": "torch.float32",
+      "sha256": "7a77e09ec31c124a303cc4e2ff2fba7a6e09a28dc020fe6eca27a771b4e4cc24",
+      "shape": [
+        2,
+        2,
+        133
+      ]
+    },
+    "dout": {
+      "dtype": "torch.float16",
+      "sha256": "61b70e0dddafbe5e2b10a71afa0b4476778dfc802b306ad78afe574e86ded399",
+      "shape": [
+        2,
+        133,
+        2,
+        64
+      ]
+    },
+    "k": {
+      "dtype": "torch.float16",
+      "sha256": "a60ffefda1de765547535d909ef58bad68e0773ad8887de6a791ac57d58a98f6",
+      "shape": [
+        2,
+        259,
+        2,
+        64
+      ]
+    },
+    "kcuts": {
+      "dtype": "torch.int32",
+      "sha256": "69731d381438d80902cfb7fcc09ffeab0859655f6cf45fa376326434654768d1",
+      "shape": [
+        2,
+        2
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "4bf974fe8aecc446b872d8b21b560416ac8315a83a19330806fdfba2215e94b3",
+      "shape": [
+        2,
+        133,
+        2,
+        64
+      ]
+    },
+    "qcut": {
+      "dtype": "torch.int32",
+      "sha256": "c4cb21ff826b3b2f17a10f27e3f368f016faddf4329f6286e310bc96d9295335",
+      "shape": [
+        2,
+        1
+      ]
+    },
+    "v": {
+      "dtype": "torch.float16",
+      "sha256": "114fac554d9ea6b52cdb5bae2dd47e358bebf10b3b7b8b484bf6672f1d06b45a",
+      "shape": [
+        2,
+        259,
+        2,
+        64
+      ]
+    }
+  },
+  "outputs": {
+    "dk": {
+      "dtype": "torch.float16",
+      "sha256": "fd9e7b1b4f3e9a78fa435ec188dada9c6630a7dd874f48dd82dcf392d95e0599",
+      "shape": [
+        2,
+        259,
+        2,
+        64
+      ]
+    },
+    "dq": {
+      "dtype": "torch.float16",
+      "sha256": "3bdeef4bb69c001a56abb13eaf7f514730771a877a087c06a5e491e9dd71dc0d",
+      "shape": [
+        2,
+        133,
+        2,
+        64
+      ]
+    },
+    "dv": {
+      "dtype": "torch.float16",
+      "sha256": "dfb760fbcef11f59132960b9c05411caffde2c716a6902a9b9d7eb2b0d7909f4",
+      "shape": [
+        2,
+        259,
+        2,
+        64
+      ]
+    },
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "08e1957153d9c7870ca856367b383bd23dd3a8cd675c8a7446cc1f8361fb3a1a",
+      "shape": [
+        2,
+        2,
+        133
+      ]
+    },
+    "maxima": {
+      "dtype": "torch.float32",
+      "sha256": "7f73dd7a9d67f0ba958083b87bcebd25805177d9b8b87f71e24b865686a6892b",
+      "shape": [
+        2,
+        3,
+        2
+      ]
+    },
+    "out": {
+      "dtype": "torch.float16",
+      "sha256": "1dc1a12fc1b962b0eeb523589d88fceefc60b841a494c40b73102ea90eaa8048",
+      "shape": [
+        2,
+        133,
+        2,
+        64
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.5",
+    "cuda_driver": 13050,
+    "cudnn": 92800,
+    "cutlass": "4.8.1",
+    "gpu": "NVIDIA B300 SXM6 AC",
+    "sm": [
+      10,
+      3
+    ],
+    "sm_count": 148,
+    "torch": "2.15.0a0+fd23299d96.nv26.11",
+    "tvm_ffi": "0.1.15.post2"
+  },
+  "schema": 1
+}

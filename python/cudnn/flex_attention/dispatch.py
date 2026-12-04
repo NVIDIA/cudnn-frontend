@@ -566,10 +566,20 @@ def _compile_flex_attn_fwd(
     cu_seqlens_k: Optional[torch.Tensor],
     scheduler_tile_counter: Optional[torch.Tensor],
     max_logit: Optional[torch.Tensor] = None,
+    splits=None,
 ):
     """Compile or reuse the forward callable for a resolved launch."""
 
+    # Hopper holds two bins for one K cut. Blackwell holds up to four to
+    # bound register use and the number of descriptor specializations.
+    register_bins = 0
+    if splits is not None:
+        bins = 1 if splits[1] is None else splits[1].shape[-1] + 1
+        if (dispatch.arch == 90 and bins == 2) or (dispatch.arch != 90 and bins <= 4):
+            register_bins = bins
     kernel_compile_key = dispatch.compile_key + (
+        None if splits is None else tuple(get_broadcast_dims(t) if t is not None else None for t in splits),
+        register_bins,
         get_broadcast_dims(out),
         get_broadcast_dims(lse) if lse is not None else None,
         get_broadcast_dims(max_logit) if max_logit is not None else None,
@@ -580,10 +590,14 @@ def _compile_flex_attn_fwd(
     current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     q_tensor, k_tensor, v_tensor, o_tensor = [to_cute_tensor(tensor) for tensor in (q, k, v, out)]
     lse_tensor = to_cute_tensor(lse, assumed_align=4) if lse is not None else None
-    max_logit_tensor = to_cute_tensor(max_logit, assumed_align=4, leading_dim=0) if max_logit is not None else None
+    max_logit_tensor = to_cute_tensor(max_logit, assumed_align=4) if max_logit is not None else None
     cu_q_tensor, cu_k_tensor = [
         to_cute_tensor(tensor, assumed_align=4, leading_dim=0) if tensor is not None else None for tensor in (cu_seqlens_q, cu_seqlens_k)
     ]
+    regions = None
+    if splits is not None:
+        regions = (max_logit_tensor, *(to_cute_tensor(t, assumed_align=4) if t is not None else None for t in splits))
+        max_logit_tensor = None
     sparse_tensor = to_cute_block_sparse_tensors(dispatch.normalized_plan)
     config = dispatch.config
 
@@ -624,6 +638,7 @@ def _compile_flex_attn_fwd(
             sparse_tensor,
             scheduler_counter_tensor,
             Int32(0),
+            regions,
             current_stream,
         ]
         compile_options = "--enable-tvm-ffi " "--ptxas-options='--register-usage-level=0'"
@@ -644,6 +659,7 @@ def _compile_flex_attn_fwd(
             cu_q_tensor,
             cu_k_tensor,
             sparse_tensor,
+            regions,
             current_stream,
         ]
         compile_options = "--enable-tvm-ffi"
@@ -678,9 +694,12 @@ def _compile_flex_attn_fwd(
             cu_q_tensor,
             cu_k_tensor,
             sparse_tensor,
+            regions,
             current_stream,
         ]
         compile_options = "--enable-tvm-ffi"
+    kernel.register_bins = register_bins
+    kernel.single_k_split = register_bins == 2
     compiled_kernel = _compile_with_timing(
         *compile_args,
         options=compile_options,
@@ -702,12 +721,16 @@ def _launch_flex_attn_fwd(
     cu_seqlens_k: Optional[torch.Tensor],
     scheduler_tile_counter: Optional[torch.Tensor],
     max_logit: Optional[torch.Tensor] = None,
+    splits=None,
 ) -> None:
     """Launch a previously compiled forward callable."""
 
     if not is_fake_mode():
         if max_logit is not None:
             max_logit.fill_(float("-inf"))
+        regions = None if splits is None else (max_logit, *splits)
+        if splits is not None:
+            max_logit = None
         if scheduler_tile_counter is not None:
             scheduler_tile_counter.zero_()
         sparse_args = _block_sparse_runtime_tuple(dispatch.normalized_plan)
@@ -752,7 +775,7 @@ def _launch_flex_attn_fwd(
                 cu_seqlens_k,
                 sparse_args,
             ]
-        compiled_kernel(*call_args)
+        compiled_kernel(*call_args, regions)
 
 
 def _flex_attn_fwd(

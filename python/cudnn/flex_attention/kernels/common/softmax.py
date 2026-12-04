@@ -184,14 +184,16 @@ class SoftmaxSm100(Softmax):
         return row_max_safe, acc_scale
 
     @cute.jit
-    def update_row_max(self, acc_S_row: cute.TensorSSA, is_first: int) -> Tuple[Float32, Float32]:
+    def update_row_max(self, acc_S_row: cute.TensorSSA, is_first: int, tile_max: Float32 | None = None) -> Tuple[Float32, Float32]:
         if cutlass.const_expr(is_first):
-            row_max_new = self._compute_row_max(acc_S_row)
+            row_max_new = self._compute_row_max(acc_S_row) if cutlass.const_expr(tile_max is None) else tile_max
             row_max_safe = row_max_new if row_max_new != -cutlass.Float32.inf else 0.0
             acc_scale = 0.0
         else:
             row_max_old = self.row_max[0]
-            row_max_new = self._compute_row_max(acc_S_row, init_val=row_max_old)
+            row_max_new = (
+                self._compute_row_max(acc_S_row, init_val=row_max_old) if cutlass.const_expr(tile_max is None) else cute.arch.fmax(row_max_old, tile_max)
+            )
             row_max_safe = row_max_new if row_max_new != -cutlass.Float32.inf else 0.0
             acc_scale_ = (row_max_old - row_max_safe) * self.scale_log2
             acc_scale = cute.math.exp2(acc_scale_, fastmath=True)

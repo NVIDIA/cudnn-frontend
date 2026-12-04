@@ -21,6 +21,7 @@ class FlexAttnFunc(torch.autograd.Function):
         deterministic: bool,
         return_lse: bool,
         return_max_logit: bool,
+        max_logit_splits,
     ):
         result = _flex_attention_forward(
             q,
@@ -30,6 +31,7 @@ class FlexAttnFunc(torch.autograd.Function):
             softmax_scale=softmax_scale,
             return_lse=return_lse,
             return_max_logit=return_max_logit,
+            max_logit_splits=max_logit_splits,
         )
         out, lse, max_logit = result
         ctx.save_for_backward(q, k, v, out, lse)
@@ -60,7 +62,7 @@ class FlexAttnFunc(torch.autograd.Function):
             dlse_tensor=dlse if ctx.return_lse else None,
         )
         dq, dk, dv = result
-        return dq, dk, dv, None, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None, None
 
 
 __all__ = ["FlexAttnFunc"]
