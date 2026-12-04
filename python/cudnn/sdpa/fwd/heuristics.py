@@ -1666,6 +1666,20 @@ def _sched_points(caps: Capabilities, facts, *, d128: bool = False) -> List[Opti
     ):
         # Quantized d128 with GQA under a causal band on the 107 line: plain LPT first, LPT_L2 the runner.
         primary = SCHED_LPT
+    elif (
+        causal_ish
+        and 107 <= caps.sm_lo < 120
+        and facts.is_fp8
+        and not facts.is_mxfp8
+        and _selected_d_shape(caps, facts) == (128, 128)
+        and facts.h_kv
+        and 128 % (facts.h_q // facts.h_kv) != 0
+        and facts.s_q <= 2 * (128 // (facts.h_q // facts.h_kv))
+    ):
+        # The cc 10.7 per-tensor FP8 multi-Q body packing a whole non-dividing group (dead tail rows), decode-shaped: one
+        # Q cluster per (KV head, batch) unit, all walking the same cache, so LPT_L2's head grouping has nothing to keep in
+        # L2 and only reorders units.
+        primary = SCHED_NATURAL
     elif causal_ish and d128 and not facts.thd and _sm90_d128_causal_walks(facts):
         # The SM90 row's 128 x 128 tile (the D128 template; ``d128``, _sm90_d128_knob_sets), on a causal plan
         # check_support gives the walk's record (_sm90_d128_causal_walks): its
@@ -2599,6 +2613,9 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
         if padded_shape(facts) not in ((128, 128), (256, 256)) or facts.s_q > (tile_m // g) * ((knobs.cga if knobs else None) or 1):
             return True
         return _sm100_fp8_window_split_pack(caps, facts, knobs.cga if knobs else None)
+    if caps.is_fp8:
+        # The Rubin FP8 multi-Q body (CGA 2 unless pinned): decode-shaped graphs only (S_q tokens within one cluster's packed rows).
+        return facts.s_q > (tile_m // g) * ((knobs.cga if knobs else None) or 2)
     body = select_sm107_half_geometry(facts, replace(knobs or SdpaFwdKnobs(), pack_gqa=True))
     return facts.s_q > body.softmax_wgs * (body.query_tile // g) * body.cga
 
