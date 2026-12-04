@@ -78,6 +78,7 @@ arbitrary user callbacks.
 | Scaled `pygraph.matmul` with numerical note `BATCH_INVARIANT` | fprop | Per-tensor E4M3/E5M2, groupwise E4M3, MXFP8, NVFP4, MXFP4, MXFP8 × MXFP4. FP16/BF16 output. [MXFP8 split-K coverage](../../test/python/determinism_goldens/README.md#mxfp8-batch-invariant-split-k-2026-12-01) | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
 | `pygraph.rmsnorm` with numerical note `BATCH_INVARIANT`, over packed or strided rows, QK-norm head views included ([layouts](/operations/Normalizations#batch-invariant-forward), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#batch-invariant-forward)) | fprop | FP32, FP16 or BF16 input, scale and output; FP32 arithmetic and inverse RMS | Unsupported | Supported on SM100 and SM103 for the tested configurations | Supported for the tested configurations |
 | `pygraph.sdpa` with numerical note `BATCH_INVARIANT` | fprop | FP16 or BF16 Q/K/V/O; FP32 Stats | Supported for the tested configurations ([SM90 batch-invariant SDPA forward](#sm90-batch-invariant-sdpa-forward)) | Supported on SM100 and SM103 for the tested configurations, D64 and D128, and D256 paged decode ([SM100 / SM103 batch-invariant SDPA forward](#sm100--sm103-batch-invariant-sdpa-forward)) | Unsupported |
+| `ops.decode_paged_forward`, `ops.prefill_paged_forward`, `ops.prefill_ragged_forward` and their `*_plan` ([batch-invariant attention](#batch-invariant-paged-and-ragged-attention)) | fprop | BF16 Q/O over a BF16, FP8 E4M3/E5M2 (per tensor, or per token and head) or NVFP4 KV cache; FP32 LSE | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Unverified |
 | `ops.mxfp8_quantize_forward`, `ops.mxfp4_quantize_forward`, `ops.nvfp4_quantize_forward` (per tensor and per token) | fprop | BF16, FP16 and FP32 inputs. E4M3 or E2M1 codes with UE8M0 or E4M3 scales in the 128x4, 8x4 and linear layouts | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Unverified |
 | `Conv3dRawSm100`, `Conv3dRmsNormSiluSm100`, `Conv3dRmsNormSiluPadSm100`, `Conv3dBiasResidualPadSm100`, `CausalConv3dWithCacheSm100` and their wrappers | fprop | BF16; FP32 with `allow_tf32=True` | Unsupported | Supported on SM100 | Unsupported |
 | `RmsNormSiluPadSm100` and its wrapper | fprop | BF16, FP32 | Unsupported | Supported on SM100 | Unsupported |
@@ -1066,6 +1067,22 @@ The class differs from the SM90 one and from FlashInfer's batch-invariant attent
 architecture families or across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the
 class. Additive bias, KV masks, score side outputs, FP8, D256 prefill and D above 256 are unsupported; THD queries run the fused
 fold. Backward graphs do not take the note.
+
+## Batch-invariant paged and ragged attention
+
+`ops.decode_paged_forward`, `ops.prefill_paged_forward` and `ops.prefill_ragged_forward` run one class per head dim, mask
+mode and KV cache format ([API](/operations/Attention/batch_invariant_attention)). A token's output and LSE keep their bytes
+across the three operations, full and chunked prefill, token-by-token and multi-token decode, isolated, reordered and
+duplicated batches, changed neighbours, another work split of the plan, repeated launches with concurrent work and
+CUDA-graph replays of a fixed launch, for D64, D128 and D256, the causal (with and without a window), non-causal and custom
+mask classes, the LSE and sink members, and the BF16, FP8 E4M3/E5M2, token-head-scaled FP8 and NVFP4 KV classes. Unused
+paged-pool rows hold NaN (large finite codes and scales for NVFP4) in these checks. Outputs stay within the usual tolerance of an fp64 reference and equal FlashInfer's
+`batch_invariant=True` wrappers byte for byte.
+
+The class differs from the `pygraph.sdpa` batch-invariant classes above: bytes are not promised across them, across
+architectures or across a change of the class. BF16 queries and outputs only; positional encodings, soft caps and
+backward are unsupported. The [coverage report](../../test/python/determinism_goldens/README.md#batch-invariant-paged-and-ragged-attention-2026-12-04)
+lists the measured runs.
 
 ## SM90 D512-body additive-bias forward
 

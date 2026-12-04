@@ -393,6 +393,17 @@ quantization/lean_cases.py and its test tests/batch_invariant/test_quant_lean.py
 upstream notice. The cuDNN Frontend port compiles and caches the kernels through its own
 compiler interface and replaces FlashInfer's launch and validation layer.
 
+The batch-invariant attention in python/cudnn/sdpa/batch_invariant/ adapts Apache-2.0 sources from
+FlashInfer at commit 4240c662f91c7cbcb2ac24a8e6b62f6c3479cb4c: the specification, planner, engine, row
+and decode kernel bodies, split-KV fixup and LSE stores from flashinfer/attention/batch_invariant/, its
+wrapper delegate (delegate.py, from wrappers.py), its per-tensor scale rules (scales.py, from neutral.py),
+the device gate and error type from flashinfer/batch_invariant/support.py, and the bf16 K-fold of
+flashinfer/gemm/batch_invariant/spec.py. The row body's structure follows NVIDIA's CUTLASS Blackwell FMHA
+example, as the upstream notice states. Each adapted file keeps its upstream notice. The cuDNN Frontend
+port compiles and caches the kernels through its own compiler interface, gates the device and CuTe DSL
+version before any kernel module loads, and replaces FlashInfer's wrapper layer with the plan and forward
+functions of python/cudnn/sdpa/batch_invariant/api.py.
+
 The BF16 input generator in test/python/gemm/batch_invariant/test_flashinfer_integration.py
 adapts adv_bf16 from tests/gemm/test_batch_invariant_mm_bf16.py at the same
 revision. The fixture selects the device to which the generated inputs are copied.
