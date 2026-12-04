@@ -628,15 +628,22 @@ class TemplateParams:
     pack_whole: bool = False
 
 
-# Decode / MTP graphs (declared S_q, a THD envelope included) at or below this pack a group that does not divide the 64-row
-# tile whole: 64 // G tokens per tile, the rows past (64 // G) * G dead. Longer graphs keep the divisor pack gcd(G, 64),
-# which leaves no dead rows.
-PACK_WHOLE_MAX_S_Q = 16
+# The measured whole-group band: unwindowed exact D128 / D256 MTP graphs (declared S_q, a THD envelope included) pack a
+# group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past (64 // G) * G dead. Every other
+# graph keeps the divisor pack gcd(G, 64), which leaves no dead rows.
+PACK_WHOLE_S_Q = (2, 16)
+PACK_WHOLE_D_SHAPES = frozenset({(128, 128), (256, 256)})
 
 
-def packs_whole_group(qh_per_kh: int, s_q: int, tile_m: int = TILE_M) -> bool:
-    """Whether PackGQA packs the whole non-dividing group for a declared ``s_q`` (the adapter, engines and heuristics ask this)."""
-    return 1 < qh_per_kh <= tile_m and tile_m % qh_per_kh != 0 and 0 < s_q <= PACK_WHOLE_MAX_S_Q
+def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, windowed: bool, tile_m: int = TILE_M) -> bool:
+    """Whether PackGQA packs the whole non-dividing group (the adapter, engines and heuristics ask this)."""
+    return (
+        1 < qh_per_kh <= tile_m
+        and tile_m % qh_per_kh != 0
+        and PACK_WHOLE_S_Q[0] <= s_q <= PACK_WHOLE_S_Q[1]
+        and (d_qk, d_v) in PACK_WHOLE_D_SHAPES
+        and not windowed
+    )
 
 
 def pack_group(qh_per_kh: int, pack_whole: bool, tile_m: int = TILE_M) -> int:
@@ -778,7 +785,7 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         raise ValueError(f"{name} requires uniform FP16 or BF16 Q/K/V/O")
     if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
-        raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}, or a whole group in it")
+        raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
     if params.pack_whole and not (params.pack_gqa and tile_m == TILE_M):
         raise ValueError(f"{name} whole-group PackGQA needs pack_gqa on the 64-row tile")
     if params.sched_policy not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2):

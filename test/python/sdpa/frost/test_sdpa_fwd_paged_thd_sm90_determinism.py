@@ -12,17 +12,17 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason
 
 
 @pytest.mark.parametrize(
-    "dtype_name,d,packed,split_kv,page,h,sq",
+    "dtype_name,d,packed,split_kv,page,h,sq,window",
     [
-        ("float16", 128, False, 1, 16, 8, 33),
-        ("bfloat16", 128, True, 1, 64, 8, 33),
-        ("float16", 128, True, 7, 16, 8, 33),
-        ("bfloat16", 256, True, 3, 8, 8, 33),
-        ("bfloat16", 64, True, 16, 16, 8, 33),
-        # Whole non-dividing groups (an MTP envelope): G6 holds ten tokens per tile, so a 16-token sequence spans two
-        # tiles and a dead row names the next tile's first live token; G5 packs no divisor at all.
-        ("bfloat16", 128, True, 1, 16, 12, 16),
-        ("float16", 128, True, 3, 16, 10, 16),
+        ("float16", 128, False, 1, 16, 8, 33, 700),
+        ("bfloat16", 128, True, 1, 64, 8, 33, 700),
+        ("float16", 128, True, 7, 16, 8, 33, 700),
+        ("bfloat16", 256, True, 3, 8, 8, 33, 700),
+        ("bfloat16", 64, True, 16, 16, 8, 33, 700),
+        # Whole non-dividing groups (an unwindowed MTP envelope): G6 holds ten tokens per tile, so a 16-token sequence spans
+        # two tiles and a dead row names the next tile's first live token; G5 packs no divisor at all.
+        ("bfloat16", 128, True, 1, 16, 12, 16, None),
+        ("float16", 128, True, 3, 16, 10, 16, None),
     ],
     ids=[
         "fp16-d128-unpacked",
@@ -34,7 +34,7 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason
         "fp16-d128-whole-g5-split3",
     ],
 )
-def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq):
+def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq, window):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
 
     dtype = getattr(torch, dtype_name)
@@ -81,7 +81,7 @@ def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq):
                 thd=True,
                 is_causal=True,
                 causal_bottom_right=True,
-                window_size_left=700,
+                window_size_left=window,
                 has_sink=True,
                 seq_kv_lens_present=True,
                 paged_page_size=page,
@@ -93,7 +93,7 @@ def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq):
             api.compile()
             assert api._k_mod.__file__.endswith("sm90/f16_three_wg/kernel.py")
             assert api._k_mod.PARAMS.page_size == page and api._k_mod.PARAMS.thd_varlen and api._k_mod.PARAMS.split_kv == split_kv
-            assert api._k_mod.PARAMS.pack_whole == (packed and 64 % (h // kh) != 0)
+            assert api._k_mod.PARAMS.pack_whole == (packed and window is None and 64 % (h // kh) != 0)
             plans[b] = api
         api = plans[b]
         ws = torch.empty(max(1, api.scratch_workspace_bytes()), dtype=torch.uint8, device="cuda")
@@ -113,7 +113,7 @@ def test_thd_batch_and_golden(dtype_name, d, packed, split_kv, page, h, sq):
             scores = qq @ kk.transpose(-1, -2) * d**-0.5
             diagonal = torch.arange(nq)[:, None] + nk - nq
             keys = torch.arange(nk)[None, :]
-            scores.masked_fill_((keys > diagonal) | (keys < diagonal - 700), -torch.inf)
+            scores.masked_fill_((keys > diagonal) | ((keys < diagonal - window) if window else False), -torch.inf)
             all_scores = torch.cat([scores, sink.cpu().double().view(h, 1, 1).expand(h, nq, 1)], -1)
             ref_o = (all_scores.softmax(-1)[..., :nk].nan_to_num() @ vv).transpose(0, 1)
             ref_lse = all_scores.logsumexp(-1).t()
