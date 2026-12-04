@@ -9,7 +9,8 @@ Each signal path must give the same bytes as the stock dynamic scheduler: the ti
 in which tiles run and the readiness waits differ.  The dGLU with ``use_pdl`` accumulates dprob atomically (deterministic
 dprob is rejected there), so its dprob is compared within ``ATOMIC_DPROB_TOLERANCE``.
 
-L0 keeps one case per behaviour and kernel; the remaining routings, variants and release orders are L1.
+L0 keeps one case per behaviour and kernel; the remaining routings, variants and release orders are L1, and so is the
+slot-release warm stress (500 warm and 500 poisoned launches per schedule).
 """
 
 import pytest
@@ -107,7 +108,7 @@ def test_signal_consumer_with_no_rows_exits(kind, device_layout):
     torch.cuda.synchronize()
 
 
-@pytest.mark.L0
+@pytest.mark.L1
 @pytest.mark.parametrize("schedule", ["cooperative", "pingpong"])
 def test_signal_slot_release_warm_stress(schedule):
     """The claim slot each cluster broadcasts is released only after every value read from it is consumed:
