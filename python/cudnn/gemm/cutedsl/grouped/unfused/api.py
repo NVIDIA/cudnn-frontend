@@ -652,13 +652,15 @@ def grouped_gemm_forward(
 
     ordinal = a_tensor.device.index
     major, minor = device_info(ordinal).compute_capability
-    if has_tcgen05(major):
-        args["use_dynamic_sched"] = bool(use_dynamic_sched)
-        return grouped_gemm_wrapper_sm100(**args)
-    if has_wgmma(major):
-        _check_sm90_arguments(b_ptrs, bias_tensor, c_dtype, d_dtype, vector_f32, use_dynamic_sched)
-        args["use_dynamic_sched"] = True
-        return _grouped_gemm_wrapper(_GroupedGemmSm90, **args)
+    # Support checks, compile, the default stream and the launch follow the operand's GPU; the caller's device is restored.
+    with device_context(ordinal):
+        if has_tcgen05(major):
+            args["use_dynamic_sched"] = bool(use_dynamic_sched)
+            return grouped_gemm_wrapper_sm100(**args)
+        if has_wgmma(major):
+            _check_sm90_arguments(b_ptrs, bias_tensor, c_dtype, d_dtype, vector_f32, use_dynamic_sched)
+            args["use_dynamic_sched"] = True
+            return _grouped_gemm_wrapper(_GroupedGemmSm90, **args)
     raise RuntimeError(f"grouped_gemm_forward requires an SM90 or SM100-class GPU; cuda:{ordinal} is SM{major}{minor}")
 
 
