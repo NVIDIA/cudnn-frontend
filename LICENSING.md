@@ -27,6 +27,12 @@ batch-invariant quantizers, the reduction engine and the floating-point interfac
 quantizers in `test/python/quantize/batch_invariant/lean/` and its case generator adapt FlashInfer's as well. They retain the
 upstream Apache-2.0 license and attribution; entry 12 identifies the sources.
 
+The mixed FP8 K/V path of the SM100 single-Q SDPA forward kernel
+(`python/cudnn/sdpa/fwd/kernels/sm100/d128_f16_single_q/kernel.py`) follows the design of FlashInfer's fp8-KV
+batch-invariant attention (`flashinfer/attention/batch_invariant/blocks/convert.py` at f5eb6dffe, #9290): conversion
+warps fed by a raw FP8 staging buffer that the load warp's TMA fills ahead of them. No FlashInfer code is copied; the
+file carries FlashInfer's copyright line beside NVIDIA's.
+
 ## Apache-2.0 modifications to existing licensed code
 
 The OSS warning cleanup licenses its NVIDIA modifications under Apache-2.0,

@@ -126,6 +126,9 @@ class CfgD128Decode:
     BI: int = 0
     BI_CHUNK_TILES: int = 0
     BI_E2E: int = 0
+    # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
+    CONVERT_WARPS: int = 0
+    CONVERT_WARP_BASE: int = 12
 
 
 @dataclass(frozen=True)
@@ -224,6 +227,9 @@ class CfgD64Decode:
     BI: int = 0
     BI_CHUNK_TILES: int = 0
     BI_E2E: int = 0
+    # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
+    CONVERT_WARPS: int = 0
+    CONVERT_WARP_BASE: int = 12
 
 
 def _bi_fields(params: TemplateParams, d: int) -> dict:
@@ -235,8 +241,16 @@ def _bi_fields(params: TemplateParams, d: int) -> dict:
 
     if d not in (64, 128) or params.ragged_q or params.dtype_kv not in (-1, 0, 1) or (params.thd_varlen and params.split_kv > 1):
         raise ValueError("single-Q batch-invariant: D64 / D128 over half or FP8 K/V; THD queries run fused")
-    # 240 (softmax) + 224 + 40 (the service warps) = 504: the launch's 168 registers x 3 warpgroups.
-    return dict(BI=1, BI_CHUNK_TILES=CHUNK_TILES, BI_E2E=int(e2e_for(d)), CORRECTION_REGS=224)
+    # Half K/V: 240 (softmax) + 224 + 40 (service) = 504, the launch's 168 registers x 3 warpgroups. FP8 K/V adds the
+    # converter warpgroup at 40 (four warpgroups at 128): 240 + 192 + 40 + 40 = 512.
+    return dict(BI=1, BI_CHUNK_TILES=CHUNK_TILES, BI_E2E=int(e2e_for(d)), CORRECTION_REGS=192 if params.dtype_kv in (0, 1) else 224)
+
+
+def _convert_fields(params: TemplateParams) -> dict:
+    """Mixed FP8 K/V: sixteen warps, the fourth warpgroup converting."""
+    if params.dtype_kv not in (0, 1):
+        return {}
+    return dict(CONVERT_WARPS=4, TOTAL_WARPS=16, THREADS_PER_CTA=16 * 32)
 
 
 def _d128_smem_bytes(cfg) -> int:
@@ -264,7 +278,7 @@ def _d128_smem_bytes(cfg) -> int:
     # step's QK^T can overlap the softmax; counted for every quantized row (pessimistic for MXFP8).
     p = cfg.TILES_Q * cfg.TILE_M * cfg.TILE_N * cfg.BPE if cfg.DTYPE_QKV <= 1 else 0
     raw_kv = max(cfg.TILE_N * cfg.TILE_K, cfg.TILE_O * cfg.TILE_N) // cfg.CTA_MMA if cfg.DTYPE_KV in (DTYPE_E4M3, DTYPE_E5M2) and cfg.DTYPE_QKV > 1 else 0
-    return qo + k + v + p + raw_kv
+    return qo + k + v + p + 2 * raw_kv  # one raw FP8 slot each for K and V
 
 
 def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:
@@ -277,7 +291,10 @@ def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:
         (cfg.DTYPE_QKV in (DTYPE_BF16, DTYPE_FP16), "d128 decode: f16/bf16 only (the fp8 families keep the prefill tile)"),
         (cfg.DTYPE_O == cfg.DTYPE_QKV, "d128 decode: DTYPE_O must equal DTYPE_QKV"),
         (cfg.MMA_REGS == cfg.TMALDG_REGS == cfg.TMASTG_REGS == cfg.SCHEDULER_REGS, "d128 decode: MMA/TMALDG/TMASTG/SCHEDULER regs must match"),
-        (cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512, "d128 decode: register budget over 512"),
+        (
+            cfg.MMA_REGS * (1 + cfg.CONVERT_WARPS // 4) + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512,
+            "d128 decode: register budget over 512",
+        ),
         (cfg.MMA_REGS % 8 == 0 and cfg.CORRECTION_REGS % 8 == 0 and cfg.SOFTMAX_REGS % 8 == 0, "d128 decode: per-role regs must be multiples of 8"),
         (cfg.CGA_M == 1 and cfg.CTA_MMA == 1, "d128 decode: one independent CTA per tile (cga1)"),
         (cfg.QO_ALIAS == 1, "d128 decode: Q and O share one SMEM slab (pays for the third KV stage)"),
@@ -289,7 +306,10 @@ def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:
             f"d128 decode: SMEM {_d128_smem_bytes(cfg) // 1024} KiB over the SM100 {_SM100_MAX_DYN_SMEM // 1024} KiB per-CTA cap",
         ),
         (cfg.SOFTMAX_WARPGROUPS == 1 and cfg.CORRECTION_WARPS == 4, "d128 decode: one softmax warpgroup, four correction warps"),
-        (cfg.TOTAL_WARPS == 12 and cfg.THREADS_PER_CTA == 384, "d128 decode: 12 warps / 384 threads"),
+        (
+            cfg.TOTAL_WARPS == 12 + cfg.CONVERT_WARPS and cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS,
+            "d128 decode: 12 warps (+ the converters) / 32 threads each",
+        ),
         (
             cfg.SOFTMAX_WG0_BASE == 0
             and cfg.CORR_WARP_BASE == 4
@@ -351,8 +371,8 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
     dtype_o = params.dtype_qkv if params.dtype_o < 0 else params.dtype_o
     cfg = CfgD128Decode(
         TILE_K=d_qk,
-        # A raw FP8 tile shares the local load warp between K and V. Two
-        # converted stages leave room for that16KiB slab; uniform half keeps3.
+        # FP8 K/V adds one raw slot each for K and V; two converted stages
+        # leave room for them, uniform half keeps three.
         STAGES_KV=3 if d_qk == 128 and params.dtype_kv == -1 else 2,
         DTYPE_KV=params.dtype_kv,
         THD_VARLEN=int(params.thd_varlen),
@@ -388,6 +408,7 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
         PAGE_SIZE=int(params.page_size),
         RAGGED_Q=int(params.ragged_q),
         **_bi_fields(params, d_qk),
+        **_convert_fields(params),
     )
     _validate_cfg_d128_decode(cfg)
     return cfg, _tma_iters(cfg)
@@ -408,7 +429,10 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
         (cfg.DTYPE_QKV in (DTYPE_BF16, DTYPE_FP16), "d64 decode: f16/bf16 only"),
         (cfg.DTYPE_O == cfg.DTYPE_QKV, "d64 decode: DTYPE_O must equal DTYPE_QKV"),
         (cfg.MMA_REGS == cfg.TMALDG_REGS == cfg.TMASTG_REGS == cfg.SCHEDULER_REGS, "d64 decode: MMA/TMALDG/TMASTG/SCHEDULER regs must match"),
-        (cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512, "d64 decode: register budget over 512"),
+        (
+            cfg.MMA_REGS * (1 + cfg.CONVERT_WARPS // 4) + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512,
+            "d64 decode: register budget over 512",
+        ),
         (cfg.MMA_REGS % 8 == 0 and cfg.CORRECTION_REGS % 8 == 0 and cfg.SOFTMAX_REGS % 8 == 0, "d64 decode: per-role regs must be multiples of 8"),
         (cfg.CGA_M == 1 and cfg.CTA_MMA == 1, "d64 decode: one independent CTA per tile (cga1)"),
         (cfg.QO_ALIAS == 1, "d64 decode: Q and O share one SMEM slab"),
@@ -420,7 +444,10 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
             f"d64 decode: SMEM {_d128_smem_bytes(cfg) // 1024} KiB over the SM100 {_SM100_MAX_DYN_SMEM // 1024} KiB per-CTA cap",
         ),
         (cfg.SOFTMAX_WARPGROUPS == 1 and cfg.CORRECTION_WARPS == 4, "d64 decode: one softmax warpgroup, four correction warps"),
-        (cfg.TOTAL_WARPS == 12 and cfg.THREADS_PER_CTA == 384, "d64 decode: 12 warps / 384 threads"),
+        (
+            cfg.TOTAL_WARPS == 12 + cfg.CONVERT_WARPS and cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS,
+            "d64 decode: 12 warps (+ the converters) / 32 threads each",
+        ),
         (
             cfg.SOFTMAX_WG0_BASE == 0
             and cfg.CORR_WARP_BASE == 4
@@ -497,6 +524,7 @@ def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         **_bi_fields(params, 64),
+        **_convert_fields(params),
     )
     _validate_cfg_d64_decode(cfg)
     return cfg, _tma_iters(cfg)
