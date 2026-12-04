@@ -4,6 +4,36 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100/SM103 NVFP4 Q/K + Sage FP8 P/V BSA blk128 forward (2026-12-03)
+
+`block_sparse_attention/cutedsl/test_BSA_nvfp4_forward.py` exercises the public
+`block_sparse_attention_nvfp4_forward` API (`sparse_block_size=128`, MHA,
+`D=128`, forward only), the private pure CuTe DSL NVFP4/Sage-V quantizer, and
+the SM100/SM103 blk128 kernel across fixed/variable block counts, `block_sizes`
+ranks 1–3, non-aligned tails, `kv_splits` 1/2/3/4/8, compile-cache reuse across
+dynamic shapes, zero host-sync execution, and CUDA Graph capture/replay.
+
+Determinism coverage:
+
+- `test_sm100_nvfp4_public_replay_determinism` compares raw output bytes over
+  eight launches with fresh allocations and concurrent side-stream CUDA work
+  across fixed-full, variable-partial, split-KV (`kv_splits=4`), and
+  multi-wave (`S=2048, H=8`) configurations, checking against an independent
+  FP32 sparse reference and confirming inputs are not mutated.
+- `test_sm100_nvfp4_quantized_batch_invariance` verifies bitwise batch
+  invariance of `_bsa_attn_fwd_sm100_nvfp4_blk128` (`kv_splits=1, 2`) when
+  quantized payloads and scales are held fixed across solo, packed, reordered,
+  changed-neighbor, and duplicated batches. The public BF16 wrapper remains
+  **Replay only** because the Sage FP8 V scale is reduced across the batch.
+
+Measured on NVIDIA B300 SXM6 AC (SM103, cc 10.3) with PyTorch 2.14.1+cu130,
+cuDNN 9.24.0, and CuTe DSL 4.8.1 (CUDA 13.4): **39 passed, 0 skipped** across
+`-m "L0 or L1"` (`test_BSA_nvfp4_forward.py`), **96 passed** in
+`core/test_import_boundaries.py`, **90 passed, 13 skipped** in
+`block_sparse_attention/cutedsl/test_BSA_api.py` (`-m L0`), and
+`scripts/check_python_invariants.py` clean. SM100 (cc 10.0) runtime remains
+**unverified** in this run. No backward kernel is provided for this API.
+
 ### SM107 packed D192/V128 forward
 
 The dedicated D192 two-CTA body matches both existing O and Stats fixtures.

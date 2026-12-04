@@ -82,6 +82,7 @@ _LAZY_EXPORTS = {
     "block_sparse_attention_forward": ("cudnn.block_sparse_attention", "block_sparse_attention_forward"),
     "block_sparse_attention_backward": ("cudnn.block_sparse_attention", "block_sparse_attention_backward"),
     "block_sparse_attention_fp8_forward": ("cudnn.block_sparse_attention", "block_sparse_attention_fp8_forward"),
+    "block_sparse_attention_nvfp4_forward": ("cudnn.block_sparse_attention", "block_sparse_attention_nvfp4_forward"),
     "block_sparse_attention_backward_metadata": ("cudnn.block_sparse_attention", "block_sparse_attention_backward_metadata"),
     "kpage_prepare_layout": ("cudnn.block_sparse_attention", "kpage_prepare_layout"),
     "KPageLayout": ("cudnn.block_sparse_attention", "KPageLayout"),
