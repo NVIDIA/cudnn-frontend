@@ -2616,10 +2616,15 @@ def _sm100_d128_pair_spec() -> EngineSpec:
     )
 
 
+_SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128))
+
+
 def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     """The Hopper chain serves dense compact-BSHD half-precision graphs: unmasked or causal in either alignment, MHA or an integral head ratio."""
     from .d128_contract import validate_dense_bounds, validate_relay_launch
 
+    if (facts.d_qk, facts.d_v) not in _SM90_HEAD_PAIRS:
+        return f"the SM90 backward chain serves (D_QK, D_V) in {_SM90_HEAD_PAIRS}; graph has ({facts.d_qk}, {facts.d_v})"
     if facts.thd or facts.padded:
         return "the SM90 backward chain serves dense graphs without padding masks"
     if facts.bottom_right and facts.s_q > facts.s_kv:
@@ -2644,7 +2649,7 @@ def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[
 
 
 def _sm90_spec() -> EngineSpec:
-    """Hopper dense d64 / d128 backward: the key-owner kernel with the ordered dQ relay (cc 9.0 only).
+    """Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the ordered dQ relay (cc 9.0 only).
 
     Every request runs the same ordered chain, so the row claims ``deterministic`` for free; the row is opt-in
     (``EngineSlot.opt_in``).
@@ -2654,7 +2659,8 @@ def _sm90_spec() -> EngineSpec:
         capabilities=Capabilities(
             sm_lo=90,
             sm_hi=90,
-            d=frozenset({64, 128}),
+            d=frozenset({64, 128, 192}),
+            dqk_ge_dv=True,
             causal=True,
             bottom_right=True,
             deterministic=True,

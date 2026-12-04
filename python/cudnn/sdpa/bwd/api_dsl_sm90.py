@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Hopper dense d64 / d128 backward: the key-owner kernel with the ordered dQ relay behind one prepared pointer entry."""
+"""Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the ordered dQ relay behind one prepared pointer entry."""
 
 import math
 from contextlib import nullcontext
@@ -15,7 +15,8 @@ SM90_DSL_FLOOR = (4, 8, 0)
 
 
 class SdpaBwdDslSm90(SdpaBwdDsl):
-    """Dense compact-BSHD MHA / GQA / MQA at D64 / D128 on cc 9.0: unmasked or causal in either alignment, BF16 / FP16.
+    """Dense compact-BSHD MHA / GQA / MQA at D64 / D128 / D_QK 192 with D_V 128 on cc 9.0: unmasked or causal in either
+    alignment, BF16 / FP16.
 
     The key-owner kernel accumulates dK / dV in registers and adds its dQ partials in a fixed per-query-tile turn
     order, so every request, deterministic or not, runs the same bitwise-repeatable chain; the workspace holds the
@@ -126,8 +127,9 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
             require(desc.device == self.q_desc.device, f"{role} must reside on {self.q_desc.device}")
         b, h, sq, d = self.q_desc.shape
         bk, hk, sk, dk = self.k_desc.shape
+        dv = self.v_desc.shape[3]
         require(not self.causal_bottom_right or sq <= sk, "unpadded bottom-right causal requires S_q <= S_kv")
-        require(d == dk and d in (64, 128), "D_QK and D_V must equal 64 or 128")
+        require(d == dk and (d, dv) in ((64, 64), (128, 128), (192, 128)), "(D_QK, D_V) must be (64, 64), (128, 128) or (192, 128)")
         require(b == bk and hk > 0 and h % hk == 0, "Q and KV require equal batch counts and an integral head ratio")
         try:
             validate_dense_bounds(b, h, sq, sk, None)
@@ -144,14 +146,16 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
             else:
                 kv = role in ("k", "v", "dk", "dv")
                 s = sk if kv else sq
-                expected = (b, hk if kv else h, s, d)
+                width = dv if role in ("v", "o", "do", "dv") else d
+                expected = (b, hk if kv else h, s, width)
                 require(tuple(desc.shape) == expected and desc.dtype == self.dtype, f"{role} must have shape {expected} and Q's dtype")
                 require(
-                    _same_geometry((desc.shape, desc.stride), (expected, (s * expected[1] * d, d, expected[1] * d, 1))), f"{role} must use compact BSHD storage"
+                    _same_geometry((desc.shape, desc.stride), (expected, (s * expected[1] * width, width, expected[1] * width, 1))),
+                    f"{role} must use compact BSHD storage",
                 )
         self.batch_size, self.h_q, self.h_kv = b, h, hk
         self.s_q_max, self.s_k_max = sq, sk
-        self.head_dim_qk = self.head_dim_v = d
+        self.head_dim_qk, self.head_dim_v = d, dv
         self.scale_softmax = d**-0.5 if self.scale_softmax is None else float(self.scale_softmax)
         require(math.isfinite(self.scale_softmax) and self.scale_softmax > 0, "attn_scale must be finite and positive")
         self._implementation = RELAY

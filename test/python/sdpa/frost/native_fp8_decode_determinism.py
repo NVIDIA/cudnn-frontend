@@ -104,7 +104,7 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
         atol = max(0.04, 3 * floor) if out_dtype in (torch.float8_e4m3fn, torch.float8_e5m2) else 0.04
         torch.testing.assert_close(t["o"].cpu().double(), scaled, atol=atol, rtol=0)
         if stats:
-            torch.testing.assert_close(t["lse"].cpu().double(), lse * (1.4426950408889634 if log2 else 1), atol=0.0006, rtol=0)
+            torch.testing.assert_close(t["lse"].cpu().double(), lse * (1.4426950408889634 if log2 else 1), atol=0.01 if d == 256 else 0.0006, rtol=0)
         if amax:
             assert abs(t["amax"].item() - expected.abs().max().item()) <= 0.03
         return outputs(t)
@@ -140,11 +140,12 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
                 # The fixed implementation record the graph engine binds before support: it owns the packing contract.
                 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_dual_kv.contract import Geometry as DualKv
                 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_multi_q.contract import Geometry as MultiQ
+                from cudnn.sdpa.fwd.kernels.sm100.d256_fp8_single_q.contract import Geometry as D256
 
-                api._selected_kernel = DualKv() if body == "dual_kv" else MultiQ(d_flavor=d, cga=1)
+                api._selected_kernel = {"dual_kv": DualKv(), "d256": D256()}.get(body) or MultiQ(d_flavor=d, cga=1)
             api.check_support()
             api.compile()
-            assert api._k_mod.__file__.endswith(f"sm100/d128_fp8_{body}/kernel.py")
+            assert api._k_mod.__file__.endswith("sm100/d256_fp8_single_q/kernel.py" if body == "d256" else f"sm100/d128_fp8_{body}/kernel.py")
             if body == "swap_ab":
                 assert api._k_mod.STAGES == 5 and api._k_mod.COLS == 8
             assert api._amax_folded_out == (not amax)
@@ -225,8 +226,9 @@ def test_replay_batch(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
     [
         ("dual_kv", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 128, 4),
         ("multi_q", torch.float8_e5m2, torch.float8_e4m3fn, 8, 10, 64, 1),
+        ("d256", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 256, 2),
     ],
-    ids=["dual_kv-g6-q4-split4", "multi_q-d64-g10-q8"],
+    ids=["dual_kv-g6-q4-split4", "multi_q-d64-g10-q8", "d256-g6-q4-split2"],
 )
 def test_whole_group_replay_batch(body, dtype, out_dtype, sq, h, d, split):
     """Groups that do not divide the 128-row tile pack whole; the dead tail rows leave every live row's bytes unchanged."""
