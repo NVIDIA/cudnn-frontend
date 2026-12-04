@@ -341,6 +341,13 @@ class ExecConfig:
     declared_token_slack: int = 0
     te_layout: str = None
     te_bind_natural: bool = False
+    # Paged forward under a left window: NaN-fill every K/V pool page wholly before the first key ANY query row of its
+    # request sees (the pages serving engines recycle behind a sliding window, #3194).
+    paged_nan_before_window: bool = False
+    # Paged forward: NaN-fill the unwritten rows past seq_len_kv inside each request's last live page.
+    paged_nan_tail_rows: bool = False
+    # Request the BATCH_INVARIANT numerical note on the graph under test (exec_sdpa_every_plan).
+    batch_invariant: bool = False
 
     @property
     def is_train(self):

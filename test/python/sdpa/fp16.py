@@ -216,6 +216,15 @@ def _fold_attn_scale_into_q(cfg, q):
         q.mul_(prefold_factor(ATTN_SCALE))
 
 
+def _first_visible_keys(cfg):
+    """Per batch, the first key any query row sees under the left window (the reference's mask: row r sees key c
+    when c - r > offset - left_bound, offset = S_kv - S_q under BOTTOM_RIGHT, else 0)."""
+    lens_q = cfg.seq_len_q if cfg.is_padding else [cfg.s_q] * cfg.batches
+    lens_kv = cfg.seq_len_kv if cfg.is_padding else [cfg.s_kv] * cfg.batches
+    bottom_right = cfg.diag_align == cudnn.diagonal_alignment.BOTTOM_RIGHT
+    return [max(0, ((n_kv - n_q) if bottom_right else 0) - cfg.left_bound + 1) if n_q else 0 for n_q, n_kv in zip(lens_q, lens_kv)]
+
+
 def allocate_tensors(cfg, rng_data_gen, perf=False):
     allocs = {}
     origins = cfg.ragged_origin_rows or {}
@@ -375,8 +384,10 @@ def allocate_tensors(cfg, rng_data_gen, perf=False):
         # strides at graph build.  The reference reads the dense K/V, so neither changes it.
         poison = cfg.seq_len_kv if (getattr(cfg, "paged_nan_dead_pages", False) and cfg.is_padding) else None
         pool_layout = getattr(cfg, "paged_pool_layout", None) or "hnd"
-        container_k, page_table_k = create_container_and_page_table(allocs[TensorUid.k][0], cfg.block_size, seq_lens=poison, layout=pool_layout)
-        container_v, page_table_v = create_container_and_page_table(allocs[TensorUid.v][0], cfg.block_size, seq_lens=poison, layout=pool_layout)
+        first = _first_visible_keys(cfg) if getattr(cfg, "paged_nan_before_window", False) else None
+        tail = cfg.seq_len_kv if getattr(cfg, "paged_nan_tail_rows", False) else None
+        container_k, page_table_k = create_container_and_page_table(allocs[TensorUid.k][0], cfg.block_size, seq_lens=poison, layout=pool_layout, first_keys=first, tail_lens=tail)
+        container_v, page_table_v = create_container_and_page_table(allocs[TensorUid.v][0], cfg.block_size, seq_lens=poison, layout=pool_layout, first_keys=first, tail_lens=tail)
         allocs[TensorUid.container_k] = (container_k, None, None)
         allocs[TensorUid.container_v] = (container_v, None, None)
         allocs[TensorUid.page_table_k] = (page_table_k, None, None)
@@ -1216,7 +1227,10 @@ def _plan_label(graph):
 def _declare_graph_under_test(cfg, tensors, cudnn_handle, max_t_q, max_t_kv):
     """The un-planned graph under test (the forward for inference, else the backward), its pack and knob grid."""
     if cfg.is_infer:
-        return (*create_forward_graph(cfg, tensors, cudnn_handle, plan=False), FWD_KNOB_GRID)
+        graph, pack = create_forward_graph(cfg, tensors, cudnn_handle, plan=False)
+        if cfg.batch_invariant:
+            graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+        return graph, pack, FWD_KNOB_GRID
     return (*create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv, plan=False), BWD_KNOB_GRID)
 
 
@@ -1409,11 +1423,27 @@ def _capacity_above_buffers(cfg):
     return _thd_bwd(cfg) and cfg.declared_token_slack > 0
 
 
+def _paged_window_nan(cfg, cc):
+    """A served case of test_sdpa_paged_window_recycled_pages_*: the batch-invariant class is served on SM90, and on
+    cc 10.0 / 10.3 below d256."""
+    if not cfg.paged_nan_before_window:
+        return False
+    return not cfg.batch_invariant or cc == (9, 0) or (cc in _SM10X and cfg.d_qk != 256)
+
+
 def _natural_packed_dense_fwd(cfg):
     return cfg.te_bind_natural and cfg.is_infer and not cfg.is_ragged and cfg.te_layout not in (None, "sbhd")
 
 
 KNOWN_ISSUES = [
+    # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V.
+    KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant),
+    KnownIssue(
+        "#3194",
+        r"^sdpa_fwd_sm(80|90|100|107|120)_",
+        r"mismatches",
+        lambda cfg, cc: _paged_window_nan(cfg, cc) and not (cc == (12, 0) and cfg.d_qk == 256),
+    ),
     # cuDNN backend: runtime-compiled engines return NaN for attn_scale <= 0 (eng8 is correct). No backend
     # engine serves the d512 backward these graphs use, so that cell never reaches it.
     KnownIssue("NVBug 7197634", r"^eng9_", r"mismatches", lambda cfg, cc: cc == (9, 0) and _nonpositive_scale(cfg) and cfg.is_infer and not cfg.is_ragged),
