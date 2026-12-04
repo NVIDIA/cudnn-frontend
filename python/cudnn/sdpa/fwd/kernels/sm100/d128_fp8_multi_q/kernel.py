@@ -140,6 +140,8 @@ from cudnn.frost.tile_dsl.scheduler import (
 )
 from cudnn.frost.tile_dsl.pointwise import (
     exp2_mixed,
+    exp2_land_e4m3x16,
+    f16x2_sum_to_f32_pair,
     fmax_f32,
     opaque_f32_zero,
     # cc10.0: the MASK_NONE fast path uses manual tcgen05_ld + row_max_reduction.
@@ -226,6 +228,21 @@ _E2E_ENABLED = bool(PARAMS.exp2_fma_split)
 # software row_max_reduction (default 0).  api_dsl sets it from the device
 # capability at compile time; a distinct value is a distinct specialization.
 FUSED_LDTM_STAT = int(PARAMS.fused_ldtm_stat)
+# P for unmasked E4M3 tiles without MUFU, on cc10.3+ (P in TMEM) at d128 (d64 gains nothing): the idea is TRT-LLM DeCo-Attention's I-ExpCast.
+_P_LAND = STORAGE_DTYPE == cutlass.Float8E4M3FN and bool(FUSED_LDTM_STAT) and getattr(PARAMS, "d_flavor", CFG.TILE_K) != 64
+
+
+def _land_chunk(chunk_S):
+    """E4M3 P words (16) and the FP32 row-sum pair of one 64-column chunk, from the shifted log2 scores."""
+    groups = [exp2_land_e4m3x16(tuple(cutlass.Float32(chunk_S[16 * g + i]) for i in range(16))) for g in (0, 1, 2, 3)]
+    words = [w[j] for w, _ in groups for j in (0, 1, 2, 3)]
+    sums = [sm for _, sm in groups]
+    p01 = f16x2_sum_to_f32_pair(sums[0], sums[1])
+    p23 = f16x2_sum_to_f32_pair(sums[2], sums[3])
+    pair = cutlass.Vector.from_elements((p01[0] + p23[0], p01[1] + p23[1]), cutlass.Float32)
+    return cutlass.Vector.from_elements(tuple(words), cutlass.Int32), pair
+
+
 # Retry form of the per-KV-step RING waits (K/V/Q full and empty, S done, P ready,
 # stats full and empty, O empty): ``spin=True`` is the hint-less spin -- one divergent
 # SYNCS.PHASECHK plus a branch on sm_100a, the cuDNN fprop kernel's own shape --
@@ -686,6 +703,9 @@ def _kernel(
     scale_softmax_log2 = cute.math.abs(scale_softmax_log2 * _dsc_q * _dsc_k)
     o_scale_fused = o_scale_fused * _dsc_v * _scl_o
 
+    # Stats and split partials carry the row sum: they keep the exact exp2.
+    p_land = _P_LAND and lse_tensor is None and not _FP32_PARTIALS
+
     # Service roles form one warpgroup and must release at one common
     # instruction before branching into MMA, load, store and scheduler.
     if warp_idx >= CFG.MMA_WARP_ID:
@@ -711,6 +731,7 @@ def _kernel(
             leader_cta_id=leader_cta_id,
             cta_in_pair=cta_in_pair,
             qh_per_kh=qh_per_kh,
+            p_land=p_land,
         )
 
     elif warp_idx >= CFG.SOFTMAX_WG1_BASE and warp_idx < CFG.SOFTMAX_WG1_BASE + CFG.SOFTMAX_WG_WARPS:
@@ -733,6 +754,7 @@ def _kernel(
             leader_cta_id=leader_cta_id,
             cta_in_pair=cta_in_pair,
             qh_per_kh=qh_per_kh,
+            p_land=p_land,
         )
 
     elif warp_idx >= CFG.CORR_WARP_BASE and warp_idx < CFG.CORR_WARP_BASE + CFG.CORRECTION_WARPS:
@@ -2153,6 +2175,7 @@ def _softmax_kv_body(
     sP_sub_base,
     p_row,
     p_free_phase,
+    p_land: cutlass.Constexpr[bool],
 ):
     """Per-kv-iter softmax body; returns updated (total_max, total_sum).
 
@@ -2168,6 +2191,7 @@ def _softmax_kv_body(
     """
     tmem_S_off = LAYOUT.S0_OFF if sub_tile_id == 0 else LAYOUT.S1_OFF
     tmem_P_off = LAYOUT.P0_OFF if sub_tile_id == 0 else LAYOUT.P1_OFF
+    LAND = p_land and not apply_mask  # masked tiles keep exp2: a row there can hold one key, which the landing's P error would not average out
     stats_off = LAYOUT.STATS_OFF + sub_tile_id * LAYOUT.STATS_STRIDE
     CHUNK = 64
     P_COLS_PER_CHUNK = CHUNK // 4
@@ -2295,14 +2319,17 @@ def _softmax_kv_body(
     chunk_S_0 = reg_S[0:CHUNK].vec
     # exp2 split: the _E2E_PAIRS[chunk] columns on the FMA pipe, the rest on MUFU (see _E2E_FREQ).  Gated per arch
     # at trace time (_E2E_ENABLED): off, both chunks are the plain MUFU exp2 -- the develop spelling.
-    if cutlass.const_expr(_E2E_ENABLED):
+    if cutlass.const_expr(LAND):
+        chunk_P_0_fp8, hoisted_sum = _land_chunk(chunk_S_0)
+    elif cutlass.const_expr(_E2E_ENABLED):
         chunk_P_0 = exp2_mixed(chunk_S_0, _E2E_PAIRS[0], CHUNK)
     else:
         chunk_P_0 = cute.math.exp2(chunk_S_0, fastmath=True)
     if cutlass.const_expr(N_CHUNKS != 2):
         cute.arch.barrier_arrive(barrier_id=8 + (1 - sub_tile_id), number_of_threads=256)
     # Hoist chunk-0 sum before cast to overlap with cast's FFMA chain.
-    hoisted_sum = row_reduction_pair(chunk_P_0)
+    if cutlass.const_expr(not LAND):
+        hoisted_sum = row_reduction_pair(chunk_P_0)
     if cutlass.const_expr(P_IN_SMEM):
         # P goes to SMEM.  The previous step's PV may still be reading this tile (its QK^T no longer
         # orders it, see _mma_warp_group): wait for that BMM2 to complete first -- normally long done.
@@ -2311,7 +2338,8 @@ def _softmax_kv_body(
         nvvm.fence_proxy("async.shared", space="cta")
         bars.mb_bmm2_ready[sub_tile_id * N_CHUNKS + 0].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
     else:
-        chunk_P_0_fp8 = chunk_P_0.to(STORAGE_DTYPE)
+        if cutlass.const_expr(not LAND):
+            chunk_P_0_fp8 = chunk_P_0.to(STORAGE_DTYPE)
         nvvm.tcgen05_st(
             "32x32b",
             nvvm.make_tmem_ptr(p_addr_base, cutlass.Float32),
@@ -2323,7 +2351,9 @@ def _softmax_kv_body(
     deferred_P_1 = None
     if cutlass.const_expr(N_CHUNKS == 2):
         chunk_S_1 = reg_S[CHUNK : 2 * CHUNK].vec
-        if cutlass.const_expr(_E2E_ENABLED):
+        if cutlass.const_expr(LAND):
+            chunk_P_1_fp8, sum_1 = _land_chunk(chunk_S_1)
+        elif cutlass.const_expr(_E2E_ENABLED):
             deferred_P_1 = exp2_mixed(chunk_S_1, _E2E_PAIRS[1], CHUNK)
         else:
             deferred_P_1 = cute.math.exp2(chunk_S_1, fastmath=True)
@@ -2334,7 +2364,8 @@ def _softmax_kv_body(
             nvvm.fence_proxy("async.shared", space="cta")
             bars.mb_bmm2_ready[sub_tile_id * N_CHUNKS + 1].arrive(leader_cta_id=leader_cta_id, cta_group=CFG.CTA_MMA)
         else:
-            chunk_P_1_fp8 = deferred_P_1.to(STORAGE_DTYPE)
+            if cutlass.const_expr(not LAND):
+                chunk_P_1_fp8 = deferred_P_1.to(STORAGE_DTYPE)
             nvvm.tcgen05_st(
                 "32x32b",
                 nvvm.make_tmem_ptr(
@@ -2348,7 +2379,7 @@ def _softmax_kv_body(
 
     new_p_sum_pair = hoisted_sum
     if cutlass.const_expr(N_CHUNKS == 2):
-        new_p_sum_pair = new_p_sum_pair + row_reduction_pair(deferred_P_1)
+        new_p_sum_pair = new_p_sum_pair + (sum_1 if cutlass.const_expr(LAND) else row_reduction_pair(deferred_P_1))
     alpha_pair = cutlass.Vector.from_elements((alpha, alpha), cutlass.Float32)
     total_sum = total_sum * alpha_pair + new_p_sum_pair
 
@@ -2374,6 +2405,7 @@ def _softmax_warp_group(
     leader_cta_id,
     cta_in_pair,
     qh_per_kh,
+    p_land: cutlass.Constexpr[bool],
 ):
     """Softmax warp group: online softmax per kv iter, one lane per S_acc row.
 
@@ -2504,6 +2536,7 @@ def _softmax_warp_group(
                             sP_sub_base,
                             p_row,
                             p_free_phase,
+                            p_land,
                         )
                     else:
                         if (kv_tile < bounds.unmasked_lo) | (kv_tile >= bounds.unmasked_hi):
@@ -2523,6 +2556,7 @@ def _softmax_warp_group(
                                 sP_sub_base,
                                 p_row,
                                 p_free_phase,
+                                p_land,
                             )
                         else:
                             total_max, total_sum = _softmax_kv_body(
@@ -2541,6 +2575,7 @@ def _softmax_warp_group(
                                 sP_sub_base,
                                 p_row,
                                 p_free_phase,
+                                p_land,
                             )
                 p_free_phase = p_free_phase ^ 1
                 bars.mb_stat_empty[sub_tile_id].wait(stat_empty_phase, spin=SPIN_RING_WAITS)
@@ -2565,6 +2600,7 @@ def _softmax_warp_group(
                     sP_sub_base,
                     p_row,
                     p_free_phase,
+                    p_land,
                 )
                 p_free_phase = p_free_phase ^ 1
                 bars.mb_stat_empty[sub_tile_id].wait(stat_empty_phase, spin=SPIN_RING_WAITS)
@@ -2589,6 +2625,7 @@ def _softmax_warp_group(
                     sP_sub_base,
                     p_row,
                     p_free_phase,
+                    p_land,
                 )
                 p_free_phase = p_free_phase ^ 1
                 bars.mb_stat_empty[sub_tile_id].wait(stat_empty_phase, spin=SPIN_RING_WAITS)
@@ -2612,6 +2649,7 @@ def _softmax_warp_group(
                     sP_sub_base,
                     p_row,
                     p_free_phase,
+                    p_land,
                 )
                 p_free_phase = p_free_phase ^ 1
                 bars.mb_stat_empty[sub_tile_id].wait(stat_empty_phase, spin=SPIN_RING_WAITS)
@@ -2635,6 +2673,7 @@ def _softmax_warp_group(
                     sP_sub_base,
                     p_row,
                     p_free_phase,
+                    p_land,
                 )
                 p_free_phase = p_free_phase ^ 1
                 bars.mb_stat_empty[sub_tile_id].wait(stat_empty_phase, spin=SPIN_RING_WAITS)
