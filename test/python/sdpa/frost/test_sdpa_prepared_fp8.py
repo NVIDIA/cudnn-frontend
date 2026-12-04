@@ -192,12 +192,13 @@ def _reference(bufs, *, thd, b=2, sq=128, skv=128):
     def dense(x, h, seq):
         return x.reshape(b, seq, h, x.shape[-1]).transpose(1, 2).float() if thd else x.float()
 
-    q = dense(bufs["q"], 4, sq) * bufs["descale_q"]
-    k = dense(bufs["k"], 2, skv).repeat_interleave(2, 1) * bufs["descale_k"]
-    v = dense(bufs["v"], 2, skv).repeat_interleave(2, 1) * bufs["descale_v"]
+    hq, hk = (4, 2) if thd else (bufs["q"].shape[1], bufs["k"].shape[1])
+    q = dense(bufs["q"], hq, sq) * bufs["descale_q"]
+    k = dense(bufs["k"], hk, skv).repeat_interleave(hq // hk, 1) * bufs["descale_k"]
+    v = dense(bufs["v"], hk, skv).repeat_interleave(hq // hk, 1) * bufs["descale_v"]
     scores = q @ k.transpose(-1, -2) / math.sqrt(bufs["q"].shape[-1])
     if "sinks" in bufs:
-        scores_with_sink = torch.cat((scores, bufs["sinks"].view(1, 4, 1, 1).expand(b, 4, sq, 1)), dim=-1)
+        scores_with_sink = torch.cat((scores, bufs["sinks"].view(1, hq, 1, 1).expand(b, hq, sq, 1)), dim=-1)
         out = scores_with_sink.softmax(-1)[..., :-1] @ v
         lse = scores_with_sink.logsumexp(-1)
     else:
@@ -208,8 +209,8 @@ def _reference(bufs, *, thd, b=2, sq=128, skv=128):
     if "gate" in bufs:
         out *= torch.sigmoid(bufs["gate"].float())
     if thd:
-        out = out.transpose(1, 2).reshape(b * sq, 4, bufs["v"].shape[-1])
-        lse = lse.transpose(1, 2).reshape(b * sq, 4)
+        out = out.transpose(1, 2).reshape(b * sq, hq, bufs["v"].shape[-1])
+        lse = lse.transpose(1, 2).reshape(b * sq, hq)
     return out, lse, am
 
 

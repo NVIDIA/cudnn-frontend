@@ -112,8 +112,6 @@ def mismatch(implementation, facts, knobs):
         elif facts.thd:
             if knobs is not None and (knobs.split_kv or 1) <= 1:
                 return "small-head shared single-Q THD requires split-KV"
-        elif facts.has_paged_kv:
-            return "dense paged small-head queries use the native SM107 body"
     cga = explicit_geometry(implementation, facts, knobs).cga
     if knobs is not None and knobs.cga not in (None, cga):
         return f"the selected shared body requires TILE_CGA_M={cga}"

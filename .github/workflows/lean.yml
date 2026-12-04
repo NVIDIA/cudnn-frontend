@@ -25,6 +25,11 @@ jobs:
     # Draft PRs are skipped; marking one ready for review runs the check.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The release archive itself (lean + lake), checked against its digest; no installer script runs.
+      LEAN_VERSION: "4.15.0"
+      LEAN_SHA256: af71a2569a9f68337de2434829b3008cd8e32c436e9cb6bd8c84a2c2ba3585c9
     defaults:
       run:
         working-directory: formal/sdpa_batch_invariant
@@ -32,9 +37,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install the pinned Lean toolchain
         run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
-          sh elan-init.sh -y --default-toolchain "$(cat lean-toolchain)" --no-modify-path
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}"
+          curl -sSfL -o "$RUNNER_TEMP/lean.tar.zst" "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst"
+          echo "${LEAN_SHA256}  $RUNNER_TEMP/lean.tar.zst" | sha256sum -c -
+          tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/lean-${LEAN_VERSION}-linux/bin" >> "$GITHUB_PATH"
       - name: Build and check the axiom policy
         run: |
           lake build

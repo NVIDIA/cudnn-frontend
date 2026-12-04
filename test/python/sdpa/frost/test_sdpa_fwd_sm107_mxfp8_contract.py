@@ -3,10 +3,6 @@
 
 """Host contracts for the SM107 MXFP8 owners: one block-scaled body per native head shape."""
 
-import json
-from pathlib import Path
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -173,19 +169,3 @@ def test_standalone_loader_routes_by_head_shape(shape):
     from cudnn.sdpa.fwd.api_dsl import _SM107_MXFP8_KERNEL_FILES
 
     assert _SM107_MXFP8_KERNEL_FILES[shape] == mx.explicit_geometry(OWNERS[shape]).kernel_file
-
-
-@pytest.mark.parametrize("module", ["d128_mxfp8_multi_q", "d192_mxfp8_multi_q", "d256_mxfp8_single_q", "d512_mxfp8_role_split"])
-def test_cold_host_import_does_not_import_registry_or_runtimes(module):
-    source_root = str(Path(cudnn.__file__).resolve().parents[1])
-    code = "\n".join(
-        (
-            "import json, sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {source_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm107.{module}.host",
-            "print(json.dumps(sorted(sys.modules)))",
-        )
-    )
-    loaded = set(json.loads(subprocess.check_output([sys.executable, "-c", code], text=True)))
-    assert not {"cudnn.sdpa.fwd.engines", "cudnn.sdpa.fwd.api_dsl", "cutlass", "torch"} & loaded

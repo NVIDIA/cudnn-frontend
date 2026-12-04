@@ -43,6 +43,7 @@ from .kernels.sm90.f16_three_wg import contract as _sm90_three_wg_owner
 from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi_owner
 from .kernels.sm90.d128_f16_multi_q import contract as _sm90_d128_owner
 from cudnn.sdpa import graph_analyzer as ga
+from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole
 from cudnn.sdpa.fwd.config_sm80 import graph_tile_domains as _sm80_graph_tile_domains
 from cudnn.sdpa.fwd.config_sm100 import (
     d256_mxfp8_pair_leg,
@@ -109,6 +110,7 @@ from .kernels.sm100.d256_mxfp8_single_q.contract import (
 )
 from .kernels.sm100.d256_fp8_single_q.contract import (
     NAME as _D256_FP8_SINGLE_Q,
+    in_domain as _sm100_d256_fp8_domain,
     mismatch as _d256_fp8_implementation_mismatch,
 )
 from .kernels.sm100.d512_fp8_role_split.contract import (
@@ -125,6 +127,7 @@ from .kernels.sm107.d128_fp8_swap_ab import contract as _sm107_swap_fp8_owner
 from .kernels.sm107 import mxfp8_contract as _sm107_mxfp8
 from .kernels.sm100.d128_fp8_dual_kv import contract as _small_fp8_dual_kv
 from .kernels.sm100.d128_fp8_swap_ab import contract as _small_fp8_swap_ab
+from .kernels.sm100.small_fp8_contract import in_domain as _sm100_small_fp8_domain
 from .kernels.sm100.d192_f16_multi_q import contract as _d192_half_multi_q
 from .kernels.sm100.d128_f16_single_q import contract as _half_single_q
 from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi_owner
@@ -420,7 +423,8 @@ class Capabilities:
     rng_dump: bool = False
     score_max: bool = False  # per-row/tile score-max side output
     score_sum_exp: bool = False  # per-row/tile sum-of-exp side output
-    dynamic_scale: bool = False
+    # Device ccs where the row serves a runtime attn_scale (a pass-by-value FP32 scalar read at every execute).
+    dynamic_scale: frozenset = frozenset()
     unfuse_fma: bool = False
     # Stats written as (max + ln(sum_exp)) * log2(e) (sdpa(stats_use_log2=True)): the
     # kernel epilogue (or the split-KV combine) scales the LSE by log2(e).
@@ -460,10 +464,8 @@ class Capabilities:
     # SUPPORT_MATRIX_TRACKER.md for this scope and the remaining sibling gaps;
     # thd=True alone does not promise support for padding between sequences.
     thd: bool = False
-    # cu_seq_len_q / cu_seq_len_kv (B+1,) prefix sums (cuDNN 9.24+). Serving
-    # rows consume the form on THD host-side (lens = adjacent differences of
-    # the inherent tolist); dense cu graphs stay declined until the kernels
-    # grow a CU read mode (len = cu[b+1] - cu[b]) — see mismatch().
+    # INT32 (B+1,) prefixes, read on device. THD and dense storage have
+    # independent lowerings; a THD claim alone does not enable dense readers.
     cu_seq_len: bool = False
     # Dense padded + stats: the per-batch seq_len_q LSE trim (padded q-rows
     # write LSE=-inf / O=0, cuDNN >= 9.14). Every kernel carries the dense
@@ -777,8 +779,11 @@ class Capabilities:
     # the launch. WHICH plans it does so for is the implementation's own check in mismatch(). APPENDED after sm_extra
     # (append-only contract above).
     cluster_reduces: frozenset[bool] = frozenset({False})
+    # Dense (B+1,) prefixes read on device (cu_seq_len covers THD only). APPENDED after cluster_reduces (append-only
+    # contract above).
+    dense_cu_seq_len: bool = False
     # The row computes the batch-invariant class and serves exactly the graphs that request the BATCH_INVARIANT
-    # numerical note (SdpaGraphFacts.batch_invariant). APPENDED after cluster_reduces (append-only contract above).
+    # numerical note (SdpaGraphFacts.batch_invariant). APPENDED after dense_cu_seq_len (append-only contract above).
     batch_invariant: bool = False
 
 
@@ -1314,6 +1319,52 @@ def _sm120_tile_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts",
     return None
 
 
+def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
+    """Whether a packed GQA group must divide tile_m (``pack_gqa_requires_divisible``).
+
+    The Rubin half policy row is not an engine: it answers for the fixed body
+    its packed d32-d256 set resolves to, so candidate generation and the study
+    keys follow the owner's packing contract.
+    """
+    if not capabilities.pack_gqa_requires_divisible:
+        return False
+    if capabilities.implementation == _half_single_q.NAME:
+        # The single-Q body packs the whole group on its D128 flavor (dead tail rows) but for windowed launches below one
+        # wave; D64 keeps the divisor rule.
+        return not (64 < max(facts.d_qk, facts.d_v) <= 128 and _single_q_packs_whole(facts))
+    if capabilities.implementation:
+        return capabilities.pack_gqa_requires_divisible
+    if capabilities.sm_lo != 107:
+        # The SM100 / SM103 FP8 policy row answers for its d64 / d128 / d256 per-tensor bodies, which pack the whole group.
+        if capabilities.is_fp8 and not capabilities.is_mxfp8:
+            return not (_sm100_small_fp8_domain(facts) or _sm100_d256_fp8_domain(facts))
+        # The SM100 / SM103 half row lowers a CGA 1 D128 packed set past swap-AB's eight live columns onto the single-Q
+        # tile; it answers for its whole-group form on decode-shaped graphs (S_q tokens within one 128-row tile).
+        g = facts.h_q // facts.h_kv if facts.h_kv else 0
+        return not (
+            100 <= capabilities.sm_lo
+            and capabilities.sm_hi < 107
+            and not (capabilities.is_fp8 or capabilities.is_mxfp8)
+            and 64 < max(facts.d_qk, facts.d_v) <= 128
+            and (knobs is None or knobs.cga in (None, 1))
+            and 1 < g <= 128
+            and 8 < facts.s_q * g
+            and facts.s_q <= 128 // g
+            and _single_q_packs_whole(facts)
+        )
+    if capabilities.is_fp8 or capabilities.is_mxfp8 or not _sm107_shared_half.in_domain(facts):
+        return True
+    try:
+        geometry = select_sm107_half_geometry(facts, replace(knobs or SdpaFwdKnobs(), pack_gqa=True))
+    except ValueError:
+        return True
+    return getattr(geometry, "pack_gqa_requires_divisible", True)
+
+
+def _single_q_packs_whole(facts) -> bool:
+    return decode_tile_packs_whole(facts.b, facts.h_kv, facts.window_left is not None, facts.device_sm_count or 0)
+
+
 def pack_gqa_partial(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
     """Whether the flavor this graph lowers onto packs a proper divisor of a
     GQA group that does not divide tile_m (``pack_gqa_partial_d_shapes``).
@@ -1553,12 +1604,14 @@ def native_d512_dense_leg(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
     )
 
 
-def native_d192_paged_leg(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
-    return capabilities.sm_lo == 107 and _config_sm107.supports_native_d192_paged(
+def native_d192_multi_q_leg(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
+    return capabilities.sm_lo == 107 and _config_sm107.supports_native_d192_multi_q(
         _selected_d_shape(capabilities, facts, knobs),
         device_cc=facts.device_cc,
         fp8=facts.is_fp8 or facts.is_mxfp8,
         paged=facts.has_paged_kv,
+        thd=facts.thd,
+        pack_gqa=knobs is not None and knobs.pack_gqa,
         cga=knobs.cga if knobs is not None else None,
         split_kv=(knobs.split_kv or 1) if knobs is not None else 1,
     )
@@ -1946,6 +1999,30 @@ def _bias_arm_decline(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
     return None
 
 
+def sm90_wide_head_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
+    """Why the SM90 row declines a graph past D 512 (exact MLA decode only, config_sm90.head_dims_mismatch), or None."""
+    from cudnn.sdpa.fwd.config_sm90 import head_dims_mismatch
+
+    return head_dims_mismatch(
+        facts.d_qk,
+        facts.d_v,
+        h_kv=facts.h_kv,
+        s_q=facts.s_q,
+        thd=facts.thd,
+        sink=facts.has_sink,
+        bias=facts.has_bias,
+        causal=facts.causal,
+        bottom_right=facts.bottom_right,
+        windowed=facts.window_left is not None or facts.right_band_widening,
+    )
+
+
+# The runtime attn_scale (Capabilities.dynamic_scale) on the SM100 half rows, by the parts where each row ran within 1.05x of
+# the backend on TransformerEngine's THD graphs (or the backend has no plan).
+_RUNTIME_SCALE_CCS_SM100 = frozenset({(10, 0)})
+_RUNTIME_SCALE_CCS_SM100_D512 = frozenset({(10, 0), (10, 3)})
+
+
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> Optional[str]:
     """First reason this engine is not a candidate for these facts and tuning
     knobs, or ``None`` when lowering should perform the final feasibility check.
@@ -1967,6 +2044,11 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return f"knob request is a {type(knobs).__name__}, not SdpaFwdKnobs — wrong operation's vocabulary"
     if knobs is not None and knobs.kv_chunk_split and not capabilities.batch_invariant:
         return "KV_CHUNK_SPLIT=1 (one absolute KV chunk per CTA) is a placement of the batch-invariant rows; this engine has no such form"
+    if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:
+        # The launch checks below must see the split count lower() launches: the graph's absolute chunk count.
+        for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):
+            if capabilities.implementation == owner.NAME and owner.split_domain(facts):
+                knobs = replace(knobs, split_kv=owner.chunk_count(facts))
     if knobs is not None and knobs.cluster_reduce and True not in capabilities.cluster_reduces:
         return "CLUSTER_K_REDUCE=1 (the split-KV partials reduced inside the launch) is a form of the SM100 D256 swap-AB split decode tile; this engine has no such form"
     delegated = (facts.d_qk, facts.d_v)
@@ -2085,28 +2167,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         reason = _sm120_quant_general_mismatch(capabilities.implementation, facts, knobs)
         if reason is not None:
             return reason
-    if capabilities.sm_lo == 90 and not capabilities.implementation and _sm90_d64_owner.in_domain(facts):
-        # The historical policy selects the one-WG body for nonpaged D64.
+    if capabilities.sm_lo == 90 and not capabilities.implementation and _sm90_d64_owner.in_domain(facts) and not facts.has_sink:
+        # Nonpaged D64 without a sink keeps the one-WG body, which neither packs nor splits; with a sink only the three-WG body serves it.
         why = _sm90_d64_owner.declaration_mismatch(facts)
         if why is not None:
             return why
+        if isinstance(knobs, SdpaFwdKnobs) and (knobs.pack_gqa or (knobs.split_kv or 1) > 1):
+            return "SM90 nonpaged D64 without a sink runs the one-WG body: PACK_GQA and SPLIT_KV are not available"
     if capabilities.sm_lo == 90 and facts.d_qk > 512:
-        from cudnn.sdpa.fwd.config_sm90 import head_dims_mismatch
-
-        reason = head_dims_mismatch(
-            facts.d_qk,
-            facts.d_v,
-            h_q=facts.h_q,
-            h_kv=facts.h_kv,
-            s_q=facts.s_q,
-            page_size=facts.page_size if facts.has_paged_kv else 0,
-            thd=facts.thd,
-            sink=facts.has_sink,
-            bias=facts.has_bias,
-            causal=facts.causal,
-            bottom_right=facts.bottom_right,
-            windowed=facts.window_left is not None or facts.right_band_widening,
-        )
+        reason = sm90_wide_head_mismatch(facts)
         if reason is not None:
             return reason
     if (
@@ -2170,9 +2239,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             and not (facts.is_fp8 or facts.is_mxfp8)
             and facts.has_paged_kv
             and _selected_d_shape(capabilities, facts, knobs) == (192, 128)
-            and not native_d192_paged_leg(capabilities, facts, knobs)
+            and not native_d192_multi_q_leg(capabilities, facts, knobs)
         ):
-            return "native SM107 paged D192/V128 requires two CTAs and no split"
+            return "native SM107 paged D192/V128 requires two CTAs and packed dense queries for splitting"
         if knobs.warp_spec_cfg == 1 and not supports_native_d128_single_q(
             (facts.d_qk, facts.d_v),
             device_cc=facts.device_cc,
@@ -2249,6 +2318,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 cga=knobs.cga,
                 thd=facts.thd,
             )
+            and not native_d192_multi_q_leg(capabilities, facts, knobs)
             and not _config_sm107.supports_native_d512_dense_pack_split(
                 _selected_d_shape(capabilities, facts, knobs),
                 device_cc=facts.device_cc,
@@ -2258,7 +2328,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 cga=knobs.cga,
             )
         ):
-            return "Rubin half PackGQA requires paged KV, the D128 packed split, an unsplit dense or ragged D128 GQA graph without the pre-folded scale, dense D512, or the d256 decode tile (a decode-shaped graph: S_q x G packed rows within its routed envelope)"
+            return "Rubin half PackGQA requires paged KV, the D128 packed split, an unsplit dense or ragged D128 GQA graph without the pre-folded scale, dense D192/D512, or the d256 decode tile (a decode-shaped graph: S_q x G packed rows within its routed envelope)"
         if (
             facts.attn_scale_prefolded
             and capabilities.sm_lo == 107
@@ -2496,9 +2566,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             and capabilities.sm_lo == 107
             and not (facts.is_fp8 or facts.is_mxfp8)
             and _selected_d_shape(capabilities, facts, knobs) == (192, 128)
-            and not native_d192_paged_leg(capabilities, facts, knobs)
+            and not native_d192_multi_q_leg(capabilities, facts, knobs)
         ):
-            return "SM107 half D192 PackGQA requires paged KV, two CTAs and no split"
+            return "SM107 half D192 PackGQA requires two CTAs and either dense queries or unsplit paged KV"
         if knobs.pack_gqa and capabilities.pack_gqa_d_shapes is not None:
             # _selected_d_shape, not the raw dims: the FP8 rows carry
             # d_pad_multiple=16, so an inexact graph (D=112) lowers onto the
@@ -2525,6 +2595,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                     cga=knobs.cga,
                     split_kv=knobs.split_kv or 1,
                 )
+                and not _config_sm107.supports_paged_thd_pack_gqa(
+                    _selected_d_shape(capabilities, facts, knobs),
+                    device_cc=facts.device_cc,
+                    fp8=facts.is_fp8 or facts.is_mxfp8,
+                    thd=facts.thd,
+                    paged=facts.has_paged_kv,
+                    split_kv=knobs.split_kv or 1,
+                    cga=knobs.cga,
+                )
             ):
                 return "Rubin half PackGQA at D256 is wired on the decode tile (a decode-shaped dense graph: S_q x G packed rows within its routed envelope) and on the paged half THD prefill (CGA2, unsplit) only; the dense d256 prefill kernel runs unpacked"
         if knobs.pack_gqa:
@@ -2542,6 +2621,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                     split_kv=knobs.split_kv or 1,
                 )
                 and not decode_tile
+                and not _config_sm107.supports_paged_thd_pack_gqa(
+                    _selected_d_shape(capabilities, facts, knobs),
+                    device_cc=facts.device_cc,
+                    fp8=facts.is_fp8 or facts.is_mxfp8,
+                    thd=facts.thd,
+                    paged=facts.has_paged_kv,
+                    split_kv=knobs.split_kv or 1,
+                    cga=knobs.cga,
+                )
             ):
                 return "SM107 D256 PackGQA requires exact paged half THD with CGA2 and no split, or the d256 decode tile (a decode-shaped dense graph: S_q x G packed rows within its routed envelope)"
             if (
@@ -2559,6 +2647,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                     split_kv=knobs.split_kv or 1,
                 )
                 and (facts.d_qk, facts.d_v) not in capabilities.thd_pack_gqa_d_shapes
+                and not _config_sm107.supports_paged_thd_pack_gqa(
+                    _selected_d_shape(capabilities, facts, knobs),
+                    device_cc=facts.device_cc,
+                    fp8=facts.is_fp8 or facts.is_mxfp8,
+                    thd=facts.thd,
+                    paged=facts.has_paged_kv,
+                    split_kv=knobs.split_kv or 1,
+                    cga=knobs.cga,
+                )
             ):
                 return "PackGQA is not supported for this THD/ragged flavor (except the decode tile's ragged-Q leg)"
             if capabilities.is_mxfp8 and facts.o_block_scale:
@@ -2611,7 +2708,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             # SM80 maps each MMA row to (query, subhead), so a group may
             # straddle tile boundaries without padding or a divisibility rule.
             _sm80_packs_across_tiles = capabilities.sm_lo == 80 and facts.h_kv > 0 and facts.h_q > 0 and facts.h_q % facts.h_kv == 0
-            _requires_divisible = capabilities.pack_gqa_requires_divisible
+            _requires_divisible = pack_gqa_requires_divisible(capabilities, facts, knobs)
             if (
                 not pack_gqa_supported(facts.h_q, facts.h_kv, _pg_tile_m, partial=_partial, requires_divisible=_requires_divisible)
                 and not _decode_packs_whole_group
@@ -2710,7 +2807,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "native D576x512 THD split requires the matching cuDNN Frontend native extension"
     if facts.thd and _selected_d_shape(capabilities, facts, knobs) in capabilities.thd_excluded_d_shapes:
         return "this native head-dimension flavor requires dense Q; THD origins are not wired"
-    if facts.thd and capabilities.thd_d_shapes is not None and (facts.d_qk, facts.d_v) not in capabilities.thd_d_shapes:
+    if (
+        facts.thd
+        and capabilities.thd_d_shapes is not None
+        and (facts.d_qk, facts.d_v) not in capabilities.thd_d_shapes
+        and not _config_sm107.supports_paged_thd_envelope(
+            _selected_d_shape(capabilities, facts, knobs), device_cc=facts.device_cc, fp8=facts.is_fp8 or facts.is_mxfp8, paged=facts.has_paged_kv
+        )
+    ):
         return f"THD (ragged) rides the packed native-tile leg on this engine (shapes {sorted(capabilities.thd_d_shapes)}); the head-dim envelope is dense-only"
     if facts.thd and capabilities.sm_lo == 107 and not (facts.is_fp8 or facts.is_mxfp8) and (facts.d_qk, facts.d_v) == (64, 64):
         if _selected_d_shape(capabilities, facts, knobs) != (64, 64) or not _config_sm107.supports_native_d64_pack(
@@ -2854,7 +2958,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         (facts.has_kv_mask, capabilities.kv_mask, "kv_mask"),
         (facts.has_score_max, capabilities.score_max, "score_max output"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp output"),
-        (facts.dynamic_scale, capabilities.dynamic_scale, "tensor attn_scale"),
+        (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
         (facts.scale == 0.0, capabilities.zero_scale, "attn_scale = 0"),
         (facts.has_unfuse_fma, capabilities.unfuse_fma, "unfuse_fma"),
         (facts.has_stats_log2, capabilities.stats_log2, "stats_use_log2 (base-2 stats)"),
@@ -2873,6 +2977,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     ):
         if fact and not cap:
             return f"graph uses {label}, which this engine does not support"
+    if facts.dynamic_scale:
+        reason = ga.runtime_scale_decline(facts)
+        if reason is not None:
+            return reason
 
     if facts.has_score_max or facts.has_score_sum_exp:
         # The score side outputs are a dense-row store of the prefill epilogue (the row-level flags
@@ -2961,7 +3069,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             and _selected_d_shape(capabilities, facts, knobs) in ((512, 512), SM100_NATIVE_D576_SHAPE)
             and not native_d512_dense_leg(capabilities, facts, knobs)
         ):
-            return "native SM107 half paged D512/D576 requires dense Q and two-CTA MMA"
+            return "native SM107 half paged D512/D576 requires the two-CTA 2x2 body"
         if capabilities.sm_lo == 120:
             reason = _prepared_decline_reason(capabilities, facts, knobs.split_kv if knobs is not None else None)
             if reason is not None:
@@ -2999,10 +3107,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             and not (_mixed_fp8_kv(capabilities, facts) and (facts.d_qk, facts.d_v) == (256, 256))
             and not native_d512_dense_leg(capabilities, facts, knobs)
             and not d256_decode_tile_served(capabilities, facts, knobs)
-            and not native_d192_paged_leg(capabilities, facts, knobs)
+            and not native_d192_multi_q_leg(capabilities, facts, knobs)
         ):
             # knobs None = the facts-only question: SOME packing rides the tile (the packed form alone past 32 unpacked rows)
-            return "Rubin paged KV requires THD queries, native dense half D64/D128, native half D192/V128 with two CTAs and no split, or a decode-shaped half D256 graph"
+            return "Rubin paged KV requires THD queries, native dense half D64/D128, native half D192/V128 with two CTAs on supported packed or unsplit records, or a decode-shaped half D256 graph"
         # Served by the PAGED_KV specialization of the f16/bf16 kernels on the
         # flavors in paged_d_shapes and of the d128 per-tensor FP8 kernel (the
         # fp8 row's paged_d_shapes; config_sm100._validate_params mirrors these
@@ -3115,14 +3223,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return f"negative diagonal_band_right_bound ({band_facts.right_bound}) is not supported"
 
     if facts.has_cu_seq_len:
-        # cu_seq_len_* ((B+1,) prefix sums, cuDNN 9.24+). The THD lowering
-        # consumes either length form host-side; the dense kernels' CU read
-        # mode (len = cu[b+1] - cu[b]) is not plumbed yet, so dense cu graphs
-        # stay declined even on serving rows.
         if not capabilities.cu_seq_len:
             return "graph uses cu_seq_len_q / cu_seq_len_kv, which this engine does not support"
-        if not facts.thd:
+        if not facts.thd and not capabilities.dense_cu_seq_len:
             return "cu_seq_len_* on dense graphs is not supported yet (kernel CU read mode not plumbed)"
+        if not facts.thd and not facts.padded:
+            return "dense cu_seq_len_* requires a padding mask"
+        if not facts.thd and facts.has_paged_kv:
+            return "dense cu_seq_len_* with paged KV is not supported yet"
         if (facts.seq_q_t is not None and facts.cu_seq_q_t is not None) or (facts.seq_kv_t is not None and facts.cu_seq_kv_t is not None):
             return "seq_len_* and cu_seq_len_* on the same side is ambiguous (backend precedence is not replicated here)"
 
@@ -3444,6 +3552,8 @@ def _sm100_d192_half_specs():
         single_q,
         implementation=_sm100_bi_owner.NAME,
         d_shapes=bi_shapes,
+        d_pad_multiple=0,  # exact D64 and D128, no envelope
+        mixed_fp8_kv_d_shapes=frozenset(),
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
         pack_gqa_d_shapes=bi_shapes,
@@ -3501,10 +3611,12 @@ def _sm100_small_half_specs():
         implementation=_small_half_multi_q.NAME,
         d_shapes=shapes,
         d_envelope_floors=(),
+        dynamic_scale=_RUNTIME_SCALE_CCS_SM100,
     )
     quadrant = replace(
         multi_q,
         implementation=_half_quadrant.NAME,
+        dynamic_scale=frozenset(),
         d_shapes=frozenset({(64, 64)}),
         dense_only_d_shapes=frozenset(),
         mixed_fp8_kv_d_shapes=frozenset(),
@@ -3570,7 +3682,7 @@ def _sm100_d512_specs():
         pack_gqa_partial_d_shapes=None,
         thd_pack_gqa_d_shapes=frozenset(),
     )
-    two_by_two = replace(base, implementation=_D512_TWO_BY_TWO, tile_ms=frozenset({64}), cgas=frozenset({2, 4}))
+    two_by_two = replace(base, implementation=_D512_TWO_BY_TWO, tile_ms=frozenset({64}), cgas=frozenset({2, 4}), dynamic_scale=_RUNTIME_SCALE_CCS_SM100_D512)
     return (
         EngineSpec(
             _D512_ROLE_SPLIT,
@@ -3615,7 +3727,7 @@ def _sm100_d256_specs():
         tile_ns_by_d_shape=(),
         sched_policies_by_d_shape=(),
     )
-    lookahead = replace(base, implementation=_D256_LOOKAHEAD, cgas=frozenset({2}), tile_ms=frozenset({128}))
+    lookahead = replace(base, implementation=_D256_LOOKAHEAD, cgas=frozenset({2}), tile_ms=frozenset({128}), dynamic_scale=_RUNTIME_SCALE_CCS_SM100)
     swap_ab = replace(
         base,
         implementation=_D256_SWAP_AB,
@@ -3654,6 +3766,7 @@ def _sm100_d256_specs():
         split_kv_supported=False,
         split_d_shapes=frozenset(),
         zero_scale=False,  # the class needs a positive scale
+        dynamic_scale=frozenset(),  # nor a runtime one: its sign is unknown at build
         batch_invariant=True,
     )
     return (
@@ -3962,6 +4075,7 @@ def _sm107_half_specs():
                 d_shapes=body_shapes.get(name, frozenset({(32, 32), (64, 64), (128, 128), (192, 128)})),
                 epilogue_gate=name in (_sm107_mid_half.LOOKAHEAD, _sm107_mid_half.SWAP_AB),
                 epilogue_gate_d_shapes=(base.epilogue_gate_d_shapes if name in (_sm107_mid_half.LOOKAHEAD, _sm107_mid_half.SWAP_AB) else None),
+                pack_gqa_requires_divisible=name not in _sm107_small_half.IMPLEMENTATIONS or _sm107_small_half.pack_gqa_requires_divisible(name),
                 score_max=name == _sm107_small_half.MULTI_Q,
                 score_sum_exp=name == _sm107_small_half.MULTI_Q,
                 score_stats_d_shapes=base.score_stats_d_shapes if name == _sm107_small_half.MULTI_Q else None,
@@ -4025,7 +4139,7 @@ def _sm107_wide_half_specs():
         pack_gqa_partial_d_shapes=None,
         split_kv_supported=False,
     )
-    two_by_two = replace(base, implementation=_sm107_wide_half.TWO_BY_TWO, tile_ms=frozenset({64}), cgas=frozenset({2, 4}))
+    two_by_two = replace(base, implementation=_sm107_wide_half.TWO_BY_TWO, tile_ms=frozenset({64}), cgas=frozenset({2, 4}), dynamic_scale=frozenset({(10, 7)}))
     return tuple(
         EngineSpec(
             caps.implementation,
@@ -4441,6 +4555,7 @@ def _sm100_small_fp8_specs():
         cgas_by_d_shape=(((64, 64), frozenset({1})),),
         split_cgas_by_d_shape=(),
         swap_abs=frozenset(),
+        pack_gqa_requires_divisible=False,
     )
     multi_q = replace(base, implementation=_small_fp8_multi_q.NAME)
     dual_kv = replace(
@@ -4590,6 +4705,7 @@ def _sm100_d256_fp8_spec() -> EngineSpec:
         cgas_by_d_shape=(),
         split_cgas_by_d_shape=(),
         swap_abs=frozenset(),
+        pack_gqa_requires_divisible=False,
     )
     return EngineSpec(_D256_FP8_SINGLE_Q, capabilities, partial(lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
 
@@ -4652,7 +4768,7 @@ def _sm107_small_fp8_specs():
     swap = replace(
         base,
         implementation=_sm107_swap_fp8_owner.NAME,
-        d_shapes=d128,
+        d_shapes=shapes,
         paged_kv=False,
         paged_d_shapes=frozenset(),
         thd=False,
@@ -5009,6 +5125,7 @@ def _sm80_spec() -> EngineSpec:
             paged_kv=True,
             independent_paged_pool_counts=True,
             cu_seq_len=True,
+            dense_cu_seq_len=True,
             sink=True,
             stats=True,
             stats_log2=True,
@@ -5327,7 +5444,7 @@ def lower_dsl_prefill(
     # graph carrying per-batch Q lengths compiles the kernel's trim
     # specialization (every kernel has one), and execute forwards the buffer
     # (THD sources cu_seqlens from it instead).
-    seq_q_lens_present = facts.padded and not facts.thd and facts.seq_q_t is not None
+    seq_q_lens_present = facts.padded and not facts.thd and (facts.seq_q_t is not None or facts.cu_seq_q_t is not None)
     api_cls = _adapter(api_type)
     _ctor_params = _parameter_names(api_cls.__init__)
     _exec_params = _parameter_names(api_cls.execute)
@@ -5350,8 +5467,8 @@ def lower_dsl_prefill(
         # THD carries Q lengths via cu_seqlens; support is selected per native
         # flavor above because only kernels with a quantized Q-length ABI consume it.
         seq_q_lens_present=seq_q_lens_present,
-        # cu_seq_len form (THD-only; the probe declined dense cu graphs): the
-        # adapter's seq-lens execute arguments carry (B+1,) prefix sums.
+        # The selected length form is static; execute binds the original
+        # (B,) lengths or (B+1,) prefixes without host reads or conversion.
         cu_seq_q_lens=facts.cu_seq_q_t is not None,
         cu_seq_kv_lens=facts.cu_seq_kv_t is not None,
         has_sink=facts.has_sink,
@@ -5544,7 +5661,7 @@ def lower_dsl_prefill(
             facts.thd
             and facts.epilogue_gate_t is None
             and lowering_row_name == "sdpa_fwd_prefill_sm107"
-            and (api._rubin_native_d64_pack_leg() or api._rubin_native_d192_paged_leg())
+            and (api._rubin_native_d64_pack_leg() or api._rubin_native_d192_multi_q_leg())
         )
         or (
             facts.thd
@@ -5585,9 +5702,19 @@ def lower_dsl_prefill(
             facts.thd
             and lowering_row_name == "sdpa_fwd_prefill_sm107"
             and api.flavor == (512, 512)
-            and not facts.has_paged_kv
+            and (not facts.has_paged_kv or api._rubin_native_d512_leg())
             and facts.epilogue_gate_t is None
             and api.split_kv == 1
+        )
+        or (
+            # The SM100 lookahead over page pools (shared on Rubin), at D256 and its envelopes (D192/V192).
+            facts.thd
+            and (lowering_row_name == "sdpa_fwd_prefill_sm107" or (lowering_row_name == "sdpa_fwd_prefill_sm100" and facts.device_cc in _THD_ORIGIN_CCS))
+            and api.flavor == (256, 256)
+            and facts.has_paged_kv
+            and not (facts.is_fp8 or facts.is_mxfp8)
+            and facts.epilogue_gate_t is None
+            and (api.split_kv == 1 or api.packed_thd_split)
         )
         or (
             facts.thd
@@ -5629,12 +5756,34 @@ def lower_dsl_prefill(
             facts.thd
             and lowering_row_name == "sdpa_fwd_prefill_sm90"
         )
+        or (
+            # The SM100 batch-invariant class lowers every THD graph to the fused one-CTA single-Q leg, which reads each
+            # port's origins whatever its head grouping, sink or window.
+            facts.thd
+            and getattr(selected_kernel, "implementation", None) == _sm100_bi_owner.NAME
+        )
     ):
         from .thd_origins import graph_origin_specs
 
         api._thd_origin_specs = graph_origin_specs(facts)
         if lowering_row_name == "sdpa_fwd_prefill_sm90" and all(origin is None for origin in api._thd_origin_specs):
             api._thd_origin_specs = None  # no port binds offsets: the packed layout and its B + 3 maps
+    if (
+        facts.thd
+        and getattr(api, "pack_gqa", False)
+        and getattr(api, "_thd_origin_specs", None) is None
+        and _config_sm107.supports_paged_thd_pack_gqa(
+            getattr(api, "flavor", None),
+            device_cc=facts.device_cc,
+            fp8=facts.is_fp8 or facts.is_mxfp8,
+            thd=True,
+            paged=facts.has_paged_kv,
+            split_kv=getattr(api, "split_kv", None) or 1,
+            cga=getattr(api, "cga", None),
+        )
+    ):
+        # Packing over page pools addresses Q/O/Stats only through the physical origins; never fall back to prefix(lengths).
+        raise NotImplementedError("packed THD over page pools on SM107 lowers only with physical Q/O/Stats origins")
     if facts.shape_overrides:
         reason = _prepared_decline_reason(spec.capabilities, facts, getattr(api, "split_kv", 1))
         if reason is not None:
@@ -5730,6 +5879,8 @@ def lower_dsl_prefill(
         descale_k=facts.descale_k_t,
         descale_v=facts.descale_v_t,
         scale_o=facts.scale_o_t,
+        descale_s=facts.descale_s_t,
+        scale_s=facts.scale_s_t,
         # The gate tail's G is a REQUIRED bound operand; its virtual O_v and s
         # never are (facts.o_t already points at the mul output).
         gate=facts.epilogue_gate_t,
@@ -5746,8 +5897,12 @@ def lower_dsl_prefill(
         ragged_v=getattr(facts.v_t, "ragged_offset", None) if facts.thd else None,
         ragged_o=getattr(facts.o_t, "ragged_offset", None) if facts.thd else None,
         ragged_stats=getattr(facts.stats_t, "ragged_offset", None) if (facts.thd and facts.stats_t is not None) else None,
+        attn_scale=facts.scale_t,
     )
     thd_decode_leg = bool(getattr(api, "thd_decode_leg", False))
+    if facts.dynamic_scale and not getattr(api, "runtime_scale_sign", False):
+        # The adapter compiled a placeholder scale; only a kernel that takes a signed runtime scale may serve the graph.
+        raise NotImplementedError("this plan's kernel takes a static attn_scale only")
 
     def _ir_view(buf, dim, stride):
         """Reinterpret a variant-pack buffer through the IR tensor's dim/stride.
@@ -5820,6 +5975,8 @@ def lower_dsl_prefill(
                 ("descale_k", binding.descale_k),
                 ("descale_v", binding.descale_v),
                 ("scale_o", binding.scale_o),
+                ("descale_s", binding.descale_s),
+                ("scale_s", binding.scale_s),
                 # Block-scaled O: the SF_O output travels with the quantized operands.
                 ("sf_o", binding.sf_o),
             )
@@ -5874,7 +6031,11 @@ def lower_dsl_prefill(
             # Stats-less graphs bind lse_tensor=None: every adapter here is
             # lse_optional (the kernel compiles the LSE store out) — no dummy.
             lse_tensor=resolved.get(id_stats) if id_stats is not None else None,
-            scale_softmax=None if facts.attn_scale_prefolded else facts.scale,  # the fold: Q carries the scale
+            scale_softmax=(
+                ga.read_runtime_scale_buffer(_need(resolved, facts.scale_t, "attn_scale"))
+                if facts.dynamic_scale
+                else None if facts.attn_scale_prefolded else facts.scale  # the fold: Q carries the scale
+            ),
             sinks=_need(resolved, sink_src, "sink_token") if sink_src is not None else None,
             seq_kv_lens=seq_kv_buf,
             seq_q_lens=seq_q_buf if forward_seq_q else None,
@@ -5954,6 +6115,7 @@ def lower_dsl_prefill(
 
         _execute.prepared = PreparedSm80Launch(api._sm80_spec, binding)
         _execute.default_stream = lambda: api._get_default_stream(None)
+    runtime_scale = api.runtime_scale_arg if facts.dynamic_scale else None
     if _prepared_decline_reason(spec.capabilities, facts, getattr(api, "split_kv", 1)) is None:
         # The prepared launch (cudnn.sdpa.fwd.prepared): the plan binds the normalized VariantPack itself.
         # THD: the f16 ragged plan without a gate. Dense: the f16 plan whose declared Q/K/V/O layouts TMA
@@ -5963,7 +6125,12 @@ def lower_dsl_prefill(
         if facts.thd and getattr(api, "_thd_spec", None) is not None:
             # The selected adapter has built a THD launch. Its concrete LSE
             # layout and quantization determine whether the binder can rebind.
-            _execute.prepared = PreparedThdLaunch(api._thd_spec, binding, stats_stride_override=spec.packed_hn_stats_override and facts.shape_overrides)
+            _execute.prepared = PreparedThdLaunch(
+                api._thd_spec,
+                binding,
+                stats_stride_override=spec.packed_hn_stats_override and facts.shape_overrides,
+                runtime_scale=runtime_scale,
+            )
         elif getattr(api, "_dense_spec", None) is not None:
             # Dense plans, and the decode tile's ragged-Q leg (a dense split
             # launch whose Q / O / Stats rows come from the bound ragged offsets).
@@ -5973,6 +6140,7 @@ def lower_dsl_prefill(
                 seq_kv_src=seq_kv_src,
                 seq_q_src=seq_q_src if seq_q_lens_present or getattr(api, "_ragged_q_lens", 0) else None,
                 gate_src=gate_src,
+                runtime_scale=runtime_scale,
             )
         if _execute.prepared is not None:
             _execute.default_stream = lambda: api._get_default_stream(None)
@@ -6009,10 +6177,10 @@ def engine_name(
 def _sm120_fp8_spec() -> EngineSpec:
     """SM120 per-tensor FP8 engine (E4M3/E5M2 in + scalar descales, FP16/BF16/FP8 out).
 
-    P quantization is stateless: a baked 2^4 cast bias preserves fp8 precision
-    and is canceled in the epilogue. Graph Scale_S/Descale_S operands are
-    accepted and ignored; they do not change the mathematical attention gain.
-    Q/K/V descales and Scale_O remain runtime device scalars.
+    P quantization is stateless: a baked 2^8 cast bias preserves fp8 precision
+    and is canceled in the epilogue. Graph Scale_S * Descale_S scales O, as on
+    the backend engines. Q/K/V descales, Scale_O and the S pair remain runtime
+    device scalars.
 
     Same mma.sync architecture as the f16 SM120 cell with the MMA lowered to
     m16n8k32 e4m3; ``descale_q*descale_k`` folds into the softmax scale and
@@ -6177,7 +6345,7 @@ def _sm90_spec() -> EngineSpec:
             thd=True,
             cu_seq_len=True,
             split_kv_supported=True,
-            split_d_shapes=packed_split_shapes,
+            split_d_shapes=packed_split_shapes | {(64, 64)},
             skv_tile=0,
             layouts=frozenset({"bshd", "dense_flex"}),
             sched_policies=frozenset({SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2}),
@@ -6190,7 +6358,7 @@ def _sm90_spec() -> EngineSpec:
             cgas=frozenset({1}),
             pack_gqas=frozenset({False, True}),
             pack_gqa_partial_d_shapes=packed_split_shapes,
-            pack_gqa_d_shapes=packed_split_shapes,
+            pack_gqa_d_shapes=packed_split_shapes | {(64, 64)},
             softmax_precisions=frozenset({cudnn.data_type.FLOAT}),
             # Additive bias: mismatch's SM90 bias block keeps it dense, nonpaged, unsplit and unpacked; the D64 row
             # below clears it and the D128 row keeps it in the Q/K/V dtype.
@@ -6235,7 +6403,7 @@ def _sm90_specs():
                 cu_seq_len=False,
                 right_band_widening=False,
                 swa=False,
-                padded=False,
+                padded=owner is _sm90_d128_owner,
                 paged_kv=False,
                 sink=False,
                 # The dedicated D128 body stages a bias tile in the Q/K/V dtype only; an FP32 bias keeps engine 20540.
@@ -6253,6 +6421,9 @@ def _sm90_specs():
         three_wg,
         implementation=_sm90_bi_owner.NAME,
         split_d_shapes=frozenset(shape for shape in three_wg.d_shapes if max(shape) <= 256),
+        # 64: the three-WG body; 128: the D128 body's placement (the owner keeps it to that body's domain).
+        tile_ms=frozenset({64, 128}),
+        tile_ns=frozenset({64, 128}),
         bias=False,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,

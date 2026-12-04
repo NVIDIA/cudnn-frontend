@@ -13,6 +13,7 @@ with the ordered fixup.
 from dataclasses import dataclass, replace
 
 from ..d128_f16_single_q import batch_invariant as _class
+from cudnn.sdpa.fwd.config_common import pack_gqa_supported
 from ..d256_f16_contract import SWAP_AB, D256Geometry
 
 NAME = "sdpa_fwd_sm100_bi_swap"
@@ -31,6 +32,14 @@ def chunk_count(facts) -> int:
 def _live_rows(facts, knobs) -> int:
     group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa else 1
     return facts.s_q * group
+
+
+def _packs(facts) -> bool:
+    """The adapter's PackGQA rule for this placement (``api_dsl`` check_support, 128-row ``tile_m``): the D128 envelope
+    packs the whole group; D256 needs a group sharing a factor with the tile, D64 one dividing it."""
+    if facts.d_qk == 128:
+        return True
+    return pack_gqa_supported(facts.h_q, facts.h_kv, 128, partial=facts.d_qk == 256)
 
 
 def mismatch(facts, knobs):
@@ -53,6 +62,8 @@ def mismatch(facts, knobs):
         return "the batch-invariant swap-AB placement needs an integral Q/KV head ratio"
     if not 0 < _live_rows(facts, knobs) <= LIVE_COLUMNS:
         return "the batch-invariant swap-AB placement serves at most eight live query rows per unit"
+    if knobs is not None and knobs.pack_gqa and not _packs(facts):
+        return "PackGQA on the batch-invariant swap-AB placement needs a group the adapter packs at this head dim"
     if knobs is not None:
         if knobs.tile_m not in (None, QUERY_TILE) or knobs.tile_n not in (None, 128):
             return "the batch-invariant swap-AB placement is the 16-row tile over 128-key tiles"

@@ -268,8 +268,10 @@ from whatever GPU you have.**
 - A split-chooser fit times every split `split_kv_candidates` can return, then runs the real-path check (new vs
   committed chooser on fresh cases) before commit.
 - Keep refinements local; an unqualified new class gets no entry. Check both sides of the first tile boundary
-  (`test_sm120_short_square_class_keeps_default_and_long_square_leads`).
-- Test ownership via `class_key` and the matched entry's `study`. Square causal canonicalizes to bottom-right; use
+  (`test_short_square_class_does_not_reclassify_other_measured_rows`).
+- Test an entry by its effect, not a pinned verdict: add its study's cells to the near-best fixture
+  (`benchmark/placement_gen/near_best_cells.py`) and run `test_placement_near_best.py -m L1`. Hand-written placement tests
+  assert machinery (keys, transfers, fallbacks) on synthetic entries. Square causal canonicalizes to bottom-right; use
   unequal Q/KV for top-left. Re-run placement tests on the develop integration when another study lands.
 - Default-placement tests under `test/python/sdpa/frost` unset `CUDNN_FRONTEND_ENABLE_FROST_ENGINES` in the test body
   (the autouse fixture sets it); record default and candidate plan identities (`test_sdpa_fwd_placement.py`).
@@ -397,7 +399,7 @@ Backward (d512 stage 2):
   identity** (`bwd/kernels/sm107/d512_f16_2x2/kernel.py` vs `sm100/`; listed deltas include the ring-arm default,
   hard-coded `DESC_VERSION`, `SPIN_RING_WAITS`). Detectors:
   `test_fork_code_diff_is_only_the_listed_deltas`, `test_fork_refuses_the_sm100_arm_and_a_ninth_stage`,
-  `renderings/md5_stage2_2x2_sm107a.txt`, `test_fork_is_bitwise_the_sm100_body_at_rubin_params`. Fork only after the
+  `test_fork_is_bitwise_the_sm100_body_at_rubin_params`. Fork only after the
   parent has run at the new arm.
 - **A directly constructed adapter spells the analyzer's conventions**: `window_size_left =
   diagonal_band_left_bound - 1`. A graph pass with a direct-adapter fail is the convention (`test_sliding_window`).
@@ -519,8 +521,8 @@ Backward (d512 stage 2):
   zeros; keep the host twin. Detectors: `test_thd_trim_covers_every_cell_stage2_writes_per_sequence`
   (`_thd_k_range_twin`), `test_graph_thd_causal_stage3_is_trimmed_per_sequence`,
   `test_graph_thd_causal_trim_is_bitwise_the_untrimmed_rendering`,
-  `test_graph_thd_causal_matches_dense_bits_at_equal_tile_multiple_lengths`. Prove byte-identical renderings with
-  `renderings/md5_stage3_sm100a.txt` (needs a GPU slot), run twice from independent processes before pinning.
+  `test_graph_thd_causal_matches_dense_bits_at_equal_tile_multiple_lengths`. Prove byte-identical renderings by
+  comparing the PTX of both renderings in the same run, twice from independent processes.
 
 ## Heuristic geometry regressions
 
@@ -605,6 +607,9 @@ Backward (d512 stage 2):
 - Head-dimension halves split by two warps contain whole swizzle chunks; check aliased storage phases; keep binder
   dimension admission in sync (`test_sdpa_fwd_d576_sm120.py`).
 - Padded output rows get an explicit zero store after conversion (`test_sdpa_sm80_padding_nan.py`).
+- Dense runtime KV lengths make V padding unread storage; P=0 does not suppress `0 * NaN` in PV. When compute
+  warpgroups share a V tile, clear the tail and synchronize all readers before PV, not each warpgroup apart
+  (`test_sdpa_fwd_d128_sm90_lengths.py`).
 - Split-KV slab offsets use the same 128-byte alignment as `scratch_workspace_bytes`
   (`test_split_workspace_128_byte_alignment`).
 - Splitting a broad engine into explicit implementations preserves each capability subdomain

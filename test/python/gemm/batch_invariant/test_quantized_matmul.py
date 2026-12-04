@@ -9,9 +9,36 @@ import torch
 
 from determinism_utils import assert_bitwise, assert_golden, assert_replays
 from .matmul import native_matmul
-from .quantized_matmul import FORMATS, TENSOR_SCALE, build_quantized, make_case
+from .quantized_matmul import FORMATS, TENSOR_SCALE, build_quantized, make_case, quantized_graph
 
 pytestmark = pytest.mark.L0
+
+
+@pytest.mark.parametrize("m", [8, 300])
+def test_mixed_weight_aligned_views_preserve_output_bits(gemm_device, m):
+    import cudnn
+
+    case = make_case("mxfp8_mxfp4", gemm_device, m=m, n=128, k=512)
+    inputs = case.inputs()
+    out = torch.empty((m, 128), device=gemm_device, dtype=torch.bfloat16)
+    graph, bindings = quantized_graph(case, inputs, out)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    graph.build()
+    assert graph.selected_engine.name == "batch_invariant_gemm"
+    workspace = torch.empty(graph.get_workspace_size(), device=gemm_device, dtype=torch.uint8)
+    graph.execute(bindings, workspace)
+    expected = out.clone()
+    x, w = case.decoded()
+    torch.testing.assert_close(expected, ((x @ w.T) * case.alpha).to(out.dtype), rtol=0.008, atol=0.002)
+    weight_desc = next(t for t, value in bindings.items() if value is inputs[1])
+    storage = torch.empty(case.weight.numel() + 128, device=gemm_device, dtype=torch.uint8)
+    assert storage.data_ptr() % 32 == 0
+    offsets = (16, 32, 48, 64, 96) if torch.cuda.get_device_capability(gemm_device) == (10, 7) else (32, 64, 96)
+    for offset in offsets:
+        weight = storage[offset : offset + case.weight.numel()].view_as(case.weight)
+        weight.copy_(case.weight)
+        graph.execute({**bindings, weight_desc: weight.T}, workspace)
+        assert_bitwise({"out": out}, {"out": expected}, f"weight byte offset {offset}")
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
@@ -40,6 +67,30 @@ def test_quantized_direct_training_preserves_rows(gemm_device, fmt):
     rows = case.select_rows(indices)
     actual = build_quantized(rows, torch.float16)()
     assert_bitwise(actual, {"out": training[..., indices, :]}, "repacked and repeated training rows")
+
+
+@pytest.mark.parametrize("chunks", [2, 4])
+def test_quantized_cluster_split_matches_workspace(gemm_device, monkeypatch, chunks):
+    from cudnn.gemm.batch_invariant import _schedule
+    from cudnn.gemm.batch_invariant._knobs import Knobs
+
+    m, n, k = 257, 128, 2048 * chunks
+    case = make_case("mxfp8", gemm_device, m=m, n=n, k=k)
+    # Pin the placement while keeping the device's instruction, chunk rule and legality checks.
+    # The normal schedule cache keys both placements by the same problem and device.
+    monkeypatch.setattr(_schedule, "_schedule_for_profile", _schedule._schedule_for_profile.__wrapped__)
+
+    def build(cluster_k, workspace_bytes):
+        knobs = Knobs(mma_tiler_mn=(128, 64), cluster_shape_mn=(1, 1), use_2cta_instrs=False, cluster_k=cluster_k)
+        monkeypatch.setattr(_schedule, "knob_product", lambda **kwargs: (knobs,))
+        return build_quantized(case, torch.bfloat16, expected_workspace_bytes=workspace_bytes)
+
+    # The workspace fixup folds the same FP32 partials in ascending K-chunk order.
+    workspace_run = build(cluster_k=1, workspace_bytes=chunks * m * n * 4)
+    cluster_run = build(cluster_k=chunks, workspace_bytes=0)
+    expected = assert_replays(workspace_run)
+    actual = assert_replays(cluster_run)
+    assert_bitwise(actual, expected, f"cluster_k={chunks} vs workspace split")
 
 
 @pytest.mark.parametrize("fmt", FORMATS)

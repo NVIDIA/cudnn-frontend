@@ -13,6 +13,7 @@ release orders and chunk shapes are L1.
 import pytest
 import torch
 
+from determinism_utils import assert_bitwise
 from gemm.cutedsl._streaming_signal import BIG_EXPERT, MANY_EXPERTS_64, ROWS_ALIGNMENT, SMALL_EXPERTS_64, compile_once, kernel_args, launch_args
 from gemm.cutedsl._streaming_signal import make_kernel as build_kernel
 from gemm.cutedsl._streaming_signal import make_problem, new_buffers, signal_ready, spin_before_pdl_launch
@@ -148,6 +149,28 @@ def test_signal_consumer_matches_dynamic(glu, variant, routing):
         c_ref, d_ref = plain_reference(problem)
         torch.testing.assert_close(c[:rows].float(), c_ref[:rows], atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(d[:rows].float(), d_ref[:rows], atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("glu", [False, True], ids=["plain", "glu"])
+def test_ab_stages_fill_the_target_shared_memory(glu):
+    """The A/B stages are sized for the compile target's shared memory (SM107 has more than SM100/SM103): the kernel's
+    shared storage fits the target's capacity, and one more A/B stage would not. Compile only, so a DSL target other
+    than the device's is checked without a launch."""
+    from cudnn._cutlass_compat import get_smem_capacity_in_bytes
+
+    n = 2 * FFN if glu else FFN
+    problem = make_problem(ROUTINGS["uneven"], n, HIDDEN)
+    kernel = make_kernel(glu, use_dynamic_sched=True, streaming_signal_capacity=problem["rows"] // ROWS_ALIGNMENT)
+    # A fresh compile: the trace sets the kernel's shared storage.
+    kernel.test_compile_key = (kernel.test_compile_key, object())
+    compile_once(kernel, problem, glu, new_buffers(kernel, problem, glu), max_active_clusters=1)
+    # Per CTA and stage: the CTA's A rows and its share of the B rows, one K tile each.
+    ctas_per_mma = kernel.mma_tiler[0] // kernel.cta_tile_shape_mnk[0]
+    stage_bytes = (kernel.cta_tile_shape_mnk[0] + kernel.mma_tiler[1] // ctas_per_mma) * kernel.mma_tiler[2] * problem["a"].element_size()
+    used = kernel.shared_storage.size_in_bytes()
+    capacity = get_smem_capacity_in_bytes()
+    assert used <= capacity < used + stage_bytes, (kernel.num_ab_stage, used, capacity, stage_bytes)
 
 
 NO_ROWS_CASES = [(device_layout, experts) for device_layout in (False, True) for experts in (EXPERTS, 64)]
@@ -328,10 +351,41 @@ def test_output_notify_publishes_every_chunk(clusters_beside_consumer, one_cta, 
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("variant", ["signal", "output_notify"])
+def test_signal_schedulers_take_int64_offsets(variant):
+    """int64 padded offsets give the bits of int32 ones on the input signal and output notify schedulers."""
+    from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import (
+        StreamingOutputNotifyConfig,
+        StreamingOutputNotifyMode,
+        streaming_output_notify_capacity,
+    )
+
+    routing = "many_experts_64"
+    problem = make_problem(ROUTINGS[routing], FFN, HIDDEN, seed=7)
+    if variant == "signal":
+        options = dict(use_dynamic_sched=True, streaming_signal_capacity=problem["rows"] // ROWS_ALIGNMENT)
+    else:
+        notify = StreamingOutputNotifyConfig(StreamingOutputNotifyMode.N_CHUNK, 256, streaming_output_notify_capacity(256, FFN), clusters_beside_consumer=1)
+        options = dict(use_dynamic_sched=True, streaming_output_notify=notify, launch_pdl_dependents_at_entry=True)
+    outputs = []
+    for offsets in (problem["offsets"], problem["offsets"].long()):
+        kernel = make_kernel(False, experts=experts_of(routing), **options)
+        prepare = signal_ready(kernel) if variant == "signal" else None
+        c, d, _, _ = run(kernel, dict(problem, offsets=offsets), False, prepare_workspace=prepare)
+        outputs.append((c, d))
+    torch.cuda.synchronize()
+    rows = valid_rows(problem)
+    (c32, d32), (c64, d64) = outputs
+    assert_bitwise({"c": c64[:rows], "d": d64[:rows]}, {"c": c32[:rows], "d": d32[:rows]}, "int64 offsets")
+
+
+@pytest.mark.L0
 def test_signal_slot_release_warm_stress():
     """The claim slot each cluster broadcasts is released only after every lane read it (consume-then-arrive slot release):
-    back-to-back and shared-memory-poisoned launches of a shape with many claims per cluster, every byte against stock."""
-    from warm_stress import StressCase, assert_warm_stress
+    back-to-back and shared-memory-poisoned launches of a shape with many claims per cluster, every byte against stock.
+    Any differing byte fails.  The warm-stress calibration control (the unsafe twin ring of ``stress_validation``) is not
+    launched in this suite, so by ``assert_warm_stress``'s rule a clean run reports a skip (a coverage gap), not a pass."""
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     routing = ROUTINGS["big_expert"]
     problem = make_problem(routing, FFN, HIDDEN, seed=13)
@@ -351,6 +405,7 @@ def test_signal_slot_release_warm_stress():
             reference={"c": stock_c, "d": stock_d},
             reset=lambda: reset_workspace(workspace),
         ),
+        validation=Validation(False, "the calibration control (the unsafe twin ring) is not run in this suite"),
         warm=500,
         poisoned=500,
         budget_s=30.0,

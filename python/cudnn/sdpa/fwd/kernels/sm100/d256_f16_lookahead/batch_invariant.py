@@ -52,7 +52,8 @@ def mismatch(facts, knobs):
 
 @dataclass(frozen=True)
 class Geometry(D256Geometry):
-    # ``bi`` marks the class's placement; ``om_slots`` sizes the merged-O scratch (one slot per SM of the build device).
+    # ``bi`` marks the class's placement; ``om_slots`` sizes the merged-O scratch: one slot per SM of the build device, so
+    # every resident CTA (one per SM) can claim one.
     bi: bool = True
     om_slots: int = 0
 

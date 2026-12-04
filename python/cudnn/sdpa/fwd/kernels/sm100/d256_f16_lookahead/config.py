@@ -158,7 +158,7 @@ class CfgD256:
     HALF_FUSED_CORR_SPLIT_P: int = 0
 
     # The SM100 batch-invariant class (d256_f16_lookahead/batch_invariant.py): BI_CHUNK_TILES-tile absolute chunks merged
-    # into a per-SM global scratch of BI_OM_SLOTS slots. 0 = off.
+    # into a global scratch of BI_OM_SLOTS slots, each claimed by one CTA for its lifetime (bi_lock_words). 0 = off.
     BI: int = 0
     BI_CHUNK_TILES: int = 0
     BI_OM_SLOTS: int = 0
@@ -246,13 +246,19 @@ def _validate_cfg_d256(cfg: CfgD256) -> None:
             raise ValueError(msg)
 
 
+def bi_lock_words(slots: int) -> int:
+    """The merged-O scratch's leading lock words: one int32 per slot (0 = free), padded to 128 bytes so the slots after
+    them stay aligned. The binder zeroes them before every launch; each CTA claims a free slot and frees it at exit."""
+    return -(-int(slots) // 32) * 32
+
+
 def _bi_fields(params: TemplateParams) -> dict:
     if not params.batch_invariant:
         return {}
     from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
 
     if params.split_kv != 1 or params.epilogue_gate or params.bi_om_slots <= 0:
-        raise ValueError("d256 batch-invariant: the fused fold over a per-SM merged-O scratch, no split or gate")
+        raise ValueError("d256 batch-invariant: the fused fold over a slotted merged-O scratch, no split or gate")
     return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(256), BI_OM_SLOTS=int(params.bi_om_slots))
 
 

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Paged Hopper MLA forward. Compare O and Stats with fixed knobs across batches. Backward is unsupported."""
+"""Hopper MLA decode forward, paged and dense K/V. Compare O and Stats with fixed knobs across batches. Backward is unsupported."""
 
 import pytest
 import torch
@@ -80,20 +80,110 @@ def test_paged_mla_golden(dtype, splits):
     assert_golden(f"sdpa-sm90-paged-mla-{dtype}-split{splits}", inputs, {"o": bufs["o"], "lse": bufs["stats"]})
 
 
-@pytest.mark.L1
-@pytest.mark.parametrize("h,sq,splits,mask", [(8, 1, 3, "none"), (64, 8, 1, "br"), (128, 4, 3, "br")])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_graph_recipe_widths(dtype, h, sq, splits, mask):
-    g, nodes, bufs, ws, storage, stats_storage = _case(dtype, h=h, sq=sq, splits=splits, mask=mask)
+def _run_paged(dtype, *, h, page, sq, splits, mask):
+    g, nodes, bufs, ws, storage, stats_storage = _case(dtype, h=h, page=page, sq=sq, splits=splits, mask=mask)
     g.execute({nodes[k]: v for k, v in bufs.items()}, ws)
-    paging._check(bufs, 64, mask=mask)
+    paging._check(bufs, page, mask=mask)
     assert (storage[..., 512:] == 123).all() and (stats_storage[..., 1::2] == 777).all()
 
 
+def _run_dense(dtype, *, h, sq, mask, b=3, s_kv=301):
+    """Dense (non-paged) K/V with per-request KV lengths through the default plan, against an FP64 reference."""
+    import math
+
+    import cudnn
+
+    torch.manual_seed(577)
+    q = torch.randn(b, sq, h, 576, device="cuda", dtype=dtype).transpose(1, 2) * 0.3
+    k = torch.randn(b, 1, s_kv, 576, device="cuda", dtype=dtype) * 0.3
+    v = torch.randn(b, 1, s_kv, 512, device="cuda", dtype=dtype) * 0.3
+    kl = torch.tensor([s_kv, 1, 70][:b], device="cuda", dtype=torch.int32).view(b, 1, 1, 1)
+    ql = torch.full((b, 1, 1, 1), sq, device="cuda", dtype=torch.int32)
+    o = torch.full((b, h, sq, 512), 123.0, device="cuda", dtype=dtype)
+    io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
+    g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    ports = {n: g.tensor_like(t, name=n) for n, t in dict(q=q, k=k, v=v, ql=ql, kl=kl).items()}
+    extra = dict(diagonal_band_right_bound=0, diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT) if mask == "br" else {}
+    out, _ = g.sdpa(
+        q=ports["q"],
+        k=ports["k"],
+        v=ports["v"],
+        attn_scale=576**-0.5,
+        generate_stats=False,
+        use_padding_mask=True,
+        seq_len_q=ports["ql"],
+        seq_len_kv=ports["kl"],
+        **extra,
+    )
+    out.set_output(True).set_dim(o.shape).set_stride(o.stride())
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.check_support()
+    g.build_plans()
+    assert g.get_engine_and_knobs_at_index(g._plan_index)[0] == 20540
+    ws = torch.empty(g.get_workspace_size() + 16, device="cuda", dtype=torch.uint8)
+    g.execute({**{ports[n]: t for n, t in dict(q=q, k=k, v=v, ql=ql, kl=kl).items()}, out: o}, ws)
+    for row, length in enumerate(kl.flatten().tolist()):
+        scores = q[row].double() @ k[row].double()[..., :length, :].transpose(-1, -2) / math.sqrt(576)
+        if mask == "br":
+            scores = scores.masked_fill(torch.arange(length, device="cuda")[None, :] > torch.arange(sq, device="cuda")[:, None] + length - sq, float("-inf"))
+        expected = torch.softmax(scores, -1).nan_to_num() @ v[row].double()[..., :length, :]
+        torch.testing.assert_close(o[row].double(), expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("layout", ["paged", "dense"])
+def test_head_groups_pages_and_dense_kv(layout):
+    """Head groups that partially pack the 64-row tile (G 12: three tiles per KV head), 32-row pages and dense K/V."""
+    if layout == "paged":
+        _run_paged(torch.bfloat16, h=12, page=32, sq=2, splits=3, mask="br")
+    else:
+        _run_dense(torch.bfloat16, h=48, sq=4, mask="br")
+
+
 @pytest.mark.L1
-@pytest.mark.parametrize(
-    "changes", [dict(dims=(568, 512)), dict(dims=(576, 504)), dict(kh=2), dict(page=32), dict(h=32), dict(sq=9), dict(mask="br_swa"), dict(mask="band")]
-)
+@pytest.mark.parametrize("sq,splits,mask", [(1, 3, "none"), (4, 1, "br"), (8, 3, "br")])
+@pytest.mark.parametrize("page", [16, 32, 64, 128])
+@pytest.mark.parametrize("h", [1, 6, 8, 12, 20, 24, 48, 64, 96, 128, 160])
+def test_paged_head_page_sweep(h, page, sq, splits, mask):
+    _run_paged(torch.bfloat16, h=h, page=page, sq=sq, splits=splits, mask=mask)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("h,sq,splits,mask", [(8, 1, 3, "none"), (64, 8, 1, "br"), (128, 4, 3, "br"), (12, 2, 1, "br"), (96, 1, 3, "none")])
+def test_graph_recipe_widths_fp16(h, sq, splits, mask):
+    _run_paged(torch.float16, h=h, page=64, sq=sq, splits=splits, mask=mask)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("sq,mask", [(1, "none"), (1, "br"), (3, "br"), (8, "br")])
+@pytest.mark.parametrize("h", [1, 3, 12, 24, 48, 96, 128, 160])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_dense_kv_sweep(dtype, h, sq, mask):
+    _run_dense(dtype, h=h, sq=sq, mask=mask)
+
+
+@pytest.mark.L1
+def test_split_partials_past_int32_elements(splits=2):
+    """The smallest batch whose split partials pass 2**31 elements matches the two-row batch bitwise, its last row included."""
+    graph, nodes, source, ws, _, _ = _case(torch.bfloat16, h=128, sq=4, splits=splits)
+    graph.execute({nodes[k]: v for k, v in source.items()}, ws)
+    paging._check(source, 64, mask="br")
+    expected = {"o": source["o"].clone(), "lse": source["stats"].clone()}
+    _, h, sq, d_v = source["o"].shape
+    # Row 0 has live KV in both splits; the last row's second split starts past the line.
+    order = [row % 2 for row in range(2**31 // (splits * h * sq * d_v) + 1)]
+    batch = {name: t if name in ("k", "v") else t[order] for name, t in source.items()}
+    batch["o"].fill_(torch.nan)
+    batch["stats"].fill_(torch.nan)
+    g, ports, scratch = paging._build_graph(batch, 64, "br", True, False, 64, 64, splits, 0, True)
+    g.execute({ports[name]: tensor for name, tensor in batch.items()}, scratch)
+    assert_bitwise({"o": batch["o"], "lse": batch["stats"]}, {n: t[order] for n, t in expected.items()}, "rows past 2**31 partial elements")
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("changes", [dict(dims=(568, 512)), dict(dims=(576, 504)), dict(kh=2), dict(sq=9), dict(mask="br_swa"), dict(mask="band")])
 def test_rejects_graph_outside_mla_domain(changes):
     with pytest.raises(NotImplementedError, match="D_QK|D576"):
         _case(torch.float16, **changes)

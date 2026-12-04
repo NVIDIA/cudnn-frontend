@@ -21,7 +21,7 @@ from typing import NamedTuple
 
 from cudnn.sdpa.fwd.config_common import TemplateParams
 from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.contract import TEMPLATE_NAME as TEMPLATE_NAME
-from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.config import make_cfg_d256
+from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.config import bi_lock_words, make_cfg_d256
 
 # The per-graph params are injected as a module global by the loader
 # (api._load_kernel_module) before this body executes; a plain import gets
@@ -96,6 +96,10 @@ OUT_STORAGE_DTYPE = STORAGE_DTYPE
 
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
+    runtime_scale_log2_magnitude,
+    runtime_scale_magnitude,
+    runtime_scale_q_col,
+    runtime_scale_negate_bit,
     sdpa_operand_tensors,
     make_split_helpers,
     store_fp32_partial_tile as _store_fp32_partial_tile,
@@ -302,16 +306,21 @@ SMEM_LAYOUT_GATE = _GG.layout_enum
 
 # The SM100 batch-invariant class at D256 (batch_invariant.py beside this file): the single-Q body's per-row arithmetic on
 # this pair. Absolute BI_CT-tile chunks fold from the init state; the correction warps merge each finished chunk into a
-# per-SM merged-O slot in global memory (TMEM holds only O_c), in the ordered fixup's forms, and the epilogue merges the
-# last chunk and finishes. One CTA per SM (TMEM is full), so %smid names a slot no live CTA shares.
+# merged-O slot in global memory (TMEM holds only O_c), in the ordered fixup's forms, and the epilogue merges the last
+# chunk and finishes. A CTA claims its slot from the scratch's leading locks for its whole lifetime (the binder zeroes
+# them per launch) -- a slot named by %smid would not be owned: SM IDs may be sparse, and %smid can change after
+# preemption. One CTA per SM is resident (TMEM is full), so one slot per SM always leaves a free one.
 BI = bool(CFG.BI)
 BI_CT = int(CFG.BI_CHUNK_TILES)
+BI_LOCK_WORDS = bi_lock_words(CFG.BI_OM_SLOTS) if BI else 0
 if BI and (CFG.CTA_MMA != 2 or CFG.HALF_FUSED_CORR_SPLIT_P or SPLIT_KV != 1 or EPILOGUE_GATE):
     raise ValueError("d256 batch-invariant: the unfused cga2 fold, no split or gate")
 # A slot holds TILE_M rows x TILE_O fp32 as [d // 4][row][d % 4]: a warp's 32 rows read 512 contiguous bytes per float4.
 BI_OM_SLOT_FLOATS = CFG.TILE_M * CFG.TILE_O
 # Rows past a row's KV length inside its last tile hold stale pool or padding data: P = +0 there, but 0 * NaN would reach O.
 BI_ZERO_V_TAIL = BI and CFG.MASK_FLAGS != MASK_NONE and bool(PAGED_KV or CFG.SEQ_KV_LENS_PRESENT)
+# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
+RUNTIME_SCALE_SIGN = True
 
 
 @cute.kernel
@@ -433,6 +442,8 @@ def _kernel(
     bars = make_d256_bars(CFG, N_O_CHUNKS=N_O_CHUNKS, epilogue_gate=EPILOGUE_GATE)
     # A tail tile's V: [0] this CTA's own half landed (local TMA); [1] (the leader's) the peer's half is zeroed.
     bi_v_bars = cutlass.Array(cutlass.Int64, 2, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(BI_ZERO_V_TAIL) else None
+    # The merged-O slot this CTA claimed, handed to the correction warps at their entry barrier.
+    bi_slot_smem = cutlass.Array(cutlass.Int32, 1, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(BI) else None
     # Half fused schedule, per CTA: stat_full has 128 softmax arrivals for
     # shared alpha/max, stat_empty has 128 correction arrivals after S-hi is
     # loaded. P0 aliases S[64:96] and waits on stat_empty; P1 aliases S[96:128]
@@ -513,13 +524,15 @@ def _kernel(
     if warp_idx >= CFG.MMA_WARP_ID:
         nvvm.setmaxregister(CFG.OTHER_REGS, nvvm.SetMaxRegisterAction.DECREASE)
 
+    # A runtime attn_scale may be negative: BMM1 negates S for it (the MMA role) and every per-score constant runs at
+    # |scale|; each role derives its part (runtime_scale_magnitude).
     if warp_idx >= CFG.SOFTMAX_WG0_BASE and warp_idx < CFG.SOFTMAX_WG0_BASE + CFG.SOFTMAX_WG_WARPS:
         nvvm.setmaxregister(CFG.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
         _softmax_warp_group(
             softmax_exchange=softmax_exchange,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
-            scale_log2=scale_softmax_log2,
+            scale_log2=runtime_scale_log2_magnitude(scale_softmax_log2),
             tmem_ptr_i32=tmem_ptr_i32,
             bars=bars,
             sched=sched,
@@ -543,7 +556,7 @@ def _kernel(
             nvvm.setmaxregister(CFG.CORRECTION_REGS, nvvm.SetMaxRegisterAction.DECREASE)
         _correction_warp_group(
             softmax_exchange=softmax_exchange,
-            scale_log2=scale_softmax_log2,
+            scale_log2=runtime_scale_log2_magnitude(scale_softmax_log2),
             thd_origins=thd_origins,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
@@ -565,6 +578,7 @@ def _kernel(
             qh_per_kh=qh_per_kh,
             o_partial_f32=o_partial_f32,
             sGate=sGate,
+            bi_slot_smem=bi_slot_smem,
         )
 
     elif warp_idx == CFG.MMA_WARP_ID:
@@ -587,6 +601,7 @@ def _kernel(
                     mcast_mask=mcast_mask,
                     cta_in_pair=cta_in_pair,
                     qh_per_kh=qh_per_kh,
+                    qk_negate_bit=runtime_scale_negate_bit(scale_softmax_log2),
                 )
             else:
                 _mma_warp_quiet(tmem_ptr_i32, bars)
@@ -608,6 +623,7 @@ def _kernel(
                 mcast_mask=mcast_mask,
                 cta_in_pair=cta_in_pair,
                 qh_per_kh=qh_per_kh,
+                qk_negate_bit=runtime_scale_negate_bit(scale_softmax_log2),
             )
 
     elif warp_idx == CFG.TMALDG_WARP_ID:
@@ -619,6 +635,7 @@ def _kernel(
         _tmaldg_warp_group(
             thd_origins=thd_origins,
             tma_q_desc=tma_q_desc,
+            q_col=runtime_scale_q_col(scale_softmax_log2),
             tma_k_desc=tma_k_desc,
             tma_v_desc=tma_v_desc,
             sQ=sQ,
@@ -813,6 +830,7 @@ def _tmaldg_warp_group(
     tma_q_desc,
     tma_k_desc,
     tma_v_desc,
+    q_col,
     sQ,
     sK,
     sV,
@@ -981,7 +999,7 @@ def _tmaldg_warp_group(
                 bars.mb_q_full.arrive(n_bytes=qTmaTransactionBytes, pred=nvvm.elect_sync())
             tma_load_tile(
                 sQ[0],
-                tma_q(cutlass.Int32(0), q_head_idx, q_row_base + q_seq_off, tma_batch),
+                tma_q(q_col, q_head_idx, q_row_base + q_seq_off, tma_batch),
                 bars.mb_q_full.smem_ptr,
                 cta_group=CFG.CTA_MMA,
                 mcast_mask=tma_mcast_mask,
@@ -1221,6 +1239,7 @@ def _mma_warp_group(
     mcast_mask,
     cta_in_pair,
     qh_per_kh,
+    qk_negate_bit=None,
 ):
     tmem_alloc(tmem_ptr_i32, LAYOUT.TOTAL_COLS, CTA_GROUP_KIND)
     nvvm.barrier_cta_arrive(1, 32 * (CFG.SOFTMAX_WARPGROUPS * CFG.SOFTMAX_WG_WARPS + 1))
@@ -1237,6 +1256,8 @@ def _mma_warp_group(
         k_dim=1,
         a_negate=int(PARAMS.negate_scores),
     )
+    if cutlass.const_expr(qk_negate_bit is not None):
+        idesc_qk = idesc_qk ^ qk_negate_bit
     idesc_pv = prims.Tcgen05InstrDesc.build(
         c_dtype=cutlass.Float32,
         a_dtype=STORAGE_DTYPE,
@@ -2072,6 +2093,32 @@ def _softmax_warp_group(
         bounds = _bounds_for_tile_split(q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE)
 
 
+@cute.jit
+def _bi_claim_slot(locks):
+    """A free merged-O slot, claimed for this CTA (lock 0 -> 1), trying from %smid mod the slot count. Every holder is a
+    running CTA that frees its slot at exit, so a full pass only waits; acquire-ordered before the slot's first use."""
+    return nvvm.inline_ptx(
+        "{\n\t.reg .pred p;\n\t.reg .u32 idx, old, tries, zero, one;\n\t.reg .u64 addr;\n\t"
+        "mov.u32 zero, 0;\n\tmov.u32 one, 1;\n\trem.u32 idx, $3, $2;\n\tmov.u32 tries, 0;\n\t"
+        "LAB_BI_CLAIM:\n\tmad.wide.u32 addr, idx, 4, $1;\n\tatom.relaxed.gpu.global.cas.b32 old, [addr], zero, one;\n\t"
+        "setp.eq.u32 p, old, 0;\n\t@p bra LAB_BI_CLAIMED;\n\tadd.u32 idx, idx, 1;\n\tsetp.ge.u32 p, idx, $2;\n\t"
+        "@p mov.u32 idx, 0;\n\tadd.u32 tries, tries, 1;\n\tsetp.lt.u32 p, tries, $2;\n\t@p bra LAB_BI_CLAIM;\n\t"
+        "nanosleep.u32 1000;\n\tmov.u32 tries, 0;\n\tbra LAB_BI_CLAIM;\n\t"
+        "LAB_BI_CLAIMED:\n\tfence.acq_rel.gpu;\n\tmov.u32 $0, idx;\n\t}",
+        write_only_types=[cutlass.Int32],
+        read_only_args=[cutlass.Int64(locks), cutlass.Int32(CFG.BI_OM_SLOTS), cute.arch.smid()],
+    )
+
+
+@cute.jit
+def _bi_free_slot(lock):
+    """Release-ordered after every access the CTA's barrier made visible to this thread."""
+    nvvm.inline_ptx(
+        "{\n\t.reg .u32 zero;\n\tmov.u32 zero, 0;\n\tfence.acq_rel.gpu;\n\tst.relaxed.gpu.global.b32 [$0], zero;\n\t}",
+        read_only_args=[cutlass.Int64(lock)],
+    )
+
+
 # The merge reads this row's merged-O slot GROUP_QUADS float4 at a time, the next group's loads issued before the current
 # group's TMEM read and stores, so the L2 round trips overlap instead of serializing behind each store.
 BI_GROUP_QUADS = 8
@@ -2160,7 +2207,11 @@ def _correction_warp_group(
     thd_origins=None,
     softmax_exchange=None,
     scale_log2=None,
+    bi_slot_smem=None,
 ):
+    if cutlass.const_expr(BI):
+        if cute.arch.thread_idx()[0] == cutlass.Int32(CFG.CORR_WARP_BASE * 32):
+            bi_slot_smem[0] = _bi_claim_slot(o_partial_f32.iterator.toint())
     nvvm.barrier_cta_sync(barrier_id=2, thread_count=32 * (CFG.CORRECTION_WARPS + 1))
 
     tid_raw = cute.arch.thread_idx()[0]
@@ -2195,10 +2246,8 @@ def _correction_warp_group(
     O_CHUNK = 16
     N_CHUNKS_O = CFG.TILE_O // O_CHUNK
     if cutlass.const_expr(BI):
-        smid = cute.arch.smid()
-        if smid >= cutlass.Int32(CFG.BI_OM_SLOTS):
-            nvvm.inline_ptx("trap;", read_only_args=[])
-        bi_om = (o_partial_f32.iterator + (smid * cutlass.Int32(BI_OM_SLOT_FLOATS) + tid_in_wg * cutlass.Int32(4))).toint()
+        bi_slot = bi_slot_smem[0]
+        bi_om = (o_partial_f32.iterator + (cutlass.Int32(BI_LOCK_WORDS) + bi_slot * cutlass.Int32(BI_OM_SLOT_FLOATS) + tid_in_wg * cutlass.Int32(4))).toint()
     TMA_O_ITERS_LOCAL = (CFG.TILE_O * CFG.BPE_O) // CFG.O_SWZ_BYTES
     D_BLOCK_SIZE = CFG.TILE_O // TMA_O_ITERS_LOCAL
     TMA_O_GRANU_ELEMS_LOCAL = CFG.TILE_M * D_BLOCK_SIZE
@@ -2620,6 +2669,11 @@ def _correction_warp_group(
         eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
         bounds = _bounds_for_tile_split(q_super_idx, eff_seqlen_q, eff_seqlen_kv, cta_in_pair, seq_q_lens_addr, batch_idx, split_idx, HEADS_PER_TILE)
 
+    if cutlass.const_expr(BI):
+        # Free the slot once every correction thread's last merged-O access is behind the barrier.
+        nvvm.barrier_cta_sync(barrier_id=3, thread_count=32 * CFG.CORRECTION_WARPS)
+        if tid_in_wg == cutlass.Int32(0):
+            _bi_free_slot(o_partial_f32.iterator.toint() + cutlass.Int64(4) * cutlass.Int64(bi_slot))
     if cutlass.const_expr(CFG.CTA_MMA == 2):
         peer_cta = cta_id_x ^ cutlass.Int32(1)
         bars.mb_tmem_dealloc.arrive_on_peer(peer_cta)
@@ -2745,8 +2799,8 @@ def _host(
         n_pages=n_pages,
     )
     if cutlass.const_expr(BI):
-        # The batch-invariant plan binds its per-SM merged-O scratch (caller workspace) in the split's partial slot.
-        o_partial_f32 = cute.make_tensor(o_partial_ptr, cute.make_layout(CFG.BI_OM_SLOTS * BI_OM_SLOT_FLOATS))
+        # The batch-invariant plan binds its merged-O scratch (slot locks, then the slots; caller workspace) in the split's partial slot.
+        o_partial_f32 = cute.make_tensor(o_partial_ptr, cute.make_layout(BI_LOCK_WORDS + CFG.BI_OM_SLOTS * BI_OM_SLOT_FLOATS))
     # The fused epilogue gate G over the caller's (batch, seq, head) strides -- the packed [1, T, H_q, D_v] map under THD, like
     # Q / O -- or None (the ungated rendering: nothing of it is traced).
     gate_tensor = sdpa_gate_tensor(gate_ptr, problem_size, d_v, gate_strides, thd=bool(CFG.THD_VARLEN)) if cutlass.const_expr(gate_ptr is not None) else None

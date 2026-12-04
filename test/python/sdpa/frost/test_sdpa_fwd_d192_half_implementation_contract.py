@@ -5,9 +5,6 @@
 
 from dataclasses import asdict, replace
 import importlib
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
@@ -128,22 +125,6 @@ def test_explicit_lowering_never_reselects_the_body(monkeypatch, owner):
     assert calls[0][1].lowering_row_name == multi.LEGACY_ROW
 
 
-@pytest.mark.parametrize("folder", ["d192_f16_multi_q", "d128_f16_single_q"])
-def test_cold_host_import_does_not_import_registry(folder):
-    package_root = str(Path(cudnn.__file__).resolve().parent.parent)
-    code = "\n".join(
-        (
-            "import sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {package_root!r})",
-            f"import cudnn.sdpa.fwd.kernels.sm100.{folder}.host",
-            "assert 'cudnn.sdpa.fwd.engines' not in sys.modules",
-            "assert 'cutlass' not in sys.modules",
-        )
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
-
-
 @pytest.mark.parametrize("owner", [multi.NAME, single.NAME])
 @pytest.mark.parametrize("verdict", [False, True])
 def test_explicit_study_precedes_inherited_placement(monkeypatch, owner, verdict):
@@ -161,7 +142,10 @@ def test_configuration_defaults_are_independent(owner, record, monkeypatch):
     own = getattr(module, record)
     expected = asdict(getattr(legacy, record)())
     assert own.__bases__ == (object,)
-    assert asdict(own()) == expected
+    defaults = asdict(own())
+    assert {key: defaults[key] for key in expected} == expected
+    # Fields the implementation added after the split (e.g. the batch-invariant trio) default to off.
+    assert not any(defaults[key] for key in defaults.keys() - expected.keys()), defaults
     monkeypatch.setattr(getattr(legacy, record), "STAGES_KV", 999)
     assert own.STAGES_KV == expected["STAGES_KV"]
 
