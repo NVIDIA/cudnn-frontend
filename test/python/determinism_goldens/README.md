@@ -243,6 +243,29 @@ The SM107 run on `fractal-ts2-134-hosted` failed during pytest initialization:
 coverage remains unverified. These checks cover forward binding and output bytes;
 they do not add backward or batch-invariance qualification or alter goldens.
 
+### Block-scaled dGLU deterministic dprob on SM107 (2026-12-02)
+
+`grouped_gemm_dglu_wrapper_sm100(..., deterministic=True)` now runs the Rubin block-scaled kernel
+(`BlockScaledMoEGroupedGemmDgluKernel`) with one FP32 dprob slot per (token, N-tile), summed in a fixed order on the
+launch stream, as the SM100 kernel does. The existing tests in `gemm/cutedsl/test_grouped_gemm_dglu.py` now run on
+SM107 instead of expecting a rejection: MXFP8 dSwiGLU, dense and discrete weights (K- and N-major B), static and
+dynamic scheduler. The dense cases check dprob over eight launches as raw bytes, dprob against the atomic path within
+1e-4 (1e-3 at N=2048), D_row bytes against the atomic path, and the independent reference; the discrete cases compare
+two launches as raw bytes and check the reference. The L1 case (N=2048, 8 experts of 1024
+tokens) is where the atomic dprob changes from launch to launch. `test_dglu_canonical_deterministic_dprob` in
+`gemm/cutedsl/test_grouped_gemm_backward_canonical.py` also runs on SM107 now. dbias with the flag is still rejected.
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu.py -m "L0 or L1" -k deterministic -q -rs
+python -m pytest gemm/cutedsl/test_grouped_gemm_backward_canonical.py -m L0 -q -rs
+```
+
+Measured on VR (SM107), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `a1c0e9117` plus this change: **9 passed,
+0 skipped** (`-k deterministic`, L0 and L1) and **13 passed** (canonical backward). Controls on the at-scale L1 case:
+with every N-tile adding into slot 0, both scheduler cases fail the byte replay; without the in-tile partial parking,
+the dynamic-scheduler case fails it. The default path compiles to the same PTX and SASS as `a1c0e9117`.
+GB300 (SM103): the same 9 deterministic cases and the canonical backward file pass (the SM100 kernel is unchanged). Batch invariance (expert reorder, duplicate, neighbor change) is unverified on both GPUs.
+
 ### MXFP8 dGLU without its column outputs (2026-12-01)
 
 `gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py` launches the MXFP8 dSwiGLU kernel (SM100/SM103:
@@ -11371,6 +11394,24 @@ SM100-only by contract).
 ```bash
 pytest sdpa/frost/test_sdpa_fwd_fp8_sm100.py sdpa/frost/test_sdpa_fwd_small_fp8_explicit_engines.py \
   sdpa/frost/test_sdpa_prepared_fp8.py -m L0 -q
+```
+
+## SM100/SM103 per-tensor FP8 D256 whole-group PackGQA (2026-12-02)
+
+Suite: `sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8WholeGroupPack`, D256 cases. The D256 single-Q body
+packs a group that does not divide its 128-row tile. `test_whole_group_replay_batch[d256-g6-q4-split2]` checks
+repeat replay, batch reordering, duplication and a 513-row batch by raw bytes, plus retained capture with changed V
+and restored inputs. `test_whole_group_pack` (D256 G6 / G10, S_q 1 / 4 / 8, splits 1 / 2 / 4) checks O, Stats and
+amax against an FP64 reference and replay by raw bytes; Stats are held to 0.01, the tolerance of this body's own
+suites. No goldens are recorded for these cases.
+
+Environment: B200 (cc 10.0), cuDNN 9.30, CUDA 13.2, CuTeDSL 4.8.0, on the branch merged with develop. Result: the SM100
+FP8 L0 entries plus the placement, near-best, heuristics, split and graph-analyzer L0 suites: **2406 passed, 46 skipped,
+0 failed**. The whole-group class alone on an SM100 part (cc 10.0, 68 SMs, cuDNN 9.29): **11 passed**. cc 10.3 is not
+run for these cases (B300 was used for timing only).
+
+```bash
+pytest sdpa/frost/test_sdpa_fwd_fp8_sm100.py -m L0 -q -k WholeGroupPack
 ```
 
 ## Deterministic per-tensor FP8 D128 pair, and the SM100 FP8 / MXFP8 bodies on SM107 — 2026-12-01 (PT)

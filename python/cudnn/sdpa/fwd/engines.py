@@ -110,6 +110,7 @@ from .kernels.sm100.d256_mxfp8_single_q.contract import (
 )
 from .kernels.sm100.d256_fp8_single_q.contract import (
     NAME as _D256_FP8_SINGLE_Q,
+    in_domain as _sm100_d256_fp8_domain,
     mismatch as _d256_fp8_implementation_mismatch,
 )
 from .kernels.sm100.d512_fp8_role_split.contract import (
@@ -1332,9 +1333,9 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
     if capabilities.implementation:
         return capabilities.pack_gqa_requires_divisible
     if capabilities.sm_lo != 107:
-        # The SM100 / SM103 FP8 policy row answers for its d64 / d128 per-tensor bodies, which pack the whole group.
+        # The SM100 / SM103 FP8 policy row answers for its d64 / d128 / d256 per-tensor bodies, which pack the whole group.
         if capabilities.is_fp8 and not capabilities.is_mxfp8:
-            return not _sm100_small_fp8_domain(facts)
+            return not (_sm100_small_fp8_domain(facts) or _sm100_d256_fp8_domain(facts))
         # The SM100 / SM103 half row lowers a CGA 1 D128 packed set past swap-AB's eight live columns onto the single-Q
         # tile; it answers for its whole-group form on decode-shaped graphs (S_q tokens within one 128-row tile).
         g = facts.h_q // facts.h_kv if facts.h_kv else 0
@@ -2017,9 +2018,10 @@ def sm90_wide_head_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
     )
 
 
-# The runtime attn_scale (Capabilities.dynamic_scale) on the SM100 half rows the F16 gate measured against the backend on
-# cc 10.0; cc 10.3 is admitted after its own gate.
+# The runtime attn_scale (Capabilities.dynamic_scale) on the SM100 half rows, by the parts where each row ran within 1.05x of
+# the backend on TransformerEngine's THD graphs (or the backend has no plan).
 _RUNTIME_SCALE_CCS_SM100 = frozenset({(10, 0)})
+_RUNTIME_SCALE_CCS_SM100_D512 = frozenset({(10, 0), (10, 3)})
 
 
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> Optional[str]:
@@ -3651,7 +3653,7 @@ def _sm100_d512_specs():
         pack_gqa_partial_d_shapes=None,
         thd_pack_gqa_d_shapes=frozenset(),
     )
-    two_by_two = replace(base, implementation=_D512_TWO_BY_TWO, tile_ms=frozenset({64}), cgas=frozenset({2, 4}), dynamic_scale=_RUNTIME_SCALE_CCS_SM100)
+    two_by_two = replace(base, implementation=_D512_TWO_BY_TWO, tile_ms=frozenset({64}), cgas=frozenset({2, 4}), dynamic_scale=_RUNTIME_SCALE_CCS_SM100_D512)
     return (
         EngineSpec(
             _D512_ROLE_SPLIT,
@@ -4642,6 +4644,7 @@ def _sm100_d256_fp8_spec() -> EngineSpec:
         cgas_by_d_shape=(),
         split_cgas_by_d_shape=(),
         swap_abs=frozenset(),
+        pack_gqa_requires_divisible=False,
     )
     return EngineSpec(_D256_FP8_SINGLE_Q, capabilities, partial(lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs))
 

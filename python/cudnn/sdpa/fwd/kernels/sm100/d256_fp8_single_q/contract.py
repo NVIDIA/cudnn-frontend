@@ -12,6 +12,8 @@ NAME = "sdpa_fwd_sm100_d256_fp8_single_q"
 TEMPLATE_NAME = "prefill_d256_fp8"
 KERNEL_FILE = "sm100/d256_fp8_single_q/kernel.py"
 LEGACY_ROW = "sdpa_fwd_prefill_sm100_fp8"
+# PackGQA packs the whole group when it fits the Q tile; the rows past (tile // G) * G stay dead.
+PACK_GQA_REQUIRES_DIVISIBLE = False
 
 
 def in_domain(facts):
@@ -37,6 +39,7 @@ class Geometry:
     cluster_m: int = 1
     cta_group: int = 1
     decode_q_tile: int = 0
+    pack_gqa_requires_divisible: bool = PACK_GQA_REQUIRES_DIVISIBLE
 
     def canonical_knobs(self, knobs):
         return replace(
