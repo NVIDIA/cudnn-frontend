@@ -473,7 +473,8 @@ cases for SM90 GLU and dGLU.
 GLU and dGLU have no golden record either. `test_sm90_glu_pingpong_with_c` and
 `test_sm90_glu_pingpong_matches_cooperative_and_fp16` check that the GLU pingpong schedule gives
 the cooperative bytes. Warm stress at the same setup (L1, as for forward and dgrad:
-`pytest -m L1 $G/test_grouped_gemm_glu_sm90_determinism.py -k warm_stress`): 0 wrong of
+`pytest -rs -m L1 $G/test_grouped_gemm_glu_sm90_determinism.py -k warm_stress`; no calibration
+control is launched, so a clean run reports a skip): 0 wrong of
 3000 warm and 3000 poisoned launches for GLU and dGLU. The tile-info case
 `test_sm90_glu_tile_info_warm_stress` (K = 64) covers the tile-info slot release sites.
 
