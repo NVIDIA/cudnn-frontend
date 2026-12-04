@@ -956,6 +956,31 @@ def _length_bindings(facts: "ga.SdpaGraphFacts") -> dict:
     return {"seq_len_kv": facts.seq_kv_t if facts.padded else None, "seq_len_q": facts.seq_q_t if facts.padded else None}
 
 
+def _ragged_ports(facts) -> dict:
+    """Per port: the IR tensor's bound ragged-offset tensor, its torch dtype and its multiplier."""
+    import torch
+
+    dtypes = {cudnn.data_type.INT32: torch.int32, cudnn.data_type.INT64: torch.int64}
+    ragged = {}
+    for port, t in (
+        ("q", facts.q_t),
+        ("k", facts.k_t),
+        ("v", facts.v_t),
+        ("o", facts.o_t),
+        ("do", facts.do_t),
+        ("dq", facts.dq_t),
+        ("dk", facts.dk_t),
+        ("dv", facts.dv_t),
+        ("stats", facts.stats_t),
+    ):
+        ro = getattr(t, "ragged_offset", None) if t is not None else None
+        if ro is not None:
+            if ro.get_data_type() not in dtypes:
+                raise NotImplementedError(f"{port} ragged offset must be INT32 or INT64; got {ro.get_data_type()}")
+            ragged[port] = (ro, dtypes[ro.get_data_type()], int(getattr(t, "ragged_offset_multiplier", 1) or 1))
+    return ragged
+
+
 def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None, api_type: str = _SM120):
     """Lower the selected SDPA backward engine through its DSL adapter.
 
@@ -1035,27 +1060,8 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         adapter_cls = SdpaBwdDslSm120Thd
     else:
         adapter_cls = _adapter(api_type)
-    # Bound ragged offsets, read on device by rows that declare it: per port,
-    # the IR tensor's offset tensor, dtype and multiplier.
-    _ragged = {}
-    if thd and spec.capabilities.thd_ragged_offsets:
-        _ro_dtypes = {cudnn.data_type.INT32: torch.int32, cudnn.data_type.INT64: torch.int64}
-        for port, t in (
-            ("q", facts.q_t),
-            ("k", facts.k_t),
-            ("v", facts.v_t),
-            ("o", facts.o_t),
-            ("do", facts.do_t),
-            ("dq", facts.dq_t),
-            ("dk", facts.dk_t),
-            ("dv", facts.dv_t),
-            ("stats", facts.stats_t),
-        ):
-            ro = getattr(t, "ragged_offset", None) if t is not None else None
-            if ro is not None:
-                if ro.get_data_type() not in _ro_dtypes:
-                    raise NotImplementedError(f"{port} ragged offset must be INT32 or INT64; got {ro.get_data_type()}")
-                _ragged[port] = (ro, _ro_dtypes[ro.get_data_type()], int(getattr(t, "ragged_offset_multiplier", 1) or 1))
+    # Bound ragged offsets, read on device by rows that declare it.
+    _ragged = _ragged_ports(facts) if thd and spec.capabilities.thd_ragged_offsets else {}
     # SM80-only plan-time facts, forwarded only to adapters declaring them.
     _extra_ctor = {
         # THD / ragged (base-ctor parameters, so every adapter declares them;
@@ -1901,6 +1907,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
     fp8, grad = facts.dtype, facts.dtype_o
     stats_geom = (tuple(facts.stats_t.get_dim()), tuple(facts.stats_t.get_stride()))
     amaxes = dict(amax_dQ=facts.amax_dq_t, amax_dK=facts.amax_dk_t, amax_dV=facts.amax_dv_t, amax_dP=facts.amax_dp_t)
+    ragged = _ragged_ports(facts) if facts.thd and spec.capabilities.thd_ragged_offsets else {}
     api = _fp8_adapter(api_type)(
         sample_q=_desc(ports["q"], fp8, "q"),
         sample_k=_desc(ports["k"], fp8, "k"),
@@ -1930,6 +1937,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         # The THD plan-time facts, shared with the half lowering: a ragged fp8 graph (both totals declared on the node) reaches
         # check_support as a THD plan and lowers onto the packed fp8 chain (`prepared_sm107.compile_plan_fp8_thd`).
         **_thd_ctor_facts(facts, stats_geom),
+        **({"thd_ragged_offsets": {port: (dtype, mult) for port, (_, dtype, mult) in ragged.items()}} if ragged else {}),
     )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
     api.compile()
@@ -1967,6 +1975,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         **_length_bindings(facts),
         **scalars,
         **{name: t for name, t in amaxes.items() if t is not None},
+        **{"ragged_" + port: ro for port, (ro, _, _) in ragged.items()},
     )
 
     # The prepared launch: the graph's normalized variant pack binds straight into the
@@ -2050,6 +2059,9 @@ def _sm107_fp8_spec() -> EngineSpec:
             # totals, every amax over the live region).  Requires the declared totals: the blocked workspace is sized at build time.
             thd=True,
             thd_declared_totals=True,
+            # Every port reads its bound ragged offsets (padded THD): the main kernel's per-sequence maps, the origin-aware delta,
+            # GEMM stores and dV / dK folds.
+            thd_ragged_offsets=True,
             decode=False,
             layouts=frozenset({"bshd"}),
             # The body takes the REAL q length (``seqlen_q_real``) for the bottom-right diagonal and the q-tile trim: any S_q.
@@ -2616,10 +2628,15 @@ def _sm100_d128_pair_spec() -> EngineSpec:
     )
 
 
+_SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128))
+
+
 def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     """The Hopper chain serves dense compact-BSHD half-precision graphs: unmasked or causal in either alignment, MHA or an integral head ratio."""
     from .d128_contract import validate_dense_bounds, validate_relay_launch
 
+    if (facts.d_qk, facts.d_v) not in _SM90_HEAD_PAIRS:
+        return f"the SM90 backward chain serves (D_QK, D_V) in {_SM90_HEAD_PAIRS}; graph has ({facts.d_qk}, {facts.d_v})"
     if facts.thd or facts.padded:
         return "the SM90 backward chain serves dense graphs without padding masks"
     if facts.bottom_right and facts.s_q > facts.s_kv:
@@ -2644,7 +2661,7 @@ def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[
 
 
 def _sm90_spec() -> EngineSpec:
-    """Hopper dense d64 / d128 backward: the key-owner kernel with the ordered dQ relay (cc 9.0 only).
+    """Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the ordered dQ relay (cc 9.0 only).
 
     Every request runs the same ordered chain, so the row claims ``deterministic`` for free; the row is opt-in
     (``EngineSlot.opt_in``).
@@ -2654,7 +2671,8 @@ def _sm90_spec() -> EngineSpec:
         capabilities=Capabilities(
             sm_lo=90,
             sm_hi=90,
-            d=frozenset({64, 128}),
+            d=frozenset({64, 128, 192}),
+            dqk_ge_dv=True,
             causal=True,
             bottom_right=True,
             deterministic=True,

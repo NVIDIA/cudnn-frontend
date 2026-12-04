@@ -25,7 +25,7 @@ Three launches serve every graph:
 1. the row delta `sum_d O * dO`, which also zeroes the fp32 dQ accumulator, the turn counters and the
    key-tile tickets (shared with the SM100 chain);
 2. the **key-owner kernel**: a CTA claims a 128-row key tile from its head's ticket and streams 64-row
-   Q / dO tiles through a three-stage TMA ring while the loader warp stages the tiles' `Stats` and delta
+   Q / dO tiles through a three-stage TMA ring (two stages at `D_QK = 192`) while the loader warp stages the tiles' `Stats` and delta
    rows. Its two consumer warpgroups recompute `S^T` and `dP^T`, keep `P^T` and `dS^T` in registers as the
    A operands of `dV += P^T dO` and `dK += dS^T Q`, stage `dS^T` in shared memory and contract it against
    their own key rows of the resident key tile into the step's fp32 `dQ` partial; the second warpgroup
@@ -34,7 +34,10 @@ Three launches serve every graph:
    accumulates its key tiles in index order. Tickets hand out key tiles in CTA start order, so a CTA only
    ever waits for CTAs that are already running; causal CTAs walk the query tiles from the sequence end
    down to their diagonal, unmasked CTAs walk them upward, and the query heads of a group interleave
-   inside the walk. dK and dV accumulate in registers and are stored once;
+   inside the walk. dK and dV accumulate in registers and are stored once. At `(D_QK, D_V) = (192, 128)` each
+   64-row query step is recomputed in two 32-column halves and the dQ partial is contracted and staged in
+   64-column chunks, which keeps the dK accumulator and the resident tiles inside the register and
+   shared-memory budget;
 3. the **dQ cast** from the fp32 accumulator to the output type.
 
 Every reduction has a fixed summation order, so repeated executions return identical bits;
@@ -48,7 +51,7 @@ invariance are recorded in `docs/operations/determinism.md`.
 
 * cc 9.0 only, `nvidia-cutlass-dsl >= 4.8`;
 * dense compact-BSHD `Q/K/V/O/dO/dQ/dK/dV`, contiguous FP32 `Stats` of shape `(B, H_q, S_q, 1)`;
-* `D_QK = D_V` in {64, 128}; BF16 or FP16 throughout;
+* `(D_QK, D_V)` in {(64, 64), (128, 128), (192, 128)}; BF16 or FP16 throughout;
 * MHA, or GQA / MQA with an integral head ratio (the kernel walks the group's query heads);
 * positive sequence lengths with unmasked or top-left causal attention, or bottom-right causal attention when `S_q <= S_kv`. For bottom-right alignment query `i` sees keys through `i + S_kv - S_q`, including partial tiles;
 * batch and query-head counts of at most 65535;
