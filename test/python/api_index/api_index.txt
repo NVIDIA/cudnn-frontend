@@ -1657,6 +1657,8 @@ cudnn.ops.cutemok_backward
 cudnn.ops.cutemok_forward
 cudnn.ops.cutemok_prepare
 cudnn.ops.cutemok_quantize_weights
+cudnn.ops.decode_paged_forward
+cudnn.ops.decode_paged_plan
 cudnn.ops.dense_gemm_backward
 cudnn.ops.dense_gemm_forward
 cudnn.ops.dense_indexer_kl_forward
@@ -1764,6 +1766,10 @@ cudnn.ops.nsa.top_k_reduction_forward_jax
 cudnn.ops.nvfp4_block_scale_dequantize_forward
 cudnn.ops.nvfp4_block_scale_quantize_forward
 cudnn.ops.nvfp4_quantize_forward
+cudnn.ops.prefill_paged_forward
+cudnn.ops.prefill_paged_plan
+cudnn.ops.prefill_ragged_forward
+cudnn.ops.prefill_ragged_plan
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward
 cudnn.ops.qsa_forward
