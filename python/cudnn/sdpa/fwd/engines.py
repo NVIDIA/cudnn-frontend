@@ -3735,6 +3735,7 @@ def _sm100_d256_specs():
         split_kv_supported=False,
         split_d_shapes=frozenset(),
         zero_scale=False,  # the class needs a positive scale
+        dynamic_scale=frozenset(),  # nor a runtime one: its sign is unknown at build
         batch_invariant=True,
     )
     return (
