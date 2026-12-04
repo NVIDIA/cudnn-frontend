@@ -549,27 +549,39 @@ def chunk_words(rows, n, chunk):
 
 
 CONSUMER_THREADS = 256
+# How long a consumer block waits for its chunk before it gives up and reports the chunk as missing.
+CONSUMER_TIMEOUT_S = 60
+# ``late[u]`` of a chunk the consumer saw published.
+PUBLISHED = -(2**31)
 
 
 def _consumer_module():
     """The chunk consumer, built once: block u acquire-waits (thread 0) for ``signal[u] == u``, then copies chunk u's
-    words of ``src`` into ``dst`` with gpu-scope loads, so every chunk is read the moment it is published."""
+    words of ``src`` into ``dst`` with gpu-scope loads, so every chunk is read the moment it is published. A block that
+    waits longer than CONSUMER_TIMEOUT_S stores the last ``signal[u]`` it read in ``late[u]`` and copies nothing."""
     import cutlass
     import cutlass.cute as cute
     from cutlass.cutlass_dsl import Int32
 
     @cute.kernel
-    def consume(signal: cute.Tensor, src: cute.Tensor, dst: cute.Tensor, words: cute.Tensor, begins: cute.Tensor):
+    def consume(signal: cute.Tensor, src: cute.Tensor, dst: cute.Tensor, words: cute.Tensor, begins: cute.Tensor, late: cute.Tensor):
         tidx, _, _ = cute.arch.thread_idx()
         u, _, _ = cute.arch.block_idx()
         if tidx == 0:
-            seen = Int32(-1)
-            while seen != u:
+            start = cute.arch.globaltimer()
+            waiting = Int32(1)
+            while waiting == Int32(1):
                 seen = cute.arch.load((signal.iterator + u).llvm_ptr, Int32, sem="acquire", scope="gpu")
+                if seen == u:
+                    waiting = Int32(0)
+                elif cute.arch.globaltimer() - start > cutlass.Int64(CONSUMER_TIMEOUT_S * 1_000_000_000):
+                    waiting = Int32(0)
+                    late[u] = seen
         cute.arch.sync_threads()
-        for i in cutlass.range(begins[u] + tidx, begins[u + 1], CONSUMER_THREADS, unroll=1):
-            word = words[i]
-            dst[word] = cute.arch.load((src.iterator + word).llvm_ptr, Int32, sem="relaxed", scope="gpu")
+        if late[u] == Int32(PUBLISHED):
+            for i in cutlass.range(begins[u] + tidx, begins[u + 1], CONSUMER_THREADS, unroll=1):
+                word = words[i]
+                dst[word] = cute.arch.load((src.iterator + word).llvm_ptr, Int32, sem="relaxed", scope="gpu")
 
     @cute.jit
     def launch(
@@ -578,11 +590,12 @@ def _consumer_module():
         dst: cute.Tensor,
         words: cute.Tensor,
         begins: cute.Tensor,
+        late: cute.Tensor,
         chunks: cutlass.Constexpr,
         stream,
         use_pdl: cutlass.Constexpr,
     ):
-        consume(signal, src, dst, words, begins).launch(grid=(chunks, 1, 1), block=(CONSUMER_THREADS, 1, 1), stream=stream, use_pdl=use_pdl)
+        consume(signal, src, dst, words, begins, late).launch(grid=(chunks, 1, 1), block=(CONSUMER_THREADS, 1, 1), stream=stream, use_pdl=use_pdl)
 
     return launch
 
@@ -591,14 +604,16 @@ _CONSUMERS = {}
 
 
 def chunk_consumer(signal, d, words, begins, use_pdl=False):
-    """A launcher of the chunk consumer over ``d``'s words; returns (launch(stream), snapshot): ``snapshot`` is the
-    int32 copy each chunk's words land in, -1 bytes where nothing was copied."""
+    """A launcher of the chunk consumer over ``d``'s words; returns (launch(stream), snapshot, late): ``snapshot`` is
+    the int32 copy each chunk's words land in, -1 bytes where nothing was copied; ``late[u]`` is PUBLISHED, or the last
+    ``signal[u]`` read when chunk u was not published within CONSUMER_TIMEOUT_S (see ``missing_chunks``)."""
     import cutlass.cute as cute
     from cutlass.cute.runtime import from_dlpack
 
     src = d.view(torch.int32).view(-1)
     snapshot = torch.full_like(src, -1)
-    args = [from_dlpack(x, assumed_align=4) for x in (signal, src, snapshot, words, begins)]
+    late = torch.full((begins.numel() - 1,), PUBLISHED, dtype=torch.int32, device=d.device)
+    args = [from_dlpack(x, assumed_align=4) for x in (signal, src, snapshot, words, begins, late)]
     key = (use_pdl, tuple(tuple(x.shape) for x in (signal, src, words, begins)))
     if key not in _CONSUMERS:
         _CONSUMERS[key] = cute.compile(_consumer_module(), *args, begins.numel() - 1, cu_stream(), use_pdl)
@@ -606,7 +621,15 @@ def chunk_consumer(signal, d, words, begins, use_pdl=False):
     def launch(stream):
         _CONSUMERS[key](*args, cu_stream(stream))
 
-    return launch, snapshot
+    return launch, snapshot, late
+
+
+def missing_chunks(late):
+    """The chunks a consumer gave up on and the last value it read for each, as an assertion message ("" when every
+    chunk was published)."""
+    missing = torch.nonzero(late != PUBLISHED).flatten().tolist()
+    seen = late[missing].tolist()
+    return f"chunks {missing} not published within {CONSUMER_TIMEOUT_S} s (first {missing[0]}; last values read {seen})" if missing else ""
 
 
 # ---- The fake input producer: signal[] -> the GEMM ----

@@ -120,7 +120,7 @@ def test_mxfp8_output_notify_consumer_reads_each_published_chunk(topology, clust
         d = torch.full((problem["rows"], n), float("nan"), device="cuda", dtype=torch.bfloat16)
         workspace = gemm.new_workspace()
         signal = bs.chunk_signal(gemm, workspace)
-        consume, copied = bs.chunk_consumer(signal, d, words, begins, use_pdl=True)
+        consume, copied, late = bs.chunk_consumer(signal, d, words, begins, use_pdl=True)
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             if caller_reset:
@@ -128,11 +128,37 @@ def test_mxfp8_output_notify_consumer_reads_each_published_chunk(topology, clust
             gemm.call(problem, workspace, stream, d=d)
             consume(stream)
         torch.cuda.synchronize()
+        missing = bs.missing_chunks(late)
+        assert not missing, f"attempt {attempt}: {missing}"
         bs.assert_same_bytes({"d": d[:rows]}, stock, f"attempt {attempt}")
         final = d.view(torch.int32).view(-1)
         early = torch.count_nonzero(copied[words.long()] != final[words.long()]).item()
         assert early == 0, f"attempt {attempt}: {early} of {words.numel()} D words read at publication differ from the final D"
         assert signal.tolist() == list(range(begins.numel() - 1))
+
+
+@pytest.mark.L0
+def test_chunk_consumer_reports_unpublished_chunks(monkeypatch):
+    """The consumer above gives up on a chunk whose ``signal[u]`` never reaches u: it reports the chunk with the last value
+    it read and copies none of its words, so a notification that regresses fails the check instead of hanging it."""
+    monkeypatch.setattr(bs, "CONSUMER_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(bs, "_CONSUMERS", {})  # compiled with the short deadline, not cached for the GEMM tests
+    rows, n, chunk = 64, 1024, 256
+    d = torch.randn(rows, n, device="cuda").to(torch.bfloat16)  # finite, so no copied word reads -1
+    words, begins = bs.chunk_words(rows, n, chunk)
+    # Chunk 1 is never published; chunk 3's entry holds another chunk's index.
+    signal = torch.tensor([0, -1, 2, 5], device="cuda", dtype=torch.int32)
+    consume, copied, late = bs.chunk_consumer(signal, d, words, begins)
+    consume(torch.cuda.current_stream())
+    torch.cuda.synchronize()
+    assert late.tolist() == [bs.PUBLISHED, -1, bs.PUBLISHED, 5]
+    missing = bs.missing_chunks(late)
+    assert "chunks [1, 3] not published" in missing and "last values read [-1, 5]" in missing, missing
+    src = d.view(torch.int32).view(-1)
+    for u in range(begins.numel() - 1):
+        index = words[begins[u] : begins[u + 1]].long()
+        expected = src[index] if u in (0, 2) else torch.full_like(src[index], -1)
+        assert torch.equal(copied[index], expected), f"chunk {u}"
 
 
 @pytest.mark.L0
