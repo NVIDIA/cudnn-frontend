@@ -23,7 +23,7 @@ from .moe_blockscaled_grouped_gemm_dglu_dbias import BlockScaledMoEGroupedGemmDg
 from ..moe_utils import MoEWeightMode
 from ..glu_layout import GLU_LAYOUTS, validate_glu_layout
 from ..backend_utils import kernel_stream, reject_streaming_options, rubin_single_group_offsets_kwarg, streaming_kernel_options, streaming_needs_static_shapes
-from ..moe_kernel_helpers import check_streaming_signal_workspace, streaming_signal_workspace_offsets
+from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..canonical import (
     b_nkl,
     canonical_b_fake,
@@ -106,6 +106,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
     #: Bytes of the caller's streaming signal workspace with ``streaming_signal_capacity``; None without it (also for
     #: instances that skip ``__init__``).
     streaming_workspace_bytes: Optional[int] = None
+    #: The declared ``streaming_signal_capacity`` (None without it, also for instances that skip ``__init__``).
+    streaming_signal_capacity: Optional[int] = None
 
     supports_glu_layouts = GLU_LAYOUTS
     # The optional h output's descriptors (set by __init__ when requested).
@@ -388,6 +390,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             if streaming_signal_capacity is None
             else streaming_signal_workspace_offsets(streaming_signal_capacity=streaming_signal_capacity, num_experts=self.expert_cnt)["total_bytes"]
         )
+        check_streaming_signal_capacity(streaming_signal_capacity, sample_a)
+        self.streaming_signal_capacity = streaming_signal_capacity
 
         self.num_cluster_overlap_margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
         self._logger.debug(f"setting num_cluster_overlap_margin: {self.num_cluster_overlap_margin}")
@@ -1564,6 +1568,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         :param sfh_col_tensor: Column scales of h; given exactly when ``sample_sfh_col`` was
         """
         self._logger.debug("Entering execute")
+        # A cached plan may be executed with a larger A than its sample: check the capacity against this call's rows.
+        check_streaming_signal_capacity(self.streaming_signal_capacity, a_tensor)
         if (h_tensor is None) != (self.h_desc is None) or (sfh_col_tensor is None) != (self.sfh_col_desc is None):
             raise ValueError("h_tensor / sfh_col_tensor presence must match sample_h / sample_sfh_col at construction")
         if h_tensor is not None:

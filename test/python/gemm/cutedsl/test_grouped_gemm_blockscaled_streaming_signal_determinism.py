@@ -141,8 +141,10 @@ WARM_CASES = [("quant", "n_chunk"), ("glu", "signal"), ("glu", "compact_signal")
 def test_claim_slot_release_warm_stress(kind, variant):
     """The claim slot each cluster broadcasts, and with the SF warp its tile_info slot, are released only after every
     lane read them (consume-then-arrive slot release): back-to-back and shared-memory-poisoned launches of a 5000-row
-    expert on 4 clusters (many claims per cluster), every byte against stock."""
-    from warm_stress import SENTINEL_BYTE, StressCase, assert_warm_stress
+    expert on 4 clusters (many claims per cluster), every byte against stock.  Any differing byte fails.  The warm-stress
+    calibration control (the unsafe twin ring of ``stress_validation``) is not launched in this suite, so by
+    ``assert_warm_stress``'s rule a clean run reports a skip (a coverage gap), not a pass."""
+    from warm_stress import SENTINEL_BYTE, StressCase, Validation, assert_warm_stress
 
     clusters, tokens = 4, bs.ROUTINGS["big_expert"]
     problem = bs.make_problem(kind, tokens, seed=13)
@@ -183,6 +185,7 @@ def test_claim_slot_release_warm_stress(kind, variant):
             refills_per_launch=(problem["rows"] // bs.ROWS_ALIGNMENT) * (problem["n"] // 256) // clusters,
             reference=reference,
         ),
+        validation=Validation(False, "the calibration control (the unsafe twin ring) is not run in this suite"),
         warm=500,
         poisoned=500,
         budget_s=30.0,
