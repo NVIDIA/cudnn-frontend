@@ -16,8 +16,6 @@ from cudnn.gemm.cutedsl.grouped.wgrad import api as wgrad_api
 from determinism_utils import assert_bitwise, assert_replays
 from gemm.cutedsl.test_grouped_gemm_sm90 import override_schedule
 
-pytestmark = pytest.mark.L0
-
 M, N = 512, 384
 
 
@@ -61,11 +59,13 @@ def run(slices, order=None, schedule=None, **kwargs):
 GROUPS = (512, 0, 1536, 256, 768, 0, 256, 2048)
 
 
+@pytest.mark.L0
 def test_sm90_wgrad_replays_bitwise():
     slices = expert_slices(GROUPS)
     assert_replays(lambda: run(slices), repeats=6)
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("margin", ["33", "62"], ids=["half-clusters", "four-clusters"])
 def test_sm90_wgrad_claim_order_invariance(monkeypatch, margin):
     # Fewer persistent clusters (H100: 66 of (2, 1)) claim the same tiles in another order.
@@ -75,6 +75,7 @@ def test_sm90_wgrad_claim_order_invariance(monkeypatch, margin):
     assert_bitwise(run(slices), expected, f"margin {margin}")
 
 
+@pytest.mark.L0
 def test_sm90_wgrad_expert_batch_invariance():
     # An expert's dW must not depend on its position, its neighbours or the token total.
     slices = expert_slices(GROUPS)
@@ -87,6 +88,7 @@ def test_sm90_wgrad_expert_batch_invariance():
     assert_bitwise({"wgrad": alone[0]}, {"wgrad": full[2]}, "expert 2 alone")
 
 
+@pytest.mark.L0
 def test_sm90_wgrad_fresh_cache_matches():
     # A cold compile (fresh caches) produces the same bytes as the warm one.
     slices = expert_slices(GROUPS)
@@ -104,11 +106,13 @@ def test_sm90_wgrad_fresh_cache_matches():
 PINGPONG = dict(schedule="pingpong")
 
 
+@pytest.mark.L0
 def test_sm90_wgrad_pingpong_replays_bitwise():
     slices = expert_slices(GROUPS)
     assert_replays(lambda: run(slices, **PINGPONG), repeats=6)
 
 
+@pytest.mark.L0
 def test_sm90_wgrad_pingpong_matches_cooperative_bytes():
     # Cooperative 128x192 (two warp groups on one tile) and pingpong run the same 64x192 WGMMAs per 64 rows.
     slices = expert_slices(GROUPS)
@@ -117,6 +121,7 @@ def test_sm90_wgrad_pingpong_matches_cooperative_bytes():
     assert_bitwise(run(slices, **tile, **PINGPONG), cooperative, "pingpong vs cooperative 128x192")
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("remaining", ["half", "one"], ids=["half-clusters", "one-cluster"])
 def test_sm90_wgrad_pingpong_claim_order_invariance(monkeypatch, remaining):
     # Fewer (2, 1) clusters claim more tiles each, handed in turn to the two MMA warp groups.
@@ -128,6 +133,7 @@ def test_sm90_wgrad_pingpong_claim_order_invariance(monkeypatch, remaining):
     assert_bitwise(run(slices, **PINGPONG), expected, f"margin {margin}")
 
 
+@pytest.mark.L0
 def test_sm90_wgrad_pingpong_expert_batch_invariance():
     slices = expert_slices(GROUPS)
     full = run(slices, **PINGPONG)["wgrad"]
@@ -147,6 +153,7 @@ WARM_STRESS = {
 }
 
 
+@pytest.mark.L1
 @pytest.mark.parametrize("schedule", list(WARM_STRESS))
 def test_sm90_wgrad_warm_stress(schedule):
     from warm_stress import StressCase, assert_warm_stress
