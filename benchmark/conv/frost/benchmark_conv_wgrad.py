@@ -181,14 +181,16 @@ def _knobs(config: ConvTileConfig, split_k: int) -> dict:
 
 def _build_frost(config_name: str, case: Case, fe_dtype, args):
     """Pin the weight-gradient engine to one tile configuration of the catalog."""
-    from cudnn.conv.frost.wgrad_engine import _MAX_REDUCTION_LENGTH
+    from cudnn.conv.frost.wgrad_heuristics import _min_split_k
 
     graph, (x, dy, dw) = _declaration(case, fe_dtype, args)
     graph.validate()
     graph.build_operation_graph()
+    config = by_name(config_name)
     length = case.shape.n * case.spatial[0] * case.spatial[1] * case.spatial[2]
-    split_k = args.split_k if args.split_k is not None else max(1, (length + _MAX_REDUCTION_LENGTH) // _MAX_REDUCTION_LENGTH)
-    graph.create_execution_plan(FROST_CONV_WGRAD_ID_BASE, _knobs(by_name(config_name), split_k))
+    tile_k = config.cta_tile_k(FROST_OUTPUT_DTYPE[args.dtype].width)
+    split_k = args.split_k if args.split_k is not None else _min_split_k(length, fe_dtype, tile_k)
+    graph.create_execution_plan(FROST_CONV_WGRAD_ID_BASE, _knobs(config, split_k))
     graph.select_plan(len(graph.plans) - 1)
     graph.check_support()
     graph.build_plans()
@@ -465,7 +467,12 @@ def _parser() -> argparse.ArgumentParser:
         help="keep the nsys reports under PREFIX, one per shape and tile configuration (default: temporary reports)",
     )
     parser.add_argument("--check-correctness", action="store_true", help="check each FROST config against the cuDNN backend before timing")
-    parser.add_argument("--split-k", type=int, default=None, help="SPLIT_K_SLC knob value (default: 1, or minimum needed when L >= 262144)")
+    parser.add_argument(
+        "--split-k",
+        type=int,
+        default=None,
+        help="SPLIT_K_SLC knob value (default: 1, or minimum needed when L >= 131072 for bf16 / 65536 for fp16)",
+    )
     parser.add_argument("--_nsys-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--_implementation", choices=("frost", "cudnn"), help=argparse.SUPPRESS)
     parser.add_argument("--_tile-config", help=argparse.SUPPRESS)

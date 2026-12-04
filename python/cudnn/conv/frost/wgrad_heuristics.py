@@ -14,9 +14,27 @@ from cudnn.frost.buffers import DTYPE_ITEMSIZE, ceil_div as _ceil_div
 from .graph_analyzer import WgradGraph, analyze_wgrad
 from .tile_config import CATALOG, ConvTileConfig, _sm_count, _tile_score
 
-_REDUCTION_SLICE_LENGTH = 130_172
+# tcgen05.mma truncates the FP32 accumulator on each fold; cap per-slice
+# reduction terms so linear drift stays within half a dW ULP.
+_MAX_REDUCTION_LENGTH_BF16 = 131_072
+_MAX_REDUCTION_LENGTH_FP16_FP32 = 65_536
 _MAX_SPLIT_K = 32
 _DEFAULT_STAGES = 6
+
+
+def _max_reduction_length(dw_dtype) -> int:
+    if dw_dtype in (cudnn.data_type.HALF, cudnn.data_type.FLOAT):
+        return _MAX_REDUCTION_LENGTH_FP16_FP32
+    return _MAX_REDUCTION_LENGTH_BF16
+
+
+def _min_split_k(length: int, dw_dtype, tile_k: int = 1) -> int:
+    max_length = _max_reduction_length(dw_dtype)
+    if length < max_length:
+        return 1
+    reduction_tiles = _ceil_div(length, tile_k)
+    max_tiles_per_split = (max_length - 1) // tile_k
+    return max(2, _ceil_div(reduction_tiles, max_tiles_per_split))
 
 
 def analyze_facts(graph):
@@ -47,15 +65,13 @@ def _choose_split_k(facts: WgradGraph, config: ConvTileConfig, sm_count: int) ->
     length = prod((int(facts.loss.dim[0]), *(int(x) for x in facts.loss.dim[2:])))
     if length <= 0:
         return 1
-    min_splits = max(1, _ceil_div(length + 1, _REDUCTION_SLICE_LENGTH))
-    if min_splits > _MAX_SPLIT_K:
-        return min_splits
 
     in_dtype_name = _cudnn_to_frost_dtype_name(facts.image.data_type)
     in_bits = 8 * DTYPE_ITEMSIZE.get(in_dtype_name, 2)
     reduction_per_stage = config.cta_tile_k(in_bits)
     reduction_tiles = _ceil_div(length, reduction_per_stage)
-    if reduction_tiles < min_splits:
+    min_splits = _min_split_k(length, facts.weight.data_type, reduction_per_stage)
+    if min_splits > _MAX_SPLIT_K or reduction_tiles < min_splits:
         return _MAX_SPLIT_K + 1
 
     k, c, t, r, s = (int(x) for x in facts.weight.dim)

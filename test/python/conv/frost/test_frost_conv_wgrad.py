@@ -145,7 +145,9 @@ def test_frost_wgrad_numerics(monkeypatch, xshape, wshape):
         ({"xshape": (1, 65, 1, 8, 8), "wshape": (128, 65, 1, 1, 1)}, "aligned"),
         ({"wshape": (65, 128, 1, 1, 1)}, "aligned"),
         ({"xshape": (1, 128, 18, 1, 64), "wshape": (128, 128, 18, 1, 1)}, "corners"),
-        ({"xshape": (1, 128, 512, 128, 128), "wshape": (128, 128, 1, 1, 1)}, "262144"),
+        ({"xshape": (1, 128, 256, 128, 128), "wshape": (128, 128, 1, 1, 1)}, "131072"),
+        ({"xshape": (1, 128, 128, 128, 128), "wshape": (128, 128, 1, 1, 1), "dtype": cudnn.data_type.HALF}, "65536"),
+        ({"xshape": (1, 128, 128, 128, 128), "wshape": (128, 128, 1, 1, 1), "output_dtype": cudnn.data_type.FLOAT}, "65536"),
     ],
 )
 def test_frost_wgrad_rejections(monkeypatch, change, match):
@@ -155,30 +157,46 @@ def test_frost_wgrad_rejections(monkeypatch, change, match):
     graph, _ = declaration(**args)
     with pytest.raises(NotImplementedError, match=match):
         engine.FrostConvWgradEngine().check_support(graph)
-    if match == "262144":
+    if match == "131072":
         from cudnn.conv.frost.templates import sm100_split_k_conv_wgrad
 
         compiled = []
         monkeypatch.setattr(sm100_split_k_conv_wgrad, "compile", lambda *a, **kw: compiled.append((a, kw)) or "artifact")
-        below_limit, _ = declaration(xshape=(1, 128, 1, 1, 262143), wshape=(128, 128, 1, 1, 1))
+        below_limit, _ = declaration(xshape=(1, 128, 1, 1, 131071), wshape=(128, 128, 1, 1, 1))
         engine.FrostConvWgradEngine().check_support(below_limit)
-        unsplit_over_limit, _ = declaration(xshape=(1, 128, 16, 128, 128), wshape=(128, 128, 1, 1, 1))
+        bf16_2m, _ = declaration(xshape=(1, 128, 128, 128, 128), wshape=(128, 128, 1, 1, 1))
+        engine.FrostConvWgradEngine().check_support(bf16_2m)
+        unsplit_over_limit, _ = declaration(xshape=(1, 128, 8, 128, 128), wshape=(128, 128, 1, 1, 1))
         engine.FrostConvWgradEngine().check_support(unsplit_over_limit)
-        with pytest.raises(NotImplementedError, match="262144"):
+        with pytest.raises(NotImplementedError, match="131072"):
             engine.FrostConvWgradEngine().build_plan(unsplit_over_limit, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 1}))
         for whole_tile_over_limit in (
-            declaration(xshape=(1, 128, 1, 2, 262143), wshape=(128, 128, 1, 1, 1))[0],
-            declaration(xshape=(1, 128, 1, 1, 524161), wshape=(128, 128, 1, 1, 1))[0],
-            declaration(xshape=(1, 128, 1, 1, 524224), wshape=(128, 128, 1, 1, 1))[0],
+            declaration(xshape=(1, 128, 1, 2, 131071), wshape=(128, 128, 1, 1, 1))[0],
+            declaration(xshape=(1, 128, 1, 1, 262017), wshape=(128, 128, 1, 1, 1))[0],
+            declaration(xshape=(1, 128, 1, 1, 262080), wshape=(128, 128, 1, 1, 1))[0],
         ):
-            with pytest.raises(NotImplementedError, match=r"got 262144 \(N\*Z\*P\*Q=524\d+, split_k_slices=2\)"):
+            with pytest.raises(NotImplementedError, match=r"got 131072 \(N\*Z\*P\*Q=262\d+, split_k_slices=2\)"):
                 engine.FrostConvWgradEngine().build_plan(whole_tile_over_limit, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2}))
+        for fp16_or_fp32_over_limit in (
+            declaration(xshape=(1, 128, 4, 128, 128), wshape=(128, 128, 1, 1, 1), dtype=cudnn.data_type.HALF)[0],
+            declaration(xshape=(1, 128, 4, 128, 128), wshape=(128, 128, 1, 1, 1), output_dtype=cudnn.data_type.FLOAT)[0],
+        ):
+            engine.FrostConvWgradEngine().check_support(fp16_or_fp32_over_limit)
+            with pytest.raises(NotImplementedError, match="65536"):
+                engine.FrostConvWgradEngine().build_plan(fp16_or_fp32_over_limit, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 1}))
+        fp16_long, _ = declaration(xshape=(1, 32, 1, 480, 1024), wshape=(32, 32, 1, 1, 1), dtype=cudnn.data_type.HALF)
+        for bad_split in (2, 7):
+            with pytest.raises(
+                NotImplementedError, match=rf"requires per-slice reduction length < 65536; got \d+ \(N\*Z\*P\*Q=491520, split_k_slices={bad_split}\)"
+            ):
+                engine.FrostConvWgradEngine().build_plan(fp16_long, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: bad_split}))
         assert not compiled
-        tilek64_ok, _ = declaration(xshape=(1, 128, 1, 1, 524224), wshape=(128, 128, 1, 1, 1))
+        tilek64_ok, _ = declaration(xshape=(1, 128, 1, 1, 262080), wshape=(128, 128, 1, 1, 1))
         engine.FrostConvWgradEngine().build_plan(tilek64_ok, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2, cudnn.knob_type.TILEK: 64}))
-        tilek128_ok, _ = declaration(xshape=(1, 128, 1, 1, 524160), wshape=(128, 128, 1, 1, 1))
+        tilek128_ok, _ = declaration(xshape=(1, 128, 1, 1, 262016), wshape=(128, 128, 1, 1, 1))
         engine.FrostConvWgradEngine().build_plan(tilek128_ok, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2}))
-        assert len(compiled) == 2
+        engine.FrostConvWgradEngine().build_plan(fp16_long, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 8}))
+        assert len(compiled) == 3
         short_reduction, _ = declaration(xshape=(1, 128, 1, 8, 8), wshape=(128, 128, 1, 1, 1))
         with pytest.raises(NotImplementedError, match="exceeds reduction tiles"):
             engine.FrostConvWgradEngine().build_plan(short_reduction, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2}))
@@ -505,14 +523,28 @@ def test_frost_wgrad_slot_and_ranking(monkeypatch):
     under_occupied_graph, _ = declaration((1, 128, 1, 16, 16), (128, 128, 1, 1, 1))
     under_ranked = rank(under_occupied_graph, engines, [])
     assert under_ranked and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] > 1 for p in under_ranked)
-    # Output tiles >= active SM count stays unsplit when L < _REDUCTION_SLICE_LENGTH.
+    # Output tiles >= active SM count stays unsplit when L < _max_reduction_length(dW).
     full_wave_graph, _ = declaration((1, 1024, 3, 20, 20), (1024, 1024, 3, 3, 3))
     full_ranked = rank(full_wave_graph, engines, [])
     assert full_ranked and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] == 1 for p in full_ranked)
+    bf16_64k_graph, _ = declaration((1, 1024, 66, 34, 34), (1024, 1024, 3, 3, 3))
+    bf16_64k_ranked = rank(bf16_64k_graph, engines, [])
+    assert bf16_64k_ranked and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] == 1 for p in bf16_64k_ranked)
+    for half_or_fp32_64k_graph in (
+        declaration((1, 1024, 66, 34, 34), (1024, 1024, 3, 3, 3), dtype=cudnn.data_type.HALF)[0],
+        declaration((1, 1024, 66, 34, 34), (1024, 1024, 3, 3, 3), output_dtype=cudnn.data_type.FLOAT)[0],
+    ):
+        ranked_64k = rank(half_or_fp32_64k_graph, engines, [])
+        assert ranked_64k and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] == 2 for p in ranked_64k)
     large_graph, _ = declaration((1, 128, 16, 128, 128), (128, 128, 1, 1, 1))
     large_ranked = rank(large_graph, engines, [])
     assert large_ranked and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] >= 3 for p in large_ranked)
-    too_large_graph, _ = declaration((1, 128, 512, 128, 128), (128, 128, 1, 1, 1))
+    large_fp16_graph, _ = declaration((1, 128, 16, 128, 128), (128, 128, 1, 1, 1), dtype=cudnn.data_type.HALF)
+    large_fp16_ranked = rank(large_fp16_graph, engines, [])
+    assert large_fp16_ranked and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] >= 5 for p in large_fp16_ranked)
+    too_large_fp16_graph, _ = declaration((1, 128, 128, 128, 128), (128, 128, 1, 1, 1), dtype=cudnn.data_type.HALF)
+    assert rank(too_large_fp16_graph, engines, []) == []
+    too_large_graph, _ = declaration((1, 128, 256, 128, 128), (128, 128, 1, 1, 1))
     assert rank(too_large_graph, engines, []) == []
 
 
@@ -807,16 +839,36 @@ def test_frost_wgrad_split_k_epilogue_and_large_reduction(monkeypatch):
     g.execute(pack, ws)
     torch.testing.assert_close(dw, reference(x, dy, dw.shape, output_dtype=torch.float32, epilogue=epilogue), atol=3e-6, rtol=3e-5)
 
-    # Reduction length L = 262,144 requires split_k_slices >= 2.
+    # BF16 reduction length L = 131,072 requires split_k_slices >= 2.
     g_large, pack_large, ws_large, (xl, dyl, dwl) = prepare(
         monkeypatch,
-        (1, 64, 16, 128, 128),
+        (1, 64, 8, 128, 128),
         (64, 64, 1, 1, 1),
         knobs={cudnn.knob_type.SPLIT_K_SLC: 2, cudnn.knob_type.CTA_GROUP: 2},
     )
     ws_large.fill_(0xFF)
     g_large.execute(pack_large, ws_large)
     torch.testing.assert_close(dwl, reference(xl, dyl, dwl.shape), atol=0, rtol=0)
+
+    # Fractional long-reduction regression (L = 491,520 in FP16 requires split_k_slices >= 8).
+    xshape_fp16, wshape_fp16 = (1, 32, 1, 480, 1024), (32, 32, 1, 1, 1)
+    with pytest.raises(NotImplementedError, match="65536"):
+        prepare(monkeypatch, xshape_fp16, wshape_fp16, dtype=torch.float16, knobs={cudnn.knob_type.SPLIT_K_SLC: 2})
+    g_fp16, pack_fp16, ws_fp16, (xf, dyf, dwf) = prepare(
+        monkeypatch,
+        xshape_fp16,
+        wshape_fp16,
+        dtype=torch.float16,
+        knobs={cudnn.knob_type.SPLIT_K_SLC: 8},
+    )
+    generator = torch.Generator(device="cuda").manual_seed(3147)
+    scale = xshape_fp16[1] ** -0.5
+    xf.copy_(torch.randn(xshape_fp16, device="cuda", dtype=torch.float32, generator=generator) * scale)
+    dyf.copy_(torch.randn(xshape_fp16, device="cuda", dtype=torch.float32, generator=generator) * scale)
+    ws_fp16.fill_(0xFF)
+    g_fp16.execute(pack_fp16, ws_fp16)
+    tol_fp16 = 2 * torch.finfo(torch.float16).eps
+    torch.testing.assert_close(dwf, reference(xf, dyf, wshape_fp16, output_dtype=torch.float16), atol=tol_fp16, rtol=tol_fp16)
 
 
 @requires_dense_cutedsl

@@ -29,9 +29,7 @@ from .tile_config import ConvTileConfig
 from .templates.epilogue import get_epilogue_op
 from .graph_analyzer import analyze_wgrad
 from .utils import _tuple_param, _ZERO, _ONE, _channels_last_3d_stride, _storage_dtype_name, _CUTLASS_STORAGE_DTYPES
-from .wgrad_heuristics import _MAX_SPLIT_K
-
-_MAX_REDUCTION_LENGTH = 262_144
+from .wgrad_heuristics import _MAX_SPLIT_K, _max_reduction_length
 
 
 def fixed_knobs():
@@ -149,10 +147,11 @@ class FrostConvWgradEngine(BaseEngine):
         if any(v >= 2**31 for v in (*dilation, *pre, *post)) or any(extent + pad >= 2**31 for extent, pad in zip(a.image.dim[2:], post)):
             raise NotImplementedError("frost_conv_wgrad exceeds Int32 convolution-coordinate bounds")
         length = prod((expected[0], *expected[2:]))
-        min_splits = max(1, _ceil_div(length + 1, _MAX_REDUCTION_LENGTH))
+        max_reduction_length = _max_reduction_length(a.weight.data_type)
+        min_splits = max(1, _ceil_div(length + 1, max_reduction_length))
         if min_splits > _MAX_SPLIT_K:
             raise NotImplementedError(
-                f"frost_conv_wgrad requires per-slice reduction length < {_MAX_REDUCTION_LENGTH} within {_MAX_SPLIT_K} splits; got N*Z*P*Q={length}"
+                f"frost_conv_wgrad requires per-slice reduction length < {max_reduction_length} within {_MAX_SPLIT_K} splits; got N*Z*P*Q={length}"
             )
         # Device coordinates and the scheduler use signed Int32. TMA dimensions
         # and byte strides also have finite descriptor fields; reject before JIT.
@@ -186,6 +185,7 @@ class FrostConvWgradEngine(BaseEngine):
     def build_plan(self, graph, plan, ctx=None):
         knobs = self.knobs_to_public(plan.knobs)
         a, length = self.check_support(graph)
+        max_reduction_length = _max_reduction_length(a.weight.data_type)
         k = cudnn.knob_type
         split_k_slices = knobs[k.SPLIT_K_SLC]
         ab_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(a.image.data_type)]
@@ -199,9 +199,9 @@ class FrostConvWgradEngine(BaseEngine):
             raise NotImplementedError(f"frost_conv_wgrad: split_k_slices={split_k_slices} exceeds reduction tiles {reduction_tiles}")
         tiles_per_split, tiles_rem = divmod(reduction_tiles, split_k_slices)
         slice_length = min(length, (tiles_per_split + min(1, tiles_rem)) * tile_k)
-        if slice_length >= _MAX_REDUCTION_LENGTH:
+        if slice_length >= max_reduction_length:
             raise NotImplementedError(
-                f"frost_conv_wgrad requires per-slice reduction length < {_MAX_REDUCTION_LENGTH}; "
+                f"frost_conv_wgrad requires per-slice reduction length < {max_reduction_length}; "
                 f"got {slice_length} (N*Z*P*Q={length}, split_k_slices={split_k_slices})"
             )
         trs = prod(a.weight.dim[2:])
