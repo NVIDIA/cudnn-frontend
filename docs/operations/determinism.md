@@ -518,8 +518,12 @@ for replay, batch-invariance, and stress-test results.
   MXFP8 also checks `generate_d_col=False` with both branch layouts and
   dense/discrete weights: row payloads/scales match the full-output launch,
   including empty experts, column-output toggling and changed-input graph replay.
-  Atomic dprob/dbias receive numerical checks only. Block-scaled
-  deterministic dprob remains unsupported on SM107. These tests do not
+  Atomic dprob/dbias receive numerical checks only. With `deterministic=True`
+  and no dbias, the SM107 block-scaled suite checks dprob bytes across layouts,
+  repeated launches and changed-input graph replay for MXFP8 and NVFP4 with
+  E4M3/UE5M3 scales. It covers dense/discrete weights, static/dynamic scheduling,
+  empty experts and single/multiple N tiles, including a partial last tile.
+  Deterministic dbias remains unsupported. These tests do not
   establish distributed-training or untested-shape guarantees.
   The GLU+Hadamard+quant natural-rank adapter additionally checks exact
   equality with legacy tensor ranks for both GLU branch orders, dense/discrete

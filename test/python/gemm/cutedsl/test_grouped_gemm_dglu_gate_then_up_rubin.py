@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM107 canonical dGLU with atomic dprob; deterministic dprob remains unsupported."""
+"""SM107 canonical dGLU with atomic and deterministic dprob."""
 
 import pytest
 import torch
@@ -59,12 +59,15 @@ def test_rubin_dglu_reference_and_replay(precision, discrete, b_major, n):
 
 
 @pytest.mark.parametrize("precision", ["mxfp8", "nvfp4", "nvfp4_ue5m3"])
-def test_rubin_empty_expert(precision):
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_rubin_empty_expert(precision, deterministic):
     cfg, inputs = shared.problem(precision=precision)
-    legacy = shared.run(cfg, inputs, canonical=False, deterministic=False)
+    legacy = shared.run(cfg, inputs, canonical=False, deterministic=deterministic)
     natural = {**inputs, "c_tensor": shared.unpair(inputs["c_tensor"]).squeeze(-1).contiguous()}
-    actual = shared.run(cfg, natural, canonical=True, deterministic=False)
+    actual = shared.run(cfg, natural, canonical=True, deterministic=deterministic)
     compare_outputs(actual, legacy, precision, cfg, canonicalize=True)
+    if deterministic:
+        shared.assert_bytes(actual["dprob_tensor"], legacy["dprob_tensor"])
     if precision.startswith("nvfp4"):
         # An expert with no tiles retains the reduction identity.
         assert torch.isneginf(actual["amax_tensor"][1]).all().item()
@@ -105,11 +108,12 @@ def test_rubin_optional_column_outputs(canonical, discrete, discrete_col_sfd, n)
 
 
 @pytest.mark.parametrize("precision,generate_d_col", [("mxfp8", True), ("mxfp8", False), ("nvfp4", True), ("nvfp4_ue5m3", True)])
-def test_rubin_changed_input_graph(precision, generate_d_col):
-    cfg, inputs = shared.problem(n=128, group_m=(256,), precision=precision)
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_rubin_changed_input_graph(precision, generate_d_col, deterministic):
+    cfg, inputs = shared.problem(n=384 if deterministic else 128, group_m=(256,), precision=precision)
     inputs["c_tensor"] = shared.unpair(inputs["c_tensor"]).squeeze(-1).contiguous()
     dprob = torch.zeros_like(inputs["prob_tensor"], dtype=torch.float32)
-    options = dict(canonical=True, deterministic=False, generate_d_col=generate_d_col)
+    options = dict(canonical=True, deterministic=deterministic, generate_d_col=generate_d_col)
     shared.run(cfg, inputs, dprob=dprob, **options)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -121,6 +125,8 @@ def test_rubin_changed_input_graph(precision, generate_d_col):
         saved = {key: tensor.clone() if tensor is not None else None for key, tensor in captured.items()}
         expected = shared.run(cfg, inputs, **options)
         compare_outputs(saved, expected, precision, cfg)
+        if deterministic:
+            shared.assert_bytes(saved["dprob_tensor"], expected["dprob_tensor"])
 
 
 @pytest.mark.parametrize("n", [128, 256])
@@ -135,7 +141,31 @@ def test_rubin_bf16(discrete, b_major, dbias):
     shared.test_gate_then_up_bf16_dglu(discrete, b_major, dbias)
 
 
-def test_rubin_deterministic_dprob_rejected():
+@pytest.mark.parametrize("precision", ["mxfp8", "nvfp4", "nvfp4_ue5m3"])
+@pytest.mark.parametrize("discrete", [False, True])
+@pytest.mark.parametrize("n", [128, 384], ids=["single_n_tile", "multiple_n_tiles_with_tail"])
+@pytest.mark.parametrize("use_dynamic_sched", [False, True], ids=["static_sched", "dynamic_sched"])
+def test_rubin_deterministic_dprob(precision, discrete, n, use_dynamic_sched):
+    torch.manual_seed(401)
+    cfg, inputs = shared.problem(n=n, precision=precision)
+    options = dict(discrete=discrete, deterministic=True, use_dynamic_sched=use_dynamic_sched)
+    legacy = shared.run(cfg, inputs, canonical=False, **options)
+    shared.check_ref_grouped_gemm_dswiglu(inputs, legacy, {**cfg, "discrete_col_sfd": False})
+    natural = {**inputs, "c_tensor": shared.unpair(inputs["c_tensor"]).squeeze(-1).contiguous()}
+    actual = shared.run(cfg, natural, canonical=True, **options)
+    compare_outputs(actual, legacy, precision, cfg, canonicalize=True)
+    shared.assert_bytes(actual["dprob_tensor"], legacy["dprob_tensor"])
+    saved = {key: value.clone() if value is not None else None for key, value in actual.items()}
+    for _ in range(3):
+        actual = shared.run(cfg, natural, canonical=True, **options)
+        compare_outputs(actual, saved, precision, cfg)
+        shared.assert_bytes(actual["dprob_tensor"], saved["dprob_tensor"])
+
+
+@pytest.mark.parametrize("canonical", [False, True], ids=["interleaved_32", "gate_then_up"])
+def test_rubin_deterministic_dbias_rejected(canonical):
     cfg, inputs = shared.problem()
-    with pytest.raises(NotImplementedError, match="deterministic dprob"):
-        shared.run(cfg, inputs, canonical=True, deterministic=True)
+    if canonical:
+        inputs = {**inputs, "c_tensor": shared.unpair(inputs["c_tensor"]).squeeze(-1).contiguous()}
+    with pytest.raises(NotImplementedError, match="without dbias"):
+        shared.run(cfg, inputs, canonical=canonical, dbias=True, deterministic=True)

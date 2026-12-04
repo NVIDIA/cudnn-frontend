@@ -253,7 +253,8 @@ On SM107, NVFP4 also accepts UE5M3 block-16 input scales with
 `supports_gate_then_up_sf_fp8_dtype_overrides=("e5m3",)`. Scale tensors must
 contain UE5M3 bytes in E4M3 carrier storage, not E4M3-encoded values.
 Block-scaled canonical dGLU requires tile N=256 without M512/B-reuse.
-These additions do not enable deterministic block-scaled dprob on SM107.
+SM107 also supports `deterministic=True` for block-scaled dprob without dbias,
+including `glu_layout="gate_then_up"`; deterministic dbias remains unsupported.
 
 The existing epilogue reads C and stores gradient payloads through nested
 TMA views, then maps scale and bias stores to their canonical addresses.

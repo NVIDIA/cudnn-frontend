@@ -24,7 +24,7 @@ pytestmark = pytest.mark.L0
 @pytest.fixture(autouse=True)
 def require_blackwell():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("This suite includes deterministic dprob, which requires SM100/103; see the Rubin suite for atomic dprob")
+        pytest.skip("SM100/103 qualification; see the dedicated Rubin suite for SM107")
 
 
 def unpair(tensor, axis=1, block=32):
@@ -104,7 +104,9 @@ def problem(n=256, group_m=(256, 0, 512), b_major="k", precision="mxfp8"):
     return cfg, inputs
 
 
-def run(cfg, inputs, *, canonical, discrete=False, discrete_col_sfd=False, dbias=False, dprob=None, deterministic=None, generate_d_col=True):
+def run(
+    cfg, inputs, *, canonical, discrete=False, discrete_col_sfd=False, dbias=False, dprob=None, deterministic=None, generate_d_col=True, use_dynamic_sched=True
+):
     from cudnn import grouped_gemm_dglu_wrapper_sm100
 
     b, sfb = inputs["b_tensor"], inputs["sfb_tensor"]
@@ -140,7 +142,7 @@ def run(cfg, inputs, *, canonical, discrete=False, discrete_col_sfd=False, dbias
         generate_dbias=dbias,
         generate_d_col=generate_d_col,
         deterministic=not dbias if deterministic is None else deterministic,
-        use_dynamic_sched=True,
+        use_dynamic_sched=use_dynamic_sched,
         glu_layout="gate_then_up" if canonical else "interleaved_32",
         sf_fp8_dtype_override=cfg.get("sf_fp8_dtype_override"),
         **weight_args,
