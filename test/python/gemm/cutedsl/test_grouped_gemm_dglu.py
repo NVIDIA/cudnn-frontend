@@ -213,10 +213,15 @@ def test_grouped_gemm_dglu_wrapper_bf16(discrete, b_major, offsets_dtype):
     [(False, "k", False), (True, "n", True)],
     ids=["bf16-dense-static", "bf16-discrete-n-major-dynamic"],
 )
-def test_grouped_gemm_dglu_backward_matches_sm100_wrapper(discrete, b_major, dynamic):
+def test_grouped_gemm_dglu_backward_matches_sm100_wrapper(discrete, b_major, dynamic, monkeypatch):
     """On SM100, cudnn.ops.grouped_gemm_dglu_backward is grouped_gemm_dglu_wrapper_sm100: the same bytes for the same
-    call (deterministic dprob, so dprob compares bitwise too)."""
+    call (deterministic dprob, so dprob compares bitwise too). The plan cache and memo are private to this test, so
+    the deterministic BF16 plans it builds are not seen by tests that inspect the shared cache."""
+    from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
     from cudnn.tensor_adapter import has_tcgen05
+
+    monkeypatch.setattr(dglu_api, "_cache_of_GroupedGemmDgluSm100Objects", {})
+    monkeypatch.setattr(dglu_api, "_dglu_wrapper_memo", {})
 
     if not has_tcgen05(torch.cuda.get_device_capability()[0]):
         pytest.skip("Requires SM100+ for grouped GEMM dGLU BF16 kernel.")
