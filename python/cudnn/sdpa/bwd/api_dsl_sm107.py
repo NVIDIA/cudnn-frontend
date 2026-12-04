@@ -679,7 +679,8 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
     # dS workspace, per-sequence lengths and the device claim counter from the metadata buffer -- ``sm107/d256_f16_4x1/kernel.py``
     # "THD / varlen"; the fp8 and MXFP8 bodies carry the same leg -- the MXFP8 one over packed per-sequence-tile-padded scale factors).
     _THD_SUPPORTED = True
-    _THD_ORIGINS_SUPPORTED = False
+    # The half body reads each port's bound ragged offsets (independent physical origins); the quantized rows do not yet.
+    _THD_ORIGINS_SUPPORTED = True
     _DETERMINISTIC_SUPPORTED = True
     _DETERMINISTIC_THD = False
 
@@ -1357,6 +1358,7 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
     _PER_BATCH_KV_LENS = True
     # The fp8 body carries the half body's THD leg in e4m3 (module doc, "THD / varlen on the fp8 row").
     _THD_SUPPORTED = True
+    _THD_ORIGINS_SUPPORTED = False
 
     def __init__(
         self,
@@ -1658,6 +1660,7 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
     # the MXFP8 row"): the five hazard SF tensors are re-staged with their pad bytes zeroed per execute, the packed tile counts are
     # per-call facts of the bound buffers.
     _THD_SUPPORTED = True
+    _THD_ORIGINS_SUPPORTED = False
 
     def __init__(
         self,
