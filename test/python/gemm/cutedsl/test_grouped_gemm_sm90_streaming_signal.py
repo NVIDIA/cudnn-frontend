@@ -112,8 +112,10 @@ def test_signal_consumer_with_no_rows_exits(kind, device_layout):
 def test_signal_slot_release_warm_stress(schedule):
     """The claim slot each cluster broadcasts is released only after every value read from it is consumed:
     back-to-back and shared-memory-poisoned launches of a shape with many claims per cluster, every byte against stock.
-    ``grouped_gemm_forward`` writes the listed C and D itself (``c_tensor`` / ``d_tensor``)."""
-    from warm_stress import StressCase, assert_warm_stress
+    ``grouped_gemm_forward`` writes the listed C and D itself (``c_tensor`` / ``d_tensor``).
+    The warm-stress helper's calibration control (a deliberately unsafe kernel) is not launched: any differing byte fails,
+    and a clean run is reported as a skip (a coverage gap) whose text carries the stress counts."""
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     tokens = sig.ROUTINGS["big_expert"]
     problem = make_problem("plain", tokens, seed=13)
@@ -140,6 +142,7 @@ def test_signal_slot_release_warm_stress(schedule):
             reference={name: value.contiguous() for name, value in want.items()},
             reset=reset,
         ),
+        validation=Validation(False, "the calibration control is not run in this suite"),
         warm=500,
         poisoned=500,
         budget_s=30.0,
