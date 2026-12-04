@@ -32,8 +32,8 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-from .fp_interface import exact
-from .canon import Digit, Placement, Reduction
+from cudnn.batch_invariant.fp_interface import exact
+from cudnn.batch_invariant.canon import Digit, Placement, Reduction
 from .qterm import Term, TermAlgebra, sexpr
 from .layout import num_blocks, padded_blocks
 

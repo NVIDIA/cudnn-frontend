@@ -23,9 +23,10 @@ retain the upstream Apache-2.0 license and attribution. Entry 12 in
 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
 
 The MXFP8, MXFP4 and NVFP4 quantizers in `python/cudnn/quantize/batch_invariant/` adapt FlashInfer's
-batch-invariant quantizers, the reduction engine and the floating-point interface they share. The Lean model of the
-quantizers in `test/python/quantize/batch_invariant/lean/` and its case generator adapt FlashInfer's as well. They retain the
-upstream Apache-2.0 license and attribution; entry 12 identifies the sources.
+batch-invariant quantizers. The reduction engine and the floating-point interface the batch-invariant kernels share, in
+`python/cudnn/batch_invariant/`, adapt FlashInfer's as well, as do the Lean model of the quantizers in
+`test/python/quantize/batch_invariant/lean/` and its case generator. They retain the upstream Apache-2.0 license and
+attribution; entry 12 identifies the sources.
 
 ## Apache-2.0 modifications to existing licensed code
 

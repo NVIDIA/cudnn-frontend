@@ -36,8 +36,8 @@ import random
 import struct
 from typing import Dict, List, Tuple
 
-from cudnn.quantize.batch_invariant import canon
-from cudnn.quantize.batch_invariant.fp_interface import exact
+from cudnn.batch_invariant import canon
+from cudnn.batch_invariant.fp_interface import exact
 from cudnn.quantize.batch_invariant import mx_schedule as mxsched
 from cudnn.quantize.batch_invariant import mx_spec as mxspec
 from cudnn.quantize.batch_invariant import nvfp4_schedule as qsched

@@ -23,7 +23,7 @@ from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from . import canon
+from cudnn.batch_invariant import canon
 from .cvt_fp8 import cvt_f32x2_to_fp8x2  # noqa: F401  (re-exported: the e4m3 / e5m2 pair conversion)
 from .cvt_fp8 import cvt_f32x8_to_e2m1x8  # noqa: F401  (re-exported: the MX / NVFP4 e2m1 conversion)
 from .layout import SF_COL_TILE, SF_ROW_TILE, SF_ROW_TILE_8X4

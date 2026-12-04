@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Adapted from FlashInfer's flashinfer/batch_invariant/fp_interface/cute.py (26075a1331ff).
+# Adapted from FlashInfer's flashinfer/batch_invariant/fp_interface/cute.py (2464c35d8).
 
 """The only floating-point primitives a batch-invariant CuTe-DSL kernel may use.
 

@@ -27,8 +27,8 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-from .fp_interface import exact as fp32
-from .canon import Digit, Reduction
+from cudnn.batch_invariant.fp_interface import exact as fp32
+from cudnn.batch_invariant.canon import Digit, Reduction
 from .qterm import Term, TermAlgebra, sexpr
 from .nvfp4_schedule import BLOCK, num_blocks, padded_blocks
 

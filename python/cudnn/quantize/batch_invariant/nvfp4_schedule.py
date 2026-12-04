@@ -235,7 +235,7 @@ class QuantConfig:
         """This config as a :class:`flashinfer.batch_invariant.canon.Placement` of the row amax reduction (digits ``elem``,
         ``blk``): ``elem = [(V, reg), (16/V, lane)]``; ``blk`` = the block-lane factor, the per-thread
         register factor (in the order ``blk_order`` says) and the warp factor, outermost."""
-        from .canon import Placement
+        from cudnn.batch_invariant.canon import Placement
 
         self.validate(K)
         if self.mode == "tile":

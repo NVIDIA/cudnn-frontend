@@ -19,8 +19,8 @@ import hashlib
 import math
 from typing import Any, Callable, Dict, Optional
 
-from .fp_interface import exact as fp32
-from .fp_interface.term import Term, TermAlgebra as _Base, to_f32
+from cudnn.batch_invariant.fp_interface import exact as fp32
+from cudnn.batch_invariant.fp_interface.term import Term, TermAlgebra as _Base, to_f32
 
 __all__ = ["Term", "TermAlgebra", "evaluate", "fingerprint", "sexpr", "size"]
 

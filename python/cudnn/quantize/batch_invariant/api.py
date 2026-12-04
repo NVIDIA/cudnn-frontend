@@ -25,7 +25,7 @@ from typing import Optional, Tuple
 import torch
 
 from cudnn._tupledict import TupleDict
-from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error
+from cudnn.batch_invariant.dsl import require_cutedsl
 
 from .layout import layout_name, padded_sf_cols, padded_sf_rows, sf_numel
 from .mx_schedule import BLOCK, MXQuantConfig, default_config, num_blocks
@@ -52,37 +52,10 @@ _LAYOUT_NAMES = {
 _sm_count_cache: dict = {}
 
 
-#: The CuTe DSL these kernels are qualified on (AGENTS.md Rule 7: passed explicitly, above the library floor).
-CUTEDSL_FLOOR = (4, 8, 0)
-#: Parts whose target only a DSL bound to a newer compiler has: DSL 4.8 traces sm_107a only with CUDA >= 13.4.
-DSL_COMPILER_FLOORS = {(10, 7): (13, 4)}
-
-
-def _dsl_compiler_version():
-    try:
-        from cutlass.base_dsl.version_info import CUDA_VERSION
-
-        return (int(CUDA_VERSION.major), int(CUDA_VERSION.minor))
-    except Exception:  # noqa: BLE001 - a DSL that does not report its compiler is not declined on a value we failed to read
-        return None
-
-
 def _require_cutedsl(what: str, device) -> None:
-    """Decline, before any kernel module is imported, a DSL below :data:`CUTEDSL_FLOOR`, a DSL without the part's
-    target, or a DSL bound to a compiler without it. The message names the version."""
-    error = cutedsl_requirement_error(what, floor=CUTEDSL_FLOOR)
-    cc = torch.cuda.get_device_capability(torch.device(device))
-    if error is None:
-        error = cutedsl_arch_requirement_error(cc)
-    floor = DSL_COMPILER_FLOORS.get(tuple(cc))
-    compiler = _dsl_compiler_version() if error is None and floor is not None else None
-    if compiler is not None and compiler < floor:
-        error = (
-            f"{what} on SM{cc[0]}{cc[1]} needs a CuTe DSL that compiles with CUDA {floor[0]}.{floor[1]} or newer; the installed "
-            f"DSL compiles with CUDA {compiler[0]}.{compiler[1]} (install 'nvidia-cutlass-dsl[cu13]' and run under a CUDA 13 driver)"
-        )
-    if error is not None:
-        raise ImportError(error)
+    """Decline, before any kernel module is imported, a CuTe DSL that cannot run ``what`` on ``device``'s part
+    (:func:`cudnn.batch_invariant.dsl.require_cutedsl`). The message names the version."""
+    require_cutedsl(what, torch.cuda.get_device_capability(torch.device(device)))
 
 
 def _unsupported(cls: str, got: str, expected: str) -> ValueError:

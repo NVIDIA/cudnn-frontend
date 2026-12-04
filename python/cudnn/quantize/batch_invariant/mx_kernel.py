@@ -33,7 +33,7 @@ from cutlass import Float32, Int32, Int64, Uint8, Uint32
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import device_context
 
-from . import canon
+from cudnn.batch_invariant import canon
 from .cute_ext import CuteF32
 from .blocks import (
     LanePeers,
@@ -463,7 +463,7 @@ def _compile_bucket(
     enable_pdl: bool,
     device: int,
 ):
-    from .fp_interface.cute import get_cutlass_dtype
+    from cudnn.batch_invariant.fp_interface.cute import get_cutlass_dtype
 
     dtype = get_cutlass_dtype(dtype_str)
     elem_bytes = dtype.width // 8

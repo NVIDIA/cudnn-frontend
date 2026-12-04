@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Adapted from FlashInfer's flashinfer/batch_invariant/fp_interface/__init__.py (26075a1331ff).
+# Adapted from FlashInfer's flashinfer/batch_invariant/fp_interface/__init__.py (2464c35d8).
 
-"""The floating-point interface of the batch-invariant quantizers, in its backends.
+"""The floating-point interface of the batch-invariant kernels, in its backends.
 
 * :mod:`.exact`: exact IEEE-754 arithmetic on the CPU (the reference model);
 * :mod:`.term`: symbolic terms that record which operations were applied in which association;

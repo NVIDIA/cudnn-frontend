@@ -65,11 +65,12 @@ def test_dsl_below_the_floor_is_declined_before_compilation(quant_device, name, 
 
 
 def test_sm107_needs_a_dsl_bound_to_a_compiler_with_its_target(quant_device, monkeypatch):
+    from cudnn.batch_invariant import dsl
     from cudnn.quantize.batch_invariant import api
 
     monkeypatch.setattr(api.torch.cuda, "get_device_capability", lambda device=None: (10, 7))
-    monkeypatch.setattr(api, "cutedsl_arch_requirement_error", lambda cc: None)
-    monkeypatch.setattr(api, "_dsl_compiler_version", lambda: (13, 3))
+    monkeypatch.setattr(dsl, "cutedsl_arch_requirement_error", lambda cc: None)
+    monkeypatch.setattr(dsl, "_dsl_compiler_version", lambda: (13, 3))
     with pytest.raises(ImportError, match=r"CUDA 13\.4"):
         cudnn.ops.mxfp8_quantize_forward(torch.ones(4, 64, device=quant_device, dtype=torch.bfloat16))
 

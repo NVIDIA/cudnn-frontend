@@ -37,7 +37,7 @@ from cutlass import Float32, Int32, Int64, Uint8, Uint32
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import device_context
 
-from . import canon
+from cudnn.batch_invariant import canon
 from .blocks import (
     byte_address,
     compile_options,
@@ -596,7 +596,7 @@ def _compile_bucket(
     layout: str,
     device: int,
 ):
-    from .fp_interface.cute import get_cutlass_dtype
+    from cudnn.batch_invariant.fp_interface.cute import get_cutlass_dtype
 
     dtype = get_cutlass_dtype(dtype_str)
     name = nvfp4_quant_kernel_name(variant.name, dtype_str, Kbp, cfg.describe(), layout, enable_pdl)
