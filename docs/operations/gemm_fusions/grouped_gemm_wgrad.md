@@ -3,8 +3,8 @@
 `GroupedGemmWgradSm100` and `grouped_gemm_wgrad_wrapper_sm100` are experimental
 SM100+ APIs for grouped MoE weight gradients. The same public surface dispatches BF16 inputs
 to the BF16 kernel and preserves the legacy FP4/FP8 block-scaled backend.
-`cudnn.ops.grouped_gemm_wgrad_backward` runs on SM100-or-newer GPUs and, for a BF16
-subset, on SM90 (Hopper); see [Function API](#function-api) and [SM90 (Hopper)](#sm90-hopper).
+`cudnn.ops.grouped_gemm_wgrad_backward` runs on SM100-class GPUs with tcgen05 (compute
+capability 10.0 and up, except 12.x) and, for a BF16 subset, on SM90 (Hopper); see [Function API](#function-api) and [SM90 (Hopper)](#sm90-hopper).
 
 `cudnn.ops.grouped_gemm_wgrad_backward` is the public entry, used in the
 examples below. On an SM100-family GPU (tcgen05) it runs
@@ -416,7 +416,7 @@ returns the same `TupleDict`. A call on torch tensors runs on the GPU that holds
 `a_tensor` and restores the caller's current device; a JAX array is checked on its own
 GPU (the current GPU when traced):
 
-- On SM100-or-newer GPUs it calls `grouped_gemm_wgrad_wrapper_sm100`, so the outputs
+- On SM100-class GPUs (tcgen05) it calls `grouped_gemm_wgrad_wrapper_sm100`, so the outputs
   are the wrapper's bytes for the same call.
 - On SM90 GPUs it runs the Hopper BF16 kernel on CUDA torch tensors; see
   [SM90 (Hopper)](#sm90-hopper).
@@ -441,7 +441,7 @@ wgrad = cudnn.ops.grouped_gemm_wgrad_backward(
 
 On SM90 GPUs `cudnn.ops.grouped_gemm_wgrad_backward` runs a Hopper BF16 kernel (WGMMA
 and TMA, accumulator in registers). `GroupedGemmWgradSm100` and
-`grouped_gemm_wgrad_wrapper_sm100` require SM100+ and do not run on SM90. The kernel
+`grouped_gemm_wgrad_wrapper_sm100` require an SM100-class GPU and do not run on SM90. The kernel
 claims output tiles from a global atomic counter on persistent clusters, as SM90 has no
 cluster launch control. It covers the BF16 contract above with these limits; each
 unsupported argument raises `ValueError` naming the parameter:
@@ -474,7 +474,7 @@ Each output tile is computed by one CTA over the expert's whole token range
 
 The APIs reject unsupported dtypes or layouts, malformed/unaligned offsets or
 pointers, mixed devices, forbidden BF16 scale controls, unsupported tiling, use
-before `compile()`, unavailable CUDA, and devices other than SM100+ (SM90 or SM100+ for
-`cudnn.ops.grouped_gemm_wgrad_backward`). Support and
+before `compile()`, unavailable CUDA, and devices other than an SM100-class GPU (SM90 or
+SM100-class for `cudnn.ops.grouped_gemm_wgrad_backward`). Support and
 validation errors are reported as `ValueError` or `RuntimeError`; callers should
 not rely on this experimental API remaining source-compatible across releases.

@@ -17,6 +17,7 @@ from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import (
     grouped_gemm_wgrad_bf16_reference,
     make_grouped_gemm_wgrad_bf16_problem,
 )
+from test_utils import operand_and_current_gpus
 
 pytestmark = pytest.mark.L0
 
@@ -324,16 +325,20 @@ def test_wgrad_runs_on_the_operand_gpu(operand_gpu_not_current, operand, current
     assert gpus.events == gpus.expected_events()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+# The module's autouse check reads the current GPU; this test picks its two GPUs by capability itself.
+@pytest.mark.parametrize("require_sm90", [pytest.param(None, id="sm90-operands")])
 def test_wgrad_on_another_gpu():
-    """Operands on GPU 1 while GPU 0 is current give the bytes of the same call with GPU 1 current."""
-    with torch.cuda.device(1):
+    """Operands on an SM90 GPU while another GPU (any architecture) is current give the bytes of the same call with the
+    SM90 GPU current, and the other GPU stays current. Skips unless both exist (see test_utils.operand_and_current_gpus).
+    """
+    operand, current = operand_and_current_gpus(lambda capability: has_wgmma(capability[0]), "SM90")
+    with torch.cuda.device(operand):
         problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 512), m=256, n=256, a_major="m", b_major="n", initial_value=3.0)
         expected = run_wrapper(problem).clone()
         problem["output"].fill_(3.0)
-    torch.cuda.set_device(0)
-    actual = run_wrapper(problem)
-    assert torch.cuda.current_device() == 0
-    torch.cuda.synchronize(1)
+    with torch.cuda.device(current):
+        actual = run_wrapper(problem)
+        assert torch.cuda.current_device() == current
+    torch.cuda.synchronize(operand)
     assert actual.device == problem["a"].device
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
