@@ -252,9 +252,11 @@ dense_stride_of(const std::vector<int64_t> &shape) {
 bool
 dense_on_extents(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride) {
     if (stride.size() != shape.size()) return false;
-    const auto dense = dense_stride_of(shape);
-    for (size_t d = 0; d < shape.size(); d++)
-        if (shape[d] != 1 && stride[d] != dense[d]) return false;
+    int64_t dense = 1;
+    for (size_t d = shape.size(); d-- > 0;) {
+        if (shape[d] != 1 && stride[d] != dense) return false;
+        dense *= shape[d];
+    }
     return true;
 }
 
@@ -1029,12 +1031,14 @@ class VariantPackNative {
                 // (B, H, S, D) declaration. A declaration spelling non-dense strides names the storage, so a buffer
                 // addressing exactly its elements is read as declared, as the backend does. Under a dense
                 // declaration the caller's own strides stay.
-                const auto own_stride = operand.stride.empty() ? dense_stride_of(operand.shape) : operand.stride;
-                if (own_bytes == want.slot_bytes && own_stride != want.stride &&
-                    !dense_on_extents(want.shape, want.stride) &&
-                    same_axes_permuted(operand.shape, own_stride, want.shape, want.stride)) {
-                    operand.stride = want.stride;
-                    described.push_back(i);
+                if (own_bytes == want.slot_bytes && operand.stride != want.stride &&
+                    !dense_on_extents(want.shape, want.stride)) {
+                    const auto own_stride = operand.stride.empty() ? dense_stride_of(operand.shape) : operand.stride;
+                    if (own_stride != want.stride &&
+                        same_axes_permuted(operand.shape, own_stride, want.shape, want.stride)) {
+                        operand.stride = want.stride;
+                        described.push_back(i);
+                    }
                 }
                 continue;
             }
