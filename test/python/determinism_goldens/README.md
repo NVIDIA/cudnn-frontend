@@ -152,12 +152,12 @@ Rubin (SM107) the file passes. SM100 dtype rejections are unverified.
 
 ### Batch-invariant RMSNorm forward (2026-12-02)
 
-All 121 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
-driver 590.47), goldens compared strictly. The 117 non-golden L0 cases and the 5 L1 cases (every placement of five
-classes beyond one CTA) passed on a B200 (SM100, 148 SMs, driver 615.71.10), a B300 (SM103, 148 SMs, driver
-615.71.10) and SM107 (208 and 216 SMs, driver 620.62). The goldens recorded for each runtime hold the same input and
-output bytes and match the committed files. The runs used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch 2.13.0+cu130 and
-TVM-FFI 0.1.13.post3, on `f2cf441c` with this change.
+All 146 L0 cases in the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md) passed on SM100 (148 SMs,
+driver 590.47), goldens compared strictly. The 142 non-golden L0 cases and the 8 L1 cases (every placement of five
+classes beyond one CTA and of three QK-norm layouts) passed on a B200 (SM100, 148 SMs, driver 615.71.10), a B300
+(SM103, 148 SMs, driver 615.71.10) and SM107 (208 and 216 SMs, driver 620.62). The goldens recorded for each runtime
+hold the same input and output bytes and match the committed files. The runs used cuDNN 9.28.1, CuTe DSL 4.8.1,
+PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3, on `94818f0a` and `3e26ec47` with this change.
 
 Coverage:
 
@@ -187,8 +187,16 @@ Coverage:
   Y strided. They kept their bytes over replays, reordered, duplicated and truncated rows, and changed neighbour rows.
   Row counts run through overrides matched graphs built for them. An X resized after the node was created ran at the
   dims it gives the outputs, and a built graph validated again kept its layout immutable. Overlapping, unaligned or
-  negative row strides, row axes that do not collapse to one stride, and an inverse RMS with ragged offsets, storage
-  reordering or pass by value were rejected.
+  negative row strides, and an inverse RMS with ragged offsets, storage reordering or pass by value were rejected.
+- The query and key heads of a fused QKV projection, read through a token stride and a head stride, matched the model
+  and the same rows packed byte for byte, for inference and training: BF16 8 x 128 and 2 x 128, FP16 8 x 64 and FP32
+  2 x 128, with Y packed, strided into another fused buffer or heads-major. They kept their bytes over replays,
+  reordered, duplicated and truncated tokens, and changed neighbour rows, including the other heads of the projection.
+- Every placement of the 128-element class with 8 heads per token, and the cluster placements of H=65536 with 2 heads,
+  matched the model at its scheduled grid and at grids of 1 and 7 and wrote nothing outside the rows of Y (every
+  placement of three QK-norm layouts at L1). Token counts run through overrides matched graphs built for them, also
+  from a view declared for one token; an override changing the rows per token was rejected, as were overlapping or
+  unaligned head strides, rows that need more than two strides, and rows that X and Y split at different axes.
 - A cluster exchanging group sums with two CTAs per SM, each group-sum buffer refilled 28 times per launch, kept the
   model's bytes over the warm and poisoned launches of `warm_stress.assert_warm_stress`; the unsafe ring of its
   positive control failed 200 of 200 launches at cluster size 4.
