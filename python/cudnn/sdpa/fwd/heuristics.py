@@ -62,7 +62,7 @@ from cudnn.frost.tile_dsl.constants import (
     SCHED_NATURAL,
 )
 from cudnn.sdpa.fwd import config_sm80 as _sm80_config
-from cudnn.sdpa.fwd.config_sm90 import d128_causal_route as _sm90_d128_causal_route
+from cudnn.sdpa.fwd.config_sm90 import d128_causal_route as _sm90_d128_causal_route, pack_group as sm90_pack_group
 from cudnn.sdpa.fwd.config_sm100 import (
     d256_mxfp8_pair_leg,
     FP8_DUAL_KV_STREAM_MAX_ROWS,
@@ -138,6 +138,7 @@ from cudnn.sdpa.fwd.engines import (
     rubin_dense_d128_shared_leg,
     sm100_nonpaged_d128_thd_single_cta_leg,
     sm120_decode_tile,
+    sm90_packs_whole_group,
 )
 
 # Cells whose (tile_m, tile_n) choice _sm120_tiles makes.
@@ -4439,8 +4440,12 @@ def _recommend_batch_invariant(kind, facts, offered):
         chunks = owner.chunk_count(facts) if split_domain(facts) else 1
         splits = [False]
         if chunks > 1:
-            pack_g = gcd(facts.h_q // facts.h_kv, tile_m) if packs[0] else 1
-            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // tile_m)
+            g = facts.h_q // facts.h_kv
+            pack_g = 1
+            if packs[0]:
+                # The SM90 body's launched group (whole on its MTP band); a whole group leaves tile_m % G dead rows.
+                pack_g = sm90_pack_group(g, sm90_packs_whole_group(facts), tile_m) if owner is _sm90_bi else gcd(g, tile_m)
+            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q // (tile_m // pack_g))
             if 2 * units <= (facts.device_sm_count or 132):
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
