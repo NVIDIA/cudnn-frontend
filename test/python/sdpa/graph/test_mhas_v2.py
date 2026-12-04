@@ -1201,6 +1201,20 @@ def test_physical_origin_rejects_invalid_storage(rows):
 # [.., 2|3, H, D] K/V or QKV records, token-major Stats. Each case runs EVERY offered plan with the opt-in FROST rows
 # on (exec_sdpa_every_plan): a wrong row behind a non-default plan is still reachable through autotuning or a pin.
 _TE_LENS = ([33, 65, 17], [47, 147, 80])
+_TE_LAYOUT_IDS = ["sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bshd_bsh2d", "sbhd_sbh2d", "bs3hd", "sb3hd", "bsh3d", "sbh3d", "thd", "thd_t2hd", "thd_t3hd", "thd_th2d", "th3d"]
+
+
+def _te_ragged(layout):
+    from sdpa.random_config import _TE_LAYOUTS
+
+    return _TE_LAYOUTS[layout]["q"][0] == "t"
+
+
+def _te_fused_qkv(layout):
+    """One fused QKV record per token: self-attention, so Q and K/V share lengths and heads."""
+    from sdpa.random_config import _TE_LAYOUTS
+
+    return _TE_LAYOUTS[layout]["q"][1] == 3
 _TE_SCALES = {
     "const": (False, 1.0),
     "runtime": (True, 1.0),
@@ -1214,16 +1228,22 @@ _TE_MASKS = {
 }
 
 
+_TE_BWD_BATCH = 32
+
+
 def _te_bucket(tokens):
     """TE's max_total_seq_len bucket: the next power of two, at least 1024."""
     return max(1024, 1 << (tokens - 1).bit_length())
 
 
-def _te_cfg(*, dtype, layout, d_qk, d_v, h_q, h_kv, mask, scale, train, padded=True, bucketed=True, seed=3087):
-    ragged = layout.startswith("thd")
+def _te_cfg(*, dtype, layout, d_qk, d_v, h_q, h_kv, mask, scale, train, padded=True, bucketed=True, seed=3087, bind="natural"):
+    ragged = _te_ragged(layout)
     lens_q, lens_kv = _TE_LENS
-    if "3hd" in layout:
+    if _te_fused_qkv(layout):
         lens_kv = lens_q  # one fused QKV record per token: self-attention
+    if ragged and train:
+        # TE's THD backward buckets the batch to 32; the padding sequences are empty.
+        lens_q, lens_kv = (list(lens) + [0] * (_TE_BWD_BATCH - len(lens)) for lens in (lens_q, lens_kv))
     runtime, factor = _TE_SCALES[scale]
     left_bound, right_bound, diag_align = _TE_MASKS[mask]
     cfg = ExecConfig(
@@ -1234,7 +1254,7 @@ def _te_cfg(*, dtype, layout, d_qk, d_v, h_q, h_kv, mask, scale, train, padded=T
         s_q=max(lens_q), s_kv=max(lens_kv), d_qk=d_qk, d_v=d_v,
         seq_len_q=list(lens_q) if ragged else [], seq_len_kv=list(lens_kv) if ragged else [],
         fwd_stats=True, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align,
-        attn_scale_value=factor * d_qk ** -0.5, runtime_attn_scale=runtime, te_layout=layout,
+        attn_scale_value=factor * d_qk ** -0.5, runtime_attn_scale=runtime, te_layout=layout, te_bind_natural=bind == "natural",
         with_ragged_token_gap=False, with_ragged_head_gap=False,
     )
     cfg.shape_stats = (cfg.batches, h_q, cfg.s_q, 1)
@@ -1264,24 +1284,26 @@ def _run_te_case(cfg, request, cudnn_handle, monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("layout", ["sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "sb3hd", "thd_t2hd", "thd_t3hd"])
+@pytest.mark.parametrize("layout", [name for name in _TE_LAYOUT_IDS if name not in ("thd",)])
 def test_te_layout_strides_are_views_of_fused_buffers(layout):
-    """te_layout strides equal the strides of torch views into TE's physical [.., n, H, D] buffers."""
-    from sdpa.random_config import te_layout_strides
+    """te_layout strides equal the strides of torch views into TE's physical [.., n, H, D] / [.., H, n, D] buffers,
+    and the natural-shape tensor TE binds is that same view."""
+    from sdpa.random_config import _TE_LAYOUTS, te_layout_strides, te_natural_view
 
     b, h, s, d = 2, 3, 5, 8
     shapes = {name: (b, h, s, d) for name in ("q", "k", "v", "o")}
     strides = te_layout_strides(layout, shapes)
-    outer = "sb" if layout.startswith("sb") else "t" if layout.startswith("thd") else "bs"
-    for name in ("q", "k", "v", "o"):
-        n = 3 if "3hd" in layout and name != "o" else 2 if "2hd" in layout and name in ("k", "v") else 1
+    for name, (outer, n, *where) in _TE_LAYOUTS[layout].items():
+        inner = (h, n, d) if where == ["h"] else (n, h, d)
+        lead = (b * s,) if outer == "t" else (s, b) if outer == "sb" else (b, s)
+        record = torch.empty(lead + inner)
+        natural = record[..., 0, :] if where == ["h"] else record[..., 0, :, :]  # (.., h, d)
         if outer == "t":
-            view = torch.empty(b * s, n, h, d)[:, 0]  # (t, h, d)
-            assert strides[name][1:] == (view.stride(1), view.stride(0), view.stride(2)), name
+            assert strides[name][1:] == (natural.stride(1), natural.stride(0), natural.stride(2)), name
             continue
-        record = torch.empty((s, b, n, h, d) if outer == "sb" else (b, s, n, h, d))[:, :, 0]
-        view = record.permute(1, 2, 0, 3) if outer == "sb" else record.permute(0, 2, 1, 3)
-        assert strides[name] == view.stride(), name
+        declared = natural.permute(1, 2, 0, 3) if outer == "sb" else natural.permute(0, 2, 1, 3)
+        assert strides[name] == declared.stride(), name
+        assert te_natural_view(layout, declared).shape == natural.shape and te_natural_view(layout, declared).stride() == natural.stride(), name
 
 
 @pytest.mark.L0
@@ -1318,18 +1340,19 @@ def test_sdpa_te_dense_contract_L0(dtype, layout, train, request, cudnn_handle, 
     _run_te_case(cfg, request, cudnn_handle, monkeypatch)
 
 
-_TE_LAYOUT_IDS = ["sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "sb3hd", "thd", "thd_t2hd", "thd_t3hd"]
 
 
 @pytest.mark.L1
 @pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("bind", ["natural", "declared"])
 @pytest.mark.parametrize("scale", list(_TE_SCALES))
 @pytest.mark.parametrize("layout", _TE_LAYOUT_IDS)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
-def test_sdpa_te_layout_x_scale_L1(dtype, layout, scale, train, request, cudnn_handle, monkeypatch):
-    """Every TE layout crossed with every attn_scale form (constant; runtime positive, negative, zero)."""
-    h_kv = 8 if "3hd" in layout else 4
-    cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=128, d_v=128, h_q=8, h_kv=h_kv, mask="causal_br", scale=scale, train=train)
+def test_sdpa_te_layout_x_scale_L1(dtype, layout, scale, bind, train, request, cudnn_handle, monkeypatch):
+    """Every TE layout crossed with every attn_scale form (constant; runtime positive, negative, zero), each port bound
+    as TE binds it (natural shape) and as the declared (B, H, S, D) view."""
+    h_kv = 8 if _te_fused_qkv(layout) else 4
+    cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=128, d_v=128, h_q=8, h_kv=h_kv, mask="causal_br", scale=scale, train=train, bind=bind)
     _run_te_case(cfg, request, cudnn_handle, monkeypatch)
 
 
@@ -1344,6 +1367,19 @@ def test_sdpa_te_thd_head_dims_L1(dtype, d_qk, d_v, h_q, h_kv, mask, train, requ
     dims, GQA/MHA and causal top-left / bottom-right."""
     layout = "thd_t2hd" if d_qk == d_v else "thd"
     cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=d_qk, d_v=d_v, h_q=h_q, h_kv=h_kv, mask=mask, scale="runtime", train=train)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("scale", ["const", "runtime"])
+@pytest.mark.parametrize("layout", ["bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "bsh3d"])
+@pytest.mark.parametrize("d", [64, 256, 512])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_dense_head_dims_L1(dtype, d, layout, scale, train, request, cudnn_handle, monkeypatch):
+    """TE's dense graphs on interleaved records across head dims, bound as TE binds them (natural shape)."""
+    h_kv = 8 if _te_fused_qkv(layout) else 4
+    cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=d, d_v=d, h_q=8, h_kv=h_kv, mask="causal", scale=scale, train=train)
     _run_te_case(cfg, request, cudnn_handle, monkeypatch)
 
 

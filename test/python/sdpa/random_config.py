@@ -61,6 +61,13 @@ _TE_LAYOUTS = {
     "thd": {"q": ("t", 1), "k": ("t", 1), "v": ("t", 1), "o": ("t", 1)},
     "thd_t2hd": {"q": ("t", 1), "k": ("t", 2), "v": ("t", 2), "o": ("t", 1)},
     "thd_t3hd": {"q": ("t", 3), "k": ("t", 3), "v": ("t", 3), "o": ("t", 1)},
+    # Head-interleaved records [.., H, n, D]: the n tensors alternate inside each head.
+    "bsh3d": {"q": ("bs", 3, "h"), "k": ("bs", 3, "h"), "v": ("bs", 3, "h"), "o": ("bs", 1)},
+    "sbh3d": {"q": ("sb", 3, "h"), "k": ("sb", 3, "h"), "v": ("sb", 3, "h"), "o": ("sb", 1)},
+    "bshd_bsh2d": {"q": ("bs", 1), "k": ("bs", 2, "h"), "v": ("bs", 2, "h"), "o": ("bs", 1)},
+    "sbhd_sbh2d": {"q": ("sb", 1), "k": ("sb", 2, "h"), "v": ("sb", 2, "h"), "o": ("sb", 1)},
+    "th3d": {"q": ("t", 3, "h"), "k": ("t", 3, "h"), "v": ("t", 3, "h"), "o": ("t", 1)},
+    "thd_th2d": {"q": ("t", 1), "k": ("t", 2, "h"), "v": ("t", 2, "h"), "o": ("t", 1)},
 }
 
 
@@ -69,21 +76,28 @@ def te_layout_strides(layout, shapes):
     tensor of an [.., n, H, D] record (K and V of a fused KV projection, or Q/K/V of a fused QKV), so every
     port of the record must share H and D. The harness allocates each port separately with these strides and
     NaN-fills the record's other slots, so a read or write of a sibling slot is caught."""
-    ports = _TE_LAYOUTS[layout]
+    ports = {name: (spec + ("token",))[:3] for name, spec in _TE_LAYOUTS[layout].items()}
     for n in (2, 3):
-        group = [name for name, (_, count) in ports.items() if count == n]
+        group = [name for name, (_, count, _) in ports.items() if count == n]
         assert len({(shapes[name][1], shapes[name][3]) for name in group}) <= 1, f"{layout}: {group} must share heads and head_dim"
     strides = {}
-    for name, (outer, count) in ports.items():
+    for name, (outer, count, where) in ports.items():
         b, h, s, d = shapes[name]
-        token = count * h * d
+        token, head = count * h * d, count * d if where == "h" else d
         if outer == "t":
-            strides[name] = compute_packed_strides(shapes[name], token_gap=token - h * d)
+            strides[name] = compute_packed_strides(shapes[name], token_gap=token - h * head, head_gap=head - d)
         elif outer == "bs":
-            strides[name] = (s * token, d, token, 1)
+            strides[name] = (s * token, head, token, 1)
         else:
-            strides[name] = (token, d, b * token, 1)
+            strides[name] = (token, head, b * token, 1)
     return strides
+
+
+def te_natural_view(layout, view):
+    """The tensor TE binds for a port: the same storage as the declared (B, H, S, D) view, in the layout's natural
+    shape -- (B, S, H, D) for bs, (S, B, H, D) for sb. THD binds the (T, H, D) storage, which the caller holds."""
+    outer = _TE_LAYOUTS[layout]["q"][0]
+    return view.permute(0, 2, 1, 3) if outer == "bs" else view.permute(2, 0, 1, 3)
 
 
 def padded_origin_rows(seq_lens, rng, max_gap=17):
@@ -320,10 +334,13 @@ class ExecConfig:
     #                         buffer stays sized to total_q/total_kv (TE's bucketed capacity). The forward declares
     #                         only under declare_total_seq_len; the backward always declares.
     #   te_layout             a TE qkv_layout (keys of _TE_LAYOUTS): fills the Q/K/V/O strides left None.
+    #   te_bind_natural       execute binds each port as TE does: the declared storage in the layout's natural shape
+    #                         ((B, S, H, D), (S, B, H, D) or the (T, H, D) storage), not the declared (B, H, S, D) view.
     attn_scale_value: float = None
     runtime_attn_scale: bool = False
     declared_token_slack: int = 0
     te_layout: str = None
+    te_bind_natural: bool = False
 
     @property
     def is_train(self):
@@ -379,7 +396,7 @@ class ExecConfig:
             assert self.total_kv >= minimum_kv, f"total_kv={self.total_kv} < required physical rows {minimum_kv}"
 
         if self.te_layout is not None:
-            assert self.is_ragged == self.te_layout.startswith("thd"), f"te_layout={self.te_layout} needs is_ragged={not self.is_ragged}"
+            assert self.is_ragged == (_TE_LAYOUTS[self.te_layout]["q"][0] == "t"), f"te_layout={self.te_layout} needs is_ragged={not self.is_ragged}"
             for name, stride in te_layout_strides(self.te_layout, {n: getattr(self, f"shape_{n}") for n in ("q", "k", "v", "o")}).items():
                 if getattr(self, f"stride_{name}") is None:
                     setattr(self, f"stride_{name}", stride)

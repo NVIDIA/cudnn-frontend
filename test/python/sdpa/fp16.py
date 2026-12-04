@@ -1298,6 +1298,27 @@ def _fill_forward_from_reference(cfg, tensors):
         stats.copy_(stats_ref)
 
 
+_TE_PORTS = (TensorUid.q, TensorUid.k, TensorUid.v, TensorUid.o, TensorUid.dO, TensorUid.dQ, TensorUid.dK, TensorUid.dV)
+
+
+def _bind_as_te(cfg, pack, allocs):
+    """The pack with every Q/K/V/O/dO/dQ/dK/dV port (and THD Stats) bound as TE binds it: the same storage in the
+    layout's natural shape. A plan that reads the bound tensor's shape instead of the graph's dims sees TE's tensor."""
+    from .random_config import te_natural_view
+
+    bound = dict(pack)
+    for uid in _TE_PORTS + ((TensorUid.stats,) if cfg.is_ragged else ()):
+        if int(uid) not in bound or bound[int(uid)] is None:
+            continue
+        if cfg.is_ragged:
+            storage = allocs[uid][0]
+            assert storage.data_ptr() == bound[int(uid)].data_ptr(), f"{uid.name}: storage and declared view differ"
+            bound[int(uid)] = storage
+        elif uid != TensorUid.stats:
+            bound[int(uid)] = te_natural_view(cfg.te_layout, bound[int(uid)])
+    return bound
+
+
 def _run_recipe(cfg, request, cudnn_handle, recipe, name):
     """Build and run one plan that passed check_support; return a failure description or None. At build_plans only
     NotImplementedError declines (a python plan whose check_support passed and that then raises
@@ -1323,6 +1344,8 @@ def _run_recipe(cfg, request, cudnn_handle, recipe, name):
             return f"check_support passed, build_plans declined: {str(e)[:200]}"
         if not cfg.is_infer:
             _fill_forward_from_reference(cfg, tensors)
+        if cfg.te_bind_natural:
+            pack = _bind_as_te(cfg, pack, allocs)
         print(f"@@@@ every plan: running {name}", flush=True)
         execute_graph(graph, pack, allocs, tensors, cudnn_handle, request, label="Forward" if cfg.is_infer else "Backward")
         compute_and_compare_reference(cfg, allocs, tensors, request.config.getoption("--diffs"))
@@ -1384,6 +1407,10 @@ _SM10X = ((10, 0), (10, 3))
 
 def _capacity_above_buffers(cfg):
     return _thd_bwd(cfg) and cfg.declared_token_slack > 0
+
+
+def _natural_packed_dense_fwd(cfg):
+    return cfg.te_bind_natural and cfg.is_infer and not cfg.is_ragged and cfg.te_layout not in (None, "sbhd")
 
 
 KNOWN_ISSUES = [
@@ -1455,6 +1482,18 @@ KNOWN_ISSUES = [
         r"^sdpa_bwd_sm107_d(256|512)",
         r"backing storage is too small",
         lambda cfg, cc: cc == (10, 7) and _capacity_above_buffers(cfg) and (cfg.d_qk == 256 or (cfg.d_qk == 512 and not cfg.runtime_attn_scale)),
+    ),
+    # Dense forward rejects a non-contiguous natural-shape (B, S, H, D) / (S, B, H, D) binding of the declared view.
+    KnownIssue(
+        "#3176",
+        r"^sdpa_fwd_sm(90|100|107|120)_",
+        r"this plan was built for",
+        lambda cfg, cc: _natural_packed_dense_fwd(cfg)
+        and (
+            cc == (10, 0)
+            or (cc in ((9, 0), (12, 0)) and not cfg.runtime_attn_scale)
+            or (cc in ((10, 3), (10, 7)) and (not cfg.runtime_attn_scale or cfg.d_qk == 512))
+        ),
     ),
 ]
 
