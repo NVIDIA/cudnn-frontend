@@ -9,6 +9,7 @@ import cutlass.cute as cute
 from cuda.bindings import driver
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.template_loader import load_template
+from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
 from cudnn.sdpa.bwd.d128_contract import ABI_VERSION as DENSE_ABI_VERSION
 from cudnn.sdpa.bwd.d128_grouped_contract import ABI_VERSION as GROUPED_ABI_VERSION
 from cudnn.sdpa.bwd.d128_grouped_contract import dkv_accum_fp32, resolve_dkv_accum, validate_fp32_accum_fits
@@ -228,7 +229,7 @@ def host_thd(
     rounded, delta_off, meta_off, origins_off, maps_off, _ = workspace_offsets(batch, heads, t_q)
     dq_accum = _scratch(payload, cutlass.Int64(0), cutlass.Float32, (1, rounded, heads, 128), (rounded * heads * 128, heads * 128, 128, 1))
     delta = _scratch(payload, delta_off, cutlass.Float32, (1, heads, rounded), (heads * rounded, rounded, 1))
-    meta = _scratch(payload, meta_off, cutlass.Int32, (4 * batch + 4,), (1,))
+    meta = _scratch(payload, meta_off, cutlass.Int32, (THD_WORK_META_WORDS(batch),), (1,))
     origins = _scratch(payload, origins_off, cutlass.Int64, (len(ORIGIN_PORTS), batch), (batch, 1))
     maps = _scratch(payload, maps_off, cutlass.Int64, (THD_MAPS_PER_SEQUENCE * batch * 16,), (1,))
     q_lens = cute.make_tensor(q_lens_ptr, cute.make_layout((batch + 1,), stride=(1,)))
@@ -256,8 +257,8 @@ def host_thd(
         origin_specs,
         lens_form,
         batch,
-        cutlass.Int32(max_sq),
-        cutlass.Int32(max_skv),
+        cutlass.Int32(t_q),
+        cutlass.Int32(t_kv),
         scale,
         causal,
         stream,
@@ -357,7 +358,7 @@ def host_grouped_thd(
     delta = _scratch(payload, delta_off, cutlass.Float32, (1, heads, rounded), (heads * rounded, rounded, 1))
     dk_part = _scratch(payload, dk_off, q.element_type, (1, rounded_k, heads, 128), (rounded_k * heads * 128, heads * 128, 128, 1))
     dv_part = _scratch(payload, dv_off, q.element_type, (1, rounded_k, heads, 128), (rounded_k * heads * 128, heads * 128, 128, 1))
-    meta = _scratch(payload, meta_off, cutlass.Int32, (4 * batch + 4,), (1,))
+    meta = _scratch(payload, meta_off, cutlass.Int32, (THD_WORK_META_WORDS(batch),), (1,))
     origins = _scratch(payload, origins_off, cutlass.Int64, (len(ORIGIN_PORTS), batch), (batch, 1))
     maps = _scratch(payload, maps_off, cutlass.Int64, (THD_MAPS_PER_SEQUENCE * batch * 16,), (1,))
     if cutlass.const_expr(dkv_fp32):
@@ -396,6 +397,8 @@ def host_grouped_thd(
         batch,
         cutlass.Int32(max_sq),
         cutlass.Int32(max_skv),
+        cutlass.Int32(t_q),
+        cutlass.Int32(t_kv),
         scale,
         causal,
         stream,

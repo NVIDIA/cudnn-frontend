@@ -10,7 +10,7 @@ This module contains:
 - CPU-side reference and validation utilities
 - Kernel configuration and validation functions
 - Kernel helper functions that don't depend on kernel instance state
-- Streaming signal schedulers: the signal pointer, the signal workspace byte map and its reset
+- Streaming signal schedulers: cluster fences, mbarrier ops, the signal workspace byte map and its reset
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from cudnn._cutlass_helpers.warp_reduce import target_needs_shuffle_amax, warp_a
 from cudnn._cutlass_compat import LayoutEnum
 import cutlass.cute.testing as testing
 from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.cutlass_dsl import Boolean, T, dsl_user_op
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
@@ -1350,12 +1350,16 @@ def epilog_gmem_copy_and_partition(
 
 
 # ---------------------------------------------------------------------------
-# Streaming signal schedulers: device-side signal pointer, host-side workspace byte map and reset
+# Streaming signal schedulers: device-side cluster fences and mbarrier ops, host-side workspace byte map and reset
 # ---------------------------------------------------------------------------
 
 #: Bytes from the claim counter to ``signal[]``.  ``streaming_signal_workspace_offsets`` is the host's
 #: view of the same map.
 STREAMING_SIGNAL_OFFSET = 4
+
+#: Rows of A behind one ``signal[]`` entry: the cluster tile M of every signal-scheduler kernel, the producer's row
+#: alignment.
+STREAMING_SIGNAL_M_TILE = 256
 
 
 @dsl_user_op
@@ -1370,6 +1374,39 @@ def streaming_signal_ptr(counter_ptr, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def mbarrier_try_wait_parity_relaxed_cluster(mbar_ptr, phase: Int32, *, loc=None, ip=None) -> Boolean:
+    """``mbarrier.try_wait.parity.relaxed.cluster``: a strong read of a peer's arrive with no acquire, so no L1
+    invalidation per poll.  Follow the successful poll with an acquire fence (an acquire pattern)."""
+    return Boolean(
+        nvvm.mbarrier_wait_parity(
+            mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
+            Int32(phase).ir_value(loc=loc, ip=ip),
+            nvvm.MBarrierWaitKind.TRY,
+            scope=nvvm.MemScopeKind.CLUSTER,
+            order=nvvm.MemOrderKind.RELAXED,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def fence_release_sync_restrict_shared_cta_cluster(*, loc=None, ip=None) -> None:
+    """``fence.release.sync_restrict::shared::cta.cluster``: a cluster-scope release of this thread's (and, through a
+    barrier, its warp's) earlier operations on ``.shared::cta`` objects only, for a relaxed ``.cluster`` mbarrier arrive
+    after it.  ``MEMBAR.ALL.CTA`` on SM100 / SM107, not the ``MEMBAR.ALL.GPU`` of ``fence.release.cluster``."""
+    nvvm.fence_sync_restrict(nvvm.MemOrderKind.RELEASE, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def fence_acquire_sync_restrict_shared_cluster_cluster(*, loc=None, ip=None) -> None:
+    """``fence.acquire.sync_restrict::shared::cluster.cluster``: after a relaxed ``.cluster`` mbarrier wait, a cluster-scope
+    acquire that orders this thread's later operations on ``.shared::cluster`` objects only.  No SASS on SM100 / SM107
+    (no ``CCTL.IVALL``: shared memory is not cached in L1)."""
+    nvvm.fence_sync_restrict(nvvm.MemOrderKind.ACQUIRE, loc=loc, ip=ip)
+
+
 # ---- The signal workspace byte map: the producer's and this consumer's contract ----
 
 
@@ -1379,9 +1416,41 @@ def streaming_scheduler_state_offset(streaming_signal_capacity: int) -> int:
     return -(-(STREAMING_SIGNAL_OFFSET + 4 * streaming_signal_capacity) // 128) * 128
 
 
-def streaming_signal_workspace_offsets(kernel) -> Dict[str, int]:
-    """Byte offsets ``counter``/``signal``/``state`` plus ``streaming_signal_capacity`` and ``total_bytes``,
-    for one signal-scheduler kernel INSTANCE."""
+def _state_region_offsets(streaming_signal_capacity: int, local_expert_count: int) -> dict:
+    """Int32 offset of each region of the scheduler state, and the total.  The reset is all zero; a batch record
+    needs none, being written before ``assigned_claim_count`` exposes it."""
+    # A word per expert, then assigned_claim_count; a batch record is 3 words per M-tile; then, per expert,
+    # 1 + the first claim index of its last batch (0: none).
+    expert_last_batch = local_expert_count + 1 + 3 * streaming_signal_capacity
+    return {
+        "expert_assigned_m_tiles": 0,
+        "assigned_claim_count": local_expert_count,
+        "expert_consecutive_m_batch_record": local_expert_count + 1,
+        "expert_last_batch": expert_last_batch,
+        "total": expert_last_batch + local_expert_count,
+    }
+
+
+def streaming_signal_workspace_bytes_after_counter(streaming_signal_capacity: int, local_expert_count: int) -> int:
+    """Workspace bytes past the 4-byte claim counter: ``signal[]``, the padding to a 128-byte
+    line, then the scheduler state (see ``_state_region_offsets``)."""
+    return streaming_scheduler_state_offset(streaming_signal_capacity) - 4 + 4 * _state_region_offsets(streaming_signal_capacity, local_expert_count)["total"]
+
+
+def streaming_signal_workspace_offsets(kernel=None, *, streaming_signal_capacity: Optional[int] = None, num_experts: Optional[int] = None) -> Dict[str, int]:
+    """Byte offsets ``counter``/``signal``/``state`` plus ``streaming_signal_capacity`` and ``total_bytes``, for one
+    signal-scheduler kernel INSTANCE, or kernel-free (``kernel=None``) from ``streaming_signal_capacity`` and
+    ``num_experts`` for the dense-weight workspace a grouped GEMM wrapper takes as ``streaming_signal_workspace``."""
+    if kernel is None:
+        if streaming_signal_capacity is None or num_experts is None:
+            raise ValueError("streaming_signal_workspace_offsets: pass a kernel, or streaming_signal_capacity and num_experts")
+        return {
+            "counter": 0,
+            "signal": STREAMING_SIGNAL_OFFSET,
+            "state": streaming_scheduler_state_offset(streaming_signal_capacity),
+            "streaming_signal_capacity": streaming_signal_capacity,
+            "total_bytes": STREAMING_SIGNAL_OFFSET + streaming_signal_workspace_bytes_after_counter(streaming_signal_capacity, num_experts),
+        }
     desc_workspace_bytes = kernel.get_desc_workspace_bytes()
     capacity = kernel.streaming_signal_capacity
     # The state holds 2 words per expert, assigned_claim_count and a 3-word record per M-tile: a kernel that sized
@@ -1402,12 +1471,20 @@ def streaming_signal_workspace_offsets(kernel) -> Dict[str, int]:
     }
 
 
-def reset_streaming_signal_workspace(workspace, kernel, all_complete: bool = False) -> None:
+def reset_streaming_signal_workspace(
+    workspace,
+    kernel=None,
+    all_complete: bool = False,
+    *,
+    streaming_signal_capacity: Optional[int] = None,
+    num_experts: Optional[int] = None,
+) -> None:
     """Make ``workspace`` ready for one launch: claim counter and scheduler state 0, ``signal[]``
-    -1, or ``signal[t] = t`` with ``all_complete`` (every tile ready, as with no producer)."""
+    -1, or ``signal[t] = t`` with ``all_complete`` (every tile ready, as with no producer).  The offsets come from
+    ``streaming_signal_workspace_offsets`` (``kernel``, or kernel-free ``streaming_signal_capacity`` and ``num_experts``)."""
     import torch
 
-    offsets = streaming_signal_workspace_offsets(kernel)
+    offsets = streaming_signal_workspace_offsets(kernel, streaming_signal_capacity=streaming_signal_capacity, num_experts=num_experts)
     # A view of the byte buffer: the offsets are 4-byte aligned because get_desc_workspace_bytes() is.
     int32_words = workspace.view(torch.int32)
     counter_word, signal_word = offsets["counter"] // 4, offsets["signal"] // 4
@@ -1419,3 +1496,62 @@ def reset_streaming_signal_workspace(workspace, kernel, all_complete: bool = Fal
         signal.copy_(torch.arange(signal.numel(), dtype=torch.int32, device=workspace.device))
     else:
         signal.fill_(-1)
+
+
+def streaming_output_notify_offsets(kernel=None, *, streaming_output_notify=None) -> Dict[str, int]:
+    """The byte offset of the N_CHUNK ``signal[]``, its capacity and the workspace's ``total_bytes``: of ``kernel``'s
+    workspace, or kernel-free (``kernel=None``) of the dense-weight workspace the grouped GEMM quant wrapper takes as
+    ``streaming_signal_workspace`` (the claim counter, then ``signal[]``) for ``streaming_output_notify``."""
+    if kernel is not None:
+        from .moe_streaming_output_chunk_tile_scheduler import streaming_output_notify_offsets as kernel_offsets
+
+        return kernel_offsets(kernel)
+    if streaming_output_notify is None or not streaming_output_notify.enabled:
+        raise ValueError("streaming_output_notify_offsets: pass a kernel, or an enabled streaming_output_notify")
+    return {
+        "signal": STREAMING_SIGNAL_OFFSET,
+        "capacity": streaming_output_notify.n_chunk_capacity,
+        "total_bytes": STREAMING_SIGNAL_OFFSET + streaming_output_notify.workspace_bytes,
+    }
+
+
+def check_streaming_signal_workspace(workspace, required_bytes: Optional[int], operand, option: str) -> None:
+    """Wrapper-side check of a caller-owned ``streaming_signal_workspace``: present exactly when ``option`` is set
+    (``required_bytes`` not None), a contiguous CUDA uint8 tensor on ``operand``'s device, at least ``required_bytes``
+    long and 128-byte aligned.  ``operand`` is inspected only when a workspace is checked, so calls without the option
+    touch no tensor metadata.  The wrappers never allocate or reset it."""
+    if required_bytes is None:
+        if workspace is not None:
+            raise ValueError(f"streaming_signal_workspace is passed without {option}")
+        return
+    if workspace is None:
+        raise ValueError(f"{option} requires a caller-owned streaming_signal_workspace")
+    import torch
+
+    device = operand.device
+    if not isinstance(workspace, torch.Tensor) or not workspace.is_cuda or workspace.dtype != torch.uint8:
+        raise ValueError("streaming_signal_workspace must be a CUDA uint8 tensor")
+    if workspace.device != torch.device(device):
+        raise ValueError(f"streaming_signal_workspace is on {workspace.device}, the operands on {device}")
+    if not workspace.is_contiguous():
+        raise ValueError("streaming_signal_workspace must be contiguous")
+    if workspace.numel() < required_bytes:
+        raise ValueError(f"streaming_signal_workspace holds {workspace.numel()} bytes, {option} needs {required_bytes}")
+    if workspace.data_ptr() % 128:
+        raise ValueError("streaming_signal_workspace must be 128-byte aligned")
+
+
+def check_streaming_signal_capacity(streaming_signal_capacity: Optional[int], a_tensor) -> None:
+    """Wrapper-side check that ``streaming_signal_capacity`` covers A's allocated rows: at least
+    ``ceil(rows / STREAMING_SIGNAL_M_TILE)`` entries (the streaming signal contract, section 2).  The kernel enumerates
+    M tiles up to the final padded offset, which may reach A's last row, so a smaller capacity would let its ``signal[]``
+    reads and per-tile scheduler records run past the workspace regions sized from the capacity.  No-op without it."""
+    if streaming_signal_capacity is None:
+        return
+    rows = int(a_tensor.shape[0])
+    required = -(-rows // STREAMING_SIGNAL_M_TILE)
+    if isinstance(streaming_signal_capacity, bool) or not isinstance(streaming_signal_capacity, int) or streaming_signal_capacity < required:
+        raise ValueError(
+            f"streaming_signal_capacity={streaming_signal_capacity!r} does not cover a_tensor's {rows} allocated rows: it must be an "
+            f"int of at least ceil({rows} / {STREAMING_SIGNAL_M_TILE}) = {required}"
+        )

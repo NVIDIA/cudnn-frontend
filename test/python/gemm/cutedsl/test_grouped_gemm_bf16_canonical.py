@@ -326,6 +326,12 @@ elif operation == "wgrad":
         mma_tiler_mn=(128, 128),
         cluster_shape_mn=(1, 1),
     )
+elif operation == "dglu_signal":
+    # The BF16 dGLU's input signal through the wrapper, every M tile ready (the wrapper builds the kernel).
+    from gemm.cutedsl import _streaming_signal_blockscaled as bs
+
+    p = bs.make_problem("dglu_bf16", [700, 0, 256, 1])
+    bs.Gemm("dglu_bf16", 4, **bs.variant_options("dglu_bf16", p, "signal"))(p)
 elif operation.startswith("wgrad_sm90"):
     # Compiled for sm_90a (CUTE_DSL_ARCH) on this host: the device reads as SM90 with an H100's resident clusters, and
     # nothing is launched.
@@ -390,6 +396,7 @@ ROLE_BARRIERS = {
     # The streaming signal scheduler's batch opener adds barrier 9 on the scheduler warp.
     "gemm_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     "glu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
+    "dglu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     # SM90 wgrad (sm_90a): the scheduler warp's barrier and the MMA warp groups' epilogue barrier; pingpong picks each
     # group's epilogue (128 threads) and math / epilogue order barriers (both groups, 256 threads) by its warp group
     # index, so their ids are runtime values.
@@ -412,6 +419,7 @@ ROLE_BARRIERS = {
             "wgrad",
             "gemm_signal",
             "glu_signal",
+            "dglu_signal",
             "wgrad_sm90_cooperative",
             "wgrad_sm90_pingpong",
             "wgrad_wide_counter",
@@ -430,6 +438,10 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path)
     import subprocess
     import sys
 
+    if operation == "dglu_signal":
+        from gemm.cutedsl._streaming_signal_blockscaled import require_kind
+
+        require_kind("dglu_bf16")
     sm90 = {"CUTE_DSL_ARCH": "sm_90a"} if operation.startswith("wgrad_sm90") else {}
     env = dict(
         os.environ,

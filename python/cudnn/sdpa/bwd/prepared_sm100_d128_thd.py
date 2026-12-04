@@ -59,6 +59,7 @@ def check_support(api):
     declared_q, declared_k = int(api.max_total_seq_len_q), int(api.max_total_seq_len_kv)
     tq, tk = min(b * sq, declared_q), min(b * sk, declared_k)
     require(max(tq, tk) <= 2**31 - 1, "compact packed capacity exceeds the Int32 prefix ABI")
+    require(((tk + 127) // 128 + b) * h <= 2**31 - 1, "launch units exceed the grid or Int32 work-id range")
     ro_spec = api._thd_ro_spec
     require(not set(ro_spec) - set(ORIGIN_PORTS), "ragged offsets name an unknown port")
     tq_phys = declared_q if set(ro_spec) & Q_PORTS else tq

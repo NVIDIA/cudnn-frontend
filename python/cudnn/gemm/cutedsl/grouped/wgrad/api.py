@@ -448,6 +448,7 @@ def _grouped_gemm_wgrad_wrapper(
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         atomic_counter_claim,
         wrapper_operand_meta(scheduler_counter_tensor),
+        streaming_signal is not None,
         streaming_signal_rows,
         schedule_override(),
     )

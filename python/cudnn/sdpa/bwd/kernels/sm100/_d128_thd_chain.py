@@ -11,12 +11,16 @@ from cutlass.experimental.cuda import tensor_map as tmap
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16
 from cudnn.frost.tile_dsl.thd import (
     TENSOR_MAP_QWORDS,
+    THD_REMAP_OFF,
     THD_SETUP_THREADS,
+    THD_WORK_PREFIX_OFF,
     emit_seq_descs,
+    thd_token_batch,
     thd_port_origin,
     write_thd_meta,
     write_thd_port_origins,
     write_thd_prefix_warp,
+    write_thd_work_prefix,
 )
 from cudnn.sdpa.bwd.kernels.sm100._d128_chain import ELEMENTS_PER_LANE, LANES_PER_ROW, RN, ROWS_PER_CTA
 
@@ -93,6 +97,8 @@ def setup_thd_d128_kernel(
     lens_form: cutlass.Int32,
     n_batch: cutlass.Int32,
     partial_dkv: cutlass.Constexpr[bool] = False,
+    work_heads: cutlass.Constexpr[int] = 0,
+    work_rows: cutlass.Constexpr[int] = 128,
 ):
     """Publish prefixes/origins, then seven sequence-local map arrays.
 
@@ -103,6 +109,9 @@ def setup_thd_d128_kernel(
     body's explicit (D, sequence, head, batch) coordinate order. Grouped
     partials use compact KV origins while retaining all external origin rows
     for the final fold; the default MHA specialization is unchanged.
+
+    ``work_heads`` > 0 also publishes the main kernel's unit prefix (identity remap, ``work_rows``-row KV blocks x ``work_heads`` heads per
+    sequence, at ``THD_WORK_PREFIX_OFF``; metadata of ``THD_WORK_META_WORDS`` words).
     """
     tid = cutlass.Int32(cute.arch.thread_idx()[0])
     warp, lane = tid // 32, tid % 32
@@ -120,7 +129,22 @@ def setup_thd_d128_kernel(
         if cutlass.const_expr(origin_specs[port] is not None):
             spec = origin_specs[port]
             write_thd_port_origins(origins, offsets[port], spec[0], spec[1], spec[2], n_batch, tid, cutlass.Int32(THD_SETUP_THREADS))
+    if cutlass.const_expr(work_heads > 0):
+        for b in cutlass.range(tid, n_batch, THD_SETUP_THREADS, unroll=1):
+            data[THD_REMAP_OFF(n_batch) + b] = b
     cute.arch.barrier()
+    if cutlass.const_expr(work_heads > 0):
+        write_thd_work_prefix(
+            data,
+            n_batch,
+            cutlass.Int32(work_heads),
+            cutlass.Int32(work_rows),
+            cutlass.Int32(0),
+            tid,
+            1,
+            cu0=2 * n_batch + 1,
+            prefix0=THD_WORK_PREFIX_OFF(n_batch),
+        )
     if nvvm.elect_sync():
         cu_k = 2 * n_batch + 1
         batch_step = cutlass.Int32(THD_SETUP_THREADS // 32)
@@ -246,18 +270,20 @@ def delta_zero_thd_d128_kernel(
     dk_acc: Optional[cute.Tensor] = None,
     dv_acc: Optional[cute.Tensor] = None,
 ):
-    """Eight rows per CTA; all lanes participate in the unchanged FP32 dot tree.
+    """Eight packed rows per CTA over grid (ceil(T / 8), 1, Hq), T the declared packed total; all lanes participate in the unchanged FP32 dot
+    tree.
 
     ``dk_acc`` / ``dv_acc`` (dkv_accum = fp32_reduce; ``None`` = dropped, the shipping rendering): the per-KV-head fp32 accumulators are
-    zero-filled over the sequence's live kv rows by the blocks whose head index is a kv head (the grid covers max(max_sq, max_skv) rows)."""
-    block, batch, head = cute.arch.block_idx()
+    zero-filled over the live kv rows by the blocks whose head index is a kv head (T covers both packed totals)."""
+    block, _, head = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
-    row = cutlass.Int32(block) * ROWS_PER_CTA + cutlass.Int32(tid // LANES_PER_ROW)
+    ptoken = cutlass.Int32(block) * ROWS_PER_CTA + cutlass.Int32(tid // LANES_PER_ROW)
     column = cutlass.Int64(tid % LANES_PER_ROW) * ELEMENTS_PER_LANE
     data = cutlass.make_array_view(meta)
+    batch = thd_token_batch(data, n_batch, n_batch, ptoken)
     start = cutlass.Int32(data[n_batch + batch])
-    length = cutlass.Int32(data[n_batch + batch + 1]) - start
-    live = row < length
+    row = ptoken - start
+    live = batch < n_batch
     do_values = cutlass.Vector.from_elements(tuple(do.element_type(0.0) for _ in range(ELEMENTS_PER_LANE)), do.element_type)
     o_values = cutlass.Vector.from_elements(tuple(o.element_type(0.0) for _ in range(ELEMENTS_PER_LANE)), o.element_type)
     if live:
@@ -291,13 +317,11 @@ def delta_zero_thd_d128_kernel(
         (delta.iterator.raw_ptr() + delta_offset).store(dot)
     if cutlass.const_expr(dk_acc is not None):
         # dkv_accum = fp32_reduce: an exact-zero fp32 image for the main kernel's reduce-adds; kv rows past the sequence are never written.
-        # fill dk/dv_acc (token_k, head) for head < Hkv (one CTA per kv head and row block); grid x = max(q, kv)
-        kv_length = cutlass.Int32(data[batch])
-        kv_start = cutlass.Int32(data[2 * n_batch + 1 + batch])
-        if head < dk_acc.shape[2] and row < kv_length:
-            kv_token = cutlass.Int64(kv_start) + cutlass.Int64(row)
-            _zero_group_vector(dk_acc, kv_token, head, column)
-            _zero_group_vector(dv_acc, kv_token, head, column)
+        # fill dk/dv_acc (token_k, head) for head < Hkv (one CTA per kv head and row block)
+        kv_batch = thd_token_batch(data, 2 * n_batch + 1, n_batch, ptoken)
+        if head < dk_acc.shape[2] and kv_batch < n_batch:
+            _zero_group_vector(dk_acc, cutlass.Int64(ptoken), head, column)
+            _zero_group_vector(dv_acc, cutlass.Int64(ptoken), head, column)
 
 
 delta_zero_thd_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -323,15 +347,16 @@ def cast_dq_thd_d128_kernel(
 
     ``dk_acc`` / ``dv_acc`` -> ``dk_out`` / ``dv_out`` (dkv_accum = fp32_reduce; ``None`` = dropped, the shipping rendering): the per-KV-head fp32
     dK / dV accumulators are converted ONCE to the IO dtype into each output's own ragged-origin rows in the same streaming pass (the blocks
-    whose head index is a kv head; the grid covers max(max_sq, max_skv) rows) -- the fold launch's job without its read of 2 x Hq / Hkv partials."""
-    block, batch, head = cute.arch.block_idx()
+    whose head index is a kv head) -- the fold launch's job without its read of 2 x Hq / Hkv partials. Grid as ``delta_zero_thd_d128_kernel``."""
+    block, _, head = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
-    row = cutlass.Int32(block) * ROWS_PER_CTA + cutlass.Int32(tid // LANES_PER_ROW)
+    ptoken = cutlass.Int32(block) * ROWS_PER_CTA + cutlass.Int32(tid // LANES_PER_ROW)
     column = cutlass.Int64(tid % LANES_PER_ROW) * ELEMENTS_PER_LANE
     data = cutlass.make_array_view(meta)
+    batch = thd_token_batch(data, n_batch, n_batch, ptoken)
     start = cutlass.Int32(data[n_batch + batch])
-    length = cutlass.Int32(data[n_batch + batch + 1]) - start
-    if row < length:
+    row = ptoken - start
+    if batch < n_batch:
         src_token = cutlass.Int64(start) + cutlass.Int64(row)
         dst_token = thd_port_origin(origins, dq_origin, batch, start) + cutlass.Int64(row)
         src_offset = src_token * cutlass.Int64(dq_accum.stride[1]) + cutlass.Int64(head) * cutlass.Int64(dq_accum.stride[2]) + column
@@ -350,11 +375,11 @@ def cast_dq_thd_d128_kernel(
         Pointer(cutlass.make_array_view(dq_out).data_ptr() + dst_offset, dtype=cutlass.Int32).store(packed, alignment=16)
     if cutlass.const_expr(dk_acc is not None):
         # convert 2x512 B fp32 -> 2x256 B bf16 per (token_k, kv head) at the fold's origins
-        kv_length = cutlass.Int32(data[batch])
-        kv_start = cutlass.Int32(data[2 * n_batch + 1 + batch])
-        if head < dk_acc.shape[2] and row < kv_length:
-            _cast_group_vector(dk_acc, dk_out, origins, dk_origin, batch, kv_start, row, head, column, io_dtype)
-            _cast_group_vector(dv_acc, dv_out, origins, dv_origin, batch, kv_start, row, head, column, io_dtype)
+        kv_batch = thd_token_batch(data, 2 * n_batch + 1, n_batch, ptoken)
+        if head < dk_acc.shape[2] and kv_batch < n_batch:
+            kv_start = cutlass.Int32(data[2 * n_batch + 1 + kv_batch])
+            _cast_group_vector(dk_acc, dk_out, origins, dk_origin, kv_batch, kv_start, ptoken - kv_start, head, column, io_dtype)
+            _cast_group_vector(dv_acc, dv_out, origins, dv_origin, kv_batch, kv_start, ptoken - kv_start, head, column, io_dtype)
 
 
 cast_dq_thd_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
