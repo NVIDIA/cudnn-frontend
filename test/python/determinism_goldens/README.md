@@ -11378,6 +11378,24 @@ pytest sdpa/frost/test_sdpa_fwd_fp8_sm100.py sdpa/frost/test_sdpa_fwd_small_fp8_
   sdpa/frost/test_sdpa_prepared_fp8.py -m L0 -q
 ```
 
+## SM100/SM103 per-tensor FP8 D256 whole-group PackGQA (2026-12-02)
+
+Suite: `sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8WholeGroupPack`, D256 cases. The D256 single-Q body
+packs a group that does not divide its 128-row tile. `test_whole_group_replay_batch[d256-g6-q4-split2]` checks
+repeat replay, batch reordering, duplication and a 513-row batch by raw bytes, plus retained capture with changed V
+and restored inputs. `test_whole_group_pack` (D256 G6 / G10, S_q 1 / 4 / 8, splits 1 / 2 / 4) checks O, Stats and
+amax against an FP64 reference and replay by raw bytes; Stats are held to 0.01, the tolerance of this body's own
+suites. No goldens are recorded for these cases.
+
+Environment: B200 (cc 10.0), cuDNN 9.30, CUDA 13.2, CuTeDSL 4.8.0, on the branch merged with develop. Result: the SM100
+FP8 L0 entries plus the placement, near-best, heuristics, split and graph-analyzer L0 suites: **2406 passed, 46 skipped,
+0 failed**. The whole-group class alone on an SM100 part (cc 10.0, 68 SMs, cuDNN 9.29): **11 passed**. cc 10.3 is not
+run for these cases (B300 was used for timing only).
+
+```bash
+pytest sdpa/frost/test_sdpa_fwd_fp8_sm100.py -m L0 -q -k WholeGroupPack
+```
+
 ## Deterministic per-tensor FP8 D128 pair, and the SM100 FP8 / MXFP8 bodies on SM107 — 2026-12-01 (PT)
 
 `sdpa_bwd_sm100_d128_fp8_pair` (20622) now serves `use_deterministic_algorithm`. The row routes every deterministic request
