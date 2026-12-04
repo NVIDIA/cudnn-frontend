@@ -987,16 +987,18 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
 
             if d512_mxfp8_retains_p(make_cfg_d512_mxfp8(params)[0], params.split_kv):
                 filename, tag = _SM100_MXFP8_D512_RETAINED_P_KERNEL_FILE, f"{tag}_retained_p"
-    elif getattr(params, "batch_invariant", 0):
-        # The batch-invariant class runs the single-Q body in every layout, THD included.
+    elif getattr(params, "batch_invariant", 0) and not getattr(params, "decode_q_tile", 0) and flavor != (256, 256):
+        # The batch-invariant class runs the single-Q body in every layout, THD included (D256 runs the lookahead body); its
+        # decode placement (decode_q_tile) rides the swap-AB route below.
         filename = _SM100_DECODE_KERNEL_FILE
         tag = f"sdpa_fwd_sm100_{tag}_bi"
     elif flavor == (192, 128) and params.cta_mma == 1 and params.thd_varlen and not params.paged_kv:
         params = replace(params, single_q_head_dim=192)
         filename = _SM100_DECODE_KERNEL_FILE
         tag = f"sdpa_fwd_sm100_{tag}_single_q"
-    elif flavor == (128, 128) and getattr(params, "decode_q_tile", 0):
-        # Native D128 geometry and live-column softmax in the swap-AB body.
+    elif (flavor == (128, 128) or getattr(params, "batch_invariant", 0)) and getattr(params, "decode_q_tile", 0):
+        # Native D128 geometry and live-column softmax in the swap-AB body (the batch-invariant class's D64 decode rides
+        # the same 128-wide envelope).
         filename = _SM100_DECODE_KERNEL_FILES[(256, 256)]
         tag = f"sdpa_fwd_sm100_decode_{tag}"
     elif getattr(params, "decode_tile", False) or (flavor == _SM100_DECODE_FLAVOR and params.cta_mma == 1 and (not params.thd_varlen or params.split_kv > 1)):
@@ -2683,7 +2685,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
             selected = getattr(self, "_selected_kernel", None)
             self._not_implemented_error_if(
-                selected is None or selected.implementation != _sm100_bi.NAME, "SM100 batch-invariant SDPA runs the single-Q class body"
+                selected is None or not (selected.implementation == _sm100_bi.NAME or getattr(selected, "bi", False)),
+                "SM100 batch-invariant SDPA runs the class's single-Q or swap-AB placement",
             )
             self._not_implemented_error_if(self.thd and self.split_kv > 1, "SM100 batch-invariant THD queries run the fused fold")
             self._not_implemented_error_if(
@@ -2692,8 +2695,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self._not_implemented_error_if(self.bias_desc is not None, "SM100 batch-invariant SDPA does not support an additive bias")
             if self.split_kv > 1:
                 # The split placement runs one absolute chunk per CTA: the chunk count, never a tuned split.
-                chunks = -(-s_kv // _sm100_bi.CHUNK_KEYS)
-                self._value_error_if(self.split_kv != chunks, f"SM100 batch-invariant split_kv must be the chunk count ceil(S_kv / 512) = {chunks}")
+                chunk_keys = _sm100_bi.chunk_tiles(d_qk) * _sm100_bi.TILE_KEYS
+                chunks = -(-s_kv // chunk_keys)
+                self._value_error_if(self.split_kv != chunks, f"SM100 batch-invariant split_kv must be the chunk count ceil(S_kv / {chunk_keys}) = {chunks}")
 
         for label, val in (
             ("B", b),
@@ -5187,8 +5191,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # workspace — zero per-execute allocations (Hard Rule 1).
             return self._split_workspace_bytes()
         # Dense padded-Q lens bind directly as their own kernel parameter
-        # (no combine buffer since the seq_len_q-as-parameter change) — no scratch.
-        return 0
+        # (no combine buffer since the seq_len_q-as-parameter change) — no scratch
+        # but the batch-invariant D256 prefill's merged-O slots.
+        return self._bi_om_bytes()
 
     @property
     def runtime_scale_sign(self) -> bool:
@@ -5594,7 +5599,25 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             if self.max_total_seq_len_q is not None:
                 capacity = min(capacity, self.max_total_seq_len_q)
             return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v)
-        return None, base
+        # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
+        return None, base + self._bi_om_bytes()
+
+    def _bi_om_slots(self) -> int:
+        selected = getattr(self, "_selected_kernel", None)
+        return int(getattr(selected, "om_slots", 0)) if self.batch_invariant else 0
+
+    def _bi_om_lock_words(self) -> int:
+        """The leading lock words of the batch-invariant merged-O scratch, which the binder zeroes before each launch."""
+        from cudnn.sdpa.fwd.kernels.sm100.d256_f16_lookahead.config import bi_lock_words
+
+        slots = self._bi_om_slots()
+        return bi_lock_words(slots) if slots else 0
+
+    def _bi_om_bytes(self) -> int:
+        """The batch-invariant D256 prefill's merged-O scratch: the slot locks, then one TILE_M x D fp32 slot per slot a
+        CTA can claim (one per SM: one CTA per SM is resident); 0 elsewhere."""
+        slots = self._bi_om_slots()
+        return ws_align(4 * self._bi_om_lock_words() + slots * 128 * self.head_dim_v * 4)
 
     def _thd_plan(self):
         """The THD launch's per-plan constants — the operands' declared strides
@@ -5692,6 +5715,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             off_o_desc=ws_align(n_meta * 4),
             scratch_bytes=self.scratch_workspace_bytes(),
             split_workspace=self._thd_workspace_layout()[0],
+            bi_om_offset=self._thd_workspace_layout()[1] - self._bi_om_bytes() if self._bi_om_bytes() else -1,
+            bi_om_lock_words=self._bi_om_lock_words(),
             total_q=None if self.max_total_seq_len_q is None else max(int(self.max_total_seq_len_q), 0),
             total_kv=None if self.max_total_seq_len_kv is None else max(int(self.max_total_seq_len_kv), 0),
         )

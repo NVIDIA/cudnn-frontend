@@ -215,6 +215,8 @@ class ThdLaunchSpec:
         "off_o_desc",
         "scratch_bytes",
         "split_workspace",
+        "bi_om_offset",
+        "bi_om_lock_words",
         "neg_inf",
         "device_index",
         "origin_specs",
@@ -338,6 +340,9 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     s.n_q_lens, s.n_kv_lens, s.lens_form = int(plan.n_q_lens), int(plan.n_kv_lens), int(plan.lens_form)
     s.off_o_desc, s.scratch_bytes = int(plan.off_o_desc), int(plan.scratch_bytes)
     s.split_workspace = getattr(plan, "split_workspace", None)
+    # The batch-invariant D256 prefill binds its merged-O scratch (at this workspace offset) in o_partial_ptr; -1 = none.
+    s.bi_om_offset = int(getattr(plan, "bi_om_offset", -1))
+    s.bi_om_lock_words = int(getattr(plan, "bi_om_lock_words", 0))
     s.neg_inf = _buffers.init_word("fp32", float("-inf"))
     s.device_index = int(api.q_desc.device.index or 0)
     scale = float(api.scale_softmax if scale_softmax is None else scale_softmax)
@@ -498,6 +503,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
         raise NotImplementedError("SM90 paged THD split requires rebuilding the native extension")
     if s.quant is not None and s.paged and not getattr(_pybind_module._SdpaThdBinder, "supports_paged_fp8_physical_origins", False):
         raise NotImplementedError("paged FP8 THD requires rebuilding the native extension")
+    if s.bi_om_offset >= 0 and not getattr(_pybind_module._SdpaThdBinder, "supports_bi_om_locks", False):
+        raise NotImplementedError("this extension's native THD binder does not reset the merged-O scratch's slot locks")
     _require_s_scale_roles(s.quant, _pybind_module._SdpaThdBinder)
     s.native = _pybind_module._SdpaThdBinder(s)
     return s
@@ -808,6 +815,8 @@ class DenseLaunchSpec:
         "split",
         "fp32_partial",
         "bi_split",
+        "bi_om_bytes",
+        "bi_om_lock_words",
         "fused_split",
         "combine",
         # The split sink combine takes the per-batch Q lengths (int32 (B,)) after the sink pointer: a plan with a split sink AND the dense padded-Q
@@ -919,6 +928,9 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.fp32_partial = bool(api._fp32_partial_split()) if s.split > 1 else False
     # A batch-invariant split types the O port FP32 itself and doubles the Stats region (the native binder's bi_split).
     s.bi_split = bool(getattr(api, "_bi_split", lambda: False)())
+    # The batch-invariant D256 prefill's merged-O scratch: the whole (unsplit) workspace, bound in o_partial_ptr.
+    s.bi_om_bytes = int(getattr(api, "_bi_om_bytes", lambda: 0)())
+    s.bi_om_lock_words = int(getattr(api, "_bi_om_lock_words", lambda: 0)())
     s.expect = {n: str(getattr(api, f"{n}_desc").dtype).split(".")[-1] for n in ("q", "k", "v", "o")}
     if s.split > 1:  # the main kernel writes the split-major partial slabs, in the partial dtype
         s.expect["o"] = str(api._partial_torch_dtype()).split(".")[-1]
@@ -1130,11 +1142,14 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     # None / zero slots untouched), so a plan that requests them keeps ``native`` None and ``bind_dense`` fills the
     # pointer / stride slots per call.
     if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask:
-        if s.claim_counter:
-            raise NotImplementedError(f"{km.__name__}: a work-item claim counter binds through the native dense binder only")
+        if s.claim_counter or s.bi_om_bytes:
+            raise NotImplementedError(f"{km.__name__}: a work-item claim counter or merged-O scratch binds through the native dense binder only")
         s.native = None
         return s
     from cudnn import _pybind_module
+
+    if s.bi_om_bytes and not getattr(_pybind_module._SdpaDenseBinder, "supports_bi_om_locks", False):
+        raise NotImplementedError(f"{km.__name__}: this extension's native dense binder does not reset the merged-O scratch's slot locks")
 
     if s.claim_counter and not getattr(_pybind_module._SdpaDenseBinder, "supports_claim_counter", False):
         raise NotImplementedError(f"{km.__name__}: this extension's native dense binder has no work-item claim counter role")

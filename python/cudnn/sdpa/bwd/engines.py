@@ -956,6 +956,43 @@ def _length_bindings(facts: "ga.SdpaGraphFacts") -> dict:
     return {"seq_len_kv": facts.seq_kv_t if facts.padded else None, "seq_len_q": facts.seq_q_t if facts.padded else None}
 
 
+# The analyzer fact holding each origin port's IR tensor (``d128_thd_contract.ORIGIN_PORTS_MXFP8`` order).
+_ORIGIN_PORT_FACTS = {
+    "q": "q_t",
+    "k": "k_t",
+    "v": "v_t",
+    "o": "o_t",
+    "do": "do_t",
+    "dq": "dq_t",
+    "dk": "dk_t",
+    "dv": "dv_t",
+    "stats": "stats_t",
+    "q_T": "q_T_t",
+    "k_T": "k_T_t",
+    "do_T": "dO_T_t",
+    "do_f16": "dO_f16_t",
+}
+
+
+def _ragged_ports(facts, ports=None) -> dict:
+    """Per port of ``ports`` (default the nine-row origin table): the IR tensor's bound ragged-offset tensor, its torch dtype and its
+    multiplier."""
+    import torch
+
+    from .d128_thd_contract import ORIGIN_PORTS
+
+    dtypes = {cudnn.data_type.INT32: torch.int32, cudnn.data_type.INT64: torch.int64}
+    ragged = {}
+    for port in ports or ORIGIN_PORTS:
+        t = getattr(facts, _ORIGIN_PORT_FACTS[port], None)
+        ro = getattr(t, "ragged_offset", None) if t is not None else None
+        if ro is not None:
+            if ro.get_data_type() not in dtypes:
+                raise NotImplementedError(f"{port} ragged offset must be INT32 or INT64; got {ro.get_data_type()}")
+            ragged[port] = (ro, dtypes[ro.get_data_type()], int(getattr(t, "ragged_offset_multiplier", 1) or 1))
+    return ragged
+
+
 def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any = None, api_type: str = _SM120):
     """Lower the selected SDPA backward engine through its DSL adapter.
 
@@ -1035,27 +1072,8 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         adapter_cls = SdpaBwdDslSm120Thd
     else:
         adapter_cls = _adapter(api_type)
-    # Bound ragged offsets, read on device by rows that declare it: per port,
-    # the IR tensor's offset tensor, dtype and multiplier.
-    _ragged = {}
-    if thd and spec.capabilities.thd_ragged_offsets:
-        _ro_dtypes = {cudnn.data_type.INT32: torch.int32, cudnn.data_type.INT64: torch.int64}
-        for port, t in (
-            ("q", facts.q_t),
-            ("k", facts.k_t),
-            ("v", facts.v_t),
-            ("o", facts.o_t),
-            ("do", facts.do_t),
-            ("dq", facts.dq_t),
-            ("dk", facts.dk_t),
-            ("dv", facts.dv_t),
-            ("stats", facts.stats_t),
-        ):
-            ro = getattr(t, "ragged_offset", None) if t is not None else None
-            if ro is not None:
-                if ro.get_data_type() not in _ro_dtypes:
-                    raise NotImplementedError(f"{port} ragged offset must be INT32 or INT64; got {ro.get_data_type()}")
-                _ragged[port] = (ro, _ro_dtypes[ro.get_data_type()], int(getattr(t, "ragged_offset_multiplier", 1) or 1))
+    # Bound ragged offsets, read on device by rows that declare it.
+    _ragged = _ragged_ports(facts) if thd and spec.capabilities.thd_ragged_offsets else {}
     # SM80-only plan-time facts, forwarded only to adapters declaring them.
     _extra_ctor = {
         # THD / ragged (base-ctor parameters, so every adapter declares them;
@@ -1538,6 +1556,9 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
     amaxes = dict(amax_dQ=facts.amax_dq_t, amax_dK=facts.amax_dk_t, amax_dV=facts.amax_dv_t)
     fp8, half = facts.dtype, facts.dtype_o
     stats_geom = (tuple(facts.stats_t.get_dim()), tuple(facts.stats_t.get_stride()))
+    from .d128_thd_contract import ORIGIN_PORTS_MXFP8
+
+    ragged = _ragged_ports(facts, ORIGIN_PORTS_MXFP8) if facts.thd and spec.capabilities.thd_ragged_offsets else {}
     api = _mxfp8_adapter(api_type)(
         sample_q=_port_desc("q", fp8, facts.q_t),
         sample_k=_port_desc("k", fp8, facts.k_t),
@@ -1579,6 +1600,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
         # declines THD at eligibility, the SM107 one serves it).
         **_thd_ctor_facts(facts, stats_geom),
         **({"amax_requested": tuple(name for name, tensor in amaxes.items() if tensor is not None)} if spec.capabilities.amax_dgrad else {}),
+        **({"thd_ragged_offsets": {port: (dtype, mult) for port, (_, dtype, mult) in ragged.items()}} if ragged else {}),
     )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
     api.compile()
@@ -1608,6 +1630,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
         sf_dO=facts.sf_dO_t,
         sf_dO_T=facts.sf_dO_T_t,
         **amaxes,
+        **{"ragged_" + port: ro for port, (ro, _, _) in ragged.items()},
     )
 
     from types import SimpleNamespace
@@ -1901,6 +1924,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
     fp8, grad = facts.dtype, facts.dtype_o
     stats_geom = (tuple(facts.stats_t.get_dim()), tuple(facts.stats_t.get_stride()))
     amaxes = dict(amax_dQ=facts.amax_dq_t, amax_dK=facts.amax_dk_t, amax_dV=facts.amax_dv_t, amax_dP=facts.amax_dp_t)
+    ragged = _ragged_ports(facts) if facts.thd and spec.capabilities.thd_ragged_offsets else {}
     api = _fp8_adapter(api_type)(
         sample_q=_desc(ports["q"], fp8, "q"),
         sample_k=_desc(ports["k"], fp8, "k"),
@@ -1930,6 +1954,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         # The THD plan-time facts, shared with the half lowering: a ragged fp8 graph (both totals declared on the node) reaches
         # check_support as a THD plan and lowers onto the packed fp8 chain (`prepared_sm107.compile_plan_fp8_thd`).
         **_thd_ctor_facts(facts, stats_geom),
+        **({"thd_ragged_offsets": {port: (dtype, mult) for port, (_, dtype, mult) in ragged.items()}} if ragged else {}),
     )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
     api.compile()
@@ -1967,6 +1992,7 @@ def lower_dsl_bwd_fp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: A
         **_length_bindings(facts),
         **scalars,
         **{name: t for name, t in amaxes.items() if t is not None},
+        **{"ragged_" + port: ro for port, (ro, _, _) in ragged.items()},
     )
 
     # The prepared launch: the graph's normalized variant pack binds straight into the
@@ -2050,6 +2076,9 @@ def _sm107_fp8_spec() -> EngineSpec:
             # totals, every amax over the live region).  Requires the declared totals: the blocked workspace is sized at build time.
             thd=True,
             thd_declared_totals=True,
+            # Every port reads its bound ragged offsets (padded THD): the main kernel's per-sequence maps, the origin-aware delta,
+            # GEMM stores and dV / dK folds.
+            thd_ragged_offsets=True,
             decode=False,
             layouts=frozenset({"bshd"}),
             # The body takes the REAL q length (``seqlen_q_real``) for the bottom-right diagonal and the q-tile trim: any S_q.
@@ -2154,6 +2183,9 @@ def _sm107_mxfp8_spec() -> EngineSpec:
             # workspace and the SF staging copies are sized at build time.
             thd=True,
             thd_declared_totals=True,
+            # The block-scaled chain reads every port's bound ragged offsets (padded THD): payload maps per sequence, the delta,
+            # stage-3 GEMMs and the GQA fold at each port's origin; the scale factors stay packed per sequence tile.
+            thd_ragged_offsets=True,
             decode=False,
             deterministic=False,
             layouts=frozenset({"bshd"}),
@@ -2616,10 +2648,15 @@ def _sm100_d128_pair_spec() -> EngineSpec:
     )
 
 
+_SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128))
+
+
 def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     """The Hopper chain serves dense compact-BSHD half-precision graphs: unmasked or causal in either alignment, MHA or an integral head ratio."""
     from .d128_contract import validate_dense_bounds, validate_relay_launch
 
+    if (facts.d_qk, facts.d_v) not in _SM90_HEAD_PAIRS:
+        return f"the SM90 backward chain serves (D_QK, D_V) in {_SM90_HEAD_PAIRS}; graph has ({facts.d_qk}, {facts.d_v})"
     if facts.thd or facts.padded:
         return "the SM90 backward chain serves dense graphs without padding masks"
     if facts.bottom_right and facts.s_q > facts.s_kv:
@@ -2644,7 +2681,7 @@ def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[
 
 
 def _sm90_spec() -> EngineSpec:
-    """Hopper dense d64 / d128 backward: the key-owner kernel with the ordered dQ relay (cc 9.0 only).
+    """Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the ordered dQ relay (cc 9.0 only).
 
     Every request runs the same ordered chain, so the row claims ``deterministic`` for free; the row is opt-in
     (``EngineSlot.opt_in``).
@@ -2654,7 +2691,8 @@ def _sm90_spec() -> EngineSpec:
         capabilities=Capabilities(
             sm_lo=90,
             sm_hi=90,
-            d=frozenset({64, 128}),
+            d=frozenset({64, 128, 192}),
+            dqk_ge_dv=True,
             causal=True,
             bottom_right=True,
             deterministic=True,
@@ -2667,6 +2705,10 @@ def _sm90_spec() -> EngineSpec:
 
 
 def _sm100_d128_fp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    if facts.thd:
+        from .prepared_sm100_d128_fp8 import thd_declaration_error
+
+        return thd_declaration_error(facts.device_cc, facts.d_qk, facts.window_left, facts.causal, facts.dtype_o == cudnn.data_type.FP8_E4M3)
     if facts.window_left is not None and facts.d_qk != 64:
         return "the fp8 d128 row serves a sliding window at d64 only"
     on_pair = _sm100_q.d128_fp8_on_pair(facts.d_qk, facts.window_left, facts.deterministic)
@@ -2693,6 +2735,10 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
             causal=True,
             swa=True,
             compact_bshd=True,
+            # Packed THD runs on the pair only (the accumulation body narrows it away).
+            thd=True,
+            thd_declared_totals=True,
+            thd_ragged_offsets=True,
             layouts=frozenset({"bshd"}),
             deterministic=True,  # the pair only: the accumulation body declines it
             declaration_check=_sm100_d128_fp8_declaration_mismatch,
@@ -2704,8 +2750,9 @@ def _sm100_d128_fp8_spec() -> EngineSpec:
 
 
 def _sm100_d128_fp8_pair_spec() -> EngineSpec:
-    """The D128 FP8 row's unwindowed D128 graphs, and every deterministic one (D64 and windowed included), on the FP8
-    dK/dV + dQ pair; each kernel owns its output tiles and the amax folds are maxima, so a deterministic request is served."""
+    """The D128 FP8 row's unwindowed D128 graphs, every deterministic one (D64 and windowed included) and every packed THD
+    one, on the FP8 dK/dV + dQ pair; each kernel owns its output tiles and the amax folds are maxima, so a deterministic
+    request is served."""
     from .kernels.sm100.fp8_pair.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
@@ -2717,7 +2764,15 @@ def _sm100_d128_fp8_accumulation_spec() -> EngineSpec:
     from .kernels.sm100.d128_fp8_accumulation.host import lower
 
     lower_impl = partial(lower_dsl_bwd_fp8, api_type=_SM100_D128_FP8)
-    return explicit_engine(_sm100_d128_fp8_spec(), _sm100_q.D128_FP8_ACCUMULATION, partial(lower, lower_impl=lower_impl), deterministic=False)
+    return explicit_engine(
+        _sm100_d128_fp8_spec(),
+        _sm100_q.D128_FP8_ACCUMULATION,
+        partial(lower, lower_impl=lower_impl),
+        deterministic=False,
+        thd=False,
+        thd_declared_totals=False,
+        thd_ragged_offsets=False,
+    )
 
 
 def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2727,7 +2782,7 @@ def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
     import re
 
     from .d128_contract import ACCUMULATION_CCS, validate_accumulation_scale
-    from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.thd_contract import validate_bounds, validate_stats_span
+    from .d128_thd_contract import validate_bounds, validate_stats_span
 
     if (facts.d_qk, facts.d_v) != (192, 128) or facts.h_q != facts.h_kv:
         return "d192 THD requires MHA with exact (192, 128) head dimensions"
@@ -2744,7 +2799,7 @@ def _sm100_d192_half_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
         validate_accumulation_scale(192**-0.5 if facts.scale is None else facts.scale)
         if tq is None or tk is None:
             return "d192 THD requires positive declared packed capacities"
-        validate_bounds(b, h, sq, sk, min(b * sq, tq), min(b * sk, tk), tq, tk)
+        validate_bounds(b, h, sq, sk, min(b * sq, tq), min(b * sk, tk), tq, tk, 192, 192)
     except ValueError as error:
         return str(error)
     if facts.stats_t is not None and tuple(facts.stats_t.get_dim()) == (b, h, sq, 1):

@@ -104,3 +104,40 @@ def test_every_offered_plan_serves_padded_thd(fill):
     # A graph that no plan serves would pass vacuously: at least one offered plan must have run and been checked.
     assert executed > 0, f"no offered plan executed (of {index})"
     assert not wrong, wrong
+
+
+def test_mxfp8_origin_table_extends_the_nine_rows():
+    """The MXFP8 row's thirteen origin ports keep the nine shared rows first and in order (every nine-row artifact's origins tensor,
+    frame and roles are unchanged), then its four extra payloads; the offsets bound on them are read only when asked for."""
+    from types import SimpleNamespace
+
+    from cudnn.sdpa.bwd import d128_thd_contract as c
+    from cudnn.sdpa.bwd.engines import _ragged_ports
+
+    assert c.ORIGIN_PORTS_MXFP8[: len(c.ORIGIN_PORTS)] == c.ORIGIN_PORTS and len(c.ORIGIN_PORTS) == 9
+    assert c.ORIGIN_PORTS_MXFP8[9:] == c.MXFP8_EXTRA_ORIGIN_PORTS and len(set(c.ORIGIN_PORTS_MXFP8)) == 13
+    assert c.RAGGED_ROLES_MXFP8[:9] == c.RAGGED_ROLES
+
+    def port(mult):
+        ro = SimpleNamespace(get_data_type=lambda: cudnn.data_type.INT64)
+        return SimpleNamespace(ragged_offset=ro, ragged_offset_multiplier=mult)
+
+    names = ("q_t", "k_t", "v_t", "o_t", "do_t", "dq_t", "dk_t", "dv_t", "stats_t", "q_T_t", "k_T_t", "dO_T_t", "dO_f16_t")
+    facts = SimpleNamespace(**{name: port(i + 1) for i, name in enumerate(names)})
+    nine = _ragged_ports(facts)
+    assert tuple(nine) == c.ORIGIN_PORTS
+    thirteen = _ragged_ports(facts, c.ORIGIN_PORTS_MXFP8)
+    assert tuple(thirteen) == c.ORIGIN_PORTS_MXFP8
+    assert [mult for _, _, mult in thirteen.values()] == list(range(1, 14))
+
+
+def test_launch_validation_sizes_the_offset_slots_by_the_table():
+    from cudnn.sdpa.bwd.d128_thd_contract import validate_launch
+
+    def frame(n):
+        return [(1 << 20) + 4096 * i for i in range(11 + n)], [64] * (11 + n)
+
+    validate_launch(*frame(9), 1 << 40, 1 << 16, 1.0)
+    validate_launch(*frame(13), 1 << 40, 1 << 16, 1.0, n_offsets=13)
+    with pytest.raises(ValueError, match="13 optional offset slots"):
+        validate_launch(*frame(9), 1 << 40, 1 << 16, 1.0, n_offsets=13)
