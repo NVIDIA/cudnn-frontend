@@ -36,7 +36,7 @@ from ._bf16_api import GroupedGemmBf16API, _validate_pointer_tensor
 from .moe_grouped_gemm_sm90 import schedule_override
 from ..backend_utils import LAUNCHER_ENV, execute_with_wrapper_workspace, reject_streaming_options, row_major_layout, streaming_kernel_options
 from ..canonical import b_nkl, check_canonical_contiguous
-from ..moe_kernel_helpers import check_streaming_signal_workspace
+from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace
 from ..moe_utils import MoEWeightMode
 
 __all__ = ["GroupedGemmBf16API"]
@@ -437,6 +437,7 @@ def _grouped_gemm_wrapper(
     launch_pdl_dependents_at_entry: bool = False,
 ) -> TupleDict:
     check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
+    check_streaming_signal_capacity(streaming_signal_capacity, a_tensor)
     streaming_options = streaming_kernel_options(
         streaming_signal_capacity=streaming_signal_capacity,
         device_layout=device_layout,

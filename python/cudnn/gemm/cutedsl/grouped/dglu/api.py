@@ -38,7 +38,7 @@ from ..backend_utils import (
     streaming_kernel_options,
     streaming_needs_static_shapes,
 )
-from ..moe_kernel_helpers import check_streaming_signal_workspace
+from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace
 from contextlib import nullcontext
 from ..canonical import b_nkl, check_canonical_contiguous, check_packed_sf, is_canonical_b, is_flat_sf, normalize_prob
 from ..moe_utils import MoEWeightMode
@@ -1535,6 +1535,7 @@ def _grouped_gemm_dglu_wrapper(
     compact_sfa_sf_warp: bool = False,
 ) -> TupleDict:
     check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
+    check_streaming_signal_capacity(streaming_signal_capacity, a_tensor)
     streaming_options = streaming_kernel_options(
         streaming_signal_capacity=streaming_signal_capacity,
         use_pdl=use_pdl,

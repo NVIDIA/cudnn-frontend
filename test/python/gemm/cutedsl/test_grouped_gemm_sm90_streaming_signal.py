@@ -190,6 +190,24 @@ def test_streaming_options_reject_invalid():
 
 @pytest.mark.L0
 @pytest.mark.parametrize("kind", sig.KINDS, ids=lambda kind: sig.KIND_IDS[kind])
+def test_ops_streaming_capacity_covers_allocated_rows(kind):
+    """streaming_signal_capacity counts A's allocated rows, ceil(rows / 256) entries, not the routed ones: a smaller one
+    raises ValueError naming the parameter before anything is built or launched, and the exact and an oversized
+    capacity give the stock dynamic scheduler's bytes."""
+    tokens = sig.ROUTINGS["uneven"]
+    problem = make_problem(kind, tokens, rows=7 * sig.ROWS_ALIGNMENT)  # 5 M tiles routed, 7 allocated
+    assert capacity_of(problem) == 7
+    for capacity in (5, 6):
+        with pytest.raises(ValueError, match=f"streaming_signal_capacity={capacity} does not cover a_tensor's 1792 allocated rows"):
+            Gemm(kind, len(tokens), streaming_signal_capacity=capacity)(problem)
+    want = Gemm(kind, len(tokens))(problem)
+    for capacity in (7, 9):
+        gemm = Gemm(kind, len(tokens), streaming_signal_capacity=capacity)
+        assert_same_bytes(gemm(problem), want, f"{kind} capacity {capacity} vs stock", gemm)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("kind", sig.KINDS, ids=lambda kind: sig.KIND_IDS[kind])
 def test_ops_streaming_options_reject_invalid(kind):
     """Through the cudnn.ops functions: an option the SM90 kernels do not implement, a missing, stray or short caller
     workspace, and the kernels' own option checks raise ValueError naming the parameter."""
