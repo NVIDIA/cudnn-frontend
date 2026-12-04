@@ -260,6 +260,7 @@ class SdpaDenseBinder {
             const int64_t partial_bytes = (fp32_partial_ || bi_split_) ? 4 : 2;
             combine_fn_                 = combine.attr("fn");
             combine_owner_              = combine.attr("owner");
+            combine_gate_               = py::hasattr(combine, "gate") && !combine.attr("gate").is_none();
             has_lse_                    = py::cast<bool>(combine.attr("has_stats"));
             lse_offset_                 = py::cast<int64_t>(combine.attr("lse_offset"));
             auto partial_o = combine.attr("o"), partial_lse = combine.attr("lse");
@@ -446,10 +447,13 @@ class SdpaDenseBinder {
             o  = geometry(facts[O], O);
             b  = q.extent0;
             sq = q.extent1;
-            if (split_ > 1 && (b != b_ || sq != sq_))
-                invalid("a split launch runs the declared batch and query extents");
+            if (split_ > 1 && (b > b_ || sq != sq_))
+                invalid("a split launch runs the declared query extent and at most the declared batch");
+            // Quantized scalars and a combine gate are bound at the declared shape.
+            if (split_ > 1 && b != b_ && (quantized_ || combine_gate_))
+                invalid("this split plan (quantized or gate-in-combine) runs exactly the declared batch");
             if (o.extent0 != b || o.extent1 != sq)
-                invalid(split_ > 1 ? "split output must match the declared batch and query extents"
+                invalid(split_ > 1 ? "split output must match q's batch and the declared query extent"
                                    : "o must match q batch and sequence extents");
             put(frame, QStrides, q.bound);
             put(frame, OStrides, o.bound);
@@ -584,7 +588,7 @@ class SdpaDenseBinder {
             cf.append(partial_lse);
             cf.append(facts[O].pointer);
             cf.append(frame[index_[LSEPtr]]);
-            cf.append(py::make_tuple(b_, qh_, sq_, d_v_));
+            cf.append(py::make_tuple(b, qh_, sq_, d_v_));
             cf.append(split_);
             cf.append(py::make_tuple(os[0], os[1], os[2], 1));
             cf.append(frame[index_[LSEStrides]]);
@@ -1030,7 +1034,7 @@ class SdpaDenseBinder {
     bool ragged_, has_total_q_ = false, ragged_lse_head_major_ = false;
     int64_t ragged_q_lens_ = 0;
     bool paged_, hnd_, v_hnd_, has_lse_, has_sink_, seq_kv_, seq_q_, shape_fixed_, lpt_fixed_, tail_native_, causal_,
-        bottom_right_, fp32_partial_, dense_flex_, bi_split_ = false;
+        bottom_right_, fp32_partial_, dense_flex_, bi_split_ = false, combine_gate_ = false;
     bool combine_q_lens_ = false;
     bool fused_split_    = false;
 };
