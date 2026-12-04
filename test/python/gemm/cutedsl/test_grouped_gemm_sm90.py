@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from cudnn.tensor_adapter import has_wgmma
+from test_utils import operand_and_current_gpus
 
 pytestmark = pytest.mark.L0
 
@@ -423,16 +424,20 @@ def test_forward_runs_on_the_operand_gpu(operand_gpu_not_current, operand, curre
     assert gpus.events == gpus.expected_events()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+# The module's autouse check reads the current GPU; this test picks its two GPUs by capability itself.
+@pytest.mark.parametrize("require_sm90", [pytest.param(None, id="sm90-operands")])
 def test_forward_on_another_gpu():
-    """Operands on GPU 1 while GPU 0 is current give the bytes of the same call with GPU 1 current."""
-    with torch.cuda.device(1):
+    """Operands on an SM90 GPU while another GPU (any architecture) is current give the bytes of the same call with the
+    SM90 GPU current, and the other GPU stays current. Skips unless both exist (see test_utils.operand_and_current_gpus).
+    """
+    operand, current = operand_and_current_gpus(lambda capability: has_wgmma(capability[0]), "SM90")
+    with torch.cuda.device(operand):
         problem = make_problem((256, 512), n=256, k=128)
         expected = run(problem)
-    torch.cuda.set_device(0)
-    actual = run(problem)
-    assert torch.cuda.current_device() == 0
-    torch.cuda.synchronize(1)
+    with torch.cuda.device(current):
+        actual = run(problem)
+        assert torch.cuda.current_device() == current
+    torch.cuda.synchronize(operand)
     for name in ("c_tensor", "d_tensor"):
         assert actual[name].device == problem["a"].device
         assert torch.equal(actual[name].view(torch.int16), expected[name].view(torch.int16)), name

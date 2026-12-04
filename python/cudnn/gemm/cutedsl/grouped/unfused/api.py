@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Public API for the unfused BF16 grouped GEMM: ``cudnn.ops.grouped_gemm_forward`` (SM90 and SM100+) and the SM100+
-class / wrapper ``GroupedGemmSm100`` / ``grouped_gemm_wrapper_sm100``."""
+"""Public API for the unfused BF16 grouped GEMM: ``cudnn.ops.grouped_gemm_forward`` (SM90 and SM100-class) and the
+SM100-class (tcgen05) class / wrapper ``GroupedGemmSm100`` / ``grouped_gemm_wrapper_sm100``."""
 
 from __future__ import annotations
 
@@ -592,7 +592,7 @@ def grouped_gemm_wrapper_sm100(
     use_dynamic_sched: bool = False,
     current_stream: Optional[cuda.CUstream] = None,
 ) -> TupleDict:
-    """BF16 grouped GEMM on SM100+ (tcgen05); see docs/operations/gemm_fusions/grouped_gemm.md."""
+    """BF16 grouped GEMM on SM100-class GPUs (tcgen05); see docs/operations/gemm_fusions/grouped_gemm.md."""
     return _grouped_gemm_wrapper(GroupedGemmSm100, **locals())
 
 
@@ -621,7 +621,14 @@ def grouped_gemm_forward(
     use_dynamic_sched: Optional[bool] = None,
     current_stream: Optional[cuda.CUstream] = None,
 ) -> TupleDict:
-    """BF16 MoE grouped GEMM: per expert ``C = alpha * A @ B`` and ``D = prob * C``, on SM90 or SM100+.
+    """BF16 MoE grouped GEMM on SM90 or SM100-class (tcgen05) GPUs.
+
+    For expert ``g``, with ``A_g`` its rows of ``a_tensor``, ``B_g`` its ``(N, K)`` weight, ``prob`` the per-row
+    ``prob_tensor`` and ``G = alpha[g] * A_g @ B_g.T``, the epilogue computes in FP32 and rounds each output once:
+
+    - without ``bias_tensor``: ``C = G`` and ``D = prob * G``;
+    - with ``bias_tensor`` (SM100-class only): ``C = G + prob * bias[:, g]`` and ``D = C``. ``prob`` scales only the
+      bias term, and ``D`` is not multiplied by ``prob`` again.
 
     The arguments and outputs are those of ``grouped_gemm_wrapper_sm100`` (see
     docs/operations/gemm_fusions/grouped_gemm.md), and the call runs on the GPU that holds ``a_tensor``:
@@ -636,7 +643,7 @@ def grouped_gemm_forward(
         a_tensor: CUDA torch tensor, ``(M, K)`` BF16 activations with 256-row padded expert segments.
         padded_offsets: int32 or int64 ``(experts,)`` cumulative padded row ends.
         use_dynamic_sched: ``True`` for the dynamic (atomic-counter) scheduler, ``False`` for the static one, ``None``
-            for the architecture's default (static on SM100+, dynamic on SM90).
+            for the architecture's default (static on SM100-class GPUs, dynamic on SM90).
 
     Returns:
         TupleDict with ``d_tensor`` and ``c_tensor`` (``None`` unless ``generate_c``).
