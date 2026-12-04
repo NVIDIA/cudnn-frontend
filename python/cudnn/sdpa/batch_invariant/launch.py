@@ -177,6 +177,10 @@ class Capacities:
             self.fixup_grid_y = max(1, min(self.fixup_cap, max(1, FIXUP_BLOCKS_PER_SM * sm // row_blocks)))
         # the split partials, bounded by PARTIALS_BYTES_MAX
         self.row_budget = max(1, min(split_rows, PARTIALS_BYTES_MAX // (4 * ws_row(shape.D))))
+        # whether a batch's split plan can overflow a capacity (the unit table or the partials held below the largest split
+        # plan): only then does the planner total the split plan before it writes the tables (every group fits group_cap,
+        # and the fixup groups of a plan within unit_cap fit fixup_cap: a split tile has two units or more)
+        self.capped = split_units > self.unit_cap or split_rows > self.row_budget
         # O_m off TMEM (the row body at D = 256): a per-CTA scratch; the swap-AB body keeps O_m in TMEM
         self.scratch_floats = self.grid * om_scratch_blocks(shape.D) * 128 * shape.D if om_scratch_blocks(shape.D) and not swaps else 1
         self.null_ctas = max(1, min(shape.batch, NULL_ROW_CTAS_MAX))
@@ -564,6 +568,7 @@ def compiled_planner(
     smem_scratch: bool,
     threads: int,
     swaps: bool,
+    capped: bool,
     device: int,
 ):
     """The planner kernel (``device_plan.DevicePlan``) for CUDA ordinal ``device``."""
@@ -577,8 +582,9 @@ def compiled_planner(
         + ("_smem" if smem_scratch else "_gmem")
         + f"_t{threads}"
         + ("_swaps" if swaps else "")
+        + ("_capped" if capped else "")
     )
-    planner = DevicePlan(D, g, causal, kv_kind, has_seq_q, has_seq_kv, sinks, off64, smem_scratch, threads, swaps)
+    planner = DevicePlan(D, g, causal, kv_kind, has_seq_q, has_seq_kv, sinks, off64, smem_scratch, threads, swaps, capped)
 
     def compile_fn():
         i32, i64 = Int32(0), Int64(0)
@@ -695,8 +701,9 @@ class FixedGraphLaunch:
             shape.sinks,
             tuple(off64),
             shape.batch <= SMEM_REQUESTS,
-            THREADS_SMALL if self.caps.group_cap <= THREADS_SMALL else THREADS,  # every Q tile in one batch
+            THREADS_SMALL if self.caps.group_cap // shape.Hkv <= THREADS_SMALL else THREADS,  # every Q tile row in one batch
             self.caps.body != BODY_ROW,
+            self.caps.capped,
             device,
         )
 
