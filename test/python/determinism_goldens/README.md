@@ -69,7 +69,21 @@ every (request, token) row was compared with the THD full prefill.
 From `test/python`, the following passed all 22 cases (12 L0, 10 L1) on H200; the 15 cases before the FP16 extension also passed on H100.
 
 ```bash
-pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi_sm90.py
+pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
+```
+
+### SM100 / SM103 batch-invariant SDPA forward
+
+Engine 20572 (`sdpa_fwd_sm100_bi`) passed the same suite on a cc 10.0 part (183 GB, PyTorch 2.14.1+cu130, cuDNN
+9.24.0, CuTe DSL 4.8.0): the phase matrix above with the dense padded prefill as the reference layout (THD-Q, dense-Q
+paged and chunked layouts compared with it), every offered plan including the split placement, permuted / isolated /
+duplicated batches, CUDA Graph replay, SM counts 1, 8 and 1000 in the planner, the note-timing and no-fallback checks,
+FP16 and BF16 at D128, BF16 at D64 and with sinks and a 200-key left window. A byte hash of O and Stats over 16
+configurations (FP16 / BF16, D64 / D128, with and without a sink, dense prefill and paged decode) matched between a
+B200 (cc 10.0) and a B300 (cc 10.3).
+
+```bash
+pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
 
 ### SM90 paged MLA decode forward
@@ -206,6 +220,51 @@ Run the comparison from `test/python` with the checkout installed.
 ```sh
 python -m pytest -n0 -q gemm/batch_invariant/test_quantized_matmul.py::test_quantized_cluster_split_matches_workspace
 ```
+
+### Batch-invariant MXFP8 × MXFP4 weight alignment (2026-12-03)
+
+On SM100 (P2021), PyTorch 2.15.0+cu132, cuDNN 9.26.0 and CuTe DSL 4.8.1
+(CUDA 13.4 compiler), the focused alignment selection below reported **9 passed,
+60 deselected**. At M=8/300, N=128, K=512, weight views at byte offsets 32/64/96
+preserved the aligned call's output bytes and passed an independent FP64 reference.
+Launch recorders verified rejection before launch for tensor views and raw pointers,
+with unchanged output storage. Simulated SM100/SM103 require 32-byte alignment;
+simulated SM107 retains 16-byte alignment. Before the fix, the recorder regression
+reported **4 failed, 2 passed** because SM100/SM103 did not reject a 16-byte offset.
+
+```sh
+python -m pytest -n0 -q gemm/batch_invariant/test_quantized_dispatch.py gemm/batch_invariant/test_quantized_matmul.py -k 'mixed_weight or swizzled_scale'
+python -m pytest -n0 -q gemm/batch_invariant/test_dispatch.py gemm/batch_invariant/test_quantized_dispatch.py
+```
+
+The second selection reported **16 passed** on SM100. SM103 hardware was not run.
+The SM107 run on `fractal-ts2-134-hosted` failed during pytest initialization:
+`cudaGetDeviceCount` reported that GPU fabric was not ready; SM107 numerical
+coverage remains unverified. These checks cover forward binding and output bytes;
+they do not add backward or batch-invariance qualification or alter goldens.
+
+### Block-scaled dGLU deterministic dprob on SM107 (2026-12-02)
+
+`grouped_gemm_dglu_wrapper_sm100(..., deterministic=True)` now runs the Rubin block-scaled kernel
+(`BlockScaledMoEGroupedGemmDgluKernel`) with one FP32 dprob slot per (token, N-tile), summed in a fixed order on the
+launch stream, as the SM100 kernel does. The existing tests in `gemm/cutedsl/test_grouped_gemm_dglu.py` now run on
+SM107 instead of expecting a rejection: MXFP8 dSwiGLU, dense and discrete weights (K- and N-major B), static and
+dynamic scheduler. The dense cases check dprob over eight launches as raw bytes, dprob against the atomic path within
+1e-4 (1e-3 at N=2048), D_row bytes against the atomic path, and the independent reference; the discrete cases compare
+two launches as raw bytes and check the reference. The L1 case (N=2048, 8 experts of 1024
+tokens) is where the atomic dprob changes from launch to launch. `test_dglu_canonical_deterministic_dprob` in
+`gemm/cutedsl/test_grouped_gemm_backward_canonical.py` also runs on SM107 now. dbias with the flag is still rejected.
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_dglu.py -m "L0 or L1" -k deterministic -q -rs
+python -m pytest gemm/cutedsl/test_grouped_gemm_backward_canonical.py -m L0 -q -rs
+```
+
+Measured on VR (SM107), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `a1c0e9117` plus this change: **9 passed,
+0 skipped** (`-k deterministic`, L0 and L1) and **13 passed** (canonical backward). Controls on the at-scale L1 case:
+with every N-tile adding into slot 0, both scheduler cases fail the byte replay; without the in-tile partial parking,
+the dynamic-scheduler case fails it. The default path compiles to the same PTX and SASS as `a1c0e9117`.
+GB300 (SM103): the same 9 deterministic cases and the canonical backward file pass (the SM100 kernel is unchanged). Batch invariance (expert reorder, duplicate, neighbor change) is unverified on both GPUs.
 
 ### MXFP8 dGLU without its column outputs (2026-12-01)
 
@@ -1222,6 +1281,31 @@ configurations, not general batch invariance across the engine's domain.
 Other GPU targets, the two SASS checks and the existing L1 time-slicing
 stress were not qualified by these runs. The existing L0 delayed-empty
 observer detector passed without changing its assertions.
+
+### Fixed SM107 D512 backward implementation: THD (2026-12-03)
+
+Engine 20608 now serves THD (packed and at independent per-port ragged
+offsets). `test_sdpa_bwd_sm107_d512_determinism.py` adds
+`test_thd_origins_replay_and_batch_invariance` and `test_thd_origins_golden`
+(the persisted comparison, separate so a runtime without a record skips only
+it), each in two cases: BF16 with token-major Stats and FP16 with head-major Stats,
+D512 GQA (4/2 heads), bottom-right causal, sequences 257/383, 93/129 and
+128/267 (q/kv). Every batch slot sits at its own physical origin with NaN
+gaps in the inputs and a sentinel in the gradient gaps. Each run checks all
+three gradients per sequence against the fp64 reference, untouched gaps and
+unmodified inputs, on fresh poisoned outputs and workspace. The target
+sequence is compared alone (two empty slots), in a batch of three,
+reordered, duplicated, and after scaling only its neighbours' upstream
+gradients; it is replayed eight times.
+
+On a cc 10.7 board (container with cuDNN 9.30, CuTe DSL
+4.8.0a0, CUDA 13.5, Torch 2.15.0a0) both cases and the four existing dense
+cases passed with `CUDNN_DETERMINISM_RECORD` set, then again in a separate
+process with `CUDNN_DETERMINISM_GOLDENS` pointing at the records (6 passed).
+The two new files are under runtime key `0529398308b28801`; no existing
+golden was replaced. As before, this establishes repeatability and batch
+isolation for the tested configurations, not general batch invariance, and
+the graph still declines deterministic mode.
 
 ### Explicit SM100 D512 half backward owners (2026-11-15)
 
@@ -11291,6 +11375,24 @@ CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
 python -m pytest sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py -m "L0 or L1"
 ```
 
+## SM100/SM103 half D128 single-Q whole-group PackGQA (2026-12-02)
+
+Suites: `sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py::test_whole_group_replay_batch` (G10 S_q 4,
+G6 S_q 13 split 4, G3 S_q 8; one KV head, no window) and `::test_window_one_wave_boundary_replay_batch` (G10 S_q 4,
+G6 S_q 2 split 4; window 73), both also collected through `test_sdpa_fwd_dsl_sm100.py::TestDecodeLiveColumns`. The
+single-Q decode tile packs a group that does not divide its 128 rows whole, except a windowed launch below one wave of
+(batch, KV head) units, which compiles the divisor form. The cases check repeat replay, batch reordering, duplication
+and a 513-sequence batch by raw bytes, plus retained capture with changed V and restored inputs, against an FP64
+reference. In the boundary cases the small batches run the divisor form and the 513-sequence batch the whole group;
+each sequence's bytes match across the two. No goldens are recorded for these cases.
+
+Environment: an SM100 part (cc 10.0, 68 SMs), cuDNN 9.29, CUDA 13.2, CuTeDSL 4.8.0. Result: **11 passed, 4 skipped**
+(the four skips are the existing live-column golden lookups, which have no goldens for this part). Not run on cc 10.3.
+
+```bash
+pytest sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py -m L0 -q
+```
+
 ## SM100/SM103 per-tensor FP8 whole-group PackGQA (2026-12-01)
 
 Suites: `sdpa/frost/test_sdpa_fwd_fp8_sm100.py::TestNativeFp8WholeGroupPack::test_whole_group_replay_batch`
@@ -11453,3 +11555,28 @@ Sanitizers use `CUDNN_TEST_NO_ISOLATION=1`, `--report-api-errors no`,
 `--target-processes all`, `--error-exitcode 99`, and pytest `-m L0 -k
 'interleave128_boundaries or default_and_advertised_geometry' -s` on the
 ordinary GLU, H+amax layout and H+quant gate-order suites.
+
+## SM107 D256 half backward over bound THD ragged offsets — 2026-12-02 (PT)
+
+`sdpa_bwd_sm107_d256_f16_4x1` (20632) now reads every port's bound ragged offsets, so padded THD layouts
+(`cu_seqlens_padded`) are served instead of declined. `test_sdpa_bwd_thd_sm107.py` adds, for this engine:
+
+- `test_graph_independent_origins`: each port at its own physical origin with NaN / 1e4 gaps, checked against the FP64
+  reference with every gap byte unchanged (MHA/GQA; unmasked, top-left, bottom-right, window);
+- `test_origins_rebind_and_replay`: new origins on a prepared plan, standalone and through a CUDA Graph replay;
+- `test_graph_origins_change_addresses_only`: the same sequences at shifted origins give byte-identical dQ/dK/dV per
+  sequence, and a neighbor's changed dO leaves the other sequences' bytes unchanged while the changed sequence's differ.
+
+On cc 10.7 (torch 2.15.0a0, CUDA 13.5, cuDNN 9.30.0, CuTe DSL 4.8.0a0) the origin cases failed on the parent revision (gap
+bytes overwritten, or the standalone row declined) and passed with this change. The dense
+`test_sdpa_bwd_d256_implementation_determinism.py` cases were recorded into fresh directories from the parent revision and
+from this change on that runtime: the 20 records (20610, 20629, 20632, 20633) are byte-identical, so the dense lowering is
+unchanged. This runtime has no committed baseline, and no golden was added or replaced. Deterministic mode still declines
+THD graphs on this row. General batch invariance is not claimed.
+
+From `test/python`:
+
+```bash
+python -m pytest sdpa/frost/test_sdpa_bwd_thd_sm107.py -m L0 \
+  -k "independent_origins or rebind_and_replay or change_addresses_only"
+```

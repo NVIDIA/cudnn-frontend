@@ -243,8 +243,11 @@ import sys
 
 import cutlass.cute as cute
 import torch
+from cutlass.cute.runtime import from_dlpack, make_fake_stream
 
 import cudnn
+from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
 from gemm.cutedsl import _streaming_signal as ss
 from gemm.cutedsl.test_grouped_gemm_bf16_utils import make_grouped_gemm_bf16_problem
 from gemm.cutedsl.test_grouped_gemm_dglu_bf16_utils import make_grouped_gemm_dglu_bf16_problem
@@ -323,6 +326,36 @@ elif operation == "wgrad":
         mma_tiler_mn=(128, 128),
         cluster_shape_mn=(1, 1),
     )
+elif operation in ("wgrad_wide_counter", "wgrad_wide_counter_pdl", "wgrad_ready_signal"):
+    p = make_grouped_gemm_wgrad_bf16_problem(m=256, n=512)
+    if operation == "wgrad_ready_signal":
+        # The stock kernel waiting on a producer's readiness signal, at the CLC preset.
+        kernel = MoEGroupedGemmWgradBF16Kernel(
+            use_2cta_instrs=True, mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 1), expert_cnt=p["experts"], streaming_signal_rows=256
+        )
+        extra = (None, torch.full((sum(p["group_k_list"]) // 256,), -1, dtype=torch.int32, device="cuda"))
+    else:
+        # The wide kernel claiming from a caller's scheduler_counter, as launches that split one wgrad do.
+        kernel = MoEGroupedGemmWgradWideBF16Kernel(expert_cnt=p["experts"], atomic_counter_claim=True, use_pdl=operation.endswith("_pdl"))
+        extra = (torch.zeros(1, dtype=torch.int32, device="cuda"),)
+    workspace = torch.zeros(max(kernel.get_workspace_bytes(), 128), dtype=torch.uint8, device="cuda")
+
+    def operand(tensor, align):
+        return None if tensor is None else from_dlpack(tensor, assumed_align=align, enable_tvm_ffi=True)
+
+    cute.compile(
+        kernel,
+        operand(p["a"], 16),
+        operand(p["b"], 16),
+        operand(p["output"], 16),
+        operand(p["offsets"], 4),
+        operand(workspace, 128),
+        1,
+        make_fake_stream(use_tvm_ffi_env_stream=False),
+        None,
+        *(operand(tensor, 4) for tensor in extra),
+        options="--enable-tvm-ffi",
+    )
 else:
     glu = operation == "glu_signal"
     p = ss.make_problem([700, 0, 256, 1], 1024 if glu else 512, 512)
@@ -340,13 +373,20 @@ ROLE_BARRIERS = {
     # The streaming signal scheduler's batch opener adds barrier 9 on the scheduler warp.
     "gemm_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     "glu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
+    "wgrad_wide_counter": {1: 256, 2: 288},
+    "wgrad_wide_counter_pdl": {1: 256, 2: 288},
+    # The readiness wait adds no named barrier.
+    "wgrad_ready_signal": {1: 128, 2: 160},
 }
 
 
 @pytest.mark.parametrize(
     "operation, glu_layout",
     [("glu", "interleaved_32"), ("glu", "gate_then_up"), ("dglu", "interleaved_32"), ("dglu", "gate_then_up")]
-    + [(operation, "interleaved_32") for operation in ("gemm", "wgrad", "gemm_signal", "glu_signal")],
+    + [
+        (operation, "interleaved_32")
+        for operation in ("gemm", "wgrad", "gemm_signal", "glu_signal", "wgrad_wide_counter", "wgrad_wide_counter_pdl", "wgrad_ready_signal")
+    ],
 )
 def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path):
     """A named barrier reached from a warp-role branch is the unaligned ``barrier.sync``; the aligned ``bar.sync``

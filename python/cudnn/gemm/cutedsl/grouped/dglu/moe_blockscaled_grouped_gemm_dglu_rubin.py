@@ -143,6 +143,8 @@ class BlockScaledMoEGroupedGemmDgluKernel:
           of expert[i] in the padded A tensor.
         - Expert i processes A[padded_offsets[i-1]:padded_offsets[i], :] (with padded_offsets[-1]=0)
 
+    :param deterministic: Write ``dprob`` into one slot per N-tile, ``(valid_m, n_slots, 1)``, for
+        the caller to reduce in a fixed order; see docs/operations/gemm_fusions/grouped_gemm_dglu.md.
     """
 
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
@@ -243,6 +245,7 @@ class BlockScaledMoEGroupedGemmDgluKernel:
         act_func: str = "dswiglu",
         sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
         use_single_group_runtime_offsets: bool = False,
+        deterministic: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM dGLU kernel.
 
@@ -313,6 +316,7 @@ class BlockScaledMoEGroupedGemmDgluKernel:
         self.sf_dtype_override: Optional[Type[cutlass.Numeric]] = cutlass.FloatNV8E5M3FNU if sf_fp8_dtype_override == "e5m3" else None
         self.expert_cnt = expert_cnt
         self.use_single_group_runtime_offsets = use_single_group_runtime_offsets
+        self.deterministic = deterministic
         self.acc_dtype: Type[cutlass.Numeric] = acc_dtype
         self.use_2cta_instrs = use_2cta_instrs
         self.cluster_shape_mn = cluster_shape_mn
@@ -596,6 +600,9 @@ class BlockScaledMoEGroupedGemmDgluKernel:
 
         # Overlap and double buffer accumulator when num_acc_stage == 1. (Reserved for N=192 / NVFP4)
         self.overlapping_accum = self.num_acc_stage == 1 and self.mma_tiler[1] == 256 and not self.enable_breuse
+        # overlapping_accum reverses the subtile loop on alternate tiles, so only then does a
+        # running dprob sum see a varying order.
+        self.dprob_slot_parking = self.deterministic and self.overlapping_accum
 
         # Use ptx fp8 fp32 convert
         self.use_fp8_ptx_cvt = True
@@ -3137,6 +3144,12 @@ class BlockScaledMoEGroupedGemmDgluKernel:
                     use_2cta_instrs,
                 )
                 subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
+                # Deterministic dprob: park each subtile's partial in its own slot and sum in
+                # canonical order after the loop (see dprob_slot_parking).
+                if cutlass.const_expr(self.dprob_slot_parking and self.generate_dprob):
+                    dProbParts = cute.make_rmem_tensor(cute.make_layout((subtile_cnt,)), cutlass.Float32)
+                    for part_idx in cutlass.range_constexpr(subtile_cnt):
+                        dProbParts[part_idx] = cutlass.Float32(0.0)
                 for subtile_idx in cutlass.range(0, subtile_cnt, 1, unroll=1):
                     real_subtile_idx = subtile_idx
                     if cutlass.const_expr(self.overlapping_accum):
@@ -3241,6 +3254,8 @@ class BlockScaledMoEGroupedGemmDgluKernel:
                                 dProbVal_bk += subtile_dprob
                             else:
                                 dProbVal_br += subtile_dprob
+                        elif cutlass.const_expr(self.dprob_slot_parking):
+                            dProbParts[real_subtile_idx] = subtile_dprob
                         else:
                             dProbVal += subtile_dprob
 
@@ -3500,18 +3515,27 @@ class BlockScaledMoEGroupedGemmDgluKernel:
 
                 if cutlass.const_expr(self.generate_dprob):
                     real_dprob, _ = epi_ext.get_gmem_tensor("dprob", dprob, padded_offsets, epi_work_tile_info)
+                    if cutlass.const_expr(self.dprob_slot_parking):
+                        dProbVal = cutlass.Float32(0.0)
+                        for part_idx in cutlass.range_constexpr(subtile_cnt):
+                            dProbVal = dProbVal + dProbParts[part_idx]
+                    if cutlass.const_expr(self.deterministic):
+                        # One writer per (token, tile_n) slot; the atomic is uncontended, kept for one store path.
+                        dprob_slot_n = epi_work_tile_info.tile_n_idx
+                    else:
+                        dprob_slot_n = None
                     if cutlass.const_expr(self.enable_breuse):
                         _ = atomic_add_float32(
-                            ptr=real_dprob[(mPosition_bk, None, None)].iterator.llvm_ptr,
+                            ptr=real_dprob[(mPosition_bk, dprob_slot_n, None)].iterator.llvm_ptr,
                             value=dProbVal_bk,
                         )
                         _ = atomic_add_float32(
-                            ptr=real_dprob[(mPosition_br, None, None)].iterator.llvm_ptr,
+                            ptr=real_dprob[(mPosition_br, dprob_slot_n, None)].iterator.llvm_ptr,
                             value=dProbVal_br,
                         )
                     else:
                         _ = atomic_add_float32(
-                            ptr=real_dprob[(mPosition, None, None)].iterator.llvm_ptr,
+                            ptr=real_dprob[(mPosition, dprob_slot_n, None)].iterator.llvm_ptr,
                             value=dProbVal,
                         )
 
