@@ -2,14 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Declaration-only workspace and pointer contracts for packed d128 backward."""
 
+from cudnn.frost.tile_dsl.constants import THD_WORK_META_WORDS
+
 from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK, validate_accumulation_scale, validate_signed_scale
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 IMPLEMENTATION = "accumulation_thd"
 ORIGIN_PORTS = ("q", "k", "v", "o", "do", "dq", "dk", "dv", "stats")
 RAGGED_ROLES = tuple("ragged_" + port for port in ORIGIN_PORTS)
-Q_PORTS = frozenset({"q", "o", "do", "dq", "stats"})
-KV_PORTS = frozenset({"k", "v", "dk", "dv"})
+# The MXFP8 backward binds four more ragged payloads (the transposed quantizations and the bf16 dO): they extend the table as rows
+# 9-12 on that row only, so the nine rows and every nine-row artifact keep their layout.
+MXFP8_EXTRA_ORIGIN_PORTS = ("q_T", "k_T", "do_T", "do_f16")
+ORIGIN_PORTS_MXFP8 = ORIGIN_PORTS + MXFP8_EXTRA_ORIGIN_PORTS
+RAGGED_ROLES_MXFP8 = tuple("ragged_" + port for port in ORIGIN_PORTS_MXFP8)
+Q_PORTS = frozenset({"q", "o", "do", "dq", "stats", "q_T", "do_T", "do_f16"})
+KV_PORTS = frozenset({"k", "v", "dk", "dv", "k_T"})
 MAPS_PER_SEQUENCE = 7
 
 
@@ -22,7 +29,7 @@ def workspace_offsets(batch, heads, t_q):
     rounded = (t_q + 127) // 128 * 128
     delta = 4 * rounded * heads * 128
     meta = delta + 4 * rounded * heads
-    origins = meta + _align(4 * (4 * batch + 4))
+    origins = meta + _align(4 * THD_WORK_META_WORDS(batch))
     maps = origins + _align(8 * len(ORIGIN_PORTS) * batch)
     total = maps + MAPS_PER_SEQUENCE * batch * 128
     return rounded, delta, meta, origins, maps, total
@@ -38,7 +45,7 @@ def workspace_layout(batch, heads, t_q):
     regions = (
         (0, (1, rounded, heads, 128), (rounded * heads * 128, heads * 128, 128, 1)),
         (delta, (1, heads, rounded), (heads * rounded, rounded, 1)),
-        (meta, (4 * batch + 4,), (1,)),
+        (meta, (THD_WORK_META_WORDS(batch),), (1,)),
         (origins, (len(ORIGIN_PORTS), batch), (batch, 1)),
         (maps, (MAPS_PER_SEQUENCE * batch * 16,), (1,)),
     )
@@ -55,12 +62,13 @@ def validate_stats_span(heads, row_capacity):
         raise ValueError("packed FP32 Stats span exceeds the signed pointer range")
 
 
-def validate_launch(pointers, spans, workspace, workspace_bytes, scale, *, signed_scale=False):
-    """Validate the scale and all pointer relationships before setup can write any scratch. ``signed_scale``: the body serves
-    any finite attn_scale, zero and negative included."""
+def validate_launch(pointers, spans, workspace, workspace_bytes, scale, n_offsets=len(ORIGIN_PORTS), *, signed_scale=False):
+    """Validate the scale and all pointer relationships before setup can write any scratch.  ``n_offsets`` (appended) is the
+    origin table's length: nine, or the MXFP8 row's thirteen.  ``signed_scale``: the body serves any finite attn_scale, zero and
+    negative included."""
     (validate_signed_scale if signed_scale else validate_accumulation_scale)(scale)
-    if len(pointers) != 20 or len(spans) != 20:
-        raise ValueError("d128 THD requires nine tensors, two lengths and nine optional offset slots")
+    if len(pointers) != 11 + n_offsets or len(spans) != 11 + n_offsets:
+        raise ValueError(f"d128 THD requires nine tensors, two lengths and {n_offsets} optional offset slots")
     if workspace <= 0 or workspace % 16 or workspace + workspace_bytes > 2**63 - 1:
         raise ValueError("d128 THD requires aligned caller workspace within the signed pointer range")
     extents = []

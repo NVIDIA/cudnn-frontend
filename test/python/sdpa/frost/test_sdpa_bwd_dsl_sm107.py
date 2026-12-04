@@ -439,7 +439,7 @@ def test_reject_sink(monkeypatch):
 
 def test_thd_reads_ragged_offsets(monkeypatch):
     """The row reads every port's bound ragged offsets, so a THD graph is offered whether its layout is packed or padded
-    (the padded numerics are ``test_sdpa_bwd_thd_sm107.py``'s independent-origin cases)."""
+    (the padded numerics are ``test_sdpa_bwd_thd_origins_sm107.py``)."""
     reason = _decline_reason(monkeypatch, thd=True)
     assert reason is None or "ragged offsets" not in reason, reason
 
