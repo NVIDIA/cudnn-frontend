@@ -253,11 +253,10 @@ def _packed_operands(layout, b, s, h, d):
     return bound, views
 
 
-def _check_packed_layout(layout, engine, sms, runtime_sms, d, runtime):
+def _check_packed_layout(layout, engine, sms, runtime_sms, d, runtime, b=2, s=256, h=4):
     if _SM not in sms or (runtime and _SM not in runtime_sms):
         pytest.skip(f"{engine}: serves sm_{sms}, a runtime scale on sm_{runtime_sms}; have sm_{_SM}")
     torch.manual_seed(0)
-    b, s, h = 2, 256, 4
     (q, k, v, o), views = _packed_operands(layout, b, s, h, d)
     g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     tq, tk, tv = (g.tensor(name=n, dim=list(t.shape), stride=list(t.stride()), data_type=cudnn.data_type.BFLOAT16) for n, t in zip("qkv", views))
@@ -302,3 +301,14 @@ def test_packed_qkv_views_bind_as_declared(layout, row, runtime):
 def test_packed_qkv_views_bind_as_declared_other_layouts(layout, row, runtime):
     """The other packed layouts of :func:`test_packed_qkv_views_bind_as_declared`."""
     _check_packed_layout(layout, *row, runtime)
+
+
+@requires_dsl
+@pytest.mark.L0
+@pytest.mark.parametrize("runtime", [False, True], ids=["static", "runtime"])
+@pytest.mark.parametrize("row", PACKED_ROWS, ids=_PACKED_IDS)
+@pytest.mark.parametrize("layout", ["bshd_bs2hd", "bs3hd", "sb3hd"])
+def test_packed_qkv_views_bind_as_declared_when_heads_equal_sequence_length(layout, row, runtime):
+    """With H == S a (B, S, H, D) slice has the shape of its (B, H, S, D) declaration; the declaration still names the
+    axes."""
+    _check_packed_layout(layout, *row, runtime, b=1, s=256, h=256)

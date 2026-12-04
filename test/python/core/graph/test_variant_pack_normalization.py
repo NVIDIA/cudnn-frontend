@@ -288,6 +288,41 @@ def test_a_strided_view_of_the_declared_elements_in_another_axis_order_is_re_des
 
 
 @pytest.mark.L0
+def test_an_equal_shaped_storage_view_of_a_non_dense_declaration_is_read_as_declared():
+    """With S == H, TransformerEngine's (B, S, H, D) storage slice has the shape of its (B, H, S, D) declaration. When the
+    declaration spells non-dense strides and the buffer addresses exactly its elements, the declaration names the axes
+    (as on the backend); under a dense declaration an equal-shaped transposed view keeps its own strides."""
+    storage = torch.randn(1, K, M, dtype=torch.bfloat16, device="cuda")  # square: the bound shape equals the declared one
+    declared = storage.transpose(1, 2)  # (1, M, K), strides (MK, 1, M)
+    b = torch.randn(1, K, N, dtype=torch.bfloat16, device="cuda")
+    c = torch.empty(1, M, N, dtype=torch.bfloat16, device="cuda")
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, compute_data_type=cudnn.data_type.FLOAT)
+    A, B = g.tensor_like(declared), g.tensor_like(b)
+    C = g.matmul(A=A, B=B)
+    C.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    g.build_plans()
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    pack = g._normalize(g._uid_to_data({A: storage, B: b, C: c}), ws)
+    i = pack.index_of(A)
+    assert list(pack.native.shape(i)) == [1, M, K] and list(pack.native.stride(i)) == [M * K, 1, M]
+    assert i in pack.graph_described
+    c.zero_()
+    g.execute({A: storage, B: b, C: c}, ws)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(c.float(), declared.float() @ b.float(), atol=0.5, rtol=2e-2)
+
+    g, vp, (_, b, c) = _matmul_graph()  # dense declaration: the caller's strides carry the axes
+    A, B, C = vp.keys()
+    transposed = torch.randn(1, K, M, dtype=torch.bfloat16, device="cuda").transpose(1, 2)
+    pack = g._normalize(g._uid_to_data({A: transposed, B: b, C: c}), ws)
+    i = pack.index_of(A)
+    assert list(pack.native.stride(i)) == [M * K, 1, M] and i not in pack.graph_described
+
+
+@pytest.mark.L0
 def test_a_buffer_too_small_for_the_declaration_keeps_its_own_description():
     g, vp, (a, b, c) = _matmul_graph()
     A, B, C = vp.keys()

@@ -248,6 +248,16 @@ dense_stride_of(const std::vector<int64_t> &shape) {
     return dense;
 }
 
+// Row-major dense on its non-singleton axes (a singleton's stride is free).
+bool
+dense_on_extents(const std::vector<int64_t> &shape, const std::vector<int64_t> &stride) {
+    if (stride.size() != shape.size()) return false;
+    const auto dense = dense_stride_of(shape);
+    for (size_t d = 0; d < shape.size(); d++)
+        if (shape[d] != 1 && stride[d] != dense[d]) return false;
+    return true;
+}
+
 // A cuDNN (element) geometry as the STORAGE-slot geometry a buffer reports
 // (graph_types.storage_geometry): fp4 packs two elements per slot along the
 // unit-stride axis, so that extent halves and every other stride halves with it.
@@ -1015,6 +1025,17 @@ class VariantPackNative {
             }
             if (operand.shape == want.shape) {
                 if (own_bytes == want.slot_bytes && want.dtype.bits > 0) operand.dtype = want.dtype;
+                // Equal extents do not name the axes: with S == H a (B, S, H, D) storage slice has the shape of its
+                // (B, H, S, D) declaration. A declaration spelling non-dense strides names the storage, so a buffer
+                // addressing exactly its elements is read as declared, as the backend does. Under a dense
+                // declaration the caller's own strides stay.
+                const auto own_stride = operand.stride.empty() ? dense_stride_of(operand.shape) : operand.stride;
+                if (own_bytes == want.slot_bytes && own_stride != want.stride &&
+                    !dense_on_extents(want.shape, want.stride) &&
+                    same_axes_permuted(operand.shape, own_stride, want.shape, want.stride)) {
+                    operand.stride = want.stride;
+                    described.push_back(i);
+                }
                 continue;
             }
             // A strided view of the declared elements in another axis order (K and V bound as (B, S, H, D) slices of
