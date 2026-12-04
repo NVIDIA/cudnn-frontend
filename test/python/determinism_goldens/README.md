@@ -130,6 +130,15 @@ THD independent-origins cases, the declines for D96 and FP8 K/V, and the explici
 (with engine 20574, D256 prefill), the BI suite with `test_sdpa_fwd_decode_d128_sm100.py` passed on a B300 SXM6 AC
 (driver 620.70.10): **213 passed, 7 skipped**.
 
+FP8 K/V (E4M3 / E5M2 K/V with FP16 / BF16 Q and O, D64 and D128, engine 20572 only; the swap-AB and D256 rows decline
+FP8) is covered by `test_phases_agree_fp8_kv`, `test_phases_agree_fp8_kv_with_sink_and_window`, the E4M3 legs of
+`test_batch_composition_plans_and_replay` and `test_every_plan_matches_the_fused_rows`, and
+`test_fp8_kv_raw_slots_under_warm_stress`. On 2026-12-04 the full BI suite passed on a cc 10.0 part (148 SMs, PyTorch
+2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0): **63 passed, 7 skipped**, and the every-plan and warm-stress selection
+**5 passed**. On a B300 SXM6 AC (cc 10.3, 148 SMs, same stack) `-k "fp8 or e4m3 or every_plan or warm_stress"`
+passed: **21 passed**. Warm stress saw 0 wrong of 6000 launches on both parts and its control failed 200 of 200; the
+kernel runs one thread block per SM, below the control's geometry, so the zero bounds little.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
