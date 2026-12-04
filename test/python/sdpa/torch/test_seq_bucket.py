@@ -103,6 +103,31 @@ def test_forward_masks_the_padding_when_the_diagonal_is_not_top_left(variant):
 
 
 @pytest.mark.L0
+def test_causal_with_more_queries_than_keys_still_matches_reference():
+    torch.manual_seed(2)
+    for s in LENGTHS:  # the first calls are the warm-up that arms bucketing; the later ones run at a bucket
+        q, k, v = (t.detach().requires_grad_() for t in _qkv(s, s - 65))
+        o = torch.ops.cudnn.sdpa_fwd(q, k, v, SCALE, is_causal=True, return_lse=True)[0]
+        do = torch.randn_like(o)
+        o.backward(do)
+        qr, kr, vr = (t.detach().float().requires_grad_() for t in (q, k, v))
+        ref = ref_attention(qr, kr, vr, SCALE, is_causal=True)
+        ref.backward(do.float())
+        for name, got, want in (("o", o, ref), ("dq", q.grad, qr.grad), ("dk", k.grad, kr.grad), ("dv", v.grad, vr.grad)):
+            assert (got.float() - want).abs().max().item() < TOL * max(want.abs().max().item(), 1.0), (name, s)
+    assert len(_fwd_sizes()) < len(LENGTHS)
+
+
+@pytest.mark.L0
+def test_one_sided_seq_len_is_rejected_before_bucketing():
+    for s in LENGTHS[:6]:  # arm bucketing for this class
+        torch.ops.cudnn.sdpa_fwd(*_qkv(s), SCALE)
+    q, k, v = _qkv(205)
+    with pytest.raises(ValueError, match="seq_len_q"):
+        torch.ops.cudnn.sdpa_fwd(q, k, v, SCALE, seq_len_kv=torch.full((B,), 205, dtype=torch.int32, device="cuda"))
+
+
+@pytest.mark.L0
 def test_kill_switch_and_small_shapes_keep_exact_plans(monkeypatch):
     monkeypatch.setenv(seq_bucket.SEQ_BUCKET_ENV, "0")
     for s in LENGTHS:

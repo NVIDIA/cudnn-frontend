@@ -11,9 +11,9 @@ zero-padded operands and hand back the unpadded rows. A length pair that keeps r
 does not pay the padding on every step.
 
 Exactness:
-- Top-left causal (no right window): a real row never reads a padded key, and padded rows carry zero ``dO`` / ``O``
+- Top-left causal (no right window) with ``S_q <= S_kv``: a real row never reads a padded key, and padded rows carry zero ``dO`` / ``O``
   / ``LSE`` in the backward, so forward and backward are bit-for-bit the exact-shape math on the real rows.
-- Any other forward (non-causal, bottom-right, right window): the padded forward passes per-batch ``seq_len_q`` /
+- Any other forward (non-causal, bottom-right, right window, ``S_q > S_kv``): the padded forward passes per-batch ``seq_len_q`` /
   ``seq_len_kv`` of the real lengths. The dense backward has no length operands, so it keeps its exact shape.
 - Only dense BHSD, ``S_q`` and ``S_kv`` >= ``_MIN_BUCKETED``. THD, paged and decode shapes are never touched.
 
@@ -47,9 +47,13 @@ def bucket(s: int) -> int:
     return -(-s // step) * step
 
 
-def is_exact(is_causal: bool, causal_bottom_right: bool, window_right: int) -> bool:
-    """True when padding the tail changes no real row (no length operands needed)."""
-    return is_causal and not causal_bottom_right and window_right <= 0
+def is_exact(is_causal: bool, causal_bottom_right: bool, window_right: int, s_q: int, s_kv: int) -> bool:
+    """True when padding the tail changes no real row (no length operands needed).
+
+    Top-left causal only, and only while no real row can see a padded key: that needs ``S_q <= S_kv`` (row ``i`` reads
+    keys ``0..i``, all real).
+    """
+    return is_causal and not causal_bottom_right and window_right <= 0 and s_q <= s_kv
 
 
 def churning(class_key: tuple, lengths: Tuple[int, int]) -> bool:

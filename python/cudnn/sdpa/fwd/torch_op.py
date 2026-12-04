@@ -694,6 +694,8 @@ def _sdpa_fwd_op(
         batch_invariant=batch_invariant,
     )
     if cu_seqlens_q is None and block_table is None:
+        if (seq_len_q is None) != (seq_len_kv is None):
+            raise ValueError("padded path needs both seq_len_q and seq_len_kv")
         flags = (is_causal, causal_bottom_right, window_left, window_right, sinks is not None, seq_len_q is not None, return_lse)
         sizes = seq_bucket.plan(q, k, v, flags, "fwd")
         if sizes is not None:
@@ -708,7 +710,7 @@ def _sdpa_fwd_bucketed(q, k, v, attn_scale, sizes, kwargs):
     b_q, b_kv = sizes
     B, S_q, S_kv = q.shape[0], q.shape[2], k.shape[2]
     kwargs = dict(kwargs)
-    if not (seq_bucket.is_exact(kwargs["is_causal"], kwargs["causal_bottom_right"], kwargs["window_right"]) or kwargs["seq_len_q"] is not None):
+    if not (seq_bucket.is_exact(kwargs["is_causal"], kwargs["causal_bottom_right"], kwargs["window_right"], S_q, S_kv) or kwargs["seq_len_q"] is not None):
         kwargs["seq_len_q"], kwargs["seq_len_kv"] = seq_bucket.length_operands(B, S_q, S_kv, q.device)
     o, stats = _sdpa_fwd_impl(seq_bucket.pad_seq(q, b_q), seq_bucket.pad_seq(k, b_kv), seq_bucket.pad_seq(v, b_kv), attn_scale, **kwargs)
     o = seq_bucket.unpad_seq(o, S_q, like=q, shape=(B, q.shape[1], S_q, v.shape[3]))
@@ -1235,7 +1237,7 @@ def _sdpa_bwd_op(
     max_seqlen_kv=0,
     is_deterministic=False,
 ):
-    """CUDA kernel of ``cudnn::sdpa_bwd``: bucketed (top-left causal only, no length operands exist) once lengths churn."""
+    """CUDA kernel of ``cudnn::sdpa_bwd``: bucketed (top-left causal with S_q <= S_kv only, no length operands exist) once lengths churn."""
     kwargs = dict(
         is_causal=is_causal,
         causal_bottom_right=causal_bottom_right,
@@ -1248,7 +1250,7 @@ def _sdpa_bwd_op(
         max_seqlen_kv=max_seqlen_kv,
         is_deterministic=is_deterministic,
     )
-    if cu_seqlens_q is None and sinks is None and seq_bucket.is_exact(is_causal, causal_bottom_right, window_right):
+    if cu_seqlens_q is None and sinks is None and seq_bucket.is_exact(is_causal, causal_bottom_right, window_right, q.shape[2], k.shape[2]):
         sizes = seq_bucket.plan(q, k, v, (is_causal, window_left, is_deterministic), "bwd")
         if sizes is not None:
             try:
