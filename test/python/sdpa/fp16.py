@@ -1391,31 +1391,6 @@ def _thd_bwd(cfg, d=None):
     return not cfg.is_infer and cfg.is_ragged and (d is None or cfg.d_qk in d)
 
 
-def _tail_row_underflows(cfg):
-    """True when a sequence whose length is not a multiple of 64 ends on a q row whose every score is far past fp32
-    exp underflow (inject_negative_score_rows places such rows at random)."""
-    if not any(n % 64 for n in cfg.seq_len_q):
-        return False
-    allocs, _, _, _ = allocate_tensors(cfg, torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed))
-    try:
-        q, k = allocs[TensorUid.q][0], allocs[TensorUid.k][0]
-        origins = cfg.ragged_origin_rows or {}
-        starts_q = origins.get("q") or [sum(cfg.seq_len_q[:b]) for b in range(len(cfg.seq_len_q))]
-        starts_k = origins.get("k") or [sum(cfg.seq_len_kv[:b]) for b in range(len(cfg.seq_len_kv))]
-        scale, group = softmax_scales(cfg)[1], cfg.h_q // cfg.h_k
-        for b, (n_q, n_kv) in enumerate(zip(cfg.seq_len_q, cfg.seq_len_kv)):
-            if n_q % 64 == 0 or n_q == 0 or n_kv == 0:
-                continue
-            last = q[starts_q[b] + n_q - 1].float()
-            keys = k[starts_k[b] : starts_k[b] + n_kv].float()
-            for h in range(cfg.h_q):
-                if torch.logsumexp(keys[:, h // group] @ last[h] * scale, 0).item() < -88.0:
-                    return True
-        return False
-    finally:
-        cleanup_tensors(allocs)
-
-
 _SM10X = ((10, 0), (10, 3))
 
 
@@ -1429,10 +1404,6 @@ def _paged_window_nan(cfg, cc):
     if not cfg.paged_nan_before_window:
         return False
     return not cfg.batch_invariant or cc == (9, 0) or (cc in _SM10X and cfg.d_qk != 256)
-
-
-def _natural_packed_dense_fwd(cfg):
-    return cfg.te_bind_natural and cfg.is_infer and not cfg.is_ragged and cfg.te_layout not in (None, "sbhd")
 
 
 KNOWN_ISSUES = [
@@ -1468,18 +1439,6 @@ KNOWN_ISSUES = [
         r"mismatches",
         lambda cfg, cc: cc == (10, 0) and cfg.is_infer and cfg.is_ragged and bool(cfg.ragged_origin_rows) and cfg.d_qk == 64,
     ),
-    # NaN dK/dV block when a sequence ends on an underflowing row and its length is not a multiple of 64. The
-    # interleaved layouts decline at d512 backward, and cc 10.7 has no d512 backward for a runtime scale.
-    KnownIssue(
-        "#3169",
-        r"^sdpa_bwd_sm1\d\d_d512(_|$)",
-        r"mismatches",
-        lambda cfg, cc: (cc in _SM10X or (cc == (10, 7) and not cfg.runtime_attn_scale))
-        and _thd_bwd(cfg, (512,))
-        and cfg.te_layout == "thd"
-        and not cfg.declared_token_slack
-        and _tail_row_underflows(cfg),
-    ),
     # A declared capacity above the bound buffers fails at execute instead of serving or declining.
     KnownIssue(
         "#3088",
@@ -1509,23 +1468,24 @@ KNOWN_ISSUES = [
         and not cfg.runtime_attn_scale
         and ((cfg.d_qk == 128 and cfg.data_type == torch.bfloat16) or (cfg.d_qk == 256 and cc in _SM10X)),
     ),
+    # The d256 row also serves d128 THD backward on cc 10.0 / 10.3 (not the head-interleaved th2d / th3d layouts); bf16
+    # without padded offsets fails on the d128 row first.
+    KnownIssue(
+        "#3171",
+        r"^sdpa_bwd_sm100_d256",
+        r"backing storage is too small",
+        lambda cfg, cc: cc in _SM10X
+        and _capacity_above_buffers(cfg)
+        and cfg.d_qk == 128
+        and not cfg.runtime_attn_scale
+        and cfg.te_layout in ("thd", "thd_t2hd", "thd_t3hd")
+        and (bool(cfg.ragged_origin_rows) or cfg.data_type == torch.float16),
+    ),
     KnownIssue(
         "#3171",
         r"^sdpa_bwd_sm107_d(256|512)",
         r"backing storage is too small",
         lambda cfg, cc: cc == (10, 7) and _capacity_above_buffers(cfg) and (cfg.d_qk == 256 or (cfg.d_qk == 512 and not cfg.runtime_attn_scale)),
-    ),
-    # Dense forward rejects a non-contiguous natural-shape (B, S, H, D) / (S, B, H, D) binding of the declared view.
-    KnownIssue(
-        "#3176",
-        r"^sdpa_fwd_sm(90|100|107|120)_",
-        r"this plan was built for",
-        lambda cfg, cc: _natural_packed_dense_fwd(cfg)
-        and (
-            cc == (10, 0)
-            or (cc in ((9, 0), (12, 0)) and not cfg.runtime_attn_scale)
-            or (cc in ((10, 3), (10, 7)) and (not cfg.runtime_attn_scale or cfg.d_qk == 512))
-        ),
     ),
 ]
 
