@@ -11974,7 +11974,7 @@ ordinary GLU, H+amax layout and H+quant gate-order suites.
 
 `sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py` adds 2 L0 forward-only cases (FP16 and BF16) for the three-WG
 D512 body (engine 20540) on a causal THD graph with Stats, `score_max` and `score_sum_exp` bound at one shared offset
-tensor: 3 sequences of 130, 64 and 1 tokens, 2 heads. Eight replays under concurrent GPU work, then each sequence alone,
+tensor: 5 sequences of 1100, 64, 0, 1 and 777 tokens, 4 heads (more than one wave of 64-row units on 132 SMs). Eight replays under concurrent GPU work, then each sequence alone,
 reordered, duplicated and with a different neighbour, compared byte for byte on O, Stats and both score outputs, with
 the inputs checked unchanged. The graph class has no FROST backward, so no backward case exists. No golden files are
 recorded and the kernel has no refilled shared-memory stage beyond the existing body, so no warm-stress case was added.
