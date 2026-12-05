@@ -333,6 +333,19 @@ def test_dkv_accum_fp32_n_q_one_more_items_than_sms(body):
 
 
 @pytest.mark.parametrize("body", _BODY_IDS)
+def test_dkv_accum_fp32_capped_aux_grid_strides_over_the_kv_total(body):
+    """32 heads cap the dQ-zero / cast grid below the live KV rows while the live Q rows fit one pass, so only the KV total drives the fp32
+    dK / dV zeroing and cast past the first pass (empty sides on both ports, a 2x declared KV capacity)."""
+    _require_accumulation()
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.kernel import AUX_GRID_CTAS, ROWS_PER_CTA
+
+    lq, lk = (20, 1, 40, 0, 30, 25, 0), (1500, 9, 2900, 33, 2600, 1555, 0)
+    assert sum(lq) < AUX_GRID_CTAS // 32 * ROWS_PER_CTA * 2 < sum(lk)
+    case = make_case(lq, lk, hq=32, hkv=8, dtype=torch.bfloat16, causal=False, stats_layout="HN", capacities=(2 * sum(lq), 2 * sum(lk)))
+    _run(case, body, **_FP32)
+
+
+@pytest.mark.parametrize("body", _BODY_IDS)
 def test_dkv_accum_fp32_launch_census_is_four_with_no_host_work(body, monkeypatch):
     """The fold launch is gone: four ``cudnn_kernel_`` launches (setup, delta_zero, MAIN, cast_dq) and no fold entry; the R9 gate (no allocation,
     no host read, no Python tensor plumbing over three executes) holds as on the default chain."""
