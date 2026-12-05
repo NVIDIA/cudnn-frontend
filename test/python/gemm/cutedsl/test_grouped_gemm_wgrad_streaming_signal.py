@@ -444,14 +444,19 @@ def test_wgrad_backward_keeps_the_wrapper_signature():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("capability", [(9, 0), (12, 0)], ids=["sm90", "sm120"])
-def test_wgrad_backward_rejects_other_gpus(monkeypatch, capability):
-    """cudnn.ops.grouped_gemm_wgrad_backward runs on SM100-family GPUs only."""
+@pytest.mark.parametrize(
+    "capability,error,match",
+    [((9, 0), ValueError, "streaming_signal is not supported on SM90"), ((12, 0), RuntimeError, "grouped_gemm_wgrad_backward requires SM100")],
+    ids=["sm90", "sm120"],
+)
+def test_wgrad_backward_rejects_other_gpus(monkeypatch, capability, error, match):
+    """The streaming signal runs on SM100-family GPUs only: SM90, whose wgrad kernel has no readiness wait, rejects it
+    by name, and other GPUs reject the call."""
     from cudnn.gemm.cutedsl.grouped.wgrad import api as wgrad_api
 
     monkeypatch.setattr(wgrad_api, "get_compute_capability", lambda device_index=None: capability)
     problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=GROUPS, m=256, n=256)
-    with pytest.raises(RuntimeError, match="grouped_gemm_wgrad_backward requires SM100"):
+    with pytest.raises(error, match=match):
         cudnn.ops.grouped_gemm_wgrad_backward(
             a_tensor=problem["a"],
             b_tensor=problem["b"],

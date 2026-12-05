@@ -143,6 +143,41 @@ def test_grouped_gemm_wgrad_wrapper_bf16(discrete, offsets_dtype):
     assert_grouped_gemm_wgrad_bf16_close(result["wgrad_tensor"], expected)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "tile,cluster,group_k_list,m,n",
+    [(None, None, (256, 0, 512, 256), 512, 1024), ((128, 128), (1, 1), (256, 0, 256), 128, 128)],
+    ids=["default-tile", "128x128-c11"],
+)
+def test_grouped_gemm_wgrad_backward_matches_sm100_wrapper(tile, cluster, group_k_list, m, n):
+    """On SM100, cudnn.ops.grouped_gemm_wgrad_backward is grouped_gemm_wgrad_wrapper_sm100: the same dW bytes for the
+    same call (``mma_tiler_mn=None`` selects the SM100 default tile)."""
+    from cudnn.tensor_adapter import has_tcgen05
+
+    if not has_tcgen05(torch.cuda.get_device_capability()[0]):
+        pytest.skip("Requires SM100+ for grouped GEMM WGrad BF16 kernel.")
+
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=group_k_list, m=m, n=n, a_major="m", b_major="n")
+    outputs = {}
+    for name, call in (("backward", cudnn.ops.grouped_gemm_wgrad_backward), ("wrapper", cudnn.grouped_gemm_wgrad_wrapper_sm100)):
+        outputs[name] = torch.full_like(problem["output"], float("nan"))
+        call(
+            a_tensor=problem["a"],
+            b_tensor=problem["b"],
+            sfa_tensor=None,
+            sfb_tensor=None,
+            offsets_tensor=problem["offsets"],
+            wgrad_tensor=outputs[name],
+            acc_dtype=torch.float32,
+            wgrad_dtype=problem["output_dtype"],
+            mma_tiler_mn=tile,
+            cluster_shape_mn=cluster,
+        )
+    torch.cuda.synchronize()
+    assert_grouped_gemm_wgrad_bf16_close(outputs["backward"], grouped_gemm_wgrad_bf16_reference(problem))
+    assert torch.equal(outputs["backward"].view(torch.int16), outputs["wrapper"].view(torch.int16))
+
+
 def _test_grouped_gemm_wgrad_dense_compile_execute(
     ab_dtype,
     wgrad_dtype,
@@ -1523,7 +1558,7 @@ def test_grouped_gemm_wgrad_bf16_rejects_sf_fp8_dtype_override():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("kernel", ["moe_grouped_gemm_wgrad.py", "moe_blockscaled_grouped_gemm_wgrad.py"])
+@pytest.mark.parametrize("kernel", ["moe_grouped_gemm_wgrad.py", "moe_blockscaled_grouped_gemm_wgrad.py", "moe_grouped_gemm_wgrad_sm90.py"])
 def test_wgrad_scheduler_advances_before_producer_tail(kernel):
     """Without the advance, producer_tail's first wait reuses the END sentinel's parity and can hang the CTA forever."""
 
