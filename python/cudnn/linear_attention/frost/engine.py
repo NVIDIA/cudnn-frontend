@@ -129,8 +129,10 @@ class FrostLaPlan(CompiledPlan):
 
     takes_variant_pack = True
 
-    def __init__(self, compiled):
+    def __init__(self, compiled, *, scalar_beta=False):
         self.compiled = compiled
+        self.scalar_beta = scalar_beta
+        self.scalar_beta_slot = -1
         self.ports = None
         self.indices = None
         self.context_size = int(getattr(compiled, "context_size", 0))
@@ -153,13 +155,19 @@ class FrostLaPlan(CompiledPlan):
             (slots,) = ports.values()
             names = list(slots.inputs) + list(slots.outputs)
             self.indices = list(slots.inputs.values()) + list(slots.outputs.values())
+            if self.scalar_beta:
+                beta = slots.inputs["beta"]
+                # A slot shared with a TMA port still needs the descriptor check.
+                if self.indices.count(beta) == 1:
+                    self.scalar_beta_slot = beta
             self.compiled.bind(names)
-        ok, offender = variant_pack.all_dense_layout()
+        ok, offender = variant_pack.all_dense_layout(self.scalar_beta_slot)
         if not ok:
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender))
-        ok, offender = variant_pack.all_tma_layout()
+        ok, offender = variant_pack.all_tma_layout(self.scalar_beta_slot)
         if not ok:
-            raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender, "needs 16-byte aligned outer strides and base (TMA)"))
+            rule = "needs a 16-byte aligned base" if offender == self.scalar_beta_slot else "needs 16-byte aligned outer strides and base (TMA)"
+            raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender, rule))
         views = variant_pack.operands(self.indices)
         workspace = Workspace.over(variant_pack, self.compiled.workspace_size, type(self.compiled).__name__)
         if not self.context_size:

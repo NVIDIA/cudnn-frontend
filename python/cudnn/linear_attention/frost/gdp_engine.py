@@ -37,7 +37,7 @@ class GdpFrostEngine(BaseEngine):
         gdn_support_gates("GdpFrostEngine", facts)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
-        return FrostLaPlan(build_gdn(graph))
+        return FrostLaPlan(build_gdn(graph), scalar_beta=True)
 
 
 class GdpSummaryFrostEngine(BaseEngine):
@@ -60,4 +60,4 @@ class GdpSummaryFrostEngine(BaseEngine):
         summary_support_gates("GdpSummaryFrostEngine", facts, graph)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
-        return FrostLaPlan(build_gdn_summary(graph))
+        return FrostLaPlan(build_gdn_summary(graph), scalar_beta=True)

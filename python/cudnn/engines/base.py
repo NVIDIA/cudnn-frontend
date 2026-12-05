@@ -191,16 +191,16 @@ class VariantPack:
         ok, offender = self.native.all_contiguous()
         return ok, (int(offender) if offender else -1)
 
-    def all_dense_layout(self):
+    def all_dense_layout(self, scalar_slot=-1):
         """``(ok, slot)`` over every filled operand: the innermost size>1 dim
-        must be stride-1. Padded or permuted outer strides pass."""
-        ok, offender = self.native.all_dense_layout()
+        must be stride-1. For scalar beta, only the head axis needs to be dense."""
+        ok, offender = self.native.all_dense_layout(scalar_slot)
         return ok, (int(offender) if offender else -1)
 
-    def all_tma_layout(self):
-        """``(ok, slot)`` over every filled operand of rank 3 or more: a 16-byte
-        aligned base and 16-byte-multiple outer strides (TMA's descriptor rule)."""
-        ok, offender = self.native.all_tma_layout()
+    def all_tma_layout(self, scalar_slot=-1):
+        """Check 16-byte base and outer-stride alignment for rank 3 and above.
+        The scalar slot needs only base alignment."""
+        ok, offender = self.native.all_tma_layout(scalar_slot)
         return ok, (int(offender) if offender else -1)
 
     @property

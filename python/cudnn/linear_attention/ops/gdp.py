@@ -1639,9 +1639,9 @@ def gated_delta_product(
     ``t * n`` to ``t * n + n - 1``); the token-major form keeps the caller's
     token stride, so the per-token column slices of a joint ``[V | K | Q]``
     projection (``[T, n * H * D]`` viewed as ``[T, n, H, D]``) go in without a
-    copy.  Strides are read as given (a stride-1 innermost dim, 16-byte
-    aligned outer strides); ``dk`` / ``dv`` / ``dbeta`` come back in the
-    input's shape.
+    copy. K and V need a stride-1 innermost dim and 16-byte aligned outer strides.
+    Token-major beta needs a 16-byte aligned base and dense heads. Its token pitch can vary.
+    ``dk`` / ``dv`` / ``dbeta`` come back in the input's shape.
 
     ``num_householder == 1`` is exactly ``gated_delta_net``.  Dtypes are
     kernel-native and strict (callers convert).  ``g`` is float32, bfloat16
