@@ -94,8 +94,8 @@ _CHILD = textwrap.dedent(r"""
     ot, _ = g.sdpa(q=qt, k=kt, v=vt, attn_scale=1 / math.sqrt(d), generate_stats=False, use_causal_mask_bottom_right=True)
     ot.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride())).set_data_type(cudnn.data_type.BFLOAT16)
     g.validate(); g.build_operation_graph(); g.create_execution_plans([cudnn.heur_mode.A])
-    from cudnn.engines.base import decline_types
     # The first ranked python engine whose contract admits this split and cluster; an engine may decline the forced knobs.
+    # ImportError is not a decline here: a missing dependency must fail the test, not skip it.
     idx, tried = None, set()
     for i in [i for i in range(len(g.plans)) if is_python_engine(g.plans[i].engine_id)]:
         engine, knobs = g.get_engine_and_knobs_at_index(i)
@@ -108,7 +108,7 @@ _CHILD = textwrap.dedent(r"""
         g.select_plan(j)
         try:
             g.check_support(); g.build_plans()
-        except decline_types() as exc:
+        except (NotImplementedError, cudnn.cudnnGraphNotSupportedError) as exc:
             print("declined", g.get_plan_name_at_index(j), exc, flush=True)
             continue
         idx = j
@@ -148,7 +148,8 @@ def test_square_causal_split_kv_cga2_completes_every_launch(tmp_path):
     if "NO_SPLIT_CGA2_PLAN" in proc.stdout:
         # The #1532 body is the SM100 single-Q one; the Rubin shared body runs at its own fixed cluster.
         assert 107 <= _SM <= 109, proc.stdout[-2000:]
-        pytest.skip("no Rubin engine admits split-KV at TILE_CGA_M=2 for this graph")
+        declines = [line for line in proc.stdout.splitlines() if line.startswith("declined ")]
+        pytest.skip("no Rubin engine admits split-KV at TILE_CGA_M=2 for this graph: " + "; ".join(declines))
     assert proc.stdout.count(" ok") == 20 and "OK" in proc.stdout, proc.stdout[-2000:]
 
 
