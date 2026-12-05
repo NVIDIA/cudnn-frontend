@@ -233,8 +233,8 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
 )
 @pytest.mark.parametrize("static", [False, True], ids=["runtime_scale", "static_scale"])
 def test_bwd_declines_thd(engine, sms, d, static):
-    """These backward rows decline THD with a static or a runtime scale: d512 can return a NaN (sequence, kv-head) dK/dV
-    block, and the sm107 d256 4x1 rejects a bucketed max_total_seq_len at execute."""
+    """These backward rows decline THD with a static or a runtime scale: each rejects a bucketed max_total_seq_len above the
+    bound buffers at execute, which plan time cannot see."""
     if _SM not in sms:
         pytest.skip(f"{engine} is cc {sms}")
     case = _Thd(d, True)

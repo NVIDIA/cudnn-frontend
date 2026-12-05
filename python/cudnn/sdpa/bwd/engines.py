@@ -1479,8 +1479,8 @@ def _sm100_spec() -> EngineSpec:
 
 
 _D512_THD_DECLINE = (
-    "THD: a dK/dV block of a (sequence, kv-head) can come back NaN for some per-sequence length combinations (offsets are device data, "
-    "so plan time cannot tell); declined until fixed, the backend serves"
+    "THD: a bucketed max_total_seq_len above the bound buffers is rejected at execute ('backing storage is too small'), which plan "
+    "time cannot see; declined until the ragged-origin contract covers these rows. cuDNN has no other d512 THD backward plan here"
 )
 
 
