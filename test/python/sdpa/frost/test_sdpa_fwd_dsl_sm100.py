@@ -254,6 +254,15 @@ def pytest_generate_tests(metafunc):
 
 
 @pytest.fixture(autouse=True)
+def _lift_thd_offsets_unread_decline(monkeypatch):
+    """The public graph declines the padded-THD legs that never read the bound offsets (test_sdpa_fwd_thd_padded_audit.py owns
+    that contract). These cases use tight layouts and exercise the kernel path itself, so the decline is lifted here."""
+    from cudnn.sdpa.fwd import engines as _fwd_engines
+
+    monkeypatch.setattr(_fwd_engines, "_thd_offsets_unread", lambda *args, **kwargs: False)
+
+
+@pytest.fixture(autouse=True)
 def d512_arm(request, monkeypatch):
     """Both arms set api_dsl.D512_2X2 EXPLICITLY (the switch defaults to True since 2026-10-06): ``two_by_two`` -> mma_2x2=True
     on every eligible d512 half record (cc 10.0 lowers it onto sm100/d512_f16_2x2/kernel.py, cc 10.7 onto
@@ -2017,7 +2026,10 @@ def test_dsl_sm100_pack_gqa_knob_contract():
 @pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
 @torch_fork_set_rng(seed=0)
 def test_dsl_sm100_thd(dtype, d):
-    """THD/varlen self-attention, per-sequence causal; two packed sequences of unequal length."""
+    """THD/varlen self-attention, per-sequence causal; two packed sequences of unequal length (tight offsets).
+
+    The public graph declines the legs that never read the bound offsets (a padded layout would be mis-addressed; the audit
+    in test_sdpa_fwd_thd_padded_audit.py owns that contract); this tight layout keeps running their kernel path."""
     _require_dsl()
     import cudnn
 

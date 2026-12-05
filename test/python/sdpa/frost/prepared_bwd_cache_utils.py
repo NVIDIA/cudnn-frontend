@@ -46,6 +46,8 @@ import cutlass.cute as cute
 from cudnn.frost import compiled_cache
 tests, package, arch, route, dtype, reload = sys.argv[1:]
 assert Path(cudnn.__file__).resolve() == Path(package).resolve(), cudnn.__file__
+import cudnn.sdpa.bwd.engines as _bwd_engines
+_bwd_engines._THD_GUARDS_LIFTED = True  # the child exercises the guarded rows' kernel artifacts
 sys.path[:0] = [tests, str(Path(tests).parents[1])]
 if arch == "sm100":
     from cudnn.sdpa.bwd import api_dsl

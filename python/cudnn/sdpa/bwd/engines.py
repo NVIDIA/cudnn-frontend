@@ -347,6 +347,8 @@ class Capabilities:
     score_sum_exp: bool = False
     # Device ccs where the row serves a runtime attn_scale (a pass-by-value FP32 scalar read at every execute).
     dynamic_scale: frozenset = frozenset()
+    # Non-empty: the row declines every THD graph with this reason (a measured defect no graph fact predicts).
+    thd_decline_reason: str = ""
     unfuse_fma: bool = False
     seq_q_trim: bool = False
     right_band_widening: bool = False
@@ -494,6 +496,10 @@ def _thd_offsets_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
     return None
 
 
+# Tests that exercise a guarded row's kernel path set this; the public contract keeps the decline.
+_THD_GUARDS_LIFTED = False
+
+
 def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", requested: Any = None) -> Optional[str]:
     """First reason this engine is not a candidate for these facts and tuning
     knobs, or ``None`` when lowering should perform the final feasibility check.
@@ -524,6 +530,8 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         return "nonpaged FROST SDPA requires Q, K, and V to be all dense or all ragged"
     if not facts.is_backward:
         return "this engine serves sdpa_backward() graphs only"
+    if facts.thd and capabilities.thd_decline_reason and not _THD_GUARDS_LIFTED:
+        return capabilities.thd_decline_reason
     if requested is not None:
         if not isinstance(requested, SdpaBwdKnobs):
             return f"knob request is a {type(requested).__name__}, not SdpaBwdKnobs — wrong operation's vocabulary"
@@ -1470,15 +1478,27 @@ def _sm100_spec() -> EngineSpec:
     )
 
 
+_D512_THD_DECLINE = (
+    "THD: a bucketed max_total_seq_len above the bound buffers is rejected at execute ('backing storage is too small'), which plan "
+    "time cannot see; declined until the ragged-origin contract covers these rows. cuDNN has no other d512 THD backward plan here"
+)
+
+
 def _sm100_d512_role_split_spec() -> EngineSpec:
     # The runtime attn_scale: the backend has no plan for these graphs on cc 10.0 / 10.3.
     return explicit_engine(
-        _sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT), dynamic_scale=frozenset({(10, 0), (10, 3)})
+        _sm100_spec(),
+        _sm100_d512_half.ROLE_SPLIT,
+        partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT),
+        dynamic_scale=frozenset({(10, 0), (10, 3)}),
+        thd_decline_reason=_D512_THD_DECLINE,
     )
 
 
 def _sm100_d512_two_by_two_spec() -> EngineSpec:
-    return explicit_engine(_sm100_spec(), _sm100_d512_half.TWO_BY_TWO, partial(lower_dsl_bwd, api_type=_SM100_D512_TWO_BY_TWO))
+    return explicit_engine(
+        _sm100_spec(), _sm100_d512_half.TWO_BY_TWO, partial(lower_dsl_bwd, api_type=_SM100_D512_TWO_BY_TWO), thd_decline_reason=_D512_THD_DECLINE
+    )
 
 
 def engine_name(arch: str = "sm120", fp8: bool = False, mxfp8: bool = False) -> str:
@@ -1858,7 +1878,16 @@ def _sm107_spec() -> EngineSpec:
 
 
 def _sm107_d256_native_spec() -> EngineSpec:
-    return explicit_engine(_sm107_spec(), _sm107_d256_half.NATIVE, partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE), dynamic_scale=frozenset({(10, 7)}))
+    return explicit_engine(
+        _sm107_spec(),
+        _sm107_d256_half.NATIVE,
+        partial(lower_dsl_bwd, api_type=_SM107_D256_NATIVE),
+        dynamic_scale=frozenset({(10, 7)}),
+        thd_decline_reason=(
+            "THD: a bucketed max_total_seq_len above the bound buffers is rejected at execute ('backing storage is too small'), "
+            "with a static or a runtime attn_scale; declined until the ragged-origin contract covers this row, the backend serves"
+        ),
+    )
 
 
 def _sm107_d256_two_by_two_spec() -> EngineSpec:
