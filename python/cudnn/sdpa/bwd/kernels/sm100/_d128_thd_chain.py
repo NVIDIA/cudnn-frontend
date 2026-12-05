@@ -26,6 +26,14 @@ from cudnn.sdpa.bwd.kernels.sm100._d128_chain import ELEMENTS_PER_LANE, LANES_PE
 
 MAP_Q_THD, MAP_K_THD, MAP_V_THD, MAP_DO_THD, MAP_DQ_THD, MAP_DK_THD, MAP_DV_THD = range(7)
 MAP_COUNT_THD = 7
+# (MAP_COUNT_THD * b + m) % 8 == w  <=>  b == (w - m) * 7 % 8: 7 is its own inverse modulo the setup launch's 8 warps.
+_INV_MAPS_MOD_WARPS = 7
+assert THD_SETUP_THREADS == 256 and MAP_COUNT_THD * _INV_MAPS_MOD_WARPS % 8 == 1
+
+
+def _origin_warp(specs, port):
+    """Bound ports' origin loops go round-robin to warps 2..7; warps 0 / 1 build the length prefixes meanwhile."""
+    return 2 + sum(spec is not None for spec in specs[:port]) % 6
 
 
 def _origin_row(specs, port):
@@ -131,7 +139,8 @@ def setup_thd_d128_kernel(
     for port in cutlass.range_constexpr(9):
         if cutlass.const_expr(origin_specs[port] is not None):
             spec = origin_specs[port]
-            write_thd_port_origins(origins, offsets[port], spec[0], spec[1], spec[2], n_batch, tid, cutlass.Int32(THD_SETUP_THREADS))
+            if warp == _origin_warp(origin_specs, port):
+                write_thd_port_origins(origins, offsets[port], spec[0], spec[1], spec[2], n_batch, lane, cutlass.Int32(32))
     if cutlass.const_expr(work_heads > 0):
         for b in cutlass.range(tid, n_batch, THD_SETUP_THREADS, unroll=1):
             data[THD_REMAP_OFF(n_batch) + b] = b
@@ -148,114 +157,36 @@ def setup_thd_d128_kernel(
             cu0=2 * n_batch + 1,
             prefix0=THD_WORK_PREFIX_OFF(n_batch),
         )
+    # Item (map m, sequence b) is written by warp (MAP_COUNT_THD * b + m) % 8, so every warp takes ceil(7B / 8) descriptors even when B < 8.
     if nvvm.elect_sync():
         cu_k = 2 * n_batch + 1
-        batch_step = cutlass.Int32(THD_SETUP_THREADS // 32)
-        emit_seq_descs(
-            q_desc,
-            maps,
-            data,
-            n_batch,
-            q,
-            n_batch,
-            cutlass.Int64(q.stride[1]),
-            1,
-            slot_base=MAP_Q_THD * n_batch,
-            first_batch=warp,
-            batch_step=batch_step,
-            origins=origins,
-            origin_row=_origin_row(origin_specs, 0),
+        warps = THD_SETUP_THREADS // 32
+        maps_spec = (
+            (q_desc, n_batch, q, MAP_Q_THD, _origin_row(origin_specs, 0)),
+            (k_desc, cu_k, k, MAP_K_THD, _origin_row(origin_specs, 1)),
+            (v_desc, cu_k, v, MAP_V_THD, _origin_row(origin_specs, 2)),
+            (do_desc, n_batch, do, MAP_DO_THD, _origin_row(origin_specs, 4)),
+            (dq_desc, n_batch, dq_accum, MAP_DQ_THD, _origin_row(origin_specs, 5) if dq_origin else -1),
+            (dk_desc, cu_k, dk, MAP_DK_THD, -1 if partial_dkv else _origin_row(origin_specs, 6)),
+            (dv_desc, cu_k, dv, MAP_DV_THD, -1 if partial_dkv else _origin_row(origin_specs, 7)),
         )
-        emit_seq_descs(
-            k_desc,
-            maps,
-            data,
-            cu_k,
-            k,
-            n_batch,
-            cutlass.Int64(k.stride[1]),
-            1,
-            slot_base=MAP_K_THD * n_batch,
-            first_batch=warp,
-            batch_step=batch_step,
-            origins=origins,
-            origin_row=_origin_row(origin_specs, 1),
-        )
-        emit_seq_descs(
-            v_desc,
-            maps,
-            data,
-            cu_k,
-            v,
-            n_batch,
-            cutlass.Int64(v.stride[1]),
-            1,
-            slot_base=MAP_V_THD * n_batch,
-            first_batch=warp,
-            batch_step=batch_step,
-            origins=origins,
-            origin_row=_origin_row(origin_specs, 2),
-        )
-        emit_seq_descs(
-            do_desc,
-            maps,
-            data,
-            n_batch,
-            do,
-            n_batch,
-            cutlass.Int64(do.stride[1]),
-            1,
-            slot_base=MAP_DO_THD * n_batch,
-            first_batch=warp,
-            batch_step=batch_step,
-            origins=origins,
-            origin_row=_origin_row(origin_specs, 4),
-        )
-        emit_seq_descs(
-            dq_desc,
-            maps,
-            data,
-            n_batch,
-            dq_accum,
-            n_batch,
-            cutlass.Int64(dq_accum.stride[1]),
-            1,
-            slot_base=MAP_DQ_THD * n_batch,
-            first_batch=warp,
-            batch_step=batch_step,
-            origins=origins,
-            origin_row=_origin_row(origin_specs, 5) if dq_origin else -1,
-        )
-        emit_seq_descs(
-            dk_desc,
-            maps,
-            data,
-            cu_k,
-            dk,
-            n_batch,
-            cutlass.Int64(dk.stride[1]),
-            1,
-            slot_base=MAP_DK_THD * n_batch,
-            first_batch=warp,
-            batch_step=batch_step,
-            origins=origins,
-            origin_row=-1 if partial_dkv else _origin_row(origin_specs, 6),
-        )
-        emit_seq_descs(
-            dv_desc,
-            maps,
-            data,
-            cu_k,
-            dv,
-            n_batch,
-            cutlass.Int64(dv.stride[1]),
-            1,
-            slot_base=MAP_DV_THD * n_batch,
-            first_batch=warp,
-            batch_step=batch_step,
-            origins=origins,
-            origin_row=-1 if partial_dkv else _origin_row(origin_specs, 7),
-        )
+        for m in cutlass.range_constexpr(MAP_COUNT_THD):
+            desc, cu0, tensor, slot, origin_row = maps_spec[m]
+            emit_seq_descs(
+                desc,
+                maps,
+                data,
+                cu0,
+                tensor,
+                n_batch,
+                cutlass.Int64(tensor.stride[1]),
+                1,
+                slot_base=slot * n_batch,
+                first_batch=((warp + (warps - m)) * _INV_MAPS_MOD_WARPS) % warps,
+                batch_step=cutlass.Int32(warps),
+                origins=origins,
+                origin_row=origin_row,
+            )
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
 
 

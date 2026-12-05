@@ -2137,6 +2137,12 @@ SM100_BIAS_D_SHAPES = frozenset(
     shape for shape in SM100_F16_SMALL_D_SHAPES if any(sm100_bias_resident_tiles(shape[0], cga) > 0 for cga in SM100_SMALL_D_CGAS[shape])
 )
 
+# The shapes whose operands leave a staged block no SMEM -- the 128-wide tile, the D192/V128 multi-Q body and the D256 lookahead
+# body: the bias is read per lane from GMEM (``BIAS_MODE_GMEM``) and the per-key kv_mask stages nothing.
+SM100_GMEM_BIAS_D_SHAPES = frozenset({(128, 128), (192, 128), (256, 256)})
+# Every shape that serves a bias or a kv_mask on this line.
+SM100_MASKED_D_SHAPES = SM100_BIAS_D_SHAPES | SM100_GMEM_BIAS_D_SHAPES
+
 
 @dataclass(frozen=True)
 class CfgD32(CfgD128):
