@@ -200,6 +200,26 @@ THD independent-origins cases, the declines for D96 and FP8 K/V, and the explici
 (with engine 20574, D256 prefill), the BI suite with `test_sdpa_fwd_decode_d128_sm100.py` passed on a B300 SXM6 AC
 (driver 620.70.10): **213 passed, 7 skipped**.
 
+With the V-tail rows bounded to the last live page and THD units ranked by key length (engine 20572), the BI suite
+passed on a B200 (cc 10.0, cuDNN 9.24.0): **50 passed, 7 skipped**, and on a B300 SXM6 AC (cc 10.3, driver 615.71.10,
+cuDNN 9.24.0): **50 passed, 7 skipped**. On the B300, the O bytes of every offered plan over six paged and ragged
+prefill shapes (chunked and ragged mixed batches, single sequences at 517 / 777 / 64 keys, eight 64-token sequences)
+matched the previous kernel's bytes: 26 of 26 digests.
+
+FP8 K/V (E4M3 / E5M2 K/V with FP16 / BF16 Q and O, D64 and D128, engine 20572 only; the swap-AB and D256 rows decline
+FP8) is covered by `test_phases_agree_fp8_kv`, `test_phases_agree_fp8_kv_with_sink_and_window`, the E4M3 legs of
+`test_batch_composition_plans_and_replay` and `test_every_plan_matches_the_fused_rows`, and
+`test_fp8_kv_raw_slots_under_warm_stress`. On 2026-12-04 the full BI suite passed on a cc 10.0 part (148 SMs, PyTorch
+2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0): **63 passed, 7 skipped**, and the every-plan and warm-stress selection
+**5 passed**. On a B300 SXM6 AC (cc 10.3, 148 SMs, same stack) `-k "fp8 or e4m3 or every_plan or warm_stress"`
+passed: **21 passed**. Warm stress saw 0 wrong of 6000 launches on both parts and its control failed 200 of 200; the
+kernel runs one thread block per SM, below the control's geometry, so the zero bounds little.
+
+With pages of 1, 2 and 4 keys on engine 20573 (the gather stage), `test_small_pages_keep_the_page16_rows` (decode and
+multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw bytes equal to page 16) passed on a B200
+(9 passed), and the BI suite with the D128 / D256 decode and live-columns suites passed on a B300 SXM6 AC (driver
+620.70.10, cuDNN 9.24.0): **322 passed, 75 skipped**.
+
 With the per-row `key_mask` input (engines 20572 and 20573, D64 / D128, dense or padded Q), the key-mask cases
 (a causal-pattern mask stores the causal bytes; hashed key-set masks across phases, every plan, CUDA Graph replay, a
 keyless row and the FP64 reference; THD declined) passed on a cc 10.0 part, and the BI suite with the D128 / D256 decode,
@@ -253,6 +273,39 @@ four input and output sets. From `test/python`, run
 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" python -m pytest -n0 -m L0 \
     sdpa/frost/test_sdpa_fwd_split_sm90_determinism.py sdpa/frost/test_sdpa_fwd_paged_sm90.py \
     -k 'd64_decode_graph_replay or d64-g8-decode'
+```
+
+### SM90 whole-group PackGQA, THD-Q over paged KV
+
+| Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
+|---|---|---|---|---|
+| 20540, THD queries over paged KV, a group that does not divide the 64-row tile packed whole | FP16, BF16 | O and natural-log FP32 Stats | Byte-identical | Byte-identical at fixed split count |
+
+The cases are G6 unsplit and G5 at three splits, both D128 with a 16-token Q envelope and per-head sinks. At G6 a tile
+holds ten tokens, so a 16-token sequence spans two tiles and the dead rows of the first tile name live tokens of the
+second. O and Stats matched an independent FP64 reference. The checks cover 4-fold replay, reordering, duplication,
+an empty sequence, an 81-sequence batch, a changed neighbour, and the packed capacity tail and Q bytes left untouched.
+
+On H100 NVL (cuDNN 9.29.0, CuTe DSL 4.8.0, Torch 2.14.1+cu130), both cases passed every replay and batch check. They
+reached the golden step and skipped there, because no golden is recorded for that runtime. From `test/python`, run
+
+```bash
+python -m pytest -n0 -m L0 sdpa/frost/test_sdpa_fwd_paged_thd_sm90_determinism.py -k whole
+```
+
+The batch-invariant class (engine 20571) runs the same whole-group pack:
+
+| Engine and layout | Datatypes | Outputs | Replay | Batch invariance |
+|---|---|---|---|---|
+| 20571, dense Q and THD Q over paged KV, multi-token decode, G5 and G6 packed whole | BF16 | O and natural-log FP32 Stats | Covered by the class suite | Byte-identical to the THD fused prefill rows under every offered plan |
+
+`test_whole_group_pack_matches_the_fused_rows` runs 4- to 16-token decode segments, some of which cross a tile edge.
+It covers every plan the note offers: packed or unpacked, fused or split by absolute chunk. It compares each row
+byte for byte with the THD fused prefill rows, which matched an FP64 reference. On H100 NVL (cuDNN 9.29.0, CuTe DSL
+4.8.0, Torch 2.14.1+cu130), G5 and G6 both passed. From `test/python`, run
+
+```bash
+python -m pytest -n0 -m L0 sdpa/frost/test_sdpa_fwd_bi.py -k whole_group
 ```
 
 ### Grouped GEMM int64 offsets (2026-12-01)
@@ -3545,8 +3598,8 @@ cancellation-sensitive scalar.
 
 Measured runtime: NVIDIA B300 SXM6 AC, SM103, 148 SMs; JAX/JAXlib 0.9.1,
 CuTe DSL 4.8.1 cu13, Torch 2.12.1+cu130, frontend 1.33, cuDNN backend `92000`,
-TVM FFI 0.1.12, and driver API `13040` (driver `615.71.10`). The CUDA 13.4
-compiler module is `cutlass._mlir._mlir_libs._cutlass_ir`.
+TVM FFI 0.1.12, and driver API `13040` (driver `615.71.10`). The CuTe DSL
+compiler module was built for CUDA 13.4.
 The binding revision is `d3478d01`, based on `fb53e410`. The eight replay and
 reference cases ran at `dbd28763`. Native Torch parity passed one case in
 50.65 s. Golden recording passed four BF16 cases plus the long Mamba-2 rerun

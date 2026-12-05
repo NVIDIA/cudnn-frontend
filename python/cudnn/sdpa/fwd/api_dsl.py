@@ -58,6 +58,8 @@ from cudnn.sdpa.fwd.config_sm90 import (
     declared_features as _sm90_declared_features,
     d128_decline as _sm90_d128_decline,
     head_dims_mismatch as _sm90_head_dims_mismatch,
+    pack_group as _sm90_pack_group,
+    packs_whole_group as _sm90_packs_whole_group,
     pick_flavor as _sm90_pick_flavor,
     validate_params as _sm90_validate_params,
 )
@@ -2875,10 +2877,13 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 (int(d_qk), int(d_v)) == (512, 512) and (self.cga != 2 or self.thd or self.gate_desc is not None),
                 "native mixed D512 requires dense Q, two CTAs and no gate",
             )
-            mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512)) if self._device_cc == (10, 7) else ((128, 128),)
+            if self._device_cc == (10, 7):
+                mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512))
+            else:
+                mixed_kv_flavors = ((64, 64), (128, 128)) if self.batch_invariant else ((128, 128),)
             self._not_implemented_error_if(
                 major != 10 or (int(d_qk), int(d_v)) not in mixed_kv_flavors,
-                "mixed half-Q/FP8-KV requires SM100/SM103 D128 or native SM107 D64/D128/D256/D512 prefill",
+                "mixed half-Q/FP8-KV requires SM100/SM103 D128 (D64 too in the batch-invariant class) or native SM107 D64/D128/D256/D512 prefill",
             )
             self._not_implemented_error_if(
                 self._device_cc == (10, 7) and (int(d_qk), int(d_v)) == (64, 64) and self.thd and self.split_kv > 1,
@@ -3759,8 +3764,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # has_sink composes with paged KV (epilogue fold vs. loader); the
             # split x sink exclusion below is the only sink gate on this path.
             p = self.paged_page_size
+            # Pages of 1 / 2 / 4 keys: the batch-invariant swap-AB decode body's gather stage (engines.Capabilities.small_pages
+            # admits it; the other bodies' config factories still refuse them).
+            small_page = self.batch_invariant and p in (1, 2, 4)
             self._value_error_if(
-                p % 8 != 0 or (p < _SM100_TILE_N and _SM100_TILE_N % p != 0) or (p > _SM100_TILE_N and p % _SM100_TILE_N != 0),
+                not small_page and (p % 8 != 0 or (p < _SM100_TILE_N and _SM100_TILE_N % p != 0) or (p > _SM100_TILE_N and p % _SM100_TILE_N != 0)),
                 f"page_size {p} must be a multiple of 8 that divides {_SM100_TILE_N} or is a multiple of it",
             )
             self._not_implemented_error_if(
@@ -6365,8 +6373,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self.thd and sched != SCHED_NATURAL,
             "SM90 SDPA: THD walks its live units with the natural single-tile work decoder; SCHED_LPT and SCHED_LPT_L2 are dense-only",
         )
+        windowed = band.get("window_left") is not None or band.get("window_right") is not None
+        pack_whole = (
+            self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, windowed)
+        )
         self._not_implemented_error_if(
-            self.pack_gqa and not pack_gqa_supported(h_q, h_kv, tile_m, partial=True),
+            self.pack_gqa and not (pack_whole or pack_gqa_supported(h_q, h_kv, tile_m, partial=True)),
             f"SM90 {_flavor_tag(self.flavor).upper()} PackGQA requires a head ratio sharing a factor with tile_m={tile_m}",
         )
 
@@ -6374,7 +6386,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         self._not_implemented_error_if(self.split_kv > 1 and max(b, h_q) > 65535, "SM90 split combine requires batch and heads at most 65535")
         self._not_implemented_error_if(self.thd and b * self.split_kv > 65535, "SM90 THD launches batch * split_kv on grid z, at most 65535")
         if self.split_kv > 1:
-            pack_g = pack_gqa_group_size(h_q // h_kv, tile_m, partial=True) if self.pack_gqa else 1
+            pack_g = _sm90_pack_group(h_q // h_kv, pack_whole, tile_m) if self.pack_gqa else 1
             packed_heads = h_q // pack_g
             tokens_per_tile = tile_m // pack_g
             units = b * packed_heads * ((s_q + tokens_per_tile - 1) // tokens_per_tile)
@@ -6404,6 +6416,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             qh_per_kh=h_q // h_kv,
             split_kv=self.split_kv,
             sched_policy=sched,
+            pack_whole=pack_whole,
             scale_mode=scale_mode,
             seq_q_lens_present=self.seq_q_lens_present,
             seq_kv_lens_present=self.seq_kv_lens_present,

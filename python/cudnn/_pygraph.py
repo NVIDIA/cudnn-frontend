@@ -3141,7 +3141,7 @@ class pygraph:
 
     def deserialize(self, *args, **kwargs) -> None:
         """Deserialize a graph. This is the one genuinely ambiguous classic
-        overload -- ``(data)`` or ``(handle, data, enforce_precompiled=...)`` --
+        overload -- ``(data)`` or ``(handle, data, enforce_precompiled=..., run_warmup=...)`` --
         so it stays a passthrough. The handle can arrive as the first positional
         or as the ``handle_`` keyword (the pybind overload's name); unwrap a
         Handle to its backend int and leave the ``data`` blob (the other overload)
