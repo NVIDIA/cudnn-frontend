@@ -23,6 +23,7 @@ import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_helpers.warp_reduce import warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes, OperandMajorMode
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
@@ -1278,7 +1279,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
             amax_smem[warp_idx] = cutlass.Float32(warp_amax)
 
         # Ensure all epilogue warps complete their writes before block reduction
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
         # Block-level reduction: only first epilogue warp's lane 0 handles this
         if warp_idx == self.epilog_warp_id[0] and cute.arch.lane_idx() == 0:
@@ -1323,7 +1324,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
         )
         # Fence and barrier to make sure shared memory store is visible to TMA store
         cute.arch.fence_proxy("async.shared", space="cta")
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
         # TMA store smem to global memory
         if warp_idx == self.epilog_warp_id[0]:
             if is_valid_output_tile:
@@ -1335,7 +1336,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
             # Fence and barrier to make sure shared memory store is visible to TMA store
             c_pipeline.producer_commit()
             c_pipeline.producer_acquire()
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
     @cute.jit
     def quant_sfd_row(
@@ -1937,7 +1938,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
 
-                self.sched_sync_barrier.arrive_and_wait()
+                named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
 
@@ -1951,7 +1952,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            self.sched_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -2195,7 +2196,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
             #
             # Retrieving tensor memory ptr and make accumulator tensor
             #
@@ -2513,7 +2514,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -3073,7 +3074,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
                             )
                         # Fence and barrier to make sure shared memory store is visible to TMA store
                         cute.arch.fence_proxy("async.shared", space="cta")
-                        self.epilog_sync_barrier.arrive_and_wait()
+                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                         if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "gate_then_up" and not self.generate_c):
                             if subtile_idx == self.iter_acc_early_release_in_epilogue:
                                 # D stores consume both fragments when C is omitted.
@@ -3102,7 +3103,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
                             # The next subtile overwrites sD/sD_col[(n + 1) % num_d_stage]: wait until the TMA store that
                             # last read that buffer is done reading (cp.async.bulk.wait_group.read num_d_stage - 1).
                             d_pipeline.producer_acquire()
-                        self.epilog_sync_barrier.arrive_and_wait()
+                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
                 #
                 # Async arrive accumulator buffer empty
@@ -3132,7 +3133,7 @@ class BlockScaledMoEGroupedGemmGluKernel:
             # Dealloc the tensor memory buffer
             #
             tmem.relinquish_alloc_permit()
-            self.epilog_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
             tmem.free(tmem_ptr)
             #
             # Wait for C/D store complete
