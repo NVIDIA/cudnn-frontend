@@ -370,9 +370,12 @@ def _is_streamk_decode(name):
     return name.startswith("eng8_") and ("k38=1" in knobs or "k24=35" in knobs)
 
 
-def test_streamk_decode_config_is_declined_under_overrides():
+@pytest.mark.parametrize("causal_bottom_right", [False, True], ids=["unmasked", "causal_bottom_right"])
+def test_streamk_decode_config_is_declined_under_overrides(causal_bottom_right):
     """The streamK decode config splits KV by the declared s_kv and ignores an execute-time override (#3224: max abs
-    error ~0.5 on every cuDNN from 9.21 to 9.30). It must not build; every config that builds serves the override."""
+    error ~0.5 on every cuDNN from 9.21 to 9.30). It must not build; every config that builds serves the override.
+    A bottom-right causal band masks nothing on one query row and the expansion drops it (band_masks_nothing), so that
+    graph reaches the backend unmasked as well."""
     b, h_q, h_kv, d, s_kv_max, s_kv = 2, 8, 2, 128, 4096, 1024
     dt = cudnn.data_type.BFLOAT16
     g = pygraph(
@@ -385,7 +388,7 @@ def test_streamk_decode_config_is_declined_under_overrides():
     q_t = g.tensor(name="q", dim=[b, h_q, 1, d], stride=[h_q * d, d, d, 1], data_type=dt)
     k_t = g.tensor(name="k", dim=kv_dim, stride=kv_stride, data_type=dt)
     v_t = g.tensor(name="v", dim=kv_dim, stride=kv_stride, data_type=dt)
-    o_t, _ = g.sdpa(q_t, k_t, v_t, is_inference=True, attn_scale=1.0 / math.sqrt(d))
+    o_t, _ = g.sdpa(q_t, k_t, v_t, is_inference=True, attn_scale=1.0 / math.sqrt(d), use_causal_mask_bottom_right=causal_bottom_right)
     o_t.set_output(True).set_data_type(dt)
     g.validate()
     g.build_operation_graph()
