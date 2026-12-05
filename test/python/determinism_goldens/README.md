@@ -4,6 +4,17 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM90 KDA steep-decay forward (2026-12-05)
+
+`kda_hopper_cuda` forward now handles unfloored log gates whose factored inverse-decay operands overflow. The tests compare against an fp64 reference, include -16/-91 gates, ragged lengths, nonzero initial state, replay and packed-vs-alone raw-byte comparisons. Backward is unchanged.
+
+A separate public-API diagnostic at T=4, H=2 with -91 log gates produced finite forward output and final state, but the existing backward produced NaN gradients for Q/K/V, gates, beta and initial state. The call was not rejected. This characterizes the forward-only boundary; it is not a passing steep-backward test. Training with unfloored steep decay still requires a qualified backward or bounded safe gates.
+
+- Fixed branch: **68 passed** in 34.61s on H100 PCIe (114 SMs), including the Hopper routing suite, steep forward cases, both existing precision suites and warm stress. Runtime: PyTorch 2.13.0+cu130, cuDNN 9.20, CuTe DSL 4.8.0.
+- Unfixed baseline: **5 failed** steep cases with NaN outputs, 2 passed and 18 deselected.
+- Golden: `05d2e03af58cbef8/kda-sm90-steep-fwd-bf16.json`; the two existing precision goldens were also recorded for this runtime.
+- Command: `python -m pytest -q linear_attention/hopper/test_kda_sm90_cuda.py linear_attention/hopper/test_kda_sm90_precision.py linear_attention/hopper/test_kda_sm90_local_precision.py` from `test/python`, with `CUBLAS_WORKSPACE_CONFIG=:4096:8` and `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"`.
+
 ### SM100 packed THD FP8 pair backward (2026-12-02 PT)
 
 Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and

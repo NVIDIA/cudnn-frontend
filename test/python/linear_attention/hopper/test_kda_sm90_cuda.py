@@ -28,6 +28,8 @@ import torch
 
 import cudnn  # noqa: F401 -- import-order requirement, see test/python/conftest.py
 from cudnn.linear_attention import kimi_delta_attention
+from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
+from linear_attention.reference_kda import kda_reference
 
 pytestmark = [
     pytest.mark.L0,
@@ -326,3 +328,94 @@ def test_in_kernel_gate_masks_the_partial_tail(seq_lens):
 
     torch.testing.assert_close(fused_o.float(), ref_o.float(), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(fused_fs, ref_fs, atol=2e-2, rtol=2e-2)
+
+
+@requires_hopper
+@pytest.mark.parametrize(
+    "magnitude,length",
+    [(16, 1), (16, 4), (16, 8), (16, 16), (16, 64), (91, 1), (91, 4)],
+    ids=["m16_t1", "m16_t4", "m16_t8", "m16_t16", "m16_t64", "m91_t1", "m91_t4"],
+)
+def test_steep_log_gate_matches_fp64(magnitude, length):
+    """Unfloored log gates must not overflow the factored inverse-decay operand."""
+    gen = torch.Generator(device="cuda").manual_seed(20261205 + length)
+    heads = 2
+    q = torch.randn(length, heads, 128, generator=gen, device="cuda", dtype=torch.float32)
+    k = torch.randn(length, heads, 128, generator=gen, device="cuda", dtype=torch.float32)
+    q = torch.nn.functional.normalize(q, dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(k, dim=-1).bfloat16()
+    v = torch.randn(length, heads, 128, generator=gen, device="cuda", dtype=torch.bfloat16)
+    gate = torch.full((length, heads, 128), -float(magnitude), device="cuda", dtype=torch.float32)
+    beta = torch.full((length, heads), 0.5, device="cuda", dtype=torch.float32)
+    cu = torch.tensor([0, length], device="cuda", dtype=torch.int32)
+
+    out, final_state = kimi_delta_attention(q, k, v, gate, beta, cu, output_final_state=True, plan_name=ENGINE)[:2]
+    ref_out, ref_final_state = kda_reference(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), gate.unsqueeze(0), beta.unsqueeze(0), cu_seqlens=cu)
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(final_state).all()
+    torch.testing.assert_close(out.float(), ref_out[0].float(), atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(final_state, ref_final_state.float(), atol=3e-2, rtol=3e-2)
+
+
+@requires_hopper
+def test_steep_log_gate_varlen_replay_batch_and_golden():
+    """The direct steep path preserves state, packing, replay and the reference."""
+    lengths = (16, 4, 8)
+    total = sum(lengths)
+    heads = 2
+    gen = torch.Generator(device="cuda").manual_seed(20261207)
+    q = torch.randn(total, heads, 128, generator=gen, device="cuda", dtype=torch.float32)
+    k = torch.randn(total, heads, 128, generator=gen, device="cuda", dtype=torch.float32)
+    q = torch.nn.functional.normalize(q, dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(k, dim=-1).bfloat16()
+    v = torch.randn(total, heads, 128, generator=gen, device="cuda", dtype=torch.bfloat16)
+    gate = torch.full((total, heads, 128), -16.0, device="cuda", dtype=torch.float32)
+    beta = torch.full((total, heads), 0.5, device="cuda", dtype=torch.float32)
+    initial_state = torch.randn(len(lengths), heads, 128, 128, generator=gen, device="cuda", dtype=torch.float32)
+    cu = torch.tensor([0, 16, 20, 28], device="cuda", dtype=torch.int32)
+    inputs = {"q": q, "k": k, "v": v, "gate": gate, "beta": beta, "initial_state": initial_state, "cu": cu}
+
+    def run(current):
+        out, final_state = kimi_delta_attention(
+            current["q"],
+            current["k"],
+            current["v"],
+            current["gate"],
+            current["beta"],
+            current["cu"],
+            initial_state=current["initial_state"],
+            output_final_state=True,
+            batch_invariant=True,
+            plan_name=ENGINE,
+        )[:2]
+        return {"out": out, "final_state": final_state}
+
+    before = snapshot(inputs)
+    actual = assert_replays(lambda: run(inputs), repeats=3)
+    out, final_state = actual["out"], actual["final_state"]
+    assert_bitwise(inputs, before, "inputs changed")
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(final_state).all()
+
+    alone = dict(inputs)
+    alone.update(q=q[:16], k=k[:16], v=v[:16], gate=gate[:16], beta=beta[:16], initial_state=initial_state[:1], cu=cu[[0, 1]])
+    alone_result = run(alone)
+    alone_out, alone_state = alone_result["out"], alone_result["final_state"]
+    assert_bitwise(
+        {"out": alone_out, "final_state": alone_state},
+        {"out": out[:16], "final_state": final_state[:1]},
+        "first sequence alone vs packed",
+    )
+
+    ref_out, ref_state = kda_reference(
+        q.unsqueeze(0),
+        k.unsqueeze(0),
+        v.unsqueeze(0),
+        gate.unsqueeze(0),
+        beta.unsqueeze(0),
+        initial_state=initial_state,
+        cu_seqlens=cu,
+    )
+    torch.testing.assert_close(out.float(), ref_out[0].float(), atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(final_state, ref_state.float(), atol=3e-2, rtol=3e-2)
+    assert_golden("kda-sm90-steep-fwd-bf16", inputs, actual)
