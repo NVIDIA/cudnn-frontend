@@ -200,6 +200,11 @@ THD independent-origins cases, the declines for D96 and FP8 K/V, and the explici
 (with engine 20574, D256 prefill), the BI suite with `test_sdpa_fwd_decode_d128_sm100.py` passed on a B300 SXM6 AC
 (driver 620.70.10): **213 passed, 7 skipped**.
 
+With the per-row `key_mask` input (engines 20572 and 20573, D64 / D128, dense or padded Q), the key-mask cases
+(a causal-pattern mask stores the causal bytes; hashed key-set masks across phases, every plan, CUDA Graph replay, a
+keyless row and the FP64 reference; THD declined) passed on a cc 10.0 part, and the BI suite with the D128 / D256 decode,
+live-columns and pointer-ABI suites passed on a B300 SXM6 AC (driver 615.71.10, cuDNN 9.24.0): **374 passed, 83 skipped**.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
