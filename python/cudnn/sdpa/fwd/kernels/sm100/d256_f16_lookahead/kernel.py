@@ -311,6 +311,10 @@ SMEM_LAYOUT_GATE = _GG.layout_enum
 # them per launch) -- a slot named by %smid would not be owned: SM IDs may be sparse, and %smid can change after
 # preemption. One CTA per SM is resident (TMEM is full), so one slot per SM always leaves a free one.
 BI = bool(CFG.BI)
+# The soft-capped member of the class (TemplateParams.soft_cap_ca / soft_cap_c), as the single-Q body applies it.
+SOFT_CAP = getattr(PARAMS, "soft_cap_ca", 0.0) > 0
+if SOFT_CAP and not BI:
+    raise ValueError("logits_soft_cap: the batch-invariant lookahead placement")
 BI_CT = int(CFG.BI_CHUNK_TILES)
 BI_LOCK_WORDS = bi_lock_words(CFG.BI_OM_SLOTS) if BI else 0
 if BI and (CFG.CTA_MMA != 2 or CFG.HALF_FUSED_CORR_SPLIT_P or SPLIT_KV != 1 or EPILOGUE_GATE):
@@ -1515,7 +1519,10 @@ def _softmax_bi_tile(
 ):
     """One KV tile of the batch-invariant class, op for op the single-Q body's: raw scores, the lazy max in scaled units,
     ``p = ex2(fma(s, c, -m_safe))``, the row sum as two 64-key sigma trees added, ``l = fma(l, alpha, r)`` as one FFMA2. A
-    chunk-first tile hands the finished chunk's ``(l, m)`` to the correction warps beside its alpha and restarts the fold."""
+    chunk-first tile hands the finished chunk's ``(l, m)`` to the correction warps beside its alpha and restarts the fold.
+    The soft-capped member caps the raw scores ahead of the mask and reads ``fp32(cap * log2(e))`` as the exponent constant."""
+    if cutlass.const_expr(SOFT_CAP):
+        scale_log2 = cutlass.Float32(PARAMS.soft_cap_c)
     CHUNK = 64
     N_CHUNKS = CFG.N_BMM2_CHUNKS
     neg_inf = cutlass.Float32(float("-inf"))
@@ -1543,6 +1550,9 @@ def _softmax_bi_tile(
     p_addr_base = tmem_base + p_off_rt
     s0 = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(s_addr_base, cutlass.Float32), num=CHUNK)
     s1 = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(s_addr_base + cutlass.Int32(CHUNK), cutlass.Float32), num=CHUNK)
+    if cutlass.const_expr(SOFT_CAP):
+        s0 = bi_arith.soft_cap(s0, PARAMS.soft_cap_ca, CHUNK)
+        s1 = bi_arith.soft_cap(s1, PARAMS.soft_cap_ca, CHUNK)
     if cutlass.const_expr(masked):
         kv_col_base = kv_loop * cutlass.Int32(CFG.TILE_N)
         causal_diag = eff_seqlen_kv - eff_seqlen_q if cutlass.const_expr(CFG.BOTTOM_RIGHT) else None

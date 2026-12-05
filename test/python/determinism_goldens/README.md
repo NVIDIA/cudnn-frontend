@@ -156,6 +156,12 @@ dense, HND and NHD paged K/V, against an FP64 reference with the scales), its L1
 **94 passed, 7 skipped**, and on the cc 10.3 part (72 SMs): **94 passed, 7 skipped**. Warm stress of the scale ring saw 0
 wrong of 6000 launches on both parts.
 
+The soft-capped member (`logits_soft_cap`; every placement of the class: single-Q, swap-AB decode and the D256 lookahead) is
+covered by `test_phases_agree_soft_cap` (D128 / D256: every phase, layout and placement stores the same rows, within the
+`tanh.approx` bound of an FP64 reference), its L1 sink + window form at D64 / D128 / D256, and `test_soft_cap_values`. On
+2026-12-05 the full BI suite passed on the cc 10.0 part (148 SMs, same stack): **104 passed, 7 skipped**, and on the cc
+10.3 part (72 SMs): **104 passed, 7 skipped**.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```

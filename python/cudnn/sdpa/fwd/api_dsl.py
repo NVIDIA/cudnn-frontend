@@ -11,6 +11,7 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import struct
 import os
 from abc import abstractmethod
 from contextlib import contextmanager, nullcontext
@@ -1160,6 +1161,9 @@ class SdpaFwdDsl(APIBase):
         # APPENDED: the V block scales are in a paged cache's 4-token swizzle (within each group of four tokens of a page and
         # head, block b of token t at token (t // 4) * 4 + b // (n / 4), block (b % (n / 4)) * 4 + t % 4, n = d / 16).
         kv_sf_v_swizzled: bool = False,
+        # APPENDED: sdpa(logits_soft_cap=cap): the scores are cap * tanh(scale * q.k / cap), the mask applied after the cap.
+        # Served by the SM100 / SM103 batch-invariant single-Q body; every other adapter refuses it.
+        logits_soft_cap: Optional[float] = None,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1399,6 +1403,9 @@ class SdpaFwdDsl(APIBase):
         self.kv_sf_k_desc = self._make_tensor_desc(sample_kv_sf_k, name="sf_k")
         self.kv_sf_v_desc = self._make_tensor_desc(sample_kv_sf_v, name="sf_v")
         self.kv_sf_v_swizzled = bool(kv_sf_v_swizzled)
+        self.logits_soft_cap = None if not logits_soft_cap else float(logits_soft_cap)
+        if self.logits_soft_cap is not None and not isinstance(self, SdpaFwdDslSm100):
+            raise NotImplementedError("logits_soft_cap is applied by the SM100 / SM103 batch-invariant class")
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -4284,6 +4291,27 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         (its ``split_kv`` argument) is the facts-level twin; keep the two in lockstep."""
         return self._gate_in_combine_for(self.s_q_max, self.h_q, self.h_kv)
 
+    def _soft_cap_template_fields(self) -> dict:
+        """The soft-capped member's two constants for the template (empty when uncapped): ``soft_cap_ca = fp32(scale / cap)``
+        and ``soft_cap_c = fp32(cap * log2(e))``, each formed in double precision and rounded once to binary32."""
+        cap = getattr(self, "logits_soft_cap", None)
+        if cap is None:
+            return {}
+        self._not_implemented_error_if(
+            not self.batch_invariant or self._device_cc not in ((10, 0), (10, 3)),
+            "logits_soft_cap is applied by the SM100 / SM103 batch-invariant class",
+        )
+
+        def fp32(x: float) -> float:
+            return struct.unpack("f", struct.pack("f", x))[0]
+
+        ca, c = fp32(float(self.scale_softmax) / cap), fp32(cap * math.log2(math.e))
+        self._value_error_if(
+            not (ca > 0 and math.isfinite(ca) and c > 0 and math.isfinite(c)),
+            f"logits_soft_cap {cap} with attn_scale {self.scale_softmax} leaves the binary32 range",
+        )
+        return dict(soft_cap_ca=ca, soft_cap_c=c)
+
     def _decode_q_tile(self) -> int:
         """N extent of the decode tile (config_sm100.decode_d256_q_tile) when this
         plan lowers onto the d256 decode tile -- sm100/d256_f16_swap_ab/kernel.py on the
@@ -4476,6 +4504,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             dtype_qkv=_SM100_DTYPE_QKV_CODE[self.dtype],
             dtype_kv=DTYPE_KV_NVFP4 if self._nvfp4_kv else _SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
             kv_token_scale=int(getattr(self, "_token_scaled_kv", False)),
+            **self._soft_cap_template_fields(),
             # A quantized-O split compiles the kernel to write HALF partials;
             # the combine performs the single cast to the real O dtype.
             dtype_o=(_SM100_DTYPE_QKV_CODE[torch.float16] if self._quantized_split() else self._dtype_o_code),

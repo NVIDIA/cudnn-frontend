@@ -398,6 +398,12 @@ class TemplateParams:
     # batch-invariant class of its own. Served by the batch-invariant single-Q body over FP8 K/V; 0 renders every record
     # byte-identically.
     kv_token_scale: int = 0
+    # The soft-capped member of the batch-invariant class (APPENDED): every score is s' = tanh.approx(mul(s, soft_cap_ca)) and
+    # the softmax runs over s' with soft_cap_c in place of scale * log2(e) -- ``soft_cap_ca = fp32(scale / cap)`` and
+    # ``soft_cap_c = fp32(cap * log2(e))``, each formed in double precision and rounded once. 0.0 / 0.0 is uncapped and
+    # renders every record byte-identically.
+    soft_cap_ca: float = 0.0
+    soft_cap_c: float = 0.0
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -455,6 +461,10 @@ def _validate_params(
         raise ValueError(
             f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half, FP8 or NVFP4 K/V) and lookahead (D256, half K/V) bodies"
         )
+    if (k.soft_cap_ca or k.soft_cap_c) and not (k.batch_invariant and k.soft_cap_ca > 0 and k.soft_cap_c > 0):
+        raise ValueError(f"{flavor}: logits_soft_cap is applied by the batch-invariant bodies (positive constants)")
+    if (k.soft_cap_ca or k.soft_cap_c) and k.kv_token_scale:
+        raise ValueError(f"{flavor}: logits_soft_cap and per-token K/V scales are separate members of the batch-invariant class")
     if k.kv_token_scale and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)):
         raise ValueError(f"{flavor}: per-token K/V scales are applied by the batch-invariant single-Q body over FP8 K/V")
     if k.causal_exclude_own_block:

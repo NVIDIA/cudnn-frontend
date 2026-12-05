@@ -475,6 +475,14 @@ or causal flag, does not enable masking.
 
 - **Stats in base 2** (`stats_use_log2`): Returns `stats` as $\log_2(e)\,[\max + \ln(\sum e^{s - \max})]$ rather than the natural-log default. The value is exactly the natural-log stats times $\log_2 e$, so it is a convention switch, not a different quantity; the backward pass is unaffected and continues to take natural-log stats.
 
+#### Logit soft cap (`logits_soft_cap`, python engines only)
+
+`sdpa(..., logits_soft_cap=cap)` (a positive float; `None` or `0` leaves the scores uncapped) caps every score as
+$\text{cap} \cdot \tanh(\text{attn\_scale} \cdot q \cdot k / \text{cap})$, the formula of Gemma-2 and Grok-style models, and
+the masks apply after the cap. `stats` is the log-sum-exp of the capped scores. The cuDNN backend has no field for it: the
+SM100 / SM103 batch-invariant class (`BATCH_INVARIANT` note, a static positive `attn_scale`) applies it with
+`tanh.approx.f32`, at every head dim, layout and placement of the class, and every other configuration declines the graph.
+
 #### Per-key mask (`kv_mask`, python engines only)
 
 `kv_mask` is an optional input tensor of shape $(1 \mid B, 1, 1, S_{kv})$ (one entry per key, contiguous along $S_{kv}$; a

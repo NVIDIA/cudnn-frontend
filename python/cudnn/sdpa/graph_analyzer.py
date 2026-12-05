@@ -363,6 +363,9 @@ class SdpaGraphFacts:
     kv_token_scaled: bool = False
     # sdpa(sf_v_swizzled=True): the V block scales are in a paged cache's 4-token swizzle (see _pygraph._CAPTURED_OPS).
     kv_sf_v_swizzled: bool = False
+    # sdpa(logits_soft_cap=cap): the scores are cap * tanh(scale * q.k / cap); None is uncapped. Numerics-changing, so a fact
+    # the rows that apply it gate on (Capabilities.logits_soft_cap).
+    logits_soft_cap: Optional[float] = None
     # Backward-only refs.
     do_t: Any = None
     dq_t: Any = None
@@ -1235,6 +1238,20 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
         # Both attributes describe the FORWARD softmax (its exponent arm, its scale contract); the backward
         # recomputes P from the forward's unscaled contract and no backward engine carries either arm.
         return replace(facts, invalid="cudnn.sdpa_backward: softmax_precision / attn_scale_prefolded are forward-only op attributes; leave them unset")
+    # logits_soft_cap: a positive finite cap (None / 0: uncapped). The rows that apply it form their constants from the
+    # static attn_scale at plan time.
+    cap_raw = node.params.get("logits_soft_cap")
+    if cap_raw is not None and not (isinstance(cap_raw, numbers.Real) and not isinstance(cap_raw, bool)):
+        return replace(facts, invalid=f"cudnn.sdpa: logits_soft_cap must be a number; got {cap_raw!r}")
+    if cap_raw is not None and cap_raw != 0:
+        cap = float(cap_raw)
+        if not (math.isfinite(cap) and cap > 0):
+            return replace(facts, invalid=f"cudnn.sdpa: logits_soft_cap must be positive and finite; got {cap_raw!r}")
+        if facts.is_backward:
+            return replace(facts, invalid="cudnn.sdpa_backward: logits_soft_cap is a forward-only op attribute")
+        if facts.dynamic_scale:
+            return replace(facts, invalid="cudnn.sdpa: logits_soft_cap needs a static attn_scale (the capped scores' constants are formed at plan time)")
+        facts = replace(facts, logits_soft_cap=cap)
     # sf_v_swizzled: a layout of an NVFP4 V's block scales inside the pages of a paged cache.
     swizzled_raw = node.params.get("sf_v_swizzled")
     swizzled = _as_bool_flag(swizzled_raw)

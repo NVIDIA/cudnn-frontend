@@ -792,6 +792,9 @@ class Capabilities:
     # d -> 1): each score times its key's K scale, each PV operand its probability times the key's V scale. A class member of
     # its own (the scales enter the softmax). APPENDED after nvfp4_kv_d_shapes (append-only contract above).
     token_scaled_kv_d_shapes: frozenset[tuple[int, int]] = frozenset()
+    # The row applies sdpa(logits_soft_cap=cap): every score is cap * tanh(scale * q.k / cap) ahead of the mask. A class
+    # member of its own. APPENDED after token_scaled_kv_d_shapes (append-only contract above).
+    logits_soft_cap: bool = False
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -2888,6 +2891,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if facts.has_epilogue_gate:
             # Two different epilogues own the O store (quantize + SF_O vs. O *= sigmoid(G)).
             return "block-scaled O (sf_o) cannot be combined with the fused epilogue gate"
+    if facts.logits_soft_cap is not None and not capabilities.logits_soft_cap:
+        return "logits_soft_cap is applied by the SM100 / SM103 batch-invariant rows"
+    if facts.logits_soft_cap is not None and facts.kv_token_scaled:
+        return "logits_soft_cap with per-token K/V scales is not a member of the batch-invariant class"
     if facts.kv_block_scaled and not _nvfp4_kv(capabilities, facts):
         return "NVFP4 K/V (FP4_E2M1 with sf_k / sf_v block scales) is served by the batch-invariant single-Q rows at D64 / D128 under half Q / O"
     if not facts.uniform_dtype and not _mixed_fp8_kv(capabilities, facts) and not _nvfp4_kv(capabilities, facts):
@@ -3585,6 +3592,8 @@ def _sm100_d192_half_specs():
         nvfp4_kv_d_shapes=bi_shapes,
         # The per-token-scaled FP8 member: its scales enter the scores and the PV operands.
         token_scaled_kv_d_shapes=bi_shapes,
+        # The soft-capped member: the scores go through cap * tanh(scale * q.k / cap) ahead of the mask.
+        logits_soft_cap=True,
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
         pack_gqa_d_shapes=bi_shapes,
@@ -3767,6 +3776,7 @@ def _sm100_d256_specs():
         cluster_reduces=frozenset({False}),
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
+        logits_soft_cap=True,
     )
     # The class's D256 prefill placement: the lookahead pair over dense, THD or paged layouts, fused only;
     # _sm100_bi_lookahead_owner.mismatch holds the rest.
@@ -3778,6 +3788,7 @@ def _sm100_d256_specs():
         zero_scale=False,  # the class needs a positive scale
         dynamic_scale=frozenset(),  # nor a runtime one: its sign is unknown at build
         batch_invariant=True,
+        logits_soft_cap=True,
     )
     return (
         EngineSpec(
@@ -5609,6 +5620,7 @@ def lower_dsl_prefill(
             else {}
         ),
         **({"kv_sf_v_swizzled": True} if facts.kv_sf_v_swizzled else {}),
+        **({"logits_soft_cap": facts.logits_soft_cap} if facts.logits_soft_cap is not None else {}),
     )
     # The immutable implementation selection is attached before support or
     # compilation; the shared host code consumes it without choosing again.

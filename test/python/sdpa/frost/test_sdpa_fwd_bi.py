@@ -246,7 +246,7 @@ def _store(parts, starts, gap):
     return out
 
 
-def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0)):
+def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), soft_cap=None):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages. ``gaps`` puts the
     Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence."""
     g, vp = _graph(dtype), {}
@@ -278,7 +278,7 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
         sink_t = sink.view(1, H_Q, 1, 1)
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, logits_soft_cap=soft_cap, **paging)
     starts_o, starts_st = _starts(q_lens, gaps[3]), _starts(q_lens, gaps[4])
     out = {"o": torch.empty(starts_o[-1], H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(starts_st[-1], H_Q, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim([b, H_Q, s_q, dv]).set_stride([s_q * H_Q * dv, dv, H_Q * dv, 1])
@@ -347,7 +347,7 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp, quant=None, nhd=False, v_sf
     return nodes, dict(paging, paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=max_pages * page)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, quant=None, nhd=False, v_sf_swizzled=False, token=None):
+def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, quant=None, nhd=False, v_sf_swizzled=False, token=None, soft_cap=None):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V (HND pages, or NHD with ``nhd``).
     ``quant`` (from :func:`_nvfp4_problem`) stores the requests' NVFP4 cache as K/V instead of their half values; ``token``
     (from :func:`_token_problem`) binds the FP8 cache's per-token K / V scales."""
@@ -394,7 +394,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, quant=No
         sink_t = sink.view(1, H_Q, 1, 1)
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, logits_soft_cap=soft_cap, **paging)
     out = {"o": torch.empty(b, H_Q, s_q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
@@ -415,7 +415,7 @@ def _assert_rows_equal(reference, rows, label):
         assert torch.equal(_bits(st), _bits(ref_st)), f"{label}: Stats bits differ at (request, token) {key}"
 
 
-def _reference(reqs, d, sink=None, window=None, token=None):
+def _reference(reqs, d, sink=None, window=None, token=None, soft_cap=None):
     """FP64 rows of every (request, token). A left band bound ``window`` shows the row its last ``window`` keys. ``token``
     (from :func:`_token_problem`): every score times its key's K scale, every value row times its key's V scale."""
     out = {}
@@ -426,6 +426,8 @@ def _reference(reqs, d, sink=None, window=None, token=None):
         if token is not None:
             s = s * token[r][0].double().repeat_interleave(g, 1).T[:, None, :]
             v = v.double() * token[r][1].double()[..., None]
+        if soft_cap is not None:
+            s = soft_cap * torch.tanh(s / soft_cap)
         qi, ki = torch.arange(n, device="cuda")[:, None], torch.arange(n, device="cuda")[None, :]
         masked = ki > qi
         if window is not None:
@@ -449,7 +451,7 @@ def _layout():
     return _thd if THD_Q else _dense
 
 
-def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
+def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None, soft_cap=None):
     """``kv_dtype`` "nvfp4": the phases run over the requests' NVFP4 cache and must store the rows of the reference,
     which runs over the cache's exact half values; NVFP4 K/V serves dense or padded queries only."""
     token = None
@@ -461,6 +463,8 @@ def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
         reqs, quant = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype), None
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     kw = dict(sink=sink, window=window)
+    if soft_cap is not None:
+        kw["soft_cap"] = soft_cap
     if token is not None:
         # The per-token member serves dense or padded queries: its reference is the dense layout's.
         kw["token"] = token
@@ -469,12 +473,14 @@ def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
         reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
     # Accuracy, against FP64. NVFP4 values reach 6x their block scale and the per-token scales grow the values, so the
     # bound of those members follows the output's magnitude.
-    exact = _reference(reqs, d, sink, window, token=token)
+    exact = _reference(reqs, d, sink, window, token=token, soft_cap=soft_cap)
     worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
     worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
     scaled = quant is not None or token is not None
     magnitude = max(1.0, max(o.abs().max().item() for o, _ in exact.values())) if scaled else 1.0
-    assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) * magnitude and worst_lse < 1e-4, (worst_o, worst_lse, magnitude)
+    # The soft cap's tanh.approx.f32 is good to ~2^-11 of the capped logit: up to cap * 2^-11 on a score and on the LSE.
+    lse_bound = 1e-4 if soft_cap is None else 1e-4 + soft_cap * 2.0**-11
+    assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) * magnitude * (2 if soft_cap else 1) and worst_lse < lse_bound, (worst_o, worst_lse, magnitude)
     long_r = 0
     n = reqs[long_r][0].shape[0]
     chunked = [(long_r, 0, 300), (long_r, 300, 512), (long_r, 512, 700), (long_r, 700, n)]
@@ -530,6 +536,42 @@ def test_phases_agree_nvfp4_kv(d, dtype):
     if d not in NVFP4_KV_DIMS:
         pytest.skip(f"head dim {d} takes no NVFP4 K/V on this arch")
     _check_phases(dtype, d, kv_dtype="nvfp4")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("d", [128, 256])
+def test_phases_agree_soft_cap(d, dtype):
+    """The soft-capped member (scores cap * tanh(scale * q.k / cap), the mask after the cap): every phase, layout and
+    placement -- single-Q, swap-AB decode, the D256 lookahead -- stores the same rows."""
+    if d != 128 and d not in EXTRA_DIMS:
+        pytest.skip(f"head dim {d} is outside this arch's class")
+    if _SM not in (100, 103):
+        pytest.skip("the soft-capped member is the SM100 / SM103 class's")
+    _check_phases(dtype, d, soft_cap=5.0)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_phases_agree_soft_cap_with_sink_and_window(d):
+    if (d != 128 and d not in EXTRA_DIMS) or _SM not in (100, 103):
+        pytest.skip(f"head dim {d} takes no soft cap on this arch")
+    _check_phases(torch.bfloat16, d, sink_value=3.0, window=200, soft_cap=30.0)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's admission")
+@pytest.mark.parametrize("cap", [0.0, -1.0, float("nan")], ids=["zero", "negative", "nan"])
+def test_soft_cap_values(cap):
+    """``logits_soft_cap=0`` is uncapped (the class's own rows); a negative or NaN cap is not a valid graph."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    segments = [(r, q.shape[0] - 1, q.shape[0]) for r, (q, _, _) in enumerate(reqs)]
+    if cap == 0.0:
+        _assert_rows_equal(_dense(reqs, segments, d, dtype, page=64).launch(), _dense(reqs, segments, d, dtype, page=64, soft_cap=cap).launch(), "cap 0")
+        return
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="logits_soft_cap"):
+        _dense(reqs, segments, d, dtype, page=64, soft_cap=cap)
 
 
 @pytest.mark.L0

@@ -92,8 +92,9 @@ atexit.register(_destroy_default_handles)
 
 
 _PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive", "sf_v_swizzled"})
-# Integer python-only attributes whose 0 is the default (off): ``causal_exclude_own_block=0`` is plain causal.
-_PYTHON_ONLY_ZERO_OFF_ATTRS = frozenset({"causal_exclude_own_block"})
+# Numeric python-only attributes whose 0 is the default (off): ``causal_exclude_own_block=0`` is plain causal and
+# ``logits_soft_cap=0`` is uncapped.
+_PYTHON_ONLY_ZERO_OFF_ATTRS = frozenset({"causal_exclude_own_block", "logits_soft_cap"})
 
 
 def _python_only_attr_is_set(attr: str, value) -> bool:
@@ -106,8 +107,8 @@ def _python_only_attr_is_set(attr: str, value) -> bool:
         return False
     if attr in _PYTHON_ONLY_BOOL_ATTRS:
         return bool(value)
-    if attr in _PYTHON_ONLY_ZERO_OFF_ATTRS and isinstance(value, numbers.Integral) and not isinstance(value, bool):
-        return int(value) != 0
+    if attr in _PYTHON_ONLY_ZERO_OFF_ATTRS and isinstance(value, numbers.Real) and not isinstance(value, bool):
+        return value != 0
     return True
 
 
@@ -4919,7 +4920,9 @@ _CAPTURED_OPS = {
         # swizzle of a paged cache -- within each group of four tokens of a page and head, the scale of block ``b`` of token
         # ``t`` sits at token ``(t // 4) * 4 + b // (n / 4)``, block ``(b % (n / 4)) * 4 + t % 4`` (``n = d / 16``); False is
         # the linear layout ``sf_v[..., t, b]``.  K's scales are always linear.
-        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "sf_v_swizzled"),
+        # ``logits_soft_cap`` (a positive float; None / 0 = uncapped): the scores are ``cap * tanh(scale * q.k / cap)``
+        # (Gemma-2 / Grok-style logit capping), the mask applied after the cap.
+        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "sf_v_swizzled", "logits_soft_cap"),
         # ``kv_mask``: a per-key mask ``(1|B, 1, 1, S_kv)`` (broadcast over the heads
         # and the query rows) the backend has no field for -- an INPUT python engines
         # fold in-kernel; a graph that binds it is python-engines-only (see

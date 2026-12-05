@@ -23,7 +23,8 @@ FP8 and NVFP4 K/V widen exactly into the half KV ring, so their rows are the cla
 per-token-scaled FP8 member (float32 scales ``ks`` / ``vs`` per (token, KV head)) is a member of its own: the tile step runs
 over ``s' = mul(s, ks)`` (the score times its key's K scale, ahead of the mask and the maximum), the PV operand of a key is
 ``cvt(mul(p, vs))`` while ``l`` adds the unscaled ``p``, and everything else is the class's; with every scale 1 its rows are
-the FP8 rows. Keys past a sequence's length read zero scales.
+the FP8 rows. Keys past a sequence's length read zero scales. The soft-capped member (``logits_soft_cap``) runs the
+class over ``s' = tanh.approx(mul(s, fp32(scale / cap)))`` with ``c = fp32(cap * log2(e))``; every placement caps alike.
 """
 
 from dataclasses import dataclass, replace

@@ -421,6 +421,12 @@ class KernelTmemLayout:
 
 LAYOUT = KernelTmemLayout()
 
+# The soft-capped member (TemplateParams.soft_cap_ca / soft_cap_c): s' = tanh(mul(s, CA)) and C in place of scale * log2(e).
+SOFT_CAP = PARAMS.soft_cap_ca > 0
+SOFT_CAP_CA, SOFT_CAP_C = float(PARAMS.soft_cap_ca), float(PARAMS.soft_cap_c)
+if SOFT_CAP and not (BI and not QUAD):
+    raise ValueError("logits_soft_cap: the batch-invariant single-Q body")
+
 # Per-token FP8 K/V: the scale ring has the S ring's stages, so the softmax walks it with its S-slot cursor; the converter
 # warpgroup copies one key per thread, and both sides of the ring's barriers count 128 threads.
 if TOKEN_SCALED_KV and not (BI and MIXED_FP8_KV and not QUAD and CFG.CONVERT_WARPS * 32 == CFG.TILE_N == CFG.SOFTMAX_WG_WARPS * 32):
@@ -1938,6 +1944,9 @@ def _softmax_kv_body_full(
         if cutlass.const_expr(TOKEN_SCALED_KV):
             # Per-token K/V: every score times its key's K scale, ahead of the mask and the maximum.
             raw_chunks = [bi_arith.scale_keys(raw_chunks[c], sc_k.subview(c * CHUNK), CHUNK) for c in range(N_CHUNKS)]
+        if cutlass.const_expr(SOFT_CAP):
+            # The soft-capped member: every score capped ahead of the mask and the maximum.
+            raw_chunks = [bi_arith.soft_cap(raw_chunks[c], SOFT_CAP_CA, CHUNK) for c in range(N_CHUNKS)]
         # Bottom-right causal: runtime SKV-SQ diagonal offset (folds out when
         # CFG.BOTTOM_RIGHT is 0 — top-left masking is unchanged).
         causal_diag = eff_seqlen_kv - eff_seqlen_q if cutlass.const_expr(CFG.BOTTOM_RIGHT) else None
@@ -1974,6 +1983,9 @@ def _softmax_kv_body_full(
         if cutlass.const_expr(TOKEN_SCALED_KV):
             # Per-token K/V: every score times its key's K scale, ahead of the mask and the maximum.
             raw_chunks = [bi_arith.scale_keys(raw_chunks[c], sc_k.subview(c * CHUNK), CHUNK) for c in range(N_CHUNKS)]
+        if cutlass.const_expr(SOFT_CAP):
+            # The soft-capped member: every score capped ahead of the mask and the maximum.
+            raw_chunks = [bi_arith.soft_cap(raw_chunks[c], SOFT_CAP_CA, CHUNK) for c in range(N_CHUNKS)]
         chunks_max = [row_max_reduction(raw_chunks[c]) for c in range(N_CHUNKS)]
         reg_S_vec = vec_concat(raw_chunks)
         current_max_unscaled = chunks_max[0]
@@ -2315,6 +2327,9 @@ def _softmax_warp_group(
     Each lane owns one row; publishes alpha to correction, writes P to the S
     slot tail, fires bmm2_ready[chunk]; end of tile publishes (max, sum).
     """
+    if cutlass.const_expr(SOFT_CAP):
+        # The capped scores' exponent constant: fp32(cap * log2(e)), in place of the plan's scale * log2(e).
+        scale_log2 = cutlass.Float32(SOFT_CAP_C)
     # Wait on MMA's TMEM-publish named barrier BEFORE any tmem_ptr_i32.load().
     nvvm.barrier_cta_sync(barrier_id=1, thread_count=32 * (CFG.SOFTMAX_WARPGROUPS * CFG.SOFTMAX_WG_WARPS + 1))
 

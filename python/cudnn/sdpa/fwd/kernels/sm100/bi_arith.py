@@ -10,7 +10,7 @@ import cutlass.cute as cute
 from cutlass._mlir.dialects import arith
 
 from cudnn.frost.tile_dsl import fp_rn
-from cudnn.frost.tile_dsl.pointwise import vec_mul_vec_pair
+from cudnn.frost.tile_dsl.pointwise import vec_mul_vec_pair, vec_scale_pair
 from cudnn.sdpa.fwd.kernels._common_blackwell import row_max_for_exp2
 from cutlass.experimental import primitives as nvvm
 
@@ -45,6 +45,22 @@ def scale_keys(vec, scales, n: cutlass.Constexpr[int]):
             )
         )
     return vec_mul_vec_pair(vec, cutlass.Vector.from_elements(tuple(vals), cutlass.Float32), n)
+
+
+@cute.jit
+def soft_cap_score(s, ca):
+    """One score's soft-capped leaf, ``tanh.approx.f32(mul.rn(s, ca))``: :func:`soft_cap` for a single value."""
+    return nvvm.inline_ptx("tanh.approx.f32 $0, $1;", write_only_types=[cutlass.Float32], read_only_args=[fp_rn.mul(s, cutlass.Float32(ca))])
+
+
+@cute.jit
+def soft_cap(vec, ca, n: cutlass.Constexpr[int]):
+    """The soft-capped member's score leaf: ``tanh.approx.f32(mul.rn(s, ca))`` for ``n`` scores, with ``ca = fp32(scale /
+    cap)``. The capped scores are read with ``c = fp32(cap * log2(e))`` in place of ``scale * log2(e)``, so the tile step
+    and every exponent form ``cap * tanh(scale * s / cap)`` in log2 units."""
+    scaled = vec_scale_pair(vec, cutlass.Float32(ca), n)
+    capped = [nvvm.inline_ptx("tanh.approx.f32 $0, $1;", write_only_types=[cutlass.Float32], read_only_args=[cutlass.Float32(scaled[i])]) for i in range(n)]
+    return cutlass.Vector.from_elements(tuple(capped), cutlass.Float32)
 
 
 @cute.jit

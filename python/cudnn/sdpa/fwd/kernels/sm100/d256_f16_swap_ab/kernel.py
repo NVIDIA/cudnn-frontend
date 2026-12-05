@@ -255,6 +255,10 @@ LN2 = 0.6931471805599453
 # the row sum as each warp's butterfly over its 32 keys (the sigma block tree) then the group's four blocks pairwise,
 # absolute chunks of BI_CT tiles folded from the init state and merged in order into registers (8 columns per d lane).
 BI = bool(getattr(CFG, "BI", 0))
+# The soft-capped member of the class (TemplateParams.soft_cap_ca / soft_cap_c), as the single-Q body applies it.
+SOFT_CAP = getattr(PARAMS, "soft_cap_ca", 0.0) > 0
+if SOFT_CAP and not BI:
+    raise ValueError("logits_soft_cap: the batch-invariant swap-AB placement")
 BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))
 if BI and (COLS != 8 or N_Q != 16 or TILE_O not in (128, 256)):
     raise ValueError("swap-AB batch-invariant: the eight-column, 16-row tile at the D128 envelope or D256")
@@ -805,6 +809,9 @@ def _softmax_warp_group(
     # In-launch reduction: this role's code is followed by the reduction, behind the tensor-memory release at its end.
     reduce_follows: cutlass.Constexpr[bool] = False,
 ):
+    if cutlass.const_expr(SOFT_CAP):
+        # The capped scores' exponent constant: fp32(cap * log2(e)), in place of the plan's scale * log2(e).
+        scale_log2 = cutlass.Float32(PARAMS.soft_cap_c)
     nvvm.barrier_cta_sync(barrier_id=_BAR_TMEM, thread_count=32 * (SOFTMAX_WARPS + 1))
     tidx = cute.arch.thread_idx()[0]
     sm_warp = tidx // cutlass.Int32(32)  # 0 .. SOFTMAX_WARPS - 1
@@ -872,6 +879,9 @@ def _softmax_warp_group(
         for j in cutlass.range_constexpr(COLS):
             # The class reduces the raw scores (its max is scaled once, per row).
             v = cutlass.Float32(s_raw[j]) if cutlass.const_expr(BI) else cutlass.Float32(s_raw[j]) * scale_log2
+            if cutlass.const_expr(SOFT_CAP):
+                # The soft-capped member: the score capped ahead of the mask and the maximum (bi_arith.soft_cap's leaf).
+                v = bi_arith.soft_cap_score(v, PARAMS.soft_cap_ca)
             if cutlass.const_expr(CFG.MASK_FLAGS != 0):
                 q_abs = tok0 + (col0 + cutlass.Int32(j)) // G
                 masked = None
