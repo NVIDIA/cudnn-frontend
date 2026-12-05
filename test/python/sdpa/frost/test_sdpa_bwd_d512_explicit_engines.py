@@ -142,12 +142,9 @@ def test_d512_thd_graph_runs_from_a_16_byte_aligned_workspace(dtype_name, causal
 
     major, minor = torch.cuda.get_device_capability()
     cc = 10 * major + minor
-    if 107 <= cc <= 109:
-        engine = ("sdpa_bwd_sm107_d512", 20608)
-    elif cc in (100, 103):
-        engine = (contract.ROLE_SPLIT, 20626)
-    else:
+    if not (cc in (100, 103) or 107 <= cc <= 109):
         pytest.skip("the D512 backward rows serve cc 10.0, 10.3 and 10.7-10.9")
+    engine = ("sdpa_bwd_sm107_d512", 20608) if cc >= 107 else (contract.ROLE_SPLIT, 20626)
     case = make_case((129, 0, 65), (3, 257, 0), d_qk=512, d_v=512, dtype=getattr(torch, dtype_name), causal=causal, stats_layout=stats_layout, units="elements")
     graph, refs = make_graph(case, *engine)
     workspace = make_workspace(graph.get_workspace_size())
