@@ -87,6 +87,20 @@ def test_thd_split_workspace_query_before_compile(b, paged, pack_gqa):
     torch.testing.assert_close(lse, expected, atol=1e-5, rtol=1e-5)
 
 
+def _small_head_paged_owner(g, arch, splits, ranked):
+    """The engine that owns an explicit D64/D128 paged THD record. The ranked candidate is chosen for the default knobs,
+    so it can name a body that declines the requested split: single-Q serves a split, and on SM107 shared single-Q
+    serves only a split, leaving the unsplit record to the native multi-Q body."""
+    from cudnn.engines.manifest import family_for
+
+    ids = family_for(g).offered_ids(g)
+    if splits > 1:
+        return ids["sdpa_fwd_sm107_shared_single_q" if arch == "sm107" else "sdpa_fwd_sm100_d128_single_q"]
+    if arch == "sm107" and ranked == ids["sdpa_fwd_sm107_shared_single_q"]:
+        return ids["sdpa_fwd_sm107_d128_multi_q"]
+    return ranked
+
+
 def _thd_graph(
     b,
     ql,
@@ -1753,9 +1767,9 @@ def test_native_paged_thd_capture_and_rebind(hnd, dtype, d, cga, causal, window,
     g.select_plan(index)
     if cga is not None:
         engine, knobs = g.get_engine_and_knobs_at_index(index)
-        if arch == "sm100" and d in (64, 128) and splits > 1:
-            # Choose the body for the final split record, not the unsplit candidate.
-            engine = 20532
+        if d in (64, 128):
+            # Choose the body for the final record, not the candidate ranked for the default knobs.
+            engine = _small_head_paged_owner(g, arch, splits, engine)
         g.create_execution_plan(engine, {**knobs, cudnn.knob_type.TILE_CGA_M: cga, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.PACK_GQA: packed})
         g.select_plan(g.get_execution_plan_count() - 1)
         _, selected = g.get_engine_and_knobs_at_index(g._plan_index)
@@ -2793,7 +2807,7 @@ def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, s
             chosen.pop(cudnn.knob_type.TILE_CGA_M)
         # Final split geometry owns the implementation; the unsplit ranked
         # record can name multi-Q, which does not serve small-head THD split.
-        chosen_engine = 20532 if arch == "sm100" and d in (64, 128) and splits > 1 else engine
+        chosen_engine = _small_head_paged_owner(g, arch, splits, engine) if d in (64, 128) else engine
         g.create_execution_plan(chosen_engine, chosen)
         g.build_plan_at_index(g.get_execution_plan_count() - 1)
         api = inspect.getclosurevars(_plan(g)._compiled.default_stream).nonlocals["api"]

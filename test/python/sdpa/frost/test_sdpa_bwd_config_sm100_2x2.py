@@ -95,6 +95,7 @@ def test_prepared_plan_device_matches_its_compile_target(explicit, owner, monkey
     import torch
     from cudnn.frost import device
     from cudnn.sdpa.bwd import prepared_sm100
+    from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
     from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm100
     from cudnn.sdpa.bwd.api_dsl_sm107_d512 import SdpaBwdDslSm107D512
     from cudnn.sdpa.bwd.kernels.sm100.d512_f16_2x2.host import SdpaBwdDslSm100D512TwoByTwo
@@ -129,7 +130,7 @@ def test_prepared_plan_device_matches_its_compile_target(explicit, owner, monkey
         _dq_b_head_group=1,
         dtype=torch.bfloat16,
         scale_softmax=512**-0.5,
-        scratch_workspace_bytes=lambda: 132352,
+        scratch_workspace_bytes=lambda: 132352 + WORKSPACE_SLACK,
     )
     api = object.__new__(Adapter)
     api.__dict__.update(attrs)
