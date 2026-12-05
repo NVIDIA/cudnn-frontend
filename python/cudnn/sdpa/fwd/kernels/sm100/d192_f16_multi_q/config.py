@@ -11,6 +11,7 @@ immutable geometry helpers remain common.
 from dataclasses import dataclass
 from typing import Tuple
 from cudnn.frost.tile_dsl.constants import DTYPE_FP16, DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, MASK_NONE, MASK_CAUSAL, MASK_SWA, SCHED_NATURAL
+from cudnn.sdpa.fwd.config_d128_family import BIAS_MODE_GMEM, BIAS_MODE_NONE, KV_MASK_FORMS
 from cudnn.sdpa.fwd.config_common import (
     TemplateParams,
     TmaIters,
@@ -225,11 +226,22 @@ def make_cfg_d192(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
     _validate_params("d192", params)
     if params.dtype_qkv not in (DTYPE_BF16, DTYPE_FP16):
         raise ValueError("half D192 requires FP16/BF16 inputs")
+    # The per-key kv_mask and the bias read from GMEM: the masked softmax body on every kv tile, nothing staged in SMEM.
+    kv_mask_form = int(getattr(params, "kv_mask_form", 0))
+    if kv_mask_form not in KV_MASK_FORMS:
+        raise ValueError(f"d192: kv_mask_form must be 0 / 1 (bit word) / 2 / 3 (additive io-dtype / fp32 vector); got {kv_mask_form}")
+    bias_mode = int(getattr(params, "bias_mode", 0))
+    if bias_mode not in (BIAS_MODE_NONE, BIAS_MODE_GMEM):
+        raise ValueError("d192: a staged additive bias is not served by this body; its operands leave the block no room")
+    if (kv_mask_form or bias_mode) and (params.thd_varlen or params.split_kv != 1 or params.pack_gqa or params.paged_kv):
+        raise ValueError("d192: the bias / per-key kv_mask serve dense, unsplit, unpaged, non-PackGQA graphs")
     b = bpe(params.dtype_qkv)
     fp8 = params.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2)
     dtype_o = params.dtype_qkv if params.dtype_o < 0 else params.dtype_o
     b_o = bpe(dtype_o)
     mask_flags = _mask_flags_from(params)
+    # The register split of the masked roles: a kv_mask masks every tile and can leave a row without a key.
+    unmasked = mask_flags == MASK_NONE and not kv_mask_form and not bias_mode
     thd_swa = fp8 and params.thd_varlen and bool(mask_flags & MASK_SWA)
     e4_thd_swa = thd_swa and params.dtype_qkv == DTYPE_E4M3
     e5_dense_causal_regs = (
@@ -288,8 +300,10 @@ def make_cfg_d192(params: TemplateParams) -> Tuple[CfgD192, TmaIters]:
         BOTTOM_RIGHT=int(params.bottom_right),
         L2_SIZE_MIB=params.lpt_l2_size_mib or 60,
         SCHEDULER_POLICY=params.sched_policy,
-        SOFTMAX_REGS=192 if wide_role_regs else 184 if fp8 else 216 if mask_flags == MASK_NONE else 192,
-        CORRECTION_REGS=88 if wide_role_regs else 104 if fp8 else 40 if mask_flags == MASK_NONE else 88,
+        SOFTMAX_REGS=192 if wide_role_regs else 184 if fp8 else 216 if unmasked else 192,
+        CORRECTION_REGS=88 if wide_role_regs else 104 if fp8 else 40 if unmasked else 88,
+        BIAS_MODE=bias_mode,
+        KV_MASK_FORM=kv_mask_form,
         SEQ_KV_LENS_PRESENT=1 if (params.thd_varlen or params.seq_kv_lens_present) else 0,
         SEQ_Q_LENS_PRESENT=int(params.seq_q_lens_present),
         THD_VARLEN=int(params.thd_varlen),

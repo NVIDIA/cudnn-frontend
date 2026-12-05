@@ -4,7 +4,7 @@
 
 from cudnn.frost.tile_dsl.constants import THD_WORK_META_WORDS
 
-from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK, validate_accumulation_scale
+from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK, validate_accumulation_scale, validate_signed_scale
 
 ABI_VERSION = 2
 IMPLEMENTATION = "accumulation_thd"
@@ -84,11 +84,12 @@ def validate_bounds(batch, heads, max_sq, max_skv, t_q, t_kv, t_q_phys, t_kv_phy
         raise ValueError("THD FP32 dQ byte stride exceeds the tensor-map stride range")
 
 
-def validate_launch(pointers, spans, workspace, workspace_bytes, scale, n_offsets=len(ORIGIN_PORTS), rows=None):
-    """Validate all pointer relationships before setup can write any scratch.  ``n_offsets`` (appended) is the origin table's
-    length: nine, or the MXFP8 row's thirteen.  ``rows`` (appended) gives per pointer an optional ``(pitch, width)`` in bytes
-    for token-row views; a gradient whose extent meets another such view is accepted when their rows are disjoint."""
-    validate_accumulation_scale(scale)
+def validate_launch(pointers, spans, workspace, workspace_bytes, scale, n_offsets=len(ORIGIN_PORTS), rows=None, *, signed_scale=False):
+    """Validate the scale and all pointer relationships before setup can write any scratch.  ``n_offsets`` (appended) is the
+    origin table's length: nine, or the MXFP8 row's thirteen.  ``rows`` (appended) gives per pointer an optional ``(pitch, width)``
+    in bytes for token-row views; a gradient whose extent meets another such view is accepted when their rows are disjoint.
+    ``signed_scale``: the body serves any finite attn_scale, zero and negative included."""
+    (validate_signed_scale if signed_scale else validate_accumulation_scale)(scale)
     if len(pointers) != 11 + n_offsets or len(spans) != 11 + n_offsets:
         raise ValueError(f"THD requires nine tensors, two lengths and {n_offsets} optional offset slots")
     if workspace <= 0 or workspace % 16 or workspace + workspace_bytes > 2**63 - 1:
