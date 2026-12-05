@@ -489,6 +489,7 @@ def test_decode_head_dims_every_plan(d):
 @pytest.mark.L0
 @pytest.mark.parametrize("page", [1, 2, 4])
 @pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.skipif(_SM not in (90, 100, 103), reason="small pages are served on SM90 and the SM100 / SM103 swap-AB placement")
 def test_small_pages_keep_the_page16_rows(d, page):
     """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage; SM90: one TMA box per
     page) store the bytes the same rows store at page 16, under every offered plan and CUDA graph replay, for decode and
