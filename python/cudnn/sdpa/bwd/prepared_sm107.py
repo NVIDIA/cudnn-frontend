@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.fwd.api_dsl import ws_align
 from cudnn.sdpa.fwd.config_sm100 import canonical_bhsd_strides
+from .d128_contract import WORKSPACE_SLACK
 from .prepared import ATTRIBUTES, BwdLaunchSpec, Operand, ROLES
 from .d128_thd_contract import ORIGIN_PORTS as THD_ORIGIN_PORTS, RAGGED_ROLES, KV_PORTS
 from .d128_thd_contract import ORIGIN_PORTS_MXFP8 as THD_ORIGIN_PORTS_MXFP8, RAGGED_ROLES_MXFP8
@@ -202,13 +203,15 @@ def _tensor_operands(api, roles=ROLES[:9]):
 
 def _regions(api, slots):
     """The workspace carve, in ``_scratch_plan`` order, as ``(offset, shape, strides)`` per host slot (None = not carved);
-    the running 128-B-aligned offset must reproduce ``scratch_workspace_bytes()`` exactly."""
+    the running 128-B-aligned offset plus the base-rounding slack must reproduce ``scratch_workspace_bytes()`` exactly, which is
+    returned as the requirement."""
     offset, by_name = 0, {}
     for name, shape, dtype in api._scratch_shapes():
         shape = tuple(int(x) for x in shape)
         strides = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
         by_name[name] = (offset, shape, strides)
         offset += ws_align(math.prod(shape) * dtype.itemsize)
+    offset += WORKSPACE_SLACK
     if offset != api.scratch_workspace_bytes():
         raise RuntimeError(f"{api._NAME}: prepared workspace layout ({offset} B) differs from its advertised requirement ({api.scratch_workspace_bytes()} B)")
     unknown = set(by_name) - set(slots)
@@ -422,6 +425,14 @@ def check_thd_origins(api, ports=THD_ORIGIN_PORTS):
     api._thd_origins, api._thd_origin_dtypes = tuple(origins), tuple(dtypes)
 
 
+def _token_rows(op):
+    """``(pitch, width)`` in bytes of a packed ``[1, T, H, D]`` payload view, or None (Stats, absent, batched)."""
+    if op is None or len(op.shape) != 4 or op.shape[0] != 1:
+        return None
+    width = 1 + sum((n - 1) * st for n, st in zip(op.shape[2:], op.strides[2:]))
+    return op.strides[1] * op.itemsize, width * op.itemsize
+
+
 class _ThdOriginEntry:
     """Reject gradient/metadata aliases before any prepared setup writes.
 
@@ -433,6 +444,7 @@ class _ThdOriginEntry:
     def __init__(self, fn, operands, workspace_bytes, delta=11, scale=22, n_offsets=len(THD_ORIGIN_PORTS), n_tail=0, signed_scale=False):
         self.fn, self.workspace_bytes, self.signed_scale = fn, workspace_bytes, signed_scale
         self.spans = tuple(0 if op is None else op.span * op.itemsize for op in operands)
+        self.rows = tuple(_token_rows(op) for op in operands[:9])
         self.delta, self.scale, self.n_offsets, self.n_tail = delta, scale, n_offsets, n_tail
 
     def __call__(self, *frame):
@@ -452,6 +464,7 @@ class _ThdOriginEntry:
             self.workspace_bytes,
             frame[sc],
             n_offsets=n,
+            rows=self.rows,
             signed_scale=self.signed_scale,
         )
         if spans[d]:
