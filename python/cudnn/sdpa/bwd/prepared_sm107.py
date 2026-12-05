@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.fwd.api_dsl import ws_align
 from cudnn.sdpa.fwd.config_sm100 import canonical_bhsd_strides
+from .d128_contract import WORKSPACE_SLACK
 from .prepared import ATTRIBUTES, BwdLaunchSpec, Operand, ROLES
 from .d128_thd_contract import ORIGIN_PORTS as THD_ORIGIN_PORTS, RAGGED_ROLES, KV_PORTS
 from .d128_thd_contract import ORIGIN_PORTS_MXFP8 as THD_ORIGIN_PORTS_MXFP8, RAGGED_ROLES_MXFP8
@@ -202,13 +203,15 @@ def _tensor_operands(api, roles=ROLES[:9]):
 
 def _regions(api, slots):
     """The workspace carve, in ``_scratch_plan`` order, as ``(offset, shape, strides)`` per host slot (None = not carved);
-    the running 128-B-aligned offset must reproduce ``scratch_workspace_bytes()`` exactly."""
+    the running 128-B-aligned offset plus the base-rounding slack must reproduce ``scratch_workspace_bytes()`` exactly, which is
+    returned as the requirement."""
     offset, by_name = 0, {}
     for name, shape, dtype in api._scratch_shapes():
         shape = tuple(int(x) for x in shape)
         strides = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
         by_name[name] = (offset, shape, strides)
         offset += ws_align(math.prod(shape) * dtype.itemsize)
+    offset += WORKSPACE_SLACK
     if offset != api.scratch_workspace_bytes():
         raise RuntimeError(f"{api._NAME}: prepared workspace layout ({offset} B) differs from its advertised requirement ({api.scratch_workspace_bytes()} B)")
     unknown = set(by_name) - set(slots)
