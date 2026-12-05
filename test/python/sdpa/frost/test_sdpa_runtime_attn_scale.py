@@ -22,13 +22,9 @@ CASES = (
     ("fwd", "sdpa_fwd_sm100_d256_lookahead", (100,), 256),
     ("fwd", "sdpa_fwd_sm100_d512_2x2", (100, 103), 512),
     ("fwd", "sdpa_fwd_sm107_d512_2x2", (107,), 512),
-    pytest.param("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512, marks=pytest.mark.d512_thd_guard),
-    pytest.param("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256, marks=pytest.mark.d512_thd_guard),
+    ("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512),
+    ("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256),
 )
-
-
-# Rows that decline THD (this file's graphs are THD) until the d512 backward defect is fixed.
-_DECLINES_THD = {("bwd", "sdpa_bwd_sm100_d512_role_split"), ("bwd", "sdpa_bwd_sm107_d256_f16_4x1")}
 
 
 def _scales(d):
@@ -164,37 +160,13 @@ def _check(got, ref, case):
         assert torch.isfinite(value).all() and err <= bound, f"{case} {name}: max error {err:.3e} > {bound:.3e}"
 
 
-def _assert_declined(case, engine, scale=None, spec=None):
-    """The public graph entry offers no plan of ``engine`` for this graph: it raises, or the offered plans exclude it."""
-    stats = (torch.empty_like(case.q), torch.empty(case.T, HQ, 1, dtype=torch.float32, device="cuda"))
-    g, _, _, _ = case.graph(scale, stats)
-    g.validate()
-    g.build_operation_graph()
-    if spec is not None:
-        from cudnn.sdpa import graph_analyzer as ga
-        from cudnn.sdpa.bwd import engines as bwd_engines
-
-        facts = ga.analyze(g)
-        assert facts.thd and (scale is None) == facts.dynamic_scale
-        assert bwd_engines.mismatch(spec.capabilities, facts) is not None, f"{engine}: support must decline this THD graph"
-    try:
-        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-    except cudnn.cudnnGraphNotSupportedError:
-        return
-    names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
-    assert not any(engine in name for name in names), f"{engine} must decline THD; offered {names}"
-
-
 @requires_dsl
 @pytest.mark.L0
-@pytest.mark.parametrize("direction, engine, sms, d", CASES, ids=[(c.values if hasattr(c, "values") else c)[1] for c in CASES])
+@pytest.mark.parametrize("direction, engine, sms, d", CASES, ids=[c[1] for c in CASES])
 def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
     if _SM not in sms:
         pytest.skip(f"{engine}: the runtime scale is admitted on sm_{sms}; have sm_{_SM}")
     case = _Thd(d, direction == "bwd")
-    if (direction, engine) in _DECLINES_THD:
-        _assert_declined(case, engine)
-        return
     # A backward reads the forward's O and Stats: refilled from the reference at every scale below.
     stats = (torch.empty_like(case.q), torch.empty(case.T, HQ, 1, dtype=torch.float32, device="cuda")) if direction == "bwd" else None
     g, pack, out, scale_t = case.graph(None, stats)
@@ -218,61 +190,6 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
                 assert torch.equal(
                     got[name].view(torch.uint8), got_static[name].view(torch.uint8)
                 ), f"{engine} scale {scale}: {name} differs from the static plan"
-
-
-@requires_dsl
-@pytest.mark.L0
-@pytest.mark.d512_thd_guard
-@pytest.mark.parametrize(
-    "engine, sms, d",
-    [
-        ("sdpa_bwd_sm100_d512_role_split", (100, 103), 512),
-        ("sdpa_bwd_sm100_d512_2x2", (100, 103), 512),
-        ("sdpa_bwd_sm107_d256_f16_4x1", (107,), 256),
-    ],
-)
-@pytest.mark.parametrize("static", [False, True], ids=["runtime_scale", "static_scale"])
-def test_bwd_declines_thd(engine, sms, d, static):
-    """These backward rows decline THD with a static or a runtime scale: each rejects a bucketed max_total_seq_len above the
-    bound buffers at execute, which plan time cannot see."""
-    if _SM not in sms:
-        pytest.skip(f"{engine} is cc {sms}")
-    case = _Thd(d, True)
-    from cudnn.sdpa.bwd import engines as bwd_engines
-
-    spec = bwd_engines._sm107_d256_native_spec() if engine == "sdpa_bwd_sm107_d256_f16_4x1" else None
-    _assert_declined(case, engine, scale=d**-0.5 if static else None, spec=spec)
-
-
-@requires_dsl
-@pytest.mark.L0
-@pytest.mark.parametrize("engine", ["sdpa_bwd_sm107_d256_f16_4x1"])
-def test_dense_runtime_scale_is_still_offered(engine):
-    """Control for the THD decline: the same row still serves a dense backward graph with a runtime attn_scale."""
-    if _SM != 107:
-        pytest.skip(f"{engine} is cc 10.7")
-    B, H, S, d = 2, 4, 128, 256
-    bf = cudnn.data_type.BFLOAT16
-    g = cudnn.pygraph(io_data_type=bf, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
-
-    def t(name, width):
-        return g.tensor(name=name, dim=(B, H, S, width), stride=(S * H * width, width, H * width, 1), data_type=bf)
-
-    q, k, v, o, do = (t(n, d) for n in ("q", "k", "v", "o", "do"))
-    stats = g.tensor(name="stats", dim=(B, H, S, 1), stride=(H * S, S, 1, 1), data_type=cudnn.data_type.FLOAT)
-    scale = g.tensor(name="attn_scale", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
-    outs = g.sdpa_backward(q, k, v, o, do, stats, attn_scale=scale, use_causal_mask=True)
-    for out, width in zip(outs, (d, d, d)):
-        out.set_output(True).set_dim((B, H, S, width)).set_stride((S * H * width, width, H * width, 1)).set_data_type(bf)
-    g.validate()
-    g.build_operation_graph()
-    from cudnn.sdpa import graph_analyzer as ga
-    from cudnn.sdpa.bwd import engines as bwd_engines
-
-    facts = ga.analyze(g)
-    spec = bwd_engines._sm107_d256_native_spec()
-    assert facts.dynamic_scale and not facts.thd
-    assert bwd_engines.mismatch(spec.capabilities, facts) is None, bwd_engines.mismatch(spec.capabilities, facts)
 
 
 @requires_dsl
