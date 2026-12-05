@@ -835,7 +835,9 @@ def test_paged_dense_decode_never_offers_the_wrong_engines_and_its_default_is_ri
     g, pack, o, ref = _paged_dense_decode_graph()
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     excluded = _bg.backend_engine_guard(g, g._facts_for(graph_analyzer.analyze))
-    assert excluded and not set(excluded) & {int(p.engine_id) for p in g.plans}
+    fixed_in = _bg.PAGED_THD_SQ1_WRONG_O_FIXED_IN
+    assert bool(excluded) == (fixed_in is None or cudnn.backend_version() < fixed_in)
+    assert not set(excluded) & {int(p.engine_id) for p in g.plans}
     _run_plan(g, pack, 0)
     assert (o.float() - ref).abs().max().item() < 0.02
 
@@ -863,7 +865,15 @@ def test_paged_dense_decode_engine_guard_is_current(monkeypatch):
         pytest.skip(f"cuDNN {cudnn.backend_version()} builds none of the guarded engines for this graph")
     if recorded is None:
         right = {plan: err for plan, err in errors.items() if err <= 0.02}
-        assert not right, f"cuDNN {cudnn.backend_version()} plans {right} return the right O (all: {errors}): record PAGED_THD_SQ1_WRONG_O_FIXED_IN"
+        wrong = {plan: err for plan, err in errors.items() if err > 0.02}
+        # The constant lifts the THD and dense guards on every listed device, so one device and layout agreeing is a
+        # candidate, not a recording: run the THD detector too and on cc 10.0 / 10.3 / 10.7 before recording.
+        assert not (
+            right and wrong
+        ), f"cuDNN {cudnn.backend_version()}: mixed result, plans {right} right but {wrong} wrong; do not record PAGED_THD_SQ1_WRONG_O_FIXED_IN"
+        assert (
+            not right
+        ), f"cuDNN {cudnn.backend_version()}: every guarded plan {right} is right on this device for dense Q; candidate for PAGED_THD_SQ1_WRONG_O_FIXED_IN once the THD detector and the other devices agree"
     elif cudnn.backend_version() >= recorded:
         assert all(err < 0.02 for err in errors.values()), f"cuDNN {cudnn.backend_version()} errors {errors} at or above the recorded fix {recorded}"
 
