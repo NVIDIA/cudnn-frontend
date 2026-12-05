@@ -85,3 +85,13 @@ def test_device_split_fits_padded_reservation(dtype_name):
         bottom_right=True,
         declared_total=8 * 320,
     )
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+def test_device_split_empty_slots(dtype_name):
+    """Runtime batch 16 with the only live sequence in the first slot, then the last: the empty slots get no
+    descriptors and the first-row shortcuts pick the same rows as the search, through a poisoned-workspace replay."""
+    from test_sdpa_single_sequence_setup_sm107 import test_single_sequence_batch_bytes as check
+
+    orders = ([0] + [2] * 15, [2] * 15 + [0])
+    check(128, dtype_name, 1, True, 128, engine_name="sdpa_fwd_sm100_d128_single_q", paged=True, splits=2, device_split=True, device_orders=orders)
