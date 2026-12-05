@@ -51,6 +51,25 @@ declares a bucketed capacity. Head-major Stats keeps its capacity-sized head str
 port against the workspace and the other outputs by the storage it was bound with; the launch-time checks cover its
 first element only. Detector: `test_sdpa_bwd_thd_capacity.py`.
 
+## Compile target on a host with different GPUs
+
+The CuTe DSL builds a kernel for CUDA device 0 unless `CUTE_DSL_ARCH` names
+another target. When the device a plan is built for has a different compute
+capability than device 0, every forward and backward FROST row declines before
+compilation, with a reason that names both devices; backend plans are
+unaffected. To keep the FROST rows there, set `CUTE_DSL_ARCH` to the plan
+device's target (`sm_100a`, for example) or expose that device as device 0.
+A named target that does not serve the plan's device declines the rows the
+same way. Plans on device 0 are not checked against a named target: that is
+the caller's cross-compilation.
+Enforcement: `dsl_target_error` in [frost/device.py](../../../frost/device.py),
+read by the forward `mismatch` and the backward `_declared_mismatch`.
+Detectors: `test_dsl_target_error_names_a_device_zero_of_another_part` and
+`test_dsl_target_error_checks_a_named_target_against_the_current_device` in
+`test/python/core/test_device_info.py`, and
+`test_every_row_declines_when_the_dsl_targets_another_part` in
+`test_band_capabilities.py`.
+
 ## Reading a support page
 
 - **Supported** means an engine serves the stated graph domain, subject to all
