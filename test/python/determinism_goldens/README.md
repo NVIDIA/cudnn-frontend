@@ -200,6 +200,12 @@ THD independent-origins cases, the declines for D96 and FP8 K/V, and the explici
 (with engine 20574, D256 prefill), the BI suite with `test_sdpa_fwd_decode_d128_sm100.py` passed on a B300 SXM6 AC
 (driver 620.70.10): **213 passed, 7 skipped**.
 
+With the V-tail rows bounded to the last live page and THD units ranked by key length (engine 20572), the BI suite
+passed on a B200 (cc 10.0, cuDNN 9.24.0): **50 passed, 7 skipped**, and on a B300 SXM6 AC (cc 10.3, driver 615.71.10,
+cuDNN 9.24.0): **50 passed, 7 skipped**. On the B300, the O bytes of every offered plan over six paged and ragged
+prefill shapes (chunked and ragged mixed batches, single sequences at 517 / 777 / 64 keys, eight 64-token sequences)
+matched the previous kernel's bytes: 26 of 26 digests.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```

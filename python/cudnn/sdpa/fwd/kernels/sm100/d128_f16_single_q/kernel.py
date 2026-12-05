@@ -1331,21 +1331,20 @@ BI_ZERO_V_TAIL = BI and CFG.MASK_FLAGS != MASK_NONE and bool(PAGED_KV or CFG.SEQ
 
 
 @cute.jit
-def _bi_zero_v_tail(v_stage_base, row_lo):
-    """Zero key rows ``[row_lo, TILE_N)`` of one V stage: whole 128 B rows of every 64-column subtile (the swizzle only
-    permutes granules inside a row), then make the generic-proxy stores visible to the MMA."""
+def _bi_zero_v_tail(v_stage_base, row_lo, row_hi):
+    """Zero key rows ``[row_lo, row_hi)`` of one V stage: whole 128 B rows of every 64-column subtile (the swizzle only
+    permutes granules inside a row), then make the generic-proxy stores visible to the MMA. Each lane owns one 16 B granule
+    column, so the loop carries no division (it runs on the MMA warp, before the tile's PV)."""
+    row_granules = CFG.V_SWZ_BYTES // 16
+    rows_per_pass = 32 // row_granules
+    sub_elems = CFG.V_SWZ_BYTES // CFG.BPE
     lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
     zero = cutlass.Int32(0)
-    sub_elems = CFG.V_SWZ_BYTES // CFG.BPE
-    row_granules = CFG.V_SWZ_BYTES // 16
-    rows = cutlass.Int32(CFG.TILE_N) - row_lo
-    per_sub = rows * cutlass.Int32(row_granules)
-    for g in cutlass.range(lane, per_sub * cutlass.Int32(CFG.TILE_O // sub_elems), 32, unroll=1):
-        sub = g // per_sub
-        rem = g - sub * per_sub
-        row = row_lo + rem // cutlass.Int32(row_granules)
-        elem = sub * cutlass.Int32(CFG.TILE_N * sub_elems) + row * cutlass.Int32(sub_elems) + (rem % cutlass.Int32(row_granules)) * cutlass.Int32(8)
-        st_shared_v4(v_stage_base.subview(elem).data_ptr(), (zero, zero, zero, zero), cutlass.Int32)
+    col = (lane % cutlass.Int32(row_granules)) * cutlass.Int32(16 // CFG.BPE)
+    for row in cutlass.range(row_lo + lane // cutlass.Int32(row_granules), row_hi, rows_per_pass, unroll=1):
+        for sub in cutlass.range_constexpr(CFG.TILE_O // sub_elems):
+            elem = cutlass.Int32(sub * CFG.TILE_N * sub_elems) + row * cutlass.Int32(sub_elems) + col
+            st_shared_v4(v_stage_base.subview(elem).data_ptr(), (zero, zero, zero, zero), cutlass.Int32)
     nvvm.fence_proxy("async.shared", space="cta")
     nvvm.bar_warp_sync(cute.arch.FULL_MASK)
 
@@ -1532,9 +1531,16 @@ def _mma_warp_group(
             # Epilogue: BMM2 for the last kv tile (always runs — n_kv >= 1).
             bars.mb_v_full[kv_state.idx].wait(kv_state.phase)
             if cutlass.const_expr(BI_ZERO_V_TAIL):
-                v_row_lo = eff_seqlen_kv - (kv_right - cutlass.Int32(1)) * cutlass.Int32(CFG.TILE_N)
-                if v_row_lo < cutlass.Int32(CFG.TILE_N):
-                    _bi_zero_v_tail(sV[kv_state.idx].base, v_row_lo)
+                v_tile_lo = (kv_right - cutlass.Int32(1)) * cutlass.Int32(CFG.TILE_N)
+                v_row_lo = eff_seqlen_kv - v_tile_lo
+                v_row_hi = cutlass.Int32(CFG.TILE_N)
+                if cutlass.const_expr(PAGED_KV):
+                    # Rows past the last live page were TMA-OOB zero-filled; only that page's stale rows need zeroing.
+                    v_page_end = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE) * cutlass.Int32(PAGE_SIZE)
+                    v_page_rows = v_page_end - v_tile_lo
+                    v_row_hi = cutlass.Int32(arith.select((v_page_rows < v_row_hi).ir_value(), v_page_rows.ir_value(), v_row_hi.ir_value()))
+                if v_row_lo < v_row_hi:
+                    _bi_zero_v_tail(sV[kv_state.idx].base, v_row_lo, v_row_hi)
             desc_V = sV[kv_state.idx].desc()
             is_not_first_bmm2_epi = cutlass.Boolean((kv_right - kv_left) != cutlass.Int32(1))
             if cutlass.const_expr(BI):
@@ -3204,7 +3210,8 @@ def _launch(
                 cutlass.Int32(CGA_TOKENS),
                 n_thd_units,
                 paged=PAGED_KV,
-                rank_by_kv=SPLIT_KV > 1 and bool(CFG.BOTTOM_RIGHT) and (CFG.MASK_FLAGS & MASK_SWA) == 0,
+                # BI ranks by KV length too: a bottom-right unit's work follows its keys, and unit order changes no bits.
+                rank_by_kv=(SPLIT_KV > 1 or BI) and bool(CFG.BOTTOM_RIGHT) and (CFG.MASK_FLAGS & MASK_SWA) == 0,
                 splits=SPLIT_KV,
                 single_batch_fast=SPLIT_KV > 1,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
