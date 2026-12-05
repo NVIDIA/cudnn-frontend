@@ -414,7 +414,8 @@ def test_prepared_override_capability_declines_legacy_features(feature):
     assert engines._prepared_decline_reason(legacy_caps, replace(facts, **changed), 1) is not None
     if feature == "bias" and caps.bias_d_shapes is not None:
         assert engines._prepared_decline_reason(caps, replace(facts, **changed), 1) is None
-        assert engines._bias_arm_decline(caps, replace(facts, **changed), None) is not None  # d 128 is outside the row's bias tiles
+        assert engines._bias_arm_decline(caps, replace(facts, **changed), None) is None  # the 128-wide tile reads the bias from global memory
+        assert engines._bias_arm_decline(caps, replace(facts, d_qk=512, d_v=512, **changed), None) is not None  # d 512 is outside the row's bias shapes
     # A mask-free S_kv off the KV tile masks its tail in-kernel, so overrides keep the prepared launch (#1425).
     assert engines._prepared_decline_reason(caps, replace(facts, s_kv=129), 1) is None
 
@@ -1251,7 +1252,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     sm107_half_owners = tuple(s.name for s in engines.ENGINE_SPECS if s.capabilities.implementation in engines._SM107_HALF_IMPLEMENTATIONS)
     for name in sm107_half_owners:
         assert by_name[name].pack_gqa_partial_d_shapes == by_name[native_sm107].pack_gqa_partial_d_shapes
-    no_partial_owners = ("sdpa_fwd_sm100_d192_multi_q",)
+    no_partial_owners = ("sdpa_fwd_sm100_d192_multi_q", "sdpa_fwd_sm100_bi_quad")
     for name in no_partial_owners:
         assert by_name[name].pack_gqa_partial_d_shapes == frozenset()
     others = {

@@ -117,6 +117,17 @@ class TestE4M3PeakedRowTailMass:
 
 
 @requires_rubin
+class TestSignedRuntimeScale:
+    """Keep the signed and zero attn_scale regressions in the selected SM107 CI entry."""
+
+    from sdpa.frost import test_sdpa_bwd_dsl_sm107 as _bwd
+    from sdpa.frost import test_sdpa_fwd_dsl_sm107 as _fwd
+
+    test_runtime_attn_scale = staticmethod(_bwd.test_runtime_attn_scale_on_the_sm107_lane)
+    test_standalone_zero_attn_scale = staticmethod(_fwd.test_standalone_zero_attn_scale_on_the_sm107_lane)
+
+
+@requires_rubin
 class TestD256HalfSplitOrigins:
     """Keep the shared half D256 origin regression in the selected SM107 CI entry."""
 
