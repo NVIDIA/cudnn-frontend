@@ -2076,13 +2076,16 @@ class SdpaBwdDslSm100(SdpaBwdDsl):
 
     @staticmethod
     def _bshd_physical_ok(desc: TensorDesc) -> bool:
-        """True when a logical-BHSD desc sits on compact BSHD storage.
+        """True when a THD desc is addressable as packed BSHD rows.
 
-        Same predicate the SM120 adapter uses; defined here rather than shared
-        because this row retains the compact packed-token contract.
+        Same rule as the row gate in ``engines.mismatch`` (a view into a wider per-token record, e.g. the K or V
+        slice of an interleaved ``[T, 2, H, D]`` buffer, is served at its own token stride). The batch stride is
+        not consulted: the prepared geometry rebuilds it from the token stride.
         """
-        b, h, s, d = (int(x) for x in desc.shape)
-        return tuple(int(x) for x in desc.stride) == (s * h * d, d, h * d, 1)
+        _, h, _, d = (int(x) for x in desc.shape)
+        stride = tuple(int(x) for x in desc.stride)
+        head_ok = h == 1 or stride[1] == d
+        return stride[3] == 1 and head_ok and stride[2] >= h * d and stride[2] % 8 == 0
 
     def _initialize_implementation(self) -> None:
         q_shape = tuple(int(x) for x in self.q_desc.shape)  # logical BHSD

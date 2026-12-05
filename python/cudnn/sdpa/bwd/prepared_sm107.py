@@ -422,6 +422,14 @@ def check_thd_origins(api, ports=THD_ORIGIN_PORTS):
     api._thd_origins, api._thd_origin_dtypes = tuple(origins), tuple(dtypes)
 
 
+def _token_rows(op):
+    """``(pitch, width)`` in bytes of a packed ``[1, T, H, D]`` payload view, or None (Stats, absent, batched)."""
+    if op is None or len(op.shape) != 4 or op.shape[0] != 1:
+        return None
+    width = 1 + sum((n - 1) * st for n, st in zip(op.shape[2:], op.strides[2:]))
+    return op.strides[1] * op.itemsize, width * op.itemsize
+
+
 class _ThdOriginEntry:
     """Reject gradient/metadata aliases before any prepared setup writes.
 
@@ -433,6 +441,7 @@ class _ThdOriginEntry:
     def __init__(self, fn, operands, workspace_bytes, delta=11, scale=22, n_offsets=len(THD_ORIGIN_PORTS), n_tail=0, signed_scale=False):
         self.fn, self.workspace_bytes, self.signed_scale = fn, workspace_bytes, signed_scale
         self.spans = tuple(0 if op is None else op.span * op.itemsize for op in operands)
+        self.rows = tuple(_token_rows(op) for op in operands[:9])
         self.delta, self.scale, self.n_offsets, self.n_tail = delta, scale, n_offsets, n_tail
 
     def __call__(self, *frame):
@@ -452,6 +461,7 @@ class _ThdOriginEntry:
             self.workspace_bytes,
             frame[sc],
             n_offsets=n,
+            rows=self.rows,
             signed_scale=self.signed_scale,
         )
         if spans[d]:
