@@ -1,0 +1,101 @@
+{
+  "inputs": {
+    "beta": {
+      "dtype": "torch.float32",
+      "sha256": "048f68bac4fc601736e92e7d3bbe0de45289e31f20a54dd2b52e9a8cdc9d8253",
+      "shape": [
+        28,
+        2
+      ]
+    },
+    "cu": {
+      "dtype": "torch.int32",
+      "sha256": "1e7df5701f261d71e7c448a11d2ce2fc3153d4bfcc6569c96b33b49cfc2da345",
+      "shape": [
+        4
+      ]
+    },
+    "gate": {
+      "dtype": "torch.float32",
+      "sha256": "c2362ef70e2d940a1b6676309c2989f9aa30a4f6633c4e01439c4d334891adf0",
+      "shape": [
+        28,
+        2,
+        128
+      ]
+    },
+    "initial_state": {
+      "dtype": "torch.float32",
+      "sha256": "67e3e94a3682fdc5bb970cb03d2c8bcdf08631a9b3c63847feb493a02ea97a4a",
+      "shape": [
+        3,
+        2,
+        128,
+        128
+      ]
+    },
+    "k": {
+      "dtype": "torch.bfloat16",
+      "sha256": "22b5a736600338a047b1bd3551b87671c29d23fff9e8622c07b565d587d4fc9a",
+      "shape": [
+        28,
+        2,
+        128
+      ]
+    },
+    "q": {
+      "dtype": "torch.bfloat16",
+      "sha256": "11f5defb8e3b19e4a09b1e7ba7d892353dff7ba4a4c2ac5bcec58394af775746",
+      "shape": [
+        28,
+        2,
+        128
+      ]
+    },
+    "v": {
+      "dtype": "torch.bfloat16",
+      "sha256": "97bbc26c06a2fdae8a9dc85ebf0fc1637535fb614428391407172f1693bfe7de",
+      "shape": [
+        28,
+        2,
+        128
+      ]
+    }
+  },
+  "outputs": {
+    "final_state": {
+      "dtype": "torch.float32",
+      "sha256": "4f513205dc701b23f7db4f8a13e0e7ed153cb9d825a299c9278946ef2f5240ea",
+      "shape": [
+        3,
+        2,
+        128,
+        128
+      ]
+    },
+    "out": {
+      "dtype": "torch.bfloat16",
+      "sha256": "d734a5fd89d8f265c8c58bdafe7de870ee6130cd04fe6b52d29251f90d5f8810",
+      "shape": [
+        28,
+        2,
+        128
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13010,
+    "cudnn": 92000,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA H100 PCIe",
+    "sm": [
+      9,
+      0
+    ],
+    "sm_count": 114,
+    "torch": "2.13.0+cu130",
+    "tvm_ffi": "0.1.11"
+  },
+  "schema": 1
+}
