@@ -94,6 +94,10 @@ arbitrary user callbacks.
 | `grouped_gemm_glu_hadamard_quant_wrapper_sm100`, `glu_layout="gate_then_up"` | fprop | NVFP4 E2M1/E4M3, or UE5M3 on SM107; BF16 saved C; BF16/NVFP4 D; no RHT, rowwise BF16/NVFP4 or columnwise NVFP4 RHT | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Numerical and replay checks passed at 256x256, cluster 2x1; general batch invariance unverified |
 | `grouped_gemm_glu_hadamard_quant_wrapper_sm100` (Torch); colwise RHT | fprop | NVFP4 E2M1 / E4M3; standard GEMM-blocked column scales; both GLU input layouts | Unsupported | Supported (SM100, tested configurations); SM103 unverified | Independent decoded-scale checks and replay passed at 256x256, cluster 2x1; general batch invariance unverified |
 | `grouped_gemm_glu_hadamard_quant_jax_forward`, JAX shared wrapper; colwise RHT | fprop | NVFP4 E2M1 / E4M3; standard GEMM-blocked column scales | Unsupported | SM100 replay verified; batch invariance and SM103 unverified; gate/up unsupported | Unverified for interleaved input; gate/up unsupported |
+| FROST `layernorm` / `rmsnorm` with `adaptive=True` | fprop (Y and statistics), bprop DX | FP16, BF16, FP32 I/O; FP32 statistics | Unverified | SM100: Supported (tested row-kernel configurations); SM103: Unverified | Unverified |
+| FROST `instancenorm` with `adaptive=True` | fprop; bprop DX, DScale, DBias | FP16, BF16, FP32 I/O; FP32 statistics and parameter gradients | Unverified | SM100: Supported (tested row-kernel configurations); SM103: Unverified | Unverified |
+| FROST adaptive LN/RMSNorm parameter gradients | bprop DScale, DBias | FP32 | Not guaranteed | Not guaranteed | Not guaranteed |
+| FROST adaptive LN/RMSNorm followed by `block_scale_quantize` | MXFP8 fprop/bprop; NVFP4 fprop inference | BF16 input; FP32 staging; E4M3/E5M2 + E8M0, or E2M1 + E4M3 | Unsupported | SM100: Supported (tested configurations); SM103: Unverified | Unverified |
 | `kimi_delta_attention` (KDA) | fprop, bprop | FP16 | Unverified | Supported | Supported |
 | `kimi_delta_attention` (KDA) | fprop, bprop | BF16 | Supported for the CUDA K=V=128 path below | Supported | Supported |
 | `kimi_delta_attention`, `plan_name="kda_hopper_cuda"` | fprop, bprop | BF16 Q/K/V; FP32 gates and state | Supported for the qualified configurations below | Unsupported | Unsupported |
@@ -432,6 +436,17 @@ for replay, batch-invariance, and stress-test results.
   saved C for BF16 and FP16 C/D. The clamped path's approximate `tanh` is not
   bitwise equal to a host `tanh`. Other activations and SM107 are not covered
   by this row.
+- FROST adaptive norms: the graph selects `norm_fprop_sm100` or
+  `norm_bprop_sm100`. The row-kernel checks cover zero-centered gamma on/off,
+  tail widths and multiple scheduling waves, with fixed upstream gradients
+  and loss scale during batch changes. LN/RMSNorm parameter gradients use
+  floating-point atomics and have no bitwise guarantee. AdaIN checks all
+  parameter gradients. Block-scale checks compare both payload and scale
+  bytes; MXFP8 covers paired row/column output, while NVFP4 covers row-only
+  inference. Ordinary warp, pipelined and cluster norms, GroupNorm, and
+  BatchNorm are not qualified for determinism by this suite. SM107 execution
+  requires a DSL with `sm_107a` and its CUDA 13.4+ compiler. Its expanded
+  determinism qualification remains unverified.
 
 - SM90 KDA summaries: pin `kda_summary_hopper_cuda`; K=V=128, equal head
   counts, caller-normalized Q/K, FP32 log gates and activated FP32 beta/state.
