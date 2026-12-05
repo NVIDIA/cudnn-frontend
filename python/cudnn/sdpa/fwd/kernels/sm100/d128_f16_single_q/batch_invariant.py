@@ -89,6 +89,8 @@ def mismatch(facts, knobs):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
     if max(facts.d_qk, facts.d_v) > 128:
         return "the SM100 batch-invariant class serves head dims up to 128"
+    if facts.has_paged_kv and facts.page_size < 8 and (facts.d_qk, facts.d_v) != (128, 128):
+        return "pages below 8 keys are gathered on the D128 tile only"
     if facts.softmax_precision is not None and facts.softmax_precision != data_type.FLOAT:
         return "the batch-invariant class computes the softmax in FP32"
     # An omitted scale is 1/sqrt(d_qk).
