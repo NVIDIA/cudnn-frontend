@@ -206,6 +206,13 @@ cuDNN 9.24.0): **50 passed, 7 skipped**. On the B300, the O bytes of every offer
 prefill shapes (chunked and ragged mixed batches, single sequences at 517 / 777 / 64 keys, eight 64-token sequences)
 matched the previous kernel's bytes: 26 of 26 digests.
 
+FP16 on every SM100 placement passed with the rest of the BI suite on a B200 (cc 10.0, 148 SMs, cuDNN 9.28.1, PyTorch
+2.13.0+cu130, CuTe DSL 4.8.1): **64 passed, 9 skipped** (the skips are the SM90 placements and the head dims outside the
+class). The FP16 cases are THD ports at independent origins at D64, every plan with batch composition and CUDA Graph
+replay at D128, and every paged-decode plan at D64 (20578) and D256 (20573). They also check the quadrant placement
+against the single-Q rows, and D256 prefill (20574) against paged decode (20573). These FP16 cases are unverified on
+SM103.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
