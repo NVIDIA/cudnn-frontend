@@ -73,9 +73,11 @@ from cudnn.frost.tile_dsl.mma import mma_ss, mma_ts_step
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_tile, tma_store_commit, tma_store_wait, tma_tensormap_acquire
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
+from cudnn.frost.tile_dsl.bias import additive_row_offset, additive_vec_fma_chunk, additive_vec_granules
 from cudnn.frost.tile_dsl.mask import (
     swa_first_page,
     apply_mask_chunk,
+    kv_mask_keep_words,
     MASK_NONE,
     MASK_PADDED,
     MASK_CAUSAL,
@@ -96,11 +98,14 @@ if CFG.DTYPE_O != CFG.DTYPE_QKV:
 OUT_STORAGE_DTYPE = STORAGE_DTYPE
 
 
+from cudnn.sdpa.fwd.config_d128_family import BIAS_MODE_GMEM, KV_MASK_ADDITIVE_16, KV_MASK_ADDITIVE_F32, KV_MASK_BOOL_WORD
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
     runtime_scale_log2_magnitude,
     runtime_scale_magnitude,
     runtime_scale_q_col,
     runtime_scale_negate_bit,
+    sdpa_bias_tensor,
+    sdpa_kv_mask_tensor,
     sdpa_operand_tensors,
     make_split_helpers,
     store_fp32_partial_tile as _store_fp32_partial_tile,
@@ -357,6 +362,11 @@ def _kernel(
     # cubin does not move) unless CFG.EPILOGUE_GATE.  Appended LAST.
     tma_gate_desc: Optional[cutlass.GridConstant[tmap.TensorMap]] = None,
     thd_origins: Optional[cute.Tensor] = None,
+    # The per-key kv_mask [B_m, S_kv] (bytes, or the additive vector), the bias [B_b, H_b, S_q, S_kv] and 1 / softmax_scale for their
+    # pre-scale add. None unless CFG.KV_MASK_FORM / CFG.BIAS_MODE.
+    kv_mask_tensor: Optional[cute.Tensor] = None,
+    inv_scale_softmax: Optional[cutlass.Float32] = None,
+    bias_tensor: Optional[cute.Tensor] = None,
 ) -> None:
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     tidx, _, _ = cute.arch.thread_idx()
@@ -529,6 +539,9 @@ def _kernel(
     # |scale|; each role derives its part (runtime_scale_magnitude).
     if warp_idx >= CFG.SOFTMAX_WG0_BASE and warp_idx < CFG.SOFTMAX_WG0_BASE + CFG.SOFTMAX_WG_WARPS:
         nvvm.setmaxregister(CFG.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
+        inv_scale_role = inv_scale_softmax
+        if cutlass.const_expr(inv_scale_softmax is not None):
+            inv_scale_role = runtime_scale_magnitude(inv_scale_softmax)
         _softmax_warp_group(
             softmax_exchange=softmax_exchange,
             seqlen_q=seqlen_q,
@@ -547,6 +560,9 @@ def _kernel(
             leader_cta_id=leader_cta_id,
             cta_in_pair=cta_in_pair,
             qh_per_kh=qh_per_kh,
+            kv_mask_tensor=kv_mask_tensor,
+            inv_scale=inv_scale_role,
+            bias_tensor=bias_tensor,
         )
 
     elif warp_idx >= CFG.CORR_WARP_BASE and warp_idx < CFG.CORR_WARP_BASE + CFG.CORRECTION_WARPS:
@@ -1502,6 +1518,36 @@ def _fused_after_sync():
     llvm.inline_asm(None, [], "tcgen05.fence::after_thread_sync;", "", has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT)
 
 
+# The per-key kv_mask (CFG.KV_MASK_FORM) and the bias read per lane from GMEM (CFG.BIAS_MODE): every kv tile runs the masked body.
+# The bit word's keep words AND into the band words; the additive vector and the bias row add to the raw scores pre-scale. A row
+# whose every key is masked ends with total_sum == 0.
+_BIAS_GMEM = CFG.BIAS_MODE == BIAS_MODE_GMEM
+_KV_MASK_ARM = bool(CFG.KV_MASK_FORM)
+_KV_MASK_BOOL = CFG.KV_MASK_FORM == KV_MASK_BOOL_WORD
+_KV_MASK_ADD = CFG.KV_MASK_FORM in (KV_MASK_ADDITIVE_16, KV_MASK_ADDITIVE_F32)
+KV_MASK_DTYPE = cutlass.Int8 if _KV_MASK_BOOL else (cutlass.Float32 if CFG.KV_MASK_FORM == KV_MASK_ADDITIVE_F32 else STORAGE_DTYPE)
+_MASKED_ARM = _KV_MASK_ARM or _BIAS_GMEM
+if CFG.BIAS_MODE and not _BIAS_GMEM:
+    raise ValueError(f"prefill_sdpa_d256_f16: CFG.BIAS_MODE={CFG.BIAS_MODE} is not served by this body (the bias is read from GMEM, mode 4)")
+if _MASKED_ARM and (CFG.THD_VARLEN or SPLIT_KV > 1 or CFG.PACK_GQA or PAGED_KV or EPILOGUE_GATE or CFG.HALF_FUSED_CORR_SPLIT_P or BI):
+    raise ValueError(
+        "prefill_sdpa_d256_f16: the bias / kv_mask arms serve dense, unsplit, unpaged, non-PackGQA, ungated renderings outside the "
+        "batch-invariant class only"
+    )
+
+
+def _kv_mask_scores(raw, kv_mask_tensor, batch_idx, kv_col, eff_seqlen_kv, inv_scale, chunk: int, bias_tensor=None, bias_row=None):
+    """Trace-time: the raw score chunk with the calling lane's bias row and the additive kv_mask vector folded in pre-scale (the bit
+    word leaves it as is)."""
+    if _BIAS_GMEM:
+        granules = additive_vec_granules(bias_tensor, batch_idx, kv_col, eff_seqlen_kv, chunk, dtype=STORAGE_DTYPE, row=bias_row)
+        raw = additive_vec_fma_chunk(raw, granules, inv_scale, chunk, dtype=STORAGE_DTYPE)
+    if not _KV_MASK_ADD:
+        return raw
+    granules = additive_vec_granules(kv_mask_tensor, batch_idx, kv_col, eff_seqlen_kv, chunk, dtype=KV_MASK_DTYPE)
+    return additive_vec_fma_chunk(raw, granules, inv_scale, chunk, dtype=KV_MASK_DTYPE)
+
+
 @cute.jit
 def _softmax_bi_tile(
     kv_loop,
@@ -1600,6 +1646,9 @@ def _softmax_warp_group(
     cta_in_pair,
     qh_per_kh,
     softmax_exchange=None,
+    kv_mask_tensor=None,
+    inv_scale=None,
+    bias_tensor=None,
 ):
     nvvm.barrier_cta_sync(barrier_id=1, thread_count=32 * (CFG.SOFTMAX_WARPGROUPS * CFG.SOFTMAX_WG_WARPS + 1))
 
@@ -1656,6 +1705,12 @@ def _softmax_warp_group(
         N_CHUNKS = CFG.N_BMM2_CHUNKS
         RESCALE_THRESHOLD = cutlass.Float32(CFG.RESCALE_THRESHOLD)
 
+        # The lane's row of the GMEM bias (a row past the entry's S_q reads the last live one: its scores are never stored).
+        bias_row = (
+            additive_row_offset(bias_tensor, batch_idx, head_idx, cute.math.min(q_abs, cute.math.max(eff_seqlen_q - cutlass.Int32(1), cutlass.Int32(0))))
+            if _BIAS_GMEM
+            else None
+        )
         if cutlass.const_expr(BI):
             # Masked head, unmasked body, masked tail: one mask specialization per loop, as the other arms.
             spans = ((bounds.left, bounds.right, False),)
@@ -1680,7 +1735,7 @@ def _softmax_warp_group(
                         stat_empty_phase,
                         masked,
                     )
-        elif cutlass.const_expr(CFG.MASK_FLAGS == MASK_NONE):
+        elif cutlass.const_expr(CFG.MASK_FLAGS == MASK_NONE and not _MASKED_ARM):
             for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
                 parity_rt = kv_loop & cutlass.Int32(1)
                 parity_is_even = parity_rt == cutlass.Int32(0)
@@ -1771,9 +1826,18 @@ def _softmax_warp_group(
                     bars.mb_stat_empty.wait(stat_empty_phase)
                     stat_empty_phase = stat_empty_phase ^ cutlass.Int32(1)
         else:
-            for kv_loop in cutlass.range(bounds.left, bounds.unmasked_lo, 1, unroll=1):
+            # A bias or a kv_mask touches every tile: the first masked loop walks the whole range and the two after it are empty.
+            masked_lo_end = bounds.right if cutlass.const_expr(_MASKED_ARM) else bounds.unmasked_lo
+            unmasked_end = bounds.right if cutlass.const_expr(_MASKED_ARM) else bounds.unmasked_hi
+            for kv_loop in cutlass.range(bounds.left, masked_lo_end, 1, unroll=1):
                 parity_rt = kv_loop & cutlass.Int32(1)
                 parity_is_even = parity_rt == cutlass.Int32(0)
+                # The keep words read no score: ahead of the BMM1 wait.
+                kv_words = (
+                    kv_mask_keep_words(kv_mask_tensor, batch_idx, kv_loop * cutlass.Int32(CFG.TILE_N), eff_seqlen_kv, CFG.TILE_N)
+                    if cutlass.const_expr(_KV_MASK_BOOL)
+                    else None
+                )
                 s_off_rt = cutlass.Int32(
                     arith.select(parity_is_even.ir_value(), cutlass.Int32(LAYOUT.S_ACC_EVEN_OFF).ir_value(), cutlass.Int32(LAYOUT.S_ACC_ODD_OFF).ir_value())
                 )
@@ -1796,7 +1860,17 @@ def _softmax_warp_group(
                 causal_diag = eff_seqlen_kv - eff_seqlen_q if cutlass.const_expr(CFG.BOTTOM_RIGHT) else None
                 chunks_S = [
                     apply_mask_chunk(
-                        raw_chunks[c],
+                        _kv_mask_scores(
+                            raw_chunks[c],
+                            kv_mask_tensor,
+                            batch_idx,
+                            kv_col_base + cutlass.Int32(c * CHUNK),
+                            eff_seqlen_kv,
+                            inv_scale,
+                            CHUNK,
+                            bias_tensor,
+                            bias_row,
+                        ),
                         q_abs,
                         kv_col_base + cutlass.Int32(c * CHUNK),
                         eff_seqlen_kv,
@@ -1807,6 +1881,7 @@ def _softmax_warp_group(
                         causal_diag=causal_diag,
                         window_right=CFG.WINDOW_RIGHT,
                         mask_value=float("-inf"),
+                        keep_words=tuple(kv_words[c * (CHUNK // 32) : (c + 1) * (CHUNK // 32)]) if cutlass.const_expr(_KV_MASK_BOOL) else None,
                     )
                     for c in range(N_CHUNKS)
                 ]
@@ -1875,7 +1950,7 @@ def _softmax_warp_group(
                 if cutlass.const_expr(not CFG.HALF_FUSED_CORR_SPLIT_P):
                     bars.mb_stat_empty.wait(stat_empty_phase)
                     stat_empty_phase = stat_empty_phase ^ cutlass.Int32(1)
-            for kv_loop in cutlass.range(bounds.unmasked_lo, bounds.unmasked_hi, 1, unroll=1):
+            for kv_loop in cutlass.range(masked_lo_end, unmasked_end, 1, unroll=1):
                 parity_rt = kv_loop & cutlass.Int32(1)
                 parity_is_even = parity_rt == cutlass.Int32(0)
                 s_off_rt = cutlass.Int32(
@@ -1960,7 +2035,7 @@ def _softmax_warp_group(
                 if cutlass.const_expr(not CFG.HALF_FUSED_CORR_SPLIT_P):
                     bars.mb_stat_empty.wait(stat_empty_phase)
                     stat_empty_phase = stat_empty_phase ^ cutlass.Int32(1)
-            for kv_loop in cutlass.range(bounds.unmasked_hi, bounds.right, 1, unroll=1):
+            for kv_loop in cutlass.range(unmasked_end, bounds.right, 1, unroll=1):
                 parity_rt = kv_loop & cutlass.Int32(1)
                 parity_is_even = parity_rt == cutlass.Int32(0)
                 s_off_rt = cutlass.Int32(
@@ -2695,7 +2770,7 @@ def _require_gate_presence_matches_cfg(gate_tensor) -> None:
 
 
 @cute.jit
-def _host(
+def _host_chain(
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -2739,6 +2814,12 @@ def _host(
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     stream: _cuda_driver.CUstream = None,
+    kv_mask_ptr: Optional[cute.Pointer] = None,
+    kv_mask_batch_stride=None,
+    inv_scale_softmax=None,
+    bias_ptr: Optional[cute.Pointer] = None,
+    bias_strides=None,
+    bias_extents=None,
 ) -> None:
     """Host entry: device pointers, runtime extents and strides in, TMA encodes and launches out.
 
@@ -2959,6 +3040,9 @@ def _host(
         paged_hnd,
         tma_gate_desc,
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+        kv_mask_tensor=sdpa_kv_mask_tensor(kv_mask_ptr, problem_size, kv_mask_batch_stride),
+        inv_scale_softmax=inv_scale_softmax if cutlass.const_expr(_MASKED_ARM) else None,
+        bias_tensor=sdpa_bias_tensor(bias_ptr, problem_size, bias_strides, bias_extents),
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
@@ -2967,6 +3051,178 @@ def _host(
         stream=stream,
     )
 
+
+@cute.jit
+def _host(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    lse_ptr: Optional[cute.Pointer],
+    sinks_ptr: cute.Pointer,
+    meta_ptr: cute.Pointer,
+    o_desc_ptr: cute.Pointer,
+    problem_size: Tuple[int, int, int, int, int, int],
+    q_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    k_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    v_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_ext: cutlass.Int64,
+    scale_softmax_log2: cutlass.Float32,
+    n_thd_units: cutlass.Int32,
+    seq_q_lens_addr: cutlass.Int64,
+    thd_q_lens_ptr: Optional[cute.Pointer],
+    thd_kv_lens_ptr: Optional[cute.Pointer],
+    thd_lens_form: Optional[cutlass.Int32],
+    o_partial_ptr: Optional[cute.Pointer],
+    block_table_ptr: Optional[cute.Pointer],
+    block_table_v_ptr: Optional[cute.Pointer],
+    table_strides: Tuple[cutlass.Int64, cutlass.Int64],
+    n_pages: cutlass.Int32,
+    d_qk: cutlass.Constexpr[int],
+    d_v: cutlass.Constexpr[int],
+    lse_kind: cutlass.Constexpr[str],
+    paged_hnd: cutlass.Constexpr[bool],
+    gate_ptr: Optional[cute.Pointer],
+    gate_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    thd_origin_ptrs=None,
+    thd_origin_specs: cutlass.Constexpr = None,
+    stream: _cuda_driver.CUstream = None,
+) -> None:
+    """The plain host entry: :func:`_host_chain` without a kv_mask."""
+    _host_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        lse_ptr,
+        sinks_ptr,
+        meta_ptr,
+        o_desc_ptr,
+        problem_size,
+        q_strides,
+        k_strides,
+        v_strides,
+        o_strides,
+        lse_strides,
+        lse_ext,
+        scale_softmax_log2,
+        n_thd_units,
+        seq_q_lens_addr,
+        thd_q_lens_ptr,
+        thd_kv_lens_ptr,
+        thd_lens_form,
+        o_partial_ptr,
+        block_table_ptr,
+        block_table_v_ptr,
+        table_strides,
+        n_pages,
+        d_qk,
+        d_v,
+        lse_kind,
+        paged_hnd,
+        gate_ptr,
+        gate_strides,
+        thd_origin_ptrs=thd_origin_ptrs,
+        thd_origin_specs=thd_origin_specs,
+        stream=stream,
+    )
+
+
+@cute.jit
+def _host_masked(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    lse_ptr: Optional[cute.Pointer],
+    sinks_ptr: cute.Pointer,
+    meta_ptr: cute.Pointer,
+    o_desc_ptr: cute.Pointer,
+    problem_size: Tuple[int, int, int, int, int, int],
+    q_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    k_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    v_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_ext: cutlass.Int64,
+    scale_softmax_log2: cutlass.Float32,
+    n_thd_units: cutlass.Int32,
+    seq_q_lens_addr: cutlass.Int64,
+    thd_q_lens_ptr: Optional[cute.Pointer],
+    thd_kv_lens_ptr: Optional[cute.Pointer],
+    thd_lens_form: Optional[cutlass.Int32],
+    o_partial_ptr: Optional[cute.Pointer],
+    block_table_ptr: Optional[cute.Pointer],
+    block_table_v_ptr: Optional[cute.Pointer],
+    table_strides: Tuple[cutlass.Int64, cutlass.Int64],
+    n_pages: cutlass.Int32,
+    d_qk: cutlass.Constexpr[int],
+    d_v: cutlass.Constexpr[int],
+    lse_kind: cutlass.Constexpr[str],
+    paged_hnd: cutlass.Constexpr[bool],
+    gate_ptr: Optional[cute.Pointer],
+    gate_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    bias_ptr: Optional[cute.Pointer],
+    bias_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    bias_extents: Tuple[int, int],
+    kv_mask_ptr: Optional[cute.Pointer],
+    kv_mask_batch_stride: cutlass.Int64,
+    inv_scale_softmax: cutlass.Float32,
+    thd_origin_ptrs=None,
+    thd_origin_specs: cutlass.Constexpr = None,
+    stream: _cuda_driver.CUstream = None,
+) -> None:
+    """The host entry of a plan with a bias and / or a per-key kv_mask: the bias pointer, its (batch, head, row) element strides and
+    (B_b, H_b) extents, the kv_mask pointer and batch element stride, and 1 / softmax_scale follow the gate slots."""
+    _host_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        lse_ptr,
+        sinks_ptr,
+        meta_ptr,
+        o_desc_ptr,
+        problem_size,
+        q_strides,
+        k_strides,
+        v_strides,
+        o_strides,
+        lse_strides,
+        lse_ext,
+        scale_softmax_log2,
+        n_thd_units,
+        seq_q_lens_addr,
+        thd_q_lens_ptr,
+        thd_kv_lens_ptr,
+        thd_lens_form,
+        o_partial_ptr,
+        block_table_ptr,
+        block_table_v_ptr,
+        table_strides,
+        n_pages,
+        d_qk,
+        d_v,
+        lse_kind,
+        paged_hnd,
+        gate_ptr,
+        gate_strides,
+        thd_origin_ptrs=thd_origin_ptrs,
+        thd_origin_specs=thd_origin_specs,
+        stream=stream,
+        kv_mask_ptr=kv_mask_ptr,
+        kv_mask_batch_stride=kv_mask_batch_stride,
+        inv_scale_softmax=inv_scale_softmax,
+        bias_ptr=bias_ptr,
+        bias_strides=bias_strides,
+        bias_extents=bias_extents,
+    )
+
+
+# One entry for a bias, a kv_mask or both: the prepared launch reads its slot order by either name.
+_host_bias = _host_kv_mask = _host_masked
 
 EXPLICIT_ABI = True  # pointer/int host entry; the adapter builds the argument list itself
 LSE_KINDS = ("dense", "token", "head", "padded")
@@ -3003,8 +3259,13 @@ def compile(  # noqa: A001
     lse_kind: str = "dense",
     paged_hnd: bool = False,
     thd_origin_specs=None,
+    has_bias: bool = False,
+    has_kv_mask: bool = False,
 ) -> Callable:
     """Compile the host entry for one layout kind.
+
+    ``has_bias`` / ``has_kv_mask`` (APPENDED) bind the bias (pointer + strides + extents) / the per-key kv_mask (pointer +
+    batch stride) through :func:`_host_masked`; each must agree with the module's ``CFG.BIAS_MODE`` / ``CFG.KV_MASK_FORM``.
 
     Every extent and stride is a runtime argument of the artifact (see ``_host``),
     so the key is only what specializes the traced code: the head-dim ENVELOPE
@@ -3036,6 +3297,11 @@ def compile(  # noqa: A001
         raise ValueError("lse_kind 'dense' is the dense form; 'token' / 'head' / 'padded' are the THD forms")
     if paged_hnd and not PAGED_KV:
         raise ValueError("paged_hnd is a paged-KV specialization")
+    if has_bias != _BIAS_GMEM or has_kv_mask != _KV_MASK_ARM:
+        raise ValueError(
+            f"compile(has_bias={has_bias}, has_kv_mask={has_kv_mask}) disagrees with the module's CFG.BIAS_MODE={CFG.BIAS_MODE} / "
+            f"CFG.KV_MASK_FORM={CFG.KV_MASK_FORM}"
+        )
     gmem = cute.AddressSpace.gmem
 
     def P(dtype, align=16):
@@ -3044,8 +3310,25 @@ def compile(  # noqa: A001
     i32 = cutlass.Int32(0)
     i64_3 = (cutlass.Int64(0),) * 3  # stride slots: Int64 leaves, see _host
     thd = bool(CFG.THD_VARLEN)
+    masked_slots = (
+        (
+            P(STORAGE_DTYPE) if has_bias else None,
+            i64_3,
+            (1, 1),
+            P(KV_MASK_DTYPE, 1 if _KV_MASK_BOOL else 16) if has_kv_mask else None,
+            cutlass.Int64(0),
+            cutlass.Float32(1.0),
+        )
+        if (has_bias or has_kv_mask)
+        else ()
+    )
+    host = _host
+    if has_bias:
+        host = _host_bias
+    if has_kv_mask:
+        host = _host_kv_mask
     return _compile_cached(
-        _host,
+        host,
         P(STORAGE_DTYPE),
         P(STORAGE_DTYPE),
         P(STORAGE_DTYPE),
@@ -3078,6 +3361,7 @@ def compile(  # noqa: A001
         paged_hnd,
         P(GATE_STORAGE_DTYPE) if EPILOGUE_GATE else None,  # gate_ptr: the gate is a MODULE specialization; its strides are runtime
         i64_3,
+        *masked_slots,
         thd_origin_ptrs=(
             tuple(P(cutlass.Int64 if spec[3] == 64 else cutlass.Int32, spec[3] // 8) if spec is not None else None for spec in thd_origin_specs)
             if thd_origin_specs is not None
