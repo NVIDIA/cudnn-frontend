@@ -4515,6 +4515,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
     from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+    from .kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_bi_quad
     from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap
     from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead
 
@@ -4522,6 +4523,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     owners = {
         _sm90_bi.NAME: (_sm90_bi, 64, 64, _sm90_bi.split_domain),
         _sm100_bi.NAME: (_sm100_bi, 128, 128, _sm100_bi.split_domain),
+        _sm100_bi_quad.NAME: (_sm100_bi_quad, 128, 128, _sm100_bi_quad.split_domain),
         _sm100_bi_swap.NAME: (_sm100_bi_swap, _sm100_bi_swap.QUERY_TILE, 128, _sm100_bi_swap.split_domain),
         _sm100_bi_lookahead.NAME: (_sm100_bi_lookahead, _sm100_bi_lookahead.QUERY_TILE, 128, _sm100_bi_lookahead.split_domain),
     }
@@ -4571,18 +4573,36 @@ def _recommend_batch_invariant(kind, facts, offered):
                     )
                     if mismatch(spec.capabilities, facts, knobs) is None:
                         out.append(PlanConfig(engine_id, knobs))
-    # The swap-AB placement exponentiates and merges only the live rows. It leads when a KV head's packed rows fit one
-    # unit and either the grid is small (its split leads), the single-Q body is exp-bound (D64 on cc 10.0), or the
-    # alternative is D256's lookahead pair, whose 128-row tiles a decode step leaves almost empty at any batch. A full
-    # grid at D128, or on cc 10.3, hides the single-Q body's dead rows behind its K/V traffic.
+    # A D64 decode-shaped unit leads with the quadrant placement: the single-Q body has one warp exponentiate every live
+    # row, and the quadrant placement spreads those exponentials over the four softmax warps. Elsewhere the swap-AB
+    # placement, which exponentiates and merges only the live rows, leads when a KV head's packed rows fit one unit and
+    # either the grid is small (its split leads) or the alternative is D256's lookahead pair, whose 128-row tiles a decode
+    # step leaves almost empty at any batch; at D128 a full grid hides the single-Q body's dead rows behind the K/V traffic.
     swap_id = offered.get(_sm100_bi_swap.NAME)
+    quad_id = offered.get(_sm100_bi_quad.NAME)
     lead = next((plan for plan in out if plan.engine_id == swap_id), None)
+
+    # Only a quadrant plan that keeps the GQA group leads: unpacked, it streams each KV head once per query head, which
+    # loses to the packed single-Q plan once the group's rows pass the quadrant's 32.
+    def quad_grouped(plan):
+        return plan.engine_id == quad_id and (facts.h_q == facts.h_kv or bool(plan.knobs.pack_gqa))
+
+    quad_leads = any(quad_grouped(plan) for plan in out)
     swap_leads = (
-        lead is not None
+        not quad_leads
+        and lead is not None
         and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
-        and (lead.knobs.kv_chunk_split or (facts.d_qk == 64 and tuple(facts.device_cc or ()) == (10, 0)) or facts.d_qk == 256)
+        and (bool(lead.knobs.kv_chunk_split) or facts.d_qk == 256)
     )
-    out.sort(key=lambda plan: (plan.engine_id == swap_id) != swap_leads)
+
+    def rank(plan):
+        if plan.engine_id == quad_id:
+            return 0 if quad_grouped(plan) else 3
+        if plan.engine_id == swap_id:
+            return 1 if swap_leads else 3
+        return 2
+
+    out.sort(key=rank)
     return out if kind == "A" else out[:1]
 
 
