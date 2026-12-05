@@ -1322,6 +1322,15 @@ def _sm120_tile_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts",
     return None
 
 
+def sm90_packs_whole_group(facts: "ga.SdpaGraphFacts") -> bool:
+    """Whether the SM90 three-WG body launches a packed graph whole-group (config_sm90.packs_whole_group, the adapter's
+    rule); its pack group is then config_sm90.pack_group(G, True)."""
+    from .config_sm90 import packs_whole_group
+
+    windowed = facts.window_left is not None or facts.right_band_widening
+    return facts.h_kv > 0 and facts.h_q % facts.h_kv == 0 and packs_whole_group(facts.h_q // facts.h_kv, facts.s_q, facts.d_qk, facts.d_v, windowed)
+
+
 def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
     """Whether a packed GQA group must divide tile_m (``pack_gqa_requires_divisible``).
 
@@ -1335,6 +1344,10 @@ def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraph
         # The single-Q body packs the whole group on its D128 flavor (dead tail rows) but for windowed launches below one
         # wave; D64 keeps the divisor rule.
         return not (64 < max(facts.d_qk, facts.d_v) <= 128 and _single_q_packs_whole(facts))
+    if capabilities.sm_lo == 90 and capabilities.implementation in ("", _sm90_three_wg_owner.NAME, _sm90_bi_owner.NAME):
+        # The three-WG body (the SM90 policy row and the batch-invariant class pack only through it) packs a whole
+        # non-dividing group on its measured MTP band, gcd(G, 64) elsewhere.
+        return not sm90_packs_whole_group(facts)
     if capabilities.implementation:
         return capabilities.pack_gqa_requires_divisible
     if capabilities.sm_lo != 107:

@@ -722,6 +722,35 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM != 90, reason="the whole-group pack belongs to the SM90 three-WG body")
+@pytest.mark.parametrize("h_q", [10, 12], ids=["g5", "g6"])
+def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
+    """A GQA group that does not divide the 64-row tile packs whole on the multi-token decode band (dead tail rows in
+    each tile). Every plan the note offers, packed or not, split or fused, stores the THD fused rows, which stay within
+    tolerance of FP64."""
+    monkeypatch.setitem(globals(), "H_Q", h_q)
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    sink = torch.linspace(-2.0, 2.0, h_q, device="cuda")
+    reference = _thd(reqs, _full(reqs), d, dtype, sink=sink).launch()
+    exact = _reference(reqs, d, sink)
+    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
+    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    assert worst_o < 2e-2 and worst_lse < 1e-4, (worst_o, worst_lse)
+    # 5, 10, 16 and 4 tokens: one tile, and sequences that cross a tile edge (G5 holds 12 tokens per tile, G6 10).
+    mtp = [(0, 1020, 1025), (0, 1090, 1100), (1, 501, 517), (2, 60, 64)]
+    packed = 0
+    for label, run in (
+        ("multi-token decode over paged K/V", _dense(reqs, mtp, d, dtype, sink=sink, page=8)),
+        ("THD-Q multi-token decode over paged K/V", _thd(reqs, mtp, d, dtype, sink=sink, page=8)),
+    ):
+        for plan in run.plans:
+            packed += run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.PACK_GQA, 0) == 1
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+    assert packed >= 2, packed
+
+
+@pytest.mark.L0
 def test_sm_count_does_not_change_bits(monkeypatch):
     """The proposer reads the SM count (the split placement leads on a sparse grid); the rows never do."""
     from cudnn.sdpa import graph_analyzer
