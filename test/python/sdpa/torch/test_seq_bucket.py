@@ -290,13 +290,20 @@ def test_kill_switch_and_small_shapes_keep_exact_plans(monkeypatch):
 
 
 @pytest.mark.L0
-def test_a_recurring_length_gets_its_own_plan():
-    for s in LENGTHS:
-        torch.ops.cudnn.sdpa_fwd(*_qkv(s), SCALE, is_causal=True)
-    assert 197 not in {sq for sq, _ in _fwd_sizes()}
-    for _ in range(seq_bucket._RECURRENCE + 1):
-        torch.ops.cudnn.sdpa_fwd(*_qkv(197), SCALE, is_causal=True)
-    assert 197 in {sq for sq, _ in _fwd_sizes()}
+def test_repeated_epochs_build_no_new_plans():
+    """Revisiting the same lengths (epoch 2, 3, ...) reuses the bucket plans: the plan count stays bounded by the ladder."""
+
+    def epoch():
+        for s in LENGTHS:
+            q, k, v = (t.detach().requires_grad_() for t in _qkv(s))
+            o = torch.ops.cudnn.sdpa_fwd(q, k, v, SCALE, is_causal=True, return_lse=True)[0]
+            o.backward(torch.randn_like(o))
+
+    epoch()
+    plans = set(torch_op._graph_cache)
+    for _ in range(3):
+        epoch()
+    assert set(torch_op._graph_cache) == plans
 
 
 @pytest.mark.L0

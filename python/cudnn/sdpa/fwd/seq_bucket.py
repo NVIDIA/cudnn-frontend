@@ -6,9 +6,9 @@
 A cuDNN plan is specialised to its exact ``(S_q, S_kv)``, so a workload whose lengths change every step rebuilds
 a plan per length. Once a shape class has been seen with more than ``_CHURN_THRESHOLD`` distinct length pairs, the
 ops round both lengths up a geometric ladder (``_STEPS_PER_OCTAVE`` rungs per doubling), run the bucket's plan on
-zero-padded operands and hand back the unpadded rows. A length pair that keeps recurring (more than
-``_RECURRENCE`` calls) is promoted back to its own exact plan, so a workload that revisits a modest set of lengths
-does not pay the padding on every step.
+zero-padded operands and hand back the unpadded rows. Once a class churns it stays bucketed, so revisiting the
+same lengths (a second epoch) reuses the bucket plans instead of building one exact plan per length, which the
+bounded graph cache could not hold.
 
 Exactness:
 - Top-left causal (no right window) with ``S_q <= S_kv``: a real row never reads a padded key, and padded rows carry zero ``dO`` / ``O``
@@ -33,11 +33,10 @@ _STEPS_PER_OCTAVE = 8
 _MIN_STEP = 64
 _MIN_BUCKETED = 64
 _CHURN_THRESHOLD = 4
-_RECURRENCE = 2
 _MAX_CLASSES = 256
 _MAX_LENGTHS = 4096
 
-_seen: Dict[tuple, Dict[Tuple[int, int], int]] = {}
+_seen: Dict[tuple, Dict[Tuple[int, int], None]] = {}  # insertion-ordered sets of length pairs
 _seen_lock = threading.Lock()
 
 
@@ -63,8 +62,7 @@ def is_exact(is_causal: bool, causal_bottom_right: bool, window_right: int, s_q:
 def churning(class_key: tuple, lengths: Tuple[int, int]) -> bool:
     """Record ``lengths`` under ``class_key``; True when this call should run at the bucket.
 
-    That is: the class has outgrown ``_CHURN_THRESHOLD`` length pairs and this pair has not yet recurred
-    more than ``_RECURRENCE`` times.
+    That is: the class has outgrown ``_CHURN_THRESHOLD`` distinct length pairs.
     """
     with _seen_lock:
         seen = _seen.get(class_key)
@@ -72,10 +70,10 @@ def churning(class_key: tuple, lengths: Tuple[int, int]) -> bool:
             if len(_seen) >= _MAX_CLASSES:
                 _seen.pop(next(iter(_seen)), None)
             seen = _seen.setdefault(class_key, {})
-        count = seen[lengths] = seen.get(lengths, 0) + 1
+        seen[lengths] = None
         if len(seen) > _MAX_LENGTHS:
             seen.pop(next(iter(seen)), None)
-        return len(seen) > _CHURN_THRESHOLD and count <= _RECURRENCE
+        return len(seen) > _CHURN_THRESHOLD
 
 
 def _like_strides(shape, like: torch.Tensor):
