@@ -3643,6 +3643,7 @@ class TestUnifiedSplitSetup:
     test_dense_origins = staticmethod(_checks.test_single_sequence_dense_origins)
     test_mixed_origins = staticmethod(_checks.test_single_sequence_mixed_origins)
     test_batch_bytes = staticmethod(_checks.test_runtime_batch_bytes)
+    test_device_split = staticmethod(_checks.test_runtime_batch_device_split)
 
 
 @pytest.mark.L0

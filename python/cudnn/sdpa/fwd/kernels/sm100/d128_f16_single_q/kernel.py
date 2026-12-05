@@ -256,7 +256,7 @@ from cudnn.sdpa.fwd.kernels._thd_split_host import host as _host_thd_split, comp
 
 _TENSOR_MAP_QWORDS = TENSOR_MAP_QWORDS
 
-_sdpa_h = make_sdpa_helpers(CFG, lpt_q_tiles_in_cga_units=True)
+_sdpa_h = make_sdpa_helpers(CFG, lpt_q_tiles_in_cga_units=True, live_first_decode=bool(getattr(PARAMS, "device_split", False)))
 # qtrim variant: collapses the KV loop for tiles entirely past the per-batch
 # actual Q length (SEQ_Q_LENS_PRESENT; folds to plain bounds otherwise).
 _bounds_for_tile = _sdpa_h.bounds_for_tile_qtrim
@@ -3330,6 +3330,8 @@ def _launch(
                 rank_by_kv=(SPLIT_KV > 1 or BI) and bool(CFG.BOTTOM_RIGHT) and (CFG.MASK_FLAGS & MASK_SWA) == 0,
                 splits=1 if RUNTIME_SPLIT else SPLIT_KV,
                 single_batch_fast=SPLIT_KV > 1,
+                # Maps are acquired per work unit only; a class graph's empty declared rows need none.
+                skip_empty_maps=DEVICE_SPLIT,
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         else:
             _build_thd_meta_o_descs_kernel(

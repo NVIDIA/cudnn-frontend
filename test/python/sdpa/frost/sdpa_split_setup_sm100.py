@@ -52,3 +52,11 @@ def test_runtime_batch_bytes(dim, packed, paged, dtype_name):
     from test_sdpa_single_sequence_setup_sm107 import test_single_sequence_batch_bytes as check
 
     check(dim, dtype_name, 1, packed, 128, engine_name="sdpa_fwd_sm100_d128_single_q", paged=paged, splits=5)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+def test_runtime_batch_device_split(dtype_name):
+    """A plan declared at batch 256 picks its split count per launch: B1 (255 empty declared rows), B3, B5, B129."""
+    from test_sdpa_single_sequence_setup_sm107 import test_single_sequence_batch_bytes as check
+
+    check(128, dtype_name, 1, True, 128, engine_name="sdpa_fwd_sm100_d128_single_q", paged=True, splits=2, device_split=True)

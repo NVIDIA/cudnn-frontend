@@ -50,7 +50,11 @@ def test_single_sequence_physical_origins(dim, dtype_name, cga, packed, monkeypa
         (128, "bfloat16", 1, True, 64),
     ],
 )
-def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engine_name="sdpa_fwd_sm107_d128_multi_q", paged=False, splits=1):
+def test_single_sequence_batch_bytes(
+    dim, dtype_name, cga, packed, tile_n, engine_name="sdpa_fwd_sm107_d128_multi_q", paged=False, splits=1, device_split=False
+):
+    """``device_split``: the kernel picks the split count from each launch's live lengths (SPLIT_KV_RUNTIME), so a sequence's
+    bytes follow its batch; replay, the reference and untouched padding are checked, batch invariance and the golden are not."""
     import cudnn
     from cudnn.engines.manifest import family_for
 
@@ -149,6 +153,7 @@ def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engin
                     cudnn.knob_type.PACK_GQA: int(packed),
                     cudnn.knob_type.SPLIT_KV: splits,
                     cudnn.knob_type.TILE_N: tile_n,
+                    **({cudnn.knob_type.SPLIT_KV_RUNTIME: 1} if device_split else {}),
                 },
             )
             graph.select_plan(0)
@@ -220,6 +225,11 @@ def test_single_sequence_batch_bytes(dim, dtype_name, cga, packed, tile_n, engin
         return {name: torch.cat(parts) for name, parts in result.items()}
 
     alone = assert_replays(lambda: run([0]), repeats=3, allowed_inf={"stats": -torch.inf})
+    if device_split:
+        for order in ([1, 0, 2], [0, 1, 0, 2, 3], [1] * 64 + [0] + [2] * 64):
+            run(order)
+        assert_bitwise(run([0]), alone, "single sequence after multi-sequence bindings")
+        return
     for order in ([1, 0, 2], [2, 1, 0], [0, 1, 0, 2, 3], [1] * 64 + [0] + [2] * 64):
         actual = snapshot(run(order), allowed_inf={"stats": -torch.inf})
         offset = 0
