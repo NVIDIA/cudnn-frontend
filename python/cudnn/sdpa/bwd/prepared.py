@@ -119,6 +119,31 @@ def build_sm120_spec(api):
     return BwdLaunchSpec(owner, fn, tuple(operands), owner.workspace_bytes, int(api.q_desc.device.index or 0), api.scale_softmax, native_binding=True)
 
 
+def _address_runs(op):
+    """``(block, period)`` in bytes of ``op``'s declared addresses: the innermost contiguous run and the GCD of the outer strides."""
+    block, period = op.itemsize, 0
+    for n, stride in sorted(((n, st * op.itemsize) for n, st in zip(op.shape, op.strides) if n != 1), key=lambda axis: axis[1]):
+        if period == 0 and stride == block:
+            block *= n
+        else:
+            period = math.gcd(period, stride)
+    return block, period
+
+
+def _gradients_overlap(a, b):
+    """``a``/``b`` = ``(pointer, extent_bytes, op)``. Disjoint extents, or interleaved runs of a common stride period, do not
+    overlap; anything else is reported (conservative: no exact walk)."""
+    (ap, abytes, aop), (bp, bbytes, bop) = a, b
+    if ap + abytes <= bp or bp + bbytes <= ap:
+        return False
+    (ablock, aperiod), (bblock, bperiod) = _address_runs(aop), _address_runs(bop)
+    period = math.gcd(aperiod, bperiod)
+    if period:
+        delta = (bp - ap) % period
+        return not (delta >= ablock and period - delta >= bblock)
+    return True
+
+
 def _same_geometry(actual, expected):
     # Singleton strides do not address any second element. In particular Stats
     # may add or remove its trailing singleton dimension without changing layout.
@@ -139,6 +164,7 @@ def _bind_python(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry
         raise ValueError(f"{spec.name} needs an aligned caller workspace")
     frame = []
     packed_tiles = {}
+    gradients = []
     for i, (name, op) in enumerate(zip(spec.roles, spec.operands)):
         f = facts.get(name)
         label = name + "_lens" if name in ("seq_q", "seq_kv") else name
@@ -204,7 +230,15 @@ def _bind_python(spec, facts, workspace_ptr, stream_int, *, scale=None, geometry
             extent = live * op.itemsize
         if spec.workspace_bytes > 0 and workspace_ptr < f.ptr + extent and f.ptr < workspace_ptr + spec.workspace_bytes:
             raise ValueError(f"{spec.name}: caller workspace overlaps {name}")
+        if name in ("dq", "dk", "dv"):
+            gradients.append((name, (f.ptr, extent, op)))
         frame.append(f.ptr)
+    # A gradient bound below its declared capacity: the launch guards see only its first element.
+    if any(0 <= op.min_span < op.span for _, (_, _, op) in gradients):
+        for i, (first, a) in enumerate(gradients):
+            for second, b in gradients[i + 1 :]:
+                if _gradients_overlap(a, b):
+                    raise ValueError(f"{spec.name}: {first} overlaps {second}")
     scale = spec.scale if scale is None else float(scale)
     frame.append(workspace_ptr)
     if spec.scale_log2:

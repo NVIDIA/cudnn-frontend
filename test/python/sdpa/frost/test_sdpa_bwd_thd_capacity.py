@@ -20,6 +20,8 @@ from thd_padded_test_utils import padded
 pytestmark = [pytest.mark.L0, requires_dsl]
 
 _D = 512
+# Head widths with a FROST THD backward row, per compute capability.
+_SERVED = {(8, 0): (128, 256), (8, 9): (128, 256), (10, 0): (128, 256, 512), (12, 0): (128, 256, 512)}
 
 
 def _graph(case, hkv, declared):
@@ -39,11 +41,16 @@ def _frost_plans(case, hkv, declared):
     return [(i, g.get_plan_name_at_index(i)) for i in range(g.get_execution_plan_count()) if is_python_engine(g.get_engine_and_knobs_at_index(i)[0])]
 
 
-def _execute(case, *, hkv, declared=None, workspace_inside_q=None, plan_index=None):
-    g, vp, (dq_t, dk_t, dv_t) = _graph(case, hkv, declared)
+def _built(case, hkv, declared, plan_index):
+    g, vp, outs = _graph(case, hkv, declared)
     g.select_plan(base._plan_index(g) if plan_index is None else plan_index)
     g.check_support()
     g.build_plans()
+    return g, vp, outs
+
+
+def _execute(case, *, hkv, declared=None, workspace_inside_q=None, plan_index=None, built=None):
+    g, vp, (dq_t, dk_t, dv_t) = built or _built(case, hkv, declared, plan_index)
     dq, dk, dv = torch.zeros_like(case.q), torch.zeros_like(case.k), torch.zeros_like(case.v)
     vp.update({dq_t: dq, dk_t: dk, dv_t: dv})
     ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
@@ -64,14 +71,16 @@ def test_every_plan_serves_buffers_below_the_declared_total(d, dtype, monkeypatc
     served = []
     for index, name in _frost_plans(case, 2, 2048):
         try:
-            dq, dk, dv = _execute(case, hkv=2, declared=2048, plan_index=index)
+            built = _built(case, 2, 2048, index)
         except (NotImplementedError, cudnn.cudnnGraphNotSupportedError):
             continue
+        dq, dk, dv = _execute(case, hkv=2, declared=2048, built=built)
         for x, n in ((dq, case.t_q), (dk, case.t_kv), (dv, case.t_kv)):
             assert x.shape[1] == n and torch.isfinite(x).all(), name
         base._check(case, dq, dk, dv)
         served.append(name)
     if not served:
+        assert d not in _SERVED.get(torch.cuda.get_device_capability(), ()), f"no FROST plan served a bucketed D{d} THD backward"
         pytest.skip(f"no FROST plan admits a bucketed D{d} THD backward here")
 
 

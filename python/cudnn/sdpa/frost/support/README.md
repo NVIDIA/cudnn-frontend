@@ -48,8 +48,9 @@ audited per leg, see the architecture pages. Detector: `test_sdpa_bwd_thd_offset
 On every backward row, `max_total_seq_len_q/kv` bounds the token count, not the allocation: a port addressed at bound
 ragged offsets may be bound to storage holding only the rows below `offsets[B]`, as TransformerEngine does when it
 declares a bucketed capacity. Head-major Stats keeps its capacity-sized head stride. The binder still checks such a
-port against the workspace and the other outputs by the storage it was bound with; the launch-time checks cover its
-first element only. Detector: `test_sdpa_bwd_thd_capacity.py`.
+port against the workspace, and a gradient against the other gradients, by the storage it was bound with; the
+launch-time checks cover its first element only. Detectors: `test_sdpa_bwd_thd_capacity.py` and
+`test_bucketed_gradients_are_checked_pairwise_on_every_row` in `test_sdpa_native_bwd_binding.py`.
 
 ## Compile target on a host with different GPUs
 
