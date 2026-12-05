@@ -265,11 +265,11 @@ LN2 = 0.6931471805599453
 # The SM100 batch-invariant class's decode placement (kernels/sm100/d128_f16_single_q/batch_invariant.py): the same per-row
 # terms as the single-Q body. Raw scores, the lazy max in scaled units (bi_arith.tile_step), p = ex2(fma(s, c, -m_safe)),
 # the row sum as each warp's butterfly over its 32 keys (the sigma block tree) then the group's four blocks pairwise,
-# absolute chunks of BI_CT tiles folded from the init state and merged in order into registers (8 columns per d lane).
+# absolute chunks of BI_CT tiles folded from the init state and merged in order into registers (COLS columns per d lane).
 BI = bool(getattr(CFG, "BI", 0))
 BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))
-if BI and (COLS != 8 or N_Q != 16 or TILE_O not in (128, 256)):
-    raise ValueError("swap-AB batch-invariant: the eight-column, 16-row tile at the D128 envelope or D256")
+if BI and (N_Q != 16 or TILE_O not in (128, 256)):
+    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256")
 
 
 class DecodeBars(NamedTuple):

@@ -4605,12 +4605,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         return plan.engine_id == quad_id and (facts.h_q == facts.h_kv or bool(plan.knobs.pack_gqa))
 
     quad_leads = any(quad_grouped(plan) for plan in out)
-    swap_leads = (
-        not quad_leads
-        and lead is not None
-        and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
-        and (bool(lead.knobs.kv_chunk_split) or facts.d_qk == 256)
-    )
+    swap_leads = not quad_leads and lead is not None and facts.s_q * (facts.h_q // facts.h_kv) <= 8 and (bool(lead.knobs.kv_chunk_split) or facts.d_qk == 256)
 
     def rank(plan):
         if plan.engine_id == quad_id:
