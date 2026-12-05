@@ -2861,6 +2861,15 @@ class Graph : public ICudnn, public INode {
         return check_support();
     }
 
+    // An override-enabled SDPA decode graph declines the streamK decode config (#3224).
+    bool
+    declines_streamk_decode_() const {
+        return context.get_override_shape_enabled() &&
+               std::any_of(sub_nodes.begin(), sub_nodes.end(), [](auto const &node) {
+                   return node->is_single_row_sdpa_forward();
+               });
+    }
+
     // cuDNN 9.11 removed Maxwell, Pascal and Volta (compute capability below 7.5), but its heuristics still return
     // plans for them that build and only fail at execute (CUDNN_STATUS_EXECUTION_FAILED); decline them up front.
     error_t
@@ -4280,6 +4289,7 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
         CUDNN_FE_LOG_LABEL_ENDL("INFO: Extracting engine configs.");
 
         plans.set_tag(operation_graph->getTag());
+        plans.set_decline_streamk_decode(declines_streamk_decode_());
         plans.enqueue_engine_configs(op_graph_to_configs);
         if (kernel_cache) {
             plans.set_kernel_cache(kernel_cache);
@@ -4311,6 +4321,7 @@ Graph::create_execution_plan(int64_t const engine_id, std::unordered_map<KnobTyp
 
     auto engine_config = make_shared_backend_pointer((cudnnBackendDescriptorType_t)CUDNN_BACKEND_ENGINECFG_DESCRIPTOR);
     CHECK_CUDNN_FRONTEND_ERROR(detail::create_engine_config(engine_config, engine, knob_choices));
+    plans.set_decline_streamk_decode(declines_streamk_decode_());
     plans.enqueue_engine_configs({engine_config});
     CHECK_CUDNN_FRONTEND_ERROR(plans.query_properties());
 
