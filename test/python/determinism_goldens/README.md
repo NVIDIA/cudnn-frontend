@@ -215,6 +215,11 @@ FP8) is covered by `test_phases_agree_fp8_kv`, `test_phases_agree_fp8_kv_with_si
 passed: **21 passed**. Warm stress saw 0 wrong of 6000 launches on both parts and its control failed 200 of 200; the
 kernel runs one thread block per SM, below the control's geometry, so the zero bounds little.
 
+With pages of 1, 2 and 4 keys on engine 20573 (the gather stage), `test_small_pages_keep_the_page16_rows` (decode and
+multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw bytes equal to page 16) passed on a B200
+(9 passed), and the BI suite with the D128 / D256 decode and live-columns suites passed on a B300 SXM6 AC (driver
+620.70.10, cuDNN 9.24.0): **322 passed, 75 skipped**.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
