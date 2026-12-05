@@ -128,7 +128,7 @@ class CfgD128Decode:
     BI_E2E: int = 0
     # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
     CONVERT_WARPS: int = 0
-    CONVERT_WARP_BASE: int = 12
+    CONVERT_WARP_BASE: int = 0
 
 
 @dataclass(frozen=True)
@@ -229,7 +229,7 @@ class CfgD64Decode:
     BI_E2E: int = 0
     # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
     CONVERT_WARPS: int = 0
-    CONVERT_WARP_BASE: int = 12
+    CONVERT_WARP_BASE: int = 0
 
 
 def _bi_fields(params: TemplateParams, d: int) -> dict:
@@ -250,7 +250,7 @@ def _convert_fields(params: TemplateParams) -> dict:
     """Mixed FP8 K/V: sixteen warps, the fourth warpgroup converting."""
     if params.dtype_kv not in (0, 1):
         return {}
-    return dict(CONVERT_WARPS=4, TOTAL_WARPS=16, THREADS_PER_CTA=16 * 32)
+    return dict(CONVERT_WARPS=4, CONVERT_WARP_BASE=12, TOTAL_WARPS=16, THREADS_PER_CTA=16 * 32)
 
 
 def _d128_smem_bytes(cfg) -> int:
@@ -307,7 +307,9 @@ def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:
         ),
         (cfg.SOFTMAX_WARPGROUPS == 1 and cfg.CORRECTION_WARPS == 4, "d128 decode: one softmax warpgroup, four correction warps"),
         (
-            cfg.TOTAL_WARPS == 12 + cfg.CONVERT_WARPS and cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS,
+            cfg.TOTAL_WARPS == 12 + cfg.CONVERT_WARPS
+            and cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS
+            and cfg.CONVERT_WARP_BASE == (12 if cfg.CONVERT_WARPS else 0),
             "d128 decode: 12 warps (+ the converters) / 32 threads each",
         ),
         (
@@ -445,7 +447,9 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
         ),
         (cfg.SOFTMAX_WARPGROUPS == 1 and cfg.CORRECTION_WARPS == 4, "d64 decode: one softmax warpgroup, four correction warps"),
         (
-            cfg.TOTAL_WARPS == 12 + cfg.CONVERT_WARPS and cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS,
+            cfg.TOTAL_WARPS == 12 + cfg.CONVERT_WARPS
+            and cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS
+            and cfg.CONVERT_WARP_BASE == (12 if cfg.CONVERT_WARPS else 0),
             "d64 decode: 12 warps (+ the converters) / 32 threads each",
         ),
         (
