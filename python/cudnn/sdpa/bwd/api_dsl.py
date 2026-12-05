@@ -33,6 +33,7 @@ from cudnn.sdpa.bwd.config_sm120 import (
     padded_head_dims as _sm120_padded_head_dims,
 )
 from cudnn.sdpa.fwd.api_dsl import WorkspaceCarver, _torch_stream_context, ws_align
+from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
 from cudnn.sdpa.fwd import config_sm80 as _fwd_config_sm80
 
 from .kernels.sm120.f16_fused.contract import KERNEL_FILE as _SM120_KERNEL_FILE
@@ -2076,13 +2077,16 @@ class SdpaBwdDslSm100(SdpaBwdDsl):
 
     @staticmethod
     def _bshd_physical_ok(desc: TensorDesc) -> bool:
-        """True when a logical-BHSD desc sits on compact BSHD storage.
+        """True when a THD desc is addressable as packed BSHD rows.
 
-        Same predicate the SM120 adapter uses; defined here rather than shared
-        because this row retains the compact packed-token contract.
+        Same rule as the row gate in ``engines.mismatch`` (a view into a wider per-token record, e.g. the K or V
+        slice of an interleaved ``[T, 2, H, D]`` buffer, is served at its own token stride). The batch stride is
+        not consulted: the prepared geometry rebuilds it from the token stride.
         """
-        b, h, s, d = (int(x) for x in desc.shape)
-        return tuple(int(x) for x in desc.stride) == (s * h * d, d, h * d, 1)
+        _, h, _, d = (int(x) for x in desc.shape)
+        stride = tuple(int(x) for x in desc.stride)
+        head_ok = h == 1 or stride[1] == d
+        return stride[3] == 1 and head_ok and stride[2] >= h * d and stride[2] % 8 == 0
 
     def _initialize_implementation(self) -> None:
         q_shape = tuple(int(x) for x in self.q_desc.shape)  # logical BHSD
@@ -2275,7 +2279,7 @@ class SdpaBwdDslSm100(SdpaBwdDsl):
             total += 2 * ws_align(_kv_rows * self.h_q * self.head_dim_qk * self._bpe)
         if self.thd and self._thd_ro_spec:
             total += ws_align(9 * self.batch_size * 8)  # the Int64 [9, B] token origins the setup launch materializes
-        return total
+        return total + WORKSPACE_SLACK  # the prepared host rounds the caller's base up to WORKSPACE_ALIGNMENT
 
     # --- stage-2 template selection -------------------------------------------
     # The row's name: the spec's, the prepared artifact's symbol (``frost_<name>_prepared``, Rule 6) and the launch

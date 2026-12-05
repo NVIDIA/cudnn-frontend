@@ -151,8 +151,12 @@ def test_split_model_sees_the_launched_pack_group(monkeypatch):
             # The combine still reduces the graph's own (S_q, H, B) rows.
             assert kw["combine_rows"] == 1 * 96 * b
         assert f16[0].knobs.pack_gqa is True and f16[0].knobs.cga == 1, (b, f16[0].knobs)
-        # Exactly the split the model gives the 8-packed-head geometry on the decode tile.
-        assert f16[0].knobs.split_kv == real(q_tiles=1, heads_q=8, batch=b, kv_tiles=32, sm_count=148, combine_rows=96 * b, ctas_per_tile=1)
+        # Exactly the split the model gives the 8-packed-head geometry on the decode tile, under whatever per-domain
+        # constants the planner hands it.
+        packed = [kw for kw in seen if kw["heads_q"] == 8]
+        for kw in packed:
+            assert (kw["batch"], kw["kv_tiles"], kw["sm_count"], kw["ctas_per_tile"]) == (b, 32, 148, 1), kw
+        assert {real(**kw) for kw in packed} == {f16[0].knobs.split_kv}
 
 
 @pytest.mark.L0

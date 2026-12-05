@@ -371,14 +371,25 @@ def test_native_fp8_decode_config():
         (128, 6, 4, 1, 4, None, torch.bfloat16),
         (128, 3, 4, 1, 1, None, torch.float8_e4m3fn),
         (128, 10, 8, 2, 1, None, torch.bfloat16),
+        (128, 6, 4, 2, 4, None, torch.bfloat16),
+        (128, 6, 44, 2, 2, None, torch.bfloat16),  # several Q tiles: a dead lane names the next tile's live row
         (64, 5, 8, 1, 4, None, torch.float8_e4m3fn),
         (128, 5, 1, 1, 4, 1, torch.bfloat16),
+        (256, 6, 4, 1, 4, None, torch.bfloat16),
+        (256, 6, 1, 1, 1, None, torch.float8_e4m3fn),
+        (256, 10, 8, 1, 2, None, torch.bfloat16),
+        (256, 6, 44, 1, 2, None, torch.bfloat16),  # three Q tiles: a dead lane names the next tile's live row
     ],
 )
 def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, monkeypatch):
     """A group that does not divide the 128-row tile packs whole: dead tail rows write no output, Stats or amax."""
     if swap and torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("paged small-head swap-AB retains its SM100-only contract")
+    rubin = torch.cuda.get_device_capability() == (10, 7)
+    if rubin and d == 128 and cga != 2:
+        pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
+    if rubin and d == 256:
+        pytest.skip("cc 10.7 packs D256 FP8 only for dividing groups")
     loaded = _observe_loader(monkeypatch)
     b, kh, page, pages = 3, 2, 16, 33
     torch.manual_seed(918)
@@ -398,7 +409,7 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
         explicit_split=split,
         explicit_pack=True,
         explicit_cga=cga,
-        explicit_swap_ab=swap or 0,
+        explicit_swap_ab=None if d == 256 else swap or (None if rubin else 0),
         v_table_layout="strided",
         q_lens=[sq, max(0, sq - 1), sq],
         return_case=True,
@@ -408,7 +419,9 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
     if swap:
         _assert_decode(mod)
     else:
-        assert mod.__file__.endswith(f"sm100/d128_fp8_{'multi_q' if cga == 2 or d == 64 else 'dual_kv'}/kernel.py"), mod.__file__
+        body = f"sm100/d128_fp8_{'multi_q' if cga == 2 or d == 64 else 'dual_kv'}"
+        body = "sm107/d128_fp8_multi_q" if rubin else "sm100/d256_fp8_single_q" if d == 256 else body
+        assert mod.__file__.endswith(f"{body}/kernel.py"), mod.__file__
         assert mod.LIVE_Q_ROWS == (128 // group) * group
     torch.cuda.synchronize()
     q = buf["q"].cpu().double()
@@ -434,7 +447,8 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
     assert torch.isfinite(got).all()
     assert (got - ref).abs().max().item() <= tolerance
     assert abs(buf["amax_o"].item() - amax) <= 0.03
-    torch.testing.assert_close(buf["lse"].cpu().double().reshape_as(logs), logs, atol=6e-4, rtol=0)
+    # The D256 body's polynomial exp2 (ex2_emulation_2) biases its row sums; its suites hold Stats to 0.01 (sdpa_fp8_d256_padding).
+    torch.testing.assert_close(buf["lse"].cpu().double().reshape_as(logs), logs, atol=0.01 if d == 256 else 6e-4, rtol=0)
     expected = {name: buf[name].clone() for name in ("o", "lse", "amax_o")}
     capture = torch.cuda.CUDAGraph()
     try:

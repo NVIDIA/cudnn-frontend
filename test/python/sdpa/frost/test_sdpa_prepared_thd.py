@@ -96,6 +96,20 @@ def _lift_thd_offsets_unread_decline(monkeypatch):
     monkeypatch.setattr(_fwd_engines, "_thd_offsets_unread", lambda *args, **kwargs: False)
 
 
+def _small_head_paged_owner(g, arch, splits, ranked):
+    """The engine that owns an explicit D64/D128 paged THD record. The ranked candidate is chosen for the default knobs,
+    so it can name a body that declines the requested split: single-Q serves a split, and on SM107 shared single-Q
+    serves only a split, leaving the unsplit record to the native multi-Q body."""
+    from cudnn.engines.manifest import family_for
+
+    ids = family_for(g).offered_ids(g)
+    if splits > 1:
+        return ids["sdpa_fwd_sm107_shared_single_q" if arch == "sm107" else "sdpa_fwd_sm100_d128_single_q"]
+    if arch == "sm107" and ranked == ids["sdpa_fwd_sm107_shared_single_q"]:
+        return ids["sdpa_fwd_sm107_d128_multi_q"]
+    return ranked
+
+
 def _thd_graph(
     b,
     ql,
@@ -1178,6 +1192,58 @@ def test_dense_prepared_runs_a_smaller_batch_and_rejects_out_of_envelope():
 
 @requires_pre_rubin_blackwell
 @requires_dsl
+@pytest.mark.parametrize("native", [True, False], ids=["native", "python"])
+@pytest.mark.parametrize("s_q", [1, 4])
+def test_dense_split_runs_a_smaller_batch_bit_identically(s_q, native, monkeypatch):
+    """A split-KV plan runs any batch up to the declared one on the same artifact and workspace: each sequence's O and Stats are
+    the same bytes as in the declared-batch launch, a larger batch is rejected before launch."""
+    b, h, hk, s_kv, d = 8, 8, 2, 1024, 128
+    g, t = _dense_graph(b, h, hk, s_q, s_kv, d, causal=False, split_kv=4, override_enabled=True)
+    spec = _plan(g)._prepared.spec
+    assert spec.split == 4 and spec.combine is not None
+    if not native:
+        monkeypatch.setattr(spec, "native", None)
+    ws = torch.empty(g.get_workspace_size(), dtype=torch.uint8, device=DEV)
+    full = _dense_buffers(b, h, hk, s_q, s_kv, d, seed=23)
+    g.execute(_dense_pack(t, full), ws)
+    torch.cuda.synchronize()
+    o_ref, _ = _dense_reference(full, causal=False)
+    torch.testing.assert_close(full["o"].float(), o_ref, atol=5e-2, rtol=3e-2)
+    uids = [t[n].get_uid() for n in ("q", "k", "v", "o", "stats")]
+
+    def run(bb):
+        small = {n: full[n][:bb] for n in ("q", "k", "v")}
+        small["o"] = torch.full((bb, s_q, h, d), float("nan"), device=DEV, dtype=torch.bfloat16).transpose(1, 2)
+        small["lse"] = torch.full((bb, h, s_q, 1), float("nan"), device=DEV, dtype=torch.float32)
+        ws.fill_(0xA5)
+        roles = ("q", "k", "v", "o", "lse")
+        g.execute(
+            _dense_pack(t, small),
+            ws,
+            override_uids=uids,
+            override_shapes=[list(small[n].shape) for n in roles],
+            override_strides=[list(small[n].stride()) for n in roles],
+        )
+        torch.cuda.synchronize()
+        return small
+
+    for bb in (1, 3, 7):
+        small = run(bb)
+        assert torch.equal(small["o"].view(torch.int16), full["o"][:bb].view(torch.int16)), bb
+        assert torch.equal(small["lse"].view(torch.int32), full["lse"][:bb].view(torch.int32)), bb
+    with pytest.raises(ValueError, match="batch"):
+        big = _dense_buffers(b + 1, h, hk, s_q, s_kv, d, seed=24)
+        g.execute(
+            _dense_pack(t, big),
+            ws,
+            override_uids=uids,
+            override_shapes=[list(big[n].shape) for n in ("q", "k", "v", "o", "lse")],
+            override_strides=[list(big[n].stride()) for n in ("q", "k", "v", "o", "lse")],
+        )
+
+
+@requires_pre_rubin_blackwell
+@requires_dsl
 def test_dense_prepared_keeps_the_compiled_kv_tail_contract():
     """A smaller geometry must still be in the artifact's supported domain, not just inside the
     allocation envelope: an unmasked, unpadded d128 plan (TILE_N 128) visits whole KV tiles only, so
@@ -1762,9 +1828,9 @@ def test_native_paged_thd_capture_and_rebind(hnd, dtype, d, cga, causal, window,
     g.select_plan(index)
     if cga is not None:
         engine, knobs = g.get_engine_and_knobs_at_index(index)
-        if arch == "sm100" and d in (64, 128) and splits > 1:
-            # Choose the body for the final split record, not the unsplit candidate.
-            engine = 20532
+        if d in (64, 128):
+            # Choose the body for the final record, not the candidate ranked for the default knobs.
+            engine = _small_head_paged_owner(g, arch, splits, engine)
         g.create_execution_plan(engine, {**knobs, cudnn.knob_type.TILE_CGA_M: cga, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.PACK_GQA: packed})
         g.select_plan(g.get_execution_plan_count() - 1)
         _, selected = g.get_engine_and_knobs_at_index(g._plan_index)
@@ -2802,7 +2868,7 @@ def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, s
             chosen.pop(cudnn.knob_type.TILE_CGA_M)
         # Final split geometry owns the implementation; the unsplit ranked
         # record can name multi-Q, which does not serve small-head THD split.
-        chosen_engine = 20532 if arch == "sm100" and d in (64, 128) and splits > 1 else engine
+        chosen_engine = _small_head_paged_owner(g, arch, splits, engine) if d in (64, 128) else engine
         g.create_execution_plan(chosen_engine, chosen)
         g.build_plan_at_index(g.get_execution_plan_count() - 1)
         api = inspect.getclosurevars(_plan(g)._compiled.default_stream).nonlocals["api"]

@@ -126,20 +126,17 @@ def test_sm100_head_envelope_and_grid_compose(monkeypatch, kind, d, dv, mode):
     bad_grid = mode.endswith("bad-grid")
     b = 65536 if thd and bad_grid else 1
     h = 65536 if not thd and bad_grid else 2
-    native = (d, dv) in ((256, 256), (192, 128))
-    accepted = not bad_grid and (not thd or native)
+    accepted = not bad_grid
     api, facts, spec = _api(monkeypatch, kind, b=b, h=h, hk=1, thd=thd, dtype=torch.float16, d=d, dv=dv)
     reason = engines.mismatch(spec.capabilities, facts)
     assert (reason is None) == accepted, reason
     if accepted:
         assert api.check_support()
     else:
-        # Both checks matter: a valid head pair must still meet launch bounds,
-        # and valid launch dimensions must not widen the packed head envelope.
+        # A head pair of the envelope, dense or packed, must still meet the launch bounds.
         with pytest.raises(ValueError):
             api.check_support()
-        if not thd or native:
-            assert "grid" in reason, reason
+        assert "grid" in reason, reason
 
 
 @pytest.mark.parametrize("kind,dtype", [route for route in _ROUTES if route.values[0] != "mx"])

@@ -4128,7 +4128,8 @@ def make_cfg_d256_decode(params: TemplateParams) -> Tuple[CfgD256Decode, TmaIter
     CTA per unit, nothing to schedule).  Not served by this tile, declined here so a mis-routed record
     cannot trace a silently incomplete kernel: the fused epilogue gate (no gate seams on the decode
     tile; the Rubin d256 PREFILL kernel serves gated graphs), the pre-folded softmax scale (the tile
-    applies the scale in-kernel), the d512 2x2 / d64 decode / ragged-Q records of other templates.
+    applies the scale in-kernel), the d512 2x2 / d64 decode / ragged-Q records of other templates, and the
+    SM100 batch-invariant record (``batch_invariant``), whose arithmetic the Rubin body does not carry.
     """
     flavor = _D256_DECODE_FLAVOR
     if params.epilogue_gate:
@@ -4137,6 +4138,8 @@ def make_cfg_d256_decode(params: TemplateParams) -> Tuple[CfgD256Decode, TmaIter
         raise ValueError(f"{flavor}: softmax_scale_prefolded is not wired on the decode tile (it applies the scale in-kernel)")
     if getattr(params, "mma_2x2", False) or params.decode_tile or params.ragged_q:
         raise ValueError(f"{flavor}: mma_2x2 / decode_tile / ragged_q select other templates; the d256 decode tile does not consume them")
+    if getattr(params, "batch_invariant", 0):
+        raise ValueError(f"{flavor}: the batch-invariant class is SM100 / SM103 only; the Rubin decode tile has no BI arithmetic")
     cfg, tma = _make_cfg_d256_decode_record(params, _D256_DECODE_Q_TILES_SM107)
     _validate_cfg_d256_decode_sm107(cfg, flavor)
     return cfg, tma
