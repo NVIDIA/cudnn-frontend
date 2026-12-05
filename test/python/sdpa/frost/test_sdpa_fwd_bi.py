@@ -286,6 +286,8 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, key_mask
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
     vp[o], vp[st] = out["o"], out["stats"]
     out["row"] = lambda i, j: (out["o"][i, :, j], out["stats"][i, :, j, 0])
+    if key_mask is not None:
+        out["key_mask"] = words
     return _Run(g, vp, out, segments, _plans(g))
 
 
@@ -1026,6 +1028,14 @@ def test_key_mask_rows_keep_their_bits(d):
     cuda_graph.replay()
     torch.cuda.synchronize()
     _assert_rows_equal(reference, base.rows(), "CUDA graph replay")
+    # The mask buffer rewritten in place between replays (a captured verify step taking the next tree): the replay reads
+    # the new bits, here the causal pattern, and stores the unmasked causal graph's bytes.
+    walk = base.out["key_mask"].shape[-1] * 32
+    base.out["key_mask"].copy_(_key_mask_words(reqs, _full(reqs), _causal_key_mask, walk))
+    base.out["o"].fill_(float("nan"))
+    cuda_graph.replay()
+    torch.cuda.synchronize()
+    _assert_rows_equal(_dense(reqs, _full(reqs), d, dtype).launch(), base.rows(), "CUDA graph replay, mask rewritten in place")
 
 
 @pytest.mark.L0
@@ -1048,6 +1058,40 @@ def test_key_mask_declines_thd_queries():
     st.set_output(True).set_dim([2, H_Q, 300, 1]).set_stride([300 * H_Q, 1, H_Q, 1]).set_data_type(cudnn.data_type.FLOAT)
     _ragged(g, st, H_Q, [0, 300, 364], vp)
     g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+
+
+@pytest.mark.L0
+def test_sdpa_refuses_an_unknown_keyword():
+    """A keyword the frontend does not serve is refused when the node is built, never recorded and then ignored."""
+    g = _graph(torch.bfloat16)
+    q = g.tensor(dim=[1, H_Q, 8, 128], stride=[8 * H_Q * 128, 128, H_Q * 128, 1], data_type=_io(torch.bfloat16))
+    k = g.tensor(dim=[1, H_KV, 8, 128], stride=[8 * H_KV * 128, 128, H_KV * 128, 1], data_type=_io(torch.bfloat16))
+    with pytest.raises(TypeError, match="not_a_mask"):
+        g.sdpa(q=q, k=k, v=k, not_a_mask=k)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("note", [False, True])
+def test_key_mask_has_no_other_engine(note):
+    """key_mask is served by the SM100 / SM103 batch-invariant rows only: without the note, or on any other
+    architecture, the graph gets no plan (the backend has no field for it), rather than a plan that drops the mask."""
+    if note and _SM in (100, 103):
+        pytest.skip("the batch-invariant rows serve this graph")
+    dtype, d, s = torch.bfloat16, 128, 256
+    g = _graph(dtype)
+    q, k, v = (torch.randn(1, h, s, d, dtype=dtype, device="cuda") for h in (H_Q, H_KV, H_KV))
+    nodes = [g.tensor_like(t) for t in (q, k, v)]
+    words = torch.full((1, 1, s, s // 32), -1, dtype=torch.int32, device="cuda")
+    o, _ = g.sdpa(q=nodes[0], k=nodes[1], v=nodes[2], generate_stats=True, attn_scale=1.0 / math.sqrt(d), use_causal_mask=True, key_mask=g.tensor_like(words))
+    o.set_output(True)
+    if note:
+        g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     g.validate()
     g.build_operation_graph()
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
