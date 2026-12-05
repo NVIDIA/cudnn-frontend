@@ -15,12 +15,15 @@ Exactness:
   / ``LSE`` in the backward, so forward and backward are bit-for-bit the exact-shape math on the real rows.
 - Any other forward (non-causal, bottom-right, right window, ``S_q > S_kv``): the padded forward passes per-batch ``seq_len_q`` /
   ``seq_len_kv`` of the real lengths. The dense backward has no length operands, so it keeps its exact shape.
-- Only dense BHSD, ``S_q`` and ``S_kv`` >= ``_MIN_BUCKETED``. THD, paged and decode shapes are never touched.
+- Only dense BHSD with ``S_q`` and ``S_kv`` >= ``_MIN_BUCKETED`` and equal K / V lengths. THD, paged, decode shapes,
+  ``bias`` / ``kv_mask`` operands, ``batch_invariant`` forwards and ``is_deterministic`` / sink backwards always run
+  the exact shape: the decision depends on call history, so it must not touch calls that promise reproducibility.
 
 ``CUDNN_FRONTEND_SDPA_SEQ_BUCKET=0`` disables the whole mechanism (read at each call).
 """
 
 import os
+import threading
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -35,6 +38,7 @@ _MAX_CLASSES = 256
 _MAX_LENGTHS = 4096
 
 _seen: Dict[tuple, Dict[Tuple[int, int], int]] = {}
+_seen_lock = threading.Lock()
 
 
 def enabled() -> bool:
@@ -62,15 +66,16 @@ def churning(class_key: tuple, lengths: Tuple[int, int]) -> bool:
     That is: the class has outgrown ``_CHURN_THRESHOLD`` length pairs and this pair has not yet recurred
     more than ``_RECURRENCE`` times.
     """
-    seen = _seen.get(class_key)
-    if seen is None:
-        if len(_seen) >= _MAX_CLASSES:
-            _seen.pop(next(iter(_seen)), None)
-        seen = _seen.setdefault(class_key, {})
-    count = seen[lengths] = seen.get(lengths, 0) + 1
-    if len(seen) > _MAX_LENGTHS:
-        seen.pop(next(iter(seen)), None)
-    return len(seen) > _CHURN_THRESHOLD and count <= _RECURRENCE
+    with _seen_lock:
+        seen = _seen.get(class_key)
+        if seen is None:
+            if len(_seen) >= _MAX_CLASSES:
+                _seen.pop(next(iter(_seen)), None)
+            seen = _seen.setdefault(class_key, {})
+        count = seen[lengths] = seen.get(lengths, 0) + 1
+        if len(seen) > _MAX_LENGTHS:
+            seen.pop(next(iter(seen)), None)
+        return len(seen) > _CHURN_THRESHOLD and count <= _RECURRENCE
 
 
 def _like_strides(shape, like: torch.Tensor):
@@ -106,6 +111,20 @@ def unpad_seq(padded: torch.Tensor, s: int, like: torch.Tensor, shape=None) -> t
     return out
 
 
+def eligible(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, args: dict, absent: tuple, false: tuple) -> bool:
+    """Dense BHSD call that bucketing may touch: every ``absent`` operand is None, every ``false`` flag is off,
+    and K / V agree on the length (padding both to one rung would hide a mismatch the exact path rejects)."""
+    return (
+        enabled()
+        and q.ndim == 4
+        and k.ndim == 4
+        and v.ndim == 4
+        and k.shape[2] == v.shape[2]
+        and all(args[n] is None for n in absent)
+        and not any(args[n] for n in false)
+    )
+
+
 def length_operands(batch: int, s_q: int, s_kv: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
     return (
         torch.full((batch,), s_q, dtype=torch.int32, device=device),
@@ -115,8 +134,6 @@ def length_operands(batch: int, s_q: int, s_kv: int, device: torch.device) -> Tu
 
 def plan(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, flags: tuple, kind: str) -> Optional[Tuple[int, int]]:
     """Bucket ``(S_q, S_kv)`` for a dense call, or None to run at the exact shape."""
-    if not enabled() or q.ndim != 4:
-        return None
     s_q, s_kv = q.shape[2], k.shape[2]
     if min(s_q, s_kv) < _MIN_BUCKETED:
         return None

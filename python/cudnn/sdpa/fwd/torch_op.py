@@ -38,6 +38,7 @@ this module, which registers the ops; ``torch`` is not imported before then).
 ``import cudnn.sdpa.fwd.torch_op`` works too.
 """
 
+import inspect
 import logging
 import threading
 from collections import OrderedDict
@@ -719,65 +720,46 @@ def _sdpa_fwd_impl(
     return o, stats
 
 
-def _sdpa_fwd_op(
-    q,
-    k,
-    v,
-    attn_scale,
-    is_causal=False,
-    causal_bottom_right=False,
-    window_left=-1,
-    window_right=-1,
-    sinks=None,
-    seq_len_q=None,
-    seq_len_kv=None,
-    cu_seqlens_q=None,
-    cu_seqlens_kv=None,
-    max_seqlen_q=0,
-    max_seqlen_kv=0,
-    return_lse=True,
-    block_table=None,
-    batch_invariant=False,
-):
+def _schema_args(signature, args, kwargs):
+    """All schema arguments of a call by name, defaults applied (so a wrapper never drops an operand the schema gains)."""
+    bound = signature.bind(*args, **kwargs)
+    bound.apply_defaults()
+    return bound.arguments
+
+
+_SDPA_FWD_SIGNATURE = inspect.signature(_sdpa_fwd_impl)  # captured once: tests may swap the module attribute for a spy
+
+
+def _sdpa_fwd_op(*args, **kwargs):
     """CUDA kernel of ``cudnn::sdpa_fwd``: the exact-shape impl, bucketed once the lengths churn (see ``seq_bucket``)."""
-    kwargs = dict(
-        is_causal=is_causal,
-        causal_bottom_right=causal_bottom_right,
-        window_left=window_left,
-        window_right=window_right,
-        sinks=sinks,
-        seq_len_q=seq_len_q,
-        seq_len_kv=seq_len_kv,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_kv=cu_seqlens_kv,
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_kv=max_seqlen_kv,
-        return_lse=return_lse,
-        block_table=block_table,
-        batch_invariant=batch_invariant,
-    )
-    if cu_seqlens_q is None and block_table is None:
-        if (seq_len_q is None) != (seq_len_kv is None):
-            raise ValueError("padded path needs both seq_len_q and seq_len_kv")
-        flags = (is_causal, causal_bottom_right, window_left, window_right, sinks is not None, seq_len_q is not None, return_lse)
+    a = _schema_args(_SDPA_FWD_SIGNATURE, args, kwargs)
+    q, k, v = a["q"], a["k"], a["v"]
+    one_sided = (a["seq_len_q"] is None) != (a["seq_len_kv"] is None)  # the exact path owns that error
+    if not one_sided and seq_bucket.eligible(q, k, v, a, ("cu_seqlens_q", "block_table", "bias", "kv_mask"), ("batch_invariant",)):
+        flags = tuple(a[n] for n in ("is_causal", "causal_bottom_right", "window_left", "window_right", "return_lse")) + (
+            a["sinks"] is not None,
+            a["seq_len_q"] is not None,
+        )
         sizes = seq_bucket.plan(q, k, v, flags, "fwd")
         if sizes is not None:
             try:
-                return _sdpa_fwd_bucketed(q, k, v, attn_scale, sizes, kwargs)
+                return _sdpa_fwd_bucketed(sizes, a)
             except cudnn.cudnnGraphNotSupportedError:
                 pass  # no plan serves the padded shape: run the exact one
-    return _sdpa_fwd_impl(q, k, v, attn_scale, **kwargs)
+    return _sdpa_fwd_impl(*args, **kwargs)
 
 
-def _sdpa_fwd_bucketed(q, k, v, attn_scale, sizes, kwargs):
+def _sdpa_fwd_bucketed(sizes, a):
     b_q, b_kv = sizes
+    a = dict(a)
+    q, k, v = a.pop("q"), a.pop("k"), a.pop("v")
     B, S_q, S_kv = q.shape[0], q.shape[2], k.shape[2]
-    kwargs = dict(kwargs)
-    if not (seq_bucket.is_exact(kwargs["is_causal"], kwargs["causal_bottom_right"], kwargs["window_right"], S_q, S_kv) or kwargs["seq_len_q"] is not None):
-        kwargs["seq_len_q"], kwargs["seq_len_kv"] = seq_bucket.length_operands(B, S_q, S_kv, q.device)
-    o, stats = _sdpa_fwd_impl(seq_bucket.pad_seq(q, b_q), seq_bucket.pad_seq(k, b_kv), seq_bucket.pad_seq(v, b_kv), attn_scale, **kwargs)
+    if not (seq_bucket.is_exact(a["is_causal"], a["causal_bottom_right"], a["window_right"], S_q, S_kv) or a["seq_len_q"] is not None):
+        a["seq_len_q"], a["seq_len_kv"] = seq_bucket.length_operands(B, S_q, S_kv, q.device)
+    o, stats = _sdpa_fwd_impl(seq_bucket.pad_seq(q, b_q), seq_bucket.pad_seq(k, b_kv), seq_bucket.pad_seq(v, b_kv), **a)
     o = seq_bucket.unpad_seq(o, S_q, like=q, shape=(B, q.shape[1], S_q, v.shape[3]))
-    return o, (seq_bucket.unpad_seq(stats, S_q, like=stats) if kwargs["return_lse"] else stats)
+    # The fake kernel declares a contiguous (B, H, S, 1) LSE.
+    return o, (stats[:, :, :S_q].contiguous() if a["return_lse"] else stats)
 
 
 _lib.impl("sdpa_fwd", _sdpa_fwd_op, "CUDA")
@@ -1322,61 +1304,27 @@ def _sdpa_bwd_impl(
     return dq, dk, dv
 
 
-def _sdpa_bwd_op(
-    grad_out,
-    q,
-    k,
-    v,
-    o,
-    lse,
-    attn_scale,
-    is_causal=False,
-    causal_bottom_right=False,
-    window_left=-1,
-    window_right=-1,
-    sinks=None,
-    cu_seqlens_q=None,
-    cu_seqlens_kv=None,
-    max_seqlen_q=0,
-    max_seqlen_kv=0,
-    is_deterministic=False,
-):
+_SDPA_BWD_SIGNATURE = inspect.signature(_sdpa_bwd_impl)
+
+
+def _sdpa_bwd_op(*args, **kwargs):
     """CUDA kernel of ``cudnn::sdpa_bwd``: bucketed (top-left causal with S_q <= S_kv only, no length operands exist) once lengths churn."""
-    kwargs = dict(
-        is_causal=is_causal,
-        causal_bottom_right=causal_bottom_right,
-        window_left=window_left,
-        window_right=window_right,
-        sinks=sinks,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_kv=cu_seqlens_kv,
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_kv=max_seqlen_kv,
-        is_deterministic=is_deterministic,
-    )
-    if cu_seqlens_q is None and sinks is None and seq_bucket.is_exact(is_causal, causal_bottom_right, window_right, q.shape[2], k.shape[2]):
-        sizes = seq_bucket.plan(q, k, v, (is_causal, window_left, is_deterministic), "bwd")
+    a = _schema_args(_SDPA_BWD_SIGNATURE, args, kwargs)
+    q, k, v = a["q"], a["k"], a["v"]
+    if seq_bucket.eligible(q, k, v, a, ("cu_seqlens_q", "sinks", "bias"), ("is_deterministic",)) and seq_bucket.is_exact(
+        a["is_causal"], a["causal_bottom_right"], a["window_right"], q.shape[2], k.shape[2]
+    ):
+        sizes = seq_bucket.plan(q, k, v, (a["is_causal"], a["window_left"]), "bwd")
         if sizes is not None:
+            b_q, b_kv = sizes
+            a = dict(a)
+            padded = {n: seq_bucket.pad_seq(a.pop(n), b_q if n in ("grad_out", "q", "o", "lse") else b_kv) for n in ("grad_out", "q", "k", "v", "o", "lse")}
             try:
-                b_q, b_kv = sizes
-                dq, dk, dv = _sdpa_bwd_impl(
-                    seq_bucket.pad_seq(grad_out, b_q),
-                    seq_bucket.pad_seq(q, b_q),
-                    seq_bucket.pad_seq(k, b_kv),
-                    seq_bucket.pad_seq(v, b_kv),
-                    seq_bucket.pad_seq(o, b_q),
-                    seq_bucket.pad_seq(lse, b_q),
-                    attn_scale,
-                    **kwargs,
-                )
-                return (
-                    seq_bucket.unpad_seq(dq, q.shape[2], like=q, shape=q.shape),
-                    seq_bucket.unpad_seq(dk, k.shape[2], like=k, shape=k.shape),
-                    seq_bucket.unpad_seq(dv, v.shape[2], like=v, shape=v.shape),
-                )
+                dq, dk, dv = _sdpa_bwd_impl(**padded, **a)
             except cudnn.cudnnGraphNotSupportedError:
-                pass
-    return _sdpa_bwd_impl(grad_out, q, k, v, o, lse, attn_scale, **kwargs)
+                return _sdpa_bwd_impl(*args, **kwargs)
+            return tuple(seq_bucket.unpad_seq(d, t.shape[2], like=t, shape=t.shape) for d, t in ((dq, q), (dk, k), (dv, v)))
+    return _sdpa_bwd_impl(*args, **kwargs)
 
 
 _lib.impl("sdpa_bwd", _sdpa_bwd_op, "CUDA")

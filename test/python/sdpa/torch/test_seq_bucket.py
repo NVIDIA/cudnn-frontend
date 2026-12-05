@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import cudnn
-from sdpa.torch.test_torch_ops import ref_attention, TOL
+from sdpa.torch.test_torch_ops import ref_attention, ref_masked, TOL
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA device required", allow_module_level=True)
@@ -37,7 +37,17 @@ def _qkv(s, s_kv=None):
 
 
 def _fwd_sizes():
-    return sorted({(key[6], key[7]) for key in torch_op._graph_cache if key[0] == "sdpa_fwd"})
+    return _sizes("sdpa_fwd")
+
+
+def _sizes(kind):
+    return sorted({(key[6], key[7]) for key in torch_op._graph_cache if key[0] == kind})
+
+
+def _warm(**kwargs):
+    """Arm bucketing for the dense causal-free class: more distinct lengths than the churn threshold."""
+    for s in LENGTHS[:6]:
+        torch.ops.cudnn.sdpa_fwd(*_qkv(s), SCALE, **kwargs)
 
 
 @pytest.mark.L0
@@ -125,6 +135,72 @@ def test_one_sided_seq_len_is_rejected_before_bucketing():
     q, k, v = _qkv(205)
     with pytest.raises(ValueError, match="seq_len_q"):
         torch.ops.cudnn.sdpa_fwd(q, k, v, SCALE, seq_len_kv=torch.full((B,), 205, dtype=torch.int32, device="cuda"))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("operand", ["bias", "kv_mask"])
+def test_masked_calls_run_exact_cold_and_after_churn(operand):
+    torch.manual_seed(3)
+    for warmed in (False, True):
+        if warmed:
+            _warm()
+        s = 229 + warmed
+        q, k, v = _qkv(s)
+        add = (torch.randn(B, 1, s, s, device="cuda") * 0.5) if operand == "bias" else torch.zeros(B, 1, 1, s, device="cuda")
+        if operand == "kv_mask":
+            add[0, ..., s - 40 :] = float("-inf")
+        mask = add.to(torch.bfloat16)
+        try:
+            o, lse = torch.ops.cudnn.sdpa_fwd(q, k, v, SCALE, return_lse=True, **{operand: mask})
+        except cudnn.cudnnGraphNotSupportedError:
+            raise pytest.skip.Exception(f"no engine serves {operand} on this device") from None
+        grad = torch.randn_like(o)
+        k_x, v_x = (t.repeat_interleave(HQ // HK, dim=1).detach().requires_grad_() for t in (k, v))  # ref_masked is MHA-only
+        ref, rdq, rdk, rdv = ref_masked(q, k_x, v_x, SCALE, mask, grad)
+        rdk, rdv = (g.unflatten(1, (HK, HQ // HK)).sum(2) for g in (rdk, rdv))
+        assert (o.float() - ref).abs().max().item() < TOL, (operand, warmed)
+        assert (s, s) in _fwd_sizes()
+        if operand == "bias":
+            dq, dk, dv = torch.ops.cudnn.sdpa_bwd(grad, q, k, v, o, lse, SCALE, bias=mask)
+            for got, want in ((dq, rdq), (dk, rdk), (dv, rdv)):
+                assert (got.float() - want).abs().max().item() < TOL, warmed
+            assert (s, s) in _sizes("sdpa_bwd_dense")
+
+
+@pytest.mark.L0
+def test_reproducibility_flags_keep_the_exact_shape_after_churn():
+    torch.manual_seed(4)
+    _warm(is_causal=True)
+    s = 231
+    q, k, v = _qkv(s)
+    try:
+        o, lse = torch.ops.cudnn.sdpa_fwd(q, k, v, SCALE, is_causal=True, return_lse=True, batch_invariant=True)
+    except (cudnn.cudnnGraphNotSupportedError, NotImplementedError, ValueError):
+        o, lse = torch.ops.cudnn.sdpa_fwd(q, k, v, SCALE, is_causal=True, return_lse=True)  # batch-invariant not served here
+    else:
+        assert (s, s) in _fwd_sizes()
+    for _ in range(6):  # arm the backward class too
+        torch.ops.cudnn.sdpa_bwd(torch.randn_like(o), q, k, v, o, lse, SCALE, is_causal=True)
+    for s2 in LENGTHS[:6]:
+        q2, k2, v2 = _qkv(s2)
+        o2, lse2 = torch.ops.cudnn.sdpa_fwd(q2, k2, v2, SCALE, is_causal=True, return_lse=True)
+        torch.ops.cudnn.sdpa_bwd(torch.randn_like(o2), q2, k2, v2, o2, lse2, SCALE, is_causal=True)
+    s = 233
+    q, k, v = _qkv(s)
+    o, lse = torch.ops.cudnn.sdpa_fwd(q, k, v, SCALE, is_causal=True, return_lse=True)
+    torch.ops.cudnn.sdpa_bwd(torch.randn_like(o), q, k, v, o, lse, SCALE, is_causal=True, is_deterministic=True)
+    assert (s, s) in _sizes("sdpa_bwd_dense")
+
+
+@pytest.mark.L0
+def test_warm_call_keeps_the_cold_shape_contract():
+    _warm(is_causal=True)
+    q, k, v = _qkv(235)
+    with pytest.raises(ValueError):
+        torch.ops.cudnn.sdpa_fwd(q, k, v[:, :, :220], SCALE, is_causal=True)
+    o, lse = torch.ops.cudnn.sdpa_fwd(q, k, v, SCALE, is_causal=True, return_lse=True)
+    assert lse.stride() == torch.empty(lse.shape).stride(), "LSE keeps the fake kernel's contiguous layout"
+    assert (235, 235) not in _fwd_sizes(), "this call ran at a bucket"
 
 
 @pytest.mark.L0
