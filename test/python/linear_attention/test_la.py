@@ -4563,6 +4563,8 @@ def test_gdp_token_major_rejects_misaligned_and_malformed(backend):
     k_tm, v_tm, beta_tm, *_ = token_major_views(case, pad=3)
     with pytest.raises(ValueError, match="16-byte aligned"):
         pinned_op(backend, "gdp")(args[0], k_tm, args[2], args[3], args[4], case.cu, 3)
+    with pytest.raises(ValueError, match="beta.*16-byte aligned base"):
+        pinned_op(backend, "gdp")(args[0], args[1], args[2], args[3], beta_tm, case.cu, 3)
     with pytest.raises(ValueError, match="token-major k must be"):
         pinned_op(backend, "gdp")(args[0], args[1].view(case.T, 3, case.HK, case.K)[:, :2], args[2], args[3], args[4], case.cu, 3)
 

@@ -1101,7 +1101,7 @@ class VariantPackNative {
     }
 
     bool
-    all_tma_layout(std::string &offender) const {
+    all_tma_layout(std::string &offender, int64_t scalar_slot) const {
         for (size_t i = 0; i < operands_.size(); i++) {
             const Operand &operand = operands_[i];
             if (!operand.filled || operand.ndim < 3) continue;
@@ -1109,7 +1109,7 @@ class VariantPackNative {
             if (bytes <= 0 || 16 % bytes != 0) continue;
             bool aligned    = reinterpret_cast<uintptr_t>(operand.data) % 16 == 0;
             int64_t compact = 1;
-            for (int d = operand.ndim - 1; aligned && d >= 0; d--) {
+            for (int d = operand.ndim - 1; aligned && static_cast<int64_t>(i) != scalar_slot && d >= 0; d--) {
                 const int64_t stride = operand.stride.empty() ? compact : operand.stride[d];
                 if (d < operand.ndim - 1 && operand.shape[d] != 1 && stride % (16 / bytes) != 0) aligned = false;
                 compact *= operand.shape[d];
@@ -1934,11 +1934,14 @@ its parts.
                  bool ok = self.all_dense_layout(offender);
                  return py::make_tuple(ok, offender);
              })
-        .def("all_tma_layout", [](const VariantPackNative &self) {
-            std::string offender;
-            bool ok = self.all_tma_layout(offender);
-            return py::make_tuple(ok, offender);
-        });
+        .def(
+            "all_tma_layout",
+            [](const VariantPackNative &self, int64_t scalar_slot) {
+                std::string offender;
+                bool ok = self.all_tma_layout(offender, scalar_slot);
+                return py::make_tuple(ok, offender);
+            },
+            py::arg("scalar_slot") = -1);
     init_sdpa_thd_binding(m);
     init_sdpa_dense_binding(m);
     init_sdpa_bwd_binding(m);
