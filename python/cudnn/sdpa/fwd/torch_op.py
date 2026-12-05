@@ -720,19 +720,43 @@ def _sdpa_fwd_impl(
     return o, stats
 
 
-def _schema_args(signature, args, kwargs):
-    """All schema arguments of a call by name, defaults applied (so a wrapper never drops an operand the schema gains)."""
-    bound = signature.bind(*args, **kwargs)
-    bound.apply_defaults()
-    return bound.arguments
+class _SchemaArgs:
+    """All arguments of a call to ``fn`` by name, defaults applied, so a wrapper never drops an operand the schema gains.
+
+    Same result as ``inspect.Signature.bind`` + ``apply_defaults``, without its per-call cost on the common forms
+    (positional prefix plus keywords); anything else goes through ``bind`` and raises its ``TypeError``.
+    """
+
+    def __init__(self, fn):
+        self.signature = inspect.signature(fn)
+        params = self.signature.parameters.values()
+        assert all(p.kind is p.POSITIONAL_OR_KEYWORD for p in params)
+        self.names = tuple(p.name for p in params)
+        self.name_set = frozenset(self.names)
+        self.defaults = {p.name: p.default for p in params if p.default is not p.empty}
+        self.n_required = len(self.names) - len(self.defaults)
+
+    def __call__(self, args, kwargs):
+        n = len(args)
+        if n <= len(self.names) and (not kwargs or (kwargs.keys() <= self.name_set and kwargs.keys().isdisjoint(self.names[:n]))):
+            a = dict(self.defaults)
+            a.update(zip(self.names, args))
+            a.update(kwargs)
+            if n >= self.n_required or all(name in a for name in self.names[n : self.n_required]):
+                return a
+        bound = self.signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        return bound.arguments
 
 
-_SDPA_FWD_SIGNATURE = inspect.signature(_sdpa_fwd_impl)  # captured once: tests may swap the module attribute for a spy
+_SDPA_FWD_ARGS = _SchemaArgs(_sdpa_fwd_impl)  # captured once: tests may swap the module attribute for a spy
 
 
 def _sdpa_fwd_op(*args, **kwargs):
     """CUDA kernel of ``cudnn::sdpa_fwd``: the exact-shape impl, bucketed once the lengths churn (see ``seq_bucket``)."""
-    a = _schema_args(_SDPA_FWD_SIGNATURE, args, kwargs)
+    if not seq_bucket.enabled():
+        return _sdpa_fwd_impl(*args, **kwargs)
+    a = _SDPA_FWD_ARGS(args, kwargs)
     q, k, v = a["q"], a["k"], a["v"]
     one_sided = (a["seq_len_q"] is None) != (a["seq_len_kv"] is None)  # the exact path owns that error
     if not one_sided and seq_bucket.eligible(q, k, v, a, ("cu_seqlens_q", "block_table", "bias", "kv_mask"), ("batch_invariant",)):
@@ -1304,15 +1328,21 @@ def _sdpa_bwd_impl(
     return dq, dk, dv
 
 
-_SDPA_BWD_SIGNATURE = inspect.signature(_sdpa_bwd_impl)
+_SDPA_BWD_ARGS = _SchemaArgs(_sdpa_bwd_impl)
 
 
 def _sdpa_bwd_op(*args, **kwargs):
     """CUDA kernel of ``cudnn::sdpa_bwd``: bucketed (top-left causal with S_q <= S_kv only, no length operands exist) once lengths churn."""
-    a = _schema_args(_SDPA_BWD_SIGNATURE, args, kwargs)
-    q, k, v = a["q"], a["k"], a["v"]
-    if seq_bucket.eligible(q, k, v, a, ("cu_seqlens_q", "sinks", "bias"), ("is_deterministic",)) and seq_bucket.is_exact(
-        a["is_causal"], a["causal_bottom_right"], a["window_right"], q.shape[2], k.shape[2]
+    if not seq_bucket.enabled():
+        return _sdpa_bwd_impl(*args, **kwargs)
+    a = _SDPA_BWD_ARGS(args, kwargs)
+    q, k, v, o = a["q"], a["k"], a["v"], a["o"]
+    # Padding grad_out / o / lse to one rung would hide a length mismatch the exact path rejects.
+    rows_agree = q.ndim == o.ndim == a["grad_out"].ndim == 4 and a["grad_out"].shape == o.shape and o.shape[:3] == a["lse"].shape[:3] == q.shape[:3]
+    if (
+        rows_agree
+        and seq_bucket.eligible(q, k, v, a, ("cu_seqlens_q", "sinks", "bias"), ("is_deterministic",))
+        and seq_bucket.is_exact(a["is_causal"], a["causal_bottom_right"], a["window_right"], q.shape[2], k.shape[2])
     ):
         sizes = seq_bucket.plan(q, k, v, (a["is_causal"], a["window_left"]), "bwd")
         if sizes is not None:

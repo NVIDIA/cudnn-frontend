@@ -204,6 +204,45 @@ def test_warm_call_keeps_the_cold_shape_contract():
 
 
 @pytest.mark.L0
+def test_warm_backward_keeps_the_cold_shape_contract():
+    q, k, v = _qkv(235)
+    o, lse = torch.ops.cudnn.sdpa_fwd(q, k, v, SCALE, is_causal=True, return_lse=True)
+    short = torch.randn_like(o)[:, :, :234]
+    with pytest.raises((ValueError, RuntimeError)) as cold:
+        torch.ops.cudnn.sdpa_bwd(short, q, k, v, o, lse, SCALE, is_causal=True)
+    for s in LENGTHS[:6]:  # arm the backward class
+        q2, k2, v2 = _qkv(s)
+        o2, lse2 = torch.ops.cudnn.sdpa_fwd(q2, k2, v2, SCALE, is_causal=True, return_lse=True)
+        torch.ops.cudnn.sdpa_bwd(torch.randn_like(o2), q2, k2, v2, o2, lse2, SCALE, is_causal=True)
+    with pytest.raises(type(cold.value)):
+        torch.ops.cudnn.sdpa_bwd(short, q, k, v, o, lse, SCALE, is_causal=True)
+
+
+@pytest.mark.L0
+def test_wrapper_binds_arguments_like_the_signature():
+    bind = torch_op._SDPA_FWD_ARGS
+    q, k, v, t = object(), object(), object(), object()
+
+    def expected(args, kwargs):
+        bound = bind.signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        return dict(bound.arguments)
+
+    forms = [
+        ((q, k, v, SCALE), {}),
+        ((q, k, v, SCALE, True), {"return_lse": False, "bias": t}),
+        ((q, k, v), {"attn_scale": SCALE, "kv_mask": t}),
+        ((), {"q": q, "k": k, "v": v, "attn_scale": SCALE}),
+        (tuple(expected((q, k, v, SCALE), {}).values()), {}),
+    ]
+    for args, kwargs in forms:
+        assert bind(args, kwargs) == expected(args, kwargs)
+    for args, kwargs in (((q, k, v), {}), ((q, k, v, SCALE), {"q": q}), ((q, k, v, SCALE), {"nope": 1}), ((q,) * 30, {})):
+        with pytest.raises(TypeError):
+            bind(args, kwargs)
+
+
+@pytest.mark.L0
 def test_kill_switch_and_small_shapes_keep_exact_plans(monkeypatch):
     monkeypatch.setenv(seq_bucket.SEQ_BUCKET_ENV, "0")
     for s in LENGTHS:
