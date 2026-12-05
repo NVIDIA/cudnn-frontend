@@ -426,8 +426,8 @@ def read_clc_payload(sched, base_word):
 
 
 # The device-chosen THD split count (PARAMS.runtime_split, n_splits 0): the wave-count rule over the live lengths the setup
-# launch published -- live units (the unscaled total), the longest KV and the packed Q total -- capped by DEVICE_SPLIT_MAX
-# and by the partial token budget, with a floor of 2 (a split plan never runs a single partial when two fit).
+# launch published -- live units (the unscaled total) and the longest KV -- capped by DEVICE_SPLIT_MAX
+# and by the partial reservation at the launch's slab pitch, with a floor of 2 (a split plan never runs a single partial when two fit).
 from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
 
 
@@ -440,11 +440,10 @@ def _partial_extent(n_splits):
 
 
 @cute.jit
-def _device_split_count(meta_t, n_batch, sm_count, split_rows):
+def _device_split_count(meta_t, n_batch, sm_count, split_rows, split_pitch):
     meta = cutlass.make_array_view(meta_t)
     lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
     units = cute.math.max(cutlass.Int32(meta[THD_LIVE_OFF(n_batch)]), cutlass.Int32(1))
-    total_q = cute.math.max(cutlass.Int32(meta[cutlass.Int32(2) * n_batch]), cutlass.Int32(1))
     max_kv = cutlass.Int32(0)
     for b in cutlass.range(lane, n_batch, 32, unroll=1):
         max_kv = cute.math.max(max_kv, cutlass.Int32(meta[b]))
@@ -452,7 +451,9 @@ def _device_split_count(meta_t, n_batch, sm_count, split_rows):
         max_kv = cute.math.max(max_kv, cute.arch.shuffle_sync_bfly(max_kv, 1 << i))
     sms = cute.math.max(sm_count, cutlass.Int32(1))
     kv_tiles = (max_kv + cutlass.Int32(CFG.TILE_N - 1)) // cutlass.Int32(CFG.TILE_N)
-    ws_cap = split_rows // total_q
+    # Partial slabs are split_pitch tokens per split (the bound Q rows, which can exceed the live total), and the partial
+    # Stats are head-major with that pitch, so count x pitch must fit the split_rows reservation.
+    ws_cap = split_rows // cute.math.max(split_pitch, cutlass.Int32(1))
     cap = cute.math.min(cute.math.min(cutlass.Int32(DEVICE_SPLIT_MAX), kv_tiles // cutlass.Int32(4)), ws_cap)
     # One candidate count per lane; the warp minimum of (work, count) is the serial search's first minimum.
     s = lane + cutlass.Int32(2)
@@ -526,6 +527,7 @@ def _kernel(
     # A device-chosen count (n_splits 0): the partial token budget, the SM count, and the word the combine reads it from.
     split_rows: cutlass.Int32 = 0,
     split_sm_count: cutlass.Int32 = 0,
+    split_pitch: cutlass.Int32 = 0,
     split_count: Optional[cute.Tensor] = None,
 ) -> None:
     rt_splits = n_splits if RUNTIME_SPLIT else None
@@ -544,7 +546,7 @@ def _kernel(
         if n_splits <= cutlass.Int32(0):
             # Every CTA derives the same count from the setup's published live lengths.
             # Warp-uniform, like the n_splits parameter it replaces: the split decode in every role stays off the vector datapath.
-            rt_splits = cute.arch.make_warp_uniform(_device_split_count(seq_kv_lens_tensor, n_batch, split_sm_count, split_rows))
+            rt_splits = cute.arch.make_warp_uniform(_device_split_count(seq_kv_lens_tensor, n_batch, split_sm_count, split_rows, split_pitch))
             if (bidx == cutlass.Int32(0)) & (tidx == cutlass.Int32(0)):
                 cutlass.make_array_view(split_count)[0] = rt_splits.to(cutlass.Float32)
 
@@ -3233,6 +3235,7 @@ def _launch(
     n_splits=None,
     split_rows=None,
     split_sm_count=None,
+    split_pitch=None,
     split_count=None,
 ) -> None:
     """TMA construction and launch for the explicit pointer host entry."""
@@ -3387,6 +3390,7 @@ def _launch(
         n_splits=n_splits if RUNTIME_SPLIT else cutlass.Int32(SPLIT_KV),
         split_rows=split_rows if DEVICE_SPLIT else cutlass.Int32(0),
         split_sm_count=split_sm_count if DEVICE_SPLIT else cutlass.Int32(0),
+        split_pitch=split_pitch if DEVICE_SPLIT else cutlass.Int32(0),
         split_count=split_count if DEVICE_SPLIT else None,
     ).launch(
         grid=grid_shape,
@@ -3437,6 +3441,7 @@ def _host_impl(
     n_splits=None,
     split_rows=None,
     split_sm_count=None,
+    split_pitch=None,
     split_count_ptr=None,
 ) -> None:
     """Bind the shared explicit SDPA ABI and launch the existing decode kernel.
@@ -3532,6 +3537,7 @@ def _host_impl(
         n_splits=n_splits,
         split_rows=split_rows,
         split_sm_count=split_sm_count,
+        split_pitch=split_pitch,
         split_count=(
             cute.make_tensor(split_count_ptr, cute.make_layout((1,), stride=(1,))) if cutlass.const_expr(DEVICE_SPLIT and split_count_ptr is not None) else None
         ),
@@ -3659,6 +3665,7 @@ def _host_split(
     n_splits: cutlass.Int32 = None,
     split_rows: cutlass.Int32 = None,
     split_sm_count: cutlass.Int32 = None,
+    split_pitch: cutlass.Int32 = None,
     split_count_ptr: Optional[cute.Pointer] = None,
 ) -> None:
     """The ``_host`` ABI plus the runtime KV split count (``PARAMS.runtime_split``)."""
@@ -3702,6 +3709,7 @@ def _host_split(
         n_splits=n_splits,
         split_rows=split_rows,
         split_sm_count=split_sm_count,
+        split_pitch=split_pitch,
         split_count_ptr=split_count_ptr,
     )
 
