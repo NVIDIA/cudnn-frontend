@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
-from . import test_la as la
+from . import la_common as la
 from .conftest import gen_qkv
 
 

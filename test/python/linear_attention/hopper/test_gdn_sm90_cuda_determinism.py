@@ -44,7 +44,7 @@ ENGINE = "gdn_hopper_cuda"
 DIM = 128
 GRADS = ("dq", "dk", "dv", "dg", "dbeta", "dinitial_state")
 LEAVES = ("q", "k", "v", "g", "beta", "initial_state")
-TOL = {"out": 2e-2, "final_state": 2e-2, "dinitial_state": 6e-2}  # rms ratios as in test_la.py, gradients 4e-2
+TOL = {"out": 2e-2, "final_state": 2e-2, "dinitial_state": 6e-2}  # rms ratios as in la_common.py, gradients 4e-2
 
 
 def sequences(lengths, heads=2, gate="init", seed=20261112):

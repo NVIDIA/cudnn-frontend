@@ -4,7 +4,7 @@
 """Routing and CUDA-graph behaviour of the ``kda_hopper_cuda`` sm90 engine.
 
 The numerics of this engine are covered by the shared ``backend`` fixture in
-``test_la.py`` (``hopper_cuda``). What is covered here is everything that fixture
+``conftest.py`` (``hopper_cuda``). What is covered here is everything that fixture
 cannot reach:
 
 * that the KDA heuristics hook actually makes it the default on Hopper, since

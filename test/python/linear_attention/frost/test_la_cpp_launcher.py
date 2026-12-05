@@ -15,7 +15,7 @@ from cudnn import cpp_launcher
 from cudnn.linear_attention.ops import gdn, gdn2, gdp, kda
 from cudnn.linear_attention.ops.mamba2 import run_mamba2_bwd, run_mamba2_fwd, run_mamba2_summary, run_mamba2_summary_bwd
 
-from linear_attention.test_la import (
+from linear_attention.la_common import (
     LEAF_NAMES,
     SEED,
     frost_la_unavailable,

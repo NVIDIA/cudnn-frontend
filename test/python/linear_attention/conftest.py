@@ -3,7 +3,8 @@
 
 """
 Shared helpers for the linear-attention test suite: the Q/K/V input factory
-(the gate tensors are drawn by ``test_la.gen_gates``).
+(the gate tensors are drawn by ``la_common.gen_gates``), and the fixtures the
+``test_la_*.py`` modules share.
 
 Also overlays the source ``python/cudnn`` dir onto the installed ``cudnn``
 package's ``__path__``: the built wheel may lack the engine subtrees the
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -28,7 +30,7 @@ try:
             cudnn.__path__.remove(source_path)
         cudnn.__path__.insert(0, source_path)
 except ImportError:
-    pass  # test_la.py skips via importorskip
+    pass  # la_common.py skips via importorskip
 
 
 def multidist_randu(num_dists, dim, *, device, mean_std=0.05, lower=-0.25, upper=0.25):
@@ -51,3 +53,36 @@ def gen_qkv(B, T, H, HV, K, V, dtype, device="cuda"):
         k.to(dtype).contiguous(),
         v.to(dtype).contiguous(),
     )
+
+
+@pytest.fixture(params=("frost", "cutile", "hopper", "hopper_cuda"))
+def backend(request):
+    """One backend per run of each test; the tests pass its plan name to the
+    ops. The op graph caches are cleared around each test.
+
+    ``hopper`` and ``hopper_cuda`` are the two sm90 paths. ``hopper`` is the
+    CuTe DSL KDA forward; ``hopper_cuda`` is NVRTC-compiled CUDA and serves
+    KDA (``kda_hopper_cuda``) and GDN (``gdn_hopper_cuda``), forward and
+    backward. Every other variant (and every architecture that is not Hopper)
+    declines them and the test waives itself through
+    :func:`waive_unsupported` -- the same way ``cutile`` already waives where
+    it has no kernel. ``hopper_cuda`` is the only sm90 backend that serves the
+    backward, so it is the only one for which the bwd cases do not waive on
+    Hopper."""
+    from .la_common import Backend, clear_caches
+
+    clear_caches()
+    try:
+        yield Backend(request.param)
+    finally:
+        clear_caches()
+
+
+@pytest.fixture()
+def summary_caches():
+    """The op caches, emptied around a test that pins no backend."""
+    from .la_common import clear_caches
+
+    clear_caches()
+    yield
+    clear_caches()

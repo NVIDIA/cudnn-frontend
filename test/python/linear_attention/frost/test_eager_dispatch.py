@@ -14,8 +14,8 @@ from torch.overrides import TorchFunctionMode
 from cudnn.linear_attention import ops as la_ops
 from cudnn.linear_attention.ops import gated_delta_net, gdn, kda, kimi_delta_attention
 
-from linear_attention import test_la as la
-from linear_attention.test_la import frost_la_unavailable
+from linear_attention import la_common as la
+from linear_attention.la_common import frost_la_unavailable
 
 requirement_error = frost_la_unavailable()
 if requirement_error:

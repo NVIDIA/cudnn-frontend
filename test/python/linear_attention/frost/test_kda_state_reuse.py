@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from determinism_utils import assert_bitwise, snapshot
-from linear_attention.test_la import frost_la_unavailable
+from linear_attention.la_common import frost_la_unavailable
 
 pytestmark = [pytest.mark.L0, pytest.mark.gpu_exclusive, pytest.mark.xdist_group(name="gpu_exclusive")]
 

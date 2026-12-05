@@ -19,7 +19,7 @@ from cudnn.linear_attention.frost import gdn_engine
 from cudnn.linear_attention.frost.common import split_k
 from cudnn.linear_attention.frost.common import tail as tail_rule
 from cudnn.linear_attention.ops import gdn as gdn_ops
-from linear_attention.test_la import (
+from linear_attention.la_common import (
     FWD_TOL,
     STATE_TOL,
     Backend,

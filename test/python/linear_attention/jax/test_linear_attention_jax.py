@@ -185,7 +185,7 @@ def test_forward_and_jitted_gradients(kind, dtype, fused, long):
     for name, got in actual.items():
         assert got.dtype == values[name].dtype
         if kind == "mamba2" and long and name == "dt_bias":
-            # Match test_la.py's native contract for this cancellation-sensitive sum; per-token ddt still uses FP64.
+            # Match test_la_backward.py's native contract for this cancellation-sensitive sum; per-token ddt still uses FP64.
             assert_close(got, np.asarray(actual["g"], dtype=np.float64).sum(axis=0), 1e-3)
         elif kind == "mamba2" and long and name == "a":
             # The native test_bwd_params allows 5% for the per-head FP64 reduction.

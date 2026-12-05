@@ -600,7 +600,7 @@ for replay, batch-invariance, and stress-test results.
   cache, so a host installs them before the first launch or clears
   `launch_hint_cache` when its policy changes; a failed or timed-out search
   launches the first candidate and records nothing. The cuTile engine is not on this page's table: per-candidate replay and
-  the hooks are verified on cc 10.3 by `test_la.py`'s determinism tests, batch
+  the hooks are verified on cc 10.3 by `test_la_gpu_exclusive.py`'s determinism tests, batch
   invariance is not claimed.
 - JAX linear attention: shared parameter gradients reduce across the batch,
   so their bytes may change with batch shape or order. The

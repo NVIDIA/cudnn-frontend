@@ -99,7 +99,7 @@ Use the public environment above and the patched runtime. Install the public tes
 python -m pip install pytest pytest-xdist looseversion
 export PYTHONPATH="$REPRO_DIR/patch"
 cd test/python
-python -m pytest -n 0 -m '' linear_attention/test_la.py \
+python -m pytest -n 0 -m '' linear_attention/test_la_*.py \
   -k 'test_steep or (gdn2 and frost and (overwrite or state_indices))' -ra
 ```
 
