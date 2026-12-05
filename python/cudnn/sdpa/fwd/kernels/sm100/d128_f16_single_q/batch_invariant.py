@@ -89,6 +89,10 @@ def mismatch(facts, knobs):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
     if max(facts.d_qk, facts.d_v) > 128:
         return "the SM100 batch-invariant class serves head dims up to 128"
+    if facts.has_key_mask and facts.thd:
+        return "key_mask on the batch-invariant class serves dense or padded queries"
+    if facts.has_key_mask and facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2):
+        return "key_mask on the batch-invariant class serves FP16 / BF16 K/V"
     if facts.softmax_precision is not None and facts.softmax_precision != data_type.FLOAT:
         return "the batch-invariant class computes the softmax in FP32"
     # An omitted scale is 1/sqrt(d_qk).

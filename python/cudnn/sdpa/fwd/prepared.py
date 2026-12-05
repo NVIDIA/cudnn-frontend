@@ -279,6 +279,8 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
         host = km._host_bias
     if getattr(api, "kv_mask_desc", None) is not None and hasattr(km, "_host_kv_mask"):
         host = km._host_kv_mask
+    if getattr(api, "key_mask_desc", None) is not None:
+        host = km._host_key_mask
     if getattr(api, "packed_thd_split", False):
         host = km._host_thd_split
     raw = positional_entry(compiled)
@@ -688,13 +690,13 @@ _FILLED_AT_BUILD_DENSE = frozenset(
     "lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units seq_q_lens_addr thd_q_lens_ptr thd_kv_lens_ptr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
-    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax".split()
+    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax key_mask_ptr key_mask_strides".split()
 )
 _FILLED_PER_CALL_DENSE = frozenset(
     "q_ptr k_ptr v_ptr o_ptr q_strides k_strides v_strides o_strides lse_ptr lse_strides sinks_ptr meta_ptr o_desc_ptr problem_size seq_q_lens_addr "
     "o_partial_ptr block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr stream "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
-    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax".split()
+    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax key_mask_ptr key_mask_strides".split()
 )
 
 
@@ -813,6 +815,8 @@ class DenseLaunchSpec:
         "bias_granules",
         "has_kv_mask",
         "kv_mask_expect",
+        # The batch-invariant class's per-row key mask (int32 keep words): python frame only, like the kv_mask.
+        "has_key_mask",
         "seq_kv_present",
         "seq_q_present",
         "gate_expect",
@@ -954,6 +958,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.has_kv_mask = _kv_mask_desc is not None
     # The kv_mask's declared dtype: a byte mask (bool / int8 / uint8 -> the bit word) or the ADDITIVE vector's io / fp32 dtype.
     s.kv_mask_expect = str(_kv_mask_desc.dtype).split(".")[-1] if _kv_mask_desc is not None else None
+    s.has_key_mask = getattr(api, "key_mask_desc", None) is not None
     s.seq_kv_present, s.seq_q_present = bool(api.seq_kv_lens_present), bool(api.seq_q_lens_present)
     # The kernel's epilogue gate.  A gate that rides the split COMBINE instead
     # (api._gate_in_combine: the d256 decode tile, split > 1) is NOT the binder's
@@ -1111,6 +1116,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     put("bias_extents", (1, 1))
     put("kv_mask_ptr", None)
     put("kv_mask_batch_stride", 0)
+    put("key_mask_ptr", None)
+    put("key_mask_strides", (0, 0))
     # Plans with negate_scores (SM100/SM107/SM120) run at |scale| (#1435): BMM1 negates S, and EVERY per-score constant of the kernel is
     # bound at that one effective positive magnitude -- the exp2 scale and the additive arms' 1 / scale alike.  The bias / additive kv_mask
     # arms fold their operand pre-scale as ``S_raw + bias * inv_scale``; with S_raw = -(Q.K) and inv_scale = 1 / |scale| that is
@@ -1147,7 +1154,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     # (``bind_dense`` below) -- the native binder's slot vocabulary predates their host slots (it copies the template's
     # None / zero slots untouched), so a plan that requests them keeps ``native`` None and ``bind_dense`` fills the
     # pointer / stride slots per call.
-    if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask:
+    if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask or s.has_key_mask:
         if s.claim_counter or s.bi_om_bytes:
             raise NotImplementedError(f"{km.__name__}: a work-item claim counter or merged-O scratch binds through the native dense binder only")
         s.native = None
@@ -1418,6 +1425,32 @@ def _kv_mask_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]]
     return f.ptr, batch_stride
 
 
+def _key_mask_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b: int, s_q: int, s_kv: int):
+    """The batch-invariant class's per-row key mask: ``(ptr, (batch, row) element strides)``.  int32 words ``(b, 1, s_q, W)``
+    (or ``(b, s_q, W)``), the word dim contiguous, ``W >= ceil(s_kv / 128) * 4`` for the launch's KV walk (paged: the table
+    capacity in keys); row ``(b, s)`` keeps key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set."""
+    f = facts.get("key_mask")
+    if f is None:
+        raise ValueError("cudnn.sdpa: key_mask_tensor is required by this compiled specialization (constructed with sample_key_mask)")
+    if f.dtype != "int32":
+        raise ValueError(f"cudnn.sdpa: key_mask must be int32 words; got {f.dtype}")
+    _on_plan_device(spec, "key_mask", f)
+    shape, st = tuple(int(x) for x in f.shape), tuple(int(x) for x in f.strides)
+    if len(shape) == 4 and shape[1] == 1:
+        shape, st = (shape[0], shape[2], shape[3]), (st[0], st[2], st[3])
+    words = -(-s_kv // 128) * 4
+    if len(shape) != 3 or shape[0] != b or shape[1] != s_q or shape[2] < words or st[2] != 1:
+        raise ValueError(
+            f"cudnn.sdpa: key_mask must be ({b}, 1, {s_q}, W >= {words}) words with a contiguous word dim; got shape {f.shape} strides {f.strides}"
+        )
+    if f.ptr % _ALIGN_F32:
+        raise ValueError("cudnn.sdpa: key_mask must be 4-byte aligned")
+    need = (b - 1) * st[0] + (s_q - 1) * st[1] + words
+    if f.span >= 0 and f.span < need:
+        raise ValueError(f"cudnn.sdpa: key_mask spans {f.span} words; this launch reads {need}")
+    return f.ptr, (st[0], st[1])
+
+
 def _ragged_offsets_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], name: str, *, required: bool = True) -> Optional[int]:
     """A (B+1,) int32 ragged-offset operand of the ragged-Q leg: device, dtype, alignment, extent."""
     f = facts.get(name)
@@ -1677,6 +1710,10 @@ def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], s
         frame[ix["kv_mask_ptr"]], frame[ix["kv_mask_batch_stride"]] = _kv_mask_role(spec, facts, b, s_kv)
     elif facts.get("kv_mask") is not None:
         raise ValueError("cudnn.sdpa: this specialization was compiled without a kv_mask; construct the API with sample_kv_mask")
+    if getattr(spec, "has_key_mask", False):
+        frame[ix["key_mask_ptr"]], frame[ix["key_mask_strides"]] = _key_mask_role(spec, facts, b, s_q, s_kv)
+    elif facts.get("key_mask") is not None:
+        raise ValueError("cudnn.sdpa: this specialization was compiled without a key_mask; construct the API with sample_key_mask")
     frame[ix["stream"]] = stream
     return frame
 
@@ -1762,6 +1799,9 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         o_strides,
         lse_strides,
         *ragged_args,
+        # The native binder's order: the combine folds a split sink, and over padded queries also takes the Q lengths.
+        *((facts["sinks"].ptr,) if spec.has_sink and spec.quant is None else ()),
+        *((facts["seq_q_lens"].ptr,) if getattr(spec, "combine_q_lens", False) and spec.quant is None else ()),
         stream,
         *((facts["seq_q_lens"].ptr,) if getattr(spec, "ragged_q_lens", 0) else ()),
     )
@@ -1837,6 +1877,8 @@ class PreparedDenseLaunch:
             uids["bias"] = binding.bias.get_uid()
         if getattr(spec, "has_kv_mask", False):
             uids["kv_mask"] = binding.kv_mask.get_uid()
+        if getattr(spec, "has_key_mask", False):
+            uids["key_mask"] = binding.key_mask.get_uid()
         if spec.ragged:
             uids["ragged_q"] = binding.ragged_q.get_uid()
             uids["ragged_o"] = binding.ragged_o.get_uid()

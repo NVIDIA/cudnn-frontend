@@ -207,6 +207,7 @@ from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
     make_split_helpers,
+    sdpa_key_mask_tensor,
     sdpa_operand_tensors,
     store_fp32_partial_tile as _store_fp32_partial_tile,
     load_o_chunks_grouped,
@@ -365,6 +366,11 @@ if BI_QUAD and not (CFG.TILE_N == 4 * BI_QUAD_BLOCK and CFG.N_BMM2_CHUNKS == 2 a
 # Stats columns past STATS_OFF the class publishes: the chunk's (or row's) l and lazy max m.
 BI_L_COL = 1
 BI_M_COL = 2
+# The class's per-row key mask (graph input ``key_mask``): every walked tile takes the masked body and ANDs the row's
+# keep words into the band; the walk itself stays the causal / padding bound, so a row's tile set never depends on mask data.
+KEY_MASK = bool(getattr(CFG, "KEY_MASK", 0))
+if KEY_MASK and not BI:
+    raise ValueError("key_mask is served by the batch-invariant class only")
 
 
 def _e2e_pairs(chunk: int) -> frozenset:
@@ -467,6 +473,8 @@ def _kernel(
     # The final O under DIRECT_O (None-specialized otherwise): the correction warps store the half output straight from TMEM.
     o_direct: Optional[cute.Tensor] = None,
     thd_origins: Optional[cute.Tensor] = None,
+    # KEY_MASK only: the (B, S_q, words) keep-bit view of the graph's key_mask.
+    key_mask: Optional[cute.Tensor] = None,
 ) -> None:
     if cutlass.const_expr(PARAMS.thd_batch_one):
         # Fold the generic batch scan and split-index quotient/remainder.
@@ -679,6 +687,7 @@ def _kernel(
             leader_cta_id=leader_cta_id,
             cta_in_pair=cta_in_pair,
             qh_per_kh=qh_per_kh,
+            **({"key_mask": key_mask} if KEY_MASK else {}),
         )
 
     elif warp_idx >= CFG.CORR_WARP_BASE and warp_idx < CFG.CORR_WARP_BASE + CFG.CORRECTION_WARPS:
@@ -1678,6 +1687,7 @@ def _softmax_kv_body_full(
     warp_w=None,
     sAlpha=None,
     kv_left=None,
+    key_mask_at=None,
     sBiX=None,
 ):
     """Per-iter kv body for the (single) softmax warp group.
@@ -1688,6 +1698,8 @@ def _softmax_kv_body_full(
     its 0-substituted companion (see row_max_for_exp2).  ``(s_idx, s_phase)`` is
     the S slot ring cursor (a 2-stage PipelineState, unpacked): S is read from
     and P written to slot ``s_idx``; the cursor advances once per KV tile.
+
+    ``key_mask_at`` (KEY_MASK): ``(key_mask, batch, row)``; the row's four keep words of this tile AND into the band.
 
     Returns updated (total_max, total_max_safe, total_sum, s_idx, s_phase,
     stat_empty_phase).
@@ -1719,8 +1731,14 @@ def _softmax_kv_body_full(
     stats_addr = tmem_base + cutlass.Int32(LAYOUT.STATS_OFF)
     n_chunks_i = cutlass.Int32(N_CHUNKS)
 
-    if cutlass.const_expr(apply_mask):
+    if cutlass.const_expr(apply_mask or key_mask_at is not None):
         kv_col_base = kv_loop * cutlass.Int32(CFG.TILE_N)
+        keep = [None] * N_CHUNKS
+        if cutlass.const_expr(key_mask_at is not None):
+            km, km_b, km_r = key_mask_at
+            w0 = kv_loop * cutlass.Int32(CFG.TILE_N // 32)
+            words = [cutlass.Uint32(km[km_b, km_r, w0 + cutlass.Int32(i)]) for i in range(CFG.TILE_N // 32)]
+            keep = [tuple(words[c * (CHUNK // 32) : (c + 1) * (CHUNK // 32)]) for c in range(N_CHUNKS)]
         raw_chunks = [
             nvvm.tcgen05_ld(
                 "32x32b",
@@ -1745,6 +1763,7 @@ def _softmax_kv_body_full(
                 causal_diag=causal_diag,
                 mask_value=float("-inf"),
                 window_right=CFG.WINDOW_RIGHT,
+                keep_words=keep[c],
             )
             for c in range(N_CHUNKS)
         ]
@@ -1878,6 +1897,7 @@ def _softmax_kv_body(
     warp_w=None,
     sAlpha=None,
     kv_left=None,
+    key_mask_at=None,
     sBiX=None,
 ):
     # Experimental narrow scope: every lane of this warp is outside live Q.
@@ -1924,6 +1944,7 @@ def _softmax_kv_body(
             warp_w,
             sAlpha,
             kv_left,
+            key_mask_at,
         )
     return total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase
 
@@ -2086,6 +2107,7 @@ def _softmax_kv_body_bi_quad(
     warp_w,
     sAlpha=None,
     kv_left=None,
+    key_mask_at=None,
     sBiX=None,
 ):
     """Per-iter kv body of the batch-invariant quadrant placement (see BI_QUAD): the row step of
@@ -2123,7 +2145,13 @@ def _softmax_kv_body_bi_quad(
     col0 = warp_w * cutlass.Int32(BLOCK)
 
     blk_S = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(s_addr_base + col0, cutlass.Float32), num=BLOCK)
-    if cutlass.const_expr(apply_mask):
+    if cutlass.const_expr(apply_mask or key_mask_at is not None):
+        keep = None
+        if cutlass.const_expr(key_mask_at is not None):
+            # This warp's key block: its BLOCK // 32 keep words of the tile.
+            km, km_b, km_r = key_mask_at
+            w0 = kv_loop * cutlass.Int32(CFG.TILE_N // 32) + warp_w * cutlass.Int32(BLOCK // 32)
+            keep = tuple(cutlass.Uint32(km[km_b, km_r, w0 + cutlass.Int32(i)]) for i in range(BLOCK // 32))
         causal_diag = eff_seqlen_kv - eff_seqlen_q if cutlass.const_expr(CFG.BOTTOM_RIGHT) else None
         blk_S = apply_mask_chunk(
             blk_S,
@@ -2137,6 +2165,7 @@ def _softmax_kv_body_bi_quad(
             causal_diag=causal_diag,
             mask_value=float("-inf"),
             window_right=CFG.WINDOW_RIGHT,
+            keep_words=keep,
         )
 
     # The row's raw max: max is exact, so the four block maxima fold to the full-row value.
@@ -2221,6 +2250,7 @@ def _softmax_warp_group(
     cta_in_pair,
     qh_per_kh,
     sAlpha=None,
+    key_mask=None,
     sBiX=None,
 ):
     """The softmax warp group: online softmax per kv iter over the 128 x 128 S tile.
@@ -2291,7 +2321,33 @@ def _softmax_warp_group(
         bars.mb_stat_empty[0].wait(stat_empty_phase)
         stat_empty_phase = stat_empty_phase ^ 1
         # 3-segment kv loop: LEFT-masked / fully-unmasked / RIGHT-masked.
-        if cutlass.const_expr(CFG.MASK_FLAGS == MASK_NONE):
+        if cutlass.const_expr(KEY_MASK):
+            # Rows past S_q read the last row's words (their results are never stored).
+            key_mask_at = (key_mask, batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)))
+            for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
+                total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
+                    True,
+                    kv_loop,
+                    tmem_ptr_i32,
+                    bars,
+                    q_abs,
+                    eff_seqlen_kv,
+                    eff_seqlen_q,
+                    scale_log2,
+                    total_max,
+                    total_max_safe,
+                    total_sum,
+                    s_idx,
+                    s_phase,
+                    stat_empty_phase,
+                    leader_cta_id,
+                    warp_w,
+                    sAlpha,
+                    kv_left=bounds.left,
+                    key_mask_at=key_mask_at,
+                    sBiX=sBiX,
+                )
+        elif cutlass.const_expr(CFG.MASK_FLAGS == MASK_NONE):
             for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
                     False,
@@ -2311,8 +2367,8 @@ def _softmax_warp_group(
                     leader_cta_id,
                     warp_w,
                     sAlpha,
-                    bounds.left,
-                    sBiX,
+                    kv_left=bounds.left,
+                    sBiX=sBiX,
                 )
         else:
             for kv_loop in cutlass.range(bounds.left, bounds.unmasked_lo, 1, unroll=1):
@@ -2334,8 +2390,8 @@ def _softmax_warp_group(
                     leader_cta_id,
                     warp_w,
                     sAlpha,
-                    bounds.left,
-                    sBiX,
+                    kv_left=bounds.left,
+                    sBiX=sBiX,
                 )
             for kv_loop in cutlass.range(bounds.unmasked_lo, bounds.unmasked_hi, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
@@ -2356,8 +2412,8 @@ def _softmax_warp_group(
                     leader_cta_id,
                     warp_w,
                     sAlpha,
-                    bounds.left,
-                    sBiX,
+                    kv_left=bounds.left,
+                    sBiX=sBiX,
                 )
             for kv_loop in cutlass.range(bounds.unmasked_hi, bounds.right, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
@@ -2378,8 +2434,8 @@ def _softmax_warp_group(
                     leader_cta_id,
                     warp_w,
                     sAlpha,
-                    bounds.left,
-                    sBiX,
+                    kv_left=bounds.left,
+                    sBiX=sBiX,
                 )
 
         # End-of-kv: publish (total_max, total_sum_final) to TMEM Stats — corr reads it for LSE.
@@ -3183,6 +3239,7 @@ def _launch(
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     stream: _cuda_driver.CUstream = None,
+    key_mask_tensor=None,
 ) -> None:
     """TMA construction and launch for the explicit pointer host entry."""
     B, QH, KH, SQ, SKV, _ = problem_size
@@ -3333,6 +3390,7 @@ def _launch(
         ragged_q_i64,
         o_tensor if cutlass.const_expr(DIRECT_O) else None,
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+        **({"key_mask": key_mask_tensor} if KEY_MASK else {}),
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
@@ -3342,7 +3400,7 @@ def _launch(
 
 
 @cute.jit
-def _host(
+def _host_chain(
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -3379,6 +3437,8 @@ def _host(
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     stream: _cuda_driver.CUstream = None,
+    key_mask_ptr: Optional[cute.Pointer] = None,
+    key_mask_strides=None,
 ) -> None:
     """Bind the shared explicit SDPA ABI and launch the existing decode kernel.
 
@@ -3468,6 +3528,172 @@ def _host(
         thd_origin_ptrs,
         thd_origin_specs,
         stream,
+        key_mask_tensor=sdpa_key_mask_tensor(key_mask_ptr, problem_size, key_mask_strides),
+    )
+
+
+@cute.jit
+def _host(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    lse_ptr: Optional[cute.Pointer],
+    sinks_ptr: cute.Pointer,
+    meta_ptr: cute.Pointer,
+    o_desc_ptr: cute.Pointer,
+    problem_size: Tuple[int, int, int, int, int, int],
+    q_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    k_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    v_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_ext: cutlass.Int64,
+    scale_softmax_log2: cutlass.Float32,
+    n_thd_units: cutlass.Int32,
+    seq_q_lens_addr: cutlass.Int64,
+    thd_q_lens_ptr: Optional[cute.Pointer],
+    thd_kv_lens_ptr: Optional[cute.Pointer],
+    thd_lens_form: Optional[cutlass.Int32],
+    o_partial_ptr: Optional[cute.Pointer],
+    block_table_ptr: Optional[cute.Pointer],
+    block_table_v_ptr: Optional[cute.Pointer],
+    table_strides: Tuple[cutlass.Int64, cutlass.Int64],
+    n_pages: cutlass.Int32,
+    ragged_q_addr: cutlass.Int64,
+    ragged_q_div: cutlass.Int64,
+    d_qk: cutlass.Constexpr[int],
+    d_v: cutlass.Constexpr[int],
+    lse_kind: cutlass.Constexpr[str],
+    paged_hnd: cutlass.Constexpr[bool],
+    ragged_q_i64: cutlass.Constexpr[bool],
+    thd_origin_ptrs=None,
+    thd_origin_specs: cutlass.Constexpr = None,
+    stream: _cuda_driver.CUstream = None,
+) -> None:
+    """The plain host entry: :func:`_host_chain` without a key mask."""
+    _host_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        lse_ptr,
+        sinks_ptr,
+        meta_ptr,
+        o_desc_ptr,
+        problem_size,
+        q_strides,
+        k_strides,
+        v_strides,
+        o_strides,
+        lse_strides,
+        lse_ext,
+        scale_softmax_log2,
+        n_thd_units,
+        seq_q_lens_addr,
+        thd_q_lens_ptr,
+        thd_kv_lens_ptr,
+        thd_lens_form,
+        o_partial_ptr,
+        block_table_ptr,
+        block_table_v_ptr,
+        table_strides,
+        n_pages,
+        ragged_q_addr,
+        ragged_q_div,
+        d_qk,
+        d_v,
+        lse_kind,
+        paged_hnd,
+        ragged_q_i64,
+        thd_origin_ptrs=thd_origin_ptrs,
+        thd_origin_specs=thd_origin_specs,
+        stream=stream,
+    )
+
+
+@cute.jit
+def _host_key_mask(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    lse_ptr: Optional[cute.Pointer],
+    sinks_ptr: cute.Pointer,
+    meta_ptr: cute.Pointer,
+    o_desc_ptr: cute.Pointer,
+    problem_size: Tuple[int, int, int, int, int, int],
+    q_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    k_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    v_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_ext: cutlass.Int64,
+    scale_softmax_log2: cutlass.Float32,
+    n_thd_units: cutlass.Int32,
+    seq_q_lens_addr: cutlass.Int64,
+    thd_q_lens_ptr: Optional[cute.Pointer],
+    thd_kv_lens_ptr: Optional[cute.Pointer],
+    thd_lens_form: Optional[cutlass.Int32],
+    o_partial_ptr: Optional[cute.Pointer],
+    block_table_ptr: Optional[cute.Pointer],
+    block_table_v_ptr: Optional[cute.Pointer],
+    table_strides: Tuple[cutlass.Int64, cutlass.Int64],
+    n_pages: cutlass.Int32,
+    ragged_q_addr: cutlass.Int64,
+    ragged_q_div: cutlass.Int64,
+    key_mask_ptr: cute.Pointer,
+    key_mask_strides: Tuple[cutlass.Int64, cutlass.Int64],
+    d_qk: cutlass.Constexpr[int],
+    d_v: cutlass.Constexpr[int],
+    lse_kind: cutlass.Constexpr[str],
+    paged_hnd: cutlass.Constexpr[bool],
+    ragged_q_i64: cutlass.Constexpr[bool],
+    thd_origin_ptrs=None,
+    thd_origin_specs: cutlass.Constexpr = None,
+    stream: _cuda_driver.CUstream = None,
+) -> None:
+    """The KEY_MASK host entry: the key_mask pointer (uint32 words) and its (batch, row) element strides follow the
+    ragged-Q slots."""
+    _host_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        lse_ptr,
+        sinks_ptr,
+        meta_ptr,
+        o_desc_ptr,
+        problem_size,
+        q_strides,
+        k_strides,
+        v_strides,
+        o_strides,
+        lse_strides,
+        lse_ext,
+        scale_softmax_log2,
+        n_thd_units,
+        seq_q_lens_addr,
+        thd_q_lens_ptr,
+        thd_kv_lens_ptr,
+        thd_lens_form,
+        o_partial_ptr,
+        block_table_ptr,
+        block_table_v_ptr,
+        table_strides,
+        n_pages,
+        ragged_q_addr,
+        ragged_q_div,
+        d_qk,
+        d_v,
+        lse_kind,
+        paged_hnd,
+        ragged_q_i64,
+        thd_origin_ptrs=thd_origin_ptrs,
+        thd_origin_specs=thd_origin_specs,
+        stream=stream,
+        key_mask_ptr=key_mask_ptr,
+        key_mask_strides=key_mask_strides,
     )
 
 
@@ -3514,12 +3740,18 @@ def compile(  # noqa: A001
     paged_hnd: bool = False,
     ragged_i64: bool = False,
     thd_origin_specs=None,
+    has_key_mask: bool = False,
 ) -> Callable:
     """Compile the shared pointer ABI for dense/paged decode. Shapes and strides
     are runtime arguments; head-dim envelopes, Stats presence, pool layout and the
     ragged-Q offset width (``ragged_i64``: int64 offsets; int32 otherwise -- CFG.RAGGED_Q
-    only) are specializations. All stride fakes, including page tables, are Int64."""
+    only) are specializations. All stride fakes, including page tables, are Int64. ``has_key_mask`` (APPENDED) binds the
+    key_mask slots through :func:`_host_key_mask` and must agree with the module's KEY_MASK."""
     _cache_key = _template_key(globals(), locals(), "compile")
+    if has_key_mask != KEY_MASK:
+        raise ValueError(f"compile(has_key_mask={has_key_mask}) disagrees with the module's KEY_MASK={KEY_MASK}")
+    if has_key_mask and (CFG.THD_VARLEN or thd_origin_specs is not None):
+        raise ValueError("key_mask serves dense or padded queries")
     if ragged_i64 and not RAGGED_Q:
         raise ValueError("ragged_i64 is a RAGGED_Q specialization")
     if MIXED_FP8_KV and (d_qk, d_v) not in (((128, 128), (64, 64)) if BI else ((128, 128),)):
@@ -3547,8 +3779,9 @@ def compile(  # noqa: A001
 
     i32 = cutlass.Int32(0)
     i64_3 = (cutlass.Int64(0),) * 3  # stride slots: Int64 leaves, see _host
+    key_mask_slots = (P(cutlass.Int32, 4), (cutlass.Int64(0), cutlass.Int64(0))) if has_key_mask else ()
     return _compile_cached(
-        _host,
+        _host_key_mask if has_key_mask else _host,
         P(STORAGE_DTYPE),
         P(KV_STORAGE_DTYPE),
         P(KV_STORAGE_DTYPE),
@@ -3577,6 +3810,7 @@ def compile(  # noqa: A001
         i32,
         cutlass.Int64(0),
         cutlass.Int64(1),
+        *key_mask_slots,
         d_qk,
         d_v,
         lse_kind,
