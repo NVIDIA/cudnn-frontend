@@ -334,8 +334,9 @@ def test_dkv_accum_fp32_n_q_one_more_items_than_sms(body):
 
 @pytest.mark.parametrize("body", _BODY_IDS)
 def test_dkv_accum_fp32_capped_aux_grid_strides_over_the_kv_total(body):
-    """32 heads cap the dQ-zero / cast grid below the live KV rows while the live Q rows fit one pass, so only the KV total drives the fp32
-    dK / dV zeroing and cast past the first pass (empty sides on both ports, a 2x declared KV capacity)."""
+    """32 heads cap the 1-CTA chain's dQ-zero / cast grid below the live KV rows while the live Q rows fit one pass, so only the KV total
+    drives the fp32 dK / dV zeroing and cast past the first pass (empty sides on both ports, a 2x declared KV capacity). The pair chain
+    launches the cast on its full declared grid, so its case is the uncapped numerical control."""
     _require_accumulation()
     from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.kernel import AUX_GRID_CTAS, ROWS_PER_CTA
 
