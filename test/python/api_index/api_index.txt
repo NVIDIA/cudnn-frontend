@@ -1714,6 +1714,7 @@ cudnn.ops.gqa_attention_backward
 cudnn.ops.gqa_attention_forward
 cudnn.ops.gqa_attention_workspace_size
 cudnn.ops.grouped_gemm_dglu_backward
+cudnn.ops.grouped_gemm_glu_forward
 cudnn.ops.grouped_gemm_wgrad_backward
 cudnn.ops.hstu_attention_backward
 cudnn.ops.hstu_attention_backward_jax
