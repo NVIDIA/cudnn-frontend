@@ -2240,11 +2240,10 @@ def _auto_sched_cga(spec: EngineSpec, facts, *, split_kv: int, sched_policy: int
         # MXFP8 d128 on a dense graph.  cga1 = one 256-row CTA of the prefill body (the geometry cuDNN's own MXFP8
         # d128 kernel runs; no pair handshake at the tile boundary, but no K/V multicast either).  MEASURED 2026-10-07
         # against the cga2 pair in the benchmark regime (same-node A/B, cuDNN 9.27; O bit-identical between the
-        # widths): the PACKED GQA leg wins at cga1 while its K/V walk is short -- llama 64/8 causal S=2K 0.97x (B200)
-        # / 0.97x (B300) with the three-stage cga1 ring, S=4K 1.00x / 0.99x, sliding window 1024 at S=2K 0.96x /
-        # 0.95x -- and loses once it is long (causal S=8K 1.01x / 1.00x, S=16K 1.07x on B300), where the pair's
-        # shared K/V stream pays; the split leg keeps the pair (AR-DiT split +2..3 %), and an unpacked leg keeps it
-        # except where _sm100_mxfp8_d128_unpacked_causal_cga1 takes cga1.
+        # widths): a windowed or non-causal PACKED GQA leg wins at cga1 while its K/V walk is short (sliding window
+        # 1024 at S=2K 0.96x B200 / 0.95x B300) and loses once it is long, where the pair's shared K/V stream pays. A
+        # dense causal packed leg keeps the pair at every length; the split leg keeps the pair (AR-DiT split +2..3 %),
+        # and an unpacked leg keeps it except where _sm100_mxfp8_d128_unpacked_causal_cga1 takes cga1.
         packed = pack_gqa if pack_gqa is not None else _sm100_banded_gqa_packs(caps, facts)
         if (split_kv or 1) > 1:
             return sched_policy, 2
@@ -2252,8 +2251,10 @@ def _auto_sched_cga(spec: EngineSpec, facts, *, split_kv: int, sched_policy: int
             return sched_policy, 1 if _sm100_mxfp8_d128_unpacked_causal_cga1(caps, facts) else 2
         if facts.window_left is not None:
             kv_walk = min(facts.s_kv, facts.window_left + 128)
+        elif facts.causal:
+            return sched_policy, 2
         else:
-            kv_walk = facts.s_kv // 2 if facts.causal else facts.s_kv
+            kv_walk = facts.s_kv
         return sched_policy, 1 if kv_walk <= _SM100_MXFP8_D128_CGA1_MAX_WALK else 2
     if facts.device_cc == (10, 7) and supports_paged_prefill_cga1(
         (facts.d_qk, facts.d_v),
