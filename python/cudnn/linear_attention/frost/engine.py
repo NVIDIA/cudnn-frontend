@@ -161,7 +161,7 @@ class FrostLaPlan(CompiledPlan):
                 if self.indices.count(beta) == 1:
                     self.scalar_beta_slot = beta
             self.compiled.bind(names)
-        ok, offender = variant_pack.all_dense_layout()
+        ok, offender = variant_pack.all_dense_layout(self.scalar_beta_slot)
         if not ok:
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender))
         ok, offender = variant_pack.all_tma_layout(self.scalar_beta_slot)

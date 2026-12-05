@@ -4560,13 +4560,35 @@ def test_gdp_token_major_rejects_misaligned_and_malformed(backend):
     a token-major tensor whose sub-token count is not num_householder."""
     case = make_case("gdp", torch.bfloat16, T=128, n=3)
     args = [to_thd(case.q), to_thd(case.k), to_thd(case.v), to_thd(case.gates["g"]), to_thd(case.gates["beta"])]
-    k_tm, v_tm, beta_tm, *_ = token_major_views(case, pad=3)
+    k_tm, *_ = token_major_views(case, pad=3)
     with pytest.raises(ValueError, match="16-byte aligned"):
         pinned_op(backend, "gdp")(args[0], k_tm, args[2], args[3], args[4], case.cu, 3)
-    with pytest.raises(ValueError, match="beta.*16-byte aligned base"):
-        pinned_op(backend, "gdp")(args[0], args[1], args[2], args[3], beta_tm, case.cu, 3)
     with pytest.raises(ValueError, match="token-major k must be"):
         pinned_op(backend, "gdp")(args[0], args[1].view(case.T, 3, case.HK, case.K)[:, :2], args[2], args[3], args[4], case.cu, 3)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_token_major_rejects_misaligned_beta(backend):
+    case = make_case("gdp", torch.bfloat16, T=128, n=3)
+    q, k, v, g, _ = thd_tensors(case)
+    _, _, beta, *_ = token_major_views(case, pad=3)
+    with waive_engine_less("GDP FROST"), pytest.raises(ValueError, match="beta.*16-byte aligned base"):
+        pinned_op(backend, "gdp")(q, k, v, g, beta, case.cu, case.n)
+
+
+@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_single_head_token_major_beta(backend, n):
+    case = make_case("gdp", torch.bfloat16, T=128, H=1, n=n)
+    q, k, v, g, beta = thd_tensors(case)
+    columns = beta.new_empty(case.T, n + 4)
+    strided = columns[:, :n].view(case.T, n, 1)
+    strided.copy_(beta.view_as(strided))
+    with waive_engine_less("GDP FROST"):
+        op = pinned_op(backend, "gdp")
+        expected, _ = op(q, k, v, g, beta, case.cu, n)
+        actual, _ = op(q, k, v, g, strided, case.cu, n)
+    assert_bitwise("single-head beta", actual, expected)
 
 
 @pytest.mark.parametrize("variant", HOUSEHOLDER_VARIANTS)

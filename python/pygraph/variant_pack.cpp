@@ -1030,10 +1030,12 @@ class VariantPackNative {
     }
 
     bool
-    all_dense_layout(std::string &offender) const {
+    all_dense_layout(std::string &offender, int64_t scalar_slot) const {
         for (size_t i = 0; i < operands_.size(); i++) {
             const Operand &operand = operands_[i];
             if (!operand.filled || operand.stride.empty()) continue;
+            // Scalar beta indexes the head axis. A single head places no constraint on its token pitch.
+            if (static_cast<int64_t>(i) == scalar_slot && !operand.shape.empty() && operand.shape.back() == 1) continue;
             for (int d = operand.ndim - 1; d >= 0; d--) {
                 if (operand.shape[d] == 1) continue;
                 if (operand.stride[d] != 1) {
@@ -1874,18 +1876,20 @@ its parts.
                  bool ok = self.all_contiguous(offender);
                  return py::make_tuple(ok, offender);
              })
-        .def("all_dense_layout",
-             [](const VariantPackNative &self) {
-                 std::string offender;
-                 bool ok = self.all_dense_layout(offender);
-                 return py::make_tuple(ok, offender);
-             })
+        .def(
+            "all_dense_layout",
+            [](const VariantPackNative &self, int64_t scalar_slot) {
+                std::string offender;
+                bool dense = self.all_dense_layout(offender, scalar_slot);
+                return py::make_tuple(dense, offender);
+            },
+            py::arg("scalar_slot") = -1)
         .def(
             "all_tma_layout",
             [](const VariantPackNative &self, int64_t scalar_slot) {
                 std::string offender;
-                bool ok = self.all_tma_layout(offender, scalar_slot);
-                return py::make_tuple(ok, offender);
+                bool aligned = self.all_tma_layout(offender, scalar_slot);
+                return py::make_tuple(aligned, offender);
             },
             py::arg("scalar_slot") = -1);
     init_sdpa_thd_binding(m);

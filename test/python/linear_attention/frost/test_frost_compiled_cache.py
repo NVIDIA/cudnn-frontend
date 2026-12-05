@@ -44,7 +44,8 @@ class _VariantPack:
     def device(self):
         return self._device
 
-    def all_dense_layout(self):
+    def all_dense_layout(self, scalar_slot):
+        assert scalar_slot == -1
         return True, -1
 
     def all_tma_layout(self, scalar_slot):
