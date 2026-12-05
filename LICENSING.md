@@ -143,10 +143,10 @@ surviving external line(s) in each file (blame on `origin/develop`).
 > Note: `dlpack_version.txt` is a plain version-string file that cannot carry
 > a header comment; it is listed here and governed by MIT via this manifest.
 
-## Category 2 — Third-party-derived files retaining MIT terms (38 files)
+## Category 2 — Third-party-derived files retaining MIT terms (39 files)
 
-Derived from FlashAttention or CUTLASS (both BSD-3-Clause) and/or QuACK
-(Apache-2.0); they retain their original authors' copyright notices. See
+Derived from FlashAttention or CUTLASS (both BSD-3-Clause), DeepGEMM (MIT),
+and/or QuACK (Apache-2.0); they retain their original authors' copyright notices. See
 THIRD_PARTY_LICENSES.txt. Files with Apache-2.0 modifications retain MIT in their
 compound SPDX expression. The commit link(s) are the NVIDIA import commits that
 introduced the surviving derived lines. This historical list does not enumerate
@@ -178,6 +178,7 @@ every later import; the source headers and third-party notices also cover those.
 | `python/cudnn/block_sparse_attention/csrc/utils/tile_scheduler.py` | [`afd575d`](https://github.com/NVIDIA/cudnn-frontend/commit/afd575d6ecf9cb86bc35325b9a961547f0d4d272) (#333) |
 | `python/cudnn/deepseek_sparse_attention/score_recompute/dense_score_recompute_sm90.py` | [`c4a9762`](https://github.com/NVIDIA/cudnn-frontend/commit/c4a97621eca52fa0c3a1862a411a16be580b25c6) (#241)<br>[`3e2b8ec`](https://github.com/NVIDIA/cudnn-frontend/commit/3e2b8ecddec1a9d03d02e7ed1f38dd62358177d7) (#263)<br>[`7016b04`](https://github.com/NVIDIA/cudnn-frontend/commit/7016b04077c4c53ee00ba39a86ab1067a7542e8c) (#316)<br>[`28462c3`](https://github.com/NVIDIA/cudnn-frontend/commit/28462c3f684b8f72785a3de84811180481a7fc8d) (#273) |
 | `python/cudnn/deepseek_sparse_attention/score_recompute/sparse_score_recompute_sm90.py` | [`c4a9762`](https://github.com/NVIDIA/cudnn-frontend/commit/c4a97621eca52fa0c3a1862a411a16be580b25c6) (#241) |
+| `python/cudnn/deepseek_sparse_attention/score_recompute/indexer_score_persistent_sm100_mxfp8.py` | adapted from [DeepGEMM `559d79f`](https://github.com/deepseek-ai/DeepGEMM/commit/559d79fb6994a58b8a15b4b93bf13ccc16edf247) |
 | `python/cudnn/deepseek_sparse_attention/sparse_attention_backward/_interface_sm100.py` | [`c4a9762`](https://github.com/NVIDIA/cudnn-frontend/commit/c4a97621eca52fa0c3a1862a411a16be580b25c6) (#241)<br>[`7016b04`](https://github.com/NVIDIA/cudnn-frontend/commit/7016b04077c4c53ee00ba39a86ab1067a7542e8c) (#316)<br>[`3e2b8ec`](https://github.com/NVIDIA/cudnn-frontend/commit/3e2b8ecddec1a9d03d02e7ed1f38dd62358177d7) (#263)<br>[`cfee724`](https://github.com/NVIDIA/cudnn-frontend/commit/cfee7248b6f32a9aaf2421649a71668d68d80bfe) (#318) |
 | `python/cudnn/deepseek_sparse_attention/sparse_attention_backward/_interface_sm90.py` | [`c4a9762`](https://github.com/NVIDIA/cudnn-frontend/commit/c4a97621eca52fa0c3a1862a411a16be580b25c6) (#241)<br>[`3e2b8ec`](https://github.com/NVIDIA/cudnn-frontend/commit/3e2b8ecddec1a9d03d02e7ed1f38dd62358177d7) (#263)<br>[`f3ee97b`](https://github.com/NVIDIA/cudnn-frontend/commit/f3ee97b58ea208110f161807111f7755fcd2ec3e) (#388) |
 | `python/cudnn/deepseek_sparse_attention/utils/copy.py` | [`c4a9762`](https://github.com/NVIDIA/cudnn-frontend/commit/c4a97621eca52fa0c3a1862a411a16be580b25c6) (#241) |
