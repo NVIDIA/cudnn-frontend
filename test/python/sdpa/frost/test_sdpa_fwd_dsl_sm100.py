@@ -3644,6 +3644,7 @@ class TestUnifiedSplitSetup:
     test_mixed_origins = staticmethod(_checks.test_single_sequence_mixed_origins)
     test_batch_bytes = staticmethod(_checks.test_runtime_batch_bytes)
     test_device_split = staticmethod(_checks.test_runtime_batch_device_split)
+    test_device_split_reservation = staticmethod(_checks.test_device_split_fits_padded_reservation)
 
 
 @pytest.mark.L0

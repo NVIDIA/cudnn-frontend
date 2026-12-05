@@ -60,3 +60,28 @@ def test_runtime_batch_device_split(dtype_name):
     from test_sdpa_single_sequence_setup_sm107 import test_single_sequence_batch_bytes as check
 
     check(128, dtype_name, 1, True, 128, engine_name="sdpa_fwd_sm100_d128_single_q", paged=True, splits=2, device_split=True)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+def test_device_split_fits_padded_reservation(dtype_name):
+    """The Q total declared at the padded Q capacity (8 x 320 rows, as a class graph declares it) puts the slab pitch there,
+    over few live tokens and a 17K-key bottom-right cache: the device count keeps the last partial slab inside the reservation."""
+    from test_sdpa_single_sequence_setup_sm107 import test_single_sequence_batch_bytes as check
+
+    orders = ([3] * 7 + [0], [0] + [3] * 7, [1, 0, 3, 3, 3, 3, 3, 2])
+    check(
+        128,
+        dtype_name,
+        1,
+        True,
+        128,
+        engine_name="sdpa_fwd_sm100_d128_single_q",
+        paged=True,
+        splits=2,
+        device_split=True,
+        kv_len=17000,
+        declared_batch=8,
+        device_orders=orders,
+        bottom_right=True,
+        declared_total=8 * 320,
+    )

@@ -177,7 +177,7 @@ def host_independent_kv(
     if cutlass.const_expr(device_splits):
         # n_splits 0: the kernel chooses the count within split_rows tokens and writes it after the partial Stats.
         count_ptr = lse_partial_ptr + cutlass.Int64(split_rows) * cutlass.Int64(qh)
-        count.update(split_rows=split_rows, split_sm_count=split_sm_count, split_count_ptr=count_ptr)
+        count.update(split_rows=split_rows, split_sm_count=split_sm_count, split_pitch=cutlass.Int32(tq), split_count_ptr=count_ptr)
     if cutlass.const_expr(thd_origin_ptrs is not None):
         kernel_host(*args, thd_origin_ptrs=thd_origin_ptrs, thd_origin_specs=thd_origin_specs, stream=stream, **count)
     else:
