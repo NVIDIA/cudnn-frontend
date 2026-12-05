@@ -315,6 +315,36 @@ Follow the `cutedsl-kernel-integration` skill (`skills/cutedsl-kernel-integratio
 
 ## Other notes
 
+### Adding a convolution graph engine family
+
+Use `conv/frost/fprop_heuristics.py` entry points and upstream dense analysis; keep
+only the private 2D reader in `conv/frost/family_analyzer.py`. Dense and 2D
+analysis do not share cache identity or cross-reader exception isolation. Reuse `ConvFamilyEngine` and `FamilySelector`; register
+an append-only manifest slot with `opt_in=True` explicitly. Decline unsupported suffixes, layouts,
+precision, multiplier and padding before importing the kernel or compiling it.
+
+Use existing public knob meanings and complete replay records. Automatic
+candidate order and placement come from public synthetic measurements and an
+independent hold-out, never a customer-shape lookup or CI timing assertion.
+Test candidate legality and transport independently of the measured winner.
+
+Compile fake tensor declarations through `frost.compiled_cache`, with the full
+configuration, declaration and source identity in the key. Gate the installed
+DSL version, target and compiler flavor before kernel import. Promise alignment
+only when the current bindings enforce it, and bound rounded CTA indices and
+masked halo arithmetic as well as logical tensor sizes. A compact physical
+address view is metadata; a repack is an extra kernel and must be declined.
+Pass the caller's raw stream to the compiled entry, including zero. Reserve any
+scratch through the caller workspace contract; no graph-owned device memory.
+
+`test_depthwise_configs.py`, `test_depthwise_support.py`,
+`test_depthwise_numerics.py`, `test_depthwise_execution.py` and
+`test_depthwise_gates.py` cover explicit replay, support boundaries, NaN-prefilled
+outputs, current-pointer validation, caller streams, cache reuse and replay.
+Qualify every legal replay configuration under memcheck, racecheck and synccheck,
+even when the automatic selector does not propose it. Source-port commits stay
+separate from import-only and formatter-only commits for device-code review.
+
 - `wrapper.py` `Graph` context manager requires cuDNN backend ≥ 9.12 (`backend_version() >= 91200`) and builds plans on `__exit__`.
 - Torch custom ops live with their operation family, may be re-exported from `experimental/ops/` (pattern: `docs/utilities/adding_torch_custom_ops.md`), cache built graphs per config and use stable `_UIDs` enums.
 - dtype conversions go through `datatypes.py`, which probes torch/cutlass lazily; keep it lazy.
