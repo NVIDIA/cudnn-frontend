@@ -248,6 +248,9 @@ navigation:
           - page: Streaming Signal Contract (MoE Grouped GEMM)
             path: ../../operations/moe/streaming_signal_contract.md
             slug: streaming_signal_contract
+      - page: Mixture of Experts with Expert Parallelism
+        path: ../../operations/moe_ep.md
+        slug: operations/moe_ep
       - section: Normalizations
         path: ../../operations/Normalizations.md
         slug: operations/Normalizations
