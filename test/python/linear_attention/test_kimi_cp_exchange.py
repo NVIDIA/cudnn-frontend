@@ -213,3 +213,18 @@ def test_fragmented_piece_wire_capacity():
         crossing = [b for b in exchange.blocks if b.scan is not None and len(b.scan.counts) > 1]
         assert len(crossing) == 1 and crossing[0].scan.counts == [1, 2, 1, 0]
         assert sum(b.tokens.stop - b.tokens.start for b in exchange.blocks) == n
+
+
+@pytest.mark.L0
+def test_sampled_oracle_intervals():
+    import runpy
+    from pathlib import Path
+
+    reference = Path(__file__).resolve().parents[3] / "benchmark" / "linear_attention" / "kimi_cp_fp64_reference.py"
+    intervals = runpy.run_path(str(reference))["_sample_intervals"]
+    n = 1 << 18
+    # A million one-token documents need just one FP64 triple per sampled token.
+    assert intervals(range(4 * n + 1), n, n, [0], 1) == [(0, 1)]
+    # Keep crossing prefixes/suffixes for other ranks, skipping unsampled local documents.
+    assert intervals([0, 72, 80, 96, 112, 120, 192], 64, 64, [16], 16) == [(0, 8), (16, 32), (56, 64)]
+    assert intervals([0, 3 * 8192], 8192, 8192, [4], 16) == [(0, 4), (4, 20), (20, 4096), (4096, 8192)]

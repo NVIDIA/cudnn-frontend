@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Distributed FP64 oracles for the packed KDA benchmark."""
 
+from bisect import bisect_left, bisect_right
 import math
 import torch
 import torch.distributed as dist
@@ -37,6 +38,24 @@ def triple(xs, dy):
     return torch.stack((M[0], H[0], G[0]))
 
 
+def _sample_intervals(docs, origin, n, windows, width):
+    """Keep complete sampled documents, including remote prefixes and suffixes."""
+    needed = {bisect_right(docs, origin + i) - 1 for i in windows}
+    # Another rank may sample a crossing document. Include its entire local
+    # fragment even if this rank has no window there. At most two such extras.
+    for edge in (origin, origin + n):
+        j = bisect_left(docs, edge)
+        if docs[j] != edge:
+            needed.add(j - 1)
+    cuts = {t for i in windows for t in (i, i + width)}
+    intervals = []
+    for j in sorted(needed):
+        lo, hi = max(0, docs[j] - origin), min(n, docs[j + 1] - origin)
+        points = sorted({lo, hi, *range((lo // 4096 + 1) * 4096, hi, 4096)} | {t for t in cuts if lo < t < hi})
+        intervals.extend(zip(points, points[1:]))
+    return intervals
+
+
 def sampled_oracle(xs, dy, outputs, head, windows, doc_bounds=None):
     n = len(dy)
     rank = dist.get_rank()
@@ -51,13 +70,10 @@ def sampled_oracle(xs, dy, outputs, head, windows, doc_bounds=None):
         local = [0, *inner, n]
         lo, hi = max(zip(local, local[1:]), key=lambda span: span[1] - span[0])
         windows, width = [lo], min(width, hi - lo)
-    bounds = set(range(0, n, 4096)) | {n, *inner}
-    for i in windows:
-        bounds.update([i, i + width])
-    bounds = sorted(bounds)
-    packed = torch.stack([triple([x[i:j, head] for x in xs], dy[i:j, head]) for i, j in zip(bounds, bounds[1:])])
+    intervals = _sample_intervals(docs, rank * n, n, windows, width)
+    packed = torch.stack([triple([x[i:j, head] for x in xs], dy[i:j, head]) for i, j in intervals])
     starts = [None] * size
-    dist.all_gather_object(starts, [rank * n + i for i in bounds[:-1]])
+    dist.all_gather_object(starts, [rank * n + i for i, _ in intervals])
     count = max(map(len, starts))
     if len(packed) < count:
         packed = torch.cat([packed, packed.new_zeros((count - len(packed), *packed.shape[1:]))])
@@ -65,10 +81,12 @@ def sampled_oracle(xs, dy, outputs, head, windows, doc_bounds=None):
     dist.all_gather_into_tensor(wire, packed)
     M, H, G = torch.cat([x[: len(indices)] for x, indices in zip(wire.split(count), starts)]).unbind(1)
     flat = [t for row in starts for t in row]
-    resets = {flat.index(t) for t in docs[:-1]}
-    ends = {flat.index(t) - 1 for t in docs[1:-1]} | {len(flat) - 1}
-    pos = {flat.index(rank * n + i): i for i in windows}
-    endpos = {flat.index(rank * n + i + width) - 1 if rank * n + i + width in flat else len(flat) - 1: i for i in windows}
+    # Only whole documents were omitted. Reset at every retained start and
+    # finish at the previous retained interval, even across a gap in token IDs.
+    resets = {i for i, t in enumerate(flat) if docs[bisect_left(docs, t)] == t}
+    ends = {i - 1 for i in resets if i} | {len(flat) - 1}
+    pos = {bisect_left(flat, rank * n + i): i for i in windows}
+    endpos = {bisect_left(flat, rank * n + i + width) - 1: i for i in windows}
     state = torch.zeros_like(H[0])
     seeds = {}
     for i in range(len(H)):
