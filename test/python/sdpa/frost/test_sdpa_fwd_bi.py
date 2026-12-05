@@ -1066,16 +1066,6 @@ def test_key_mask_declines_thd_queries():
 
 
 @pytest.mark.L0
-def test_sdpa_refuses_an_unknown_keyword():
-    """A keyword the frontend does not serve is refused when the node is built, never recorded and then ignored."""
-    g = _graph(torch.bfloat16)
-    q = g.tensor(dim=[1, H_Q, 8, 128], stride=[8 * H_Q * 128, 128, H_Q * 128, 1], data_type=_io(torch.bfloat16))
-    k = g.tensor(dim=[1, H_KV, 8, 128], stride=[8 * H_KV * 128, 128, H_KV * 128, 1], data_type=_io(torch.bfloat16))
-    with pytest.raises(TypeError, match="not_a_mask"):
-        g.sdpa(q=q, k=k, v=k, not_a_mask=k)
-
-
-@pytest.mark.L0
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("note", [False, True])
 def test_key_mask_has_no_other_engine(note):

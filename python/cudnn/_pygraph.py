@@ -5063,43 +5063,11 @@ _CAPTURED_OPS = {
 _CAPTURED_BY_TYPE = {spec["node_type"]: (op, spec) for op, spec in _CAPTURED_OPS.items()}
 
 
-def _captured_cpp_kwargs(op: str) -> Optional[frozenset]:
-    """Parameter names of the C++ ``backend_graph.<op>`` binding, or None when its signature is not readable."""
-    import re
-
-    method = getattr(getattr(_pybind_module, "backend_graph", None), op, None)
-    sig = getattr(method, "__nb_signature__", None)
-    if not sig:
-        return None
-    text = sig[0][0] if isinstance(sig[0], tuple) else str(sig[0])
-    return frozenset(re.findall(r"[(,]\s*(\w+)\s*:", text))
-
-
 def _install_captured_builders() -> None:
     """Generate the sdpa-family builders (generic kwarg capture)."""
 
     def _tensorish(v):
         return isinstance(v, Tensor) or hasattr(v, "__dlpack__")
-
-    accepted_cache: Dict[str, Optional[frozenset]] = {}
-
-    def _accepted(op: str, spec: dict) -> Optional[frozenset]:
-        # A kwarg neither the C++ binding nor the spec's python-only lists name would be recorded and then ignored by
-        # every engine (an FE that predates an input serves the graph without it), so the builder refuses it.
-        if op not in accepted_cache:
-            cpp = _captured_cpp_kwargs(op)
-            accepted_cache[op] = (
-                None
-                if cpp is None
-                else cpp
-                | set(spec.get("pos", ()))
-                | set(spec.get("out_kwargs", ()))
-                | set(spec.get("python_only_in_kwargs", ()))
-                | set(spec.get("python_only_attrs", ()))
-                | set(spec.get("python_only_out_kwargs", ()))
-                | {"dropout"}
-            )
-        return accepted_cache[op]
 
     def make(op: str, spec: dict):
         pos = spec.get("pos", ())
@@ -5115,10 +5083,6 @@ def _install_captured_builders() -> None:
                 if k in kwargs:
                     raise TypeError(f"{op}() got multiple values for {k!r}")
                 kwargs[k] = v
-            accepted = _accepted(op, spec)
-            unknown = sorted(k for k in kwargs if accepted is not None and k not in accepted)
-            if unknown:
-                raise TypeError(f"{op}() got unexpected keyword argument(s) {unknown}; this cuDNN frontend does not serve them")
             drop = kwargs.pop("dropout", None)
             out_kwargs = spec.get("out_kwargs", ())
             for k, v in kwargs.items():
