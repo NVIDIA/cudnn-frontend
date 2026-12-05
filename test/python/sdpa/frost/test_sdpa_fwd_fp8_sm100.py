@@ -227,8 +227,7 @@ def _run(
     def sc(val):
         return torch.tensor([[[[val]]]], dtype=torch.float32, device=dev)
 
-    # Reciprocal S scales: this kernel casts P unscaled, which is exact for any
-    # reciprocal pair. s_descale_gain breaks the reciprocity to test the guard.
+    # S scales: O carries scale_s * descale_s; s_descale_gain sets that product.
     dqt, dkt, dvt, dst, sst, sot = sc(dq), sc(dk), sc(dv), sc(s_descale_gain / s_scale), sc(s_scale), sc(scale_o)
 
     g = cudnn.pygraph(
@@ -1768,29 +1767,36 @@ def test_fp8_sm100_execute_lse_contract():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("gain", [2.0, 0.5])
+@pytest.mark.parametrize(
+    "d_qk,d_v,gain",
+    [
+        pytest.param(128, 128, 2.0, id="d128-x2"),
+        pytest.param(128, 128, 0.5, id="d128-x0.5"),
+        pytest.param(192, 128, 2.0, id="d192-x2"),
+        pytest.param(256, 256, 2.0, id="d256-x2"),
+        pytest.param(512, 512, 2.0, id="d512-x2"),
+    ],
+)
 @torch_fork_set_rng(seed=0)
-def test_fp8_sm100_s_scales_ignored(gain):
-    """Scale_S/Descale_S are unsupported knobs on this cell (P is cast
-    unscaled): their values are accepted and IGNORED -- nothing reads them,
-    host or device (the old execute-time reciprocal check was itself a Rule 3
-    readback). A wild non-reciprocal pair therefore produces the bitwise-same
-    O as unit scales.
-    """
-    scale = 1.0 / math.sqrt(128)
+def test_fp8_sm100_s_scales_scale_o(d_qk, d_v, gain):
+    """O and Amax_O scale by scale_s * descale_s, as on the backend engines; the
+    kernel keeps its own P-cast bias, so a power-of-two product scales O exactly."""
+    scale = 1.0 / math.sqrt(d_qk)
+    kw = dict(scale=scale, sdpa_kwargs=dict(use_causal_mask=True), d_qk=d_qk, d_v=d_v)
     torch.manual_seed(2024)
-    unit = _run(2, 8, 8, 256, 256, "e4m3", torch.float16, scale=scale, sdpa_kwargs=dict(use_causal_mask=True))
+    unit = _run(2, 8, 8, 256, 256, "e4m3", torch.float16, **kw)
     torch.manual_seed(2024)
-    wild = _run(2, 8, 8, 256, 256, "e4m3", torch.float16, scale=scale, sdpa_kwargs=dict(use_causal_mask=True), s_scale=8.0, s_descale_gain=gain)
-    assert torch.equal(unit[0], wild[0]), "descale_s/scale_s values must not reach the kernel"
+    wild = _run(2, 8, 8, 256, 256, "e4m3", torch.float16, s_scale=8.0, s_descale_gain=gain, **kw)
+    torch.testing.assert_close(wild[0].float(), unit[0].float() * gain, rtol=0, atol=2**-22)
+    assert wild[2] == pytest.approx(unit[2] * gain, rel=1e-6)
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("s_scale", [8.0, 448.0])
 @torch_fork_set_rng(seed=0)
 def test_fp8_sm100_accepts_reciprocal_s_scales(s_scale):
-    """Any reciprocal pair is accepted and gives the same O as unit scales --
-    the scales cancel, and the kernel applies neither.
+    """A reciprocal pair gives the bitwise-same O as unit scales: its fp32
+    product is exactly 1, and P keeps the kernel's own cast bias.
     """
     scale = 1.0 / math.sqrt(128)
     torch.manual_seed(2024)
@@ -2576,20 +2582,39 @@ class TestNativeFp8Decode:
     test_d64_public_choice = staticmethod(_decode.test_d64_swap_ab_public_choice)
     test_d64_knob_declines = staticmethod(_decode.test_d64_swap_ab_declines_unsupported)
 
-    test_packed_g3_decline = staticmethod(_decode.test_native_fp8_decode_keeps_packed_g3_decline)
     test_optional_outputs = staticmethod(_decode.test_native_fp8_decode_optional_outputs)
     test_direct_partial_log_base = staticmethod(_decode.test_native_fp8_decode_direct_partial_log_base)
     test_score_release = staticmethod(_decode.test_native_fp8_decode_score_release)
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM != 100, reason="native FP8 decode lowering is selected on SM100")
+@pytest.mark.skipif(_SM not in (100, 103), reason="paged D64 swap-AB serves SM100 and SM103")
+class TestNativeFp8D64PagedDecode:
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+
+    test_sink_window = staticmethod(_decode.test_d64_paged_decode_takes_swap_ab_with_sink_and_window)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="native FP8 decode lowering is selected on SM100 (D64 also SM103)")
 class TestNativeFp8DecodeDeterminism:
     from sdpa.frost import native_fp8_decode_determinism as _decode
 
     test_replay_batch = staticmethod(_decode.test_replay_batch)
     test_golden = staticmethod(_decode.test_golden)
     test_warm_refill = staticmethod(_decode.test_warm_refill)
+
+
+@pytest.mark.L0
+@requires_pre_rubin_blackwell
+class TestNativeFp8WholeGroupPack:
+    """Whole-group PackGQA on the paged D64/D128/D256 FP8 bodies, which ship on SM100 and SM103 (paged swap-AB cases stay SM100-only per case)."""
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_whole_group_pack = staticmethod(_decode.test_native_fp8_whole_group_pack)
+    test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
 
 
 @pytest.mark.L0

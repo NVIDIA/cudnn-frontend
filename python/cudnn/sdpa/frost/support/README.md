@@ -37,6 +37,33 @@ is independent; version-specific backend correctness guards still apply.
 Detector: `test_mixed_ragged_layout_is_provider_support_not_invalid` in
 `test_sdpa_bwd_backend_guard.py`.
 
+## THD and the bound ragged offsets
+
+A THD graph always binds ragged offsets, and whether they equal `prefix(lengths)` or carry gaps (`cu_seqlens_padded`)
+is runtime data, so plan time cannot tell the two apart. A backward row with `thd` and without `thd_ragged_offsets`
+addresses sequences at the length prefixes and therefore declines every THD graph; a row serves THD only if it reads
+the offsets. Every SM107 D256 backward row now reads them. Forward rows are
+audited per leg, see the architecture pages. Detector: `test_sdpa_bwd_thd_offset_contract.py`.
+
+## Compile target on a host with different GPUs
+
+The CuTe DSL builds a kernel for CUDA device 0 unless `CUTE_DSL_ARCH` names
+another target. When the device a plan is built for has a different compute
+capability than device 0, every forward and backward FROST row declines before
+compilation, with a reason that names both devices; backend plans are
+unaffected. To keep the FROST rows there, set `CUTE_DSL_ARCH` to the plan
+device's target (`sm_100a`, for example) or expose that device as device 0.
+A named target that does not serve the plan's device declines the rows the
+same way. Plans on device 0 are not checked against a named target: that is
+the caller's cross-compilation.
+Enforcement: `dsl_target_error` in [frost/device.py](../../../frost/device.py),
+read by the forward `mismatch` and the backward `_declared_mismatch`.
+Detectors: `test_dsl_target_error_names_a_device_zero_of_another_part` and
+`test_dsl_target_error_checks_a_named_target_against_the_current_device` in
+`test/python/core/test_device_info.py`, and
+`test_every_row_declines_when_the_dsl_targets_another_part` in
+`test_band_capabilities.py`.
+
 ## Reading a support page
 
 - **Supported** means an engine serves the stated graph domain, subject to all

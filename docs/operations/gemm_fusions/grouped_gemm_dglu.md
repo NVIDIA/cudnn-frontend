@@ -2,6 +2,11 @@
 
 **This is an experimental API and subject to change.**
 
+`cudnn.ops.grouped_gemm_dglu_backward` is the public entry, used in the
+examples below. On an SM100-family GPU (tcgen05) it runs
+`grouped_gemm_dglu_wrapper_sm100`, the existing SM100-only name with the same
+arguments and outputs; other GPUs raise `RuntimeError`.
+
 ## JAX support
 
 **Canonical MXFP8 (block-scaled, dense weights):** the `jax.jit`-compatible entry point `grouped_gemm_dglu_jax_sm100` takes the canonical operands as keywords. They are `b_tensor` `(experts, n, k)`, already MMA-packed E8M0 `sfa_tensor`/`sfb_tensor` bytes (physical or flat), and an explicit `norm_const_tensor`, along with A `(m, k)`, saved C `(m, 2n)` BF16/FP16, prob `(m,)` fp32/bf16, alpha and beta `(experts,)` fp32, `d_dtype` e4m3, and `act_func` `"dswiglu"`, `"dgeglu"`, or `"dsituglu"`. It returns a `TupleDict` with the eager wrapper's keys (`dbias_tensor` and `amax_tensor` are None). It runs the Rubin dGLU kernel on SM107 and the SM100 kernel otherwise. The activation scalars are compile-time constants of the traced call, and `discrete_col_sfd=True` packs column scales by expert. Only `dprob` is zero-initialized, because the kernel accumulates into it; other outputs are not initialized, so rows at or past `padded_offsets[-1]` are unspecified, as in the Torch path. `grouped_gemm_dglu_wrapper_sm100` dispatches JAX inputs with dense `b_tensor` and `sfa_tensor` to it; set `sf_vec_size=32`, an e4m3 `d_dtype`, and `dprob_tensor=None`. dbias, discrete weights, deterministic reduction, dynamic scheduling, and `round_dgrad_to_input_dtype` raise `ValueError`.
@@ -68,7 +73,7 @@ For padded rows `M`, reduction dimension `K`, compact gradient width `N`, and
 - discrete `b_ptrs`: contiguous CUDA int64 pointers to expert `(N, K)` BF16
   matrices, with `n=N`, `b_dtype=torch.bfloat16`, and `b_major="k"` or `"n"`;
 - `C`: `(M, 2N, 1)`, stride `(2N, 1, 2M*N)`, BF16/FP16/FP32;
-- `padded_offsets`: `(L,)` int32 cumulative 256-aligned ends;
+- `padded_offsets`: `(L,)` int32 or int64 cumulative 256-aligned ends (values fit in int32);
 - `alpha`, `beta`: `(L,)` FP32; `prob`: `(M, 1, 1)` FP32;
 - caller-zeroed `dprob`: `(M, 1, 1)`, stride `(1, 1, 1)`, FP32;
 - `D_row`: `(M, 2N, 1)`, stride `(2N, 1, 2M*N)`, BF16/FP16/FP32;
@@ -160,7 +165,8 @@ The wrapper return order is exactly `d_row_tensor`, `d_col_tensor`,
 `dprob_tensor`, `dbias_tensor`, `amax_tensor`, `sfd_row_tensor`,
 `sfd_col_tensor`. On BF16, `d_col_tensor`, `amax_tensor`, `sfd_row_tensor`, and
 `sfd_col_tensor` are `None`; `dbias_tensor` is `None` unless
-`generate_dbias=True`.
+`generate_dbias=True`. With `generate_d_col=False`, `d_col_tensor` and
+`sfd_col_tensor` are `None`.
 
 ### Optional recomputed activation for training
 
@@ -205,12 +211,12 @@ overlap the output. Output storage must remain alive until the launch stream
 finishes. This option currently rejects JAX, block-scaled operands, and
 non-BF16 `C` or `D_row`; their existing default paths are unchanged. With
 dSwiGLU it accepts both `glu_layout` values; `gate_then_up` keeps its
-SM100/SM103 limit.
+BF16 GPU limit below.
 
 ```python
 activation = torch.empty((M, N, 1), device=a.device, dtype=torch.bfloat16)
 dprob.zero_()
-out = cudnn.grouped_gemm_dglu_wrapper_sm100(
+out = cudnn.ops.grouped_gemm_dglu_backward(
     a, c, None, padded_offsets, alpha, beta, prob, dprob,
     b_tensor=b, act_func="dgeglu", geglu_alpha=1.0,
     glu_clamp_min=-10.0, glu_clamp_max=10.0, linear_offset=0.0,
@@ -230,17 +236,25 @@ FC1 dgrad/wgrad GEMMs without a gradient permutation. B is the FC2 weight;
 its layout does not change. The default `glu_layout="interleaved_32"`
 preserves the existing contract below.
 
-This option requires SM100/SM103, Torch tensors, dSwiGLU, BF16 saved C,
-and N divisible by 128. It supports BF16 inputs with BF16 outputs; NVFP4
-E2M1 inputs with E4M3 block-16 scales and BF16 outputs; and MXFP8 E4M3
-inputs with E8M0 block-32 scales and E4M3 row/column outputs. Both packed and
+This option requires Torch tensors, dSwiGLU, BF16 saved C, and N divisible
+by 128. It supports BF16 inputs with BF16 outputs on SM100, SM103 and SM107;
+NVFP4 E2M1 inputs with E4M3 block-16 scales and BF16 outputs on SM100, SM103
+and SM107; and MXFP8 E4M3 inputs with E8M0 block-32 scales and E4M3 row/column
+outputs on SM100, SM103 and SM107. Both packed and
 discrete FC2 weights are supported, subject to the existing weight-major
 restrictions, as is global/per-expert MXFP8 column-scale storage.
 `supports_gate_then_up_precisions` advertises the supported precision names
-(`"bf16"`, `"nvfp4"`, `"mxfp8"`). JAX and SM107 do not acquire canonical
-branch support from this option. The existing 256-row token-padding
+(`"bf16"`, `"nvfp4"`, `"mxfp8"`). JAX does not acquire canonical branch
+support from this option. The existing 256-row token-padding
 requirement remains. `supports_glu_layouts` advertises branch-order support;
 `supports_canonical_layouts` describes only tensor ranks and strides.
+On SM107, NVFP4 also accepts UE5M3 block-16 input scales with
+`sf_fp8_dtype_override="e5m3"`, advertised by
+`supports_gate_then_up_sf_fp8_dtype_overrides=("e5m3",)`. Scale tensors must
+contain UE5M3 bytes in E4M3 carrier storage, not E4M3-encoded values.
+Block-scaled canonical dGLU requires tile N=256 without M512/B-reuse.
+SM107 also supports `deterministic=True` for block-scaled dprob without dbias,
+including `glu_layout="gate_then_up"`; deterministic dbias remains unsupported.
 
 The existing epilogue reads C and stores gradient payloads through nested
 TMA views, then maps scale and bias stores to their canonical addresses.
@@ -454,7 +468,7 @@ deterministic dprob, dprob agrees with the run without h to FP32 rounding.
   The default `generate_h=False` returns the original seven results.
 
 ```python
-outputs = grouped_gemm_dglu_wrapper_sm100(
+outputs = cudnn.ops.grouped_gemm_dglu_backward(
     a_tensor=a, c_tensor=c, sfa_tensor=sfa, padded_offsets=padded_offsets,
     alpha_tensor=alpha, beta_tensor=beta, prob_tensor=prob, dprob_tensor=dprob,
     b_tensor=b, sfb_tensor=sfb, norm_const_tensor=norm_const,
@@ -463,6 +477,22 @@ outputs = grouped_gemm_dglu_wrapper_sm100(
 )
 h, sfh_col = outputs["h_tensor"], outputs["sfh_col_tensor"]
 ```
+
+### Optional column-quantized D (MXFP8)
+
+The MXFP8 dGLU kernels (SM100/SM103 and SM107) take `d_col=None` and
+`sfd_col_tensor=None`: D_col and SFD_col are not written, and the other outputs
+are unchanged. Giving only one of the two raises `ValueError`.
+
+- Class API: pass `sample_d_col=None` and `sample_sfd_col=None` at
+  construction and `d_col_tensor=None`, `sfd_col_tensor=None` at every
+  `execute()`. Other configurations raise `ValueError`.
+- `cudnn.ops.grouped_gemm_dglu_backward` and the wrapper: `generate_d_col=False`
+  returns `d_col_tensor` and `sfd_col_tensor` as None. The default
+  `generate_d_col=True` writes both.
+
+`cudnn.gemm.cutedsl.grouped.DGLU_OPTIONAL_SFD_COL` is `True` where the kernels
+support this; read it with `getattr(module, "DGLU_OPTIONAL_SFD_COL", False)`.
 
 ---
 
@@ -488,7 +518,7 @@ import cudnn
 import torch
 
 dprob.zero_()
-out = cudnn.grouped_gemm_dglu_wrapper_sm100(
+out = cudnn.ops.grouped_gemm_dglu_backward(
     a_tensor=a,
     c_tensor=c,
     sfa_tensor=None,
@@ -506,7 +536,7 @@ out = cudnn.grouped_gemm_dglu_wrapper_sm100(
 d_row, d_col, dprob, dbias, amax, sfd_row, sfd_col = out
 
 # Discrete mode replaces the dense weight arguments.
-out = cudnn.grouped_gemm_dglu_wrapper_sm100(
+out = cudnn.ops.grouped_gemm_dglu_backward(
     a_tensor=a, c_tensor=c, sfa_tensor=None,
     padded_offsets=padded_offsets, alpha_tensor=alpha, beta_tensor=beta,
     prob_tensor=prob, dprob_tensor=dprob,
@@ -551,12 +581,12 @@ overlap margin.
 **Dense mode:**
 
 ```python
-from cudnn import grouped_gemm_dglu_wrapper_sm100
+import cudnn
 from cuda.bindings import driver as cuda
 
 stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
-outputs = grouped_gemm_dglu_wrapper_sm100(
+outputs = cudnn.ops.grouped_gemm_dglu_backward(
     a_tensor=a,
     c_tensor=c,
     sfa_tensor=sfa,
@@ -598,7 +628,7 @@ d_row, d_col, dprob, dbias, amax, sfd_row, sfd_col = outputs
 **Discrete mode:**
 
 ```python
-outputs = grouped_gemm_dglu_wrapper_sm100(
+outputs = cudnn.ops.grouped_gemm_dglu_backward(
     a_tensor=a,
     c_tensor=c,
     sfa_tensor=sfa,
@@ -796,6 +826,8 @@ Providing both or neither raises `ValueError`.
   Default: `False`
 - `generate_h`: Also return the column-quantized activation h and its scales — see
   [Optional h output](#optional-h-output-mxfp8-dswiglu). Default: `False`
+- `generate_d_col`: Write the column-quantized D and its scales; `False` returns them as None — see
+  [Optional column-quantized D](#optional-column-quantized-d-mxfp8). Default: `True`
 
 ### Deterministic dprob
 
@@ -805,22 +837,50 @@ partial goes to its own fp32 slot, and the slots are summed in a fixed order int
 launch stream; `use_dynamic_sched` stays supported and the other outputs are unchanged.
 
 Cost per call: a zeroed `valid_m x ceil(N / 256)` fp32 workspace (default tile and cluster) and a
-two-op reduction. Supported for the SM100 block-scaled kernel and for the SM100-family BF16 kernel
+two-op reduction. Supported for the SM100 and SM107 block-scaled kernels and for the SM100-family BF16 kernel
 (dSwiGLU or dGeGLU, either `glu_layout`), each with dense or discrete weights, torch tensors and
 no dbias; other configurations raise when the flag is set. The BF16 kernel sums a tile's subtiles
 in a fixed order already, so only the slots change. On SM100, at the DeepSeek-V3, Qwen3.5-397B and
 Qwen3-2.4T FC2 shapes (EP4 and EP8, 8192 tokens), the flag adds 8-10 us (0.4-1.6%) of GPU time and
 10-19 us (0.6-2.0%) back to back.
 
+### Streaming input (SM100)
+
+The wrapper can run as the consumer of a concurrent backward dispatch that writes dY (`a_tensor`) and, for MXFP8, its
+scales while the GEMM already runs. Keywords, appended at the end of the signature (defaults leave the call and its
+compiled kernel unchanged):
+
+- `streaming_signal_capacity=None`: the producer releases dY one 256-row M tile at a time through `signal[]` in
+  `streaming_signal_workspace`.
+- `streaming_signal_workspace=None`: the caller-owned contiguous CUDA uint8 workspace, 128-byte aligned, of at least
+  `streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)["total_bytes"]` bytes
+  (`cudnn.gemm.cutedsl.grouped.moe_kernel_helpers`). Reset it before every call with
+  `reset_streaming_signal_workspace(workspace, streaming_signal_capacity=, num_experts=)`; the wrapper never allocates or
+  resets it, and a missing, wrong or unexpected workspace raises `ValueError`.
+- `use_pdl=False`: launch the GEMM as the programmatic dependent of the kernel before it on the stream. The wrapper then
+  enqueues nothing ahead of the GEMM: no amax is allocated, and `generate_dbias` and `deterministic=True` with a
+  `dprob_tensor` raise `ValueError` (their zero fills would run right before the GEMM). dprob is accumulated with
+  atomics into the caller's zeroed `dprob_tensor`.
+- `launch_pdl_dependents_at_entry=False`: let the GEMM's own dependent launch at its entry.
+- `compact_sfa_sf_warp=False` (MXFP8 only): take `sfa_tensor` as compact E8M0 rows `[M, K / 32]` (`K % 512 == 0`).
+
+They apply to the SM100 BF16 and MXFP8 kernels with dense weights and `use_dynamic_sched=True`, join the compile-cache
+and memo keys, and raise `NotImplementedError` on Rubin (SM107) and with JAX arrays. Without `use_pdl`,
+`deterministic=True` keeps dprob bitwise independent of the producer's release order. They combine with
+`generate_d_col=False`, which leaves out the column-quantized D and its scales as without them. The contract is in the
+[streaming signal contract](../moe/streaming_signal_contract.md) (sections 1, 4a and 4c). Tests:
+`test/python/gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal.py` and
+`test_grouped_gemm_blockscaled_streaming_signal_determinism.py`.
+
 ### Wrapper Return Values
 
 Returns a `TupleDict` (dictionary + tuple unpacking):
 - `d_row_tensor`: Row-quantized dGLU output
-- `d_col_tensor`: Column-quantized dGLU output
+- `d_col_tensor`: Column-quantized dGLU output (None with `generate_d_col=False`)
 - `dprob_tensor`: Gradient of prob
 - `amax_tensor`: Per-group amax (when `d_dtype` is bf16/fp16)
 - `sfd_row_tensor`: Row scale factors (when SFD enabled)
-- `sfd_col_tensor`: Column scale factors (when SFD enabled)
+- `sfd_col_tensor`: Column scale factors (when SFD enabled; None with `generate_d_col=False`)
 - `h_tensor`, `sfh_col_tensor`: The activation h and its column scales (only with `generate_h=True`)
 
 ---

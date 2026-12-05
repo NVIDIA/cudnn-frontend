@@ -535,10 +535,10 @@ def test_d128_accumulation_guard_is_shared_by_graph_and_standalone():
 @pytest.mark.parametrize("arch", _D128_THD_ARCHES)
 @pytest.mark.parametrize("role", ["seq_q", "ragged_stats", "ragged_dv"])
 def test_d128_thd_guard_rejects_output_metadata_aliases(arch, role):
-    from cudnn.sdpa.bwd.prepared_sm100_d128_thd import _GuardedEntry
+    from cudnn.sdpa.bwd.thd_plan import GuardedFrame
 
     spec, _, facts, _, frames = _fixture(arch)
-    spec = replace(spec, fn=_GuardedEntry(spec.fn, spec.operands, spec.workspace_bytes), native_binding=True)
+    spec = replace(spec, fn=GuardedFrame(spec.fn, spec.operands, spec.workspace_bytes), native_binding=True)
     prep.execute(spec, facts, _WORKSPACE, 17)
     changed = facts | {role: facts[role]._replace(ptr=facts["dk"].ptr)}
     with pytest.raises(ValueError, match="overlaps"):
@@ -553,14 +553,14 @@ def test_d128_thd_guard_rejects_output_metadata_aliases(arch, role):
 @pytest.mark.parametrize("role", ["seq_q", "seq_kv"])
 @pytest.mark.parametrize("arch", _D128_THD_ARCHES)
 def test_d128_thd_guard_includes_the_last_prefix_element(arch, role):
-    from cudnn.sdpa.bwd.prepared_sm100_d128_thd import _GuardedEntry
+    from cudnn.sdpa.bwd.thd_plan import GuardedFrame
 
     spec, _, facts, _, frames = _fixture(arch)
     operands = list(spec.operands)
     slot = spec.roles.index(role)
     operands[slot] = replace(operands[slot], allowed_numels=(2, 3))
     spec = replace(spec, operands=tuple(operands))
-    spec = replace(spec, fn=_GuardedEntry(spec.fn, spec.operands, spec.workspace_bytes), native_binding=True)
+    spec = replace(spec, fn=GuardedFrame(spec.fn, spec.operands, spec.workspace_bytes), native_binding=True)
     # Two lengths fit immediately before dK; a third prefix word aliases it.
     current = facts | {role: facts[role]._replace(ptr=facts["dk"].ptr - 8)}
     prep.execute(spec, current, _WORKSPACE, 17)
