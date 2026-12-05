@@ -400,6 +400,11 @@ def test_wrapper_checks_streaming_signal_workspace(kind):
             gemm.call(problem, workspace)
     with pytest.raises(ValueError, match=f"without {option}"):
         bs.stock(kind, 4).call(problem, good)
+    if kind != "quant":
+        # The capacity covers A's allocated rows: ceil(rows / 256) signal[] entries at least.
+        short = bs.Gemm(kind, 4, streaming_signal_capacity=problem["rows"] // bs.ROWS_ALIGNMENT - 1)
+        with pytest.raises(ValueError, match=f"streaming_signal_capacity=1 does not cover a_tensor's {problem['rows']} allocated rows"):
+            short.call(problem, good)
     # The workspace is the caller's: a call reads and writes it, never resizes or replaces it.
     if kind != "quant":
         gemm.reset(good, all_complete=True)

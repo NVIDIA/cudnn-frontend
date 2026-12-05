@@ -13,6 +13,7 @@ Supports:
     - Cooperative (both MMA warp groups on one tile) or pingpong (each warp group owns alternate tiles) schedules
     - Dense (contiguous 3-D B) weights, K-major (forward) or N-major (dgrad)
     - Routing-probability (prob) fusion and optional C output (generate_c)
+    - A streaming input producer of A (streaming_signal_capacity; docs/operations/moe/streaming_signal_contract.md)
 
 WGMMA accumulates in registers, so the MMA warp groups also run the epilogue (no TMEM).
 """
@@ -38,7 +39,10 @@ from ..moe_persistent_scheduler import (
 from ..moe_utils import MoEWeightMode, rewrite_tensor_shape
 from ..moe_sched_extension import ContiguousGroupedGemmSchedExtension
 from ..moe_kernel_helpers import compute_grid, fmax, fmin, is_valid_tensor_alignment, silu_f32, silu_f32_geglu_scaled
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
+from ..moe_streaming_input_block_tile_scheduler import MoEInputBlockSignalSchedulerParams, StreamingInputSignalMixin
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
+from cutlass.experimental import primitives as nvvm_primitives
 
 
 def _widen_for_cluster(tma_tensor, mode, tile, cluster_count):
@@ -74,6 +78,16 @@ def check_register_split(load_regs: int, mma_regs: int, num_mma_warp_groups: int
     launch_regs = min(65536 // ((num_mma_warp_groups + 1) * 128) // 8 * 8, 256)
     if load_regs + num_mma_warp_groups * mma_regs > (num_mma_warp_groups + 1) * launch_regs:
         raise ValueError(f"setmaxnreg split {load_regs} + {num_mma_warp_groups} x {mma_regs} exceeds {num_mma_warp_groups + 1} x {launch_regs} registers")
+
+
+def subset_barrier_sync(barrier: pipeline.NamedBarrier) -> None:
+    """Arrive and wait on a named barrier of a warp-role subset (not the whole CTA), without the aligned-CTA promise."""
+    named_barrier_sync_unaligned(barrier.barrier_id, barrier.num_threads)
+
+
+def subset_barrier_arrive(barrier: pipeline.NamedBarrier) -> None:
+    """Arrive without waiting (split phase) on a named barrier of a warp-role subset, without the aligned-CTA promise."""
+    nvvm_primitives.barrier_cta_arrive(barrier.barrier_id, barrier.num_threads)
 
 
 def default_mma_tiler(pingpong: bool) -> Tuple[int, int]:
@@ -113,7 +127,7 @@ def check_pingpong_tile(pingpong: bool, mma_tiler_mn: Tuple[int, int], cluster_s
         raise ValueError(f"SM90: {error}")
 
 
-class MoEGroupedGemmBf16KernelSm90:
+class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
     """Plain BF16 grouped GEMM kernel with MoE tile scheduling for Hopper.
 
     Dense weights, no bias, dynamic scheduling only. A/B use BF16 storage, WGMMA
@@ -131,6 +145,11 @@ class MoEGroupedGemmBf16KernelSm90:
     :param use_dynamic_sched: Must be True.
     :param pingpong: Each MMA warp group owns whole tiles (alternate tiles of the scheduler's sequence) and
         the two overlap one's epilogue with the other's mainloop; a 128x192 tile and a (2, 1) cluster.
+    :param streaming_signal_capacity: ``signal[]`` entries of a streaming input producer of A (one per 256-row M tile).
+        Set, the kernel runs ``MoEStreamingInputBlockSignalTileScheduler`` and starts each M tile once the producer marks
+        it ready; needs CTA tile M 128 and cluster (2, 1).  See docs/operations/moe/streaming_signal_contract.md.
+    :param device_layout, use_pdl, launch_pdl_dependents_at_entry: the streaming input options of the contract (sections
+        2 and 5).
     """
 
     FIX_PAD_SIZE = 256
@@ -194,6 +213,10 @@ class MoEGroupedGemmBf16KernelSm90:
         use_dynamic_sched: bool = True,
         act_func: Optional[str] = None,
         pingpong: bool = False,
+        streaming_signal_capacity: Optional[int] = None,
+        device_layout: bool = False,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if act_func not in (None, "swiglu", "geglu"):
@@ -220,6 +243,18 @@ class MoEGroupedGemmBf16KernelSm90:
         pingpong_error = pingpong_config_error(mma_tiler_mn, cluster_shape_mn) if pingpong else None
         if pingpong_error is not None:
             raise ValueError(f"SM90: {pingpong_error}.")
+        self.init_streaming_input_signal(
+            streaming_signal_capacity,
+            use_dynamic_sched=use_dynamic_sched,
+            use_2cta_instrs=False,
+            cluster_shape_mn=cluster_shape_mn,
+            unmet_requirement=None if mma_tile_m == 128 else "CTA tile M 128",
+            device_layout=device_layout,
+            use_pdl=use_pdl,
+            launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+            cluster_barrier_at_exit=True,
+            launches_helper=streaming_signal_capacity is None,
+        )
 
         self.expert_cnt = expert_cnt
         self.acc_dtype = acc_dtype
@@ -279,6 +314,8 @@ class MoEGroupedGemmBf16KernelSm90:
         # act_func fuses a GLU (interleaved 32-column gate/up blocks): D has half the accumulator's N columns.
         self.act_func = act_func
         self.fused_glu = act_func is not None
+        # glu_layout="gate_then_up" (set by the GLU kernel): B and C hold the gate branch in columns [0, N/2), up in [N/2, N).
+        self.gate_then_up = False
 
     # ------------------------------------------------------------------
     # _setup_attributes
@@ -434,7 +471,7 @@ class MoEGroupedGemmBf16KernelSm90:
         return 0
 
     def get_workspace_bytes(self) -> int:
-        return 4
+        return 4 + self.streaming_input_workspace_bytes()
 
     @cute.jit
     def _get_sched_counter_ptr(self, workspace_ptr):
@@ -524,13 +561,25 @@ class MoEGroupedGemmBf16KernelSm90:
         )
 
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, 0))
-        tma_atom_b, tma_tensor_b = cpasync.make_tiled_tma_atom(
-            utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, cute.make_layout(1)),
-            b,
-            b_smem_layout,
-            (self.mma_tiler[1], self.mma_tiler[2]),
-            num_multicast=self.num_mcast_ctas_b,
-        )
+        if cutlass.const_expr(self.gate_then_up):
+            # Two TMA boxes per stage, the tile's gate rows (n0 + [0, N_tile/2)) and up rows (N/2 + the same) into the
+            # stage's first and second halves: the accumulator holds the tile's gate columns, then its up columns.
+            b_half_tile = (self.mma_tiler[0], self.mma_tiler[1] // 2, self.mma_tiler[2])
+            tma_atom_b, tma_tensor_b = cpasync.make_tiled_tma_atom(
+                utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, cute.make_layout(1)),
+                b,
+                cute.slice_(sm90_utils.make_smem_layout_b(self.b_layout, b_half_tile, self.b_dtype, 1), (None, None, 0)),
+                (b_half_tile[1], b_half_tile[2]),
+                num_multicast=self.num_mcast_ctas_b,
+            )
+        else:
+            tma_atom_b, tma_tensor_b = cpasync.make_tiled_tma_atom(
+                utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, cute.make_layout(1)),
+                b,
+                b_smem_layout,
+                (self.mma_tiler[1], self.mma_tiler[2]),
+                num_multicast=self.num_mcast_ctas_b,
+            )
 
         a_copy_size = cute.size_in_bytes(self.a_dtype, a_smem_layout)
         b_copy_size = cute.size_in_bytes(self.b_dtype, b_smem_layout)
@@ -551,22 +600,19 @@ class MoEGroupedGemmBf16KernelSm90:
             self.epi_tile,
         )
         cluster_n = self.cluster_shape_mn[1]
-        tma_tensor_b = _widen_for_cluster(tma_tensor_b, 0, self.mma_tiler[1], cluster_n)
-        tma_tensor_c = _widen_for_cluster(tma_tensor_c, 1, self.mma_tiler[1], cluster_n)
+        if cutlass.const_expr(not self.gate_then_up):
+            # gate_then_up addresses B and C by explicit coordinates (in-mode, no wrap) and reads N/2 from B's extent.
+            tma_tensor_b = _widen_for_cluster(tma_tensor_b, 0, self.mma_tiler[1], cluster_n)
+            tma_tensor_c = _widen_for_cluster(tma_tensor_c, 1, self.mma_tiler[1], cluster_n)
         tma_tensor_d = _widen_for_cluster(tma_tensor_d, 1, self.mma_tiler_d[1], cluster_n)
 
-        # ---- Helper kernel: dynamic scheduler counter reset ----
-        self.helper_kernel(workspace_ptr).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream, min_blocks_per_mp=1)
+        # ---- Helper kernel: dynamic scheduler counter reset (the signal scheduler's caller resets it with signal[]) ----
+        if cutlass.const_expr(not self.use_streaming_signal_sched):
+            self.helper_kernel(workspace_ptr).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream, min_blocks_per_mp=1)
 
         # ---- Grid computation via MoE scheduler ----
         b_n, b_k, b_l = cute.shape(b)
-        sched_params = MoESchedulerParams(
-            scenario="2Dx3D",
-            expert_shape=(self.expert_cnt, b_n, b_k),
-            cta_tile_shape_mnk=self.cta_tile_shape_mnk,
-            cluster_shape_mn=self.cluster_shape_mn,
-            use_dynamic_sched=True,
-        )
+        sched_params = self.make_streaming_input_sched_params((self.expert_cnt, b_n, b_k), self.cta_tile_shape_mnk, self.cluster_shape_mn, True)
         self.sched_params, grid = compute_grid(sched_params, max_active_clusters, False)
         self.buffer_align_bytes = 1024
 
@@ -630,6 +676,7 @@ class MoEGroupedGemmBf16KernelSm90:
             smem=self.shared_storage.size_in_bytes(),
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=self.use_pdl,
         )
         return
 
@@ -667,12 +714,27 @@ class MoEGroupedGemmBf16KernelSm90:
         tRS_rC_out.store(tRS_rC.load().to(self.c_dtype))
         cute.copy(tiled_copy_r2s_c, tRS_rC_out, tRS_sC[(None, None, None, c_buffer)])
         cute.arch.fence_proxy("async.shared", space="cta")
-        epilog_barrier.arrive_and_wait()
+        subset_barrier_sync(epilog_barrier)
         if warp_idx == epi_store_warp:
             cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, gmem_coord)])
             c_pipeline.producer_commit()
             c_pipeline.producer_acquire()
-        epilog_barrier.arrive_and_wait()
+        subset_barrier_sync(epilog_barrier)
+
+    def _c_coord(self, c_subtile_layout, c_blocks, subtile_idx, subtile_shape, branch):
+        """The C epilogue tile of a fused GLU's D subtile ``subtile_idx`` = (m, j) and ``branch`` (0 gate, 1 up).
+
+        interleaved_32: the tile's C subtile 2 s + branch. gate_then_up: from the tile's gate origin, row block m and
+        32-column block j, or N/64 + j for up; a gate block past N/2 (a partial N tile) moves out of bounds, so the TMA
+        store drops it instead of writing over the up branch.
+        """
+        if cutlass.const_expr(not self.gate_then_up):
+            return c_subtile_layout.get_hier_coord(2 * subtile_idx + branch)
+        gate_blocks_in_n, branch_blocks = c_blocks
+        m_sub, j = subtile_idx // subtile_shape[1], subtile_idx % subtile_shape[1]
+        if cutlass.const_expr(branch == 0):
+            return (m_sub, j + branch_blocks * cutlass.Int32(j >= gate_blocks_in_n), 0)
+        return (m_sub, j + branch_blocks, 0)
 
     def _epi_buffer(self, subtile, num_stage, buffer_base):
         """SMEM buffer of an epilogue subtile; pingpong warp groups own disjoint buffer ranges."""
@@ -707,13 +769,14 @@ class MoEGroupedGemmBf16KernelSm90:
         c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
         d_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
         epi_tile: cutlass.Constexpr,
-        sched_params: MoESchedulerParams,
+        sched_params: Union[MoESchedulerParams, MoEInputBlockSignalSchedulerParams],
         rz_arg: cutlass.Int32,
     ):
         # The release-zero argument of tile_dsl.consume: the host passes 0; its only use is this call.
         rz = release_zero(rz_arg)
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
+        self.streaming_input_entry()
 
         if warp_idx == self.tma_warp_id:
             cpasync.prefetch_descriptor(tma_atom_a)
@@ -722,7 +785,7 @@ class MoEGroupedGemmBf16KernelSm90:
             if cutlass.const_expr(self.generate_c):
                 cpasync.prefetch_descriptor(tma_atom_c)
 
-        total_token = padded_offsets[self.expert_cnt - 1]
+        total_token = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         block_in_cluster_coord_vmnk = cluster_layout_vmnk.get_flat_coord(cta_rank_in_cluster)
@@ -758,14 +821,7 @@ class MoEGroupedGemmBf16KernelSm90:
         )
 
         # ---- Scheduler ----
-        scheduler = MoEPersistentTileScheduler.create(
-            sched_params,
-            padded_offsets,
-            cute.arch.block_idx(),
-            cute.arch.grid_dim(),
-            counter_ptr=self._get_sched_counter_ptr(workspace_ptr),
-            sched_storage=sched_storage,
-        )
+        scheduler = self.create_streaming_input_scheduler(sched_params, padded_offsets, self._get_sched_counter_ptr(workspace_ptr), sched_storage, rz)
         scheduler.internal_init()
 
         if cute.size(self.cluster_shape_mn) > 1:
@@ -803,7 +859,8 @@ class MoEGroupedGemmBf16KernelSm90:
         else:
             self.cta_sync_barrier.arrive_and_wait()
 
-        if total_token <= 0:
+        # device_layout: total_token may predate the producer's layout write, so no CTA exits early here.
+        if not self.device_layout and total_token <= 0:
             cute.arch.nvvm.exit()
 
         # The increase opens the MMA branch: ptxas ignores a decrease whose region reaches the MMA code (C7507).
@@ -822,7 +879,7 @@ class MoEGroupedGemmBf16KernelSm90:
                     sInfo[(2, tile_info_producer_state.index)] = work_tile_info.tile_n_idx
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
-                self.sched_sync_barrier.arrive_and_wait()
+                subset_barrier_sync(self.sched_sync_barrier)
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
                 work_tile_info = scheduler.advance_to_next_work()
@@ -834,7 +891,7 @@ class MoEGroupedGemmBf16KernelSm90:
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            self.sched_sync_barrier.arrive_and_wait()
+            subset_barrier_sync(self.sched_sync_barrier)
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -866,7 +923,8 @@ class MoEGroupedGemmBf16KernelSm90:
                 real_a, _ = ext.get_gmem_tensor("a", mA_mkl, padded_offsets, work_tile_info)
                 real_b, _ = ext.get_gmem_tensor("b", mB_nkl, padded_offsets, work_tile_info)
                 gA_mkl = cute.local_tile(real_a, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None))
-                gB_nkl = cute.local_tile(real_b, cute.slice_(self.mma_tiler, (0, None, None)), (None, None, None))
+                if cutlass.const_expr(not self.gate_then_up):
+                    gB_nkl = cute.local_tile(real_b, cute.slice_(self.mma_tiler, (0, None, None)), (None, None, None))
 
                 # SM90 SMEM tensors are rank 3, so tma_partition groups 2 modes, not 3.
                 a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
@@ -878,16 +936,39 @@ class MoEGroupedGemmBf16KernelSm90:
                     cute.group_modes(gA_mkl, 0, 2),
                 )
                 b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape)
-                tBsB, tBgB = cpasync.tma_partition(
-                    tma_atom_b,
-                    block_in_cluster_coord_vmnk[1],
-                    b_cta_layout,
-                    cute.group_modes(sB, 0, 2),
-                    cute.group_modes(gB_nkl, 0, 2),
-                )
+                if cutlass.const_expr(self.gate_then_up):
+                    # Branch p's half tile: rows p * N/2 + tile_n * N_tile/2 of B into rows p * N_tile/2 of the stage.
+                    b_half_tiler = (self.mma_tiler[1] // 2, self.mma_tiler[2])
+                    sB_halves = cute.local_tile(sB, b_half_tiler, (None, None, None))
+                    n_half = cute.size(real_b, mode=[0]) // 2
+                    tBsB_br = []
+                    tBgB_br = []
+                    for branch in cutlass.range_constexpr(2):
+                        real_b_branch = real_b if branch == 0 else cute.domain_offset((n_half, 0, 0), real_b)
+                        tBsB_p, tBgB_p = cpasync.tma_partition(
+                            tma_atom_b,
+                            block_in_cluster_coord_vmnk[1],
+                            b_cta_layout,
+                            cute.group_modes(sB_halves[(None, None, branch, 0, None)], 0, 2),
+                            cute.group_modes(cute.local_tile(real_b_branch, b_half_tiler, (None, None, None)), 0, 2),
+                        )
+                        tBsB_br.append(tBsB_p)
+                        tBgB_br.append(tBgB_p[(None, work_tile_info.tile_n_idx, None, 0)])
+                else:
+                    tBsB, tBgB = cpasync.tma_partition(
+                        tma_atom_b,
+                        block_in_cluster_coord_vmnk[1],
+                        b_cta_layout,
+                        cute.group_modes(sB, 0, 2),
+                        cute.group_modes(gB_nkl, 0, 2),
+                    )
 
                 tAgA_slice = tAgA[(None, work_tile_info.tile_m_idx, None, 0)]
-                tBgB_slice = tBgB[(None, work_tile_info.tile_n_idx, None, 0)]
+                if cutlass.const_expr(not self.gate_then_up):
+                    tBgB_slice = tBgB[(None, work_tile_info.tile_n_idx, None, 0)]
+
+                # The producer wrote A through the generic proxy: order it before this tile's TMA loads.
+                self.streaming_input_tile_fence()
 
                 ab_producer_state.reset_count()
                 peek_ab_empty_status = cutlass.Boolean(1)
@@ -896,13 +977,25 @@ class MoEGroupedGemmBf16KernelSm90:
 
                 for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                     tAgA_k = tAgA_slice[(None, ab_producer_state.count)]
-                    tBgB_k = tBgB_slice[(None, ab_producer_state.count)]
+                    if cutlass.const_expr(not self.gate_then_up):
+                        tBgB_k = tBgB_slice[(None, ab_producer_state.count)]
                     tAsA_pipe = tAsA[(None, ab_producer_state.index)]
-                    tBsB_pipe = tBsB[(None, ab_producer_state.index)]
+                    if cutlass.const_expr(not self.gate_then_up):
+                        tBsB_pipe = tBsB[(None, ab_producer_state.index)]
                     tma_bar = ab_pipeline.producer_get_barrier(ab_producer_state)
                     ab_pipeline.producer_acquire(ab_producer_state, peek_ab_empty_status)
                     cute.copy(tma_atom_a, tAgA_k, tAsA_pipe, tma_bar_ptr=tma_bar, mcast_mask=a_full_mcast_mask)
-                    cute.copy(tma_atom_b, tBgB_k, tBsB_pipe, tma_bar_ptr=tma_bar, mcast_mask=b_full_mcast_mask)
+                    if cutlass.const_expr(self.gate_then_up):
+                        for branch in cutlass.range_constexpr(2):
+                            cute.copy(
+                                tma_atom_b,
+                                tBgB_br[branch][(None, ab_producer_state.count)],
+                                tBsB_br[branch][(None, ab_producer_state.index)],
+                                tma_bar_ptr=tma_bar,
+                                mcast_mask=b_full_mcast_mask,
+                            )
+                    else:
+                        cute.copy(tma_atom_b, tBgB_k, tBsB_pipe, tma_bar_ptr=tma_bar, mcast_mask=b_full_mcast_mask)
                     ab_producer_state.advance()
                     peek_ab_empty_status = cutlass.Boolean(1)
                     if ab_producer_state.count < k_tile_cnt:
@@ -921,7 +1014,7 @@ class MoEGroupedGemmBf16KernelSm90:
 
         # ==== MMA + epilogue warp group(s) ====
         # WGMMA accumulates in these threads' registers, so the mainloop and the epilogue live in the same warps.
-        if warp_idx < self.tma_warp_id and total_token > 0:
+        if warp_idx < self.tma_warp_id and (self.device_layout or total_token > 0):
             cute.arch.setmaxregister_increase(self.mma_register_requirement)
             epi_tidx = tidx
             epilog_barrier = self.epilog_sync_barrier
@@ -990,8 +1083,8 @@ class MoEGroupedGemmBf16KernelSm90:
             if cutlass.const_expr(self.pingpong):
                 if warp_group_idx == 0:
                     # Warp group 0 takes the first turns.
-                    mma_turn.arrive()
-                    epi_turn.arrive()
+                    subset_barrier_arrive(mma_turn)
+                    subset_barrier_arrive(epi_turn)
                 else:
                     # Warp group 1 starts at the second tile; skipping a tile skips its A/B stages.
                     if is_valid_tile:
@@ -1026,7 +1119,7 @@ class MoEGroupedGemmBf16KernelSm90:
                 # The first k-block zero-inits (K >= 1, so every tile has one): no register fill to sink past the WGMMA.
                 tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
                 if cutlass.const_expr(self.pingpong):
-                    mma_turn.arrive_and_wait()
+                    subset_barrier_sync(mma_turn)
                 warpgroup.fence()
 
                 prologue_mma_cnt = cutlass.min(k_pipe_mmas, k_tile_cnt)
@@ -1052,7 +1145,7 @@ class MoEGroupedGemmBf16KernelSm90:
 
                 if cutlass.const_expr(self.pingpong):
                     # All of this tile's WGMMAs are issued: the other warp group's mainloop may start.
-                    mma_turn_next.arrive()
+                    subset_barrier_arrive(mma_turn_next)
                 warpgroup.wait_group(0)
                 for _ in cutlass.range(0, prologue_mma_cnt, 1, unroll=1):
                     ab_pipeline.consumer_release(ab_consumer_release_state)
@@ -1075,9 +1168,20 @@ class MoEGroupedGemmBf16KernelSm90:
                     gD_epi,
                 )
                 if cutlass.const_expr(self.generate_c):
-                    gC_mnl_loop = cute.local_tile(real_c, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
-                    gC_tile = gC_mnl_loop[(None, None, epi_work_tile_info.tile_m_idx, epi_work_tile_info.tile_n_idx, 0)]
-                    gC_epi = cute.zipped_divide(gC_tile, epi_tile)
+                    if cutlass.const_expr(self.gate_then_up):
+                        # C (gate | up) from the tile's gate origin in epilogue tiles, addressed by _c_coord; c_blocks is
+                        # (the tile's gate blocks inside N/2, N/2 in 32-column blocks).
+                        c_branch_blocks = cute.size(real_c, mode=[1]) // (2 * epi_tile[1])
+                        c_first_block = epi_work_tile_info.tile_n_idx * (self.mma_tiler_d[1] // epi_tile[1])
+                        c_origin = (epi_work_tile_info.tile_m_idx * self.mma_tiler[0], c_first_block * epi_tile[1], 0)
+                        gC_epi = cute.zipped_divide(cute.domain_offset(c_origin, real_c), epi_tile)
+                        c_blocks = (c_branch_blocks - c_first_block, c_branch_blocks)
+                        c_subtile_layout = None
+                    else:
+                        c_blocks = None
+                        gC_mnl_loop = cute.local_tile(real_c, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
+                        gC_tile = gC_mnl_loop[(None, None, epi_work_tile_info.tile_m_idx, epi_work_tile_info.tile_n_idx, 0)]
+                        gC_epi = cute.zipped_divide(gC_tile, epi_tile)
                     bSG_sC, bSG_gC = cpasync.tma_partition(
                         tma_atom_c,
                         0,
@@ -1085,15 +1189,16 @@ class MoEGroupedGemmBf16KernelSm90:
                         cute.group_modes(sC, 0, 2),
                         gC_epi,
                     )
-                    c_subtile_shape = gC_epi.shape[1]
-                    c_subtile_layout = cute.make_layout(c_subtile_shape, stride=(c_subtile_shape[1], 1))
+                    if cutlass.const_expr(not self.gate_then_up):
+                        c_subtile_shape = gC_epi.shape[1]
+                        c_subtile_layout = cute.make_layout(c_subtile_shape, stride=(c_subtile_shape[1], 1))
 
                 subtile_cnt = cute.size(gD_epi, mode=[1])
                 subtile_shape = gD_epi.shape[1]
                 subtile_layout = cute.make_layout(subtile_shape, stride=(subtile_shape[1], 1))
 
                 if cutlass.const_expr(self.pingpong):
-                    epi_turn.arrive_and_wait()
+                    subset_barrier_sync(epi_turn)
                 for subtile_idx in cutlass.range_constexpr(subtile_cnt):
                     gmem_coord = subtile_layout.get_hier_coord(subtile_idx)
                     if cutlass.const_expr(self.fused_glu):
@@ -1104,12 +1209,18 @@ class MoEGroupedGemmBf16KernelSm90:
                         # D subtile s reads accumulator subtiles 2s (gate) and 2s+1 (up): same rows, 32 columns apart.
                         acc_gate = 2 * subtile_idx * size_tRS_rD
                         acc_up = acc_gate + size_tRS_rD
+                        if cutlass.const_expr(self.gate_then_up):
+                            # The accumulator holds the tile's gate columns, then its up columns: subtile (m, j) pairs
+                            # accumulator subtiles (m, j) and (m, j + N_tile/64).
+                            acc_gate = (subtile_idx + subtile_idx // subtile_shape[1] * subtile_shape[1]) * size_tRS_rD
+                            acc_up = acc_gate + subtile_shape[1] * size_tRS_rD
                         if cutlass.const_expr(self.generate_c and self.pingpong):
                             # Pingpong's 192-register accumulator: C (gate, then up) is stored first, straight from it, and the
                             # alpha reload past those stores' barriers keeps the activation below them (0 spills).
                             for half in cutlass.range_constexpr(2):
+                                acc_half = acc_up if half == 1 else acc_gate
                                 for i in cutlass.range_constexpr(size_tRS_rD):
-                                    tRS_rC[i] = tRS_rAcc[acc_gate + half * size_tRS_rD + i] * alpha_val
+                                    tRS_rC[i] = tRS_rAcc[acc_half + i] * alpha_val
                                 self.store_c(
                                     tiled_copy_r2s_c,
                                     tma_atom_c,
@@ -1121,7 +1232,7 @@ class MoEGroupedGemmBf16KernelSm90:
                                     bSG_sC,
                                     c_pipeline,
                                     self._epi_buffer(2 * num_prev_subtiles + half, self.num_c_stage, c_buffer_base),
-                                    c_subtile_layout.get_hier_coord(2 * subtile_idx + half),
+                                    self._c_coord(c_subtile_layout, c_blocks, subtile_idx, subtile_shape, half),
                                     epilog_barrier,
                                     epi_store_warp,
                                 )
@@ -1166,7 +1277,7 @@ class MoEGroupedGemmBf16KernelSm90:
                             bSG_sC,
                             c_pipeline,
                             self._epi_buffer(2 * num_prev_subtiles, self.num_c_stage, c_buffer_base),
-                            c_subtile_layout.get_hier_coord(2 * subtile_idx),
+                            self._c_coord(c_subtile_layout, c_blocks, subtile_idx, subtile_shape, 0),
                             epilog_barrier,
                             epi_store_warp,
                         )
@@ -1181,7 +1292,7 @@ class MoEGroupedGemmBf16KernelSm90:
                             bSG_sC,
                             c_pipeline,
                             self._epi_buffer(2 * num_prev_subtiles + 1, self.num_c_stage, c_buffer_base),
-                            c_subtile_layout.get_hier_coord(2 * subtile_idx + 1),
+                            self._c_coord(c_subtile_layout, c_blocks, subtile_idx, subtile_shape, 1),
                             epilog_barrier,
                             epi_store_warp,
                         )
@@ -1207,16 +1318,16 @@ class MoEGroupedGemmBf16KernelSm90:
                     num_prev_subtiles = num_prev_subtiles + 1
                     cute.copy(tiled_copy_r2s, tRS_rD_out, tRS_sD[(None, None, None, d_buffer)])
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    epilog_barrier.arrive_and_wait()
+                    subset_barrier_sync(epilog_barrier)
                     if warp_idx == epi_store_warp:
                         cute.copy(tma_atom_d, bSG_sD[(None, d_buffer)], bSG_gD[(None, gmem_coord)])
                         d_pipeline.producer_commit()
                         d_pipeline.producer_acquire()
-                    epilog_barrier.arrive_and_wait()
+                    subset_barrier_sync(epilog_barrier)
 
                 if cutlass.const_expr(self.pingpong):
                     # Own C/D buffers: no store drain before the other warp group's epilogue.
-                    epi_turn_next.arrive()
+                    subset_barrier_arrive(epi_turn_next)
 
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                 for idx in cutlass.range(4, unroll_full=True):
@@ -1246,9 +1357,11 @@ class MoEGroupedGemmBf16KernelSm90:
                 c_pipeline.producer_tail()
             d_pipeline.producer_tail()
 
-        # Cluster-exit barrier past every warp branch: a non-leader's remote arrive must not hit an exited leader.
-        if cutlass.const_expr(self.cluster_shape_mn[0] * self.cluster_shape_mn[1] > 1):
+        # Cluster-exit barrier past every warp branch: a non-leader's remote arrive must not hit an exited leader.  The
+        # signal scheduler's exit is the same barrier.
+        if cutlass.const_expr(self.cluster_shape_mn[0] * self.cluster_shape_mn[1] > 1 and not self.use_streaming_signal_sched):
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
+        self.streaming_input_exit(scheduler)
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)

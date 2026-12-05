@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""BF16 coverage for the unfused SM100 grouped GEMM wrapper."""
+"""BF16 coverage for the unfused SM100 grouped GEMM wrapper and cudnn.ops.grouped_gemm_forward on SM100."""
 
 from __future__ import annotations
 
@@ -53,6 +53,72 @@ def test_grouped_gemm_bf16_wrapper(discrete, offsets_dtype):
     result = grouped_gemm_wrapper_sm100(**kwargs)
     assert_grouped_gemm_close(result["c_tensor"], expected_c)
     assert_grouped_gemm_close(result["d_tensor"], expected_d)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("discrete,dynamic", [(False, None), (True, True)], ids=["bf16-dense-static", "bf16-discrete-dynamic"])
+def test_grouped_gemm_forward_matches_sm100_wrapper(discrete, dynamic):
+    """On SM100, cudnn.ops.grouped_gemm_forward is grouped_gemm_wrapper_sm100: the same bytes for the same call.
+
+    ``use_dynamic_sched=None`` (the default) selects the static scheduler there.
+    """
+    import cudnn
+    from cudnn import grouped_gemm_wrapper_sm100
+
+    problem = make_grouped_gemm_bf16_problem(discrete=discrete, enable_bias=True)
+    kwargs = dict(
+        a_tensor=problem["a"],
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        bias_tensor=problem["bias"],
+        prob_tensor=problem["prob"],
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        generate_c=True,
+    )
+    if discrete:
+        kwargs.update(b_ptrs=problem["b_ptrs"], n=problem["n"], b_dtype=torch.bfloat16)
+    else:
+        kwargs.update(b_tensor=problem["b"])
+
+    forward = cudnn.ops.grouped_gemm_forward(**kwargs, **({} if dynamic is None else {"use_dynamic_sched": dynamic}))
+    wrapper = grouped_gemm_wrapper_sm100(**kwargs, use_dynamic_sched=bool(dynamic))
+    torch.cuda.synchronize()
+    expected_c, expected_d = grouped_gemm_bf16_reference(problem)
+    assert_grouped_gemm_close(forward["c_tensor"], expected_c)
+    assert_grouped_gemm_close(forward["d_tensor"], expected_d)
+    for name in ("c_tensor", "d_tensor"):
+        assert torch.equal(forward[name].view(torch.int16), wrapper[name].view(torch.int16)), name
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "option, value",
+    [
+        ("streaming_signal_capacity", 4),
+        ("streaming_signal_workspace", "workspace"),
+        ("device_layout", True),
+        ("use_pdl", True),
+        ("launch_pdl_dependents_at_entry", True),
+    ],
+)
+def test_grouped_gemm_forward_rejects_sm90_streaming_options(option, value):
+    """The streaming input keywords of cudnn.ops.grouped_gemm_forward drive the SM90 kernel; on SM100, where the call
+    runs grouped_gemm_wrapper_sm100, each raises ValueError naming it."""
+    import cudnn
+
+    problem = make_grouped_gemm_bf16_problem(discrete=False)
+    if value == "workspace":
+        value = torch.zeros(1024, device="cuda", dtype=torch.uint8)
+    with pytest.raises(ValueError, match=option):
+        cudnn.ops.grouped_gemm_forward(
+            a_tensor=problem["a"],
+            padded_offsets=problem["offsets"],
+            alpha_tensor=problem["alpha"],
+            b_tensor=problem["b"],
+            prob_tensor=problem["prob"],
+            **{option: value},
+        )
 
 
 @pytest.mark.L0
