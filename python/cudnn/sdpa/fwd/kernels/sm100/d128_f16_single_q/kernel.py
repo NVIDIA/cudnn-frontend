@@ -251,7 +251,9 @@ vBufferElems = CFG.TILE_O * CFG.TILE_N
 # byte). NVFP4 adds one scale slot per operand: one E4M3 per 16 values, a key's scales contiguous.
 RAW_KV_ELEMS = max(kBufferElems, vBufferElems)
 RAW_SLOT_BYTES = RAW_KV_ELEMS // 2 if NVFP4_KV else RAW_KV_ELEMS
-SF_SLOT_BYTES = RAW_KV_ELEMS // 16 if NVFP4_KV else 0
+# Per-token FP8 K/V (CFG.KV_TOKEN_SCALE): the scale slots hold the tile's float32 K and V scales, both staged with the V slot.
+TOKEN_SCALED_KV = bool(getattr(CFG, "KV_TOKEN_SCALE", 0))
+SF_SLOT_BYTES = RAW_KV_ELEMS // 16 if NVFP4_KV else (CFG.TILE_N * 4 if TOKEN_SCALED_KV else 0)
 oBufferElems = CFG.TILE_M * CFG.TILE_O
 
 # Q u O alias: O reuses Q's SMEM slab once BMM1 has consumed Q (the slab is
@@ -419,6 +421,11 @@ class KernelTmemLayout:
 
 LAYOUT = KernelTmemLayout()
 
+# Per-token FP8 K/V: the scale ring has the S ring's stages, so the softmax walks it with its S-slot cursor; the converter
+# warpgroup copies one key per thread, and both sides of the ring's barriers count 128 threads.
+if TOKEN_SCALED_KV and not (BI and MIXED_FP8_KV and not QUAD and CFG.CONVERT_WARPS * 32 == CFG.TILE_N == CFG.SOFTMAX_WG_WARPS * 32):
+    raise ValueError("per-token K/V scales: the batch-invariant single-Q body over FP8 K/V, one converter and one softmax warpgroup")
+
 
 # Only the common dense CLC path has a single scheduler publisher.
 # THD/predecode retains local schedulers and broadcast credits.
@@ -576,6 +583,23 @@ def _kernel(
     )
     # 1 while raw K slots carry tiles; the load warp writes 0 and arrives without bytes to stop the converters.
     raw_cmd = cutlass.Array(cutlass.Int32, 1, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(CONVERTED_KV) else None
+    # Per-token K/V scales: stage s (tile i at s = i % S_STAGES) holds its tile's K scales then V scales (float32, key order).
+    # mb_sc[s] is the stage's full barrier (the converter warps arrive once they copied it), mb_sc[S_STAGES + s] its empty
+    # barrier (the softmax threads arrive once the tile's P stores, which read every scale they loaded, completed).
+    sSc = (
+        cutlass.Array(cutlass.Float32, LAYOUT.S_STAGES * 2 * CFG.TILE_N, alignment=16, space=cutlass.AddressSpace.smem)
+        if cutlass.const_expr(TOKEN_SCALED_KV)
+        else None
+    )
+    mb_sc = (
+        MBarrier(
+            cutlass.Array(cutlass.Int64, 2 * LAYOUT.S_STAGES, alignment=16, space=cutlass.AddressSpace.smem),
+            stages=2 * LAYOUT.S_STAGES,
+            init_count=32 * CFG.CONVERT_WARPS,
+        )
+        if cutlass.const_expr(TOKEN_SCALED_KV)
+        else None
+    )
     if cutlass.const_expr(CONVERTED_KV):
         bars = bars._replace(
             mb_k_full=replace(bars.mb_k_full, init_count=32 * CFG.CONVERT_WARPS, producer=Producer.LEADER_RELEASE, scope=Scope.LEADER),
@@ -634,6 +658,9 @@ def _kernel(
                 mb_raw_empty[0].init()
                 mb_raw_empty[1].init()
                 raw_cmd[0] = cutlass.Int32(1)
+            if cutlass.const_expr(TOKEN_SCALED_KV):
+                for s in cutlass.range_constexpr(2 * LAYOUT.S_STAGES):
+                    mb_sc[s].init()
             bars.mb_tmem_dealloc.init()
             bars.mb_empty_mainloop.init()
 
@@ -674,6 +701,8 @@ def _kernel(
         nvvm.setmaxregister(CFG.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
         _softmax_warp_group(
             sAlpha=sAlpha,
+            sSc=sSc,
+            mb_sc=mb_sc,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
             scale_log2=scale_softmax_log2,
@@ -807,6 +836,8 @@ def _kernel(
                     raw_cmd=raw_cmd,
                     bars=bars,
                     sf_v_swizzled=kv_sf_v_swizzled,
+                    sSc=sSc,
+                    mb_sc=mb_sc,
                 )
             else:
                 _scheduler_role(sched, seq_kv_lens_tensor, n_batch)
@@ -880,7 +911,7 @@ def _paged_load_tile(
 
 
 @cute.jit
-def _nvfp4_stage_scales(
+def _stage_key_scales(
     sf,
     sf_tensor,
     mbar,
@@ -893,14 +924,17 @@ def _nvfp4_stage_scales(
     tma_batch,
     seqlen_kv,
     row_bytes: cutlass.Constexpr[int],
+    key_limit=None,
 ):
-    """Copy one tile's E4M3 scale rows (``row_bytes`` per key, keys in tile order) into ``sf`` by ``cp.async``.
+    """Copy one tile's scale rows (``row_bytes`` per key, keys in tile order: an NVFP4 operand's E4M3 block scales, or a
+    per-token FP8 operand's float32 scale) into ``sf`` by ``cp.async``.
 
     Each lane copies TILE_N / 32 consecutive keys, then arrives on ``mbar`` once its copies land: the counting
     ``cp.async.mbarrier.arrive`` raises the pending count before it arrives, so issued ahead of the elected expect-tx
     arrive it holds the phase open. A key past the live pages (paged) or past the sequence extent (dense) copies zero
     bytes and reads zero scales, as TMA zero-fills its values. A lane's keys share one page (the page size is a multiple
-    of their count), whose block-table read is clamped into the live range.
+    of their count), whose block-table read is clamped into the live range. ``key_limit``: keys at or past it copy zero
+    bytes too (the per-token scales of keys past the batch's length never reach the softmax).
     """
     keys_per_lane = cutlass.const_expr(CFG.TILE_N // 32)
     if cutlass.const_expr(PAGED_KV and PAGE_SIZE % keys_per_lane != 0):
@@ -920,11 +954,16 @@ def _nvfp4_stage_scales(
         key = lane * cutlass.Int32(keys_per_lane) + cutlass.Int32(i)
         if cutlass.const_expr(PAGED_KV):
             src = lane_base + cutlass.Int64(i) * st_row
+            live_i = live
+            if cutlass.const_expr(key_limit is not None):
+                live_i = live & ((first + cutlass.Int32(i)) < key_limit)
         else:
             row = dense_row + key
-            live = row < seqlen_kv
+            live_i = row < seqlen_kv
+            if cutlass.const_expr(key_limit is not None):
+                live_i = live_i & (row < key_limit)
             src = base + cutlass.Int64(tma_batch) * st_outer + cutlass.Int64(row) * st_row + head_off
-        n_bytes = cutlass.Int32(arith.select(live.ir_value(), cutlass.Int32(row_bytes).ir_value(), cutlass.Int32(0).ir_value()))
+        n_bytes = cutlass.Int32(arith.select(live_i.ir_value(), cutlass.Int32(row_bytes).ir_value(), cutlass.Int32(0).ir_value()))
         nvvm.inline_ptx(
             f"cp.async.ca.shared.global [$0], [$1], {row_bytes}, $2;", read_only_args=[sf.subview(key * cutlass.Int32(row_bytes)).data_ptr(), src, n_bytes]
         )
@@ -937,6 +976,8 @@ def _converted_issue(
     raw,
     sf,
     sf_tensor,
+    sf2,
+    sf2_tensor,
     copy_bar,
     tma,
     block_table,
@@ -949,9 +990,11 @@ def _converted_issue(
     seqlen_kv,
     granu_elems: cutlass.Constexpr[int],
     row_bytes: cutlass.Constexpr[int],
+    key_limit=None,
 ):
     """Fill one operand's raw slot (``like`` gives the half tile's geometry): an FP8 tile by TMA, or an NVFP4 tile's bytes
-    by TMA at half the geometry, unswizzled, plus its scale rows by ``cp.async`` ahead of the expect-tx arrive."""
+    by TMA at half the geometry, unswizzled. Scale rows (``sf`` from ``sf_tensor``, and ``sf2`` from ``sf2_tensor``) go by
+    ``cp.async`` ahead of the expect-tx arrive: an NVFP4 operand's block scales, or a per-token tile's K and V scales."""
     if cutlass.const_expr(NVFP4_KV):
         src = replace(
             like,
@@ -960,14 +1003,31 @@ def _converted_issue(
             tma_granu_elems=like.tma_granu_elems // 2,
             tma_subtile_stride_elems=like.tma_subtile_stride_elems // 2,
         )
-        _nvfp4_stage_scales(
-            sf, sf_tensor, copy_bar.smem_ptr, block_table, batch_idx, kv_head_idx, n_pages_b, kv_tile, dense_row, tma_batch, seqlen_kv, row_bytes
-        )
-        nvvm.bar_warp_sync(cute.arch.FULL_MASK)
         granu = granu_elems // 2
     else:
         src = replace(like, base=raw)
         granu = granu_elems
+    if cutlass.const_expr(sf is not None):
+        _stage_key_scales(
+            sf, sf_tensor, copy_bar.smem_ptr, block_table, batch_idx, kv_head_idx, n_pages_b, kv_tile, dense_row, tma_batch, seqlen_kv, row_bytes, key_limit
+        )
+        if cutlass.const_expr(sf2 is not None):
+            _stage_key_scales(
+                sf2,
+                sf2_tensor,
+                copy_bar.smem_ptr,
+                block_table,
+                batch_idx,
+                kv_head_idx,
+                n_pages_b,
+                kv_tile,
+                dense_row,
+                tma_batch,
+                seqlen_kv,
+                row_bytes,
+                key_limit,
+            )
+        nvvm.bar_warp_sync(cute.arch.FULL_MASK)
     copy_bar.arrive(n_bytes=src.elems_per_stage, pred=nvvm.elect_sync())
     if cutlass.const_expr(PAGED_KV):
         _paged_load_tile(src, tma, block_table, batch_idx, kv_head_idx, n_pages_b, kv_tile, copy_bar.smem_ptr, granu)
@@ -976,21 +1036,24 @@ def _converted_issue(
 
 
 @cute.jit
-def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bars, sf_v_swizzled: cutlass.Constexpr[bool] = False):
+def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bars, sf_v_swizzled: cutlass.Constexpr[bool] = False, sSc=None, mb_sc=None):
     """Converter warpgroup (FP8 or NVFP4 K/V): widens raw slot K, then raw slot V, into the half ring stage they belong to,
     in the load warp's order; each warp takes every fourth 256-element group of a slab. The design, a converter
     warpgroup fed by a raw staging buffer, follows FlashInfer #9290 (``flashinfer/attention/batch_invariant/blocks/convert.py``).
 
     Per slot: wait raw full, then the stage's empty credit; widen; fence the generic writes for the MMA's async reads;
     release the raw slot and arrive on the stage's full barrier (one arrive per thread). A raw K slot that completes with
-    ``raw_cmd == 0`` carries no tile and ends the role.
+    ``raw_cmd == 0`` carries no tile and ends the role. Per-token K/V: once the raw V slot is full, each thread copies its
+    key's K and V scales from it into the scale ring's next stage (after that stage's empty credit) and arrives on its full
+    barrier, ahead of widening V.
     """
     part = cute.arch.make_warp_uniform(cute.arch.warp_idx() - cutlass.Int32(CFG.CONVERT_WARP_BASE))
     raw_k = sKV_copy
     raw_v = sKV_copy.subview(RAW_SLOT_BYTES)
-    sf_k = sKV_copy.subview(2 * RAW_SLOT_BYTES) if cutlass.const_expr(NVFP4_KV) else None
-    sf_v = sKV_copy.subview(2 * RAW_SLOT_BYTES + SF_SLOT_BYTES) if cutlass.const_expr(NVFP4_KV) else None
+    sf_k = sKV_copy.subview(2 * RAW_SLOT_BYTES) if cutlass.const_expr(NVFP4_KV or TOKEN_SCALED_KV) else None
+    sf_v = sKV_copy.subview(2 * RAW_SLOT_BYTES + SF_SLOT_BYTES) if cutlass.const_expr(NVFP4_KV or TOKEN_SCALED_KV) else None
     kv_state = PipelineState.start(phase=1)
+    sc_state = PipelineState.start(phase=1)
     k_phase = cutlass.Int32(0)
     v_phase = cutlass.Int32(0)
     live = cutlass.Int32(1)
@@ -1011,6 +1074,21 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
 
             mb_kv_copy[1].wait(v_phase)
             v_phase = v_phase ^ cutlass.Int32(1)
+            if cutlass.const_expr(TOKEN_SCALED_KV):
+                mb_sc[cutlass.Int32(LAYOUT.S_STAGES) + sc_state.idx].wait(sc_state.phase)
+                key = cute.arch.thread_idx()[0] - cutlass.Int32(CFG.CONVERT_WARP_BASE * 32)
+                stage = sSc.subview(sc_state.idx * cutlass.Int32(2 * CFG.TILE_N))
+                nvvm.inline_ptx(
+                    "{ .reg .b32 k, v; ld.shared.b32 k, [$0]; ld.shared.b32 v, [$1]; st.shared.b32 [$2], k; st.shared.b32 [$3], v; }",
+                    read_only_args=[
+                        sf_k.subview(key * cutlass.Int32(4)).data_ptr(),
+                        sf_v.subview(key * cutlass.Int32(4)).data_ptr(),
+                        stage.subview(key).data_ptr(),
+                        stage.subview(cutlass.Int32(CFG.TILE_N) + key).data_ptr(),
+                    ],
+                )
+                mb_sc[sc_state.idx].arrive()
+                sc_state = advance(sc_state, LAYOUT.S_STAGES)
             bars.mb_v_empty[kv_state.idx].wait(kv_state.phase)
             dst = sV[kv_state.idx]
             if cutlass.const_expr(NVFP4_KV):
@@ -1066,8 +1144,16 @@ def _tmaldg_warp_group(
     v_raw_phase = cutlass.Int32(1)
     raw_k = sKV_copy
     raw_v = sKV_copy.subview(RAW_SLOT_BYTES) if cutlass.const_expr(CONVERTED_KV) else None
-    sf_k = sKV_copy.subview(2 * RAW_SLOT_BYTES) if cutlass.const_expr(NVFP4_KV) else None
-    sf_v = sKV_copy.subview(2 * RAW_SLOT_BYTES + SF_SLOT_BYTES) if cutlass.const_expr(NVFP4_KV) else None
+    sf_k = sKV_copy.subview(2 * RAW_SLOT_BYTES) if cutlass.const_expr(NVFP4_KV or TOKEN_SCALED_KV) else None
+    sf_v = sKV_copy.subview(2 * RAW_SLOT_BYTES + SF_SLOT_BYTES) if cutlass.const_expr(NVFP4_KV or TOKEN_SCALED_KV) else None
+    # The scale rows each raw slot carries: NVFP4 K / V their block scales; per-token K/V both scales, with the V slot.
+    k_sf = (sf_k, kv_sf_k_tensor, None, None) if cutlass.const_expr(NVFP4_KV) else (None, None, None, None)
+    if cutlass.const_expr(TOKEN_SCALED_KV):
+        v_sf = (sf_k, kv_sf_k_tensor, sf_v, kv_sf_v_tensor)
+    elif cutlass.const_expr(NVFP4_KV):
+        v_sf = (sf_v, kv_sf_v_tensor, None, None)
+    else:
+        v_sf = (None, None, None, None)
     kv_state = PipelineState.start(phase=1)
 
     # Q-reload gate: the next tile's Q load waits for the prior tile's O
@@ -1215,8 +1301,10 @@ def _tmaldg_warp_group(
                     _converted_issue(
                         sK[0],
                         raw_k,
-                        sf_k,
-                        kv_sf_k_tensor,
+                        k_sf[0],
+                        k_sf[1],
+                        k_sf[2],
+                        k_sf[3],
                         mb_kv_copy[0],
                         tma_k,
                         block_table_tensor,
@@ -1235,8 +1323,10 @@ def _tmaldg_warp_group(
                     _converted_issue(
                         sV[0],
                         raw_v,
-                        sf_v,
-                        kv_sf_v_tensor,
+                        v_sf[0],
+                        v_sf[1],
+                        v_sf[2],
+                        v_sf[3],
                         mb_kv_copy[1],
                         tma_v,
                         block_table_v_tensor,
@@ -1248,7 +1338,9 @@ def _tmaldg_warp_group(
                         q_tma_batch,
                         seqlen_kv,
                         TMA_VO_GRANU_ELEMS,
-                        CFG.TILE_O // 16,
+                        4 if cutlass.const_expr(TOKEN_SCALED_KV) else CFG.TILE_O // 16,
+                        # Per-token K/V: keys past the batch's length stage zero scales (their P is +0, never 0 * NaN).
+                        (eff_seqlen_kv if cutlass.const_expr(CFG.MASK_FLAGS != 0) else seqlen_kv) if cutlass.const_expr(TOKEN_SCALED_KV) else None,
                     )
                 else:
                     bars.mb_k_empty[kv_state.idx].wait(kv_state.phase)
@@ -1786,6 +1878,8 @@ def _softmax_kv_body_full(
     warp_w=None,
     sAlpha=None,
     kv_left=None,
+    sSc=None,
+    mb_sc=None,
 ):
     """Per-iter kv body for the (single) softmax warp group.
 
@@ -1819,6 +1913,11 @@ def _softmax_kv_body_full(
         total_sum = cutlass.Vector.from_elements((l_restart, cutlass.Float32(0.0)), cutlass.Float32)
 
     bars.mb_bmm1_done[s_idx].wait(s_phase)
+    if cutlass.const_expr(TOKEN_SCALED_KV):
+        # The tile's K / V scales: scale-ring stage s_idx, the S slot's (both rings walk tile i at stage i % S_STAGES).
+        mb_sc[s_idx].wait(s_phase)
+        sc_k = sSc.subview(s_idx * cutlass.Int32(2 * CFG.TILE_N))
+        sc_v = sc_k.subview(CFG.TILE_N)
 
     tmem_base = tmem_ptr_i32.load()
     s_addr_base = tmem_base + s_idx * cutlass.Int32(LAYOUT.S_SLOT_COLS)
@@ -1836,6 +1935,9 @@ def _softmax_kv_body_full(
             )
             for c in range(N_CHUNKS)
         ]
+        if cutlass.const_expr(TOKEN_SCALED_KV):
+            # Per-token K/V: every score times its key's K scale, ahead of the mask and the maximum.
+            raw_chunks = [bi_arith.scale_keys(raw_chunks[c], sc_k.subview(c * CHUNK), CHUNK) for c in range(N_CHUNKS)]
         # Bottom-right causal: runtime SKV-SQ diagonal offset (folds out when
         # CFG.BOTTOM_RIGHT is 0 — top-left masking is unchanged).
         causal_diag = eff_seqlen_kv - eff_seqlen_q if cutlass.const_expr(CFG.BOTTOM_RIGHT) else None
@@ -1869,6 +1971,9 @@ def _softmax_kv_body_full(
             )
             for c in range(N_CHUNKS)
         ]
+        if cutlass.const_expr(TOKEN_SCALED_KV):
+            # Per-token K/V: every score times its key's K scale, ahead of the mask and the maximum.
+            raw_chunks = [bi_arith.scale_keys(raw_chunks[c], sc_k.subview(c * CHUNK), CHUNK) for c in range(N_CHUNKS)]
         chunks_max = [row_max_reduction(raw_chunks[c]) for c in range(N_CHUNKS)]
         reg_S_vec = vec_concat(raw_chunks)
         current_max_unscaled = chunks_max[0]
@@ -1919,7 +2024,8 @@ def _softmax_kv_body_full(
         hoisted_sum = row_sum_sigma(chunk_P_0)
     else:
         hoisted_sum = row_reduction_pair(chunk_P_0)
-    chunk_P_0_fp16 = chunk_P_0.to(STORAGE_DTYPE)
+    # Per-token K/V: the PV operand is the probability times its key's V scale, rounded once; the row sum keeps the unscaled one.
+    chunk_P_0_fp16 = (bi_arith.scale_keys(chunk_P_0, sc_v, CHUNK) if cutlass.const_expr(TOKEN_SCALED_KV) else chunk_P_0).to(STORAGE_DTYPE)
     nvvm.tcgen05_st(
         "32x32b",
         nvvm.make_tmem_ptr(p_addr_base, cutlass.Float32),
@@ -1934,7 +2040,9 @@ def _softmax_kv_body_full(
         deferred_P_1 = exp2_mixed(chunk_S_1, _E2E_PAIRS[1], CHUNK)
         if cutlass.const_expr(BI and apply_mask and _E2E_ENABLED):
             deferred_P_1 = vec_zero_where_neg_inf(deferred_P_1, chunk_S_1, CHUNK)
-        chunk_P_1_fp16 = deferred_P_1.to(STORAGE_DTYPE)
+        chunk_P_1_fp16 = (bi_arith.scale_keys(deferred_P_1, sc_v.subview(CHUNK), CHUNK) if cutlass.const_expr(TOKEN_SCALED_KV) else deferred_P_1).to(
+            STORAGE_DTYPE
+        )
         nvvm.tcgen05_st(
             "32x32b",
             nvvm.make_tmem_ptr(
@@ -1945,6 +2053,10 @@ def _softmax_kv_body_full(
         )
         nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
         bars.mb_bmm2_ready[s_idx * n_chunks_i + cutlass.Int32(1)].arrive(leader_cta_id=leader_cta_id, cta_group=1)
+
+    if cutlass.const_expr(TOKEN_SCALED_KV):
+        # Every scale this thread loaded fed a P store that has completed: the stage is free for the tile S_STAGES ahead.
+        mb_sc[cutlass.Int32(LAYOUT.S_STAGES) + s_idx].arrive()
 
     if cutlass.const_expr(BI):
         # l in lane 0 of the pair; lane 1 stays +0, so the row end's total_sum[0] + total_sum[1] is l itself.
@@ -1985,6 +2097,8 @@ def _softmax_kv_body(
     warp_w=None,
     sAlpha=None,
     kv_left=None,
+    sSc=None,
+    mb_sc=None,
 ):
     # Experimental narrow scope: every lane of this warp is outside live Q.
     # MMA and correction still consume its zero P rows and alpha=1, and all
@@ -1996,6 +2110,10 @@ def _softmax_kv_body(
         dead_warp = cutlass.Int32(first_q >= eff_seqlen_q)
     if dead_warp != 0:
         bars.mb_bmm1_done[s_idx].wait(s_phase)
+        if cutlass.const_expr(TOKEN_SCALED_KV):
+            # A dead warp reads no scale, but its lanes keep the scale ring's arrival count.
+            mb_sc[s_idx].wait(s_phase)
+            mb_sc[cutlass.Int32(LAYOUT.S_STAGES) + s_idx].arrive()
         tmem_base = tmem_ptr_i32.load()
         p_addr_base = tmem_base + s_idx * cutlass.Int32(LAYOUT.S_SLOT_COLS) + cutlass.Int32(LAYOUT.P_IN_SLOT_OFF)
         alpha_lane = cute.arch.thread_idx()[0] - cutlass.Int32(CFG.SOFTMAX_WG0_BASE * 32)
@@ -2030,6 +2148,8 @@ def _softmax_kv_body(
             warp_w,
             sAlpha,
             kv_left,
+            sSc=sSc,
+            mb_sc=mb_sc,
         )
     return total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase
 
@@ -2054,6 +2174,8 @@ def _softmax_kv_body_quad(
     warp_w,
     sAlpha=None,
     kv_left=None,
+    sSc=None,
+    mb_sc=None,
 ):
     """Per-iter kv body of the quadrant-cooperative softmax (see QUAD): this warp's two 16-column pieces of the S tile (keys 16w.. and 64+16w..), its
     own online softmax over them, and its quarter of P -- zeros in the other three 8-word blocks of each 32-word P chunk, so the PV MMA's partial over
@@ -2185,6 +2307,8 @@ def _softmax_warp_group(
     cta_in_pair,
     qh_per_kh,
     sAlpha=None,
+    sSc=None,
+    mb_sc=None,
 ):
     """The softmax warp group: online softmax per kv iter over the 128 x 128 S tile.
 
@@ -2275,6 +2399,8 @@ def _softmax_warp_group(
                     warp_w,
                     sAlpha,
                     bounds.left,
+                    sSc=sSc,
+                    mb_sc=mb_sc,
                 )
         else:
             for kv_loop in cutlass.range(bounds.left, bounds.unmasked_lo, 1, unroll=1):
@@ -2297,6 +2423,8 @@ def _softmax_warp_group(
                     warp_w,
                     sAlpha,
                     bounds.left,
+                    sSc=sSc,
+                    mb_sc=mb_sc,
                 )
             for kv_loop in cutlass.range(bounds.unmasked_lo, bounds.unmasked_hi, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
@@ -2318,6 +2446,8 @@ def _softmax_warp_group(
                     warp_w,
                     sAlpha,
                     bounds.left,
+                    sSc=sSc,
+                    mb_sc=mb_sc,
                 )
             for kv_loop in cutlass.range(bounds.unmasked_hi, bounds.right, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
@@ -2339,6 +2469,8 @@ def _softmax_warp_group(
                     warp_w,
                     sAlpha,
                     bounds.left,
+                    sSc=sSc,
+                    mb_sc=mb_sc,
                 )
 
         # End-of-kv: publish (total_max, total_sum_final) to TMEM Stats — corr reads it for LSE.
@@ -3440,8 +3572,8 @@ def _host_chain(
         thd_origin_ptrs,
         thd_origin_specs,
         stream,
-        kv_sf_k_tensor=sdpa_kv_scale_tensor(kv_sf_k_ptr, problem_size, kv_sf_k_strides, d_qk, **kv_scale),
-        kv_sf_v_tensor=sdpa_kv_scale_tensor(kv_sf_v_ptr, problem_size, kv_sf_v_strides, d_v, **kv_scale),
+        kv_sf_k_tensor=sdpa_kv_scale_tensor(kv_sf_k_ptr, problem_size, kv_sf_k_strides, d_qk // 16 if NVFP4_KV else 4, **kv_scale),
+        kv_sf_v_tensor=sdpa_kv_scale_tensor(kv_sf_v_ptr, problem_size, kv_sf_v_strides, d_v // 16 if NVFP4_KV else 4, **kv_scale),
         kv_sf_v_swizzled=kv_sf_v_swizzled,
     )
 
@@ -3527,7 +3659,7 @@ def _host(
 
 
 @cute.jit
-def _host_nvfp4_kv(
+def _host_kv_sf(
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -3570,8 +3702,9 @@ def _host_nvfp4_kv(
     thd_origin_specs: cutlass.Constexpr = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
-    """The NVFP4 K/V host entry: K and V bind as byte containers (two E2M1 per byte) and their E4M3 block scales, each
-    pointer with its (outer, row, head) byte strides, follow the ragged-Q slots; ``kv_sf_v_swizzled`` is the V scales'
+    """The K/V scale host entry: an NVFP4 K / V (byte containers, two E2M1 per byte) or a per-token FP8 K / V binds its
+    scales -- E4M3 block scales, or one float32 per key -- each pointer with its (outer, row, head) byte strides, after the
+    ragged-Q slots; ``kv_sf_v_swizzled`` is the V scales'
     layout (a paged cache's 4-token swizzle, or linear)."""
     _host_chain(
         q_ptr,
@@ -3668,17 +3801,17 @@ def compile(  # noqa: A001
     are runtime arguments; head-dim envelopes, Stats presence, pool layout and the
     ragged-Q offset width (``ragged_i64``: int64 offsets; int32 otherwise -- CFG.RAGGED_Q
     only) are specializations. All stride fakes, including page tables, are Int64.
-    ``has_kv_sf`` binds the NVFP4 block-scale slots through :func:`_host_nvfp4_kv` and must
-    agree with the module's NVFP4_KV; ``kv_sf_v_swizzled`` reads V's block scales in a paged
+    ``has_kv_sf`` binds the K/V scale slots through :func:`_host_kv_sf` and must agree with the
+    module's NVFP4_KV / TOKEN_SCALED_KV; ``kv_sf_v_swizzled`` reads V's block scales in a paged
     cache's 4-token swizzle."""
     _cache_key = _template_key(globals(), locals(), "compile")
     if ragged_i64 and not RAGGED_Q:
         raise ValueError("ragged_i64 is a RAGGED_Q specialization")
-    if has_kv_sf != NVFP4_KV:
-        raise ValueError(f"compile(has_kv_sf={has_kv_sf}) disagrees with the module's NVFP4_KV={NVFP4_KV}")
+    if has_kv_sf != (NVFP4_KV or TOKEN_SCALED_KV):
+        raise ValueError(f"compile(has_kv_sf={has_kv_sf}) disagrees with the module's NVFP4_KV={NVFP4_KV} / TOKEN_SCALED_KV={TOKEN_SCALED_KV}")
     if has_kv_sf and (CFG.THD_VARLEN or RAGGED_Q or thd_origin_specs is not None):
         raise ValueError("NVFP4 K/V serves dense or padded queries")
-    if kv_sf_v_swizzled and not (has_kv_sf and PAGED_KV and PAGE_SIZE % 4 == 0):
+    if kv_sf_v_swizzled and not (NVFP4_KV and PAGED_KV and PAGE_SIZE % 4 == 0):
         raise ValueError("kv_sf_v_swizzled is the layout of a paged NVFP4 V's block scales (pages of a multiple of four tokens)")
     if CONVERTED_KV and (d_qk, d_v) not in (((128, 128), (64, 64)) if BI else ((128, 128),)):
         raise ValueError("independent FP8 / NVFP4 KV storage requires exact D128 head dimensions (D64 or D128 in the batch-invariant class)")
@@ -3707,7 +3840,7 @@ def compile(  # noqa: A001
     i64_3 = (cutlass.Int64(0),) * 3  # stride slots: Int64 leaves, see _host
     kv_sf_slots = (P(cutlass.Uint8, 4), P(cutlass.Uint8, 4), i64_3, i64_3) if has_kv_sf else ()
     return _compile_cached(
-        _host_nvfp4_kv if has_kv_sf else _host,
+        _host_kv_sf if has_kv_sf else _host,
         P(STORAGE_DTYPE),
         P(KV_STORAGE_DTYPE),
         P(KV_STORAGE_DTYPE),

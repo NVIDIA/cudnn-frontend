@@ -393,6 +393,11 @@ class TemplateParams:
     batch_invariant: int = 0
     # The batch-invariant D256 prefill's merged-O scratch: one slot per SM (the device's SM count); 0 elsewhere.
     bi_om_slots: int = 0
+    # Per-token FP8 K/V (APPENDED): 1 = the FP8 K / V carry float32 scales per (token, KV head) that the softmax applies
+    # (each score times its key's K scale, each PV operand its probability times the key's V scale), a member of the
+    # batch-invariant class of its own. Served by the batch-invariant single-Q body over FP8 K/V; 0 renders every record
+    # byte-identically.
+    kv_token_scale: int = 0
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -450,6 +455,8 @@ def _validate_params(
         raise ValueError(
             f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half, FP8 or NVFP4 K/V) and lookahead (D256, half K/V) bodies"
         )
+    if k.kv_token_scale and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)):
+        raise ValueError(f"{flavor}: per-token K/V scales are applied by the batch-invariant single-Q body over FP8 K/V")
     if k.causal_exclude_own_block:
         # The one body that reads the field is the MXFP8 d128 prefill (dense, unpadded, unpaged).
         if k.causal_exclude_own_block != 32:

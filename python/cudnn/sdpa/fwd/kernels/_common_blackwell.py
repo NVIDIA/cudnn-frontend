@@ -1714,16 +1714,16 @@ def _bshd(ptr, batch, seq, heads, d, strides, thd):
     return cute.make_tensor(ptr, cute.make_layout((batch, seq, heads, d), stride=(bs, ss, hs, 1)))
 
 
-def sdpa_kv_scale_tensor(sf_ptr, problem_size, sf_strides, d, *, paged, page_size=0, n_pages=0):
-    """An NVFP4 K / V's E4M3 block scales ``[outer, row, KH, d / 16]`` over the caller's (outer, row, head) byte strides, a
-    key's ``d / 16`` scales contiguous; outer x row is the pool's pages x page_size, or batch x S_kv. None folds the scale
-    path out (the module's NVFP4 K/V must agree)."""
+def sdpa_kv_scale_tensor(sf_ptr, problem_size, sf_strides, row_bytes, *, paged, page_size=0, n_pages=0):
+    """A K / V's scale rows ``[outer, row, KH, row_bytes]`` (bytes) over the caller's (outer, row, head) byte strides, a key's
+    row contiguous: an NVFP4 operand's ``d / 16`` E4M3 block scales, or a per-token operand's float32 scale; outer x row is
+    the pool's pages x page_size, or batch x S_kv. None folds the scale path out (the module's scale mode must agree)."""
     if sf_ptr is None:
         return None
     B, _, KH, _, SKV, _ = problem_size
     so, sr, sh = (cutlass.Int64(s) for s in sf_strides)
     outer, rows = (n_pages, page_size) if paged else (B, SKV)
-    return cute.make_tensor(sf_ptr, cute.make_layout((outer, rows, KH, d // 16), stride=(so, sr, sh, 1)))
+    return cute.make_tensor(sf_ptr, cute.make_layout((outer, rows, KH, row_bytes), stride=(so, sr, sh, 1)))
 
 
 def sdpa_operand_tensors(

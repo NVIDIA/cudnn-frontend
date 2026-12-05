@@ -10,7 +10,9 @@ import cutlass.cute as cute
 from cutlass._mlir.dialects import arith
 
 from cudnn.frost.tile_dsl import fp_rn
+from cudnn.frost.tile_dsl.pointwise import vec_mul_vec_pair
 from cudnn.sdpa.fwd.kernels._common_blackwell import row_max_for_exp2
+from cutlass.experimental import primitives as nvvm
 
 LOG2_E = 1.4426950408889634
 LN2 = 0.6931471805599453
@@ -26,6 +28,23 @@ def tile_step(m_old, ms_old, raw_max, scale_log2, threshold):
     ms_new = row_max_for_exp2(m_new)
     alpha = fp_rn.ex2(cute.math.min(fp_rn.add(ms_old, -ms_new), cutlass.Float32(0.0)))
     return m_new, ms_new, alpha
+
+
+@cute.jit
+def scale_keys(vec, scales, n: cutlass.Constexpr[int]):
+    """The per-token-scaled member's per-key step: ``mul.rn(vec[i], scales[i])`` for ``n`` consecutive keys, ``scales`` the
+    keys' float32 scales in shared memory (the same for every row, so ``n / 4`` broadcast ``ld.shared.v4``). It forms the
+    scaled scores ``s * ks`` ahead of the mask and the maximum, and the PV operands ``p * vs`` ahead of their rounding."""
+    vals = []
+    for j in cutlass.range_constexpr(n // 4):
+        vals += list(
+            nvvm.inline_ptx(
+                "ld.shared.v4.f32 {$0, $1, $2, $3}, [$4];",
+                write_only_types=[cutlass.Float32] * 4,
+                read_only_args=[scales.subview(4 * j).data_ptr()],
+            )
+        )
+    return vec_mul_vec_pair(vec, cutlass.Vector.from_elements(tuple(vals), cutlass.Float32), n)
 
 
 @cute.jit

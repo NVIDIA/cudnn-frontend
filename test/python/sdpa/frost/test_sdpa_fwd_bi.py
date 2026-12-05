@@ -35,6 +35,8 @@ DECODE_PLAN_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
 FP8_KV_DIMS = {100: (64, 128), 103: (64, 128)}.get(_SM, ())
 # Head dims whose class takes NVFP4 K/V (E2M1 values times their E4M3 block scales, widened exactly into the half KV ring).
 NVFP4_KV_DIMS = {100: (64, 128), 103: (64, 128)}.get(_SM, ())
+# Head dims whose class takes per-token FP8 K/V (float32 K / V scales per (token, KV head), applied in the softmax).
+TOKEN_KV_DIMS = {100: (64, 128), 103: (64, 128)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
 # D256 folds 2048-key chunks: its requests cross them (and the merged-O scratch's merges).
@@ -131,6 +133,23 @@ def _v_sf_swizzle(scales):
     out = torch.empty_like(scales).view(torch.uint8)
     out[:, :, (t // 4) * 4 + b // (n // 4), (b % (n // 4)) * 4 + t % 4] = scales.view(torch.uint8)
     return out.view(scales.dtype)
+
+
+def _token_problem(dtype, d, lengths=LENGTHS, seed=1234, kv_dtype=torch.float8_e4m3fn):
+    """Per request (Q, K, V) over an FP8 cache, and per request its float32 scales ``(K scales, V scales)``, one per (token,
+    KV head): ``2^u * (1 + f)`` with ``u`` in [-1, 1) and ``f`` in [0, 1)."""
+    reqs = _problem(dtype, d, lengths=lengths, seed=seed, kv_dtype=kv_dtype)
+    gen = torch.Generator(device="cuda").manual_seed(seed + 1)
+    token = []
+    for q, _, _ in reqs:
+        shape = (q.shape[0], H_KV)
+        token.append(
+            tuple(
+                torch.exp2(torch.randint(-1, 1, shape, generator=gen, device="cuda").float()) * (1 + torch.rand(shape, generator=gen, device="cuda"))
+                for _ in range(2)
+            )
+        )
+    return reqs, token
 
 
 def _graph(dtype):
@@ -272,11 +291,12 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp, quant=None, nhd=False, v_sf_swizzled=False):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, quant=None, nhd=False, v_sf_swizzled=False, token=None):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
     segment's length NaN. ``quant`` (from :func:`_nvfp4_problem`) stores the requests' NVFP4 cache instead, its V block
-    scales in the 4-token swizzle with ``v_sf_swizzled``. The pages are HND ([page, head, row, d] in memory), or NHD
-    ([page, row, head, d]) with ``nhd``."""
+    scales in the 4-token swizzle with ``v_sf_swizzled``; ``token`` (from :func:`_token_problem`) adds the requests' per-token
+    K / V scales, NaN at the same spare rows. The pages are HND ([page, head, row, d] in memory), or NHD ([page, row, head, d])
+    with ``nhd``."""
     gen = torch.Generator().manual_seed(77)
     max_pages = max(-(-kv // page) for _, _, kv in segments)
     count = sum(-(-kv // page) for _, _, kv in segments) + 3
@@ -286,6 +306,9 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp, quant=None, nhd=False, v_sf
         pools = [(torch.full((*shape, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda"),) for w, idx in zip(_dims(d), (1, 2))]
     else:
         pools = [_nvfp4_store(shape, w) for w in _dims(d)]
+    if token is not None:
+        # The per-token scales ride each operand's pool as a second store: (pages, heads, page, 1).
+        pools = [(*pool, torch.full((*shape, 1), float("nan"), dtype=torch.float32, device="cuda")) for pool in pools]
     if nhd:
         pools = [tuple(x.transpose(1, 2) for x in pool) for pool in pools]
     table = torch.full((len(segments), 1, max_pages, 1), count - 1, dtype=torch.int32)
@@ -298,6 +321,8 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp, quant=None, nhd=False, v_sf
             lo, hi = p * page, min(kv, (p + 1) * page)
             for pool, idx in zip(pools, (1, 2)):
                 parts = (reqs[r][idx],) if quant is None else quant[r][idx - 1]
+                if token is not None:
+                    parts = (*parts, token[r][idx - 1][..., None])
                 for store, x in zip(pool, parts):
                     store[phys, :, : hi - lo] = x[lo:hi].transpose(0, 1)
     table = table.cuda()
@@ -310,7 +335,10 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp, quant=None, nhd=False, v_sf
             nodes[name] = g.tensor_like(pool[0])
             vp[nodes[name]] = pool[0]
         else:
-            nodes[name], paging["sf_" + name] = _nvfp4_nodes(g, *pool, vp)
+            nodes[name], paging["sf_" + name] = _nvfp4_nodes(g, *pool[:2], vp)
+        if token is not None:
+            paging["sf_" + name] = g.tensor_like(pool[-1])
+            vp[paging["sf_" + name]] = pool[-1]
     tables = []
     for _ in range(2):
         t = g.tensor_like(table)
@@ -319,9 +347,10 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp, quant=None, nhd=False, v_sf
     return nodes, dict(paging, paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=max_pages * page)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, quant=None, nhd=False, v_sf_swizzled=False):
+def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, quant=None, nhd=False, v_sf_swizzled=False, token=None):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V (HND pages, or NHD with ``nhd``).
-    ``quant`` (from :func:`_nvfp4_problem`) stores the requests' NVFP4 cache as K/V instead of their half values."""
+    ``quant`` (from :func:`_nvfp4_problem`) stores the requests' NVFP4 cache as K/V instead of their half values; ``token``
+    (from :func:`_token_problem`) binds the FP8 cache's per-token K / V scales."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
     b = len(segments)
@@ -341,16 +370,24 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, quant=No
                 stores = (torch.full((b, H_KV, s_kv, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda"),)
             else:
                 stores = _nvfp4_store((b, H_KV, s_kv), w)
+            if token is not None:
+                stores = (*stores, torch.full((b, H_KV, s_kv, 1), float("nan"), dtype=torch.float32, device="cuda"))
             for i, (r, _, n) in enumerate(segments):
-                for store, x in zip(stores, (reqs[r][idx],) if quant is None else quant[r][idx - 1]):
+                parts = (reqs[r][idx],) if quant is None else quant[r][idx - 1]
+                if token is not None:
+                    parts = (*parts, token[r][idx - 1][..., None])
+                for store, x in zip(stores, parts):
                     store[i, :, :n] = x[:n].transpose(0, 1)
             if quant is None:
                 kv[name] = g.tensor_like(stores[0])
                 vp[kv[name]] = stores[0]
             else:
-                kv[name], paging["sf_" + name] = _nvfp4_nodes(g, *stores, vp)
+                kv[name], paging["sf_" + name] = _nvfp4_nodes(g, *stores[:2], vp)
+            if token is not None:
+                paging["sf_" + name] = g.tensor_like(stores[-1])
+                vp[paging["sf_" + name]] = stores[-1]
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, quant=quant, nhd=nhd, v_sf_swizzled=v_sf_swizzled)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, quant=quant, nhd=nhd, v_sf_swizzled=v_sf_swizzled, token=token)
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -378,13 +415,17 @@ def _assert_rows_equal(reference, rows, label):
         assert torch.equal(_bits(st), _bits(ref_st)), f"{label}: Stats bits differ at (request, token) {key}"
 
 
-def _reference(reqs, d, sink=None, window=None):
-    """FP64 rows of every (request, token). A left band bound ``window`` shows the row its last ``window`` keys."""
+def _reference(reqs, d, sink=None, window=None, token=None):
+    """FP64 rows of every (request, token). A left band bound ``window`` shows the row its last ``window`` keys. ``token``
+    (from :func:`_token_problem`): every score times its key's K scale, every value row times its key's V scale."""
     out = {}
     for r, (q, k, v) in enumerate(reqs):
         n = q.shape[0]
         g = H_Q // H_KV
         s = torch.einsum("qhd,khd->hqk", q.double(), k.double().repeat_interleave(g, 1)) / math.sqrt(_dims(d)[0])
+        if token is not None:
+            s = s * token[r][0].double().repeat_interleave(g, 1).T[:, None, :]
+            v = v.double() * token[r][1].double()[..., None]
         qi, ki = torch.arange(n, device="cuda")[:, None], torch.arange(n, device="cuda")[None, :]
         masked = ki > qi
         if window is not None:
@@ -411,18 +452,28 @@ def _layout():
 def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
     """``kv_dtype`` "nvfp4": the phases run over the requests' NVFP4 cache and must store the rows of the reference,
     which runs over the cache's exact half values; NVFP4 K/V serves dense or padded queries only."""
+    token = None
     if kv_dtype == "nvfp4":
         reqs, quant = _nvfp4_problem(dtype, d, lengths=_lengths_for(d))
+    elif kv_dtype == "e4m3_token":
+        (reqs, token), quant = _token_problem(dtype, d, lengths=_lengths_for(d)), None
     else:
         reqs, quant = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype), None
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     kw = dict(sink=sink, window=window)
-    reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
-    # Accuracy, against FP64. NVFP4 values reach 6x their block scale, so its bound follows the output's magnitude.
-    exact = _reference(reqs, d, sink, window)
+    if token is not None:
+        # The per-token member serves dense or padded queries: its reference is the dense layout's.
+        kw["token"] = token
+        reference = _dense(reqs, _full(reqs), d, dtype, **kw).launch()
+    else:
+        reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
+    # Accuracy, against FP64. NVFP4 values reach 6x their block scale and the per-token scales grow the values, so the
+    # bound of those members follows the output's magnitude.
+    exact = _reference(reqs, d, sink, window, token=token)
     worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
     worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
-    magnitude = max(1.0, max(o.abs().max().item() for o, _ in exact.values())) if quant is not None else 1.0
+    scaled = quant is not None or token is not None
+    magnitude = max(1.0, max(o.abs().max().item() for o, _ in exact.values())) if scaled else 1.0
     assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) * magnitude and worst_lse < 1e-4, (worst_o, worst_lse, magnitude)
     long_r = 0
     n = reqs[long_r][0].shape[0]
@@ -440,7 +491,7 @@ def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
     }
     if quant is not None:
         phases["decode over NHD paged K/V, swizzled V scales"] = _dense(reqs, decode, d, dtype, page=64, quant=quant, nhd=True, v_sf_swizzled=True, **kw)
-    if THD_Q and quant is None:
+    if THD_Q and quant is None and token is None:
         phases.update(
             {
                 "THD prefill over paged K/V": _thd(reqs, _full(reqs), d, dtype, page=16, **kw),
@@ -479,6 +530,45 @@ def test_phases_agree_nvfp4_kv(d, dtype):
     if d not in NVFP4_KV_DIMS:
         pytest.skip(f"head dim {d} takes no NVFP4 K/V on this arch")
     _check_phases(dtype, d, kv_dtype="nvfp4")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("d", [128, 64])
+def test_phases_agree_token_scaled_kv(d, dtype):
+    """Per-token FP8 K/V (float32 K / V scales per (token, KV head)): every dense-Q phase stores the member's rows."""
+    if d not in TOKEN_KV_DIMS:
+        pytest.skip(f"head dim {d} takes no per-token FP8 K/V on this arch")
+    _check_phases(dtype, d, kv_dtype="e4m3_token")
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("d", [64, 128])
+def test_phases_agree_token_scaled_kv_with_sink_and_window(d):
+    if d not in TOKEN_KV_DIMS:
+        pytest.skip(f"head dim {d} takes no per-token FP8 K/V on this arch")
+    _check_phases(torch.bfloat16, d, sink_value=3.0, window=200, kv_dtype="e4m3_token")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"])
+@pytest.mark.parametrize("d", [128, 64])
+def test_unit_token_scales_are_the_fp8_class(d, kv_dtype):
+    """With every per-token scale 1 both multiplies are exact: the member stores the FP8 class's bytes under every plan."""
+    if d not in TOKEN_KV_DIMS:
+        pytest.skip(f"head dim {d} takes no per-token FP8 K/V on this arch")
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, kv_dtype=kv_dtype)
+    ones = [tuple(torch.ones(q.shape[0], H_KV, device="cuda") for _ in range(2)) for q, _, _ in reqs]
+    reference = _layout()(reqs, _full(reqs), d, dtype).launch()
+    n = reqs[0][0].shape[0]
+    decode = [(0, p, p + 1) for p in (511, 512, 1023, n - 1)] + [(1, 516, 517), (3, 0, 1)]
+    for label, run in (
+        ("paged decode", _dense(reqs, decode, d, dtype, page=64, token=ones)),
+        ("dense prefill", _dense(reqs, _full(reqs), d, dtype, token=ones)),
+    ):
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L1
@@ -538,13 +628,23 @@ def test_thd_independent_origins(d, sink_value, page):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("kv_dtype", [None, torch.float8_e4m3fn, "nvfp4"], ids=["half_kv", "e4m3_kv", "nvfp4_kv"])
+@pytest.mark.parametrize("kv_dtype", [None, torch.float8_e4m3fn, "nvfp4", "e4m3_token"], ids=["half_kv", "e4m3_kv", "nvfp4_kv", "e4m3_token_kv"])
 def test_batch_composition_plans_and_replay(kv_dtype):
-    """NVFP4 K/V runs dense padded queries over paged K/V, against the class's reference rows over the dequantized cache."""
+    """NVFP4 K/V runs dense padded queries over paged K/V, against the class's reference rows over the dequantized cache;
+    per-token FP8 K/V runs dense padded queries over paged K/V against its own first run."""
     dtype, d = torch.bfloat16, 128
-    if kv_dtype is not None and d not in (NVFP4_KV_DIMS if kv_dtype == "nvfp4" else FP8_KV_DIMS):
+    dims = {"nvfp4": NVFP4_KV_DIMS, "e4m3_token": TOKEN_KV_DIMS}.get(kv_dtype, FP8_KV_DIMS)
+    if kv_dtype is not None and d not in dims:
         pytest.skip(f"this arch's class takes no {kv_dtype} K/V")
-    if kv_dtype == "nvfp4":
+    if kv_dtype == "e4m3_token":
+        reqs, token = _token_problem(dtype, d)
+
+        def layout(reqs, segments, d, dtype):
+            return _dense(reqs, segments, d, dtype, page=64, token=token)
+
+        base = layout(reqs, _full(reqs), d, dtype)
+        reference = base.launch()
+    elif kv_dtype == "nvfp4":
         reqs, quant = _nvfp4_problem(dtype, d)
 
         def layout(reqs, segments, d, dtype):
@@ -783,6 +883,41 @@ def test_nvfp4_kv_declines(case):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's admission")
+@pytest.mark.parametrize("case", ["d256", "thd", "wide_scales", "half_kv"])
+def test_token_scaled_kv_declines(case):
+    """Per-token K/V scales are applied at D64 / D128 to an FP8 K / V with dense or padded queries, in K's / V's dims with
+    d -> 1: a D256 graph (whose rows take no FP8 K/V) and a THD graph get no plan from the note, and scales of another extent,
+    or FLOAT scales on a half K / V, are not a valid graph."""
+    d, b, s = (256 if case == "d256" else 128), 2, 256
+    g = _graph(torch.bfloat16)
+    kv_dt = cudnn.data_type.BFLOAT16 if case == "half_kv" else cudnn.data_type.FP8_E4M3
+    q = g.tensor(dim=[b, H_Q, s, d], stride=[s * H_Q * d, d, H_Q * d, 1], data_type=cudnn.data_type.BFLOAT16)
+    k, v = (g.tensor(dim=[b, H_KV, s, d], stride=[s * H_KV * d, d, H_KV * d, 1], data_type=kv_dt) for _ in range(2))
+    n = 2 if case == "wide_scales" else 1
+    sf_k, sf_v = (g.tensor(dim=[b, H_KV, s, n], stride=[s * H_KV * n, n, H_KV * n, 1], data_type=cudnn.data_type.FLOAT) for _ in range(2))
+    lens = {}
+    if case == "thd":
+        for x, rows in ((q, H_Q * d), (k, H_KV * d), (v, H_KV * d)):
+            x.set_ragged_offset(g.tensor(dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64)).set_ragged_offset_multiplier(rows)
+        ql, kl = (g.tensor(dim=[b, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2))
+        lens = dict(use_padding_mask=True, seq_len_q=ql, seq_len_kv=kl)
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5, use_causal_mask=True, sf_k=sf_k, sf_v=sf_v, **lens)
+    o.set_output(True).set_dim([b, H_Q, s, d]).set_stride([s * H_Q * d, d, H_Q * d, 1]).set_data_type(cudnn.data_type.BFLOAT16)
+    st.set_output(True).set_dim([b, H_Q, s, 1]).set_stride([s * H_Q, s, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    if case == "thd":
+        o.set_ragged_offset(g.tensor(dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64)).set_ragged_offset_multiplier(H_Q * d)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    # D256: the lookahead row takes no FP8 K/V at all, ahead of any scale.
+    token = {"wide_scales": "sf_k", "half_kv": "sf_k", "d256": "dtypes must match Q"}.get(case, "per-token")
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=token):
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's split launch")
 @pytest.mark.parametrize("batch", [1000, 1024])
 def test_explicit_chunk_split_respects_the_launch_grid(batch):
@@ -882,21 +1017,27 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
 
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
-@pytest.mark.parametrize("kv", ["e4m3", "nvfp4"])
+@pytest.mark.parametrize("kv", ["e4m3", "nvfp4", "e4m3_token"])
 def test_converted_kv_raw_slots_under_warm_stress(kv):
-    """FP8 / NVFP4 K/V: the converter warps hand each raw slot (NVFP4: and its scale rows, refilled by cp.async) back to
-    the load warp right after widening it (AGENTS.md Rule 11). A paged prefill that refills both slots many times per
-    CTA stores the same O and Stats bytes across warm launches and launches behind a shared-memory poison."""
+    """FP8 / NVFP4 K/V: the converter warps hand each raw slot (NVFP4 and per-token K/V: and its scale rows, refilled by
+    cp.async) back to the load warp right after widening it, and per-token K/V refills the softmax's scale ring (AGENTS.md
+    Rule 11). A paged prefill that refills the slots many times per CTA stores the same O and Stats bytes across warm
+    launches and launches behind a shared-memory poison."""
     import warm_stress
 
     dtype, d = torch.bfloat16, 128
+    token = None
     if kv == "nvfp4":
         if d not in NVFP4_KV_DIMS:
             pytest.skip("the class takes NVFP4 K/V on SM100 / SM103")
         reqs, quant = _nvfp4_problem(dtype, d)
+    elif kv == "e4m3_token":
+        if d not in TOKEN_KV_DIMS:
+            pytest.skip("the class takes per-token FP8 K/V on SM100 / SM103")
+        (reqs, token), quant = _token_problem(dtype, d), None
     else:
         reqs, quant = _problem(dtype, d, kv_dtype=torch.float8_e4m3fn), None
-    run = _dense(reqs, _full(reqs), d, dtype, page=64, quant=quant)
+    run = _dense(reqs, _full(reqs), d, dtype, page=64, quant=quant, token=token)
     run.g.select_plan(0)
     run.g.build_plans()
     run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")

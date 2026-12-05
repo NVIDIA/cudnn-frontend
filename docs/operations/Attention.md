@@ -499,7 +499,7 @@ $S_{kv}$ -- neither form stages anything in shared memory; the same tiles take t
 to the sequence lengths listed in the support matrix, and the heuristics then pick the narrowest cluster width whose block
 holds the sequence); binding it on any other configuration makes the graph unsupported rather than silently unmasked.
 
-#### NVFP4 K/V (`sf_k`, `sf_v`, python engines only)
+#### NVFP4 and per-token-scaled FP8 K/V (`sf_k`, `sf_v`, python engines only)
 
 K and V may be declared `FP4_E2M1` under FP16 or BF16 Q and O. Each then takes its E4M3 block scales as the input `sf_k` /
 `sf_v`: K's / V's dims with $d \to d/16$, one scale per 16 consecutive head-dim elements, so element $(\ldots, j)$ of K is
@@ -520,9 +520,17 @@ o, stats = g.sdpa(q=q, k=k, v=v, sf_k=sf_k, sf_v=sf_v, ...)
 ```
 
 An E2M1 value times its E4M3 scale is exact in FP16 and BF16, so the graph computes what it computes over the dequantized
-cache, bit for bit. The cuDNN backend has no field for the scales: the SM100 / SM103 batch-invariant class
-(`BATCH_INVARIANT` note) serves NVFP4 K/V at D64 and D128 for dense or padded queries over dense or paged K/V, and every
-other configuration declines the graph.
+cache, bit for bit.
+
+An `FP8_E4M3` or `FP8_E5M2` K and V may instead take FLOAT scales per (token, KV head) in the same inputs: K's / V's dims
+with $d \to 1$. The score of key $k$ is $s_k \cdot \text{sf\_k}[k]$, applied before the mask and the row maximum, and
+its probability enters $P V$ as $\text{cvt}(p_k \cdot \text{sf\_v}[k])$, while the softmax denominator adds the
+unscaled $p_k$. Every key inside a sequence needs finite scales; keys past a sequence's length are never read. With every
+scale 1 the graph computes the FP8 K/V graph's bits.
+
+The cuDNN backend has no field for these scales: the SM100 / SM103 batch-invariant class (`BATCH_INVARIANT` note) serves
+both forms at D64 and D128 for dense or padded queries over dense or paged K/V, and every other configuration declines the
+graph.
 
 #### Score side outputs (`score_max`, `score_sum_exp`)
 

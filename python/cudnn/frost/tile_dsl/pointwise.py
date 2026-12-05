@@ -586,6 +586,21 @@ def vec_scale_pair(vec, scalar, N):
     return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
 
 
+def vec_mul_vec_pair(vec, scales, N):
+    """``mul.rn.f32x2(vec, scales)`` per element pair: ``vec[i] * scales[i]`` rounded once, as explicit FMUL2s."""
+    assert N % 2 == 0, f"vec_mul_vec_pair: N={N} must be even"
+    paired_ty = _ir.VectorType.get([N // 2, 2], T_.f32())
+    flat_ty = _ir.VectorType.get([N], T_.f32())
+    paired_in = vector.shape_cast(paired_ty, vec.ir_value())
+    paired_scales = vector.shape_cast(paired_ty, scales.ir_value())
+    result = paired_in
+    for i in range(N // 2):
+        pair = vector.extract(paired_in, dynamic_position=[], static_position=[i])
+        scale = vector.extract(paired_scales, dynamic_position=[], static_position=[i])
+        result = vector.insert(_packed_f32x2(nvvm_ops.mul_packed_f32x2, pair, scale), result, dynamic_position=[], static_position=[i])
+    return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
+
+
 def vec_fma_pair(vec, a, c, N):
     """``fma.rn.f32x2(vec, a, c)`` per element pair: ``vec * a + c`` rounded once, with scalar ``a`` and ``c``.
 

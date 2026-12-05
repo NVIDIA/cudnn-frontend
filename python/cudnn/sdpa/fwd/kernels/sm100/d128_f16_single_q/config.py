@@ -132,6 +132,8 @@ class CfgD128Decode:
     # FP8 / NVFP4 K/V: a converter warpgroup (warps 12..15) widens the raw slots into the half KV ring.
     CONVERT_WARPS: int = 0
     CONVERT_WARP_BASE: int = 0
+    # Per-token FP8 K/V (TemplateParams.kv_token_scale): the softmax applies the keys' float32 K / V scales.
+    KV_TOKEN_SCALE: int = 0
 
 
 @dataclass(frozen=True)
@@ -233,6 +235,8 @@ class CfgD64Decode:
     # FP8 / NVFP4 K/V: a converter warpgroup (warps 12..15) widens the raw slots into the half KV ring.
     CONVERT_WARPS: int = 0
     CONVERT_WARP_BASE: int = 0
+    # Per-token FP8 K/V (TemplateParams.kv_token_scale): the softmax applies the keys' float32 K / V scales.
+    KV_TOKEN_SCALE: int = 0
 
 
 def _bi_fields(params: TemplateParams, d: int) -> dict:
@@ -246,7 +250,13 @@ def _bi_fields(params: TemplateParams, d: int) -> dict:
         raise ValueError("single-Q batch-invariant: D64 / D128 over half, FP8 or NVFP4 K/V; THD queries run fused")
     # Half K/V: 240 (softmax) + 224 + 40 (service) = 504, the launch's 168 registers x 3 warpgroups. FP8 / NVFP4 K/V adds
     # the converter warpgroup at 40 (four warpgroups at 128): 240 + 192 + 40 + 40 = 512.
-    return dict(BI=1, BI_CHUNK_TILES=CHUNK_TILES, BI_E2E=int(e2e_for(d)), CORRECTION_REGS=192 if params.dtype_kv in CONVERTED_KV else 224)
+    return dict(
+        BI=1,
+        BI_CHUNK_TILES=CHUNK_TILES,
+        BI_E2E=int(e2e_for(d)),
+        CORRECTION_REGS=192 if params.dtype_kv in CONVERTED_KV else 224,
+        KV_TOKEN_SCALE=int(params.kv_token_scale),
+    )
 
 
 def _convert_fields(params: TemplateParams) -> dict:
@@ -283,7 +293,9 @@ def _d128_smem_bytes(cfg) -> int:
     raw_elems = max(cfg.TILE_N * cfg.TILE_K, cfg.TILE_O * cfg.TILE_N) // cfg.CTA_MMA if cfg.DTYPE_KV in CONVERTED_KV and cfg.DTYPE_QKV > 1 else 0
     # One raw slot each for K and V: a byte per FP8 element, or two E2M1 per byte plus an E4M3 scale per 16 for NVFP4.
     raw_kv = raw_elems // 2 + raw_elems // 16 if cfg.DTYPE_KV == DTYPE_KV_NVFP4 else raw_elems
-    return qo + k + v + p + 2 * raw_kv
+    # Per-token scales: one float32 K and V scale per key, staged raw with the V slot and in a two-stage ring for the softmax.
+    token_scales = 3 * 2 * cfg.TILE_N * 4 if cfg.KV_TOKEN_SCALE else 0
+    return qo + k + v + p + 2 * raw_kv + token_scales
 
 
 def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:

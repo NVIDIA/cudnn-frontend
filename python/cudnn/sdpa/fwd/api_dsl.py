@@ -2757,6 +2757,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         self._mixed_fp8_kv = not self._fp8 and self.k_desc.dtype in _SM100_FP8_DTYPES
         # NVFP4 K/V: FP4_E2M1 values with their E4M3 block scales, widened exactly into the half KV ring.
         self._nvfp4_kv = not self._fp8 and _torch_fp4() is not None and self.k_desc.dtype == _torch_fp4()
+        # Per-token FP8 K/V: FP8 K/V with float32 scales per (token, KV head), applied to the scores and the PV operands.
+        self._token_scaled_kv = self._mixed_fp8_kv and self.kv_sf_k_desc is not None
         kv_dtype = self.k_desc.dtype if (self._mixed_fp8_kv or self._nvfp4_kv) else self.dtype
         self._not_implemented_error_if(
             self.amax_o_desc is not None and (not self._fp8 or self._pertensor),
@@ -2772,8 +2774,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self.k_desc, kv_dtype, name=self.k_desc.name, extra_error_msg=f"{self.k_desc.name} must match Q dtype or use supported FP8 / NVFP4 KV storage"
         )
         self._value_error_if(
-            self._nvfp4_kv != (self.kv_sf_k_desc is not None) or (self.kv_sf_k_desc is None) != (self.kv_sf_v_desc is None),
-            "an NVFP4 (float4_e2m1fn_x2) K / V takes its E4M3 block scales sample_kv_sf_k / sample_kv_sf_v, and they an NVFP4 K / V",
+            (self._nvfp4_kv and self.kv_sf_k_desc is None)
+            or (self.kv_sf_k_desc is not None and not (self._nvfp4_kv or self._mixed_fp8_kv))
+            or (self.kv_sf_k_desc is None) != (self.kv_sf_v_desc is None),
+            "sample_kv_sf_k / sample_kv_sf_v come together: the E4M3 block scales an NVFP4 (float4_e2m1fn_x2) K / V requires, "
+            "or the float32 per-token scales of an FP8 K / V",
         )
         if self.pv_bf16:
             self._not_implemented_error_if(not self._fp8 or self._pertensor, "pv_bf16 requires block-scale MXFP8 Q/K")
@@ -2899,6 +2904,15 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                     int(port.shape[-1]) % 16 != 0 or tuple(sf.shape) != want,
                     f"{sf.name} shape {tuple(sf.shape)} must be {port.name}'s with d -> d / 16 = {want}",
                 )
+        if self._token_scaled_kv:
+            self._not_implemented_error_if(
+                not self.batch_invariant or self._device_cc not in ((10, 0), (10, 3)) or (int(d_qk), int(d_v)) not in ((64, 64), (128, 128)) or self.thd,
+                "per-token FP8 K/V scales are applied by the SM100 / SM103 batch-invariant single-Q body at D64 / D128, with dense or padded queries",
+            )
+            for sf, port in ((self.kv_sf_k_desc, self.k_desc), (self.kv_sf_v_desc, self.v_desc)):
+                want = tuple(port.shape[:-1]) + (1,)
+                self._value_error_if(sf.dtype != torch.float32, f"{sf.name} must hold float32 per-token scales; got {sf.dtype}")
+                self._value_error_if(tuple(sf.shape) != want, f"{sf.name} shape {tuple(sf.shape)} must be {port.name}'s with d -> 1 = {want}")
         # The Rubin route's width cap is validated ONCE, here, before the early returns of _decode_q_tile_for: a cap on another arch line
         # is a typed decline whatever the graph (the table it caps is the cc 10.7 lowering's), while on cc 10.7 a graph that never consults
         # the decode route (prefill-shaped, THD, quantized) simply does not read it.
@@ -4461,6 +4475,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         params = Sm100TemplateParams(
             dtype_qkv=_SM100_DTYPE_QKV_CODE[self.dtype],
             dtype_kv=DTYPE_KV_NVFP4 if self._nvfp4_kv else _SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
+            kv_token_scale=int(getattr(self, "_token_scaled_kv", False)),
             # A quantized-O split compiles the kernel to write HALF partials;
             # the combine performs the single cast to the real O dtype.
             dtype_o=(_SM100_DTYPE_QKV_CODE[torch.float16] if self._quantized_split() else self._dtype_o_code),

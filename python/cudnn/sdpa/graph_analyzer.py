@@ -357,6 +357,10 @@ class SdpaGraphFacts:
     kv_sf_v_t: Any = None
     kv_sf_k_stride: tuple = ()
     kv_sf_v_stride: tuple = ()
+    # The FLOAT per-(token, KV head) scales of an FP8 K / V (the same ``sf_k`` / ``sf_v`` inputs; K and V declared FP8_E4M3 or
+    # FP8_E5M2): K's / V's dims with d -> 1.  The score of key ``k`` is ``s_k * sf_k[k]`` and its PV operand ``p_k * sf_v[k]``.
+    # Judged by the rows that apply them (``Capabilities.token_scaled_kv_d_shapes``).
+    kv_token_scaled: bool = False
     # sdpa(sf_v_swizzled=True): the V block scales are in a paged cache's 4-token swizzle (see _pygraph._CAPTURED_OPS).
     kv_sf_v_swizzled: bool = False
     # Backward-only refs.
@@ -742,16 +746,24 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     # one per 16 d elements, in K's / V's dims with d -> d / 16; malformed for everyone otherwise.
     plain_fwd = not (is_backward or rec.get("_is_mxfp8") or rec.get("_is_fp8"))
     kv_sf = (rec.get("sf_k"), rec.get("sf_v")) if plain_fwd else (None, None)
+    # An FP8 K / V may instead carry FLOAT scales per (token, KV head) in the same inputs: K's / V's dims with d -> 1.
     kv_fp4 = cudnn.data_type.FP4_E2M1 in (k.get_data_type(), v.get_data_type())
+    kv_fp8 = k.get_data_type() in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
     if plain_fwd and (kv_fp4 or kv_sf != (None, None)):
-        if None in kv_sf or not kv_fp4 or k.get_data_type() != v.get_data_type():
-            return _invalid("an FP4_E2M1 K and V take their E4M3 block scales sf_k and sf_v, and sf_k / sf_v an FP4_E2M1 K and V")
+        if None in kv_sf or not (kv_fp4 or kv_fp8) or k.get_data_type() != v.get_data_type():
+            return _invalid(
+                "sf_k and sf_v come together: the E4M3 block scales of an FP4_E2M1 K and V (which require them), or the FLOAT "
+                "per-token scales of an FP8 K and V of one dtype"
+            )
         for name, sf, port in (("sf_k", kv_sf[0], "k"), ("sf_v", kv_sf[1], "v")):
-            want = dims[port][:3] + (dims[port][3] // 16,)
-            if dims[port][3] % 16 != 0 or tuple(sf.get_dim()) != want or len(sf.get_stride()) != 4:
-                return _invalid(f"{name} dims {tuple(sf.get_dim())} must be {port.upper()}'s dims with d -> d / 16 = {want}")
-            if sf.get_data_type() != cudnn.data_type.FP8_E4M3:
-                return _invalid(f"{name} must be FP8_E4M3 block scales; got {sf.get_data_type()}")
+            if kv_fp4:
+                want, what, dt = dims[port][:3] + (dims[port][3] // 16,), "d -> d / 16", cudnn.data_type.FP8_E4M3
+            else:
+                want, what, dt = dims[port][:3] + (1,), "d -> 1", cudnn.data_type.FLOAT
+            if (kv_fp4 and dims[port][3] % 16 != 0) or tuple(sf.get_dim()) != want or len(sf.get_stride()) != 4:
+                return _invalid(f"{name} dims {tuple(sf.get_dim())} must be {port.upper()}'s dims with {what} = {want}")
+            if sf.get_data_type() != dt:
+                return _invalid(f"{name} must be {dt} scales for a {k.get_data_type()} {port.upper()}; got {sf.get_data_type()}")
 
     # Epilogue gate (the sdpa -> sigmoid(G) -> mul tail).  G is described, never
     # judged: its shape / dtype / layout become facts the gate-claiming rows
@@ -1072,7 +1084,8 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         kv_mask_dim=kv_mask_dim,
         kv_mask_stride=kv_mask_stride,
         kv_mask_dtype=kv_mask_dtype,
-        kv_block_scaled=kv_sf[0] is not None,
+        kv_block_scaled=kv_sf[0] is not None and kv_fp4,
+        kv_token_scaled=kv_sf[0] is not None and not kv_fp4,
         kv_sf_k_t=kv_sf[0],
         kv_sf_v_t=kv_sf[1],
         kv_sf_k_stride=tuple(int(x) for x in kv_sf[0].get_stride()) if kv_sf[0] is not None else (),

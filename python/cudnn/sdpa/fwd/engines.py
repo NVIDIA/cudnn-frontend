@@ -788,6 +788,10 @@ class Capabilities:
     # Head dims at which the row widens an NVFP4 K / V (FP4_E2M1 values times their E4M3 block scales, the python-only
     # sf_k / sf_v inputs) into its half KV ring under half Q / O. APPENDED after batch_invariant (append-only contract above).
     nvfp4_kv_d_shapes: frozenset[tuple[int, int]] = frozenset()
+    # Head dims at which the row applies an FP8 K / V's FLOAT per-(token, KV head) scales (the python-only sf_k / sf_v with
+    # d -> 1): each score times its key's K scale, each PV operand its probability times the key's V scale. A class member of
+    # its own (the scales enter the softmax). APPENDED after nvfp4_kv_d_shapes (append-only contract above).
+    token_scaled_kv_d_shapes: frozenset[tuple[int, int]] = frozenset()
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -837,6 +841,11 @@ def _nvfp4_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
         and facts.uniform_qo_dtype
         and (facts.d_qk, facts.d_v) in capabilities.nvfp4_kv_d_shapes
     )
+
+
+def _token_scaled_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
+    """The row applies this graph's per-token FP8 K / V scales: mixed FP8 K/V the row widens, with FLOAT scales per key."""
+    return facts.kv_token_scaled and _mixed_fp8_kv(capabilities, facts) and (facts.d_qk, facts.d_v) in capabilities.token_scaled_kv_d_shapes
 
 
 def _band_covers_kv_tail(facts: "ga.SdpaGraphFacts") -> bool:
@@ -2885,6 +2894,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "K/V dtypes must match Q" if (facts.is_mxfp8 or facts.is_fp8) else "K/V/O dtypes must match Q"
     if _nvfp4_kv(capabilities, facts) and facts.thd:
         return "NVFP4 K/V serves dense or padded queries: the THD launch binds no block scales"
+    if facts.kv_token_scaled and not _token_scaled_kv(capabilities, facts):
+        return "per-token FP8 K/V scales (sf_k / sf_v with d -> 1) are applied by the batch-invariant single-Q rows at D64 / D128 under half Q / O"
+    if facts.kv_token_scaled and facts.thd:
+        return "per-token FP8 K/V scales serve dense or padded queries: the THD launch binds no scales"
     if _mixed_fp8_kv(capabilities, facts):
         if capabilities.sm_lo == 120 and (not facts.has_paged_kv or facts.thd):
             return "SM120 mixed FP8 KV requires paged storage with dense Q"
@@ -3570,6 +3583,8 @@ def _sm100_d192_half_specs():
         mixed_fp8_kv_d_shapes=bi_shapes,
         # So is NVFP4 K/V: e2m1 times its E4M3 block scale is exact in FP16 and BF16.
         nvfp4_kv_d_shapes=bi_shapes,
+        # The per-token-scaled FP8 member: its scales enter the scores and the PV operands.
+        token_scaled_kv_d_shapes=bi_shapes,
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
         pack_gqa_d_shapes=bi_shapes,
@@ -5590,7 +5605,7 @@ def lower_dsl_prefill(
                 "sample_kv_sf_k": ga.tensor_desc_from_ir(facts.kv_sf_k_t, name="sf_k"),
                 "sample_kv_sf_v": ga.tensor_desc_from_ir(facts.kv_sf_v_t, name="sf_v"),
             }
-            if ("sample_kv_sf_k" in _ctor_params and facts.kv_block_scaled)
+            if ("sample_kv_sf_k" in _ctor_params and (facts.kv_block_scaled or facts.kv_token_scaled))
             else {}
         ),
         **({"kv_sf_v_swizzled": True} if facts.kv_sf_v_swizzled else {}),
@@ -5964,7 +5979,7 @@ def lower_dsl_prefill(
     lay_kv_mask = _layout(binding.kv_mask) if kv_mask_src is not None else None
     kv_sf_srcs = (
         tuple((name, t, _layout(t)) for name, t in (("kv_sf_k_tensor", binding.kv_sf_k), ("kv_sf_v_tensor", binding.kv_sf_v)))
-        if (facts.kv_block_scaled and "kv_sf_k_tensor" in _extra_exec_keys)
+        if ((facts.kv_block_scaled or facts.kv_token_scaled) and "kv_sf_k_tensor" in _extra_exec_keys)
         else ()
     )
     gate_src = facts.epilogue_gate_t if (getattr(facts, "has_epilogue_gate", False) and "gate" in _extra_exec_keys) else None

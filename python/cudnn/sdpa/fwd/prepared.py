@@ -277,7 +277,7 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
     if getattr(api, "bias_desc", None) is not None and hasattr(km, "_host_bias"):
         host = km._host_bias
     if getattr(api, "kv_sf_k_desc", None) is not None:
-        host = km._host_nvfp4_kv
+        host = km._host_kv_sf
     if getattr(api, "packed_thd_split", False):
         host = km._host_thd_split
     raw = positional_entry(compiled)
@@ -813,10 +813,11 @@ class DenseLaunchSpec:
         "bias_expect",
         "has_kv_mask",
         "kv_mask_expect",
-        # NVFP4 K/V: the K / V buffers are byte containers (two E2M1 per byte, ``kv_pack`` 2) and their E4M3 block scales bind
-        # through the python frame (no native slot).
+        # K / V scales (no native slot; they bind through the python frame): NVFP4 K/V's E4M3 block scales, its K / V buffers
+        # byte containers (two E2M1 per byte, ``kv_pack`` 2), or an FP8 K / V's float32 per-token scales (``kv_sf_token``).
         "has_kv_sf",
         "kv_pack",
+        "kv_sf_token",
         "seq_kv_present",
         "seq_q_present",
         "gate_expect",
@@ -944,10 +945,12 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
         s.expect["o"] = str(api._partial_torch_dtype()).split(".")[-1]
     if s.quant is not None and s.quant.block_output is not None and s.quant.block_output.pack == 2:
         s.expect["o"] = "uint8"
-    # NVFP4 K/V: the buffers are the byte containers of the logical geometry (two E2M1 per byte).
+    # NVFP4 K/V: the buffers are the byte containers of the logical geometry (two E2M1 per byte); an FP8 K / V with per-token
+    # scales keeps its FP8 buffers.
     s.has_kv_sf = getattr(api, "kv_sf_k_desc", None) is not None
-    s.kv_pack = 2 if s.has_kv_sf else 1
-    if s.has_kv_sf:
+    s.kv_sf_token = bool(getattr(api, "_token_scaled_kv", False))
+    s.kv_pack = 2 if (s.has_kv_sf and not s.kv_sf_token) else 1
+    if s.kv_pack == 2:
         s.expect["k"] = s.expect["v"] = "uint8"
     s.elem_bytes = {n: _buffers.DTYPE_ITEMSIZE[t] for n, t in s.expect.items()}
     s.has_lse = (api.lse_desc is not None) or s.split > 1
@@ -1394,7 +1397,7 @@ def _bias_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b
 def _kv_byte_containers(spec, k: Optional[BufferFacts], v: Optional[BufferFacts]):
     """NVFP4 K / V buffers as the byte containers the kernel binds (two E2M1 per byte): an FP4-typed buffer (packed
     shape, one byte per element) reads as uint8; every other launch returns them as given."""
-    if not getattr(spec, "has_kv_sf", False):
+    if getattr(spec, "kv_pack", 1) != 2:
         return k, v
     out = []
     for name, f in (("k", k), ("v", v)):
@@ -1407,28 +1410,29 @@ def _kv_byte_containers(spec, k: Optional[BufferFacts], v: Optional[BufferFacts]
 
 
 def _kv_sf_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], name: str, port: Optional[BufferFacts], d: int):
-    """An NVFP4 K / V's E4M3 block scales: ``(ptr, (outer, row, head) byte strides)`` in the operand's own order -- the pool
-    (pages, KH, page, d / 16) or the dense (B, KH, S, d / 16) -- with one contiguous scale row of ``d / 16`` bytes per key,
-    each row aligned to its own size (the kernel copies a row per key)."""
+    """A K / V's scales: ``(ptr, (outer, row, head) byte strides)`` in the operand's own order -- the pool (pages, KH, page, n)
+    or the dense (B, KH, S, n) -- with one contiguous scale row per key, aligned to its own size (the kernel copies a row per
+    key): an NVFP4 K / V's ``n = d / 16`` E4M3 block scales, or an FP8 K / V's float32 per-token scale (``n = 1``)."""
+    token = getattr(spec, "kv_sf_token", False)
+    what, dtype, n, width = ("per-token scales", "float32", 1, 4) if token else ("NVFP4 block scales", "float8_e4m3fn", d // 16, 1)
     f = facts.get(name)
     if f is None:
-        raise ValueError(f"cudnn.sdpa: the NVFP4 block scales {name[3:]} are required by this compiled specialization")
-    if f.dtype != "float8_e4m3fn":
-        raise ValueError(f"cudnn.sdpa: {name[3:]} must be float8_e4m3fn block scales; got {f.dtype}")
+        raise ValueError(f"cudnn.sdpa: the {what} {name[3:]} are required by this compiled specialization")
+    if f.dtype != dtype:
+        raise ValueError(f"cudnn.sdpa: {name[3:]} must be {dtype} {what}; got {f.dtype}")
     _on_plan_device(spec, name[3:], f)
     shape, st = tuple(int(x) for x in f.shape), tuple(int(x) for x in f.strides)
-    row = d // 16
-    if len(shape) != 4 or shape[3] != row or st[3] != 1 or port is None or tuple(int(x) for x in port.shape[:3]) != shape[:3]:
-        raise ValueError(
-            f"cudnn.sdpa: {name[3:]} must be its operand's (outer, heads, rows) x {row} contiguous scales; got shape {f.shape} strides {f.strides}"
-        )
-    if f.ptr % row or any(x % row for x in st[:3]):
+    row = n * width
+    if len(shape) != 4 or shape[3] != n or (n > 1 and st[3] != 1) or port is None or tuple(int(x) for x in port.shape[:3]) != shape[:3]:
+        raise ValueError(f"cudnn.sdpa: {name[3:]} must be its operand's (outer, heads, rows) x {n} contiguous scales; got shape {f.shape} strides {f.strides}")
+    byte_st = tuple(x * width for x in st[:3])
+    if f.ptr % row or any(x % row for x in byte_st):
         raise ValueError(f"cudnn.sdpa: {name[3:]} scale rows must be {row}-byte aligned (address and strides)")
-    need = sum((n - 1) * x for n, x in zip(shape, st)) + 1
+    need = sum((k - 1) * x for k, x in zip(shape, st)) + 1
     if f.span >= 0 and f.span < need:
-        raise ValueError(f"cudnn.sdpa: {name[3:]} spans {f.span} bytes; its geometry needs {need}")
-    # the kernel's (outer, row, head) order of every K / V operand
-    return f.ptr, (st[0], st[2], st[1])
+        raise ValueError(f"cudnn.sdpa: {name[3:]} spans {f.span} elements; its geometry needs {need}")
+    # the kernel's (outer, row, head) order of every K / V operand, in bytes
+    return f.ptr, (byte_st[0], byte_st[2], byte_st[1])
 
 
 def _kv_mask_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b: int, s_kv: int):

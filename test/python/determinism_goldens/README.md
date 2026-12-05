@@ -147,6 +147,15 @@ NVFP4 leg of `test_batch_composition_plans_and_replay`, `test_converted_kv_raw_s
 9.28.1, CuTe DSL 4.8.1): **78 passed, 7 skipped**, and on a cc 10.3 part (72 SMs, same stack): **78 passed, 7 skipped**.
 Warm stress saw 0 wrong of 6000 launches on both parts and its control failed 200 of 200.
 
+Per-token-scaled FP8 K/V (E4M3 / E5M2 K/V with float32 scales per token and KV head, D64 and D128, engine 20572 only,
+dense or padded queries; a member of its own) is covered by `test_phases_agree_token_scaled_kv` (every dense-Q phase over
+dense, HND and NHD paged K/V, against an FP64 reference with the scales), its L1 sink + window form,
+`test_unit_token_scales_are_the_fp8_class` (unit scales store the FP8 rows under every plan), the per-token leg of
+`test_batch_composition_plans_and_replay`, `test_converted_kv_raw_slots_under_warm_stress[e4m3_token]` and
+`test_token_scaled_kv_declines`. On 2026-12-05 the full BI suite passed on the cc 10.0 part (148 SMs, same stack as above):
+**94 passed, 7 skipped**, and on the cc 10.3 part (72 SMs): **94 passed, 7 skipped**. Warm stress of the scale ring saw 0
+wrong of 6000 launches on both parts.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```

@@ -18,6 +18,12 @@ scaled units:
   then ``O * rcp(l) + 0`` and ``Stats = m + lg2(l)`` (natural: times ln 2); a sink is one more merge after the last chunk.
 
 Placements that keep the bits: the scheduler order, PackGQA and KV_CHUNK_SPLIT (one chunk per CTA, then the fixup).
+
+FP8 and NVFP4 K/V widen exactly into the half KV ring, so their rows are the class's over the widened values. The
+per-token-scaled FP8 member (float32 scales ``ks`` / ``vs`` per (token, KV head)) is a member of its own: the tile step runs
+over ``s' = mul(s, ks)`` (the score times its key's K scale, ahead of the mask and the maximum), the PV operand of a key is
+``cvt(mul(p, vs))`` while ``l`` adds the unscaled ``p``, and everything else is the class's; with every scale 1 its rows are
+the FP8 rows. Keys past a sequence's length read zero scales.
 """
 
 from dataclasses import dataclass, replace
