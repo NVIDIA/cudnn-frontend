@@ -164,6 +164,7 @@ class KdaBpropSummaryBars(NamedTuple):
 
     mb_dstate_acc_ready: MBarrier
     mb_dstate_input_ready: MBarrier
+    mb_dstate_acc_scaled: MBarrier
 
     mb_dstate0_acc_stored: MBarrier
     mb_tmem_done: MBarrier
@@ -182,40 +183,51 @@ def make_bars(cfg) -> KdaBpropSummaryBars:
     CG0 = len(cfg.compute_group_0_warp_ids) * WARP
     CG1 = len(cfg.compute_group_1_warp_ids) * WARP
     MMA = 1
+    SP = cfg.spin_waits
+    TW = not SP
 
     return KdaBpropSummaryBars(
-        mb_raw_ready=MBarrier(alloc(cfg.smem_raw_stages), try_wait=True, stages=cfg.smem_raw_stages, init_count=1, producer=Producer.TMA_LOAD),
-        mb_raw_done=MBarrier(alloc(cfg.smem_raw_stages), try_wait=True, stages=cfg.smem_raw_stages, init_count=CG0, producer=Producer.THREAD),
-        mb_do_ready=MBarrier(alloc(cfg.smem_raw_stages), try_wait=True, stages=cfg.smem_raw_stages, init_count=1, producer=Producer.TMA_LOAD),
-        mb_do_done=MBarrier(alloc(cfg.smem_raw_stages), try_wait=True, stages=cfg.smem_raw_stages, init_count=CG1, producer=Producer.THREAD),
-        mb_beta_ready=MBarrier(alloc(cfg.smem_beta_stages), try_wait=True, stages=cfg.smem_beta_stages, init_count=WARP, producer=Producer.THREAD),
-        mb_beta_done=MBarrier(alloc(cfg.smem_beta_stages), try_wait=True, stages=cfg.smem_beta_stages, init_count=WARP + CG1, producer=Producer.THREAD),
-        mb_du_acc_ready=MBarrier(alloc(1), try_wait=True, stages=1, init_count=MMA, producer=Producer.MMA_COMMIT),
-        mb_dy_acc_ready=MBarrier(alloc(1), try_wait=True, stages=1, init_count=MMA, producer=Producer.MMA_COMMIT),
-        mb_du_input_ready=MBarrier(alloc(1), try_wait=True, stages=1, init_count=CG1, producer=Producer.THREAD),
-        mb_neg_beta_dy_input_ready=MBarrier(alloc(1), try_wait=True, stages=1, init_count=CG1, producer=Producer.THREAD),
-        mb_k_decay_inv_ready=MBarrier(alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=CG0, producer=Producer.THREAD),
-        mb_q_decay_ready=MBarrier(alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=CG0, producer=Producer.THREAD),
-        mb_decay_done=MBarrier(alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=MMA, producer=Producer.MMA_COMMIT),
-        mb_decay_scale_ready=MBarrier(alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=CG0, producer=Producer.THREAD),
-        mb_decay_scale_done=MBarrier(alloc(cfg.smem_decay_stages), try_wait=True, stages=cfg.smem_decay_stages, init_count=CG1, producer=Producer.THREAD),
+        mb_raw_ready=MBarrier(alloc(cfg.smem_raw_stages), try_wait=TW, spin=SP, stages=cfg.smem_raw_stages, init_count=1, producer=Producer.TMA_LOAD),
+        mb_raw_done=MBarrier(alloc(cfg.smem_raw_stages), try_wait=TW, spin=SP, stages=cfg.smem_raw_stages, init_count=CG0, producer=Producer.THREAD),
+        mb_do_ready=MBarrier(alloc(cfg.smem_raw_stages), try_wait=TW, spin=SP, stages=cfg.smem_raw_stages, init_count=1, producer=Producer.TMA_LOAD),
+        mb_do_done=MBarrier(alloc(cfg.smem_raw_stages), try_wait=TW, spin=SP, stages=cfg.smem_raw_stages, init_count=MMA, producer=Producer.MMA_COMMIT),
+        mb_beta_ready=MBarrier(alloc(cfg.smem_beta_stages), try_wait=TW, spin=SP, stages=cfg.smem_beta_stages, init_count=WARP, producer=Producer.THREAD),
+        mb_beta_done=MBarrier(alloc(cfg.smem_beta_stages), try_wait=TW, spin=SP, stages=cfg.smem_beta_stages, init_count=WARP + CG1, producer=Producer.THREAD),
+        mb_du_acc_ready=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=MMA, producer=Producer.MMA_COMMIT),
+        mb_dy_acc_ready=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=MMA, producer=Producer.MMA_COMMIT),
+        mb_du_input_ready=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=CG1, producer=Producer.THREAD),
+        mb_neg_beta_dy_input_ready=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=CG1, producer=Producer.THREAD),
+        mb_k_decay_inv_ready=MBarrier(
+            alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=CG0, producer=Producer.THREAD
+        ),
+        mb_q_decay_ready=MBarrier(alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=CG0, producer=Producer.THREAD),
+        mb_decay_done=MBarrier(alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=MMA, producer=Producer.MMA_COMMIT),
+        mb_decay_scale_ready=MBarrier(
+            alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=CG0, producer=Producer.THREAD
+        ),
+        mb_decay_scale_done=MBarrier(
+            alloc(cfg.smem_decay_stages), try_wait=TW, spin=SP, stages=cfg.smem_decay_stages, init_count=CG1, producer=Producer.THREAD
+        ),
         mb_t_inv_ready=MBarrier(
-            alloc(cfg.smem_intermediate_stages), try_wait=True, stages=cfg.smem_intermediate_stages, init_count=WARP, producer=Producer.THREAD
+            alloc(cfg.smem_intermediate_stages), try_wait=TW, spin=SP, stages=cfg.smem_intermediate_stages, init_count=WARP, producer=Producer.THREAD
         ),
         mb_t_inv_done=MBarrier(
-            alloc(cfg.smem_intermediate_stages), try_wait=True, stages=cfg.smem_intermediate_stages, init_count=MMA, producer=Producer.MMA_COMMIT
+            alloc(cfg.smem_intermediate_stages), try_wait=TW, spin=SP, stages=cfg.smem_intermediate_stages, init_count=MMA, producer=Producer.MMA_COMMIT
         ),
-        mb_a_ready=MBarrier(alloc(cfg.smem_intermediate_stages), try_wait=True, stages=cfg.smem_intermediate_stages, init_count=WARP, producer=Producer.THREAD),
+        mb_a_ready=MBarrier(
+            alloc(cfg.smem_intermediate_stages), try_wait=TW, spin=SP, stages=cfg.smem_intermediate_stages, init_count=WARP, producer=Producer.THREAD
+        ),
         mb_a_done=MBarrier(
-            alloc(cfg.smem_intermediate_stages), try_wait=True, stages=cfg.smem_intermediate_stages, init_count=MMA, producer=Producer.MMA_COMMIT
+            alloc(cfg.smem_intermediate_stages), try_wait=TW, spin=SP, stages=cfg.smem_intermediate_stages, init_count=MMA, producer=Producer.MMA_COMMIT
         ),
-        mb_dstate_acc_ready=MBarrier(alloc(1), try_wait=True, stages=1, init_count=MMA, producer=Producer.MMA_COMMIT),
-        mb_dstate_input_ready=MBarrier(alloc(1), try_wait=True, stages=1, init_count=CG1, producer=Producer.THREAD),
-        mb_dstate0_acc_stored=MBarrier(alloc(1), try_wait=True, stages=1, init_count=CG1, producer=Producer.THREAD),
-        mb_tmem_done=MBarrier(alloc(1), try_wait=True, stages=1, init_count=CG1, producer=Producer.THREAD),
+        mb_dstate_acc_ready=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=MMA, producer=Producer.MMA_COMMIT),
+        mb_dstate_input_ready=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=CG1, producer=Producer.THREAD),
+        mb_dstate_acc_scaled=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=CG1, producer=Producer.THREAD),
+        mb_dstate0_acc_stored=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=CG1, producer=Producer.THREAD),
+        mb_tmem_done=MBarrier(alloc(1), try_wait=TW, spin=SP, stages=1, init_count=CG1, producer=Producer.THREAD),
         mb_scheduler_ready=MBarrier(alloc(cfg.scheduler_stages), try_wait=True, stages=cfg.scheduler_stages, init_count=1, producer=Producer.THREAD),
         mb_scheduler_done=MBarrier(
-            alloc(cfg.scheduler_stages), try_wait=True, stages=cfg.scheduler_stages, init_count=11 * cfg.threads_per_warp, producer=Producer.THREAD
+            alloc(cfg.scheduler_stages), try_wait=True, stages=cfg.scheduler_stages, init_count=15 * cfg.threads_per_warp, producer=Producer.THREAD
         ),
     )
 
@@ -723,6 +735,8 @@ def tcgen05_mma_warp(
                 nvvm.make_tmem_ptr((tmem_base + cfg.tmem_dstate_acc_offset), cutlass.Float32),
                 accumulate=has_dstate,
             )
+            if elect_one:
+                bars.mb_do_done[raw_stage_idx].arrive(cta_group=1)
 
             # ---- dY = dU(T) @ T^-1 ---------------------------------------------------
             bars.mb_t_inv_ready[intermediate_stage].wait(intermediate_phase)
@@ -916,6 +930,7 @@ def gate_scale(cfg, raw_gate: cutlass.Float32) -> cutlass.Float32:
 @cute.jit
 def compute0_warp_group(
     cfg,
+    cg0_group: cutlass.Constexpr[int],
     total_tiles,
     bidx,
     num_ctas,
@@ -954,7 +969,9 @@ def compute0_warp_group(
         nvvm.SetMaxRegisterAction.INCREASE if cfg.num_regs_compute_group_0 >= 65536 // cfg.threads_per_cta else nvvm.SetMaxRegisterAction.DECREASE,
     )
     elect_one = nvvm.elect_sync()
-    cg0_warp = warp_idx - cfg.compute_group_0_warp_ids[0]
+    cg0_warp = warp_idx - (cfg.compute_group_0_warp_ids[0] if cutlass.const_expr(cg0_group == 0) else cfg.compute_group_0b_warp_ids[0])
+    cg0_sync_id = cfg.cg0_sync_barrier_id if cutlass.const_expr(cg0_group == 0) else cfg.cg0_sync_barrier_id_b
+    steep_norm_base = sSteepNorm_ptr + cg0_group * cfg.b_t
     dk_halves = cutlass.const_expr(cfg.d_k // 64)
     channel_rows = cutlass.const_expr(cfg.d_k // len(cfg.compute_group_0_warp_ids))
     channel_active = cutlass.Boolean(True)
@@ -978,7 +995,8 @@ def compute0_warp_group(
         if cutlass.const_expr(mDt_bias is not None):
             if num_compute_chunks > 0:
                 cg0_dt_bias_value = mDt_bias[head_idx, channel_dim].to(cutlass.Float32)
-        for rev_idx in cutlass.range(num_compute_chunks, unroll=1):
+        first_rev = (cutlass.Int32(cg0_group) - chunk_serial_base) & cutlass.Int32(1)
+        for rev_idx in cutlass.range(first_rev, num_compute_chunks, 2, unroll=1):
             chunk_idx = compute_end - cutlass.Int32(1) - rev_idx
             chunk_serial = chunk_serial_base + rev_idx
             chunk_start = chunk_idx * cfg.b_t
@@ -1062,7 +1080,7 @@ def compute0_warp_group(
 
             # sGate_ptr and sGate_exchange_ptr alias.  Finish every lane's
             # input loads before any lane writes the in-place swizzled prefix.
-            nvvm.barrier_cta_sync(cfg.cg0_sync_barrier_id, thread_count=cfg.cg0_threads)
+            nvvm.barrier_cta_sync(cg0_sync_id, thread_count=cfg.cg0_threads)
             steep_scan_ptr = sSteepScan_ptr + raw_stage * len(cfg.compute_group_0_warp_ids)
             steep_last_ptr = sSteepLast_ptr + raw_stage * cfg.d_k
             if cutlass.const_expr(cfg.steep_mode != STEEP_EXACT):
@@ -1141,7 +1159,7 @@ def compute0_warp_group(
                     (sSteepTile_ptr + decay_stage * len(cfg.compute_group_0_warp_ids) + cg0_warp).store(steep_word)
             bars.mb_decay_scale_ready[decay_stage].arrive()
 
-            nvvm.barrier_cta_sync(cfg.cg0_sync_barrier_id, thread_count=cfg.cg0_threads)
+            nvvm.barrier_cta_sync(cg0_sync_id, thread_count=cfg.cg0_threads)
             steep_any = steep_tile_mask(cfg, steep_scan_ptr)
             steep_bits = cutlass.Int32(0)
             if steep_any != 0:
@@ -1195,7 +1213,7 @@ def compute0_warp_group(
                 k_inv_norm = cute.math.rsqrt(k_sum_sq + cutlass.Float32(L2_NORM_EPS), fastmath=True)
                 if steep_any != 0:
                     if lane_in_row_group == 0:
-                        (sSteepNorm_ptr + decay_row).store(k_inv_norm)
+                        (steep_norm_base + decay_row).store(k_inv_norm)
             q_stage_norm = q_inv_norm * scale
 
             # ---- decay operands: exp2(+-g) applied per key channel -------------------
@@ -1300,10 +1318,10 @@ def compute0_warp_group(
             # ---- steep key channels (common/steep_decay.py): compute exact KK / A corrections;
             # a steep tile publishes its K operands here instead of above ----
             if steep_any != 0:
-                nvvm.barrier_cta_sync(cfg.cg0_sync_barrier_id, thread_count=cfg.cg0_threads)
+                nvvm.barrier_cta_sync(cg0_sync_id, thread_count=cfg.cg0_threads)
                 steep_norm_ptr = None
                 if cutlass.const_expr(cfg.l2norm):
-                    steep_norm_ptr = sSteepNorm_ptr
+                    steep_norm_ptr = steep_norm_base
                 steep_row_corrections(
                     cfg,
                     steep_bits,
@@ -1325,7 +1343,7 @@ def compute0_warp_group(
                 nvvm.fence_proxy("async.shared", space="cta")
                 bars.mb_k_decay_inv_ready[decay_stage].arrive()
                 # the next chunk rewrites the single-copy k inverse norms: no warp leaves before all have read them
-                nvvm.barrier_cta_sync(cfg.cg0_sync_barrier_id, thread_count=cfg.cg0_threads)
+                nvvm.barrier_cta_sync(cg0_sync_id, thread_count=cfg.cg0_threads)
             nvvm.fence_proxy("async.shared", space="cta")
             bars.mb_q_decay_ready[decay_stage].arrive()
             if steep_any != 0:
@@ -1503,6 +1521,14 @@ def compute1_warp_group(
             nvvm.tcgen05_wait("store")
             bars.mb_du_input_ready.arrive()
 
+            # ---- Pre-load Beta scalars while MMA runs dY = dU @ T^-1 -----------------
+            bars.mb_beta_ready[chunk_serial % cfg.smem_beta_stages].wait((chunk_serial // cfg.smem_beta_stages) % 2)
+            neg_beta_c0 = -(sBeta_ptr + (lane_idx % 4) * 2).load().to(cutlass.Float32)
+            neg_beta_c1 = -(sBeta_ptr + (lane_idx % 4) * 2 + 1).load().to(cutlass.Float32)
+            neg_beta_c8 = -(sBeta_ptr + (lane_idx % 4) * 2 + 8).load().to(cutlass.Float32)
+            neg_beta_c9 = -(sBeta_ptr + (lane_idx % 4) * 2 + 9).load().to(cutlass.Float32)
+            bars.mb_beta_done[chunk_serial % cfg.smem_beta_stages].arrive()
+
             # ---- dY read -------------------------------------------------------------
             bars.mb_dy_acc_ready.wait(dy_acc_index.phase)
             dy_acc_index = advance(dy_acc_index, 1)
@@ -1511,37 +1537,17 @@ def compute1_warp_group(
             if cutlass.const_expr(cfg.d_v == 128):
                 dy_vec_hi = nvvm.tcgen05_ld("16x256b", nvvm.make_tmem_ptr(row_hi_addr + dy_col_id, cutlass.Float32), num=2)
 
-            # ---- Beta scalars --------------------------------------------------------
-            bars.mb_beta_ready[chunk_serial % cfg.smem_beta_stages].wait((chunk_serial // cfg.smem_beta_stages) % 2)
-            beta_c0 = (sBeta_ptr + (lane_idx % 4) * 2).load().to(cutlass.Float32)
-            beta_c1 = (sBeta_ptr + (lane_idx % 4) * 2 + 1).load().to(cutlass.Float32)
-            beta_c8 = (sBeta_ptr + (lane_idx % 4) * 2 + 8).load().to(cutlass.Float32)
-            beta_c9 = (sBeta_ptr + (lane_idx % 4) * 2 + 9).load().to(cutlass.Float32)
-            bars.mb_beta_done[chunk_serial % cfg.smem_beta_stages].arrive()
-            beta_dy_regs_lo = cutlass.Array(cutlass.Float32, 8, alignment=16)
-            beta_dy_regs_hi = cutlass.Array(cutlass.Float32, 8, alignment=16)
-            for e2 in cutlass.range_constexpr(4):
-                e = 2 * e2
-                b_lo = beta_c8 if cutlass.const_expr(e >= 4) else beta_c0
-                b_hi = beta_c9 if cutlass.const_expr(e >= 4) else beta_c1
-                beta_dy_regs_lo[e], beta_dy_regs_lo[e + 1] = fmul2(dy_vec_lo[e], dy_vec_lo[e + 1], b_lo, b_hi)
-                if cutlass.const_expr(cfg.d_v == 128):
-                    beta_dy_regs_hi[e], beta_dy_regs_hi[e + 1] = fmul2(dy_vec_hi[e], dy_vec_hi[e + 1], b_lo, b_hi)
-
-            # ---- -Beta.dY -> TMEM ----------------------------------------------------
-            neg_beta_dy_regs_lo = cutlass.Array(cutlass.Float32, 8, alignment=16)
-            neg_beta_dy_regs_hi = cutlass.Array(cutlass.Float32, 8, alignment=16)
-            for e in cutlass.range_constexpr(8):
-                neg_beta_dy_regs_lo[e] = -beta_dy_regs_lo[e]
-                if cutlass.const_expr(cfg.d_v == 128):
-                    neg_beta_dy_regs_hi[e] = -beta_dy_regs_hi[e]
             neg_beta_dy_pack_lo = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.rmem)
             neg_beta_dy_pack_hi = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.rmem)
-            for reg_idx in cutlass.range_constexpr(4):
-                frag_pair = reg_idx * 2
-                neg_beta_dy_pack_lo[reg_idx] = fp32_to_fp16(neg_beta_dy_regs_lo[frag_pair], neg_beta_dy_regs_lo[frag_pair + 1], dtype=cfg.io_dtype)
+            for e2 in cutlass.range_constexpr(4):
+                e = 2 * e2
+                b_lo = neg_beta_c8 if cutlass.const_expr(e >= 4) else neg_beta_c0
+                b_hi = neg_beta_c9 if cutlass.const_expr(e >= 4) else neg_beta_c1
+                lo0, lo1 = fmul2(dy_vec_lo[e], dy_vec_lo[e + 1], b_lo, b_hi)
+                neg_beta_dy_pack_lo[e2] = fp32_to_fp16(lo0, lo1, dtype=cfg.io_dtype)
                 if cutlass.const_expr(cfg.d_v == 128):
-                    neg_beta_dy_pack_hi[reg_idx] = fp32_to_fp16(neg_beta_dy_regs_hi[frag_pair], neg_beta_dy_regs_hi[frag_pair + 1], dtype=cfg.io_dtype)
+                    hi0, hi1 = fmul2(dy_vec_hi[e], dy_vec_hi[e + 1], b_lo, b_hi)
+                    neg_beta_dy_pack_hi[e2] = fp32_to_fp16(hi0, hi1, dtype=cfg.io_dtype)
             nvvm.tcgen05_st("16x128b", nvvm.make_tmem_ptr(row_lo_addr + (tmem_col + cfg.tmem_neg_beta_dy_input_offset), cutlass.Int8), neg_beta_dy_pack_lo[0:4])
             if cutlass.const_expr(cfg.d_v == 128):
                 nvvm.tcgen05_st(
@@ -1550,19 +1556,22 @@ def compute1_warp_group(
             nvvm.tcgen05_wait("store")
             bars.mb_neg_beta_dy_input_ready.arrive()
 
+            # ---- Pre-wait decay_scale for next chunk while MMA runs dstate K-term ----
+            has_next_chunk = rev_idx + cutlass.Int32(1) < num_compute_chunks
+            next_stage = (chunk_serial + cutlass.Int32(1)) % cfg.smem_decay_stages
+            if has_next_chunk:
+                bars.mb_decay_scale_ready[next_stage].wait(((chunk_serial + cutlass.Int32(1)) // cfg.smem_decay_stages) % 2)
+
             # ---- dstate capture for the next chunk -----------------------------------
             bars.mb_dstate_acc_ready.wait(dstate_ready_index.phase)
             dstate_ready_index = advance(dstate_ready_index, 1)
-            bars.mb_do_done[raw_index.idx].arrive()
-            if rev_idx + cutlass.Int32(1) < num_compute_chunks:
-                next_serial = chunk_serial + cutlass.Int32(1)
-                next_stage = next_serial % cfg.smem_decay_stages
-                bars.mb_decay_scale_ready[next_stage].wait((next_serial // cfg.smem_decay_stages) % 2)
+            if has_next_chunk:
                 next_scale_ptr = sDecay_scale_raw.data_ptr() + next_stage * cfg.d_k
                 next_steep_ptr = sSteepTile_ptr + next_stage * len(cfg.compute_group_0_warp_ids)
                 next_steep_any = steep_tile_mask(cfg, next_steep_ptr)
                 row_lo_addr = tmem_row << 16
-                for i in cutlass.range(cfg.d_k // 32, unroll=1):
+                # Zero-spill unrolled dstate capture (32 floats live at a time, 0 loop overhead)
+                for i in cutlass.range_constexpr(cfg.d_k // 32):
                     dstate_vec = nvvm.tcgen05_ld(
                         "32x32b", nvvm.make_tmem_ptr(row_lo_addr + (tmem_col + cfg.tmem_dstate_acc_offset + i * 32), cutlass.Float32), num=32
                     )
@@ -2024,6 +2033,7 @@ def frost_kda_bprop_summary(
             bars.mb_neg_beta_dy_input_ready.init()
             bars.mb_dstate_acc_ready.init()
             bars.mb_dstate_input_ready.init()
+            bars.mb_dstate_acc_scaled.init()
             bars.mb_dstate0_acc_stored.init()
             bars.mb_tmem_done[0].init()
     elif warp_idx == cfg.register_mma_warp_id:
@@ -2132,6 +2142,42 @@ def frost_kda_bprop_summary(
     elif warp_idx >= cfg.compute_group_0_warp_ids[0] and warp_idx <= cfg.compute_group_0_warp_ids[-1]:
         compute0_warp_group(
             cfg,
+            0,
+            total_tiles,
+            bidx,
+            num_ctas,
+            cu_seqlens,
+            mWorkItems,
+            sScheduler,
+            lane_idx,
+            warp_idx,
+            scale,
+            mA_log,
+            mDt_bias,
+            mBeta,
+            sBeta_raw,
+            sK_inv_raw,
+            sGate_raw,
+            sGate_load_ptr,
+            sK_raw,
+            sQ_raw,
+            sK_decay_raw,
+            sQ_decay_raw,
+            sDecay_scale_raw,
+            sSteepScan_ptr,
+            sSteepLast_ptr,
+            sSteepTile_ptr,
+            sSteepCorr_ptr,
+            mScheduler,
+            mDstateScratch,
+            sSteepNorm_ptr,
+            bars,
+            rz,
+        )
+    elif warp_idx >= cfg.compute_group_0b_warp_ids[0] and warp_idx <= cfg.compute_group_0b_warp_ids[-1]:
+        compute0_warp_group(
+            cfg,
+            1,
             total_tiles,
             bidx,
             num_ctas,
@@ -2211,6 +2257,7 @@ class KdaBpropSummaryCfg:
 
     # ---- fixed constants stamped from CFG at build time ------------------------------
     compute_group_0_warp_ids: tuple = CFG.COMPUTE_GROUP_0_WARP_IDS
+    compute_group_0b_warp_ids: tuple = CFG.COMPUTE_GROUP_2_WARP_IDS
     compute_group_1_warp_ids: tuple = CFG.COMPUTE_GROUP_1_WARP_IDS
     register_mma_warp_id: int = CFG.REGISTER_MMA_WARP_ID
     tcgen05_mma_warp_id: int = CFG.TCGEN05_MMA_WARP_ID
@@ -2225,15 +2272,17 @@ class KdaBpropSummaryCfg:
 
     # ---- named barrier slots (0 is the CTA-wide sync) --------------------------------
     cg0_sync_barrier_id: int = 1
+    cg0_sync_barrier_id_b: int = 2
     cg0_threads: int = 0
     tmem_lifecycle_barrier_id: int = 3
     tmem_user_threads: int = 0
 
     # ---- SMEM / TMEM stage counts + TMEM column offsets ------------------------------
-    smem_raw_stages: int = CFG.SMEM_RAW_STAGES
-    smem_decay_stages: int = CFG.SMEM_DECAY_STAGES
-    smem_intermediate_stages: int = CFG.SMEM_INTERMEDIATE_STAGES
-    smem_beta_stages: int = 4
+    smem_raw_stages: int = 4
+    smem_decay_stages: int = 4
+    smem_intermediate_stages: int = 4
+    smem_beta_stages: int = 8
+    spin_waits: bool = True
     intermediate_tiles: int = 2
     tmem_dstate_acc_offset: int = 0
     tmem_dstate_input_offset: int = 0
@@ -2302,6 +2351,14 @@ def build_cfg(
         d_v=d_v,
     )
     cfg.threads_per_cta = 16 * cfg.threads_per_warp
+    cfg.num_regs_compute_group_0 = 128
+    cfg.num_regs_compute_group_1 = 200
+    cfg.num_regs_other = 56
+    cfg.smem_raw_stages = 4
+    cfg.smem_decay_stages = 4
+    cfg.smem_intermediate_stages = 4
+    cfg.smem_beta_stages = 8
+    cfg.spin_waits = True
     cfg.cg0_threads = len(cfg.compute_group_0_warp_ids) * cfg.threads_per_warp
     cfg.tmem_user_threads = (1 + len(cfg.compute_group_1_warp_ids)) * cfg.threads_per_warp
 
@@ -2333,7 +2390,7 @@ def build_cfg(
     cfg.steep_last_cosize = cfg.smem_raw_stages * cfg.d_k if steep else 1
     cfg.steep_scan_cosize = cfg.smem_raw_stages * scan_warps if steep else 1
     cfg.steep_tile_cosize = cfg.smem_decay_stages * scan_warps if steep else 1
-    cfg.steep_norm_cosize = cfg.b_t if steep else 1
+    cfg.steep_norm_cosize = 2 * cfg.b_t if steep else 1
     return cfg
 
 
