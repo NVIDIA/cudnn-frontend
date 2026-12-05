@@ -9,6 +9,7 @@ import cutlass.cute as cute
 from cuda.bindings import driver
 
 from cudnn.frost.compiled_cache import compile_cached
+from cudnn.sdpa.bwd.d128_contract import WORKSPACE_ALIGNMENT
 from .bprop_chain_f16 import convert_dbias_host, convert_dq_host, dkv_reduce_host, dot_do_o_host, dsink_host
 
 
@@ -26,6 +27,16 @@ def _view(ptr: Optional[cute.Pointer], geometry: cutlass.Constexpr):
 def _scratch(workspace: cute.Pointer, region: cutlass.Constexpr, dtype: cutlass.Constexpr):
     offset, shape, strides = region
     ptr = cute.make_ptr(dtype, (workspace + offset).toint(), cute.AddressSpace.gmem, assumed_align=16)
+    return _view(ptr, (shape, strides))
+
+
+@cute.jit
+def _scratch_aligned(workspace: cute.Pointer, region: cutlass.Constexpr, dtype: cutlass.Constexpr):
+    """``_scratch`` from the caller's workspace rounded up to ``WORKSPACE_ALIGNMENT``.  The caller's buffer only needs 16-B
+    alignment, while a carve holding TMA tensor maps needs 64 B; the adapter's advertised size carries ``WORKSPACE_SLACK``."""
+    offset, shape, strides = region
+    base = (workspace.toint() + cutlass.Int64(WORKSPACE_ALIGNMENT - 1)) & cutlass.Int64(-WORKSPACE_ALIGNMENT)
+    ptr = cute.make_ptr(dtype, base + cutlass.Int64(offset), cute.AddressSpace.gmem, assumed_align=16)
     return _view(ptr, (shape, strides))
 
 

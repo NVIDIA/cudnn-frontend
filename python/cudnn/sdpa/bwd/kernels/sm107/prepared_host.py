@@ -64,7 +64,7 @@ from cudnn.sdpa.bwd.kernels.bprop_chain_common import (
     fold_quant_pair_host,
 )
 from cudnn.sdpa.bwd.kernels.bprop_thd_reduce import dkv_reduce_thd_origins_host
-from cudnn.sdpa.bwd.kernels.sm120.prepared_host import _scratch, _view
+from cudnn.sdpa.bwd.kernels.sm120.prepared_host import _scratch_aligned as _scratch, _view
 from cudnn.sdpa.bwd.kernels import thd_helpers as _thd_helpers
 from cudnn.sdpa.bwd.kernels.thd_helpers import thd_bwd_setup_host
 
@@ -1134,6 +1134,109 @@ def host_f16(
     dtype: cutlass.Constexpr,
     stream: driver.CUstream,
 ):
+    _host_f16_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        do_ptr,
+        stats_ptr,
+        dq_ptr,
+        dk_ptr,
+        dv_ptr,
+        seq_kv_ptr,
+        delta_ptr,
+        None,
+        workspace,
+        scale,
+        main,
+        mm_dk,
+        mm_dq,
+        config,
+        geometry,
+        regions,
+        dtype,
+        stream,
+    )
+
+
+@cute.jit
+def host_f16_bias(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    do_ptr: cute.Pointer,
+    stats_ptr: cute.Pointer,
+    dq_ptr: cute.Pointer,
+    dk_ptr: cute.Pointer,
+    dv_ptr: cute.Pointer,
+    seq_kv_ptr: Optional[cute.Pointer],
+    delta_ptr: Optional[cute.Pointer],
+    bias_ptr: cute.Pointer,
+    workspace: cute.Pointer,
+    scale: cutlass.Float32,
+    main: cutlass.Constexpr,
+    mm_dk: cutlass.Constexpr,
+    mm_dq: cutlass.Constexpr,
+    config: cutlass.Constexpr,
+    geometry: cutlass.Constexpr,
+    regions: cutlass.Constexpr,
+    dtype: cutlass.Constexpr,
+    stream: driver.CUstream,
+):
+    """:func:`host_f16` with the additive bias as the twelfth operand (``geometry[11]``)."""
+    _host_f16_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        do_ptr,
+        stats_ptr,
+        dq_ptr,
+        dk_ptr,
+        dv_ptr,
+        seq_kv_ptr,
+        delta_ptr,
+        bias_ptr,
+        workspace,
+        scale,
+        main,
+        mm_dk,
+        mm_dq,
+        config,
+        geometry,
+        regions,
+        dtype,
+        stream,
+    )
+
+
+@cute.jit
+def _host_f16_chain(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    do_ptr: cute.Pointer,
+    stats_ptr: cute.Pointer,
+    dq_ptr: cute.Pointer,
+    dk_ptr: cute.Pointer,
+    dv_ptr: cute.Pointer,
+    seq_kv_ptr: Optional[cute.Pointer],
+    delta_ptr: Optional[cute.Pointer],
+    bias_ptr: Optional[cute.Pointer],
+    workspace: cute.Pointer,
+    scale: cutlass.Float32,
+    main: cutlass.Constexpr,
+    mm_dk: cutlass.Constexpr,
+    mm_dq: cutlass.Constexpr,
+    config: cutlass.Constexpr,
+    geometry: cutlass.Constexpr,
+    regions: cutlass.Constexpr,
+    dtype: cutlass.Constexpr,
+    stream: driver.CUstream,
+):
     b, h, hk, d, sq, skv, sqp, skvp, bc, hc, zero_ws, itemsize, bpe_ds, dq_bhg = config
     q = _view(q_ptr, geometry[0])
     k = _view(k_ptr, geometry[1])
@@ -1153,6 +1256,8 @@ def host_f16(
     # the workspace region stage 1 fills below.  Same static layout either way (geometry[10] is the region's shape).
     external_delta = cutlass.const_expr(delta_ptr is not None)
     delta = _view(delta_ptr, geometry[10]) if cutlass.const_expr(external_delta) else _scratch(workspace, regions[R_DELTA], cutlass.Float32)
+    # The additive bias ([1|B, 1|H, 1|S_q, S_kv], geometry[11]) reaches the main kernel only on a plan that binds it.
+    bias_args = dict(bias_tensor=_view(bias_ptr, geometry[11])) if cutlass.const_expr(bias_ptr is not None) else {}
     desc = _scratch(workspace, regions[R_DESC], cutlass.Int64)  # the GEMMs' dead THD slot (dense: never read)
     q_k, do_k, lse_k, k_k, v_k, seq_kv, ds_full = _stage2_inputs(q, k, v, do, stats, workspace, regions, config, dtype, dtype, stream, seq_kv_lens)
     group = h // hk
@@ -1171,7 +1276,9 @@ def host_f16(
     # STAGE 1, hoisted out of the chunk loop: one streaming pass over O and dO -- unless the caller computed it
     # (external_delta: the producer of dO writes rowsum(dO * O) in this kernel's order, so the launch and the read go).
     if cutlass.const_expr(not external_delta):
-        dot_do_o_host(o, do, delta, None, None, DOT_Q_TILE, d_v, d_v, DOT_CHUNK_ELEMS, False, False, stream)
+        # Whole chunks: the kernel reads only the columns below the operands' own width.
+        d_dot = -(-d_v // DOT_CHUNK_ELEMS) * DOT_CHUNK_ELEMS
+        dot_do_o_host(o, do, delta, None, None, DOT_Q_TILE, d_dot, d_dot, DOT_CHUNK_ELEMS, False, False, stream)
 
     for bi in range(b // bc):
         bb = bi * bc
@@ -1203,6 +1310,7 @@ def host_f16(
                         cutlass.Int32(0),
                         cutlass.Int32(0),
                         dk_tensor=dk_real,
+                        **bias_args,
                     )
                 else:
                     main(
@@ -1222,6 +1330,7 @@ def host_f16(
                         stream,
                         cutlass.Int32(0),
                         cutlass.Int32(0),
+                        **bias_args,
                     )
                 _stage3(mm_dk, mm_dq, ds, q, k, dk_real, dq, bb, bc, hb, hc, group, seq_kv, desc, stream, dq_b_head_group=dq_bhg, dk_chunk_local=True)
                 # Same BF16 per-Q-head partials and ordered FP32 fold. Every
@@ -1247,9 +1356,10 @@ def host_f16(
                         bb,
                         stream,
                         dk_tensor=dk_real,
+                        **bias_args,
                     )
                 else:
-                    main(q_k, do_k, k_k, v_k, dv_k, ds_full, lse_k, delta, seq_kv, (b, h, hk, sqp, skvp, hc, bc, sq, skv), scale, hb, bb, stream)
+                    main(q_k, do_k, k_k, v_k, dv_k, ds_full, lse_k, delta, seq_kv, (b, h, hk, sqp, skvp, hc, bc, sq, skv), scale, hb, bb, stream, **bias_args)
                 # STAGE 3: consume the chunk's workspace, write the outputs' (batch, head) slice.
                 _stage3(mm_dk, mm_dq, ds, q, k, dk_real, dq, bb, bc, hb, hc, group, seq_kv, desc, stream, dq_b_head_group=dq_bhg)
 
@@ -1373,10 +1483,12 @@ def _host_f16_thd_chain(
     # STAGE 1: one streaming pass over the packed O and dO -- unless the caller computed delta (external_delta: a producer that
     # already reads O and dO writes rowsum(dO * O) in this kernel's order over the packed tokens, so the launch and the read go).
     if cutlass.const_expr(not external_delta):
+        # Whole chunks: the kernel reads only the columns below the operands' own width.
+        d_dot = -(-d_v // DOT_CHUNK_ELEMS) * DOT_CHUNK_ELEMS
         if cutlass.const_expr(origins is not None):
-            dot_do_o_thd_origins_host(o, do, delta, meta, origins, b, sq_env, (origin_rows[3], origin_rows[4]), d_v, stream)
+            dot_do_o_thd_origins_host(o, do, delta, meta, origins, b, sq_env, (origin_rows[3], origin_rows[4]), d_dot, stream)
         else:
-            dot_do_o_host(o, do, delta, None, None, DOT_Q_TILE, d, d_v, DOT_CHUNK_ELEMS, False, False, stream)
+            dot_do_o_host(o, do, delta, None, None, DOT_Q_TILE, d, d_dot, DOT_CHUNK_ELEMS, False, False, stream)
 
     grid_m_kv = -(-skv_env // _THD_KV_BLOCK) * _THD_KV_BLOCK  # the kv envelope's M tiles (dK); dQ's is the padded q envelope (sqp)
     for ci in range(h // hc):
@@ -3214,6 +3326,8 @@ def compile_host_f16(
     seq_kv_present=False,
     external_delta=False,
     symbol: str = "frost_sdpa_bwd_sm107_prepared",
+    *,
+    bias_dtype=None,
 ):
     """The half rows' artifact: ``dtype`` is the io / gradient DSL type (bf16 or fp16).  Two appended flags, each default False
     and independent of the other, decide the two appended pointer slots -- the slot stays in the positional ABI either way
@@ -3221,15 +3335,18 @@ def compile_host_f16(
     the one it did; the caller folds both into ``cache_key``.  ``seq_kv_present`` binds the caller's ``[B]`` int32 per-batch kv
     lengths as the tenth operand; ``external_delta`` binds the caller's ``[B, H, S_q_pad]`` fp32 delta (16-B aligned like the
     region it replaces) as the eleventh.  ``geometry`` carries both slots' static layouts (``geometry[9]`` / ``geometry[10]``) whether
-    or not they are bound.  ``symbol`` (appended) names the row's artifact (``frost_<engine>_prepared``): SM100-SM119, because the
+    or not they are bound.  ``bias_dtype`` (appended; None = no bias) selects the sibling entry :func:`host_f16_bias`, whose twelfth
+    operand is the additive bias, viewed with ``geometry[11]``.  ``symbol`` (appended) names the row's artifact (``frost_<engine>_prepared``): SM100-SM119, because the
     chain hosts the Rubin 4x1 body AND the 2x2 body of the SM100 d256 row."""
     _check_target(sm, lo=100)
     args = [_ptr(dtype) for _ in range(5)] + [_ptr(cutlass.Float32, 4)] + [_ptr(dtype) for _ in range(3)]
     args += [_ptr(cutlass.Int32, 4) if seq_kv_present else None]
     args += [_ptr(cutlass.Float32, 16) if external_delta else None]
+    if bias_dtype is not None:
+        args += [_ptr(bias_dtype, 4 if bias_dtype is cutlass.Float32 else 2)]
     # The persistent artifact wrapper accepts primitive constexpr tuples; a dataclass argument prevents export.
     return compile_cached(
-        host_f16,
+        host_f16 if bias_dtype is None else host_f16_bias,
         *args,
         _ptr(cutlass.Uint8),
         cutlass.Float32(1),

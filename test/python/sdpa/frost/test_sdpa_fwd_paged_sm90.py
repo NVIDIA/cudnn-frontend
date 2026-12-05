@@ -234,3 +234,34 @@ def test_paged_partial_pack_groups(h, kh):
     )
     graph.execute({nodes[name]: tensor for name, tensor in bufs.items()}, ws)
     paging._check(bufs, 16)
+
+
+@pytest.mark.parametrize(
+    "h,kh,dims,sq,split",
+    [
+        pytest.param(10, 2, (128, 128), 4, 3, id="g5-d128-q4-split3"),
+        pytest.param(12, 2, (128, 128), 16, 2, id="g6-d128-q16-two-tiles"),
+        pytest.param(20, 2, (128, 128), 8, 1, id="g10-d128-q8-two-tiles"),
+        pytest.param(12, 2, (256, 256), 4, 4, id="g6-d256-q4"),
+    ],
+)
+def test_paged_whole_group_pack(h, kh, dims, sq, split):
+    """An MTP group that does not divide the 64-row tile packs whole on D128 / D256; its dead tail rows write no O or Stats."""
+    graph, nodes, bufs, ws, _, _ = paging._case(
+        torch.bfloat16,
+        kh,
+        16,
+        False,
+        True,
+        h=h,
+        dims=dims,
+        sq=sq,
+        mask="br",
+        packed=True,
+        split_kv=split,
+        sink=True,
+        explicit_plan=True,
+        independent_tables=True,
+    )
+    graph.execute({nodes[name]: tensor for name, tensor in bufs.items()}, ws)
+    paging._check(bufs, 16, mask="br")

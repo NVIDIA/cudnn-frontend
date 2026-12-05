@@ -307,13 +307,55 @@ def _wide_v_engine_guard(graph, facts) -> Dict[int, str]:
 FP8_PREFILL_SPLIT_WRONG_O_FIXED_IN = 92600
 
 
-def backend_plan_guard(graph, facts, engine_id, knobs) -> Optional[str]:
-    """Reject an affected native FP8 split configuration while retaining its unsplit sibling."""
+# The native SM100 and SM107 forward engines (global ids 10 and 18) at their 64-wide KV tile (TILE_N code 1) fault with
+# a misaligned address when Q/K/V are FP16 / BF16 and the bias is FP32. Plan-granular: the same engines at TILE_N
+# code 2, the other engines and a bias in the Q/K/V dtype stay available.
+HALF_FP32_BIAS_TILE_N64_FAULT_SINCE = 92800
+# First backend version that runs the configuration, or None. Recorded from
+# test_sdpa_fp32_bias_backend_guard.py::test_fp32_bias_plan_guard_is_current, which runs only with
+# CUDNN_TEST_BACKEND_FAULT_DETECTOR=1 (its probe ends in a device fault on an affected backend).
+HALF_FP32_BIAS_TILE_N64_FAULT_FIXED_IN: Optional[int] = None
+HALF_FP32_BIAS_TILE_N64_FAULT_DEVICES = frozenset({(10, 0), (10, 3), (10, 7)})
+HALF_FP32_BIAS_TILE_N64_FAULT_ENGINES = (10, 18)
+HALF_FP32_BIAS_TILE_N64_FAULT_TILE_N = 1
+
+
+def _half_fp32_bias_plan_guard(facts, engine_id, knobs) -> Optional[str]:
+    """Reject engines 10 and 18 at the 64-wide KV tile for a half graph with an FP32 bias; their 128-wide siblings stay."""
     import cudnn
     from cudnn.engines.engine_ids import BACKEND_HEURISTIC_ENGINE_ID
 
-    if facts is None or facts.invalid is not None or facts.is_backward or not facts.is_fp8:
+    if facts.is_fp8 or facts.is_mxfp8 or not facts.has_bias or facts.device_cc not in HALF_FP32_BIAS_TILE_N64_FAULT_DEVICES:
         return None
+    if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16) or facts.bias_dtype != cudnn.data_type.FLOAT:
+        return None
+    version = cudnn.backend_version()
+    fixed_in = HALF_FP32_BIAS_TILE_N64_FAULT_FIXED_IN
+    if version < HALF_FP32_BIAS_TILE_N64_FAULT_SINCE or (fixed_in is not None and version >= fixed_in):
+        return None
+    opaque = engine_id == BACKEND_HEURISTIC_ENGINE_ID
+    if not opaque:
+        if engine_id not in HALF_FP32_BIAS_TILE_N64_FAULT_ENGINES or not knobs:
+            return None
+        if knobs.get(cudnn.knob_type.TILE_N) != HALF_FP32_BIAS_TILE_N64_FAULT_TILE_N:
+            return None
+    return (
+        f"cuDNN {cudnn.backend_version_string()} engines 10 and 18 at TILE_N=1 (the 64-wide KV tile) fault with a misaligned address for "
+        f"FP16 / BF16 SDPA forward with an FP32 bias on cc 10.0 / 10.3 / 10.7; "
+        + ("an opaque backend fallback cannot exclude that configuration" if opaque else "TILE_N=2 and other engines remain available")
+    )
+
+
+def backend_plan_guard(graph, facts, engine_id, knobs) -> Optional[str]:
+    """Reject an affected backend configuration while retaining its siblings: the native FP8 split (STREAM_K=1) and
+    the native engines' 64-wide KV tile under an FP32 bias."""
+    import cudnn
+    from cudnn.engines.engine_ids import BACKEND_HEURISTIC_ENGINE_ID
+
+    if facts is None or facts.invalid is not None or facts.is_backward:
+        return None
+    if not facts.is_fp8:
+        return _half_fp32_bias_plan_guard(facts, engine_id, knobs)
     if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q <= 1:
         return None
     if facts.dtype_o not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2):

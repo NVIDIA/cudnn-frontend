@@ -490,6 +490,9 @@ Backward (d512 stage 2):
 - Bound a cached envelope's launch with host-known token capacity and batch count; test old captures after replanning.
 - Parallel descriptor setup fences every tensor-map writer
   (`test_parallel_thd_metadata_matches_lengths_and_normalized_cu`; run racecheck/memcheck).
+- The caller's workspace is only 16-B aligned. A host that carves tensor maps from it rounds the base
+  (`_scratch_aligned`, or `thd_carve`'s payload) and its adapter adds `WORKSPACE_SLACK`. Tests hand THD plans a 16 mod 256
+  base via `d128_thd_test_utils.make_workspace`. Detector: `test_d512_thd_graph_runs_from_a_16_byte_aligned_workspace`.
 - **Shared THD unit decode** (`_common_blackwell._thd_decode`, `tile_dsl.thd.thd_decode_unit_prefix`): setup
   (`write_thd_work_prefix`), host reservation (`THD_WORK_META_WORDS` / `THD_BWD_META_WORDS`) and decode `cu0` /
   `prefix0` must agree (`prefix0 = THD_BWD_WORK_PREFIX_OFF` in the backward layout). Derive batch count via
