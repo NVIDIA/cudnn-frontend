@@ -98,6 +98,12 @@ multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw byt
 (9 passed), and the BI suite with the D128 / D256 decode and live-columns suites passed on a B300 SXM6 AC (driver
 620.70.10, cuDNN 9.24.0): **322 passed, 75 skipped**.
 
+With units of 9 to 16 live rows on engine 20573 (its 16-column tile), `test_swap_ab_sixteen_live_rows` (unpacked S_q 9 to 16,
+packed S_q 3 / 4 x G 4; D64 / D128 / D256; pages 16 and 1; every plan and CUDA Graph replay, raw bytes equal across plans)
+passed on a B200-class cc 10.0 part with the small-page and decode suites (28 passed), and the BI suite with the D128 /
+D256 decode, live-columns and pointer-ABI suites passed on a B300 SXM6 AC (driver 620.70.10, cuDNN 9.24.0): **417 passed,
+225 skipped**.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
