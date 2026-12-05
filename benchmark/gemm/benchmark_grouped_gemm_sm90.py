@@ -11,8 +11,9 @@ python benchmark/gemm/benchmark_grouped_gemm_sm90.py --direction all
 Both schedules share identical BF16 operands. The schedule is forced through
 the test hook moe_grouped_gemm_sm90._SCHEDULE_OVERRIDE; pingpong runs its only
 configuration, a 128x192 tile on a (2, 1) cluster, and cooperative a 128x256
-tile on the same cluster. Input generation and JIT are outside timing. Class
-execution uses fixed output buffers and a preallocated workspace; graph timing
+tile on the same cluster. Input generation and JIT are outside timing. The
+outputs come from cudnn.ops.grouped_gemm_forward; timing runs the private SM90
+class behind it with fixed output buffers and a preallocated workspace; graph timing
 is device time for an actual captured bundle, while eager timing includes host
 dispatch and synchronization. Routing and FC2 forward are excluded.
 Forward measures the FC1 GEMM without GLU (N=2F, K=H).
@@ -33,12 +34,13 @@ from pathlib import Path
 import torch
 import cudnn
 from cudnn.gemm.cutedsl.grouped.unfused import moe_grouped_gemm_sm90
+from cudnn.gemm.cutedsl.grouped.unfused.api import _GroupedGemmSm90
 
 SCHEDULES = ("cooperative", "pingpong")
-#: direction -> its public wrapper, its class API and the schedules its kernel runs.
+#: direction -> its public function, the class it runs (timed with fixed buffers) and the schedules its kernel runs.
 DIRECTIONS = dict(
-    forward=("grouped_gemm_wrapper_sm90", "GroupedGemmSm90", SCHEDULES),
-    dgrad=("grouped_gemm_wrapper_sm90", "GroupedGemmSm90", SCHEDULES),
+    forward=(cudnn.ops.grouped_gemm_forward, _GroupedGemmSm90, SCHEDULES),
+    dgrad=(cudnn.ops.grouped_gemm_forward, _GroupedGemmSm90, SCHEDULES),
 )
 
 
@@ -85,7 +87,7 @@ def problem(args, direction, schedule):
 
 
 def prepare(kwargs, direction, schedule):
-    wrapper, cls = (getattr(cudnn, name) for name in DIRECTIONS[direction][:2])
+    wrapper, cls = DIRECTIONS[direction][:2]
     # Test hook: every SM90 plan built while it is set runs this schedule; restored once the plans are built.
     saved, moe_grouped_gemm_sm90._SCHEDULE_OVERRIDE = moe_grouped_gemm_sm90._SCHEDULE_OVERRIDE, schedule
     try:
