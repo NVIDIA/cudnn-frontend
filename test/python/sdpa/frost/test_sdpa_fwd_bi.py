@@ -478,6 +478,48 @@ def test_small_pages_keep_the_page16_rows(d, page):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("page", [16, 1])
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_swap_ab_sixteen_live_rows(d, page):
+    """Units of 9 to 16 live query rows (multi-token decode unpacked, and packed GQA groups) run the swap-AB placement's
+    16-column tile and store the bytes every other plan stores for the same rows at page 16, also under CUDA graph replay."""
+    if _SM not in (100, 103):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103")
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
+    n = reqs[0][0].shape[0]
+    steps = {
+        # S_q 16 / 12 / 9 / 1: unpacked units of up to 16 rows.
+        "unpacked": [(0, n - 16, n), (1, 505, 517), (2, 55, 64), (3, 0, 1)],
+        # S_q 4 x G 4 = 16 packed rows; S_q 3 x G 4 = 12.
+        "packed": [(0, n - 4, n), (1, 514, 517), (2, 61, 64)],
+    }
+    for phase, segments in steps.items():
+        base = _dense(reqs, segments, d, dtype, page=16)
+        reference = base.launch()
+        runs = [base] if page == 16 else [base, _dense(reqs, segments, d, dtype, page=page)]
+        swap_seen = False
+        for run in runs:
+            assert run.plans, f"{phase}: no plan at page {page}"
+            for plan in run.plans:
+                name = run.g.get_plan_name_at_index(plan)
+                swap_seen |= name.startswith("sdpa_fwd_sm100_bi_swap")
+                _assert_rows_equal(reference, run.launch(plan), f"{phase}, page {page}, plan {name}")
+        assert swap_seen, f"{phase}: the swap-AB placement is not offered at page {page}"
+        run = runs[-1]
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            run.launch()
+            cuda_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cuda_graph, stream=stream):
+                run.g.execute(run.vp, run.ws)
+        run.out["o"].fill_(float("nan"))
+        cuda_graph.replay()
+        torch.cuda.synchronize()
+        _assert_rows_equal(reference, run.rows(), f"{phase}, page {page}, CUDA graph replay")
+
+
+@pytest.mark.L0
 def test_note_selects_only_the_class():
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d, lengths=(70,))

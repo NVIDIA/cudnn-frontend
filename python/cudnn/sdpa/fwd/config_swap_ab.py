@@ -134,8 +134,8 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
     from cudnn.sdpa.fwd.config_common import rescale_threshold
     from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
 
-    if head_dim not in (128, 256) or params.decode_q_tile != 16 or not params.paged_kv or getattr(params, "decode_live_columns", 0) != 8:
-        raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 16-row tile, eight live columns over paged K/V")
+    if head_dim not in (128, 256) or params.decode_q_tile != 16 or not params.paged_kv or getattr(params, "decode_live_columns", 0) not in (8, 16):
+        raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 16-row tile, 8 or 16 live columns over paged K/V")
     gather = _BI_GATHER_WARPS if int(params.page_size) in _BI_GATHER_PAGES else 0
     return dict(BI_CHUNK_TILES=chunk_tiles(head_dim), BI_THRESHOLD=rescale_threshold(params.dtype_qkv), GATHER_WARPS=gather)
 

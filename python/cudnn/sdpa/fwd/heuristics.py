@@ -4575,7 +4575,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     lead = next((plan for plan in out if plan.engine_id == swap_id), None)
     swap_leads = (
         lead is not None
-        and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
+        and facts.s_q * (facts.h_q // facts.h_kv) <= 8
         and (lead.knobs.kv_chunk_split or (facts.d_qk == 64 and tuple(facts.device_cc or ()) == (10, 0)) or facts.d_qk == 256)
     )
     out.sort(key=lambda plan: (plan.engine_id == swap_id) != swap_leads)
