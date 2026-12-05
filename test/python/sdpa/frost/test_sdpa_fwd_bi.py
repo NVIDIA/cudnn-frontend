@@ -29,8 +29,11 @@ pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requ
 
 BI, THD_Q, EXTRA_DIMS, THD_SPLIT = _CLASSES.get(_SM, (None, False, (), False))
 THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if THD_SPLIT else set()
-# Head dims whose paged decode is also checked across every plan and batch composition (the swap-AB placement's own width).
-DECODE_PLAN_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
+# Head dims whose paged decode is also checked across every plan and batch composition: the quadrant placement's D64 and
+# the swap-AB placement's own width.
+DECODE_PLAN_DIMS = {100: (64, 256), 103: (64, 256)}.get(_SM, ())
+# The SM100 / SM103 class's quadrant placement (D64 decode-shaped units of at most 32 live rows).
+QUAD = "sdpa_fwd_sm100_bi_quad"
 # Head dims whose class takes FP8 K/V (widened exactly into the half KV ring; the caller folds the scales).
 FP8_KV_DIMS = {100: (64, 128), 103: (64, 128)}.get(_SM, ())
 H_Q, H_KV = 8, 2
@@ -358,6 +361,8 @@ def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
         )
     for label, run in phases.items():
         _assert_rows_equal(reference, run.launch(), label)
+        if kv_dtype is not None:  # the quadrant placement has no converter warpgroup
+            assert not any(run.g.get_plan_name_at_index(p).startswith(QUAD) for p in run.plans), label
 
 
 @pytest.mark.L0
@@ -454,7 +459,7 @@ def test_batch_composition_plans_and_replay(kv_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d", [256])
+@pytest.mark.parametrize("d", [64, 256])
 def test_decode_head_dims_every_plan(d):
     """Paged decode keeps each row's bits across every offered plan (fused and split), batch order, sub-batches and
     duplicates, and stays within the usual tolerance of FP64."""
@@ -463,7 +468,8 @@ def test_decode_head_dims_every_plan(d):
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
-    decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, 2047, 2048, n - 1)] + [(1, 516, 517), (1, 2099, 2100), (2, 63, 64), (3, 0, 1)]
+    steps = [(0, p) for p in (0, 63, 511, 512, 1023, 2047, 2048, n - 1)] + [(1, 516), (1, 2099), (2, 63), (3, 0)]
+    decode = [(r, p, p + 1) for r, p in steps if p < reqs[r][0].shape[0]]
     base = _dense(reqs, decode, d, dtype, page=64)
     reference = base.launch()
     exact = _reference(reqs, d)
@@ -474,8 +480,40 @@ def test_decode_head_dims_every_plan(d):
         split_seen |= base.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
         _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
     assert split_seen
+    if d == 64:
+        assert any(base.g.get_plan_name_at_index(plan).startswith(QUAD) for plan in base.plans)
     for order in (decode[::-1], decode[5:6], decode + decode[:3]):
         _assert_rows_equal(reference, _dense(reqs, order, d, dtype, page=64).launch(), f"segments {order}")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [64, None], ids=["paged", "dense"])
+def test_d64_quadrant_placement_stores_the_single_q_rows(page):
+    """The quadrant placement stores the single-Q placement's rows bit for bit -- one- and four-token steps, fused and
+    split, packed or not -- and a packed unit past 32 live rows is not offered it, nor led by its unpacked form."""
+    if _SM not in (100, 103):
+        pytest.skip("the quadrant placement is the SM100 / SM103 class's")
+    dtype, d = torch.bfloat16, 64
+    reqs = _problem(dtype, d)
+    n = reqs[0][0].shape[0]
+    run = _dense(reqs, [(0, n - 4, n), (1, 513, 517), (2, 60, 64), (3, 0, 1), (0, 511, 512)], d, dtype, page=page)
+    names = {plan: run.g.get_plan_name_at_index(plan) for plan in run.plans}
+    single = [plan for plan, name in names.items() if name.startswith(BI + "[")]
+    assert single and any(name.startswith(QUAD) for name in names.values()), names
+    reference = run.launch(single[0])
+    for plan, name in names.items():
+        _assert_rows_equal(reference, run.launch(plan), f"plan {name}")
+    # The lead on both sides of 32 packed rows. Eight tokens of a four-head group fill the quadrants and lead packed. Nine
+    # tokens (36 rows) are not offered a packed quadrant plan, and the unpacked one must not lead the packed single-Q plan.
+    full = _dense(reqs, [(0, n - 8, n), (1, 509, 517)], d, dtype, page=page)
+    lead = full.g.get_plan_name_at_index(full.plans[0])
+    assert lead.startswith(QUAD) and "PACK_GQA=1" in lead, lead
+    wide = _dense(reqs, [(0, n - 9, n), (1, 508, 517)], d, dtype, page=page)
+    for plan in wide.plans:
+        name = wide.g.get_plan_name_at_index(plan)
+        assert not (name.startswith(QUAD) and "PACK_GQA=1" in name), name
+    lead = wide.g.get_plan_name_at_index(wide.plans[0])
+    assert not lead.startswith(QUAD) and "PACK_GQA=1" in lead, lead
 
 
 @pytest.mark.L0
@@ -720,6 +758,35 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
                 split_labels.add(label)
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
     assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM != 90, reason="the whole-group pack belongs to the SM90 three-WG body")
+@pytest.mark.parametrize("h_q", [10, 12], ids=["g5", "g6"])
+def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
+    """A GQA group that does not divide the 64-row tile packs whole on the multi-token decode band (dead tail rows in
+    each tile). Every plan the note offers, packed or not, split or fused, stores the THD fused rows, which stay within
+    tolerance of FP64."""
+    monkeypatch.setitem(globals(), "H_Q", h_q)
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    sink = torch.linspace(-2.0, 2.0, h_q, device="cuda")
+    reference = _thd(reqs, _full(reqs), d, dtype, sink=sink).launch()
+    exact = _reference(reqs, d, sink)
+    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
+    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    assert worst_o < 2e-2 and worst_lse < 1e-4, (worst_o, worst_lse)
+    # 5, 10, 16 and 4 tokens: one tile, and sequences that cross a tile edge (G5 holds 12 tokens per tile, G6 10).
+    mtp = [(0, 1020, 1025), (0, 1090, 1100), (1, 501, 517), (2, 60, 64)]
+    packed = 0
+    for label, run in (
+        ("multi-token decode over paged K/V", _dense(reqs, mtp, d, dtype, sink=sink, page=8)),
+        ("THD-Q multi-token decode over paged K/V", _thd(reqs, mtp, d, dtype, sink=sink, page=8)),
+    ):
+        for plan in run.plans:
+            packed += run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.PACK_GQA, 0) == 1
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+    assert packed >= 2, packed
 
 
 @pytest.mark.L0

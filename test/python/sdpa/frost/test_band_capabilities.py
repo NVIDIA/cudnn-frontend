@@ -54,9 +54,11 @@ def _compiler_targets_available(monkeypatch):
 # (their flags equal their sibling's, which this matrix samples); test_sdpa_fwd_d512_mxfp8_implementation_contract pins the band.
 # The SM80 and SM89 D64 bodies likewise serve only the plain aligned corner their shared selector names;
 # test_sdpa_bwd_explicit_engines pins the selector and test_sdpa_bwd_sm89 pins the Ada owner.
-# The SM100 batch-invariant swap-AB placement serves only paged decode steps of at most eight live rows, which this
-# matrix's dense baseline cannot sample; its masks are checked row for row against engine 20572 in test_sdpa_fwd_bi.py.
-_BAND_OWNED = frozenset({"sdpa_fwd_sm100_d512_mxfp8_retained_p", "sdpa_bwd_sm80_f16_d64", "sdpa_bwd_sm89_f16_d64", "sdpa_fwd_sm100_bi_swap"})
+# The SM100 batch-invariant swap-AB and quadrant placements serve only decode steps of at most eight / 32 live rows, which
+# this matrix's dense baseline cannot sample; their masks are checked row for row against engine 20572 in test_sdpa_fwd_bi.py.
+_BAND_OWNED = frozenset(
+    {"sdpa_fwd_sm100_d512_mxfp8_retained_p", "sdpa_bwd_sm80_f16_d64", "sdpa_bwd_sm89_f16_d64", "sdpa_fwd_sm100_bi_swap", "sdpa_fwd_sm100_bi_quad"}
+)
 
 
 def _row_dsl_floors():
@@ -382,6 +384,16 @@ def test_unmasked_baseline_is_accepted_by_every_row():
     for kind, spec in _rows():
         facts = legal_facts(kind, spec.capabilities, **band_unmasked())
         assert _probe(kind)(spec.capabilities, facts) is None, spec.name
+
+
+def test_every_row_declines_when_the_dsl_targets_another_part(monkeypatch):
+    """The DSL compiles for CUDA device 0: on a host whose device 0 is another part, no row lists for the current device."""
+    from cudnn.frost import device
+
+    reason = "CuTe DSL compiles for CUDA device 0"
+    monkeypatch.setattr(device, "dsl_target_error", lambda: reason)
+    for kind, spec in _rows():
+        assert _probe(kind)(spec.capabilities, legal_facts(kind, spec.capabilities, **band_unmasked())) == reason, spec.name
 
 
 def test_band_support_rejects_unknown_or_empty_axis_claims():

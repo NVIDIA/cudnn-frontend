@@ -477,9 +477,10 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
 
 def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]:
     """Config for ``sm100/d128_f16_single_q/kernel.py`` at ``d_flavor=64`` -- the d64
-    flavor at ``cta_mma=1``.  Backstop, like every ``make_cfg_*``."""
-    if params.decode_quad:
-        raise ValueError("single-Q configuration cannot select the quadrant implementation")
+    flavor at ``cta_mma=1``.  Backstop, like every ``make_cfg_*``.  Under ``batch_invariant``, ``decode_quad`` selects
+    the class's quadrant placement (``kernel.BI_QUAD``); the non-BI quadrant softmax is ``sm100/d64_f16_quadrant``."""
+    if params.decode_quad and not (params.batch_invariant and params.early_q and not params.thd_varlen):
+        raise ValueError("single-Q configuration runs the quadrant form only as the batch-invariant placement (early Q, not THD)")
     _validate_params("d64", params)
     if not params.decode_tile:
         raise ValueError("d64 decode: this tile is selected by decode_tile=True (the d64 prefill leg also runs cga1)")
