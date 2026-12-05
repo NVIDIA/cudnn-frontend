@@ -3600,6 +3600,11 @@ def sm100_paged_tail_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]
     group = facts.h_q // facts.h_kv
     pack = group > 1
     cga = SM100_PAGED_TAIL_SPLIT_CGA[d_shape]
+    sched = SCHED_NATURAL if d_shape in SM100_PAGED_PACKED_SPLIT_CGA else SCHED_LPT
+    if d_shape == (128, 128) and facts.device_cc in SM100_DEVICE_SPLIT_CCS:
+        splits, pack = sm100_paged_d128_split_class(facts)
+        knobs = SdpaFwdKnobs(sched_policy=sched, tile_m=128, tile_n=128, cga=cga, pack_gqa=pack, split_kv=splits)
+        return (splits, pack) if splits > 1 and mismatch(caps, facts, knobs) is None else (1, False)
     q_tiles = _ceil_div(facts.s_q * (group if pack else 1), 128)
     units = facts.b * (facts.h_kv if pack else facts.h_q) * q_tiles
     slots = facts.device_sm_count // cga
@@ -3615,7 +3620,6 @@ def sm100_paged_tail_split_choice(caps: Capabilities, facts) -> Tuple[int, bool]
     if not counts:
         return 1, False
     splits = min(counts, key=lambda s: (SM100_PAGED_TAIL_SPLIT_PARTIAL_COST * units * s / slots + kv_tiles / s, s))
-    sched = SCHED_NATURAL if d_shape in SM100_PAGED_PACKED_SPLIT_CGA else SCHED_LPT
     knobs = SdpaFwdKnobs(sched_policy=sched, tile_m=128, tile_n=128, cga=cga, pack_gqa=pack, split_kv=splits)
     return (splits, pack) if mismatch(caps, facts, knobs) is None else (1, False)
 
@@ -3666,6 +3670,45 @@ def _d128_thd_split_wave_choice(facts, *, extra_waves: int = 1, prefer_pack: boo
             _, splits, _, pack = min(choices)
             return splits, pack
     return 1, False
+
+
+# SM100 / SM103 paged D128 THD: placement decides split on/off and packing per declared class; the kernel chooses the count
+# per launch from the live lengths (SPLIT_KV_RUNTIME). One-tile chunks (s_q <= 128) always split: the device rule floors the
+# count at 2 when the live batch fills the GPU.
+SM100_DEVICE_SPLIT_CCS = frozenset({(10, 0), (10, 3)})
+
+
+def sm100_paged_d128_device_split_domain(caps: Capabilities, facts) -> bool:
+    """The graphs whose split plans take SPLIT_KV_RUNTIME (engines.mismatch admits it on the single-Q implementation only)."""
+    return (
+        caps.sm_lo == 100
+        and not caps.batch_invariant
+        and facts.device_cc in SM100_DEVICE_SPLIT_CCS
+        and facts.thd
+        and facts.has_paged_kv
+        and (facts.d_qk, facts.d_v) == (128, 128)
+    )
+
+
+def sm100_paged_d128_split_class(facts) -> Tuple[int, bool]:
+    """(2, packing) when the class splits, else (1, False). Packing takes the grid with fewer Q tiles for the declared S_q
+    (a tie stays unpacked). A longer chunk splits when two partitions per unit fit its wave budget (three waves from 4K
+    keys); a long cache or GQA16 also refuses more waves than partitions."""
+    kv_tiles = _ceil_div(facts.s_kv, 128)
+    if kv_tiles < 8:
+        return 1, False
+    group = facts.h_q // facts.h_kv
+    pack = group > 1 and _ceil_div(facts.s_q * group, 128) * facts.h_kv < _ceil_div(facts.s_q, 128) * facts.h_q
+    if facts.s_q <= 128:
+        return 2, pack
+    sm_count = facts.device_sm_count or 128
+    units = _d128_thd_split_units(facts, group if pack else 1)
+    waves = 3 if facts.s_kv >= 4096 else 1
+    if not units or 2 * units > waves * sm_count:
+        return 1, False
+    if (facts.s_kv > 16384 or group == 16) and _ceil_div(2 * units, sm_count) > 2:
+        return 1, False
+    return 2, pack
 
 
 # Paged D128 GQA prefix envelope on the parts its study timed, sm103_paged_d128_envelope_20261112: pages 32 / 64, b <= 16, s_q 16-63
@@ -3762,19 +3805,7 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     if not (d128 or _sm107_paged_d64_split_domain(caps, facts)):
         return 1, False
     if caps.sm_lo == 100:
-        # Packed tiles can remove a partial-wave tail. Preserve first-wave
-        # wins; otherwise compare up to three waves. Short loops stay on
-        # their first-wave policy to amortize setup and combine.
-        splits, pack = _d128_thd_split_wave_choice(facts, extra_waves=3 if facts.s_kv >= 4096 else 1)
-        if splits > 1 and (facts.s_kv > 16384 or facts.h_q // facts.h_kv == 16):
-            group = facts.h_q // facts.h_kv if pack else 1
-            waves = _ceil_div(_d128_thd_split_units(facts, group) * splits, facts.device_sm_count or 128)
-            # The newly admitted family must not stretch a split over more
-            # waves than partitions. Keep useful three-wave/four-way splits,
-            # but avoid three-wave/two-way tails on smaller GPUs.
-            if waves > splits:
-                return 1, False
-        return splits, pack
+        return sm100_paged_d128_split_class(facts)
     # Rubin budget from the same declared packed-token capacity bound as Blackwell.
     # Never read runtime sequence lengths here.
     kv_tiles = _ceil_div(facts.s_kv, 128)
@@ -4093,6 +4124,9 @@ def _knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
         unique.insert(
             0, replace(base, cga=1, pack_gqa=nonpaged_packed, split_kv=nonpaged_splits, sched_policy=SCHED_NATURAL if caps.sm_lo == 107 else SCHED_LPT)
         )
+    if sm100_paged_d128_device_split_domain(caps, facts):
+        # The split count is not a placement axis here: the kernel picks it per launch from the live lengths.
+        unique = list(dict.fromkeys(replace(knobs, split_kv=2, split_kv_runtime=True) if (knobs.split_kv or 1) > 1 else knobs for knobs in unique))
     if caps.sm_lo == 90 and facts.has_bias:
         # The SM90 bias leg is unsplit and unpacked (mismatch's SM90 bias block): drop the split and packed sets it would
         # refuse and keep one unsplit, unpacked set, or a graph whose every set splits or packs (short-Q GQA over a long

@@ -303,9 +303,12 @@ class SdpaFwdKnobs:
     # Batch-invariant rows only: run each absolute KV chunk in its own CTA and fold them with the ordered fixup (True), or
     # fold every chunk in the row's CTA (None / False). The same bits either way; split_kv then is the chunk count.
     kv_chunk_split: Optional[bool] = None
+    # The engine chooses the split count at execute from the live sizes (True); split_kv then only marks the split path.
+    # None / False: split_kv is the count, as recorded.
+    split_kv_runtime: Optional[bool] = None
 
     # The 0/1 knobs: a public record carries them as ints, the native field is a bool.
-    _BOOL_KNOBS = ("pack_gqa", "cluster_reduce", "kv_chunk_split")
+    _BOOL_KNOBS = ("pack_gqa", "cluster_reduce", "kv_chunk_split", "split_kv_runtime")
 
     # field name -> cudnn.knob_type member name (resolved lazily: the compiled
     # module is not importable at class-definition time in every build).
@@ -320,6 +323,7 @@ class SdpaFwdKnobs:
         ("swap_ab", "SWAP_AB"),
         ("cluster_reduce", "CLUSTER_K_REDUCE"),
         ("kv_chunk_split", "KV_CHUNK_SPLIT"),
+        ("split_kv_runtime", "SPLIT_KV_RUNTIME"),
     )
 
     def to_public(self) -> dict:
@@ -2067,6 +2071,11 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         return "this engine serves sdpa() forward graphs only"
     if knobs is not None and not isinstance(knobs, SdpaFwdKnobs):
         return f"knob request is a {type(knobs).__name__}, not SdpaFwdKnobs — wrong operation's vocabulary"
+    if knobs is not None and knobs.split_kv_runtime and not _device_split_admits(capabilities, facts, knobs):
+        return (
+            "SPLIT_KV_RUNTIME=1 (the split count chosen on the device) is served by the SM100/SM103 half single-Q D128 THD split, "
+            "with SPLIT_KV > 1 marking the split path"
+        )
     if knobs is not None and knobs.kv_chunk_split and not capabilities.batch_invariant:
         return "KV_CHUNK_SPLIT=1 (one absolute KV chunk per CTA) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:
@@ -5467,6 +5476,15 @@ def _epilogue_gate_ctor_kwargs(facts: "ga.SdpaGraphFacts", ctor_params: frozense
     return out
 
 
+def _device_split_admits(capabilities, facts, knobs) -> bool:
+    """SPLIT_KV_RUNTIME's domain (heuristics.sm100_paged_d128_device_split_domain) on a split plan. Of the implementations only
+    the single-Q contract serves it; the policy row, which names no implementation, generates it for that one."""
+    from .heuristics import sm100_paged_d128_device_split_domain
+    from .kernels.sm100.d128_f16_single_q.contract import NAME as _single_q
+
+    return capabilities.implementation in ("", _single_q) and (knobs.split_kv or 1) > 1 and sm100_paged_d128_device_split_domain(capabilities, facts)
+
+
 def lower_dsl_prefill(
     spec: EngineSpec,
     facts: "ga.SdpaGraphFacts",
@@ -5564,6 +5582,7 @@ def lower_dsl_prefill(
         cga=getattr(selected_kernel, "cta_group", knobs.cga if knobs is not None else None),
         pack_gqa=knobs.pack_gqa if knobs is not None else None,
         split_kv=knobs.split_kv if knobs is not None else None,
+        **({"split_kv_runtime": True} if knobs is not None and knobs.split_kv_runtime else {}),
         # Fix the work-item form before the adapter computes bias budgets.
         # Deferring this to configure_params would validate the default body
         # and only later substitute the explicitly selected one.
