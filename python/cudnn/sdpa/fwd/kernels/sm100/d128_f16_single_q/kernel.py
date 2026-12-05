@@ -2107,6 +2107,7 @@ def _softmax_kv_body_bi_quad(
     warp_w,
     sAlpha=None,
     kv_left=None,
+    key_mask_at=None,
     sBiX=None,
 ):
     """Per-iter kv body of the batch-invariant quadrant placement (see BI_QUAD): the row step of
@@ -2144,7 +2145,13 @@ def _softmax_kv_body_bi_quad(
     col0 = warp_w * cutlass.Int32(BLOCK)
 
     blk_S = nvvm.tcgen05_ld("32x32b", nvvm.make_tmem_ptr(s_addr_base + col0, cutlass.Float32), num=BLOCK)
-    if cutlass.const_expr(apply_mask):
+    if cutlass.const_expr(apply_mask or key_mask_at is not None):
+        keep = None
+        if cutlass.const_expr(key_mask_at is not None):
+            # This warp's key block: its BLOCK // 32 keep words of the tile.
+            km, km_b, km_r = key_mask_at
+            w0 = kv_loop * cutlass.Int32(CFG.TILE_N // 32) + warp_w * cutlass.Int32(BLOCK // 32)
+            keep = tuple(cutlass.Uint32(km[km_b, km_r, w0 + cutlass.Int32(i)]) for i in range(BLOCK // 32))
         causal_diag = eff_seqlen_kv - eff_seqlen_q if cutlass.const_expr(CFG.BOTTOM_RIGHT) else None
         blk_S = apply_mask_chunk(
             blk_S,
@@ -2158,6 +2165,7 @@ def _softmax_kv_body_bi_quad(
             causal_diag=causal_diag,
             mask_value=float("-inf"),
             window_right=CFG.WINDOW_RIGHT,
+            keep_words=keep,
         )
 
     # The row's raw max: max is exact, so the four block maxima fold to the full-row value.
@@ -2335,8 +2343,9 @@ def _softmax_warp_group(
                     leader_cta_id,
                     warp_w,
                     sAlpha,
-                    bounds.left,
-                    key_mask_at,
+                    kv_left=bounds.left,
+                    key_mask_at=key_mask_at,
+                    sBiX=sBiX,
                 )
         elif cutlass.const_expr(CFG.MASK_FLAGS == MASK_NONE):
             for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
@@ -2358,8 +2367,8 @@ def _softmax_warp_group(
                     leader_cta_id,
                     warp_w,
                     sAlpha,
-                    bounds.left,
-                    sBiX,
+                    kv_left=bounds.left,
+                    sBiX=sBiX,
                 )
         else:
             for kv_loop in cutlass.range(bounds.left, bounds.unmasked_lo, 1, unroll=1):
@@ -2381,8 +2390,8 @@ def _softmax_warp_group(
                     leader_cta_id,
                     warp_w,
                     sAlpha,
-                    bounds.left,
-                    sBiX,
+                    kv_left=bounds.left,
+                    sBiX=sBiX,
                 )
             for kv_loop in cutlass.range(bounds.unmasked_lo, bounds.unmasked_hi, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
@@ -2403,8 +2412,8 @@ def _softmax_warp_group(
                     leader_cta_id,
                     warp_w,
                     sAlpha,
-                    bounds.left,
-                    sBiX,
+                    kv_left=bounds.left,
+                    sBiX=sBiX,
                 )
             for kv_loop in cutlass.range(bounds.unmasked_hi, bounds.right, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
@@ -2425,8 +2434,8 @@ def _softmax_warp_group(
                     leader_cta_id,
                     warp_w,
                     sAlpha,
-                    bounds.left,
-                    sBiX,
+                    kv_left=bounds.left,
+                    sBiX=sBiX,
                 )
 
         # End-of-kv: publish (total_max, total_sum_final) to TMEM Stats — corr reads it for LSE.

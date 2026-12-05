@@ -1203,10 +1203,35 @@ def test_key_mask_rows_keep_their_bits(d):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("d", [128, 256])
+def test_key_mask_with_a_sink_over_padded_queries(d):
+    """key_mask, a finite sink and padded query lengths on paged multi-token decode: every plan, the split ones whose
+    combine folds the sink and keeps the padded rows dead included, matches FP64; the keyless row stores O = +0 and the
+    sink logit as Stats."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, _lengths_for(d))
+    n0, n1 = _lengths_for(d)[:2]
+    sink = torch.linspace(-0.75, 0.9375, H_Q, device="cuda")
+    segments = [(0, n0 - 4, n0), (1, n1 - 2, n1), (2, 34, 40)]
+    run = _dense(reqs, segments, d, dtype, sink=sink, page=16, key_mask=_tree_key_mask)
+    splits = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for plan in run.plans}
+    assert 1 in splits, splits
+    exact = _reference(reqs, d, sink=sink, key_mask=_tree_key_mask)
+    for plan in run.plans:
+        rows = run.launch(plan)
+        name = run.g.get_plan_name_at_index(plan)
+        o, st = rows[(2, 37)]
+        assert torch.equal(_bits(o), _bits(torch.zeros_like(o))), f"{name}: a keyless row's O is +0"
+        assert torch.equal(st, sink), f"{name}: a keyless row's Stats is its sink logit"
+        assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) < 2e-2, name
+        assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items()) < 1e-4, name
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
 def test_key_mask_declines_thd_queries():
     """key_mask serves dense or padded queries: a THD graph that binds one gets no plan from the note."""
     dtype, d = torch.bfloat16, 128
-    reqs = _problem(dtype, d, lengths=(300, 64))
     g, vp = _graph(dtype), {}
     q = g.tensor(dim=[2, H_Q, 300, d], stride=[300 * H_Q * d, d, H_Q * d, 1], data_type=_io(dtype))
     _ragged(g, q, H_Q * d, [0, 300, 364], vp)

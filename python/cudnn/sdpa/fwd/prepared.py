@@ -1799,6 +1799,9 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         o_strides,
         lse_strides,
         *ragged_args,
+        # The native binder's order: the combine folds a split sink, and over padded queries also takes the Q lengths.
+        *((facts["sinks"].ptr,) if spec.has_sink and spec.quant is None else ()),
+        *((facts["seq_q_lens"].ptr,) if getattr(spec, "combine_q_lens", False) and spec.quant is None else ()),
         stream,
         *((facts["seq_q_lens"].ptr,) if getattr(spec, "ragged_q_lens", 0) else ()),
     )
