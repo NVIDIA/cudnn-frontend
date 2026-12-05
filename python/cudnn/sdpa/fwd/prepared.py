@@ -376,7 +376,7 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     put("n_pages", 0)
     put("gate_ptr", None)  # gate-capable hosts declare the slots; a GATED plan's binder fills both per call (s.gate_expect)
     put("gate_strides", (0, 0, 0))
-    # Score side outputs: the dense-only slots of the shared host entry; a THD build never binds them (compile() declines).
+    # Score side outputs: absent unless the plan declares them; the binder fills them per call (SM90 THD score plans).
     put("score_max_ptr", None)
     put("score_sum_exp_ptr", None)
     put("score_max_strides", (0, 0, 0))
@@ -569,13 +569,17 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
     pack, unread = _pybind_module._read_buffer_sequence(buffers)
     for index in unread:
         _set_native_fact(pack, index, facts_of_tensor(buffers[index]))
-    if lse_bhs_geometry is not None and buffers[6] is not None:
-        lse = pack._facts_as((6,), BufferFacts, _DTYPE_BY_CODE)[0]
+    if lse_bhs_geometry is not None:
         shape, strides = lse_bhs_geometry
-        if len(lse.shape) == 3 and lse.shape == shape and lse.strides[1:] == strides[1:]:
-            # Standalone BHS and packed TH1 can have identical shapes at S=1.
-            # Disambiguate metadata using the declaration, without a tensor view.
-            _set_native_fact(pack, 6, lse._replace(shape=(*lse.shape, 1), strides=(*lse.strides, 1)))
+        # The score outputs share Stats' layout, so they take the same (B, H, S) -> (B, H, S, 1) rewrite.
+        for index in (6, prefix, prefix + 1):
+            if buffers[index] is None:
+                continue
+            lse = pack._facts_as((index,), BufferFacts, _DTYPE_BY_CODE)[0]
+            if len(lse.shape) == 3 and lse.shape == shape and lse.strides[1:] == strides[1:]:
+                # Standalone BHS and packed TH1 can have identical shapes at S=1.
+                # Disambiguate metadata using the declaration, without a tensor view.
+                _set_native_fact(pack, index, lse._replace(shape=(*lse.shape, 1), strides=(*lse.strides, 1)))
     if gate_index >= 0:
         return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale, gate_index)
     return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale)

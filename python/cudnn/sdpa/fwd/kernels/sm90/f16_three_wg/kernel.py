@@ -1532,12 +1532,14 @@ class SM90FusedMultiHeadAttentionForward:
                 row_lse = cutlass.Array(cutlass.Float32, 2, alignment=8)
                 row_lse.store((-cutlass.Float32.inf, -cutlass.Float32.inf))
                 row_sum_inv_values, row_lse_values = row_sum_inv.load(0, 2), row_lse.load(0, 2)
-                # Score side outputs (natural units): a row without a visible key stores (-inf, 0).
-                row_smax = cutlass.Array(cutlass.Float32, 2, alignment=8)
-                row_ssum = cutlass.Array(cutlass.Float32, 2, alignment=8)
-                row_smax.store((-cutlass.Float32.inf, -cutlass.Float32.inf))
-                row_ssum.store((0.0, 0.0))
-                row_smax_values, row_ssum_values = row_smax.load(0, 2), row_ssum.load(0, 2)
+                # Score side outputs (natural units): a row without a visible key stores (-inf, 0). Traced only when
+                # the plan declares one, so a plan without them generates the same code as before.
+                if cutlass.const_expr(score_max is not None or score_sum_exp is not None):
+                    row_smax = cutlass.Array(cutlass.Float32, 2, alignment=8)
+                    row_ssum = cutlass.Array(cutlass.Float32, 2, alignment=8)
+                    row_smax.store((-cutlass.Float32.inf, -cutlass.Float32.inf))
+                    row_ssum.store((0.0, 0.0))
+                    row_smax_values, row_ssum_values = row_smax.load(0, 2), row_ssum.load(0, 2)
                 if work.iterations > 0:
                     # Stable references for this WG1 unit; mutable contents keep their
                     # owners. Keep the context inside this arm, away from control-flow
@@ -1675,7 +1677,8 @@ class SM90FusedMultiHeadAttentionForward:
                             value = cutlass.Float32(-cutlass.Float32.inf) if trimmed[row_half] else value
                         row_sum_inv[row_half], row_lse[row_half] = inv, value
                     row_sum_inv_values, row_lse_values = row_sum_inv.load(0, 2), row_lse.load(0, 2)
-                    row_smax_values, row_ssum_values = row_smax.load(0, 2), row_ssum.load(0, 2)
+                    if cutlass.const_expr(score_max is not None or score_sum_exp is not None):
+                        row_smax_values, row_ssum_values = row_smax.load(0, 2), row_ssum.load(0, 2)
                     # The inverse carries the sink normalization, so WG2's O half folds
                     # identically.
                     if local_tid % 4 == 0:

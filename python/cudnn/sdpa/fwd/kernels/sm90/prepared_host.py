@@ -312,7 +312,7 @@ def _launch(
     split_partials: cutlass.Constexpr[bool] = False,
     scores=None,
 ):
-    """Build the kernel's views and launch it; traced inside :func:`host` or :func:`host_bias`."""
+    """Build the kernel's views and launch it; traced inside :func:`host`, :func:`host_bias` or :func:`host_scores`."""
     # Dense extents and the THD batch are fixed by this tile's scheduler. Packed
     # capacities, strides, addresses, lengths and the unit envelope remain per-call.
     _, _, _, sq, skv, _ = problem_size

@@ -70,6 +70,9 @@ def _run_padded_full(
     handles=False,
     scores=None,
     inputs=None,
+    d_qk=None,
+    d_v=None,
+    stats_log2=False,
 ):
     """Build and execute a padded THD forward graph on the SM90 row; returns the packed Q/K/V,
     the O (and Stats) storage and the per-port geometry. ``stats`` is None, ``"token_major"``
@@ -80,11 +83,13 @@ def _run_padded_full(
     outputs, which share the Stats port's offsets (storage ``stor["score_max"]`` / ``stor["score_sum_exp"]``). The fourth value
     is None, or with ``handles`` the graph, its variant pack, workspace, offset and length tensors
     and token strides, for a caller that re-executes or captures the plan. ``inputs`` gives the packed Q/K/V by port
-    instead of random data."""
+    instead of random data. ``d_qk`` / ``d_v`` (default the module's D) set the Q/K and V/O head dims; ``stats_log2``
+    asks for base-2 Stats."""
     dev = "cuda"
     gen = torch.Generator(device=dev).manual_seed(seed)
     b = len(lens_q)
-    d = _D
+    d = d_qk or _D
+    dims = {"q": d, "k": d, "v": d_v or d, "o": d_v or d}
     io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
     lead = lead or {}
     geom = {
@@ -98,18 +103,18 @@ def _run_padded_full(
     packed, stor = {}, {}
     for port in ("q", "k", "v"):
         lens = lens_q if port == "q" else lens_kv
-        packed[port] = inputs[port] if inputs is not None else torch.randn(sum(lens), heads[port], d, generator=gen, device=dev, dtype=dtype)
+        packed[port] = inputs[port] if inputs is not None else torch.randn(sum(lens), heads[port], dims[port], generator=gen, device=dev, dtype=dtype)
         rows = tot[port] + max(s_max_q, s_max_kv) + slack
         if gap == "nan":
-            buf = torch.full((rows, heads[port], d), float("nan"), device=dev, dtype=dtype)
+            buf = torch.full((rows, heads[port], dims[port]), float("nan"), device=dev, dtype=dtype)
         else:
-            buf = torch.randn(rows, heads[port], d, generator=gen, device=dev, dtype=dtype) * 4
+            buf = torch.randn(rows, heads[port], dims[port], generator=gen, device=dev, dtype=dtype) * 4
         cu = 0
         for i, n in enumerate(lens):
             buf[geom[port][0][i] : geom[port][0][i] + n] = packed[port][cu : cu + n]
             cu += n
         stor[port] = buf
-    stor["o"] = torch.full((tot["o"] + s_max_q + slack, h_q, d), _SENTINEL, device=dev, dtype=dtype)
+    stor["o"] = torch.full((tot["o"] + s_max_q + slack, h_q, dims["o"]), _SENTINEL, device=dev, dtype=dtype)
 
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     vp, t = {}, {}
@@ -139,8 +144,8 @@ def _run_padded_full(
             x.set_ragged_offset_multiplier(ts)
 
     for port, s_max in (("q", s_max_q), ("k", s_max_kv), ("v", s_max_kv)):
-        ts = heads[port] * d
-        t[port] = g.tensor(name=port, dim=[b, heads[port], s_max, d], stride=[s_max * ts, d, ts, 1], data_type=io)
+        ts = heads[port] * dims[port]
+        t[port] = g.tensor(name=port, dim=[b, heads[port], s_max, dims[port]], stride=[s_max * ts, dims[port], ts, 1], data_type=io)
         ragged(port, t[port], ts)
         vp[t[port]] = stor[port]
     # Score outputs: Stats' layout and Stats' ragged-offset tensor, whether or not the graph also asks for Stats.
@@ -174,9 +179,10 @@ def _run_padded_full(
         seq_len_kv=skv,
         **_mask_graph_kwargs(mask),
         **score_kwargs,
+        **({"stats_use_log2": True} if stats_log2 else {}),
     )
-    ts_o = h_q * d
-    o.set_output(True).set_dim([b, h_q, s_max_q, d]).set_stride([s_max_q * ts_o, d, ts_o, 1])
+    ts_o = h_q * dims["o"]
+    o.set_output(True).set_dim([b, h_q, s_max_q, dims["o"]]).set_stride([s_max_q * ts_o, dims["o"], ts_o, 1])
     ragged("o", o, ts_o)
     vp[o] = stor["o"]
     if stats is not None:
@@ -210,7 +216,7 @@ def _run_padded(*args, **kwargs):
     return _run_padded_full(*args, **kwargs)[:3]
 
 
-def _check(lens_q, lens_kv, packed, stor, geom, mask, stats=None, skip=(), scores=None):
+def _check(lens_q, lens_kv, packed, stor, geom, mask, stats=None, skip=(), scores=None, stats_log2=False):
     """Every sequence's O (and Stats) rows at its origin; nothing written outside them.
     Sequences in ``skip`` (deliberately bad offsets) are not compared, but their rows still
     count as live. ``scores`` is the layout of the score outputs, checked against an fp32 reference and, with Stats,
@@ -228,17 +234,18 @@ def _check(lens_q, lens_kv, packed, stor, geom, mask, stats=None, skip=(), score
             qb = packed["q"][cu_q : cu_q + nq].permute(1, 0, 2).unsqueeze(0)
             kb = packed["k"][cu_k : cu_k + nkv].permute(1, 0, 2).unsqueeze(0)
             vb = packed["v"][cu_k : cu_k + nkv].permute(1, 0, 2).unsqueeze(0)
-            ref, lse_ref = _ref_sdpa_full(qb, kb, vb, scale=1.0 / math.sqrt(_D), return_stats=True, **_mask_ref_kwargs(mask))
+            ref, lse_ref = _ref_sdpa_full(qb, kb, vb, scale=1.0 / math.sqrt(qb.shape[-1]), return_stats=True, **_mask_ref_kwargs(mask))
             got = stor["o"][o_starts[i] : o_starts[i] + nq].permute(1, 0, 2).unsqueeze(0)
             torch.testing.assert_close(got, ref, atol=5e-2, rtol=3e-2, msg=f"sequence {i}")
             if stats is not None:
                 rows = stor["stats"][st0 : st0 + nq].transpose(0, 1) if stats == "token_major" else stor["stats"][:, st0 : st0 + nq]
-                torch.testing.assert_close(rows, lse_ref[0], atol=2e-2, rtol=2e-2, msg=f"Stats of sequence {i}")
+                want = lse_ref[0] * (math.log2(math.e) if stats_log2 else 1.0)
+                torch.testing.assert_close(rows, want, atol=2e-2, rtol=2e-2, msg=f"Stats of sequence {i}")
         cu_q += nq
         cu_k += nkv
     assert (stor["o"][~live] == _SENTINEL).all(), "a gap or tail row of O was written"
     if scores is not None:
-        _check_scores(lens_q, lens_kv, packed, stor, geom, mask, scores, stats, skip)
+        _check_scores(lens_q, lens_kv, packed, stor, geom, mask, scores, stats, skip, stats_log2)
     if stats is not None:
         dead = stor["stats"][~st_live] if stats == "token_major" else stor["stats"][:, ~st_live]
         assert (dead == _SENTINEL).all(), "a gap or tail row of Stats was written"
@@ -249,11 +256,12 @@ def _score_rows(buf, layout, start, n):
     return buf[start : start + n].transpose(0, 1) if layout == "token_major" else buf[:, start : start + n]
 
 
-def _check_scores(lens_q, lens_kv, packed, stor, geom, mask, layout, stats, skip):
-    """score_max = scale * max_j s_j and score_sum_exp = sum_j exp(scale * s_j - score_max) per row, at the Stats origins;
-    the gaps and tails keep their sentinel."""
+def _check_scores(lens_q, lens_kv, packed, stor, geom, mask, layout, stats, skip, stats_log2=False):
+    """score_max = scale * max_j s_j and score_sum_exp = sum_j exp(scale * s_j - score_max) per row, at the Stats origins,
+    in natural units whatever ``stats_log2``; a row without a visible key holds (-inf, 0). The gaps and tails keep their
+    sentinel."""
     h_q, h_kv = stor["o"].shape[1], packed["k"].shape[1]
-    scale = 1.0 / math.sqrt(_D)
+    scale = 1.0 / math.sqrt(packed["q"].shape[-1])
     rows = stor["score_max"].shape[0 if layout == "token_major" else 1]
     live = torch.zeros(rows, dtype=torch.bool, device=stor["o"].device)
     cu_q = cu_k = 0
@@ -270,15 +278,17 @@ def _check_scores(lens_q, lens_kv, packed, stor, geom, mask, layout, stats, skip
                 sc = sc.masked_fill(cols > rows_i, float("-inf"))
             elif mask == "causal_br":
                 sc = sc.masked_fill(cols > rows_i + (nkv - nq), float("-inf"))
-            ref_max = sc.amax(-1)
-            ref_sum = torch.exp(sc - ref_max[..., None]).sum(-1)
+            ref_max = sc.amax(-1) if nkv else torch.full(sc.shape[:-1], float("-inf"), device=sc.device)
+            keyless = torch.isneginf(ref_max)
+            ref_sum = torch.exp(sc - ref_max.masked_fill(keyless, 0.0)[..., None]).sum(-1)
             got_max = _score_rows(stor["score_max"], layout, st0, nq)
             got_sum = _score_rows(stor["score_sum_exp"], layout, st0, nq)
             torch.testing.assert_close(got_max, ref_max, atol=3e-2, rtol=0, msg=f"score_max of sequence {i}")
             torch.testing.assert_close(got_sum, ref_sum, atol=0, rtol=5e-2, msg=f"score_sum_exp of sequence {i}")
             if stats is not None:
                 lse = _score_rows(stor["stats"], stats, st0, nq)
-                torch.testing.assert_close(lse, got_max + torch.log(got_sum), atol=1e-4, rtol=1e-4, msg=f"Stats of sequence {i}")
+                want = (got_max + torch.log(got_sum)) * (math.log2(math.e) if stats_log2 else 1.0)
+                torch.testing.assert_close(lse, want, atol=1e-4, rtol=1e-4, msg=f"Stats of sequence {i}")
         cu_q += nq
         cu_k += nkv
     for name in ("score_max", "score_sum_exp"):
@@ -352,6 +362,24 @@ def test_sm90_thd_score_outputs_masked(mask):
         _LENS_Q, _LENS_KV, pads, h_q=4, h_kv=2, mask=mask, dtype=torch.bfloat16, seed=1, gap="nan", stats="token_major", scores="token_major"
     )
     _check(_LENS_Q, _LENS_KV, packed, stor, geom, mask, stats="token_major", scores="token_major")
+
+
+def test_sm90_thd_score_outputs_keyless_rows():
+    """Rows without a visible key (bottom-right causal with more queries than keys, and a sequence with no keys)
+    store score_max = -inf and score_sum_exp = 0, and Stats stays score_max + ln(score_sum_exp)."""
+    lens_q, lens_kv = [130, 64, 7], [130, 20, 0]
+    pads = {"q": [5, 0, 9], "o": [5, 0, 9], "k": [3, 11, 0], "v": [3, 11, 0], "stats": [2, 7, 0]}
+    packed, stor, geom = _run_padded(lens_q, lens_kv, pads, mask="causal_br", gap="nan", stats="token_major", scores="token_major")
+    assert torch.isneginf(_score_rows(stor["score_max"], "token_major", geom["stats"][0][1], 44)).all()
+    _check_scores(lens_q, lens_kv, packed, stor, geom, "causal_br", "token_major", "token_major", ())
+
+
+def test_sm90_thd_score_outputs_reporter_dims_base2_stats():
+    """The #3085 graph class: d_qk 192 / d_v 128, bf16, causal, with base-2 Stats; the score outputs stay in natural units."""
+    pads = {"q": [5, 0, 9], "o": [5, 0, 9], "k": [3, 11, 0], "v": [3, 11, 0], "stats": [2, 7, 0]}
+    kw = dict(h_q=4, h_kv=4, mask="causal", dtype=torch.bfloat16, gap="nan", stats="token_major", scores="token_major", stats_log2=True)
+    packed, stor, geom = _run_padded(_LENS_Q, _LENS_Q, pads, d_qk=192, d_v=128, **kw)
+    _check(_LENS_Q, _LENS_Q, packed, stor, geom, "causal", stats="token_major", scores="token_major", stats_log2=True)
 
 
 @pytest.mark.parametrize("units", ["elements", "tokens"])
