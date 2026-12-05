@@ -1488,12 +1488,15 @@ init_pygraph_submodule(py::module_& m) {
         .def("select_numeric_notes", &PyGraph::select_numeric_notes)
         .def("select_behavior_notes", &PyGraph::select_behavior_notes)
         .def("deselect_workspace_greater_than", &PyGraph::deselect_workspace_greater_than)
-        .def("validate", &PyGraph::validate)
+        // Build steps touch no Python object, so they release the GIL; a native callback into
+        // Python (custom_reduction) re-acquires it.
+        .def("validate", &PyGraph::validate, py::call_guard<py::gil_scoped_release>())
         .def("key", &PyGraph::key)
-        .def("build_operation_graph", &PyGraph::build_operation_graph)
-        .def("create_execution_plans", &PyGraph::create_execution_plans)
+        .def("build_operation_graph", &PyGraph::build_operation_graph, py::call_guard<py::gil_scoped_release>())
+        .def("create_execution_plans", &PyGraph::create_execution_plans, py::call_guard<py::gil_scoped_release>())
         .def("create_execution_plan",
              &PyGraph::create_execution_plan,
+             py::call_guard<py::gil_scoped_release>(),
              R"pbdoc(
                 Gets the knob configurations available for the given engine.
                 Args:
@@ -1508,20 +1511,24 @@ init_pygraph_submodule(py::module_& m) {
                 Args:
                     engine_id (int): The ID of the engine to query knob configurations for.
             )pbdoc")
-        .def("check_support", &PyGraph::check_support)
+        .def("check_support", &PyGraph::check_support, py::call_guard<py::gil_scoped_release>())
         .def("build_plans",
              &PyGraph::build_plans,
+             py::call_guard<py::gil_scoped_release>(),
              py::arg("policy") = cudnn_frontend::BuildPlanPolicy_t::HEURISTICS_CHOICE)
         .def("build_plan_at_index",
              &PyGraph::build_plan_at_index,
+             py::call_guard<py::gil_scoped_release>(),
              py::arg("index"),
              R"pbdoc(
                 Build a plan at the given index.
                 Args:
                     index (int): The index of the plan to build.
             )pbdoc")
-        .def("build", (void (PyGraph::*)(std::vector<cudnn_frontend::HeurMode_t> const&))&PyGraph::build)
-        .def("build", (void (PyGraph::*)())&PyGraph::build)
+        .def("build",
+             (void (PyGraph::*)(std::vector<cudnn_frontend::HeurMode_t> const&))&PyGraph::build,
+             py::call_guard<py::gil_scoped_release>())
+        .def("build", (void (PyGraph::*)())&PyGraph::build, py::call_guard<py::gil_scoped_release>())
         .def("get_execution_plan_count",
              &PyGraph::get_execution_plan_count,
              R"pbdoc(
