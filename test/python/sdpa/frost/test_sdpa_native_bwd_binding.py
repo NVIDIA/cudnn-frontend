@@ -663,19 +663,22 @@ def test_gradient_overlap_uses_declared_graph_addresses(engine, shift, flat):
 @pytest.mark.parametrize("native_binding", [False, True])
 @pytest.mark.parametrize("token_stride", [16, 32])
 @pytest.mark.parametrize("pair", [("dq", "dk"), ("dk", "dv")])
-def test_bucketed_gradients_are_checked_pairwise_on_every_row(native_binding, token_stride, pair):
+@pytest.mark.parametrize("bucketed", ["all", "first"])
+def test_bucketed_gradients_are_checked_pairwise_on_every_row(native_binding, token_stride, pair, bucketed):
     """THD gradients bound below their declared capacity (``min_span``): pairs are compared by their bound extents and
-    declared runs, on a row outside the native list."""
+    declared runs, on a row outside the native list. With one bucketed gradient, its full-span peers are compared too."""
     spec, _, facts, _, frames = _fixture("sm100", features=False)
     shape, strides, live = (1, 8, 2, 8), (8 * token_stride, token_stride, 8, 1), 3
     span, bound = 1 + 7 * token_stride + 15, 1 + (live - 1) * token_stride + 15
     ops = list(spec.operands)
+    first, second = pair
     for role in ("dq", "dk", "dv"):
         i = spec.roles.index(role)
-        ops[i] = replace(ops[i], shape=shape, strides=strides, span=span, min_span=1)
-        facts[role] = facts[role]._replace(shape=(live, 2, 8), strides=(token_stride, 8, 1), span=bound)
+        tight = bucketed == "all" or role == first
+        ops[i] = replace(ops[i], shape=shape, strides=strides, span=span, min_span=1 if tight else -1)
+        rows = live if tight else 8
+        facts[role] = facts[role]._replace(shape=(rows, 2, 8), strides=(token_stride, 8, 1), span=bound if tight else span)
     spec = replace(spec, name="sdpa_bwd_sm100_d128", operands=tuple(ops), native_binding=native_binding)
-    first, second = pair
     itemsize = ops[spec.roles.index(first)].itemsize
 
     def bind(offset_bytes):

@@ -29,8 +29,8 @@ class SdpaBwdBinder : private FixedSdpaOperands {
     // Native SM80 and large-head chains write gradients directly. Their declared address sets must be
     // disjoint, including after rebinding raw graph pointers. Bounding spans
     // alone cannot distinguish legal interleaved Q/K/V gradient storage.
-    // A gradient bound below its declared capacity is checked here on every row: the launch guards see
-    // only its first element.
+    // When any gradient is bound below its declared capacity, every gradient is checked here on every
+    // row: the launch guards see only that gradient's first element.
     struct Output {
         size_t index;
         int64_t block, period = 0;
@@ -130,6 +130,15 @@ class SdpaBwdBinder : private FixedSdpaOperands {
         if (roles.size() < ops.size() || declared.size() < ops.size()) invalid("invalid backward operand declarations");
         operands_.reserve(ops.size());
         carriers_.reserve(ops.size());
+        bool bucketed = false;
+        for (size_t i = 0; i < ops.size(); ++i) {
+            const auto value = ops[i];
+            if (!value.is_none() && (roles[i] == "dq" || roles[i] == "dk" || roles[i] == "dv") &&
+                py::hasattr(value, "min_span")) {
+                const auto min_span = py::cast<int64_t>(value.attr("min_span"));
+                bucketed |= min_span >= 0 && min_span < py::cast<int64_t>(value.attr("span"));
+            }
+        }
         for (size_t i = 0; i < ops.size(); ++i) {
             const auto value = ops[i];
             Carrier carrier;
@@ -148,8 +157,7 @@ class SdpaBwdBinder : private FixedSdpaOperands {
             if (!value.is_none() && py::cast<int64_t>(value.attr("itemsize")) != operands_.back().bits / 8)
                 invalid("operand dtype and element width disagree");
             if (!value.is_none() &&
-                (name_ == "sdpa_bwd_sm80" || name_ == "sdpa_bwd_sm100" || name_ == "sdpa_bwd_sm107_d512" ||
-                 operands_.back().required < operands_.back().bytes) &&
+                (name_ == "sdpa_bwd_sm80" || name_ == "sdpa_bwd_sm100" || name_ == "sdpa_bwd_sm107_d512" || bucketed) &&
                 (roles[i] == "dq" || roles[i] == "dk" || roles[i] == "dv")) {
                 auto shape   = py::cast<std::vector<int64_t>>(value.attr("shape"));
                 auto strides = py::cast<std::vector<int64_t>>(value.attr("strides"));
