@@ -1710,6 +1710,8 @@ cudnn.ops.hstu_lmsd_backward
 cudnn.ops.hstu_lmsd_backward_jax
 cudnn.ops.hstu_lmsd_forward
 cudnn.ops.hstu_lmsd_forward_jax
+cudnn.ops.kda_cp_backward
+cudnn.ops.kda_cp_forward
 cudnn.ops.kimi_delta_attention_backward_jax
 cudnn.ops.kimi_delta_attention_forward_jax
 cudnn.ops.kimi_delta_attention_summary_backward_jax
@@ -1751,6 +1753,7 @@ cudnn.ops.nsa.top_k_reduction_forward_jax
 cudnn.ops.nvfp4_block_scale_dequantize_forward
 cudnn.ops.nvfp4_block_scale_quantize_forward
 cudnn.ops.nvfp4_quantize_forward
+cudnn.ops.prepare_kda_cp
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward
 cudnn.ops.qsa_forward
