@@ -2116,11 +2116,11 @@ _SM100_MXFP8_D128_CGA1_MAX_WALK = 2048
 
 
 def _sm100_mxfp8_d128_unpacked_causal_cga1(caps: Capabilities, facts) -> bool:
-    """Dense causal MXFP8 d128 on B200 whose group cannot pack (MHA, or a ratio that does not divide the tile) and whose
-    256-row cga1 grid fills at least one wave: these run cga1 with LPT_L2, measured faster than the cga2 / LPT pair on
-    B200 (O bit-identical across the knobs).  Packed groups keep the pair and LPT, which is faster there; sub-wave grids
-    keep the pair.  cc 10.3, windows and non-causal graphs are unmeasured and keep the rules below."""
-    if not (caps.sm_lo == 100 and facts.device_cc == (10, 0) and facts.is_mxfp8 and _selected_d_shape(caps, facts) == (128, 128)):
+    """Dense causal MXFP8 d128 on the SM100 row whose group cannot pack (MHA, or a ratio that does not divide the tile)
+    and whose 256-row cga1 grid fills at least one wave: these run cga1 with LPT_L2, measured faster than the cga2 / LPT
+    pair on B200 and B300 (O bit-identical across the knobs).  Packed groups keep the pair and LPT, which is faster
+    there; sub-wave grids keep the pair.  Windows and non-causal graphs are unmeasured and keep the rules below."""
+    if not (caps.sm_lo == 100 and facts.is_mxfp8 and _selected_d_shape(caps, facts) == (128, 128)):
         return False
     if not facts.causal or facts.window_left is not None or facts.thd or facts.has_paged_kv:
         return False
