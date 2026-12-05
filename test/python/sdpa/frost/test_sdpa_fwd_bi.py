@@ -33,6 +33,8 @@ THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if T
 DECODE_PLAN_DIMS = {100: (256,), 103: (256,)}.get(_SM, ())
 # Head dims whose class takes FP8 K/V (widened exactly into the half KV ring; the caller folds the scales).
 FP8_KV_DIMS = {100: (64, 128), 103: (64, 128)}.get(_SM, ())
+# Head dims whose class takes NVFP4 K/V (E2M1 values times their E4M3 block scales, widened exactly into the half KV ring).
+NVFP4_KV_DIMS = {100: (64, 128), 103: (64, 128)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
 # D256 folds 2048-key chunks: its requests cross them (and the merged-O scratch's merges).
@@ -70,6 +72,65 @@ def _problem(dtype, d, lengths=LENGTHS, seed=1234, kv_dtype=None):
         q, k, v = (torch.randn(n, h, w, generator=gen, device="cuda", dtype=torch.float32) for h, w in ((H_Q, dq), (H_KV, dq), (H_KV, dv)))
         reqs.append((q.to(dtype), k.to(kv_dtype), v.to(kv_dtype)))
     return reqs
+
+
+# The E2M1 code points: code c is ``_E2M1[c]`` (sign in bit 3).
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+# An E4M3 NaN: the scale of every spare NVFP4 row, so the row reads NaN as the half pools' spare rows do.
+_E4M3_NAN = 0x7F
+
+
+def _nvfp4_problem(dtype, d, lengths=LENGTHS, seed=1234):
+    """Per request (Q, K, V) with K and V the exact half values of an NVFP4 cache, and per request the cache itself:
+    ``((K codes, K scales), (V codes, V scales))``, one E2M1 code per value and one E4M3 scale per 16 d elements."""
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    dq, dv = _dims(d)
+    points = torch.tensor(_E2M1, device="cuda")
+    reqs, quant = [], []
+    for n in lengths:
+        q = torch.randn(n, H_Q, dq, generator=gen, device="cuda").to(dtype)
+        kv, cache = [], []
+        for w in (dq, dv):
+            codes = torch.randint(0, 16, (n, H_KV, w), generator=gen, device="cuda", dtype=torch.uint8)
+            exponent = torch.randint(-5, 0, (n, H_KV, w // 16), generator=gen, device="cuda")
+            mantissa = torch.randint(0, 8, (n, H_KV, w // 16), generator=gen, device="cuda")
+            scales = (torch.exp2(exponent.float()) * (1 + mantissa / 8)).to(torch.float8_e4m3fn)
+            # e2m1 * e4m3 is exact in either half type.
+            kv.append((points[codes.long()] * scales.float().repeat_interleave(16, -1)).to(dtype))
+            cache.append((codes, scales))
+        reqs.append((q, *kv))
+        quant.append(tuple(cache))
+    return reqs, quant
+
+
+def _nvfp4_nodes(g, codes, scales, vp):
+    """An NVFP4 operand: the FP4_E2M1 node over its byte container (two codes per byte, low nibble first, in the codes'
+    own layout) and the E4M3 scale node."""
+    node = g.tensor(dim=list(codes.shape), stride=list(codes.stride()), data_type=cudnn.data_type.FP4_E2M1)
+    order = sorted(range(codes.dim()), key=lambda i: -codes.stride(i))
+    storage = codes.permute(order)
+    vp[node] = (storage[..., 0::2] | (storage[..., 1::2] << 4)).permute([order.index(i) for i in range(codes.dim())])
+    sf = g.tensor_like(scales)
+    vp[sf] = scales
+    return node, sf
+
+
+def _nvfp4_store(shape, d):
+    """Zero codes under NaN scales: an NVFP4 store whose every row reads NaN until written."""
+    codes = torch.zeros(*shape, d, dtype=torch.uint8, device="cuda")
+    scales = torch.full((*shape, d // 16), _E4M3_NAN, dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    return codes, scales
+
+
+def _v_sf_swizzle(scales):
+    """A paged V's block scales ``(pages, heads, page, n)`` in the 4-token swizzle: within each group of four tokens of a page
+    and head, block ``b`` of token ``t`` moves to token ``(t // 4) * 4 + b // (n / 4)``, block ``(b % (n / 4)) * 4 + t % 4``."""
+    n = scales.shape[-1]
+    t = torch.arange(scales.shape[2], device=scales.device)[:, None]
+    b = torch.arange(n, device=scales.device)[None, :]
+    out = torch.empty_like(scales).view(torch.uint8)
+    out[:, :, (t // 4) * 4 + b // (n // 4), (b % (n // 4)) * 4 + t % 4] = scales.view(torch.uint8)
+    return out.view(scales.dtype)
 
 
 def _graph(dtype):
@@ -211,14 +272,22 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, quant=None, nhd=False, v_sf_swizzled=False):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
-    segment's length NaN."""
+    segment's length NaN. ``quant`` (from :func:`_nvfp4_problem`) stores the requests' NVFP4 cache instead, its V block
+    scales in the 4-token swizzle with ``v_sf_swizzled``. The pages are HND ([page, head, row, d] in memory), or NHD
+    ([page, row, head, d]) with ``nhd``."""
     gen = torch.Generator().manual_seed(77)
     max_pages = max(-(-kv // page) for _, _, kv in segments)
     count = sum(-(-kv // page) for _, _, kv in segments) + 3
     order = torch.randperm(count, generator=gen).tolist()
-    pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda") for w, idx in zip(_dims(d), (1, 2))]
+    shape = (count, page, H_KV) if nhd else (count, H_KV, page)
+    if quant is None:
+        pools = [(torch.full((*shape, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda"),) for w, idx in zip(_dims(d), (1, 2))]
+    else:
+        pools = [_nvfp4_store(shape, w) for w in _dims(d)]
+    if nhd:
+        pools = [tuple(x.transpose(1, 2) for x in pool) for pool in pools]
     table = torch.full((len(segments), 1, max_pages, 1), count - 1, dtype=torch.int32)
     used = 0
     for i, (r, _, kv) in enumerate(segments):
@@ -228,22 +297,31 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
             table[i, 0, p, 0] = phys
             lo, hi = p * page, min(kv, (p + 1) * page)
             for pool, idx in zip(pools, (1, 2)):
-                pool[phys, :, : hi - lo] = reqs[r][idx][lo:hi].transpose(0, 1)
+                parts = (reqs[r][idx],) if quant is None else quant[r][idx - 1]
+                for store, x in zip(pool, parts):
+                    store[phys, :, : hi - lo] = x[lo:hi].transpose(0, 1)
     table = table.cuda()
-    nodes = {}
+    nodes, paging = {}, {}
+    if v_sf_swizzled:
+        pools[1] = (pools[1][0], _v_sf_swizzle(pools[1][1]))
+        paging["sf_v_swizzled"] = True
     for name, pool in zip(("k", "v"), pools):
-        nodes[name] = g.tensor_like(pool)
-        vp[nodes[name]] = pool
+        if quant is None:
+            nodes[name] = g.tensor_like(pool[0])
+            vp[nodes[name]] = pool[0]
+        else:
+            nodes[name], paging["sf_" + name] = _nvfp4_nodes(g, *pool, vp)
     tables = []
     for _ in range(2):
         t = g.tensor_like(table)
         vp[t] = table
         tables.append(t)
-    return nodes, dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=max_pages * page)
+    return nodes, dict(paging, paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=max_pages * page)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
-    """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V."""
+def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, quant=None, nhd=False, v_sf_swizzled=False):
+    """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V (HND pages, or NHD with ``nhd``).
+    ``quant`` (from :func:`_nvfp4_problem`) stores the requests' NVFP4 cache as K/V instead of their half values."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
     b = len(segments)
@@ -259,13 +337,20 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
     if page is None:
         kv = {}
         for idx, name, w in ((1, "k", dq), (2, "v", dv)):
-            store = torch.full((b, H_KV, s_kv, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda")
+            if quant is None:
+                stores = (torch.full((b, H_KV, s_kv, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda"),)
+            else:
+                stores = _nvfp4_store((b, H_KV, s_kv), w)
             for i, (r, _, n) in enumerate(segments):
-                store[i, :, :n] = reqs[r][idx][:n].transpose(0, 1)
-            kv[name] = g.tensor_like(store)
-            vp[kv[name]] = store
+                for store, x in zip(stores, (reqs[r][idx],) if quant is None else quant[r][idx - 1]):
+                    store[i, :, :n] = x[:n].transpose(0, 1)
+            if quant is None:
+                kv[name] = g.tensor_like(stores[0])
+                vp[kv[name]] = stores[0]
+            else:
+                kv[name], paging["sf_" + name] = _nvfp4_nodes(g, *stores, vp)
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, quant=quant, nhd=nhd, v_sf_swizzled=v_sf_swizzled)
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -324,29 +409,38 @@ def _layout():
 
 
 def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
-    reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype)
+    """``kv_dtype`` "nvfp4": the phases run over the requests' NVFP4 cache and must store the rows of the reference,
+    which runs over the cache's exact half values; NVFP4 K/V serves dense or padded queries only."""
+    if kv_dtype == "nvfp4":
+        reqs, quant = _nvfp4_problem(dtype, d, lengths=_lengths_for(d))
+    else:
+        reqs, quant = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype), None
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     kw = dict(sink=sink, window=window)
     reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
-    # Accuracy, against FP64.
+    # Accuracy, against FP64. NVFP4 values reach 6x their block scale, so its bound follows the output's magnitude.
     exact = _reference(reqs, d, sink, window)
     worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
     worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
-    assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) and worst_lse < 1e-4, (worst_o, worst_lse)
+    magnitude = max(1.0, max(o.abs().max().item() for o, _ in exact.values())) if quant is not None else 1.0
+    assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) * magnitude and worst_lse < 1e-4, (worst_o, worst_lse, magnitude)
     long_r = 0
     n = reqs[long_r][0].shape[0]
     chunked = [(long_r, 0, 300), (long_r, 300, 512), (long_r, 512, 700), (long_r, 700, n)]
     decode = [(long_r, p, p + 1) for p in sorted({0, 63, 64, 511, 512, 1023, 2047, 2048, 4095, n - 1} & set(range(n)))] + [(1, 516, 517)]
     mtp = [(long_r, 1020, 1025), (1, 513, 517), (2, 60, 64)]
     phases = {
-        "dense prefill, batch reversed": _dense(reqs, _full(reqs)[::-1], d, dtype, **kw),
-        "dense prefill over paged K/V": _dense(reqs, _full(reqs), d, dtype, page=16, **kw),
-        "chunked dense prefill": _dense(reqs, chunked, d, dtype, **kw),
-        "decode over paged K/V": _dense(reqs, decode, d, dtype, page=64, **kw),
-        "decode over dense K/V": _dense(reqs, decode, d, dtype, **kw),
-        "multi-token decode over paged K/V": _dense(reqs, mtp, d, dtype, page=8, **kw),
+        "dense prefill, batch reversed": _dense(reqs, _full(reqs)[::-1], d, dtype, quant=quant, **kw),
+        "dense prefill over paged K/V": _dense(reqs, _full(reqs), d, dtype, page=16, quant=quant, **kw),
+        "chunked dense prefill": _dense(reqs, chunked, d, dtype, quant=quant, **kw),
+        "decode over paged K/V": _dense(reqs, decode, d, dtype, page=64, quant=quant, **kw),
+        "decode over NHD paged K/V": _dense(reqs, decode, d, dtype, page=64, quant=quant, nhd=True, **kw),
+        "decode over dense K/V": _dense(reqs, decode, d, dtype, quant=quant, **kw),
+        "multi-token decode over paged K/V": _dense(reqs, mtp, d, dtype, page=8, quant=quant, **kw),
     }
-    if THD_Q:
+    if quant is not None:
+        phases["decode over NHD paged K/V, swizzled V scales"] = _dense(reqs, decode, d, dtype, page=64, quant=quant, nhd=True, v_sf_swizzled=True, **kw)
+    if THD_Q and quant is None:
         phases.update(
             {
                 "THD prefill over paged K/V": _thd(reqs, _full(reqs), d, dtype, page=16, **kw),
@@ -374,6 +468,25 @@ def test_phases_agree_fp8_kv(d, dtype, kv_dtype):
     if d not in FP8_KV_DIMS:
         pytest.skip(f"head dim {d} takes no FP8 K/V on this arch")
     _check_phases(dtype, d, kv_dtype=kv_dtype)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("d", [128, 64])
+def test_phases_agree_nvfp4_kv(d, dtype):
+    """NVFP4 K/V widens exactly (an E2M1 value times its E4M3 block scale is exact in either half type), so every phase
+    over the cache stores the class's rows over its dequantized values."""
+    if d not in NVFP4_KV_DIMS:
+        pytest.skip(f"head dim {d} takes no NVFP4 K/V on this arch")
+    _check_phases(dtype, d, kv_dtype="nvfp4")
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("d", [64, 128])
+def test_phases_agree_nvfp4_kv_with_sink_and_window(d):
+    if d not in NVFP4_KV_DIMS:
+        pytest.skip(f"head dim {d} takes no NVFP4 K/V on this arch")
+    _check_phases(torch.bfloat16, d, sink_value=3.0, window=200, kv_dtype="nvfp4")
 
 
 @pytest.mark.L1
@@ -425,14 +538,25 @@ def test_thd_independent_origins(d, sink_value, page):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("kv_dtype", [None, torch.float8_e4m3fn], ids=["half_kv", "e4m3_kv"])
+@pytest.mark.parametrize("kv_dtype", [None, torch.float8_e4m3fn, "nvfp4"], ids=["half_kv", "e4m3_kv", "nvfp4_kv"])
 def test_batch_composition_plans_and_replay(kv_dtype):
+    """NVFP4 K/V runs dense padded queries over paged K/V, against the class's reference rows over the dequantized cache."""
     dtype, d = torch.bfloat16, 128
-    if kv_dtype is not None and d not in FP8_KV_DIMS:
-        pytest.skip("this arch's class takes no FP8 K/V")
-    reqs = _problem(dtype, d, kv_dtype=kv_dtype)
-    base = _layout()(reqs, _full(reqs), d, dtype)
-    reference = base.launch()
+    if kv_dtype is not None and d not in (NVFP4_KV_DIMS if kv_dtype == "nvfp4" else FP8_KV_DIMS):
+        pytest.skip(f"this arch's class takes no {kv_dtype} K/V")
+    if kv_dtype == "nvfp4":
+        reqs, quant = _nvfp4_problem(dtype, d)
+
+        def layout(reqs, segments, d, dtype):
+            return _dense(reqs, segments, d, dtype, page=64, quant=quant)
+
+        reference = _layout()(reqs, _full(reqs), d, dtype).launch()
+        base = layout(reqs, _full(reqs), d, dtype)
+        _assert_rows_equal(reference, base.launch(), "NVFP4 cache")
+    else:
+        reqs, layout = _problem(dtype, d, kv_dtype=kv_dtype), _layout()
+        base = layout(reqs, _full(reqs), d, dtype)
+        reference = base.launch()
     # Repeats, every offered plan (the class's placements), and CUDA graph replay.
     for plan in base.plans:
         _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
@@ -450,7 +574,7 @@ def test_batch_composition_plans_and_replay(kv_dtype):
     # Permuted, sub-batched and duplicated batches.
     for order in ([3, 0, 2, 1], [1], [0, 0, 2], [2, 1, 1, 3, 0]):
         segments = [(r, 0, reqs[r][0].shape[0]) for r in order]
-        _assert_rows_equal(reference, _layout()(reqs, segments, d, dtype).launch(), f"batch order {order}")
+        _assert_rows_equal(reference, layout(reqs, segments, d, dtype).launch(), f"batch order {order}")
 
 
 @pytest.mark.L0
@@ -625,6 +749,40 @@ def test_note_declines_what_the_class_does_not_serve(case):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's admission")
+@pytest.mark.parametrize("case", ["d256", "thd", "no_scales", "short_scales", "swizzled_dense"])
+def test_nvfp4_kv_declines(case):
+    """NVFP4 K/V is served at D64 / D128 with dense or padded queries, and only with both block scales in K's / V's
+    dims with d -> d / 16: a D256 graph and a THD graph get no plan from the note, and an FP4 K / V without its scales,
+    with scales of the wrong extent, or with the paged 4-token V-scale swizzle over dense K/V, is not a valid graph."""
+    d, b, s = (256 if case == "d256" else 128), 2, 256
+    g = _graph(torch.bfloat16)
+    q = g.tensor(dim=[b, H_Q, s, d], stride=[s * H_Q * d, d, H_Q * d, 1], data_type=cudnn.data_type.BFLOAT16)
+    k, v = (g.tensor(dim=[b, H_KV, s, d], stride=[s * H_KV * d, d, H_KV * d, 1], data_type=cudnn.data_type.FP4_E2M1) for _ in range(2))
+    sf_d = d // 32 if case == "short_scales" else d // 16
+    sf_k, sf_v = (g.tensor(dim=[b, H_KV, s, sf_d], stride=[s * H_KV * sf_d, sf_d, H_KV * sf_d, 1], data_type=cudnn.data_type.FP8_E4M3) for _ in range(2))
+    lens = {}
+    if case == "thd":
+        for x, rows in ((q, H_Q * d), (k, H_KV * d), (v, H_KV * d)):
+            x.set_ragged_offset(g.tensor(dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64)).set_ragged_offset_multiplier(rows)
+        ql, kl = (g.tensor(dim=[b, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32) for _ in range(2))
+        lens = dict(use_padding_mask=True, seq_len_q=ql, seq_len_kv=kl)
+    scales = {} if case == "no_scales" else dict(sf_k=sf_k, sf_v=sf_v, **({"sf_v_swizzled": True} if case == "swizzled_dense" else {}))
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5, use_causal_mask=True, **lens, **scales)
+    o.set_output(True).set_dim([b, H_Q, s, d]).set_stride([s * H_Q * d, d, H_Q * d, 1]).set_data_type(cudnn.data_type.BFLOAT16)
+    st.set_output(True).set_dim([b, H_Q, s, 1]).set_stride([s * H_Q, s, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    if case == "thd":
+        o.set_ragged_offset(g.tensor(dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64)).set_ragged_offset_multiplier(H_Q * d)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    token = {"no_scales": "sf_k", "short_scales": "sf_k", "swizzled_dense": "sf_v_swizzled"}.get(case, "NVFP4")
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match=token):
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's split launch")
 @pytest.mark.parametrize("batch", [1000, 1024])
 def test_explicit_chunk_split_respects_the_launch_grid(batch):
@@ -724,22 +882,28 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
 
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
-def test_fp8_kv_raw_slots_under_warm_stress():
-    """FP8 K/V: the converter warps hand each raw slot back to the load warp's TMA right after widening it (AGENTS.md
-    Rule 11). A paged prefill that refills both slots many times per CTA stores the same O and Stats bytes across warm
-    launches and launches behind a shared-memory poison."""
+@pytest.mark.parametrize("kv", ["e4m3", "nvfp4"])
+def test_converted_kv_raw_slots_under_warm_stress(kv):
+    """FP8 / NVFP4 K/V: the converter warps hand each raw slot (NVFP4: and its scale rows, refilled by cp.async) back to
+    the load warp right after widening it (AGENTS.md Rule 11). A paged prefill that refills both slots many times per
+    CTA stores the same O and Stats bytes across warm launches and launches behind a shared-memory poison."""
     import warm_stress
 
     dtype, d = torch.bfloat16, 128
-    reqs = _problem(dtype, d, kv_dtype=torch.float8_e4m3fn)
-    run = _dense(reqs, _full(reqs), d, dtype, page=64)
+    if kv == "nvfp4":
+        if d not in NVFP4_KV_DIMS:
+            pytest.skip("the class takes NVFP4 K/V on SM100 / SM103")
+        reqs, quant = _nvfp4_problem(dtype, d)
+    else:
+        reqs, quant = _problem(dtype, d, kv_dtype=torch.float8_e4m3fn), None
+    run = _dense(reqs, _full(reqs), d, dtype, page=64, quant=quant)
     run.g.select_plan(0)
     run.g.build_plans()
     run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
     # Causal prefill: query tile t of a request reads K/V tiles [0, t]; each read refills the K slot and the V slot once.
     refills = sum(t + 1 for q, _, _ in reqs for t in range(-(-q.shape[0] // 128)))
     case = warm_stress.StressCase(
-        name="BI FP8 K/V raw slots (paged prefill, page 64)",
+        name=f"BI {kv} K/V raw slots (paged prefill, page 64)",
         launch=lambda: run.g.execute(run.vp, run.ws),
         outputs={"o": run.out["o"], "stats": run.out["stats"]},
         thread_blocks=torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count,

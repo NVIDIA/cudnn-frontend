@@ -499,6 +499,31 @@ $S_{kv}$ -- neither form stages anything in shared memory; the same tiles take t
 to the sequence lengths listed in the support matrix, and the heuristics then pick the narrowest cluster width whose block
 holds the sequence); binding it on any other configuration makes the graph unsupported rather than silently unmasked.
 
+#### NVFP4 K/V (`sf_k`, `sf_v`, python engines only)
+
+K and V may be declared `FP4_E2M1` under FP16 or BF16 Q and O. Each then takes its E4M3 block scales as the input `sf_k` /
+`sf_v`: K's / V's dims with $d \to d/16$, one scale per 16 consecutive head-dim elements, so element $(\ldots, j)$ of K is
+$\text{e2m1}(K[\ldots, j]) \cdot \text{sf\_k}[\ldots, \lfloor j/16 \rfloor]$. Each key's scales are contiguous, and every
+row is aligned to its own size ($d/16$ bytes). The K / V buffer is the byte container of the declared dims: two values per
+byte, the even element in the low nibble, as a `uint8` or `float4_e2m1fn_x2` tensor whose last dim is $d/2$. A per-tensor
+scale is folded by the caller (into `attn_scale` for K, onto the output for V).
+
+Over a paged cache, `sdpa(..., sf_v_swizzled=True)` reads V's scales in the 4-token swizzle that some serving caches store
+them in: within each group of four tokens of a page and head, the scale of block $b$ of token $t$ sits at token
+$\lfloor t/4 \rfloor \cdot 4 + \lfloor b/(n/4) \rfloor$, block $(b \bmod n/4) \cdot 4 + t \bmod 4$, with $n = d/16$. The
+default (`False`) is the linear layout above. K's scales are always linear.
+
+```python
+k = g.tensor(dim=[pages, h_kv, page, d], stride=[h_kv * page * d, page * d, d, 1], data_type=cudnn.data_type.FP4_E2M1)
+sf_k = g.tensor(dim=[pages, h_kv, page, d // 16], stride=[h_kv * page * d // 16, page * d // 16, d // 16, 1], data_type=cudnn.data_type.FP8_E4M3)
+o, stats = g.sdpa(q=q, k=k, v=v, sf_k=sf_k, sf_v=sf_v, ...)
+```
+
+An E2M1 value times its E4M3 scale is exact in FP16 and BF16, so the graph computes what it computes over the dequantized
+cache, bit for bit. The cuDNN backend has no field for the scales: the SM100 / SM103 batch-invariant class
+(`BATCH_INVARIANT` note) serves NVFP4 K/V at D64 and D128 for dense or padded queries over dense or paged K/V, and every
+other configuration declines the graph.
+
 #### Score side outputs (`score_max`, `score_sum_exp`)
 
 The two optional ports expose the operands the softmax statistics are built from, per query row and in natural units:

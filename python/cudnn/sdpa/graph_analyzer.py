@@ -349,6 +349,16 @@ class SdpaGraphFacts:
     kv_mask_dim: tuple = ()
     kv_mask_stride: tuple = ()
     kv_mask_dtype: Optional[Any] = None
+    # The E4M3 block scales of an NVFP4 K / V (the python-only ``sf_k`` / ``sf_v`` inputs of ``sdpa``; K and V declared
+    # FP4_E2M1): K's / V's dims with d -> d / 16, element ``(..., d)`` of K being ``e2m1 * sf_k[..., d // 16]``.  Described
+    # here, judged by the rows that widen an NVFP4 K / V (``Capabilities.nvfp4_kv_d_shapes``).
+    kv_block_scaled: bool = False
+    kv_sf_k_t: Any = None
+    kv_sf_v_t: Any = None
+    kv_sf_k_stride: tuple = ()
+    kv_sf_v_stride: tuple = ()
+    # sdpa(sf_v_swizzled=True): the V block scales are in a paged cache's 4-token swizzle (see _pygraph._CAPTURED_OPS).
+    kv_sf_v_swizzled: bool = False
     # Backward-only refs.
     do_t: Any = None
     dq_t: Any = None
@@ -728,6 +738,20 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     if kv_mask is not None:
         if len(kv_mask_dim) != 4 or len(kv_mask_stride) != 4 or kv_mask_dim[1:3] != (1, 1) or kv_mask_dim[3] != s_kv or kv_mask_dim[0] not in (1, b):
             return _invalid(f"kv_mask dims {kv_mask_dim} must be (1|B, 1, 1, S_kv) = (1|{b}, 1, 1, {s_kv})")
+    # NVFP4 K / V (python-only inputs sf_k / sf_v of the plain forward): FP4_E2M1 K and V carry their E4M3 block scales,
+    # one per 16 d elements, in K's / V's dims with d -> d / 16; malformed for everyone otherwise.
+    plain_fwd = not (is_backward or rec.get("_is_mxfp8") or rec.get("_is_fp8"))
+    kv_sf = (rec.get("sf_k"), rec.get("sf_v")) if plain_fwd else (None, None)
+    kv_fp4 = cudnn.data_type.FP4_E2M1 in (k.get_data_type(), v.get_data_type())
+    if plain_fwd and (kv_fp4 or kv_sf != (None, None)):
+        if None in kv_sf or not kv_fp4 or k.get_data_type() != v.get_data_type():
+            return _invalid("an FP4_E2M1 K and V take their E4M3 block scales sf_k and sf_v, and sf_k / sf_v an FP4_E2M1 K and V")
+        for name, sf, port in (("sf_k", kv_sf[0], "k"), ("sf_v", kv_sf[1], "v")):
+            want = dims[port][:3] + (dims[port][3] // 16,)
+            if dims[port][3] % 16 != 0 or tuple(sf.get_dim()) != want or len(sf.get_stride()) != 4:
+                return _invalid(f"{name} dims {tuple(sf.get_dim())} must be {port.upper()}'s dims with d -> d / 16 = {want}")
+            if sf.get_data_type() != cudnn.data_type.FP8_E4M3:
+                return _invalid(f"{name} must be FP8_E4M3 block scales; got {sf.get_data_type()}")
 
     # Epilogue gate (the sdpa -> sigmoid(G) -> mul tail).  G is described, never
     # judged: its shape / dtype / layout become facts the gate-claiming rows
@@ -1048,6 +1072,11 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         kv_mask_dim=kv_mask_dim,
         kv_mask_stride=kv_mask_stride,
         kv_mask_dtype=kv_mask_dtype,
+        kv_block_scaled=kv_sf[0] is not None,
+        kv_sf_k_t=kv_sf[0],
+        kv_sf_v_t=kv_sf[1],
+        kv_sf_k_stride=tuple(int(x) for x in kv_sf[0].get_stride()) if kv_sf[0] is not None else (),
+        kv_sf_v_stride=tuple(int(x) for x in kv_sf[1].get_stride()) if kv_sf[1] is not None else (),
         block_mask_t=rec.get("block_mask"),
         score_max_t=rec.get("score_max"),
         score_sum_exp_t=rec.get("score_sum_exp"),
@@ -1193,6 +1222,17 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
         # Both attributes describe the FORWARD softmax (its exponent arm, its scale contract); the backward
         # recomputes P from the forward's unscaled contract and no backward engine carries either arm.
         return replace(facts, invalid="cudnn.sdpa_backward: softmax_precision / attn_scale_prefolded are forward-only op attributes; leave them unset")
+    # sf_v_swizzled: a layout of an NVFP4 V's block scales inside the pages of a paged cache.
+    swizzled_raw = node.params.get("sf_v_swizzled")
+    swizzled = _as_bool_flag(swizzled_raw)
+    if swizzled_raw is not None and swizzled is None:
+        return replace(facts, invalid=f"cudnn.sdpa: sf_v_swizzled must be a bool; got {swizzled_raw!r}")
+    if swizzled:
+        if not (facts.kv_block_scaled and facts.has_paged_kv):
+            return replace(facts, invalid="cudnn.sdpa: sf_v_swizzled=True states the layout of a paged NVFP4 V's block scales (sf_v over paged K/V)")
+        if facts.d_v % 64 != 0:
+            return replace(facts, invalid=f"cudnn.sdpa: sf_v_swizzled=True needs d_v / 16 to be a multiple of 4; got d_v {facts.d_v}")
+        facts = replace(facts, kv_sf_v_swizzled=True)
     if requested == cudnn.data_type.HALF:
         facts = replace(facts, softmax_precision=cudnn.data_type.HALF)
     elif requested is not None and requested != cudnn.data_type.FLOAT:
@@ -1284,6 +1324,9 @@ class SdpaBinding:
     score_sum_exp: Any = None
     # The per-key boolean mask (python-only ``kv_mask`` input): a bound operand of the rows that fold it.
     kv_mask: Any = None
+    # The E4M3 block scales of an NVFP4 K / V (python-only ``sf_k`` / ``sf_v`` inputs): bound operands of the rows that widen them.
+    kv_sf_k: Any = None
+    kv_sf_v: Any = None
     do: Any = None
     dq: Any = None
     dk: Any = None
@@ -1384,6 +1427,8 @@ class SdpaBinding:
                 self.score_max,
                 self.score_sum_exp,
                 self.kv_mask,
+                self.kv_sf_k,
+                self.kv_sf_v,
                 self.do,
                 self.dq,
                 self.dk,

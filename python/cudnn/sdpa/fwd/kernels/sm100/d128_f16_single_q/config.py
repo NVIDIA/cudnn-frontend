@@ -9,7 +9,8 @@ Graph owners separately bound which geometries are admitted in this migration.
 
 from dataclasses import dataclass
 from typing import Tuple
-from cudnn.frost.tile_dsl.constants import DTYPE_FP16, DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, MASK_NONE, SCHED_NATURAL
+from cudnn.frost.tile_dsl.constants import DTYPE_FP16, DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4, MASK_NONE, SCHED_NATURAL
+
 from cudnn.sdpa.fwd.config_common import (
     TemplateParams,
     TmaIters,
@@ -26,6 +27,8 @@ from cudnn.sdpa.fwd.config_common import (
 )
 
 _SM100_MAX_DYN_SMEM = 227 * 1024
+# K/V storage the converter warpgroup widens into the half KV ring: FP8 (E4M3 / E5M2) and NVFP4 (E2M1 times its E4M3 block scale).
+CONVERTED_KV = (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)
 
 
 @dataclass(frozen=True)
@@ -126,7 +129,7 @@ class CfgD128Decode:
     BI: int = 0
     BI_CHUNK_TILES: int = 0
     BI_E2E: int = 0
-    # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
+    # FP8 / NVFP4 K/V: a converter warpgroup (warps 12..15) widens the raw slots into the half KV ring.
     CONVERT_WARPS: int = 0
     CONVERT_WARP_BASE: int = 0
 
@@ -227,7 +230,7 @@ class CfgD64Decode:
     BI: int = 0
     BI_CHUNK_TILES: int = 0
     BI_E2E: int = 0
-    # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
+    # FP8 / NVFP4 K/V: a converter warpgroup (warps 12..15) widens the raw slots into the half KV ring.
     CONVERT_WARPS: int = 0
     CONVERT_WARP_BASE: int = 0
 
@@ -239,16 +242,16 @@ def _bi_fields(params: TemplateParams, d: int) -> dict:
         return {}
     from .batch_invariant import CHUNK_TILES, e2e_for
 
-    if d not in (64, 128) or params.ragged_q or params.dtype_kv not in (-1, 0, 1) or (params.thd_varlen and params.split_kv > 1):
-        raise ValueError("single-Q batch-invariant: D64 / D128 over half or FP8 K/V; THD queries run fused")
-    # Half K/V: 240 (softmax) + 224 + 40 (service) = 504, the launch's 168 registers x 3 warpgroups. FP8 K/V adds the
-    # converter warpgroup at 40 (four warpgroups at 128): 240 + 192 + 40 + 40 = 512.
-    return dict(BI=1, BI_CHUNK_TILES=CHUNK_TILES, BI_E2E=int(e2e_for(d)), CORRECTION_REGS=192 if params.dtype_kv in (0, 1) else 224)
+    if d not in (64, 128) or params.ragged_q or params.dtype_kv not in (-1, *CONVERTED_KV) or (params.thd_varlen and params.split_kv > 1):
+        raise ValueError("single-Q batch-invariant: D64 / D128 over half, FP8 or NVFP4 K/V; THD queries run fused")
+    # Half K/V: 240 (softmax) + 224 + 40 (service) = 504, the launch's 168 registers x 3 warpgroups. FP8 / NVFP4 K/V adds
+    # the converter warpgroup at 40 (four warpgroups at 128): 240 + 192 + 40 + 40 = 512.
+    return dict(BI=1, BI_CHUNK_TILES=CHUNK_TILES, BI_E2E=int(e2e_for(d)), CORRECTION_REGS=192 if params.dtype_kv in CONVERTED_KV else 224)
 
 
 def _convert_fields(params: TemplateParams) -> dict:
-    """Mixed FP8 K/V: sixteen warps, the fourth warpgroup converting."""
-    if params.dtype_kv not in (0, 1):
+    """Mixed FP8 / NVFP4 K/V: sixteen warps, the fourth warpgroup converting."""
+    if params.dtype_kv not in CONVERTED_KV:
         return {}
     return dict(CONVERT_WARPS=4, CONVERT_WARP_BASE=12, TOTAL_WARPS=16, THREADS_PER_CTA=16 * 32)
 
@@ -277,8 +280,10 @@ def _d128_smem_bytes(cfg) -> int:
     # The per-tensor FP8 kernel stages P (TILE_M x TILE_N fp8 per Q sub-tile) in SMEM so the next
     # step's QK^T can overlap the softmax; counted for every quantized row (pessimistic for MXFP8).
     p = cfg.TILES_Q * cfg.TILE_M * cfg.TILE_N * cfg.BPE if cfg.DTYPE_QKV <= 1 else 0
-    raw_kv = max(cfg.TILE_N * cfg.TILE_K, cfg.TILE_O * cfg.TILE_N) // cfg.CTA_MMA if cfg.DTYPE_KV in (DTYPE_E4M3, DTYPE_E5M2) and cfg.DTYPE_QKV > 1 else 0
-    return qo + k + v + p + 2 * raw_kv  # one raw FP8 slot each for K and V
+    raw_elems = max(cfg.TILE_N * cfg.TILE_K, cfg.TILE_O * cfg.TILE_N) // cfg.CTA_MMA if cfg.DTYPE_KV in CONVERTED_KV and cfg.DTYPE_QKV > 1 else 0
+    # One raw slot each for K and V: a byte per FP8 element, or two E2M1 per byte plus an E4M3 scale per 16 for NVFP4.
+    raw_kv = raw_elems // 2 + raw_elems // 16 if cfg.DTYPE_KV == DTYPE_KV_NVFP4 else raw_elems
+    return qo + k + v + p + 2 * raw_kv
 
 
 def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:
@@ -373,7 +378,7 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
     dtype_o = params.dtype_qkv if params.dtype_o < 0 else params.dtype_o
     cfg = CfgD128Decode(
         TILE_K=d_qk,
-        # FP8 K/V adds one raw slot each for K and V; two converted stages
+        # FP8 / NVFP4 K/V adds one raw slot each for K and V; two converted stages
         # leave room for them, uniform half keeps three.
         STAGES_KV=3 if d_qk == 128 and params.dtype_kv == -1 else 2,
         DTYPE_KV=params.dtype_kv,

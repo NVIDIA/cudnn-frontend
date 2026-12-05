@@ -1714,6 +1714,18 @@ def _bshd(ptr, batch, seq, heads, d, strides, thd):
     return cute.make_tensor(ptr, cute.make_layout((batch, seq, heads, d), stride=(bs, ss, hs, 1)))
 
 
+def sdpa_kv_scale_tensor(sf_ptr, problem_size, sf_strides, d, *, paged, page_size=0, n_pages=0):
+    """An NVFP4 K / V's E4M3 block scales ``[outer, row, KH, d / 16]`` over the caller's (outer, row, head) byte strides, a
+    key's ``d / 16`` scales contiguous; outer x row is the pool's pages x page_size, or batch x S_kv. None folds the scale
+    path out (the module's NVFP4 K/V must agree)."""
+    if sf_ptr is None:
+        return None
+    B, _, KH, _, SKV, _ = problem_size
+    so, sr, sh = (cutlass.Int64(s) for s in sf_strides)
+    outer, rows = (n_pages, page_size) if paged else (B, SKV)
+    return cute.make_tensor(sf_ptr, cute.make_layout((outer, rows, KH, d // 16), stride=(so, sr, sh, 1)))
+
+
 def sdpa_operand_tensors(
     q_ptr,
     k_ptr,
@@ -1750,6 +1762,7 @@ def sdpa_operand_tensors(
     o_pack=1,
     table_v_strides=None,
     stats_planes=1,
+    kv_pack=1,
 ) -> SdpaOperandTensors:
     """Pointer + stride prologue shared by every SM100 / SM107 prefill host (called while the
     host traces, so the branches below are static).
@@ -1759,17 +1772,18 @@ def sdpa_operand_tensors(
     (n_pages, page_size, KH, D) pools with (page, row, head) strides. ``lse_kind``: "dense"
     (B*split_kv, QH, SQ) in ``lse_strides``; "token" (SQ, QH) packed; "head" (1, QH, lse_ext);
     "padded" (B, QH, lse_ext, 1) in ``lse_strides``. ``lse_ptr`` None compiles the store out. ``stats_planes`` multiplies
-    the dense planes (2: a batch-invariant split's (m, l) slabs)."""
+    the dense planes (2: a batch-invariant split's (m, l) slabs). ``kv_pack`` values share one K / V storage element
+    (2: NVFP4 byte containers), so the K / V views are ``d / kv_pack`` elements wide."""
     B, QH, KH, SQ, SKV, _ = problem_size
     q = _bshd(q_ptr, B, SQ, QH, d_qk, q_strides, thd)
     packed_split = thd and split_kv > 1
     o = _bshd(o_ptr, split_kv if packed_split else B * split_kv, SQ, QH, d_v // o_pack, o_strides, thd and not packed_split)
     if paged:
-        k = _bshd(k_ptr, n_pages, page_size, KH, d_qk, k_strides, False)
-        v = _bshd(v_ptr, n_pages, page_size, KH, d_v, v_strides, False)
+        k = _bshd(k_ptr, n_pages, page_size, KH, d_qk // kv_pack, k_strides, False)
+        v = _bshd(v_ptr, n_pages, page_size, KH, d_v // kv_pack, v_strides, False)
     else:
-        k = _bshd(k_ptr, B, SKV, KH, d_qk, k_strides, thd)
-        v = _bshd(v_ptr, B, SKV, KH, d_v, v_strides, thd)
+        k = _bshd(k_ptr, B, SKV, KH, d_qk // kv_pack, k_strides, thd)
+        v = _bshd(v_ptr, B, SKV, KH, d_v // kv_pack, v_strides, thd)
     if lse_ptr is None:
         lse = None
     elif lse_kind == "token":

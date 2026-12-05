@@ -91,7 +91,7 @@ def _destroy_default_handles() -> None:
 atexit.register(_destroy_default_handles)
 
 
-_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive"})
+_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive", "sf_v_swizzled"})
 # Integer python-only attributes whose 0 is the default (off): ``causal_exclude_own_block=0`` is plain causal.
 _PYTHON_ONLY_ZERO_OFF_ATTRS = frozenset({"causal_exclude_own_block"})
 
@@ -4915,7 +4915,11 @@ _CAPTURED_OPS = {
         # states that the caller pre-multiplied Q by attn_scale * log2(e): the
         # engine applies no softmax scale (attn_scale must stay unset); False
         # counts as unset.  Served by the cc 10.7 python engines only.
-        python_only_attrs=("softmax_precision", "attn_scale_prefolded"),
+        # ``sf_v_swizzled`` (bool, default False): an NVFP4 V's block scales (``sf_v``, below) are stored in the 4-token
+        # swizzle of a paged cache -- within each group of four tokens of a page and head, the scale of block ``b`` of token
+        # ``t`` sits at token ``(t // 4) * 4 + b // (n / 4)``, block ``(b % (n / 4)) * 4 + t % 4`` (``n = d / 16``); False is
+        # the linear layout ``sf_v[..., t, b]``.  K's scales are always linear.
+        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "sf_v_swizzled"),
         # ``kv_mask``: a per-key mask ``(1|B, 1, 1, S_kv)`` (broadcast over the heads
         # and the query rows) the backend has no field for -- an INPUT python engines
         # fold in-kernel; a graph that binds it is python-engines-only (see
@@ -4924,7 +4928,10 @@ _CAPTURED_OPS = {
         # O = 0 and Stats = -inf, the FROST empty-row contract).  The Q/K/V dtype or
         # FLOAT: an ADDITIVE per-key vector added to the scaled scores (the models'
         # finite -1e9 fold as a value; S_kv % 8 == 0, 16-byte strides).
-        python_only_in_kwargs=("kv_mask",),
+        # ``sf_k`` / ``sf_v``: the E4M3 block scales of an NVFP4 K / V (K and V declared FP4_E2M1): one scale per 16
+        # consecutive d elements, K's / V's dims with d -> d / 16.  Element ``(..., d)`` of K is ``e2m1 * sf_k[..., d // 16]``.
+        # Python engines only (the SM100 batch-invariant class).
+        python_only_in_kwargs=("kv_mask", "sf_k", "sf_v"),
     ),
     "sdpa_backward": dict(
         node_type=NodeType.SDPA_BWD,

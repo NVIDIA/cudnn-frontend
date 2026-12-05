@@ -33,6 +33,7 @@ from cudnn.frost.tile_dsl.constants import (
     DTYPE_E5M2,
     DTYPE_FP16,
     DTYPE_O_MXFP8,
+    DTYPE_KV_NVFP4,
     DTYPE_O_NVFP4,
     SCHED_LPT,
     SCHED_LPT_L2,
@@ -1151,6 +1152,14 @@ class SdpaFwdDsl(APIBase):
         # only on its own inputs, never on the batch, its neighbours, the phase or the plan's placement. Served by the
         # SM90 three-warpgroup body (config_sm90.TemplateParams.batch_invariant); every other adapter refuses it.
         batch_invariant: bool = False,
+        # APPENDED: the E4M3 block scales of an NVFP4 K / V (FP4_E2M1 sample_k / sample_v): K's / V's geometry with d ->
+        # d / 16. Served by the SM100 / SM103 batch-invariant single-Q body, which widens e2m1 * scale exactly into its half
+        # KV ring; every other adapter refuses them.
+        sample_kv_sf_k: Optional[torch.Tensor | TensorDesc] = None,
+        sample_kv_sf_v: Optional[torch.Tensor | TensorDesc] = None,
+        # APPENDED: the V block scales are in a paged cache's 4-token swizzle (within each group of four tokens of a page and
+        # head, block b of token t at token (t // 4) * 4 + b // (n / 4), block (b % (n / 4)) * 4 + t % 4, n = d / 16).
+        kv_sf_v_swizzled: bool = False,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1387,6 +1396,9 @@ class SdpaFwdDsl(APIBase):
         if batch_invariant and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100)):
             raise NotImplementedError("the batch-invariant SDPA forward class is served by the SM90 three-warpgroup and SM100 single-Q bodies")
         self.batch_invariant = bool(batch_invariant)
+        self.kv_sf_k_desc = self._make_tensor_desc(sample_kv_sf_k, name="sf_k")
+        self.kv_sf_v_desc = self._make_tensor_desc(sample_kv_sf_v, name="sf_v")
+        self.kv_sf_v_swizzled = bool(kv_sf_v_swizzled)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -2743,7 +2755,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         self.dtype = self._check_dtype(self.q_desc, [torch.float16, torch.bfloat16, *_SM100_FP8_DTYPES], name="Q")
         self._fp8 = self.dtype in _SM100_FP8_DTYPES
         self._mixed_fp8_kv = not self._fp8 and self.k_desc.dtype in _SM100_FP8_DTYPES
-        kv_dtype = self.k_desc.dtype if self._mixed_fp8_kv else self.dtype
+        # NVFP4 K/V: FP4_E2M1 values with their E4M3 block scales, widened exactly into the half KV ring.
+        self._nvfp4_kv = not self._fp8 and _torch_fp4() is not None and self.k_desc.dtype == _torch_fp4()
+        kv_dtype = self.k_desc.dtype if (self._mixed_fp8_kv or self._nvfp4_kv) else self.dtype
         self._not_implemented_error_if(
             self.amax_o_desc is not None and (not self._fp8 or self._pertensor),
             "sample_amax_o is supported only by the block-scale MXFP8 path",
@@ -2755,7 +2769,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             "(see the PackGQA note in sm100/d128_mxfp8_multi_q/kernel.py)",
         )
         self._check_dtype(
-            self.k_desc, kv_dtype, name=self.k_desc.name, extra_error_msg=f"{self.k_desc.name} must match Q dtype or use supported FP8 KV storage"
+            self.k_desc, kv_dtype, name=self.k_desc.name, extra_error_msg=f"{self.k_desc.name} must match Q dtype or use supported FP8 / NVFP4 KV storage"
+        )
+        self._value_error_if(
+            self._nvfp4_kv != (self.kv_sf_k_desc is not None) or (self.kv_sf_k_desc is None) != (self.kv_sf_v_desc is None),
+            "an NVFP4 (float4_e2m1fn_x2) K / V takes its E4M3 block scales sample_kv_sf_k / sample_kv_sf_v, and they an NVFP4 K / V",
         )
         if self.pv_bf16:
             self._not_implemented_error_if(not self._fp8 or self._pertensor, "pv_bf16 requires block-scale MXFP8 Q/K")
@@ -2865,6 +2883,22 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 not self._can_prepare_dense_layout(),
                 "mixed half-Q/FP8-KV requires native prepared layouts with each operand's own TMA byte alignment",
             )
+        self._value_error_if(
+            self.kv_sf_v_swizzled and not (self._nvfp4_kv and self.paged),
+            "kv_sf_v_swizzled states the layout of a paged NVFP4 V's block scales (sample_kv_sf_v over paged K/V)",
+        )
+        if self._nvfp4_kv:
+            self._not_implemented_error_if(
+                not self.batch_invariant or self._device_cc not in ((10, 0), (10, 3)) or (int(d_qk), int(d_v)) not in ((64, 64), (128, 128)) or self.thd,
+                "NVFP4 K/V is served by the SM100 / SM103 batch-invariant single-Q body at D64 / D128, with dense or padded queries",
+            )
+            for sf, port in ((self.kv_sf_k_desc, self.k_desc), (self.kv_sf_v_desc, self.v_desc)):
+                want = tuple(port.shape[:-1]) + (int(port.shape[-1]) // 16,)
+                self._value_error_if(sf.dtype != torch.float8_e4m3fn, f"{sf.name} must hold E4M3 block scales; got {sf.dtype}")
+                self._value_error_if(
+                    int(port.shape[-1]) % 16 != 0 or tuple(sf.shape) != want,
+                    f"{sf.name} shape {tuple(sf.shape)} must be {port.name}'s with d -> d / 16 = {want}",
+                )
         # The Rubin route's width cap is validated ONCE, here, before the early returns of _decode_q_tile_for: a cap on another arch line
         # is a typed decline whatever the graph (the table it caps is the cc 10.7 lowering's), while on cc 10.7 a graph that never consults
         # the decode route (prefill-shaped, THD, quantized) simply does not read it.
@@ -4120,7 +4154,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from cudnn.frost import occupancy
         from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
 
-        tile = 0 if (self._fp8 or self._mixed_fp8_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
+        tile = 0 if (self._fp8 or self._mixed_fp8_kv or self._nvfp4_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
         if tile == 0:
             return "CLUSTER_K_REDUCE=1 is a form of the SM100 D256 swap-AB split decode tile; this plan does not lower onto it"
         reason = cluster_reduce_decline(
@@ -4186,7 +4220,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         selected_kernel = getattr(self, "_selected_kernel", None)
         if selected_kernel is not None:
             return selected_kernel.decode_q_tile
-        if self._fp8 or self._mixed_fp8_kv or self.thd or self.flavor != (256, 256):
+        if self._fp8 or self._mixed_fp8_kv or getattr(self, "_nvfp4_kv", False) or self.thd or self.flavor != (256, 256):
             return 0
         if self.softmax_scale_prefolded:
             # Not wired on the decode tile (the scale is applied in-kernel): the d256
@@ -4298,7 +4332,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         d128 keys the same
         tile off cga1; d64 cannot, because cga1 IS its prefill width.
         """
-        if self._fp8 or getattr(self, "_mixed_fp8_kv", False) or self.flavor != (64, 64):
+        if self._fp8 or getattr(self, "_mixed_fp8_kv", False) or getattr(self, "_nvfp4_kv", False) or self.flavor != (64, 64):
             return False
         if self.thd and self.packed_thd_split:
             return True  # D64 split uses the same physical-width single-Q body for either KV layout.
@@ -4426,7 +4460,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
         params = Sm100TemplateParams(
             dtype_qkv=_SM100_DTYPE_QKV_CODE[self.dtype],
-            dtype_kv=_SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
+            dtype_kv=DTYPE_KV_NVFP4 if self._nvfp4_kv else _SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
             # A quantized-O split compiles the kernel to write HALF partials;
             # the combine performs the single cast to the real O dtype.
             dtype_o=(_SM100_DTYPE_QKV_CODE[torch.float16] if self._quantized_split() else self._dtype_o_code),
@@ -4692,6 +4726,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.paged
             and not self.thd
             and not self._mixed_fp8_kv
+            and not self._nvfp4_kv
             and (0 < decode_rows <= 8 or fp8_d64_decode)
             and (
                 (not self._fp8 and params.dtype_o in (-1, params.dtype_qkv))
@@ -4894,6 +4929,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # The bias / kv_mask operand slots of the host entry (the arm itself is the TemplateParams').
             kw["has_bias"] = self.bias_desc is not None
             kw["has_kv_mask"] = self.kv_mask_desc is not None
+        if "has_kv_sf" in accepted:
+            # NVFP4 K/V: the block-scale slots of the host entry (the format itself is the TemplateParams' dtype_kv) and the
+            # V scales' layout, a specialization of the converter.
+            kw["has_kv_sf"] = getattr(self, "kv_sf_k_desc", None) is not None
+            kw["kv_sf_v_swizzled"] = getattr(self, "kv_sf_v_swizzled", False)
         if "static_lse_strides" in accepted and self.lse_desc is not None and not self.thd and self.split_kv == 1:
             # Plan metadata only. The compiled host retains a generic branch
             # for other legal runtime Stats strides. SM100 D512 half outputs
@@ -4988,6 +5028,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         score_sum_exp=None,
         bias=None,
         kv_mask=None,
+        kv_sf_k=None,
+        kv_sf_v=None,
     ) -> None:
         """Dense (padded) launch through the prepared native binder from this call's
         torch tensors. A split writes the
@@ -5022,6 +5064,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 score_sum_exp,
                 bias,
                 kv_mask,
+                kv_sf_k,
+                kv_sf_v,
             )
 
     def _execute_dense_prepared_on_stream(
@@ -5047,6 +5091,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         score_sum_exp=None,
         bias=None,
         kv_mask=None,
+        kv_sf_k=None,
+        kv_sf_v=None,
     ) -> None:
         from cudnn.sdpa.fwd.prepared import bind_dense, bind_dense_split, execute_native_dense_tensors, facts_of_tensor
 
@@ -5130,6 +5176,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # The resident-block arms (bias / kv_mask) likewise bind through this python frame only.
             bias=facts_of_tensor(bias),
             kv_mask=facts_of_tensor(kv_mask),
+            # NVFP4 K/V's E4M3 block scales likewise.
+            kv_sf_k=facts_of_tensor(kv_sf_k),
+            kv_sf_v=facts_of_tensor(kv_sf_v),
         )
         if ragged is not None:
             facts.update(ragged_q=facts_of_tensor(ragged[0]), ragged_o=facts_of_tensor(ragged[1]), ragged_lse=facts_of_tensor(ragged[2]))
@@ -5247,6 +5296,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         ragged_v: Optional[torch.Tensor] = None,
         descale_s: Optional[torch.Tensor] = None,
         scale_s: Optional[torch.Tensor] = None,
+        kv_sf_k_tensor: Optional[torch.Tensor] = None,
+        kv_sf_v_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         """Launch the compiled kernel.
 
@@ -5425,7 +5476,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             score_max_tensor = self._checked_row_stat_view(score_max_tensor, "score_max_tensor", self._score_strides.get("score_max"))
         if score_sum_exp_tensor is not None:
             score_sum_exp_tensor = self._checked_row_stat_view(score_sum_exp_tensor, "score_sum_exp_tensor", self._score_strides.get("score_sum_exp"))
-        for _name, _desc, _t in (("bias", getattr(self, "bias_desc", None), bias_tensor), ("kv_mask", getattr(self, "kv_mask_desc", None), kv_mask_tensor)):
+        for _name, _desc, _t in (
+            ("bias", getattr(self, "bias_desc", None), bias_tensor),
+            ("kv_mask", getattr(self, "kv_mask_desc", None), kv_mask_tensor),
+            ("kv_sf_k", getattr(self, "kv_sf_k_desc", None), kv_sf_k_tensor),
+            ("kv_sf_v", getattr(self, "kv_sf_v_desc", None), kv_sf_v_tensor),
+        ):
             self._value_error_if(
                 _desc is not None and _t is None, f"{_name}_tensor is required by this compiled specialization (constructed with sample_{_name})"
             )
@@ -5541,6 +5597,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             score_sum_exp=score_sum_exp_tensor,
             bias=bias_tensor,
             kv_mask=kv_mask_tensor,
+            kv_sf_k=kv_sf_k_tensor,
+            kv_sf_v=kv_sf_v_tensor,
         )
 
     def _kernel_compile_accepts(self) -> frozenset:

@@ -276,6 +276,8 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
     host = km._host_prepared if (getattr(api, "_prepared_fp8", False) or getattr(api, "_prepared_mxfp8", False)) else km._host
     if getattr(api, "bias_desc", None) is not None and hasattr(km, "_host_bias"):
         host = km._host_bias
+    if getattr(api, "kv_sf_k_desc", None) is not None:
+        host = km._host_nvfp4_kv
     if getattr(api, "packed_thd_split", False):
         host = km._host_thd_split
     raw = positional_entry(compiled)
@@ -685,13 +687,15 @@ _FILLED_AT_BUILD_DENSE = frozenset(
     "lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units seq_q_lens_addr thd_q_lens_ptr thd_kv_lens_ptr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
-    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax".split()
+    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax "
+    "kv_sf_k_ptr kv_sf_v_ptr kv_sf_k_strides kv_sf_v_strides".split()
 )
 _FILLED_PER_CALL_DENSE = frozenset(
     "q_ptr k_ptr v_ptr o_ptr q_strides k_strides v_strides o_strides lse_ptr lse_strides sinks_ptr meta_ptr o_desc_ptr problem_size seq_q_lens_addr "
     "o_partial_ptr block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr stream "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
-    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax".split()
+    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax "
+    "kv_sf_k_ptr kv_sf_v_ptr kv_sf_k_strides kv_sf_v_strides".split()
 )
 
 
@@ -809,6 +813,10 @@ class DenseLaunchSpec:
         "bias_expect",
         "has_kv_mask",
         "kv_mask_expect",
+        # NVFP4 K/V: the K / V buffers are byte containers (two E2M1 per byte, ``kv_pack`` 2) and their E4M3 block scales bind
+        # through the python frame (no native slot).
+        "has_kv_sf",
+        "kv_pack",
         "seq_kv_present",
         "seq_q_present",
         "gate_expect",
@@ -936,6 +944,11 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
         s.expect["o"] = str(api._partial_torch_dtype()).split(".")[-1]
     if s.quant is not None and s.quant.block_output is not None and s.quant.block_output.pack == 2:
         s.expect["o"] = "uint8"
+    # NVFP4 K/V: the buffers are the byte containers of the logical geometry (two E2M1 per byte).
+    s.has_kv_sf = getattr(api, "kv_sf_k_desc", None) is not None
+    s.kv_pack = 2 if s.has_kv_sf else 1
+    if s.has_kv_sf:
+        s.expect["k"] = s.expect["v"] = "uint8"
     s.elem_bytes = {n: _buffers.DTYPE_ITEMSIZE[t] for n, t in s.expect.items()}
     s.has_lse = (api.lse_desc is not None) or s.split > 1
     s.has_sink = bool(api.has_sink)
@@ -1105,6 +1118,10 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     put("bias_extents", (1, 1))
     put("kv_mask_ptr", None)
     put("kv_mask_batch_stride", 0)
+    put("kv_sf_k_ptr", None)
+    put("kv_sf_v_ptr", None)
+    put("kv_sf_k_strides", (0, 0, 0))
+    put("kv_sf_v_strides", (0, 0, 0))
     # Plans with negate_scores (SM100/SM107/SM120) run at |scale| (#1435): BMM1 negates S, and EVERY per-score constant of the kernel is
     # bound at that one effective positive magnitude -- the exp2 scale and the additive arms' 1 / scale alike.  The bias / additive kv_mask
     # arms fold their operand pre-scale as ``S_raw + bias * inv_scale``; with S_raw = -(Q.K) and inv_scale = 1 / |scale| that is
@@ -1141,9 +1158,11 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     # (``bind_dense`` below) -- the native binder's slot vocabulary predates their host slots (it copies the template's
     # None / zero slots untouched), so a plan that requests them keeps ``native`` None and ``bind_dense`` fills the
     # pointer / stride slots per call.
-    if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask:
+    if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask or s.has_kv_sf:
         if s.claim_counter or s.bi_om_bytes:
             raise NotImplementedError(f"{km.__name__}: a work-item claim counter or merged-O scratch binds through the native dense binder only")
+        if s.split > 1 and s.has_sink and s.ragged:
+            raise NotImplementedError(f"{km.__name__}: a ragged-Q split with a sink binds through the native dense binder only")
         s.native = None
         return s
     from cudnn import _pybind_module
@@ -1207,7 +1226,7 @@ def _bind_paged_kv(spec, frame: List[Any], ix: Dict[str, int], facts: Dict[str, 
     # the pools: (n_pages, KH, page_size, D) containers, head dim contiguous, one page count for K and V,
     # and each operand's declared in-page layout kind (the descriptor carries that pool's own strides)
     pool_strides = {}
-    for name, f, d in (("k", k, spec.d_qk), ("v", v, spec.d_v)):
+    for name, f, d in (("k", k, spec.d_qk // getattr(spec, "kv_pack", 1)), ("v", v, spec.d_v // getattr(spec, "kv_pack", 1))):
         try:
             strides, need = _paged_pool_layout(
                 f.shape,
@@ -1370,6 +1389,46 @@ def _bias_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b
         raise ValueError(f"cudnn.sdpa: bias spans {f.span} elements; its geometry {shape} / {st} needs {need}")
     strides = tuple(s if n > 1 else 0 for n, s in zip(shape[:3], st[:3]))
     return f.ptr, strides, (shape[0], shape[1])
+
+
+def _kv_byte_containers(spec, k: Optional[BufferFacts], v: Optional[BufferFacts]):
+    """NVFP4 K / V buffers as the byte containers the kernel binds (two E2M1 per byte): an FP4-typed buffer (packed
+    shape, one byte per element) reads as uint8; every other launch returns them as given."""
+    if not getattr(spec, "has_kv_sf", False):
+        return k, v
+    out = []
+    for name, f in (("k", k), ("v", v)):
+        if f is None:
+            raise ValueError("cudnn.sdpa: k and v are required")
+        if f.dtype not in _buffers.FP4_RUNTIME_DTYPES and f.dtype != "uint8":
+            raise ValueError(f"cudnn.sdpa: {name}: an NVFP4 K / V buffer must be float4_e2m1fn_x2 or its uint8 container; got {f.dtype}")
+        out.append(f._replace(dtype="uint8") if f.dtype != "uint8" else f)
+    return tuple(out)
+
+
+def _kv_sf_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], name: str, port: Optional[BufferFacts], d: int):
+    """An NVFP4 K / V's E4M3 block scales: ``(ptr, (outer, row, head) byte strides)`` in the operand's own order -- the pool
+    (pages, KH, page, d / 16) or the dense (B, KH, S, d / 16) -- with one contiguous scale row of ``d / 16`` bytes per key,
+    each row aligned to its own size (the kernel copies a row per key)."""
+    f = facts.get(name)
+    if f is None:
+        raise ValueError(f"cudnn.sdpa: the NVFP4 block scales {name[3:]} are required by this compiled specialization")
+    if f.dtype != "float8_e4m3fn":
+        raise ValueError(f"cudnn.sdpa: {name[3:]} must be float8_e4m3fn block scales; got {f.dtype}")
+    _on_plan_device(spec, name[3:], f)
+    shape, st = tuple(int(x) for x in f.shape), tuple(int(x) for x in f.strides)
+    row = d // 16
+    if len(shape) != 4 or shape[3] != row or st[3] != 1 or port is None or tuple(int(x) for x in port.shape[:3]) != shape[:3]:
+        raise ValueError(
+            f"cudnn.sdpa: {name[3:]} must be its operand's (outer, heads, rows) x {row} contiguous scales; got shape {f.shape} strides {f.strides}"
+        )
+    if f.ptr % row or any(x % row for x in st[:3]):
+        raise ValueError(f"cudnn.sdpa: {name[3:]} scale rows must be {row}-byte aligned (address and strides)")
+    need = sum((n - 1) * x for n, x in zip(shape, st)) + 1
+    if f.span >= 0 and f.span < need:
+        raise ValueError(f"cudnn.sdpa: {name[3:]} spans {f.span} bytes; its geometry needs {need}")
+    # the kernel's (outer, row, head) order of every K / V operand
+    return f.ptr, (st[0], st[2], st[1])
 
 
 def _kv_mask_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b: int, s_kv: int):
@@ -1566,6 +1625,7 @@ def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], s
         k, v = facts.get("k"), facts.get("v")
         if k is None or v is None:
             raise ValueError("cudnn.sdpa: k and v are required")
+        k, v = _kv_byte_containers(spec, k, v)
         for name, f, expect in (("k", k, spec.expect["k"]), ("v", v, spec.expect["v"])):
             if f.dtype != expect:
                 raise ValueError(f"cudnn.sdpa: {name}: runtime buffer dtype {f.dtype} does not match its declaration ({expect})")
@@ -1575,8 +1635,12 @@ def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], s
         frame[ix["k_ptr"]], frame[ix["v_ptr"]] = k.ptr, v.ptr
         s_kv = _bind_paged_kv(spec, frame, ix, facts, k, v, b)
     else:
-        k = _dense_role(spec, facts, "k", spec.kh, spec.d_qk, spec.s_k_max, spec.expect["k"])
-        v = _dense_role(spec, facts, "v", spec.kh, spec.d_v, spec.s_k_max, spec.expect["v"])
+        kv_facts = dict(facts)
+        if getattr(spec, "has_kv_sf", False):
+            kv_facts["k"], kv_facts["v"] = _kv_byte_containers(spec, facts.get("k"), facts.get("v"))
+        pack = getattr(spec, "kv_pack", 1)
+        k = _dense_role(spec, kv_facts, "k", spec.kh, spec.d_qk // pack, spec.s_k_max, spec.expect["k"])
+        v = _dense_role(spec, kv_facts, "v", spec.kh, spec.d_v // pack, spec.s_k_max, spec.expect["v"])
         if k.b != b or v.b != b or k.s != v.s:
             raise ValueError(f"cudnn.sdpa: k / v run batch {k.b} / {v.b} x seq {k.s} / {v.s}; q runs batch {b}")
         s_kv = k.s
@@ -1669,6 +1733,11 @@ def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], s
         frame[ix["kv_mask_ptr"]], frame[ix["kv_mask_batch_stride"]] = _kv_mask_role(spec, facts, b, s_kv)
     elif facts.get("kv_mask") is not None:
         raise ValueError("cudnn.sdpa: this specialization was compiled without a kv_mask; construct the API with sample_kv_mask")
+    if getattr(spec, "has_kv_sf", False):
+        for name, port, d in (("kv_sf_k", "k", spec.d_qk), ("kv_sf_v", "v", spec.d_v)):
+            frame[ix[name + "_ptr"]], frame[ix[name + "_strides"]] = _kv_sf_role(spec, facts, name, facts.get(port), d)
+    elif facts.get("kv_sf_k") is not None or facts.get("kv_sf_v") is not None:
+        raise ValueError("cudnn.sdpa: this specialization was compiled without NVFP4 K/V; construct the API with sample_kv_sf_k / sample_kv_sf_v")
     frame[ix["stream"]] = stream
     return frame
 
@@ -1720,7 +1789,9 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
             if fact is None or fact.numel == 0:
                 continue
             span = fact.span if fact.span >= 0 else 1 + sum((n - 1) * st for n, st in zip(fact.shape, fact.strides, strict=True))
-            if workspace_ptr < fact.ptr + span * _buffers.DTYPE_ITEMSIZE[fact.dtype] and fact.ptr < workspace_end:
+            # A runtime FP4 shape is already packed: one byte per element.
+            width = 1 if fact.dtype in _buffers.FP4_RUNTIME_DTYPES else _buffers.DTYPE_ITEMSIZE[fact.dtype]
+            if workspace_ptr < fact.ptr + span * width and fact.ptr < workspace_end:
                 raise ValueError(f"cudnn.sdpa: split workspace overlaps {name}")
     lse_partial_ptr = workspace_ptr + combine.lse_offset
     partials = dict(facts, o=combine.o._replace(ptr=workspace_ptr), lse=combine.lse._replace(ptr=lse_partial_ptr))
@@ -1730,6 +1801,11 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         frame[spec.index["final_lse_ptr"]] = lse_ptr
         frame[spec.index["final_o_strides"]] = o_strides[:3]
         frame[spec.index["final_lse_strides"]] = lse_strides
+    # A sink split's combine takes the sink logits after the strides, then the padded Q lengths (combine_q_lens), as the
+    # native binder appends them.
+    sink_args = ()
+    if spec.has_sink:
+        sink_args = (frame[spec.index["sinks_ptr"]], *((facts["seq_q_lens"].ptr,) if getattr(spec, "combine_q_lens", False) else ()))
     combine_args = (
         workspace_ptr,
         lse_partial_ptr,
@@ -1740,6 +1816,7 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         o_strides,
         lse_strides,
         *ragged_args,
+        *sink_args,
         stream,
         *((facts["seq_q_lens"].ptr,) if getattr(spec, "ragged_q_lens", 0) else ()),
     )
@@ -1815,6 +1892,9 @@ class PreparedDenseLaunch:
             uids["bias"] = binding.bias.get_uid()
         if getattr(spec, "has_kv_mask", False):
             uids["kv_mask"] = binding.kv_mask.get_uid()
+        if getattr(spec, "has_kv_sf", False):
+            uids["kv_sf_k"] = binding.kv_sf_k.get_uid()
+            uids["kv_sf_v"] = binding.kv_sf_v.get_uid()
         if spec.ragged:
             uids["ragged_q"] = binding.ragged_q.get_uid()
             uids["ragged_o"] = binding.ragged_o.get_uid()

@@ -785,6 +785,9 @@ class Capabilities:
     # The row computes the batch-invariant class and serves exactly the graphs that request the BATCH_INVARIANT
     # numerical note (SdpaGraphFacts.batch_invariant). APPENDED after dense_cu_seq_len (append-only contract above).
     batch_invariant: bool = False
+    # Head dims at which the row widens an NVFP4 K / V (FP4_E2M1 values times their E4M3 block scales, the python-only
+    # sf_k / sf_v inputs) into its half KV ring under half Q / O. APPENDED after batch_invariant (append-only contract above).
+    nvfp4_kv_d_shapes: frozenset[tuple[int, int]] = frozenset()
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -822,6 +825,17 @@ def _mixed_fp8_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> boo
                 and _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, decode=True, d512=True, d576=True)
             )
         )
+    )
+
+
+def _nvfp4_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
+    """The row widens this graph's NVFP4 K / V: block-scaled FP4_E2M1 K and V under one half dtype for Q and O."""
+    return (
+        facts.kv_block_scaled
+        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+        and facts.kv_dtype == cudnn.data_type.FP4_E2M1
+        and facts.uniform_qo_dtype
+        and (facts.d_qk, facts.d_v) in capabilities.nvfp4_kv_d_shapes
     )
 
 
@@ -2865,8 +2879,12 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if facts.has_epilogue_gate:
             # Two different epilogues own the O store (quantize + SF_O vs. O *= sigmoid(G)).
             return "block-scaled O (sf_o) cannot be combined with the fused epilogue gate"
-    if not facts.uniform_dtype and not _mixed_fp8_kv(capabilities, facts):
+    if facts.kv_block_scaled and not _nvfp4_kv(capabilities, facts):
+        return "NVFP4 K/V (FP4_E2M1 with sf_k / sf_v block scales) is served by the batch-invariant single-Q rows at D64 / D128 under half Q / O"
+    if not facts.uniform_dtype and not _mixed_fp8_kv(capabilities, facts) and not _nvfp4_kv(capabilities, facts):
         return "K/V dtypes must match Q" if (facts.is_mxfp8 or facts.is_fp8) else "K/V/O dtypes must match Q"
+    if _nvfp4_kv(capabilities, facts) and facts.thd:
+        return "NVFP4 K/V serves dense or padded queries: the THD launch binds no block scales"
     if _mixed_fp8_kv(capabilities, facts):
         if capabilities.sm_lo == 120 and (not facts.has_paged_kv or facts.thd):
             return "SM120 mixed FP8 KV requires paged storage with dense Q"
@@ -3550,6 +3568,8 @@ def _sm100_d192_half_specs():
         d_pad_multiple=0,  # exact D64 and D128, no envelope
         # FP8 K/V is widened exactly into the half KV ring, so the class's terms run over widen(K), widen(V).
         mixed_fp8_kv_d_shapes=bi_shapes,
+        # So is NVFP4 K/V: e2m1 times its E4M3 block scale is exact in FP16 and BF16.
+        nvfp4_kv_d_shapes=bi_shapes,
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
         pack_gqa_d_shapes=bi_shapes,
@@ -5564,6 +5584,16 @@ def lower_dsl_prefill(
         # declares them -- every other row's mismatch declined the operands already.
         **({"sample_bias": ga.tensor_desc_from_ir(facts.bias_t, name="bias")} if ("sample_bias" in _ctor_params and facts.has_bias) else {}),
         **({"sample_kv_mask": ga.tensor_desc_from_ir(facts.kv_mask_t, name="kv_mask")} if ("sample_kv_mask" in _ctor_params and facts.has_kv_mask) else {}),
+        # NVFP4 K / V: the block scales are plan-time samples too (their presence and layout are compile-time arms).
+        **(
+            {
+                "sample_kv_sf_k": ga.tensor_desc_from_ir(facts.kv_sf_k_t, name="sf_k"),
+                "sample_kv_sf_v": ga.tensor_desc_from_ir(facts.kv_sf_v_t, name="sf_v"),
+            }
+            if ("sample_kv_sf_k" in _ctor_params and facts.kv_block_scaled)
+            else {}
+        ),
+        **({"kv_sf_v_swizzled": True} if facts.kv_sf_v_swizzled else {}),
     )
     # The immutable implementation selection is attached before support or
     # compilation; the shared host code consumes it without choosing again.
@@ -5828,7 +5858,7 @@ def lower_dsl_prefill(
     # the backend serves them).
     # (A gated graph on an adapter whose execute() lacks ``gate=`` was declined
     # by _epilogue_gate_ctor_kwargs BEFORE the constructor and the JIT above.)
-    _extra_exec_keys = {"bias_tensor", "gate", "kv_mask_tensor"} & _exec_params
+    _extra_exec_keys = {"bias_tensor", "gate", "kv_mask_tensor", "kv_sf_k_tensor", "kv_sf_v_tensor"} & _exec_params
 
     binding = ga.SdpaBinding(
         q=facts.q_t,
@@ -5846,6 +5876,8 @@ def lower_dsl_prefill(
         bias=facts.bias_t,
         # The per-key boolean mask: a bound operand of a row whose adapter folds it (the Rubin small tiles).
         kv_mask=facts.kv_mask_t if "kv_mask_tensor" in _extra_exec_keys else None,
+        kv_sf_k=facts.kv_sf_k_t if "kv_sf_k_tensor" in _extra_exec_keys else None,
+        kv_sf_v=facts.kv_sf_v_t if "kv_sf_v_tensor" in _extra_exec_keys else None,
         sf_q=facts.sf_q_t,
         sf_k=facts.sf_k_t,
         sf_v=facts.sf_v_t,
@@ -5930,6 +5962,11 @@ def lower_dsl_prefill(
     lay_bias = _layout(binding.bias) if (forward_bias and "sample_bias" in _ctor_params) else None
     kv_mask_src = facts.kv_mask_t if (facts.has_kv_mask and "kv_mask_tensor" in _extra_exec_keys) else None
     lay_kv_mask = _layout(binding.kv_mask) if kv_mask_src is not None else None
+    kv_sf_srcs = (
+        tuple((name, t, _layout(t)) for name, t in (("kv_sf_k_tensor", binding.kv_sf_k), ("kv_sf_v_tensor", binding.kv_sf_v)))
+        if (facts.kv_block_scaled and "kv_sf_k_tensor" in _extra_exec_keys)
+        else ()
+    )
     gate_src = facts.epilogue_gate_t if (getattr(facts, "has_epilogue_gate", False) and "gate" in _extra_exec_keys) else None
     lay_gate = _layout(binding.gate) if gate_src is not None else None
     # Score side outputs: the IR tensors are rank-4 (B, H_q, S_q, 1) like Stats; the adapter views the
@@ -6052,6 +6089,8 @@ def lower_dsl_prefill(
             execute_kwargs["bias_tensor"] = _ir_view(bias_buf, *lay_bias) if lay_bias is not None else bias_buf
         if kv_mask_src is not None:
             execute_kwargs["kv_mask_tensor"] = _ir_view(_need(resolved, kv_mask_src, "kv_mask"), *lay_kv_mask)
+        for name, t, lay in kv_sf_srcs:
+            execute_kwargs[name] = _ir_view(_need(resolved, t, "NVFP4 block scales (sf_k / sf_v)"), *lay)
         if gate_src is not None:
             # Epilogue gate G, reinterpreted through its IR dim/stride like Q/K/V/O.
             execute_kwargs["gate"] = _ir_view(_need(resolved, gate_src, "epilogue gate"), *lay_gate)
