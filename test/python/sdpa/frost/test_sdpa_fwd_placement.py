@@ -942,6 +942,7 @@ def test_sm90_ragged_score_graph_leads_only_while_the_backend_plan_is_guarded_of
     assert placement.place(spec, facts) == want
 
 
+@pytest.mark.L0
 def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
     """Study sm90_paged_thd_split_20261130: SM90 paged THD causal graphs on D 64 / 128 / 256 with groups 4 / 8 / 16 pack, take the
     SM90 split model and lead, except past 64 query rows: D64 trails, D128 leads only up to 128 query rows inside one wave of packed
