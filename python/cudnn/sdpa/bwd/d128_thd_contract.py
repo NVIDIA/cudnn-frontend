@@ -55,8 +55,10 @@ def validate_stats_span(heads, row_capacity):
         raise ValueError("packed FP32 Stats span exceeds the signed pointer range")
 
 
-def validate_launch(pointers, spans, workspace, workspace_bytes, scale):
-    """Validate all pointer relationships before setup can write any scratch."""
+def validate_launch(pointers, spans, workspace, workspace_bytes, scale, rows=None):
+    """Validate all pointer relationships before setup can write any scratch.  ``rows`` (appended) gives per pointer an optional
+    ``(pitch, width)`` in bytes for token-row views; a gradient whose extent meets another such view is accepted when their rows
+    are disjoint."""
     validate_accumulation_scale(scale)
     if len(pointers) != 20 or len(spans) != 20:
         raise ValueError("d128 THD requires nine tensors, two lengths and nine optional offset slots")
@@ -74,8 +76,24 @@ def validate_launch(pointers, spans, workspace, workspace_bytes, scale):
         if pointer < workspace + workspace_bytes and workspace < pointer + span:
             raise ValueError("d128 THD caller workspace overlaps an operand")
         extents.append((pointer, pointer + span))
+    rows = rows or ()
     for i in (6, 7, 8):
         lo, hi = extents[i]
         for j, extent in enumerate(extents):
             if i != j and extent is not None and lo < extent[1] and extent[0] < hi:
+                if _rows_disjoint(pointers[i], pointers[j], rows[i] if i < len(rows) else None, rows[j] if j < len(rows) else None):
+                    continue
                 raise ValueError("d128 THD gradient output overlaps another operand or metadata")
+
+
+def _rows_disjoint(a, b, row_a, row_b):
+    """True when two token-row views share no byte: each ``(pitch, width)`` (bytes) covers ``width`` bytes every ``pitch``,
+    so equal pitches with the start difference (mod pitch) clearing both widths never meet, e.g. the K and V halves of a
+    ``[T, 2, H, D]`` record."""
+    if row_a is None or row_b is None or row_a[0] != row_b[0]:
+        return False
+    pitch, wa, wb = row_a[0], row_a[1], row_b[1]
+    if wa > pitch or wb > pitch:
+        return False
+    delta = (b - a) % pitch
+    return wa <= delta and delta + wb <= pitch

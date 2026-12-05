@@ -104,3 +104,24 @@ def test_every_offered_plan_serves_padded_thd(fill):
     # A graph that no plan serves would pass vacuously: at least one offered plan must have run and been checked.
     assert executed > 0, f"no offered plan executed (of {index})"
     assert not wrong, wrong
+
+
+def test_launch_validation_accepts_disjoint_interleaved_gradient_rows():
+    """dK / dV as the halves of one ``[T, 2, H, D]`` record share an extent but no byte; any real overlap is still refused."""
+    from cudnn.sdpa.bwd.d128_thd_contract import validate_launch
+
+    row, tokens = 1024, 64
+    pitch, span = 2 * row, (tokens - 1) * 2 * row + row
+
+    def check(dv_shift, rows=True):
+        pointers = [(1 << 30) + (1 << 24) * i for i in range(20)]
+        pointers[8] = pointers[7] + dv_shift
+        spans = [span] * 9 + [64] * 11
+        validate_launch(pointers, spans, 1 << 40, 1 << 16, 1.0, rows=((pitch, row),) * 9 if rows else None)
+
+    check(row)
+    with pytest.raises(ValueError, match="overlaps"):
+        check(row, rows=False)
+    for shift in (0, row // 2, row + 16):
+        with pytest.raises(ValueError, match="overlaps"):
+            check(shift)

@@ -380,12 +380,21 @@ def check_thd_origins(api):
     api._thd_origins, api._thd_origin_dtypes = tuple(origins), tuple(dtypes)
 
 
+def _token_rows(op):
+    """``(pitch, width)`` in bytes of a packed ``[1, T, H, D]`` payload view, or None (Stats, absent, batched)."""
+    if op is None or len(op.shape) != 4 or op.shape[0] != 1:
+        return None
+    width = 1 + sum((n - 1) * st for n, st in zip(op.shape[2:], op.strides[2:]))
+    return op.strides[1] * op.itemsize, width * op.itemsize
+
+
 class _ThdOriginEntry:
     """Reject gradient/metadata aliases before any prepared setup writes."""
 
     def __init__(self, fn, operands, workspace_bytes):
         self.fn, self.workspace_bytes = fn, workspace_bytes
         self.spans = tuple(0 if op is None else op.span * op.itemsize for op in operands)
+        self.rows = tuple(_token_rows(op) for op in operands[:9])
 
     def __call__(self, *frame):
         if len(frame) != 25:
@@ -396,7 +405,7 @@ class _ThdOriginEntry:
         spans = tuple(n + (4 if i == 9 and form & 1 or i == 10 and form & 2 else 0) for i, n in enumerate(self.spans))
         from .d128_thd_contract import validate_launch
 
-        validate_launch(frame[:11] + frame[12:21], spans[:11] + spans[12:21], frame[21], self.workspace_bytes, frame[22])
+        validate_launch(frame[:11] + frame[12:21], spans[:11] + spans[12:21], frame[21], self.workspace_bytes, frame[22], rows=self.rows)
         if spans[11]:
             lo, hi = frame[11], frame[11] + spans[11]
             for i in (6, 7, 8):
