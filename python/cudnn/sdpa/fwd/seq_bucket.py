@@ -24,7 +24,7 @@ Exactness:
 
 import os
 import threading
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 import torch
 
@@ -34,9 +34,8 @@ _MIN_STEP = 64
 _MIN_BUCKETED = 64
 _CHURN_THRESHOLD = 4
 _MAX_CLASSES = 256
-_MAX_LENGTHS = 4096
 
-_seen: Dict[tuple, Dict[Tuple[int, int], None]] = {}  # insertion-ordered sets of length pairs
+_seen: Dict[tuple, Set[Tuple[int, int]]] = {}  # a churning class stops recording at _CHURN_THRESHOLD + 1 pairs
 _seen_lock = threading.Lock()
 
 
@@ -69,10 +68,9 @@ def churning(class_key: tuple, lengths: Tuple[int, int]) -> bool:
         if seen is None:
             if len(_seen) >= _MAX_CLASSES:
                 _seen.pop(next(iter(_seen)), None)
-            seen = _seen.setdefault(class_key, {})
-        seen[lengths] = None
-        if len(seen) > _MAX_LENGTHS:
-            seen.pop(next(iter(seen)), None)
+            seen = _seen.setdefault(class_key, set())
+        if len(seen) <= _CHURN_THRESHOLD:
+            seen.add(lengths)
         return len(seen) > _CHURN_THRESHOLD
 
 

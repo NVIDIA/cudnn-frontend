@@ -64,6 +64,13 @@ def test_ladder_is_monotone_and_bounded():
 
 
 @pytest.mark.L0
+def test_a_churning_class_stops_recording_lengths():
+    decisions = [seq_bucket.churning(("cls",), (s, s)) for s in range(64, 64 + 1000)]
+    assert decisions == [False] * seq_bucket._CHURN_THRESHOLD + [True] * (1000 - seq_bucket._CHURN_THRESHOLD)
+    assert len(seq_bucket._seen[("cls",)]) == seq_bucket._CHURN_THRESHOLD + 1
+
+
+@pytest.mark.L0
 def test_causal_fwd_bwd_buckets_plans_and_matches_reference():
     torch.manual_seed(0)
     for s in LENGTHS:
