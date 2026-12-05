@@ -206,6 +206,15 @@ cuDNN 9.24.0): **50 passed, 7 skipped**. On the B300, the O bytes of every offer
 prefill shapes (chunked and ragged mixed batches, single sequences at 517 / 777 / 64 keys, eight 64-token sequences)
 matched the previous kernel's bytes: 26 of 26 digests.
 
+FP8 K/V (E4M3 / E5M2 K/V with FP16 / BF16 Q and O, D64 and D128, engine 20572 only; the swap-AB and D256 rows decline
+FP8) is covered by `test_phases_agree_fp8_kv`, `test_phases_agree_fp8_kv_with_sink_and_window`, the E4M3 legs of
+`test_batch_composition_plans_and_replay` and `test_every_plan_matches_the_fused_rows`, and
+`test_fp8_kv_raw_slots_under_warm_stress`. On 2026-12-04 the full BI suite passed on a cc 10.0 part (148 SMs, PyTorch
+2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0): **63 passed, 7 skipped**, and the every-plan and warm-stress selection
+**5 passed**. On a B300 SXM6 AC (cc 10.3, 148 SMs, same stack) `-k "fp8 or e4m3 or every_plan or warm_stress"`
+passed: **21 passed**. Warm stress saw 0 wrong of 6000 launches on both parts and its control failed 200 of 200; the
+kernel runs one thread block per SM, below the control's geometry, so the zero bounds little.
+
 With pages of 1, 2 and 4 keys on engine 20573 (the gather stage), `test_small_pages_keep_the_page16_rows` (decode and
 multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw bytes equal to page 16) passed on a B200
 (9 passed), and the BI suite with the D128 / D256 decode and live-columns suites passed on a B300 SXM6 AC (driver
@@ -3584,8 +3593,8 @@ cancellation-sensitive scalar.
 
 Measured runtime: NVIDIA B300 SXM6 AC, SM103, 148 SMs; JAX/JAXlib 0.9.1,
 CuTe DSL 4.8.1 cu13, Torch 2.12.1+cu130, frontend 1.33, cuDNN backend `92000`,
-TVM FFI 0.1.12, and driver API `13040` (driver `615.71.10`). The CUDA 13.4
-compiler module is `cutlass._mlir._mlir_libs._cutlass_ir`.
+TVM FFI 0.1.12, and driver API `13040` (driver `615.71.10`). The CuTe DSL
+compiler module was built for CUDA 13.4.
 The binding revision is `d3478d01`, based on `fb53e410`. The eight replay and
 reference cases ran at `dbd28763`. Native Torch parity passed one case in
 50.65 s. Golden recording passed four BF16 cases plus the long Mamba-2 rerun
