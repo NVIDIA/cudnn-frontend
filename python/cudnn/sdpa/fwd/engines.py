@@ -1327,8 +1327,11 @@ def sm90_packs_whole_group(facts: "ga.SdpaGraphFacts") -> bool:
     rule); its pack group is then config_sm90.pack_group(G, True)."""
     from .config_sm90 import packs_whole_group
 
-    windowed = facts.window_left is not None or facts.right_band_widening
-    return facts.h_kv > 0 and facts.h_q % facts.h_kv == 0 and packs_whole_group(facts.h_q // facts.h_kv, facts.s_q, facts.d_qk, facts.d_v, windowed)
+    return (
+        facts.h_kv > 0
+        and facts.h_q % facts.h_kv == 0
+        and packs_whole_group(facts.h_q // facts.h_kv, facts.s_q, facts.d_qk, facts.d_v, facts.right_band_widening)
+    )
 
 
 def pack_gqa_requires_divisible(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Optional[SdpaFwdKnobs] = None) -> bool:
