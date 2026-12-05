@@ -394,9 +394,10 @@ def persistent_bf16_counter_lengths(
     *,
     plan: PersistentBf16Plan = PersistentBf16Plan(),
 ) -> PersistentBf16CounterLengths:
-    """Lengths of the five counter arrays.  ``y_routed_done`` has one word after its 128-row blocks:
-    the head of the communication task stream (``_fwd_dynamic_task_stream``), which must not alias
-    the last block the compute waits for when the routed rows reach ``schedule_capacity``."""
+    """Lengths of the five counter arrays.  ``y_routed_done`` has two words after its 128-row blocks: the
+    claim-first role / task counter (``_claim``) and the head of the communication task stream
+    (``_fwd_dynamic_task_stream``, the last word), which must not alias the last block the compute waits for when
+    the routed rows reach ``schedule_capacity``."""
 
     persistent_bf16_output_shapes(num_local_tokens, plan=plan)
     if type(schedule_capacity) is not int or not ROW_ALIGNMENT <= schedule_capacity < 2**31 or schedule_capacity % ROW_ALIGNMENT:
@@ -417,7 +418,8 @@ def persistent_bf16_counter_lengths(
         hidden_row_block_ready=shared_row_blocks + routed_row_blocks,
         x_routed_ready=capacity_minis,
         y_routed_ready=capacity_minis,
-        y_routed_done=schedule_capacity // Y_DONE_ROW_BLOCK + 1,  # + the communication task stream's head
+        # + the claim-first task counter (_claim) and the communication task stream's head (the last word)
+        y_routed_done=schedule_capacity // Y_DONE_ROW_BLOCK + 2,
     )
 
 

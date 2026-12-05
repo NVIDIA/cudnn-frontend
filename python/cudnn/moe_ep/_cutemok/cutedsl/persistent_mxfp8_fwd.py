@@ -322,9 +322,10 @@ def dynamic_layout_tensor(tensor):
     return from_dlpack(tensor, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=leading)
 
 
-# x_routed_ready carries one extra element after the minibatch counters: the communication task stream's head word
-# (the next block number, taken by atomic add), zeroed with the counters.
-STREAM_HEAD_WORDS = 1
+# x_routed_ready carries two extra elements after the minibatch counters, zeroed with the counters: the claim-first
+# role / task counter (_claim) and, last, the communication task stream's head word (the next block number, taken by
+# atomic add).
+STREAM_HEAD_WORDS = 2
 
 
 def _packed_offsets(lengths: tuple[int, ...]) -> tuple[list[int], int]:
