@@ -1048,7 +1048,8 @@ def test_sm90_ragged_score_graph_never_offers_the_failing_engine_and_builds(monk
     fixed = _bg.SM90_RAGGED_SCORE_NVRTC_FIXED_IN is not None and cudnn.backend_version() >= _bg.SM90_RAGGED_SCORE_NVRTC_FIXED_IN
     composite = implementation == "COMPOSITE" or min(cudnn.backend_version(), cudnn._pybind_module._compiled_cudnn_version) < 92100
     failing = _bg.SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if composite else _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE
-    assert (failing in excluded) != fixed and (fixed or "#3085" in excluded[failing]), excluded
+    if not fixed:
+        assert failing in excluded, excluded  # possibly under another guard's reason (zero-KV drops 9 below 9.25)
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     assert not set(excluded) & {int(p.engine_id) for p in g.plans}
     _run_plan(g, pack, 0)
