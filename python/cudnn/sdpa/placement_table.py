@@ -218,8 +218,10 @@ def _sm90_partial_pack(row: str, facts) -> bool:
     d192_window = (facts.d_qk, facts.d_v) == (192, 192) and facts.has_paged_kv and facts.window_left is not None
     if (facts.d_qk, facts.d_v) != (256, 256) and not d192_window:
         return False
-    pack = _decode_pack_group(row, facts)
-    return pack is not None and 1 < pack < facts.h_q // facts.h_kv
+    # The class follows the divisor pack the studies timed (gcd(G, 64) heads per row-group), whether or not the row now launches the
+    # group whole: a whole pack reads K/V once, so the measured FROST answers of the class still bound it from above.
+    group = facts.h_q // facts.h_kv
+    return _decode_pack_group(row, facts) is not None and 1 < math.gcd(group, 64) < group
 
 
 def _sm100_window_decode_partial_pack(row: str, facts) -> bool:

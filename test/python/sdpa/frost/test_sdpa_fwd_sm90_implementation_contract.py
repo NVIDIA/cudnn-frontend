@@ -36,7 +36,8 @@ def test_d64_three_wg_decode_boundaries():
     for changes in (dict(has_sink=True), dict(window_left=16), dict(has_paged_kv=True, padded=True, page_size=16)):
         f = facts(s_q=16, h_q=8, causal=True, bottom_right=True, **changes)
         assert engines.mismatch(caps, f, knobs) is None
-    for changes in (dict(s_q=17, has_sink=True), dict(s_q=1), dict(s_q=1, has_sink=True, h_q=12), dict(s_q=1, has_sink=True, h_q=1)):
+    assert engines.mismatch(caps, facts(s_q=1, has_sink=True, h_q=12), knobs) is None  # group 12 packs whole at a single row
+    for changes in (dict(s_q=17, has_sink=True), dict(s_q=1), dict(s_q=1, has_sink=True, h_q=1)):
         assert engines.mismatch(caps, facts(**changes), knobs) is not None
 
 

@@ -739,11 +739,11 @@ class TemplateParams:
     v_sf_swizzled: bool = False
 
 
-# The measured whole-group band: MTP graphs (declared S_q 2-16, a THD envelope included) with equal Q/K and V head dims,
+# The measured whole-group band: decode / MTP graphs (declared S_q 1-16, a THD envelope included) with equal Q/K and V head dims,
 # left-windowed or not, pack a group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past
 # (64 // G) * G dead. A widened right band, unequal head dims and longer graphs keep the divisor pack gcd(G, 64), which leaves no
 # dead rows.
-PACK_WHOLE_S_Q = (2, 16)
+PACK_WHOLE_S_Q = (1, 16)
 
 
 def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, right_widened: bool, tile_m: int = TILE_M) -> bool:
