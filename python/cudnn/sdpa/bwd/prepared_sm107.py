@@ -430,8 +430,8 @@ class _ThdOriginEntry:
     ``scale``, the length form at ``scale + 1`` and the stream.  The half row has no scalars (delta 11, scale 22); the fp8 row
     carries twelve scalars and four amax slots (delta 27, scale 39)."""
 
-    def __init__(self, fn, operands, workspace_bytes, delta=11, scale=22, n_offsets=len(THD_ORIGIN_PORTS), n_tail=0):
-        self.fn, self.workspace_bytes = fn, workspace_bytes
+    def __init__(self, fn, operands, workspace_bytes, delta=11, scale=22, n_offsets=len(THD_ORIGIN_PORTS), n_tail=0, signed_scale=False):
+        self.fn, self.workspace_bytes, self.signed_scale = fn, workspace_bytes, signed_scale
         self.spans = tuple(0 if op is None else op.span * op.itemsize for op in operands)
         self.delta, self.scale, self.n_offsets, self.n_tail = delta, scale, n_offsets, n_tail
 
@@ -446,7 +446,13 @@ class _ThdOriginEntry:
         from .d128_thd_contract import validate_launch
 
         validate_launch(
-            frame[:11] + frame[d + 1 : d + 1 + n], spans[:11] + spans[d + 1 : d + 1 + n], frame[d + 1 + n], self.workspace_bytes, frame[sc], n_offsets=n
+            frame[:11] + frame[d + 1 : d + 1 + n],
+            spans[:11] + spans[d + 1 : d + 1 + n],
+            frame[d + 1 + n],
+            self.workspace_bytes,
+            frame[sc],
+            n_offsets=n,
+            signed_scale=self.signed_scale,
         )
         if spans[d]:
             lo, hi = frame[d], frame[d] + spans[d]
@@ -552,7 +558,8 @@ def compile_plan_thd(api, main, mm_dk, mm_dq):
         native_binding=True,
     )
     if origins:
-        spec = replace(spec, fn=_ThdOriginEntry(spec.fn, operands, offset))
+        # The half D256 body selects P to zero on masked cells after the exp2 and applies the scale linearly: any finite sign is served.
+        spec = replace(spec, fn=_ThdOriginEntry(spec.fn, operands, offset, signed_scale=True))
     return spec
 
 

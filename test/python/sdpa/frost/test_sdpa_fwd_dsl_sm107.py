@@ -8625,3 +8625,12 @@ def test_dense_paged_decode_tile_keeps_the_divisor_pack(monkeypatch, owner):
 
     assert pack(12, 2) == (True, 2)
     assert pack(16, 2) == (False, 8)
+
+
+@requires_rubin
+def test_standalone_zero_attn_scale_on_the_sm107_lane():
+    """``test_sdpa_fwd_dsl_sm100.py::test_dsl_sm100_zero_attn_scale`` through the SM107 CI entry: the standalone SM100 API
+    loads the Rubin body, whose compile-time scale sign makes an execute-time zero a ValueError."""
+    import test_sdpa_fwd_dsl_sm100 as fwd_sm100
+
+    fwd_sm100.test_dsl_sm100_zero_attn_scale()

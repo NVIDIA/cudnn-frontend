@@ -4273,3 +4273,18 @@ def test_physical_stats_span_past_int32_is_declined(token_major):
     except (ValueError, NotImplementedError) as exc:
         reason = str(exc)
     assert reason is None or "Stats span" not in reason, reason
+
+
+def _runtime_scale_cases():
+    import test_sdpa_runtime_attn_scale as runtime_scale
+
+    return [case for case in runtime_scale.CASES if 107 in case[2]]
+
+
+@requires_rubin
+@pytest.mark.parametrize("case", _runtime_scale_cases(), ids=lambda case: case[1])
+def test_runtime_attn_scale_on_the_sm107_lane(case):
+    """``test_sdpa_runtime_attn_scale.py``'s Rubin rows (signed and zero runtime scales) through the SM107 CI entry."""
+    import test_sdpa_runtime_attn_scale as runtime_scale
+
+    runtime_scale.test_runtime_scale_changes_between_executes(*case)
