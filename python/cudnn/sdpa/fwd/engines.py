@@ -5476,13 +5476,27 @@ def _epilogue_gate_ctor_kwargs(facts: "ga.SdpaGraphFacts", ctor_params: frozense
     return out
 
 
+def device_split_domain(capabilities, facts) -> bool:
+    """SPLIT_KV_RUNTIME's graphs (SM100 / SM103 paged D128 THD, not batch-invariant): the kernel picks the split count per launch."""
+    from .heuristics import SM100_PAGED_D128_WIDE_CCS
+
+    d128 = (facts.d_qk, facts.d_v) == (128, 128)
+    return (
+        capabilities.sm_lo == 100
+        and not capabilities.batch_invariant
+        and facts.device_cc in SM100_PAGED_D128_WIDE_CCS
+        and facts.thd
+        and facts.has_paged_kv
+        and d128
+    )
+
+
 def _device_split_admits(capabilities, facts, knobs) -> bool:
-    """SPLIT_KV_RUNTIME's domain (heuristics.sm100_paged_d128_device_split_domain) on a split plan. Of the implementations only
-    the single-Q contract serves it; the policy row, which names no implementation, generates it for that one."""
-    from .heuristics import sm100_paged_d128_device_split_domain
+    """SPLIT_KV_RUNTIME on a split plan of :func:`device_split_domain`. Of the implementations only the single-Q contract serves
+    it; the policy row, which names no implementation, generates it for that one."""
     from .kernels.sm100.d128_f16_single_q.contract import NAME as _single_q
 
-    return capabilities.implementation in ("", _single_q) and (knobs.split_kv or 1) > 1 and sm100_paged_d128_device_split_domain(capabilities, facts)
+    return capabilities.implementation in ("", _single_q) and (knobs.split_kv or 1) > 1 and device_split_domain(capabilities, facts)
 
 
 def lower_dsl_prefill(
