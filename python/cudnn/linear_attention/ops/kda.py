@@ -79,6 +79,14 @@ def check_dtype(name, t, want) -> None:
         raise TypeError(f"kimi_delta_attention: {name} must be {names} (kernel-native; callers convert), got {t.dtype}")
 
 
+def _output_or_empty(buffer, shape, like):
+    if buffer is None:
+        return torch.empty(shape, device=like.device, dtype=like.dtype)
+    if buffer.shape != shape or buffer.dtype != like.dtype or buffer.device != like.device or not buffer.is_contiguous():
+        raise ValueError("KDA output slice has incompatible shape, dtype, device or strides")
+    return buffer
+
+
 def make_fprop_cache_key(
     total,
     N,
@@ -390,10 +398,14 @@ def run_kda_fwd(
     preceding_transition: Optional[torch.Tensor] = None,
     checkpoint_after_block: bool = False,
     output_context: bool = False,
+    output_buffer: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal KDA forward over a cached single-node KDA pygraph in THD layout.
 
-    Returns ``(o, final_state, state_checkpoints)``; ``final_state`` / ``state_checkpoints`` are zero-size
+    When supplied, ``output_buffer`` is a disjoint, contiguous ``[total_tokens, HO, V]``
+    destination with the dtype and device of Q. The returned ``o`` aliases this buffer.
+    Returns ``(o, final_state, state_checkpoints, composed_initial_state, context)``.
+    ``final_state`` and ``state_checkpoints`` are zero-size
     tensors when ``output_final_state`` is ``False`` /
     ``checkpoint_every_n_tokens`` is ``0``.
     ``final_state_out`` binds the final_state output to a caller buffer (the in-place op passes ``initial_state``);
@@ -570,7 +582,7 @@ def run_kda_fwd(
 
     graph, t = fprop_cache[cache_key]
 
-    o = torch.empty(total, HO, V, dtype=q.dtype, device=device)
+    o = _output_or_empty(output_buffer, (total, HO, V), q)
     variant_pack = {
         t["q"]: q,
         t["k"]: k,
@@ -1026,6 +1038,41 @@ def run_kda_bwd(
     forward's ``checkpoint_every_n_tokens`` and ``batch_invariant``, which this call must be given); a zero-size tensor
     is none.  Returns ``(dq, dk, dv, dg, dbeta, d_initial_state, d_a_log, d_dt_bias)``.
     """
+    return _run_kda_bwd_into(None, **locals())
+
+
+def _run_kda_bwd_into(
+    destinations,
+    dO: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    scale: float,
+    initial_state: Optional[torch.Tensor] = None,
+    d_final_state: Optional[torch.Tensor] = None,
+    state_checkpoints: Optional[torch.Tensor] = None,
+    checkpoint_every_n_tokens: int = 0,
+    use_qk_l2norm_in_kernel: bool = False,
+    batch_invariant: bool = False,
+    use_beta_sigmoid_in_kernel: bool = False,
+    allow_neg_eigval: bool = False,
+    safe_gate: bool = False,
+    gate_lower_bound: Optional[float] = None,
+    gate_domain: str = "log",
+    a_log: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
+    plan_name: Optional[str] = None,
+    following_state_grad: Optional[torch.Tensor] = None,
+    following_transition: Optional[torch.Tensor] = None,
+    composed_initial_state: Optional[torch.Tensor] = None,
+    context: Optional[torch.Tensor] = None,
+    checkpoint_after_block: bool = False,
+    context_from_forward: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bind fresh outputs or the CP wrapper's disjoint, contiguous THD output slices."""
     total, H, K = q.shape
     if 0 in dO.stride():
         dO = dO.contiguous()
@@ -1173,11 +1220,11 @@ def run_kda_bwd(
 
     graph, t = bprop_cache[cache_key]
 
-    dq = torch.empty(total, H, K, dtype=q.dtype, device=device)
-    dk = torch.empty(total, HK, K, dtype=q.dtype, device=device)
-    dv = torch.empty(total, HV, V, dtype=q.dtype, device=device)
-    dg = torch.empty(total, HO, K, dtype=g.dtype, device=device)
-    dbeta = torch.empty(total, HO, dtype=beta.dtype, device=device)
+    buffers = (None,) * 5 if destinations is None else destinations
+    dq, dk, dv, dg, dbeta = (
+        _output_or_empty(buffer, shape, like)
+        for buffer, shape, like in zip(buffers, ((total, H, K), (total, HK, K), (total, HV, V), (total, HO, K), (total, HO)), (q, q, q, g, beta), strict=True)
+    )
     variant_pack = {
         t["q"]: q,
         t["k"]: k,
@@ -1645,7 +1692,7 @@ def kimi_delta_attention(
             ``context`` with ``context_from_forward=True``.
 
     Returns:
-        ``(o, final_state)`` with ``o`` shaped like ``v``, or
+        ``(o, final_state)`` with ``o`` shaped ``[total_tokens, HO, V]``, or
         ``(o, final_state, state_checkpoints)`` when ``checkpoint_every_n_tokens > 0``, or
         ``(o, final_state, state_checkpoints, composed_initial_state)`` when
         ``preceding_state_update`` is given (the composed state is fp32

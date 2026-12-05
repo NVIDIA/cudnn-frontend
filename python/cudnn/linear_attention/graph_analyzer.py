@@ -425,10 +425,16 @@ def analyze(graph: "cudnn.pygraph") -> Optional[LaGraphFacts]:
         if thd_layout:
             _, h_q, d_qk = (int(d) for d in q.dim)
             h_k = int(k.dim[-2])
-            h_v, d_v = int(do.dim[1]), int(do.dim[2])
+            h_do, d_v = int(do.dim[1]), int(do.dim[2])
+            # KDA summaries have no V input. When Hk differs from Hq the contract fixes Hv = Hk.
+            # Otherwise Hv = Hout is a compatible representative for the shared head-count checks.
+            h_v = h_k if op == "KDA_SUMMARY" and h_k != h_q else h_do
         else:
             h_q = h_k = h_v = d_qk = d_v = 0
         h_o = int(g.dim[1]) if g.dim and len(g.dim) > 1 else max(h_q, h_v)
+        if op == "KDA_SUMMARY" and thd_layout:
+            if min(h_q, h_k, h_v) <= 0 or h_do != h_o or h_do != max(h_q, h_v):
+                return LaGraphFacts(invalid="KDA_SUMMARY_BWD requires dO and gates at Hout = max(Hq, Hv), with Hk equal to Hq or Hv", op=op, is_bwd=True)
         total_t = int(g.dim[0]) if g.dim else 0
     elif is_summary:
         g = ins["g"]
