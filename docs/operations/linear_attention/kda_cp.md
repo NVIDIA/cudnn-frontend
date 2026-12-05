@@ -46,3 +46,32 @@ To isolate the communication change on the same automatic route and global layou
 torchrun --standalone --nproc-per-node=8 benchmark_kimi_cp_boundary.py --compare-p2p --case head32 --output p2p.json
 torchrun --standalone --nproc-per-node=8 check_kimi_cp_boundary.py --compare-p2p --case head32 --output p2p-check.json
 ```
+
+## Calibrate a recurring layout
+
+For recurring packed batches, measure several explicit schedules offline and reuse the selected options. The default and `strategy="auto"` retain their original arithmetic and incur no timing probes. Different recipes can change the floating-point association. Pin the chosen options consistently on every rank and verify accuracy before use.
+
+With `strategy="doc_boundary"`, an optional `boundary_split` float strictly between zero and one targets that fraction of each local slab. Each participating rank picks the nearest real document boundary, choosing the earlier boundary on a tie. Whole documents join the crossing ends on either side. Only the first sequence can inherit a forward state and only the last can inherit a terminal gradient. Other rows of these temporary FP32 buffers are zero. Only the one crossing row travels over each edge. Checkpoints stay with the original forward. Ranks without a usable cut, without a neighbor or with more than `max(16, local_tokens // 256)` fragments keep ordinary runs. Omit the split to compute the end fragments separately.
+
+```bash
+torchrun --standalone --nproc-per-node=8 benchmark_kimi_cp_boundary.py --tune --case head32 --output timing.json
+torchrun --standalone --nproc-per-node=8 check_kimi_cp_boundary.py --recipe timing.json --output accuracy.json
+```
+
+For other layouts replace `--case` with `--offsets bounds.json`, a JSON array of global offsets. Set `--tokens` to the last offset and `--heads` to the common head count. This harness uses synthetic BF16 inputs, FP32 gates and beta, 128-wide equal heads and interval-16 checkpoints.
+
+The search includes rank summaries, 2 / 4 / 8 pieces per rank and neighbor exchange with separate runs or splits at 25%, 37.5%, 50%, 62.5% and 75%. Identical neighbor groupings are timed once. All schedules run on the same data. An extra first round selects the smallest worst relative gap to the fastest p50 and fastest p95. Three subsequent rounds independently evaluate that selection. For each percentile, `gap_pct` is the percentage by which the selected latency exceeds the fastest measured latency in those validation rounds. The two reference minima can come from different schedules. `worst_round_gap_pct` reports the largest gap to the fastest candidate in any individual validation round. The 3% threshold applies to both percentiles, pooled and in each round. Check `tuning.within_3pct`, the maximum allocated GPU memory across ranks in `tuning.peak_GiB`, and the accuracy report. The timing report contains raw per-rank durations. Calibration cost is separate from the reported steady-state times.
+
+After validation, index recipes by exact layout and hardware/software configuration. For a fixed configuration matching the benchmark, a caller can select options on the CPU.
+
+```python
+# reports contains validated timing reports for this device, software and dtype.
+recipes = {
+    (r["cp_size"], r["heads"], tuple(r["offsets"])): r["tuning"]["options"]
+    for r in reports if r["tuning"]["within_3pct"]
+}
+key = (torch.distributed.get_world_size(group), heads, tuple(bounds.tolist()))
+plan = prepare_kda_cp(bounds, group, **recipes.get(key, {"strategy": "auto"}))
+```
+
+A lookup miss uses the existing heuristic. The measured gap only applies to tested layouts and candidates. Recalibrate when the shape, group topology, head geometry, precision or checkpoint interval changes.

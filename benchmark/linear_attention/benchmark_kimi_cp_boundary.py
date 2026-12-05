@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Four-rank SM100 document-boundary CP benchmark. Document lengths are deterministic."""
+"""SM100 document-boundary CP benchmark and offline layout calibration."""
 
 import argparse
 from itertools import accumulate
@@ -78,7 +78,59 @@ def make_plan(bounds, mode):
             plan.doc_boundary.batched = False
         return plan
     options = {"pieces": {"pieces_per_rank": 2}, "boundary": {"strategy": "doc_boundary"}, "auto": {"strategy": "auto"}}[mode]
-    return prepare_kda_cp(torch.tensor(bounds, dtype=torch.int32), dist.group.WORLD, **options)
+    return prepare_kda_cp(torch.tensor(bounds, dtype=torch.int64, device="cpu"), dist.group.WORLD, **options)
+
+
+def tuning_options(bounds, size):
+    """Enumerate explicit recipes. Skip cuts producing identical runs on every rank."""
+    from cudnn.linear_attention._kimi_cp_boundary import document_runs
+    from cudnn.linear_attention.kimi_cp import Layout
+
+    layouts = [Layout.from_bounds(bounds, size, rank) for rank in range(size)]
+    options = {f"p{n}": {"pieces_per_rank": n} for n in (1, 2, 4, 8)}
+    seen = set()
+    for fraction in (None, 0.5, 0.375, 0.625, 0.25, 0.75):
+        runs = tuple(tuple(document_runs(layout, fraction)) for layout in layouts)
+        if runs not in seen:
+            seen.add(runs)
+            key = "boundary" if fraction is None else f"split{fraction}"
+            options[key] = {"strategy": "doc_boundary", "boundary_split": fraction}
+    return options
+
+
+def evaluate_routes(records, options):
+    """Choose on round zero. Score against per-metric minima on disjoint rounds."""
+    rounds = {}
+    peaks = dict.fromkeys(options, 0.0)
+    for rows in zip(*records, strict=True):
+        key = rows[0]["mode"]
+        samples = rounds.setdefault(rows[0]["repeat"], {})
+        samples[key] = list(map(max, zip(*(row["ms"] for row in rows), strict=True)))
+        peaks[key] = max(peaks[key], *(row["peak_GiB"] for row in rows))
+
+    def score(times):
+        points = torch.tensor([0.50, 0.95], dtype=torch.float64, device="cpu")
+        latency = {k: torch.tensor(v, dtype=torch.float64, device="cpu").quantile(points).tolist() for k, v in times.items()}
+        best = list(map(min, zip(*latency.values())))
+        if min(best) <= 0:
+            raise ValueError("expected positive event durations")
+        gaps = {k: [100 * (t / b - 1) for t, b in zip(v, best)] for k, v in latency.items()}
+        return latency, gaps
+
+    _, calibration = score(rounds.pop(0))
+    selected = min(options, key=lambda key: max(calibration[key]))
+    latency, gaps = score({key: [t for samples in rounds.values() for t in samples[key]] for key in options})
+    round_gaps = [score(samples)[1][selected] for samples in rounds.values()]
+    worst = list(map(max, zip(*round_gaps)))
+    return dict(
+        selected=selected,
+        options=options[selected],
+        validation_ms=latency,
+        gap_pct=gaps[selected],
+        worst_round_gap_pct=worst,
+        within_3pct=max(worst + gaps[selected]) <= 3,
+        peak_GiB=peaks,
+    )
 
 
 def step(xs, dy, plan):
@@ -91,7 +143,9 @@ def step(xs, dy, plan):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--case", choices=(*CASES, CONTROL), required=True)
+    layout = p.add_mutually_exclusive_group(required=True)
+    layout.add_argument("--case", choices=(*CASES, CONTROL))
+    layout.add_argument("--offsets", type=Path, help="JSON array of global document offsets, ending at --tokens")
     p.add_argument("--tokens", type=int, default=1048576)
     p.add_argument("--heads", type=int, default=64)
     p.add_argument("--steps", type=int, default=30)
@@ -99,6 +153,7 @@ def main():
     comparison = p.add_mutually_exclusive_group()
     comparison.add_argument("--compare-p2p", action="store_true", help="Compare separate and batched sends and receives with identical automatic routing")
     comparison.add_argument("--auto", action="store_true", help="Compare the automatic plan with the fixed two-piece plan")
+    comparison.add_argument("--tune", action="store_true", help="Select explicit prepare options on one extra round, then validate against every candidate")
     p.add_argument("--profile", action="store_true")
     comparison.add_argument("--local-control", action="store_true", help="Time ordinary local packed KDA on a boundary-aligned layout")
     p.add_argument("--output", type=Path, required=True)
@@ -108,18 +163,34 @@ def main():
         p.error("launch with four or eight ranks using torchrun")
     if min(a.steps, a.repeats, a.heads, a.tokens) < 1 or a.tokens % size:
         p.error("dimensions and repeat counts must be positive with global tokens divisible by the CP size")
-    n = a.tokens // size
-    bounds = offsets(a.case, a.tokens // 4)
+    if a.tune and a.profile:
+        p.error("--tune requires unprofiled timings")
+    bounds = offsets(a.case, a.tokens // 4) if a.offsets is None else json.loads(a.offsets.read_text())
+    if not isinstance(bounds, list) or len(bounds) < 2 or bounds[0] != 0 or any(type(x) is not int for x in bounds):
+        p.error("expected integer offsets starting at zero")
     if any(hi <= lo for lo, hi in zip(bounds, bounds[1:])) or bounds[-1] != a.tokens:
         p.error("token count is too small or incompatible with this case's document layout")
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     dist.init_process_group("nccl", device_id=torch.device("cuda", local_rank))
-    rank = dist.get_rank()
+    try:
+        xs, dy = make_inputs(a.tokens // size, a.heads, dist.get_rank())
+        benchmark(a, bounds, xs, dy)
+    finally:
+        dist.destroy_process_group()
+
+
+def benchmark(a, bounds, xs, dy):
+    size, rank = dist.get_world_size(), dist.get_rank()
+    n = a.tokens // size
     baseline = "separate" if a.compare_p2p else "pieces"
     candidate = "auto" if a.auto or a.compare_p2p else "boundary"
-    plans = {mode: make_plan(bounds, mode) for mode in (baseline, candidate)}
-    xs, dy = make_inputs(n, a.heads, rank)
+    if a.tune:
+        options = tuning_options(bounds, size)
+        cu = torch.tensor(bounds, dtype=torch.int64, device="cpu")
+        plans = {k: prepare_kda_cp(cu, dist.group.WORLD, **opt) for k, opt in options.items()}
+    else:
+        plans = {mode: make_plan(bounds, mode) for mode in (baseline, candidate)}
     rows = []
     if a.local_control:
         from cudnn.linear_attention import ops
@@ -132,9 +203,9 @@ def main():
             out, _, checkpoints = ops.kimi_delta_attention(*xs, cu, checkpoint_every_n_tokens=16)
             torch.ops.cudnn.kimi_delta_attention_bwd(dy, *xs, cu, 128**-0.5, state_checkpoints=checkpoints, checkpoint_every_n_tokens=16)
 
-    for rep in range(a.repeats):
-        modes = ("local", "boundary") if a.local_control else (baseline, candidate)
-        for key in (reversed(modes) if rep % 2 else modes):
+    for rep in range(a.repeats + int(a.tune)):
+        modes = ("local", "boundary") if a.local_control else tuple(plans)
+        for key in reversed(modes) if rep % 2 else modes:
             if a.profile and key != candidate:
                 continue
             plan = plans["boundary" if key == "local" else key]
@@ -168,6 +239,12 @@ def main():
                 if a.profile:
                     torch.cuda.cudart().cudaProfilerStop()
                 times.append(start.elapsed_time(end))
+            forward_tokens = backward_tokens = n
+            if edge is not None:
+                forward_tokens = (edge.forward_summary_tokens - f) // a.steps
+                backward_tokens = (edge.backward_summary_tokens - b) // a.steps
+            elif plan.strategy == "baseline":
+                forward_tokens, backward_tokens = n - plan.layout.offsets[-2], plan.layout.offsets[1]
             rows.append(
                 dict(
                     mode=key,
@@ -178,17 +255,19 @@ def main():
                     sent=(plan.sent_bytes - sent) // a.steps,
                     received=(plan.received_bytes - recv) // a.steps,
                     transition=m,
-                    forward_summary_tokens=(edge.forward_summary_tokens - f) // a.steps if edge else n,
-                    backward_summary_tokens=(edge.backward_summary_tokens - b) // a.steps if edge else n,
+                    forward_summary_tokens=forward_tokens,
+                    backward_summary_tokens=backward_tokens,
                 )
             )
     records = [None] * size
     dist.all_gather_object(records, rows)
     if not rank:
-        a.output.write_text(json.dumps(dict(case=a.case, cp_size=size, offsets=bounds, ranks=records)) + "\n")
+        report = dict(case=a.case, cp_size=size, heads=a.heads, offsets=bounds, ranks=records)
+        if a.tune:
+            report["tuning"] = evaluate_routes(records, options)
+        a.output.write_text(json.dumps(report) + "\n")
     for plan in plans.values():
         plan.close()
-    dist.destroy_process_group()
 
 
 if __name__ == "__main__":

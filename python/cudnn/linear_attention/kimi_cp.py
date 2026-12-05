@@ -66,7 +66,7 @@ class Plan:
         self.closed = True
 
 
-def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, engine="frost", transport=None, pieces_per_rank=1, strategy=None):
+def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, engine="frost", transport=None, pieces_per_rank=1, strategy=None, boundary_split=None):
     """Collectively prepare equal contiguous token slabs on SM100 using the current CUDA device.
 
     All NCCL group members supply identical, strictly increasing int32/int64 CPU offsets
@@ -75,11 +75,16 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, engine="frost", transport
     local transitions for backward. strategy="doc_boundary" uses neighbor P2P.
     strategy="auto" selects P2P or two-piece all-gather from the global offsets.
     P2P groups independent neighbor messages when every document spans at most two ranks.
+    With doc_boundary, boundary_split in (0, 1) packs whole local documents
+    with the crossing ends around a nearby real document boundary. This can
+    change floating-point rounding. None keeps separate runs for the ends.
     Omit transport for automatic selection. Explicit transports are "allgather" and
     "nccl_p2p" respectively. Plan construction initializes the communicator collectively.
     """
     if engine != "frost" or strategy not in (None, "auto", "doc_boundary"):
         raise ValueError("expected FROST and a supported CP strategy")
+    if boundary_split is not None and (strategy != "doc_boundary" or type(boundary_split) is not float or not 0 < boundary_split < 1):
+        raise ValueError("boundary_split requires doc_boundary and a float between 0 and 1")
     if type(pieces_per_rank) is not int or pieces_per_rank < 1:
         raise ValueError("pieces_per_rank must be a positive integer")
     if strategy is not None and pieces_per_rank != 1:
@@ -111,7 +116,7 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, engine="frost", transport
         # Use the same NCCL submission mode on both ends, including single-neighbor ranks.
         slab = layout.offsets[-1]
         batched = all((b - 1) // slab - a // slab <= 1 for a, b in zip(bounds, bounds[1:]))
-        plan.doc_boundary = BoundaryExchange(plan, cu.device, batched=batched)
+        plan.doc_boundary = BoundaryExchange(plan, cu.device, batched=batched, fraction=boundary_split)
     if strategy == "pieces":
         from ._kimi_cp_pieces import PieceExchange
 

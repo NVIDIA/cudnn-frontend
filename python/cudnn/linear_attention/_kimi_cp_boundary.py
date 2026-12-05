@@ -9,12 +9,17 @@ import torch
 import torch.distributed as dist
 
 
-def document_runs(layout):
-    """Return token-ordered runs. All wholly local documents share one packed call."""
+def document_runs(layout, fraction=None):
+    """Return token-ordered runs, optionally packing whole documents with crossing ends."""
     bounds = layout.offsets
     left, right = bool(layout.preceding), bool(layout.following)
     if left and right and len(bounds) == 2:
         return [("middle", bounds)]
+    # One FP32 state row costs as much as 256 BF16 token rows per head.
+    # Limit temporary rows for fragmented layouts. Never split a local document.
+    if fraction is not None and (left or right) and 2 < len(bounds) <= 1 + max(16, bounds[-1] // 256):
+        cut = min(range(1, len(bounds) - 1), key=lambda i: abs(bounds[i] - fraction * bounds[-1]))
+        return [("end" if left else "local", bounds[: cut + 1]), ("start" if right else "local", bounds[cut:])]
     runs = []
     if left:
         runs.append(("end", bounds[:2]))
@@ -33,11 +38,21 @@ class Run:
     cu: torch.Tensor
 
 
+def _pad_state(state, run, *, last=False):
+    """Only the crossing document has a nonzero seed or terminal gradient."""
+    if state is None or run.cu.numel() == 2:
+        return state
+    rows = state.new_zeros((run.cu.numel() - 1, *state.shape[1:]))
+    (rows[-1:] if last else rows[:1]).copy_(state)
+    return rows
+
+
 class BoundaryExchange:
-    def __init__(self, plan, device, *, batched):
+    def __init__(self, plan, device, *, batched, fraction=None):
         self.batched = batched
         self.runs = [
-            Run(role, slice(b[0], b[-1]), torch.tensor([x - b[0] for x in b], device=device, dtype=torch.int32)) for role, b in document_runs(plan.layout)
+            Run(role, slice(b[0], b[-1]), torch.tensor([x - b[0] for x in b], device=device, dtype=torch.int32))
+            for role, b in document_runs(plan.layout, fraction)
         ]
         self.by_role = {r.role: r for r in self.runs}
         self.device = device
@@ -141,16 +156,16 @@ class BoundaryExchange:
                 run.cu,
                 scale,
                 plan_name="kda_frost",
-                initial_state=incoming,
+                initial_state=_pad_state(incoming, run),
                 output_final_state=role == "start",
                 checkpoint_every_n_tokens=cadence,
                 output_buffer=output[run.tokens],
             )
             if role == "start":
                 if self.batched and seed is not None:
-                    recv = self.exchange(1, seed, result[1], plan)
+                    recv = self.exchange(1, seed, result[1][-1:], plan)
                 else:
-                    send = self.exchange(1, None, result[1], plan)
+                    send = self.exchange(1, None, result[1][-1:], plan)
             frames[role] = (incoming, result[2] if cadence else None)
         for work in send:
             work.wait()
@@ -193,17 +208,17 @@ class BoundaryExchange:
                 beta,
                 run.cu,
                 saved.scale,
-                initial_state=seed,
+                initial_state=_pad_state(seed, run),
                 plan_name="kda_frost",
-                d_final_state=terminal,
+                d_final_state=_pad_state(terminal, run, last=True),
                 state_checkpoints=checkpoints,
                 checkpoint_every_n_tokens=saved.cadence,
             )
             if role == "end":
                 if self.batched and end is not None:
-                    recv = self.exchange(-1, end, result[5], plan)
+                    recv = self.exchange(-1, end, result[5][:1], plan)
                 else:
-                    send = self.exchange(-1, None, result[5], plan)
+                    send = self.exchange(-1, None, result[5][:1], plan)
         for work in send:
             work.wait()
         return grads

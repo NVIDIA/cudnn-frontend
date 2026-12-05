@@ -66,6 +66,22 @@ def test_document_boundary_runs(bounds, expected):
 
 
 @pytest.mark.L0
+def test_packed_boundary_runs():
+    from cudnn.linear_attention._kimi_cp_boundary import document_runs
+    from cudnn.linear_attention.kimi_cp import prepare_kda_cp
+
+    layout = Layout.from_bounds([0, 52, 76, 82, 98, 120, 138, 192], 3, 1)
+    assert document_runs(layout, 0.5) == [("end", (0, 12, 18, 34)), ("start", (34, 56, 64))]
+    assert document_runs(layout, 0.25) == [("end", (0, 12, 18)), ("start", (18, 34, 56, 64))]
+    for bounds in ([0, 192], [0, 64, 72, 128, 192], [0, *range(70, 124), 192]):
+        layout = Layout.from_bounds(bounds, 3, 1)
+        assert document_runs(layout, 0.5) == document_runs(layout)
+    for strategy, split in (("auto", 0.5), ("doc_boundary", 0.0), ("doc_boundary", 1.0), ("doc_boundary", float("nan"))):
+        with pytest.raises(ValueError, match="boundary_split"):
+            prepare_kda_cp(torch.tensor([0, 64]), None, strategy=strategy, boundary_split=split)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize(
     "bounds, expected",
     [
@@ -143,6 +159,22 @@ def test_auto_distributed_replay():
             passed = torch.tensor(int(identical and accurate), device=device)
             dist.all_reduce(passed, op=dist.ReduceOp.MIN)
             assert passed.item(), "nonfinite or unequal output on a CP rank"
+        # Place a complete document on both sides of the split. Exercise grouped KV
+        # with an initial state on the first row and a terminal gradient on the last.
+        bounds = sorted([*adjacent, *(r * 64 + 32 for r in range(size))])
+        data = (q, k[:, :1].contiguous(), v[:, :1].contiguous(), g, beta)
+        reference = None
+        for split in (None, 0.5):
+            plan = prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, strategy="doc_boundary", boundary_split=split)
+            out, frame = kda_cp_forward(*data, plan=plan)
+            values = (out, *kda_cp_backward(dy, frame))
+            plan.close()
+            if reference is None:
+                reference = values
+            else:
+                errors = torch.stack([(v.float() - t.float()).norm() / t.float().norm().clamp_min(1e-12) for v, t in zip(values, reference, strict=True)])
+                dist.all_reduce(errors, op=dist.ReduceOp.MAX)
+                assert (errors <= errors.new_tensor([0.02] + [0.05] * 5)).all(), errors.tolist()
         # Move and duplicate one identical 16-token document, changing all its neighbors.
         for options in ({}, {"pieces_per_rank": 2}, {"strategy": "doc_boundary"}):
             reference = None

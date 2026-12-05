@@ -45,9 +45,15 @@ def sampled_oracle(xs, dy, outputs, head, windows, doc_bounds=None):
     inner = [t - rank * n for t in docs if rank * n < t < (rank + 1) * n]
     inspected = sorted(set(inner[0:1] + inner[len(inner) // 2 : len(inner) // 2 + 1] + inner[-1:]))
     windows = sorted({i for i in list(windows) + [u + d for u in inspected for d in (-16, 0)] if 0 <= i <= n - 16 and not any(i < t < i + 16 for t in inner)})
+    width = 16
+    if not windows:
+        # A user-supplied layout can have only short fragments on this rank.
+        local = [0, *inner, n]
+        lo, hi = max(zip(local, local[1:]), key=lambda span: span[1] - span[0])
+        windows, width = [lo], min(width, hi - lo)
     bounds = set(range(0, n, 4096)) | {n, *inner}
     for i in windows:
-        bounds.update([i, i + 16])
+        bounds.update([i, i + width])
     bounds = sorted(bounds)
     packed = torch.stack([triple([x[i:j, head] for x in xs], dy[i:j, head]) for i, j in zip(bounds, bounds[1:])])
     starts = [None] * size
@@ -62,7 +68,7 @@ def sampled_oracle(xs, dy, outputs, head, windows, doc_bounds=None):
     resets = {flat.index(t) for t in docs[:-1]}
     ends = {flat.index(t) - 1 for t in docs[1:-1]} | {len(flat) - 1}
     pos = {flat.index(rank * n + i): i for i in windows}
-    endpos = {flat.index(rank * n + i + 16) - 1 if rank * n + i + 16 in flat else len(flat) - 1: i for i in windows}
+    endpos = {flat.index(rank * n + i + width) - 1 if rank * n + i + width in flat else len(flat) - 1: i for i in windows}
     state = torch.zeros_like(H[0])
     seeds = {}
     for i in range(len(H)):
@@ -82,19 +88,19 @@ def sampled_oracle(xs, dy, outputs, head, windows, doc_bounds=None):
     errs = torch.zeros(2, 6, 2, dtype=torch.float64, device="cuda")
     for t in windows:
         with torch.enable_grad():
-            q, k, v, g, b = [x[t : t + 16, head].double().detach().requires_grad_() for x in xs]
+            q, k, v, g, b = [x[t : t + width, head].double().detach().requires_grad_() for x in xs]
             s = seeds[t]
             o = []
-            for i in range(16):
+            for i in range(width):
                 sd = s * g[i].exp()
                 s = sd + b[i] * (v[i] - sd @ k[i])[:, None] * k[i][None, :]
                 o.append(s @ q[i] / math.sqrt(128))
             o = torch.stack(o)
-            L = (o * dy[t : t + 16, head].double()).sum() + (s * term[t]).sum()
+            L = (o * dy[t : t + width, head].double()).sum() + (s * term[t]).sum()
             refs = [o.detach(), *torch.autograd.grad(L, (q, k, v, g, b))]
         for mode, out in enumerate(outputs):
             for j, (raw, ref) in enumerate(zip(out, refs)):
-                value = raw[t : t + 16, head].to(device="cuda", dtype=torch.float64)
+                value = raw[t : t + width, head].to(device="cuda", dtype=torch.float64)
                 errs[mode, j, 0] += (value - ref).square().sum()
                 errs[mode, j, 1] += ref.square().sum()
     dist.all_reduce(errs)
