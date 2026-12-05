@@ -1392,7 +1392,7 @@ _GRAPH_SF = {
 }
 
 
-def _build_thd_mx_graph(case, *, stats_layout="head_major", declare_totals=True, envelope_q=None, **sdpa_kwargs):
+def _build_thd_mx_graph(case, *, stats_layout="head_major", declare_totals=True, envelope_q=None, origins=None, **sdpa_kwargs):
     """A ragged ``sdpa_mxfp8_backward`` graph over ``case``'s packed buffers: the nine payload / half ports declared as the ENVELOPE
     (B, H, S_max, D) plus a per-tensor ragged offset -- how cuDNN spells a packed tensor -- the seven scale-factor tensors declared
     with the envelope's F8_128x4 dims (``(B, H, ceil128(S_max), 8)``: the forward's ragged convention; the PACKED buffer bound to them
@@ -1404,8 +1404,11 @@ def _build_thd_mx_graph(case, *, stats_layout="head_major", declare_totals=True,
     st_q = [s_max_q * h * d, d, h * d, 1]
     st_kv = [s_max_kv * hkv * d, d, hkv * d, 1]
     g = cudnn.pygraph(io_data_type=e4m3, intermediate_data_type=f32, compute_data_type=f32)
-    ro_q_t = (torch.tensor(case.cu_q, dtype=torch.int64, device=dev) * (h * d)).view(b + 1, 1, 1, 1)
-    ro_k_t = (torch.tensor(case.cu_k, dtype=torch.int64, device=dev) * (hkv * d)).view(b + 1, 1, 1, 1)
+    origins = origins or {}
+
+    def _ro(port, nh, cu):  # ``origins[port]`` (token starts) overrides the case's own layout for that one port
+        return (torch.tensor(origins.get(port, cu), dtype=torch.int64, device=dev) * (nh * d)).view(b + 1, 1, 1, 1)
+
     vp, t = {}, {}
 
     def _ragged(name, s_max, stride, nh, dt, ro_t):
@@ -1416,9 +1419,9 @@ def _build_thd_mx_graph(case, *, stats_layout="head_major", declare_totals=True,
         return x
 
     for n, dt in (("q", e4m3), ("q_T", e4m3), ("o_f16", bf16), ("dO_f16", bf16), ("dO", e4m3), ("dO_T", e4m3)):
-        t[n] = _ragged(n, s_max_q, st_q, h, dt, ro_q_t)
+        t[n] = _ragged(n, s_max_q, st_q, h, dt, _ro(n, h, case.cu_q))
     for n in ("k", "k_T", "v"):
-        t[n] = _ragged(n, s_max_kv, st_kv, hkv, e4m3, ro_k_t)
+        t[n] = _ragged(n, s_max_kv, st_kv, hkv, e4m3, _ro(n, hkv, case.cu_k))
     t_cap = max(64, -(-case.cap_q // 64) * 64)
     if stats_layout == "head_major":
         stats_stride = [h * t_cap, t_cap, 1, 1]
@@ -1456,11 +1459,11 @@ def _build_thd_mx_graph(case, *, stats_layout="head_major", declare_totals=True,
         **{port: t[port] for port in _GRAPH_SF.values()}, **kw,
     )  # fmt: skip
     t.update(zip(("dQ", "dK", "dV"), outs[:3]))
-    for name, s_max, stride, nh, ro_t in (("dQ", s_max_q, st_q, h, ro_q_t), ("dK", s_max_kv, st_kv, hkv, ro_k_t), ("dV", s_max_kv, st_kv, hkv, ro_k_t)):
+    for name, s_max, stride, nh, cu in (("dQ", s_max_q, st_q, h, case.cu_q), ("dK", s_max_kv, st_kv, hkv, case.cu_k), ("dV", s_max_kv, st_kv, hkv, case.cu_k)):
         t[name].set_output(True).set_data_type(bf16).set_dim([b, nh, s_max, d]).set_stride(stride)
         ro = g.tensor(name=f"{name}_ro", dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64)
         t[name].set_ragged_offset(ro)
-        vp[ro] = ro_t
+        vp[ro] = _ro(name, nh, cu)
     for a in outs[3:]:  # the amax ports stay virtual (the row declines amax); validate() wants their dims
         a.set_dim([1, 1, 1, 1]).set_stride([1, 1, 1, 1]).set_data_type(f32)
     vp.update(
@@ -2140,13 +2143,15 @@ def _exec_mx_graph(case, *, graph=None, **kw):
     return dq, dk, dv, (g, vp, t)
 
 
-def _assert_mx_same_sequences_and_untouched_gaps(packed_case, pad_case, packed_out, pad_out):
-    """Each sequence's dQ / dK / dV bytes at its padded origin equal the packed run's and every gap row keeps the NaN prefill."""
+def _assert_mx_same_sequences_and_untouched_gaps(packed_case, pad_case, packed_out, pad_out, out_origins=None):
+    """Each sequence's dQ / dK / dV bytes at its padded origin (``out_origins[port]`` when given) equal the packed run's and every gap
+    row keeps the NaN prefill."""
+    o = out_origins or {}
     for k, (name, cu_p, cu_x, lens) in enumerate(
         (
-            ("dQ", packed_case.cu_q, pad_case.cu_q, packed_case.lens_q),
-            ("dK", packed_case.cu_k, pad_case.cu_k, packed_case.lens_kv),
-            ("dV", packed_case.cu_k, pad_case.cu_k, packed_case.lens_kv),
+            ("dQ", packed_case.cu_q, o.get("dQ", pad_case.cu_q), packed_case.lens_q),
+            ("dK", packed_case.cu_k, o.get("dK", pad_case.cu_k), packed_case.lens_kv),
+            ("dV", packed_case.cu_k, o.get("dV", pad_case.cu_k), packed_case.lens_kv),
         )
     ):
         a, x = packed_out[k], pad_out[k]
@@ -2193,6 +2198,61 @@ def test_graph_thd_mxfp8_origins_rebind():
         if key.get_name() in by_name:
             vp[key] = by_name[key.get_name()]
     _assert_mx_same_sequences_and_untouched_gaps(case, second, packed_out, _exec_mx_graph(second, graph=(g, vp, t)))
+
+
+_MX_PORT_ATTR = {"q": "q", "q_T": "q_T", "dO": "do", "dO_T": "do_T", "o_f16": "o", "dO_f16": "do_f16", "k": "k", "k_T": "k_T", "v": "v"}
+
+
+def _relaid_mx(case, gaps, port_gaps, fill):
+    """``_padded_mx(case, gaps, fill)`` with each port in ``port_gaps`` (graph port names, outputs included) laid out on its own gap
+    pattern at the same capacity.  Returns the case and the per-port origins for ``_build_thd_mx_graph(origins=...)``."""
+    pad = _padded_mx(case, gaps, fill)
+    new, origins = dict(vars(pad)), {}
+    for port, pg in port_gaps.items():
+        kv = port in ("k", "k_T", "v", "dK", "dV")
+        lens, cu_src, cap = (case.lens_kv, case.cu_k, pad.cap_kv) if kv else (case.lens_q, case.cu_q, pad.cap_q)
+        starts = [0]
+        for n, g in zip(lens, pg):
+            starts.append(starts[-1] + n + g)
+        assert starts[-1] == cap, f"{port}: the gaps must keep the capacity of the other ports"
+        origins[port] = starts
+        if port in _MX_PORT_ATTR:
+            x = getattr(case, _MX_PORT_ATTR[port])
+            shape = list(x.shape)
+            shape[1] = cap
+            out = torch.full(shape, fill, dtype=x.dtype, device=x.device)
+            for i, n in enumerate(lens):
+                out.narrow(1, starts[i], n).copy_(x.narrow(1, cu_src[i], n))
+            new[_MX_PORT_ATTR[port]] = out
+    return type(case)(**new), origins
+
+
+@requires_rubin
+@pytest.mark.parametrize("causal", [False, True], ids=["unmasked", "causal"])
+def test_graph_thd_mxfp8_independent_port_origins(causal):
+    """Every ragged port at its own origins, GQA, with an empty middle sequence.  Each of the four MXFP8-only ports (Q_T, K_T, dO_T,
+    dO_f16) starts its last sequence away from every other port on its side, and so do dQ / dK / dV, so a row reading another port's
+    offsets moves bytes.  The scale factors and the Stats stay on the shared layout."""
+    lens = (300, 0, 200)
+    case = _thd_mx_case(lens, lens, 4, 2, causal=causal)
+    kw = dict(use_causal_mask=True) if causal else {}
+    packed_out = _exec_mx_graph(case, **kw)
+    _check_mx(case, *packed_out[:3])
+    port_gaps = {
+        "q_T": [14, 0, 0],
+        "dO": [1, 0, 13],
+        "dO_T": [7, 0, 7],
+        "o_f16": [9, 0, 5],
+        "dO_f16": [2, 0, 12],
+        "dQ": [0, 3, 11],
+        "k_T": [0, 0, 14],
+        "v": [8, 0, 6],
+        "dK": [11, 0, 3],
+        "dV": [3, 0, 11],
+    }
+    pad_case, origins = _relaid_mx(case, [5, 0, 9], port_gaps, float("nan"))
+    pad_out = _exec_mx_graph(pad_case, origins=origins, **kw)
+    _assert_mx_same_sequences_and_untouched_gaps(case, pad_case, packed_out, pad_out, out_origins=origins)
 
 
 @requires_sm80

@@ -1,0 +1,121 @@
+{
+  "inputs": {
+    "bias": {
+      "dtype": "torch.bfloat16",
+      "sha256": "e764a2136fd313c0307416d201210952b452dda4196310fe73942bbaee02d3f4",
+      "shape": [
+        1,
+        1,
+        257,
+        257
+      ]
+    },
+    "do": {
+      "dtype": "torch.bfloat16",
+      "sha256": "505b77b9a82da267bc9c4023904c96cee7d816067ff6561072178b38983dfbab",
+      "shape": [
+        1,
+        4,
+        257,
+        256
+      ]
+    },
+    "k": {
+      "dtype": "torch.bfloat16",
+      "sha256": "0a749c2a7f2059bc0b900a3007a3f174cb4067aac9ebcb7db7ffb6f8d18bda97",
+      "shape": [
+        1,
+        2,
+        257,
+        256
+      ]
+    },
+    "o": {
+      "dtype": "torch.bfloat16",
+      "sha256": "db4b90eda8fac1d3a616f2e9903a8f75bd78bc6edd18e45dbfd1440589dd0b57",
+      "shape": [
+        1,
+        4,
+        257,
+        256
+      ]
+    },
+    "q": {
+      "dtype": "torch.bfloat16",
+      "sha256": "f2762c0cdf3211ebdf11f2f3b3a6f8e331eaa0eec93b30a91e22b413daad6eec",
+      "shape": [
+        1,
+        4,
+        257,
+        256
+      ]
+    },
+    "stats": {
+      "dtype": "torch.float32",
+      "sha256": "6151a7add95aefbe4ce27a4f47a6ba8809902d0c9019aafd6638b5501934db27",
+      "shape": [
+        1,
+        4,
+        257,
+        1
+      ]
+    },
+    "v": {
+      "dtype": "torch.bfloat16",
+      "sha256": "de96b5dfa0f573e5da6b5c00e204cf2abd139a4724e7054649e4436263841738",
+      "shape": [
+        1,
+        2,
+        257,
+        256
+      ]
+    }
+  },
+  "outputs": {
+    "dk": {
+      "dtype": "torch.bfloat16",
+      "sha256": "df30320efd31456cf57505189ba51ace26e48de8afb565ece3660464d886ceae",
+      "shape": [
+        1,
+        2,
+        257,
+        256
+      ]
+    },
+    "dq": {
+      "dtype": "torch.bfloat16",
+      "sha256": "9b6af93011bc4b2fd6263eeb56876d2181525f432d40385eb4e41e1a35798f96",
+      "shape": [
+        1,
+        4,
+        257,
+        256
+      ]
+    },
+    "dv": {
+      "dtype": "torch.bfloat16",
+      "sha256": "aab6559bdb8ffadb1ce2a4f3769d7f9be19d06142ff942157ff85ebc5960d805",
+      "shape": [
+        1,
+        2,
+        257,
+        256
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13020,
+    "cudnn": 92700,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA Graphics Device",
+    "sm": [
+      10,
+      0
+    ],
+    "sm_count": 148,
+    "torch": "2.12.1+cu130",
+    "tvm_ffi": "0.1.12"
+  },
+  "schema": 1
+}

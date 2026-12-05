@@ -67,7 +67,6 @@ from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
 from cudnn.frost.tile_dsl.scheduler import SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_tile_coords, lpt_tile_coords
 from cudnn.frost.tile_dsl.thd import TENSOR_MAP_QWORDS, THD_MAPS_OFF, thd_port_origin
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
-from cudnn.sdpa.fwd.config_sm100 import pack_gqa_group_size
 from cudnn.sdpa.fwd.config_sm90 import (
     BI_CHUNK_TILES,
     SCALE_POSITIVE,
@@ -75,6 +74,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     TILE_M,
     TILE_N,
     head_dims_mismatch,
+    pack_group,
     thd_meta_words,
     thd_origin_maps,
     thd_origins_off,
@@ -209,6 +209,7 @@ class SM90FusedMultiHeadAttentionForward:
         batch_invariant: bool = False,
         d_qk: int | None = None,
         d_v: int | None = None,
+        pack_whole: bool = False,
     ):
         """Initialize the SM90 D512 FMHA prefill kernel configuration.
 
@@ -318,8 +319,11 @@ class SM90FusedMultiHeadAttentionForward:
 
         self.pack_gqa = pack_gqa
         self.qh_per_kh = qh_per_kh
-        # Split a GQA group into equal subgroups that divide the 64-row tile.
-        self.heads_per_tile = pack_gqa_group_size(qh_per_kh, self.Q_TILE, partial=True) if pack_gqa else 1
+        # The packed heads per token row-group: the whole group (pack_whole; config_sm90.packs_whole_group), else equal
+        # subgroups that divide the 64-row tile. A whole group that does not divide it leaves the rows past live_q_rows dead:
+        # a dead row's (token, head) names the next tile's first token, so no per-row store may write it.
+        self.heads_per_tile = pack_group(qh_per_kh, pack_whole, self.Q_TILE) if pack_gqa else 1
+        self.live_q_rows = self.Q_TILE // self.heads_per_tile * self.heads_per_tile
         self.scale_mode = scale_mode
         if has_bias and (thd_varlen or page_size or split_kv != 1 or pack_gqa):
             raise ValueError("prefill_d512_f16_sm90: an additive bias is dense, nonpaged, unsplit and unpacked")
@@ -1164,7 +1168,7 @@ class SM90FusedMultiHeadAttentionForward:
                 row = owned_row(tid, (i // 2) % 2)
                 token = work.q_base + row // self.heads_per_tile
                 column = half * self.PV_HALF + 8 * (i // 4) + 2 * (tid % 4) + i % 2
-                if (token < row_limit) & (column < cutlass.Int32(self.d_v)):
+                if (token < row_limit) & (column < cutlass.Int32(self.d_v)) & (row < cutlass.Int32(self.live_q_rows)):
                     q_head = work.head * self.heads_per_tile + row % self.heads_per_tile
                     offset = (
                         plane
@@ -1671,6 +1675,8 @@ class SM90FusedMultiHeadAttentionForward:
                                 live = live & (cutlass.Int64(work.lse_offset) + cutlass.Int64(token) < cutlass.Int64(lse.shape[2]))
                             if cutlass.const_expr(self.bi_split and not self.thd_varlen):
                                 live = token < cutlass.Int32(self.s_q)
+                            if cutlass.const_expr(self.live_q_rows < self.Q_TILE):
+                                live = live & (row < cutlass.Int32(self.live_q_rows))
                             if live:
                                 q_head = work.head * self.heads_per_tile + subhead
                                 if cutlass.const_expr(not self.thd_varlen):
@@ -1932,6 +1938,17 @@ class SM90FusedMultiHeadAttentionForward:
                 bars.mb_alpha_xfer_full.init()
                 bars.mb_alpha_xfer_empty.init()
                 bars.mb_inv_sum_xfer_full.init()
+        if cutlass.const_expr(self.live_q_rows < self.Q_TILE):
+            # The Q box lands the live rows only and sQ aliases nothing: zero each slab's dead tail once.
+            tail = (self.Q_TILE - self.live_q_rows) * self.swizzle_chunk_elems
+            tail_elems = self.QK_TILE // self.swizzle_chunk_elems * tail
+            tidx = cute.arch.thread_idx()[0]
+            for it in cutlass.range_constexpr((tail_elems + self.threads_per_cta - 1) // self.threads_per_cta):
+                i = cutlass.Int32(it * self.threads_per_cta) + tidx
+                if i < cutlass.Int32(tail_elems):
+                    slot = i // tail * self.slab_elements + self.live_q_rows * self.swizzle_chunk_elems + i % tail
+                    sQ_raw.subview(slot).store(self.storage_dtype(0))
+            prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
         prims.fence_mbarrier_init()
         prims.barrier_cta_sync()
         # One (Q tile, head, batch) work tile per CTA; the LPT policies unflatten the
@@ -2314,6 +2331,7 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
         thd_varlen=PARAMS.thd_varlen,
         pack_gqa=PARAMS.pack_gqa,
         qh_per_kh=PARAMS.qh_per_kh,
+        pack_whole=PARAMS.pack_whole,
         scale_mode=PARAMS.scale_mode,
         stats_log2=PARAMS.stats_log2,
         thd_origins=PARAMS.thd_origins,
