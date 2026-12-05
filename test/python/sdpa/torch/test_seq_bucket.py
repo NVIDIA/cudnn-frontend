@@ -219,6 +219,38 @@ def test_warm_backward_keeps_the_cold_shape_contract():
 
 
 @pytest.mark.L0
+def test_unservable_padded_shape_falls_back_to_the_exact_plan(monkeypatch):
+    """No plan for the bucket: the call still returns the exact-shape result (fwd and bwd)."""
+    refused = []
+
+    def refuse_padded(impl, binder):
+        def spy(*args, **kwargs):
+            s = binder(args, kwargs)["q"].shape[2]
+            if s not in LENGTHS:
+                refused.append((impl.__name__, s))
+                raise cudnn.cudnnGraphNotSupportedError("no plan for the padded shape")
+            return impl(*args, **kwargs)
+
+        return spy
+
+    monkeypatch.setattr(torch_op, "_sdpa_fwd_impl", refuse_padded(torch_op._sdpa_fwd_impl, torch_op._SDPA_FWD_ARGS))
+    monkeypatch.setattr(torch_op, "_sdpa_bwd_impl", refuse_padded(torch_op._sdpa_bwd_impl, torch_op._SDPA_BWD_ARGS))
+    torch.manual_seed(5)
+    for s in LENGTHS:
+        q, k, v = (t.detach().requires_grad_() for t in _qkv(s))
+        o = torch.ops.cudnn.sdpa_fwd(q, k, v, SCALE, is_causal=True, return_lse=True)[0]
+        do = torch.randn_like(o)
+        o.backward(do)
+        qr, kr, vr = (t.detach().float().requires_grad_() for t in (q, k, v))
+        ref = ref_attention(qr, kr, vr, SCALE, is_causal=True)
+        ref.backward(do.float())
+        for name, got, want in (("o", o, ref), ("dq", q.grad, qr.grad), ("dk", k.grad, kr.grad), ("dv", v.grad, vr.grad)):
+            assert got.shape == want.shape and (got.float() - want).abs().max().item() < TOL * max(want.abs().max().item(), 1.0), (name, s)
+    assert {name for name, _ in refused} == {"_sdpa_fwd_impl", "_sdpa_bwd_impl"}, "the bucketed path was tried in both directions"
+    assert {sq for sq, _ in _fwd_sizes()} <= set(LENGTHS) and {sq for sq, _ in _sizes("sdpa_bwd_dense")} <= set(LENGTHS)
+
+
+@pytest.mark.L0
 def test_wrapper_binds_arguments_like_the_signature():
     bind = torch_op._SDPA_FWD_ARGS
     q, k, v, t = object(), object(), object(), object()
