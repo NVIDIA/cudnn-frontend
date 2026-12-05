@@ -3579,8 +3579,8 @@ cancellation-sensitive scalar.
 
 Measured runtime: NVIDIA B300 SXM6 AC, SM103, 148 SMs; JAX/JAXlib 0.9.1,
 CuTe DSL 4.8.1 cu13, Torch 2.12.1+cu130, frontend 1.33, cuDNN backend `92000`,
-TVM FFI 0.1.12, and driver API `13040` (driver `615.71.10`). The CUDA 13.4
-compiler module is `cutlass._mlir._mlir_libs._cutlass_ir`.
+TVM FFI 0.1.12, and driver API `13040` (driver `615.71.10`). The CuTe DSL
+compiler module was built for CUDA 13.4.
 The binding revision is `d3478d01`, based on `fb53e410`. The eight replay and
 reference cases ran at `dbd28763`. Native Torch parity passed one case in
 50.65 s. Golden recording passed four BF16 cases plus the long Mamba-2 rerun
