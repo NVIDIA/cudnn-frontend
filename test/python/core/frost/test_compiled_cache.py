@@ -582,6 +582,36 @@ def _fake_entry(root, manifest, key="k|kernel|--enable-tvm-ffi"):
     return entry
 
 
+def test_a_key_requested_under_both_tiers_is_persisted_and_recorded_under_each(tmp_path, monkeypatch):
+    """The memo is per tier: a kernel first compiled environment-keyed and then requested portable reaches the portable
+    directory too, so a plan recorded under each tier carries an entry."""
+    manifests = {
+        False: {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "sm_count": "148"},
+        True: {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "tier": "portable"},
+    }
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifests[portable]))
+    tiers = []
+
+    def persistent(fn, args, kwargs, *, cache_key, symbol, options, portable=False):
+        tiers.append(portable)
+        _fake_entry(tmp_path, manifests[portable])
+        return object()
+
+    monkeypatch.setattr(cc, "_compile_persistent", persistent)
+    monkeypatch.setattr(cc, "memo_enabled", lambda: True)
+    cc.set_cache_dir(tmp_path)
+    try:
+        with cc.record_entries() as environment_keyed:
+            first = cc.compile_cached(lambda: None, cache_key="k", symbol="kernel", options="--enable-tvm-ffi")
+        with cc.record_entries() as portable:
+            second = cc.compile_cached(lambda: None, cache_key="k", symbol="kernel", options="--enable-tvm-ffi", portable=True)
+        assert tiers == [False, True] and first is not second
+        assert len(environment_keyed) == 1 and len(portable) == 1 and environment_keyed != portable
+        assert cc.compile_cached(lambda: None, cache_key="k", symbol="kernel", options="--enable-tvm-ffi", portable=True) is second
+    finally:
+        cc.set_cache_dir(None)
+
+
 def test_seed_installs_an_entry_only_under_an_identical_environment(tmp_path, monkeypatch):
     manifest = {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "cuda_driver": "13020"}
     monkeypatch.setattr(cc, "environment_manifest", lambda device=None: dict(manifest))

@@ -29,8 +29,10 @@ Layout, and the rules that keep a stale artifact from ever being reused:
   directory on the same fields minus the driver, device name, SM count and L2
   size, plus the host architecture: an object built on one part loads on every
   part of that compute capability (an ahead-of-time bundle). A compile site opts
-  in only when its own ``cache_key`` carries every device fact its kernel bakes;
-  a driver too old for the object fails the load, which is a miss.
+  in only when its own ``cache_key`` carries every device fact its kernel bakes.
+  An object that the running driver cannot load, or whose function cannot be
+  resolved, is a miss; an incompatibility that surfaces only when the kernel is
+  first launched is not detected here.
 - ``entry_hash`` is the content hash of the caller's key -- for the FROST GEMM
   engine the digest of the generated source, which already carries the tile
   config, dtypes, fusion chain and ``--gpu-arch`` -- plus the exported symbol
@@ -697,7 +699,8 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
         _refuse_compile(symbol)
         _count("bypassed")
         return _locked_compile(cute, fn, args, kwargs)
-    memo_key = (*_memo_device(), cache_key, symbol, options) if memo_enabled() else None
+    # The tier is part of the key: a kernel memoised under one tier has no entry in the other tier's directory to record.
+    memo_key = (*_memo_device(), cache_key, symbol, options, portable) if memo_enabled() else None
     if memo_key is not None:
         with _LOCK:
             memo = _MEMO.get(memo_key)
