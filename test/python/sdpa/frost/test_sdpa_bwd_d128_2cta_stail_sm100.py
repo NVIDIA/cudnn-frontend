@@ -1196,8 +1196,9 @@ def test_2cta_stail_host_renders_stats_forms_for_sm_100a(tmp_path):
         # the chain-level count (the module census spans the five launches): the MAIN kernel's two `_stats` sites load six words (origin word,
         # LSE, delta x 2) where the ring's loader loads one (rowoff[b] per item) = +5; the setup kernel's row-offset loop (-2) and the pre-scaling
         # delta launch's LSE / row-offset search / row-offset / length loads (-4, its padded-row decode against the ldg delta launch's packed-row
-        # search) take six away: net -1 (per-kernel split: the host census of the writer's section)
-        ld_global=census_d["ld_global"] - 1,
+        # search) take six away: net -1 (per-kernel split: the host census of the writer's section); the ldg delta launch's capped-grid stride over
+        # the live rows (the two live-total loads and the row body's second site) adds seven: net +6
+        ld_global=census_d["ld_global"] + 6,
         fence_proxy_async=census_d["fence_proxy_async"],  # neither form needs a proxy fence for the stats (async write -> mbarrier -> generic read)
     )
     assert census_l == expected_ldg, {
