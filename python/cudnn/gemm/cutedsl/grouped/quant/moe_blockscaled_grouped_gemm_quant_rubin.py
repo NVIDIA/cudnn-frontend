@@ -407,14 +407,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
 
         self.epi_tile = (128, 32)
 
-        (
-            self.num_acc_stage,
-            self.num_ab_stage,
-            self.num_c_stage,
-            self.num_d_stage,
-            self.num_tile_stage,
-            self.num_bias_stage,
-        ) = self._compute_stages(
+        stage_args = (
             tiled_mma,
             self.mma_tiler,
             self.a_dtype,
@@ -429,10 +422,25 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             self.num_smem_capacity,
             self.occupancy,
             self.generate_sfd,
-            self.generate_c,
-            self.bias_dtype if self.enable_bias else None,
-            self.enable_breuse,
         )
+        stage_kwargs = dict(bias_dtype=self.bias_dtype if self.enable_bias else None, enable_breuse=self.enable_breuse)
+        stages = self._compute_stages(*stage_args, **stage_kwargs)
+        # Without a C store the C stages are unused.  Their shared memory goes to the A/B stages when that adds a whole
+        # stage and leaves at least 2 D stages (MXFP8 with E4M3 D + SFD at 256x256: A/B 8 -> 9, D 6 -> 2).  A single D
+        # stage exposes the epilogue and costs more than the A/B stage gains (NVFP4 with FP32 D at 256x256: A/B 7 -> 8,
+        # D 2 -> 1), so otherwise the layout stays as is, extra D stages included.
+        if not self.generate_c:
+            no_c_stages = self._compute_stages(*stage_args, num_c_stage=0, **stage_kwargs)
+            if no_c_stages[1] > stages[1] and no_c_stages[3] >= 2:
+                stages = no_c_stages
+        (
+            self.num_acc_stage,
+            self.num_ab_stage,
+            self.num_c_stage,
+            self.num_d_stage,
+            self.num_tile_stage,
+            self.num_bias_stage,
+        ) = stages
 
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
             tiled_mma,
@@ -458,11 +466,12 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             self.sf_vec_size,
             self.num_ab_stage,
         )
+        # With no C stages the layout still shapes the C TMA atom and partitions (one stage, never allocated).
         self.c_smem_layout_staged = sm100_utils.make_smem_layout_epi(
             self.c_dtype,
             self.c_layout,
             self.epi_tile,
-            self.num_c_stage,
+            max(self.num_c_stage, 1),
         )
         self.d_smem_layout_staged = sm100_utils.make_smem_layout_epi(
             self.d_dtype,
@@ -527,12 +536,13 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         num_smem_capacity,
         occupancy,
         generate_sfd,
-        generate_c,
         bias_dtype,
         enable_breuse=False,
+        num_c_stage=None,
     ):
         num_acc_stage = 1 if (mma_tiler_mnk[1] == 256 or (enable_breuse and mma_tiler_mnk[1] == 192)) else 2
-        num_c_stage = 2 if generate_sfd else 1
+        if num_c_stage is None:
+            num_c_stage = 2 if generate_sfd else 1
         num_d_stage = 2 if generate_sfd else 1
         num_tile_stage = 2
 
@@ -1052,7 +1062,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
             sC: cute.struct.Align[
-                cute.struct.MemRange[self.c_dtype, cute.cosize(self.c_smem_layout_staged.outer)],
+                cute.struct.MemRange[self.c_dtype, cute.cosize(self.c_smem_layout_staged.outer) if self.num_c_stage else 0],
                 self.buffer_align_bytes,
             ]
             sD: cute.struct.Align[
@@ -1503,7 +1513,11 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         if cute.size(self.cluster_shape_mn) > 1:
             cute.arch.cluster_arrive_relaxed()
 
-        sC = storage.sC.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner)
+        if cutlass.const_expr(self.num_c_stage > 0):
+            sC = storage.sC.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner)
+        else:
+            # No C stages: sC only shapes the C partitions, which are never read or written without a C store.
+            sC = storage.sA.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner, dtype=self.c_dtype)
         sD = storage.sD.get_tensor(d_smem_layout_staged.outer, swizzle=d_smem_layout_staged.inner)
         sD_col = sD
         if cutlass.const_expr(self.generate_sfd):
@@ -2107,7 +2121,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
 
             acc_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_acc_stage)
             c_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(self.epilog_warp_id))
-            c_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_c_stage, producer_group=c_producer_group)
+            c_pipeline = pipeline.PipelineTmaStore.create(num_stages=max(self.num_c_stage, 1), producer_group=c_producer_group)
             d_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(self.epilog_warp_id))
             d_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_d_stage, producer_group=d_producer_group)
 
