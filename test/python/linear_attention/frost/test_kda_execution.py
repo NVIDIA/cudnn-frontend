@@ -11,7 +11,7 @@ import torch
 import cudnn
 from cudnn.linear_attention.ops import kimi_delta_attention
 
-from linear_attention.test_la import Backend, CUDNN_DTYPE, LEAF_NAMES, assert_bwd_parity, frost_la_unavailable, make_case, thd_tensors
+from linear_attention.la_common import Backend, CUDNN_DTYPE, LEAF_NAMES, assert_bwd_parity, frost_la_unavailable, make_case, thd_tensors
 
 requirement_error = frost_la_unavailable()
 if requirement_error:

@@ -2370,12 +2370,12 @@ Reproduce the in-repository checks from `test/python` with recording disabled:
 
 ```bash
 export CUDNN_TEST_NO_ISOLATION=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
-python -m pytest linear_attention/test_la.py -q -s -k 'shared_stage_reuse or changed_length_replay or batch_invariance_long_ragged or piece_capacity'
+python -m pytest linear_attention/test_la_*.py -q -s -k 'shared_stage_reuse or changed_length_replay or batch_invariance_long_ragged or piece_capacity'
 python -m pytest linear_attention/frost/test_kda_determinism.py -q -s
-python -m pytest linear_attention/test_la.py -q -s -k 'kda and (long_fwd_batch_invariant_bitwise or long_bwd_batch_invariant_bitwise or long_odd_chunk_count_batch_invariant_bitwise or summary_chain_batch_invariant_length_rule_bitwise or summary_bwd_chain_batch_invariant_length_rule_bitwise or long_zero_length_sequences_pass_through or context_parallel_context_geometry or steep_summary_matches_reference or steep_fp16_inverse_range_without_normalization or steep_cuda_graph_gate_transitions or steep_channel_decay_initial_state or steep_narrow_gate_ragged_tail)'
+python -m pytest linear_attention/test_la_*.py -q -s -k 'kda and (long_fwd_batch_invariant_bitwise or long_bwd_batch_invariant_bitwise or long_odd_chunk_count_batch_invariant_bitwise or summary_chain_batch_invariant_length_rule_bitwise or summary_bwd_chain_batch_invariant_length_rule_bitwise or long_zero_length_sequences_pass_through or context_parallel_context_geometry or steep_summary_matches_reference or steep_fp16_inverse_range_without_normalization or steep_cuda_graph_gate_transitions or steep_channel_decay_initial_state or steep_narrow_gate_ragged_tail)'
 for tool in memcheck synccheck racecheck; do
   compute-sanitizer --tool "$tool" --error-exitcode 99 --report-api-errors no \
-    python -m pytest linear_attention/test_la.py -q -s \
+    python -m pytest linear_attention/test_la_*.py -q -s \
     -k 'shared_stage_reuse'
 done
 ```
@@ -3585,7 +3585,7 @@ checkpoint cadence 128, D/z and clamped dt) returned `d_dt_bias=0.03699809`
 versus FP64 `0.03411201`, an **8.46% relative scalar difference**. Exact-input
 JAX and native Torch FROST output, state, and every gradient matched bitwise.
 The long-case bias oracle follows the existing
-[`test_bwd_params`](../linear_attention/test_la.py#L972) contract:
+[`test_bwd_params`](../linear_attention/test_la_backward.py#L86) contract:
 `d_dt_bias = sum_t ddt_t` at `1e-3`, while per-token `ddt` keeps its independent
 4% FP64 check and shorter-case FP64 bias checks remain. This qualifies the
 binding and reduction identity; it does not claim 4% FP64 accuracy for that
@@ -3654,7 +3654,7 @@ jitted function.
 The initial Mamba-2 chain check applied a 4% bound to `dA` and measured a
 4.97185% FP64 error on both GPUs. The exact same 2,051-token case matched
 native Torch byte for byte. The reruns use the native
-`test_la.py::test_bwd_params` 5% FP64 bound for the per-head `dA` reduction,
+`test_la_backward.py::test_bwd_params` 5% FP64 bound for the per-head `dA` reduction,
 with unchanged bounds on other gradients and independent references retained.
 The strict B300 run matched all four existing BF16 goldens without recording.
 The B200 run checked byte replay, per-sequence batch invariance and scheduling
@@ -10187,7 +10187,7 @@ first candidate (`occupancy=1`, `num_worker_warps=4`) and records nothing.
 Independently timed candidates, batch invariance and cross-architecture
 equality are not claimed.
 
-`test_determinism_cutile_autotune_configs` in `linear_attention/test_la.py`
+`test_determinism_cutile_autotune_configs` in `linear_attention/test_la_gpu_exclusive.py`
 replaces the timed search with a stand-in that forces candidate *i* on every
 launch, runs the forward and backward twice per *i* for every *i* the sweep
 has, and compares output, final state and every tensor-input gradient
@@ -10217,7 +10217,7 @@ below plus this test) the four widths agree byte for byte, so the sweep
 needs no host pin. From `test/python`:
 
 ```bash
-python -m pytest linear_attention/test_la.py -k "autotune or determinism" -rA
+python -m pytest linear_attention/test_la_*.py -k "autotune or determinism" -rA
 ```
 
 The two stream-contention tests, `test_determinism_two_streams` (forward,

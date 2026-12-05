@@ -29,7 +29,7 @@ import torch
 
 from cudnn import cpp_launcher
 from cudnn.linear_attention.frost import gdn_engine
-from linear_attention.test_la import (
+from linear_attention.la_common import (
     FWD_TOL,
     STATE_TOL,
     Backend,
@@ -469,7 +469,7 @@ _KERNEL_SRC = textwrap.dedent('''
 
     package, switches = sys.argv[1], [flag == "1" for flag in sys.argv[2:6]]
     assert Path(cudnn.__file__).resolve() == Path(package).resolve(), cudnn.__file__
-    from linear_attention.test_la import Backend, make_case, op_args, pinned_op, random_state, state_pool  # overlays the source package first
+    from linear_attention.la_common import Backend, make_case, op_args, pinned_op, random_state, state_pool  # overlays the source package first
 
     from cudnn.linear_attention.frost import gdn_engine
     from cudnn.linear_attention.frost.kernel import gdn_prefill_f16 as kernel

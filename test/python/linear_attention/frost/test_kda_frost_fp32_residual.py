@@ -8,7 +8,7 @@ import torch
 
 from cudnn.linear_attention.ops import kimi_delta_attention, kimi_delta_attention_summary
 
-from linear_attention.test_la import frost_la_unavailable
+from linear_attention.la_common import frost_la_unavailable
 
 requirement_error = frost_la_unavailable()
 if requirement_error:

@@ -32,7 +32,7 @@ from cudnn.linear_attention.frost.common.piece_chain import (
 )
 from cudnn.linear_attention.frost.common.tail import choose_tail
 from determinism_utils import assert_bitwise, snapshot
-from linear_attention import test_la as la
+from linear_attention import la_common as la
 from linear_attention.determinism import check_reference, pack, sequences, split
 from test_gdn_value_width_split import CHUNK, KEY_HEADS, SM_COUNTS, SUB_TOKENS, VALUE_HEADS, WIDTH, build_plan, one_row, plan_scheme
 

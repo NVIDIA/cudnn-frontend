@@ -54,7 +54,7 @@ def test_correlated_gate_gradient(length, seed):
     case without CP or a nearly-zero reference norm. The bound is separate
     from the ordinary BF16 output tolerance and checks the FP32 gate gradient.
     """
-    from linear_attention import test_la as la
+    from linear_attention import la_common as la
 
     inputs = pack(sequences("kda", (length,), heads=2, key_dim=128, value_dim=128, seed=seed))
     inputs["k"].zero_()

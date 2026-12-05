@@ -14,7 +14,7 @@ import cudnn
 import pytest
 import torch
 
-from linear_attention.test_la import frost_la_unavailable
+from linear_attention.la_common import frost_la_unavailable
 
 pytestmark = pytest.mark.L0
 
@@ -22,7 +22,7 @@ _CHILD = r"""
 import json, sys, time
 from pathlib import Path
 import torch, cudnn
-from linear_attention.test_la import Backend, FWD_TOL, STATE_TOL, make_case, random_state, reference, pinned_op, op_args, assert_rms_close
+from linear_attention.la_common import Backend, FWD_TOL, STATE_TOL, make_case, random_state, reference, pinned_op, op_args, assert_rms_close
 variant, phase, result_path, expected_module = sys.argv[1:]
 assert Path(cudnn.__file__).resolve() == Path(expected_module).resolve(), cudnn.__file__
 dtype = torch.bfloat16

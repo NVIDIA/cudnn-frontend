@@ -92,7 +92,7 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 
 ### Layout
 
-- `test/python/<operation>/<backend>/`: operation (`sdpa`, `gemm`, `conv`, `norm`, `rope`, `linear_attention`, ...), then backend/framework: `graph` (native cuDNN via `cudnn.pygraph`), `frost`, `cutedsl`, `torch`, `jax`, or engine names such as `linear_attention/cake`. Cross-backend tests sit at the operation root (`linear_attention/test_la.py`).
+- `test/python/<operation>/<backend>/`: operation (`sdpa`, `gemm`, `conv`, `norm`, `rope`, `linear_attention`, ...), then backend/framework: `graph` (native cuDNN via `cudnn.pygraph`), `frost`, `cutedsl`, `torch`, `jax`, or engine names such as `linear_attention/cake`. Cross-backend tests sit at the operation root (`linear_attention/test_la_*.py`).
 - `test/python/core/<backend>/`: infrastructure tests (dispatch, import boundaries, graph execution, FROST buffers, ...).
 - `test/python/test_utils.py` holds shared helpers; shared SDPA references are in `test/python/sdpa/`.
 

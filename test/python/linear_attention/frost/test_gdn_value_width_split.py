@@ -31,7 +31,7 @@ from cudnn.linear_attention.frost.common.piece_chain import (
     piece_budget,
 )
 from determinism_utils import assert_bitwise, snapshot
-from linear_attention import test_la as la
+from linear_attention import la_common as la
 from linear_attention.determinism import check_reference, pack, sequences
 
 SM_COUNTS = (148, 152, 204)  # the sweep; the L0 cells take the SM count of the GPU they run on

@@ -3,7 +3,7 @@
 
 """Numerics, routing and CUDA-graph behaviour of the ``gdn_hopper_cuda`` sm90 engine.
 
-The shared ``backend`` fixture in ``test_la.py`` (``hopper_cuda``) already runs
+The shared ``backend`` fixture in ``conftest.py`` (``hopper_cuda``) already runs
 this engine through the GDN cases written for every backend. What is covered
 here is what that fixture does not reach:
 
@@ -46,7 +46,7 @@ pytestmark = [
 ENGINE = "gdn_hopper_cuda"
 HOPPER = (9, 0)
 DIM = 128
-FWD_TOL = 2e-2  # rms_ratio, the bf16 tolerances test_la.py uses
+FWD_TOL = 2e-2  # rms_ratio, the bf16 tolerances la_common.py uses
 BWD_TOL = 4e-2
 STATE_TOL = 2e-2
 STATE_GRAD_TOL = 6e-2
@@ -740,7 +740,7 @@ def test_a_failed_kernel_build_declines(monkeypatch):
     """build_plan compiles and loads the kernels. If that fails (no NVRTC, an unwritable cubin cache) the build declines:
     a pinned call raises the engine's reason, and an unpinned one moves on to the next engine."""
     from cudnn.linear_attention.hopper import cuda_bwd_host, cuda_host, gdn_cuda_engine
-    from linear_attention.test_la import clear_caches
+    from linear_attention.la_common import clear_caches
 
     def raise_build_error(*args, **kwargs):
         raise OSError("read-only cubin cache")
