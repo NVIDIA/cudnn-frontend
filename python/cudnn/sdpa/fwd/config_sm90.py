@@ -601,8 +601,8 @@ class TemplateParams:
     # Overlap switch of the D128 template (sm90/d128_f16_multi_q/kernel.py), appended so every earlier specialization
     # keeps its defaults: False renders the v1 loop. intra_wg_overlap issues QK(t) and PV(t-1) as two WGMMA groups in
     # flight together inside each compute warpgroup, and computes the same O and Stats bit for bit, up to the sign of a
-    # zero O element. SdpaFwdDslSm90 sets the shipped value (api_dsl.D128_INTRA_WG_OVERLAP) for the D128 flavor only;
-    # D512 refuses it.
+    # zero O element. SdpaFwdDslSm90 sets the shipped value (api_dsl.D128_INTRA_WG_OVERLAP) for the D128 flavor; the
+    # D192/V128 template requires it and D512 refuses it.
     intra_wg_overlap: bool = False
     # Persistent switch of the D128 template, appended after the overlap one so every earlier specialization keeps its
     # default (False: one work tile per CTA). persistent launches min(work items, persistent_ctas) CTAs that each loop

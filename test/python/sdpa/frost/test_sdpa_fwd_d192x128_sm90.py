@@ -139,3 +139,47 @@ def test_d192x128_graph_names_its_template(graph_d192, monkeypatch):
 @torch_fork_set_rng(seed=59)
 def test_d192x128_graph_strided_stats(graph_d192, stats_log2):
     graph_d192._check_dsl_sm100_strided_stats(_DQK, _DV, stats_use_log2=stats_log2)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", _DTYPES, ids=["fp16", "bf16"])
+@torch_fork_set_rng(seed=3)
+def test_d192x128_graph_padded_bottom_right(graph_d192, dtype):
+    """A rectangular padded GQA graph, bottom-right causal: each request's diagonal sits at its own (Q, KV) corner,
+    95 / 96 / 97 live keys straddle the 96-key tile, a Q length ends inside the 128-row tile, and NaN fills the unread
+    Q/K/V rows."""
+    q_lens, kv_lens = [256, 95, 129], [385, 97, 193]
+    q, k, v = _inputs(3, 8, 2, 256, 385, dtype)
+    for batch, (q_len, kv_len) in enumerate(zip(q_lens, kv_lens)):
+        q[batch, :, q_len:] = float("nan")
+        k[batch, :, kv_len:] = float("nan")
+        v[batch, :, kv_len:] = float("nan")
+    seq_len_q = torch.tensor(q_lens, dtype=torch.int32, device="cuda").view(3, 1, 1, 1)
+    seq_len_kv = torch.tensor(kv_lens, dtype=torch.int32, device="cuda").view(3, 1, 1, 1)
+    o = graph_d192._run_dsl_graph(
+        q, k, v, scale=_SCALE, dtype=dtype, sdpa_kwargs=dict(use_causal_mask_bottom_right=True), seq_len_q=seq_len_q, seq_len_kv=seq_len_kv
+    )
+    o_ref = _ref_sdpa_full(
+        q.nan_to_num(),
+        k.nan_to_num(),
+        v.nan_to_num(),
+        scale=_SCALE,
+        is_causal=True,
+        bottom_right=True,
+        seq_q_lens=seq_len_q.flatten(),
+        seq_kv_lens=seq_len_kv.flatten(),
+    )
+    for batch, q_len in enumerate(q_lens):
+        torch.testing.assert_close(o[batch, :, :q_len], o_ref[batch, :, :q_len], atol=5e-2, rtol=3e-2)
+
+
+@pytest.mark.L0
+def test_d192x128_keeps_its_overlapped_loop_when_d128_turns_overlap_off(monkeypatch):
+    """The D192/V128 template has only the overlapped loop; D128's overlap switch must not reach its record."""
+    from cudnn.sdpa.fwd import api_dsl
+
+    monkeypatch.setattr(api_dsl, "D128_INTRA_WG_OVERLAP", False)
+    q, k, v = _inputs(1, 2, 2, 128, 128, torch.bfloat16)
+    o = torch.empty(1, 128, 2, _DV, dtype=q.dtype, device="cuda").transpose(1, 2)
+    api = api_dsl.SdpaFwdDslSm90(q, k, v, o, scale_softmax=_SCALE)
+    assert api.check_support() and api.flavor == (_DQK, _DV) and api.params.intra_wg_overlap

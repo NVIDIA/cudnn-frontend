@@ -332,6 +332,14 @@ captured replay by raw bytes of O and Stats, plus an FP64 reference. Run on
 H200 (cc 9.0) with 4 passed; other GPUs are unverified. No golden is recorded.
 Backward does not exist for this owner.
 
+2026-12-05: a `lengths` parametrization doubles the suite to 8 cases. Each
+request carries its own Q and KV length (300/97, 129/95, 257/96: key counts
+around the 96-key tile, Q tails inside the 128-row tile) over NaN padding, and
+reorder and insertion carry each request's lengths. Command, from `test/python`:
+`pytest sdpa/frost/test_sdpa_fwd_d192x128_sm90_determinism.py`. H100 NVL
+(cc 9.0), cuDNN 9.28.1.4, CuTe DSL 4.8.0: 8 passed. H200 has not run the
+`lengths` cases.
+
 ### SM90 dedicated D128 additive-bias forward (issue #378) (2026-11-23)
 
 `sdpa/frost/test_sdpa_bias_sm90_determinism.py` adds 4 L0 forward-only cases for

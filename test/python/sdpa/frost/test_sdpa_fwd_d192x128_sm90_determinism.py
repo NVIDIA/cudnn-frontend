@@ -3,7 +3,8 @@
 """SM90 D192/V128 forward (engine 20572) O/Stats repeatability and batch invariance; backward is unsupported.
 
 Fixed plans are compared within one GPU/compiler/runtime. No cross-runtime byte identity is claimed, and no golden is
-recorded. The query and key tails are partial tiles of the 128 x 96 tile.
+recorded. The query and key tails are partial tiles of the 128 x 96 tile; the ``lengths`` cases give each request its
+own Q and KV length (95, 96, 97 live keys around the key tile, a Q tail inside the 128-row tile) over NaN padding.
 """
 
 import pytest
@@ -15,11 +16,14 @@ from frost_test_utils import _SM, requires_dsl
 pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires native Hopper")]
 
 _DQK, _DV, _HQ, _HKV, _SQ, _SKV = 192, 128, 16, 4, 300, 389
+# Per-source-request (Q, KV) lengths for the ``lengths`` cases; a reordered batch carries each request's own pair.
+_LENGTHS = ((300, 97), (129, 95), (257, 96))
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
-def test_sm90_d192x128_forward_determinism(dtype, causal):
+@pytest.mark.parametrize("lengths", [False, True], ids=["full", "lengths"])
+def test_sm90_d192x128_forward_determinism(dtype, causal, lengths):
     """Replays with concurrent work, batch reordering and insertion with changed neighbours, and a captured replay: raw
     bytes of O and Stats, plus an independent FP64 reference."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
@@ -39,6 +43,14 @@ def test_sm90_d192x128_forward_determinism(dtype, causal):
                 if source != 0:
                     for name in ("q", "k", "v"):
                         tensors[name][i].mul_(-0.5)
+        if lengths:
+            for i, source in enumerate(order):
+                q_len, kv_len = _LENGTHS[source]
+                tensors["q"][i, :, q_len:] = torch.nan
+                tensors["k"][i, :, kv_len:] = torch.nan
+                tensors["v"][i, :, kv_len:] = torch.nan
+            tensors["q_lens"] = torch.tensor([_LENGTHS[source][0] for source in order], dtype=torch.int32, device="cuda")
+            tensors["kv_lens"] = torch.tensor([_LENGTHS[source][1] for source in order], dtype=torch.int32, device="cuda")
         tensors["o"] = torch.empty(len(order), _HQ, _SQ, _DV, dtype=dtype, device="cuda")
         tensors["lse"] = torch.empty(len(order), _HQ, _SQ, dtype=torch.float32, device="cuda")
         api = SdpaFwdDslSm90(
@@ -49,6 +61,8 @@ def test_sm90_d192x128_forward_determinism(dtype, causal):
             sample_lse=tensors["lse"],
             scale_softmax=_DQK**-0.5,
             is_causal=causal,
+            seq_q_lens_present=lengths,
+            seq_kv_lens_present=lengths,
         )
         assert api.check_support() and api.flavor == (_DQK, _DV)
         api.compile()
@@ -57,21 +71,25 @@ def test_sm90_d192x128_forward_determinism(dtype, causal):
         def run():
             tensors["o"].fill_(torch.nan)
             tensors["lse"].fill_(torch.nan)
-            api.execute(tensors["q"], tensors["k"], tensors["v"], tensors["o"], tensors["lse"])
+            api.execute(
+                tensors["q"], tensors["k"], tensors["v"], tensors["o"], tensors["lse"], seq_q_lens=tensors.get("q_lens"), seq_kv_lens=tensors.get("kv_lens")
+            )
             return {name: tensors[name] for name in ("o", "lse")}
 
         return run, tensors
 
     run, tensors = build([0, 1, 2])
     original = assert_replays(run, repeats=4)
-    q, k, v = (tensors[name].double() for name in ("q", "k", "v"))
     ratio = _HQ // _HKV
-    scores = (q @ k.repeat_interleave(ratio, 1).transpose(-1, -2)) * _DQK**-0.5
-    if causal:
-        scores.masked_fill_(torch.arange(_SKV, device="cuda")[None, :] > torch.arange(_SQ, device="cuda")[:, None], -torch.inf)
-    reference = scores.softmax(-1) @ v.repeat_interleave(ratio, 1)
-    torch.testing.assert_close(original["o"].double(), reference, atol=2e-3, rtol=2e-2)
-    torch.testing.assert_close(original["lse"].double(), scores.logsumexp(-1), atol=3e-4, rtol=3e-4)
+    for i in range(3):
+        q_len, kv_len = _LENGTHS[i] if lengths else (_SQ, _SKV)
+        q, k, v = tensors["q"][i, :, :q_len].double(), tensors["k"][i, :, :kv_len].double(), tensors["v"][i, :, :kv_len].double()
+        scores = (q @ k.repeat_interleave(ratio, 0).transpose(-1, -2)) * _DQK**-0.5
+        if causal:
+            scores.masked_fill_(torch.arange(kv_len, device="cuda")[None, :] > torch.arange(q_len, device="cuda")[:, None], -torch.inf)
+        reference = scores.softmax(-1) @ v.repeat_interleave(ratio, 0)
+        torch.testing.assert_close(original["o"][i, :, :q_len].double(), reference, atol=2e-3, rtol=2e-2)
+        torch.testing.assert_close(original["lse"][i, :, :q_len].double(), scores.logsumexp(-1), atol=3e-4, rtol=3e-4)
     want = {name: value[:1] for name, value in original.items()}
     for order, changed in [([0], False), ([2, 0, 1], False), ([0, 0, 2, 1], True)]:
         fresh, fresh_tensors = build(order, changed_neighbors=changed)

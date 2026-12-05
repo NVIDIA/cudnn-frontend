@@ -6253,8 +6253,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             seq_q_lens_present=self.seq_q_lens_present,
             seq_kv_lens_present=self.seq_kv_lens_present,
             page_size=self.paged_page_size,
-            # D128 only: the overlap switch, read at call time (module constant above).
-            intra_wg_overlap=self.flavor in (_SM90_D128_FLAVOR, _SM90_D192_128_FLAVOR) and D128_INTRA_WG_OVERLAP,
+            # D128's overlap switch, read at call time (module constant above); D192/V128 has only the overlapped loop.
+            intra_wg_overlap=self.flavor == _SM90_D192_128_FLAVOR or (self.flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP),
             # D128 only: the persistent-loop switch and, on a causal plan, its walk.
             persistent=persistent,
             causal_walk=causal_walk,
