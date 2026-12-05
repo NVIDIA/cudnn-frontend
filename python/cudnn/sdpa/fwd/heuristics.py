@@ -62,7 +62,7 @@ from cudnn.frost.tile_dsl.constants import (
     SCHED_NATURAL,
 )
 from cudnn.sdpa.fwd import config_sm80 as _sm80_config
-from cudnn.sdpa.fwd.config_sm90 import d128_causal_route as _sm90_d128_causal_route
+from cudnn.sdpa.fwd.config_sm90 import d128_causal_route as _sm90_d128_causal_route, pack_group as sm90_pack_group
 from cudnn.sdpa.fwd.config_sm100 import (
     d256_mxfp8_pair_leg,
     FP8_DUAL_KV_STREAM_MAX_ROWS,
@@ -139,6 +139,7 @@ from cudnn.sdpa.fwd.engines import (
     rubin_dense_d128_shared_leg,
     sm100_nonpaged_d128_thd_single_cta_leg,
     sm120_decode_tile,
+    sm90_packs_whole_group,
 )
 
 # Cells whose (tile_m, tile_n) choice _sm120_tiles makes.
@@ -2634,7 +2635,8 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
     if not caps.pack_gqa_requires_divisible or pack_gqa_requires_divisible(caps, facts, knobs):
         return caps.pack_gqa_requires_divisible
     g = facts.h_q // facts.h_kv if facts.h_kv else 0
-    if g <= 1 or tile_m % g == 0:
+    if g <= 1 or tile_m % g == 0 or caps.sm_lo == 90:
+        # SM90: the owner's decode / MTP band (config_sm90.packs_whole_group) is the preference too.
         return False
     if caps.sm_lo != 107:
         if not caps.is_fp8:
@@ -2687,9 +2689,11 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
         # SM90 runs one CTA per (Q tile, head, batch) and each walks the whole KV
-        # range, so cost is the CTA COUNT: pack when it needs fewer grid tiles.
+        # range, so cost is the CTA COUNT: pack when it needs fewer grid tiles. A
+        # packed tile holds tile_q // g whole tokens (a whole group that does not
+        # divide the tile leaves its tail rows dead).
         g = _pack_gqa_group(caps, facts, tile_m, True)
-        wins = _ceil_div(facts.s_q * g, tile_q) < _ceil_div(facts.s_q, tile_q) * g
+        wins = 0 < g <= tile_q and _ceil_div(facts.s_q, tile_q // g) < _ceil_div(facts.s_q, tile_q) * g
     else:
         wins = _pack_gqa_wins(facts, tile_q)
         if wins and not _requires_divisible(caps, facts, SdpaFwdKnobs(cga=cga, split_kv=split_kv)):
@@ -4549,9 +4553,20 @@ def _recommend_batch_invariant(kind, facts, offered):
         chunks = owner.chunk_count(facts) if split_domain(facts) else 1
         splits = [False]
         if chunks > 1:
-            # The swap-AB placement packs a KV head's whole group into one unit; the 128-row bodies pack a divisor of the tile.
-            pack_g = (facts.h_q // facts.h_kv if spec.name == _sm100_bi_swap.NAME else gcd(facts.h_q // facts.h_kv, tile_m)) if packs[0] else 1
-            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // tile_m)
+            g = facts.h_q // facts.h_kv
+            pack_g = 1
+            if packs[0]:
+                # The launched group: the swap-AB placement packs a KV head's whole group into one unit, the SM90 body its
+                # launched group (whole on its MTP band), the 128-row bodies a divisor of the tile.
+                if spec.name == _sm100_bi_swap.NAME:
+                    pack_g = g
+                elif owner is _sm90_bi:
+                    pack_g = sm90_pack_group(g, sm90_packs_whole_group(facts), tile_m)
+                else:
+                    pack_g = gcd(g, tile_m)
+            # A whole SM90 group leaves tile_m % G dead rows per tile.
+            live_rows = tile_m - tile_m % pack_g if owner is _sm90_bi else tile_m
+            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // live_rows)
             if 2 * units <= (facts.device_sm_count or 132):
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:

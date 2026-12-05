@@ -406,6 +406,38 @@ def test_bi_split_alternatives_fit_the_workspace_bound(s, batch):
             assert bi_split_partial_bytes(facts, plan.knobs.split_kv) <= BI_SPLIT_ALTERNATIVE_BYTES, plan
 
 
+@pytest.mark.parametrize(
+    "h_q,s_q,b",
+    [(20, 8, 8), (20, 32, 8), (24, 8, 8), (24, 32, 8), (44, 11, 6)],
+    ids=["g5_q8", "g5_q32", "g6_q8", "g6_q32", "g11_q11_live_rows"],
+)
+def test_bi_packed_plans_follow_the_launched_group(h_q, s_q, b):
+    """The SM90 batch-invariant class admits and sizes a packed plan by the group the three-WG body launches: the whole
+    non-dividing group on its MTP band, gcd(G, 64) above it. Its split placement leads exactly when that packed grid
+    fills at most half the SMs; a tile holds 64 // G whole groups of query rows (G = 11, S_q = 11: three tiles, not two)."""
+    from cudnn import data_type
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.config_sm90 import pack_group
+    from cudnn.sdpa.fwd.engines import sm90_packs_whole_group
+    from cudnn.sdpa.fwd.heuristics import recommend
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
+    offered = {name: family.engine_id + slot.slot for name, slot in family.slots.items()}
+    facts = ga.SdpaGraphFacts(
+        b=b, h_q=h_q, h_kv=4, s_q=s_q, s_kv=2048, d_qk=128, d_v=128, dtype=data_type.BFLOAT16, causal=True, bottom_right=True,
+        wants_stats=True, batch_invariant=True, device_cc=(9, 0), device_sm_count=132,
+    )  # fmt: skip
+    whole = sm90_packs_whole_group(facts)
+    assert whole == (s_q <= 16)
+    group = pack_group(h_q // 4, whole)
+    plans = recommend("A", facts, offered)
+    assert plans and any(p.knobs.pack_gqa for p in plans) == (group > 1)
+    if group > 1:
+        units = facts.b * (h_q // group) * -(-s_q // (64 // group))
+        assert plans[0].knobs.pack_gqa and bool(plans[0].knobs.kv_chunk_split) == (2 * units <= 132), (plans[0], units)
+
+
 def test_split_domains_match_the_wired_lowerings():
     """Guards the pairing: a row sets split_kv_supported exactly when its
     adapter forwards the knob into TemplateParams and launches the combine.
