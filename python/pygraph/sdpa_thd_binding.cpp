@@ -286,11 +286,14 @@ class SdpaThdBinder {
             neg_inf_    = spec.attr("neg_inf");
         }
         if (py::hasattr(spec, "split_workspace") && !spec.attr("split_workspace").is_none()) {
-            const auto split       = py::cast<std::array<int64_t, 4>>(spec.attr("split_workspace"));
-            splits_                = split[0];
-            split_capacity_        = split[1];
-            off_partial_o_         = split[2];
-            off_partial_lse_       = split[3];
+            const auto split = py::cast<std::vector<int64_t>>(spec.attr("split_workspace"));
+            if (split.size() != 4 && split.size() != 5) invalid("invalid prepared packed split geometry");
+            splits_          = split[0];
+            split_capacity_  = split[1];
+            off_partial_o_   = split[2];
+            off_partial_lse_ = split[3];
+            // A fifth field: the partial token budget of a device-chosen split count (splits_ is then its maximum).
+            split_rows_            = split.size() == 5 ? split[4] : 0;
             const int64_t split_dq = integer(spec, "d_qk"), split_dv = integer(spec, "d_v");
             const bool d64_split = cga_tile_m_ == 128 && split_dq == 64 && split_dv == 64;
             const bool d128_split =
@@ -301,13 +304,15 @@ class SdpaThdBinder {
             const bool sm90_split = cga_tile_m_ == 64 && paged_ && split_dq <= 512 && split_dv <= 512;
             if ((has_sink_ && !(d576_split || sm90_split || (paged_ && d128_split && split_dq == 128))) ||
                 splits_ <= 1 || split_capacity_ <= 0 || split_capacity_ > INT32_MAX || off_partial_o_ < 0 ||
-                off_partial_lse_ < 0 || off_partial_o_ % 16 || off_partial_lse_ % 16 ||
-                !(d64_split || d128_split || d256_split || d576_split || sm90_split))
+                off_partial_lse_ < 0 || off_partial_o_ % 16 || off_partial_lse_ % 16 || split_rows_ < 0 ||
+                split_rows_ > INT32_MAX || !(d64_split || d128_split || d256_split || d576_split || sm90_split))
                 invalid("invalid prepared packed split geometry");
-            const int64_t partial_rows = multiply(multiply(splits_, split_capacity_), qh_);
+            const int64_t partial_rows = multiply(split_rows_ ? split_rows_ : multiply(splits_, split_capacity_), qh_);
+            // A device-chosen count also keeps one count word after the partial Stats.
+            const int64_t count_bytes = split_rows_ ? 16 : 0;
             if (off_partial_o_ < add(off_o_desc_, multiply(add(b_, 3), 128)) ||
                 off_partial_lse_ < add(off_partial_o_, multiply(partial_rows, multiply(split_dv, 4))) ||
-                integer(spec, "scratch_bytes") < add(off_partial_lse_, multiply(partial_rows, 4)))
+                integer(spec, "scratch_bytes") < add(add(off_partial_lse_, multiply(partial_rows, 4)), count_bytes))
                 invalid("packed split workspace regions overlap or exceed the reservation");
         }
         auto expect = py::cast<py::dict>(spec.attr("expect"));
@@ -639,7 +644,7 @@ class SdpaThdBinder {
         if (total_q_ >= 0) tq = std::min(tq, total_q_);
         if (lse_capacity >= 0) tq = std::min(tq, lse_capacity);
         // Spare backing storage does not enlarge the declared live-Q bound.
-        if (splits_ > 1) tq = std::min(tq, split_capacity_);
+        if (splits_ > 1) tq = std::min(tq, split_rows_ ? split_rows_ : split_capacity_);
         // Head padding occupies storage, not logical tokens. Keep the full
         // observed-span check above and check logical rows against bounded Q.
         // Live rows are at most b * S_q (seq_len_q <= S_q), so a single-request
@@ -1120,7 +1125,7 @@ class SdpaThdBinder {
     int64_t cga_tile_m_, units_, page_size_, workspace_alignment_;
     int64_t wave_envelope_ = 0, resident_units_ = 0, initial_wave_limit_ = 0;
     int64_t unit_rows_, unit_heads_;
-    int64_t splits_ = 1, split_capacity_ = 0, off_partial_o_ = 0, off_partial_lse_ = 0;
+    int64_t splits_ = 1, split_capacity_ = 0, off_partial_o_ = 0, off_partial_lse_ = 0, split_rows_ = 0;
     int64_t sq_max_ = 0, lse_elements_ = 0, lse_span_ = 0, live_sq_max_ = -1;
     std::array<int64_t, 3> lse_strides_{};
     bool lse_padded_ = false;
