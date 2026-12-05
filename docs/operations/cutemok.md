@@ -110,12 +110,25 @@ The routed rows a rank receives, padded to 256 per local expert, must fit the
 schedule of `T * K * max(2, ceil(ranks * config.schedule_capacity_multiplier))`
 rows; a schedule that does not fit stops the kernel with a device-side trap.
 
-For MXFP8 routed weights, prepare with `routed_precision="mxfp8"` and call
-`cudnn.ops.cutemok_quantize_weights(gate, up, down)` after every weight update. It
-returns a `TupleDict` of `forward_weights` and `backward_weights`, each splatted as
-the routed weights of its call. I and H must be multiples of 128; shared weights,
-activations and gradients stay BF16. `config.gate_up_context` keeps the routed
-gate/up activations as MXFP8 (default) or BF16.
+For MXFP8 routed weights, prepare with `routed_precision="mxfp8"` (and optionally
+`shared_precision="mxfp8"` to quantize the shared expert as well) and call
+`cudnn.ops.cutemok_quantize_weights(gate, up, down)` after every weight update
+(3-D for routed weights, 2-D for shared weights). It returns a `TupleDict` of
+`forward_weights` and `backward_weights`, each splatted as the weights of its
+call. I and H must be multiples of 128; activations and gradients stay BF16.
+`config.gate_up_context` keeps the routed gate/up activations as MXFP8 (default)
+or BF16.
+
+Scheduling notes: all four megakernels launch exactly the resident cluster count
+and claim compute tasks from a single monotonic atomic counter (self-resetting on
+the final failing claim, so no per-launch memset is needed and CUDA graphs replay
+safely), rather than Cluster Launch Control (CLC). CLC can hand a running cluster
+an unlaunched higher-numbered task ahead of its lower-numbered producer, causing
+a resident-cluster deadlock on readiness counters; monotonic atomic claims ensure
+every earlier producer is already held by a running cluster. The forward uses a
+3-stage task order (`shared FC1 -> routed -> shared Down`) and both forward and
+backward allow communication clusters to join compute tasks once their transfer
+stream completes.
 
 Routed experts held in separate allocations are passed as
 `CuteMoKSplitWeight.from_experts(tensors)`, one per routed matrix (one

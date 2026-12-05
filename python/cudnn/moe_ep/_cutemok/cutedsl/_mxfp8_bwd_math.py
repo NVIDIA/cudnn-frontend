@@ -216,6 +216,12 @@ def router_partial(
     return add_ftz(partial, fma_ftz(mul_ftz(inverse_weight, d_hidden_low), hidden_low, high))
 
 
+def router_partial_unscaled(partial: Float32, d_hidden_low: Float32, d_hidden_high: Float32, hidden_low: Float32, hidden_high: Float32) -> Float32:
+    """``partial += dh.x * h.x + dh.y * h.y`` (``dh`` the unscaled dH: the router weight is applied after the
+    dgrad GEMM, in the SwiGLU backward): ``add(partial, fma(dh.x, h.x, dh.y * h.y))``."""
+    return add_ftz(partial, fma_ftz(d_hidden_low, hidden_low, mul_ftz(d_hidden_high, hidden_high)))
+
+
 __all__ = [
     "add_ftz",
     "add_rn",
@@ -230,6 +236,7 @@ __all__ = [
     "neg_ftz",
     "rcp_ftz",
     "router_partial",
+    "router_partial_unscaled",
     "select_ftz",
     "situ_bwd",
     "situ_fwd",

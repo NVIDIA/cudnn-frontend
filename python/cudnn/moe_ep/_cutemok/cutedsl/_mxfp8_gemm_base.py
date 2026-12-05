@@ -16,7 +16,7 @@ which has to precede any readiness or buffer-done arrival.
 
 from ._version_gate import require_cutedsl
 
-require_cutedsl()  # CuTe DSL >= 4.8 (cu13), before CUTLASS is imported
+require_cutedsl()  # CuTe DSL >= 4.5.2 (cu13), before CUTLASS is imported
 
 import cutlass
 import cutlass.cute as cute
@@ -225,9 +225,13 @@ def store_acc_all(collective, registers, tiled_copy_r2s, tRS_sD, copy_D, thread:
     in_flight = collective.epi_stages - 1
     is_store_warp = _is_store_warp(thread)
     for subtile in cutlass.range_constexpr(8):
-        if is_store_warp:
-            cute.arch.cp_async_bulk_wait_group(in_flight, read=True)
-        named_barrier_sync_unaligned(collective.epilogue_barrier)
+        # The trailing wait_group(0) + barrier_4 guarantees all epi_stages staging tiles are free
+        # on entry to the next task (and on the first task no stores are in flight), so the first
+        # epi_stages subtiles need no wait_group or entry barrier before writing shared memory.
+        if cutlass.const_expr(subtile >= collective.epi_stages):
+            if is_store_warp:
+                cute.arch.cp_async_bulk_wait_group(in_flight, read=True)
+            named_barrier_sync_unaligned(collective.epilogue_barrier)
         cute.copy(tiled_copy_r2s, registers[None, None, None, subtile], tRS_sD[None, None, None, subtile % collective.epi_stages])
         cute.arch.fence_view_async_shared()
         named_barrier_sync_unaligned(collective.epilogue_barrier)

@@ -34,6 +34,7 @@ from .persistent_bf16_fwd import (
 )
 from .persistent_bf16_bwd_contract import (
     BWD_EXPERT_TABLE_CAP,
+    CLUSTER_SIZE,
     BwdConfig,
     BwdGeometry,
     DEFAULT_COMM_TILE_SHAPE,
@@ -80,9 +81,7 @@ REQUIRED_CUDA_MAJOR = 13
 ROUTED_DTYPE = "bfloat16"
 # Executor cache identity: compiled code only; geometry, strides, schedule
 # contents and clamp values are per-call runtime arguments.
-_CODEGEN_EPOCH = (
-    "bwd-runtime-geometry-dsl48-v2-epsize-runtime-smalltuple-commworkerinterleave-taskdecode-swiglupeek-onegeometry-commtileshape-commwarpslot-commoneloop"
-)
+_CODEGEN_EPOCH = "bwd-runtime-geometry-dsl48-v2-epsize-runtime-smalltuple-commworkerinterleave-taskdecode-swiglupeek-onegeometry-commtileshape-commwarpslot-commoneloop-deadprune-v1-atomicclaim-taskstream-expertcursor-table-commclaim-claimfix1"
 
 _EXECUTOR_CACHE: dict[tuple[int, int, "PersistentBf16BwdPlan"], object] = {}
 _EXECUTOR_CACHE_DEVICES: set[int] = set()
@@ -262,6 +261,9 @@ class PersistentBf16BwdInputs:
     d_x_peer_ptrs: tuple[int, ...]
     router_peer_ptrs: tuple[int, ...]
     d_router_peer_ptrs: tuple[int, ...]
+    # Each expert's unpadded rows (the schedule's valid_tokens_per_expert): the CuTe DSL backward's expert cursors
+    # and routed Wgrad K ranges read it.  Last, with a default, for the CUTLASS backend's inputs, which leave it out.
+    valid_tokens_per_expert: object = None
 
 
 def validate_toolchain_snapshot(
@@ -436,6 +438,18 @@ def _validate_persistent_bwd_abi(
         "num_tokens",
         inputs.num_tokens,
         shape=(1,),
+        dtype=torch.int32,
+        device=device,
+    )
+    if inputs.valid_tokens_per_expert is None:
+        raise ValueError(
+            "schedule.valid_tokens_per_expert is missing: the CuTe DSL backward needs a schedule built by "
+            "the CuTe DSL scheduler (build_schedule with CuteMoKConfig)"
+        )
+    _validate_tensor(
+        "valid_tokens_per_expert",
+        inputs.valid_tokens_per_expert,
+        shape=(config.num_local_experts,),
         dtype=torch.int32,
         device=device,
     )
@@ -631,7 +645,7 @@ class _BwdLaunchPlan:
     template: tuple[object, ...]  # mega launch arguments with every per-call slot emptied
     metadata_executor: object
     metadata_template: tuple[object, ...]  # metadata-builder arguments without the stream
-    schedule_layouts: tuple[object, ...]  # peer_rank, peer_token_idx, num_tokens, tokens_per_expert
+    schedule_layouts: tuple[object, ...]  # peer_rank, peer_token_idx, num_tokens, tokens_per_expert, valid counts
     context_layouts: tuple[object, ...]  # the seven forward-context activations
     shared_input_layouts: tuple[object, ...]  # x_shared, d_y_shared (the workspace x / dY buffers by default)
     raw13_shapes: tuple[tuple[int, ...], ...]  # the per-call scratch (raw13 0-6) and the six dW outputs (7-12)
@@ -702,6 +716,7 @@ def _executor_cache_key(
             "schedule_peer_token_idx",
             "num_tokens",
             "tokens_per_expert",
+            "valid_tokens_per_expert",
         )
     )
     abi = tuple((str(t.dtype), len(t.shape), "normalized-row-major-source") for t in tensors)
@@ -836,6 +851,7 @@ def _build_launch_plan(
         d_x_peer_ptrs=tuple(workspace.d_x_routed_buffer_ptrs),
         router_peer_ptrs=tuple(workspace.router_weight_buffer_ptrs),
         d_router_peer_ptrs=tuple(workspace.d_router_weight_buffer_ptrs),
+        valid_tokens_per_expert=getattr(schedule, "valid_tokens_per_expert", None),
     )
     workspace_index = workspace.device.index if workspace.device.index is not None else device_index
     if workspace_index != device_index:
@@ -986,6 +1002,7 @@ def _build_launch_plan(
         up_row_offset=up_row_offset,
         main_grad_up_row_offset=wgrad_up_row_offset,
         situ_beta=(0.0, 0.0) if situ_beta is None else situ_beta,
+        **_task_claim_args(workspace, config, stream=stream),
     )
     with _EXECUTOR_CACHE_LOCK:
         executor = _EXECUTOR_CACHE.get(cache_key)
@@ -1015,7 +1032,7 @@ def _build_launch_plan(
     # The per-call slot positions must match the full argument builders: checked once per plan.
     metadata_count = len(state.metadata)
     aliases = tuple(i for i, tensor in enumerate(state.metadata) if tensor is inputs.num_tokens)
-    alias_slots = tuple(9 + i for i in aliases)
+    alias_slots = tuple(10 + i for i in aliases)  # after 5 peer tables and 5 schedule tensors
     schedule_tensors = _schedule_tensors(schedule)
     template = checked_template(
         make_bwd_mega_args(inputs, state, config=config, stream=stream, launch=True, peer_tables=workspace_peer_tables(workspace), **routed_args),
@@ -1055,8 +1072,23 @@ def _build_launch_plan(
     return launch_plan, state.raw13
 
 
+def _task_claim_args(workspace, config, stream=None) -> dict:
+    """The backward megakernel's claim counter in the workspace and the device's resident clusters
+    (``_task_claim``), which bound its grid; at least one compute cluster beside the communication ones."""
+
+    from ._task_claim import resident_clusters, task_claim_counter
+
+    max_clusters = resident_clusters(workspace.device, CLUSTER_SIZE, stream=stream)
+    if max_clusters <= config.num_comm_sms // CLUSTER_SIZE:
+        raise ValueError(
+            f"num_comm_sms={config.num_comm_sms} leaves no compute cluster: the device holds " f"{max_clusters} clusters of {CLUSTER_SIZE} CTAs at once"
+        )
+    return dict(task_claim=task_claim_counter(workspace, workspace.device, "bf16_bwd"), max_clusters=max_clusters)
+
+
 def _schedule_tensors(schedule) -> tuple[object, ...]:
-    return (schedule.peer_rank, schedule.peer_token_idx, schedule.num_tokens, schedule.tokens_per_expert)
+    """The mega's five schedule tensors; the metadata builder takes the first four."""
+    return (schedule.peer_rank, schedule.peer_token_idx, schedule.num_tokens, schedule.tokens_per_expert, schedule.valid_tokens_per_expert)
 
 
 def _recomputed_routed_context(forward_context, workspace, intermediate_size: int, macrobatch_size: int):
@@ -1106,7 +1138,16 @@ def _main_grad_dtype(main_grads):
 
 
 def validate_main_grads(
-    main_grads, *, num_local_experts: int, hidden_size: int, intermediate_size: int, split: bool, main_grad_up_row_offset: int, device, has_shared: bool = True
+    main_grads,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    split: bool,
+    main_grad_up_row_offset: int,
+    device,
+    has_shared: bool = True,
+    routed_hidden_size: int | None = None,
 ) -> None:
     """Check the six main_grad buffers of fused gradient accumulation.
 
@@ -1127,11 +1168,12 @@ def validate_main_grads(
     names = ("shared_gate", "routed_gate", "shared_up", "routed_up", "shared_down", "routed_down")
     combined = main_grads[1] is main_grads[3]
     i, h, e = intermediate_size, hidden_size, num_local_experts
+    hr = h if routed_hidden_size is None else routed_hidden_size
     if main_grad_up_row_offset != (i if combined else 0):
         raise ValueError(f"main_grad_up_row_offset must be {i if combined else 0} for " f"{'one combined' if combined else 'separate'} FC1 main_grad buffers")
-    fc1 = (2 * i if combined else i, h)
-    down = (h, i)
-    expected = ((i, h), fc1 if split else (e, *fc1), (i, h), fc1 if split else (e, *fc1), down, down if split else (e, *down))
+    fc1 = (2 * i if combined else i, hr)
+    down = (hr, i)
+    expected = ((i, h), fc1 if split else (e, *fc1), (i, h), fc1 if split else (e, *fc1), (h, i), down if split else (e, *down))
     if not has_shared:
         if any(main_grads[index] is not None for index in (0, 2, 4)):
             raise ValueError("a routed-only layer has no shared main_grad buffers")
@@ -1342,41 +1384,48 @@ def backward_bf16(
         # every call, and a caller may pass new Gate / Up row views of a combined FC1 on every call.
         sources = (workspace.x_buffer, workspace.d_y_buffer, *(tables or ()), *(main_grad_storage_tables or ()))
         shared_inputs = (workspace.x_buffer if x_shared is None else x_shared, workspace.d_y_buffer if d_y_shared is None else d_y_shared)
+        from ._task_claim import _resolve_stream_and_context
+
+        _, stream_partition = _resolve_stream_and_context(device_index, None)
         # Everything else the validation and the arguments read: geometry, the workspace scalars
         # and peer addresses (typed), whether the shared inputs are the workspace buffers, device
-        # and context, and the task->expert decode variant selected for this expert count.
-        extra = typed_key(
-            macrobatch_size,
-            minibatch_size,
-            num_comm_sms,
-            swiglu_limit,
-            workspace.ep_size,
-            workspace.num_local_tokens,
-            workspace.hidden_size,
-            getattr(workspace, "routed_hidden_size", None),
-            workspace.topk,
-            workspace.schedule_capacity,
-            workspace.x_buffer_ptrs,
-            workspace.d_y_buffer_ptrs,
-            workspace.d_x_routed_buffer_ptrs,
-            workspace.router_weight_buffer_ptrs,
-            workspace.d_router_weight_buffer_ptrs,
-            x_shared is None,
-            d_y_shared is None,
-            tables is None,
-            up_row_offset,
-            None if main_grads is None else str(_main_grad_dtype(main_grads)),
-            main_grad_storage_tables is None,
-            main_grad_up_row_offset,
-            situ_beta,
-            has_shared,
-            recompute_forward_context,
-        ) + (
-            device_index,
-            context_key,
-            workspace.device,
-            select_task_decode(int(schedule.tokens_per_expert.shape[0])).name,
-            _host_common.comm_tile_shape(getattr(workspace, "routed_hidden_size", None) or workspace.hidden_size, comm_tile_shape),
+        # and context (including the launch stream's SM partition), and the task->expert decode variant.
+        extra = (
+            (stream_partition,)
+            + typed_key(
+                macrobatch_size,
+                minibatch_size,
+                num_comm_sms,
+                swiglu_limit,
+                workspace.ep_size,
+                workspace.num_local_tokens,
+                workspace.hidden_size,
+                getattr(workspace, "routed_hidden_size", None),
+                workspace.topk,
+                workspace.schedule_capacity,
+                workspace.x_buffer_ptrs,
+                workspace.d_y_buffer_ptrs,
+                workspace.d_x_routed_buffer_ptrs,
+                workspace.router_weight_buffer_ptrs,
+                workspace.d_router_weight_buffer_ptrs,
+                x_shared is None,
+                d_y_shared is None,
+                tables is None,
+                up_row_offset,
+                None if main_grads is None else str(_main_grad_dtype(main_grads)),
+                main_grad_storage_tables is None,
+                main_grad_up_row_offset,
+                situ_beta,
+                has_shared,
+                recompute_forward_context,
+            )
+            + (
+                device_index,
+                context_key,
+                workspace.device,
+                select_task_decode(int(schedule.tokens_per_expert.shape[0])).name,
+                _host_common.comm_tile_shape(getattr(workspace, "routed_hidden_size", None) or workspace.hidden_size, comm_tile_shape),
+            )
         )
         # The plan lives with the buffer set it was built on: the last one used first (one configuration
         # per workspace is the common case), then the other configurations' sets.
@@ -1613,6 +1662,7 @@ def compile_backward_bf16(
         d_x_peer_ptrs=tuple(workspace.d_x_routed_buffer_ptrs),
         router_peer_ptrs=tuple(workspace.router_weight_buffer_ptrs),
         d_router_peer_ptrs=tuple(workspace.d_router_weight_buffer_ptrs),
+        valid_tokens_per_expert=words[2 * capacity + 5 : 2 * capacity + 6],
     )
     main_grads = None
     if main_grad_dtype is not None:
@@ -1668,6 +1718,7 @@ def compile_backward_bf16(
                     routed_descriptors=stand_ins.descriptors,
                     build_descriptors=0,
                     situ_beta=(1.0, 1.0) if is_situ else (0.0, 0.0),
+                    **_task_claim_args(workspace, config, stream=stream),
                 ),
             )
             _EXECUTOR_CACHE_DEVICES.add(device_index)

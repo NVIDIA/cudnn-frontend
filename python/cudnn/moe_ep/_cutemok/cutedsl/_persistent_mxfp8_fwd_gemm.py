@@ -28,7 +28,7 @@ import cutlass.pipeline as pipeline
 from cutlass import BFloat16, Float8E4M3FN, Float8E8M0FNU, Float32, Int32, Int64, Uint16, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import LayoutEnum
 
 from ._compat import copy_utils
@@ -94,8 +94,7 @@ FUSED_GATE_STAGE = 2
 FUSED_SCALE_STAGE = 2
 FUSED_HIDDEN_T_OFFSET = CTA_M * EPILOGUE_N  # after the normal e4m3 tile, 4 KiB in (1 KiB aligned)
 FUSED_HIDDEN_SC_OFFSET = 0
-FUSED_HIDDEN_T_SC_OFFSET = FUSED_HIDDEN_SC_OFFSET + SF_TILE_BYTES
-assert FUSED_HIDDEN_T_SC_OFFSET + SF_TILE_BYTES <= D_STAGE_BYTES
+assert FUSED_HIDDEN_SC_OFFSET + SF_TILE_BYTES <= D_STAGE_BYTES
 
 # The e4m3-context variant of the fused epilogue (``gate_up_context="mxfp8"``: the
 # ``*_e4m3_context`` functions below): stage 2 holds the Gate / Up e4m3 context tile (4 KiB, shared by
@@ -723,24 +722,67 @@ def _store_row_block(row_base: cute.Pointer, swap_half: Int32, payload: cute.Ten
         store_shared_v4(row_base + (Int32(half) ^ swap_half) * Int32(16), chunk[0], chunk[1], chunk[2], chunk[3])
 
 
+# Unused TMEM columns for early accumulator release in the fused Gate/Up epilogue:
+# SFA occupies 256..279 (AB_STAGES * 4 = 24 cols), SFB occupies 384..431 (AB_STAGES * 8 = 48 cols).
+# Subtiles 0..3 (128 Gate BF16 cols -> 64 packed 32b cols) live at 288..351;
+# Subtiles 4..7 (128 Up BF16 cols -> 64 packed 32b cols) live at 448..511.
+FUSED_STAGE_TMEM_COLUMN = 288
+FUSED_STAGE_TMEM_GAP = 96
+assert SFA_TMEM_COLUMN + AB_STAGES * SFA_TMEM_STAGE_COLUMNS <= FUSED_STAGE_TMEM_COLUMN
+assert FUSED_STAGE_TMEM_COLUMN + 64 <= SFB_TMEM_COLUMN
+assert SFB_TMEM_COLUMN + AB_STAGES * SFB_TMEM_STAGE_COLUMNS <= FUSED_STAGE_TMEM_COLUMN + 64 + FUSED_STAGE_TMEM_GAP
+assert FUSED_STAGE_TMEM_COLUMN + 128 + FUSED_STAGE_TMEM_GAP <= MXFP8_TMEM_COLUMNS
+
+
+@dsl_user_op
+def _tmem_store_32x32b_x16(address: Int32, words: list, *, loc=None, ip=None) -> None:
+    """``tcgen05.st.sync.aligned.32x32b.x16.b32``: the warp's 32 TMEM lanes, 16 columns from ``address``."""
+    llvm.inline_asm(
+        None,
+        [Int32(address).ir_value(loc=loc, ip=ip)] + [Uint32(w).ir_value(loc=loc, ip=ip) for w in words],
+        "tcgen05.st.sync.aligned.32x32b.x16.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, " "$14, $15, $16};",
+        "r" + ",r" * 16,
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _tmem_wait_store(*, loc=None, ip=None) -> None:
+    """``tcgen05.wait::st.sync.aligned``: this thread's TMEM stores are complete."""
+    llvm.inline_asm(None, [], "tcgen05.wait::st.sync.aligned;", "~{memory}", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _tmem_load_32x32b_x16(address: Int32, *, loc=None, ip=None) -> list:
+    """``tcgen05.ld.sync.aligned.32x32b.x16.b32`` + ``wait::ld``: 16 packed columns from ``address``."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 16),
+        [Int32(address).ir_value(loc=loc, ip=ip)],
+        "tcgen05.ld.sync.aligned.32x32b.x16.b32 {$0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, "
+        "$15}, [$16];\ntcgen05.wait::ld.sync.aligned;",
+        "=r," * 16 + "r,~{memory}",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return [Uint32(llvm.extractvalue(T.i32(), result, [k], loc=loc, ip=ip)) for k in range(16)]
+
+
 @cute.jit
 def _fused_pair(
     subtile: Int32,
-    release_acc: cutlass.Constexpr[bool],
-    tiled_copy_t2r,
-    tTR_tAcc,
-    tTR_rAcc,
+    lane_tmem: Int32,
     epilogue_barrier,
-    acc_pipeline,
-    acc_consumer_state,
     gate_atom,
     gate_bf16,
     up_atom,
     up_bf16,
     hidden_atom,
     hidden_fp8,
-    hidden_t_atom,
-    hidden_t,
     d_stages: cute.Pointer,
     tile_row: Int32,
     tile_column: Int32,
@@ -751,22 +793,13 @@ def _fused_pair(
     gate_pairs: cute.Tensor,
     up_pairs: cute.Tensor,
     hidden_pairs: cute.Tensor,
-    t_pairs: cute.Tensor,
     payload: cute.Tensor,
     situ: cutlass.Constexpr[bool] = False,
     situ_beta1=None,
     situ_beta2=None,
 ) -> None:
-    """One 32-column pair of the fused epilogue: Gate subtile ``subtile`` and Up subtile
-    ``subtile + 4`` to BF16, staged and TMA-stored as the BF16 context (the stores read shared memory
-    while the SwiGLU runs), then Hidden = SwiGLU of the two BF16 values, quantized in the normal
-    layout (this thread's row: one 32-element block) and the transposed layout (one Hidden column's
-    32 rows: a warp's rows, through the BF16 staging tile).  ``scale_words[0]`` accumulates the
-    normal Hidden scale bytes, ``scale_words[1]`` this thread's transposed ones (one per pair); the
-    ``*_pairs`` and ``payload`` registers are the caller's (allocated once, outside its loop).
-    ``release_acc``: the last pair releases the accumulator right after its Up load.
-    """
-    stage_bf16 = d_stages + FUSED_HIDDEN_BF16_STAGE * D_STAGE_BYTES
+    """One 32-column pair of the fused epilogue from TMEM-staged BF16 Gate/Up pairs (after early accumulator
+    release): reads ``gate_pairs`` from columns ``288 + 16*subtile`` and ``up_pairs`` from ``448 + 16*subtile``."""
     stage_fp8 = d_stages + FUSED_HIDDEN_FP8_STAGE * D_STAGE_BYTES
     stage_gate = d_stages + FUSED_GATE_STAGE * D_STAGE_BYTES
     stage_up = d_stages + FUSED_UP_STAGE * D_STAGE_BYTES
@@ -775,31 +808,19 @@ def _fused_pair(
     gate_tile = cute.make_tensor(cute.recast_ptr(stage_gate, ctx_layout.inner, dtype=BFloat16), ctx_layout.outer)
     up_tile = cute.make_tensor(cute.recast_ptr(stage_up, ctx_layout.inner, dtype=BFloat16), ctx_layout.outer)
     hidden_tile = cute.make_tensor(cute.recast_ptr(stage_fp8, dtype=Float8E4M3FN), tile_layout)
-    ht_layout = hidden_t_smem_layout()
-    hidden_t_tile = cute.make_tensor(cute.recast_ptr(stage_fp8 + FUSED_HIDDEN_T_OFFSET, ht_layout.inner, dtype=Float8E4M3FN), ht_layout.outer)
     row_offset = thread * Int32(EPILOGUE_N)
     swap_half = (thread >> Int32(2)) & Int32(1)
     shift = (subtile & Int32(3)) * Int32(8)
     column_tile = tile_column * Int32(FUSED_SUBTILES) + subtile
-    # --- Gate: TMEM -> FP32 -> BF16 pairs ---
-    cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile)], tTR_rAcc)
-    cute.arch.fence_view_async_tmem_load()
+    gate_words = _tmem_load_32x32b_x16(lane_tmem + Int32(FUSED_STAGE_TMEM_COLUMN) + subtile * Int32(16))
+    up_words = _tmem_load_32x32b_x16(lane_tmem + Int32(FUSED_STAGE_TMEM_COLUMN + 4 * 16 + FUSED_STAGE_TMEM_GAP) + subtile * Int32(16))
     for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
-        gate_pairs[pair] = cvt_bf16x2(tTR_rAcc[2 * pair], tTR_rAcc[2 * pair + 1])
-    # --- Up: the same ---
-    cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile + Int32(FUSED_SUBTILES))], tTR_rAcc)
-    cute.arch.fence_view_async_tmem_load()
-    for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
-        up_pairs[pair] = cvt_bf16x2(tTR_rAcc[2 * pair], tTR_rAcc[2 * pair + 1])
-    if cutlass.const_expr(release_acc):
-        # Every TMEM read of this tile is complete (wait::ld above): the MMA may start the next tile.
-        with cute.arch.elect_one():
-            acc_pipeline.consumer_release(acc_consumer_state)
-    # --- Both context tiles through shared memory, one TMA store each.  The previous pair's Gate /
-    # Up stores have read stages 2 / 0 (its wait below) and its transposed pass read stage 0 before
-    # its last barrier.  Pair 0 relies on the previous user of the D stages ending with a 128-thread
-    # barrier after its reads (store_acc_all's barrier, the D_STORE_TAIL barrier of this epilogue and of
-    # store_acc_mxfp8): an epilogue that shares the D stages must keep that. ---
+        gate_pairs[pair] = gate_words[pair]
+        up_pairs[pair] = up_words[pair]
+    if subtile > Int32(0):
+        if thread == Int32(0):
+            cute.arch.cp_async_bulk_wait_group(1, read=True)
+        named_barrier_sync_unaligned(epilogue_barrier)
     _store_bf16_row(stage_gate, thread, gate_pairs)
     _store_bf16_row(stage_up, thread, up_pairs)
     cute.arch.fence_view_async_shared()
@@ -809,14 +830,12 @@ def _fused_pair(
         cute.arch.cp_async_bulk_commit_group()
         store_tile(up_atom, up_bf16, (CTA_M, EPILOGUE_N), (tile_row, column_tile), up_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
         cute.arch.cp_async_bulk_commit_group()
-    # --- Hidden = SwiGLU(Gate BF16, Up BF16) -> BF16, computed on the BF16-rounded values ---
     for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
         gate_low = (gate_pairs[pair] << Uint32(16)).bitcast(Float32)
         gate_high = (gate_pairs[pair] & Uint32(0xFFFF0000)).bitcast(Float32)
         up_low = (up_pairs[pair] << Uint32(16)).bitcast(Float32)
         up_high = (up_pairs[pair] & Uint32(0xFFFF0000)).bitcast(Float32)
         if cutlass.const_expr(is_clamped):
-            # The clamp is a single min.f32 / max.f32 each.
             limit = Float32(swiglu_limit)
             gate_low = cute.arch.fmin(gate_low, limit)
             gate_high = cute.arch.fmin(gate_high, limit)
@@ -825,49 +844,16 @@ def _fused_pair(
         hidden_pairs[pair] = cvt_bf16x2(
             glu_forward(gate_low, up_low, situ, situ_beta1, situ_beta2), glu_forward(gate_high, up_high, situ, situ_beta1, situ_beta2)
         )
-    # Normal layout: this thread's row, these 32 columns are one block.  The previous pair's Hidden
-    # stores must have read stage 1, and this pair's Up store stage 0, before they are rewritten.
-    if thread == Int32(0):
-        cute.arch.cp_async_bulk_wait_group(0, read=True)
-    named_barrier_sync_unaligned(epilogue_barrier)
+    if subtile > Int32(0):
+        if thread == Int32(0):
+            cute.arch.cp_async_bulk_wait_group(2, read=True)
+        named_barrier_sync_unaligned(epilogue_barrier)
     scale_words[0] = scale_words[0] | (quantize_pairs(hidden_pairs, payload) << shift)
     _store_row_block(stage_fp8 + row_offset, swap_half, payload)
-    # Stage the BF16 row for the transposed pass (the 64 B swizzle of context_smem_layout).
-    _store_bf16_row(stage_bf16, thread, hidden_pairs)
-    named_barrier_sync_unaligned(epilogue_barrier)
-    # Transposed layout: thread t quantizes Hidden column (t % 32) over its warp's 32 rows (one
-    # block of hidden_t's row ``32 * subtile + t % 32``), the block division of ``quantize_tile``.  The
-    # staging is read through a tensor view (ordinary loads the barrier orders).
-    staging_halves = cute.make_tensor(cute.recast_ptr(stage_bf16, dtype=Uint16), cute.make_layout((CTA_M * EPILOGUE_N,)))
-    column = thread & Int32(EPILOGUE_N - 1)
-    row_group = thread >> Int32(5)
-    column_chunk = column >> Int32(3)
-    column_half = column & Int32(7)
-    for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
-        row = row_group * Int32(32) + Int32(2 * pair)
-        row_swizzle = (row >> Int32(1)) & Int32(3)
-        # halves: 32 per row, 8 per 16-byte chunk
-        offset = row * Int32(EPILOGUE_N) + ((column_chunk ^ row_swizzle) << Int32(3)) + column_half
-        low = Uint32(staging_halves[offset])
-        high = Uint32(staging_halves[offset + Int32(EPILOGUE_N)])
-        t_pairs[pair] = low | (high << Uint32(16))
-    scale_byte = quantize_pairs(t_pairs, payload)
-    # hidden_t tile row ``column``, bytes [32 * row_group, +32): two swizzled 16-byte chunks.
-    t_row = stage_fp8 + FUSED_HIDDEN_T_OFFSET + (column << Int32(7))
-    for half in cutlass.range_constexpr(2):
-        chunk_index = (row_group * Int32(2) + Int32(half)) ^ (column & Int32(7))
-        store_shared_v4(t_row + (chunk_index << Int32(4)), payload[4 * half], payload[4 * half + 1], payload[4 * half + 2], payload[4 * half + 3])
-    # Scale byte of hidden_t row 32 * subtile + column, block row_group; written after the last pair
-    # (stage 2 holds the Gate tile until then).
-    scale_words[1] = scale_words[1] | (scale_byte << shift)
     cute.arch.fence_view_async_shared()
     named_barrier_sync_unaligned(epilogue_barrier)
     if thread == Int32(0):
         store_tile(hidden_atom, hidden_fp8, (CTA_M, EPILOGUE_N), (tile_row, column_tile), hidden_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
-        cute.arch.cp_async_bulk_commit_group()
-        store_tile(
-            hidden_t_atom, hidden_t, (HIDDEN_T_TILE_ROWS, QUANT_TILE), (column_tile, tile_row), hidden_t_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST)
-        )
         cute.arch.cp_async_bulk_commit_group()
 
 
@@ -900,51 +886,43 @@ def store_acc_fused_swiglu(
     situ: cutlass.Constexpr[bool] = False,
     situ_beta1=None,
     situ_beta2=None,
+    acc_tmem: Int32 = Int32(0),
 ):
-    """The fused routed Gate/Up + SwiGLU epilogue of the MXFP8 forward.
-
-    The accumulator holds this CTA's 128 rows x (Gate 128 columns | Up 128 columns) of one 128-column
-    tile (CTA 0 loaded the Gate weights, CTA 1 the Up weights of the same rows).  Four 32-column
-    pairs (``_fused_pair``) write the BF16 Gate / Up context (``gate_bf16`` / ``up_bf16``,
-    macrobatch rows x intermediate), the Hidden e4m3 tile in both layouts and, after the last
-    pair, the two 512 B Hidden scale tiles.  The routed experts therefore have no BF16 Gate / Up
-    ring and no SwiGLU task; Hidden is the SwiGLU of the BF16-rounded Gate and Up.
-    ``tile_row`` is the 128-row tile (macrobatch-local), ``tile_column`` the 128-column tile;
-    ``scale_columns`` = intermediate / 128 (normal scale tiles), ``scale_t_columns`` =
-    macrobatch / 128 (transposed).  ``situ`` (compile time): SiTU-GLU with the runtime
-    ``situ_beta1`` / ``situ_beta2`` (Float32; None, and unread, otherwise) instead of SwiGLU.
-    """
+    """The fused Gate/Up + SwiGLU epilogue (BF16 context) with early accumulator release via unused TMEM cols."""
     epilogue_barrier = collective.epilogue_barrier
+    warp = thread >> Int32(5)
+    lane_tmem = acc_tmem + ((warp * Int32(32)) << Int32(16))
     scale_words = cute.make_rmem_tensor((2,), Int32)
     scale_words[0] = Int32(0)
     scale_words[1] = Int32(0)
     gate_pairs = cute.make_rmem_tensor((PAIRS_PER_BLOCK,), Uint32)
     up_pairs = cute.make_rmem_tensor((PAIRS_PER_BLOCK,), Uint32)
     hidden_pairs = cute.make_rmem_tensor((PAIRS_PER_BLOCK,), Uint32)
-    t_pairs = cute.make_rmem_tensor((PAIRS_PER_BLOCK,), Uint32)
     payload = cute.make_rmem_tensor((PAYLOAD_WORDS,), Int32)
-    assert cute.size(tTR_rAcc) == SF_VEC_SIZE  # one 32x32b x32 load: a row's 32 columns
+    assert cute.size(tTR_rAcc) == SF_VEC_SIZE
     acc_pipeline.consumer_wait(acc_consumer_state)
-    # unroll=1: one copy of the pair body for pairs 0-2, a second for the last pair,
-    # which releases the accumulator right after its Up load.
-    for subtile in cutlass.range(FUSED_SUBTILES - 1, unroll=1):
+    for subtile in cutlass.range_constexpr(2 * FUSED_SUBTILES):
+        cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile)], tTR_rAcc)
+        cute.arch.fence_view_async_tmem_load()
+        _tmem_store_32x32b_x16(
+            lane_tmem + Int32(FUSED_STAGE_TMEM_COLUMN + 16 * subtile + FUSED_STAGE_TMEM_GAP * (subtile // 4)),
+            [cvt_bf16x2(tTR_rAcc[2 * pair], tTR_rAcc[2 * pair + 1]) for pair in range(PAIRS_PER_BLOCK)],
+        )
+    _tmem_wait_store()
+    with cute.arch.elect_one():
+        acc_pipeline.consumer_release(acc_consumer_state)
+    acc_consumer_state.advance()
+    for subtile in cutlass.range(FUSED_SUBTILES, unroll=1):
         _fused_pair(
             subtile,
-            False,
-            tiled_copy_t2r,
-            tTR_tAcc,
-            tTR_rAcc,
+            lane_tmem,
             epilogue_barrier,
-            acc_pipeline,
-            acc_consumer_state,
             gate_atom,
             gate_bf16,
             up_atom,
             up_bf16,
             hidden_atom,
             hidden_fp8,
-            hidden_t_atom,
-            hidden_t,
             d_stages,
             tile_row,
             tile_column,
@@ -955,66 +933,21 @@ def store_acc_fused_swiglu(
             gate_pairs,
             up_pairs,
             hidden_pairs,
-            t_pairs,
             payload,
             situ,
             situ_beta1,
             situ_beta2,
         )
-    _fused_pair(
-        Int32(FUSED_SUBTILES - 1),
-        True,
-        tiled_copy_t2r,
-        tTR_tAcc,
-        tTR_rAcc,
-        epilogue_barrier,
-        acc_pipeline,
-        acc_consumer_state,
-        gate_atom,
-        gate_bf16,
-        up_atom,
-        up_bf16,
-        hidden_atom,
-        hidden_fp8,
-        hidden_t_atom,
-        hidden_t,
-        d_stages,
-        tile_row,
-        tile_column,
-        is_clamped,
-        swiglu_limit,
-        thread,
-        scale_words,
-        gate_pairs,
-        up_pairs,
-        hidden_pairs,
-        t_pairs,
-        payload,
-        situ,
-        situ_beta1,
-        situ_beta2,
-    )
-    acc_consumer_state.advance()
-    # The two Hidden scale tiles in stage 2 (the last pair's wait covered its Gate store): the normal
-    # one (a row's four blocks are its four pairs) and the transposed one, byte (r % 32) * 16 +
-    # (r / 32) * 4 + block of hidden_t row r = 32 * subtile + column.  Both leave through 512 B bulk copies.
     stage_sc = d_stages + FUSED_SCALE_STAGE * D_STAGE_BYTES
+    if thread == Int32(0):
+        cute.arch.cp_async_bulk_wait_group(2, read=True)
+    named_barrier_sync_unaligned(epilogue_barrier)
     store_scale_word(stage_sc + FUSED_HIDDEN_SC_OFFSET, thread, scale_words[0])
-    column = thread & Int32(EPILOGUE_N - 1)
-    row_group = thread >> Int32(5)
-    for subtile in cutlass.range_constexpr(FUSED_SUBTILES):
-        store_shared_u8(stage_sc + FUSED_HIDDEN_T_SC_OFFSET + column * Int32(16) + Int32(4 * subtile) + row_group, scale_words[1] >> Int32(8 * subtile))
     cute.arch.fence_view_async_shared()
     named_barrier_sync_unaligned(epilogue_barrier)
     if thread == Int32(0):
         normal_index = (Int64(tile_row) * Int64(scale_columns) + Int64(tile_column)) * Int64(SF_TILE_BYTES)
         tma_store_1d_raw(hidden_scales.toint() + normal_index, stage_sc + FUSED_HIDDEN_SC_OFFSET, Int32(SF_TILE_BYTES))
-        cute.arch.cp_async_bulk_commit_group()
-        tma_store_1d_raw(
-            hidden_t_scales.toint() + (Int64(tile_column) * Int64(scale_t_columns) + Int64(tile_row)) * Int64(SF_TILE_BYTES),
-            stage_sc + FUSED_HIDDEN_T_SC_OFFSET,
-            Int32(SF_TILE_BYTES),
-        )
         cute.arch.cp_async_bulk_commit_group()
         cute.arch.cp_async_bulk_wait_group(0, read=True)
     named_barrier_sync_unaligned(pipeline.NamedBarrier(barrier_id=D_STORE_TAIL_BARRIER_ID, num_threads=128))
@@ -1024,13 +957,8 @@ def store_acc_fused_swiglu(
 @cute.jit
 def _fused_pair_e4m3_context(
     subtile: Int32,
-    release_acc: cutlass.Constexpr[bool],
-    tiled_copy_t2r,
-    tTR_tAcc,
-    tTR_rAcc,
+    lane_tmem: Int32,
     epilogue_barrier,
-    acc_pipeline,
-    acc_consumer_state,
     gate_atom,
     gate_fp8,
     up_atom,
@@ -1055,14 +983,7 @@ def _fused_pair_e4m3_context(
     situ_beta1=None,
     situ_beta2=None,
 ) -> None:
-    """One 32-column pair of the fused epilogue: Gate subtile ``subtile`` and Up subtile
-    ``subtile + 4`` to BF16 and their e4m3 context, then Hidden = SwiGLU of the two BF16 values,
-    quantized in the normal layout (this thread's row: one 32-element block) and the transposed
-    layout (one Hidden column's 32 rows: a warp's rows, through the BF16 staging tile).
-    ``scale_words[0..3]`` accumulate the Gate / Up / Hidden / transposed-Hidden scale bytes; the
-    ``*_pairs`` and ``payload`` registers are the caller's (allocated once, outside its loop).
-    ``release_acc``: the last pair releases the accumulator right after its Up load.
-    """
+    """One 32-column pair of the e4m3-context fused epilogue from TMEM-staged BF16 Gate/Up pairs."""
     stage_bf16 = d_stages + FUSED_HIDDEN_BF16_STAGE * D_STAGE_BYTES
     stage_fp8 = d_stages + FUSED_HIDDEN_FP8_STAGE * D_STAGE_BYTES
     stage_ctx = d_stages + E4M3_CONTEXT_STAGE * D_STAGE_BYTES
@@ -1075,15 +996,13 @@ def _fused_pair_e4m3_context(
     swap_half = (thread >> Int32(2)) & Int32(1)
     shift = (subtile & Int32(3)) * Int32(8)
     column_tile = tile_column * Int32(FUSED_SUBTILES) + subtile
-    # --- Gate: TMEM -> FP32 -> BF16 pairs, the e4m3 context tile through the context stage ---
-    cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile)], tTR_rAcc)
-    cute.arch.fence_view_async_tmem_load()
+    gate_words = _tmem_load_32x32b_x16(lane_tmem + Int32(FUSED_STAGE_TMEM_COLUMN) + subtile * Int32(16))
     for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
-        gate_pairs[pair] = cvt_bf16x2(tTR_rAcc[2 * pair], tTR_rAcc[2 * pair + 1])
-    if thread == Int32(0):
-        # The previous pair's Up context store must have read the context stage.
-        cute.arch.cp_async_bulk_wait_group(0, read=True)
-    named_barrier_sync_unaligned(epilogue_barrier)
+        gate_pairs[pair] = gate_words[pair]
+    if subtile > Int32(0):
+        if thread == Int32(0):
+            cute.arch.cp_async_bulk_wait_group(0, read=True)
+        named_barrier_sync_unaligned(epilogue_barrier)
     scale_words[0] = scale_words[0] | (quantize_pairs(gate_pairs, payload) << shift)
     _store_row_block(stage_ctx + row_offset, swap_half, payload)
     cute.arch.fence_view_async_shared()
@@ -1091,15 +1010,9 @@ def _fused_pair_e4m3_context(
     if thread == Int32(0):
         store_tile(gate_atom, gate_fp8, (CTA_M, EPILOGUE_N), (tile_row, column_tile), ctx_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
         cute.arch.cp_async_bulk_commit_group()
-    # --- Up: the same, after the Gate context store has read the stage ---
-    cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile + Int32(FUSED_SUBTILES))], tTR_rAcc)
-    cute.arch.fence_view_async_tmem_load()
+    up_words = _tmem_load_32x32b_x16(lane_tmem + Int32(FUSED_STAGE_TMEM_COLUMN + 4 * 16 + FUSED_STAGE_TMEM_GAP) + subtile * Int32(16))
     for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
-        up_pairs[pair] = cvt_bf16x2(tTR_rAcc[2 * pair], tTR_rAcc[2 * pair + 1])
-    if cutlass.const_expr(release_acc):
-        # Every TMEM read of this tile is complete (wait::ld above): the MMA may start the next tile.
-        with cute.arch.elect_one():
-            acc_pipeline.consumer_release(acc_consumer_state)
+        up_pairs[pair] = up_words[pair]
     if thread == Int32(0):
         cute.arch.cp_async_bulk_wait_group(0, read=True)
     named_barrier_sync_unaligned(epilogue_barrier)
@@ -1110,14 +1023,12 @@ def _fused_pair_e4m3_context(
     if thread == Int32(0):
         store_tile(up_atom, up_fp8, (CTA_M, EPILOGUE_N), (tile_row, column_tile), ctx_tile, cache_policy=Int64(TMA_CACHE_HINT_EVICT_FIRST))
         cute.arch.cp_async_bulk_commit_group()
-    # --- Hidden = SwiGLU(Gate BF16, Up BF16) -> BF16, computed on the BF16-rounded values ---
     for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
         gate_low = (gate_pairs[pair] << Uint32(16)).bitcast(Float32)
         gate_high = (gate_pairs[pair] & Uint32(0xFFFF0000)).bitcast(Float32)
         up_low = (up_pairs[pair] << Uint32(16)).bitcast(Float32)
         up_high = (up_pairs[pair] & Uint32(0xFFFF0000)).bitcast(Float32)
         if cutlass.const_expr(is_clamped):
-            # The clamp is a single min.f32 / max.f32 each.
             limit = Float32(swiglu_limit)
             gate_low = cute.arch.fmin(gate_low, limit)
             gate_high = cute.arch.fmin(gate_high, limit)
@@ -1126,13 +1037,8 @@ def _fused_pair_e4m3_context(
         hidden_pairs[pair] = cvt_bf16x2(
             glu_forward(gate_low, up_low, situ, situ_beta1, situ_beta2), glu_forward(gate_high, up_high, situ, situ_beta1, situ_beta2)
         )
-    # Normal layout: this thread's row, these 32 columns are one block.  The previous pair's Hidden
-    # stores have read stage 1 (the wait above covered every pending group).
     scale_words[2] = scale_words[2] | (quantize_pairs(hidden_pairs, payload) << shift)
     _store_row_block(stage_fp8 + row_offset, swap_half, payload)
-    # Stage the BF16 row for the transposed pass: 16-byte chunk k of row r at chunk k ^ ((r / 2) % 4),
-    # so eight consecutive rows' stores cover all 32 banks.  The previous pair's reads of this
-    # stage ended before its last barrier.
     staging_row = stage_bf16 + thread * Int32(2 * EPILOGUE_N)
     staging_swizzle = (thread >> Int32(1)) & Int32(3)
     for chunk in cutlass.range_constexpr(4):
@@ -1144,9 +1050,6 @@ def _fused_pair_e4m3_context(
             hidden_pairs[4 * chunk + 3].bitcast(Int32),
         )
     named_barrier_sync_unaligned(epilogue_barrier)
-    # Transposed layout: thread t quantizes Hidden column (t % 32) over its warp's 32 rows (one
-    # block of hidden_t's row ``32 * subtile + t % 32``), the block division of ``quantize_tile``.  The
-    # staging is read through a tensor view (ordinary loads the barrier orders).
     staging_halves = cute.make_tensor(cute.recast_ptr(stage_bf16, dtype=Uint16), cute.make_layout((CTA_M * EPILOGUE_N,)))
     column = thread & Int32(EPILOGUE_N - 1)
     row_group = thread >> Int32(5)
@@ -1155,19 +1058,15 @@ def _fused_pair_e4m3_context(
     for pair in cutlass.range_constexpr(PAIRS_PER_BLOCK):
         row = row_group * Int32(32) + Int32(2 * pair)
         row_swizzle = (row >> Int32(1)) & Int32(3)
-        # halves: 32 per row, 8 per 16-byte chunk
         offset = row * Int32(EPILOGUE_N) + ((column_chunk ^ row_swizzle) << Int32(3)) + column_half
         low = Uint32(staging_halves[offset])
         high = Uint32(staging_halves[offset + Int32(EPILOGUE_N)])
         t_pairs[pair] = low | (high << Uint32(16))
     scale_byte = quantize_pairs(t_pairs, payload)
-    # hidden_t tile row ``column``, bytes [32 * row_group, +32): two swizzled 16-byte chunks.
     t_row = stage_fp8 + FUSED_HIDDEN_T_OFFSET + (column << Int32(7))
     for half in cutlass.range_constexpr(2):
         chunk_index = (row_group * Int32(2) + Int32(half)) ^ (column & Int32(7))
         store_shared_v4(t_row + (chunk_index << Int32(4)), payload[4 * half], payload[4 * half + 1], payload[4 * half + 2], payload[4 * half + 3])
-    # Scale byte of hidden_t row r = 32 * subtile + column, block row_group:
-    # (r % 32) * 16 + (r / 32) * 4 + block = column * 16 + subtile * 4 + row_group.
     store_shared_u8(stage_ctx + E4M3_CONTEXT_HIDDEN_T_SC_OFFSET + column * Int32(16) + subtile * Int32(4) + row_group, scale_byte)
     cute.arch.fence_view_async_shared()
     named_barrier_sync_unaligned(epilogue_barrier)
@@ -1211,20 +1110,12 @@ def store_acc_fused_swiglu_e4m3_context(
     situ: cutlass.Constexpr[bool] = False,
     situ_beta1=None,
     situ_beta2=None,
+    acc_tmem: Int32 = Int32(0),
 ):
-    """The fused routed Gate/Up + SwiGLU epilogue of the MXFP8 forward.
-
-    The accumulator holds this CTA's 128 rows x (Gate 128 columns | Up 128 columns) of one 128-column
-    tile (CTA 0 loaded the Gate weights, CTA 1 the Up weights of the same rows).  Four 32-column
-    pairs (``_fused_pair_e4m3_context``) write the Gate / Up e4m3 context, the Hidden e4m3 tile in both layouts
-    and, after the last pair, the four 512 B scale tiles.  The routed experts therefore have no BF16
-    Gate / Up ring and no SwiGLU task; Hidden is the SwiGLU of the BF16-rounded Gate and Up.
-    ``tile_row`` is the 128-row tile (macrobatch-local), ``tile_column`` the 128-column tile;
-    ``scale_columns`` = intermediate / 128 (normal scale tiles), ``scale_t_columns`` =
-    macrobatch / 128 (transposed).  ``situ`` (compile time): SiTU-GLU with the runtime
-    ``situ_beta1`` / ``situ_beta2`` (Float32; None, and unread, otherwise) instead of SwiGLU.
-    """
+    """The fused Gate/Up + SwiGLU epilogue (e4m3 context) with early accumulator release via unused TMEM cols."""
     epilogue_barrier = collective.epilogue_barrier
+    warp = thread >> Int32(5)
+    lane_tmem = acc_tmem + ((warp * Int32(32)) << Int32(16))
     scale_words = cute.make_rmem_tensor((4,), Int32)
     for word in cutlass.range_constexpr(4):
         scale_words[word] = Int32(0)
@@ -1233,20 +1124,24 @@ def store_acc_fused_swiglu_e4m3_context(
     hidden_pairs = cute.make_rmem_tensor((PAIRS_PER_BLOCK,), Uint32)
     t_pairs = cute.make_rmem_tensor((PAIRS_PER_BLOCK,), Uint32)
     payload = cute.make_rmem_tensor((PAYLOAD_WORDS,), Int32)
-    assert cute.size(tTR_rAcc) == SF_VEC_SIZE  # one 32x32b x32 load: a row's 32 columns
+    assert cute.size(tTR_rAcc) == SF_VEC_SIZE
     acc_pipeline.consumer_wait(acc_consumer_state)
-    # unroll=1: one copy of the pair body for pairs 0-2, a second for the last pair,
-    # which releases the accumulator right after its Up load.
-    for subtile in cutlass.range(FUSED_SUBTILES - 1, unroll=1):
+    for subtile in cutlass.range_constexpr(2 * FUSED_SUBTILES):
+        cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile)], tTR_rAcc)
+        cute.arch.fence_view_async_tmem_load()
+        _tmem_store_32x32b_x16(
+            lane_tmem + Int32(FUSED_STAGE_TMEM_COLUMN + 16 * subtile + FUSED_STAGE_TMEM_GAP * (subtile // 4)),
+            [cvt_bf16x2(tTR_rAcc[2 * pair], tTR_rAcc[2 * pair + 1]) for pair in range(PAIRS_PER_BLOCK)],
+        )
+    _tmem_wait_store()
+    with cute.arch.elect_one():
+        acc_pipeline.consumer_release(acc_consumer_state)
+    acc_consumer_state.advance()
+    for subtile in cutlass.range(FUSED_SUBTILES, unroll=1):
         _fused_pair_e4m3_context(
             subtile,
-            False,
-            tiled_copy_t2r,
-            tTR_tAcc,
-            tTR_rAcc,
+            lane_tmem,
             epilogue_barrier,
-            acc_pipeline,
-            acc_consumer_state,
             gate_atom,
             gate_fp8,
             up_atom,
@@ -1271,40 +1166,6 @@ def store_acc_fused_swiglu_e4m3_context(
             situ_beta1,
             situ_beta2,
         )
-    _fused_pair_e4m3_context(
-        Int32(FUSED_SUBTILES - 1),
-        True,
-        tiled_copy_t2r,
-        tTR_tAcc,
-        tTR_rAcc,
-        epilogue_barrier,
-        acc_pipeline,
-        acc_consumer_state,
-        gate_atom,
-        gate_fp8,
-        up_atom,
-        up_fp8,
-        hidden_atom,
-        hidden_fp8,
-        hidden_t_atom,
-        hidden_t,
-        d_stages,
-        tile_row,
-        tile_column,
-        is_clamped,
-        swiglu_limit,
-        thread,
-        scale_words,
-        gate_pairs,
-        up_pairs,
-        hidden_pairs,
-        t_pairs,
-        payload,
-        situ,
-        situ_beta1,
-        situ_beta2,
-    )
-    acc_consumer_state.advance()
     # The three normal scale tiles (a row's four blocks are its four pairs); the transposed one was
     # filled byte by byte above.  All four leave through 512 B bulk copies.
     stage_ctx = d_stages + E4M3_CONTEXT_STAGE * D_STAGE_BYTES

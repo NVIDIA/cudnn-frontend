@@ -4,7 +4,7 @@
 # Derived from Mixture-of-Kittens (https://github.com/cursor/mixture-of-kittens, commit 22fc95ae);
 # ported to CuTe DSL and modified by NVIDIA.
 
-"""Base of the MXFP8 forward megakernel: the BF16 collective of the shared expert, the CLC drain,
+"""Base of the MXFP8 forward megakernel: the BF16 collective of the shared expert,
 the counter / SwiGLU tile helpers and the BF16 argument builder ``make_mega_args_mxfp8`` wraps.
 """
 
@@ -85,53 +85,12 @@ def _issue_swiglu_tma_store(atom: cute.CopyAtom, tensor: cute.Tensor, row_tile: 
 
 
 class _Mxfp8FwdBase:
-    """Base of the MXFP8 forward kernel classes: the clamp mode, the BF16 collective and the CLC drain."""
+    """Base of the MXFP8 forward kernel classes: the clamp mode and the BF16 collective."""
 
     def __init__(self, is_clamped: bool):
         # The clamp mode is compile time; the clamp value is a runtime Float32.
         self.is_clamped = bool(is_clamped)
         self.collective = _Bf16Gemm()
-
-    @cute.jit
-    def _drain_clc_capacity_tail(
-        self, needs_drain: Int32, clc_drain_pipeline, drain_consumer_state, drain_producer_state, drain_scheduler, cta_rank: Int32
-    ) -> None:
-        """Drain capacity-only CLC responses after every role finishes.
-
-        Lane 0 of each warp: each CTA arms its own full barrier, rank 0 issues the query,
-        both read only the response's valid bit, both arrive on rank 0's empty barrier, and
-        rank 0 waits for it before re-issuing.  Tight spins.
-        """
-        cute.arch.cluster_arrive()
-        cute.arch.cluster_wait()
-        if needs_drain != Int32(0):
-            if cute.arch.lane_idx() == Int32(0):
-                full_bar = clc_drain_pipeline.sync_object_full.get_barrier(drain_consumer_state.index)
-                empty_bar = clc_drain_pipeline.sync_object_empty.get_barrier(drain_producer_state.index)
-                response = drain_scheduler._clc_response_ptr
-                full_phase = drain_consumer_state.phase
-                empty_phase = Int32(0)
-                cute.arch.mbarrier_arrive_and_expect_tx(full_bar, Int32(16))
-                if cta_rank == Int32(0):
-                    cute.arch.issue_clc_query(full_bar, response)
-                active = Int32(1)
-                while active != Int32(0):
-                    _mbar_spin_wait(full_bar, full_phase)
-                    full_phase = full_phase ^ Int32(1)
-                    _, _, _, drained_valid = cute.arch.clc_response(response)
-                    # The generic-proxy read of the response must be ordered before the
-                    # next async-proxy CLC write into the same shared memory.
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    clc_drain_pipeline.sync_object_empty.arrive(drain_consumer_state.index, clc_drain_pipeline.consumer_mask)
-                    if cta_rank == Int32(0):
-                        _mbar_spin_wait(empty_bar, empty_phase)
-                        empty_phase = empty_phase ^ Int32(1)
-                    active = Int32(drained_valid)
-                    if active != Int32(0):
-                        cute.arch.mbarrier_arrive_and_expect_tx(full_bar, Int32(16))
-                        if cta_rank == Int32(0):
-                            cute.arch.issue_clc_query(full_bar, response)
-            cute.arch.sync_warp()
 
 
 def make_mega_args(

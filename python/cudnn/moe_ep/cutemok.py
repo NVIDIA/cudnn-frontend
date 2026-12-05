@@ -82,6 +82,24 @@ def _decline_layout(name: str, tensor, dtype: torch.dtype) -> None:
         )
 
 
+def _decline_shared_weights(plan, weights) -> None:
+    """The shared weights' precision must match the plan's ``shared_precision`` (and ``has_shared``)."""
+    if not isinstance(plan, CuteMoKPlan):
+        raise TypeError("plan must come from cutemok_prepare")
+    if not plan.has_shared:
+        if any(w is not None for w in weights):
+            raise ValueError("shared weights were passed to a routed-only plan (has_shared=False)")
+        return
+    for name, weight in zip(("shared_gate_weights", "shared_up_weights", "shared_down_weights"), weights):
+        if weight is None:
+            raise ValueError(f"{name} is required for a plan prepared with has_shared=True")
+        form = "mxfp8" if isinstance(weight, tuple) else ("bf16" if isinstance(weight, torch.Tensor) and weight.dtype == torch.bfloat16 else None)
+        if form is None:
+            raise TypeError(f"{name} must be a bfloat16 tensor or an MXFP8 weight tuple; got {type(weight).__name__}")
+        if form != plan.shared_precision:
+            raise ValueError(f"{name} has precision {form!r}, which does not match plan.shared_precision={plan.shared_precision!r}")
+
+
 def _decline_routed_weights(plan, weights) -> None:
     """The routed weights' form must be the plan's: BF16 tensors (or BF16 ``CuteMoKSplitWeight``) for a BF16 plan,
     MXFP8 tuples (or ``CuteMoKSplitWeight`` with scales) for an MXFP8 plan."""
@@ -120,6 +138,7 @@ def cutemok_prepare(
     backward: bool = True,
     main_grad_dtype: torch.dtype | None = None,
     routed_precision: str = "bf16",
+    shared_precision: str = "bf16",
     native_columnwise: bool = False,
 ) -> CuteMoKPlan:
     """Prepare one layer configuration: compile every kernel the forward and backward launch and allocate what
@@ -163,6 +182,7 @@ def cutemok_prepare(
         backward=backward,
         main_grad_dtype=main_grad_dtype,
         routed_precision=routed_precision,
+        shared_precision=shared_precision,
         native_columnwise=native_columnwise,
     )
 
@@ -184,6 +204,7 @@ def cutemok_forward(
     routed_input: torch.Tensor | None = None,
     shared_output_gate_weight: torch.Tensor | None = None,
     situ_beta: tuple[float, float] | None = None,
+    x_shared_quantized: tuple | None = None,
 ) -> TupleDict:
     """Dispatch the tokens to their top-k experts, run the expert MLPs and combine the results.  Collective over
     the plan's group; every rank passes the same token count.
@@ -222,6 +243,7 @@ def cutemok_forward(
     ):
         _decline_layout(name, tensor, dtype)
     _decline_routed_weights(plan, (routed_gate_weights, routed_up_weights, routed_down_weights))
+    _decline_shared_weights(plan, (shared_gate_weights, shared_up_weights, shared_down_weights))
     _require_plan_gate(plan, shared_output_gate_weight)
     from cudnn.moe_ep._cutemok.cutedsl._host_common import compiled_only
 
@@ -244,6 +266,7 @@ def cutemok_forward(
             routed_input,
             shared_output_gate_weight=shared_output_gate_weight,
             situ_beta=situ_beta,
+            x_shared_quantized=x_shared_quantized,
         )
     return TupleDict(output=output, schedule=schedule, forward_context=forward_context)
 
@@ -271,6 +294,8 @@ def cutemok_backward(
     zero_unrouted_router_grads: bool = True,
     shared_output_gate_weight: torch.Tensor | None = None,
     shared_output_gate_main_grad: torch.Tensor | None = None,
+    x_shared_quantized: tuple | None = None,
+    d_y_shared_quantized: tuple | None = None,
 ) -> TupleDict:
     """The gradients of ``cutemok_forward`` with respect to x, the router weights, the six weights and the shared
     output gate's weight.  Collective over the plan's group.  Allocates its results and its scratch
@@ -319,6 +344,7 @@ def cutemok_backward(
     ):
         _decline_layout(name, tensor, dtype)
     _decline_routed_weights(plan, (routed_gate_weights, routed_up_weights, routed_down_weights))
+    _decline_shared_weights(plan, (shared_gate_weights, shared_up_weights, shared_down_weights))
     _require_backward_gate(plan, forward_context, shared_output_gate_weight)
     workspace = _plan_workspace(plan, x, "x")
     if plan.backward_storage is None:
@@ -351,6 +377,8 @@ def cutemok_backward(
             shared_output_gate_main_grad=shared_output_gate_main_grad,
             zero_unrouted_router_grads=zero_unrouted_router_grads,
             storage=plan.backward_storage,
+            x_shared_quantized=x_shared_quantized,
+            d_y_shared_quantized=d_y_shared_quantized,
         )
     return TupleDict(zip(_BACKWARD_RESULT_NAMES, gradients, strict=True))
 
@@ -360,47 +388,39 @@ def _check_bf16_weight(name: str, weight) -> None:
         raise TypeError(f"{name} must be a torch.Tensor; got {type(weight).__name__}")
     if weight.dtype != torch.bfloat16:
         raise TypeError(f"{name} must be bfloat16; got {weight.dtype}")
-    if weight.ndim != 3:
-        raise ValueError(f"{name} must be 3-D [E_local, rows, columns]; got shape {tuple(weight.shape)}")
+    if weight.ndim not in (2, 3):
+        raise ValueError(f"{name} must be 2-D [rows, columns] (shared) or 3-D [E_local, rows, columns] (routed); got shape {tuple(weight.shape)}")
 
 
 def cutemok_quantize_weights(gate: torch.Tensor, up: torch.Tensor, down: torch.Tensor) -> TupleDict:
-    """Quantize the BF16 routed weights to the MXFP8 forms ``cutemok_forward`` and ``cutemok_backward`` take, for a
-    plan prepared with ``routed_precision="mxfp8"``.  Call after every weight update; the shared weights stay BF16.
-
-    MXFP8: an E4M3 payload with one E8M0 scale per 32 consecutive elements of a row, the scales in the tcgen05
-    layout the kernels read.  Every matrix is quantized in both orientations, ``[N, K]`` (rowwise) and its
-    transpose ``[K, N]`` (columnwise, read by the backward's data gradient).  Allocates the results on the weights'
-    device; launches on the current stream.
-
-    Inputs:
-        gate, up: bfloat16 [E_local, I, H]; or one [E_local, 2I, H] tensor passed as both (a combined FC1,
-                  quantized once)
-        down:     bfloat16 [E_local, H, I]
-        All three contiguous, 16-byte aligned, on one CUDA device; I and H multiples of 128.
-
-    Returns:
-        TupleDict(forward_weights, backward_weights), each a (gate, up, down) triple of tuples, splatted as the routed
-        weights of the two calls:
-            forward_weights:  (e4m3, scale) per matrix
-            backward_weights: (e4m3, scale, e4m3_t, scale_t) for gate and up, (e4m3_t, scale_t) for down
-        with e4m3 float8_e4m3fn [E_local, N, K], scale uint8 [E_local * N // 128, K // 128, 32, 16], e4m3_t
-        float8_e4m3fn [E_local, K, N] and scale_t uint8 [E_local * K // 128, N // 128, 32, 16].  The two triples
-        share their tensors; a combined FC1 is one tuple under both gate and up.
-    """
+    """Quantize BF16 routed (3-D ``[E_local, N, K]``) or shared (2-D ``[N, K]``) weights to MXFP8."""
     combined = up is gate
     for name, weight in (("gate", gate), ("up", up), ("down", down)):
         _check_bf16_weight(name, weight)
-    experts, rows, hidden = gate.shape
-    intermediate = rows // 2 if combined else rows
-    if combined and rows % 2:
-        raise ValueError(f"gate is up, a combined FC1 [E_local, 2I, H]: its {rows} rows are odd")
-    if up.shape != gate.shape:
-        raise ValueError(f"up must have gate's shape {tuple(gate.shape)}; got {tuple(up.shape)}")
-    if down.shape != (experts, hidden, intermediate):
-        raise ValueError(f"down must be [E_local, H, I] = {(experts, hidden, intermediate)} for gate " f"{tuple(gate.shape)}; got {tuple(down.shape)}")
-    if experts < 1 or hidden % 128 or intermediate % 128 or not hidden or not intermediate:
-        raise ValueError(f"MXFP8 routed weights need E_local >= 1 and I, H positive multiples of 128; got " f"E_local {experts}, I {intermediate}, H {hidden}")
+    if up.ndim != gate.ndim or down.ndim != gate.ndim:
+        raise ValueError("gate, up and down must have the same rank (all 2-D shared or all 3-D routed)")
+    if gate.ndim == 2:
+        if combined:
+            raise ValueError("combined FC1 (gate is up) is only supported for 3-D routed weights; pass separate 2-D shared gate and up tensors")
+        rows, hidden = gate.shape
+        intermediate = rows
+        if up.shape != gate.shape:
+            raise ValueError(f"up must have gate's shape {tuple(gate.shape)}; got {tuple(up.shape)}")
+        if down.shape != (hidden, intermediate):
+            raise ValueError(f"down must be [H, I] = {(hidden, intermediate)} for gate {tuple(gate.shape)}; got {tuple(down.shape)}")
+        if hidden % 128 or intermediate % 128 or not hidden or not intermediate:
+            raise ValueError(f"MXFP8 shared weights need I, H positive multiples of 128; got I {intermediate}, H {hidden}")
+    else:
+        experts, rows, hidden = gate.shape
+        intermediate = rows // 2 if combined else rows
+        if combined and rows % 2:
+            raise ValueError(f"gate is up, a combined FC1 [E_local, 2I, H]: its {rows} rows are odd")
+        if up.shape != gate.shape:
+            raise ValueError(f"up must have gate's shape {tuple(gate.shape)}; got {tuple(up.shape)}")
+        if down.shape != (experts, hidden, intermediate):
+            raise ValueError(f"down must be [E_local, H, I] = {(experts, hidden, intermediate)} for gate {tuple(gate.shape)}; got {tuple(down.shape)}")
+        if experts < 1 or hidden % 128 or intermediate % 128 or not hidden or not intermediate:
+            raise ValueError(f"MXFP8 routed weights need E_local >= 1 and I, H positive multiples of 128; got E_local {experts}, I {intermediate}, H {hidden}")
     for name, weight in (("gate", gate), ("up", up), ("down", down)):
         if not weight.is_cuda or weight.device != gate.device:
             raise ValueError(f"{name} must be on gate's CUDA device; got {weight.device}")

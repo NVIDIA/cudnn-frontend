@@ -32,10 +32,10 @@ CLUSTER_SIZE = 2
 THREADS_PER_CTA = 256
 WARPS_PER_CTA = THREADS_PER_CTA // 32
 # Warp roles of the compute CTAs: warps 0-3 epilogue, 4 MMA,
-# 5 CLC scheduler, 6 idle in BF16, 7 A/B TMA loads.
+# 5 scheduler (task claim), 6 idle in BF16, 7 A/B TMA loads.
 EPILOGUE_WARPS = (0, 1, 2, 3)
 MMA_WARP = 4
-CLC_WARP = 5
+SCHEDULER_WARP = 5
 BF16_IDLE_WARP = 6
 AB_LOAD_WARP = 7
 MLP_TILE_ROWS = 256
@@ -53,8 +53,8 @@ ACC_STAGES = 2
 D_STAGES = 3
 SWIGLU_TILE_ROWS = 128
 SWIGLU_TILE_COLUMNS = 128
-CLC_PIPE_DEPTH = 1
-CLC_RESPONSE_BYTES = 16
+CLAIM_DEPTH = 1
+CLAIM_RESPONSE_BYTES = 16
 
 
 @dataclasses.dataclass(frozen=True)
@@ -99,21 +99,19 @@ COMM_SLOT_BYTES = DEFAULT_COMM_TILE_SHAPE.slot_bytes  # 32 KiB
 assert all(shape.slot_bytes == COMM_SLOT_BYTES and 256 % shape.rows == 0 for shape in COMM_TILE_SHAPES)
 
 
-# Task->expert decode of the routed FC1 / Down tasks.  The method is a compile-time
-# attribute of the kernel (no runtime branch between methods), split by the local expert
-# count so that E <= EXPERT_TABLE_CAP runs exactly the per-expert shared-memory table
-# decode with no group-walk code, and larger E gets the grouped table.  The method is part
-# of the executor cache key.  The expert count, the group stride derived from it, the row
-# counts and every tensor extent stay runtime values; the only static capacity is the
-# EXPERT_TABLE_CAP shared-memory slots.  The host picks SMEM_BINARY for
-# E <= EXPERT_TABLE_CAP and SMEM_GROUP above it (select_task_decode); LINEAR_SCAN is the
-# table-free reference decode, reachable only by overriding that internal selector.
+# Task->expert decode of the routed tasks: every megakernel looks the experts up with the shared expert
+# cursors (_task_stream: one cursor per task section, moved forward only).  The method below is where the
+# cursors read the experts, a compile-time attribute of the kernel (no runtime branch between methods), split
+# by the local expert count: E <= EXPERT_TABLE_CAP (the backward: BWD_EXPERT_TABLE_CAP) reads a per-CTA
+# shared-memory table of one word per expert (row-block end and padding rows), larger E reads the global
+# counts.  The method is part of the executor cache key.  The expert count, the row counts and every tensor
+# extent stay runtime values; the only static capacity is the table's.  The host picks SMEM_BINARY for
+# E <= EXPERT_TABLE_CAP and SMEM_GROUP above it (select_task_decode).
 EXPERT_TABLE_CAP = 256
 
 
 class TaskDecode(enum.IntEnum):
-    LINEAR_SCAN = 0  # O(E) scan of tokens_per_expert per task
-    SMEM_BINARY = 1  # shared inclusive row-block prefix per expert (stride 1, E <= EXPERT_TABLE_CAP):
-    #                  upper_bound only, no global read in the decode
-    SMEM_GROUP = 2  # the same prefix over groups of ceil(E / EXPERT_TABLE_CAP) experts (runtime
-    #                  stride): upper_bound over the groups, then at most stride - 1 global reads
+    LINEAR_SCAN = 0  # the cursors read tokens_per_expert / valid_tokens_per_expert (a 32-expert warp step per move)
+    SMEM_BINARY = 1  # the cursors read the shared-memory expert table (E <= the table's capacity): a move is
+    #                  one shared-memory load per lane and a ballot; a given expert's entry is two loads
+    SMEM_GROUP = 2  # above the table's capacity: the cursors read the global counts, as LINEAR_SCAN

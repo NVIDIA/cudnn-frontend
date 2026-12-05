@@ -6,40 +6,41 @@
 
 """The MXFP8 backward megakernel: dispatch, MLP, SwiGLU and combine backward in one persistent kernel.
 
-The routed experts run on e4m3 operands with e8m0 scales; the shared expert stays BF16 (its GEMM task is
-the base class's, ``_mxfp8_bwd_base``).  Two kernel classes, by the routed Gate / Up context the forward
-saved: ``_PersistentMxfp8BwdMegaE4m3Context`` reads it as e4m3 tiles with scales (the backward of a
-``gate_up_context="mxfp8"`` forward); ``_PersistentMxfp8BwdMega`` reads it as BF16, so its routed SwiGLU
-backward sees Gate / Up unquantized.
+The routed experts run on e4m3 operands with e8m0 scales; the shared expert runs either BF16 (legacy path) or
+block-scaled MXFP8 (``SHARED_MXFP8 = True``, FC2 output ``d_x_shared`` remains BF16).  Two Gate / Up context
+variants: ``E4M3_CONTEXT = True`` reads e4m3 tiles with scales (``gate_up_context="mxfp8"``); ``E4M3_CONTEXT = False``
+reads BF16 (``gate_up_context="bf16"``).  In **both** contexts, both routed and shared SwiGLU backward run fused
+inside the Down dgrad epilogues (``store_acc_dswiglu`` for MXFP8, ``_store_acc_shared_dswiglu`` for BF16 shared):
+dH is never stored to HBM, there are no active CTA-local SwiGLU or ``REPLAY_SWIGLU`` tasks, and ``sync_before``
+stays 0.
 
 * The routed buffers are a ring of macrobatch / minibatch (mpm) minibatch slots: minibatch g uses slot g % mpm, and
   its pulls start once minibatch g - mpm has retired the slot -- its routed tasks (``routed_buffers_done[g - mpm]``)
   and the Wgrad of every segment overlapping it (``wgrad_read_consumed``) are done reading it -- so the next
-  macrobatch's communication overlaps the previous one's Wgrad. The routed SwiGLU backward and Gate / Up dgrad of g
-  wait for the pushes of g - mpm (``reverse_dispatch_done``) before they overwrite the router partials and dX rows.
+  macrobatch's communication overlaps the previous one's Wgrad. The Down dgrad epilogue and Gate / Up dgrad of g
+  wait for the pushes of g - mpm (``reverse_dispatch_done``) before overwriting router partials and dX rows.
 * Communication CTAs run one dynamic task stream over every minibatch (``_backward_stream``, the forward stream's
   loop; order ``_backward_stream_task``): the reverse-combine of dY, for every replayed minibatch the replay
   dispatch of x, and the reverse-dispatch of dX.
-* The router weight enters in the reverse-combine of dY (each row scaled in place before its quantization; every
-  row's weight is preloaded once at the start, one entry per schedule row), and the routed SwiGLU backward divides
-  by it for the router-weight partial.
-* Every replayed macrobatch reruns Gate, Up and SwiGLU (``REPLAY_SWIGLU``), since Wgrad-down reads the transposed
-  e4m3 Hidden.
+* The router weight (every row's preloaded once at the start, one entry per schedule row).  With the BF16 Gate / Up
+  context it enters in the fused routed Down dgrad epilogue (``w * dH``, unscaled ``dH * h`` router partial, and
+  ``w * Hidden`` transposed for Wgrad-down).  With the e4m3 context it enters in the reverse-combine of dY (each row
+  scaled in place before quantization), and the fused Down dgrad epilogue uses ``inverse_router_weight`` for the
+  router-weight partial while reusing forward's ``hidden_fp8_t`` on macrobatch 0 (and writing unscaled ``hidden_t``
+  inline on replayed macrobatches, eliminating ``REPLAY_SWIGLU``).
 * ``recompute_forward_context`` (a compile-time variant flag): macrobatch 0 is a replayed macrobatch as well -- its
-  stream pulls x, its minibatches run the replay tasks and its tasks wait on the replay's products -- so the routed
-  context holds nothing on entry and the replay writes it before anything reads it. The shared expert's context is
+  stream pulls x, its minibatches run REPLAY_GATE / REPLAY_UP, and the fused Down dgrad epilogue computes both
+  ``d_gate``/``d_up`` and ``hidden_t`` from the replayed Gate/Up context. The shared expert's context is
   the forward's either way.
-* Compute tasks run minibatch by minibatch (``_decode_mxfp8_task``): its replay, its routed backward, then the Wgrad
+* Compute tasks run minibatch by minibatch (``_stream_spec``, decoded by ``_task_stream.stream_decode``): its replay, its routed backward, then the Wgrad
   of the expert x macrobatch segments whose last row it holds -- the decoder metadata of the BF16 backward's builder
   (``_persistent_bf16_bwd_metadata``, launched before the mega when there is more than one macrobatch), so there
-  is no Wgrad task for an expert outside a macrobatch and a segment's Wgrad runs as soon as its rows are done --
-  except in the last macrobatch, whose segments all follow its last minibatch (none of its ring slots is reused; with
-  one macrobatch this is the dense order: every dgrad, then every Wgrad, with no metadata read at all). A routed
-  Wgrad task's K range stops at its
-  expert's last valid row, rounded up to the K tile, when the per-CTA expert table has room for the valid ends
-  (``_write_expert_valid_ends``: SMEM_BINARY and 2 E <= EXPERT_TABLE_CAP); otherwise it is the 256-padded range. The
-  skipped tiles hold only dispatch-zeroed rows, so the two ranges give the same dW up to the sign of a zero (a -0
-  partial sum that the extra +0 tiles would turn into +0).
+  is no Wgrad task for an expert outside a macrobatch and a segment's Wgrad runs as soon as its rows are done (one
+  macrobatch without replay: every expert one segment after the last minibatch, the dense order, with no metadata
+  read at all; _task_stream.stream_reads_metadata). A routed Wgrad task's K range stops at its expert's last valid
+  row (its valid token count), rounded up to the K tile, instead of the 256-padded range. The skipped tiles hold
+  only dispatch-zeroed rows, so the two ranges give the same dW up to the sign of a zero (a -0 partial sum that the
+  extra +0 tiles would turn into +0).
 * An expert's routed dW tile is written by one Wgrad segment per macrobatch the expert has rows in: segment 0
   stores, segment k > 0 reduce-adds once the k earlier segments published on ``wgrad_segment_done`` (per tile, as
   the BF16 backward), so the sum keeps macrobatch order whatever order the tasks run in.
@@ -57,7 +58,9 @@ without rows.
 
 Named barriers (ids 0 and 3 are the CuTe pipelines' / cluster's): 1 the GEMM epilogue's 128 threads,
 2 the TMEM allocator's 256 threads, 4 the D-store tail's 128 (``_persistent_mxfp8_fwd_gemm`` holds the
-table).  The SwiGLU tasks and their quantization use block syncs only.
+table).  The SwiGLU tasks and their quantization use block syncs only; the routed and shared SwiGLU backwards of the
+BF16 context run inside the Down dgrad epilogues (``_mxfp8_bwd_swiglu.store_acc_dswiglu``,
+``_mxfp8_bwd_base._store_acc_shared_dswiglu``) and use barrier 1 and warp syncs.
 """
 
 import enum
@@ -78,27 +81,31 @@ from cutlass.utils import LayoutEnum, TensorMapManager, TensorMapUpdateMode
 
 from ._compat.pipeline import PipelineTmaUmma, PipelineUmmaAsync
 
-from . import _comm_stream
+from . import _comm_stream, _task_stream
 from . import _mxfp8_bwd_swiglu as swiglu_bwd
 from . import _mxfp8_gemm_base as gemm
 from . import routed_descriptors as routed_descriptors_pkg
 from . import _persistent_mxfp8_fwd_gemm as mxgemm
 from ._bwd_device_helpers import (
     _ceil_div_i32,
+    _counter_poll_gpu,
     _counter_wait_gpu,
+    _fence_acquire_gpu,
     _issue_swiglu_tma_load,
     _issue_swiglu_tma_store,
     _load_peer_float,
     _peer_address,
     _store_peer_float,
-    _swizzled_tile_i32,
 )
+from ._task_stream import swizzled_tile
 from ._arch import COMPILE_OPTIONS
 from ._host_common import peer_address_table, row_major_view
+from ._task_claim_device import ClaimPipeline, claim_and_broadcast, claim_range, read_claim
+from .task_stream_spec import Section, StreamSpec
 from ._mxfp8_bwd_base import (
     AB_TMA_PRODUCER_WARP,
     BF16_IDLE_WARP,
-    CLC_PRODUCER_WARP,
+    SCHEDULER_WARP,
     EPILOGUE_WARP_LAST,
     REPLAY_GATE,
     REPLAY_UP,
@@ -107,6 +114,7 @@ from ._mxfp8_bwd_base import (
     ROUTED_SWIGLU_BWD,
     ROUTED_WGRAD_DOWN,
     ROUTED_WGRAD_GATE,
+    ROUTED_WGRAD_UP,
     SHARED_DOWN_DGRAD,
     SHARED_GATE_UP_DGRAD,
     SHARED_SWIGLU_BWD,
@@ -124,8 +132,7 @@ from ._mxfp8_bwd_base import (
 from ._mxfp8_bwd_math import add_ftz, inverse_router_weight, situ_bwd, swiglu_bwd_pair, swiglu_bwd_shared
 from ._mxfp8_fwd_base import DYNAMIC_SHARED_MEMORY_BYTES
 from ._mxfp8_quant import _load_shared_v4, _store_shared_v4_words, cvt_bf16x2
-from ._persistent_bf16_bwd_mega import _epilog_gmem_copy_fn, _padded_segment_valid_end
-from ._persistent_bf16_fwd_mega import _build_expert_cu_end, _routed_expert_tile_i32
+from ._persistent_bf16_bwd_mega import _epilog_gmem_copy_fn
 from ._comm_stream import (
     STREAM_BUFFERS,
     STREAM_COLUMNS,
@@ -138,6 +145,7 @@ from ._comm_stream import (
     _divide_u32,
     _fence_proxy_async_global,
     _reciprocal_u32,
+    _red_release_add_gpu,
 )
 from ._persistent_mxfp8_fwd_mega import _counter_arrive_release_gpu, _PersistentMxfp8FwdMega
 from ._tma_1d import tma_load_1d_raw, tma_store_1d_raw
@@ -157,12 +165,46 @@ from .persistent_mxfp8_fwd import dynamic_layout_tensor
 REPLAY_SWIGLU = 8
 SF_PRODUCER_WARP = BF16_IDLE_WARP  # issues the routed GEMMs' scale loads
 MLP_TILE_M = 256  # GEMM tile rows
-# The routed GEMM tasks decode their expert through the BF16 forward's row-block table helpers
-# (_build_expert_cu_end / _routed_expert_tile_i32): the backward's row tile and CTA size must be the forward's.
+# The routed GEMM tasks decode their expert with the shared expert cursors (_task_stream), whose row block is
+# every megakernel's: the backward's row tile and CTA size must be the forward's.
 assert MLP_TILE_M == MLP_TILE_ROWS
 assert THREADS_PER_CTA == _FWD_THREADS_PER_CTA
 MLP_TILE_N = 256  # GEMM tile columns
 FP8_K_TILE = 128  # K tile of the e4m3 GEMMs
+# Decoded-task records, as the BF16 backward's (_persistent_bf16_bwd_mega, TASK_INFO_*): each CTA's scheduler warp reads
+# the claim response, decodes the task once (the decode cursor, the kind, the GEMM geometry), waits for a routed Wgrad's
+# operands, and publishes the record through a two-stage shared-memory pipeline; the other seven warps read the record
+# (one elected arrival each) and run the task.  After publishing task N the scheduler warp waits until every consumer has
+# taken record N - 1 (the stage N + 1 reuses), then requests task N + 1 (claim depth 1, one query in flight): the
+# AB / SF producers find task N + 1 decoded and its Wgrad operands ready while the epilogue still writes N - 1.
+# Unlike the BF16 backward's scheduler warp, with the e4m3 context this one also runs the CTA-local tasks (the SwiGLU tasks:
+# their bodies use all 256 threads and CTA barriers), so it loses its lead only around them.  ``sync_before``: a cluster
+# task right after a CTA-local one, which every thread of the cluster first meets at a cluster barrier.  The BF16
+# context has no CTA-local work (both SwiGLU backwards run in the Down dgrad epilogues, the REPLAY_SWIGLU tasks do
+# nothing) and no such barrier.
+TASK_INFO_STAGES = 2
+TASK_INFO_FIELDS = (
+    "active",
+    "needs_drain",
+    "kind",
+    "macro",
+    "generation",
+    "local",
+    "sync_before",
+    "valid",
+    "expert",
+    "row",
+    "column",
+    "k_start",
+    "k_end",
+    "first",
+    "wgrad_begin",
+    "wgrad_end",
+    "padded_end",
+)
+TASK_INFO_WORDS = 20  # 80 B per stage, 16-byte aligned
+TASK_INFO_CONSUMER_WARPS = THREADS_PER_CTA // 32 - 1  # every warp but the scheduler warp
+assert len(TASK_INFO_FIELDS) == len(set(TASK_INFO_FIELDS)) <= TASK_INFO_WORDS
 SWIGLU_TILE = 128  # SwiGLU tile rows and columns
 SWIGLU_FWD_STAGES = 3  # tiles per CTA of a replayed forward SwiGLU task
 SWIGLU_BWD_STAGES = 2  # tiles per CTA of a SwiGLU backward task
@@ -170,19 +212,7 @@ CLUSTER_SIZE = 2
 SF_TILE_BYTES = 512  # one 128 x 128 tile's e8m0 scales
 FP8_TILE_BYTES = SWIGLU_TILE * SWIGLU_TILE
 BF16_TILE_BYTES = 2 * FP8_TILE_BYTES
-# The routed SwiGLU backward's shared memory with a BF16 Gate / Up context: per stage d_hidden | gate | up (BF16
-# 128 x 128 each, the task's two tiles loaded at once), then per stage the d_gate / d_up normal scale tiles, the
-# transposed scale tiles and the router partials.  BF16 d_gate / d_up go back over gate / up; the transposed e4m3
-# tiles over the stage's d_hidden once it is read; the normal e4m3 rows leave from registers.
-SWIGLU_BWD_D_HIDDEN = 0
-SWIGLU_BWD_GATE = SWIGLU_BWD_D_HIDDEN + 2 * BF16_TILE_BYTES
-SWIGLU_BWD_UP = SWIGLU_BWD_GATE + 2 * BF16_TILE_BYTES
-SWIGLU_BWD_D_SC = SWIGLU_BWD_UP + 2 * BF16_TILE_BYTES
-SWIGLU_BWD_D_T_SC = SWIGLU_BWD_D_SC + 2 * 2 * SF_TILE_BYTES
-SWIGLU_BWD_ROUTER = SWIGLU_BWD_D_T_SC + 2 * 2 * SF_TILE_BYTES
-SWIGLU_BWD_BYTES = SWIGLU_BWD_ROUTER + 2 * SWIGLU_TILE * 4
-SWIGLU_BWD_TRANSACTION_BYTES = 3 * BF16_TILE_BYTES
-assert SWIGLU_BWD_BYTES <= mxgemm.MXFP8_ARENA_BYTES and 2 * FP8_TILE_BYTES == BF16_TILE_BYTES
+assert 2 * FP8_TILE_BYTES == BF16_TILE_BYTES
 # gate_up_context="mxfp8" (the e4m3 / scale Gate / Up context): the routed SwiGLU backward's shared memory:
 # d_hidden[2] (BF16) | gate[2] | up[2] (e4m3) | gate_sc[2] | up_sc[2] | d_up BF16 staging | d_t[2] (e4m3) |
 # d_t_sc[2] | router partials[2][128].
@@ -337,26 +367,82 @@ assert _B.SFA_X + (_B.A_D_UP_T - _B.A_X) < _B.SFB_GATE and _B.SFB_GATE + (_B.B_X
 # before every task.
 AB_TMA_POSITIONS = tuple(range(_B.A_X, _B.B_X_T + 1))  # the A / B operands: the AB producer warp's descriptors
 SF_TMA_POSITIONS = tuple(range(_B.SFA_X, _B.SFB_GATE + (_B.B_X_T - _B.B_GATE) + 1))  # their scales: the SF producer's
-ROUTED_TMA_POSITIONS = AB_TMA_POSITIONS + SF_TMA_POSITIONS
+D_TMA_POSITIONS = tuple(range(_B.D_D_HIDDEN, _B.D_W_UP_ADD + 1))  # routed D store / reduce-add: warp 0's descriptors
+ROUTED_TMA_POSITIONS = AB_TMA_POSITIONS + SF_TMA_POSITIONS + D_TMA_POSITIONS
 assert (
     len(ROUTED_TMA_POSITIONS) == ROUTED_TENSORMAPS
 ), "the routed atom positions changed: update persistent_mxfp8_bwd.ROUTED_TENSORMAPS (it sizes the state buffer)"
-assert ROUTED_TMA_POSITIONS == tuple(range(_B.A_X, _B.SFB_GATE + (_B.B_X_T - _B.B_GATE) + 1))  # one slot range
+assert ROUTED_TMA_POSITIONS == tuple(range(_B.A_X, _B.D_W_UP_ADD + 1))  # one contiguous slot range
 _TENSORMAP_MANAGER = TensorMapManager(TensorMapUpdateMode.GMEM, TENSORMAP_BYTES)
 
 
 @cute.jit
-def _tensormap_ptr(tensormaps: cute.Tensor, position: cutlass.Constexpr[int], address_space: cutlass.Constexpr = cute.AddressSpace.generic) -> cute.Pointer:
+def _tensormap_ptr(tensormaps: cute.Tensor, position, address_space: cutlass.Constexpr = cute.AddressSpace.generic) -> cute.Pointer:
     """The global copy of the TMA descriptor of atom position ``position`` (one of ``ROUTED_TMA_POSITIONS``): the
     generic pointer the bulk tensor copies take, or with ``address_space`` gmem the pointer ``copy_tensormap``
-    writes through."""
-    return _TENSORMAP_MANAGER.get_tensormap_ptr(tensormaps.iterator + (position - _B.A_X) * TENSORMAP_BYTES, address_space)
+    writes through.  ``position`` may be a compile-time int or a runtime Int32."""
+    if cutlass.const_expr(isinstance(position, int)):
+        return _TENSORMAP_MANAGER.get_tensormap_ptr(tensormaps.iterator + (position - _B.A_X) * TENSORMAP_BYTES, address_space)
+    return _TENSORMAP_MANAGER.get_tensormap_ptr(tensormaps.iterator + Int64(position - Int32(_B.A_X)) * Int64(TENSORMAP_BYTES), address_space)
+
+
+class _ShTm(enum.IntEnum):
+    """Shared-MXFP8 global TMA descriptor slots (offset ``ROUTED_TENSORMAPS`` in ``tensormaps``)."""
+
+    A_D_Y = 0
+    A_D_GATE = 1
+    A_D_UP = 2
+    B_DOWN = 3
+    B_GATE = 4
+    B_UP = 5
+    WA_D_Y = 6
+    WA_D_GATE = 7
+    WA_D_UP = 8
+    WB_HIDDEN = 9
+    WB_X = 10
+    SFA_D_Y = 11
+    SFA_D_GATE = 12
+    SFA_D_UP = 13
+    SFB_DOWN = 14
+    SFB_GATE = 15
+    SFB_UP = 16
+    SFA_D_Y_T = 17
+    SFA_D_GATE_T = 18
+    SFA_D_UP_T = 19
+    SFB_HIDDEN_T = 20
+    SFB_X_T = 21
+    D_D_HIDDEN = 22
+    D_D_X = 23
+    WD_DOWN = 24
+    WD_GATE = 25
+    WD_UP = 26
+    WD_DOWN_ADD = 27
+    WD_GATE_ADD = 28
+    WD_UP_ADD = 29
+    COUNT = 30
+
+
+SHARED_TENSORMAPS = int(_ShTm.COUNT)
+SH_AB_SLOTS = tuple(range(_ShTm.A_D_Y, _ShTm.WB_X + 1))
+SH_SF_SLOTS = tuple(range(_ShTm.SFA_D_Y, _ShTm.SFB_X_T + 1))
+SH_D_SLOTS = tuple(range(_ShTm.D_D_HIDDEN, _ShTm.WD_UP_ADD + 1))
+
+
+@cute.jit
+def _sh_tensormap_ptr(tensormaps: cute.Tensor, slot, address_space: cutlass.Constexpr = cute.AddressSpace.generic) -> cute.Pointer:
+    """Global TMA descriptor pointer for MXFP8 shared slot ``slot`` (0..SHARED_TENSORMAPS-1)."""
+    if cutlass.const_expr(isinstance(slot, int)):
+        return _TENSORMAP_MANAGER.get_tensormap_ptr(tensormaps.iterator + (ROUTED_TENSORMAPS + slot) * TENSORMAP_BYTES, address_space)
+    return _TENSORMAP_MANAGER.get_tensormap_ptr(tensormaps.iterator + Int64(Int32(ROUTED_TENSORMAPS) + slot) * Int64(TENSORMAP_BYTES), address_space)
 
 
 class _S(enum.IntEnum):
     """Positions in the kernel's ``scales`` list: 512 B e8m0 tiles moved by bulk copies, then the e4m3
     d_gate / d_up the routed SwiGLU backward stores from registers (addressed by pointer), then the plain e4m3
-    dY and replayed-x outputs (normal, transposed) the stream's per-warp quantization stores to directly."""
+    dY and replayed-x outputs (normal, transposed) the stream's per-warp quantization stores to directly, then the
+    BF16 Gate / Up context the routed Down dgrad epilogue reads per thread (``swiglu_bwd.store_acc_dswiglu``), then
+    the shared expert's BF16 Gate / Up context and d_gate / d_up its Down dgrad epilogue reads and writes per thread
+    (``_mxfp8_bwd_base._store_acc_shared_dswiglu``)."""
 
     D_Y = 0
     D_Y_T = 1
@@ -374,7 +460,16 @@ class _S(enum.IntEnum):
     D_Y_FP8_T = 13
     X_FP8 = 14
     X_FP8_T = 15
-    COUNT = 16
+    D_GATE_FP8_T = 16
+    D_UP_FP8_T = 17
+    HIDDEN_FP8_T = 18
+    GATE_BF16 = 19
+    UP_BF16 = 20
+    GATE_SHARED = 21
+    UP_SHARED = 22
+    D_GATE_SHARED = 23
+    D_UP_SHARED = 24
+    COUNT = 25
 
 
 class _BE4m3Context(enum.IntEnum):
@@ -472,19 +567,41 @@ class _SE4m3Context(enum.IntEnum):
     D_Y_FP8_T = 13
     X_FP8 = 14
     X_FP8_T = 15
-    COUNT = 16
+    D_GATE_FP8 = 16
+    D_UP_FP8 = 17
+    D_GATE_FP8_T = 18
+    D_UP_FP8_T = 19
+    HIDDEN_FP8_T = 20
+    GATE_BF16 = 21
+    UP_BF16 = 22
+    GATE_SHARED = 23
+    UP_SHARED = 24
+    D_GATE_SHARED = 25
+    D_UP_SHARED = 26
+    REPLAY_GATE_BF16 = 27
+    REPLAY_UP_BF16 = 28
+    COUNT = 29
 
 
 # The positions below ``_B.T_HIDDEN`` (operands, scales, epilogues) are the same in both context variants.
 assert all(_B[name] == _BE4m3Context[name] for name in _B.__members__ if _B[name] < _B.T_HIDDEN)
 
 
+# Expert-cursor slots (_stream_spec): the replayed Gate and Up, the Down and Gate+Up dgrad, the Wgrad-down and the
+# Wgrad-gate / -up sections, each with its own cursor in the scheduler warp's bank.
+_REPLAY_GATE_CURSOR, _REPLAY_UP_CURSOR, _DOWN_DGRAD_CURSOR, _GATE_UP_DGRAD_CURSOR, _WGRAD_DOWN_CURSOR, _WGRAD_GATE_UP_CURSOR = range(6)
+_CURSOR_BANK_WORDS = 6 * _task_stream.CURSOR_WORDS
+
+
 @cute.struct
 class _Mxfp8BwdSharedStorage:
-    clc_mbarriers: cute.struct.MemRange[cutlass.Int64, 2]
-    clc_response: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
-    clc_drain_mbarriers: cute.struct.MemRange[cutlass.Int64, 16]
-    clc_drain_responses: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 32], 16]
+    claim_mbarriers: cute.struct.MemRange[cutlass.Int64, 2]
+    claim_response: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
+    task_info_mbarriers: cute.struct.MemRange[cutlass.Int64, 2 * TASK_INFO_STAGES]
+    task_info: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, TASK_INFO_STAGES * TASK_INFO_WORDS], 16]
+    # One word per warp: the sum of the record words the warp loaded, stored before it releases the stage
+    # (_load_task_record).  Written only.
+    task_info_taken: cute.struct.MemRange[cutlass.Int32, THREADS_PER_CTA // 32]
     ab_full: cute.struct.MemRange[cutlass.Int64, gemm.AB_STAGES]
     ab_empty: cute.struct.MemRange[cutlass.Int64, gemm.AB_STAGES]
     sf_full: cute.struct.MemRange[cutlass.Int64, gemm.AB_STAGES]  # the routed scales' own ring
@@ -496,8 +613,11 @@ class _Mxfp8BwdSharedStorage:
     stream_mbarriers: cute.struct.MemRange[cutlass.Int64, STREAM_WARPS * STREAM_BUFFERS]  # one per stream buffer
     tmem_dealloc: cutlass.Int64
     tmem_address: cutlass.Int32
-    # The BF16 forward's per-CTA expert table (TaskDecode): inclusive row-block prefix per expert (or group).
-    expert_cu_end: cute.struct.MemRange[cutlass.Int32, EXPERT_TABLE_CAP]
+    # The scheduler warp's expert cursors (_task_stream cursor bank: one per section that looks experts up).
+    cursor_bank: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, _CURSOR_BANK_WORDS], 16]
+    # The expert table the scheduler warp's cursors search (_task_stream.expert_table_build), when the local experts
+    # fit it (TaskDecode.SMEM_BINARY); otherwise the cursors read the global counts.
+    expert_table: cute.struct.MemRange[cutlass.Int32, EXPERT_TABLE_CAP]
     # The task arena (1024-aligned): every task's staging lives in it.
     arena: cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, mxgemm.MXFP8_ARENA_BYTES], 1024]
 
@@ -506,6 +626,70 @@ MXFP8_BWD_SHARED_MEMORY_BYTES = _Mxfp8BwdSharedStorage.size_in_bytes()
 # The fields before the arena fit in its 1024 B alignment padding, so the struct is the arena plus one padded
 # kilobyte block; the assert is the whole budget.
 assert MXFP8_BWD_SHARED_MEMORY_BYTES <= DYNAMIC_SHARED_MEMORY_BYTES
+# The fused SwiGLU backward of the routed Down dgrad epilogue (BF16 context): its warps' staging tiles fill the D
+# stages, and its dH staging columns in TMEM lie outside the accumulator and every stage's scale slots.
+assert 4 * swiglu_bwd.DSWIGLU_STAGING_BYTES <= gemm.D_BYTES
+assert (
+    mxgemm.SFA_TMEM_COLUMN + gemm.AB_STAGES * mxgemm.SFA_TMEM_STAGE_COLUMNS <= swiglu_bwd.DSWIGLU_STAGE_TMEM_COLUMN
+    and swiglu_bwd.DSWIGLU_STAGE_TMEM_COLUMN + 64 <= mxgemm.SFB_TMEM_COLUMN
+    and mxgemm.SFB_TMEM_COLUMN + gemm.AB_STAGES * mxgemm.SFB_TMEM_STAGE_COLUMNS <= swiglu_bwd.DSWIGLU_STAGE_TMEM_COLUMN + 64 + swiglu_bwd.DSWIGLU_STAGE_TMEM_GAP
+    and swiglu_bwd.DSWIGLU_STAGE_TMEM_COLUMN + 128 + swiglu_bwd.DSWIGLU_STAGE_TMEM_GAP <= mxgemm.MXFP8_TMEM_COLUMNS
+)
+
+
+@cute.jit
+def _store_task_record(
+    s_task_info: cute.Tensor,
+    stage: Int32,
+    active: Int32,
+    needs_drain: Int32,
+    kind: Int32,
+    macro: Int32,
+    generation: Int32,
+    local: Int32,
+    sync_before: Int32,
+    valid: Int32,
+    expert: Int32,
+    row: Int32,
+    column: Int32,
+    k_start: Int32,
+    k_end: Int32,
+    first: Int32,
+    wgrad_begin: Int32,
+    wgrad_end: Int32,
+    padded_end: Int32,
+) -> None:
+    """Write one decoded-task record (TASK_INFO_FIELDS order) into stage ``stage``; one thread."""
+    base = stage * Int32(TASK_INFO_WORDS)
+    s_task_info[base + Int32(0)] = active
+    s_task_info[base + Int32(1)] = needs_drain
+    s_task_info[base + Int32(2)] = kind
+    s_task_info[base + Int32(3)] = macro
+    s_task_info[base + Int32(4)] = generation
+    s_task_info[base + Int32(5)] = local
+    s_task_info[base + Int32(6)] = sync_before
+    s_task_info[base + Int32(7)] = valid
+    s_task_info[base + Int32(8)] = expert
+    s_task_info[base + Int32(9)] = row
+    s_task_info[base + Int32(10)] = column
+    s_task_info[base + Int32(11)] = k_start
+    s_task_info[base + Int32(12)] = k_end
+    s_task_info[base + Int32(13)] = first
+    s_task_info[base + Int32(14)] = wgrad_begin
+    s_task_info[base + Int32(15)] = wgrad_end
+    s_task_info[base + Int32(16)] = padded_end
+
+
+@cute.jit
+def _load_task_record(s_task_info: cute.Tensor, stage: Int32, s_task_taken: cute.Tensor, warp: Int32):
+    """Read the record of stage ``stage`` (TASK_INFO_FIELDS order); whole warp, every word warp-uniform.  The sum of
+    the words is stored to this warp's ``s_task_taken`` word: the caller releases the stage right after this call and
+    uses the values after the release, and the store (which needs every load, and stays in front of the mbarrier
+    arrive that follows it) keeps the loads in front of the release (as the BF16 backward's _load_task_info)."""
+    base = stage * Int32(TASK_INFO_WORDS)
+    words = [s_task_info[base + index] for index in range(len(TASK_INFO_FIELDS))]
+    s_task_taken[warp] = sum(words[1:], words[0])
+    return tuple([cute.arch.make_warp_uniform(word) for word in words])
 
 
 @cute.jit
@@ -519,22 +703,36 @@ def _backward_stream_task(
     reciprocal_tiles: Int32,
     reciprocal_2tiles: Int32,
     reciprocal_3tiles: Int32,
+    reciprocal_lag: Int32,
 ) -> tuple[Int32, Int32, Int32]:
     """Task ``task`` of the backward's one communication stream -> (queue, minibatch g, 32-row tile of g).  Every
     minibatch has ``tiles`` tiles, the last one ``last_tiles``; minibatch g sits in ring slot g % mpm.  In order:
 
       the dY pulls of the ``saved`` minibatches (the first macrobatch, whose x is the forward's; 0 with
       ``recompute_forward_context``), tile by tile;
-      with later minibatches: the pushes of minibatches 0 .. saved - lag - 1; then per minibatch g >= saved one step,
-      its x and dY pulls alternating tile by tile (the replay's Gate / Up read x first), then the pushes of g - lag
-      (when g >= lag);
+      with later minibatches: the pushes of minibatches 0 .. saved - lag - 1 (none with lag = mpm); then per minibatch
+      g >= saved one step, its x and dY pulls tile by tile (the replay's Gate / Up read x first) and, when g >= lag,
+      the pushes of g - lag: for the first minibatch of a macrobatch the pushes, then the pulls; for the others each
+      tile's pair followed by the same tile's push (the triples (x pull t, dY pull t, push t)); in the last step the
+      pulls, then the pushes;
       the pushes of the minibatches not placed yet (the last lag ones; all of them with one macrobatch).
 
-    ``lag`` = max(mpm - 1, 1): a push of g needs its Gate / Up dgrad, done about one minibatch before the pulls of
-    g + mpm may reuse its slot, so it rides with the pulls of g + mpm - 1 (and the pushes of g - mpm, which the Gate /
-    Up dgrad of g waits for, come before it).  A pull of g >= mpm waits for slot g - mpm to retire, whose readers
-    need nothing later in the stream, so the smallest unfinished task is always ready.  The ``reciprocal_*`` are
-    ``_reciprocal_u32`` of tiles, 2 x tiles and 3 x tiles: no division."""
+    ``lag`` = mpm (the host's).  Pushes and pulls interleave so that every part of a step carries both: with a
+    step's pulls first, its first two thirds are remote reads from every stream warp at once, and once the compute
+    keeps up with the stream (the ring slots retire before the pulls reach them) these reads pile up -- their latency
+    rises and the pulled bytes per second fall -- while a push (local read, remote write) beside them hardly slows
+    them.  The pushes of g ride in the step of g + mpm: a push of g needs g's Gate / Up dgrad, which needs every pull
+    of g and the pushes of g - mpm (it overwrites the dX rows and router partials they read), so next to the first
+    pulls of g + 1 a push of g would wait in place for a dgrad still running (with mpm 2 the step of g + 1 is the one
+    after g).  The pushes of g - mpm are what the Gate / Up dgrad of g waits for, and interleaved they finish with the
+    pulls of g, which that dgrad waits for as well.  The first minibatch of a macrobatch is the exception: its slot
+    is that of the previous macrobatch's first minibatch, whose retirement waits for the Wgrad of every expert segment
+    overlapping it, and those run once the previous macrobatch's rows that hold them are done, up to its last
+    minibatch -- so nothing of the minibatch can be pulled ahead, and when the compute is the slower side it waits
+    for these pulls.  Pushes among them would only slow them; placed before them, the pushes (ready since their Gate /
+    Up dgrad, before that retirement) go while the pulls wait.  A pull of g >= mpm waits for slot g - mpm to retire,
+    whose readers need nothing later in the stream, so the smallest unfinished task is always ready.  The
+    ``reciprocal_*`` are ``_reciprocal_u32`` of tiles, 2 x tiles, 3 x tiles and lag: no division."""
     queue = Int32(STREAM_PUSH)
     generation = Int32(0)
     tile = Int32(0)
@@ -586,14 +784,22 @@ def _backward_stream_task(
                     step = _divide_u32(index, Int32(3) * tiles, reciprocal_3tiles)
                     position = index - step * Int32(3) * tiles
                     generation = first_push_step + step
-                    if position < Int32(2) * tiles:
-                        queue = Int32(STREAM_PULL_X)
-                        if (position & Int32(1)) != Int32(0):
-                            queue = Int32(STREAM_PULL)
-                        tile = position >> Int32(1)
-                    else:
+                    # (x pull t, dY pull t, push t) triples (0x55555555 = _reciprocal_u32(3)); a macrobatch's first
+                    # minibatch: the pushes, then the pulls
+                    tile = _divide_u32(position, Int32(3), Int32(0x55555555))
+                    third = position - tile * Int32(3)
+                    if generation == _divide_u32(generation, lag, reciprocal_lag) * lag:
+                        third = Int32(2)
+                        tile = position
+                        if position >= tiles:
+                            tile = (position - tiles) >> Int32(1)
+                            third = (position - tiles) & Int32(1)
+                    if third == Int32(2):
                         generation = generation - lag
-                        tile = position - Int32(2) * tiles
+                    else:
+                        queue = Int32(STREAM_PULL_X)
+                        if third == Int32(1):
+                            queue = Int32(STREAM_PULL)
                 else:
                     index = index - push_steps * Int32(3) * tiles
                     if index < last_pulls:
@@ -671,8 +877,8 @@ def _wgrad_segment(macro: Int32, expert_begin: Int32, expert_end: Int32, macroba
     """``(k_start, k_end, first, segment, has_next)`` of one expert's routed Wgrad in macrobatch ``macro``: the K range
     (global token rows, empty when the expert has no row in the macrobatch), whether it holds the expert's first row,
     the segment index k (macrobatches since the expert's first one), and whether a later macrobatch has a segment
-    of the expert.  ``expert_end`` is the end the K ranges use (the valid end when ``_write_expert_valid_ends``
-    has it), so ``has_next`` agrees with the next macrobatch's K range being non-empty.
+    of the expert.  ``expert_end`` is the end the K ranges use (the valid end), so ``has_next`` agrees with the next
+    macrobatch's K range being non-empty.
 
     The per-tile order of the BF16 backward (``wgrad_segment_done``): segment 0 stores the dW tile, segment k > 0
     reduce-adds after the k earlier segments published, so the sum has one order whatever order the tasks run in."""
@@ -744,6 +950,14 @@ def _is_cta_local(kind: Int32) -> Int32:
     return result
 
 
+def _swiglu_minibatch_word(wgrad_read_consumed: cute.Tensor, minibatch: Int32) -> Int32:
+    """The index of minibatch ``minibatch``'s routed SwiGLU-backward word, which its routed Wgrad waits on: the
+    words after ``wgrad_read_consumed``'s ring-slot entries, one per minibatch of the capacity, the last for minibatch
+    0 (like ``d_y_routed_ready``'s stream head, the index comes from the end, with no capacity scalar).  A counter of
+    the CuTe DSL kernel alone (the C++ backend takes neither part of it)."""
+    return Int32(wgrad_read_consumed.shape[0]) - Int32(1) - minibatch
+
+
 def _tile_blocks(size: Int32, has_tail: bool) -> Int32:
     """The 256-wide tiles of an H / I extent.  ``has_tail`` (compile time): the extent may end in a
     128-wide tail, which is one more tile."""
@@ -778,6 +992,7 @@ def _task_counts(
     minibatch_size: Int32,
     has_shared: bool = True,
     has_tail: bool = False,
+    swiglu_bwd_tasks: bool = True,
 ):
     """The task counts (runtime Int32), as a tuple a jit function unpacks at its top level -- a
     Python object referenced inside a dynamic region would be flattened.
@@ -792,6 +1007,8 @@ def _task_counts(
     ``shared_hidden_size`` is the shared expert's hidden (its Gate / Up dgrad tiles and ``weight_tiles``, the shared
     Wgrad matrices), ``routed_hidden_size`` the routed chain's (the routed Gate / Up dgrad tiles and the routed
     Wgrad matrices); the ordinary MoE passes the same value for both.
+    ``swiglu_bwd_tasks``: the e4m3 context's SwiGLU-backward tasks, routed and shared; with the BF16 context the
+    Down dgrad epilogues run them and there are none (as in the BF16 backward).
     """
     intermediate_blocks = _tile_blocks(intermediate_size, has_tail)
     shared_hidden_blocks = _tile_blocks(shared_hidden_size, has_tail)
@@ -803,17 +1020,26 @@ def _task_counts(
     minibatch_row_blocks = minibatch_size // Int32(MLP_TILE_M)
     minibatch_swiglu_tiles = minibatch_size // Int32(SWIGLU_TILE) * swiglu_columns
     shared_down = shared_row_blocks * intermediate_blocks
-    shared_swiglu = _ceil_div_i32(num_local_tokens // Int32(SWIGLU_TILE) * swiglu_columns, Int32(CLUSTER_SIZE * SWIGLU_BWD_STAGES))
+    shared_swiglu = Int32(0)
+    if swiglu_bwd_tasks:
+        shared_swiglu = _ceil_div_i32(num_local_tokens // Int32(SWIGLU_TILE) * swiglu_columns, Int32(CLUSTER_SIZE * SWIGLU_BWD_STAGES))
     shared_gate_up = shared_row_blocks * shared_hidden_blocks
     shared = shared_down + shared_swiglu + shared_gate_up + Int32(3) * weight_tiles
     if not has_shared:
+        shared_down = Int32(0)
+        shared_swiglu = Int32(0)
+        shared_gate_up = Int32(0)
         shared = Int32(0)
     routed_down = minibatch_row_blocks * intermediate_blocks
-    routed_swiglu = _ceil_div_i32(minibatch_swiglu_tiles, Int32(CLUSTER_SIZE * SWIGLU_BWD_STAGES))
+    routed_swiglu = Int32(0)
+    if swiglu_bwd_tasks:
+        routed_swiglu = _ceil_div_i32(minibatch_swiglu_tiles, Int32(CLUSTER_SIZE * SWIGLU_BWD_STAGES))
     routed_gate_up = minibatch_row_blocks * routed_hidden_blocks
     routed = routed_down + routed_swiglu + routed_gate_up
     replay_gate_up = minibatch_row_blocks * intermediate_blocks
-    replay = Int32(2) * replay_gate_up + _ceil_div_i32(minibatch_swiglu_tiles, Int32(CLUSTER_SIZE * SWIGLU_FWD_STAGES))
+    # A replayed minibatch's Gate and Up tiles only: its SwiGLU runs in the Down dgrad epilogues (both contexts), so
+    # it has no task of its own (it had no-op tasks, each still a claim, a decode and a record).
+    replay = Int32(2) * replay_gate_up
     wgrad_matrix = num_local_experts * routed_weight_tiles
     return (
         shared_down,
@@ -832,64 +1058,6 @@ def _task_counts(
     )
 
 
-@cute.jit
-def _expert_token_range(
-    tokens_per_expert: cute.Tensor, expert_cu_end: cute.Tensor, expert_stride: Int32, task_decode: cutlass.Constexpr, expert: Int32
-) -> tuple[Int32, Int32]:
-    """``(begin, end)`` padded token rows of ``expert`` (the padded Wgrad K range), from the per-CTA row-block
-    table: SMEM_BINARY reads the two neighbouring prefix entries; SMEM_GROUP reads the group's begin and
-    sums the group's experts before this one from global ``tokens_per_expert``; LINEAR_SCAN sums
-    ``tokens_per_expert`` from expert 0.  The counts are multiples of ``MLP_TILE_M``, so row blocks x
-    MLP_TILE_M are exact token rows."""
-    begin = Int32(0)
-    if cutlass.const_expr(task_decode == TaskDecode.SMEM_BINARY):
-        if expert > Int32(0):
-            begin = expert_cu_end[expert - Int32(1)] * Int32(MLP_TILE_M)
-        end = expert_cu_end[expert] * Int32(MLP_TILE_M)
-    else:
-        index = Int32(0)
-        if cutlass.const_expr(task_decode == TaskDecode.SMEM_GROUP):
-            group = expert // expert_stride
-            if group > Int32(0):
-                begin = expert_cu_end[group - Int32(1)] * Int32(MLP_TILE_M)
-            index = group * expert_stride
-        while index < expert:
-            begin = begin + Int32(tokens_per_expert[index])
-            index = index + Int32(1)
-        end = begin + Int32(tokens_per_expert[expert])
-    return begin, end
-
-
-@cute.jit
-def _write_expert_valid_ends(
-    schedule_peer_rank: cute.Tensor, expert_cu_end: cute.Tensor, num_local_experts: Int32, task_decode: cutlass.Constexpr, thread: Int32
-) -> Int32:
-    """Per-expert end of the valid (non-padding) token rows, rounded up to the MXFP8 Wgrad K tile, written
-    into the unused tail of the per-CTA expert table: entry ``num_local_experts + e``.  Returns that offset,
-    or -1 when the table cannot hold a second set of entries (SMEM_GROUP or LINEAR_SCAN, or more than
-    EXPERT_TABLE_CAP / 2 experts), in which case the Wgrad K range stays the padded range.  Entries are
-    token rows, not row blocks.
-
-    The valid end of one expert's segment is the BF16 backward's ``_padded_segment_valid_end`` (a binary
-    search of the segment's last 256-row block for the first padding row), rounded up to the 128-row
-    MXFP8 K tile.  The skipped K tiles hold only dispatch-zeroed rows of dY, x and the SwiGLU gradients,
-    so dW is the padded range's up to the sign of a zero: a -0 partial sum stays -0 where the all-zero
-    tiles would turn it into +0.  Ends with a CTA barrier."""
-    offset = Int32(-1)
-    if cutlass.const_expr(task_decode == TaskDecode.SMEM_BINARY):
-        if num_local_experts * Int32(2) <= Int32(EXPERT_TABLE_CAP):
-            offset = num_local_experts
-            if thread < num_local_experts:
-                begin = Int32(0)
-                if thread > Int32(0):
-                    begin = expert_cu_end[thread - Int32(1)] * Int32(MLP_TILE_M)
-                end = expert_cu_end[thread] * Int32(MLP_TILE_M)
-                valid_end = _padded_segment_valid_end(schedule_peer_rank, begin, end)
-                expert_cu_end[num_local_experts + thread] = (valid_end + Int32(FP8_K_TILE - 1)) // Int32(FP8_K_TILE) * Int32(FP8_K_TILE)
-    cute.arch.sync_threads()
-    return offset
-
-
 class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
     """The MXFP8 backward: shared GEMM tasks from the base class, routed tasks on e4m3."""
 
@@ -903,13 +1071,20 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
     _stream_block = _comm_stream.block_shape(STREAM_ROWS, STREAM_COLUMNS, 2)  # the quantization's 32 x 256 blocks
     _stream_pull = _PersistentMxfp8FwdMega._stream_pull
     _stream_quantize = _PersistentMxfp8FwdMega._stream_quantize
-    # The transposed pass's store addresses in the form the backward is faster with (the forward's class comment).
-    stream_lane_terms_in_32bit = False
+    # Form the pulled-block quantization store offsets in 32 bits before widening (same as the forward): with the
+    # scheduler-warp task-record schedule (3a5a97be3), keeping 16 registers of 64-bit lane offsets live across the stream
+    # loop pushed uniform-register usage in the comm path to 73/74 and doubled IMAD.X in the quantization inner loops;
+    # True recovers -2.0..-2.5% comm-only and beats the pre-record baseline across all comm-SM counts.
+    stream_lane_terms_in_32bit = True
     _quantize_hidden_tile = _PersistentMxfp8FwdMega._quantize_hidden_tile
     _store_hidden_bf16 = _PersistentMxfp8FwdMega._store_hidden_bf16
     # The routed Gate / Up context: BF16 here; e4m3 / scale pairs in _PersistentMxfp8BwdMegaE4m3Context,
     # whose kernel lists and scale list use the _BE4m3Context / _SE4m3Context positions.
     E4M3_CONTEXT = False
+    SHARED_MXFP8 = False
+    # The communication clusters claim compute tasks once their stream is done (_task_claim_device.claim_range):
+    # the backward's Wgrad outlasts the communication.
+    COMM_CLUSTERS_CLAIM = True
     POSITIONS = (_B, _S)
 
     def __init__(
@@ -994,7 +1169,8 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             operands[_Bs.RECIPROCAL_TILES],
             operands[_Bs.RECIPROCAL_2TILES],
             operands[_Bs.RECIPROCAL_3TILES],
-        )
+            operands[_Bs.RECIPROCAL_MPM],
+        )  # lag = mpm
         macro = _divide_u32(generation, operands[_Bs.MPM], operands[_Bs.RECIPROCAL_MPM])
         return queue, macro, (generation - macro * operands[_Bs.MPM]) * operands[_Bs.MINI_TILES] + tile
 
@@ -1103,8 +1279,8 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
     ) -> None:
         """``_run_stream``'s process hook, the block's bytes landed in ``buffer``.  A push block: one bulk store per
         lane to the peer's dX row ``route`` (column block 0 also sums the row's router-weight partials into the
-        peer's d_router entry), the buffer free after ``wait_group read``.  A dY pull block: the lane's row scaled
-        in place by its router weight (``bf16(x * w)``), then the forward's per-warp quantization
+        peer's d_router entry), the buffer free after ``wait_group read``.  A dY pull block: with the e4m3 context the
+        lane's row scaled in place by its router weight (``bf16(x * w)``), then the forward's per-warp quantization
         (``_stream_quantize``, direct global stores into the dY tiles).  An x pull block: the quantization alone,
         into the replayed-x tiles."""
         hidden_size = operands[_Bs.HIDDEN_SIZE]
@@ -1132,28 +1308,33 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             cute.arch.cp_async_bulk_wait_group(0, read=True)
         else:
             if queue == Int32(STREAM_PULL):
-                # The lane's row times its router weight, in place (rounded to BF16: bf16(x * w)); the 16 B
-                # chunks staggered by lane so the 512 B row stride stays conflict-free.  Eight chunks are
-                # loaded before any of them is scaled and stored: the shared-memory accessors are ordered
-                # asm, so a load-scale-store chain per chunk would serialize on the load latency.
-                # The lane's router weight, preloaded per schedule row by _run_mxfp8_comm_prefix.
-                weight = Float32(operands[_Bs.ROUTER_WEIGHTS][self._stream_schedule_row(operands, macro, row) + lane])
-                row_address = buffer.toint() + lane * Int32(STREAM_COLUMNS * 2)
-                for batch in cutlass.range_constexpr(STREAM_COLUMNS * 2 // 16 // 8):
-                    loaded = []
-                    for j in cutlass.range_constexpr(8):
-                        chunk = (Int32(batch * 8 + j) + lane) & Int32(STREAM_COLUMNS * 2 // 16 - 1)
-                        loaded.append(_load_shared_v4(row_address + chunk * Int32(16)))
-                    for j in cutlass.range_constexpr(8):
-                        chunk = (Int32(batch * 8 + j) + lane) & Int32(STREAM_COLUMNS * 2 // 16 - 1)
-                        scaled = [
-                            cvt_bf16x2((w_ << Uint32(16)).bitcast(Float32) * weight, (w_ & Uint32(0xFFFF0000)).bitcast(Float32) * weight) for w_ in loaded[j]
-                        ]
-                        _store_shared_v4_words(row_address + chunk * Int32(16), scaled)
-                # Generic stores into a buffer the warp's next issue refills by bulk copy (async proxy): the
-                # proxy fence the zero-filled rows get (_stream_pull).
-                cute.arch.fence_view_async_shared()
-                cute.arch.sync_warp()
+                # The BF16 context applies the router weight after the dgrad GEMM (the routed SwiGLU backward): its
+                # dY is quantized unscaled.  The e4m3 context keeps CUDA's placement, dY scaled here.
+                if cutlass.const_expr(self.E4M3_CONTEXT):
+                    # The lane's row times its router weight, in place (rounded to BF16: bf16(x * w)); the 16 B
+                    # chunks staggered by lane so the 512 B row stride stays conflict-free.  Eight chunks are
+                    # loaded before any of them is scaled and stored: the shared-memory accessors are ordered
+                    # asm, so a load-scale-store chain per chunk would serialize on the load latency.
+                    # The lane's router weight, preloaded per schedule row by _run_mxfp8_comm_prefix.
+                    schedule_row = self._stream_schedule_row(operands, macro, row) + lane
+                    weight = Float32(operands[_Bs.ROUTER_WEIGHTS][schedule_row])
+                    row_address = buffer.toint() + lane * Int32(STREAM_COLUMNS * 2)
+                    for batch in cutlass.range_constexpr(STREAM_COLUMNS * 2 // 16 // 8):
+                        loaded = []
+                        for j in cutlass.range_constexpr(8):
+                            chunk = (Int32(batch * 8 + j) + lane) & Int32(STREAM_COLUMNS * 2 // 16 - 1)
+                            loaded.append(_load_shared_v4(row_address + chunk * Int32(16)))
+                        for j in cutlass.range_constexpr(8):
+                            chunk = (Int32(batch * 8 + j) + lane) & Int32(STREAM_COLUMNS * 2 // 16 - 1)
+                            scaled = [
+                                cvt_bf16x2((w_ << Uint32(16)).bitcast(Float32) * weight, (w_ & Uint32(0xFFFF0000)).bitcast(Float32) * weight)
+                                for w_ in loaded[j]
+                            ]
+                            _store_shared_v4_words(row_address + chunk * Int32(16), scaled)
+                    # Generic stores into a buffer the warp's next issue refills by bulk copy (async proxy): the
+                    # proxy fence the zero-filled rows get (_stream_pull).
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.sync_warp()
                 if cutlass.const_expr(self.has_tail):
                     # One branch per block, the same for the whole warp: the last column block of a hidden with
                     # a 128-wide tail quantizes its 128 columns, every full block all STREAM_COLUMNS (as the
@@ -1281,7 +1462,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         if cutlass.const_expr(self.recompute_forward_context):
             saved = Int32(0)
             saved_rows = Int32(0)
-        lag = cutlass.max(mpm - Int32(1), Int32(1))
+        lag = mpm  # the pushes of g ride in the step of g + mpm; _stream_decode passes RECIPROCAL_MPM as lag's
         tiles = num_tokens // Int32(STREAM_ROWS)
         tasks = Int32(2) * tiles + (num_tokens - saved_rows) // Int32(STREAM_ROWS)  # dY pulls, pushes, x pulls
         column_blocks = _ceil_div_i32(hidden_size, Int32(STREAM_COLUMNS))
@@ -1389,7 +1570,15 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         ``d_y_quant`` / ``x_quant``: the plain row-major e4m3 outputs (normal, transposed) and the two scale tensors
         of dY / of the replayed x."""
         _, _, _, _, _, _, _, routed, _, _, _, _, _ = _task_counts(
-            num_local_tokens, shared_hidden_size, routed_hidden_size, intermediate_size, num_local_experts, minibatch_size, self.has_shared, self.has_tail
+            num_local_tokens,
+            shared_hidden_size,
+            routed_hidden_size,
+            intermediate_size,
+            num_local_experts,
+            minibatch_size,
+            self.has_shared,
+            self.has_tail,
+            False,
         )
         wgrad_per_expert = Int32(3) * (_tile_blocks(intermediate_size, self.has_tail) * _tile_blocks(routed_hidden_size, self.has_tail))
         thread = cute.arch.thread_idx()[0]
@@ -1399,8 +1588,9 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 cute.arch.mbarrier_init(stream_mbarriers + Int32(i), STREAM_ROWS)  # one arrival per pulled row
         cute.arch.mbarrier_init_fence()
         # Every routed row's router weight (0 for a padding row), once, into router_weights[row] (one entry per row of
-        # the schedule, outside the ring: no slot to retire), then a barrier over the comm CTAs; the dY pulls scale by
-        # it and the routed SwiGLU backward divides by it.  Four independent peer loads per thread and step.
+        # the schedule, outside the ring: no slot to retire), then a barrier over the comm CTAs; the routed SwiGLU
+        # backward reads it (and with the e4m3 context the dY pulls scale by it).  Four independent peer loads per
+        # thread and step.
         stride = num_comm_sms * Int32(THREADS_PER_CTA)
         row = comm_cta * Int32(THREADS_PER_CTA) + thread
         while row < num_tokens:
@@ -1559,20 +1749,16 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         completed_segments: cute.Tensor,
     ) -> Int32:
         """The clusters that have work for the actual token count (comm + shared + every minibatch's routed and
-        replay tasks + the Wgrad of every expert x macrobatch segment); the launch grid is sized for the schedule's
-        capacity.  ``completed_segments``: the decoder metadata's per-minibatch segment prefix (``_segment_prefix``)."""
-        _, _, _, shared, _, _, _, routed, _, replay, _, _, _ = _task_counts(
-            num_local_tokens, shared_hidden_size, routed_hidden_size, intermediate_size, num_local_experts, minibatch_size, self.has_shared, self.has_tail
+        replay tasks + the Wgrad of every expert x macrobatch segment: ``_task_stream.stream_total_tasks``); the launch
+        grid is sized for the schedule's capacity.  ``completed_segments``: the decoder metadata's per-minibatch
+        segment prefix."""
+        table = self._task_table(
+            num_tokens, num_local_tokens, shared_hidden_size, routed_hidden_size, intermediate_size, num_local_experts, macrobatch_size, minibatch_size
         )
-        routed_weight_tiles = _tile_blocks(intermediate_size, self.has_tail) * _tile_blocks(routed_hidden_size, self.has_tail)
-        minis = _ceil_div_i32(num_tokens, Int32(minibatch_size))
-        minibatches_per_macrobatch = Int32(macrobatch_size) // Int32(minibatch_size)
-        replay_minis = minis - cutlass.min(minis, minibatches_per_macrobatch)
-        if cutlass.const_expr(self.recompute_forward_context):
-            replay_minis = minis  # macrobatch 0's minibatches run the replay tasks too
-        last_first = cutlass.max(minis - Int32(1), Int32(0)) // minibatches_per_macrobatch * minibatches_per_macrobatch
-        segments = self._segment_prefix(completed_segments, minis, minis, last_first, num_local_experts)
-        return comm_clusters + shared + minis * routed + replay_minis * replay + segments * Int32(3) * routed_weight_tiles
+        spec = self._stream_spec()
+        counts = self._stream_counts(*table)
+        shape = _task_stream.stream_shape(spec, counts, num_tokens, Int32(macrobatch_size), Int32(minibatch_size), table[11], num_local_experts)
+        return comm_clusters + _task_stream.stream_total_tasks(spec, counts, shape, completed_segments)
 
     @cute.jit
     def _task_table(
@@ -1591,7 +1777,15 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         macrobatch, the saved minibatches (the first macrobatch's, whose x / Gate / Up are the forward's; none
         with ``recompute_forward_context``), the minibatches, the last macrobatch's first one and the experts."""
         shared_down, shared_swiglu, _, shared, routed_down, routed_swiglu, _, routed, replay_gate_up, replay, weight_tiles, _, _ = _task_counts(
-            num_local_tokens, shared_hidden_size, routed_hidden_size, intermediate_size, num_local_experts, minibatch_size, self.has_shared, self.has_tail
+            num_local_tokens,
+            shared_hidden_size,
+            routed_hidden_size,
+            intermediate_size,
+            num_local_experts,
+            minibatch_size,
+            self.has_shared,
+            self.has_tail,
+            False,
         )
         routed_weight_tiles = _tile_blocks(intermediate_size, self.has_tail) * _tile_blocks(routed_hidden_size, self.has_tail)
         minibatches_per_macrobatch = macrobatch_size // minibatch_size
@@ -1618,51 +1812,37 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             num_local_experts,
         )
 
-    @cute.jit
-    def _segment_prefix(self, completed_segments: cute.Tensor, generation: Int32, minibatches: Int32, last_first: Int32, experts: Int32) -> Int32:
-        """The Wgrad segments scheduled before minibatch ``generation``: the decoder metadata's prefix of segments
-        completed (``completed_segments``), except that the last macrobatch's segments (from minibatch
-        ``last_first`` on) all run after its last minibatch.  None of its ring slots is reused, and a Wgrad
-        right behind its own minibatch's dgrad waits for it; with one macrobatch this is every dgrad, then every
-        Wgrad.  One macrobatch (``last_first`` 0) reads no metadata, which the host then does not build: every one
-        of the ``experts`` is one segment, all after the last minibatch."""
-        count = Int32(0)
-        if last_first == Int32(0):
-            if generation >= minibatches and minibatches > Int32(0):
-                count = experts
-        else:
-            if generation > last_first and generation < minibatches:
-                generation = last_first
-            count = Int32(completed_segments[generation])
-        return count
-
-    @cute.jit
-    def _generation_end(
-        self,
-        generation: Int32,
-        routed: Int32,
-        replay: Int32,
-        routed_weight_tiles: Int32,
-        saved: Int32,
-        completed_segments: cute.Tensor,
-        minibatches: Int32,
-        last_first: Int32,
-        experts: Int32,
-    ) -> Int32:
-        """The routed-task prefix up to the end of minibatch ``generation`` (relative to the first routed task):
-        every earlier minibatch's routed tasks, replay tasks (from minibatch ``saved`` on) and the Wgrad of the
-        segments scheduled so far (``_segment_prefix``, 3 x weight tiles each)."""
-        after = generation + Int32(1)
-        return (
-            after * routed
-            + cutlass.max(Int32(0), after - saved) * replay
-            + self._segment_prefix(completed_segments, after, minibatches, last_first, experts) * Int32(3) * routed_weight_tiles
+    def _stream_spec(self) -> StreamSpec:
+        """The compute task stream (task_stream_spec; the BF16 backward's spec has the same structure): the shared
+        tasks (Down dgrad, SwiGLU-backward with the e4m3 context, Gate+Up dgrad, the three Wgrad grids); then per
+        minibatch its replay (Gate, Up, SwiGLU; from minibatch ``saved`` on), its routed backward (Down dgrad,
+        SwiGLU-backward with the e4m3 context, Gate+Up dgrad) and the Wgrad of the expert x macrobatch segments
+        scheduled there (Down tiles of every segment, then Gate and Up tile t next to each other); one macrobatch
+        without replay or SwiGLU tasks runs Down(g + 1) ahead of Gate+Up(g)."""
+        return StreamSpec(
+            prefix=(
+                Section(SHARED_DOWN_DGRAD, "shared_down"),
+                Section(SHARED_SWIGLU_BWD, "shared_swiglu"),
+                Section(SHARED_GATE_UP_DGRAD, "shared_gate_up"),
+                Section(SHARED_WGRAD_DOWN, "shared_weight"),
+                Section(SHARED_WGRAD_GATE, "shared_weight"),
+                Section(SHARED_WGRAD_UP, "shared_weight"),
+            ),
+            generation=(
+                Section(REPLAY_GATE, "replay_gate_up", replayed_only=True, cursor=_REPLAY_GATE_CURSOR),
+                Section(REPLAY_UP, "replay_gate_up", replayed_only=True, cursor=_REPLAY_UP_CURSOR),
+                Section(ROUTED_DOWN_DGRAD, "routed_down", cursor=_DOWN_DGRAD_CURSOR),
+                Section(ROUTED_SWIGLU_BWD, "routed_swiglu"),
+                Section(ROUTED_GATE_UP_DGRAD, "routed_gate_up", cursor=_GATE_UP_DGRAD_CURSOR),
+                Section(ROUTED_WGRAD_DOWN, "routed_weight", per_segment=True, cursor=_WGRAD_DOWN_CURSOR),
+                Section(ROUTED_WGRAD_GATE, "routed_weight_pairs", per_segment=True, paired=True, cursor=_WGRAD_GATE_UP_CURSOR),
+            ),
+            down_ahead=(ROUTED_DOWN_DGRAD, ROUTED_GATE_UP_DGRAD),
         )
 
     @cute.jit
-    def _decode_cursor(
+    def _stream_counts(
         self,
-        completed_segments: cute.Tensor,
         shared_down: Int32,
         shared_swiglu: Int32,
         shared: Int32,
@@ -1679,125 +1859,23 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         last_first: Int32,
         experts: Int32,
     ):
-        """The decode cursor at minibatch 0: ``(minibatch, macrobatch, end of the minibatch's tasks, its first
-        segment, the next minibatch's first segment)``."""
-        return (
-            Int32(0),
-            Int32(0),
-            self._generation_end(Int32(0), routed, replay, routed_weight_tiles, saved, completed_segments, minibatches, last_first, experts),
-            self._segment_prefix(completed_segments, Int32(0), minibatches, last_first, experts),
-            self._segment_prefix(completed_segments, Int32(1), minibatches, last_first, experts),
+        """``_task_table``'s constants as the stream's section counts (``_stream_spec().count_names`` order)."""
+        shared_weight = weight_tiles
+        if cutlass.const_expr(not self.has_shared):
+            shared_weight = Int32(0)
+        count = dict(
+            shared_down=shared_down,
+            shared_swiglu=shared_swiglu,
+            shared_gate_up=shared - shared_down - shared_swiglu - Int32(3) * shared_weight,
+            shared_weight=shared_weight,
+            replay_gate_up=replay_gate_up,
+            routed_down=routed_down,
+            routed_swiglu=routed_swiglu,
+            routed_gate_up=routed - routed_down - routed_swiglu,
+            routed_weight=routed_weight_tiles,
+            routed_weight_pairs=Int32(2) * routed_weight_tiles,
         )
-
-    @cute.jit
-    def _decode_mxfp8_task(
-        self,
-        task: Int32,
-        cursor_generation: Int32,
-        cursor_macro: Int32,
-        cursor_end: Int32,
-        cursor_first: Int32,
-        cursor_next: Int32,
-        completed_segments: cute.Tensor,
-        shared_down: Int32,
-        shared_swiglu: Int32,
-        shared: Int32,
-        routed_down: Int32,
-        routed_swiglu: Int32,
-        routed: Int32,
-        replay_gate_up: Int32,
-        replay: Int32,
-        weight_tiles: Int32,
-        routed_weight_tiles: Int32,
-        minibatches_per_macrobatch: Int32,
-        saved: Int32,
-        minibatches: Int32,
-        last_first: Int32,
-        experts: Int32,
-    ):
-        """``(kind, macro, generation, local, segment_base)`` of compute task ``task`` and the moved cursor
-        (``_decode_cursor``).
-
-        Task order: the shared tasks; then minibatch by minibatch (``generation``, in macrobatch ``macro``) its
-        replay (Gate, Up, SwiGLU; from minibatch ``saved`` on), its routed backward (Down dgrad, SwiGLU-backward,
-        Gate+Up dgrad) and the Wgrad of the expert x macrobatch segments scheduled there (``_segment_prefix``:
-        where they complete, the last macrobatch's at its end): Down tiles of every segment, then Gate, then Up;
-        ``local`` = segment lane x weight tiles + tile, ``segment_base`` the minibatch's first segment.  The cursor
-        only moves forward, as a warp's tasks do, one metadata load per minibatch passed: no division."""
-        kind = Int32(SHARED_DOWN_DGRAD)
-        macro = Int32(0)
-        generation = Int32(0)
-        local = task
-        segment_base = Int32(0)
-        if task < shared_down:
-            kind = Int32(SHARED_DOWN_DGRAD)
-        elif task < shared_down + shared_swiglu:
-            kind = Int32(SHARED_SWIGLU_BWD)
-            local = task - shared_down
-        elif task < shared - Int32(3) * weight_tiles:
-            kind = Int32(SHARED_GATE_UP_DGRAD)
-            local = task - shared_down - shared_swiglu
-        elif task < shared:
-            local = task - (shared - Int32(3) * weight_tiles)
-            matrix = Int32(0)
-            if local >= weight_tiles:
-                matrix = Int32(1)
-                local = local - weight_tiles
-                if local >= weight_tiles:
-                    matrix = Int32(2)
-                    local = local - weight_tiles
-            kind = Int32(SHARED_WGRAD_DOWN) + matrix
-        else:
-            index = task - shared
-            while index >= cursor_end:
-                cursor_generation = cursor_generation + Int32(1)
-                if cursor_generation == (cursor_macro + Int32(1)) * minibatches_per_macrobatch:
-                    cursor_macro = cursor_macro + Int32(1)
-                cursor_first = cursor_next
-                cursor_next = self._segment_prefix(completed_segments, cursor_generation + Int32(1), minibatches, last_first, experts)
-                cursor_end = self._generation_end(
-                    cursor_generation, routed, replay, routed_weight_tiles, saved, completed_segments, minibatches, last_first, experts
-                )
-            generation = cursor_generation
-            macro = cursor_macro
-            segments_here = cursor_next - cursor_first
-            replay_here = replay
-            if generation < saved:
-                replay_here = Int32(0)
-            offset = index - (cursor_end - Int32(3) * routed_weight_tiles * segments_here - routed - replay_here)
-            if offset < replay_here:
-                local = offset
-                if local < replay_gate_up:
-                    kind = Int32(REPLAY_GATE)
-                elif local < Int32(2) * replay_gate_up:
-                    kind = Int32(REPLAY_UP)
-                    local = local - replay_gate_up
-                else:
-                    kind = Int32(REPLAY_SWIGLU)
-                    local = local - Int32(2) * replay_gate_up
-            else:
-                local = offset - replay_here
-                if local < routed:
-                    if local < routed_down:
-                        kind = Int32(ROUTED_DOWN_DGRAD)
-                    elif local < routed_down + routed_swiglu:
-                        kind = Int32(ROUTED_SWIGLU_BWD)
-                        local = local - routed_down
-                    else:
-                        kind = Int32(ROUTED_GATE_UP_DGRAD)
-                        local = local - routed_down - routed_swiglu
-                else:
-                    local = local - routed
-                    matrix_tasks = segments_here * routed_weight_tiles
-                    kind = Int32(ROUTED_WGRAD_DOWN)
-                    if local >= matrix_tasks:
-                        kind = kind + Int32(1)
-                        local = local - matrix_tasks
-                        if local >= matrix_tasks:
-                            kind = kind + Int32(1)
-                            local = local - matrix_tasks
-                    segment_base = cursor_first
-        return (kind, macro, generation, local, segment_base, cursor_generation, cursor_macro, cursor_end, cursor_first, cursor_next)
+        return tuple(count[name] for name in self._stream_spec().count_names)
 
     @cute.jit
     def _routed_gemm_geometry(
@@ -1808,30 +1886,31 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         local: Int32,
         num_tokens: Int32,
         tokens_per_expert: cute.Tensor,
-        expert_cu_end: cute.Tensor,
-        expert_stride: Int32,
-        expert_groups: Int32,
+        valid_tokens_per_expert: cute.Tensor,
+        cursor_bank: cute.Tensor,
+        expert_table,
         hidden_size: Int32,
         intermediate_size: Int32,
         macrobatch_size: Int32,
         minibatch_size: Int32,
-        valid_end_offset: Int32,
         segment_base: Int32,
         segment_experts: cute.Tensor,
+        reads_metadata: Int32,
     ):
         """``(valid, expert, row, column, k_start, k_end, first, expert_begin, expert_end, padded_end)`` of a routed
         GEMM task (the last three: a Wgrad's expert K bounds, for its segment order in the epilogue,
         ``_wgrad_segment``, and the padded end of its rows, for its ring-slot retirement).
 
-        The expert comes from the BF16 forward's compile-time decode (``TaskDecode``) over the
-        per-CTA row-block table.  Replay / dgrad tasks: the minibatch's row blocks
-        that fall in each expert, in order, each a swizzled (row, column) grid; ``row`` is
-        macrobatch-local.  Wgrad: ``local`` = segment lane x (row_blocks x col_blocks), the segment
-        ``segment_base`` + lane of the decoder metadata (``segment_experts`` names its expert; with one
-        macrobatch the lane is the expert); K is the expert's
-        token rows inside this macrobatch -- the padded range, cut at the expert's valid end
-        (``_write_expert_valid_ends``, whole K tiles of zero padding rows; a non-empty expert keeps at
-        least one tile) when ``valid_end_offset`` >= 0; the first macrobatch an expert appears in
+        Whole warp (the scheduler warp).  Every lookup moves the expert cursor of the task's section in
+        ``cursor_bank`` (_task_stream).  Replay / dgrad tasks: the minibatch's row blocks
+        that fall in each expert, in order, each a swizzled (row, column) grid (_task_stream.routed_tile); ``row``
+        is macrobatch-local.  Wgrad: ``local`` = segment lane x (row_blocks x col_blocks), the segment
+        ``segment_base`` + lane of the decoder metadata (``segment_experts`` names its expert when the stream reads
+        the metadata, ``reads_metadata`` = ``_task_stream.stream_reads_metadata``; otherwise the lane is the expert);
+        K is the expert's
+        token rows inside this macrobatch (the expert's rows from _task_stream.expert_cursor_find) -- the padded
+        range, cut at the expert's valid end (its valid token count, rounded up to the K tile: whole K tiles of
+        zero padding rows; a non-empty expert keeps at least one tile); the first macrobatch an expert appears in
         stores, later ones accumulate in macrobatch order.
         """
         intermediate_blocks = _tile_blocks(intermediate_size, self.has_tail)
@@ -1854,20 +1933,29 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 row_blocks = hidden_blocks
                 col_blocks = intermediate_blocks
             lane = local // (row_blocks * col_blocks)
-            # One macrobatch: every expert is one segment, so the lane is the expert (expert order, no dependent
-            # metadata load on the task's start); otherwise the decoder metadata names the segment's expert.
+            # The decoder metadata names the segment's expert when the stream reads it; otherwise (one macrobatch
+            # without replay) every expert is one segment and the lane is the expert.
             expert = lane
-            if num_tokens > Int32(macrobatch_size):
+            if reads_metadata != Int32(0):
                 expert = Int32(segment_experts[segment_base + lane])
-            expert_begin, expert_end = _expert_token_range(tokens_per_expert, expert_cu_end, expert_stride, self.task_decode, expert)
+            slot = _task_stream.stream_cursor_slot(self._stream_spec(), kind)
+            cursor_expert, cursor_begin, cursor_rows, cursor_valid = _task_stream.cursor_pick(cursor_bank, slot)
+            cursor_expert, cursor_begin, cursor_rows, cursor_valid = _task_stream.expert_cursor_find(
+                cursor_expert, cursor_begin, cursor_rows, cursor_valid, expert, tokens_per_expert, valid_tokens_per_expert, MLP_TILE_M, expert_table
+            )
+            if cursor_rows > Int32(0):
+                # An empty expert's segment (no routed row: its zero dW) leaves the cursor where it was, so the
+                # section's segment experts it sees only grow (_task_stream.expert_cursor_find).
+                _task_stream.cursor_store(cursor_bank, slot, cursor_expert, cursor_begin, cursor_rows, cursor_valid)
+            expert_begin = cursor_begin * Int32(MLP_TILE_M)
+            expert_end = expert_begin + cursor_rows * Int32(MLP_TILE_M)
             padded_end = expert_end
-            if valid_end_offset >= Int32(0):
-                # The valid-end entries are token rows (the first entries are 256-row blocks): the K range
-                # ends at the expert's last valid row rounded up to the K tile.  The padding rows skipped
-                # are dispatch-zeroed, so the sum differs from the padded range's only on signed zero (a
-                # -0 partial sum stays -0 where the +0 tiles would turn it into +0).  The min keeps one K
-                # tile for a non-empty expert; the round-up already guarantees it (defensive).
-                expert_end = cutlass.max(expert_cu_end[valid_end_offset + expert], cutlass.min(expert_begin + Int32(FP8_K_TILE), expert_end))
+            # The K range ends at the expert's last valid row rounded up to the K tile.  The padding rows skipped
+            # are dispatch-zeroed, so the sum differs from the padded range's only on signed zero (a -0 partial
+            # sum stays -0 where the +0 tiles would turn it into +0).  The min keeps one K tile for a non-empty
+            # expert; the round-up already guarantees it (defensive).
+            valid_end = (expert_begin + cursor_valid + Int32(FP8_K_TILE - 1)) // Int32(FP8_K_TILE) * Int32(FP8_K_TILE)
+            expert_end = cutlass.max(valid_end, cutlass.min(expert_begin + Int32(FP8_K_TILE), expert_end))
             k_start = cutlass.max(expert_begin, macro * Int32(macrobatch_size))
             k_end = cutlass.min(expert_end, cutlass.min((macro + Int32(1)) * Int32(macrobatch_size), num_tokens))
             first = Int32(k_start == expert_begin)
@@ -1875,7 +1963,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             wgrad_end = expert_end
             if k_start < k_end:
                 valid = Int32(1)
-                tile_row, tile_column = _swizzled_tile_i32(row_blocks, col_blocks, local - lane * (row_blocks * col_blocks))
+                tile_row, tile_column = swizzled_tile(row_blocks, col_blocks, local - lane * (row_blocks * col_blocks))
                 row = tile_row
                 column = tile_column
         else:
@@ -1883,9 +1971,23 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             if kind == Int32(ROUTED_GATE_UP_DGRAD):
                 col_blocks = hidden_blocks
             mini_rows = Int32(minibatch_size // MLP_TILE_M)
-            owned, owner, row_block, tile_column, _ = _routed_expert_tile_i32(
-                tokens_per_expert, expert_cu_end, expert_stride, expert_groups, self.task_decode, generation * mini_rows, mini_rows, col_blocks, local
+            slot = _task_stream.stream_cursor_slot(self._stream_spec(), kind)
+            cursor_expert, cursor_begin, cursor_rows, cursor_valid = _task_stream.cursor_pick(cursor_bank, slot)
+            owned, owner, row_block, tile_column, _, _, cursor_expert, cursor_begin, cursor_rows, cursor_valid = _task_stream.routed_tile(
+                cursor_expert,
+                cursor_begin,
+                cursor_rows,
+                cursor_valid,
+                generation * mini_rows,
+                mini_rows,
+                col_blocks,
+                local,
+                tokens_per_expert,
+                None,
+                MLP_TILE_M,
+                expert_table,
             )
+            _task_stream.cursor_store(cursor_bank, slot, cursor_expert, cursor_begin, cursor_rows, cursor_valid)
             if owned != Int32(0):
                 valid = Int32(1)
                 expert = owner
@@ -1894,56 +1996,63 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         return valid, expert, row, column, k_start, k_end, first, wgrad_begin, wgrad_end, padded_end
 
     @cute.jit
-    def _wait_routed_wgrad_operands(
+    def _wait_routed_wgrad_inputs(
         self,
         kind: Int32,
         macro: Int32,
-        wait_row_block: Int32,
-        wait_minibatch: Int32,
-        row: Int32,
+        k_start: Int32,
+        k_end: Int32,
         num_tokens: Int32,
         d_y_routed_ready: cute.Tensor,
         d_gate_up_ready: cute.Tensor,
         replayed_x_routed_ready: cute.Tensor,
         replayed_hidden_ready: cute.Tensor,
+        wgrad_read_consumed: cute.Tensor,
         num_local_tokens: Int32,
         hidden_size: Int32,
         intermediate_size: Int32,
         minibatch_size: Int32,
-    ):
-        """The operand waits of a routed Wgrad K tile (``wait_row_block`` / ``wait_minibatch``: the
-        tile is the first to touch a 256-row block / a minibatch).
-
-        ``row`` is the global token row the K tile starts at.  Wgrad-down: dY's minibatch, and
-        in a replayed macrobatch the replayed Hidden's row block; Wgrad-gate / -up: the row
-        block's SwiGLU-backward, and in a replayed macrobatch the replayed x's minibatch.
-        With ``recompute_forward_context`` macrobatch 0 is a replayed macrobatch.
-        """
+    ) -> None:
+        """Whole warp (the scheduler warp, before it publishes a routed Wgrad record): wait for every operand of the task's K
+        range ``k_start`` .. ``k_end`` (global token rows) -- with the BF16 context, as the BF16 backward: every row
+        block's Down dgrad epilogues (the fused SwiGLU backward: d_gate, d_up and w * Hidden, ``d_gate_up_ready``),
+        and dY's minibatches (Wgrad-down) or, in a replayed macrobatch, the replayed x's (Wgrad-gate / -up); with the
+        e4m3 context, Wgrad-down: dY's minibatches and the replayed Hidden's row blocks in a replayed macrobatch,
+        Wgrad-gate / -up: the minibatches' SwiGLU-backward words and, in a replayed macrobatch, the replayed x.  With
+        ``recompute_forward_context`` macrobatch 0 is a replayed macrobatch.  Lane l polls row blocks / minibatches
+        first + l, first + l + 32, ... (relaxed); every lane then fences (acquire) and the warp barrier orders the
+        fences before the record's release (the BF16 backward's _wait_routed_wgrad_inputs).  Done one task ahead of
+        the producer warps instead of an elected poll + acquire fence on both of them before every K tile that entered
+        a row block or a minibatch (run242: about half of their time in a routed Wgrad task)."""
         swiglu_columns = intermediate_size // Int32(SWIGLU_TILE)
-        if wait_row_block != Int32(0):
+        lane = cute.arch.lane_idx()
+        row_block = k_start // Int32(MLP_TILE_M) + lane
+        wait_d_gate_up = Int32(1)
+        if cutlass.const_expr(self.E4M3_CONTEXT):
             if kind == Int32(ROUTED_WGRAD_DOWN):
-                if cutlass.const_expr(self.recompute_forward_context):
-                    _counter_wait_gpu(replayed_hidden_ready, row // Int32(MLP_TILE_M), swiglu_columns * Int32(2))
-                else:
-                    if macro > Int32(0):
-                        _counter_wait_gpu(replayed_hidden_ready, row // Int32(MLP_TILE_M), swiglu_columns * Int32(2))
-            else:
-                _counter_wait_gpu(d_gate_up_ready, Int32(num_local_tokens // MLP_TILE_M) + row // Int32(MLP_TILE_M), swiglu_columns * Int32(2))
-        if wait_minibatch != Int32(0):
+                # Under E4M3 context, macrobatch 0's hidden_t already came from forward unless recomputing context;
+                # replayed macrobatches write hidden_t inside the fused ROUTED_DOWN_DGRAD epilogue before arriving on
+                # d_gate_up_ready.
+                if cutlass.const_expr(not self.recompute_forward_context):
+                    wait_d_gate_up = Int32(macro > Int32(0))
+        if wait_d_gate_up != Int32(0):
+            while row_block <= (k_end - Int32(1)) // Int32(MLP_TILE_M):
+                _counter_poll_gpu(d_gate_up_ready, Int32(num_local_tokens // MLP_TILE_M) + row_block, swiglu_columns * Int32(2))
+                row_block = row_block + Int32(cute.arch.WARP_SIZE)
+        mini = k_start // Int32(minibatch_size) + lane
+        while mini <= (k_end - Int32(1)) // Int32(minibatch_size):
             # dY and the replayed x arrive once per STREAM_ROWS x STREAM_COLUMNS block of the stream.
-            mini = row // Int32(minibatch_size)
             rows = cutlass.min(Int32(minibatch_size), num_tokens - mini * Int32(minibatch_size))
             required = _ceil_div_i32(rows, Int32(STREAM_ROWS)) * _ceil_div_i32(hidden_size, Int32(STREAM_COLUMNS))
-            if cutlass.const_expr(self.recompute_forward_context):
-                if kind == Int32(ROUTED_WGRAD_DOWN):
-                    _counter_wait_gpu(d_y_routed_ready, mini, required)
-                else:
-                    _counter_wait_gpu(replayed_x_routed_ready, mini, required)
-            else:
-                if kind == Int32(ROUTED_WGRAD_DOWN):
-                    _counter_wait_gpu(d_y_routed_ready, mini, required)
-                elif macro > Int32(0):
-                    _counter_wait_gpu(replayed_x_routed_ready, mini, required)
+            if kind == Int32(ROUTED_WGRAD_DOWN):
+                _counter_poll_gpu(d_y_routed_ready, mini, required)
+            elif cutlass.const_expr(self.recompute_forward_context):
+                _counter_poll_gpu(replayed_x_routed_ready, mini, required)
+            elif macro > Int32(0):
+                _counter_poll_gpu(replayed_x_routed_ready, mini, required)
+            mini = mini + Int32(cute.arch.WARP_SIZE)
+        _fence_acquire_gpu()
+        cute.arch.sync_warp()
 
     @cute.jit
     def _wait_task_operands(
@@ -1998,63 +2107,34 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         macro: Int32,
         generation: Int32,
         row: Int32,
-        k: Int32,
-        k_start: Int32,
         num_tokens: Int32,
         d_y_routed_ready,
         d_gate_up_ready,
         replayed_x_routed_ready,
-        replayed_hidden_ready,
         num_local_tokens: Int32,
         hidden_size: Int32,
         intermediate_size: Int32,
         macrobatch_size: Int32,
         minibatch_size: Int32,
-        is_wgrad: cutlass.Constexpr[bool],
     ):
-        """The waits before K tile ``k`` of a routed task, on one lane (both producer warps).
-
-        Dgrad / replay: every operand before the first tile.  Wgrad: as a
-        tile first touches a 256-row block or a minibatch of the token-major operands.
-        """
-        if cutlass.const_expr(is_wgrad):
-            operand_row = k_start + k * Int32(FP8_K_TILE)
-            wait_row_block = Int32(k == Int32(0) or operand_row % Int32(MLP_TILE_M) == Int32(0))
-            wait_minibatch = Int32(k == Int32(0) or operand_row % Int32(minibatch_size) == Int32(0))
-            if wait_row_block + wait_minibatch != Int32(0):
-                self._wait_routed_wgrad_operands(
-                    kind,
-                    macro,
-                    wait_row_block,
-                    wait_minibatch,
-                    operand_row,
-                    num_tokens,
-                    d_y_routed_ready,
-                    d_gate_up_ready,
-                    replayed_x_routed_ready,
-                    replayed_hidden_ready,
-                    num_local_tokens,
-                    hidden_size,
-                    intermediate_size,
-                    minibatch_size,
-                )
-        else:
-            if k == Int32(0):
-                self._wait_task_operands(
-                    kind,
-                    macro,
-                    generation,
-                    row,
-                    num_tokens,
-                    d_y_routed_ready,
-                    d_gate_up_ready,
-                    replayed_x_routed_ready,
-                    num_local_tokens=num_local_tokens,
-                    hidden_size=hidden_size,
-                    intermediate_size=intermediate_size,
-                    macrobatch_size=macrobatch_size,
-                    minibatch_size=minibatch_size,
-                )
+        """The waits before the first K tile of a routed dgrad / replay task, on one lane (both producer warps):
+        every operand.  A routed Wgrad's waits ran in the scheduler warp before it published the task
+        (``_wait_routed_wgrad_inputs``)."""
+        self._wait_task_operands(
+            kind,
+            macro,
+            generation,
+            row,
+            num_tokens,
+            d_y_routed_ready,
+            d_gate_up_ready,
+            replayed_x_routed_ready,
+            num_local_tokens=num_local_tokens,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            macrobatch_size=macrobatch_size,
+            minibatch_size=minibatch_size,
+        )
 
     @cute.jit
     def _wait_wgrad_segment(self, warp: Int32, wgrad_segment_done: cute.Tensor, wgrad_counter: Int32, wgrad_segment: Int32) -> None:
@@ -2143,8 +2223,8 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         is_wgrad: cutlass.Constexpr[bool],
         second: cutlass.Constexpr[bool],
         tensormaps: cute.Tensor,
-        a_position: cutlass.Constexpr[int],
-        b_position: cutlass.Constexpr[int],
+        a_position,
+        b_position,
         a2_position: cutlass.Constexpr[int],
         b2_position: cutlass.Constexpr[int],
         d_add_atom: Optional[cute.CopyAtom] = None,
@@ -2155,6 +2235,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         b2_desc_ptr=None,
         sfb2_desc_ptr=None,
         d_desc_ptr=None,
+        d_store_desc_ptr=None,
         d_row_tile_offset=None,
         wgrad_segment_done: Optional[cute.Tensor] = None,
         wgrad_read_consumed: Optional[cute.Tensor] = None,
@@ -2163,6 +2244,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         wgrad_end: Int32 = Int32(0),
         wgrad_padded_end: Int32 = Int32(0),
         wgrad_experts: Int32 = Int32(0),
+        dswiglu: Optional[list] = None,
     ):
         """One routed MXFP8 GEMM task.
 
@@ -2179,6 +2261,10 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         from the second collective, while A, the scales and the ring bytes are the shared ones.
         ``*_desc_ptr``: a split operand's own descriptor, None for the global tensormap slot.
         ``d_row_tile_offset`` (Int32 CTA tiles, None without one): the Up half of a combined FC1 main_grad.
+        ``dswiglu`` (routed Down dgrad with the BF16 context): the fused SwiGLU backward's operands
+        (``_mxfp8_bwd_swiglu.store_acc_dswiglu``'s outputs, router weights, schedule peers, router partials, the
+        activation's limit and SiTU betas, the ring wait); dH is then never stored and the task arrives on
+        ``d_gate_up_ready`` for its row block, which the Gate / Up dgrad and the routed Wgrads wait for.
         Wgrad: the epilogue orders the contributions to this dW tile on its ``wgrad_segment_done`` word
         (``_wgrad_counter_index``; ``wgrad_experts`` local experts): the segment of expert ``wgrad_expert`` (K bounds
         ``wgrad_begin`` .. ``wgrad_end``, ``_wgrad_segment``) stores or reduce-adds only after the earlier segments
@@ -2225,28 +2311,26 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 b2_desc = _tensormap_ptr(tensormaps, b2_position)
                 if cutlass.const_expr(b2_desc_ptr is not None):
                     b2_desc = b2_desc_ptr
+            if cutlass.const_expr(not is_wgrad):
+                if k_tiles > Int32(0):
+                    with cute.arch.elect_one():
+                        self._routed_operand_waits(
+                            kind,
+                            macro,
+                            generation,
+                            row,
+                            num_tokens,
+                            d_y_routed_ready,
+                            d_gate_up_ready,
+                            replayed_x_routed_ready,
+                            num_local_tokens,
+                            hidden_size,
+                            intermediate_size,
+                            macrobatch_size,
+                            minibatch_size,
+                        )
+                    cute.arch.sync_warp()
             for k in cutlass.range(k_tiles, unroll=1):
-                with cute.arch.elect_one():
-                    self._routed_operand_waits(
-                        kind,
-                        macro,
-                        generation,
-                        row,
-                        k,
-                        k_start,
-                        num_tokens,
-                        d_y_routed_ready,
-                        d_gate_up_ready,
-                        replayed_x_routed_ready,
-                        replayed_hidden_ready,
-                        num_local_tokens,
-                        hidden_size,
-                        intermediate_size,
-                        macrobatch_size,
-                        minibatch_size,
-                        is_wgrad,
-                    )
-                cute.arch.sync_warp()
                 ab_pipeline.producer_acquire(ab_producer_state)
                 tma_bar_ptr = ab_pipeline.producer_get_barrier(ab_producer_state)
                 stage = ab_producer_state.index
@@ -2312,28 +2396,26 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 sfb2_desc = _tensormap_ptr(tensormaps, b2_position + SFB_OF)
                 if cutlass.const_expr(sfb2_desc_ptr is not None):
                     sfb2_desc = sfb2_desc_ptr
+            if cutlass.const_expr(not is_wgrad):
+                if k_tiles > Int32(0):
+                    with cute.arch.elect_one():
+                        self._routed_operand_waits(
+                            kind,
+                            macro,
+                            generation,
+                            row,
+                            num_tokens,
+                            d_y_routed_ready,
+                            d_gate_up_ready,
+                            replayed_x_routed_ready,
+                            num_local_tokens,
+                            hidden_size,
+                            intermediate_size,
+                            macrobatch_size,
+                            minibatch_size,
+                        )
+                    cute.arch.sync_warp()
             for k in cutlass.range(k_tiles, unroll=1):
-                with cute.arch.elect_one():
-                    self._routed_operand_waits(
-                        kind,
-                        macro,
-                        generation,
-                        row,
-                        k,
-                        k_start,
-                        num_tokens,
-                        d_y_routed_ready,
-                        d_gate_up_ready,
-                        replayed_x_routed_ready,
-                        replayed_hidden_ready,
-                        num_local_tokens,
-                        hidden_size,
-                        intermediate_size,
-                        macrobatch_size,
-                        minibatch_size,
-                        is_wgrad,
-                    )
-                cute.arch.sync_warp()
                 sf_pipeline.producer_acquire(sf_producer_state)
                 tma_bar_ptr = sf_pipeline.producer_get_barrier(sf_producer_state)
                 stage = sf_producer_state.index
@@ -2385,66 +2467,112 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             fake = epi_tiled_mma.make_fragment_C(cute.append(epi_tiled_mma.partition_shape_C(collective.mma_tiler[:2]), 1))
             acc_tensor = cute.make_tensor(acc_ptr, fake.layout)
             t2r, acc_partition, r_acc = gemm._Bf16Gemm.epilog_tmem_copy_and_partition(collective, thread, acc_tensor, epi_tile, True)
-            r_d = cute.make_rmem_tensor(r_acc.shape, Float32)
-            # The destination's dtype comes from the collective: BFloat16, or Float32 for that main_grad.
-            d_dtype = collective.d_dtype_expected
-            r2s, r_d_partition, s_d_partition = gemm._Bf16Gemm.epilog_smem_store_and_partition(collective, t2r, collective.d_layout, d_dtype, r_d, sD, thread)
             acc_partition = cute.group_modes(acc_partition[None, None, None, None, None, 0], 3, 5)
-            copy_D, _, _ = gemm._Bf16Gemm.epilog_gmem_copy_and_partition(
-                collective, d_atom, d_tensor, collective.cta_tile_shape_mnk[:2], epi_tile, sD, _d_tile_coord(row, cta_rank, column, d_row_tile_offset)
-            )
-            if cutlass.const_expr(quant is not None):
-                # Replay Gate / Up: BF16 ring for the replayed SwiGLU plus the e4m3 context
-                # (gate / up fp8 + scales) dgrad Gate+Up reads; D stage 2 stages the e4m3 tile.
-                fp8_atom, fp8_tensor, scales = quant
-                acc_consumer_state = mxgemm.store_acc_mxfp8(
-                    collective,
+            if cutlass.const_expr(dswiglu is not None):
+                dswiglu_outputs, router_weights, schedule_peer_rank, d_router_partials, swiglu_limit, situ_beta1, situ_beta2, ring_wait = dswiglu
+                local_row0 = (row * Int32(2) + cta_rank) * Int32(gemm.CTA_M)
+                # A replayed macrobatch's Gate / Up context is its replay's (recompute_forward_context: macrobatch 0's
+                # too): this 256 x 256 block's replayed Gate and Up epilogues, both CTAs each.
+                context_is_replay = Int32(1)
+                if cutlass.const_expr(not self.recompute_forward_context):
+                    context_is_replay = Int32(macro > Int32(0))
+                acc_consumer_state = swiglu_bwd.store_acc_dswiglu(
                     t2r,
-                    r2s,
                     acc_partition,
                     r_acc,
-                    r_d_partition,
-                    s_d_partition,
-                    copy_D,
-                    fp8_atom,
-                    fp8_tensor,
-                    scales.iterator,
-                    intermediate_size // Int32(SWIGLU_TILE),
-                    arena + mxgemm.MXFP8_D_OFFSET + 2 * gemm.CTA_M * gemm.EPILOGUE_N * 2,
-                    row * Int32(2) + cta_rank,
-                    column,
                     acc_pipeline,
                     acc_consumer_state,
+                    Int32(acc_ptr.toint()),
                     thread,
-                    has_tail=self.has_tail,
+                    collective.epilogue_barrier,
+                    arena + mxgemm.MXFP8_D_OFFSET,
+                    local_row0,
+                    macro * Int32(macrobatch_size) + local_row0,
+                    column,
+                    intermediate_size,
+                    macrobatch_size,
+                    dswiglu_outputs,
+                    router_weights,
+                    schedule_peer_rank,
+                    d_router_partials,
+                    [replayed_gate_up_ready, (macro * Int32(macrobatch_size // MLP_TILE_M) + row) * intermediate_blocks + column, context_is_replay]
+                    + ring_wait,
+                    swiglu_limit,
+                    self.is_clamped,
+                    self.is_situ,
+                    situ_beta1,
+                    situ_beta2,
+                    e4m3_context=self.E4M3_CONTEXT,
                 )
             else:
-                acc_pipeline.consumer_wait(acc_consumer_state)
-                if cutlass.const_expr(d_dtype is Float32):
-                    # Straight from the accumulator into main_grad, one subtile live at a time.
-                    assert d_add_atom is not None, "a float32 D is a main_grad, always accumulated"
-                    copy_D_add = _wgrad_add_copy(
-                        collective, d_add_atom, d_add_tensor, epi_tile, sD, _d_tile_coord(row, cta_rank, column, d_row_tile_offset), d_desc_ptr
+                r_d = cute.make_rmem_tensor(r_acc.shape, Float32)
+                # The destination's dtype comes from the collective: BFloat16, or Float32 for that main_grad.
+                d_dtype = collective.d_dtype_expected
+                r2s, r_d_partition, s_d_partition = gemm._Bf16Gemm.epilog_smem_store_and_partition(
+                    collective, t2r, collective.d_layout, d_dtype, r_d, sD, thread
+                )
+                if cutlass.const_expr(d_store_desc_ptr is not None):
+                    copy_D = _wgrad_add_copy(
+                        collective, d_atom, d_tensor, epi_tile, sD, _d_tile_coord(row, cta_rank, column, d_row_tile_offset), d_store_desc_ptr
                     )
-                    gemm.store_acc_fp32(
-                        collective, t2r, r2s, acc_partition, r_acc, r_d_partition, s_d_partition, copy_D_add, thread, acc_pipeline, acc_consumer_state
-                    )
-                    acc_consumer_state.advance()
                 else:
-                    registers = cute.make_rmem_tensor(cute.append(r_d_partition.shape, 8), d_dtype)
-                    for subtile in cutlass.range_constexpr(8):
-                        collective.epi_load_acc_subtile(t2r, r2s, acc_partition, r_acc, r_d_partition, (0, subtile), acc_pipeline, acc_consumer_state, 7)
-                        registers[None, None, None, subtile].store(r_d_partition.load().to(d_dtype))
-                    acc_consumer_state.advance()
-                    if cutlass.const_expr(d_add_atom is not None):
+                    copy_D, _, _ = gemm._Bf16Gemm.epilog_gmem_copy_and_partition(
+                        collective, d_atom, d_tensor, collective.cta_tile_shape_mnk[:2], epi_tile, sD, _d_tile_coord(row, cta_rank, column, d_row_tile_offset)
+                    )
+                if cutlass.const_expr(quant is not None):
+                    # Replay Gate / Up: BF16 ring for the replayed SwiGLU plus the e4m3 context
+                    # (gate / up fp8 + scales) dgrad Gate+Up reads; D stage 2 stages the e4m3 tile.
+                    fp8_atom, fp8_tensor, scales = quant
+                    acc_consumer_state = mxgemm.store_acc_mxfp8(
+                        collective,
+                        t2r,
+                        r2s,
+                        acc_partition,
+                        r_acc,
+                        r_d_partition,
+                        s_d_partition,
+                        copy_D,
+                        fp8_atom,
+                        fp8_tensor,
+                        scales.iterator,
+                        intermediate_size // Int32(SWIGLU_TILE),
+                        arena + mxgemm.MXFP8_D_OFFSET + 2 * gemm.CTA_M * gemm.EPILOGUE_N * 2,
+                        row * Int32(2) + cta_rank,
+                        column,
+                        acc_pipeline,
+                        acc_consumer_state,
+                        thread,
+                        has_tail=self.has_tail,
+                    )
+                else:
+                    acc_pipeline.consumer_wait(acc_consumer_state)
+                    if cutlass.const_expr(d_dtype is Float32):
+                        # Straight from the accumulator into main_grad, one subtile live at a time.
+                        assert d_add_atom is not None, "a float32 D is a main_grad, always accumulated"
                         copy_D_add = _wgrad_add_copy(
                             collective, d_add_atom, d_add_tensor, epi_tile, sD, _d_tile_coord(row, cta_rank, column, d_row_tile_offset), d_desc_ptr
                         )
-                        # Accumulating into main_grad makes even the first contribution additive.
-                        contribution = Int32(0) if cutlass.const_expr(self.accumulate_wgrad) else first
-                        gemm.store_acc_all(collective, registers, r2s, s_d_partition, copy_D, thread, copy_D_add=copy_D_add, first_contribution=contribution)
+                        gemm.store_acc_fp32(
+                            collective, t2r, r2s, acc_partition, r_acc, r_d_partition, s_d_partition, copy_D_add, thread, acc_pipeline, acc_consumer_state
+                        )
+                        acc_consumer_state.advance()
                     else:
-                        gemm.store_acc_all(collective, registers, r2s, s_d_partition, copy_D, thread)
+                        registers = cute.make_rmem_tensor(cute.append(r_d_partition.shape, 8), d_dtype)
+                        for subtile in cutlass.range_constexpr(8):
+                            collective.epi_load_acc_subtile(t2r, r2s, acc_partition, r_acc, r_d_partition, (0, subtile), acc_pipeline, acc_consumer_state, 7)
+                            registers[None, None, None, subtile].store(r_d_partition.load().to(d_dtype))
+                        acc_consumer_state.advance()
+                        if cutlass.const_expr(d_add_atom is not None):
+                            copy_D_add = _wgrad_add_copy(
+                                collective, d_add_atom, d_add_tensor, epi_tile, sD, _d_tile_coord(row, cta_rank, column, d_row_tile_offset), d_desc_ptr
+                            )
+                            # Accumulating into main_grad makes even the first contribution additive.
+                            contribution = Int32(0) if cutlass.const_expr(self.accumulate_wgrad) else first
+                            gemm.store_acc_all(
+                                collective, registers, r2s, s_d_partition, copy_D, thread, copy_D_add=copy_D_add, first_contribution=contribution
+                            )
+                        else:
+                            gemm.store_acc_all(collective, registers, r2s, s_d_partition, copy_D, thread)
             # Publish the task's readiness arrivals only after its stores complete.
             # The routed dgrad tasks retire their share of the ring slot of their minibatch (when a later minibatch
             # reuses it); a Wgrad task, which reads the slots of its whole macrobatch, arrives on wgrad_read_consumed.
@@ -2456,18 +2584,31 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 if warp == Int32(0):
                     cute.arch.cp_async_bulk_wait_group(0, read=False)
                     cute.arch.sync_warp()
-            else:
+            elif cutlass.const_expr(dswiglu is None):
                 gemm.finish_store(thread)
             if thread == Int32(0):
-                global_row = macro * Int32(macrobatch_size // MLP_TILE_M) + row
-                if kind == Int32(ROUTED_DOWN_DGRAD):
-                    _counter_arrive_release_gpu(
-                        d_hidden_ready, Int32(num_local_tokens // MLP_TILE_M) * intermediate_blocks + global_row * intermediate_blocks + column
-                    )
-                elif kind == Int32(ROUTED_GATE_UP_DGRAD):
-                    _counter_arrive_release_gpu(d_x_routed_ready, generation)
-                elif kind == Int32(REPLAY_GATE) or kind == Int32(REPLAY_UP):
-                    _counter_arrive_release_gpu(replayed_gate_up_ready, global_row * intermediate_blocks + column)
+                if cutlass.const_expr(not is_wgrad):
+                    global_row = macro * Int32(macrobatch_size // MLP_TILE_M) + row
+                    if kind == Int32(ROUTED_DOWN_DGRAD):
+                        if cutlass.const_expr(dswiglu is not None):
+                            # The fused SwiGLU backward's 128 x 128 blocks of this CTA (two, one in a tail tile): one
+                            # arrival per block on the row block, which the Gate / Up dgrad and the routed Wgrads wait for
+                            # (as the BF16 backward's d_gate_up_ready).
+                            blocks = Int32(2)
+                            if (column * Int32(2) + Int32(1)) * Int32(SWIGLU_TILE) >= intermediate_size:
+                                blocks = Int32(1)
+                            _red_release_add_gpu((d_gate_up_ready.iterator + Int32(num_local_tokens // MLP_TILE_M) + global_row).toint(), blocks)
+                        else:
+                            _counter_arrive_release_gpu(
+                                d_hidden_ready, Int32(num_local_tokens // MLP_TILE_M) * intermediate_blocks + global_row * intermediate_blocks + column
+                            )
+                    elif kind == Int32(ROUTED_GATE_UP_DGRAD):
+                        _counter_arrive_release_gpu(d_x_routed_ready, generation)
+                    elif kind == Int32(REPLAY_GATE) or kind == Int32(REPLAY_UP):
+                        # The fused Down dgrad epilogue reads this replayed context with generic loads; the TMA
+                        # stores above (async proxy, complete after finish_store) are ordered before the release.
+                        _fence_proxy_async_global()
+                        _counter_arrive_release_gpu(replayed_gate_up_ready, global_row * intermediate_blocks + column)
                 if cutlass.const_expr(is_wgrad):
                     # This CTA's half of the dW tile has landed (the wait_group above): the expert's next segment
                     # may add to it.  One arrival per CTA, so k segments are k x CLUSTER_SIZE arrivals.
@@ -2480,6 +2621,444 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 if retires != Int32(0):
                     _counter_arrive_release_gpu(routed_buffers_done, generation)
         return (ab_producer_state, ab_consumer_state, sf_producer_state, sf_consumer_state, acc_producer_state, acc_consumer_state)
+
+    @cute.jit
+    def _wait_shared_mxfp8_wgrad_inputs(self, kind: Int32, d_gate_up_ready: cute.Tensor, num_local_tokens: Int32, intermediate_size: Int32) -> None:
+        """Scheduler-warp readiness wait for MXFP8 shared Wgrad tasks (mirrors ``_wait_routed_wgrad_inputs``).
+
+        Under BF16 Gate/Up context, ``SHARED_DOWN_DGRAD``'s fused SwiGLU epilogue writes ``d_gate_t``,
+        ``d_up_t``, AND ``hidden_t``, so all three shared Wgrads wait on ``d_gate_up_ready``.
+        Under E4M3 context, ``hidden_t`` comes from forward, so only Gate and Up Wgrads wait.
+        """
+        needs_wait = Int32(0)
+        if cutlass.const_expr(not self.E4M3_CONTEXT):
+            if kind >= Int32(SHARED_WGRAD_DOWN) and kind <= Int32(SHARED_WGRAD_UP):
+                needs_wait = Int32(1)
+        else:
+            if kind == Int32(SHARED_WGRAD_GATE) or kind == Int32(SHARED_WGRAD_UP):
+                needs_wait = Int32(1)
+        if needs_wait != Int32(0):
+            required = (intermediate_size // Int32(SWIGLU_TILE)) * Int32(2)
+            row_blocks = num_local_tokens // Int32(MLP_TILE_M)
+            with cute.arch.elect_one():
+                for rb in cutlass.range(row_blocks, unroll=1):
+                    _counter_wait_gpu(d_gate_up_ready, rb, required)
+            cute.arch.sync_warp()
+
+    @cute.jit
+    def _run_shared_mxfp8_gemm(
+        self,
+        epi_tiled_mma: cute.TiledMma,
+        routed_mma: cute.TiledMma,
+        routed_mma_sfb: cute.TiledMma,
+        cluster_layout_vmnk: cute.Layout,
+        cluster_layout_sfb_vmnk: cute.Layout,
+        a_atom: cute.CopyAtom,
+        a_tensor: cute.Tensor,
+        b_atom: cute.CopyAtom,
+        b_tensor: cute.Tensor,
+        sfa_atom: cute.CopyAtom,
+        sfa: cute.Tensor,
+        sfb_atom: cute.CopyAtom,
+        sfb: cute.Tensor,
+        a2_atom: cute.CopyAtom,
+        a2_tensor: cute.Tensor,
+        b2_atom: cute.CopyAtom,
+        b2_tensor: cute.Tensor,
+        sfa2_atom: cute.CopyAtom,
+        sfa2: cute.Tensor,
+        sfb2_atom: cute.CopyAtom,
+        sfb2: cute.Tensor,
+        d_atom: cute.CopyAtom,
+        d_tensor: cute.Tensor,
+        sA: cute.Tensor,
+        sB: cute.Tensor,
+        sSFA: cute.Tensor,
+        sSFB: cute.Tensor,
+        sD: cute.Tensor,
+        epi_tile: cute.Tile,
+        arena: cute.Pointer,
+        acc_ptr: cute.Pointer,
+        ab_pipeline,
+        sf_pipeline,
+        acc_pipeline,
+        ab_producer_state,
+        ab_consumer_state,
+        sf_producer_state,
+        sf_consumer_state,
+        acc_producer_state,
+        acc_consumer_state,
+        thread: Int32,
+        warp: Int32,
+        cta_rank: Int32,
+        kind: Int32,
+        row: Int32,
+        column: Int32,
+        d_gate_up_ready: cute.Tensor,
+        d_hidden_ready: cute.Tensor,
+        num_local_tokens: Int32,
+        intermediate_size: Int32,
+        is_wgrad: cutlass.Constexpr[bool],
+        second: cutlass.Constexpr[bool],
+        tensormaps: cute.Tensor,
+        a_slot,
+        b_slot,
+        sfa_slot,
+        sfb_slot,
+        a2_slot: cutlass.Constexpr[int] = -1,
+        b2_slot: cutlass.Constexpr[int] = -1,
+        sfa2_slot: cutlass.Constexpr[int] = -1,
+        sfb2_slot: cutlass.Constexpr[int] = -1,
+        d_store_slot=None,
+        d_add_slot=None,
+        d_add_atom: Optional[cute.CopyAtom] = None,
+        d_add_tensor: Optional[cute.Tensor] = None,
+        dswiglu: Optional[list] = None,
+    ):
+        """One MXFP8 shared-expert GEMM task (``SHARED_MXFP8 = True``).
+
+        Uses global loop-invariant TMA descriptors in ``tensormaps`` (zero ``cvta.param`` in K-loops and
+        3-into-1 deduplication for ``SHARED_WGRAD_DOWN / GATE / UP``), ``mxgemm.mma_blockscaled``,
+        fused ``store_acc_dswiglu(..., is_shared=True)``, and ``store_acc_all`` / ``store_acc_fp32``."""
+        intermediate_blocks = _tile_blocks(intermediate_size, self.has_tail)
+        k_tiles = Int32(cute.size(a_tensor, mode=[1])) // Int32(FP8_K_TILE)
+        first_tiles = k_tiles
+        if cutlass.const_expr(second):
+            k_tiles = k_tiles * Int32(2)
+        if cutlass.const_expr(is_wgrad):
+            k_tiles = num_local_tokens // Int32(FP8_K_TILE)
+        if warp == Int32(AB_TMA_PRODUCER_WARP):
+            thr_mma = routed_mma.get_slice(cta_rank)
+            a_tile = cute.local_tile(a_tensor, (MLP_TILE_M, FP8_K_TILE), (row, None))
+            b_tile = cute.local_tile(b_tensor, (MLP_TILE_N, FP8_K_TILE), (column, None))
+            copy_A = gemm._make_tma_block_load_fn(a_atom, thr_mma.partition_A(a_tile), sA)
+            copy_B = gemm._make_tma_block_load_fn(b_atom, thr_mma.partition_B(b_tile), sB)
+            a_desc = _sh_tensormap_ptr(tensormaps, a_slot)
+            b_desc = _sh_tensormap_ptr(tensormaps, b_slot)
+            copy_A2 = copy_A
+            copy_B2 = copy_B
+            a2_desc = a_desc
+            b2_desc = b_desc
+            if cutlass.const_expr(second):
+                copy_A2 = gemm._make_tma_block_load_fn(a2_atom, thr_mma.partition_A(cute.local_tile(a2_tensor, (MLP_TILE_M, FP8_K_TILE), (row, None))), sA)
+                copy_B2 = gemm._make_tma_block_load_fn(b2_atom, thr_mma.partition_B(cute.local_tile(b2_tensor, (MLP_TILE_N, FP8_K_TILE), (column, None))), sB)
+                a2_desc = _sh_tensormap_ptr(tensormaps, a2_slot)
+                b2_desc = _sh_tensormap_ptr(tensormaps, b2_slot)
+                with cute.arch.elect_one():
+                    _counter_wait_gpu(d_gate_up_ready, row, (intermediate_size // Int32(SWIGLU_TILE)) * Int32(2))
+                cute.arch.sync_warp()
+            for k in cutlass.range(k_tiles, unroll=1):
+                ab_pipeline.producer_acquire(ab_producer_state)
+                tma_bar_ptr = ab_pipeline.producer_get_barrier(ab_producer_state)
+                stage = ab_producer_state.index
+                if cutlass.const_expr(second):
+                    if k < first_tiles:
+                        copy_A(src_idx=k, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=a_desc)
+                        copy_B(src_idx=k, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=b_desc)
+                    else:
+                        copy_A2(src_idx=k - first_tiles, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=a2_desc)
+                        copy_B2(src_idx=k - first_tiles, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=b2_desc)
+                else:
+                    copy_A(src_idx=k, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=a_desc)
+                    copy_B(src_idx=k, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=b_desc)
+                ab_pipeline.producer_commit(ab_producer_state)
+                ab_producer_state.advance()
+        elif warp == Int32(SF_PRODUCER_WARP):
+            copy_sfa, copy_sfb = mxgemm.make_sf_load_fns(
+                self.routed,
+                routed_mma,
+                routed_mma_sfb,
+                cluster_layout_vmnk,
+                cluster_layout_sfb_vmnk,
+                sfa_atom,
+                sfa,
+                sfb_atom,
+                sfb,
+                sSFA,
+                sSFB,
+                row,
+                column,
+                cta_rank,
+            )
+            sfa_desc = _sh_tensormap_ptr(tensormaps, sfa_slot)
+            sfb_desc = _sh_tensormap_ptr(tensormaps, sfb_slot)
+            copy_sfa2 = copy_sfa
+            copy_sfb2 = copy_sfb
+            sfa2_desc = sfa_desc
+            sfb2_desc = sfb_desc
+            if cutlass.const_expr(second):
+                copy_sfa2, copy_sfb2 = mxgemm.make_sf_load_fns(
+                    self.routed,
+                    routed_mma,
+                    routed_mma_sfb,
+                    cluster_layout_vmnk,
+                    cluster_layout_sfb_vmnk,
+                    sfa2_atom,
+                    sfa2,
+                    sfb2_atom,
+                    sfb2,
+                    sSFA,
+                    sSFB,
+                    row,
+                    column,
+                    cta_rank,
+                )
+                sfa2_desc = _sh_tensormap_ptr(tensormaps, sfa2_slot)
+                sfb2_desc = _sh_tensormap_ptr(tensormaps, sfb2_slot)
+                with cute.arch.elect_one():
+                    _counter_wait_gpu(d_gate_up_ready, row, (intermediate_size // Int32(SWIGLU_TILE)) * Int32(2))
+                cute.arch.sync_warp()
+            for k in cutlass.range(k_tiles, unroll=1):
+                sf_pipeline.producer_acquire(sf_producer_state)
+                tma_bar_ptr = sf_pipeline.producer_get_barrier(sf_producer_state)
+                stage = sf_producer_state.index
+                if cutlass.const_expr(second):
+                    if k < first_tiles:
+                        copy_sfa(src_idx=k, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=sfa_desc)
+                        copy_sfb(src_idx=k, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=sfb_desc)
+                    else:
+                        copy_sfa2(src_idx=k - first_tiles, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=sfa2_desc)
+                        copy_sfb2(src_idx=k - first_tiles, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=sfb2_desc)
+                else:
+                    copy_sfa(src_idx=k, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=sfa_desc)
+                    copy_sfb(src_idx=k, dst_idx=stage, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=sfb_desc)
+                sf_pipeline.producer_commit(sf_producer_state)
+                sf_producer_state.advance()
+        elif warp == Int32(UMMA_PRODUCER_WARP) and cta_rank == Int32(0):
+            ab_consumer_state, sf_consumer_state, acc_producer_state = mxgemm.mma_blockscaled(
+                ab_pipeline, sf_pipeline, acc_pipeline, ab_consumer_state, sf_consumer_state, acc_producer_state, arena, acc_ptr, k_tiles
+            )
+        elif warp <= Int32(EPILOGUE_WARP_LAST):
+            collective = self.atb if is_wgrad and self.accumulate_wgrad else self.abt
+            fake = epi_tiled_mma.make_fragment_C(cute.append(epi_tiled_mma.partition_shape_C(collective.mma_tiler[:2]), 1))
+            acc_tensor = cute.make_tensor(acc_ptr, fake.layout)
+            t2r, acc_partition, r_acc = gemm._Bf16Gemm.epilog_tmem_copy_and_partition(collective, thread, acc_tensor, epi_tile, True)
+            acc_partition = cute.group_modes(acc_partition[None, None, None, None, None, 0], 3, 5)
+            if cutlass.const_expr(dswiglu is not None):
+                dswiglu_outputs, router_weights, schedule_peer_rank, d_router_partials, swiglu_limit, situ_beta1, situ_beta2, ring_wait = dswiglu
+                local_row0 = (row * Int32(2) + cta_rank) * Int32(gemm.CTA_M)
+                acc_consumer_state = swiglu_bwd.store_acc_dswiglu(
+                    t2r,
+                    acc_partition,
+                    r_acc,
+                    acc_pipeline,
+                    acc_consumer_state,
+                    Int32(acc_ptr.toint()),
+                    thread,
+                    collective.epilogue_barrier,
+                    arena + mxgemm.MXFP8_D_OFFSET,
+                    local_row0,
+                    local_row0,
+                    column,
+                    intermediate_size,
+                    num_local_tokens,
+                    dswiglu_outputs,
+                    router_weights,
+                    schedule_peer_rank,
+                    d_router_partials,
+                    [d_hidden_ready, Int32(0), Int32(0)] + ring_wait,
+                    swiglu_limit,
+                    self.is_clamped,
+                    self.is_situ,
+                    situ_beta1,
+                    situ_beta2,
+                    is_shared=True,
+                    e4m3_context=self.E4M3_CONTEXT,
+                )
+            else:
+                r_d = cute.make_rmem_tensor(r_acc.shape, Float32)
+                d_dtype = collective.d_dtype_expected
+                r2s, r_d_partition, s_d_partition = gemm._Bf16Gemm.epilog_smem_store_and_partition(
+                    collective, t2r, collective.d_layout, d_dtype, r_d, sD, thread
+                )
+                d_store_desc = _sh_tensormap_ptr(tensormaps, d_store_slot) if cutlass.const_expr(d_store_slot is not None) else None
+                copy_D = _wgrad_add_copy(collective, d_atom, d_tensor, epi_tile, sD, _d_tile_coord(row, cta_rank, column, None), d_store_desc)
+                acc_pipeline.consumer_wait(acc_consumer_state)
+                if cutlass.const_expr(d_dtype is Float32):
+                    assert d_add_atom is not None, "float32 shared D is a main_grad, always accumulated"
+                    d_add_desc = _sh_tensormap_ptr(tensormaps, d_add_slot) if cutlass.const_expr(d_add_slot is not None) else None
+                    copy_D_add = _wgrad_add_copy(collective, d_add_atom, d_add_tensor, epi_tile, sD, _d_tile_coord(row, cta_rank, column, None), d_add_desc)
+                    gemm.store_acc_fp32(
+                        collective, t2r, r2s, acc_partition, r_acc, r_d_partition, s_d_partition, copy_D_add, thread, acc_pipeline, acc_consumer_state
+                    )
+                    acc_consumer_state.advance()
+                else:
+                    registers = cute.make_rmem_tensor(cute.append(r_d_partition.shape, 8), d_dtype)
+                    for subtile in cutlass.range_constexpr(8):
+                        collective.epi_load_acc_subtile(t2r, r2s, acc_partition, r_acc, r_d_partition, (0, subtile), acc_pipeline, acc_consumer_state, 7)
+                        registers[None, None, None, subtile].store(r_d_partition.load().to(d_dtype))
+                    acc_consumer_state.advance()
+                    if cutlass.const_expr(d_add_atom is not None):
+                        d_add_desc = _sh_tensormap_ptr(tensormaps, d_add_slot) if cutlass.const_expr(d_add_slot is not None) else None
+                        copy_D_add = _wgrad_add_copy(collective, d_add_atom, d_add_tensor, epi_tile, sD, _d_tile_coord(row, cta_rank, column, None), d_add_desc)
+                        gemm.store_acc_all(collective, registers, r2s, s_d_partition, copy_D, thread, copy_D_add=copy_D_add, first_contribution=Int32(0))
+                    else:
+                        gemm.store_acc_all(collective, registers, r2s, s_d_partition, copy_D, thread)
+            if cutlass.const_expr(d_add_atom is not None):
+                if warp == Int32(0):
+                    cute.arch.cp_async_bulk_wait_group(0, read=False)
+                    cute.arch.sync_warp()
+            elif cutlass.const_expr(dswiglu is None):
+                gemm.finish_store(thread)
+            if thread == Int32(0):
+                if cutlass.const_expr(not is_wgrad):
+                    if kind == Int32(SHARED_DOWN_DGRAD):
+                        if cutlass.const_expr(dswiglu is not None):
+                            blocks = Int32(2)
+                            if (column * Int32(2) + Int32(1)) * Int32(SWIGLU_TILE) >= intermediate_size:
+                                blocks = Int32(1)
+                            _red_release_add_gpu((d_gate_up_ready.iterator + row).toint(), blocks)
+                        else:
+                            _counter_arrive_release_gpu(d_hidden_ready, row * intermediate_blocks + column)
+        return (ab_producer_state, ab_consumer_state, sf_producer_state, sf_consumer_state, acc_producer_state, acc_consumer_state)
+
+    @cute.jit
+    def _run_shared_swiglu_bwd_e4m3_context(
+        self,
+        load_atoms: list,
+        load_tensors: list,
+        store_atoms: list,
+        store_tensors: list,
+        scale_tensors: list,
+        arena: cute.Pointer,
+        barriers: cute.Pointer,
+        phase_bits: Int32,
+        d_hidden_ready: cute.Tensor,
+        d_gate_up_ready: cute.Tensor,
+        cta_rank: Int32,
+        local: Int32,
+        num_local_tokens: Int32,
+        intermediate_size: Int32,
+        swiglu_limit: Float32,
+        situ_beta1=None,
+        situ_beta2=None,
+    ) -> Int32:
+        """MXFP8 shared SwiGLU backward with e4m3 Gate/Up context (``SHARED_MXFP8 = True, E4M3_CONTEXT = True``)."""
+        thread = cute.arch.thread_idx()[0]
+        intermediate_blocks = _tile_blocks(intermediate_size, self.has_tail)
+        col_blocks = intermediate_size // Int32(SWIGLU_TILE)
+        num_tiles = (num_local_tokens // Int32(SWIGLU_TILE)) * col_blocks
+        first_tile = (local * Int32(CLUSTER_SIZE) + cta_rank) * Int32(SWIGLU_BWD_STAGES)
+        gate_sc, up_sc, d_gate_sc, d_up_sc, d_gate_sc_t, d_up_sc_t = scale_tensors
+        sc_columns = col_blocks
+        sc_rows_t = num_local_tokens // Int32(SWIGLU_TILE)
+        plain = cute.make_layout((SWIGLU_TILE, SWIGLU_TILE), stride=(SWIGLU_TILE, 1))
+        if first_tile < num_tiles:
+            first_row = first_tile // col_blocks
+            first_col = first_tile - first_row * col_blocks
+            for stage in cutlass.range_constexpr(SWIGLU_BWD_STAGES):
+                if first_tile + Int32(stage) < num_tiles:
+                    row = first_row
+                    col = first_col + Int32(stage)
+                    if col >= col_blocks:
+                        row = row + Int32(1)
+                        col = col - col_blocks
+                    barrier = barriers + Int32(stage)
+                    if thread == Int32(0):
+                        cute.arch.mbarrier_arrive_and_expect_tx(barrier, Int32(E4M3_CONTEXT_SWIGLU_BWD_TRANSACTION_BYTES))
+                        parent = (row // Int32(2)) * intermediate_blocks + col // Int32(2)
+                        _counter_wait_gpu(d_hidden_ready, parent, Int32(CLUSTER_SIZE))
+                        scale_offset = (Int64(row) * Int64(sc_columns) + Int64(col)) * Int64(SF_TILE_BYTES)
+                        tma_load_1d_raw(
+                            arena + E4M3_CONTEXT_SWIGLU_BWD_GATE_SC + stage * SF_TILE_BYTES,
+                            gate_sc.iterator.toint() + scale_offset,
+                            barrier,
+                            Int32(SF_TILE_BYTES),
+                        )
+                        tma_load_1d_raw(
+                            arena + E4M3_CONTEXT_SWIGLU_BWD_UP_SC + stage * SF_TILE_BYTES, up_sc.iterator.toint() + scale_offset, barrier, Int32(SF_TILE_BYTES)
+                        )
+                    if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == Int32(0):
+                        cute.arch.sync_warp()
+                        _issue_swiglu_tma_load(
+                            load_atoms[0],
+                            load_tensors[0],
+                            row,
+                            col,
+                            cute.make_tensor(cute.recast_ptr(arena + E4M3_CONTEXT_SWIGLU_BWD_D_HIDDEN + stage * BF16_TILE_BYTES, dtype=BFloat16), plain),
+                            barrier,
+                        )
+                        _issue_swiglu_tma_load(
+                            load_atoms[1],
+                            load_tensors[1],
+                            row,
+                            col,
+                            cute.make_tensor(cute.recast_ptr(arena + E4M3_CONTEXT_SWIGLU_BWD_GATE + stage * FP8_TILE_BYTES, dtype=Float8E4M3FN), plain),
+                            barrier,
+                        )
+                        _issue_swiglu_tma_load(
+                            load_atoms[2],
+                            load_tensors[2],
+                            row,
+                            col,
+                            cute.make_tensor(cute.recast_ptr(arena + E4M3_CONTEXT_SWIGLU_BWD_UP + stage * FP8_TILE_BYTES, dtype=Float8E4M3FN), plain),
+                            barrier,
+                        )
+            for stage in cutlass.range_constexpr(SWIGLU_BWD_STAGES):
+                if first_tile + Int32(stage) < num_tiles:
+                    row = first_row
+                    col = first_col + Int32(stage)
+                    if col >= col_blocks:
+                        row = row + Int32(1)
+                        col = col - col_blocks
+                    cute.arch.mbarrier_wait(barriers + Int32(stage), (phase_bits >> Int32(stage)) & Int32(1))
+                    phase_bits = phase_bits ^ Int32(1 << stage)
+                    d_hidden = arena + E4M3_CONTEXT_SWIGLU_BWD_D_HIDDEN + stage * BF16_TILE_BYTES
+                    gate = arena + E4M3_CONTEXT_SWIGLU_BWD_GATE + stage * FP8_TILE_BYTES
+                    up = arena + E4M3_CONTEXT_SWIGLU_BWD_UP + stage * FP8_TILE_BYTES
+                    gate_scales = arena + E4M3_CONTEXT_SWIGLU_BWD_GATE_SC + stage * SF_TILE_BYTES
+                    up_scales = arena + E4M3_CONTEXT_SWIGLU_BWD_UP_SC + stage * SF_TILE_BYTES
+                    swiglu_bwd.compute_e4m3_context(
+                        d_hidden,
+                        gate,
+                        up,
+                        gate_scales,
+                        up_scales,
+                        arena + E4M3_CONTEXT_SWIGLU_BWD_D_UP,
+                        thread,
+                        Float32(0.0),
+                        swiglu_limit,
+                        self.is_clamped,
+                        self.is_situ,
+                        situ_beta1,
+                        situ_beta2,
+                        is_shared=True,
+                    )
+                    cute.arch.sync_threads()
+                    scale_offset = (Int64(row) * Int64(sc_columns) + Int64(col)) * Int64(SF_TILE_BYTES)
+                    if thread == Int32(0):
+                        cute.arch.fence_view_async_shared()
+                        _issue_swiglu_tma_store(store_atoms[0], store_tensors[0], row, col, cute.make_tensor(cute.recast_ptr(gate, dtype=Float8E4M3FN), plain))
+                        tma_store_1d_raw(d_gate_sc.iterator.toint() + scale_offset, gate_scales, Int32(SF_TILE_BYTES))
+                        _issue_swiglu_tma_store(store_atoms[1], store_tensors[1], row, col, cute.make_tensor(cute.recast_ptr(up, dtype=Float8E4M3FN), plain))
+                        tma_store_1d_raw(d_up_sc.iterator.toint() + scale_offset, up_scales, Int32(SF_TILE_BYTES))
+                        cute.arch.cp_async_bulk_commit_group()
+                    d_t = arena + E4M3_CONTEXT_SWIGLU_BWD_D_T
+                    d_t_sc = arena + E4M3_CONTEXT_SWIGLU_BWD_D_T_SC
+                    swiglu_bwd.transpose(d_hidden, arena + E4M3_CONTEXT_SWIGLU_BWD_D_UP, d_t, d_t_sc, d_t + FP8_TILE_BYTES, d_t_sc + SF_TILE_BYTES, thread)
+                    cute.arch.sync_threads()
+                    if thread == Int32(0):
+                        cute.arch.fence_view_async_shared()
+                        scale_offset_t = (Int64(col) * Int64(sc_rows_t) + Int64(row)) * Int64(SF_TILE_BYTES)
+                        _issue_swiglu_tma_store(store_atoms[2], store_tensors[2], col, row, cute.make_tensor(cute.recast_ptr(d_t, dtype=Float8E4M3FN), plain))
+                        tma_store_1d_raw(d_gate_sc_t.iterator.toint() + scale_offset_t, d_t_sc, Int32(SF_TILE_BYTES))
+                        _issue_swiglu_tma_store(
+                            store_atoms[3], store_tensors[3], col, row, cute.make_tensor(cute.recast_ptr(d_t + FP8_TILE_BYTES, dtype=Float8E4M3FN), plain)
+                        )
+                        tma_store_1d_raw(d_up_sc_t.iterator.toint() + scale_offset_t, d_t_sc + SF_TILE_BYTES, Int32(SF_TILE_BYTES))
+                        cute.arch.cp_async_bulk_commit_group()
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                    cute.arch.sync_threads()
+            if thread == Int32(0):
+                cute.arch.cp_async_bulk_wait_group(0, read=False)
+                for stage in cutlass.range_constexpr(SWIGLU_BWD_STAGES):
+                    if first_tile + Int32(stage) < num_tiles:
+                        row = first_row
+                        if first_col + Int32(stage) >= col_blocks:
+                            row = row + Int32(1)
+                        _counter_arrive_release_gpu(d_gate_up_ready, row // Int32(2))
+        cute.arch.sync_threads()
+        return phase_bits
 
     @cute.jit
     def _run_shared_swiglu_bwd(
@@ -2505,12 +3084,14 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         situ_beta1=None,
         situ_beta2=None,
     ) -> Int32:
-        """The shared expert's SwiGLU backward, one task of two 128 x 128 tiles (warp 0 loads, every
+        """The shared expert's SwiGLU backward of the e4m3 context (the BF16 context's runs in the shared Down dgrad
+        epilogue, ``_mxfp8_bwd_base._store_acc_shared_dswiglu``), one task of two 128 x 128 tiles (warp 0 loads, every
         thread computes four elements at a time, warp 0 stores, thread 0 retires the 256-row block)
         with the element math of ``_mxfp8_bwd_math``: ``swiglu_bwd_shared`` when unclamped,
         ``swiglu_bwd_pair`` when clamped, ``situ_bwd`` for SiTU (QuACK's ``dswiglu`` rounds d_gate
         differently and is not used).  ``swiglu_load_atoms`` / ``_tensors``: Gate, Up, d_hidden;
-        ``swiglu_store_atoms`` / ``_tensors``: d_gate, d_up.  The routed task is ``_run_routed_swiglu_bwd``.
+        ``swiglu_store_atoms`` / ``_tensors``: d_gate, d_up.  The routed one is the Down dgrad epilogue's
+        (``_mxfp8_bwd_swiglu.store_acc_dswiglu``; ``_run_routed_swiglu_bwd_e4m3_context`` with the e4m3 context).
         """
         intermediate_blocks = _tile_blocks(intermediate_size, self.has_tail)
         swiglu_columns = intermediate_size // Int32(SWIGLU_TILE_N)
@@ -2589,191 +3170,6 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         return phase_bits
 
     @cute.jit
-    def _run_routed_swiglu_bwd(
-        self,
-        load_atoms: list,
-        load_tensors: list,
-        store_atoms: list,
-        store_tensors: list,
-        scale_tensors: list,
-        arena: cute.Pointer,
-        barriers: cute.Pointer,
-        phase_bits: Int32,
-        schedule_peer_rank: cute.Tensor,
-        router_weights: cute.Tensor,
-        d_router_partials: cute.Tensor,
-        d_hidden_ready: cute.Tensor,
-        replayed_gate_up_ready: cute.Tensor,
-        d_gate_up_ready: cute.Tensor,
-        routed_buffers_done: cute.Tensor,
-        cta_rank: Int32,
-        generation: Int32,
-        macro: Int32,
-        local: Int32,
-        num_tokens: Int32,
-        num_local_tokens: Int32,
-        intermediate_size: Int32,
-        macrobatch_size: Int32,
-        minibatch_size: Int32,
-        swiglu_limit: Float32,
-        situ_beta1=None,
-        situ_beta2=None,
-    ) -> Int32:
-        """The routed SwiGLU backward with a BF16 Gate / Up context, one task (2 x 128 x 128 tiles).
-
-        ``load_atoms`` / ``load_tensors``: d_hidden_routed, gate / up context (all BF16);
-        ``store_atoms`` / ``store_tensors``: d_gate / d_up e4m3 transposed;
-        ``scale_tensors``: d_gate_sc, d_up_sc, d_gate_sc_t, d_up_sc_t (512 B tiles, bulk copies), then
-        the e4m3 d_gate / d_up (normal layout, stored from registers by ``_mxfp8_bwd_swiglu.compute``).
-        """
-        thread = cute.arch.thread_idx()[0]
-        intermediate_blocks = _tile_blocks(intermediate_size, self.has_tail)
-        col_blocks = intermediate_size // Int32(SWIGLU_TILE)
-        macro_row_tiles = macro * Int32(macrobatch_size // SWIGLU_TILE)
-        num_tiles = num_tokens // Int32(SWIGLU_TILE) * col_blocks
-        tiles_per_minibatch = Int32(minibatch_size // SWIGLU_TILE) * col_blocks
-        first_tile = generation * tiles_per_minibatch + local * Int32(CLUSTER_SIZE * SWIGLU_BWD_STAGES) + cta_rank * Int32(SWIGLU_BWD_STAGES)
-        tile_end = cutlass.min(num_tiles, (generation + Int32(1)) * tiles_per_minibatch)
-        retires = _slot_reused(generation, num_tokens, minibatch_size, macrobatch_size)
-        d_gate_sc, d_up_sc, d_gate_sc_t, d_up_sc_t, d_gate_fp8, d_up_fp8 = scale_tensors
-        sc_columns = col_blocks  # scale tiles per macrobatch row tile (normal layout)
-        sc_rows_t = Int32(macrobatch_size // SWIGLU_TILE)  # scale tiles per column tile (transposed)
-        plain = cute.make_layout((SWIGLU_TILE, SWIGLU_TILE), stride=(SWIGLU_TILE, 1))
-        if first_tile < tile_end:
-            first_row = first_tile // col_blocks
-            first_col = first_tile - first_row * col_blocks
-            # Per stage, thread 0 arms the barrier and waits for the producers; then warp 0 as a whole,
-            # after a warp sync, issues the stage's three BF16 tile loads, because the DSL's TMA tensor
-            # copy elects its issuing lane itself (a single thread calling it deadlocks).
-            for stage in cutlass.range_constexpr(SWIGLU_BWD_STAGES):
-                if first_tile + Int32(stage) < tile_end:
-                    row = first_row
-                    col = first_col + Int32(stage)
-                    if col >= col_blocks:
-                        row = row + Int32(1)
-                        col = col - col_blocks
-                    barrier = barriers + Int32(stage)
-                    local_row = row - macro_row_tiles
-                    if thread == Int32(0):
-                        cute.arch.mbarrier_arrive_and_expect_tx(barrier, Int32(SWIGLU_BWD_TRANSACTION_BYTES))
-                        parent = (row // Int32(2)) * intermediate_blocks + col // Int32(2)
-                        _counter_wait_gpu(d_hidden_ready, Int32(num_local_tokens // MLP_TILE_M) * intermediate_blocks + parent, Int32(CLUSTER_SIZE))
-                        # A replayed macrobatch's Gate / Up are its replay's (recompute_forward_context: macrobatch 0's
-                        # too).
-                        if cutlass.const_expr(self.recompute_forward_context):
-                            _counter_wait_gpu(replayed_gate_up_ready, parent, Int32(2 * CLUSTER_SIZE))
-                        else:
-                            if macro > Int32(0):
-                                _counter_wait_gpu(replayed_gate_up_ready, parent, Int32(2 * CLUSTER_SIZE))
-                    if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == Int32(0):
-                        cute.arch.sync_warp()
-                        _issue_swiglu_tma_load(
-                            load_atoms[0],
-                            load_tensors[0],
-                            local_row,
-                            col,
-                            cute.make_tensor(cute.recast_ptr(arena + SWIGLU_BWD_D_HIDDEN + stage * BF16_TILE_BYTES, dtype=BFloat16), plain),
-                            barrier,
-                        )
-                        _issue_swiglu_tma_load(
-                            load_atoms[1],
-                            load_tensors[1],
-                            local_row,
-                            col,
-                            cute.make_tensor(cute.recast_ptr(arena + SWIGLU_BWD_GATE + stage * BF16_TILE_BYTES, dtype=BFloat16), plain),
-                            barrier,
-                        )
-                        _issue_swiglu_tma_load(
-                            load_atoms[2],
-                            load_tensors[2],
-                            local_row,
-                            col,
-                            cute.make_tensor(cute.recast_ptr(arena + SWIGLU_BWD_UP + stage * BF16_TILE_BYTES, dtype=BFloat16), plain),
-                            barrier,
-                        )
-            for stage in cutlass.range_constexpr(SWIGLU_BWD_STAGES):
-                if first_tile + Int32(stage) < tile_end:
-                    row = first_row
-                    col = first_col + Int32(stage)
-                    if col >= col_blocks:
-                        row = row + Int32(1)
-                        col = col - col_blocks
-                    cute.arch.mbarrier_wait(barriers + Int32(stage), (phase_bits >> Int32(stage)) & Int32(1))
-                    phase_bits = phase_bits ^ Int32(1 << stage)
-                    local_row = row - macro_row_tiles
-                    tile_row = thread & Int32(SWIGLU_TILE - 1)
-                    local_token = local_row * Int32(SWIGLU_TILE) + tile_row
-                    peer_rank = schedule_peer_rank[row * Int32(SWIGLU_TILE) + tile_row]
-                    inverse = inverse_router_weight(router_weights[row * Int32(SWIGLU_TILE) + tile_row])
-                    d_hidden = arena + SWIGLU_BWD_D_HIDDEN + stage * BF16_TILE_BYTES
-                    gate = arena + SWIGLU_BWD_GATE + stage * BF16_TILE_BYTES
-                    up = arena + SWIGLU_BWD_UP + stage * BF16_TILE_BYTES
-                    d_scales = arena + SWIGLU_BWD_D_SC + stage * 2 * SF_TILE_BYTES
-                    # This thread's row of the tile in the e4m3 outputs (macrobatch rows x intermediate).
-                    output_offset = (Int64(local_row) * Int64(SWIGLU_TILE) + Int64(tile_row)) * Int64(intermediate_size) + Int64(col) * Int64(SWIGLU_TILE)
-                    partial = swiglu_bwd.compute(
-                        d_hidden,
-                        gate,
-                        up,
-                        d_gate_fp8.iterator.toint() + output_offset,
-                        d_up_fp8.iterator.toint() + output_offset,
-                        d_scales,
-                        thread,
-                        inverse,
-                        swiglu_limit,
-                        self.is_clamped,
-                        self.is_situ,
-                        situ_beta1,
-                        situ_beta2,
-                    )
-                    # The e4m3 rows (generic stores) precede the readiness release after the task: each thread
-                    # orders its own against the async proxy the dgrad GEMM's TMA loads use.
-                    _fence_proxy_async_global()
-                    cute.arch.sync_threads()  # d_hidden read, BF16 d_gate / d_up and the scale tiles written
-                    scale_offset = (Int64(local_row) * Int64(sc_columns) + Int64(col)) * Int64(SF_TILE_BYTES)
-                    if thread == Int32(0):
-                        cute.arch.fence_view_async_shared()
-                        tma_store_1d_raw(d_gate_sc.iterator.toint() + scale_offset, d_scales, Int32(SF_TILE_BYTES))
-                        tma_store_1d_raw(d_up_sc.iterator.toint() + scale_offset, d_scales + SF_TILE_BYTES, Int32(SF_TILE_BYTES))
-                        cute.arch.cp_async_bulk_commit_group()
-                    # The transposed tiles over this stage's d_hidden (read by every thread before the sync).
-                    d_t = d_hidden
-                    d_t_sc = arena + SWIGLU_BWD_D_T_SC + stage * 2 * SF_TILE_BYTES
-                    swiglu_bwd.transpose(gate, up, d_t, d_t_sc, d_t + FP8_TILE_BYTES, d_t_sc + SF_TILE_BYTES, thread)
-                    router = cute.make_tensor(
-                        cute.recast_ptr(arena + SWIGLU_BWD_ROUTER + stage * SWIGLU_TILE * 4, dtype=Float32), cute.make_layout((SWIGLU_TILE,))
-                    )
-                    if thread >= Int32(SWIGLU_TILE):
-                        router[tile_row] = partial
-                    cute.arch.sync_threads()  # transposed tiles complete, partials stored
-                    if thread == Int32(0):
-                        cute.arch.fence_view_async_shared()
-                        scale_offset_t = (Int64(col) * Int64(sc_rows_t) + Int64(local_row)) * Int64(SF_TILE_BYTES)
-                        _issue_swiglu_tma_store(
-                            store_atoms[0], store_tensors[0], col, local_row, cute.make_tensor(cute.recast_ptr(d_t, dtype=Float8E4M3FN), plain)
-                        )
-                        tma_store_1d_raw(d_gate_sc_t.iterator.toint() + scale_offset_t, d_t_sc, Int32(SF_TILE_BYTES))
-                        _issue_swiglu_tma_store(
-                            store_atoms[1], store_tensors[1], col, local_row, cute.make_tensor(cute.recast_ptr(d_t + FP8_TILE_BYTES, dtype=Float8E4M3FN), plain)
-                        )
-                        tma_store_1d_raw(d_up_sc_t.iterator.toint() + scale_offset_t, d_t_sc + SF_TILE_BYTES, Int32(SF_TILE_BYTES))
-                        cute.arch.cp_async_bulk_commit_group()
-                    if thread < Int32(SWIGLU_TILE) and peer_rank >= Int32(0):
-                        d_router_partials[local_token, col] = add_ftz(partial, router[tile_row])
-                    cute.arch.sync_threads()
-            if thread == Int32(0):
-                cute.arch.cp_async_bulk_wait_group(0, read=False)
-                for stage in cutlass.range_constexpr(SWIGLU_BWD_STAGES):
-                    if first_tile + Int32(stage) < tile_end:
-                        row = first_row
-                        if first_col + Int32(stage) >= col_blocks:
-                            row = row + Int32(1)
-                        _counter_arrive_release_gpu(d_gate_up_ready, Int32(num_local_tokens // MLP_TILE_M) + row // Int32(2))
-        if thread == Int32(0) and retires != Int32(0):
-            _counter_arrive_release_gpu(routed_buffers_done, generation)
-        return phase_bits
-
-    @cute.jit
     def _run_routed_swiglu_bwd_e4m3_context(
         self,
         load_atoms: list,
@@ -2791,6 +3187,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         replayed_gate_up_ready: cute.Tensor,
         d_gate_up_ready: cute.Tensor,
         routed_buffers_done: cute.Tensor,
+        wgrad_read_consumed: cute.Tensor,
         cta_rank: Int32,
         generation: Int32,
         macro: Int32,
@@ -2970,6 +3367,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                         if first_col + Int32(stage) >= col_blocks:
                             row = row + Int32(1)
                         _counter_arrive_release_gpu(d_gate_up_ready, Int32(num_local_tokens // MLP_TILE_M) + row // Int32(2))
+                        _counter_arrive_release_gpu(wgrad_read_consumed, _swiglu_minibatch_word(wgrad_read_consumed, generation))
         if thread == Int32(0) and retires != Int32(0):
             _counter_arrive_release_gpu(routed_buffers_done, generation)
         return phase_bits
@@ -2986,6 +3384,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         schedule_peer_token_idx: cute.Tensor,  # int32 (capacity,)
         num_tokens: cute.Tensor,  # int32 (1,)
         tokens_per_expert: cute.Tensor,  # int32 (E,)
+        valid_tokens_per_expert: cute.Tensor,  # int32 (E,): each expert's unpadded rows
         x_shared: cute.Tensor,  # bf16 (T, H)
         x_shared_ht: cute.Tensor,  # bf16 (H, T) view of x_shared
         d_y_shared: cute.Tensor,  # bf16 (T, H)
@@ -2996,7 +3395,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         w_shared_gate_hi: cute.Tensor,  # bf16 (H, I) view of the (I, H) weight
         w_shared_up_hi: cute.Tensor,  # bf16 (H, I) view of the (I, H) weight
         w_shared_down_ih: cute.Tensor,  # bf16 (I, H) view of the (H, I) weight
-        d_hidden_shared: cute.Tensor,  # bf16 (T, I) out
+        d_hidden_shared: cute.Tensor,  # bf16 (T, I), not written (dH stays in the shared Down dgrad epilogue)
         d_gate_shared: cute.Tensor,  # bf16 (T, I) out
         d_up_shared: cute.Tensor,  # bf16 (T, I) out
         d_gate_shared_it: cute.Tensor,  # bf16 (I, T) view of d_gate_shared
@@ -3029,7 +3428,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         d_y_sc_routed: cute.Tensor,  # e8m0 scales of d_y_fp8_routed
         d_y_fp8_t_routed: cute.Tensor,  # e4m3 (H, M)
         d_y_sc_t_routed: cute.Tensor,  # e8m0 scales of d_y_fp8_t_routed
-        d_hidden_routed: cute.Tensor,  # bf16 (M, I) out
+        d_hidden_routed: cute.Tensor,  # bf16 (M, I), not written (dH stays in the Down dgrad epilogue)
         d_x_routed: cute.Tensor,  # bf16 (M, H) out
         d_gate_fp8_routed: cute.Tensor,  # e4m3 (M, I) out
         d_gate_sc_routed: cute.Tensor,  # e8m0 scales of d_gate_fp8_routed
@@ -3044,7 +3443,9 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         d_w_routed_down: cute.Tensor,  # bf16 (H, I, E) view of the (E, H, I) out
         router_weights: cute.Tensor,  # f32 (schedule capacity,): every routed row's router weight
         d_router_weight_partials: cute.Tensor,  # f32 (M, I / 128)
-        router_weights_ready: cute.Tensor,  # int32 counter (macrobatches,): word 0 = the comm CTAs' barrier after the router-weight preload
+        # int32 counter (macrobatches,): word 0 = the comm CTAs' barrier after the router-weight preload; the C++
+        # backend uses one word per macrobatch
+        router_weights_ready: cute.Tensor,
         d_y_routed_ready: cute.Tensor,  # int32 counter (minibatches + macrobatches,): + the stream's head words
         d_hidden_ready: cute.Tensor,  # int32 counter (row blocks x column blocks,)
         d_gate_up_ready: cute.Tensor,  # int32 counter (row blocks,)
@@ -3054,7 +3455,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         replayed_hidden_ready: cute.Tensor,  # int32 counter (routed row blocks,)
         routed_buffers_done: cute.Tensor,  # int32 counter (minibatches,): ring slot g's routed readers
         wgrad_segment_done: cute.Tensor,  # int32 counter (3 x E x routed weight tiles,): the per-tile Wgrad order
-        wgrad_read_consumed: cute.Tensor,  # int32 counter (minibatches,): ring slot g's Wgrad readers
+        wgrad_read_consumed: cute.Tensor,  # int32 counter (2 x minibatches,): slot g's Wgrad readers, SwiGLU words
         reverse_dispatch_done: cute.Tensor,  # int32 counter (minibatches,): ring slot g's dX rows pushed
         # The decoder metadata (the BF16 backward's builder, launched before the mega): per minibatch the experts
         # its rows overlap and the expert x macrobatch segments completed in it (prefixes), the segments' experts;
@@ -3091,6 +3492,10 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         # The Up half's first row inside a combined FC1 weight-gradient buffer -- the caller's
         # main_grad, or this call's own -- 0 when Gate and Up have separate buffers.
         main_grad_up_row_offset: Int32,
+        # This kernel's claim counter (_task_claim: one int32, 0 between launches) and the clusters the
+        # device holds at once, which the grid does not exceed.
+        task_claim: cute.Tensor,
+        max_clusters: Int32,
         stream: cuda.CUstream,
     ) -> None:
         """The backward's launches on ``stream``: the tensormap prologue, the split-weight descriptor
@@ -3128,6 +3533,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             schedule_peer_token_idx,
             num_tokens,
             tokens_per_expert,
+            valid_tokens_per_expert,
             x_shared,
             x_shared_ht,
             d_y_shared,
@@ -3219,6 +3625,8 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             routed_descriptors,
             build_descriptors,
             main_grad_up_row_offset,
+            task_claim,
+            max_clusters,
             stream,
         )
 
@@ -3233,6 +3641,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         schedule_peer_token_idx: cute.Tensor,
         num_tokens: cute.Tensor,
         tokens_per_expert: cute.Tensor,
+        valid_tokens_per_expert: cute.Tensor,
         x_shared: cute.Tensor,
         x_shared_ht: cute.Tensor,
         d_y_shared: cute.Tensor,
@@ -3324,8 +3733,11 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         routed_descriptors: cute.Tensor,
         build_descriptors: Int32,
         main_grad_up_row_offset: Int32,
+        task_claim: cute.Tensor,
+        max_clusters: Int32,
         stream: cuda.CUstream,
         e4m3_context: Optional[tuple] = None,
+        shared_mxfp8_extras: Optional[tuple] = None,
     ) -> None:
         """Host half: collectives, TMA atoms (``_B`` / ``_S`` lists), the capacity grid, the launches.
 
@@ -3348,8 +3760,12 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             # and the readiness counters' offset past the shared row blocks.  A routed-only layer
             # has none.
             num_local_tokens = Int32(0)
-        abt.configure(d_y_shared, w_shared_down_ih, d_hidden_shared)
-        atb.configure(d_y_shared_ht, hidden_shared_it, d_w_shared_down)
+        if cutlass.const_expr(self.SHARED_MXFP8):
+            abt.configure(d_x_shared, d_x_shared, d_hidden_shared)
+            atb.configure(d_x_shared, d_x_shared, d_w_shared_down)
+        else:
+            abt.configure(d_y_shared, w_shared_down_ih, d_hidden_shared)
+            atb.configure(d_y_shared_ht, hidden_shared_it, d_w_shared_down)
         # w_routed_gate is the rowwise weight, K-major whichever layout the transposed ones are in.
         # One expert's matrix: split allocations are that already, grouped ones slice the L mode.
         gate_one = w_routed_gate
@@ -3398,32 +3814,195 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         def tile_pair(op, tensor, columns):
             return cpasync.make_tiled_tma_atom(op, tensor, cute.make_layout((SWIGLU_TILE, columns), stride=(columns, 1)), (SWIGLU_TILE, columns))
 
-        for position, tensor in ((_B.SH_A_D_Y, d_y_shared), (_B.SH_A_D_GATE, d_gate_shared), (_B.SH_A_D_UP, d_up_shared)):
-            pairs[position] = a_pair(abt, abt_a_layout, tensor)
-        for position, tensor in ((_B.SH_B_DOWN, w_shared_down_ih), (_B.SH_B_GATE, w_shared_gate_hi), (_B.SH_B_UP, w_shared_up_hi)):
-            pairs[position] = b_pair(abt, abt_b_layout, tensor)
-        pairs[_B.SH_D_D_HIDDEN] = epi_pair(abt, d_hidden_shared, "store")
-        pairs[_B.SH_D_D_X] = epi_pair(abt, d_x_shared, "store")
-        for position, tensor in ((_B.SH_WA_D_Y, d_y_shared_ht), (_B.SH_WA_D_GATE, d_gate_shared_it), (_B.SH_WA_D_UP, d_up_shared_it)):
-            pairs[position] = a_pair(atb, atb_a_layout, tensor)
-        pairs[_B.SH_WB_HIDDEN] = b_pair(atb, atb_b_layout, hidden_shared_it)
-        pairs[_B.SH_WB_X] = b_pair(atb, atb_b_layout, x_shared_ht)
-        for position, tensor in ((_B.SH_WD_DOWN, d_w_shared_down), (_B.SH_WD_GATE, d_w_shared_gate), (_B.SH_WD_UP, d_w_shared_up)):
-            pairs[position] = epi_pair(atb, tensor, "store")
-        if self.accumulate_wgrad:
-            for position, tensor in ((_B.SH_WD_DOWN_ADD, d_w_shared_down), (_B.SH_WD_GATE_ADD, d_w_shared_gate), (_B.SH_WD_UP_ADD, d_w_shared_up)):
-                pairs[position] = epi_pair(atb, tensor, "add")
-        # The SwiGLU-backward tiles (swizzled 128 x 128, two stages).
-        swiglu_bwd_layout = utils.make_smem_layout_epi(BFloat16, LayoutEnum.ROW_MAJOR, (SWIGLU_TILE, SWIGLU_TILE), SWIGLU_BWD_STAGES)
-        swiglu_tile_layout = cute.select(swiglu_bwd_layout, mode=[0, 1])
-        for position, tensor, op in (
-            (_B.SH_L_GATE, gate_shared, cpasync.CopyBulkTensorTileG2SOp()),
-            (_B.SH_L_UP, up_shared, cpasync.CopyBulkTensorTileG2SOp()),
-            (_B.SH_L_D_HIDDEN, d_hidden_shared, cpasync.CopyBulkTensorTileG2SOp()),
-            (_B.SH_T_D_GATE, d_gate_shared, cpasync.CopyBulkTensorTileS2GOp()),
-            (_B.SH_T_D_UP, d_up_shared, cpasync.CopyBulkTensorTileS2GOp()),
-        ):
-            pairs[position] = cpasync.make_tiled_tma_atom(op, tensor, swiglu_tile_layout, (SWIGLU_TILE, SWIGLU_TILE))
+        routed_a_layout = cute.slice_(routed.a_smem_layout_staged, (None, None, None, 0))
+        routed_b_layout = cute.slice_(routed.b_smem_layout_staged, (None, None, None, 0))
+        sfa_layout = cute.slice_(routed.sfa_smem_layout_staged, (None, None, None, 0))
+        sfb_layout = cute.slice_(routed.sfb_smem_layout_staged, (None, None, None, 0))
+        sfa_op = sm100_utils.cluster_shape_to_tma_atom_A(routed.cluster_shape_mnk, routed.tiled_mma.thr_id)
+        sfb_op = sm100_utils.cluster_shape_to_tma_atom_SFB(routed.cluster_shape_mnk, routed.tiled_mma.thr_id)
+
+        sh_sf_atoms = None
+        sh_sf_tensors = None
+        sh_extra_tensors = None
+        sh_swiglu_t_atoms = None
+        sh_swiglu_t_tensors = None
+        if cutlass.const_expr(self.SHARED_MXFP8):
+            for position, tensor in (
+                (_B.SH_A_D_Y, d_y_shared),
+                (_B.SH_A_D_GATE, d_gate_shared),
+                (_B.SH_A_D_UP, d_up_shared),
+                (_B.SH_WA_D_Y, d_y_shared_ht),
+                (_B.SH_WA_D_GATE, d_gate_shared_it),
+                (_B.SH_WA_D_UP, d_up_shared_it),
+            ):
+                pairs[position] = a_pair(routed, routed_a_layout, tensor)
+            for position, tensor in (
+                (_B.SH_B_DOWN, w_shared_down_ih),
+                (_B.SH_B_GATE, w_shared_gate_hi),
+                (_B.SH_B_UP, w_shared_up_hi),
+                (_B.SH_WB_HIDDEN, hidden_shared_it),
+                (_B.SH_WB_X, x_shared_ht),
+            ):
+                pairs[position] = b_pair(routed, routed_b_layout, tensor)
+            pairs[_B.SH_D_D_HIDDEN] = epi_pair(abt, d_hidden_shared, "store")
+            pairs[_B.SH_D_D_X] = epi_pair(abt, d_x_shared, "store")
+            for position, tensor in ((_B.SH_WD_DOWN, d_w_shared_down), (_B.SH_WD_GATE, d_w_shared_gate), (_B.SH_WD_UP, d_w_shared_up)):
+                pairs[position] = epi_pair(atb if self.accumulate_wgrad else abt, tensor, "store")
+            if self.accumulate_wgrad:
+                for position, tensor in ((_B.SH_WD_DOWN_ADD, d_w_shared_down), (_B.SH_WD_GATE_ADD, d_w_shared_gate), (_B.SH_WD_UP_ADD, d_w_shared_up)):
+                    pairs[position] = epi_pair(atb, tensor, "add")
+            swiglu_bwd_layout = utils.make_smem_layout_epi(BFloat16, LayoutEnum.ROW_MAJOR, (SWIGLU_TILE, SWIGLU_TILE), SWIGLU_BWD_STAGES)
+            store_op, load_op = cpasync.CopyBulkTensorTileS2GOp(), cpasync.CopyBulkTensorTileG2SOp()
+            if cutlass.const_expr(self.E4M3_CONTEXT):
+                for position, op, tensor in (
+                    (_B.SH_L_GATE, load_op, gate_shared),
+                    (_B.SH_L_UP, load_op, up_shared),
+                    (_B.SH_L_D_HIDDEN, load_op, d_hidden_shared),
+                    (_B.SH_T_D_GATE, store_op, d_gate_shared),
+                    (_B.SH_T_D_UP, store_op, d_up_shared),
+                ):
+                    pairs[position] = tile_pair(op, tensor, SWIGLU_TILE)
+                t_gate_pair = tile_pair(store_op, d_gate_shared_it, SWIGLU_TILE)
+                t_up_pair = tile_pair(store_op, d_up_shared_it, SWIGLU_TILE)
+                sh_swiglu_t_atoms = [t_gate_pair[0], t_up_pair[0]]
+                sh_swiglu_t_tensors = [t_gate_pair[1], t_up_pair[1]]
+            else:
+                # Unused under BF16 context (fused SHARED_DOWN_DGRAD epilogue); keep valid placeholder atoms.
+                for position, op in (
+                    (_B.SH_L_GATE, load_op),
+                    (_B.SH_L_UP, load_op),
+                    (_B.SH_L_D_HIDDEN, load_op),
+                    (_B.SH_T_D_GATE, store_op),
+                    (_B.SH_T_D_UP, store_op),
+                ):
+                    pairs[position] = tile_pair(op, d_hidden_shared, SWIGLU_TILE)
+            (
+                d_y_sc_sh,
+                d_y_sc_t_sh,
+                x_sc_t_sh,
+                hidden_sc_t_sh,
+                w_sh_down_t_sc,
+                w_sh_gate_t_sc,
+                w_sh_up_t_sc,
+                d_gate_sc_sh,
+                d_gate_sc_t_sh,
+                d_up_sc_sh,
+                d_up_sc_t_sh,
+            ) = shared_mxfp8_extras[:11]
+            sf_pairs = (
+                [
+                    cute.nvgpu.make_tiled_tma_atom_A(
+                        sfa_op,
+                        mxgemm.scale_operand(sc, t.shape),
+                        sfa_layout,
+                        routed.mma_tiler,
+                        routed.tiled_mma,
+                        routed.cluster_layout_vmnk.shape,
+                        internal_type=cutlass.Int16,
+                    )
+                    for sc, t in ((d_y_sc_sh, d_y_shared), (d_gate_sc_sh, d_gate_shared), (d_up_sc_sh, d_up_shared))
+                ]
+                + [
+                    cute.nvgpu.make_tiled_tma_atom_B(
+                        sfb_op,
+                        mxgemm.scale_operand(sc, t.shape),
+                        sfb_layout,
+                        routed.mma_tiler_sfb,
+                        routed.tiled_mma_sfb,
+                        routed.cluster_layout_sfb_vmnk.shape,
+                        internal_type=cutlass.Int16,
+                    )
+                    for sc, t in ((w_sh_down_t_sc, w_shared_down_ih), (w_sh_gate_t_sc, w_shared_gate_hi), (w_sh_up_t_sc, w_shared_up_hi))
+                ]
+                + [
+                    cute.nvgpu.make_tiled_tma_atom_A(
+                        sfa_op,
+                        mxgemm.scale_operand(sc, t.shape),
+                        sfa_layout,
+                        routed.mma_tiler,
+                        routed.tiled_mma,
+                        routed.cluster_layout_vmnk.shape,
+                        internal_type=cutlass.Int16,
+                    )
+                    for sc, t in ((d_y_sc_t_sh, d_y_shared_ht), (d_gate_sc_t_sh, d_gate_shared_it), (d_up_sc_t_sh, d_up_shared_it))
+                ]
+                + [
+                    cute.nvgpu.make_tiled_tma_atom_B(
+                        sfb_op,
+                        mxgemm.scale_operand(sc, t.shape),
+                        sfb_layout,
+                        routed.mma_tiler_sfb,
+                        routed.tiled_mma_sfb,
+                        routed.cluster_layout_sfb_vmnk.shape,
+                        internal_type=cutlass.Int16,
+                    )
+                    for sc, t in ((hidden_sc_t_sh, hidden_shared_it), (x_sc_t_sh, x_shared_ht))
+                ]
+            )
+            sh_sf_atoms = [p[0] for p in sf_pairs]
+            sh_sf_tensors = [p[1] for p in sf_pairs]
+            if cutlass.const_expr(self.E4M3_CONTEXT):
+                gate_sc_sh, up_sc_sh = shared_mxfp8_extras[11], shared_mxfp8_extras[12]
+                sh_extra_tensors = [
+                    d_gate_shared,
+                    d_up_shared,
+                    d_gate_sc_sh,
+                    d_up_sc_sh,
+                    d_gate_shared_it,
+                    d_up_shared_it,
+                    hidden_shared_it,
+                    d_gate_sc_t_sh,
+                    d_up_sc_t_sh,
+                    hidden_sc_t_sh,
+                    gate_shared,
+                    up_shared,
+                    gate_sc_sh,
+                    up_sc_sh,
+                    gate_shared,
+                    up_shared,
+                ]
+            else:
+                sh_extra_tensors = [
+                    d_gate_shared,
+                    d_up_shared,
+                    d_gate_sc_sh,
+                    d_up_sc_sh,
+                    d_gate_shared_it,
+                    d_up_shared_it,
+                    hidden_shared_it,
+                    d_gate_sc_t_sh,
+                    d_up_sc_t_sh,
+                    hidden_sc_t_sh,
+                    gate_shared,
+                    up_shared,
+                ]
+        else:
+            for position, tensor in ((_B.SH_A_D_Y, d_y_shared), (_B.SH_A_D_GATE, d_gate_shared), (_B.SH_A_D_UP, d_up_shared)):
+                pairs[position] = a_pair(abt, abt_a_layout, tensor)
+            for position, tensor in ((_B.SH_B_DOWN, w_shared_down_ih), (_B.SH_B_GATE, w_shared_gate_hi), (_B.SH_B_UP, w_shared_up_hi)):
+                pairs[position] = b_pair(abt, abt_b_layout, tensor)
+            pairs[_B.SH_D_D_HIDDEN] = epi_pair(abt, d_hidden_shared, "store")
+            pairs[_B.SH_D_D_X] = epi_pair(abt, d_x_shared, "store")
+            for position, tensor in ((_B.SH_WA_D_Y, d_y_shared_ht), (_B.SH_WA_D_GATE, d_gate_shared_it), (_B.SH_WA_D_UP, d_up_shared_it)):
+                pairs[position] = a_pair(atb, atb_a_layout, tensor)
+            pairs[_B.SH_WB_HIDDEN] = b_pair(atb, atb_b_layout, hidden_shared_it)
+            pairs[_B.SH_WB_X] = b_pair(atb, atb_b_layout, x_shared_ht)
+            for position, tensor in ((_B.SH_WD_DOWN, d_w_shared_down), (_B.SH_WD_GATE, d_w_shared_gate), (_B.SH_WD_UP, d_w_shared_up)):
+                pairs[position] = epi_pair(atb, tensor, "store")
+            if self.accumulate_wgrad:
+                for position, tensor in ((_B.SH_WD_DOWN_ADD, d_w_shared_down), (_B.SH_WD_GATE_ADD, d_w_shared_gate), (_B.SH_WD_UP_ADD, d_w_shared_up)):
+                    pairs[position] = epi_pair(atb, tensor, "add")
+            # The SwiGLU-backward tiles (swizzled 128 x 128, two stages).
+            swiglu_bwd_layout = utils.make_smem_layout_epi(BFloat16, LayoutEnum.ROW_MAJOR, (SWIGLU_TILE, SWIGLU_TILE), SWIGLU_BWD_STAGES)
+            swiglu_tile_layout = cute.select(swiglu_bwd_layout, mode=[0, 1])
+            for position, tensor, op in (
+                (_B.SH_L_GATE, gate_shared, cpasync.CopyBulkTensorTileG2SOp()),
+                (_B.SH_L_UP, up_shared, cpasync.CopyBulkTensorTileG2SOp()),
+                (_B.SH_L_D_HIDDEN, d_hidden_shared, cpasync.CopyBulkTensorTileG2SOp()),
+                (_B.SH_T_D_GATE, d_gate_shared, cpasync.CopyBulkTensorTileS2GOp()),
+                (_B.SH_T_D_UP, d_up_shared, cpasync.CopyBulkTensorTileS2GOp()),
+            ):
+                pairs[position] = cpasync.make_tiled_tma_atom(op, tensor, swiglu_tile_layout, (SWIGLU_TILE, SWIGLU_TILE))
         # The forward's swizzled SwiGLU tiles (three stages) for the replayed Gate / Up ring.
         swiglu_fwd_layout = utils.make_smem_layout_epi(BFloat16, LayoutEnum.ROW_MAJOR, (SWIGLU_TILE, SWIGLU_TILE), SWIGLU_FWD_STAGES)
         for position, tensor in ((_B.L_REPLAY_GATE, gate_routed), (_B.L_REPLAY_UP, up_routed)):
@@ -3431,12 +4010,6 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 cpasync.CopyBulkTensorTileG2SOp(), tensor, cute.select(swiglu_fwd_layout, mode=[0, 1]), (SWIGLU_TILE, SWIGLU_TILE)
             )
         # Routed e4m3 operands (K-major) and their scales.
-        routed_a_layout = cute.slice_(routed.a_smem_layout_staged, (None, None, None, 0))
-        routed_b_layout = cute.slice_(routed.b_smem_layout_staged, (None, None, None, 0))
-        sfa_layout = cute.slice_(routed.sfa_smem_layout_staged, (None, None, None, 0))
-        sfb_layout = cute.slice_(routed.sfb_smem_layout_staged, (None, None, None, 0))
-        sfa_op = sm100_utils.cluster_shape_to_tma_atom_A(routed.cluster_shape_mnk, routed.tiled_mma.thr_id)
-        sfb_op = sm100_utils.cluster_shape_to_tma_atom_SFB(routed.cluster_shape_mnk, routed.tiled_mma.thr_id)
         for position, tensor, scales in (
             (_B.A_X, x_fp8_routed, x_sc_routed),
             (_B.A_D_Y, d_y_fp8_routed, d_y_sc_routed),
@@ -3575,10 +4148,23 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 (_S.D_UP, d_up_sc_routed),
                 (_S.D_GATE_T, d_gate_sc_t_routed),
                 (_S.D_UP_T, d_up_sc_t_routed),
+                (_S.D_GATE_FP8, d_gate_fp8_routed),
+                (_S.D_UP_FP8, d_up_fp8_routed),
                 (_S.D_Y_FP8, d_y_fp8_routed),
                 (_S.D_Y_FP8_T, d_y_fp8_t_routed),
                 (_S.X_FP8, x_fp8_routed),
                 (_S.X_FP8_T, x_fp8_t_routed),
+                (_S.D_GATE_FP8_T, d_gate_fp8_t_routed),
+                (_S.D_UP_FP8_T, d_up_fp8_t_routed),
+                (_S.HIDDEN_FP8_T, hidden_fp8_t_routed),
+                (_S.GATE_BF16, gate_fp8_routed),
+                (_S.UP_BF16, up_fp8_routed),
+                (_S.GATE_SHARED, gate_shared),
+                (_S.UP_SHARED, up_shared),
+                (_S.D_GATE_SHARED, d_gate_shared),
+                (_S.D_UP_SHARED, d_up_shared),
+                (_S.REPLAY_GATE_BF16, gate_routed),
+                (_S.REPLAY_UP_BF16, up_routed),
             ):
                 scales[position] = tensor
         else:
@@ -3599,6 +4185,15 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 (_S.D_Y_FP8_T, d_y_fp8_t_routed),
                 (_S.X_FP8, x_fp8_routed),
                 (_S.X_FP8_T, x_fp8_t_routed),
+                (_S.D_GATE_FP8_T, d_gate_fp8_t_routed),
+                (_S.D_UP_FP8_T, d_up_fp8_t_routed),
+                (_S.HIDDEN_FP8_T, hidden_fp8_t_routed),
+                (_S.GATE_BF16, gate_routed),
+                (_S.UP_BF16, up_routed),
+                (_S.GATE_SHARED, gate_shared),
+                (_S.UP_SHARED, up_shared),
+                (_S.D_GATE_SHARED, d_gate_shared),
+                (_S.D_UP_SHARED, d_up_shared),
             ):
                 scales[position] = tensor
         # The two hiddens are the shared input's and d_x_routed's widths (the kernel reads the same tensors), the
@@ -3607,10 +4202,18 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         # transposed context), so the routed dX buffer, the same width, stands in.
         shared_hidden_size = Int32(x_shared.shape[1])
         routed_hidden_size = Int32(d_x_routed.shape[1])
-        # The launch grid covers the schedule's capacity; the kernel computes the clusters that have a task
-        # from the actual token count (_true_clusters) and the rest drain.
+        # The capacity: one cluster per task the schedule's capacity can have; the grid holds at most the clusters the
+        # device runs at once (_task_claim), the kernel counts the tasks from the actual token count (_true_clusters).
         _, _, _, shared, _, _, _, routed_tasks, _, replay, _, wgrad_matrix, _ = _task_counts(
-            num_local_tokens, shared_hidden_size, routed_hidden_size, intermediate_size, num_local_experts, minibatch_size, self.has_shared, self.has_tail
+            num_local_tokens,
+            shared_hidden_size,
+            routed_hidden_size,
+            intermediate_size,
+            num_local_experts,
+            minibatch_size,
+            self.has_shared,
+            self.has_tail,
+            False,
         )
         capacity_minibatches = _ceil_div_i32(schedule_capacity, minibatch_size)
         capacity_macrobatches = _ceil_div_i32(schedule_capacity, macrobatch_size)
@@ -3629,10 +4232,42 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 + (capacity_macrobatches - Int32(1)) * (macrobatch_size // minibatch_size) * replay
                 + wgrad
             )
-        scheduler_params = utils.ClcDynamicPersistentTileSchedulerParams((capacity_clusters * CLUSTER_SIZE, 1, 1), gemm.CLUSTER_SHAPE)
-        # The routed TMA descriptors into their global slots, read by the mega's producer K loops
-        # (ROUTED_TMA_POSITIONS).
-        self._write_tensormaps([pairs[position][0] for position in ROUTED_TMA_POSITIONS], tensormaps).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+        grid_clusters = cutlass.min(capacity_clusters, max_clusters)
+        # The routed (and, when SHARED_MXFP8, shared) TMA descriptors into their global slots.
+        if cutlass.const_expr(self.SHARED_MXFP8):
+            sh_ab_positions = (
+                _B.SH_A_D_Y,
+                _B.SH_A_D_GATE,
+                _B.SH_A_D_UP,
+                _B.SH_B_DOWN,
+                _B.SH_B_GATE,
+                _B.SH_B_UP,
+                _B.SH_WA_D_Y,
+                _B.SH_WA_D_GATE,
+                _B.SH_WA_D_UP,
+                _B.SH_WB_HIDDEN,
+                _B.SH_WB_X,
+            )
+            sh_d_positions = (
+                _B.SH_D_D_HIDDEN,
+                _B.SH_D_D_X,
+                _B.SH_WD_DOWN,
+                _B.SH_WD_GATE,
+                _B.SH_WD_UP,
+                *(
+                    _B.SH_WD_DOWN_ADD if self.accumulate_wgrad else _B.SH_WD_DOWN,
+                    _B.SH_WD_GATE_ADD if self.accumulate_wgrad else _B.SH_WD_GATE,
+                    _B.SH_WD_UP_ADD if self.accumulate_wgrad else _B.SH_WD_UP,
+                ),
+            )
+            sh_tm_atoms = [pairs[p][0] for p in sh_ab_positions] + list(sh_sf_atoms) + [pairs[p][0] for p in sh_d_positions]
+            self._write_tensormaps_full([pairs[position][0] for position in ROUTED_TMA_POSITIONS], sh_tm_atoms, tensormaps).launch(
+                grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+            )
+        else:
+            self._write_tensormaps([pairs[position][0] for position in ROUTED_TMA_POSITIONS], tensormaps).launch(
+                grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+            )
         # One descriptor array per routed operand the dgrad reads, filled by its own launch
         # before the mega kernel: that one is persistent, so every CTA would otherwise race to
         # write the same descriptors.
@@ -3689,7 +4324,8 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             routed.sfb_smem_layout_staged,
             swiglu_bwd_layout,
             swiglu_fwd_layout,
-            scheduler_params,
+            task_claim,
+            grid_clusters,
             x_peer_table,
             d_y_peer_table,
             d_x_peer_table,
@@ -3699,6 +4335,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             schedule_peer_token_idx,
             num_tokens,
             tokens_per_expert,
+            valid_tokens_per_expert,
             router_weights,
             d_router_weight_partials,
             d_x_routed,
@@ -3735,8 +4372,13 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             kernel_situ_beta2,
             kernel_routed_mn_mma,
             kernel_routed_mn_b_layout,
+            sh_sf_atoms,
+            sh_sf_tensors,
+            sh_extra_tensors,
+            sh_swiglu_t_atoms,
+            sh_swiglu_t_tensors,
         ).launch(
-            grid=(capacity_clusters * CLUSTER_SIZE, 1, 1),
+            grid=(grid_clusters * CLUSTER_SIZE, 1, 1),
             block=(THREADS_PER_CTA, 1, 1),
             cluster=gemm.CLUSTER_SHAPE,
             smem=MXFP8_BWD_SHARED_MEMORY_BYTES,
@@ -3768,6 +4410,16 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         with cute.arch.elect_one():  # the launch is one warp
             for slot, position in enumerate(ROUTED_TMA_POSITIONS):
                 cpasync.copy_tensormap(atoms[slot], _tensormap_ptr(tensormaps, position, cute.AddressSpace.gmem))
+            cpasync.fence_tma_desc_release()
+
+    @cute.kernel
+    def _write_tensormaps_full(self, routed_atoms: list[cute.CopyAtom], shared_atoms: list[cute.CopyAtom], tensormaps: cute.Tensor):
+        """Prologue launch for ``SHARED_MXFP8 = True``: copies both routed (38) and shared (30) TMA descriptors."""
+        with cute.arch.elect_one():
+            for slot, position in enumerate(ROUTED_TMA_POSITIONS):
+                cpasync.copy_tensormap(routed_atoms[slot], _tensormap_ptr(tensormaps, position, cute.AddressSpace.gmem))
+            for slot in cutlass.range_constexpr(SHARED_TENSORMAPS):
+                cpasync.copy_tensormap(shared_atoms[slot], _sh_tensormap_ptr(tensormaps, slot, cute.AddressSpace.gmem))
             cpasync.fence_tma_desc_release()
 
     @cute.jit
@@ -3803,6 +4455,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         d_add: cutlass.Constexpr[int] = -1,
         is_wgrad: cutlass.Constexpr[bool] = False,
         b_weight: cutlass.Constexpr[bool] = False,
+        dswiglu: Optional[list] = None,
     ):
         """One routed GEMM call site: operand ``a`` x ``b`` (expert slice when the B operand is a
         weight) into ``d``; ``a2`` / ``b2``: dgrad Gate+Up's second pair; ``d_add``: Wgrad's
@@ -3811,7 +4464,8 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         first, wgrad_begin, wgrad_end, padded_end)`` (the last three: a Wgrad's expert K bounds and the padded end
         of its rows, for the segment order and the ring-slot retirement); ``states``: the six
         pipeline states, returned advanced.  ``b_weight``: B is a transposed routed weight, so it is MN-major when
-        the columnwise payload is TransformerEngine's native one."""
+        the columnwise payload is TransformerEngine's native one.  ``dswiglu`` (routed Down dgrad with the BF16
+        context): the fused SwiGLU backward's operands (``_run_routed_gemm``)."""
         (
             epi_mma,
             routed_mma,
@@ -3940,6 +4594,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         b_mn_major = b_weight and self.native_columnwise
         b_mma = routed_mn_mma if b_mn_major else routed_mma
         sB_operand = sB_mn if b_mn_major else sB
+        d_store_desc = _tensormap_ptr(tensormaps, d) if cutlass.const_expr(dswiglu is None) else None
         return self._run_routed_gemm(
             epi_mma,
             routed_mma,
@@ -4023,8 +4678,336 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             b2_desc_ptr=b2_desc,
             sfb2_desc_ptr=sfb2_desc,
             d_desc_ptr=d_desc,
+            d_store_desc_ptr=d_store_desc,
             d_row_tile_offset=d_row_tile_offset,
+            dswiglu=dswiglu,
             **wgrad_args,
+        )
+
+    @cute.jit
+    def _routed_wgrad_gemm(
+        self, atoms: list[cute.CopyAtom], tensors: list[cute.Tensor], expert: Int32, ctx: list[object], task: list[object], states: list[object]
+    ):
+        """Unified routed Wgrad call site (Down / Gate / Up share one _run_routed_gemm instantiation).
+
+        All three Wgrad matrices share the exact same tile shapes, SMEM layouts, K-major e4m3 operands,
+        scale-factor layouts, and D epilogue schemas; only the global TMA descriptor slots (in ``tensormaps``
+        or split ``routed_descriptors``) and combined-FC1 ``d_row_tile_offset`` vary by runtime ``kind``.
+        """
+        (
+            epi_mma,
+            routed_mma,
+            routed_mma_sfb,
+            cluster_layout_vmnk,
+            cluster_layout_sfb_vmnk,
+            sA,
+            sB,
+            sSFA,
+            sSFB,
+            sD,
+            epi_tile,
+            arena,
+            acc_ptr,
+            ab_pipeline,
+            sf_pipeline,
+            acc_pipeline,
+            thread,
+            warp,
+            cta_rank,
+            num_tokens,
+            d_y_routed_ready,
+            d_gate_up_ready,
+            replayed_x_routed_ready,
+            replayed_hidden_ready,
+            d_hidden_ready,
+            d_x_routed_ready,
+            replayed_gate_up_ready,
+            routed_buffers_done,
+            num_local_tokens,
+            hidden_size,
+            intermediate_size,
+            macrobatch_size,
+            minibatch_size,
+            tensormaps,
+            descriptors,
+            num_experts,
+            atb_mma,
+            sD_atb,
+            atb_epi_tile,
+            up_row_offset,
+            main_grad_up_row_offset,
+            routed_mn_mma,
+            sB_mn,
+            wgrad_segment_done,
+            wgrad_read_consumed,
+        ) = ctx
+        kind, macro, generation, row, column, k_start, k_end, first, wgrad_begin, wgrad_end, padded_end = task
+        if cutlass.const_expr(self.accumulate_wgrad):
+            epi_mma, sD, epi_tile = atb_mma, sD_atb, atb_epi_tile
+        wgrad_m = kind - Int32(ROUTED_WGRAD_DOWN)  # 0 = Down, 1 = Gate, 2 = Up
+        a_pos = Int32(_B.A_D_Y_T) + wgrad_m
+        b_pos = Int32(_B.B_HIDDEN_T) + cutlass.min(wgrad_m, Int32(1))
+        d_store_desc = _tensormap_ptr(tensormaps, Int32(_B.D_W_DOWN) + wgrad_m)
+        if cutlass.const_expr(self.split_main_grads):
+            d_tensor = tensors[_B.D_W_DOWN]
+            d_add_tensor = tensors[_B.D_W_DOWN_ADD]
+            d_add_desc = routed_descriptors_pkg.descriptor_argument(
+                routed_descriptors_pkg.operand_descriptors(descriptors, num_experts, Int32(SPLIT_OPERANDS) + wgrad_m), expert
+            )
+        else:
+            d_tensor = tensors[_B.D_W_DOWN][None, None, expert]
+            d_add_tensor = tensors[_B.D_W_DOWN_ADD][None, None, expert]
+            d_add_desc = _tensormap_ptr(tensormaps, Int32(_B.D_W_DOWN_ADD) + wgrad_m)
+        d_row_tile_offset = None
+        if cutlass.const_expr(self.accumulate_wgrad):
+            d_row_tile_offset = Int32(kind == Int32(ROUTED_WGRAD_UP)) * (main_grad_up_row_offset // Int32(gemm.CTA_M))
+        ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = states
+        # Use Down's atoms/tensors as coordinate templates; all TMA copies take runtime tma_desc_ptr.
+        a_tpl, b_tpl = _B.A_D_Y_T, _B.B_HIDDEN_T
+        return self._run_routed_gemm(
+            epi_mma,
+            routed_mma,
+            routed_mma,
+            routed_mma_sfb,
+            cluster_layout_vmnk,
+            cluster_layout_sfb_vmnk,
+            atoms[a_tpl],
+            tensors[a_tpl],
+            atoms[b_tpl],
+            tensors[b_tpl],
+            atoms[a_tpl + SFA_OF],
+            tensors[a_tpl + SFA_OF],
+            atoms[b_tpl + SFB_OF],
+            tensors[b_tpl + SFB_OF],
+            atoms[a_tpl],
+            tensors[a_tpl],
+            atoms[b_tpl],
+            tensors[b_tpl],
+            atoms[a_tpl + SFA_OF],
+            tensors[a_tpl + SFA_OF],
+            atoms[b_tpl + SFB_OF],
+            tensors[b_tpl + SFB_OF],
+            atoms[_B.D_W_DOWN],
+            d_tensor,
+            None,
+            sA,
+            sB,
+            sSFA,
+            sSFB,
+            sD,
+            epi_tile,
+            arena,
+            acc_ptr,
+            ab_pipeline,
+            sf_pipeline,
+            acc_pipeline,
+            ab_producer,
+            ab_consumer,
+            sf_producer,
+            sf_consumer,
+            acc_producer,
+            acc_consumer,
+            thread,
+            warp,
+            cta_rank,
+            kind,
+            macro,
+            generation,
+            row,
+            column,
+            k_start,
+            k_end,
+            first,
+            num_tokens,
+            d_y_routed_ready,
+            d_gate_up_ready,
+            replayed_x_routed_ready,
+            replayed_hidden_ready,
+            d_hidden_ready,
+            d_x_routed_ready,
+            replayed_gate_up_ready,
+            routed_buffers_done,
+            num_local_tokens,
+            hidden_size,
+            intermediate_size,
+            macrobatch_size,
+            minibatch_size,
+            True,
+            False,
+            tensormaps,
+            a_pos,
+            b_pos,
+            -1,
+            -1,
+            atoms[_B.D_W_DOWN_ADD],
+            d_add_tensor,
+            False,
+            d_desc_ptr=d_add_desc,
+            d_store_desc_ptr=d_store_desc,
+            d_row_tile_offset=d_row_tile_offset,
+            wgrad_segment_done=wgrad_segment_done,
+            wgrad_read_consumed=wgrad_read_consumed,
+            wgrad_expert=expert,
+            wgrad_begin=wgrad_begin,
+            wgrad_end=wgrad_end,
+            wgrad_padded_end=padded_end,
+            wgrad_experts=num_experts,
+        )
+
+    @cute.jit
+    def _routed_replay_gemm(
+        self, atoms: list[cute.CopyAtom], tensors: list[cute.Tensor], expert: Int32, ctx: list[object], task: list[object], states: list[object]
+    ):
+        """Unified Replay Gate / Up call site for BF16 Gate/Up context (2-into-1 _run_routed_gemm)."""
+        (
+            epi_mma,
+            routed_mma,
+            routed_mma_sfb,
+            cluster_layout_vmnk,
+            cluster_layout_sfb_vmnk,
+            sA,
+            sB,
+            sSFA,
+            sSFB,
+            sD,
+            epi_tile,
+            arena,
+            acc_ptr,
+            ab_pipeline,
+            sf_pipeline,
+            acc_pipeline,
+            thread,
+            warp,
+            cta_rank,
+            num_tokens,
+            d_y_routed_ready,
+            d_gate_up_ready,
+            replayed_x_routed_ready,
+            replayed_hidden_ready,
+            d_hidden_ready,
+            d_x_routed_ready,
+            replayed_gate_up_ready,
+            routed_buffers_done,
+            num_local_tokens,
+            hidden_size,
+            intermediate_size,
+            macrobatch_size,
+            minibatch_size,
+            tensormaps,
+            descriptors,
+            num_experts,
+            atb_mma,
+            sD_atb,
+            atb_epi_tile,
+            up_row_offset,
+            main_grad_up_row_offset,
+            routed_mn_mma,
+            sB_mn,
+            wgrad_segment_done,
+            wgrad_read_consumed,
+        ) = ctx
+        kind, macro, generation, row, column, k_start, k_end, first, wgrad_begin, wgrad_end, padded_end = task
+        is_up = Int32(kind == Int32(REPLAY_UP))
+        b_pos = Int32(_B.B_GATE) + is_up
+        d_store_desc = _tensormap_ptr(tensormaps, Int32(_B.D_GATE) + is_up)
+        b_desc = None
+        sfb_desc = None
+        if cutlass.const_expr(self.split_weights):
+            b_tensor = tensors[_B.B_GATE]
+            sfb = tensors[_B.B_GATE + SFB_OF]
+            b_desc = routed_descriptors_pkg.descriptor_argument(routed_descriptors_pkg.operand_descriptors(descriptors, num_experts, is_up), expert)
+            sfb_desc = routed_descriptors_pkg.descriptor_argument(
+                routed_descriptors_pkg.operand_descriptors(descriptors, num_experts, Int32(5) + is_up), expert
+            )
+        else:
+            b_tensor = tensors[_B.B_GATE][None, None, expert]
+            sfb = tensors[_B.B_GATE + SFB_OF][None, None, expert]
+        b_row_offset = is_up * up_row_offset
+        b_tensor = cute.domain_offset((b_row_offset, Int32(0)), b_tensor)
+        sfb = cute.domain_offset((b_row_offset, Int32(0)), sfb)
+        ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = states
+        a_tpl, b_tpl = _B.A_X, _B.B_GATE
+        return self._run_routed_gemm(
+            epi_mma,
+            routed_mma,
+            routed_mma,
+            routed_mma_sfb,
+            cluster_layout_vmnk,
+            cluster_layout_sfb_vmnk,
+            atoms[a_tpl],
+            tensors[a_tpl],
+            atoms[b_tpl],
+            b_tensor,
+            atoms[a_tpl + SFA_OF],
+            tensors[a_tpl + SFA_OF],
+            atoms[b_tpl + SFB_OF],
+            sfb,
+            atoms[a_tpl],
+            tensors[a_tpl],
+            atoms[b_tpl],
+            b_tensor,
+            atoms[a_tpl + SFA_OF],
+            tensors[a_tpl + SFA_OF],
+            atoms[b_tpl + SFB_OF],
+            sfb,
+            atoms[_B.D_GATE],
+            tensors[_B.D_GATE],
+            None,
+            sA,
+            sB,
+            sSFA,
+            sSFB,
+            sD,
+            epi_tile,
+            arena,
+            acc_ptr,
+            ab_pipeline,
+            sf_pipeline,
+            acc_pipeline,
+            ab_producer,
+            ab_consumer,
+            sf_producer,
+            sf_consumer,
+            acc_producer,
+            acc_consumer,
+            thread,
+            warp,
+            cta_rank,
+            kind,
+            macro,
+            generation,
+            row,
+            column,
+            k_start,
+            k_end,
+            first,
+            num_tokens,
+            d_y_routed_ready,
+            d_gate_up_ready,
+            replayed_x_routed_ready,
+            replayed_hidden_ready,
+            d_hidden_ready,
+            d_x_routed_ready,
+            replayed_gate_up_ready,
+            routed_buffers_done,
+            num_local_tokens,
+            hidden_size,
+            intermediate_size,
+            macrobatch_size,
+            minibatch_size,
+            False,
+            False,
+            tensormaps,
+            _B.A_X,
+            b_pos,
+            -1,
+            -1,
+            None,
+            None,
+            False,
+            b_desc_ptr=b_desc,
+            sfb_desc_ptr=sfb_desc,
+            d_store_desc_ptr=d_store_desc,
         )
 
     @cute.kernel
@@ -4053,7 +5036,8 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         sfb_layout: cute.Layout,
         swiglu_bwd_layout: cute.ComposedLayout,
         swiglu_fwd_layout: cute.ComposedLayout,
-        scheduler_params: utils.ClcDynamicPersistentTileSchedulerParams,
+        task_claim: cute.Tensor,
+        grid_clusters: Int32,
         x_peer_table: cute.Tensor,
         d_y_peer_table: cute.Tensor,
         d_x_peer_table: cute.Tensor,
@@ -4063,6 +5047,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         schedule_peer_token_idx: cute.Tensor,
         num_tokens_tensor: cute.Tensor,
         tokens_per_expert: cute.Tensor,
+        valid_tokens_per_expert: cute.Tensor,
         router_weights: cute.Tensor,
         d_router_weight_partials: cute.Tensor,
         d_x_routed: cute.Tensor,
@@ -4107,11 +5092,16 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         situ_beta2,
         routed_mn_mma,
         routed_mn_b_layout,
+        sh_sf_atoms,
+        sh_sf_tensors,
+        sh_extra_tensors,
+        sh_swiglu_t_atoms,
+        sh_swiglu_t_tensors,
     ):
         """The mega kernel.  The first ``num_comm_sms / 2`` clusters run the communication prefix
-        (``_run_mxfp8_comm_prefix``); every other cluster takes compute tasks from the CLC scheduler
-        (``_decode_mxfp8_task``) while the scheduled cluster index is below ``_true_clusters``, then
-        drains the capacity tail of the grid.  Tasks wait on the readiness counters for their operands and
+        (``_run_mxfp8_comm_prefix``); every other cluster claims compute tasks in order from the claim counter
+        (``_task_claim``, ``_task_stream.stream_decode``) until a claim passes the true task count (``_true_clusters``);
+        the grid holds no capacity tail.  Tasks wait on the readiness counters for their operands and
         arrive on them after their stores complete."""
         _B, _S = self.POSITIONS
         thread = cute.arch.thread_idx()[0]
@@ -4134,27 +5124,37 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             minibatch_size,
             completed_segment_offsets,
         )
+        # The atomic claim (_task_claim): claims 0 .. true_tasks - 1 are the compute tasks in order; every claiming
+        # cluster (COMM_CLUSTERS_CLAIM: the communication clusters too, once their stream is done) ends with one failing
+        # claim, and the last claim of the launch resets the counter (_task_claim_device.claim_range).
+        true_tasks = true_clusters - comm_clusters
+        first_claimer, last_claim = claim_range(true_tasks, grid_clusters, comm_clusters, self.COMM_CLUSTERS_CLAIM)
         storage = utils.SmemAllocator().allocate(_Mxfp8BwdSharedStorage)
         arena = storage.arena.data_ptr().align(min_align=1024)
         swiglu_fwd_barriers = storage.swiglu_fwd_mbarriers.data_ptr()
         swiglu_bwd_barriers = storage.swiglu_bwd_mbarriers.data_ptr()
         stream_mbarriers = storage.stream_mbarriers.data_ptr()
-        clc_drain_responses = storage.clc_drain_responses.data_ptr()
         # Dynamic regions capture typed pointers, not the Python storage object.
         ab_mbarriers = storage.ab_full.data_ptr()
         acc_mbarriers = storage.acc_full.ptr
         sf_mbarriers = storage.sf_full.data_ptr()
-        clc_mbarriers = storage.clc_mbarriers.data_ptr()
-        clc_drain_mbarriers = storage.clc_drain_mbarriers.data_ptr()
-        clc_response = storage.clc_response.data_ptr()
+        claim_mbarriers = storage.claim_mbarriers.data_ptr()
+        claim_response = storage.claim_response.data_ptr()
+        task_info_mbarriers = storage.task_info_mbarriers.data_ptr()
+        task_info_ptr = storage.task_info.data_ptr()
+        task_taken_ptr = storage.task_info_taken.data_ptr()
         tmem_address = storage.tmem_address.ptr
         tmem_dealloc_mbarrier = storage.tmem_dealloc.ptr
-        # The BF16 forward's per-CTA expert table (_persistent_bf16_fwd_mega, TaskDecode): the routed GEMM
-        # tasks' owner decode and Wgrad K ranges read it instead of scanning tokens_per_expert in global
-        # memory.  The MXFP8 backward's rows are 256-aligned, so the forward's row-block table serves
-        # the backward as well.
-        s_expert_cu_end = cute.make_tensor(storage.expert_cu_end.data_ptr(), cute.make_layout(EXPERT_TABLE_CAP))
-        expert_stride, expert_groups = _build_expert_cu_end(tokens_per_expert, s_expert_cu_end, self.task_decode, thread)
+        # The scheduler warp's expert cursors (_task_stream cursor bank): the routed GEMM tasks' owner decode and
+        # the Wgrad K ranges move them over tokens_per_expert / valid_tokens_per_expert; no per-CTA table.  The
+        # barrier the former table build ended with stays.
+        cursor_bank = cute.make_tensor(storage.cursor_bank.data_ptr(), cute.make_layout(_CURSOR_BANK_WORDS))
+        expert_table = None
+        if cutlass.const_expr(self.task_decode == TaskDecode.SMEM_BINARY):
+            # The expert table the cursors search; the scheduler warp fills it before its first decode
+            # (_task_stream.decoder_prepare).
+            expert_table = cute.make_tensor(storage.expert_table.data_ptr(), cute.make_layout(EXPERT_TABLE_CAP))
+        cute.arch.sync_threads()
         if cutlass.const_expr(self.split_weights):
             # Once per CTA, before any task: the routed descriptors are built by the launch that
             # precedes this kernel and do not change while it runs.
@@ -4162,8 +5162,6 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 routed_descriptors_pkg.acquire_descriptors(
                     routed_descriptors_pkg.operand_descriptors(routed_descriptors, num_local_experts, operand), num_local_experts
                 )
-        # The Wgrad K ranges stop at each expert's valid rows (table tail; -1 = padded range).
-        valid_end_offset = _write_expert_valid_ends(schedule_peer_rank, s_expert_cu_end, num_local_experts, self.task_decode, thread)
         if cluster_index < comm_clusters:
             self._run_mxfp8_comm_prefix(
                 x_peer_table,
@@ -4201,7 +5199,14 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 minibatch_size,
                 num_comm_sms,
             )
-        elif cluster_index < true_clusters:
+            # The stream's buffers in the arena become GEMM staging: order this thread's generic-proxy accesses
+            # before the TMA (async-proxy) writes that follow; the cluster barrier after the pipeline setup below
+            # is where both CTAs of the cluster are past their stream.
+            cute.arch.fence_proxy("async.shared", space="cta")
+        if cluster_index >= first_claimer and cluster_index < grid_clusters:
+            # Every claiming cluster of the grid (no capacity tail is launched), a communication cluster
+            # (COMM_CLUSTERS_CLAIM) once its stream is done: its scheduler warp has to claim, at least the one failing
+            # claim the counter's reset counts on, even with no task left.
             ab_pipeline = PipelineTmaUmma.create(
                 num_stages=gemm.AB_STAGES,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
@@ -4230,29 +5235,36 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 defer_sync=True,
             )
             if thread == Int32(0):
-                for stage in cutlass.range_constexpr(SWIGLU_FWD_STAGES):
-                    cute.arch.mbarrier_init(swiglu_fwd_barriers + stage, 1)
-                for stage in cutlass.range_constexpr(SWIGLU_BWD_STAGES):
-                    cute.arch.mbarrier_init(swiglu_bwd_barriers + stage, 1)
-            clc_layout = cute.make_layout((1, CLUSTER_SIZE, 1, 1))
-            clc_pipeline = pipeline.PipelineClcFetchAsync.create(
-                barrier_storage=clc_mbarriers,
+                if cutlass.const_expr(self.E4M3_CONTEXT):
+                    for stage in cutlass.range_constexpr(SWIGLU_FWD_STAGES):
+                        cute.arch.mbarrier_init(swiglu_fwd_barriers + stage, 1)
+                if cutlass.const_expr(self.E4M3_CONTEXT):
+                    for stage in cutlass.range_constexpr(SWIGLU_BWD_STAGES):
+                        cute.arch.mbarrier_init(swiglu_bwd_barriers + stage, 1)
+            claim_layout = cute.make_layout((1, CLUSTER_SIZE, 1, 1))
+            # The claim response is read by the scheduler warp of each CTA only (one arrival per CTA on rank 0's empty barrier);
+            # it decodes the task and publishes the record to the other warps (task_pipeline).
+            claim_pipeline = ClaimPipeline.create(
+                barrier_storage=claim_mbarriers,
                 num_stages=1,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 16),
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, CLUSTER_SIZE),
                 tx_count=16,
-                cta_layout_vmnk=clc_layout,
+                cta_layout_vmnk=claim_layout,
                 defer_sync=True,
             )
-            drain_pipeline = pipeline.PipelineClcFetchAsync.create(
-                barrier_storage=clc_drain_mbarriers,
-                num_stages=8,
+            # Decoded-task records: producer = the scheduler warp (one elected thread writes and commits), consumers = the
+            # other seven warps (one elected arrival each).  Per CTA: each CTA's scheduler warp receives the multicast
+            # response and decodes the same task itself (nothing in the record depends on the CTA rank).
+            task_pipeline = pipeline.PipelineAsync.create(
+                barrier_storage=task_info_mbarriers,
+                num_stages=TASK_INFO_STAGES,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 2),
-                tx_count=16,
-                cta_layout_vmnk=clc_layout,
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, TASK_INFO_CONSUMER_WARPS),
                 defer_sync=True,
             )
+            s_task_info = cute.make_tensor(task_info_ptr, cute.make_layout(TASK_INFO_STAGES * TASK_INFO_WORDS))
+            s_task_taken = cute.make_tensor(task_taken_ptr, cute.make_layout(THREADS_PER_CTA // 32))
             # All of the TMEM columns: the accumulator, then the scale slots.
             tmem = utils.TmemAllocator(
                 tmem_address,
@@ -4266,7 +5278,9 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             # instruction (the enclosing condition has one value per cluster), before any warp-role branch.
             tmem.wait_for_alloc()
             acc_ptr = tmem.retrieve_ptr(Float32)
-            pipeline_init_arrive(cluster_shape_mn=gemm.CLUSTER_SHAPE, is_relaxed=True)
+            # Release-acquire cluster barrier when communication clusters join compute, ordering each CTA's prior
+            # generic-proxy communication accesses + fence.proxy.async.shared::cta before 2-CTA multicast TMA loads.
+            pipeline_init_arrive(cluster_shape_mn=gemm.CLUSTER_SHAPE, is_relaxed=not self.COMM_CLUSTERS_CLAIM)
             pipeline_init_wait(cluster_shape_mn=gemm.CLUSTER_SHAPE)
             # The shared expert's BF16 views of the arena, then the routed e4m3 ones.
             d_offset = mxgemm.MXFP8_D_OFFSET
@@ -4293,6 +5307,16 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             s_swiglu_up = cute.make_tensor(cute.recast_ptr(arena + 4 * BF16_TILE_BYTES, swiglu_bwd_layout.inner, dtype=BFloat16), swiglu_bwd_layout.outer)
             shared_swiglu_loads = [_B.SH_L_GATE, _B.SH_L_UP, _B.SH_L_D_HIDDEN]
             shared_swiglu_stores = [_B.SH_T_D_GATE, _B.SH_T_D_UP]
+            # Both BF16 and E4M3 contexts fuse SwiGLU backward into Down dgrad epilogues (no CTA-local SwiGLU tasks).
+            shared_dswiglu = [
+                scales[_S.GATE_SHARED],
+                scales[_S.UP_SHARED],
+                scales[_S.D_GATE_SHARED],
+                scales[_S.D_UP_SHARED],
+                swiglu_limit,
+                situ_beta1,
+                situ_beta2,
+            ]
             # Accumulating: the shared weight gradients are added into main_grad, like the routed
             # ones, so each task carries the reduce-add atom over the same tensor and no
             # contribution ever stores plainly -- there is one contribution per layer, and
@@ -4349,9 +5373,11 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 wgrad_segment_done,
                 wgrad_read_consumed,
             ]
-            scheduler = utils.ClcDynamicPersistentTileScheduler.create(scheduler_params, cute.arch.block_idx(), cute.arch.grid_dim(), clc_response)
-            clc_consumer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
-            clc_producer = pipeline.make_pipeline_state(pipeline.PipelineUserType.ProducerConsumer, 1)
+            claim_counter = task_claim.iterator.toint()
+            claim_consumer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
+            claim_producer = pipeline.make_pipeline_state(pipeline.PipelineUserType.ProducerConsumer, 1)
+            task_producer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, TASK_INFO_STAGES)
+            task_consumer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, TASK_INFO_STAGES)
             ab_producer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, gemm.AB_STAGES)
             ab_consumer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, gemm.AB_STAGES)
             sf_producer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, gemm.AB_STAGES)
@@ -4360,9 +5386,29 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             acc_consumer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, gemm.ACC_STAGES)
             swiglu_fwd_phases = Int32(0)
             swiglu_bwd_phases = Int32(0)
-            work = scheduler.initial_work_tile_info()
-            logical_cluster = work.tile_idx[0] // Int32(CLUSTER_SIZE)
-            active = Int32(work.is_valid_tile and logical_cluster >= comm_clusters and logical_cluster < true_clusters)
+            # The scheduler warp's (the scheduler warp's) task and whether it came from a response still to be released.  The
+            # first task is claimed too (_task_claim): rank 0 claims and writes the claim into both CTAs' response slot.
+            logical_cluster = Int32(comm_clusters)
+            work_valid = Int32(0)
+            response_pending = Int32(0)
+            if warp == Int32(SCHEDULER_WARP):
+                if cta_rank == Int32(0):
+                    claim_pipeline.producer_acquire(claim_producer)
+                    with cute.arch.elect_one():
+                        claim_and_broadcast(claim_counter, claim_response, claim_pipeline.producer_get_barrier(claim_producer), last_claim, CLUSTER_SIZE)
+                    claim_producer.advance()
+                # The expert table and the empty cursor bank (one cursor per section that looks experts up,
+                # _stream_spec: the warp's claims only grow, so each section's targets do), while the claim is in
+                # flight.
+                _task_stream.decoder_prepare(
+                    cursor_bank, self._stream_spec().cursor_slots, expert_table, tokens_per_expert, valid_tokens_per_expert, MLP_TILE_M, EXPERT_TABLE_CAP
+                )
+                claim_pipeline.consumer_wait(claim_consumer)
+                claim = read_claim(claim_response)
+                cute.arch.sync_warp()
+                logical_cluster = comm_clusters + claim
+                work_valid = Int32(claim < true_tasks)
+                response_pending = Int32(1)
             # Ring-slot reuse: a minibatch's slot is the one of the minibatch mpm earlier, whose push blocks (a full
             # minibatch: only the last one is short, and it has no successor) the routed SwiGLU backward and Gate /
             # Up dgrad wait for.
@@ -4372,8 +5418,17 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             task_table = self._task_table(
                 num_tokens, num_local_tokens, shared_hidden_size, routed_hidden_size, intermediate_size, num_local_experts, macrobatch_size, minibatch_size
             )
-            # The decode cursor (minibatch, macrobatch, end of its tasks, its segment range), moved forward per task.
-            cursor_g, cursor_macro, cursor_end, cursor_first, cursor_next = self._decode_cursor(completed_segment_offsets, *task_table)
+            # The task stream (_task_stream): its section counts and generation constants once per CTA, and the decode
+            # cursor (position, generation, macrobatch, minibatch, task range, segment range), moved forward per task.
+            stream_spec = self._stream_spec()
+            stream_counts = self._stream_counts(*task_table)
+            stream_shape = _task_stream.stream_shape(
+                stream_spec, stream_counts, num_tokens, Int32(macrobatch_size), Int32(minibatch_size), task_table[11], num_local_experts
+            )
+            cursor_position, cursor_g, cursor_macro, cursor_mini, cursor_begin, cursor_end, cursor_first, cursor_next = _task_stream.stream_cursor(
+                stream_spec, stream_counts, stream_shape, completed_segment_offsets
+            )
+            stream_reads_metadata = _task_stream.stream_reads_metadata(stream_shape)
             # The routed TMA descriptors (the prologue launch's global copies) into the tensormap proxy once per CTA,
             # before this CTA's first use of them: in each producer warp the elected lane, which issues every TMA of
             # the warp, fences the descriptors it issues copies with; the warp syncs after (see ROUTED_TMA_POSITIONS).
@@ -4381,451 +5436,281 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 with cute.arch.elect_one():
                     for position in AB_TMA_POSITIONS:
                         cpasync.fence_tma_desc_acquire(_tensormap_ptr(tensormaps, position))
+                    if cutlass.const_expr(self.SHARED_MXFP8):
+                        for slot in SH_AB_SLOTS:
+                            cpasync.fence_tma_desc_acquire(_sh_tensormap_ptr(tensormaps, slot))
                 cute.arch.sync_warp()
             elif warp == Int32(SF_PRODUCER_WARP):
                 with cute.arch.elect_one():
                     for position in SF_TMA_POSITIONS:
                         cpasync.fence_tma_desc_acquire(_tensormap_ptr(tensormaps, position))
+                    if cutlass.const_expr(self.SHARED_MXFP8):
+                        for slot in SH_SF_SLOTS:
+                            cpasync.fence_tma_desc_acquire(_sh_tensormap_ptr(tensormaps, slot))
                 cute.arch.sync_warp()
+            elif warp == Int32(0):
+                with cute.arch.elect_one():
+                    for position in D_TMA_POSITIONS:
+                        cpasync.fence_tma_desc_acquire(_tensormap_ptr(tensormaps, position))
+                    if cutlass.const_expr(self.SHARED_MXFP8):
+                        for slot in SH_D_SLOTS:
+                            cpasync.fence_tma_desc_acquire(_sh_tensormap_ptr(tensormaps, slot))
+                cute.arch.sync_warp()
+            # The record of the current task (TASK_INFO_FIELDS): decoded by the scheduler warp, read back by every other warp.
+            # The loop runs until a stop record (active = 0), whose needs_drain is always 0 (no capacity tail is launched).
+            active = Int32(1)
+            needs_drain = Int32(0)
+            kind = Int32(0)
+            macro = Int32(0)
+            generation = Int32(0)
+            local = Int32(0)
+            sync_before = Int32(0)
+            valid = Int32(0)
+            expert = Int32(0)
+            row = Int32(0)
+            column = Int32(0)
+            k_start = Int32(0)
+            k_end = Int32(0)
+            first = Int32(0)
+            wgrad_begin = Int32(0)
+            wgrad_end = Int32(0)
+            padded_end = Int32(0)
+            segment_base = Int32(0)
+            previous_local = Int32(0)  # scheduler warp: the task before was CTA-local
             while active != Int32(0):
-                kind, macro, generation, local, segment_base, cursor_g, cursor_macro, cursor_end, cursor_first, cursor_next = self._decode_mxfp8_task(
-                    logical_cluster - comm_clusters, cursor_g, cursor_macro, cursor_end, cursor_first, cursor_next, completed_segment_offsets, *task_table
-                )
-                if warp == Int32(CLC_PRODUCER_WARP) and cta_rank == Int32(0):
-                    clc_pipeline.producer_acquire(clc_producer)
-                    scheduler.advance_to_next_work(clc_pipeline.producer_get_barrier(clc_producer))
-                    clc_producer.advance()
-                # The routed SwiGLU backward and Gate / Up dgrad of minibatch g overwrite the router partials and the dX
-                # rows of ring slot g % mpm, which the pushes of g - mpm read: those pushes first.  The SwiGLU task's
-                # every thread may write a partial (a CTA barrier after the wait); the dgrad's D stores are issued by
-                # the store warp alone (warp 0, gemm._is_store_warp).
-                if generation >= minibatches_per_macrobatch:
-                    if kind == Int32(ROUTED_SWIGLU_BWD):
-                        if thread == Int32(0):
-                            _counter_wait_gpu(reverse_dispatch_done, generation - minibatches_per_macrobatch, reverse_dispatch_required)
-                        cute.arch.sync_threads()
-                    elif kind == Int32(ROUTED_GATE_UP_DGRAD) and warp == Int32(0):
+                if warp == Int32(SCHEDULER_WARP):
+                    # Scheduler warp of this CTA: decode the work item once (the whole warp runs the decode uniformly),
+                    # wait for a routed Wgrad's operands, publish the record.  The claim for the next item is
+                    # issued once the stage it will fill is free (every consumer has taken the record before the
+                    # current one) and both CTAs have released the response (claim depth 1).
+                    active = Int32(work_valid != Int32(0) and logical_cluster >= comm_clusters and logical_cluster < true_clusters)
+                    needs_drain = Int32(work_valid != Int32(0) and logical_cluster >= true_clusters)
+                    sync_before = Int32(0)  # stop record needs no barrier (cluster barrier follows the loop)
+                    if active != Int32(0):
+                        (
+                            kind,
+                            generation,
+                            macro,
+                            _,
+                            local,
+                            segment_base,
+                            cursor_position,
+                            cursor_g,
+                            cursor_macro,
+                            cursor_mini,
+                            cursor_begin,
+                            cursor_end,
+                            cursor_first,
+                            cursor_next,
+                        ) = _task_stream.stream_decode(
+                            stream_spec,
+                            stream_counts,
+                            stream_shape,
+                            completed_segment_offsets,
+                            logical_cluster - comm_clusters,
+                            cursor_position,
+                            cursor_g,
+                            cursor_macro,
+                            cursor_mini,
+                            cursor_begin,
+                            cursor_end,
+                            cursor_first,
+                            cursor_next,
+                        )
+                        task_local = _is_cta_local(kind)
+                        # Both BF16 and E4M3 contexts fuse SwiGLU backward into Down dgrad epilogues and have no
+                        # active CTA-local work (REPLAY_SWIGLU is a no-op): sync_before stays 0.
+                        valid = Int32(0)
+                        if task_local == Int32(0):
+                            if cutlass.const_expr(self.has_shared):
+                                if kind <= Int32(SHARED_WGRAD_UP):
+                                    valid, expert, row, column, k_start, k_end, first = self._gemm_geometry(
+                                        kind,
+                                        macro,
+                                        generation,
+                                        local,
+                                        num_tokens,
+                                        tokens_per_expert,
+                                        tokens_per_expert,
+                                        tokens_per_expert,
+                                        Int32(0),
+                                        num_local_tokens=num_local_tokens,
+                                        hidden_size=shared_hidden_size,
+                                        intermediate_size=intermediate_size,
+                                        num_local_experts=num_local_experts,
+                                        macrobatch_size=macrobatch_size,
+                                        minibatch_size=minibatch_size,
+                                    )
+                                    if cutlass.const_expr(self.SHARED_MXFP8):
+                                        if valid != Int32(0):
+                                            self._wait_shared_mxfp8_wgrad_inputs(kind, d_gate_up_ready, num_local_tokens, intermediate_size)
+                                else:
+                                    valid, expert, row, column, k_start, k_end, first, wgrad_begin, wgrad_end, padded_end = self._routed_gemm_geometry(
+                                        kind,
+                                        macro,
+                                        generation,
+                                        local,
+                                        num_tokens,
+                                        tokens_per_expert,
+                                        valid_tokens_per_expert,
+                                        cursor_bank,
+                                        expert_table,
+                                        routed_hidden_size,
+                                        intermediate_size,
+                                        macrobatch_size,
+                                        minibatch_size,
+                                        segment_base,
+                                        completed_segment_experts,
+                                        stream_reads_metadata,
+                                    )
+                                    if kind >= Int32(ROUTED_WGRAD_DOWN):
+                                        if valid != Int32(0):
+                                            self._wait_routed_wgrad_inputs(
+                                                kind,
+                                                macro,
+                                                k_start,
+                                                k_end,
+                                                num_tokens,
+                                                d_y_routed_ready,
+                                                d_gate_up_ready,
+                                                replayed_x_routed_ready,
+                                                replayed_hidden_ready,
+                                                wgrad_read_consumed,
+                                                num_local_tokens,
+                                                routed_hidden_size,
+                                                intermediate_size,
+                                                minibatch_size,
+                                            )
+                            else:
+                                valid, expert, row, column, k_start, k_end, first, wgrad_begin, wgrad_end, padded_end = self._routed_gemm_geometry(
+                                    kind,
+                                    macro,
+                                    generation,
+                                    local,
+                                    num_tokens,
+                                    tokens_per_expert,
+                                    valid_tokens_per_expert,
+                                    cursor_bank,
+                                    expert_table,
+                                    routed_hidden_size,
+                                    intermediate_size,
+                                    macrobatch_size,
+                                    minibatch_size,
+                                    segment_base,
+                                    completed_segment_experts,
+                                    stream_reads_metadata,
+                                )
+                                if kind >= Int32(ROUTED_WGRAD_DOWN):
+                                    if valid != Int32(0):
+                                        self._wait_routed_wgrad_inputs(
+                                            kind,
+                                            macro,
+                                            k_start,
+                                            k_end,
+                                            num_tokens,
+                                            d_y_routed_ready,
+                                            d_gate_up_ready,
+                                            replayed_x_routed_ready,
+                                            replayed_hidden_ready,
+                                            wgrad_read_consumed,
+                                            num_local_tokens,
+                                            routed_hidden_size,
+                                            intermediate_size,
+                                            minibatch_size,
+                                        )
+                    task_pipeline.producer_acquire(task_producer)
+                    with cute.arch.elect_one():
+                        _store_task_record(
+                            s_task_info,
+                            task_producer.index,
+                            active,
+                            needs_drain,
+                            kind,
+                            macro,
+                            generation,
+                            local,
+                            sync_before,
+                            valid,
+                            expert,
+                            row,
+                            column,
+                            k_start,
+                            k_end,
+                            first,
+                            wgrad_begin,
+                            wgrad_end,
+                            padded_end,
+                        )
+                        task_pipeline.producer_commit(task_producer)
+                    task_producer.advance()
+                    # The stage of the next record is free: every consumer has taken the record before this one.
+                    task_pipeline.producer_acquire(task_producer)
+                    if response_pending != Int32(0):
+                        with cute.arch.elect_one():
+                            claim_pipeline.consumer_release(claim_consumer)
+                        claim_consumer.advance()
+                    if active != Int32(0):
+                        if cta_rank == Int32(0):
+                            claim_pipeline.producer_acquire(claim_producer)
+                            with cute.arch.elect_one():
+                                claim_and_broadcast(
+                                    claim_counter, claim_response, claim_pipeline.producer_get_barrier(claim_producer), last_claim, CLUSTER_SIZE
+                                )
+                            claim_producer.advance()
+                        claim_pipeline.consumer_wait(claim_consumer)
+                        # read_claim ends with fence.proxy.async.shared::cta: every lane's read of the response is
+                        # ordered before the next claim's write into it, which the release (next task) admits.
+                        claim = read_claim(claim_response)
+                        cute.arch.sync_warp()
+                        logical_cluster = comm_clusters + claim
+                        work_valid = Int32(claim < true_tasks)
+                        response_pending = Int32(1)
+                else:
+                    task_pipeline.consumer_wait(task_consumer)
+                    (
+                        active,
+                        needs_drain,
+                        kind,
+                        macro,
+                        generation,
+                        local,
+                        sync_before,
+                        valid,
+                        expert,
+                        row,
+                        column,
+                        k_start,
+                        k_end,
+                        first,
+                        wgrad_begin,
+                        wgrad_end,
+                        padded_end,
+                    ) = _load_task_record(s_task_info, task_consumer.index, s_task_taken, warp)
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        task_pipeline.consumer_release(task_consumer)
+                    task_consumer.advance()
+                # Both BF16 and E4M3 contexts fuse SwiGLU backward into Down dgrad epilogues: no CTA-local tasks and
+                # no sync_before cluster barrier; only ROUTED_GATE_UP_DGRAD waits for reverse_dispatch_done here
+                # (d_router_partials waits inside store_acc_dswiglu).
+                if active != Int32(0) and generation >= minibatches_per_macrobatch:
+                    if kind == Int32(ROUTED_GATE_UP_DGRAD) and warp == Int32(0):
                         with cute.arch.elect_one():
                             _counter_wait_gpu(reverse_dispatch_done, generation - minibatches_per_macrobatch, reverse_dispatch_required)
                         cute.arch.sync_warp()
                 #
-                # CTA-local tasks: the SwiGLU backward (shared, routed) and the replayed SwiGLU
+                # Task dispatch: routed WGrad first (highest count, shortest K), then routed dgrad,
+                # shared expert (gated on has_shared), and low-frequency Replay last.
                 #
-                if kind == Int32(SHARED_SWIGLU_BWD):
-                    swiglu_bwd_phases = self._run_shared_swiglu_bwd(
-                        warp,
-                        cta_rank,
-                        local,
-                        d_hidden_ready,
-                        d_gate_up_ready,
-                        [atoms[i] for i in shared_swiglu_loads],
-                        [tensors[i] for i in shared_swiglu_loads],
-                        [atoms[i] for i in shared_swiglu_stores],
-                        [tensors[i] for i in shared_swiglu_stores],
-                        s_swiglu_d_hidden,
-                        s_swiglu_gate,
-                        s_swiglu_up,
-                        swiglu_bwd_barriers,
-                        swiglu_bwd_phases,
-                        num_local_tokens=num_local_tokens,
-                        intermediate_size=intermediate_size,
-                        swiglu_limit=swiglu_limit,
-                        situ_beta1=situ_beta1,
-                        situ_beta2=situ_beta2,
-                    )
-                elif kind == Int32(ROUTED_SWIGLU_BWD):
-                    if cutlass.const_expr(self.E4M3_CONTEXT):
-                        swiglu_bwd_phases = self._run_routed_swiglu_bwd_e4m3_context(
-                            [atoms[_B.L_D_HIDDEN], atoms[_B.L_GATE], atoms[_B.L_UP]],
-                            [tensors[_B.L_D_HIDDEN], tensors[_B.L_GATE], tensors[_B.L_UP]],
-                            [atoms[_B.T_D_GATE], atoms[_B.T_D_UP], atoms[_B.T_D_GATE_T], atoms[_B.T_D_UP_T]],
-                            [tensors[_B.T_D_GATE], tensors[_B.T_D_UP], tensors[_B.T_D_GATE_T], tensors[_B.T_D_UP_T]],
-                            [scales[_S.GATE], scales[_S.UP], scales[_S.D_GATE], scales[_S.D_UP], scales[_S.D_GATE_T], scales[_S.D_UP_T]],
-                            arena,
-                            swiglu_bwd_barriers,
-                            swiglu_bwd_phases,
-                            schedule_peer_rank,
-                            router_weights,
-                            d_router_weight_partials,
-                            d_hidden_ready,
-                            replayed_gate_up_ready,
-                            d_gate_up_ready,
-                            routed_buffers_done,
-                            cta_rank,
-                            generation,
-                            macro,
-                            local,
-                            num_tokens,
-                            num_local_tokens,
-                            intermediate_size,
-                            macrobatch_size,
-                            minibatch_size,
-                            swiglu_limit,
-                            situ_beta1,
-                            situ_beta2,
-                        )
-                    else:
-                        swiglu_bwd_phases = self._run_routed_swiglu_bwd(
-                            [atoms[_B.L_D_HIDDEN], atoms[_B.L_GATE], atoms[_B.L_UP]],
-                            [tensors[_B.L_D_HIDDEN], tensors[_B.L_GATE], tensors[_B.L_UP]],
-                            [atoms[_B.T_D_GATE_T], atoms[_B.T_D_UP_T]],
-                            [tensors[_B.T_D_GATE_T], tensors[_B.T_D_UP_T]],
-                            [scales[_S.D_GATE], scales[_S.D_UP], scales[_S.D_GATE_T], scales[_S.D_UP_T], scales[_S.D_GATE_FP8], scales[_S.D_UP_FP8]],
-                            arena,
-                            swiglu_bwd_barriers,
-                            swiglu_bwd_phases,
-                            schedule_peer_rank,
-                            router_weights,
-                            d_router_weight_partials,
-                            d_hidden_ready,
-                            replayed_gate_up_ready,
-                            d_gate_up_ready,
-                            routed_buffers_done,
-                            cta_rank,
-                            generation,
-                            macro,
-                            local,
-                            num_tokens,
-                            num_local_tokens,
-                            intermediate_size,
-                            macrobatch_size,
-                            minibatch_size,
-                            swiglu_limit,
-                            situ_beta1,
-                            situ_beta2,
-                        )
-                elif kind == Int32(REPLAY_SWIGLU):
-                    swiglu_fwd_phases = self._run_replay_swiglu(
-                        local,
-                        generation,
-                        cta_rank,
-                        num_tokens,
-                        [atoms[_B.L_REPLAY_GATE], atoms[_B.L_REPLAY_UP]],
-                        [tensors[_B.L_REPLAY_GATE], tensors[_B.L_REPLAY_UP]],
-                        swiglu_fwd_layout,
-                        arena,
-                        swiglu_fwd_barriers,
-                        swiglu_fwd_phases,
-                        replayed_gate_up_ready,
-                        replayed_hidden_ready,
-                        intermediate_size,
-                        macrobatch_size,
-                        minibatch_size,
-                        swiglu_limit,
-                        [atoms[_B.T_HIDDEN], tensors[_B.T_HIDDEN], atoms[_B.T_HIDDEN_T], tensors[_B.T_HIDDEN_T], scales[_S.HIDDEN], scales[_S.HIDDEN_T]],
-                        situ_beta1,
-                        situ_beta2,
-                    )
-                #
-                # Shared-expert GEMM tasks (BF16, the base class's task functions)
-                #
-                elif kind <= Int32(SHARED_WGRAD_UP):
-                    valid, _, row, column, k_start, k_end, _ = self._gemm_geometry(
-                        kind,
-                        macro,
-                        generation,
-                        local,
-                        num_tokens,
-                        tokens_per_expert,
-                        tokens_per_expert,
-                        tokens_per_expert,
-                        Int32(0),
-                        num_local_tokens=num_local_tokens,
-                        hidden_size=shared_hidden_size,
-                        intermediate_size=intermediate_size,
-                        num_local_experts=num_local_experts,
-                        macrobatch_size=macrobatch_size,
-                        minibatch_size=minibatch_size,
-                    )
-                    if valid != Int32(0):
-                        if kind == Int32(SHARED_DOWN_DGRAD):
-                            ab_producer, ab_consumer, acc_producer, acc_consumer = self._run_one_gemm(
-                                self.abt,
-                                abt_mma,
-                                atoms[_B.SH_A_D_Y],
-                                tensors[_B.SH_A_D_Y],
-                                atoms[_B.SH_B_DOWN],
-                                tensors[_B.SH_B_DOWN],
-                                atoms[_B.SH_A_D_Y],
-                                tensors[_B.SH_A_D_Y],
-                                atoms[_B.SH_B_DOWN],
-                                tensors[_B.SH_B_DOWN],
-                                atoms[_B.SH_D_D_HIDDEN],
-                                tensors[_B.SH_D_D_HIDDEN],
-                                sA_abt,
-                                sB_abt,
-                                sD_abt,
-                                abt_epi_tile,
-                                acc_ptr,
-                                ab_pipeline,
-                                acc_pipeline,
-                                ab_producer,
-                                ab_consumer,
-                                acc_producer,
-                                acc_consumer,
-                                thread,
-                                warp,
-                                cta_rank,
-                                kind,
-                                macro,
-                                generation,
-                                row,
-                                column,
-                                k_start,
-                                k_end,
-                                num_tokens,
-                                d_y_routed_ready,
-                                d_gate_up_ready,
-                                replayed_x_routed_ready,
-                                d_hidden_ready,
-                                d_x_routed_ready,
-                                replayed_gate_up_ready,
-                                routed_buffers_done,
-                                False,
-                                False,
-                                num_local_tokens=num_local_tokens,
-                                hidden_size=shared_hidden_size,
-                                intermediate_size=intermediate_size,
-                                macrobatch_size=macrobatch_size,
-                                minibatch_size=minibatch_size,
-                            )
-                        elif kind == Int32(SHARED_GATE_UP_DGRAD):
-                            ab_producer, ab_consumer, acc_producer, acc_consumer = self._run_one_gemm(
-                                self.abt,
-                                abt_mma,
-                                atoms[_B.SH_A_D_GATE],
-                                tensors[_B.SH_A_D_GATE],
-                                atoms[_B.SH_B_GATE],
-                                tensors[_B.SH_B_GATE],
-                                atoms[_B.SH_A_D_UP],
-                                tensors[_B.SH_A_D_UP],
-                                atoms[_B.SH_B_UP],
-                                tensors[_B.SH_B_UP],
-                                atoms[_B.SH_D_D_X],
-                                tensors[_B.SH_D_D_X],
-                                sA_abt,
-                                sB_abt,
-                                sD_abt,
-                                abt_epi_tile,
-                                acc_ptr,
-                                ab_pipeline,
-                                acc_pipeline,
-                                ab_producer,
-                                ab_consumer,
-                                acc_producer,
-                                acc_consumer,
-                                thread,
-                                warp,
-                                cta_rank,
-                                kind,
-                                macro,
-                                generation,
-                                row,
-                                column,
-                                k_start,
-                                k_end,
-                                num_tokens,
-                                d_y_routed_ready,
-                                d_gate_up_ready,
-                                replayed_x_routed_ready,
-                                d_hidden_ready,
-                                d_x_routed_ready,
-                                replayed_gate_up_ready,
-                                routed_buffers_done,
-                                False,
-                                True,
-                                num_local_tokens=num_local_tokens,
-                                hidden_size=shared_hidden_size,
-                                intermediate_size=intermediate_size,
-                                macrobatch_size=macrobatch_size,
-                                minibatch_size=minibatch_size,
-                            )
-                        elif kind == Int32(SHARED_WGRAD_DOWN):
-                            ab_producer, ab_consumer, acc_producer, acc_consumer = self._run_one_gemm(
-                                self.atb,
-                                atb_mma,
-                                atoms[_B.SH_WA_D_Y],
-                                tensors[_B.SH_WA_D_Y],
-                                atoms[_B.SH_WB_HIDDEN],
-                                tensors[_B.SH_WB_HIDDEN],
-                                atoms[_B.SH_WA_D_Y],
-                                tensors[_B.SH_WA_D_Y],
-                                atoms[_B.SH_WB_HIDDEN],
-                                tensors[_B.SH_WB_HIDDEN],
-                                atoms[_B.SH_WD_DOWN],
-                                tensors[_B.SH_WD_DOWN],
-                                sA_atb,
-                                sB_atb,
-                                sD_atb,
-                                atb_epi_tile,
-                                acc_ptr,
-                                ab_pipeline,
-                                acc_pipeline,
-                                ab_producer,
-                                ab_consumer,
-                                acc_producer,
-                                acc_consumer,
-                                thread,
-                                warp,
-                                cta_rank,
-                                kind,
-                                macro,
-                                generation,
-                                row,
-                                column,
-                                k_start,
-                                k_end,
-                                num_tokens,
-                                d_y_routed_ready,
-                                d_gate_up_ready,
-                                replayed_x_routed_ready,
-                                d_hidden_ready,
-                                d_x_routed_ready,
-                                replayed_gate_up_ready,
-                                routed_buffers_done,
-                                True,
-                                False,
-                                d_add_atom=shared_wgrad_add[0][0],
-                                d_add_tensor=shared_wgrad_add[0][1],
-                                first_contribution=shared_wgrad_first,
-                                num_local_tokens=num_local_tokens,
-                                hidden_size=shared_hidden_size,
-                                intermediate_size=intermediate_size,
-                                macrobatch_size=macrobatch_size,
-                                minibatch_size=minibatch_size,
-                            )
-                        elif kind == Int32(SHARED_WGRAD_GATE):
-                            ab_producer, ab_consumer, acc_producer, acc_consumer = self._run_one_gemm(
-                                self.atb,
-                                atb_mma,
-                                atoms[_B.SH_WA_D_GATE],
-                                tensors[_B.SH_WA_D_GATE],
-                                atoms[_B.SH_WB_X],
-                                tensors[_B.SH_WB_X],
-                                atoms[_B.SH_WA_D_GATE],
-                                tensors[_B.SH_WA_D_GATE],
-                                atoms[_B.SH_WB_X],
-                                tensors[_B.SH_WB_X],
-                                atoms[_B.SH_WD_GATE],
-                                tensors[_B.SH_WD_GATE],
-                                sA_atb,
-                                sB_atb,
-                                sD_atb,
-                                atb_epi_tile,
-                                acc_ptr,
-                                ab_pipeline,
-                                acc_pipeline,
-                                ab_producer,
-                                ab_consumer,
-                                acc_producer,
-                                acc_consumer,
-                                thread,
-                                warp,
-                                cta_rank,
-                                kind,
-                                macro,
-                                generation,
-                                row,
-                                column,
-                                k_start,
-                                k_end,
-                                num_tokens,
-                                d_y_routed_ready,
-                                d_gate_up_ready,
-                                replayed_x_routed_ready,
-                                d_hidden_ready,
-                                d_x_routed_ready,
-                                replayed_gate_up_ready,
-                                routed_buffers_done,
-                                True,
-                                False,
-                                d_add_atom=shared_wgrad_add[1][0],
-                                d_add_tensor=shared_wgrad_add[1][1],
-                                first_contribution=shared_wgrad_first,
-                                num_local_tokens=num_local_tokens,
-                                hidden_size=shared_hidden_size,
-                                intermediate_size=intermediate_size,
-                                macrobatch_size=macrobatch_size,
-                                minibatch_size=minibatch_size,
-                            )
-                        else:
-                            ab_producer, ab_consumer, acc_producer, acc_consumer = self._run_one_gemm(
-                                self.atb,
-                                atb_mma,
-                                atoms[_B.SH_WA_D_UP],
-                                tensors[_B.SH_WA_D_UP],
-                                atoms[_B.SH_WB_X],
-                                tensors[_B.SH_WB_X],
-                                atoms[_B.SH_WA_D_UP],
-                                tensors[_B.SH_WA_D_UP],
-                                atoms[_B.SH_WB_X],
-                                tensors[_B.SH_WB_X],
-                                atoms[_B.SH_WD_UP],
-                                tensors[_B.SH_WD_UP],
-                                sA_atb,
-                                sB_atb,
-                                sD_atb,
-                                atb_epi_tile,
-                                acc_ptr,
-                                ab_pipeline,
-                                acc_pipeline,
-                                ab_producer,
-                                ab_consumer,
-                                acc_producer,
-                                acc_consumer,
-                                thread,
-                                warp,
-                                cta_rank,
-                                kind,
-                                macro,
-                                generation,
-                                row,
-                                column,
-                                k_start,
-                                k_end,
-                                num_tokens,
-                                d_y_routed_ready,
-                                d_gate_up_ready,
-                                replayed_x_routed_ready,
-                                d_hidden_ready,
-                                d_x_routed_ready,
-                                replayed_gate_up_ready,
-                                routed_buffers_done,
-                                True,
-                                False,
-                                d_add_atom=shared_wgrad_add[2][0],
-                                d_add_tensor=shared_wgrad_add[2][1],
-                                first_contribution=shared_wgrad_first,
-                                num_local_tokens=num_local_tokens,
-                                hidden_size=shared_hidden_size,
-                                intermediate_size=intermediate_size,
-                                macrobatch_size=macrobatch_size,
-                                minibatch_size=minibatch_size,
-                            )
-                #
-                # Routed GEMM tasks (e4m3 + e8m0): replay Gate / Up, dgrad, Wgrad
-                #
-                else:
-                    valid, expert, row, column, k_start, k_end, first, wgrad_begin, wgrad_end, padded_end = self._routed_gemm_geometry(
-                        kind,
-                        macro,
-                        generation,
-                        local,
-                        num_tokens,
-                        tokens_per_expert,
-                        s_expert_cu_end,
-                        expert_stride,
-                        expert_groups,
-                        routed_hidden_size,
-                        intermediate_size,
-                        macrobatch_size,
-                        minibatch_size,
-                        valid_end_offset,
-                        segment_base,
-                        completed_segment_experts,
-                    )
+                if active == Int32(0):
+                    pass  # the stop record
+                elif kind == Int32(SHARED_SWIGLU_BWD) or kind == Int32(ROUTED_SWIGLU_BWD) or kind == Int32(REPLAY_SWIGLU):
+                    pass  # fused into Down dgrad epilogues for both BF16 and E4M3 contexts
+                elif warp == Int32(SCHEDULER_WARP):
+                    pass  # the scheduler warp runs no GEMM task (it decodes the next ones meanwhile)
+                elif kind >= Int32(REPLAY_GATE):
+                    # Routed GEMMs (WGrad first, then dgrad, low-frequency Replay last).
                     if valid == Int32(0):
-                        # An empty task still retires its share of the ring slot.
                         if thread == Int32(0) and kind >= Int32(ROUTED_DOWN_DGRAD):
                             if kind >= Int32(ROUTED_WGRAD_DOWN):
                                 if cta_rank == Int32(0):
@@ -4834,59 +5719,32 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                                 _counter_arrive_release_gpu(routed_buffers_done, generation)
                     else:
                         task = [kind, macro, generation, row, column, k_start, k_end, first, wgrad_begin, wgrad_end, padded_end]
-                        if kind == Int32(REPLAY_GATE):
-                            if cutlass.const_expr(self.E4M3_CONTEXT):
-                                ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_gemm(
-                                    atoms,
-                                    tensors,
-                                    _B.A_X,
-                                    _B.B_GATE,
-                                    _B.D_GATE,
-                                    expert,
-                                    routed_ctx,
-                                    task,
-                                    [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer],
-                                    quant=[atoms[_B.T_GATE], tensors[_B.T_GATE], scales[_S.GATE]],
-                                )
-                            else:
-                                ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_gemm(
-                                    atoms,
-                                    tensors,
-                                    _B.A_X,
-                                    _B.B_GATE,
-                                    _B.D_GATE,
-                                    expert,
-                                    routed_ctx,
-                                    task,
-                                    [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer],
-                                )
-                        elif kind == Int32(REPLAY_UP):
-                            if cutlass.const_expr(self.E4M3_CONTEXT):
-                                ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_gemm(
-                                    atoms,
-                                    tensors,
-                                    _B.A_X,
-                                    _B.B_UP,
-                                    _B.D_UP,
-                                    expert,
-                                    routed_ctx,
-                                    task,
-                                    [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer],
-                                    quant=[atoms[_B.T_UP], tensors[_B.T_UP], scales[_S.UP]],
-                                )
-                            else:
-                                ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_gemm(
-                                    atoms,
-                                    tensors,
-                                    _B.A_X,
-                                    _B.B_UP,
-                                    _B.D_UP,
-                                    expert,
-                                    routed_ctx,
-                                    task,
-                                    [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer],
-                                )
+                        if kind >= Int32(ROUTED_WGRAD_DOWN):
+                            ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_wgrad_gemm(
+                                atoms, tensors, expert, routed_ctx, task, [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer]
+                            )
                         elif kind == Int32(ROUTED_DOWN_DGRAD):
+                            dswiglu_outputs = [
+                                scales[_S.D_GATE_FP8],
+                                scales[_S.D_UP_FP8],
+                                scales[_S.D_GATE],
+                                scales[_S.D_UP],
+                                scales[_S.D_GATE_FP8_T],
+                                scales[_S.D_UP_FP8_T],
+                                scales[_S.HIDDEN_FP8_T],
+                                scales[_S.D_GATE_T],
+                                scales[_S.D_UP_T],
+                                scales[_S.HIDDEN_T],
+                                scales[_S.GATE_BF16],
+                                scales[_S.UP_BF16],
+                            ]
+                            if cutlass.const_expr(self.E4M3_CONTEXT):
+                                dswiglu_outputs = dswiglu_outputs + [
+                                    scales[_S.GATE],
+                                    scales[_S.UP],
+                                    scales[_S.REPLAY_GATE_BF16],
+                                    scales[_S.REPLAY_UP_BF16],
+                                ]
                             ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_gemm(
                                 atoms,
                                 tensors,
@@ -4898,6 +5756,16 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                                 task,
                                 [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer],
                                 b_weight=True,
+                                dswiglu=[
+                                    dswiglu_outputs,
+                                    router_weights,
+                                    schedule_peer_rank,
+                                    d_router_weight_partials,
+                                    swiglu_limit,
+                                    situ_beta1,
+                                    situ_beta2,
+                                    [reverse_dispatch_done, generation, minibatches_per_macrobatch, reverse_dispatch_required],
+                                ],
                             )
                         elif kind == Int32(ROUTED_GATE_UP_DGRAD):
                             ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_gemm(
@@ -4914,87 +5782,525 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                                 b2=_B.B_UP_T,
                                 b_weight=True,
                             )
-                        elif kind == Int32(ROUTED_WGRAD_DOWN):
-                            ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_gemm(
-                                atoms,
-                                tensors,
-                                _B.A_D_Y_T,
-                                _B.B_HIDDEN_T,
-                                _B.D_W_DOWN,
-                                expert,
-                                routed_ctx,
-                                task,
-                                [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer],
-                                d_add=_B.D_W_DOWN_ADD,
-                                is_wgrad=True,
-                            )
-                        elif kind == Int32(ROUTED_WGRAD_GATE):
-                            ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_gemm(
-                                atoms,
-                                tensors,
-                                _B.A_D_GATE_T,
-                                _B.B_X_T,
-                                _B.D_W_GATE,
-                                expert,
-                                routed_ctx,
-                                task,
-                                [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer],
-                                d_add=_B.D_W_GATE_ADD,
-                                is_wgrad=True,
-                            )
-                        else:
-                            ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_gemm(
-                                atoms,
-                                tensors,
-                                _B.A_D_UP_T,
-                                _B.B_X_T,
-                                _B.D_W_UP,
-                                expert,
-                                routed_ctx,
-                                task,
-                                [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer],
-                                d_add=_B.D_W_UP_ADD,
-                                is_wgrad=True,
-                            )
-                clc_pipeline.consumer_wait(clc_consumer)
-                # get_current_work() ends with the scheduler's own fence.proxy.async.shared::cta (CuTe DSL 4.8,
-                # insert_fence, on unless create() turns it off): every lane's read of the response is ordered
-                # before the next CLC write into it, which the release below admits.  ``work`` is used after the
-                # release, so that fence must stay; _drain_clc_capacity_tail issues the same fence by hand.
-                work = scheduler.get_current_work()
-                cute.arch.sync_warp()
-                with cute.arch.elect_one():
-                    clc_pipeline.consumer_release(clc_consumer)
-                clc_consumer.advance()
-                next_logical = work.tile_idx[0] // Int32(CLUSTER_SIZE)
-                next_active = Int32(work.is_valid_tile and next_logical >= comm_clusters and next_logical < true_clusters)
-                # A CTA-local (SwiGLU) task followed by a cluster task (GEMM) needs a cluster-wide sync.
-                if _is_cta_local(kind) != Int32(0) and work.is_valid_tile:
-                    next_local = Int32(0)
-                    if next_active != Int32(0):
-                        next_kind, _, _, _, _, _, _, _, _, _ = self._decode_mxfp8_task(
-                            next_logical - comm_clusters, cursor_g, cursor_macro, cursor_end, cursor_first, cursor_next, completed_segment_offsets, *task_table
-                        )
-                        next_local = _is_cta_local(next_kind)
-                    if next_local == Int32(0):
-                        cute.arch.cluster_arrive()
-                        cute.arch.cluster_wait()
-                logical_cluster = next_logical
-                active = next_active
+                        else:  # REPLAY_GATE / REPLAY_UP (low-frequency Replay last)
+                            if cutlass.const_expr(self.E4M3_CONTEXT):
+                                if kind == Int32(REPLAY_GATE):
+                                    ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_gemm(
+                                        atoms,
+                                        tensors,
+                                        _B.A_X,
+                                        _B.B_GATE,
+                                        _B.D_GATE,
+                                        expert,
+                                        routed_ctx,
+                                        task,
+                                        [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer],
+                                        quant=[atoms[_B.T_GATE], tensors[_B.T_GATE], scales[_S.GATE]],
+                                    )
+                                else:
+                                    ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_gemm(
+                                        atoms,
+                                        tensors,
+                                        _B.A_X,
+                                        _B.B_UP,
+                                        _B.D_UP,
+                                        expert,
+                                        routed_ctx,
+                                        task,
+                                        [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer],
+                                        quant=[atoms[_B.T_UP], tensors[_B.T_UP], scales[_S.UP]],
+                                    )
+                            else:
+                                ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._routed_replay_gemm(
+                                    atoms, tensors, expert, routed_ctx, task, [ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer]
+                                )
+                else:
+                    # Shared-expert GEMMs (pruned at compile time when has_shared=False).
+                    if cutlass.const_expr(self.has_shared):
+                        if valid != Int32(0):
+                            if cutlass.const_expr(self.SHARED_MXFP8):
+                                sh_w_epi_mma = atb_mma if self.accumulate_wgrad else abt_mma
+                                sh_w_sD = sD_atb if self.accumulate_wgrad else sD_abt
+                                sh_w_epi_tile = atb_epi_tile if self.accumulate_wgrad else abt_epi_tile
+                                if kind >= Int32(SHARED_WGRAD_DOWN):
+                                    # 3-into-1 unified MXFP8 shared Wgrad (Down / Gate / Up share one instantiation).
+                                    wgrad_m = kind - Int32(SHARED_WGRAD_DOWN)
+                                    sh_a_slot = Int32(_ShTm.WA_D_Y) + wgrad_m
+                                    sh_b_slot = Int32(_ShTm.WB_HIDDEN) + cutlass.min(wgrad_m, Int32(1))
+                                    sh_sfa_slot = Int32(_ShTm.SFA_D_Y_T) + wgrad_m
+                                    sh_sfb_slot = Int32(_ShTm.SFB_HIDDEN_T) + cutlass.min(wgrad_m, Int32(1))
+                                    sh_d_slot = Int32(_ShTm.WD_DOWN) + wgrad_m
+                                    sh_d_add_slot = Int32(_ShTm.WD_DOWN_ADD) + wgrad_m
+                                    ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._run_shared_mxfp8_gemm(
+                                        sh_w_epi_mma,
+                                        routed_mma,
+                                        routed_mma_sfb,
+                                        cluster_layout_vmnk,
+                                        cluster_layout_sfb_vmnk,
+                                        atoms[_B.SH_WA_D_Y],
+                                        tensors[_B.SH_WA_D_Y],
+                                        atoms[_B.SH_WB_HIDDEN],
+                                        tensors[_B.SH_WB_HIDDEN],
+                                        sh_sf_atoms[6],
+                                        sh_sf_tensors[6],
+                                        sh_sf_atoms[9],
+                                        sh_sf_tensors[9],
+                                        atoms[_B.SH_WA_D_Y],
+                                        tensors[_B.SH_WA_D_Y],
+                                        atoms[_B.SH_WB_HIDDEN],
+                                        tensors[_B.SH_WB_HIDDEN],
+                                        sh_sf_atoms[6],
+                                        sh_sf_tensors[6],
+                                        sh_sf_atoms[9],
+                                        sh_sf_tensors[9],
+                                        atoms[_B.SH_WD_DOWN],
+                                        tensors[_B.SH_WD_DOWN],
+                                        sA,
+                                        sB,
+                                        sSFA,
+                                        sSFB,
+                                        sh_w_sD,
+                                        sh_w_epi_tile,
+                                        arena,
+                                        acc_ptr,
+                                        ab_pipeline,
+                                        sf_pipeline,
+                                        acc_pipeline,
+                                        ab_producer,
+                                        ab_consumer,
+                                        sf_producer,
+                                        sf_consumer,
+                                        acc_producer,
+                                        acc_consumer,
+                                        thread,
+                                        warp,
+                                        cta_rank,
+                                        kind,
+                                        row,
+                                        column,
+                                        d_gate_up_ready,
+                                        d_hidden_ready,
+                                        num_local_tokens,
+                                        intermediate_size,
+                                        True,
+                                        False,
+                                        tensormaps,
+                                        sh_a_slot,
+                                        sh_b_slot,
+                                        sh_sfa_slot,
+                                        sh_sfb_slot,
+                                        d_store_slot=sh_d_slot,
+                                        d_add_slot=sh_d_add_slot,
+                                        d_add_atom=shared_wgrad_add[0][0],
+                                        d_add_tensor=shared_wgrad_add[0][1],
+                                    )
+                                elif kind == Int32(SHARED_DOWN_DGRAD):
+                                    sh_mx_dswiglu = [
+                                        sh_extra_tensors,
+                                        router_weights,
+                                        schedule_peer_rank,
+                                        d_router_weight_partials,
+                                        swiglu_limit,
+                                        situ_beta1,
+                                        situ_beta2,
+                                        [reverse_dispatch_done, Int32(0), Int32(1), Int32(0)],
+                                    ]
+                                    ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._run_shared_mxfp8_gemm(
+                                        abt_mma,
+                                        routed_mma,
+                                        routed_mma_sfb,
+                                        cluster_layout_vmnk,
+                                        cluster_layout_sfb_vmnk,
+                                        atoms[_B.SH_A_D_Y],
+                                        tensors[_B.SH_A_D_Y],
+                                        atoms[_B.SH_B_DOWN],
+                                        tensors[_B.SH_B_DOWN],
+                                        sh_sf_atoms[0],
+                                        sh_sf_tensors[0],
+                                        sh_sf_atoms[3],
+                                        sh_sf_tensors[3],
+                                        atoms[_B.SH_A_D_Y],
+                                        tensors[_B.SH_A_D_Y],
+                                        atoms[_B.SH_B_DOWN],
+                                        tensors[_B.SH_B_DOWN],
+                                        sh_sf_atoms[0],
+                                        sh_sf_tensors[0],
+                                        sh_sf_atoms[3],
+                                        sh_sf_tensors[3],
+                                        atoms[_B.SH_D_D_HIDDEN],
+                                        tensors[_B.SH_D_D_HIDDEN],
+                                        sA,
+                                        sB,
+                                        sSFA,
+                                        sSFB,
+                                        sD_abt,
+                                        abt_epi_tile,
+                                        arena,
+                                        acc_ptr,
+                                        ab_pipeline,
+                                        sf_pipeline,
+                                        acc_pipeline,
+                                        ab_producer,
+                                        ab_consumer,
+                                        sf_producer,
+                                        sf_consumer,
+                                        acc_producer,
+                                        acc_consumer,
+                                        thread,
+                                        warp,
+                                        cta_rank,
+                                        kind,
+                                        row,
+                                        column,
+                                        d_gate_up_ready,
+                                        d_hidden_ready,
+                                        num_local_tokens,
+                                        intermediate_size,
+                                        False,
+                                        False,
+                                        tensormaps,
+                                        int(_ShTm.A_D_Y),
+                                        int(_ShTm.B_DOWN),
+                                        int(_ShTm.SFA_D_Y),
+                                        int(_ShTm.SFB_DOWN),
+                                        d_store_slot=int(_ShTm.D_D_HIDDEN),
+                                        dswiglu=sh_mx_dswiglu,
+                                    )
+                                else:  # SHARED_GATE_UP_DGRAD
+                                    ab_producer, ab_consumer, sf_producer, sf_consumer, acc_producer, acc_consumer = self._run_shared_mxfp8_gemm(
+                                        abt_mma,
+                                        routed_mma,
+                                        routed_mma_sfb,
+                                        cluster_layout_vmnk,
+                                        cluster_layout_sfb_vmnk,
+                                        atoms[_B.SH_A_D_GATE],
+                                        tensors[_B.SH_A_D_GATE],
+                                        atoms[_B.SH_B_GATE],
+                                        tensors[_B.SH_B_GATE],
+                                        sh_sf_atoms[1],
+                                        sh_sf_tensors[1],
+                                        sh_sf_atoms[4],
+                                        sh_sf_tensors[4],
+                                        atoms[_B.SH_A_D_UP],
+                                        tensors[_B.SH_A_D_UP],
+                                        atoms[_B.SH_B_UP],
+                                        tensors[_B.SH_B_UP],
+                                        sh_sf_atoms[2],
+                                        sh_sf_tensors[2],
+                                        sh_sf_atoms[5],
+                                        sh_sf_tensors[5],
+                                        atoms[_B.SH_D_D_X],
+                                        tensors[_B.SH_D_D_X],
+                                        sA,
+                                        sB,
+                                        sSFA,
+                                        sSFB,
+                                        sD_abt,
+                                        abt_epi_tile,
+                                        arena,
+                                        acc_ptr,
+                                        ab_pipeline,
+                                        sf_pipeline,
+                                        acc_pipeline,
+                                        ab_producer,
+                                        ab_consumer,
+                                        sf_producer,
+                                        sf_consumer,
+                                        acc_producer,
+                                        acc_consumer,
+                                        thread,
+                                        warp,
+                                        cta_rank,
+                                        kind,
+                                        row,
+                                        column,
+                                        d_gate_up_ready,
+                                        d_hidden_ready,
+                                        num_local_tokens,
+                                        intermediate_size,
+                                        False,
+                                        True,
+                                        tensormaps,
+                                        int(_ShTm.A_D_GATE),
+                                        int(_ShTm.B_GATE),
+                                        int(_ShTm.SFA_D_GATE),
+                                        int(_ShTm.SFB_GATE),
+                                        a2_slot=int(_ShTm.A_D_UP),
+                                        b2_slot=int(_ShTm.B_UP),
+                                        sfa2_slot=int(_ShTm.SFA_D_UP),
+                                        sfb2_slot=int(_ShTm.SFB_UP),
+                                        d_store_slot=int(_ShTm.D_D_X),
+                                    )
+                            else:
+                                if kind == Int32(SHARED_DOWN_DGRAD):
+                                    ab_producer, ab_consumer, acc_producer, acc_consumer = self._run_one_gemm(
+                                        self.abt,
+                                        abt_mma,
+                                        atoms[_B.SH_A_D_Y],
+                                        tensors[_B.SH_A_D_Y],
+                                        atoms[_B.SH_B_DOWN],
+                                        tensors[_B.SH_B_DOWN],
+                                        atoms[_B.SH_A_D_Y],
+                                        tensors[_B.SH_A_D_Y],
+                                        atoms[_B.SH_B_DOWN],
+                                        tensors[_B.SH_B_DOWN],
+                                        atoms[_B.SH_D_D_HIDDEN],
+                                        tensors[_B.SH_D_D_HIDDEN],
+                                        sA_abt,
+                                        sB_abt,
+                                        sD_abt,
+                                        abt_epi_tile,
+                                        acc_ptr,
+                                        ab_pipeline,
+                                        acc_pipeline,
+                                        ab_producer,
+                                        ab_consumer,
+                                        acc_producer,
+                                        acc_consumer,
+                                        thread,
+                                        warp,
+                                        cta_rank,
+                                        kind,
+                                        macro,
+                                        generation,
+                                        row,
+                                        column,
+                                        k_start,
+                                        k_end,
+                                        num_tokens,
+                                        d_y_routed_ready,
+                                        d_gate_up_ready,
+                                        replayed_x_routed_ready,
+                                        d_hidden_ready,
+                                        d_x_routed_ready,
+                                        replayed_gate_up_ready,
+                                        routed_buffers_done,
+                                        False,
+                                        False,
+                                        dswiglu=shared_dswiglu,
+                                        num_local_tokens=num_local_tokens,
+                                        hidden_size=shared_hidden_size,
+                                        intermediate_size=intermediate_size,
+                                        macrobatch_size=macrobatch_size,
+                                        minibatch_size=minibatch_size,
+                                    )
+                                elif kind == Int32(SHARED_GATE_UP_DGRAD):
+                                    ab_producer, ab_consumer, acc_producer, acc_consumer = self._run_one_gemm(
+                                        self.abt,
+                                        abt_mma,
+                                        atoms[_B.SH_A_D_GATE],
+                                        tensors[_B.SH_A_D_GATE],
+                                        atoms[_B.SH_B_GATE],
+                                        tensors[_B.SH_B_GATE],
+                                        atoms[_B.SH_A_D_UP],
+                                        tensors[_B.SH_A_D_UP],
+                                        atoms[_B.SH_B_UP],
+                                        tensors[_B.SH_B_UP],
+                                        atoms[_B.SH_D_D_X],
+                                        tensors[_B.SH_D_D_X],
+                                        sA_abt,
+                                        sB_abt,
+                                        sD_abt,
+                                        abt_epi_tile,
+                                        acc_ptr,
+                                        ab_pipeline,
+                                        acc_pipeline,
+                                        ab_producer,
+                                        ab_consumer,
+                                        acc_producer,
+                                        acc_consumer,
+                                        thread,
+                                        warp,
+                                        cta_rank,
+                                        kind,
+                                        macro,
+                                        generation,
+                                        row,
+                                        column,
+                                        k_start,
+                                        k_end,
+                                        num_tokens,
+                                        d_y_routed_ready,
+                                        d_gate_up_ready,
+                                        replayed_x_routed_ready,
+                                        d_hidden_ready,
+                                        d_x_routed_ready,
+                                        replayed_gate_up_ready,
+                                        routed_buffers_done,
+                                        False,
+                                        True,
+                                        num_local_tokens=num_local_tokens,
+                                        hidden_size=shared_hidden_size,
+                                        intermediate_size=intermediate_size,
+                                        macrobatch_size=macrobatch_size,
+                                        minibatch_size=minibatch_size,
+                                    )
+                                elif kind == Int32(SHARED_WGRAD_DOWN):
+                                    ab_producer, ab_consumer, acc_producer, acc_consumer = self._run_one_gemm(
+                                        self.atb,
+                                        atb_mma,
+                                        atoms[_B.SH_WA_D_Y],
+                                        tensors[_B.SH_WA_D_Y],
+                                        atoms[_B.SH_WB_HIDDEN],
+                                        tensors[_B.SH_WB_HIDDEN],
+                                        atoms[_B.SH_WA_D_Y],
+                                        tensors[_B.SH_WA_D_Y],
+                                        atoms[_B.SH_WB_HIDDEN],
+                                        tensors[_B.SH_WB_HIDDEN],
+                                        atoms[_B.SH_WD_DOWN],
+                                        tensors[_B.SH_WD_DOWN],
+                                        sA_atb,
+                                        sB_atb,
+                                        sD_atb,
+                                        atb_epi_tile,
+                                        acc_ptr,
+                                        ab_pipeline,
+                                        acc_pipeline,
+                                        ab_producer,
+                                        ab_consumer,
+                                        acc_producer,
+                                        acc_consumer,
+                                        thread,
+                                        warp,
+                                        cta_rank,
+                                        kind,
+                                        macro,
+                                        generation,
+                                        row,
+                                        column,
+                                        k_start,
+                                        k_end,
+                                        num_tokens,
+                                        d_y_routed_ready,
+                                        d_gate_up_ready,
+                                        replayed_x_routed_ready,
+                                        d_hidden_ready,
+                                        d_x_routed_ready,
+                                        replayed_gate_up_ready,
+                                        routed_buffers_done,
+                                        True,
+                                        False,
+                                        d_add_atom=shared_wgrad_add[0][0],
+                                        d_add_tensor=shared_wgrad_add[0][1],
+                                        first_contribution=shared_wgrad_first,
+                                        num_local_tokens=num_local_tokens,
+                                        hidden_size=shared_hidden_size,
+                                        intermediate_size=intermediate_size,
+                                        macrobatch_size=macrobatch_size,
+                                        minibatch_size=minibatch_size,
+                                    )
+                                elif kind == Int32(SHARED_WGRAD_GATE):
+                                    ab_producer, ab_consumer, acc_producer, acc_consumer = self._run_one_gemm(
+                                        self.atb,
+                                        atb_mma,
+                                        atoms[_B.SH_WA_D_GATE],
+                                        tensors[_B.SH_WA_D_GATE],
+                                        atoms[_B.SH_WB_X],
+                                        tensors[_B.SH_WB_X],
+                                        atoms[_B.SH_WA_D_GATE],
+                                        tensors[_B.SH_WA_D_GATE],
+                                        atoms[_B.SH_WB_X],
+                                        tensors[_B.SH_WB_X],
+                                        atoms[_B.SH_WD_GATE],
+                                        tensors[_B.SH_WD_GATE],
+                                        sA_atb,
+                                        sB_atb,
+                                        sD_atb,
+                                        atb_epi_tile,
+                                        acc_ptr,
+                                        ab_pipeline,
+                                        acc_pipeline,
+                                        ab_producer,
+                                        ab_consumer,
+                                        acc_producer,
+                                        acc_consumer,
+                                        thread,
+                                        warp,
+                                        cta_rank,
+                                        kind,
+                                        macro,
+                                        generation,
+                                        row,
+                                        column,
+                                        k_start,
+                                        k_end,
+                                        num_tokens,
+                                        d_y_routed_ready,
+                                        d_gate_up_ready,
+                                        replayed_x_routed_ready,
+                                        d_hidden_ready,
+                                        d_x_routed_ready,
+                                        replayed_gate_up_ready,
+                                        routed_buffers_done,
+                                        True,
+                                        False,
+                                        d_add_atom=shared_wgrad_add[1][0],
+                                        d_add_tensor=shared_wgrad_add[1][1],
+                                        first_contribution=shared_wgrad_first,
+                                        num_local_tokens=num_local_tokens,
+                                        hidden_size=shared_hidden_size,
+                                        intermediate_size=intermediate_size,
+                                        macrobatch_size=macrobatch_size,
+                                        minibatch_size=minibatch_size,
+                                    )
+                                else:
+                                    ab_producer, ab_consumer, acc_producer, acc_consumer = self._run_one_gemm(
+                                        self.atb,
+                                        atb_mma,
+                                        atoms[_B.SH_WA_D_UP],
+                                        tensors[_B.SH_WA_D_UP],
+                                        atoms[_B.SH_WB_X],
+                                        tensors[_B.SH_WB_X],
+                                        atoms[_B.SH_WA_D_UP],
+                                        tensors[_B.SH_WA_D_UP],
+                                        atoms[_B.SH_WB_X],
+                                        tensors[_B.SH_WB_X],
+                                        atoms[_B.SH_WD_UP],
+                                        tensors[_B.SH_WD_UP],
+                                        sA_atb,
+                                        sB_atb,
+                                        sD_atb,
+                                        atb_epi_tile,
+                                        acc_ptr,
+                                        ab_pipeline,
+                                        acc_pipeline,
+                                        ab_producer,
+                                        ab_consumer,
+                                        acc_producer,
+                                        acc_consumer,
+                                        thread,
+                                        warp,
+                                        cta_rank,
+                                        kind,
+                                        macro,
+                                        generation,
+                                        row,
+                                        column,
+                                        k_start,
+                                        k_end,
+                                        num_tokens,
+                                        d_y_routed_ready,
+                                        d_gate_up_ready,
+                                        replayed_x_routed_ready,
+                                        d_hidden_ready,
+                                        d_x_routed_ready,
+                                        replayed_gate_up_ready,
+                                        routed_buffers_done,
+                                        True,
+                                        False,
+                                        d_add_atom=shared_wgrad_add[2][0],
+                                        d_add_tensor=shared_wgrad_add[2][1],
+                                        first_contribution=shared_wgrad_first,
+                                        num_local_tokens=num_local_tokens,
+                                        hidden_size=shared_hidden_size,
+                                        intermediate_size=intermediate_size,
+                                        macrobatch_size=macrobatch_size,
+                                        minibatch_size=minibatch_size,
+                                    )
+            if warp == Int32(SCHEDULER_WARP) and cta_rank == Int32(0):
+                claim_pipeline.producer_tail(claim_producer)
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
-            drain_consumer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 8)
-            drain_producer = pipeline.make_pipeline_state(pipeline.PipelineUserType.ProducerConsumer, 8)
-            drain_stage = Int32(0)
-            while drain_stage < warp:
-                drain_consumer.advance()
-                drain_producer.advance()
-                drain_stage = drain_stage + Int32(1)
-            drain_scheduler = utils.ClcDynamicPersistentTileScheduler.create(
-                scheduler_params, cute.arch.block_idx(), cute.arch.grid_dim(), (clc_drain_responses + warp * Int32(4)).align(min_align=16)
-            )
-            needs_drain = Int32(work.is_valid_tile and logical_cluster >= true_clusters)
-            self._drain_clc_capacity_tail(needs_drain, drain_pipeline, drain_consumer, drain_producer, drain_scheduler, cta_rank)
             tmem.relinquish_alloc_permit()
             tmem.free(acc_ptr)
 
@@ -5021,6 +6327,7 @@ class _PersistentMxfp8BwdMegaE4m3Context(_PersistentMxfp8BwdMega):
         schedule_peer_token_idx: cute.Tensor,  # int32 (capacity,)
         num_tokens: cute.Tensor,  # int32 (1,)
         tokens_per_expert: cute.Tensor,  # int32 (E,)
+        valid_tokens_per_expert: cute.Tensor,  # int32 (E,): each expert's unpadded rows
         x_shared: cute.Tensor,  # bf16 (T, H)
         x_shared_ht: cute.Tensor,  # bf16 (H, T) view of x_shared
         d_y_shared: cute.Tensor,  # bf16 (T, H)
@@ -5083,7 +6390,9 @@ class _PersistentMxfp8BwdMegaE4m3Context(_PersistentMxfp8BwdMega):
         d_w_routed_down: cute.Tensor,  # bf16 (H, I, E) view of the (E, H, I) out
         router_weights: cute.Tensor,  # f32 (schedule capacity,): every routed row's router weight
         d_router_weight_partials: cute.Tensor,  # f32 (M, I / 128)
-        router_weights_ready: cute.Tensor,  # int32 counter (macrobatches,): word 0 = the comm CTAs' barrier after the router-weight preload
+        # int32 counter (macrobatches,): word 0 = the comm CTAs' barrier after the router-weight preload; the C++
+        # backend uses one word per macrobatch
+        router_weights_ready: cute.Tensor,
         d_y_routed_ready: cute.Tensor,  # int32 counter (minibatches + macrobatches,): + the stream's head words
         d_hidden_ready: cute.Tensor,  # int32 counter (row blocks x column blocks,)
         d_gate_up_ready: cute.Tensor,  # int32 counter (row blocks,)
@@ -5093,7 +6402,7 @@ class _PersistentMxfp8BwdMegaE4m3Context(_PersistentMxfp8BwdMega):
         replayed_hidden_ready: cute.Tensor,  # int32 counter (routed row blocks,)
         routed_buffers_done: cute.Tensor,  # int32 counter (minibatches,): ring slot g's routed readers
         wgrad_segment_done: cute.Tensor,  # int32 counter (3 x E x routed weight tiles,): the per-tile Wgrad order
-        wgrad_read_consumed: cute.Tensor,  # int32 counter (minibatches,): ring slot g's Wgrad readers
+        wgrad_read_consumed: cute.Tensor,  # int32 counter (2 x minibatches,): slot g's Wgrad readers, SwiGLU words
         reverse_dispatch_done: cute.Tensor,  # int32 counter (minibatches,): ring slot g's dX rows pushed
         # The decoder metadata (the BF16 backward's builder, launched before the mega): per minibatch the experts
         # its rows overlap and the expert x macrobatch segments completed in it (prefixes), the segments' experts;
@@ -5119,6 +6428,8 @@ class _PersistentMxfp8BwdMegaE4m3Context(_PersistentMxfp8BwdMega):
         routed_descriptors: cute.Tensor,
         build_descriptors: Int32,  # 1: this launch builds the split descriptors, as in the base kernel
         main_grad_up_row_offset: Int32,
+        task_claim: cute.Tensor,  # the claim counter and resident clusters, as in the base kernel
+        max_clusters: Int32,
         stream: cuda.CUstream,
     ) -> None:
         """The base kernel's launches and argument groups (``_PersistentMxfp8BwdMega.__call__``), with
@@ -5134,6 +6445,7 @@ class _PersistentMxfp8BwdMegaE4m3Context(_PersistentMxfp8BwdMega):
             schedule_peer_token_idx,
             num_tokens,
             tokens_per_expert,
+            valid_tokens_per_expert,
             x_shared,
             x_shared_ht,
             d_y_shared,
@@ -5225,8 +6537,510 @@ class _PersistentMxfp8BwdMegaE4m3Context(_PersistentMxfp8BwdMega):
             routed_descriptors,
             build_descriptors,
             main_grad_up_row_offset,
+            task_claim,
+            max_clusters,
             stream,
             e4m3_context=(gate_fp8_routed, gate_sc_routed, up_fp8_routed, up_sc_routed),
+        )
+
+
+class _PersistentMxfp8BwdMegaSharedMxfp8(_PersistentMxfp8BwdMega):
+    """Full MXFP8 backward (BF16 Gate / Up context): shared and routed experts both run block-scaled MXFP8
+    with fused SwiGLU backward in the Down dgrad epilogue and BF16 ``d_x_shared``."""
+
+    SHARED_MXFP8 = True
+
+    @cute.jit
+    def __call__(
+        self,
+        x_peer_table: cute.Tensor,
+        d_y_peer_table: cute.Tensor,
+        d_x_peer_table: cute.Tensor,
+        router_peer_table: cute.Tensor,
+        d_router_peer_table: cute.Tensor,
+        schedule_peer_rank: cute.Tensor,
+        schedule_peer_token_idx: cute.Tensor,
+        num_tokens: cute.Tensor,
+        tokens_per_expert: cute.Tensor,
+        valid_tokens_per_expert: cute.Tensor,
+        x_shared: cute.Tensor,
+        x_shared_ht: cute.Tensor,
+        d_y_shared: cute.Tensor,
+        d_y_shared_ht: cute.Tensor,
+        gate_shared: cute.Tensor,
+        up_shared: cute.Tensor,
+        hidden_shared_it: cute.Tensor,
+        w_shared_gate_hi: cute.Tensor,
+        w_shared_up_hi: cute.Tensor,
+        w_shared_down_ih: cute.Tensor,
+        d_hidden_shared: cute.Tensor,
+        d_gate_shared: cute.Tensor,
+        d_up_shared: cute.Tensor,
+        d_gate_shared_it: cute.Tensor,
+        d_up_shared_it: cute.Tensor,
+        d_x_shared: cute.Tensor,
+        d_w_shared_gate: cute.Tensor,
+        d_w_shared_up: cute.Tensor,
+        d_w_shared_down: cute.Tensor,
+        w_routed_gate: cute.Tensor,
+        w_routed_gate_sc: cute.Tensor,
+        w_routed_up: cute.Tensor,
+        w_routed_up_sc: cute.Tensor,
+        w_routed_gate_t: cute.Tensor,
+        w_routed_gate_t_sc: cute.Tensor,
+        w_routed_up_t: cute.Tensor,
+        w_routed_up_t_sc: cute.Tensor,
+        w_routed_down_t: cute.Tensor,
+        w_routed_down_t_sc: cute.Tensor,
+        x_fp8_routed: cute.Tensor,
+        x_sc_routed: cute.Tensor,
+        x_fp8_t_routed: cute.Tensor,
+        x_sc_t_routed: cute.Tensor,
+        gate_routed: cute.Tensor,
+        up_routed: cute.Tensor,
+        hidden_fp8_routed: cute.Tensor,
+        hidden_sc_routed: cute.Tensor,
+        hidden_fp8_t_routed: cute.Tensor,
+        hidden_sc_t_routed: cute.Tensor,
+        d_y_fp8_routed: cute.Tensor,
+        d_y_sc_routed: cute.Tensor,
+        d_y_fp8_t_routed: cute.Tensor,
+        d_y_sc_t_routed: cute.Tensor,
+        d_hidden_routed: cute.Tensor,
+        d_x_routed: cute.Tensor,
+        d_gate_fp8_routed: cute.Tensor,
+        d_gate_sc_routed: cute.Tensor,
+        d_gate_fp8_t_routed: cute.Tensor,
+        d_gate_sc_t_routed: cute.Tensor,
+        d_up_fp8_routed: cute.Tensor,
+        d_up_sc_routed: cute.Tensor,
+        d_up_fp8_t_routed: cute.Tensor,
+        d_up_sc_t_routed: cute.Tensor,
+        d_w_routed_gate: cute.Tensor,
+        d_w_routed_up: cute.Tensor,
+        d_w_routed_down: cute.Tensor,
+        router_weights: cute.Tensor,
+        d_router_weight_partials: cute.Tensor,
+        d_y_sc_shared: cute.Tensor,
+        d_y_sc_t_shared: cute.Tensor,
+        x_sc_t_shared: cute.Tensor,
+        hidden_sc_t_shared: cute.Tensor,
+        w_shared_down_t_sc: cute.Tensor,
+        w_shared_gate_t_sc: cute.Tensor,
+        w_shared_up_t_sc: cute.Tensor,
+        d_gate_sc_shared: cute.Tensor,
+        d_gate_sc_t_shared: cute.Tensor,
+        d_up_sc_shared: cute.Tensor,
+        d_up_sc_t_shared: cute.Tensor,
+        router_weights_ready: cute.Tensor,
+        d_y_routed_ready: cute.Tensor,
+        d_hidden_ready: cute.Tensor,
+        d_gate_up_ready: cute.Tensor,
+        d_x_routed_ready: cute.Tensor,
+        replayed_x_routed_ready: cute.Tensor,
+        replayed_gate_up_ready: cute.Tensor,
+        replayed_hidden_ready: cute.Tensor,
+        routed_buffers_done: cute.Tensor,
+        wgrad_segment_done: cute.Tensor,
+        wgrad_read_consumed: cute.Tensor,
+        reverse_dispatch_done: cute.Tensor,
+        minibatch_expert_offsets: cute.Tensor,
+        completed_segment_offsets: cute.Tensor,
+        completed_segment_experts: cute.Tensor,
+        task_owner_buckets: cute.Tensor,
+        tensormaps: cute.Tensor,
+        schedule_capacity: Int32,
+        num_local_tokens: Int32,
+        intermediate_size: Int32,
+        num_local_experts: Int32,
+        topk: Int32,
+        macrobatch_size: Int32,
+        minibatch_size: Int32,
+        num_comm_sms: Int32,
+        swiglu_limit: Float32,
+        situ_beta1: Float32,
+        situ_beta2: Float32,
+        up_row_offset: Int32,
+        routed_storage_tables: cute.Tensor,
+        routed_descriptors: cute.Tensor,
+        build_descriptors: Int32,
+        main_grad_up_row_offset: Int32,
+        task_claim: cute.Tensor,
+        max_clusters: Int32,  # the claim counter and resident clusters, as in the base
+        stream: cuda.CUstream,
+    ) -> None:
+        self._launch(
+            x_peer_table,
+            d_y_peer_table,
+            d_x_peer_table,
+            router_peer_table,
+            d_router_peer_table,
+            schedule_peer_rank,
+            schedule_peer_token_idx,
+            num_tokens,
+            tokens_per_expert,
+            valid_tokens_per_expert,
+            x_shared,
+            x_shared_ht,
+            d_y_shared,
+            d_y_shared_ht,
+            gate_shared,
+            up_shared,
+            hidden_shared_it,
+            w_shared_gate_hi,
+            w_shared_up_hi,
+            w_shared_down_ih,
+            d_hidden_shared,
+            d_gate_shared,
+            d_up_shared,
+            d_gate_shared_it,
+            d_up_shared_it,
+            d_x_shared,
+            d_w_shared_gate,
+            d_w_shared_up,
+            d_w_shared_down,
+            w_routed_gate,
+            w_routed_gate_sc,
+            w_routed_up,
+            w_routed_up_sc,
+            w_routed_gate_t,
+            w_routed_gate_t_sc,
+            w_routed_up_t,
+            w_routed_up_t_sc,
+            w_routed_down_t,
+            w_routed_down_t_sc,
+            x_fp8_routed,
+            x_sc_routed,
+            x_fp8_t_routed,
+            x_sc_t_routed,
+            gate_routed,
+            up_routed,
+            hidden_fp8_routed,
+            hidden_sc_routed,
+            hidden_fp8_t_routed,
+            hidden_sc_t_routed,
+            d_y_fp8_routed,
+            d_y_sc_routed,
+            d_y_fp8_t_routed,
+            d_y_sc_t_routed,
+            d_hidden_routed,
+            d_x_routed,
+            d_gate_fp8_routed,
+            d_gate_sc_routed,
+            d_gate_fp8_t_routed,
+            d_gate_sc_t_routed,
+            d_up_fp8_routed,
+            d_up_sc_routed,
+            d_up_fp8_t_routed,
+            d_up_sc_t_routed,
+            d_w_routed_gate,
+            d_w_routed_up,
+            d_w_routed_down,
+            router_weights,
+            d_router_weight_partials,
+            router_weights_ready,
+            d_y_routed_ready,
+            d_hidden_ready,
+            d_gate_up_ready,
+            d_x_routed_ready,
+            replayed_x_routed_ready,
+            replayed_gate_up_ready,
+            replayed_hidden_ready,
+            routed_buffers_done,
+            wgrad_segment_done,
+            wgrad_read_consumed,
+            reverse_dispatch_done,
+            minibatch_expert_offsets,
+            completed_segment_offsets,
+            completed_segment_experts,
+            task_owner_buckets,
+            tensormaps,
+            schedule_capacity,
+            num_local_tokens,
+            intermediate_size,
+            num_local_experts,
+            topk,
+            macrobatch_size,
+            minibatch_size,
+            num_comm_sms,
+            swiglu_limit,
+            situ_beta1,
+            situ_beta2,
+            up_row_offset,
+            routed_storage_tables,
+            routed_descriptors,
+            build_descriptors,
+            main_grad_up_row_offset,
+            task_claim,
+            max_clusters,
+            stream,
+            shared_mxfp8_extras=(
+                d_y_sc_shared,
+                d_y_sc_t_shared,
+                x_sc_t_shared,
+                hidden_sc_t_shared,
+                w_shared_down_t_sc,
+                w_shared_gate_t_sc,
+                w_shared_up_t_sc,
+                d_gate_sc_shared,
+                d_gate_sc_t_shared,
+                d_up_sc_shared,
+                d_up_sc_t_shared,
+            ),
+        )
+
+
+class _PersistentMxfp8BwdMegaE4m3ContextSharedMxfp8(_PersistentMxfp8BwdMegaE4m3Context):
+    """Full MXFP8 backward (e4m3 Gate / Up context): shared and routed experts both run block-scaled MXFP8."""
+
+    SHARED_MXFP8 = True
+
+    @cute.jit
+    def __call__(
+        self,
+        x_peer_table: cute.Tensor,
+        d_y_peer_table: cute.Tensor,
+        d_x_peer_table: cute.Tensor,
+        router_peer_table: cute.Tensor,
+        d_router_peer_table: cute.Tensor,
+        schedule_peer_rank: cute.Tensor,
+        schedule_peer_token_idx: cute.Tensor,
+        num_tokens: cute.Tensor,
+        tokens_per_expert: cute.Tensor,
+        valid_tokens_per_expert: cute.Tensor,
+        x_shared: cute.Tensor,
+        x_shared_ht: cute.Tensor,
+        d_y_shared: cute.Tensor,
+        d_y_shared_ht: cute.Tensor,
+        gate_shared: cute.Tensor,
+        up_shared: cute.Tensor,
+        hidden_shared_it: cute.Tensor,
+        w_shared_gate_hi: cute.Tensor,
+        w_shared_up_hi: cute.Tensor,
+        w_shared_down_ih: cute.Tensor,
+        d_hidden_shared: cute.Tensor,
+        d_gate_shared: cute.Tensor,
+        d_up_shared: cute.Tensor,
+        d_gate_shared_it: cute.Tensor,
+        d_up_shared_it: cute.Tensor,
+        d_x_shared: cute.Tensor,
+        d_w_shared_gate: cute.Tensor,
+        d_w_shared_up: cute.Tensor,
+        d_w_shared_down: cute.Tensor,
+        w_routed_gate: cute.Tensor,
+        w_routed_gate_sc: cute.Tensor,
+        w_routed_up: cute.Tensor,
+        w_routed_up_sc: cute.Tensor,
+        w_routed_gate_t: cute.Tensor,
+        w_routed_gate_t_sc: cute.Tensor,
+        w_routed_up_t: cute.Tensor,
+        w_routed_up_t_sc: cute.Tensor,
+        w_routed_down_t: cute.Tensor,
+        w_routed_down_t_sc: cute.Tensor,
+        x_fp8_routed: cute.Tensor,
+        x_sc_routed: cute.Tensor,
+        x_fp8_t_routed: cute.Tensor,
+        x_sc_t_routed: cute.Tensor,
+        gate_routed: cute.Tensor,
+        up_routed: cute.Tensor,
+        gate_fp8_routed: cute.Tensor,
+        gate_sc_routed: cute.Tensor,
+        up_fp8_routed: cute.Tensor,
+        up_sc_routed: cute.Tensor,
+        hidden_fp8_routed: cute.Tensor,
+        hidden_sc_routed: cute.Tensor,
+        hidden_fp8_t_routed: cute.Tensor,
+        hidden_sc_t_routed: cute.Tensor,
+        d_y_fp8_routed: cute.Tensor,
+        d_y_sc_routed: cute.Tensor,
+        d_y_fp8_t_routed: cute.Tensor,
+        d_y_sc_t_routed: cute.Tensor,
+        d_hidden_routed: cute.Tensor,
+        d_x_routed: cute.Tensor,
+        d_gate_fp8_routed: cute.Tensor,
+        d_gate_sc_routed: cute.Tensor,
+        d_gate_fp8_t_routed: cute.Tensor,
+        d_gate_sc_t_routed: cute.Tensor,
+        d_up_fp8_routed: cute.Tensor,
+        d_up_sc_routed: cute.Tensor,
+        d_up_fp8_t_routed: cute.Tensor,
+        d_up_sc_t_routed: cute.Tensor,
+        d_w_routed_gate: cute.Tensor,
+        d_w_routed_up: cute.Tensor,
+        d_w_routed_down: cute.Tensor,
+        router_weights: cute.Tensor,
+        d_router_weight_partials: cute.Tensor,
+        d_y_sc_shared: cute.Tensor,
+        d_y_sc_t_shared: cute.Tensor,
+        x_sc_t_shared: cute.Tensor,
+        hidden_sc_t_shared: cute.Tensor,
+        w_shared_down_t_sc: cute.Tensor,
+        w_shared_gate_t_sc: cute.Tensor,
+        w_shared_up_t_sc: cute.Tensor,
+        d_gate_sc_shared: cute.Tensor,
+        d_gate_sc_t_shared: cute.Tensor,
+        d_up_sc_shared: cute.Tensor,
+        d_up_sc_t_shared: cute.Tensor,
+        gate_sc_shared: cute.Tensor,
+        up_sc_shared: cute.Tensor,
+        router_weights_ready: cute.Tensor,
+        d_y_routed_ready: cute.Tensor,
+        d_hidden_ready: cute.Tensor,
+        d_gate_up_ready: cute.Tensor,
+        d_x_routed_ready: cute.Tensor,
+        replayed_x_routed_ready: cute.Tensor,
+        replayed_gate_up_ready: cute.Tensor,
+        replayed_hidden_ready: cute.Tensor,
+        routed_buffers_done: cute.Tensor,
+        wgrad_segment_done: cute.Tensor,
+        wgrad_read_consumed: cute.Tensor,
+        reverse_dispatch_done: cute.Tensor,
+        minibatch_expert_offsets: cute.Tensor,
+        completed_segment_offsets: cute.Tensor,
+        completed_segment_experts: cute.Tensor,
+        task_owner_buckets: cute.Tensor,
+        tensormaps: cute.Tensor,
+        schedule_capacity: Int32,
+        num_local_tokens: Int32,
+        intermediate_size: Int32,
+        num_local_experts: Int32,
+        topk: Int32,
+        macrobatch_size: Int32,
+        minibatch_size: Int32,
+        num_comm_sms: Int32,
+        swiglu_limit: Float32,
+        situ_beta1: Float32,
+        situ_beta2: Float32,
+        up_row_offset: Int32,
+        routed_storage_tables: cute.Tensor,
+        routed_descriptors: cute.Tensor,
+        build_descriptors: Int32,
+        main_grad_up_row_offset: Int32,
+        task_claim: cute.Tensor,
+        max_clusters: Int32,  # the claim counter and resident clusters, as in the base
+        stream: cuda.CUstream,
+    ) -> None:
+        self._launch(
+            x_peer_table,
+            d_y_peer_table,
+            d_x_peer_table,
+            router_peer_table,
+            d_router_peer_table,
+            schedule_peer_rank,
+            schedule_peer_token_idx,
+            num_tokens,
+            tokens_per_expert,
+            valid_tokens_per_expert,
+            x_shared,
+            x_shared_ht,
+            d_y_shared,
+            d_y_shared_ht,
+            gate_shared,
+            up_shared,
+            hidden_shared_it,
+            w_shared_gate_hi,
+            w_shared_up_hi,
+            w_shared_down_ih,
+            d_hidden_shared,
+            d_gate_shared,
+            d_up_shared,
+            d_gate_shared_it,
+            d_up_shared_it,
+            d_x_shared,
+            d_w_shared_gate,
+            d_w_shared_up,
+            d_w_shared_down,
+            w_routed_gate,
+            w_routed_gate_sc,
+            w_routed_up,
+            w_routed_up_sc,
+            w_routed_gate_t,
+            w_routed_gate_t_sc,
+            w_routed_up_t,
+            w_routed_up_t_sc,
+            w_routed_down_t,
+            w_routed_down_t_sc,
+            x_fp8_routed,
+            x_sc_routed,
+            x_fp8_t_routed,
+            x_sc_t_routed,
+            gate_routed,
+            up_routed,
+            hidden_fp8_routed,
+            hidden_sc_routed,
+            hidden_fp8_t_routed,
+            hidden_sc_t_routed,
+            d_y_fp8_routed,
+            d_y_sc_routed,
+            d_y_fp8_t_routed,
+            d_y_sc_t_routed,
+            d_hidden_routed,
+            d_x_routed,
+            d_gate_fp8_routed,
+            d_gate_sc_routed,
+            d_gate_fp8_t_routed,
+            d_gate_sc_t_routed,
+            d_up_fp8_routed,
+            d_up_sc_routed,
+            d_up_fp8_t_routed,
+            d_up_sc_t_routed,
+            d_w_routed_gate,
+            d_w_routed_up,
+            d_w_routed_down,
+            router_weights,
+            d_router_weight_partials,
+            router_weights_ready,
+            d_y_routed_ready,
+            d_hidden_ready,
+            d_gate_up_ready,
+            d_x_routed_ready,
+            replayed_x_routed_ready,
+            replayed_gate_up_ready,
+            replayed_hidden_ready,
+            routed_buffers_done,
+            wgrad_segment_done,
+            wgrad_read_consumed,
+            reverse_dispatch_done,
+            minibatch_expert_offsets,
+            completed_segment_offsets,
+            completed_segment_experts,
+            task_owner_buckets,
+            tensormaps,
+            schedule_capacity,
+            num_local_tokens,
+            intermediate_size,
+            num_local_experts,
+            topk,
+            macrobatch_size,
+            minibatch_size,
+            num_comm_sms,
+            swiglu_limit,
+            situ_beta1,
+            situ_beta2,
+            up_row_offset,
+            routed_storage_tables,
+            routed_descriptors,
+            build_descriptors,
+            main_grad_up_row_offset,
+            task_claim,
+            max_clusters,
+            stream,
+            e4m3_context=(gate_fp8_routed, gate_sc_routed, up_fp8_routed, up_sc_routed),
+            shared_mxfp8_extras=(
+                d_y_sc_shared,
+                d_y_sc_t_shared,
+                x_sc_t_shared,
+                hidden_sc_t_shared,
+                w_shared_down_t_sc,
+                w_shared_gate_t_sc,
+                w_shared_up_t_sc,
+                d_gate_sc_shared,
+                d_gate_sc_t_shared,
+                d_up_sc_shared,
+                d_up_sc_t_shared,
+                gate_sc_shared,
+                up_sc_shared,
+            ),
         )
 
 
@@ -5258,6 +7072,7 @@ def make_mega_args_mxfp8_bwd(
     build_descriptors: int = 1,
     main_grad_up_row_offset: int = 0,
     situ_beta=(0.0, 0.0),
+    shared_mxfp8_inputs: dict | None = None,
 ) -> dict:
     """``__call__``'s arguments, in order: ``launch=False`` builds the CuTe
     tensors and DSL scalars ``cute.compile`` traces, ``launch=True`` the arguments of a call to the
@@ -5292,6 +7107,14 @@ def make_mega_args_mxfp8_bwd(
     scalar_i, scalar_f = (int, float) if launch else (Int32, Float32)
     cuda_stream = stream if isinstance(stream, cuda.CUstream) else cuda.CUstream(stream.cuda_stream)
     device = workspace.device
+    # The kernel's claim counter in the workspace and the device's resident clusters, which bound the grid
+    # (_task_claim); at least one compute cluster beside the communication ones.
+    from ._task_claim import resident_clusters, task_claim_counter
+
+    max_clusters = resident_clusters(device, CLUSTER_SIZE, stream=cuda_stream)
+    if max_clusters <= num_comm_sms // CLUSTER_SIZE:
+        raise ValueError(f"num_comm_sms={num_comm_sms} leaves no compute cluster: the device holds " f"{max_clusters} clusters of {CLUSTER_SIZE} CTAs at once")
+    task_claim = task_claim_counter(workspace, device, "mxfp8_bwd")
     x = row_major_view(workspace.x_buffer if x_shared is None else x_shared)
     d_y = row_major_view(workspace.d_y_buffer if d_y_shared is None else d_y_shared)
     ctx = {name: row_major_view(tensor) for name, tensor in context.items()}
@@ -5313,6 +7136,51 @@ def make_mega_args_mxfp8_bwd(
     def wgrad_view(gradient):
         return gradient if gradient.ndim == 2 else gradient.permute(1, 2, 0)
 
+    if shared_mxfp8_inputs is not None:
+        smx = {name: row_major_view(tensor) for name, tensor in shared_mxfp8_inputs.items()}
+        shared_args = dict(
+            x_shared=state.d_x_shared,  # carries shared_hidden_size in .shape[1]
+            x_shared_ht=smx["x_fp8_t_shared"],
+            d_y_shared=smx["d_y_fp8_shared"],
+            d_y_shared_ht=smx["d_y_fp8_t_shared"],
+            gate_shared=ctx["gate_shared"],
+            up_shared=ctx["up_shared"],
+            hidden_shared_it=smx["hidden_fp8_t_shared"],
+            w_shared_gate_hi=w["shared_gate_t"],
+            w_shared_up_hi=w["shared_up_t"],
+            w_shared_down_ih=w["shared_down_t"],
+            d_hidden_shared=state.d_hidden_shared,
+            d_gate_shared=smx["d_gate_fp8_shared"],
+            d_up_shared=smx["d_up_fp8_shared"],
+            d_gate_shared_it=smx["d_gate_fp8_t_shared"],
+            d_up_shared_it=smx["d_up_fp8_t_shared"],
+            d_x_shared=state.d_x_shared,
+            d_w_shared_gate=state.d_w_shared_gate,
+            d_w_shared_up=state.d_w_shared_up,
+            d_w_shared_down=state.d_w_shared_down,
+        )
+    else:
+        shared_args = dict(
+            x_shared=x,
+            x_shared_ht=x.permute(1, 0),
+            d_y_shared=d_y,
+            d_y_shared_ht=d_y.permute(1, 0),
+            gate_shared=ctx["gate_shared"],
+            up_shared=ctx["up_shared"],
+            hidden_shared_it=ctx["hidden_shared"].permute(1, 0),
+            w_shared_gate_hi=w["shared_gate"].permute(1, 0),
+            w_shared_up_hi=w["shared_up"].permute(1, 0),
+            w_shared_down_ih=w["shared_down"].permute(1, 0),
+            d_hidden_shared=state.d_hidden_shared,
+            d_gate_shared=state.d_gate_shared,
+            d_up_shared=state.d_up_shared,
+            d_gate_shared_it=state.d_gate_shared.permute(1, 0),
+            d_up_shared_it=state.d_up_shared.permute(1, 0),
+            d_x_shared=state.d_x_shared,
+            d_w_shared_gate=state.d_w_shared_gate,
+            d_w_shared_up=state.d_w_shared_up,
+            d_w_shared_down=state.d_w_shared_down,
+        )
     args = dict(
         x_peer_table=peer_address_table(workspace.x_buffer_ptrs, device, peer_tables),
         d_y_peer_table=peer_address_table(workspace.d_y_buffer_ptrs, device, peer_tables),
@@ -5323,25 +7191,8 @@ def make_mega_args_mxfp8_bwd(
         schedule_peer_token_idx=row_major_view(schedule.peer_token_idx),
         num_tokens=row_major_view(schedule.num_tokens),
         tokens_per_expert=row_major_view(schedule.tokens_per_expert),
-        x_shared=x,
-        x_shared_ht=x.permute(1, 0),
-        d_y_shared=d_y,
-        d_y_shared_ht=d_y.permute(1, 0),
-        gate_shared=ctx["gate_shared"],
-        up_shared=ctx["up_shared"],
-        hidden_shared_it=ctx["hidden_shared"].permute(1, 0),
-        w_shared_gate_hi=w["shared_gate"].permute(1, 0),
-        w_shared_up_hi=w["shared_up"].permute(1, 0),
-        w_shared_down_ih=w["shared_down"].permute(1, 0),
-        d_hidden_shared=state.d_hidden_shared,
-        d_gate_shared=state.d_gate_shared,
-        d_up_shared=state.d_up_shared,
-        d_gate_shared_it=state.d_gate_shared.permute(1, 0),
-        d_up_shared_it=state.d_up_shared.permute(1, 0),
-        d_x_shared=state.d_x_shared,
-        d_w_shared_gate=state.d_w_shared_gate,
-        d_w_shared_up=state.d_w_shared_up,
-        d_w_shared_down=state.d_w_shared_down,
+        valid_tokens_per_expert=row_major_view(schedule.valid_tokens_per_expert),
+        **shared_args,
         w_routed_gate=routed_weight_view(w["routed_gate"]),
         w_routed_gate_sc=w["routed_gate_sc"],
         w_routed_up=routed_weight_view(w["routed_up"]),
@@ -5393,6 +7244,23 @@ def make_mega_args_mxfp8_bwd(
         router_weights=state.router_weights,
         d_router_weight_partials=state.d_router_weight_partials,
     )
+    if shared_mxfp8_inputs is not None:
+        args.update(
+            d_y_sc_shared=smx["d_y_sc_shared"],
+            d_y_sc_t_shared=smx["d_y_sc_t_shared"],
+            x_sc_t_shared=smx["x_sc_t_shared"],
+            hidden_sc_t_shared=smx["hidden_sc_t_shared"],
+            w_shared_down_t_sc=w["shared_down_t_sc"],
+            w_shared_gate_t_sc=w["shared_gate_t_sc"],
+            w_shared_up_t_sc=w["shared_up_t_sc"],
+            d_gate_sc_shared=smx["d_gate_sc_shared"],
+            d_gate_sc_t_shared=smx["d_gate_sc_t_shared"],
+            d_up_sc_shared=smx["d_up_sc_shared"],
+            d_up_sc_t_shared=smx["d_up_sc_t_shared"],
+        )
+        if "gate_fp8_routed" in ctx:
+            args["gate_sc_shared"] = smx["gate_sc_shared"]
+            args["up_sc_shared"] = smx["up_sc_shared"]
     args.update(state.counters)
     args["tensormaps"] = state.tensormaps
     args = {name: dynamic_tensor(value) if isinstance(value, torch.Tensor) else value for name, value in args.items()}
@@ -5415,15 +7283,21 @@ def make_mega_args_mxfp8_bwd(
         routed_descriptors=dynamic_tensor(_routed_descriptors_or_placeholder(routed_descriptors, device)),
         build_descriptors=scalar_i(build_descriptors),
         main_grad_up_row_offset=scalar_i(main_grad_up_row_offset),
+        task_claim=dynamic_tensor(row_major_view(task_claim)),
+        max_clusters=scalar_i(max_clusters),
         stream=cuda_stream,
     )
     return args
 
 
-def mega_class_bwd(gate_up_context: str = "mxfp8") -> type:
-    """The backward kernel class of a forward context's Gate / Up precision (``"mxfp8"``, the default, or
-    ``"bf16"``)."""
-    return {"bf16": _PersistentMxfp8BwdMega, "mxfp8": _PersistentMxfp8BwdMegaE4m3Context}[gate_up_context]
+def mega_class_bwd(gate_up_context: str = "mxfp8", shared_mxfp8: bool = False) -> type:
+    """The backward kernel class of a (Gate / Up context precision, shared_mxfp8) pair."""
+    return {
+        ("bf16", False): _PersistentMxfp8BwdMega,
+        ("mxfp8", False): _PersistentMxfp8BwdMegaE4m3Context,
+        ("bf16", True): _PersistentMxfp8BwdMegaSharedMxfp8,
+        ("mxfp8", True): _PersistentMxfp8BwdMegaE4m3ContextSharedMxfp8,
+    }[(gate_up_context, shared_mxfp8)]
 
 
 def prepare_mega_mxfp8_bwd(
@@ -5439,13 +7313,13 @@ def prepare_mega_mxfp8_bwd(
     has_shared: bool = True,
     has_tail: bool = False,
     recompute_forward_context: bool = False,
+    shared_mxfp8: bool = False,
     **kwargs,
 ):
-    """Compile one (clamp mode, task decode, Gate / Up context, columnwise layout, routed layout) variant; the context's
-    precision follows the ``context`` keys.  ``recompute_forward_context``: the variant that replays macrobatch 0 (its
-    routed ``context`` entries are then scratch).  The executor's positional ABI is ``__call__``'s order."""
+    """Compile one (clamp mode, task decode, Gate / Up context, columnwise layout, routed layout, shared_mxfp8)
+    variant."""
     cute_kwargs = make_mega_args_mxfp8_bwd(launch=False, native_columnwise=native_columnwise, **kwargs)
-    kernel_class = mega_class_bwd("mxfp8" if "gate_fp8_routed" in kwargs["context"] else "bf16")
+    kernel_class = mega_class_bwd("mxfp8" if "gate_fp8_routed" in kwargs["context"] else "bf16", shared_mxfp8=shared_mxfp8)
     parameters = tuple(inspect.signature(kernel_class.__call__).parameters)[1:]
     if tuple(cute_kwargs) != parameters:
         raise RuntimeError("make_mega_args_mxfp8_bwd keys must match __call__ parameters in order")

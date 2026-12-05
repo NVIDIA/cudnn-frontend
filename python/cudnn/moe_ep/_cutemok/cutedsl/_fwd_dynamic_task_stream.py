@@ -355,19 +355,27 @@ class ForwardStream:
         # still be reading the buffer (a lane past the block's rows has peer -1 and reads nothing).
         peer_buffer = Int64(0)  # a padding lane's (peer -1) is never read
         source_row = Int32(0)
-        if direction == Int32(PULL):
+        if cutlass.const_expr(self.epilogue_combine):
             if peer >= Int32(0):
                 peer_buffer = _peer_address(operands[_Fo.X_PEER_TABLE], peer)
                 source_row = _divide_u32(route, operands[_Fo.TOPK], operands[_Fo.RECIPROCAL_TOPK])
+        else:
+            if direction == Int32(PULL):
+                if peer >= Int32(0):
+                    peer_buffer = _peer_address(operands[_Fo.X_PEER_TABLE], peer)
+                    source_row = _divide_u32(route, operands[_Fo.TOPK], operands[_Fo.RECIPROCAL_TOPK])
         # The buffer's previous block: its stores must have read it (the wait left open by _stream_process).
         cute.arch.cp_async_bulk_wait_group(0, read=True)
         if lane < Int32(self.block_rows):
-            if direction == Int32(PULL):
+            if cutlass.const_expr(self.epilogue_combine):
                 _comm_stream.pull_row(buffer, mbarrier, lane, column_tile, peer, source_row, hidden_size, peer_buffer, self.has_tail, self.block_columns)
             else:
-                _comm_stream.load_local_row(
-                    buffer, mbarrier, lane, operands[_Fo.Y_ROUTED].iterator.toint(), row, column_tile, peer, hidden_size, self.has_tail, self.block_columns
-                )
+                if direction == Int32(PULL):
+                    _comm_stream.pull_row(buffer, mbarrier, lane, column_tile, peer, source_row, hidden_size, peer_buffer, self.has_tail, self.block_columns)
+                else:
+                    _comm_stream.load_local_row(
+                        buffer, mbarrier, lane, operands[_Fo.Y_ROUTED].iterator.toint(), row, column_tile, peer, hidden_size, self.has_tail, self.block_columns
+                    )
         else:
             cute.arch.mbarrier_arrive(mbarrier)  # a lane past the block's rows: no row, the barrier counts every lane
 
@@ -377,10 +385,13 @@ class ForwardStream:
         unit = _arrive_unit(direction, macro, row, operands[_Fo.MACROBATCH_SIZE], operands[_Fo.MINIBATCH_SIZE], operands[_Fo.RECIPROCAL_MINIBATCH])
         address = Int64(0)
         if unit >= Int32(0):
-            if direction == Int32(PULL):
+            if cutlass.const_expr(self.epilogue_combine):
                 address = (operands[_Fo.X_ROUTED_READY].iterator + unit).toint()
             else:
-                address = (operands[_Fo.Y_ROUTED_DONE].iterator + unit).toint()
+                if direction == Int32(PULL):
+                    address = (operands[_Fo.X_ROUTED_READY].iterator + unit).toint()
+                else:
+                    address = (operands[_Fo.Y_ROUTED_DONE].iterator + unit).toint()
         return address
 
     @cute.jit
@@ -403,7 +414,7 @@ class ForwardStream:
         (``_stream_drain``)."""
         hidden_size = operands[_Fo.HIDDEN_SIZE]
         if lane < Int32(self.block_rows):  # a lane past the block's rows stores nothing
-            if direction == Int32(PULL):
+            if cutlass.const_expr(self.epilogue_combine):
                 x_routed = operands[_Fo.X_ROUTED]
                 _comm_stream.store_row(
                     buffer,
@@ -415,19 +426,31 @@ class ForwardStream:
                     self.block_columns,
                 )
             else:
-                schedule_row = self._stream_schedule_row(operands, macro, row) + lane
-                peer = schedule_peer_rank[schedule_row]
-                if peer >= Int32(0):
-                    route = schedule_peer_token_idx[schedule_row]
+                if direction == Int32(PULL):
+                    x_routed = operands[_Fo.X_ROUTED]
                     _comm_stream.store_row(
                         buffer,
                         lane,
-                        _peer_address(operands[_Fo.COMBINE_PEER_TABLE], peer) + Int64(route) * Int64(hidden_size) * Int64(2),
+                        x_routed.iterator.toint() + Int64(row + lane) * Int64(hidden_size) * Int64(2),
                         column,
                         hidden_size,
                         self.has_tail,
                         self.block_columns,
                     )
+                else:
+                    schedule_row = self._stream_schedule_row(operands, macro, row) + lane
+                    peer = schedule_peer_rank[schedule_row]
+                    if peer >= Int32(0):
+                        route = schedule_peer_token_idx[schedule_row]
+                        _comm_stream.store_row(
+                            buffer,
+                            lane,
+                            _peer_address(operands[_Fo.COMBINE_PEER_TABLE], peer) + Int64(route) * Int64(hidden_size) * Int64(2),
+                            column,
+                            hidden_size,
+                            self.has_tail,
+                            self.block_columns,
+                        )
         cute.arch.cp_async_bulk_commit_group()
 
     @cute.jit

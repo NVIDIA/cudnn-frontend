@@ -68,7 +68,7 @@ CLUSTER_SHAPE: Final = (CLUSTER_SIZE, 1, 1)
 # The default comm-SM count and fixed row granularities, not code-generation constants. Geometry is
 # runtime data.
 NUM_COMM_SMS: Final = 40
-CLC_DEPTH: Final = 1
+CLAIM_DEPTH: Final = 1
 ROW_ALIGNMENT: Final = 256
 HIDDEN_ROW_BLOCK: Final = 256
 Y_DONE_ROW_BLOCK: Final = 128
@@ -77,7 +77,7 @@ Y_DONE_ROW_BLOCK: Final = 128
 # plans below hold the loop-invariant arguments, and state buffers and streams
 # are fresh per call.
 _CODEGEN_EPOCH: Final = (
-    "runtime-geometry-linear-expert-dsl48-v2-epsize-runtime-clc-drain-lane0-geomparams-backoff-taskdecode-commworkerinterleave-swapab-stm2-epicombine-tail-clip-role-elif-pfentry-commtileshape-commwarpslot-commoneloop"
+    "runtime-geometry-linear-expert-dsl48-v2-epsize-runtime-clc-drain-lane0-geomparams-backoff-taskdecode-commworkerinterleave-swapab-stm2-epicombine-tail-clip-role-elif-pfentry-commtileshape-commwarpslot-commoneloop-deadprune-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s"
 )
 _ABI_EPOCH: Final = "persistent-bf16-nine-output-five-counter-v1"
 
@@ -89,7 +89,7 @@ _EXECUTOR_CACHE_LOCK = threading.Lock()
 @dataclass(frozen=True)
 class PersistentBf16Plan:
     """Runtime geometry of one call (ep_size from the workspace) plus the fixed structure: target
-    architecture (SM100 / SM103) and CLC depth 1."""
+    architecture (SM100 / SM103) and claim depth 1."""
 
     arch: str = TARGET_ARCH
     ep_size: int = 8  # runtime peer count from the workspace, not a device constant
@@ -101,7 +101,7 @@ class PersistentBf16Plan:
     macrobatch_size: int = MACROBATCH_ROWS
     minibatch_size: int = MINIBATCH_ROWS
     num_comm_sms: int = NUM_COMM_SMS
-    clc_depth: int = CLC_DEPTH
+    claim_depth: int = CLAIM_DEPTH
     # Whether the layer has a shared expert; routed-only otherwise.
     has_shared: bool = True
     # The communication tile shape (contract CommTileShape); selects the kernel variant.
@@ -112,7 +112,7 @@ class PersistentBf16Plan:
         return self.hidden_size if self.routed_hidden_size is None else self.routed_hidden_size
 
     def validate(self) -> None:
-        if (self.arch, self.clc_depth) != (TARGET_ARCH, CLC_DEPTH):
+        if (self.arch, self.claim_depth) != (TARGET_ARCH, CLAIM_DEPTH):
             raise NotImplementedError(f"persistent BF16 requires {TARGET_ARCH} CLC1 G1D1")
         if type(self.ep_size) is not int or not 0 < self.ep_size < 2**31:
             raise ValueError(f"ep_size must be a positive Int32; got {self.ep_size!r}")
@@ -319,7 +319,7 @@ def _persistent_executor_key(
         ("epilogue_combine", bool(epilogue_combine)),
         # Compile-time: the rows and columns of one communication tile.
         ("comm_tile_shape", (plan.comm_tile_shape.rows, plan.comm_tile_shape.columns)),
-        ("structure", plan.clc_depth, CLUSTER_SHAPE, "bf16"),
+        ("structure", plan.claim_depth, CLUSTER_SHAPE, "bf16"),
         # The routed operands' rank differs between the two layouts and _tensor_abi_descriptor
         # keeps the rank, but the flag is what selects the code, so key it directly.
         ("routed_weights", "split" if split_weights else "grouped"),
@@ -329,8 +329,8 @@ def _persistent_executor_key(
 
 
 def select_task_decode(num_local_experts: int, requested: TaskDecode | None = None) -> TaskDecode:
-    """Task->expert decode variant for a model structure (see TaskDecode in the contract):
-    SMEM_BINARY when every local expert fits the shared-memory prefix, SMEM_GROUP otherwise.
+    """Task->expert decode variant for a model structure (see TaskDecode in the contract): SMEM_BINARY when every
+    local expert fits the shared-memory expert table the cursors read, SMEM_GROUP (the global counts) otherwise.
     Internal: ``requested`` forces a variant (SMEM_BINARY needs E <= EXPERT_TABLE_CAP); tests force
     one by patching this function, the only selection point of forward_bf16."""
 
@@ -918,7 +918,15 @@ def _mega_call_arguments(
     up_row_offset: int = 0,
     situ_beta=None,
     build_descriptors: int = 1,
+    shared_fc1_only: bool = False,
 ) -> tuple[tuple[object, ...], dict[str, object]]:
+    from ._task_claim import resident_clusters, task_claim_counter
+
+    max_clusters = resident_clusters(workspace.device, CLUSTER_SIZE, stream=stream)
+    if not shared_fc1_only and max_clusters <= plan.num_comm_sms // CLUSTER_SIZE:
+        raise ValueError(
+            f"num_comm_sms={plan.num_comm_sms} leaves no compute cluster: the device holds " f"{max_clusters} clusters of {CLUSTER_SIZE} CTAs at once"
+        )
     return (
         (
             workspace.x_buffer_ptrs,
@@ -947,6 +955,10 @@ def _mega_call_arguments(
             "build_descriptors": build_descriptors,
             "up_row_offset": up_row_offset,
             "situ_beta": (0.0, 0.0) if situ_beta is None else situ_beta,
+            # The claim counter of this launch kind (the shared-FC1-only launch has its own: it may run
+            # beside a forward) and the device's resident clusters (_task_claim).
+            "task_claim": task_claim_counter(workspace, workspace.device, "bf16_fwd_shared_fc1" if shared_fc1_only else "bf16_fwd"),
+            "max_clusters": max_clusters,
         },
     )
 
@@ -1242,6 +1254,9 @@ def forward_bf16(
     )
     device_index = _current_device_index()
     context_key = _current_cuda_context_key()
+    from ._task_claim import _resolve_stream_and_context
+
+    _, stream_partition = _resolve_stream_and_context(device_index, None)
     tables = routed_storage_tables
     try:
         if tables is not None:
@@ -1253,34 +1268,38 @@ def forward_bf16(
         schedule_tensors = _schedule_tensors(schedule)
         shared_input = workspace.x_buffer if x_shared is None else x_shared
         # Everything else the validation and the arguments read: geometry, the workspace scalars
-        # and peer addresses (typed), whether the shared input is separate, device and context,
-        # and the task->expert decode variant selected for this expert count.
-        extra = typed_key(
-            macrobatch_size,
-            minibatch_size,
-            num_comm_sms,
-            swiglu_limit,
-            workspace.ep_size,
-            workspace.ep_rank,
-            workspace.hidden_size,
-            getattr(workspace, "routed_hidden_size", None),
-            workspace.topk,
-            workspace.num_local_tokens,
-            workspace.schedule_capacity,
-            workspace.x_buffer_ptrs,
-            workspace.combine_buffer_ptrs,
-            x_shared is None,
-            bool(epilogue_combine),
-            tables is None,
-            up_row_offset,
-            situ_beta,
-            has_shared,
-        ) + (
-            device_index,
-            context_key,
-            workspace.device,
-            select_task_decode(routed_expert_count(tables, routed_gate_weights)).name,
-            _host_common.comm_tile_shape(getattr(workspace, "routed_hidden_size", None) or workspace.hidden_size, comm_tile_shape),
+        # and peer addresses (typed), whether the shared input is separate, device and context
+        # (including the launch stream's SM partition for green contexts), and the task->expert decode variant.
+        extra = (
+            (stream_partition,)
+            + typed_key(
+                macrobatch_size,
+                minibatch_size,
+                num_comm_sms,
+                swiglu_limit,
+                workspace.ep_size,
+                workspace.ep_rank,
+                workspace.hidden_size,
+                getattr(workspace, "routed_hidden_size", None),
+                workspace.topk,
+                workspace.num_local_tokens,
+                workspace.schedule_capacity,
+                workspace.x_buffer_ptrs,
+                workspace.combine_buffer_ptrs,
+                x_shared is None,
+                bool(epilogue_combine),
+                tables is None,
+                up_row_offset,
+                situ_beta,
+                has_shared,
+            )
+            + (
+                device_index,
+                context_key,
+                workspace.device,
+                select_task_decode(routed_expert_count(tables, routed_gate_weights)).name,
+                _host_common.comm_tile_shape(getattr(workspace, "routed_hidden_size", None) or workspace.hidden_size, comm_tile_shape),
+            )
         )
         launch_plan = _LAUNCH_PLANS.get(sources, extra, weights)
     except (AttributeError, TypeError, ValueError) as error:
@@ -1550,6 +1569,7 @@ def shared_fc1_bf16(workspace, x_shared, shared_gate_weights, shared_up_weights,
         x_shared=x_shared,
         situ_beta=situ_beta,
         build_descriptors=0,
+        shared_fc1_only=True,
     )
     executor, runtime_args = _prepare_cached_mega_launch(
         key, device_index, positional_args, keyword_args, is_clamped=is_clamped, task_decode=task_decode, is_situ=situ_beta is not None, shared_fc1_only=True
@@ -1559,7 +1579,7 @@ def shared_fc1_bf16(workspace, x_shared, shared_gate_weights, shared_up_weights,
 
 
 __all__ = [
-    "CLC_DEPTH",
+    "CLAIM_DEPTH",
     "CLUSTER_SHAPE",
     "FC1_LOGICAL_N",
     "FC1_TILE_M",

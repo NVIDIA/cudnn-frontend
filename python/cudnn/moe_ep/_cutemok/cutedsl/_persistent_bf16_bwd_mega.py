@@ -8,7 +8,7 @@
 
 One ``@cute.kernel`` and one cluster launch run the whole BF16 backward with runtime geometry.  The configured
 communication CTAs run the dynamic task stream (``_bwd_dynamic_task_stream``): replay X, reverse-combine peer dY
-(with the router score) and reverse-dispatch dX plus dRouter.  The compute CTAs are CLC scheduled:
+(with the router score) and reverse-dispatch dX plus dRouter.  The compute CTAs claim their tasks in order from the claim counter (``_task_claim``):
 
     shared Down (SwiGLU-backward fused into its epilogue) -> shared Gate+Up dX -> shared Wgrads
     -> per-minibatch Replay (after saved ring slots) -> routed Down (swap-AB, fused SwiGLU-backward)
@@ -19,7 +19,7 @@ With zero or one true macrobatch all minibatch tasks come before the dense per-e
 retirement); there the Down dgrad of minibatch s + 1 runs ahead of the Gate+Up dgrad of s (Down(0), then
 [Down(s + 1), Gate/Up(s)]) so the next Down's MMA covers this minibatch's fused epilogue.
 
-All ordinary GEMMs share a six-stage A/B and two-stage accumulator pipeline.  Each compute CTA's CLC warp decodes a
+All ordinary GEMMs share a six-stage A/B and two-stage accumulator pipeline.  Each compute CTA's scheduler warp decodes a
 task once and publishes the decoded record through a shared-memory task-info pipeline; the epilogue, UMMA and
 AB-load warps read the record (TASK_INFO_FIELDS) instead of decoding it themselves.  Replay Gate+Up is paired: one X
 tile is consumed with both K-major expert weights through a compact three-stage A/B view, two FP32 TMEM slots in one
@@ -55,19 +55,20 @@ Private device module; the public entry is ``persistent_bf16_bwd.backward_bf16``
 
 from ._version_gate import require_cutedsl
 
-require_cutedsl()  # CuTe DSL >= 4.8 (cu13), before CUTLASS is imported
+require_cutedsl()  # CuTe DSL >= 4.5.2 (cu13), before CUTLASS is imported
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
-from cutlass import BFloat16, Boolean, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Boolean, Float32, Int32, Int64
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils import LayoutEnum, block_copy
+import cutlass.utils.blackwell_helpers as sm100_utils
 
 from ._compat import copy_utils
 from ._compat.activation import dswiglu
@@ -75,15 +76,16 @@ from ._compat.gemm_sm100 import GemmDefaultSm100, NamedBarrierGemm, VarlenArgume
 from ._compat.pipeline import PipelineTmaUmma, PipelineUmmaAsync
 
 from ._mxfp8_bwd_math import situ_bwd
+from ._task_claim_device import ClaimPipeline, claim_and_broadcast, claim_range, read_claim
+from .task_stream_spec import Section, StreamSpec
 
 
 from .persistent_bf16_bwd_contract import (
+    BWD_EXPERT_TABLE_CAP,
     AB_LOAD_WARP,
     BF16_IDLE_WARP,
-    CLC_DEPTH,
-    CLC_DRAIN_DEPTH,
-    CLC_WARP,
-    BWD_EXPERT_TABLE_CAP,
+    CLAIM_DEPTH,
+    SCHEDULER_WARP,
     CLUSTER_SIZE,
     COMM_TILE_SHAPES,
     DEFAULT_COMM_TILE_SHAPE,
@@ -108,8 +110,8 @@ from ._host_common import TAIL_WIDTH, peer_address_table, row_major_view
 
 # Helpers shared with the forward mega (search bound, storage member sizes).
 from . import routed_descriptors as routed_descriptors_pkg
+from . import _task_stream
 from ._persistent_bf16_fwd_mega import (
-    _cu_end_upper_bound,
     _routed_descriptors_or_placeholder,
     _routed_tables_or_placeholder,
     _storage_member_bytes,
@@ -121,10 +123,12 @@ from ._bwd_device_helpers import (
     _mbar_spin_wait,
     _store_global_zero16,
     _counter_wait_gpu,
+    _counter_poll_gpu,
+    _fence_acquire_gpu,
     _counter_arrive_gpu,
     _ceil_div_i32,
-    _swizzled_tile_i32,
 )
+from ._task_stream import swizzled_tile
 
 CLUSTER_SHAPE = (CLUSTER_SIZE, 1, 1)
 MLP_EPILOGUE_N = 32
@@ -132,20 +136,23 @@ MLP_BF16_D_TILES = 3
 PAIRED_GATE_UP_STAGES = 3
 PAIRED_GATE_UP_TRANSACTION_BYTES = 98304
 PAIRED_ACC_STAGES = 1
-CLC_RESPONSE_BYTES = 16
-# The CLC response is read by the CLC warp of each CTA only (one arrival per CTA on rank 0's
+CLAIM_RESPONSE_BYTES = 16
+# The claim response is read by the scheduler warp of each CTA only (one arrival per CTA on rank 0's
 # empty barrier).  That warp decodes the task once per CTA and publishes the decoded record to
 # the other warps through the task-info pipeline (same form as the forward mega).
-CLC_COMPLETION_WARPS = CLUSTER_SIZE
-# Task-info record: Int32 words written by the CLC warp, read by the four epilogue, UMMA, idle and
+CLAIM_CONSUMER_WARPS = CLUSTER_SIZE
+# Task-info record: Int32 words written by the scheduler warp, read by the four epilogue, UMMA, idle and
 # AB-load warps (TASK_INFO_CONSUMER_WARPS, one elected arrival each).  "active" is the loop
-# condition of every warp (0 = stop); "needs_drain" is the CLC capacity-tail state of the final
-# record; "kind" and "generation" identify the task for the role dispatch and the readiness waits;
-# the ten words from "valid" to "tile_valid" are the _gemm_geometry tuple in its order.  One stage:
-# the CLC warp requests the next task only after every consumer has taken the current record
-# (CLC depth 1: the cluster holds at most the task it runs plus one in flight), so a second
-# stage could never be filled before the first is released.
-TASK_INFO_STAGES = 1
+# condition of every warp (0 = stop); "needs_drain" is always 0 since the atomic claim (no
+# capacity tail is launched; the field keeps the record layout); "kind" and "generation" identify the task for the role dispatch and the readiness waits;
+# the ten words from "valid" to "tile_valid" are the _gemm_geometry tuple in its order.  Two stages:
+# after publishing task N the scheduler warp waits only until every consumer has taken record N - 1 (the
+# stage N + 1 reuses), then requests task N + 1 (claim depth 1: one query in flight).  The slowest
+# consumers, the epilogue warps, take record N - 1 when they finish task N - 2, so the AB-load warp
+# finds task N + 1 published while the epilogue still writes N - 1: the next task's readiness poll
+# and first loads overlap the current epilogue instead of following it (one stage requested N + 1
+# only after the epilogue had finished N - 1).
+TASK_INFO_STAGES = 2
 TASK_INFO_FIELDS = (
     "active",
     "needs_drain",
@@ -161,15 +168,16 @@ TASK_INFO_FIELDS = (
     "wgrad_has_next",
     "wgrad_empty",
     "tile_valid",
+    "wgrad_segment",
 )
 TASK_INFO_GEOMETRY_FIELDS = TASK_INFO_FIELDS[4:]  # the _gemm_geometry tuple
 TASK_INFO_WORDS = 16  # 64 B per stage, 16-byte aligned
 TASK_INFO_CONSUMER_WARPS = WARPS_PER_CTA - 1
 assert len(TASK_INFO_FIELDS) == len(set(TASK_INFO_FIELDS)) <= TASK_INFO_WORDS
-assert len(TASK_INFO_GEOMETRY_FIELDS) == 10
-# Every warp but the CLC warp consumes each task record (selected by the physical warp index: the
+assert len(TASK_INFO_GEOMETRY_FIELDS) == 11
+# Every warp but the scheduler warp consumes each task record (selected by the physical warp index: the
 # epilogue warps, UMMA, AB-load and idle); the role constants must cover every warp of the CTA.
-assert len({*EPILOGUE_WARPS, UMMA_WARP, AB_LOAD_WARP, BF16_IDLE_WARP, CLC_WARP}) == WARPS_PER_CTA
+assert len({*EPILOGUE_WARPS, UMMA_WARP, AB_LOAD_WARP, BF16_IDLE_WARP, SCHEDULER_WARP}) == WARPS_PER_CTA
 assert TASK_INFO_CONSUMER_WARPS == len(EPILOGUE_WARPS) + 3
 _TI = {name: index for index, name in enumerate(TASK_INFO_FIELDS)}
 
@@ -190,7 +198,7 @@ assert PAIRED_GATE_UP_STAGES * 2 == MLP_LOAD_STAGES
 assert PAIRED_GATE_UP_TRANSACTION_BYTES == 3 * 128 * MLP_TILE_K * 2 * 2
 assert PAIRED_ACC_STAGES == 1
 assert (MLP_EPILOGUE_PIECES, MLP_BF16_D_TILES) == (8, 3)
-assert (CLC_DEPTH, CLC_DRAIN_DEPTH) == (1, 8)
+assert CLAIM_DEPTH == 1
 # Routed dgrad, swap-AB: operand A of each CTA is its 128 output features of the expert's weights ([Wg; Wu]
 # for the Gate/Up dX, Wd for the Down dH), staged as two 64-feature x 64-K MN-major slabs per A stage
 # (_swapab_fwd.A_MN_SLAB_*, 8 KiB each); the epilogues handle the accumulator transposed one 32-token
@@ -284,21 +292,15 @@ def _make_tma_block_load_fn(
     return copy_tma
 
 
-# The task->expert decode method (TaskDecode, contract) is a compile-time attribute of the kernel:
-# SMEM_BINARY (E <= BWD_EXPERT_TABLE_CAP, one table entry per expert, no global read in the decode),
-# SMEM_GROUP (E > BWD_EXPERT_TABLE_CAP, one entry per group of ceil(E / cap) experts, at most stride - 1
-# global reads inside the group) and LINEAR_SCAN (a walk over tokens_per_expert, no table; never selected
-# by the host).  The expert count, the group stride and every size stay runtime values;
-# BWD_EXPERT_TABLE_CAP is the only static capacity (the backward's own 512-entry table; the forward keeps
-# its EXPERT_TABLE_CAP).
+# The routed tasks find their expert with the scheduler warp's expert cursors (_task_stream, shared by every
+# megakernel): one cursor per section that looks experts up (_stream_spec), moved forward over tokens_per_expert /
+# valid_tokens_per_expert; no per-CTA expert table and no expert-count capacity.
 
 
 @cute.struct
 class _PersistentBwdSharedStorage:
-    clc_mbarriers: cute.struct.MemRange[cutlass.Int64, 2 * CLC_DEPTH]
-    clc_response: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, CLC_DEPTH * CLC_RESPONSE_BYTES // 4], 16]
-    clc_drain_mbarriers: cute.struct.MemRange[cutlass.Int64, 2 * CLC_DRAIN_DEPTH]
-    clc_drain_responses: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, CLC_DRAIN_DEPTH * CLC_RESPONSE_BYTES // 4], 16]
+    claim_mbarriers: cute.struct.MemRange[cutlass.Int64, 2 * CLAIM_DEPTH]
+    claim_response: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, CLAIM_DEPTH * CLAIM_RESPONSE_BYTES // 4], 16]
     gemm_ab_mbarriers: cute.struct.MemRange[cutlass.Int64, 2 * MLP_LOAD_STAGES]
     gemm_acc_mbarriers: cute.struct.MemRange[cutlass.Int64, 2 * MLP_ACC_STAGES]
     tmem_dealloc_mbarrier: cutlass.Int64
@@ -313,27 +315,22 @@ class _PersistentBwdSharedStorage:
     # One word per warp: the sum of the record words a consumer warp loaded, stored before it releases
     # the record (_load_task_info).  Written only.
     task_info_taken: cute.struct.MemRange[cutlass.Int32, WARPS_PER_CTA]
-    # The expert table (expert_valid_end, EXPERT_TABLE_ARENA_OFFSET) lives in the arena's tail.
+    # The scheduler warp's expert-cursor bank (CURSOR_BANK_ARENA_OFFSET) lives in the arena's tail.
     arena: cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, REUSABLE_ARENA_BYTES], 1024]
 
 
-# expert_valid_end[g] = valid end (in routed tokens) of the last expert of group g, i.e. the first
-# padding row of that expert's MLP_TILE_M-padded segment (its padded end when it has no padding; the
-# valid end of an empty expert is its begin).  Group g covers local experts
-# [g * stride, min((g + 1) * stride, E)); g < expert_groups = ceil(E / stride) <= BWD_EXPERT_TABLE_CAP.
-# SMEM_BINARY: stride 1; SMEM_GROUP: stride = ceil(E / cap); unused by LINEAR_SCAN.  Every index is
-# < expert_groups.
-# One table serves both lookups: the padded end is the valid end rounded up to MLP_TILE_M
-# (padding is at most MLP_TILE_M - 1 rows, so both lie in the same MLP_TILE_M block), and a task
-# target row is a multiple of MLP_TILE_M, so `padded_end > target` <=> `valid_end > target`:
-# the owner search compares the valid ends directly.  The routed Wgrad K range stops at the
-# valid end rounded up to MLP_TILE_K (padding rows are zero, so skipping whole padding K blocks is
-# exact), and the swap-AB Gate/Up dgrad tile takes its N from the valid rows left in its block.
-# It sits in the compute CTAs' arena after everything a compute role stages there (GEMM A/B/D,
-# 221184 B), in the 8 KiB only the communication slots use: communication CTAs build it too (one
-# code path) but never read it, and they start using their slots only after the build's closing CTA
-# barrier.
-EXPERT_TABLE_ARENA_OFFSET = GEMM_ARENA_BYTES
+# Expert-cursor slots (_stream_spec): the paired Gate/Up replay, the Down and Gate/Up dgrads, the Wgrad-down and
+# the Wgrad-gate / -up sections, each with its own cursor.
+_REPLAY_GATE_UP_CURSOR, _DOWN_DGRAD_CURSOR, _GATE_UP_DGRAD_CURSOR, _WGRAD_DOWN_CURSOR, _WGRAD_GATE_UP_CURSOR = range(5)
+_CURSOR_BANK_WORDS = 5 * _task_stream.CURSOR_WORDS
+# The bank and the expert table its cursors search (_task_stream.expert_table_build, when the local experts fit:
+# TaskDecode.SMEM_BINARY) sit in the compute CTAs' arena after everything a compute role stages there (GEMM A/B/D,
+# 221184 B), in the 8 KiB the communication stream also covers: each claiming cluster's scheduler warp builds the
+# bank and table in _task_stream.decoder_prepare (a communication cluster after its stream finishes) while its first
+# claim is in flight.
+CURSOR_BANK_ARENA_OFFSET = GEMM_ARENA_BYTES
+EXPERT_TABLE_ARENA_OFFSET = CURSOR_BANK_ARENA_OFFSET + 1024
+assert CURSOR_BANK_ARENA_OFFSET + _CURSOR_BANK_WORDS * 4 <= EXPERT_TABLE_ARENA_OFFSET
 assert EXPERT_TABLE_ARENA_OFFSET + BWD_EXPERT_TABLE_CAP * 4 <= REUSABLE_ARENA_BYTES
 
 
@@ -381,7 +378,7 @@ class _BwdCollective(GemmDefaultSm100):
             use_pdl=False,
         )
         self.mma_warp_id = UMMA_WARP
-        self.scheduler_warp_id = CLC_WARP
+        self.scheduler_warp_id = SCHEDULER_WARP
         self.epi_load_warp_id = BF16_IDLE_WARP
         self.ab_load_warp_id = AB_LOAD_WARP
         assert self.epilog_warp_id == (0, 1, 2, 3)
@@ -420,6 +417,23 @@ class _BwdCollective(GemmDefaultSm100):
         assert self.cta_tile_shape_mnk == (128, 256, 64)
         assert cute.cosize(self.a_smem_layout_staged.outer) == 49152
         assert cute.cosize(self.b_smem_layout_staged.outer) == 49152
+
+
+class _BwdCollectiveWideD(_BwdCollective):
+    """The AtB (Wgrad) collective with 128 x 64 BF16 epilogue pieces and one staging tile.
+
+    The 128 x 32 pieces of the other collectives store 64-byte row segments, eight TMA stores of 128 rows per CTA
+    tile; this writes a dW tile in four stores of 128-byte rows.  One 16 KiB staging tile fits the 24 KiB D region (a
+    piece is staged once the previous piece's store has been read).
+    """
+
+    epi_stages = 1
+
+    def configure(self, tensor_a: cute.Tensor, tensor_b: cute.Tensor, tensor_d: cute.Tensor) -> None:
+        super().configure(tensor_a, tensor_b, tensor_d)
+        self.epi_tile = (self.epi_tile[0], cute.make_layout(2 * MLP_EPILOGUE_N))
+        self.epi_smem_layout_staged = sm100_utils.make_smem_layout_epi(self.d_dtype, self.d_layout, self.epi_tile, self.epi_stage)
+        assert cute.cosize(self.epi_smem_layout_staged.outer) * 2 <= GEMM_D_BYTES
 
 
 class _BwdCollectiveFp32D(_BwdCollective):
@@ -477,6 +491,7 @@ def _store_task_info(
     wgrad_has_next: Int32,
     wgrad_empty: Int32,
     tile_valid: Int32,
+    wgrad_segment: Int32,
 ) -> None:
     """Write one decoded-task record (TASK_INFO_FIELDS order) into stage ``stage``; one thread."""
     base = stage * Int32(TASK_INFO_WORDS)
@@ -494,18 +509,19 @@ def _store_task_info(
     s_task_info[base + _TI["wgrad_has_next"]] = wgrad_has_next
     s_task_info[base + _TI["wgrad_empty"]] = wgrad_empty
     s_task_info[base + _TI["tile_valid"]] = tile_valid
+    s_task_info[base + _TI["wgrad_segment"]] = wgrad_segment
 
 
 @cute.jit
 def _load_task_info(
     s_task_info: cute.Tensor, stage: Int32, s_task_taken: cute.Tensor, warp: Int32
-) -> tuple[Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32]:
+) -> tuple[Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32]:
     """Read the record of stage ``stage`` (TASK_INFO_FIELDS order); whole warp.  Every word is
     marked warp-uniform: the values drive the role dispatch, MMA/TMA descriptors and loop bounds,
     and a plain shared-memory load is not provably uniform to the compiler.
 
     The caller releases the stage right after this call and uses the values after the release; the
-    CLC warp then rewrites the record.  A shared-memory load whose result no instruction has read
+    scheduler warp then rewrites the record.  A shared-memory load whose result no instruction has read
     when the release executes can return the next record's word, and the compiler moves the uses
     (the compares, the warp-uniform shuffles) behind a release that does not depend on them.  So
     the consumption is made explicit here: the sum of every loaded word is stored to this warp's
@@ -550,196 +566,6 @@ def _swiglu_backward_element(
     return d_gate, d_up, hidden
 
 
-@cute.jit
-def _padded_segment_valid_end(schedule_peer_rank: cute.Tensor, segment_begin: Int32, segment_end: Int32) -> Int32:
-    """Valid end of one expert's routed segment [segment_begin, segment_end) (MLP_TILE_M-padded,
-    the padding rows carry schedule peer rank -1 and are the tail of the last row block): the first
-    padding row, found by a binary search over that last row block (log2(MLP_TILE_M) dependent
-    global reads).  An empty segment returns its begin."""
-    valid_end = segment_end
-    if segment_end > segment_begin:
-        low = segment_end - Int32(MLP_TILE_M)
-        high = segment_end
-        while low < high:
-            middle = Int32(Uint32(low + high) // Uint32(2))
-            if schedule_peer_rank[middle] < Int32(0):
-                high = middle
-            else:
-                low = middle + Int32(1)
-        valid_end = low
-    return valid_end
-
-
-@cute.jit
-def _expert_tile_from_segment(
-    expert: Int32,
-    segment_begin: Int32,
-    segment_end: Int32,
-    mini_begin: Int32,
-    mini_end: Int32,
-    column_blocks: Int32,
-    local_task: Int32,
-) -> tuple[Int32, Int32, Int32, Int32]:
-    """Tile of ``local_task`` inside the owner expert's block grid in this minibatch: the expert
-    owns the rows [max(segment_begin, mini_begin), min(segment_end, mini_end)) of the minibatch
-    (every bound is a multiple of MLP_TILE_M) and ``row_blocks * column_blocks`` consecutive tasks,
-    swizzled inside that grid; the experts before it fill the minibatch rows up to its first row."""
-    first = cutlass.max(segment_begin, mini_begin)
-    last = cutlass.min(segment_end, mini_end)
-    row_blocks = Int32(Uint32(last - first) // Uint32(MLP_TILE_M))
-    remaining = local_task - Int32(Uint32(first - mini_begin) // Uint32(MLP_TILE_M)) * column_blocks
-    local_row, column_tile = _swizzled_tile_i32(row_blocks, column_blocks, remaining)
-    return Int32(1), expert, Int32(Uint32(first) // Uint32(MLP_TILE_M)) + local_row, column_tile
-
-
-@cute.jit
-def _decode_linear_scan(
-    tokens_per_expert: cute.Tensor,
-    expert_valid_end: cute.Tensor,
-    expert_stride: Int32,
-    expert_groups: Int32,
-    num_tokens: Int32,
-    generation: Int32,
-    local_task: Int32,
-    column_blocks: Int32,
-    minibatch_size: Int32,
-) -> tuple[Int32, Int32, Int32, Int32, Int32, Int32]:
-    """TaskDecode.LINEAR_SCAN: walk tokens_per_expert from expert 0 until the expert whose task
-    range inside the minibatch holds ``local_task`` (only the expert, its token offset, the remaining
-    task count and a found flag are loop-carried).  The shared table is not used.  The host never
-    selects it; it is reachable only through the internal selector ``select_task_decode``."""
-    num_experts = Int32(tokens_per_expert.shape[0])
-    mini_begin = generation * minibatch_size
-    mini_end = mini_begin + cutlass.min(minibatch_size, num_tokens - mini_begin)
-    valid = Int32(0)
-    owner = Int32(0)
-    row_tile = Int32(0)
-    column_tile = Int32(0)
-    segment_begin = Int32(0)
-    segment_end = Int32(0)
-    expert = Int32(0)
-    offset = Int32(0)
-    remaining = local_task
-    found = Int32(0)
-    while expert < num_experts and found == Int32(0):
-        expert_end = offset + Int32(tokens_per_expert[expert])
-        first = cutlass.max(offset, mini_begin)
-        last = cutlass.min(expert_end, mini_end)
-        row_blocks = Int32(Uint32(cutlass.max(Int32(0), last - first)) // Uint32(MLP_TILE_M))
-        tasks = row_blocks * column_blocks
-        if remaining < tasks:
-            found = Int32(1)
-        else:
-            remaining = remaining - tasks
-            offset = expert_end
-            expert = expert + Int32(1)
-    if found != Int32(0):
-        segment_begin = offset
-        segment_end = offset + Int32(tokens_per_expert[expert])
-        valid, owner, row_tile, column_tile = _expert_tile_from_segment(expert, offset, segment_end, mini_begin, mini_end, column_blocks, local_task)
-    return valid, owner, row_tile, column_tile, segment_begin, segment_end
-
-
-@cute.jit
-def _decode_smem_binary(
-    tokens_per_expert: cute.Tensor,
-    expert_valid_end: cute.Tensor,
-    expert_stride: Int32,
-    expert_groups: Int32,
-    num_tokens: Int32,
-    generation: Int32,
-    local_task: Int32,
-    column_blocks: Int32,
-    minibatch_size: Int32,
-    search_begin: Int32,
-) -> tuple[Int32, Int32, Int32, Int32, Int32, Int32]:
-    """TaskDecode.SMEM_BINARY: the owner is the first expert e with ``valid_end[e] > target``
-    over the shared table of all E experts (stride 1, expert_groups = E <= BWD_EXPERT_TABLE_CAP; see
-    the table comment for why the valid ends can be compared with the MLP_TILE_M-aligned target);
-    its padded segment is [round_up(valid_end[e - 1]), round_up(valid_end[e])) (begin 0 for e = 0).
-    No global read.  Selected by the host whenever E <= BWD_EXPERT_TABLE_CAP.  The search covers
-    [search_begin, E): the caller passes an expert whose predecessors all end at or before the target
-    (0 when it knows none)."""
-    mini_begin = generation * minibatch_size
-    mini_end = mini_begin + cutlass.min(minibatch_size, num_tokens - mini_begin)
-    valid = Int32(0)
-    owner = Int32(0)
-    row_tile = Int32(0)
-    column_tile = Int32(0)
-    segment_begin = Int32(0)
-    segment_end = Int32(0)
-    target = mini_begin + Int32(Uint32(local_task) // Uint32(column_blocks)) * Int32(MLP_TILE_M)
-    if target < mini_end:
-        if target < expert_valid_end[expert_groups - Int32(1)]:
-            expert = search_begin
-            high = expert_groups
-            while expert < high:
-                middle = Int32(Uint32(expert + high) // Uint32(2))
-                if expert_valid_end[middle] > target:
-                    high = middle
-                else:
-                    expert = middle + Int32(1)
-            if expert > Int32(0):
-                segment_begin = _round_up_i32(expert_valid_end[expert - Int32(1)], MLP_TILE_M)
-            segment_end = _round_up_i32(expert_valid_end[expert], MLP_TILE_M)
-            valid, owner, row_tile, column_tile = _expert_tile_from_segment(expert, segment_begin, segment_end, mini_begin, mini_end, column_blocks, local_task)
-    return valid, owner, row_tile, column_tile, segment_begin, segment_end
-
-
-@cute.jit
-def _decode_smem_group(
-    tokens_per_expert: cute.Tensor,
-    expert_valid_end: cute.Tensor,
-    expert_stride: Int32,
-    expert_groups: Int32,
-    num_tokens: Int32,
-    generation: Int32,
-    local_task: Int32,
-    column_blocks: Int32,
-    minibatch_size: Int32,
-) -> tuple[Int32, Int32, Int32, Int32, Int32, Int32]:
-    """TaskDecode.SMEM_GROUP: the table holds one entry per group of expert_stride =
-    ceil(E / BWD_EXPERT_TABLE_CAP) experts (expert_groups = ceil(E / stride) entries; group g covers
-    experts [g * stride, min((g + 1) * stride, E)), so the last group may be short).  The owner
-    group is the first g with ``valid_end[g] > target``; the owner expert is found by walking the
-    group's experts in global tokens_per_expert, at most stride - 1 reads, because the group's
-    last expert ends at round_up(valid_end[g]).  Selected by the host when E > BWD_EXPERT_TABLE_CAP."""
-    num_experts = Int32(tokens_per_expert.shape[0])
-    mini_begin = generation * minibatch_size
-    mini_end = mini_begin + cutlass.min(minibatch_size, num_tokens - mini_begin)
-    valid = Int32(0)
-    owner = Int32(0)
-    row_tile = Int32(0)
-    column_tile = Int32(0)
-    segment_begin = Int32(0)
-    segment_end = Int32(0)
-    target = mini_begin + Int32(Uint32(local_task) // Uint32(column_blocks)) * Int32(MLP_TILE_M)
-    if target < mini_end:
-        if target < expert_valid_end[expert_groups - Int32(1)]:
-            group = _cu_end_upper_bound(expert_valid_end, expert_groups, target)
-            offset = Int32(0)
-            if group > Int32(0):
-                offset = _round_up_i32(expert_valid_end[group - Int32(1)], MLP_TILE_M)
-            group_end = _round_up_i32(expert_valid_end[group], MLP_TILE_M)
-            expert = group * expert_stride
-            last_expert = cutlass.min(expert + expert_stride, num_experts) - Int32(1)
-            expert_tokens = Int32(0)
-            found = Int32(0)
-            while expert < last_expert and found == Int32(0):
-                expert_tokens = Int32(tokens_per_expert[expert])
-                if target < offset + expert_tokens:
-                    found = Int32(1)
-                else:
-                    offset = offset + expert_tokens
-                    expert = expert + Int32(1)
-            if found == Int32(0):
-                expert_tokens = group_end - offset  # the group's last expert (target < group_end)
-            segment_begin = offset
-            segment_end = offset + expert_tokens
-            valid, owner, row_tile, column_tile = _expert_tile_from_segment(expert, segment_begin, segment_end, mini_begin, mini_end, column_blocks, local_task)
-    return valid, owner, row_tile, column_tile, segment_begin, segment_end
-
-
 # Slots of the `runtime` tuple handed to every task body. 0..19 are bound by
 # __call__; the kernel appends num_tokens/num_experts (read from device tensors),
 # the shared expert table with its group geometry, the peer count, a counter and
@@ -767,231 +593,15 @@ _RT_SWIGLU_LIMIT = 17
 _RT_SHARED_H_TILES = 18
 _RT_NUM_TOKENS = 19
 _RT_NUM_EXPERTS = 20
-_RT_EXPERT_VALID_END = 21  # shared table (arena tail, EXPERT_TABLE_ARENA_OFFSET), built by _build_expert_valid_end
-_RT_EXPERT_STRIDE = 22  # experts per table entry (1 for SMEM_BINARY / LINEAR_SCAN)
-_RT_EXPERT_GROUPS = 23  # table entries in use (<= BWD_EXPERT_TABLE_CAP)
+_RT_CURSOR_BANK = 21  # the scheduler warp's expert cursors (_task_stream cursor bank, arena tail)
+_RT_VALID_TOKENS_PER_EXPERT = 22  # each expert's unpadded rows (swap-AB N, routed Wgrad K ranges)
+_RT_EXPERT_TABLE = 23  # the expert table the cursors search (arena tail), None: the cursors read the global counts
 _RT_EP_SIZE = 24  # runtime peer count = peer table length
 _RT_REVERSE_DISPATCH_DONE = 25  # counter: dX tiles of generation g pushed out of the d_x ring (one arrive per tile)
-_RT_SCHEDULE_PEER_RANK = 26  # schedule peer ranks (-1 = padding row): valid end of an expert not in the table
 # Variant-only slots, None in every other variant (the kernel takes them as arguments only there).
-_RT_SHARED_HIDDEN_SIZE = 27  # has_tail: a 128-wide H tail is two K tiles, not a whole H tile
-_RT_SITU_BETA1 = 28  # is_situ: SiTU-GLU's betas
-_RT_SITU_BETA2 = 29
-
-
-@cute.jit
-def _runtime_expert_owner_rt(
-    runtime: tuple,
-    tokens_per_expert: cute.Tensor,
-    task_decode: cutlass.Constexpr,
-    num_tokens: Int32,
-    generation: Int32,
-    local_task: Int32,
-    column_blocks: Int32,
-    minibatch_size: Int32,
-    cached_expert: Int32,
-    cached_begin: Int32,
-    cached_end: Int32,
-) -> tuple[Int32, Int32, Int32, Int32, Int32, Int32, Int32]:
-    """Map a minibatch-local routed task index to (valid, expert, row tile, column tile) with the
-    compile-time decode method (TaskDecode): exactly one of the three helpers is compiled into a
-    kernel variant.  Tasks are expert-major inside the minibatch; see the helpers.
-    The warp keeps the padded token segment [cached_begin, cached_end) of the last expert it
-    decoded (the table is fixed for the launch, so the segment stays valid across minibatches and
-    task kinds): a task whose target row lies in it belongs to that expert (the segments partition
-    the padded rows) and skips the lookup.  A target past the cached segment (the usual case: a
-    warp's tasks ascend within a task kind) starts the SMEM_BINARY search after the cached expert
-    instead of at 0; a target before it (the next kind or minibatch restarts at the minibatch's
-    first row) searches the whole table.  Returns the tile and the updated (expert, begin, end)."""
-    mini_begin = generation * minibatch_size
-    mini_end = mini_begin + cutlass.min(minibatch_size, num_tokens - mini_begin)
-    target = mini_begin + Int32(Uint32(local_task) // Uint32(column_blocks)) * Int32(MLP_TILE_M)
-    valid = Int32(0)
-    owner = Int32(0)
-    row_tile = Int32(0)
-    column_tile = Int32(0)
-    segment_begin = cached_begin
-    segment_end = cached_end
-    if target < mini_end and target >= cached_begin and target < cached_end:
-        valid, owner, row_tile, column_tile = _expert_tile_from_segment(
-            cached_expert, cached_begin, cached_end, mini_begin, mini_end, column_blocks, local_task
-        )
-    else:
-        found_begin = Int32(0)
-        found_end = Int32(0)
-        if cutlass.const_expr(task_decode == TaskDecode.LINEAR_SCAN):
-            valid, owner, row_tile, column_tile, found_begin, found_end = _decode_linear_scan(
-                tokens_per_expert,
-                runtime[_RT_EXPERT_VALID_END],
-                runtime[_RT_EXPERT_STRIDE],
-                runtime[_RT_EXPERT_GROUPS],
-                num_tokens,
-                generation,
-                local_task,
-                column_blocks,
-                minibatch_size,
-            )
-        elif cutlass.const_expr(task_decode == TaskDecode.SMEM_BINARY):
-            # Every expert up to the cached one ends at or before cached_end <= target.
-            search_begin = Int32(0)
-            if cached_end > Int32(0) and target >= cached_end:
-                search_begin = cached_expert + Int32(1)
-            valid, owner, row_tile, column_tile, found_begin, found_end = _decode_smem_binary(
-                tokens_per_expert,
-                runtime[_RT_EXPERT_VALID_END],
-                runtime[_RT_EXPERT_STRIDE],
-                runtime[_RT_EXPERT_GROUPS],
-                num_tokens,
-                generation,
-                local_task,
-                column_blocks,
-                minibatch_size,
-                search_begin,
-            )
-        else:
-            valid, owner, row_tile, column_tile, found_begin, found_end = _decode_smem_group(
-                tokens_per_expert,
-                runtime[_RT_EXPERT_VALID_END],
-                runtime[_RT_EXPERT_STRIDE],
-                runtime[_RT_EXPERT_GROUPS],
-                num_tokens,
-                generation,
-                local_task,
-                column_blocks,
-                minibatch_size,
-            )
-        if valid != Int32(0):
-            cached_expert = owner
-            segment_begin = found_begin
-            segment_end = found_end
-    return valid, owner, row_tile, column_tile, cached_expert, segment_begin, segment_end
-
-
-@cute.jit
-def _expert_k_range_rt(runtime: tuple, tokens_per_expert: cute.Tensor, expert: Int32, task_decode: cutlass.Constexpr) -> tuple[Int32, Int32, Int32]:
-    """Routed Wgrad K range of ``expert``: (padded token begin, padded token end, valid end: the
-    expert's first padding row, not rounded), with
-    the compile-time decode method.  SMEM_BINARY: two table reads (one for expert 0).  SMEM_GROUP: the group's
-    begin from the table plus at most stride - 1 global token counts before the expert and the
-    expert's own; the valid end is the table's for the group's last expert and otherwise a bounded
-    search of schedule_peer_rank.  LINEAR_SCAN: an O(E) sum and the bounded search."""
-    expert_valid_end = runtime[_RT_EXPERT_VALID_END]
-    begin = Int32(0)
-    end = Int32(0)
-    valid_end = Int32(0)
-    if cutlass.const_expr(task_decode == TaskDecode.SMEM_BINARY):
-        if expert > Int32(0):
-            begin = _round_up_i32(expert_valid_end[expert - Int32(1)], MLP_TILE_M)
-        valid_end = expert_valid_end[expert]
-        end = _round_up_i32(valid_end, MLP_TILE_M)
-    else:
-        index = Int32(0)
-        last_expert = Int32(-1)  # the expert whose valid end the table holds (none for LINEAR_SCAN)
-        if cutlass.const_expr(task_decode == TaskDecode.SMEM_GROUP):
-            expert_stride = runtime[_RT_EXPERT_STRIDE]
-            group = Int32(Uint32(expert) // Uint32(expert_stride))
-            if group > Int32(0):
-                begin = _round_up_i32(expert_valid_end[group - Int32(1)], MLP_TILE_M)
-            index = group * expert_stride
-            last_expert = cutlass.min(index + expert_stride, runtime[_RT_NUM_EXPERTS]) - Int32(1)
-            valid_end = expert_valid_end[group]
-        while index < expert:
-            begin = begin + Int32(tokens_per_expert[index])
-            index = index + Int32(1)
-        end = begin + Int32(tokens_per_expert[expert])
-        if expert != last_expert:
-            valid_end = _padded_segment_valid_end(runtime[_RT_SCHEDULE_PEER_RANK], begin, end)
-    return begin, end, valid_end
-
-
-@cute.jit
-def _expert_valid_end_rt(runtime: tuple, expert: Int32, segment_begin: Int32, segment_end: Int32, task_decode: cutlass.Constexpr) -> Int32:
-    """Valid end (first padding row) of ``expert``, whose padded segment [segment_begin, segment_end)
-    the task decode already found, with the compile-time decode method: SMEM_BINARY reads the table;
-    SMEM_GROUP reads it for the group's last expert and otherwise searches schedule_peer_rank over the
-    segment's last row block (_padded_segment_valid_end); LINEAR_SCAN always searches."""
-    valid_end = Int32(0)
-    if cutlass.const_expr(task_decode == TaskDecode.SMEM_BINARY):
-        valid_end = runtime[_RT_EXPERT_VALID_END][expert]
-    elif cutlass.const_expr(task_decode == TaskDecode.SMEM_GROUP):
-        expert_stride = runtime[_RT_EXPERT_STRIDE]
-        group = Int32(Uint32(expert) // Uint32(expert_stride))
-        last_expert = cutlass.min((group + Int32(1)) * expert_stride, runtime[_RT_NUM_EXPERTS]) - Int32(1)
-        if expert == last_expert:
-            valid_end = runtime[_RT_EXPERT_VALID_END][group]
-        else:
-            valid_end = _padded_segment_valid_end(runtime[_RT_SCHEDULE_PEER_RANK], segment_begin, segment_end)
-    else:
-        valid_end = _padded_segment_valid_end(runtime[_RT_SCHEDULE_PEER_RANK], segment_begin, segment_end)
-    return valid_end
-
-
-@cute.jit
-def _build_expert_valid_end(
-    tokens_per_expert: cute.Tensor,
-    schedule_peer_rank: cute.Tensor,
-    expert_valid_end: cute.Tensor,
-    task_decode: cutlass.Constexpr,
-    thread: Int32,
-) -> tuple[Int32, Int32]:
-    """Build the per-CTA shared expert_valid_end table and return (expert_stride, expert_groups).
-    SMEM_BINARY: stride 1, one entry per expert (the host admits E <= BWD_EXPERT_TABLE_CAP);
-    SMEM_GROUP: stride = ceil(E / BWD_EXPERT_TABLE_CAP), expert_groups = ceil(E / stride) <=
-    BWD_EXPERT_TABLE_CAP; LINEAR_SCAN: no table (returns (1, E)).  Every thread sums the padded token
-    counts of its groups from global tokens_per_expert (indices < expert_groups), thread 0 turns
-    them into the inclusive prefix (at most BWD_EXPERT_TABLE_CAP dependent shared-memory adds per CTA
-    per launch), then every thread replaces its groups' padded ends by the valid end of the
-    group's last expert.  Ends with a CTA barrier, so the table is visible to every role."""
-    num_experts = Int32(tokens_per_expert.shape[0])
-    expert_stride = Int32(1)
-    expert_groups = num_experts
-    if cutlass.const_expr(task_decode == TaskDecode.SMEM_GROUP):
-        expert_stride = _ceil_div_i32(num_experts, Int32(BWD_EXPERT_TABLE_CAP))
-        expert_groups = _ceil_div_i32(num_experts, expert_stride)
-    if cutlass.const_expr(task_decode != TaskDecode.LINEAR_SCAN):
-        group = thread
-        while group < expert_groups:
-            expert = group * expert_stride
-            group_end = cutlass.min(expert + expert_stride, num_experts)
-            tokens = Int32(0)
-            while expert < group_end:
-                tokens = tokens + Int32(tokens_per_expert[expert])
-                expert = expert + Int32(1)
-            expert_valid_end[group] = tokens
-            group = group + Int32(THREADS_PER_CTA)
-        cute.arch.sync_threads()
-        if thread == Int32(0):
-            index = Int32(1)
-            while index < expert_groups:
-                expert_valid_end[index] = expert_valid_end[index] + expert_valid_end[index - Int32(1)]
-                index = index + Int32(1)
-        cute.arch.sync_threads()
-        group = thread
-        while group < expert_groups:
-            padded_end = expert_valid_end[group]
-            last_expert = cutlass.min((group + Int32(1)) * expert_stride, num_experts) - Int32(1)
-            last_begin = padded_end - Int32(tokens_per_expert[last_expert])
-            expert_valid_end[group] = _padded_segment_valid_end(schedule_peer_rank, last_begin, padded_end)
-            group = group + Int32(THREADS_PER_CTA)
-    cute.arch.sync_threads()
-    return expert_stride, expert_groups
-
-
-@cute.jit
-def _minibatch_task_prefix_i32(
-    generation: Int32,
-    completed_segment_offsets: cute.Tensor,
-    saved_minibatches: Int32,
-    routed_tasks: Int32,
-    replay_tasks: Int32,
-    routed_wgrad_tiles: Int32,
-) -> Int32:
-    replay_minibatches = cutlass.max(Int32(0), generation - Int32(saved_minibatches))
-    return (
-        generation * Int32(routed_tasks)
-        + replay_minibatches * Int32(replay_tasks)
-        + Int32(3) * routed_wgrad_tiles * Int32(completed_segment_offsets[generation])
-    )
+_RT_SHARED_HIDDEN_SIZE = 26  # has_tail: a 128-wide H tail is two K tiles, not a whole H tile
+_RT_SITU_BETA1 = 27  # is_situ: SiTU-GLU's betas
+_RT_SITU_BETA2 = 28
 
 
 def _epilog_gmem_copy_fn(collective, atom, mD_mn, tile_shape_mn, epi_tile, sD, tile_coord, tma_desc_ptr=None):
@@ -1040,6 +650,10 @@ def _aligned_bf16_tensor(tensor: cute.Tensor, leading_dim: cutlass.Constexpr) ->
 
 
 class _PersistentBf16BwdMega:
+    # The communication clusters claim compute tasks once their stream is done (_task_claim_device.claim_range):
+    # the backward's Wgrad outlasts the communication.
+    COMM_CLUSTERS_CLAIM = True
+
     def __init__(
         self,
         is_clamped: bool,
@@ -1053,6 +667,7 @@ class _PersistentBf16BwdMega:
         has_tail: bool = False,
         recompute_forward_context: bool = False,
         comm_tile_shape: CommTileShape = DEFAULT_COMM_TILE_SHAPE,
+        wgrad_only: bool = False,
     ) -> None:
         # The communication tile shape (contract CommTileShape, CuteMoKConfig.comm_tile_shape): the one compile-time
         # parameter of the communication CTAs, like the compute tile sizes.  A communication warp moves one tile at a
@@ -1107,9 +722,15 @@ class _PersistentBf16BwdMega:
         # and one FP32 TMEM allocation.  ABt covers the dgrad family, AtB
         # covers Wgrad, and Replay is independently configured for the
         # forward-style NKE weight major.
+        # Diagnostic only, never set by the public host (default False): the launch runs just the routed Wgrad
+        # families of the dense (at most one macrobatch) task stream -- the same tiles, task order, scheduler,
+        # readiness polls and epilogue as the full kernel, without the shared, dgrad and communication tasks.
+        # The caller provides the operands and readiness counters already satisfied (e.g. the launch arguments of a
+        # completed full backward); the communication CTAs return at once and the grid holds no capacity tail.
+        self.wgrad_only = bool(wgrad_only)
         self.abt = _BwdCollective()
         # The Wgrad collective writes FP32 when it accumulates into float32 main_grad buffers.
-        self.atb = _BwdCollectiveFp32D() if self.fp32_main_grad else _BwdCollective()
+        self.atb = _BwdCollectiveFp32D() if self.fp32_main_grad else _BwdCollectiveWideD()
         self.replay = _BwdCollective()
 
     def _saved_minibatches(self, minibatches_per_macrobatch):
@@ -1136,6 +757,7 @@ class _PersistentBf16BwdMega:
         schedule_peer_token_idx: cute.Tensor,
         num_tokens_tensor: cute.Tensor,
         tokens_per_expert: cute.Tensor,
+        valid_tokens_per_expert: cute.Tensor,
         minibatch_expert_offsets: cute.Tensor,
         completed_segment_offsets: cute.Tensor,
         completed_segment_experts: cute.Tensor,
@@ -1219,6 +841,10 @@ class _PersistentBf16BwdMega:
         # SiTU-GLU's two betas; unread unless is_situ.
         situ_beta1: Float32,
         situ_beta2: Float32,
+        # This kernel's claim counter (_task_claim: one int32, 0 between launches) and the clusters the
+        # device holds at once (_task_claim.resident_clusters), which the grid does not exceed.
+        task_claim: cute.Tensor,
+        max_clusters: Int32,
         stream: cuda.CUstream,
     ) -> None:
 
@@ -1327,11 +953,7 @@ class _PersistentBf16BwdMega:
                 abt.tiled_mma,
                 abt.cluster_layout_vmnk.shape,
             )
-            for tensor in (
-                d_y_shared,
-                d_gate_shared,
-                d_up_shared,
-            )
+            for tensor in ((d_y_shared, d_gate_shared, d_up_shared) if self.has_shared else ())
         ]
         abt_b_pairs = [
             cute.nvgpu.make_tiled_tma_atom_B(
@@ -1342,11 +964,7 @@ class _PersistentBf16BwdMega:
                 abt.tiled_mma,
                 abt.cluster_layout_vmnk.shape,
             )
-            for tensor in (
-                w_shared_down_ih,
-                w_shared_gate_hi,
-                w_shared_up_hi,
-            )
+            for tensor in ((w_shared_down_ih, w_shared_gate_hi, w_shared_up_hi) if self.has_shared else ())
         ]
         # Routed dgrad, swap-AB (_swapab_fwd).  Operand A: this CTA's 128 output features of the expert's
         # Wg and Wu (K = I; the (H, I, E) views) or Wd (K = H; the (I, H, E) view), MN-major (the output
@@ -1412,9 +1030,7 @@ class _PersistentBf16BwdMega:
                 atb.cluster_layout_vmnk.shape,
             )
             for tensor in (
-                d_y_shared_ht,
-                d_gate_shared_it,
-                d_up_shared_it,
+                *((d_y_shared_ht, d_gate_shared_it, d_up_shared_it) if self.has_shared else ()),
                 d_y_routed_ht,
                 d_gate_routed_it,
                 d_up_routed_it,
@@ -1430,8 +1046,7 @@ class _PersistentBf16BwdMega:
                 atb.cluster_layout_vmnk.shape,
             )
             for tensor in (
-                hidden_shared_it,
-                x_shared_ht,
+                *((hidden_shared_it, x_shared_ht) if self.has_shared else ()),
                 hidden_routed_it,
                 x_routed_ht,
             )
@@ -1443,7 +1058,7 @@ class _PersistentBf16BwdMega:
                 abt.epi_tile,
                 op_type="store",
             )
-            for tensor in (d_x_shared,)
+            for tensor in ((d_x_shared,) if self.has_shared else ())
         ]
         replay_d_pairs = [
             replay._make_tma_epi_atoms_and_tensors(
@@ -1465,12 +1080,14 @@ class _PersistentBf16BwdMega:
                 op_type="store",
             )
             for tensor in (
-                d_w_shared_down,
-                d_w_shared_gate,
-                d_w_shared_up,
-                d_w_routed_down_hie,
-                d_w_routed_gate_ihe,
-                d_w_routed_up_ihe,
+                ()
+                if self.accumulate_wgrad
+                else (
+                    *((d_w_shared_down, d_w_shared_gate, d_w_shared_up) if self.has_shared else ()),
+                    d_w_routed_down_hie,
+                    d_w_routed_gate_ihe,
+                    d_w_routed_up_ihe,
+                )
             )
         ]
         atb_d_add_pairs = [
@@ -1486,7 +1103,7 @@ class _PersistentBf16BwdMega:
                 d_w_routed_up_ihe,
                 # 3..5: the shared weight gradients, which accumulate into main_grad too -- only in
                 # that variant, the one that names them.
-                *((d_w_shared_down, d_w_shared_gate, d_w_shared_up) if self.accumulate_wgrad else ()),
+                *((d_w_shared_down, d_w_shared_gate, d_w_shared_up) if (self.accumulate_wgrad and self.has_shared) else ()),
             )
         ]
         abt.num_tma_load_bytes = (cute.size_in_bytes(BFloat16, abt_a_layout) + cute.size_in_bytes(BFloat16, abt_b_layout)) * 2
@@ -1555,9 +1172,15 @@ class _PersistentBf16BwdMega:
             + cutlass.max(Int32(0), capacity_minibatches - saved_minibatches) * replay_tasks
             + segment_capacity * Int32(3) * routed_wgrad_tiles
         )
+        if cutlass.const_expr(self.wgrad_only):
+            # The dense per-expert Wgrad grid alone: no capacity tail to drain.
+            capacity_compute_tasks = Int32(3) * Int32(tokens_per_expert.shape[0]) * routed_wgrad_tiles
         comm_clusters = num_comm_sms // CLUSTER_SIZE
         capacity_clusters = comm_clusters + capacity_compute_tasks
-        scheduler_params = utils.ClcDynamicPersistentTileSchedulerParams((capacity_clusters * CLUSTER_SIZE, 1, 1), CLUSTER_SHAPE)
+        # The grid: the communication clusters and as many compute clusters as the device holds at once, at most
+        # one per task of the schedule capacity (_task_claim): every compute cluster claims until the counter
+        # passes the true task count, and none is launched for the capacity tail.
+        grid_clusters = cutlass.min(capacity_clusters, max_clusters)
 
         runtime = (  # slot order = _RT_* constants
             macrobatch_size,  # _RT_MACROBATCH_SIZE
@@ -1664,29 +1287,23 @@ class _PersistentBf16BwdMega:
             schedule_peer_token_idx,
             num_tokens_tensor,
             tokens_per_expert,
+            valid_tokens_per_expert,
             minibatch_expert_offsets,
             completed_segment_offsets,
             completed_segment_experts,
             task_owner_buckets,
-            x_shared,
             x_routed,
             gate_shared,
             gate_routed,
             up_shared,
             up_routed,
-            hidden_shared,
             hidden_routed,
-            d_y_shared,
-            d_x_shared,
             d_x_routed,
             d_gate_shared,
             d_gate_routed,
             d_up_shared,
             d_up_routed,
             d_y_routed,
-            d_w_shared_down,
-            d_w_shared_gate,
-            d_w_shared_up,
             d_w_routed_down_hie,
             d_w_routed_gate_ihe,
             d_w_routed_up_ihe,
@@ -1701,7 +1318,8 @@ class _PersistentBf16BwdMega:
             wgrad_read_consumed,
             wgrad_segment_done,
             reverse_dispatch_done,
-            scheduler_params,
+            task_claim,
+            grid_clusters,
             comm_clusters,
             shared_down_tasks,
             shared_gate_up_tasks,
@@ -1719,13 +1337,60 @@ class _PersistentBf16BwdMega:
             kernel_situ_beta1,
             kernel_situ_beta2,
         ).launch(
-            grid=(capacity_clusters * CLUSTER_SIZE, 1, 1),
+            grid=(grid_clusters * CLUSTER_SIZE, 1, 1),
             block=(THREADS_PER_CTA, 1, 1),
             cluster=CLUSTER_SHAPE,
             smem=DYNAMIC_SHARED_MEMORY_BYTES,
             stream=stream,
             min_blocks_per_mp=1,
         )
+
+    def _stream_spec(self) -> StreamSpec:
+        """The compute task stream (task_stream_spec, the same structure as the MXFP8 backward's): the shared tasks
+        (Down dgrad, Gate+Up dgrad, the three Wgrad grids); then per minibatch its paired Gate+Up replay (from
+        minibatch ``saved`` on), its routed Down and Gate+Up dgrads and the Wgrad of the expert x macrobatch
+        segments scheduled there (Down tiles of every segment, then Gate and Up tile t next to each other); one
+        macrobatch without replay runs Down(g + 1) ahead of Gate+Up(g)."""
+        return StreamSpec(
+            prefix=(
+                Section(SHARED_DOWN_DGRAD, "shared_down"),
+                Section(SHARED_GATE_UP_DGRAD, "shared_gate_up"),
+                Section(SHARED_WGRAD_DOWN, "shared_wgrad"),
+                Section(SHARED_WGRAD_GATE, "shared_wgrad"),
+                Section(SHARED_WGRAD_UP, "shared_wgrad"),
+            ),
+            generation=(
+                Section(REPLAY_GATE_UP, "replay_gate_up", replayed_only=True, cursor=_REPLAY_GATE_UP_CURSOR),
+                Section(ROUTED_DOWN_DGRAD, "routed_down", cursor=_DOWN_DGRAD_CURSOR),
+                Section(ROUTED_GATE_UP_DGRAD, "routed_gate_up", cursor=_GATE_UP_DGRAD_CURSOR),
+                Section(ROUTED_WGRAD_DOWN, "routed_wgrad", per_segment=True, cursor=_WGRAD_DOWN_CURSOR),
+                Section(ROUTED_WGRAD_GATE, "routed_wgrad_pairs", per_segment=True, paired=True, cursor=_WGRAD_GATE_UP_CURSOR),
+            ),
+            down_ahead=(ROUTED_DOWN_DGRAD, ROUTED_GATE_UP_DGRAD),
+        )
+
+    @cute.jit
+    def _stream_counts(self, runtime: tuple, shared_down_tasks: Int32, shared_gate_up_tasks: Int32, routed_down_tasks: Int32, routed_gate_up_tasks: Int32):
+        """The stream's section counts (``_stream_spec().count_names`` order); no shared task without the shared
+        expert."""
+        shared_down = Int32(shared_down_tasks)
+        shared_gate_up = Int32(shared_gate_up_tasks)
+        shared_wgrad = runtime[_RT_I_TILES] * runtime[_RT_SHARED_H_TILES]
+        if cutlass.const_expr(not self.has_shared):
+            shared_down = Int32(0)
+            shared_gate_up = Int32(0)
+            shared_wgrad = Int32(0)
+        count = dict(
+            shared_down=shared_down,
+            shared_gate_up=shared_gate_up,
+            shared_wgrad=shared_wgrad,
+            replay_gate_up=runtime[_RT_REPLAY_GATE_UP_TASKS],
+            routed_down=Int32(routed_down_tasks),
+            routed_gate_up=Int32(routed_gate_up_tasks),
+            routed_wgrad=runtime[_RT_ROUTED_WGRAD_TILES],
+            routed_wgrad_pairs=Int32(2) * runtime[_RT_ROUTED_WGRAD_TILES],
+        )
+        return tuple(count[name] for name in self._stream_spec().count_names)
 
     @cute.jit
     def _decode_compute_task(
@@ -1734,126 +1399,100 @@ class _PersistentBf16BwdMega:
         compute_index: Int32,
         completed_segment_offsets: cute.Tensor,
         completed_segment_experts: cute.Tensor,
-        task_owner_buckets: cute.Tensor,
-        shared_down_tasks: Int32,
-        shared_gate_up_tasks: Int32,
-        shared_tasks: Int32,
-        routed_down_tasks: Int32,
-        routed_gate_up_tasks: Int32,
-        routed_tasks: Int32,
-    ) -> tuple[Int32, Int32, Int32, Int32]:
-        saved_minibatches = self._saved_minibatches(runtime[_RT_MINIBATCHES_PER_MACROBATCH])
-        task_owner_bucket_shift = runtime[_RT_TASK_OWNER_BUCKET_SHIFT]
-        replay_gate_up_tasks = runtime[_RT_REPLAY_GATE_UP_TASKS]
-        replay_tasks = runtime[_RT_REPLAY_TASKS]
-        routed_wgrad_tiles = runtime[_RT_ROUTED_WGRAD_TILES]
-        shared_wgrad_tiles = runtime[_RT_I_TILES] * runtime[_RT_SHARED_H_TILES]
-        kind = Int32(-1)
-        generation = Int32(-1)
-        local = compute_index
+        stream_counts: tuple,
+        stream_shape: tuple,
+        cursor_position: Int32,
+        cursor_generation: Int32,
+        cursor_macro: Int32,
+        cursor_mini: Int32,
+        cursor_begin: Int32,
+        cursor_end: Int32,
+        cursor_first: Int32,
+        cursor_next: Int32,
+    ) -> tuple:
+        """``(kind, generation, local, expert)`` of compute task ``compute_index`` (the shared stream decode,
+        ``_task_stream.stream_decode``), then the moved stream cursor.  A routed Wgrad task's ``local`` = segment
+        lane x weight tiles + tile becomes the tile and its segment's expert: the decoder metadata's segment expert when
+        the stream reads the metadata (``_task_stream.stream_reads_metadata``), otherwise the lane."""
+        (
+            kind,
+            generation,
+            _,
+            _,
+            local,
+            segment_base,
+            cursor_position,
+            cursor_generation,
+            cursor_macro,
+            cursor_mini,
+            cursor_begin,
+            cursor_end,
+            cursor_first,
+            cursor_next,
+        ) = _task_stream.stream_decode(
+            self._stream_spec(),
+            stream_counts,
+            stream_shape,
+            completed_segment_offsets,
+            compute_index,
+            cursor_position,
+            cursor_generation,
+            cursor_macro,
+            cursor_mini,
+            cursor_begin,
+            cursor_end,
+            cursor_first,
+            cursor_next,
+        )
         expert = Int32(-1)
-        if local < Int32(shared_down_tasks):
-            kind = Int32(SHARED_DOWN_DGRAD)
-        elif local < Int32(shared_down_tasks + shared_gate_up_tasks):
-            kind = Int32(SHARED_GATE_UP_DGRAD)
-            local = local - Int32(shared_down_tasks)
-        elif local < Int32(shared_tasks - 2 * shared_wgrad_tiles):
-            kind = Int32(SHARED_WGRAD_DOWN)
-            local = local - Int32(shared_tasks - 3 * shared_wgrad_tiles)
-        elif local < Int32(shared_tasks - shared_wgrad_tiles):
-            kind = Int32(SHARED_WGRAD_GATE)
-            local = local - Int32(shared_tasks - 2 * shared_wgrad_tiles)
-        elif local < Int32(shared_tasks):
-            kind = Int32(SHARED_WGRAD_UP)
-            local = local - Int32(shared_tasks - shared_wgrad_tiles)
-        else:
-            if runtime[_RT_NUM_TOKENS] <= self._dense_wgrad_limit(runtime[_RT_MACROBATCH_SIZE]):
-                # At most one macrobatch: every minibatch's dgrad tasks, then the dense per-expert Wgrads.
-                routed = local - Int32(shared_tasks)
-                minis = _ceil_div_i32(runtime[_RT_NUM_TOKENS], runtime[_RT_MINIBATCH_SIZE])
-                if routed < minis * routed_tasks:
-                    # Down dgrad of minibatch s + 1 ahead of Gate/Up dgrad of s: Down(0), then per s
-                    # [Down(s + 1), Gate/Up(s)] (the last block has Gate/Up only), so the MMA of the
-                    # next minibatch's Down covers this minibatch's Down epilogue (fused SwiGLU).
-                    # Same task count; one macrobatch has no ring-slot gates, so no new wait cycle.
-                    if routed < routed_down_tasks:
-                        generation = Int32(0)
-                        local = routed
-                        kind = Int32(ROUTED_DOWN_DGRAD)
-                    else:
-                        shifted = routed - routed_down_tasks
-                        generation = shifted // routed_tasks
-                        local = shifted % routed_tasks
-                        kind = Int32(ROUTED_GATE_UP_DGRAD)
-                        if generation + Int32(1) < minis:
-                            if local < routed_down_tasks:
-                                kind = Int32(ROUTED_DOWN_DGRAD)
-                                generation = generation + Int32(1)
-                            else:
-                                local = local - routed_down_tasks
-                else:
-                    generation = Int32(0)
-                    local = routed - minis * routed_tasks
-                    matrix_tasks = runtime[_RT_NUM_EXPERTS] * routed_wgrad_tiles
-                    # Down tiles first, then Gate and Up tile t of an expert next to each other (they
-                    # read the same X slab): pair p -> Gate if p is even, Up if odd, tile p // 2.
-                    kind = Int32(ROUTED_WGRAD_DOWN)
-                    if local >= matrix_tasks:
-                        pair = local - matrix_tasks
-                        kind = Int32(ROUTED_WGRAD_GATE) + (pair & Int32(1))
-                        local = pair >> Int32(1)
-                    expert = local // routed_wgrad_tiles
-                    local = local % routed_wgrad_tiles
-            else:
-                routed = local - Int32(shared_tasks)
-                owner_bucket = routed >> Int32(task_owner_bucket_shift)
-                generation = Int32(task_owner_buckets[owner_bucket])
-                if routed >= _minibatch_task_prefix_i32(
-                    generation + Int32(1),
-                    completed_segment_offsets,
-                    saved_minibatches,
-                    routed_tasks,
-                    replay_tasks,
-                    routed_wgrad_tiles,
-                ):
-                    generation = generation + Int32(1)
-                local = routed - _minibatch_task_prefix_i32(
-                    generation,
-                    completed_segment_offsets,
-                    saved_minibatches,
-                    routed_tasks,
-                    replay_tasks,
-                    routed_wgrad_tiles,
-                )
-                if generation >= Int32(saved_minibatches):
-                    if local < Int32(replay_gate_up_tasks):
-                        kind = Int32(REPLAY_GATE_UP)
-                    else:
-                        local = local - Int32(replay_tasks)
-                if kind == Int32(-1):
-                    if local < Int32(routed_down_tasks):
-                        kind = Int32(ROUTED_DOWN_DGRAD)
-                    elif local < Int32(routed_tasks):
-                        kind = Int32(ROUTED_GATE_UP_DGRAD)
-                        local = local - Int32(routed_down_tasks)
-                    else:
-                        local = local - Int32(routed_tasks)
-                        first_segment = Int32(completed_segment_offsets[generation])
-                        segment_count = Int32(completed_segment_offsets[generation + Int32(1)]) - first_segment
-                        matrix_tasks = segment_count * routed_wgrad_tiles
-                        segment_lane = Int32(0)
-                        if local < matrix_tasks:
-                            kind = Int32(ROUTED_WGRAD_DOWN)
-                            segment_lane = local // routed_wgrad_tiles
-                        else:
-                            # Gate and Up tile t of a segment next to each other (same X slab).
-                            pair = local - matrix_tasks
-                            kind = Int32(ROUTED_WGRAD_GATE) + (pair & Int32(1))
-                            local = pair >> Int32(1)
-                            segment_lane = local // routed_wgrad_tiles
-                        expert = Int32(completed_segment_experts[first_segment + segment_lane])
-                        local = local % routed_wgrad_tiles
-        return kind, generation, local, expert
+        if kind >= Int32(ROUTED_WGRAD_DOWN):
+            routed_wgrad_tiles = runtime[_RT_ROUTED_WGRAD_TILES]
+            lane = local // routed_wgrad_tiles
+            local = local - lane * routed_wgrad_tiles
+            expert = lane
+            if _task_stream.stream_reads_metadata(stream_shape) != Int32(0):
+                expert = Int32(completed_segment_experts[segment_base + lane])
+        return (
+            kind,
+            generation,
+            local,
+            expert,
+            cursor_position,
+            cursor_generation,
+            cursor_macro,
+            cursor_mini,
+            cursor_begin,
+            cursor_end,
+            cursor_first,
+            cursor_next,
+        )
+
+    @cute.jit
+    def _routed_tile(
+        self, runtime: tuple, kind: Int32, generation: Int32, local: Int32, column_blocks: Int32, tokens_per_expert: cute.Tensor, minibatch_size: Int32
+    ):
+        """(valid, expert, global row block, column, the expert's tokens before the block, its valid token count) of
+        a routed dgrad / replay task of minibatch ``generation``, moving its section's expert cursor (whole warp)."""
+        bank = runtime[_RT_CURSOR_BANK]
+        slot = _task_stream.stream_cursor_slot(self._stream_spec(), kind)
+        mini_rows = Int32(minibatch_size // MLP_TILE_M)
+        cursor_expert, cursor_begin, cursor_rows, cursor_valid = _task_stream.cursor_pick(bank, slot)
+        valid, expert, row, column, row_offset, expert_valid, cursor_expert, cursor_begin, cursor_rows, cursor_valid = _task_stream.routed_tile(
+            cursor_expert,
+            cursor_begin,
+            cursor_rows,
+            cursor_valid,
+            generation * mini_rows,
+            mini_rows,
+            column_blocks,
+            local,
+            tokens_per_expert,
+            runtime[_RT_VALID_TOKENS_PER_EXPERT],
+            MLP_TILE_M,
+            runtime[_RT_EXPERT_TABLE],
+        )
+        _task_stream.cursor_store(bank, slot, cursor_expert, cursor_begin, cursor_rows, cursor_valid)
+        return valid, expert, row, column, row_offset, expert_valid
 
     @cute.jit
     def _gemm_geometry(
@@ -1865,19 +1504,15 @@ class _PersistentBf16BwdMega:
         expert_from_task: Int32,
         num_tokens: Int32,
         tokens_per_expert: cute.Tensor,
-        expert_counts: cute.Tensor,
         num_local_tokens: Int32,
-        cached_expert: Int32,
-        cached_begin: Int32,
-        cached_end: Int32,
-    ) -> tuple[Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32]:
-        """Task geometry of one GEMM task (device function, registers only): validity,
+    ) -> tuple[Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32]:
+        """Task geometry of one GEMM task (whole scheduler warp): validity,
         expert, output tile (row, column), K range (k_begin, k_tiles), for routed
-        Wgrad the segment facts (first segment / has a later segment / empty expert), and for the
+        Wgrad the segment facts (first segment / has a later segment / empty expert, and last the segment index k:
+        macrobatch boundaries between the expert's first row and this macrobatch), and for the
         routed Down and Gate/Up dgrads the valid rows of their 256-row block (tile_valid, the swap-AB N
-        source; 0 for other kinds), followed by the warp's updated owner cache (expert, segment begin,
-        segment end).  Reads the shared expert table through _runtime_expert_owner_rt /
-        _expert_k_range_rt / _expert_valid_end_rt."""
+        source; 0 for other kinds).  A routed task moves the expert cursor of its section in the cursor bank
+        (_task_stream.routed_tile for the dgrads and the replay, _task_stream.expert_cursor_find for Wgrad)."""
         macrobatch_size = runtime[_RT_MACROBATCH_SIZE]
         minibatch_size = runtime[_RT_MINIBATCH_SIZE]
         minibatches_per_macrobatch = runtime[_RT_MINIBATCHES_PER_MACROBATCH]
@@ -1898,116 +1533,102 @@ class _PersistentBf16BwdMega:
         wgrad_has_next = Int32(0)
         wgrad_empty = Int32(0)
         tile_valid = Int32(0)
-        if kind == Int32(SHARED_DOWN_DGRAD):
-            row, column = _swizzled_tile_i32(Int32(num_local_tokens // MLP_TILE_M), i_tiles, local)
-            k_tiles = shared_h_tiles * Int32(MLP_TILE_N // MLP_TILE_K)
-            if cutlass.const_expr(self.has_tail):
-                k_tiles = runtime[_RT_SHARED_HIDDEN_SIZE] // Int32(MLP_TILE_K)
-        elif kind == Int32(SHARED_GATE_UP_DGRAD):
-            row, column = _swizzled_tile_i32(Int32(num_local_tokens // MLP_TILE_M), shared_h_tiles, local)
-            k_tiles = Int32(intermediate_size // MLP_TILE_K)
-        elif kind == Int32(SHARED_WGRAD_DOWN):
-            row, column = _swizzled_tile_i32(shared_h_tiles, i_tiles, local)
-            k_tiles = Int32(num_local_tokens // MLP_TILE_K)
-        elif kind == Int32(SHARED_WGRAD_GATE) or kind == Int32(SHARED_WGRAD_UP):
-            row, column = _swizzled_tile_i32(i_tiles, shared_h_tiles, local)
-            k_tiles = Int32(num_local_tokens // MLP_TILE_K)
-        elif kind == Int32(REPLAY_GATE_UP):
-            valid, expert, row, column, cached_expert, cached_begin, cached_end = _runtime_expert_owner_rt(
-                runtime,
-                expert_counts,
-                self.task_decode,
-                num_tokens,
-                generation,
-                local,
-                i_tiles,
-                minibatch_size,
-                cached_expert,
-                cached_begin,
-                cached_end,
-            )
-            row = row % Int32(macrobatch_size // MLP_TILE_M)
-            k_tiles = routed_h_tiles * Int32(MLP_TILE_N // MLP_TILE_K)
-            if cutlass.const_expr(self.has_tail):
-                k_tiles = runtime[_RT_ROUTED_HIDDEN_SIZE] // Int32(MLP_TILE_K)
-        elif kind == Int32(ROUTED_DOWN_DGRAD):
-            valid, expert, row, column, cached_expert, cached_begin, cached_end = _runtime_expert_owner_rt(
-                runtime,
-                expert_counts,
-                self.task_decode,
-                num_tokens,
-                generation,
-                local,
-                i_tiles,
-                minibatch_size,
-                cached_expert,
-                cached_begin,
-                cached_end,
-            )
-            # Swap-AB N source (as for the Gate/Up dgrad below; the Down's N rounds it to the Wgrad K block).
-            if valid != Int32(0):
-                tile_valid = _swapab_fwd.tile_valid_rows(
-                    _expert_valid_end_rt(runtime, expert, cached_begin, cached_end, self.task_decode), row * Int32(MLP_TILE_M)
+        wgrad_segment = Int32(0)
+        if kind >= Int32(REPLAY_GATE_UP):
+            if kind >= Int32(ROUTED_WGRAD_DOWN):
+                expert = expert_from_task
+                bank = runtime[_RT_CURSOR_BANK]
+                slot = _task_stream.stream_cursor_slot(self._stream_spec(), kind)
+                cursor_expert, cursor_begin, cursor_rows, cursor_valid = _task_stream.cursor_pick(bank, slot)
+                cursor_expert, cursor_begin, cursor_rows, cursor_valid = _task_stream.expert_cursor_find(
+                    cursor_expert,
+                    cursor_begin,
+                    cursor_rows,
+                    cursor_valid,
+                    expert,
+                    tokens_per_expert,
+                    runtime[_RT_VALID_TOKENS_PER_EXPERT],
+                    MLP_TILE_M,
+                    runtime[_RT_EXPERT_TABLE],
                 )
-            row = row % Int32(macrobatch_size // MLP_TILE_M)
-            k_tiles = routed_h_tiles * Int32(MLP_TILE_N // MLP_TILE_K)
-            if cutlass.const_expr(self.has_tail):
-                k_tiles = runtime[_RT_ROUTED_HIDDEN_SIZE] // Int32(MLP_TILE_K)
-        elif kind == Int32(ROUTED_GATE_UP_DGRAD):
-            valid, expert, row, column, cached_expert, cached_begin, cached_end = _runtime_expert_owner_rt(
-                runtime,
-                expert_counts,
-                self.task_decode,
-                num_tokens,
-                generation,
-                local,
-                routed_h_tiles,
-                minibatch_size,
-                cached_expert,
-                cached_begin,
-                cached_end,
-            )
-            # Swap-AB N source: the owner's valid rows left in this (global) row block, from the
-            # expert's valid end and the segment the decode found; at least 1 for a valid tile.
-            if valid != Int32(0):
-                tile_valid = _swapab_fwd.tile_valid_rows(
-                    _expert_valid_end_rt(runtime, expert, cached_begin, cached_end, self.task_decode), row * Int32(MLP_TILE_M)
+                if cursor_rows > Int32(0):
+                    # An empty expert's segment (its zero dW) leaves the cursor where it was, so the section's
+                    # segment experts it sees only grow (_task_stream.expert_cursor_find).
+                    _task_stream.cursor_store(bank, slot, cursor_expert, cursor_begin, cursor_rows, cursor_valid)
+                expert_begin = cursor_begin * Int32(MLP_TILE_M)
+                expert_end = expert_begin + cursor_rows * Int32(MLP_TILE_M)
+                valid_end = expert_begin + cursor_valid
+                macro_begin = (generation // Int32(minibatches_per_macrobatch)) * Int32(macrobatch_size)
+                macro_end = macro_begin + cutlass.min(Int32(macrobatch_size), num_tokens - macro_begin)
+                segment_begin = cutlass.max(expert_begin, macro_begin)
+                segment_end = cutlass.min(expert_end, macro_end)
+                if expert_begin < macro_begin:
+                    wgrad_first = Int32(0)
+                    # Later segments only (an expert split across macrobatches): one division.
+                    wgrad_segment = (macro_begin - expert_begin + Int32(macrobatch_size) - Int32(1)) // Int32(macrobatch_size)
+                if expert_end > macro_begin + Int32(macrobatch_size):
+                    wgrad_has_next = Int32(1)
+                if expert_end == expert_begin:
+                    wgrad_empty = Int32(1)
+                    wgrad_has_next = Int32(0)
+                if segment_begin < segment_end:
+                    # Skip whole padding K blocks at the end of the expert segment, but keep at
+                    # least one K block in the segment and in its last minibatch so the
+                    # wgrad_read_consumed retire arrivals (counted from the padded ranges by the
+                    # comm CTAs) are unchanged.
+                    last_minibatch_begin = (segment_end - Int32(1)) // Int32(minibatch_size) * Int32(minibatch_size)
+                    keep_end = cutlass.max(segment_begin, last_minibatch_begin) + Int32(MLP_TILE_K)
+                    segment_end = cutlass.min(segment_end, cutlass.max(_round_up_i32(valid_end, MLP_TILE_K), keep_end))
+                k_begin = segment_begin % Int32(macrobatch_size)
+                k_tiles = (segment_end - segment_begin) // Int32(MLP_TILE_K)
+                if k_tiles <= Int32(0):
+                    valid = Int32(0)
+                if kind == Int32(ROUTED_WGRAD_DOWN):
+                    row, column = swizzled_tile(routed_h_tiles, i_tiles, local)
+                else:
+                    row, column = swizzled_tile(i_tiles, routed_h_tiles, local)
+            elif kind == Int32(ROUTED_DOWN_DGRAD) or kind == Int32(ROUTED_GATE_UP_DGRAD) or kind == Int32(REPLAY_GATE_UP):
+                # One routed-tile decode for the three kinds (the code is inlined once: the per-task path stays in
+                # the instruction cache); only the column blocks and K tiles differ.  Down dgrad and the replay:
+                # I-tile columns over the routed hidden K; Gate/Up dgrad: H-tile columns over the intermediate K.
+                columns = i_tiles
+                k_tiles = routed_h_tiles * Int32(MLP_TILE_N // MLP_TILE_K)
+                if cutlass.const_expr(self.has_tail):
+                    k_tiles = runtime[_RT_ROUTED_HIDDEN_SIZE] // Int32(MLP_TILE_K)
+                if kind == Int32(ROUTED_GATE_UP_DGRAD):
+                    columns = routed_h_tiles
+                    k_tiles = Int32(intermediate_size // MLP_TILE_K)
+                valid, expert, row, column, row_offset, expert_valid = self._routed_tile(
+                    runtime, kind, generation, local, columns, tokens_per_expert, minibatch_size
                 )
-            row = row % Int32(macrobatch_size // MLP_TILE_M)
-            k_tiles = Int32(intermediate_size // MLP_TILE_K)
-        elif kind >= Int32(ROUTED_WGRAD_DOWN):
-            expert = expert_from_task
-            expert_begin, expert_end, valid_end = _expert_k_range_rt(runtime, expert_counts, expert, self.task_decode)
-            macro_begin = (generation // Int32(minibatches_per_macrobatch)) * Int32(macrobatch_size)
-            macro_end = macro_begin + cutlass.min(Int32(macrobatch_size), num_tokens - macro_begin)
-            segment_begin = cutlass.max(expert_begin, macro_begin)
-            segment_end = cutlass.min(expert_end, macro_end)
-            if expert_begin < macro_begin:
-                wgrad_first = Int32(0)
-            if expert_end > macro_begin + Int32(macrobatch_size):
-                wgrad_has_next = Int32(1)
-            if expert_end == expert_begin:
-                wgrad_empty = Int32(1)
-                wgrad_has_next = Int32(0)
-            if segment_begin < segment_end:
-                # Skip whole padding K blocks at the end of the expert segment, but keep at
-                # least one K block in the segment and in its last minibatch so the
-                # wgrad_read_consumed retire arrivals (counted from the padded ranges by the
-                # comm CTAs) are unchanged.
-                last_minibatch_begin = (segment_end - Int32(1)) // Int32(minibatch_size) * Int32(minibatch_size)
-                keep_end = cutlass.max(segment_begin, last_minibatch_begin) + Int32(MLP_TILE_K)
-                segment_end = cutlass.min(segment_end, cutlass.max(_round_up_i32(valid_end, MLP_TILE_K), keep_end))
-            k_begin = segment_begin % Int32(macrobatch_size)
-            k_tiles = (segment_end - segment_begin) // Int32(MLP_TILE_K)
-            if k_tiles <= Int32(0):
-                valid = Int32(0)
-            if kind == Int32(ROUTED_WGRAD_DOWN):
-                row, column = _swizzled_tile_i32(routed_h_tiles, i_tiles, local)
+                # Swap-AB N source of the dgrads: the owner's valid rows left in this (global) row block, from the
+                # expert's valid token count and its rows before the block; at least 1 for a valid tile (the
+                # Down's N rounds it to the Wgrad K block).  The replay has none.
+                if valid != Int32(0) and kind != Int32(REPLAY_GATE_UP):
+                    tile_valid = _swapab_fwd.tile_valid_rows(expert_valid, row_offset)
+                row = row % Int32(macrobatch_size // MLP_TILE_M)
             else:
-                row, column = _swizzled_tile_i32(i_tiles, routed_h_tiles, local)
+                valid = Int32(0)
+        elif cutlass.const_expr(self.has_shared):
+            if kind == Int32(SHARED_DOWN_DGRAD):
+                row, column = swizzled_tile(Int32(num_local_tokens // MLP_TILE_M), i_tiles, local)
+                k_tiles = shared_h_tiles * Int32(MLP_TILE_N // MLP_TILE_K)
+                if cutlass.const_expr(self.has_tail):
+                    k_tiles = runtime[_RT_SHARED_HIDDEN_SIZE] // Int32(MLP_TILE_K)
+            elif kind == Int32(SHARED_GATE_UP_DGRAD):
+                row, column = swizzled_tile(Int32(num_local_tokens // MLP_TILE_M), shared_h_tiles, local)
+                k_tiles = Int32(intermediate_size // MLP_TILE_K)
+            elif kind == Int32(SHARED_WGRAD_DOWN):
+                row, column = swizzled_tile(shared_h_tiles, i_tiles, local)
+                k_tiles = Int32(num_local_tokens // MLP_TILE_K)
+            elif kind == Int32(SHARED_WGRAD_GATE) or kind == Int32(SHARED_WGRAD_UP):
+                row, column = swizzled_tile(i_tiles, shared_h_tiles, local)
+                k_tiles = Int32(num_local_tokens // MLP_TILE_K)
+            else:
+                valid = Int32(0)
         else:
             valid = Int32(0)
-        return (valid, expert, row, column, k_begin, k_tiles, wgrad_first, wgrad_has_next, wgrad_empty, tile_valid, cached_expert, cached_begin, cached_end)
+        return (valid, expert, row, column, k_begin, k_tiles, wgrad_first, wgrad_has_next, wgrad_empty, tile_valid, wgrad_segment)
 
     @cute.jit
     def _decode_task_record(
@@ -2019,46 +1640,29 @@ class _PersistentBf16BwdMega:
         comm_clusters: Int32,
         completed_segment_offsets: cute.Tensor,
         completed_segment_experts: cute.Tensor,
-        task_owner_buckets: cute.Tensor,
-        shared_down_tasks: Int32,
-        shared_gate_up_tasks: Int32,
-        shared_tasks: Int32,
-        routed_down_tasks: Int32,
-        routed_gate_up_tasks: Int32,
-        routed_tasks: Int32,
+        stream_counts: tuple,
+        stream_shape: tuple,
         num_tokens: Int32,
         tokens_per_expert: cute.Tensor,
         num_local_tokens: Int32,
-        cached_expert: Int32,
-        cached_begin: Int32,
-        cached_end: Int32,
-    ) -> tuple[
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-        Int32,
-    ]:
-        """Decode one CLC work item into the task-info record (TASK_INFO_FIELDS order), followed by
-        the CLC warp's updated owner cache (expert, segment begin, segment end).
+        task_offset: Int32,
+        cursor_position: Int32,
+        cursor_generation: Int32,
+        cursor_macro: Int32,
+        cursor_mini: Int32,
+        cursor_begin: Int32,
+        cursor_end: Int32,
+        cursor_first: Int32,
+        cursor_next: Int32,
+    ) -> tuple:
+        """Decode one claimed task into the task-info record (TASK_INFO_FIELDS order), followed by
+        the scheduler warp's moved decode cursor (_decode_compute_task; the expert cursors move in the bank).
 
-        ``active`` is 1 for a valid response naming a compute cluster (comm_clusters <= cluster <
-        true_clusters); a valid response at or past true_clusters is the capacity tail
-        (``needs_drain`` = 1: the warps stop and drain) and an invalid response stops the warps
-        without a drain.  Only an active record is decoded (_decode_compute_task, then
-        _gemm_geometry with the owner cache); a stop record has kind = generation = -1 and valid = 0,
+        ``logical_cluster`` is comm_clusters + the claim and ``work_valid`` whether the claim is a task
+        (below the true task count, _task_claim): ``active`` is 1 for a task and a failing claim stops
+        the warps (``needs_drain`` stays 0: no capacity tail is launched, the branch that would set it
+        is unreachable).  Only an active record is decoded (_decode_compute_task, then
+        _gemm_geometry); a stop record has kind = generation = -1 and valid = 0,
         and no role runs a body for it.
         """
         active = Int32(0)
@@ -2075,6 +1679,7 @@ class _PersistentBf16BwdMega:
         wgrad_has_next = Int32(0)
         wgrad_empty = Int32(0)
         tile_valid = Int32(0)
+        wgrad_segment = Int32(0)
         if work_valid != Int32(0):
             if logical_cluster >= Int32(comm_clusters):
                 if logical_cluster < true_clusters:
@@ -2082,18 +1687,34 @@ class _PersistentBf16BwdMega:
                 else:
                     needs_drain = Int32(1)
         if active != Int32(0):
-            kind, generation, local, expert_task = self._decode_compute_task(
+            (
+                kind,
+                generation,
+                local,
+                expert_task,
+                cursor_position,
+                cursor_generation,
+                cursor_macro,
+                cursor_mini,
+                cursor_begin,
+                cursor_end,
+                cursor_first,
+                cursor_next,
+            ) = self._decode_compute_task(
                 runtime,
-                logical_cluster - Int32(comm_clusters),
+                logical_cluster - Int32(comm_clusters) + task_offset,
                 completed_segment_offsets,
                 completed_segment_experts,
-                task_owner_buckets,
-                shared_down_tasks,
-                shared_gate_up_tasks,
-                shared_tasks,
-                routed_down_tasks,
-                routed_gate_up_tasks,
-                routed_tasks,
+                stream_counts,
+                stream_shape,
+                cursor_position,
+                cursor_generation,
+                cursor_macro,
+                cursor_mini,
+                cursor_begin,
+                cursor_end,
+                cursor_first,
+                cursor_next,
             )
             (
                 valid,
@@ -2106,9 +1727,7 @@ class _PersistentBf16BwdMega:
                 wgrad_has_next,
                 wgrad_empty,
                 tile_valid,
-                cached_expert,
-                cached_begin,
-                cached_end,
+                wgrad_segment,
             ) = self._gemm_geometry(
                 runtime,
                 kind,
@@ -2117,11 +1736,7 @@ class _PersistentBf16BwdMega:
                 expert_task,
                 num_tokens,
                 tokens_per_expert,
-                tokens_per_expert,
                 num_local_tokens,
-                cached_expert,
-                cached_begin,
-                cached_end,
             )
         return (
             active,
@@ -2138,27 +1753,16 @@ class _PersistentBf16BwdMega:
             wgrad_has_next,
             wgrad_empty,
             tile_valid,
-            cached_expert,
-            cached_begin,
-            cached_end,
+            wgrad_segment,
+            cursor_position,
+            cursor_generation,
+            cursor_macro,
+            cursor_mini,
+            cursor_begin,
+            cursor_end,
+            cursor_first,
+            cursor_next,
         )
-
-    @cute.jit
-    def _wgrad_segment_index(
-        self,
-        runtime: tuple,
-        generation: Int32,
-        expert: Int32,
-        expert_counts: cute.Tensor,
-    ) -> Int32:
-        """k for segment k > 0 of a split expert: the number of macrobatch boundaries
-        between the expert's first row and this macrobatch (rare path only; the common
-        path uses the division-free facts _gemm_geometry returns)."""
-        macrobatch_size = runtime[_RT_MACROBATCH_SIZE]
-        minibatches_per_macrobatch = runtime[_RT_MINIBATCHES_PER_MACROBATCH]
-        expert_begin, _, _ = _expert_k_range_rt(runtime, expert_counts, expert, self.task_decode)
-        macro_begin = (generation // Int32(minibatches_per_macrobatch)) * Int32(macrobatch_size)
-        return (macro_begin - expert_begin + Int32(macrobatch_size) - Int32(1)) // Int32(macrobatch_size)
 
     @cute.jit
     def _reverse_dispatch_done_required(self, runtime: tuple, generation: Int32) -> Int32:
@@ -2238,6 +1842,49 @@ class _PersistentBf16BwdMega:
         )
 
     @cute.jit
+    def _wait_routed_wgrad_inputs(
+        self,
+        runtime: tuple,
+        kind: Int32,
+        generation: Int32,
+        k_begin: Int32,
+        k_tiles: Int32,
+        d_y_routed_ready: cute.Tensor,
+        d_gate_up_ready: cute.Tensor,
+        replayed_x_routed_ready: cute.Tensor,
+        num_local_tokens: Int32,
+    ) -> None:
+        """Whole warp (the scheduler warp, before it publishes a routed Wgrad record): wait for every readiness counter of the
+        task's K range.  Lane l polls row blocks first + l, first + l + 32, ... of d_gate_up_ready (the Down dgrad epilogues,
+        fused SwiGLU-backward, store d_gate, d_up and w*Hidden together) and the minibatches likewise (dY for Wgrad-down,
+        the replayed X for Wgrad-gate/up past the saved ones), relaxed; every lane then fences (acquire) and the warp
+        barrier orders the fences before the record's release.  Done here, one task ahead of the AB-load warp, instead of
+        an elected poll + acquire fence on the load warp each time a task enters a row block or a minibatch: the load
+        warp then only issues TMA loads, and a fence there would also stand behind its own loads in flight."""
+        macrobatch_size = runtime[_RT_MACROBATCH_SIZE]
+        minibatch_size = runtime[_RT_MINIBATCH_SIZE]
+        minibatches_per_macrobatch = runtime[_RT_MINIBATCHES_PER_MACROBATCH]
+        hidden_ready_required = runtime[_RT_HIDDEN_READY_REQUIRED]
+        global_k = k_begin + (generation // Int32(minibatches_per_macrobatch)) * Int32(macrobatch_size)
+        lane = cute.arch.lane_idx()
+        end_k = global_k + k_tiles * Int32(MLP_TILE_K)
+        poll_row_block = global_k // Int32(MLP_TILE_M) + lane
+        last_row_block = (end_k - Int32(1)) // Int32(MLP_TILE_M)
+        while poll_row_block <= last_row_block:
+            _counter_poll_gpu(d_gate_up_ready, Int32(num_local_tokens // MLP_TILE_M) + poll_row_block, hidden_ready_required)
+            poll_row_block = poll_row_block + Int32(cute.arch.WARP_SIZE)
+        poll_minibatch = global_k // Int32(minibatch_size) + lane
+        last_minibatch = (end_k - Int32(1)) // Int32(minibatch_size)
+        while poll_minibatch <= last_minibatch:
+            if kind == Int32(ROUTED_WGRAD_DOWN):
+                _counter_poll_gpu(d_y_routed_ready, poll_minibatch, self._comm_tiles(runtime, poll_minibatch))
+            elif poll_minibatch >= Int32(self._saved_minibatches(minibatches_per_macrobatch)):
+                _counter_poll_gpu(replayed_x_routed_ready, poll_minibatch, self._comm_tiles(runtime, poll_minibatch))
+            poll_minibatch = poll_minibatch + Int32(cute.arch.WARP_SIZE)
+        _fence_acquire_gpu()
+        cute.arch.sync_warp()
+
+    @cute.jit
     def _wait_gemm_inputs(
         self,
         runtime: tuple,
@@ -2252,12 +1899,8 @@ class _PersistentBf16BwdMega:
         minibatch_size = runtime[_RT_MINIBATCH_SIZE]
         minibatches_per_macrobatch = runtime[_RT_MINIBATCHES_PER_MACROBATCH]
         hidden_ready_required = runtime[_RT_HIDDEN_READY_REQUIRED]
-        if kind == Int32(REPLAY_GATE_UP):
-            _counter_wait_gpu(replayed_x_routed_ready, generation, self._comm_tiles(runtime, generation))
-        elif kind == Int32(ROUTED_DOWN_DGRAD):
+        if kind == Int32(ROUTED_DOWN_DGRAD):
             _counter_wait_gpu(d_y_routed_ready, generation, self._comm_tiles(runtime, generation))
-        elif kind == Int32(SHARED_GATE_UP_DGRAD):
-            _counter_wait_gpu(d_gate_up_ready, row, hidden_ready_required)
         elif kind == Int32(ROUTED_GATE_UP_DGRAD):
             global_row = generation * Int32(minibatch_size // MLP_TILE_M) + row % Int32(minibatch_size // MLP_TILE_M)
             _counter_wait_gpu(
@@ -2273,6 +1916,11 @@ class _PersistentBf16BwdMega:
                     generation - Int32(minibatches_per_macrobatch),
                     self._reverse_dispatch_done_required(runtime, generation - Int32(minibatches_per_macrobatch)),
                 )
+        elif kind == Int32(REPLAY_GATE_UP):
+            _counter_wait_gpu(replayed_x_routed_ready, generation, self._comm_tiles(runtime, generation))
+        elif cutlass.const_expr(self.has_shared):
+            if kind == Int32(SHARED_GATE_UP_DGRAD):
+                _counter_wait_gpu(d_gate_up_ready, row, hidden_ready_required)
 
     # Descriptor prefetch: a TMA descriptor is prefetched where it is used, once per task.  The kernel takes 38
     # descriptors and a task uses two to four of them (two or three loads, one store), so each loader prefetches its
@@ -2497,10 +2145,8 @@ class _PersistentBf16BwdMega:
         d_gate_up_ready: cute.Tensor,
         replayed_x_routed_ready: cute.Tensor,
         num_local_tokens: Int32,
+        shared_wait: cutlass.Constexpr[bool] = False,
     ):
-        macrobatch_size = runtime[_RT_MACROBATCH_SIZE]
-        minibatch_size = runtime[_RT_MINIBATCH_SIZE]
-        minibatches_per_macrobatch = runtime[_RT_MINIBATCHES_PER_MACROBATCH]
         hidden_ready_required = runtime[_RT_HIDDEN_READY_REQUIRED]
         thr_mma = tiled_mma.get_slice(cta_rank)
         a_base = cute.domain_offset((row * Int32(MLP_TILE_M), k_begin), a_tensor)
@@ -2517,35 +2163,27 @@ class _PersistentBf16BwdMega:
         )
         copy_a = _make_tma_block_load_fn(a_atom, thr_mma.partition_A(a_tile), sA)
         copy_b = _make_tma_block_load_fn(b_atom, thr_mma.partition_B(b_tile), sB)
-        # Wait only when a K64 load first touches a producing M256 row block or a minibatch.
-        # Compute the task's global K origin once and track the next boundary tile with
-        # adds/compares; the TMA producer loop must not carry per-tile runtime divisions.
+        # Shared Gate/Up Wgrad only: wait when a K64 load first touches a producing M256 row block.
+        # Routed Wgrad readiness was already waited on by the scheduler warp (_wait_routed_wgrad_inputs),
+        # and Shared Down Wgrad has no per-row-block dependency, so their K64 loops omit all wait tracking.
         global_k = k_begin
-        if kind >= Int32(ROUTED_WGRAD_DOWN):
-            global_k = global_k + (generation // Int32(minibatches_per_macrobatch)) * Int32(macrobatch_size)
         row_block_tiles = Int32(MLP_TILE_M // MLP_TILE_K)
-        minibatch_tiles = Int32(minibatch_size) // Int32(MLP_TILE_K)
-        origin_tile = global_k // Int32(MLP_TILE_K)
-        next_row_block_tile = row_block_tiles - origin_tile % row_block_tiles
-        next_minibatch_tile = minibatch_tiles - origin_tile % minibatch_tiles
+        next_row_block_tile = Int32(0)
+        if cutlass.const_expr(shared_wait):
+            origin_tile = global_k // Int32(MLP_TILE_K)
+            next_row_block_tile = row_block_tiles - origin_tile % row_block_tiles
         for k_tile in cutlass.range(k_tiles, unroll=1):
             # Peek unguarded: under a 'has next' guard the guard predicate is read last by the try_wait, and ptxas then
             # places the loop-exit compare behind that try_wait, stalling every K64 block.
             peek_empty_status = ab_pipeline.producer_try_acquire(producer_state)
-            wait_row_block = Int32(0)
-            wait_minibatch = Int32(0)
-            if k_tile == Int32(0):
-                wait_row_block = Int32(1)
-                wait_minibatch = Int32(1)
-            if k_tile == next_row_block_tile:
-                wait_row_block = Int32(1)
-                next_row_block_tile = next_row_block_tile + row_block_tiles
-            if k_tile == next_minibatch_tile:
-                wait_minibatch = Int32(1)
-                next_minibatch_tile = next_minibatch_tile + minibatch_tiles
-
-            if wait_row_block != Int32(0):
-                if kind == Int32(SHARED_WGRAD_GATE) or kind == Int32(SHARED_WGRAD_UP):
+            if cutlass.const_expr(shared_wait):
+                wait_row_block = Int32(0)
+                if k_tile == Int32(0):
+                    wait_row_block = Int32(1)
+                if k_tile == next_row_block_tile:
+                    wait_row_block = Int32(1)
+                    next_row_block_tile = next_row_block_tile + row_block_tiles
+                if wait_row_block != Int32(0):
                     with cute.arch.elect_one():
                         _counter_wait_gpu(
                             d_gate_up_ready,
@@ -2553,34 +2191,6 @@ class _PersistentBf16BwdMega:
                             hidden_ready_required,
                         )
                     cute.arch.sync_warp()
-                elif kind >= Int32(ROUTED_WGRAD_DOWN):
-                    # Routed Wgrad-down/gate/up all wait for the row block's Down dgrad epilogues
-                    # (fused SwiGLU-backward), which store d_gate, d_up and w*Hidden together
-                    # (every macrobatch).
-                    with cute.arch.elect_one():
-                        _counter_wait_gpu(
-                            d_gate_up_ready,
-                            Int32(num_local_tokens // MLP_TILE_M) + global_k // Int32(MLP_TILE_M),
-                            hidden_ready_required,
-                        )
-                    cute.arch.sync_warp()
-
-            if wait_minibatch != Int32(0):
-                minibatch = global_k // Int32(minibatch_size)
-                required = self._comm_tiles(runtime, minibatch)
-                if kind == Int32(ROUTED_WGRAD_DOWN):
-                    with cute.arch.elect_one():
-                        _counter_wait_gpu(d_y_routed_ready, minibatch, required)
-                    cute.arch.sync_warp()
-                elif kind == Int32(ROUTED_WGRAD_GATE) or kind == Int32(ROUTED_WGRAD_UP):
-                    if minibatch >= Int32(self._saved_minibatches(minibatches_per_macrobatch)):
-                        with cute.arch.elect_one():
-                            _counter_wait_gpu(
-                                replayed_x_routed_ready,
-                                minibatch,
-                                required,
-                            )
-                        cute.arch.sync_warp()
 
             if not peek_empty_status:
                 _mbar_spin_wait(ab_pipeline.sync_object_empty.get_barrier(producer_state.index), producer_state.phase)
@@ -2599,8 +2209,183 @@ class _PersistentBf16BwdMega:
             copy_b(k_tile, stage, tma_bar_ptr=tma_barrier)
             ab_pipeline.producer_commit(producer_state)
             producer_state.advance()
-            global_k = global_k + Int32(MLP_TILE_K)
+            if cutlass.const_expr(shared_wait):
+                global_k = global_k + Int32(MLP_TILE_K)
         return producer_state
+
+    @cute.jit
+    def _run_routed_wgrad_loads(
+        self,
+        runtime: tuple,
+        record: tuple,
+        cta_rank: Int32,
+        warp: Int32,
+        tiled_mma_atb: cute.TiledMma,
+        atb_a_atoms,
+        atb_a_tensors,
+        atb_b_atoms,
+        atb_b_tensors,
+        sA_atb: cute.Tensor,
+        sB_atb: cute.Tensor,
+        ab_pipeline,
+        producer_state,
+        task_pipeline,
+        task_consumer_state,
+        s_task_info: cute.Tensor,
+        s_task_taken: cute.Tensor,
+        d_y_routed_ready: cute.Tensor,
+        d_gate_up_ready: cute.Tensor,
+        replayed_x_routed_ready: cute.Tensor,
+        num_local_tokens: Int32,
+    ):
+        """AB-load warp: a run of routed Wgrad records back to back.  Each task's loads, then the next record taken
+        right here, without the main loop's role dispatch and _run_tma_gemm_task's kind chain: the per-task path was
+        instruction-fetch bound (ncu: no_inst on nearly every sampled instruction of it, run215) and kept the next
+        task's first TMA about 1.6k cycles behind the previous task's last one (run214).  record: the current record
+        (TASK_INFO_FIELDS order), a routed Wgrad one.  Returns the first record that is not a routed Wgrad (or the stop
+        record), already taken from the task-info pipeline: the main loop dispatches it without taking another."""
+        (
+            active,
+            needs_drain,
+            kind,
+            generation,
+            valid,
+            expert,
+            row,
+            column,
+            k_begin,
+            k_tiles,
+            wgrad_first,
+            wgrad_has_next,
+            wgrad_empty,
+            tile_valid,
+        ) = record
+        routed_a = 3 if self.has_shared else 0
+        routed_b = 2 if self.has_shared else 0
+        running = Int32(1)
+        while running != Int32(0):
+            if valid != Int32(0):
+                if kind == Int32(ROUTED_WGRAD_DOWN):
+                    producer_state = self._load_one_atb_task(
+                        runtime,
+                        tiled_mma_atb,
+                        atb_a_atoms[routed_a + 0],
+                        atb_a_tensors[routed_a + 0],
+                        atb_b_atoms[routed_b + 0],
+                        atb_b_tensors[routed_b + 0],
+                        row,
+                        column,
+                        k_begin,
+                        cta_rank,
+                        k_tiles,
+                        sA_atb,
+                        sB_atb,
+                        ab_pipeline,
+                        producer_state,
+                        kind,
+                        generation,
+                        d_y_routed_ready,
+                        d_gate_up_ready,
+                        replayed_x_routed_ready,
+                        num_local_tokens,
+                        shared_wait=False,
+                    )
+                elif kind == Int32(ROUTED_WGRAD_GATE):
+                    producer_state = self._load_one_atb_task(
+                        runtime,
+                        tiled_mma_atb,
+                        atb_a_atoms[routed_a + 1],
+                        atb_a_tensors[routed_a + 1],
+                        atb_b_atoms[routed_b + 1],
+                        atb_b_tensors[routed_b + 1],
+                        row,
+                        column,
+                        k_begin,
+                        cta_rank,
+                        k_tiles,
+                        sA_atb,
+                        sB_atb,
+                        ab_pipeline,
+                        producer_state,
+                        kind,
+                        generation,
+                        d_y_routed_ready,
+                        d_gate_up_ready,
+                        replayed_x_routed_ready,
+                        num_local_tokens,
+                        shared_wait=False,
+                    )
+                else:
+                    producer_state = self._load_one_atb_task(
+                        runtime,
+                        tiled_mma_atb,
+                        atb_a_atoms[routed_a + 2],
+                        atb_a_tensors[routed_a + 2],
+                        atb_b_atoms[routed_b + 1],
+                        atb_b_tensors[routed_b + 1],
+                        row,
+                        column,
+                        k_begin,
+                        cta_rank,
+                        k_tiles,
+                        sA_atb,
+                        sB_atb,
+                        ab_pipeline,
+                        producer_state,
+                        kind,
+                        generation,
+                        d_y_routed_ready,
+                        d_gate_up_ready,
+                        replayed_x_routed_ready,
+                        num_local_tokens,
+                        shared_wait=False,
+                    )
+            task_pipeline.consumer_wait(task_consumer_state)
+            (
+                active,
+                needs_drain,
+                kind,
+                generation,
+                valid,
+                expert,
+                row,
+                column,
+                k_begin,
+                k_tiles,
+                wgrad_first,
+                wgrad_has_next,
+                wgrad_empty,
+                tile_valid,
+                wgrad_segment,
+            ) = _load_task_info(s_task_info, task_consumer_state.index, s_task_taken, warp)
+            cute.arch.sync_warp()
+            with cute.arch.elect_one():
+                task_pipeline.consumer_release(task_consumer_state)
+            task_consumer_state.advance()
+            running = Int32(0)
+            if active != Int32(0):
+                if kind >= Int32(ROUTED_WGRAD_DOWN):
+                    running = Int32(1)
+        return (
+            producer_state,
+            task_consumer_state,
+            (
+                active,
+                needs_drain,
+                kind,
+                generation,
+                valid,
+                expert,
+                row,
+                column,
+                k_begin,
+                k_tiles,
+                wgrad_first,
+                wgrad_has_next,
+                wgrad_empty,
+                tile_valid,
+            ),
+        )
 
     @cute.jit
     def _run_tma_gemm_task(
@@ -2642,7 +2427,7 @@ class _PersistentBf16BwdMega:
         num_experts_rt: Int32,
         up_row_offset,
     ):
-        valid, expert, row, column, k_begin, k_tiles, _, _, _, tile_valid = geometry
+        valid, expert, row, column, k_begin, k_tiles, _, _, _, tile_valid, _ = geometry
         if valid != Int32(0):
             # Wgrad readiness is intentionally incremental in the K64 load
             # loop below; only non-Wgrad GEMMs wait once before their segment.
@@ -2659,57 +2444,7 @@ class _PersistentBf16BwdMega:
                         num_local_tokens,
                     )
                 cute.arch.sync_warp()
-            if kind == Int32(SHARED_DOWN_DGRAD):
-                producer_state = self._load_one_abt_task(
-                    runtime,
-                    tiled_mma_abt,
-                    abt_a_atoms[0],
-                    abt_a_tensors[0],
-                    abt_b_atoms[0],
-                    abt_b_tensors[0],
-                    row,
-                    column,
-                    cta_rank,
-                    k_tiles,
-                    sA_abt,
-                    sB_abt,
-                    ab_pipeline,
-                    producer_state,
-                )
-            elif kind == Int32(SHARED_GATE_UP_DGRAD):
-                producer_state = self._load_one_abt_task(
-                    runtime,
-                    tiled_mma_abt,
-                    abt_a_atoms[1],
-                    abt_a_tensors[1],
-                    abt_b_atoms[1],
-                    abt_b_tensors[1],
-                    row,
-                    column,
-                    cta_rank,
-                    k_tiles,
-                    sA_abt,
-                    sB_abt,
-                    ab_pipeline,
-                    producer_state,
-                )
-                producer_state = self._load_one_abt_task(
-                    runtime,
-                    tiled_mma_abt,
-                    abt_a_atoms[2],
-                    abt_a_tensors[2],
-                    abt_b_atoms[2],
-                    abt_b_tensors[2],
-                    row,
-                    column,
-                    cta_rank,
-                    k_tiles,
-                    sA_abt,
-                    sB_abt,
-                    ab_pipeline,
-                    producer_state,
-                )
-            elif kind == Int32(ROUTED_DOWN_DGRAD):
+            if kind == Int32(ROUTED_DOWN_DGRAD):
                 # Swap-AB: Wd's 128 I features of this CTA, the block's dY rows, N = _routed_down_n.
                 down_weights, down_desc = self._routed_operand(swap_a_tensors[2], routed_descriptors, num_experts_rt, 2, expert)
                 producer_state = self._load_swapab_operand(
@@ -2764,150 +2499,132 @@ class _PersistentBf16BwdMega:
                         a_desc_ptr=fc1_desc,
                         k_offset=fc1_k_offset,
                     )
-            elif kind == Int32(SHARED_WGRAD_DOWN):
-                producer_state = self._load_one_atb_task(
-                    runtime,
-                    tiled_mma_atb,
-                    atb_a_atoms[0],
-                    atb_a_tensors[0],
-                    atb_b_atoms[0],
-                    atb_b_tensors[0],
-                    row,
-                    column,
-                    k_begin,
-                    cta_rank,
-                    k_tiles,
-                    sA_atb,
-                    sB_atb,
-                    ab_pipeline,
-                    producer_state,
-                    kind,
-                    generation,
-                    d_y_routed_ready,
-                    d_gate_up_ready,
-                    replayed_x_routed_ready,
-                    num_local_tokens,
-                )
-            elif kind == Int32(SHARED_WGRAD_GATE):
-                producer_state = self._load_one_atb_task(
-                    runtime,
-                    tiled_mma_atb,
-                    atb_a_atoms[1],
-                    atb_a_tensors[1],
-                    atb_b_atoms[1],
-                    atb_b_tensors[1],
-                    row,
-                    column,
-                    k_begin,
-                    cta_rank,
-                    k_tiles,
-                    sA_atb,
-                    sB_atb,
-                    ab_pipeline,
-                    producer_state,
-                    kind,
-                    generation,
-                    d_y_routed_ready,
-                    d_gate_up_ready,
-                    replayed_x_routed_ready,
-                    num_local_tokens,
-                )
-            elif kind == Int32(SHARED_WGRAD_UP):
-                producer_state = self._load_one_atb_task(
-                    runtime,
-                    tiled_mma_atb,
-                    atb_a_atoms[2],
-                    atb_a_tensors[2],
-                    atb_b_atoms[1],
-                    atb_b_tensors[1],
-                    row,
-                    column,
-                    k_begin,
-                    cta_rank,
-                    k_tiles,
-                    sA_atb,
-                    sB_atb,
-                    ab_pipeline,
-                    producer_state,
-                    kind,
-                    generation,
-                    d_y_routed_ready,
-                    d_gate_up_ready,
-                    replayed_x_routed_ready,
-                    num_local_tokens,
-                )
-            elif kind == Int32(ROUTED_WGRAD_DOWN):
-                producer_state = self._load_one_atb_task(
-                    runtime,
-                    tiled_mma_atb,
-                    atb_a_atoms[3],
-                    atb_a_tensors[3],
-                    atb_b_atoms[2],
-                    atb_b_tensors[2],
-                    row,
-                    column,
-                    k_begin,
-                    cta_rank,
-                    k_tiles,
-                    sA_atb,
-                    sB_atb,
-                    ab_pipeline,
-                    producer_state,
-                    kind,
-                    generation,
-                    d_y_routed_ready,
-                    d_gate_up_ready,
-                    replayed_x_routed_ready,
-                    num_local_tokens,
-                )
-            elif kind == Int32(ROUTED_WGRAD_GATE):
-                producer_state = self._load_one_atb_task(
-                    runtime,
-                    tiled_mma_atb,
-                    atb_a_atoms[4],
-                    atb_a_tensors[4],
-                    atb_b_atoms[3],
-                    atb_b_tensors[3],
-                    row,
-                    column,
-                    k_begin,
-                    cta_rank,
-                    k_tiles,
-                    sA_atb,
-                    sB_atb,
-                    ab_pipeline,
-                    producer_state,
-                    kind,
-                    generation,
-                    d_y_routed_ready,
-                    d_gate_up_ready,
-                    replayed_x_routed_ready,
-                    num_local_tokens,
-                )
-            elif kind == Int32(ROUTED_WGRAD_UP):
-                producer_state = self._load_one_atb_task(
-                    runtime,
-                    tiled_mma_atb,
-                    atb_a_atoms[5],
-                    atb_a_tensors[5],
-                    atb_b_atoms[3],
-                    atb_b_tensors[3],
-                    row,
-                    column,
-                    k_begin,
-                    cta_rank,
-                    k_tiles,
-                    sA_atb,
-                    sB_atb,
-                    ab_pipeline,
-                    producer_state,
-                    kind,
-                    generation,
-                    d_y_routed_ready,
-                    d_gate_up_ready,
-                    replayed_x_routed_ready,
-                    num_local_tokens,
-                )
+            elif cutlass.const_expr(self.has_shared):
+                if kind == Int32(SHARED_DOWN_DGRAD):
+                    producer_state = self._load_one_abt_task(
+                        runtime,
+                        tiled_mma_abt,
+                        abt_a_atoms[0],
+                        abt_a_tensors[0],
+                        abt_b_atoms[0],
+                        abt_b_tensors[0],
+                        row,
+                        column,
+                        cta_rank,
+                        k_tiles,
+                        sA_abt,
+                        sB_abt,
+                        ab_pipeline,
+                        producer_state,
+                    )
+                elif kind == Int32(SHARED_GATE_UP_DGRAD):
+                    producer_state = self._load_one_abt_task(
+                        runtime,
+                        tiled_mma_abt,
+                        abt_a_atoms[1],
+                        abt_a_tensors[1],
+                        abt_b_atoms[1],
+                        abt_b_tensors[1],
+                        row,
+                        column,
+                        cta_rank,
+                        k_tiles,
+                        sA_abt,
+                        sB_abt,
+                        ab_pipeline,
+                        producer_state,
+                    )
+                    producer_state = self._load_one_abt_task(
+                        runtime,
+                        tiled_mma_abt,
+                        abt_a_atoms[2],
+                        abt_a_tensors[2],
+                        abt_b_atoms[2],
+                        abt_b_tensors[2],
+                        row,
+                        column,
+                        cta_rank,
+                        k_tiles,
+                        sA_abt,
+                        sB_abt,
+                        ab_pipeline,
+                        producer_state,
+                    )
+                elif kind == Int32(SHARED_WGRAD_DOWN):
+                    producer_state = self._load_one_atb_task(
+                        runtime,
+                        tiled_mma_atb,
+                        atb_a_atoms[0],
+                        atb_a_tensors[0],
+                        atb_b_atoms[0],
+                        atb_b_tensors[0],
+                        row,
+                        column,
+                        k_begin,
+                        cta_rank,
+                        k_tiles,
+                        sA_atb,
+                        sB_atb,
+                        ab_pipeline,
+                        producer_state,
+                        kind,
+                        generation,
+                        d_y_routed_ready,
+                        d_gate_up_ready,
+                        replayed_x_routed_ready,
+                        num_local_tokens,
+                        shared_wait=False,
+                    )
+                elif kind == Int32(SHARED_WGRAD_GATE):
+                    producer_state = self._load_one_atb_task(
+                        runtime,
+                        tiled_mma_atb,
+                        atb_a_atoms[1],
+                        atb_a_tensors[1],
+                        atb_b_atoms[1],
+                        atb_b_tensors[1],
+                        row,
+                        column,
+                        k_begin,
+                        cta_rank,
+                        k_tiles,
+                        sA_atb,
+                        sB_atb,
+                        ab_pipeline,
+                        producer_state,
+                        kind,
+                        generation,
+                        d_y_routed_ready,
+                        d_gate_up_ready,
+                        replayed_x_routed_ready,
+                        num_local_tokens,
+                        shared_wait=True,
+                    )
+                elif kind == Int32(SHARED_WGRAD_UP):
+                    producer_state = self._load_one_atb_task(
+                        runtime,
+                        tiled_mma_atb,
+                        atb_a_atoms[2],
+                        atb_a_tensors[2],
+                        atb_b_atoms[1],
+                        atb_b_tensors[1],
+                        row,
+                        column,
+                        k_begin,
+                        cta_rank,
+                        k_tiles,
+                        sA_atb,
+                        sB_atb,
+                        ab_pipeline,
+                        producer_state,
+                        kind,
+                        generation,
+                        d_y_routed_ready,
+                        d_gate_up_ready,
+                        replayed_x_routed_ready,
+                        num_local_tokens,
+                        shared_wait=True,
+                    )
         return producer_state
 
     @cute.jit
@@ -3012,6 +2729,7 @@ class _PersistentBf16BwdMega:
         ab_consumer_state,
         acc_producer_state,
         wgrad_read_consumed: cute.Tensor,
+        is_routed: cutlass.Constexpr[bool] = True,
     ):
         macrobatch_size = runtime[_RT_MACROBATCH_SIZE]
         minibatch_size = runtime[_RT_MINIBATCH_SIZE]
@@ -3042,7 +2760,7 @@ class _PersistentBf16BwdMega:
         retire_limit = Int32(0)
         retire_next_tile = Int32(0x7FFFFFFF)
         retire_step = Int32(minibatch_size) // Int32(MLP_TILE_K)
-        if kind >= Int32(ROUTED_WGRAD_DOWN):
+        if cutlass.const_expr(is_routed):
             global_k_begin = (generation // Int32(minibatches_per_macrobatch)) * Int32(macrobatch_size) + k_begin
             global_k_end = global_k_begin + k_tiles * Int32(MLP_TILE_K)
             retire_first = global_k_begin // Int32(minibatch_size)
@@ -3055,14 +2773,15 @@ class _PersistentBf16BwdMega:
                 if not peek_full_status:
                     _mbar_spin_wait(ab_pipeline.sync_object_full.get_barrier(ab_consumer_state.index), ab_consumer_state.phase)
                 ab_pipeline.consumer_wait(ab_consumer_state, Boolean(True))
-                if cta_rank == Int32(0):
-                    if k_tile + Int32(1) == retire_next_tile or k_tile + Int32(1) == k_tiles:
-                        if retire_minibatch <= retire_last:
-                            if retire_minibatch < retire_limit:
-                                with cute.arch.elect_one():
-                                    _counter_arrive_gpu(wgrad_read_consumed, retire_minibatch)
-                            retire_minibatch = retire_minibatch + Int32(1)
-                            retire_next_tile = retire_next_tile + retire_step
+                if cutlass.const_expr(is_routed):
+                    if cta_rank == Int32(0):
+                        if k_tile + Int32(1) == retire_next_tile or k_tile + Int32(1) == k_tiles:
+                            if retire_minibatch <= retire_last:
+                                if retire_minibatch < retire_limit:
+                                    with cute.arch.elect_one():
+                                        _counter_arrive_gpu(wgrad_read_consumed, retire_minibatch)
+                                retire_minibatch = retire_minibatch + Int32(1)
+                                retire_next_tile = retire_next_tile + retire_step
                 for k_block in cutlass.range(num_k_blocks, unroll_full=True):
                     coordinate = (
                         None,
@@ -3112,23 +2831,12 @@ class _PersistentBf16BwdMega:
         mma_op_atb,
         wgrad_read_consumed: cute.Tensor,
     ):
-        valid, _, _, _, k_begin, k_tiles, _, _, _, tile_valid = geometry
+        valid, _, _, _, k_begin, k_tiles, _, _, _, tile_valid, _ = geometry
         if valid != Int32(0):
             is_leader = cta_rank == Int32(0)
-            is_abt = Int32(0)
-            is_swap = Int32(0)
-            if kind == Int32(SHARED_DOWN_DGRAD):
-                is_abt = Int32(1)
-            elif kind == Int32(SHARED_GATE_UP_DGRAD):
-                is_abt = Int32(1)
-            elif kind == Int32(ROUTED_DOWN_DGRAD):
-                is_swap = Int32(1)
-            elif kind == Int32(ROUTED_GATE_UP_DGRAD):
-                is_swap = Int32(1)
-            if is_swap != Int32(0):
-                # Swap-AB: raw tcgen05 with a runtime N from the block's valid rows and the MN-major A
-                # (_swapab_fwd).  Down dgrad: k_tiles with N rounded to the Wgrad K block; Gate/Up dgrad:
-                # the Gate K tiles then the Up K tiles into one accumulator stage with N = align16.
+            if cutlass.const_expr(not self.has_shared):
+                # Routed-only: REPLAY_GATE_UP and ROUTED_WGRAD_* are dispatched before
+                # _run_umma_gemm_task, so only routed swap-AB dgrad tasks reach here.
                 total_k = k_tiles
                 tile_n = _routed_down_n(tile_valid)
                 if kind == Int32(ROUTED_GATE_UP_DGRAD):
@@ -3152,42 +2860,141 @@ class _PersistentBf16BwdMega:
                     is_leader,
                     a_mn_major=True,
                 )
-            elif is_abt != Int32(0):
-                tiled_mma = mma_op_abt
-                tCrA = tiled_mma.make_fragment_A(sA_abt)
-                tCrB = tiled_mma.make_fragment_B(sB_abt)
-                acc_shape = tiled_mma.partition_shape_C(self.abt.mma_tiler[:2])
-                fake = tiled_mma.make_fragment_C(cute.append(acc_shape, MLP_ACC_STAGES))
-                base = cute.make_tensor(acc_tmem_ptr, fake.layout)
-                accumulator = base[None, None, None, acc_producer_state.index]
-                total_k = k_tiles
-                if kind == Int32(SHARED_GATE_UP_DGRAD):
-                    total_k = Int32(2) * k_tiles
-                (
-                    ab_consumer_state,
-                    acc_producer_state,
-                    mma_op_abt,
-                ) = self.abt.mma(
-                    ab_pipeline,
-                    acc_pipeline,
-                    ab_consumer_state,
-                    acc_producer_state,
-                    mma_op_abt,
-                    tCrA,
-                    tCrB,
-                    accumulator,
-                    total_k,
-                    is_leader,
-                    cta_rank,
-                )
             else:
+                if kind == Int32(ROUTED_DOWN_DGRAD) or kind == Int32(ROUTED_GATE_UP_DGRAD):
+                    # Swap-AB: raw tcgen05 with a runtime N from the block's valid rows and the MN-major A
+                    # (_swapab_fwd).  Down dgrad: k_tiles with N rounded to the Wgrad K block; Gate/Up dgrad:
+                    # the Gate K tiles then the Up K tiles into one accumulator stage with N = align16.
+                    total_k = k_tiles
+                    tile_n = _routed_down_n(tile_valid)
+                    if kind == Int32(ROUTED_GATE_UP_DGRAD):
+                        total_k = Int32(2) * k_tiles
+                        tile_n = _swapab_fwd.mma_n(tile_valid)
+                    acc_shape = mma_op_abt.partition_shape_C(self.abt.mma_tiler[:2])
+                    fake = mma_op_abt.make_fragment_C(cute.append(acc_shape, MLP_ACC_STAGES))
+                    base = cute.make_tensor(acc_tmem_ptr, fake.layout)
+                    accumulator = base[None, None, None, acc_producer_state.index]
+                    ab_consumer_state, acc_producer_state = _swapab_fwd.mma_dynamic_n(
+                        ab_pipeline,
+                        acc_pipeline,
+                        ab_consumer_state,
+                        acc_producer_state,
+                        a_ring_base,
+                        b_ring_base,
+                        GEMM_A_BYTES // MLP_LOAD_STAGES,
+                        Int32(accumulator.iterator.toint()),
+                        total_k,
+                        tile_n,
+                        is_leader,
+                        a_mn_major=True,
+                    )
+                elif kind == Int32(SHARED_DOWN_DGRAD) or kind == Int32(SHARED_GATE_UP_DGRAD):
+                    tiled_mma = mma_op_abt
+                    tCrA = tiled_mma.make_fragment_A(sA_abt)
+                    tCrB = tiled_mma.make_fragment_B(sB_abt)
+                    acc_shape = tiled_mma.partition_shape_C(self.abt.mma_tiler[:2])
+                    fake = tiled_mma.make_fragment_C(cute.append(acc_shape, MLP_ACC_STAGES))
+                    base = cute.make_tensor(acc_tmem_ptr, fake.layout)
+                    accumulator = base[None, None, None, acc_producer_state.index]
+                    total_k = k_tiles
+                    if kind == Int32(SHARED_GATE_UP_DGRAD):
+                        total_k = Int32(2) * k_tiles
+                    (
+                        ab_consumer_state,
+                        acc_producer_state,
+                        mma_op_abt,
+                    ) = self.abt.mma(
+                        ab_pipeline,
+                        acc_pipeline,
+                        ab_consumer_state,
+                        acc_producer_state,
+                        mma_op_abt,
+                        tCrA,
+                        tCrB,
+                        accumulator,
+                        total_k,
+                        is_leader,
+                        cta_rank,
+                    )
+                else:
+                    (
+                        ab_consumer_state,
+                        acc_producer_state,
+                        mma_op_atb,
+                    ) = self._mma_one_atb_task(
+                        runtime,
+                        mma_op_atb,
+                        kind,
+                        generation,
+                        k_begin,
+                        k_tiles,
+                        cta_rank,
+                        num_tokens,
+                        sA_atb,
+                        sB_atb,
+                        acc_tmem_ptr,
+                        ab_pipeline,
+                        acc_pipeline,
+                        ab_consumer_state,
+                        acc_producer_state,
+                        wgrad_read_consumed,
+                        is_routed=False,
+                    )
+        return ab_consumer_state, acc_producer_state, mma_op_abt, mma_op_atb
+
+    @cute.jit
+    def _run_routed_wgrad_mmas(
+        self,
+        runtime: tuple,
+        record: tuple,
+        cta_rank: Int32,
+        warp: Int32,
+        num_tokens: Int32,
+        tiled_mma_atb: cute.TiledMma,
+        sA_atb: cute.Tensor,
+        sB_atb: cute.Tensor,
+        acc_tmem_ptr,
+        ab_pipeline,
+        acc_pipeline,
+        ab_consumer_state,
+        acc_producer_state,
+        task_pipeline,
+        task_consumer_state,
+        s_task_info: cute.Tensor,
+        s_task_taken: cute.Tensor,
+        wgrad_read_consumed: cute.Tensor,
+    ):
+        """UMMA warp: a run of routed Wgrad records back to back (see _run_routed_wgrad_loads).  Also returns whether
+        any task of the run had MMAs (the generic accumulator is live).  record: the current record (TASK_INFO_FIELDS
+        order), a routed Wgrad one.  Returns the first record that is not a routed Wgrad (or the stop record), already
+        taken from the task-info pipeline: the main loop dispatches it without taking another."""
+        (
+            active,
+            needs_drain,
+            kind,
+            generation,
+            valid,
+            expert,
+            row,
+            column,
+            k_begin,
+            k_tiles,
+            wgrad_first,
+            wgrad_has_next,
+            wgrad_empty,
+            tile_valid,
+        ) = record
+        ran = Int32(0)
+        running = Int32(1)
+        while running != Int32(0):
+            if valid != Int32(0):
                 (
                     ab_consumer_state,
                     acc_producer_state,
-                    mma_op_atb,
+                    tiled_mma_atb,
                 ) = self._mma_one_atb_task(
                     runtime,
-                    mma_op_atb,
+                    tiled_mma_atb,
                     kind,
                     generation,
                     k_begin,
@@ -3203,7 +3010,56 @@ class _PersistentBf16BwdMega:
                     acc_producer_state,
                     wgrad_read_consumed,
                 )
-        return ab_consumer_state, acc_producer_state, mma_op_abt, mma_op_atb
+                ran = Int32(1)
+            task_pipeline.consumer_wait(task_consumer_state)
+            (
+                active,
+                needs_drain,
+                kind,
+                generation,
+                valid,
+                expert,
+                row,
+                column,
+                k_begin,
+                k_tiles,
+                wgrad_first,
+                wgrad_has_next,
+                wgrad_empty,
+                tile_valid,
+                wgrad_segment,
+            ) = _load_task_info(s_task_info, task_consumer_state.index, s_task_taken, warp)
+            cute.arch.sync_warp()
+            with cute.arch.elect_one():
+                task_pipeline.consumer_release(task_consumer_state)
+            task_consumer_state.advance()
+            running = Int32(0)
+            if active != Int32(0):
+                if kind >= Int32(ROUTED_WGRAD_DOWN):
+                    running = Int32(1)
+        return (
+            ab_consumer_state,
+            acc_producer_state,
+            tiled_mma_atb,
+            task_consumer_state,
+            ran,
+            (
+                active,
+                needs_drain,
+                kind,
+                generation,
+                valid,
+                expert,
+                row,
+                column,
+                k_begin,
+                k_tiles,
+                wgrad_first,
+                wgrad_has_next,
+                wgrad_empty,
+                tile_valid,
+            ),
+        )
 
     @cute.jit
     def _wgrad_counter_index(self, runtime: tuple, kind: Int32, expert: Int32, row: Int32, column: Int32) -> Int32:
@@ -3243,10 +3099,10 @@ class _PersistentBf16BwdMega:
         ordered_wait: cutlass.Constexpr = False,
         acc_slot: cutlass.Constexpr = -1,
         wait_for_acc: cutlass.Constexpr = True,
-        acc_release_idx: cutlass.Constexpr = MLP_EPILOGUE_PIECES - 1,
+        acc_release_idx: cutlass.Constexpr = -1,
         manual_acc_release: cutlass.Constexpr = False,
         advance_acc_state: cutlass.Constexpr = True,
-        replay_ready_increment: cutlass.Constexpr = 1,
+        replay_ready_increment: cutlass.Constexpr = 0,
         d_desc_ptr=None,
         d_row_tile_offset=None,
     ):
@@ -3331,7 +3187,12 @@ class _PersistentBf16BwdMega:
                 cute.arch.sync_warp()
         epi_shape = cute.zipped_divide(cute.make_layout(collective.cta_tile_shape_mnk[:2]), epi_tile).shape[1]
         epi_layout = cute.make_ordered_layout(epi_shape, order=(0, 1))
-        for piece in cutlass.range_constexpr(MLP_EPILOGUE_PIECES):
+        # Pieces of this collective's epilogue tile: eight 128 x 32 ones, or four 128 x 64 ones for the Wgrad collective
+        # (_BwdCollectiveWideD).  acc_release_idx < 0: release the accumulator after the last piece.
+        pieces = cute.size(epi_shape)
+        if cutlass.const_expr(acc_release_idx < 0):
+            acc_release_idx = pieces - 1
+        for piece in cutlass.range_constexpr(pieces):
             coordinate = epi_layout.get_hier_coord(piece)
             collective.epi_load_acc_subtile(
                 tiled_copy_t2r,
@@ -3345,7 +3206,7 @@ class _PersistentBf16BwdMega:
                 acc_release_idx,
             )
             if cutlass.const_expr(manual_acc_release):
-                if cutlass.const_expr(piece == MLP_EPILOGUE_PIECES - 1):
+                if cutlass.const_expr(piece == pieces - 1):
                     cute.arch.fence_view_async_tmem_load()
                     with cute.arch.elect_one():
                         acc_pipeline.consumer_release(acc_consumer_state)
@@ -3932,7 +3793,7 @@ class _PersistentBf16BwdMega:
         row: Int32,
         column: Int32,
         expert: Int32,
-        expert_counts: cute.Tensor,
+        wgrad_segment: Int32,
         store_atom: cute.CopyAtom,
         store_tensor: cute.Tensor,
         add_atom: cute.CopyAtom,
@@ -3960,7 +3821,7 @@ class _PersistentBf16BwdMega:
             # zero-arrival wait -- the same no-op the non-accumulating path gets by passing 0.
             # Its own name: the DSL hoists a variable assigned in two branches to None first, and
             # then refuses the Int32 that a dynamic `if` would give it.
-            accumulate_segment = cutlass.max(Int32(0), self._wgrad_segment_index(runtime, generation, expert, expert_counts))
+            accumulate_segment = cutlass.max(Int32(0), wgrad_segment)
             return self._run_one_epilogue_task(
                 runtime,
                 self.atb,
@@ -4022,7 +3883,7 @@ class _PersistentBf16BwdMega:
                 d_row_tile_offset=d_row_tile_offset,
             )
         else:
-            segment = self._wgrad_segment_index(runtime, generation, expert, expert_counts)
+            segment = wgrad_segment
             acc_consumer_state = self._run_one_epilogue_task(
                 runtime,
                 self.atb,
@@ -4068,7 +3929,7 @@ class _PersistentBf16BwdMega:
         row: Int32,
         column: Int32,
         expert: Int32,
-        expert_counts: cute.Tensor,
+        wgrad_segment: Int32,
         atb_d_atoms,
         atb_d_tensors,
         atb_d_add_atoms,
@@ -4124,6 +3985,7 @@ class _PersistentBf16BwdMega:
             else:
                 self._store_zero_wgrad_tile(thread, cta_rank, row, column, expert, base, row_stride, expert_stride)
         elif kind == Int32(ROUTED_WGRAD_DOWN):
+            routed_d = 3 if self.has_shared else 0
             acc_consumer_state = self._write_routed_wgrad_tile(
                 runtime,
                 tiled_mma_atb,
@@ -4136,9 +3998,9 @@ class _PersistentBf16BwdMega:
                 row,
                 column,
                 expert,
-                expert_counts,
-                atb_d_atoms[3],
-                atb_d_tensors[3],
+                wgrad_segment,
+                None if self.accumulate_wgrad else atb_d_atoms[routed_d + 0],
+                None if self.accumulate_wgrad else atb_d_tensors[routed_d + 0],
                 atb_d_add_atoms[0],
                 atb_d_add_tensors[0],
                 sD_atb,
@@ -4153,6 +4015,7 @@ class _PersistentBf16BwdMega:
                 d_row_tile_offset=None,
             )
         elif kind == Int32(ROUTED_WGRAD_GATE):
+            routed_d = 3 if self.has_shared else 0
             acc_consumer_state = self._write_routed_wgrad_tile(
                 runtime,
                 tiled_mma_atb,
@@ -4165,9 +4028,9 @@ class _PersistentBf16BwdMega:
                 row,
                 column,
                 expert,
-                expert_counts,
-                atb_d_atoms[4],
-                atb_d_tensors[4],
+                wgrad_segment,
+                None if self.accumulate_wgrad else atb_d_atoms[routed_d + 1],
+                None if self.accumulate_wgrad else atb_d_tensors[routed_d + 1],
                 atb_d_add_atoms[1],
                 atb_d_add_tensors[1],
                 sD_atb,
@@ -4182,6 +4045,7 @@ class _PersistentBf16BwdMega:
                 d_row_tile_offset=None,
             )
         else:
+            routed_d = 3 if self.has_shared else 0
             acc_consumer_state = self._write_routed_wgrad_tile(
                 runtime,
                 tiled_mma_atb,
@@ -4194,9 +4058,9 @@ class _PersistentBf16BwdMega:
                 row,
                 column,
                 expert,
-                expert_counts,
-                atb_d_atoms[5],
-                atb_d_tensors[5],
+                wgrad_segment,
+                None if self.accumulate_wgrad else atb_d_atoms[routed_d + 2],
+                None if self.accumulate_wgrad else atb_d_tensors[routed_d + 2],
                 atb_d_add_atoms[2],
                 atb_d_add_tensors[2],
                 sD_atb,
@@ -4229,7 +4093,6 @@ class _PersistentBf16BwdMega:
         kind: Int32,
         generation: Int32,
         num_tokens: Int32,
-        expert_counts: cute.Tensor,
         abt_d_atoms,
         abt_d_tensors,
         swap_d_atom: cute.CopyAtom,
@@ -4263,68 +4126,13 @@ class _PersistentBf16BwdMega:
         num_experts_rt: Int32 = Int32(0),
         main_grad_up_row_offset=None,
     ):
-        valid, expert, row, column, k_begin, k_tiles, wgrad_first, wgrad_has_next, wgrad_empty, tile_valid = geometry
+        valid, expert, row, column, k_begin, k_tiles, wgrad_first, wgrad_has_next, wgrad_empty, tile_valid, wgrad_segment = geometry
         if valid != Int32(0):
-            if kind == Int32(SHARED_DOWN_DGRAD):
-                if cutlass.const_expr(self.has_tail):
-                    # One branch per task, the same for the whole CTA: the tail tile (the last I column block
-                    # when I % 256 != 0) runs the instantiation for its TAIL_WIDTH valid columns, every full
-                    # tile the one for all 256.
-                    if runtime[_RT_S_TILES] * Int32(SWIGLU_TILE_N) < (column + Int32(1)) * Int32(MLP_TILE_N):
-                        acc_consumer_state = self._run_down_swiglu_epilogue(
-                            runtime,
-                            self.abt,
-                            tiled_mma_abt,
-                            abt_epi_tile,
-                            thread,
-                            warp,
-                            cta_rank,
-                            row,
-                            column,
-                            acc_tmem_ptr,
-                            acc_pipeline,
-                            acc_consumer_state,
-                            fused_swiglu,
-                            tail=True,
-                        )
-                    else:
-                        acc_consumer_state = self._run_down_swiglu_epilogue(
-                            runtime,
-                            self.abt,
-                            tiled_mma_abt,
-                            abt_epi_tile,
-                            thread,
-                            warp,
-                            cta_rank,
-                            row,
-                            column,
-                            acc_tmem_ptr,
-                            acc_pipeline,
-                            acc_consumer_state,
-                            fused_swiglu,
-                        )
-                else:
-                    acc_consumer_state = self._run_down_swiglu_epilogue(
-                        runtime,
-                        self.abt,
-                        tiled_mma_abt,
-                        abt_epi_tile,
-                        thread,
-                        warp,
-                        cta_rank,
-                        row,
-                        column,
-                        acc_tmem_ptr,
-                        acc_pipeline,
-                        acc_consumer_state,
-                        fused_swiglu,
-                    )
-            elif kind == Int32(SHARED_GATE_UP_DGRAD):
-                acc_consumer_state = self._run_one_epilogue_task(
+            if kind >= Int32(ROUTED_WGRAD_DOWN):
+                acc_consumer_state = self._run_routed_wgrad_epilogue(
                     runtime,
-                    self.abt,
-                    tiled_mma_abt,
-                    abt_epi_tile,
+                    tiled_mma_atb,
+                    atb_epi_tile,
                     thread,
                     warp,
                     cta_rank,
@@ -4333,74 +4141,25 @@ class _PersistentBf16BwdMega:
                     row,
                     column,
                     expert,
-                    abt_d_atoms[0],
-                    abt_d_tensors[0],
-                    sD_abt,
+                    wgrad_segment,
+                    atb_d_atoms,
+                    atb_d_tensors,
+                    atb_d_add_atoms,
+                    atb_d_add_tensors,
+                    sD_atb,
                     acc_tmem_ptr,
                     acc_pipeline,
                     acc_consumer_state,
-                    False,
-                    False,
                     replayed_gate_up_ready,
-                )
-            elif kind == Int32(REPLAY_GATE_UP):
-                paired_acc_consumer_state = self._run_one_epilogue_task(
-                    runtime,
-                    self.replay,
-                    tiled_mma_replay,
-                    replay_epi_tile,
-                    thread,
-                    warp,
-                    cta_rank,
-                    kind,
-                    generation,
-                    row,
-                    column,
-                    expert,
-                    replay_d_atoms[0],
-                    replay_d_tensors[0],
-                    sD_replay,
-                    acc_tmem_ptr,
-                    paired_acc_pipeline,
-                    paired_acc_consumer_state,
-                    False,
-                    False,
-                    replayed_gate_up_ready,
-                    acc_slot=0,
-                    wait_for_acc=True,
-                    acc_release_idx=MLP_EPILOGUE_PIECES,
-                    manual_acc_release=False,
-                    advance_acc_state=False,
-                    replay_ready_increment=0,
-                )
-                paired_acc_consumer_state = self._run_one_epilogue_task(
-                    runtime,
-                    self.replay,
-                    tiled_mma_replay,
-                    replay_epi_tile,
-                    thread,
-                    warp,
-                    cta_rank,
-                    kind,
-                    generation,
-                    row,
-                    column,
-                    expert,
-                    replay_d_atoms[1],
-                    replay_d_tensors[1],
-                    sD_replay,
-                    acc_tmem_ptr,
-                    paired_acc_pipeline,
-                    paired_acc_consumer_state,
-                    False,
-                    False,
-                    replayed_gate_up_ready,
-                    acc_slot=1,
-                    wait_for_acc=False,
-                    acc_release_idx=MLP_EPILOGUE_PIECES,
-                    manual_acc_release=True,
-                    advance_acc_state=True,
-                    replay_ready_increment=2,
+                    wgrad_segment_done,
+                    d_w_routed_down_hie,
+                    d_w_routed_gate_ihe,
+                    d_w_routed_up_ihe,
+                    wgrad_first,
+                    wgrad_has_next,
+                    routed_descriptors=routed_descriptors,
+                    num_experts_rt=num_experts_rt,
+                    main_grad_up_row_offset=main_grad_up_row_offset,
                 )
             elif kind == Int32(ROUTED_DOWN_DGRAD):
                 if cutlass.const_expr(self.has_tail):
@@ -4501,19 +4260,12 @@ class _PersistentBf16BwdMega:
                     routed_buffers_done,
                     num_tokens,
                 )
-            elif kind == Int32(SHARED_WGRAD_DOWN):
-                # Accumulating: the shared weight gradient is added into main_grad, like the
-                # routed ones, so it takes the reduce-add atom over the same tensor.
-                shared_wgrad_atom = atb_d_atoms[0]
-                shared_wgrad_tensor = atb_d_tensors[0]
-                if cutlass.const_expr(self.accumulate_wgrad):
-                    shared_wgrad_atom = atb_d_add_atoms[0 + 3]
-                    shared_wgrad_tensor = atb_d_add_tensors[0 + 3]
-                acc_consumer_state = self._run_one_epilogue_task(
+            elif kind == Int32(REPLAY_GATE_UP):
+                paired_acc_consumer_state = self._run_one_epilogue_task(
                     runtime,
-                    self.atb,
-                    tiled_mma_atb,
-                    atb_epi_tile,
+                    self.replay,
+                    tiled_mma_replay,
+                    replay_epi_tile,
                     thread,
                     warp,
                     cta_rank,
@@ -4522,60 +4274,27 @@ class _PersistentBf16BwdMega:
                     row,
                     column,
                     expert,
-                    shared_wgrad_atom,
-                    shared_wgrad_tensor,
-                    sD_atb,
+                    replay_d_atoms[0],
+                    replay_d_tensors[0],
+                    sD_replay,
                     acc_tmem_ptr,
-                    acc_pipeline,
-                    acc_consumer_state,
+                    paired_acc_pipeline,
+                    paired_acc_consumer_state,
                     False,
-                    cutlass.const_expr(self.accumulate_wgrad),
-                    replayed_gate_up_ready,
-                )
-            elif kind == Int32(SHARED_WGRAD_GATE):
-                # Accumulating: the shared weight gradient is added into main_grad, like the
-                # routed ones, so it takes the reduce-add atom over the same tensor.
-                shared_wgrad_atom = atb_d_atoms[1]
-                shared_wgrad_tensor = atb_d_tensors[1]
-                if cutlass.const_expr(self.accumulate_wgrad):
-                    shared_wgrad_atom = atb_d_add_atoms[1 + 3]
-                    shared_wgrad_tensor = atb_d_add_tensors[1 + 3]
-                acc_consumer_state = self._run_one_epilogue_task(
-                    runtime,
-                    self.atb,
-                    tiled_mma_atb,
-                    atb_epi_tile,
-                    thread,
-                    warp,
-                    cta_rank,
-                    kind,
-                    generation,
-                    row,
-                    column,
-                    expert,
-                    shared_wgrad_atom,
-                    shared_wgrad_tensor,
-                    sD_atb,
-                    acc_tmem_ptr,
-                    acc_pipeline,
-                    acc_consumer_state,
                     False,
-                    cutlass.const_expr(self.accumulate_wgrad),
                     replayed_gate_up_ready,
+                    acc_slot=0,
+                    wait_for_acc=True,
+                    acc_release_idx=MLP_EPILOGUE_PIECES,
+                    manual_acc_release=False,
+                    advance_acc_state=False,
+                    replay_ready_increment=0,
                 )
-            elif kind == Int32(SHARED_WGRAD_UP):
-                # Accumulating: the shared weight gradient is added into main_grad, like the
-                # routed ones, so it takes the reduce-add atom over the same tensor.
-                shared_wgrad_atom = atb_d_atoms[2]
-                shared_wgrad_tensor = atb_d_tensors[2]
-                if cutlass.const_expr(self.accumulate_wgrad):
-                    shared_wgrad_atom = atb_d_add_atoms[2 + 3]
-                    shared_wgrad_tensor = atb_d_add_tensors[2 + 3]
-                acc_consumer_state = self._run_one_epilogue_task(
+                paired_acc_consumer_state = self._run_one_epilogue_task(
                     runtime,
-                    self.atb,
-                    tiled_mma_atb,
-                    atb_epi_tile,
+                    self.replay,
+                    tiled_mma_replay,
+                    replay_epi_tile,
                     thread,
                     warp,
                     cta_rank,
@@ -4584,49 +4303,193 @@ class _PersistentBf16BwdMega:
                     row,
                     column,
                     expert,
-                    shared_wgrad_atom,
-                    shared_wgrad_tensor,
-                    sD_atb,
+                    replay_d_atoms[1],
+                    replay_d_tensors[1],
+                    sD_replay,
                     acc_tmem_ptr,
-                    acc_pipeline,
-                    acc_consumer_state,
+                    paired_acc_pipeline,
+                    paired_acc_consumer_state,
                     False,
-                    cutlass.const_expr(self.accumulate_wgrad),
+                    False,
                     replayed_gate_up_ready,
+                    acc_slot=1,
+                    wait_for_acc=False,
+                    acc_release_idx=MLP_EPILOGUE_PIECES,
+                    manual_acc_release=True,
+                    advance_acc_state=True,
+                    replay_ready_increment=2,
                 )
-            elif kind >= Int32(ROUTED_WGRAD_DOWN):
-                acc_consumer_state = self._run_routed_wgrad_epilogue(
-                    runtime,
-                    tiled_mma_atb,
-                    atb_epi_tile,
-                    thread,
-                    warp,
-                    cta_rank,
-                    kind,
-                    generation,
-                    row,
-                    column,
-                    expert,
-                    expert_counts,
-                    atb_d_atoms,
-                    atb_d_tensors,
-                    atb_d_add_atoms,
-                    atb_d_add_tensors,
-                    sD_atb,
-                    acc_tmem_ptr,
-                    acc_pipeline,
-                    acc_consumer_state,
-                    replayed_gate_up_ready,
-                    wgrad_segment_done,
-                    d_w_routed_down_hie,
-                    d_w_routed_gate_ihe,
-                    d_w_routed_up_ihe,
-                    wgrad_first,
-                    wgrad_has_next,
-                    routed_descriptors=routed_descriptors,
-                    num_experts_rt=num_experts_rt,
-                    main_grad_up_row_offset=main_grad_up_row_offset,
-                )
+            elif cutlass.const_expr(self.has_shared):
+                if kind == Int32(SHARED_DOWN_DGRAD):
+                    if cutlass.const_expr(self.has_tail):
+                        # One branch per task, the same for the whole CTA: the tail tile (the last I column block
+                        # when I % 256 != 0) runs the instantiation for its TAIL_WIDTH valid columns, every full
+                        # tile the one for all 256.
+                        if runtime[_RT_S_TILES] * Int32(SWIGLU_TILE_N) < (column + Int32(1)) * Int32(MLP_TILE_N):
+                            acc_consumer_state = self._run_down_swiglu_epilogue(
+                                runtime,
+                                self.abt,
+                                tiled_mma_abt,
+                                abt_epi_tile,
+                                thread,
+                                warp,
+                                cta_rank,
+                                row,
+                                column,
+                                acc_tmem_ptr,
+                                acc_pipeline,
+                                acc_consumer_state,
+                                fused_swiglu,
+                                tail=True,
+                            )
+                        else:
+                            acc_consumer_state = self._run_down_swiglu_epilogue(
+                                runtime,
+                                self.abt,
+                                tiled_mma_abt,
+                                abt_epi_tile,
+                                thread,
+                                warp,
+                                cta_rank,
+                                row,
+                                column,
+                                acc_tmem_ptr,
+                                acc_pipeline,
+                                acc_consumer_state,
+                                fused_swiglu,
+                            )
+                    else:
+                        acc_consumer_state = self._run_down_swiglu_epilogue(
+                            runtime,
+                            self.abt,
+                            tiled_mma_abt,
+                            abt_epi_tile,
+                            thread,
+                            warp,
+                            cta_rank,
+                            row,
+                            column,
+                            acc_tmem_ptr,
+                            acc_pipeline,
+                            acc_consumer_state,
+                            fused_swiglu,
+                        )
+                elif kind == Int32(SHARED_GATE_UP_DGRAD):
+                    acc_consumer_state = self._run_one_epilogue_task(
+                        runtime,
+                        self.abt,
+                        tiled_mma_abt,
+                        abt_epi_tile,
+                        thread,
+                        warp,
+                        cta_rank,
+                        kind,
+                        generation,
+                        row,
+                        column,
+                        expert,
+                        abt_d_atoms[0],
+                        abt_d_tensors[0],
+                        sD_abt,
+                        acc_tmem_ptr,
+                        acc_pipeline,
+                        acc_consumer_state,
+                        False,
+                        False,
+                        replayed_gate_up_ready,
+                    )
+                elif kind == Int32(SHARED_WGRAD_DOWN):
+                    # Accumulating: the shared weight gradient is added into main_grad, like the
+                    # routed ones, so it takes the reduce-add atom over the same tensor.
+                    if cutlass.const_expr(self.accumulate_wgrad):
+                        shared_wgrad_atom = atb_d_add_atoms[0 + 3]
+                        shared_wgrad_tensor = atb_d_add_tensors[0 + 3]
+                    else:
+                        shared_wgrad_atom = atb_d_atoms[0]
+                        shared_wgrad_tensor = atb_d_tensors[0]
+                    acc_consumer_state = self._run_one_epilogue_task(
+                        runtime,
+                        self.atb,
+                        tiled_mma_atb,
+                        atb_epi_tile,
+                        thread,
+                        warp,
+                        cta_rank,
+                        kind,
+                        generation,
+                        row,
+                        column,
+                        expert,
+                        shared_wgrad_atom,
+                        shared_wgrad_tensor,
+                        sD_atb,
+                        acc_tmem_ptr,
+                        acc_pipeline,
+                        acc_consumer_state,
+                        False,
+                        cutlass.const_expr(self.accumulate_wgrad),
+                        replayed_gate_up_ready,
+                    )
+                elif kind == Int32(SHARED_WGRAD_GATE):
+                    if cutlass.const_expr(self.accumulate_wgrad):
+                        shared_wgrad_atom = atb_d_add_atoms[1 + 3]
+                        shared_wgrad_tensor = atb_d_add_tensors[1 + 3]
+                    else:
+                        shared_wgrad_atom = atb_d_atoms[1]
+                        shared_wgrad_tensor = atb_d_tensors[1]
+                    acc_consumer_state = self._run_one_epilogue_task(
+                        runtime,
+                        self.atb,
+                        tiled_mma_atb,
+                        atb_epi_tile,
+                        thread,
+                        warp,
+                        cta_rank,
+                        kind,
+                        generation,
+                        row,
+                        column,
+                        expert,
+                        shared_wgrad_atom,
+                        shared_wgrad_tensor,
+                        sD_atb,
+                        acc_tmem_ptr,
+                        acc_pipeline,
+                        acc_consumer_state,
+                        False,
+                        cutlass.const_expr(self.accumulate_wgrad),
+                        replayed_gate_up_ready,
+                    )
+                elif kind == Int32(SHARED_WGRAD_UP):
+                    if cutlass.const_expr(self.accumulate_wgrad):
+                        shared_wgrad_atom = atb_d_add_atoms[2 + 3]
+                        shared_wgrad_tensor = atb_d_add_tensors[2 + 3]
+                    else:
+                        shared_wgrad_atom = atb_d_atoms[2]
+                        shared_wgrad_tensor = atb_d_tensors[2]
+                    acc_consumer_state = self._run_one_epilogue_task(
+                        runtime,
+                        self.atb,
+                        tiled_mma_atb,
+                        atb_epi_tile,
+                        thread,
+                        warp,
+                        cta_rank,
+                        kind,
+                        generation,
+                        row,
+                        column,
+                        expert,
+                        shared_wgrad_atom,
+                        shared_wgrad_tensor,
+                        sD_atb,
+                        acc_tmem_ptr,
+                        acc_pipeline,
+                        acc_consumer_state,
+                        False,
+                        cutlass.const_expr(self.accumulate_wgrad),
+                        replayed_gate_up_ready,
+                    )
         elif kind >= Int32(ROUTED_WGRAD_DOWN):
             # No K range: an expert without rows on this rank (registered once, in
             # macrobatch 0, by the metadata builder) gets its dW tile written as zeros
@@ -4651,7 +4514,7 @@ class _PersistentBf16BwdMega:
                         row,
                         column,
                         expert,
-                        expert_counts,
+                        wgrad_segment,
                         atb_d_atoms,
                         atb_d_tensors,
                         atb_d_add_atoms,
@@ -4671,49 +4534,12 @@ class _PersistentBf16BwdMega:
         return acc_consumer_state, paired_acc_consumer_state
 
     @cute.jit
-    def _drain_clc_capacity_tail(
-        self,
-        runtime: tuple,
-        needs_drain: Int32,
-        clc_drain_pipeline,
-        drain_consumer_state,
-        drain_producer_state,
-        drain_scheduler,
-        cta_rank: Int32,
-    ) -> None:
+    def _roles_done(self) -> None:
+        """Cluster barrier after every warp of both CTAs finishes its role, before the CTAs exit (no CTA leaves
+        while its peer may still signal one of its barriers)."""
         cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
-        # Drain, lane 0 per warp: each CTA arms its own full barrier, rank 0 issues the
-        # CLC query, both wait the multicast response, test .success only, release rank 0's
-        # empty barrier; rank 0 waits it before re-issuing. Tight spins (latency-bound).
-        if needs_drain != Int32(0):
-            if cute.arch.lane_idx() == Int32(0):
-                full_bar = clc_drain_pipeline.sync_object_full.get_barrier(drain_consumer_state.index)
-                empty_bar = clc_drain_pipeline.sync_object_empty.get_barrier(drain_producer_state.index)
-                response = drain_scheduler._clc_response_ptr
-                full_phase = drain_consumer_state.phase
-                empty_phase = Int32(0)
-                cute.arch.mbarrier_arrive_and_expect_tx(full_bar, Int32(CLC_RESPONSE_BYTES))
-                if cta_rank == Int32(0):
-                    cute.arch.issue_clc_query(full_bar, response)
-                active = Int32(1)
-                while active != Int32(0):
-                    _mbar_spin_wait(full_bar, full_phase)
-                    full_phase = full_phase ^ Int32(1)
-                    _, _, _, drained_valid = cute.arch.clc_response(response)
-                    # The generic-proxy read of the response must be ordered before the next
-                    # async-proxy CLC write into the same shared memory.
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    clc_drain_pipeline.sync_object_empty.arrive(drain_consumer_state.index, clc_drain_pipeline.consumer_mask)
-                    if cta_rank == Int32(0):
-                        _mbar_spin_wait(empty_bar, empty_phase)
-                        empty_phase = empty_phase ^ Int32(1)
-                    active = Int32(drained_valid)
-                    if active != Int32(0):
-                        cute.arch.mbarrier_arrive_and_expect_tx(full_bar, Int32(CLC_RESPONSE_BYTES))
-                        if cta_rank == Int32(0):
-                            cute.arch.issue_clc_query(full_bar, response)
-            cute.arch.sync_warp()
+        cute.arch.sync_warp()
 
     @cute.kernel
     def kernel(
@@ -4770,29 +4596,23 @@ class _PersistentBf16BwdMega:
         schedule_peer_token_idx: cute.Tensor,
         num_tokens_tensor: cute.Tensor,
         tokens_per_expert: cute.Tensor,
+        valid_tokens_per_expert: cute.Tensor,
         minibatch_expert_offsets: cute.Tensor,
         completed_segment_offsets: cute.Tensor,
         completed_segment_experts: cute.Tensor,
         task_owner_buckets: cute.Tensor,
-        x_shared: cute.Tensor,
         x_routed: cute.Tensor,
         gate_shared: cute.Tensor,
         gate_routed: cute.Tensor,
         up_shared: cute.Tensor,
         up_routed: cute.Tensor,
-        hidden_shared: cute.Tensor,
         hidden_routed: cute.Tensor,
-        d_y_shared: cute.Tensor,
-        d_x_shared: cute.Tensor,
         d_x_routed: cute.Tensor,
         d_gate_shared: cute.Tensor,
         d_gate_routed: cute.Tensor,
         d_up_shared: cute.Tensor,
         d_up_routed: cute.Tensor,
         d_y_routed: cute.Tensor,
-        d_w_shared_down: cute.Tensor,
-        d_w_shared_gate: cute.Tensor,
-        d_w_shared_up: cute.Tensor,
         d_w_routed_down_hie: cute.Tensor,
         d_w_routed_gate_ihe: cute.Tensor,
         d_w_routed_up_ihe: cute.Tensor,
@@ -4807,7 +4627,8 @@ class _PersistentBf16BwdMega:
         wgrad_read_consumed: cute.Tensor,
         wgrad_segment_done: cute.Tensor,
         reverse_dispatch_done: cute.Tensor,
-        scheduler_params: utils.ClcDynamicPersistentTileSchedulerParams,
+        task_claim: cute.Tensor,
+        grid_clusters: Int32,
         comm_clusters: Int32,
         shared_down_tasks: Int32,
         shared_gate_up_tasks: Int32,
@@ -4833,15 +4654,7 @@ class _PersistentBf16BwdMega:
         situ_beta2,
     ) -> None:
         minibatches_per_macrobatch = runtime[_RT_MINIBATCHES_PER_MACROBATCH]
-        replay_tasks = runtime[_RT_REPLAY_TASKS]
         routed_wgrad_tiles = runtime[_RT_ROUTED_WGRAD_TILES]
-        _ = x_shared
-        _ = x_routed
-        _ = hidden_shared
-        _ = d_y_shared
-        _ = d_w_shared_down
-        _ = d_w_shared_gate
-        _ = d_w_shared_up
         thread = cute.arch.thread_idx()[0]
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
@@ -4860,26 +4673,35 @@ class _PersistentBf16BwdMega:
                     routed_descriptors_pkg.operand_descriptors(routed_descriptors, num_experts_rt, operand), num_experts_rt
                 )
         true_minibatches = _ceil_div_i32(num_tokens, Int32(minibatch_size))
-        replay_minibatches = cutlass.max(Int32(0), true_minibatches - Int32(self._saved_minibatches(minibatches_per_macrobatch)))
-        completed_segments = Int32(completed_segment_offsets[true_minibatches])
-        true_compute_tasks = (
-            Int32(shared_tasks)
-            + true_minibatches * Int32(routed_tasks)
-            + replay_minibatches * Int32(replay_tasks)
-            + completed_segments * Int32(3) * routed_wgrad_tiles
+        # The compute task stream (_stream_spec, decoded by _task_stream): its section counts and generation
+        # constants once per CTA; every compute task in order (with no routed row the Wgrad of every expert, whose
+        # zero dW tiles this kernel writes).
+        stream_counts = self._stream_counts(runtime, shared_down_tasks, shared_gate_up_tasks, routed_down_tasks, routed_gate_up_tasks)
+        stream_shape = _task_stream.stream_shape(
+            self._stream_spec(),
+            stream_counts,
+            num_tokens,
+            Int32(runtime[_RT_MACROBATCH_SIZE]),
+            Int32(minibatch_size),
+            Int32(self._saved_minibatches(minibatches_per_macrobatch)),
+            runtime[_RT_NUM_EXPERTS],
         )
-        if num_tokens <= self._dense_wgrad_limit(runtime[_RT_MACROBATCH_SIZE]):
-            # Dense per-expert Wgrad grid, also with no routed rows at all: every expert
-            # is then empty and its Wgrad tasks write the zero dW tiles.
-            true_compute_tasks = Int32(shared_tasks) + true_minibatches * Int32(routed_tasks) + Int32(3) * runtime[_RT_NUM_EXPERTS] * routed_wgrad_tiles
+        true_compute_tasks = _task_stream.stream_total_tasks(self._stream_spec(), stream_counts, stream_shape, completed_segment_offsets)
+        wgrad_task_offset = Int32(0)
+        if cutlass.const_expr(self.wgrad_only):
+            # The dense stream's Wgrad suffix only (wgrad_only: at most one macrobatch).
+            wgrad_task_offset = Int32(shared_tasks) + true_minibatches * Int32(routed_tasks)
+            true_compute_tasks = Int32(3) * runtime[_RT_NUM_EXPERTS] * routed_wgrad_tiles
         true_clusters = Int32(comm_clusters) + true_compute_tasks
+        # The atomic claim (_task_claim): claims 0 .. true_compute_tasks - 1 are the compute tasks in order; every
+        # claiming cluster (COMM_CLUSTERS_CLAIM: the communication clusters too, once their stream is done) ends with one
+        # failing claim, and the last claim of the launch resets the counter (_task_claim_device.claim_range).
+        first_claimer, last_claim = claim_range(true_compute_tasks, grid_clusters, comm_clusters, self.COMM_CLUSTERS_CLAIM)
 
         smem = utils.SmemAllocator()
         storage = smem.allocate(_PersistentBwdSharedStorage)
-        clc_mbarriers_ptr = storage.clc_mbarriers.data_ptr()
-        clc_response_ptr = storage.clc_response.data_ptr()
-        clc_drain_mbarriers_ptr = storage.clc_drain_mbarriers.data_ptr()
-        clc_drain_responses_ptr = storage.clc_drain_responses.data_ptr()
+        claim_mbarriers_ptr = storage.claim_mbarriers.data_ptr()
+        claim_response_ptr = storage.claim_response.data_ptr()
         gemm_ab_mbarriers_ptr = storage.gemm_ab_mbarriers.data_ptr()
         gemm_acc_mbarriers_ptr = storage.gemm_acc_mbarriers.data_ptr()
         tmem_dealloc_mbarrier_ptr = storage.tmem_dealloc_mbarrier.ptr
@@ -4889,11 +4711,15 @@ class _PersistentBf16BwdMega:
         task_info_mbarriers_ptr = storage.task_info_mbarriers.data_ptr()
         task_info_ptr = storage.task_info.data_ptr()
         s_task_taken = cute.make_tensor(storage.task_info_taken.data_ptr(), cute.make_layout(WARPS_PER_CTA))
-        expert_counts = tokens_per_expert
         arena = storage.arena.data_ptr().align(min_align=1024)
-        # Per-CTA shared expert table for the compile-time decode method (no-op for LINEAR_SCAN).
-        s_expert_valid_end = cute.make_tensor(cute.recast_ptr(arena + EXPERT_TABLE_ARENA_OFFSET, dtype=Int32), cute.make_layout(BWD_EXPERT_TABLE_CAP))
-        expert_stride, expert_groups = _build_expert_valid_end(tokens_per_expert, schedule_peer_rank, s_expert_valid_end, self.task_decode, thread)
+        # The scheduler warp's expert-cursor bank and the expert table its cursors search (_task_stream), in the arena
+        # tail; the scheduler warp fills both before its first decode (_task_stream.decoder_prepare), a
+        # communication cluster's once its stream (whose buffers cover the tail) is done.
+        cursor_bank = cute.make_tensor(cute.recast_ptr(arena + CURSOR_BANK_ARENA_OFFSET, dtype=Int32), cute.make_layout(_CURSOR_BANK_WORDS))
+        expert_table = None
+        if cutlass.const_expr(self.task_decode == TaskDecode.SMEM_BINARY):
+            expert_table = cute.make_tensor(cute.recast_ptr(arena + EXPERT_TABLE_ARENA_OFFSET, dtype=Int32), cute.make_layout(BWD_EXPERT_TABLE_CAP))
+        cute.arch.sync_threads()
         ep_size = Int32(x_peer_table.shape[0])
         # Operands of the routed and shared SwiGLU-backward fused into the Down dgrad epilogues.
         fused_swiglu = (
@@ -4912,54 +4738,45 @@ class _PersistentBf16BwdMega:
             d_gate_shared,
             d_up_shared,
         )
-        runtime = (
-            *runtime,
-            s_expert_valid_end,
-            expert_stride,
-            expert_groups,
-            ep_size,
-            reverse_dispatch_done,
-            schedule_peer_rank,
-            shared_hidden_size,
-            situ_beta1,
-            situ_beta2,
-        )
+        runtime = (*runtime, cursor_bank, valid_tokens_per_expert, expert_table, ep_size, reverse_dispatch_done, shared_hidden_size, situ_beta1, situ_beta2)
         if cluster_index < Int32(comm_clusters):
-            self._run_comm_prefix(
-                runtime,
-                x_peer_table,
-                d_y_peer_table,
-                d_x_peer_table,
-                router_peer_table,
-                d_router_peer_table,
-                schedule_peer_rank,
-                schedule_peer_token_idx,
-                num_tokens,
-                router_weights,
-                x_routed,
-                d_y_routed,
-                d_x_routed,
-                d_router_weight_partials,
-                minibatch_expert_offsets,
-                d_y_routed_ready,
-                d_x_routed_ready,
-                replayed_x_routed_ready,
-                routed_buffers_done,
-                wgrad_read_consumed,
-                comm_mbarriers_ptr,
-                arena,
-                cluster_index,
-                cta_rank,
-                num_comm_sms,
-            )
-        else:
-            # CuTe DSL forbids a runtime-region early return.  A real dynamic else keeps the
-            # comm/compute split strict without letting communication CTAs construct CLC, TMEM,
-            # AB or accumulator pipeline state.
-            role_warp = Int32(WARPS_PER_CTA)
-            if cluster_index >= Int32(comm_clusters):
-                if cluster_index < true_clusters:
-                    role_warp = warp
+            if cutlass.const_expr(not self.wgrad_only):
+                self._run_comm_prefix(
+                    runtime,
+                    x_peer_table,
+                    d_y_peer_table,
+                    d_x_peer_table,
+                    router_peer_table,
+                    d_router_peer_table,
+                    schedule_peer_rank,
+                    schedule_peer_token_idx,
+                    num_tokens,
+                    router_weights,
+                    x_routed,
+                    d_y_routed,
+                    d_x_routed,
+                    d_router_weight_partials,
+                    minibatch_expert_offsets,
+                    d_y_routed_ready,
+                    d_x_routed_ready,
+                    replayed_x_routed_ready,
+                    routed_buffers_done,
+                    wgrad_read_consumed,
+                    comm_mbarriers_ptr,
+                    arena,
+                    cluster_index,
+                    cta_rank,
+                    num_comm_sms,
+                )
+            # The stream's buffers in the arena become GEMM staging: order this thread's generic-proxy accesses
+            # before the TMA (async-proxy) writes that follow; the cluster barrier after the pipeline setup below
+            # is where both CTAs of the cluster are past their stream.
+            cute.arch.fence_proxy("async.shared", space="cta")
+        if cluster_index >= first_claimer:
+            # Every claiming cluster runs its roles, a communication cluster (COMM_CLUSTERS_CLAIM) once its stream is
+            # done: the backward's Wgrad outlasts the communication.  Its scheduler warp has to claim at least the one
+            # failing claim the counter's reset counts on, even with no task left.
+            role_warp = warp
 
             sA_abt = cute.make_tensor(
                 cute.recast_ptr(arena, abt_a_layout.inner, dtype=BFloat16),
@@ -5101,28 +4918,19 @@ class _PersistentBf16BwdMega:
                 named_barrier_sync_unaligned(tmem_barrier)
                 acc_tmem_ptr = tmem.retrieve_ptr(Float32)
 
-            clc_layout = cute.make_layout((1, CLUSTER_SIZE, 1, 1))
-            clc_pipeline = pipeline.PipelineClcFetchAsync.create(
-                barrier_storage=clc_mbarriers_ptr,
-                num_stages=CLC_DEPTH,
+            claim_layout = cute.make_layout((1, CLUSTER_SIZE, 1, 1))
+            claim_pipeline = ClaimPipeline.create(
+                barrier_storage=claim_mbarriers_ptr,
+                num_stages=CLAIM_DEPTH,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, CLC_COMPLETION_WARPS),
-                tx_count=CLC_RESPONSE_BYTES,
-                cta_layout_vmnk=clc_layout,
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, CLAIM_CONSUMER_WARPS),
+                tx_count=CLAIM_RESPONSE_BYTES,
+                cta_layout_vmnk=claim_layout,
                 defer_sync=True,
             )
-            clc_drain_pipeline = pipeline.PipelineClcFetchAsync.create(
-                barrier_storage=clc_drain_mbarriers_ptr,
-                num_stages=CLC_DRAIN_DEPTH,
-                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, CLUSTER_SIZE),
-                tx_count=CLC_RESPONSE_BYTES,
-                cta_layout_vmnk=clc_layout,
-                defer_sync=True,
-            )
-            # Decoded-task records: producer = the CLC warp (one elected thread writes and commits),
+            # Decoded-task records: producer = the scheduler warp (one elected thread writes and commits),
             # consumers = the other seven warps (one elected arrival each).  Per CTA, not
-            # cluster-wide: each CTA's CLC warp receives the multicast CLC response and decodes the
+            # cluster-wide: each CTA's scheduler warp receives the multicast claim response and decodes the
             # same work itself (nothing in the record depends on the CTA rank).
             task_pipeline = pipeline.PipelineAsync.create(
                 barrier_storage=task_info_mbarriers_ptr,
@@ -5132,32 +4940,14 @@ class _PersistentBf16BwdMega:
                 defer_sync=True,
             )
             s_task_info = cute.make_tensor(task_info_ptr, cute.make_layout(TASK_INFO_STAGES * TASK_INFO_WORDS))
-            drain_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, CLC_DRAIN_DEPTH)
-            drain_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.ProducerConsumer, CLC_DRAIN_DEPTH)
-            drain_stage = Int32(0)
-            while drain_stage < warp:
-                drain_consumer_state.advance()
-                drain_producer_state.advance()
-                drain_stage = drain_stage + Int32(1)
-            drain_response = (clc_drain_responses_ptr + warp * Int32(4)).align(min_align=16)
-            drain_scheduler = utils.ClcDynamicPersistentTileScheduler.create(
-                scheduler_params,
-                cute.arch.block_idx(),
-                cute.arch.grid_dim(),
-                drain_response,
-            )
-            pipeline_init_arrive(cluster_shape_mn=CLUSTER_SHAPE, is_relaxed=True)
+            # Release-acquire cluster barrier when communication clusters join compute, ordering each CTA's prior
+            # generic-proxy communication accesses + fence.proxy.async.shared::cta before 2-CTA multicast TMA loads.
+            pipeline_init_arrive(cluster_shape_mn=CLUSTER_SHAPE, is_relaxed=not self.COMM_CLUSTERS_CLAIM)
             pipeline_init_wait(cluster_shape_mn=CLUSTER_SHAPE)
 
-            scheduler = utils.ClcDynamicPersistentTileScheduler.create(
-                scheduler_params,
-                cute.arch.block_idx(),
-                cute.arch.grid_dim(),
-                clc_response_ptr,
-            )
-            work = scheduler.initial_work_tile_info()
-            clc_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, CLC_DEPTH)
-            clc_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.ProducerConsumer, CLC_DEPTH)
+            claim_counter = task_claim.iterator.toint()
+            claim_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, CLAIM_DEPTH)
+            claim_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.ProducerConsumer, CLAIM_DEPTH)
             task_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, TASK_INFO_STAGES)
             task_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, TASK_INFO_STAGES)
             ab_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, MLP_LOAD_STAGES)
@@ -5176,19 +4966,46 @@ class _PersistentBf16BwdMega:
             mma_op_atb = tiled_mma_atb
             mma_op_replay = tiled_mma_replay
 
-            logical_cluster = work.tile_idx[0] // Int32(CLUSTER_SIZE)
-            work_valid = Int32(work.is_valid_tile)
-            # CLC warp: whether the current work item came from a CLC response that is still to be
-            # released (the initial item comes from the block index, not from a response).
+            # scheduler warp (the scheduler warp): the first task is claimed too, before the loop (_task_claim:
+            # rank 0 claims and writes the claim into both CTAs' response slot); response_pending: the
+            # current task came from a response that is still to be released.
+            logical_cluster = Int32(comm_clusters)
+            work_valid = Int32(0)
             response_pending = Int32(0)
-            # Owner cache of the CLC warp, the only warp that decodes: padded token segment of the
-            # last routed expert it decoded (empty at start); see _runtime_expert_owner_rt.
-            owner_cache_expert = Int32(0)
-            owner_cache_begin = Int32(0)
-            owner_cache_end = Int32(0)
-            # The record of the current task (TASK_INFO_FIELDS): decoded by the CLC warp, read back
+            if role_warp == Int32(SCHEDULER_WARP):
+                if cta_rank == Int32(0):
+                    claim_pipeline.producer_acquire(claim_producer_state)
+                    with cute.arch.elect_one():
+                        claim_and_broadcast(
+                            claim_counter, claim_response_ptr, claim_pipeline.producer_get_barrier(claim_producer_state), last_claim, CLUSTER_SIZE
+                        )
+                    claim_producer_state.advance()
+                _task_stream.decoder_prepare(
+                    runtime[_RT_CURSOR_BANK],
+                    self._stream_spec().cursor_slots,
+                    runtime[_RT_EXPERT_TABLE],
+                    tokens_per_expert,
+                    valid_tokens_per_expert,
+                    MLP_TILE_M,
+                    BWD_EXPERT_TABLE_CAP,
+                )
+                claim_pipeline.consumer_wait(claim_consumer_state)
+                claim = read_claim(claim_response_ptr)
+                cute.arch.sync_warp()
+                logical_cluster = Int32(comm_clusters) + claim
+                work_valid = Int32(claim < true_compute_tasks)
+                response_pending = Int32(1)
+            # The scheduler warp's expert cursors, one per section that looks experts up (_stream_spec, the bank
+            # in the arena tail): the warp's claims only grow, so each section's targets do.  Their table and
+            # bank are filled while the first claim is in flight.
+            # Decode cursor of the scheduler warp (_decode_compute_task): the warp's claims only grow, so the
+            # per-generation stream position only moves forward; generation -1 until the first routed task.
+            cursor_position, cursor_generation, cursor_macro, cursor_mini, cursor_begin, cursor_end, cursor_first, cursor_next = _task_stream.stream_cursor(
+                self._stream_spec(), stream_counts, stream_shape, completed_segment_offsets
+            )
+            # The record of the current task (TASK_INFO_FIELDS): decoded by the scheduler warp, read back
             # by every other warp.  The loop runs until a stop record (active = 0), whose
-            # needs_drain carries the CLC capacity-tail state for the drain.
+            # needs_drain is always 0 (no capacity tail is launched).
             active = Int32(1)
             needs_drain = Int32(0)
             kind = Int32(-1)
@@ -5203,16 +5020,20 @@ class _PersistentBf16BwdMega:
             wgrad_has_next = Int32(0)
             wgrad_empty = Int32(0)
             tile_valid = Int32(0)
+            wgrad_segment = Int32(0)
+            # 1: the AB-load / UMMA warp's routed Wgrad run already took the current record (see
+            # _run_routed_wgrad_loads); the loop dispatches it without taking another.
+            carried = Int32(0)
             while active != Int32(0):
                 # The physical warp index selects the scheduler warp: a capacity-tail CTA (every
-                # role_warp = WARPS_PER_CTA) still needs its CLC warp to publish the stop record.
-                if warp == Int32(CLC_WARP):
+                # role_warp = WARPS_PER_CTA) still needs its scheduler warp to publish the stop record.
+                if warp == Int32(SCHEDULER_WARP):
                     # Scheduler warp of this CTA: decode the work item once (the whole warp runs the
-                    # decode uniformly) and publish the record.  The CLC
-                    # query for the next item is issued only after every consumer has taken the
-                    # current record and both CTAs have released the response (CLC depth 1: the
-                    # cluster holds at most the task it runs plus one in flight): the request for
-                    # task N + 1 goes out once every warp of both CTAs has started task N.
+                    # decode uniformly) and publish the record.  The claim for the next item is
+                    # issued once the stage it will fill is free (every consumer has taken the record
+                    # TASK_INFO_STAGES - 1 before the current one) and both CTAs have released the
+                    # response (claim depth 1): with two stages the request for task N + 1 goes out once
+                    # every warp of both CTAs has started task N - 1.
                     (
                         active,
                         needs_drain,
@@ -5228,9 +5049,15 @@ class _PersistentBf16BwdMega:
                         wgrad_has_next,
                         wgrad_empty,
                         tile_valid,
-                        owner_cache_expert,
-                        owner_cache_begin,
-                        owner_cache_end,
+                        wgrad_segment,
+                        cursor_position,
+                        cursor_generation,
+                        cursor_macro,
+                        cursor_mini,
+                        cursor_begin,
+                        cursor_end,
+                        cursor_first,
+                        cursor_next,
                     ) = self._decode_task_record(
                         runtime,
                         work_valid,
@@ -5239,20 +5066,27 @@ class _PersistentBf16BwdMega:
                         comm_clusters,
                         completed_segment_offsets,
                         completed_segment_experts,
-                        task_owner_buckets,
-                        shared_down_tasks,
-                        shared_gate_up_tasks,
-                        shared_tasks,
-                        routed_down_tasks,
-                        routed_gate_up_tasks,
-                        routed_tasks,
+                        stream_counts,
+                        stream_shape,
                         num_tokens,
                         tokens_per_expert,
                         num_local_tokens,
-                        owner_cache_expert,
-                        owner_cache_begin,
-                        owner_cache_end,
+                        wgrad_task_offset,
+                        cursor_position,
+                        cursor_generation,
+                        cursor_macro,
+                        cursor_mini,
+                        cursor_begin,
+                        cursor_end,
+                        cursor_first,
+                        cursor_next,
                     )
+                    if active != Int32(0):
+                        if kind >= Int32(ROUTED_WGRAD_DOWN):
+                            if valid != Int32(0):
+                                self._wait_routed_wgrad_inputs(
+                                    runtime, kind, generation, k_begin, k_tiles, d_y_routed_ready, d_gate_up_ready, replayed_x_routed_ready, num_local_tokens
+                                )
                     task_pipeline.producer_acquire(task_producer_state)
                     with cute.arch.elect_one():
                         _store_task_info(
@@ -5272,55 +5106,171 @@ class _PersistentBf16BwdMega:
                             wgrad_has_next,
                             wgrad_empty,
                             tile_valid,
+                            wgrad_segment,
                         )
                         task_pipeline.producer_commit(task_producer_state)
                     task_producer_state.advance()
-                    # Every consumer has taken this record (one stage: the phase the commit opened);
-                    # for the final record this is also the pipeline's tail.
+                    # The stage of the next record is free: every consumer has taken the record
+                    # TASK_INFO_STAGES - 1 before this one.
                     task_pipeline.producer_acquire(task_producer_state)
                     if response_pending != Int32(0):
                         with cute.arch.elect_one():
-                            clc_pipeline.consumer_release(clc_consumer_state)
-                        clc_consumer_state.advance()
+                            claim_pipeline.consumer_release(claim_consumer_state)
+                        claim_consumer_state.advance()
                     if active != Int32(0):
                         if cta_rank == Int32(0):
-                            clc_pipeline.producer_acquire(clc_producer_state)
-                            scheduler.advance_to_next_work(clc_pipeline.producer_get_barrier(clc_producer_state))
-                            clc_producer_state.advance()
-                        clc_pipeline.consumer_wait(clc_consumer_state)
-                        next_work = scheduler.get_current_work()
+                            claim_pipeline.producer_acquire(claim_producer_state)
+                            with cute.arch.elect_one():
+                                claim_and_broadcast(
+                                    claim_counter, claim_response_ptr, claim_pipeline.producer_get_barrier(claim_producer_state), last_claim, CLUSTER_SIZE
+                                )
+                            claim_producer_state.advance()
+                        claim_pipeline.consumer_wait(claim_consumer_state)
+                        claim = read_claim(claim_response_ptr)
                         cute.arch.sync_warp()
-                        logical_cluster = next_work.tile_idx[0] // Int32(CLUSTER_SIZE)
-                        work_valid = Int32(next_work.is_valid_tile)
+                        logical_cluster = Int32(comm_clusters) + claim
+                        work_valid = Int32(claim < true_compute_tasks)
                         response_pending = Int32(1)
                 else:
-                    task_pipeline.consumer_wait(task_consumer_state)
-                    (
-                        active,
-                        needs_drain,
-                        kind,
-                        generation,
-                        valid,
-                        expert,
-                        row,
-                        column,
-                        k_begin,
-                        k_tiles,
-                        wgrad_first,
-                        wgrad_has_next,
-                        wgrad_empty,
-                        tile_valid,
-                    ) = _load_task_info(s_task_info, task_consumer_state.index, s_task_taken, warp)
-                    cute.arch.sync_warp()
-                    with cute.arch.elect_one():
-                        task_pipeline.consumer_release(task_consumer_state)
-                    task_consumer_state.advance()
+                    if carried == Int32(0):
+                        task_pipeline.consumer_wait(task_consumer_state)
+                        (
+                            active,
+                            needs_drain,
+                            kind,
+                            generation,
+                            valid,
+                            expert,
+                            row,
+                            column,
+                            k_begin,
+                            k_tiles,
+                            wgrad_first,
+                            wgrad_has_next,
+                            wgrad_empty,
+                            tile_valid,
+                            wgrad_segment,
+                        ) = _load_task_info(s_task_info, task_consumer_state.index, s_task_taken, warp)
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            task_pipeline.consumer_release(task_consumer_state)
+                        task_consumer_state.advance()
+                    carried = Int32(0)
                 # Current task dispatch: the record's _gemm_geometry tuple, shared by every role's
                 # runner.  A stop record runs no role body.
-                geometry = (valid, expert, row, column, k_begin, k_tiles, wgrad_first, wgrad_has_next, wgrad_empty, tile_valid)
+                geometry = (valid, expert, row, column, k_begin, k_tiles, wgrad_first, wgrad_has_next, wgrad_empty, tile_valid, wgrad_segment)
                 if active != Int32(0):
                     if role_warp == Int32(AB_LOAD_WARP):
-                        if kind == Int32(REPLAY_GATE_UP):
+                        if kind != Int32(REPLAY_GATE_UP):
+                            if paired_ab_live != Int32(0):
+                                paired_ab_drain_state = paired_ab_producer_state.clone()
+                                for _ in cutlass.range_constexpr(paired_gate_up_pipeline.num_stages - 1):
+                                    paired_ab_drain_state.advance()
+                                paired_gate_up_pipeline.sync_object_empty.wait(
+                                    paired_ab_drain_state.index,
+                                    paired_ab_drain_state.phase,
+                                )
+                                paired_ab_live = Int32(0)
+                            if kind >= Int32(ROUTED_WGRAD_DOWN):
+                                (
+                                    ab_producer_state,
+                                    task_consumer_state,
+                                    (
+                                        active,
+                                        needs_drain,
+                                        kind,
+                                        generation,
+                                        valid,
+                                        expert,
+                                        row,
+                                        column,
+                                        k_begin,
+                                        k_tiles,
+                                        wgrad_first,
+                                        wgrad_has_next,
+                                        wgrad_empty,
+                                        tile_valid,
+                                    ),
+                                ) = self._run_routed_wgrad_loads(
+                                    runtime,
+                                    (
+                                        active,
+                                        needs_drain,
+                                        kind,
+                                        generation,
+                                        valid,
+                                        expert,
+                                        row,
+                                        column,
+                                        k_begin,
+                                        k_tiles,
+                                        wgrad_first,
+                                        wgrad_has_next,
+                                        wgrad_empty,
+                                        tile_valid,
+                                    ),
+                                    cta_rank,
+                                    warp,
+                                    tiled_mma_atb,
+                                    atb_a_atoms,
+                                    atb_a_tensors,
+                                    atb_b_atoms,
+                                    atb_b_tensors,
+                                    sA_atb,
+                                    sB_atb,
+                                    ab_pipeline,
+                                    ab_producer_state,
+                                    task_pipeline,
+                                    task_consumer_state,
+                                    s_task_info,
+                                    s_task_taken,
+                                    d_y_routed_ready,
+                                    d_gate_up_ready,
+                                    replayed_x_routed_ready,
+                                    num_local_tokens,
+                                )
+                                carried = Int32(1)
+                            else:
+                                ab_producer_state = self._run_tma_gemm_task(
+                                    runtime,
+                                    geometry,
+                                    kind,
+                                    generation,
+                                    cta_rank,
+                                    tiled_mma_abt,
+                                    tiled_mma_atb,
+                                    tiled_mma_replay,
+                                    abt_a_atoms,
+                                    abt_a_tensors,
+                                    abt_b_atoms,
+                                    abt_b_tensors,
+                                    swap_a_atoms,
+                                    swap_a_tensors,
+                                    swap_b_atoms,
+                                    swap_b_tensors,
+                                    atb_a_atoms,
+                                    atb_a_tensors,
+                                    atb_b_atoms,
+                                    atb_b_tensors,
+                                    sA_abt,
+                                    sB_abt,
+                                    sA_swap0,
+                                    sA_swap1,
+                                    sB_replay,
+                                    sA_atb,
+                                    sB_atb,
+                                    ab_pipeline,
+                                    ab_producer_state,
+                                    d_y_routed_ready,
+                                    d_gate_up_ready,
+                                    replayed_x_routed_ready,
+                                    num_local_tokens,
+                                    routed_descriptors,
+                                    num_experts_rt,
+                                    up_row_offset,
+                                )
+                            generic_ab_live = Int32(1)
+                        else:
                             (
                                 replay_valid,
                                 replay_expert,
@@ -5328,6 +5278,7 @@ class _PersistentBf16BwdMega:
                                 replay_column,
                                 _,
                                 replay_k_tiles,
+                                _,
                                 _,
                                 _,
                                 _,
@@ -5381,57 +5332,111 @@ class _PersistentBf16BwdMega:
                                     up_row_offset=up_row_offset,
                                 )
                                 paired_ab_live = Int32(1)
-                        else:
-                            if paired_ab_live != Int32(0):
-                                paired_ab_drain_state = paired_ab_producer_state.clone()
-                                for _ in cutlass.range_constexpr(paired_gate_up_pipeline.num_stages - 1):
-                                    paired_ab_drain_state.advance()
-                                paired_gate_up_pipeline.sync_object_empty.wait(
-                                    paired_ab_drain_state.index,
-                                    paired_ab_drain_state.phase,
-                                )
-                                paired_ab_live = Int32(0)
-                            ab_producer_state = self._run_tma_gemm_task(
-                                runtime,
-                                geometry,
-                                kind,
-                                generation,
-                                cta_rank,
-                                tiled_mma_abt,
-                                tiled_mma_atb,
-                                tiled_mma_replay,
-                                abt_a_atoms,
-                                abt_a_tensors,
-                                abt_b_atoms,
-                                abt_b_tensors,
-                                swap_a_atoms,
-                                swap_a_tensors,
-                                swap_b_atoms,
-                                swap_b_tensors,
-                                atb_a_atoms,
-                                atb_a_tensors,
-                                atb_b_atoms,
-                                atb_b_tensors,
-                                sA_abt,
-                                sB_abt,
-                                sA_swap0,
-                                sA_swap1,
-                                sB_replay,
-                                sA_atb,
-                                sB_atb,
-                                ab_pipeline,
-                                ab_producer_state,
-                                d_y_routed_ready,
-                                d_gate_up_ready,
-                                replayed_x_routed_ready,
-                                num_local_tokens,
-                                routed_descriptors,
-                                num_experts_rt,
-                                up_row_offset,
-                            )
-                            generic_ab_live = Int32(1)
                     elif role_warp == Int32(UMMA_WARP):
-                        if kind == Int32(REPLAY_GATE_UP):
+                        if kind != Int32(REPLAY_GATE_UP):
+                            generic_valid, _, _, _, _, _, _, _, _, _, _ = geometry
+                            if generic_valid != Int32(0) and paired_acc_live != Int32(0):
+                                if cta_rank == Int32(0):
+                                    paired_acc_drain_state = paired_acc_producer_state.clone()
+                                    for _ in cutlass.range_constexpr(paired_acc_pipeline.num_stages - 1):
+                                        paired_acc_drain_state.advance()
+                                    paired_acc_pipeline.sync_object_empty.wait(
+                                        paired_acc_drain_state.index,
+                                        paired_acc_drain_state.phase,
+                                    )
+                                paired_acc_live = Int32(0)
+                            if kind >= Int32(ROUTED_WGRAD_DOWN):
+                                (
+                                    ab_consumer_state,
+                                    acc_producer_state,
+                                    mma_op_atb,
+                                    task_consumer_state,
+                                    routed_ran,
+                                    (
+                                        active,
+                                        needs_drain,
+                                        kind,
+                                        generation,
+                                        valid,
+                                        expert,
+                                        row,
+                                        column,
+                                        k_begin,
+                                        k_tiles,
+                                        wgrad_first,
+                                        wgrad_has_next,
+                                        wgrad_empty,
+                                        tile_valid,
+                                    ),
+                                ) = self._run_routed_wgrad_mmas(
+                                    runtime,
+                                    (
+                                        active,
+                                        needs_drain,
+                                        kind,
+                                        generation,
+                                        valid,
+                                        expert,
+                                        row,
+                                        column,
+                                        k_begin,
+                                        k_tiles,
+                                        wgrad_first,
+                                        wgrad_has_next,
+                                        wgrad_empty,
+                                        tile_valid,
+                                    ),
+                                    cta_rank,
+                                    warp,
+                                    num_tokens,
+                                    mma_op_atb,
+                                    sA_atb,
+                                    sB_atb,
+                                    acc_tmem_ptr,
+                                    ab_pipeline,
+                                    acc_pipeline,
+                                    ab_consumer_state,
+                                    acc_producer_state,
+                                    task_pipeline,
+                                    task_consumer_state,
+                                    s_task_info,
+                                    s_task_taken,
+                                    wgrad_read_consumed,
+                                )
+                                carried = Int32(1)
+                                if routed_ran != Int32(0):
+                                    generic_acc_live = Int32(1)
+                            else:
+                                (
+                                    ab_consumer_state,
+                                    acc_producer_state,
+                                    mma_op_abt,
+                                    mma_op_atb,
+                                ) = self._run_umma_gemm_task(
+                                    runtime,
+                                    geometry,
+                                    kind,
+                                    generation,
+                                    cta_rank,
+                                    num_tokens,
+                                    sA_abt,
+                                    sB_abt,
+                                    sA_atb,
+                                    sB_atb,
+                                    a_ring_base,
+                                    b_ring_base,
+                                    acc_tmem_ptr,
+                                    ab_pipeline,
+                                    acc_pipeline,
+                                    ab_consumer_state,
+                                    acc_producer_state,
+                                    mma_op_abt,
+                                    mma_op_atb,
+                                    wgrad_read_consumed,
+                                )
+                                if generic_valid != Int32(0):
+                                    generic_acc_live = Int32(1)
+                        else:
                             (
                                 replay_valid,
                                 _,
@@ -5439,6 +5444,7 @@ class _PersistentBf16BwdMega:
                                 _,
                                 _,
                                 replay_k_tiles,
+                                _,
                                 _,
                                 _,
                                 _,
@@ -5473,47 +5479,6 @@ class _PersistentBf16BwdMega:
                                     paired_acc_producer_state,
                                 )
                                 paired_acc_live = Int32(1)
-                        else:
-                            generic_valid, _, _, _, _, _, _, _, _, _ = geometry
-                            if generic_valid != Int32(0) and paired_acc_live != Int32(0):
-                                if cta_rank == Int32(0):
-                                    paired_acc_drain_state = paired_acc_producer_state.clone()
-                                    for _ in cutlass.range_constexpr(paired_acc_pipeline.num_stages - 1):
-                                        paired_acc_drain_state.advance()
-                                    paired_acc_pipeline.sync_object_empty.wait(
-                                        paired_acc_drain_state.index,
-                                        paired_acc_drain_state.phase,
-                                    )
-                                paired_acc_live = Int32(0)
-                            (
-                                ab_consumer_state,
-                                acc_producer_state,
-                                mma_op_abt,
-                                mma_op_atb,
-                            ) = self._run_umma_gemm_task(
-                                runtime,
-                                geometry,
-                                kind,
-                                generation,
-                                cta_rank,
-                                num_tokens,
-                                sA_abt,
-                                sB_abt,
-                                sA_atb,
-                                sB_atb,
-                                a_ring_base,
-                                b_ring_base,
-                                acc_tmem_ptr,
-                                ab_pipeline,
-                                acc_pipeline,
-                                ab_consumer_state,
-                                acc_producer_state,
-                                mma_op_abt,
-                                mma_op_atb,
-                                wgrad_read_consumed,
-                            )
-                            if generic_valid != Int32(0):
-                                generic_acc_live = Int32(1)
                     elif role_warp <= Int32(EPILOGUE_WARPS[-1]):
                         (
                             acc_consumer_state,
@@ -5533,7 +5498,6 @@ class _PersistentBf16BwdMega:
                             kind,
                             generation,
                             num_tokens,
-                            expert_counts,
                             abt_d_atoms,
                             abt_d_tensors,
                             swap_d_atom,
@@ -5594,18 +5558,10 @@ class _PersistentBf16BwdMega:
                     initialize_mbarrier=False,
                 )
                 tmem_for_free.free(acc_tmem_ptr)
-            if role_warp == Int32(CLC_WARP) and cta_rank == Int32(0):
-                clc_pipeline.producer_tail(clc_producer_state)
+            if role_warp == Int32(SCHEDULER_WARP) and cta_rank == Int32(0):
+                claim_pipeline.producer_tail(claim_producer_state)
 
-            self._drain_clc_capacity_tail(
-                runtime,
-                needs_drain,
-                clc_drain_pipeline,
-                drain_consumer_state,
-                drain_producer_state,
-                drain_scheduler,
-                cta_rank,
-            )
+            self._roles_done()
 
 
 def _cute_tensor(tensor, leading_dim=None):
@@ -5628,6 +5584,8 @@ def make_bwd_mega_args(
     main_grad_up_row_offset: int = 0,
     situ_beta=(0.0, 0.0),
     build_descriptors: int = 1,
+    task_claim=None,
+    max_clusters: int = 0,
 ):
     """Create the fixed descriptor set; every view is zero-copy.
 
@@ -5636,8 +5594,12 @@ def make_bwd_mega_args(
     function: the same torch views and plain Python scalars, which the FFI entry
     converts natively (no ``from_dlpack`` per tensor and call), as the FWD host does.
     ``peer_tables`` is the workspace-owned cache of peer address tables (``None``: build them).
+    ``task_claim`` is the kernel's one-element int32 claim counter and ``max_clusters`` the clusters the device
+    holds at once (``_task_claim``); the grid is sized by them.
     """
 
+    if task_claim is None or max_clusters <= 0:
+        raise ValueError("the backward megakernel needs its claim counter and the device's resident cluster count")
     tables = {} if peer_tables is None else peer_tables
     if launch:
         wrap = lambda tensor, leading_dim=None: tensor  # noqa: E731
@@ -5682,6 +5644,7 @@ def make_bwd_mega_args(
         wrap(row_major_view(inputs.schedule_peer_token_idx)),
         wrap(row_major_view(inputs.num_tokens)),
         wrap(row_major_view(inputs.tokens_per_expert)),
+        wrap(row_major_view(inputs.valid_tokens_per_expert)),
         *(wrap(item) for item in decoder_metadata),
         wrap(row_major_view(inputs.x_shared)),
         wrap(row_major_view(inputs.x_routed)),
@@ -5741,25 +5704,28 @@ def make_bwd_mega_args(
         Int32(main_grad_up_row_offset),
         Float32(situ_beta[0]),
         Float32(situ_beta[1]),
+        wrap(row_major_view(task_claim), 0),
+        Int32(max_clusters),
         cuda_stream,
     )
     return args
 
 
 #: build_descriptors' position, counted from the end (before up_row_offset, main_grad_up_row_offset,
-#: the two SiTU betas and the stream): per call, whether this launch builds the routed descriptors.
-_BUILD_DESCRIPTORS_SLOT = -6
+#: the two SiTU betas, the claim counter, the resident cluster count and the stream): per call, whether this
+#: launch builds the routed descriptors.
+_BUILD_DESCRIPTORS_SLOT = -8
 
 
 def fill_bwd_launch_slots(args, x_shared, d_y_shared, schedule, weights, context, raw13, stream, metadata_count, alias_slots, build=0):
     """Fill the per-call slots of a launch-argument list built by make_bwd_mega_args(launch=True): the
     caller-owned tensors (x_shared / d_y_shared, the caller's shared inputs or the workspace x / dY
-    buffers, and their transposes; the four schedule tensors
+    buffers, and their transposes; the five schedule tensors
     and their num_tokens aliases in the decoder metadata; the six weights' views; the seven
     forward-context activations and their transposes), the call's fresh ``raw13`` (the seven scratch
     tensors 0-6, five of them also as transposes, and the six weight-gradient outputs 7-12, the routed
     ones as [N,K,E] views) and the stream.  ``schedule`` is (peer_rank, peer_token_idx, num_tokens,
-    tokens_per_expert) and ``weights`` (shared/routed gate, up, down).  The template keeps only the
+    tokens_per_expert, valid_tokens_per_expert) and ``weights`` (shared/routed gate, up, down).  The template keeps only the
     workspace preparation's buffers (readiness counters and decoder metadata, schedule-capacity
     sized; router weights and partials, macrobatch-sized), peer tables and scalars.  Positions follow
     make_bwd_mega_args."""
@@ -5774,9 +5740,10 @@ def fill_bwd_launch_slots(args, x_shared, d_y_shared, schedule, weights, context
     args[6] = rmv(schedule[1])
     args[7] = num_tokens = rmv(schedule[2])
     args[8] = rmv(schedule[3])
+    args[9] = rmv(schedule[4])
     for slot in alias_slots:
         args[slot] = num_tokens
-    b = 9 + metadata_count  # after 5 peer tables, 4 schedule tensors, the decoder metadata
+    b = 10 + metadata_count  # after 5 peer tables, 5 schedule tensors, the decoder metadata
     args[b] = x_shared
     args[b + 1 : b + 8] = context
     args[b + 8] = d_y_shared
@@ -5816,9 +5783,9 @@ def fill_bwd_launch_slots(args, x_shared, d_y_shared, schedule, weights, context
 def bwd_per_call_slots(metadata_count, alias_slots):
     """Slots fill_bwd_launch_slots fills on every call."""
 
-    b = 9 + metadata_count
+    b = 10 + metadata_count
     return (
-        (5, 6, 7, 8)
+        (5, 6, 7, 8, 9)
         + tuple(alias_slots)
         + tuple(b + i for i in range(0, 9))
         + tuple(b + i for i in range(9, 17))
@@ -5843,12 +5810,20 @@ def prepare_bwd_mega(
     has_shared: bool = True,
     has_tail: bool = False,
     recompute_forward_context: bool = False,
+    wgrad_only: bool = False,
     **kwargs,
 ):
     """Compile the sole launch for one (clamp mode, task decode, routed layout, wgrad
     destination, communication tile shape of ``config``) variant and return the executor; all geometry scalars
     and tensor layouts stay runtime arguments."""
 
+    if wgrad_only:
+        if recompute_forward_context:
+            raise ValueError("wgrad_only does not support recompute_forward_context=True")
+        if config.schedule_capacity > config.macrobatch_size:
+            raise ValueError(
+                f"wgrad_only requires single-macrobatch capacity (schedule_capacity={config.schedule_capacity} " f"> macrobatch_size={config.macrobatch_size})"
+            )
     args = make_bwd_mega_args(inputs, state, config=config, stream=stream, **kwargs)
     mega = _PersistentBf16BwdMega(
         config.swiglu_limit is not None,
@@ -5862,6 +5837,7 @@ def prepare_bwd_mega(
         has_tail=has_tail,
         recompute_forward_context=recompute_forward_context,
         comm_tile_shape=config.comm_tile_shape,
+        wgrad_only=wgrad_only,
     )
     return cute.compile(mega, *args, options=COMPILE_OPTIONS)
 

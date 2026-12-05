@@ -17,10 +17,9 @@ from enum import Enum
 from functools import cache, lru_cache
 from typing import Optional
 
-# The task->expert decode method (TaskDecode) is the forward contract's.  The backward table has its own
-# capacity: one Int32 token end per expert, so 512 entries (2 KiB) keep up to 512 local experts in the table
-# (SMEM_BINARY, no global read in the owner decode or the Wgrad K range) instead of the grouped lookup the
-# forward's 256 would force above 256 local experts.
+# The task->expert decode method (TaskDecode) is the forward contract's.  The BF16 backward's expert table
+# lives in its arena tail and has its own capacity: 512 entries (2 KiB, one word per expert) keep up to 512
+# local experts in the table (SMEM_BINARY: no global read in the expert cursors' moves or the Wgrad K range).
 from .persistent_bf16_fwd_contract import (  # noqa: F401  (re-exported)
     COMM_TILE_SHAPES,
     DEFAULT_COMM_TILE_SHAPE,
@@ -59,7 +58,7 @@ THREADS_PER_CTA = 256
 WARPS_PER_CTA = 8
 EPILOGUE_WARPS = (0, 1, 2, 3)
 UMMA_WARP = 4
-CLC_WARP = 5
+SCHEDULER_WARP = 5
 BF16_IDLE_WARP = 6
 AB_LOAD_WARP = 7
 
@@ -76,8 +75,7 @@ SWIGLU_TILE_N = 128
 # The communication task stream (``_bwd_dynamic_task_stream`` on ``_comm_stream``) moves the tiles of the forward
 # contract's CommTileShape (``BwdGeometry.comm_tile_shape``; compile time).  Every communication readiness count
 # (d_y_routed_ready, replayed_x_routed_ready, reverse_dispatch_done) is one arrival per tile.
-CLC_DEPTH = 1
-CLC_DRAIN_DEPTH = 8
+CLAIM_DEPTH = 1
 REUSABLE_ARENA_BYTES = 229_376
 GEMM_ARENA_BYTES = 221_184
 
@@ -156,7 +154,7 @@ class BwdGeometry:
                 raise ValueError(f"{name} must be a positive CUDA int32 value")
         for name in ("num_local_tokens", "minibatch_size", "macrobatch_size", "schedule_capacity"):
             if getattr(self, name) % ROW_ALIGNMENT:
-                raise ValueError(f"{name} must be 256-aligned for the kernel's tile ABI; got {getattr(self, name)}")
+                raise ValueError(f"{name} must be 256-aligned for the CUDA tile ABI; got {getattr(self, name)}")
         # The hidden extent may have a 128-wide tail, like the intermediate one below: its last tile is
         # counted (ceil) and its out-of-range half zero-filled / clipped by the TMA.  A routed hidden
         # that differs from the shared one (latent layers) stays 256-aligned.
@@ -965,9 +963,8 @@ __all__ = [
     "BF16_IDLE_WARP",
     "BwdConfig",
     "BwdGeometry",
-    "CLC_DEPTH",
-    "CLC_DRAIN_DEPTH",
-    "CLC_WARP",
+    "CLAIM_DEPTH",
+    "SCHEDULER_WARP",
     "CLUSTER_SIZE",
     "COMM_TILE_SHAPES",
     "CommTileShape",

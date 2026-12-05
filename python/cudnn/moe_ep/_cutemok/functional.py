@@ -77,6 +77,16 @@ class CuteMoKConfig:
     It changes only how the communication CTAs move bytes; the results are bit-identical.  Part of the
     executor cache key; MXFP8 routed weights (their stream has its own fixed tile) take 32 x 512 under
     ``"auto"`` and refuse any other value.
+
+    ``fwd_backend`` / ``bwd_backend`` (library only, not ported with the package): which implementation runs the
+    forward / backward megakernel, chosen independently -- ``"cutedsl"`` (default, the CuTe DSL kernel) or
+    ``"cutlass"`` (the CUDA C++ port in csrc/cutlass_backend, the ``cutecpp`` package; needs its extension built with
+    ``CUTLASS_BACKEND=1``).  The rest of the call chain is the CuTe DSL one either way.  The C++ kernels take the
+    host contract of the CuTe DSL kernels they port: no split or combined-FC1 routed weights, fused main_grads,
+    SiTU, routed-only layers, ``epilogue_combine``, a communication tile other than 32 x 512 (``"auto"`` takes
+    32 x 512 there), H or I with a
+    128-wide tail, replayed forward contexts or plan / execute; with MXFP8 routed weights only
+    ``gate_up_context="mxfp8"``.  Those raise.
     """
 
     fwd_num_comm_sms: int = 40
@@ -91,11 +101,17 @@ class CuteMoKConfig:
     epilogue_combine: bool = False
     bwd_recompute_num_comm_sms: int | None = None
     comm_tile_shape: tuple[int, int] | str = "auto"
+    fwd_backend: str = "cutedsl"
+    bwd_backend: str = "cutedsl"
 
     def __post_init__(self) -> None:
         # A config built from JSON passes a list: keep the frozen config hashable.
         if isinstance(self.comm_tile_shape, list):
             object.__setattr__(self, "comm_tile_shape", tuple(self.comm_tile_shape))
+        if self.fwd_backend not in ("cutedsl", "cutlass"):
+            raise ValueError(f"fwd_backend must be 'cutedsl' or 'cutlass', got {self.fwd_backend!r}")
+        if self.bwd_backend not in ("cutedsl", "cutlass"):
+            raise ValueError(f"bwd_backend must be 'cutedsl' or 'cutlass', got {self.bwd_backend!r}")
 
 
 #: The Mixture-of-Kittens name, kept as an alias for callers written against it.
@@ -134,6 +150,29 @@ def _require_default_comm_tile_shape(workspace, config: CuteMoKConfig) -> None:
         return
     if _comm_tile_shape(workspace, config) != comm_tile_shape(workspace.routed_hidden_size):
         raise ValueError("comm_tile_shape is an option of the BF16 megakernels; MXFP8 routed weights " 'take "auto" (the default) or (32, 512)')
+
+
+def _cutlass_tile_unsupported(workspace, config: CuteMoKConfig, mxfp8: bool) -> bool:
+    """The CUDA C++ backend's BF16 kernels move 32 x 512 tiles only: True for an explicit other shape.  ``"auto"``
+    (the default) takes 32 x 512 there; MXFP8 routed weights have their own check."""
+    from .cutedsl._host_common import comm_tile_shape
+
+    return not mxfp8 and config.comm_tile_shape != "auto" and _comm_tile_shape(workspace, config) != comm_tile_shape(workspace.routed_hidden_size)
+
+
+def _require_cutedsl_features(backend_option: str, **features: bool) -> None:
+    """``fwd_backend`` / ``bwd_backend = "cutlass"``: the C++ kernels (library-only ``cutecpp``) take the CuTe DSL
+    kernels' host contract without the features named True here, which raise before the call touches the
+    workspace."""
+    used = [name.replace("_", " ") for name, present in features.items() if present]
+    if used:
+        raise NotImplementedError(f"{backend_option}='cutlass' does not implement: {', '.join(used)}; " f"use {backend_option}='cutedsl'")
+
+
+def _has_128_wide_tail(workspace, routed_gate_weights) -> bool:
+    """Whether H, the routed H or I is not a multiple of 256 (the CuTe DSL kernels' 128-wide tail)."""
+    gate = routed_gate_weights[0] if isinstance(routed_gate_weights, tuple) else routed_gate_weights
+    return any(size % 256 for size in (workspace.hidden_size, workspace.routed_hidden_size, int(gate.shape[-2])))
 
 
 def _routed_hidden_differs(workspace) -> bool:
@@ -218,6 +257,8 @@ class CuteMoKForwardContext:
     shared_output_gate: torch.Tensor | None = None
     # SiTU-GLU's (beta1, beta2) as FP32 values when the forward used it; backward uses the same.
     situ_beta: tuple[float, float] | None = None
+    # Transposed MXFP8 shared input (x_fp8_t, x_sc_t) saved by mxfp8_path="full" forward for backward Wgrad.
+    x_shared_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def without_routed(self) -> "CuteMoKForwardContext":
         """This context without the routed activations (macrobatch-sized; the shared ones are kept).
@@ -279,6 +320,9 @@ class CuteMoKWorkspace:
     barrier_buffer_ptrs: list[int]  # (ep_size,) uintptr64
     barrier_buffer_multicast_ptr: int  # () uintptr64
     barrier_target: torch.Tensor  # (1,) int32
+    # The megakernels' claim counters (cutedsl._task_claim.TASK_CLAIM_WORDS int32, one per kernel kind): zero
+    # once here, and every launch leaves its counter 0 again.  None: allocated on first use.
+    task_claims: torch.Tensor | None = None
     _cutedsl_bwd_preparation: Any = None  # the BF16 backward buffer set last used
     _cutedsl_bwd_preparations: Any = None  # every prepared BF16 backward configuration's buffer set
     _cutedsl_peer_tables: Any = None  # CuTe DSL peer address tables of this workspace's symmetric buffers
@@ -505,6 +549,9 @@ def create_workspace(
             "(NVLink multicast)"
         )
     barrier_target = torch.zeros(1, dtype=torch.int32, device=device)
+    from .cutedsl._task_claim import TASK_CLAIM_WORDS
+
+    task_claims = torch.zeros(TASK_CLAIM_WORDS, dtype=torch.int32, device=device)
 
     dist.barrier(group=group, async_op=True, device_ids=[device_index]).block_current_stream()
 
@@ -544,6 +591,7 @@ def create_workspace(
         barrier_buffer_ptrs=barrier_buffer_ptrs,
         barrier_buffer_multicast_ptr=barrier_buffer_multicast_ptr,
         barrier_target=barrier_target,
+        task_claims=task_claims,
     )
     # The megakernels' peer address tables: built here, never by a forward or backward (a graph capture).
     from .cutedsl._host_common import build_workspace_peer_tables
@@ -1130,6 +1178,7 @@ def forward(
     *,
     shared_output_gate_weight: torch.Tensor | None = None,
     situ_beta: tuple[float, float] | None = None,
+    x_shared_quantized: tuple | None = None,
 ) -> tuple[
     torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     CuteMoKForwardContext,
@@ -1192,6 +1241,7 @@ def forward(
         routed_input,
         shared_output_gate_weight=shared_output_gate_weight,
         situ_beta=situ_beta,
+        x_shared_quantized=x_shared_quantized,
     )
 
 
@@ -1213,6 +1263,7 @@ def _forward(
     shared_output_gate_weight=None,
     situ_beta=None,
     buffers=None,
+    x_shared_quantized=None,
 ):
     """The forward of ``forward`` and of ``forward_execute``: the same checks, staging copy, barriers and kernels.
 
@@ -1257,7 +1308,23 @@ def _forward(
 
     storage_tables = _routed_storage_tables(routed_gate_weights, routed_up_weights, routed_down_weights)
     routed_gate_weights, routed_up_weights, up_row_offset = _combined_fc1(routed_gate_weights, routed_up_weights)
+    if x_shared_quantized is not None and not (isinstance(routed_gate_weights, tuple) and isinstance(shared_gate_weights, tuple)):
+        raise ValueError("x_shared_quantized is only accepted when both routed and shared weights are MXFP8")
     routed_down_weights = _routed_weight_payload(routed_down_weights)
+    if config.fwd_backend == "cutlass":
+        mxfp8 = isinstance(routed_gate_weights, tuple)
+        _require_cutedsl_features(
+            "fwd_backend",
+            split_routed_weights=storage_tables is not None,
+            combined_FC1=bool(up_row_offset),
+            SiTU=situ_beta is not None,
+            routed_only_layer=not has_shared,
+            plan_execute=buffers is not None,
+            epilogue_combine=config.epilogue_combine and not mxfp8,
+            comm_tile_shape_other_than_32x512=_cutlass_tile_unsupported(workspace, config, mxfp8),
+            BF16_gate_up_context=mxfp8 and config.gate_up_context != "mxfp8",
+            hidden_or_intermediate_size_with_a_128_wide_tail=_has_128_wide_tail(workspace, routed_gate_weights),
+        )
     ops = _device_ops(config)
     # Peers read x_buffer only at routed rows.  An aligned x stands in for its buffer as the shared
     # expert's operand, so only its routed rows are copied; otherwise, or on the MXFP8 /
@@ -1289,27 +1356,59 @@ def _forward(
 
         if storage_tables is not None and storage_tables.scales is None:
             raise ValueError("split MXFP8 routed weights need their scales' per-expert addresses too " "(CuteMoKSplitWeight.scale_storage_table)")
-        mxfp8_outputs = forward_mxfp8(
-            workspace,
-            schedule,
-            shared_gate_weights,
-            routed_gate_weights,
-            shared_up_weights,
-            routed_up_weights,
-            shared_down_weights,
-            routed_down_weights,
-            macrobatch_size=config.macrobatch_size,
-            minibatch_size=_fwd_minibatch_size(config),
-            num_comm_sms=config.fwd_num_comm_sms,
-            swiglu_limit=swiglu_limit,
-            gate_up_context=config.gate_up_context,
-            x_shared=x if split_hidden else None,
-            up_row_offset=up_row_offset,
-            # The three payloads, then their three scales.
-            routed_storage_tables=(None if storage_tables is None else (storage_tables.gate, storage_tables.up, storage_tables.down, *storage_tables.scales)),
-            situ_beta=situ_beta,
-            caller_buffers=None if buffers is None else (context_out, scratch, counters),
-        )
+        if config.fwd_backend == "cutlass":
+            # The C++ port (library-only cutecpp): the CuTe DSL host contract and state, the e4m3 / scale Gate / Up
+            # context only (checked above with the other options it does not take).
+            from cutecpp.cutlass_fwd import forward_mxfp8 as cutlass_forward_mxfp8
+
+            mxfp8_outputs = cutlass_forward_mxfp8(
+                workspace,
+                schedule,
+                shared_gate_weights,
+                routed_gate_weights,
+                shared_up_weights,
+                routed_up_weights,
+                shared_down_weights,
+                routed_down_weights,
+                macrobatch_size=config.macrobatch_size,
+                minibatch_size=_fwd_minibatch_size(config),
+                num_comm_sms=config.fwd_num_comm_sms,
+                swiglu_limit=swiglu_limit,
+                gate_up_context=config.gate_up_context,
+                x_shared=x if split_hidden else None,
+            )
+        else:
+            mxfp8_outputs = forward_mxfp8(
+                workspace,
+                schedule,
+                shared_gate_weights,
+                routed_gate_weights,
+                shared_up_weights,
+                routed_up_weights,
+                shared_down_weights,
+                routed_down_weights,
+                macrobatch_size=config.macrobatch_size,
+                minibatch_size=_fwd_minibatch_size(config),
+                num_comm_sms=config.fwd_num_comm_sms,
+                swiglu_limit=swiglu_limit,
+                gate_up_context=config.gate_up_context,
+                x_shared=x if split_hidden else None,
+                x_shared_quantized=x_shared_quantized,
+                up_row_offset=up_row_offset,
+                # The three payloads, then their three scales.
+                routed_storage_tables=(
+                    None if storage_tables is None else (storage_tables.gate, storage_tables.up, storage_tables.down, *storage_tables.scales)
+                ),
+                situ_beta=situ_beta,
+                caller_buffers=None if buffers is None else (context_out, scratch, counters),
+            )
+        shared_mxfp8 = has_shared and isinstance(shared_gate_weights, tuple)
+        x_shared_mxfp8 = None
+        if shared_mxfp8:
+            x_sh_fp8_t, x_sh_sc_t = mxfp8_outputs[-2], mxfp8_outputs[-1]
+            mxfp8_outputs = mxfp8_outputs[:-2]
+            if x_sh_fp8_t is not None:
+                x_shared_mxfp8 = (x_sh_fp8_t, x_sh_sc_t)
         if config.gate_up_context == "bf16":
             # The thirteen-output order with the Gate / Up scale slots empty: the context keeps the BF16 tensors.
             mxfp8_outputs = (*mxfp8_outputs[:4], None, *mxfp8_outputs[4:6], None, *mxfp8_outputs[6:])
@@ -1337,6 +1436,36 @@ def _forward(
             up_routed=up_fp8_routed if up_sc_routed is None else (up_fp8_routed, up_sc_routed),
             hidden_shared=hidden_shared,
             hidden_routed=(hidden_fp8_t_routed, hidden_sc_t_routed),
+            x_shared_mxfp8=x_shared_mxfp8,
+        )
+    elif config.fwd_backend == "cutlass":
+        # The C++ port (library-only cutecpp): the CuTe DSL host contract, the same nine outputs (the options it
+        # does not take are checked above).
+        from cutecpp.cutlass_fwd import forward_bf16 as cutlass_forward_bf16
+
+        x_routed, gate_shared, gate_routed, up_shared, up_routed, hidden_shared, hidden_routed, y_shared, y_routed = cutlass_forward_bf16(
+            workspace,
+            schedule,
+            shared_gate_weights,
+            routed_gate_weights,
+            shared_up_weights,
+            routed_up_weights,
+            shared_down_weights,
+            routed_down_weights,
+            macrobatch_size=config.macrobatch_size,
+            minibatch_size=_fwd_minibatch_size(config),
+            swiglu_limit=swiglu_limit,
+            num_comm_sms=config.fwd_num_comm_sms,
+            x_shared=x if split_hidden or routed_rows_only else None,
+        )
+        forward_context = CuteMoKForwardContext(
+            x_routed=x_routed,
+            gate_shared=gate_shared,
+            gate_routed=gate_routed,
+            up_shared=up_shared,
+            up_routed=up_routed,
+            hidden_shared=hidden_shared,
+            hidden_routed=hidden_routed,
         )
     else:
         from .cutedsl.persistent_bf16_fwd import (
@@ -1453,6 +1582,11 @@ def recompute_forward_context(
         raise TypeError("routed gate and up weights must use the same precision representation")
     gate_shared = up_shared = hidden_shared = None
     if shared_presence(shared_gate_weights, shared_up_weights):
+        if isinstance(shared_gate_weights, tuple) or isinstance(shared_up_weights, tuple):
+            raise NotImplementedError(
+                "backward(..., forward_context=None) full shared FC1 recompute does not support MXFP8 shared weights; "
+                "pass forward_context.without_routed() to recompute routed activations only"
+            )
         # The shared expert's operand: x itself, or a private copy of it.  The symmetric x buffer is not written:
         # no barrier separates this call from the peers' reads of that buffer in the previous launch.
         x_shared = x
@@ -1738,6 +1872,8 @@ def backward(
     shared_output_gate_weight: torch.Tensor | None = None,
     shared_output_gate_main_grad: torch.Tensor | None = None,
     zero_unrouted_router_grads: bool = True,
+    x_shared_quantized: tuple | None = None,
+    d_y_shared_quantized: tuple | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1841,6 +1977,8 @@ def backward(
         shared_output_gate_weight=shared_output_gate_weight,
         shared_output_gate_main_grad=shared_output_gate_main_grad,
         zero_unrouted_router_grads=zero_unrouted_router_grads,
+        x_shared_quantized=x_shared_quantized,
+        d_y_shared_quantized=d_y_shared_quantized,
     )
 
 
@@ -1869,6 +2007,8 @@ def _backward(
     zero_unrouted_router_grads=True,
     buffers=None,
     storage=None,
+    x_shared_quantized=None,
+    d_y_shared_quantized=None,
 ):
     """The backward of ``backward`` and of ``backward_execute``: the same checks, staging copy, barriers and
     kernels.
@@ -1993,6 +2133,23 @@ def _backward(
 
     # Capability errors come before the call touches the workspace (the symmetric buffer copies
     # and the barrier below), like the validation errors above.
+    if config.bwd_backend == "cutlass":
+        mxfp8 = isinstance(routed_gate_weights, tuple)
+        _require_cutedsl_features(
+            "bwd_backend",
+            split_routed_weights=storage_tables is not None,
+            combined_FC1=bool(up_row_offset),
+            fused_main_grads=fused_main_grads is not None,
+            SiTU=forward_context.situ_beta is not None,
+            routed_only_layer=not has_shared,
+            shared_output_gate=gate is not None,
+            forward_context_without_routed_activations=recompute,
+            plan_execute=buffers is not None,
+            comm_tile_shape_other_than_32x512=_cutlass_tile_unsupported(workspace, config, mxfp8),
+            native_columnwise_MXFP8_weights=mxfp8 and _normalize_mxfp8_backward_weights(routed_gate_weights, routed_up_weights, routed_down_weights)[3],
+            BF16_gate_up_context=mxfp8 and not recompute and not isinstance(forward_context.gate_routed, tuple),
+            hidden_or_intermediate_size_with_a_128_wide_tail=_has_128_wide_tail(workspace, routed_gate_weights),
+        )
     caller_buffers = gate_buffers = None
     if buffers is None and storage is not None and not isinstance(routed_gate_weights, tuple):
         caller_buffers = (None, None, storage)  # the plan's counters / metadata / router-weight storage, nothing else
@@ -2023,7 +2180,16 @@ def _backward(
             raise TypeError("the routed Gate and Up context must have the same representation")
 
     # routed sources pulled by the peers (routed-hidden rows)
+    if (x_shared_quantized is not None or d_y_shared_quantized is not None) and not (
+        isinstance(routed_gate_weights, tuple) and isinstance(shared_gate_weights, tuple)
+    ):
+        raise ValueError("x_shared_quantized and d_y_shared_quantized are only accepted when both routed and shared weights are MXFP8")
     d_y_shared = grad_output if split_hidden else None
+    if gate is not None and d_y_shared_quantized is not None:
+        raise ValueError(
+            "d_y_shared_quantized cannot be combined with shared_output_gate_weight "
+            "(the shared expert receives gated dS = G * grad_output, not raw grad_output)"
+        )
     fused_gate = gate is not None and _fused_gate_kernels(grad_output, shared_output, gate)
     if gate is not None:
         _gate_fused = _gate_fused_module() if fused_gate else None
@@ -2056,8 +2222,60 @@ def _backward(
         if d_y_shared is None:
             d_y_shared = grad_output
     else:
-        workspace.d_y_buffer.copy_(routed_grad_output if split_hidden else grad_output)
-        workspace.x_buffer.copy_(routed_input if split_hidden else x)  # the routed replay's source rows
+        # On full-MXFP8 / routed-only single-macrobatch calls without recompute, no peer or shared
+        # GEMM reads workspace.x_buffer (routed x came from forward_context.x_routed and shared x
+        # from forward_context.x_shared_mxfp8), so skip the dead full-matrix HBM copy.
+        skip_x_copy = (
+            config.bwd_backend != "cutlass"
+            and isinstance(routed_gate_weights, tuple)
+            and not recompute
+            and workspace.schedule_capacity <= config.macrobatch_size
+            and (
+                shared_gate_weights is None
+                or (
+                    isinstance(shared_gate_weights, tuple)
+                    and (
+                        (
+                            isinstance(x_shared_quantized, tuple)
+                            and len(x_shared_quantized) == 4
+                            and x_shared_quantized[2] is not None
+                            and x_shared_quantized[3] is not None
+                        )
+                        or forward_context.x_shared_mxfp8 is not None
+                    )
+                )
+            )
+        )
+        # On full-MXFP8 calls without a shared output gate, split hidden, or caller-owned execute buffers,
+        # fuse grad_output's BF16 staging copy into workspace.d_y_buffer with shared d_y's dual MXFP8
+        # quantization in one HBM read pass before barrier_all (hiding rank skew and saving a full read + launch).
+        fuse_dy_copy_quant = (
+            config.bwd_backend != "cutlass"
+            and buffers is None
+            and isinstance(routed_gate_weights, tuple)
+            and isinstance(shared_gate_weights, tuple)
+            and d_y_shared_quantized is None
+            and not split_hidden
+            and gate is None
+            and grad_output.is_contiguous()
+            and grad_output.dtype is torch.bfloat16
+            and grad_output.data_ptr() % 16 == 0
+            and workspace.d_y_buffer.data_ptr() % 16 == 0
+            and not (
+                grad_output.data_ptr() < workspace.d_y_buffer.data_ptr() + workspace.d_y_buffer.nbytes
+                and workspace.d_y_buffer.data_ptr() < grad_output.data_ptr() + grad_output.nbytes
+            )
+            and grad_output.shape[0] % 128 == 0
+            and grad_output.shape[1] % 128 == 0
+        )
+        if fuse_dy_copy_quant:
+            from .cutedsl.mxfp8_quantize import mxfp8_quantize as _mxfp8_quantize
+
+            d_y_shared_quantized = _mxfp8_quantize(grad_output, True, True, out_bf16=workspace.d_y_buffer)
+        else:
+            workspace.d_y_buffer.copy_(routed_grad_output if split_hidden else grad_output)
+        if not skip_x_copy:
+            workspace.x_buffer.copy_(routed_input if split_hidden else x)  # the routed replay's source rows
         workspace.router_weight_buffer.copy_(router_weights)
     ops = _device_ops(config)
     ops.barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs, workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
@@ -2091,11 +2309,86 @@ def _backward(
                 hidden_sc_t_routed=hidden_sc_t_routed,
             )
             replay_arguments = {}
+        if forward_context.x_shared_mxfp8 is not None:
+            mxfp8_context["x_shared_mxfp8"] = forward_context.x_shared_mxfp8
 
-        outputs = cutedsl_backward_mxfp8(
+        if config.bwd_backend == "cutlass":
+            # The C++ port (library-only cutecpp): the CuTe DSL host contract and state, the e4m3 / scale Gate / Up
+            # context only (checked above with the other options it does not take).
+            from cutecpp.cutlass_bwd import backward_mxfp8 as cutlass_backward_mxfp8
+
+            outputs = cutlass_backward_mxfp8(
+                workspace,
+                schedule,
+                mxfp8_context,
+                shared_gate_weights,
+                routed_gate_weights,
+                shared_up_weights,
+                routed_up_weights,
+                shared_down_weights,
+                routed_down_weights,
+                macrobatch_size=config.macrobatch_size,
+                minibatch_size=_bwd_minibatch_size(config),
+                num_comm_sms=_bwd_num_comm_sms(config, recompute),
+                swiglu_limit=swiglu_limit,
+                x_shared=x if split_hidden else None,
+                d_y_shared=d_y_shared,
+            )
+        else:
+            outputs = cutedsl_backward_mxfp8(
+                workspace,
+                schedule,
+                mxfp8_context,
+                shared_gate_weights,
+                routed_gate_weights,
+                shared_up_weights,
+                routed_up_weights,
+                shared_down_weights,
+                routed_down_weights,
+                macrobatch_size=config.macrobatch_size,
+                minibatch_size=_bwd_minibatch_size(config),
+                num_comm_sms=_bwd_num_comm_sms(config, recompute),
+                swiglu_limit=swiglu_limit,
+                x_shared=x if split_hidden else None,
+                native_columnwise=native_columnwise,
+                up_row_offset=up_row_offset,
+                # The five weights the dgrad reads, then their five scales: Gate, Up, Gate
+                # transposed, Up transposed, Down transposed.
+                routed_storage_tables=(
+                    None
+                    if storage_tables is None
+                    else (
+                        storage_tables.gate,
+                        storage_tables.up,
+                        *storage_tables.transposed[:2],
+                        storage_tables.transposed[2],
+                        *storage_tables.scales[:2],
+                        *storage_tables.transposed_scales[:2],
+                        storage_tables.transposed_scales[2],
+                    )
+                ),
+                main_grads=fused_main_grads,
+                main_grad_storage_tables=main_grad_storage_tables,
+                main_grad_up_row_offset=main_grad_up_row_offset,
+                d_y_shared=d_y_shared,
+                situ_beta=forward_context.situ_beta,
+                caller_buffers=caller_buffers,
+                x_shared_quantized=x_shared_quantized,
+                d_y_shared_quantized=d_y_shared_quantized,
+                **replay_arguments,
+            )
+        # Only d_x_shared (the epilogue's input) and the weight gradients are read after the megakernel.
+        d_x_shared = outputs[0]
+        d_w_shared_gate, d_w_routed_gate, d_w_shared_up, d_w_routed_up, d_w_shared_down, d_w_routed_down = outputs[12:]
+    elif config.bwd_backend == "cutlass":
+        # The C++ port (library-only cutecpp): the CuTe DSL host contract, the same 13 raw outputs (the options it
+        # does not take are checked above).
+        from cutecpp.cutlass_bwd import backward_bf16 as cutlass_backward_bf16
+
+        raw = cutlass_backward_bf16(
             workspace,
             schedule,
-            mxfp8_context,
+            forward_context,
             shared_gate_weights,
             routed_gate_weights,
             shared_up_weights,
@@ -2106,35 +2399,13 @@ def _backward(
             minibatch_size=_bwd_minibatch_size(config),
             num_comm_sms=_bwd_num_comm_sms(config, recompute),
             swiglu_limit=swiglu_limit,
-            x_shared=x if split_hidden else None,
-            native_columnwise=native_columnwise,
-            up_row_offset=up_row_offset,
-            # The five weights the dgrad reads, then their five scales: Gate, Up, Gate
-            # transposed, Up transposed, Down transposed.
-            routed_storage_tables=(
-                None
-                if storage_tables is None
-                else (
-                    storage_tables.gate,
-                    storage_tables.up,
-                    *storage_tables.transposed[:2],
-                    storage_tables.transposed[2],
-                    *storage_tables.scales[:2],
-                    *storage_tables.transposed_scales[:2],
-                    storage_tables.transposed_scales[2],
-                )
-            ),
-            main_grads=fused_main_grads,
-            main_grad_storage_tables=main_grad_storage_tables,
-            main_grad_up_row_offset=main_grad_up_row_offset,
+            x_shared=x if split_hidden or routed_rows_only else None,
             d_y_shared=d_y_shared,
-            situ_beta=forward_context.situ_beta,
-            caller_buffers=caller_buffers,
-            **replay_arguments,
         )
-        # Only d_x_shared (the epilogue's input) and the weight gradients are read after the megakernel.
-        d_x_shared = outputs[0]
-        d_w_shared_gate, d_w_routed_gate, d_w_shared_up, d_w_routed_up, d_w_shared_down, d_w_routed_down = outputs[12:]
+        d_x_shared = raw[0]
+        d_w_shared_gate, d_w_routed_gate = raw[7], raw[8]
+        d_w_shared_up, d_w_routed_up = raw[9], raw[10]
+        d_w_shared_down, d_w_routed_down = raw[11], raw[12]
     else:
         from .cutedsl.persistent_bf16_bwd import (
             backward_bf16 as cutedsl_backward_bf16,
@@ -2252,6 +2523,7 @@ class CuteMoKPlan:
     shared_output_gate: bool  # calls pass shared_output_gate_weight (make_plan's shared_output_gate)
     _views: dict  # num_local_tokens -> that token count's view of the workspace
     _shapes: dict  # (step, ...) -> _schedule_shapes / _forward_shapes, computed once
+    shared_precision: str = "bf16"  # "bf16" or "mxfp8": shared expert precision (requires routed_precision="mxfp8")
 
     def workspace_for(self, num_local_tokens: int) -> CuteMoKWorkspace:
         """The workspace of calls with ``num_local_tokens`` tokens per rank (at most the plan's maximum; the
@@ -2507,6 +2779,7 @@ def make_plan(
     backward: bool = True,
     main_grad_dtype: torch.dtype | None = None,
     routed_precision: str = "bf16",
+    shared_precision: str = "bf16",
     native_columnwise: bool = False,
 ) -> CuteMoKPlan:
     """The plan step, once per layer configuration, called by every rank of the group: compiles every kernel
@@ -2561,6 +2834,9 @@ def make_plan(
     from .cutedsl.persistent_bf16_fwd import compile_forward_bf16
     from .cutedsl.scheduler import compile_scheduler
 
+    _validate_config_type(config)
+    if "cutlass" in (config.fwd_backend, config.bwd_backend):
+        raise NotImplementedError("plan / execute runs the CuTe DSL megakernels: fwd_backend and bwd_backend " "must be 'cutedsl'")
     # The plan's own workspace: not in get_workspace's cache, so dropping the plan frees it.
     workspace = create_workspace(
         config, group, device=device, num_local_tokens=max_tokens_per_rank, hidden_size=hidden_size, topk=topk, routed_hidden_size=routed_hidden_size
@@ -2575,7 +2851,14 @@ def make_plan(
         raise ValueError("split routed weights require fused main-grad accumulation (main_grad_dtype)")
     if routed_precision not in ("bf16", "mxfp8"):
         raise ValueError("routed_precision must be 'bf16' or 'mxfp8'")
+    if shared_precision not in ("bf16", "mxfp8"):
+        raise ValueError("shared_precision must be 'bf16' or 'mxfp8'")
     mxfp8 = routed_precision == "mxfp8"
+    shared_mxfp8 = shared_precision == "mxfp8"
+    if shared_mxfp8 and not mxfp8:
+        raise ValueError("shared_precision='mxfp8' requires routed_precision='mxfp8'")
+    if shared_mxfp8 and not has_shared:
+        raise ValueError("shared_precision='mxfp8' requires has_shared=True")
     if mxfp8 and config.epilogue_combine:
         raise NotImplementedError("epilogue_combine is implemented for the BF16 forward only")
     if mxfp8:
@@ -2604,7 +2887,14 @@ def make_plan(
             has_shared=has_shared,
             split_weights=split_routed_weights,
             gate_up_context=config.gate_up_context,
+            mxfp8_path="full" if shared_mxfp8 else "routed",
         )
+        if shared_mxfp8:
+            from .cutedsl.mxfp8_quantize import compile_mxfp8_quantize
+
+            compile_mxfp8_quantize(device, True, True)
+            compile_mxfp8_quantize(device, True, True, copy_bf16=True)
+            compile_mxfp8_quantize(device, False, True)
     else:
         compile_forward_bf16(
             workspace,
@@ -2642,6 +2932,7 @@ def make_plan(
             main_grad_dtype=main_grad_dtype,
             native_columnwise=native_columnwise,
             gate_up_context=config.gate_up_context,
+            shared_mxfp8=shared_mxfp8,
         )
         _, counter_words = backward_mxfp8_plan_sizes(
             num_local_tokens=max_tokens_per_rank,
@@ -2700,6 +2991,7 @@ def make_plan(
         shared_output_gate=shared_output_gate,
         _views={},
         _shapes={},
+        shared_precision=shared_precision,
     )
 
 
@@ -2720,7 +3012,7 @@ def _require_plan_gate(plan, shared_output_gate_weight) -> None:
     if shared_output_gate_weight is None and plan.shared_output_gate:
         raise ValueError("the plan was prepared with shared_output_gate=True: pass shared_output_gate_weight")
     if shared_output_gate_weight is not None and not plan.shared_output_gate:
-        raise ValueError("shared_output_gate_weight on a plan prepared without the shared output gate (make_plan's shared_output_gate)")
+        raise ValueError("shared_output_gate_weight on a plan prepared without the shared output gate " "(make_plan's shared_output_gate)")
 
 
 def _require_backward_gate(plan, forward_context, shared_output_gate_weight) -> None:
@@ -2815,11 +3107,16 @@ def forward_execute(
     from .cutedsl._host_common import compiled_only
 
     workspace = _plan_workspace(plan, x, "x", routed_gate_weights)
+    if plan.shared_precision == "mxfp8" or isinstance(shared_gate_weights, tuple):
+        raise NotImplementedError(
+            "forward_execute with caller-owned buffers does not yet support shared_precision='mxfp8'; "
+            "use forward() or cutemok_forward() with cutemok_prepare(shared_precision='mxfp8')"
+        )
     if not isinstance(out, torch.Tensor) or context_out is None:
         raise ValueError("forward_execute needs the caller's context_out and out buffers")
     _require_plan_gate(plan, shared_output_gate_weight)
     if len(scratch) != (5 if plan.routed_precision == "mxfp8" else 1):
-        raise ValueError("forward_execute takes the scratch buffers of plan._forward_scratch_shapes (the counters last)")
+        raise ValueError("forward_execute takes the scratch buffers of plan._forward_scratch_shapes " "(the counters last)")
     *scratch, counters = scratch
     gate_out = None
     if plan.shared_output_gate:
@@ -2918,10 +3215,15 @@ def backward_execute(
     from .cutedsl._host_common import compiled_only
 
     workspace = _plan_workspace(plan, x, "x", routed_gate_weights)
+    if plan.shared_precision == "mxfp8" or isinstance(shared_gate_weights, tuple):
+        raise NotImplementedError(
+            "backward_execute with caller-owned buffers does not yet support shared_precision='mxfp8'; "
+            "use backward() or cutemok_backward() with cutemok_prepare(shared_precision='mxfp8')"
+        )
     if plan.backward_storage is None:
         raise ValueError("the plan was made without the backward (make_plan(backward=False))")
     if not isinstance(scratch, tuple) or len(scratch) != 3:
-        raise ValueError("backward_execute takes scratch = (gradients, route_mask, gate) of plan._backward_scratch_shapes")
+        raise ValueError("backward_execute takes scratch = (gradients, route_mask, gate) of " "plan._backward_scratch_shapes")
     gradient_scratch, route_mask, gate_scratch = scratch
     tokens = workspace.num_local_tokens
     if (
@@ -2933,18 +3235,18 @@ def backward_execute(
         or route_mask.shape[1] != workspace.topk
         or not route_mask.is_contiguous()
     ):
-        raise ValueError(f"the scratch route mask must be a contiguous bool [>= {tokens}, {workspace.topk}] tensor on the plan's device")
+        raise ValueError(f"the scratch route mask must be a contiguous bool [>= {tokens}, {workspace.topk}] tensor " "on the plan's device")
     if (main_grads is None) == (d_weights_out is None):
         raise ValueError("backward_execute takes main_grads or d_weights_out, not both")
     _require_backward_gate(plan, forward_context, shared_output_gate_weight)
     gate_buffers = None
     if shared_output_gate_weight is not None:
         if (shared_output_gate_main_grad is None) == (d_w_output_gate_out is None):
-            raise ValueError("a gated backward_execute takes shared_output_gate_main_grad or d_w_output_gate_out, not both")
+            raise ValueError("a gated backward_execute takes shared_output_gate_main_grad or d_w_output_gate_out, " "not both")
         if d_w_output_gate_out is not None:
             _check_buffer("d_w_output_gate_out", d_w_output_gate_out, torch.float32, (1, workspace.hidden_size), workspace.device)
         if gate_scratch is None:
-            raise ValueError("a gated backward_execute takes the shared output gate's scratch (G * dY, dZ, FP32 [1, H])")
+            raise ValueError("a gated backward_execute takes the shared output gate's scratch " "(G * dY, dZ, FP32 [1, H])")
         d_shared, d_z, contribution = gate_scratch
         for name, buffer, dtype, columns in (("G * dY", d_shared, torch.bfloat16, workspace.hidden_size), ("dZ", d_z, torch.bfloat16, 1)):
             if (
@@ -2956,7 +3258,7 @@ def backward_execute(
                 or buffer.shape[1] != columns
                 or not buffer.is_contiguous()
             ):
-                raise ValueError(f"the scratch {name} must be a contiguous {dtype} [>= {tokens}, {columns}] tensor on the plan's device")
+                raise ValueError(f"the scratch {name} must be a contiguous {dtype} [>= {tokens}, {columns}] tensor " "on the plan's device")
         _check_buffer("the scratch gate weight gradient", contribution, torch.float32, (1, workspace.hidden_size), workspace.device)
         gate_buffers = (d_shared[:tokens], d_z[:tokens], contribution, d_w_output_gate_out)
     elif d_w_output_gate_out is not None:

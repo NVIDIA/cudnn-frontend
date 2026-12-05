@@ -70,28 +70,31 @@ TOPK: Final = 10
 MACROBATCH_ROWS: Final = 32768
 MINIBATCH_ROWS: Final = 4096
 NUM_COMM_SMS: Final = 42
-CLC_DEPTH: Final = 1
+CLAIM_DEPTH: Final = 1
 ROW_ALIGNMENT: Final = 256
 HIDDEN_ROW_BLOCK: Final = 256
 Y_DONE_ROW_BLOCK: Final = 128
 
 
 _CODEGEN_EPOCH: Final = (
-    "mxfp8-fwd-ab6-acc1-sf6-tmem-slots-dsl48" "-v5-comm-stream-32x256-warps7-buffers2-groups4-warpquant-swiglu-split-quant-fusedfc1-bf16gateup-commoneloop"
+    "mxfp8-fwd-ab6-acc1-sf6-tmem-slots-dsl48"
+    "-v5-comm-stream-32x256-warps7-buffers2-groups4-warpquant-swiglu-split-quant-fusedfc1-bf16gateup-commoneloop"
+    "-no-hidden-t-deadprune-episkip3-earlyacc-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s"
 )
 _ABI_EPOCH: Final = "persistent-mxfp8-eleven-output-five-counter-stream-head-bf16-gate-up-v5"
 # gate_up_context="mxfp8": the e4m3 / scale Gate / Up context (the thirteen-output kernel).
 _CODEGEN_EPOCH_E4M3_CONTEXT: Final = (
-    "mxfp8-fwd-ab6-acc1-sf6-tmem-slots-dsl48" "-v5-comm-stream-32x256-warps7-buffers2-groups4-warpquant-swiglu-split-quant-fusedfc1-commoneloop"
+    "mxfp8-fwd-ab6-acc1-sf6-tmem-slots-dsl48"
+    "-v5-comm-stream-32x256-warps7-buffers2-groups4-warpquant-swiglu-split-quant-fusedfc1-commoneloop-deadprune-episkip3-earlyacc-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s"
 )
 _ABI_EPOCH_E4M3_CONTEXT: Final = "persistent-mxfp8-thirteen-output-five-counter-stream-head-v4"
 # The routed Gate / Up context precision (CuteMoKConfig.gate_up_context): "mxfp8" (default) keeps
 # e4m3 / scale pairs; "bf16" keeps the epilogue's BF16 values.
 GATE_UP_CONTEXTS: Final = ("mxfp8", "bf16")
 # Which parts of the forward run in MXFP8.  "routed": the routed experts (the shared expert and
-# the communication payload stay BF16).  A full MXFP8 path would be another mode of the same
-# entry; it is not implemented.
-MXFP8_PATHS: Final = ("routed",)
+# the communication payload stay BF16).  "full": both routed and shared experts run MXFP8 (FC2
+# outputs stay BF16; communication stays BF16).
+MXFP8_PATHS: Final = ("routed", "full")
 
 _EXECUTOR_CACHE: dict[tuple[object, ...], object] = {}
 _EXECUTOR_CACHE_DEVICES: set[int] = set()
@@ -152,7 +155,7 @@ class PersistentMxfp8BasePlan:
     macrobatch_size: int = MACROBATCH_ROWS
     minibatch_size: int = MINIBATCH_ROWS
     num_comm_sms: int = NUM_COMM_SMS
-    clc_depth: int = CLC_DEPTH
+    claim_depth: int = CLAIM_DEPTH
     # 256 by default; the MXFP8 forward, which validates through this plan, passes 128 for both: a
     # 128-wide intermediate and hidden tail.
     intermediate_alignment: int = 256
@@ -161,7 +164,7 @@ class PersistentMxfp8BasePlan:
     def validate(self) -> None:
         if type(self.ep_size) is not int or not 0 < self.ep_size < 2**31:
             raise ValueError(f"ep_size must be a positive Int32; got {self.ep_size!r}")
-        if self.arch != TARGET_ARCH or self.clc_depth != CLC_DEPTH:
+        if self.arch != TARGET_ARCH or self.claim_depth != CLAIM_DEPTH:
             raise NotImplementedError(f"the MXFP8 forward requires {TARGET_ARCH} CLC1")
         validate_geometry(
             hidden_size=self.hidden_size,
@@ -525,6 +528,224 @@ class PersistentMxfp8StateE4m3Context:
         )
 
 
+@dataclass(frozen=True)
+class PersistentMxfp8FullState:
+    """``mxfp8_path="full", gate_up_context="bf16"``: MXFP8 shared + routed forward state."""
+
+    x_routed: object
+    x_routed_sc: object
+    x_routed_t: object
+    x_routed_sc_t: object
+    gate_shared: object
+    gate_routed_bf16: object
+    up_shared: object
+    up_routed_bf16: object
+    hidden_shared: object  # e4m3 (T, I) scratch
+    hidden_shared_sc: object  # uint8 (T//128, I//128, 32, 16) scratch
+    hidden_shared_t: object  # e4m3 placeholder (unused in bf16 ctx)
+    hidden_shared_sc_t: object  # uint8 placeholder (unused in bf16 ctx)
+    hidden_routed: object
+    hidden_routed_sc: object
+    hidden_routed_t: object
+    hidden_routed_sc_t: object
+    y_shared: object  # bf16 (T, H)
+    y_routed: object  # bf16 (M, Hr)
+    gate_up_tile_ready: object
+    hidden_row_block_ready: object
+    x_routed_ready: object
+    y_routed_ready: object
+    y_routed_done: object
+
+    @property
+    def abi_outputs(self) -> tuple[object, ...]:
+        return (
+            self.x_routed_t,
+            self.x_routed_sc_t,
+            self.gate_shared,
+            self.gate_routed_bf16,
+            self.up_shared,
+            self.up_routed_bf16,
+            None,
+            self.hidden_routed_t,
+            self.hidden_routed_sc_t,
+            self.y_shared,
+            self.y_routed,
+        )
+
+    @property
+    def counters(self) -> tuple[object, ...]:
+        return (
+            self.gate_up_tile_ready,
+            self.hidden_row_block_ready,
+            self.x_routed_ready,
+            self.y_routed_ready,
+            self.y_routed_done,
+        )
+
+
+@dataclass(frozen=True)
+class PersistentMxfp8FullStateE4m3Context:
+    """``mxfp8_path="full", gate_up_context="mxfp8"``: MXFP8 shared + routed forward state (e4m3 Gate/Up ctx)."""
+
+    x_routed: object
+    x_routed_sc: object
+    x_routed_t: object
+    x_routed_sc_t: object
+    gate_shared: object  # e4m3 (T, I)
+    gate_shared_sc: object  # uint8 (T//128, I//128, 32, 16)
+    gate_routed_fp8: object
+    gate_routed_sc: object
+    up_shared: object  # e4m3 (T, I)
+    up_shared_sc: object  # uint8 (T//128, I//128, 32, 16)
+    up_routed_fp8: object
+    up_routed_sc: object
+    hidden_shared: object  # e4m3 (T, I) scratch
+    hidden_shared_sc: object  # uint8 (T//128, I//128, 32, 16) scratch
+    hidden_shared_t: object  # e4m3 (I, T) context for BWD Wgrad down
+    hidden_shared_sc_t: object  # uint8 (I//128, T//128, 32, 16) context for BWD Wgrad down
+    hidden_routed: object
+    hidden_routed_sc: object
+    hidden_routed_t: object
+    hidden_routed_sc_t: object
+    y_shared: object  # bf16 (T, H)
+    y_routed: object  # bf16 (M, Hr)
+    gate_up_tile_ready: object
+    hidden_row_block_ready: object
+    x_routed_ready: object
+    y_routed_ready: object
+    y_routed_done: object
+
+    @property
+    def abi_outputs(self) -> tuple[object, ...]:
+        return (
+            self.x_routed_t,
+            self.x_routed_sc_t,
+            (self.gate_shared, self.gate_shared_sc),
+            self.gate_routed_fp8,
+            self.gate_routed_sc,
+            (self.up_shared, self.up_shared_sc),
+            self.up_routed_fp8,
+            self.up_routed_sc,
+            (self.hidden_shared_t, self.hidden_shared_sc_t),
+            self.hidden_routed_t,
+            self.hidden_routed_sc_t,
+            self.y_shared,
+            self.y_routed,
+        )
+
+    @property
+    def counters(self) -> tuple[object, ...]:
+        return (
+            self.gate_up_tile_ready,
+            self.hidden_row_block_ready,
+            self.x_routed_ready,
+            self.y_routed_ready,
+            self.y_routed_done,
+        )
+
+
+def _prepare_full_state(num_local_tokens: int, schedule_capacity: int, device, plan: PersistentMxfp8Plan, gate_up_context: str):
+    """Allocate packed buffers (one allocation per lifetime & dtype, 256B-aligned slices) and zeroed counters
+    for ``mxfp8_path="full"``."""
+    import torch
+
+    t, h, i, m = num_local_tokens, plan.hidden_size, plan.intermediate_size, plan.macrobatch_size
+    hr = getattr(plan, "routed_hidden", h)
+    lengths = persistent_mxfp8_counter_lengths(num_local_tokens, schedule_capacity, plan=plan)
+    _, counters = packed_int32_views(
+        (lengths.gate_up_tile_ready, lengths.hidden_row_block_ready, lengths.x_routed_ready + STREAM_HEAD_WORDS, lengths.y_routed_ready, lengths.y_routed_done),
+        device,
+    )
+    counter_kw = dict(
+        gate_up_tile_ready=counters[0],
+        hidden_row_block_ready=counters[1],
+        x_routed_ready=counters[2],
+        y_routed_ready=counters[3],
+        y_routed_done=counters[4],
+    )
+
+    def _pack(shapes, dtype):
+        items = []
+        total = 0
+        for shape in shapes:
+            numel = 1
+            for s in shape:
+                numel *= s
+            items.append((shape, total, numel))
+            total += ((numel + 255) // 256) * 256
+        buf = torch.empty((total,), dtype=dtype, device=device)
+        return [buf[off : off + numel].view(shape) for shape, off, numel in items]
+
+    # Separate call-scratch vs context storages so keeping forward_context alive never pins call scratch.
+    x_rt, hid_sh, hid_rt = _pack([(m, hr), (t, i), (m, i)], torch.float8_e4m3fn)
+    x_rt_sc, hid_sh_sc, hid_rt_sc = _pack([(m // 128, hr // 128, 32, 16), (t // 128, i // 128, 32, 16), (m // 128, i // 128, 32, 16)], torch.uint8)
+    y_sh = torch.empty((t, h), dtype=torch.bfloat16, device=device)
+    y_rt = torch.empty((m, hr), dtype=torch.bfloat16, device=device)
+    if gate_up_context == "bf16":
+        x_rt_t, hid_rt_t, hid_sh_t = _pack([(hr, m), (i, m), (i, t)], torch.float8_e4m3fn)
+        x_rt_sc_t, hid_rt_sc_t, hid_sh_sc_t = _pack([(hr // 128, m // 128, 32, 16), (i // 128, m // 128, 32, 16), (i // 128, t // 128, 32, 16)], torch.uint8)
+        g_sh, g_rt, u_sh, u_rt = _pack([(t, i), (m, i), (t, i), (m, i)], torch.bfloat16)
+        return PersistentMxfp8FullState(
+            x_routed=x_rt,
+            x_routed_sc=x_rt_sc,
+            x_routed_t=x_rt_t,
+            x_routed_sc_t=x_rt_sc_t,
+            gate_shared=g_sh,
+            gate_routed_bf16=g_rt,
+            up_shared=u_sh,
+            up_routed_bf16=u_rt,
+            hidden_shared=hid_sh,
+            hidden_shared_sc=hid_sh_sc,
+            hidden_shared_t=hid_sh_t,
+            hidden_shared_sc_t=hid_sh_sc_t,
+            hidden_routed=hid_rt,
+            hidden_routed_sc=hid_rt_sc,
+            hidden_routed_t=hid_rt_t,
+            hidden_routed_sc_t=hid_rt_sc_t,
+            y_shared=y_sh,
+            y_routed=y_rt,
+            **counter_kw,
+        )
+    x_rt_t, g_sh, g_rt, u_sh, u_rt, hid_sh_t, hid_rt_t = _pack([(hr, m), (t, i), (m, i), (t, i), (m, i), (i, t), (i, m)], torch.float8_e4m3fn)
+    x_rt_sc_t, g_sh_sc, g_rt_sc, u_sh_sc, u_rt_sc, hid_sh_sc_t, hid_rt_sc_t = _pack(
+        [
+            (hr // 128, m // 128, 32, 16),
+            (t // 128, i // 128, 32, 16),
+            (m // 128, i // 128, 32, 16),
+            (t // 128, i // 128, 32, 16),
+            (m // 128, i // 128, 32, 16),
+            (i // 128, t // 128, 32, 16),
+            (i // 128, m // 128, 32, 16),
+        ],
+        torch.uint8,
+    )
+    return PersistentMxfp8FullStateE4m3Context(
+        x_routed=x_rt,
+        x_routed_sc=x_rt_sc,
+        x_routed_t=x_rt_t,
+        x_routed_sc_t=x_rt_sc_t,
+        gate_shared=g_sh,
+        gate_shared_sc=g_sh_sc,
+        gate_routed_fp8=g_rt,
+        gate_routed_sc=g_rt_sc,
+        up_shared=u_sh,
+        up_shared_sc=u_sh_sc,
+        up_routed_fp8=u_rt,
+        up_routed_sc=u_rt_sc,
+        hidden_shared=hid_sh,
+        hidden_shared_sc=hid_sh_sc,
+        hidden_shared_t=hid_sh_t,
+        hidden_shared_sc_t=hid_sh_sc_t,
+        hidden_routed=hid_rt,
+        hidden_routed_sc=hid_rt_sc,
+        hidden_routed_t=hid_rt_t,
+        hidden_routed_sc_t=hid_rt_sc_t,
+        y_shared=y_sh,
+        y_routed=y_rt,
+        **counter_kw,
+    )
+
+
 def _lifetime(name: str, context_buffers=_CONTEXT_BUFFERS) -> str:
     """How long a state buffer lives: the forward context's until the backward; ``y_shared`` until
     the backward when the shared output gate keeps it (otherwise one call); the rest one call."""
@@ -873,7 +1094,7 @@ def validate_persistent_mxfp8_call(
         "workspace.combine_buffer", workspace.combine_buffer, shape=(workspace.num_local_tokens * plan.topk, routed_hidden), dtype=torch.bfloat16, device=device
     )
     if x_shared is None:
-        if routed_hidden != plan.hidden_size:
+        if routed_hidden != plan.hidden_size and has_shared:
             raise ValueError("x_shared is required when the routed hidden differs from the shared hidden")
     else:
         _validate_tensor("x_shared", x_shared, shape=(workspace.num_local_tokens, plan.hidden_size), dtype=torch.bfloat16, device=device)
@@ -941,10 +1162,17 @@ def validate_persistent_mxfp8_call(
         _validate_tensor(f"state.{name}", tensor, shape=(length,), dtype=torch.int32, device=device)
 
 
-def _normalize_mxfp8_path(mxfp8_path: str) -> str:
-    """The ``mxfp8_path`` keyword of ``forward_mxfp8``: one of ``MXFP8_PATHS``."""
+def _normalize_mxfp8_path(mxfp8_path: str | None, shared_mxfp8: bool = False) -> str:
+    """The ``mxfp8_path`` keyword of ``forward_mxfp8``: one of ``MXFP8_PATHS`` (inferred from shared
+    weights when ``None``)."""
+    if mxfp8_path is None:
+        return "full" if shared_mxfp8 else "routed"
     if mxfp8_path not in MXFP8_PATHS:
-        raise NotImplementedError(f"mxfp8_path must be one of {MXFP8_PATHS}; got {mxfp8_path!r} (the full MXFP8 path is not implemented)")
+        raise NotImplementedError(f"mxfp8_path must be one of {MXFP8_PATHS}; got {mxfp8_path!r}")
+    if shared_mxfp8 and mxfp8_path != "full":
+        raise ValueError("MXFP8 shared weights require mxfp8_path='full'")
+    if not shared_mxfp8 and mxfp8_path == "full":
+        raise ValueError("mxfp8_path='full' requires MXFP8 (e4m3, scale) shared weights")
     return mxfp8_path
 
 
@@ -1018,7 +1246,13 @@ def _mega_call_arguments(
     swiglu_limit_value: float,
     is_clamped: bool,
     stream,
+    shared_fc1_only: bool = False,
 ) -> tuple[tuple[object, ...], dict[str, object]]:
+    from ._task_claim import resident_clusters, task_claim_counter
+
+    max_clusters = resident_clusters(workspace.device, 2, stream=stream)
+    if not shared_fc1_only and max_clusters <= plan.num_comm_sms // 2:
+        raise ValueError(f"num_comm_sms={plan.num_comm_sms} leaves no compute cluster: the device holds " f"{max_clusters} clusters of 2 CTAs at once")
     return (
         (
             workspace.x_buffer_ptrs,
@@ -1041,6 +1275,10 @@ def _mega_call_arguments(
             "num_comm_sms": plan.num_comm_sms,
             "swiglu_limit": swiglu_limit_value,
             "stream": stream,
+            # The claim counter of this launch kind (the shared-FC1-only launch has its own) and the device's
+            # resident clusters (_task_claim); make_mega_args_mxfp8 places them in the ABI.
+            "task_claim": task_claim_counter(workspace, workspace.device, "mxfp8_fwd_shared_fc1" if shared_fc1_only else "mxfp8_fwd"),
+            "max_clusters": max_clusters,
         },
     )
 
@@ -1060,7 +1298,8 @@ def forward_mxfp8(
     swiglu_limit: float | None,
     num_comm_sms: int = NUM_COMM_SMS,
     x_shared=None,
-    mxfp8_path: str = "routed",
+    x_shared_quantized=None,
+    mxfp8_path: str | None = None,
     gate_up_context: str = "mxfp8",
     up_row_offset: int = 0,
     routed_storage_tables=None,
@@ -1110,6 +1349,37 @@ def forward_mxfp8(
     (routed_gate_fp8, routed_gate_sc), (routed_up_fp8, routed_up_sc), (routed_down_fp8, routed_down_sc) = routed
     tables = None if routed_storage_tables is None else tuple(routed_storage_tables)
     has_shared = shared_presence(shared_gate_weights, shared_up_weights, shared_down_weights)
+    shared_mxfp8 = has_shared and isinstance(shared_gate_weights, tuple)
+    if has_shared:
+        shared_tuples = tuple(isinstance(w, tuple) for w in (shared_gate_weights, shared_up_weights, shared_down_weights))
+        if any(shared_tuples) and not all(shared_tuples):
+            raise TypeError("shared weights must all be BF16 tensors or all be (e4m3, scale) pairs")
+    mxfp8_path = _normalize_mxfp8_path(mxfp8_path, shared_mxfp8=shared_mxfp8)
+    if not shared_mxfp8 and x_shared_quantized is not None:
+        raise ValueError("x_shared_quantized is only accepted when shared weights are MXFP8")
+    if shared_mxfp8:
+        if caller_buffers is not None:
+            raise NotImplementedError("forward_mxfp8 with caller_buffers does not yet support MXFP8 shared weights")
+        return _forward_mxfp8_full(
+            workspace,
+            schedule,
+            shared_gate_weights,
+            routed_gate_weights,
+            shared_up_weights,
+            routed_up_weights,
+            shared_down_weights,
+            routed_down_weights,
+            macrobatch_size=macrobatch_size,
+            minibatch_size=minibatch_size,
+            swiglu_limit=swiglu_limit,
+            num_comm_sms=num_comm_sms,
+            x_shared=x_shared,
+            x_shared_quantized=x_shared_quantized,
+            gate_up_context=gate_up_context,
+            up_row_offset=up_row_offset,
+            routed_storage_tables=tables,
+            situ_beta=situ_beta,
+        )
     if not has_shared:
         shared_gate_weights = shared_up_weights = shared_down_weights = shared_placeholder(workspace.device)
     # The fast path: a repeated workspace, weights and geometry (_MxFwdPlan).
@@ -1125,33 +1395,41 @@ def forward_mxfp8(
         routed_down_sc,
     )
     try:
+        from ._task_claim import _resolve_stream_and_context
+
+        fast_device = _current_device_index()
+        _, fast_partition = _resolve_stream_and_context(fast_device, None)
         fast_sources = (workspace.x_buffer, workspace.combine_buffer, *(tables or ()))
-        fast_extra = typed_key(
-            macrobatch_size,
-            minibatch_size,
-            num_comm_sms,
-            swiglu_limit,
-            up_row_offset,
-            situ_beta,
-            mxfp8_path,
-            has_shared,
-            workspace.ep_size,
-            workspace.ep_rank,
-            workspace.num_local_tokens,
-            workspace.hidden_size,
-            workspace.topk,
-            workspace.schedule_capacity,
-            workspace.x_buffer_ptrs,
-            workspace.combine_buffer_ptrs,
-            tables is None,
-            gate_up_context,
-            getattr(workspace, "routed_hidden_size", None),
-        ) + (
-            _current_device_index(),
-            _current_cuda_context_key(),
-            workspace.device,
-            # The decode variant joins the key as in the BF16 plans: a plan is one executor's.
-            select_task_decode(routed_expert_count(tables, routed_gate_fp8)).name,
+        fast_extra = (
+            (fast_partition,)
+            + typed_key(
+                macrobatch_size,
+                minibatch_size,
+                num_comm_sms,
+                swiglu_limit,
+                up_row_offset,
+                situ_beta,
+                mxfp8_path,
+                has_shared,
+                workspace.ep_size,
+                workspace.ep_rank,
+                workspace.num_local_tokens,
+                workspace.hidden_size,
+                workspace.topk,
+                workspace.schedule_capacity,
+                workspace.x_buffer_ptrs,
+                workspace.combine_buffer_ptrs,
+                tables is None,
+                gate_up_context,
+                getattr(workspace, "routed_hidden_size", None),
+            )
+            + (
+                fast_device,
+                _current_cuda_context_key(),
+                workspace.device,
+                # The decode variant joins the key as in the BF16 plans: a plan is one executor's.
+                select_task_decode(routed_expert_count(tables, routed_gate_fp8)).name,
+            )
         )
         schedule_tensors = _fast_schedule_tensors(schedule)
         # The latent MoE's x_shared is a per-call tensor the launch template does not carry: full path.
@@ -1192,7 +1470,6 @@ def forward_mxfp8(
     task_decode = select_task_decode(plan.num_local_experts)
     # The kernel's other compile-time variant this call selects: one more tile for a 128-wide H / I tail.
     has_tail = _has_tail(plan.hidden_size, plan.routed_hidden, plan.intermediate_size)
-    mxfp8_path = _normalize_mxfp8_path(mxfp8_path)
     if gate_up_context not in GATE_UP_CONTEXTS:
         raise ValueError(f"gate_up_context must be one of {GATE_UP_CONTEXTS}; got {gate_up_context!r}")
 
@@ -1338,6 +1615,328 @@ def forward_mxfp8(
     return _forward_outputs(state, has_shared)
 
 
+def _fast_full_launch_sources(workspace, weights_and_scales, x_sh_fp8, x_sh_sc, schedule_tensors, state, device_index) -> tuple:
+    """SlotTemplate sources for ``_forward_mxfp8_full``."""
+    return (
+        workspace.x_buffer,
+        workspace.combine_buffer,
+        x_sh_fp8,
+        x_sh_sc,
+        *weights_and_scales,
+        *schedule_tensors,
+        *(getattr(state, name) for name in _STATE_FIELD_NAMES[type(state)]),
+        current_stream_handle(device_index),
+    )
+
+
+def _forward_mxfp8_full(
+    workspace,
+    schedule,
+    shared_gate_weights,
+    routed_gate_weights,
+    shared_up_weights,
+    routed_up_weights,
+    shared_down_weights,
+    routed_down_weights,
+    *,
+    macrobatch_size: int,
+    minibatch_size: int,
+    swiglu_limit: float | None,
+    num_comm_sms: int,
+    x_shared,
+    x_shared_quantized,
+    gate_up_context: str,
+    up_row_offset: int,
+    routed_storage_tables,
+    situ_beta,
+):
+    """Full MXFP8 forward (both routed and shared experts run block-scaled MXFP8; FC2 outputs stay BF16).
+
+    Returns ``(*abi_outputs, x_shared_fp8_t, x_shared_sc_t)`` where ``x_shared_fp8_t/sc_t`` are None
+    if the caller supplied a 2-tuple ``x_shared_quantized=(x_fp8, x_sc)`` (FWD-only pre-quantized input).
+    """
+    import torch
+    from .mxfp8_quantize import mxfp8_quantize
+    from ._persistent_mxfp8_fwd_mega import make_mega_args_mxfp8
+
+    shared_pairs = (shared_gate_weights, shared_up_weights, shared_down_weights)
+    if any(not isinstance(p, tuple) or len(p) < 2 for p in shared_pairs):
+        raise TypeError("MXFP8 shared weights must be (float8_e4m3fn, uint8 scale) pairs")
+    (sh_gate_fp8, sh_gate_sc), (sh_up_fp8, sh_up_sc), (sh_down_fp8, sh_down_sc) = (p[:2] for p in shared_pairs)
+    (rt_gate_fp8, rt_gate_sc), (rt_up_fp8, rt_up_sc), (rt_down_fp8, rt_down_sc) = (routed_gate_weights, routed_up_weights, routed_down_weights)
+    weights_and_scales = (
+        sh_gate_fp8,
+        rt_gate_fp8,
+        sh_up_fp8,
+        rt_up_fp8,
+        sh_down_fp8,
+        rt_down_fp8,
+        rt_gate_sc,
+        rt_up_sc,
+        rt_down_sc,
+        sh_gate_sc,
+        sh_up_sc,
+        sh_down_sc,
+    )
+    # Fast path (SlotTemplate) for repeated workspace, weights, and geometry (cuts ~120 us Python overhead).
+    try:
+        if schedule.peer_rank is None or schedule.peer_token_idx is None or schedule.num_tokens is None or schedule.tokens_per_expert is None:
+            raise ValueError("required schedule tensor is None")
+        has_valid_counts = getattr(schedule, "valid_tokens_per_expert", None) is not None
+        schedule_tensors = _fast_schedule_tensors(schedule)
+        from ._task_claim import _resolve_stream_and_context
+
+        fast_device = _current_device_index()
+        _, fast_partition = _resolve_stream_and_context(fast_device, None)
+        fast_sources = (workspace.x_buffer, workspace.combine_buffer, *(routed_storage_tables or ()))
+        fast_extra = (
+            (fast_partition,)
+            + typed_key(
+                "full",
+                macrobatch_size,
+                minibatch_size,
+                num_comm_sms,
+                swiglu_limit,
+                up_row_offset,
+                situ_beta,
+                workspace.ep_size,
+                workspace.ep_rank,
+                workspace.num_local_tokens,
+                workspace.hidden_size,
+                workspace.topk,
+                workspace.schedule_capacity,
+                workspace.x_buffer_ptrs,
+                workspace.combine_buffer_ptrs,
+                routed_storage_tables is None,
+                gate_up_context,
+                getattr(workspace, "routed_hidden_size", None),
+                has_valid_counts,
+            )
+            + (fast_device, _current_cuda_context_key(), workspace.device, select_task_decode(routed_expert_count(routed_storage_tables, rt_gate_fp8)).name)
+        )
+        fast = None if x_shared is not None else _FAST_PLANS.get(fast_sources, fast_extra, weights_and_scales)
+    except (AttributeError, TypeError, ValueError):
+        fast_extra = fast = None
+    if fast is not None and len(schedule_tensors) == len(fast.schedule_layouts) and layouts_match(schedule_tensors, fast.schedule_layouts, 16):
+        t, h = workspace.num_local_tokens, workspace.hidden_size
+        device = workspace.device
+        if x_shared_quantized is not None:
+            if not isinstance(x_shared_quantized, tuple) or len(x_shared_quantized) not in (2, 4):
+                fast = None
+            else:
+                x_sh_fp8, x_sh_sc = x_shared_quantized[0], x_shared_quantized[1]
+                x_sh_fp8_t, x_sh_sc_t = (x_shared_quantized[2], x_shared_quantized[3]) if len(x_shared_quantized) == 4 else (None, None)
+                if (
+                    (x_sh_fp8_t is None) != (x_sh_sc_t is None)
+                    or not isinstance(x_sh_fp8, torch.Tensor)
+                    or not isinstance(x_sh_sc, torch.Tensor)
+                    or x_sh_fp8.device != device
+                    or x_sh_sc.device != device
+                    or x_sh_fp8.data_ptr() % 16
+                    or x_sh_sc.data_ptr() % 16
+                    or tuple(x_sh_fp8.shape) != (t, h)
+                    or x_sh_fp8.dtype is not torch.float8_e4m3fn
+                    or tuple(x_sh_sc.shape) != (t // 128, h // 128, 32, 16)
+                    or x_sh_sc.dtype is not torch.uint8
+                    or not x_sh_fp8.is_contiguous()
+                    or not x_sh_sc.is_contiguous()
+                ):
+                    fast = None
+                elif x_sh_fp8_t is not None and (
+                    not isinstance(x_sh_fp8_t, torch.Tensor)
+                    or not isinstance(x_sh_sc_t, torch.Tensor)
+                    or x_sh_fp8_t.device != device
+                    or x_sh_sc_t.device != device
+                    or x_sh_fp8_t.data_ptr() % 16
+                    or x_sh_sc_t.data_ptr() % 16
+                    or tuple(x_sh_fp8_t.shape) != (h, t)
+                    or x_sh_fp8_t.dtype is not torch.float8_e4m3fn
+                    or tuple(x_sh_sc_t.shape) != (h // 128, t // 128, 32, 16)
+                    or x_sh_sc_t.dtype is not torch.uint8
+                    or not x_sh_fp8_t.is_contiguous()
+                    or not x_sh_sc_t.is_contiguous()
+                ):
+                    fast = None
+        else:
+            if getattr(workspace, "routed_hidden_size", None) not in (None, h):
+                fast = None
+            else:
+                x_sh_fp8, x_sh_sc, x_sh_fp8_t, x_sh_sc_t = mxfp8_quantize(workspace.x_buffer, True, True)
+        if fast is not None:
+            state = _prepare_full_state(t, workspace.schedule_capacity, device, fast.state_layout, gate_up_context)
+            fast.executor(
+                *fast.template.fill(
+                    _fast_full_launch_sources(workspace, weights_and_scales, x_sh_fp8, x_sh_sc, schedule_tensors, state, fast_extra[-4]),
+                    _TRANSFORMS,
+                    build_descriptors=fast.routed.build,
+                )
+            )
+            fast.routed.mark_built()
+            return (*state.abi_outputs, x_sh_fp8_t, x_sh_sc_t)
+    plan = PersistentMxfp8Plan(
+        ep_size=getattr(workspace, "ep_size", -1),
+        num_local_experts=routed_expert_count(routed_storage_tables, rt_gate_fp8),
+        hidden_size=getattr(workspace, "hidden_size", -1),
+        routed_hidden_size=getattr(workspace, "routed_hidden_size", None),
+        intermediate_size=getattr(rt_gate_fp8, "shape", (-1, -1))[-2] - up_row_offset,
+        topk=getattr(workspace, "topk", -1),
+        macrobatch_size=macrobatch_size,
+        minibatch_size=minibatch_size,
+        num_comm_sms=num_comm_sms,
+        intermediate_alignment=128,
+        hidden_alignment=128,
+    )
+    plan.validate()
+    if plan.routed_hidden != plan.hidden_size and x_shared is None and x_shared_quantized is None:
+        raise ValueError("x_shared or x_shared_quantized is required when workspace.routed_hidden_size != hidden_size")
+    if gate_up_context not in GATE_UP_CONTEXTS:
+        raise ValueError(f"gate_up_context must be one of {GATE_UP_CONTEXTS}; got {gate_up_context!r}")
+    swiglu_limit_value, is_clamped = _normalize_swiglu_limit(swiglu_limit)
+    situ = normalize_situ_beta(situ_beta, swiglu_limit)
+    task_decode = select_task_decode(plan.num_local_experts)
+    has_tail = _has_tail(plan.hidden_size, plan.routed_hidden, plan.intermediate_size)
+    device = workspace.device
+    device_index = device.index if device.index is not None else _current_device_index()
+    if _current_device_index() != device_index:
+        raise RuntimeError("the workspace CUDA device must be current")
+    runtime_environment = _prepare_public_runtime_environment()
+
+    # Validate workspace, schedule, routed weights, routed scales, and alignment via the shared routed validator.
+    ph = shared_placeholder(device)
+    validate_persistent_mxfp8_call(
+        workspace,
+        schedule,
+        ph,
+        rt_gate_fp8,
+        ph,
+        rt_up_fp8,
+        ph,
+        rt_down_fp8,
+        (rt_gate_sc, rt_up_sc, rt_down_sc),
+        plan=plan,
+        x_shared=None,
+        up_row_offset=up_row_offset,
+        routed_storage_tables=routed_storage_tables,
+        has_shared=False,
+    )
+
+    t, h, i = workspace.num_local_tokens, plan.hidden_size, plan.intermediate_size
+    for name, tensor, shape in (
+        ("shared_gate_weights", sh_gate_fp8, (i, h)),
+        ("shared_up_weights", sh_up_fp8, (i, h)),
+        ("shared_down_weights", sh_down_fp8, (h, i)),
+    ):
+        _validate_tensor(name, tensor, shape=shape, dtype=torch.float8_e4m3fn, device=device)
+    for name, scale, shape in (
+        ("shared_gate_weights_sc", sh_gate_sc, (i // 128, h // 128, 32, 16)),
+        ("shared_up_weights_sc", sh_up_sc, (i // 128, h // 128, 32, 16)),
+        ("shared_down_weights_sc", sh_down_sc, (h // 128, i // 128, 32, 16)),
+    ):
+        _validate_tensor(name, scale, shape=shape, dtype=torch.uint8, device=device)
+
+    # Pre-quantized x_shared (excluded from forward timing) or automatic fast quantize (included).
+    if x_shared_quantized is not None:
+        if not isinstance(x_shared_quantized, tuple) or len(x_shared_quantized) not in (2, 4):
+            raise TypeError("x_shared_quantized must be (x_fp8, x_sc) or (x_fp8, x_sc, x_fp8_t, x_sc_t)")
+        x_sh_fp8, x_sh_sc = x_shared_quantized[0], x_shared_quantized[1]
+        x_sh_fp8_t, x_sh_sc_t = (x_shared_quantized[2], x_shared_quantized[3]) if len(x_shared_quantized) == 4 else (None, None)
+        _validate_tensor("x_shared_quantized[0]", x_sh_fp8, shape=(t, h), dtype=torch.float8_e4m3fn, device=device)
+        _validate_tensor("x_shared_quantized[1]", x_sh_sc, shape=(t // 128, h // 128, 32, 16), dtype=torch.uint8, device=device)
+        if (x_sh_fp8_t is None) != (x_sh_sc_t is None):
+            raise ValueError("x_shared_quantized[2] and x_shared_quantized[3] must both be tensors or both None")
+        if x_sh_fp8_t is not None:
+            _validate_tensor("x_shared_quantized[2]", x_sh_fp8_t, shape=(h, t), dtype=torch.float8_e4m3fn, device=device)
+            _validate_tensor("x_shared_quantized[3]", x_sh_sc_t, shape=(h // 128, t // 128, 32, 16), dtype=torch.uint8, device=device)
+    else:
+        shared_input_bf16 = workspace.x_buffer if x_shared is None else x_shared
+        _validate_tensor("x_shared", shared_input_bf16, shape=(t, h), dtype=torch.bfloat16, device=device)
+        x_sh_fp8, x_sh_sc, x_sh_fp8_t, x_sh_sc_t = mxfp8_quantize(shared_input_bf16, True, True)
+
+    state = _prepare_full_state(t, workspace.schedule_capacity, device, plan, gate_up_context)
+    weights = (sh_gate_fp8, rt_gate_fp8, sh_up_fp8, rt_up_fp8, sh_down_fp8, rt_down_fp8)
+    routed_scales = (rt_gate_sc, rt_up_sc, rt_down_sc)
+    shared_scales = (sh_gate_sc, sh_up_sc, sh_down_sc)
+    key = _executor_key(
+        is_clamped=is_clamped,
+        task_decode=task_decode,
+        mxfp8_path="full",
+        runtime_environment=runtime_environment,
+        device_index=device_index,
+        context_key=_current_cuda_context_key(),
+        gate_up_context=gate_up_context,
+        split_weights=routed_storage_tables is not None,
+        is_situ=situ is not None,
+        has_shared=True,
+        has_tail=has_tail,
+    )
+    routed = routed_launch_tensors(
+        routed_storage_tables, plan.num_local_experts, device, schema=(key, tensor_layout_signature((*weights[1::2], *routed_scales)))
+    )
+    positional_args, keyword_args = _launch_arguments(
+        workspace,
+        schedule,
+        weights,
+        routed_scales,
+        state,
+        plan=plan,
+        shared_input=x_sh_fp8,
+        swiglu_limit_value=swiglu_limit_value,
+        is_clamped=is_clamped,
+        up_row_offset=up_row_offset,
+        situ=situ,
+        routed=routed,
+        stream=current_stream_handle(device_index),
+    )
+    keyword_args["shared_weight_scales"] = shared_scales
+    keyword_args["x_shared_sc"] = x_sh_sc
+    executor = _executor(
+        key,
+        device_index,
+        positional_args,
+        keyword_args,
+        is_clamped=is_clamped,
+        task_decode=task_decode,
+        gate_up_context=gate_up_context,
+        mxfp8_path="full",
+        split_weights=routed_storage_tables is not None,
+        is_situ=situ is not None,
+        has_shared=True,
+        has_tail=has_tail,
+    )
+    runtime_args = make_mega_args_mxfp8(*positional_args, launch=True, **keyword_args)
+    executor(*runtime_args.values())
+    if fast_extra is not None and x_shared is None:
+        launch_sources = _fast_full_launch_sources(workspace, weights_and_scales, x_sh_fp8, x_sh_sc, schedule_tensors, state, device_index)
+        # Skip template caching if any distinct tensor slot aliases another slot in launch_sources
+        # (only combined FC1's rt_gate/rt_up payload & scale may legitimately alias when up_row_offset > 0).
+        launch_ptrs = [s.data_ptr() for s in launch_sources if isinstance(s, torch.Tensor)]
+        allowed_dups = int(up_row_offset > 0 and rt_gate_fp8.data_ptr() == rt_up_fp8.data_ptr()) + int(
+            up_row_offset > 0 and rt_gate_sc.data_ptr() == rt_up_sc.data_ptr()
+        )
+        no_alias = len(launch_ptrs) - len(set(launch_ptrs)) == allowed_dups and all(
+            launch_ptrs.count(t_.data_ptr()) == 1 for t_ in (workspace.x_buffer, workspace.combine_buffer, x_sh_fp8, x_sh_sc, *schedule_tensors)
+        )
+        if no_alias:
+            template = SlotTemplate.build(
+                runtime_args.values(), launch_sources, _TRANSFORMS, named={"build_descriptors": list(runtime_args).index("build_descriptors")}
+            )
+            if template is not None:
+                _FAST_PLANS.put(
+                    fast_sources,
+                    fast_extra,
+                    _MxFwdPlan(
+                        executor=executor,
+                        template=template,
+                        state_layout=plan,
+                        schedule_layouts=tuple(tensor_layout(tensor) for tensor in schedule_tensors),
+                        routed=routed,
+                    ),
+                    weights_and_scales,
+                )
+    routed.mark_built()
+    return (*state.abi_outputs, x_sh_fp8_t, x_sh_sc_t)
+
+
 def _launch_arguments(
     workspace, schedule, weights, scales, state, *, plan, shared_input, swiglu_limit_value, is_clamped, up_row_offset, situ, routed, stream
 ) -> tuple[tuple, dict]:
@@ -1384,6 +1983,7 @@ def compile_forward_mxfp8(
     has_shared: bool = True,
     split_weights: bool = False,
     gate_up_context: str = "mxfp8",
+    mxfp8_path: str = "routed",
 ) -> None:
     """The plan step: compile the megakernel variant a layer runs, without launching.
 
@@ -1405,6 +2005,8 @@ def compile_forward_mxfp8(
         raise RuntimeError("the workspace CUDA device must be current")
     if gate_up_context not in GATE_UP_CONTEXTS:
         raise ValueError(f"gate_up_context must be one of {GATE_UP_CONTEXTS}; got {gate_up_context!r}")
+    if mxfp8_path not in MXFP8_PATHS:
+        raise ValueError(f"mxfp8_path must be one of {MXFP8_PATHS}; got {mxfp8_path!r}")
     plan = PersistentMxfp8Plan(
         ep_size=workspace.ep_size,
         num_local_experts=num_local_experts,
@@ -1420,17 +2022,6 @@ def compile_forward_mxfp8(
     )
     plan.validate()
     runtime_environment = _prepare_public_runtime_environment()
-    stand_in = prepare_persistent_mxfp8_state(
-        num_local_tokens=2 * ROW_ALIGNMENT,
-        schedule_capacity=ROW_ALIGNMENT,
-        device=device,
-        plan=_SHARED_FC1_PLACEHOLDER_PLAN,
-        gate_up_context=gate_up_context,
-        has_shared=False,
-    )
-    placeholder = shared_placeholder(device)
-    routed_weight = stand_in.x_routed if split_weights else stand_in.x_routed.unsqueeze(0)  # [N, K] or [E, N, K]
-    weights = (placeholder, routed_weight, placeholder, routed_weight, placeholder, routed_weight)
     zero = torch.zeros(4, dtype=torch.int32, device=device)[:1]
     schedule = SimpleNamespace(peer_rank=zero, peer_token_idx=zero, num_tokens=zero, tokens_per_expert=zero)
     is_clamped, is_situ = bool(is_clamped), bool(is_situ)
@@ -1439,7 +2030,7 @@ def compile_forward_mxfp8(
     key = _executor_key(
         is_clamped=is_clamped,
         task_decode=task_decode,
-        mxfp8_path="routed",
+        mxfp8_path=mxfp8_path,
         runtime_environment=runtime_environment,
         device_index=device_index,
         context_key=_current_cuda_context_key(),
@@ -1449,21 +2040,55 @@ def compile_forward_mxfp8(
         has_shared=has_shared,
         has_tail=has_tail,
     )
-    positional_args, keyword_args = _launch_arguments(
-        workspace,
-        schedule,
-        weights,
-        (stand_in.x_routed_sc,) * 3,
-        stand_in,
-        plan=plan,
-        shared_input=workspace.x_buffer,
-        swiglu_limit_value=0.0,
-        is_clamped=is_clamped,
-        up_row_offset=0,
-        situ=(1.0, 1.0) if is_situ else None,
-        routed=routed_launch_tensors(None, num_local_experts, device),
-        stream=current_stream_handle(device_index),
-    )
+    if mxfp8_path == "full":
+        stand_in = _prepare_full_state(2 * ROW_ALIGNMENT, ROW_ALIGNMENT, device, _SHARED_FC1_PLACEHOLDER_PLAN, gate_up_context)
+        sh_w = stand_in.x_routed  # 2-D [256, 256] e4m3
+        rt_w = stand_in.x_routed if split_weights else stand_in.x_routed.unsqueeze(0)
+        weights = (sh_w, rt_w, sh_w, rt_w, sh_w, rt_w)
+        positional_args, keyword_args = _launch_arguments(
+            workspace,
+            schedule,
+            weights,
+            (stand_in.x_routed_sc,) * 3,
+            stand_in,
+            plan=plan,
+            shared_input=stand_in.x_routed,
+            swiglu_limit_value=0.0,
+            is_clamped=is_clamped,
+            up_row_offset=0,
+            situ=(1.0, 1.0) if is_situ else None,
+            routed=routed_launch_tensors(None, num_local_experts, device),
+            stream=current_stream_handle(device_index),
+        )
+        keyword_args["shared_weight_scales"] = (stand_in.x_routed_sc,) * 3
+        keyword_args["x_shared_sc"] = stand_in.x_routed_sc
+    else:
+        stand_in = prepare_persistent_mxfp8_state(
+            num_local_tokens=2 * ROW_ALIGNMENT,
+            schedule_capacity=ROW_ALIGNMENT,
+            device=device,
+            plan=_SHARED_FC1_PLACEHOLDER_PLAN,
+            gate_up_context=gate_up_context,
+            has_shared=False,
+        )
+        placeholder = shared_placeholder(device)
+        routed_weight = stand_in.x_routed if split_weights else stand_in.x_routed.unsqueeze(0)  # [N, K] or [E, N, K]
+        weights = (placeholder, routed_weight, placeholder, routed_weight, placeholder, routed_weight)
+        positional_args, keyword_args = _launch_arguments(
+            workspace,
+            schedule,
+            weights,
+            (stand_in.x_routed_sc,) * 3,
+            stand_in,
+            plan=plan,
+            shared_input=workspace.x_buffer,
+            swiglu_limit_value=0.0,
+            is_clamped=is_clamped,
+            up_row_offset=0,
+            situ=(1.0, 1.0) if is_situ else None,
+            routed=routed_launch_tensors(None, num_local_experts, device),
+            stream=current_stream_handle(device_index),
+        )
     _executor(
         key,
         device_index,
@@ -1472,6 +2097,7 @@ def compile_forward_mxfp8(
         is_clamped=is_clamped,
         task_decode=task_decode,
         gate_up_context=gate_up_context,
+        mxfp8_path=mxfp8_path,
         split_weights=bool(split_weights),
         is_situ=is_situ,
         has_shared=has_shared,
@@ -1482,7 +2108,7 @@ def compile_forward_mxfp8(
 #: Each state class's fields, in order (its buffers and counters): the BF16 and the e4m3 Gate / Up context.
 _STATE_FIELD_NAMES = {
     state_class: tuple(field.name for field in __import__("dataclasses").fields(state_class))
-    for state_class in (PersistentMxfp8State, PersistentMxfp8StateE4m3Context)
+    for state_class in (PersistentMxfp8State, PersistentMxfp8StateE4m3Context, PersistentMxfp8FullState, PersistentMxfp8FullStateE4m3Context)
 }
 
 
@@ -1596,6 +2222,7 @@ def shared_fc1_mxfp8(workspace, x_shared, shared_gate_weights, shared_up_weights
         swiglu_limit_value=swiglu_limit_value,
         is_clamped=is_clamped,
         stream=current_stream_handle(device_index),
+        shared_fc1_only=True,
     )
     # The builder's shared-input slot (the x buffer), as in forward_mxfp8.
     positional_args = (*positional_args[:6], x_shared, *positional_args[7:])

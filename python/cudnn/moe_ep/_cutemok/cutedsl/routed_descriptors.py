@@ -119,7 +119,7 @@ def acquire_descriptors(descriptors: cute.Pointer, num_experts: Int32) -> None:
 
 
 @cute.jit
-def operand_descriptors(descriptors: cute.Pointer, num_experts: Int32, index: cutlass.Constexpr[int]) -> cute.Pointer:
+def operand_descriptors(descriptors: cute.Pointer, num_experts: Int32, index) -> cute.Pointer:
     """The array of one operand, in a buffer holding ``num_experts`` descriptors per operand.
 
     One pointer and this indexing, rather than one kernel parameter per operand: the MXFP8

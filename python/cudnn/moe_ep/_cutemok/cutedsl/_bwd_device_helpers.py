@@ -16,7 +16,7 @@ from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.nvgpu import cpasync
 
-from .persistent_bf16_bwd_contract import MLP_SUPERGROUP_SIZE, SWIGLU_TILE_M, SWIGLU_TILE_N
+from .persistent_bf16_bwd_contract import SWIGLU_TILE_M, SWIGLU_TILE_N
 
 
 @dsl_user_op
@@ -190,6 +190,15 @@ def _counter_wait_gpu(counter: cute.Tensor, index: Int32, required: Int32) -> No
 
 
 @cute.jit
+def _counter_poll_gpu(counter: cute.Tensor, index: Int32, required: Int32) -> None:
+    """_counter_wait_gpu without the closing fence: the caller fences once after polling several counters."""
+    observed = cute.arch.load(counter.iterator + index, Int32, sem="relaxed", scope="gpu")
+    while observed < required:
+        _nanosleep_compat(16)
+        observed = cute.arch.load(counter.iterator + index, Int32, sem="relaxed", scope="gpu")
+
+
+@cute.jit
 def _counter_arrive_gpu(
     counter: cute.Tensor,
     index: Int32,
@@ -268,30 +277,6 @@ def _issue_swiglu_tma_store(
     cute.copy(atom, smem_part, global_part)
 
 
-@cute.jit
-def _swizzled_tile_i32(row_blocks: Int32, column_blocks: Int32, task: Int32) -> tuple[Int32, Int32]:
-    """Supergroup-8 serpentine task map."""
-
-    supergroup = Int32(MLP_SUPERGROUP_SIZE)
-    supergroup_numel = row_blocks * supergroup
-    group = task // supergroup_numel
-    full_columns = (column_blocks // supergroup) * supergroup
-    full_numel = row_blocks * full_columns
-    tail_columns = cutlass.max(Int32(1), column_blocks - full_columns)
-    row = Int32(0)
-    column = Int32(0)
-    if task < full_numel:
-        row = (task % supergroup_numel) // supergroup
-        column = group * supergroup + task % supergroup
-    else:
-        tail = task - full_numel
-        row = tail // tail_columns
-        column = full_columns + tail % tail_columns
-    if group % Int32(2) != Int32(0):
-        row = row_blocks - row - Int32(1)
-    return row, column
-
-
 __all__ = [
     "_mbar_backoff_wait",
     "_mbar_spin_wait",
@@ -305,5 +290,4 @@ __all__ = [
     "_ceil_div_i32",
     "_issue_swiglu_tma_load",
     "_issue_swiglu_tma_store",
-    "_swizzled_tile_i32",
 ]
