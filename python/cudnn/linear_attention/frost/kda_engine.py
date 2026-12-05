@@ -264,7 +264,13 @@ class CompiledKda:
         self.prep = self.dv_split and B * HO <= int(PREP_TILE_FRACTION * self.num_sm)
         self.tail = None
         self.ragged_pieces = 0
-        if not self.chain and not self.batch_invariant and "preceding_state_update" not in node.inputs and "composed_initial_state" not in node.inputs:
+        if (
+            not self.chain
+            and not self.batch_invariant
+            and B * HO < self.num_sm
+            and "preceding_state_update" not in node.inputs
+            and "composed_initial_state" not in node.inputs
+        ):
             self.ragged_pieces = ragged_pieces(heads_out=HO, num_sm=self.num_sm, total_tokens=total)
         if not self.chain and not self.dv_split and not self.batch_invariant:
             self.tail = choose_tail(
@@ -284,6 +290,7 @@ class CompiledKda:
         self.output_context = bool(node.params.get("output_context", False))
         self.has_context = False
         self.context_size = 0
+        has_preceding = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
         if self.output_context:
             self.context = forward_apply_context(
                 self.plan_name,
@@ -303,10 +310,17 @@ class CompiledKda:
                 cadence_tokens=self.checkpoint if self.has_state_checkpoints else 0,
                 batch_invariant=self.batch_invariant,
                 use_qk_l2norm=self.use_qk_l2norm,
+                has_preceding=has_preceding,
+                save_piece_states=True,
             )
             self.context_size = self.context.size
             self.has_context = self.context_size > 0
         self.output_piece_transitions = self.output_context and self.context.has_tables
+        self.output_piece_states = self.output_piece_transitions and self.context.has_states
+        self.output_tail_transitions = self.output_context and self.tail is not None and not self.tail.dv_split and self.context.has_tail_tables
+        self.output_tail_states = self.output_tail_transitions and self.context.has_tail_states
+        self.output_ragged_transitions = self.output_context and bool(self.ragged_pieces) and self.context.has_ragged_tables
+        self.output_ragged_states = self.output_ragged_transitions and self.context.has_ragged_states
 
         from .common.host import get_dtype
         from .common.steep_decay import STEEP_OFF, steep_mode_for
@@ -338,7 +352,6 @@ class CompiledKda:
             off_piece_table = layout.add(table.nbytes, align=256)
             # The state chain reads each lane-owned H vector before replacing
             # it with X. H has no later consumer; M remains a separate arena.
-            off_state_hx = layout.add(self.num_pieces * state_heads * V * K * 4)
             regions += [
                 ("main_rows", off_piece_table + table.main_rows, "int32", (B + 1,)),
                 ("summary_rows", off_piece_table + table.summary_rows, "int32", (B + 1,)),
@@ -346,11 +359,14 @@ class CompiledKda:
                 ("main_count", off_piece_table + table.main_count, "int32", (1,)),
                 ("summary_count", off_piece_table + table.summary_count, "int32", (1,)),
                 ("work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
-                ("state_h", off_state_hx, "float32", (self.num_pieces, state_heads, V, K)),
             ]
+            if not self.output_piece_states:
+                off_state_hx = layout.add(self.num_pieces * state_heads * V * K * 4)
+                regions.append(("state_h", off_state_hx, "float32", (self.num_pieces, state_heads, V, K)))
             if not self.output_piece_transitions:
                 regions.append(("state_m", layout.add(self.num_pieces * state_heads * K * K * 4), "float32", (self.num_pieces, state_heads, K, K)))
-            regions.append(("state_x", off_state_hx, "float32", (self.num_pieces, state_heads, V, K)))
+            if not self.output_piece_states:
+                regions.append(("state_x", off_state_hx, "float32", (self.num_pieces, state_heads, V, K)))
             from .kernel import kda_summary_f16 as summary_module
 
             self.fused_tensormap_bytes = tensormap_workspace_bytes(summary_module, self.num_pieces)
@@ -432,10 +448,13 @@ class CompiledKda:
                 ("tail_main_count", off_tail_table + table.main_count, "int32", (1,)),
                 ("tail_summary_count", off_tail_table + table.summary_count, "int32", (1,)),
                 ("tail_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
-                ("tail_state_h", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
-                ("tail_state_m", layout.add(self.tail_pieces_total * HO * K * K * 4), "float32", (self.tail_pieces_total, HO, K, K)),
-                ("tail_state_x", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", (self.tail_pieces_total, HO, V, K)),
             ]
+            if not self.output_tail_states:
+                off_tail_hx = layout.add(self.tail_pieces_total * HO * V * K * 4)
+                regions.append(("tail_state_h", off_tail_hx, "float32", (self.tail_pieces_total, HO, V, K)))
+                regions.append(("tail_state_x", off_tail_hx, "float32", (self.tail_pieces_total, HO, V, K)))
+            if not self.output_tail_transitions:
+                regions.append(("tail_state_m", layout.add(self.tail_pieces_total * HO * K * K * 4), "float32", (self.tail_pieces_total, HO, K, K)))
             tail_fused_bytes = tensormap_workspace_bytes(tail_summary_module, self.tail_pieces_total)
             regions.append(("tail_fused_tensormaps", layout.add(tail_fused_bytes, align=128), "int64", (tail_fused_bytes // 8,)))
             tail_bytes = tensormap_workspace_bytes(kernel_module, self.tail_pieces_total)
@@ -461,10 +480,13 @@ class CompiledKda:
                 ("ragged_main_count", off_ragged_table + table.main_count, "int32", (1,)),
                 ("ragged_summary_count", off_ragged_table + table.summary_count, "int32", (1,)),
                 ("ragged_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
-                ("ragged_state_h", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)),
-                ("ragged_state_m", layout.add(slots * HO * K * K * 4), "float32", (slots, HO, K, K)),
-                ("ragged_state_x", layout.add(slots * HO * V * K * 4), "float32", (slots, HO, V, K)),
             ]
+            if not self.output_ragged_states:
+                off_ragged_hx = layout.add(slots * HO * V * K * 4)
+                regions.append(("ragged_state_h", off_ragged_hx, "float32", (slots, HO, V, K)))
+                regions.append(("ragged_state_x", off_ragged_hx, "float32", (slots, HO, V, K)))
+            if not self.output_ragged_transitions:
+                regions.append(("ragged_state_m", layout.add(slots * HO * K * K * 4), "float32", (slots, HO, K, K)))
             ragged_fused_bytes = tensormap_workspace_bytes(ragged_summary_module, slots)
             regions.append(("ragged_fused_tensormaps", layout.add(ragged_fused_bytes, align=128), "int64", (ragged_fused_bytes // 8,)))
             ragged_bytes = tensormap_workspace_bytes(kernel_module, slots)
@@ -527,6 +549,8 @@ class CompiledKda:
             }
             if self.output_piece_transitions:
                 aliases |= {"state_m": "context_state_m"}
+            if self.output_piece_states:
+                aliases |= {"state_h": "context_state_x", "state_x": "context_state_x"}
             absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             if not self.safe_gate:
                 positions.pop("a_log", None)
@@ -547,23 +571,25 @@ class CompiledKda:
             )
         if self.tail is not None:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
+            if self.has_context:
+                positions |= {"context_" + name: len(names) + len(self.carve_names) + i for i, name in enumerate(self.context.names)}
             aliases = {
                 "cu_pieces_main": "tail_cu_pieces",
                 "scheduler_summary": "tail_scheduler_h",
                 "summary_words": "tail_fused_tensormaps",
-                "state_h_summary": "tail_state_h",
-                "state_m_summary": "tail_state_m",
-                "state_h_chain": "tail_state_h",
-                "state_m_chain": "tail_state_m",
-                "state_x_chain": "tail_state_x",
-                "state_x_prefill": "tail_state_x",
+                "state_h_summary": "context_tail_state_x" if self.output_tail_states else "tail_state_h",
+                "state_m_summary": "context_tail_state_m" if self.output_tail_transitions else "tail_state_m",
+                "state_h_chain": "context_tail_state_x" if self.output_tail_states else "tail_state_h",
+                "state_m_chain": "context_tail_state_m" if self.output_tail_transitions else "tail_state_m",
+                "state_x_chain": "context_tail_state_x" if self.output_tail_states else "tail_state_x",
+                "state_x_prefill": "context_tail_state_x" if self.output_tail_states else "tail_state_x",
                 "seed": "initial_state",
                 "work_count": "tail_work_count" if self.tail.dv_split else "tail_main_count",
                 "scheduler": "tail_scheduler" if self.tail.dv_split else "tail_scheduler_prefill",
                 "workspace": "tail_tensormaps",
                 "prep_words": "tail_prep_tensormaps",
             }
-            absent = len(names) + len(self.carve_names)
+            absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             if self.tail.dv_split:
                 positions.pop("initial_state", None)
             indices = [positions.get(aliases.get(name, "tail_" + name), absent) for name in self.tail_buffer_names]
@@ -578,22 +604,24 @@ class CompiledKda:
             )
         if self.ragged_pieces:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
+            if self.has_context:
+                positions |= {"context_" + name: len(names) + len(self.carve_names) + i for i, name in enumerate(self.context.names)}
             aliases = {
                 "cu_pieces_main": "ragged_cu_pieces",
                 "scheduler_summary": "ragged_scheduler_h",
                 "summary_words": "ragged_fused_tensormaps",
-                "state_h_summary": "ragged_state_h",
-                "state_m_summary": "ragged_state_m",
-                "state_h_chain": "ragged_state_h",
-                "state_m_chain": "ragged_state_m",
-                "state_x_chain": "ragged_state_x",
-                "state_x_prefill": "ragged_state_x",
+                "state_h_summary": "context_ragged_state_x" if self.output_ragged_states else "ragged_state_h",
+                "state_m_summary": "context_ragged_state_m" if self.output_ragged_transitions else "ragged_state_m",
+                "state_h_chain": "context_ragged_state_x" if self.output_ragged_states else "ragged_state_h",
+                "state_m_chain": "context_ragged_state_m" if self.output_ragged_transitions else "ragged_state_m",
+                "state_x_chain": "context_ragged_state_x" if self.output_ragged_states else "ragged_state_x",
+                "state_x_prefill": "context_ragged_state_x" if self.output_ragged_states else "ragged_state_x",
                 "seed": "initial_state",
                 "work_count": "ragged_main_count",
                 "scheduler": "ragged_scheduler_prefill",
                 "workspace": "ragged_tensormaps",
             }
-            absent = len(names) + len(self.carve_names)
+            absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             indices = [positions.get(aliases.get(name, "ragged_" + name), absent) for name in self.ragged_buffer_names]
             self.ragged_buffers = itemgetter(*indices)
 
@@ -639,6 +667,9 @@ class CompiledKda:
         context_region = self.context.regions(context) if self.has_context else {}
         if self.output_piece_transitions:
             region["state_m"] = context_region["state_m"]
+        if self.output_piece_states:
+            region["state_h"] = context_region["state_x"]
+            region["state_x"] = context_region["state_x"]
         if self.chain:
             self.run_chain(
                 q, k, v, g, beta, cu, state0, composed, o, final_state, state_checkpoints, a_log, dt_bias, state_indices, region, stream, fold_buffers
@@ -677,13 +708,15 @@ class CompiledKda:
             item_limit_word=region.get("gate"),
             tail_scalars=self.tail_scalars if self.tail is not None else (0,) * 6 if self.ragged_pieces else (),
             tail_buffers=(
-                self.tail_buffers((*views, *region.values(), None))
+                self.tail_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None))
                 if self.tail is not None
                 else (None,) * len(self.tail_buffer_names) if self.ragged_pieces else ()
             ),
             fold_buffers=fold_buffers,
             ragged_enable=region.get("ragged_enable") if self.ragged_pieces else None,
-            ragged_buffers=self.ragged_buffers((*views, *region.values(), None)) if self.ragged_pieces else (),
+            ragged_buffers=(
+                self.ragged_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None)) if self.ragged_pieces else ()
+            ),
         )
         tail = self.tail
         if self.uncut_launch is None:
@@ -880,15 +913,16 @@ class CompiledKdaBwd:
             not self.chain
             and not self.batch_invariant
             and not self.overwrite_initial_state
+            and B * HO < self.num_sm
             and "preceding_state_update" not in node.inputs
             and "composed_initial_state" not in node.inputs
         ):
             self.ragged_pieces = ragged_pieces(heads_out=HO, num_sm=self.num_sm, total_tokens=total)
         self.num_pieces = piece_capacity(num_seqs=B, pieces=self.pieces, total_tokens=total, batch_invariant=self.batch_invariant) if self.chain else B
-        self.fused_h_m = self.chain and not self.has_state_checkpoints
         self.has_context = bool(node.params.get("input_context", False))
         self.context_from_forward = self.has_context and bool(node.params.get("context_from_forward", False))
         self.context = None
+        has_preceding = "preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs
         if self.context_from_forward:
             self.context = forward_apply_context(
                 self.plan_name,
@@ -908,6 +942,8 @@ class CompiledKdaBwd:
                 cadence_tokens=int(node.params.get("checkpoint_every_n_tokens", 0) or 0),
                 batch_invariant=self.batch_invariant,
                 use_qk_l2norm=self.use_qk_l2norm,
+                has_preceding=has_preceding,
+                save_piece_states=True,
             )
         elif self.has_context:
             self.context = backward_context(
@@ -936,6 +972,10 @@ class CompiledKdaBwd:
             and (self.pieces, self.unit_chunks) == (self.context.pieces, self.context.unit_chunks)
         )
         self.has_piece_tables = same_cut and self.chain and not self.context_from_forward
+        self.has_piece_states = (
+            same_cut and self.chain and not self.has_state_checkpoints and self.context_from_forward and self.context.has_states and not final_state_grad
+        )
+        self.fused_h_m = self.chain and not self.has_state_checkpoints and not self.has_piece_states
         self.has_piece_transitions = same_cut and self.chain and not self.fused_h_m and not (self.context_from_forward and final_state_grad)
         self.has_m_count = self.chain and not self.fused_h_m and not self.has_piece_transitions and not final_state_grad
 
@@ -955,6 +995,30 @@ class CompiledKdaBwd:
             )
             if self.tail is not None and self.tail.batch_base == 0 and ("preceding_state_update" in node.inputs or "composed_initial_state" in node.inputs):
                 self.tail = None
+
+        same_tail_cut = (
+            self.has_context
+            and self.context_from_forward
+            and self.tail is not None
+            and self.context.has_tail_tables
+            and (self.tail.num_seqs, self.tail.pieces, self.tail.unit_chunks, self.tail.batch_base, self.tail.first_head_lo) == self.context.tail_key
+            and not final_state_grad
+        )
+        self.has_tail_states = same_tail_cut and not self.has_state_checkpoints and self.context.has_tail_states
+        self.tail_fused_h_m = (self.tail is not None) and not self.has_state_checkpoints and not self.has_tail_states
+        self.has_tail_transitions = same_tail_cut and not self.tail_fused_h_m
+
+        same_ragged_cut = (
+            self.has_context
+            and self.context_from_forward
+            and bool(self.ragged_pieces)
+            and self.context.has_ragged_tables
+            and (self.ragged_pieces, self.unit_chunks) == self.context.ragged_key
+            and not final_state_grad
+        )
+        self.has_ragged_states = same_ragged_cut and not self.has_state_checkpoints and self.context.has_ragged_states
+        self.ragged_fused_h_m = bool(self.ragged_pieces) and not self.has_state_checkpoints and not self.has_ragged_states
+        self.has_ragged_transitions = same_ragged_cut and not self.ragged_fused_h_m
 
         layout = WorkspaceLayout()
         regions = []
@@ -1056,6 +1120,13 @@ class CompiledKdaBwd:
             regions.append(("dk_ho", layout.add(total * HO * K * 2), self.io_name, (total, HO, K)))
         if self.fold_dv:
             regions.append(("dv_ho", layout.add(total * HO * V * 2), self.io_name, (total, HO, V)))
+        if self.safe_gate and K == 128:
+            if self.chain:
+                self.gate_bwd_blocks = max(self.num_pieces, 1)
+            else:
+                tail_slots = (self.tail.num_seqs * self.tail.pieces) if self.tail is not None else 0
+                ragged_slots = piece_capacity(num_seqs=B, pieces=self.ragged_pieces, total_tokens=total, batch_invariant=True) if self.ragged_pieces else 0
+                self.gate_bwd_blocks = max(B + tail_slots, ragged_slots, 1)
         if self.safe_gate and self.has_a_log:
             regions.append(("gate_part_a", layout.add(self.gate_bwd_blocks * HO * K * 4), "float32", (self.gate_bwd_blocks * HO * K,)))
         if self.safe_gate and self.has_dt_bias:
@@ -1093,7 +1164,7 @@ class CompiledKdaBwd:
                         state_shape,
                     )
                 )
-            if not self.has_state_checkpoints:
+            if not self.has_state_checkpoints and not self.has_piece_states:
                 regions.append(("state_h", phase_offset + phase_m_bytes, "float32", state_shape))
                 regions.append(("state_x", layout.add(self.num_pieces * state_heads * V * K * 4), "float32", state_shape))
         if self.tail is not None:
@@ -1116,7 +1187,7 @@ class CompiledKdaBwd:
             ]
             tail_summary_bytes = tensormap_workspace_bytes(tail_summary_module, self.tail_pieces_total)
             regions.append(("tail_summary_tensormaps", layout.add(tail_summary_bytes, align=128), "int64", (tail_summary_bytes // 8,)))
-            if not self.has_state_checkpoints:
+            if self.tail_fused_h_m:
                 tail_fused_bytes = tensormap_workspace_bytes(tail_fused_module, self.tail_pieces_total)
                 regions.append(("tail_fused_tensormaps", layout.add(tail_fused_bytes, align=128), "int64", (tail_fused_bytes // 8,)))
             tail_recompute_bytes = tensormap_workspace_bytes(recompute_module, self.tail_pieces_total)
@@ -1144,11 +1215,12 @@ class CompiledKdaBwd:
                 ("tail_main_count", off_tail_table + table.main_count, "int32", (1,)),
                 ("tail_summary_count", off_tail_table + table.summary_count, "int32", (1,)),
                 ("tail_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
-                ("tail_state_m", layout.add(self.tail_pieces_total * HO * K * K * 4), "float32", (self.tail_pieces_total, HO, K, K)),
                 ("tail_state_g", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", tail_state_shape),
                 ("tail_state_dx_end", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", tail_state_shape),
             ]
-            if not self.has_state_checkpoints:
+            if not self.has_tail_transitions:
+                regions.append(("tail_state_m", layout.add(self.tail_pieces_total * HO * K * K * 4), "float32", (self.tail_pieces_total, HO, K, K)))
+            if self.tail_fused_h_m:
                 regions.append(("tail_state_h", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", tail_state_shape))
                 regions.append(("tail_state_x", layout.add(self.tail_pieces_total * HO * V * K * 4), "float32", tail_state_shape))
             tail_bwd_bytes = tensormap_workspace_bytes(bwd_module, self.tail_pieces_total)
@@ -1172,7 +1244,7 @@ class CompiledKdaBwd:
             ]
             ragged_summary_bytes = tensormap_workspace_bytes(ragged_summary_module, slots)
             regions.append(("ragged_summary_tensormaps", layout.add(ragged_summary_bytes, align=128), "int64", (ragged_summary_bytes // 8,)))
-            if not self.has_state_checkpoints:
+            if self.ragged_fused_h_m:
                 ragged_fused_bytes = tensormap_workspace_bytes(ragged_fused_module, slots)
                 regions.append(("ragged_fused_tensormaps", layout.add(ragged_fused_bytes, align=128), "int64", (ragged_fused_bytes // 8,)))
             ragged_recompute_bytes = tensormap_workspace_bytes(recompute_module, slots)
@@ -1200,11 +1272,12 @@ class CompiledKdaBwd:
                 ("ragged_main_count", off_ragged_table + table.main_count, "int32", (1,)),
                 ("ragged_summary_count", off_ragged_table + table.summary_count, "int32", (1,)),
                 ("ragged_work_items_summary", layout.add(table.item_rows * WORK_ITEM_FIELDS * 4), "int32", (table.item_rows, WORK_ITEM_FIELDS)),
-                ("ragged_state_m", layout.add(slots * HO * K * K * 4), "float32", (slots, HO, K, K)),
                 ("ragged_state_g", layout.add(slots * HO * V * K * 4), "float32", ragged_state_shape),
                 ("ragged_state_dx_end", layout.add(slots * HO * V * K * 4), "float32", ragged_state_shape),
             ]
-            if not self.has_state_checkpoints:
+            if not self.has_ragged_transitions:
+                regions.append(("ragged_state_m", layout.add(slots * HO * K * K * 4), "float32", (slots, HO, K, K)))
+            if self.ragged_fused_h_m:
                 regions.append(("ragged_state_h", layout.add(slots * HO * V * K * 4), "float32", ragged_state_shape))
                 regions.append(("ragged_state_x", layout.add(slots * HO * V * K * 4), "float32", ragged_state_shape))
             ragged_bwd_bytes = tensormap_workspace_bytes(bwd_module, slots)
@@ -1251,6 +1324,8 @@ class CompiledKdaBwd:
         self.index_d_dt_bias = pos.get("d_dt_bias")
         if self.tail is not None:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
+            if self.has_context:
+                positions |= {"context_" + name: len(names) + len(self.carve_names) + i for i, name in enumerate(self.context.names)}
             coarse = self.coarse_checkpoints
             aliases = {
                 "cu_pieces_main": "tail_cu_pieces",
@@ -1264,19 +1339,19 @@ class CompiledKdaBwd:
                 "bprop_summary_words": "tail_summary_tensormaps",
                 "bprop_words": "tail_bwd_tensormaps",
                 "state_h_summary": "tail_state_h",
-                "state_m_main": "tail_state_m",
+                "state_m_main": "context_tail_state_m" if self.has_tail_transitions else "tail_state_m",
                 "state_h_chain": "tail_state_h",
-                "state_m_chain": "tail_state_m",
+                "state_m_chain": "context_tail_state_m" if self.has_tail_transitions else "tail_state_m",
                 "state_x_chain": "tail_state_x",
                 "seed": "initial_state",
-                "state_x_series": "tail_state_x",
+                "state_x_series": "context_tail_state_x" if self.has_tail_states else "tail_state_x",
                 "state_g_chain": "tail_state_g",
                 "state_dx_end_chain": "tail_state_dx_end",
                 "dseed": "d_final_state",
                 "dcomposed": "composed_dstate",
                 "dstate0": "d_initial_state",
             }
-            absent = len(names) + len(self.carve_names)
+            absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             indices = [positions.get(aliases.get(name, "tail_" + name), absent) for name in self.tail_buffer_names]
             self.tail_buffers = itemgetter(*indices)
             self.tail_scalars = (
@@ -1288,6 +1363,8 @@ class CompiledKdaBwd:
             )
         if self.ragged_pieces:
             positions = pos | {name: len(names) + i for i, name in enumerate(self.carve_names)}
+            if self.has_context:
+                positions |= {"context_" + name: len(names) + len(self.carve_names) + i for i, name in enumerate(self.context.names)}
             coarse = self.coarse_checkpoints
             aliases = {
                 "cu_pieces_main": "ragged_cu_pieces",
@@ -1301,19 +1378,19 @@ class CompiledKdaBwd:
                 "bprop_summary_words": "ragged_summary_tensormaps",
                 "bprop_words": "ragged_bwd_tensormaps",
                 "state_h_summary": "ragged_state_h",
-                "state_m_main": "ragged_state_m",
+                "state_m_main": "context_ragged_state_m" if self.has_ragged_transitions else "ragged_state_m",
                 "state_h_chain": "ragged_state_h",
-                "state_m_chain": "ragged_state_m",
+                "state_m_chain": "context_ragged_state_m" if self.has_ragged_transitions else "ragged_state_m",
                 "state_x_chain": "ragged_state_x",
                 "seed": "initial_state",
-                "state_x_series": "ragged_state_x",
+                "state_x_series": "context_ragged_state_x" if self.has_ragged_states else "ragged_state_x",
                 "state_g_chain": "ragged_state_g",
                 "state_dx_end_chain": "ragged_state_dx_end",
                 "dseed": "d_final_state",
                 "dcomposed": "composed_dstate",
                 "dstate0": "d_initial_state",
             }
-            absent = len(names) + len(self.carve_names)
+            absent = len(names) + len(self.carve_names) + (len(self.context.names) if self.has_context else 0)
             indices = [positions.get(aliases.get(name, "ragged_" + name), absent) for name in self.tail_buffer_names]
             self.ragged_buffers = itemgetter(*indices)
             self.ragged_scalars = (
@@ -1352,6 +1429,7 @@ class CompiledKdaBwd:
         context_region = self.context.regions(context) if self.has_context else {}
         state_m = context_region["state_m"] if self.has_piece_transitions else region.get("state_m")
         state_g = context_region["state_g"] if self.has_piece_tables else region.get("state_g")
+        state_x = context_region["state_x"] if self.has_piece_states else region.get("state_x")
         dcomposed = None
         fold_buffers = (None,) * 4
         if self.index_following_state_grad is not None:
@@ -1398,6 +1476,7 @@ class CompiledKdaBwd:
                 stream,
                 state_m,
                 state_g,
+                state_x,
                 post_buffers,
                 fold_buffers,
             )
@@ -1438,7 +1517,7 @@ class CompiledKdaBwd:
                 item_limit_word=region.get("gate"),
                 tail_scalars=self.tail_scalars if self.tail is not None else (0,) * 5 if self.ragged_pieces else (),
                 tail_buffers=(
-                    self.tail_buffers((*views, *region.values(), None))
+                    self.tail_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None))
                     if self.tail is not None
                     else (None,) * len(self.tail_buffer_names) if self.ragged_pieces else ()
                 ),
@@ -1446,7 +1525,9 @@ class CompiledKdaBwd:
                 fold_buffers=fold_buffers,
                 ragged_enable=region.get("ragged_enable") if self.ragged_pieces else None,
                 ragged_scalars=self.ragged_scalars if self.ragged_pieces else (),
-                ragged_buffers=self.ragged_buffers((*views, *region.values(), None)) if self.ragged_pieces else (),
+                ragged_buffers=(
+                    self.ragged_buffers((*views, *region.values(), *(context_region.values() if self.has_context else ()), None)) if self.ragged_pieces else ()
+                ),
             )
             schedule = dict(
                 b_t=self.b_t,
@@ -1470,8 +1551,10 @@ class CompiledKdaBwd:
                     ragged_chain_rows=(
                         self.chain_rows_per_cta(self.dim_v, self.dim_k, self.num_seqs, self.n_heads_out, self.num_sm) if self.ragged_pieces else 0
                     ),
+                    ragged_has_piece_transitions=self.has_ragged_transitions,
                     tail=tail,
                     tail_chain_rows=self.chain_rows_per_cta(self.dim_v, self.dim_k, tail.num_seqs, self.n_heads_out, self.num_sm) if tail is not None else 0,
+                    tail_has_piece_transitions=self.has_tail_transitions,
                     use_initial_state=state0 is not None or composed is not None,
                     num_sm=self.num_sm,
                     gate_lower_bound=self.gate_lower_bound,
@@ -1512,6 +1595,7 @@ class CompiledKdaBwd:
         stream,
         state_m,
         state_g,
+        state_x,
         post_buffers,
         fold_buffers,
     ) -> None:
@@ -1563,7 +1647,7 @@ class CompiledKdaBwd:
             dbeta=dbeta,
             state_h=region.get("state_h"),
             state_m=state_m,
-            state_x=region.get("state_x"),
+            state_x=state_x,
             state_g=state_g,
             state_dx_end=region["state_dx_end"],
             seed=state0,

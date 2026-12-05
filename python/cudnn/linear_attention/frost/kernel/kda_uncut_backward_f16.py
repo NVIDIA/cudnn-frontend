@@ -34,13 +34,15 @@ from cudnn.frost.buffers import DeviceView
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 
-from ..common import gate_bwd, head_reduce
+from cudnn.linear_attention.frost.common import gate_bwd, head_reduce
+from ..common import fused_gate_bwd
 from ..common.host import get_dtype
 from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
 from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, gen_interval_items, order_body
 from ..common.tail import gate_body
 from ..common.state_snapshot import snapshot_states
-from . import kda_bprop_f16, kda_bprop_summary_f16, kda_chain_backward_f16, kda_recompute_f16
+from . import kda_bprop_f16, kda_bprop_summary_f16, kda_chain_backward_f16
+from cudnn.linear_attention.frost.kernel import kda_recompute_f16
 
 USE_PDL = True
 
@@ -243,6 +245,9 @@ def frost_kda_regenerate_prologue(
         )
 
 
+frost_kda_regenerate_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)
+
+
 @cute.jit
 def uncut_backward_host(
     b_t: cutlass.Constexpr[int],
@@ -316,6 +321,7 @@ def uncut_backward_host(
     fold_composed: Optional[cute.Tensor] = None,
     tail_unit_chunks: cutlass.Constexpr[int] = 0,
     tail_chain_rows: cutlass.Constexpr[int] = 0,
+    tail_has_piece_transitions: cutlass.Constexpr[bool] = False,
     tail_summary_cfg: cutlass.Constexpr = None,
     tail_transition_cfg: cutlass.Constexpr = None,
     tail_bwd_summary_cfg: cutlass.Constexpr = None,
@@ -366,6 +372,7 @@ def uncut_backward_host(
     tail_seed_row_base: Optional[cute.Tensor] = None,
     ragged_unit_chunks: cutlass.Constexpr[int] = 0,
     ragged_chain_rows: cutlass.Constexpr[int] = 0,
+    ragged_has_piece_transitions: cutlass.Constexpr[bool] = False,
     ragged_summary_cfg: cutlass.Constexpr = None,
     ragged_transition_cfg: cutlass.Constexpr = None,
     ragged_bwd_summary_cfg: cutlass.Constexpr = None,
@@ -577,6 +584,9 @@ def uncut_backward_host(
         dstate_scratch,
         scale,
         stream,
+        gate_part_a,
+        gate_part_dt,
+        cutlass.Int32(0),
     )
     if cutlass.const_expr(tail_bprop_cfg is not None):
         kda_chain_backward_f16.chain_backward_host(
@@ -585,7 +595,7 @@ def uncut_backward_host(
             False,
             tail_summary_cfg is not None,
             tail_series_cfg is not None,
-            False,
+            tail_has_piece_transitions,
             False,
             tail_summary_cfg,
             tail_transition_cfg,
@@ -666,6 +676,9 @@ def uncut_backward_host(
             tail_seed_row_base,
             stream,
             item_limit_word,
+            gate_part_a=gate_part_a,
+            gate_part_dt=gate_part_dt,
+            part_slot_offset=cutlass.Int32(cu_seqlens.shape[0] - 1),
         )
     if cutlass.const_expr(ragged_bprop_cfg is not None):
         kda_chain_backward_f16.chain_backward_host(
@@ -674,7 +687,7 @@ def uncut_backward_host(
             True,
             ragged_summary_cfg is not None,
             ragged_series_cfg is not None,
-            False,
+            ragged_has_piece_transitions,
             False,
             ragged_summary_cfg,
             ragged_transition_cfg,
@@ -755,25 +768,56 @@ def uncut_backward_host(
             ragged_seed_row_base,
             stream,
             ragged_enable,
+            gate_part_a=gate_part_a,
+            gate_part_dt=gate_part_dt,
+            part_slot_offset=cutlass.Int32(0),
         )
     if cutlass.const_expr(gate_bwd_dgate is not None):
-        gate_tokens = cutlass.Int32(gate_bwd_dgate.shape[0])
-        gate_bwd.channel_gate_bwd_launch(
-            bprop_cfg.d_k,
-            gate_bwd_dgate,
-            gate_bwd_gate,
-            gate_bwd_a_log,
-            gate_bwd_dt_bias,
-            gate_part_a,
-            gate_part_dt,
-            d_a_log,
-            d_dt_bias,
-            gate_tokens,
-            cutlass.Int32(gate_bwd_dgate.shape[1]),
-            (gate_tokens + cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS - 1)) // cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS),
-            cutlass.Float32(gate_lower_bound),
-            stream,
-        )
+        if cutlass.const_expr(bprop_cfg.fused_safe_gate):
+            has_t = tail_bprop_cfg is not None
+            has_r = ragged_bprop_cfg is not None
+            sum_mode = (
+                fused_gate_bwd.MODE_UNCUT_TAIL_RAGGED
+                if (has_t and has_r)
+                else (fused_gate_bwd.MODE_UNCUT_TAIL if has_t else (fused_gate_bwd.MODE_UNCUT_RAGGED if has_r else fused_gate_bwd.MODE_UNCUT))
+            )
+            fused_gate_bwd.fused_channel_gate_bwd_sum_launch(
+                bprop_cfg.d_k,
+                sum_mode,
+                gate_part_a,
+                gate_part_dt,
+                d_a_log,
+                d_dt_bias,
+                heads_out,
+                cutlass.Int32(cu_seqlens.shape[0] - 1),
+                tail_main_rows if cutlass.const_expr(has_t) else None,
+                tail_num_seqs if cutlass.const_expr(has_t) else cutlass.Int32(0),
+                item_limit_word if cutlass.const_expr(has_t) else None,
+                tail_batch_base if cutlass.const_expr(has_t) else cutlass.Int32(0),
+                tail_first_head_lo if cutlass.const_expr(has_t) else cutlass.Int32(0),
+                ragged_enable if cutlass.const_expr(has_r) else None,
+                ragged_main_rows if cutlass.const_expr(has_r) else None,
+                ragged_num_seqs if cutlass.const_expr(has_r) else cutlass.Int32(0),
+                stream,
+            )
+        else:
+            gate_tokens = cutlass.Int32(gate_bwd_dgate.shape[0])
+            gate_bwd.channel_gate_bwd_launch(
+                bprop_cfg.d_k,
+                gate_bwd_dgate,
+                gate_bwd_gate,
+                gate_bwd_a_log,
+                gate_bwd_dt_bias,
+                gate_part_a,
+                gate_part_dt,
+                d_a_log,
+                d_dt_bias,
+                gate_tokens,
+                cutlass.Int32(gate_bwd_dgate.shape[1]),
+                (gate_tokens + cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS - 1)) // cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS),
+                cutlass.Float32(gate_lower_bound),
+                stream,
+            )
     if cutlass.const_expr(reduce_dq is not None):
         dq_words = cutlass.Int64(reduce_dq.shape[0]) * cutlass.Int64(reduce_dq.shape[1]) * cutlass.Int64(bprop_cfg.d_k // 2)
         head_reduce.launch(
@@ -919,6 +963,7 @@ def build_uncut_backward(
     dstate_snapshot=None,
     tail=None,
     tail_chain_rows=0,
+    tail_has_piece_transitions=False,
     tail_scalars=(),
     tail_buffers=(),
     post_buffers=(None,) * 14,
@@ -926,6 +971,7 @@ def build_uncut_backward(
     ragged_pieces=0,
     ragged_unit_chunks=0,
     ragged_chain_rows=0,
+    ragged_has_piece_transitions=False,
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
@@ -978,7 +1024,12 @@ def build_uncut_backward(
         item_limit_word is not None,
         dstate_snapshot is not None,
         (
-            (int(tail.unit_chunks), int(tail_chain_rows), *(str(buffer.dtype) if buffer is not None else None for buffer in tail_buffers))
+            (
+                int(tail.unit_chunks),
+                int(tail_chain_rows),
+                bool(tail_has_piece_transitions),
+                *(str(buffer.dtype) if buffer is not None else None for buffer in tail_buffers),
+            )
             if tail is not None
             else None
         ),
@@ -989,6 +1040,7 @@ def build_uncut_backward(
                 int(ragged_pieces),
                 int(ragged_unit_chunks),
                 int(ragged_chain_rows),
+                bool(ragged_has_piece_transitions),
                 *(str(buffer.dtype) if buffer is not None else None for buffer in ragged_buffers),
             )
             if ragged_pieces
@@ -1053,6 +1105,7 @@ def build_uncut_backward(
             tail_constexprs = (
                 int(tail.unit_chunks),
                 int(tail_chain_rows),
+                bool(tail_has_piece_transitions),
                 tail_summary_cfg,
                 tail_transition_cfg,
                 tail_bwd_summary_cfg,
@@ -1126,7 +1179,7 @@ def build_uncut_backward(
         ragged_placeholders = ()
         if ragged_pieces:
             if tail is None:
-                tail_constexprs = (0, 0, None, None, None, None, None)
+                tail_constexprs = (0, 0, False, None, None, None, None, None)
                 tail_placeholders = [*(cutlass.Int32(0) for _ in range(5)), *([None] * len(TAIL_BUFFERS))]
             buffers = dict(zip(TAIL_BUFFERS, ragged_buffers))
             HO = gate.shape[1]
@@ -1153,6 +1206,7 @@ def build_uncut_backward(
             ragged_constexprs = (
                 int(ragged_unit_chunks),
                 int(ragged_chain_rows),
+                bool(ragged_has_piece_transitions),
                 ragged_summary_cfg,
                 ragged_transition_cfg,
                 ragged_bwd_summary_cfg,
@@ -1886,8 +1940,7 @@ def run_uncut_summary_backward(
     tail_buffers=(),
 ) -> None:
     """Replay the uncut backward summary: one crossing into the DSL."""
-    cpp_launcher.launch(
-        compiled,
+    compiled(
         float(scale),
         q,
         k,
@@ -1915,6 +1968,3 @@ def run_uncut_summary_backward(
         *tail_scalars,
         *tail_buffers,
     )
-
-
-frost_kda_regenerate_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)
