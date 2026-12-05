@@ -33,6 +33,7 @@ from cudnn.sdpa.bwd.config_sm120 import (
     padded_head_dims as _sm120_padded_head_dims,
 )
 from cudnn.sdpa.fwd.api_dsl import WorkspaceCarver, _torch_stream_context, ws_align
+from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
 from cudnn.sdpa.fwd import config_sm80 as _fwd_config_sm80
 
 from .kernels.sm120.f16_fused.contract import KERNEL_FILE as _SM120_KERNEL_FILE
@@ -2278,7 +2279,7 @@ class SdpaBwdDslSm100(SdpaBwdDsl):
             total += 2 * ws_align(_kv_rows * self.h_q * self.head_dim_qk * self._bpe)
         if self.thd and self._thd_ro_spec:
             total += ws_align(9 * self.batch_size * 8)  # the Int64 [9, B] token origins the setup launch materializes
-        return total
+        return total + WORKSPACE_SLACK  # the prepared host rounds the caller's base up to WORKSPACE_ALIGNMENT
 
     # --- stage-2 template selection -------------------------------------------
     # The row's name: the spec's, the prepared artifact's symbol (``frost_<name>_prepared``, Rule 6) and the launch
