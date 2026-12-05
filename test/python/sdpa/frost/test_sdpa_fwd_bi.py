@@ -379,11 +379,10 @@ def test_phases_agree_with_sink_and_window(dtype, d):
 @pytest.mark.skipif(not THD_Q, reason="the class serves no THD queries on this arch")
 @pytest.mark.parametrize("page", [None, 16], ids=["ragged_kv", "paged_kv"])
 @pytest.mark.parametrize("sink_value", [None, 3.0], ids=["no_sink", "sink"])
-@pytest.mark.parametrize("d", [128, 64])
-def test_thd_independent_origins(d, sink_value, page):
+@pytest.mark.parametrize("d, dtype", [(128, torch.bfloat16), (64, torch.bfloat16), (64, torch.float16)], ids=["128-bf16", "64-bf16", "64-fp16"])
+def test_thd_independent_origins(d, dtype, sink_value, page):
     """THD ports at independent, noncompact origins (spare tokens before each sequence, a different count for each of Q, K,
     V, O and Stats) store the compact layout's rows under every plan, and leave every gap of O and Stats untouched."""
-    dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     reference = _thd(reqs, _full(reqs), d, dtype, sink=sink, page=page).launch()
@@ -397,8 +396,9 @@ def test_thd_independent_origins(d, sink_value, page):
 
 
 @pytest.mark.L0
-def test_batch_composition_plans_and_replay():
-    dtype, d = torch.bfloat16, 128
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_batch_composition_plans_and_replay(dtype):
+    d = 128
     reqs = _problem(dtype, d)
     base = _layout()(reqs, _full(reqs), d, dtype)
     reference = base.launch()
@@ -423,13 +423,13 @@ def test_batch_composition_plans_and_replay():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("d", [64, 256])
-def test_decode_head_dims_every_plan(d):
+def test_decode_head_dims_every_plan(d, dtype):
     """Paged decode keeps each row's bits across every offered plan (fused and split), batch order, sub-batches and
     duplicates, and stays within the usual tolerance of FP64."""
     if d not in DECODE_PLAN_DIMS:
         pytest.skip(f"head dim {d} is not checked here on this arch")
-    dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
     steps = [(0, p) for p in (0, 63, 511, 512, 1023, 2047, 2048, n - 1)] + [(1, 516), (1, 2099), (2, 63), (3, 0)]
@@ -437,7 +437,7 @@ def test_decode_head_dims_every_plan(d):
     base = _dense(reqs, decode, d, dtype, page=64)
     reference = base.launch()
     exact = _reference(reqs, d)
-    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
+    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < (2e-2 if dtype == torch.bfloat16 else 4e-3)
     assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
     split_seen = False
     for plan in base.plans:
@@ -451,13 +451,32 @@ def test_decode_head_dims_every_plan(d):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_d256_prefill_rows_are_the_decode_rows(dtype):
+    """D256 dense prefill (the D256 prefill placement) stores the bits paged decode (the swap-AB placement) stores for the
+    same rows, across chunk boundaries, within the usual tolerance of FP64."""
+    if 256 not in DECODE_PLAN_DIMS:
+        pytest.skip("head dim 256 is not checked here on this arch")
+    d = 256
+    reqs = _problem(dtype, d, lengths=LENGTHS_D256)
+    reference = _dense(reqs, _full(reqs), d, dtype).launch()
+    exact = _reference(reqs, d)
+    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < (2e-2 if dtype == torch.bfloat16 else 4e-3)
+    assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    n = reqs[0][0].shape[0]
+    decode = [(0, p, p + 1) for p in (0, 511, 2047, 2048, n - 1)] + [(1, 2099, 2100), (3, 0, 1)]
+    _assert_rows_equal(reference, _dense(reqs, decode, d, dtype, page=64).launch(), "paged decode")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("page", [64, None], ids=["paged", "dense"])
-def test_d64_quadrant_placement_stores_the_single_q_rows(page):
+def test_d64_quadrant_placement_stores_the_single_q_rows(page, dtype):
     """The quadrant placement stores the single-Q placement's rows bit for bit -- one- and four-token steps, fused and
     split, packed or not -- and a packed unit past 32 live rows is not offered it, nor led by its unpacked form."""
     if _SM not in (100, 103):
         pytest.skip("the quadrant placement is the SM100 / SM103 class's")
-    dtype, d = torch.bfloat16, 64
+    d = 64
     reqs = _problem(dtype, d)
     n = reqs[0][0].shape[0]
     run = _dense(reqs, [(0, n - 4, n), (1, 513, 517), (2, 60, 64), (3, 0, 1), (0, 511, 512)], d, dtype, page=page)
