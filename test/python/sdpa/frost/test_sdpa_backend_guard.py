@@ -926,12 +926,37 @@ _SM90_RAGGED_SCORE = dict(
 )  # fmt: skip
 
 
+def _pin_versions(monkeypatch, backend, compiled=None):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: backend)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: f"{backend // 10000}.{backend // 100 % 100}.0")
+    monkeypatch.setattr(cudnn._pybind_module, "_compiled_cudnn_version", backend if compiled is None else compiled, raising=False)
+
+
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("outputs", [dict(), dict(has_score_sum_exp=False), dict(has_score_max=False)], ids=["both", "max", "sum_exp"])
-def test_sm90_ragged_score_engine_guard_arms(monkeypatch, outputs):
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 92800)
-    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.28.0")
-    excluded = _bg.backend_engine_guard(None, _facts(**{**_SM90_RAGGED_SCORE, **outputs}))
+def test_sm90_ragged_score_engine_guard_arms(monkeypatch, outputs, dtype):
+    _pin_versions(monkeypatch, 92800)
+    excluded = _bg.backend_engine_guard(None, _facts(**{**_SM90_RAGGED_SCORE, **outputs, "dtype": dtype, "dtype_o": dtype}))
     assert list(excluded) == [_bg.SM90_RAGGED_SCORE_NVRTC_ENGINE] and "#3085" in excluded[9]
+
+
+@pytest.mark.parametrize(
+    "backend, compiled, implementation, engine",
+    [
+        (92800, 92800, "AUTO", 9),  # the unified node takes the score outputs: global ids
+        (92000, 92000, "AUTO", 2),  # 9.20: AUTO lowers as COMPOSITE, so the backend's own ids
+        (92800, 92000, "AUTO", 2),  # an extension built against 9.20 headers lowers AUTO as COMPOSITE too
+        (92800, 92800, "COMPOSITE", 2),
+        (92800, 92800, "UNIFIED", 9),
+    ],
+)
+def test_sm90_ragged_score_engine_guard_follows_the_lowered_implementation(monkeypatch, backend, compiled, implementation, engine):
+    from types import SimpleNamespace
+
+    _pin_versions(monkeypatch, backend, compiled)
+    node = SimpleNamespace(params={"implementation": getattr(cudnn.attention_implementation, implementation)})
+    monkeypatch.setattr(graph_analyzer, "_single_sdpa_node", lambda graph: node)
+    assert list(_bg._sm90_ragged_score_engine_guard(object(), _facts(**_SM90_RAGGED_SCORE))) == [engine]
 
 
 @pytest.mark.parametrize(
@@ -953,7 +978,7 @@ def test_sm90_ragged_score_engine_guard_version_bounds(monkeypatch):
     facts = _facts(**_SM90_RAGGED_SCORE)
     monkeypatch.setattr(cudnn, "backend_version", lambda: 91900)  # 9.19.0.56 measured to build
     assert _bg._sm90_ragged_score_engine_guard(None, facts) == {}
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    _pin_versions(monkeypatch, 93100)
     monkeypatch.setattr(_bg, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", 93100)
     assert _bg._sm90_ragged_score_engine_guard(None, facts) == {}
     monkeypatch.setattr(_bg, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", 93101)
@@ -1014,14 +1039,16 @@ def _requires_sm90_ragged_score_device():
 
 @pytest.mark.parametrize("implementation", ["AUTO", "COMPOSITE"])
 def test_sm90_ragged_score_graph_never_offers_the_failing_engine_and_builds(monkeypatch, implementation):
-    """AUTO graphs list global engine ids (the failing engine is 9), COMPOSITE graphs the backend's own (the same engine is 2)."""
+    """A graph lowered as UNIFIED lists global engine ids (the failing engine is 9), one lowered as COMPOSITE the backend's
+    own (the same engine is 2); AUTO lowers as COMPOSITE before 9.21. Other guards may drop more engines on some versions."""
     _requires_sm90_ragged_score_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     g, pack = _sm90_ragged_score_graph(getattr(cudnn.attention_implementation, implementation))
     excluded = g._backend_engine_exclusions()
     fixed = _bg.SM90_RAGGED_SCORE_NVRTC_FIXED_IN is not None and cudnn.backend_version() >= _bg.SM90_RAGGED_SCORE_NVRTC_FIXED_IN
-    failing = _bg.SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if implementation == "COMPOSITE" else _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE
-    assert list(excluded) == ([] if fixed else [failing])
+    composite = implementation == "COMPOSITE" or min(cudnn.backend_version(), cudnn._pybind_module._compiled_cudnn_version) < 92100
+    failing = _bg.SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if composite else _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE
+    assert (failing in excluded) != fixed and (fixed or "#3085" in excluded[failing]), excluded
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     assert not set(excluded) & {int(p.engine_id) for p in g.plans}
     _run_plan(g, pack, 0)
@@ -1037,9 +1064,10 @@ def test_sm90_ragged_score_engine_guard_is_current(monkeypatch):
     monkeypatch.setattr(_bg, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", 0)  # lift the guard
     g, pack = _sm90_ragged_score_graph()
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-    native = [i for i, p in enumerate(g.plans) if int(p.engine_id) == _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE]
+    engine = _bg.SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if _bg._composite_implementation(g) else _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE
+    native = [i for i, p in enumerate(g.plans) if int(p.engine_id) == engine]
     if not native:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no engine 9 plan for this graph")
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no engine {engine} plan for this graph")
     failed = []
     for index in native:
         try:
@@ -1049,8 +1077,8 @@ def test_sm90_ragged_score_engine_guard_is_current(monkeypatch):
     if recorded is None:
         built = [i for i in native if i not in failed]
         assert not built, (
-            f"cuDNN {cudnn.backend_version()} builds engine 9 plans {built} (plans {failed} still fail): the guard drops every engine 9 plan, "
+            f"cuDNN {cudnn.backend_version()} builds engine {engine} plans {built} (plans {failed} still fail): the guard drops every such plan, "
             f"so narrow it to the failing plans or record SM90_RAGGED_SCORE_NVRTC_FIXED_IN"
         )
     elif cudnn.backend_version() >= recorded:
-        assert not failed, f"cuDNN {cudnn.backend_version()} engine 9 plans {failed} fail at or above the recorded fix {recorded}"
+        assert not failed, f"cuDNN {cudnn.backend_version()} engine {engine} plans {failed} fail at or above the recorded fix {recorded}"

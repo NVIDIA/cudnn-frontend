@@ -241,11 +241,11 @@ def backend_engine_guard(graph, facts) -> Dict[int, str]:
 
 # The native SM90 forward engine (global id 9, the backend's engine 2) generates a kernel that fails NVRTC at plan finalize for f16 / bf16 SDPA with ragged (THD)
 # Q/K/V/O and a score_max and / or score_sum_exp output (undefined registers at the output stores), so auto-build falls
-# back to the SM80 engine (1); every plan of that engine is affected (NVIDIA/cudnn-frontend#3085). Dense graphs and ragged
+# back to the SM80 engine (global 8, backend 1); every plan of that engine is affected (NVIDIA/cudnn-frontend#3085). Dense graphs and ragged
 # graphs without those outputs build. Measured on an H100: 9.19.0.56 builds and runs it, 9.20.0.48, 9.21.1.3, 9.28.1.4 and the
 # current development build fail at d64, d128 and d192 x 128.
 SM90_RAGGED_SCORE_NVRTC_ENGINE = 9
-# ``implementation=COMPOSITE`` graphs list the backend's own engine ids, where the same engine is 2.
+# A graph lowered as COMPOSITE lists the backend's own engine ids, where the same engine is 2.
 SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE = 2
 SM90_RAGGED_SCORE_NVRTC_SINCE = 92000
 # First backend version whose engine-9 plans build this graph, or None while every build since 9.20.0 fails. Re-taken by
@@ -253,12 +253,27 @@ SM90_RAGGED_SCORE_NVRTC_SINCE = 92000
 SM90_RAGGED_SCORE_NVRTC_FIXED_IN: Optional[int] = None
 
 
+# The unified SDPA node takes score_max / score_sum_exp outputs only from this effective version (the lower of the
+# backend and the version the extension was built against; ``sdpa_support_surface.h``). Below it AUTO lowers as COMPOSITE.
+UNIFIED_SCORE_OUTPUTS_SINCE = 92100
+
+
 def _composite_implementation(graph) -> bool:
+    """Whether the graph lowers as COMPOSITE: requested, or AUTO on a backend / build whose unified node refuses the score
+    outputs. AUTO graphs that the unified node refuses for another reason are not detected; for those the failing engine
+    stays listed and auto-build falls through it as before."""
     import cudnn
+    from cudnn import _pybind_module
     from ..graph_analyzer import _single_sdpa_node
 
     node = None if graph is None else _single_sdpa_node(graph)
-    return node is not None and node.params.get("implementation") == cudnn.attention_implementation.COMPOSITE
+    impl = None if node is None else node.params.get("implementation")
+    if impl == cudnn.attention_implementation.COMPOSITE:
+        return True
+    if impl not in (None, cudnn.attention_implementation.AUTO):
+        return False
+    compiled = getattr(_pybind_module, "_compiled_cudnn_version", cudnn.backend_version())
+    return min(cudnn.backend_version(), compiled) < UNIFIED_SCORE_OUTPUTS_SINCE
 
 
 def _sm90_ragged_score_engine_guard(graph, facts) -> Dict[int, str]:
