@@ -309,13 +309,21 @@ def _half_bwd_graph(
 ):
     """An ``sdpa_backward`` graph over BSHD-physical tensors with every output's dims / strides set (standing in for
     build_operation_graph, so the analyzer can read it host-side).  ``scale=None`` omits attn_scale -- it is optional
-    on the graph and the engine must default it to 1/sqrt(d).  Returns ``(graph, {port: tensor}, (dQ, dK, dV))``."""
+    on the graph and the engine must default it to 1/sqrt(d).  ``bias`` is True (a compact ``[1, 1, S_q, S_kv]`` bias in the io
+    dtype) or its ``(dim, stride, data_type)`` declaration.  ``stride_fn`` may map port names (q, k, v, o, do, dq,
+    dk, dv) to stride functions; a port it leaves out stays BSHD-physical.  Returns
+    ``(graph, {port: tensor}, (dQ, dK, dV))``."""
     hkv = hq if hkv is None else hkv
     d_v = d if d_v is None else d_v
     io = _io_dtype(dt)
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     shq, shk, shv, sho = [b, hq, sq, d], [b, hkv, skv, d], [b, hkv, skv, d_v], [b, hq, sq, d_v]
-    t = {n: g.tensor(name=n, dim=sh, stride=stride_fn(sh)) for n, sh in (("q", shq), ("k", shk), ("v", shv), ("o", sho), ("do", sho))}
+
+    def port_stride(port, shape):
+        fn = stride_fn.get(port, _bshd_stride) if isinstance(stride_fn, dict) else stride_fn
+        return fn(shape)
+
+    t = {n: g.tensor(name=n, dim=sh, stride=port_stride(n, sh)) for n, sh in (("q", shq), ("k", shk), ("v", shv), ("o", sho), ("do", sho))}
     if thd:
         # Ragged Stats is packed token-major (stride_h == 1, stride_s == H_q), cuDNN's ragged-Stats recipe.
         t["stats"] = g.tensor(name="stats", dim=[b, hq, sq, 1], stride=[sq * hq, 1, hq, 1], data_type=cudnn.data_type.FLOAT)
@@ -325,7 +333,8 @@ def _half_bwd_graph(
     if scale is not None:
         kw["attn_scale"] = 1.0 / math.sqrt(d) if scale == "default" else scale
     if bias:
-        t["bias"] = g.tensor(name="bias", dim=[1, 1, sq, skv], stride=[sq * skv, sq * skv, skv, 1])
+        dim, stride, bias_dt = ([1, 1, sq, skv], [sq * skv, sq * skv, skv, 1], None) if bias is True else bias
+        t["bias"] = g.tensor(name="bias", dim=list(dim), stride=list(stride), **({} if bias_dt is None else {"data_type": bias_dt}))
         kw["bias"] = t["bias"]
     if sink:
         t["sink"] = g.tensor(name="sink", dim=[1, hq, 1, 1], stride=[hq, 1, 1, 1], data_type=cudnn.data_type.FLOAT)
@@ -344,8 +353,8 @@ def _half_bwd_graph(
             t[n].set_ragged_offset(g.tensor(name=f"{n}_ro", dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64))
         kw.update(max_total_seq_len_q=b * sq, max_total_seq_len_kv=b * skv)
     dq, dk, dv = g.sdpa_backward(name="bwd", q=t["q"], k=t["k"], v=t["v"], o=t["o"], dO=t["do"], stats=t["stats"], **kw)
-    for out, sh in ((dq, shq), (dk, shk), (dv, shv)):
-        out.set_output(True).set_data_type(io).set_dim(sh).set_stride(stride_fn(sh))
+    for out, sh, port in ((dq, shq, "dq"), (dk, shk, "dk"), (dv, shv, "dv")):
+        out.set_output(True).set_data_type(io).set_dim(sh).set_stride(port_stride(port, sh))
         if thd:
             out.set_ragged_offset(g.tensor(name=f"{out.get_name()}_ro", dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64))
     if sink:
@@ -439,7 +448,7 @@ def test_reject_sink(monkeypatch):
 
 def test_thd_reads_ragged_offsets(monkeypatch):
     """The row reads every port's bound ragged offsets, so a THD graph is offered whether its layout is packed or padded
-    (the padded numerics are ``test_sdpa_bwd_thd_sm107.py``'s independent-origin cases)."""
+    (the padded numerics are ``test_sdpa_bwd_thd_origins_sm107.py``)."""
     reason = _decline_reason(monkeypatch, thd=True)
     assert reason is None or "ragged offsets" not in reason, reason
 
@@ -563,9 +572,9 @@ def _padded_keep(sq, skv, seq_q_lens, seq_kv_lens, dev="cuda"):
     return (qi < lq) & (ki < lk)
 
 
-def _reference64(q, k, v, do, keep=None, group=1, scale=None):
+def _reference64(q, k, v, do, keep=None, group=1, scale=None, bias=None):
     """fp64 attention backward on the STORAGE-rounded operands.  ``keep`` is a bool mask broadcastable to
-    [B, 1, S_q, S_kv].  GQA groups q heads CONTIGUOUSLY (kv head h serves q heads h*g .. h*g+g-1), the convention the
+    [B, 1, S_q, S_kv]; ``bias`` an additive term broadcastable to [B, H_q, S_q, S_kv], added to the scaled scores.  GQA groups q heads CONTIGUOUSLY (kv head h serves q heads h*g .. h*g+g-1), the convention the
     analyzer, the adapters and ``sdpa.fp8_ref.gqa_kv_head`` share.  ``scale`` None = 1/sqrt(d); an explicit value is the
     graph's attn_scale (0.0 included: uniform P over the kept keys, dQ = dK = 0, dV = sum(dO) / n_kept)."""
     q64, k64, v64, do64 = (x.double() for x in (q, k, v, do))
@@ -573,6 +582,8 @@ def _reference64(q, k, v, do, keep=None, group=1, scale=None):
     vx = v64.repeat_interleave(group, dim=1) if group > 1 else v64
     scale = 1.0 / math.sqrt(q.shape[3]) if scale is None else float(scale)
     s = (q64 @ kx.transpose(-1, -2)) * scale
+    if bias is not None:
+        s = s + bias.double()
     if keep is not None:
         s = s.masked_fill(~keep, float("-inf"))
     lse = torch.logsumexp(s, dim=-1)
@@ -4262,3 +4273,18 @@ def test_physical_stats_span_past_int32_is_declined(token_major):
     except (ValueError, NotImplementedError) as exc:
         reason = str(exc)
     assert reason is None or "Stats span" not in reason, reason
+
+
+def _runtime_scale_cases():
+    import test_sdpa_runtime_attn_scale as runtime_scale
+
+    return [case for case in runtime_scale.CASES if 107 in case[2]]
+
+
+@requires_rubin
+@pytest.mark.parametrize("case", _runtime_scale_cases(), ids=lambda case: case[1])
+def test_runtime_attn_scale_on_the_sm107_lane(case):
+    """``test_sdpa_runtime_attn_scale.py``'s Rubin rows (signed and zero runtime scales) through the SM107 CI entry."""
+    import test_sdpa_runtime_attn_scale as runtime_scale
+
+    runtime_scale.test_runtime_scale_changes_between_executes(*case)

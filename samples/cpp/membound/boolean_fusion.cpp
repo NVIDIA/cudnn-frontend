@@ -22,9 +22,7 @@ TEST_CASE("Boolean CMP_GT and LOGICAL_AND fusion", "[membound][boolean][pointwis
     if (cudnn_frontend::detail::get_backend_version() < 92200) {
         SKIP("Boolean fusion sample requires cuDNN backend 9.22.0 or newer at runtime.");
     }
-    if (!is_blackwell_computing_arch()) {
-        SKIP("Boolean fusion (TensorIR MemBound engine) is only supported on Blackwell (data center Blackwell)");
-    }
+    skip_if_membound_arch_unsupported();
 
     constexpr int64_t d0 = 4, d1 = 8, d2 = 16;
     constexpr int64_t numel = d0 * d1 * d2;
@@ -35,11 +33,13 @@ TEST_CASE("Boolean CMP_GT and LOGICAL_AND fusion", "[membound][boolean][pointwis
     constexpr int64_t s2 = 1;
 
     auto boolean_storage_type = fe::DataType_t::BOOLEAN;
-#if (CUDNN_VERSION >= 92500)
     if (cudnn_frontend::detail::get_backend_version() >= 92500) {
+#if (CUDNN_VERSION >= 92500)
         boolean_storage_type = fe::DataType_t::BYTE_BOOLEAN;
-    }
+#else
+        SKIP("cuDNN backend 9.25.0 or newer needs BYTE_BOOLEAN for byte-sized booleans; rebuild with 9.25.0+ headers.");
 #endif
+    }
 
     fe::graph::Graph graph{};
     graph.set_compute_data_type(fe::DataType_t::FLOAT);

@@ -44,3 +44,6 @@ O_BLOCK_SCALE_BY_DTYPE = {DTYPE_E4M3: 0, DTYPE_E5M2: 0, DTYPE_BF16: 0, DTYPE_FP1
 #   [ seq_kv_lens(B) | cu_q(B+1) | cu_k(B+1) | remap(B) | live | ctr | row_off(B+1) | unit prefix(B+1) ]
 #   = THD_BWD_WORK_PREFIX_OFF(b) + (b + 1).
 THD_BWD_META_WORDS = lambda b: 6 * b + 6  # noqa: E731
+# The forward/d128-backward metadata with the unit prefix: [ THD_META_WORDS(b) | unit prefix(B+1) ]. Host workspace
+# contracts size it before any kernel module loads.
+THD_WORK_META_WORDS = lambda b: 5 * b + 5  # noqa: E731

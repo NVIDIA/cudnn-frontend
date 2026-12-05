@@ -20,8 +20,10 @@ from types import SimpleNamespace
 
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.fwd.api_dsl import ws_align
+from cudnn.sdpa.fwd.config_sm100 import canonical_bhsd_strides
 from .prepared import ATTRIBUTES, BwdLaunchSpec, Operand, ROLES
 from .d128_thd_contract import ORIGIN_PORTS as THD_ORIGIN_PORTS, RAGGED_ROLES, KV_PORTS
+from .d128_thd_contract import ORIGIN_PORTS_MXFP8 as THD_ORIGIN_PORTS_MXFP8, RAGGED_ROLES_MXFP8
 
 # Every dense row binds the nine tensor operands plus two APPENDED slots -- the LAST two of its role list, in the order they
 # landed, each an operand exactly when its plan fact says so and None-specialized otherwise (the fixed-ABI rule the fp8 row's
@@ -41,6 +43,9 @@ _APPENDED_ROLES = ("seq_kv", EXTERNAL_DELTA_ROLE)
 _APPENDED_ATTRIBUTES = ("seq_len_kv", EXTERNAL_DELTA_ROLE)
 ROLES_F16 = ROLES[:9] + _APPENDED_ROLES
 ATTRIBUTES_F16 = ATTRIBUTES[:9] + _APPENDED_ATTRIBUTES
+# A dense half plan declared with an additive bias binds it last (slot 11), through the sibling entry ``host_f16_bias``.
+ROLES_F16_BIAS = ROLES_F16 + ("bias",)
+ATTRIBUTES_F16_BIAS = ATTRIBUTES_F16 + ("bias",)
 # A THD plan binds BOTH per-sequence length tensors (``(B,)`` lengths on the graph, ``(B,)`` or ``(B+1,)`` prefixes standalone --
 # ``bind()`` derives the form from numel, finding the two roles by NAME) right after the nine packed tensors, at slots 9 / 10 on
 # every row (the family's extra operands follow); ``length_form=True`` on its spec.  Every THD spec ends with the same appended,
@@ -125,6 +130,7 @@ _REGION_SLOTS_FP8 = (
     "q_bf16",
     "k_bf16",
     "amax_scratch",
+    "thd_origins",
 )
 # The MXFP8 row's slots (``prepared_host.R_DOT_PAD .. R_MX_DV_FOLD``): the shared nine, the dO_T staging copy, the five zero-filled SF
 # pad slabs, the two dequantized bf16 stage-3 operands and the half row's partial / fold set.
@@ -161,6 +167,7 @@ _REGION_SLOTS_MXFP8 = (
     # STAGE3_THD_SF_*``), a region of its own next to the shared THD metadata (whose layout is fixed by its readers); None dense.
     # The THD plan's zero-filled SF staging copies reuse the ``sf_*_pad`` slots above at the PACKED capacity.
     "sf_meta",
+    "thd_origins",
 )
 
 
@@ -175,6 +182,8 @@ def _payload_operand(desc, role):
     if role == "stats":
         geom, alignment = (shape[:3], strides[:3]), 4
     else:
+        # An extent-1 axis is never stepped: its stride is spelled the compact way, whatever the declaration carries.
+        strides = canonical_bhsd_strides(shape, strides)
         geom, alignment = (tuple(shape[i] for i in (0, 2, 1, 3)), tuple(strides[i] for i in (0, 2, 1, 3))), 16
     shape, strides = geom
     span = 0 if not math.prod(shape) else 1 + sum((n - 1) * st for n, st in zip(shape, strides))
@@ -276,6 +285,33 @@ def _appended_dense_operands(api):
     return operands, ((seq_kv_shape, seq_kv_strides), (delta_shape, delta_strides)), seq_kv_present, external
 
 
+def bias_geometry(desc):
+    """``(shape, strides)`` of an additive bias as the kernel indexes it: ``[1|B, 1|H_q, 1|S_q, S_kv]``, a stride-0
+    (broadcast) leading axis folded to extent 1."""
+    shape, strides = [int(x) for x in desc.shape], [int(x) for x in desc.stride]
+    for axis in range(3):
+        if strides[axis] == 0:
+            shape[axis] = 1
+    for axis in range(4):
+        if shape[axis] == 1:
+            strides[axis] = math.prod(shape[axis + 1 :])
+    return tuple(shape), tuple(strides)
+
+
+def _bias_operand(api):
+    """``(geometry, Operand, DSL dtype)`` of the dense half spec's bias slot; all None on a plan without a bias."""
+    import cutlass
+
+    desc = api.bias_desc
+    if desc is None:
+        return None, None, None
+    shape, strides = bias_geometry(desc)
+    span = 1 + sum((n - 1) * st for n, st in zip(shape, strides))
+    itemsize = desc.dtype.itemsize
+    dtype = cutlass.Float32 if _dtype_name(desc.dtype) == "float32" else _dsl_dtype(desc.dtype)
+    return (shape, strides), Operand(_dtype_name(desc.dtype), shape, strides, span, itemsize, itemsize), dtype
+
+
 def _thd_delta_operand(api):
     """The THD specs' appended delta slot -- the LAST role of every THD role list: the caller's PACKED head-major
     ``[1, H_q, ceil128(T_q)]`` fp32 delta (16-B aligned, ``H_q * ceil128(T_q)`` elements; its exact layout is checked by the adapter's
@@ -305,13 +341,17 @@ def compile_plan(api, main, mm_dk, mm_dq):
     appended, appended_geometry, seq_kv_present, external = _appended_dense_operands(api)
     operands += appended
     geometry += appended_geometry
+    # Slot 11 on a plan declared with an additive bias (``_bias_operand``): host_f16_bias views it with geometry[11].
+    bias_geom, bias_op, bias_dtype = _bias_operand(api)
+    if bias_op is not None:
+        operands += [bias_op]
+        geometry += (bias_geom,)
     regions, offset = _regions(api, _REGION_SLOTS_F16)
     config = _config(api)
     sm = _sm(api)
     dtype = _dsl_dtype(api.dtype)
-    key = repr(
-        (tuple(mod.FROST_SOURCE_DIGEST for mod in (main, mm_dk, mm_dq)), config, geometry, regions, _dtype_name(api.dtype), sm, seq_kv_present, external)
-    )
+    key = (tuple(mod.FROST_SOURCE_DIGEST for mod in (main, mm_dk, mm_dq)), config, geometry, regions, _dtype_name(api.dtype), sm, seq_kv_present, external)
+    key = repr(key if bias_op is None else key + (bias_op.dtype,))
     entry = compile_host_f16(
         main._host,
         None if getattr(main.CFG, "FUSE_DK", False) else mm_dk._host,
@@ -327,6 +367,7 @@ def compile_plan(api, main, mm_dk, mm_dq):
         # The row's name is the spec's and the artifact symbol's (``frost_sdpa_bwd_sm107_prepared`` on the Rubin row, the SM100
         # d256 row's own on ``sdpa_bwd_sm100_d256``); the host_f16 chain is the same for both.
         symbol=f"frost_{api._NAME}_prepared",
+        bias_dtype=bias_dtype,
     )
     return _spec(
         api,
@@ -334,27 +375,28 @@ def compile_plan(api, main, mm_dk, mm_dq):
         operands,
         offset,
         getattr(api, "_BINDING_NAME", api._NAME),
-        ROLES_F16,
-        ATTRIBUTES_F16,
+        ROLES_F16 if bias_op is None else ROLES_F16_BIAS,
+        ATTRIBUTES_F16 if bias_op is None else ATTRIBUTES_F16_BIAS,
         scale_log2=False,
         standalone_only_roles=(EXTERNAL_DELTA_ROLE,),
         native_binding=True,
     )
 
 
-def check_thd_origins(api):
-    """Per-port declarations only: origins remain device operands at every call."""
+def check_thd_origins(api, ports=THD_ORIGIN_PORTS):
+    """Per-port declarations only: origins remain device operands at every call.  ``ports`` is the row's origin table (the nine
+    rows, or the MXFP8 row's thirteen); row ``i`` of the materialized origins is ``ports[i]``."""
     import torch
 
     spec = api._thd_ro_spec
     fail = api._value_error_if
-    fail(bool(set(spec) - set(THD_ORIGIN_PORTS)), f"{api._NAME}: unknown THD origin port")
+    fail(bool(set(spec) - set(ports)), f"{api._NAME}: unknown THD origin port")
     fail(api.max_total_seq_len_q is None or api.max_total_seq_len_kv is None, f"{api._NAME}: THD origins require declared capacities")
     tq, tk = int(api.max_total_seq_len_q), int(api.max_total_seq_len_kv)
     fail(min(tq, tk) < 1 or max(tq, tk) > 2**32 - 1, f"{api._NAME}: physical capacities must fit positive tensor-map extents")
     fail(max(api._t_q_cap, api._t_kv_cap, api.s_q_max, api.s_k_max) > 2**31 - 256, f"{api._NAME}: packed prefix or tile count exceeds Int32")
     origins, dtypes = [], []
-    for row, port in enumerate(THD_ORIGIN_PORTS):
+    for row, port in enumerate(ports):
         if port not in spec:
             origins.append(None)
             dtypes.append(None)
@@ -381,24 +423,39 @@ def check_thd_origins(api):
 
 
 class _ThdOriginEntry:
-    """Reject gradient/metadata aliases before any prepared setup writes."""
+    """Reject gradient/metadata aliases before any prepared setup writes.
 
-    def __init__(self, fn, operands, workspace_bytes):
-        self.fn, self.workspace_bytes = fn, workspace_bytes
+    The frame is the row's operands in spec order (nine tensors, two lengths, the row's scalars, the delta slot at ``delta``, then
+    the nine ragged-offset slots) followed by its runtime slots: the workspace at ``delta + 10``, the accumulation scale at
+    ``scale``, the length form at ``scale + 1`` and the stream.  The half row has no scalars (delta 11, scale 22); the fp8 row
+    carries twelve scalars and four amax slots (delta 27, scale 39)."""
+
+    def __init__(self, fn, operands, workspace_bytes, delta=11, scale=22, n_offsets=len(THD_ORIGIN_PORTS), n_tail=0, signed_scale=False):
+        self.fn, self.workspace_bytes, self.signed_scale = fn, workspace_bytes, signed_scale
         self.spans = tuple(0 if op is None else op.span * op.itemsize for op in operands)
+        self.delta, self.scale, self.n_offsets, self.n_tail = delta, scale, n_offsets, n_tail
 
     def __call__(self, *frame):
-        if len(frame) != 25:
-            raise ValueError("D256 THD origin frame requires twenty-one operands and four runtime slots")
-        form = frame[23]
+        d, sc, n = self.delta, self.scale, self.n_offsets
+        if len(frame) != sc + 3 + self.n_tail:
+            raise ValueError(f"D256 THD origin frame requires {d + 1 + n} operands and {sc + 3 + self.n_tail - d - 1 - n} runtime slots")
+        form = frame[sc + 1]
         if form not in (0, 1, 2, 3):
             raise ValueError("D256 THD length form must encode Q and KV prefix bits")
         spans = tuple(n + (4 if i == 9 and form & 1 or i == 10 and form & 2 else 0) for i, n in enumerate(self.spans))
         from .d128_thd_contract import validate_launch
 
-        validate_launch(frame[:11] + frame[12:21], spans[:11] + spans[12:21], frame[21], self.workspace_bytes, frame[22])
-        if spans[11]:
-            lo, hi = frame[11], frame[11] + spans[11]
+        validate_launch(
+            frame[:11] + frame[d + 1 : d + 1 + n],
+            spans[:11] + spans[d + 1 : d + 1 + n],
+            frame[d + 1 + n],
+            self.workspace_bytes,
+            frame[sc],
+            n_offsets=n,
+            signed_scale=self.signed_scale,
+        )
+        if spans[d]:
+            lo, hi = frame[d], frame[d] + spans[d]
             for i in (6, 7, 8):
                 if lo < frame[i] + spans[i] and frame[i] < hi:
                     raise ValueError("D256 THD external delta overlaps a gradient output")
@@ -501,7 +558,8 @@ def compile_plan_thd(api, main, mm_dk, mm_dq):
         native_binding=True,
     )
     if origins:
-        spec = replace(spec, fn=_ThdOriginEntry(spec.fn, operands, offset))
+        # The half D256 body selects P to zero on masked cells after the exp2 and applies the scale linearly: any finite sign is served.
+        spec = replace(spec, fn=_ThdOriginEntry(spec.fn, operands, offset, signed_scale=True))
     return spec
 
 
@@ -622,6 +680,11 @@ def compile_plan_fp8_thd(api, main, mm_dk, mm_dq):
     operands += scalars
     operands += [_thd_delta_operand(api)]
     external = bool(api.external_delta)
+    origins = bool(api._thd_ro_spec)
+    if origins:
+        for name in api._thd_origin_dtypes:
+            width = 8 if name == "int64" else 4
+            operands.append(None if name is None else Operand(name, (b + 1,), (1,), b + 1, width, width))
     regions, offset = _regions(api, _REGION_SLOTS_FP8)
     config = _thd_config(api)
     sm = _sm(api)
@@ -639,24 +702,43 @@ def compile_plan_fp8_thd(api, main, mm_dk, mm_dq):
             sm,
             sm_count,
             external,
+            api._thd_origins if origins else None,
+            api._thd_origin_dtypes if origins else None,
         )
     )
+    extra = dict(origin_specs=api._thd_origins, origin_dtypes=api._thd_origin_dtypes) if origins else {}
     entry = compile_host_fp8_thd(
-        main._host, mm_dk._host, mm_dq._host, config, geometry, regions, grad_dtype, requested, sm, key, sm_count=sm_count, external_delta=external
+        main._host_origins if origins else main._host,
+        mm_dk._host_chain if origins else mm_dk._host,
+        mm_dq._host_chain if origins else mm_dq._host,
+        config,
+        geometry,
+        regions,
+        grad_dtype,
+        requested,
+        sm,
+        key,
+        sm_count=sm_count,
+        external_delta=external,
+        **extra,
     )
-    return _spec(
+    spec = _spec(
         api,
         entry,
         operands,
         offset,
         "sdpa_bwd_sm107_fp8",
-        ROLES_FP8_THD,
-        ATTRIBUTES_FP8_THD,
+        ROLES_FP8_THD + (RAGGED_ROLES if origins else ()),
+        ATTRIBUTES_FP8_THD + (RAGGED_ROLES if origins else ()),
         scale_log2=True,
         standalone_only_roles=(EXTERNAL_DELTA_ROLE,),
         length_form=True,
         native_binding=False,
     )
+    if origins:
+        # Frame: 28 operands (delta last) + 9 offsets, then workspace, scale_log2, scale, lens_form, stream.
+        spec = replace(spec, fn=_ThdOriginEntry(spec.fn, operands, offset, delta=27, scale=39))
+    return spec
 
 
 def compile_plan_mxfp8(api, main, mm_dk, mm_dq):
@@ -760,6 +842,11 @@ def compile_plan_mxfp8_thd(api, main, mm_dk, mm_dq):
     operands += [_thd_delta_operand(api)]
     geometry.append(None)
     external = bool(api.external_delta)
+    origins = bool(api._thd_ro_spec)
+    if origins:
+        for name in api._thd_origin_dtypes:
+            width = 8 if name == "int64" else 4
+            operands.append(None if name is None else Operand(name, (b + 1,), (1,), b + 1, width, width))
     regions, offset = _regions(api, _REGION_SLOTS_MXFP8)
     config = _thd_config(api)
     sm = _sm(api)
@@ -779,25 +866,43 @@ def compile_plan_mxfp8_thd(api, main, mm_dk, mm_dq):
             stage_sf_pads,
             ds_sf_policy,
             external,
+            api._thd_origins if origins else None,
+            api._thd_origin_dtypes if origins else None,
         )
     )
+    extra = dict(origin_specs=api._thd_origins, origin_dtypes=api._thd_origin_dtypes) if origins else {}
     entry = _host.compile_host_mxfp8_thd(
-        main._host, mm_dk._host, mm_dq._host, config, tuple(geometry), regions, sm, key, stage_sf_pads, ds_sf_policy, external_delta=external
+        main._host,
+        mm_dk._host_chain if origins else mm_dk._host,
+        mm_dq._host_chain if origins else mm_dq._host,
+        config,
+        tuple(geometry),
+        regions,
+        sm,
+        key,
+        stage_sf_pads,
+        ds_sf_policy,
+        external_delta=external,
+        **extra,
     )
-    return _spec(
+    spec = _spec(
         api,
         entry,
         operands,
         offset,
         "sdpa_bwd_sm107_mxfp8",
-        ROLES_MXFP8_THD,
-        ATTRIBUTES_MXFP8_THD,
+        ROLES_MXFP8_THD + (RAGGED_ROLES_MXFP8 if origins else ()),
+        ATTRIBUTES_MXFP8_THD + (RAGGED_ROLES_MXFP8 if origins else ()),
         scale_log2=True,
         standalone_only_roles=(EXTERNAL_DELTA_ROLE,),
         length_form=True,
         packed_tile_groups=(MXFP8_SF_Q_SIDE, MXFP8_SF_KV_SIDE),
         native_binding=False,
     )
+    if origins:
+        # Frame: 23 operands (delta last) + 13 offsets, then workspace, scale_log2, scale, lens_form, the two SF tile counts, stream.
+        spec = replace(spec, fn=_ThdOriginEntry(spec.fn, operands, offset, delta=22, scale=38, n_offsets=len(THD_ORIGIN_PORTS_MXFP8), n_tail=2))
+    return spec
 
 
 def _spec(
@@ -864,7 +969,7 @@ def execute_standalone(api, tensors, workspace, current_stream, scale):
                 actual = facts[spec.roles[i]]
                 if actual is not None and (not actual.contiguous or actual.numel != api.batch_size + 1):
                     raise ValueError(f"{spec.name}: {spec.roles[i]} must be contiguous with B+1 elements")
-            elif len(op.shape) == 4:
+            elif len(op.shape) == 4 and spec.roles[i] != "bias":
                 # The declared logical-BHSD geometry of the kernels' [B, S, H, D] operand view (the nine shared roles and the
                 # MXFP8 row's four extra payloads); the fp8 row's [1] scalars and the opaque SF blobs bind by facts alone.
                 geom = tuple(op.shape[j] for j in (0, 2, 1, 3)), tuple(op.strides[j] for j in (0, 2, 1, 3))

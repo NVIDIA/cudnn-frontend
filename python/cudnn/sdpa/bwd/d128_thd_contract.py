@@ -1,15 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Declaration-only workspace and pointer contracts for packed d128 backward."""
+"""Declaration-only workspace and pointer contracts for the packed SM100 backward bodies (d128 / d192 half, the FP8 pair)."""
 
-from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK, validate_accumulation_scale
+from cudnn.frost.tile_dsl.constants import THD_WORK_META_WORDS
 
-ABI_VERSION = 1
+from .d128_contract import WORKSPACE_ALIGNMENT, WORKSPACE_SLACK, validate_accumulation_scale, validate_signed_scale
+
+ABI_VERSION = 2
 IMPLEMENTATION = "accumulation_thd"
 ORIGIN_PORTS = ("q", "k", "v", "o", "do", "dq", "dk", "dv", "stats")
 RAGGED_ROLES = tuple("ragged_" + port for port in ORIGIN_PORTS)
-Q_PORTS = frozenset({"q", "o", "do", "dq", "stats"})
-KV_PORTS = frozenset({"k", "v", "dk", "dv"})
+# The MXFP8 backward binds four more ragged payloads (the transposed quantizations and the bf16 dO): they extend the table as rows
+# 9-12 on that row only, so the nine rows and every nine-row artifact keep their layout.
+MXFP8_EXTRA_ORIGIN_PORTS = ("q_T", "k_T", "do_T", "do_f16")
+ORIGIN_PORTS_MXFP8 = ORIGIN_PORTS + MXFP8_EXTRA_ORIGIN_PORTS
+RAGGED_ROLES_MXFP8 = tuple("ragged_" + port for port in ORIGIN_PORTS_MXFP8)
+Q_PORTS = frozenset({"q", "o", "do", "dq", "stats", "q_T", "do_T", "do_f16"})
+KV_PORTS = frozenset({"k", "v", "dk", "dv", "k_T"})
 MAPS_PER_SEQUENCE = 7
 
 
@@ -17,28 +24,29 @@ def _align(value):
     return (value + WORKSPACE_ALIGNMENT - 1) // WORKSPACE_ALIGNMENT * WORKSPACE_ALIGNMENT
 
 
-def workspace_offsets(batch, heads, t_q):
-    """Byte offsets shared with the traced host; arithmetic also accepts Int64."""
+def workspace_offsets(batch, heads, t_q, dq_width=128):
+    """Byte offsets shared with the traced host; arithmetic also accepts Int64.  ``dq_width`` is the FP32 dQ accumulator's
+    width (0: the body writes dQ in place and the carve starts at delta)."""
     rounded = (t_q + 127) // 128 * 128
-    delta = 4 * rounded * heads * 128
+    delta = 4 * rounded * heads * dq_width
     meta = delta + 4 * rounded * heads
-    origins = meta + _align(4 * (4 * batch + 4))
+    origins = meta + _align(4 * THD_WORK_META_WORDS(batch))
     maps = origins + _align(8 * len(ORIGIN_PORTS) * batch)
     total = maps + MAPS_PER_SEQUENCE * batch * 128
     return rounded, delta, meta, origins, maps, total
 
 
-def workspace_layout(batch, heads, t_q):
-    """Packed FP32 dQ/Delta, metadata, INT64 origins and per-sequence maps."""
+def workspace_layout(batch, heads, t_q, dq_width=128):
+    """Packed FP32 dQ (``dq_width`` > 0) / Delta, metadata, INT64 origins and per-sequence maps."""
     if any(type(n) is not int or n <= 0 for n in (batch, heads, t_q)):
-        raise ValueError("d128 THD workspace dimensions must be positive integers")
-    rounded, delta, meta, origins, maps, total = workspace_offsets(batch, heads, t_q)
+        raise ValueError("THD workspace dimensions must be positive integers")
+    rounded, delta, meta, origins, maps, total = workspace_offsets(batch, heads, t_q, dq_width)
     if total + WORKSPACE_SLACK > 2**63 - 1:
-        raise ValueError("d128 THD workspace exceeds the signed pointer range")
-    regions = (
-        (0, (1, rounded, heads, 128), (rounded * heads * 128, heads * 128, 128, 1)),
+        raise ValueError("THD workspace exceeds the signed pointer range")
+    dq = ((0, (1, rounded, heads, dq_width), (rounded * heads * dq_width, heads * dq_width, dq_width, 1)),) if dq_width else ()
+    regions = dq + (
         (delta, (1, heads, rounded), (heads * rounded, rounded, 1)),
-        (meta, (4 * batch + 4,), (1,)),
+        (meta, (THD_WORK_META_WORDS(batch),), (1,)),
         (origins, (len(ORIGIN_PORTS), batch), (batch, 1)),
         (maps, (MAPS_PER_SEQUENCE * batch * 16,), (1,)),
     )
@@ -55,27 +63,50 @@ def validate_stats_span(heads, row_capacity):
         raise ValueError("packed FP32 Stats span exceeds the signed pointer range")
 
 
-def validate_launch(pointers, spans, workspace, workspace_bytes, scale):
-    """Validate all pointer relationships before setup can write any scratch."""
-    validate_accumulation_scale(scale)
-    if len(pointers) != 20 or len(spans) != 20:
-        raise ValueError("d128 THD requires nine tensors, two lengths and nine optional offset slots")
+def validate_bounds(batch, heads, max_sq, max_skv, t_q, t_kv, t_q_phys, t_kv_phys, width, dq_width):
+    """Declaration bounds for the compact prefixes, the 3D launch and the TMA pitches of ``width``-element rows (``dq_width``:
+    the FP32 dQ accumulator's, 0 = none)."""
+    if any(type(n) is not int or n <= 0 for n in (batch, heads, max_sq, max_skv, t_q, t_kv, t_q_phys, t_kv_phys)):
+        raise ValueError("THD requires positive integer dimensions and capacities")
+    if max(max_sq, max_skv) > 2**31 - 128:
+        raise ValueError("THD sequence envelope exceeds safe Int32 tile rounding")
+    if batch > 65535 or heads > 65535 or batch * heads * ((max(max_sq, max_skv) + 127) // 128) > 2**31 - 1:
+        raise ValueError("THD launch envelope exceeds the grid or Int32 work-id range")
+    if max(t_q, t_kv) > 2**31 - 1:
+        raise ValueError("THD compact packed capacity exceeds the Int32 prefix ABI")
+    if ((t_kv + 127) // 128 + batch) * heads > 2**31 - 1:
+        raise ValueError("THD launch units exceed the grid or Int32 work-id range")
+    if max(t_q_phys, t_kv_phys) > 2**32 - 1:
+        raise ValueError("THD physical token capacity exceeds the tensor-map dimension range")
+    if max(t_q_phys, t_kv_phys) * heads * width * 2 >= 2**40:
+        raise ValueError("THD physical BSHD byte stride exceeds the tensor-map stride range")
+    if ((t_q + 127) // 128 * 128) * heads * dq_width * 4 >= 2**40:
+        raise ValueError("THD FP32 dQ byte stride exceeds the tensor-map stride range")
+
+
+def validate_launch(pointers, spans, workspace, workspace_bytes, scale, n_offsets=len(ORIGIN_PORTS), *, signed_scale=False):
+    """Validate the scale and all pointer relationships before setup can write any scratch.  ``n_offsets`` (appended) is the
+    origin table's length: nine, or the MXFP8 row's thirteen.  ``signed_scale``: the body serves any finite attn_scale, zero and
+    negative included."""
+    (validate_signed_scale if signed_scale else validate_accumulation_scale)(scale)
+    if len(pointers) != 11 + n_offsets or len(spans) != 11 + n_offsets:
+        raise ValueError(f"THD requires nine tensors, two lengths and {n_offsets} optional offset slots")
     if workspace <= 0 or workspace % 16 or workspace + workspace_bytes > 2**63 - 1:
-        raise ValueError("d128 THD requires aligned caller workspace within the signed pointer range")
+        raise ValueError("THD requires aligned caller workspace within the signed pointer range")
     extents = []
     for pointer, span in zip(pointers, spans):
         if span == 0:
             if pointer is not None:
-                raise ValueError("d128 THD received an operand absent from this specialization")
+                raise ValueError("THD received an operand absent from this specialization")
             extents.append(None)
             continue
         if pointer is None or pointer <= 0 or span <= 0 or pointer + span > 2**63 - 1:
-            raise ValueError("d128 THD operand exceeds the signed pointer range")
+            raise ValueError("THD operand exceeds the signed pointer range")
         if pointer < workspace + workspace_bytes and workspace < pointer + span:
-            raise ValueError("d128 THD caller workspace overlaps an operand")
+            raise ValueError("THD caller workspace overlaps an operand")
         extents.append((pointer, pointer + span))
     for i in (6, 7, 8):
         lo, hi = extents[i]
         for j, extent in enumerate(extents):
             if i != j and extent is not None and lo < extent[1] and extent[0] < hi:
-                raise ValueError("d128 THD gradient output overlaps another operand or metadata")
+                raise ValueError("THD gradient output overlaps another operand or metadata")
