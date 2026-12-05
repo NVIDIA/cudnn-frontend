@@ -8,7 +8,8 @@
 
 One ``@cute.kernel`` and one cluster launch run the whole BF16 backward with runtime geometry.  The configured
 communication CTAs run the dynamic task stream (``_bwd_dynamic_task_stream``): replay X, reverse-combine peer dY
-(with the router score) and reverse-dispatch dX plus dRouter.  The compute CTAs are CLC scheduled:
+(with the router score) and reverse-dispatch dX plus dRouter.  Every cluster claims its role and then its compute
+tasks from one global counter (claim-first, ``_claim``; the first indices are the communication CTAs):
 
     shared Down (SwiGLU-backward fused into its epilogue) -> shared Gate+Up dX -> shared Wgrads
     -> per-minibatch Replay (after saved ring slots) -> routed Down (swap-AB, fused SwiGLU-backward)
@@ -108,6 +109,7 @@ from ._host_common import TAIL_WIDTH, peer_address_table, row_major_view
 
 # Helpers shared with the forward mega (search bound, storage member sizes).
 from . import routed_descriptors as routed_descriptors_pkg
+from . import _claim
 from ._persistent_bf16_fwd_mega import (
     _cu_end_upper_bound,
     _routed_descriptors_or_placeholder,
@@ -1718,8 +1720,10 @@ class _PersistentBf16BwdMega:
             kernel_shared_hidden_size,
             kernel_situ_beta1,
             kernel_situ_beta2,
+            Int32(0),  # release_zero_arg (``_claim``): always the literal 0
         ).launch(
-            grid=(capacity_clusters * CLUSTER_SIZE, 1, 1),
+            # Claim-first (_claim): a fixed persistent grid; every role and task index comes from the counter.
+            grid=(_claim.device_worker_clusters(CLUSTER_SIZE) * CLUSTER_SIZE, 1, 1),
             block=(THREADS_PER_CTA, 1, 1),
             cluster=CLUSTER_SHAPE,
             smem=DYNAMIC_SHARED_MEMORY_BYTES,
@@ -4831,6 +4835,8 @@ class _PersistentBf16BwdMega:
         shared_hidden_size,
         situ_beta1,
         situ_beta2,
+        # The release-zero argument (``_claim``): the host passes the literal 0; its only use is ``_claim.release_zero``.
+        release_zero_arg: Int32,
     ) -> None:
         minibatches_per_macrobatch = runtime[_RT_MINIBATCHES_PER_MACROBATCH]
         replay_tasks = runtime[_RT_REPLAY_TASKS]
@@ -4845,7 +4851,6 @@ class _PersistentBf16BwdMega:
         thread = cute.arch.thread_idx()[0]
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-        cluster_index = cute.arch.make_warp_uniform(cute.arch.cluster_idx()[0])
         num_tokens = Int32(num_tokens_tensor[0])
         num_experts_rt = Int32(tokens_per_expert.shape[0])
         runtime = (*runtime, num_tokens, num_experts_rt)
@@ -4878,6 +4883,15 @@ class _PersistentBf16BwdMega:
         storage = smem.allocate(_PersistentBwdSharedStorage)
         clc_mbarriers_ptr = storage.clc_mbarriers.data_ptr()
         clc_response_ptr = storage.clc_response.data_ptr()
+        # Claim-first (_claim): the CLC mbarrier pair and response words are the claim slot's full / empty barriers
+        # and its two words (next task, role).  The counter is the word before the communication stream's head.
+        claim_full_mbar = clc_mbarriers_ptr
+        claim_empty_mbar = clc_mbarriers_ptr + 1
+        claim_slot = Int32(clc_response_ptr.toint())
+        claim_counter = Int64((reverse_dispatch_done.iterator + (reverse_dispatch_done.shape[0] - Int32(2))).toint())
+        _claim.init_claim_barriers(claim_full_mbar, claim_empty_mbar, thread)
+        role = _claim.claim_role(claim_counter, claim_slot + Int32(4), cta_rank, thread)
+        claim_zero = _claim.release_zero(release_zero_arg)
         clc_drain_mbarriers_ptr = storage.clc_drain_mbarriers.data_ptr()
         clc_drain_responses_ptr = storage.clc_drain_responses.data_ptr()
         gemm_ab_mbarriers_ptr = storage.gemm_ab_mbarriers.data_ptr()
@@ -4924,7 +4938,7 @@ class _PersistentBf16BwdMega:
             situ_beta1,
             situ_beta2,
         )
-        if cluster_index < Int32(comm_clusters):
+        if role < Int32(comm_clusters):
             self._run_comm_prefix(
                 runtime,
                 x_peer_table,
@@ -4948,7 +4962,7 @@ class _PersistentBf16BwdMega:
                 wgrad_read_consumed,
                 comm_mbarriers_ptr,
                 arena,
-                cluster_index,
+                role,
                 cta_rank,
                 num_comm_sms,
             )
@@ -4957,8 +4971,8 @@ class _PersistentBf16BwdMega:
             # comm/compute split strict without letting communication CTAs construct CLC, TMEM,
             # AB or accumulator pipeline state.
             role_warp = Int32(WARPS_PER_CTA)
-            if cluster_index >= Int32(comm_clusters):
-                if cluster_index < true_clusters:
+            if role >= Int32(comm_clusters):
+                if role < true_clusters:
                     role_warp = warp
 
             sA_abt = cute.make_tensor(
@@ -5102,15 +5116,6 @@ class _PersistentBf16BwdMega:
                 acc_tmem_ptr = tmem.retrieve_ptr(Float32)
 
             clc_layout = cute.make_layout((1, CLUSTER_SIZE, 1, 1))
-            clc_pipeline = pipeline.PipelineClcFetchAsync.create(
-                barrier_storage=clc_mbarriers_ptr,
-                num_stages=CLC_DEPTH,
-                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, CLC_COMPLETION_WARPS),
-                tx_count=CLC_RESPONSE_BYTES,
-                cta_layout_vmnk=clc_layout,
-                defer_sync=True,
-            )
             clc_drain_pipeline = pipeline.PipelineClcFetchAsync.create(
                 barrier_storage=clc_drain_mbarriers_ptr,
                 num_stages=CLC_DRAIN_DEPTH,
@@ -5149,15 +5154,6 @@ class _PersistentBf16BwdMega:
             pipeline_init_arrive(cluster_shape_mn=CLUSTER_SHAPE, is_relaxed=True)
             pipeline_init_wait(cluster_shape_mn=CLUSTER_SHAPE)
 
-            scheduler = utils.ClcDynamicPersistentTileScheduler.create(
-                scheduler_params,
-                cute.arch.block_idx(),
-                cute.arch.grid_dim(),
-                clc_response_ptr,
-            )
-            work = scheduler.initial_work_tile_info()
-            clc_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, CLC_DEPTH)
-            clc_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.ProducerConsumer, CLC_DEPTH)
             task_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, TASK_INFO_STAGES)
             task_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, TASK_INFO_STAGES)
             ab_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, MLP_LOAD_STAGES)
@@ -5176,11 +5172,14 @@ class _PersistentBf16BwdMega:
             mma_op_atb = tiled_mma_atb
             mma_op_replay = tiled_mma_replay
 
-            logical_cluster = work.tile_idx[0] // Int32(CLUSTER_SIZE)
-            work_valid = Int32(work.is_valid_tile)
-            # CLC warp: whether the current work item came from a CLC response that is still to be
-            # released (the initial item comes from the block index, not from a response).
-            response_pending = Int32(0)
+            # Claim-first (_claim): the first task is the cluster's role; the scheduler warp claims the next index
+            # right after it publishes the current record (prefetch; any depth is safe because the cluster runs
+            # its tasks in claim order).  An index at or past true_clusters is the stop record.
+            logical_cluster = role
+            work_valid = Int32(0)
+            if logical_cluster < true_clusters:
+                work_valid = Int32(1)
+            claim_iter = Int32(0)
             # Owner cache of the CLC warp, the only warp that decodes: padded token segment of the
             # last routed expert it decoded (empty at start); see _runtime_expert_owner_rt.
             owner_cache_expert = Int32(0)
@@ -5275,24 +5274,23 @@ class _PersistentBf16BwdMega:
                         )
                         task_pipeline.producer_commit(task_producer_state)
                     task_producer_state.advance()
+                    if active != Int32(0):
+                        logical_cluster = _claim.claim_next(
+                            claim_counter,
+                            claim_slot,
+                            claim_full_mbar,
+                            claim_empty_mbar,
+                            cta_rank,
+                            claim_iter,
+                            claim_zero,
+                        )
+                        claim_iter = claim_iter + Int32(1)
+                        work_valid = Int32(0)
+                        if logical_cluster < true_clusters:
+                            work_valid = Int32(1)
                     # Every consumer has taken this record (one stage: the phase the commit opened);
                     # for the final record this is also the pipeline's tail.
                     task_pipeline.producer_acquire(task_producer_state)
-                    if response_pending != Int32(0):
-                        with cute.arch.elect_one():
-                            clc_pipeline.consumer_release(clc_consumer_state)
-                        clc_consumer_state.advance()
-                    if active != Int32(0):
-                        if cta_rank == Int32(0):
-                            clc_pipeline.producer_acquire(clc_producer_state)
-                            scheduler.advance_to_next_work(clc_pipeline.producer_get_barrier(clc_producer_state))
-                            clc_producer_state.advance()
-                        clc_pipeline.consumer_wait(clc_consumer_state)
-                        next_work = scheduler.get_current_work()
-                        cute.arch.sync_warp()
-                        logical_cluster = next_work.tile_idx[0] // Int32(CLUSTER_SIZE)
-                        work_valid = Int32(next_work.is_valid_tile)
-                        response_pending = Int32(1)
                 else:
                     task_pipeline.consumer_wait(task_consumer_state)
                     (
@@ -5594,8 +5592,6 @@ class _PersistentBf16BwdMega:
                     initialize_mbarrier=False,
                 )
                 tmem_for_free.free(acc_tmem_ptr)
-            if role_warp == Int32(CLC_WARP) and cta_rank == Int32(0):
-                clc_pipeline.producer_tail(clc_producer_state)
 
             self._drain_clc_capacity_tail(
                 runtime,
