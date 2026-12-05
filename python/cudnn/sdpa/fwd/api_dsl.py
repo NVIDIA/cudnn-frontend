@@ -1156,6 +1156,9 @@ class SdpaFwdDsl(APIBase):
         # only on its own inputs, never on the batch, its neighbours, the phase or the plan's placement. Served by the
         # SM90 three-warpgroup body (config_sm90.TemplateParams.batch_invariant); every other adapter refuses it.
         batch_invariant: bool = False,
+        # APPENDED: the THD split count is chosen on the device at execute (the SPLIT_KV_RUNTIME knob); split_kv then only
+        # marks the split path. Served by kernels compiled with TemplateParams.runtime_split.
+        split_kv_runtime: bool = False,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1392,6 +1395,7 @@ class SdpaFwdDsl(APIBase):
         if batch_invariant and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100)):
             raise NotImplementedError("the batch-invariant SDPA forward class is served by the SM90 three-warpgroup and SM100 single-Q bodies")
         self.batch_invariant = bool(batch_invariant)
+        self.split_kv_runtime = bool(split_kv_runtime)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -4809,6 +4813,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             compile_fn = self._k_mod.compile_prepared if (self._prepared_fp8 or self._prepared_mxfp8) else self._k_mod.compile
             if self.packed_thd_split:
                 compile_fn = self._k_mod.compile_thd_split
+                if self._device_split() != bool(getattr(self._k_mod, "DEVICE_SPLIT", False)):
+                    raise RuntimeError("SPLIT_KV_RUNTIME and the compiled template's device_split disagree")
             self._compiled_kernel = compile_fn(**self._explicit_compile_kwargs())
             self._build_prepared_specs()
         elif self.thd:
@@ -5616,14 +5622,37 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             map_bytes = descriptor_bytes(b)
         base = ws_align(self._thd_meta_words() * 4) + ws_align(map_bytes) + (0 if self.has_sink else ws_align(qh * 4))
         if self.packed_thd_split:
-            from cudnn.sdpa.fwd.prepared import thd_split_workspace
+            from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX, thd_split_workspace
 
             capacity = b * self.s_q_max
             if self.max_total_seq_len_q is not None:
                 capacity = min(capacity, self.max_total_seq_len_q)
+            if self._device_split():
+                # The device rule keeps count x units within three waves of SMs, so its partials need at most that many
+                # tiles of tokens; twice the capacity keeps the floor of 2 for any step.
+                pack_g = self.h_q // self.h_kv if self.pack_gqa and self.h_q != self.h_kv else 1
+                rule_tokens = 3 * _device_sm_count(self.q_desc.device) * (128 // pack_g) // max(1, qh // pack_g)
+                rows = max(2 * capacity, rule_tokens)
+                return thd_split_workspace(base, DEVICE_SPLIT_MAX, capacity, qh, self.head_dim_v, rows=rows)
             return thd_split_workspace(base, self.split_kv, capacity, qh, self.head_dim_v)
         # The batch-invariant D256 prefill's merged-O scratch follows the metadata (base is 16-byte aligned).
         return None, base + self._bi_om_bytes()
+
+    def _device_split(self) -> bool:
+        """The kernel chooses the THD split count on the device: SPLIT_KV_RUNTIME on the plans whose template takes the count
+        at launch (the half single-Q contract's runtime_split: SM100/SM103 paged D128 THD split). Plan facts only, so a workspace
+        query before compile agrees with the compiled module (checked there)."""
+        return bool(
+            self.packed_thd_split
+            and self.split_kv_runtime
+            and self.paged
+            and self.flavor == (128, 128)
+            and self._device_cc in ((10, 0), (10, 3))
+            and not self.batch_invariant
+        )
+
+    def _device_sm_count_for_split(self) -> int:
+        return _device_sm_count(self.q_desc.device)
 
     def _bi_om_slots(self) -> int:
         selected = getattr(self, "_selected_kernel", None)
@@ -5658,7 +5687,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         wave_geometry = None
         env = units = self._thd_unit_envelope()
         if self.packed_thd_split:
-            env = units = env * self.split_kv
+            from cudnn.sdpa.fwd.prepared import DEVICE_SPLIT_MAX
+
+            env = units = env * (DEVICE_SPLIT_MAX if self._device_split() else self.split_kv)
         if getattr(self._k_mod, "THD_PERSISTENT", False):
             cluster_ctas = int(getattr(self._k_mod, "CGA_SIZE", 0) or getattr(self._k_mod, "CTA_MMA", 1))
             resident = max(1, _device_sm_count(self.q_desc.device) // max(1, cluster_ctas))
