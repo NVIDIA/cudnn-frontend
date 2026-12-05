@@ -87,6 +87,15 @@ def test_thd_split_workspace_query_before_compile(b, paged, pack_gqa):
     torch.testing.assert_close(lse, expected, atol=1e-5, rtol=1e-5)
 
 
+@pytest.fixture(autouse=True)
+def _lift_thd_offsets_unread_decline(monkeypatch):
+    """The public graph declines the padded-THD legs that never read the bound offsets (test_sdpa_fwd_thd_padded_audit.py owns
+    that contract). These cases use tight layouts and exercise the kernel path itself, so the decline is lifted here."""
+    from cudnn.sdpa.fwd import engines as _fwd_engines
+
+    monkeypatch.setattr(_fwd_engines, "_thd_offsets_unread", lambda *args, **kwargs: False)
+
+
 def _small_head_paged_owner(g, arch, splits, ranked):
     """The engine that owns an explicit D64/D128 paged THD record. The ranked candidate is chosen for the default knobs,
     so it can name a body that declines the requested split: single-Q serves a split, and on SM107 shared single-Q
