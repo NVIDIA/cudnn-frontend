@@ -4193,5 +4193,7 @@ def compile(  # noqa: A001
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
+        # Template params in the key carry every device fact this kernel uses; SM count and L2 are not baked.
+        portable=True,
         symbol="frost_sdpa_fwd",
     )

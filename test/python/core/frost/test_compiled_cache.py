@@ -45,6 +45,24 @@ def test_manifest_names_every_dependency_and_is_deterministic():
     assert cc.environment_manifest() == m  # same process, same answer
 
 
+def test_portable_manifest_keeps_only_what_every_object_depends_on(monkeypatch):
+    """A portable entry survives another driver, part name, SM count or L2 of the same compute capability."""
+    full, portable = cc.environment_manifest(), cc.environment_manifest(portable=True)
+    assert portable["tier"] == "portable" and portable["host_arch"] not in ("", "unknown")
+    for k in ("cuda_driver", "device_name", "sm_count", "l2_bytes"):
+        assert k not in portable
+    for k in ("schema", "cudnn_frontend", "cudnn_source", "cutlass_dsl", "tvm_ffi", "compute_capability"):
+        assert portable[k] == full[k]
+    from cudnn.frost import device as dev
+
+    monkeypatch.setattr(dev, "multiprocessor_count", lambda d: 68)
+    monkeypatch.setattr(dev, "device_name", lambda d: "another part")
+    assert cc.environment_manifest(portable=True) == portable
+    assert cc.environment_manifest() != full
+    monkeypatch.setattr(dev, "compute_capability", lambda d: (9, 0))
+    assert cc.environment_manifest(portable=True) != portable
+
+
 def test_entry_location_is_the_content_hash_of_manifest_and_key(tmp_path):
     m = {"schema": cc._SCHEMA, "cudnn_frontend": "1.30.0", "cutlass_dsl": "4.7.1"}
     a = cc._entry_dir(tmp_path, m, "k1")
