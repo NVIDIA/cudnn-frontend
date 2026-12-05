@@ -5861,7 +5861,8 @@ def lower_dsl_prefill(
             cluster_m=getattr(cfg, "CGA_M", 1),
             scheduler=getattr(cfg, "SCHEDULER_POLICY", SCHED_NATURAL),
             pack_group=getattr(cfg, "PACK_G", cfg.QH_PER_KH if cfg.PACK_GQA else 1),
-            split_kv=cfg.SPLIT_KV,
+            # a runtime-split kernel carries a canonical count; the plan's count is the launch argument
+            split_kv=knobs.split_kv if getattr(params, "runtime_split", False) else cfg.SPLIT_KV,
             # whether the split's partials are reduced inside the launch (one launch) or by the separate pass
             cluster_reduce=bool(getattr(api, "_cluster_combine", False)),
         )
@@ -5874,7 +5875,8 @@ def lower_dsl_prefill(
             or (hasattr(selected_kernel, "cta_group") and implementation_config["cta_group"] != selected_kernel.cta_group)
             or (hasattr(selected_kernel, "cluster_m") and implementation_config["cluster_m"] != selected_kernel.cluster_m)
             or implementation_config["scheduler"] != knobs.sched_policy
-            or params.split_kv != knobs.split_kv
+            or (params.split_kv > 1) != ((knobs.split_kv or 1) > 1)
+            or (not getattr(params, "runtime_split", False) and params.split_kv != knobs.split_kv)
             or bool(params.pack_gqa) != bool(knobs.pack_gqa)
             or (reduce_by_knob and implementation_config["cluster_reduce"] != bool(knobs.cluster_reduce))
         ):
