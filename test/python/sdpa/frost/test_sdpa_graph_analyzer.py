@@ -168,6 +168,42 @@ def test_omitted_attn_scale_is_no_scaling(attn_scale, expected):
     assert facts.scale == expected and not facts.dynamic_scale
 
 
+@pytest.mark.parametrize("by_value", [True, False], ids=["pass_by_value", "device"])
+def test_tensor_attn_scale_is_runtime(by_value):
+    """A tensor attn_scale is a runtime scale: the facts keep the tensor, and only the pass-by-value FP32 scalar (read on the
+    host at execute, the form TransformerEngine binds) is servable without a device sync."""
+    g = _mk_graph()
+    q, k, v, dims, strides = _mk_qkv(g)
+    scale = g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=by_value, name="scale")
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=scale, is_inference=True)
+    _finish_output(o, dims, strides)
+    facts = _facts(g)
+    assert facts.dynamic_scale and facts.scale is None and facts.scale_t is scale
+    reason = ga.runtime_scale_decline(facts)
+    assert (reason is None) == by_value, reason
+
+
+def test_constant_attn_scale_is_static():
+    """A graph constant (tensor_scalar) embeds its value: a static scale like a literal."""
+    g = _mk_graph()
+    q, k, v, dims, strides = _mk_qkv(g)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=g.tensor_scalar(0.125, cudnn.data_type.FLOAT), is_inference=True)
+    _finish_output(o, dims, strides)
+    facts = _facts(g)
+    assert facts.scale == 0.125 and not facts.dynamic_scale and facts.scale_t is None
+
+
+def test_runtime_scale_buffer_is_host_only():
+    """The tensor-resolved lane reads a host scalar and refuses a device buffer rather than syncing on it."""
+    assert ga.read_runtime_scale_buffer(torch.tensor([0.25], dtype=torch.float32)) == 0.25
+    assert ga.read_runtime_scale_buffer(-0.5) == -0.5
+    with pytest.raises(ValueError, match="attn_scale"):
+        ga.read_runtime_scale_buffer(float("nan"))
+    if torch.cuda.device_count():
+        with pytest.raises(ValueError, match="attn_scale"):
+            ga.read_runtime_scale_buffer(torch.ones(1, device="cuda"))
+
+
 @pytest.mark.parametrize("attn_scale", [0.1, 0.0], ids=["nonzero", "zero"])
 def test_zero_attn_scale_declined_where_the_kernel_cannot_run_it(attn_scale):
     """The SM100 forward kernels turn a zero scale into 0 * -inf on masked scores (#1435), so the row declines it and the
@@ -378,7 +414,8 @@ def test_prepared_override_capability_declines_legacy_features(feature):
     assert engines._prepared_decline_reason(legacy_caps, replace(facts, **changed), 1) is not None
     if feature == "bias" and caps.bias_d_shapes is not None:
         assert engines._prepared_decline_reason(caps, replace(facts, **changed), 1) is None
-        assert engines._bias_arm_decline(caps, replace(facts, **changed), None) is not None  # d 128 is outside the row's bias tiles
+        assert engines._bias_arm_decline(caps, replace(facts, **changed), None) is None  # the 128-wide tile reads the bias from global memory
+        assert engines._bias_arm_decline(caps, replace(facts, d_qk=512, d_v=512, **changed), None) is not None  # d 512 is outside the row's bias shapes
     # A mask-free S_kv off the KV tile masks its tail in-kernel, so overrides keep the prepared launch (#1425).
     assert engines._prepared_decline_reason(caps, replace(facts, s_kv=129), 1) is None
 
@@ -1149,12 +1186,11 @@ def test_knob_request_pack_gqa_on_mha_is_identity():
     assert _sm100_half_owner(g) in _eligible(g, engines.SdpaFwdKnobs(pack_gqa=True))
 
 
-def test_knob_request_pack_gqa_no_pow2_group_rejects_engine():
-    # GQA ratios 3 and 5 share no factor with tile_m (128): nothing can be
-    # packed, so an explicit pack_gqa=True is not honorable (never degraded).
-    g = _mk_gqa_graph(6, 2)
-    assert not _eligible(g, engines.SdpaFwdKnobs(pack_gqa=True))
-    assert not _eligible(_mk_gqa_graph(10, 2), engines.SdpaFwdKnobs(pack_gqa=True))
+def test_knob_request_pack_gqa_no_pow2_group_packs_whole_on_the_single_q_tile_only():
+    # GQA ratios 3 and 5 share no factor with tile_m (128): only the D128 single-Q
+    # decode tile packs them, whole (dead tail rows); every other owner declines.
+    for h_q, h_kv in ((6, 2), (10, 2)):
+        assert _eligible(_mk_gqa_graph(h_q, h_kv), engines.SdpaFwdKnobs(pack_gqa=True)) == {"sdpa_fwd_sm100_d128_single_q"}
 
 
 def test_knob_request_pack_gqa_partial_group_on_wired_flavors_only():
@@ -1195,6 +1231,10 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     # The SM90 batch-invariant class runs the three-WG body, so it packs as that row does.
     sm90_bi = "sdpa_fwd_sm90_bi"
     assert by_name[sm90_bi].pack_gqa_partial_d_shapes == by_name[native_sm90].pack_gqa_partial_d_shapes
+    # The SM100 class runs the single-Q body, so it packs as that row does.
+    sm100_bi = "sdpa_fwd_sm100_bi"
+    assert by_name[sm100_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_single_q"].pack_gqa_partial_d_shapes
+    assert by_name["sdpa_fwd_sm100_bi_lookahead"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d256_lookahead"].pack_gqa_partial_d_shapes
     native_sm120 = engines.engine_name(arch="sm120")
     assert by_name[native_sm120].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
     assert by_name["sdpa_fwd_sm120_d512_paired"].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
@@ -1212,7 +1252,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     sm107_half_owners = tuple(s.name for s in engines.ENGINE_SPECS if s.capabilities.implementation in engines._SM107_HALF_IMPLEMENTATIONS)
     for name in sm107_half_owners:
         assert by_name[name].pack_gqa_partial_d_shapes == by_name[native_sm107].pack_gqa_partial_d_shapes
-    no_partial_owners = ("sdpa_fwd_sm100_d192_multi_q",)
+    no_partial_owners = ("sdpa_fwd_sm100_d192_multi_q", "sdpa_fwd_sm100_bi_quad")
     for name in no_partial_owners:
         assert by_name[name].pack_gqa_partial_d_shapes == frozenset()
     others = {
@@ -1222,11 +1262,13 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
         not in (
             engines.engine_name(),
             "sdpa_fwd_sm100_d256_lookahead",
+            "sdpa_fwd_sm100_bi_lookahead",
             "sdpa_fwd_sm100_d512_2x2",
             native_sm107,
             "sdpa_fwd_sm107_d512_2x2",
             native_sm90,
             sm90_bi,
+            sm100_bi,
             native_sm120,
             "sdpa_fwd_sm120_d512_paired",
             *small_half_owners,

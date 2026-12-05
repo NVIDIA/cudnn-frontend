@@ -264,6 +264,41 @@ def test_paged_prefill_placement_stays_inside_configured_domain(monkeypatch, out
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("row,cc", [(_SM100, (10, 0)), ("sdpa_fwd_prefill_sm107", (10, 7))])
+@pytest.mark.parametrize(
+    "outside",
+    [
+        None,
+        {"has_paged_kv": True},
+        {"mixed_qkv_ragged": True},
+        {"dtype": cudnn.data_type.HALF},
+        {"d_qk": 256, "d_v": 256},
+        {"s_q": 63, "s_kv": 63},
+        {"s_kv": 512},
+        {"h_q": 12},
+        {"window_left": 128},
+        {"has_sink": True},
+        {"device_cc": (12, 0)},
+        {"b": 3},
+    ],
+)
+def test_d512_thd_prefill_placement_stays_inside_configured_domain(monkeypatch, row, cc, outside):
+    """Synthetic d512 THD prefill bounds check isolation, not measured winners: the generated table is emptied so only the
+    hand-written rule decides, and the box is moved off its measured values."""
+    from cudnn.sdpa import placement_table
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    monkeypatch.setattr(placement_table, "TABLE", {})
+    monkeypatch.setattr(placement, "D512_THD_PREFILL_MAX_BATCH", {cc: 2}, raising=False)
+    monkeypatch.setattr(placement, "D512_THD_PREFILL_MIN_S_Q", 64, raising=False)
+    monkeypatch.setattr(placement, "D512_THD_PREFILL_MAX_GROUP", 2, raising=False)
+    spec = next(spec for spec in ENGINE_SPECS if spec.name == row)
+    values = dict(b=2, h_q=4, h_kv=2, s_q=64, s_kv=64, d_qk=512, d_v=512, thd=True, padded=True, causal=False, bottom_right=False, device_cc=cc)
+    values.update(outside or {})
+    assert placement.place(spec, _facts(**values)) == (placement.TRAIL if outside else placement.LEAD)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
 @pytest.mark.parametrize(
     "chooser,decision",
@@ -905,3 +940,73 @@ def test_sm90_ragged_score_graph_leads_only_while_the_backend_plan_is_guarded_of
     )  # fmt: skip
     facts = _facts(**{**graph, **over})
     assert placement.place(spec, facts) == want
+
+
+def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
+    """Study sm90_paged_thd_split_20261130: SM90 paged THD causal graphs on D 64 / 128 / 256 with groups 4 / 8 / 16 pack, take the
+    SM90 split model and lead, except past 64 query rows: D64 trails, D128 leads only up to 128 query rows inside one wave of packed
+    tiles. Other groups keep the unpacked, unsplit plan."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
+
+    row = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
+    engine = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm90_f16_three_wg")
+    f = lambda **over: _sm107_paged_facts(
+        **{**dict(b=4, h_q=8, h_kv=1, s_q=16, s_kv=65536, max_total_seq_len_q=64, device_cc=(9, 0), device_sm_count=132), **over}
+    )
+
+    def first(x):
+        return next(k for k in heuristics._knob_sets(engine, x) if mismatch(engine.capabilities, x, k) is None)
+
+    short = f()
+    assert heuristics._sm90_paged_thd_packed(row.capabilities, short)
+    assert first(short).pack_gqa is True and first(short).split_kv > 1
+    assert placement.place(row, short) == placement.LEAD
+    assert placement.place(row, f(d_qk=256, d_v=256, h_q=32, h_kv=2, s_q=128, max_total_seq_len_q=512)) == placement.LEAD
+    assert placement.place(row, f(d_qk=64, d_v=64, h_q=32, h_kv=8, s_q=128, max_total_seq_len_q=512)) == placement.TRAIL
+    assert placement.place(row, f(s_q=128, max_total_seq_len_q=512)) == placement.LEAD  # 64 packed tiles: under one wave
+    assert placement.place(row, f(h_q=64, h_kv=8, s_q=128, max_total_seq_len_q=512)) == placement.TRAIL  # 512 tiles
+    assert placement.place(row, f(s_q=256, max_total_seq_len_q=1024)) == placement.TRAIL
+    for h_q, h_kv in ((40, 8), (16, 16), (24, 8)):  # groups 5, 1, 3 past decode: outside the packed domain
+        x = f(h_q=h_q, h_kv=h_kv, s_q=32, max_total_seq_len_q=128)
+        assert not heuristics._sm90_paged_thd_packed(row.capabilities, x)
+        assert first(x).pack_gqa is not True and first(x).split_kv in (None, 1)
+
+
+@pytest.mark.L0
+def test_sm90_paged_thd_decode_splits_and_places():
+    """Study sm90_paged_thd_decode_20261201: SM90 THD-Q paged decode / MTP (S_q <= 16) of any group, causal or mask-free, takes
+    the SM90 split model (packed where the group divides the 64-row tile) and leads ahead of the padded-Q paged table, except
+    single-row graphs of an unpackable group, single-row and unpacked graphs past one wave of unsplit CTAs. One cell per class."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
+
+    row = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
+    engine = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm90_f16_three_wg")
+    f = lambda **over: _sm107_paged_facts(
+        **{**dict(b=1, h_q=32, h_kv=8, s_q=1, s_kv=32768, max_total_seq_len_q=1, device_cc=(9, 0), device_sm_count=132), **over}
+    )
+
+    def first(x):
+        return next(k for k in heuristics._knob_sets(engine, x) if mismatch(engine.capabilities, x, k) is None)
+
+    for x in (f(), f(causal=False, bottom_right=False), f(d_qk=64, d_v=64, s_q=16, max_total_seq_len_q=16)):  # GQA decode, mask-free, D64 MTP
+        assert first(x).pack_gqa is True and first(x).split_kv > 1
+        assert placement.place(row, x) == placement.LEAD
+    mha = f(h_q=16, h_kv=16, s_q=4, max_total_seq_len_q=4)
+    assert first(mha).pack_gqa is not True and first(mha).split_kv > 1
+    assert placement.place(row, mha) == placement.LEAD
+    assert placement.place(row, f(h_q=40, h_kv=8, s_q=4, max_total_seq_len_q=4)) == placement.LEAD  # group 5 MTP, unpacked
+    assert placement.place(row, f(h_q=40, h_kv=8)) == placement.TRAIL  # group 5 single row
+    wide = f(b=64, s_kv=4096, max_total_seq_len_q=64)  # 512 unsplit CTAs
+    assert placement.place(row, wide) == placement.TRAIL
+    assert first(wide).split_kv in (None, 1)
+    # Windows (left or right) and sinks stay outside both studies: unpacked, unsplit and behind the backend, decode and prefill alike.
+    right = dict(causal=False, right_band_widening=True, right_bound=8, max_total_seq_len_q=4, s_q=4)
+    for x in (
+        f(window_left=1024),
+        f(has_sink=True),
+        f(**right),
+        f(s_q=64, max_total_seq_len_q=64, window_left=1024),
+        f(s_q=64, max_total_seq_len_q=64, has_sink=True),
+    ):
+        assert first(x).pack_gqa is not True and first(x).split_kv in (None, 1)
+        assert placement.place(row, x) == placement.TRAIL

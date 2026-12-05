@@ -122,6 +122,10 @@ class CfgD128Decode:
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
     RAGGED_Q: int = 0
+    # The batch-invariant class (TemplateParams.batch_invariant): BI = 1, the absolute chunk in tiles, and the exp2 form.
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_E2E: int = 0
 
 
 @dataclass(frozen=True)
@@ -217,6 +221,22 @@ class CfgD64Decode:
     PAGED_KV: int = 0
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_E2E: int = 0
+
+
+def _bi_fields(params: TemplateParams, d: int) -> dict:
+    """The batch-invariant record fields: the class's chunk, its exp2 form for head dim ``d`` and the correction warps'
+    registers for the merged-chunk accumulator they hold (``kernel._bi_merge``)."""
+    if not params.batch_invariant:
+        return {}
+    from .batch_invariant import CHUNK_TILES, e2e_for
+
+    if d not in (64, 128) or params.ragged_q or params.dtype_kv != -1 or (params.thd_varlen and params.split_kv > 1):
+        raise ValueError("single-Q batch-invariant: D64 / D128 over uniform half K/V; THD queries run fused")
+    # 240 (softmax) + 224 + 40 (the service warps) = 504: the launch's 168 registers x 3 warpgroups.
+    return dict(BI=1, BI_CHUNK_TILES=CHUNK_TILES, BI_E2E=int(e2e_for(d)), CORRECTION_REGS=224)
 
 
 def _d128_smem_bytes(cfg) -> int:
@@ -282,8 +302,8 @@ def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:
         (cfg.READ_TILE_ARRIVERS == 11, f"d128 decode: expected READ_TILE_ARRIVERS=11, got {cfg.READ_TILE_ARRIVERS}"),
         (cfg.TILE_K_HW_BMM1 == 16 and cfg.TILE_K_HW_BMM2 == 16, "d128 decode: f16 K=16 MMA phases"),
         (
-            not cfg.THD_VARLEN or ((cfg.TILE_K == 128 and cfg.SPLIT_KV > 1) or (cfg.TILE_K == 192 and not cfg.PAGED_KV and not cfg.PACK_GQA)),
-            "single-Q THD: D128 split or unpacked nonpaged D192",
+            not cfg.THD_VARLEN or ((cfg.TILE_K == 128 and (cfg.SPLIT_KV > 1 or cfg.BI)) or (cfg.TILE_K == 192 and not cfg.PAGED_KV and not cfg.PACK_GQA)),
+            "single-Q THD: D128 split (or the batch-invariant class's fused THD) or unpacked nonpaged D192",
         ),
         (
             cfg.RAGGED_Q == 0 or (cfg.SPLIT_KV >= 2 and cfg.PAGED_KV == 1 and cfg.SEQ_Q_LENS_PRESENT == 0),
@@ -323,7 +343,7 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
         raise ValueError("single-Q tile: QK width must be 128 or 192")
     if d_qk == 192 and not (params.thd_varlen and not params.paged_kv and not params.pack_gqa):
         raise ValueError("D192 single-Q tile requires unpacked nonpaged THD")
-    if params.thd_varlen and not ((d_qk == 192 and not params.paged_kv) or (d_qk == 128 and params.split_kv > 1)):
+    if params.thd_varlen and not ((d_qk == 192 and not params.paged_kv) or (d_qk == 128 and (params.split_kv > 1 or params.batch_invariant))):
         raise ValueError("single-Q THD: D128 split or unpacked nonpaged D192")
     if params.pv_bf16 or not params.emit_amax_o:
         raise ValueError("d128 decode: pv_bf16 / emit_amax_o are MXFP8-only experiment axes")
@@ -360,13 +380,14 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
         SPLIT_KV=int(params.split_kv),
         PACK_GQA=int(params.pack_gqa),
         QH_PER_KH=int(params.qh_per_kh),
-        # Partial PackGQA, as on the d128 prefill tile: the kernel packs the
-        # largest divisor of the group that divides the 128-row tile
-        # (HEADS_PER_TILE = PACK_G; a group sharing no factor with it raises here).
-        PACK_G=_pack_g(params, CfgD128Decode.TILE_M, partial=True),
+        # The whole group up to the 128-row tile: TILE_M // G tokens per tile, the
+        # last TILE_M % G rows dead (HEADS_PER_TILE = PACK_G = G); pack_g_divisor
+        # selects the largest divisor of G that divides the tile instead.
+        PACK_G=_pack_g(params, CfgD128Decode.TILE_M, partial=True, requires_divisible=params.pack_g_divisor),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         RAGGED_Q=int(params.ragged_q),
+        **_bi_fields(params, d_qk),
     )
     _validate_cfg_d128_decode(cfg)
     return cfg, _tma_iters(cfg)
@@ -411,7 +432,7 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
         ),
         (cfg.READ_TILE_ARRIVERS == 11, f"d64 decode: expected READ_TILE_ARRIVERS=11, got {cfg.READ_TILE_ARRIVERS}"),
         (cfg.TILE_K_HW_BMM1 == 16 and cfg.TILE_K_HW_BMM2 == 16, "d64 decode: f16 K=16 MMA phases"),
-        (not cfg.THD_VARLEN or cfg.PAGED_KV or cfg.SPLIT_KV > 1, "d64 decode: unsplit THD requires paged KV"),
+        (not cfg.THD_VARLEN or cfg.PAGED_KV or cfg.SPLIT_KV > 1 or cfg.BI, "d64 decode: unsplit THD requires paged KV"),
         (cfg.N_BMM2_CHUNKS * cfg.BMM2_CHUNK_SIZE == cfg.TILE_N, "d64 decode: BMM2 chunking is TILE_N-derived"),
         (
             cfg.Q_SWZ_BYTES == 128 and cfg.K_SWZ_BYTES == 128 and cfg.V_SWZ_BYTES == 128 and cfg.O_SWZ_BYTES == 128,
@@ -425,9 +446,10 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
 
 def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]:
     """Config for ``sm100/d128_f16_single_q/kernel.py`` at ``d_flavor=64`` -- the d64
-    flavor at ``cta_mma=1``.  Backstop, like every ``make_cfg_*``."""
-    if params.decode_quad:
-        raise ValueError("single-Q configuration cannot select the quadrant implementation")
+    flavor at ``cta_mma=1``.  Backstop, like every ``make_cfg_*``.  Under ``batch_invariant``, ``decode_quad`` selects
+    the class's quadrant placement (``kernel.BI_QUAD``); the non-BI quadrant softmax is ``sm100/d64_f16_quadrant``."""
+    if params.decode_quad and not (params.batch_invariant and params.early_q and not params.thd_varlen):
+        raise ValueError("single-Q configuration runs the quadrant form only as the batch-invariant placement (early Q, not THD)")
     _validate_params("d64", params)
     if not params.decode_tile:
         raise ValueError("d64 decode: this tile is selected by decode_tile=True (the d64 prefill leg also runs cga1)")
@@ -435,7 +457,7 @@ def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]
         raise ValueError(f"d64 decode: the decode tile is cga1 only (cta_mma=1); got cta_mma={params.cta_mma}")
     if params.dtype_qkv not in (DTYPE_BF16, DTYPE_FP16):
         raise ValueError(f"d64 decode: f16/bf16 inputs only (DTYPE_QKV 2/3); got {params.dtype_qkv}")
-    if params.thd_varlen and not params.paged_kv and params.split_kv == 1:
+    if params.thd_varlen and not params.paged_kv and params.split_kv == 1 and not params.batch_invariant:
         # Nonpaged split loads use compact or per-sequence input descriptors;
         # the shared combine owns final O/Stats origins. Unsplit stays on prefill.
         raise ValueError("d64 decode: unsplit THD requires paged KV")
@@ -475,6 +497,7 @@ def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]
         PACK_G=_pack_g(params, CfgD64Decode.TILE_M, partial=True),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
+        **_bi_fields(params, 64),
     )
     _validate_cfg_d64_decode(cfg)
     return cfg, _tma_iters(cfg)

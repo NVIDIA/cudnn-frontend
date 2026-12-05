@@ -73,6 +73,8 @@ class TestHalfForwardOwnerRegressions:
     from sdpa.frost import native_d512_paged_sm107_checks as _wide_paged
     from sdpa.frost import test_sdpa_fwd_d512_2x2_sm107 as _two_by_two
     from sdpa.frost import test_sdpa_single_sequence_setup_sm107 as _single
+    from sdpa.frost import native_d128_dense_paged_determinism as _paged_determinism
+    from sdpa.frost import native_d64_paged_thd_determinism as _paged_thd
 
     _d512_role_split = staticmethod(_half._d512_role_split)
     test_role_split_reference = staticmethod(_half.test_d512_half_prefolded_scale_matches_the_oracle)
@@ -84,6 +86,8 @@ class TestHalfForwardOwnerRegressions:
     test_small_paged_boundaries = staticmethod(_small_paged.test_page_boundaries)
     test_wide_paged_boundaries = staticmethod(_wide_paged.test_boundaries)
     test_single_sequence_batch_bytes = staticmethod(_single.test_single_sequence_batch_bytes)
+    test_d192_whole_group_replay_batch = staticmethod(_paged_determinism.test_d192_whole_group_replay_batch)
+    test_wide_thd_batch_and_golden = staticmethod(_paged_thd.test_wide_thd_batch_and_golden)
 
 
 @requires_rubin
@@ -101,6 +105,26 @@ class TestSparseDecodeForwardRegressions:
     test_wide_tile_no_spill = staticmethod(_decode.test_sm107_decode_wide_tile_renderings_carry_no_spill)
     test_column_groups = staticmethod(_decode.test_decode_kernel_four_column_groups)
     test_source_twin = staticmethod(_decode.test_sm107_decode_body_matches_the_sm100_body)
+
+
+@requires_rubin
+class TestE4M3PeakedRowTailMass:
+    """Keep the E4M3 peaked-row tail-mass regression in the SM107 CI selection."""
+
+    from sdpa.frost import test_sdpa_fwd_fp8_peaked_row as _peaked
+
+    test_keeps_tail_mass = staticmethod(_peaked.test_e4m3_peaked_row_keeps_tail_mass)
+
+
+@requires_rubin
+class TestSignedRuntimeScale:
+    """Keep the signed and zero attn_scale regressions in the selected SM107 CI entry."""
+
+    from sdpa.frost import test_sdpa_bwd_dsl_sm107 as _bwd
+    from sdpa.frost import test_sdpa_fwd_dsl_sm107 as _fwd
+
+    test_runtime_attn_scale = staticmethod(_bwd.test_runtime_attn_scale_on_the_sm107_lane)
+    test_standalone_zero_attn_scale = staticmethod(_fwd.test_standalone_zero_attn_scale_on_the_sm107_lane)
 
 
 @requires_rubin
@@ -123,6 +147,17 @@ class TestD128Fp8PhysicalOrigins:
     test_independent_origins_rebind_replay = staticmethod(_origins.test_independent_origins_rebind_replay)
     test_origins_without_total_hints = staticmethod(_origins.test_origins_without_total_hints)
     test_origin_golden = staticmethod(_origins.test_origin_golden)
+
+
+@requires_rubin
+class TestNativeFp8WholeGroupPack:
+    """Whole-group PackGQA on the paged D64 / D128 per-tensor FP8 multi-Q body: dead tail rows write nothing."""
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_whole_group_pack = staticmethod(_decode.test_native_fp8_whole_group_pack)
+    test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
 
 
 @requires_rubin
@@ -2687,6 +2722,26 @@ class TestD512Mxfp8Backward:
     test_graph_numerics = staticmethod(d512_mx_checks.test_graph_numerics)
     test_declines_unsupported = staticmethod(d512_mx_checks.test_declines_unsupported)
     test_replay_batch_and_golden = staticmethod(d512_mx_checks.test_replay_batch_and_golden)
+
+
+# Half D512 THD backward on the cc 10.7 row: one case per variant, run on the row's own stage-2 arm.
+import test_sdpa_bwd_sm107_d512_determinism as _d512_half_det
+import test_sdpa_bwd_thd_origins_sm100 as _thd_origins
+import test_sdpa_bwd_thd_sm100 as _thd_bwd
+
+stage2_datapath = _thd_bwd.stage2_datapath  # fixture of the re-exported tests
+
+
+@requires_rubin
+class TestD512HalfThdBackward:
+    test_packed = staticmethod(_thd_bwd.test_graph_thd_self_attention)
+    test_stats_packings = staticmethod(_thd_bwd.test_graph_thd_stats_packings)
+    test_gqa = staticmethod(_thd_bwd.test_graph_thd_gqa)
+    test_bottom_right = staticmethod(_thd_bwd.test_graph_thd_causal_bottom_right)
+    test_head_chunk_claim_reset = staticmethod(_thd_bwd.test_graph_thd_forced_head_chunks_publish_live_and_reseed_the_claim_counter)
+    test_ragged_offsets_rebind_and_replay = staticmethod(_thd_origins.test_origins_rebind_and_replay)
+    test_ragged_offsets_replay_and_batch_invariance = staticmethod(_d512_half_det.test_thd_origins_replay_and_batch_invariance)
+    test_ragged_offsets_golden = staticmethod(_d512_half_det.test_thd_origins_golden)
 
 
 @pytest.mark.L0

@@ -77,7 +77,8 @@ def test_whole_group_dense_paged(group, dims, cga, split, s_q, monkeypatch):
 
     def compile_native(api):
         original(api)
-        assert api._k_mod.__file__.endswith("sm107/d128_f16_multi_q/kernel.py")
+        owner = "sm107/d192_f16_multi_q/kernel.py" if dims == (192, 128) else "sm107/d128_f16_multi_q/kernel.py"
+        assert api._k_mod.__file__.endswith(owner), api._k_mod.__file__
         assert (api._k_mod.CFG.PACK_G, api._k_mod.CFG.CTA_MMA, api._k_mod.CFG.SPLIT_KV) == (group, cga, split)
         seen.append(True)
 

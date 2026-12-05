@@ -9,6 +9,7 @@ facts are synthetic, or the device is modelled as cc 10.7 with the sm_107a DSL t
 test_sdpa_fwd_heuristics.py::sm107_metadata_target models it), and nothing is ever built or executed."""
 
 import math
+import os
 
 import pytest
 
@@ -618,8 +619,9 @@ def test_fp8_single_query_guard_is_current(monkeypatch):
 
 
 # ------------------------------------------------------------------------------------ paged THD decode engine-10 guard
-# The native SM100 forward engine (10) returns a wrong O for a paged d128 forward with THD queries of one token per
-# sequence (declared S_q = 1); sdpa/fwd/backend_guard.py keeps engine 10 off those graphs until a recorded fix.
+# The native SM100 / SM107 forward engines (10, and 18 on cc 10.7) return a wrong O for a paged d128 forward with THD
+# queries of one token per sequence (declared S_q = 1); sdpa/fwd/backend_guard.py keeps them off those graphs until a
+# recorded fix.
 
 _PAGED_THD_DECODE = dict(
     dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=False, device_cc=(10, 0), s_q=1, s_kv=1024,
@@ -627,13 +629,13 @@ _PAGED_THD_DECODE = dict(
 )  # fmt: skip
 
 
-@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("cc, engines", [((10, 0), {10}), ((10, 3), {10}), ((10, 7), {10, 18})])
 @pytest.mark.parametrize("h_q", [8, 16, 32])
-def test_paged_thd_decode_engine_guard_arms(monkeypatch, cc, h_q):
+def test_paged_thd_decode_engine_guard_arms(monkeypatch, cc, engines, h_q):
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
     monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.30.0")
     excluded = _bg.backend_engine_guard(None, _facts(**{**_PAGED_THD_DECODE, "device_cc": cc, "h_q": h_q}))
-    assert list(excluded) == [_bg.PAGED_THD_SQ1_WRONG_O_ENGINE] and "one token per sequence" in excluded[10]
+    assert set(excluded) == engines and all("one token per sequence" in excluded[e] for e in engines)
 
 
 @pytest.mark.parametrize(
@@ -644,6 +646,8 @@ def test_paged_thd_decode_engine_guard_arms(monkeypatch, cc, h_q):
         dict(has_paged_kv=False),
         dict(d_qk=64, d_v=64),
         dict(device_cc=(9, 0)),
+        dict(device_cc=(12, 0)),
+        dict(device_cc=(10, 7), d_qk=64, d_v=64),
         dict(is_backward=True),
     ],
 )
@@ -703,42 +707,213 @@ def _requires_paged_thd_decode_device():
     import torch
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _bg.PAGED_THD_SQ1_WRONG_O_DEVICES:
-        pytest.skip("the paged THD decode engine guard covers cc 10.0 / 10.3 devices")
+        pytest.skip("the paged THD decode engine guard covers cc 10.0 / 10.3 / 10.7 devices")
 
 
-def test_paged_thd_decode_never_offers_engine_10_and_its_default_is_right(monkeypatch):
+def test_paged_thd_decode_never_offers_the_wrong_engines_and_its_default_is_right(monkeypatch):
     _requires_paged_thd_decode_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     g, pack, o, ref = _paged_thd_decode_graph()
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-    if _bg.backend_engine_guard(g, g._facts_for(graph_analyzer.analyze)):
-        assert _bg.PAGED_THD_SQ1_WRONG_O_ENGINE not in [int(p.engine_id) for p in g.plans]
+    excluded = _bg.backend_engine_guard(g, g._facts_for(graph_analyzer.analyze))
+    assert not set(excluded) & {int(p.engine_id) for p in g.plans}
     _run_plan(g, pack, 0)
     assert (o.float() - ref).abs().max().item() < 0.02
 
 
 def test_paged_thd_decode_engine_guard_is_current(monkeypatch):
-    """Detector for PAGED_THD_SQ1_WRONG_O_FIXED_IN: with the guard lifted, the installed backend's engine-10 plan runs
-    the graph above against an fp32 reference. While no fix version is recorded it must still be wrong (a right O fails
-    with the version to record); at or above a recorded version it must be right."""
+    """Detector for PAGED_THD_SQ1_WRONG_O_FIXED_IN: with the guard lifted, every plan of the device's guarded engines that
+    the installed backend offers and builds runs the graph above against an fp32 reference. While no fix version is
+    recorded each must still be wrong (a right O fails, naming the plans to record); at or above a recorded version each
+    must be right."""
+    import torch
+
     _requires_paged_thd_decode_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     recorded = _bg.PAGED_THD_SQ1_WRONG_O_FIXED_IN
     monkeypatch.setattr(_bg, "PAGED_THD_SQ1_WRONG_O_FIXED_IN", 0)  # lift the guard
     g, pack, o, ref = _paged_thd_decode_graph()
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-    native = [i for i, p in enumerate(g.plans) if int(p.engine_id) == _bg.PAGED_THD_SQ1_WRONG_O_ENGINE]
-    if not native:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no engine 10 plan for this graph")
-    try:
-        _run_plan(g, pack, native[0])
-    except cudnn.cudnnGraphNotSupportedError as e:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} engine 10 does not build this graph: {str(e)[:120]}")
-    err = (o.float() - ref).abs().max().item()
+    guarded = set(_bg.PAGED_THD_SQ1_WRONG_O_ENGINES[torch.cuda.get_device_capability()])
+    errors = {}  # plan name (engine and knobs) -> max |O - ref|, for every guarded plan that builds
+    for index in [i for i, p in enumerate(g.plans) if int(p.engine_id) in guarded]:
+        try:
+            _run_plan(g, pack, index)
+        except cudnn.cudnnGraphNotSupportedError:
+            continue
+        errors[g.get_plan_name_at_index(index)] = (o.float() - ref).abs().max().item()
+    if not errors:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} builds none of the guarded engines for this graph")
     if recorded is None:
-        assert err > 0.02, f"cuDNN {cudnn.backend_version()} engine 10 returns the right O (err {err:.1e}): record PAGED_THD_SQ1_WRONG_O_FIXED_IN"
+        right = {plan: err for plan, err in errors.items() if err <= 0.02}
+        assert not right, (
+            f"cuDNN {cudnn.backend_version()} plans {right} return the right O (all: {errors}): record PAGED_THD_SQ1_WRONG_O_FIXED_IN, "
+            f"narrowed to the recovered engines / devices if only some recovered"
+        )
     elif cudnn.backend_version() >= recorded:
-        assert err < 0.02, f"cuDNN {cudnn.backend_version()} engine 10 err {err:.1e} at or above the recorded fix {recorded}"
+        assert all(err < 0.02 for err in errors.values()), f"cuDNN {cudnn.backend_version()} errors {errors} at or above the recorded fix {recorded}"
+
+
+# ------------------------------------------------------------------------------- mixed-ragged decode engine guard
+# The native and composite SM100 / SM107 forward engines return a wrong O for some sequences of a GQA decode graph with
+# dense Q / O and ragged K / V; sdpa/fwd/backend_guard.py keeps them off those graphs until a recorded fix.
+
+_MIXED_RAGGED_DECODE = dict(
+    dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=False, device_cc=(10, 0), s_q=1, s_kv=4096,
+    h_q=32, h_kv=8, thd=False, mixed_qkv_ragged=True, padded=True,
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("cc, engines", [((10, 0), {10, 3}), ((10, 3), {10, 3}), ((10, 7), {18, 10, 16, 3})])
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
+@pytest.mark.parametrize("d", [64, 128])
+def test_mixed_ragged_decode_engine_guard_arms(monkeypatch, cc, engines, dtype, d):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.30.0")
+    facts = _facts(**{**_MIXED_RAGGED_DECODE, "device_cc": cc, "dtype": dtype, "dtype_o": dtype, "d_qk": d, "d_v": d})
+    excluded = _bg.backend_engine_guard(None, facts)
+    assert set(excluded) == engines and all("dense Q / O and ragged K / V" in excluded[e] for e in engines)
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(mixed_qkv_ragged=False, thd=True),  # all ragged: right
+        dict(mixed_qkv_ragged=False, thd=False, padded=False),  # all dense
+        dict(thd=True),  # ragged Q, dense K / V: the backend takes the ragged grid
+        dict(s_q=2),
+        dict(h_q=8),  # MHA: right
+        dict(device_cc=(9, 0)),
+        dict(device_cc=(12, 0)),
+        dict(is_backward=True),
+    ],
+)
+def test_mixed_ragged_decode_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    assert _bg.backend_engine_guard(None, _facts(**{**_MIXED_RAGGED_DECODE, **over})) == {}
+
+
+def test_mixed_ragged_decode_engine_guard_version_bound(monkeypatch):
+    facts = _facts(**_MIXED_RAGGED_DECODE)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    monkeypatch.setattr(_bg, "MIXED_RAGGED_DECODE_FIXED_IN", 93100)
+    assert _bg.backend_engine_guard(None, facts) == {}
+    monkeypatch.setattr(_bg, "MIXED_RAGGED_DECODE_FIXED_IN", 93101)
+    assert sorted(_bg.backend_engine_guard(None, facts)) == [3, 10]
+
+
+def _mixed_ragged_decode_graph(implementation=None, b=64):
+    """bf16 d128 decode, 32 / 8 heads: Q / O dense (B, H, 1, D), K / V packed with int32 ragged offsets, KV 900-4096.
+    ``implementation``: a cudnn.attention_implementation name, or None for the default."""
+    import torch
+
+    hq, hkv, d, s_kv = 32, 8, 128, 4096
+    lens = torch.randint(900, s_kv + 1, (b,), generator=torch.Generator().manual_seed(5)).tolist()
+    total = sum(lens)
+    gen = torch.Generator(device="cuda").manual_seed(2)
+    q = torch.randn(b, hq, d, device="cuda", generator=gen).to(torch.bfloat16)
+    k = torch.randn(total, hkv, d, device="cuda", generator=gen).to(torch.bfloat16)
+    v = torch.randn(total, hkv, d, device="cuda", generator=gen).to(torch.bfloat16)
+    o = torch.empty_like(q)
+    offsets = (torch.tensor([0] + lens, device="cuda").cumsum(0) * (hkv * d)).to(torch.int32).view(b + 1, 1, 1, 1)
+    len_q = torch.ones(b, 1, 1, 1, device="cuda", dtype=torch.int32)
+    len_kv = torch.tensor(lens, device="cuda", dtype=torch.int32).view(b, 1, 1, 1)
+    g = pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    Q = g.tensor(name="q", dim=[b, hq, 1, d], stride=[hq * d, d, hq * d, 1], data_type=cudnn.data_type.BFLOAT16)
+    kv_stride = [s_kv * hkv * d, d, hkv * d, 1]
+    K = g.tensor(name="k", dim=[b, hkv, s_kv, d], stride=kv_stride, data_type=cudnn.data_type.BFLOAT16)
+    V = g.tensor(name="v", dim=[b, hkv, s_kv, d], stride=kv_stride, data_type=cudnn.data_type.BFLOAT16)
+    RK, RV, LQ, LKV = (g.tensor_like(t) for t in (offsets, offsets, len_q, len_kv))
+    K.set_ragged_offset(RK)
+    V.set_ragged_offset(RV)
+    O, _ = g.sdpa(
+        q=Q, k=K, v=V, attn_scale=d**-0.5, generate_stats=False, use_padding_mask=True, seq_len_q=LQ, seq_len_kv=LKV,
+        max_total_seq_len_kv=total, **({"implementation": getattr(cudnn.attention_implementation, implementation)} if implementation else {}),
+    )  # fmt: skip
+    O.set_output(True).set_dim([b, hq, 1, d]).set_stride([hq * d, d, hq * d, 1])
+    g.validate()
+    g.build_operation_graph()
+    refs, start = [], 0
+    for n in lens:
+        ki = k[start : start + n].float().repeat_interleave(hq // hkv, 1)
+        vi = v[start : start + n].float().repeat_interleave(hq // hkv, 1)
+        start += n
+        refs.append(torch.einsum("hk,khd->hd", torch.softmax(torch.einsum("hd,khd->hk", q[len(refs)].float(), ki) * d**-0.5, -1), vi))
+    pack = {Q: q, K: k, V: v, RK: offsets, RV: offsets, LQ: len_q, LKV: len_kv, O: o}
+    return g, pack, o, torch.stack(refs)
+
+
+def _wrong_sequences(g, pack, o, ref, index, runs):
+    """Per run, how many sequences of plan ``index`` miss the reference by more than 0.01 (right plans: < 1e-3)."""
+    import torch
+
+    g.build_plan_at_index(index)
+    ws = torch.empty(max(g.get_workspace_size_plan_at_index(index), 1), device="cuda", dtype=torch.uint8)
+    counts = []
+    for _ in range(runs):
+        o.fill_(float("nan"))
+        g.execute_plan_at_index(pack, ws, index=index)
+        torch.cuda.synchronize()
+        counts.append(int((~((o.float() - ref).abs().amax(dim=(1, 2)) < 0.01)).sum()))
+    return counts
+
+
+def _requires_mixed_ragged_decode_device():
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _bg.MIXED_RAGGED_DECODE_WRONG_O_DEVICES:
+        pytest.skip("the mixed-ragged decode engine guard covers cc 10.0 / 10.3 / 10.7 devices")
+
+
+@pytest.mark.parametrize("implementation", [None, "COMPOSITE"])
+def test_mixed_ragged_decode_never_offers_the_wrong_engines_and_its_default_is_right(monkeypatch, implementation):
+    _requires_mixed_ragged_decode_device()
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    g, pack, o, ref = _mixed_ragged_decode_graph(implementation)
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    excluded = _bg.backend_engine_guard(g, g._facts_for(graph_analyzer.analyze))
+    assert not set(excluded) & {int(p.engine_id) for p in g.plans}
+    fixed_in = _bg.MIXED_RAGGED_DECODE_FIXED_IN
+    assert bool(excluded) == (fixed_in is None or cudnn.backend_version() < fixed_in)
+    assert _wrong_sequences(g, pack, o, ref, 0, runs=10) == [0] * 10, g.get_plan_name_at_index(0)
+
+
+def test_mixed_ragged_decode_engine_guard_is_current(monkeypatch):
+    """Detector for MIXED_RAGGED_DECODE_FIXED_IN: with the guard lifted, every plan of the device's guarded engines that the
+    installed backend offers for the default implementation and builds runs the graph above 40 times (the wrong sequences vary from run to run, and on some
+    builds most runs are right). While no
+    fix version is recorded each must still be wrong in some run (all right fails, naming the plans to record); at or above
+    a recorded version each must be right in every run. Run it on a full-size part: on a 68-SM cc 10.0 part every run of
+    engine 10 was right on a build where full-size parts are wrong."""
+    import torch
+
+    _requires_mixed_ragged_decode_device()
+    # Some guarded plans stall on this graph instead of returning (cc 10.0 / 10.3 on 9.28, cc 10.3 on later builds), which
+    # hangs the process: this runs only on request, on a device nothing else is using.
+    if os.environ.get("CUDNN_FE_TEST_LIFT_STALLING_GUARDS") != "1":
+        pytest.skip("lifts a guard over plans that can stall: set CUDNN_FE_TEST_LIFT_STALLING_GUARDS=1 to run")
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    recorded = _bg.MIXED_RAGGED_DECODE_FIXED_IN
+    monkeypatch.setattr(_bg, "MIXED_RAGGED_DECODE_FIXED_IN", 0)  # lift the guard
+    g, pack, o, ref = _mixed_ragged_decode_graph()
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    guarded = set(_bg.MIXED_RAGGED_DECODE_WRONG_O_ENGINES[torch.cuda.get_device_capability()])
+    wrong = {}  # plan name (engine and knobs) -> wrong sequences per run, for every guarded plan that builds
+    for index in [i for i, p in enumerate(g.plans) if int(p.engine_id) in guarded]:
+        try:
+            wrong[g.get_plan_name_at_index(index)] = _wrong_sequences(g, pack, o, ref, index, runs=40)
+        except cudnn.cudnnGraphNotSupportedError:
+            continue
+    if not wrong:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} builds none of the guarded engines for this graph")
+    if recorded is None:
+        right = [plan for plan, counts in wrong.items() if not any(counts)]
+        assert not right, (
+            f"cuDNN {cudnn.backend_version()} plans {right} return the right O in every run (all: {wrong}): record "
+            f"MIXED_RAGGED_DECODE_FIXED_IN, narrowed to the recovered engines / devices if only some recovered"
+        )
+    elif cudnn.backend_version() >= recorded:
+        assert not any(any(counts) for counts in wrong.values()), f"cuDNN {cudnn.backend_version()} {wrong} at or above the recorded fix {recorded}"
 
 
 # ------------------------------------------------------------------------- SM90 ragged score-output engine-9 guard
@@ -751,12 +926,37 @@ _SM90_RAGGED_SCORE = dict(
 )  # fmt: skip
 
 
+def _pin_versions(monkeypatch, backend, compiled=None):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: backend)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: f"{backend // 10000}.{backend // 100 % 100}.0")
+    monkeypatch.setattr(cudnn._pybind_module, "_compiled_cudnn_version", backend if compiled is None else compiled, raising=False)
+
+
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("outputs", [dict(), dict(has_score_sum_exp=False), dict(has_score_max=False)], ids=["both", "max", "sum_exp"])
-def test_sm90_ragged_score_engine_guard_arms(monkeypatch, outputs):
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 92800)
-    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.28.0")
-    excluded = _bg.backend_engine_guard(None, _facts(**{**_SM90_RAGGED_SCORE, **outputs}))
+def test_sm90_ragged_score_engine_guard_arms(monkeypatch, outputs, dtype):
+    _pin_versions(monkeypatch, 92800)
+    excluded = _bg.backend_engine_guard(None, _facts(**{**_SM90_RAGGED_SCORE, **outputs, "dtype": dtype, "dtype_o": dtype}))
     assert list(excluded) == [_bg.SM90_RAGGED_SCORE_NVRTC_ENGINE] and "#3085" in excluded[9]
+
+
+@pytest.mark.parametrize(
+    "backend, compiled, implementation, engine",
+    [
+        (92800, 92800, "AUTO", 9),  # the unified node takes the score outputs: global ids
+        (92000, 92000, "AUTO", 2),  # 9.20: AUTO lowers as COMPOSITE, so the backend's own ids
+        (92800, 92000, "AUTO", 2),  # an extension built against 9.20 headers lowers AUTO as COMPOSITE too
+        (92800, 92800, "COMPOSITE", 2),
+        (92800, 92800, "UNIFIED", 9),
+    ],
+)
+def test_sm90_ragged_score_engine_guard_follows_the_lowered_implementation(monkeypatch, backend, compiled, implementation, engine):
+    from types import SimpleNamespace
+
+    _pin_versions(monkeypatch, backend, compiled)
+    node = SimpleNamespace(params={"implementation": getattr(cudnn.attention_implementation, implementation)})
+    monkeypatch.setattr(graph_analyzer, "_single_sdpa_node", lambda graph: node)
+    assert list(_bg._sm90_ragged_score_engine_guard(object(), _facts(**_SM90_RAGGED_SCORE))) == [engine]
 
 
 @pytest.mark.parametrize(
@@ -778,7 +978,7 @@ def test_sm90_ragged_score_engine_guard_version_bounds(monkeypatch):
     facts = _facts(**_SM90_RAGGED_SCORE)
     monkeypatch.setattr(cudnn, "backend_version", lambda: 91900)  # 9.19.0.56 measured to build
     assert _bg._sm90_ragged_score_engine_guard(None, facts) == {}
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    _pin_versions(monkeypatch, 93100)
     monkeypatch.setattr(_bg, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", 93100)
     assert _bg._sm90_ragged_score_engine_guard(None, facts) == {}
     monkeypatch.setattr(_bg, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", 93101)
@@ -839,14 +1039,16 @@ def _requires_sm90_ragged_score_device():
 
 @pytest.mark.parametrize("implementation", ["AUTO", "COMPOSITE"])
 def test_sm90_ragged_score_graph_never_offers_the_failing_engine_and_builds(monkeypatch, implementation):
-    """AUTO graphs list global engine ids (the failing engine is 9), COMPOSITE graphs the backend's own (the same engine is 2)."""
+    """A graph lowered as UNIFIED lists global engine ids (the failing engine is 9), one lowered as COMPOSITE the backend's
+    own (the same engine is 2); AUTO lowers as COMPOSITE before 9.21. Other guards may drop more engines on some versions."""
     _requires_sm90_ragged_score_device()
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     g, pack = _sm90_ragged_score_graph(getattr(cudnn.attention_implementation, implementation))
     excluded = g._backend_engine_exclusions()
     fixed = _bg.SM90_RAGGED_SCORE_NVRTC_FIXED_IN is not None and cudnn.backend_version() >= _bg.SM90_RAGGED_SCORE_NVRTC_FIXED_IN
-    failing = _bg.SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if implementation == "COMPOSITE" else _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE
-    assert list(excluded) == ([] if fixed else [failing])
+    composite = implementation == "COMPOSITE" or min(cudnn.backend_version(), cudnn._pybind_module._compiled_cudnn_version) < 92100
+    failing = _bg.SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if composite else _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE
+    assert (failing in excluded) != fixed and (fixed or "#3085" in excluded[failing]), excluded
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     assert not set(excluded) & {int(p.engine_id) for p in g.plans}
     _run_plan(g, pack, 0)
@@ -862,9 +1064,10 @@ def test_sm90_ragged_score_engine_guard_is_current(monkeypatch):
     monkeypatch.setattr(_bg, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", 0)  # lift the guard
     g, pack = _sm90_ragged_score_graph()
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-    native = [i for i, p in enumerate(g.plans) if int(p.engine_id) == _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE]
+    engine = _bg.SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if _bg._composite_implementation(g) else _bg.SM90_RAGGED_SCORE_NVRTC_ENGINE
+    native = [i for i, p in enumerate(g.plans) if int(p.engine_id) == engine]
     if not native:
-        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no engine 9 plan for this graph")
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers no engine {engine} plan for this graph")
     failed = []
     for index in native:
         try:
@@ -874,8 +1077,8 @@ def test_sm90_ragged_score_engine_guard_is_current(monkeypatch):
     if recorded is None:
         built = [i for i in native if i not in failed]
         assert not built, (
-            f"cuDNN {cudnn.backend_version()} builds engine 9 plans {built} (plans {failed} still fail): the guard drops every engine 9 plan, "
+            f"cuDNN {cudnn.backend_version()} builds engine {engine} plans {built} (plans {failed} still fail): the guard drops every such plan, "
             f"so narrow it to the failing plans or record SM90_RAGGED_SCORE_NVRTC_FIXED_IN"
         )
     elif cudnn.backend_version() >= recorded:
-        assert not failed, f"cuDNN {cudnn.backend_version()} engine 9 plans {failed} fail at or above the recorded fix {recorded}"
+        assert not failed, f"cuDNN {cudnn.backend_version()} engine {engine} plans {failed} fail at or above the recorded fix {recorded}"

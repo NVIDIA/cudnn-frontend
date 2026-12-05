@@ -19,7 +19,9 @@ variant-pack resolution and TensorDesc construction.
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import math
 import numbers
 from dataclasses import dataclass, field, replace
 from typing import Any, Optional
@@ -316,6 +318,8 @@ class SdpaGraphFacts:
     o_t: Any = None
     stats_t: Any = None
     sink_t: Any = None
+    # The attn_scale tensor of a runtime-scale graph (dynamic_scale); None for a static scale.
+    scale_t: Any = None
     seq_kv_t: Any = None
     seq_q_t: Any = None
     # Paged KV block tables, (B, 1, max_pages, 1) int32; when the graph declares
@@ -391,11 +395,10 @@ class SdpaGraphFacts:
     descale_k_t: Any = None
     descale_v_t: Any = None
     scale_o_t: Any = None
-    # cuDNN's Scale_S/Descale_S: they quantize P, the softmax OUTPUT. The FROST
-    # per-tensor FP8 and MXFP8 rows never read them: each kernel casts P with its
-    # own fixed power-of-two bias (P_CAST_LOG2_SCALE) and cancels it exactly, which
-    # equals the graph for the reciprocal pair the docs prescribe. A non-reciprocal
-    # pair is device data, so it is not detected at plan time.
+    # cuDNN's Scale_S/Descale_S: they quantize P, the softmax OUTPUT, so O carries
+    # their product. The FROST per-tensor FP8 rows scale O by scale_s * descale_s on
+    # device; P keeps each kernel's own power-of-two cast bias (P_CAST_LOG2_SCALE),
+    # which cancels exactly. MXFP8 graphs have no S scales.
     descale_s_t: Any = None
     scale_s_t: Any = None
     amax_s_t: Any = None
@@ -959,6 +962,10 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         wants_stats = wants_stats and _real_output(stats) is not None
 
     attn_scale = rec.get("attn_scale")
+    # A graph constant (tensor_scalar) embeds its value: a static scale like a literal.
+    embedded = getattr(attn_scale, "pass_by_value", None)
+    if attn_scale is not None and not isinstance(attn_scale, (int, float)) and isinstance(embedded, (int, float)):
+        attn_scale = float(embedded)
     dynamic_scale = attn_scale is not None and not isinstance(attn_scale, (int, float))
     # An omitted attn_scale is no scaling (1.0), as the backend lowers it. None reaching an adapter selects its
     # direct-API default (1/sqrt(d)), so a static graph scale is never None.
@@ -1071,6 +1078,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         scale_dv_t=(rec.get("scale_dV") if is_fp8_bwd else None),
         scale_dp_t=(rec.get("scale_dP") if is_fp8_bwd else None),
         sink_t=sink_token,
+        scale_t=attn_scale if dynamic_scale else None,
         seq_kv_t=seq_len_kv,
         seq_q_t=seq_len_q,
         cu_seq_q_t=cu_seq_q,
@@ -1214,6 +1222,31 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
 # ---------------------------------------------------------------------------
 
 
+def runtime_scale_decline(facts: SdpaGraphFacts) -> Optional[str]:
+    """Why a runtime attn_scale cannot be served by an engine that reads it on the host at execute, or None.
+
+    Only a pass-by-value FP32 (1, 1, 1, 1) scalar is read: its value is in host memory at execute, so no device sync."""
+    t = facts.scale_t
+    if t is None:
+        return None
+    by_value = t.get_is_pass_by_value() if hasattr(t, "get_is_pass_by_value") else getattr(t, "is_pass_by_value", False)
+    if not by_value or t.get_data_type() != cudnn.data_type.FLOAT or any(int(d) != 1 for d in t.get_dim()):
+        return "a tensor attn_scale is served only as a pass-by-value FP32 (1, 1, 1, 1) scalar (a device-resident scale would need a host sync)"
+    return None
+
+
+def read_runtime_scale(pack, index: int) -> float:
+    """The host FP32 attn_scale bound at slot ``index`` of a normalized VariantPack, read without a device sync."""
+    ptr = pack.native.pointer(index)
+    kind, _ = pack.observed_device(index)
+    if not ptr or kind not in (-1, 1) or 0 <= pack.observed_bytes(index) < 4:
+        raise ValueError("cudnn.sdpa: attn_scale must be bound as a host FP32 scalar (pass-by-value)")
+    value = ctypes.c_float.from_address(ptr).value
+    if not math.isfinite(value):
+        raise ValueError(f"cudnn.sdpa: attn_scale must be finite; got {value}")
+    return value
+
+
 @dataclass
 class SdpaBinding:
     q: Any
@@ -1296,6 +1329,13 @@ class SdpaBinding:
     ragged_dq: Any = None
     ragged_dk: Any = None
     ragged_dv: Any = None
+    # A runtime attn_scale (pass-by-value FP32 scalar): a bound operand of the plans that read it at execute.
+    attn_scale: Any = None
+    # The MXFP8 backward's four extra ragged payloads (``d128_thd_contract.MXFP8_EXTRA_ORIGIN_PORTS``).
+    ragged_q_T: Any = None
+    ragged_k_T: Any = None
+    ragged_do_T: Any = None
+    ragged_do_f16: Any = None
 
     # Built once on first use and reused. Rebuilding it per execute cost ~1.3 us
     # per bound operand: three passes over the bound list and five dict
@@ -1379,6 +1419,11 @@ class SdpaBinding:
                 self.ragged_dq,
                 self.ragged_dk,
                 self.ragged_dv,
+                self.attn_scale,
+                self.ragged_q_T,
+                self.ragged_k_T,
+                self.ragged_do_T,
+                self.ragged_do_f16,
             )
             if t is not None
         ]
@@ -1431,6 +1476,21 @@ def _safe_uid(t: Any) -> Optional[int]:
     except Exception:  # noqa: BLE001
         return None
     return uid if isinstance(uid, int) and uid >= 0 else None
+
+
+def read_runtime_scale_buffer(buf) -> float:
+    """The host FP32 attn_scale handed to a tensor-resolved plan (a CPU tensor, a host number or a host address), without a sync."""
+    if isinstance(buf, int) and not isinstance(buf, bool):
+        value = ctypes.c_float.from_address(buf).value  # a variant-pack int is an address
+    elif isinstance(buf, numbers.Real):
+        value = float(buf)
+    elif getattr(getattr(buf, "device", None), "type", "cpu") != "cpu":
+        raise ValueError("cudnn.sdpa: attn_scale must be bound as a host FP32 scalar (pass-by-value); got a device buffer")
+    else:
+        value = float(buf.reshape(-1)[0]) if hasattr(buf, "reshape") else float(buf)
+    if not math.isfinite(value):
+        raise ValueError(f"cudnn.sdpa: attn_scale must be finite; got {value}")
+    return value
 
 
 def resolve_variant_pack(variant_pack: dict, binding: SdpaBinding) -> dict:

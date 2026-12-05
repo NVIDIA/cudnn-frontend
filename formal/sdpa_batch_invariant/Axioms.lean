@@ -12,7 +12,7 @@ open Lean
 
 def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 def decidedAxiom : Name := ``Lean.ofReduceBool
-def decidedTheorems : List Name := [``SdpaBI.sm90SumOrder_perm]
+def decidedTheorems : List Name := [``SdpaBI.sm90SumOrder_perm, ``SdpaBI.sm100SumOrder_perm]
 
 def isOurs (env : Environment) (n : Name) : Bool :=
   match env.getModuleIdxFor? n with

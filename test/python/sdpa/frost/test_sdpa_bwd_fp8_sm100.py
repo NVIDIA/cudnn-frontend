@@ -1,15 +1,17 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""``sdpa_bwd_sm100_d128_fp8``: dense d128 per-tensor FP8 backward on SM100 / SM103."""
+"""``sdpa_bwd_sm100_d128_fp8``: dense D64 / D128 per-tensor FP8 backward on SM100 / SM103 / SM107."""
 
+import functools
 import math
 
 import cudnn
 import pytest
 import torch
 
+import d512_fp8_bwd_checks
 import test_sdpa_bwd_fp8_sm107 as _rubin
-from frost_test_utils import requires_bwd_engine_row, requires_dsl, requires_pre_rubin_blackwell
+from frost_test_utils import requires_bwd_engine_row, requires_dsl
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 
@@ -19,7 +21,8 @@ _SM100_CC = (10, 0)
 _SM103_CC = (10, 3)
 _GRAD_DTYPES = [torch.float8_e4m3fn, torch.bfloat16]
 _SM107_CC = (10, 7)
-requires_pair = requires_bwd_engine_row("sdpa_bwd_sm100_d128_fp8_pair")  # the D128 pair also runs on cc 10.7
+requires_pair = requires_bwd_engine_row("sdpa_bwd_sm100_d128_fp8_pair")
+requires_accumulation = requires_bwd_engine_row("sdpa_bwd_sm100_d128_fp8_accumulation")
 
 
 @pytest.fixture
@@ -70,8 +73,12 @@ def test_engine_is_registered():
     assert c.d == frozenset({64, 128}) and not c.d_envelope and not c.dqk_ge_dv
     assert c.dtypes == frozenset({cudnn.data_type.FP8_E4M3})
     assert c.out_dtypes == frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16})
-    assert c.amax_dgrad and c.causal and c.gqa and c.swa and not c.deterministic and not c.bottom_right and not c.thd
-    assert (c.sm_lo, c.sm_hi) == (100, 106)
+    assert c.amax_dgrad and c.causal and c.gqa and c.swa and c.deterministic and not c.bottom_right and c.thd and c.thd_ragged_offsets
+    assert (c.sm_lo, c.sm_hi) == (100, 107)
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS
+
+    specs = {spec.name: spec.capabilities for spec in ENGINE_SPECS}
+    assert specs["sdpa_bwd_sm100_d128_fp8_pair"].deterministic and not specs["sdpa_bwd_sm100_d128_fp8_accumulation"].deterministic
 
 
 @pytest.mark.parametrize("cc", [_SM100_CC, _SM103_CC], ids=["sm100", "sm103"])
@@ -88,24 +95,46 @@ def test_row_admits_dense_d128_e4m3(monkeypatch, cc):
     assert _mismatch(monkeypatch, cc=cc, request_amax=()) is None
 
 
-def test_pair_admits_cc107_d128(monkeypatch):
+def test_cc107_admits_both_bodies(monkeypatch):
     assert _mismatch(monkeypatch, cc=_SM107_CC) is None
     assert _mismatch(monkeypatch, cc=_SM107_CC, hkv=1, grad_dtypes=(cudnn.data_type.BFLOAT16,) * 3) is None
+    assert _mismatch(monkeypatch, cc=_SM107_CC, d=64) is None
+    assert _mismatch(monkeypatch, cc=_SM107_CC, d=64, left_bound=127) is None
+
+
+@pytest.mark.parametrize("cc", [_SM100_CC, _SM103_CC, _SM107_CC], ids=["sm100", "sm103", "sm107"])
+def test_deterministic_request_takes_the_pair(monkeypatch, cc):
+    from cudnn.sdpa import graph_analyzer
+    from cudnn.sdpa.bwd.kernels.sm100 import quantized_contract
+
+    for kw in (
+        dict(),
+        dict(hkv=1),
+        dict(causal=False, grad_dtypes=(cudnn.data_type.BFLOAT16,) * 3),
+        dict(d=64),
+        dict(d=64, hkv=2, left_bound=127),
+        dict(d=64, hkv=1, grad_dtypes=(cudnn.data_type.HALF,) * 3),
+        dict(d=64, s=255, skv=128, left_bound=128),
+    ):
+        assert _mismatch(monkeypatch, cc=cc, deterministic=True, **kw) is None, kw
+    for kw in (dict(d=_D), dict(d=64), dict(d=64, left_bound=127)):
+        facts = _rubin._build_graph(deterministic=True, **kw)._facts_for(graph_analyzer.analyze)
+        assert quantized_contract.select_d128_fp8(facts) == quantized_contract.D128_FP8_PAIR, kw
 
 
 @pytest.mark.parametrize(
     "kw,needle",
     [
         (dict(d=256), "serves D in [64, 128]"),
-        (dict(cc=(10, 7), d=64), "requires SM100-106"),
+        (dict(cc=(11, 0)), "requires SM100"),
         (dict(cc=(12, 0)), "requires SM100"),
         (dict(hkv=3), "GQA"),
         (dict(left_bound=64), "sliding window at d64 only"),
-        (dict(deterministic=True), "deterministic"),
+        (dict(deterministic=True, d=64, s=256, skv=128, left_bound=128), "every query row keeps a key"),
         (dict(bottom_right=True), "bottom-right"),
         (dict(d=64, hkv=1, grad_dtypes=(cudnn.data_type.HALF,) * 3), "FP16 gradients"),
     ],
-    ids=["d256", "rubin", "sm120", "gqa", "window", "deterministic", "bottom-right", "fp16-grouped-d64"],
+    ids=["d256", "sm110", "sm120", "gqa", "window", "deterministic-window-empty-query-tile", "bottom-right", "fp16-grouped-d64"],
 )
 def test_row_declines(monkeypatch, kw, needle):
     reason = _mismatch(monkeypatch, **kw)
@@ -164,7 +193,7 @@ def test_gqa_repeated_launches_are_bitwise(sm100_row):
         assert torch.equal(value, run.amax[1][name]), name
 
 
-@requires_pre_rubin_blackwell
+@requires_pair
 def test_negative_scale_declined_at_check():
     from cudnn.sdpa.bwd.api_dsl_sm100_d128_fp8 import SdpaBwdDslSm100D128Fp8
 
@@ -190,21 +219,21 @@ def test_explicit_attn_scale(sm100_row):
     sm100_row._run_fp8(b=1, hq=2, sq=384, skv=512, causal=True, attn_scale=0.5 / math.sqrt(_D)).check()
 
 
-@requires_pre_rubin_blackwell
+@requires_accumulation
 @pytest.mark.parametrize("grad_dtype", _GRAD_DTYPES, ids=["e4m3", "bf16"])
 @pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
 def test_d64(sm100_row_d64, grad_dtype, causal):
     sm100_row_d64._run_fp8(b=2, hq=3, sq=640, skv=512, causal=causal, grad_dtype=grad_dtype).check()
 
 
-@requires_pre_rubin_blackwell
+@requires_accumulation
 @pytest.mark.parametrize("sq,skv", [(500, 500), (257, 129), (129, 1)], ids=["500", "257x129", "129x1"])
 def test_d64_non_tile_multiple_seqlens(sm100_row_d64, sq, skv):
     sm100_row_d64._run_fp8(b=1, hq=2, sq=sq, skv=skv, causal=False).check()
     sm100_row_d64._run_fp8(b=1, hq=2, sq=sq, skv=skv, causal=True).check()
 
 
-@requires_pre_rubin_blackwell
+@requires_accumulation
 def test_d64_gqa_amax_bitwise(sm100_row_d64):
     run = sm100_row_d64._run_fp8(b=1, hq=8, hkv=2, sq=1024, skv=1024, causal=True, runs=2, poison=float("nan")).check()
     for name in ("dQ", "dK", "dV"):
@@ -213,7 +242,7 @@ def test_d64_gqa_amax_bitwise(sm100_row_d64):
         assert torch.equal(value, run.amax[1][name]), name
 
 
-@requires_pre_rubin_blackwell
+@requires_accumulation
 @pytest.mark.parametrize("grad_dtype", _GRAD_DTYPES, ids=["e4m3", "bf16"])
 @pytest.mark.parametrize(
     "causal,left", [(True, 127), (False, 127), (True, 300), (True, 32)], ids=["causal-w128", "window-only-w128", "causal-w301", "causal-w33"]
@@ -222,7 +251,7 @@ def test_d64_sliding_window(sm100_row_d64, grad_dtype, causal, left):
     sm100_row_d64._run_fp8(b=2, hq=2, sq=1024, skv=1024, causal=causal, left=left, grad_dtype=grad_dtype).check()
 
 
-@requires_pre_rubin_blackwell
+@requires_accumulation
 @pytest.mark.parametrize("hq,hkv", [(4, 4), (8, 2)], ids=["mha", "gqa"])
 def test_d64_sliding_window_repeated_launches_are_bitwise(sm100_row_d64, hq, hkv):
     run = sm100_row_d64._run_fp8(b=2, hq=hq, hkv=hkv, sq=2048, skv=2048, causal=True, left=127, runs=3, poison=float("nan")).check()
@@ -234,6 +263,45 @@ def test_d64_sliding_window_repeated_launches_are_bitwise(sm100_row_d64, hq, hkv
             assert torch.equal(value, later[name]), name
 
 
-@requires_pre_rubin_blackwell
+@requires_accumulation
 def test_d64_sliding_window_gqa_ragged(sm100_row_d64):
     sm100_row_d64._run_fp8(b=1, hq=4, hkv=2, sq=700, skv=900, causal=True, left=127).check()
+
+
+@requires_pair
+@pytest.mark.parametrize("grad_dtype", _GRAD_DTYPES, ids=["e4m3", "bf16"])
+@pytest.mark.parametrize(
+    "d,left,hq,hkv,causal,sq",
+    [
+        (128, None, 4, 4, False, 640),
+        (128, None, 8, 2, True, 1000),
+        (128, None, 8, 1, False, 2100),
+        (64, 127, 4, 4, True, 640),
+        (64, 127, 8, 2, True, 1000),
+        (64, None, 4, 4, False, 640),
+    ],
+    ids=["mha-dense", "gqa-causal-offtile", "mqa-wan-length", "d64-window", "d64-window-gqa-offtile", "d64-dense"],
+)
+def test_deterministic_pair(sm100_row, monkeypatch, d, left, hq, hkv, causal, sq, grad_dtype):
+    """A deterministic graph runs the pair, D64 and windowed included: the oracle, then three launches with identical
+    gradient and amax bytes."""
+    monkeypatch.setattr(sm100_row, "_D", d)
+    run = sm100_row._run_fp8(b=2, hq=hq, hkv=hkv, sq=sq, skv=sq, causal=causal, left=left, grad_dtype=grad_dtype, runs=3, deterministic=True).check()
+    for outs, amax in zip(run.outs[1:], run.amax[1:]):
+        for name, value in run.outs[0].items():
+            assert torch.equal(value.view(torch.uint8), outs[name].view(torch.uint8)), name
+        for name, value in run.amax[0].items():
+            assert torch.equal(value.view(torch.uint8), amax[name].view(torch.uint8)), name
+
+
+@requires_pair
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float16, torch.bfloat16], ids=["e4m3", "fp16", "bf16"])
+@pytest.mark.parametrize("d", [128, 64], ids=["d128", "d64-window"])
+def test_deterministic_pair_replay_batch_and_golden(sm100_row, monkeypatch, d, dtype):
+    """The shared quantized replay / batch-isolation / golden check on the pair: unwindowed at D128, windowed at D64. Its
+    oracle run is deterministic too, since a D64 graph reaches the pair only by that request."""
+    monkeypatch.setattr(sm100_row, "_D", d)
+    monkeypatch.setattr(sm100_row, "_run_fp8", functools.partial(sm100_row._run_fp8, deterministic=True))
+    if d == 128:
+        monkeypatch.setattr(sm100_row, "_REPLAY_LEFT", None, raising=False)
+    d512_fp8_bwd_checks.test_replay_batch_and_golden(sm100_row, dtype)

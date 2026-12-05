@@ -870,11 +870,13 @@ def test_d128_claim_counter_contract_is_one_in_python_and_the_binder():
     from cudnn.sdpa.fwd import prepared
 
     root = pathlib.Path(__file__).resolve().parents[4]  # the source tree this test file sits in
-    binder = (root / "python" / "pygraph" / "sdpa_dense_binding.cpp").read_text()
+    pygraph = root / "python" / "pygraph"
+    binder = (pygraph / "sdpa_dense_binding.cpp").read_text()
     assert re.search(r"constexpr int64_t kClaimWorkspaceBytes = (\d+);", binder).group(1) == str(c.D128_CLAIM_WORKSPACE_BYTES) == "128"
-    for name in ('"supports_claim_counter"', '"ordered_workspace_bytes"', 'get_driver_entry_point("cuMemsetD32Async")', 'flag("claim_counter")'):
+    assert '#include "sdpa_memset_d32.h"' in binder and 'get_driver_entry_point("cuMemsetD32Async")' in (pygraph / "sdpa_memset_d32.h").read_text()
+    for name in ('"supports_claim_counter"', '"ordered_workspace_bytes"', 'flag("claim_counter")'):
         assert name in binder, name
-    reset = binder[binder.index("reset_claim_counter(int64_t workspace") :]
+    reset = binder[binder.index("reset_words(int64_t workspace") :]
     assert "fill_word_" not in reset[: reset.index("first_scalar_role")]
     assert "claim_counter" in prepared.DenseLaunchSpec.__slots__
     api_src = (root / "python" / "cudnn" / "sdpa" / "fwd" / "api_dsl.py").read_text()
