@@ -59,18 +59,25 @@ def check_frames(xs, dy, plan, a):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--case", choices=(*CASES, CONTROL), required=True)
-    p.add_argument("--auto", action="store_true", help="Also compare automatic routing byte-for-byte with the selected plan")
+    comparison = p.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-p2p", action="store_true", help="Require byte equality between separate and batched P2P on the automatic route")
+    comparison.add_argument("--auto", action="store_true", help="Also compare automatic routing byte-for-byte with the selected plan")
     p.add_argument("--small", action="store_true")
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args()
-    rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", device_id=torch.device("cuda", rank))
-    n, heads = (1024, 4) if a.small else (262144, 64)
-    cu = offsets(a.case, n)
+    size = int(os.environ.get("WORLD_SIZE", "0"))
+    if size not in (4, 8):
+        p.error("launch with four or eight ranks using torchrun")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group("nccl", device_id=torch.device("cuda", local_rank))
+    rank = dist.get_rank()
+    total, heads = (4096, 4) if a.small else (1048576, 64)
+    n = total // size
+    cu = offsets(a.case, total // 4)
     xs, dy = make_inputs(n, heads, rank, stress=True)
-    base = make_plan(cu, "pieces")
-    candidate = make_plan(cu, "boundary")
+    base = make_plan(cu, "separate" if a.compare_p2p else "pieces")
+    candidate = make_plan(cu, "auto" if a.compare_p2p else "boundary")
     old, new = apply(xs, dy, base), apply(xs, dy, candidate)
     rms = full_errors(old, new)
     repeat = check_frames(xs, dy, candidate, new) if a.small else None
@@ -79,7 +86,7 @@ def main():
         oracle[h] = (
             packed_oracle(xs, dy, (old, new), h, cu) if a.small else sampled_oracle(xs, dy, (old, new), h, [0, 16, n // 2 - 16, n // 2, n - 32, n - 16], cu)
         )
-    identical = None
+    identical = same_bytes(old, new) if a.compare_p2p else None
     if a.auto:
         auto = make_plan(cu, "auto")
         reference = old if auto.strategy == "pieces" else new

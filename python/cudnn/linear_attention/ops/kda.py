@@ -402,7 +402,10 @@ def run_kda_fwd(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal KDA forward over a cached single-node KDA pygraph in THD layout.
 
-    Returns ``(o, final_state, state_checkpoints)``; ``final_state`` / ``state_checkpoints`` are zero-size
+    When supplied, ``output_buffer`` is a disjoint, contiguous ``[total_tokens, HO, V]``
+    destination with the dtype and device of Q. The returned ``o`` aliases this buffer.
+    Returns ``(o, final_state, state_checkpoints, composed_initial_state, context)``.
+    ``final_state`` and ``state_checkpoints`` are zero-size
     tensors when ``output_final_state`` is ``False`` /
     ``checkpoint_every_n_tokens`` is ``0``.
     ``final_state_out`` binds the final_state output to a caller buffer (the in-place op passes ``initial_state``);

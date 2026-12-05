@@ -44,4 +44,5 @@ To isolate the communication change on the same automatic route and global layou
 
 ```bash
 torchrun --standalone --nproc-per-node=8 benchmark_kimi_cp_boundary.py --compare-p2p --case head32 --output p2p.json
+torchrun --standalone --nproc-per-node=8 check_kimi_cp_boundary.py --compare-p2p --case head32 --output p2p-check.json
 ```
