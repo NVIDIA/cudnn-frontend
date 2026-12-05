@@ -38,8 +38,10 @@ this module, which registers the ops; ``torch`` is not imported before then).
 ``import cudnn.sdpa.fwd.torch_op`` works too.
 """
 
+import inspect
 import logging
 import threading
+from collections import OrderedDict
 from enum import IntEnum
 from typing import Dict, Optional, Tuple
 
@@ -47,6 +49,8 @@ import torch
 
 import cudnn
 from cudnn.sdpa.varlen_metadata import prepare_varlen_metadata
+
+from . import seq_bucket
 
 __all__ = ["sdpa"]
 
@@ -65,11 +69,12 @@ _KV_MASK_DTYPE_TO_CUDNN = {**_BIAS_DTYPE_TO_CUDNN, torch.bool: cudnn.data_type.B
 # by a lock; built plans are immutable, so cached-graph EXECUTION stays
 # lock-free (each thread executes with its own handle).
 _tls = threading.local()
-_graph_cache: Dict[tuple, tuple] = {}
+_graph_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
 _graph_cache_lock = threading.Lock()
-# Bounded: one entry per distinct (shape, stride, flags) config. FIFO eviction
+# Bounded: one entry per distinct (shape, stride, flags) config. LRU eviction
 # keeps pathological shape-churn workloads from accumulating plans without
-# bound (each holds device workspace-size metadata and backend plans).
+# bound (each holds device workspace-size metadata and backend plans) and keeps
+# the hot buckets of a length-churning workload resident.
 _GRAPH_CACHE_MAX = 128
 
 
@@ -120,9 +125,13 @@ _unsupported: Dict[tuple, str] = {}
 
 
 def _cached_graph(key, build):
-    """Graph-cache lookup with serialized builds and bounded (FIFO) size."""
+    """Graph-cache lookup with serialized builds and bounded (LRU) size."""
     hit = _graph_cache.get(key)
     if hit is not None:
+        try:
+            _graph_cache.move_to_end(key)
+        except KeyError:  # evicted by a concurrent builder between get and touch; the plan we hold stays valid
+            pass
         return hit
     with _graph_cache_lock:
         hit = _graph_cache.get(key)  # racing builder may have won
@@ -137,7 +146,7 @@ def _cached_graph(key, build):
                     _unsupported.pop(next(iter(_unsupported)))
                 raise
             while len(_graph_cache) > _GRAPH_CACHE_MAX:
-                _graph_cache.pop(next(iter(_graph_cache)))
+                _graph_cache.popitem(last=False)
     return hit
 
 
@@ -711,7 +720,73 @@ def _sdpa_fwd_impl(
     return o, stats
 
 
-_lib.impl("sdpa_fwd", _sdpa_fwd_impl, "CUDA")
+class _SchemaArgs:
+    """All arguments of a call to ``fn`` by name, defaults applied, so a wrapper never drops an operand the schema gains.
+
+    Same result as ``inspect.Signature.bind`` + ``apply_defaults``, without its per-call cost on the common forms
+    (positional prefix plus keywords); anything else goes through ``bind`` and raises its ``TypeError``.
+    """
+
+    def __init__(self, fn):
+        self.signature = inspect.signature(fn)
+        params = self.signature.parameters.values()
+        assert all(p.kind is p.POSITIONAL_OR_KEYWORD for p in params)
+        self.names = tuple(p.name for p in params)
+        self.name_set = frozenset(self.names)
+        self.defaults = {p.name: p.default for p in params if p.default is not p.empty}
+        self.n_required = len(self.names) - len(self.defaults)
+
+    def __call__(self, args, kwargs):
+        n = len(args)
+        if n <= len(self.names) and (not kwargs or (kwargs.keys() <= self.name_set and kwargs.keys().isdisjoint(self.names[:n]))):
+            a = dict(self.defaults)
+            a.update(zip(self.names, args))
+            a.update(kwargs)
+            if n >= self.n_required or all(name in a for name in self.names[n : self.n_required]):
+                return a
+        bound = self.signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        return bound.arguments
+
+
+_SDPA_FWD_ARGS = _SchemaArgs(_sdpa_fwd_impl)  # captured once: tests may swap the module attribute for a spy
+
+
+def _sdpa_fwd_op(*args, **kwargs):
+    """CUDA kernel of ``cudnn::sdpa_fwd``: the exact-shape impl, bucketed once the lengths churn (see ``seq_bucket``)."""
+    if not seq_bucket.enabled():
+        return _sdpa_fwd_impl(*args, **kwargs)
+    a = _SDPA_FWD_ARGS(args, kwargs)
+    q, k, v = a["q"], a["k"], a["v"]
+    one_sided = (a["seq_len_q"] is None) != (a["seq_len_kv"] is None)  # the exact path owns that error
+    if not one_sided and seq_bucket.eligible(q, k, v, a, ("cu_seqlens_q", "block_table", "bias", "kv_mask"), ("batch_invariant",)):
+        flags = tuple(a[n] for n in ("is_causal", "causal_bottom_right", "window_left", "window_right", "return_lse")) + (
+            a["sinks"] is not None,
+            a["seq_len_q"] is not None,
+        )
+        sizes = seq_bucket.plan(q, k, v, flags, "fwd")
+        if sizes is not None:
+            try:
+                return _sdpa_fwd_bucketed(sizes, a)
+            except cudnn.cudnnGraphNotSupportedError:
+                pass  # no plan serves the padded shape: run the exact one
+    return _sdpa_fwd_impl(*args, **kwargs)
+
+
+def _sdpa_fwd_bucketed(sizes, a):
+    b_q, b_kv = sizes
+    a = dict(a)
+    q, k, v = a.pop("q"), a.pop("k"), a.pop("v")
+    B, S_q, S_kv = q.shape[0], q.shape[2], k.shape[2]
+    if not (seq_bucket.is_exact(a["is_causal"], a["causal_bottom_right"], a["window_right"], S_q, S_kv) or a["seq_len_q"] is not None):
+        a["seq_len_q"], a["seq_len_kv"] = seq_bucket.length_operands(B, S_q, S_kv, q.device)
+    o, stats = _sdpa_fwd_impl(seq_bucket.pad_seq(q, b_q), seq_bucket.pad_seq(k, b_kv), seq_bucket.pad_seq(v, b_kv), **a)
+    o = seq_bucket.unpad_seq(o, S_q, like=q, shape=(B, q.shape[1], S_q, v.shape[3]))
+    # The fake kernel declares a contiguous (B, H, S, 1) LSE.
+    return o, (stats[:, :, :S_q].contiguous() if a["return_lse"] else stats)
+
+
+_lib.impl("sdpa_fwd", _sdpa_fwd_op, "CUDA")
 
 
 @torch.library.register_fake("cudnn::sdpa_fwd")
@@ -1253,7 +1328,36 @@ def _sdpa_bwd_impl(
     return dq, dk, dv
 
 
-_lib.impl("sdpa_bwd", _sdpa_bwd_impl, "CUDA")
+_SDPA_BWD_ARGS = _SchemaArgs(_sdpa_bwd_impl)
+
+
+def _sdpa_bwd_op(*args, **kwargs):
+    """CUDA kernel of ``cudnn::sdpa_bwd``: bucketed (top-left causal with S_q <= S_kv only, no length operands exist) once lengths churn."""
+    if not seq_bucket.enabled():
+        return _sdpa_bwd_impl(*args, **kwargs)
+    a = _SDPA_BWD_ARGS(args, kwargs)
+    q, k, v, o = a["q"], a["k"], a["v"], a["o"]
+    # Padding grad_out / o / lse to one rung would hide a length mismatch the exact path rejects.
+    rows_agree = q.ndim == o.ndim == a["grad_out"].ndim == 4 and a["grad_out"].shape == o.shape and o.shape[:3] == a["lse"].shape[:3] == q.shape[:3]
+    if (
+        rows_agree
+        and seq_bucket.eligible(q, k, v, a, ("cu_seqlens_q", "sinks", "bias"), ("is_deterministic",))
+        and seq_bucket.is_exact(a["is_causal"], a["causal_bottom_right"], a["window_right"], q.shape[2], k.shape[2])
+    ):
+        sizes = seq_bucket.plan(q, k, v, (a["is_causal"], a["window_left"]), "bwd")
+        if sizes is not None:
+            b_q, b_kv = sizes
+            a = dict(a)
+            padded = {n: seq_bucket.pad_seq(a.pop(n), b_q if n in ("grad_out", "q", "o", "lse") else b_kv) for n in ("grad_out", "q", "k", "v", "o", "lse")}
+            try:
+                dq, dk, dv = _sdpa_bwd_impl(**padded, **a)
+            except cudnn.cudnnGraphNotSupportedError:
+                return _sdpa_bwd_impl(*args, **kwargs)
+            return tuple(seq_bucket.unpad_seq(d, t.shape[2], like=t, shape=t.shape) for d, t in ((dq, q), (dk, k), (dv, v)))
+    return _sdpa_bwd_impl(*args, **kwargs)
+
+
+_lib.impl("sdpa_bwd", _sdpa_bwd_op, "CUDA")
 
 
 @torch.library.register_fake("cudnn::sdpa_bwd")
