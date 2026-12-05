@@ -41,6 +41,22 @@ class Operand:
     min_span: int = -1
 
 
+def origin_min_span(role, span, bound_ports, stats_token_major):
+    """``Operand.min_span`` of a THD port: one element when it is addressed at bound ragged offsets (it touches only rows
+    below offsets[B]), else -1 (the full span). Head-major Stats keeps its span: its head stride is physical."""
+    if role not in bound_ports or (role == "stats" and not stats_token_major):
+        return -1
+    return min(span, 1)
+
+
+def guard_bytes(op):
+    """Bytes a launch-time overlap guard attributes to ``op``: its span, or ``min_span`` when it may be bound below its
+    declared capacity (the binder already bounds it by the storage it was bound with)."""
+    if op is None:
+        return 0
+    return (op.span if op.min_span < 0 else op.min_span) * op.itemsize
+
+
 @dataclass(frozen=True)
 class BwdLaunchSpec:
     artifact: object

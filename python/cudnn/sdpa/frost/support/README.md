@@ -45,6 +45,12 @@ addresses sequences at the length prefixes and therefore declines every THD grap
 the offsets. Every SM107 D256 backward row now reads them. Forward rows are
 audited per leg, see the architecture pages. Detector: `test_sdpa_bwd_thd_offset_contract.py`.
 
+On every backward row, `max_total_seq_len_q/kv` bounds the token count, not the allocation: a port addressed at bound
+ragged offsets may be bound to storage holding only the rows below `offsets[B]`, as TransformerEngine does when it
+declares a bucketed capacity. Head-major Stats keeps its capacity-sized head stride. The binder still checks such a
+port against the workspace and the other outputs by the storage it was bound with; the launch-time checks cover its
+first element only. Detector: `test_sdpa_bwd_thd_capacity.py`.
+
 ## Reading a support page
 
 - **Supported** means an engine serves the stated graph domain, subject to all
