@@ -17,8 +17,8 @@ def _frost_opt_in(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _lift_d512_bwd_thd_guard(request, monkeypatch):
-    """The d512 backward rows decline THD at support (a measured defect). The suite keeps running their kernel path; a
-    test marked ``d512_thd_guard`` checks the public decline and runs with the guard in place."""
+    """A backward row may decline THD at support (``thd_decline_reason``, a measured defect). The suite keeps running its
+    kernel path; a test marked ``d512_thd_guard`` checks the public decline and runs with the guard in place."""
     if request.node.get_closest_marker("d512_thd_guard") is None:
         from cudnn.sdpa.bwd import engines
 

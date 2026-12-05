@@ -22,13 +22,13 @@ CASES = (
     ("fwd", "sdpa_fwd_sm100_d256_lookahead", (100,), 256),
     ("fwd", "sdpa_fwd_sm100_d512_2x2", (100, 103), 512),
     ("fwd", "sdpa_fwd_sm107_d512_2x2", (107,), 512),
-    pytest.param("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512, marks=pytest.mark.d512_thd_guard),
+    ("bwd", "sdpa_bwd_sm100_d512_role_split", (100, 103), 512),
     pytest.param("bwd", "sdpa_bwd_sm107_d256_f16_4x1", (107,), 256, marks=pytest.mark.d512_thd_guard),
 )
 
 
-# Rows that decline THD (this file's graphs are THD) until the d512 backward defect is fixed.
-_DECLINES_THD = {("bwd", "sdpa_bwd_sm100_d512_role_split"), ("bwd", "sdpa_bwd_sm107_d256_f16_4x1")}
+# Rows that decline THD (this file's graphs are THD).
+_DECLINES_THD = {("bwd", "sdpa_bwd_sm107_d256_f16_4x1")}
 
 
 def _scales(d):
@@ -225,11 +225,7 @@ def test_runtime_scale_changes_between_executes(direction, engine, sms, d):
 @pytest.mark.d512_thd_guard
 @pytest.mark.parametrize(
     "engine, sms, d",
-    [
-        ("sdpa_bwd_sm100_d512_role_split", (100, 103), 512),
-        ("sdpa_bwd_sm100_d512_2x2", (100, 103), 512),
-        ("sdpa_bwd_sm107_d256_f16_4x1", (107,), 256),
-    ],
+    [("sdpa_bwd_sm107_d256_f16_4x1", (107,), 256)],
 )
 @pytest.mark.parametrize("static", [False, True], ids=["runtime_scale", "static_scale"])
 def test_bwd_declines_thd(engine, sms, d, static):

@@ -1478,27 +1478,15 @@ def _sm100_spec() -> EngineSpec:
     )
 
 
-_D512_THD_DECLINE = (
-    "THD: a bucketed max_total_seq_len above the bound buffers is rejected at execute ('backing storage is too small'), which plan "
-    "time cannot see; declined until the ragged-origin contract covers these rows. cuDNN has no other d512 THD backward plan here"
-)
-
-
 def _sm100_d512_role_split_spec() -> EngineSpec:
     # The runtime attn_scale: the backend has no plan for these graphs on cc 10.0 / 10.3.
     return explicit_engine(
-        _sm100_spec(),
-        _sm100_d512_half.ROLE_SPLIT,
-        partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT),
-        dynamic_scale=frozenset({(10, 0), (10, 3)}),
-        thd_decline_reason=_D512_THD_DECLINE,
+        _sm100_spec(), _sm100_d512_half.ROLE_SPLIT, partial(lower_dsl_bwd, api_type=_SM100_D512_ROLE_SPLIT), dynamic_scale=frozenset({(10, 0), (10, 3)})
     )
 
 
 def _sm100_d512_two_by_two_spec() -> EngineSpec:
-    return explicit_engine(
-        _sm100_spec(), _sm100_d512_half.TWO_BY_TWO, partial(lower_dsl_bwd, api_type=_SM100_D512_TWO_BY_TWO), thd_decline_reason=_D512_THD_DECLINE
-    )
+    return explicit_engine(_sm100_spec(), _sm100_d512_half.TWO_BY_TWO, partial(lower_dsl_bwd, api_type=_SM100_D512_TWO_BY_TWO))
 
 
 def engine_name(arch: str = "sm120", fp8: bool = False, mxfp8: bool = False) -> str:
