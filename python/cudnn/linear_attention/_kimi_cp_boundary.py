@@ -34,7 +34,8 @@ class Run:
 
 
 class BoundaryExchange:
-    def __init__(self, plan, device):
+    def __init__(self, plan, device, *, batched):
+        self.batched = batched
         self.runs = [
             Run(role, slice(b[0], b[-1]), torch.tensor([x - b[0] for x in b], device=device, dtype=torch.int32)) for role, b in document_runs(plan.layout)
         ]
@@ -50,28 +51,38 @@ class BoundaryExchange:
         self.forward_summary_tokens = 0
         self.backward_summary_tokens = 0
 
+    def exchange(self, direction, incoming, outgoing, plan):
+        """Post ready messages together on a stream ordered after the producer."""
+        jobs = []
+        if incoming is not None:
+            peer, group, stream = self.links[-direction]
+            jobs.append(dist.P2POp(dist.irecv, incoming, peer, group))
+            plan.received_bytes += incoming.nbytes
+        if outgoing is not None:
+            peer, group, stream = self.links[direction]
+            jobs.append(dist.P2POp(dist.isend, outgoing, peer, group))
+            plan.sent_bytes += outgoing.nbytes
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            if self.batched:
+                works = dist.batch_isend_irecv(jobs)
+            else:
+                # An interior fragment needs the incoming state before producing its send.
+                (job,) = jobs
+                works = [job.op(job.tensor, peer, group)]
+            for job in jobs:
+                job.tensor.record_stream(stream)
+        return works
+
     def receive(self, direction, inputs, plan):
         if direction not in self.links:
-            return None, None
+            return None, ()
         _, k, v, g, _ = inputs
-        peer, group, stream = self.links[direction]
-        # Allocate on the consumer stream; NCCL gates the read/write lifetime through Work.
         state = torch.empty((1, g.shape[1], v.shape[2], k.shape[2]), device=self.device, dtype=torch.float32)
-        stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(stream):
-            work = dist.irecv(state, src=peer, group=group)
-            state.record_stream(stream)
-        plan.received_bytes += state.nbytes
-        return state, work
-
-    def send(self, direction, state, plan):
-        peer, group, stream = self.links[direction]
-        stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(stream):
-            work = dist.isend(state, dst=peer, group=group)
-            state.record_stream(stream)
-        plan.sent_bytes += state.nbytes
-        return work
+        if self.batched and -direction in self.links:
+            # Different documents cross the two edges. Post the receive when the send is ready.
+            return state, ()
+        return state, self.exchange(-direction, state, None, plan)
 
     def compose(self, update, transition, seed, reverse):
         from .frost.common.piece_chain import build_state_chain, run_state_chain
@@ -104,7 +115,8 @@ class BoundaryExchange:
         q, _, v, g, _ = inputs
         output = q.new_empty((len(q), g.shape[1], v.shape[-1]))
         frames = {}
-        m = send = None
+        m = None
+        send = ()
         for role in ("start", "local", "middle", "end"):
             run = self.by_role.get(role)
             if run is None:
@@ -115,10 +127,11 @@ class BoundaryExchange:
                 self.forward_summary_tokens += len(k)
             incoming = None
             if role in ("middle", "end"):
-                recv.wait()
+                for work in recv:
+                    work.wait()
                 incoming = seed
             if role == "middle":
-                send = self.send(1, self.compose(h, m, seed, False), plan)
+                send = self.exchange(1, None, self.compose(h, m, seed, False), plan)
             result = run_kda_fwd(
                 q,
                 k,
@@ -134,10 +147,13 @@ class BoundaryExchange:
                 output_buffer=output[run.tokens],
             )
             if role == "start":
-                send = self.send(1, result[1], plan)
+                if self.batched and seed is not None:
+                    recv = self.exchange(1, seed, result[1], plan)
+                else:
+                    send = self.exchange(1, None, result[1], plan)
             frames[role] = (incoming, result[2] if cadence else None)
-        if send is not None:
-            send.wait()
+        for work in send:
+            work.wait()
         return output, Saved(inputs, plan, None, None, scale, cadence, torch.cuda.current_stream(self.device), piece_transitions=m, frames=frames)
 
     def backward(self, dout, saved):
@@ -147,7 +163,7 @@ class BoundaryExchange:
         plan = saved.plan
         end, recv = self.receive(1, saved.inputs, plan)
         grads = tuple(x.new_empty(x.shape) for x in saved.inputs)
-        send = None
+        send = ()
         for role in ("end", "local", "middle", "start"):
             run = self.by_role.get(role)
             if run is None:
@@ -162,10 +178,11 @@ class BoundaryExchange:
                 self.backward_summary_tokens += len(q)
             terminal = None
             if role in ("start", "middle"):
-                recv.wait()
+                for work in recv:
+                    work.wait()
                 terminal = end
             if role == "middle":
-                send = self.send(-1, self.compose(grad, saved.piece_transitions, end, True), plan)
+                send = self.exchange(-1, None, self.compose(grad, saved.piece_transitions, end, True), plan)
             result = _run_kda_bwd_into(
                 tuple(x[run.tokens] for x in grads),
                 dy,
@@ -183,7 +200,10 @@ class BoundaryExchange:
                 checkpoint_every_n_tokens=saved.cadence,
             )
             if role == "end":
-                send = self.send(-1, result[5], plan)
-        if send is not None:
-            send.wait()
+                if self.batched and end is not None:
+                    recv = self.exchange(-1, end, result[5], plan)
+                else:
+                    send = self.exchange(-1, None, result[5], plan)
+        for work in send:
+            work.wait()
         return grads

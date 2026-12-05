@@ -74,6 +74,7 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, engine="frost", transport
     rank summaries. With pieces_per_rank > 1 it gathers per-piece summaries and keeps
     local transitions for backward. strategy="doc_boundary" uses neighbor P2P.
     strategy="auto" selects P2P or two-piece all-gather from the global offsets.
+    P2P groups independent neighbor messages when every document spans at most two ranks.
     Omit transport for automatic selection. Explicit transports are "allgather" and
     "nccl_p2p" respectively. Plan construction initializes the communicator collectively.
     """
@@ -107,7 +108,10 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, engine="frost", transport
     if strategy == "doc_boundary":
         from ._kimi_cp_boundary import BoundaryExchange
 
-        plan.doc_boundary = BoundaryExchange(plan, cu.device)
+        # Use the same NCCL submission mode on both ends, including single-neighbor ranks.
+        slab = layout.offsets[-1]
+        batched = all((b - 1) // slab - a // slab <= 1 for a, b in zip(bounds, bounds[1:]))
+        plan.doc_boundary = BoundaryExchange(plan, cu.device, batched=batched)
     if strategy == "pieces":
         from ._kimi_cp_pieces import PieceExchange
 

@@ -25,6 +25,8 @@ Q/K/V are half precision, with 128-wide heads. For grouped heads, the larger of 
 
 For a fragment with forward update `H`, reverse update `G` and stored transition `M`, the exit state is `X_out = X_in @ M + H`. Backward applies the transpose of the same linear map, `D_in = D_out @ M.T + G`. Interior ranks can send the composed state or gradient before finishing their token scan. The saved transition stays on its own rank. Neighbor exchange sends one FP32 state per crossed edge in each direction, or 4 MiB per message at 64 heads. The two-piece route overlaps work on long fragments where neighbor dependencies would serialize ranks.
 
+When each document spans at most two ranks, a rank that crosses both boundaries receives and sends states for different documents. It computes the outgoing state first and submits both messages together with `torch.distributed.batch_isend_irecv`. This allows independent progress on the existing NCCL group. A receive-only rank posts its receive immediately. Backward reverses the directions. The KDA calls, fragment boundaries and FP32 state payloads are the same as with separate sends and receives. If any document has an interior shard, explicit neighbor exchange posts receives before forwarding the dependent states.
+
 The selector runs once on CPU using document lengths. Its threshold is calibrated for the four-rank training shape below. Each rank supplies different local tokens with the same head geometry and dtypes. All ranks must agree on the global offsets, plan options and execution order so that messages match. The explicit wrapper is intended for eager distributed execution.
 
 ## Reproduce the comparison
@@ -37,3 +39,9 @@ torchrun --standalone --nproc-per-node=4 check_kimi_cp_boundary.py --auto --smal
 ```
 
 The default benchmark uses 1,048,576 global tokens, 64 heads and K=V=128. It alternates measurement order across three rounds of 30 forward-plus-backward steps per strategy, with three warmups per round and strategy. Take the maximum elapsed CUDA-event time across ranks at each step before computing quantiles. Omit `--auto` to force neighbor exchange against the same two-piece baseline. The correctness harness compares every output and gradient, checks independent FP64 recurrences, and exercises reverse-order backward across CUDA streams.
+
+To isolate the communication change on the same automatic route and global layouts, use four or eight ranks. The benchmark compares separate P2P calls with batched P2P. Layouts routed to two-piece gathering run the same computation in both modes.
+
+```bash
+torchrun --standalone --nproc-per-node=8 benchmark_kimi_cp_boundary.py --compare-p2p --case head32 --output p2p.json
+```

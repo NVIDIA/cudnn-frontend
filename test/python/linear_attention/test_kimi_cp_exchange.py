@@ -82,7 +82,7 @@ def test_auto_strategy(bounds, expected):
 
 @pytest.mark.L0
 def test_auto_distributed_replay():
-    """Run with torchrun --standalone --nproc-per-node=4 -m pytest on four SM100 ranks."""
+    """Run under torchrun on four or eight SM100 ranks."""
     import os
 
     import torch.distributed as dist
@@ -90,8 +90,9 @@ def test_auto_distributed_replay():
     from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
     from cudnn.linear_attention.ops import kimi_delta_attention
 
-    if os.environ.get("WORLD_SIZE") != "4" or "LOCAL_RANK" not in os.environ:
-        pytest.skip("requires a four-rank torchrun launch")
+    size = int(os.environ.get("WORLD_SIZE", "1"))
+    if size not in (4, 8) or "LOCAL_RANK" not in os.environ:
+        pytest.skip("requires a four- or eight-rank torchrun launch")
     if not torch.cuda.is_available() or not dist.is_nccl_available():
         pytest.skip("requires CUDA and NCCL")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
@@ -114,10 +115,22 @@ def test_auto_distributed_replay():
         dist.all_reduce(supported, op=dist.ReduceOp.MIN)
         if not supported.item():
             pytest.skip("a participating rank has no compatible FROST KDA plan")
-        for bounds, explicit in (([0, 48, 80, 128, 192, 256], {"strategy": "doc_boundary"}), ([0, 256], {"pieces_per_rank": 2})):
+        # The interior ranks send and receive gradients for different documents.
+        adjacent = [0, *(t for edge in range(64, 64 * size, 64) for t in (edge - 16, edge + 16)), 64 * size]
+        isolated = [0, 48, 80, *range(128, 64 * size + 1, 64)]
+        for bounds, explicit in (
+            (isolated, {"strategy": "doc_boundary"}),
+            (adjacent, {"strategy": "doc_boundary"}),
+            ([0, 64 * size], {"pieces_per_rank": 2}),
+        ):
             results = []
             for options in (explicit, {"strategy": "auto"}, {}):
                 plan = prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options)
+                if bounds == adjacent and plan.doc_boundary is not None:
+                    assert plan.doc_boundary.batched
+                    # Compare auto with the previous schedule on identical token runs.
+                    if options == explicit:
+                        plan.doc_boundary.batched = False
                 o, frame = kda_cp_forward(q, k, v, g, beta, plan=plan)
                 results.append((o, *kda_cp_backward(dy, frame)))
                 plan.close()
@@ -135,7 +148,7 @@ def test_auto_distributed_replay():
             reference = None
             for order in ((0,), (1, 0, 2, 0), (0, 3, 0, 1)):
                 data = tuple(torch.cat([x[j * 16 : (j + 1) * 16] for j in order]) for x in (q, k, v, g, beta, dy))
-                bounds = torch.arange(0, 4 * len(data[0]) + 1, 16)
+                bounds = torch.arange(0, size * len(data[0]) + 1, 16)
                 plan = prepare_kda_cp(bounds, dist.group.WORLD, **options)
                 passed = torch.ones((), dtype=torch.int32, device=device)
                 for _ in range(2):

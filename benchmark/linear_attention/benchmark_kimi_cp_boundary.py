@@ -23,7 +23,7 @@ def divide(length, count):
 
 
 def offsets(case, n):
-    """n is the local slab length. Scale every case for small correctness runs."""
+    """Generate a four-quarter global layout independent of the CP group size."""
     if case == CONTROL:
         return [0, 4 * n]
     if case == "five":
@@ -31,7 +31,7 @@ def offsets(case, n):
     if case == "long_major8":
         return list(accumulate([0, *divide(4 * n - 2 * (n // 64), 6), n // 64, n // 64]))
     if case == "three128":
-        # A single document from the end of rank 0 to the start of rank 2.
+        # A long document from the first to the third quarter.
         return list(accumulate([0, *divide(3 * n // 4, 32), 3 * n // 2, *divide(4 * n - 3 * n // 4 - 3 * n // 2, 95)]))
     count = int("".join(x for x in case if x.isdigit()))
     if case in ("mixed96", "short256"):
@@ -46,7 +46,7 @@ def offsets(case, n):
         shift = {"head32": max(1, width // 16), "mid48": width // 2, "tail64": width - max(1, width // 16)}[case]
         bounds[1:-1] = [b - shift for b in bounds[1:-1]]
     elif case == "short500":
-        # 125 local documents per rank, alternating short lengths within each slab.
+        # 125 short documents per quarter.
         lengths = [1 + (i % 3) for i in range(125)]
         bounds = [0, *[r * n + n * s // sum(lengths) for r in range(4) for s in accumulate(lengths)]]
     return bounds
@@ -72,6 +72,11 @@ def make_inputs(n, heads, rank, stress=False):
 
 
 def make_plan(bounds, mode):
+    if mode == "separate":
+        plan = make_plan(bounds, "auto")
+        if plan.doc_boundary is not None:
+            plan.doc_boundary.batched = False
+        return plan
     options = {"pieces": {"pieces_per_rank": 2}, "boundary": {"strategy": "doc_boundary"}, "auto": {"strategy": "auto"}}[mode]
     return prepare_kda_cp(torch.tensor(bounds, dtype=torch.int32), dist.group.WORLD, **options)
 
@@ -91,32 +96,35 @@ def main():
     p.add_argument("--heads", type=int, default=64)
     p.add_argument("--steps", type=int, default=30)
     p.add_argument("--repeats", type=int, default=3)
-    p.add_argument("--auto", action="store_true", help="Compare the automatic plan with the fixed two-piece plan")
+    comparison = p.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-p2p", action="store_true", help="Compare separate and batched sends and receives with identical automatic routing")
+    comparison.add_argument("--auto", action="store_true", help="Compare the automatic plan with the fixed two-piece plan")
     p.add_argument("--profile", action="store_true")
-    p.add_argument("--local-control", action="store_true", help="Time ordinary local packed KDA on a boundary-aligned layout")
+    comparison.add_argument("--local-control", action="store_true", help="Time ordinary local packed KDA on a boundary-aligned layout")
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args()
-    if a.auto and a.local_control:
-        p.error("--auto and --local-control are mutually exclusive")
-    if min(a.steps, a.repeats, a.heads, a.tokens) < 1 or a.tokens % 4:
-        p.error("steps, repeats, heads and tokens must be positive, with tokens divisible by four")
-    if int(os.environ.get("WORLD_SIZE", "0")) != 4:
-        p.error("launch with four ranks using torchrun")
-    n = a.tokens // 4
-    bounds = offsets(a.case, n)
+    size = int(os.environ.get("WORLD_SIZE", "0"))
+    if size not in (4, 8):
+        p.error("launch with four or eight ranks using torchrun")
+    if min(a.steps, a.repeats, a.heads, a.tokens) < 1 or a.tokens % size:
+        p.error("dimensions and repeat counts must be positive with global tokens divisible by the CP size")
+    n = a.tokens // size
+    bounds = offsets(a.case, a.tokens // 4)
     if any(hi <= lo for lo, hi in zip(bounds, bounds[1:])) or bounds[-1] != a.tokens:
         p.error("token count is too small or incompatible with this case's document layout")
-    rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", device_id=torch.device("cuda", rank))
-    candidate = "auto" if a.auto else "boundary"
-    plans = {mode: make_plan(bounds, mode) for mode in ("pieces", candidate)}
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group("nccl", device_id=torch.device("cuda", local_rank))
+    rank = dist.get_rank()
+    baseline = "separate" if a.compare_p2p else "pieces"
+    candidate = "auto" if a.auto or a.compare_p2p else "boundary"
+    plans = {mode: make_plan(bounds, mode) for mode in (baseline, candidate)}
     xs, dy = make_inputs(n, a.heads, rank)
     rows = []
     if a.local_control:
         from cudnn.linear_attention import ops
 
-        if any(t not in bounds for t in (n, 2 * n, 3 * n)):
+        if any(t not in bounds for t in range(n, a.tokens, n)):
             raise ValueError("local control requires aligned rank boundaries")
         cu = plans["boundary"].cu
 
@@ -125,7 +133,7 @@ def main():
             torch.ops.cudnn.kimi_delta_attention_bwd(dy, *xs, cu, 128**-0.5, state_checkpoints=checkpoints, checkpoint_every_n_tokens=16)
 
     for rep in range(a.repeats):
-        modes = ("local", "boundary") if a.local_control else ("pieces", candidate)
+        modes = ("local", "boundary") if a.local_control else (baseline, candidate)
         for key in (reversed(modes) if rep % 2 else modes):
             if a.profile and key != candidate:
                 continue
@@ -174,10 +182,10 @@ def main():
                     backward_summary_tokens=(edge.backward_summary_tokens - b) // a.steps if edge else n,
                 )
             )
-    records = [None] * 4
+    records = [None] * size
     dist.all_gather_object(records, rows)
     if not rank:
-        a.output.write_text(json.dumps(dict(case=a.case, offsets=bounds, ranks=records)) + "\n")
+        a.output.write_text(json.dumps(dict(case=a.case, cp_size=size, offsets=bounds, ranks=records)) + "\n")
     for plan in plans.values():
         plan.close()
     dist.destroy_process_group()
