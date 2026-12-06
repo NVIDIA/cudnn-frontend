@@ -2023,7 +2023,11 @@ The explicit PyTorch CP API runs on equal contiguous THD slabs. The fixed-layout
 
 The impulse uses exactly representable inputs and closed-form expected values for both directions, so its golden is directly readable in the test. Byte replay is checked separately to catch signed-zero changes. The FP16 evidence covers the impulse and its byte replay. General batch invariance across arithmetic groupings and SM103 execution remain unverified.
 
-B200 with PyTorch 2.11.0+cu130, CUDA 13.0 and CuTeDSL 4.8.1. At `09e91e197` (2026-12-06), separate CP4 and CP8 runs each passed all 36 tests on every rank. The two-argument public plan matched the independently prepared reference schedule byte-for-byte on every rank, including an isolated crossing with a long end fragment. The suites cover BF16 and FP16 impulse replay with misaligned inputs and gradients, grouped-KV backward, rank-local preparation failures and fragmented-checkpoint planning. From `test/python`, run the following commands with the FROST engines enabled.
+On B200 with PyTorch 2.11.0+cu130, CUDA 13.0 and CuTeDSL 4.8.1, revision `0c17cc9b5` (2026-12-06) passed all 36 tests on each of four CP4 ranks and each of eight CP8 ranks. The public two-argument plan selected the expected half- and quarter-slab groupings and reproduced the independently prepared fixed schedules byte-for-byte. The suites also cover isolated crossings, BF16 and FP16 impulse replay with misaligned buffers, grouped-KV backward, rank-local preparation failures and fragmented-checkpoint planning.
+
+The 1,048,576-token harness additionally checked CP4 `mixed96` and CP8 `short256` with 64 heads. For the output and all five gradients, both layouts had zero full-tensor RMS difference from two-piece AllGather and byte-identical replay against the selected fixed schedule. The largest relative RMS error against FP64 across the sampled windows on the first two heads was 0.00425 or less for both layouts.
+
+From `test/python`, run the following commands with the FROST engines enabled.
 
 ```bash
 torchrun --standalone --nproc-per-node=4 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py linear_attention/frost/test_kda_execution.py::test_grouped_kv_cp_backward_summary
