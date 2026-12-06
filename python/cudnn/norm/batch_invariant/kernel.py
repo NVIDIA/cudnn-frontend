@@ -805,9 +805,10 @@ class Compiled:
         cfg = self.config
         if cfg.heads > 1 and (x_hs is None or y_hs is None):
             raise ValueError(f"batch_invariant_rmsnorm: a kernel compiled for {cfg.heads} heads per token needs the head strides of X and Y")
-        if cfg.residual and (not residual or not h or r_ld is None or h_ld is None or (cfg.heads > 1 and (r_hs is None or h_hs is None))):
-            raise ValueError("batch_invariant_rmsnorm: a kernel compiled with a residual add needs the residual and sum pointers and strides")
-        if not cfg.residual and (residual or h):
+        if cfg.residual:
+            if not residual or not h or r_ld is None or h_ld is None or (cfg.heads > 1 and (r_hs is None or h_hs is None)):
+                raise ValueError("batch_invariant_rmsnorm: a kernel compiled with a residual add needs the residual and sum pointers and strides")
+        elif residual or h:
             raise ValueError("batch_invariant_rmsnorm: a kernel compiled without a residual add takes no residual or sum")
         self.launch(
             x,

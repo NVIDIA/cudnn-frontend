@@ -42,13 +42,14 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
   note requested after `validate()`, `key()` on rows the backend cannot lay out, and a multi-head kernel launched
   without head strides.
 - [Residual add](test_bi_add_rmsnorm.py) covers what only the residual add + RMSNorm graph (`h = x + residual`, an
-  output, then `rmsnorm(h)`) has; the determinism tests above that take `residual` also run it, comparing the sum
-  with `torch.add` and the exact model of the sum. It covers byte equality with `torch.add` followed by the RMSNorm
-  graph; execution in place (the sum over the residual and Y over X, packed, with X sliced from wider rows, and with X
-  read as heads of a fused projection), plain RMSNorm with Y over X, and the overlaps that are rejected; placements
-  that stage both rows (direct and staged loads, rows held in registers or summed again from shared memory, CTAs of
-  several rows, clusters at 65536 and 131072 elements, and rows of several tokens and heads) at their scheduled grids
-  and at grids of 1 and 7; and the add graphs the engine declines (a virtual sum, a broadcast residual, addends of
-  different dtypes).
+  output, then `rmsnorm(h)`) has; the determinism tests above that take `residual` also run it, comparing the sum with
+  `torch.add` and the exact model of the sum. It covers byte equality with `torch.add` followed by the RMSNorm graph;
+  execution in place (the sum over the residual and Y over X, packed, with X sliced from wider rows, and with X read as
+  heads of a fused projection; the sum over X and Y over the residual), plain RMSNorm with Y over X, and the overlaps
+  that are rejected (another address, element size or row layout, the inverse RMS over X, Y over the scale, an output
+  over another output); placements that stage both rows (direct and staged loads, rows held in registers or read back
+  from shared memory, CTAs of several rows, clusters at 65536 and 131072 elements, and rows of several tokens and heads)
+  at their scheduled grids and at grids of 1 and 7; and the add graphs the engine declines (a virtual sum, a broadcast
+  residual, addends of different dtypes).
 
 The [goldens](goldens/) are grouped by the test runtime hash. Each JSON file records its GPU and software versions.

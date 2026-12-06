@@ -309,6 +309,26 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         self._dtypes = {t.uid: _dlpack_code_bits(t.get_data_type()) for t in tensors if t is not None}
         self._launches = {}
         self.declared = self._launch(op.layouts)
+        # The granule alignments depend on the class and the dtypes only, so every placement of the plan shares them.
+        cfg = self.declared.compiled.config
+        align = {"X": cfg.x_align, "residual": cfg.x_align, "sum": cfg.x_align, "Y": cfg.y_align}
+        self._row_operands = tuple((what, tensor, align[what]) for what, tensor in op.operands.items())
+        self._w_align = cfg.w_align
+        self._disjoint, self._in_place = self._overlap_rules()
+
+    def _overlap_rules(self):
+        """The pairs of buffers an execute checks: ``(output, other)`` pairs that must be disjoint (another output or
+        the scale), and ``(output, input, in_place)`` pairs that may overlap only when ``in_place`` and the two are the
+        same rows (the same first byte and row layout)."""
+        outputs = [what for what in WRITES if what in self.op.operands] + (["inverse RMS"] if self.op.rstd is not None else [])
+        inputs = [what for what in READS if what in self.op.operands]
+        disjoint, in_place = [], []
+        for i, what in enumerate(outputs):
+            disjoint += [(what, other) for other in ("scale", *outputs[:i])]
+            for read in inputs:
+                same_size = what in self.element_bytes and self.element_bytes[what] == self.element_bytes[read]
+                in_place.append((what, read, same_size))
+        return tuple(disjoint), tuple(in_place)
 
     def _launch(self, layouts: Dict[str, RowLayout]) -> _Launch:
         key = tuple(layouts.items())
@@ -402,24 +422,22 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             raise ValueError(f"{NAME}: epsilon must be a host FP32 scalar")
         return ctypes.c_float.from_address(ptr).value
 
-    def _check_overlaps(self, buffers: Dict[str, tuple], w: tuple, layouts: Dict[str, RowLayout]) -> None:
+    def _check_overlaps(self, spans: Dict[str, tuple], layouts: Dict[str, RowLayout]) -> None:
         """Outputs are disjoint from each other and from the scale; an output overlaps an input row operand only in
         place, as the same rows: the same first byte, row layout and element size."""
-        writes = [what for what in (*WRITES, "inverse RMS") if what in buffers]
-        for i, what in enumerate(writes):
-            lo, hi = buffers[what]
-            for other in [w] + [buffers[o] for o in writes[:i]]:
-                if lo < other[1] and other[0] < hi:
-                    raise ValueError(f"{NAME}: outputs must be disjoint from each other and from the scale")
-            for read in (r for r in READS if r in buffers):
-                begin, end = buffers[read]
-                if lo < end and begin < hi:
-                    in_place = what in layouts and lo == begin and layouts[what] == layouts[read]
-                    if not in_place or self.element_bytes[what] != self.element_bytes[read]:
-                        raise ValueError(
-                            f"{NAME}: {what} overlaps {read}; an output may overlap an input only in place, as the same rows "
-                            "at the same address, strides and element size"
-                        )
+        for what, other in self._disjoint:
+            lo, hi = spans[what]
+            begin, end = spans[other]
+            if lo < end and begin < hi:
+                raise ValueError(f"{NAME}: outputs must be disjoint from each other and from the scale")
+        for what, read, same_size in self._in_place:
+            lo, hi = spans[what]
+            begin, end = spans[read]
+            if lo < end and begin < hi and not (same_size and lo == begin and layouts[what] == layouts[read]):
+                raise ValueError(
+                    f"{NAME}: {what} overlaps {read}; an output may overlap an input only in place, as the same rows "
+                    "at the same address, strides and element size"
+                )
 
     def execute(self, graph, pack, ctx):
         if ctx.context is not None:
@@ -428,42 +446,24 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             raise ValueError(f"{NAME}: plan was built for device {self.device}, attempted execute on device {pack.device}")
         op = self.op
         layouts = self._geometry(pack)
-        launch = self.declared if layouts == op.layouts else self._launch(layouts)
-        config = launch.compiled.config
-        align = {"X": config.x_align, "residual": config.x_align, "sum": config.x_align, "Y": config.y_align}
-        buffers = {what: self._device_buffer(pack, tensor, launch.bytes[what], align[what]) for what, tensor in op.operands.items()}
-        w = self._device_buffer(pack, op.scale, self.w_bytes, config.w_align)
+        launch = self.declared if layouts is op.layouts else self._launch(layouts)
+        spans = {what: self._device_buffer(pack, tensor, launch.bytes[what], align) for what, tensor, align in self._row_operands}
+        spans["scale"] = self._device_buffer(pack, op.scale, self.w_bytes, self._w_align)
+        rstd = 0
         if op.rstd is not None:
-            buffers["inverse RMS"] = self._device_buffer(pack, op.rstd, launch.rstd_bytes, 4)
-        self._check_overlaps(buffers, w, layouts)
+            spans["inverse RMS"] = self._device_buffer(pack, op.rstd, launch.rstd_bytes, 4)
+            rstd = spans["inverse RMS"][0]
+        self._check_overlaps(spans, layouts)
         stream = require_stream(ctx.stream, NAME)
         x, y = layouts["X"], layouts["Y"]
-        residual = {}
+        args = (spans["X"][0], spans["scale"][0], spans["Y"][0], rstd, x.rows, x.token_stride, y.token_stride, self._epsilon(pack), launch.grid, stream)
         if op.residual:
             r, h = layouts["residual"], layouts["sum"]
-            residual = dict(
-                residual=buffers["residual"][0],
-                h=buffers["sum"][0],
-                r_ld=r.token_stride,
-                h_ld=h.token_stride,
-                r_hs=r.head_stride,
-                h_hs=h.head_stride,
+            launch.compiled.execute(
+                *args, x.head_stride, y.head_stride, spans["residual"][0], spans["sum"][0], r.token_stride, h.token_stride, r.head_stride, h.head_stride
             )
-        launch.compiled.execute(
-            buffers["X"][0],
-            w[0],
-            buffers["Y"][0],
-            buffers["inverse RMS"][0] if op.rstd is not None else 0,
-            x.rows,
-            x.token_stride,
-            y.token_stride,
-            self._epsilon(pack),
-            launch.grid,
-            stream,
-            x.head_stride,
-            y.head_stride,
-            **residual,
-        )
+        else:
+            launch.compiled.execute(*args, x.head_stride, y.head_stride)
 
 
 class BatchInvariantRmsNormEngine(BaseEngine):

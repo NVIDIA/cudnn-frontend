@@ -79,6 +79,20 @@ def test_in_place(bi_device, in_dtype, hidden):
     assert_bitwise(run(in_place=True), run(), "in place vs out of place")
 
 
+def test_in_place_swapped(bi_device):
+    """The other in-place bindings, the sum over X and Y over the residual, give the bytes of fresh outputs."""
+    hidden = 4096
+    x, r, w = _inputs(ROWS, hidden, torch.bfloat16, torch.bfloat16, 55, bi_device)
+    graph, run = build_add(x, r, w, training=True)
+    add, norm = graph.nodes
+    inv = next(t for port, t in norm.outputs.items() if port != "Y")
+    xs, rs, rstd = x.clone(), r.clone(), torch.full((ROWS, 1), float("nan"), dtype=torch.float32, device=bi_device)
+    pack = {add.inputs["IN_0"]: xs, add.inputs["IN_1"]: rs, add.outputs["OUT_0"]: xs, norm.outputs["Y"]: rs, inv: rstd}
+    pack.update({norm.inputs["scale"]: w.view(1, -1), norm.inputs["epsilon"]: torch.full((1, 1), EPS)})
+    graph.execute(pack, _no_workspace(bi_device))
+    assert_bitwise({"sum": xs, "y": rs, "rstd": rstd}, run(), "sum over X and Y over the residual vs out of place")
+
+
 def test_rmsnorm_in_place(bi_device):
     """Without the add, Y may overwrite X in place."""
     x = adversarial(ROWS, 4096, torch.bfloat16, 61, bi_device)
@@ -91,18 +105,28 @@ def test_rmsnorm_in_place(bi_device):
     assert_bitwise({"y": inout}, run(), "in place vs out of place")
 
 
-@pytest.mark.parametrize("case", ["sum-shifted-over-residual", "y-over-x-other-element-size", "sum-over-y"])
+@pytest.mark.parametrize(
+    "case",
+    ["sum-shifted-over-residual", "y-over-x-other-element-size", "y-over-x-other-strides", "sum-over-y", "y-over-scale", "rstd-over-x"],
+)
 def test_rejected_overlaps(bi_device, case):
-    """An output overlaps an input only as the same rows in place, and never another output."""
+    """An output overlaps an input only as the same rows in place, and never another output or the scale."""
     hidden, rows = 1024, 8
     x, r, w = _inputs(rows, hidden, torch.bfloat16, torch.bfloat16, 71, bi_device)
     out_dtype = torch.float32 if case == "y-over-x-other-element-size" else None
-    graph, _ = build_add(x, r, w, out_dtype=out_dtype)
+    if case == "y-over-x-other-strides":
+        # X sliced from wider rows; Y, declared packed, starts at the first byte of X.
+        wide = torch.empty(rows, hidden + 512, dtype=x.dtype, device=bi_device)
+        x = wide[:, :hidden].copy_(x)
+    graph, _ = build_add(x, r, w, training=True, out_dtype=out_dtype, y_strides=(hidden, 1))
     add, norm = graph.nodes
     xt, rt = add.inputs["IN_0"], add.inputs["IN_1"]
     ht, yt = add.outputs["OUT_0"], norm.outputs["Y"]
+    it = next(t for port, t in norm.outputs.items() if port != "Y")
     scale, eps = norm.inputs["scale"], norm.inputs["epsilon"]
-    total, y = torch.empty_like(x), torch.empty_like(x, dtype=out_dtype or x.dtype)
+    total, y = torch.empty_like(x), torch.empty(rows, hidden, dtype=out_dtype or x.dtype, device=bi_device)
+    rstd = torch.empty(rows, 1, dtype=torch.float32, device=bi_device)
+    w = w.view(1, -1)
     if case == "sum-shifted-over-residual":
         wide = torch.cat([r, r[:1]])
         r, total = wide[:rows], wide[1:]
@@ -110,10 +134,16 @@ def test_rejected_overlaps(bi_device, case):
         wide = torch.empty(rows, hidden, dtype=torch.float32, device=bi_device)
         x = wide.view(torch.bfloat16)[:, :hidden].copy_(x)
         y = wide
-    else:
+    elif case == "y-over-x-other-strides":
+        y = wide.view(-1)[: rows * hidden].view(rows, hidden)
+    elif case == "sum-over-y":
         y = total
+    elif case == "y-over-scale":
+        w = y.view(-1)[:hidden].copy_(w.view(-1)).view(1, -1)
+    else:
+        rstd = x.view(-1).view(torch.float32)[:rows].view(rows, 1)
     with pytest.raises(ValueError, match="overlap|disjoint"):
-        graph.execute({xt: x, rt: r, ht: total, yt: y, scale: w.view(1, -1), eps: torch.full((1, 1), EPS)}, _no_workspace(bi_device))
+        graph.execute({xt: x, rt: r, ht: total, yt: y, it: rstd, scale: w, eps: torch.full((1, 1), EPS)}, _no_workspace(bi_device))
 
 
 @pytest.mark.parametrize(
@@ -206,5 +236,6 @@ def test_without_the_note_no_frontend_engine_serves_the_add(bi_device):
         graph, run = build_add(x, r, w, note=False)
     except cudnn.cudnnGraphNotSupportedError as exc:
         pytest.skip(f"the backend does not build the add + RMSNorm graph: {exc}")
+        return
     assert graph.selected_engine is None or graph.selected_engine.name not in ("batch_invariant_rmsnorm", "norm_fprop_sm100", "norm_fprop_sm90")
     torch.testing.assert_close(run()["sum"], x + r)

@@ -351,8 +351,9 @@ Coverage:
   truncation of the batch and after changed neighbour rows (both addends). Training matched inference.
 - Writing in place (the sum over the residual and Y over X) gave the bytes of fresh outputs for BF16 4096, FP16 4097,
   FP32 2048 and BF16 131072, for X sliced from wider rows, and for X read as 8 heads of 128 of a fused projection.
-  Plain RMSNorm with Y over X did too. An output over an input at another address or element size, and an output
-  over another output, were rejected.
+  Plain RMSNorm with Y over X did too, and so did the sum over X with Y over the residual (BF16 4096). An output over
+  an input at another address, element size or row layout, the inverse RMS over X, Y over the scale and an output over
+  another output were rejected.
 - The placements that stage both rows matched the model, sum included, at their scheduled grid and at grids of 1
   and 7: the first placement of each cluster size, staging depth, register choice and rows-per-CTA count at H=4096,
   128, 100, 1002 and 4097 (BF16) and 2049 (FP32); the first and last placement of each cluster size at H=65536 and
