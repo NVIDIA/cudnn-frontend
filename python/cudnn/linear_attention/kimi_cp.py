@@ -53,14 +53,9 @@ def _local_batches(bounds):
     if not _fragmented(bounds):
         yield bounds, False
         return
-    start = 0
-    short = bounds[1] - bounds[0] <= 16
-    for i in range(1, len(bounds) - 1):
-        next_short = bounds[i + 1] - bounds[i] <= 16
-        if next_short != short or i - start == 256:
-            yield bounds[start : i + 1], short
-            start, short = i, next_short
-    yield bounds[start:], short
+    for start in range(0, len(bounds) - 1, 256):
+        batch = bounds[start : start + 257]
+        yield batch, all(b - a <= 16 for a, b in zip(batch, batch[1:]))
 
 
 @dataclass
@@ -158,6 +153,9 @@ def _prepare_strategy(engine="frost", transport=None, pieces_per_rank=None, stra
 
 
 def _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, boundary_split):
+    from .frost.engine import check_frost_la_runtime
+
+    check_frost_la_runtime("KDA CP")
     size, rank = dist.get_world_size(cp_group), dist.get_rank(cp_group)
     bounds = global_cu_seqlens_cpu.tolist()
     layout = Layout.from_bounds(bounds, size, rank)
@@ -222,7 +220,8 @@ def _rank_boundary(plan, inputs, reverse, scale, cadence, dout=None):
 
     q, k, v, g, beta = inputs
     if reverse:
-        h, m, context = ops.kimi_delta_attention_summary_bwd(
+        keep_context = plan.rank_blocks is None
+        summary = ops.kimi_delta_attention_summary_bwd(
             q,
             k,
             g,
@@ -232,9 +231,11 @@ def _rank_boundary(plan, inputs, reverse, scale, cadence, dout=None):
             scale=scale,
             plan_name="kda_summary_frost",
             output_transition=True,
-            output_context=True,
+            output_context=keep_context,
             checkpoint_every_n_tokens=cadence,
         )
+        h, m = summary[:2]
+        context = summary[2] if keep_context else None
         peers = plan.layout.following
     else:
         h, m = ops.kimi_delta_attention_summary(k, v, g, beta, plan.cu[-2:], plan_name="kda_summary_frost")

@@ -515,6 +515,10 @@ def test_collective_prepare_failure():
             prepare_kda_cp(bounds.to(device) if failing else bounds, dist.group.WORLD)
         with pytest.raises(ValueError if failing else RuntimeError, match="frost engine" if failing else "another rank"):
             prepare_kda_cp(bounds, dist.group.WORLD, engine="unknown" if failing else "frost")
+        no_runtime = patch("cudnn.linear_attention.frost.engine.check_frost_la_runtime", side_effect=NotImplementedError("incompatible DSL"))
+        with no_runtime if failing else nullcontext():
+            with pytest.raises(NotImplementedError if failing else RuntimeError, match="incompatible DSL" if failing else "another rank"):
+                prepare_kda_cp(bounds, dist.group.WORLD)
         for target in ("kimi_cp.Layout.from_bounds", "_kimi_cp_boundary.BoundaryExchange"):
             inject = patch("cudnn.linear_attention." + target, side_effect=torch.OutOfMemoryError("injected setup failure"))
             with inject if failing else nullcontext():
@@ -546,3 +550,8 @@ def test_exact_chunk_checkpoint_batches():
     batches = list(_local_batches(range(0, 262145, 16)))
     assert len(batches) == 64
     assert all(short and len(batch) == 257 for batch, short in batches)
+
+    mixed = [x for start in range(0, 73728, 18) for x in (start, start + 1)] + [73728]
+    batches = list(_local_batches(mixed))
+    assert len(batches) == 32
+    assert all(not short and len(batch) == 257 for batch, short in batches)
