@@ -103,7 +103,10 @@ def main():
         candidate = _prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary", **opt)
     else:
         base = make_plan(cu, "separate" if a.compare_p2p else "pieces")
-        candidate = make_plan(cu, "auto" if a.auto or a.compare_p2p else "boundary")
+        if a.auto:
+            candidate = _prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary")
+        else:
+            candidate = make_plan(cu, "auto" if a.compare_p2p else "boundary")
     old, new = apply(xs, dy, base), apply(xs, dy, candidate)
     rms = full_errors(old, new)
     repeat = check_frames(xs, dy, candidate, new) if a.small else None
