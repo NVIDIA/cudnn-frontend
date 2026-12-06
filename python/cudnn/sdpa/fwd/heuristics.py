@@ -4553,7 +4553,9 @@ def _recommend_batch_invariant(kind, facts, offered):
         if chunks > 1:
             g = facts.h_q // facts.h_kv
             pack_g = 1
-            if packs[0]:
+            # Units count packed only when the engine serves the packed plan (the swap-AB body declines more live rows than
+            # it holds, e.g. a multi-token step at a wide group); otherwise the plans run the unpacked grid.
+            if packs[0] and mismatch(spec.capabilities, facts, SdpaFwdKnobs(pack_gqa=True)) is None:
                 # The launched group: the swap-AB placement packs a KV head's whole group into one unit, the SM90 body its
                 # launched group (whole on its MTP band), the 128-row bodies a divisor of the tile.
                 if spec.name == _sm100_bi_swap.NAME:

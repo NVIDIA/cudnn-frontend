@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.frost.tile_dsl.thd import THD_BWD_META_WORDS
+from .d128_contract import WORKSPACE_SLACK
 from .prepared import ATTRIBUTES, BwdLaunchSpec, Operand, ROLES
 
 
@@ -108,6 +109,7 @@ def compile_plan(api, stage2, mm_lo, mm_hi):
     dkw = region((actual_batch, tk, h, d), 2) if hk != h else None
     dvw = region((actual_batch, tk, h, d), 2) if hk != h else None
     org = region((9, b), 8) if origins else None
+    offset += WORKSPACE_SLACK
     if offset != api.scratch_workspace_bytes():
         raise RuntimeError("SM100 backward prepared workspace differs from its advertised requirement")
     # Stage 2's q span per cluster: CLUSTER_Q_ROWS on the 2x2 twin, TILE_M * CTA_MMA on the role split (both 256).

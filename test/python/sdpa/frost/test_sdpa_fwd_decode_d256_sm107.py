@@ -135,13 +135,14 @@ def _code_lines(src):
     return "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
 
 
-_BI_BRANCH = re.compile(r"^(\s*)if cutlass\.const_expr\(BI(?:\)| and )")
+_BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|GATHER\)|GATHER_FENCE\))")
 
 
 def _without_bi_branches(src):
     """The SM100 body with the batch-invariant class's branches taken false: every ``if cutlass.const_expr(BI...)`` body
-    dropped and its ``else:`` body kept, dedented. ``BI`` is a compile-time constant that is false whenever the config has
-    no ``BI`` field (every SM107 config), so the kept text is what both arches compile and stays compared line for line."""
+    (and its small-page gather stage's ``GATHER`` / ``GATHER_FENCE`` branches) dropped and its ``else:`` body kept, dedented.
+    ``BI`` and ``GATHER`` are compile-time constants that are false whenever the config has no ``BI`` / ``GATHER_WARPS``
+    field (every SM107 config), so the kept text is what both arches compile and stays compared line for line."""
     lines, out, i = src.splitlines(), [], 0
 
     def depth(ln):
@@ -234,7 +235,8 @@ def test_sm107_decode_body_matches_the_sm100_body():
     keyword on the ring waits, the SM100-only live-column specialization, the SM100-only
     hooks of its in-launch reduction (the fold's import, the ``reduce_follows`` flag with
     the epilogue's per-thread load guard, the knob marker), the SM100 batch-invariant class (its
-    ``const_expr(BI)`` branches taken false, its ``_bi_*`` functions, and its pinned hooks), and the header prose. The
+    ``const_expr(BI)`` branches taken false, its ``_bi_*`` functions, and its pinned hooks), the class's small-page gather
+    stage (its ``const_expr(GATHER)`` branches taken false and its pinned hooks), and the header prose. The
     optional cluster reducer and
     its host/compiler bindings are separate implementations, exercised by the cluster
     binding/GPU suites. A change to the shared partial producer still fails here."""
@@ -333,6 +335,26 @@ def test_sm107_decode_body_matches_the_sm100_body():
             )
         ): "",
         "RED_WORDS * (2 if BI else 1)": "RED_WORDS",
+        # The batch-invariant class's small-page gather stage (kernels/_load_stage.py) outside its branches.
+        "from cudnn.sdpa.fwd.kernels._load_stage import GATHER_CONSUMER_FENCE, PagedSource, Ring, gather_k_ahead_of_v, gather_key_stride": "",
+        "\n".join(
+            (
+                'GATHER_WARPS = int(getattr(CFG, "GATHER_WARPS", 0))',
+                "GATHER = GATHER_WARPS > 0",
+                "GATHER_WARP0 = CFG.TMALDG_WARP_ID + 1",
+                "GATHER_THREADS = 32 * GATHER_WARPS",
+                "if GATHER:",
+                "    gather_key_stride(GATHER_WARPS, CFG.TILE_K, CFG.BPE, TILE_N)",
+                "GATHER_FENCE = GATHER and GATHER_CONSUMER_FENCE",
+            )
+        ): "",
+        "init_count=1 + GATHER_THREADS,": "init_count=1,",
+        "\n".join(
+            (
+                "    k_pool: Optional[cute.Tensor] = None,",
+                "    v_pool: Optional[cute.Tensor] = None,",
+            )
+        ): "",
     }
     a_src = "\n".join(a)
     for specialized, shared in sm100_only.items():
