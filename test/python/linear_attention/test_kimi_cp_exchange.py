@@ -189,17 +189,21 @@ def _check_default_head_dispatch(group, device):
     plan.close()
 
 
-def _require_cp_frost(q, k, v, g, beta):
+def _require_cp_runtime(device):
     import torch.distributed as dist
-    from cudnn.linear_attention.ops import kimi_delta_attention
     from linear_attention.test_la import frost_la_unavailable
 
-    device = q.device
     available = torch.tensor(int(frost_la_unavailable() is None), device=device)
     dist.all_reduce(available, op=dist.ReduceOp.MIN)
     if not available.item():
         pytest.skip("a participating rank has no compatible FROST environment")
-    kimi_delta_attention(q, k, v, g, beta, torch.tensor([0, len(q)], device=device, dtype=torch.int32), plan_name="kda_frost")
+
+
+def _require_cp_frost(q, k, v, g, beta):
+    from cudnn.linear_attention.ops import kimi_delta_attention
+
+    _require_cp_runtime(q.device)
+    kimi_delta_attention(q, k, v, g, beta, torch.tensor([0, len(q)], device=q.device, dtype=torch.int32), plan_name="kda_frost")
 
 
 @pytest.mark.L0
@@ -513,6 +517,7 @@ def test_collective_prepare_failure():
         store, rank, size = next(dist.rendezvous("env://"))
         dist.init_process_group("nccl", store=dist.PrefixStore("test_collective_prepare_failure", store), rank=rank, world_size=size, device_id=device)
     try:
+        _require_cp_runtime(device)
         failing = dist.get_rank() == 1
         bounds = torch.tensor([0, 64 * size])
         with pytest.raises(ValueError if failing else RuntimeError, match="CPU integer" if failing else "another rank"):
