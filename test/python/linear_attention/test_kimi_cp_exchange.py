@@ -68,7 +68,7 @@ def test_document_boundary_runs(bounds, expected):
 @pytest.mark.L0
 def test_packed_boundary_runs():
     from cudnn.linear_attention._kimi_cp_boundary import document_runs
-    from cudnn.linear_attention.kimi_cp import prepare_kda_cp
+    from cudnn.linear_attention.kimi_cp import _prepare_strategy
 
     layout = Layout.from_bounds([0, 52, 76, 82, 98, 120, 138, 192], 3, 1)
     assert document_runs(layout, 0.5) == [("end", (0, 12, 18, 34)), ("start", (34, 56, 64))]
@@ -78,7 +78,7 @@ def test_packed_boundary_runs():
         assert document_runs(layout, 0.5) == document_runs(layout)
     for strategy, split in (("auto", 0.5), ("doc_boundary", 0.0), ("doc_boundary", 1.0), ("doc_boundary", float("nan"))):
         with pytest.raises(ValueError, match="boundary_split"):
-            prepare_kda_cp(torch.tensor([0, 64]), None, strategy=strategy, boundary_split=split)
+            _prepare_strategy(strategy=strategy, boundary_split=split)
 
 
 @pytest.mark.L0
