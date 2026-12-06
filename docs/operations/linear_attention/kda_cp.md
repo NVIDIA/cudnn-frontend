@@ -70,7 +70,7 @@ torchrun --standalone --nproc-per-node=8 check_kimi_cp_boundary.py --compare-p2p
 
 ## Compare internal schedules
 
-The benchmark can measure fixed AllGather schedules, alternative neighbor groupings and the automatic schedule on a recurring layout. The accuracy harness can replay a selected benchmark recipe. Changing cuts or document grouping can change floating-point association.
+The `--tune` run times fixed AllGather schedules and neighbor groupings. Its `within_3pct` field compares the selected recipe with the other timed recipes. Use `--auto` to measure the public automatic schedule against two-piece AllGather, or `--compare-middle` to include the other reference paths. The accuracy harness can replay a selected benchmark recipe. Changing cuts or document grouping can change floating-point association.
 
 ```bash
 torchrun --standalone --nproc-per-node=8 benchmark_kimi_cp_boundary.py --tune --case head32 --output timing.json
