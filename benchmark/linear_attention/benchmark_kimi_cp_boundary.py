@@ -74,8 +74,12 @@ def make_inputs(n, heads, rank, stress=False):
 def make_plan(bounds, mode):
     if mode == "separate":
         plan = make_plan(bounds, "auto")
-        if plan.doc_boundary is not None:
-            plan.doc_boundary.batched = False
+        slab = bounds[-1] // dist.get_world_size()
+        crosses = any((stop - 1) // slab != start // slab for start, stop in zip(bounds, bounds[1:]))
+        if not (plan.doc_boundary and plan.doc_boundary.batched and crosses):
+            plan.close()
+            raise ValueError("--compare-p2p requires an automatic batched neighbor route with a crossing edge")
+        plan.doc_boundary.batched = False
         return plan
     options = {"pieces": {"pieces_per_rank": 2}, "boundary": {"strategy": "doc_boundary", "pieces_per_rank": 1}, "auto": {"strategy": "auto"}}[mode]
     return prepare_kda_cp(torch.tensor(bounds, dtype=torch.int64, device="cpu"), dist.group.WORLD, **options)
@@ -133,6 +137,7 @@ def evaluate_routes(records, options):
         worst_round_gap_pct=worst,
         within_3pct=max(worst + gaps[selected]) <= 3,
         peak_GiB=peaks,
+        peak_GiB_scope="Maximum PyTorch allocation across ranks and all rounds, with all candidate plans and shared inputs resident.",
     )
 
 
@@ -167,7 +172,7 @@ def main():
         p.error("launch with four or eight ranks using torchrun")
     if min(a.steps, a.repeats, a.heads, a.tokens) < 1 or a.tokens % size:
         p.error("dimensions and repeat counts must be positive with global tokens divisible by the CP size")
-    if (a.tune or a.compare_middle) and a.profile:
+    if (a.tune or a.compare_middle or a.local_control) and a.profile:
         p.error("multi-schedule comparisons require unprofiled timings")
     bounds = offsets(a.case, a.tokens // 4) if a.offsets is None else json.loads(a.offsets.read_text())
     if not isinstance(bounds, list) or len(bounds) < 2 or bounds[0] != 0 or any(type(x) is not int for x in bounds):

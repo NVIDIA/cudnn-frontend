@@ -245,6 +245,15 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     return out, Saved(tensors, plan, seed, ckpt, scale, cadence, torch.cuda.current_stream(plan.cu.device))
 
 
+def _aligned_upstream(dout):
+    # A contiguous view may still have a misaligned storage offset.
+    unit = 16 // dout.element_size()
+    strides = dout.stride()
+    if dout.data_ptr() % 16 or strides[-1] != 1 or 0 in strides or any(n > 1 and s % unit for n, s in zip(dout.shape[:-1], strides[:-1])):
+        return dout.clone(memory_format=torch.contiguous_format)
+    return dout
+
+
 @torch.no_grad()
 def kda_cp_backward(dO, saved):
     """Return dq, dk, dv, dg, dbeta for this forward, including crossing-document gradients."""
@@ -257,8 +266,7 @@ def kda_cp_backward(dO, saved):
         or dO.shape != (saved.inputs[0].shape[0], saved.inputs[3].shape[1], saved.inputs[2].shape[-1])
     ):
         raise ValueError("dO must match the local KDA output")
-    if 0 in dO.stride() or dO.stride(-1) != 1:
-        dO = dO.contiguous()
+    dO = _aligned_upstream(dO)
     current = torch.cuda.current_stream(plan.cu.device)
     if current != saved.stream:
         current.wait_stream(saved.stream)

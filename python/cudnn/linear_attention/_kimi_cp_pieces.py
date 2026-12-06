@@ -70,11 +70,22 @@ class PieceExchange(PieceScan):
         cuts = set(bounds)
         for r in range(size):
             start = r * slab
-            cuts.add(start)
+            stop = start + slab
+            inner = bounds[bisect_right(bounds, start) : bisect_left(bounds, stop)]
+            local = {start, *inner}
             for j in range(1, pieces_per_rank):
                 nominal = start + j * slab // pieces_per_rank
                 doc_start = max(start, bounds[bisect_right(bounds, nominal) - 1])
-                cuts.add(doc_start + (nominal - doc_start) // 16 * 16)
+                local.add(doc_start + (nominal - doc_start) // 16 * 16)
+            # A nominal cut can round onto an existing boundary. Fill missing cuts
+            # only when the original placement did not provide the requested count.
+            if len(local) < pieces_per_rank:
+                available = (cut for lo, hi in zip((start, *inner), (*inner, stop)) for cut in range(lo + 16, hi, 16))
+                for cut in available:
+                    local.add(cut)
+                    if len(local) == pieces_per_rank:
+                        break
+            cuts.update(local)
         cuts = sorted(cuts)
         rank_bases = [bisect_left(cuts, r * slab) for r in range(size + 1)]
         self.counts = [hi - lo for lo, hi in zip(rank_bases, rank_bases[1:])]

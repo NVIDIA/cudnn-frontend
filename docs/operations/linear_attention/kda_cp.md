@@ -16,7 +16,7 @@ plan.close()
 
 Both direction functions return a `TupleDict`. Forward keys are `output` and `saved`. Backward keys are `dq`, `dk`, `dv`, `dg` and `dbeta`, in positional unpacking order. Use explicit backward for this eager API.
 
-Q/K/V are half precision, with 128-wide heads. For grouped heads, the larger of `Hq` and `Hv` must be a multiple of the smaller, and `Hk` must equal either `Hq` or `Hv`. The upstream gradient has the same head count as the output. Log gates have shape `[T, Hout, 128]`, activated beta has shape `[T, Hout]`, and the output has shape `[T, Hout, 128]`, with `Hout = max(Hq, Hv)`. Each rank supplies its local tokens. Backward materializes a contiguous upstream gradient for broadcast or non-unit inner strides. Reuse a plan for a fixed layout. Each forward returns its own saved state and supports a later explicit backward. Call `close()` after the last backward. The measured configuration uses BF16 Q/K/V, FP32 gates and beta, and a checkpoint every 16 tokens.
+Q/K/V are half precision, with 128-wide heads. For grouped heads, the larger of `Hq` and `Hv` must be a multiple of the smaller, and `Hk` must equal either `Hq` or `Hv`. The upstream gradient has the same head count as the output. Log gates have shape `[T, Hout, 128]`, activated beta has shape `[T, Hout]`, and the output has shape `[T, Hout, 128]`, with `Hout = max(Hq, Hv)`. Each rank supplies its local tokens. Backward accepts broadcast, strided and misaligned upstream gradients, materializing a dense aligned copy when needed. Reuse a plan for a fixed layout. Each forward returns its own saved state and supports a later explicit backward. Call `close()` after the last backward. A distributed failure after a rank posts communication can leave peer operations outstanding. Abandon the plan on all ranks and recover or restart the process group together before preparing another plan. Retrying only the failing rank can hang its peers. The measured configuration uses BF16 Q/K/V, FP32 gates and beta, and a checkpoint every 16 tokens.
 
 | Preparation option | Work and communication |
 | --- | --- |
@@ -52,7 +52,7 @@ Use `strategy="doc_boundary", pieces_per_rank=1` to pin uncut interiors.
 With explicit `strategy="auto", pieces_per_rank=P`, FE chooses the route and uses P on that route. On a neighbor route this pins only interior shards. On an AllGather route P=1 uses rank summaries.
 
 A piece count supplied alone retains the explicit AllGather shorthand. One means
-rank summaries and larger counts select per-piece gathering. Explicit `"pieces"`
+rank summaries and larger counts select per-piece gathering. Real document boundaries are always kept. A pinned count targets at least that many segments per slab when enough 16-token chunk boundaries exist. Short fragments can exhaust the available cuts early. Explicit `"pieces"`
 defaults to two. NCCL communication follows the chosen route. Callers migrating
 from the earlier experimental signature can still pass `engine="frost"` and
 an explicit `transport="allgather"` or `"nccl_p2p"` for a matching fixed
@@ -66,12 +66,13 @@ From `benchmark/linear_attention`, run the following commands on four SM100 GPUs
 
 ```bash
 torchrun --standalone --nproc-per-node=4 benchmark_kimi_cp_boundary.py --auto --case five --output timing.json
-torchrun --standalone --nproc-per-node=4 check_kimi_cp_boundary.py --auto --small --case five --output accuracy.json
+torchrun --standalone --nproc-per-node=4 check_kimi_cp_boundary.py --auto --small --case five --output small-accuracy.json
+torchrun --standalone --nproc-per-node=4 check_kimi_cp_boundary.py --auto --case five --output full-accuracy.json
 ```
 
-The default benchmark uses 1,048,576 global tokens, 64 heads and K=V=128. It alternates measurement order across three rounds of 30 forward-plus-backward steps per strategy, with three warmups per round and strategy. Take the maximum elapsed CUDA-event time across ranks at each step before computing quantiles. Omit `--auto` to force neighbor exchange against the same two-piece baseline. The correctness harness compares every output and gradient, checks independent FP64 recurrences, and exercises reverse-order backward across CUDA streams.
+The default benchmark uses 1,048,576 global tokens, 64 heads and K=V=128. It alternates measurement order across three rounds of 30 forward-plus-backward steps per strategy, with three warmups per round and strategy. Take the maximum elapsed CUDA-event time across ranks at each step before computing quantiles. Omit `--auto` to force neighbor exchange against the same two-piece baseline. Both correctness runs compare every output and gradient with the baseline. The reduced shape checks a full FP64 recurrence and reverse-order backward across streams. The timed-size run checks FP64 on the first two heads at sampled rank and document boundaries.
 
-To isolate the communication change on the same automatic route and global layouts, use four or eight ranks. The benchmark compares separate P2P calls with batched P2P. Layouts routed to two-piece gathering run the same computation in both modes.
+To isolate the communication change on the same automatic route and global layouts, use four or eight ranks. The benchmark compares separate P2P calls with batched P2P. This comparison requires a batched neighbor layout with at least one crossed edge. Use `--compare-middle` for AllGather and aligned controls.
 
 ```bash
 torchrun --standalone --nproc-per-node=8 benchmark_kimi_cp_boundary.py --compare-p2p --case head32 --output p2p.json
@@ -91,7 +92,7 @@ torchrun --standalone --nproc-per-node=8 check_kimi_cp_boundary.py --recipe timi
 
 For other layouts replace `--case` with `--offsets bounds.json`, a JSON array of global offsets. Set `--tokens` to the last offset and `--heads` to the common head count. This harness uses synthetic BF16 inputs, FP32 gates and beta, 128-wide equal heads and interval-16 checkpoints.
 
-The search includes rank summaries, 2 / 4 / 8 pieces per rank and neighbor exchange with separate runs or splits at 25%, 37.5%, 50%, 62.5% and 75%. For layouts with an interior slab of at least 2,048 tokens, the search also measures head-aware interior splitting. The resulting recipe records `pieces_per_rank=None` to replay adaptive splitting. Identical end groupings are timed once. All schedules run on the same data. An extra first round selects the smallest worst relative gap to the fastest p50 and fastest p95. Three subsequent rounds independently evaluate that selection. For each percentile, `gap_pct` is the percentage by which the selected latency exceeds the fastest measured latency in those validation rounds. The two reference minima can come from different schedules. `worst_round_gap_pct` reports the largest gap to the fastest candidate in any individual validation round. The 3% threshold applies to both percentiles, pooled and in each round. Check `tuning.within_3pct`, the maximum allocated GPU memory across ranks in `tuning.peak_GiB`, and the accuracy report. The timing report contains raw per-rank durations. Calibration cost is separate from the reported steady-state times.
+The search includes rank summaries, 2 / 4 / 8 pieces per rank and neighbor exchange with separate runs or splits at 25%, 37.5%, 50%, 62.5% and 75%. For layouts with an interior slab of at least 2,048 tokens, the search also measures head-aware interior splitting. The resulting recipe records `pieces_per_rank=None` to replay adaptive splitting. Identical end groupings are timed once. All schedules run on the same data. An extra first round selects the smallest worst relative gap to the fastest p50 and fastest p95. Three subsequent rounds independently evaluate that selection. For each percentile, `gap_pct` is the percentage by which the selected latency exceeds the fastest measured latency in those validation rounds. The two reference minima can come from different schedules. `worst_round_gap_pct` reports the largest gap to the fastest candidate in any individual validation round. The 3% threshold applies to both percentiles, pooled and in each round. Check `tuning.within_3pct`, the maximum allocated GPU memory across ranks in `tuning.peak_GiB`, and the accuracy report. The timing report contains raw per-rank durations. Peak memory includes shared inputs and metadata for all candidate plans, which stay live across measurement rounds. For deployment capacity planning, measure the chosen recipe in isolation. Calibration cost is separate from the reported steady-state times.
 
 After validation, index recipes by exact layout and hardware/software configuration. For a fixed configuration matching the benchmark, a caller can select options on the CPU.
 

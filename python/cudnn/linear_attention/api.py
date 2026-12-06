@@ -3,6 +3,7 @@
 
 """Explicit distributed PyTorch operations for packed Kimi Delta Attention."""
 
+from cudnn._torch_stream import device_context
 from cudnn._tupledict import TupleDict
 
 from . import kimi_cp
@@ -25,7 +26,8 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     in matching order. Keep inputs unmodified until this forward's explicit
     backward finishes. Each call owns its saved state.
     """
-    output, saved = kimi_cp.kda_cp_forward(q, k, v, g, beta, plan=plan, scale=scale, checkpoint_every_n_tokens=checkpoint_every_n_tokens)
+    with device_context(plan.cu.device):
+        output, saved = kimi_cp.kda_cp_forward(q, k, v, g, beta, plan=plan, scale=scale, checkpoint_every_n_tokens=checkpoint_every_n_tokens)
     return TupleDict(output=output, saved=saved)
 
 
@@ -33,10 +35,11 @@ def kda_cp_backward(dO, saved):
     """Return a TupleDict with dq, dk, dv, dg and dbeta, in input order.
 
     dO has the local output's shape, device and dtype. Pass the saved state
-    returned by the corresponding forward. Broadcast or non-unit inner strides
-    on dO are materialized. Each newly allocated gradient matches its input's
+    returned by the corresponding forward. Broadcast, non-unit inner strides and TMA-incompatible
+    alignments on dO are materialized. Each newly allocated gradient matches its input's
     shape, device and dtype. Group members call in matching order. A different
     CUDA stream may consume the saved state while the plan remains open.
     """
-    dq, dk, dv, dg, dbeta = kimi_cp.kda_cp_backward(dO, saved)
+    with device_context(saved.plan.cu.device):
+        dq, dk, dv, dg, dbeta = kimi_cp.kda_cp_backward(dO, saved)
     return TupleDict(dq=dq, dk=dk, dv=dv, dg=dg, dbeta=dbeta)

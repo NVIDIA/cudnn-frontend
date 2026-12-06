@@ -166,8 +166,8 @@ def _check_default_head_dispatch(group, device):
         output, saved = result
         assert tuple(result.keys()) == ("output", "saved")
         assert result["output"] is output and result[1] is saved
-        if saved.piece_transitions is not None:
-            assert saved.piece_transitions.shape[0] == pieces
+        if dist.get_rank(group) == 1:
+            assert saved.piece_transitions is not None and saved.piece_transitions.shape[0] == pieces
         frames.append((saved, dy, expected_grads, torch.equal(output.view(torch.uint8), expected.view(torch.uint8))))
         fixed.close()
 
@@ -186,15 +186,31 @@ def _check_default_head_dispatch(group, device):
     plan.close()
 
 
+def _require_cp_frost(q, k, v, g, beta):
+    import torch.distributed as dist
+    import cudnn
+    from cudnn.linear_attention.ops import kimi_delta_attention
+
+    device = q.device
+    # Exercise the ordinary pinned KDA on each local shard before posting P2P.
+    # A mixed group collectively skips if any process has no compatible plan.
+    supported = torch.ones((), dtype=torch.int32, device=device)
+    try:
+        kimi_delta_attention(q, k, v, g, beta, torch.tensor([0, 64], device=device, dtype=torch.int32), plan_name="kda_frost")
+    except cudnn.cudnnGraphNotSupportedError:
+        supported.zero_()
+    dist.all_reduce(supported, op=dist.ReduceOp.MIN)
+    if not supported.item():
+        pytest.skip("a participating rank has no compatible FROST KDA plan")
+
+
 @pytest.mark.L0
 def test_auto_distributed_replay():
     """Run under torchrun on four or eight SM100 ranks."""
     import os
 
     import torch.distributed as dist
-    import cudnn
     from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
-    from cudnn.linear_attention.ops import kimi_delta_attention
 
     size = int(os.environ.get("WORLD_SIZE", "1"))
     if size not in (4, 8) or "LOCAL_RANK" not in os.environ:
@@ -211,16 +227,7 @@ def test_auto_distributed_replay():
         q, k = (torch.nn.functional.normalize(torch.randn(64, 2, 128, device=device), dim=-1).bfloat16() for _ in range(2))
         v, dy = torch.randn_like(q), torch.randn_like(q)
         g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(64, 2, device=device)
-        # Exercise the ordinary pinned KDA on each local shard before posting P2P.
-        # A mixed group collectively skips if any process has no compatible plan.
-        supported = torch.ones((), dtype=torch.int32, device=device)
-        try:
-            kimi_delta_attention(q, k, v, g, beta, torch.tensor([0, 64], device=device, dtype=torch.int32), plan_name="kda_frost")
-        except cudnn.cudnnGraphNotSupportedError:
-            supported.zero_()
-        dist.all_reduce(supported, op=dist.ReduceOp.MIN)
-        if not supported.item():
-            pytest.skip("a participating rank has no compatible FROST KDA plan")
+        _require_cp_frost(q, k, v, g, beta)
         _check_default_head_dispatch(dist.group.WORLD, device)
         # The interior ranks send and receive gradients for different documents.
         adjacent = [0, *(t for edge in range(64, 64 * size, 64) for t in (edge - 16, edge + 16)), 64 * size]
@@ -356,3 +363,99 @@ def test_calibration_includes_adaptive_interiors():
         assert tuning([0, 2048 * size], size)["boundary_middle"] == {"strategy": "doc_boundary", "pieces_per_rank": None}
         assert "boundary_middle" not in tuning([0, 1024 * size], size)
         assert "boundary_middle" not in tuning(list(range(0, 2048 * size + 1, 2048)), size)
+
+
+@pytest.mark.L0
+def test_short_slab_keeps_available_piece_cut():
+    from cudnn.linear_attention._kimi_cp_pieces import PieceExchange
+
+    for rank in range(2):
+        plan = PieceExchange([0, 34], 2, rank, 2, torch.device("cpu"))
+        assert plan.cu.tolist() == [0, 16, 17]
+
+
+@pytest.mark.L0
+def test_kda_upstream_alignment():
+    from cudnn.linear_attention.kimi_cp import _aligned_upstream
+
+    dense = torch.arange(64 * 2 * 128, dtype=torch.float32).reshape(64, 2, 128).bfloat16()
+    padded = torch.empty(64, 2, 136, dtype=dense.dtype)[..., :128]
+    assert _aligned_upstream(dense) is dense and _aligned_upstream(padded) is padded
+    for x in (torch.empty(64, 2, 129, dtype=dense.dtype)[..., :128], torch.empty(dense.numel() + 1, dtype=dense.dtype)[1:].view_as(dense)):
+        x.copy_(dense)
+        out = _aligned_upstream(x)
+        assert out.data_ptr() != x.data_ptr() and out.data_ptr() % 16 == 0 and out.is_contiguous()
+        assert torch.equal(out, dense)
+
+
+@pytest.mark.L0
+def test_cp_exact_impulse_golden():
+    """Carry an exactly representable scalar state between two active tokens on different ranks."""
+    import os
+    from contextlib import nullcontext
+
+    import torch.distributed as dist
+    from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
+
+    size = int(os.environ.get("WORLD_SIZE", "1"))
+    if size not in (4, 8) or "LOCAL_RANK" not in os.environ or not torch.cuda.is_available() or not dist.is_nccl_available():
+        pytest.skip("requires four or eight NCCL ranks")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    own_group = not dist.is_initialized()
+    if own_group:
+        store, rank, size = next(dist.rendezvous("env://"))
+        dist.init_process_group("nccl", store=dist.PrefixStore("test_cp_exact_impulse_golden", store), rank=rank, world_size=size, device_id=device)
+    try:
+        n, rank = 64, dist.get_rank()
+        full, pair = [0, n * size], [0, n - 16, n + 16, *range(2 * n, size * n + 1, n)]
+        for bounds, doc, options in (
+            (full, 0, {"strategy": "baseline"}),
+            (full, 0, {"pieces_per_rank": 2}),
+            (pair, 1, {"pieces_per_rank": 2}),
+            (pair, 1, {"strategy": "doc_boundary"}),
+            (full, 0, {"strategy": "doc_boundary", "pieces_per_rank": 2}),
+        ):
+            pos = torch.arange(rank * n, (rank + 1) * n, device=device)
+            first, last = bounds[doc], bounds[doc + 1] - 1
+            q, k, v = (torch.zeros((n, 2, 128), device=device, dtype=torch.bfloat16) for _ in range(3))
+            g, beta = torch.zeros_like(q, dtype=torch.float32), torch.full((n, 2), 0.5, device=device)
+            q[pos == last, :, 0] = 1
+            k[pos == first, :, 0] = v[pos == first, :, 0] = 1
+            dy = q.clone()
+            # The first token injects S[0,0] = 1/2; the last reads that entry at scale one.
+            # Each intervening log gate differentiates the same exactly representable state.
+            dg, dbeta = torch.zeros_like(g), torch.zeros_like(beta)
+            dg[(pos > first) & (pos <= last), :, 0] = 0.5
+            dbeta[pos == first] = 1
+            golden = (q * 0.5, q * 0.5, k * 0.5, v * 0.5, dg, dbeta)
+            if options.get("strategy") == "baseline":
+                _require_cp_frost(q, k, v, g, beta)
+            plan = prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options)
+            replay = None
+            ok = torch.ones((), device=device, dtype=torch.int32)
+            for repeat in range(2):
+                upstream = dy
+                if repeat and rank == 0:
+                    upstream = dy.new_empty(dy.numel() + 1)[1:].view_as(dy).copy_(dy)
+                elif repeat:
+                    upstream = dy.new_empty((n, 2, 129))[..., :128].copy_(dy)
+                alternate = (device.index + 1) % torch.cuda.device_count()
+                with torch.cuda.device(alternate) if rank == 0 else nullcontext():
+                    out, saved = kda_cp_forward(q, k, v, g, beta, plan=plan, scale=1.0)
+                    values = (out, *kda_cp_backward(upstream, saved))
+                    if rank == 0:
+                        assert torch.cuda.current_device() == alternate
+                for actual, expected in zip(values, golden, strict=True):
+                    ok &= (actual == expected).all()
+                if replay is None:
+                    replay = tuple(x.clone() for x in values)
+                else:
+                    for actual, expected in zip(values, replay, strict=True):
+                        ok &= (actual.view(torch.uint8) == expected.view(torch.uint8)).all()
+            plan.close()
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+            assert ok.item(), (bounds, options)
+    finally:
+        if own_group:
+            dist.destroy_process_group()

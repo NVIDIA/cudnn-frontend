@@ -44,7 +44,8 @@ def same_bytes(expected, actual):
 def check_frames(xs, dy, plan, a):
     xs2 = (*xs[:2], -xs[2], 0.5 * xs[3], xs[4])
     dy2 = -dy
-    b = apply(xs2, dy2, plan)
+    a = tuple(x.clone() for x in a)
+    b = tuple(x.clone() for x in apply(xs2, dy2, plan))
     o1, s1 = kda_cp_forward(*xs, plan=plan)
     o2, s2 = kda_cp_forward(*xs2, plan=plan)
     consumer = torch.cuda.Stream()
