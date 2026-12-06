@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 
 from benchmark_kimi_cp_boundary import CASES, CONTROL, make_inputs, make_plan, offsets
-from cudnn.linear_attention.kimi_cp import kda_cp_backward, kda_cp_forward, prepare_kda_cp
+from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
 from kimi_cp_fp64_reference import packed_oracle, sampled_oracle
 
 
@@ -63,6 +63,7 @@ def main():
     layout.add_argument("--recipe", type=Path, help="Check the selected options and exact layout in a --tune timing report against auto and FP64")
     comparison = p.add_mutually_exclusive_group()
     comparison.add_argument("--compare-p2p", action="store_true", help="Require byte equality between separate and batched P2P on the automatic route")
+    comparison.add_argument("--middle", action="store_true", help="Check locally split interior shards against uncut neighbor exchange")
     comparison.add_argument("--auto", action="store_true", help="Also compare automatic routing byte-for-byte with the selected plan")
     p.add_argument("--small", action="store_true")
     p.add_argument("--output", type=Path, required=True)
@@ -71,7 +72,7 @@ def main():
     if size not in (4, 8):
         p.error("launch with four or eight ranks using torchrun")
     if a.recipe is not None:
-        if a.compare_p2p or a.auto or a.small:
+        if a.compare_p2p or a.auto or a.middle or a.small:
             p.error("--recipe checks its own shape and route")
         report = json.loads(a.recipe.read_text())
         if report["cp_size"] != size:
@@ -90,10 +91,19 @@ def main():
     xs, dy = make_inputs(n, heads, rank, stress=True)
     if a.recipe is not None:
         base = make_plan(cu, "auto")
-        candidate = prepare_kda_cp(torch.tensor(cu, dtype=torch.int64), dist.group.WORLD, **report["tuning"]["options"])
+        options = dict(report["tuning"]["options"])
+        if options.get("strategy") == "doc_boundary":
+            options.setdefault("pieces_per_rank", 1)  # Older calibrated recipes used uncut interiors.
+        candidate = prepare_kda_cp(torch.tensor(cu, dtype=torch.int64), dist.group.WORLD, **options)
+    elif a.middle:
+        base = make_plan(cu, "boundary")
+        opt = {"pieces_per_rank": 2} if a.small else {}
+        candidate = prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary", **opt)
     else:
         base = make_plan(cu, "separate" if a.compare_p2p else "pieces")
-        candidate = make_plan(cu, "auto" if a.compare_p2p else "boundary")
+        candidate = (
+            prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary") if a.auto else make_plan(cu, "auto" if a.compare_p2p else "boundary")
+        )
     old, new = apply(xs, dy, base), apply(xs, dy, candidate)
     rms = full_errors(old, new)
     repeat = check_frames(xs, dy, candidate, new) if a.small else None

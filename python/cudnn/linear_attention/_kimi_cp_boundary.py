@@ -47,14 +47,44 @@ def _pad_state(state, run, *, last=False):
     return rows
 
 
+def _middle_offsets(tokens, pieces):
+    # Every interior piece starts on a complete 16-token KDA chunk.
+    chunks = (tokens + 15) // 16
+    pieces = min(chunks, pieces)
+    return [16 * (i * chunks // pieces) for i in range(pieces)] + [tokens]
+
+
+def _middle_piece_count(tokens, heads, sms):
+    # Keep at least 1K tokens per piece and at most one wave of head tiles.
+    budget = max(1, min(8, tokens // 1024, sms // heads))
+    return 1 << (budget.bit_length() - 1)
+
+
 class BoundaryExchange:
-    def __init__(self, plan, device, *, batched, fraction=None):
+    def __init__(self, plan, device, *, batched, fraction=None, middle_pieces=1):
         self.batched = batched
-        self.runs = [
-            Run(role, slice(b[0], b[-1]), torch.tensor([x - b[0] for x in b], device=device, dtype=torch.int32))
-            for role, b in document_runs(plan.layout, fraction)
-        ]
-        self.by_role = {r.role: r for r in self.runs}
+        self.runs = []
+        self.by_role = {}
+        self.middle_runs = {}
+        self.middle_sms = None
+        for role, bounds in document_runs(plan.layout, fraction):
+            tokens = slice(bounds[0], bounds[-1])
+            offsets = [x - bounds[0] for x in bounds]
+            counts = (1,)
+            if role == "middle":
+                if middle_pieces is None:
+                    self.middle_sms = torch.cuda.get_device_properties(device).multi_processor_count
+                    max_count = _middle_piece_count(offsets[-1], 1, self.middle_sms)
+                    counts = tuple(1 << i for i in range(max_count.bit_length()))
+                else:
+                    counts = (middle_pieces,)
+            for count in counts:
+                cuts = _middle_offsets(offsets[-1], count) if role == "middle" else offsets
+                run = Run(role, tokens, torch.tensor(cuts, device=device, dtype=torch.int32))
+                self.runs.append(run)
+                if role == "middle":
+                    self.middle_runs[len(cuts) - 1] = run
+                self.by_role.setdefault(role, run)
         self.device = device
         rank = dist.get_rank(plan.group)
         self.links = {}
@@ -65,6 +95,12 @@ class BoundaryExchange:
                 self.links[direction] = (peer, plan.group, torch.cuda.Stream(device=device))
         self.forward_summary_tokens = 0
         self.backward_summary_tokens = 0
+
+    def middle_run(self, heads):
+        run = self.by_role.get("middle")
+        if run is None or self.middle_sms is None:
+            return run
+        return self.middle_runs[_middle_piece_count(run.tokens.stop - run.tokens.start, heads, self.middle_sms)]
 
     def exchange(self, direction, incoming, outgoing, plan):
         """Post ready messages together on a stream ordered after the producer."""
@@ -102,24 +138,25 @@ class BoundaryExchange:
     def compose(self, update, transition, seed, reverse):
         from .frost.common.piece_chain import build_state_chain, run_state_chain
 
-        _, heads, v, k = update.shape
+        pieces, heads, v, k = update.shape
         chain = build_state_chain(
             heads_out=heads,
             dim_v=v,
             dim_k=k,
-            pieces=1,
+            pieces=pieces,
             reverse=reverse,
             transpose=reverse,
             has_seed=True,
             has_tail=True,
             emit_summary=False,
-            emit_states=False,
+            emit_states=pieces > 1,
             device=self.device.index,
             opt_level=2,
         )
-        tail = torch.empty_like(update)
-        run_state_chain(chain, 1, update, transition, None, seed, tail, None, torch.cuda.current_stream(self.device).cuda_stream)
-        return tail
+        states = torch.empty_like(update) if pieces > 1 else None
+        tail = torch.empty_like(seed)
+        run_state_chain(chain, 1, update, transition, states, seed, tail, None, torch.cuda.current_stream(self.device).cuda_stream)
+        return tail, states if states is not None else seed
 
     def forward(self, inputs, plan, scale, cadence):
         from . import ops
@@ -133,7 +170,7 @@ class BoundaryExchange:
         m = None
         send = ()
         for role in ("start", "local", "middle", "end"):
-            run = self.by_role.get(role)
+            run = self.middle_run(g.shape[1]) if role == "middle" else self.by_role.get(role)
             if run is None:
                 continue
             q, k, v, g, beta = (x[run.tokens] for x in inputs)
@@ -146,7 +183,8 @@ class BoundaryExchange:
                     work.wait()
                 incoming = seed
             if role == "middle":
-                send = self.exchange(1, None, self.compose(h, m, seed, False), plan)
+                tail, incoming = self.compose(h, m, seed, False)
+                send = self.exchange(1, None, tail, plan)
             result = run_kda_fwd(
                 q,
                 k,
@@ -156,7 +194,7 @@ class BoundaryExchange:
                 run.cu,
                 scale,
                 plan_name="kda_frost",
-                initial_state=_pad_state(incoming, run),
+                initial_state=incoming if role == "middle" else _pad_state(incoming, run),
                 output_final_state=role == "start",
                 checkpoint_every_n_tokens=cadence,
                 output_buffer=output[run.tokens],
@@ -180,7 +218,7 @@ class BoundaryExchange:
         grads = tuple(x.new_empty(x.shape) for x in saved.inputs)
         send = ()
         for role in ("end", "local", "middle", "start"):
-            run = self.by_role.get(role)
+            run = self.middle_run(saved.inputs[3].shape[1]) if role == "middle" else self.by_role.get(role)
             if run is None:
                 continue
             q, k, v, g, beta = (x[run.tokens] for x in saved.inputs)
@@ -197,7 +235,8 @@ class BoundaryExchange:
                     work.wait()
                 terminal = end
             if role == "middle":
-                send = self.exchange(-1, None, self.compose(grad, saved.piece_transitions, end, True), plan)
+                tail, terminal = self.compose(grad, saved.piece_transitions, end, True)
+                send = self.exchange(-1, None, tail, plan)
             result = _run_kda_bwd_into(
                 tuple(x[run.tokens] for x in grads),
                 dy,
@@ -208,9 +247,9 @@ class BoundaryExchange:
                 beta,
                 run.cu,
                 saved.scale,
-                initial_state=_pad_state(seed, run),
+                initial_state=seed if role == "middle" else _pad_state(seed, run),
                 plan_name="kda_frost",
-                d_final_state=_pad_state(terminal, run, last=True),
+                d_final_state=terminal if role == "middle" else _pad_state(terminal, run, last=True),
                 state_checkpoints=checkpoints,
                 checkpoint_every_n_tokens=saved.cadence,
             )

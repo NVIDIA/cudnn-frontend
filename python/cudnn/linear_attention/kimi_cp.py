@@ -38,7 +38,7 @@ def _select_strategy(bounds, size):
             continue
         head = (first + 1) * slab - start
         tail = stop - last * slab
-        if last - first > 1 or 2 * max(head, tail) > slab:
+        if 2 * max(head, tail) > slab:
             return "pieces"
     return "doc_boundary"
 
@@ -66,31 +66,52 @@ class Plan:
         self.closed = True
 
 
-def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, engine="frost", transport=None, pieces_per_rank=1, strategy=None, boundary_split=None):
-    """Collectively prepare equal contiguous token slabs on SM100 using the current CUDA device.
+def prepare_kda_cp(
+    global_cu_seqlens_cpu, cp_group, *, engine="frost", transport=None, pieces_per_rank=None, strategy=None, boundary_split=None, num_heads_out=None
+):
+    """Collectively prepare a reusable plan for equal contiguous THD shards on the current CUDA device.
 
-    All NCCL group members supply identical, strictly increasing int32/int64 CPU offsets
-    and call in the same order. Reuse the plan for the same layout. The default gathers
-    rank summaries. With pieces_per_rank > 1 it gathers per-piece summaries and keeps
-    local transitions for backward. strategy="doc_boundary" uses neighbor P2P.
-    strategy="auto" selects P2P or two-piece all-gather from the global offsets.
-    P2P groups independent neighbor messages when every document spans at most two ranks.
-    With doc_boundary, boundary_split in (0, 1) packs whole local documents
-    with the crossing ends around a nearby real document boundary. This can
-    change floating-point rounding. None keeps separate runs for the ends.
-    Omit transport for automatic selection. Explicit transports are "allgather" and
-    "nccl_p2p" respectively. Plan construction initializes the communicator collectively.
+    All NCCL group members supply identical strictly increasing global CPU document offsets
+    and options. The default and strategy="auto" select the route from the offsets. On the
+    neighbor route the local token length and forward's output head count set the number
+    of interior pieces. Use "baseline" for single-summary AllGather, "pieces" for
+    per-piece AllGather (default two), or "doc_boundary" to force neighbor exchange.
+    A piece count alone pins AllGather. With explicit "auto" it pins the count on the
+    automatically chosen route. With "doc_boundary" a count pins the local cuts,
+    and an optional boundary_split in (0, 1) groups end fragments with local documents.
+    Offsets are a 1D CPU int32 or int64 tensor from zero to the global token
+    count. Set the current device before prepare. Preparation initializes the
+    communicator with a barrier and allocates small device offset tables.
+    The supported engine is "frost". An explicit "allgather" or "nccl_p2p"
+    pins the matching transport. num_heads_out is an optional legacy hint;
+    the actual input shapes determine the piece count. Inspect plan.strategy
+    for the selected route. Close the plan after its last explicit backward.
     """
-    if engine != "frost" or strategy not in (None, "auto", "doc_boundary"):
-        raise ValueError("expected FROST and a supported CP strategy")
+    if engine != "frost":
+        raise ValueError("KDA CP requires the frost engine")
+    if num_heads_out is not None and (type(num_heads_out) is not int or num_heads_out < 1):
+        raise ValueError("num_heads_out must be a positive integer")
+    if transport not in (None, "allgather", "nccl_p2p"):
+        raise ValueError("expected allgather or nccl_p2p transport")
+    if strategy is None and transport is not None:
+        if transport == "nccl_p2p":
+            strategy = "doc_boundary"
+        else:
+            strategy = "baseline" if pieces_per_rank in (None, 1) else "pieces"
+    if transport is not None and (strategy == "auto" or (transport == "nccl_p2p") != (strategy == "doc_boundary")):
+        raise ValueError("explicit transport must match the selected strategy")
+    if pieces_per_rank is not None and (type(pieces_per_rank) is not int or pieces_per_rank < 1):
+        raise ValueError("pieces_per_rank must be a positive integer")
+    if strategy is None:
+        strategy = "auto" if pieces_per_rank is None else ("baseline" if pieces_per_rank == 1 else "pieces")
+    if strategy not in ("auto", "baseline", "pieces", "doc_boundary"):
+        raise ValueError("expected auto, baseline, pieces or doc_boundary")
+    if strategy == "baseline" and pieces_per_rank not in (None, 1):
+        raise ValueError("baseline requires one rank summary")
+    if strategy == "pieces" and pieces_per_rank == 1:
+        raise ValueError("pieces requires at least two pieces per rank; use baseline for a single rank summary")
     if boundary_split is not None and (strategy != "doc_boundary" or type(boundary_split) is not float or not 0 < boundary_split < 1):
         raise ValueError("boundary_split requires doc_boundary and a float between 0 and 1")
-    if type(pieces_per_rank) is not int or pieces_per_rank < 1:
-        raise ValueError("pieces_per_rank must be a positive integer")
-    if strategy is not None and pieces_per_rank != 1:
-        raise ValueError("explicit piece count conflicts with strategy")
-    if strategy == "auto" and transport is not None:
-        raise ValueError("auto selects its own transport")
     if global_cu_seqlens_cpu.device.type != "cpu" or global_cu_seqlens_cpu.ndim != 1 or global_cu_seqlens_cpu.dtype not in (torch.int32, torch.int64):
         raise ValueError("expected 1D CPU integer document offsets")
     bounds = global_cu_seqlens_cpu.tolist()
@@ -100,12 +121,8 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, engine="frost", transport
         raise ValueError("local token slab exceeds int32 offsets")
     if strategy == "auto":
         strategy = _select_strategy(bounds, size)
-        pieces_per_rank = 2 if strategy == "pieces" else 1
-    if strategy is None:
-        strategy = "pieces" if pieces_per_rank > 1 else "baseline"
-    expected = "nccl_p2p" if strategy == "doc_boundary" else "allgather"
-    if transport is not None and transport != expected:
-        raise ValueError(f"{strategy} requires {expected}")
+        if strategy == "pieces" and pieces_per_rank == 1:
+            strategy = "baseline"
     cu = torch.tensor(layout.offsets, device="cuda", dtype=torch.int32)
     ranks = tuple(dist.get_global_rank(cp_group, i) for i in range(size))
     plan = Plan(layout, cp_group, ranks, cu, strategy)
@@ -116,11 +133,11 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, engine="frost", transport
         # Use the same NCCL submission mode on both ends, including single-neighbor ranks.
         slab = layout.offsets[-1]
         batched = all((b - 1) // slab - a // slab <= 1 for a, b in zip(bounds, bounds[1:]))
-        plan.doc_boundary = BoundaryExchange(plan, cu.device, batched=batched, fraction=boundary_split)
+        plan.doc_boundary = BoundaryExchange(plan, cu.device, batched=batched, fraction=boundary_split, middle_pieces=pieces_per_rank)
     if strategy == "pieces":
         from ._kimi_cp_pieces import PieceExchange
 
-        plan.piece_exchange = PieceExchange(bounds, size, rank, pieces_per_rank, cu.device)
+        plan.piece_exchange = PieceExchange(bounds, size, rank, pieces_per_rank or 2, cu.device)
     plan.offset_tensors = (cu,)
     if plan.doc_boundary is not None:
         plan.offset_tensors += tuple(run.cu for run in plan.doc_boundary.runs)

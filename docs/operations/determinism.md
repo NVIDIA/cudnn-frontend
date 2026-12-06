@@ -1583,3 +1583,11 @@ This does not establish determinism for frontend kernel plans.
 ### Packed distributed KDA on SM100
 
 The explicit [packed KDA context parallelism](/operations/LinearAttention/kda_cp) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/kda_cp.md)) selects its communication strategy from CPU document boundaries during preparation. The four- and eight-rank L0 replay covers BF16 activations, FP32 log gates and beta, K=V=128 and checkpoint interval 16. It compares output and all five gradients byte-for-byte between automatic and explicit selection of the same strategy. Adjacent crossing documents exercise separate and batched P2P with the same KDA calls. An aligned 16-token target also replays alone, reordered and duplicated with different neighbors under all three explicit routes. The separate correctness harness checks against FP64. Changing strategies, the partition or the optional document grouping (`boundary_split`) can change floating-point association. Offline calibration selects explicit options. Pin those options for fixed-layout replay. General batch invariance, cross-device replay and CUDA Graph capture with distributed communication are unverified.
+
+Splitting an interior shard changes the order of FP32 state composition. Fixed-layout
+checks on CP4 and CP8 cover two local pieces, BF16 activations, FP32 gates and beta,
+and cadence 16. Two forwards followed by backwards in reverse order on a second
+CUDA stream reproduced the corresponding output and five gradients byte-for-byte.
+The split and uncut routes were also compared with an independent FP64 recurrence.
+For replay, pin the layout and local piece count. The adaptive count depends on
+head geometry, local length and the available SM count.

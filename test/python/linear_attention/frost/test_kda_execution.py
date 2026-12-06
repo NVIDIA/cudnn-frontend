@@ -105,7 +105,7 @@ def test_grouped_kv_cp_backward_summary():
         expected = (reference, *torch.autograd.grad(reference, inputs, dy))
         slab = slice(64 * rank, 64 * (rank + 1))
         local = [x.detach()[slab] for x in inputs]
-        for options in ({}, {"pieces_per_rank": 2}, {"strategy": "doc_boundary"}):
+        for options in ({"strategy": "baseline"}, {"pieces_per_rank": 2}, {"strategy": "doc_boundary"}):
             plan = prepare_kda_cp(case.cu.cpu(), dist.group.WORLD, **options)
             try:
                 output, saved = kda_cp_forward(*local, plan=plan, checkpoint_every_n_tokens=16)

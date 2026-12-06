@@ -12,7 +12,7 @@ from random import Random
 import torch
 import torch.distributed as dist
 
-from cudnn.linear_attention.kimi_cp import kda_cp_backward, kda_cp_forward, prepare_kda_cp
+from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
 
 CASES = ("five", "long_major8", "equal16", "head32", "mid48", "tail64", "mixed96", "three128", "short256", "short500")
 CONTROL = "single"
@@ -77,7 +77,7 @@ def make_plan(bounds, mode):
         if plan.doc_boundary is not None:
             plan.doc_boundary.batched = False
         return plan
-    options = {"pieces": {"pieces_per_rank": 2}, "boundary": {"strategy": "doc_boundary"}, "auto": {"strategy": "auto"}}[mode]
+    options = {"pieces": {"pieces_per_rank": 2}, "boundary": {"strategy": "doc_boundary", "pieces_per_rank": 1}, "auto": {"strategy": "auto"}}[mode]
     return prepare_kda_cp(torch.tensor(bounds, dtype=torch.int64, device="cpu"), dist.group.WORLD, **options)
 
 
@@ -94,7 +94,10 @@ def tuning_options(bounds, size):
         if runs not in seen:
             seen.add(runs)
             key = "boundary" if fraction is None else f"split{fraction}"
-            options[key] = {"strategy": "doc_boundary", "boundary_split": fraction}
+            options[key] = {"strategy": "doc_boundary", "boundary_split": fraction, "pieces_per_rank": 1}
+    # Only an interior slab with at least two 1K-token pieces can use this recipe.
+    if bounds[-1] // size >= 2048 and any(layout.preceding and layout.following and len(layout.offsets) == 2 for layout in layouts):
+        options["boundary_middle"] = {"strategy": "doc_boundary", "pieces_per_rank": None}
     return options
 
 
@@ -152,6 +155,7 @@ def main():
     p.add_argument("--repeats", type=int, default=3)
     comparison = p.add_mutually_exclusive_group()
     comparison.add_argument("--compare-p2p", action="store_true", help="Compare separate and batched sends and receives with identical automatic routing")
+    comparison.add_argument("--compare-middle", action="store_true", help="Compare head-aware auto and interior splitting with the original CP routes")
     comparison.add_argument("--auto", action="store_true", help="Compare the automatic plan with the fixed two-piece plan")
     comparison.add_argument("--tune", action="store_true", help="Select explicit prepare options on one extra round, then validate against every candidate")
     p.add_argument("--profile", action="store_true")
@@ -163,8 +167,8 @@ def main():
         p.error("launch with four or eight ranks using torchrun")
     if min(a.steps, a.repeats, a.heads, a.tokens) < 1 or a.tokens % size:
         p.error("dimensions and repeat counts must be positive with global tokens divisible by the CP size")
-    if a.tune and a.profile:
-        p.error("--tune requires unprofiled timings")
+    if (a.tune or a.compare_middle) and a.profile:
+        p.error("multi-schedule comparisons require unprofiled timings")
     bounds = offsets(a.case, a.tokens // 4) if a.offsets is None else json.loads(a.offsets.read_text())
     if not isinstance(bounds, list) or len(bounds) < 2 or bounds[0] != 0 or any(type(x) is not int for x in bounds):
         p.error("expected integer offsets starting at zero")
@@ -185,12 +189,38 @@ def benchmark(a, bounds, xs, dy):
     n = a.tokens // size
     baseline = "separate" if a.compare_p2p else "pieces"
     candidate = "auto" if a.auto or a.compare_p2p else "boundary"
-    if a.tune:
-        options = tuning_options(bounds, size)
+    if a.compare_middle or a.tune:
+        slab = bounds[-1] // size
+        spans_middle = any((stop - 1) // slab - start // slab > 1 for start, stop in zip(bounds, bounds[1:]))
+        from cudnn.linear_attention.kimi_cp import _select_strategy
+
+        old_auto_gathers = spans_middle or _select_strategy(bounds, size) == "pieces"
+        options = (
+            {
+                "baseline": {"strategy": "baseline"},
+                "pieces": {"pieces_per_rank": 2},
+                "boundary": {"strategy": "doc_boundary", "pieces_per_rank": 1},
+                "auto": {"pieces_per_rank": 2} if old_auto_gathers else {"strategy": "doc_boundary", "pieces_per_rank": 1},
+                "boundary_middle": {"strategy": "doc_boundary"},
+                "auto_middle": {},
+            }
+            if a.compare_middle
+            else tuning_options(bounds, size)
+        )
         cu = torch.tensor(bounds, dtype=torch.int64, device="cpu")
         plans = {k: prepare_kda_cp(cu, dist.group.WORLD, **opt) for k, opt in options.items()}
     else:
         plans = {mode: make_plan(bounds, mode) for mode in (baseline, candidate)}
+    aliases = {}
+    if a.compare_middle:
+        # Benchmark identical distributed schedules once per layout.
+        seen = {}
+        for name, plan in plans.items():
+            middle = plan.doc_boundary.middle_run(a.heads) if plan.doc_boundary else None
+            local = (plan.strategy, middle.cu.numel() - 1 if middle else 0)
+            keys = [None] * size
+            dist.all_gather_object(keys, local)
+            aliases[name] = seen.setdefault(tuple(keys), name)
     rows = []
     if a.local_control:
         from cudnn.linear_attention import ops
@@ -203,8 +233,10 @@ def benchmark(a, bounds, xs, dy):
             out, _, checkpoints = ops.kimi_delta_attention(*xs, cu, checkpoint_every_n_tokens=16)
             torch.ops.cudnn.kimi_delta_attention_bwd(dy, *xs, cu, 128**-0.5, state_checkpoints=checkpoints, checkpoint_every_n_tokens=16)
 
+    modes = tuple(dict.fromkeys(aliases.values())) if aliases else tuple(plans)
+    if a.local_control:
+        modes = ("local", "boundary")
     for rep in range(a.repeats + int(a.tune)):
-        modes = ("local", "boundary") if a.local_control else tuple(plans)
         for key in reversed(modes) if rep % 2 else modes:
             if a.profile and key != candidate:
                 continue
@@ -249,6 +281,7 @@ def benchmark(a, bounds, xs, dy):
                 dict(
                     mode=key,
                     strategy=plan.strategy,
+                    middle_pieces=(edge.middle_run(a.heads).cu.numel() - 1 if plan.doc_boundary and "middle" in edge.by_role else 0),
                     repeat=rep,
                     ms=times,
                     peak_GiB=torch.cuda.max_memory_allocated() / 2**30,
@@ -263,6 +296,8 @@ def benchmark(a, bounds, xs, dy):
     dist.all_gather_object(records, rows)
     if not rank:
         report = dict(case=a.case, cp_size=size, heads=a.heads, offsets=bounds, ranks=records)
+        if aliases:
+            report["schedules"] = aliases
         if a.tune:
             report["tuning"] = evaluate_routes(records, options)
         a.output.write_text(json.dumps(report) + "\n")
