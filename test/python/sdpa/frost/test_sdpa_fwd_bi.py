@@ -800,7 +800,7 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
 
 
 @pytest.mark.L1
-@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's ascending fixup")
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize("chunks", [32, 33])
 def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
