@@ -826,13 +826,10 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         op = "sdpa_mxfp8_backward" if is_mxfp8_bwd else "sdpa_mxfp8" if is_mxfp8 else "sdpa_fp8_backward" if is_fp8_bwd else "sdpa_fp8"
         return _invalid(f"{op} requires descale_q / descale_k / descale_v")
     kv_dsc_k = kv_dsc_v = None
-    if not _fp8_family and not is_backward and (dsc_k is not None or dsc_v is not None):
-        low_bit_kv = (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
-        if k.get_data_type() not in low_bit_kv or v.get_data_type() not in low_bit_kv:
-            return _invalid("descale_k / descale_v apply to FP8 K / V only")
-        for name, t in (("descale_k", dsc_k), ("descale_v", dsc_v)):
-            if t is not None and not _host_fp32_scalar(t):
-                return _invalid(f"{name} must be a pass-by-value FLOAT (1, 1, 1, 1) scalar")
+    if not _fp8_family and not is_backward:
+        low_bit_reason = validate_low_bit_kv(q, k, v, dsc_k, dsc_v)
+        if low_bit_reason is not None:
+            return _invalid(low_bit_reason)
         kv_dsc_k, kv_dsc_v = dsc_k, dsc_v
     # The MXFP8 backward additionally carries one block-scale tensor per
     # transposed payload and for dO (see the port table in _pygraph.py).
@@ -1235,6 +1232,46 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
 # ---------------------------------------------------------------------------
 # Graph-side runtime helpers shared by SDPA engines
 # ---------------------------------------------------------------------------
+
+
+# Low-bit K/V storage on ``graph.sdpa`` (16-bit MMA; FP8 MMA is ``sdpa_fp8``). The K/V dtype is read from the K / V
+# tensors and a scale's granularity from its shape; there is no mode flag.
+_LOW_BIT_KV = (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
+_HALF = (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+
+
+def validate_low_bit_kv(q, k, v, descale_k, descale_v) -> Optional[str]:
+    """Every graph-contract rule for low-bit K/V on a ``graph.sdpa`` forward; the refusal reason (naming the operand), or None.
+
+    ============================  ==============================  ===========================================
+    K / V dtype (both the same)   ``descale_k`` / ``descale_v``   granularity (from the scale's shape)
+    ============================  ==============================  ===========================================
+    Q's dtype (FP16 / BF16)       must be unset                   --
+    FP8_E4M3 / FP8_E5M2           optional, each independently    per tensor: (1, 1, 1, 1) pass-by-value FLOAT,
+                                  (unset = 1)                     positive and finite at execute
+    ============================  ==============================  ===========================================
+
+    Q and O are FP16 / BF16: the MMA is 16-bit and low-bit K / V are widened exactly into it. A graph whose Q is FP8
+    belongs on ``sdpa_fp8`` (FP8 MMA). Which engines serve a valid graph (head dims, arch, phases) is the engines'
+    capability rows, not this function."""
+    k_dt, v_dt = k.get_data_type(), v.get_data_type()
+    low_bit = k_dt in _LOW_BIT_KV or v_dt in _LOW_BIT_KV
+    if not low_bit:
+        if descale_k is not None or descale_v is not None:
+            return "descale_k / descale_v apply to low-bit (FP8) K / V only"
+        return None
+    if k_dt != v_dt:
+        return f"low-bit K / V dtypes must match; got K {k_dt} and V {v_dt}"
+    if q.get_data_type() not in _HALF:
+        return "low-bit K / V on sdpa need FP16 / BF16 Q (16-bit MMA); an FP8 Q graph is sdpa_fp8"
+    for name, t in (("descale_k", descale_k), ("descale_v", descale_v)):
+        if t is None:
+            continue
+        if not all(int(d) == 1 for d in t.get_dim()):
+            return f"{name}: only per-tensor (1, 1, 1, 1) scales are supported; got dims {tuple(t.get_dim())}"
+        if not _host_fp32_scalar(t):
+            return f"{name} must be a pass-by-value FLOAT (1, 1, 1, 1) scalar"
+    return None
 
 
 def _host_fp32_scalar(t) -> bool:

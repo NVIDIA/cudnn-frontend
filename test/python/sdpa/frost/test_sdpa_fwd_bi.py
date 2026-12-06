@@ -1200,12 +1200,17 @@ def _descale_graph(case):
     """A small dense graph declaring descales in one way the class refuses."""
     d = 128
     kv_io = cudnn.data_type.BFLOAT16 if case == "half_kv" else cudnn.data_type.FP8_E4M3
+    v_io = cudnn.data_type.FP8_E5M2 if case == "kv_dtypes_differ" else kv_io
     g = _graph(torch.bfloat16)
     q = g.tensor(dim=[2, H_Q, 64, d], stride=[64 * H_Q * d, d, H_Q * d, 1], data_type=cudnn.data_type.BFLOAT16)
-    k, v = (g.tensor(dim=[2, H_KV, 64, d], stride=[64 * H_KV * d, d, H_KV * d, 1], data_type=kv_io) for _ in range(2))
+    k, v = (g.tensor(dim=[2, H_KV, 64, d], stride=[64 * H_KV * d, d, H_KV * d, 1], data_type=io) for io in (kv_io, v_io))
     host = dict(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
-    dsc = g.tensor(**({k_: v_ for k_, v_ in host.items() if k_ != "is_pass_by_value"} if case == "device_descale" else host))
-    scale = g.tensor(**host) if case == "runtime_scale" else d**-0.5
+    if case == "device_descale":
+        host.pop("is_pass_by_value")
+    elif case == "token_head_descale":
+        host.update(dim=[2, H_KV, 64, 1], stride=[64 * H_KV, 64, 1, 1], is_pass_by_value=False)
+    dsc = g.tensor(**host)
+    scale = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True) if case == "runtime_scale" else d**-0.5
     o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True, descale_k=dsc)
     o.set_output(True).set_dim([2, H_Q, 64, d]).set_stride([64 * H_Q * d, d, H_Q * d, 1]).set_data_type(cudnn.data_type.BFLOAT16)
     st.set_output(True).set_dim([2, H_Q, 64, 1]).set_stride([64 * H_Q, 64, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
@@ -1215,11 +1220,11 @@ def _descale_graph(case):
 
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
-@pytest.mark.parametrize("case", ["half_kv", "device_descale", "runtime_scale"])
+@pytest.mark.parametrize("case", ["half_kv", "device_descale", "token_head_descale", "runtime_scale", "kv_dtypes_differ"])
 def test_fp8_kv_descales_refused(case):
-    """Descales apply to FP8 K / V only, as pass-by-value FP32 scalars, over a static attn_scale."""
+    """Descales apply to FP8 K / V of one dtype only, as per-tensor pass-by-value FP32 scalars, over a static attn_scale."""
     g = _descale_graph(case)
-    with pytest.raises(Exception, match="descale_k"):
+    with pytest.raises(Exception, match="low-bit K / V dtypes must match" if case == "kv_dtypes_differ" else "descale_k"):
         g.validate()
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
