@@ -79,6 +79,7 @@ def test_kda_retains_history_under_tiny_channel_gates():
 def test_grouped_kv_cp_backward_summary():
     """Exercise the rank summary on one GPU and interior document summaries under four-rank torchrun."""
     import torch.distributed as dist
+    from linear_attention.reference_kda import kda_reference
     from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
     from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
 
@@ -103,11 +104,12 @@ def test_grouped_kv_cp_backward_summary():
         inputs = list(thd_tensors(case))
         for x in inputs:
             dist.broadcast(x, src=0)
-            x.requires_grad_()
-        reference = kimi_delta_attention(*inputs, case.cu, checkpoint_every_n_tokens=16, plan_name="kda_frost")[0]
-        dy = torch.randn_like(reference)
+        leaves = [x.detach().double().requires_grad_() for x in inputs]
+        full, _ = kda_reference(*(x.unsqueeze(0) for x in leaves), cu_seqlens=case.cu)
+        reference = full.squeeze(0)
+        dy = torch.randn(reference.shape, device=device, dtype=inputs[0].dtype)
         dist.broadcast(dy, src=0)
-        expected = (reference, *torch.autograd.grad(reference, inputs, dy))
+        expected = (reference, *torch.autograd.grad(reference, leaves, dy.double()))
         slab = slice(64 * rank, 64 * (rank + 1))
         local = [x.detach()[slab] for x in inputs]
         for options in ({}, {"strategy": "baseline"}, {"pieces_per_rank": 2}, {"strategy": "doc_boundary"}):

@@ -83,18 +83,27 @@ def test_packed_boundary_runs():
 
 @pytest.mark.L0
 @pytest.mark.parametrize(
-    "bounds, expected",
-    [
-        ([0, 4, 8, 12, 16], "doc_boundary"),
-        ([0, 2, 6, 8, 12, 16], "doc_boundary"),
-        ([0, 1, 5, 8, 12, 16], "doc_boundary"),
-        ([0, 3, 9, 16], "pieces"),
-        ([0, 16], "pieces"),
-        ([0, 3, 9, 12, 16], "doc_boundary"),
-    ],
+    "bounds",
+    [[0, 4, 8, 12, 16], [0, 2, 6, 8, 12, 16], [0, 1, 5, 8, 12, 16], [0, 3, 9, 16], [0, 16], [0, 3, 9, 12, 16]],
 )
-def test_auto_strategy(bounds, expected):
-    assert _select_strategy(bounds, 4) == expected
+def test_auto_route_preserves_document_cuts(bounds):
+    from cudnn.linear_attention._kimi_cp_boundary import document_runs
+    from cudnn.linear_attention._kimi_cp_pieces import PieceExchange
+
+    size = 4
+    slab = bounds[-1] // size
+    route = _select_strategy(bounds, size)
+    for rank in range(size):
+        local = Layout.from_bounds(bounds, size, rank)
+        if route == "pieces":
+            cuts = PieceExchange(bounds, size, rank, 2, torch.device("cpu")).cu.tolist()
+        elif route == "doc_boundary":
+            cuts = [0, *(t for _, run in document_runs(local) for t in run[1:])]
+        else:
+            assert route == "baseline"
+            cuts = local.offsets
+        assert cuts[0] == 0 and cuts[-1] == slab and all(a < b for a, b in zip(cuts, cuts[1:]))
+        assert all(t - rank * slab in cuts for t in bounds if rank * slab < t < (rank + 1) * slab)
 
 
 @pytest.mark.L0
@@ -130,20 +139,24 @@ def test_middle_pieces():
                 assert all(a % 16 == 0 and a < b for a, b in zip(offsets, offsets[1:]))
     assert _middle_offsets(65, 4) == [0, 16, 32, 48, 65]
     assert _middle_offsets(17, 8) == [0, 16, 17]
-    assert _select_strategy([0, 48, 144, 192], 3) == "doc_boundary"
-    assert _select_strategy([0, 192], 3) == "pieces"
 
 
-def _check_default_head_dispatch(group, device):
+def _check_default_head_dispatch(group, device, choose):
     import torch.distributed as dist
     from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
     from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
 
     n, size = 2048, dist.get_world_size(group)
     bounds = torch.tensor([0, n * 3 // 4, n * 2 + n // 4, *(r * n for r in range(3, size + 1))])
+    # Exercise two different forward schedules on one plan independently of tuning.
+    counts = {1: 2, 16: 2, 128: 1}
+    choose.setattr("cudnn.linear_attention._kimi_cp_boundary._middle_piece_count", lambda tokens, heads, sms: counts[heads])
+    choose.setattr("cudnn.linear_attention.kimi_cp._select_strategy", lambda *_: "doc_boundary")
     plan = prepare_kda_cp(bounds, group)
     assert plan.strategy == "doc_boundary"
     for offsets, count, route in ((bounds, 4, "doc_boundary"), (torch.tensor([0, n * size]), 1, "baseline"), (torch.tensor([0, n * size]), 4, "pieces")):
+        requested = "doc_boundary" if route == "doc_boundary" else "pieces"
+        choose.setattr("cudnn.linear_attention.kimi_cp._select_strategy", lambda *_: requested)
         pinned = _prepare_kda_cp(offsets, group, strategy="auto", pieces_per_rank=count)
         assert pinned.strategy == route
         if route == "doc_boundary" and dist.get_rank(group) == 1:
@@ -151,7 +164,7 @@ def _check_default_head_dispatch(group, device):
         pinned.close()
     frames = []
     for heads in (16, 128):
-        pieces = 2 if torch.cuda.get_device_properties(device).multi_processor_count >= 2 * heads else 1
+        pieces = counts[heads]
         q, k = (torch.nn.functional.normalize(torch.randn(n, heads, 128, device=device), dim=-1).bfloat16() for _ in range(2))
         v, dy = torch.randn_like(q), torch.randn_like(q)
         g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(n, heads, device=device)
@@ -224,16 +237,19 @@ def test_auto_distributed_replay(monkeypatch):
         v, dy = torch.randn_like(q), torch.randn_like(q)
         g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(64, 2, device=device)
         _require_cp_frost(q, k, v, g, beta)
-        _check_default_head_dispatch(dist.group.WORLD, device)
+        with monkeypatch.context() as choose:
+            _check_default_head_dispatch(dist.group.WORLD, device, choose)
         # The interior ranks send and receive gradients for different documents.
         adjacent = [0, *(t for edge in range(64, 64 * size, 64) for t in (edge - 16, edge + 16)), 64 * size]
         isolated = [0, 48, 80, *range(128, 64 * size + 1, 64)]
+        balanced = [0, *(2048 * i - 1024 for i in range(1, 6 * size)), 12288 * size]
         for bounds, explicit in (
             (isolated, {"strategy": "doc_boundary"}),
             ([0, 16, 72, *range(128, 64 * size + 1, 64)], {"strategy": "doc_boundary"}),
             (adjacent, {"strategy": "doc_boundary"}),
             ([0, *(2048 * i - 128 for i in range(1, 4 * size)), 8192 * size], {"strategy": "doc_boundary", "boundary_split": 0.5}),
-            ([0, *(2048 * i - 1024 for i in range(1, 6 * size)), 12288 * size], {"strategy": "doc_boundary", "boundary_split": 0.25}),
+            (balanced, {"strategy": "doc_boundary", "boundary_split": 0.25}),
+            (balanced, {"strategy": "doc_boundary", "boundary_split": 0.5}),
             ([0, 64 * size], {"pieces_per_rank": 2}),
         ):
             xs = (q, k, v, g, beta, dy)
@@ -274,12 +290,32 @@ def test_auto_distributed_replay(monkeypatch):
             passed = torch.tensor(int(selected and identical and accurate), device=device)
             dist.all_reduce(passed, op=dist.ReduceOp.MIN)
             assert passed.item(), "nonfinite or unequal output on a CP rank"
+        # A halfword-offset beta view and an odd document cut exercise both
+        # the input pointer and the per-fragment dbeta destination.
+        cu = torch.tensor([0, 19, 75, *range(128, 64 * size + 1, 64)])
+        plan = _prepare_kda_cp(cu, dist.group.WORLD, strategy="doc_boundary")
+        for heads in (1, 2):
+            half_beta = q.new_empty(64 * heads + 1)[1:].view(64, heads).copy_(beta[:, :heads])
+            operands = [x[:, :heads] for x in (q, k, v, g)]
+            expected_out, ref = kda_cp_forward(*operands, half_beta.float(), plan=plan)
+            expected = (expected_out, *kda_cp_backward(dy[:, :heads], ref))
+            out, frame = kda_cp_forward(*operands, half_beta, plan=plan)
+            actual = (out, *kda_cp_backward(dy[:, :heads], frame))
+            assert actual[-1].dtype == half_beta.dtype
+            assert frame.inputs[-1].data_ptr() % 4 == 0
+            for x, ref in zip(actual, expected, strict=True):
+                torch.testing.assert_close(x, ref.to(x.dtype), rtol=0.01, atol=1e-5)
+        plan.close()
         # Split only interior ranks. Different forward invocations retain their own
         # piece seeds/checkpoints for reverse-order backward on another stream.
         bounds = torch.tensor([0, 33, 64 * size - 7, 64 * size])
         reference = None
         for count in (1, 2):
             plan = _prepare_kda_cp(bounds, dist.group.WORLD, strategy="doc_boundary", pieces_per_rank=count)
+            isolated_frames = []
+            for values, upstream in ((v, dy), (-v, -dy)):
+                out, saved = kda_cp_forward(q, k, values, g, beta, plan=plan)
+                isolated_frames.extend((out, *kda_cp_backward(upstream, saved)))
             first, saved_first = kda_cp_forward(q, k, v, g, beta, plan=plan)
             second, saved_second = kda_cp_forward(q, k, -v, g, beta, plan=plan)
             consumer = torch.cuda.Stream()
@@ -289,6 +325,10 @@ def test_auto_distributed_replay(monkeypatch):
                 grad_first = kda_cp_backward(dy, saved_first)
             torch.cuda.current_stream().wait_stream(consumer)
             values = (first, *grad_first, second, *grad_second)
+            same = all(torch.equal(x.view(torch.uint8), ref.view(torch.uint8)) for x, ref in zip(values, isolated_frames, strict=True))
+            ok = torch.tensor(int(same), dtype=torch.int32, device=device)
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+            assert ok.item(), "an outstanding frame changed relative to isolated execution"
             if reference is None:
                 reference = values
                 wire = plan.sent_bytes, plan.received_bytes
@@ -496,9 +536,16 @@ def test_cp_exact_impulse_golden(dtype):
                 else:
                     for actual, expected in zip(values, replay, strict=True):
                         ok &= (actual.view(torch.uint8) == expected.view(torch.uint8)).all()
-            with torch.cuda.stream(torch.cuda.Stream(device=device)):
-                # The broadcast dO reads forward's output. Its materialization must follow the producer.
-                grads = kda_cp_backward(out[:, :1].expand_as(out), saved)
+            consumer = torch.cuda.Stream(device=device)
+            upstream = torch.zeros_like(out[:, :1])
+            consumer.wait_stream(torch.cuda.current_stream(device))
+            # Keep the update pending until the consumer queues its broadcast copy.
+            # The fresh forward records its ready event after the producer's write.
+            torch.cuda._sleep(50_000_000)
+            upstream.copy_(out[:, :1])
+            _, saved = kda_cp_forward(q, k, v, g, beta, plan=plan, scale=1.0)
+            with torch.cuda.stream(consumer):
+                grads = kda_cp_backward(upstream.expand_as(out), saved)
                 producer_check = tuple(grad.clone() for grad in grads)
                 finished = torch.cuda.current_stream(device).record_event()
             torch.cuda.current_stream(device).wait_event(finished)
