@@ -5055,15 +5055,55 @@ INVARIANT_SPAN_TOKENS = 8192
 LONG_GATE_MODES = ("l2norm", "safe", "sigmoid_beta", "neg_eigval", "beta_guard")
 
 
-def long_case(variant, seq_lens, *, H=4, HK=None, HV=None, K=128, V=None, cu_dtype=torch.int32, seed=SEED):
+@functools.lru_cache(maxsize=None)
+def frost_forward_decline(variant, total, N, H, HK, HV, K, V, cu_dtype):
+    """Why the public support check declines ``<variant>_frost`` for the bf16 forward of this geometry, or ``None``. The
+    graph is built from tensor descriptors (shapes taken from a one-chunk case of the same heads and dims), so asking
+    allocates nothing at the asked size."""
+    small = make_case(variant, torch.bfloat16, T=CHUNK[variant], H=H, HK=HK, HV=HV, K=K, V=V, cu_dtype=cu_dtype)
+    inputs = {}
+    for name, t in zip(LEAF_NAMES[variant], thd_tensors(small)):
+        inputs[name] = ([total * (small.n if name in EXPANDED_LEAVES else 1), *t.shape[1:]], t.dtype)
+    inputs["cu_seqlens"] = ([N + 1], cu_dtype)
+    attrs = {}
+    if variant in NO_BETA_VARIANTS:
+        inputs.update((name, (list(small.gates[src].shape), small.gates[src].dtype)) for name, src in (("a", "A"), ("dt_bias", "dt_bias")))
+    else:
+        attrs["scale"] = 1.0 / math.sqrt(K)
+    if variant in HOUSEHOLDER_VARIANTS:
+        attrs["num_householder"] = small.n
+    graph = cudnn.pygraph()
+    ports = {name: graph.tensor(shape, data_type=CUDNN_DTYPE[dtype], name=name) for name, (shape, dtype) in inputs.items()}
+    getattr(graph, variant)(**ports, **attrs, name="fwd")[0].set_output(True).set_data_type(CUDNN_DTYPE[torch.bfloat16])
+    plan = f"{variant}_frost"
+    try:
+        graph.validate()
+        graph.build_operation_graph()
+        graph.create_execution_plans([cudnn.heur_mode.A])
+        names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
+        if plan not in names:
+            return f"no {plan} plan for this graph (offered: {names})"
+        graph.select_plan(names.index(plan))
+        graph.check_support()
+    except cudnn.cudnnGraphNotSupportedError as exc:
+        return str(exc)
+    return None
+
+
+def long_case(variant, seq_lens, *, H=4, HK=None, HV=None, K=128, V=None, cu_dtype=torch.int32, seed=SEED, check_frost=True):
     """A bf16 case with alpha in (0.99, 1), so long spans keep a live state; a sub-token family takes ``H // n``
     heads (at least 2) so its fp64 reference over the expanded rows stays within memory; ``V`` defaults to the
-    family's head dim (64 for Mamba-2)."""
+    family's head dim (64 for Mamba-2). Every caller but the reference-only one (``check_frost=False``) pins the FROST
+    plan, so a geometry its forward declines skips here, before the inputs (tens of GiB at the over-SM sizes) exist."""
     n = HOUSEHOLDER if variant in HOUSEHOLDER_VARIANTS else 1
     if V is None:
         V = DEFAULT_V.get(variant, 128)
     if n > 1 and HK is None and HV is None:
         H = max(2, H // n)
+    if check_frost:
+        reason = frost_forward_decline(variant, sum(seq_lens), len(seq_lens), H, HK or H, HV or H, K, V, cu_dtype)
+        if reason is not None:
+            pytest.skip(f"frost {variant} declined: {reason}")
     return make_case(variant, torch.bfloat16, seq_lens=seq_lens, H=H, HK=HK, HV=HV, K=K, V=V, lo=0.99, cu_dtype=cu_dtype, seed=seed)
 
 
@@ -5140,7 +5180,7 @@ def test_long_reference_head_chunks_match_whole(variant, grouped):
     """Preserve every fp64 gradient, including empty sequences and a partial head chunk."""
     n = HOUSEHOLDER if variant in HOUSEHOLDER_VARIANTS else 1
     heads = dict(H=10, HK=2, HV=2) if grouped else dict(H=10 * n)
-    case = long_case(variant, [17, 0, 23], K=8, V=16, **heads)
+    case = long_case(variant, [17, 0, 23], K=8, V=16, check_frost=False, **heads)
     state0, d_final = random_state(case), random_state(case, scale=0.1, seed=SEED + 3)
     dO = torch.randn(case.B * case.T, case.HO, case.V, device="cuda", dtype=case.dtype)
     whole = long_reference_grads(case, state0, dO, d_final, head_chunk_size=case.HO)
