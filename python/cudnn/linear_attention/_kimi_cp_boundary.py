@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
+from .kimi_cp import _local_batches
+
 
 def document_runs(layout, fraction=None):
     """Return token-ordered runs, optionally packing whole documents with crossing ends."""
@@ -36,6 +38,7 @@ class Run:
     role: str
     tokens: slice
     cu: torch.Tensor
+    single_chunk: bool = False
 
 
 def _pad_state(state, run, *, last=False):
@@ -65,9 +68,17 @@ class BoundaryExchange:
         self.batched = batched
         self.runs = []
         self.by_role = {}
+        self.local_runs = []
         self.middle_runs = {}
         self.middle_sms = None
         for role, bounds in document_runs(plan.layout, fraction):
+            if role == "local":
+                for batch, short in _local_batches(bounds):
+                    offsets = [x - batch[0] for x in batch]
+                    run = Run(role, slice(batch[0], batch[-1]), torch.tensor(offsets, device=device, dtype=torch.int32), short)
+                    self.local_runs.append(run)
+                    self.runs.append(run)
+                continue
             tokens = slice(bounds[0], bounds[-1])
             offsets = [x - bounds[0] for x in bounds]
             counts = (1,)
@@ -101,6 +112,17 @@ class BoundaryExchange:
         if run is None or self.middle_sms is None:
             return run
         return self.middle_runs[_middle_piece_count(run.tokens.stop - run.tokens.start, heads, self.middle_sms)]
+
+    def execution_runs(self, heads, *, reverse=False):
+        first, last = ("end", "start") if reverse else ("start", "end")
+        if first in self.by_role:
+            yield self.by_role[first]
+        yield from self.local_runs
+        middle = self.middle_run(heads)
+        if middle is not None:
+            yield middle
+        if last in self.by_role:
+            yield self.by_role[last]
 
     def exchange(self, direction, incoming, outgoing, plan):
         """Post ready messages together on a stream ordered after the producer."""
@@ -169,10 +191,9 @@ class BoundaryExchange:
         frames = {}
         m = None
         send = ()
-        for role in ("start", "local", "middle", "end"):
-            run = self.middle_run(g.shape[1]) if role == "middle" else self.by_role.get(role)
-            if run is None:
-                continue
+        for run in self.execution_runs(g.shape[1]):
+            role = run.role
+            interval = 0 if run.single_chunk else cadence
             q, k, v, g, beta = (x[run.tokens] for x in inputs)
             if role == "middle":
                 h, m = ops.kimi_delta_attention_summary(k, v, g, beta, run.cu, plan_name="kda_summary_frost")
@@ -196,7 +217,7 @@ class BoundaryExchange:
                 plan_name="kda_frost",
                 initial_state=incoming if role == "middle" else _pad_state(incoming, run),
                 output_final_state=role == "start",
-                checkpoint_every_n_tokens=cadence,
+                checkpoint_every_n_tokens=interval,
                 output_buffer=output[run.tokens],
             )
             if role == "start":
@@ -204,7 +225,7 @@ class BoundaryExchange:
                     recv = self.exchange(1, seed, result[1][-1:], plan)
                 else:
                     send = self.exchange(1, None, result[1][-1:], plan)
-            frames[role] = (incoming, result[2] if cadence else None)
+            frames[run.tokens.start] = (incoming, result[2] if interval else None)
         for work in send:
             work.wait()
         return output, Saved(inputs, plan, None, None, scale, cadence, torch.cuda.current_stream(self.device), piece_transitions=m, frames=frames)
@@ -217,13 +238,12 @@ class BoundaryExchange:
         end, recv = self.receive(1, saved.inputs, plan)
         grads = tuple(x.new_empty(x.shape) for x in saved.inputs)
         send = ()
-        for role in ("end", "local", "middle", "start"):
-            run = self.middle_run(saved.inputs[3].shape[1]) if role == "middle" else self.by_role.get(role)
-            if run is None:
-                continue
+        for run in self.execution_runs(saved.inputs[3].shape[1], reverse=True):
+            role = run.role
+            interval = 0 if run.single_chunk else saved.cadence
             q, k, v, g, beta = (x[run.tokens] for x in saved.inputs)
             dy = dout[run.tokens]
-            seed, checkpoints = saved.frames[role]
+            seed, checkpoints = saved.frames[run.tokens.start]
             if role == "middle":
                 grad = ops.kimi_delta_attention_summary_bwd(
                     q, k, g, beta, dy, run.cu, scale=saved.scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=saved.cadence
@@ -251,7 +271,7 @@ class BoundaryExchange:
                 plan_name="kda_frost",
                 d_final_state=terminal if role == "middle" else _pad_state(terminal, run, last=True),
                 state_checkpoints=checkpoints,
-                checkpoint_every_n_tokens=saved.cadence,
+                checkpoint_every_n_tokens=interval,
             )
             if role == "end":
                 if self.batched and end is not None:

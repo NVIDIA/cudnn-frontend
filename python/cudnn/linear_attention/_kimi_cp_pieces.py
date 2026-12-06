@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
+from .kimi_cp import _local_batches
+
 
 class PieceScan:
     def __init__(self, counts, spans, device):
@@ -144,6 +146,7 @@ class PieceBlock:
     tokens: slice
     cu: torch.Tensor | None
     scan: PieceScan | None
+    single_chunk: bool = False
 
 
 class CompactPieces:
@@ -156,13 +159,13 @@ class CompactPieces:
         origin = cuts[start]
         ordinary = []
 
-        def append(local, scan):
+        def append(local, scan, single_chunk=False):
             if local:
                 cu = torch.tensor([x - local[0] for x in local], dtype=torch.int32, device=device)
                 tokens = slice(local[0] - origin, local[-1] - origin)
             else:
                 cu, tokens = None, slice(0, 0)
-            self.blocks.append(PieceBlock(tokens, cu, scan))
+            self.blocks.append(PieceBlock(tokens, cu, scan, single_chunk))
 
         for a, b in zip(bounds, bounds[1:]):
             lo, hi = bisect_left(cuts, a), bisect_left(cuts, b)
@@ -177,13 +180,15 @@ class CompactPieces:
             if not crossed and left >= right:
                 continue
             if ordinary:
-                append(ordinary, None)
+                for batch, short in _local_batches(ordinary):
+                    append(batch, None, short)
                 ordinary = []
             counts = [max(0, min(y, hi) - max(x, lo)) for x, y in zip(bases, bases[1:])] if crossed else [hi - lo]
             spans = [(0, hi - lo, left - lo, right - lo)] if left < right else []
             append(cuts[left : right + 1] if spans else [], PieceScan(counts, spans, device))
         if ordinary:
-            append(ordinary, None)
+            for batch, short in _local_batches(ordinary):
+                append(batch, None, short)
 
     def apply(self, inputs, plan, scale, cadence, dout=None, saved=None):
         from . import ops
@@ -197,6 +202,7 @@ class CompactPieces:
         empty = g.new_empty((0, g.shape[1], v.shape[2], k.shape[2]), dtype=torch.float32)
         frames = {}
         for i, block in enumerate(self.blocks):
+            interval = 0 if block.single_chunk else cadence
             q, k, v, g, beta = (x[block.tokens] for x in inputs)
             seed, checkpoints, m = saved.frames.get(i, (None, None, None)) if reverse else (None, None, None)
             boundary = None
@@ -206,7 +212,7 @@ class CompactPieces:
                     m = empty
                 elif reverse:
                     update = ops.kimi_delta_attention_summary_bwd(
-                        q, k, g, beta, dout[block.tokens], block.cu, scale=scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=cadence
+                        q, k, g, beta, dout[block.tokens], block.cu, scale=scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=interval
                     )
                     self.backward_summary_tokens += len(q)
                 else:
@@ -230,7 +236,7 @@ class CompactPieces:
                     initial_state=seed,
                     d_final_state=boundary,
                     state_checkpoints=checkpoints,
-                    checkpoint_every_n_tokens=cadence,
+                    checkpoint_every_n_tokens=interval,
                     plan_name="kda_frost",
                 )
             else:
@@ -245,11 +251,11 @@ class CompactPieces:
                     block.cu,
                     scale,
                     initial_state=boundary,
-                    checkpoint_every_n_tokens=cadence,
+                    checkpoint_every_n_tokens=interval,
                     plan_name="kda_frost",
                     output_buffer=outputs[0][block.tokens],
                 )
-                frames[i] = (boundary, out[2] if cadence else None, m)
+                frames[i] = (boundary, out[2] if interval else None, m)
         if reverse:
             return outputs
         return outputs[0], Saved(inputs, plan, None, None, scale, cadence, torch.cuda.current_stream(plan.cu.device), frames=frames)

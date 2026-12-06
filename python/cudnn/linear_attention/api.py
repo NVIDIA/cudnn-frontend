@@ -26,7 +26,9 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     in matching order. Keep inputs unmodified until this forward's explicit
     backward finishes. Each call owns its saved state.
     """
-    with device_context(plan.cu.device):
+    from .ops.kda import _use_cp_graphs
+
+    with device_context(plan.cu.device), _use_cp_graphs(plan.graphs):
         output, saved = kimi_cp.kda_cp_forward(q, k, v, g, beta, plan=plan, scale=scale, checkpoint_every_n_tokens=checkpoint_every_n_tokens)
     return TupleDict(output=output, saved=saved)
 
@@ -40,6 +42,8 @@ def kda_cp_backward(dO, saved):
     shape, device and dtype. Group members call in matching order. A different
     CUDA stream may consume the saved state while the plan remains open.
     """
-    with device_context(saved.plan.cu.device):
+    from .ops.kda import _use_cp_graphs
+
+    with device_context(saved.plan.cu.device), _use_cp_graphs(saved.plan.graphs):
         dq, dk, dv, dg, dbeta = kimi_cp.kda_cp_backward(dO, saved)
     return TupleDict(dq=dq, dk=dk, dv=dv, dg=dg, dbeta=dbeta)

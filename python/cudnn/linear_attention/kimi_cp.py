@@ -4,7 +4,7 @@
 """Experimental explicit distributed KDA. Ranks call forward/backward in matching order."""
 
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.distributed as dist
@@ -43,6 +43,21 @@ def _select_strategy(bounds, size):
     return "doc_boundary"
 
 
+def _local_batches(bounds):
+    """Batch fragmented local documents, omitting periodic state for single-chunk documents."""
+    if len(bounds) - 1 <= max(16, (bounds[-1] - bounds[0]) // 16):
+        yield bounds, False
+        return
+    start = 0
+    short = bounds[1] - bounds[0] <= 16
+    for i in range(1, len(bounds) - 1):
+        next_short = bounds[i + 1] - bounds[i] <= 16
+        if next_short != short or i - start == 256:
+            yield bounds[start : i + 1], short
+            start, short = i, next_short
+    yield bounds[start:], short
+
+
 @dataclass
 class Plan:
     layout: Layout
@@ -58,11 +73,13 @@ class Plan:
     sent_bytes: int = 0
     received_bytes: int = 0
     closed: bool = False
+    graphs: dict = field(default_factory=dict, repr=False)
 
     def close(self):
         """Drop private communication streams after the last backward."""
         if self.doc_boundary is not None:
             self.doc_boundary.links.clear()
+        self.graphs.clear()
         self.closed = True
 
 
@@ -114,21 +131,12 @@ def prepare_kda_cp(
         raise ValueError("boundary_split requires doc_boundary and a float between 0 and 1")
     if global_cu_seqlens_cpu.device.type != "cpu" or global_cu_seqlens_cpu.ndim != 1 or global_cu_seqlens_cpu.dtype not in (torch.int32, torch.int64):
         raise ValueError("expected 1D CPU integer document offsets")
-    bounds = global_cu_seqlens_cpu.tolist()
-    size, rank = dist.get_world_size(cp_group), dist.get_rank(cp_group)
-    layout = Layout.from_bounds(bounds, size, rank)
-    if layout.offsets[-1] > torch.iinfo(torch.int32).max:
-        raise ValueError("local token slab exceeds int32 offsets")
-    if strategy == "auto":
-        strategy = _select_strategy(bounds, size)
-        if strategy == "pieces" and pieces_per_rank == 1:
-            strategy = "baseline"
     # Reuse the setup collective to agree on readiness before any rank can enter
     # forward. A recoverable local allocation/build error propagates after the
     # vote, preserving its original traceback on the failing rank.
     ready = torch.zeros((), dtype=torch.int32, device="cuda")
     try:
-        plan = _prepare_local(bounds, layout, cp_group, size, rank, strategy, pieces_per_rank, boundary_split)
+        plan = _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, boundary_split)
         ready.fill_(1)
     finally:
         dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=cp_group)
@@ -138,7 +146,16 @@ def prepare_kda_cp(
     return plan
 
 
-def _prepare_local(bounds, layout, cp_group, size, rank, strategy, pieces_per_rank, boundary_split):
+def _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, boundary_split):
+    size, rank = dist.get_world_size(cp_group), dist.get_rank(cp_group)
+    bounds = global_cu_seqlens_cpu.tolist()
+    layout = Layout.from_bounds(bounds, size, rank)
+    if layout.offsets[-1] > torch.iinfo(torch.int32).max:
+        raise ValueError("local token slab exceeds int32 offsets")
+    if strategy == "auto":
+        strategy = _select_strategy(bounds, size)
+        if strategy == "pieces" and pieces_per_rank == 1:
+            strategy = "baseline"
     cu = torch.tensor(layout.offsets, device="cuda", dtype=torch.int32)
     ranks = tuple(dist.get_global_rank(cp_group, i) for i in range(size))
     plan = Plan(layout, cp_group, ranks, cu, strategy)
@@ -281,10 +298,10 @@ def kda_cp_backward(dO, saved):
         or dO.shape != (saved.inputs[0].shape[0], saved.inputs[3].shape[1], saved.inputs[2].shape[-1])
     ):
         raise ValueError("dO must match the local KDA output")
-    dO = _aligned_upstream(dO)
     current = torch.cuda.current_stream(plan.cu.device)
     if current != saved.stream:
         current.wait_stream(saved.stream)
+        dO.record_stream(current)
         for tensor in (*plan.offset_tensors, *saved.inputs, saved.seed, saved.checkpoints, saved.piece_transitions):
             if tensor is not None:
                 tensor.record_stream(current)
@@ -292,6 +309,7 @@ def kda_cp_backward(dO, saved):
             for tensor in frame:
                 if tensor is not None:
                     tensor.record_stream(current)
+    dO = _aligned_upstream(dO)
     if plan.compact_pieces is not None:
         return plan.compact_pieces.apply(saved.inputs, plan, saved.scale, saved.cadence, dO, saved)
     if plan.doc_boundary is not None:

@@ -32,6 +32,8 @@ Graph caching ensures cuDNN graphs are built once per unique configuration
 and reused across calls.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 from typing import Dict, Optional, Tuple
 
@@ -65,6 +67,24 @@ CHECKPOINT_CHUNK = 16
 fprop_cache: Dict[tuple, tuple] = {}
 bprop_cache: Dict[tuple, tuple] = {}
 summary_cache: Dict[tuple, tuple] = {}
+_cp_graphs = ContextVar("kda_cp_graphs", default=None)
+
+
+@contextmanager
+def _use_cp_graphs(graphs):
+    """Keep fragment graph specializations with the owning distributed plan."""
+    token = _cp_graphs.set(graphs)
+    try:
+        yield
+    finally:
+        _cp_graphs.reset(token)
+
+
+def _graph_cache(name, default):
+    graphs = _cp_graphs.get()
+    if graphs is None:
+        return default
+    return graphs.setdefault(name, {})
 
 
 # ---------------------------------------------------------------------------
@@ -544,8 +564,9 @@ def run_kda_fwd(
         checkpoint_after_block=bool(checkpoint_after_block),
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
     ) + (bool(output_context),)
-    if cache_key not in fprop_cache:
-        fprop_cache[cache_key] = build_fprop_graph(
+    cache = _graph_cache("fprop", fprop_cache)
+    if cache_key not in cache:
+        entry = build_fprop_graph(
             total,
             N,
             H,
@@ -578,9 +599,10 @@ def run_kda_fwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             output_context=bool(output_context),
         )
-        select_plan(fprop_cache[cache_key][0], plan_name)
+        select_plan(entry[0], plan_name)
+        cache[cache_key] = entry
 
-    graph, t = fprop_cache[cache_key]
+    graph, t = cache[cache_key]
 
     o = _output_or_empty(output_buffer, (total, HO, V), q)
     variant_pack = {
@@ -1182,8 +1204,9 @@ def _run_kda_bwd_into(
         composed_state=composed_state is not None,
         checkpoint_after_block=bool(checkpoint_after_block),
     ) + (has_context, has_context and bool(context_from_forward))
-    if cache_key not in bprop_cache:
-        bprop_cache[cache_key] = build_bprop_graph(
+    cache = _graph_cache("bprop", bprop_cache)
+    if cache_key not in cache:
+        entry = build_bprop_graph(
             total,
             N,
             H,
@@ -1216,9 +1239,10 @@ def _run_kda_bwd_into(
             checkpoint_after_block=bool(checkpoint_after_block),
             context_from_forward=has_context and bool(context_from_forward),
         )
-        select_plan(bprop_cache[cache_key][0], plan_name)
+        select_plan(entry[0], plan_name)
+        cache[cache_key] = entry
 
-    graph, t = bprop_cache[cache_key]
+    graph, t = cache[cache_key]
 
     buffers = (None,) * 5 if destinations is None else destinations
     dq, dk, dv, dg, dbeta = (
@@ -1969,8 +1993,9 @@ def run_kda_summary(
         gate_lower_bound=gate_lower_bound,
         gate_domain=gate_domain,
     )
-    if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_kda_summary_graph(
+    cache = _graph_cache("summary", summary_cache)
+    if cache_key not in cache:
+        entry = build_kda_summary_graph(
             total,
             N,
             HK,
@@ -1994,9 +2019,10 @@ def run_kda_summary(
             a_log_dtype=torch_dtype_to_cudnn(a_log.dtype) if a_log is not None else None,
             dt_bias_dtype=torch_dtype_to_cudnn(dt_bias.dtype) if dt_bias is not None else None,
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(entry[0], plan_name)
+        cache[cache_key] = entry
 
-    graph, t = summary_cache[cache_key]
+    graph, t = cache[cache_key]
 
     final_state = torch.empty(N, HO, V, K, dtype=torch.float32, device=device)
     variant_pack = {
@@ -2273,8 +2299,9 @@ def run_kda_summary_bwd(
         do_shape=tuple(dO.shape),
         q_shape=tuple(q.shape),
     ) + (bool(output_context), int(checkpoint_every_n_tokens))
-    if cache_key not in summary_cache:
-        summary_cache[cache_key] = build_kda_summary_bwd_graph(
+    cache = _graph_cache("summary", summary_cache)
+    if cache_key not in cache:
+        entry = build_kda_summary_bwd_graph(
             total,
             N,
             HQ,
@@ -2302,9 +2329,10 @@ def run_kda_summary_bwd(
             output_context=bool(output_context),
             checkpoint_every_n_tokens=int(checkpoint_every_n_tokens),
         )
-        select_plan(summary_cache[cache_key][0], plan_name)
+        select_plan(entry[0], plan_name)
+        cache[cache_key] = entry
 
-    graph, t = summary_cache[cache_key]
+    graph, t = cache[cache_key]
 
     d_initial_state = torch.empty(N, HO, V, K, dtype=torch.float32, device=device)
     variant_pack = {

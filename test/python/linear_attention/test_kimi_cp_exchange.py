@@ -123,12 +123,15 @@ def test_invalid_prepare_options(options, error):
 def test_middle_pieces():
     from cudnn.linear_attention._kimi_cp_boundary import _middle_offsets, _middle_piece_count
 
-    assert _middle_piece_count(131072, 64, 148) == 2
-    assert _middle_piece_count(131072, 16, 148) == 8
-    assert _middle_piece_count(2047, 16, 148) == 1
-    assert _middle_piece_count(4096, 16, 148) == 4
-    assert _middle_piece_count(8192, 16, 148) == 8
-    assert _middle_piece_count(131072, 256, 148) == 1
+    for tokens in (17, 1024, 2047, 4096, 8192, 131072):
+        for heads in (1, 16, 64, 128, 256):
+            for sms in (16, 64, 148):
+                count = _middle_piece_count(tokens, heads, sms)
+                assert count in (1, 2, 4, 8)
+                assert count <= max(1, min(tokens // 1024, sms // heads))
+                offsets = _middle_offsets(tokens, count)
+                assert len(offsets) == count + 1 and offsets[0] == 0 and offsets[-1] == tokens
+                assert all(a % 16 == 0 and a < b for a, b in zip(offsets, offsets[1:]))
     assert _middle_offsets(65, 4) == [0, 16, 32, 48, 65]
     assert _middle_offsets(17, 8) == [0, 16, 17]
     assert _select_strategy([0, 48, 144, 192], 3) == "doc_boundary"
@@ -188,20 +191,15 @@ def _check_default_head_dispatch(group, device):
 
 def _require_cp_frost(q, k, v, g, beta):
     import torch.distributed as dist
-    import cudnn
     from cudnn.linear_attention.ops import kimi_delta_attention
+    from linear_attention.test_la import frost_la_unavailable
 
     device = q.device
-    # Exercise the ordinary pinned KDA on each local shard before posting P2P.
-    # A mixed group collectively skips if any process has no compatible plan.
-    supported = torch.ones((), dtype=torch.int32, device=device)
-    try:
-        kimi_delta_attention(q, k, v, g, beta, torch.tensor([0, 64], device=device, dtype=torch.int32), plan_name="kda_frost")
-    except cudnn.cudnnGraphNotSupportedError:
-        supported.zero_()
-    dist.all_reduce(supported, op=dist.ReduceOp.MIN)
-    if not supported.item():
-        pytest.skip("a participating rank has no compatible FROST KDA plan")
+    available = torch.tensor(int(frost_la_unavailable() is None), device=device)
+    dist.all_reduce(available, op=dist.ReduceOp.MIN)
+    if not available.item():
+        pytest.skip("a participating rank has no compatible FROST environment")
+    kimi_delta_attention(q, k, v, g, beta, torch.tensor([0, len(q)], device=device, dtype=torch.int32), plan_name="kda_frost")
 
 
 @pytest.mark.L0
@@ -389,7 +387,8 @@ def test_kda_upstream_alignment():
 
 
 @pytest.mark.L0
-def test_cp_exact_impulse_golden():
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_cp_exact_impulse_golden(dtype):
     """Carry an exactly representable scalar state between two active tokens on different ranks."""
     import os
     from contextlib import nullcontext
@@ -409,16 +408,19 @@ def test_cp_exact_impulse_golden():
     try:
         n, rank = 64, dist.get_rank()
         full, pair = [0, n * size], [0, n - 16, n + 16, *range(2 * n, size * n + 1, n)]
+        fragmented = [*range(n), *range(n + 1, size * n + 1)]
         for bounds, doc, options in (
             (full, 0, {"strategy": "baseline"}),
             (full, 0, {"pieces_per_rank": 2}),
             (pair, 1, {"pieces_per_rank": 2}),
             (pair, 1, {"strategy": "doc_boundary"}),
+            (fragmented, n - 1, {"strategy": "doc_boundary"}),
+            (fragmented, n - 1, {"pieces_per_rank": 2}),
             (full, 0, {"strategy": "doc_boundary", "pieces_per_rank": 2}),
         ):
             pos = torch.arange(rank * n, (rank + 1) * n, device=device)
             first, last = bounds[doc], bounds[doc + 1] - 1
-            q, k, v = (torch.zeros((n, 2, 128), device=device, dtype=torch.bfloat16) for _ in range(3))
+            q, k, v = (torch.zeros((n, 2, 128), device=device, dtype=dtype) for _ in range(3))
             g, beta = torch.zeros_like(q, dtype=torch.float32), torch.full((n, 2), 0.5, device=device)
             q[pos == last, :, 0] = 1
             k[pos == first, :, 0] = v[pos == first, :, 0] = 1
@@ -432,6 +434,10 @@ def test_cp_exact_impulse_golden():
             if options.get("strategy") == "baseline":
                 _require_cp_frost(q, k, v, g, beta)
             plan = prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options)
+            from cudnn.linear_attention.ops import kda
+
+            caches = (kda.fprop_cache, kda.bprop_cache, kda.summary_cache)
+            previous_keys = tuple(set(cache) for cache in caches)
             replay = None
             ok = torch.ones((), device=device, dtype=torch.int32)
             for repeat in range(2):
@@ -444,6 +450,14 @@ def test_cp_exact_impulse_golden():
                 with torch.cuda.device(alternate) if rank == 0 else nullcontext():
                     out, saved = kda_cp_forward(q, k, v, g, beta, plan=plan, scale=1.0)
                     values = (out, *kda_cp_backward(upstream, saved))
+                    if bounds is fragmented:
+                        if plan.doc_boundary is not None:
+                            for run in plan.doc_boundary.local_runs:
+                                assert run.single_chunk and saved.frames[run.tokens.start][1] is None
+                        else:
+                            for i, block in enumerate(plan.compact_pieces.blocks):
+                                if block.single_chunk:
+                                    assert saved.frames[i][1] is None
                     if rank == 0:
                         assert torch.cuda.current_device() == alternate
                 for actual, expected in zip(values, golden, strict=True):
@@ -453,7 +467,18 @@ def test_cp_exact_impulse_golden():
                 else:
                     for actual, expected in zip(values, replay, strict=True):
                         ok &= (actual.view(torch.uint8) == expected.view(torch.uint8)).all()
+            with torch.cuda.stream(torch.cuda.Stream(device=device)):
+                # The broadcast dO reads forward's output. Its materialization must follow the producer.
+                grads = kda_cp_backward(out[:, :1].expand_as(out), saved)
+                producer_check = tuple(grad.clone() for grad in grads)
+                finished = torch.cuda.current_stream(device).record_event()
+            torch.cuda.current_stream(device).wait_event(finished)
+            for grad, expected in zip(producer_check, golden[1:], strict=True):
+                grad.record_stream(torch.cuda.current_stream(device))
+                ok &= (grad == expected * 0.5).all()
+            assert plan.graphs, "CP execution must use plan-owned graph specializations"
             plan.close()
+            assert not plan.graphs and all(set(cache) == keys for cache, keys in zip(caches, previous_keys, strict=True))
             dist.all_reduce(ok, op=dist.ReduceOp.MIN)
             assert ok.item(), (bounds, options)
     finally:
@@ -481,10 +506,25 @@ def test_collective_prepare_failure():
         dist.init_process_group("nccl", store=dist.PrefixStore("test_collective_prepare_failure", store), rank=rank, world_size=size, device_id=device)
     try:
         failing = dist.get_rank() == 1
-        inject = patch("cudnn.linear_attention._kimi_cp_boundary.BoundaryExchange", side_effect=torch.OutOfMemoryError("injected setup failure"))
-        with inject if failing else nullcontext():
-            with pytest.raises(torch.OutOfMemoryError if failing else RuntimeError, match="injected setup failure" if failing else "another rank"):
-                prepare_kda_cp(torch.tensor([0, 64 * size]), dist.group.WORLD, strategy="doc_boundary")
+        for target in ("kimi_cp.Layout.from_bounds", "_kimi_cp_boundary.BoundaryExchange"):
+            inject = patch("cudnn.linear_attention." + target, side_effect=torch.OutOfMemoryError("injected setup failure"))
+            with inject if failing else nullcontext():
+                with pytest.raises(torch.OutOfMemoryError if failing else RuntimeError, match="injected setup failure" if failing else "another rank"):
+                    prepare_kda_cp(torch.tensor([0, 64 * size]), dist.group.WORLD, strategy="doc_boundary")
     finally:
         if own_group:
             dist.destroy_process_group()
+
+
+@pytest.mark.L0
+def test_fragmented_checkpoint_batches():
+    from cudnn.linear_attention.kimi_cp import _local_batches
+
+    bounds = [*range(131073), 139264]
+    batches = list(_local_batches(bounds))
+    rebuilt = [start for local, _ in batches for start in local[:-1]] + [batches[-1][0][-1]]
+    assert rebuilt == bounds
+    assert all(len(local) <= 257 for local, _ in batches)
+    assert all(short == (max(b - a for a, b in zip(local, local[1:])) <= 16) for local, short in batches)
+    checkpoint_rows = sum((local[-1] - local[0]) // 16 + len(local) - 1 for local, short in batches if not short)
+    assert checkpoint_rows == 513
