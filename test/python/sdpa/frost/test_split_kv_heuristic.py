@@ -324,6 +324,27 @@ def _bi_plans(**kw):
     return [(names[p.engine_id], p.knobs) for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)]
 
 
+@pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3)])
+@pytest.mark.parametrize("thd", [False, True])
+def test_bi_causal_prefill_leads_plain_lpt_while_kv_fits_l2(device_cc, thd):
+    """A causal SM100 / SM103 BI prefill whose whole K/V fits the device L2 leads plain LPT; one byte less of L2 and it
+    leads the per-head L2 choice again. SM90 keeps the per-head choice whatever the L2."""
+    from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_LPT_L2
+
+    b, h_kv, s, d = 4, 8, 2048, 128
+    kv_bytes = b * h_kv * s * 2 * d * 2
+    shape = dict(device_cc=device_cc, b=b, h_q=32, h_kv=h_kv, d_qk=d, d_v=d, page_size=64, s_q=s, s_kv=s, thd=thd)
+    fits = _bi_plans(**shape, device_l2_bytes=kv_bytes)
+    spills = _bi_plans(**shape, device_l2_bytes=kv_bytes - 1)
+    unknown = _bi_plans(**shape)
+    assert fits and spills and unknown
+    lead = [p[0][1].sched_policy for p in (fits, spills, unknown)]
+    if device_cc == (9, 0):
+        assert len(set(lead)) == 1, lead
+    else:
+        assert lead == [SCHED_LPT, SCHED_LPT_L2, SCHED_LPT_L2], lead
+
+
 @pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3), (10, 7)])
 @pytest.mark.parametrize("d", [64, 128])
 def test_bi_causal_thd_prefill_leads_the_dense_scheduler_order(device_cc, d):

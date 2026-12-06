@@ -109,6 +109,11 @@ def _device_sm_count() -> Optional[int]:
     return _device_fact("sm_count")
 
 
+def _device_l2_bytes() -> Optional[int]:
+    """L2 size in bytes of the device the facts describe, or None without CUDA."""
+    return _device_fact("l2_cache_bytes")
+
+
 def _stride_order(dim: tuple, stride: tuple) -> tuple:
     return tuple(i for i, _ in sorted(enumerate(stride), key=lambda x: (x[1], dim[x[0]])))
 
@@ -310,6 +315,7 @@ class SdpaGraphFacts:
     scale: Optional[float] = None
     device_cc: Optional[tuple] = None  # current CUDA device capability
     device_sm_count: Optional[int] = None  # current CUDA device SM count
+    device_l2_bytes: Optional[int] = None  # current CUDA device L2 size
 
     # IR tensor refs for binding
     q_t: Any = None
@@ -1034,6 +1040,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         scale=scale,
         device_cc=_device_cc(),
         device_sm_count=_device_sm_count(),
+        device_l2_bytes=_device_l2_bytes(),
         q_t=q,
         k_t=k,
         v_t=v,
