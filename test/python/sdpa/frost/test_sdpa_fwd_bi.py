@@ -491,9 +491,9 @@ def test_decode_head_dims_every_plan(d):
 @pytest.mark.parametrize("d", [64, 128, 256])
 @pytest.mark.skipif(_SM not in (90, 100, 103), reason="small pages are served on SM90 and the SM100 / SM103 swap-AB placement")
 def test_small_pages_keep_the_page16_rows(d, page):
-    """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage; SM90: one TMA box per
-    page) store the bytes the same rows store at page 16, under every offered plan and CUDA graph replay, for decode and
-    multi-token decode."""
+    """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage; SM90: a cp.async gather
+    at D64 / D128, one TMA box per page at D256) store the bytes the same rows store at page 16, under every offered plan
+    and CUDA graph replay, for decode and multi-token decode."""
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
@@ -517,6 +517,38 @@ def test_small_pages_keep_the_page16_rows(d, page):
         cuda_graph.replay()
         torch.cuda.synchronize()
         _assert_rows_equal(reference, small.rows(), f"{phase}, page {page}, CUDA graph replay")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM != 90, reason="the SM90 three-WG producer's cp.async page gather")
+def test_sm90_page_gather_under_warm_stress():
+    """SM90, D128, page 1: the four producer warps gather K/V rows with cp.async into a ring each CTA refills many times.
+    Warm launches and launches behind a shared-memory poison store the page-16 bytes."""
+    import warm_stress
+
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    segments = [(0, 1096, 1100), (1, 513, 517), (2, 60, 64), (0, 4, 8)] * 50  # four tokens each, no padded rows; ~3 CTAs per SM
+    reference = _dense(reqs, segments, d, dtype, page=16)
+    reference.g.select_plan(0)
+    reference.g.build_plans()
+    reference.ws = torch.empty(max(reference.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    run = _dense(reqs, segments, d, dtype, page=1)
+    run.g.select_plan(0)
+    run.g.build_plans()
+    run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    reference.g.execute(reference.vp, reference.ws)
+    torch.cuda.synchronize()
+    # One CTA per (segment, KV head) walks its keys 64 at a time; every step refills a K slot and a V slot.
+    case = warm_stress.StressCase(
+        name="BI SM90 cp.async page gather (multi-token decode, page 1)",
+        launch=lambda: run.g.execute(run.vp, run.ws),
+        outputs={"o": run.out["o"], "stats": run.out["stats"]},
+        thread_blocks=len(segments) * H_KV,
+        refills_per_launch=H_KV * sum(-(-kv // 64) for _, _, kv in segments),
+        reference={"o": reference.out["o"].clone(), "stats": reference.out["stats"].clone()},
+    )
+    warm_stress.assert_warm_stress(case)
 
 
 @pytest.mark.L0
