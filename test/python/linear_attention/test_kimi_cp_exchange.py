@@ -1,0 +1,579 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+from itertools import accumulate
+
+import pytest
+import torch
+
+from cudnn.linear_attention.kimi_cp import Layout, _select_strategy
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("size,edges", [(1, 0), (2, 1), (4, 4), (8, 16), (16, 56)])
+def test_packed_edges(size, edges):
+    bounds = tuple(accumulate([0] + [1024] * 20 + [120832] * 2))
+    layouts = [Layout.from_bounds(bounds, size, r) for r in range(size)]
+    fwd = {(r, d) for r, x in enumerate(layouts) for d in x.following}
+    assert fwd == {(s, r) for r, x in enumerate(layouts) for s in x.preceding}
+    assert len(fwd) == edges
+    for r, x in enumerate(layouts):
+        lo, hi = [k * bounds[-1] // size for k in (r, r + 1)]
+        assert x.offsets == (0, *(v - lo for v in bounds if lo < v < hi), hi - lo)
+
+
+@pytest.mark.L0
+def test_boundary_at_slab_and_invalid_layout():
+    assert all(not Layout.from_bounds([0, 4, 8], 2, r).preceding for r in range(2))
+    for bad in ([0, 0, 8], [1, 8], [0, 3], [0]):
+        with pytest.raises(ValueError):
+            Layout.from_bounds(bad, 2, 0)
+
+
+@pytest.mark.L0
+def test_piece_offsets_and_document_scans():
+    from cudnn.linear_attention._kimi_cp_pieces import PieceExchange
+
+    # Document 1 begins before the nominal midpoint and continues onto rank 1.
+    # The ranks need different numbers of wire rows.
+    bounds = [0, 18, 77, 128]
+    left, right = (PieceExchange(bounds, 2, rank, 2, torch.device("cpu")) for rank in range(2))
+    assert left.counts == right.counts == [2, 3]
+    assert left.cu.tolist() == [0, 18, 64]
+    assert right.cu.tolist() == [0, 13, 29, 64]
+    assert left.spans == [(0, 1, 0, 1), (1, 3, 0, 1)]
+    assert right.spans == [(1, 3, 1, 2), (3, 5, 0, 2)]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "bounds,expected",
+    [
+        ([0, 2, 4, 8, 12, 16], [["local"], ["local"], ["local"], ["local"]]),
+        ([0, 1, 6, 9, 16], [["local", "start"], ["end", "start"], ["end", "start"], ["end"]]),
+        ([0, 1, 3, 7, 8, 11, 16], [["local", "start"], ["end", "local"], ["local", "start"], ["end"]]),
+        ([0, 16], [["start"], ["middle"], ["middle"], ["end"]]),
+    ],
+)
+def test_document_boundary_runs(bounds, expected):
+    from cudnn.linear_attention._kimi_cp_boundary import document_runs
+
+    for rank, roles in enumerate(expected):
+        layout = Layout.from_bounds(bounds, 4, rank)
+        runs = document_runs(layout)
+        assert [role for role, _ in runs] == roles
+        joined = [runs[0][1][0], *(end for _, offsets in runs for end in offsets[1:])]
+        assert tuple(joined) == layout.offsets
+
+
+@pytest.mark.L0
+def test_packed_boundary_runs():
+    from cudnn.linear_attention._kimi_cp_boundary import document_runs
+    from cudnn.linear_attention.kimi_cp import _prepare_strategy
+
+    layout = Layout.from_bounds([0, 52, 76, 82, 98, 120, 138, 192], 3, 1)
+    assert document_runs(layout, 0.5) == [("end", (0, 12, 18, 34)), ("start", (34, 56, 64))]
+    assert document_runs(layout, 0.25) == [("end", (0, 12, 18)), ("start", (18, 34, 56, 64))]
+    for bounds in ([0, 192], [0, 64, 72, 128, 192], [0, *range(70, 124), 192]):
+        layout = Layout.from_bounds(bounds, 3, 1)
+        assert document_runs(layout, 0.5) == document_runs(layout)
+    for strategy, split in (("auto", 0.5), ("doc_boundary", 0.0), ("doc_boundary", 1.0), ("doc_boundary", float("nan"))):
+        with pytest.raises(ValueError, match="boundary_split"):
+            _prepare_strategy(strategy=strategy, boundary_split=split)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "bounds, expected",
+    [
+        ([0, 4, 8, 12, 16], "doc_boundary"),
+        ([0, 2, 6, 8, 12, 16], "doc_boundary"),
+        ([0, 1, 5, 8, 12, 16], "doc_boundary"),
+        ([0, 3, 9, 16], "pieces"),
+        ([0, 16], "pieces"),
+        ([0, 3, 9, 12, 16], "doc_boundary"),
+    ],
+)
+def test_auto_strategy(bounds, expected):
+    assert _select_strategy(bounds, 4) == expected
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "options, error",
+    [
+        ({"strategy": "unknown"}, "expected auto"),
+        ({"strategy": "baseline", "pieces_per_rank": 2}, "one rank summary"),
+        ({"strategy": "pieces", "pieces_per_rank": 1}, "at least two"),
+        ({"strategy": "auto", "pieces_per_rank": 0}, "positive integer"),
+        ({"pieces_per_rank": True}, "positive integer"),
+    ],
+)
+def test_invalid_prepare_options(options, error):
+    from cudnn.linear_attention.kimi_cp import _prepare_strategy
+
+    with pytest.raises(ValueError, match=error):
+        _prepare_strategy(**options)
+
+
+@pytest.mark.L0
+def test_middle_pieces():
+    from cudnn.linear_attention._kimi_cp_boundary import _middle_offsets, _middle_piece_count
+
+    for tokens in (17, 1024, 2047, 4096, 8192, 131072):
+        for heads in (1, 16, 64, 128, 256):
+            for sms in (16, 64, 148):
+                count = _middle_piece_count(tokens, heads, sms)
+                assert count in (1, 2, 4, 8)
+                assert count <= max(1, min(tokens // 1024, sms // heads))
+                offsets = _middle_offsets(tokens, count)
+                assert len(offsets) == count + 1 and offsets[0] == 0 and offsets[-1] == tokens
+                assert all(a % 16 == 0 and a < b for a, b in zip(offsets, offsets[1:]))
+    assert _middle_offsets(65, 4) == [0, 16, 32, 48, 65]
+    assert _middle_offsets(17, 8) == [0, 16, 17]
+    assert _select_strategy([0, 48, 144, 192], 3) == "doc_boundary"
+    assert _select_strategy([0, 192], 3) == "pieces"
+
+
+def _check_default_head_dispatch(group, device):
+    import torch.distributed as dist
+    from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
+    from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
+
+    n, size = 2048, dist.get_world_size(group)
+    bounds = torch.tensor([0, n * 3 // 4, n * 2 + n // 4, *(r * n for r in range(3, size + 1))])
+    plan = prepare_kda_cp(bounds, group)
+    assert plan.strategy == "doc_boundary"
+    for offsets, count, route in ((bounds, 4, "doc_boundary"), (torch.tensor([0, n * size]), 1, "baseline"), (torch.tensor([0, n * size]), 4, "pieces")):
+        pinned = _prepare_kda_cp(offsets, group, strategy="auto", pieces_per_rank=count)
+        assert pinned.strategy == route
+        if route == "doc_boundary" and dist.get_rank(group) == 1:
+            assert pinned.doc_boundary.middle_run(128).cu.numel() == count + 1
+        pinned.close()
+    frames = []
+    for heads in (16, 128):
+        pieces = 2 if torch.cuda.get_device_properties(device).multi_processor_count >= 2 * heads else 1
+        q, k = (torch.nn.functional.normalize(torch.randn(n, heads, 128, device=device), dim=-1).bfloat16() for _ in range(2))
+        v, dy = torch.randn_like(q), torch.randn_like(q)
+        g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(n, heads, device=device)
+        fixed = _prepare_kda_cp(bounds, group, strategy="doc_boundary", pieces_per_rank=pieces)
+        expected, ctx = kda_cp_forward(q, k, v, g, beta, plan=fixed)
+        expected_grads = kda_cp_backward(dy, ctx)
+        result = kda_cp_forward(q, k, v, g, beta, plan=plan)
+        output, saved = result
+        assert tuple(result.keys()) == ("output", "saved")
+        assert result["output"] is output and result[1] is saved
+        if dist.get_rank(group) == 1:
+            assert saved.piece_transitions is not None and saved.piece_transitions.shape[0] == pieces
+        frames.append((saved, dy, expected_grads, torch.equal(output.view(torch.uint8), expected.view(torch.uint8))))
+        fixed.close()
+
+    consumer = torch.cuda.Stream()
+    consumer.wait_stream(torch.cuda.current_stream())
+    checks = []
+    with torch.cuda.stream(consumer):
+        for saved, dy, expected_grads, output_equal in reversed(frames):
+            grads = kda_cp_backward(dy, saved)
+            assert tuple(grads.keys()) == ("dq", "dk", "dv", "dg", "dbeta")
+            checks.append(output_equal and all(torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(grads, expected_grads, strict=True)))
+    torch.cuda.current_stream().wait_stream(consumer)
+    ok = torch.tensor(int(all(checks)), device=device)
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+    assert ok.item(), "automatic outputs or gradients differ from pinned interior cuts"
+    plan.close()
+
+
+def _require_cp_runtime(device):
+    import torch.distributed as dist
+    from linear_attention.test_la import frost_la_unavailable
+
+    available = torch.tensor(int(frost_la_unavailable() is None), device=device)
+    dist.all_reduce(available, op=dist.ReduceOp.MIN)
+    if not available.item():
+        pytest.skip("a participating rank has no compatible FROST environment")
+
+
+def _require_cp_frost(q, k, v, g, beta):
+    from cudnn.linear_attention.ops import kimi_delta_attention
+
+    _require_cp_runtime(q.device)
+    kimi_delta_attention(q, k, v, g, beta, torch.tensor([0, len(q)], device=q.device, dtype=torch.int32), plan_name="kda_frost")
+
+
+@pytest.mark.L0
+def test_auto_distributed_replay():
+    """Run under torchrun on four or eight SM100 ranks."""
+    import os
+
+    import torch.distributed as dist
+    from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
+    from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
+
+    size = int(os.environ.get("WORLD_SIZE", "1"))
+    if size not in (4, 8) or "LOCAL_RANK" not in os.environ:
+        pytest.skip("requires a four- or eight-rank torchrun launch")
+    if not torch.cuda.is_available() or not dist.is_nccl_available():
+        pytest.skip("requires CUDA and NCCL")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    own_group = not dist.is_initialized()
+    if own_group:
+        dist.init_process_group("nccl", device_id=device)
+    try:
+        torch.manual_seed(811 + dist.get_rank())
+        q, k = (torch.nn.functional.normalize(torch.randn(64, 2, 128, device=device), dim=-1).bfloat16() for _ in range(2))
+        v, dy = torch.randn_like(q), torch.randn_like(q)
+        g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(64, 2, device=device)
+        _require_cp_frost(q, k, v, g, beta)
+        _check_default_head_dispatch(dist.group.WORLD, device)
+        # The interior ranks send and receive gradients for different documents.
+        adjacent = [0, *(t for edge in range(64, 64 * size, 64) for t in (edge - 16, edge + 16)), 64 * size]
+        isolated = [0, 48, 80, *range(128, 64 * size + 1, 64)]
+        for bounds, explicit in (
+            (isolated, {"strategy": "doc_boundary"}),
+            ([0, 16, 72, *range(128, 64 * size + 1, 64)], {"strategy": "doc_boundary"}),
+            (adjacent, {"strategy": "doc_boundary"}),
+            ([0, *(2048 * i - 128 for i in range(1, 4 * size)), 8192 * size], {"strategy": "doc_boundary", "boundary_split": 0.5}),
+            ([0, *(2048 * i - 1024 for i in range(1, 6 * size)), 12288 * size], {"strategy": "doc_boundary", "boundary_split": 0.25}),
+            ([0, 64 * size], {"pieces_per_rank": 2}),
+        ):
+            xs = (q, k, v, g, beta, dy)
+            repeats = bounds[-1] // (size * len(q))
+            if repeats > 1:
+                xs = tuple(x.repeat(repeats, *(1 for _ in x.shape[1:])) for x in xs)
+            results = []
+            for options in (explicit, {}, {"strategy": "baseline"}):
+                plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options) if options else prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD)
+                if not options and "boundary_split" in explicit:
+                    assert plan.doc_boundary.fraction == explicit["boundary_split"]
+                if bounds == adjacent and plan.doc_boundary is not None:
+                    assert plan.doc_boundary.batched
+                    # Compare auto with the previous schedule on identical token runs.
+                    if options == explicit:
+                        plan.doc_boundary.batched = False
+                o, frame = kda_cp_forward(*xs[:5], plan=plan)
+                results.append((o, *kda_cp_backward(xs[5], frame)))
+                plan.close()
+            identical = all(torch.isfinite(x).all() and torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(*results[:2], strict=True))
+            # Rank summaries use a different association from the chosen automatic strategy.
+            accurate = all(
+                (x.float() - y.float()).norm() <= limit * x.float().norm().clamp_min(1e-12)
+                for x, y, limit in zip(results[0], results[2], [0.02] + [0.05] * 5, strict=True)
+            )
+            passed = torch.tensor(int(identical and accurate), device=device)
+            dist.all_reduce(passed, op=dist.ReduceOp.MIN)
+            assert passed.item(), "nonfinite or unequal output on a CP rank"
+        # Split only interior ranks. Different forward invocations retain their own
+        # piece seeds/checkpoints for reverse-order backward on another stream.
+        bounds = torch.tensor([0, 33, 64 * size - 7, 64 * size])
+        reference = None
+        for count in (1, 2):
+            plan = _prepare_kda_cp(bounds, dist.group.WORLD, strategy="doc_boundary", pieces_per_rank=count)
+            first, saved_first = kda_cp_forward(q, k, v, g, beta, plan=plan)
+            second, saved_second = kda_cp_forward(q, k, -v, g, beta, plan=plan)
+            consumer = torch.cuda.Stream()
+            consumer.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(consumer):
+                grad_second = kda_cp_backward(-dy, saved_second)
+                grad_first = kda_cp_backward(dy, saved_first)
+            torch.cuda.current_stream().wait_stream(consumer)
+            values = (first, *grad_first, second, *grad_second)
+            if reference is None:
+                reference = values
+                wire = plan.sent_bytes, plan.received_bytes
+            else:
+                errors = torch.stack([(x.float() - y.float()).norm() / y.float().norm().clamp_min(1e-12) for x, y in zip(values, reference, strict=True)])
+                dist.all_reduce(errors, op=dist.ReduceOp.MAX)
+                assert (errors <= errors.new_tensor(([0.02] + [0.05] * 5) * 2)).all(), errors.tolist()
+                assert (plan.sent_bytes, plan.received_bytes) == wire
+            plan.close()
+        # Place a complete document on both sides of the split. Exercise grouped KV
+        # with an initial state on the first row and a terminal gradient on the last.
+        bounds = sorted([*adjacent, *(r * 64 + 32 for r in range(size))])
+        data = (q, k[:, :1].contiguous(), v[:, :1].contiguous(), g, beta)
+        reference = None
+        for split in (None, 0.5):
+            plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, strategy="doc_boundary", boundary_split=split)
+            out, frame = kda_cp_forward(*data, plan=plan)
+            values = (out, *kda_cp_backward(dy, frame))
+            plan.close()
+            if reference is None:
+                reference = values
+            else:
+                errors = torch.stack([(v.float() - t.float()).norm() / t.float().norm().clamp_min(1e-12) for v, t in zip(values, reference, strict=True)])
+                dist.all_reduce(errors, op=dist.ReduceOp.MAX)
+                assert (errors <= errors.new_tensor([0.02] + [0.05] * 5)).all(), errors.tolist()
+        # Move and duplicate one identical 16-token document, changing all its neighbors.
+        for options in ({"strategy": "baseline"}, {"pieces_per_rank": 2}, {"strategy": "doc_boundary"}):
+            reference = None
+            for order in ((0,), (1, 0, 2, 0), (0, 3, 0, 1)):
+                data = tuple(torch.cat([x[j * 16 : (j + 1) * 16] for j in order]) for x in (q, k, v, g, beta, dy))
+                bounds = torch.arange(0, size * len(data[0]) + 1, 16)
+                plan = _prepare_kda_cp(bounds, dist.group.WORLD, **options)
+                passed = torch.ones((), dtype=torch.int32, device=device)
+                for _ in range(2):
+                    out, frame = kda_cp_forward(*data[:5], plan=plan)
+                    # A sum-like, zero-stride gradient and a dense gradient must agree.
+                    upstream = data[-1].new_ones(()).expand_as(out)
+                    values = (out, *kda_cp_backward(upstream if _ == 0 else upstream.contiguous(), frame))
+                    if reference is None:
+                        reference = tuple(x[:16].clone() for x in values)
+                    for j, item in enumerate(order):
+                        if item == 0:
+                            for expected, actual in zip(reference, values, strict=True):
+                                passed &= (expected.view(torch.uint8) == actual[j * 16 : (j + 1) * 16].view(torch.uint8)).all()
+                plan.close()
+                dist.all_reduce(passed, op=dist.ReduceOp.MIN)
+                assert passed.item(), "target document changed across packing, replay or upstream gradient strides"
+    finally:
+        if own_group:
+            dist.destroy_process_group()
+
+
+@pytest.mark.L0
+def test_fragmented_piece_wire_capacity():
+    from cudnn.linear_attention._kimi_cp_pieces import PieceExchange
+
+    n = 16384
+    bounds = [*range(n), *range(2 * n + 1, 4 * n + 1)]
+    for rank in range(4):
+        exchange = PieceExchange(bounds, 4, rank, 2, torch.device("cpu")).compact
+        crossing = [b for b in exchange.blocks if b.scan is not None and len(b.scan.counts) > 1]
+        assert len(crossing) == 1 and crossing[0].scan.counts == [1, 2, 1, 0]
+        assert sum(b.tokens.stop - b.tokens.start for b in exchange.blocks) == n
+
+
+@pytest.mark.L0
+def test_sampled_oracle_intervals():
+    import runpy
+    from pathlib import Path
+
+    reference = Path(__file__).resolve().parents[3] / "benchmark" / "linear_attention" / "kimi_cp_fp64_reference.py"
+    intervals = runpy.run_path(str(reference))["_sample_intervals"]
+    n = 1 << 18
+    # A million one-token documents need just one FP64 triple per sampled token.
+    assert intervals(range(4 * n + 1), n, n, [0], 1) == [(0, 1)]
+    # Keep crossing prefixes/suffixes for other ranks, skipping unsampled local documents.
+    assert intervals([0, 72, 80, 96, 112, 120, 192], 64, 64, [16], 16) == [(0, 8), (16, 32), (56, 64)]
+    assert intervals([0, 3 * 8192], 8192, 8192, [4], 16) == [(0, 4), (4, 20), (20, 4096), (4096, 8192)]
+
+
+@pytest.mark.L0
+def test_calibration_includes_adaptive_interiors():
+    import runpy
+    from pathlib import Path
+
+    benchmark = Path(__file__).resolve().parents[3] / "benchmark" / "linear_attention" / "benchmark_kimi_cp_boundary.py"
+    tuning = runpy.run_path(str(benchmark))["tuning_options"]
+    for size in (4, 8):
+        assert tuning([0, 2048 * size], size)["boundary_middle"] == {"strategy": "doc_boundary", "pieces_per_rank": None}
+        assert "boundary_middle" not in tuning([0, 1024 * size], size)
+        assert "boundary_middle" not in tuning(list(range(0, 2048 * size + 1, 2048)), size)
+
+
+@pytest.mark.L0
+def test_short_slab_keeps_available_piece_cut():
+    from cudnn.linear_attention._kimi_cp_pieces import PieceExchange
+
+    for rank in range(2):
+        plan = PieceExchange([0, 34], 2, rank, 2, torch.device("cpu"))
+        assert plan.cu.tolist() == [0, 16, 17]
+
+
+@pytest.mark.L0
+def test_kda_upstream_alignment():
+    from cudnn.linear_attention.kimi_cp import _aligned_thd
+
+    dense = torch.arange(64 * 2 * 128, dtype=torch.float32).reshape(64, 2, 128).bfloat16()
+    padded = torch.empty(64, 2, 136, dtype=dense.dtype)[..., :128]
+    assert _aligned_thd(dense) is dense and _aligned_thd(padded) is padded
+    for x in (torch.empty(64, 2, 129, dtype=dense.dtype)[..., :128], torch.empty(dense.numel() + 1, dtype=dense.dtype)[1:].view_as(dense)):
+        x.copy_(dense)
+        out = _aligned_thd(x)
+        assert out.data_ptr() != x.data_ptr() and out.data_ptr() % 16 == 0 and out.is_contiguous()
+        assert torch.equal(out, dense)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_cp_exact_impulse_golden(dtype):
+    """Carry an exactly representable scalar state between two active tokens on different ranks."""
+    import os
+    from contextlib import nullcontext
+
+    import torch.distributed as dist
+    from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
+    from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
+
+    size = int(os.environ.get("WORLD_SIZE", "1"))
+    if size not in (4, 8) or "LOCAL_RANK" not in os.environ or not torch.cuda.is_available() or not dist.is_nccl_available():
+        pytest.skip("requires four or eight NCCL ranks")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    own_group = not dist.is_initialized()
+    if own_group:
+        store, rank, size = next(dist.rendezvous("env://"))
+        dist.init_process_group("nccl", store=dist.PrefixStore(f"test_cp_exact_impulse_golden/{dtype}", store), rank=rank, world_size=size, device_id=device)
+    try:
+        n, rank = 64, dist.get_rank()
+        full, pair = [0, n * size], [0, n - 16, n + 16, *range(2 * n, size * n + 1, n)]
+        fragmented = [*range(n), *range(n + 1, size * n + 1)]
+        for bounds, doc, options in (
+            (pair, 1, {}),
+            (full, 0, {"strategy": "baseline"}),
+            (full, 0, {"pieces_per_rank": 2}),
+            (pair, 1, {"pieces_per_rank": 2}),
+            (pair, 1, {"strategy": "doc_boundary"}),
+            (fragmented, n - 1, {"strategy": "doc_boundary"}),
+            (fragmented, n - 1, {"pieces_per_rank": 2}),
+            (fragmented, n - 1, {"strategy": "baseline"}),
+            (full, 0, {"strategy": "doc_boundary", "pieces_per_rank": 2}),
+        ):
+            pos = torch.arange(rank * n, (rank + 1) * n, device=device)
+            first, last = bounds[doc], bounds[doc + 1] - 1
+            q, k, v = (torch.zeros((n, 2, 128), device=device, dtype=dtype) for _ in range(3))
+            g, beta = torch.zeros_like(q, dtype=torch.float32), torch.full((n, 2), 0.5, device=device)
+            q[pos == last, :, 0] = 1
+            k[pos == first, :, 0] = v[pos == first, :, 0] = 1
+            dy = q.clone()
+            # The first token injects S[0,0] = 1/2; the last reads that entry at scale one.
+            # Each intervening log gate differentiates the same exactly representable state.
+            dg, dbeta = torch.zeros_like(g), torch.zeros_like(beta)
+            dg[(pos > first) & (pos <= last), :, 0] = 0.5
+            dbeta[pos == first] = 1
+            golden = (q * 0.5, q * 0.5, k * 0.5, v * 0.5, dg, dbeta)
+            if not options or options.get("strategy") == "baseline":
+                _require_cp_frost(q, k, v, g, beta)
+            plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options) if options else prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD)
+            from cudnn.linear_attention.ops import kda
+
+            caches = (kda.fprop_cache, kda.bprop_cache, kda.summary_cache)
+            previous_keys = tuple(set(cache) for cache in caches)
+            replay = None
+            ok = torch.ones((), device=device, dtype=torch.int32)
+            for repeat in range(2):
+                upstream = dy
+                if repeat and rank == 0:
+                    upstream = dy.new_empty(dy.numel() + 1)[1:].view_as(dy).copy_(dy)
+                elif repeat:
+                    upstream = dy.new_empty((n, 2, 129))[..., :128].copy_(dy)
+                alternate = (device.index + 1) % torch.cuda.device_count()
+                with torch.cuda.device(alternate) if rank == 0 else nullcontext():
+                    if repeat:
+                        q_view = q.new_empty(q.numel() + 1)[1:].view_as(q).copy_(q)
+                    else:
+                        q_view = q.new_empty((n, 2, 136))[..., :128].copy_(q)
+                    out, saved = kda_cp_forward(q_view, k, v, g, beta, plan=plan, scale=1.0)
+                    # Check the public wrapper before backward releases any caller references.
+                    retained = saved.inputs[0].untyped_storage().data_ptr() == q_view.untyped_storage().data_ptr()
+                    ok &= retained == (not repeat)
+                    values = (out, *kda_cp_backward(upstream, saved))
+                    if bounds is fragmented:
+                        if plan.doc_boundary is not None:
+                            for run in plan.doc_boundary.local_runs:
+                                assert run.single_chunk and saved.frames[run.tokens.start][1] is None
+                        else:
+                            for i, block in enumerate((plan.compact_pieces or plan.rank_blocks).blocks):
+                                if block.single_chunk:
+                                    assert saved.frames[i][1] is None
+                    if rank == 0:
+                        assert torch.cuda.current_device() == alternate
+                for actual, expected in zip(values, golden, strict=True):
+                    ok &= (actual == expected).all()
+                if replay is None:
+                    replay = tuple(x.clone() for x in values)
+                else:
+                    for actual, expected in zip(values, replay, strict=True):
+                        ok &= (actual.view(torch.uint8) == expected.view(torch.uint8)).all()
+            with torch.cuda.stream(torch.cuda.Stream(device=device)):
+                # The broadcast dO reads forward's output. Its materialization must follow the producer.
+                grads = kda_cp_backward(out[:, :1].expand_as(out), saved)
+                producer_check = tuple(grad.clone() for grad in grads)
+                finished = torch.cuda.current_stream(device).record_event()
+            torch.cuda.current_stream(device).wait_event(finished)
+            for grad, expected in zip(producer_check, golden[1:], strict=True):
+                grad.record_stream(torch.cuda.current_stream(device))
+                ok &= (grad == expected * 0.5).all()
+            assert plan.graphs, "CP execution must use plan-owned graph specializations"
+            plan.close()
+            assert not plan.graphs and all(set(cache) == keys for cache, keys in zip(caches, previous_keys, strict=True))
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+            assert ok.item(), (bounds, options)
+    finally:
+        if own_group:
+            dist.destroy_process_group()
+
+
+@pytest.mark.L0
+def test_collective_prepare_failure():
+    import os
+    from contextlib import nullcontext
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    from cudnn.ops import prepare_kda_cp
+
+    size = int(os.environ.get("WORLD_SIZE", "1"))
+    if size not in (4, 8) or "LOCAL_RANK" not in os.environ or not torch.cuda.is_available() or not dist.is_nccl_available():
+        pytest.skip("requires four or eight NCCL ranks")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    own_group = not dist.is_initialized()
+    if own_group:
+        store, rank, size = next(dist.rendezvous("env://"))
+        dist.init_process_group("nccl", store=dist.PrefixStore("test_collective_prepare_failure", store), rank=rank, world_size=size, device_id=device)
+    try:
+        _require_cp_runtime(device)
+        failing = dist.get_rank() == 1
+        bounds = torch.tensor([0, 64 * size])
+        with pytest.raises(ValueError if failing else RuntimeError, match="CPU integer" if failing else "another rank"):
+            prepare_kda_cp(bounds.to(device) if failing else bounds, dist.group.WORLD)
+        with pytest.raises(ValueError if failing else RuntimeError, match="strictly increasing" if failing else "another rank"):
+            prepare_kda_cp(torch.tensor([0, 0]) if failing else bounds, dist.group.WORLD)
+        no_runtime = patch("cudnn.linear_attention.frost.engine.check_frost_la_runtime", side_effect=NotImplementedError("incompatible DSL"))
+        with no_runtime if failing else nullcontext():
+            with pytest.raises(NotImplementedError if failing else RuntimeError, match="incompatible DSL" if failing else "another rank"):
+                prepare_kda_cp(bounds, dist.group.WORLD)
+        for target in ("kimi_cp.Layout.from_bounds", "_kimi_cp_boundary.BoundaryExchange"):
+            inject = patch("cudnn.linear_attention." + target, side_effect=torch.OutOfMemoryError("injected setup failure"))
+            with inject if failing else nullcontext():
+                with pytest.raises(torch.OutOfMemoryError if failing else RuntimeError, match="injected setup failure" if failing else "another rank"):
+                    prepare_kda_cp(torch.arange(size + 1) * 64, dist.group.WORLD)
+    finally:
+        if own_group:
+            dist.destroy_process_group()
+
+
+@pytest.mark.L0
+def test_fragmented_checkpoint_batches():
+    from cudnn.linear_attention.kimi_cp import _local_batches
+
+    bounds = [*range(131073), 139264]
+    batches = list(_local_batches(bounds))
+    rebuilt = [start for local, _ in batches for start in local[:-1]] + [batches[-1][0][-1]]
+    assert rebuilt == bounds
+    assert all(len(local) <= 257 for local, _ in batches)
+    assert all(short == (max(b - a for a, b in zip(local, local[1:])) <= 16) for local, short in batches)
+    checkpoint_rows = sum((local[-1] - local[0]) // 16 + len(local) - 1 for local, short in batches if not short)
+    assert checkpoint_rows == 513
+
+
+@pytest.mark.L0
+def test_exact_chunk_checkpoint_batches():
+    from cudnn.linear_attention.kimi_cp import _local_batches
+
+    batches = list(_local_batches(range(0, 262145, 16)))
+    assert len(batches) == 64
+    assert all(short and len(batch) == 257 for batch, short in batches)
+
+    mixed = [x for start in range(0, 73728, 18) for x in (start, start + 1)] + [73728]
+    batches = list(_local_batches(mixed))
+    assert len(batches) == 32
+    assert all(not short and len(batch) == 257 for batch, short in batches)
+
+    from itertools import accumulate
+
+    sparse_long = [0, *accumulate(([1] * 255 + [17]) * 400)]
+    batches = list(_local_batches(sparse_long))
+    assert len(batches) == 800
+    rows = sum((batch[-1] - batch[0]) // 16 + len(batch) - 1 for batch, short in batches if not short)
+    assert rows == 800
