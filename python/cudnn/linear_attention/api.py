@@ -30,6 +30,7 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
 
     with device_context(plan.cu.device), _use_cp_graphs(plan.graphs):
         output, saved = kimi_cp.kda_cp_forward(q, k, v, g, beta, plan=plan, scale=scale, checkpoint_every_n_tokens=checkpoint_every_n_tokens)
+        saved.beta_dtype = beta.dtype
     return TupleDict(output=output, saved=saved)
 
 
@@ -46,4 +47,6 @@ def kda_cp_backward(dO, saved):
 
     with device_context(saved.plan.cu.device), _use_cp_graphs(saved.plan.graphs):
         dq, dk, dv, dg, dbeta = kimi_cp.kda_cp_backward(dO, saved)
+        if dbeta.dtype != saved.beta_dtype:
+            dbeta = dbeta.to(saved.beta_dtype)
     return TupleDict(dq=dq, dk=dk, dv=dv, dg=dg, dbeta=dbeta)

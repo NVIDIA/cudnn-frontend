@@ -244,6 +244,7 @@ class Saved:
     stream: torch.cuda.Stream
     piece_transitions: torch.Tensor | None = None
     frames: dict | None = None
+    beta_dtype: torch.dtype | None = None
     ready: torch.cuda.Event = field(init=False)
 
     def __post_init__(self):
@@ -321,9 +322,16 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     for tensor in (*tensors, *plan.offset_tensors):
         tensor.record_stream(current)
     # Normalize TMA operands before any receive is posted. Aligned THD views
-    # keep their storage; beta is loaded as scalars and only needs a packed TH view.
+    # keep their storage. The scalar beta and dbeta adapters require four-byte alignment.
     q, k, v, g = (_aligned_thd(x) for x in tensors[:4])
-    beta = beta.contiguous()
+    if beta.dtype != torch.float32 and heads % 2:
+        # A token cut can start on an odd halfword, including in the gradient
+        # destination. FP32 rows keep all subviews aligned in both directions.
+        beta = beta.to(dtype=torch.float32, memory_format=torch.contiguous_format)
+    elif beta.data_ptr() % 4:
+        beta = beta.clone(memory_format=torch.contiguous_format)
+    else:
+        beta = beta.contiguous()
     tensors = (q, k, v, g, beta)
     if plan.doc_boundary is not None:
         return plan.doc_boundary.forward(tensors, plan, scale, cadence)

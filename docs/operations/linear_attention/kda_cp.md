@@ -20,6 +20,8 @@ Q/K/V are half precision, with 128-wide heads. For grouped heads, the larger of 
 
 ### Automatic scheduling
 
+Half-precision beta with an odd output head count is stored in FP32 for the lifetime of the forward frame. This keeps both beta and its gradient aligned to four bytes at arbitrary token cuts. Backward returns the gradient in the original beta dtype.
+
 Preparation chooses a common route on all ranks from the global document offsets. An isolated crossing document no longer than one rank's slab uses neighbor exchange. For other layouts, an end fragment longer than half a slab selects two-piece AllGather. The remaining layouts use neighbor exchange. The selector uses layout geometry without timing the training step. Inspect `plan.strategy` to see the selected route.
 
 | Internal route | Work and communication |
@@ -63,7 +65,7 @@ torchrun --standalone --nproc-per-node=4 check_kimi_cp_boundary.py --auto --case
 
 The default benchmark uses 1,048,576 global tokens, 64 heads and K=V=128. It alternates measurement order across three rounds of 30 forward-plus-backward steps per strategy, with three warmups per round and strategy. Take the maximum elapsed CUDA-event time across ranks at each step before computing quantiles. The timing command measures the develop rank-summary algorithm with real NCCL AllGather and the public automatic plan independently. The correctness harness uses a fixed two-piece AllGather reference to check every output and gradient. The reduced shape checks a full FP64 recurrence and reverse-order backward across streams. The timed-size run checks FP64 on the first two heads at sampled rank and document boundaries.
 
-To isolate the communication change on the same automatic route and global layouts, use four or eight ranks. The benchmark compares separate P2P calls with batched P2P. This comparison requires a batched neighbor layout with at least one crossed edge. Use `--compare-middle` for AllGather and aligned controls.
+To isolate the communication change on the same automatic route and global layouts, use four or eight ranks. The benchmark compares separate P2P calls with batched P2P. This comparison requires a batched neighbor layout with at least one crossed edge. Use `--compare-middle` for distributed routes including AllGather. For ordinary local KDA on aligned shards, run `--local-control --case equal16` separately.
 
 ```bash
 torchrun --standalone --nproc-per-node=8 benchmark_kimi_cp_boundary.py --compare-p2p --case head32 --output p2p.json
