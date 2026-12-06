@@ -5266,6 +5266,8 @@ def test_long_bwd_batch_invariant_bitwise(backend, variant, state_dtype):
         assert_bitwise(f"seq {n} d_initial_state", grads["initial_state"][n], grads_alone["initial_state"][0])
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_long_odd_chunk_count_batch_invariant_bitwise(backend, variant):
@@ -5300,6 +5302,8 @@ def test_long_odd_chunk_count_batch_invariant_bitwise(backend, variant):
         assert_bitwise(f"seq {n} d_initial_state", grads["initial_state"][n], grads_alone["initial_state"][0])
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_long_int64_cu_seqlens(backend, variant):
@@ -7163,6 +7167,8 @@ def assert_matches_whole(case, b0, h0, got, want, tol, *, name, remainder_bitwis
             check(f"{name} seq {b} (remainder)", got[rows], want[rows], remainder_bitwise)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("state_dtype", [None, torch.float32, torch.bfloat16], ids=["no_state", "fp32_state", "bf16_state"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7187,6 +7193,8 @@ def test_over_sm_fwd_matches_whole_and_reference(backend, variant, state_dtype):
         assert_rms_close("final_state vs fp64", fs, fs_ref, LONG_FWD_TOL)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("padded", [False, True])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7205,6 +7213,8 @@ def test_over_sm_state_indices(backend, variant, padded):
     assert (pool[spare] == 3.14159).all()
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("cadence", [1, 2], ids=["chunk", "two_chunks"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7237,6 +7247,8 @@ def test_over_sm_checkpoint_series(backend, variant, cadence):
     assert row <= series.shape[0]
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -7258,6 +7270,8 @@ def test_over_sm_ragged_and_empty(backend, variant):
     assert_bitwise("empty sequence final_state passthrough", fs[empty], state0[empty])
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -7279,6 +7293,8 @@ def test_over_sm_alternating_lengths(backend, variant):
         assert_rms_close("final_state vs alone", fs, fs_u.float(), INVARIANT_TOL)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("kind", ["D_head", "D_channel", "z", "dt_limits"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7304,6 +7320,8 @@ def test_over_sm_mamba2_fusions(backend, variant, kind):
     assert_matches_whole(case, b0, h0, fs, fs_u, INVARIANT_TOL, name="final_state")
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("shape", ["twice_sm", "large_remainder", "short_sequences"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7358,6 +7376,8 @@ def assert_mamba2_summary_over_sm(case, state0):
     assert_rms_close("final_state vs fp64", h, fs_ref, LONG_FWD_TOL)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("with_state", [False, True], ids=["zero_seed", "initial_state"])
 @pytest.mark.parametrize("variant", NO_BETA_VARIANTS)
@@ -7371,6 +7391,8 @@ def test_over_sm_mamba2_summary_dense(backend, variant, with_state):
     assert_mamba2_summary_over_sm(case, random_state(case, seed=SEED + 5) if with_state else None)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("with_state", [False, True], ids=["zero_seed", "initial_state"])
 @pytest.mark.parametrize("variant", NO_BETA_VARIANTS)
@@ -7383,6 +7405,8 @@ def test_over_sm_mamba2_summary_one_sequence(backend, variant, with_state):
     assert_mamba2_summary_over_sm(case, random_state(case, seed=SEED + 5) if with_state else None)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("variant", NO_BETA_VARIANTS)
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7394,6 +7418,8 @@ def test_over_sm_mamba2_summary_ragged(backend, variant):
     assert_mamba2_summary_over_sm(case, random_state(case, seed=SEED + 5))
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("with_state", [False, True], ids=["zero_seed", "initial_state"])
 @pytest.mark.parametrize("variant", NO_BETA_VARIANTS)
@@ -7431,6 +7457,8 @@ def assert_mamba2_summary_bwd_over_sm(case, d_o, d_final):
         assert_rms_close(f"d_initial_state seq {n} vs fp64", x[n : n + 1], want, LONG_STATE_GRAD_TOL)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("with_seed", [False, True], ids=["zero_seed", "d_final_state"])
 @pytest.mark.parametrize("variant", NO_BETA_VARIANTS)
@@ -7672,6 +7700,8 @@ def half_sm_remainder_case(variant, *, near=False, seq_lens=None):
     return case, b0, h0
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("state_dtype", [None, torch.float32], ids=["no_state", "fp32_state"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7688,6 +7718,8 @@ def test_half_sm_remainder_fwd_matches_whole(backend, variant, state_dtype):
     assert_matches_whole(case, b0, h0, fs, fs_u, INVARIANT_TOL, name="final_state", remainder_bitwise=bitwise)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", HALF_SM_REMAINDER_VARIANTS)
@@ -7706,6 +7738,8 @@ def test_half_sm_remainder_state_indices(backend, variant):
     assert (pool[spare] == 3.14159).all()
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", STEEP_VARIANTS)
@@ -7725,6 +7759,8 @@ def test_half_sm_remainder_steep_overwrite_initial_state(backend, variant):
     assert_bitwise("final_state", state, fs_ref)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("checkpoint", [1024, 4096], ids=["1k", "4k"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7765,6 +7801,8 @@ def test_half_sm_remainder_checkpoint_series(backend, variant, checkpoint):
     assert row <= series.shape[0]
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("shape", ["quarter_remainder", "half_sm_remainder"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7792,6 +7830,8 @@ def test_over_sm_checkpoints_after_block(backend, variant, shape):
     assert row <= series.shape[0]
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", HALF_SM_REMAINDER_VARIANTS)
@@ -7813,6 +7853,8 @@ def test_half_sm_remainder_ragged_and_empty(backend, variant):
     assert_bitwise("empty sequence final_state passthrough", fs[empty], state0[empty])
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("checkpoint", [False, True], ids=["no_checkpoints", "checkpoints"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7834,6 +7876,8 @@ def test_near_half_sm_remainder(backend, variant, checkpoint):
         assert_rms_close("checkpoint rows", series[:used], series_u[:used].float(), INVARIANT_TOL)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", ["mamba2"])
@@ -7890,6 +7934,8 @@ def assert_grads_match_alone(case, b0, h0, got, want, *, leading_bitwise=True):
         assert_matches_whole(case, b0, h0, g, want[name], tol, name=f"d{name}")
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("series", list(BWD_SERIES))
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7907,6 +7953,8 @@ def test_over_sm_bwd_matches_alone(backend, variant, series):
     assert_grads_match_alone(case, b0, h0, got, want, leading_bitwise=cadence <= 1 and dtype is None)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", CHANNEL_VARIANTS)
@@ -7928,6 +7976,8 @@ def test_over_sm_bwd_ragged_and_empty_alone(backend, variant):
     assert_bitwise("empty sequence d_initial_state passthrough", got["initial_state"][empty], d_final[empty])
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("shape", ["twice_sm", "large_remainder"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7950,6 +8000,8 @@ def test_over_sm_bwd_controls_alone(backend, variant, shape):
         assert_bitwise(f"d{name}", g, want[name])
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", CHANNEL_VARIANTS)
@@ -7969,6 +8021,8 @@ def test_half_sm_remainder_bwd_matches_alone(backend, variant):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("cadence", [0, 1, 3], ids=["no_series", "dense_series", "coarse_series"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -7985,6 +8039,8 @@ def test_over_sm_bwd_matches_invariant(backend, variant, cadence):
     assert_long_grads_close(grads, grads_inv)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", SCALAR_GATE_VARIANTS)
@@ -7996,6 +8052,8 @@ def test_over_sm_bwd_without_states(backend, variant):
     assert_long_grads_close(grads, grads_inv)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", SCALAR_GATE_VARIANTS)
@@ -8016,6 +8074,8 @@ def test_over_sm_bwd_ragged_and_empty_invariant(backend, variant):
     assert_bitwise("empty sequence d_initial_state passthrough", grads["initial_state"][empty], d_final[empty])
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", SCALAR_GATE_VARIANTS)
@@ -8036,6 +8096,8 @@ def test_over_sm_bwd_close_lengths_and_empty_invariant(backend, variant):
     assert_bitwise("empty sequence d_initial_state passthrough", grads["initial_state"][empty], d_final[empty])
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("shape", ["twice_sm", "large_remainder", "half_sm_remainder", "short_sequences"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -8064,6 +8126,8 @@ def test_over_sm_bwd_controls_invariant(backend, variant, shape):
     assert_long_grads_close(grads, grads_inv)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.L0
 @pytest.mark.parametrize("shape", ["remainder", "twice_sm"])
 @pytest.mark.parametrize("cadence", [0, 1, 3], ids=["no_series", "dense_series", "coarse_series"])
@@ -8866,6 +8930,8 @@ def test_over_sm_one_long_many_short_matches_invariant(backend, variant):
     assert_long_grads_close(grads, grads_inv)
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("checkpoints", [False, True], ids=["no_series", "dense_series"])
 @pytest.mark.parametrize("shape", ["leftover_wave", "twice_sm", "below_sm"])
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
@@ -8891,6 +8957,8 @@ def test_one_long_cut_on_device(backend, variant, shape, checkpoints):
         assert_bitwise(f"d{name}", g, grads_inv[name])
 
 
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_one_long_piece_counts_one_after_the_other(backend, variant):
