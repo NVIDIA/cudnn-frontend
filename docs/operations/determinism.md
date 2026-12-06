@@ -1589,5 +1589,5 @@ checks on CP4 and CP8 cover two local pieces, BF16 activations, FP32 gates and b
 and cadence 16. Two forwards followed by backwards in reverse order on a second
 CUDA stream reproduced the corresponding output and five gradients byte-for-byte.
 The split and uncut routes were also compared with an independent FP64 recurrence.
-For replay, pin the layout and local piece count. The adaptive count depends on
-head geometry, local length and the available SM count. The [distributed replay report](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#packed-kda-context-parallelism-on-b200) records the layouts, runtime and commands.
+For fixed-layout replay, use the same global offsets, CP group size, head geometry,
+device configuration and software version. These determine the automatic schedule and local cuts. The [distributed replay report](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#packed-kda-context-parallelism-on-b200) records the layouts, runtime and commands.
