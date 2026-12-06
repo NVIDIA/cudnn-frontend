@@ -1296,3 +1296,164 @@ def test_fp8_kv_descale_value_refused_at_execute(value):
     _descale_bufs(run)[1].fill_(value)
     with pytest.raises(ValueError, match="descale_v"):
         run.launch()
+
+
+# NVFP4 K / V: packed e2m1 (element 2i in the low nibble of byte i), one E4M3 scale per 16 elements along D, and the
+# per-tensor descales. Every byte the graph does not address (a row past a sequence's length, a spare page) is random
+# e2m1 code under a NaN scale, so a stray read shows up in O.
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_E4M3_NAN = 0x7F
+
+
+def _nvfp4_problem(d, lengths=LENGTHS, seed=4321):
+    """Per request (Q, K, V) where K and V are ``(packed [n, H_kv, D/2] uint8, scales [n, H_kv, D/16] uint8, dequantized
+    [n, H_kv, D] float32)``."""
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    lut = torch.tensor(_E2M1, device="cuda")
+
+    def kv(n):
+        packed = torch.randint(0, 256, (n, H_KV, d // 2), generator=gen, device="cuda", dtype=torch.uint8)
+        sf = (torch.rand(n, H_KV, d // 16, generator=gen, device="cuda") * 0.9 + 0.1).to(torch.float8_e4m3fn)
+        nib = torch.stack([(packed & 0xF).long(), (packed >> 4).long()], dim=-1).flatten(-2)
+        deq = lut[nib & 7] * torch.where(nib >= 8, -1.0, 1.0) * sf.float().repeat_interleave(16, dim=-1)
+        return packed, sf.view(torch.uint8), deq
+
+    return [((torch.randn(n, H_Q, d, generator=gen, device="cuda") * 0.5).to(torch.bfloat16), kv(n), kv(n)) for n in lengths]
+
+
+def _swizzle_sf(pool):
+    """FlashInfer's 4-token in-page block-scale swizzle of a ``[pages, H_kv, page, D/16]`` pool: logical (token, block)
+    lands at token ``(token // 4) * 4 + block // per`` and block ``(block % per) * 4 + token % 4``, ``per = D / 64``."""
+    page, nb = pool.shape[2], pool.shape[3]
+    per = nb // 4
+    tok = torch.arange(page, device=pool.device).view(page, 1).expand(page, nb)
+    blk = torch.arange(nb, device=pool.device).view(1, nb).expand(page, nb)
+    out = torch.empty_like(pool)
+    out[:, :, ((tok // 4) * 4 + blk // per).flatten(), ((blk % per) * 4 + tok % 4).flatten()] = pool[:, :, tok.flatten(), blk.flatten()]
+    return out
+
+
+def _poisoned(shape, gen, scales):
+    if scales:
+        return torch.full(shape, _E4M3_NAN, dtype=torch.uint8, device="cuda")
+    return torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8).cuda()
+
+
+def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True):
+    """Dense padded Q over dense padded or paged NVFP4 K / V (``swizzle``: V scales in the 4-token in-page layout)."""
+    dtype, fp4, e4m3 = torch.bfloat16, cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3
+    g, vp = _graph(dtype), {}
+    gen = torch.Generator().manual_seed(99)
+    b = len(segments)
+    q_lens = [kv - lo for _, lo, kv in segments]
+    kv_lens = [kv for _, _, kv in segments]
+    s_q, s_kv = max(q_lens), max(kv_lens)
+    q_store = torch.full((b, H_Q, s_q, d), float("nan"), dtype=dtype, device="cuda")
+    for i, (r, lo, kv) in enumerate(segments):
+        q_store[i, :, : kv - lo] = reqs[r][0][lo:kv].transpose(0, 1)
+    q = g.tensor_like(q_store)
+    vp[q] = q_store
+    paging = {}
+    if page is None:
+        rows, fill = (b, s_kv), lambda store, i, n, x: store[i, :, :n].copy_(x[:n].transpose(0, 1))
+        sources = [(i, r, n) for i, (r, _, n) in enumerate(segments)]
+    else:
+        max_pages = max(-(-kv // page) for kv in kv_lens)
+        count = sum(-(-kv // page) for kv in kv_lens) + 3
+        order = torch.randperm(count, generator=gen).tolist()
+        table = torch.full((b, 1, max_pages, 1), count - 1, dtype=torch.int32)
+        sources, used = [], 0
+        for i, (r, _, kv) in enumerate(segments):
+            for p in range(-(-kv // page)):
+                table[i, 0, p, 0] = order[used]
+                sources.append((order[used], r, (p * page, min(kv, (p + 1) * page))))
+                used += 1
+        rows = (count, page)
+        fill = lambda store, i, span, x: store[i, :, : span[1] - span[0]].copy_(x[span[0] : span[1]].transpose(0, 1))
+        table = table.cuda()
+        for name in ("k", "v"):
+            t = g.tensor_like(table)
+            vp[t] = table
+            paging[f"paged_attention_{name}_table"] = t
+        paging["paged_attention_max_seq_len_kv"] = max_pages * page
+    nodes = {}
+    for idx, name in ((1, "k"), (2, "v")):
+        packed = _poisoned((rows[0], H_KV, rows[1], d // 2), gen, scales=False)
+        sf = _poisoned((rows[0], H_KV, rows[1], d // 16), gen, scales=True)
+        for i, r, span in sources:
+            fill(packed, i, span, reqs[r][idx][0])
+            fill(sf, i, span, reqs[r][idx][1])
+        if swizzle and name == "v":
+            sf = _swizzle_sf(sf)
+        nodes[name] = g.tensor(dim=[rows[0], H_KV, rows[1], d], stride=[H_KV * rows[1] * d, rows[1] * d, d, 1], data_type=fp4)
+        nodes[f"sf_{name}"] = g.tensor(dim=list(sf.shape), stride=list(sf.stride()), data_type=e4m3)
+        vp[nodes[name]], vp[nodes[f"sf_{name}"]] = packed, sf.view(torch.float8_e4m3fn)
+    ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
+    kw = dict(_descales(g, vp, descale), block_descale_k=nodes["sf_k"], block_descale_v=nodes["sf_v"])
+    if swizzle:
+        kw["block_descale_v_layout"] = "token_swizzle_4"
+    o, st = _sdpa(g, q, nodes["k"], nodes["v"], ql, kl, d, descales=kw, **paging)
+    out = {"o": torch.empty(b, H_Q, s_q, d, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
+    o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
+    st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
+    vp[o], vp[st] = out["o"], out["stats"]
+    out["row"] = lambda i, j: (out["o"][i, :, j], out["stats"][i, :, j, 0])
+    return _Run(g, vp, out, segments, _plans(g, bi))
+
+
+def _nvfp4_exact(reqs, d, descale=_DESCALE):
+    dk, dv = descale
+    return _reference([(q, k[2].double() * dk, v[2].double() * dv) for q, k, v in reqs], d)
+
+
+def _assert_close_to(exact, rows, label, dv=_DESCALE[1]):
+    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) / dv
+    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+    assert worst_o < 2e-2 and worst_lse < 1e-4, (label, worst_o, worst_lse)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.parametrize("d", [128, 64])
+def test_nvfp4_kv_phases_agree(d):
+    """NVFP4 K / V in the class: every phase, storage form and V-scale layout stores the dense prefill's rows bit for
+    bit, within tolerance of FP64 over the dequantized, descaled K / V."""
+    reqs = _nvfp4_problem(d)
+    reference = _nvfp4_dense(reqs, _full(reqs), d).launch()
+    _assert_close_to(_nvfp4_exact(reqs, d), reference, "dense prefill")
+    long_r, n = 0, reqs[0][0].shape[0]
+    chunked = [(long_r, 0, 300), (long_r, 300, 512), (long_r, 512, 700), (long_r, 700, n)]
+    mtp = [(long_r, 1020, 1025), (1, 513, 517), (2, 60, 64)]
+    phases = {
+        "dense prefill, batch reversed": _nvfp4_dense(reqs, _full(reqs)[::-1], d),
+        "dense prefill over paged K/V": _nvfp4_dense(reqs, _full(reqs), d, page=16),
+        "dense prefill over paged K/V, swizzled V scales": _nvfp4_dense(reqs, _full(reqs), d, page=16, swizzle=True),
+        "chunked dense prefill": _nvfp4_dense(reqs, chunked, d),
+        "decode over dense K/V": _nvfp4_dense(reqs, _paged_decode(reqs), d),
+        "decode over paged K/V, swizzled V scales": _nvfp4_dense(reqs, _paged_decode(reqs), d, page=64, swizzle=True),
+        "multi-token decode over paged K/V": _nvfp4_dense(reqs, mtp, d, page=8, swizzle=True),
+    }
+    for label, run in phases.items():
+        assert not any(run.g.get_plan_name_at_index(p).startswith(QUAD) for p in run.plans), label
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+def test_nvfp4_kv_default_heuristics_numerics():
+    """Without the note, the plans that take NVFP4 K / V (the single-Q row) agree with FP64; the descales are read at
+    every execute."""
+    d = 128
+    reqs = _nvfp4_problem(d)
+    exact = _nvfp4_exact(reqs, d)
+    for label, run in (
+        ("dense prefill", _nvfp4_dense(reqs, _full(reqs), d, bi=False)),
+        ("paged decode, swizzled V scales", _nvfp4_dense(reqs, _paged_decode(reqs), d, page=64, swizzle=True, bi=False)),
+    ):
+        for plan in run.plans:
+            _assert_close_to(exact, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+    rebound = (0.8, 0.6)
+    for buf, value in zip(_descale_bufs(run), rebound):
+        buf.fill_(value)
+    _assert_close_to(_nvfp4_exact(reqs, d, rebound), run.launch(), "rebound descales", dv=rebound[1])

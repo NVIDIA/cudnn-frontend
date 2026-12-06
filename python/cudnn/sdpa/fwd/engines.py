@@ -826,6 +826,21 @@ def _has_kv_descale(facts: "ga.SdpaGraphFacts") -> bool:
     return facts.kv_descale_k_t is not None or facts.kv_descale_v_t is not None
 
 
+def _nvfp4_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
+    return (
+        facts.kv_block_descale_k_t is not None
+        and not (facts.is_fp8 or facts.is_mxfp8 or facts.is_backward)
+        and facts.dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+        and facts.kv_dtype == cudnn.data_type.FP4_E2M1
+        and facts.uniform_qo_dtype
+        and (facts.d_qk, facts.d_v) in capabilities.nvfp4_kv_d_shapes
+    )
+
+
+def _low_bit_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
+    return _mixed_fp8_kv(capabilities, facts) or _nvfp4_kv(capabilities, facts)
+
+
 def _mixed_fp8_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
     return (
         not (facts.is_fp8 or facts.is_mxfp8 or facts.is_backward)
@@ -2917,15 +2932,30 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             return "block-scaled O (sf_o) cannot be combined with the fused epilogue gate"
     if facts.kv_block_descale_k_t is not None and (facts.d_qk, facts.d_v) not in capabilities.nvfp4_kv_d_shapes:
         return "FP4_E2M1 K / V (block_descale_k / block_descale_v) are not served by this row at the graph's head dims"
-    if not facts.uniform_dtype and not _mixed_fp8_kv(capabilities, facts):
+    if facts.kv_block_descale_k_t is not None:
+        if facts.thd or facts.mixed_qkv_ragged or facts.seq_q_trim:
+            return "FP4_E2M1 K / V serve dense or paged BSHD K / V with dense Q rows only"
+        if facts.shape_overrides:
+            return "FP4_E2M1 K / V bind their block scales at the graph's declared geometry (no shape / stride overrides)"
+        if facts.kv_block_descale_v_swizzled and not facts.has_paged_kv:
+            return "block_descale_v_layout='token_swizzle_4' needs paged K / V"
+    if not facts.uniform_dtype and not _low_bit_kv(capabilities, facts):
         return "K/V dtypes must match Q" if (facts.is_mxfp8 or facts.is_fp8) else "K/V/O dtypes must match Q"
     if _has_kv_descale(facts):
-        if not _mixed_fp8_kv(capabilities, facts):
+        if not _low_bit_kv(capabilities, facts):
             return "descale_k / descale_v need this row's mixed half-Q / FP8-KV path at the graph's head dims"
         if facts.attn_scale_prefolded or facts.dynamic_scale:
             return "descale_k / descale_v need a static attn_scale (not pre-folded into Q, not a tensor)"
         if facts.has_epilogue_gate:
             return "descale_k / descale_v cannot be combined with the fused epilogue gate"
+    if _nvfp4_kv(capabilities, facts):
+        if facts.device_cc not in ((10, 0), (10, 3)):
+            return "half-Q/NVFP4-KV is served on SM100 / SM103"
+        if not getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_nvfp4_kv", False):
+            return "half-Q/NVFP4-KV requires the matching native cuDNN Frontend extension"
+        reason = _prepared_decline_reason(capabilities, facts, (knobs.split_kv or 1) if knobs is not None else 1)
+        if reason is not None:
+            return f"half-Q/NVFP4-KV requires native prepared bindings: {reason}"
     if _mixed_fp8_kv(capabilities, facts):
         if capabilities.sm_lo == 120 and (not facts.has_paged_kv or facts.thd):
             return "SM120 mixed FP8 KV requires paged storage with dense Q"
@@ -3596,6 +3626,7 @@ def _sm100_d192_half_specs():
         sched_policies_by_d_shape=(),
         # FP8 K/V descales: the epilogue's O scale and the host constant of the scores (the batch-invariant row inherits).
         kv_descales=frozenset({"tensor"}),
+        nvfp4_kv_d_shapes=frozenset({(128, 128)}),
     )
     specs = tuple(
         EngineSpec(
@@ -3616,6 +3647,7 @@ def _sm100_d192_half_specs():
         d_pad_multiple=0,  # exact D64 and D128, no envelope
         # FP8 K/V is widened exactly into the half KV ring, so the class's terms run over widen(K), widen(V).
         mixed_fp8_kv_d_shapes=bi_shapes,
+        nvfp4_kv_d_shapes=bi_shapes,
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
         pack_gqa_d_shapes=bi_shapes,
@@ -3642,6 +3674,7 @@ def _sm100_d192_half_specs():
         pack_gqa_partial_d_shapes=frozenset(),  # whole groups that divide 32 rows
         mixed_fp8_kv_d_shapes=frozenset(),  # FP8 K/V runs on the 128-row placement, which has the converter warpgroup
         kv_descales=frozenset(),
+        nvfp4_kv_d_shapes=frozenset(),
         thd=False,
         thd_padded_stats=False,
         thd_pack_gqa_d_shapes=frozenset(),
@@ -5614,6 +5647,8 @@ def lower_dsl_prefill(
         **({"batch_invariant": True} if spec.capabilities.batch_invariant else {}),
         # FP8 K/V descale_v: compiled in only when the graph declares it (kv_descales admitted the row).
         **({"o_scale": True} if facts.kv_descale_v_t is not None else {}),
+        # NVFP4 K/V's V block-scale layout: forwarded only when SET (the row's nvfp4_kv_d_shapes admitted it).
+        **({"nvfp4_v_sf_swizzled": True} if facts.kv_block_descale_v_swizzled else {}),
         softmax_precision=facts.softmax_precision,  # op attribute (None = the f32 pipeline)
         # Op attribute attn_scale_prefolded -> the adapter's softmax_scale_prefolded (the row's
         # attn_scale_prefolded_d_shapes claim gated it; every forward adapter declares the kwarg).
@@ -6204,7 +6239,7 @@ def lower_dsl_prefill(
         # The prepared launch (cudnn.sdpa.fwd.prepared): the plan binds the normalized VariantPack itself.
         # THD: the f16 ragged plan without a gate. Dense: the f16 plan whose declared Q/K/V/O layouts TMA
         # binds zero-copy. Split plans bind their partial workspace and final strided O in the same prepared call.
-        from cudnn.sdpa.fwd.prepared import KvDescale, PreparedDenseLaunch, PreparedThdLaunch
+        from cudnn.sdpa.fwd.prepared import KvBlockScales, KvDescale, PreparedDenseLaunch, PreparedThdLaunch
 
         kv_descale = None
         if _has_kv_descale(facts):
@@ -6232,11 +6267,14 @@ def lower_dsl_prefill(
                 gate_src=gate_src,
                 runtime_scale=runtime_scale,
                 kv_descale=kv_descale,
+                kv_block_scales=(KvBlockScales(facts.kv_block_descale_k_t, facts.kv_block_descale_v_t) if facts.kv_block_descale_k_t is not None else None),
             )
         if _execute.prepared is not None:
             _execute.default_stream = lambda: api._get_default_stream(None)
     if _has_kv_descale(facts) and getattr(_execute.prepared, "_kv_descale", None) is None:
         raise NotImplementedError("descale_k / descale_v: this plan has no prepared launch to bind them")
+    if facts.kv_block_descale_k_t is not None and getattr(_execute.prepared, "_kv_block_scales", None) is None:
+        raise NotImplementedError("block_descale_k / block_descale_v: this plan has no prepared launch to bind them")
     if facts.shape_overrides and _execute.prepared is None:
         raise NotImplementedError("this plan has no prepared shape/stride override executor")
     return _execute

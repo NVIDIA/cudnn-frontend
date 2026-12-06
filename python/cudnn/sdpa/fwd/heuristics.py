@@ -4637,6 +4637,14 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
     policy_facts = replace(facts, dynamic_scale=False, scale_t=None) if facts.dynamic_scale else facts
     if facts.kv_descale_k_t is not None or facts.kv_descale_v_t is not None:
         policy_facts = replace(policy_facts, kv_descale_k_t=None, kv_descale_v_t=None)
+    if facts.kv_block_descale_k_t is not None:
+        # NVFP4 K/V generates the knob sets of FP8 K/V (the same widen-into-the-half-ring pipeline); only the single-Q
+        # body admits the real facts.
+        from cudnn import data_type
+
+        policy_facts = replace(
+            policy_facts, kv_block_descale_k_t=None, kv_block_descale_v_t=None, kv_block_descale_v_swizzled=False, kv_dtype=data_type.FP8_E4M3
+        )
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
     sets = _knob_sets(policy, policy_facts) if kind == "A" else [_fallback_knobs(policy, policy_facts)]
