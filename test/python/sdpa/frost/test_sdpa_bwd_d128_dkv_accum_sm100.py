@@ -82,7 +82,7 @@ _PROBE = textwrap.dedent(r"""
         compile_host((B, H, HK, True), specs, dtypes, cutlass.BFloat16, True, 100, **fields)
     else:
         from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.prepared_host import compile_host_grouped_thd as compile_host
-        compile_host((B, H, HK, True), specs, dtypes, cutlass.BFloat16, True, 100, **fields)
+        compile_host((H, HK, True), specs, dtypes, cutlass.BFloat16, True, 100, **fields)
     ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
     if not ptxs:
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)

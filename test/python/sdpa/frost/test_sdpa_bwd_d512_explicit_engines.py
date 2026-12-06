@@ -130,3 +130,24 @@ def test_public_d512_record_rebuild_ignores_legacy_switch(monkeypatch, twin, dty
 
     with pytest.raises((ValueError, RuntimeError), match="20602|owned by|not supported|No execution plans"):
         build((20602, {}))
+
+
+@requires_dsl
+@pytest.mark.parametrize("dtype_name,causal,stats_layout", [("bfloat16", False, "TH1"), ("float16", True, "HN")])
+def test_d512_thd_graph_runs_from_a_16_byte_aligned_workspace(dtype_name, causal, stats_layout):
+    """The prepared D512 chain keeps its THD tensor maps in the caller's workspace; ``make_workspace`` hands it a base that
+    is 16 mod 256, which the chain must round before carving."""
+    import torch
+    from d128_thd_test_utils import check_case, make_case, make_graph, make_workspace, poison, variant_pack
+
+    major, minor = torch.cuda.get_device_capability()
+    cc = 10 * major + minor
+    if not (cc in (100, 103) or 107 <= cc <= 109):
+        pytest.skip("the D512 backward rows serve cc 10.0, 10.3 and 10.7-10.9")
+    engine = ("sdpa_bwd_sm107_d512", 20608) if cc >= 107 else (contract.ROLE_SPLIT, 20626)
+    case = make_case((129, 0, 65), (3, 257, 0), d_qk=512, d_v=512, dtype=getattr(torch, dtype_name), causal=causal, stats_layout=stats_layout, units="elements")
+    graph, refs = make_graph(case, *engine)
+    workspace = make_workspace(graph.get_workspace_size())
+    poison(case, workspace)
+    graph.execute(variant_pack(case, refs), workspace.tensor)
+    check_case(case, workspace)

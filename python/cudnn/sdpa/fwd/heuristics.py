@@ -62,7 +62,7 @@ from cudnn.frost.tile_dsl.constants import (
     SCHED_NATURAL,
 )
 from cudnn.sdpa.fwd import config_sm80 as _sm80_config
-from cudnn.sdpa.fwd.config_sm90 import d128_causal_route as _sm90_d128_causal_route
+from cudnn.sdpa.fwd.config_sm90 import d128_causal_route as _sm90_d128_causal_route, pack_group as sm90_pack_group
 from cudnn.sdpa.fwd.config_sm100 import (
     d256_mxfp8_pair_leg,
     FP8_DUAL_KV_STREAM_MAX_ROWS,
@@ -94,7 +94,7 @@ from cudnn.sdpa.fwd.config_sm107 import (
     supports_native_d64_pack,
 )
 from cudnn.sdpa.fwd import config_sm107 as _config_sm107
-from cudnn.sdpa.fwd.config_sm100 import sm100_bias_auto_cga, sm100_tile_n_pick
+from cudnn.sdpa.fwd.config_sm100 import SM100_BIAS_D_SHAPES, sm100_bias_auto_cga, sm100_tile_n_pick
 from cudnn.sdpa.fwd.config_sm120 import (
     D512_FLAVOR,
     DECODE_Q_TILES as _SM120_DECODE_Q_TILES,
@@ -139,6 +139,7 @@ from cudnn.sdpa.fwd.engines import (
     rubin_dense_d128_shared_leg,
     sm100_nonpaged_d128_thd_single_cta_leg,
     sm120_decode_tile,
+    sm90_packs_whole_group,
 )
 
 # Cells whose (tile_m, tile_n) choice _sm120_tiles makes.
@@ -2188,7 +2189,7 @@ def _auto_sched_cga(spec: EngineSpec, facts, *, split_kv: int, sched_policy: int
         bias_cga = sm107_bias_auto_cga(selected_shape[0], facts.s_kv, domain, pair=_pair) if selected_shape in bias_shapes else None
         if bias_cga is not None:
             return sched_policy, bias_cga
-    if caps.sm_lo == 100 and selected_shape is not None and facts.has_bias and caps.bias_d_shapes is not None and selected_shape in caps.bias_d_shapes:
+    if caps.sm_lo == 100 and selected_shape is not None and facts.has_bias and caps.bias_d_shapes is not None and selected_shape in SM100_BIAS_D_SHAPES:
         # The SM100 twin of the rule above at the SM100 budget (config_sm100.sm100_bias_auto_cga -- the arithmetic the row's
         # _bias_arm_decline and the adapter's _resident_arm_cga read, rule 8b'): the NARROWEST width whose resident block holds S_kv --
         # a D 64 bias graph lands on cga2 (its cga1 holds no block at 227 KiB), the 32-wide tile on its cga1.  No width holding it
@@ -2282,6 +2283,9 @@ def _auto_sched_cga(spec: EngineSpec, facts, *, split_kv: int, sched_policy: int
         return sched_policy, 1
     if selected_shape == (128, 128) and caps.sm_lo == 107 and (caps.is_fp8 or caps.is_mxfp8) and domain == frozenset({1, 2}):
         return sched_policy, 1
+    if selected_shape == (128, 128) and domain == frozenset({1, 2}) and caps.sm_lo == 100 and (facts.has_bias or facts.has_kv_mask):
+        # The masked softmax body of the 128-wide tile lives on the two-CTA multi-Q pipeline, at any Q row count.
+        return sched_policy, 2
     if selected_shape == (128, 128) and domain == frozenset({1, 2}) and not (facts.is_fp8 or facts.is_mxfp8):
         # The f16 SM100 and cc 10.7 rows: cga1 = the decode tile when one of its 128-row
         # tiles covers the head's Q rows, else the cga2 prefill pipeline.
@@ -2631,7 +2635,8 @@ def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs]
     if not caps.pack_gqa_requires_divisible or pack_gqa_requires_divisible(caps, facts, knobs):
         return caps.pack_gqa_requires_divisible
     g = facts.h_q // facts.h_kv if facts.h_kv else 0
-    if g <= 1 or tile_m % g == 0:
+    if g <= 1 or tile_m % g == 0 or caps.sm_lo == 90:
+        # SM90: the owner's decode / MTP band (config_sm90.packs_whole_group) is the preference too.
         return False
     if caps.sm_lo != 107:
         if not caps.is_fp8:
@@ -2684,9 +2689,11 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
         # SM90 runs one CTA per (Q tile, head, batch) and each walks the whole KV
-        # range, so cost is the CTA COUNT: pack when it needs fewer grid tiles.
+        # range, so cost is the CTA COUNT: pack when it needs fewer grid tiles. A
+        # packed tile holds tile_q // g whole tokens (a whole group that does not
+        # divide the tile leaves its tail rows dead).
         g = _pack_gqa_group(caps, facts, tile_m, True)
-        wins = _ceil_div(facts.s_q * g, tile_q) < _ceil_div(facts.s_q, tile_q) * g
+        wins = 0 < g <= tile_q and _ceil_div(facts.s_q, tile_q // g) < _ceil_div(facts.s_q, tile_q) * g
     else:
         wins = _pack_gqa_wins(facts, tile_q)
         if wins and not _requires_divisible(caps, facts, SdpaFwdKnobs(cga=cga, split_kv=split_kv)):
@@ -4132,7 +4139,9 @@ def _fallback_knobs(spec: EngineSpec, facts) -> SdpaFwdKnobs:
     )
 
 
-def select_sm100_d256_geometry_for_shape(s_q, pack_g, *, batch=None, h_q=None, s_kv=None, windowed=False, thd=False, prefolded=False, gated=False):
+def select_sm100_d256_geometry_for_shape(
+    s_q, pack_g, *, batch=None, h_q=None, s_kv=None, windowed=False, thd=False, prefolded=False, gated=False, kv_masked=False
+):
     """The sole SM100 half D256 implementation/Q-tile performance choice.
 
     Both the graph candidate generator and standalone auto use this result.
@@ -4142,7 +4151,8 @@ def select_sm100_d256_geometry_for_shape(s_q, pack_g, *, batch=None, h_q=None, s
     from .config_sm100 import decode_d256_q_tile, d256_wide_decode_launch
     from .kernels.sm100.d256_f16_contract import D256Geometry, LOOKAHEAD, SWAP_AB
 
-    if not (thd or prefolded or gated):
+    # A per-key kv_mask rides the lookahead body's masked softmax at any Q row count.
+    if not (thd or prefolded or gated or kv_masked):
         wide = batch is not None and h_q is not None and s_kv is not None and d256_wide_decode_launch(batch, h_q // pack_g, s_kv, windowed)
         q_tile = decode_d256_q_tile(s_q, pack_g, wide_launch=wide)
         if q_tile:
@@ -4161,6 +4171,7 @@ def select_sm100_d256_geometry(facts, pack_gqa=False, *, pack_g=None):
         thd=facts.thd,
         prefolded=facts.attn_scale_prefolded,
         gated=facts.has_epilogue_gate,
+        kv_masked=facts.has_kv_mask or facts.has_bias,
     )
 
 
@@ -4349,9 +4360,9 @@ def select_sm100_small_half_geometry(facts, knobs):
     split = knobs.split_kv or 1
     multi_q = resolve_sm100_half_multi_q_geometry(facts, knobs, d_flavor=flavor[0])
     cga = multi_q.cga
-    # Optional score outputs need the multi-Q epilogue. An omitted CGA must
-    # keep that legal default instead of selecting a body without the stores.
-    if knobs.cga is None and flavor == (128, 128) and not (facts.has_score_max or facts.has_score_sum_exp):
+    # Optional score outputs, a bias and a kv_mask need the multi-Q body. An omitted
+    # CGA must keep that legal default instead of selecting a body without them.
+    if knobs.cga is None and flavor == (128, 128) and not (facts.has_score_max or facts.has_score_sum_exp or facts.has_bias or facts.has_kv_mask):
         # The adapter enables ragged decode only for an explicit CGA1 request.
         # An omitted width retains the THD prefill default, even if the graph
         # would qualify for a separately requested split decode plan.
@@ -4508,6 +4519,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
     from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+    from .kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_bi_quad
     from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap
     from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead
 
@@ -4515,6 +4527,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     owners = {
         _sm90_bi.NAME: (_sm90_bi, 64, 64, _sm90_bi.split_domain),
         _sm100_bi.NAME: (_sm100_bi, 128, 128, _sm100_bi.split_domain),
+        _sm100_bi_quad.NAME: (_sm100_bi_quad, 128, 128, _sm100_bi_quad.split_domain),
         _sm100_bi_swap.NAME: (_sm100_bi_swap, _sm100_bi_swap.QUERY_TILE, 128, _sm100_bi_swap.split_domain),
         _sm100_bi_lookahead.NAME: (_sm100_bi_lookahead, _sm100_bi_lookahead.QUERY_TILE, 128, _sm100_bi_lookahead.split_domain),
     }
@@ -4538,9 +4551,22 @@ def _recommend_batch_invariant(kind, facts, offered):
         chunks = owner.chunk_count(facts) if split_domain(facts) else 1
         splits = [False]
         if chunks > 1:
-            # The swap-AB placement packs a KV head's whole group into one unit; the 128-row bodies pack a divisor of the tile.
-            pack_g = (facts.h_q // facts.h_kv if spec.name == _sm100_bi_swap.NAME else gcd(facts.h_q // facts.h_kv, tile_m)) if packs[0] else 1
-            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // tile_m)
+            g = facts.h_q // facts.h_kv
+            pack_g = 1
+            # Units count packed only when the engine serves the packed plan (the swap-AB body declines more live rows than
+            # it holds, e.g. a multi-token step at a wide group); otherwise the plans run the unpacked grid.
+            if packs[0] and mismatch(spec.capabilities, facts, SdpaFwdKnobs(pack_gqa=True)) is None:
+                # The launched group: the swap-AB placement packs a KV head's whole group into one unit, the SM90 body its
+                # launched group (whole on its MTP band), the 128-row bodies a divisor of the tile.
+                if spec.name == _sm100_bi_swap.NAME:
+                    pack_g = g
+                elif owner is _sm90_bi:
+                    pack_g = sm90_pack_group(g, sm90_packs_whole_group(facts), tile_m)
+                else:
+                    pack_g = gcd(g, tile_m)
+            # A whole SM90 group leaves tile_m % G dead rows per tile.
+            live_rows = tile_m - tile_m % pack_g if owner is _sm90_bi else tile_m
+            units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // live_rows)
             if 2 * units <= (facts.device_sm_count or 132):
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
@@ -4564,18 +4590,36 @@ def _recommend_batch_invariant(kind, facts, offered):
                     )
                     if mismatch(spec.capabilities, facts, knobs) is None:
                         out.append(PlanConfig(engine_id, knobs))
-    # The swap-AB placement exponentiates and merges only the live rows. It leads when a KV head's packed rows fit one
-    # unit and either the grid is small (its split leads), the single-Q body is exp-bound (D64 on cc 10.0), or the
-    # alternative is D256's lookahead pair, whose 128-row tiles a decode step leaves almost empty at any batch. A full
-    # grid at D128, or on cc 10.3, hides the single-Q body's dead rows behind its K/V traffic.
+    # A D64 decode-shaped unit leads with the quadrant placement: the single-Q body has one warp exponentiate every live
+    # row, and the quadrant placement spreads those exponentials over the four softmax warps. Elsewhere the swap-AB
+    # placement, which exponentiates and merges only the live rows, leads when a KV head's packed rows fit one unit and
+    # either the grid is small (its split leads) or the alternative is D256's lookahead pair, whose 128-row tiles a decode
+    # step leaves almost empty at any batch; at D128 a full grid hides the single-Q body's dead rows behind the K/V traffic.
     swap_id = offered.get(_sm100_bi_swap.NAME)
+    quad_id = offered.get(_sm100_bi_quad.NAME)
     lead = next((plan for plan in out if plan.engine_id == swap_id), None)
+
+    # Only a quadrant plan that keeps the GQA group leads: unpacked, it streams each KV head once per query head, which
+    # loses to the packed single-Q plan once the group's rows pass the quadrant's 32.
+    def quad_grouped(plan):
+        return plan.engine_id == quad_id and (facts.h_q == facts.h_kv or bool(plan.knobs.pack_gqa))
+
+    quad_leads = any(quad_grouped(plan) for plan in out)
     swap_leads = (
-        lead is not None
+        not quad_leads
+        and lead is not None
         and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
-        and (lead.knobs.kv_chunk_split or (facts.d_qk == 64 and tuple(facts.device_cc or ()) == (10, 0)) or facts.d_qk == 256)
+        and (bool(lead.knobs.kv_chunk_split) or facts.d_qk == 256)
     )
-    out.sort(key=lambda plan: (plan.engine_id == swap_id) != swap_leads)
+
+    def rank(plan):
+        if plan.engine_id == quad_id:
+            return 0 if quad_grouped(plan) else 3
+        if plan.engine_id == swap_id:
+            return 1 if swap_leads else 3
+        return 2
+
+    out.sort(key=rank)
     return out if kind == "A" else out[:1]
 
 

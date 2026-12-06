@@ -38,7 +38,7 @@ _E4M3, _BF16 = 0, 2
 # the port: a count that moves means an arm was added or dropped and the table (and this pin) must say so.
 _KERNELS = {
     ("f16", (128, 128)): ("d128_f16_multi_q/kernel.py", 3),  # + the resident-block bias / kv_mask arms' two sites (pre-masked tail, masked body)
-    ("f16", (192, 128)): ("d192_f16_multi_q/kernel.py", 5),
+    ("f16", (192, 128)): ("d192_f16_multi_q/kernel.py", 6),  # + the bias / kv_mask arm's masked body
     ("f16", (256, 256)): ("d256_f16_lookahead/kernel.py", 5),  # fused correction masks its P1 slice independently; + the BI fold's two S halves
     ("f16", (512, 512)): ("d512_f16_role_split/kernel.py", 1),
     ("fp8", (128, 128)): ("d128_fp8_multi_q/kernel.py", 1),
@@ -50,7 +50,7 @@ _KERNELS = {
     ("mxfp8", (256, 256)): ("d256_mxfp8_single_q/kernel.py", 3),
     ("mxfp8", (512, 512)): ("d512_mxfp8_slice_recompute/kernel.py", 3),
     ("mxfp8_swa", (512, 512)): ("d512_mxfp8_retained_p/kernel.py", 3),  # exact top-left SWA of one KV tile, unsplit
-    ("decode", (128, 128)): ("d128_f16_single_q/kernel.py", 2),  # the key-sharded softmax arm of the d64 quadrant tile (``QUAD``) is the second site
+    ("decode", (128, 128)): ("d128_f16_single_q/kernel.py", 3),  # + the key-sharded softmax arms of ``QUAD`` and ``BI and QUAD``
     ("bwd", (512, 512)): ("d512_f16_role_split/kernel.py", 1),
 }
 _KERNEL_IDS = [f"{k}-d{f[0]}" if f[0] == f[1] else f"{k}-d{f[0]}x{f[1]}" for k, f in _KERNELS]
