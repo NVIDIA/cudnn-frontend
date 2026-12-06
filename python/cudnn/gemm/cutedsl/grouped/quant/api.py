@@ -44,6 +44,7 @@ from ..backend_utils import (
     wrapper_operand_meta,
     block_scaled_sfd_tensors,
     row_major_layout,
+    reject_rubin_streaming_options,
     reject_streaming_options,
     streaming_kernel_options,
     streaming_needs_static_shapes,
@@ -142,7 +143,7 @@ class GroupedGemmQuantSm100(APIBase):
 
         ``streaming_output_notify`` (a ``StreamingOutputNotifyConfig``), ``use_pdl`` and
         ``launch_pdl_dependents_at_entry`` are the SM100 streaming output options (dense weights,
-        ``use_dynamic_sched``, BF16 D without SFD or amax); see
+        ``use_dynamic_sched``, BF16 D without SFD or amax; not on SM107 yet); see
         docs/operations/moe/streaming_signal_contract.md (sections 4b and 4c). With
         ``streaming_output_notify`` ``execute`` takes the caller-owned ``streaming_signal_workspace``.
 
@@ -299,7 +300,7 @@ class GroupedGemmQuantSm100(APIBase):
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
         )
         if self._is_rubin_kernel:
-            reject_streaming_options(self.streaming_options, "on Rubin (SM107)")
+            reject_rubin_streaming_options(self.streaming_options, "quant")
         self.streaming_workspace_bytes = (
             streaming_output_notify_offsets(streaming_output_notify=streaming_output_notify)["total_bytes"]
             if "streaming_output_notify" in self.streaming_options

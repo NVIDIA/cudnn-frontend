@@ -9,13 +9,21 @@ streaming keywords; only the chunk consumer is a test kernel.
 Kinds (K = 512, cluster (2, 1) with the 2-CTA 256 x 256 tile unless ``one_cta``, dense weights, dynamic scheduler):
 
 - "quant": the MXFP8 MoE quant GEMM (FC2), A [rows, K] x B [E, N, K] -> BF16 D [rows, N]; N_CHUNK output notify.
-- "glu": the MXFP8 SwiGLU GEMM (FC1), N = gate and up -> BF16 C [rows, N] and D [rows, N / 2]; the input signal.
+- "glu": the MXFP8 SwiGLU GEMM (FC1), N = gate and up -> BF16 C [rows, N] and D [rows, N / 2] (on SM107 an E4M3 D with
+  its row scales, ``glu_d_dtype``); the input signal.
 - "dglu_bf16", "dglu": the BF16 and MXFP8 dSwiGLU GEMMs, dY [rows, K] x W2 [E, N, K] with the saved C [rows, 2N] ->
   D [rows, 2N] (BF16; the MXFP8 one E4M3 row and column quantized, with their E8M0 scales) and dprob [rows]
   (``deterministic=True``: reduced from per-N-tile slots); the input signal.
 
+On SM107 the same wrappers run the Rubin twins of "glu" and "dglu" (with ``compact_sfa_sf_warp`` they read the compact
+rows in the 128-lane SFA TMEM layout, no SF warp); "quant" skips there (no N_CHUNK yet).  The Rubin dGLU takes
+``deterministic=True`` too (one dprob slot per N tile), so dprob is compared byte for byte on both, except with
+``use_pdl`` (atomic, within ``ATOMIC_DPROB_TOLERANCE``).
+
 MXFP8 operands are E4M3 codes with E8M0 exponents, kept row-major (``a_exp``, ``b_exp``) and as the swizzled SF atoms
-(``sfa``, ``sfb``, the wrappers' flat scale buffers); with ``compact_sfa_sf_warp`` the wrapper takes ``a_exp``.
+(``sfa``, ``sfb``, the wrappers' flat scale buffers); with ``compact_sfa_sf_warp`` the wrapper takes ``a_exp``.  A
+problem of the "nvfp4" recipe (variants with the "nvfp4_" prefix; the Rubin GLU only) holds E2M1 codes with E4M3 scales
+in the same fields.
 
 The signal workspace is caller-owned: sized by ``streaming_signal_workspace_offsets`` (or for N_CHUNK
 ``streaming_output_notify_offsets``) and reset by ``reset_streaming_signal_workspace``, all kernel-free.
@@ -33,6 +41,8 @@ from gemm.cutedsl.test_grouped_gemm_streaming_signal import levels, release_orde
 
 HIDDEN = 512
 SF_VEC_SIZE = 32
+#: Scale-factor vector size by recipe.
+SF_VEC_SIZES = {"mxfp8": SF_VEC_SIZE, "nvfp4": 16}
 #: Scale-factor atom: 128 rows x 4 scales, 512 bytes (tcgen05 block-scaled MMA layout).
 SF_ATOM_COLS = 4
 #: NaN as an E4M3 code, in both bytes of a BF16 and as an E8M0 scale: a tile read before its producer wrote it carries
@@ -61,10 +71,21 @@ def is_rubin():
 
 
 def require_kind(kind):
-    """Skip what this GPU's GEMM of ``kind`` does not take: the streaming options are SM100-only (the Rubin wrappers
-    raise ``NotImplementedError``)."""
-    if is_rubin():
-        pytest.skip("the streaming options are SM100-only (the SM107 wrappers reject them)")
+    """Skip what this GPU's GEMM of ``kind`` does not take: on SM107 the quant GEMM's N_CHUNK."""
+    if is_rubin() and kind == "quant":
+        pytest.skip("N_CHUNK on the SM107 (Rubin) quant GEMM is not wired yet")
+
+
+def require_recipe(kind, recipe):
+    """Skip a recipe this GPU's GEMM of ``kind`` does not take through the streaming options: NVFP4 on the Rubin GLU
+    only."""
+    if recipe == "nvfp4" and not (kind == "glu" and is_rubin()):
+        pytest.skip("NVFP4 streaming signal cases: the SM107 (Rubin) GLU only")
+
+
+def variant_recipe(variant):
+    """The recipe a variant runs: "nvfp4" with the "nvfp4_" prefix, else "mxfp8"."""
+    return "nvfp4" if variant.startswith("nvfp4_") else "mxfp8"
 
 
 # ---- Problems ----
@@ -82,9 +103,9 @@ def unswizzle_sf(atoms, rows, cols):
     return atoms.view(torch.uint8).reshape(rows // 128, cols // 4, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(rows, cols)
 
 
-def sf_cols(k):
+def sf_cols(k, sf_vec_size=SF_VEC_SIZE):
     """Scale columns per row, padded to whole atoms."""
-    return -(-k // (SF_VEC_SIZE * SF_ATOM_COLS)) * SF_ATOM_COLS
+    return -(-k // (sf_vec_size * SF_ATOM_COLS)) * SF_ATOM_COLS
 
 
 def mxfp8_codes(rows, k, generator):
@@ -95,10 +116,22 @@ def mxfp8_codes(rows, k, generator):
     return codes, exponents
 
 
+def nvfp4_codes(rows, k, generator):
+    """E2M1 codes [rows, k] (two per byte; every byte is two finite codes) and E4M3 scales [rows, sf_cols(k, 16)]
+    (2^-3 .. 2^3, the byte (e + 7) << 3; padding columns 2^0)."""
+    sf_vec_size = SF_VEC_SIZES["nvfp4"]
+    codes = torch.randint(0, 256, (rows, k // 2), generator=generator, device="cuda", dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    scales = torch.full((rows, sf_cols(k, sf_vec_size)), 7 << 3, dtype=torch.uint8, device="cuda")
+    scales[:, : k // sf_vec_size] = torch.randint(4, 11, (rows, k // sf_vec_size), generator=generator, device="cuda", dtype=torch.uint8) << 3
+    return codes, scales
+
+
 def complete(problem):
     """The derived fields: offsets (inclusive row ends, a 16-byte aligned copy of ``layout[1:]``), sizes and the swizzled
     SF atoms."""
     experts, n, k = problem["b"].shape
+    if problem.get("recipe") == "nvfp4":
+        k *= 2  # two E2M1 codes per byte
     problem.update(offsets=problem["layout"][1:].clone(), rows=problem["a"].shape[0], n=n, k=k)
     if "a_exp" in problem:
         problem["sfa"] = swizzle_sf(problem["a_exp"])
@@ -106,10 +139,13 @@ def complete(problem):
     return problem
 
 
-def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0):
+def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0, recipe="mxfp8", require=True):
     """Expert-major rows padded to ROWS_ALIGNMENT (padding rows hold data too): A [rows, k], B [experts, n, k], alpha,
-    prob [rows, 1, 1]; MXFP8 exponents ``a_exp`` [rows, sf_cols(k)] and ``b_exp`` [experts, n, sf_cols(k)]; the dGLU's C
-    [rows, 2n] and beta [experts]."""
+    prob [rows, 1, 1]; the scale bytes ``a_exp`` [rows, sf_cols(k)] and ``b_exp`` [experts, n, sf_cols(k)] (MXFP8: E8M0
+    exponents; NVFP4: E4M3 scales); the dGLU's C [rows, 2n] and beta [experts].  ``require=False`` builds a recipe this
+    GPU's GEMM does not take with the streaming options (the rejection tests)."""
+    if require:
+        require_recipe(kind, recipe)
     n = n or N[kind]
     experts = len(tokens_per_expert)
     if kind == "dglu_bf16":
@@ -117,13 +153,15 @@ def make_problem(kind, tokens_per_expert, n=None, k=HIDDEN, seed=0):
     else:
         generator = torch.Generator(device="cuda").manual_seed(seed)
         rows = max(sum(padded(tokens) for tokens in tokens_per_expert), ROWS_ALIGNMENT)
-        a, a_exp = mxfp8_codes(rows, k, generator)
-        b, b_exp = mxfp8_codes(experts * n, k, generator)
+        codes = nvfp4_codes if recipe == "nvfp4" else mxfp8_codes
+        a, a_exp = codes(rows, k, generator)
+        b, b_exp = codes(experts * n, k, generator)
         layout = torch.zeros(experts + 1, device="cuda", dtype=torch.int32)
         layout[1:] = torch.tensor([padded(tokens) for tokens in tokens_per_expert], device="cuda", dtype=torch.int64).cumsum(0).to(torch.int32)
         alpha = torch.rand(experts, generator=generator, device="cuda") + 0.5
         prob = torch.rand(rows, 1, 1, generator=generator, device="cuda")
-        problem = dict(a=a, a_exp=a_exp, b=b.view(experts, n, k), b_exp=b_exp.view(experts, n, -1), layout=layout, alpha=alpha, prob=prob)
+        problem = dict(a=a, a_exp=a_exp, b=b.view(experts, n, -1), b_exp=b_exp.view(experts, n, -1), layout=layout, alpha=alpha, prob=prob)
+    problem["recipe"] = recipe
     if kind.startswith("dglu"):
         generator = torch.Generator(device="cuda").manual_seed(seed + 1000)
         problem["c"] = (torch.randn(problem["a"].shape[0], 2 * n, generator=generator, device="cuda") * 2).to(torch.bfloat16)
@@ -149,8 +187,9 @@ def variant_options(kind, problem, variant):
     """Wrapper keywords of an input-signal ``variant``: "signal" (one flag per M tile), "trigger" (the signal and
     ``trigger_options``), "entry" (the entry trigger alone, on the stock dynamic scheduler: without use_pdl, which the
     scheduler counter reset would be the primary of); a "compact" prefix adds ``compact_sfa_sf_warp`` ("compact" alone: on
-    the stock dynamic scheduler)."""
+    the stock dynamic scheduler), before which an "nvfp4_" prefix names the recipe (``variant_recipe``, the problem's)."""
     options = {}
+    variant = variant.removeprefix("nvfp4_")
     if variant.startswith("compact"):
         options["compact_sfa_sf_warp"] = True
     if variant.endswith(("signal", "trigger")):
@@ -194,6 +233,17 @@ def e8m0(x):
     return x.view(torch.float8_e8m0fnu)
 
 
+def glu_d_dtype(problem):
+    """The GLU's D: BF16, except E4M3 for MXFP8 on SM107, where compact SFA rows need an FP8 D (with a 16-bit D the SFD
+    outputs the MXFP8 recipe writes leave too few A/B stages), so every SM107 MXFP8 GLU case uses one."""
+    return torch.float8_e4m3fn if is_rubin() and problem["recipe"] == "mxfp8" else torch.bfloat16
+
+
+def scales(problem, x):
+    """The scale bytes ``x`` of ``problem`` as its recipe's scale type (MXFP8: E8M0; NVFP4: E4M3)."""
+    return x.view(torch.float8_e4m3fn) if problem.get("recipe") == "nvfp4" else e8m0(x)
+
+
 def discrete_weights(problem):
     """Wrapper keywords of per-expert B (and SFB) pointer tables for discrete weights; ``problem`` keeps the pointed-to
     copies alive."""
@@ -201,9 +251,9 @@ def discrete_weights(problem):
     weights = [problem["b"][e].contiguous() for e in range(experts)]
     options = dict(b_ptrs=torch.tensor([w.data_ptr() for w in weights], device="cuda", dtype=torch.int64), n=n, b_dtype=problem["b"].dtype)
     if "sfb" in problem:
-        scales = list(e8m0(problem["sfb"]).chunk(experts))
-        weights += scales
-        options["sfb_ptrs"] = torch.tensor([s.data_ptr() for s in scales], device="cuda", dtype=torch.int64)
+        expert_scales = list(scales(problem, problem["sfb"]).chunk(experts))
+        weights += expert_scales
+        options["sfb_ptrs"] = torch.tensor([s.data_ptr() for s in expert_scales], device="cuda", dtype=torch.int64)
     problem["discrete_weights"] = weights
     return options
 
@@ -211,10 +261,12 @@ def discrete_weights(problem):
 class Gemm:
     """One wrapper configuration of ``kind``.  ``options`` are the wrapper's streaming keywords (and any other wrapper
     keyword: the rejection tests); ``clusters`` caps the persistent grid; ``deterministic`` (the dGLU) defaults to True,
-    and to False with ``use_pdl``, whose dprob is then accumulated atomically into the caller's zeroed buffer."""
+    and to False with ``use_pdl``, whose dprob is then accumulated atomically into the caller's zeroed buffer.  The recipe is the problem's.  ``require=False`` builds a GEMM this GPU does not take (the rejection
+    tests)."""
 
-    def __init__(self, kind, experts, one_cta=False, clusters=None, **options):
-        require_kind(kind)
+    def __init__(self, kind, experts, one_cta=False, clusters=None, require=True, **options):
+        if require:
+            require_kind(kind)
         self.kind, self.experts, self.one_cta, self.clusters = kind, experts, one_cta, clusters
         self.use_pdl = bool(options.get("use_pdl"))
         if kind.startswith("dglu"):
@@ -277,26 +329,26 @@ class Gemm:
             current_stream=cu_stream(stream),
         )
         if kind != "dglu_bf16":
-            kwargs.update(sfa_tensor=e8m0(problem["a_exp"] if self.compact else problem["sfa"]), sf_vec_size=SF_VEC_SIZE)
-        if kind in ("glu", "dglu"):
-            # The block-scaled GLU and dGLU always quantize D (the BF16 D of the GLU too, whose SFD is not compared).
+            kwargs.update(sfa_tensor=scales(problem, problem["a_exp"] if self.compact else problem["sfa"]), sf_vec_size=SF_VEC_SIZES[problem["recipe"]])
+        if kind in ("glu", "dglu") and problem["recipe"] == "mxfp8":
+            # The MXFP8 GLU and dGLU always quantize D (the BF16 D of the GLU too, whose SFD is not compared).
             kwargs["norm_const_tensor"] = torch.ones(1, device="cuda", dtype=torch.float32)
         if "b_ptrs" not in self.options:
             kwargs["b_tensor"] = problem["b"]
             if "sfb" in problem:
-                kwargs["sfb_tensor"] = e8m0(problem["sfb"])
+                kwargs["sfb_tensor"] = scales(problem, problem["sfb"])
         if kind == "quant":
             wrapper = grouped_gemm_quant_wrapper_sm100
             kwargs.update(d_dtype=torch.bfloat16, d_tensor=d, generate_amax=False)
         elif kind == "glu":
             wrapper = grouped_gemm_glu_wrapper_sm100
-            kwargs.update(c_dtype=torch.bfloat16, d_dtype=torch.bfloat16, generate_c=True, act_func="swiglu")
+            kwargs.update(c_dtype=torch.bfloat16, d_dtype=glu_d_dtype(problem), generate_c=True, act_func="swiglu")
         else:
             wrapper = grouped_gemm_dglu_wrapper_sm100
             kwargs.update(
                 c_tensor=problem["c"],
                 beta_tensor=problem["beta"],
-                d_dtype=torch.float8_e4m3fn if kind == "dglu" else torch.bfloat16,
+                d_dtype=torch.float8_e4m3fn if kind == "dglu" and problem["recipe"] == "mxfp8" else torch.bfloat16,
                 act_func="dswiglu",
             )
         # The configuration's keywords last: they override the defaults above (the rejection tests).
@@ -319,9 +371,12 @@ class Gemm:
             named = {"d": result["d_tensor"]}
         elif kind == "glu":
             named = {"c": result["c_tensor"], "d": result["d_tensor"]}
+            if glu_d_dtype(problem) != torch.bfloat16:
+                m, n_out = result["d_tensor"].shape[:2]
+                named["sfd_row"] = unswizzle_sf(result["sfd_row_tensor"], m, n_out // SF_VEC_SIZE)
         else:
             named = {"d": result["d_row_tensor"], "dprob": result["dprob_tensor"].view(-1)}
-            if kind == "dglu":
+            if kind == "dglu" and problem["recipe"] == "mxfp8":
                 m, two_n = result["d_row_tensor"].shape
                 named["sfd_row"] = unswizzle_sf(result["sfd_row_tensor"], m, two_n // SF_VEC_SIZE)
                 if result["sfd_col_tensor"] is not None:  # generate_d_col=False leaves out D col and its scales
@@ -421,7 +476,7 @@ def pack(bank, packing):
                 target_rows.append(slice(begin, end))
             begin = end
         layout[slot + 1] = begin
-    packed["layout"] = layout
+    packed.update(layout=layout, recipe=bank["recipe"])
     return complete(packed), target_rows
 
 
@@ -441,12 +496,12 @@ def notify_config(d_cols, chunk, clusters_beside_consumer=1, caller_reset=False)
     )
 
 
-def notify_gemm(experts, d_cols, chunk, one_cta=False, clusters_beside_consumer=1, caller_reset=False, clusters=None, **options):
+def notify_gemm(experts, d_cols, chunk, one_cta=False, clusters_beside_consumer=1, caller_reset=False, clusters=None, require=True, **options):
     """The quant GEMM with N_CHUNK output notify over D's ``d_cols`` columns in chunks of ``chunk``; ``options`` override
     the wrapper keywords (the dependent launch at entry by default; the rejection tests)."""
     options = {"launch_pdl_dependents_at_entry": True, **options}
     notify = notify_config(d_cols, chunk, clusters_beside_consumer, caller_reset)
-    return Gemm("quant", experts, one_cta, clusters, streaming_output_notify=notify, **options)
+    return Gemm("quant", experts, one_cta, clusters, require, streaming_output_notify=notify, **options)
 
 
 def cluster_id(one_cta):
@@ -604,7 +659,7 @@ def poison_inputs(problem, late):
 def produce_tiles(problem, final, late, signal, order):
     """The fake producer, enqueued on the current stream: per M tile in ``order``, write the late operands' rows and SFA
     bytes (``[t * 256 * Kc, (t + 1) * 256 * Kc)`` of the atoms, and the compact rows), then ``signal[t] = t``."""
-    sf_bytes = ROWS_ALIGNMENT * sf_cols(problem["k"])
+    sf_bytes = ROWS_ALIGNMENT * sf_cols(problem["k"], SF_VEC_SIZES[problem["recipe"]])
     for tile in order:
         rows = slice(tile * ROWS_ALIGNMENT, (tile + 1) * ROWS_ALIGNMENT)
         if late in ("a", "both"):
@@ -621,7 +676,7 @@ def producer_case(kind, variant, routing):
     ``device_layout``, the layout -1; a producer stream writes them tile by tile in order, in reverse and in a seeded
     random order.  Returns (gemm, the stock scheduler's outputs, {order: outputs})."""
     tokens = ROUTINGS[routing]
-    problem = make_problem(kind, tokens, seed=7)
+    problem = make_problem(kind, tokens, seed=7, recipe=variant_recipe(variant))
     expected, _ = stock(kind, len(tokens))(problem)
     # A few clusters only, so the producer finds free SMs while the GEMM waits.
     gemm = Gemm(kind, len(tokens), clusters=4, **variant_options(kind, problem, variant))
