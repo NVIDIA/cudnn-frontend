@@ -124,13 +124,14 @@ from cudnn.frost.tile_dsl.mma import mma_ss
 from cudnn.frost.tile_dsl.tma import tma_load_tile
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
-from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_PADDED, MASK_SWA, compute_kv_loop_bounds, swa_first_page
+from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_PADDED, MASK_SWA, compute_kv_loop_bounds
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16
 from cudnn.frost.tile_dsl import fp_rn
 from cudnn.frost.tile_dsl.tma import st_shared_v4
 from cudnn.sdpa.fwd.kernels.sm100 import bi_arith
 from cudnn.sdpa.fwd.kernels._common_blackwell import row_max_for_exp2, sdpa_operand_tensors
 from cudnn.sdpa.fwd.kernels._load_stage import GATHER_CONSUMER_FENCE, PagedSource, Ring, gather_k_ahead_of_v, gather_key_stride
+from cudnn.frost.tile_dsl.mask import swa_first_page
 from cudnn.sdpa.fwd.kernels.sm100.split_combine import G_LEAN_SMALL as _FOLD_MAX_SPLITS, lean_fold_quad, lean_fold_stats
 
 if CFG.DTYPE_QKV == 2:
