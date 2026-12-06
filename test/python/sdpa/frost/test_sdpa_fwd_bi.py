@@ -799,6 +799,24 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
     assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
 
 
+@pytest.mark.L1
+@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's ascending fixup")
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("chunks", [32, 33])
+def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
+    """The ordered fixup folds up to 32 chunks within a warp and more with the block scan: a one-request decode over 32
+    and over 33 chunks stores the fused plan's bytes under every split plan."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, lengths=(chunks * 512,))
+    run = _dense(reqs, [(0, chunks * 512 - 1, chunks * 512)], d, dtype, page=64)
+    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1]
+    fused = [p for p in run.plans if p not in split]
+    assert split and fused, run.plans
+    reference = run.launch(fused[0])
+    for plan in split:
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
 @pytest.mark.L0
 @pytest.mark.skipif(_SM != 90, reason="the whole-group pack belongs to the SM90 three-WG body")
 @pytest.mark.parametrize("h_q", [10, 12], ids=["g5", "g6"])
