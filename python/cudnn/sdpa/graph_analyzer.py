@@ -350,6 +350,11 @@ class SdpaGraphFacts:
     # the host at execute.  The scores use attn_scale * descale_k; O is multiplied by descale_v before its one rounding.
     kv_descale_k_t: Any = None
     kv_descale_v_t: Any = None
+    # FP4_E2M1 K / V's E4M3 block scales (python-only inputs; K / V dims with D -> D / 16, addressed like K / V), and
+    # whether the V scales use the 4-token in-page swizzle (``block_descale_v_layout="token_swizzle_4"``).
+    kv_block_descale_k_t: Any = None
+    kv_block_descale_v_t: Any = None
+    kv_block_descale_v_swizzled: bool = False
     kv_mask_dim: tuple = ()
     kv_mask_stride: tuple = ()
     kv_mask_dtype: Optional[Any] = None
@@ -825,12 +830,15 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     if _fp8_family and (dsc_q is None or dsc_k is None or dsc_v is None):
         op = "sdpa_mxfp8_backward" if is_mxfp8_bwd else "sdpa_mxfp8" if is_mxfp8 else "sdpa_fp8_backward" if is_fp8_bwd else "sdpa_fp8"
         return _invalid(f"{op} requires descale_q / descale_k / descale_v")
-    kv_dsc_k = kv_dsc_v = None
+    kv_dsc_k = kv_dsc_v = kv_bdsc_k = kv_bdsc_v = None
+    kv_bdsc_v_swizzled = False
     if not _fp8_family and not is_backward:
-        low_bit_reason = validate_low_bit_kv(q, k, v, dsc_k, dsc_v)
+        bdsc_k, bdsc_v, bdsc_v_layout = rec.get("block_descale_k"), rec.get("block_descale_v"), rec.get("block_descale_v_layout")
+        low_bit_reason = validate_low_bit_kv(q, k, v, dsc_k, dsc_v, bdsc_k, bdsc_v, bdsc_v_layout, page_size)
         if low_bit_reason is not None:
             return _invalid(low_bit_reason)
-        kv_dsc_k, kv_dsc_v = dsc_k, dsc_v
+        kv_dsc_k, kv_dsc_v, kv_bdsc_k, kv_bdsc_v = dsc_k, dsc_v, bdsc_k, bdsc_v
+        kv_bdsc_v_swizzled = bdsc_v_layout == "token_swizzle_4"
     # The MXFP8 backward additionally carries one block-scale tensor per
     # transposed payload and for dO (see the port table in _pygraph.py).
     dsc_q_T, dsc_k_T, dsc_dO, dsc_dO_T = (rec.get(n) for n in ("descale_q_T", "descale_k_T", "descale_dO", "descale_dO_T"))
@@ -1057,6 +1065,9 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         kv_mask_t=kv_mask,
         kv_descale_k_t=kv_dsc_k,
         kv_descale_v_t=kv_dsc_v,
+        kv_block_descale_k_t=kv_bdsc_k,
+        kv_block_descale_v_t=kv_bdsc_v,
+        kv_block_descale_v_swizzled=kv_bdsc_v_swizzled,
         kv_mask_dim=kv_mask_dim,
         kv_mask_stride=kv_mask_stride,
         kv_mask_dtype=kv_mask_dtype,
@@ -1236,29 +1247,49 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
 
 # Low-bit K/V storage on ``graph.sdpa`` (16-bit MMA; FP8 MMA is ``sdpa_fp8``). The K/V dtype is read from the K / V
 # tensors and a scale's granularity from its shape; there is no mode flag.
-_LOW_BIT_KV = (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
+_FP8_KV = (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
+_LOW_BIT_KV = _FP8_KV + (cudnn.data_type.FP4_E2M1,)
 _HALF = (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+_BLOCK_DESCALE_LAYOUTS = ("linear", "token_swizzle_4")
+_NVFP4_BLOCK = 16
 
 
-def validate_low_bit_kv(q, k, v, descale_k, descale_v) -> Optional[str]:
+def validate_low_bit_kv(
+    q, k, v, descale_k, descale_v, block_descale_k=None, block_descale_v=None, block_descale_v_layout=None, page_size: int = 0
+) -> Optional[str]:
     """Every graph-contract rule for low-bit K/V on a ``graph.sdpa`` forward; the refusal reason (naming the operand), or None.
 
     ============================  ==============================  ===========================================
-    K / V dtype (both the same)   ``descale_k`` / ``descale_v``   granularity (from the scale's shape)
+    K / V dtype (both the same)   scales                          granularity (from the scale's shape)
     ============================  ==============================  ===========================================
-    Q's dtype (FP16 / BF16)       must be unset                   --
-    FP8_E4M3 / FP8_E5M2           optional, each independently    per tensor: (1, 1, 1, 1) pass-by-value FLOAT,
-                                  (unset = 1)                     positive and finite at execute
+    Q's dtype (FP16 / BF16)       none                            --
+    FP8_E4M3 / FP8_E5M2           ``descale_k`` / ``descale_v``:  per tensor: (1, 1, 1, 1) pass-by-value FLOAT,
+                                  optional, each independently    positive and finite at execute
+                                  (unset = 1)
+    FP4_E2M1                      ``descale_k`` / ``descale_v``:  per tensor, as above
+                                  required (1.0 allowed)
+                                  ``block_descale_k`` /           FP8_E4M3, the K / V dims with D -> D / 16 (one
+                                  ``block_descale_v``: required   scale per 16 elements along D), addressed like
+                                                                  K / V (same page tables when paged)
     ============================  ==============================  ===========================================
 
-    Q and O are FP16 / BF16: the MMA is 16-bit and low-bit K / V are widened exactly into it. A graph whose Q is FP8
-    belongs on ``sdpa_fp8`` (FP8 MMA). Which engines serve a valid graph (head dims, arch, phases) is the engines'
-    capability rows, not this function."""
+    ``block_descale_v_layout`` (FP4_E2M1 only): ``"linear"`` (unset) or ``"token_swizzle_4"``, the 4-token swizzle of
+    the V scales inside a page (paged only, page size a multiple of 4). The scale bytes cannot tell the two apart.
+
+    Q and O are FP16 / BF16: the MMA is 16-bit and low-bit K / V are widened exactly into it (an FP4 value times its
+    E4M3 block scale has at most 6 significant bits). A graph whose Q is FP8 belongs on ``sdpa_fp8`` (FP8 MMA). Which
+    engines serve a valid graph (head dims, arch, phases) is the engines' capability rows, not this function."""
     k_dt, v_dt = k.get_data_type(), v.get_data_type()
     low_bit = k_dt in _LOW_BIT_KV or v_dt in _LOW_BIT_KV
+    nvfp4 = low_bit and k_dt == v_dt == cudnn.data_type.FP4_E2M1
+    if not low_bit and (descale_k is not None or descale_v is not None):
+        return "descale_k / descale_v apply to low-bit (FP8 / FP4) K / V only"
+    if not nvfp4:
+        if block_descale_k is not None or block_descale_v is not None:
+            return "block_descale_k / block_descale_v apply to FP4_E2M1 K / V only"
+        if block_descale_v_layout is not None:
+            return "block_descale_v_layout applies to FP4_E2M1 K / V only"
     if not low_bit:
-        if descale_k is not None or descale_v is not None:
-            return "descale_k / descale_v apply to low-bit (FP8) K / V only"
         return None
     if k_dt != v_dt:
         return f"low-bit K / V dtypes must match; got K {k_dt} and V {v_dt}"
@@ -1266,11 +1297,31 @@ def validate_low_bit_kv(q, k, v, descale_k, descale_v) -> Optional[str]:
         return "low-bit K / V on sdpa need FP16 / BF16 Q (16-bit MMA); an FP8 Q graph is sdpa_fp8"
     for name, t in (("descale_k", descale_k), ("descale_v", descale_v)):
         if t is None:
+            if nvfp4:
+                return f"{name} is required with FP4_E2M1 K / V (the per-tensor global scale; 1.0 allowed)"
             continue
         if not all(int(d) == 1 for d in t.get_dim()):
             return f"{name}: only per-tensor (1, 1, 1, 1) scales are supported; got dims {tuple(t.get_dim())}"
         if not _host_fp32_scalar(t):
             return f"{name} must be a pass-by-value FLOAT (1, 1, 1, 1) scalar"
+    if not nvfp4:
+        return None
+    for name, t, kv in (("block_descale_k", block_descale_k, k), ("block_descale_v", block_descale_v, v)):
+        if t is None:
+            return f"{name} is required with FP4_E2M1 K / V (FP8_E4M3, one scale per {_NVFP4_BLOCK} elements along D)"
+        if t.get_data_type() != cudnn.data_type.FP8_E4M3:
+            return f"{name} must be FP8_E4M3; got {t.get_data_type()}"
+        kv_dim = tuple(int(d) for d in kv.get_dim())
+        if kv_dim[-1] % _NVFP4_BLOCK:
+            return f"{name}: FP4_E2M1 head dim must be a multiple of {_NVFP4_BLOCK}; got {kv_dim[-1]}"
+        want = kv_dim[:-1] + (kv_dim[-1] // _NVFP4_BLOCK,)
+        got = tuple(int(d) for d in t.get_dim())
+        if got != want:
+            return f"{name}: dims must be the {'K' if kv is k else 'V'} dims with D -> D / {_NVFP4_BLOCK} = {want}; got {got}"
+    if block_descale_v_layout not in (None,) + _BLOCK_DESCALE_LAYOUTS:
+        return f"block_descale_v_layout must be one of {_BLOCK_DESCALE_LAYOUTS}; got {block_descale_v_layout!r}"
+    if block_descale_v_layout == "token_swizzle_4" and (page_size <= 0 or page_size % 4):
+        return f"block_descale_v_layout='token_swizzle_4' needs a paged K / V cache with page size % 4 == 0; got page size {page_size or None}"
     return None
 
 

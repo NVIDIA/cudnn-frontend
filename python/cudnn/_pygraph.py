@@ -4915,7 +4915,7 @@ _CAPTURED_OPS = {
         # states that the caller pre-multiplied Q by attn_scale * log2(e): the
         # engine applies no softmax scale (attn_scale must stay unset); False
         # counts as unset.  Served by the cc 10.7 python engines only.
-        python_only_attrs=("softmax_precision", "attn_scale_prefolded"),
+        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "block_descale_v_layout"),
         # ``kv_mask``: a per-key mask ``(1|B, 1, 1, S_kv)`` (broadcast over the heads
         # and the query rows) the backend has no field for -- an INPUT python engines
         # fold in-kernel; a graph that binds it is python-engines-only (see
@@ -4928,7 +4928,10 @@ _CAPTURED_OPS = {
         # (pass-by-value FLOAT (1, 1, 1, 1) scalars): the scores use
         # attn_scale * descale_k and O is multiplied by descale_v before its one
         # rounding.  Unset keeps the pre-folded contract (scale folded by the caller).
-        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v"),
+        # ``block_descale_k`` / ``block_descale_v``: FP4_E2M1 K / V's E4M3 block scales
+        # (one per 16 elements along D); ``block_descale_v_layout`` (attr) names the
+        # V scales' in-page layout.  Rules: graph_analyzer.validate_low_bit_kv.
+        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v", "block_descale_k", "block_descale_v"),
     ),
     "sdpa_backward": dict(
         node_type=NodeType.SDPA_BWD,

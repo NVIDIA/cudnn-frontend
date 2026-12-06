@@ -1231,6 +1231,60 @@ def test_fp8_kv_descales_refused(case):
         g.check_support()
 
 
+def _nvfp4_graph(case):
+    """A small dense FP4_E2M1 K / V graph, well formed except for what ``case`` breaks."""
+    d, s_kv = 128, 64
+    fp4, e4m3, f32 = cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3, cudnn.data_type.FLOAT
+    kv_io = cudnn.data_type.FP8_E4M3 if case.startswith("fp8_kv") else fp4
+    g = _graph(torch.bfloat16)
+    q = g.tensor(dim=[2, H_Q, 64, d], stride=[64 * H_Q * d, d, H_Q * d, 1], data_type=cudnn.data_type.BFLOAT16)
+    k, v = (g.tensor(dim=[2, H_KV, s_kv, d], stride=[s_kv * H_KV * d, d, H_KV * d, 1], data_type=kv_io) for _ in range(2))
+    ds = d // 16
+    sf = dict(dim=[2, H_KV, s_kv, ds], stride=[s_kv * H_KV * ds, ds, H_KV * ds, 1], data_type=e4m3)
+    bdsc_k = g.tensor(**dict(sf, data_type=f32) if case == "block_descale_fp32" else sf)
+    bdsc_v = g.tensor(**dict(sf, dim=[2, H_KV, s_kv, d // 32]) if case == "block_descale_dims" else sf)
+    host = dict(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=f32, is_pass_by_value=True)
+    kw = dict(descale_k=g.tensor(**host), descale_v=g.tensor(**host), block_descale_k=bdsc_k, block_descale_v=bdsc_v)
+    if case == "missing_descale_k":
+        kw.pop("descale_k")
+    if case == "missing_block_descale_v":
+        kw.pop("block_descale_v")
+    if case in ("fp8_kv_layout", "swizzle_dense", "bad_layout"):
+        kw = dict(descale_k=kw["descale_k"], descale_v=kw["descale_v"]) if case == "fp8_kv_layout" else kw
+        kw["block_descale_v_layout"] = "swizzle4" if case == "bad_layout" else "token_swizzle_4"
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5, use_causal_mask=True, **kw)
+    o.set_output(True).set_dim([2, H_Q, 64, d]).set_stride([64 * H_Q * d, d, H_Q * d, 1]).set_data_type(cudnn.data_type.BFLOAT16)
+    st.set_output(True).set_dim([2, H_Q, 64, 1]).set_stride([64 * H_Q, 64, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    return g
+
+
+_NVFP4_REFUSALS = {
+    "fp8_kv_block_descale": "block_descale_k",
+    "fp8_kv_layout": "block_descale_v_layout",
+    "missing_descale_k": "descale_k",
+    "missing_block_descale_v": "block_descale_v",
+    "block_descale_fp32": "block_descale_k",
+    "block_descale_dims": "block_descale_v",
+    "swizzle_dense": "block_descale_v_layout",
+    "bad_layout": "block_descale_v_layout",
+}
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.parametrize("case", sorted(_NVFP4_REFUSALS))
+def test_nvfp4_kv_contract_refused(case):
+    """FP4_E2M1 K / V need both per-tensor descales and E4M3 block scales shaped like K / V with D -> D / 16; block
+    scales and their layout apply to FP4 K / V only, and the 4-token swizzle to paged caches only."""
+    g = _nvfp4_graph(case)
+    with pytest.raises(Exception, match=_NVFP4_REFUSALS[case]):
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+
+
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
 @pytest.mark.parametrize("value", [0.0, -1.0, float("inf")], ids=["zero", "negative", "inf"])
