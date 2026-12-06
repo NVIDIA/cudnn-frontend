@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <string>
 
@@ -335,6 +336,14 @@ class SdpaDenseBinder {
                 invalid(std::string("native dense host has no argument ") + slot_names[slot]);
             index_[slot] = static_cast<size_t>(found - order.begin());
         }
+        // FP8 K/V descale_v: an O multiplier the kernel reads per call; a None template slot means it is compiled out.
+        // The batch-invariant fixup's frame always ends with its slot (None when compiled out).
+        if (auto found = std::find(order.begin(), order.end(), "o_scale");
+            found != order.end() && !template_[static_cast<size_t>(found - order.begin())].is_none())
+            o_scale_index_ = static_cast<size_t>(found - order.begin());
+        combine_o_scale_ = py::hasattr(spec, "combine_o_scale") && flag("combine_o_scale");
+        if (combine_o_scale_ && (split_ < 2 || quantized_ || ragged_q_lens_ || fused_split_))
+            invalid("a combine o_scale slot needs an unfused split half plan");
         if (quantized_) {
             for (size_t role = first_scalar_role(); role <= last_scalar_role(); ++role) {
                 const auto name = std::string(names[role]) + "_ptr";
@@ -626,15 +635,25 @@ class SdpaDenseBinder {
     execute(const py::handle &pack,
             const std::vector<int64_t> &indices,
             py::object stream,
-            py::object scale  = py::none(),
-            int64_t workspace = 0) {
+            py::object scale   = py::none(),
+            int64_t workspace  = 0,
+            py::object o_scale = py::none()) {
+        if (o_scale.is_none() != (o_scale_index_ == SIZE_MAX))
+            invalid(o_scale.is_none() ? "this plan needs its o_scale (descale_v) per call"
+                                      : "this plan takes no o_scale");
         auto bound  = bind_launch(pack, indices, stream, workspace);
         auto &frame = bound.first;
         if (frame.size() == 0) return false;
-        if (!scale.is_none()) {
+        if (!scale.is_none() || !o_scale.is_none()) {
             py::list args(frame);
-            put(args, Scale, std::move(scale));
+            if (!scale.is_none()) put(args, Scale, std::move(scale));
+            if (!o_scale.is_none()) args[o_scale_index_] = o_scale;
             frame = py::tuple(args);
+        }
+        if (combine_o_scale_ && bound.second.size() != 0) {
+            py::list cf(bound.second);
+            cf.append(o_scale);
+            bound.second = py::tuple(cf);
         }
         if (bound.identity) fill_word_(bound.identity, 1, 0x3f800000, py::int_(stream));
         if (claim_counter_) reset_words(workspace, 1, stream, "the work-item claim counter");
@@ -671,7 +690,9 @@ class SdpaDenseBinder {
         // Supplied workspace is observed even when this bounded plan needs no
         // scratch. Python completes unsupported producer protocols before the
         // same binder runs; malformed buffers never trigger another executor.
-        if (quantized_ || split_ > 1 || !py::cast<py::list>(read[1]).empty() || read[2].is_none()) return read;
+        if (quantized_ || split_ > 1 || o_scale_index_ != SIZE_MAX || !py::cast<py::list>(read[1]).empty() ||
+            read[2].is_none())
+            return read;
         int64_t claim_workspace = 0;
         if (claim_counter_ || bi_om_bytes_) {
             // The claim counter's workspace, checked as the THD binder checks its scratch: the shared reader's extent
@@ -1035,8 +1056,10 @@ class SdpaDenseBinder {
     int64_t ragged_q_lens_ = 0;
     bool paged_, hnd_, v_hnd_, has_lse_, has_sink_, seq_kv_, seq_q_, shape_fixed_, lpt_fixed_, tail_native_, causal_,
         bottom_right_, fp32_partial_, dense_flex_, bi_split_ = false, combine_gate_ = false;
-    bool combine_q_lens_ = false;
-    bool fused_split_    = false;
+    bool combine_q_lens_  = false;
+    bool combine_o_scale_ = false;
+    size_t o_scale_index_ = SIZE_MAX;
+    bool fused_split_     = false;
 };
 }  // namespace
 void
@@ -1061,6 +1084,7 @@ init_sdpa_dense_binding(py::module_ &m) {
         // reduction of such a decode plan on an extension without it).
         .def_prop_ro_static("supports_fused_split_paged", [](py::object) { return true; })
         .def_prop_ro_static("supports_mixed_fp8_kv", [](py::object) { return true; })
+        .def_prop_ro_static("supports_o_scale", [](py::object) { return true; })
         .def_prop_ro_static("supports_fp8_s_scales", [](py::object) { return true; })
         // The SM90 D128 causal claim counter's binder role (claim_counter spec flag): the adapter keeps a causal plan
         // on its static schedules on an older extension instead of launching a counter kernel whose counter pointer is
@@ -1090,7 +1114,8 @@ init_sdpa_dense_binding(py::module_ &m) {
              py::arg("indices"),
              py::arg("stream"),
              py::arg("scale_softmax_log2") = py::none(),
-             py::arg("workspace")          = 0)
+             py::arg("workspace")          = 0,
+             py::arg("o_scale")            = py::none())
         .def("execute_ordered",
              &SdpaDenseBinder::execute_ordered,
              py::arg("schema"),

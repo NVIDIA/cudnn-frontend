@@ -4632,8 +4632,11 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
     same selected geometry.
     """
     policy = sm100_legacy_policy_spec() if policy is None else policy
-    # A runtime attn_scale is each implementation's admission (checked below on the real facts); the policy only generates knobs.
+    # A runtime attn_scale and FP8 K/V descales are each implementation's admission (checked below on the real facts); the policy
+    # only generates knobs.
     policy_facts = replace(facts, dynamic_scale=False, scale_t=None) if facts.dynamic_scale else facts
+    if facts.kv_descale_k_t is not None or facts.kv_descale_v_t is not None:
+        policy_facts = replace(policy_facts, kv_descale_k_t=None, kv_descale_v_t=None)
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
     sets = _knob_sets(policy, policy_facts) if kind == "A" else [_fallback_knobs(policy, policy_facts)]
