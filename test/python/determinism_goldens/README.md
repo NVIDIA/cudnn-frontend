@@ -220,6 +220,11 @@ multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw byt
 (9 passed), and the BI suite with the D128 / D256 decode and live-columns suites passed on a B300 SXM6 AC (driver
 620.70.10, cuDNN 9.24.0): **322 passed, 75 skipped**.
 
+With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
+`test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
+4 and 16 stored the dense reference's bytes (64 of 64), and the BI L0 suite passed on a cc 10.0 part (PyTorch
+2.14.1+cu130, cuDNN 9.24.0): **53 passed, 5 skipped**.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
