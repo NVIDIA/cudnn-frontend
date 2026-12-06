@@ -899,16 +899,16 @@ def _raw_tile(like, raw):
 
 
 @cute.jit
-def _stage_block_scales(
-    sf, side, block_table, batch_idx, kv_head_idx, n_pages_b, kv_tile, dense_row, tma_batch, sf_row: cutlass.Constexpr[int], swizzled: cutlass.Constexpr[bool]
-):
-    """NVFP4: copy the E4M3 block scales of one K or V tile (TILE_N keys, ``sf_row`` = D / 16 per key) into ``side``,
-    key-major. Lane l takes keys l, l + 32, ...; a key past the cache (an out-of-range page slot or dense row) gets
-    scale 0, so its zero-filled raw values stay 0 (a garbage scale could make 0 * scale a NaN in P V). ``swizzled``
-    reads the 4-token in-page layout (FlashInfer's ``sf_swizzle_coord``; the staged bytes are the same in either layout).
-    The design follows FlashInfer #9290 (``batch_invariant/blocks/convert.py``, ``stage_sf``)."""
+def _stage_block_scales(sf, side, block_table, batch_idx, kv_head_idx, n_pages_b, kv_tile, dense_row, tma_batch, sf_row: cutlass.Constexpr[int], bar):
+    """NVFP4: copy the E4M3 block-scale rows (``sf_row`` = D / 16 bytes per key, in the cache's own layout, linear or the
+    4-token swizzle) of one K or V tile into ``side``, key-major, with ``cp.async``: lane l takes keys l, l + 32, ...
+    Each lane then hooks its copies to ``bar`` (``cp.async.mbarrier.arrive``, which adds one pending arrival the copies
+    complete), so the load warp never waits on them. A key past the cache (an out-of-range page slot or dense row) gets
+    zeros, so its zero-filled raw values stay 0 (a garbage scale could make 0 * scale a NaN in P V); a key whose row is
+    not ``sf_row``-aligned is stored synchronously, byte by byte. The design follows FlashInfer #9290
+    (``batch_invariant/blocks/convert.py``, ``stage_sf``)."""
     lane = cute.arch.lane_idx()
-    per = cutlass.const_expr(sf_row // 4)
+    base = sf.iterator.toint()
     for kk in cutlass.range_constexpr(CFG.TILE_N // 32):
         key = lane + cutlass.Int32(kk * 32)
         if cutlass.const_expr(PAGED_KV):
@@ -918,30 +918,28 @@ def _stage_block_scales(
             tok = g % cutlass.Int32(PAGE_SIZE)
             last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
             page = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-            live = slot < n_pages_b
-            for blk in cutlass.range_constexpr(sf_row):
-                val = cutlass.Uint8(0)
-                if live:
-                    if cutlass.const_expr(swizzled):
-                        val = cutlass.Uint8(
-                            sf[
-                                page,
-                                (tok // cutlass.Int32(4)) * cutlass.Int32(4) + cutlass.Int32(blk // per),
-                                kv_head_idx,
-                                (blk % per) * 4 + tok % cutlass.Int32(4),
-                            ]
-                        )
-                    else:
-                        val = cutlass.Uint8(sf[page, tok, kv_head_idx, blk])
-                side[key * cutlass.Int32(sf_row) + cutlass.Int32(blk)] = val
+            live = cutlass.Int32(slot < n_pages_b)
+            first, second = page, tok
         else:
             row = dense_row + key
-            live = row < sf.shape[1]
+            live = cutlass.Int32(row < sf.shape[1])
+            first, second = tma_batch, row
+        addr = base + cutlass.Int64(cute.crd2idx((first, second, kv_head_idx, cutlass.Int32(0)), sf.layout))
+        aligned = cutlass.Int32((addr & cutlass.Int64(sf_row - 1)) == cutlass.Int64(0))
+        slow = live * (cutlass.Int32(1) - aligned)
+        _cp_async_row(side.subview(key * cutlass.Int32(sf_row)).data_ptr(), addr, cutlass.Int32(1) - slow, live * cutlass.Int32(sf_row), sf_row)
+        if slow != cutlass.Int32(0):
             for blk in cutlass.range_constexpr(sf_row):
-                val = cutlass.Uint8(0)
-                if live:
-                    val = cutlass.Uint8(sf[tma_batch, row, kv_head_idx, blk])
-                side[key * cutlass.Int32(sf_row) + cutlass.Int32(blk)] = val
+                side[key * cutlass.Int32(sf_row) + cutlass.Int32(blk)] = cutlass.Uint8(sf[first, second, kv_head_idx, blk])
+    nvvm.inline_ptx("cp.async.mbarrier.arrive.shared.b64 [$0];", read_only_args=[bar.data_ptr()])
+
+
+def _cp_async_row(dst, src, issue, src_bytes, sf_row: int):
+    """``cp.async`` of one ``sf_row``-byte (4 or 8) scale row when ``issue``; ``src_bytes`` 0 zero-fills it."""
+    nvvm.inline_ptx(
+        f"{{ .reg .pred p; setp.ne.u32 p, $2, 0; @p cp.async.ca.shared.global [$0], [$1], {sf_row}, $3; }}",
+        read_only_args=[dst, src, issue, src_bytes],
+    )
 
 
 @cute.jit
@@ -961,15 +959,15 @@ def _mixed_fp8_issue(
     sf=None,
     side=None,
     sf_row: cutlass.Constexpr[int] = 0,
-    sf_swizzled: cutlass.Constexpr[bool] = False,
 ):
     """TMA one low-bit tile into its raw slot (``like`` gives the half tile's geometry; the raw tile is its bytes).
 
-    NVFP4: the tile's block scales are staged into ``side`` first, so the arrive that arms the raw slot's barrier follows
-    the stores (the warp's ``bar.warp.sync`` orders every lane's stores before the elected lane's release)."""
+    NVFP4: the tile's block-scale rows go first, as ``cp.async`` copies hooked to the raw slot's barrier (each lane adds
+    one pending arrival they complete); the warp's ``bar.warp.sync`` then orders every lane's hook and fallback stores
+    before the elected lane's expect_tx arrive, so the phase completes only once the scales and the raw bytes landed."""
     src = _raw_tile(like, raw)
     if cutlass.const_expr(NVFP4_KV):
-        _stage_block_scales(sf, side, block_table, batch_idx, kv_head_idx, n_pages_b, kv_tile, dense_row, tma_batch, sf_row, sf_swizzled)
+        _stage_block_scales(sf, side, block_table, batch_idx, kv_head_idx, n_pages_b, kv_tile, dense_row, tma_batch, sf_row, copy_bar.smem_ptr)
         cute.arch.sync_warp()
     copy_bar.arrive(n_bytes=src.elems_per_stage, pred=nvvm.elect_sync())
     if cutlass.const_expr(PAGED_KV):
@@ -1025,6 +1023,7 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
                     CFG.V_SWZ_BYTES,
                     STORAGE_DTYPE,
                     chunks=CVT_CHUNKS,
+                    sf_swizzled=V_SF_SWIZZLED,
                     part=part,
                     parts=CFG.CONVERT_WARPS,
                 )
@@ -1238,7 +1237,6 @@ def _tmaldg_warp_group(
                         sf_k_tensor,
                         sSF,
                         SF_ROW_K,
-                        False,
                     )
                     mb_raw_empty[1].wait(v_raw_phase)
                     v_raw_phase = v_raw_phase ^ cutlass.Int32(1)
@@ -1258,7 +1256,6 @@ def _tmaldg_warp_group(
                         sf_v_tensor,
                         sSF.subview(SF_SLOT_BYTES) if cutlass.const_expr(NVFP4_KV) else None,
                         SF_ROW_V,
-                        V_SF_SWIZZLED,
                     )
                 else:
                     bars.mb_k_empty[kv_state.idx].wait(kv_state.phase)

@@ -146,6 +146,22 @@ def _nvfp4_strided_asm(out_dtype, chunks: int, src_step: int, dst_step: int, sf_
     return body + "}"
 
 
+def _nvfp4_sf_steps(chunks: int, step: int, width: int, rows: int, sf_row: int, swizzled: bool):
+    """Byte offset of each strided group's block scale from the lane's first group's, in the staged scale rows."""
+    out = []
+    for u in range(chunks):
+        rows_u, blocks_u = (u * step // width) % rows, (u * step // (width * rows)) * (width // 16)
+        if not swizzled:
+            out.append(rows_u * sf_row + blocks_u)
+            continue
+        # Whole 4-key groups and whole groups of ``per`` blocks keep each lane's in-group offsets.
+        per = sf_row // 4
+        if rows_u % 4 or blocks_u % per:
+            raise ValueError("NVFP4 KV: the swizzled scale layout needs chunk steps of whole 4-key groups")
+        out.append((rows_u + blocks_u // per) * sf_row)
+    return tuple(out)
+
+
 @cute.jit
 def convert_nvfp4_smem_tile(
     src,
@@ -157,12 +173,14 @@ def convert_nvfp4_smem_tile(
     chunks: cutlass.Constexpr[int] = 8,
     part=0,
     parts: cutlass.Constexpr[int] = 1,
+    sf_swizzled: cutlass.Constexpr[bool] = False,
 ):
     """Widen one packed-FP4 byte-TMA tile into its half MMA SMEM layout, applying the E4M3 block scales.
 
     ``src`` holds the tile's bytes (two elements per byte) in the same logical subtiles as ``dst``, so its TMA swizzle is
     a quarter of the destination's. ``sf`` holds the stage's block scales, key-major: ``sf_row_elems`` (D / 16) bytes per
-    key, key = the destination row. Each lane widens ``chunks`` groups of eight contiguous values (one 32-bit load and one
+    key, key = the destination row; ``sf_swizzled``: in the 4-token swizzle (FlashInfer's ``sf_swizzle_coord``: logical
+    (key, block) at key ``(key // 4) * 4 + block // per`` and byte ``(block % per) * 4 + key % 4``, ``per`` = D / 64). Each lane widens ``chunks`` groups of eight contiguous values (one 32-bit load and one
     128-bit store each, all eight in one 16-element block) spaced ``elems_per_stage / chunks`` apart, in one asm block
     (see :func:`_strided_asm`); ``parts`` warps split the slab (warp ``part`` takes every ``parts``-th 256-element row of
     groups). Called by all 32 lanes of each converting warp after the raw tile and its scales are complete."""
@@ -177,7 +195,8 @@ def convert_nvfp4_smem_tile(
         raise ValueError("NVFP4 KV: strided conversion needs a step of whole 8-row swizzle periods that tiles the subtiles")
     if cutlass.const_expr((step // 256) % parts != 0):
         raise ValueError("NVFP4 KV: the strided conversion's groups must split evenly over the converter warps")
-    sf_steps = cutlass.const_expr(tuple(((u * step // width) % rows) * sf_row_elems + (u * step // (width * rows)) * (width // 16) for u in range(chunks)))
+    per = cutlass.const_expr(sf_row_elems // 4)
+    sf_steps = cutlass.const_expr(_nvfp4_sf_steps(chunks, step, width, rows, sf_row_elems, sf_swizzled))
     lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
     asm = cutlass.const_expr(_nvfp4_strided_asm(out_dtype, chunks, step // 2, 2 * step, sf_steps))
     for base in cutlass.range(part * 256, step, 256 * parts, unroll=1):
@@ -187,5 +206,13 @@ def convert_nvfp4_smem_tile(
         sub = logical // cutlass.Int32(width * rows)
         src_idx = sub * cutlass.Int32(width * rows // 2) + row * cutlass.Int32(width // 2) + swizzle_xor(row, col // cutlass.Int32(2), width // 2, 1)
         dst_idx = sub * cutlass.Int32(width * rows) + row * cutlass.Int32(width) + swizzle_xor(row, col, width, 2)
-        sf_idx = row * cutlass.Int32(sf_row_elems) + (sub * cutlass.Int32(width) + col) // cutlass.Int32(16)
+        blk = (sub * cutlass.Int32(width) + col) // cutlass.Int32(16)
+        if cutlass.const_expr(sf_swizzled):
+            sf_idx = (
+                ((row // cutlass.Int32(4)) * cutlass.Int32(4) + blk // cutlass.Int32(per)) * cutlass.Int32(sf_row_elems)
+                + (blk % cutlass.Int32(per)) * cutlass.Int32(4)
+                + row % cutlass.Int32(4)
+            )
+        else:
+            sf_idx = row * cutlass.Int32(sf_row_elems) + blk
         inline_ptx(asm, read_only_args=[src.base.subview(src_idx).data_ptr(), dst.base.subview(dst_idx).data_ptr(), sf.subview(sf_idx).data_ptr()])
