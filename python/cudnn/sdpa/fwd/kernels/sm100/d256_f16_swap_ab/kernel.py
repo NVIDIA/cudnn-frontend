@@ -1439,10 +1439,11 @@ def _kernel(
             g_lo, g_hi, g_eff_kv, _geq, _gql = _unit_bounds(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, split_idx, seqlen_q, seqlen_kv, tok0)
             g_kv_head = head_idx if cutlass.const_expr(CFG.PACK_GQA) else head_idx // cutlass.Int32(CFG.QH_PER_KH)
             g_pages = (g_eff_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+            g_first = swa_first_page(_geq, g_eff_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
             ring = Ring(STAGES, kvBufferElems * BPE, TILE_N, CFG.TILE_K, BPE, sKV_raw.data_ptr().toint(), bars.mb_kv_full, bars.mb_kv_empty)
             gather_k_ahead_of_v(
-                PagedSource(k_pool, block_table_tensor, g_pages, g_kv_head, PAGE_SIZE, cutlass.const_expr(k_pool.shape[3])),
-                PagedSource(v_pool, block_table_v_tensor, g_pages, g_kv_head, PAGE_SIZE, cutlass.const_expr(v_pool.shape[3])),
+                PagedSource(k_pool, block_table_tensor, g_pages, g_kv_head, PAGE_SIZE, cutlass.const_expr(k_pool.shape[3]), g_first),
+                PagedSource(v_pool, block_table_v_tensor, g_pages, g_kv_head, PAGE_SIZE, cutlass.const_expr(v_pool.shape[3]), g_first),
                 ring,
                 batch_idx,
                 g_lo,
