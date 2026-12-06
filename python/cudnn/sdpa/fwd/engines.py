@@ -3598,7 +3598,7 @@ def _sm100_d192_half_specs():
         thd_pack_gqa_d_shapes=bi_shapes,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
-        # D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
+        # D64 / D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
         small_pages=frozenset({1, 2, 4}),
     )
     bi_spec = EngineSpec(

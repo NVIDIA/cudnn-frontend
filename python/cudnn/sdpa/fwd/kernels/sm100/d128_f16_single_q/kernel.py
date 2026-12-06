@@ -391,21 +391,24 @@ PAGE_SIZE = CFG.PAGE_SIZE if PAGED_KV else 0
 KV_BOX_ROWS = min(PAGE_SIZE, CFG.TILE_N) if PAGED_KV else CFG.TILE_N
 KV_BOXES = CFG.TILE_N // KV_BOX_ROWS
 # Pages below 8 keys: the TMA-LDG warp's 32 lanes gather each K / V tile with 16 B cp.async (one box per page is too many
-# serial issues). Lane l copies granule l % 16 of keys l // 16, +2, ...; the MMA warp fences the async proxy after the wait.
+# serial issues). A key row is TMA_GATHER_GRANS granules (16 at D128, 8 at D64): lane l copies granule l % GRANS of keys
+# l // GRANS, + 32 / GRANS, ...; the MMA warp fences the async proxy after the wait.
 TMA_GATHER = (
     PAGED_KV
     and PAGE_SIZE < 8
     and PARAMS.dtype_kv not in (0, 1)
     and CFG.TILE_N == 128
-    and CFG.TILE_K == 128
-    and CFG.TILE_O == 128
+    and CFG.TILE_K == CFG.TILE_O
+    and CFG.TILE_K in (64, 128)
     and CFG.BPE == 2
     and CFG.K_SWZ_BYTES == 128
     and CFG.V_SWZ_BYTES == 128
 )
 if PAGED_KV and PAGE_SIZE < 8 and not TMA_GATHER:
-    raise ValueError(f"d128 single-Q: pages of {PAGE_SIZE} keys are gathered on the half D128 tile only")
-TMA_GATHER_KEYS_PER_LANE = CFG.TILE_N // 2
+    raise ValueError(f"d128 single-Q: pages of {PAGE_SIZE} keys are gathered on the D64 / half D128 tile only")
+TMA_GATHER_GRANS = CFG.TILE_K * CFG.BPE // 16
+TMA_GATHER_KEY_STEP = 32 // TMA_GATHER_GRANS
+TMA_GATHER_KEYS_PER_LANE = CFG.TILE_N // TMA_GATHER_KEY_STEP
 TMA_GATHER_SLOTS = CFG.TILE_N // max(PAGE_SIZE, 1)
 TMA_GATHER_SLOT_REGS = max(TMA_GATHER_SLOTS // 32, 1)
 
@@ -903,8 +906,8 @@ def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_id
     load per copy would sit between the copies and serialize them.
     """
     lane = cute.arch.lane_idx()
-    col = lane % cutlass.Int32(16)
-    key_off = lane // cutlass.Int32(16)
+    col = lane % cutlass.Int32(TMA_GATHER_GRANS)
+    key_off = lane // cutlass.Int32(TMA_GATHER_GRANS)
     sub = col // cutlass.Int32(8)
     gran = col % cutlass.Int32(8)
     # Byte strides stay 64-bit: a padded pool's page or row pitch can exceed 32 bits.
@@ -922,13 +925,15 @@ def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_id
         held.append(_select_i32(live, cutlass.Int32(bt[batch_idx, _select_i32(live, slot, cutlass.Int32(0))]), cutlass.Int32(-1)))
     dst_lane = slot_addr + ((sub * cutlass.Int32(CFG.TILE_N * 64) + key_off * cutlass.Int32(64)) * cutlass.Int32(2)).to(cutlass.Int64)
     for i in cutlass.range_constexpr(TMA_GATHER_KEYS_PER_LANE):
-        key = key_off + cutlass.Int32(2 * i)
-        page = cutlass.Int32(cute.arch.shuffle_sync(held[(2 * i) // (32 * PAGE_SIZE)], (key // cutlass.Int32(PAGE_SIZE)) % cutlass.Int32(32)))
+        key = key_off + cutlass.Int32(TMA_GATHER_KEY_STEP * i)
+        page = cutlass.Int32(cute.arch.shuffle_sync(held[(TMA_GATHER_KEY_STEP * i) // (32 * PAGE_SIZE)], (key // cutlass.Int32(PAGE_SIZE)) % cutlass.Int32(32)))
         live = page >= cutlass.Int32(0)
         src = base + cutlass.Uint64(_select_i32(live, page, cutlass.Int32(0)).to(cutlass.Int64) * s_page_b)
         if cutlass.const_expr(PAGE_SIZE > 1):
             src = src + cutlass.Uint64((key % cutlass.Int32(PAGE_SIZE)).to(cutlass.Int64) * s_row_b)
-        dst = dst_lane + ((cutlass.Int32(2 * i * 64) + (gran ^ (key % cutlass.Int32(8))) * cutlass.Int32(8)) * cutlass.Int32(2)).to(cutlass.Int64)
+        dst = dst_lane + ((cutlass.Int32(TMA_GATHER_KEY_STEP * i * 64) + (gran ^ (key % cutlass.Int32(8))) * cutlass.Int32(8)) * cutlass.Int32(2)).to(
+            cutlass.Int64
+        )
         size = _select_i32(live, cutlass.Int32(16), cutlass.Int32(0))
         inline_ptx("cp.async.cg.shared.global [$0], [$1], 16, $2;", write_only_types=[], read_only_args=[dst, src, size])
     inline_ptx("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];", write_only_types=[], read_only_args=[mbar_ptr])

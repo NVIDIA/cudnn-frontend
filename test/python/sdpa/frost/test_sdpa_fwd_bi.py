@@ -500,8 +500,8 @@ def test_decode_head_dims_every_plan(d):
 @pytest.mark.parametrize("d", [64, 128, 256])
 def test_small_pages_keep_the_page16_rows(d, page):
     """Pools of 1, 2 and 4 keys per page store the bytes the same rows store at page 16, under every offered plan and CUDA
-    graph replay: decode and multi-token decode (the swap-AB placement's gather stage) and, at D128, verify-width steps and
-    chunked prefill (the single-Q body's TMA-LDG warp gather)."""
+    graph replay: decode and multi-token decode (the swap-AB and quadrant placements) and, at D64 and D128, verify-width
+    steps and chunked prefill (the single-Q body's TMA-LDG warp gather)."""
     if _SM not in (100, 103):
         pytest.skip("small pages are an SM100 / SM103 swap-AB placement")
     dtype = torch.bfloat16
@@ -511,7 +511,7 @@ def test_small_pages_keep_the_page16_rows(d, page):
         "decode": [(0, p, p + 1) for p in (0, 511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)],
         "multi-token decode": [(0, n - 4, n), (1, 513, 517), (2, 60, 64)],
     }
-    if d == 128:
+    if d in (64, 128):
         steps["verify"] = [(0, n - 32, n), (1, 517 - 64, 517), (2, 48, 64)]
         steps["chunked prefill"] = [(0, 300, 700), (1, 0, 517), (3, 0, 1)]
     for phase, segments in steps.items():
