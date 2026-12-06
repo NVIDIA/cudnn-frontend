@@ -461,7 +461,8 @@ python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.
 
 Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21e7cde` plus this change: **8 passed,
 0 skipped** (L0: 3 column-free cases and 2 one-sided rejections; L1: 3 cases). With `0e21e7cde`'s kernel all 8 fail.
-SM100 and SM107 are unverified.
+On VR NVL72 (SM107), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `f27d7bd74` plus this change: **11 passed,
+0 skipped** at L0, including both cases with h. SM107 L1 and SM100 are unverified.
 
 ### Batch-invariant MXFP8, MXFP4 and NVFP4 quantization (2026-11-26)
 
