@@ -750,8 +750,9 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError("SM90 page_size must be a nonnegative integer")
     if params.page_size:
         p = params.page_size
-        if p % 8 or (p < TILE_N and TILE_N % p) or (p >= TILE_N and p % TILE_N):
-            raise ValueError("SM90 page_size must be divisible by 8 and divide 64 or be a multiple of 64")
+        small_page = params.batch_invariant and p in (1, 2, 4)
+        if not small_page and (p % 8 or (p < TILE_N and TILE_N % p) or (p >= TILE_N and p % TILE_N)):
+            raise ValueError("SM90 page_size must be divisible by 8 and divide 64 or be a multiple of 64 (batch-invariant: also 1, 2 or 4)")
         if not params.seq_kv_lens_present:
             raise ValueError("SM90 paged KV requires device KV lengths")
         if params.thd_origins is not None and (params.thd_origins[1] is not None or params.thd_origins[2] is not None):

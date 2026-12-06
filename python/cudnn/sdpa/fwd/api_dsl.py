@@ -6106,9 +6106,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 "SM90 paged KV requires a positive int32 paged_max_seq_len_kv",
             )
             p = self.paged_page_size
+            # The batch-invariant class also takes pages of 1, 2 or 4 keys: one TMA box per page, correct but slower per key.
+            small_page = self.batch_invariant and p in (1, 2, 4)
             self._not_implemented_error_if(
-                p % 8 != 0 or (p < 64 and 64 % p != 0) or (p >= 64 and p % 64 != 0),
-                "SM90 paged KV requires a page size divisible by 8 that divides 64 or is a multiple of 64",
+                not small_page and (p % 8 != 0 or (p < 64 and 64 % p != 0) or (p >= 64 and p % 64 != 0)),
+                "SM90 paged KV requires a page size divisible by 8 that divides 64 or is a multiple of 64 (batch-invariant: also 1, 2 or 4)",
             )
             self._check_tensor_shape(self.k_desc, (self.k_desc.shape[0], h_kv, p, d_qk), name="K")
             self._check_tensor_shape(self.v_desc, (self.k_desc.shape[0], h_kv, p, d_v), name="V")
