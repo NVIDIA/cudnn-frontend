@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileContributor: Wentao Guo, Phuong Nguyen
 
-"""SM90 (Hopper) coverage for grouped_gemm_wrapper_sm90 / GroupedGemmSm90: forward (K-major B) and dgrad (N-major B)."""
+"""SM90 (Hopper) coverage for cudnn.ops.grouped_gemm_forward: forward (K-major B) and dgrad (N-major B)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from cudnn.tensor_adapter import has_wgmma
+from test_utils import operand_and_current_gpus
 
 pytestmark = pytest.mark.L0
 
@@ -29,9 +30,23 @@ def override_schedule(schedule):
 
 
 @pytest.fixture(autouse=True)
-def require_sm90():
+def require_sm90(request):
+    if "operand_gpu_not_current" in request.fixturenames:
+        return  # reports both GPUs' capabilities itself and builds no kernel: any GPU runs it
     if not torch.cuda.is_available() or not has_wgmma(torch.cuda.get_device_capability()[0]):
         pytest.skip("SM90 is required")
+
+
+@pytest.fixture
+def operand_gpu_not_current(monkeypatch):
+    """Operands on an SM90 GPU while an SM100 GPU is current (see test_utils.OperandGpuNotCurrent)."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    from test_utils import OperandGpuNotCurrent
+    from cudnn.gemm.cutedsl.grouped.unfused import api
+    from cudnn.gemm.cutedsl.grouped.unfused._bf16_api import GroupedGemmBf16API
+
+    return lambda operand, current: OperandGpuNotCurrent(monkeypatch, operand, current, [GroupedGemmBf16API], [api])
 
 
 def make_problem(counts, n, k, *, direction="fwd", seed=0, out_dtype=torch.bfloat16):
@@ -66,7 +81,7 @@ def run(problem, schedule=None, generate_c=True, **kwargs):
     import cudnn
 
     with override_schedule(schedule):
-        return cudnn.grouped_gemm_wrapper_sm90(
+        args = dict(
             a_tensor=problem["a"],
             padded_offsets=problem["offsets"],
             alpha_tensor=problem["alpha"],
@@ -76,8 +91,9 @@ def run(problem, schedule=None, generate_c=True, **kwargs):
             c_dtype=problem["out_dtype"],
             d_dtype=problem["out_dtype"],
             generate_c=generate_c,
-            **kwargs,
         )
+        # kwargs override the defaults above, so a test can replace any argument (e.g. the rejection cases).
+        return cudnn.ops.grouped_gemm_forward(**{**args, **kwargs})
 
 
 def check(problem, result):
@@ -144,7 +160,7 @@ def test_sm90_grouped_gemm_fp16_and_legacy_layout():
     check(problem, run(problem))
     # The kernel-facing (m, k, 1) A, (n, k, l) B and (m, 1, 1) prob views give the same bytes.
     m, k = problem["a"].shape
-    legacy = cudnn.grouped_gemm_wrapper_sm90(
+    legacy = cudnn.ops.grouped_gemm_forward(
         a_tensor=problem["a"].as_strided((m, k, 1), (k, 1, m * k)),
         padded_offsets=problem["offsets"],
         alpha_tensor=problem["alpha"],
@@ -156,34 +172,47 @@ def test_sm90_grouped_gemm_fp16_and_legacy_layout():
     assert torch.equal(legacy["d_tensor"].view(m, -1), run(problem)["d_tensor"])
 
 
-def test_sm90_grouped_gemm_static_request_runs_dynamic():
-    # SM90 always runs the dynamic scheduler; use_dynamic_sched=False is accepted.
+def test_sm90_grouped_gemm_explicit_dynamic_sched():
+    # SM90 runs the dynamic scheduler only; use_dynamic_sched=True names it explicitly.
     problem = make_problem((256, 256), n=256, k=256)
-    check(problem, run(problem, use_dynamic_sched=False))
+    check(problem, run(problem, use_dynamic_sched=True))
 
 
-def test_sm90_grouped_gemm_rejects_unsupported():
-    problem = make_problem((256, 256), n=256, k=256)
-    with pytest.raises(NotImplementedError, match="bias"):
-        run(problem, bias_tensor=torch.zeros((2, 256), dtype=torch.bfloat16, device="cuda").t())
-    fp32 = dict(problem, out_dtype=torch.float32)
-    with pytest.raises((NotImplementedError, ValueError)):
-        run(fp32)
-    with pytest.raises((NotImplementedError, ValueError, AssertionError)):
-        run(problem, mma_tiler_mn=(256, 256))
+@pytest.mark.parametrize(
+    "parameter",
+    ["b_ptrs", "bias_tensor", "c_dtype", "d_dtype", "vector_f32", "use_dynamic_sched"],
+)
+def test_sm90_grouped_gemm_rejects_unsupported_argument(parameter):
+    # Each argument the SM90 kernel does not implement raises ValueError naming the parameter.
     import cudnn
 
-    ptrs = torch.tensor([w.data_ptr() for w in problem["weights"]], dtype=torch.int64, device="cuda")
-    with pytest.raises((NotImplementedError, AssertionError)):
-        cudnn.grouped_gemm_wrapper_sm90(
-            a_tensor=problem["a"],
-            padded_offsets=problem["offsets"],
-            alpha_tensor=problem["alpha"],
-            b_ptrs=ptrs,
-            n=256,
-            b_dtype=torch.bfloat16,
-            prob_tensor=problem["prob"],
-        )
+    problem = make_problem((256, 256), n=256, k=256)
+    kwargs = dict(
+        a_tensor=problem["a"],
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["weights"],
+        prob_tensor=problem["prob"],
+    )
+    if parameter == "b_ptrs":
+        ptrs = torch.tensor([w.data_ptr() for w in problem["weights"]], dtype=torch.int64, device="cuda")
+        kwargs.update(b_tensor=None, b_ptrs=ptrs, n=256, b_dtype=torch.bfloat16)
+    else:
+        kwargs[parameter] = dict(
+            bias_tensor=torch.zeros((2, 256), dtype=torch.bfloat16, device="cuda").t(),
+            c_dtype=torch.float32,
+            d_dtype=torch.float32,
+            vector_f32=True,
+            use_dynamic_sched=False,
+        )[parameter]
+    with pytest.raises(ValueError, match=parameter):
+        cudnn.ops.grouped_gemm_forward(**kwargs)
+
+
+def test_sm90_grouped_gemm_rejects_sm100_tile():
+    problem = make_problem((256, 256), n=256, k=256)
+    with pytest.raises((NotImplementedError, ValueError, AssertionError)):
+        run(problem, mma_tiler_mn=(256, 256))
 
 
 @pytest.mark.parametrize("tile,cluster", [((128, 256), (4, 1)), ((64, 128), (8, 1)), ((128, 128), (4, 2))], ids=["128-c41", "64-c81", "128-c42"])
@@ -275,7 +304,7 @@ def test_sm90_pingpong_fp16_genc_and_legacy_layout():
     check(problem, result)
     m, k = problem["a"].shape
     with override_schedule("pingpong"):
-        legacy = cudnn.grouped_gemm_wrapper_sm90(
+        legacy = cudnn.ops.grouped_gemm_forward(
             a_tensor=problem["a"].as_strided((m, k, 1), (k, 1, m * k)),
             padded_offsets=problem["offsets"],
             alpha_tensor=problem["alpha"],
@@ -316,24 +345,34 @@ def test_sm90_pingpong_rejects(kwargs, match):
 
 
 @pytest.mark.parametrize(
-    "n,k,tile,cluster,expected",
+    "n,k,tile,cluster,glu_c,expected",
     [
-        (2048, 1024, None, None, (True, (128, 192))),
-        (2048, 1024, (128, 192), (2, 1), (True, (128, 192))),
-        (2048, 3072, None, None, (True, (128, 192))),
-        (2048, 3136, None, None, (False, (128, 256))),
-        (4096, 4096, None, None, (False, (128, 256))),
-        (1024, 1024, None, None, (False, (128, 256))),
-        (2048, 1024, (128, 256), None, (False, (128, 256))),
-        (2048, 1024, (128, 160), None, (False, (128, 160))),
-        (2048, 1024, None, (1, 2), (False, (128, 256))),
-        (2048, 1024, (128, 192), (1, 2), (False, (128, 192))),
+        (2048, 1024, None, None, False, (True, (128, 192))),
+        (2048, 1024, (128, 192), (2, 1), False, (True, (128, 192))),
+        (2048, 2048, None, None, True, (True, (128, 192))),
+        (2048, 3072, None, None, False, (True, (128, 192))),
+        (2048, 3072, None, None, True, (True, (128, 192))),
+        (2048, 3136, None, None, False, (False, (128, 256))),
+        (2048, 4096, None, None, True, (False, (128, 256))),
+        (1024, 1024, None, None, True, (False, (128, 256))),
+        (2048, 1024, (128, 256), None, True, (False, (128, 256))),
+        (4096, 4096, None, None, False, (False, (128, 256))),
+        (1024, 1024, None, None, False, (False, (128, 256))),
+        (2048, 1024, (128, 256), None, False, (False, (128, 256))),
+        (2048, 1024, (128, 160), None, False, (False, (128, 160))),
+        (2048, 1024, None, (1, 2), False, (False, (128, 256))),
+        (2048, 1024, (128, 192), (1, 2), False, (False, (128, 192))),
     ],
     ids=[
         "N2048-K1024",
         "explicit-128x192-c21",
+        "glu-c-N2048-K2048",
         "N2048-K3072",
+        "glu-c-N2048-K3072",
         "N2048-K3136",
+        "glu-c-N2048-K4096",
+        "glu-c-N1024-K1024",
+        "glu-c-explicit-128x256",
         "N4096-K4096",
         "N1024-K1024",
         "explicit-128x256",
@@ -342,29 +381,42 @@ def test_sm90_pingpong_rejects(kwargs, match):
         "128x192-c12",
     ],
 )
-def test_sm90_schedule_heuristic(n, k, tile, cluster, expected):
-    # Pingpong for K <= 3072 and N >= 2048 on 128x192 tiles and (2, 1) clusters.
+def test_sm90_schedule_heuristic(n, k, tile, cluster, glu_c, expected):
+    # Pingpong for K <= 3072 and N >= 2048 (a GLU's N is 2I, with or without C) on 128x192 tiles and (2, 1) clusters.
+    from cudnn.gemm.cutedsl.grouped.glu._bf16_api import GroupedGemmGluBf16API
     from cudnn.gemm.cutedsl.grouped.unfused._bf16_api import GroupedGemmBf16API
 
     m, dev = 256, "cuda"
     a = torch.zeros((m, k), dtype=torch.bfloat16, device=dev)
     b = torch.zeros((1, n, k), dtype=torch.bfloat16, device=dev)
     c = torch.zeros((m, n), dtype=torch.bfloat16, device=dev)
-    d = torch.zeros((m, n), dtype=torch.bfloat16, device=dev)
+    d = torch.zeros((m, n // 2 if glu_c else n), dtype=torch.bfloat16, device=dev)
     common = dict(sample_padded_offsets=torch.full((1,), m, dtype=torch.int32, device=dev), sample_alpha=torch.ones(1, device=dev))
-    common.update(sample_b=b, sample_prob=torch.ones((m,), device=dev), mma_tiler_mn=tile, cluster_shape_mn=cluster)
-    api = GroupedGemmBf16API(a, c, d, arch="sm90", **common)
+    common.update(sample_b=b, sample_prob=torch.ones((m,), device=dev), mma_tiler_mn=tile, cluster_shape_mn=cluster, generate_c=glu_c)
+    api = (GroupedGemmGluBf16API if glu_c else GroupedGemmBf16API)(a, c, d, arch="sm90", **common)
     assert (api._pingpong, api.mma_tiler_mn) == expected
 
 
-def test_sm90_names_match_sm100_signatures():
+def test_sm90_forward_matches_sm100_wrapper_signature():
+    # grouped_gemm_forward takes grouped_gemm_wrapper_sm100's parameters in its order, then the SM90 streaming input
+    # keywords appended at the end; only the scheduler default differs (None: the architecture's default).
     import inspect
 
     import cudnn
 
-    assert inspect.signature(cudnn.grouped_gemm_wrapper_sm90) == inspect.signature(cudnn.grouped_gemm_wrapper_sm100)
-    for method in ("__init__", "check_support", "compile", "execute"):
-        assert inspect.signature(getattr(cudnn.GroupedGemmSm90, method)) == inspect.signature(getattr(cudnn.GroupedGemmSm100, method))
+    forward = inspect.signature(cudnn.ops.grouped_gemm_forward).parameters
+    wrapper = inspect.signature(cudnn.grouped_gemm_wrapper_sm100).parameters
+    streaming = {
+        "streaming_signal_capacity": None,
+        "streaming_signal_workspace": None,
+        "device_layout": False,
+        "use_pdl": False,
+        "launch_pdl_dependents_at_entry": False,
+    }
+    assert list(forward) == list(wrapper) + list(streaming)
+    assert {name: forward[name].default for name in streaming} == streaming
+    assert [name for name in wrapper if forward[name].default != wrapper[name].default] == ["use_dynamic_sched"]
+    assert forward["use_dynamic_sched"].default is None
 
 
 def test_sm90_rejects_sm100_names():
@@ -379,3 +431,33 @@ def test_sm90_rejects_sm100_names():
             b_tensor=problem["weights"],
             prob_tensor=problem["prob"],
         )
+
+
+@pytest.mark.parametrize("operand,current", [((9, 0), (10, 0)), ((10, 0), (9, 0))], ids=["sm90-operands", "sm100-operands"])
+def test_forward_runs_on_the_operand_gpu(operand_gpu_not_current, operand, current):
+    """The architecture, support checks, compile, default stream and launch follow a_tensor's GPU, not the current one;
+    the caller's current device is restored."""
+    problem = make_problem((256, 512), n=256, k=128)
+    gpus = operand_gpu_not_current(operand, current)
+    run(problem)
+    assert torch.cuda.current_device() == gpus.other
+    assert gpus.events == gpus.expected_events()
+
+
+# The module's autouse check reads the current GPU; this test picks its two GPUs by capability itself.
+@pytest.mark.parametrize("require_sm90", [pytest.param(None, id="sm90-operands")])
+def test_forward_on_another_gpu():
+    """Operands on an SM90 GPU while another GPU (any architecture) is current give the bytes of the same call with the
+    SM90 GPU current, and the other GPU stays current. Skips unless both exist (see test_utils.operand_and_current_gpus).
+    """
+    operand, current = operand_and_current_gpus(lambda capability: has_wgmma(capability[0]), "SM90")
+    with torch.cuda.device(operand):
+        problem = make_problem((256, 512), n=256, k=128)
+        expected = run(problem)
+    with torch.cuda.device(current):
+        actual = run(problem)
+        assert torch.cuda.current_device() == current
+    torch.cuda.synchronize(operand)
+    for name in ("c_tensor", "d_tensor"):
+        assert actual[name].device == problem["a"].device
+        assert torch.equal(actual[name].view(torch.int16), expected[name].view(torch.int16)), name
