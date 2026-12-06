@@ -1364,9 +1364,7 @@ def _forward(
             x_shared_quantized=x_shared_quantized,
             up_row_offset=up_row_offset,
             # The three payloads, then their three scales.
-            routed_storage_tables=(
-                None if storage_tables is None else (storage_tables.gate, storage_tables.up, storage_tables.down, *storage_tables.scales)
-            ),
+            routed_storage_tables=(None if storage_tables is None else (storage_tables.gate, storage_tables.up, storage_tables.down, *storage_tables.scales)),
             situ_beta=situ_beta,
             caller_buffers=None if buffers is None else (context_out, scratch, counters),
         )

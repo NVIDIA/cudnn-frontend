@@ -402,16 +402,12 @@ class _Mxfp8Quantize:
             cute.arch.sync_warp()
 
             out_t_base = payload_t.iterator.toint() + (Int64(expert) * cols + c0) * rows + r0
-            scale_t0 = scales_t.iterator.toint() + (
-                ((Int64(expert) * Int64(col_blocks) + Int64(col_block)) * Int64(row_blocks) + Int64(row_block)) << Int64(9)
-            )
+            scale_t0 = scales_t.iterator.toint() + (((Int64(expert) * Int64(col_blocks) + Int64(col_block)) * Int64(row_blocks) + Int64(row_block)) << Int64(9))
             _quantize_transposed_smem(warp_smem, lane, out_t_base, rows, scale_t0, unit)
 
             if cutlass.const_expr(self.return_normal):
                 out_row0 = payload.iterator.toint() + (Int64(expert) * rows + r0) * cols + c0
-                scale0 = scales.iterator.toint() + (
-                    ((Int64(expert) * Int64(row_blocks) + Int64(row_block)) * Int64(col_blocks) + Int64(col_block)) << Int64(9)
-                )
+                scale0 = scales.iterator.toint() + (((Int64(expert) * Int64(row_blocks) + Int64(row_block)) * Int64(col_blocks) + Int64(col_block)) << Int64(9))
                 _quantize_normal_smem(warp_smem, lane, out_row0, cols, scale0, unit)
 
 

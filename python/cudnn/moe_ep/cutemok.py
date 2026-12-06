@@ -99,8 +99,7 @@ def _decline_shared_weights(plan, weights) -> None:
             form = "bf16"
         else:
             raise NotImplementedError(
-                f"{name}: a BF16 tensor or an MXFP8 (data, scale, ...) tuple is supported; "
-                f"got {getattr(weight, 'dtype', type(weight).__name__)}"
+                f"{name}: a BF16 tensor or an MXFP8 (data, scale, ...) tuple is supported; " f"got {getattr(weight, 'dtype', type(weight).__name__)}"
             )
         if form != plan.shared_precision:
             raise NotImplementedError(f"{name}: {form} shared weights on a plan prepared for {plan.shared_precision} (cutemok_prepare's shared_precision)")
