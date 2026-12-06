@@ -499,6 +499,17 @@ $S_{kv}$ -- neither form stages anything in shared memory; the same tiles take t
 to the sequence lengths listed in the support matrix, and the heuristics then pick the narrowest cluster width whose block
 holds the sequence); binding it on any other configuration makes the graph unsupported rather than silently unmasked.
 
+#### FP8 K/V descales (`descale_k`, `descale_v`, python engines only)
+
+On the mixed path (FP16 or BF16 Q and O over FP8 E4M3 or E5M2 K and V), `descale_k` and `descale_v` declare the
+per-tensor factors that dequantize the cache: the graph computes attention over `K * descale_k` and `V * descale_v`. Each
+is a pass-by-value FLOAT tensor of shape (1, 1, 1, 1); its value is read at every execute and must be positive and finite.
+`descale_k` multiplies the softmax scale; `descale_v` multiplies O inside the kernel before its one output rounding, so
+there is no separate scaling pass. They need a static `attn_scale` (not a tensor, not `attn_scale_prefolded`) and are
+forward only. The cuDNN backend does not take them on this path: today the FROST SM100 / SM103 single-Q row and the
+batch-invariant class (engine 20572) serve them, see the [SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md).
+Any other configuration makes the graph unsupported.
+
 #### Score side outputs (`score_max`, `score_sum_exp`)
 
 The two optional ports expose the operands the softmax statistics are built from, per query row and in natural units:
