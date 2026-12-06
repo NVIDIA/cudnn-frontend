@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103) through the public graph API.
+"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103; SM107) through the public graph API.
 
 One token-level problem -- requests whose lengths cross the class's 512-key chunks -- runs through every graph form
 that requests the ``BATCH_INVARIANT`` numerical note. A segment ``(request, q_lo, kv_len)`` runs the request's query
@@ -24,8 +24,9 @@ _CLASSES = {
     90: ("sdpa_fwd_sm90_bi", True, (64, 256, 512, (192, 128)), True),
     100: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
     103: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
+    107: ("sdpa_fwd_sm107_bi", True, (64,), False),
 }
-pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100 or SM103")]
+pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100, SM103 or SM107")]
 
 BI, THD_Q, EXTRA_DIMS, THD_SPLIT = _CLASSES.get(_SM, (None, False, (), False))
 THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if THD_SPLIT else set()
@@ -670,21 +671,26 @@ def test_unserved_request_raises_instead_of_falling_back(when):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's admission")
-@pytest.mark.parametrize("case", ["d96", "fp8_kv_d256", "runtime_scale_d256"])
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's admission, on SM100 / SM103 and the Rubin row")
+@pytest.mark.parametrize("case", ["d96", "fp8_kv_d256", "fp8_kv_d128", "runtime_scale_d256", "bias"])
 def test_note_declines_what_the_class_does_not_serve(case):
-    """The class serves exact head dims with a positive build-time scale, and FP8 K/V only on its single-Q row body: a D96
-    graph, BF16 Q over FP8 K/V at D256 and a runtime (pass-by-value) attn_scale, whose sign is unknown at build, get no
-    plan from the note."""
-    d = {"d96": 96}.get(case, 256)
-    io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case == "fp8_kv_d256" else cudnn.data_type.BFLOAT16
+    """The class serves exact head dims with a positive build-time scale and no bias, and FP8 K/V only on the SM100 / SM103
+    single-Q row body: a D96 graph, BF16 Q over FP8 K/V at D256 (and at D128 on the Rubin row), a runtime (pass-by-value)
+    attn_scale, whose sign is unknown at build, and an additive bias get no plan from the note."""
+    if case == "fp8_kv_d128" and _SM != 107:
+        pytest.skip("SM100 / SM103 serve FP8 K/V at D128")
+    d = {"d96": 96, "fp8_kv_d128": 128, "bias": 128}.get(case, 256)
+    io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case.startswith("fp8_kv") else cudnn.data_type.BFLOAT16
     g = _graph(torch.bfloat16)
     q = g.tensor(dim=[2, H_Q, 256, d], stride=[256 * H_Q * d, d, H_Q * d, 1], data_type=io)
     k, v = (g.tensor(dim=[2, H_KV, 256, d], stride=[256 * H_KV * d, d, H_KV * d, 1], data_type=kv) for _ in range(2))
     scale = d**-0.5
     if case == "runtime_scale_d256":
         scale = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
-    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True)
+    extra = {}
+    if case == "bias":
+        extra["bias"] = g.tensor(dim=[2, H_Q, 256, 256], stride=[H_Q * 256 * 256, 256 * 256, 256, 1], data_type=io)
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True, **extra)
     o.set_output(True).set_dim([2, H_Q, 256, d]).set_stride([256 * H_Q * d, d, H_Q * d, 1]).set_data_type(io)
     st.set_output(True).set_dim([2, H_Q, 256, 1]).set_stride([256 * H_Q, 256, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
     g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
