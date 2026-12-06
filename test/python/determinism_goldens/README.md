@@ -133,7 +133,9 @@ THD independent-origins cases, the declines for D96 and FP8 K/V, and the explici
 The D256 chunk moved from 2048 to 512 keys (the D64 / D128 chunk), which changes D256 rows' bits once. With it, the BI
 suite with `test_sdpa_fwd_decode_d256_sm100.py` and `test_sdpa_fwd_decode_live_columns_sm100.py` passed on a B300 SXM6
 AC (driver 620.70.10, cuDNN 9.24.0): **149 passed, 75 skipped**, including the FP64 reference bounds and decode ==
-prefill bytes at D256. No stored byte golden covers D256.
+prefill bytes at D256. `test_d256_multi_chunk_decode_golden` stores O and Stats of four D256 paged decode rows (up to
+4500 keys, nine chunks; FP16 and BF16). Recorded on a B300 (`98a778ce33bb9402`) and a B200 (`4454e0954b1dcfc7`), then
+re-checked in a new process: 2 passed each, and both GPUs stored the same output bytes.
 
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
