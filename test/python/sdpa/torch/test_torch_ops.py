@@ -452,6 +452,135 @@ class TestSdpaBwdDense:
         torch.library.opcheck(torch.ops.cudnn.sdpa_bwd, (torch.randn_like(o), q, k, v, o, lse, scale), dict(is_causal=True))
 
 
+def ref_masked(q, k, v, scale, add, grad=None):
+    """fp32 reference with an additive score mask broadcastable to (B, H, S_q, S_kv); gradients when ``grad`` is given."""
+    qr, kr, vr = (t.detach().float().requires_grad_(grad is not None) for t in (q, k, v))
+    s = torch.einsum("bhqd,bhkd->bhqk", qr, kr) * scale + add.float()
+    o = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(s, dim=-1), vr)
+    if grad is None:
+        return o, None, None, None
+    o.backward(grad.float())
+    return o, qr.grad, kr.grad, vr.grad
+
+
+class TestSdpaMasks:
+    """Additive bias and the per-key mask on the dense path."""
+
+    B, H, S, D = 2, 4, 256, 64
+
+    def _qkv(self):
+        return (bshd(self.B, self.H, self.S, self.D) for _ in range(3))
+
+    def _bias(self, form):
+        B, H, S = self.B, self.H, self.S
+        if form == "per_key_rows":  # one value per key, broadcast over the query rows
+            vector = torch.zeros(B, 1, 1, S, dtype=torch.bfloat16, device="cuda")
+            vector[0, ..., S - 64 :] = float("-inf")
+            return vector.expand(B, 1, S, S)
+        shape = {"per_batch": (B, 1, S, S), "shared": (1, 1, S, S), "per_head": (B, H, S, S), "fp32": (B, 1, S, S)}[form]
+        bias = torch.randn(shape, device="cuda") * 0.5
+        bias.masked_fill_(torch.ones(S, S, dtype=torch.bool, device="cuda").triu(1), float("-inf"))
+        return bias if form == "fp32" else bias.to(torch.bfloat16)
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("form", ["per_batch", "shared", "per_head", "fp32", "per_key_rows"])
+    def test_bias_forward_backward(self, form):
+        torch.manual_seed(0)
+        q, k, v = self._qkv()
+        bias, scale = self._bias(form), self.D**-0.5
+        o, lse = torch.ops.cudnn.sdpa_fwd(q, k, v, scale, return_lse=True, bias=bias)
+        grad = torch.randn_like(o)
+        dq, dk, dv = torch.ops.cudnn.sdpa_bwd(grad, q, k, v, o, lse, scale, bias=bias)
+        ref, rdq, rdk, rdv = ref_masked(q, k, v, scale, bias, grad)
+        for ours, want in ((o, ref), (dq, rdq), (dk, rdk), (dv, rdv)):
+            assert (ours.float() - want).abs().max().item() < TOL
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("kind", ["boolean", "additive", "additive_fp32"])
+    def test_kv_mask_forward(self, kind):
+        torch.manual_seed(0)
+        q, k, v = self._qkv()
+        keep = torch.ones(self.B, 1, 1, self.S, dtype=torch.bool, device="cuda")
+        keep[0, ..., self.S - 64 :] = False
+        add = torch.zeros(keep.shape, device="cuda").masked_fill_(~keep, float("-inf"))
+        kv_mask = {"boolean": keep, "additive": add.to(torch.bfloat16), "additive_fp32": add}[kind]
+        scale = self.D**-0.5
+        try:
+            o, _ = torch.ops.cudnn.sdpa_fwd(q, k, v, scale, kv_mask=kv_mask)
+        except cudnn.cudnnGraphNotSupportedError:
+            raise pytest.skip.Exception("no engine serves the per-key mask on this device") from None
+        ref, _, _, _ = ref_masked(q, k, v, scale, add)
+        assert (o.float() - ref).abs().max().item() < TOL
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("operand", ["bias", "kv_mask"])
+    def test_mask_autograd(self, operand):
+        torch.manual_seed(0)
+        q, k, v = (t.requires_grad_(True) for t in self._qkv())
+        scale = self.D**-0.5
+        if operand == "bias":
+            mask = self._bias("per_batch")
+        else:
+            mask = torch.zeros(self.B, 1, 1, self.S, dtype=torch.bfloat16, device="cuda")
+            mask[0, ..., self.S - 64 :] = float("-inf")
+        try:
+            o, _ = torch.ops.cudnn.sdpa_fwd(q, k, v, scale, return_lse=True, **{operand: mask})
+        except cudnn.cudnnGraphNotSupportedError:
+            raise pytest.skip.Exception("no engine serves the per-key mask on this device") from None
+        grad = torch.randn_like(o)
+        o.backward(grad)
+        ref, rdq, rdk, rdv = ref_masked(q, k, v, scale, mask, grad)
+        for ours, want in ((o, ref), (q.grad, rdq), (k.grad, rdk), (v.grad, rdv)):
+            assert (ours.detach().float() - want).abs().max().item() < TOL
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("operand", ["bias", "kv_mask"])
+    def test_mask_updated_in_place_after_the_forward_fails_the_backward(self, operand):
+        """An in-place update of the mask between the forward and the backward raises autograd's version error."""
+        torch.manual_seed(0)
+        q, k, v = (t.requires_grad_(True) for t in self._qkv())
+        scale = self.D**-0.5
+        if operand == "bias":
+            mask = self._bias("per_batch")
+        else:
+            mask = torch.zeros(self.B, 1, 1, self.S, dtype=torch.bfloat16, device="cuda")
+            mask[0, ..., self.S - 64 :] = float("-inf")
+        try:
+            o, _ = torch.ops.cudnn.sdpa_fwd(q, k, v, scale, return_lse=True, **{operand: mask})
+        except cudnn.cudnnGraphNotSupportedError:
+            raise pytest.skip.Exception("no engine serves the per-key mask on this device") from None
+        mask[..., ::2].add_(1)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            torch.autograd.grad(o, (q, k, v), torch.randn_like(o))
+
+    @pytest.mark.L0
+    def test_mask_contract(self):
+        torch.manual_seed(0)
+        q, k, v = self._qkv()
+        B, S = self.B, self.S
+        bias = torch.zeros(B, 1, S, S, dtype=torch.bfloat16, device="cuda")
+        kv_mask = torch.ones(B, 1, 1, S, dtype=torch.bool, device="cuda")
+        with pytest.raises(ValueError, match="not both"):
+            torch.ops.cudnn.sdpa_fwd(q, k, v, 0.125, bias=bias, kv_mask=kv_mask)
+        with pytest.raises(ValueError, match="must broadcast"):
+            torch.ops.cudnn.sdpa_fwd(q, k, v, 0.125, bias=bias[..., : S - 8])
+        with pytest.raises(ValueError, match="must be \\(1\\|B, 1\\|H_q"):
+            torch.ops.cudnn.sdpa_fwd(q, k, v, 0.125, bias=bias[:, :, :1])
+        with pytest.raises(ValueError, match="dtype"):
+            torch.ops.cudnn.sdpa_fwd(q, k, v, 0.125, bias=bias.double())
+        with pytest.raises(ValueError, match="must broadcast"):
+            torch.ops.cudnn.sdpa_fwd(q, k, v, 0.125, kv_mask=kv_mask.expand(B, 1, S, S))
+        cu = torch.tensor([0, S], dtype=torch.int32, device="cuda")
+        packed = torch.randn(S, self.H, self.D, dtype=torch.bfloat16, device="cuda")
+        with pytest.raises(ValueError, match="dense-only"):
+            torch.ops.cudnn.sdpa_fwd(packed, packed, packed, 0.125, cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=S, max_seqlen_kv=S, bias=bias[:1])
+        with pytest.raises(ValueError, match="dense-only"):
+            torch.ops.cudnn.sdpa_bwd(
+                packed, packed, packed, packed, packed, torch.zeros(S, self.H, 1, device="cuda"), 0.125,
+                cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=S, max_seqlen_kv=S, bias=bias[:1],
+            )  # fmt: skip
+
+
 class TestSdpaVarlen:
     """THD (packed varlen) forward + backward through the ops directly."""
 
@@ -539,6 +668,52 @@ class TestSdpaVarlen:
         # dk/dv accumulate GQA groups in bf16 — error grows ~sqrt(group)
         assert (dk.float() - rdk).abs().max().item() < TOL * group**0.5
         assert (dv.float() - rdv).abs().max().item() < TOL * group**0.5
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("layout", ["packed_th1", "packed_th", "packed_head_major_view", "padded"])
+    def test_thd_backward_lse_layouts(self, layout, monkeypatch):
+        """The backward takes the forward's packed stats as they are, a head-major (H, T) buffer viewed token-major,
+        or the padded (B, H, max_seqlen_q, 1) form."""
+        monkeypatch.setattr(torch_op, "_graph_cache", {})
+        torch.manual_seed(0)
+        lens, H, D = [200, 313, 96], 8, 128
+        q, k, v, cu, T, mx = self._make(lens, H, H, D)
+        scale = D**-0.5
+        o, lse = torch.ops.cudnn.sdpa_fwd(
+            q, k, v, scale, is_causal=True,
+            cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=mx, max_seqlen_kv=mx, return_lse=True,
+        )  # fmt: skip
+        grad = torch.randn_like(o)
+        lse_arg = {
+            "packed_th1": lambda: lse,
+            "packed_th": lambda: lse[:, :, 0],
+            "packed_head_major_view": lambda: lse[:, :, 0].t().contiguous().t(),
+            "padded": lambda: torch_op.thd_lse_to_padded(lse.squeeze(-1), cu, mx),
+        }[layout]()
+        dq, dk, dv = torch.ops.cudnn.sdpa_bwd(
+            grad, q, k, v, o, lse_arg, scale, is_causal=True,
+            cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=mx, max_seqlen_kv=mx,
+        )  # fmt: skip
+        _, _, rdq, rdk, rdv = self._ref(q, k, v, cu, is_causal=True, grad=grad)
+        assert (dq.float() - rdq).abs().max().item() < TOL
+        assert (dk.float() - rdk).abs().max().item() < TOL
+        assert (dv.float() - rdv).abs().max().item() < TOL
+        # A packed lse is declared ragged exactly where the backend reads ragged Stats.
+        (key,) = [key for key in torch_op._graph_cache if key[0] == "sdpa_bwd"]
+        assert (T in key) == (layout != "padded" and torch_op._bwd_reads_ragged_stats(q.device))
+
+    @pytest.mark.L0
+    def test_thd_backward_rejects_an_lse_of_neither_layout(self):
+        torch.manual_seed(0)
+        q, k, v, cu, T, mx = self._make([128, 256], 4, 4, 64)
+        o, lse = torch.ops.cudnn.sdpa_fwd(
+            q, k, v, 0.125, cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=mx, max_seqlen_kv=mx, return_lse=True
+        )  # fmt: skip
+        with pytest.raises(ValueError, match="must be packed .* or padded"):
+            torch.ops.cudnn.sdpa_bwd(
+                torch.randn_like(o), q, k, v, o, lse[:-1], 0.125,
+                cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=mx, max_seqlen_kv=mx,
+            )  # fmt: skip
 
     @pytest.mark.L0
     def test_thd_autograd(self):
