@@ -263,8 +263,6 @@ RAW_KV_ELEMS = max(kBufferElems, vBufferElems) // KV_PACK
 SF_SLOT_BYTES = CFG.TILE_N * max(SF_ROW_K, SF_ROW_V) if NVFP4_KV else 0
 # Raw slots per side: K slot i at i * RAW_KV_ELEMS, V slot i at (RAW_STAGES + i) * RAW_KV_ELEMS; tile t uses slot t % RAW_STAGES.
 RAW_STAGES = int(getattr(CFG, "RAW_STAGES", 1))
-if RAW_STAGES > 1 and (NVFP4_KV or TH_KV):
-    raise ValueError("RAW_STAGES > 1: per-tensor FP8 K/V only (the NVFP4 / per-key scale staging is one slot deep)")
 if NVFP4_KV and (CFG.K_SWZ_BYTES != 128 or CFG.V_SWZ_BYTES != 128):
     raise ValueError("NVFP4 K/V: the packed raw tiles use the 32-byte swizzle under the half ring's 128-byte one")
 oBufferElems = CFG.TILE_M * CFG.TILE_O
@@ -614,13 +612,14 @@ def _kernel(
     # Per raw K slot: 1 while it carries tiles; the load warp writes 0 into the next slot and arrives without bytes to
     # stop the converters, which reach that slot only after every tile before it.
     raw_cmd = cutlass.Array(cutlass.Int32, RAW_STAGES, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(LOW_BIT_KV) else None
-    sSF = cutlass.Array(cutlass.Uint8, 2 * SF_SLOT_BYTES, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(NVFP4_KV) else None
-    # Per-key scales (TH_KV): slot 0 is the load warp's staging area, slots 1 .. S_STAGES the ring the converter fills for
-    # the softmax warps, indexed by the S slot cursor (one tile per S slot, same order).
+    sSF = cutlass.Array(cutlass.Uint8, 2 * RAW_STAGES * SF_SLOT_BYTES, alignment=16, space=cutlass.AddressSpace.smem) if cutlass.const_expr(NVFP4_KV) else None
+    # Per-key scales (TH_KV): slots 0 .. RAW_STAGES - 1 are the load warp's staging areas (one per raw K slot, read before
+    # that slot is released), the next S_STAGES the ring the converter fills for the softmax warps, indexed by the S slot
+    # cursor (one tile per S slot, same order). NVFP4's sSF holds one block-scale slot per raw slot, K slots first.
     th = None
     if cutlass.const_expr(TH_KV):
         th = (
-            cutlass.Array(cutlass.Float32, (1 + LAYOUT.S_STAGES) * TH_SLOT, alignment=16, space=cutlass.AddressSpace.smem),
+            cutlass.Array(cutlass.Float32, (RAW_STAGES + LAYOUT.S_STAGES) * TH_SLOT, alignment=16, space=cutlass.AddressSpace.smem),
             MBarrier(
                 cutlass.Array(cutlass.Int64, LAYOUT.S_STAGES, alignment=16, space=cutlass.AddressSpace.smem),
                 stages=LAYOUT.S_STAGES,
@@ -1125,13 +1124,22 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
             raw_v = sKV_copy.subview((raw_state.idx + cutlass.Int32(RAW_STAGES)) * cutlass.Int32(RAW_KV_ELEMS))
             ks_t = vs_t = None
             if cutlass.const_expr(TH_KV):
-                ks_t = th[0][th_t]
-                vs_t = th[0][th_t + cutlass.Int32(CFG.TILE_N)]
+                th_raw = raw_state.idx * cutlass.Int32(TH_SLOT) + th_t
+                ks_t = th[0][th_raw]
+                vs_t = th[0][th_raw + cutlass.Int32(CFG.TILE_N)]
             bars.mb_k_empty[kv_state.idx].wait(kv_state.phase)
             dst = sK[kv_state.idx]
             if cutlass.const_expr(NVFP4_KV):
                 convert_nvfp4_smem_tile(
-                    replace(dst, base=raw_k), dst, sSF, SF_ROW_K, CFG.K_SWZ_BYTES, STORAGE_DTYPE, chunks=CVT_CHUNKS, part=part, parts=CFG.CONVERT_WARPS
+                    replace(dst, base=raw_k),
+                    dst,
+                    sSF.subview(raw_state.idx * cutlass.Int32(SF_SLOT_BYTES)),
+                    SF_ROW_K,
+                    CFG.K_SWZ_BYTES,
+                    STORAGE_DTYPE,
+                    chunks=CVT_CHUNKS,
+                    part=part,
+                    parts=CFG.CONVERT_WARPS,
                 )
             else:
                 convert_fp8_smem_tile(replace(dst, base=raw_k), dst, CFG.K_SWZ_BYTES, STORAGE_DTYPE, chunks=CVT_CHUNKS, part=part, parts=CFG.CONVERT_WARPS)
@@ -1140,7 +1148,7 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
             bars.mb_k_full[kv_state.idx].arrive(cta_group=1, leader_cta_id=cutlass.Int32(0))
             if cutlass.const_expr(TH_KV):
                 th[2][th_state.idx].wait(th_state.phase)
-                slot = cutlass.Int32(TH_SLOT) * (th_state.idx + cutlass.Int32(1))
+                slot = cutlass.Int32(TH_SLOT) * (th_state.idx + cutlass.Int32(RAW_STAGES))
                 th[0][slot + th_t] = ks_t
                 th[0][slot + cutlass.Int32(CFG.TILE_N) + th_t] = vs_t
                 th[1][th_state.idx].arrive()
@@ -1153,7 +1161,7 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
                 convert_nvfp4_smem_tile(
                     replace(dst, base=raw_v),
                     dst,
-                    sSF.subview(SF_SLOT_BYTES),
+                    sSF.subview((raw_state.idx + cutlass.Int32(RAW_STAGES)) * cutlass.Int32(SF_SLOT_BYTES)),
                     SF_ROW_V,
                     CFG.V_SWZ_BYTES,
                     STORAGE_DTYPE,
@@ -1372,9 +1380,13 @@ def _tmaldg_warp_group(
                         q_tma_batch,
                         TMA_QK_GRANU_ELEMS,
                         sf_k_tensor,
-                        sSF,
+                        sSF.subview(raw_state.idx * cutlass.Int32(SF_SLOT_BYTES)) if cutlass.const_expr(NVFP4_KV) else None,
                         SF_ROW_K,
-                        (sf_k_tensor, sf_v_tensor, th[0], block_table_v_tensor) if cutlass.const_expr(TH_KV) else None,
+                        (
+                            (sf_k_tensor, sf_v_tensor, th[0].subview(raw_state.idx * cutlass.Int32(TH_SLOT)), block_table_v_tensor)
+                            if cutlass.const_expr(TH_KV)
+                            else None
+                        ),
                         pages_k,
                     )
                     if cutlass.const_expr(PAGED_KV):
@@ -1394,7 +1406,7 @@ def _tmaldg_warp_group(
                         q_tma_batch,
                         TMA_VO_GRANU_ELEMS,
                         sf_v_tensor,
-                        sSF.subview(SF_SLOT_BYTES) if cutlass.const_expr(NVFP4_KV) else None,
+                        sSF.subview((raw_state.idx + cutlass.Int32(RAW_STAGES)) * cutlass.Int32(SF_SLOT_BYTES)) if cutlass.const_expr(NVFP4_KV) else None,
                         SF_ROW_V,
                         None,
                         pages_v,
@@ -2001,7 +2013,7 @@ def _softmax_kv_body_full(
     if cutlass.const_expr(TH_KV):
         # This tile's per-key scales: the ring slot of the S slot (same cursor).
         th[1][s_idx].wait(s_phase)
-        th_base = cutlass.Int32(TH_SLOT) * (s_idx + cutlass.Int32(1))
+        th_base = cutlass.Int32(TH_SLOT) * (s_idx + cutlass.Int32(RAW_STAGES))
 
     tmem_base = tmem_ptr_i32.load()
     s_addr_base = tmem_base + s_idx * cutlass.Int32(LAYOUT.S_SLOT_COLS)

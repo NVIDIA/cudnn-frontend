@@ -257,10 +257,15 @@ def _convert_fields(params: TemplateParams) -> dict:
     return dict(CONVERT_WARPS=4, CONVERT_WARP_BASE=12, TOTAL_WARPS=16, THREADS_PER_CTA=16 * 32)
 
 
-def _raw_stages(params: TemplateParams) -> int:
-    """Raw low-bit slots per side. Per-tensor FP8 K/V runs two, so the load warp's TMA for the next tile overlaps the
-    converters widening this one; the NVFP4 and per-key scale staging is one slot deep."""
-    return 2 if params.dtype_kv in (0, 1) and not getattr(params, "kv_scale_th", 0) else 1
+def _raw_stages(params: TemplateParams, d: int) -> int:
+    """Raw low-bit slots per side: two let the load warp's TMA for the next tile overlap the converters widening this
+    one. Per-key scales at d128 keep one (a second slot and its scale staging exceed the SMEM cap), and so does NVFP4
+    below 64-key pages or without a page table (one slot measured faster at page 16; unpaged not measured)."""
+    if params.dtype_kv in (0, 1):
+        return 1 if getattr(params, "kv_scale_th", 0) and d != 64 else 2
+    if params.dtype_kv == DTYPE_KV_NVFP4:
+        return 2 if params.paged_kv and params.page_size >= 64 else 1
+    return 1
 
 
 def _d128_smem_bytes(cfg) -> int:
@@ -424,7 +429,7 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
         RAGGED_Q=int(params.ragged_q),
         **_bi_fields(params, d_qk),
         **_convert_fields(params),
-        RAW_STAGES=_raw_stages(params),
+        RAW_STAGES=_raw_stages(params, d_qk),
     )
     _validate_cfg_d128_decode(cfg)
     return cfg, _tma_iters(cfg)
@@ -544,7 +549,7 @@ def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]
         PAGE_SIZE=int(params.page_size),
         **_bi_fields(params, 64),
         **_convert_fields(params),
-        RAW_STAGES=_raw_stages(params),
+        RAW_STAGES=_raw_stages(params, 64),
     )
     _validate_cfg_d64_decode(cfg)
     return cfg, _tma_iters(cfg)
