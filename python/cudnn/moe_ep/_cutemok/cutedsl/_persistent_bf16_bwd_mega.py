@@ -55,7 +55,7 @@ Private device module; the public entry is ``persistent_bf16_bwd.backward_bf16``
 
 from ._version_gate import require_cutedsl
 
-require_cutedsl()  # CuTe DSL >= 4.5.2 (cu13), before CUTLASS is imported
+require_cutedsl()  # CuTe DSL >= 4.8 (cu13), before CUTLASS is imported
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -2240,8 +2240,7 @@ class _PersistentBf16BwdMega:
     ):
         """AB-load warp: a run of routed Wgrad records back to back.  Each task's loads, then the next record taken
         right here, without the main loop's role dispatch and _run_tma_gemm_task's kind chain: the per-task path was
-        instruction-fetch bound (ncu: no_inst on nearly every sampled instruction of it, run215) and kept the next
-        task's first TMA about 1.6k cycles behind the previous task's last one (run214).  record: the current record
+        instruction-fetch bound and kept the next task's first TMA well behind the previous task's last one.  record: the current record
         (TASK_INFO_FIELDS order), a routed Wgrad one.  Returns the first record that is not a routed Wgrad (or the stop
         record), already taken from the task-info pipeline: the main loop dispatches it without taking another."""
         (

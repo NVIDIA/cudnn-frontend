@@ -34,7 +34,7 @@ _CODEGEN_EPOCH = "mxfp8-quantize-warp-v4-bf16copy"
 
 from ._version_gate import require_cutedsl
 
-require_cutedsl()  # CuTe DSL >= 4.5.2 (cu13), before CUTLASS is imported
+require_cutedsl()  # CuTe DSL >= 4.8 (cu13), before CUTLASS is imported
 
 import torch
 import cuda.bindings.driver as cuda
@@ -382,7 +382,7 @@ class _Mxfp8Quantize:
 
         if cutlass.const_expr(self.return_normal and not self.return_transposed):
             out_row0 = payload.iterator.toint() + (Int64(expert) * rows + r0) * cols + c0
-            scale0 = scales.iterator.toint() + ((Int64(expert * row_blocks + row_block) * Int64(col_blocks) + Int64(col_block)) << Int64(9))
+            scale0 = scales.iterator.toint() + (((Int64(expert) * Int64(row_blocks) + Int64(row_block)) * Int64(col_blocks) + Int64(col_block)) << Int64(9))
             _quantize_normal_direct(src_base, src_row_bytes, out_row0, cols, scale0, unit, lane)
         else:
             storage = utils.SmemAllocator().allocate(self.shared_storage)
@@ -402,12 +402,16 @@ class _Mxfp8Quantize:
             cute.arch.sync_warp()
 
             out_t_base = payload_t.iterator.toint() + (Int64(expert) * cols + c0) * rows + r0
-            scale_t0 = scales_t.iterator.toint() + ((Int64(expert * col_blocks + col_block) * Int64(row_blocks) + Int64(row_block)) << Int64(9))
+            scale_t0 = scales_t.iterator.toint() + (
+                ((Int64(expert) * Int64(col_blocks) + Int64(col_block)) * Int64(row_blocks) + Int64(row_block)) << Int64(9)
+            )
             _quantize_transposed_smem(warp_smem, lane, out_t_base, rows, scale_t0, unit)
 
             if cutlass.const_expr(self.return_normal):
                 out_row0 = payload.iterator.toint() + (Int64(expert) * rows + r0) * cols + c0
-                scale0 = scales.iterator.toint() + ((Int64(expert * row_blocks + row_block) * Int64(col_blocks) + Int64(col_block)) << Int64(9))
+                scale0 = scales.iterator.toint() + (
+                    ((Int64(expert) * Int64(row_blocks) + Int64(row_block)) * Int64(col_blocks) + Int64(col_block)) << Int64(9)
+                )
                 _quantize_normal_smem(warp_smem, lane, out_row0, cols, scale0, unit)
 
 
@@ -426,6 +430,8 @@ def _validate(x_bf16, return_normal, return_transposed):
         raise ValueError("x_bf16 dimensions must be positive")
     if x_bf16.shape[-2] % QUANT_TILE or x_bf16.shape[-1] % QUANT_TILE:
         raise ValueError("x_bf16 M and N dimensions must be divisible by 128")
+    if x_bf16.shape[-2] // QUANT_TILE > 65535 or (x_bf16.ndim == 3 and x_bf16.shape[0] > 65535):
+        raise ValueError(f"x_bf16 shape {tuple(x_bf16.shape)} exceeds CUDA grid y/z limit (65535 blocks)")
     if type(return_normal) is not bool or type(return_transposed) is not bool:
         raise TypeError("return_normal and return_transposed must be booleans")
     if not return_normal and not return_transposed:

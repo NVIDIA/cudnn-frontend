@@ -404,24 +404,35 @@ def test_shared_output_gate(group, precision, main_grad):
 
 
 @pytest.mark.parametrize(
-    "precision,gated,gate_up_context", [("bf16", False, "mxfp8"), ("mxfp8", False, "mxfp8"), ("mxfp8", False, "bf16"), ("bf16", True, "mxfp8")]
+    "precision,gated,gate_up_context,shared_precision",
+    [
+        ("bf16", False, "mxfp8", "bf16"),
+        ("mxfp8", False, "mxfp8", "bf16"),
+        ("mxfp8", False, "bf16", "bf16"),
+        ("mxfp8", False, "mxfp8", "mxfp8"),
+        ("mxfp8", False, "bf16", "mxfp8"),
+        ("bf16", True, "mxfp8", "bf16"),
+    ],
 )
-def test_cuda_graph(group, precision, gated, gate_up_context):
+def test_cuda_graph(group, precision, gated, gate_up_context, shared_precision):
     """Forward and backward captured once after one eager warm-up call, and replayed on new inputs written into the
     captured tensors (routing included): every replay matches an eager call bit for bit.  The captured calls
     allocate their results in the graph's pool.  ``gated``: with the shared output gate."""
     rank, world_size, device = group
     config = _config(gate_up_context=gate_up_context)
-    plan = _prepare(config, device, routed_precision=precision, shared_output_gate=gated)
+    plan = _prepare(config, device, routed_precision=precision, shared_precision=shared_precision, shared_output_gate=gated)
     x, top_experts, router_weights, shared, routed, d_output = _inputs(rank, world_size, device, 50)
     gate = dict(shared_output_gate_weight=_gate_weight(rank, device, 55)) if gated else {}
     forward_routed = backward_routed = routed
+    forward_shared = backward_shared = shared
     if precision == "mxfp8":
         forward_routed, backward_routed = cutemok_quantize_weights(*routed)
+    if shared_precision == "mxfp8":
+        forward_shared, backward_shared = cutemok_quantize_weights(*shared)
 
     def step():
-        output, schedule, saved = cutemok_forward(x, top_experts, router_weights, *shared, *forward_routed, plan=plan, config=config, **gate)
-        grads = cutemok_backward(d_output, x, router_weights, *shared, *backward_routed, schedule, saved, plan=plan, config=config, **gate)
+        output, schedule, saved = cutemok_forward(x, top_experts, router_weights, *forward_shared, *forward_routed, plan=plan, config=config, **gate)
+        grads = cutemok_backward(d_output, x, router_weights, *backward_shared, *backward_routed, schedule, saved, plan=plan, config=config, **gate)
         return [output, *list(grads)[: 9 if gated else 8]]
 
     names = ("output", *GRADIENT_NAMES, *(("d_w_output_gate",) if gated else ()))
@@ -438,7 +449,9 @@ def test_cuda_graph(group, precision, gated, gate_up_context):
         eager = [t.clone() for t in step()]
         graph.replay()
         assert_bitwise(
-            dict(zip(names, captured, strict=True)), dict(zip(names, eager, strict=True)), f"{precision}{' gated' if gated else ''}: seed {seed} vs eager"
+            dict(zip(names, captured, strict=True)),
+            dict(zip(names, eager, strict=True)),
+            f"{precision}/{shared_precision} ctx={gate_up_context}{' gated' if gated else ''}: seed {seed} vs eager",
         )
     del graph
     dist.barrier()
@@ -703,10 +716,20 @@ def test_cache_hit_scratch_at_new_addresses(group, precision):
     dist.barrier()
 
 
-def _host_plan(precision, shared_output_gate=False):
+def _host_plan(precision, shared_output_gate=False, has_shared=False, shared_precision="bf16"):
     """A plan object for the declines, which are raised before a plan's buffers are touched."""
     fields = {field.name: None for field in dataclasses.fields(CuteMoKPlan)}
-    return CuteMoKPlan(**fields | {"routed_precision": precision, "shared_output_gate": shared_output_gate, "_views": {}, "_shapes": {}})
+    return CuteMoKPlan(
+        **fields
+        | {
+            "routed_precision": precision,
+            "shared_precision": shared_precision,
+            "has_shared": has_shared,
+            "shared_output_gate": shared_output_gate,
+            "_views": {},
+            "_shapes": {},
+        }
+    )
 
 
 def test_declines():
@@ -715,10 +738,11 @@ def test_declines():
     top_experts = torch.zeros(512, 2, dtype=torch.int32)
     router_weights = torch.zeros(512, 2, dtype=torch.float32)
     routed = [torch.zeros(1, 256, 256, dtype=torch.bfloat16)] * 3
+    shared = [torch.zeros(256, 256, dtype=torch.bfloat16)] * 3
     buffers = dict(plan=_host_plan("bf16"), config=CuteMoKConfig())
 
-    def forward(x=x, top_experts=top_experts, router_weights=router_weights, routed=routed, **changes):
-        cutemok_forward(x, top_experts, router_weights, None, None, None, *routed, **buffers | changes)
+    def forward(x=x, top_experts=top_experts, router_weights=router_weights, shared=(None, None, None), routed=routed, **changes):
+        cutemok_forward(x, top_experts, router_weights, *shared, *routed, **buffers | changes)
 
     for arguments, name in (
         (dict(x=x.float()), "x"),
@@ -727,6 +751,14 @@ def test_declines():
         (dict(router_weights=router_weights.bfloat16()), "router_weights"),
         (dict(routed=[(w, w) for w in routed]), "routed_gate_weights: mxfp8 routed weights"),
         (dict(plan=_host_plan("mxfp8")), "routed_gate_weights: bf16 routed weights"),
+        (dict(shared=shared), "routed-only plan"),
+        (dict(plan=_host_plan("bf16", has_shared=True)), "required for a plan prepared with has_shared=True"),
+        (dict(plan=_host_plan("bf16", has_shared=True), shared=[w.float() for w in shared]), "shared_gate_weights"),
+        (dict(plan=_host_plan("mxfp8", has_shared=True, shared_precision="mxfp8"), shared=shared, routed=[(w, w) for w in routed]), "bf16 shared weights"),
+        (
+            dict(plan=_host_plan("mxfp8", has_shared=True, shared_precision="bf16"), shared=[(w, w) for w in shared], routed=[(w, w) for w in routed]),
+            "mxfp8 shared weights",
+        ),
     ):
         with pytest.raises(NotImplementedError, match=name):
             forward(**arguments)
@@ -737,7 +769,7 @@ def test_declines():
     # The shared output gate: the weight is given exactly when the plan was prepared with it.
     weight = torch.zeros(1, 256, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="pass shared_output_gate_weight"):
-        forward(plan=_host_plan("bf16", shared_output_gate=True))
+        forward(plan=_host_plan("bf16", shared_output_gate=True, has_shared=True), shared=shared)
     with pytest.raises(ValueError, match="prepared without the shared output gate"):
         forward(shared_output_gate_weight=weight)
     with pytest.raises(ValueError, match="prepared without the shared output gate"):
@@ -746,12 +778,17 @@ def test_declines():
     gate, up = torch.zeros(2, 256, 512, dtype=torch.bfloat16), torch.zeros(2, 256, 512, dtype=torch.bfloat16)
     down = torch.zeros(2, 512, 256, dtype=torch.bfloat16)
     odd = torch.zeros(2, 192, 512, dtype=torch.bfloat16)
+    sh_gate, sh_up = torch.zeros(256, 512, dtype=torch.bfloat16), torch.zeros(256, 512, dtype=torch.bfloat16)
+    sh_down = torch.zeros(512, 256, dtype=torch.bfloat16)
     for arguments, error, match in (
         ((None, up, down), TypeError, "gate must be a torch.Tensor"),
         ((gate.float(), up, down), TypeError, "gate must be bfloat16"),
         ((gate, up[:, :128], down), ValueError, "up must have gate's shape"),
         ((odd, odd.clone(), torch.zeros(2, 512, 192, dtype=torch.bfloat16)), ValueError, "multiples of 128"),
         ((gate, up, down), ValueError, "CUDA device"),
+        ((sh_gate, sh_gate, sh_down), ValueError, "only supported for 3-D routed weights"),
+        ((sh_gate, up, sh_down), ValueError, "same rank"),
+        ((sh_gate, sh_up, sh_down), ValueError, "CUDA device"),
     ):
         with pytest.raises(error, match=match):
             cutemok_quantize_weights(*arguments)

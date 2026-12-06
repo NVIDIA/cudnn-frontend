@@ -222,7 +222,7 @@ def _tmem_store_32x32b_x16(address: Int32, words: list, *, loc=None, ip=None) ->
         None,
         [Int32(address).ir_value(loc=loc, ip=ip)] + [Uint32(w).ir_value(loc=loc, ip=ip) for w in words],
         "tcgen05.st.sync.aligned.32x32b.x16.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, " "$14, $15, $16};",
-        "r" + ",r" * 16,
+        "r" + ",r" * 16 + ",~{memory}",
         has_side_effects=True,
         asm_dialect=0,
         loc=loc,

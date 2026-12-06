@@ -77,7 +77,9 @@ Y_DONE_ROW_BLOCK: Final = 128
 # plans below hold the loop-invariant arguments, and state buffers and streams
 # are fresh per call.
 _CODEGEN_EPOCH: Final = (
-    "runtime-geometry-linear-expert-dsl48-v2-epsize-runtime-clc-drain-lane0-geomparams-backoff-taskdecode-commworkerinterleave-swapab-stm2-epicombine-tail-clip-role-elif-pfentry-commtileshape-commwarpslot-commoneloop-deadprune-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s"
+    "runtime-geometry-linear-expert-dsl48-v2-epsize-runtime-clc-drain-lane0-geomparams-backoff-taskdecode"
+    "-commworkerinterleave-swapab-stm2-epicombine-tail-clip-role-elif-pfentry-commtileshape-commwarpslot"
+    "-commoneloop-deadprune-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s"
 )
 _ABI_EPOCH: Final = "persistent-bf16-nine-output-five-counter-v1"
 
@@ -819,11 +821,7 @@ def validate_persistent_bf16_call(
             sliced=name.startswith("routed_"),
         )
 
-    if getattr(schedule, "valid_tokens_per_expert", None) is None:
-        raise ValueError(
-            "schedule.valid_tokens_per_expert is missing: the CuTe DSL forward needs a schedule built by "
-            "the CuTe DSL scheduler (build_schedule with CuteMoKConfig)"
-        )
+    valid_counts = schedule.tokens_per_expert if getattr(schedule, "valid_tokens_per_expert", None) is None else schedule.valid_tokens_per_expert
     schedule_specs = (
         ("schedule.peer_rank", schedule.peer_rank, (workspace.schedule_capacity,)),
         (
@@ -839,7 +837,7 @@ def validate_persistent_bf16_call(
         ),
         (
             "schedule.valid_tokens_per_expert",
-            schedule.valid_tokens_per_expert,
+            valid_counts,
             (num_local_experts,),
         ),
     )
@@ -1168,9 +1166,10 @@ def _build_launch_plan(
 
 
 def _schedule_tensors(schedule) -> tuple[object, ...]:
-    """The schedule tensors of the launch, in slot order (a schedule without
-    valid_tokens_per_expert fails the full validation)."""
-    return (schedule.peer_rank, schedule.peer_token_idx, schedule.num_tokens, schedule.tokens_per_expert, schedule.valid_tokens_per_expert)
+    """The schedule tensors of the launch, in slot order (legacy schedules without
+    valid_tokens_per_expert fall back to tokens_per_expert)."""
+    valid_counts = schedule.tokens_per_expert if getattr(schedule, "valid_tokens_per_expert", None) is None else schedule.valid_tokens_per_expert
+    return (schedule.peer_rank, schedule.peer_token_idx, schedule.num_tokens, schedule.tokens_per_expert, valid_counts)
 
 
 def forward_bf16(
@@ -1264,7 +1263,12 @@ def forward_bf16(
         # The address tables are plan sources: the plan keeps the (3, E) table derived from them.
         # The weights are matched by address and layout (LaunchPlanCache views): the template refills
         # them on every call, and a caller may pass new Gate / Up row views of one FC1 on every call.
-        sources = (workspace.x_buffer, workspace.combine_buffer, *(tables or ()))
+        sources = (
+            workspace.x_buffer,
+            workspace.combine_buffer,
+            *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
+            *(tables or ()),
+        )
         schedule_tensors = _schedule_tensors(schedule)
         shared_input = workspace.x_buffer if x_shared is None else x_shared
         # Everything else the validation and the arguments read: geometry, the workspace scalars

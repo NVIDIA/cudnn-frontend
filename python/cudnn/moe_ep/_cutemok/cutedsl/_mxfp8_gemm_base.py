@@ -16,7 +16,7 @@ which has to precede any readiness or buffer-done arrival.
 
 from ._version_gate import require_cutedsl
 
-require_cutedsl()  # CuTe DSL >= 4.5.2 (cu13), before CUTLASS is imported
+require_cutedsl()  # CuTe DSL >= 4.8 (cu13), before CUTLASS is imported
 
 import cutlass
 import cutlass.cute as cute

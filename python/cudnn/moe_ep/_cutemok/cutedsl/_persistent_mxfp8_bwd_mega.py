@@ -954,7 +954,7 @@ def _swiglu_minibatch_word(wgrad_read_consumed: cute.Tensor, minibatch: Int32) -
     """The index of minibatch ``minibatch``'s routed SwiGLU-backward word, which its routed Wgrad waits on: the
     words after ``wgrad_read_consumed``'s ring-slot entries, one per minibatch of the capacity, the last for minibatch
     0 (like ``d_y_routed_ready``'s stream head, the index comes from the end, with no capacity scalar).  A counter of
-    the CuTe DSL kernel alone (the C++ backend takes neither part of it)."""
+    the CuTe DSL kernel."""
     return Int32(wgrad_read_consumed.shape[0]) - Int32(1) - minibatch
 
 
@@ -2023,7 +2023,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         first + l, first + l + 32, ... (relaxed); every lane then fences (acquire) and the warp barrier orders the
         fences before the record's release (the BF16 backward's _wait_routed_wgrad_inputs).  Done one task ahead of
         the producer warps instead of an elected poll + acquire fence on both of them before every K tile that entered
-        a row block or a minibatch (run242: about half of their time in a routed Wgrad task)."""
+        a row block or a minibatch (reducing idle spin time in routed Wgrad tasks)."""
         swiglu_columns = intermediate_size // Int32(SWIGLU_TILE)
         lane = cute.arch.lane_idx()
         row_block = k_start // Int32(MLP_TILE_M) + lane

@@ -81,7 +81,11 @@ REQUIRED_CUDA_MAJOR = 13
 ROUTED_DTYPE = "bfloat16"
 # Executor cache identity: compiled code only; geometry, strides, schedule
 # contents and clamp values are per-call runtime arguments.
-_CODEGEN_EPOCH = "bwd-runtime-geometry-dsl48-v2-epsize-runtime-smalltuple-commworkerinterleave-taskdecode-swiglupeek-onegeometry-commtileshape-commwarpslot-commoneloop-deadprune-v1-atomicclaim-taskstream-expertcursor-table-commclaim-claimfix1"
+_CODEGEN_EPOCH = (
+    "bwd-runtime-geometry-dsl48-v2-epsize-runtime-smalltuple-commworkerinterleave-taskdecode-swiglupeek"
+    "-onegeometry-commtileshape-commwarpslot-commoneloop-deadprune-v1-atomicclaim-taskstream"
+    "-expertcursor-table-commclaim-claimfix1"
+)
 
 _EXECUTOR_CACHE: dict[tuple[int, int, "PersistentBf16BwdPlan"], object] = {}
 _EXECUTOR_CACHE_DEVICES: set[int] = set()
@@ -262,7 +266,7 @@ class PersistentBf16BwdInputs:
     router_peer_ptrs: tuple[int, ...]
     d_router_peer_ptrs: tuple[int, ...]
     # Each expert's unpadded rows (the schedule's valid_tokens_per_expert): the CuTe DSL backward's expert cursors
-    # and routed Wgrad K ranges read it.  Last, with a default, for the CUTLASS backend's inputs, which leave it out.
+    # and routed Wgrad K ranges read it.  Defaults to tokens_per_expert for legacy schedules.
     valid_tokens_per_expert: object = None
 
 
@@ -441,14 +445,10 @@ def _validate_persistent_bwd_abi(
         dtype=torch.int32,
         device=device,
     )
-    if inputs.valid_tokens_per_expert is None:
-        raise ValueError(
-            "schedule.valid_tokens_per_expert is missing: the CuTe DSL backward needs a schedule built by "
-            "the CuTe DSL scheduler (build_schedule with CuteMoKConfig)"
-        )
+    valid_counts = inputs.tokens_per_expert if inputs.valid_tokens_per_expert is None else inputs.valid_tokens_per_expert
     _validate_tensor(
         "valid_tokens_per_expert",
-        inputs.valid_tokens_per_expert,
+        valid_counts,
         shape=(config.num_local_experts,),
         dtype=torch.int32,
         device=device,
@@ -851,7 +851,9 @@ def _build_launch_plan(
         d_x_peer_ptrs=tuple(workspace.d_x_routed_buffer_ptrs),
         router_peer_ptrs=tuple(workspace.router_weight_buffer_ptrs),
         d_router_peer_ptrs=tuple(workspace.d_router_weight_buffer_ptrs),
-        valid_tokens_per_expert=getattr(schedule, "valid_tokens_per_expert", None),
+        valid_tokens_per_expert=(
+            schedule.tokens_per_expert if getattr(schedule, "valid_tokens_per_expert", None) is None else schedule.valid_tokens_per_expert
+        ),
     )
     workspace_index = workspace.device.index if workspace.device.index is not None else device_index
     if workspace_index != device_index:
@@ -879,7 +881,8 @@ def _build_launch_plan(
         validate_main_grads(
             main_grads,
             num_local_experts=config.num_local_experts,
-            hidden_size=config.routed_hidden_size,
+            hidden_size=config.hidden_size,
+            routed_hidden_size=config.routed_hidden_size,
             intermediate_size=config.intermediate_size,
             split=routed_storage_tables is not None,
             main_grad_up_row_offset=main_grad_up_row_offset,
@@ -1088,7 +1091,8 @@ def _task_claim_args(workspace, config, stream=None) -> dict:
 
 def _schedule_tensors(schedule) -> tuple[object, ...]:
     """The mega's five schedule tensors; the metadata builder takes the first four."""
-    return (schedule.peer_rank, schedule.peer_token_idx, schedule.num_tokens, schedule.tokens_per_expert, schedule.valid_tokens_per_expert)
+    valid_counts = schedule.tokens_per_expert if getattr(schedule, "valid_tokens_per_expert", None) is None else schedule.valid_tokens_per_expert
+    return (schedule.peer_rank, schedule.peer_token_idx, schedule.num_tokens, schedule.tokens_per_expert, valid_counts)
 
 
 def _recomputed_routed_context(forward_context, workspace, intermediate_size: int, macrobatch_size: int):
@@ -1382,7 +1386,13 @@ def backward_bf16(
         # The address tables are plan sources: the plan keeps the (5, E) table derived from them.  The
         # weights are matched by address and layout (LaunchPlanCache views): the template refills them on
         # every call, and a caller may pass new Gate / Up row views of a combined FC1 on every call.
-        sources = (workspace.x_buffer, workspace.d_y_buffer, *(tables or ()), *(main_grad_storage_tables or ()))
+        sources = (
+            workspace.x_buffer,
+            workspace.d_y_buffer,
+            *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
+            *(tables or ()),
+            *(main_grad_storage_tables or ()),
+        )
         shared_inputs = (workspace.x_buffer if x_shared is None else x_shared, workspace.d_y_buffer if d_y_shared is None else d_y_shared)
         from ._task_claim import _resolve_stream_and_context
 

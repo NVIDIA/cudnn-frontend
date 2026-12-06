@@ -107,8 +107,8 @@ def select_ftz(compare: str, a: Float32, b: Float32, if_true: Float32, if_false:
 
 @dsl_user_op
 def inverse_router_weight(weight: Float32, *, loc=None, ip=None) -> Float32:
-    """``w > 0.0f ? 1.0f / w : 0.0f`` (``setp.gt.ftz`` + ``rcp.approx.ftz``)."""
-    return select_ftz("gt", weight, Float32(0.0), rcp_ftz(weight, loc=loc, ip=ip), Float32(0.0), loc=loc, ip=ip)
+    """``w != 0.0f ? 1.0f / w : 0.0f`` (``setp.ne.ftz`` + ``rcp.approx.ftz``)."""
+    return select_ftz("ne", weight, Float32(0.0), rcp_ftz(weight, loc=loc, ip=ip), Float32(0.0), loc=loc, ip=ip)
 
 
 def swiglu_bwd_pair(gate: Float32, up: Float32, d_hidden: Float32, limit: Float32, clamped: bool):

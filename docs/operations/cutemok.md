@@ -97,8 +97,8 @@ call and compile nothing. Variants are compile-time choices of prepare:
 `swiglu_clamped` (forward and backward then take `swiglu_limit=C`:
 `silu(min(gate, C)) * clip(up, -C, C)`), `situ` (SiTU-GLU, `situ_beta`),
 `has_shared`, `shared_output_gate`, `split_routed_weights`,
-`main_grad_dtype`, `routed_precision`, `native_columnwise` and the config's
-`gate_up_context`, `comm_tile_shape` and `epilogue_combine`. A plan prepared
+`main_grad_dtype`, `routed_precision`, `native_columnwise`, `shared_precision`
+and the config's `gate_up_context`, `comm_tile_shape` and `epilogue_combine`. A plan prepared
 with `shared_output_gate=True` takes `shared_output_gate_weight` (BF16 `[1,H]`)
 in every forward and backward, and a plan without it declines one: the shared
 output is scaled by `sigmoid(x @ w^T)`, and the backward returns the weight's
@@ -111,24 +111,31 @@ schedule of `T * K * max(2, ceil(ranks * config.schedule_capacity_multiplier))`
 rows; a schedule that does not fit stops the kernel with a device-side trap.
 
 For MXFP8 routed weights, prepare with `routed_precision="mxfp8"` (and optionally
-`shared_precision="mxfp8"` to quantize the shared expert as well) and call
-`cudnn.ops.cutemok_quantize_weights(gate, up, down)` after every weight update
-(3-D for routed weights, 2-D for shared weights). It returns a `TupleDict` of
-`forward_weights` and `backward_weights`, each splatted as the weights of its
-call. I and H must be multiples of 128; activations and gradients stay BF16.
-`config.gate_up_context` keeps the routed gate/up activations as MXFP8 (default)
-or BF16.
+`shared_precision="mxfp8"`, which requires `routed_precision="mxfp8"` and
+`has_shared=True`) and call `cudnn.ops.cutemok_quantize_weights(gate, up, down)`
+after every weight update (3-D for routed weights, 2-D for shared weights). It
+returns a `TupleDict` of `forward_weights` and `backward_weights`, each splatted
+as the weights of its call. I and H must be multiples of 128; activations and
+gradients stay BF16 (`x_shared_quantized` / `d_y_shared_quantized` are optional
+pre-quantized tuples for the `shared_precision="mxfp8"` path; `shared_precision="mxfp8"`
+is supported through `cutemok_forward` / `cutemok_backward` and not yet through
+caller-buffer `forward_execute` / `backward_execute` or full shared-FC1 recomputation).
+`config.gate_up_context` keeps the routed gate/up activations as MXFP8 (default;
+expects non-zero router weights on selected routes) or BF16 (handles arbitrary
+including zero router weights on selected routes).
 
-Scheduling notes: all four megakernels launch exactly the resident cluster count
-and claim compute tasks from a single monotonic atomic counter (self-resetting on
-the final failing claim, so no per-launch memset is needed and CUDA graphs replay
-safely), rather than Cluster Launch Control (CLC). CLC can hand a running cluster
-an unlaunched higher-numbered task ahead of its lower-numbered producer, causing
-a resident-cluster deadlock on readiness counters; monotonic atomic claims ensure
-every earlier producer is already held by a running cluster. The forward uses a
-3-stage task order (`shared FC1 -> routed -> shared Down`) and both forward and
-backward allow communication clusters to join compute tasks once their transfer
-stream completes.
+Scheduling notes: all four megakernels launch at most the resident cluster count
+(`min(capacity_clusters, max_clusters)`) and claim compute tasks from a single
+monotonic atomic counter (self-resetting on the final failing claim, so no
+per-launch memset is needed and CUDA graphs replay safely), rather than Cluster
+Launch Control (CLC). CLC can hand a running cluster an unlaunched higher-numbered
+task ahead of its lower-numbered producer, causing a resident-cluster deadlock on
+readiness counters; monotonic atomic claims ensure every earlier producer is
+already held by a running cluster. The forward uses a 3-stage task order
+(`shared FC1 -> routed -> shared Down`) and both forward and backward allow
+communication clusters to join compute tasks once their transfer stream completes.
+If `MOK_CUTEDSL_CACHE_DIR` is set to enable persistent compiled-executor caching,
+point it only to a private directory writable exclusively by the current user.
 
 Routed experts held in separate allocations are passed as
 `CuteMoKSplitWeight.from_experts(tensors)`, one per routed matrix (one

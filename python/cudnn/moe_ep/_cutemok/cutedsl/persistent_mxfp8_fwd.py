@@ -85,7 +85,8 @@ _ABI_EPOCH: Final = "persistent-mxfp8-eleven-output-five-counter-stream-head-bf1
 # gate_up_context="mxfp8": the e4m3 / scale Gate / Up context (the thirteen-output kernel).
 _CODEGEN_EPOCH_E4M3_CONTEXT: Final = (
     "mxfp8-fwd-ab6-acc1-sf6-tmem-slots-dsl48"
-    "-v5-comm-stream-32x256-warps7-buffers2-groups4-warpquant-swiglu-split-quant-fusedfc1-commoneloop-deadprune-episkip3-earlyacc-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s"
+    "-v5-comm-stream-32x256-warps7-buffers2-groups4-warpquant-swiglu-split-quant-fusedfc1-commoneloop"
+    "-deadprune-episkip3-earlyacc-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s"
 )
 _ABI_EPOCH_E4M3_CONTEXT: Final = "persistent-mxfp8-thirteen-output-five-counter-stream-head-v4"
 # The routed Gate / Up context precision (CuteMoKConfig.gate_up_context): "mxfp8" (default) keeps
@@ -367,7 +368,7 @@ def packed_int32_views(lengths: tuple[int, ...], device, storage=None) -> tuple[
     return storage, tuple(storage.as_strided((length,), (1,), offset) for offset, length in zip(offsets, lengths, strict=True))
 
 
-def leading_view(storage, shape, dtype, device, name: str):
+def leading_view(storage, shape, dtype, device, name: str, *, align: int = 16):
     """A contiguous ``shape`` view of the leading elements of ``storage``: one of a plan's flat buffers (the
     execute step of a plan), sized for its largest token count and macrobatch."""
     import torch
@@ -378,11 +379,12 @@ def leading_view(storage, shape, dtype, device, name: str):
         or storage.dtype != dtype
         or storage.device != device
         or storage.ndim != 1
+        or not storage.is_contiguous()
         or storage.numel() < numel
-        or storage.data_ptr() % 16
+        or storage.data_ptr() % align
     ):
         raise ValueError(
-            f"{name} must be a 16-byte aligned {dtype} [>= {numel}] tensor on {device}: the plan's "
+            f"{name} must be a contiguous {align}-byte aligned {dtype} [>= {numel}] tensor on {device}: the plan's "
             "buffers are sized for its max_tokens_per_rank and macrobatch_size"
         )
     return storage[:numel].view(shape)
@@ -1399,7 +1401,12 @@ def forward_mxfp8(
 
         fast_device = _current_device_index()
         _, fast_partition = _resolve_stream_and_context(fast_device, None)
-        fast_sources = (workspace.x_buffer, workspace.combine_buffer, *(tables or ()))
+        fast_sources = (
+            workspace.x_buffer,
+            workspace.combine_buffer,
+            *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
+            *(tables or ()),
+        )
         fast_extra = (
             (fast_partition,)
             + typed_key(
@@ -1688,7 +1695,12 @@ def _forward_mxfp8_full(
 
         fast_device = _current_device_index()
         _, fast_partition = _resolve_stream_and_context(fast_device, None)
-        fast_sources = (workspace.x_buffer, workspace.combine_buffer, *(routed_storage_tables or ()))
+        fast_sources = (
+            workspace.x_buffer,
+            workspace.combine_buffer,
+            *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
+            *(routed_storage_tables or ()),
+        )
         fast_extra = (
             (fast_partition,)
             + typed_key(

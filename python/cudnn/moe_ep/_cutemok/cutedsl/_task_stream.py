@@ -505,9 +505,9 @@ def _count_of(spec: cutlass.Constexpr, counts, section: cutlass.Constexpr) -> In
 def stream_shape(spec: cutlass.Constexpr, counts, num_tokens: Int32, macrobatch_size: Int32, minibatch_size: Int32, saved: Int32, experts: Int32):
     """The per-launch generation constants: ``saved`` minibatches are not replayed (the kernel's value, before the
     clamp to the minibatch count); ``experts`` the local experts (one macrobatch: one Wgrad segment each)."""
-    minibatches = (num_tokens + minibatch_size - Int32(1)) // minibatch_size
+    minibatches = num_tokens // minibatch_size + Int32(num_tokens % minibatch_size != Int32(0))
     minibatches_per_macrobatch = macrobatch_size // minibatch_size
-    macros = (num_tokens + macrobatch_size - Int32(1)) // macrobatch_size
+    macros = num_tokens // macrobatch_size + Int32(num_tokens % macrobatch_size != Int32(0))
     last_first = cutlass.max(minibatches - Int32(1), Int32(0)) // minibatches_per_macrobatch * minibatches_per_macrobatch
     last_minis = minibatches - last_first
     saved = cutlass.min(saved, minibatches)

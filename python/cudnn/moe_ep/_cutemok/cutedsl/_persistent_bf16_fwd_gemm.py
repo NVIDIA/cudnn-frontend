@@ -9,7 +9,7 @@ roles and shared-memory sizes of a compute CTA, and the staged TMA block load.""
 
 from ._version_gate import require_cutedsl
 
-require_cutedsl()  # CuTe DSL >= 4.5.2 (cu13), before CUTLASS is imported
+require_cutedsl()  # CuTe DSL >= 4.8 (cu13), before CUTLASS is imported
 
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32

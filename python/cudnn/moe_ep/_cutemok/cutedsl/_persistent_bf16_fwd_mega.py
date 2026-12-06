@@ -40,7 +40,7 @@ Private device module; the public entries are ``persistent_bf16_fwd.forward_bf16
 
 from ._version_gate import require_cutedsl
 
-require_cutedsl()  # CuTe DSL >= 4.5.2 (cu13), before CUTLASS is imported
+require_cutedsl()  # CuTe DSL >= 4.8 (cu13), before CUTLASS is imported
 
 import inspect
 

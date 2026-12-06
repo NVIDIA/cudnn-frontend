@@ -196,6 +196,18 @@ def task_claims(workspace, device):
             workspace.task_claims = claims
         except AttributeError:
             pass
+        return claims
+    if (
+        type(claims) is not torch.Tensor
+        or not claims.is_cuda
+        or claims.device != device
+        or claims.dtype != torch.int32
+        or claims.ndim != 1
+        or not claims.is_contiguous()
+        or claims.numel() < TASK_CLAIM_WORDS
+        or claims.data_ptr() % 16
+    ):
+        raise ValueError(f"workspace.task_claims must be a contiguous 16-byte aligned CUDA int32[>= {TASK_CLAIM_WORDS}] tensor on {device}")
     return claims
 
 

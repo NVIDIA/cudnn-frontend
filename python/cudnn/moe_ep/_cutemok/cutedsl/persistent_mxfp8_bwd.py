@@ -288,16 +288,13 @@ def mxfp8_bwd_counter_lengths(
     routed_hidden_size: int,
 ) -> tuple[int, ...]:
     """The lengths of the twelve readiness counters, in ``_COUNTERS`` order.  ``d_y_routed_ready``'s minibatch
-    entries are followed by one word per macrobatch, zeroed with the counters: the CuTe DSL kernel's one stream head
-    is the last, the C++ backend keeps one head per macrobatch there.  ``wgrad_segment_done`` has one word per routed
-    dW tile (3 matrices x E x I tiles x routed H tiles); the ring-slot retirement counters ``routed_buffers_done``,
-    ``wgrad_read_consumed`` and ``reverse_dispatch_done`` one per minibatch; ``wgrad_read_consumed``'s entries are
-    followed by one more word per minibatch (from the end: minibatch g's is the last but g), which the CuTe DSL
-    kernel's routed SwiGLU backward advances once per tile and its routed Wgrad waits on once per minibatch (the C++
-    backend takes none of these three counters).
-    ``router_weights_ready``: the CuTe DSL kernel uses word 0 as the communication CTAs' barrier after the
-    router-weight preload; the C++ backend uses one word per macrobatch (it also uses the first macrobatches' words
-    of ``routed_buffers_done``)."""
+    entries are followed by one word per macrobatch, zeroed with the counters: the stream head is the last word.
+    ``wgrad_segment_done`` has one word per routed dW tile (3 matrices x E x I tiles x routed H tiles); the
+    ring-slot retirement counters ``routed_buffers_done``, ``wgrad_read_consumed`` and ``reverse_dispatch_done``
+    one per minibatch; ``wgrad_read_consumed``'s entries are followed by one more word per minibatch (from the
+    end: minibatch g's is the last but g), which the routed SwiGLU backward advances once per tile and its routed
+    Wgrad waits on once per minibatch.  ``router_weights_ready`` uses word 0 as the communication CTAs' barrier
+    after the router-weight preload."""
 
     minibatches = -(-schedule_capacity // minibatch_size)
     macrobatches = -(-schedule_capacity // macrobatch_size)
@@ -306,7 +303,7 @@ def mxfp8_bwd_counter_lengths(
     column_blocks = -(-intermediate_size // 256)  # an I % 256 != 0 tail is one more tile
     return (
         macrobatches,
-        minibatches + macrobatches,  # + the head words: the CuTe DSL stream's is the last; the C++ backend's are per macrobatch
+        minibatches + macrobatches,  # + trailing stream head words (the CuTe DSL stream uses the last word)
         (shared_row_blocks + routed_row_blocks) * column_blocks,
         shared_row_blocks + routed_row_blocks,
         minibatches,
@@ -585,7 +582,8 @@ def prepare_persistent_mxfp8_bwd_state(
     def buffer(name, shape, kind):
         if caller_buffers is None:
             return torch.empty(shape, dtype=_dtype(kind), device=device)
-        return leading_view(scratch.get(name), shape, _dtype(kind), device, f"the backward scratch {name}")
+        align = 32 if name in ("d_gate_fp8_t_routed", "d_up_fp8_t_routed", "hidden_fp8_t_routed") else 16
+        return leading_view(scratch.get(name), shape, _dtype(kind), device, f"the backward scratch {name}", align=align)
 
     buffers = {name: buffer(name, shape, kind) for name, shape, kind in specs if name not in supplied}
     if buffers["tensormaps"].data_ptr() % TENSORMAP_BYTES:
@@ -1156,6 +1154,7 @@ def backward_mxfp8(
             workspace.d_x_routed_buffer,
             workspace.router_weight_buffer,
             workspace.d_router_weight_buffer,
+            *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
             *(routed_storage_tables or ()),
             *(main_grad_storage_tables or ()),
         )
@@ -1210,6 +1209,9 @@ def backward_mxfp8(
     except (AttributeError, TypeError, ValueError):
         fast_sources = fast_extra = fast = None
     if fast is not None and layouts_match(fast_per_call, fast.layouts, 16):
+        hidden_t_rt = context.get("hidden_fp8_t_routed")
+        if hidden_t_rt is not None and hidden_t_rt.data_ptr() % 32:
+            raise ValueError("hidden_fp8_t_routed must be 32-byte aligned")
         state = prepare_persistent_mxfp8_bwd_state(
             num_local_tokens=workspace.num_local_tokens,
             hidden_size=workspace.hidden_size,
@@ -1675,7 +1677,7 @@ def _backward_mxfp8_full(
         if not isinstance(x_shared_quantized, tuple) or len(x_shared_quantized) != 4:
             raise ValueError(
                 "backward x_shared_quantized must be the 4-tuple (x_fp8, x_sc, x_fp8_t, x_sc_t) from "
-                "cutemok_quantize_input(x, include_transposed=True); 2-tuples are rejected because normal "
+                "mxfp8_quantize(x, True, True); 2-tuples are rejected because normal "
                 "and transposed layouts have identical shapes when T == H."
             )
         x_fp8_t_sh, x_sc_t_sh = x_shared_quantized[2], x_shared_quantized[3]
@@ -1812,6 +1814,22 @@ def _backward_mxfp8_full(
         raise ValueError("split main_grad buffers need split routed weights")
     if main_grad_storage_tables is not None and main_grad_dtype is None:
         raise ValueError("split main_grad buffers require fused accumulation")
+    if main_grad_storage_tables is not None:
+        if not isinstance(main_grad_storage_tables, (list, tuple)) or len(main_grad_storage_tables) != 3:
+            raise ValueError("main_grad_storage_tables must be a sequence of 3 int64 CUDA tensors (gate, up, down)")
+        for idx, table in enumerate(main_grad_storage_tables):
+            if (
+                not isinstance(table, torch.Tensor)
+                or not table.is_cuda
+                or table.device != device
+                or table.dtype != torch.int64
+                or tuple(table.shape) != (int(num_local_experts),)
+                or not table.is_contiguous()
+                or table.data_ptr() % 16
+            ):
+                raise ValueError(
+                    f"main_grad_storage_tables[{idx}] must be a contiguous 16-byte aligned CUDA " f"int64[{int(num_local_experts)}] tensor on {device}"
+                )
     if main_grads is not None:
         validate_main_grads(
             main_grads,
@@ -1954,6 +1972,7 @@ def _backward_mxfp8_full(
         workspace.d_x_routed_buffer,
         workspace.router_weight_buffer,
         workspace.d_router_weight_buffer,
+        *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
         *(routed_storage_tables or ()),
         *(main_grad_storage_tables or ()),
     )
@@ -2007,6 +2026,8 @@ def _backward_mxfp8_full(
         schedule.num_tokens,
         schedule.tokens_per_expert,
         schedule.valid_tokens_per_expert,
+        routed.addresses,
+        routed.descriptors,
         *(weights[k] for k in sorted(weights)),
         *(context[k] for k in sorted(context)),
         *(shared_mxfp8_inputs[k] for k in sorted(shared_mxfp8_inputs)),
