@@ -2097,6 +2097,25 @@ def _backward(
         if isinstance(d_y_shared_quantized, tuple):
             bwd_srcs.extend((f"d_y_shared_quantized[{idx}]", item) for idx, item in enumerate(d_y_shared_quantized))
         _check_no_byte_overlap(bwd_srcs, bwd_dsts, what="backward")
+        if (
+            main_grad_storage_tables is not None
+            and fused_main_grads is not None
+            and isinstance(main_grad_storage_tables, (list, tuple))
+            and len(main_grad_storage_tables) == 3
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            for t_idx, (table, rep) in enumerate(zip(main_grad_storage_tables, fused_main_grads[1::2])):
+                if isinstance(table, torch.Tensor) and table.dtype == torch.int64 and isinstance(rep, torch.Tensor) and rep.numel() > 0:
+                    rep_bytes = rep.nbytes
+                    for e_idx, base_addr in enumerate(table.tolist()):
+                        d0, d1 = int(base_addr), int(base_addr) + rep_bytes
+                        for src_name, src in bwd_srcs:
+                            if isinstance(src, torch.Tensor) and src.device == table.device:
+                                rng = _tensor_byte_range(src)
+                                if rng is not None and rng[0] < d1 and d0 < rng[1]:
+                                    raise ValueError(
+                                        f"backward: {src_name} overlaps split destination main_grad_storage_tables[{t_idx}][{e_idx}]"
+                                    )
     caller_buffers = gate_buffers = None
     if buffers is None and storage is not None and not isinstance(routed_gate_weights, tuple):
         caller_buffers = (None, None, storage)  # the plan's counters / metadata / router-weight storage, nothing else

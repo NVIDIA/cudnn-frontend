@@ -5643,7 +5643,7 @@ def make_bwd_mega_args(
         wrap(row_major_view(inputs.schedule_peer_token_idx)),
         wrap(row_major_view(inputs.num_tokens)),
         wrap(row_major_view(inputs.tokens_per_expert)),
-        wrap(row_major_view(inputs.valid_tokens_per_expert)),
+        wrap(row_major_view(inputs.tokens_per_expert if inputs.valid_tokens_per_expert is None else inputs.valid_tokens_per_expert)),
         *(wrap(item) for item in decoder_metadata),
         wrap(row_major_view(inputs.x_shared)),
         wrap(row_major_view(inputs.x_routed)),

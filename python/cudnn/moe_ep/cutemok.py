@@ -259,13 +259,17 @@ def cutemok_forward(
             raise TypeError("x_shared_quantized must be (x_fp8, x_sc) or (x_fp8, x_sc, x_fp8_t, x_sc_t)")
         from cudnn.moe_ep._cutemok.functional import _check_no_byte_overlap
 
+        full_ws = plan.workspace
         _check_no_byte_overlap(
             [(f"x_shared_quantized[{idx}]", item) for idx, item in enumerate(x_shared_quantized)],
             [
-                ("workspace.all_gather_top_experts_buffer", workspace.all_gather_top_experts_buffer),
-                ("workspace.x_buffer", workspace.x_buffer),
-                ("workspace.router_weight_buffer", workspace.router_weight_buffer),
-                ("workspace.combine_buffer", workspace.combine_buffer),
+                ("plan.workspace.all_gather_top_experts_buffer", full_ws.all_gather_top_experts_buffer),
+                ("plan.workspace.x_buffer", full_ws.x_buffer),
+                ("plan.workspace.router_weight_buffer", full_ws.router_weight_buffer),
+                ("plan.workspace.combine_buffer", full_ws.combine_buffer),
+                ("plan.workspace.d_y_buffer", full_ws.d_y_buffer),
+                ("plan.workspace.d_x_routed_buffer", full_ws.d_x_routed_buffer),
+                ("plan.workspace.d_router_weight_buffer", full_ws.d_router_weight_buffer),
             ],
             what="cutemok_forward",
         )

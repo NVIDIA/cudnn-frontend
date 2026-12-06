@@ -59,7 +59,7 @@ def _fence_acquire_gpu(*, loc=None, ip=None) -> None:
 
 @cute.jit
 def _ceil_div_i32(value: Int32, divisor: Int32) -> Int32:
-    return (value + divisor - Int32(1)) // divisor
+    return value // divisor + Int32(value % divisor != Int32(0))
 
 
 @cute.jit
