@@ -1003,7 +1003,9 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
             bars.mb_k_empty[kv_state.idx].wait(kv_state.phase)
             dst = sK[kv_state.idx]
             if cutlass.const_expr(NVFP4_KV):
-                convert_nvfp4_smem_tile(replace(dst, base=raw_k), dst, sSF, SF_ROW_K, CFG.K_SWZ_BYTES, STORAGE_DTYPE, part=part, parts=CFG.CONVERT_WARPS)
+                convert_nvfp4_smem_tile(
+                    replace(dst, base=raw_k), dst, sSF, SF_ROW_K, CFG.K_SWZ_BYTES, STORAGE_DTYPE, chunks=CVT_CHUNKS, part=part, parts=CFG.CONVERT_WARPS
+                )
             else:
                 convert_fp8_smem_tile(replace(dst, base=raw_k), dst, CFG.K_SWZ_BYTES, STORAGE_DTYPE, chunks=CVT_CHUNKS, part=part, parts=CFG.CONVERT_WARPS)
             nvvm.fence_proxy("async.shared", space="cta")
@@ -1016,7 +1018,15 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
             dst = sV[kv_state.idx]
             if cutlass.const_expr(NVFP4_KV):
                 convert_nvfp4_smem_tile(
-                    replace(dst, base=raw_v), dst, sSF.subview(SF_SLOT_BYTES), SF_ROW_V, CFG.V_SWZ_BYTES, STORAGE_DTYPE, part=part, parts=CFG.CONVERT_WARPS
+                    replace(dst, base=raw_v),
+                    dst,
+                    sSF.subview(SF_SLOT_BYTES),
+                    SF_ROW_V,
+                    CFG.V_SWZ_BYTES,
+                    STORAGE_DTYPE,
+                    chunks=CVT_CHUNKS,
+                    part=part,
+                    parts=CFG.CONVERT_WARPS,
                 )
             else:
                 convert_fp8_smem_tile(replace(dst, base=raw_v), dst, CFG.V_SWZ_BYTES, STORAGE_DTYPE, chunks=CVT_CHUNKS, part=part, parts=CFG.CONVERT_WARPS)

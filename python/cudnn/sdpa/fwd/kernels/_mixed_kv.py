@@ -114,26 +114,36 @@ def convert_fp8_smem_tile(
         )
 
 
-def _nvfp4_asm(out_dtype):
-    """Eight e2m1 values (four bytes at $0, element 2i in the low nibble of byte i) times their block's e4m3 scale (the
-    byte at $2) -> eight half values stored at $1. Each step is exact: e2m1 and e4m3 values are binary16 values, their
-    product has at most six significant bits, and it lies in the half and bf16 ranges, so the final conversion moves bits.
-    The chain is FlashInfer's (#9290, ``batch_invariant/blocks/convert.py``)."""
-    pack = "cvt.rn.bf16x2.f32" if out_dtype == cutlass.BFloat16 else "cvt.rn.f16x2.f32"
-    body = (
-        "{ .reg .b32 x, h0, h1, h2, h3, sh, y0, y1, y2, y3; .reg .b8 b0, b1, b2, b3; "
-        ".reg .b16 sb, sc, sx, a0, a1, a2, a3, a4, a5, a6, a7; .reg .f32 fs, f0, f1, f2, f3, f4, f5, f6, f7; "
-        "ld.shared.b32 x, [$0]; ld.shared.u8 sb, [$2]; "
-        "cvt.rn.f16x2.e4m3x2 sh, sb; mov.b32 {sc, sx}, sh; cvt.f32.f16 fs, sc; "
-        "mov.b32 {b0, b1, b2, b3}, x; "
-    )
-    for i in range(4):
-        body += f"cvt.rn.f16x2.e2m1x2 h{i}, b{i}; mov.b32 {{a{2 * i}, a{2 * i + 1}}}, h{i}; "
-    for i in range(8):
-        body += f"cvt.f32.f16 f{i}, a{i}; mul.rn.f32 f{i}, f{i}, fs; "
-    for i in range(4):
-        body += f"{pack} y{i}, f{2 * i + 1}, f{2 * i}; "
-    return body + "st.shared.v4.b32 [$1], {y0, y1, y2, y3}; }"
+def _nvfp4_strided_asm(out_dtype, chunks: int, src_step: int, dst_step: int, sf_steps):
+    """``chunks`` groups of eight e2m1 values (four bytes at ``$0 + u * src_step``, element 2i in the low nibble of byte
+    i) times their block's e4m3 scale (the byte at ``$2 + sf_steps[u]``) -> eight half values at ``$1 + u * dst_step``.
+    Every load first, then each group's widening and store (:func:`_strided_asm`). Each step is exact: e2m1 and e4m3
+    values are half and bf16 values, and their product has at most six significant bits and lies in both ranges, so the
+    packed ``mul.rn`` never rounds (FlashInfer #9290's f32 chain computes the same bits). bf16 needs the direct
+    e2m1 / e4m3 -> bf16x2 conversions of PTX 9.2 (CUDA 13.2); older toolkits widen through f32."""
+    bf16 = out_dtype == cutlass.BFloat16
+    direct = not bf16 or (CUDA_VERSION.major, CUDA_VERSION.minor) >= (13, 2)
+    dst = "bf16x2" if bf16 else "f16x2"
+    body = "{ .reg .b32 " + ", ".join(f"x{u}" for u in range(chunks)) + ", h0, h1, h2, h3, sp, y0, y1, y2, y3; "
+    body += ".reg .b16 " + ", ".join(f"s{u}" for u in range(chunks)) + ", sd, sc, sx; .reg .b8 b0, b1, b2, b3; "
+    body += ".reg .f32 fs, f0, f1; .reg .b16 a0, a1; "
+    for u in range(chunks):
+        body += f"ld.shared.b32 x{u}, [$0+{u * src_step}]; ld.shared.u8 s{u}, [$2+{sf_steps[u]}]; "
+    for u in range(chunks):
+        body += f"mov.b32 {{b0, b1, b2, b3}}, x{u}; mul.lo.u16 sd, s{u}, 257; "
+        if direct:
+            body += f"cvt.rn.{dst}.e4m3x2 sp, sd; "
+            for i in range(4):
+                body += f"cvt.rn.{dst}.e2m1x2 h{i}, b{i}; mul.rn.{dst} y{i}, h{i}, sp; "
+        else:
+            body += "cvt.rn.f16x2.e4m3x2 sp, sd; mov.b32 {sc, sx}, sp; cvt.f32.f16 fs, sc; "
+            for i in range(4):
+                body += (
+                    f"cvt.rn.f16x2.e2m1x2 h{i}, b{i}; mov.b32 {{a0, a1}}, h{i}; cvt.f32.f16 f0, a0; cvt.f32.f16 f1, a1; "
+                    f"mul.rn.f32 f0, f0, fs; mul.rn.f32 f1, f1, fs; cvt.rn.bf16x2.f32 y{i}, f1, f0; "
+                )
+        body += f"st.shared.v4.b32 [$1+{u * dst_step}], {{y0, y1, y2, y3}}; "
+    return body + "}"
 
 
 @cute.jit
@@ -144,6 +154,7 @@ def convert_nvfp4_smem_tile(
     sf_row_elems: cutlass.Constexpr[int],
     dst_swizzle: cutlass.Constexpr[int],
     out_dtype: cutlass.Constexpr,
+    chunks: cutlass.Constexpr[int] = 8,
     part=0,
     parts: cutlass.Constexpr[int] = 1,
 ):
@@ -151,16 +162,25 @@ def convert_nvfp4_smem_tile(
 
     ``src`` holds the tile's bytes (two elements per byte) in the same logical subtiles as ``dst``, so its TMA swizzle is
     a quarter of the destination's. ``sf`` holds the stage's block scales, key-major: ``sf_row_elems`` (D / 16) bytes per
-    key, key = the destination row. Each lane widens eight contiguous values (one 32-bit load, one 128-bit store), all in
-    one 16-element block; ``parts`` warps split the slab (warp ``part`` takes every ``parts``-th 256-element group).
-    Called by all 32 lanes of each converting warp after the raw tile and its scales are complete."""
+    key, key = the destination row. Each lane widens ``chunks`` groups of eight contiguous values (one 32-bit load and one
+    128-bit store each, all eight in one 16-element block) spaced ``elems_per_stage / chunks`` apart, in one asm block
+    (see :func:`_strided_asm`); ``parts`` warps split the slab (warp ``part`` takes every ``parts``-th 256-element row of
+    groups). Called by all 32 lanes of each converting warp after the raw tile and its scales are complete."""
     width = cutlass.const_expr(dst.tma_granu_elems)
     if cutlass.const_expr(width * 2 != dst_swizzle):
         raise ValueError("NVFP4 KV: destination swizzle must match the half-width TMA subtile")
     rows = cutlass.const_expr(dst.tma_subtile_stride_elems // width)
+    step = cutlass.const_expr(dst.elems_per_stage // chunks)
+    # A step of whole 8-row swizzle periods keeps every group's swizzled column its lane's, and a step that divides a
+    # subtile (or a whole number of subtiles) keeps every group's scale offset a constant.
+    if cutlass.const_expr(dst.elems_per_stage % chunks != 0 or step % (8 * width) != 0 or (width * rows) % step != 0 and step % (width * rows) != 0):
+        raise ValueError("NVFP4 KV: strided conversion needs a step of whole 8-row swizzle periods that tiles the subtiles")
+    if cutlass.const_expr((step // 256) % parts != 0):
+        raise ValueError("NVFP4 KV: the strided conversion's groups must split evenly over the converter warps")
+    sf_steps = cutlass.const_expr(tuple(((u * step // width) % rows) * sf_row_elems + (u * step // (width * rows)) * (width // 16) for u in range(chunks)))
     lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
-    asm = cutlass.const_expr(_nvfp4_asm(out_dtype))
-    for base in cutlass.range(part * 256, dst.elems_per_stage, 256 * parts, unroll=4):
+    asm = cutlass.const_expr(_nvfp4_strided_asm(out_dtype, chunks, step // 2, 2 * step, sf_steps))
+    for base in cutlass.range(part * 256, step, 256 * parts, unroll=1):
         logical = base + lane * cutlass.Int32(8)
         col = logical % cutlass.Int32(width)
         row = (logical // cutlass.Int32(width)) % cutlass.Int32(rows)
@@ -168,7 +188,4 @@ def convert_nvfp4_smem_tile(
         src_idx = sub * cutlass.Int32(width * rows // 2) + row * cutlass.Int32(width // 2) + swizzle_xor(row, col // cutlass.Int32(2), width // 2, 1)
         dst_idx = sub * cutlass.Int32(width * rows) + row * cutlass.Int32(width) + swizzle_xor(row, col, width, 2)
         sf_idx = row * cutlass.Int32(sf_row_elems) + (sub * cutlass.Int32(width) + col) // cutlass.Int32(16)
-        inline_ptx(
-            asm,
-            read_only_args=[src.base.subview(src_idx).data_ptr(), dst.base.subview(dst_idx).data_ptr(), sf.subview(sf_idx).data_ptr()],
-        )
+        inline_ptx(asm, read_only_args=[src.base.subview(src_idx).data_ptr(), dst.base.subview(dst_idx).data_ptr(), sf.subview(sf_idx).data_ptr()])
