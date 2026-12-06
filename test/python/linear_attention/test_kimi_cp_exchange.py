@@ -449,10 +449,14 @@ def test_cp_exact_impulse_golden(dtype):
                     upstream = dy.new_empty((n, 2, 129))[..., :128].copy_(dy)
                 alternate = (device.index + 1) % torch.cuda.device_count()
                 with torch.cuda.device(alternate) if rank == 0 else nullcontext():
-                    q_view = q
                     if repeat:
                         q_view = q.new_empty(q.numel() + 1)[1:].view_as(q).copy_(q)
+                    else:
+                        q_view = q.new_empty((n, 2, 136))[..., :128].copy_(q)
                     out, saved = kda_cp_forward(q_view, k, v, g, beta, plan=plan, scale=1.0)
+                    # Check the public wrapper before backward releases any caller references.
+                    retained = saved.inputs[0].untyped_storage().data_ptr() == q_view.untyped_storage().data_ptr()
+                    ok &= retained == (not repeat)
                     values = (out, *kda_cp_backward(upstream, saved))
                     if bounds is fragmented:
                         if plan.doc_boundary is not None:
