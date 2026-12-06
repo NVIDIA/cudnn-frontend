@@ -196,7 +196,12 @@ def backend(request):
     :func:`waive_unsupported` -- the same way ``cutile`` already waives where
     it has no kernel. ``hopper_cuda`` is the only sm90 backend that serves the
     backward, so it is the only one for which the bwd cases do not waive on
-    Hopper."""
+    Hopper. ``frost`` skips where no FROST engine can serve the process
+    (:func:`frost_la_unavailable`), before a test builds its inputs."""
+    if request.param == "frost":
+        reason = frost_la_unavailable()
+        if reason:
+            pytest.skip(reason)
     clear_caches()
     try:
         yield Backend(request.param)
@@ -7263,20 +7268,20 @@ def test_over_sm_ragged_and_empty(backend, variant):
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_over_sm_alternating_lengths(backend, variant):
     """A batch above the SM count with lengths alternating T / 2 and T (no sequence long enough for the length-rule chain to
-    cut): o and final_state bitwise the sequences run alone in groups that fit the SM count for ``LEADING_BITWISE_VARIANTS``,
-    within INVARIANT_TOL otherwise."""
+    cut): o and final_state bitwise the whole-sequence run (``run_fwd_whole``) for ``LEADING_BITWISE_VARIANTS``, within
+    INVARIANT_TOL otherwise."""
     heads, B, _, _ = over_sm_shape()
     seq_lens = [8192 if b % 2 else 16384 for b in range(B)]
     case = long_case(variant, seq_lens, H=heads, HK=heads, HV=heads)
     state0 = random_state(case)
     o, fs = run_fwd(backend, case, initial_state=state0, output_final_state=True)
-    o_u, fs_u = run_fwd_alone(backend, case, initial_state=state0, output_final_state=True)
+    o_u, fs_u = run_fwd_whole(backend, case, initial_state=state0, output_final_state=True)
     if variant in LEADING_BITWISE_VARIANTS:
-        assert_bitwise("o vs alone", o, o_u)
-        assert_bitwise("final_state vs alone", fs, fs_u)
+        assert_bitwise("o vs whole", o, o_u)
+        assert_bitwise("final_state vs whole", fs, fs_u)
     else:
-        assert_rms_close("o vs alone", o, o_u.float(), INVARIANT_TOL)
-        assert_rms_close("final_state vs alone", fs, fs_u.float(), INVARIANT_TOL)
+        assert_rms_close("o vs whole", o, o_u.float(), INVARIANT_TOL)
+        assert_rms_close("final_state vs whole", fs, fs_u.float(), INVARIANT_TOL)
 
 
 @pytest.mark.L0
