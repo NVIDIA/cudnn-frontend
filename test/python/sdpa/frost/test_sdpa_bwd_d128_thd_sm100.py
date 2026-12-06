@@ -296,10 +296,15 @@ def test_thd_mha_compile_key_excludes_runtime_metadata(layout, tmp_path, monkeyp
     monkeypatch.setattr(cute, "compile", forbidden)
     # All seven partial-bound runtime scalars change: compact/physical Q/KV
     # capacities, both sequence envelopes and (for HN) the declared head pitch.
-    # No dtype, B/H, mask, layout or offset-contract compile fact changes.
+    # No dtype, H, mask, layout or offset-contract compile fact changes.
     second = make_case((257, 0, 65), (513, 0, 129), seed=159, layout_shift=11, stats_layout=layout, envelope=(385, 513), capacities=(1536, 2048))
     graph2, _, pack2, workspace2 = _graph_case(second)
     graph2.execute(pack2, workspace2.tensor)
     check_case(second, workspace2)
+    # The batch size is a runtime scalar too.
+    third = make_case((65, 129, 0, 33, 1), (129, 257, 0, 65, 3), seed=160, stats_layout=layout, envelope=(257, 257), capacities=(1024, 1024))
+    graph3, _, pack3, workspace3 = _graph_case(third)
+    graph3.execute(pack3, workspace3.tensor)
+    check_case(third, workspace3)
     final = compiled_cache.stats()
     assert final["misses"] == initial["misses"] and final["hits"] > initial["hits"], (initial, final)
