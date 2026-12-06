@@ -12,6 +12,7 @@ from random import Random
 import torch
 import torch.distributed as dist
 
+from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
 from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
 
 CASES = ("five", "long_major8", "equal16", "head32", "mid48", "tail64", "mixed96", "three128", "short256", "short500")
@@ -81,8 +82,11 @@ def make_plan(bounds, mode):
             raise ValueError("--compare-p2p requires an automatic batched neighbor route with a crossing edge")
         plan.doc_boundary.batched = False
         return plan
-    options = {"pieces": {"pieces_per_rank": 2}, "boundary": {"strategy": "doc_boundary", "pieces_per_rank": 1}, "auto": {"strategy": "auto"}}[mode]
-    return prepare_kda_cp(torch.tensor(bounds, dtype=torch.int64, device="cpu"), dist.group.WORLD, **options)
+    cu = torch.tensor(bounds, dtype=torch.int64, device="cpu")
+    if mode == "auto":
+        return prepare_kda_cp(cu, dist.group.WORLD)
+    options = {"pieces": {"pieces_per_rank": 2}, "boundary": {"strategy": "doc_boundary", "pieces_per_rank": 1}}[mode]
+    return _prepare_kda_cp(cu, dist.group.WORLD, **options)
 
 
 def tuning_options(bounds, size):
@@ -197,9 +201,9 @@ def benchmark(a, bounds, xs, dy):
     if a.compare_middle or a.tune:
         slab = bounds[-1] // size
         spans_middle = any((stop - 1) // slab - start // slab > 1 for start, stop in zip(bounds, bounds[1:]))
-        from cudnn.linear_attention.kimi_cp import _select_strategy
-
-        old_auto_gathers = spans_middle or _select_strategy(bounds, size) == "pieces"
+        old_auto_gathers = spans_middle or any(
+            2 * max(slab - start % slab, (stop - 1) % slab + 1) > slab for start, stop in zip(bounds, bounds[1:]) if start // slab != (stop - 1) // slab
+        )
         options = (
             {
                 "baseline": {"strategy": "baseline"},
@@ -213,7 +217,7 @@ def benchmark(a, bounds, xs, dy):
             else tuning_options(bounds, size)
         )
         cu = torch.tensor(bounds, dtype=torch.int64, device="cpu")
-        plans = {k: prepare_kda_cp(cu, dist.group.WORLD, **opt) for k, opt in options.items()}
+        plans = {k: _prepare_kda_cp(cu, dist.group.WORLD, **opt) if opt else prepare_kda_cp(cu, dist.group.WORLD) for k, opt in options.items()}
     else:
         plans = {mode: make_plan(bounds, mode) for mode in (baseline, candidate)}
     aliases = {}

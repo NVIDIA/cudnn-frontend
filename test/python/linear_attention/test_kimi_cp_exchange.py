@@ -87,7 +87,7 @@ def test_packed_boundary_runs():
     [
         ([0, 4, 8, 12, 16], "doc_boundary"),
         ([0, 2, 6, 8, 12, 16], "doc_boundary"),
-        ([0, 1, 5, 8, 12, 16], "pieces"),
+        ([0, 1, 5, 8, 12, 16], "doc_boundary"),
         ([0, 3, 9, 16], "pieces"),
         ([0, 16], "pieces"),
         ([0, 3, 9, 12, 16], "doc_boundary"),
@@ -101,10 +101,6 @@ def test_auto_strategy(bounds, expected):
 @pytest.mark.parametrize(
     "options, error",
     [
-        ({"transport": "allgather", "strategy": "doc_boundary"}, "explicit transport"),
-        ({"transport": "nccl_p2p", "strategy": "auto"}, "explicit transport"),
-        ({"engine": "unknown"}, "frost engine"),
-        ({"num_heads_out": 0}, "num_heads_out"),
         ({"strategy": "unknown"}, "expected auto"),
         ({"strategy": "baseline", "pieces_per_rank": 2}, "one rank summary"),
         ({"strategy": "pieces", "pieces_per_rank": 1}, "at least two"),
@@ -140,6 +136,7 @@ def test_middle_pieces():
 
 def _check_default_head_dispatch(group, device):
     import torch.distributed as dist
+    from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
     from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
 
     n, size = 2048, dist.get_world_size(group)
@@ -147,22 +144,18 @@ def _check_default_head_dispatch(group, device):
     plan = prepare_kda_cp(bounds, group)
     assert plan.strategy == "doc_boundary"
     for offsets, count, route in ((bounds, 4, "doc_boundary"), (torch.tensor([0, n * size]), 1, "baseline"), (torch.tensor([0, n * size]), 4, "pieces")):
-        pinned = prepare_kda_cp(offsets, group, strategy="auto", pieces_per_rank=count)
+        pinned = _prepare_kda_cp(offsets, group, strategy="auto", pieces_per_rank=count)
         assert pinned.strategy == route
         if route == "doc_boundary" and dist.get_rank(group) == 1:
             assert pinned.doc_boundary.middle_run(128).cu.numel() == count + 1
         pinned.close()
-    for transport, route in (("allgather", "baseline"), ("nccl_p2p", "doc_boundary")):
-        legacy = prepare_kda_cp(bounds, group, engine="frost", transport=transport, num_heads_out=16)
-        assert legacy.strategy == route
-        legacy.close()
     frames = []
     for heads in (16, 128):
         pieces = 2 if torch.cuda.get_device_properties(device).multi_processor_count >= 2 * heads else 1
         q, k = (torch.nn.functional.normalize(torch.randn(n, heads, 128, device=device), dim=-1).bfloat16() for _ in range(2))
         v, dy = torch.randn_like(q), torch.randn_like(q)
         g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(n, heads, device=device)
-        fixed = prepare_kda_cp(bounds, group, strategy="doc_boundary", pieces_per_rank=pieces)
+        fixed = _prepare_kda_cp(bounds, group, strategy="doc_boundary", pieces_per_rank=pieces)
         expected, ctx = kda_cp_forward(q, k, v, g, beta, plan=fixed)
         expected_grads = kda_cp_backward(dy, ctx)
         result = kda_cp_forward(q, k, v, g, beta, plan=plan)
@@ -212,6 +205,7 @@ def test_auto_distributed_replay():
     import os
 
     import torch.distributed as dist
+    from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
     from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
 
     size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -236,12 +230,13 @@ def test_auto_distributed_replay():
         isolated = [0, 48, 80, *range(128, 64 * size + 1, 64)]
         for bounds, explicit in (
             (isolated, {"strategy": "doc_boundary"}),
+            ([0, 16, 72, *range(128, 64 * size + 1, 64)], {"strategy": "doc_boundary"}),
             (adjacent, {"strategy": "doc_boundary"}),
             ([0, 64 * size], {"pieces_per_rank": 2}),
         ):
             results = []
             for options in (explicit, {}, {"strategy": "baseline"}):
-                plan = prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options)
+                plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options) if options else prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD)
                 if bounds == adjacent and plan.doc_boundary is not None:
                     assert plan.doc_boundary.batched
                     # Compare auto with the previous schedule on identical token runs.
@@ -264,7 +259,7 @@ def test_auto_distributed_replay():
         bounds = torch.tensor([0, 33, 64 * size - 7, 64 * size])
         reference = None
         for count in (1, 2):
-            plan = prepare_kda_cp(bounds, dist.group.WORLD, strategy="doc_boundary", pieces_per_rank=count)
+            plan = _prepare_kda_cp(bounds, dist.group.WORLD, strategy="doc_boundary", pieces_per_rank=count)
             first, saved_first = kda_cp_forward(q, k, v, g, beta, plan=plan)
             second, saved_second = kda_cp_forward(q, k, -v, g, beta, plan=plan)
             consumer = torch.cuda.Stream()
@@ -289,7 +284,7 @@ def test_auto_distributed_replay():
         data = (q, k[:, :1].contiguous(), v[:, :1].contiguous(), g, beta)
         reference = None
         for split in (None, 0.5):
-            plan = prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, strategy="doc_boundary", boundary_split=split)
+            plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, strategy="doc_boundary", boundary_split=split)
             out, frame = kda_cp_forward(*data, plan=plan)
             values = (out, *kda_cp_backward(dy, frame))
             plan.close()
@@ -305,7 +300,7 @@ def test_auto_distributed_replay():
             for order in ((0,), (1, 0, 2, 0), (0, 3, 0, 1)):
                 data = tuple(torch.cat([x[j * 16 : (j + 1) * 16] for j in order]) for x in (q, k, v, g, beta, dy))
                 bounds = torch.arange(0, size * len(data[0]) + 1, 16)
-                plan = prepare_kda_cp(bounds, dist.group.WORLD, **options)
+                plan = _prepare_kda_cp(bounds, dist.group.WORLD, **options)
                 passed = torch.ones((), dtype=torch.int32, device=device)
                 for _ in range(2):
                     out, frame = kda_cp_forward(*data[:5], plan=plan)
@@ -398,6 +393,7 @@ def test_cp_exact_impulse_golden(dtype):
     from contextlib import nullcontext
 
     import torch.distributed as dist
+    from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
     from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
 
     size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -414,6 +410,7 @@ def test_cp_exact_impulse_golden(dtype):
         full, pair = [0, n * size], [0, n - 16, n + 16, *range(2 * n, size * n + 1, n)]
         fragmented = [*range(n), *range(n + 1, size * n + 1)]
         for bounds, doc, options in (
+            (pair, 1, {}),
             (full, 0, {"strategy": "baseline"}),
             (full, 0, {"pieces_per_rank": 2}),
             (pair, 1, {"pieces_per_rank": 2}),
@@ -436,9 +433,9 @@ def test_cp_exact_impulse_golden(dtype):
             dg[(pos > first) & (pos <= last), :, 0] = 0.5
             dbeta[pos == first] = 1
             golden = (q * 0.5, q * 0.5, k * 0.5, v * 0.5, dg, dbeta)
-            if options.get("strategy") == "baseline":
+            if not options or options.get("strategy") == "baseline":
                 _require_cp_frost(q, k, v, g, beta)
-            plan = prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options)
+            plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options) if options else prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD)
             from cudnn.linear_attention.ops import kda
 
             caches = (kda.fprop_cache, kda.bprop_cache, kda.summary_cache)
@@ -522,8 +519,8 @@ def test_collective_prepare_failure():
         bounds = torch.tensor([0, 64 * size])
         with pytest.raises(ValueError if failing else RuntimeError, match="CPU integer" if failing else "another rank"):
             prepare_kda_cp(bounds.to(device) if failing else bounds, dist.group.WORLD)
-        with pytest.raises(ValueError if failing else RuntimeError, match="frost engine" if failing else "another rank"):
-            prepare_kda_cp(bounds, dist.group.WORLD, engine="unknown" if failing else "frost")
+        with pytest.raises(ValueError if failing else RuntimeError, match="strictly increasing" if failing else "another rank"):
+            prepare_kda_cp(torch.tensor([0, 0]) if failing else bounds, dist.group.WORLD)
         no_runtime = patch("cudnn.linear_attention.frost.engine.check_frost_la_runtime", side_effect=NotImplementedError("incompatible DSL"))
         with no_runtime if failing else nullcontext():
             with pytest.raises(NotImplementedError if failing else RuntimeError, match="incompatible DSL" if failing else "another rank"):
@@ -532,7 +529,7 @@ def test_collective_prepare_failure():
             inject = patch("cudnn.linear_attention." + target, side_effect=torch.OutOfMemoryError("injected setup failure"))
             with inject if failing else nullcontext():
                 with pytest.raises(torch.OutOfMemoryError if failing else RuntimeError, match="injected setup failure" if failing else "another rank"):
-                    prepare_kda_cp(torch.tensor([0, 64 * size]), dist.group.WORLD, strategy="doc_boundary")
+                    prepare_kda_cp(torch.arange(size + 1) * 64, dist.group.WORLD)
     finally:
         if own_group:
             dist.destroy_process_group()

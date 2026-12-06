@@ -32,13 +32,22 @@ class Layout:
 def _select_strategy(bounds, size):
     """Choose once, using the same global layout on every CP rank."""
     slab = bounds[-1] // size
+    crossings = 0
+    long_end = False
     for start, stop in zip(bounds, bounds[1:]):
         first, last = start // slab, (stop - 1) // slab
         if first == last:
             continue
         head = (first + 1) * slab - start
         tail = stop - last * slab
+        crossings += 1
         if 2 * max(head, tail) > slab:
+            # One short document crossing one edge needs only its ordinary KDA
+            # boundary states. The other ranks can process local documents.
+            if last > first + 1 or stop - start > slab:
+                return "pieces"
+            long_end = True
+        if long_end and crossings > 1:
             return "pieces"
     return "doc_boundary"
 
@@ -102,33 +111,28 @@ class Plan:
         self.closed = True
 
 
-def prepare_kda_cp(
-    global_cu_seqlens_cpu, cp_group, *, engine="frost", transport=None, pieces_per_rank=None, strategy=None, boundary_split=None, num_heads_out=None
-):
-    """Collectively prepare a reusable plan for equal contiguous THD shards on the current CUDA device.
+def prepare_kda_cp(global_cu_seqlens_cpu, cp_group):
+    """Collectively prepare an eager KDA plan for equal contiguous THD shards on SM100.
 
-    All NCCL group members supply identical strictly increasing global CPU document offsets
-    and options. The default and strategy="auto" select the route from the offsets. On the
-    neighbor route the local token length and forward's output head count set the number
-    of interior pieces. Use "baseline" for single-summary AllGather, "pieces" for
-    per-piece AllGather (default two), or "doc_boundary" to force neighbor exchange.
-    A piece count alone pins AllGather. With explicit "auto" it pins the count on the
-    automatically chosen route. With "doc_boundary" a count pins the local cuts,
-    and an optional boundary_split in (0, 1) groups end fragments with local documents.
-    Offsets are a 1D CPU int32 or int64 tensor from zero to the global token
-    count. Set the current device before prepare. Preparation initializes the
-    communicator and collectively confirms that every rank built its local plan.
-    The supported engine is "frost". An explicit "allgather" or "nccl_p2p"
-    pins the matching transport. num_heads_out is an optional legacy hint;
-    the actual input shapes determine the piece count. Inspect plan.strategy
-    for the selected route. Close the plan after its last explicit backward.
+    All members of the NCCL process group supply identical 1D CPU int32 or int64
+    document offsets, strictly increasing from zero to the global token count.
+    Set the current CUDA device before calling. Preparation initializes the
+    communicator, selects a schedule from the layout and collectively confirms
+    that every rank built its plan. Interior neighbor shards select their local
+    cuts using the head count of each forward. Close the plan after its last
+    explicit backward.
     """
+    return _prepare_kda_cp(global_cu_seqlens_cpu, cp_group)
+
+
+def _prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, strategy=None, pieces_per_rank=None, boundary_split=None):
+    """Shared preparation with schedule overrides for benchmarks and reference checks."""
     # Reuse the setup collective to agree on readiness before any rank can enter
     # forward. A recoverable local allocation/build error propagates after the
     # vote, preserving its original traceback on the failing rank.
     ready = torch.zeros((), dtype=torch.int32, device="cuda")
     try:
-        strategy = _prepare_strategy(engine, transport, pieces_per_rank, strategy, boundary_split, num_heads_out)
+        strategy = _prepare_strategy(strategy, pieces_per_rank, boundary_split)
         if global_cu_seqlens_cpu.device.type != "cpu" or global_cu_seqlens_cpu.ndim != 1 or global_cu_seqlens_cpu.dtype not in (torch.int32, torch.int64):
             raise ValueError("expected 1D CPU integer document offsets")
         plan = _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, boundary_split)
@@ -141,20 +145,7 @@ def prepare_kda_cp(
     return plan
 
 
-def _prepare_strategy(engine="frost", transport=None, pieces_per_rank=None, strategy=None, boundary_split=None, num_heads_out=None):
-    if engine != "frost":
-        raise ValueError("KDA CP requires the frost engine")
-    if num_heads_out is not None and (type(num_heads_out) is not int or num_heads_out < 1):
-        raise ValueError("num_heads_out must be a positive integer")
-    if transport not in (None, "allgather", "nccl_p2p"):
-        raise ValueError("expected allgather or nccl_p2p transport")
-    if strategy is None and transport is not None:
-        if transport == "nccl_p2p":
-            strategy = "doc_boundary"
-        else:
-            strategy = "baseline" if pieces_per_rank in (None, 1) else "pieces"
-    if transport is not None and (strategy == "auto" or (transport == "nccl_p2p") != (strategy == "doc_boundary")):
-        raise ValueError("explicit transport must match the selected strategy")
+def _prepare_strategy(strategy=None, pieces_per_rank=None, boundary_split=None):
     if pieces_per_rank is not None and (type(pieces_per_rank) is not int or pieces_per_rank < 1):
         raise ValueError("pieces_per_rank must be a positive integer")
     if strategy is None:

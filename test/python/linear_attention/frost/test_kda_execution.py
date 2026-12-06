@@ -79,6 +79,7 @@ def test_kda_retains_history_under_tiny_channel_gates():
 def test_grouped_kv_cp_backward_summary():
     """Exercise the rank summary on one GPU and interior document summaries under four-rank torchrun."""
     import torch.distributed as dist
+    from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
     from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
 
     if not dist.is_nccl_available():
@@ -109,8 +110,8 @@ def test_grouped_kv_cp_backward_summary():
         expected = (reference, *torch.autograd.grad(reference, inputs, dy))
         slab = slice(64 * rank, 64 * (rank + 1))
         local = [x.detach()[slab] for x in inputs]
-        for options in ({"strategy": "baseline"}, {"pieces_per_rank": 2}, {"strategy": "doc_boundary"}):
-            plan = prepare_kda_cp(case.cu.cpu(), dist.group.WORLD, **options)
+        for options in ({}, {"strategy": "baseline"}, {"pieces_per_rank": 2}, {"strategy": "doc_boundary"}):
+            plan = _prepare_kda_cp(case.cu.cpu(), dist.group.WORLD, **options) if options else prepare_kda_cp(case.cu.cpu(), dist.group.WORLD)
             try:
                 output, saved = kda_cp_forward(*local, plan=plan, checkpoint_every_n_tokens=16)
                 actual = (output, *kda_cp_backward(dy[slab], saved))

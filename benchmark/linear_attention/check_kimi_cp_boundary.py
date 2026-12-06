@@ -12,7 +12,8 @@ import torch
 import torch.distributed as dist
 
 from benchmark_kimi_cp_boundary import CASES, CONTROL, make_inputs, make_plan, offsets
-from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
+from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
+from cudnn.ops import kda_cp_backward, kda_cp_forward
 from kimi_cp_fp64_reference import packed_oracle, sampled_oracle
 
 
@@ -95,16 +96,14 @@ def main():
         options = dict(report["tuning"]["options"])
         if options.get("strategy") == "doc_boundary":
             options.setdefault("pieces_per_rank", 1)  # Older calibrated recipes used uncut interiors.
-        candidate = prepare_kda_cp(torch.tensor(cu, dtype=torch.int64), dist.group.WORLD, **options)
+        candidate = _prepare_kda_cp(torch.tensor(cu, dtype=torch.int64), dist.group.WORLD, **options)
     elif a.middle:
         base = make_plan(cu, "boundary")
         opt = {"pieces_per_rank": 2} if a.small else {}
-        candidate = prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary", **opt)
+        candidate = _prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary", **opt)
     else:
         base = make_plan(cu, "separate" if a.compare_p2p else "pieces")
-        candidate = (
-            prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary") if a.auto else make_plan(cu, "auto" if a.compare_p2p else "boundary")
-        )
+        candidate = make_plan(cu, "auto" if a.auto or a.compare_p2p else "boundary")
     old, new = apply(xs, dy, base), apply(xs, dy, candidate)
     rms = full_errors(old, new)
     repeat = check_frames(xs, dy, candidate, new) if a.small else None
