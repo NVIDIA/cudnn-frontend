@@ -232,8 +232,13 @@ def test_auto_distributed_replay():
             (isolated, {"strategy": "doc_boundary"}),
             ([0, 16, 72, *range(128, 64 * size + 1, 64)], {"strategy": "doc_boundary"}),
             (adjacent, {"strategy": "doc_boundary"}),
+            ([0, *(2048 * i - 128 for i in range(1, 4 * size)), 8192 * size], {"strategy": "doc_boundary", "boundary_split": 0.5}),
             ([0, 64 * size], {"pieces_per_rank": 2}),
         ):
+            xs = (q, k, v, g, beta, dy)
+            repeats = bounds[-1] // (size * len(q))
+            if repeats > 1:
+                xs = tuple(x.repeat(repeats, *(1 for _ in x.shape[1:])) for x in xs)
             results = []
             for options in (explicit, {}, {"strategy": "baseline"}):
                 plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options) if options else prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD)
@@ -242,8 +247,8 @@ def test_auto_distributed_replay():
                     # Compare auto with the previous schedule on identical token runs.
                     if options == explicit:
                         plan.doc_boundary.batched = False
-                o, frame = kda_cp_forward(q, k, v, g, beta, plan=plan)
-                results.append((o, *kda_cp_backward(dy, frame)))
+                o, frame = kda_cp_forward(*xs[:5], plan=plan)
+                results.append((o, *kda_cp_backward(xs[5], frame)))
                 plan.close()
             identical = all(torch.isfinite(x).all() and torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(*results[:2], strict=True))
             # Rank summaries use a different association from the chosen automatic strategy.

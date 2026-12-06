@@ -85,7 +85,7 @@ def make_plan(bounds, mode):
     cu = torch.tensor(bounds, dtype=torch.int64, device="cpu")
     if mode == "auto":
         return prepare_kda_cp(cu, dist.group.WORLD)
-    options = {"pieces": {"pieces_per_rank": 2}, "boundary": {"strategy": "doc_boundary", "pieces_per_rank": 1}}[mode]
+    options = {"baseline": {"strategy": "baseline"}, "pieces": {"pieces_per_rank": 2}, "boundary": {"strategy": "doc_boundary", "pieces_per_rank": 1}}[mode]
     return _prepare_kda_cp(cu, dist.group.WORLD, **options)
 
 
@@ -165,6 +165,7 @@ def main():
     comparison = p.add_mutually_exclusive_group()
     comparison.add_argument("--compare-p2p", action="store_true", help="Compare separate and batched sends and receives with identical automatic routing")
     comparison.add_argument("--compare-middle", action="store_true", help="Compare head-aware auto and interior splitting with the original CP routes")
+    comparison.add_argument("--reference", action="store_true", help="Time the develop rank-summary reference and the public automatic plan independently")
     comparison.add_argument("--auto", action="store_true", help="Compare the automatic plan with the fixed two-piece plan")
     comparison.add_argument("--tune", action="store_true", help="Select explicit prepare options on one extra round, then validate against every candidate")
     p.add_argument("--profile", action="store_true")
@@ -196,8 +197,8 @@ def main():
 def benchmark(a, bounds, xs, dy):
     size, rank = dist.get_world_size(), dist.get_rank()
     n = a.tokens // size
-    baseline = "separate" if a.compare_p2p else "pieces"
-    candidate = "auto" if a.auto or a.compare_p2p else "boundary"
+    baseline = "baseline" if a.reference else ("separate" if a.compare_p2p else "pieces")
+    candidate = "auto" if a.reference or a.auto or a.compare_p2p else "boundary"
     if a.compare_middle or a.tune:
         slab = bounds[-1] // size
         spans_middle = any((stop - 1) // slab - start // slab > 1 for start, stop in zip(bounds, bounds[1:]))
@@ -226,7 +227,8 @@ def benchmark(a, bounds, xs, dy):
         seen = {}
         for name, plan in plans.items():
             middle = plan.doc_boundary.middle_run(a.heads) if plan.doc_boundary else None
-            local = (plan.strategy, middle.cu.numel() - 1 if middle else 0)
+            runs = tuple((r.role, r.tokens.start, r.tokens.stop) for r in plan.doc_boundary.execution_runs(a.heads)) if plan.doc_boundary else ()
+            local = (plan.strategy, middle.cu.numel() - 1 if middle else 0, runs)
             keys = [None] * size
             dist.all_gather_object(keys, local)
             aliases[name] = seen.setdefault(tuple(keys), name)

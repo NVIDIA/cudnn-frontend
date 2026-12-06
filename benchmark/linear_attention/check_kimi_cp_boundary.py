@@ -91,6 +91,7 @@ def main():
     rank = dist.get_rank()
     n = total // size
     xs, dy = make_inputs(n, heads, rank, stress=True)
+    auto = None
     if a.recipe is not None:
         base = make_plan(cu, "auto")
         options = dict(report["tuning"]["options"])
@@ -104,7 +105,9 @@ def main():
     else:
         base = make_plan(cu, "separate" if a.compare_p2p else "pieces")
         if a.auto:
-            candidate = _prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary")
+            auto = make_plan(cu, "auto")
+            fraction = auto.doc_boundary.fraction if auto.doc_boundary else None
+            candidate = _prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary", boundary_split=fraction)
         else:
             candidate = make_plan(cu, "auto" if a.compare_p2p else "boundary")
     old, new = apply(xs, dy, base), apply(xs, dy, candidate)
@@ -116,8 +119,7 @@ def main():
             packed_oracle(xs, dy, (old, new), h, cu) if a.small else sampled_oracle(xs, dy, (old, new), h, [0, 16, n // 2 - 16, n // 2, n - 32, n - 16], cu)
         )
     identical = same_bytes(old, new) if a.compare_p2p else None
-    if a.auto:
-        auto = make_plan(cu, "auto")
+    if auto is not None:
         reference = old if auto.strategy == "pieces" else new
         del old, new
         identical = same_bytes(reference, apply(xs, dy, auto))

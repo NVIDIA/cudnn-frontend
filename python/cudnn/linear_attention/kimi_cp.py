@@ -52,6 +52,20 @@ def _select_strategy(bounds, size):
     return "doc_boundary"
 
 
+def _auto_boundary_split(bounds, size):
+    """Group local documents with asymmetric crossing ends on the batched P2P route."""
+    slab = bounds[-1] // size
+    for start, stop in zip(bounds, bounds[1:]):
+        if start // slab == (stop - 1) // slab:
+            continue
+        left, right = slab - start % slab, (stop - 1) % slab + 1
+        if max(left, right) >= 2 * min(left, right):
+            # With few documents, a midpoint usually leaves work on both sides.
+            # Denser packs favor a shorter first group for backward's outgoing gradient.
+            return 0.5 if len(bounds) - 1 <= 4 * size else 0.25
+    return None
+
+
 def _fragmented(bounds):
     documents = len(bounds) - 1
     return documents > 256 or (documents > 16 and 16 * documents >= bounds[-1] - bounds[0])
@@ -170,7 +184,8 @@ def _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, b
     layout = Layout.from_bounds(bounds, size, rank)
     if layout.offsets[-1] > torch.iinfo(torch.int32).max:
         raise ValueError("local token slab exceeds int32 offsets")
-    if strategy == "auto":
+    automatic = strategy == "auto"
+    if automatic:
         strategy = _select_strategy(bounds, size)
         if strategy == "pieces" and pieces_per_rank == 1:
             strategy = "baseline"
@@ -183,6 +198,10 @@ def _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, b
         # Use the same NCCL submission mode on both ends, including single-neighbor ranks.
         slab = layout.offsets[-1]
         batched = all((b - 1) // slab - a // slab <= 1 for a, b in zip(bounds, bounds[1:]))
+        # Each packed sequence can need an additional FP32 state row (256 BF16
+        # token rows per head). Keep at least 1K tokens per row on this rank.
+        if automatic and batched and len(layout.offsets) - 1 <= slab // 1024:
+            boundary_split = _auto_boundary_split(bounds, size)
         plan.doc_boundary = BoundaryExchange(plan, cu.device, batched=batched, fraction=boundary_split, middle_pieces=pieces_per_rank)
     if strategy == "pieces":
         from ._kimi_cp_pieces import PieceExchange

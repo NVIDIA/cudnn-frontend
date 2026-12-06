@@ -66,6 +66,7 @@ def _middle_piece_count(tokens, heads, sms):
 class BoundaryExchange:
     def __init__(self, plan, device, *, batched, fraction=None, middle_pieces=1):
         self.batched = batched
+        self.fraction = fraction
         self.runs = []
         self.by_role = {}
         self.local_runs = []

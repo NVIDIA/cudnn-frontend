@@ -29,6 +29,8 @@ Preparation chooses a common route on all ranks from the global document offsets
 
 For a fragment with forward update `H`, reverse update `G` and stored transition `M`, the exit state is `X_out = X_in @ M + H`. Backward applies the transpose of the same linear map, `D_in = D_out @ M.T + G`. Interior ranks can send the composed state or gradient before finishing their token scan. The saved transition stays on its own rank. Neighbor exchange sends one FP32 state per crossed edge in each direction, or 4 MiB per message at 64 heads. The two-piece route overlaps work on long fragments where neighbor dependencies would serialize ranks.
 
+When a document crosses a single boundary with one end at least twice the length of the other, the batched neighbor schedule can group local documents with the crossing ends. Each rank picks the nearest real document boundary to a quarter of the slab, or half the slab for layouts averaging at most four documents per rank. This combines KDA calls while keeping a shorter first group for the outgoing backward gradient in denser packs. A rank keeps the separate runs if it averages fewer than 1,024 tokens per local fragment, limiting temporary FP32 state rows.
+
 When each document spans at most two ranks, a rank that crosses both boundaries receives and sends states for different documents. It computes the outgoing state first and submits both messages together with `torch.distributed.batch_isend_irecv`. This allows independent progress on the existing NCCL group. A receive-only rank posts its receive immediately. Backward reverses the directions. The KDA calls, fragment boundaries and FP32 state payloads are the same as with separate sends and receives. If any document has an interior shard, neighbor exchange posts receives before forwarding the dependent states.
 
 The selector runs once on CPU using document lengths. Local interior selection uses tensor shape metadata on each forward. Each rank supplies different local tokens with the same head geometry and dtypes. All ranks must agree on the global offsets and execution order so that messages match. The explicit wrapper is intended for eager distributed execution.
@@ -54,12 +56,12 @@ counts share a plan.
 From `benchmark/linear_attention`, run the following commands on four SM100 GPUs. Replace `five` with a case listed by `--help`. The ten packed layouts cover 5–500 documents. `single` is an additional control.
 
 ```bash
-torchrun --standalone --nproc-per-node=4 benchmark_kimi_cp_boundary.py --auto --case five --output timing.json
+torchrun --standalone --nproc-per-node=4 benchmark_kimi_cp_boundary.py --reference --case five --output timing.json
 torchrun --standalone --nproc-per-node=4 check_kimi_cp_boundary.py --auto --small --case five --output small-accuracy.json
 torchrun --standalone --nproc-per-node=4 check_kimi_cp_boundary.py --auto --case five --output full-accuracy.json
 ```
 
-The default benchmark uses 1,048,576 global tokens, 64 heads and K=V=128. It alternates measurement order across three rounds of 30 forward-plus-backward steps per strategy, with three warmups per round and strategy. Take the maximum elapsed CUDA-event time across ranks at each step before computing quantiles. Omit `--auto` to force neighbor exchange against the same two-piece baseline. Both correctness runs compare every output and gradient with the baseline. The reduced shape checks a full FP64 recurrence and reverse-order backward across streams. The timed-size run checks FP64 on the first two heads at sampled rank and document boundaries.
+The default benchmark uses 1,048,576 global tokens, 64 heads and K=V=128. It alternates measurement order across three rounds of 30 forward-plus-backward steps per strategy, with three warmups per round and strategy. Take the maximum elapsed CUDA-event time across ranks at each step before computing quantiles. The timing command measures the develop rank-summary algorithm with real NCCL AllGather and the public automatic plan independently. The correctness harness uses a fixed two-piece AllGather reference to check every output and gradient. The reduced shape checks a full FP64 recurrence and reverse-order backward across streams. The timed-size run checks FP64 on the first two heads at sampled rank and document boundaries.
 
 To isolate the communication change on the same automatic route and global layouts, use four or eight ranks. The benchmark compares separate P2P calls with batched P2P. This comparison requires a batched neighbor layout with at least one crossed edge. Use `--compare-middle` for AllGather and aligned controls.
 
