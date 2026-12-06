@@ -522,10 +522,7 @@ def test_small_pages_keep_the_page16_rows(d, page):
         _assert_rows_equal(reference, small.rows(), f"{phase}, page {page}, CUDA graph replay")
 
 
-@pytest.mark.L0
-@pytest.mark.parametrize("page", [1, 2, 4])
-@pytest.mark.parametrize("d", [128, 256])
-def test_small_pages_skip_pages_before_the_window(d, page):
+def _check_small_pages_window(d, page):
     """Pools of 1, 2 and 4 keys per page (the swap-AB placement's gather stage) under a left band bound: the pages wholly
     before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
     key gets P = +0, but 0 * NaN read from such a page would still reach O."""
@@ -544,6 +541,17 @@ def test_small_pages_skip_pages_before_the_window(d, page):
         assert small.plans, f"{phase}: no plan at page {page}"
         for plan in small.plans:
             _assert_rows_equal(reference, small.launch(plan), f"{phase}, page {page}, plan {small.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+def test_small_pages_skip_pages_before_the_window():
+    _check_small_pages_window(128, 1)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("d, page", [(128, 2), (128, 4), (256, 1), (256, 2), (256, 4)])
+def test_small_pages_skip_pages_before_the_window_sweep(d, page):
+    _check_small_pages_window(d, page)
 
 
 @pytest.mark.L0
