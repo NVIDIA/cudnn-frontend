@@ -2480,7 +2480,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             claim_iter = Int32(0)
             publish_iter = Int32(0)
             active = Int32(0)
-            if role >= Int32(comm_clusters) and role < true_clusters:
+            if role >= Int32(comm_clusters):
                 active = Int32(1)
             mma_op = tiled_mma
             ab_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, gemm.AB_STAGES)
@@ -2887,7 +2887,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                 logical_cluster = next_cluster
                 active = next_active
 
-            if role >= Int32(comm_clusters) and role < true_clusters:
+            if role >= Int32(comm_clusters):
                 # Nothing to drain (the persistent claim-first grid has no capacity tail): only the cluster barrier
                 # the CLC version's drain began with.
                 cute.arch.cluster_arrive()
