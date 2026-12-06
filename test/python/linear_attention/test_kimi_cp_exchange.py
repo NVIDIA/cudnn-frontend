@@ -243,6 +243,8 @@ def test_auto_distributed_replay():
             results = []
             for options in (explicit, {}, {"strategy": "baseline"}):
                 plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options) if options else prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD)
+                if not options and "boundary_split" in explicit:
+                    assert plan.doc_boundary.fraction == explicit["boundary_split"]
                 if bounds == adjacent and plan.doc_boundary is not None:
                     assert plan.doc_boundary.batched
                     # Compare auto with the previous schedule on identical token runs.
