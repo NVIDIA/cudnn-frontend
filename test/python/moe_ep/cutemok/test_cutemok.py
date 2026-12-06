@@ -393,6 +393,40 @@ def test_cuda_graph(group, precision, gated):
     dist.barrier()
 
 
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+def test_recompute_forward_context(group, precision):
+    """``recompute_forward_context`` (the forward megakernel's shared FC1 tasks alone) gives the forward context's
+    shared Gate / Up / Hidden bit for bit: twice in a row, and on two streams at once.  Every launch claims its roles
+    and tasks from a zeroed counter of its own, so a later or concurrent recompute skips no task."""
+    rank, world_size, device = group
+    config = _config()
+    plan = _prepare(config, device, routed_precision=precision)
+    x, top_experts, router_weights, shared, routed, _ = _inputs(rank, world_size, device, 70)
+    forward_routed = cutemok_quantize_weights(*routed)[0] if precision == "mxfp8" else routed
+    _, schedule, saved = cutemok_forward(x, top_experts, router_weights, *shared, *forward_routed, plan=plan, config=config)
+    names = ("gate_shared", "up_shared", "hidden_shared")
+    expected = {name: getattr(saved, name).clone() for name in names}
+    workspace = plan.workspace_for(TOKENS)
+
+    def recompute():
+        context = functional.recompute_forward_context(config, workspace, schedule, x, shared[0], shared[1], forward_routed[0], forward_routed[1])
+        return {name: getattr(context, name) for name in names}
+
+    results = [("first", recompute()), ("second", recompute())]
+    current = torch.cuda.current_stream(device)
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+    for index, stream in enumerate(streams):
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            results.append((f"stream {index}", recompute()))
+    for stream in streams:
+        current.wait_stream(stream)
+    torch.cuda.synchronize(device)
+    for label, actual in results:
+        assert_bitwise(actual, expected, f"{precision}: {label} recompute vs forward")
+    dist.barrier()
+
+
 def _call(plan, config, layer):
     """One layer's forward and backward on ``plan``: the output and the eight gradients."""
     x, top_experts, router_weights, shared, routed, d_output = layer

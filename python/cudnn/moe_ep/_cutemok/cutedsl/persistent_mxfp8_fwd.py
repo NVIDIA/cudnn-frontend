@@ -1515,7 +1515,8 @@ def _forward_outputs(state, has_shared: bool) -> tuple[object, ...]:
 
 #: shared_fc1_mxfp8's stand-in for the routed side of its launch: the state of a layer with one expert, hidden and
 #: intermediate size 256 and one 256-row macrobatch (no shared buffers).  No task of that launch reads or writes
-#: these buffers, so one set per device serves every call.
+#: these buffers, so one set per device serves every call; the counters the launch does write (x_routed_ready, whose
+#: claim-first word every role and task claim increments, and the two shared-task counters) are per call.
 _SHARED_FC1_PLACEHOLDER_PLAN: Final = PersistentMxfp8Plan(
     num_local_experts=1, hidden_size=256, intermediate_size=256, topk=1, macrobatch_size=ROW_ALIGNMENT, minibatch_size=ROW_ALIGNMENT, num_comm_sms=2
 )
@@ -1532,7 +1533,8 @@ def shared_fc1_mxfp8(workspace, x_shared, shared_gate_weights, shared_up_weights
     shared Down.  It takes no schedule, reads no symmetric buffer and waits for no other rank.  The kernel's other
     arguments are placeholders it builds descriptors over: a 256 x 256 routed geometry of one expert kept per
     device, the device's BF16 tile for the Down weights and ``y_shared``, and one zero word for every schedule
-    tensor.
+    tensor.  The launch's own counters (``x_routed_ready``, the claim-first counter, and the two shared-task
+    counters) are zeroed per call, so consecutive calls and calls on different streams do not share them.
 
     ``x_shared``: the shared expert's input, ``[num_local_tokens, hidden_size]``.  ``swiglu_limit`` and
     ``situ_beta`` as in ``forward_mxfp8``.  One executor per clamp mode and activation serves every size.  A call
@@ -1570,18 +1572,21 @@ def shared_fc1_mxfp8(workspace, x_shared, shared_gate_weights, shared_up_weights
             has_shared=False,
         )
     outputs = tuple(torch.empty((tokens, intermediate), dtype=torch.bfloat16, device=device) for _ in range(3))
-    # One zeroed allocation on the current stream: a word that stands in for every schedule tensor, and the two
-    # counters the shared tasks use -- gate_up_tile_ready (Gate / Up arrive, SwiGLU waits) and
-    # hidden_row_block_ready (SwiGLU arrives).
+    # One zeroed allocation on the current stream: a word that stands in for every schedule tensor; this launch's
+    # x_routed_ready (the placeholder's length), whose word before the last is the claim-first role / task counter
+    # (_claim: every launch claims from zero, so it cannot be the per-device placeholder's); and the two counters the
+    # shared tasks use -- gate_up_tile_ready (Gate / Up arrive, SwiGLU waits) and hidden_row_block_ready (SwiGLU
+    # arrives).
     shared_row_blocks = tokens // HIDDEN_ROW_BLOCK
-    _, (zero, gate_up_tile_ready, hidden_row_block_ready) = packed_int32_views(
-        (1, shared_row_blocks * -(-intermediate // FC1_LOGICAL_N), shared_row_blocks), device
+    _, (zero, x_routed_ready, gate_up_tile_ready, hidden_row_block_ready) = packed_int32_views(
+        (1, placeholders.x_routed_ready.numel(), shared_row_blocks * -(-intermediate // FC1_LOGICAL_N), shared_row_blocks), device
     )
     state = replace(
         placeholders,
         gate_shared=outputs[0],
         up_shared=outputs[1],
         hidden_shared=outputs[2],
+        x_routed_ready=x_routed_ready,
         gate_up_tile_ready=gate_up_tile_ready,
         hidden_row_block_ready=hidden_row_block_ready,
     )
