@@ -555,3 +555,11 @@ def test_exact_chunk_checkpoint_batches():
     batches = list(_local_batches(mixed))
     assert len(batches) == 32
     assert all(not short and len(batch) == 257 for batch, short in batches)
+
+    from itertools import accumulate
+
+    sparse_long = [0, *accumulate(([1] * 255 + [17]) * 400)]
+    batches = list(_local_batches(sparse_long))
+    assert len(batches) == 800
+    rows = sum((batch[-1] - batch[0]) // 16 + len(batch) - 1 for batch, short in batches if not short)
+    assert rows == 800

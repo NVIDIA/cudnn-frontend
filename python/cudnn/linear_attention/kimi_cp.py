@@ -55,7 +55,25 @@ def _local_batches(bounds):
         return
     for start in range(0, len(bounds) - 1, 256):
         batch = bounds[start : start + 257]
-        yield batch, all(b - a <= 16 for a, b in zip(batch, batch[1:]))
+        lengths = [b - a for a, b in zip(batch, batch[1:])]
+        long = [n for n in lengths if n > 16]
+        if not long:
+            yield batch, True
+            continue
+        # At chunk cadence the ordinary graph reserves T // 16 + N rows.
+        # Coalesce mixed documents when their total stays within twice the
+        # long documents' budget. Otherwise isolate checkpoint-free runs.
+        all_rows = sum(lengths) // 16 + len(lengths)
+        long_rows = sum(long) // 16 + len(long)
+        if all_rows <= 2 * long_rows:
+            yield batch, False
+            continue
+        first = 0
+        for i in range(1, len(lengths)):
+            if (lengths[i] <= 16) != (lengths[first] <= 16):
+                yield batch[first : i + 1], lengths[first] <= 16
+                first = i
+        yield batch[first:], lengths[first] <= 16
 
 
 @dataclass
@@ -220,7 +238,7 @@ def _rank_boundary(plan, inputs, reverse, scale, cadence, dout=None):
 
     q, k, v, g, beta = inputs
     if reverse:
-        keep_context = plan.rank_blocks is None
+        keep_context = len(plan.layout.offsets) == 2
         summary = ops.kimi_delta_attention_summary_bwd(
             q,
             k,
