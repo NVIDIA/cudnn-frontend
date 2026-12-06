@@ -294,17 +294,19 @@ def test_auto_distributed_replay(monkeypatch):
         # the input pointer and the per-fragment dbeta destination.
         cu = torch.tensor([0, 19, 75, *range(128, 64 * size + 1, 64)])
         plan = _prepare_kda_cp(cu, dist.group.WORLD, strategy="doc_boundary")
-        for heads in (1, 2):
-            half_beta = q.new_empty(64 * heads + 1)[1:].view(64, heads).copy_(beta[:, :heads])
-            operands = [x[:, :heads] for x in (q, k, v, g)]
-            expected_out, ref = kda_cp_forward(*operands, half_beta.float(), plan=plan)
-            expected = (expected_out, *kda_cp_backward(dy[:, :heads], ref))
-            out, frame = kda_cp_forward(*operands, half_beta, plan=plan)
-            actual = (out, *kda_cp_backward(dy[:, :heads], frame))
-            assert actual[-1].dtype == half_beta.dtype
-            assert frame.inputs[-1].data_ptr() % 4 == 0
-            for x, ref in zip(actual, expected, strict=True):
-                torch.testing.assert_close(x, ref.to(x.dtype), rtol=0.01, atol=1e-5)
+        for dtype in (torch.bfloat16, torch.float16):
+            for heads in (1, 2):
+                half_beta = torch.empty(64 * heads + 1, device=device, dtype=dtype)[1:].view(64, heads).copy_(beta[:, :heads])
+                operands = [x[:, :heads].to(dtype) for x in (q, k, v)] + [g[:, :heads]]
+                upstream = dy[:, :heads].to(dtype)
+                expected_out, ref = kda_cp_forward(*operands, half_beta.float(), plan=plan)
+                expected = (expected_out, *kda_cp_backward(upstream, ref))
+                out, frame = kda_cp_forward(*operands, half_beta, plan=plan)
+                actual = (out, *kda_cp_backward(upstream, frame))
+                assert actual[-1].dtype == dtype
+                assert frame.inputs[-1].data_ptr() % 4 == frame.inputs[-1][19:].data_ptr() % 4 == 0
+                for x, ref in zip(actual, expected, strict=True):
+                    torch.testing.assert_close(x, ref.to(x.dtype), rtol=0.01, atol=1e-5)
         plan.close()
         # Split only interior ranks. Different forward invocations retain their own
         # piece seeds/checkpoints for reverse-order backward on another stream.
