@@ -18,10 +18,17 @@ Here every role and task index comes from one global counter, zeroed with the la
 * a compute cluster claims its next task while it runs the current one (``claim_next``, depth 1);
 * an index at or past the true task count ends the cluster.
 
-Claims happen only in running clusters and are strictly increasing, so the lowest unfinished claimed task is always
-executing and every producer of it (a lower index, communication included) has been claimed by a running cluster:
-no scheduling deadlock, whatever the launch or claim order.  The grid is a fixed persistent size
-(``WORKER_CLUSTERS_PER_SM_PAIR`` clusters per SM pair); nothing is cancelled or drained.
+Claims happen only in running clusters and are strictly increasing, so every claimed index belongs to a running
+cluster and every communication role is running before any compute task is claimed.  A compute task depends on lower
+compute indices and on the communication stream, which in turn waits for compute tasks (a forward push for its routed
+Down), so progress needs the communication clusters and at least one compute cluster resident at once:
+``comm_clusters + 1`` clusters of the launch (``num_comm_sms + 2`` SMs, one CTA per SM).  Then the lowest unfinished
+compute task is always executing and every producer of it has been claimed by a running cluster: no scheduling
+deadlock, whatever the launch or claim order.  The host check (fewer communication SMs than the device has)
+guarantees that residency on an otherwise idle device only.  A kernel on another stream that holds SMs can lower it;
+that delays the launch until those SMs free, and deadlocks it only if that kernel waits, directly or through a peer
+rank, on this one.  The grid is a fixed persistent size (``WORKER_CLUSTERS_PER_SM_PAIR`` clusters per SM pair);
+nothing is cancelled or drained.
 
 CTA 0 of the cluster claims (one atomic) and hands the index to CTA 1 through distributed shared memory: a store to
 CTA 1's slot and a release.cluster arrival on CTA 1's ``full`` mbarrier; CTA 1 acquires it, reads the slot and
