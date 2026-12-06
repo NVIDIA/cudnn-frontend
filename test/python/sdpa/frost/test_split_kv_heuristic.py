@@ -324,6 +324,24 @@ def _bi_plans(**kw):
     return [(names[p.engine_id], p.knobs) for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)]
 
 
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("d", [64, 128])
+def test_bi_short_unit_split_leads_only_while_grid_rows_per_chunk_fit(device_cc, d):
+    """An SM100 / SM103 BI grid of short units (at most 128 query rows each) on at most half the SMs leads its split only
+    while the grid's live query rows per KV chunk stay within BI_SPLIT_ROWS_PER_CHUNK; one row more and it leads fused."""
+    from cudnn.sdpa.fwd.heuristics import BI_SPLIT_ROWS_PER_CHUNK
+
+    b, h, s_kv = 4, 8, 2048
+    shape = dict(device_cc=device_cc, b=b, h_q=h, h_kv=h, d_qk=d, d_v=d, page_size=64, s_kv=s_kv)
+    chunks = next(k.split_kv for _, k in _bi_plans(**shape, s_q=1) if (k.split_kv or 1) > 1)
+    s_q = BI_SPLIT_ROWS_PER_CHUNK * chunks // (b * h)
+    assert 1 <= s_q < 128
+    fits = _bi_plans(**shape, s_q=s_q)
+    over = _bi_plans(**shape, s_q=s_q + 1)
+    assert (fits[0][1].split_kv or 1) == chunks, fits[:2]
+    assert (over[0][1].split_kv or 1) == 1 and any((k.split_kv or 1) > 1 for _, k in over), over[:3]
+
+
 @pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3)])
 @pytest.mark.parametrize("thd", [False, True])
 def test_bi_causal_prefill_leads_plain_lpt_while_kv_fits_l2(device_cc, thd):
