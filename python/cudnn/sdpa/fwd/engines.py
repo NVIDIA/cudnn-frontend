@@ -6483,7 +6483,7 @@ def _sm90_specs():
         bias=False,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
-        # One TMA box per page: pages below the 8-row swizzle atom load correctly, at a per-key cost that grows as pages shrink.
+        # Pages below the 8-row swizzle atom: a cp.async gather at D <= 128, one TMA box per page above (slower as pages shrink).
         small_pages=frozenset({1, 2, 4}),
     )
     specs.append(
