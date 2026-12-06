@@ -8,7 +8,30 @@ lookahead placements). It proves that a row's term depends
 only on its position, window or key count, and its own row: batch invariance, permutation and sub-batch invariance,
 prefill == chunked prefill == decode (output, Stats, sinks), placement invariance over the plan's knobs, and the split
 placement's equality with the fused fold. `SdpaBI/Butterfly.lean` shows the quad butterfly computes the class's row-sum
-tree up to the commutativity of `add`. The split placement's workspace slot stores the chunk's `mul(M, c)` instead of `M`
+tree up to the commutativity of `add`.
+
+`SdpaBI/Placements.lean` proves that three SM100 / SM103 placements compute the class. The quadrant placement
+(`sdpa_fwd_sm100_bi_quad`, D64 decode) and swap-AB decode (`sdpa_fwd_sm100_bi_swap`, D64 / D128 / D256) are proved
+up to `TermEquiv`, for every column lane and every arrival order of swap-AB's `red.shared.max`. The lookahead CTA pair
+(`sdpa_fwd_sm100_bi_lookahead`, D256) is proved equal to the class.
+`TermEquiv` is equality up to:
+
+- the commutativity of `add`;
+- the commutativity and associativity of `fmax`;
+- the `-inf` identity of `fmax`.
+
+Here `fmax` is the maximum under the total order of non-NaN fp32 values with `-0 < +0`, which is what the ftz `FMNMX`
+leaf reductions, `cute.arch.fmax` and `red.shared.max.s32` on order-preserving keys compute. Each placement's output,
+Stats and sink terms are equivalent to the class's, and so all the theorems above hold for every placement.
+
+Two steps are not modelled and are checked bit for bit by the GPU tests:
+
+- The single-Q body and the quadrant combine their leaf maxima with `cute.math.max` without `ftz`. That is a compare and
+  select, which returns its second operand on a tie, so the sign of a zero tile maximum can differ between the two
+  partitions. The sign reaches only `ex2(±0) = 1` and an `add` with `lg2(l) > 0`.
+- The lookahead pair's `cta_group::2` MMA rounds as `cta_group::1` does.
+
+The split placement's workspace slot stores the chunk's `mul(M, c)` instead of `M`
 (`kernels/sm90/f16_three_wg/bi_fixup.py`): the fixup's merge then reads `mul(m, c)` and `-mul(max, c)` where the model has
 `mul(m, c)` and `mul(max, nc)`, the same values under round-to-nearest for `c > 0`; the GPU tests check those bits. The model is adapted from FlashInfer's `BIKernels/Attention.lean`; what it does not
 model (instruction semantics, plumbing, null steps) is checked bit for bit by
