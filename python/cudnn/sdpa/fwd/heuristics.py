@@ -4505,7 +4505,8 @@ def _recommend_batch_invariant(kind, facts, offered):
     The class fixes every rounded operation, so each set below computes the same bits: only the placements vary --
     PackGQA (row-local), the scheduler order and KV_CHUNK_SPLIT. GQA queries lead packed (on SM90 only short ones); a
     causal dense graph leads with its load-balancing order; the split placement (one absolute chunk per CTA, then the
-    ordered fixup) leads when the fused grid fills at most half the SMs and a unit holds at most 128 query rows.
+    ordered fixup) leads when the fused grid fills at most half the SMs (a third for prefill units of more than 128 rows,
+    which also need enough chunks per unit).
     """
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
@@ -4544,9 +4545,14 @@ def _recommend_batch_invariant(kind, facts, offered):
             # The swap-AB placement packs a KV head's whole group into one unit; the 128-row bodies pack a divisor of the tile.
             pack_g = (facts.h_q // facts.h_kv if spec.name == _sm100_bi_swap.NAME else gcd(facts.h_q // facts.h_kv, tile_m)) if packs[0] else 1
             units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // tile_m)
-            # A unit of more than 128 query rows (prefill) never leads split: the partial round trip costs more than
-            # the grid it adds.
-            if facts.s_q * pack_g <= 128 and 2 * units <= (facts.device_sm_count or 132):
+            sms = facts.device_sm_count or 132
+            # A unit of more than 128 query rows (prefill) pays the partial round trip on every row: its split leads only
+            # over a grid of at most a third of the SMs with at least a quarter as many chunks as units.
+            if facts.s_q * pack_g <= 128:
+                split_leads = 2 * units <= sms
+            else:
+                split_leads = 3 * units <= sms and 4 * chunks >= units
+            if split_leads:
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
                 splits = [False, True]

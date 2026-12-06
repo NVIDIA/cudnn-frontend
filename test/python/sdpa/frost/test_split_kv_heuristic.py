@@ -319,7 +319,8 @@ def _bi_plans(**kw):
     offered = {name: family.engine_id + slot.slot for name, slot in family.slots.items()}
     names = {engine_id: name for name, engine_id in offered.items()}
     facts = dict(s_q=1, s_kv=9600, h_kv=4, dtype=data_type.BFLOAT16, causal=True, bottom_right=True, has_paged_kv=True, page_size=128)
-    facts.update(padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS, **kw)
+    facts.update(padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS)
+    facts.update(kw)
     return [(names[p.engine_id], p.knobs) for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)]
 
 
@@ -370,15 +371,21 @@ def test_bi_sm100_gqa_prefill_leads_packed(device_cc, paged, s, d):
 
 
 @pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3)])
-@pytest.mark.parametrize("group", [1, 4, 8])
-@pytest.mark.parametrize("s_q", [17, 129, 512, 1024])
 @pytest.mark.parametrize("paged", [False, True])
-def test_bi_prefill_never_leads_split(device_cc, group, s_q, paged):
-    """A prefill (more than 128 query rows per unit) never leads with the split placement, however small its grid."""
-    if s_q * group <= 128:
-        pytest.skip("decode-sized unit")
-    kw = dict(has_paged_kv=True, page_size=64) if paged else dict(has_paged_kv=False, page_size=None)
-    plans = _bi_plans(b=1, s_q=s_q, s_kv=65536, h_q=group, h_kv=1, d_qk=128, d_v=128, device_cc=device_cc, **kw)
+@pytest.mark.parametrize("s_q, h_q, h_kv", [(129, 4, 4), (257, 4, 4), (129, 8, 1)])
+@pytest.mark.parametrize("d", [64, 128])
+def test_bi_prefill_split_leads_a_long_cache_on_a_small_grid(device_cc, paged, s_q, h_q, h_kv, d):
+    """A prefill grid far below one wave leads with the split placement over a long cache, and fused over a cache of a
+    few chunks or once the grid fills the SMs."""
+    if device_cc == (9, 0) and d == 128 and not paged:
+        pytest.skip("an SM90 dense D128 prefill leads with the D128 body placement")
+    kw = dict(has_paged_kv=True, page_size=64) if paged else dict(has_paged_kv=False, page_size=None, padded=False)
+    common = dict(s_q=s_q, h_q=h_q, h_kv=h_kv, d_qk=d, d_v=d, device_cc=device_cc, **kw)
+    plans = _bi_plans(b=1, s_kv=32768, **common)
+    assert plans and plans[0][1].kv_chunk_split, plans[:2]
+    plans = _bi_plans(b=1, s_kv=s_q, **common)
+    assert plans and not plans[0][1].kv_chunk_split, plans[:2]
+    plans = _bi_plans(b=64, s_kv=32768, **common)
     assert plans and not plans[0][1].kv_chunk_split, plans[:2]
 
 
