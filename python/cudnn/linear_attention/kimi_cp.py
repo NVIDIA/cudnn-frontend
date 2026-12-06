@@ -81,7 +81,7 @@ def prepare_kda_cp(
     and an optional boundary_split in (0, 1) groups end fragments with local documents.
     Offsets are a 1D CPU int32 or int64 tensor from zero to the global token
     count. Set the current device before prepare. Preparation initializes the
-    communicator with a barrier and allocates small device offset tables.
+    communicator and collectively confirms that every rank built its local plan.
     The supported engine is "frost". An explicit "allgather" or "nccl_p2p"
     pins the matching transport. num_heads_out is an optional legacy hint;
     the actual input shapes determine the piece count. Inspect plan.strategy
@@ -123,10 +123,25 @@ def prepare_kda_cp(
         strategy = _select_strategy(bounds, size)
         if strategy == "pieces" and pieces_per_rank == 1:
             strategy = "baseline"
+    # Reuse the setup collective to agree on readiness before any rank can enter
+    # forward. A recoverable local allocation/build error propagates after the
+    # vote, preserving its original traceback on the failing rank.
+    ready = torch.zeros((), dtype=torch.int32, device="cuda")
+    try:
+        plan = _prepare_local(bounds, layout, cp_group, size, rank, strategy, pieces_per_rank, boundary_split)
+        ready.fill_(1)
+    finally:
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=cp_group)
+        all_ready = ready.item()
+    if not all_ready:
+        raise RuntimeError("KDA CP preparation failed on another rank")
+    return plan
+
+
+def _prepare_local(bounds, layout, cp_group, size, rank, strategy, pieces_per_rank, boundary_split):
     cu = torch.tensor(layout.offsets, device="cuda", dtype=torch.int32)
     ranks = tuple(dist.get_global_rank(cp_group, i) for i in range(size))
     plan = Plan(layout, cp_group, ranks, cu, strategy)
-    dist.barrier(group=cp_group, device_ids=[cu.device.index])
     if strategy == "doc_boundary":
         from ._kimi_cp_boundary import BoundaryExchange
 

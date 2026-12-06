@@ -459,3 +459,32 @@ def test_cp_exact_impulse_golden():
     finally:
         if own_group:
             dist.destroy_process_group()
+
+
+@pytest.mark.L0
+def test_collective_prepare_failure():
+    import os
+    from contextlib import nullcontext
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    from cudnn.ops import prepare_kda_cp
+
+    size = int(os.environ.get("WORLD_SIZE", "1"))
+    if size not in (4, 8) or "LOCAL_RANK" not in os.environ or not torch.cuda.is_available() or not dist.is_nccl_available():
+        pytest.skip("requires four or eight NCCL ranks")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    own_group = not dist.is_initialized()
+    if own_group:
+        store, rank, size = next(dist.rendezvous("env://"))
+        dist.init_process_group("nccl", store=dist.PrefixStore("test_collective_prepare_failure", store), rank=rank, world_size=size, device_id=device)
+    try:
+        failing = dist.get_rank() == 1
+        inject = patch("cudnn.linear_attention._kimi_cp_boundary.BoundaryExchange", side_effect=torch.OutOfMemoryError("injected setup failure"))
+        with inject if failing else nullcontext():
+            with pytest.raises(torch.OutOfMemoryError if failing else RuntimeError, match="injected setup failure" if failing else "another rank"):
+                prepare_kda_cp(torch.tensor([0, 64 * size]), dist.group.WORLD, strategy="doc_boundary")
+    finally:
+        if own_group:
+            dist.destroy_process_group()
