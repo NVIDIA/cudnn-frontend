@@ -233,6 +233,7 @@ def test_auto_distributed_replay():
             ([0, 16, 72, *range(128, 64 * size + 1, 64)], {"strategy": "doc_boundary"}),
             (adjacent, {"strategy": "doc_boundary"}),
             ([0, *(2048 * i - 128 for i in range(1, 4 * size)), 8192 * size], {"strategy": "doc_boundary", "boundary_split": 0.5}),
+            ([0, *(2048 * i - 1024 for i in range(1, 6 * size)), 12288 * size], {"strategy": "doc_boundary", "boundary_split": 0.25}),
             ([0, 64 * size], {"pieces_per_rank": 2}),
         ):
             xs = (q, k, v, g, beta, dy)

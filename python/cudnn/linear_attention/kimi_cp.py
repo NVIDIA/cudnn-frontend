@@ -53,16 +53,23 @@ def _select_strategy(bounds, size):
 
 
 def _auto_boundary_split(bounds, size):
-    """Group local documents with asymmetric crossing ends on the batched P2P route."""
+    """Choose a document grouping for adjacent-rank exchange from the packed offsets."""
     slab = bounds[-1] // size
+    short_edges = 0
     for start, stop in zip(bounds, bounds[1:]):
         if start // slab == (stop - 1) // slab:
             continue
         left, right = slab - start % slab, (stop - 1) % slab + 1
+        if 4 * max(left, right) <= slab:
+            short_edges += 1
         if max(left, right) >= 2 * min(left, right):
             # With few documents, a midpoint usually leaves work on both sides.
             # Denser packs favor a shorter first group for backward's outgoing gradient.
             return 0.5 if len(bounds) - 1 <= 4 * size else 0.25
+    # Short independent ends on every edge can otherwise require three KDA
+    # launches per rank. Limit grouping to packs averaging at most two docs per quarter-slab.
+    if short_edges == size - 1 and size > 1 and len(bounds) - 1 <= 8 * size:
+        return 0.25
     return None
 
 
