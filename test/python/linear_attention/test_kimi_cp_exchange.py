@@ -200,7 +200,7 @@ def _require_cp_frost(q, k, v, g, beta):
 
 
 @pytest.mark.L0
-def test_auto_distributed_replay():
+def test_auto_distributed_replay(monkeypatch):
     """Run under torchrun on four or eight SM100 ranks."""
     import os
 
@@ -240,26 +240,38 @@ def test_auto_distributed_replay():
             repeats = bounds[-1] // (size * len(q))
             if repeats > 1:
                 xs = tuple(x.repeat(repeats, *(1 for _ in x.shape[1:])) for x in xs)
-            results = []
-            for options in (explicit, {}, {"strategy": "baseline"}):
-                plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, **options) if options else prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD)
-                if not options and "boundary_split" in explicit:
-                    assert plan.doc_boundary.fraction == explicit["boundary_split"]
-                if bounds == adjacent and plan.doc_boundary is not None:
-                    assert plan.doc_boundary.batched
-                    # Compare auto with the previous schedule on identical token runs.
-                    if options == explicit:
-                        plan.doc_boundary.batched = False
+            cu = torch.tensor(bounds)
+            group = dist.group.WORLD
+
+            def execute(plan):
                 o, frame = kda_cp_forward(*xs[:5], plan=plan)
-                results.append((o, *kda_cp_backward(xs[5], frame)))
+                outputs = (o, *kda_cp_backward(xs[5], frame))
                 plan.close()
-            identical = all(torch.isfinite(x).all() and torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(*results[:2], strict=True))
-            # Rank summaries use a different association from the chosen automatic strategy.
+                return outputs
+
+            fixed = _prepare_kda_cp(cu, group, **explicit)
+            if bounds == adjacent:
+                # Compare separate and batched transport on identical document runs.
+                fixed.doc_boundary.batched = False
+            expected = execute(fixed)
+            with monkeypatch.context() as choose:
+                route = explicit.get("strategy", "pieces")
+                fraction = explicit.get("boundary_split")
+                choose.setattr("cudnn.linear_attention.kimi_cp._select_strategy", lambda *_: route)
+                choose.setattr("cudnn.linear_attention.kimi_cp._auto_boundary_split", lambda *_: fraction)
+                prepared = prepare_kda_cp(cu, group)
+                selected = prepared.strategy == route and (prepared.doc_boundary is None or prepared.doc_boundary.fraction == fraction)
+                replay = execute(prepared)
+
+            actual = execute(prepare_kda_cp(cu, group))
+            reference = execute(_prepare_kda_cp(cu, group, strategy="baseline"))
+            identical = all(torch.isfinite(x).all() and torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(expected, replay, strict=True))
             accurate = all(
-                (x.float() - y.float()).norm() <= limit * x.float().norm().clamp_min(1e-12)
-                for x, y, limit in zip(results[0], results[2], [0.02] + [0.05] * 5, strict=True)
+                (x.float() - ref.float()).norm() <= limit * ref.float().norm().clamp_min(1e-12)
+                for outputs in (expected, actual)
+                for x, ref, limit in zip(outputs, reference, [0.02] + [0.05] * 5, strict=True)
             )
-            passed = torch.tensor(int(identical and accurate), device=device)
+            passed = torch.tensor(int(selected and identical and accurate), device=device)
             dist.all_reduce(passed, op=dist.ReduceOp.MIN)
             assert passed.item(), "nonfinite or unequal output on a CP rank"
         # Split only interior ranks. Different forward invocations retain their own
