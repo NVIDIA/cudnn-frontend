@@ -214,14 +214,23 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
-    segment's length NaN."""
+    segment's length NaN. ``page_pitch`` (elements) pads the pages apart; the live pages then follow one NaN page 0."""
     gen = torch.Generator().manual_seed(77)
     max_pages = max(-(-kv // page) for _, _, kv in segments)
-    count = sum(-(-kv // page) for _, _, kv in segments) + 3
-    order = torch.randperm(count, generator=gen).tolist()
-    pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda") for w, idx in zip(_dims(d), (1, 2))]
+    live = sum(-(-kv // page) for _, _, kv in segments)
+    if page_pitch is None:
+        count = live + 3
+        order = torch.randperm(count, generator=gen).tolist()
+        pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda") for w, idx in zip(_dims(d), (1, 2))]
+    else:
+        count = live + 1
+        order = list(range(1, count))
+        pools = []
+        for w, idx in zip(_dims(d), (1, 2)):
+            flat = torch.full(((count - 1) * page_pitch + H_KV * page * w,), float("nan"), dtype=reqs[0][idx].dtype, device="cuda")
+            pools.append(flat.as_strided((count, H_KV, page, w), (page_pitch, page * w, w, 1)))
     table = torch.full((len(segments), 1, max_pages, 1), count - 1, dtype=torch.int32)
     used = 0
     for i, (r, _, kv) in enumerate(segments):
@@ -245,7 +254,7 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
     return nodes, dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=max_pages * page)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
+def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, page_pitch=None):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
@@ -268,7 +277,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
             kv[name] = g.tensor_like(store)
             vp[kv[name]] = store
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch)
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -523,6 +532,25 @@ def test_small_pages_keep_the_page16_rows(d, page):
         cuda_graph.replay()
         torch.cuda.synchronize()
         _assert_rows_equal(reference, small.rows(), f"{phase}, page {page}, CUDA graph replay")
+
+
+@pytest.mark.L1
+def test_small_pages_keep_a_4gib_page_pitch():
+    """A padded pool whose page pitch is 4 GiB (2**31 BF16 elements) stores the compact pool's bytes under every plan,
+    including the single-Q body's warp gather: the page offset must not wrap at 32 bits onto the NaN page 0."""
+    if _SM not in (100, 103):
+        pytest.skip("small pages are an SM100 / SM103 swap-AB placement")
+    pitch = 2**31
+    if torch.cuda.mem_get_info()[0] < 2 * 2 * pitch + 2**30:
+        pytest.skip("needs two 4 GiB pools")
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, 128, lengths=(4,))
+    segments = [(0, 0, 4)]
+    reference = _dense(reqs, segments, 128, dtype, page=4).launch()
+    wide = _dense(reqs, segments, 128, dtype, page=4, page_pitch=pitch)
+    assert any(wide.g.get_plan_name_at_index(plan).startswith(BI + "[") for plan in wide.plans)
+    for plan in wide.plans:
+        _assert_rows_equal(reference, wide.launch(plan), f"4 GiB page pitch, plan {wide.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0

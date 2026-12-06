@@ -907,9 +907,9 @@ def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_id
     key_off = lane // cutlass.Int32(16)
     sub = col // cutlass.Int32(8)
     gran = col % cutlass.Int32(8)
-    # Byte strides: a page and a row stride fit 32 bits, so each copy's source is one unsigned widening multiply-add.
-    s_page_b = cutlass.Uint32(pool.stride[0] * 2)
-    s_row_b = cutlass.Int32(pool.stride[1] * 2)
+    # Byte strides stay 64-bit: a padded pool's page or row pitch can exceed 32 bits.
+    s_page_b = cutlass.Int64(pool.stride[0] * 2)
+    s_row_b = cutlass.Int64(pool.stride[1] * 2)
     base = cutlass.Uint64(
         pool.iterator.toint() + (kv_head_idx.to(cutlass.Int64) * pool.stride[2] + (col * cutlass.Int32(8)).to(cutlass.Int64)) * cutlass.Int64(2)
     )
@@ -925,9 +925,9 @@ def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_id
         key = key_off + cutlass.Int32(2 * i)
         page = cutlass.Int32(cute.arch.shuffle_sync(held[(2 * i) // (32 * PAGE_SIZE)], (key // cutlass.Int32(PAGE_SIZE)) % cutlass.Int32(32)))
         live = page >= cutlass.Int32(0)
-        src = base + cutlass.Uint64(cutlass.Uint32(_select_i32(live, page, cutlass.Int32(0)))) * cutlass.Uint64(s_page_b)
+        src = base + cutlass.Uint64(_select_i32(live, page, cutlass.Int32(0)).to(cutlass.Int64) * s_page_b)
         if cutlass.const_expr(PAGE_SIZE > 1):
-            src = src + cutlass.Uint64(cutlass.Uint32((key % cutlass.Int32(PAGE_SIZE)) * s_row_b))
+            src = src + cutlass.Uint64((key % cutlass.Int32(PAGE_SIZE)).to(cutlass.Int64) * s_row_b)
         dst = dst_lane + ((cutlass.Int32(2 * i * 64) + (gran ^ (key % cutlass.Int32(8))) * cutlass.Int32(8)) * cutlass.Int32(2)).to(cutlass.Int64)
         size = _select_i32(live, cutlass.Int32(16), cutlass.Int32(0))
         inline_ptx("cp.async.cg.shared.global [$0], [$1], 16, $2;", write_only_types=[], read_only_args=[dst, src, size])
