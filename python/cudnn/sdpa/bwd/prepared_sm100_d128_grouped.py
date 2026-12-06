@@ -231,7 +231,7 @@ def compile_plan(api):
         for name in api._thd_origin_dtypes:
             width = 8 if name == "int64" else 4
             operands.append(None if name is None else Operand(name, (b + 1,), (1,), b + 1, width, width))
-        args = ((b, h, hk, bool(api.thd_stats_token_major)), api._thd_origins, api._thd_origin_dtypes, dtype, api.is_causal, sm)
+        args = ((h, hk, bool(api.thd_stats_token_major)), api._thd_origins, api._thd_origin_dtypes, dtype, api.is_causal, sm)
     else:
         from .kernels.sm100.d128_f16_accum.prepared_host import compile_host_grouped_dense as compile_host
 
@@ -246,7 +246,7 @@ def compile_plan(api):
     if fn is None:
         raise NotImplementedError("grouped d128 requires a positional tvm-ffi entry")
     if api.thd:
-        prefix = (api._thd_t_q, api._thd_t_kv, api._thd_t_q_phys, api._thd_t_kv_phys, api.s_q_max, api.s_k_max, api._thd_head_pitch)
+        prefix = (api._thd_t_q, api._thd_t_kv, api._thd_t_q_phys, api._thd_t_kv_phys, api.s_q_max, api.s_k_max, api._thd_head_pitch, b)
         fn = GuardedFrame(partial(fn, *prefix), operands, required)
     else:
         fn = _GuardedAccumulationEntry(fn, operands, required)
