@@ -130,6 +130,7 @@ from cudnn.frost.tile_dsl import fp_rn
 from cudnn.frost.tile_dsl.tma import st_shared_v4
 from cudnn.sdpa.fwd.kernels.sm100 import bi_arith
 from cudnn.sdpa.fwd.kernels._common_blackwell import row_max_for_exp2, sdpa_operand_tensors
+from cudnn.sdpa.fwd.kernels._load_stage import GATHER_CONSUMER_FENCE, PagedSource, Ring, gather_k_ahead_of_v, gather_key_stride
 from cudnn.sdpa.fwd.kernels.sm100.split_combine import G_LEAN_SMALL as _FOLD_MAX_SPLITS, lean_fold_quad, lean_fold_stats
 
 if CFG.DTYPE_QKV == 2:
@@ -171,6 +172,17 @@ PAGED_KV = bool(CFG.PAGED_KV)
 PAGE_SIZE = CFG.PAGE_SIZE if PAGED_KV else 0
 KV_BOX_ROWS = min(PAGE_SIZE, TILE_N) if PAGED_KV else TILE_N
 KV_BOXES = TILE_N // KV_BOX_ROWS
+# === Gather stage (batch-invariant, pages of 1 / 2 / 4 keys; kernels/_load_stage.py) === GATHER_WARPS warps behind the TMA
+# warp copy every K and V key through the page table; the TMA warp loads only Q (a one-row box per key paces the unit).
+# Zero warps: unchanged.
+GATHER_WARPS = int(getattr(CFG, "GATHER_WARPS", 0))
+GATHER = GATHER_WARPS > 0
+GATHER_WARP0 = CFG.TMALDG_WARP_ID + 1
+GATHER_THREADS = 32 * GATHER_WARPS
+if GATHER:
+    gather_key_stride(GATHER_WARPS, CFG.TILE_K, CFG.BPE, TILE_N)
+# The MMA warp fences the async proxy after each K / V full barrier when the stage asks it to.
+GATHER_FENCE = GATHER and GATHER_CONSUMER_FENCE
 
 # TMA granule: one 128 B swizzle atom of the head dim (64 half elements).
 GRANU_ELEMS = _TMA.QK_GRANU_ELEMS
@@ -277,7 +289,8 @@ def make_decode_bars() -> DecodeBars:
 
     return DecodeBars(
         mb_q_full=MBarrier(_alloc(1), stages=1, init_count=1, producer=Producer.TMA_LOAD),
-        mb_kv_full=MBarrier(_alloc(STAGES), stages=STAGES, init_count=1, producer=Producer.TMA_LOAD),
+        # Under the gather body every gather thread arrives too (cp.async.mbarrier.arrive.noinc).
+        mb_kv_full=MBarrier(_alloc(STAGES), stages=STAGES, init_count=1 + GATHER_THREADS, producer=Producer.TMA_LOAD),
         mb_kv_empty=MBarrier(_alloc(STAGES), stages=STAGES, init_count=1, producer=Producer.MMA_COMMIT),
         mb_s_full=MBarrier(_alloc(2), stages=2, init_count=1, producer=Producer.MMA_COMMIT),
         mb_s_empty=MBarrier(_alloc(2), stages=2, init_count=SOFTMAX_LANES, producer=Producer.THREAD),
@@ -478,31 +491,50 @@ def _tmaldg_warp_group(
         # same order, so one 3-slot ring serves both operands (see _kv_slot).
         kv_state = PipelineState.start(phase=1)
         bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
-        bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
-        _load_kv(sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr)
+        if cutlass.const_expr(GATHER):
+            # The gather warps copy the whole K slot: no bytes to expect here.
+            bars.mb_kv_full[kv_state.idx].arrive(n_bytes=0, pred=nvvm.elect_sync())
+        else:
+            bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
+            _load_kv(sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr)
         kv_state = advance(kv_state, STAGES)
         for i in cutlass.range(0, n_tiles, 1, unroll=1):
             kv_tile = lo + i
             if i + cutlass.Int32(1) < n_tiles:
                 bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+                if cutlass.const_expr(GATHER):
+                    bars.mb_kv_full[kv_state.idx].arrive(n_bytes=0, pred=nvvm.elect_sync())
+                else:
+                    bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
+                    _load_kv(
+                        sKV[kv_state.idx],
+                        tma_k,
+                        block_table_tensor,
+                        batch_idx,
+                        kv_head_idx,
+                        n_pages_b,
+                        first_page_b,
+                        kv_tile + cutlass.Int32(1),
+                        bars.mb_kv_full[kv_state.idx].smem_ptr,
+                    )
+                kv_state = advance(kv_state, STAGES)
+            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+            if cutlass.const_expr(GATHER):
+                # The gather warps copy the whole V slot: no bytes to expect here.
+                bars.mb_kv_full[kv_state.idx].arrive(n_bytes=0, pred=nvvm.elect_sync())
+            else:
                 bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
                 _load_kv(
                     sKV[kv_state.idx],
-                    tma_k,
-                    block_table_tensor,
+                    tma_v,
+                    block_table_v_tensor,
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
                     first_page_b,
-                    kv_tile + cutlass.Int32(1),
+                    kv_tile,
                     bars.mb_kv_full[kv_state.idx].smem_ptr,
                 )
-                kv_state = advance(kv_state, STAGES)
-            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
-            bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
-            _load_kv(
-                sKV[kv_state.idx], tma_v, block_table_v_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, bars.mb_kv_full[kv_state.idx].smem_ptr
-            )
             kv_state = advance(kv_state, STAGES)
 
 
@@ -596,6 +628,9 @@ def _mma_warp_group(
         # Prologue: BMM1(0).
         slot0, phase0 = _kv_slot(cutlass.Int32(0), n_tiles)
         bars.mb_kv_full[slot0].wait(phase0)
+        if cutlass.const_expr(GATHER_FENCE):
+            # The gather stage's cp.async writes are generic-proxy: make them visible to the MMA's async-proxy reads.
+            nvvm.fence_proxy("async.shared", space="cta")
         bars.mb_s_empty[0].wait(cutlass.Int32(1))
         nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
         mma_ss(bmm1_desc, sK[slot0].desc(), desc_Q, tmem_raw.subview(cutlass.Int32(S_ACC_OFF[0])))
@@ -612,6 +647,8 @@ def _mma_warp_group(
                 par_next = t_next & cutlass.Int32(1)
                 phase_s_empty = ((t_next // cutlass.Int32(2)) - cutlass.Int32(1)) & cutlass.Int32(1)
                 bars.mb_kv_full[slot_k].wait(phase_k)
+                if cutlass.const_expr(GATHER_FENCE):
+                    nvvm.fence_proxy("async.shared", space="cta")
                 bars.mb_s_empty[par_next].wait(phase_s_empty)
                 nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
                 s_off_next = _select_i32(par_next == cutlass.Int32(0), S_ACC_OFF[0], S_ACC_OFF[1])
@@ -625,6 +662,8 @@ def _mma_warp_group(
             par_cur = i & cutlass.Int32(1)
             phase_p = (i // cutlass.Int32(2)) & cutlass.Int32(1)
             bars.mb_kv_full[slot_v].wait(phase_v)
+            if cutlass.const_expr(GATHER_FENCE):
+                nvvm.fence_proxy("async.shared", space="cta")
             if cutlass.const_expr(BI and (PAGED_KV or CFG.SEQ_KV_LENS_PRESENT)):
                 # Stale pool or padding rows past the KV length in the last tile: P is +0 there, but 0 * NaN reaches O.
                 if i == n_tiles - cutlass.Int32(1):
@@ -1213,6 +1252,9 @@ def _kernel(
     # lse_tensor are then the split-major partial slabs.  None (None-specialized) is the two-launch form, whose traced code is unchanged.
     final_o_tensor: Optional[cute.Tensor] = None,
     final_lse_tensor: Optional[cute.Tensor] = None,
+    # Gather body (GATHER): the K / V page pools (n_pages, page_size, H_kv, d) the gather warps copy from; None otherwise.
+    k_pool: Optional[cute.Tensor] = None,
+    v_pool: Optional[cute.Tensor] = None,
 ) -> None:
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     tidx, _, _ = cute.arch.thread_idx()
@@ -1390,6 +1432,24 @@ def _kernel(
             paged_hnd=paged_hnd,
             use_pdl=use_pdl,
         )
+    elif cutlass.const_expr(GATHER):
+        if warp_idx >= GATHER_WARP0:
+            if cutlass.const_expr(use_pdl):
+                wait_on_dependent_grids()
+            g_lo, g_hi, g_eff_kv, _geq, _gql = _unit_bounds(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, split_idx, seqlen_q, seqlen_kv, tok0)
+            g_kv_head = head_idx if cutlass.const_expr(CFG.PACK_GQA) else head_idx // cutlass.Int32(CFG.QH_PER_KH)
+            g_pages = (g_eff_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+            ring = Ring(STAGES, kvBufferElems * BPE, TILE_N, CFG.TILE_K, BPE, sKV_raw.data_ptr().toint(), bars.mb_kv_full, bars.mb_kv_empty)
+            gather_k_ahead_of_v(
+                PagedSource(k_pool, block_table_tensor, g_pages, g_kv_head, PAGE_SIZE, cutlass.const_expr(k_pool.shape[3])),
+                PagedSource(v_pool, block_table_v_tensor, g_pages, g_kv_head, PAGE_SIZE, cutlass.const_expr(v_pool.shape[3])),
+                ring,
+                batch_idx,
+                g_lo,
+                g_hi - g_lo,
+                tidx - cutlass.Int32(32 * GATHER_WARP0),
+                GATHER_WARPS,
+            )
 
     if cutlass.const_expr(final_o_tensor is not None):
         # In-launch reduction.  Every thread of every chunk of this unit's cluster reaches this point on every path: the three roles
@@ -1574,10 +1634,13 @@ def _host(
     )
 
     # `pdl` is an explicit argument of both helpers (like `hnd`): the DSL refuses a closure capture inside a staged `if`.
-    def launch(args, k_table, v_table, hnd, pdl, grid, current_stream):
+    # The gather body's page pools ride as explicit arguments too (a closure inside the staged `if` below is refused).
+    pools = (k_tensor, v_tensor) if cutlass.const_expr(GATHER) else ()
+
+    def launch(args, k_table, v_table, hnd, pdl, grid, current_stream, pools):
         # pdl: the programmatic-stream-serialization launch attribute, paired with the kernel's griddepcontrol sites.
         # The in-launch reduction launches the split axis (grid z) as one thread-block cluster per unit.
-        _kernel(*args[:-2], k_table, v_table, hnd, pdl, *args[-2:]).launch(
+        _kernel(*args[:-2], k_table, v_table, hnd, pdl, *args[-2:], *pools).launch(
             grid=grid,
             block=[CFG.THREADS_PER_CTA, 1, 1],
             stream=current_stream,
@@ -1585,16 +1648,16 @@ def _host(
             cluster=(1, 1, SPLIT_KV) if args[-2] is not None else None,
         )
 
-    def launch_tables(args, kt, vt, kp, vp, strides, batch, kv_extent, hnd, pdl, grid, current_stream):
+    def launch_tables(args, kt, vt, kp, vp, strides, batch, kv_extent, hnd, pdl, grid, current_stream, pools):
         if cutlass.const_expr(PAGED_KV):
             # Keep the common unit page-column stride static in the device code.
             if strides[1] == cutlass.Int64(1):
                 layout = cute.make_layout((batch, kv_extent // cutlass.Int32(PAGE_SIZE)), stride=(strides[0], 1))
-                launch(args, cute.make_tensor(kp, layout), cute.make_tensor(vp, layout), hnd, pdl, grid, current_stream)
+                launch(args, cute.make_tensor(kp, layout), cute.make_tensor(vp, layout), hnd, pdl, grid, current_stream, pools)
             else:
-                launch(args, kt, vt, hnd, pdl, grid, current_stream)
+                launch(args, kt, vt, hnd, pdl, grid, current_stream, pools)
         else:
-            launch(args, kt, vt, hnd, pdl, grid, current_stream)
+            launch(args, kt, vt, hnd, pdl, grid, current_stream, pools)
 
     compact_inner = o_strides[2] == cutlass.Int64(d_v)
     if cutlass.const_expr(lse_ptr is not None):
@@ -1606,7 +1669,19 @@ def _host(
             stats = cute.make_tensor(lse_ptr, cute.make_layout((B * SPLIT_KV, QH, SQ), stride=(lse_strides[0], lse_strides[1], 1)))
         args = kernel_args[:3] + (output, stats) + kernel_args[5:]
         launch_tables(
-            args, block_table_tensor, block_table_v_tensor, block_table_ptr, block_table_v_ptr, table_strides, B, SKV, paged_hnd, use_pdl, grid_shape, stream
+            args,
+            block_table_tensor,
+            block_table_v_tensor,
+            block_table_ptr,
+            block_table_v_ptr,
+            table_strides,
+            B,
+            SKV,
+            paged_hnd,
+            use_pdl,
+            grid_shape,
+            stream,
+            pools,
         )
     else:
         launch_tables(
@@ -1622,6 +1697,7 @@ def _host(
             use_pdl,
             grid_shape,
             stream,
+            pools,
         )
 
 

@@ -54,8 +54,8 @@ def _fixture(arch="sm100", dtype="bfloat16", features=True, wide=0, workspace_by
         assert names[:4] == ["t_q", "t_kv", "max_sq", "max_skv"]
         names = names[4:]
     if arch in _D128_THD_ARCHES:
-        assert names[:7] == ["t_q", "t_kv", "t_q_phys", "t_kv_phys", "max_sq", "max_skv", "stats_head_stride"]
-        names = names[7:]
+        assert names[:8] == ["t_q", "t_kv", "t_q_phys", "t_kv_phys", "max_sq", "max_skv", "stats_head_stride", "batch"]
+        names = names[8:]
     aliases = {"lse": "stats", "q_lens": "seq_q", "kv_lens": "seq_kv"}
     if arch in _D128_THD_ARCHES:
         aliases.update({"ro_" + port: "ragged_" + port for port in ("q", "k", "v", "o", "do", "dq", "dk", "dv", "stats")})

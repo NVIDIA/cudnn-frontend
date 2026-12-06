@@ -257,6 +257,13 @@ def test_origins_rebind_and_replay(monkeypatch, dt, token_major, surface):
     check_origins_rebind_and_replay(monkeypatch, dt, token_major, surface)
 
 
+def _workspace_16b(nbytes):
+    """A valid caller workspace that is 16-B aligned but not 64-B aligned; a plan rounds its own carve base."""
+    raw = torch.empty(nbytes + 512, dtype=torch.uint8, device="cuda")
+    start = 256 + (16 - raw.data_ptr()) % 256
+    return raw[start : start + nbytes]
+
+
 def check_origins_rebind_and_replay(
     monkeypatch,
     dt,
@@ -288,7 +295,7 @@ def check_origins_rebind_and_replay(
     else:
         plan, execute = make_graph(p, token_major, cudnn_handle, deterministic=deterministic, engine=engine)
         ws_bytes = plan.get_workspace_size()
-    p["ws"] = torch.empty(ws_bytes, dtype=torch.uint8, device="cuda")
+    p["ws"] = _workspace_16b(ws_bytes)
     poison(p)
     p["snapshots"] = snapshots(p)
     execute(p)
@@ -304,7 +311,7 @@ def check_origins_rebind_and_replay(
     try:
         for binding in range(2):
             p = payload(dt, token_major, (257, 93, 128), (383, 129, 267), binding, surface == "standalone" and bool(binding))
-            p["ws"] = torch.empty(ws_bytes, dtype=torch.uint8, device="cuda")
+            p["ws"] = _workspace_16b(ws_bytes)
             poison(p)
             p["snapshots"] = snapshots(p)
             stream.wait_stream(torch.cuda.current_stream())

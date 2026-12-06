@@ -64,7 +64,7 @@ from cudnn.sdpa.bwd.kernels.bprop_chain_common import (
     fold_quant_pair_host,
 )
 from cudnn.sdpa.bwd.kernels.bprop_thd_reduce import dkv_reduce_thd_origins_host
-from cudnn.sdpa.bwd.kernels.sm120.prepared_host import _scratch, _view
+from cudnn.sdpa.bwd.kernels.sm120.prepared_host import _scratch_aligned as _scratch, _view
 from cudnn.sdpa.bwd.kernels import thd_helpers as _thd_helpers
 from cudnn.sdpa.bwd.kernels.thd_helpers import thd_bwd_setup_host
 

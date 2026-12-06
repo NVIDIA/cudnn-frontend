@@ -289,6 +289,7 @@ from cudnn.sdpa.bwd.config_sm100 import (
     MatmulTemplateParams,
     vec_bytes_epi_for,
 )
+from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
 from cudnn.sdpa.fwd.api_dsl import ws_align
 
 _SM107_D = 256
@@ -1071,8 +1072,9 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
 
     def scratch_workspace_bytes(self) -> int:
         """A pure function of the compile geometry (delta -- unless ``external_delta`` -- + one dS chunk +
-        padded staging + GQA partials): the artifact carves all of it from the caller's buffer."""
-        return sum(ws_align(numel * dtype.itemsize) for _name, numel, dtype in self._scratch_plan())
+        padded staging + GQA partials): the artifact carves all of it from the caller's buffer, after rounding its base up to
+        ``WORKSPACE_ALIGNMENT`` (the slack is included)."""
+        return sum(ws_align(numel * dtype.itemsize) for _name, numel, dtype in self._scratch_plan()) + WORKSPACE_SLACK
 
     @property
     def external_delta_shape(self) -> tuple:

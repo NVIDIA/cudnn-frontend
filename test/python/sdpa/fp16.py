@@ -1441,12 +1441,6 @@ KNOWN_ISSUES = [
     ),
     # A declared capacity above the bound buffers fails at execute instead of serving or declining.
     KnownIssue(
-        "#3088",
-        r"^sdpa_bwd_sm100_d512_",
-        r"backing storage is too small",
-        lambda cfg, cc: cc in _SM10X and _capacity_above_buffers(cfg) and cfg.d_qk == 512 and cfg.te_layout == "thd",
-    ),
-    KnownIssue(
         "#3171",
         r"^sdpa_bwd_sm(80|89)(_|$)",
         r"backing storage is too small",
