@@ -14,7 +14,6 @@ Directory-specific guides: [include/cudnn_frontend/AGENTS.md](include/cudnn_fron
 | `samples/` | C++ samples (Catch2 binaries `samples`, `legacy_samples`) and Python notebooks |
 | `test/` | `test/cpp` (Catch2 binary `tests`) and `test/python` (pytest) |
 | `benchmark/` | Standalone perf harnesses (SDPA training, norms, DSA, CuTeDSL fusions); each has a README |
-| `tools/cudnn_repro/` | Standalone CLI that parses cuDNN logs into repro commands (own pyproject) |
 | `docs/` | Markdown docs: `operations/` (graph and OSS API reference), how-to guides |
 | `cmake/cuDNN.cmake` | Locates the cuDNN backend library (or reuses existing `CUDNN::` targets) |
 | `skills/` | Agent skills (see [Agent skills](#agent-skills)) |
