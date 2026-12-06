@@ -332,6 +332,23 @@ elif operation == "dglu_signal":
 
     p = bs.make_problem("dglu_bf16", [700, 0, 256, 1])
     bs.Gemm("dglu_bf16", 4, **bs.variant_options("dglu_bf16", p, "signal"))(p)
+elif operation.startswith("wgrad_sm90"):
+    # Compiled for sm_90a (CUTE_DSL_ARCH) on this host: the device reads as SM90 with an H100's resident clusters, and
+    # nothing is launched.
+    import cutlass
+    from cudnn.gemm.cutedsl.grouped.unfused import moe_grouped_gemm_sm90
+    from cudnn.gemm.cutedsl.grouped.wgrad import _bf16_api
+    from cudnn.gemm.cutedsl.grouped.wgrad.api import _GroupedGemmWgradSm90
+
+    _bf16_api.get_compute_capability = lambda *args, **kwargs: (9, 0)
+    cutlass.utils.HardwareInfo.get_max_active_clusters = lambda self, cluster_size: 132 // cluster_size
+    moe_grouped_gemm_sm90._SCHEDULE_OVERRIDE = operation.removeprefix("wgrad_sm90_")
+    p = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 0, 512), m=256, n=384, a_major="m", b_major="n")
+    op = _GroupedGemmWgradSm90(
+        sample_a=p["a"], sample_b=p["b"], sample_sfa=None, sample_sfb=None, sample_offsets=p["offsets"], sample_wgrad=p["output"]
+    )
+    assert op.check_support()
+    op.compile()
 elif operation in ("wgrad_wide_counter", "wgrad_wide_counter_pdl", "wgrad_ready_signal"):
     p = make_grouped_gemm_wgrad_bf16_problem(m=256, n=512)
     if operation == "wgrad_ready_signal":
@@ -380,6 +397,11 @@ ROLE_BARRIERS = {
     "gemm_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     "glu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     "dglu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
+    # SM90 wgrad (sm_90a): the scheduler warp's barrier and the MMA warp groups' epilogue barrier; pingpong picks each
+    # group's epilogue (128 threads) and math / epilogue order barriers (both groups, 256 threads) by its warp group
+    # index, so their ids are runtime values.
+    "wgrad_sm90_cooperative": {3: 32, 2: 256},
+    "wgrad_sm90_pingpong": {3: 32, "runtime": (128, 256)},
     "wgrad_wide_counter": {1: 256, 2: 288},
     "wgrad_wide_counter_pdl": {1: 256, 2: 288},
     # The readiness wait adds no named barrier.
@@ -398,6 +420,8 @@ ROLE_BARRIERS = {
             "gemm_signal",
             "glu_signal",
             "dglu_signal",
+            "wgrad_sm90_cooperative",
+            "wgrad_sm90_pingpong",
             "wgrad_wide_counter",
             "wgrad_wide_counter_pdl",
             "wgrad_ready_signal",
@@ -408,7 +432,7 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path)
     """A named barrier reached from a warp-role branch is the unaligned ``barrier.sync``; the aligned ``bar.sync``
     appears only for the whole CTA.
 
-    Compiled in a fresh process, so no cache skips the compile."""
+    Compiled in a fresh process, so no cache skips the compile. The SM90 cases compile for sm_90a."""
     import json
     import os
     import subprocess
@@ -418,6 +442,7 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path)
         from gemm.cutedsl._streaming_signal_blockscaled import require_kind
 
         require_kind("dglu_bf16")
+    sm90 = {"CUTE_DSL_ARCH": "sm_90a"} if operation.startswith("wgrad_sm90") else {}
     env = dict(
         os.environ,
         CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
@@ -425,11 +450,19 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path)
         CUTE_DSL_KEEP_PTX="1",
         CUTE_DSL_DUMP_DIR=str(tmp_path),
         PYTHONPATH=os.pathsep.join(sys.path),
+        **sm90,
     )
     proc = subprocess.run([sys.executable, "-c", BARRIER_PROBE, operation, glu_layout], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr[-4000:]
     found = json.loads(proc.stdout.strip().splitlines()[-1])
     cta_threads = found["cta_threads"]
     assert all(operands.split(",")[1:] in ([], [str(cta_threads)]) for operands in found["aligned"]), found
-    unaligned = {int(barrier_id): int(threads) for barrier_id, threads in (operands.split(",") for operands in found["unaligned"])}
+    unaligned, runtime = {}, set()
+    for barrier_id, threads in (operands.split(",") for operands in found["unaligned"]):
+        if barrier_id.isdigit():
+            unaligned[int(barrier_id)] = int(threads)
+        else:
+            runtime.add(int(threads))
+    if runtime:
+        unaligned["runtime"] = tuple(sorted(runtime))
     assert unaligned == ROLE_BARRIERS[operation], found
