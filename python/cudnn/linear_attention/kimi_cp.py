@@ -43,9 +43,14 @@ def _select_strategy(bounds, size):
     return "doc_boundary"
 
 
+def _fragmented(bounds):
+    documents = len(bounds) - 1
+    return documents > 256 or (documents > 16 and 16 * documents >= bounds[-1] - bounds[0])
+
+
 def _local_batches(bounds):
     """Batch fragmented local documents, omitting periodic state for single-chunk documents."""
-    if len(bounds) - 1 <= max(16, (bounds[-1] - bounds[0]) // 16):
+    if not _fragmented(bounds):
         yield bounds, False
         return
     start = 0
@@ -105,6 +110,25 @@ def prepare_kda_cp(
     the actual input shapes determine the piece count. Inspect plan.strategy
     for the selected route. Close the plan after its last explicit backward.
     """
+    # Reuse the setup collective to agree on readiness before any rank can enter
+    # forward. A recoverable local allocation/build error propagates after the
+    # vote, preserving its original traceback on the failing rank.
+    ready = torch.zeros((), dtype=torch.int32, device="cuda")
+    try:
+        strategy = _prepare_strategy(engine, transport, pieces_per_rank, strategy, boundary_split, num_heads_out)
+        if global_cu_seqlens_cpu.device.type != "cpu" or global_cu_seqlens_cpu.ndim != 1 or global_cu_seqlens_cpu.dtype not in (torch.int32, torch.int64):
+            raise ValueError("expected 1D CPU integer document offsets")
+        plan = _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, boundary_split)
+        ready.fill_(1)
+    finally:
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=cp_group)
+        all_ready = ready.item()
+    if not all_ready:
+        raise RuntimeError("KDA CP preparation failed on another rank")
+    return plan
+
+
+def _prepare_strategy(engine="frost", transport=None, pieces_per_rank=None, strategy=None, boundary_split=None, num_heads_out=None):
     if engine != "frost":
         raise ValueError("KDA CP requires the frost engine")
     if num_heads_out is not None and (type(num_heads_out) is not int or num_heads_out < 1):
@@ -130,21 +154,7 @@ def prepare_kda_cp(
         raise ValueError("pieces requires at least two pieces per rank; use baseline for a single rank summary")
     if boundary_split is not None and (strategy != "doc_boundary" or type(boundary_split) is not float or not 0 < boundary_split < 1):
         raise ValueError("boundary_split requires doc_boundary and a float between 0 and 1")
-    if global_cu_seqlens_cpu.device.type != "cpu" or global_cu_seqlens_cpu.ndim != 1 or global_cu_seqlens_cpu.dtype not in (torch.int32, torch.int64):
-        raise ValueError("expected 1D CPU integer document offsets")
-    # Reuse the setup collective to agree on readiness before any rank can enter
-    # forward. A recoverable local allocation/build error propagates after the
-    # vote, preserving its original traceback on the failing rank.
-    ready = torch.zeros((), dtype=torch.int32, device="cuda")
-    try:
-        plan = _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, boundary_split)
-        ready.fill_(1)
-    finally:
-        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=cp_group)
-        all_ready = ready.item()
-    if not all_ready:
-        raise RuntimeError("KDA CP preparation failed on another rank")
-    return plan
+    return strategy
 
 
 def _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, boundary_split):
@@ -171,7 +181,7 @@ def _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, b
         from ._kimi_cp_pieces import PieceExchange
 
         plan.piece_exchange = PieceExchange(bounds, size, rank, pieces_per_rank or 2, cu.device)
-    if strategy == "baseline" and len(layout.offsets) - 1 > max(16, layout.offsets[-1] // 16):
+    if strategy == "baseline" and _fragmented(layout.offsets):
         from ._kimi_cp_pieces import RankSummaryBlocks
 
         plan.rank_blocks = RankSummaryBlocks(layout.offsets, cu.device)
@@ -274,6 +284,11 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     current.wait_event(plan.ready)
     for tensor in (*tensors, *plan.offset_tensors):
         tensor.record_stream(current)
+    # Normalize TMA operands before any receive is posted. Aligned THD views
+    # keep their storage; beta is loaded as scalars and only needs a packed TH view.
+    q, k, v, g = (_aligned_thd(x) for x in tensors[:4])
+    beta = beta.contiguous()
+    tensors = (q, k, v, g, beta)
     if plan.doc_boundary is not None:
         return plan.doc_boundary.forward(tensors, plan, scale, cadence)
     if plan.compact_pieces is not None:
@@ -290,13 +305,13 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     return out, Saved(tensors, plan, seed, ckpt, scale, cadence, torch.cuda.current_stream(plan.cu.device))
 
 
-def _aligned_upstream(dout):
+def _aligned_thd(tensor):
     # A contiguous view may still have a misaligned storage offset.
-    unit = 16 // dout.element_size()
-    strides = dout.stride()
-    if dout.data_ptr() % 16 or strides[-1] != 1 or 0 in strides or any(n > 1 and s % unit for n, s in zip(dout.shape[:-1], strides[:-1])):
-        return dout.clone(memory_format=torch.contiguous_format)
-    return dout
+    unit = 16 // tensor.element_size()
+    strides = tensor.stride()
+    if tensor.data_ptr() % 16 or strides[-1] != 1 or 0 in strides or any(n > 1 and s % unit for n, s in zip(tensor.shape[:-1], strides[:-1])):
+        return tensor.clone(memory_format=torch.contiguous_format)
+    return tensor
 
 
 @torch.no_grad()
@@ -324,7 +339,7 @@ def kda_cp_backward(dO, saved):
             for tensor in frame:
                 if tensor is not None:
                     tensor.record_stream(current)
-    dO = _aligned_upstream(dO)
+    dO = _aligned_thd(dO)
     if plan.compact_pieces is not None:
         return plan.compact_pieces.apply(saved.inputs, plan, saved.scale, saved.cadence, dO, saved)
     if plan.doc_boundary is not None:

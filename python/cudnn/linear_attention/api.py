@@ -18,8 +18,8 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     Each rank supplies local Q/K/V as [T, H, 128] in the same FP16 or BF16
     dtype. Hout is max(Hq, Hv), the smaller count must divide the larger and
     Hk must equal Hq or Hv. Log gates [T, Hout, 128] accept FP16, BF16 or FP32.
-    Activated beta [T, Hout] accepts the Q dtype or FP32. Inputs follow FROST's
-    unit inner stride and TMA alignment requirements. The newly allocated
+    Activated beta [T, Hout] accepts the Q dtype or FP32. Aligned THD input views are retained. Incompatible
+    views are materialized before communication. The newly allocated
     output has shape [T, Hout, 128] and the Q dtype. Scale defaults to 1/sqrt(128).
     Checkpoint intervals are multiples of 16 tokens, defaulting to 16. Zero
     disables periodic checkpoints. All ranks call on their current CUDA streams

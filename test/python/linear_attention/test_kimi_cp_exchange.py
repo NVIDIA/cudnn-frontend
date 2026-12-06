@@ -113,10 +113,10 @@ def test_auto_strategy(bounds, expected):
     ],
 )
 def test_invalid_prepare_options(options, error):
-    from cudnn.linear_attention.kimi_cp import prepare_kda_cp
+    from cudnn.linear_attention.kimi_cp import _prepare_strategy
 
     with pytest.raises(ValueError, match=error):
-        prepare_kda_cp(torch.tensor([0, 64]), None, **options)
+        _prepare_strategy(**options)
 
 
 @pytest.mark.L0
@@ -374,14 +374,14 @@ def test_short_slab_keeps_available_piece_cut():
 
 @pytest.mark.L0
 def test_kda_upstream_alignment():
-    from cudnn.linear_attention.kimi_cp import _aligned_upstream
+    from cudnn.linear_attention.kimi_cp import _aligned_thd
 
     dense = torch.arange(64 * 2 * 128, dtype=torch.float32).reshape(64, 2, 128).bfloat16()
     padded = torch.empty(64, 2, 136, dtype=dense.dtype)[..., :128]
-    assert _aligned_upstream(dense) is dense and _aligned_upstream(padded) is padded
+    assert _aligned_thd(dense) is dense and _aligned_thd(padded) is padded
     for x in (torch.empty(64, 2, 129, dtype=dense.dtype)[..., :128], torch.empty(dense.numel() + 1, dtype=dense.dtype)[1:].view_as(dense)):
         x.copy_(dense)
-        out = _aligned_upstream(x)
+        out = _aligned_thd(x)
         assert out.data_ptr() != x.data_ptr() and out.data_ptr() % 16 == 0 and out.is_contiguous()
         assert torch.equal(out, dense)
 
@@ -449,7 +449,10 @@ def test_cp_exact_impulse_golden(dtype):
                     upstream = dy.new_empty((n, 2, 129))[..., :128].copy_(dy)
                 alternate = (device.index + 1) % torch.cuda.device_count()
                 with torch.cuda.device(alternate) if rank == 0 else nullcontext():
-                    out, saved = kda_cp_forward(q, k, v, g, beta, plan=plan, scale=1.0)
+                    q_view = q
+                    if repeat:
+                        q_view = q.new_empty(q.numel() + 1)[1:].view_as(q).copy_(q)
+                    out, saved = kda_cp_forward(q_view, k, v, g, beta, plan=plan, scale=1.0)
                     values = (out, *kda_cp_backward(upstream, saved))
                     if bounds is fragmented:
                         if plan.doc_boundary is not None:
@@ -507,6 +510,11 @@ def test_collective_prepare_failure():
         dist.init_process_group("nccl", store=dist.PrefixStore("test_collective_prepare_failure", store), rank=rank, world_size=size, device_id=device)
     try:
         failing = dist.get_rank() == 1
+        bounds = torch.tensor([0, 64 * size])
+        with pytest.raises(ValueError if failing else RuntimeError, match="CPU integer" if failing else "another rank"):
+            prepare_kda_cp(bounds.to(device) if failing else bounds, dist.group.WORLD)
+        with pytest.raises(ValueError if failing else RuntimeError, match="frost engine" if failing else "another rank"):
+            prepare_kda_cp(bounds, dist.group.WORLD, engine="unknown" if failing else "frost")
         for target in ("kimi_cp.Layout.from_bounds", "_kimi_cp_boundary.BoundaryExchange"):
             inject = patch("cudnn.linear_attention." + target, side_effect=torch.OutOfMemoryError("injected setup failure"))
             with inject if failing else nullcontext():
@@ -529,3 +537,12 @@ def test_fragmented_checkpoint_batches():
     assert all(short == (max(b - a for a, b in zip(local, local[1:])) <= 16) for local, short in batches)
     checkpoint_rows = sum((local[-1] - local[0]) // 16 + len(local) - 1 for local, short in batches if not short)
     assert checkpoint_rows == 513
+
+
+@pytest.mark.L0
+def test_exact_chunk_checkpoint_batches():
+    from cudnn.linear_attention.kimi_cp import _local_batches
+
+    batches = list(_local_batches(range(0, 262145, 16)))
+    assert len(batches) == 64
+    assert all(short and len(batch) == 257 for batch, short in batches)
