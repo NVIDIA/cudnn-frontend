@@ -155,7 +155,7 @@ class GroupedGemmBf16API(APIBase):
         self.b_shape = tuple(b_shape) if b_shape is not None else None
         self.b_dtype = _convert_to_cutlass_data_type(b_dtype) if b_dtype is not None else self.b_desc.dtype
         self.acc_dtype = _convert_to_cutlass_data_type(acc_dtype)
-        # arch="sm90" (GroupedGemmSm90) runs the Hopper kernel: tile M <= 128, a (2, 1) cluster by default and the dynamic
+        # arch="sm90" (_GroupedGemmSm90) runs the Hopper kernel: tile M <= 128, a (2, 1) cluster by default and the dynamic
         # scheduler always.
         self._is_sm90 = arch == "sm90"
         # The SM90 schedule comes from the GEMM's (N, K) and the tile; B is (N, K, experts) here.
@@ -348,7 +348,7 @@ class GroupedGemmBf16API(APIBase):
         compute_capability = major * 10 + minor
         if self._is_sm90:
             if not has_wgmma(major):
-                raise RuntimeError(f"GroupedGemmSm90 requires SM90 (WGMMA), found SM{compute_capability}")
+                raise RuntimeError(f"The SM90 grouped GEMM requires SM90 (WGMMA), found SM{compute_capability}")
         elif not has_tcgen05(major):
             raise RuntimeError(f"GroupedGemmSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{compute_capability}")
 
