@@ -2934,8 +2934,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     if facts.kv_block_descale_k_t is not None and (facts.d_qk, facts.d_v) not in capabilities.nvfp4_kv_d_shapes:
         return "FP4_E2M1 K / V (block_descale_k / block_descale_v) are not served by this row at the graph's head dims"
     if facts.kv_block_descale_k_t is not None:
-        if facts.thd or facts.mixed_qkv_ragged or facts.seq_q_trim:
-            return "FP4_E2M1 K / V serve dense or paged BSHD K / V with dense Q rows only"
+        if (facts.thd and not facts.has_paged_kv) or facts.mixed_qkv_ragged or facts.seq_q_trim:
+            return "FP4_E2M1 K / V serve dense BSHD K / V with dense Q rows, or paged K / V"
         if facts.shape_overrides:
             return "FP4_E2M1 K / V bind their block scales at the graph's declared geometry (no shape / stride overrides)"
         if facts.kv_block_descale_v_swizzled and not facts.has_paged_kv:
@@ -2950,8 +2950,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if facts.has_epilogue_gate:
             return "descale_k / descale_v cannot be combined with the fused epilogue gate"
         if facts.kv_descale_token_head:
-            if facts.thd or facts.mixed_qkv_ragged or facts.seq_q_trim:
-                return "per-(token, KV head) descale_k / descale_v serve dense or paged BSHD K / V with dense Q rows only"
+            if (facts.thd and not facts.has_paged_kv) or facts.mixed_qkv_ragged or facts.seq_q_trim:
+                return "per-(token, KV head) descale_k / descale_v serve dense BSHD K / V with dense Q rows, or paged K / V"
             if facts.shape_overrides:
                 return "per-(token, KV head) descale_k / descale_v bind at the graph's declared geometry (no shape / stride overrides)"
             if facts.device_cc not in ((10, 0), (10, 3)):
@@ -6261,6 +6261,11 @@ def lower_dsl_prefill(
             spec_any = getattr(api, "_thd_spec", None) if facts.thd else getattr(api, "_dense_spec", None)
             kv_descale = KvDescale(binding, spec_any.template[spec_any.index["scale_softmax_log2"]]) if spec_any is not None else None
 
+        kv_block_scales = (
+            KvBlockScales(facts.kv_block_descale_k_t, facts.kv_block_descale_v_t)
+            if facts.kv_block_descale_k_t is not None
+            else KvBlockScales(facts.kv_descale_k_t, facts.kv_descale_v_t, per_key=True) if facts.kv_descale_token_head else None
+        )
         if facts.thd and getattr(api, "_thd_spec", None) is not None:
             # The selected adapter has built a THD launch. Its concrete LSE
             # layout and quantization determine whether the binder can rebind.
@@ -6270,6 +6275,7 @@ def lower_dsl_prefill(
                 stats_stride_override=spec.packed_hn_stats_override and facts.shape_overrides,
                 runtime_scale=runtime_scale,
                 kv_descale=kv_descale,
+                kv_block_scales=kv_block_scales,
             )
         elif getattr(api, "_dense_spec", None) is not None:
             # Dense plans, and the decode tile's ragged-Q leg (a dense split
@@ -6282,11 +6288,7 @@ def lower_dsl_prefill(
                 gate_src=gate_src,
                 runtime_scale=runtime_scale,
                 kv_descale=kv_descale,
-                kv_block_scales=(
-                    KvBlockScales(facts.kv_block_descale_k_t, facts.kv_block_descale_v_t)
-                    if facts.kv_block_descale_k_t is not None
-                    else KvBlockScales(facts.kv_descale_k_t, facts.kv_descale_v_t, per_key=True) if facts.kv_descale_token_head else None
-                ),
+                kv_block_scales=kv_block_scales,
             )
         if _execute.prepared is not None:
             _execute.default_stream = lambda: api._get_default_stream(None)

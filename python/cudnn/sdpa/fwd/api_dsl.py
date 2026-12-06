@@ -2905,8 +2905,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 "per-key K / V scales require the matching native cuDNN Frontend extension",
             )
             self._not_implemented_error_if(
-                major != 10 or self._device_cc == (10, 7) or self.thd or self.cu_seq_kv_lens,
-                "per-key K / V scales serve SM100/SM103 dense or paged K/V with dense Q (no ragged addressing yet)",
+                major != 10 or self._device_cc == (10, 7) or ((self.thd or self.cu_seq_kv_lens) and not self.paged),
+                "per-key K / V scales serve SM100/SM103 dense K/V with dense Q, or paged K/V (no ragged K/V addressing)",
             )
         if self._nvfp4_kv:
             from cudnn import _pybind_module
@@ -2921,8 +2921,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 "half-Q/NVFP4-KV requires SM100/SM103 D128 (D64 too in the batch-invariant class)",
             )
             self._not_implemented_error_if(
-                self.thd or self.cu_seq_kv_lens,
-                "half-Q/NVFP4-KV serves dense or paged K/V with dense Q (no ragged addressing for the block scales yet)",
+                (self.thd or self.cu_seq_kv_lens) and not self.paged,
+                "half-Q/NVFP4-KV serves dense K/V with dense Q, or paged K/V (no ragged K/V addressing for the block scales)",
             )
             self._not_implemented_error_if(
                 self.paged and self.nvfp4_v_sf_swizzled and self.paged_page_size % 4 != 0,
