@@ -344,7 +344,11 @@ def cutemok_backward(
         main_grad_storage_tables: with CuteMoKSplitWeight routed weights (which accumulate into ``main_grads``),
                               the routed gate / up / down main_grads' per-expert base addresses: three int64
                               [E_local] CUDA tensors, in expert order (a combined FC1 passes one table as both
-                              gate and up); ``main_grads`` holds the first expert's buffers
+                              gate and up); ``main_grads`` holds the first expert's buffers. Because these are
+                              opaque device address tables (not read back to the host to keep backward zero-sync
+                              and CUDA Graph safe), callers passing ``x_shared_quantized`` or
+                              ``d_y_shared_quantized`` must ensure they do not overlap any per-expert buffer
+                              referenced by ``main_grad_storage_tables``.
         swiglu_limit, routed_grad_output, routed_input, zero_unrouted_router_grads:
                               the options of ``cudnn.moe_ep._cutemok.functional.backward_execute``
         shared_output_gate_weight: the forward's, unchanged (a gated forward context requires it)
@@ -376,6 +380,31 @@ def cutemok_backward(
         raise ValueError("the plan was prepared without the backward (cutemok_prepare(backward=False))")
     if not isinstance(forward_context, CuteMoKForwardContext) or forward_context.x_routed is None:
         raise NotImplementedError("cutemok_backward takes the forward context cutemok_forward returned, with its routed activations")
+    eff_x_sh = x_shared_quantized if x_shared_quantized is not None else getattr(forward_context, "x_shared_mxfp8", None)
+    if eff_x_sh is not None or d_y_shared_quantized is not None:
+        from cudnn.moe_ep._cutemok.functional import _check_no_byte_overlap
+
+        full_ws = plan.workspace
+        bwd_srcs = []
+        if isinstance(eff_x_sh, tuple):
+            lbl = "x_shared_quantized" if x_shared_quantized is not None else "forward_context.x_shared_mxfp8"
+            bwd_srcs.extend((f"{lbl}[{idx}]", item) for idx, item in enumerate(eff_x_sh))
+        if isinstance(d_y_shared_quantized, tuple):
+            bwd_srcs.extend((f"d_y_shared_quantized[{idx}]", item) for idx, item in enumerate(d_y_shared_quantized))
+        if bwd_srcs:
+            _check_no_byte_overlap(
+                bwd_srcs,
+                [
+                    ("plan.workspace.all_gather_top_experts_buffer", full_ws.all_gather_top_experts_buffer),
+                    ("plan.workspace.x_buffer", full_ws.x_buffer),
+                    ("plan.workspace.router_weight_buffer", full_ws.router_weight_buffer),
+                    ("plan.workspace.combine_buffer", full_ws.combine_buffer),
+                    ("plan.workspace.d_y_buffer", full_ws.d_y_buffer),
+                    ("plan.workspace.d_x_routed_buffer", full_ws.d_x_routed_buffer),
+                    ("plan.workspace.d_router_weight_buffer", full_ws.d_router_weight_buffer),
+                ],
+                what="cutemok_backward",
+            )
     from cudnn.moe_ep._cutemok.cutedsl._host_common import compiled_only
 
     with compiled_only():

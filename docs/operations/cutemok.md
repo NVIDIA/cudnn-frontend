@@ -144,7 +144,12 @@ Routed experts held in separate allocations are passed as
 `main_grads` (FP32 or BF16 buffers it accumulates into, instead of returning
 new weight gradients) and `main_grad_storage_tables`, the per-expert main-grad
 addresses as int64 CUDA tensors. Build the weights and tables once; again only
-when an allocation moves. A backward from a forward context without its routed
+when an allocation moves. When passing prequantized shared buffers
+(`x_shared_quantized` or `d_y_shared_quantized`), keep them disjoint from the
+workspace buffers, `main_grads`, `shared_output_gate_main_grad`, and every
+per-expert buffer referenced by `main_grad_storage_tables` (opaque device
+pointer tables are not read back to the host so backward remains zero-sync and
+CUDA Graph capture safe). A backward from a forward context without its routed
 activations is not part of this API.
 
 The public module is `python/cudnn/moe_ep/cutemok.py`; the implementation is the
