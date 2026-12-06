@@ -22,8 +22,8 @@ copied into ``stages`` shared-memory buffers with ``cp.async``, and the next
 ``stages - 1`` row groups stream in while the current one is reduced and stored
 (one stage copies only the current row group); such a placement may keep the
 widened row in registers between its two passes (``x_regs``) or read it back
-from shared memory. A class with a residual add stages both addends and sums
-them again when it reads them back. A ``persistent`` placement launches the CTAs the device holds
+from shared memory. A class with a residual add stages both addends and, when
+it reads the row back, reads the sum written over the staged X. A ``persistent`` placement launches the CTAs the device holds
 at once and walks the row groups; otherwise each CTA takes one row group and the
 hardware scheduler fills the SMs. The compiled kernel is the same either way.
 

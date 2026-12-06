@@ -19,7 +19,7 @@ the fewer they are, so that a short launch reads each row from several SMs; with
 many row groups per SM, each CTA of a cluster takes a fixed slice of the row.
 
 A class with a residual add reads two rows per normalized row, so staging costs
-it twice the shared memory and reading the row back sums the addends again. A
+it twice the shared memory, and reading the row back costs a shared-memory store. A
 short launch keeps the summed row in registers between the two passes when each
 thread holds few elements; a launch of about one wave stages its rows even when
 it is wide; a persistent prefetch takes one row group fewer below ``DEEP_WAVES``;

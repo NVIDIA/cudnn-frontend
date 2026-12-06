@@ -26,11 +26,15 @@ itself, so the copies need no barrier.
 With a residual add the row is the sum of two input rows: each granule of both
 is loaded (or staged, into twin buffers), summed and rounded to the input dtype
 as the class defines, and written out as the sum while the reduction folds it,
-so that the store of the sum overlaps the reduction; the store pass writes Y.
-Every thread reads a granule of an input row before it writes the same granule
-of an output row, a store pass that reads the row back reads the staged copy,
-and only the thread that owns a granule touches it, so an output may overwrite
-an input of the same layout in place. A row past the end reads the last row,
+so that the store of the sum overlaps the reduction; the store pass writes Y. A
+staged row the store pass reads back gets the sum written over its staged X
+granule, so the store pass reads one buffer and does not add again; a row read
+straight from global memory is loaded whole before the first granule of the
+sum is stored, since a load after a store that may alias it waits for it. Every
+thread reads a granule of an input row before it writes the same granule of an
+output row, a store pass that reads the row back reads the staged copy, and
+only the thread that owns a granule touches it, so an output may overwrite an
+input of the same layout in place. A row past the end reads the last row,
 whose values it discards; in place, that row may be rewritten meanwhile.
 
 Every row of X, the residual, the sum and Y starts on a granule boundary, and
@@ -260,11 +264,17 @@ def _load_granule(cfg: cutlass.Constexpr, x_src, x_base, r_src, r_base, g, xs, s
     if cutlass.const_expr(cfg.residual):
         rs = cute.make_rmem_tensor((V,), Float32)
         _load_floats(r_src, r_base + g * V, V, cfg.in_dtype, rs, 0)
-        for e in cutlass.range_constexpr(V):
-            total = cute.math.add(xs[slot + e], rs[e], rounding=RN)
-            if cutlass.const_expr(cfg.in_dtype != "fp32"):
-                total = total.to(_ELEMENT[cfg.in_dtype]).to(Float32)
-            xs[slot + e] = total
+        _add_granule(cfg, xs, slot, rs, 0)
+
+
+@cute.jit
+def _add_granule(cfg: cutlass.Constexpr, xs, slot: cutlass.Constexpr, rs, rslot: cutlass.Constexpr):
+    """Replace ``xs[slot:]`` by its sum with ``rs[rslot:]``, rounded to the input dtype."""
+    for e in cutlass.range_constexpr(cfg.vector):
+        total = cute.math.add(xs[slot + e], rs[rslot + e], rounding=RN)
+        if cutlass.const_expr(cfg.in_dtype != "fp32"):
+            total = total.to(_ELEMENT[cfg.in_dtype]).to(Float32)
+        xs[slot + e] = total
 
 
 @cute.jit
@@ -284,14 +294,23 @@ def _store_granule(cfg: cutlass.Constexpr, xs, slot: cutlass.Constexpr, ptr, bas
 
 
 @cute.jit
-def _fold_granule(cfg: cutlass.Constexpr, x_src, x_base, r_src, r_base, gx, xs, slot: cutlass.Constexpr, acc, i: cutlass.Constexpr, h_out, h_base, g, store):
+def _fold_granule(
+    cfg: cutlass.Constexpr, x_src, x_base, r_src, r_base, gx, xs, slot: cutlass.Constexpr, acc, i: cutlass.Constexpr, h_out, h_base, g, store, rs
+):
     """Load granule ``gx`` into ``xs[slot:]`` (see :func:`_load_granule`) and fold the squares of its elements into
     ``acc[i]``. With a residual add and ``store``, the sum is also written as granule ``g`` of the row at
-    ``h_out[0] + h_base``, so that the store overlaps the reduction."""
-    _load_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot)
+    ``h_out[0] + h_base``, so that the store overlaps the reduction. With ``rs`` both granules are already in
+    ``xs[slot:]`` and ``rs[slot:]`` (see :func:`_load_rows`)."""
+    if cutlass.const_expr(rs is None):
+        _load_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot)
+    else:
+        _add_granule(cfg, xs, slot, rs, slot)
     if cutlass.const_expr(cfg.residual):
         if store:
             _store_granule(cfg, xs, slot, h_out[0], h_base, g)
+        if cutlass.const_expr(not cfg.x_regs):
+            # The store pass reads the sum back from X's staged granule, which only this thread reads and refills.
+            _store_granule(cfg, xs, slot, x_src, x_base, gx)
     for e in cutlass.range_constexpr(cfg.vector):
         acc[i] = cute.math.fma(xs[slot + e], xs[slot + e], acc[i], rounding=RN)
 
@@ -331,6 +350,33 @@ def _wait_cluster(mbar, phase):
     while not nvvm.mbarrier_try_wait_parity(mbar, phase, scope=nvvm.MBarrierScope.CLUSTER, order=nvvm.MemOrder.RELAXED):
         pass
     nvvm.fence_sync_restrict(nvvm.MemOrder.ACQUIRE)
+
+
+@cute.jit
+def _load_rows(cfg: cutlass.Constexpr, x_src, x_base, r_src, r_base, xs, t, lo):
+    """Load every granule this thread owns of the row at ``x_src + x_base`` into ``xs`` and of the residual row at
+    ``r_src + r_base`` into the returned registers, at the slots the fold reads them from.
+
+    A placement that loads rows straight from global memory loads both rows before it stores the first granule of the
+    sum: the sum may alias either row, so a load after a store would wait for it."""
+    T: cutlass.Constexpr = cfg.threads_per_row
+    J: cutlass.Constexpr = cfg.granules_per_lane
+    V: cutlass.Constexpr = cfg.vector
+    rs = cute.make_rmem_tensor((cfg.lanes_per_thread * J * V,), Float32)
+    for i in cutlass.range_constexpr(cfg.lanes_per_thread):
+        for j in cutlass.range_constexpr(J):
+            g = t + (i * T + j * cfg.lanes)
+            if cutlass.const_expr(cfg.cluster > 1):
+                g = lo + g
+            slot: cutlass.Constexpr = (i * J + j) * V
+            if cutlass.const_expr(cfg.ragged and j == J - 1):
+                if g < cfg.granules:
+                    _load_floats(x_src, x_base + g * V, V, cfg.in_dtype, xs, slot)
+                    _load_floats(r_src, r_base + g * V, V, cfg.in_dtype, rs, slot)
+            else:
+                _load_floats(x_src, x_base + g * V, V, cfg.in_dtype, xs, slot)
+                _load_floats(r_src, r_base + g * V, V, cfg.in_dtype, rs, slot)
+    return rs
 
 
 @cute.jit
@@ -376,6 +422,9 @@ def _row_group(
     h_base = Int64(0)
     if cutlass.const_expr(cfg.residual):
         h_base = _row_offset(cfg, cutlass.min(row, rows - 1), h_out[1], h_out[2])
+    rs = None
+    if cutlass.const_expr(cfg.residual and cfg.stages == 0):
+        rs = _load_rows(cfg, x_src, x_base, r_src, r_base, xs, t, lo)
     # Lane folds: granules in ascending order, elements in ascending order, fma.rn from +0. A staged row is read at the
     # CTA's local granule index, a row in global memory at the class granule index.
     for i in cutlass.range_constexpr(K):
@@ -389,9 +438,9 @@ def _row_group(
             slot: cutlass.Constexpr = (i * J + j) * V if XR else 0
             if cutlass.const_expr(cfg.ragged and j == J - 1):
                 if g < cfg.granules:
-                    _fold_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot, acc, i, h_out, h_base, g, row < rows)
+                    _fold_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot, acc, i, h_out, h_base, g, row < rows, rs)
             else:
-                _fold_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot, acc, i, h_out, h_base, g, row < rows)
+                _fold_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot, acc, i, h_out, h_base, g, row < rows, rs)
 
     # Butterfly inside each group, offsets ascending. Every lane ends with the group sum.
     for i in cutlass.range_constexpr(K):
@@ -454,19 +503,17 @@ def _row_group(
                 wslot: cutlass.Constexpr = (i * J + j) * WPG
                 if cutlass.const_expr(cfg.ragged and j == J - 1):
                     if g < cfg.granules:
-                        _store_granules(cfg, x_src, x_base, r_src, r_base, gx, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
+                        _store_granules(cfg, x_src, x_base, gx, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
                 else:
-                    _store_granules(cfg, x_src, x_base, r_src, r_base, gx, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
+                    _store_granules(cfg, x_src, x_base, gx, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
 
 
 @cute.jit
-def _store_granules(
-    cfg: cutlass.Constexpr, x_src, x_base, r_src, r_base, gx, xs, ww, slot: cutlass.Constexpr, wslot: cutlass.Constexpr, y_ptr, y_base, g, rstd
-):
-    """Store granule ``g`` of Y from ``xs[slot:]``, or from granule ``gx`` of the staged row when the row is not held in
-    registers."""
+def _store_granules(cfg: cutlass.Constexpr, x_src, x_base, gx, xs, ww, slot: cutlass.Constexpr, wslot: cutlass.Constexpr, y_ptr, y_base, g, rstd):
+    """Store granule ``g`` of Y from ``xs[slot:]``, or from granule ``gx`` of the staged row (with a residual add, the
+    sum the fold pass wrote over it) when the row is not held in registers."""
     if cutlass.const_expr(not cfg.x_regs):
-        _load_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, 0)
+        _load_floats(x_src, x_base + gx * cfg.vector, cfg.vector, cfg.in_dtype, xs, 0)
     _store_row_granule(cfg, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
 
 

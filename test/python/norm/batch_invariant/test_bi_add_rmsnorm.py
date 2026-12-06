@@ -158,7 +158,7 @@ def test_rejected_overlaps(bi_device, case):
     ],
 )
 def test_staging_placements_compute_the_class(bi_device, hidden, dtype):
-    """Direct and staged loads of both rows, rows held in registers or summed again from shared memory, and CTAs of
+    """Direct and staged loads of both rows, rows held in registers or read back from shared memory, and CTAs of
     several rows."""
     assert_placements(bi_device, ROWS, hidden, dtype, staging_placements, residual=True)
 

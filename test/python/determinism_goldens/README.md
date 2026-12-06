@@ -336,7 +336,14 @@ too. SM103 and SM107 were not run.
 With the sum written during the reduction and the residual placements of the heuristic (2026-12-04), the 227 L0 and 8
 L1 cases passed again on SM100 (B100, 148 SMs, driver 620.70) with the known-bytes goldens deselected, and the 8
 known-bytes cases passed with goldens compared strictly on the runtime that recorded them. Plain RMSNorm kernels
-compile to the same PTX and its placements are unchanged.
+compile to the same instructions apart from six unused kernel parameters, and their placements are unchanged.
+
+With the operand checks prepared when the plan is built, the sum written over the staged X that the store pass reads
+back, and direct loads issued before the first store of the sum (2026-12-06, rebased on `433a7b6`), the 231 L0 and 8
+L1 cases passed on SM100 (148 SMs, driver 590.47) with goldens compared strictly, on cuDNN 9.28.1, CuTe DSL 4.8.1,
+PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3. None of the 104 kernels the run compiled holds `.ftz` or `.approx`,
+and a plain RMSNorm kernel (BF16, H=4096, two stages) compiles to the same PTX as before. SM103 and SM107 were not
+run.
 
 Coverage:
 
