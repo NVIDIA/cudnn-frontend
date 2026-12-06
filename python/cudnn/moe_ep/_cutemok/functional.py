@@ -1306,6 +1306,7 @@ def _forward(
         _check_no_byte_overlap(
             [(f"x_shared_quantized[{idx}]", item) for idx, item in enumerate(x_shared_quantized)],
             [
+                ("workspace.all_gather_top_experts_buffer", workspace.all_gather_top_experts_buffer),
                 ("workspace.x_buffer", workspace.x_buffer),
                 ("workspace.router_weight_buffer", workspace.router_weight_buffer),
                 ("workspace.combine_buffer", workspace.combine_buffer),
@@ -2074,18 +2075,25 @@ def _backward(
         shared_tuples = tuple(isinstance(w, tuple) for w in (shared_gate_weights, shared_up_weights, shared_down_weights))
         if any(shared_tuples) and not all(shared_tuples):
             raise TypeError("shared weights must all be BF16 tensors or all be MXFP8 tuples")
-    if x_shared_quantized is not None or d_y_shared_quantized is not None:
+    if x_shared_quantized is not None and not isinstance(x_shared_quantized, tuple):
+        raise TypeError("x_shared_quantized must be a 4-tuple (x_fp8, x_sc, x_fp8_t, x_sc_t)")
+    if d_y_shared_quantized is not None and not isinstance(d_y_shared_quantized, tuple):
+        raise TypeError("d_y_shared_quantized must be a 4-tuple (d_y_fp8, d_y_sc, d_y_fp8_t, d_y_sc_t)")
+    eff_x_shared_quant = x_shared_quantized if x_shared_quantized is not None else getattr(forward_context, "x_shared_mxfp8", None)
+    if eff_x_shared_quant is not None or d_y_shared_quantized is not None:
         bwd_dsts = [
             ("workspace.d_y_buffer", workspace.d_y_buffer),
             ("workspace.x_buffer", workspace.x_buffer),
             ("workspace.d_x_routed_buffer", workspace.d_x_routed_buffer),
             ("workspace.router_weight_buffer", workspace.router_weight_buffer),
+            ("workspace.d_router_weight_buffer", workspace.d_router_weight_buffer),
         ]
         if fused_main_grads is not None:
             bwd_dsts.extend((f"main_grads[{idx}]", g) for idx, g in enumerate(fused_main_grads))
         bwd_srcs = []
-        if isinstance(x_shared_quantized, tuple):
-            bwd_srcs.extend((f"x_shared_quantized[{idx}]", item) for idx, item in enumerate(x_shared_quantized))
+        if isinstance(eff_x_shared_quant, tuple):
+            src_label = "x_shared_quantized" if x_shared_quantized is not None else "forward_context.x_shared_mxfp8"
+            bwd_srcs.extend((f"{src_label}[{idx}]", item) for idx, item in enumerate(eff_x_shared_quant))
         if isinstance(d_y_shared_quantized, tuple):
             bwd_srcs.extend((f"d_y_shared_quantized[{idx}]", item) for idx, item in enumerate(d_y_shared_quantized))
         _check_no_byte_overlap(bwd_srcs, bwd_dsts, what="backward")
@@ -2165,7 +2173,8 @@ def _backward(
         # GEMM reads workspace.x_buffer (routed x came from forward_context.x_routed and shared x
         # from forward_context.x_shared_mxfp8), so skip the dead full-matrix HBM copy.
         skip_x_copy = (
-            isinstance(routed_gate_weights, tuple)
+            workspace.ep_size == 1
+            and isinstance(routed_gate_weights, tuple)
             and not recompute
             and workspace.schedule_capacity <= config.macrobatch_size
             and (

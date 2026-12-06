@@ -254,6 +254,21 @@ def cutemok_forward(
     from cudnn.moe_ep._cutemok.cutedsl._host_common import compiled_only
 
     workspace = _plan_workspace(plan, x, "x")
+    if x_shared_quantized is not None:
+        if not isinstance(x_shared_quantized, tuple) or len(x_shared_quantized) not in (2, 4):
+            raise TypeError("x_shared_quantized must be (x_fp8, x_sc) or (x_fp8, x_sc, x_fp8_t, x_sc_t)")
+        from cudnn.moe_ep._cutemok.functional import _check_no_byte_overlap
+
+        _check_no_byte_overlap(
+            [(f"x_shared_quantized[{idx}]", item) for idx, item in enumerate(x_shared_quantized)],
+            [
+                ("workspace.all_gather_top_experts_buffer", workspace.all_gather_top_experts_buffer),
+                ("workspace.x_buffer", workspace.x_buffer),
+                ("workspace.router_weight_buffer", workspace.router_weight_buffer),
+                ("workspace.combine_buffer", workspace.combine_buffer),
+            ],
+            what="cutemok_forward",
+        )
     with compiled_only():
         schedule = _build_schedule(workspace, config, top_experts, plan.num_local_experts)
         output, forward_context = _forward(

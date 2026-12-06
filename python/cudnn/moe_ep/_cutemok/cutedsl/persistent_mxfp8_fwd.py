@@ -965,6 +965,8 @@ def _caller_state(layout, device, has_shared: bool, gate_up_context: str, caller
             buffers.append(leading_view(supplied[name], shape, dtype, device, f"the forward scratch {name}"))
         else:
             _validate_tensor(f"outputs[{output_names.index(name)}] ({name})", supplied[name], shape=shape, dtype=dtype, device=device)
+            if name == "x_routed_t" and supplied[name].data_ptr() % 32:
+                raise ValueError("outputs (x_routed_t) must be 32-byte aligned")
             buffers.append(supplied[name])
     _, counters = packed_int32_views(counter_lengths, device, storage=counters)
     return state_class(*buffers, *counters)

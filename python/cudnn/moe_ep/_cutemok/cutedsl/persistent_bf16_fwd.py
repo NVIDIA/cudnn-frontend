@@ -285,6 +285,7 @@ def _persistent_executor_key(
 ) -> tuple[object, ...]:
     """Key only code/ABI structure; runtime values and addresses are excluded."""
 
+    valid_counts = schedule.tokens_per_expert if getattr(schedule, "valid_tokens_per_expert", None) is None else schedule.valid_tokens_per_expert
     named_tensors = (
         ("workspace.x_buffer", workspace.x_buffer),
         ("workspace.combine_buffer", workspace.combine_buffer),
@@ -292,7 +293,7 @@ def _persistent_executor_key(
         ("schedule.peer_token_idx", schedule.peer_token_idx),
         ("schedule.num_tokens", schedule.num_tokens),
         ("schedule.tokens_per_expert", schedule.tokens_per_expert),
-        ("schedule.valid_tokens_per_expert", schedule.valid_tokens_per_expert),
+        ("schedule.valid_tokens_per_expert", valid_counts),
         ("shared_gate_weights", weights[0]),
         ("routed_gate_weights", weights[1]),
         ("shared_up_weights", weights[2]),
@@ -925,6 +926,7 @@ def _mega_call_arguments(
         raise ValueError(
             f"num_comm_sms={plan.num_comm_sms} leaves no compute cluster: the device holds " f"{max_clusters} clusters of {CLUSTER_SIZE} CTAs at once"
         )
+    valid_counts = schedule.tokens_per_expert if getattr(schedule, "valid_tokens_per_expert", None) is None else schedule.valid_tokens_per_expert
     return (
         (
             workspace.x_buffer_ptrs,
@@ -933,7 +935,7 @@ def _mega_call_arguments(
             schedule.peer_token_idx,
             schedule.num_tokens,
             schedule.tokens_per_expert,
-            schedule.valid_tokens_per_expert,
+            valid_counts,
             workspace.x_buffer if x_shared is None else x_shared,
             *weights,
             state,

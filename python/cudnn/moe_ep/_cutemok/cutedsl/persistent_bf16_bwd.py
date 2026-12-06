@@ -716,9 +716,8 @@ def _executor_cache_key(
             "schedule_peer_token_idx",
             "num_tokens",
             "tokens_per_expert",
-            "valid_tokens_per_expert",
         )
-    )
+    ) + (inputs.tokens_per_expert if inputs.valid_tokens_per_expert is None else inputs.valid_tokens_per_expert,)
     abi = tuple((str(t.dtype), len(t.shape), "normalized-row-major-source") for t in tensors)
     return (
         _CODEGEN_EPOCH,

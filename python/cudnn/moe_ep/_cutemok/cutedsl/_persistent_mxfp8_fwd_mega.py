@@ -2295,7 +2295,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         # The routed group: fused FC1 (256 rows x 128 Hidden columns) and Down; no SwiGLU tasks.
         minibatch_tasks = (minibatch_size // 256) * (intermediate_size // FC1_TILE_COLUMNS) + (minibatch_size // 256) * ((routed_hidden_size + 255) // 256)
         comm_clusters = num_comm_sms // 2
-        capacity_clusters = comm_clusters + shared_tasks + ((schedule_capacity + minibatch_size - 1) // minibatch_size) * minibatch_tasks
+        capacity_clusters = comm_clusters + shared_tasks + _ceil_div_i32(schedule_capacity, minibatch_size) * minibatch_tasks
         if cutlass.const_expr(self.shared_fc1_only):
             # The task table ends after the shared SwiGLU tasks (as _task_counts counts it on the device) and the
             # grid is exactly those clusters: no communication cluster (the kernel's count is 0 too), no shared

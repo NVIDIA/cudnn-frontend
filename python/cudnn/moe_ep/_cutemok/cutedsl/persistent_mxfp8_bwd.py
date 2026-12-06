@@ -582,7 +582,19 @@ def prepare_persistent_mxfp8_bwd_state(
     def buffer(name, shape, kind):
         if caller_buffers is None:
             return torch.empty(shape, dtype=_dtype(kind), device=device)
-        align = 32 if name in ("d_gate_fp8_t_routed", "d_up_fp8_t_routed", "hidden_fp8_t_routed") else 16
+        align = (
+            32
+            if name
+            in (
+                "d_gate_fp8_routed",
+                "d_up_fp8_routed",
+                "d_gate_fp8_t_routed",
+                "d_up_fp8_t_routed",
+                "d_y_fp8_t_routed",
+                "hidden_fp8_t_routed",
+            )
+            else 16
+        )
         return leading_view(scratch.get(name), shape, _dtype(kind), device, f"the backward scratch {name}", align=align)
 
     buffers = {name: buffer(name, shape, kind) for name, shape, kind in specs if name not in supplied}
@@ -1209,9 +1221,10 @@ def backward_mxfp8(
     except (AttributeError, TypeError, ValueError):
         fast_sources = fast_extra = fast = None
     if fast is not None and layouts_match(fast_per_call, fast.layouts, 16):
-        hidden_t_rt = context.get("hidden_fp8_t_routed")
-        if hidden_t_rt is not None and hidden_t_rt.data_ptr() % 32:
-            raise ValueError("hidden_fp8_t_routed must be 32-byte aligned")
+        for ctx_name in ("hidden_fp8_t_routed", "x_fp8_t_routed"):
+            ctx_t = context.get(ctx_name)
+            if ctx_t is not None and ctx_t.data_ptr() % 32:
+                raise ValueError(f"{ctx_name} must be 32-byte aligned")
         state = prepare_persistent_mxfp8_bwd_state(
             num_local_tokens=workspace.num_local_tokens,
             hidden_size=workspace.hidden_size,
@@ -1341,10 +1354,11 @@ def backward_mxfp8(
     ):
         # Addresses are not part of the signature: the ownership and alignment checks stay per call.
         raise ValueError("the workspace pointer lists must own the local buffers and every input " "must be 16-byte aligned")
-    hidden_t = context.get("hidden_fp8_t_routed")
-    if hidden_t is not None and hidden_t.data_ptr() % 32:
-        # The BF16 context's SwiGLU backward stores w * Hidden there with 32-byte stores (st.global.v8).
-        raise ValueError("hidden_fp8_t_routed must be 32-byte aligned")
+    for ctx_name in ("hidden_fp8_t_routed", "x_fp8_t_routed"):
+        ctx_t = context.get(ctx_name)
+        if ctx_t is not None and ctx_t.data_ptr() % 32:
+            # Transposed FP8 context buffers are written with 32-byte stores (st.global.v8).
+            raise ValueError(f"{ctx_name} must be 32-byte aligned")
     device_index = workspace.device.index if workspace.device.index is not None else _current_device_index()
     if _current_device_index() != device_index:
         raise RuntimeError("the workspace CUDA device must be current")
@@ -1682,7 +1696,7 @@ def _backward_mxfp8_full(
             )
         x_fp8_t_sh, x_sc_t_sh = x_shared_quantized[2], x_shared_quantized[3]
         if x_fp8_t_sh is None or x_sc_t_sh is None:
-            raise ValueError("backward requires the transposed layout in x_shared_quantized (pass include_transposed=True)")
+            raise ValueError("backward requires the transposed layout in x_shared_quantized (pass return_transposed=True)")
         _validate_tensor("x_fp8_t_shared", x_fp8_t_sh, shape=(h, t), dtype=torch.float8_e4m3fn, device=device)
         _validate_tensor("x_sc_t_shared", x_sc_t_sh, shape=(h // 128, t // 128, 32, 16), dtype=torch.uint8, device=device)
     elif forward_context.get("x_shared_mxfp8") is not None:
@@ -1805,9 +1819,10 @@ def _backward_mxfp8_full(
         routed_storage_tables=routed_storage_tables,
         has_shared=False,
     )
-    hidden_t_rt = context.get("hidden_fp8_t_routed")
-    if hidden_t_rt is not None and hidden_t_rt.data_ptr() % 32:
-        raise ValueError("hidden_fp8_t_routed must be 32-byte aligned")
+    for ctx_name in ("hidden_fp8_t_routed", "x_fp8_t_routed"):
+        ctx_t = context.get(ctx_name)
+        if ctx_t is not None and ctx_t.data_ptr() % 32:
+            raise ValueError(f"{ctx_name} must be 32-byte aligned")
 
     main_grad_dtype = _main_grad_dtype(main_grads)
     if main_grad_storage_tables is not None and routed_storage_tables is None:
