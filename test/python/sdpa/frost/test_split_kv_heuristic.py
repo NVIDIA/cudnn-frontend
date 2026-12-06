@@ -319,7 +319,8 @@ def _bi_plans(**kw):
     offered = {name: family.engine_id + slot.slot for name, slot in family.slots.items()}
     names = {engine_id: name for name, engine_id in offered.items()}
     facts = dict(s_q=1, s_kv=9600, h_kv=4, dtype=data_type.BFLOAT16, causal=True, bottom_right=True, has_paged_kv=True, page_size=128)
-    facts.update(padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS, **kw)
+    facts.update(padded=True, wants_stats=True, batch_invariant=True, device_sm_count=B200_SMS)
+    facts.update(kw)
     return [(names[p.engine_id], p.knobs) for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)]
 
 
@@ -353,11 +354,27 @@ def test_bi_class_admits_the_same_graphs_on_every_blackwell_arch(device_cc):
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("group", [4, 6, 8])
 @pytest.mark.parametrize("batch", [1, 4, 16, 100])
-def test_bi_d256_decode_leads_with_the_swap_placement(device_cc, group, batch):
-    """A D256 decode step whose packed rows fit one swap-AB unit never leads with the lookahead pair, whose 128-row
-    tiles it would leave almost empty."""
-    plans = _bi_plans(b=batch, h_q=4 * group, d_qk=256, d_v=256, device_cc=device_cc)
+@pytest.mark.parametrize("d", [128, 256])
+def test_bi_d128_d256_decode_leads_with_the_swap_placement(device_cc, group, batch, d):
+    """A D128 or D256 decode step whose packed rows fit one swap-AB unit leads with the swap-AB placement, not with a
+    128-row tile it would leave almost empty."""
+    plans = _bi_plans(b=batch, h_q=4 * group, d_qk=d, d_v=d, device_cc=device_cc)
     assert plans and plans[0][0] == "sdpa_fwd_sm100_bi_swap", plans[:2]
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("s_kv", [2048, 32768])
+def test_bi_d128_unsplit_partial_wave_leads_by_cache_length(device_cc, s_kv):
+    """An unsplit D128 decode grid smaller than the SM count leads with the single-Q body over a long cache and with the
+    swap-AB placement over a short one; a full grid keeps the swap-AB lead."""
+    from cudnn.sdpa.fwd.heuristics import BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
+
+    partial = _bi_plans(b=32, h_q=16, s_kv=s_kv, d_qk=128, d_v=128, device_cc=device_cc)
+    assert not partial[0][1].kv_chunk_split, partial[:2]
+    long_cache = s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
+    assert (partial[0][0] == "sdpa_fwd_sm100_bi") == long_cache, partial[:2]
+    full = _bi_plans(b=64, h_q=16, s_kv=s_kv, d_qk=128, d_v=128, device_cc=device_cc)
+    assert full[0][0] == "sdpa_fwd_sm100_bi_swap", full[:2]
 
 
 @pytest.mark.parametrize("group", [4, 6, 8])
@@ -367,6 +384,36 @@ def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):
     fill at most half the SMs."""
     plans = [(name, k) for name, k in _bi_plans(b=batch, h_q=4 * group, d_qk=256, d_v=256, device_cc=(10, 0)) if name == "sdpa_fwd_sm100_bi_swap"]
     assert bool(plans[0][1].kv_chunk_split) == (2 * batch * 4 <= B200_SMS), plans[:2]
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize("s", [128, 512, 4096])
+@pytest.mark.parametrize("d", [64, 128])
+def test_bi_sm100_gqa_prefill_leads_packed(device_cc, paged, s, d):
+    """An SM100 GQA prefill leads with PackGQA."""
+    kw = dict(has_paged_kv=True, page_size=64) if paged else dict(has_paged_kv=False, page_size=None)
+    plans = _bi_plans(b=2, s_q=s, s_kv=s, h_q=32, d_qk=d, d_v=d, device_cc=device_cc, **kw)
+    assert plans and plans[0][1].pack_gqa, plans[:2]
+
+
+@pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3)])
+@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize("s_q, h_q, h_kv", [(129, 4, 4), (257, 4, 4), (129, 8, 1)])
+@pytest.mark.parametrize("d", [64, 128])
+def test_bi_prefill_split_leads_a_long_cache_on_a_small_grid(device_cc, paged, s_q, h_q, h_kv, d):
+    """A prefill grid far below one wave leads with the split placement over a long cache, and fused over a cache of a
+    few chunks or once the grid fills the SMs."""
+    if device_cc == (9, 0) and d == 128 and not paged:
+        pytest.skip("an SM90 dense D128 prefill leads with the D128 body placement")
+    kw = dict(has_paged_kv=True, page_size=64) if paged else dict(has_paged_kv=False, page_size=None, padded=False)
+    common = dict(s_q=s_q, h_q=h_q, h_kv=h_kv, d_qk=d, d_v=d, device_cc=device_cc, **kw)
+    plans = _bi_plans(b=1, s_kv=32768, **common)
+    assert plans and plans[0][1].kv_chunk_split, plans[:2]
+    plans = _bi_plans(b=1, s_kv=s_q, **common)
+    assert plans and not plans[0][1].kv_chunk_split, plans[:2]
+    plans = _bi_plans(b=64, s_kv=32768, **common)
+    assert plans and not plans[0][1].kv_chunk_split, plans[:2]
 
 
 @requires_dsl
