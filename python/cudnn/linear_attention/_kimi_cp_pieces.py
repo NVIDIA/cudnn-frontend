@@ -149,6 +149,59 @@ class PieceBlock:
     single_chunk: bool = False
 
 
+class RankSummaryBlocks:
+    """Apply one rank-level exchange to bounded local batches on a fragmented slab."""
+
+    def __init__(self, bounds, device):
+        self.blocks = []
+        for batch, short in _local_batches(bounds):
+            cu = torch.tensor([x - batch[0] for x in batch], dtype=torch.int32, device=device)
+            self.blocks.append(PieceBlock(slice(batch[0], batch[-1]), cu, None, short))
+
+    def apply(self, inputs, plan, scale, cadence, rows, transitions, dout=None, saved=None):
+        from .kimi_cp import Saved
+        from .ops.kda import _run_kda_bwd_into, run_kda_fwd
+
+        reverse = dout is not None
+        q, k, v, g, beta = inputs
+        outputs = tuple(x.new_empty(x.shape) for x in inputs) if reverse else (q.new_empty((len(q), g.shape[1], v.shape[2])),)
+        frames = {}
+        for i, block in enumerate(self.blocks):
+            local = tuple(x[block.tokens] for x in inputs)
+            interval = 0 if block.single_chunk else cadence
+            if reverse:
+                seed, checkpoints = saved.frames[i]
+                last = i == len(self.blocks) - 1
+                _run_kda_bwd_into(
+                    tuple(x[block.tokens] for x in outputs),
+                    dout[block.tokens],
+                    *local,
+                    block.cu,
+                    scale,
+                    composed_initial_state=seed,
+                    state_checkpoints=checkpoints,
+                    checkpoint_every_n_tokens=interval,
+                    following_state_grad=rows if last else None,
+                    following_transition=transitions if last else None,
+                    plan_name="kda_frost",
+                )
+            else:
+                out = run_kda_fwd(
+                    *local,
+                    block.cu,
+                    scale,
+                    preceding_state_update=rows if i == 0 else None,
+                    preceding_transition=transitions if i == 0 else None,
+                    checkpoint_every_n_tokens=interval,
+                    output_buffer=outputs[0][block.tokens],
+                    plan_name="kda_frost",
+                )
+                frames[i] = (out[3] if out[3].numel() else None, out[2] if interval else None)
+        if reverse:
+            return outputs
+        return outputs[0], Saved(inputs, plan, None, None, scale, cadence, torch.cuda.current_stream(plan.cu.device), frames=frames)
+
+
 class CompactPieces:
     """Exchange only pieces of crossing documents when padded state rows dominate the slab."""
 

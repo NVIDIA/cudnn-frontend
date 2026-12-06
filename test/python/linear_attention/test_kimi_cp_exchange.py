@@ -404,7 +404,7 @@ def test_cp_exact_impulse_golden(dtype):
     own_group = not dist.is_initialized()
     if own_group:
         store, rank, size = next(dist.rendezvous("env://"))
-        dist.init_process_group("nccl", store=dist.PrefixStore("test_cp_exact_impulse_golden", store), rank=rank, world_size=size, device_id=device)
+        dist.init_process_group("nccl", store=dist.PrefixStore(f"test_cp_exact_impulse_golden/{dtype}", store), rank=rank, world_size=size, device_id=device)
     try:
         n, rank = 64, dist.get_rank()
         full, pair = [0, n * size], [0, n - 16, n + 16, *range(2 * n, size * n + 1, n)]
@@ -416,6 +416,7 @@ def test_cp_exact_impulse_golden(dtype):
             (pair, 1, {"strategy": "doc_boundary"}),
             (fragmented, n - 1, {"strategy": "doc_boundary"}),
             (fragmented, n - 1, {"pieces_per_rank": 2}),
+            (fragmented, n - 1, {"strategy": "baseline"}),
             (full, 0, {"strategy": "doc_boundary", "pieces_per_rank": 2}),
         ):
             pos = torch.arange(rank * n, (rank + 1) * n, device=device)
@@ -455,7 +456,7 @@ def test_cp_exact_impulse_golden(dtype):
                             for run in plan.doc_boundary.local_runs:
                                 assert run.single_chunk and saved.frames[run.tokens.start][1] is None
                         else:
-                            for i, block in enumerate(plan.compact_pieces.blocks):
+                            for i, block in enumerate((plan.compact_pieces or plan.rank_blocks).blocks):
                                 if block.single_chunk:
                                     assert saved.frames[i][1] is None
                     if rank == 0:

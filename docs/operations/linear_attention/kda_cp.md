@@ -1,6 +1,6 @@
 # Explicit KDA context parallelism on SM100
 
-Split a token-packed THD stream into equal contiguous slabs across an NCCL group. Group rank order is token order. Every member supplies the same global CPU document offsets and options, calls prepare collectively, and issues forward and backward in matching order. Set the process's current CUDA device before preparing the plan. Preparation finishes with a collective readiness check. If a rank raises during local route construction, it keeps its original exception and the other ranks receive a preparation error. Process loss or communicator failure still requires coordinated recovery. Keep inputs unmodified until their backward completes.
+Split a token-packed THD stream into equal contiguous slabs across an NCCL group. Group rank order is token order. Every member supplies the same global CPU document offsets and options, calls prepare collectively, and issues forward and backward in matching order. Set the process's current CUDA device before preparing the plan. Preparation finishes with a collective readiness check. If a rank raises during local route construction, it keeps its original exception and the other ranks receive a preparation error. Process loss or communicator failure still requires coordinated recovery. Keep inputs unmodified until their backward completes. Backward waits for the completion event of its saved forward. If a separate producer computes the upstream gradient, order the backward stream after that producer before calling backward.
 
 ```python
 import torch

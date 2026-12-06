@@ -67,6 +67,7 @@ class Plan:
     strategy: str
     ready: object = None
     offset_tensors: tuple = ()
+    rank_blocks: object = None
     compact_pieces: object = None
     piece_exchange: object = None
     doc_boundary: object = None
@@ -170,7 +171,13 @@ def _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, b
         from ._kimi_cp_pieces import PieceExchange
 
         plan.piece_exchange = PieceExchange(bounds, size, rank, pieces_per_rank or 2, cu.device)
+    if strategy == "baseline" and len(layout.offsets) - 1 > max(16, layout.offsets[-1] // 16):
+        from ._kimi_cp_pieces import RankSummaryBlocks
+
+        plan.rank_blocks = RankSummaryBlocks(layout.offsets, cu.device)
     plan.offset_tensors = (cu,)
+    if plan.rank_blocks is not None:
+        plan.offset_tensors += tuple(block.cu for block in plan.rank_blocks.blocks)
     if plan.doc_boundary is not None:
         plan.offset_tensors += tuple(run.cu for run in plan.doc_boundary.runs)
     if plan.piece_exchange is not None:
@@ -194,6 +201,10 @@ class Saved:
     stream: torch.cuda.Stream
     piece_transitions: torch.Tensor | None = None
     frames: dict | None = None
+    ready: torch.cuda.Event = field(init=False)
+
+    def __post_init__(self):
+        self.ready = self.stream.record_event()
 
 
 def _rank_boundary(plan, inputs, reverse, scale, cadence, dout=None):
@@ -261,8 +272,8 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
         raise ValueError("checkpoint cadence must be zero or a positive multiple of 16")
     current = torch.cuda.current_stream(plan.cu.device)
     current.wait_event(plan.ready)
-    for offsets in plan.offset_tensors:
-        offsets.record_stream(current)
+    for tensor in (*tensors, *plan.offset_tensors):
+        tensor.record_stream(current)
     if plan.doc_boundary is not None:
         return plan.doc_boundary.forward(tensors, plan, scale, cadence)
     if plan.compact_pieces is not None:
@@ -271,6 +282,8 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
         out, seed, ckpt, transitions = plan.piece_exchange.forward(tensors, plan, scale, cadence)
         return out, Saved(tensors, plan, seed, ckpt, scale, cadence, torch.cuda.current_stream(plan.cu.device), transitions)
     rows, trans, _ = _rank_boundary(plan, tensors, False, scale, cadence)
+    if plan.rank_blocks is not None:
+        return plan.rank_blocks.apply(tensors, plan, scale, cadence, rows, trans)
     out, _, ckpt, seed = ops.kimi_delta_attention(
         *tensors, plan.cu, scale, plan_name="kda_frost", preceding_state_update=rows, preceding_transition=trans, checkpoint_every_n_tokens=cadence
     )
@@ -299,10 +312,12 @@ def kda_cp_backward(dO, saved):
     ):
         raise ValueError("dO must match the local KDA output")
     current = torch.cuda.current_stream(plan.cu.device)
+    dO.record_stream(current)
+    for tensor in saved.inputs:
+        tensor.record_stream(current)
     if current != saved.stream:
-        current.wait_stream(saved.stream)
-        dO.record_stream(current)
-        for tensor in (*plan.offset_tensors, *saved.inputs, saved.seed, saved.checkpoints, saved.piece_transitions):
+        current.wait_event(saved.ready)
+        for tensor in (*plan.offset_tensors, saved.seed, saved.checkpoints, saved.piece_transitions):
             if tensor is not None:
                 tensor.record_stream(current)
         for frame in (saved.frames or {}).values():
@@ -317,6 +332,8 @@ def kda_cp_backward(dO, saved):
     if saved.piece_transitions is not None:
         return plan.piece_exchange.backward(dO, saved)
     rows, trans, ctx = _rank_boundary(plan, saved.inputs, True, saved.scale, saved.cadence, dO)
+    if plan.rank_blocks is not None:
+        return plan.rank_blocks.apply(saved.inputs, plan, saved.scale, saved.cadence, rows, trans, dO, saved)
     return torch.ops.cudnn.kimi_delta_attention_bwd(
         dO,
         *saved.inputs,

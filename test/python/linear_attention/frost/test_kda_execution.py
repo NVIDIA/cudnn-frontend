@@ -99,9 +99,13 @@ def test_grouped_kv_cp_backward_summary():
         case = make_case(
             "kda", torch.bfloat16, seq_lens=[19, 64 * size - 19], H=4, HK=2, HV=2, K=128, V=128, gate_dtype=torch.float32, beta_dtype=torch.float32
         )
-        inputs = [x.requires_grad_() for x in thd_tensors(case)]
+        inputs = list(thd_tensors(case))
+        for x in inputs:
+            dist.broadcast(x, src=0)
+            x.requires_grad_()
         reference = kimi_delta_attention(*inputs, case.cu, checkpoint_every_n_tokens=16, plan_name="kda_frost")[0]
         dy = torch.randn_like(reference)
+        dist.broadcast(dy, src=0)
         expected = (reference, *torch.autograd.grad(reference, inputs, dy))
         slab = slice(64 * rank, 64 * (rank + 1))
         local = [x.detach()[slab] for x in inputs]
