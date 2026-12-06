@@ -132,6 +132,7 @@ def _fixup_kernel(
     cols: cutlass.Constexpr[int],
     stats_log2: cutlass.Constexpr[bool],
     ascending: cutlass.Constexpr[bool] = False,
+    o_scale: Optional[cutlass.Float32] = None,
 ):
     token, head, batch = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
@@ -177,7 +178,10 @@ def _fixup_kernel(
     for i in cutlass.range_constexpr(cols):
         d = tid + i * THREADS
         if d < d_v:
-            o_out[batch, token, head, d] = o_out.element_type(fp_rn.add(fp_rn.mul(acc[i], inv), zero))
+            o_val = fp_rn.mul(acc[i], inv)
+            if cutlass.const_expr(o_scale is not None):
+                o_val = fp_rn.mul(o_val, o_scale)  # FP8 K/V's V descale, before the one rounding
+            o_out[batch, token, head, d] = o_out.element_type(fp_rn.add(o_val, zero))
     if cutlass.const_expr(lse_out is not None):
         if tid == 0:
             lse_out[batch, head, token] = lse
@@ -214,10 +218,11 @@ def _host_ptr(
     cols: cutlass.Constexpr[int],
     ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
+    o_scale: Optional[cutlass.Float32] = None,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, None, None, n_splits, cols, stats_log2, ascending).launch(
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, None, None, n_splits, cols, stats_log2, ascending, o_scale).launch(
         grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
     )
 
@@ -237,11 +242,12 @@ def _host_ptr_sink(
     cols: cutlass.Constexpr[int],
     ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
+    o_scale: Optional[cutlass.Float32] = None,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((H,), stride=(1,)))
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, None, n_splits, cols, stats_log2, ascending).launch(
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, None, n_splits, cols, stats_log2, ascending, o_scale).launch(
         grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
     )
 
@@ -262,12 +268,13 @@ def _host_ptr_sink_q_lens(
     cols: cutlass.Constexpr[int],
     ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
+    o_scale: Optional[cutlass.Float32] = None,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((H,), stride=(1,)))
     q_lens = cute.make_tensor(q_lens_ptr, cute.make_layout((B,), stride=(1,)))
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, q_lens, n_splits, cols, stats_log2, ascending).launch(
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, q_lens, n_splits, cols, stats_log2, ascending, o_scale).launch(
         grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
     )
 
@@ -419,13 +426,21 @@ def launch_thd(
 
 # No argument-only cache in front: compile_cached keys the artifact by device and context.
 def compile_ptr(
-    dtype_o: str, d_v: int, has_lse: bool = False, stats_log2: bool = False, has_sink: bool = False, has_q_lens: bool = False, ascending: bool = False
+    dtype_o: str,
+    d_v: int,
+    has_lse: bool = False,
+    stats_log2: bool = False,
+    has_sink: bool = False,
+    has_q_lens: bool = False,
+    ascending: bool = False,
+    has_o_scale: bool = False,
 ):
     """Compile the fixup's pointer entry for O dtype ``dtype_o`` ("f16" / "bf16") and V width ``d_v``.
 
     The positional frame is the dense split combine's: partial O (FP32), the ``(ms, L)`` slabs, O, optional Stats,
     ``(B, H, S_q, D_v)``, the split count, O strides (BSHD) and Stats strides (BHS); the sink entries append the FP32
-    ``[H]`` sink logits and, with ``has_q_lens``, the int32 ``(B,)`` padded-Q lengths; then the stream.
+    ``[H]`` sink logits and, with ``has_q_lens``, the int32 ``(B,)`` padded-Q lengths; then the stream; with ``has_o_scale``,
+    the FP32 V descale O is multiplied by before its rounding.
     """
     if dtype_o not in _ELEM:
         raise ValueError(f"the batch-invariant fixup stores f16 or bf16 O; got {dtype_o!r}")
@@ -461,6 +476,7 @@ def compile_ptr(
         -(-d_v // THREADS),
         bool(ascending),
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+        o_scale=cutlass.Float32(1.0) if has_o_scale else None,
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
         symbol="frost_sdpa_fwd_bi_fixup_ptr",

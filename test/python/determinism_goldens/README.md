@@ -215,6 +215,14 @@ FP8) is covered by `test_phases_agree_fp8_kv`, `test_phases_agree_fp8_kv_with_si
 passed: **21 passed**. Warm stress saw 0 wrong of 6000 launches on both parts and its control failed 200 of 200; the
 kernel runs one thread block per SM, below the control's geometry, so the zero bounds little.
 
+Per-tensor FP8 K/V descales (`descale_k` / `descale_v`, pass-by-value FP32 over a static `attn_scale`) are covered by
+`test_fp8_kv_unit_descales_keep_the_bits` (descales of 1 store the bytes of the same graph without them, plan for plan),
+`test_fp8_kv_descales_phases_plans_and_rebind` (E4M3 and E5M2: every phase and every plan, the split placement's ordered
+fixup included, stores the THD fused rows; rewriting the bound scalars between launches gives the rows of a graph built
+for the new values; FP64 tolerance over the descaled K / V), `test_fp8_kv_descales_default_heuristics_numerics` and the
+refusal cases. On 2026-12-05 these and the existing every-plan, FP8 K/V, warm-stress and D128 phase selections passed on a
+cc 10.0 part (68 SMs, PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0): **34 passed**. SM103 unverified.
+
 With pages of 1, 2 and 4 keys on engine 20573 (the gather stage), `test_small_pages_keep_the_page16_rows` (decode and
 multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw bytes equal to page 16) passed on a B200
 (9 passed), and the BI suite with the D128 / D256 decode and live-columns suites passed on a B300 SXM6 AC (driver
