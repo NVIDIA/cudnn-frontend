@@ -163,6 +163,19 @@ def _gather_step(state, src: PagedSource, ring: Ring, batch_idx, tile, ltid, key
 
 
 @cute.jit
+def gather_tile(state, src: PagedSource, ring: Ring, batch_idx, tile, ltid, key_stride: cutlass.Constexpr[int]):
+    """One whole tile into the slot ``state`` names, as gather thread ``ltid``; returns the next slot's state. For a body
+    that walks its own ring order."""
+    return _gather_step(state, src, ring, batch_idx, tile, ltid, 0, key_stride)
+
+
+@cute.jit
+def gather_wait_all():
+    """Wait for this thread's gather copies: a gather thread that leaves before the CTA's last full wait calls it."""
+    inline_ptx("cp.async.wait_all;", write_only_types=[], read_only_args=[])
+
+
+@cute.jit
 def gather_k_ahead_of_v(
     k_src: PagedSource,
     v_src: PagedSource,
