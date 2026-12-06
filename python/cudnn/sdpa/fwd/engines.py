@@ -793,8 +793,9 @@ class Capabilities:
     small_pages: frozenset = frozenset()
     # Granularities of the half sdpa's FP8 K / V descales (the python-only descale_k / descale_v inputs) the row applies
     # in-kernel: "tensor" = a per-tensor scalar (attn_scale * descale_k in the host constant, O times descale_v before its
-    # one rounding). A graph without them keeps the pre-folded contract. APPENDED after small_pages (append-only
-    # contract above).
+    # one rounding); "token_head" = FP32 per-(token, KV head) tensors (the score of key k times its K scale before the mask
+    # and the max, its PV operand times its V scale before the operand's rounding). A graph without them keeps the
+    # pre-folded contract. APPENDED after small_pages (append-only contract above).
     kv_descales: frozenset = frozenset()
     # (d_qk, d_v) at which FP4_E2M1 K / V with E4M3 block scales (block_descale_k / _v) widen into the 16-bit MMA.
     # APPENDED after kv_descales (append-only contract above).
@@ -2948,6 +2949,18 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             return "descale_k / descale_v need a static attn_scale (not pre-folded into Q, not a tensor)"
         if facts.has_epilogue_gate:
             return "descale_k / descale_v cannot be combined with the fused epilogue gate"
+        if facts.kv_descale_token_head:
+            if facts.thd or facts.mixed_qkv_ragged or facts.seq_q_trim:
+                return "per-(token, KV head) descale_k / descale_v serve dense or paged BSHD K / V with dense Q rows only"
+            if facts.shape_overrides:
+                return "per-(token, KV head) descale_k / descale_v bind at the graph's declared geometry (no shape / stride overrides)"
+            if facts.device_cc not in ((10, 0), (10, 3)):
+                return "per-(token, KV head) descale_k / descale_v are served on SM100 / SM103"
+            if not getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_kv_scale_th", False):
+                return "per-(token, KV head) descale_k / descale_v require the matching native cuDNN Frontend extension"
+            reason = _prepared_decline_reason(capabilities, facts, (knobs.split_kv or 1) if knobs is not None else 1)
+            if reason is not None:
+                return f"per-(token, KV head) descale_k / descale_v require native prepared bindings: {reason}"
     if _nvfp4_kv(capabilities, facts):
         if facts.device_cc not in ((10, 0), (10, 3)):
             return "half-Q/NVFP4-KV is served on SM100 / SM103"
@@ -3040,7 +3053,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         (facts.has_block_mask, capabilities.block_mask, "block_mask"),
         (facts.has_rng_dump, capabilities.rng_dump, "rng_dump"),
         (facts.has_kv_mask, capabilities.kv_mask, "kv_mask"),
-        (_has_kv_descale(facts), "tensor" in capabilities.kv_descales, "descale_k / descale_v"),
+        (_has_kv_descale(facts), ("token_head" if facts.kv_descale_token_head else "tensor") in capabilities.kv_descales, "descale_k / descale_v"),
         (facts.has_score_max, capabilities.score_max, "score_max output"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp output"),
         (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
@@ -3625,7 +3638,7 @@ def _sm100_d192_half_specs():
         tile_ns_by_d_shape=(),
         sched_policies_by_d_shape=(),
         # FP8 K/V descales: the epilogue's O scale and the host constant of the scores (the batch-invariant row inherits).
-        kv_descales=frozenset({"tensor"}),
+        kv_descales=frozenset({"tensor", "token_head"}),
         nvfp4_kv_d_shapes=frozenset({(128, 128)}),
     )
     specs = tuple(
@@ -5646,7 +5659,9 @@ def lower_dsl_prefill(
         # BATCH_INVARIANT: forwarded only by a batch-invariant row, so only the adapter that serves the class sees it.
         **({"batch_invariant": True} if spec.capabilities.batch_invariant else {}),
         # FP8 K/V descale_v: compiled in only when the graph declares it (kv_descales admitted the row).
-        **({"o_scale": True} if facts.kv_descale_v_t is not None else {}),
+        **({"o_scale": True} if facts.kv_descale_v_t is not None and not facts.kv_descale_token_head else {}),
+        # Per-(token, KV head) FP8 K/V descales: forwarded only when SET (kv_descales admitted "token_head" on the row).
+        **({"kv_scale_th": True} if facts.kv_descale_token_head else {}),
         # NVFP4 K/V's V block-scale layout: forwarded only when SET (the row's nvfp4_kv_d_shapes admitted it).
         **({"nvfp4_v_sf_swizzled": True} if facts.kv_block_descale_v_swizzled else {}),
         softmax_precision=facts.softmax_precision,  # op attribute (None = the f32 pipeline)
@@ -6242,7 +6257,7 @@ def lower_dsl_prefill(
         from cudnn.sdpa.fwd.prepared import KvBlockScales, KvDescale, PreparedDenseLaunch, PreparedThdLaunch
 
         kv_descale = None
-        if _has_kv_descale(facts):
+        if _has_kv_descale(facts) and not facts.kv_descale_token_head:
             spec_any = getattr(api, "_thd_spec", None) if facts.thd else getattr(api, "_dense_spec", None)
             kv_descale = KvDescale(binding, spec_any.template[spec_any.index["scale_softmax_log2"]]) if spec_any is not None else None
 
@@ -6267,13 +6282,17 @@ def lower_dsl_prefill(
                 gate_src=gate_src,
                 runtime_scale=runtime_scale,
                 kv_descale=kv_descale,
-                kv_block_scales=(KvBlockScales(facts.kv_block_descale_k_t, facts.kv_block_descale_v_t) if facts.kv_block_descale_k_t is not None else None),
+                kv_block_scales=(
+                    KvBlockScales(facts.kv_block_descale_k_t, facts.kv_block_descale_v_t)
+                    if facts.kv_block_descale_k_t is not None
+                    else KvBlockScales(facts.kv_descale_k_t, facts.kv_descale_v_t, per_key=True) if facts.kv_descale_token_head else None
+                ),
             )
         if _execute.prepared is not None:
             _execute.default_stream = lambda: api._get_default_stream(None)
-    if _has_kv_descale(facts) and getattr(_execute.prepared, "_kv_descale", None) is None:
+    if _has_kv_descale(facts) and not facts.kv_descale_token_head and getattr(_execute.prepared, "_kv_descale", None) is None:
         raise NotImplementedError("descale_k / descale_v: this plan has no prepared launch to bind them")
-    if facts.kv_block_descale_k_t is not None and getattr(_execute.prepared, "_kv_block_scales", None) is None:
+    if (facts.kv_block_descale_k_t is not None or facts.kv_descale_token_head) and getattr(_execute.prepared, "_kv_block_scales", None) is None:
         raise NotImplementedError("block_descale_k / block_descale_v: this plan has no prepared launch to bind them")
     if facts.shape_overrides and _execute.prepared is None:
         raise NotImplementedError("this plan has no prepared shape/stride override executor")

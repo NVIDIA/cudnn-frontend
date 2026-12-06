@@ -350,6 +350,8 @@ class SdpaGraphFacts:
     # the host at execute.  The scores use attn_scale * descale_k; O is multiplied by descale_v before its one rounding.
     kv_descale_k_t: Any = None
     kv_descale_v_t: Any = None
+    # The two descales are per (token, KV head) instead: device FP32 tensors of K's / V's dims with D -> 1, bound per call.
+    kv_descale_token_head: bool = False
     # FP4_E2M1 K / V's E4M3 block scales (python-only inputs; K / V dims with D -> D / 16, addressed like K / V), and
     # whether the V scales use the 4-token in-page swizzle (``block_descale_v_layout="token_swizzle_4"``).
     kv_block_descale_k_t: Any = None
@@ -1065,6 +1067,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         kv_mask_t=kv_mask,
         kv_descale_k_t=kv_dsc_k,
         kv_descale_v_t=kv_dsc_v,
+        kv_descale_token_head=kv_dsc_k is not None and not all(int(d) == 1 for d in kv_dsc_k.get_dim()),
         kv_block_descale_k_t=kv_bdsc_k,
         kv_block_descale_v_t=kv_bdsc_v,
         kv_block_descale_v_swizzled=kv_bdsc_v_swizzled,
@@ -1266,6 +1269,9 @@ def validate_low_bit_kv(
     FP8_E4M3 / FP8_E5M2           ``descale_k`` / ``descale_v``:  per tensor: (1, 1, 1, 1) pass-by-value FLOAT,
                                   optional, each independently    positive and finite at execute
                                   (unset = 1)
+    FP8_E4M3 / FP8_E5M2           ``descale_k`` / ``descale_v``:  per (token, KV head): FLOAT device tensors
+                                  both set                        with the K / V dims and D -> 1, addressed like
+                                                                  K / V (same page tables when paged)
     FP4_E2M1                      ``descale_k`` / ``descale_v``:  per tensor, as above
                                   required (1.0 allowed)
                                   ``block_descale_k`` /           FP8_E4M3, the K / V dims with D -> D / 16 (one
@@ -1295,13 +1301,27 @@ def validate_low_bit_kv(
         return f"low-bit K / V dtypes must match; got K {k_dt} and V {v_dt}"
     if q.get_data_type() not in _HALF:
         return "low-bit K / V on sdpa need FP16 / BF16 Q (16-bit MMA); an FP8 Q graph is sdpa_fp8"
+    per_key = [t is not None and not all(int(d) == 1 for d in t.get_dim()) for t in (descale_k, descale_v)]
+    if any(per_key):
+        if nvfp4:
+            return "descale_k / descale_v: FP4_E2M1 K / V take per-tensor (1, 1, 1, 1) scales; per-(token, KV head) scales are for FP8 K / V"
+        if not all(per_key):
+            return "descale_k / descale_v: per-(token, KV head) scales need both, each of its K / V dims with D -> 1"
+        for name, t, kv in (("descale_k", descale_k, k), ("descale_v", descale_v, v)):
+            want = tuple(int(d) for d in kv.get_dim())[:-1] + (1,)
+            if tuple(int(d) for d in t.get_dim()) != want:
+                return f"{name}: per-(token, KV head) dims must be the {'K' if kv is k else 'V'} dims with D -> 1 = {want}; got {tuple(t.get_dim())}"
+            if t.get_data_type() != cudnn.data_type.FLOAT:
+                return f"{name}: per-(token, KV head) scales must be FLOAT; got {t.get_data_type()}"
+            by_value = t.get_is_pass_by_value() if hasattr(t, "get_is_pass_by_value") else getattr(t, "is_pass_by_value", False)
+            if by_value:
+                return f"{name}: per-(token, KV head) scales are a device tensor, not pass-by-value"
+        return None
     for name, t in (("descale_k", descale_k), ("descale_v", descale_v)):
         if t is None:
             if nvfp4:
                 return f"{name} is required with FP4_E2M1 K / V (the per-tensor global scale; 1.0 allowed)"
             continue
-        if not all(int(d) == 1 for d in t.get_dim()):
-            return f"{name}: only per-tensor (1, 1, 1, 1) scales are supported; got dims {tuple(t.get_dim())}"
         if not _host_fp32_scalar(t):
             return f"{name} must be a pass-by-value FLOAT (1, 1, 1, 1) scalar"
     if not nvfp4:

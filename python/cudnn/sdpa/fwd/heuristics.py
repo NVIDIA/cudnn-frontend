@@ -4636,7 +4636,7 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
     # only generates knobs.
     policy_facts = replace(facts, dynamic_scale=False, scale_t=None) if facts.dynamic_scale else facts
     if facts.kv_descale_k_t is not None or facts.kv_descale_v_t is not None:
-        policy_facts = replace(policy_facts, kv_descale_k_t=None, kv_descale_v_t=None)
+        policy_facts = replace(policy_facts, kv_descale_k_t=None, kv_descale_v_t=None, kv_descale_token_head=False)
     if facts.kv_block_descale_k_t is not None:
         # NVFP4 K/V generates the knob sets of FP8 K/V (the same widen-into-the-half-ring pipeline); only the single-Q
         # body admits the real facts.

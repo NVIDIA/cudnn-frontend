@@ -4,7 +4,8 @@
 (`python/cudnn/sdpa/fwd/kernels/sm90/f16_three_wg/kernel.py` under `batch_invariant`), and `sm100Class`, which
 `sdpa_fwd_sm100_bi` computes (`kernels/sm100/d128_f16_single_q/kernel.py` under `BI`: ascending walk, 128-key tiles in
 512-key chunks, the lazy max in scaled units), with `sm100D256Class` its D256 form over 2048-key chunks (the swap-AB and
-lookahead placements). It proves that a row's term depends
+lookahead placements), and `sm100ThClass` its per-(token, KV head) scale form over FP8 K/V (each score times its key's K
+scale before the maximum, each PV operand its probability times the key's V scale before the cast). It proves that a row's term depends
 only on its position, window or key count, and its own row: batch invariance, permutation and sub-batch invariance,
 prefill == chunked prefill == decode (output, Stats, sinks), placement invariance over the plan's knobs, and the split
 placement's equality with the fused fold. `SdpaBI/Butterfly.lean` shows the quad butterfly computes the class's row-sum
