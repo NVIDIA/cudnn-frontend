@@ -94,6 +94,11 @@ def class_mismatch(facts, knobs):
         return "key_mask on the batch-invariant class serves dense or padded queries"
     if facts.has_key_mask and facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2):
         return "key_mask on the batch-invariant class serves FP16 / BF16 K/V"
+    if facts.has_paged_kv and facts.page_size < 8:
+        if (facts.d_qk, facts.d_v) != (128, 128):
+            return "pages below 8 keys are gathered on the D128 tile only"
+        if facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2):
+            return "pages below 8 keys are gathered for FP16 / BF16 K/V only"
     if facts.softmax_precision is not None and facts.softmax_precision != data_type.FLOAT:
         return "the batch-invariant class computes the softmax in FP32"
     # An omitted scale is 1/sqrt(d_qk).
